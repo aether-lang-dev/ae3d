@@ -64,6 +64,7 @@ exports (
     humanoid, graphed, graph_of, character_free, capsule_off, match_add, matching, use_takes, use, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
     USE_NONE, USE_GO, USE_TURN, USE_ENTER, USE_LOOP, USE_EXIT, move, look, look_ahead, look_free, aim, aim_off, aims, keep_place,
     act, act_stop, acting, ACT_OUT, swing, get_up_add, get_up_add_take, GetUps, get_ups, get_ups_add, get_ups_use, get_ups_free, get_up, get_up_waiting, room_to_rise, get_up_count, get_up_longest, get_up_state, get_up_cost, get_up_step_cost, get_up_plan, get_up_pops, LIES_UP, LIES_DOWN, LIES_LEFT, LIES_RIGHT, set_avoidance, avoiding, set_ledges, project_goal, hit, physical, physanim_of, body_mass, laden_pace, LOAD_SLOW, animator_of, mover_of, feet_of, object_of, idle_state, move_state, standing, error,
+    jump_takes, jump, falling, landed, land_speed, set_landing, LAND_NONE, LAND_SOFT, LAND_HARD, LAND_ROLL, LAND_LIMP, SOFT_FALL, HARD_FALL, ROLL_FALL,
     die, dead, DEATH_FALL, STATE_FLOATS, state_write, state_read, knock, knocked, down, shove, staggering, STAGGER_MOST, STAGGER_BASE, STAGGER_PER, STAGGER_SWAY
 )
 
@@ -202,6 +203,20 @@ struct Character {
     stagger_t: float               // seconds into the stagger, and how long it lasts
     stagger_for: float
     stagger_face: float            // the yaw it faced as it was shoved, held through the stagger
+    // Jumps, falls and landings (#986): jump_takes, jump, falling, landed.
+    air: int                       // AIR_NONE, AIR_TAKEOFF, AIR_FLIGHT, AIR_LAND
+    jump_start: int                // its jump's states: the take-off, the flight's loop, the landing, the roll; -1 none
+    jump_loop: int
+    jump_land: int
+    jump_roll: int
+    takeoff_at: float              // seconds into the take-off's take its feet leave the ground
+    jump_v: Vec3                   // the take-off's velocity asked (jump)
+    land_kind: int                 // how it landed this step (LAND_*), LAND_NONE when it did not
+    land_v: float                  // how fast it was going down as it landed, m/s
+    land_state: int                // the state its landing plays
+    soft_fall: float               // the fall speeds a landing is soft below, hard, rolled, and past which the body goes limp (set_landing)
+    hard_fall: float
+    roll_fall: float
 }
 
 var g_error: string = ""
@@ -617,6 +632,14 @@ humanoid(e: *Engine, name: string, path: string, g: *Gaits, scale: float = 1.0) 
     c.stop = 0 - 1
     c.act_state = 0 - 1
     c.stop_m = 0 - 1
+    c.jump_start = 0 - 1
+    c.jump_loop = 0 - 1
+    c.jump_land = 0 - 1
+    c.jump_roll = 0 - 1
+    c.land_state = 0 - 1
+    c.soft_fall = SOFT_FALL
+    c.hard_fall = HARD_FALL
+    c.roll_fall = ROLL_FALL
     // Its gaits' takes are its file's at its scale: the same file at another
     // size is another set; so are a get-up library's (get_ups_use).
     c.figure_key = string.keep("${path} x${scale}")
@@ -1518,6 +1541,217 @@ act_step(c: *Character) -> bool {
     if over { act_stop(c, ACT_OUT) }
     return c.acting
 }
+
+// --- jumps, falls and landings (#986) ---------------------------------------------------------------
+//
+// The game decides when (jump), the engine gives the mechanism, as UE5's
+// ACharacter::Jump and OnLanded and Unity's CharacterController do: a
+// take-off played to the moment its take's feet leave the ground, then the
+// capsule on the ballistic arc gravity gives (mover.jump), the take's
+// flight looped, and a landing chosen by how fast it comes down: soft, a
+// hard landing (the soft take played with its recovery lengthened by the
+// impact), a roll, or past a person's limit the body gone limp (knock's
+// ragdoll). A walk off an edge falls and lands the same way. The feet are
+// the takes' own, on whatever is under them (ikrig).
+
+const AIR_NONE = 0
+const AIR_TAKEOFF = 1
+const AIR_FLIGHT = 2
+const AIR_LAND = 3
+
+// How it landed (landed).
+const LAND_NONE = 0
+const LAND_SOFT = 1
+const LAND_HARD = 2
+const LAND_ROLL = 3
+const LAND_LIMP = 4
+
+// The fall speeds (m/s, down, as it meets the ground) a landing is soft
+// below, hard below, rolled below, and past which the body goes limp, from
+// a person's tolerances: a 1 m drop (4.4 m/s) is taken on bent knees as a
+// matter of course; to about 2 m (6.3 m/s) it is a hard landing, the knees
+// deep; a trained person rolls out of 2 to 4 m (8.9 m/s); past that the legs
+// give and the body falls (set_landing tunes them).
+const SOFT_FALL = 4.4
+const HARD_FALL = 6.3
+const ROLL_FALL = 8.9
+// A hard landing's recovery is lengthened by this much at the hard limit
+// (its take played that much slower), from none at the soft one.
+const HARD_SLOWER = 1.0
+// Seconds a jump's states are eased into, and the stand after a landing.
+const AIR_BLEND = 0.12
+// Metres over its lowest a foot is off the ground (the take-off's moment).
+const FOOT_OFF = 0.03
+
+// Its jump's takes (#986): `start` (the take-off), `loop` (the flight, and
+// a fall), `land` and `roll` (a rolled landing; "" for none), from the file
+// at `path` retargeted onto the figure ("" for its own file). False when
+// the take-off, the loop or the landing is not there.
+jump_takes(c: *Character, path: string, start: string, loop: string, land: string, roll: string) -> bool {
+    if c == null { return false }
+    c.jump_start = take_state(c, start, false, path)
+    c.jump_loop = take_state(c, loop, true, path)
+    c.jump_land = take_state(c, land, false, path)
+    c.jump_roll = 0 - 1
+    if string.length(roll) > 0 { c.jump_roll = take_state(c, roll, false, path) }
+    if c.jump_start < 0 || c.jump_loop < 0 || c.jump_land < 0 { return false }
+    a = c.animator as *Animator
+    c.takeoff_at = takeoff_of(animator.state_take(a, c.jump_start), animator.rig(a))
+    return true
+}
+
+// Its landings' fall speeds (m/s): soft below `soft`, hard below `hard`,
+// rolled below `roll` (when it has a roll), limp past it.
+set_landing(c: *Character, soft: float, hard: float, roll: float) {
+    if c == null { return }
+    c.soft_fall = soft
+    c.hard_fall = hard
+    c.roll_fall = roll
+}
+
+// When take `t`'s feet leave the ground: the first frame after both have
+// been down at which both are FOOT_OFF over the lowest each comes to.
+takeoff_of(t: *Take, r: *pose.Rig) -> float {
+    if t == null { return 0.0 }
+    w = pose.new(r)
+    fl = pose.human(r, pose.FOOT_L)
+    fr = pose.human(r, pose.FOOT_R)
+    low_l = 1000.0
+    low_r = 1000.0
+    f = 0
+    while f < clips.frames(t) {
+        pose.world(r, clips.frame(t, f), w)
+        yl = clips.ground_point(r, pose.translation(w, fl)).y
+        yr = clips.ground_point(r, pose.translation(w, fr)).y
+        if yl < low_l { low_l = yl }
+        if yr < low_r { low_r = yr }
+        f = f + 1
+    }
+    found = clips.duration(t)
+    f = 0
+    while f < clips.frames(t) {
+        pose.world(r, clips.frame(t, f), w)
+        yl = clips.ground_point(r, pose.translation(w, fl)).y
+        yr = clips.ground_point(r, pose.translation(w, fr)).y
+        if yl > low_l + FOOT_OFF && yr > low_r + FOOT_OFF {
+            found = (f as float) / clips.rate(t)
+            f = clips.frames(t)
+        }
+        f = f + 1
+    }
+    pose.release(w)
+    return found
+}
+
+// A jump asked: on the ground, standing or on the move, its take-off is
+// played, and as the take's feet leave the ground the capsule leaves it at
+// `velocity` (its up speed; its level part added to the figure's own,
+// mover.jump). False in the air, acting, using a slot, down, or without
+// jump_takes.
+jump(c: *Character, velocity: Vec3) -> bool {
+    if c == null || c.dead || c.knocked || c.acting || c.use_phase != USE_NONE || c.air != AIR_NONE { return false }
+    if c.jump_start < 0 || velocity.y <= 0.0 { return false }
+    capsule = physics.character_of(c.object as *GameObject)
+    if capsule == null || !physics.character_grounded(capsule) { return false }
+    a = c.animator as *Animator
+    c.air = AIR_TAKEOFF
+    c.jump_v = velocity
+    animator.set_root_motion(a, false)
+    animator.play(a, c.jump_start, AIR_BLEND)
+    return true
+}
+
+// Whether it is in the air (jumped and not yet down, or falling off an edge).
+falling(c: *Character) -> bool { return c != null && c.air == AIR_FLIGHT }
+
+// How it landed this step (LAND_*), LAND_NONE when it did not; and how fast
+// it was coming down as it did, m/s. UE5's OnLanded, as a poll.
+landed(c: *Character) -> int {
+    if c == null { return LAND_NONE }
+    return c.land_kind
+}
+land_speed(c: *Character) -> float {
+    if c == null { return 0.0 }
+    return c.land_v
+}
+
+// The landing for a fall at `down` m/s.
+landing_kind(c: *Character, down: float) -> int {
+    if down < c.soft_fall { return LAND_SOFT }
+    if down < c.hard_fall { return LAND_HARD }
+    if down < c.roll_fall && c.jump_roll >= 0 { return LAND_ROLL }
+    if down < c.roll_fall { return LAND_HARD }
+    return LAND_LIMP
+}
+
+// A step of its jump, fall or landing, after the mover's.
+air_step(c: *Character) {
+    c.land_kind = LAND_NONE
+    if c.jump_start < 0 { return }
+    a = c.animator as *Animator
+    m = c.mover as *Mover
+    if c.feet != null { ikrig.feet_set_airborne(c.feet as *Feet, mover.flying(m)) }
+    if c.air == AIR_TAKEOFF {
+        if animator.state_time(a) >= c.takeoff_at {
+            mover.jump(m, c.jump_v)
+            c.air = AIR_FLIGHT
+        }
+        return
+    }
+    if c.air == AIR_NONE && mover.flying(m) && !c.acting {
+        // Walked off an edge: falling.
+        animator.set_root_motion(a, false)
+        animator.play(a, c.jump_loop, AIR_BLEND)
+        c.air = AIR_FLIGHT
+        return
+    }
+    if c.air == AIR_FLIGHT {
+        if animator.current(a) == c.jump_start {
+            t = animator.state_take(a, c.jump_start)
+            if t != null && animator.state_time(a) >= clips.duration(t) - AIR_BLEND { animator.play(a, c.jump_loop, AIR_BLEND) }
+        }
+        if !mover.landed(m) { return }
+        down = mover.fall_speed(m)
+        c.land_v = down
+        c.land_kind = landing_kind(c, down)
+        if c.land_kind == LAND_LIMP {
+            c.air = AIR_NONE
+            o = c.object as *GameObject
+            v = mover.velocity(m)
+            knock(c, core.vec3(v.x * LIMP_MASS, 0.0 - down * LIMP_MASS, v.z * LIMP_MASS), behaviour.object_position(o))
+            return
+        }
+        c.land_state = c.jump_land
+        if c.land_kind == LAND_ROLL { c.land_state = c.jump_roll }
+        rate = 1.0
+        if c.land_kind == LAND_HARD {
+            u = core.clampf((down - c.soft_fall) / (c.hard_fall - c.soft_fall), 0.0, 1.0)
+            rate = 1.0 / (1.0 + HARD_SLOWER * u)
+        }
+        animator.set_rate(a, c.land_state, rate)
+        animator.play(a, c.land_state, AIR_BLEND)
+        // The landing takes the level speed it came down with, as its take
+        // does (in place): carried on through the take on the springs, a
+        // running jump's landing slid on under its planted feet till one
+        // let go and stepped at 180 rad/s (test_jump).
+        mover.settle(m)
+        c.air = AIR_LAND
+        return
+    }
+    if c.air == AIR_LAND {
+        t = animator.state_take(a, c.land_state)
+        over = animator.current(a) != c.land_state
+        if !over && t != null && animator.state_time(a) >= clips.duration(t) - AIR_BLEND { over = true }
+        if over {
+            animator.set_rate(a, c.land_state, 1.0)
+            animator.play(a, rest_state(c), ACT_OUT)
+            c.air = AIR_NONE
+        }
+    }
+}
+
+// The mass a limp landing's fall is given to the body as, kg.
+const LIMP_MASS = 70.0
 
 // --- getting up (#859) ------------------------------------------------------------------------------
 
@@ -9772,6 +10006,11 @@ character_fixed(state: ptr, e: *Engine, dt: float) {
     clock = animator.profile_now()
     if c.matcher >= 0 && !c.match_built { match_start(c) }
     using_now = use_step(c, dt) || act_step(c)
+    // A landing plays where it came down, the mover still (air_step).
+    if !using_now && c.air == AIR_LAND {
+        air_step(c)
+        using_now = c.air == AIR_LAND
+    }
     asked = core.v3_mul(c.asked, laden_pace(c))
     if c.staggering {
         // Stepping out a shove (shove): the speed it gave the body on what is
@@ -9798,6 +10037,7 @@ character_fixed(state: ptr, e: *Engine, dt: float) {
         // far behind the clip then steps there as far takes, #977).
         if c.feet != null { ikrig.feet_set_held(c.feet as *Feet, mover.held_back(m)) }
         clock = animator.profile_add(animator.PROF_MOVER, clock)
+        air_step(c)
     }
     ahead = core.quat_apply(behaviour.object_rotation(o), core.vec3(0.0, 0.0, 1.0))
     // Turning on the spot, the eyes lead: along the way it is to face, the
