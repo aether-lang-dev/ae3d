@@ -19,8 +19,14 @@
 //   - it comes to rest (physanim.at_rest) within REST_MOST, and once at
 //     rest, for a second, neither its object nor any body moves over
 //     SETTLE_STEP in a step: at rest, not buzzing;
-//   - it never stands: its pelvis body goes under half its standing height
-//     and never rises over it again, and get_up and act refuse it;
+//   - it stays down, held to what that means for a body nothing drives:
+//     once its muscles have eased out (character.DEATH_FALL) no drive acts
+//     on it (no spring, no motor turning to a speed, no anchor, no muscle;
+//     every body dynamic); after its first landing (a body other than the
+//     calves and feet within aephysics' LINEAR_SLOP of the ground) its
+//     whole centre of mass never rises more than LINEAR_SLOP over where it
+//     was then; at rest its pelvis is under an upright kneel's hip height
+//     (kneel_hip); and get_up and act refuse it;
 //   - no body through the ground: no body's axis (its joint to its far end)
 //     under the floor at any step, and at rest no body's capsules more than
 //     THROUGH into it; how deep a capsule was pressed into it landing is
@@ -56,6 +62,10 @@ import ae3d.character
 import ae3d.metrics
 import ae3d.physanim
 import ae3d.motion
+import aephysics.math
+import aephysics.human
+import aephysics.dynamics
+import aephysics.joint_solver
 
 extern exit(code: int)
 extern calloc(count: int, size: int) -> ptr
@@ -72,7 +82,15 @@ const WALK = 1.2                     // m/s
 const RUN = 3.5
 const CHANGE = 15                    // steps after the change the pop is measured over
 const REST_MOST = 480                // steps it may take to come to rest
-const STOOD_UP = 0.5                 // of its standing pelvis height: standing again
+// An upright kneel's hip height, of the standing hip's: Drillis and Contini
+// (1966, "Body segment parameters", NYU School of Engineering and Science,
+// report 1166-03) give the hip (greater trochanter) at 0.530 of the
+// standing height and the knee at 0.285, so kneeling upright, the thigh
+// over the knee, the hip stands 0.530 - 0.285 over the ground: 0.46 of
+// its standing height. A pelvis higher than that at rest is up on its legs.
+const HIP_HEIGHT = 0.530
+const KNEE_HEIGHT = 0.285
+kneel_hip() -> float { return (HIP_HEIGHT - KNEE_HEIGHT) / HIP_HEIGHT }
 const THROUGH = 0.02                 // m a body's capsules may go under the floor
 const SHARE = 0.05                   // of the animation's velocity the bodies' may be off
 const STILL_SPEED = 0.005            // m/s, and rad/s times 10, under which a body hardly moves
@@ -188,6 +206,51 @@ blow_share(rag: *Ragdoll, k: int, impulse: Vec3, bodies: ptr) -> float {
     return core.v3_len(impulse) / m / length
 }
 
+// The drives acting on the ragdoll's bodies, counted: a joint's spring
+// (over 0 Hz), a joint's motor turning to a speed (a motor held at 0 is
+// friction, which only takes energy out), an anchor, a muscle, and a body
+// not dynamic; and the bone of the first (-1 for none).
+drives(rag: *Ragdoll) -> (int, int) {
+    h = physics.ragdoll_human(rag)
+    count = 0
+    first = 0 - 1
+    k = 0
+    while k < physics.ragdoll_bone_count(rag) {
+        if physics.ragdoll_has_bone(rag, k) {
+            b = human.bone_at(h, k)
+            j = b.joint_id
+            on = 0
+            if dynamics.joint_is_valid(j) && dynamics.joint_get_type(j) == dynamics.JOINT_SPHERICAL {
+                if joint_solver.spherical_joint_is_spring_enabled(j) && joint_solver.spherical_joint_get_spring_hertz(j) > 0.0 { on = on + 1 }
+                if joint_solver.spherical_joint_is_motor_enabled(j) && core.v3_len(joint_solver.spherical_joint_get_motor_velocity(j)) > 0.0 { on = on + 1 }
+            }
+            if dynamics.joint_is_valid(j) && dynamics.joint_get_type(j) == dynamics.JOINT_REVOLUTE {
+                if joint_solver.revolute_joint_is_spring_enabled(j) && joint_solver.revolute_joint_get_spring_hertz(j) > 0.0 { on = on + 1 }
+                if joint_solver.revolute_joint_is_motor_enabled(j) && core.abs_of(joint_solver.revolute_joint_get_motor_speed(j)) > 0.0 { on = on + 1 }
+            }
+            if dynamics.joint_is_valid(b.anchor_joint_id) { on = on + 1 }
+            if rag.muscles != null && dynamics.joint_is_valid((rag.muscles as JointId[])[k]) { on = on + 1 }
+            if dynamics.body_get_type(b.body_id) != dynamics.BODY_DYNAMIC { on = on + 1 }
+            if on > 0 && count == 0 { first = k }
+            count = count + on
+        }
+        k = k + 1
+    }
+    return count, first
+}
+
+// Whether a body other than the calves and feet (what it stands on) is
+// within aephysics' LINEAR_SLOP of the ground: it has landed.
+landed(rag: *Ragdoll) -> bool {
+    k = 0
+    while k < physics.ragdoll_bone_count(rag) {
+        legs = k == human.BONE_CALF_L || k == human.BONE_CALF_R || k == human.BONE_FOOT_L || k == human.BONE_FOOT_R
+        if physics.ragdoll_has_bone(rag, k) && !legs && physics.ragdoll_pose_bone_lowest(rag, null, k) <= math.LINEAR_SLOP { return true }
+        k = k + 1
+    }
+    return false
+}
+
 // --- deaths ----------------------------------------------------------------------------------------
 
 // The worst over the deaths: velocity off (share), spin off, pop past, rest
@@ -197,7 +260,14 @@ struct Worst {
     spin_off: float
     pop_past: float
     rest: int
-    risen: float
+    driven: int                    // steps a drive acted once its muscles had eased out, over the deaths
+    driven_seed: int
+    driven_bone: int
+    landed: int                    // deaths that landed
+    com_rise: float                // m its centre of mass rose over its landing height at most
+    com_seed: int
+    rest_pelvis: float             // its pelvis at rest, of its standing height, at most
+    rest_seed: int
     under: float
     axis_under: float
     rest_under: float
@@ -294,10 +364,16 @@ death(g: *Gaits, seed: int, speed: float, wo: *Worst) {
     metrics.meter_reset(meter)
     metrics.meter_take(meter, STEP)
     rest_at = 0 - 1
-    // The highest its pelvis rose once it had gone under STOOD_UP of its
-    // standing height (1 when it never went under), and where it lay at rest.
-    risen = 1.0
-    gone_down = false
+    // Once its muscles have eased out, the steps a drive acted (and on
+    // which bone first); its centre of mass's height at its first landing
+    // (once eased: before, its muscles hold it) and the most it rose over
+    // that since; its pelvis's highest at rest, of its standing height.
+    driven = 0
+    driven_bone = 0 - 1
+    landed_at = 0.0
+    has_landed = false
+    com_rise = 0.0
+    rest_pelvis = 0.0
     // The deepest any body's capsules went under the floor, any body's axis
     // (its joint to its far end: through it, past its own thickness), and
     // the capsules' deepest once at rest.
@@ -343,11 +419,22 @@ death(g: *Gaits, seed: int, speed: float, wo: *Worst) {
         if rest_at < 0 && physanim.at_rest(pa) { rest_at = k }
         physics.ragdoll_body_pose(rag, bodies)
         h = place_of(bodies, physanim.bone_named(pa, "Hips")).y / standing
-        if !gone_down && h < STOOD_UP {
-            gone_down = true
-            risen = h
+        if rest_at >= 0 && h > rest_pelvis { rest_pelvis = h }
+        // Eased out: DEATH_FALL seconds of steps behind it.
+        if ((k + 1) as float) * STEP >= character.DEATH_FALL - 0.5 * STEP {
+            count, first = drives(rag)
+            if count > 0 {
+                if driven == 0 { driven_bone = first }
+                driven = driven + 1
+            }
+            com = physics.ragdoll_center_of_mass(rag).y
+            if !has_landed && landed(rag) {
+                has_landed = true
+                landed_at = com
+            }
+            if has_landed && com - landed_at > com_rise { com_rise = com - landed_at }
+            if core.env_int("AE3D_DEATH_TRACE", 0) == 6 { println("    seed ${seed} step ${k}: drives ${count} (${first}), centre of mass ${com} m, landed ${has_landed} at ${landed_at}, pelvis ${h}") }
         }
-        if gone_down && h > risen { risen = h }
         low = 0.0 - physics.ragdoll_pose_lowest(rag, null)
         if low > under { under = low }
         rest_under = low
@@ -368,7 +455,7 @@ death(g: *Gaits, seed: int, speed: float, wo: *Worst) {
     }
     pop = metrics.meter_worst(meter, metrics.POP)
     past = pop - (own + share)
-    if core.env_int("AE3D_DEATH_TRACE", 0) == 1 { println("  seed ${seed} at ${speed} m/s: ${strength} N s on ${physics.humanoid_bone(struck)}; velocity off ${speed_off}, spin off ${spin_off}; pop ${pop} joint ${pose.name(r, metrics.meter_joint(meter, metrics.POP))} at ${metrics.meter_when(meter, metrics.POP)}, own ${own}, blow ${share}; rest at ${rest_at}; pelvis ${risen} of standing; under ${under}") }
+    if core.env_int("AE3D_DEATH_TRACE", 0) == 1 { println("  seed ${seed} at ${speed} m/s: ${strength} N s on ${physics.humanoid_bone(struck)}; velocity off ${speed_off}, spin off ${spin_off}; pop ${pop} joint ${pose.name(r, metrics.meter_joint(meter, metrics.POP))} at ${metrics.meter_when(meter, metrics.POP)}, own ${own}, blow ${share}; rest at ${rest_at}; driven ${driven} steps (bone ${driven_bone}); centre of mass ${com_rise} m over its landing; pelvis at rest ${rest_pelvis} of standing; under ${under}") }
     if wo.died == 1 || past > wo.pop_past {
         wo.pop_past = past
         wo.pop_seed = seed
@@ -376,7 +463,20 @@ death(g: *Gaits, seed: int, speed: float, wo: *Worst) {
     if rest_at < 0 { rest_at = 1000000 }
     if rest_at > wo.rest { wo.rest = rest_at }
     if rest_at < 1000000 { wo.rested = wo.rested + 1 }
-    if risen > wo.risen { wo.risen = risen }
+    if driven > 0 && wo.driven == 0 {
+        wo.driven_seed = seed
+        wo.driven_bone = driven_bone
+    }
+    wo.driven = wo.driven + driven
+    if has_landed { wo.landed = wo.landed + 1 }
+    if com_rise > wo.com_rise {
+        wo.com_rise = com_rise
+        wo.com_seed = seed
+    }
+    if rest_pelvis > wo.rest_pelvis {
+        wo.rest_pelvis = rest_pelvis
+        wo.rest_seed = seed
+    }
     if under > wo.under {
         wo.under = under
         wo.under_seed = seed
@@ -397,14 +497,15 @@ death(g: *Gaits, seed: int, speed: float, wo: *Worst) {
 
 deaths(g: *Gaits, speed: float, gait: string) {
     count = core.env_int("AE3D_DEATHS", DEATHS)
-    wo = Worst { speed_off: 0.0, spin_off: 0.0, pop_past: 0.0, rest: 0, risen: 0.0, under: 0.0, axis_under: 0.0 - 1.0, rest_under: 0.0, died: 0, rested: 0, refused: 0, pushed: 0, pop_seed: 0, speed_seed: 0, under_seed: 0, settle_object: 0.0, settle_body: 0.0, settle_seed: 0, object_off: 0.0 }
+    wo = Worst { speed_off: 0.0, spin_off: 0.0, pop_past: 0.0, rest: 0, driven: 0, driven_seed: 0, driven_bone: 0 - 1, landed: 0, com_rise: 0.0, com_seed: 0, rest_pelvis: 0.0, rest_seed: 0, under: 0.0, axis_under: 0.0 - 1.0, rest_under: 0.0, died: 0, rested: 0, refused: 0, pushed: 0, pop_seed: 0, speed_seed: 0, under_seed: 0, settle_object: 0.0, settle_body: 0.0, settle_seed: 0, object_off: 0.0 }
     seed = 1
     while seed <= count {
         death(g, seed, speed, &wo)
         seed = seed + 1
     }
     println("  ${gait}: ${wo.died} of ${count} died; velocities off the animation's at most ${wo.speed_off * 100.0}% (seed ${wo.speed_seed}), spins ${wo.spin_off * 100.0}%; the struck body pushed on by the blow ${wo.pushed} of ${count}")
-    println("  ${gait}: a joint past the drawn walk's fastest plus the blow's share at most ${wo.pop_past} rad/s (seed ${wo.pop_seed}); at rest within ${(wo.rest as float) * STEP} s (${wo.rested} of ${count}); the pelvis at most ${wo.risen * 100.0}% of standing once down")
+    println("  ${gait}: a joint past the drawn walk's fastest plus the blow's share at most ${wo.pop_past} rad/s (seed ${wo.pop_seed}); at rest within ${(wo.rest as float) * STEP} s (${wo.rested} of ${count})")
+    println("  ${gait}: once its muscles had eased out, a drive acted ${wo.driven} steps (first seed ${wo.driven_seed}, bone ${wo.driven_bone}); landed ${wo.landed} of ${count}, its centre of mass at most ${wo.com_rise * 1000.0} mm over its landing height (seed ${wo.com_seed}); at rest its pelvis at most ${wo.rest_pelvis * 100.0}% of standing (seed ${wo.rest_seed})")
     println("  ${gait}: a body's capsules ${wo.under * 1000.0} mm under the floor at most (seed ${wo.under_seed}), ${wo.rest_under * 1000.0} mm at rest; a body's axis ${wo.axis_under * 1000.0} mm under it at most (under 0: never)")
     check("${gait}: died every time, the struck body pushed on by the blow", wo.died == count && wo.pushed == count)
     check("${gait}: at the change every body moves as the animation moved it, within 5%", wo.speed_off <= SHARE && wo.spin_off <= SHARE)
@@ -418,7 +519,17 @@ deaths(g: *Gaits, speed: float, gait: string) {
     println("  ${gait}: its object at most ${wo.object_off * 1000.0} mm off the ground under its pelvis, level")
     check("${gait}: its object on the ground under its pelvis (within ${OBJECT_OFF * 1000.0} mm, level) from a quarter second after the death on, the change eased", wo.object_off <= OBJECT_OFF)
     check("${gait}: at rest, not buzzing: its object and its bodies under ${SETTLE_STEP * 1000.0} mm a step for ${(SETTLED as float) * STEP} s once at rest", wo.settle_object <= SETTLE_STEP && wo.settle_body <= SETTLE_STEP)
-    check("${gait}: never stands (its pelvis under half its standing height), and refuses a get-up and an act", wo.risen < STOOD_UP && wo.refused == count)
+    // It stays down. A pelvis is no measure of standing while the body
+    // moves: a runner pitching over its knees lifts its hips as its trunk
+    // goes down, the whole body's centre of mass falling (seed 7: the pelvis
+    // from 43% to 53% of standing while the ragdoll's potential energy fell
+    // from 287 J to 165 J). What keeps a dead body down is that nothing
+    // drives it, so its centre of mass, once it has landed, rises no more
+    // than the contacts' slop lets it; and where it comes to rest, its
+    // pelvis is lower than a kneel's.
+    check("${gait}: once its muscles have eased out (${character.DEATH_FALL} s), no drive acts: no spring, no motor turning to a speed, no anchor, no muscle; every body dynamic", wo.driven == 0)
+    check("${gait}: after its first landing its centre of mass never rises over its landing height by more than aephysics' LINEAR_SLOP (${math.LINEAR_SLOP * 1000.0} mm)", wo.landed == count && wo.com_rise <= math.LINEAR_SLOP)
+    check("${gait}: at rest its pelvis is under an upright kneel's hip height (${kneel_hip() * 100.0}% of standing, Drillis and Contini 1966), and it refuses a get-up and an act", wo.rest_pelvis < kneel_hip() && wo.refused == count)
     // Landing, a body caught under the trunk is pressed into the floor for a
     // few steps by the world's soft contacts (a forearm 29 mm under a walker
     // falling on it, seed 8), and pushed back out: printed above, not a body
