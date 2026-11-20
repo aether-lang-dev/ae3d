@@ -617,10 +617,13 @@ const BRACE_HEAD_ON = 0.7            // going at the wall this square on (the co
 // longer left the one face up and the other face down, and in
 // tests/test_falls.ae the protected head no longer met the ground slower
 // than its twin's in 29 of 30 forwards and sideways.
-// The reach is two bones solved to a point, and the trunk is not reached
-// around: across the chest to the other upper arm the forearm comes to
-// rest against the chest and the palm about 10 cm in front of the arm
-// (#700).
+// The reach goes round the body (#700, cover_search): of the arm's poses
+// within its joints' limits, the one whose capsules clear the bodies they
+// collide with and whose palm comes nearest. Two bones solved to a point
+// do not reach round the trunk: across the chest to the other upper arm the
+// forearm came to rest against the chest and the palm 0.30 m off the
+// wound, where within the limits and clear of the body it comes within
+// 0.17 m.
 const WOUND_SECONDS = 2.5
 const WOUND_IN = 0.3
 const WOUND_OUT = 0.4
@@ -638,6 +641,28 @@ const WOUND_TURN = 4.5
 const POLE_STEP = 0.0872664626
 const POLE_TURNS = 36
 const POLE_REFINE = 6
+// The covering arm's search (cover_search). At a blow, a grid over its
+// range: the upper arm's swing in COVER_RINGS rings out to its cone's edge
+// (6 * ring directions on each, 127 in all), COVER_TWISTS twists across
+// its twist's range and the elbow in COVER_BENDS steps across its own;
+// then a pattern search from the best, each coordinate stepped by the
+// grid's spacing, the steps halved COVER_HALVINGS times (to a 64th of it:
+// about 0.1 degrees of swing on a 45 degree cone) when no step betters
+// it. Each step after, the pose is followed from the last one, stepped
+// from an eighth of the grid's spacing, halved COVER_TRACK times, so it
+// moves with the body and the wound rather than jumping between basins.
+// A search is held to COVER_MOVES moves, its cost to 8 tries a move.
+// COVER_FLOATS per body it is tried against: its capsule's ends and radius.
+const COVER_RINGS = 6
+const COVER_TWISTS = 5
+const COVER_BENDS = 12
+const COVER_HALVINGS = 6
+const COVER_TRACK = 3
+const COVER_MOVES = 40
+const COVER_FLOATS = 7
+// A pose put on its limits (within_limits) reads past them by round-off:
+// so little, radians, is within.
+const COVER_ROUNDING = 0.000001
 const FOOT_LENGTH = 0.2
 const GRAVITY = 9.81
 // A target is kept LIMIT_MARGIN radians inside its joint's limits: one
@@ -734,6 +759,23 @@ const RISE_RATE = 5.5
 const DOWN_TILT = 1.0
 const DOWN_HEIGHT = 0.45
 const REST_MOVE = 0.002
+
+// A pose of a wound's covering arm (#700, cover_search): its upper arm
+// swung from its shoulder cone's centre about the axis (sx, sy, 0) of the
+// joint's frame turned onto that centre, by the length of (sx, sy), and
+// twisted `twist` about itself as the joint reads its twist (limits_past);
+// its elbow turned `bend` about its hinge from its rest (hinge_turn). And,
+// so placed, how far its capsules lie in the bodies they collide with past
+// aephysics' slop (`over`, metres summed over the pairs) and how far its
+// palm is from where it covers the wound (`off`).
+struct CoverPose {
+    sx: float
+    sy: float
+    twist: float
+    bend: float
+    over: float
+    off: float
+}
 
 struct Motion {
     ragdoll: *Ragdoll
@@ -894,6 +936,9 @@ struct Motion {
     wound_size: float                  // how hard, 0 to 1 (WOUND_FULL and past is 1)
     wound_upper: Quat                  // the holding upper arm's aim, turning toward the wound
     wound_bend: float                  // and its elbow's, the turn about the hinge from its rest (hinge_turn)
+    wound_reach: CoverPose             // the pose round the body its hand last reached for (cover_search)
+    wound_reached: bool                // whether there is one: none until the first step after a blow
+    cover_bodies: ptr                  // float[2 * MAX_BONE_COUNT * COVER_FLOATS]: what the covering arm's two bones collide with (cover_arm)
     slumping: bool                     // hurt, caught on its hands and knees, and letting go to lie
     // Body parts (#573): which are let go, each bone's lasting share of
     // its muscle, and, for a figure that follows its clip, what the clip
@@ -1005,6 +1050,7 @@ active_ragdoll(r: *Ragdoll) -> *Motion {
     m.reach = calloc(RISE_KEYS * LIMB_UPPER * REACH_FLOATS, 8)
     m.stage_lengths = calloc(RISE_KEYS, 8)
     m.now = calloc(human.MAX_BONE_COUNT * physics.POSE_STRIDE, 8)
+    m.cover_bodies = calloc(2 * human.MAX_BONE_COUNT * COVER_FLOATS, 8)
     m.part_limp = calloc(PARTS, 4)
     m.part_powered = calloc(PARTS, 4)
     m.part_strength = calloc(human.MAX_BONE_COUNT, 8)
@@ -1040,6 +1086,7 @@ motion_free(m: *Motion) {
     free(m.reach)
     free(m.stage_lengths)
     free(m.now)
+    free(m.cover_bodies)
     free(m.part_limp)
     free(m.part_powered)
     free(m.part_strength)
@@ -6621,6 +6668,7 @@ start_wound(m: *Motion, index: int, point: Vec3, impulse: Vec3, share: float) {
     if !arm_able(m, arm) { arm = other }
     if arm >= 0 && !arm_able(m, arm) { arm = 0 - 1 }
     m.wound_arm = arm
+    m.wound_reached = false
     if arm >= 0 {
         m.wound_upper = physics.ragdoll_bone_rotation(r, arm)
         m.wound_bend = elbow_bend_now(m, arm + 1)
@@ -6821,8 +6869,14 @@ pole_within_limits(m: *Motion, pose: ptr, arm: int, shoulder: Vec3, cover: Vec3,
 limits_past(m: *Motion, pose: ptr, index: int) -> float {
     bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
     if bone.parent_index < 0 { return 0.0 }
-    parent = pose_rotation(pose, bone.parent_index)
-    q = pose_rotation(pose, index)
+    return limits_past_of(m, index, pose_rotation(pose, index), pose_rotation(pose, bone.parent_index))
+}
+
+// The same, of bone `index` turned `q` in the world under a parent turned
+// `parent`.
+limits_past_of(m: *Motion, index: int, q: Quat, parent: Quat) -> float {
+    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
+    if bone.parent_index < 0 { return 0.0 }
     inside = physics.ragdoll_within_cone_of(m.ragdoll, index, q, parent, LIMIT_MARGIN)
     d = core.quat_mul(inside, core.quat_conjugate(q))
     past = 2.0 * core.acos_of(core.clampf(core.abs_of(d.w), 0.0, 1.0))
@@ -6846,10 +6900,11 @@ limits_past(m: *Motion, pose: ptr, index: int) -> float {
 
 // The holding arm on its way to the wound: the two bones solved so the
 // palm is where the hand covers it (the wrist PALM short of it along the
-// forearm the first solution gives), the elbow out to the side and down,
-// the upper arm's aim and the elbow's bend each turned toward that at
-// WOUND_TURN at most; letting go,
-// `into` (1 to 0) of the way from where the arm is.
+// forearm the first solution gives), the elbow out to the side and down;
+// where that pose lies in the body, the pose round it its search finds
+// (cover_search, #700); the upper arm's aim and the elbow's bend each
+// turned toward the one at WOUND_TURN at most; letting go, `into` (1 to 0)
+// of the way from where the arm is.
 hand_to_wound(m: *Motion, into: float, step: float) {
     r = m.ragdoll
     arm = m.wound_arm
@@ -6859,13 +6914,12 @@ hand_to_wound(m: *Motion, into: float, step: float) {
     side = core.vec3(shoulder.x - chest.x, 0.0, shoulder.z - chest.z)
     if core.v3_len(side) > 0.0001 { side = core.v3_normalize(side) }
     cover = cover_point(m, shoulder)
+    c = cover_arm(m, arm, shoulder, cover)
     pole = pole_within_limits(m, m.now, arm, shoulder, cover, core.v3_add(side, core.vec3(0.0, 0.0 - 0.5, 0.0)), false)
     solve_limb(m, m.now, arm, cover, pole)
     fore = core.quat_apply(pose_rotation(m.now, arm + 1), physics.ragdoll_bone_axis(r, arm + 1))
     solve_limb(m, m.now, arm, core.v3_sub(cover, core.v3_mul(fore, PALM)), pole)
-    most = WOUND_TURN * step
     held = within_limits(m, arm, pose_rotation(m.now, arm))
-    m.wound_upper = turn_toward(m.wound_upper, held, most)
     // The elbow turns at the same pace about its hinge, toward the bend
     // that lays the forearm nearest the solve's on the upper arm as it is
     // held (#858). The forearm's way in the world, swung there at
@@ -6877,10 +6931,476 @@ hand_to_wound(m: *Motion, into: float, step: float) {
     // and then bent 1.7 rad in 0.23 s, the forearm turning 15 rad/s while
     // the upper arm turned 5 (test_hit_reaction).
     bend, found = hinge_turn_toward(m, arm + 1, held, core.quat_apply(pose_rotation(m.now, arm + 1), physics.ragdoll_bone_axis(r, arm + 1)))
+    // The solve tried against the last step's pose round the body, the
+    // better followed; at a blow, against the arm as it is and the whole
+    // of its range.
+    best = CoverPose { sx: 0.0, sy: 0.0, twist: 0.0, bend: 0.0, over: COVER_NONE, off: COVER_NONE }
+    if found { best = cover_pose_of(m, &c, held, bend, best) }
+    if m.wound_reached {
+        p = m.wound_reach
+        within, over, off = cover_try(m, &c, p.sx, p.sy, p.twist, p.bend)
+        if within && cover_better(over, off, best.over, best.off) { best = CoverPose { sx: p.sx, sy: p.sy, twist: p.twist, bend: p.bend, over: over, off: off } }
+        if best.over < COVER_NONE {
+            best = cover_refine(m, &c, best, 0.125 * cover_swing_step(&c), 0.125 * cover_twist_step(&c), 0.125 * cover_bend_step(&c), COVER_TRACK)
+        }
+    } else {
+        best = cover_pose_of(m, &c, within_limits(m, arm, physics.ragdoll_bone_rotation(r, arm)), elbow_bend_now(m, arm + 1), best)
+        best = cover_search(m, &c, best)
+    }
+    if best.over < COVER_NONE {
+        m.wound_reach = best
+        m.wound_reached = true
+        held = cover_upper(&c, best.sx, best.sy, best.twist)
+        bend = best.bend
+        found = true
+    }
+    most = WOUND_TURN * step
+    last_upper = m.wound_upper
+    last_bend = m.wound_bend
+    m.wound_upper = turn_toward(m.wound_upper, held, most)
     if found { m.wound_bend = m.wound_bend + core.clampf(bend - m.wound_bend, 0.0 - most, most) }
-    physics.ragdoll_aim(r, arm, core.quat_slerp(physics.ragdoll_bone_rotation(r, arm), m.wound_upper, into))
+    // Never further ahead of the arm than its drive trails an aim turning
+    // at WOUND_TURN (physics.ragdoll_drive_trail): an aim that ran on while
+    // the arm was held back (on the belly) pulled it after itself all at
+    // once when it came free.
+    have = physics.ragdoll_bone_rotation(r, arm)
     now_bend = elbow_bend_now(m, arm + 1)
+    lead = physics.ragdoll_drive_trail(r, arm, WOUND_TURN)
+    lead_bend = physics.ragdoll_drive_trail(r, arm + 1, WOUND_TURN)
+    m.wound_upper = turn_toward(have, m.wound_upper, lead)
+    m.wound_bend = core.clampf(m.wound_bend, now_bend - lead_bend, now_bend + lead_bend)
+    // And clear of the body, the way there from where the arm is as well:
+    // aimed through it, or past it with the arm's turn there cutting
+    // through it, the right upper arm pressed on the belly, stuck and broke
+    // free at 9 to 14 rad/s (the asset on, test_hit_reaction).
+    m.wound_upper, m.wound_bend = cover_way(m, &c, CoverAim { upper: have, bend: now_bend, turn: lead, fold: lead_bend },
+                                            CoverAim { upper: last_upper, bend: last_bend, turn: most, fold: most }, m.wound_upper, m.wound_bend)
+    physics.ragdoll_aim(r, arm, core.quat_slerp(physics.ragdoll_bone_rotation(r, arm), m.wound_upper, into))
     hinge_turn(m, arm + 1, now_bend + (m.wound_bend - now_bend) * into)
+}
+
+// A covering arm's reach round the body (#700). Two bones solved to a
+// point take the shortest way there, and across the chest to the other
+// upper arm that way runs through the chest: the forearm came to rest on
+// it and the palm 0.30 m off the wound. The arm's poses are searched
+// instead, in its joints' own coordinates (CoverPose), so every pose
+// tried lies within the shoulder's cone and twist and the elbow's range,
+// LIMIT_MARGIN inside them as motion aims; each is scored first on how far
+// its capsules lie in the bodies they collide with (as the world pairs
+// them, ragdoll_bones_collide) past aephysics' slop, then on how far its
+// palm is from the cover point. A pose clear of the body is so always
+// taken over one in it, and of the clear ones the nearest. This is the
+// sampling that showed the figure can reach (every pose within the limits
+// and clear, the palm 0.167 m from the wound), searched rather than
+// swept: a grid and a pattern search (Hooke and Jeeves 1961, J ACM
+// 8:212-229), at a blow; each step after, the pattern search from the last
+// pose alone.
+const COVER_NONE = 1000.0
+
+// What a covering arm's poses are tried against, as the body is this step:
+// the shoulder joint's frame turned onto its cone's centre, the bones'
+// joints and capsules in their own frames, where the shoulder and the
+// cover point are, its limits, and how many bodies each of its bones
+// collides with (their capsules in m.cover_bodies, the upper arm's first).
+struct CoverArm {
+    arm: int
+    parent: Quat
+    frame: Quat
+    frame_b: Quat
+    shoulder: Vec3
+    upper_at: Vec3
+    elbow_at: Vec3
+    hinge: Vec3
+    under: Quat
+    fore_at: Vec3
+    palm: Vec3
+    upper_a: Vec3
+    upper_b: Vec3
+    upper_r: float
+    fore_a: Vec3
+    fore_b: Vec3
+    fore_r: float
+    cover: Vec3
+    twist_low: float
+    twist_high: float
+    bend_low: float
+    bend_high: float
+    swing_most: float
+    upper_count: int
+    fore_count: int
+}
+
+// Covering arm `arm` (an upper arm) as the body is in m.now, its hand
+// going to `cover` from `shoulder`.
+cover_arm(m: *Motion, arm: int, shoulder: Vec3, cover: Vec3) -> CoverArm {
+    r = m.ragdoll
+    h = physics.ragdoll_human(r)
+    up = human.bone_at(h, arm)
+    lo = human.bone_at(h, arm + 1)
+    centre = core.quat(0.0, 0.0, 0.0, 1.0)
+    cone = up.cone_axis
+    if cone.x != 0.0 || cone.y != 0.0 || cone.z <= 0.0 { centre = core.quat_from_to(core.vec3(0.0, 0.0, 1.0), core.v3_normalize(cone)) }
+    parent = pose_rotation(m.now, up.parent_index)
+    ua, ub, ur = physics.ragdoll_bone_capsule(r, arm)
+    fa, fb, fr = physics.ragdoll_bone_capsule(r, arm + 1)
+    rest = rest_hinge(m, arm + 1)
+    most = up.swing_limit
+    if up.swing_minor_limit > most { most = up.swing_minor_limit }
+    c = CoverArm {
+        arm: arm,
+        parent: parent,
+        frame: core.quat_mul(core.quat_mul(parent, up.local_frame_a.q), centre),
+        frame_b: up.local_frame_b.q,
+        shoulder: shoulder,
+        upper_at: up.local_frame_b.p,
+        elbow_at: lo.local_frame_a.p,
+        hinge: core.quat_apply(lo.local_frame_a.q, physics.ragdoll_hinge_local_axis(r, arm + 1)),
+        under: core.quat_mul(core.quat_conjugate(up.reference_frame.q), lo.reference_frame.q),
+        fore_at: lo.local_frame_b.p,
+        palm: core.v3_mul(physics.ragdoll_bone_axis(r, arm + 1), limb_far(m, arm + 1) + PALM),
+        upper_a: ua, upper_b: ub, upper_r: ur,
+        fore_a: fa, fore_b: fb, fore_r: fr,
+        cover: cover,
+        twist_low: up.twist_limit.x + LIMIT_MARGIN,
+        twist_high: up.twist_limit.y - LIMIT_MARGIN,
+        bend_low: hinge_low(m, arm + 1) + LIMIT_MARGIN - rest,
+        bend_high: hinge_high(m, arm + 1) - LIMIT_MARGIN - rest,
+        swing_most: most,
+        upper_count: 0,
+        fore_count: 0
+    }
+    // The bodies its bones collide with, where they are: not its own, nor
+    // a hand it carries.
+    o = m.cover_bodies as float[]
+    k = 0
+    while k < human.MAX_BONE_COUNT {
+        if k != arm && k != arm + 1 && physics.ragdoll_has_bone(r, k) && human.bone_at(h, k).parent_index != arm + 1 {
+            _a, _b, radius = physics.ragdoll_bone_capsule(r, k)
+            if radius > 0.0 {
+                a, b, _r = physics.ragdoll_bone_segment(r, k)
+                if physics.ragdoll_bones_collide(r, arm, k) {
+                    cover_body(o, c.upper_count, a, b, radius)
+                    c.upper_count = c.upper_count + 1
+                }
+                if physics.ragdoll_bones_collide(r, arm + 1, k) {
+                    cover_body(o, human.MAX_BONE_COUNT + c.fore_count, a, b, radius)
+                    c.fore_count = c.fore_count + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    return c
+}
+
+cover_body(o: float[], slot: int, a: Vec3, b: Vec3, radius: float) {
+    at = slot * COVER_FLOATS
+    o[at] = a.x
+    o[at + 1] = a.y
+    o[at + 2] = a.z
+    o[at + 3] = b.x
+    o[at + 4] = b.y
+    o[at + 5] = b.z
+    o[at + 6] = radius
+}
+
+// The grid's spacing in each coordinate (cover_search).
+cover_swing_step(c: *CoverArm) -> float { return c.swing_most / (COVER_RINGS as float) }
+cover_twist_step(c: *CoverArm) -> float { return (c.twist_high - c.twist_low) / ((COVER_TWISTS - 1) as float) }
+cover_bend_step(c: *CoverArm) -> float { return (c.bend_high - c.bend_low) / (COVER_BENDS as float) }
+
+// The upper arm's turn in the world at swing (sx, sy) and `twist`.
+cover_upper(c: *CoverArm, sx: float, sy: float, twist: float) -> Quat {
+    s = core.sqrt_of(sx * sx + sy * sy)
+    swing = core.quat(0.0, 0.0, 0.0, 1.0)
+    if s > 0.000000001 { swing = core.quat_rotate(s, core.vec3(sx / s, sy / s, 0.0)) }
+    rel = core.quat_mul(swing, core.quat_rotate(twist, core.vec3(0.0, 0.0, 1.0)))
+    return core.quat_normalize(core.quat_mul(core.quat_mul(c.frame, rel), core.quat_conjugate(c.frame_b)))
+}
+
+// The elbow, the upper arm turned `q`.
+cover_elbow(c: *CoverArm, q: Quat) -> Vec3 {
+    return core.v3_add(c.shoulder, core.quat_apply(q, core.v3_sub(c.elbow_at, c.upper_at)))
+}
+
+// The forearm's turn in the world, the upper arm turned `q` and the elbow
+// `bend` from its rest (as hinge_turn turns it).
+cover_fore(c: *CoverArm, q: Quat, bend: float) -> Quat {
+    return core.quat_mul(core.quat_rotate(bend, core.quat_apply(q, c.hinge)), core.quat_mul(q, c.under))
+}
+
+// How far the palm is from the cover point, the forearm turned `qf` from
+// the elbow at `elbow`.
+cover_off(c: *CoverArm, qf: Quat, elbow: Vec3) -> float {
+    return core.v3_len(core.v3_sub(core.v3_add(elbow, core.quat_apply(qf, core.v3_sub(c.palm, c.fore_at))), c.cover))
+}
+
+// How far the upper arm, turned `q`, lies in the bodies it collides with.
+cover_over_upper(m: *Motion, c: *CoverArm, q: Quat) -> float {
+    at = core.v3_sub(c.shoulder, core.quat_apply(q, c.upper_at))
+    return cover_overlap(m, 0, c.upper_count, core.v3_add(at, core.quat_apply(q, c.upper_a)), core.v3_add(at, core.quat_apply(q, c.upper_b)), c.upper_r)
+}
+
+// And the forearm, turned `qf` from the elbow at `elbow`.
+cover_over_fore(m: *Motion, c: *CoverArm, qf: Quat, elbow: Vec3) -> float {
+    at = core.v3_sub(elbow, core.quat_apply(qf, c.fore_at))
+    return cover_overlap(m, human.MAX_BONE_COUNT, c.fore_count, core.v3_add(at, core.quat_apply(qf, c.fore_a)), core.v3_add(at, core.quat_apply(qf, c.fore_b)), c.fore_r)
+}
+
+// How far the capsule from `a` to `b` of `radius` lies in `count` bodies of
+// m.cover_bodies from `first` on, summed.
+cover_overlap(m: *Motion, first: int, count: int, a: Vec3, b: Vec3, radius: float) -> float {
+    o = m.cover_bodies as float[]
+    over = 0.0
+    k = 0
+    while k < count {
+        at = (first + k) * COVER_FLOATS
+        gap = physics.segments_apart(a, b, core.vec3(o[at], o[at + 1], o[at + 2]), core.vec3(o[at + 3], o[at + 4], o[at + 5])) - radius - o[at + 6]
+        if gap < 0.0 { over = over - gap }
+        k = k + 1
+    }
+    return over
+}
+
+// Whether a pose (over_a, off_a) betters one (over_b, off_b): the less in
+// the body, then the palm the nearer.
+cover_better(over_a: float, off_a: float, over_b: float, off_b: float) -> bool {
+    return over_a < over_b || (over_a == over_b && off_a < off_b)
+}
+
+// Arm pose (sx, sy, twist, bend) tried: whether it lies within the limits,
+// and if so how far it lies in the body and its palm from the cover point.
+cover_try(m: *Motion, c: *CoverArm, sx: float, sy: float, twist: float, bend: float) -> (bool, float, float) {
+    if bend < c.bend_low || bend > c.bend_high || twist < c.twist_low || twist > c.twist_high { return false, 0.0, 0.0 }
+    q = cover_upper(c, sx, sy, twist)
+    if limits_past_of(m, c.arm, q, c.parent) > COVER_ROUNDING { return false, 0.0, 0.0 }
+    elbow = cover_elbow(c, q)
+    qf = cover_fore(c, q, bend)
+    return true, cover_over_upper(m, c, q) + cover_over_fore(m, c, qf, elbow), cover_off(c, qf, elbow)
+}
+
+// `best`, or the upper arm turned `q` with the elbow `bend` from its rest
+// (put within the elbow's range) where that betters it.
+cover_pose_of(m: *Motion, c: *CoverArm, q: Quat, bend: float, best: CoverPose) -> CoverPose {
+    rel = core.quat_mul(core.quat_conjugate(c.frame), core.quat_mul(q, c.frame_b))
+    if rel.w < 0.0 { rel = core.quat(0.0 - rel.x, 0.0 - rel.y, 0.0 - rel.z, 0.0 - rel.w) }
+    twist = 2.0 * core.atan2_of(rel.z, rel.w)
+    swing = core.quat_mul(rel, core.quat_rotate(0.0 - twist, core.vec3(0.0, 0.0, 1.0)))
+    if swing.w < 0.0 { swing = core.quat(0.0 - swing.x, 0.0 - swing.y, 0.0 - swing.z, 0.0 - swing.w) }
+    across = core.sqrt_of(swing.x * swing.x + swing.y * swing.y)
+    sx = 0.0
+    sy = 0.0
+    if across > 0.000000001 {
+        angle = 2.0 * core.atan2_of(across, swing.w)
+        sx = swing.x / across * angle
+        sy = swing.y / across * angle
+    }
+    b = core.clampf(bend, c.bend_low, c.bend_high)
+    within, over, off = cover_try(m, c, sx, sy, twist, b)
+    if within && cover_better(over, off, best.over, best.off) { return CoverPose { sx: sx, sy: sy, twist: twist, bend: b, over: over, off: off } }
+    return best
+}
+
+// At a blow: the best of `best` and a grid over the arm's range
+// (COVER_RINGS, COVER_TWISTS, COVER_BENDS), refined (cover_refine). A pose
+// is tried in the body only where it could better the best: its palm
+// nearer, or none clear yet.
+cover_search(m: *Motion, c: *CoverArm, start: CoverPose) -> CoverPose {
+    best = start
+    ring = 0
+    while ring <= COVER_RINGS {
+        angle = c.swing_most * (ring as float) / (COVER_RINGS as float)
+        count = 6 * ring
+        if ring == 0 { count = 1 }
+        j = 0
+        while j < count {
+            around = 2.0 * core.PI * (j as float) / (count as float)
+            sx = angle * core.cos_of(around)
+            sy = angle * core.sin_of(around)
+            t = 0
+            while t < COVER_TWISTS {
+                twist = c.twist_low + (c.twist_high - c.twist_low) * (t as float) / ((COVER_TWISTS - 1) as float)
+                q = cover_upper(c, sx, sy, twist)
+                if limits_past_of(m, c.arm, q, c.parent) <= COVER_ROUNDING {
+                    elbow = cover_elbow(c, q)
+                    upper_over = 0.0 - 1.0
+                    b = 0
+                    while b <= COVER_BENDS {
+                        bend = c.bend_low + (c.bend_high - c.bend_low) * (b as float) / (COVER_BENDS as float)
+                        qf = cover_fore(c, q, bend)
+                        off = cover_off(c, qf, elbow)
+                        if best.over > 0.0 || off < best.off {
+                            if upper_over < 0.0 { upper_over = cover_over_upper(m, c, q) }
+                            if best.over > 0.0 || upper_over <= 0.0 {
+                                over = upper_over + cover_over_fore(m, c, qf, elbow)
+                                if cover_better(over, off, best.over, best.off) { best = CoverPose { sx: sx, sy: sy, twist: twist, bend: bend, over: over, off: off } }
+                            }
+                        }
+                        b = b + 1
+                    }
+                }
+                t = t + 1
+            }
+            j = j + 1
+        }
+        ring = ring + 1
+    }
+    if best.over >= COVER_NONE { return best }
+    return cover_refine(m, c, best, cover_swing_step(c), cover_twist_step(c), cover_bend_step(c), COVER_HALVINGS)
+}
+
+// A pattern search from `start`: each coordinate stepped either way by its
+// step (`swing`, `twist`, `bend`), the best of the eight taken where it
+// betters the pose, the steps halved where none does, `halvings` times,
+// COVER_MOVES moves at the most.
+cover_refine(m: *Motion, c: *CoverArm, start: CoverPose, swing: float, twist: float, bend: float, halvings: int) -> CoverPose {
+    best = start
+    ds = swing
+    dt = twist
+    db = bend
+    h = 0
+    moves = 0
+    while h < halvings && moves < COVER_MOVES {
+        next = best
+        k = 0
+        while k < 8 {
+            way = 1.0
+            if k % 2 == 1 { way = 0.0 - 1.0 }
+            sx = best.sx
+            sy = best.sy
+            tw = best.twist
+            bd = best.bend
+            if k < 2 {
+                sx = sx + way * ds
+            } else if k < 4 {
+                sy = sy + way * ds
+            } else if k < 6 {
+                tw = tw + way * dt
+            } else {
+                bd = bd + way * db
+            }
+            within, over, off = cover_try(m, c, sx, sy, tw, bd)
+            if within && cover_better(over, off, next.over, next.off) { next = CoverPose { sx: sx, sy: sy, twist: tw, bend: bd, over: over, off: off } }
+            k = k + 1
+        }
+        if cover_better(next.over, next.off, best.over, best.off) {
+            best = next
+        } else {
+            ds = 0.5 * ds
+            dt = 0.5 * dt
+            db = 0.5 * db
+            h = h + 1
+        }
+        moves = moves + 1
+    }
+    return best
+}
+
+// The angle between turns `a` and `b`, radians.
+cover_turn(a: Quat, b: Quat) -> float {
+    d = core.quat_mul(a, core.quat_conjugate(b))
+    return 2.0 * core.acos_of(core.clampf(core.abs_of(d.w), 0.0, 1.0))
+}
+
+// A pose an aim is held near: a turn of the upper arm in the world and a
+// bend of the elbow, and how far from them an aim may turn (`turn`) and
+// bend (`fold`).
+struct CoverAim {
+    upper: Quat
+    bend: float
+    turn: float
+    fold: float
+}
+
+// The pose halfway along the arm's turn from (`from`, `from_bend`) to
+// (`q`, `bend`), as its drive turns it there: how far it lies in the body.
+cover_over_way(m: *Motion, c: *CoverArm, from: Quat, from_bend: float, q: Quat, bend: float) -> float {
+    mid = core.quat_normalize(core.quat_slerp(from, q, 0.5))
+    mid_bend = 0.5 * (from_bend + bend)
+    return cover_over_upper(m, c, mid) + cover_over_fore(m, c, cover_fore(c, mid, mid_bend), cover_elbow(c, mid))
+}
+
+// The larger of `a` and `b`.
+cover_larger(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// A covering arm's aim this step, its upper arm `upper` and its elbow
+// `bend`, held within its reach of where the arm is (`now`) and of the
+// last step's aim (`last`): as it is where it, and the way to it from
+// where the arm is, lie clear of the body; where not, of the poses within
+// those reaches, the one whose way lies least in the body, and of those
+// the nearest it. The arm goes round the body rather than into it. The
+// same pattern search as cover_refine's, from the aim, each coordinate
+// stepped by the last aim's reach and halved COVER_TRACK times.
+cover_way(m: *Motion, c: *CoverArm, now: CoverAim, last: CoverAim, upper: Quat, bend: float) -> (Quat, float) {
+    q = within_limits(m, c.arm, upper)
+    b = core.clampf(bend, c.bend_low, c.bend_high)
+    start = cover_pose_of(m, c, q, b, CoverPose { sx: 0.0, sy: 0.0, twist: 0.0, bend: 0.0, over: COVER_NONE, off: COVER_NONE })
+    if start.over >= COVER_NONE { return upper, bend }
+    start_in = start.over + cover_over_way(m, c, now.upper, now.bend, q, b)
+    if start_in <= 0.0 { return upper, bend }
+    // Each reach at least the aim's own.
+    now_turn = cover_larger(now.turn, cover_turn(q, now.upper))
+    now_fold = cover_larger(now.fold, core.abs_of(b - now.bend))
+    last_turn = cover_larger(last.turn, cover_turn(q, last.upper))
+    last_fold = cover_larger(last.fold, core.abs_of(b - last.bend))
+    best = start
+    best_in = start_in
+    best_far = 0.0
+    step = last.turn
+    h = 0
+    moves = 0
+    while h < COVER_TRACK && moves < COVER_MOVES {
+        next = best
+        next_in = best_in
+        next_far = best_far
+        k = 0
+        while k < 8 {
+            way = 1.0
+            if k % 2 == 1 { way = 0.0 - 1.0 }
+            sx = best.sx
+            sy = best.sy
+            tw = best.twist
+            bd = best.bend
+            if k < 2 {
+                sx = sx + way * step
+            } else if k < 4 {
+                sy = sy + way * step
+            } else if k < 6 {
+                tw = tw + way * step
+            } else {
+                bd = bd + way * step
+            }
+            if core.abs_of(bd - now.bend) <= now_fold && core.abs_of(bd - last.bend) <= last_fold {
+                aim = cover_upper(c, sx, sy, tw)
+                if cover_turn(aim, now.upper) <= now_turn && cover_turn(aim, last.upper) <= last_turn {
+                    within, over, off = cover_try(m, c, sx, sy, tw, bd)
+                    if within {
+                        inside = over + cover_over_way(m, c, now.upper, now.bend, aim, bd)
+                        far = cover_turn(aim, q) + core.abs_of(bd - b)
+                        if cover_better(inside, far, next_in, next_far) {
+                            next = CoverPose { sx: sx, sy: sy, twist: tw, bend: bd, over: over, off: off }
+                            next_in = inside
+                            next_far = far
+                        }
+                    }
+                }
+            }
+            k = k + 1
+        }
+        if cover_better(next_in, next_far, best_in, best_far) {
+            best = next
+            best_in = next_in
+            best_far = next_far
+        } else {
+            step = 0.5 * step
+            h = h + 1
+        }
+        moves = moves + 1
+    }
+    return cover_upper(c, best.sx, best.sy, best.twist), best.bend
 }
 
 // `from` turned toward `to` by `most` radians at the most.
