@@ -2,8 +2,7 @@
 
 A figure's ragdoll following its animated pose, and how much of what is drawn comes from the bodies: the struck parts given to physics and eased back, a shove stepped out, a fall on the figure's own bodies, a get-up into a clip, a death. The modules are `ae3d.physics` (the ragdoll), `ae3d.physanim` (per-body modes and weights, #858) and the character's calls on them (`ae3d.character`, #859, #861). The program is [`examples/docs/physical.ae`](../../examples/docs/physical.ae).
 
-Three parts of this layer are changing on other branches; each section says what is on this head and where the change is:
-- **the physics asset** (bodies, joints, ranges, masses): #858;
+The physics asset (#858: further bodies, their masses and drives) is on this head and off by default ([below](#the-physics-asset)). Two parts of this layer are changing on other branches; each section says what is on this head and where the change is:
 - **balance** (a shoved figure correcting with its legs): #1025;
 - **pair get-ups** (two figures getting up side by side): #835.
 
@@ -13,23 +12,50 @@ Three parts of this layer are changing on other branches; each section says what
 
 On this head a person is aephysics's twelve bodies (`Hips`, `Spine`, `Chest`, `Neck`, `ShoulderL`, `ElbowL`, `ThighL`, `KneeL` and the right's), and two fitted feet (`FootL`, `FootR`) on a world that gives its ragdolls ankles (`physics.physics_set_ankles`, or `AE3D_ANKLES=1` for every world; #709). Without them the shins end in capsules; ankles become the default once #858 lands. `character.physical(c)` puts them on a character (`physanim.attach` under it); `character.hit` and `knock` put them on at the first blow if not.
 
-### The physics asset: masses and ranges
+### The physics asset
 
-**Changing in #858.** On branch `agent/asset` (not on this head, opt in with `AE3D_ASSET_BONES=1` there) the asset gains clavicle and twist bodies, masses by segment from de Leva (1996, "Adjustments to Zatsiorsky-Seluyanov's segment inertia parameters", J Biomech 29(9)), and per-body joints; what follows is this head.
+The physics asset (#858) is off by default: `physics.physics_set_asset_bones(p, bones, twist)` turns it on for the ragdolls a world fits from then on, or `AE3D_ASSET_BONES=1` for every world (`AE3D_ASSET_TWIST=1` adds aephysics' twisting elbows and knees, a hinge read as a locked cone). Off, every figure is built and steps as before. On, a ragdoll has aephysics' `MAX_BONE_COUNT` slots, and a slot its rig has no bone for has no body; every loop over a ragdoll's bones asks `physics.ragdoll_has_bone`.
+
+**The bodies it adds**, each put on its rig bone (`human_fit_bone`), its capsule ending on the bone's tail:
+- the head, below the neck (Unreal's `head`, Mixamo's `mixamorig:Head`, the engine's `Head`);
+- each clavicle, the bone an upper arm hangs from when that is below the chest and not the chest itself (Unreal's `clavicle_l`, Mixamo's `LeftShoulder`);
+- each hand, below its forearm (`hand_l`, `LeftHand`, `mixamorig:LeftHand`, the engine's `WristL`, Quaternius' `Hand.L`);
+- `spine_02`, the bone between `spine_01` and the chest, when the chest is not `spine_01`'s child.
+
+The UE5 mannequin has all seven. The engine's own rig (the box man) hangs its arms from its chest and its chest from its one spine bone, so it gains the head and the hands only. `tests/test_ragdoll_fit.ae` with the asset on, 2026-11-20: the box man has 20 slots with ankles or without, and stands three seconds `POWERED` on soles 1.72 mm off level at most.
+
+**Masses** are de Leva's segment shares (1996, "Adjustments to Zatsiorsky-Seluyanov's segment inertia parameters", J Biomech 29(9)): a hand takes 0.61% of the body from its forearm's 2.23%; the head and the neck, `spine_01` and `spine_02`, and the chest and the clavicles split their segment's share by their built mass. The figure's height is read to the head body's crown where it has one. `tests/test_physanim.ae` with the asset on, 2026-11-20: the mannequin's bodies weigh 76.41 kg at 1.82 m, a body-mass index of 23 within 1% (69.74 kg at 1.74 m with the asset off).
+
+**Capsules fitted to the flesh.** With the asset on, each arm bone's capsule is fitted round the flesh skinned to it: half the thicker way across, the flesh's length along the bone, centred on it. Its girth is the flesh's within a quarter of its length of its middle (the shaft, not the joints' bulges), and all of the flesh's on a mesh with no vertices there (the box man's boxes). Off, the arms keep the reference's capsules.
+
+**Drives.**
+- *The spine in series.* `spine_02` splits the twelve's joint between the lower spine and the chest in two. The chest's joint carries what it carried in the twelve and keeps its muscle (250 N m); the joint under it carries all of that and its own body besides, further from the joint, so `motion.bone_muscle` gives it the chest's muscle times the inertia it carries over the chest joint's (`physics.ragdoll_carried_inertia`, about each joint in the reference pose). At the chest's 250 N m the lower joint gave first and bent to its limit.
+- *Anchors per kilogram.* aephysics' anchor is a spring on its body alone, its hertz normalised by that body's mass, so a body the asset split off (`spine_02`, the head, a clavicle, a hand) held less against the same hanging load. Each body is held per kilogram as the twelve's body it came from was: by the square root of its carried mass over its own, against that body's carried mass over its whole (the stiffness goes with the hertz squared). A body nothing was split from keeps its hertz exactly. `tests/test_physanim.ae`, 2026-11-20, struck alike after the hold: with the asset on the soft trunk's chest 6.83 degrees off its animation at most and 2.80 at the end (bound 3), the firm chest's 1.67; off, 12.57, 1.56 and 1.29.
+- *The elbow's hinge met in the drive target*, with the asset on or off. Each upper arm's target is rolled about its own line, shoulder to elbow, so the elbow bends about its joint's hinge where the take has the forearm (`arm_on_hinge`): of the two rolls that lay the hinge in the take's bend, the lesser, under a quarter turn, eased in over the elbow's carrying angle (`ELBOW_CARRY`, 0.2 rad). The elbow and the wrist land where the take has them, and the take stays as authored: a capture's humerus roll is the least reliable part of an arm, and an elbow is a hinge. `ragdoll_animation_pose` reads each body where its anchor is driven. 2026-11-20, asset off: `tests/test_combat_takes.ae` passes (every bone within 2 degrees of its source); in `tests/test_deaths.ae` the bodies spin at the change 0.057% (walking) and 0.135% (running) off the animation's.
+
+**aephysics at `c1b62ae`** (`deps/aephysics`) brought:
+- limit rows (cone, twist, lock) built again where the bodies are each sub-step (aephysics#210): a limb swinging fast overruns its cone by at most 0.69 rad at 4 sub-steps instead of 1.25 (aephysics' measure); an elliptical cone (the ankle's) pushes along the normal at the nearest point of its rim;
+- a parallel joint's cap that is the torque it applies (aephysics#211): before, it capped the half angle's rows and applied about half;
+- every joint's frames meeting at the rest, and the published shoulder and hip rotations in the table below (aephysics#201, #202, #205);
+- two world options, `loaded_contacts` (ground contacts sized to the load they carry) and `loaded_limits` (a joint holding up more than its own bodies given a limit spring sized for that load), both off by default and left off here; #1025 measures them. With both off every result is the same to the bit as before them.
+
+**The balance assist** is the pelvis's parallel joint, ae3d's only one given a cap. It applies at most `FULL_ASSIST`, 600 N m, at strength 1, and a body's whole balance is its weight about 0.2 m (`ASSIST_REACH`). These were measured as caps of 1200 N m and m g 0.4 when the joint applied about half its cap; they are what those caps applied. 2026-11-20, asset off: `tests/test_ragdoll_mass.ae` reads 147.15 N m for 75 kg (m g 0.2), under the 600; in `tests/test_stagger.ae` a 1.3 m/s shove stands after 5 steps; in `tests/test_settle.ae` 3 of 60 first shoves fell and the second side shove felled 0 of the 57 that stood.
+
+**Open with the asset on** (2026-11-20): `tests/test_crawl.ae` fails (struck from behind it crawls 1.48 m in 10 s against 2 to 4.5; from its left 13 of 55 crawl against at least 28), and `tests/test_deaths.ae` fails its ground check (a body's axis reaches the floor, 0 mm, walking and running).
 
 - **Mass.** A person's bodies weigh `physics.person_mass(height)`: a body-mass index of 23, the middle of the healthy range, at the figure's standing height. `physanim.set_mass` gives a game's own weight. `tests/test_physanim.ae` holds the bodies to that mass within 1%; dressed in place they had kept the reference human's densities, half a person.
-- **Ranges** are `aephysics.human`'s, measured on the fitted shape (forward the way its toes point, up from the pelvis to the neck). The code names no published source for them; asking upstream for sourced values (AAOS 1965; Greene and Heckman 1994) is aephysics#201 and #205, raised from #858 and #1026.
+- **Ranges** are `aephysics.human`'s, measured on the fitted shape (forward the way its toes point, up from the pelvis to the neck). The shoulder's and the hip's rotations are published values (American Academy of Orthopaedic Surgeons 1965; Greene and Heckman 1994; aephysics#201, #205); the rest name no source.
 
-| joint | range on this head (degrees) |
+| joint | range (degrees) |
 |---|---|
-| shoulder | a 120 cone leaning forward, down and out; twist 60 either way |
-| hip | flexion 125, extension 25, abduction 45, adduction 30 |
+| shoulder | a 120 cone leaning forward, down and out; rotation 70 inward, 90 outward |
+| hip | flexion 125, extension 25, abduction 45, adduction 30; rotation 45 either way |
 | knee | 0 to 150, twist 10 |
 | elbow | 0 to 145, forearm twist 80 either way (aephysics#190) |
 | ankle (fitted feet) | plantar 50, dorsal 35, 15 to either side, sole roll 15 |
 | wrist | flexion 75, extension 65, deviation 27.5, twist 10 |
 | head on neck | flexion 25, extension 35, tilt 20, turn 60 |
-| clavicle (aephysics, used by the asset on `agent/asset`) | elevation 40, depression 10, protraction 20, rotation 20 |
+| clavicle (a body only with the asset) | elevation 40, depression 10, protraction 20, rotation 20 |
 
 The neck's stiffness against published head-neck data, and blows that land in one step, are #1023 (sources gathered there: McGill, Jones, Bennett and Bishop 1994; Fard, Ishihara and Inooka 2004; Siegmund, Sanderson, Myers and Inglis 2003; Portero et al. 2015; Happee et al. 2017).
 
@@ -144,6 +170,8 @@ Got up under the plaza's car before step 4, its capsule was pushed out 0.85 to 1
 
 `tests/test_knockdowns.ae` knocks the mannequin down over 100 seeds and holds each get-up to the clip's own: up within 0.5 s of coming to rest, no joint past the clip's own fastest, no falling again, the capsule under the pelvis. Measured on 2026-11-06 (#859): up within 0.217 s of rest at worst (0.185 mean), 0 of 100 falling again; the capsule within 0.08 mm of the pelvis on 2026-11-09 (#859, commit `19a0c6da` on a branch since landed).
 
+**The knee's side** (#858). The live leg solve holds a knee from bending back past straight. It read the knee's forward side from the thigh's way crossed with the hinge's axis, taken off the line from hip to goal; kneeling, the thigh stands square to that line and the cross product lies along it, so its part off the line passed through zero between two frames, a clip's knee bent 2.2 rad read as bent back, and the solve threw it 43 cm to the other side (seed 67, landing 3, its right foot drawn turning 46.08 rad/s against `LayToIdle`'s own fastest, 26.55). With the knee at b off the line (unit `line`, hinge axis n), the bones' turn about the hinge is (b x line) . n times the line's length, so the knee bends forward exactly while b . (line x n) > 0, however far it bends; `hinge_side` in `ae3d.ikrig` gives line x n, and the clamp reads it. The hinge's 1% pull toward its side for a limb the clip has nearly straight still reads the thigh's way: the two agree as the limb straightens. `tests/test_knockdowns.ae`, 2026-11-20: that foot turns 19.27 rad/s at the most; all 12 checks pass, the 500 landings swept a joint 1.01 cm under the floor at the worst (seed 39, landing 1) and no joint past the clip's own fastest (-0.281 rad/s at the most, seed 49, landing 2).
+
 ### Two figures getting up together
 
 **Changing in #835.** On this head, two figures lying against each other get up one after the other: each way up is planned against what is near it, the clearer goes first, and the other waits while its way would cross the first's (`character.get_up`'s wait). `tests/test_get_up_pair.ae` on 2026-11-19 at `bea4c991`, gaps of 0.1 and 0.2 m, turned 0, a quarter and a half, told in either order: 0 s drawn inside each other in every layout (from 0.55 s and 7.3 cm before #835), up after 1.7 to 3.45 s (the get-up itself 1.53 s), the second waiting up to 1.77 s; planning 4.7 to 41 ms a figure on a shared machine. Taking the snapshot off the main thread, the riser pushing the lying ragdoll aside, and a time bound judged against each layout's physical minimum are on branch `agent/toes`.
@@ -158,7 +186,12 @@ at = behaviour.object_position(o)
 character.die(hero, core.vec3(0.0, 0.0, 0.0 - 50.0), core.vec3(at.x, at.y + 1.3, at.z))   // a ragdoll for good
 ```
 
-`tests/test_deaths.ae` holds it.
+`tests/test_deaths.ae` holds it, walking and running deaths alike (#858, #859), to what a body nothing drives can do:
+- once its muscles have eased out (`character.DEATH_FALL`) no drive acts: no spring, no motor turning to a speed, no anchor, no muscle, every body dynamic;
+- after it lands (a body other than the calves and feet within aephysics' `LINEAR_SLOP`, 5 mm, of the ground) its centre of mass never rises over its landing height by more than KE / (M g) plus `LINEAR_SLOP`, KE its bodies' kinetic energy the step it lands (1/2 m v^2 + 1/2 w . (I w) each), M their mass: its joints and contacts only take energy out, so its potential energy can grow by at most what it landed with;
+- at rest its pelvis is under an upright kneel's hip height, (0.530 - 0.285) / 0.530 = 46.2% of standing (Drillis and Contini 1966).
+
+2026-11-20, asset off: no drive acts in 16 of 16 deaths; the centre of mass rose 0 mm in every walking death and at most 28.0 mm running (seed 2, which lands moving 3.5 m/s and rolls up over its pelvis, of the 731.3 mm its landing allows); at rest the pelvis at most 41.95% of standing walking (seed 3), 23.93% running (seed 7).
 
 ## Injuries and joint failure
 
@@ -174,7 +207,7 @@ character.die(hero, core.vec3(0.0, 0.0, 0.0 - 50.0), core.vec3(at.x, at.y + 1.3,
 |---|---|---|
 | eight people walking, a step with their ragdolls against without | 0.822 against 0.295 ms: 0.066 ms a figure (bound 0.5) | `test_physanim`, 2026-11-19, `bea4c991`, shared machine |
 | a figure's physical animation, memory | 0.27 MB | `bench_animlod`, the same run |
-| eight walkers a step with the asset off / on / on with twist bodies | 1.021 / 1.195 / 1.167 ms | #858 on `agent/asset`, 2026-11-18 (not this head) |
+| eight walkers a step with the asset off / on / on with twist bodies | 1.021 / 1.195 / 1.167 ms | #858, 2026-11-18 |
 | a pair get-up's plan for one way | 3.7 ms; about 9 ways a look | #835, 2026-11-19, `agent/toes` |
 
 ## The frozen active ragdoll: `ae3d.motion`
