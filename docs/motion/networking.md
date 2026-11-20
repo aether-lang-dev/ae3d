@@ -72,7 +72,7 @@ Late joins and resyncs are exact only if two peers given the same state step to 
 
 ### Canonical contact order
 
-**Changing in #1030.** Two figures tumbling against each other begin contacts in the same step, and aephysics began them in an order that depended on how its broadphase found them, so a joiner laid exactly could part from the host after many seconds (a join found 6.5 cm apart after 10 s of tumbling). #1030 gives aephysics a canonical begin order (bodies keyed figure times 64 plus bone, snapshot version 6); on branch `agent/asset` a tumbling join is bit for bit over all 719 ticks, and parts at tick 593 with the option off. It is not on this head.
+Two figures tumbling against each other begin contacts in the same step, and aephysics began them in an order that depended on how its broadphase found them, so a joiner laid exactly could part from the host after many seconds (a join found 6.5 cm apart after 10 s of tumbling). Since #1030 every world holding a netanim figure turns on aephysics' canonical begin order: each figure's ragdoll bodies are keyed by its place among the figures times 64 plus the bone (`physics.ragdoll_set_order_keys`, at its making or at the first blow that puts a ragdoll on it), and `physics.rigidbody_set_order_key` keys anything else a game makes in another order on another peer. The order travels in the snapshot (aephysics' snapshot version 6 brought it; at the pinned aephysics they are version 9). `test_net_anim` joins a client after 5 s of a knocked down figure struck tumbling over the ground every 40 ticks, then plays 11 s more: all 719 ticks are the same to the bit; with the option off it parts at tick 593.
 
 ## Costs
 
