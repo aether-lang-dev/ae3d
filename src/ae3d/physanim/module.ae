@@ -51,6 +51,7 @@ import std.heap
 import std.list
 import std.string
 import aephysics.human
+import aephysics.dynamics
 import ae3d.core
 import ae3d.engine
 import ae3d.behaviour
@@ -64,7 +65,7 @@ exports (
     set_weight, weight_of, hit, hit_count, set_hit_times, HIT_HOLD, HIT_RECOVER, set_hit_spread, HIT_SPREAD, HIT_LEAST, share_of, give_of, muscle_of,
     MODE_KINEMATIC, MODE_DRIVEN, MODE_SIMULATED, set_mode, mode_of, profile_add, profile_find, profile_set, profile_set_below, profile_set_hit,
     apply_profile, profiles_read, profile_count, release, retake, released, error,
-    go_limp, limp, at_rest, LIMP_FALL, REST_SPEED, knock, falling, down,
+    go_limp, limp, at_rest, LIMP_FALL, REST_SPEED, knock, falling, down, felt, struck_at, startled_at, reached_at, TONE, BRACED, STARTLE_AFTER, STARTLE_G,
     state_size, state_write, state_read
 )
 
@@ -112,6 +113,44 @@ const REACH_DOWN = 0.7
 const REACH_STRENGTH = 5.0
 const TUCK = 0.8
 const FALL_IN = 0.15
+// A conscious knockdown (knock `awake`, #1038): a person struck is
+// neither a statue nor a puppet with its strings cut. Its muscles keep a
+// tone, TONE of their strength, as a person's at rest do: under a tenth of
+// the most they can give (drivers' EMG under 5% of a maximal contraction
+// for women and 9% for men, at ease; Osth, Olafsdottir, Davidsson and
+// Brolin 2013, Stapp Car Crash Journal 57, SAE 2013-22-0001). A blow
+// startles it STARTLE_AFTER on (Landis and Hunt 1939's startle pattern,
+// about 100 ms through the reticulospinal path, Yeomans and Frankland
+// 2001; the same drivers' muscles answered a sudden pull of the belt 71 to
+// 176 ms after it), and from then it holds itself BRACED: a quarter, as
+// passengers after a sudden sideways pull averaged about 24% of a maximal
+// contraction over 38 muscles, the arms' among them (Ghaffari et al. 2019,
+// Traffic Injury Prevention 20 sup1), within the 20 to 60% Ejima et al.
+// 2012's volunteers braced to. Held at that, its elbows stay part bent as they were
+// drawn, carried by the trunk, as the arms of struck pedestrians are in
+// reconstructions (Simms and Wood 2009, Pedestrian and Cyclist Impact,
+// ch. 7), rather than slamming from stop to stop. Its arms reach for the
+// ground only once it is startled and coming down (the protective
+// extension as the body descends; Simms and Wood 2009; Hsiao and
+// Robinovitch 1998, J Biomech 31, the arms' reach common to unexpected
+// falls). What startles it is a blow: one given through the game (hit),
+// or felt as a jolt, the whole body's centre of mass accelerated past
+// STARTLE_G times gravity over a step, besides gravity's own: more than a
+// person's own legs give it, which carry 1 g standing and less buckling.
+// Reaching, the elbow is held bent REACH_ELBOW radians (20 degrees), not
+// locked straight: people arresting a fall on their hands meet the ground
+// with the elbow flexed and go on flexing it to absorb the landing
+// (DeGoede and Ashton-Miller 2002, J Biomech 35, "Fall arrest strategy
+// affects peak hand impact force in a forward fall"), and ae3d.motion's
+// brace gives its elbow as much (BRACE_ELBOW 0.35).
+const REACH_ELBOW = 0.35
+// Radians inside a joint's limits a reach is aimed at the most, as
+// ae3d.motion aims within them (its LIMIT_MARGIN).
+const LIMIT_MARGIN = 0.05
+const TONE = 0.1
+const BRACED = 0.25
+const STARTLE_AFTER = 0.1
+const STARTLE_G = 3.0
 
 // A person's bodies' gives, newton seconds (a blow that lets the body go
 // wholly), and muscles, newton metres (what drives a body let go of in
@@ -240,6 +279,14 @@ struct Physanim {
     low_steps: int                 // steps its pelvis has been within GROUNDED of its lowest point
     caught_steps: int              // steps its trunk has gone slower than CAUGHT_SPEED, once a hand is down
     trunk_still: int               // steps its pelvis and chest have gone slower than REST_SPEED, let go wholly
+    drives: ptr                    // float[count]: the muscle each body is driven by now, let go wholly (drive)
+    awake: bool                    // knocked awake (#1038): toned, startled, braced (knock)
+    struck_t: float                // knocked awake: seconds into the fall a blow met it, -1 none yet
+    startled_t: float              // and it startled, -1 not yet
+    reached_t: float               // and its arms began to reach, -1 not yet
+    com: Vec3                      // its centre of mass at the step before, and its velocity then (a jolt)
+    com_v: Vec3
+    com_steps: int                 // steps of the two known
 }
 
 // A figure's ragdoll on animator `a`'s figure, every body on the animation
@@ -306,6 +353,10 @@ attach(e: *Engine, a: *Animator) -> *Physanim {
     pa.ease_q = calloc(n * 4, 8)
     pa.ease_p = calloc(n * 3, 8)
     pa.ease_t = calloc(n, 8)
+    pa.drives = calloc(n, 8)
+    pa.struck_t = 0.0 - 1.0
+    pa.startled_t = 0.0 - 1.0
+    pa.reached_t = 0.0 - 1.0
     pa.spread = HIT_SPREAD
     pa.least = HIT_LEAST
     find_parents(pa)
@@ -367,6 +418,7 @@ physanim_free(pa: *Physanim) {
     free(pa.ease_q)
     free(pa.ease_p)
     free(pa.ease_t)
+    free(pa.drives)
     i = 0
     while i < list.size(pa.profiles) {
         p = list.get_raw(pa.profiles, i) as *Profile
@@ -518,6 +570,7 @@ hit(pa: *Physanim, k: int, point: Vec3, impulse: Vec3) {
     if pa.limp {
         physics.ragdoll_apply_impulse(r, k, impulse, point)
         pa.hits = pa.hits + 1
+        if core.v3_len(impulse) > 0.0 { felt(pa) }
         return
     }
     pelvis = bone_named(pa, "Hips")
@@ -936,7 +989,7 @@ go_limp(pa: *Physanim, seconds: float) -> bool {
     while k < pa.count {
         held = 0.0
         if seconds > 0.0 { held = (pa.muscles as float[])[k] }
-        physics.ragdoll_set_bone_drive(r, k, held)
+        drive(pa, k, held)
         k = k + 1
     }
     k = 0
@@ -968,25 +1021,95 @@ limp(pa: *Physanim) -> bool { return pa != null && pa.limp }
 // on REACH_STRENGTH times its muscle, the head tucked away from the fall,
 // coming in over FALL_IN as ae3d.motion's protective fall does; so its
 // hands meet the ground first and take the trunk and head down slower.
-// Knocked again while down, the blow alone (hit). False as go_limp is.
-knock(pa: *Physanim, seconds: float, protect: bool) -> bool {
+// `awake` (#1038), it falls as a person conscious does, protecting itself
+// whatever `protect` says: the rest of it on TONE of its muscle rather
+// than all of it, BRACED once a blow has startled it, its reach waiting
+// for the startle and for it to come down (conscious_step), the upper arm
+// aimed within the shoulder's limits and the elbow held bent (reach_arm),
+// and landed, each muscle eased out from what it held. Not the default
+// yet: over test_balance's 24 blows it brings the head down slower than
+// the full-muscle reach (1.11 m/s against 1.62) but the chest faster (2.06
+// against 1.35, a full ragdoll's 1.49), its arms propping the chest and
+// then folding as the reach lets go: the lowering of #1058. Without either,
+// every body but the legs holds the pose drawn on its whole muscle, as
+// before. Fully limp, as a death, is go_limp's. Knocked again while down,
+// the blow alone (hit). False as go_limp is.
+knock(pa: *Physanim, seconds: float, protect: bool, awake: bool = false) -> bool {
     if !go_limp(pa, seconds) { return false }
     pa.falling = true
-    pa.protect = protect
+    pa.protect = protect || awake
+    pa.awake = awake
     pa.fall_t = 0.0
     pa.low_steps = 0
     pa.caught_steps = 0
     pa.trunk_still = 0
+    pa.struck_t = 0.0 - 1.0
+    pa.startled_t = 0.0 - 1.0
+    // A reach that does not wait (protect alone) begins with the fall.
+    pa.reached_t = 0.0
+    if awake { pa.reached_t = 0.0 - 1.0 }
     r = pa.ragdoll as *Ragdoll
-    k = 1
-    while k < pa.count {
-        drive = (pa.muscles as float[])[k]
-        if is_leg(k) { drive = drive * FALL_LEGS }
-        physics.ragdoll_set_bone_drive(r, k, drive)
-        k = k + 1
-    }
+    pa.com = physics.ragdoll_center_of_mass(r)
+    pa.com_v = body_momentum(pa)
+    pa.com_steps = 1
+    share = 1.0
+    if awake { share = TONE }
+    toned(pa, share)
     return true
 }
+
+// Every body but the pelvis on `share` of its muscle, the legs on
+// FALL_LEGS at the most (knock).
+toned(pa: *Physanim, share: float) {
+    k = 1
+    while k < pa.count {
+        held = (pa.muscles as float[])[k] * share
+        if is_leg(k) { held = (pa.muscles as float[])[k] * FALL_LEGS }
+        drive(pa, k, held)
+        k = k + 1
+    }
+}
+
+// Body `k` driven by `torque` newton metres, and kept: what its muscle
+// eases out from once it has landed (limp_step).
+drive(pa: *Physanim, k: int, torque: float) {
+    (pa.drives as float[])[k] = torque
+    physics.ragdoll_set_bone_drive(pa.ragdoll as *Ragdoll, k, torque)
+}
+
+// The bodies' momentum over their mass: the centre of mass's velocity.
+body_momentum(pa: *Physanim) -> Vec3 {
+    r = pa.ragdoll as *Ragdoll
+    sum = core.vec3(0.0, 0.0, 0.0)
+    total = 0.0
+    k = 0
+    while k < pa.count {
+        if has(pa, k) {
+            m = physics.ragdoll_bone_mass(r, k)
+            v, _s = physics.ragdoll_bone_velocity(r, k)
+            sum = core.v3_add(sum, core.v3_mul(v, m))
+            total = total + m
+        }
+        k = k + 1
+    }
+    if total <= 0.0 { return sum }
+    return core.v3_mul(sum, 1.0 / total)
+}
+
+// A blow felt by a knocked figure still going down (#1038): one a contact
+// gave already (a car's, told by its hit event), so nothing is pushed. A
+// conscious one (knock, awake) is startled by the first, STARTLE_AFTER
+// on. A blow through hit is felt too; a jolt of the whole body is read by
+// itself (conscious_step).
+felt(pa: *Physanim) {
+    if pa != null && pa.limp && pa.falling && pa.struck_t < 0.0 { pa.struck_t = pa.fall_t }
+}
+
+// Seconds into the fall a figure knocked awake (#1038) was met
+// by a blow, startled, and began to reach; -1 for not (yet).
+struck_at(pa: *Physanim) -> float { return pa.struck_t }
+startled_at(pa: *Physanim) -> float { return pa.startled_t }
+reached_at(pa: *Physanim) -> float { return pa.reached_t }
 
 // Whether it is going down, knocked (knock), not yet landed.
 falling(pa: *Physanim) -> bool { return pa != null && pa.limp && pa.falling }
@@ -1029,9 +1152,46 @@ fall_step(pa: *Physanim, dt: float) {
         pa.falling = false
         pa.fallen = 0.0
         physics.ragdoll_clear_aims(r)
+        // Awake, its muscles ease out from what they hold, a reaching arm's
+        // from its whole muscle (limp_step).
+        k = 1
+        while k < pa.count {
+            if (pa.drives as float[])[k] > (pa.muscles as float[])[k] { drive(pa, k, (pa.muscles as float[])[k]) }
+            k = k + 1
+        }
         return
     }
-    if pa.protect { protect_step(pa) }
+    if pa.awake {
+        conscious_step(pa, dt)
+    } else if pa.protect {
+        protect_step(pa)
+    }
+}
+
+// A conscious knockdown's step (#1038): a blow felt as a jolt of the whole
+// body (STARTLE_G past gravity) or given through hit; startled
+// STARTLE_AFTER on, braced from then (BRACED); and once startled, or with
+// no blow at all, reaching as it comes down.
+conscious_step(pa: *Physanim, dt: float) {
+    r = pa.ragdoll as *Ragdoll
+    at = physics.ragdoll_center_of_mass(r)
+    if dt > 0.0 {
+        v = core.v3_mul(core.v3_sub(at, pa.com), 1.0 / dt)
+        if pa.com_steps >= 2 && pa.struck_t < 0.0 {
+            g = physics.physics_gravity(physics.of(pa.engine as *Engine))
+            jolt = core.v3_sub(core.v3_mul(core.v3_sub(v, pa.com_v), 1.0 / dt), g)
+            if core.v3_len(jolt) > STARTLE_G * core.v3_len(g) { pa.struck_t = pa.fall_t - dt }
+        }
+        pa.com_v = v
+        pa.com_steps = pa.com_steps + 1
+    }
+    pa.com = at
+    if pa.struck_t >= 0.0 && pa.startled_t < 0.0 && pa.fall_t >= pa.struck_t + STARTLE_AFTER {
+        pa.startled_t = pa.fall_t
+        toned(pa, BRACED)
+    }
+    if pa.reached_t < 0.0 && (pa.startled_t >= 0.0 || pa.struck_t < 0.0) && pa.com_v.y < 0.0 && core.v3_len(fall_way(r)) > 0.5 { pa.reached_t = pa.fall_t }
+    if pa.reached_t >= 0.0 { protect_step(pa) }
 }
 
 // The reach: each arm turned straight down toward the way the figure falls,
@@ -1043,12 +1203,18 @@ protect_step(pa: *Physanim) {
     r = pa.ragdoll as *Ragdoll
     way = fall_way(r)
     if core.v3_len(way) < 0.5 { return }
-    into = smooth(pa.fall_t / FALL_IN)
+    into = smooth((pa.fall_t - pa.reached_t) / FALL_IN)
     reach_arm(pa, human.BONE_UPPER_ARM_L, human.BONE_LOWER_ARM_L, way, into)
     reach_arm(pa, human.BONE_UPPER_ARM_R, human.BONE_LOWER_ARM_R, way, into)
     across = core.v3_cross(core.vec3(0.0, 1.0, 0.0), way)
     if core.v3_len(across) > 0.001 {
         across = core.v3_normalize(across)
+        // Awake, the tuck on the neck's whole muscle as it comes in, from
+        // the braced share it held (#1038), as the arms' reach is on theirs.
+        if pa.awake {
+            drive(pa, human.BONE_NECK, (pa.muscles as float[])[human.BONE_NECK] * (BRACED + (1.0 - BRACED) * into))
+            if has(pa, human.BONE_HEAD) { drive(pa, human.BONE_HEAD, (pa.muscles as float[])[human.BONE_HEAD] * (BRACED + (1.0 - BRACED) * into)) }
+        }
         physics.ragdoll_aim(r, human.BONE_NECK, core.quat_mul(core.quat_rotate(0.0 - TUCK * into, across), carried(r, human.BONE_NECK, human.BONE_SPINE_03)))
         // A head of its own (#858) held on its neck as at rest: the tuck is the neck's.
         if has(pa, human.BONE_HEAD) { physics.ragdoll_aim(r, human.BONE_HEAD, carried(r, human.BONE_HEAD, human.BONE_NECK)) }
@@ -1063,11 +1229,30 @@ reach_arm(pa: *Physanim, arm: int, forearm: int, way: Vec3, into: float) {
     side = core.vec3(side.x, 0.0, side.z)
     if core.v3_len(side) > 0.001 { side = core.v3_normalize(side) }
     want = core.v3_normalize(core.vec3(way.x + side.x * 0.3, 0.0 - REACH_DOWN, way.z + side.z * 0.3))
-    aim_coming(r, arm, want, into)
-    aim_coming(r, forearm, want, into)
+    upper = aim_coming(r, arm, want, into)
     strength = 1.0 + (REACH_STRENGTH - 1.0) * into
-    physics.ragdoll_set_bone_drive(r, arm, (pa.muscles as float[])[arm] * strength)
-    physics.ragdoll_set_bone_drive(r, forearm, (pa.muscles as float[])[forearm] * strength)
+    if !pa.awake {
+        _f = aim_coming(r, forearm, want, into)
+    } else {
+        // Awake (#1038): aimed within the shoulder's cone and twist; aimed
+        // past them, the reach drove the shoulder through its limits' give.
+        upper = physics.ragdoll_within_limits(r, arm, upper, LIMIT_MARGIN)
+        physics.ragdoll_aim(r, arm, upper)
+        // The forearm aimed off its upper arm as the upper arm is, the
+        // elbow bent REACH_ELBOW, not along the way in the world: an aim is
+        // driven from where the parent is, so while the upper arm lagged
+        // its own the forearm's lay past the elbow's straight stop, and on
+        // five times its muscle the elbow was driven up to 19 degrees
+        // through it (plaza, seeds 1 to 3); off the upper arm's aim, 14.
+        if !elbow_aim(r, forearm, physics.ragdoll_bone_rotation(r, arm), REACH_ELBOW) { _g = aim_coming(r, forearm, want, into) }
+        // From the share it held as it began (braced, or its tone), not a
+        // step to its whole muscle.
+        base = TONE
+        if pa.startled_t >= 0.0 { base = BRACED }
+        strength = base + (REACH_STRENGTH - base) * into
+    }
+    drive(pa, arm, (pa.muscles as float[])[arm] * strength)
+    drive(pa, forearm, (pa.muscles as float[])[forearm] * strength)
     // The physics asset's clavicle holds the shoulder as hard (#858), and
     // the hand meets the ground along the arm, the wrist straight.
     clavicle = human.BONE_CLAVICLE_L
@@ -1076,10 +1261,11 @@ reach_arm(pa: *Physanim, arm: int, forearm: int, way: Vec3, into: float) {
         clavicle = human.BONE_CLAVICLE_R
         hand = human.BONE_HAND_R
     }
-    if has(pa, clavicle) { physics.ragdoll_set_bone_drive(r, clavicle, (pa.muscles as float[])[clavicle] * strength) }
+    if has(pa, clavicle) { drive(pa, clavicle, (pa.muscles as float[])[clavicle] * strength) }
     if has(pa, hand) {
-        aim_coming(r, hand, want, into)
-        physics.ragdoll_set_bone_drive(r, hand, (pa.muscles as float[])[hand] * strength)
+        // Awake, straight on the forearm as it is, as the elbow is held (#1038).
+        if pa.awake { physics.ragdoll_aim(r, hand, carried(r, hand, forearm)) } else { _h = aim_coming(r, hand, want, into) }
+        drive(pa, hand, (pa.muscles as float[])[hand] * strength)
     }
 }
 
@@ -1095,12 +1281,33 @@ fall_way(r: *Ragdoll) -> Vec3 {
 }
 
 // A bone aimed `into` (0 to 1) of the way from where it points now to `want`.
-aim_coming(r: *Ragdoll, k: int, want: Vec3, into: float) {
+// Returns the turn aimed at.
+aim_coming(r: *Ragdoll, k: int, want: Vec3, into: float) -> Quat {
     now = physics.ragdoll_bone_rotation(r, k)
     points = core.quat_apply(now, physics.ragdoll_bone_axis(r, k))
     toward = core.v3_add(points, core.v3_mul(core.v3_sub(want, points), into))
     if core.v3_len(toward) < 0.001 { toward = want }
-    physics.ragdoll_aim(r, k, core.quat_mul(core.quat_from_to(points, core.v3_normalize(toward)), now))
+    aim = core.quat_mul(core.quat_from_to(points, core.v3_normalize(toward)), now)
+    physics.ragdoll_aim(r, k, aim)
+    return aim
+}
+
+// Forearm `forearm` aimed off its upper arm turned `upper` (as it is: an
+// aim is driven from where the parent is), the elbow's hinge bent `bend`
+// radians from straight (#1038): its aim within the elbow's range. False where the elbow is no
+// plain hinge (the physics asset's twisting elbow), aimed as before.
+elbow_aim(r: *Ragdoll, forearm: int, upper: Quat, bend: float) -> bool {
+    h = physics.ragdoll_human(r)
+    bone = human.bone_at(h, forearm)
+    if bone.joint_kind != dynamics.JOINT_REVOLUTE || bone.twist_limit.y <= bone.twist_limit.x { return false }
+    // The hinge's angle about its frames' z, 0 straight; flexion is toward
+    // its lower limit (the elbow's range runs from bent to just past
+    // straight). The forearm's frame is the upper arm's turned so.
+    angle = core.clampf(0.0 - bend, bone.twist_limit.x, bone.twist_limit.y)
+    fa = core.quat_mul(upper, bone.local_frame_a.q)
+    fb = core.quat_mul(fa, core.quat_rotate(angle, core.vec3(0.0, 0.0, 1.0)))
+    physics.ragdoll_aim(r, forearm, core.quat_normalize(core.quat_mul(fb, core.quat_conjugate(bone.local_frame_b.q))))
+    return true
 }
 
 // Where body `k` would be held at its rest pose to body `by` as `by` is now.
@@ -1155,10 +1362,17 @@ limp_step(pa: *Physanim, dt: float) {
         if pa.fallen >= lasts {
             physics.ragdoll_release(r)
         } else if pa.fall > 0.0 {
+            // From its whole muscle; knocked awake (#1038), from what each
+            // held (drive): its tone was pulled up to its whole muscle in a
+            // step as it landed. (Knocked holding its pose, that step takes
+            // the legs' given share back up as it lands, and its head comes
+            // down at 1.73 m/s over test_balance's 24 blows, not 1.84.)
             left = 1.0 - smooth(pa.fallen / pa.fall)
             k = 1
             while k < pa.count {
-                physics.ragdoll_set_bone_drive(r, k, (pa.muscles as float[])[k] * left)
+                eased = (pa.muscles as float[])[k]
+                if pa.awake { eased = (pa.drives as float[])[k] }
+                physics.ragdoll_set_bone_drive(r, k, eased * left)
                 k = k + 1
             }
         }
@@ -1454,7 +1668,7 @@ word(fields: ptr, index: int) -> string {
 // --- whole state (#911) -----------------------------------------------------------------------------
 
 // Floats state_write writes for `pa`.
-state_size(pa: *Physanim) -> int { return 22 + pa.count * (24 + 3 * physics.POSE_STRIDE) }
+state_size(pa: *Physanim) -> int { return 32 + pa.count * (25 + 3 * physics.POSE_STRIDE) }
 
 // Everything it carries from one step to the next, into `out` from `at`
 // (its bodies' places are the ragdoll's, its profiles the game's): each
@@ -1464,9 +1678,9 @@ state_size(pa: *Physanim) -> int { return 22 + pa.count * (24 + 3 * physics.POSE
 // where it ended.
 state_write(pa: *Physanim, out: float[], at: int) -> int {
     n = at
-    floats = [pa.weights, pa.froms, pa.goals, pa.times, pa.gone, pa.holds, pa.bases, pa.gives, pa.muscles, pa.shares, pa.was_w, pa.ease_t]
+    floats = [pa.weights, pa.froms, pa.goals, pa.times, pa.gone, pa.holds, pa.bases, pa.gives, pa.muscles, pa.shares, pa.was_w, pa.ease_t, pa.drives]
     k = 0
-    while k < 12 {
+    while k < 13 {
         n = put_floats(out, n, floats[k], pa.count)
         k = k + 1
     }
@@ -1488,21 +1702,22 @@ state_write(pa: *Physanim, out: float[], at: int) -> int {
     n = put_floats(out, n, pa.body, pa.count * physics.POSE_STRIDE)
     n = put_floats(out, n, pa.shown, pa.count * physics.POSE_STRIDE)
     s = [pa.hold, pa.recover, pa.hits as float, flag(pa.was_fixed), flag(pa.released), pa.spread, pa.least, flag(pa.limp), pa.fall, pa.fallen, pa.still_steps as float,
-         flag(pa.falling), flag(pa.protect), pa.fall_t, pa.low_steps as float, pa.caught_steps as float, pa.trunk_still as float]
+         flag(pa.falling), flag(pa.protect), pa.fall_t, pa.low_steps as float, pa.caught_steps as float, pa.trunk_still as float,
+         pa.struck_t, pa.startled_t, pa.reached_t, pa.com.x, pa.com.y, pa.com.z, pa.com_v.x, pa.com_v.y, pa.com_v.z, pa.com_steps as float, flag(pa.awake)]
     k = 0
-    while k < 17 {
+    while k < 28 {
         out[n + k] = s[k]
         k = k + 1
     }
-    return n + 17
+    return n + 28
 }
 
 // A state state_write wrote, from `at`; returns where it ended.
 state_read(pa: *Physanim, s: float[], at: int) -> int {
     n = at
-    floats = [pa.weights, pa.froms, pa.goals, pa.times, pa.gone, pa.holds, pa.bases, pa.gives, pa.muscles, pa.shares, pa.was_w, pa.ease_t]
+    floats = [pa.weights, pa.froms, pa.goals, pa.times, pa.gone, pa.holds, pa.bases, pa.gives, pa.muscles, pa.shares, pa.was_w, pa.ease_t, pa.drives]
     k = 0
-    while k < 12 {
+    while k < 13 {
         n = get_floats(s, n, floats[k], pa.count)
         k = k + 1
     }
@@ -1543,7 +1758,15 @@ state_read(pa: *Physanim, s: float[], at: int) -> int {
     pa.low_steps = s[n + 14] as int
     pa.caught_steps = s[n + 15] as int
     pa.trunk_still = s[n + 16] as int
-    return n + 17
+    // A conscious one's blow, startle and reach (#1038), and the jolt it reads.
+    pa.struck_t = s[n + 17]
+    pa.startled_t = s[n + 18]
+    pa.reached_t = s[n + 19]
+    pa.com = core.vec3(s[n + 20], s[n + 21], s[n + 22])
+    pa.com_v = core.vec3(s[n + 23], s[n + 24], s[n + 25])
+    pa.com_steps = s[n + 26] as int
+    pa.awake = s[n + 27] > 0.5
+    return n + 28
 }
 
 put_floats(out: float[], at: int, p: ptr, count: int) -> int {
