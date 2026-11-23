@@ -65,7 +65,7 @@ exports (
     set_weight, weight_of, hit, hit_count, set_hit_times, HIT_HOLD, HIT_RECOVER, set_hit_spread, HIT_SPREAD, HIT_LEAST, share_of, give_of, muscle_of,
     MODE_KINEMATIC, MODE_DRIVEN, MODE_SIMULATED, set_mode, mode_of, profile_add, profile_find, profile_set, profile_set_below, profile_set_hit,
     apply_profile, profiles_read, profile_count, release, retake, released, error,
-    go_limp, limp, at_rest, LIMP_FALL, REST_SPEED, knock, falling, down, felt, struck_at, startled_at, reached_at, TONE, BRACED, STARTLE_AFTER, STARTLE_G,
+    go_limp, limp, at_rest, LIMP_FALL, REST_SPEED, knock, falling, lowering, down, felt, struck_at, startled_at, reached_at, TONE, BRACED, STARTLE_AFTER, STARTLE_G,
     state_size, state_write, state_read
 )
 
@@ -151,6 +151,39 @@ const TONE = 0.1
 const BRACED = 0.25
 const STARTLE_AFTER = 0.1
 const STARTLE_G = 3.0
+// A body caught on its hands lowers itself (lower_step, #1058): a fall is
+// not over when the hands meet the ground. Each shoulder follows a target
+// that comes down toward the hand under it, the elbow bent to the angle
+// that puts the shoulder there (the arm's two links solved for it) and
+// the upper arm turned to keep the hand where it landed, until the chest
+// is down; only then do the muscles ease out. Propped on its arms and let
+// go, a body's trunk dropped onto the ground at 1.2 to 2.8 m/s
+// (test_balance's chest, 2.06 m/s on average knocked awake against a
+// full ragdoll's 1.49).
+//
+// The target's pace is the arrest's. The chest is brought from the speed
+// it had as the hands met the ground to LOWER_TIME's pace over the height
+// it is held off the ground (the stroke): at one deceleration, the least
+// that stops it in the stroke, so the hands' force is spread over the
+// whole of it and has no peak: subjects asked to arrest a forward fall
+// from 1 m shoulder height softly cut their peak hand force by 27% against
+// a natural landing and 40% against a stiff-armed one, the elbow flexed at
+// impact and yielding (DeGoede and Ashton-Miller 2002, J Biomech 35:843;
+// the elbow extensors' strength is what lets the arms arrest it without
+// buckling, DeGoede and Ashton-Miller 2003, J Biomech 36:413). No faster
+// than the arms can brake: the
+// work their elbows can do yielding from where they are to where the chest
+// is down, at ECCENTRIC times what drives them (voluntary eccentric torque is
+// little above isometric in vivo, Westing, Seger and Thorstensson 1990,
+// Acta Physiol Scand 140:17), less the weight they carry. That weight is
+// the share of the body's the hands bear, the body pivoting on its pelvis
+// (Ebben et al. 2011, J Strength Cond Res 25:2891, measured 49% of the
+// body's on the hands in a push-up from the knees). Caught still, the
+// body is lowered at LOWER_TIME's pace: the lowering phase of a controlled
+// repetition, 1 to 2 s (ACSM's 2009 position stand, Med Sci Sports Exerc
+// 41:687), its quicker end, as a body braced against a fall.
+const LOWER_TIME = 1.0
+const ECCENTRIC = 1.15
 
 // A person's bodies' gives, newton seconds (a blow that lets the body go
 // wholly), and muscles, newton metres (what drives a body let go of in
@@ -287,6 +320,18 @@ struct Physanim {
     com: Vec3                      // its centre of mass at the step before, and its velocity then (a jolt)
     com_v: Vec3
     com_steps: int                 // steps of the two known
+    lowering: bool                 // caught on a hand and lowering itself on its arms (lower_step, #1058)
+    lower_d: float                 // metres its shoulders' target has come down since the first hand caught it
+    lower_v: float                 // m/s the target comes down at now
+    lower_a: float                 // and its deceleration, m/s2
+    lower_rest: float              // m/s it ends at (LOWER_TIME's pace over the stroke)
+    caught_l: bool                 // each arm lowering: its hand down, its shoulder on the target
+    caught_r: bool
+    shoulder_l: Vec3               // where the shoulder was from the hand as that hand caught it,
+    shoulder_r: Vec3
+    from_l: float                  // and the target's descent then
+    from_r: float
+    reach_slope: float             // how far from straight down a hand may land, as a tangent (reach_slope); -1 not read yet
 }
 
 // A figure's ragdoll on animator `a`'s figure, every body on the animation
@@ -1043,6 +1088,10 @@ knock(pa: *Physanim, seconds: float, protect: bool, awake: bool = false) -> bool
     pa.low_steps = 0
     pa.caught_steps = 0
     pa.trunk_still = 0
+    pa.lowering = false
+    pa.caught_l = false
+    pa.caught_r = false
+    pa.reach_slope = 0.0 - 1.0
     pa.struck_t = 0.0 - 1.0
     pa.startled_t = 0.0 - 1.0
     // A reach that does not wait (protect alone) begins with the fall.
@@ -1114,6 +1163,10 @@ reached_at(pa: *Physanim) -> float { return pa.reached_t }
 // Whether it is going down, knocked (knock), not yet landed.
 falling(pa: *Physanim) -> bool { return pa != null && pa.limp && pa.falling }
 
+// Whether, knocked and caught on a hand, it is lowering itself on its arms
+// (lower_step, #1058).
+lowering(pa: *Physanim) -> bool { return pa != null && pa.limp && pa.falling && pa.lowering }
+
 // Whether, knocked or let go wholly, it lies down: landed, and its pelvis
 // and chest slower than REST_SPEED for DOWN_STEPS steps. What a get-up
 // waits for (character.down).
@@ -1132,26 +1185,43 @@ fall_step(pa: *Physanim, dt: float) {
     pelvis = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_PELVIS)).y
     lowest = physics.ragdoll_pose_lowest(r, null)
     if pelvis - lowest < GROUNDED { pa.low_steps = pa.low_steps + 1 } else { pa.low_steps = 0 }
-    hand = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_LOWER_ARM_L)
-    other = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_LOWER_ARM_R)
-    if other < hand { hand = other }
+    hand_l = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_LOWER_ARM_L)
+    hand_r = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_LOWER_ARM_R)
     // Hands of their own (#858) are what lands.
     if has(pa, human.BONE_HAND_L) {
         other = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_HAND_L)
-        if other < hand { hand = other }
+        if other < hand_l { hand_l = other }
     }
     if has(pa, human.BONE_HAND_R) {
         other = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_HAND_R)
-        if other < hand { hand = other }
+        if other < hand_r { hand_r = other }
     }
+    hand = hand_l
+    if hand_r < hand { hand = hand_r }
     trunk = physics.ragdoll_bone_speed(r, human.BONE_PELVIS)
     upper = physics.ragdoll_bone_speed(r, human.BONE_SPINE_03)
     if upper > trunk { trunk = upper }
     if hand - lowest < HAND_DOWN && trunk < CAUGHT_SPEED { pa.caught_steps = pa.caught_steps + 1 } else { pa.caught_steps = 0 }
-    if pa.low_steps >= LAND_STEPS || pa.caught_steps >= CAUGHT_STEPS || pa.fall_t >= FALL_MOST {
+    // Caught on a hand, reaching, it lowers itself on its arms (#1058), and
+    // has not landed until its chest is down: LOWER_TIME past FALL_MOST at
+    // the most, for a lowering begun as the fall's time ran out.
+    chest = physics.ragdoll_pose_bone_lowest(r, null, human.BONE_SPINE_03)
+    if pa.protect && pa.reached_t >= 0.0 { catch_arms(pa, lowest, chest, hand_l, hand_r) }
+    lowering = pa.lowering && chest - lowest > HAND_DOWN && pa.fall_t < FALL_MOST + LOWER_TIME && !lowered(pa)
+    if !lowering && (pa.low_steps >= LAND_STEPS || pa.caught_steps >= CAUGHT_STEPS || pa.fall_t >= FALL_MOST) {
         pa.falling = false
+        pa.lowering = false
+        pa.caught_l = false
+        pa.caught_r = false
         pa.fallen = 0.0
         physics.ragdoll_clear_aims(r)
+        // Protecting, it eases out of the shape it came down in
+        // (physics.ragdoll_hold_shape, let go as it is taken back to rise,
+        // unlimp), not toward the pose it was drawn in as it was struck:
+        // its aims let go, a body lowered onto its forearms had its arms
+        // driven back toward its walk's, straightened from 1.7 rad to 0.1 in
+        // eight steps, and dropped its chest off them at 1.46 m/s (#1058).
+        if pa.protect { physics.ragdoll_hold_shape(r) }
         // Awake, its muscles ease out from what they hold, a reaching arm's
         // from its whole muscle (limp_step).
         k = 1
@@ -1166,6 +1236,241 @@ fall_step(pa: *Physanim, dt: float) {
     } else if pa.protect {
         protect_step(pa)
     }
+    if pa.lowering { lower_step(pa, dt) }
+}
+
+// Each arm caught or let go (fall_step): a hand that comes down within
+// HAND_DOWN of the lowest point while the chest is still off the ground
+// takes the body on that arm (catch_arm); one that rises off it again
+// lets go, and that arm reaches again.
+catch_arms(pa: *Physanim, lowest: float, chest: float, hand_l: float, hand_r: float) {
+    if pa.caught_l && hand_l - lowest > HAND_DOWN { pa.caught_l = false }
+    if pa.caught_r && hand_r - lowest > HAND_DOWN { pa.caught_r = false }
+    up = chest - lowest > HAND_DOWN
+    // The other arm bears it too when its hand will come down before the chest.
+    if !pa.caught_l && up && hand_l - lowest <= HAND_DOWN { catch_arm(pa, 0, lowest, chest, hand_r < chest) }
+    if !pa.caught_r && up && hand_r - lowest <= HAND_DOWN { catch_arm(pa, 1, lowest, chest, hand_l < chest) }
+    pa.lowering = pa.caught_l || pa.caught_r
+}
+
+// Arm `side` (0 left, 1 right) takes the body (#1058): its shoulder's
+// height over its hand kept, the target to come down from it. The first
+// to catch sets the lowering's pace (LOWER_TIME, ECCENTRIC): from the
+// chest's descent now to the stroke over LOWER_TIME, at the deceleration
+// that spends the whole stroke doing it, or the most the arms' eccentric
+// work over the stroke gives past the weight they bear, whichever is less;
+// `both`, the other arm's hand comes down before the chest and bears it too.
+catch_arm(pa: *Physanim, side: int, lowest: float, chest: float, both: bool) {
+    r = pa.ragdoll as *Ragdoll
+    s, e, h = arm_points(pa, side)
+    if !pa.lowering {
+        stroke = chest - lowest
+        rest = stroke / LOWER_TIME
+        v, _w = physics.ragdoll_bone_velocity(r, human.BONE_SPINE_03)
+        v0 = 0.0 - v.y
+        if v0 < rest { v0 = rest }
+        a = (v0 * v0 - rest * rest) / (2.0 * stroke)
+        // What the arms can brake: the elbows that bear it yielding from
+        // their bend now to the one that has the chest down, at ECCENTRIC
+        // times what drives them now (the reach's strength), spread over
+        // the stroke, less the weight on the hands: the body's share past
+        // its pelvis, as the centre of mass lies between the pelvis and
+        // this hand. The shoulders' share of the work is left out: a
+        // lowering slower than they could make it, never faster.
+        forearm = human.BONE_LOWER_ARM_L
+        if side == 1 { forearm = human.BONE_LOWER_ARM_R }
+        l1 = core.v3_len(core.v3_sub(e, s))
+        l2 = core.v3_len(core.v3_sub(h, e))
+        bent = two_link_bend(l1, l2, core.v3_len(core.v3_sub(h, s)))
+        down = two_link_bend(l1, l2, core.v3_len(core.vec3(s.x - h.x, s.y - h.y - stroke, s.z - h.z)))
+        arms = 1.0
+        if both { arms = 2.0 }
+        work = arms * (pa.drives as float[])[forearm] * ECCENTRIC * (down - bent)
+        pelvis = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_PELVIS))
+        com = physics.ragdoll_center_of_mass(r)
+        to_com = core.vec3(com.x - pelvis.x, 0.0, com.z - pelvis.z)
+        to_hand = core.vec3(h.x - pelvis.x, 0.0, h.z - pelvis.z)
+        share = 1.0
+        if core.v3_dot(to_hand, to_hand) > 0.0001 { share = core.clampf(core.v3_dot(to_com, to_hand) / core.v3_dot(to_hand, to_hand), 0.0, 1.0) }
+        borne = share * physics.ragdoll_mass(r)
+        if borne > 0.0 && work > 0.0 {
+            g = core.v3_len(physics.physics_gravity(physics.of(pa.engine as *Engine)))
+            most = work / (borne * stroke) - g
+            if most < a { a = most }
+        }
+        pa.lower_d = 0.0
+        pa.lower_v = v0
+        pa.lower_a = a
+        pa.lower_rest = rest
+        pa.lowering = true
+    }
+    if side == 0 {
+        pa.caught_l = true
+        pa.shoulder_l = core.v3_sub(s, h)
+        pa.from_l = pa.lower_d
+    } else {
+        pa.caught_r = true
+        pa.shoulder_r = core.v3_sub(s, h)
+        pa.from_r = pa.lower_d
+    }
+}
+
+// Whether the lowering is done with its chest not down: every arm caught
+// has brought its shoulder's target down to its hand. It lies on its
+// forearms, folded under it: held on until the cap, the chest lay 8.7 cm
+// up on them for two seconds and then dropped off them at 1.05 m/s, and
+// the shoulders, aimed at a target under what the arms could reach,
+// levered the chest 5 cm back up.
+lowered(pa: *Physanim) -> bool {
+    if pa.caught_l && pa.shoulder_l.y - (pa.lower_d - pa.from_l) > 0.0 { return false }
+    if pa.caught_r && pa.shoulder_r.y - (pa.lower_d - pa.from_r) > 0.0 { return false }
+    return true
+}
+
+// A lowering's step (#1058): the target comes down at its pace, slowing
+// at its deceleration to its rest's, and each arm caught holds its
+// shoulder on it.
+lower_step(pa: *Physanim, dt: float) {
+    v2 = pa.lower_v * pa.lower_v - 2.0 * pa.lower_a * pa.lower_v * dt
+    v = pa.lower_rest
+    if v2 > v * v { v = core.sqrt_of(v2) }
+    pa.lower_v = v
+    pa.lower_d = pa.lower_d + v * dt
+    if pa.caught_l { lower_arm(pa, 0, pa.shoulder_l, pa.lower_d - pa.from_l) }
+    if pa.caught_r { lower_arm(pa, 1, pa.shoulder_r, pa.lower_d - pa.from_r) }
+}
+
+// Arm `side`'s shoulder held on its target: its height over the hand as
+// the hand caught it (`held`, the shoulder from the hand), come down
+// `fallen` metres, wherever the trunk carries it level. The elbow bent to
+// the angle that puts the shoulder that far from the hand (two_link_bend),
+// within the elbow's range, and the upper arm turned off the line from the
+// target to the hand by as much as the bend takes, about the elbow's
+// hinge, so the hand stays where it is; on the reach's strength, the arm
+// working against the weight as it yields. Its level place is the trunk's
+// to carry, as the trunk turns about the pelvis over the hands: the arms
+// hold its height, not where it is over the hand.
+lower_arm(pa: *Physanim, side: int, held: Vec3, fallen: float) {
+    r = pa.ragdoll as *Ragdoll
+    arm = human.BONE_UPPER_ARM_L
+    forearm = human.BONE_LOWER_ARM_L
+    clavicle = human.BONE_CLAVICLE_L
+    hand = human.BONE_HAND_L
+    if side == 1 {
+        arm = human.BONE_UPPER_ARM_R
+        forearm = human.BONE_LOWER_ARM_R
+        clavicle = human.BONE_CLAVICLE_R
+        hand = human.BONE_HAND_R
+    }
+    s, e, h = arm_points(pa, side)
+    l1 = core.v3_len(core.v3_sub(e, s))
+    l2 = core.v3_len(core.v3_sub(h, e))
+    // Not led by how far the drive trails the target (the servo's POWER_TAU
+    // times its pace, physics.ragdoll_drive_trail): led, the elbows gave
+    // sooner, and over test_balance's seven landings the chest came down at
+    // 0.91 m/s with the reach and 1.14 awake, against 0.98 and 1.11, the
+    // head at 0.91 and 0.73 against 0.88 and 0.67.
+    height = held.y - fallen
+    if height < 0.0 { height = 0.0 }
+    to_hand = core.vec3(h.x - s.x, 0.0 - height, h.z - s.z)
+    reach = core.v3_len(to_hand)
+    if l1 < 0.001 || l2 < 0.001 || reach < 0.001 { return }
+    bend = two_link_bend(l1, l2, reach)
+    // The hinge turned by as much as the arm's bend is to change: its
+    // links' lines are not its frames' (the forearm's capsule runs off its
+    // hinge's straight), and asked the lines' bend as its own, the elbow
+    // straightened 0.19 rad as the hand caught the body.
+    change = bend - two_link_bend(l1, l2, core.v3_len(core.v3_sub(h, s)))
+    // The way the elbow flexes: the forearm is the upper arm turned `bend`
+    // about `flex`. A hinge's is its axis (flexion toward its lower
+    // limit, elbow_aim's), within its range; else the arm's own bend.
+    upper_q = physics.ragdoll_bone_rotation(r, arm)
+    joint = human.bone_at(physics.ragdoll_human(r), forearm)
+    flex = core.vec3(0.0, 0.0, 0.0)
+    hinge = 0.0
+    is_hinge = joint.joint_kind == dynamics.JOINT_REVOLUTE && joint.twist_limit.y > joint.twist_limit.x
+    if is_hinge {
+        fa = core.quat_mul(upper_q, joint.local_frame_a.q)
+        flex = core.v3_mul(core.quat_apply(fa, core.vec3(0.0, 0.0, 1.0)), 0.0 - 1.0)
+        rel = core.quat_mul(core.quat_conjugate(fa), core.quat_mul(physics.ragdoll_bone_rotation(r, forearm), joint.local_frame_b.q))
+        if rel.w < 0.0 { rel = core.quat(0.0 - rel.x, 0.0 - rel.y, 0.0 - rel.z, 0.0 - rel.w) }
+        now = 0.0 - 2.0 * core.atan2_of(rel.z, rel.w)
+        // Yielding, never pushing back up: an elbow lowering a body works
+        // eccentrically, and at worst holds. Asked to straighten where the
+        // target was under what the arm could reach (the hand far out), it
+        // lifted the chest 5 cm off its forearms.
+        hinge = now + change
+        if hinge < now { hinge = now }
+        most = 0.0 - joint.twist_limit.x - LIMIT_MARGIN
+        if hinge > most { hinge = most }
+        if hinge < 0.0 { hinge = 0.0 }
+    } else {
+        flex = core.v3_cross(core.v3_sub(e, s), core.v3_sub(h, e))
+        if core.v3_len(flex) < 0.000001 { return }
+        flex = core.v3_normalize(flex)
+    }
+    // The upper arm off the shoulder-to-hand line by `off`, the side that
+    // puts the hand back where it is.
+    u = core.v3_mul(to_hand, 1.0 / reach)
+    off = core.atan2_of(l2 * core.sin_of(bend), l1 + l2 * core.cos_of(bend))
+    a = core.quat_apply(core.quat_rotate(0.0 - off, flex), u)
+    b = core.quat_apply(core.quat_rotate(off, flex), u)
+    turn = core.quat_rotate(bend, flex)
+    miss_a = core.v3_len(core.v3_sub(core.v3_add(core.v3_mul(a, l1), core.v3_mul(core.quat_apply(turn, a), l2)), to_hand))
+    miss_b = core.v3_len(core.v3_sub(core.v3_add(core.v3_mul(b, l1), core.v3_mul(core.quat_apply(turn, b), l2)), to_hand))
+    if miss_b < miss_a { a = b }
+    points = core.v3_normalize(core.v3_sub(e, s))
+    aim = core.quat_normalize(core.quat_mul(core.quat_from_to(points, a), upper_q))
+    aim = physics.ragdoll_within_limits(r, arm, aim, LIMIT_MARGIN)
+    physics.ragdoll_aim(r, arm, aim)
+    if !is_hinge || !elbow_aim(r, forearm, upper_q, hinge) {
+        f = core.quat_apply(turn, a)
+        fq = physics.ragdoll_bone_rotation(r, forearm)
+        physics.ragdoll_aim(r, forearm, core.quat_normalize(core.quat_mul(core.quat_from_to(core.v3_normalize(core.v3_sub(h, e)), f), fq)))
+    }
+    if has(pa, hand) { physics.ragdoll_aim(r, hand, carried(r, hand, forearm)) }
+    m = pa.muscles as float[]
+    drive(pa, arm, m[arm] * REACH_STRENGTH)
+    drive(pa, forearm, m[forearm] * REACH_STRENGTH)
+    if has(pa, clavicle) { drive(pa, clavicle, m[clavicle] * REACH_STRENGTH) }
+    if has(pa, hand) { drive(pa, hand, m[hand] * REACH_STRENGTH) }
+}
+
+// The elbow's bend from straight, radians, that puts the ends of an arm of
+// links `l1` and `l2` `d` apart: 0 at or past their reach.
+two_link_bend(l1: float, l2: float, d: float) -> float {
+    c = (d * d - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)
+    return core.acos_of(core.clampf(c, 0.0 - 1.0, 1.0))
+}
+
+// Arm `side`'s shoulder and elbow (its joints' places) and the point it
+// lands on: the far end of its hand's capsule (the forearm's, with no hand
+// of its own).
+arm_points(pa: *Physanim, side: int) -> (Vec3, Vec3, Vec3) {
+    r = pa.ragdoll as *Ragdoll
+    arm = human.BONE_UPPER_ARM_L
+    forearm = human.BONE_LOWER_ARM_L
+    hand = human.BONE_HAND_L
+    if side == 1 {
+        arm = human.BONE_UPPER_ARM_R
+        forearm = human.BONE_LOWER_ARM_R
+        hand = human.BONE_HAND_R
+    }
+    s = joint_point(r, arm)
+    e = joint_point(r, forearm)
+    tip = forearm
+    if has(pa, hand) { tip = hand }
+    c1, c2, _radius = physics.ragdoll_bone_segment(r, tip)
+    h = c1
+    if core.v3_len(core.v3_sub(c2, e)) > core.v3_len(core.v3_sub(c1, e)) { h = c2 }
+    return s, e, h
+}
+
+// Where bone `k`'s joint on its parent is now: its frame's place on its body.
+joint_point(r: *Ragdoll, k: int) -> Vec3 {
+    b = human.bone_at(physics.ragdoll_human(r), k)
+    t = dynamics.body_get_transform(b.body_id)
+    return core.v3_add(t.p, core.quat_apply(t.q, b.local_frame_b.p))
 }
 
 // A conscious knockdown's step (#1038): a blow felt as a jolt of the whole
@@ -1204,8 +1509,9 @@ protect_step(pa: *Physanim) {
     way = fall_way(r)
     if core.v3_len(way) < 0.5 { return }
     into = smooth((pa.fall_t - pa.reached_t) / FALL_IN)
-    reach_arm(pa, human.BONE_UPPER_ARM_L, human.BONE_LOWER_ARM_L, way, into)
-    reach_arm(pa, human.BONE_UPPER_ARM_R, human.BONE_LOWER_ARM_R, way, into)
+    // An arm the body is caught on lowers it instead (lower_step, #1058).
+    if !pa.caught_l { reach_arm(pa, human.BONE_UPPER_ARM_L, human.BONE_LOWER_ARM_L, way, into) }
+    if !pa.caught_r { reach_arm(pa, human.BONE_UPPER_ARM_R, human.BONE_LOWER_ARM_R, way, into) }
     across = core.v3_cross(core.vec3(0.0, 1.0, 0.0), way)
     if core.v3_len(across) > 0.001 {
         across = core.v3_normalize(across)
@@ -1228,7 +1534,7 @@ reach_arm(pa: *Physanim, arm: int, forearm: int, way: Vec3, into: float) {
     side = core.v3_sub(shoulder, chest)
     side = core.vec3(side.x, 0.0, side.z)
     if core.v3_len(side) > 0.001 { side = core.v3_normalize(side) }
-    want = core.v3_normalize(core.vec3(way.x + side.x * 0.3, 0.0 - REACH_DOWN, way.z + side.z * 0.3))
+    want = reach_way(pa, arm, way, side)
     upper = aim_coming(r, arm, want, into)
     strength = 1.0 + (REACH_STRENGTH - 1.0) * into
     if !pa.awake {
@@ -1267,6 +1573,50 @@ reach_arm(pa: *Physanim, arm: int, forearm: int, way: Vec3, into: float) {
         if pa.awake { physics.ragdoll_aim(r, hand, carried(r, hand, forearm)) } else { _h = aim_coming(r, hand, want, into) }
         drive(pa, hand, (pa.muscles as float[])[hand] * strength)
     }
+}
+
+// Where arm `arm` reaches (#1058): toward the ground where its shoulder is
+// going, so the hand comes down under the shoulder as the weight comes on
+// it, a little out to its own side (`side`, level) so the hands land apart;
+// and no farther from straight down than the ground's friction lets a hand
+// bear the body without slipping (reach_slope). Its shoulder going up, or
+// hardly moving, toward the way it falls at that slope. Aimed REACH_DOWN
+// down to 1 along the way it fell (ae3d.motion's reach, 55 degrees from
+// straight down), the hands met the ground with the chest 0.12 to 0.2 m
+// over it when the figure crumpled, too late to take it, and where it
+// toppled, ahead of the friction cone (38.7 degrees on test_balance's
+// floor): a hand slid 25 cm out in five steps as the chest came down on
+// it at 3.5 m/s.
+reach_way(pa: *Physanim, arm: int, way: Vec3, side: Vec3) -> Vec3 {
+    r = pa.ragdoll as *Ragdoll
+    slope = reach_slope(pa)
+    v, _spin = physics.ragdoll_bone_velocity(r, arm)
+    heading = core.vec3(v.x, 0.0, v.z)
+    level = core.v3_len(heading)
+    down = 0.0 - v.y
+    toward = way
+    if level > 0.001 && down > 0.001 {
+        toward = core.v3_mul(heading, 1.0 / level)
+        if level / down < slope { slope = level / down }
+    }
+    out = core.v3_normalize(core.vec3(toward.x + side.x * 0.3, 0.0, toward.z + side.z * 0.3))
+    return core.v3_normalize(core.vec3(out.x * slope, 0.0 - 1.0, out.z * slope))
+}
+
+// How far from straight down a hand may land, as the tangent: the
+// friction between the hand (the forearm with no hand of its own) and the
+// ground under the figure, read once a fall (physics.ragdoll_ground_friction);
+// with no ground under it, ae3d.motion's REACH_DOWN's.
+reach_slope(pa: *Physanim) -> float {
+    if pa.reach_slope >= 0.0 { return pa.reach_slope }
+    r = pa.ragdoll as *Ragdoll
+    tip = human.BONE_LOWER_ARM_L
+    if has(pa, human.BONE_HAND_L) { tip = human.BONE_HAND_L }
+    at = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_PELVIS))
+    mu = physics.ragdoll_ground_friction(r, tip, at, 2.0 * physics.ragdoll_height(r))
+    if mu < 0.0 { mu = 1.0 / REACH_DOWN }
+    pa.reach_slope = mu
+    return mu
 }
 
 // The way the figure falls, level: where its pelvis's up leans to (the
@@ -1327,6 +1677,9 @@ unlimp(pa: *Physanim) {
     pa.limp = false
     physics.ragdoll_set_limp(r, false)
     pa.falling = false
+    pa.lowering = false
+    pa.caught_l = false
+    pa.caught_r = false
     pa.still_steps = 0
     pa.trunk_still = 0
     physics.ragdoll_clear_aims(r)
@@ -1668,7 +2021,7 @@ word(fields: ptr, index: int) -> string {
 // --- whole state (#911) -----------------------------------------------------------------------------
 
 // Floats state_write writes for `pa`.
-state_size(pa: *Physanim) -> int { return 32 + pa.count * (25 + 3 * physics.POSE_STRIDE) }
+state_size(pa: *Physanim) -> int { return 48 + pa.count * (25 + 3 * physics.POSE_STRIDE) }
 
 // Everything it carries from one step to the next, into `out` from `at`
 // (its bodies' places are the ragdoll's, its profiles the game's): each
@@ -1703,13 +2056,15 @@ state_write(pa: *Physanim, out: float[], at: int) -> int {
     n = put_floats(out, n, pa.shown, pa.count * physics.POSE_STRIDE)
     s = [pa.hold, pa.recover, pa.hits as float, flag(pa.was_fixed), flag(pa.released), pa.spread, pa.least, flag(pa.limp), pa.fall, pa.fallen, pa.still_steps as float,
          flag(pa.falling), flag(pa.protect), pa.fall_t, pa.low_steps as float, pa.caught_steps as float, pa.trunk_still as float,
-         pa.struck_t, pa.startled_t, pa.reached_t, pa.com.x, pa.com.y, pa.com.z, pa.com_v.x, pa.com_v.y, pa.com_v.z, pa.com_steps as float, flag(pa.awake)]
+         pa.struck_t, pa.startled_t, pa.reached_t, pa.com.x, pa.com.y, pa.com.z, pa.com_v.x, pa.com_v.y, pa.com_v.z, pa.com_steps as float, flag(pa.awake),
+         flag(pa.lowering), pa.lower_d, pa.lower_v, pa.lower_a, pa.lower_rest, flag(pa.caught_l), flag(pa.caught_r), pa.from_l, pa.from_r,
+         pa.shoulder_l.x, pa.shoulder_l.y, pa.shoulder_l.z, pa.shoulder_r.x, pa.shoulder_r.y, pa.shoulder_r.z, pa.reach_slope]
     k = 0
-    while k < 28 {
+    while k < 44 {
         out[n + k] = s[k]
         k = k + 1
     }
-    return n + 28
+    return n + 44
 }
 
 // A state state_write wrote, from `at`; returns where it ended.
@@ -1766,7 +2121,20 @@ state_read(pa: *Physanim, s: float[], at: int) -> int {
     pa.com_v = core.vec3(s[n + 23], s[n + 24], s[n + 25])
     pa.com_steps = s[n + 26] as int
     pa.awake = s[n + 27] > 0.5
-    return n + 28
+    // Its lowering on its arms (#1058).
+    pa.lowering = s[n + 28] > 0.5
+    pa.lower_d = s[n + 29]
+    pa.lower_v = s[n + 30]
+    pa.lower_a = s[n + 31]
+    pa.lower_rest = s[n + 32]
+    pa.caught_l = s[n + 33] > 0.5
+    pa.caught_r = s[n + 34] > 0.5
+    pa.from_l = s[n + 35]
+    pa.from_r = s[n + 36]
+    pa.shoulder_l = core.vec3(s[n + 37], s[n + 38], s[n + 39])
+    pa.shoulder_r = core.vec3(s[n + 40], s[n + 41], s[n + 42])
+    pa.reach_slope = s[n + 43]
+    return n + 44
 }
 
 put_floats(out: float[], at: int, p: ptr, count: int) -> int {
