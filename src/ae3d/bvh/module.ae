@@ -25,7 +25,8 @@ import ae3d.clips
 import ae3d.inflate
 
 exports (
-    Capture, load, load_asf, capture_free, rig, take, frames, frame_time, unit, error
+    Capture, load, load_asf, capture_free, rig, take, frames, frame_time, unit, error,
+    cleaned_count, cleaned_at, steps_found, CLEAN_TURN, STEP_TURN, CLEAN_PLACE, STEP_PLACE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -334,8 +335,10 @@ read_motion(c: *Capture) -> bool {
 // --- the take -----------------------------------------------------------------------------------
 
 // Frames `from` to `to` (inclusive; -1 for the last) of the capture as a
-// take named `title` for its rig, at the capture's own rate, its contacts,
-// speed and footfalls found. The caller owns it (clips.take_free).
+// take named `title` for its rig, at the capture's own rate, cleaned of its
+// marker glitches (clean_take; what was cleaned and what was left,
+// cleaned_count and cleaned_at), its contacts, speed and footfalls found.
+// The caller owns it (clips.take_free).
 take(c: *Capture, title: string, from: int, to: int) -> *Take {
     r = c.rig as *Rig
     a = from
@@ -349,9 +352,298 @@ take(c: *Capture, title: string, from: int, to: int) -> *Take {
         pose_of(c, f, clips.frame(t, f - a))
         f = f + 1
     }
+    clean_take(t, r)
     clips.find_contacts(t, r)
     return t
 }
+
+// --- capture glitches cleaned at import (#1055) ------------------------------------------------------
+
+// A marker swapped or lost for a frame or two puts a joint out and back
+// faster than any limb moves: CMU subject 140's 140_04 turns its neck about
+// 10 degrees out and back within two 120 Hz frames at 0.825 s, read on the
+// mannequin's spine_03 as 24.3 rad/s where 60 Hz reads 4.6. Every captured
+// take is cleaned as it is read (take), each channel by itself (each
+// joint's turn, and its place where it moves), by a Hampel filter (R. K.
+// Pearson, "Outliers in process modeling and identification", IEEE Trans.
+// Control Systems Technology 10(1), 2002, 55-63) over its frame-to-frame
+// step:
+//   - a step further over its window's median than HAMPEL_T times the
+//     window's median absolute deviation, scaled to a standard deviation
+//     (MAD_SCALE: a normal sample's MAD is its deviation over 1.4826), is an
+//     outlier. HAMPEL_T is the Hampel identifier's three-sigma rule
+//     (Pearson 2002) and the window HAMPEL_HALF samples either side, the
+//     filter's usual (MATLAB's hampel);
+//   - an outlying step out that an outlying step back follows within
+//     HAMPEL_HALF frames, the frames out bridged from the frame before to
+//     the frame it comes back to no faster than the window's bound, is a
+//     glitch: the frames out are interpolated from the two either side. A
+//     window of 2K + 1 samples has its median past K outliers in a row (its
+//     breakdown point), so K frames out is the longest glitch it can see;
+//   - an outlying step with no step back is a step that stays (a marker
+//     swapped for good, or a real fast move): the import cannot tell which,
+//     so it is reported and left as it is.
+// What the last take read had cleaned and left is reported (cleaned_count,
+// cleaned_at), for a game to see.
+const HAMPEL_HALF = 3
+const HAMPEL_T = 3.0
+const MAD_SCALE = 1.4826
+// The most cleanings and steps reported a take.
+const CLEAN_MOST = 256
+// What a report says: a turn's glitch cleaned, a turn's step left, a
+// place's glitch cleaned, a place's step left.
+const CLEAN_TURN = 0
+const STEP_TURN = 1
+const CLEAN_PLACE = 2
+const STEP_PLACE = 3
+
+// Steps that stay are reported by their turn (or, a place's, their
+// metres): the STEPS_SHOWN largest. A three-sigma identifier finds a few
+// in every thousand steps of a capture's own noise and quick moves
+// (100STYLE's walks 14 to 50 a take, CMU 140's some 250), so a report of
+// every one would hide the ones that matter.
+const STEPS_SHOWN = 16
+
+var g_clean: ptr = null            // float[(CLEAN_MOST + STEPS_SHOWN) * 5]: what, joint, first frame, frames, how far
+var g_clean_n = 0                  // glitches cleaned, reported first
+var g_shown_n = 0                  // and the steps shown after them, the largest first
+var g_steps_n = 0                  // steps found
+
+// How many reports the last take read has (clean_take): every glitch
+// cleaned (CLEAN_MOST at the most), then its largest steps left.
+cleaned_count() -> int { return g_clean_n + g_shown_n }
+
+// How many steps that stay the last take read has, shown or not.
+steps_found() -> int { return g_steps_n }
+
+// The last take's `i`th report: what (CLEAN_TURN to STEP_PLACE), its
+// joint, its first frame (a glitch's first frame out, a step's frame), how
+// many frames (those interpolated; 1 for a step), and how far: the glitch's
+// most off the frame before it, or the step's own, in degrees for a turn
+// and metres for a place.
+cleaned_at(i: int) -> (int, int, int, int, float) {
+    if i < 0 || i >= g_clean_n + g_shown_n { return 0 - 1, 0 - 1, 0 - 1, 0, 0.0 }
+    at = i
+    if i >= g_clean_n { at = CLEAN_MOST + i - g_clean_n }
+    v = g_clean as float[]
+    return v[at * 5] as int, v[at * 5 + 1] as int, v[at * 5 + 2] as int, v[at * 5 + 3] as int, v[at * 5 + 4]
+}
+
+clean_report(kind: int, joint: int, frame: int, frames: int, far: float) {
+    v = g_clean as float[]
+    at = 0
+    if kind == STEP_TURN || kind == STEP_PLACE {
+        g_steps_n = g_steps_n + 1
+        // Among the largest shown, in order of the number reported (a
+        // place's metres are small beside a turn's degrees: turns first).
+        k = g_shown_n
+        if k == STEPS_SHOWN { k = k - 1 }
+        if k < g_shown_n && v[(CLEAN_MOST + k) * 5 + 4] >= far { return }
+        while k > 0 && v[(CLEAN_MOST + k - 1) * 5 + 4] < far {
+            src = (CLEAN_MOST + k - 1) * 5
+            dst = (CLEAN_MOST + k) * 5
+            m = 0
+            while m < 5 {
+                v[dst + m] = v[src + m]
+                m = m + 1
+            }
+            k = k - 1
+        }
+        if g_shown_n < STEPS_SHOWN { g_shown_n = g_shown_n + 1 }
+        at = (CLEAN_MOST + k) * 5
+    } else {
+        if g_clean_n >= CLEAN_MOST { return }
+        at = g_clean_n * 5
+        g_clean_n = g_clean_n + 1
+    }
+    v[at] = kind as float
+    v[at + 1] = joint as float
+    v[at + 2] = frame as float
+    v[at + 3] = frames as float
+    v[at + 4] = far
+}
+
+// Take `t` (of rig `r`) cleaned of its glitches, each joint's turn and
+// place by itself (see HAMPEL_HALF).
+clean_take(t: *Take, r: *Rig) {
+    if g_clean == null { g_clean = calloc((CLEAN_MOST + STEPS_SHOWN) * 5, 8) }
+    g_clean_n = 0
+    g_shown_n = 0
+    g_steps_n = 0
+    n = clips.frames(t)
+    if n < 3 { return }
+    step = calloc(n, 8) as float[]
+    bound = calloc(n, 8) as float[]
+    window = calloc(2 * HAMPEL_HALF + 1, 8) as float[]
+    j = 0
+    while j < pose.count(r) {
+        clean_channel(t, j, false, step, bound, window)
+        clean_channel(t, j, true, step, bound, window)
+        j = j + 1
+    }
+    free(step as ptr)
+    free(bound as ptr)
+    free(window as ptr)
+}
+
+// How far joint `j`'s channel moves from frame `a` of take `t` to frame
+// `b`: its turn (radians), or, `place`, its place (metres).
+channel_apart(t: *Take, j: int, place: bool, a: int, b: int) -> float {
+    pa = clips.frame(t, a)
+    pb = clips.frame(t, b)
+    if place { return core.v3_len(core.v3_sub(pose.translation(pb, j), pose.translation(pa, j))) }
+    qa = pose.rotation(pa, j)
+    qb = pose.rotation(pb, j)
+    d = core.abs_of(qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w)
+    if d > 1.0 { d = 1.0 }
+    return 2.0 * core.acos_of(d)
+}
+
+// One channel of take `t` cleaned: joint `j`'s turn, or, `place`, its
+// place. `step`, `bound` (a float a frame) and `window` (2 HAMPEL_HALF + 1)
+// to work in.
+clean_channel(t: *Take, j: int, place: bool, step: float[], bound: float[], window: float[]) {
+    n = clips.frames(t)
+    moves = false
+    f = 1
+    while f < n {
+        step[f] = channel_apart(t, j, place, f - 1, f)
+        if step[f] > 0.0 { moves = true }
+        f = f + 1
+    }
+    if !moves { return }
+    // Each step's bound: its window's median and HAMPEL_T scaled median
+    // absolute deviations over it.
+    f = 1
+    while f < n {
+        lo = f - HAMPEL_HALF
+        if lo < 1 { lo = 1 }
+        hi = f + HAMPEL_HALF
+        if hi > n - 1 { hi = n - 1 }
+        k = 0
+        i = lo
+        while i <= hi {
+            window[k] = step[i]
+            k = k + 1
+            i = i + 1
+        }
+        middle = median_of(window, k)
+        i = 0
+        while i < k {
+            window[i] = core.abs_of(step[lo + i] - middle)
+            i = i + 1
+        }
+        bound[f] = middle + HAMPEL_T * MAD_SCALE * median_of(window, k)
+        f = f + 1
+    }
+    f = 1
+    while f < n {
+        if step[f] > bound[f] {
+            // Out: back within HAMPEL_HALF frames, the frames out bridged
+            // from the one before to the one it comes back to no faster
+            // than the bound.
+            back = 0
+            g = f + 1
+            while back == 0 && g < n && g <= f + HAMPEL_HALF {
+                if step[g] > bound[g] && comes_back(t, j, place, f, g, step, bound) { back = g }
+                g = g + 1
+            }
+            if back > 0 {
+                far = 0.0
+                i = f
+                while i < back {
+                    x = channel_apart(t, j, place, f - 1, i)
+                    if x > far { far = x }
+                    i = i + 1
+                }
+                bridge(t, j, place, f - 1, back)
+                if place { clean_report(CLEAN_PLACE, j, f, back - f, far) } else { clean_report(CLEAN_TURN, j, f, back - f, far * DEGREES) }
+                f = back + 1
+            } else {
+                if place { clean_report(STEP_PLACE, j, f, 1, step[f]) } else { clean_report(STEP_TURN, j, f, 1, step[f] * DEGREES) }
+                f = f + 1
+            }
+        } else {
+            f = f + 1
+        }
+    }
+}
+
+const DEGREES = 57.29577951308232
+
+// Whether joint `j`'s channel (its turn, or, `place`, its place), out at
+// frame `f` (step `f`, from frame f - 1, an outlier), comes back at frame
+// `g` (step `g` an outlier too): the step back goes against the step out,
+// and leaves it nearer where it was before it went out than either step
+// took it, the frames between bridged no faster than the window's bound.
+// A step that stays, an outlier at its frame beside another outlier near
+// it (a marker's noise), is not brought back so: test_get_up_takes' 140_04
+// steps its root 7.8 degrees at 3.85 s and stays, and read by the bound
+// alone, three frames before it were bridged into it.
+comes_back(t: *Take, j: int, place: bool, f: int, g: int, step: float[], bound: float[]) -> bool {
+    net = channel_apart(t, j, place, f - 1, g)
+    if net >= step[f] || net >= step[g] || net / ((g - f + 1) as float) > bound[f] { return false }
+    pa = clips.frame(t, f - 1)
+    pb = clips.frame(t, f)
+    pc = clips.frame(t, g - 1)
+    pd = clips.frame(t, g)
+    if place {
+        out = core.v3_sub(pose.translation(pb, j), pose.translation(pa, j))
+        back = core.v3_sub(pose.translation(pd, j), pose.translation(pc, j))
+        return core.v3_dot(out, back) < 0.0
+    }
+    // Each step's turn in the parent's frame, as a vector along its axis.
+    out = turn_vector(core.quat_mul(pose.rotation(pb, j), core.quat_conjugate(pose.rotation(pa, j))))
+    back = turn_vector(core.quat_mul(pose.rotation(pd, j), core.quat_conjugate(pose.rotation(pc, j))))
+    return core.v3_dot(out, back) < 0.0
+}
+
+// Turn `q` as a vector along its axis (its shorter way round), as long as
+// the sine of half its angle.
+turn_vector(q: Quat) -> Vec3 {
+    if q.w < 0.0 { return core.vec3(0.0 - q.x, 0.0 - q.y, 0.0 - q.z) }
+    return core.vec3(q.x, q.y, q.z)
+}
+
+// Joint `j`'s channel of take `t` in the frames between `a` and `b`
+// interpolated from theirs: its turn along the shortest way (each kept on
+// its own frame's side), or, `place`, its place along the line.
+bridge(t: *Take, j: int, place: bool, a: int, b: int) {
+    pa = clips.frame(t, a)
+    pb = clips.frame(t, b)
+    i = a + 1
+    while i < b {
+        u = ((i - a) as float) / ((b - a) as float)
+        p = clips.frame(t, i)
+        if place {
+            pose.set_translation(p, j, core.v3_lerp(pose.translation(pa, j), pose.translation(pb, j), u))
+        } else {
+            q = core.quat_slerp(pose.rotation(pa, j), pose.rotation(pb, j), u)
+            was = pose.rotation(p, j)
+            if q.x * was.x + q.y * was.y + q.z * was.z + q.w * was.w < 0.0 { q = core.quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, 0.0 - q.w) }
+            pose.set_rotation(p, j, q)
+        }
+        i = i + 1
+    }
+}
+
+// The median of the first `n` of `v`, `v` left sorted so.
+median_of(v: float[], n: int) -> float {
+    i = 1
+    while i < n {
+        x = v[i]
+        k = i - 1
+        while k >= 0 && v[k] > x {
+            v[k + 1] = v[k]
+            k = k - 1
+        }
+        v[k + 1] = x
+        i = i + 1
+    }
+    if n % 2 == 1 { return v[n / 2] }
+    return 0.5 * (v[n / 2 - 1] + v[n / 2])
+}
+
 
 // Frame `f` as a pose: each joint at its offset, or where its position
 // channels put it, turned by its rotation channels in the order the file
