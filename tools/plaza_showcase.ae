@@ -72,6 +72,7 @@ import ae3d.platform
 import aephysics.human
 import aephysics.dynamics
 import aephysics.math
+import aephysics.distance
 
 extern sqrt(x: float) -> float
 
@@ -109,8 +110,8 @@ const SKATE_SPEED = 0.2
 const METER_FROM = 60                // steps before the meters start: a second in, each person settled where it was put
 // The car: a box 4 by 1.8 m, crossing the plaza along x at CAR_SPEED, one
 // way then the other, every CAR_EVERY seconds. A person it reaches is handed
-// to its ragdoll just before (CAR_HAND_OVER): its hips and legs kinematic on
-// the animation, the car would have met them as an immovable post.
+// to its ragdoll just before (HAND_OVER_STEPS): its hips and legs kinematic
+// on the animation, the car would have met them as an immovable post.
 const CAR_SPEED = 7.0
 const CAR_EVERY = 6.0
 const THROUGH = 0.3                  // m from a walker a thrown body's pelvis passes through it
@@ -131,8 +132,16 @@ const HEAD_SPIN = 2.0                // rad/s a risen person's head turns at mos
 const HEAD_AFTER = 1.0               // and not in the second after the car strikes it
 const CAR_STANDS = 2.0               // seconds it stands, stopped, before it is gone
 const CAR_HARMLESS = 1.0             // m/s under which it hands no one to a ragdoll
-const CAR_HAND_OVER = 0.6            // metres from the car's box a person's ragdoll takes it over
-const CAR_INSIDE = 0.3               // and no nearer: its arms would be inside it
+// Fixed steps ahead the car's sweep looks for a walker's bodies to hand it
+// to its ragdoll (about_to_meet): the step it is handed over in, its
+// bodies let go at once (physanim.knock's go_limp), and the next, in
+// which the car meets them. Looking 0.6 m ahead (0.09 s at 7 m/s, 0.17 s
+// at 3.5), people were handed over in front of a car braking to a stop
+// short of them, and fell with nothing touching them (#1075).
+const HAND_OVER_STEPS = 2.0
+// Metres a person's bodies reach from its capsule's axis at most: half its
+// arm span, which is about its height (1.8 m), arms out.
+const REACH = 0.9
 const CAR_HALF_X = 2.0
 const CAR_HALF_Z = 0.9
 // Its body CAR_CLEAR off the ground, as a car's is: down to the ground, a
@@ -208,6 +217,7 @@ struct Walker {
     walked_at: float                 // seconds when it last set off walking, up again
     up_state: int                    // the get-up it was told (character.get_up)
     up_begun: bool                   // and its waiting over, the get-up playing
+    touched: bool                    // since it was last struck, one of its bodies in contact with the car or a body thrown into it (car_touches, second)
     feet_pose: ptr                   // its pose in the rig's space, for its feet (foot_in_body), or null
 }
 
@@ -276,6 +286,11 @@ struct Plaza {
     body_high: float
     launch_told: float               // when the last AE3D_LAUNCH line was printed
     rise_waits: int                  // steps a get-up waited, something standing over the body
+    untouched: int                   // people struck and got up again with nothing having touched them (#1075)
+    parks: int                       // crossings ended, the car taken out of the world
+    parked_seen: int                 // of them, the car within the camera's view then
+    car_box: ptr                     // Vec3[8]: the car's box's corners in its frame (about_to_meet)
+    bone_ends: ptr                   // Vec3[2]: a bone's capsule's ends in the car's frame (sweep_meets)
 }
 
 // Whether a person stood at x, z stands on the plaza's floor: the ground
@@ -776,6 +791,43 @@ launch_bodies(p: *Plaza) {
         println("  wheel ${k} at ${wp.x} ${wp.y} ${wp.z} (in the car ${local.x} ${local.y} ${local.z}) v ${wl.x} ${wl.y} ${wl.z}")
         k = k + 1
     }
+    // What the chassis touches: each contact's other body, a person's bone,
+    // or its kind, and the impulse it gave.
+    data_block = calloc(32, sizeof(ContactData))
+    data = data_block as ContactData[]
+    n = dynamics.body_get_contact_data(chassis, data, 32)
+    c = 0
+    while c < n {
+        other = data[c].shape_id_b
+        if !same_body(dynamics.shape_get_body(data[c].shape_id_a), chassis) { other = data[c].shape_id_a }
+        ob = dynamics.shape_get_body(other)
+        push = 0.0
+        m = 0
+        while m < data[c].manifold_count {
+            mf = ((data[c].manifolds + m * sizeof(Manifold)) as ptr) as *Manifold
+            q = 0
+            while q < mf.point_count {
+                push = push + (dynamics.manifold_point_at(mf, q).normal_impulse as float)
+                q = q + 1
+            }
+            m = m + 1
+        }
+        r = physics.ragdoll_of_shape(physics.of(p.engine as *Engine), other)
+        who = "kind ${dynamics.body_get_type(ob)}"
+        if r != null {
+            bone = 0 - 1
+            q = 0
+            while q < physics.ragdoll_bone_count(r) {
+                if physics.ragdoll_has_bone(r, q) && same_body(human.bone_at(physics.ragdoll_human(r), q).body_id, ob) { bone = q }
+                q = q + 1
+            }
+            who = "person ${walker_of(p, r)} bone ${bone} kinematic ${physics.ragdoll_bone_is_kinematic(r, bone)}"
+        }
+        op = dynamics.body_get_position(ob)
+        println("  car touches ${who} at ${op.x} ${op.y} ${op.z}, ${push} N s")
+        c = c + 1
+    }
+    free(data_block)
     ws = p.walkers as ptr[]
     i = 0
     while i < p.count {
@@ -1339,28 +1391,166 @@ drive(p: *Plaza, e: *Engine, step: float) {
     i = 0
     while i < p.count {
         w = ws[i] as *Walker
-        if w.state == WALKING && about_to_meet(p, w) { strike(p, e, w) }
+        if w.state == WALKING && about_to_meet(p, w, step) { strike(p, e, w) }
         i = i + 1
     }
     if (core.abs_of(p.car_x) > HALF + 4.0 && p.car_x * p.car_way > 0.0) || p.stopped_for >= CAR_STANDS {
         p.car_way = 0.0
         p.car_wait = CAR_EVERY
+        p.parks = p.parks + 1
+        if car_seen(p, e) { p.parked_seen = p.parked_seen + 1 }
         park(p)
     }
     felt(p, e)
+    car_touches(p, e)
 }
 
-// Whether the car is about to reach a walker, front or side: handed to its
-// ragdoll then, so the car meets bodies a blow moves. Never inside the
-// car's box: handed over there, its bodies were thrown out of it.
-about_to_meet(p: *Plaza, w: *Walker) -> bool {
+// Whether any of the car is within the camera's view: the sphere about its
+// box in the camera's frustum.
+car_seen(p: *Plaza, e: *Engine) -> bool {
+    cam = engine.engine_camera(e)
+    if cam == null { return false }
+    f = core.camera_frustum(cam)
+    at = dynamics.body_get_position(physics.rigidbody_body(p.car_body as *Rigidbody))
+    return core.frustum_intersects_sphere(&f, at, sqrt(CAR_HALF_X * CAR_HALF_X + CAR_HALF_Y * CAR_HALF_Y + CAR_HALF_Z * CAR_HALF_Z))
+}
+
+// Each person struck, not yet touched, whose bodies the car's chassis or a
+// wheel is in contact with this step: a contact point at or inside a
+// contact's slop, or one that pushed (its impulse). Its speculative points,
+// reaching out over the car's travel, are not a touch.
+car_touches(p: *Plaza, e: *Engine) {
+    ws = p.walkers as ptr[]
+    waiting = false
+    i = 0
+    while i < p.count {
+        w = ws[i] as *Walker
+        if w.state == KNOCKED && !w.touched { waiting = true }
+        i = i + 1
+    }
+    if !waiting { return }
+    ph = physics.of(e)
+    data_block = calloc(32, sizeof(ContactData))
+    data = data_block as ContactData[]
+    k = 0 - 1
+    while k < physics.WHEEL_COUNT {
+        body = physics.rigidbody_body(p.car_body as *Rigidbody)
+        if k >= 0 { body = physics.rigidbody_body(physics.vehicle_wheel(p.vehicle as *Vehicle, k)) }
+        n = dynamics.body_get_contact_data(body, data, 32)
+        c = 0
+        while c < n {
+            other = data[c].shape_id_b
+            if !same_body(dynamics.shape_get_body(data[c].shape_id_a), body) { other = data[c].shape_id_a }
+            j = walker_of(p, physics.ragdoll_of_shape(ph, other))
+            if j >= 0 && contact_touches(data[c]) {
+                w = ws[j] as *Walker
+                if w.state == KNOCKED { w.touched = true }
+            }
+            c = c + 1
+        }
+        k = k + 1
+    }
+    free(data_block)
+}
+
+contact_touches(d: ContactData) -> bool {
+    m = 0
+    while m < d.manifold_count {
+        mf = ((d.manifolds + m * sizeof(Manifold)) as ptr) as *Manifold
+        q = 0
+        while q < mf.point_count {
+            mp = dynamics.manifold_point_at(mf, q)
+            if (mp.separation as float) <= math.LINEAR_SLOP || (mp.total_normal_impulse as float) > 0.0 { return true }
+            q = q + 1
+        }
+        m = m + 1
+    }
+    return false
+}
+
+// Whether the car is about to reach a walker: its box, swept over the next
+// HAND_OVER_STEPS steps, meets one of the walker's own bodies, each going
+// as it goes against the car (its velocity less the car's where it is, the
+// car's turn included). Handed to its ragdoll then, so the car meets bodies
+// a blow moves, and the blow comes from the contact. By distance alone
+// (its capsule within 0.6 m of the box), people beside the lane or just
+// behind the car were knocked down with nothing touching them (#1075).
+// Never with a body inside the car's box already: handed over there, its
+// bodies were thrown out of it; the contact hands it over (felt).
+about_to_meet(p: *Plaza, w: *Walker, step: float) -> bool {
+    if p.car_speed <= CAR_HARMLESS { return false }
+    lead = HAND_OVER_STEPS * step
+    if !near_car(p, w, p.car_speed, lead) { return false }
+    if p.car_box == null { p.car_box = box_corners(CAR_HALF_Z, 0.0 - CAR_HALF_Y, CAR_HALF_Y, CAR_HALF_X) }
+    return sweep_meets(p, ragdoll_of(w), p.car_box as ptr, lead, true, core.vec3(0.0, 0.0, 0.0)) > 0.0
+}
+
+// Whether any of walker `w`'s bodies could reach the car's box swept at
+// `speed` over `lead` seconds: within a person's reach of its capsule, the
+// box's run and the walker's own over it.
+near_car(p: *Plaza, w: *Walker, speed: float, lead: float) -> bool {
     at = behaviour.object_world_position(w.object as *GameObject)
     out_x = core.abs_of(at.x - p.car_x) - CAR_HALF_X
-    out_z = core.abs_of(at.z - p.car_z) - CAR_HALF_Z
+    out_z = core.abs_of(at.z - p.car_z) - (AXLE_HALF + WHEEL_R)
     if out_x < 0.0 { out_x = 0.0 }
     if out_z < 0.0 { out_z = 0.0 }
-    clear = sqrt(out_x * out_x + out_z * out_z)
-    return clear > CAR_INSIDE && clear < CAR_HAND_OVER && p.car_speed > CAR_HARMLESS
+    return sqrt(out_x * out_x + out_z * out_z) <= REACH + (speed + RUN) * lead
+}
+
+// The eight corners of a box in the car's frame: `across` either side,
+// from `low` to `high` up, `along` ahead and behind.
+box_corners(across: float, low: float, high: float, along: float) -> ptr {
+    corners_block = calloc(8, sizeof(Vec3))
+    corners = corners_block as Vec3[]
+    k = 0
+    while k < 8 {
+        sx = across
+        if (k & 1) != 0 { sx = 0.0 - across }
+        sy = high
+        if (k & 2) != 0 { sy = low }
+        sz = along
+        if (k & 4) != 0 { sz = 0.0 - along }
+        corners[k] = core.vec3(sx, sy, sz)
+        k = k + 1
+    }
+    return corners_block
+}
+
+// The share of the sweep at which the box `corners` (in the car's frame)
+// first meets one of ragdoll `r`'s bodies, -1 for none: carried with the
+// car for `seconds`, each body going as it goes against the car (`moving`:
+// its velocity less the car's where it is, the car's turn included), or,
+// not `moving`, the box carried `by` (the car's frame) past the bodies
+// still. A body in it already meets it at 0.
+sweep_meets(p: *Plaza, r: *Ragdoll, corners: @keep ptr, seconds: float, moving: bool, by: Vec3) -> float {
+    chassis = physics.rigidbody_body(p.car_body as *Rigidbody)
+    from = dynamics.body_get_position(chassis)
+    back = core.quat_conjugate(dynamics.body_get_rotation(chassis))
+    v = dynamics.body_get_linear_velocity(chassis)
+    spin = dynamics.body_get_angular_velocity(chassis)
+    if p.bone_ends == null { p.bone_ends = calloc(2, sizeof(Vec3)) }
+    ends = p.bone_ends as Vec3[]
+    h = physics.ragdoll_human(r)
+    first = 0.0 - 1.0
+    b = 0
+    while b < physics.ragdoll_bone_count(r) {
+        if !physics.ragdoll_has_bone(r, b) { b = b + 1; continue }
+        s1, s2, radius = physics.ragdoll_bone_segment(r, b)
+        // The bone against the car, in the car's frame.
+        went = core.v3_mul(by, 0.0 - 1.0)
+        if moving {
+            car_there = core.v3_add(v, core.v3_cross(spin, core.v3_sub(core.v3_mul(core.v3_add(s1, s2), 0.5), from)))
+            went = core.v3_mul(core.quat_apply(back, core.v3_sub(dynamics.body_get_linear_velocity(human.bone_at(h, b).body_id), car_there)), seconds)
+        }
+        ends[0] = core.quat_apply(back, core.v3_sub(s1, from))
+        ends[1] = core.quat_apply(back, core.v3_sub(s2, from))
+        cast = ShapeCastPairInput { proxy_a: distance.shape_proxy(corners, 8, 0.0), proxy_b: distance.shape_proxy(p.bone_ends, 2, radius),
+                                    transform: math.transform_identity(), translation_b: went, max_fraction: 1.0, can_encroach: false }
+        out = distance.shape_cast(&cast)
+        if out.hit && (first < 0.0 || out.fraction < first) { first = out.fraction }
+        b = b + 1
+    }
+    return first
 }
 
 // Seconds a walker walking is within TRODDEN of a struck body (pelvis to
@@ -1481,6 +1671,7 @@ felt(p: *Plaza, e: *Engine) {
                 // Met before it was handed over (walked into the car's side):
                 // handed over now.
                 if w.state == WALKING { strike(p, e, w) }
+                w.touched = true
                 feel(w)
                 p.braking = true
             }
@@ -1514,6 +1705,7 @@ second(p: *Plaza, e: *Engine, ev: ContactHitEvent) {
     if hit.state != WALKING { return }
     strike(p, e, hit)
     if hit.state != KNOCKED { return }
+    hit.touched = true
     p.seconds_struck = p.seconds_struck + 1
     feel(hit)
 }
@@ -1654,6 +1846,7 @@ strike(p: *Plaza, _e: *Engine, w: *Walker) {
     held[0] = 0
     held[1] = 0
     w.state = KNOCKED
+    w.touched = false
     w.knocks = w.knocks + 1
     w.struck_at = p.seconds
     p.struck = p.struck + 1
@@ -1699,6 +1892,7 @@ recover(p: *Plaza, w: *Walker, step: float) {
 // something stands where it would stand up (character.get_up_waiting).
 get_up(p: *Plaza, w: *Walker) {
     c = w.person as *Character
+    if !w.touched { p.untouched = p.untouched + 1 }
     w.up_state = character.get_up(c, null, BLEND)
     w.up_begun = false
     w.state = RISING
@@ -1853,7 +2047,21 @@ report(p: *Plaza) {
     println("plaza ${p.seconds as int} s: ${p.count} walkers; ${p.stances} stances, a toe slid ${mean * 100.0} cm on average, ${p.worst * 100.0} at most, over ${SLID * 100.0} cm in ${p.over}; the ankle ${ankle * 100.0} cm on average; frame ${frame} ms on average, ${(p.worst_frame_ns as float) / 1000000.0} at most; the car struck ${p.struck}, ${p.returned} walking again, ${down_mean(p)} s from struck to walking on average, ${not_up(p)} not up yet; ${p.looking} watching the car; the bodies put on in ${p.build_ms} ms; heads spinning ${p.spin_seconds} s; bodies walked through ${p.trodden_seconds} s (${p.trodden_lying} s lying still); a walker's foot inside a struck body ${fin[0] + fin[1] + fin[2] + fin[3]} s (falling ${fin[0]}, lying ${fin[1]}, getting up ${fin[2]}, up again ${fin[3]}); ${p.seconds_struck} struck by a thrown body; thrown bodies through walkers ${p.through_seconds} s")
     println("plaza scorecard ${p.seconds as int} s: knees backwards ${p.back_knee} s (${p.back_knee_down} s struck), legs splayed ${p.splayed} s (${p.splayed_down} s struck), figures inside each other ${p.overlap} s (${p.overlap_down} s with one struck), sunk in the ground ${p.sunk} s (${p.sunk_down} s struck), in the car ${p.in_car} s, heads spinning ${p.spin_seconds} s, bodies walked through ${p.trodden_seconds} s, toes skating ${skate_rate(p) * 100.0} cm a walker-second (${p.skate_fast} s faster than ${SKATE_SPEED} m/s), legs flickering ${flicker_count(p)} times walking")
     meters_report(p)
-    println("plaza thrown up ${p.seconds as int} s: the car ${p.car_rise} m over its ride height at most, up at ${p.car_up} m/s at most (it comes at ${CAR_SPEED}); a person's body up at ${p.body_up} m/s at most, ${p.body_high} m high; get-ups waited ${(p.rise_waits as float) / 60.0} s for the car over them")
+    println("plaza thrown up ${p.seconds as int} s: the car ${p.car_rise} m over its ride height at most, up at ${p.car_up} m/s at most (it comes at ${CAR_SPEED}); a person's body up at ${p.body_up} m/s at most, ${p.body_high} m high; get-ups waited ${(p.rise_waits as float) / 60.0} s for the car over them; ${untouched(p)} of the ${p.struck} struck knocked down with nothing touching them; the car taken off ${p.parks} times, ${p.parked_seen} of them in view")
+}
+
+// The people struck whose bodies neither the car nor a body thrown touched
+// before they got up, and those down still, untouched DOWN_FIRST after.
+untouched(p: *Plaza) -> int {
+    n = p.untouched
+    ws = p.walkers as ptr[]
+    i = 0
+    while i < p.count {
+        w = ws[i] as *Walker
+        if w.state == KNOCKED && !w.touched && p.seconds - w.struck_at > DOWN_FIRST { n = n + 1 }
+        i = i + 1
+    }
+    return n
 }
 
 // The legs' flickers past metrics.FLICKER_ANGLE over every walker (#1012).
