@@ -383,6 +383,7 @@ struct Feet {
     toe_time: ptr                  // float[2]: seconds since it left
     toe_axes: ptr                  // float[6]: each bend's axis, the ground's space
     toe_put: ptr                   // float[6]: how far toes_flat put a toe-locked foot's ankle back onto its lock (x, 0, z), eased out as the toes relax
+    lay_n: ptr                     // float[6]: the ground's normal each foot was laid toward last frame (0 for none: up)
     drawn_known: bool
     targets: ptr                   // float[6]: the ankles' targets this frame, the ground's space
     shift: ptr                     // float[2]: how much higher the ground is under each foot, followed
@@ -1075,6 +1076,7 @@ feet_new(rig: *pose.Rig, o: *GameObject) -> *Feet {
     f.toe_time = calloc(2, 8)
     f.toe_axes = calloc(6, 8)
     f.toe_put = calloc(6, 8)
+    f.lay_n = calloc(6, 8)
     f.targets = calloc(6, 8)
     f.shift = calloc(2, 8)
     f.shift_speed = calloc(2, 8)
@@ -1268,6 +1270,7 @@ feet_free(f: *Feet) {
     free(f.toe_time)
     free(f.toe_axes)
     free(f.toe_put)
+    free(f.lay_n)
     free(f.targets)
     free(f.shift)
     free(f.shift_speed)
@@ -1415,7 +1418,9 @@ feet_lock_of(f: *Feet, side: int) -> (bool, Vec3, float, float) {
 // afresh (the ground memo, the static shapes near) are not in it. Each
 // write returns where it ended in `out`, each read where it ended in `s`.
 
-const FEET_STATE_MOST = 256            // floats feet_state_write writes at most
+// Floats feet_state_write writes at most: FEET_PAIRS twos, FEET_POINTS
+// sixes, 29 single values and six points (53 * 2 + 18 * 6 + 29 + 18).
+const FEET_STATE_MOST = 261
 
 st_put(out: float[], at: int, p: ptr, n: int) -> int {
     a = p as float[]
@@ -1452,7 +1457,7 @@ st_put_v(out: float[], at: int, v: Vec3) -> int {
 st_v(s: float[], at: int) -> Vec3 { return core.vec3(s[at], s[at + 1], s[at + 2]) }
 
 const FEET_PAIRS = 53
-const FEET_POINTS = 17
+const FEET_POINTS = 18
 
 // The feet's arrays of two (a foot each), then of six (a point each), in
 // the order the whole state keeps them: written into `s` from `at`, or
@@ -1465,7 +1470,7 @@ feet_arrays(f: *Feet, s: float[], at: int, writing: bool) -> int {
              f.step_base, f.step_s0, f.step_reach, f.step_piv, f.hold_down, f.far_off, f.land_in, f.release_time, f.slip_time, f.stance_by,
              f.bear_was, f.stance_bys, f.stance_held]
     points = [f.lock_at, f.released, f.release_off, f.tip_from, f.drawn, f.peel_axes, f.toe_axes, f.targets, f.heel_off, f.step_from,
-              f.step_to, f.clip_tips, f.last_toe, f.toe_drawn, f.step_was, f.aims, f.toe_put]
+              f.step_to, f.clip_tips, f.last_toe, f.toe_drawn, f.step_was, f.aims, f.toe_put, f.lay_n]
     n = at
     k = 0
     while k < FEET_PAIRS {
@@ -2205,6 +2210,26 @@ off_walls(f: *Feet, side: int, heel: Vec3, pad: Vec3, toe: Vec3, floor: float) -
         pass = pass + 1
     }
     return push
+}
+
+// The turn a foot is laid on the ground by (feet_solve_now's tilt): toward
+// the ground's normal `n` (none, a zero, for up) as far as `tilt` says, the
+// ground's space; none on level ground.
+lay_turn(n: Vec3, tilt: float) -> Quat {
+    if tilt <= 0.0 || core.v3_len(n) < 0.5 || (n.x == 0.0 && n.z == 0.0) { return core.quat_ident() }
+    return core.quat_slerp(core.quat_ident(), core.quat_from_to(core.vec3(0.0, 1.0, 0.0), n), tilt)
+}
+
+// Point `p` of a foot whose ankle is at `ankle`, laid by `lay` about its
+// ankle: where it is drawn over the ground, at the height the clip has it.
+laid_point(ankle: Vec3, p: Vec3, lay: Quat) -> Vec3 {
+    if lay.w >= 1.0 { return p }
+    q = core.v3_add(ankle, core.quat_apply(lay, core.v3_sub(p, ankle)))
+    return core.vec3(q.x, p.y, q.z)
+}
+
+same_turn(a: Quat, b: Quat) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
 }
 
 // The height at `at` of the plane through `on` (at height `g`) with normal `n`.
@@ -3071,7 +3096,31 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         aims[side * 3] = aim.x
         aims[side * 3 + 2] = aim.z
         lift = core.v3_add(lift, aim)
-        target = lock_foot(f, side, downs[side], ball_down, heel_rocked, core.v3_add(ankle, lift), core.v3_add(ball, lift), core.v3_add(heel, lift), dt)
+        // Its heel, toe's tip and ball where the solve draws them: the foot
+        // laid on the ground under it, turned about its ankle toward the
+        // ground's normal as far as `tilts` says (below), the normal it was
+        // laid toward last frame (lay_n), the ground a held foot stays on.
+        // Its lock holds the point drawn (toes_flat puts the drawn tip back
+        // on it, the peel turns the foot about it), so the ankle is placed
+        // off its lock by the point's laid offset; the heights stay the
+        // clip's, which say how it stands on its heel or toe (TOE_FIRST).
+        // Placed by the clip's offsets, flat, a foot laid on a 20 degree
+        // ramp going up had its tip drawn ahead of its lock, and toes_flat
+        // put it back 16.8 mm in the frame the lock went from the heel to
+        // the tip (17.5 mm, a planted toe sliding 17 mm, at test_humanoid's
+        // ramp); and as the take rolled the foot onto its toe, the ankle
+        // standing higher over the tip, it was put back 21 to 62 mm away
+        // from the hips until the leg could not reach the ramp, a
+        // push-off's toe 11 mm off it (test_ik_constraints, #1063).
+        lay_tilt = tilts[side] * f.weight
+        lay_was = slot(f.lay_n as float[], side)
+        lay = lay_turn(lay_was, lay_tilt)
+        laid_ball = laid_point(ankle, ball, lay)
+        laid_heel = laid_point(ankle, heel, lay)
+        laid_reach = core.v3_sub(laid_point(ankle, ball_at, lay), ankle)
+        (f.ball_reach as float[])[side * 3] = laid_reach.x
+        (f.ball_reach as float[])[side * 3 + 2] = laid_reach.z
+        target = lock_foot(f, side, downs[side], ball_down, heel_rocked, core.v3_add(ankle, lift), core.v3_add(laid_ball, lift), core.v3_add(laid_heel, lift), dt)
         held_before = (f.was_locked as float[])[side] > 0.5
         locked_now = (f.locked as float[])[side] > 0.5
         // Caught again after a flicker (lock_foot), it keeps the heading it was
@@ -3090,7 +3139,7 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         if !locked_now && (f.was_locked as float[])[side] > 0.5 { (f.released_yaw as float[])[side] = held }
         (f.was_locked as float[])[side] = 0.0
         if locked_now { (f.was_locked as float[])[side] = 1.0 }
-        if f.steps { target = step_foot(f, side, target, core.v3_add(ankle, lift), core.v3_add(ball, lift), core.v3_add(heel, lift), ball_down, clip_yaw, downs, chasing, dt) }
+        if f.steps { target = step_foot(f, side, target, core.v3_add(ankle, lift), core.v3_add(laid_ball, lift), core.v3_add(laid_heel, lift), ball_down, clip_yaw, downs, chasing, dt) }
         // A foot stepping is off the ground through its step, which lifts it
         // and sets it down: not held down (held down as the clip has it, a
         // stand's two feet, a step turning on the spot slid along the floor,
@@ -3131,6 +3180,25 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         }
         offset = core.vec3(target.x - clip_ankle.x, 0.0, target.z - clip_ankle.z)
         g, n, stand = foot_ground(f, rig, worlds, side, clip_ankle, offset, floor, soles[side], shift[side], dt)
+        // A held foot laid this frame other than lock_foot laid it (the
+        // ground under it of another slope than last frame's, or its tilt
+        // changed since): its ankle placed by the point's offset laid as the
+        // solve lays it now, so that point stays on its lock, and the ground
+        // under the ankle read on the plane there. Left placed by last
+        // frame's lay, the point would be drawn off its lock by the
+        // difference of the two lays of its offset, as the flat one put it
+        // off on a slope (above).
+        lay_now = lay_turn(n, tilts[side] * f.weight)
+        held_lock = (f.locked as float[])[side] > 0.5 && !feet_stepping(f, side) && !slip_stepping(f, side)
+        held_off = core.v3_sub(heel, ankle)
+        if (f.pivot as float[])[side] > 1.5 { held_off = core.v3_sub(ball, ankle) }
+        if (f.pivot as float[])[side] > 2.5 { held_off = core.v3_sub(ball_at, ankle) }
+        if held_lock && !same_turn(lay_now, lay) {
+            laid_by = core.v3_sub(core.quat_apply(lay, held_off), core.quat_apply(lay_now, held_off))
+            moved_to = core.vec3(target.x + laid_by.x, target.y, target.z + laid_by.z)
+            if n.y > 0.0 { g = plane_at(g, n, target, moved_to) }
+            target = moved_to
+        }
         // Down for the soles only while the clip has its sole on its floor too
         // (its lowest point within SOLE_DOWN of it): a clip lifts a foot a
         // few frames before its contact ends, and a foot pinned to the ground
@@ -3189,6 +3257,7 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         shift[side] = rise
         speeds[side] = rising
         normals[side] = n
+        put(f.lay_n as float[], side, n)
         targets[side * 3] = target.x
         targets[side * 3 + 1] = target.y
         targets[side * 3 + 2] = target.z
@@ -3759,6 +3828,8 @@ time_left(left: float, dt: float, total: float) -> float {
 // side step's toe slid 6 mm along the floor as the heel came down.
 // Let go of
 // over RELEASE once the clip lifts it.
+// `ball` and `heel` are where the solve draws them over the ground (laid on
+// it, feet_solve_now), at the heights the clip has them.
 lock_foot(f: *Feet, side: int, down: float, ball_down: bool, heel_rocked: bool, ankle: Vec3, ball: Vec3, heel: Vec3, dt: float) -> Vec3 {
     slipping = f.slipping as float[]
     locked = f.locked as float[]
@@ -6794,6 +6865,7 @@ feet_reset(f: *Feet) {
         (f.peels as float[])[k] = 0.0
         (f.toe_bends as float[])[k] = 0.0
         put(f.toe_put as float[], k, core.vec3(0.0, 0.0, 0.0))
+        put(f.lay_n as float[], k, core.vec3(0.0, 0.0, 0.0))
         (f.toe_speed as float[])[k] = 0.0
         (f.clears as float[])[k] = 0.0
         (f.clear_speeds as float[])[k] = 0.0
