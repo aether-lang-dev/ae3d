@@ -12,7 +12,7 @@ the pommel) at the origin, its front (the edge's way, the muzzle's) +z.
 | `longsword.item` | a longsword, two-handed: a 26 cm grip, a 94 cm blade | 1.22 | 1.5 |
 | `axe.item` | a felling axe, two-handed: a 90 cm haft, a 2.2 kg head | 0.91 | 3.2 |
 | `bat.item` | a baseball bat, two-handed | 0.84 | 0.9 |
-| `pistol.item` | a 9 mm pistol, its grip raked 18 degrees, a trigger | 0.19 | 0.85 |
+| `pistol.item` | a 9 mm pistol, its grip raked 18 degrees, a trigger, a sight; aimed held out in both hands | 0.19 | 0.85 |
 | `rifle.item` | an assault rifle: a pistol grip, a fore-end for the other hand, a trigger | 0.95 | 3.6 |
 | `bowl.item` | a soup bowl, 26 cm across, cradled from under its sides in both hands, a carry pose | 0.26 | 0.8 |
 
@@ -46,7 +46,14 @@ A kind declares:
   (`items.aim`), read as a socket is: a rifle on the chest, its butt at the
   right shoulder, bladed across it. Aimed, it rides on that joint, the
   trunk turns the line from its main grip along its front onto the point,
-  and both hands go on their grips;
+  and both hands go on their grips. A kind with a `sight` and no `butt` (a
+  pistol's) is held out instead: its sight line along the line from the
+  main eye straight ahead (the aim's `front`), as far out as puts the main
+  palm at the arm's soft reach, the main hand bringing it up from where it
+  is and down again (the item never leaves the hand); the aim's offset is
+  not read;
+- `grip off ... aimed`: a second grip held only while the item is aimed (a
+  pistol's support hand), the item one-handed otherwise;
 - `hold <animation>`: the pose its arms are held in while it is held
   between swings, that take's first frame (a sword's ready guard), on the
   main arm, and on both for a two-handed kind (a bowl's carry);
