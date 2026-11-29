@@ -105,15 +105,18 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout in the module's header): the
-eye's view and lens, each draw's world matrix and material, and the meshes
-that are new or changed since. `batch_submit` checks the buffer whole and
-refuses one that is malformed or over the host's limits with its reason,
-changing nothing; it then queues a canvas draw for each of the buffer's
-draws with ae3d's own pair for its material (`ae3d.batchmaterials`: the
-first is three.js's MeshNormalMaterial). `batch_draw` draws the canvas and
-`batch_pixels` reads it back, rows top first, for a host that composites
-the picture itself. OpenGL only so far.
+in one buffer a frame (`ae3d.batch`, its layout, version 2, in the module's
+header): the eye's view and lens, the lights (ambient, and up to four
+directional), each draw's world matrix and material, and the meshes that are
+new or changed since, a mesh with its vertices' colours if it has them.
+`batch_submit` checks the buffer whole and refuses one that is malformed or
+over the host's limits with its reason, changing nothing; it then queues a
+canvas draw for each of the buffer's draws with ae3d's own pair for its
+material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, and its
+MeshStandardMaterial without maps, lit by three.js's physical model with
+its DFG table). `batch_draw` draws the canvas and `batch_pixels` reads it
+back, rows top first, for a host that composites the picture itself.
+OpenGL only so far.
 
 ```aether
 b = batch.batch_new(renderer, 640, 480)          // a GLRenderer that is up, no window needed
@@ -123,6 +126,10 @@ batch.batch_draw(b)
 pixels = batch.batch_pixels(b)
 ```
 
-`tests/test_batch` holds it to a cube's pose worked out by hand, and draws
-three.js's README cube from the batches its `AeRenderer` made on sae's
-engine, held by three.js's own maths to within 1/255.
+`tests/test_batch` holds it to a cube's pose worked out by hand: its
+normals, then the cube coloured a colour a face under an ambient and a
+directional light, from three angles of the eye, each face's centre what
+three.js's physical model makes of it (worked out on the CPU from the same
+table) to 3/255. It draws three.js's README cube from the batches its
+`AeRenderer` made on sae's engine, held by three.js's own maths to within
+1/255.

@@ -6,23 +6,49 @@
 // eye's space, packed into a colour as three.js packs it,
 // normalize(n) * 0.5 + 0.5, written as it is (three.js's normal material
 // has no colour-space step), with its opacity as alpha.
+//
+// The second is three.js's MeshStandardMaterial without maps: its colour
+// (times the mesh's vertex colours when the draw asks), roughness,
+// metalness and emissive, lit by an ambient light and up to four
+// directional ones as three.js's physical model lights them
+// (lights_physical_pars_fragment, lights_fragment_begin): Lambert's
+// diffuse, less what the specular interface reflects, and GGX's specular
+// with Smith's correlated visibility and Schlick's Fresnel in three.js's
+// spherical-Gaussian form, F0 0.04 for a dielectric (an IOR of 1.5), made
+// up for what multiple scattering loses as three.js makes it up, from its
+// DFG table (`dfg`, ae3d.batch's copy of three.js's). Then three.js's
+// output step for an sRGB canvas: no tone mapping, and sRGB's transfer
+// function.
+
+// A mesh's vertex colours ride in ae3d's vertex's uv and baked-occlusion
+// floats (red and green the uv, blue the occlusion): no material here reads
+// a uv, and ae3d's vertex has no colour of its own. A textured material
+// needs the uv back, and so a colour slot in ae3d's vertex first.
 
 import std.quote
 import ae3d.gpu (GpuShader, vertex, fragment)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, mul, xyz, normalize)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3, texture_lod)
 
-exports (BatchVertex, NormalVaryings, normal_vertex, normal_pixel)
+exports (BatchVertex, NormalVaryings, StandardVaryings, normal_vertex, normal_pixel, standard_vertex, standard_pixel)
 
 // What a batch's mesh gives a vertex, as ae3d's vertex has it.
 struct BatchVertex {
     position: vec3
     uv: vec2
     normal: vec3
+    occlusion: float
 }
 
 struct NormalVaryings {
     position: vec4
     eye_normal: vec3
+}
+
+struct StandardVaryings {
+    position: vec4
+    eye_position: vec3
+    eye_normal: vec3
+    tint: vec3
 }
 
 // `mvp` the projection times the eye's view times the object's world
@@ -43,5 +69,98 @@ normal_pixel(opacity: float) -> *GpuShader {
     return fragment("batch_normal_pixel") quote | f: NormalVaryings | {
         n = normalize(f.eye_normal)
         return vec4(n * 0.5 + vec3(0.5, 0.5, 0.5), opacity)
+    }
+}
+
+// `eye` the eye's view times the object's world matrix (mvp and turn as
+// above). `vertex_colours` 1 takes each vertex's colour from the mesh, 0
+// white.
+standard_vertex(mvp: mat4, eye: mat4, turn: mat4, vertex_colours: float) -> *GpuShader {
+    return vertex("batch_standard_vertex") quote | v: BatchVertex | {
+        own = vec3(v.uv.x, v.uv.y, v.occlusion)
+        return StandardVaryings {
+            position: mul(mvp, vec4(v.position, 1.0)),
+            eye_position: xyz(mul(eye, vec4(v.position, 1.0))),
+            eye_normal: xyz(mul(turn, vec4(v.normal, 0.0))),
+            tint: own * vertex_colours + splat3(1.0 - vertex_colours)
+        }
+    }
+}
+
+// Schlick's Fresnel in three.js's form (F_Schlick, f90 1).
+@quotable
+batch_fresnel(f0: vec3, dot_vh: float) -> vec3 {
+    fresnel = exp2((0.0 - 5.55473 * dot_vh - 6.98316) * dot_vh)
+    return f0 * (1.0 - fresnel) + splat3(fresnel)
+}
+
+// One directional light's share at a point, as three.js's
+// RE_Direct_Physical has it: `l` toward the light (a unit vector), `light`
+// its colour times its intensity, all in the eye's space; `diffuse` the
+// surface's diffuse colour, `f0` its specular colour blended with its
+// metalness, `spec` its dielectric one, `comp` the multiple-scattering
+// make-up.
+@quotable
+batch_direct(n: vec3, v: vec3, l: vec3, light: vec3, diffuse: vec3, f0: vec3, spec: vec3, comp: vec3, rough: float) -> vec3 {
+    dot_nl = clamp(dot(n, l), 0.0, 1.0)
+    dot_nv = clamp(dot(n, v), 0.0, 1.0)
+    h = normalize(l + v)
+    dot_nh = clamp(dot(n, h), 0.0, 1.0)
+    dot_vh = clamp(dot(v, h), 0.0, 1.0)
+    alpha = rough * rough
+    a2 = alpha * alpha
+    gv = dot_nl * sqrt(a2 + (1.0 - a2) * dot_nv * dot_nv)
+    gl = dot_nv * sqrt(a2 + (1.0 - a2) * dot_nl * dot_nl)
+    vis = 0.5 / max(gv + gl, 0.000001)
+    den = dot_nh * dot_nh * (a2 - 1.0) + 1.0
+    d = 0.3183098861837907 * a2 / (den * den)
+    specular = batch_fresnel(f0, dot_vh) * (vis * d) * comp
+    lambert = diffuse * 0.3183098861837907 * (splat3(1.0) - batch_fresnel(spec, dot_vh))
+    return light * dot_nl * (specular + lambert)
+}
+
+// sRGB's transfer function for one channel, as three.js's
+// sRGBTransferOETF writes it.
+@quotable
+batch_srgb(c: float) -> float {
+    if c <= 0.0031308 {
+        return c * 12.92
+    }
+    return pow(c, 0.41666) * 1.055 - 0.055
+}
+
+// `colour`, `emissive`, `ambient` and the lights' colours linear, as
+// three.js's working colour space has them; `d0`..`d3` toward each
+// directional light, unit vectors in the eye's space (a light that is not
+// there is black, with any unit direction). `rough` is three.js's
+// roughness, floored as three.js floors it; `dfg` its DFG table, read at
+// (roughness, n.v).
+standard_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: vec3, ambient: vec3,
+               d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dfg: Texture) -> *GpuShader {
+    return fragment("batch_standard_pixel") quote | f: StandardVaryings | {
+        n = normalize(f.eye_normal)
+        v = normalize(f.eye_position * (0.0 - 1.0))
+        base = colour * f.tint
+        diffuse = base * (1.0 - metal)
+        spec = splat3(0.04)
+        f0 = spec * (1.0 - metal) + base * metal
+        r = min(max(rough, 0.045), 1.0)
+        nv = clamp(dot(n, v), 0.0, 1.0)
+        fab = texture_lod(dfg, vec2(r, nv), 0.0)
+        ess = fab.x + fab.y
+        comp = splat3(1.0) + f0 * (1.0 / ess - 1.0)
+        // The ambient light: three.js's RE_IndirectDiffuse_Physical, less
+        // what its single and multiple scattering take (computeMultiscattering).
+        fss_ess = spec * fab.x + splat3(fab.y)
+        ems = 1.0 - ess
+        favg = spec + (splat3(1.0) - spec) * 0.047619
+        fms = fss_ess * favg / (splat3(1.0) - favg * ems)
+        lit = ambient * diffuse * 0.3183098861837907 * (splat3(1.0) - fss_ess - fms * ems)
+        lit = lit + batch_direct(n, v, d0, c0, diffuse, f0, spec, comp, r)
+        lit = lit + batch_direct(n, v, d1, c1, diffuse, f0, spec, comp, r)
+        lit = lit + batch_direct(n, v, d2, c2, diffuse, f0, spec, comp, r)
+        lit = lit + batch_direct(n, v, d3, c3, diffuse, f0, spec, comp, r)
+        lit = lit + emissive
+        return vec4(vec3(batch_srgb(lit.x), batch_srgb(lit.y), batch_srgb(lit.z)), opacity)
     }
 }
