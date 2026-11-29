@@ -119,11 +119,23 @@ canvas draw for each of the buffer's draws with ae3d's own pair for its
 material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, its
 MeshStandardMaterial lit by three.js's physical model with its DFG table,
 its MeshLambertMaterial, and its MeshBasicMaterial and LineBasicMaterial;
-the lit and basic ones with a colour map), after each shadow map's pass
+the lit and basic ones with a colour map; and one ShaderMaterial copied by
+hand, the sky dome of three.js's webgl_lights_hemisphere example, material
+5), after each shadow map's pass
 into a data canvas of its own (`gl.renderer_canvas_new_data`, sampled by
 the lit pair as three.js samples a PCFShadowMap). `batch_draw` draws the
 canvases and `batch_pixels` reads the batch's back, rows top first, for a
 host that composites the picture itself. OpenGL only so far.
+
+A host cannot send shader text: a batch names one of ae3d's own pairs.
+Material 5 is the one ShaderMaterial ae3d has a copy of, that example's
+sky (its GLSL ported by hand to `batchmaterials.sky_vertex` and
+`sky_pixel`): three.js's AeRenderer sends it for a ShaderMaterial the page
+marks `userData.aeShader = 'sky'` that has the sky's four uniforms, which
+ride in the draw's colour (top), roughness (offset), metalness (exponent)
+and emissive (bottom) words. It is written as the GLSL writes it, with no
+tone mapping, colour-space or fog step. A general answer for a host's
+shaders (a quote shader the host names, say) can replace the mark later.
 
 ```aether
 b = batch.batch_new(renderer, 640, 480)          // a GLRenderer that is up, no window needed
@@ -137,6 +149,10 @@ pixels = batch.batch_pixels(b)
 normals, then the cube coloured a colour a face under an ambient and a
 directional light, from three angles of the eye, each face's centre what
 three.js's physical model makes of it (worked out on the CPU from the same
-table) to 3/255. It draws three.js's README cube from the batches its
+table) to 3/255; the standard material's indirect light alone (under an
+ambient and a hemisphere light: three.js's indirect diffuse and its
+indirect specular, getIndirectLightRadiance with no environment map) the
+same way; and the sky from inside a cube, 25 pixels each the colour the
+example's shader makes of the point it sees, unencoded. It draws three.js's README cube from the batches its
 `AeRenderer` made on sae's engine, held by three.js's own maths to within
 1/255.

@@ -511,6 +511,10 @@ fn standard_channel(n: Vec3, v: Vec3, l: Vec3, base: float, light: float, ambien
     favg = spec + (1.0 - spec) * 0.047619
     fms = fss * favg / (1.0 - favg * ems)
     out = ambient * base * 0.3183098861837907 * (1.0 - fss - fms * ems)
+    // and its indirect specular: the ambient light's radiance (three.js's
+    // getIndirectLightRadiance has it, with no environment map) times the
+    // single and multiple scattering
+    out = out + ambient * 0.3183098861837907 * (fss + fms * ems)
     h = unit(core.vec3(l.x + v.x, l.y + v.y, l.z + v.z))
     nl = clamp01(dot3(n, l))
     nh = clamp01(dot3(n, h))
@@ -726,6 +730,204 @@ fn lambert_faces_hold(pixels: ptr, rx: float, ry: float, sc: Scene, label: strin
         k = k + 1
     }
     check("${label}: the eye sees ${seen} faces", seen >= 1)
+}
+
+// --- the standard material's indirect light, and the sky, on the CPU ----------
+//
+// The coloured cube drawn by the standard material (rough, partly metal)
+// under the ambient and hemisphere lights alone: three.js's
+// RE_IndirectDiffuse_Physical (the irradiance, less what the specular
+// interface takes) and its RE_IndirectSpecular_Physical with no
+// environment map (getIndirectLightRadiance: the hemisphere read along the
+// reflection, bent toward the normal by the roughness's fourth power,
+// times the single and multiple scattering, the dielectric's and the
+// metal's mixed by the metalness).
+
+const IND_ROUGH = 0.4
+const IND_METAL = 0.6
+
+fn indirect_lights(w: *Writer) {
+    u(w, 2)
+    light(w, batch.LIGHT_AMBIENT, core.vec3(AMBIENT, AMBIENT, AMBIENT), core.vec3(0.0, 0.0, 0.0))
+    rest = calloc(37, 4)
+    _g0 = mem.set_float32(rest, 3 * 4, GROUND)
+    _g1 = mem.set_float32(rest, 4 * 4, GROUND)
+    _g2 = mem.set_float32(rest, 5 * 4, GROUND)
+    light_words(w, batch.LIGHT_HEMISPHERE, core.vec3(SKY_R, SKY_G, SKY_B), core.vec3(0.0, 1.0, 0.0), rest)
+    free(rest)
+}
+
+fn indirect_batch(frame: int, rx: float, ry: float) -> *Writer {
+    w = writer_new(2048)
+    u(w, batch.MAGIC as long); u(w, batch.VERSION as long); u(w, 0); u(w, frame as long)
+    camera(w)
+    f(w, 0.0); f(w, 0.0); f(w, 0.0); f(w, 1.0)
+    header_rest(w, 0, 1.0, 0, core.vec3(0.0, 0.0, 0.0), 1.0, 2.0)
+    indirect_lights(w)
+    u(w, 0); u(w, 0)
+    u(w, 1); cube(w, 10, true)
+    u(w, 0)
+    u(w, 1)
+    u(w, 10); u(w, batch.MATERIAL_STANDARD as long); u(w, batch.FLAG_MESH_COLOURS as long); f(w, 1.0)
+    world(w, rx, ry)
+    f(w, 1.0); f(w, 1.0); f(w, 1.0); f(w, IND_ROUGH); f(w, IND_METAL); f(w, 0.0); f(w, 0.0); f(w, 0.0)
+    no_map(w)
+    _s = mem.set_u32_le(w.data, 8, w.at as long)
+    return w
+}
+
+fn hemi_irradiance(d: Vec3, up: Vec3, sky: float) -> float {
+    hw = 0.5 * dot3(d, up) + 0.5
+    return AMBIENT + GROUND * (1.0 - hw) + sky * hw
+}
+
+// One channel: `base` the face's colour, `sky` the hemisphere's sky in it.
+fn indirect_channel(n: Vec3, v: Vec3, base: float, sky: float) -> float {
+    r = IND_ROUGH
+    metal = IND_METAL
+    nv = clamp01(dot3(n, v))
+    fa = dfg(r, nv, 0)
+    fb = dfg(r, nv, 1)
+    ess = fa + fb
+    ems = 1.0 - ess
+    spec = 0.04
+    fss = spec * fa + fb
+    favg = spec + (1.0 - spec) * 0.047619
+    fms = fss * favg / (1.0 - favg * ems)
+    up = by_yaw(core.vec3(0.0, 1.0, 0.0))
+    k = 0.3183098861837907
+    out = hemi_irradiance(n, up, sky) * base * (1.0 - metal) * k * (1.0 - fss - fms * ems)
+    r4 = r * r * r * r
+    nvd = dot3(n, v)
+    refl = core.vec3(2.0 * nvd * n.x - v.x, 2.0 * nvd * n.y - v.y, 2.0 * nvd * n.z - v.z)
+    rv = unit(core.vec3(refl.x * (1.0 - r4) + n.x * r4, refl.y * (1.0 - r4) + n.y * r4, refl.z * (1.0 - r4) + n.z * r4))
+    radiance = hemi_irradiance(rv, up, sky) * k
+    fss_m = base * fa + fb
+    favg_m = base + (1.0 - base) * 0.047619
+    fms_m = fss_m * favg_m / (1.0 - favg_m * ems)
+    single = fss * (1.0 - metal) + fss_m * metal
+    multi = (fms * (1.0 - metal) + fms_m * metal) * ems
+    out = out + radiance * (single + multi)
+    return clamp01(srgb(out)) * 255.0
+}
+
+fn indirect_faces_hold(pixels: ptr, rx: float, ry: float, label: string) {
+    k = 0
+    seen = 0
+    while k < 6 {
+        n = eye_normal(k, rx, ry)
+        centre = face_normal(k)
+        c0, c1, c2 = turned(rx, ry)
+        e = by_yaw(core.vec3(HALF * (c0.x * centre.x + c1.x * centre.y + c2.x * centre.z),
+                             HALF * (c0.y * centre.x + c1.y * centre.y + c2.y * centre.z),
+                             HALF * (c0.z * centre.x + c1.z * centre.y + c2.z * centre.z)))
+        v = unit(core.vec3(0.0 - e.x, 0.0 - e.y, 1.0 - e.z))
+        if dot3(n, v) > 0.15 {
+            x, y = project(core.vec3(HALF * centre.x, HALF * centre.y, HALF * centre.z), rx, ry)
+            col = face_colour(k)
+            wr = indirect_channel(n, v, col.x, SKY_R)
+            wg = indirect_channel(n, v, col.y, SKY_G)
+            wb = indirect_channel(n, v, col.z, SKY_B)
+            r = channel(pixels, x, y, 0)
+            g = channel(pixels, x, y, 1)
+            b = channel(pixels, x, y, 2)
+            check("${label}: face ${k} at (${x}, ${y}) is ${r} ${g} ${b}, three.js's indirect light says ${wr} ${wg} ${wb}",
+                  fabs((r as float) - wr) <= 3.0 && fabs((g as float) - wg) <= 3.0 && fabs((b as float) - wb) <= 3.0)
+            seen = seen + 1
+        }
+        k = k + 1
+    }
+    check("${label}: the eye sees ${seen} faces", seen >= 1)
+}
+
+// The sky: the plain cube made 30 times bigger (3 a side's half), the eye
+// inside it, its back faces drawn by the sky material. A pixel sees the
+// world point where its ray leaves the cube; the example's fragment shader
+// makes that point's colour, unencoded, whatever the batch's tone mapping
+// and fog (both on here: the sky takes neither).
+
+const SKY_SCALE = 30.0
+const SKY_OFFSET = 0.4
+const SKY_EXPONENT = 0.6
+
+fn sky_top() -> Vec3 { return core.vec3(0.0, 0.3, 0.9) }
+fn sky_bottom() -> Vec3 { return core.vec3(1.0, 0.9, 0.7) }
+
+fn sky_batch(frame: int, flags: int, map: int) -> *Writer {
+    w = writer_new(1024)
+    u(w, batch.MAGIC as long); u(w, batch.VERSION as long); u(w, 0); u(w, frame as long)
+    camera(w)
+    f(w, 0.0); f(w, 0.0); f(w, 0.0); f(w, 1.0)
+    header_rest(w, batch.TONE_NEUTRAL, 1.6, batch.FOG_LINEAR, core.vec3(0.2, 0.2, 0.2), 0.5, 1.0)
+    u(w, 0)
+    u(w, 0); u(w, 0)
+    u(w, 1); cube(w, 11, (flags & batch.FLAG_MESH_COLOURS) != 0)
+    u(w, 0)
+    u(w, 1)
+    u(w, 11); u(w, batch.MATERIAL_SKY as long); u(w, flags as long); f(w, 1.0)
+    f(w, SKY_SCALE); f(w, 0.0); f(w, 0.0); f(w, 0.0)
+    f(w, 0.0); f(w, SKY_SCALE); f(w, 0.0); f(w, 0.0)
+    f(w, 0.0); f(w, 0.0); f(w, SKY_SCALE); f(w, 0.0)
+    f(w, 0.0); f(w, 0.0); f(w, 0.0); f(w, 1.0)
+    t = sky_top()
+    bt = sky_bottom()
+    f(w, t.x); f(w, t.y); f(w, t.z); f(w, SKY_OFFSET); f(w, SKY_EXPONENT); f(w, bt.x); f(w, bt.y); f(w, bt.z)
+    u(w, map as long)
+    f(w, 1.0); f(w, 0.0); f(w, 0.0)
+    f(w, 0.0); f(w, 1.0); f(w, 0.0)
+    _s = mem.set_u32_le(w.data, 8, w.at as long)
+    return w
+}
+
+// What the example's sky shader makes of pixel (x, y)'s centre.
+fn sky_at(x: int, y: int) -> Vec3 {
+    s = 1.0 / tan(35.0 * 3.141592653589793 / 180.0)
+    nx = ((x as float) + 0.5) / (SIZE as float) * 2.0 - 1.0
+    ny = 1.0 - ((y as float) + 0.5) / (SIZE as float) * 2.0
+    d = core.vec3(nx / s, ny / s, 0.0 - 1.0)
+    o = core.vec3(0.0, 0.0, 1.0)
+    e = HALF * SKY_SCALE
+    t = 1000.0
+    if d.x > 0.0 { t = fmin(t, (e - o.x) / d.x) }
+    if d.x < 0.0 { t = fmin(t, (0.0 - e - o.x) / d.x) }
+    if d.y > 0.0 { t = fmin(t, (e - o.y) / d.y) }
+    if d.y < 0.0 { t = fmin(t, (0.0 - e - o.y) / d.y) }
+    t = fmin(t, (0.0 - e - o.z) / d.z)
+    p = unit(core.vec3(o.x + t * d.x + SKY_OFFSET, o.y + t * d.y + SKY_OFFSET, o.z + t * d.z + SKY_OFFSET))
+    h = p.y
+    if h < 0.0 { h = 0.0 }
+    k = pow(h, SKY_EXPONENT)
+    top = sky_top()
+    bottom = sky_bottom()
+    return core.vec3((bottom.x * (1.0 - k) + top.x * k) * 255.0, (bottom.y * (1.0 - k) + top.y * k) * 255.0,
+                     (bottom.z * (1.0 - k) + top.z * k) * 255.0)
+}
+
+fn fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+fn sky_holds(pixels: ptr, label: string) {
+    held = 0
+    iy = 0
+    while iy < 5 {
+        ix = 0
+        while ix < 5 {
+            x = 13 + ix * 57
+            y = 13 + iy * 57
+            want = sky_at(x, y)
+            r = channel(pixels, x, y, 0)
+            g = channel(pixels, x, y, 1)
+            b = channel(pixels, x, y, 2)
+            ok = fabs((r as float) - want.x) <= 2.0 && fabs((g as float) - want.y) <= 2.0 && fabs((b as float) - want.z) <= 2.0
+            if !ok { println("    ${label}: (${x}, ${y}) is ${r} ${g} ${b}, the sky's shader says ${want.x} ${want.y} ${want.z}") }
+            if ok { held = held + 1 }
+            ix = ix + 1
+        }
+        iy = iy + 1
+    }
+    check("${label}: ${held} of 25 points are the sky's shader's colour, unencoded, not tone mapped or fogged", held == 25)
 }
 
 // --- a shadow ------------------------------------------------------------------
@@ -1211,6 +1413,35 @@ main() {
     batch.batch_draw(b)
     if shot != null { _p = png.write("${shot}/lambert_toned.png", batch.batch_pixels(b), SIZE, SIZE) }
     lambert_faces_hold(batch.batch_pixels(b), rx, ry, toned, "Lambert, tone mapped and fogged")
+    writer_free(w)
+
+    // The standard material under the ambient and hemisphere lights alone:
+    // its indirect diffuse and specular.
+    w = indirect_batch(26, rx, ry)
+    why = batch.batch_submit(b, w.data, w.at * 4)
+    check("the indirect-light batch is taken (${why})", why == "")
+    batch.batch_draw(b)
+    if shot != null { _p = png.write("${shot}/indirect.png", batch.batch_pixels(b), SIZE, SIZE) }
+    indirect_faces_hold(batch.batch_pixels(b), rx, ry, "the standard's indirect light")
+    writer_free(w)
+
+    // The sky, from inside a cube 30 times the size, its back faces.
+    w = sky_batch(27, batch.FLAG_BACK_SIDE, 0)
+    why = batch.batch_submit(b, w.data, w.at * 4)
+    check("the sky batch is taken (${why})", why == "")
+    batch.batch_draw(b)
+    if shot != null { _p = png.write("${shot}/sky.png", batch.batch_pixels(b), SIZE, SIZE) }
+    sky_holds(batch.batch_pixels(b), "the sky")
+    writer_free(w)
+    w = sky_batch(28, batch.FLAG_BACK_SIDE + batch.FLAG_MESH_COLOURS, 0)
+    refused(b, w, w.at * 4, "which its material does not take", "the sky asking for its mesh's colours")
+    writer_free(w)
+    w = sky_batch(28, batch.FLAG_BACK_SIDE, 3)
+    refused(b, w, w.at * 4, "which its material does not take", "the sky with a map")
+    writer_free(w)
+    w = sky_batch(28, batch.FLAG_BACK_SIDE, 0)
+    _m6 = mem.set_u32_le(w.data, (w.at - 35 + 1) * 4, 6)
+    refused(b, w, w.at * 4, "material 6 is not one there is", "a material past the sky")
     writer_free(w)
 
     // A shadow: the cube's on the floor behind it, from the directional
