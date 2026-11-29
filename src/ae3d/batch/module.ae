@@ -10,7 +10,7 @@
 // is changed, and a batch that is malformed or over the limits changes
 // nothing and says why.
 //
-// Layout, version 2: 32-bit words, little-endian (u = unsigned, f = float).
+// Layout, version 3: 32-bit words, little-endian (u = unsigned, f = float).
 //
 //   u  magic  0x31424541 ("AEB1")     u  version  2
 //   u  words, the whole batch's       u  frame, the host's count
@@ -22,20 +22,31 @@
 //        f colour[3]     its colour times its intensity, linear
 //        f direction[3]  toward the light, in the world (directional; 0 for ambient)
 //        u 0
+//   u  textures T, then for each:
+//        u id (not 0), u bytes N, u flags (1: its colours are sRGB),
+//        N bytes of an image file (PNG, JPEG, GIF, TGA or BMP), in words,
+//        its last word's spare bytes 0; decoded here (ae3d.picture), its
+//        first row the image's top, read at v = 1 (three.js's flipY)
+//   u  textures freed, then their ids
 //   u  meshes M, then for each:
 //        u id (not 0), u vertices V, u indices I (0: V/3 triangles in order),
 //        u attributes (1: colours),
 //        f position[3V], f normal[3V], f uv[2V], f colour[3V] (with colours, each 0 to 1),
 //        u index[I]
 //   u  freed F, then F mesh ids
-//   u  draws D, then for each (28 words):
-//        u mesh id, u material (1: normals, 2: standard),
+//   u  draws D, then for each (35 words):
+//        u mesh id, u material (1: normals, 2: standard, 3: basic),
 //        u flags (1: both sides, 2: the mesh's colours), f opacity,
 //        f world[16],
-//        f colour[3], f roughness, f metalness, f emissive[3]   (standard; 0 for normals)
+//        f colour[3], f roughness, f metalness, f emissive[3]   (standard and basic; 0 for normals)
+//        u map (a texture's id, 0 none), f uv[6]: the map's uv matrix's
+//          first two rows (three.js's uvTransform), u' = uv0 . (u, v, 1)
 //
-// The materials are ae3d.batchmaterials': three.js's MeshNormalMaterial and
-// MeshStandardMaterial without maps. Only OpenGL draws a batch so far (the
+// A mesh's colours ride in its uv (ae3d.batchmaterials), so a draw that
+// takes its mesh's colours has no map.
+//
+// The materials are ae3d.batchmaterials': three.js's MeshNormalMaterial,
+// MeshStandardMaterial and MeshBasicMaterial, with a colour map. Only OpenGL draws a batch so far (the
 // canvas's pairs compiled from their trees); Vulkan wants the pairs'
 // SPIR-V made at build time.
 
@@ -50,12 +61,14 @@ import ae3d.gpu
 import ae3d.gpu (GpuShader)
 import ae3d.shaderlib (mat4, vec3, mat4_floats, mul_m4, m4_at, Texture)
 import ae3d.batchmaterials
+import ae3d.picture
 
 exports (
     Batch, batch_new, batch_free, batch_set_limits, batch_submit, batch_draw, batch_pixels,
     batch_width, batch_height, batch_frame, batch_mesh_count, batch_vertex_count, batch_draw_count,
-    batch_triangle_count, batch_light_count, batch_dfg_entry, DFG_SIZE, MAGIC, VERSION, HEADER_WORDS, LIGHT_WORDS, DRAW_WORDS,
-    MATERIAL_NORMAL, MATERIAL_STANDARD, FLAG_DOUBLE_SIDE, FLAG_MESH_COLOURS, MESH_COLOURS,
+    batch_triangle_count, batch_light_count, batch_texture_count, batch_dfg_entry, DFG_SIZE, MAGIC, VERSION, HEADER_WORDS, LIGHT_WORDS, DRAW_WORDS,
+    MATERIAL_NORMAL, MATERIAL_STANDARD, MATERIAL_BASIC, FLAG_DOUBLE_SIDE, FLAG_MESH_COLOURS, MESH_COLOURS, TEXTURE_SRGB,
+    MAX_TEXTURES, MAX_TEXTURE_BYTES, MAX_TEXTURE_SIDE,
     LIGHT_AMBIENT, LIGHT_DIRECTIONAL, MAX_LIGHTS, MAX_DIRECTIONAL
 )
 
@@ -63,14 +76,20 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern ldexp(x: float, e: int) -> float
 extern sqrt(x: float) -> float
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 
 const MAGIC = 826426689            // "AEB1", 0x31424541
-const VERSION = 2
+const VERSION = 3
 const HEADER_WORDS = 40
 const LIGHT_WORDS = 8
-const DRAW_WORDS = 28
+const DRAW_WORDS = 35
 const MATERIAL_NORMAL = 1
 const MATERIAL_STANDARD = 2
+const MATERIAL_BASIC = 3
+const TEXTURE_SRGB = 1
+const MAX_TEXTURES = 256           // live textures
+const MAX_TEXTURE_BYTES = 67108864 // the files' bytes in one batch
+const MAX_TEXTURE_SIDE = 8192      // a decoded texture's width and height
 const FLAG_DOUBLE_SIDE = 1
 const FLAG_MESH_COLOURS = 2
 const MESH_COLOURS = 1
@@ -129,6 +148,13 @@ struct BatchMesh {
     colours: bool
 }
 
+struct BatchTexture {
+    id: long
+    texture: int                   // the GL texture
+    width: int
+    height: int
+}
+
 struct Batch {
     renderer: ptr                  // *GLRenderer, the host's
     canvas: int
@@ -140,7 +166,11 @@ struct Batch {
     svs: ptr                       // the standard material's pair
     sps: ptr
     dfg: int                       // three.js's DFG table, a GL texture
-    textures: ptr                  // the standard pair's one texture, the table
+    textures: ptr                  // a draw's textures, ints: the table and the map (standard), or the map (basic); white for none
+    texs: ptr                      // list of *BatchTexture
+    bvs: ptr                       // the basic material's pair
+    bps: ptr
+    white: int                     // one white texel, bound where a draw has no map
     frame: long
     draws: int
     lights: int
@@ -201,14 +231,23 @@ batch_new(r: *GLRenderer, w: int, h: int) -> *Batch {
     one = identity()
     b.vs = batchmaterials.normal_vertex(one, one) as ptr
     b.ps = batchmaterials.normal_pixel(1.0) as ptr
-    b.svs = batchmaterials.standard_vertex(one, one, one, 0.0) as ptr
     zero = vec3(0.0, 0.0, 0.0)
     up = vec3(0.0, 0.0, 1.0)
+    ux = vec3(1.0, 0.0, 0.0)
+    uy = vec3(0.0, 1.0, 0.0)
+    b.svs = batchmaterials.standard_vertex(one, one, one, 0.0, ux, uy) as ptr
     b.sps = batchmaterials.standard_pixel(vec3(1.0, 1.0, 1.0), 1.0, 1.0, 0.0, zero, zero,
-                                          up, zero, up, zero, up, zero, up, zero, Texture { image: null }) as ptr
+                                          up, zero, up, zero, up, zero, up, zero, Texture { image: null },
+                                          0.0, Texture { image: null }) as ptr
+    b.bvs = batchmaterials.basic_vertex(one, 0.0, ux, uy) as ptr
+    b.bps = batchmaterials.basic_pixel(vec3(1.0, 1.0, 1.0), 1.0, 0.0, Texture { image: null }) as ptr
     b.dfg = dfg_table(r)
-    b.textures = calloc(1, 8)
-    _t = mem.set_u32_le(b.textures, 0, b.dfg as long)
+    texel = calloc(1, 4)
+    _w = mem.set_u32_le(texel, 0, 4294967295 as long)
+    b.white = gl.renderer_texture_new(r, 1, 1, texel)
+    free(texel)
+    b.textures = calloc(2, 8)
+    b.texs = list.new()
     b.max_meshes = 1024
     b.max_vertices = 4194304
     b.max_draws = 16384
@@ -237,9 +276,20 @@ batch_free(b: *Batch) {
         k = k + 1
     }
     list.free(b.meshes)
+    k = 0
+    while k < list.size(b.texs) {
+        t = list.get_raw(b.texs, k) as *BatchTexture
+        gl.renderer_texture_free(r, t.texture)
+        heap.free(t)
+        k = k + 1
+    }
+    list.free(b.texs)
     gl.renderer_canvas_free(r, b.canvas)
     gl.renderer_texture_free(r, b.dfg)
+    gl.renderer_texture_free(r, b.white)
     free(b.textures)
+    gpu.shader_free(b.bvs as *GpuShader)
+    gpu.shader_free(b.bps as *GpuShader)
     gpu.shader_free(b.vs as *GpuShader)
     gpu.shader_free(b.ps as *GpuShader)
     gpu.shader_free(b.svs as *GpuShader)
@@ -254,6 +304,7 @@ batch_mesh_count(b: *Batch) -> int { return list.size(b.meshes) }
 batch_vertex_count(b: *Batch) -> int { return b.vertices }
 batch_draw_count(b: *Batch) -> int { return b.draws }
 batch_light_count(b: *Batch) -> int { return b.lights }
+batch_texture_count(b: *Batch) -> int { return list.size(b.texs) }
 
 batch_triangle_count(b: *Batch) -> int {
     t = 0
@@ -282,6 +333,46 @@ fn mesh_words(data: ptr, at: int) -> int {
     size = 4 + v * 8 + wint(data, at + 2)
     if (wint(data, at + 3) & MESH_COLOURS) != 0 { size = size + v * 3 }
     return size
+}
+
+// A texture section's words, from its header at `at`.
+fn texture_words(data: ptr, at: int) -> int { return 3 + (wint(data, at + 1) + 3) / 4 }
+
+fn find_texture(b: *Batch, id: long) -> int {
+    k = 0
+    while k < list.size(b.texs) {
+        if (list.get_raw(b.texs, k) as *BatchTexture).id == id { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// 1 when a draw may name texture `id`: sent in this batch, or live now and
+// not freed.
+fn mappable(b: *Batch, data: ptr, sent_at: int, sent: int, freed_at: int, freed: int, id: long) -> bool {
+    at = sent_at
+    k = 0
+    while k < sent {
+        if word(data, at) == id { return true }
+        at = at + texture_words(data, at)
+        k = k + 1
+    }
+    if find_texture(b, id) < 0 { return false }
+    k = 0
+    while k < freed {
+        if word(data, freed_at + k) == id { return false }
+        k = k + 1
+    }
+    return true
+}
+
+fn free_all(blocks: ptr) {
+    k = 0
+    while k < list.size(blocks) {
+        free(list.get_raw(blocks, k))
+        k = k + 1
+    }
+    list.free(blocks)
 }
 
 fn find(b: *Batch, id: long) -> int {
@@ -357,6 +448,49 @@ fn check(b: *Batch, data: ptr, bytes: int) -> string {
     }
     if directional > MAX_DIRECTIONAL { return "batch: ${directional} directional lights, more than ${MAX_DIRECTIONAL}" }
     at = at + (lights as int) * LIGHT_WORDS
+    if at + 1 > words { return "batch: no textures" }
+    tsent = wint(data, at)
+    at = at + 1
+    tsent_at = at
+    tlive = list.size(b.texs)
+    tbytes = 0 as long
+    k = 0
+    while k < tsent {
+        if at + 3 > words { return "batch: texture ${k} runs past the end" }
+        tid = word(data, at)
+        n = word(data, at + 1)
+        tflags = word(data, at + 2)
+        if tid == 0 { return "batch: texture ${k} has id 0" }
+        if n == 0 || n > (MAX_TEXTURE_BYTES as long) { return "batch: texture ${tid} has ${n} bytes" }
+        if tflags > (TEXTURE_SRGB as long) { return "batch: texture ${tid}'s flags ${tflags}" }
+        tbytes = tbytes + n
+        if tbytes > (MAX_TEXTURE_BYTES as long) { return "batch: its textures' bytes are over the limit of ${MAX_TEXTURE_BYTES}" }
+        if (at as long) + 3 + (n + 3) / 4 > (words as long) { return "batch: texture ${tid} runs past the end" }
+        j = tsent_at
+        q = 0
+        while q < k {
+            if word(data, j) == tid { return "batch: texture ${tid} sent twice" }
+            j = j + texture_words(data, j)
+            q = q + 1
+        }
+        if find_texture(b, tid) < 0 { tlive = tlive + 1 }
+        at = at + texture_words(data, at)
+        k = k + 1
+    }
+    if at + 1 > words { return "batch: no texture frees" }
+    tfreed = wint(data, at)
+    at = at + 1
+    tfreed_at = at
+    if (at as long) + (tfreed as long) + 1 > (words as long) { return "batch: texture frees run past the end" }
+    k = 0
+    while k < tfreed {
+        fid = word(data, at + k)
+        if find_texture(b, fid) < 0 { return "batch: frees texture ${fid}, which is not there" }
+        tlive = tlive - 1
+        k = k + 1
+    }
+    at = at + tfreed
+    if tlive > MAX_TEXTURES { return "batch: ${tlive} textures, over the limit of ${MAX_TEXTURES}" }
     sent = wint(data, at)
     at = at + 1
     sent_at = at
@@ -430,12 +564,18 @@ fn check(b: *Batch, data: ptr, bytes: int) -> string {
         attrs = drawable(b, data, sent_at, sent, freed_at, freed, word(data, d))
         if attrs < 0 { return "batch: draw ${k} names mesh ${word(data, d)}, which is not there" }
         material = wint(data, d + 1)
-        if material != MATERIAL_NORMAL && material != MATERIAL_STANDARD { return "batch: draw ${k}'s material ${material} is not one there is" }
+        if material != MATERIAL_NORMAL && material != MATERIAL_STANDARD && material != MATERIAL_BASIC { return "batch: draw ${k}'s material ${material} is not one there is" }
         flags = wint(data, d + 2)
         if flags > FLAG_DOUBLE_SIDE + FLAG_MESH_COLOURS { return "batch: draw ${k}'s flags ${flags}" }
         if (flags & FLAG_MESH_COLOURS) != 0 {
-            if material != MATERIAL_STANDARD { return "batch: draw ${k} asks for its mesh's colours, which its material does not take" }
+            if material == MATERIAL_NORMAL { return "batch: draw ${k} asks for its mesh's colours, which its material does not take" }
             if (attrs & MESH_COLOURS) == 0 { return "batch: draw ${k} asks for mesh ${word(data, d)}'s colours, which it has none of" }
+        }
+        map = word(data, d + 28)
+        if map != 0 {
+            if material == MATERIAL_NORMAL { return "batch: draw ${k} has a map, which its material does not take" }
+            if (attrs & MESH_COLOURS) != 0 { return "batch: draw ${k} asks mesh ${word(data, d)} for a map's uv, which its colours take" }
+            if !mappable(b, data, tsent_at, tsent, tfreed_at, tfreed, map) { return "batch: draw ${k} names texture ${map}, which is not there" }
         }
         k = k + 1
     }
@@ -576,9 +716,82 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
     at = HEADER_WORDS
     lights = wint(data, at)
     at = at + 1
-    set_lights(b.sps as *GpuShader, data, at, lights, view)
-    b.lights = lights
     at = at + lights * LIGHT_WORDS
+    // The textures decoded before anything changes: one that will not
+    // decode refuses the batch whole.
+    tsent = wint(data, at)
+    at = at + 1
+    pics = list.new()
+    files = list.new()
+    why = ""
+    k = 0
+    while k < tsent && why == "" {
+        // A copy of the host's bytes for the decoder, which may keep them
+        // till its picture goes.
+        n = wint(data, at + 1)
+        file = calloc(n + 4, 1)
+        _cp = memcpy(file, data + ((at + 3) * 4) as long, n as long)
+        list.add_raw(files, file)
+        img = picture.from_memory(file, n)
+        if img == null {
+            why = "batch: texture ${word(data, at)} would not decode: ${picture.error()}"
+        } else if picture.width(img) > MAX_TEXTURE_SIDE || picture.height(img) > MAX_TEXTURE_SIDE {
+            why = "batch: texture ${word(data, at)} is ${picture.width(img)} by ${picture.height(img)}, over ${MAX_TEXTURE_SIDE} a side"
+            picture.dispose(img)
+        } else {
+            list.add_raw(pics, img)
+        }
+        at = at + texture_words(data, at)
+        k = k + 1
+    }
+    if why != "" {
+        k = 0
+        while k < list.size(pics) {
+            picture.dispose(list.get_raw(pics, k))
+            k = k + 1
+        }
+        list.free(pics)
+        free_all(files)
+        return why
+    }
+    set_lights(b.sps as *GpuShader, data, HEADER_WORDS + 1, lights, view)
+    b.lights = lights
+    at = HEADER_WORDS + 1 + lights * LIGHT_WORDS + 1
+    k = 0
+    while k < tsent {
+        tid = word(data, at)
+        old = find_texture(b, tid)
+        if old >= 0 {
+            t0 = list.get_raw(b.texs, old) as *BatchTexture
+            gl.renderer_texture_free(r, t0.texture)
+            heap.free(t0)
+            list.remove(b.texs, old)
+        }
+        img = list.get_raw(pics, k)
+        t = heap.new(BatchTexture)
+        t.id = tid
+        t.texture = gl.renderer_picture_texture_new(r, img, (wint(data, at + 2) & TEXTURE_SRGB) != 0)
+        t.width = picture.width(img)
+        t.height = picture.height(img)
+        picture.dispose(img)
+        list.add_raw(b.texs, t as ptr)
+        at = at + texture_words(data, at)
+        k = k + 1
+    }
+    list.free(pics)
+    free_all(files)
+    tfreed = wint(data, at)
+    at = at + 1
+    k = 0
+    while k < tfreed {
+        fk = find_texture(b, word(data, at + k))
+        t1 = list.get_raw(b.texs, fk) as *BatchTexture
+        gl.renderer_texture_free(r, t1.texture)
+        heap.free(t1)
+        list.remove(b.texs, fk)
+        k = k + 1
+    }
+    at = at + tfreed
     sent = wint(data, at)
     at = at + 1
     k = 0
@@ -617,20 +830,45 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
         eye = mul_m4(view, m4_read(data, d + 4))
         flags = wint(data, d + 2)
         cull = (flags & FLAG_DOUBLE_SIDE) == 0
-        if wint(data, d + 1) == MATERIAL_STANDARD {
+        material = wint(data, d + 1)
+        tint = 0.0
+        if (flags & FLAG_MESH_COLOURS) != 0 { tint = 1.0 }
+        map = word(data, d + 28)
+        mapped = 0.0
+        map_texture = b.white
+        if map != 0 {
+            mapped = 1.0
+            map_texture = (list.get_raw(b.texs, find_texture(b, map)) as *BatchTexture).texture
+        }
+        if material == MATERIAL_STANDARD {
             vs = b.svs as *GpuShader
             ps = b.sps as *GpuShader
             _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
             _b = gpu.set_m4(vs, "eye", eye)
             _c = gpu.set_m4(vs, "turn", normal_turn(eye))
-            tint = 0.0
-            if (flags & FLAG_MESH_COLOURS) != 0 { tint = 1.0 }
             _e = gpu.set_float(vs, "vertex_colours", tint)
+            _u0 = gpu.set_vec3(vs, "uv0", wf(data, d + 29), wf(data, d + 30), wf(data, d + 31))
+            _u1 = gpu.set_vec3(vs, "uv1", wf(data, d + 32), wf(data, d + 33), wf(data, d + 34))
             _f = gpu.set_vec3(ps, "colour", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
             _g = gpu.set_float(ps, "opacity", wf(data, d + 3))
             _h = gpu.set_float(ps, "rough", wf(data, d + 23))
             _i = gpu.set_float(ps, "metal", wf(data, d + 24))
             _j = gpu.set_vec3(ps, "emissive", wf(data, d + 25), wf(data, d + 26), wf(data, d + 27))
+            _m = gpu.set_float(ps, "mapped", mapped)
+            _t0 = mem.set_u32_le(b.textures, 0, b.dfg as long)
+            _t1 = mem.set_u32_le(b.textures, 4, map_texture as long)
+            gl.renderer_canvas_draw(r, b.canvas, vs, ps, m.handle, cull, false, b.textures, 2)
+        } else if material == MATERIAL_BASIC {
+            vs = b.bvs as *GpuShader
+            ps = b.bps as *GpuShader
+            _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
+            _e = gpu.set_float(vs, "vertex_colours", tint)
+            _u0 = gpu.set_vec3(vs, "uv0", wf(data, d + 29), wf(data, d + 30), wf(data, d + 31))
+            _u1 = gpu.set_vec3(vs, "uv1", wf(data, d + 32), wf(data, d + 33), wf(data, d + 34))
+            _f = gpu.set_vec3(ps, "colour", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
+            _g = gpu.set_float(ps, "opacity", wf(data, d + 3))
+            _m = gpu.set_float(ps, "mapped", mapped)
+            _t0 = mem.set_u32_le(b.textures, 0, map_texture as long)
             gl.renderer_canvas_draw(r, b.canvas, vs, ps, m.handle, cull, false, b.textures, 1)
         } else {
             vs = b.vs as *GpuShader

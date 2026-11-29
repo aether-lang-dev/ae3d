@@ -105,16 +105,18 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 2, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 3, in the module's
 header): the eye's view and lens, the lights (ambient, and up to four
-directional), each draw's world matrix and material, and the meshes that are
-new or changed since, a mesh with its vertices' colours if it has them.
+directional), the textures that are new since (image files, decoded by
+`ae3d.picture` in the batch's own process), each draw's world matrix,
+material and map, and the meshes that are new or changed since, a mesh with
+its vertices' colours if it has them.
 `batch_submit` checks the buffer whole and refuses one that is malformed or
 over the host's limits with its reason, changing nothing; it then queues a
 canvas draw for each of the buffer's draws with ae3d's own pair for its
-material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, and its
-MeshStandardMaterial without maps, lit by three.js's physical model with
-its DFG table). `batch_draw` draws the canvas and `batch_pixels` reads it
+material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, its
+MeshStandardMaterial lit by three.js's physical model with its DFG table,
+and its MeshBasicMaterial; the last two with a colour map). `batch_draw` draws the canvas and `batch_pixels` reads it
 back, rows top first, for a host that composites the picture itself.
 OpenGL only so far.
 

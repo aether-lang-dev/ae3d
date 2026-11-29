@@ -20,16 +20,23 @@
 // output step for an sRGB canvas: no tone mapping, and sRGB's transfer
 // function.
 
+// The third is three.js's MeshBasicMaterial: its colour times its map
+// (an sRGB map decoded to linear by the sampler, as three.js's is) times
+// the mesh's vertex colours, unlit, then the same output step.
+//
 // A mesh's vertex colours ride in ae3d's vertex's uv and baked-occlusion
-// floats (red and green the uv, blue the occlusion): no material here reads
-// a uv, and ae3d's vertex has no colour of its own. A textured material
-// needs the uv back, and so a colour slot in ae3d's vertex first.
+// floats (red and green the uv, blue the occlusion): ae3d's vertex has no
+// colour of its own. So a mesh has colours or a uv a map can read, not
+// both; ae3d.batch refuses a draw that asks a coloured mesh for a map.
+// The uv a map reads is the mesh's through the texture's matrix (three.js's
+// uvTransform), `uv0` and `uv1` its first two rows.
 
 import std.quote
 import ae3d.gpu (GpuShader, vertex, fragment)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3, texture_lod)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3, texture_lod, texture)
 
-exports (BatchVertex, NormalVaryings, StandardVaryings, normal_vertex, normal_pixel, standard_vertex, standard_pixel)
+exports (BatchVertex, NormalVaryings, StandardVaryings, BasicVaryings, normal_vertex, normal_pixel, standard_vertex, standard_pixel,
+         basic_vertex, basic_pixel)
 
 // What a batch's mesh gives a vertex, as ae3d's vertex has it.
 struct BatchVertex {
@@ -49,6 +56,13 @@ struct StandardVaryings {
     eye_position: vec3
     eye_normal: vec3
     tint: vec3
+    uv: vec2
+}
+
+struct BasicVaryings {
+    position: vec4
+    tint: vec3
+    uv: vec2
 }
 
 // `mvp` the projection times the eye's view times the object's world
@@ -75,14 +89,30 @@ normal_pixel(opacity: float) -> *GpuShader {
 // `eye` the eye's view times the object's world matrix (mvp and turn as
 // above). `vertex_colours` 1 takes each vertex's colour from the mesh, 0
 // white.
-standard_vertex(mvp: mat4, eye: mat4, turn: mat4, vertex_colours: float) -> *GpuShader {
+standard_vertex(mvp: mat4, eye: mat4, turn: mat4, vertex_colours: float, uv0: vec3, uv1: vec3) -> *GpuShader {
     return vertex("batch_standard_vertex") quote | v: BatchVertex | {
         own = vec3(v.uv.x, v.uv.y, v.occlusion)
+        at = vec3(v.uv.x, v.uv.y, 1.0)
         return StandardVaryings {
             position: mul(mvp, vec4(v.position, 1.0)),
             eye_position: xyz(mul(eye, vec4(v.position, 1.0))),
             eye_normal: xyz(mul(turn, vec4(v.normal, 0.0))),
-            tint: own * vertex_colours + splat3(1.0 - vertex_colours)
+            tint: own * vertex_colours + splat3(1.0 - vertex_colours),
+            uv: vec2(dot(uv0, at), dot(uv1, at))
+        }
+    }
+}
+
+// The basic material's vertex: `mvp` as above; `vertex_colours` and the
+// uv's rows as the standard's.
+basic_vertex(mvp: mat4, vertex_colours: float, uv0: vec3, uv1: vec3) -> *GpuShader {
+    return vertex("batch_basic_vertex") quote | v: BatchVertex | {
+        own = vec3(v.uv.x, v.uv.y, v.occlusion)
+        at = vec3(v.uv.x, v.uv.y, 1.0)
+        return BasicVaryings {
+            position: mul(mvp, vec4(v.position, 1.0)),
+            tint: own * vertex_colours + splat3(1.0 - vertex_colours),
+            uv: vec2(dot(uv0, at), dot(uv1, at))
         }
     }
 }
@@ -136,17 +166,21 @@ batch_srgb(c: float) -> float {
 // roughness, floored as three.js floors it; `dfg` its DFG table, read at
 // (roughness, n.v).
 standard_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: vec3, ambient: vec3,
-               d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dfg: Texture) -> *GpuShader {
+               d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dfg: Texture,
+               mapped: float, map: Texture) -> *GpuShader {
     return fragment("batch_standard_pixel") quote | f: StandardVaryings | {
         n = normalize(f.eye_normal)
         v = normalize(f.eye_position * (0.0 - 1.0))
-        base = colour * f.tint
+        r = min(max(rough, 0.045), 1.0)
+        nv = clamp(dot(n, v), 0.0, 1.0)
+        // The table read first: a pair's samplers take their units in the
+        // order the body reads them, and ae3d.batch binds the table first.
+        fab = texture_lod(dfg, vec2(r, nv), 0.0)
+        texel = texture(map, f.uv)
+        base = colour * f.tint * (xyz(texel) * mapped + splat3(1.0 - mapped))
         diffuse = base * (1.0 - metal)
         spec = splat3(0.04)
         f0 = spec * (1.0 - metal) + base * metal
-        r = min(max(rough, 0.045), 1.0)
-        nv = clamp(dot(n, v), 0.0, 1.0)
-        fab = texture_lod(dfg, vec2(r, nv), 0.0)
         ess = fab.x + fab.y
         comp = splat3(1.0) + f0 * (1.0 / ess - 1.0)
         // The ambient light: three.js's RE_IndirectDiffuse_Physical, less
@@ -161,6 +195,18 @@ standard_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissiv
         lit = lit + batch_direct(n, v, d2, c2, diffuse, f0, spec, comp, r)
         lit = lit + batch_direct(n, v, d3, c3, diffuse, f0, spec, comp, r)
         lit = lit + emissive
-        return vec4(vec3(batch_srgb(lit.x), batch_srgb(lit.y), batch_srgb(lit.z)), opacity)
+        alpha = opacity * (texel.w * mapped + 1.0 - mapped)
+        return vec4(vec3(batch_srgb(lit.x), batch_srgb(lit.y), batch_srgb(lit.z)), alpha)
+    }
+}
+
+// `colour` linear; `mapped` 1 when `map` is the draw's map, 0 when it is
+// only bound (white) and not read into the colour.
+basic_pixel(colour: vec3, opacity: float, mapped: float, map: Texture) -> *GpuShader {
+    return fragment("batch_basic_pixel") quote | f: BasicVaryings | {
+        texel = texture(map, f.uv)
+        c = colour * f.tint * (xyz(texel) * mapped + splat3(1.0 - mapped))
+        alpha = opacity * (texel.w * mapped + 1.0 - mapped)
+        return vec4(vec3(batch_srgb(c.x), batch_srgb(c.y), batch_srgb(c.z)), alpha)
     }
 }
