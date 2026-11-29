@@ -105,18 +105,25 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 2, in the module's
-header): the eye's view and lens, the lights (ambient, and up to four
-directional), each draw's world matrix and material, and the meshes that are
-new or changed since, a mesh with its vertices' colours if it has them.
+in one buffer a frame (`ae3d.batch`, its layout, version 3, in the module's
+header): the eye's view and lens, its tone mapping and fog, the lights
+(ambient, a hemisphere, up to four directional and two spot lights, two of
+them casting shadows or projecting maps), the textures that are new since
+(image files, decoded by `ae3d.picture` in the batch's own process), each
+draw's world matrix, material, map and shadow flags, and the meshes that are
+new or changed since, a mesh with its vertices' colours if it has them, or
+drawn as lines.
 `batch_submit` checks the buffer whole and refuses one that is malformed or
 over the host's limits with its reason, changing nothing; it then queues a
 canvas draw for each of the buffer's draws with ae3d's own pair for its
-material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, and its
-MeshStandardMaterial without maps, lit by three.js's physical model with
-its DFG table). `batch_draw` draws the canvas and `batch_pixels` reads it
-back, rows top first, for a host that composites the picture itself.
-OpenGL only so far.
+material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, its
+MeshStandardMaterial lit by three.js's physical model with its DFG table,
+its MeshLambertMaterial, and its MeshBasicMaterial and LineBasicMaterial;
+the lit and basic ones with a colour map), after each shadow map's pass
+into a data canvas of its own (`gl.renderer_canvas_new_data`, sampled by
+the lit pair as three.js samples a PCFShadowMap). `batch_draw` draws the
+canvases and `batch_pixels` reads the batch's back, rows top first, for a
+host that composites the picture itself. OpenGL only so far.
 
 ```aether
 b = batch.batch_new(renderer, 640, 480)          // a GLRenderer that is up, no window needed

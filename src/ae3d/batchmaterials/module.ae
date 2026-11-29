@@ -7,29 +7,44 @@
 // normalize(n) * 0.5 + 0.5, written as it is (three.js's normal material
 // has no colour-space step), with its opacity as alpha.
 //
-// The second is three.js's MeshStandardMaterial without maps: its colour
-// (times the mesh's vertex colours when the draw asks), roughness,
-// metalness and emissive, lit by an ambient light and up to four
-// directional ones as three.js's physical model lights them
-// (lights_physical_pars_fragment, lights_fragment_begin): Lambert's
-// diffuse, less what the specular interface reflects, and GGX's specular
-// with Smith's correlated visibility and Schlick's Fresnel in three.js's
-// spherical-Gaussian form, F0 0.04 for a dielectric (an IOR of 1.5), made
-// up for what multiple scattering loses as three.js makes it up, from its
-// DFG table (`dfg`, ae3d.batch's copy of three.js's). Then three.js's
-// output step for an sRGB canvas: no tone mapping, and sRGB's transfer
-// function.
-
+// The second is three.js's MeshStandardMaterial and MeshLambertMaterial
+// (one pair, `lambert` choosing): its colour (times its colour map, and
+// the mesh's vertex colours when the draw asks), and for the standard its
+// roughness, metalness and emissive, lit as three.js's lights light it
+// (lights_physical_pars_fragment, lights_lambert_pars_fragment,
+// lights_fragment_begin): ambient and hemisphere light, up to four
+// directional lights and two spot lights (their maps projected as
+// three.js projects a SpotLight's map), with PCF shadows from two shadow
+// maps (three.js's PCFShadowMap: five hardware compares on a Vogel disk,
+// each emulated as the four texels' compares weighted bilinearly, the
+// depths packed into a data canvas's bytes as three.js packs depth to
+// RGBA). The standard's diffuse is Lambert's, less what the specular
+// interface reflects, and its specular GGX's with Smith's correlated
+// visibility and Schlick's Fresnel in three.js's spherical-Gaussian form,
+// F0 0.04 for a dielectric, made up for what multiple scattering loses
+// from three.js's DFG table (`dfg`). Then three.js's output step for an
+// sRGB canvas: its NeutralToneMapping when the batch asks, sRGB's
+// transfer function, and its linear Fog.
+//
+// The third is three.js's MeshBasicMaterial (and LineBasicMaterial, its
+// mesh's indices drawn as lines): its colour times its map times the
+// mesh's vertex colours, unlit, then the same output step. The fourth
+// writes a shadow map's depth.
+//
 // A mesh's vertex colours ride in ae3d's vertex's uv and baked-occlusion
-// floats (red and green the uv, blue the occlusion): no material here reads
-// a uv, and ae3d's vertex has no colour of its own. A textured material
-// needs the uv back, and so a colour slot in ae3d's vertex first.
+// floats (red and green the uv, blue the occlusion): ae3d's vertex has no
+// colour of its own. So a mesh has colours or a uv a map can read, not
+// both; ae3d.batch refuses a draw that asks a coloured mesh for a map.
+// The uv a map reads is the mesh's through the texture's matrix (three.js's
+// uvTransform), `uv0` and `uv1` its first two rows.
 
 import std.quote
 import ae3d.gpu (GpuShader, vertex, fragment)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3, texture_lod)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3,
+                       texture_lod, texture, texel_fetch, floor, fract, step, smoothstep, cos, sin, length_v3, frag_coord, clamp_v2)
 
-exports (BatchVertex, NormalVaryings, StandardVaryings, normal_vertex, normal_pixel, standard_vertex, standard_pixel)
+exports (BatchVertex, NormalVaryings, LitVaryings, BasicVaryings, DepthVaryings, normal_vertex, normal_pixel, lit_vertex, lit_pixel,
+         basic_vertex, basic_pixel, depth_vertex, depth_pixel)
 
 // What a batch's mesh gives a vertex, as ae3d's vertex has it.
 struct BatchVertex {
@@ -44,11 +59,26 @@ struct NormalVaryings {
     eye_normal: vec3
 }
 
-struct StandardVaryings {
+struct LitVaryings {
     position: vec4
     eye_position: vec3
     eye_normal: vec3
     tint: vec3
+    uv: vec2
+    p0: vec4               // the point in projection slot 0's and 1's light's clip space, biased to 0..1
+    p1: vec4               //   (three.js's vSpotLightCoord and vDirectionalShadowCoord)
+}
+
+struct BasicVaryings {
+    position: vec4
+    eye_position: vec3
+    tint: vec3
+    uv: vec2
+}
+
+struct DepthVaryings {
+    position: vec4
+    zw: vec2               // the light's clip z and w, divided per pixel: its window depth exactly
 }
 
 // `mvp` the projection times the eye's view times the object's world
@@ -72,18 +102,73 @@ normal_pixel(opacity: float) -> *GpuShader {
     }
 }
 
-// `eye` the eye's view times the object's world matrix (mvp and turn as
-// above). `vertex_colours` 1 takes each vertex's colour from the mesh, 0
-// white.
-standard_vertex(mvp: mat4, eye: mat4, turn: mat4, vertex_colours: float) -> *GpuShader {
-    return vertex("batch_standard_vertex") quote | v: BatchVertex | {
+// The lit material's vertex: `mvp`, `eye` and `turn` as the normal
+// material's; `vertex_colours` 1 takes each vertex's colour from the mesh,
+// 0 white; `uv0` and `uv1` the map's uv matrix's rows. `world` the
+// object's world matrix and `world_turn` its normals' (cofactors, as
+// `turn`); `s0` and `s1` projection slot 0's and 1's matrices (a light's
+// projection times its view, biased to 0..1: three.js's shadow.matrix),
+// and `nb0`, `nb1` their normal biases, the point moved along its world
+// normal first, as three.js's shadowmap_vertex moves it.
+lit_vertex(mvp: mat4, eye: mat4, turn: mat4, vertex_colours: float, uv0: vec3, uv1: vec3,
+           world: mat4, world_turn: mat4, s0: mat4, s1: mat4, nb0: float, nb1: float) -> *GpuShader {
+    return vertex("batch_lit_vertex") quote | v: BatchVertex | {
         own = vec3(v.uv.x, v.uv.y, v.occlusion)
-        return StandardVaryings {
+        at = vec3(v.uv.x, v.uv.y, 1.0)
+        w = xyz(mul(world, vec4(v.position, 1.0)))
+        wn = normalize(xyz(mul(world_turn, vec4(v.normal, 0.0))))
+        return LitVaryings {
             position: mul(mvp, vec4(v.position, 1.0)),
             eye_position: xyz(mul(eye, vec4(v.position, 1.0))),
             eye_normal: xyz(mul(turn, vec4(v.normal, 0.0))),
-            tint: own * vertex_colours + splat3(1.0 - vertex_colours)
+            tint: own * vertex_colours + splat3(1.0 - vertex_colours),
+            uv: vec2(dot(uv0, at), dot(uv1, at)),
+            p0: mul(s0, vec4(w + wn * nb0, 1.0)),
+            p1: mul(s1, vec4(w + wn * nb1, 1.0))
         }
+    }
+}
+
+// The basic material's vertex: `mvp` and `eye` as above; `vertex_colours`
+// and the uv's rows as the lit's.
+basic_vertex(mvp: mat4, eye: mat4, vertex_colours: float, uv0: vec3, uv1: vec3) -> *GpuShader {
+    return vertex("batch_basic_vertex") quote | v: BatchVertex | {
+        own = vec3(v.uv.x, v.uv.y, v.occlusion)
+        at = vec3(v.uv.x, v.uv.y, 1.0)
+        return BasicVaryings {
+            position: mul(mvp, vec4(v.position, 1.0)),
+            eye_position: xyz(mul(eye, vec4(v.position, 1.0))),
+            tint: own * vertex_colours + splat3(1.0 - vertex_colours),
+            uv: vec2(dot(uv0, at), dot(uv1, at))
+        }
+    }
+}
+
+// A shadow map's pass: `mvp` the light's projection times its view times
+// the object's world matrix.
+depth_vertex(mvp: mat4) -> *GpuShader {
+    return vertex("batch_depth_vertex") quote | v: BatchVertex | {
+        p = mul(mvp, vec4(v.position, 1.0))
+        return DepthVaryings { position: p, zw: vec2(p.z, p.w) }
+    }
+}
+
+// The depth (0 to 1, as the light's depth buffer has it) packed into the
+// colour's four bytes as three.js's packDepthToRGBA packs it, for a data
+// canvas (gl.renderer_canvas_new_data); batch_depth_at reads it back.
+depth_pixel(opacity: float) -> *GpuShader {
+    return fragment("batch_depth_pixel") quote | f: DepthVaryings | {
+        d = clamp(f.zw.x / f.zw.y * 0.5 + 0.5, 0.0, 1.0)
+        x = d * 16777216.0
+        af = fract(x)
+        u = floor(x)
+        bf = fract(u / 256.0)
+        u = floor(u / 256.0)
+        gf = fract(u / 256.0)
+        u = floor(u / 256.0)
+        full = step(1.0, d)
+        return vec4(vec3(u / 255.0 * (1.0 - full) + full, gf * 1.003921568627451 * (1.0 - full) + full,
+                         bf * 1.003921568627451 * (1.0 - full) + full), af * (1.0 - full) + full * opacity)
     }
 }
 
@@ -94,14 +179,15 @@ batch_fresnel(f0: vec3, dot_vh: float) -> vec3 {
     return f0 * (1.0 - fresnel) + splat3(fresnel)
 }
 
-// One directional light's share at a point, as three.js's
-// RE_Direct_Physical has it: `l` toward the light (a unit vector), `light`
-// its colour times its intensity, all in the eye's space; `diffuse` the
-// surface's diffuse colour, `f0` its specular colour blended with its
-// metalness, `spec` its dielectric one, `comp` the multiple-scattering
-// make-up.
+// One light's share at a point, `l` toward it (a unit vector) and `light`
+// its colour as it arrives, in the eye's space: three.js's
+// RE_Direct_Physical (`diffuse` the surface's diffuse colour, `f0` its
+// specular colour blended with its metalness, `spec` its dielectric one,
+// `comp` the multiple-scattering make-up) or, `lambert` 1, its
+// RE_Direct_Lambert (`base` the diffuse colour), Lambert's diffuse alone.
 @quotable
-batch_direct(n: vec3, v: vec3, l: vec3, light: vec3, diffuse: vec3, f0: vec3, spec: vec3, comp: vec3, rough: float) -> vec3 {
+batch_direct(n: vec3, v: vec3, l: vec3, light: vec3, diffuse: vec3, f0: vec3, spec: vec3, comp: vec3, rough: float,
+             base: vec3, lambert: float) -> vec3 {
     dot_nl = clamp(dot(n, l), 0.0, 1.0)
     dot_nv = clamp(dot(n, v), 0.0, 1.0)
     h = normalize(l + v)
@@ -115,8 +201,9 @@ batch_direct(n: vec3, v: vec3, l: vec3, light: vec3, diffuse: vec3, f0: vec3, sp
     den = dot_nh * dot_nh * (a2 - 1.0) + 1.0
     d = 0.3183098861837907 * a2 / (den * den)
     specular = batch_fresnel(f0, dot_vh) * (vis * d) * comp
-    lambert = diffuse * 0.3183098861837907 * (splat3(1.0) - batch_fresnel(spec, dot_vh))
-    return light * dot_nl * (specular + lambert)
+    physical = diffuse * 0.3183098861837907 * (splat3(1.0) - batch_fresnel(spec, dot_vh))
+    shared = (specular + physical) * (1.0 - lambert) + base * 0.3183098861837907 * lambert
+    return light * dot_nl * shared
 }
 
 // sRGB's transfer function for one channel, as three.js's
@@ -129,38 +216,237 @@ batch_srgb(c: float) -> float {
     return pow(c, 0.41666) * 1.055 - 0.055
 }
 
-// `colour`, `emissive`, `ambient` and the lights' colours linear, as
-// three.js's working colour space has them; `d0`..`d3` toward each
-// directional light, unit vectors in the eye's space (a light that is not
-// there is black, with any unit direction). `rough` is three.js's
-// roughness, floored as three.js floors it; `dfg` its DFG table, read at
-// (roughness, n.v).
-standard_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: vec3, ambient: vec3,
-               d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dfg: Texture) -> *GpuShader {
-    return fragment("batch_standard_pixel") quote | f: StandardVaryings | {
+// three.js's NeutralToneMapping (Khronos PBR Neutral), after its exposure.
+@quotable
+batch_neutral(colour: vec3) -> vec3 {
+    x = min(colour.x, min(colour.y, colour.z))
+    low = 1.0 - step(0.08, x)
+    offset = (x - 6.25 * x * x) * low + 0.04 * (1.0 - low)
+    c = colour - splat3(offset)
+    peak = max(c.x, max(c.y, c.z))
+    if peak < 0.76 {
+        return c
+    }
+    np = 1.0 - 0.0576 / (peak + 0.24 - 0.76)
+    c = c * (np / peak)
+    g = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0)
+    return c * (1.0 - g) + splat3(np) * g
+}
+
+// The output step, three.js's order: tone mapping (`tone` its on and its
+// exposure), sRGB's transfer function, then the fog (`fog` its on, near and
+// far, linear: three.js's Fog; `fog_colour` in the output's space, as
+// three.js gives it) at `depth`, the point's distance in front of the eye.
+@quotable
+batch_output(lit: vec3, tone: vec2, fog: vec4, fog_colour: vec3, depth: float) -> vec3 {
+    mapped = batch_neutral(lit * tone.y) * tone.x + lit * (1.0 - tone.x)
+    out = vec3(batch_srgb(mapped.x), batch_srgb(mapped.y), batch_srgb(mapped.z))
+    k = smoothstep(fog.y, fog.z, depth) * fog.x
+    return out * (1.0 - k) + fog_colour * k
+}
+
+// A depth batch_depth_at's map holds at texel `px` (clamped to the map),
+// unpacked as three.js's unpackRGBAToDepth unpacks it, compared with `z`:
+// 1 lit (z at or before it, as a LessEqual depth compare), 0 shadowed.
+@quotable
+batch_depth_at(map: Texture, size: vec2, px: vec2, z: float) -> float {
+    t = texel_fetch(map, clamp_v2(px, vec2(0.0, 0.0), vec2(size.x - 1.0, size.y - 1.0)))
+    d = t.x * 0.99609375 + t.y * 0.003890991210937 + t.z * 0.0000151991844177 + t.w * 0.000000059604644775
+    return step(z, d)
+}
+
+// A depth compare at `uv` read between the four texels about it, as a
+// sampler2DShadow with linear filtering reads it (the four compares
+// weighted bilinearly).
+@quotable
+batch_pcf(map: Texture, size: vec2, uv: vec2, z: float) -> float {
+    px = uv.x * size.x - 0.5
+    py = uv.y * size.y - 0.5
+    x0 = floor(px)
+    y0 = floor(py)
+    fx = px - x0
+    fy = py - y0
+    a = batch_depth_at(map, size, vec2(x0, y0), z)
+    b = batch_depth_at(map, size, vec2(x0 + 1.0, y0), z)
+    c = batch_depth_at(map, size, vec2(x0, y0 + 1.0), z)
+    d = batch_depth_at(map, size, vec2(x0 + 1.0, y0 + 1.0), z)
+    return (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy
+}
+
+// Sample `i` of five of three.js's Vogel disk, turned by `phi`.
+@quotable
+batch_vogel(i: float, phi: float) -> vec2 {
+    r = sqrt((i + 0.5) / 5.0)
+    theta = i * 2.399963229728653 + phi
+    return vec2(cos(theta) * r, sin(theta) * r)
+}
+
+// A projection slot's shadow at a point, three.js's getShadow for
+// PCFShadowMap: `coord` the point in the light's clip space (biased),
+// `sh` (on, intensity, bias, radius), `size` the map's; five compares on a
+// Vogel disk `radius` texels across, turned per pixel by interleaved
+// gradient noise at `fc`, each read as the hardware's linear compare.
+@quotable
+batch_shadow(map: Texture, size: vec2, coord: vec4, sh: vec4, fc: vec2) -> float {
+    cx = coord.x / coord.w
+    cy = coord.y / coord.w
+    z = coord.z / coord.w + sh.z
+    inside = step(0.0, cx) * step(cx, 1.0) * step(0.0, cy) * step(cy, 1.0) * step(z, 1.0) * step(0.5, sh.x)
+    phi = fract(52.9829189 * fract(fc.x * 0.06711056 + fc.y * 0.00583715)) * 6.283185307179586
+    rx = sh.w / size.x
+    ry = sh.w / size.y
+    o0 = batch_vogel(0.0, phi)
+    o1 = batch_vogel(1.0, phi)
+    o2 = batch_vogel(2.0, phi)
+    o3 = batch_vogel(3.0, phi)
+    o4 = batch_vogel(4.0, phi)
+    s = batch_pcf(map, size, vec2(cx + o0.x * rx, cy + o0.y * ry), z)
+    s = s + batch_pcf(map, size, vec2(cx + o1.x * rx, cy + o1.y * ry), z)
+    s = s + batch_pcf(map, size, vec2(cx + o2.x * rx, cy + o2.y * ry), z)
+    s = s + batch_pcf(map, size, vec2(cx + o3.x * rx, cy + o3.y * ry), z)
+    s = s + batch_pcf(map, size, vec2(cx + o4.x * rx, cy + o4.y * ry), z)
+    shadow = 1.0 - sh.y + s * 0.2 * sh.y
+    return shadow * inside + 1.0 - inside
+}
+
+// A slot's value for a light in `slot` (-1 none, 0 or 1): `q0` or `q1`, or
+// 1; and only when the draw `receives` shadows.
+@quotable
+batch_slot(slot: float, q0: float, q1: float, receives: float) -> float {
+    if slot < 0.0 - 0.5 {
+        return 1.0
+    }
+    q = q0
+    if slot > 0.5 {
+        q = q1
+    }
+    return 1.0 - receives + q * receives
+}
+
+// A spot light's map's colour at a point in its slot's clip space
+// (`coord`), three.js's spotLightMap: the map's colour inside the light's
+// frustum, white outside it, and white for a light with no map.
+@quotable
+batch_spot_map(map: Texture, coord: vec4, mapped: float) -> vec3 {
+    cx = coord.x / coord.w
+    cy = coord.y / coord.w
+    cz = coord.z / coord.w
+    inside = step(0.0, cx) * step(cx, 1.0) * step(0.0, cy) * step(cy, 1.0) * step(0.0, cz) * step(cz, 1.0) * mapped
+    c = xyz(texture(map, vec2(cx, cy)))
+    return c * inside + splat3(1.0 - inside)
+}
+
+// A spot light's colour as it arrives at `p` (the eye's space): three.js's
+// getSpotLightInfo, `sp` its position, `sd` its direction toward it, `sc`
+// its colour times its intensity, `sa` (cone cosine, penumbra cosine,
+// distance, decay), times its map's colour `m` and its shadow `q`.
+@quotable
+batch_spot(p: vec3, sp: vec3, sd: vec3, sc: vec3, sa: vec4, m: vec3, q: float) -> vec3 {
+    lv = sp - p
+    dist = length_v3(lv)
+    l = lv * (1.0 / max(dist, 0.000001))
+    att = smoothstep(sa.x, sa.y, dot(l, sd))
+    falloff = 1.0 / max(pow(dist, sa.w), 0.01)
+    if sa.z > 0.0 {
+        k = clamp(1.0 - pow(dist / sa.z, 4.0), 0.0, 1.0)
+        falloff = falloff * k * k
+    }
+    return sc * m * (att * falloff * q)
+}
+
+@quotable
+batch_toward(p: vec3, sp: vec3) -> vec3 {
+    return normalize(sp - p)
+}
+
+// three.js's MeshStandardMaterial (`lambert` 0) or MeshLambertMaterial
+// (`lambert` 1; its roughness 1 and metalness 0), with its colour map
+// (`mapped`, `map`, an sRGB map decoded by the sampler), lit by
+// three.js's lights, all in the eye's space and linear:
+//   - `ambient`, and a hemisphere light (`sky`, `ground`, `up` toward its
+//     sky; black for none), its irradiance as three.js's
+//     getHemisphereLightIrradiance has it;
+//   - four directional lights (`d0`..`d3` toward each, `c0`..`c3` their
+//     colours; black for none), `dslot` each one's shadow slot (-1 none);
+//   - two spot lights (`sp*`, `sd*`, `sc*`, `sa*` as batch_spot takes them;
+//     black for none), `sslot` their slots (x, y) and whether each has a
+//     map (z, w: `smap0`, `smap1`, read in their slot's coordinates);
+//   - two projection slots' shadow maps (`shadow0`, `shadow1`, `size0`,
+//     `size1`; `sh0`, `sh1` as batch_shadow takes them), taken only when
+//     the draw `receives` shadows, as three.js takes them.
+// Then batch_output. The standard material's DFG table (`dfg`) is read
+// first: a pair's samplers take their units in the order the body reads
+// them, and ae3d.batch binds dfg, map, shadow0, shadow1, smap0, smap1.
+lit_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: vec3, lambert: float,
+          ambient: vec3, sky: vec3, ground: vec3, up: vec3,
+          d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dslot: vec4,
+          sp0: vec3, sd0: vec3, sc0: vec3, sa0: vec4, sp1: vec3, sd1: vec3, sc1: vec3, sa1: vec4, sslot: vec4,
+          sh0: vec4, sh1: vec4, size0: vec2, size1: vec2, receives: float,
+          fog: vec4, fog_colour: vec3, tone: vec2,
+          dfg: Texture, mapped: float, map: Texture, shadow0: Texture, shadow1: Texture, smap0: Texture, smap1: Texture) -> *GpuShader {
+    return fragment("batch_lit_pixel") quote | f: LitVaryings | {
         n = normalize(f.eye_normal)
         v = normalize(f.eye_position * (0.0 - 1.0))
-        base = colour * f.tint
-        diffuse = base * (1.0 - metal)
-        spec = splat3(0.04)
-        f0 = spec * (1.0 - metal) + base * metal
         r = min(max(rough, 0.045), 1.0)
         nv = clamp(dot(n, v), 0.0, 1.0)
         fab = texture_lod(dfg, vec2(r, nv), 0.0)
+        texel = texture(map, f.uv)
+        fc = frag_coord()
+        q0 = batch_shadow(shadow0, size0, f.p0, sh0, fc)
+        q1 = batch_shadow(shadow1, size1, f.p1, sh1, fc)
+        cs0 = f.p0
+        if sslot.x > 0.5 {
+            cs0 = f.p1
+        }
+        cs1 = f.p0
+        if sslot.y > 0.5 {
+            cs1 = f.p1
+        }
+        m0 = batch_spot_map(smap0, cs0, sslot.z)
+        m1 = batch_spot_map(smap1, cs1, sslot.w)
+        base = colour * f.tint * (xyz(texel) * mapped + splat3(1.0 - mapped))
+        diffuse = base * (1.0 - metal)
+        spec = splat3(0.04)
+        f0 = spec * (1.0 - metal) + base * metal
         ess = fab.x + fab.y
         comp = splat3(1.0) + f0 * (1.0 / ess - 1.0)
-        // The ambient light: three.js's RE_IndirectDiffuse_Physical, less
-        // what its single and multiple scattering take (computeMultiscattering).
+        // The ambient and hemisphere lights: three.js's
+        // RE_IndirectDiffuse_Physical, less what its single and multiple
+        // scattering take (computeMultiscattering), or its
+        // RE_IndirectDiffuse_Lambert.
         fss_ess = spec * fab.x + splat3(fab.y)
         ems = 1.0 - ess
         favg = spec + (splat3(1.0) - spec) * 0.047619
         fms = fss_ess * favg / (splat3(1.0) - favg * ems)
-        lit = ambient * diffuse * 0.3183098861837907 * (splat3(1.0) - fss_ess - fms * ems)
-        lit = lit + batch_direct(n, v, d0, c0, diffuse, f0, spec, comp, r)
-        lit = lit + batch_direct(n, v, d1, c1, diffuse, f0, spec, comp, r)
-        lit = lit + batch_direct(n, v, d2, c2, diffuse, f0, spec, comp, r)
-        lit = lit + batch_direct(n, v, d3, c3, diffuse, f0, spec, comp, r)
+        hw = 0.5 * dot(n, up) + 0.5
+        irradiance = ambient + ground * (1.0 - hw) + sky * hw
+        kept = (splat3(1.0) - fss_ess - fms * ems) * (1.0 - lambert) + splat3(lambert)
+        lit = irradiance * diffuse * 0.3183098861837907 * kept
+        lit = lit + batch_direct(n, v, d0, c0 * batch_slot(dslot.x, q0, q1, receives), diffuse, f0, spec, comp, r, base, lambert)
+        lit = lit + batch_direct(n, v, d1, c1 * batch_slot(dslot.y, q0, q1, receives), diffuse, f0, spec, comp, r, base, lambert)
+        lit = lit + batch_direct(n, v, d2, c2 * batch_slot(dslot.z, q0, q1, receives), diffuse, f0, spec, comp, r, base, lambert)
+        lit = lit + batch_direct(n, v, d3, c3 * batch_slot(dslot.w, q0, q1, receives), diffuse, f0, spec, comp, r, base, lambert)
+        p = f.eye_position
+        s0c = batch_spot(p, sp0, sd0, sc0, sa0, m0, batch_slot(sslot.x, q0, q1, receives))
+        s1c = batch_spot(p, sp1, sd1, sc1, sa1, m1, batch_slot(sslot.y, q0, q1, receives))
+        lit = lit + batch_direct(n, v, batch_toward(p, sp0), s0c, diffuse, f0, spec, comp, r, base, lambert)
+        lit = lit + batch_direct(n, v, batch_toward(p, sp1), s1c, diffuse, f0, spec, comp, r, base, lambert)
         lit = lit + emissive
-        return vec4(vec3(batch_srgb(lit.x), batch_srgb(lit.y), batch_srgb(lit.z)), opacity)
+        alpha = opacity * (texel.w * mapped + 1.0 - mapped)
+        return vec4(batch_output(lit, tone, fog, fog_colour, 0.0 - p.z), alpha)
+    }
+}
+
+// three.js's MeshBasicMaterial and LineBasicMaterial: `colour` (linear)
+// times its map (`mapped` 1 when `map` is the draw's map, 0 when it is
+// only bound, white) times the mesh's vertex colours, unlit, then
+// batch_output (a material that is not tone mapped or fogged has those
+// off).
+basic_pixel(colour: vec3, opacity: float, mapped: float, map: Texture, fog: vec4, fog_colour: vec3, tone: vec2) -> *GpuShader {
+    return fragment("batch_basic_pixel") quote | f: BasicVaryings | {
+        texel = texture(map, f.uv)
+        c = colour * f.tint * (xyz(texel) * mapped + splat3(1.0 - mapped))
+        alpha = opacity * (texel.w * mapped + 1.0 - mapped)
+        return vec4(batch_output(c, tone, fog, fog_colour, 0.0 - f.eye_position.z), alpha)
     }
 }
