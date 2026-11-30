@@ -64,6 +64,13 @@ A kind declares:
   swung, with the wrist straight (ikrig.hands_wrist_neutral): its front
   along the forearm, not where the take's relaxed wrist points it (a
   pistol's muzzle down by the thigh, not in at it);
+- `gait run low|high|carry`: how it is held while its holder runs (a gait
+  whose feet are each down under half its cycle, read from the takes' foot
+  contacts: `animator.running`) and it is not aimed: at the low ready
+  (`low`) or the compressed high ready (`high`), both hands on it as at
+  that ready, with no trunk aim and no look; or carried as at a walk
+  (`carry`, the default). Needs an `aim`. An aim let go at a run goes on to
+  that ready; the run ended, it is lowered as an aim is;
 - `hold <animation>`: the pose its arms are held in while it is held
   between swings, that take's first frame (a sword's ready guard), on the
   main arm, and on both for a two-handed kind (a bowl's carry);
