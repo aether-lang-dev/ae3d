@@ -42,10 +42,63 @@ export AE3D_HIDDEN="${AE3D_HIDDEN:-1}"
 failures=0
 skipped=0
 
+# OpenGL does not gate (#1129). ae3d is Vulkan only for now, DirectX and
+# Metal next, and OpenGL gets no work, so a failure only OpenGL had runs and
+# prints as before but does not fail the run: it is marked "(opengl, not
+# gating)" where it happens and listed at the end. AE3D_CI_GL=gate makes
+# every one of them fail the run again. What is OpenGL's:
+# - a suite marked `// ci: opengl`, one that draws on OpenGL alone, whatever
+#   it failed on;
+# - in any other suite, a failed check its suite names "gl: ...", one that
+#   reads an OpenGL frame or number (test_backend_parity's compares), when
+#   every check the suite failed is one: a crash or a hang names no check,
+#   and fails the run whichever backend it was on;
+# - a run made on OpenGL, its checks inside on_backend opengl: the editor's
+#   and its driver's, and the showcase scenes' measures, critiques, costs
+#   and parity.
+GL_MODE="${AE3D_CI_GL:-report}"
+case "$GL_MODE" in
+    report|gate) ;;
+    *) echo "ci: unknown AE3D_CI_GL '$GL_MODE' (report or gate)" >&2; exit 2 ;;
+esac
+gl_reported=0
+gl_report_list=""
+gl_side=""
+
 step() { printf '\n== %s\n' "$1"; }
 pass() { printf '   ok    %s\n' "$1"; }
-fail() { printf '   FAIL  %s\n' "$1"; failures=$((failures + 1)); }
+fail() {
+    if [ -n "$gl_side" ]; then gl_fail "$1"; return; fi
+    printf '   FAIL  %s\n' "$1"
+    failures=$((failures + 1))
+}
 skip() { printf '   skip  %s (%s)\n' "$1" "$2"; skipped=$((skipped + 1)); }
+gl_fail() {   # gl_fail <name>: a failure OpenGL alone had
+    if [ "$GL_MODE" = gate ]; then
+        printf '   FAIL  %s\n' "$1"
+        failures=$((failures + 1))
+        return
+    fi
+    printf '   FAIL  %s (opengl, not gating)\n' "$1"
+    gl_reported=$((gl_reported + 1))
+    gl_report_list="$gl_report_list
+        $1"
+    # On a runner, in the run's summary too, where a failure that does not
+    # fail the job would otherwise be read by nobody.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        printf '::warning title=opengl (not gating)::%s\n' "$1"
+    fi
+}
+side_of() {   # side_of <backend>: the failures that follow are that backend's
+    gl_side=""
+    if [ "$1" = opengl ]; then gl_side=1; fi
+}
+on_backend() {   # on_backend <backend> <command> [args...]: its failures that backend's
+    side_of "$1"
+    shift
+    "$@"
+    gl_side=""
+}
 
 have_display() {
     case "$(uname -s)" in
@@ -297,6 +350,19 @@ suite_failure() {   # suite_failure <output>
 # llvmpipe with nothing to say by how much (#1101).
 suite_notes() {   # suite_notes <output>
     printf '%s\n' "$1" | grep -E '^ci: ' | sed 's/^ci: /        | /'
+}
+
+# Whether a suite's failed run failed on OpenGL alone (#1129, the rule at the
+# top of this file): the suite is marked `// ci: opengl`, or it ended by
+# itself and every FAIL line it printed names a check "gl: ...". A suite that
+# failed with no FAIL line, a crash or a hang, names no check to put it on.
+gl_failure() {   # gl_failure <source> <status> <output>
+    grep -q '^// ci: opengl' "$1" && return 0
+    [ "$2" -eq 124 ] && return 1
+    [ "$2" -gt 128 ] && return 1
+    gl_failed="$(printf '%s\n' "$3" | grep -E '(^|[[:space:]])FAIL[[:space:]]')"
+    [ -n "$gl_failed" ] || return 1
+    ! printf '%s\n' "$gl_failed" | grep -qvE '(^|[[:space:]])FAIL[[:space:]]+gl: '
 }
 
 # A crash on a headless runner leaves only "died on signal 11". When the status
@@ -735,11 +801,14 @@ for suite in $SUITES; do
     fi
     output="$(AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$name" 2>&1)"
     suite_status=$?
+    # The failures below are OpenGL's when the suite or its failed checks are.
+    suite_fail=fail
+    gl_failure "$suite" "$suite_status" "$output" && suite_fail=gl_fail
     if [ "$suite_status" -eq 124 ]; then
-        fail "$name (still running after ${RUN_LIMIT}s)"
+        $suite_fail "$name (still running after ${RUN_LIMIT}s)"
         printf '%s\n' "$output" | sed 's/^/        /' | tail -10
     elif [ "$suite_status" -ne 0 ]; then
-        fail "$name$(died_on "$suite_status")"
+        $suite_fail "$name$(died_on "$suite_status")"
         suite_failure "$output"
         trace_crash "$suite_status" ./build/"$name"
     elif printf '%s' "$output" | grep -q "all checks passed"; then
@@ -749,7 +818,7 @@ for suite in $SUITES; do
         # a GPU or a driver, is not a suite that failed.
         skip "$name" "$(printf '%s' "$output" | grep -m1 "SKIP" | sed 's/.*SKIP *//')"
     else
-        fail "$name"
+        $suite_fail "$name"
         suite_failure "$output"
     fi
     suite_notes "$output"
@@ -785,12 +854,17 @@ for name in test_fog test_overlay test_hud_layout test_damage test_backend_parit
         continue
     fi
     errors="$(printf '%s\n' "$output" | grep -c 'Validation Error' || true)"
-    if [ "$layered_status" -ne 0 ]; then
+    # A run that failed OpenGL's checks alone still has the layer's verdict on
+    # Vulkan to give, so that is read before the run's own is set aside.
+    if [ "$layered_status" -ne 0 ] && ! gl_failure "tests/$name.ae" "$layered_status" "$output"; then
         fail "$name under the layer$(died_on "$layered_status")"
         printf '%s\n' "$output" | grep -v '^\[Vulkan Loader\]' | sed 's/^/        /' | tail -10
     elif [ "$errors" != 0 ]; then
         fail "$name under the layer ($errors validation errors)"
         printf '%s\n' "$output" | grep -o 'VUID-[A-Za-z0-9_-]*\|SYNC-HAZARD-[A-Z_-]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/        /'
+    elif [ "$layered_status" -ne 0 ]; then
+        gl_fail "$name under the layer"
+        printf '%s\n' "$output" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     elif printf '%s' "$output" | grep -q "all checks passed"; then
         pass "$name under the layer"
     else
@@ -1205,12 +1279,16 @@ else
         # fell. A runner runs it alone on OpenGL, since it fails wherever the
         # scene as built would; the local gate runs both, which says which of
         # the two broke.
+        # Each run's failures are its backend's: on OpenGL they report and
+        # do not gate (#1129), and the roundtrip, which is the scene file's
+        # check and no renderer's, runs on Vulkan too so that it still gates.
         editor_backends="opengl vulkan"
         [ "$TIER" = all ] || editor_backends="vulkan"
         for editor_backend in $editor_backends; do
-            check_editor_run "$editor_backend"
+            on_backend "$editor_backend" check_editor_run "$editor_backend"
         done
-        check_editor_run opengl roundtrip
+        on_backend opengl check_editor_run opengl roundtrip
+        on_backend vulkan check_editor_run vulkan roundtrip
 
         # A name the editor shares with the toolkit it imports is bound
         # differently inside the ui.window block than outside it, silently, and
@@ -1248,6 +1326,8 @@ else
             driver_backends="opengl vulkan"
             [ "$TIER" = all ] || driver_backends="vulkan"
             for driver_backend in $driver_backends; do
+                # On OpenGL the drive's failures report and do not gate (#1129).
+                side_of "$driver_backend"
                 driver_log="$(mktemp)"
                 # A backstop, as the editor's own runs have: an editor that
                 # stops answering fails this step with its log, rather than
@@ -1319,6 +1399,7 @@ else
                     fi
                 fi
                 rm -f "$driver_log"
+                gl_side=""
             done
         fi
     fi
@@ -1442,11 +1523,25 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
 fi
 
 printf '\n'
+if [ "$gl_reported" -gt 0 ]; then
+    printf 'opengl (not gating): %d failure(s) OpenGL alone had, which AE3D_CI_GL=gate fails on (#1129):%s\n\n' \
+        "$gl_reported" "$gl_report_list"
+fi
+gl_note=""
+[ "$gl_reported" -gt 0 ] && gl_note="$gl_reported opengl (not gating)"
 if [ "$failures" -eq 0 ]; then
     printf 'ci: everything passed'
-    [ "$skipped" -gt 0 ] && printf ' (%d skipped)' "$skipped"
+    if [ "$skipped" -gt 0 ] && [ -n "$gl_note" ]; then
+        printf ' (%d skipped; %s)' "$skipped" "$gl_note"
+    elif [ "$skipped" -gt 0 ]; then
+        printf ' (%d skipped)' "$skipped"
+    elif [ -n "$gl_note" ]; then
+        printf ' (%s)' "$gl_note"
+    fi
     printf '\n'
     exit 0
 fi
-printf 'ci: %d failure(s)\n' "$failures"
+printf 'ci: %d failure(s)' "$failures"
+[ -n "$gl_note" ] && printf ', and %s' "$gl_note"
+printf '\n'
 exit 1
