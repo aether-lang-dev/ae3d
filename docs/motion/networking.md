@@ -66,6 +66,7 @@ Late joins and resyncs are exact only if two peers given the same state step to 
 - **One figure's evaluation reads only its own state and the static world**, so poses are the same to the bit whatever the job pool's size, and with no pool.
 - **Core's math** (fdlibm in Aether), not the platform's libm, so every platform computes the same.
 - **Nothing hashed by address.** Figures are added in the same order on every side; an animator's graph is built call for call.
+- **Planned by steps, not by the clock.** A get-up's hand-over is planned a stage a fixed step while the body lies ([physical.md](physical.md#get-ups)), so each peer plans its copy over the same steps and begins it on the same one, however long the planning took on its machine.
 - **Physics state whole.** A ragdoll's bodies alone are not its state: the solver's warm starts and contact caches are (aephysics#189), so the snapshot carries them.
 
 `tests/test_net_anim.ae` holds it: from the same input stream every joint of the client's figure is the host's to the bit at every tick (its trail of hashes goes into the determinism trail); under 150 ms of latency, 30 ms of jitter and 5% loss over three seeds of the hub, the client's feet and hands are the host's at every tick. At `6f921c0c` (2026-11-18, #997) every late join was bit for bit: seeded joins over 1,401, 1,680 and 1,198 ticks, joins while knocked down 1,092 of 1,092 ticks, dead 101 of 101, turning on the spot 670 of 670. Before #997 a peer joining a knocked-down figure started 656 mm and 77 degrees off it.

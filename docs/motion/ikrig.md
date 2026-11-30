@@ -14,7 +14,24 @@ animator.set_feet(a, f)                                // the animator's now, fr
 
 What the feet do each step:
 - **Trace the soles.** Each sole at its heel, its pad and its toe, where the IK puts the foot (not where the clip has it), by a ray from 0.6 m over it looking 1.6 m down (`LOOK_UP`, `LOOK_DOWN`), ground steeper than 50 degrees passed over (`STAND_UP`, its cosine 0.64: taken as ground, the rounded flank of a seat log 53 degrees steep stood a heel for 0.2 s, #934). One surface under a foot is a plane it is laid on, its ankle stood off along the normal; an edge under it is a stair's, the foot level on the higher side and rested on the edge's corner, found by halving. A foot in the air looks a foot's length ahead for an edge its toe would meet.
-- **Lock a planted foot.** While the take has a foot down, the foot is locked where it came down: its ankle from the heel's strike, its toe's tip once the take plants it. When the leg cannot reach as the body passes, the heel peels up about the toe instead of sliding (foot roll, as in Unreal's leg IK). Let go over 0.15 s (`RELEASE`) once the take lifts it.
+- **Read the ground by where the foot came from** (`physics.ground_below_from`, #1083). A sole inside a thin solid over a gap (a ramp's 0.1 m slab) is ambiguous: pressed in from its top, or risen into its underside from the floor under it. The feet pass the height of the ground each foot stood over last frame, and a point that came from the slab's underside or over it stands on the slab however deep it is; one that came from under it is read as before, nearer the underside from under it, nearer the top through its side. Read by the nearer side alone, a toe pressed past the middle of the plaza ramp's slab took the floor under it and stood 37 to 51 mm inside the ramp. The query is the physics' own ([physics.md](../physics.md#the-ground-under-a-point)):
+
+<!-- example: examples/docs/ik.ae#ground -->
+```aether
+slab = engine.object(e, "Slab", null)                  // a 0.1 m slab 8 cm over the floor, 5 m to the side
+behaviour.object_set_position(slab, core.vec3(5.0, 0.13, 0.0))
+physics.box_collider(slab, core.vec3(1.0, 0.05, 1.0), physics.material(0.8, 0.0))
+engine.engine_update(e, STEP)
+deep = core.vec3(5.0, 0.12, 0.0)                       // 6 cm into its top, nearer its underside
+pressed = physics.ground_below_from(physics.of(e), deep, 0.18, 0.6, 1.6, ikrig.STAND_UP, null)   // come from its top
+risen = physics.ground_below_from(physics.of(e), deep, 0.0, 0.6, 1.6, ikrig.STAND_UP, null)      // come from the floor under it
+```
+
+- **Lock a foot that bears the body** (#1047). Each foot's share of the weight is read from the take's pose in static equilibrium: the centre of mass from the pose (each part weighed and placed along its bone as de Leva 1996 has it, the table `ae3d.physics` weighs a ragdoll by), the support from each foot the take has down and any knee, elbow, hand, pelvis, chest or head within its flesh of the ground, and the least-norm shares that sum to 1 with no moment about the centre of mass, none under 0. A foot is locked only while its share is more than its own leg weighs (`BEAR_SHARE`, 0.1986 of the body: thigh, shank and foot). Standing, walking and running, with the feet the only parts down, both are whole. A body lying, kneeling, sitting or getting up touches the floor with its feet without standing on them, and its takes slide them: locked there, a leg whipped as the lock let go (a thigh at 15.6 rad/s against its take's 5.4, #1046).
+- **Hold the point drawn** (#1063). A foot is locked where it came down, on its heel's strike first and on its toe's tip once the take rolls onto it (the heel rocker). The lock holds the point as drawn, the foot laid on the slope it stood on, and the ankle is placed off that point by the foot's laid offset, so a foot on a slope or an edge keeps its point as the take rolls over it; placed by the clip's flat offsets instead, a push-off up a 20 degree ramp put its ankle back 21 to 62 mm until the leg could not reach. A heel coming down over a drop (the ground under it lower than under the toe by more than `SAME_PLANE`, 1 cm) is held on its toe's tip instead, as on a stair's nosing. A toe lock the clip rocks back onto its heel goes back to the heel (#952). When the leg cannot reach as the body passes, the heel peels up about the toe instead of sliding (foot roll, as in Unreal's leg IK). Let go over 0.15 s (`RELEASE`) once the take lifts it, laid off the slope it stood on over the same time, not dropped off it in a frame (#1093).
+- **Hold a toe its takes disagree on** (the toe split). Gaits blended at a pace where their stances differ (a jog's longer stance under a sprint's) say the foot is up while the tip they draw still pushes off the floor. A foot locked on its tip is let go when the clip lifts that tip 3 mm off its floor (`TOE_OFF`), and only while the tip stays within 1 cm of where it was as the takes' say-so ran out (`TOE_SLIDE`), not as soon as the weight saying down drops under a half (let go there, the tip slid along the floor) nor until the last take with any weight lifts it (held so, the plaza's walkers kept a toe 4 frames into the swing and threw it 3.6 m/s over the clip to catch up, #972). Open: such a held tip is read by the feet's ground follow as a swing and lifted 25 to 40 mm in a frame (#1104), and a lock let go drops the sole's down in one frame (#1130).
+- **Land where it touches** (#1039, #1093). A foot is down by its lowest sole, heel to pad to toe, with any edge's corner, read over the ground under each of those points, not over the ground under the ankle; on a slope its tilt is eased in as the take comes down from where it touched, turned about the held point.
+- **Brake the touchdown** (#1081, #1103). A foot not held whose drawn sole comes within 5 mm of the ground under it (`ON_GROUND`), or stays there, goes no further over the ground that step, braked at the point that comes down (heel or toe's tip); the offset is handed to its lock as it is caught and eased out in the air (`AIM_DRIFT`). Before, a swing crossed its last 5 mm still going 0.3 to 0.4 m/s and was stopped dead on the step it landed, so a frame drawn between two steps saw a toe on the ground still moving. A slip's step past its lift's middle whose sole is within `ON_GROUND` of the ground is set down there, on the part of its sole that came down: a toe coming down onto a higher tread mid-step slid along it.
 - **Lower the pelvis** by what the lower foot and each leg's reach need, on a spring, no faster than 0.6 m/s while the figure stands (`STAND_DROP_SPEED`, the retired feet module's `PELVIS_SPEED`), so ground falling away under a standing foot never snaps the body down.
 - **Solve each leg as a limb** (below), its reach eased off from 0.97 of its length (`SOFT_FROM`, or the clip's own stretch where that is straighter), so a knee slows into straight instead of snapping the last few degrees in a frame.
 - **Put the foot on the ground by the lowest point of its sole** after the leg is solved, its toes bent up at the ball until they are out of it: the walk's own clip, rolled off its toes, put them 29 mm into the floor.
@@ -71,7 +88,7 @@ grip = core.v3_add(core.vec3(0.0, 1.1, 0.0), core.v3_mul(ahead, 0.4))
 ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on a grip in the world, 40 cm ahead
 ```
 
-- **Hands** (`hands_new`, `hands_set`, `hands_set_on`): hands on grips in the world, or held on a joint (`hands_set_on`: a rifle on the aimed chest), the fingers wrapped round a handle (`hands_wrap`), an index on a trigger (`hands_trigger`). A load in the hands (`hands_load`) leans the trunk away from it and slows the character ([character.md](character.md)).
+- **Hands** (`hands_new`, `hands_set`, `hands_set_on`): hands on grips in the world, or held on a joint (`hands_set_on`: a rifle on the aimed chest), the fingers wrapped round a handle (`hands_wrap`), an index on a trigger (`hands_trigger`). A load in the hands (`hands_load`) leans the trunk away from it and slows the character ([character.md](character.md)). A held hand's wrist can be kept straight (`hands_wrist_neutral`), a hold fitted to the wrist's easy range and the arm's room before it is placed (`hands_hold_fit`), and an elbow swivelled out of the trunk's flesh; `ae3d.items` asks for these to hold a thing by its handles ([items.md](items.md)).
 
 ## What it is held to
 
@@ -86,7 +103,7 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 | walking with a bowl: each hand off its grip; the elbows | 2.0 mm; 122 to 159 degrees | 5 mm; within the limits |
 | a 6 kg parcel in two hands: each palm off its hold; the trunk's lean back | 0.16 mm; 5.35 to 5.40 degrees | 5 mm |
 
-`test_ik_constraints` (the Rigify mannequin, 22 checks; 2026-11-19, `bea4c991`):
+`test_ik_constraints` (the Rigify mannequin, 22 checks; 2026-11-30, `83958b0e`):
 
 | | measured | held to |
 |---|---|---|
@@ -98,9 +115,24 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 | a rifle aimed 40 degrees right and 15 up at 10 m: the barrel; the hands off their grips; the elbows | 0.15 degrees; 0.0023 mm; 123 degrees | 1 degree; 5 mm; 150 |
 | two bones swept over 1,600 targets: the bones' lengths; the most bend | 2.8e-13 mm; 150 degrees | |
 | walking on flat ground: a sole into the floor, the walk alone and with ikrig | 29.0 mm and 0.0075 mm | 5 mm |
-| five 0.2 m stairs a step deep, up and down: a planted sole off; a sole into it; the knees | 0.54 mm; 0.096 mm; 113 degrees | 1 cm; 5 mm; 150 |
-| five 0.2 m stairs 0.3 m deep, the stride cut to 0.40: the same | 1.93 mm; 1.93 mm; 127 degrees | 1 cm; 5 mm; 150 |
-| a 20 degree ramp up and down at 0.7 of the stride: a foot down's sole off it; into it; a flat foot's heel and pad off the clip's heights | 4.58 mm; 0.0075 mm; 0.56 mm | 1 cm; 5 mm; 5 mm |
+| five 0.2 m stairs a step deep, up and down: a planted sole off; a sole into it; the knees | 2.18 mm; 0.0075 mm; 117 degrees | 1 cm; 5 mm; 150 |
+| five 0.2 m stairs 0.3 m deep, the stride cut to 0.40: the same | 1.94 mm; 1.94 mm; 127 degrees | 1 cm; 5 mm; 150 |
+| a 20 degree ramp up and down at 0.7 of the stride: a foot down's sole off it; into it; a flat foot's heel and pad off the clip's heights | 0.34 mm; 0.0075 mm; 0.56 mm | 1 cm; 5 mm; 5 mm |
+
+**On hard ground.** `tests/test_feet_edges.ae` (#977) walks the UE5 mannequin on 100STYLE's gaits with its capsule over the plaza's own kerb, steps, deck and ramp, as `tools/plaza_showcase.ae` builds them, 4 s a walk at angles and offsets that put a sole half over an edge and a toe over a drop. Every walk is held to no sole 5 mm into the ground or a solid, no toe sliding 5 mm in a stance, no foot 5 mm past the hips' middle and no toe thrown 1.5 m/s faster than its clip; the fastest joint is held to the gaits' own plus a fifth along the kerb's near side and up the steps only, and at the other edges with `AE3D_EDGES_ALL=1` (#977, not met yet). On 2026-11-30 at `83958b0e`, 77 of its 79 checks pass:
+
+| walk | a sole into the ground | a toe's slide | the fastest joint (the gaits' own 14.66 rad/s) |
+|---|---|---|---|
+| across the kerb square, at 30 degrees, running at 45 | 0.001, 0.001, 0.00002 mm | 1.30, 0.48, 0.91 mm | 18.0, 20.1, 25.9 rad/s |
+| along the kerb: its middle on the edge, a foot's width before it, over it, along its top over the drop | 0.001, 0.001, 0.001, 0.43 mm | 4.23, 0.47, 0.48, 0.43 mm | 16.7, 11.2, 13.4, 59.4 rad/s |
+| up the steps, down them, up them at 40 degrees | 0.0008, 0.0009, 0.001 mm | 0.48, 0.86, 0.43 mm | 16.4, 45.2, 15.6 rad/s |
+| up the ramp over its lip, along its open side, off its side, onto it from its side | 0.001, 0.001, 0.0007, 25.5 mm | 2.71, 4.03, 1.30, 1.41 mm | 13.6, 16.4, 78.2, 31.3 rad/s |
+| along the steps' open side into the deck's face (walk 10) | 3.95 mm | 6.41 mm, fails (#1131) | 84.2 rad/s |
+| standing at the kerb with its toes over the edge, then setting off along it (walk 20) | 0.001 mm | 51.5 mm, fails (#1012) | 22.4 rad/s |
+
+Walk 10's 6.41 mm is a slip step rising onto a tread with its heel scraping the tread's top (#1131); walk 20's is the start turning the figure over feet planted half on the kerb (#1012). A sole 25.5 mm into the ramp stepping onto it from its side is a swing that reads the ground only under its sole, never along its way ahead (#1051), held with `AE3D_EDGES_ALL=1` only.
+
+`tests/test_humanoid.ae` on its capsule, 2026-11-30 at `83958b0e`: up and down five 0.2 m stairs a sole 0.001 mm into them and a planted toe sliding 1.76 mm; over a 20 degree ramp 0.003 mm and 2.67 mm (bounds 5 mm; [character.md](character.md#the-character)). `tests/test_feet_slab.ae` holds the slab's ground read and walkers up the plaza's ramp onto its stretch over a gap ([physics.md](../physics.md#the-ground-under-a-point)). `tests/test_frame_rates.ae` holds the touchdown at every frame rate ([README.md](README.md#a-frame-through-the-layers)).
 
 The retired feet and look modules' numbers, which the ikrig feet and the animator's look are held to (each as written into the docs at the commit named):
 - `tests/test_feet.ae` (the Rigify mannequin, no window): on a 15 degree slope across the stance each sole within 2.7 mm of it, the pelvis down 4.3 cm for the lower foot; stood on a 20 cm kerb with the plank under its other foot taken away, that foot reaches the road and the pelvis comes down 20 cm at 1 cm a frame at most (on the spring alone, 3.6 cm a frame) (`7909fb52`, 2026-11-18).
@@ -109,16 +141,19 @@ The retired feet and look modules' numbers, which the ikrig feet and the animato
 
 ## Costs
 
-Per solve, `test_ik_constraints` on 2026-11-19 at `bea4c991` (the pose's copy taken off): two bones 0.0044 µs, a limb 0.24 µs, a FABRIK spine of 5 joints 19.0 µs, the whole body reaching past its arm 12.8 µs, the look 2.65 µs, the aim 2.11 µs. A figure's feet, the heaviest part of a figure's frame, cost 20.7 µs after their ground reads were halved (97 to 53 rays a figure a frame; #862, 2026-11-10, `bench_animlod`).
+Per solve, `test_ik_constraints` on 2026-11-30 at `83958b0e` (`-O2`, the pose's copy taken off): two bones 0.0040 µs, a limb 0.24 µs, a FABRIK spine of 5 joints 18.6 µs, the whole body reaching past its arm 11.9 µs, the look 2.19 µs, the aim 1.28 µs. A figure's feet, the heaviest part of a figure's frame, cost 20.7 µs after their ground reads were halved (97 to 53 rays a figure a frame; #862, 2026-11-10, `bench_animlod`).
 
 ## State
 
-`ikrig.feet_state_write` (in the animator's state, up to `FEET_STATE_MOST` floats): each foot's lock (the point it is held by, heel or toe, and its heading), its release and step in progress, the pelvis's drop and its spring, the turn on the spot under way. `look_state_write` and `aim_state_write` carry the look's and the aim's current ways. A late joiner missing the feet's state had a turn-on-the-spot join apart by 0.2 mm and 0.04 degrees (#858, 2026-11-19).
+`ikrig.feet_state_write` (in the animator's state, up to `FEET_STATE_MOST` floats, 283 on this line with the lay of the ground each foot stood on, the landing's tilt and the touchdown brakes, #1063, #1093, #1081): each foot's lock (the point it is held by, heel or toe, and its heading), its release and step in progress, the pelvis's drop and its spring, the turn on the spot under way. `look_state_write` and `aim_state_write` carry the look's and the aim's current ways. A late joiner missing the feet's state had a turn-on-the-spot join apart by 0.2 mm and 0.04 degrees (#858, 2026-11-19).
 
 ## Limits and known issues
 
 - One foot system: `ae3d.motion`'s keyed feet and `physics.ragdoll_plant_foot` still to retire onto ikrig (#857, #860).
-- Walking a 20 degree ramp at the walk's full stride, the trailing toe stands 16 mm off the slope; the test walks it at 0.7 of the stride (#857).
+- Walking a 20 degree ramp at the walk's full stride, the trailing toe stood 16 mm off the slope (at `bea4c991`); `test_ik_constraints` walks it at 0.7 of the stride (#857, #1093).
+- The toe split: a held tip lifted 25 to 40 mm in a frame by the ground's follow (#1104), a lock let go dropping the sole's down in one frame (#1130).
+- Touchdowns and lift-offs: a slip step rising onto a tread scrapes its heel along it (#1131, `test_feet_edges` walk 10); a toe moves over the ground at lift-off between steps (#1132, `test_frame_rates` at 1/144 s).
+- A swing reads the ground under its sole only, never along its way ahead, so it can go through the side of a raised obstacle (#1051).
 - A reach across the trunk: the forearm rests 22 cm short of a wound on the other arm (#700).
 - `toes_flat` bends a lifting foot's toes 0.67 rad in one frame (#1017); `feet_reset` lays a foot flat in one frame and a locked foot drifts round its toe (#995).
 - Cross-slopes and risers: #1008, #1007. Knees out on several figures, a sharp turn crossing the feet: #969, #977.

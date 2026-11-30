@@ -28,12 +28,13 @@ failed (`test_backend_parity` prints every frame comparison so, #1101).
 
 Most suites are headless: the math, the loaders, the ECS, the horde, the
 flow field, the pose bank, the physics, the scene files, the undo history,
-the input, the agent protocol. The rendering suites draw through the
-offscreen target on both backends and read the pixels back
-(`test_render`, `test_shadows`, `test_ray_shadows`, `test_ssr`, `test_taa`,
-`test_fog`, `test_lights`, `test_impostor`, `test_skinned_render`, ...);
-`test_backend_parity` draws one scene through Vulkan and OpenGL and holds
-them to 0.7% of channels differing. A suite that needs a device skips
+the input, the agent protocol. The rendering suites
+(`test_shadows`, `test_ray_shadows`, `test_ssr`, `test_taa`, `test_fog`,
+`test_impostor`, `test_skinned_render`, ...) draw through the offscreen
+target and read the pixels back: on Vulkan, which gates, and on OpenGL
+where a suite still checks it, which only reports
+([below](#opengl-does-not-gate)). `test_backend_parity` draws one scene
+through Vulkan and OpenGL and holds them to 0.7% of channels differing. A suite that needs a device skips
 itself with a message where there is none, and says so rather than
 passing.
 

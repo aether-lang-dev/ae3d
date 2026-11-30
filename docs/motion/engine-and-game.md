@@ -17,9 +17,9 @@ The engine gives generic ways to animate a figure, hold things, take blows and g
 | locomotion | the mover's springs, distance-matched starts and stops, the 2D blend, turning on the spot, feet on any ground | the velocity and facing each frame (`character.move`), where to go (`character.use`), how fast |
 | the graph | states, blends, transitions, layers, aims, matching, graph files | the graph file, its parameters, its triggers (`animator.set_float`, `trigger`) |
 | looking and aiming | the turn shared over head and spine within limits, the aim offset, hands on grips | what to look at and aim at, and when (`character.look`, `aim`) |
-| items | grips, handles and triggers, held on a joint; weight leaning the trunk and slowing the pace (`ikrig.hands_load`, `character.laden_pace`) | what an item is and does |
-| blows | a hit's chain let go by its newton seconds, a shove's stagger, a knockdown's protective fall, a death's ragdoll (`character.hit`, `shove`, `knock`, `die`) | which blow, where and how hard; what it costs in game terms |
-| getting up | choosing the get-up by how the body lies, laying it onto the body, waiting for room, pairs not drawn inside each other | which get-up takes its people have (`get_up_add`), and when to call `get_up` |
+| items | grips, handles and triggers, held on a joint; weight leaning the trunk and slowing the pace (`ikrig.hands_load`, `character.laden_pace`); aiming held out or shouldered, the readies, lowering ([items.md](items.md)) | what an item is and does (its kind file), when it is aimed, readied or lowered |
+| blows | a hit's chain let go by its newton seconds, a shove's stagger, a knockdown's awake fall and lowering, a contact felt as a blow, a death's ragdoll (`character.hit`, `shove`, `knock`, `die`, `physanim.felt`) | which blow, where and how hard; when a car's contact hands a walker to its bodies; what it costs in game terms |
+| getting up | choosing the get-up by how the body lies, entering it where the body lies, planning the hand-over, waiting for room and for a car to go, pairs not drawn inside each other | which get-up takes its people have (`get_up_add`), and when to call `get_up` |
 | the network | inputs, events, states, snapshots, late joins, corrections | which peer owns which figure; the session |
 | cost | the job pool, the LOD budget, banks for crowds | how many figures, and the budget's milliseconds |
 
