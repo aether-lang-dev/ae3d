@@ -1,0 +1,475 @@
+// Distance levels for an instanced model's still copies (#1120), and a
+// shadow-only mesh for any model. A prop kind scattered in the thousands
+// drew every copy at full detail however far it stood; it may now be given
+// coarser levels, chosen per cluster of copies each frame.
+//
+// Headless, over 2,401 copies on a 392 m map:
+//   - levels are taken in order and refused out of it, and none after the
+//     one that hides the copies;
+//   - no copy is drawn coarser than its own distance asks (a cluster takes
+//     the level of its nearest point);
+//   - a cluster that went coarser comes back only past the hysteresis;
+//   - a view's runs, level by level, draw every copy it sees exactly once;
+//   - a decimated level keeps the model's material groups, each its own run.
+// On both renderers (left out where one will not start):
+//   - levels whose meshes are the model's own draw the picture the model
+//     draws without them, its shadows too;
+//   - a far level that is a model of its own draws in its own material;
+//   - copies past the distance they are hidden at are not drawn, nor their
+//     shadows, and the near ones are drawn as they were;
+//   - a shadow mesh is what the shadow maps draw, and only they.
+
+import std.list
+import std.mem
+import ae3d.core
+import ae3d.geometry
+import ae3d.loader
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern exit(code: int)
+
+const SIDE = 49                  // copies a row: 2,401 over the map
+const SPACING = 8.0              // metres between them
+const NEAR = 30.0                // the first level's distance
+const FAR = 60.0                 // the second's
+const WIDTH = 160
+const HEIGHT = 120
+
+var g_checks = 0
+var g_failures = 0
+var g_gl_target: ptr = null
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// A prop kind over the map: a cube a copy, SIDE x SIDE of them.
+props(size: float) -> *Model {
+    return over_map(loader.cube(size), size * 0.5)
+}
+
+// `m`'s copies over the map, `lift` off the ground.
+over_map(m: *Model, lift: float) -> *Model {
+    n = SIDE * SIDE
+    core.model_enable_instancing(m, n)
+    half = SPACING * ((SIDE - 1) as float) * 0.5
+    i = 0
+    while i < n {
+        core.model_set_instance_position(m, i, core.vec3(((i % SIDE) as float) * SPACING - half, lift, ((i / SIDE) as float) * SPACING - half))
+        i = i + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The level a distance asks for, with no hysteresis.
+level_for(d: float) -> int {
+    if d >= FAR { return 2 }
+    if d >= NEAR { return 1 }
+    return 0
+}
+
+// Copy `i`'s distance from `eye` to the nearest point of its own sphere.
+copy_distance(m: *Model, i: int, eye: Vec3, reach: float) -> float {
+    mat = geometry.inst_matrix_data(m.instances) as f32[]
+    dx = (mat[i * 16 + 12] as float) - eye.x
+    dy = (mat[i * 16 + 13] as float) - eye.y
+    dz = (mat[i * 16 + 14] as float) - eye.z
+    return sqrt(dx * dx + dy * dy + dz * dz) - reach
+}
+
+// A cluster's distance from `eye` to the nearest point of the sphere its
+// copies' places stand in.
+cluster_distance(c: *InstClusters, k: int, eye: Vec3) -> float {
+    sp = c.places_spheres as f32[]
+    dx = (sp[k * 4] as float) - eye.x
+    dy = (sp[k * 4 + 1] as float) - eye.y
+    dz = (sp[k * 4 + 2] as float) - eye.z
+    return sqrt(dx * dx + dy * dy + dz * dz) - (sp[k * 4 + 3] as float)
+}
+
+levels_headless() {
+    println("the levels, on a 392 m map of 2,401 copies")
+    m = props(1.0)
+    check("a first level is level 1", core.model_add_instance_lod(m, geometry.mesh_clone(m.mesh), NEAR) == 1)
+    far = loader.cube(1.0)
+    core.model_matte(far, 0.9, 0.1, 0.1)
+    check("a model of its own is level 2", core.model_add_instance_lod_model(m, far, FAR) == 2)
+    // A copy is the level: what was given stays the caller's.
+    core.model_free(far)
+    early = geometry.mesh_clone(m.mesh)
+    check("a level nearer than the last is refused, and not taken", core.model_add_instance_lod(m, early, 45.0) < 0 && core.model_instance_lod_count(m) == 2)
+    geometry.mesh_destroy(early)
+    hiding = props(1.0)
+    check("copies may be hidden past a distance, a level no level follows",
+          core.model_hide_instances_past(hiding, NEAR) == 1 && core.model_add_instance_lod_decimated(hiding, 0.2, FAR) < 0)
+    core.model_free(hiding)
+    check("and is clustered", core.instances_cluster(m))
+    c = geometry.inst_clusters(m.instances)
+    n = core.model_instance_count(m)
+    order = c.order as int[]
+    first = c.first as int[]
+
+    // An eye over a corner, a builder's camera height up.
+    eye = core.vec3(0.0 - 150.0, 30.0, 0.0 - 120.0)
+    levels = core.instance_lod_levels(m, eye, 1) as byte[]
+    coarser = 0
+    at = calloc(3, 4) as int[]
+    k = 0
+    while k < c.clusters {
+        level = levels[k] as int
+        p = first[k]
+        while p < first[k + 1] {
+            if level > level_for(copy_distance(m, order[p], eye, 0.0)) { coarser = coarser + 1 }
+            at[level] = at[level] + 1
+            p = p + 1
+        }
+        k = k + 1
+    }
+    println("    ${at[0]} copies at full detail, ${at[1]} at the first level, ${at[2]} at the second")
+    check("every level is drawn somewhere", at[0] > 0 && at[1] > 0 && at[2] > 0)
+    check("no copy is drawn coarser than its own distance asks (${coarser})", coarser == 0)
+    check("the copies at each level are the model's count of them",
+          core.model_instance_lod_copies(m, 0) == at[0] && core.model_instance_lod_copies(m, 1) == at[1] &&
+          core.model_instance_lod_copies(m, 2) == at[2] && at[0] + at[1] + at[2] == n)
+
+    // A cluster at the first level, the eye brought nearer it: within the
+    // hysteresis it stays; past it, it comes back.
+    chosen = 0 - 1
+    k = 0
+    while k < c.clusters && chosen < 0 {
+        d = cluster_distance(c, k, eye)
+        if levels[k] as int == 1 && d > NEAR + 2.0 && d < FAR - 10.0 { chosen = k }
+        k = k + 1
+    }
+    sp = c.places_spheres as f32[]
+    centre = core.vec3(sp[chosen * 4] as float, sp[chosen * 4 + 1] as float, sp[chosen * 4 + 2] as float)
+    toward = core.v3_normalize(core.v3_sub(centre, eye))
+    d0 = cluster_distance(c, chosen, eye)
+    held_eye = core.v3_add(eye, core.v3_mul(toward, d0 - NEAR * 0.95))
+    held = (core.instance_lod_levels(m, held_eye, 2) as byte[])[chosen] as int
+    fresh = (core.instance_lod_levels_from(m, held_eye) as byte[])[chosen] as int
+    check("a cluster 5% inside its level's distance stays at that level (${held}; chosen afresh, ${fresh})", held == 1 && fresh == 0)
+    back_eye = core.v3_add(eye, core.v3_mul(toward, d0 - NEAR * 0.85))
+    back = (core.instance_lod_levels(m, back_eye, 3) as byte[])[chosen] as int
+    check("and 15% inside it comes back to full detail (${back})", back == 0)
+
+    // A view's runs, level by level: every copy it sees, each once.
+    cam = core.camera_new(1280, 720)
+    core.camera_set_position(cam, eye)
+    core.camera_look_at(cam, core.vec3(0.0 - 150.0, 0.0, 0.0 - 165.0))
+    frustum = core.frustum_new()
+    core.camera_fill_frustum(cam, frustum)
+    levels = core.instance_lod_levels(m, eye, 4) as byte[]
+    drawn = calloc(n, 4) as int[]
+    runs = 0
+    level = 0
+    while level <= 2 {
+        count = core.instance_runs_of(m, core.frustum_sphere_visible, frustum, levels as ptr, 1 << level)
+        runs = runs + count
+        r = 0
+        while r < count {
+            p = core.run_first(r)
+            while p < core.run_first(r) + core.run_count(r) {
+                drawn[order[p]] = drawn[order[p]] + 1
+                p = p + 1
+            }
+            r = r + 1
+        }
+        level = level + 1
+    }
+    mat = geometry.inst_matrix_data(m.instances) as f32[]
+    missed = 0
+    twice = 0
+    visible = 0
+    k = 0
+    while k < n {
+        if drawn[k] > 1 { twice = twice + 1 }
+        if core.frustum_sphere_visible(frustum, core.vec3(mat[k * 16 + 12] as float, mat[k * 16 + 13] as float, mat[k * 16 + 14] as float), 0.866) {
+            visible = visible + 1
+            if drawn[k] == 0 { missed = missed + 1 }
+        }
+        k = k + 1
+    }
+    check("a view's runs at every level draw each copy it sees (${visible}, ${missed} missed), none twice (${twice}), in ${runs} runs",
+          visible > 0 && missed == 0 && twice == 0)
+    free(drawn as ptr)
+    free(at as ptr)
+
+    // A second mesh over the same places, wider and off its origin (a glTF
+    // tree's leaves above its trunk), hidden past the distance the first
+    // goes coarse at: the same clusters, the same choice, cluster by cluster.
+    crown = loader.capsule(core.vec3(1.0, 3.0, 0.5), core.vec3(1.0, 4.0, 0.5), 2.5, 12, 8)
+    canopy = over_map(crown, 0.5)
+    core.model_hide_instances_past(canopy, NEAR)
+    core.instances_cluster(canopy)
+    lc = geometry.inst_clusters(canopy.instances)
+    same = lc.clusters == c.clusters
+    k = 0
+    while same && k < n {
+        if (lc.order as int[])[k] != order[k] { same = false }
+        k = k + 1
+    }
+    mine = core.instance_lod_levels_from(m, eye) as byte[]
+    theirs = core.instance_lod_levels(canopy, eye, 5) as byte[]
+    agree = same
+    k = 0
+    while agree && k < c.clusters {
+        if ((mine[k] as int) > 0) != ((theirs[k] as int) > 0) { agree = false }
+        k = k + 1
+    }
+    check("a second mesh over the same places is cut into the same clusters (${same}) and hides where the first goes coarse (${agree})", same && agree)
+    core.model_free(canopy)
+    core.frustum_free(frustum)
+    core.camera_free(cam)
+    core.model_free(m)
+
+    // A model of two materials made coarse: each group decimated on its own,
+    // drawn in its own material.
+    tree = core.model_new()
+    loader.push_capsule(tree.mesh, core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 2.6, 0.0), 0.22, 12, 6)
+    trunk = core.mesh_index_count(tree.mesh)
+    loader.push_capsule(tree.mesh, core.vec3(0.0, 3.6, 0.0), core.vec3(0.0, 4.4, 0.0), 1.6, 28, 20)
+    bark = core.model_own_material(tree, core.material_new("bark"))
+    leaves = core.model_own_material(tree, core.material_new("leaves"))
+    core.model_add_group(tree, bark, 0, trunk)
+    core.model_add_group(tree, leaves, trunk, core.mesh_index_count(tree.mesh) - trunk)
+    check("a decimated level is made", core.model_add_instance_lod_decimated(tree, 0.4, NEAR) == 1)
+    coarse = core.instance_lod_model(tree, 1)
+    g0 = core.model_group(coarse, 0)
+    g1 = core.model_group(coarse, 1)
+    println("    a tree of ${core.mesh_index_count(tree.mesh) / 3} triangles, ${core.mesh_index_count(coarse.mesh) / 3} at its level")
+    check("of fewer triangles, its trunk and its crown each a run in its own material",
+          core.mesh_index_count(coarse.mesh) * 2 < core.mesh_index_count(tree.mesh) && core.model_group_count(coarse) == 2 &&
+          g0.material == bark && g1.material == leaves && g0.index_start == 0 && g0.index_count > 0 &&
+          g1.index_start == g0.index_count && g1.index_start + g1.index_count == core.mesh_index_count(coarse.mesh))
+    core.model_free(tree)
+}
+
+frame_of(backend: *Backend) -> ptr {
+    if g_gl_target != null { return offscreen.target_pixels(g_gl_target) }
+    return core.backend_frame_pixels(backend)
+}
+
+kept(pixels: ptr) -> ptr {
+    copy = calloc(WIDTH * HEIGHT, 4)
+    mem.copy_at(copy, 0 as long, pixels, 0 as long, (WIDTH * HEIGHT * 4) as long)
+    return copy
+}
+
+frames(backend: *Backend, cam: *Camera, light: *Light, count: int) {
+    k = 0
+    while k < count {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+}
+
+// Channels a shadow darkens on the grey ground; pixels of the far level's red.
+dark_channels(pixels: ptr) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if i % 4 != 3 {
+            a = mem.get_byte(pixels, i)
+            if a < 60 && a > 30 { n = n + 1 }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+red_pixels(pixels: ptr) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        r = mem.get_byte(pixels, i * 4)
+        g = mem.get_byte(pixels, i * 4 + 1)
+        b = mem.get_byte(pixels, i * 4 + 2)
+        if r > 90 && r > g * 2 && r > b * 2 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+channels_apart(a: ptr, b: ptr) -> int {
+    differ = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if i % 4 != 3 {
+            d = mem.get_byte(a, i) - mem.get_byte(b, i)
+            if d < 0 { d = 0 - d }
+            if d > 2 { differ = differ + 1 }
+        }
+        i = i + 1
+    }
+    return differ
+}
+
+drawn(backend: *Backend, name: string, draw_calls: fn(ptr) -> int, state: ptr) {
+    core.backend_set_clear_color(backend, 0.1, 0.1, 0.12)
+    m = props(1.6)
+    core.model_matte(m, 0.6, 0.6, 0.62)
+    // Levels whose meshes are the model's own: the same picture.
+    core.model_add_instance_lod(m, geometry.mesh_clone(m.mesh), NEAR)
+    core.model_add_instance_lod(m, geometry.mesh_clone(m.mesh), FAR)
+    core.backend_add_model(backend, m)
+    ground = loader.quad(400.0, 400.0)
+    core.model_matte(ground, 0.6, 0.6, 0.6)
+    core.model_update_matrix(ground)
+    core.model_recalculate_bounds(ground)
+    core.backend_add_model(backend, ground)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0 - 150.0, 30.0, 0.0 - 120.0))
+    core.camera_look_at(cam, core.vec3(0.0 - 150.0, 0.0, 0.0 - 165.0))
+    light = core.light_sun(core.vec3(0.8, 0.45, 0.3))
+    core.backend_set_shadows(backend, true)
+    core.set_frustum_culling(true)
+
+    core.set_instance_lods(false)
+    frames(backend, cam, light, 4)
+    whole = kept(frame_of(backend))
+    whole_calls = draw_calls(state)
+    core.set_instance_lods(true)
+    frames(backend, cam, light, 4)
+    by_level = kept(frame_of(backend))
+    level_calls = draw_calls(state)
+    differ = channels_apart(whole, by_level)
+    shadowed = dark_channels(by_level)
+    println("    ${name}: ${differ} channels differ; ${whole_calls} draws at full detail, ${level_calls} by level")
+    check("${name}: levels of the model's own mesh draw the picture it draws without them, its shadows too (${shadowed} dark channels)",
+          differ == 0 && shadowed > 1000 && core.model_instance_lod_copies(m, 2) > 0)
+    check("${name}: and draw by their levels (${level_calls} draws, ${whole_calls} at full detail)", level_calls > whole_calls)
+
+    // The far level a model of its own, red: what stands past it is red.
+    core.model_clear_instance_lods(m)
+    far = loader.cube(1.6)
+    core.model_matte(far, 0.9, 0.05, 0.05)
+    core.model_add_instance_lod_model(m, far, FAR)
+    core.model_free(far)
+    frames(backend, cam, light, 4)
+    red = red_pixels(frame_of(backend))
+    core.set_instance_lods(false)
+    frames(backend, cam, light, 4)
+    plain = red_pixels(frame_of(backend))
+    check("${name}: a far level of its own draws in its own material (${red} red pixels, ${plain} at full detail)", red > 50 && plain == 0)
+
+    // Past the last distance hidden (a glTF tree's other primitives, where
+    // one of them carries the far card): the far copies and their shadows
+    // go, the near ones are drawn as they were.
+    shown = kept(frame_of(backend))
+    core.set_instance_lods(true)
+    core.model_clear_instance_lods(m)
+    core.model_hide_instances_past(m, FAR)
+    frames(backend, cam, light, 4)
+    hidden = frame_of(backend)
+    far_apart = channels_apart(hidden, shown)
+    near_apart = 0
+    i = WIDTH * HEIGHT * 4 * 2 / 3
+    while i < WIDTH * HEIGHT * 4 {
+        if i % 4 != 3 {
+            d = mem.get_byte(hidden, i) - mem.get_byte(shown, i)
+            if d < 0 { d = 0 - d }
+            if d > 2 { near_apart = near_apart + 1 }
+        }
+        i = i + 1
+    }
+    check("${name}: copies past the last distance are hidden (${far_apart} channels change), the nearest third of the frame as it was (${near_apart})",
+          far_apart > 100 && near_apart == 0)
+    free(shown)
+
+    // A shadow mesh a tenth of the cube's size: the shadows shrink, the
+    // copies are drawn as they were. What is dark with no shadows at all
+    // (the copies' own shaded sides) is taken off both.
+    core.model_clear_instance_lods(m)
+    core.backend_set_shadows(backend, false)
+    frames(backend, cam, light, 4)
+    unshadowed = dark_channels(frame_of(backend))
+    core.backend_set_shadows(backend, true)
+    frames(backend, cam, light, 4)
+    before = kept(frame_of(backend))
+    full_shadow = dark_channels(before)
+    small = loader.cube(0.16)
+    core.model_set_shadow_mesh(m, geometry.mesh_clone(small.mesh))
+    core.model_free(small)
+    frames(backend, cam, light, 4)
+    after = frame_of(backend)
+    small_shadow = dark_channels(after)
+    lit_before = 0
+    lit_after = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        if mem.get_byte(before, i * 4) > 100 { lit_before = lit_before + 1 }
+        if mem.get_byte(after, i * 4) > 100 { lit_after = lit_after + 1 }
+        i = i + 1
+    }
+    check("${name}: a shadow mesh is what the shadows are cast from (${small_shadow - unshadowed} channels in shadow, ${full_shadow - unshadowed} from the model's own)",
+          (small_shadow - unshadowed) * 3 < full_shadow - unshadowed && full_shadow > unshadowed + 500)
+    check("${name}: and the copies are drawn as they were (${lit_after} bright pixels, ${lit_before} before)",
+          lit_after * 10 >= lit_before * 9 && lit_after > 100)
+
+    free(whole)
+    free(by_level)
+    free(before)
+    core.backend_remove_model(backend, m)
+    core.backend_remove_model(backend, ground)
+    core.model_free(m)
+    core.model_free(ground)
+    core.light_free(light)
+    core.camera_free(cam)
+}
+
+gl_calls(state: ptr) -> int { return gl.renderer_draw_calls(state as *GLRenderer) }
+vk_calls(state: ptr) -> int { return vulkan.renderer_draw_calls(state as *VKRenderer) }
+
+main() {
+    println("instance_lod: distance levels for still instanced copies, and a shadow mesh")
+    levels_headless()
+    context = offscreen.context_create(WIDTH, HEIGHT)
+    if context != null {
+        renderer = gl.renderer_new()
+        pass = gl.backend(renderer)
+        if core.backend_init(&pass, context, WIDTH, HEIGHT) {
+            target = offscreen.target_create(WIDTH, HEIGHT)
+            gl.renderer_set_target(renderer, target)
+            g_gl_target = target
+            drawn(&pass, "opengl", gl_calls, renderer as ptr)
+            g_gl_target = null
+            core.backend_cleanup(&pass)
+            offscreen.target_destroy(target)
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    } else {
+        println("instance_lod: no OpenGL context; OpenGL is not drawn")
+    }
+    if vulkan.available() {
+        vr = vulkan.renderer_new()
+        vpass = vulkan.backend(vr)
+        if core.backend_init(&vpass, null, WIDTH, HEIGHT) {
+            drawn(&vpass, "vulkan", vk_calls, vr as ptr)
+            core.backend_cleanup(&vpass)
+        }
+        vulkan.renderer_free(vr)
+    } else {
+        println("instance_lod: no Vulkan driver; Vulkan is not drawn")
+    }
+    if g_failures == 0 {
+        println("instance_lod: all checks passed (${g_checks})")
+    } else {
+        println("instance_lod: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}

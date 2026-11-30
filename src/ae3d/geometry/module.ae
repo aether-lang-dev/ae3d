@@ -41,7 +41,7 @@ exports (
     mesh_norm_x, mesh_norm_y, mesh_norm_z, mesh_u, mesh_v, mesh_index_at, mesh_recalc_normals,
     mesh_compute_bounds, mesh_bound_x, mesh_bound_y, mesh_bound_z, mesh_bound_radius,
     mesh_dirty, mesh_clear_dirty, mesh_vertex_data, mesh_index_data,
-    mesh_surface_area, mesh_uv_area, mesh_distinct_planes, mesh_extent, mesh_decimate,
+    mesh_surface_area, mesh_uv_area, mesh_distinct_planes, mesh_extent, mesh_decimate, mesh_decimate_runs,
     inst_create, inst_destroy, inst_enable_points, inst_is_points, inst_point_data,
     inst_resize, inst_count, inst_set_count, inst_set_trs, inst_set_positions,
     inst_set_positions_yaw, inst_set_colors, inst_set_point_scales, inst_set_point_extras, inst_set_point_stretch, inst_enable_phases,
@@ -1093,6 +1093,73 @@ mesh_decimate(handle: ptr, cell_size: float) -> ptr {
     return out
 }
 
+// A mesh drawn in runs of its indices -- a model's material groups -- made
+// coarse run by run: `firsts[k]` and `counts[k]` index `runs` runs, and come
+// back as the coarse mesh's runs, laid one after another in the order
+// given. Decimated whole, a vertex cell spanning two runs averages them into
+// one vertex, and a tree's trunk took its leaves' texture coordinates; each
+// run is cut out (its vertices numbered afresh), decimated on its own and
+// appended, so a run keeps its own vertices. A skinned mesh is not cut
+// up: its runs share bones, and mesh_decimate keeps them. A new mesh the
+// caller owns, or null.
+mesh_decimate_runs(handle: ptr, cell_size: float, firsts: int[], counts: int[], runs: int) -> ptr {
+    if handle == null || cell_size <= 0.0 { return null }
+    src = handle as *GeoMesh
+    if runs <= 0 || src.skin != null { return mesh_decimate(handle, cell_size) }
+    out = mesh_create()
+    remap = calloc(src.vertex_count, 4) as int[]
+    idx = src.indices as int[]
+    vs = src.vertices as f32[]
+    r = 0
+    while r < runs {
+        part = mesh_create()
+        // Every vertex unnumbered for this run (0), then each one a triangle
+        // of the run uses, numbered in the order it is met (n + 1).
+        k = 0
+        while k < src.vertex_count {
+            remap[k] = 0
+            k = k + 1
+        }
+        first = firsts[r]
+        end = first + counts[r]
+        if first < 0 { first = 0 }
+        if end > src.index_count { end = src.index_count }
+        i = first
+        while i < end {
+            v = idx[i]
+            if v >= 0 && v < src.vertex_count && remap[v] == 0 {
+                at = v * VERTEX_FLOATS
+                remap[v] = mesh_push_vertex(part, vs[at] as float, vs[at + 1] as float, vs[at + 2] as float,
+                                            vs[at + 3] as float, vs[at + 4] as float,
+                                            vs[at + 5] as float, vs[at + 6] as float, vs[at + 7] as float) + 1
+            }
+            if v >= 0 && v < src.vertex_count { mesh_push_index(part, remap[v] - 1) }
+            i = i + 1
+        }
+        coarse = null as ptr
+        if (part as *GeoMesh).index_count >= 3 { coarse = mesh_decimate(part, cell_size) }
+        firsts[r] = (out as *GeoMesh).index_count
+        counts[r] = 0
+        if coarse != null {
+            c = coarse as *GeoMesh
+            base = (out as *GeoMesh).vertex_count
+            mesh_append_raw(out, c.vertices, c.vertex_count, null, 0)
+            ci = c.indices as int[]
+            k = 0
+            while k < c.index_count {
+                mesh_push_index(out, ci[k] + base)
+                k = k + 1
+            }
+            counts[r] = c.index_count
+            mesh_destroy(coarse)
+        }
+        mesh_destroy(part)
+        r = r + 1
+    }
+    free(remap as ptr)
+    return out
+}
+
 // --- instances -----------------------------------------------------------------------------------------------------
 
 inst_create() -> ptr {
@@ -1135,6 +1202,10 @@ struct InstClusters {
     clusters: int
     first: ptr                     // int[clusters + 1]: each cluster's first place
     spheres: ptr                   // f32[clusters * 4]: each cluster's centre and radius, in the model's space
+    // The sphere of its copies' places alone (their matrices' origins), the
+    // same for every mesh drawn through the same matrices: what a cluster's
+    // distance level is chosen by, so the primitives of one model choose alike.
+    places_spheres: ptr            // f32[clusters * 4]
 }
 
 inst_clusters(handle: ptr) -> *InstClusters {
@@ -1152,6 +1223,7 @@ inst_unclustered(handle: ptr) {
     free(c.places)
     free(c.first)
     free(c.spheres)
+    free(c.places_spheres)
     free(c as ptr)
     n.clusters = null
 }
@@ -1202,10 +1274,16 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
         centres[i * 4 + 1] = y as f32
         centres[i * 4 + 2] = z as f32
         centres[i * 4 + 3] = (radius * s0) as f32
-        if i == 0 || x < x0 { x0 = x }
-        if i == 0 || x > x1 { x1 = x }
-        if i == 0 || z < z0 { z0 = z }
-        if i == 0 || z > z1 { z1 = z }
+        // The grid is laid over the copies' places, not their meshes'
+        // middles: every mesh drawn through these matrices -- a glTF
+        // model's primitives, each its own instanced model -- is cut into
+        // the same clusters.
+        px = m[b + 12] as float
+        pz = m[b + 14] as float
+        if i == 0 || px < x0 { x0 = px }
+        if i == 0 || px > x1 { x1 = px }
+        if i == 0 || pz < z0 { z0 = pz }
+        if i == 0 || pz > z1 { z1 = pz }
         i = i + 1
     }
     // A grid of about count / CLUSTER_TARGET cells, square on the ground.
@@ -1224,8 +1302,8 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
     per_cell = calloc(cells + 1, 4) as int[]
     i = 0
     while i < count {
-        ix = (((centres[i * 4] as float) - x0) / wx * (gx as float)) as int
-        iz = (((centres[i * 4 + 2] as float) - z0) / wz * (gz as float)) as int
+        ix = (((m[i * 16 + 12] as float) - x0) / wx * (gx as float)) as int
+        iz = (((m[i * 16 + 14] as float) - z0) / wz * (gz as float)) as int
         if ix >= gx { ix = gx - 1 }
         if iz >= gz { iz = gz - 1 }
         if ix < 0 { ix = 0 }
@@ -1276,6 +1354,7 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
     c.clusters = clusters
     c.first = calloc(clusters + 1, 4)
     c.spheres = calloc(clusters * 4, 4)
+    c.places_spheres = calloc(clusters * 4, 4)
     first = c.first as int[]
     k = 0
     while k < cells {
@@ -1337,6 +1416,7 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
         sp[cl * 4 + 1] = my as f32
         sp[cl * 4 + 2] = mz as f32
         sp[cl * 4 + 3] = reach as f32
+        place_sphere(m, order, first[cl], first[cl + 1], (c.places_spheres as f32[]), cl)
         cl = cl + 1
     }
     free(fill as ptr)
@@ -1368,6 +1448,41 @@ inst_gather(handle: ptr, which: int, out: ptr) {
         memcpy(out + i * width * 4, src + order[i] * width * 4, (width * 4) as long)
         i = i + 1
     }
+}
+
+// The sphere of the places (matrix origins) of the copies at places
+// [from, to) in cluster order, into out[at * 4 ..].
+place_sphere(m: f32[], order: int[], from: int, to: int, out: f32[], at: int) {
+    mx = 0.0
+    my = 0.0
+    mz = 0.0
+    p = from
+    while p < to {
+        j = order[p] * 16
+        mx = mx + (m[j + 12] as float)
+        my = my + (m[j + 13] as float)
+        mz = mz + (m[j + 14] as float)
+        p = p + 1
+    }
+    members = (to - from) as float
+    mx = mx / members
+    my = my / members
+    mz = mz / members
+    reach = 0.0
+    p = from
+    while p < to {
+        j = order[p] * 16
+        dx = (m[j + 12] as float) - mx
+        dy = (m[j + 13] as float) - my
+        dz = (m[j + 14] as float) - mz
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d > reach { reach = d }
+        p = p + 1
+    }
+    out[at * 4] = mx as f32
+    out[at * 4 + 1] = my as f32
+    out[at * 4 + 2] = mz as f32
+    out[at * 4 + 3] = reach as f32
 }
 
 heap_clusters(count: int) -> *InstClusters {

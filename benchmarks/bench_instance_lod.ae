@@ -1,0 +1,280 @@
+// Distance levels for still instanced copies (#1120), at a builder's
+// scale: 7,500 copies of five prop kinds of 288 to 2,608 triangles --
+// trees of a trunk and a crown (two materials), bushes, rocks, logs and
+// land pieces -- scattered over a 360 m map, seen from a builder's camera
+// 35 m up at 2560x1440 with the sun's cascades on. Each kind is given two
+// coarser levels made by core.model_add_instance_lod_decimated, drawn past
+// 30 m and 70 m. What the scene pass and the shadow pass cost with every
+// copy at full detail and with the levels, measured in turns (blocks of
+// frames off, then on) so whatever else the device is doing falls on both,
+// each the median of its frames; and the triangles the camera's draws take.
+//
+//   ./build.sh benchmarks/bench_instance_lod.ae && ./build/bench_instance_lod
+//
+// Headless, offscreen, Vulkan. The frame count comes from AE3D_BENCH_FRAMES,
+// and a probe frame decides whether this machine is worth timing at all,
+// as bench_instance_cull does.
+
+import std.list
+import ae3d.core
+import ae3d.geometry
+import ae3d.vulkan
+import ae3d.loader
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 2560
+const HEIGHT = 1440
+const COPIES = 1500                // of each of the five kinds
+const MAP = 360.0
+const FRAMES = 40
+const BLOCK = 8                    // frames at one setting before it turns
+const SLOW_FRAME_MS = 500.0
+const NEAR = 30.0                  // the first coarser level's distance
+const FAR = 70.0                   // the second's
+
+var g_seed = 12345
+
+// A number in [0, 1), the same sequence every run.
+next_random() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) & 2147483647
+    return (g_seed as float) / 2147483648.0
+}
+
+// A kind scattered over the map: COPIES copies at random places and turns.
+scatter(m: *Model, lift: float) -> *Model {
+    core.model_enable_instancing(m, COPIES)
+    xyz = calloc(COPIES * 3, 8) as float[]
+    yaw = calloc(COPIES, 8) as float[]
+    i = 0
+    while i < COPIES {
+        xyz[i * 3] = (next_random() - 0.5) * MAP
+        xyz[i * 3 + 1] = lift
+        xyz[i * 3 + 2] = (next_random() - 0.5) * MAP
+        yaw[i] = next_random() * 6.2831853
+        i = i + 1
+    }
+    core.model_set_instance_positions_yaw(m, xyz as ptr, yaw as ptr, COPIES)
+    free(xyz as ptr)
+    free(yaw as ptr)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// A tree: a trunk and a crown, each its own material group.
+tree() -> *Model {
+    m = core.model_new()
+    loader.push_capsule(m.mesh, core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 2.6, 0.0), 0.22, 12, 6)
+    trunk = core.mesh_index_count(m.mesh)
+    loader.push_capsule(m.mesh, core.vec3(0.0, 3.6, 0.0), core.vec3(0.0, 4.4, 0.0), 1.6, 28, 20)
+    bark = core.model_own_material(m, core.material_new("bark"))
+    leaves = core.model_own_material(m, core.material_new("leaves"))
+    bark.diffuse = core.vec3(0.35, 0.25, 0.15)
+    leaves.diffuse = core.vec3(0.2, 0.45, 0.18)
+    core.model_add_group(m, bark, 0, trunk)
+    core.model_add_group(m, leaves, trunk, core.mesh_index_count(m.mesh) - trunk)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// How far each kind reaches from its middle, metres: a tree, a bush, a
+// rock, a log, a land piece.
+kind_reach(kind: int) -> float {
+    if kind == 0 { return 3.0 }
+    if kind == 1 { return 0.9 }
+    if kind == 2 { return 0.7 }
+    if kind == 3 { return 1.45 }
+    return 1.8
+}
+
+// The camera's triangles: each level's runs over the frustum, at its mesh's count.
+var g_runs = 0                     // the runs camera_triangles counted
+
+camera_triangles(m: *Model, frustum: ptr, levels: ptr) -> int {
+    tris = 0
+    top = 0
+    if levels != null { top = core.model_instance_lod_count(m) }
+    level = 0
+    while level <= top {
+        each = core.mesh_index_count(core.instance_lod_mesh(m, level)) / 3
+        runs = core.instance_runs_of(m, core.frustum_sphere_visible, frustum, levels, 1 << level)
+        g_runs = g_runs + runs
+        k = 0
+        while k < runs {
+            tris = tris + each * core.run_count(k)
+            k = k + 1
+        }
+        level = level + 1
+    }
+    return tris
+}
+
+median(v: float[], n: int) -> float {
+    a = 1
+    while a < n {
+        x = v[a]
+        b = a - 1
+        while b >= 0 && v[b] > x {
+            v[b + 1] = v[b]
+            b = b - 1
+        }
+        v[b + 1] = x
+        a = a + 1
+    }
+    return (v[n / 2 - 1] + v[n / 2]) * 0.5
+}
+
+measure(backend: *Backend, r: ptr, cam: *Camera, light: *Light, models: ptr, frames: int) {
+    block = calloc(frames * 2, 8)
+    ms = block as float[]
+    shadow_block = calloc(frames * 2, 8)
+    shadow = shadow_block as float[]
+    got = calloc(2, 4) as int[]
+    // In blocks of BLOCK frames, off then on. A reading is of the frame two
+    // before, so a block's first two readings are the block before's and
+    // are left out. Turned every frame, as bench_instance_cull turns its
+    // culling, the shadow pass read 3.9 to 26 ms with the levels on from
+    // one run to the next; in blocks it holds.
+    f = 0
+    while got[0] < frames || got[1] < frames {
+        core.set_instance_lods((f / BLOCK) % 2 == 1)
+        core.backend_render(backend, cam, light)
+        side = ((f - 2) / BLOCK) % 2
+        if f >= 2 && (f - 2) % BLOCK >= 2 && got[side] < frames {
+            ms[side * frames + got[side]] = vulkan.renderer_scene_ms(r)
+            shadow[side * frames + got[side]] = vulkan.renderer_shadow_ms(r)
+            got[side] = got[side] + 1
+        }
+        f = f + 1
+    }
+    core.set_instance_lods(true)
+    full_ms = median(ms, frames)
+    lod_ms = median((block + frames * 8) as float[], frames)
+    full_shadow = median(shadow, frames)
+    lod_shadow = median((shadow_block + frames * 8) as float[], frames)
+
+    frustum = core.frustum_new()
+    core.camera_fill_frustum(cam, frustum)
+    full_tris = 0
+    lod_tris = 0
+    full_runs = 0
+    lod_runs = 0
+    at = calloc(core.MAX_INSTANCE_LODS + 1, 4) as int[]
+    i = 0
+    while i < list.size(models) {
+        m = list.get_raw(models, i) as *Model
+        g_runs = 0
+        full_tris = full_tris + camera_triangles(m, frustum, null)
+        full_runs = full_runs + g_runs
+        g_runs = 0
+        levels = core.instance_lod_levels(m, cam.position, 0 - 2)
+        lod_tris = lod_tris + camera_triangles(m, frustum, levels)
+        lod_runs = lod_runs + g_runs
+        level = 0
+        while level <= core.MAX_INSTANCE_LODS {
+            at[level] = at[level] + core.model_instance_lod_copies(m, level)
+            level = level + 1
+        }
+        i = i + 1
+    }
+    println("bench_instance_lod: ${COPIES * list.size(models)} copies of ${list.size(models)} kinds, levels past ${NEAR} m and ${FAR} m, ${WIDTH}x${HEIGHT}")
+    println("  copies at each level: ${at[0]} full, ${at[1]} first, ${at[2]} second")
+    println("  every copy at full detail  ${full_ms} ms scene pass, ${full_shadow} ms shadow pass, ${full_tris} triangles in view in ${full_runs} runs")
+    println("  by distance level          ${lod_ms} ms scene pass, ${lod_shadow} ms shadow pass, ${lod_tris} triangles in view in ${lod_runs} runs")
+    free(at as ptr)
+    core.frustum_free(frustum)
+    free(got as ptr)
+    free(block)
+    free(shadow_block)
+}
+
+main() {
+    if !vulkan.available() {
+        println("bench_instance_lod: SKIP no Vulkan driver")
+        return
+    }
+    r = vulkan.renderer_new()
+    backend = vulkan.backend(r)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("bench_instance_lod: SKIP Vulkan would not start")
+        vulkan.renderer_free(r)
+        return
+    }
+    models = list.new()
+    ground = loader.quad(MAP + 40.0, MAP + 40.0)
+    core.model_matte(ground, 0.45, 0.5, 0.35)
+    core.model_update_matrix(ground)
+    core.model_recalculate_bounds(ground)
+    kinds = list.new()
+    list.add_raw(kinds, scatter(tree(), 0.0) as ptr)
+    bush = scatter(loader.sphere(0.9, 32, 20), 0.5)
+    core.model_matte(bush, 0.25, 0.5, 0.2)
+    list.add_raw(kinds, bush as ptr)
+    rock = scatter(loader.sphere(0.7, 24, 16), 0.2)
+    core.model_matte(rock, 0.5, 0.5, 0.48)
+    list.add_raw(kinds, rock as ptr)
+    log = scatter(loader.capsule(core.vec3(0.0 - 1.2, 0.0, 0.0), core.vec3(1.2, 0.0, 0.0), 0.25, 16, 8), 0.25)
+    core.model_matte(log, 0.4, 0.3, 0.2)
+    list.add_raw(kinds, log as ptr)
+    land = scatter(loader.plane(13, 0.3), 0.02)
+    core.model_matte(land, 0.55, 0.45, 0.3)
+    list.add_raw(kinds, land as ptr)
+    i = 0
+    while i < list.size(kinds) {
+        m = list.get_raw(kinds, i) as *Model
+        // Cells an eighth and a third of the kind's reach from its middle.
+        size = kind_reach(i)
+        core.model_add_instance_lod_decimated(m, size * 0.125, NEAR)
+        core.model_add_instance_lod_decimated(m, size * 0.33, FAR)
+        println("  kind ${i}: ${core.mesh_index_count(m.mesh) / 3} triangles, ${core.mesh_index_count(core.instance_lod_mesh(m, 1)) / 3} and ${core.mesh_index_count(core.instance_lod_mesh(m, 2)) / 3} at its levels")
+        list.add_raw(models, m as ptr)
+        core.backend_add_model(&backend, m)
+        i = i + 1
+    }
+    core.backend_add_model(&backend, ground)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 35.0, 60.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.3, 0.8, 0.5))
+    core.backend_set_shadows(&backend, true)
+    vulkan.renderer_set_shadow_distance(r, 150.0)
+    core.set_frustum_culling(true)
+
+    f = 0
+    while f < 3 {
+        core.backend_render(&backend, cam, light)
+        f = f + 1
+    }
+    probe_ms = vulkan.renderer_scene_ms(r)
+    if probe_ms > SLOW_FRAME_MS {
+        println("bench_instance_lod: SKIP a frame took ${probe_ms} ms")
+        println("  no hardware renderer here, and a timing from a software one")
+        println("  would not describe anything. Run it on a GPU.")
+    } else {
+        // Still: clustered.
+        f = 0
+        while f < 6 {
+            core.backend_render(&backend, cam, light)
+            f = f + 1
+        }
+        measure(&backend, r, cam, light, models, core.env_int("AE3D_BENCH_FRAMES", FRAMES))
+    }
+    i = 0
+    while i < list.size(models) {
+        m = list.get_raw(models, i) as *Model
+        core.backend_remove_model(&backend, m)
+        core.model_free(m)
+        i = i + 1
+    }
+    core.backend_remove_model(&backend, ground)
+    core.model_free(ground)
+    list.free(models)
+    list.free(kinds)
+    core.light_free(light)
+    core.camera_free(cam)
+    core.backend_cleanup(&backend)
+    vulkan.renderer_free(r)
+}
