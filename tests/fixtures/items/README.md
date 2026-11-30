@@ -52,8 +52,18 @@ A kind declares:
   palm at the arm's soft reach, the main hand bringing it up from where it
   is and down again (the item never leaves the hand); the aim's offset is
   not read;
-- `grip off ... aimed`: a second grip held only while the item is aimed (a
-  pistol's support hand), the item one-handed otherwise;
+  At the ready (`items.ready`) a held-out kind stays in both hands: at the
+  low ready its arms turn down straight at the shoulders, as far out as
+  aimed, the muzzle up to 45 degrees under the aim's line as far as the arms
+  stay clear of the chest; at the compressed high ready its sight line
+  stays level along the aim's and the gun comes in toward the sternum as
+  far as the wrists, the trunk and the other arm allow;
+- `grip off ... aimed`: a second grip held only while the item is aimed or
+  at a ready (a pistol's support hand), the item one-handed otherwise;
+- `carry neutral`: carried in the main hand, when not aimed, at a ready or
+  swung, with the wrist straight (ikrig.hands_wrist_neutral): its front
+  along the forearm, not where the take's relaxed wrist points it (a
+  pistol's muzzle down by the thigh, not in at it);
 - `hold <animation>`: the pose its arms are held in while it is held
   between swings, that take's first frame (a sword's ready guard), on the
   main arm, and on both for a two-handed kind (a bowl's carry);
