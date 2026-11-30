@@ -16,20 +16,38 @@ A game's own plan was 2 ms for the 100 nearest figures and 2,000 in the crowd. O
 
 ## Measured on this head
 
-`benchmarks/bench_animlod.ae` on 2026-11-19 at `bea4c991`, with the machine shared with other builds (its numbers are the fastest of its blocks, but a busy machine still reads slower), beside #862's run on a quiet machine on 2026-11-09 and 2026-11-10:
+`benchmarks/bench_animlod.ae` (`-O2`) on 2026-11-30 at `83958b0e`, the machine shared with up to three other jobs (its numbers are the fastest of its blocks, but a busy machine still reads slower), beside the same at `bea4c991` (2026-11-19, shared too) and #862's run on a quiet machine on 2026-11-09 and 2026-11-10:
 
-| | this head, shared machine | #862, quiet |
+| | `83958b0e`, shared | `bea4c991`, shared | #862, quiet |
+|---|---|---|---|
+| a full figure, graph every step | 57.3 µs a frame | 113 µs | 27.0 µs |
+| the graph one step in 2 / 4 / 8 | 39.8 / 31.5 / 27.9 µs | 80.6 / 66.5 / 57.0 µs | 17.7 / 13.7 / 11.1 µs |
+| a crowd instance's step and sort, one thread | 202 ns | 411 ns | 201 ns |
+| 2,000 figures as crowd instances | 0.40 ms | 0.82 ms | |
+| the 100 nearest full figures and 2,000 in the crowd, one thread | 6.14 ms | 12.1 ms | 3.85 ms |
+| the same on the 24-thread job pool | 3.64 ms | 7.57 ms | 1.18 ms |
+
+A full figure's frame by system at `83958b0e` (one thread, profiled over 120 frames; the timers add their own cost): the graph 6.2 µs, inertialization 0.03, layers, aims and root motion 0.82, the pose to rig space 1.12, the feet (ikrig and their ground rays) 27.1, the look and eyes 2.11, the hands, body and aim IK 0.06, the pose written 6.3, the mover 10.2, steering 8.4, the engine's and the physics' step 1.5; the skinning palette 8.0 besides. The feet are still the largest share, as they were on #862 (20.7 of 34.5 µs). The ratio between levels holds on every machine: one step in 8 costs about half a figure every step.
+
+The plan's 2 ms for 100 near figures and 2,000 in the crowd was met on the quiet machine on 2026-11-10 (1.18 ms) and is to be measured again on a quiet machine before the merge (#853's road to the merge, phase D); on the shared machine at `83958b0e` it read 3.64 ms.
+
+### What else a figure costs
+
+What the suites print for the parts a figure adds when it uses them, each on 2026-11-30 at `83958b0e` on the shared machine, built `-O2` unless marked:
+
+| | measured | suite |
 |---|---|---|
-| a full figure, graph every step | 113 µs a frame | 27.0 µs |
-| the graph one step in 2 / 4 / 8 | 80.6 / 66.5 / 57.0 µs | 17.7 / 13.7 / 11.1 µs |
-| a crowd instance's step and sort, one thread | 411 ns | 201 ns |
-| 2,000 figures as crowd instances | 0.82 ms | |
-| the 100 nearest full figures and 2,000 in the crowd, one thread | 12.1 ms | 3.85 ms |
-| the same on the 24-thread job pool | 7.57 ms | 1.18 ms |
-
-A full figure's frame by system on this head (one thread, profiled): the graph 6.6 µs, inertialization 0.03, layers and aims 0.86, the pose to rig space 1.2, the feet (ikrig and their ground rays) 27.7, the look and eyes 4.2, the pose written 6.3, the mover 11.9, steering 9.5, the skinning palette 7.6. The feet are the largest share, as they were on #862 (20.7 of 34.5 µs). The ratio between levels holds on either machine: one step in 8 costs about half a figure every step.
-
-The plan's 2 ms for 100 near figures and 2,000 in the crowd was met on the quiet machine on 2026-11-10 (1.18 ms) and is to be measured again on a quiet machine before the merge (#853's road to the merge, phase D).
+| a figure's ragdoll and physical animation, a step (eight walking: 0.776 ms with their ragdolls, 0.263 without) | 0.064 ms a figure (bound 0.5) | `test_physanim` |
+| the same with the physics asset on (`AE3D_ASSET_BONES=1`: 1.027 against 0.293 ms) | 0.092 ms a figure | `test_physanim` |
+| a figure's physical animation, memory | 0.28 MB | `bench_animlod` |
+| a get-up's hand-over: its planning, spread over the steps while the body lies | 3.11 ms mean, 14.97 ms at worst (seed 49); swept landings 2.74 mean, 41.3 at worst (seed 42, landing 2) | `test_knockdowns` |
+| the same, the most of it in any one step | 0.96 ms mean, 6.87 at worst; swept landings 0.84 mean, 37.7 at worst | `test_knockdowns` |
+| each frame of the hand-over after | 0.012 ms mean | `test_knockdowns` |
+| a get-up take added (rooted and grounded), once | 2.18 ms mean | `test_knockdowns` |
+| a pair's get-up planning, a figure | 7.4 ms mean, 16.6 at most | `test_get_up_pair` |
+| IK solves: two bones; a limb; a FABRIK spine of 5; the whole body; the look; the aim | 0.0040; 0.24; 18.6; 11.9; 2.19; 1.28 µs | `test_ik_constraints` |
+| sixteen walkers' graphs a frame; their budget at 35% (`-O0`, as CI builds the suite) | 4,324 µs; 1,502 µs planned, the nearest every step and the farthest every 8 | `test_animlod` |
+| a held pistol aimed or at a ready, over carried (a step of the holder and an empty-handed twin: 103.6 and 103.8 against 76.0 µs) | about 28 µs | `test_hold_pistol` ([held items](items.md#costs)) |
 
 ## The job pool
 
@@ -39,7 +57,7 @@ Each step group's animators are evaluated on it (`animator.on_pool`, on by defau
 
 Rays from many threads contend: on 2026-11-10 a ray at 24 threads cost 994 ns against 87 on one, `ground_below` 2,726 ns against 254 (#862). The feet's ground reads were cut from 97 to 53 a figure a frame for that reason.
 
-A pair get-up's planning runs on the pool as a job of its own; on branch `agent/toes` (#835, 2026-11-19) 900 of 1,000 such jobs ran on the pool in `test_jobs_async`, and the snapshot it takes left the main thread (median 1.47 to 0.005 ms).
+A get-up's planning spreads its work over the pool (#1056): each joint's way round the take read in blocks of frames, the limbs' lifts one limb a worker, the ground grid's rows, the playback's frames with their feet; and it runs a stage a fixed step while the body lies, so no one step carries the whole plan ([physical.md](physical.md#get-ups)). Its costs are in the table above. A job of its own off the main thread, as `agent/toes` tried for pairs (#835), is not on this line.
 
 ## Levels of detail
 
@@ -75,7 +93,7 @@ while i < PEOPLE {
 animlod.budget_set_seconds(b, whole * 0.4)             // 40% of what every graph every step costs
 ```
 
-As Unreal's animation budget allocator: each figure ranked by its significance (its distance, more off the view), and each given the rate (1, 2, 4 or 8) that keeps a step's graph evaluations within the seconds asked, measured from each figure's own `animator.graph_cost`. A frame that runs two steps spends it twice. `tests/test_animlod.ae` holds sixteen walkers within a budget of 35% of their cost, the nearest every step, each no faster than one nearer: on 2026-11-19 at `bea4c991`, sixteen graphs at 420 µs a frame, the budget of 35% planned at 146 µs, the nearest every step and the farthest every 8.
+As Unreal's animation budget allocator: each figure ranked by its significance (its distance, more off the view), and each given the rate (1, 2, 4 or 8) that keeps a step's graph evaluations within the seconds asked, measured from each figure's own `animator.graph_cost`. A frame that runs two steps spends it twice. `tests/test_animlod.ae` holds sixteen walkers within a budget of 35% of their cost, the nearest every step, each no faster than one nearer: on 2026-11-30 at `83958b0e`, built `-O0` as CI builds it, sixteen graphs at 4,324 µs a frame, the budget of 35% planned at 1,502 µs, the nearest every step and the farthest every 8.
 
 ### The bank
 
@@ -110,7 +128,7 @@ A crowd instance's bank is baked in place, so its feet move back under its root 
 
 ## Memory
 
-A UE5 mannequin's animation held about 59 MB on 2026-11-09 (#990). Takes are now made once per figure file and skeleton and shared (`animator.share_take`, `character.gaits`, graph files, #944, #992), and compressed within 0.1 mm of the skin ([clips.md](clips.md#compression)). `tests/test_anim_memory.ae` holds what the first figure makes for all and what each holds. `bench_animlod` on 2026-11-19 at `bea4c991`: shared once a file and skeleton, the mannequin file's parse 51.7 MB (its 43 animations and 0.84 MB of meshes) and the gaits' 14 takes 0.55 MB compressed; each figure's own 0.34 MB (its scene of the file 0.18 MB; figure, animator, graph, mover, feet and capsule 0.16 MB); its physical animation 0.27 MB more; 100 figures 85.9 MB on the heap. The file's parse keeps every animation the file has, used or not (#992).
+A UE5 mannequin's animation held about 59 MB on 2026-11-09 (#990). Takes are now made once per figure file and skeleton and shared (`animator.share_take`, `character.gaits`, graph files, #944, #992), and compressed within 0.1 mm of the skin ([clips.md](clips.md#compression)). `tests/test_anim_memory.ae` holds what the first figure makes for all and what each holds. `bench_animlod` on 2026-11-30 at `83958b0e`: shared once a file and skeleton, the mannequin file's parse 51.7 MB (its 43 animations and 0.84 MB of meshes) and the gaits' 14 takes 0.55 MB compressed (4.69 MB as they were); each figure's own 0.34 MB (its scene of the file 0.18 MB; figure, animator, graph, mover, feet and capsule 0.16 MB); its physical animation 0.28 MB more; 100 figures 86.3 MB on the heap. The file's parse keeps every animation the file has, used or not (#992).
 
 ## Limits and known issues
 

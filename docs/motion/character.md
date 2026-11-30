@@ -30,17 +30,25 @@ A start is played by the distance come and a stop by the distance left to rest (
 
 A walk's stop ends within one to two steps, as people's do (Jaeger and Vanitchatchavan 1992, J Biomech 25(10); Sparrow and Tirosh 2005, Gait & Posture 22(4); #1024). The library's stops, measured by `tools/measure_stops.ae` (#1024, 2026-11-18): 19 stops, none from a run, braking from 0.63 to 1.66 m/s over 1.0 to 2.95 s and 0.38 to 2.44 m; their peak deceleration over 0.2 s 1.1 to 4.3 m/s^2.
 
-`test_stop_speeds` (the UE5 mannequin on 100STYLE's gaits, let go at each speed; 2026-11-19, `bea4c991`):
+`test_stop_speeds` (the UE5 mannequin on 100STYLE's gaits, let go at each speed; 6 checks, 2026-11-30, `83958b0e`):
 
 | from | at rest in | over | footfalls | peak braking over 0.2 s | a toe's skate | a foot after rest |
 |---|---|---|---|---|---|---|
-| 1 m/s | 0.78 s | 0.39 m | 2 | 1.27 m/s^2 | 3.01 mm | 2.93 mm |
-| 2 m/s | 1.45 s | 1.44 m | 5 | 1.39 m/s^2 | 2.74 mm | 2.98 mm |
-| 3 m/s | 1.60 s | 2.40 m | 9 | 1.87 m/s^2 | 0.0001 mm | 2.99 mm |
-| 4 m/s | 1.50 s | 2.99 m | 8 | 2.67 m/s^2 | 0.03 mm | 3.01 mm |
-| crouch walk, 0.72 m/s, five lengths | 1.12 to 1.95 s | 0.41 to 0.71 m | | | 0.35 to 1.15 mm | 1.76 to 4.12 mm |
+| 1 m/s | 0.78 s | 0.39 m | 2 | 1.27 m/s^2 | 0.19 mm | 0.19 mm |
+| 2 m/s | 1.45 s | 1.44 m | 5 | 1.39 m/s^2 | 0.19 mm | 1.02 mm |
+| 3 m/s | 1.60 s | 2.40 m | 8 | 1.87 m/s^2 | 1.15 mm | 0.17 mm |
+| 4 m/s | 1.50 s | 2.99 m | 8 | 2.67 m/s^2 | 1.15 mm | 0.21 mm |
+| crouch walk, 0.72 m/s, five lengths | 1.12 to 1.95 s | 0.41 to 0.71 m | | | 0.005 to 0.98 mm | 0.23 to 0.41 mm |
 
 The bounds are 5 mm. The braking stays under 4.26 m/s^2, the hardest stop in the library (100STYLE's Neutral_SR, `tools/measure_stops.ae`, #1024). Before #1024 a stop from 3 m/s took 2.07 s, braking at a walk's arrive rate for its last 1.7 s (`test_locomotion`, 2026-11-18, `1cd0d0db`).
+
+## Walking and running
+
+On this line a character's walk and run are one 2D blend over its velocity: each of `character.gaits`' walks and runs (forward, back and to the side) is placed at the velocity it travels at, and weighted by the velocity the mover has. The engine tells a walk from a run by flight, the way gait studies do: a gait walks when it has a foot down at every one of 48 points of its cycle (`WALK_SAMPLES`, read off its takes' contacts), and a run has a moment with both feet off the ground. What hangs on it:
+- **How it stops.** A walk rests at its second footfall on, as planned stops from a walk end in published gait termination (above). Any other gait, a run or a crouch walk, brakes at a constant rate to rest at the footfall nearest as many of its own steps as its stop take takes (`mover.set_stop_steps`), its cadence held (`animator.hold_cadence`) so its stride shortens to nothing as it slows and its feet come together as it rests. Held on a run's weights to the end, its last steps had a flight and it rested with a foot in the air.
+- **Which toe is held.** Blended at a pace where the gaits' stances differ (a jog's longer stance under a sprint's), the takes disagree on whether a foot is down; ikrig holds a toe that still pushes off ([ikrig.md](ikrig.md#feet-on-any-ground), the toe split).
+
+The share of a cycle a foot is down (the duty factor: over a half walking, under a half running) is not a parameter of its own here. Walk and run as separate gait states, each played by its own pace and stride, changed by a timed, synced transition with hysteresis as UE5's Lyra does it, is #974 (open): a duty-factor split of the blend was tried there and swapped a held item's arm pose within a few frames as a figure accelerated through the band. A held item's hold at a run is #1135, and the mover's turn rate while moving, which bounds how tight a runner's bend is, is being reworked (#1150).
 
 ## The character
 
@@ -55,23 +63,23 @@ What it adds over the layers:
 - **Ledges** (`set_ledges`), stances (`ae3d.stance`, below), and the physical calls: `hit`, `shove`, `knock`, `get_up`, `die` ([physical.md](physical.md)).
 - **Scale**: made at `scale` of the file's size, its capsule, strides and feet at that size (#943).
 
-What `test_humanoid` holds (the UE5 mannequin on 100STYLE's neutral gaits, 26 checks; 2026-11-19, `bea4c991`):
+What `test_humanoid` holds (the UE5 mannequin on 100STYLE's neutral gaits, 26 checks; 2026-11-30, `83958b0e`):
 
 | | measured | held to |
 |---|---|---|
-| walking ahead 4 s at 0.8 m/s: its way; a toe's skate | 0 degrees off; 0.008 mm | 10 degrees; 5 mm |
+| walking ahead 4 s at 0.8 m/s: its way; a toe's skate | 0 degrees off; 1.76 mm | 10 degrees; 5 mm |
 | let go: three seconds on | 0 m/s, on its stand | under 0.05 m/s |
-| turned round on the spot | 179.9 degrees in 1 step; a planted ball slid 3.06 mm | one pivot; 5 mm |
-| to its left facing ahead (strafing) | 0 degrees off its way; its facing 0.0003 degrees off | 10 degrees |
+| turned round on the spot | 179.9 degrees in 1 step; a planted ball slid 2.74 mm | one pivot; 5 mm |
+| to its left facing ahead (strafing) | 0 degrees off its way; its facing 0.0004 degrees off | 10 degrees |
 | told to look 50 degrees aside | its head 0.46 degrees off the point | 3 degrees |
 | aiming ahead and up on a file's pistol aims | the right hand 73 cm higher | 25 cm |
-| up and down five 0.2 m stairs on its capsule: a sole into them; a planted toe | 0.001 mm; 0.08 mm | 5 mm; 5 mm |
-| a 20 degree ramp: a sole into it; a planted toe | 0.001 mm; 4.00 mm | 5 mm; 5 mm |
-| setting off from a stand: the fastest joint against the takes' own plus the easing's | 91% at most; no foot past the hips' middle | 100%; never |
-| on a database (motion matching), turned on the spot and sat on a stool and back: the fastest joint; a toe | 17.7 rad/s (the takes' own 22.1); 2.74 mm | the takes' own plus the easing's; 5 mm |
+| up and down five 0.2 m stairs on its capsule: a sole into them; a planted toe | 0.001 mm; 1.76 mm | 5 mm; 5 mm |
+| a 20 degree ramp: a sole into it; a planted toe | 0.003 mm; 2.67 mm (46.8 before #1093, as `51b0dca2` measured it) | 5 mm; 5 mm |
+| setting off from a stand: the fastest joint against the takes' own plus the easing's | 95% at most; no foot past the hips' middle | 100%; never |
+| on a database (motion matching), turned on the spot and sat on a stool and back: the fastest joint; a toe | 17.7 rad/s (the takes' own 22.1); 0.50 mm | the takes' own plus the easing's; 5 mm |
 | on a graph file at 1.2 to 8.5 m/s: a toe | 2.69 mm at worst | 5 mm |
 
-`tests/test_locomotion.ae` holds the character to what the retired locomotion module was held to (13 checks; 2026-11-19, `bea4c991`): its speed changes at 4.53 m/s^2 at most (6 allowed) and its facing turns at 2.47 rad/s at most (4); let go from a run at 3 m/s it rests in 1.25 s; up a 0.2 m step the pelvis climbs at 1.07 m/s at most (1.2 over the walk's own bob of 0.23); 20 kg at its side leans it 0.2 rad away; laden, it walks at 1.017 m/s, the 1.2 asked less half the load's share of its 65.6 kg.
+`tests/test_locomotion.ae` holds the character to what the retired locomotion module was held to (13 checks; 2026-11-30, `83958b0e`, as on 2026-11-19 at `bea4c991`): its speed changes at 4.53 m/s^2 at most (6 allowed) and its facing turns at 2.47 rad/s at most (4); let go from a run at 3 m/s it rests in 1.25 s; up a 0.2 m step the pelvis climbs at 1.07 m/s at most (1.2 over the walk's own bob of 0.23); 20 kg at its side leans it 0.2 rad away; laden, it walks at 1.017 m/s, the 1.2 asked less half the load's share of its 65.6 kg.
 
 ## Stances and cover
 
@@ -88,7 +96,7 @@ A full figure's frame by system on one thread (`bench_animlod`, #862, 2026-11-09
 ## Limits and known issues
 
 - Stops from a run (#1024, open): on this head 1.25 s from 3 m/s in `test_locomotion` and 1.60 s in `test_stop_speeds`, from 2.07 s before; the trailing heel drops 12 mm in a frame four frames after rest at 2 m/s (#1024).
-- Limbs on the ground are not held when prone or crawling, so a crawl's stop slides its feet: 20.3 and 34.9 mm at 150 and 160 frames (#1031, moved out of `test_stop_speeds` at `bea4c991`).
+- Limbs on the ground are not held when prone or crawling, so a crawl's stop slides its feet: 20.3 and 34.9 mm at 150 and 160 frames, and a crawling toe skates 187 to 223 mm (`test_stop_speeds` prints it as information, 2026-11-30 at `83958b0e`; #1031).
 - Turning stops are classed but never played (#1029).
 - A runner asked to a goal inside its turning circle orbits it (#973); a sharp turn mid-walk crosses the feet up to 169 mm (#969).
 - Walk and run as separate gaits with a timed change (#974).

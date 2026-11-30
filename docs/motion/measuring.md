@@ -56,9 +56,10 @@ Each suite prints its measurements and its verdict; `ci.sh` builds and runs ever
 |---|---|
 | rigs, clips, retargeting | `test_anim_pipeline` (125 checks on 2026-11-19 at `bea4c991`), `test_runtime_clip`, `test_skinned_render`, `test_anim_memory` |
 | animator and graph | `test_anim_pipeline`, `test_animgraph`, `test_blend`, `test_blend_writers`, `test_idle`, `test_face`, `test_springs`, `test_orient_warp`, `test_matching`, `test_matching_db` |
-| ikrig | `test_ik_constraints`, `test_feet`, `test_feet_edges`, `test_feet_steep`, `test_feet_overhang`, `test_hips_writers`, `test_lookat`, `test_items` |
+| ikrig | `test_ik_constraints`, `test_feet`, `test_feet_edges`, `test_feet_slab`, `test_feet_steep`, `test_feet_overhang`, `test_ground_queries`, `test_hips_writers`, `test_lookat` |
+| held items | `test_items`, `test_hold_pistol`, `test_aim_off`, `test_rifle_ready` |
 | mover and character | `test_humanoid`, `test_locomotion`, `test_stop_speeds`, `test_stop_settle`, `test_go_to`, `test_use`, `test_stances`, `test_character`, `test_character_walls`, `test_characters_meet`, `test_characters_avoid`, `test_frame_rates`, `test_ledges` |
-| physical animation | `test_physanim`, `test_hit_reaction`, `test_balance`, `test_knockdowns`, `test_get_up`, `test_get_up_pair`, `test_deaths`, `test_ragdoll_fit`, `test_character_bodies`, and the frozen `ae3d.motion`'s `test_motion`, `test_falls`, `test_stagger`, `test_writhe`, `test_crawl`, `test_sit`, `test_lie`, `test_kneel`, `test_eat` |
+| physical animation | `test_physanim`, `test_hit_reaction`, `test_balance`, `test_knockdowns`, `test_get_up`, `test_get_up_feet`, `test_get_up_pair`, `test_car_strike`, `test_car_over_body`, `test_deaths`, `test_ragdoll_fit`, `test_character_bodies`, and the frozen `ae3d.motion`'s `test_motion`, `test_falls`, `test_stagger`, `test_writhe`, `test_crawl`, `test_sit`, `test_lie`, `test_kneel`, `test_eat` |
 | networking | `test_net_anim`, `test_net_handover` |
 | LOD and jobs | `test_animlod`, `test_jobs`, `benchmarks/bench_animlod.ae`, `benchmarks/bench_motion_matching.ae`, `benchmarks/bench_skin.ae` |
 
