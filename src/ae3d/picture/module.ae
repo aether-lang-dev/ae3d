@@ -1,6 +1,6 @@
 // Image files to RGBA: what a texture is made from.
 //
-// PNG, JPEG, TGA and BMP, decoded here in Aether (the JPEG in ae3d.jpeg,
+// PNG, JPEG, GIF, TGA and BMP, decoded here in Aether (the JPEG in ae3d.jpeg,
 // the PNG's deflate in ae3d.inflate) where they were decoded by the
 // vendored stb_image. Each decoder is stb's, followed step for step, and
 // each is held to it byte for byte (tests/test_image_decode): an image
@@ -96,6 +96,14 @@ const F_BMP_PALETTE = 56
 const F_BMP_BPP = 57
 const F_BMP_MASKS = 58
 const F_BMP_SHORT = 59
+const F_GIF_BAD = 60
+const F_GIF_DESCRIPTOR = 61
+const F_GIF_TABLE = 62
+const F_GIF_CLEAR = 63
+const F_GIF_CODES = 64
+const F_GIF_CODE = 65
+const F_GIF_TAG = 66
+const F_GIF_EMPTY = 67
 const F_JPEG = 1000
 const F_INFLATE = 2000
 
@@ -231,6 +239,14 @@ reason(code: int) -> string {
     if code == F_BMP_BPP { return "bad bits per pixel (corrupt BMP)" }
     if code == F_BMP_MASKS { return "bad bitfield masks (corrupt BMP)" }
     if code == F_BMP_SHORT { return "file ends before its pixels do (truncated BMP)" }
+    if code == F_GIF_BAD { return "not GIF (corrupt GIF)" }
+    if code == F_GIF_DESCRIPTOR { return "bad Image Descriptor (corrupt GIF)" }
+    if code == F_GIF_TABLE { return "missing color table (corrupt GIF)" }
+    if code == F_GIF_CLEAR { return "no clear code (corrupt GIF)" }
+    if code == F_GIF_CODES { return "too many codes (corrupt GIF)" }
+    if code == F_GIF_CODE { return "illegal code in raster (corrupt GIF)" }
+    if code == F_GIF_TAG { return "unknown code (corrupt GIF)" }
+    if code == F_GIF_EMPTY { return "no image in the GIF" }
     return "decode failed"
 }
 
@@ -1593,6 +1609,350 @@ tga_decode(r: *PictureReader, dims_block: ptr) -> ptr {
     return out
 }
 
+
+// --- GIF ---------------------------------------------------------------------------
+//
+// stb_image 2.30's GIF loader (public domain, Jean-Marc Lienher, shrunk by
+// stb), the first frame only, as stbi_load gives it: the global and local
+// colour tables (kept blue first, as stb keeps them, so a first frame's
+// background pixels come out as stb's do), the graphic control
+// extension's transparency, interlacing, and LZW with stb's code table.
+// stb's recursive walk of a code's prefixes is a loop over a stack here,
+// emitting the same pixels in the same order; the canvas's size is held
+// tighter than stb holds it (below).
+
+is_gif(r: *PictureReader) -> bool {
+    r.at = 0
+    ok = get8(r) == 71 && get8(r) == 73 && get8(r) == 70 && get8(r) == 56
+    if ok {
+        sz = get8(r)
+        ok = (sz == 57 || sz == 55) && get8(r) == 97
+    }
+    r.at = 0
+    return ok
+}
+
+struct PictureGif {
+    w: int
+    h: int
+    out: ptr
+    history: ptr
+    flags: int
+    bgindex: int
+    transparent: int
+    eflags: int
+    pal: ptr              // 256 x 4, blue first (stb's order)
+    lpal: ptr
+    table: ptr            // the colour table in use: pal or lpal
+    prefix: ptr           // 8192 ints
+    first: ptr            // 8192 bytes
+    suffix: ptr           // 8192 bytes
+    stack: ptr            // 8192 bytes: a code's suffixes, last first
+    parse: int
+    step: int
+    start_x: int
+    start_y: int
+    max_x: int
+    max_y: int
+    cur_x: int
+    cur_y: int
+    line_size: int
+}
+
+gif_colour_table(r: *PictureReader, pal: ptr, n: int, transp: int) {
+    p = pal as uint8[]
+    i = 0
+    while i < n {
+        p[i * 4 + 2] = get8(r) as uint8
+        p[i * 4 + 1] = get8(r) as uint8
+        p[i * 4] = get8(r) as uint8
+        if transp == i { p[i * 4 + 3] = 0 as uint8 } else { p[i * 4 + 3] = 255 as uint8 }
+        i = i + 1
+    }
+}
+
+// stbi__out_gif_code: the code's prefixes first, then its own suffix.
+gif_out_code(g: *PictureGif, code: int) {
+    prefix = g.prefix as int[]
+    suffix = g.suffix as uint8[]
+    stack = g.stack as uint8[]
+    n = 0
+    c = code
+    while c >= 0 && n < 8192 {
+        stack[n] = suffix[c]
+        n = n + 1
+        c = prefix[c]
+    }
+    o = g.out as uint8[]
+    hist = g.history as uint8[]
+    t = g.table as uint8[]
+    while n > 0 {
+        n = n - 1
+        if g.cur_y >= g.max_y { return }
+        idx = g.cur_x + g.cur_y
+        hist[idx / 4] = 1 as uint8
+        ci = (stack[n] as int) * 4
+        if (t[ci + 3] as int) > 128 {
+            o[idx] = t[ci + 2]
+            o[idx + 1] = t[ci + 1]
+            o[idx + 2] = t[ci]
+            o[idx + 3] = t[ci + 3]
+        }
+        g.cur_x = g.cur_x + 4
+        if g.cur_x >= g.max_x {
+            g.cur_x = g.start_x
+            g.cur_y = g.cur_y + g.step
+            while g.cur_y >= g.max_y && g.parse > 0 {
+                g.step = (1 << g.parse) * g.line_size
+                g.cur_y = g.start_y + (g.step >> 1)
+                g.parse = g.parse - 1
+            }
+        }
+    }
+}
+
+// stbi__process_gif_raster: F_NONE when the raster ended well.
+gif_raster(r: *PictureReader, g: *PictureGif) -> int {
+    lzw_cs = get8(r)
+    if lzw_cs > 12 { return F_GIF_CODE }
+    clear = 1 << lzw_cs
+    first = 1
+    codesize = lzw_cs + 1
+    codemask = (1 << codesize) - 1
+    bits = 0
+    valid_bits = 0
+    prefix = g.prefix as int[]
+    firsts = g.first as uint8[]
+    suffix = g.suffix as uint8[]
+    k = 0
+    while k < clear {
+        prefix[k] = 0 - 1
+        firsts[k] = k as uint8
+        suffix[k] = k as uint8
+        k = k + 1
+    }
+    avail = clear + 2
+    oldcode = 0 - 1
+    len = 0
+    going = true
+    while going {
+        if valid_bits < codesize {
+            if len == 0 {
+                len = get8(r)
+                if len == 0 { return F_NONE }
+            }
+            len = len - 1
+            bits = bits | (get8(r) << valid_bits)
+            valid_bits = valid_bits + 8
+        } else {
+            code = bits & codemask
+            bits = bits >> codesize
+            valid_bits = valid_bits - codesize
+            if code == clear {
+                codesize = lzw_cs + 1
+                codemask = (1 << codesize) - 1
+                avail = clear + 2
+                oldcode = 0 - 1
+                first = 0
+            } else if code == clear + 1 {
+                skip(r, len as long)
+                len = get8(r)
+                while len > 0 {
+                    skip(r, len as long)
+                    len = get8(r)
+                }
+                return F_NONE
+            } else if code <= avail {
+                if first == 1 { return F_GIF_CLEAR }
+                if oldcode >= 0 {
+                    if avail >= 8192 { return F_GIF_CODES }
+                    p = avail
+                    avail = avail + 1
+                    prefix[p] = oldcode
+                    firsts[p] = firsts[oldcode]
+                    if code == avail { suffix[p] = firsts[p] } else { suffix[p] = firsts[code] }
+                } else if code == avail {
+                    return F_GIF_CODE
+                }
+                gif_out_code(g, code)
+                if (avail & codemask) == 0 && avail <= 4095 {
+                    codesize = codesize + 1
+                    codemask = (1 << codesize) - 1
+                }
+                oldcode = code
+            } else {
+                return F_GIF_CODE
+            }
+        }
+        // Out of bytes with no whole code left: stb's loop ends here too.
+        if r.at >= r.end && valid_bits < codesize && len == 0 { going = false }
+    }
+    return F_NONE
+}
+
+gif_free(g: *PictureGif) {
+    free(g.history)
+    free(g.pal)
+    free(g.lpal)
+    free(g.prefix)
+    free(g.first)
+    free(g.suffix)
+    free(g.stack)
+    heap.free(g)
+}
+
+// The first frame, bottom row first.
+gif_decode(r: *PictureReader, dims_block: ptr) -> ptr {
+    dims = dims_block as int[]
+    r.at = 6
+    g = heap.new(PictureGif)
+    g.w = get16le(r)
+    g.h = get16le(r)
+    g.flags = get8(r)
+    g.bgindex = get8(r)
+    get8(r)
+    g.transparent = 0 - 1
+    g.pal = calloc(1024 as long, 1 as long)
+    g.lpal = calloc(1024 as long, 1 as long)
+    g.prefix = calloc(8192 as long, 4 as long)
+    g.first = calloc(8192 as long, 1 as long)
+    g.suffix = calloc(8192 as long, 1 as long)
+    g.stack = calloc(8192 as long, 1 as long)
+    // stb's limit is a side of 2^24; here the canvas is held to 2^26
+    // pixels (8192 by 8192) as well, since a GIF of a few bytes can claim a
+    // canvas its background colour fills whole.
+    if g.w <= 0 || g.h <= 0 || g.w > MAX_DIMENSION || g.h > MAX_DIMENSION || (g.w as long) * (g.h as long) > (67108864 as long) {
+        gif_free(g)
+        return fail(r, F_LARGE)
+    }
+    if (g.flags & 128) != 0 { gif_colour_table(r, g.pal, 2 << (g.flags & 7), 0 - 1) }
+    pcount = g.w * g.h
+    top = calloc(pcount as long, 4 as long)
+    g.out = top
+    g.history = calloc(pcount as long, 1 as long)
+    pal = g.pal as uint8[]
+    why = F_NONE
+    drawn = false
+    while !drawn && why == F_NONE {
+        if r.at >= r.end { why = F_GIF_EMPTY } else {
+            tag = get8(r)
+            if tag == 44 {
+                x = get16le(r)
+                y = get16le(r)
+                w = get16le(r)
+                h = get16le(r)
+                if x + w > g.w || y + h > g.h {
+                    why = F_GIF_DESCRIPTOR
+                } else {
+                    g.line_size = g.w * 4
+                    g.start_x = x * 4
+                    g.start_y = y * g.line_size
+                    g.max_x = g.start_x + w * 4
+                    g.max_y = g.start_y + h * g.line_size
+                    g.cur_x = g.start_x
+                    g.cur_y = g.start_y
+                    if w == 0 { g.cur_y = g.max_y }
+                    lflags = get8(r)
+                    if (lflags & 64) != 0 {
+                        g.step = 8 * g.line_size
+                        g.parse = 3
+                    } else {
+                        g.step = g.line_size
+                        g.parse = 0
+                    }
+                    if (lflags & 128) != 0 {
+                        lt = 0 - 1
+                        if (g.eflags & 1) != 0 { lt = g.transparent }
+                        gif_colour_table(r, g.lpal, 2 << (lflags & 7), lt)
+                        g.table = g.lpal
+                    } else if (g.flags & 128) != 0 {
+                        g.table = g.pal
+                    } else {
+                        why = F_GIF_TABLE
+                    }
+                    if why == F_NONE { why = gif_raster(r, g) }
+                    if why == F_NONE {
+                        if g.bgindex > 0 {
+                            hist = g.history as uint8[]
+                            o = top as uint8[]
+                            b = g.bgindex * 4
+                            pal[b + 3] = 255 as uint8
+                            pi = 0
+                            while pi < pcount {
+                                if (hist[pi] as int) == 0 {
+                                    o[pi * 4] = pal[b]
+                                    o[pi * 4 + 1] = pal[b + 1]
+                                    o[pi * 4 + 2] = pal[b + 2]
+                                    o[pi * 4 + 3] = pal[b + 3]
+                                }
+                                pi = pi + 1
+                            }
+                        }
+                        drawn = true
+                    }
+                }
+            } else if tag == 33 {
+                ext = get8(r)
+                skipped = false
+                if ext == 249 {
+                    len = get8(r)
+                    if len == 4 {
+                        g.eflags = get8(r)
+                        get16le(r)
+                        if g.transparent >= 0 { pal[g.transparent * 4 + 3] = 255 as uint8 }
+                        if (g.eflags & 1) != 0 {
+                            g.transparent = get8(r)
+                            pal[g.transparent * 4 + 3] = 0 as uint8
+                        } else {
+                            skip(r, 1 as long)
+                            g.transparent = 0 - 1
+                        }
+                    } else {
+                        skip(r, len as long)
+                        skipped = true
+                    }
+                }
+                if !skipped {
+                    len = get8(r)
+                    while len != 0 {
+                        skip(r, len as long)
+                        len = get8(r)
+                    }
+                }
+            } else if tag == 59 {
+                why = F_GIF_EMPTY
+            } else {
+                why = F_GIF_TAG
+            }
+        }
+    }
+    if why != F_NONE {
+        free(top)
+        gif_free(g)
+        return fail(r, why)
+    }
+    out = malloc((pcount as long) * (4 as long))
+    stride = g.w * 4
+    src = top as uint8[]
+    dst = out as uint8[]
+    j = 0
+    while j < g.h {
+        a = (g.h - 1 - j) * stride
+        bsrc = j * stride
+        i = 0
+        while i < stride {
+            dst[a + i] = src[bsrc + i]
+            i = i + 1
+        }
+        j = j + 1
+    }
+    dims[0] = g.w
+    dims[1] = g.h
+    free(top)
+    gif_free(g)
+    return out
+}
+
 // --- dispatch ---------------------------------------------------------------------
 
 // The formats with a signature first, then the ones prone to false
@@ -1601,6 +1961,7 @@ decode(r: *PictureReader, dims_block: ptr) -> ptr {
     dims = dims_block as int[]
     if is_png(r) { return png_decode(r, dims_block) }
     if is_bmp(r) { return bmp_decode(r, dims_block) }
+    if is_gif(r) { return gif_decode(r, dims_block) }
     if jpeg.is_jpeg(r.data, r.end) {
         rgba = jpeg.decode(r.data, r.end, dims_block)
         if rgba == null { fail(r, F_JPEG + dims[2]) }
