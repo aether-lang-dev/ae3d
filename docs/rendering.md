@@ -1582,6 +1582,7 @@ Measured on an M1 Pro, Vulkan:
 |---|---|---|
 | 120 layers at 640x360, 4x MSAA (`test_vk_stages`) | 20.3 ms | 2.48 ms |
 | 120 layers at 480x270 (`test_vk_prepass`: off and on in turns, the median of 20 frames each; ten runs) | 1.81–2.51 ms | 0.53–1.17 ms |
+| The same 120 layers each with a mask (`model_enable_mask`; three runs) | 1.82–2.18 ms | 0.99–1.19 ms |
 
 The prepass is on by default on a GPU and off on a CPU rasterizer
 (lavapipe, SwiftShader). A rasterizer in software tests depth before it
@@ -1591,14 +1592,31 @@ with the prepass and 144.2 ms without. `AE3D_PREPASS=1` or `0`, or
 `vulkan.renderer_set_prepass`, decides it either way.
 
 `test_vk_prepass` holds the picture to the one without it, to the channel:
-overlapping cubes, a batch, an instanced model, a cut cube, a cutout and a
+overlapping cubes, a batch, an instanced model, a cut cube, a cutout, a
+cube with a mask painted over half of it, a sphere with damage on it and a
 glass sphere.
 
+A model with a mask or damage (`model_enable_mask`, `model_enable_damage`,
+#1128) takes part. Its mask changes the colour of the pixels it covers,
+never which ones, so the depth of its mesh is its depth. Before, it was
+left out, and runtime ground masked for its blends, most of a builder's
+frame, was lit again under everything that stood on it. With the same 120
+layers masked, the prepass saved nothing (2.10–2.32 ms off, 2.00–2.28 ms
+on, two runs); it now saves what it saves for the plain ones (table above).
+A masked model whose material has a cutout is left out by its cutout.
+
 What is left out:
-- surfaces that drop pixels: a cutout's holes, a cut, a wound, a damage
-  mask. The prepass has no pixel shader to drop them, and one that could
-  discard would cost the prepass the fast depth path it is for;
+- surfaces that drop pixels: a cutout's holes, a cut, a wound. The prepass
+  has no pixel shader to drop them, and one that could discard would cost
+  the prepass the fast depth path it is for;
+- the water, whose vertex shader raises its waves and whose draw is its
+  own pass: the depth of its flat mesh would be the wrong surface;
 - impostors, crowds, cluster cuts and points, which draw by their own paths.
+
+A masked model is still drawn on its own, not merged with others of its
+mesh and material: each has its own mask texture, read at its own place in
+its UV space, and a merged draw binds one texture and carries a matrix a
+copy.
 
 These draw as before, writing their own depth. The prepass's depth is one
 step farther than the surface's, so a last bit of rounding between the two
