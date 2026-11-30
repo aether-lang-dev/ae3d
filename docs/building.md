@@ -220,6 +220,7 @@ to read them.
 | `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size |
 | `AE3D_SNAPSHOT=path.png` | write the last frame; `AE3D_SNAPSHOT_BURST=k` for the last `k` |
 | `AE3D_PERF=1` | print the frame's cost by stage at exit ([performance.md](performance.md)) |
+| `AE3D_PROFILE=1` | print the frame's cost by system at exit, mean and worst frame ([performance.md](performance.md#a-frames-cost-by-system)); `AE3D_PROFILE_FROM=n` frames left out first (60) |
 | `AE3D_JOBS=n` | the job pool's thread count, the machine's by default |
 | `AE3D_AGENT=port` | open the control channel on loopback; `auto` for a port the system picks, written to `AE3D_AGENT_PORT_FILE` ([agent.md](agent.md)) |
 | `AE3D_AGENT_RECORD=path` | write the channel's whole session to `path`, every request and answer, for `tools/agent_replay.ae` ([agent.md](agent.md#recording-a-session-and-replaying-it)) |
