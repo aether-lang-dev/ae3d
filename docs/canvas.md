@@ -1,0 +1,158 @@
+# A program's own canvas
+
+A program can draw meshes of its own with shaders of its own, written in
+Aether with `quote`, into a canvas: a picture with depth, the program's,
+drawn each frame before the frame's own passes and shown in a rectangle of
+the frame as its shaders wrote it, through no tone curve. A world of the
+program's making (terrain a vertex shader raises, say), or anything a
+vertex and a pixel shader of its own draw better than ae3d's materials.
+
+```aether
+canvas = engine.engine_canvas_new(e, 480, 480)          // once the engine has started
+globe = engine.engine_mesh_new(e, mesh)                  // an ae3d.core mesh of the program's
+...
+_l = gpu.set_m4(vs, "lens", engine.engine_canvas_lens(e, frustum))   // each frame
+engine.engine_canvas_begin(e, canvas, 0.1, 0.12, 0.2, 1.0)           // cleared to, and the last frame's draws off
+engine.engine_canvas_draw(e, canvas, vs, ps, globe_spirv.globe(), globe, true, false, null, 0)
+engine.engine_canvas_show(e, canvas, x, y, 480, 480)
+```
+
+## The pair
+
+`vs` is a vertex shader, `ae3d.gpu`'s `vertex(name) quote | v: V | {...}`:
+its parameter a struct of the mesh's vertex, fields named as ae3d's vertex
+has them (`position`, `uv`, `normal`), and it returns a struct of its clip
+`position` and its varyings. `ps` is a pixel shader whose parameter is that
+struct. Each has its inputs, the parameters of the functions that make
+them, set between frames with `gpu.set_float`, `set_vec3`, `set_vec4`, `set_m4` (an
+`ae3d.shaderlib` `mat4`) and the rest. The pixel shader may sample
+textures, given to the draw as the renderer's texture handles in its order:
+an array of them, 8 bytes each, and how many.
+
+## Pictures of the program's
+
+`engine_texture_new(e, width, height, rgba)` makes a texture of RGBA bytes
+the program has, from the top row: its bytes as they are, through no
+colour curve, sampled nearest (the one texel a place falls in), repeating,
+no mips. So a pixel shader reads exactly the bytes the program gave. The
+program frees it with `engine_texture_free`.
+
+A draw takes both shaders' inputs as they are when it is queued: the
+program sets them again and queues the same pair for the next mesh, a draw
+each. Draws are depth-tested and written, in the order queued, a mesh's
+back faces culled when asked, and blended over what is there by its
+pixel shader's alpha when asked (`over`, source-alpha blending, depth still
+tested and written): queue see-through meshes after opaque ones, furthest
+first. They stay queued, drawn every frame, until
+`engine_canvas_begin` clears them; a program that changes nothing queues
+nothing.
+
+## Clip space
+
+A canvas's vertex shader writes OpenGL's clip space on both renderers, y
+up and z from -1 to 1 as a frustum makes it, when the matrix it multiplies
+by has been through `engine_canvas_lens`: on OpenGL that is the matrix as
+it is, on Vulkan its y turned over and its z halved into 0 to 1, as ae3d
+does its own camera's (`vkdesc.clip_correct`).
+
+## Vulkan: SPIR-V made at the program's build
+
+As a screen pass's (`docs/screen-pass.md`), a pair's SPIR-V is made by a
+small generator of the program's own, with `ae3d.quotegen.add_pair`, which
+links the two by their varyings:
+
+```aether
+g = quotegen.begin("examples/lib/canvasglobe_spirv/module.ae", "examples/canvas.ae's pair")
+quotegen.add_pair(g, "globe", canvasglobe.globe_vertex(ident(), ident()), canvasglobe.globe_lit(...))
+os.exit(quotegen.finish(g))
+```
+
+Its hash is of both trees (`gpu.pair_hash`); a pair whose shaders have
+changed since stops the program when it is first drawn, naming them.
+OpenGL compiles the pair's GLSL the first time a pair of its shape is
+queued.
+
+## How it is drawn
+
+On Vulkan a canvas is a colour image of the display's format and a depth
+image, drawn by a render pass of its own (`ae3d.vkcanvas`) at the start of
+the frame's commands, each pair a pass of its own made the first time it
+is queued and grown as more of its draws are. On OpenGL it is an offscreen
+target with depth, drawn at the start of the frame. Either way it is shown
+through the view blit, as a view's picture is (`engine_view_blit`): its
+colour written as it is and sampled through an sRGB view, so what was
+written is what is shown.
+
+## Checked by
+
+`tests/test_canvas` holds a canvas to what is said here, on OpenGL and on
+Vulkan, every pixel worked out by the test: a 4 x 4 picture read on a card
+whose uv runs 0 to 2 is every texel its bytes exactly, nearest, repeating
+and top row first; and draws with and without `over` laid on each other in
+the order queued, a see-through card behind one drawn before it unseen.
+
+`examples/canvas.ae` draws a turning globe, lit by the sun in bands of
+latitude, into a 480 x 480 canvas in the middle of the frame: the same on
+Vulkan and OpenGL to 1/255 at every pixel of 576,000, with nothing from
+the Vulkan validation layer.
+
+The canvas has also been used at a larger scale: a terrain grid of
+128 x 128 cells raised by its vertex shader, a pair whose vertex shader has
+no input (corners in clip space), a textured globe, and up to a hundred
+draws a frame of one pair with its inputs set between them, some blended
+with `over`, agreeing between Vulkan and OpenGL to within 2/255.
+
+## A frame from a host: `ae3d.batch`
+
+A host that is not Aether, a sae page running three.js, describes its frame
+in one buffer a frame (`ae3d.batch`, its layout, version 3, in the module's
+header): the eye's view and lens, its tone mapping and fog, the lights
+(ambient, a hemisphere, up to four directional and two spot lights, two of
+them casting shadows or projecting maps), the textures that are new since
+(image files, decoded by `ae3d.picture` in the batch's own process), each
+draw's world matrix, material, map and shadow flags, and the meshes that are
+new or changed since, a mesh with its vertices' colours if it has them, or
+drawn as lines.
+`batch_submit` checks the buffer whole and refuses one that is malformed or
+over the host's limits with its reason, changing nothing; it then queues a
+canvas draw for each of the buffer's draws with ae3d's own pair for its
+material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, its
+MeshStandardMaterial lit by three.js's physical model with its DFG table,
+its MeshLambertMaterial, and its MeshBasicMaterial and LineBasicMaterial;
+the lit and basic ones with a colour map; and one ShaderMaterial copied by
+hand, the sky dome of three.js's webgl_lights_hemisphere example, material
+5), after each shadow map's pass
+into a data canvas of its own (`gl.renderer_canvas_new_data`, sampled by
+the lit pair as three.js samples a PCFShadowMap). `batch_draw` draws the
+canvases and `batch_pixels` reads the batch's back, rows top first, for a
+host that composites the picture itself. OpenGL only so far.
+
+A host cannot send shader text: a batch names one of ae3d's own pairs.
+Material 5 is the one ShaderMaterial ae3d has a copy of, that example's
+sky (its GLSL ported by hand to `batchmaterials.sky_vertex` and
+`sky_pixel`): three.js's AeRenderer sends it for a ShaderMaterial the page
+marks `userData.aeShader = 'sky'` that has the sky's four uniforms, which
+ride in the draw's colour (top), roughness (offset), metalness (exponent)
+and emissive (bottom) words. It is written as the GLSL writes it, with no
+tone mapping, colour-space or fog step. A general answer for a host's
+shaders (a quote shader the host names, say) can replace the mark later.
+
+```aether
+b = batch.batch_new(renderer, 640, 480)          // a GLRenderer that is up, no window needed
+batch.batch_set_limits(b, 256, 1000000, 4096)    // meshes, vertices, draws
+why = batch.batch_submit(b, data, bytes)         // "" or why it was refused
+batch.batch_draw(b)
+pixels = batch.batch_pixels(b)
+```
+
+`tests/test_batch` holds it to a cube's pose worked out by hand: its
+normals, then the cube coloured a colour a face under an ambient and a
+directional light, from three angles of the eye, each face's centre what
+three.js's physical model makes of it (worked out on the CPU from the same
+table) to 3/255; the standard material's indirect light alone (under an
+ambient and a hemisphere light: three.js's indirect diffuse and its
+indirect specular, getIndirectLightRadiance with no environment map) the
+same way; and the sky from inside a cube, 25 pixels each the colour the
+example's shader makes of the point it sees, unencoded. It draws three.js's README cube from the batches its
+`AeRenderer` made on sae's engine, held by three.js's own maths to within
+1/255.
