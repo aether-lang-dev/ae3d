@@ -114,6 +114,7 @@ static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std14
 
 struct ae_lit_depth_plain_vertex_in {
     float3 inPosition [[attribute(0)]];
+    float2 inTexCoord [[attribute(1)]];
     float4 instanceModel_0 [[attribute(3)]];
     float4 instanceModel_1 [[attribute(4)]];
     float4 instanceModel_2 [[attribute(5)]];
@@ -124,6 +125,7 @@ struct ae_lit_depth_plain_vertex_out {
     float4 ae_position [[position]];
     float3 BindPos [[user(locn0)]];
     float ClipLimb [[user(locn1)]];
+    float2 fragTexCoord [[user(locn2)]];
 };
 
 static float ae3d_shaders_lit_clip_joint_on(float joint, constant Cut& cut) {
@@ -145,6 +147,7 @@ vertex ae_lit_depth_plain_vertex_out ae_lit_depth_plain_vertex_vertex(
     constant CameraBlock& ae_set1 [[buffer(1)]]) {
     ae_lit_depth_plain_vertex_out ae_out;
     float3 inPosition = ae_in.inPosition;
+    float2 inTexCoord = ae_in.inTexCoord;
     float4x4 instanceModel = float4x4(ae_in.instanceModel_0, ae_in.instanceModel_1, ae_in.instanceModel_2, ae_in.instanceModel_3);
     constant Draw& draw = ae_set0.draw;
     constant Cut& cut = ae_set0.cut;
@@ -184,6 +187,7 @@ vertex ae_lit_depth_plain_vertex_out ae_lit_depth_plain_vertex_vertex(
     ae_out.ae_position = ((draw.light_space * model_matrix) * posed);
     ae_out.BindPos = inPosition;
     ae_out.ClipLimb = clip_limb;
+    ae_out.fragTexCoord = inTexCoord;
     ae_out.ae_position.y = -ae_out.ae_position.y;
     return ae_out;
 }

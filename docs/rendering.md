@@ -1407,6 +1407,34 @@ the scene DSL writes `emissive(r, g, b, strength)` and `emissive_map(path)`.
 - a half-white map glows only on its white half;
 - OpenGL and Vulkan agree to 1 of 255.
 
+### Cutouts: glTF's alphaMode, and their shadows
+
+A glTF material's `alphaMode` says how its base colour's alpha is read
+(#1185):
+
+- `OPAQUE` (the default) ignores it: a `baseColorFactor` alpha under 1 on an
+  opaque material neither blends nor cuts, as the spec says;
+- `MASK` is the engine's cutout (`model_set_cutout`) at `alphaCutoff`, 0.5
+  when absent. The spec compares the texture's alpha times the factor's, the
+  shader the texture's alone, so the cutoff is divided by the factor's alpha:
+  the same texels are cut;
+- `BLEND` blends (`BLEND_ALPHA`), at the factor's alpha.
+
+A cutout's holes are holes in its shadow: the shadow pass's pixel shader
+(`lit_depth_pixel`) reads the colour's alpha at the surface's uv against the
+material's threshold, as the lit pass does, in the sun's cascades and every
+lamp's faces, on both renderers. A model whose material groups differ (a
+leaf card on the trunk it hangs on) casts group by group, each with its own
+colour and threshold; a cutout caster is never merged into a shadow batch,
+which carries no material. A caster drawn through a depth proxy casts the
+proxy's whole shape, since the proxy's uvs are not the surface's. The
+depth prepass leaves cutouts out (they write their depth in the lit pass,
+where their holes are cut), so a cutout is correct with the prepass on.
+
+`tests/test_alpha_mask.ae` holds the loader to the four modes and, on both
+renderers, a card whose texture is half transparent to half the shadow of
+the same card uncut (2814 of 5502 pixels on each, an M1 Pro).
+
 ### Rain on the surfaces
 
 `engine_set_wetness(e, amount)` is rain on the scene: every surface that

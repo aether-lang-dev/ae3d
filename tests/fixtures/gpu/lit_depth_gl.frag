@@ -17,11 +17,45 @@ struct Wounds {
     vec4 layers[4];
     float core;
 };
+struct DrawMaterial {
+    vec3 diffuse;
+    vec3 specular;
+    float metallic;
+    float roughness;
+    float exposure;
+    float alpha;
+    float cutout;
+    float normal_strength;
+    float tile_breakup;
+    float tile_rotation;
+    float variation;
+    float variation_scale;
+    float detail_scale;
+    float detail_strength;
+    float detail_fade;
+    float fire;
+    float triplanar;
+    float soft;
+    float glitter;
+    float glitter_grains;
+    float glitter_strength;
+    float embers;
+    float ember_cover;
+    float ember_glow;
+    int blend;
+    float reflectivity;
+    int normal_map;
+    vec3 emissive;
+    int emissive_map;
+};
+uniform DrawMaterial material;
 uniform Cut cut;
 uniform Wounds wounds;
+uniform sampler2D colour_map;
 
 in vec3 BindPos;
 in float ClipLimb;
+in vec2 fragTexCoord;
 
 float ae3d_shaders_lit_clip_hash(vec3 p_in) {
     vec3 p0 = fract(p_in * 0.3183099 + vec3(0.71, 0.113, 0.419));
@@ -82,6 +116,9 @@ void main() {
         discard;
     }
     if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos) < wounds.core) {
+        discard;
+    }
+    if (material.cutout > 0.0 && texture(colour_map, fragTexCoord).w < material.cutout) {
         discard;
     }
     // kept

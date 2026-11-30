@@ -4048,7 +4048,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
     slots_for(r, r.crowd_program)
 
     dv = lit.lit_depth_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 })
-    dp = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 })
+    dp = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 }, lit.DrawMaterial { alpha: 0.0 }, Texture { image: null })
     if !gpu.link(dv, dp) {
         println("ae3d: depth program failed: ${gpu.last_error()}")
         return 0
@@ -5256,6 +5256,8 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
     wound_data_slot = gl_uniform_location(r.shadow_program, "woundData")
     wound_layers_slot = gl_uniform_location(r.shadow_program, "woundLayers")
     wound_core_slot = gl_uniform_location(r.shadow_program, "woundCore")
+    cutout_slot = gl_uniform_location(r.shadow_program, "materialCutout")
+    gl_uniform_int(gl_uniform_location(r.shadow_program, "textureSampler"), 0)
     gl_uniform_mat4(space_slot, space)
 
     i = 0
@@ -5299,7 +5301,7 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
         send_clip(clip_slots, m)
         send_wounds(wound_count_slot, wound_data_slot, wound_layers_slot, wound_core_slot, m)
         gl_vao_bind(depth_vao(m))
-        if !draw_depth_runs(r, m, mode, a, b) { draw_depth(r, m, instanced) }
+        cast_depth(r, m, instanced, mode, a, b, cutout_slot)
     }
 
     i = 0
@@ -5314,8 +5316,9 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
                 pose_depth(skinned_slot, bones_slot, first)
                 send_clip(clip_slots, first)
                 send_wounds(wound_count_slot, wound_data_slot, wound_layers_slot, wound_core_slot, first)
+                gl_uniform_float(cutout_slot, 0.0)
                 gl_vao_bind(first.vao)
-                draw_depth(r, first, 0)
+                draw_depth(r, first, 0, core.mesh_index_count(depth_mesh(first)), 0)
             }
         } else if batch.count > 1 && batch_reaches_tile(r, mode, a, b, batch) {
             gl_uniform_int(instanced_slot, 1)
@@ -5323,6 +5326,7 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
             gl_uniform_int(skinned_slot, 0)
             send_clip(clip_slots, null)
             gl_uniform_int(wound_count_slot, 0)
+            gl_uniform_float(cutout_slot, 0.0)
             gl_uniform_mat4(model_slot, &identity)
             gl_vao_bind(batch.vao)
             gl_batch_upload(batch.vao, batch as ptr, batch.instances, batch.stale)
@@ -5589,9 +5593,9 @@ tile_reaches(context: ptr, centre: Vec3, radius: float) -> bool {
 // A clustered stream's depth by the runs the tile reaches (#19): a
 // cascade's box or a lamp's face takes the copies over it, not the map's;
 // and by their distance levels (#1120), the levels that cast through one
-// mesh drawn together. True when it drew so; the vertex array bound after
-// is depth_vao's.
-draw_depth_runs(r: *GLRenderer, m: *Model, mode: int, a: int, b: int) -> bool {
+// mesh drawn together, each cut as its own surface is (depth_cut). True
+// when it drew so; the vertex array bound after is depth_vao's.
+draw_depth_runs(r: *GLRenderer, m: *Model, mode: int, a: int, b: int, cutout_slot: int) -> bool {
     if !m.is_instanced || m.instances == null || geometry.inst_clusters(m.instances) == null { return false }
     levels = shadow_levels(r, m, mode, a)
     if !core.frustum_culling() && levels == null { return false }
@@ -5614,18 +5618,17 @@ draw_depth_runs(r: *GLRenderer, m: *Model, mode: int, a: int, b: int) -> bool {
                 other = other + 1
             }
             done = done | mask
-            indices = core.mesh_index_count(shadow_mesh_at(m, level))
-            runs = 0
-            if indices > 0 { runs = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask) }
-            if runs > 0 { gl_vao_bind(vao) }
-            k = 0
-            while k < runs {
-                point_copies(m, core.run_first(k))
-                gl_draw_elements_instanced(indices, 0, core.run_count(k))
-                r.last_draw_calls = r.last_draw_calls + 1
-                k = k + 1
+            shown = null as *Model
+            if level > 0 { shown = core.instance_lod_model(m, level) }
+            // Its own surface where it is drawn through the vertex array it
+            // is lit by; a shadow mesh's or a proxy's casts whole.
+            own = (level == 0 && vao == m.vao) || (shown != null && vao == shown.vao)
+            runs = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask)
+            if runs > 0 {
+                gl_vao_bind(vao)
+                depth_cut(r, m, shown, own, shadow_mesh_at(m, level), cutout_slot, true, runs, 1)
+                point_copies(m, 0)
             }
-            if runs > 0 { point_copies(m, 0) }
         }
         level = level + 1
     }
@@ -5665,15 +5668,106 @@ shadow_mesh_at(m: *Model, level: int) -> ptr {
     return core.instance_lod_mesh(m, level)
 }
 
-draw_depth(r: *GLRenderer, m: *Model, instanced: int) {
-    indices = core.mesh_index_count(depth_mesh(m))
+// The copies of a caster drawn through `mesh` (its vertex array bound): cut
+// through their colour's holes where it is their own surface (#1185) --
+// group by group where the groups' materials differ, a leaf card and the
+// trunk it hangs on being one mesh; at level 0 the model's materials, at a
+// coarser level `shown`'s (core.instance_lod_material) -- and whole where
+// it is a shadow mesh's or a proxy's, whose uvs are not the surface's. By
+// the `runs` instance_runs_of left, else every copy.
+depth_cut(r: *GLRenderer, m: *Model, shown: *Model, own: bool, mesh: ptr, cutout_slot: int, by_runs: bool, runs: int,
+          instanced: int) {
+    surface = m
+    if shown != null { surface = shown }
+    groups = core.model_group_count(surface)
+    if own && groups > 0 && cut_groups(m, shown) {
+        i = 0
+        while i < groups {
+            group = core.model_group(surface, i)
+            if group != null {
+                shadow_cutout(r, cutout_slot, level_material(m, shown, group))
+                depth_copies(r, m, by_runs, runs, instanced, group.index_count, group.index_start * 4)
+            }
+            i = i + 1
+        }
+        return
+    }
+    if own && groups == 0 {
+        shadow_cutout(r, cutout_slot, level_material(m, shown, null))
+    } else {
+        gl_uniform_float(cutout_slot, 0.0)
+    }
+    depth_copies(r, m, by_runs, runs, instanced, core.mesh_index_count(mesh), 0)
+}
+
+// The material a caster's group (or, with none, the caster) is drawn in:
+// the model's at level 0, a coarser level's own (core.instance_lod_material).
+level_material(m: *Model, shown: *Model, group: *MaterialGroup) -> *Material {
+    if shown != null { return core.instance_lod_material(m, shown, group) }
+    if group != null { return group_material(m, group) }
+    return m.material
+}
+
+// Whether any of a caster's groups is cut: none cut, it casts in one draw.
+cut_groups(m: *Model, shown: *Model) -> bool {
+    surface = m
+    if shown != null { surface = shown }
+    i = 0
+    while i < core.model_group_count(surface) {
+        material = level_material(m, shown, core.model_group(surface, i))
+        if material != null && material.cutout > 0.0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// `indices` from `byte_offset` of the copies: the runs instance_runs_of
+// left, or every copy (draw_depth).
+depth_copies(r: *GLRenderer, m: *Model, by_runs: bool, runs: int, instanced: int, indices: int, byte_offset: int) {
+    if indices <= 0 { return }
+    if !by_runs {
+        draw_depth(r, m, instanced, indices, byte_offset)
+        return
+    }
+    k = 0
+    while k < runs {
+        point_copies(m, core.run_first(k))
+        gl_draw_elements_instanced(indices, byte_offset, core.run_count(k))
+        r.last_draw_calls = r.last_draw_calls + 1
+        k = k + 1
+    }
+}
+
+// `indices` of the caster's depth mesh from `byte_offset`: all of them, or a
+// material group's run.
+draw_depth(r: *GLRenderer, m: *Model, instanced: int, indices: int, byte_offset: int) {
     if indices == 0 { return }
     if instanced == 1 {
-        gl_draw_elements_instanced(indices, 0, core.model_instance_count(m))
+        gl_draw_elements_instanced(indices, byte_offset, core.model_instance_count(m))
     } else {
-        gl_draw_elements(indices, 0)
+        gl_draw_elements(indices, byte_offset)
     }
     r.last_draw_calls = r.last_draw_calls + 1
+}
+
+// A single caster into the tile: a clustered stream by the runs and levels
+// the tile reaches (draw_depth_runs), the rest whole, each cut as its own
+// surface is (depth_cut). Every caster's threshold is sent, since the
+// program keeps what the caster before it was sent.
+cast_depth(r: *GLRenderer, m: *Model, instanced: int, mode: int, a: int, b: int, cutout_slot: int) {
+    if draw_depth_runs(r, m, mode, a, b, cutout_slot) { return }
+    depth_cut(r, m, null, depth_vao(m) == m.vao, depth_mesh(m), cutout_slot, false, 0, instanced)
+}
+
+// A caster material's threshold, and its colour on unit 0 where it cuts.
+shadow_cutout(r: *GLRenderer, cutout_slot: int, material: *Material) {
+    if material == null || material.cutout <= 0.0 {
+        gl_uniform_float(cutout_slot, 0.0)
+        return
+    }
+    gl_texture_bind(0, texture_for(r, material))
+    r.bound_texture = 0 - 1
+    gl_uniform_float(cutout_slot, material.cutout)
 }
 
 renderer_set_fxaa(r: *GLRenderer, on: bool) { r.enable_fxaa = on }
@@ -7238,8 +7332,9 @@ shadow_batchable(m: *Model) -> bool {
     // A merged depth draw is its members' shared mesh: one with a shadow
     // mesh of its own casts that instead, on its own.
     if m.shadow_vao != 0 { return false }
-    // A cut or wounded caster casts on its own, its cut sent with it.
-    if m.clip_on || m.wound_count > 0 { return false }
+    // A cut or wounded caster casts on its own, its cut sent with it, and
+    // so does a cutout, its colour bound with it.
+    if m.clip_on || m.wound_count > 0 || core.model_has_cutout(m) { return false }
     return !m.is_instanced
 }
 

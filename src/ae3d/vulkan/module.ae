@@ -1879,7 +1879,7 @@ draw_casters_in(r: *VKRenderer, lamps: bool, kind: int, mode: int, a: int, b: in
         in_layer = layer == LAYER_ALL || (layer == LAYER_MOVING) == moves_itself(r, m)
         if in_layer && shadow_kind(m) == kind && caster_reaches(r, mode, a, b, m) {
             if mode == 1 && m.device_crowd != null { lamp_reach(r, a, m) }
-            shadow_draw_model(m)
+            shadow_draw_model(r, m)
             if mode == 1 && m.device_crowd != null { vkframe.set_crowd_float(vkframe.CROWD_REACH + 12, 0.0) }
         }
         i = i + 1
@@ -1891,7 +1891,7 @@ draw_casters_in(r: *VKRenderer, lamps: bool, kind: int, mode: int, a: int, b: in
         batch = list.get_raw(batches, i) as *VKBatch
         if batch.count == 1 {
             first = batch.first as *Model
-            if caster_reaches(r, mode, a, b, first) { shadow_draw_model(first) }
+            if caster_reaches(r, mode, a, b, first) { shadow_draw_model(r, first) }
         } else if batch.count > 1 && batch.handle != 0 && batch_reaches(r, mode, a, b, batch) {
             identity = core.mat4_ident()
             vkdesc.set_mat4(vkscene.OFF_MODEL, &identity)
@@ -1901,7 +1901,8 @@ draw_casters_in(r: *VKRenderer, lamps: bool, kind: int, mode: int, a: int, b: in
             set_clip_uniforms(null)
             set_wound_uniforms(null)
             set_damage_uniforms(null)
-            vkframe.shadow_draw(batch.mesh, batch.handle, batch.count)
+            vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
+            vkframe.shadow_draw(batch.mesh, 0, batch.handle, batch.count, 0, 0 - 1)
         }
         i = i + 1
     }
@@ -2185,7 +2186,7 @@ figure_reach(m: *Model) -> float {
     return (core.v3_len(centre) + geometry.mesh_bound_radius(m.mesh)) * 1.25
 }
 
-shadow_draw_model(m: *Model) {
+shadow_draw_model(r: *VKRenderer, m: *Model) {
     instances = 0
     if m.is_instanced { instances = core.model_instance_count(m) }
     // An instanced model with no instances casts nothing: drawn, it was one
@@ -2229,47 +2230,139 @@ shadow_draw_model(m: *Model) {
     // A shadow mesh of its own (core.model_set_shadow_mesh) before a proxy.
     if m.shadow_vbo != 0 { vbo = m.shadow_vbo }
     if m.device_crowd != null {
+        vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
         dc = m.device_crowd as *DeviceCrowd
         vkcrowd.shadow_draw(vbo, dc.handle, m.device_tier, m.device_part)
         return
     }
-    // A clustered stream's copies by the runs the tile reaches (#19): a
-    // cascade's box or a lamp's face takes the copies over it, not the map's;
-    // and by their distance levels (#1120), the levels that cast through one
-    // mesh drawn together.
+    shadow_casts(r, m, vbo, instances)
+}
+
+// A caster's copies into the map. A clustered stream's go by the runs the
+// tile reaches (#19) -- a cascade's box or a lamp's face takes the copies
+// over it, not the map's -- and by their distance levels (#1120), the
+// levels that cast through one mesh drawn together; any other's all at
+// once.
+shadow_casts(r: *VKRenderer, m: *Model, vbo: int, instances: int) {
     levels = null as ptr
     clustered = g_tile_r != null && m.instances != null && geometry.inst_clusters(m.instances) != null
     if clustered { levels = shadow_levels(m) }
-    if clustered && (core.frustum_culling() || levels != null) {
-        top = 0
-        if levels != null { top = core.model_instance_lod_count(m) }
-        done = 0
-        level = 0
-        while level <= top {
-            through = shadow_handle(m, level, vbo)
-            if (done & (1 << level)) == 0 && through != 0 {
-                // Every level from here that casts through the same mesh.
-                mask = 0
-                other = level
-                while other <= top {
-                    if shadow_handle(m, other, vbo) == through { mask = mask | (1 << other) }
-                    other = other + 1
-                }
-                done = done | mask
-                runs = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask)
-                k = 0
-                while k < runs {
-                    vkframe.set_first_instance(core.run_first(k))
-                    vkframe.shadow_draw(through, m.instance_vbo, core.run_count(k))
-                    k = k + 1
-                }
-            }
-            level = level + 1
-        }
-        vkframe.set_first_instance(0)
+    if !clustered || (!core.frustum_culling() && levels == null) {
+        shadow_cut(r, m, null, vbo, vbo == m.vbo, levels, 1, false, instances)
         return
     }
-    vkframe.shadow_draw(vbo, m.instance_vbo, instances)
+    top = 0
+    if levels != null { top = core.model_instance_lod_count(m) }
+    done = 0
+    level = 0
+    while level <= top {
+        through = shadow_handle(m, level, vbo)
+        if (done & (1 << level)) == 0 && through != 0 {
+            // Every level from here that casts through the same mesh.
+            mask = 0
+            other = level
+            while other <= top {
+                if shadow_handle(m, other, vbo) == through { mask = mask | (1 << other) }
+                other = other + 1
+            }
+            done = done | mask
+            // Its own surface where it is drawn through the mesh it is lit
+            // by; a shadow mesh's or a proxy's casts whole.
+            own = (level == 0 && vbo == m.vbo) || (level > 0 && through == lod_handle(m, level))
+            shown = null as *Model
+            if level > 0 { shown = core.instance_lod_model(m, level) }
+            shadow_cut(r, m, shown, through, own, levels, mask, true, instances)
+        }
+        level = level + 1
+    }
+    vkframe.set_first_instance(0)
+}
+
+// The copies of the levels in `mask` drawn through `through`: cut through
+// their colour's holes where it is their own surface (#1185) -- group by
+// group where the groups' materials differ, a leaf card and the trunk it
+// hangs on being one mesh; at level 0 the model's materials, at a coarser
+// level `shown`'s (core.instance_lod_material) -- and whole where it is a
+// shadow mesh's or a proxy's, whose uvs are not the surface's. `runs`: by
+// the clusters' runs the tile reaches, else every copy.
+shadow_cut(r: *VKRenderer, m: *Model, shown: *Model, through: int, own: bool, levels: ptr, mask: int, runs: bool,
+           instances: int) {
+    count = 0
+    if runs { count = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask) }
+    if runs && count == 0 { return }
+    surface = m
+    if shown != null { surface = shown }
+    groups = core.model_group_count(surface)
+    if own && groups > 0 && cut_groups(m, shown) {
+        i = 0
+        while i < groups {
+            group = core.model_group(surface, i)
+            if group != null {
+                texture = shadow_cutout(r, level_material(m, shown, group))
+                shadow_copies(m, through, texture, runs, count, instances, group.index_start, group.index_count)
+            }
+            i = i + 1
+        }
+        return
+    }
+    texture = 0
+    if own && groups == 0 {
+        texture = shadow_cutout(r, level_material(m, shown, null))
+    } else {
+        vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
+    }
+    shadow_copies(m, through, texture, runs, count, instances, 0, 0 - 1)
+}
+
+// The material a caster's group (or, with none, the caster) is drawn in:
+// the model's at level 0, a coarser level's own (core.instance_lod_material).
+level_material(m: *Model, shown: *Model, group: *MaterialGroup) -> *Material {
+    if shown != null { return core.instance_lod_material(m, shown, group) }
+    if group != null { return group_material(m, group) }
+    return m.material
+}
+
+// Whether any of a caster's groups is cut: none cut, it casts in one draw.
+cut_groups(m: *Model, shown: *Model) -> bool {
+    surface = m
+    if shown != null { surface = shown }
+    i = 0
+    while i < core.model_group_count(surface) {
+        material = level_material(m, shown, core.model_group(surface, i))
+        if material != null && material.cutout > 0.0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// The indices `index_count` from `first_index` (all of them when negative)
+// of the copies: the runs instance_runs_of left, or every copy.
+shadow_copies(m: *Model, through: int, texture: int, runs: bool, count: int, instances: int, first_index: int,
+              index_count: int) {
+    if !runs {
+        vkframe.shadow_draw(through, texture, m.instance_vbo, instances, first_index, index_count)
+        return
+    }
+    k = 0
+    while k < count {
+        vkframe.set_first_instance(core.run_first(k))
+        vkframe.shadow_draw(through, texture, m.instance_vbo, core.run_count(k), first_index, index_count)
+        k = k + 1
+    }
+}
+
+// A caster material's cutout into the block, and the colour it is read
+// from (0 where it has none: nothing is cut).
+shadow_cutout(r: *VKRenderer, material: *Material) -> int {
+    if material == null || material.cutout <= 0.0 {
+        vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
+        return 0
+    }
+    texture = texture_for(r, material)
+    cut = material.cutout
+    if texture == 0 { cut = 0.0 }
+    vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, cut)
+    return texture
 }
 
 // The levels a tile draws a model's clusters at: a cascade the camera's, as
@@ -2320,8 +2413,10 @@ shadow_batchable(m: *Model) -> bool {
     // mesh of its own casts that instead, on its own.
     if m.shadow_vbo != 0 { return false }
     if m.device_crowd != null { return false }
-    // A cut or wounded caster casts on its own, its cut written with it.
-    if m.clip_on || m.wound_count > 0 { return false }
+    // A cut or wounded caster casts on its own, its cut written with it,
+    // and so does a cutout, its colour bound with it: a merged draw casts
+    // its members' shapes with no material at all.
+    if m.clip_on || m.wound_count > 0 || core.model_has_cutout(m) { return false }
     return !m.is_instanced
 }
 

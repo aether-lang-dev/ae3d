@@ -58,10 +58,12 @@ layout(std140, set = 1, binding = 0) uniform CameraBlock {
     Eye eye;
 };
 layout(location = 0) in vec3 inPosition;
+layout(location = 1) in vec2 inTexCoord;
 layout(location = 3) in mat4 instanceModel;
 
 layout(location = 0) out vec3 BindPos;
 layout(location = 1) out float ClipLimb;
+layout(location = 2) out vec2 fragTexCoord;
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
     int j = int((joint + 0.5));
@@ -111,4 +113,5 @@ void main() {
     gl_Position = ((draw.light_space * model_matrix) * posed);
     BindPos = inPosition;
     ClipLimb = clip_limb;
+    fragTexCoord = inTexCoord;
 }
