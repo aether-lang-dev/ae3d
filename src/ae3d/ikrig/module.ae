@@ -49,7 +49,7 @@ exports (
     Aim, AIM_MOST, aim_new, aim_free, aim_set, aim_set_line, aim_weight, aim_solve,
     chain_solve, move_joint, SPINE_CONE,
     Body, BODY_HAND_L, BODY_HAND_R, BODY_FOOT_L, BODY_FOOT_R, body_new, body_free, body_set, body_hold_feet, body_limb, body_solve,
-    Hands, hands_new, hands_free, hands_set, hands_set_turned, hands_set_on, hands_set_on_turned, hands_hold, hands_hold_roll, hands_hold_elbow_out, ELBOW_ANY, hands_hold_clear, ARM_PRESS, hands_grip, hands_wrap, hands_wrap_off, FINGER_PAD, hands_weight, hands_weight_now, hands_wrist_neutral, hands_trunk_front, hands_hold_fit, hands_hold_short, hands_arms_apart, hands_girdle_reach, hands_solve,
+    Hands, hands_new, hands_free, hands_set, hands_set_turned, hands_set_on, hands_set_on_turned, hands_hold, hands_hold_roll, hands_hold_elbow_out, ELBOW_ANY, hands_hold_clear, ARM_PRESS, hands_grip, hands_wrap, hands_wrap_off, FINGER_PAD, hands_weight, hands_weight_now, hands_speed_most,hands_wrist_neutral, hands_trunk_front, hands_hold_fit, hands_hold_short, hands_arms_apart, hands_girdle_reach, hands_solve,
     hands_fingers, relax_fingers, hands_trigger, hands_trigger_off, hands_palm, hands_load, hands_load_mass, hands_hold_box, hands_load_lean, hands_lean, HAND_SPAN, ONE_HAND, HEAVY, BODY_MASS, LOAD_LEAN, PALM_DEPTH,
     to_ground, to_rig, dir_to_rig, dir_to_ground, turn_to_rig, trunk_upright
 )
@@ -5011,6 +5011,12 @@ struct Hands {
     elbows: ptr                  // float[6]: each held arm's elbow as eased (hold_solve), the rig's space
     elbow_rates: ptr               // float[6]: and how fast it moves
     elbow_known: ptr               // float[2]: 1 once a held arm's elbow has been placed
+    speed_most: float              // rad/s: the fastest a hold's weight may turn an arm joint coming on or going off (hands_speed_most), 0 unbounded
+    arm_was: ptr                   // float[32]: each arm's clavicle, upper arm, forearm and hand as drawn last step (local turns), left then right
+    arm_was_known: bool            // arm_was holds a step
+    arm_held: ptr                  // float[16]: the arm being held, as its hold places it (hold_solve's, scratch)
+    arm_clip: ptr                  // float[16]: and as the clip has it
+    girdles: ptr                   // float[4]: each held arm's girdle brought forward to keep its arm out of the trunk (radians, hold_solve), then how fast it turns
     holds: ptr                     // float[2]: 1 where the hand holds its grip in its palm (hands_hold)
     hold_ways: ptr                 // float[12]: each hold's palm facing, then its fingers' way (the world's, or the joint's frame)
     curls: ptr                     // float[2]: how far each hold closes the fingers, 0 open to 1 a fist round a bar
@@ -5088,6 +5094,10 @@ hands_new(rig: *pose.Rig) -> *Hands {
     h.elbows = calloc(6, 8)
     h.elbow_rates = calloc(6, 8)
     h.elbow_known = calloc(2, 8)
+    h.girdles = calloc(4, 8)
+    h.arm_was = calloc(32, 8)
+    h.arm_held = calloc(16, 8)
+    h.arm_clip = calloc(16, 8)
     h.holds = calloc(2, 8)
     h.hold_ways = calloc(12, 8)
     h.curls = calloc(2, 8)
@@ -5141,6 +5151,10 @@ hands_free(h: *Hands) {
     free(h.elbows)
     free(h.elbow_rates)
     free(h.elbow_known)
+    free(h.girdles)
+    free(h.arm_was)
+    free(h.arm_held)
+    free(h.arm_clip)
     free(h.holds)
     free(h.hold_ways)
     free(h.curls)
@@ -5315,6 +5329,17 @@ hands_weight_now(h: *Hands, side: int, w: float) {
     (h.goals as float[])[side] = core.clampf(w, 0.0, 1.0)
 }
 
+// The fastest (rad/s) a hold may turn any arm joint (clavicle, upper arm,
+// forearm, hand) as it comes on or goes off: its weight is let move on the
+// hands' spring only as far as keeps every one of them within it (hold_solve).
+// A caller gives what its figure's own takes turn a joint at the most
+// (metrics.animator_fastest), as a person's arm moves; 0 leaves the spring
+// alone.
+hands_speed_most(h: *Hands, most: float) {
+    if h == null { return }
+    h.speed_most = most
+}
+
 // Hand `side`'s wrist straightened `weight` of the way (0 to 1) over the
 // clip's: the hand turned in its forearm as it is at rest (a neutral wrist,
 // neither flexed nor bent to either side), the arm as the clip has it, on
@@ -5373,13 +5398,102 @@ hands_hold_fit(h: *Hands, rig: *pose.Rig, worlds: ptr, side: int, point: Vec3, f
     arm = h.limb_l
     if side == 1 { arm = h.limb_r }
     short, sh = hold_short(h, worlds, side, wrist)
-    elbow, bent = hold_elbow_bent(h, rig, worlds, side, arm as *Limb, sh, wrist, turn)
-    over = bent - WRIST_EASY
-    if over < 0.0 { over = 0.0 }
+    elbow, _bent = hold_elbow_bent(h, rig, worlds, side, arm as *Limb, sh, wrist, turn)
     if !h.torso_known { torso_fit(h, rig) }
     deep = 0.0
-    if h.torso_count > 0 { deep = arm_depth(h, worlds, sh, elbow, wrist, side) }
+    if h.torso_count > 0 {
+        // Kept out of the trunk past ARM_PRESS as hold_solve keeps it
+        // (keep_out): the elbow swivelled, then the girdle brought forward,
+        // on the trunk with the girdle where the hold's reach turns it (its
+        // flesh with it). Measured at the placed elbow alone, no hold before
+        // the chest fitted once the chest was seen (#1170).
+        press = arm_press(rig)
+        reach_turn, reach_up, _reach_sh = hold_girdle(h, worlds, side, wrist)
+        cl = (h.girdle as int[])[side]
+        q0 = core.quat_ident()
+        if cl >= 0 && core.abs_of(reach_turn) > 0.0 {
+            q0 = pose.rotation(worlds, cl)
+            pose.set_rotation(worlds, cl, core.quat_normalize(core.quat_mul(core.quat_rotate(reach_turn, reach_up), q0)))
+        }
+        _moved, e, d = clear_elbow(h, worlds, side, sh, elbow, wrist, press, turn)
+        elbow = e
+        if d > press {
+            g, g_up, ge, gd = girdle_clear(h, worlds, side, sh, elbow, wrist, press, d, reach_turn, turn)
+            if core.abs_of(g) > 0.0 {
+                sh = girdle_shoulder(pose.translation(worlds, cl), sh, g_up, g)
+                elbow = ge
+                d = gd
+            }
+        }
+        if cl >= 0 && core.abs_of(reach_turn) > 0.0 { pose.set_rotation(worlds, cl, q0) }
+        deep = d - press
+        if deep < 0.0 { deep = 0.0 }
+    }
+    // The wrist against a person's range there (wrist_range).
+    over = wrist_range(h, side, turn, elbow, wrist) - 1.0
+    if over < 0.0 { over = 0.0 }
     return over, deep, short, sh, elbow, wrist
+}
+
+// A person's wrist ranges, radians (AAOS, Joint Motion: Method of Measuring
+// and Recording, 1965): flexed 80 degrees, extended 70, turned to the thumb
+// (radial) 20 and to the little finger (ulnar) 30.
+const WRIST_FLEX = 1.3962634015954636
+const WRIST_EXTEND = 1.2217304763960306
+const WRIST_RADIAL = 0.3490658503988659
+const WRIST_ULNAR = 0.5235987755982988
+
+// Where hand `side`, turned `turn` (the rig's space), bends at the wrist
+// against a person's range with its elbow at `elbow` and its wrist at
+// `wrist`: its flexion and its turn to either
+// side off straight (its rest's turn in the forearm), each over its AAOS
+// limit that way, taken together as an ellipse (1 on its edge, under 1
+// within): the wrist's whole envelope of motion is elliptical, its flexion
+// and deviation each least where the other is most (Crisco et al., "In
+// vivo kinematics of the wrist's envelope of active motion", J Biomech
+// 2011). What hands_hold_fit asks of a hold in place of WRIST_EASY's cone.
+wrist_range(h: *Hands, side: int, turn: Quat, elbow: Vec3, wrist: Vec3) -> float {
+    arm = h.limb_l
+    if side == 1 { arm = h.limb_r }
+    limb = arm as *Limb
+    rests = h.wrist_rest as float[]
+    straight = core.quat(rests[side * 4], rests[side * 4 + 1], rests[side * 4 + 2], rests[side * 4 + 3])
+    fore = core.quat_normalize(core.quat_mul(turn, core.quat_conjugate(straight)))
+    easy_way = core.v3_normalize(core.quat_apply(fore, limb.lower))
+    axes = h.palm_axes as float[]
+    fl = core.vec3(axes[side * 6], axes[side * 6 + 1], axes[side * 6 + 2])
+    nl = core.vec3(axes[side * 6 + 3], axes[side * 6 + 4], axes[side * 6 + 5])
+    facing = core.quat_apply(turn, nl)
+    d = core.v3_sub(wrist, elbow)
+    if core.v3_len(d) < 0.000001 || core.v3_len(facing) < 0.000001 { return 0.0 }
+    d = core.v3_normalize(d)
+    f = core.v3_normalize(facing)
+    // In the forearm's frame, as the ISB's joint coordinate system reads a
+    // wrist (Wu et al., J Biomech 38, 2005): the hand's line (`easy_way`,
+    // along the forearm when straight) flexed about the forearm's axis
+    // across it to the thumb, and turned to the thumb out of the plane that
+    // flexes in (an arcsine). Read in the hand's frame as two angles against
+    // its line, a support wrist extended 34 degrees and turned 21.2 to the
+    // thumb read 19 (test_hold_pistol).
+    n = core.v3_sub(f, core.v3_mul(d, core.v3_dot(f, d)))
+    if core.v3_len(n) < 0.000001 { return 0.0 }
+    n = core.v3_normalize(n)
+    t = core.v3_cross(d, n)
+    // The thumb's side: toward the hand's thumb.
+    thumb = core.quat_apply(turn, core.v3_cross(fl, nl))
+    if side == 0 { thumb = core.v3_mul(thumb, 0.0 - 1.0) }
+    if core.v3_dot(thumb, t) < 0.0 { t = core.v3_mul(t, 0.0 - 1.0) }
+    ahead = core.v3_dot(d, easy_way)
+    if ahead <= 0.0 { return 1000.0 }
+    // The hand's line toward the palm: the hand flexed.
+    flex = core.atan2_of(core.v3_dot(easy_way, n), ahead)
+    across = core.clampf(core.v3_dot(easy_way, t), 0.0 - 1.0, 1.0)
+    radial = core.atan2_of(across, core.sqrt_of(1.0 - across * across))
+    lf = WRIST_FLEX
+    if flex < 0.0 { lf = WRIST_EXTEND }
+    ld = WRIST_RADIAL
+    if radial < 0.0 { ld = WRIST_ULNAR }
+    return core.sqrt_of((flex / lf) * (flex / lf) + (radial / ld) * (radial / ld))
 }
 
 // hands_hold_fit's reach alone: how far hand `side`'s wrist, holding a grip
@@ -5593,6 +5707,7 @@ hands_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, dt: float) {
     h.leaned = false
     side = 0
     while side < 2 {
+        was = w[side * 2]
         on, rate = spring(w[side * 2], w[side * 2 + 1], goals[side], SETTLE, dt)
         if on < 0.0 { on = 0.0 }
         if on > 1.0 { on = 1.0 }
@@ -5609,7 +5724,12 @@ hands_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, dt: float) {
         if on <= 0.0001 || (h.holds as float[])[side] < 0.5 { (h.elbow_known as float[])[side] = 0.0 }
         if on > 0.0001 {
             if (h.holds as float[])[side] > 0.5 {
-                hold_solve(h, rig, p, worlds, side, on, dt)
+                // Its weight as far as the arm's joints may go (hands_speed_most).
+                got = hold_solve(h, rig, p, worlds, side, on, was, dt)
+                if got != on && dt > 0.0 {
+                    w[side * 2] = got
+                    w[side * 2 + 1] = (got - was) / dt
+                }
                 side = side + 1
                 continue
             }
@@ -5638,6 +5758,52 @@ hands_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, dt: float) {
         if (h.wraps as float[])[side * 8 + 7] > 0.5 { wrap_fingers(h, rig, p, worlds, side, dt) }
         side = side + 1
     }
+    // Each arm as drawn this step, what the next step's hold is paced from.
+    aw = h.arm_was as float[]
+    side = 0
+    while side < 2 {
+        k = 0
+        while k < 4 {
+            j = arm_joint(h, side, k)
+            q = core.quat_ident()
+            if j >= 0 { q = pose.rotation(p, j) }
+            aw[(side * 4 + k) * 4] = q.x
+            aw[(side * 4 + k) * 4 + 1] = q.y
+            aw[(side * 4 + k) * 4 + 2] = q.z
+            aw[(side * 4 + k) * 4 + 3] = q.w
+            k = k + 1
+        }
+        side = side + 1
+    }
+    h.arm_was_known = true
+}
+
+// Arm `side`'s joint `k`: 0 its clavicle (-1 if none), 1 its upper arm, 2
+// its forearm, 3 its hand.
+arm_joint(h: *Hands, side: int, k: int) -> int {
+    if k == 0 { return (h.girdle as int[])[side] }
+    return (h.arms as int[])[side * 3 + k - 1]
+}
+
+// How fast (rad/s) the fastest of arm `side`'s joints (arm_joint) turns from
+// the step drawn last (arm_was) to the pose `p` now, `dt` seconds on.
+arm_speed(h: *Hands, p: ptr, side: int, dt: float) -> float {
+    aw = h.arm_was as float[]
+    most = 0.0
+    k = 0
+    while k < 4 {
+        j = arm_joint(h, side, k)
+        if j >= 0 {
+            a = pose.rotation(p, j)
+            i = (side * 4 + k) * 4
+            d = core.abs_of(a.x * aw[i] + a.y * aw[i + 1] + a.z * aw[i + 2] + a.w * aw[i + 3])
+            if d > 1.0 { d = 1.0 }
+            turned = 2.0 * core.acos_of(d)
+            if turned > most { most = turned }
+        }
+        k = k + 1
+    }
+    return most / dt
 }
 
 // Each hand's palm from the rig's rest: its middle (halfway from the wrist
@@ -5851,13 +6017,61 @@ greater_of(a: float, b: float) -> float {
     return b
 }
 
+// Each joint's part in the trunk (skin.skeleton_points_of's kinds, an int a
+// joint, the caller frees): POINTS_ON for the trunk's, the pelvis (the
+// rig's root where it has none) and every joint under it outside the limbs
+// and the head; POINTS_OFF for an arm's, each upper arm and all under it;
+// 0 for the legs' and the head's (each thigh and the neck, or the head, and
+// all under them). Taken from the rig's tree, not a list of the trunk's
+// bones: a rig may bind the chest's front to the clavicles (the UE4
+// mannequin's pectorals, 70 vertices each) or to helper bones, and read from
+// the pelvis and the spine alone, its trunk had no chest: a pistol's arms
+// lay 4 to 5 cm inside the pectorals unseen, and its compressed high ready
+// put the gun's back against the back's flesh, 3.8 cm behind the shoulders
+// (#1170). Flesh an arm's bones also carry is the arm's root, stretched
+// with the arm as drawn: kept as the clavicle's, the pectoral's edge at the
+// armpit lay 4.5 to 5 cm inside an arm aimed straight ahead.
+trunk_kinds(rig: *pose.Rig) -> ptr {
+    n = pose.count(rig)
+    kinds = calloc(n + 1, 4) as int[]
+    top = pose.human(rig, pose.PELVIS)
+    head = pose.human(rig, pose.NECK)
+    if head < 0 { head = pose.human(rig, pose.HEAD) }
+    arm_l = pose.human(rig, pose.UPPERARM_L)
+    arm_r = pose.human(rig, pose.UPPERARM_R)
+    leg_l = pose.human(rig, pose.THIGH_L)
+    leg_r = pose.human(rig, pose.THIGH_R)
+    c = 0
+    while c < n {
+        kind = 0
+        under_top = top < 0
+        a = c
+        while a >= 0 && kind == 0 {
+            if a == arm_l || a == arm_r {
+                kind = skin.POINTS_OFF
+            } else if a == leg_l || a == leg_r || a == head {
+                kind = 0 - 1
+            }
+            if a == top { under_top = true }
+            a = pose.parent(rig, a)
+        }
+        if kind == 0 && under_top { kind = skin.POINTS_ON }
+        if kind < 0 { kind = 0 }
+        kinds[c] = kind
+        c = c + 1
+    }
+    return kinds as ptr
+}
+
 // The trunk's flesh a placed arm keeps out of, taken once from the rig's
-// skin as it is drawn now: the vertices bound mostly to the pelvis and the
-// spine's joints, each in its joint's own frame (they go with the trunk as
-// it bends and turns); and each arm's flesh radius, the upper arm's over the
-// part of it keep_out tests (from TORSO_UPPER of the way down) and the
-// forearm's, the mean distance of their flesh (twist joints' with it) from
-// their bones. A rig with no skin keeps none.
+// skin as it is drawn now: the vertices bound mostly to the trunk's joints
+// with no weight on an arm's (trunk_kinds), each in the frame of the joint
+// it is bound to most (they go with the trunk as it bends and turns, and
+// with a girdle as it comes forward), gathered a joint at a time; and each
+// arm's flesh radius, the upper arm's over the part of it keep_out tests
+// (from TORSO_UPPER of the way down) and the forearm's, the mean distance of
+// their flesh (twist joints' with it) from their bones. A rig with no skin
+// keeps none.
 torso_fit(h: *Hands, rig: *pose.Rig) {
     h.torso_known = true
     h.torso_count = 0
@@ -5867,55 +6081,38 @@ torso_fit(h: *Hands, rig: *pose.Rig) {
     pose.read(rig, p)
     w = pose.new(rig)
     pose.world(rig, p, w)
-    slots = [pose.PELVIS, pose.SPINE_01, pose.SPINE_02, pose.SPINE_03]
-    joints = [0 - 1, 0 - 1, 0 - 1, 0 - 1]
-    total = 0
-    k = 0
-    while k < 4 {
-        j = pose.human(rig, slots[k])
-        // A rig mapping two slots to one joint: its flesh once.
-        m = 0
-        while m < k {
-            if joints[m] == j { j = 0 - 1 }
-            m = m + 1
-        }
-        joints[k] = j
-        if j >= 0 {
-            pts, n = skin.skeleton_bone_points_near(sk, j, core.vec3(0.0, 0.0, 0.0), 0.0 - 1.0)
-            total = total + n
-            if pts != null { free(pts) }
-        }
-        k = k + 1
-    }
+    kinds = trunk_kinds(rig)
+    pts, pts_of, total = skin.skeleton_points_of(sk, kinds, pose.count(rig))
     if h.torso_pts != null { free(h.torso_pts) }
     if h.torso_of != null { free(h.torso_of) }
     h.torso_pts = calloc(total * 3 + 3, 8)
     h.torso_of = calloc(total + 1, 4)
     out = h.torso_pts as float[]
     of = h.torso_of as int[]
+    f = pts as float[]
+    f_of = pts_of as int[]
     count = 0
-    k = 0
-    while k < 4 {
-        j = joints[k]
-        if j >= 0 {
-            pts, n = skin.skeleton_bone_points_near(sk, j, core.vec3(0.0, 0.0, 0.0), 0.0 - 1.0)
-            back = core.quat_conjugate(pose.rotation(w, j))
-            jt = pose.translation(w, j)
-            f = pts as float[]
-            i = 0
-            while i < n && count < total {
+    j = 0
+    while j < pose.count(rig) && count < total {
+        back = core.quat_conjugate(pose.rotation(w, j))
+        jt = pose.translation(w, j)
+        i = 0
+        while i < total {
+            if f_of[i] == j {
                 local = core.quat_apply(back, core.v3_sub(to_rig(rig, core.vec3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2])), jt))
                 out[count * 3] = local.x
                 out[count * 3 + 1] = local.y
                 out[count * 3 + 2] = local.z
                 of[count] = j
                 count = count + 1
-                i = i + 1
             }
-            if pts != null { free(pts) }
+            i = i + 1
         }
-        k = k + 1
+        j = j + 1
     }
+    if pts != null { free(pts) }
+    if pts_of != null { free(pts_of) }
+    free(kinds)
     h.torso_count = count
     radii = h.arm_radius as float[]
     side = 0
@@ -6132,8 +6329,24 @@ elbow_bent(centre: Vec3, u: Vec3, v: Vec3, radius: float, end: Vec3, easy_way: V
 // fingers go and its palm faces as the hold asks, its wrist where that puts
 // the palm's middle on the hold's point, the arm solved to it, and its
 // fingers closed round what it holds.
-hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float, dt: float) {
+hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float, was: float, dt: float) -> float {
     arms = h.arms as int[]
+    // The clip's arm, what a blend comes from (hold_blend).
+    ac = h.arm_clip as float[]
+    k = 0
+    while k < 4 {
+        jk = arm_joint(h, side, k)
+        q = core.quat_ident()
+        if jk >= 0 { q = pose.rotation(p, jk) }
+        ac[k * 4] = q.x
+        ac[k * 4 + 1] = q.y
+        ac[k * 4 + 2] = q.z
+        ac[k * 4 + 3] = q.w
+        k = k + 1
+    }
+    cl = (h.girdle as int[])[side]
+    clip_cl = core.quat_ident()
+    if cl >= 0 { clip_cl = pose.rotation(p, cl) }
     hand = arms[side * 3 + 2]
     g = h.grips as float[]
     ways = h.hold_ways as float[]
@@ -6151,10 +6364,10 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
         facing = dir_to_rig(rig, facing)
         along = dir_to_rig(rig, along)
     }
-    if core.v3_len(facing) < 0.000001 || core.v3_len(along) < 0.000001 { return }
+    if core.v3_len(facing) < 0.000001 || core.v3_len(along) < 0.000001 { return on }
     facing = core.v3_normalize(facing)
     along = core.v3_sub(along, core.v3_mul(facing, core.v3_dot(along, facing)))
-    if core.v3_len(along) < 0.000001 { return }
+    if core.v3_len(along) < 0.000001 { return on }
     along = core.v3_normalize(along)
     axes = h.palm_axes as float[]
     fl = core.vec3(axes[side * 6], axes[side * 6 + 1], axes[side * 6 + 2])
@@ -6182,7 +6395,7 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
         _reached0 = limb_solve(limb, rig, p, worlds, goal0, turn0)
         pose.world_under(rig, p, worlds, arms[side * 3])
         close_fingers(h, rig, p, worlds, side, on)
-        return
+        return on
     }
     // One placed: the elbow as low as it goes with the wrist bent no
     // more than WRIST_EASY onto the hand as held, as a person holds a rifle
@@ -6195,17 +6408,18 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
     // (anim_showcase's rifleman, #1010).
     axis = core.v3_normalize(core.v3_cross(along, facing))
     // Coming on or going off (`on` under 1), the arm is solved onto the hold
-    // whole and its joints turned from the clip's toward that by `on`, as an
-    // aim pose is blended over the clip: the elbow swings round the shoulder
-    // with the arm. Its goal and its placed elbow eased from the clip's by
-    // `on` instead, a pistol's arms were bent through the chest as they came
-    // down from the aim, both elbows crossing its middle 1 cm behind the
-    // chest's joint and each upper arm 5 cm inside its flesh (probe, #1092).
+    // whole, then blended from the clip's toward that by `on` where the hold
+    // places it (hold_blend). Its goal and its placed elbow eased from the
+    // clip's by `on` instead, a pistol's arms were bent through the chest as
+    // they came down from the aim, both elbows crossing its middle 1 cm
+    // behind the chest's joint and each upper arm 5 cm inside its flesh
+    // (probe, #1092).
     upper_j = arms[side * 3]
     lower_j = arms[side * 3 + 1]
-    clip_upper = pose.rotation(p, upper_j)
-    clip_lower = pose.rotation(p, lower_j)
-    clip_hand = pose.rotation(p, hand)
+    clip_sh = pose.translation(worlds, upper_j)
+    clip_elbow = pose.translation(worlds, lower_j)
+    clip_wrist = pose.translation(worlds, hand)
+    clip_turn = pose.rotation(worlds, hand)
     blend = on
     on = 1.0
     rolls = h.rolls as float[]
@@ -6264,6 +6478,47 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
     turn = core.quat_slerp(pose.rotation(worlds, hand), wanted, on)
     goal = core.v3_lerp(pose.translation(worlds, hand), wrist, on)
     elbow = hold_elbow(h, rig, worlds, side, limb, pose.translation(worlds, upper_j), goal, turn)
+    // Where the hold keeps the arm out of the trunk (hands_hold_clear), the
+    // elbow it goes to is cleared as keep_out clears it, the girdle brought
+    // forward with it (girdle_clear) and eased there as the elbow is: only
+    // put out by keep_out on the arm as solved, an arm following a gun from
+    // the aim down to the low ready was swung from one side of its circle to
+    // the other as the clear way crossed over, its forearm 89 rad/s
+    // (test_hold_pistol).
+    gs = h.girdles as float[]
+    girdle_goal = 0.0
+    clearing = (h.clears as float[])[side] > 0.5
+    if clearing {
+        if !h.torso_known { torso_fit(h, rig) }
+        if h.torso_count > 0 {
+            press = arm_press(rig)
+            sh_now = pose.translation(worlds, upper_j)
+            _gm, ge0, gd0 = clear_elbow(h, worlds, side, sh_now, elbow, goal, press, turn)
+            elbow = ge0
+            if gd0 > press {
+                gg, _gup, ge1, _gd1 = girdle_clear(h, worlds, side, sh_now, elbow, goal, press, gd0, g_turn * blend, turn)
+                if core.abs_of(gg) > 0.0 {
+                    girdle_goal = gg
+                    elbow = ge1
+                }
+            }
+        }
+    }
+    if (h.elbow_known as float[])[side] < 0.5 || dt <= 0.0 {
+        gs[side] = girdle_goal
+        gs[side + 2] = 0.0
+    } else {
+        gx, gv = spring(gs[side], gs[side + 2], girdle_goal, ELBOW_SETTLE, dt)
+        gs[side] = gx
+        gs[side + 2] = gv
+    }
+    girdle_now = gs[side]
+    if !clearing { girdle_now = 0.0 }
+    if cl >= 0 && core.abs_of(girdle_now) > 0.0 {
+        gjs = h.girdle as int[]
+        g_axis = core.v3_sub(pose.translation(worlds, gjs[3]), pose.translation(worlds, gjs[2]))
+        if gjs[2] >= 0 && gjs[3] >= 0 && core.v3_len(g_axis) > 0.000001 { turn_girdle(h, rig, p, worlds, side, girdle_now, core.v3_normalize(g_axis), 1.0) }
+    }
     // Eased onto it (ELBOW_SETTLE), as an elbow is carried, not flicked:
     // chosen afresh each frame, it went from one side of the arm to the
     // other as two choices crossed, an arm joint 185 rad/s (test_items).
@@ -6295,11 +6550,21 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
     // shoulder to its wrist, on the trunk as it is now. Swivelled at its
     // eased elbow's goal instead, the elbow's easing let the arm lag 0.5 cm
     // past it into the ribs through a run's stride (#1135).
-    if (h.clears as float[])[side] > 0.5 {
+    held_turn = girdle_now
+    if clearing {
         arm_path(rig, p, worlds, upper_j, hand)
-        keep_out(h, rig, p, worlds, side, arm_press(rig))
+        held_turn = held_turn + keep_out(h, rig, p, worlds, side, arm_press(rig), g_turn * blend + girdle_now, true)
     }
-    if blend < 1.0 {
+    // Paced (hands_speed_most): the weight goes from `was` toward the
+    // spring's `blend` only as far as keeps every arm joint within the
+    // fastest the figure's takes turn one (or the clip's own arm, where that
+    // is faster), the step halved PACE_HALVINGS times. On the spring alone,
+    // a pistol's forearms turned 16 to 17 rad/s as its hold came on and went
+    // off (the takes' fastest 14.7), a long way taken in the spring's time:
+    // a person's longer reach takes longer (Fitts 1954).
+    got = blend
+    paced = h.speed_most > 0.0 && h.arm_was_known && dt > 0.0 && blend != was
+    if blend < 1.0 || paced && was < 1.0 {
         // The blend never takes the arm deeper into the trunk than the hold
         // itself has it (keep_out): whole, the hold is as placed. Kept out
         // of the trunk whole as well, a rifle's trigger elbow at the low
@@ -6310,15 +6575,177 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
         if !h.torso_known { torso_fit(h, rig) }
         held_deep = 0.0
         if h.torso_count > 0 { held_deep = arm_depth(h, worlds, pose.translation(worlds, upper_j), pose.translation(worlds, lower_j), pose.translation(worlds, hand), side) }
-        pose.set_rotation(p, upper_j, core.quat_slerp(clip_upper, pose.rotation(p, upper_j), blend))
-        pose.set_rotation(p, lower_j, core.quat_slerp(clip_lower, pose.rotation(p, lower_j), blend))
-        pose.set_rotation(p, hand, core.quat_slerp(clip_hand, pose.rotation(p, hand), blend))
-        arm_path(rig, p, worlds, upper_j, hand)
-        keep_out(h, rig, p, worlds, side, held_deep)
+        // The hold as placed, each weight tried from it.
+        hq = h.arm_held as float[]
+        k = 0
+        while k < 4 {
+            jk = arm_joint(h, side, k)
+            q = core.quat_ident()
+            if jk >= 0 { q = pose.rotation(p, jk) }
+            hq[k * 4] = q.x
+            hq[k * 4 + 1] = q.y
+            hq[k * 4 + 2] = q.z
+            hq[k * 4 + 3] = q.w
+            k = k + 1
+        }
+        tried = blend
+        speed = hold_try(h, rig, p, worlds, side, limb, clip_cl, g_turn, g_up, held_turn, clip_sh, clip_elbow, clip_wrist, clip_turn, held_deep, clearing, blend, dt)
+        if paced {
+            most = h.speed_most
+            if speed > most {
+                lo = was
+                hi = blend
+                n = 0
+                while n < PACE_HALVINGS {
+                    mid = (lo + hi) * 0.5
+                    tried = mid
+                    if hold_try(h, rig, p, worlds, side, limb, clip_cl, g_turn, g_up, held_turn, clip_sh, clip_elbow, clip_wrist, clip_turn, held_deep, clearing, mid, dt) <= most { lo = mid } else { hi = mid }
+                    n = n + 1
+                }
+                got = lo
+                if tried != lo { _s = hold_try(h, rig, p, worlds, side, limb, clip_cl, g_turn, g_up, held_turn, clip_sh, clip_elbow, clip_wrist, clip_turn, held_deep, clearing, lo, dt) }
+            }
+        }
     }
     // The arm's joints and those under it are all the hold has turned.
     pose.world_under(rig, p, worlds, upper_j)
-    close_fingers(h, rig, p, worlds, side, blend)
+    close_fingers(h, rig, p, worlds, side, got)
+    return got
+}
+
+// Times a paced hold's step is halved (hold_solve): its weight within a
+// sixteenth of the step of the most the arm's joints allow.
+const PACE_HALVINGS = 4
+
+// Arm `side` as held (h.arm_held: its clavicle, upper arm, forearm and hand
+// as the hold places them) blended back toward the clip's by weight `b`
+// (hold_blend, then kept out of the trunk no deeper than `held_deep`), and
+// how fast (rad/s) its fastest joint then turns from the step drawn last.
+hold_try(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, limb: *Limb, clip_cl: Quat, g_turn: float, g_up: Vec3, held_turn: float, clip_sh: Vec3, clip_elbow: Vec3, clip_wrist: Vec3, clip_turn: Quat, held_deep: float, clearing: bool, b: float, dt: float) -> float {
+    hq = h.arm_held as float[]
+    k = 0
+    while k < 4 {
+        jk = arm_joint(h, side, k)
+        if jk >= 0 { pose.set_rotation(p, jk, core.quat(hq[k * 4], hq[k * 4 + 1], hq[k * 4 + 2], hq[k * 4 + 3])) }
+        k = k + 1
+    }
+    cl = arm_joint(h, side, 0)
+    top = cl
+    if top < 0 { top = arm_joint(h, side, 1) }
+    pose.world_under(rig, p, worlds, top)
+    if b < 1.0 {
+        hold_blend(h, rig, p, worlds, side, limb, cl, clip_cl, g_turn, g_up, held_turn, clip_sh, clip_elbow, clip_wrist, clip_turn, b)
+        _turned = keep_out(h, rig, p, worlds, side, held_deep, g_turn * b + held_turn * b, clearing)
+    }
+    if dt <= 0.0 || !h.arm_was_known { return 0.0 }
+    return arm_speed(h, p, side, dt)
+}
+
+// Arm `side` (`limb`), solved onto its hold whole, blended back toward the
+// clip's by `blend` where the hold places it, as UE5's and Unity's hold
+// layers blend their hand's goal and not the arm's joints: the wrist
+// between the clip's (`clip_wrist`, its hand turned `clip_turn`) and the
+// hold's, the hand's turn between the two, the girdle the hold brought
+// forward (`held_turn` over the clip's clavicle turn `cl_was`, `cl` its
+// clavicle) by the same weight, and the arm solved onto that wrist with
+// its elbow round the shoulder-to-wrist line from the clip's
+// (`clip_sh`, `clip_elbow`) toward the hold's own cleared one, then kept
+// out of the trunk no deeper than the hold (keep_out, its caller's). Each
+// joint's turn blended instead, a pistol's arm swinging in a
+// run went from the clip's swing across to the hold through the pectoral
+// as the low ready came on, and kept out of it, its forearm turned 18.8
+// rad/s, past the takes' own 14.7 (test_hold_pistol, #1177).
+hold_blend(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, limb: *Limb, cl: int, cl_was: Quat, g_turn: float, g_up: Vec3, held_turn: float, clip_sh: Vec3, clip_elbow: Vec3, clip_wrist: Vec3, clip_turn: Quat, blend: float) {
+    arms = h.arms as int[]
+    upper_j = arms[side * 3]
+    lower_j = arms[side * 3 + 1]
+    hand = arms[side * 3 + 2]
+    held_wrist = pose.translation(worlds, hand)
+    held_hand = pose.rotation(worlds, hand)
+    held_sh = pose.translation(worlds, upper_j)
+    held_elbow = pose.translation(worlds, lower_j)
+    // The arm back to the clip's (h.arm_clip), the girdle `cl_was`, then the
+    // girdle forward by the blend: the reach's (hold_girdle's `g_turn` about
+    // `g_up`) and the trunk's (`held_turn`). Solved from the hold's own arm
+    // instead, the forearm's twist was the hold's at no weight, and a
+    // pistol's forearm turned 16 rad/s in the hold's first step on.
+    ac = h.arm_clip as float[]
+    k = 1
+    while k < 4 {
+        jk = arm_joint(h, side, k)
+        if jk >= 0 { pose.set_rotation(p, jk, core.quat(ac[k * 4], ac[k * 4 + 1], ac[k * 4 + 2], ac[k * 4 + 3])) }
+        k = k + 1
+    }
+    if cl >= 0 {
+        pose.set_rotation(p, cl, cl_was)
+        pose.world_under(rig, p, worlds, cl)
+        turn_girdle(h, rig, p, worlds, side, g_turn, g_up, blend)
+    } else {
+        pose.world_under(rig, p, worlds, upper_j)
+    }
+    if cl >= 0 && core.abs_of(held_turn) > 0.0 {
+        gjs = h.girdle as int[]
+        if gjs[2] >= 0 && gjs[3] >= 0 {
+            g_axis = core.v3_sub(pose.translation(worlds, gjs[3]), pose.translation(worlds, gjs[2]))
+            if core.v3_len(g_axis) > 0.000001 { turn_girdle(h, rig, p, worlds, side, held_turn, core.v3_normalize(g_axis), blend) }
+        }
+    }
+    // The wrist round the shoulder: its way from it turned from the clip's to
+    // the hold's, its reach between the two. Drawn straight between the two
+    // instead, an arm raised from hanging to the aim was bent near square
+    // halfway, its chord passing 15 cm nearer the shoulder, and its forearm
+    // turned 28.7 rad/s (test_hold_pistol).
+    sh = pose.translation(worlds, upper_j)
+    clip_line = core.v3_sub(clip_wrist, clip_sh)
+    held_line = core.v3_sub(held_wrist, held_sh)
+    wrist = core.v3_lerp(clip_wrist, held_wrist, blend)
+    if core.v3_len(clip_line) > 0.000001 && core.v3_len(held_line) > 0.000001 {
+        swing = core.quat_slerp(core.quat_ident(), core.quat_from_to(core.v3_normalize(clip_line), core.v3_normalize(held_line)), blend)
+        reach = core.v3_len(clip_line) + (core.v3_len(held_line) - core.v3_len(clip_line)) * blend
+        wrist = core.v3_add(sh, core.v3_mul(core.quat_apply(swing, core.v3_normalize(clip_line)), reach))
+    }
+    turn = core.quat_slerp(clip_turn, held_hand, blend)
+    line = core.v3_sub(wrist, sh)
+    if core.v3_len(line) < 0.000001 { return }
+    along = core.v3_normalize(line)
+    // The elbow's way off the line to the wrist, the clip's and the hold's
+    // (elbow_way), turned from one to the other the short way round by the
+    // blend, each weighed by how far its elbow stands off its line: an arm
+    // near straight has no side its elbow is on. Turned by the blend alone,
+    // a run's near-straight swinging arm (its elbow 0.7 cm off its line)
+    // took the hold's elbow 140 degrees round as the hold went off, into
+    // the ribs, kept out 2.3 cm a frame (test_hold_pistol).
+    clip_way = elbow_way(clip_sh, clip_elbow, clip_wrist, along)
+    held_way = elbow_way(held_sh, held_elbow, held_wrist, along)
+    way = held_way
+    cw = core.v3_len(clip_way)
+    hw = core.v3_len(held_way)
+    if cw > 0.000001 && hw > 0.000001 {
+        share = blend * hw / ((1.0 - blend) * cw + blend * hw)
+        way = core.quat_apply(core.quat_rotate(share * signed_about(clip_way, held_way, along), along), clip_way)
+    } else if hw <= 0.000001 {
+        way = clip_way
+    }
+    if core.v3_len(way) < 0.000001 {
+        _r0 = limb_solve(limb, rig, p, worlds, wrist, turn)
+        return
+    }
+    l1 = core.v3_len(core.v3_sub(pose.translation(worlds, lower_j), sh))
+    _reached = limb_solve_toward(limb, rig, p, worlds, wrist, turn, core.v3_add(sh, core.v3_mul(core.v3_normalize(way), l1)), 1.0)
+}
+
+// The way an arm at `sh`-`el`-`wr` bends its elbow off its own line from
+// shoulder to wrist, carried onto the line `along` (unit) by the least turn
+// between the two (as limb_solve_toward carries a clip's bend onto its
+// goal's line): its length the elbow's distance off its own line.
+elbow_way(sh: Vec3, el: Vec3, wr: Vec3, along: Vec3) -> Vec3 {
+    line = core.v3_sub(wr, sh)
+    off = core.v3_sub(el, sh)
+    if core.v3_len(line) < 0.000001 { return core.v3_sub(off, core.v3_mul(along, core.v3_dot(off, along))) }
+    own = core.v3_normalize(line)
+    off = core.v3_sub(off, core.v3_mul(own, core.v3_dot(off, own)))
+    off = core.quat_apply(core.quat_from_to(own, along), off)
+    return core.v3_sub(off, core.v3_mul(along, core.v3_dot(off, along)))
 }
 
 // Arm `side`'s elbow swivelled out of the trunk's flesh (torso_fit) about
@@ -6328,21 +6755,43 @@ hold_solve(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, on: float,
 // the ribs, never through them. Blended from an aim's arm to an idle's, a
 // pistol's support arm swept down across the belly 4 cm inside it (probe,
 // #1092).
-keep_out(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, allowed: float) {
+keep_out(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, allowed: float, turned: float, girdled: bool) -> float {
     if !h.torso_known { torso_fit(h, rig) }
-    if h.torso_count <= 0 { return }
+    if h.torso_count <= 0 { return 0.0 }
     arms = h.arms as int[]
     sh = pose.translation(worlds, arms[side * 3])
     el = pose.translation(worlds, arms[side * 3 + 1])
     wr = pose.translation(worlds, arms[side * 3 + 2])
-    moved, e, _deep = clear_elbow(h, worlds, side, sh, el, wr, allowed)
-    if !moved { return }
-    // The arm turned so: the upper arm onto the new elbow, the forearm back
-    // onto the wrist, the hand kept as it was turned.
+    wr_turn = pose.rotation(worlds, arms[side * 3 + 2])
+    moved, e, deep = clear_elbow(h, worlds, side, sh, el, wr, allowed, wr_turn)
+    // Where no swivel takes it out (an arm near straight has little circle
+    // to swivel round), its shoulder brought forward toward the wrist by
+    // its girdle (girdle_clear), the wrist where it was.
+    // Only where `girdled` (a hold that keeps its arm out, hands_hold_clear,
+    // and its blend): a hold that does not lets its arm lie as placed, and
+    // its blend no deeper (a rifle's trigger arm a hair deeper than its hold
+    // at a blend all but whole had its girdle brought forward and its elbow
+    // swung 18 degrees in across the chest for a frame: its hold's weight
+    // a spring that never quite reaches 1, the blend's keeping out runs on
+    // after it is all but whole (test_rifle_ready).
+    g = 0.0
+    up = core.vec3(0.0, 0.0, 0.0)
+    if deep > allowed && girdled {
+        g, up, e, _g_deep = girdle_clear(h, worlds, side, sh, el, wr, allowed, deep, turned, wr_turn)
+        if core.abs_of(g) > 0.0 { moved = true }
+    }
+    if !moved { return 0.0 }
+    // The arm turned so: the girdle first, then the upper arm onto the new
+    // elbow, the forearm back onto the wrist, the hand kept as it was turned.
     upper = arms[side * 3]
     lower = arms[side * 3 + 1]
     hand = arms[side * 3 + 2]
     hand_turn = pose.rotation(worlds, hand)
+    if core.abs_of(g) > 0.0 {
+        turn_girdle(h, rig, p, worlds, side, g, up, 1.0)
+        sh = pose.translation(worlds, upper)
+        el = pose.translation(worlds, lower)
+    }
     wanted = core.quat_normalize(core.quat_mul(core.quat_from_to(core.v3_normalize(core.v3_sub(el, sh)), core.v3_normalize(core.v3_sub(e, sh))), pose.rotation(worlds, upper)))
     // The arm's three joints made anew as they turn; what hangs under them,
     // its caller's (hold_solve's world_under).
@@ -6355,6 +6804,7 @@ keep_out(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, allowed: flo
     arm_path(rig, p, worlds, lower, hand)
     pose.set_rotation(p, hand, pose.local_rotation_of(rig, worlds, hand, hand_turn))
     arm_path(rig, p, worlds, hand, hand)
+    return g
 }
 
 // keep_out's elbow for arm `side` at `sh`-`el`-`wr` (the rig's space, the
@@ -6362,9 +6812,14 @@ keep_out(h: *Hands, rig: *pose.Rig, p: ptr, worlds: ptr, side: int, allowed: flo
 // the line from its shoulder to its wrist where the arm is no deeper in the
 // trunk's flesh than `allowed`, else the least deep. Whether it moves,
 // where, and how deep the arm is there.
-clear_elbow(h: *Hands, worlds: ptr, side: int, sh: Vec3, el: Vec3, wr: Vec3, allowed: float) -> (bool, Vec3, float) {
+clear_elbow(h: *Hands, worlds: ptr, side: int, sh: Vec3, el: Vec3, wr: Vec3, allowed: float, turn: Quat) -> (bool, Vec3, float) {
     here = arm_depth(h, worlds, sh, el, wr, side)
     if here <= allowed { return false, el, here }
+    // Never round past the wrist's range with the hand turned `turn`
+    // (wrist_range), or past where it is already: swivelled out of the
+    // ribs through a run's stride, a pistol's support wrist was turned 25
+    // degrees to the thumb, past its 20 (test_hold_pistol).
+    limit = greater_of(1.0, wrist_range(h, side, turn, el, wr))
     line = core.v3_sub(wr, sh)
     if core.v3_len(line) < 0.000001 { return false, el, here }
     along = core.v3_normalize(line)
@@ -6390,6 +6845,8 @@ clear_elbow(h: *Hands, worlds: ptr, side: int, sh: Vec3, el: Vec3, wr: Vec3, all
             a = (sgn as float) * (k as float) * 6.283185307179586 / (ELBOW_TRIES as float)
             deep = arm_depth(h, worlds, sh, elbow_on(centre, u, v, radius, a), wr, side)
             if deep > allowed && deep >= was {
+                done = true
+            } else if wrist_range(h, side, turn, elbow_on(centre, u, v, radius, a), wr) > limit {
                 done = true
             } else if deep <= allowed {
                 done = true
@@ -6417,6 +6874,122 @@ clear_elbow(h: *Hands, worlds: ptr, side: int, sh: Vec3, el: Vec3, wr: Vec3, all
     e = elbow_on(centre, u, v, radius, best_a)
     if found { return true, e, allowed }
     return true, e, best_deep
+}
+
+// keep_out's girdle for arm `side` at `sh`-`el`-`wr` deeper in the trunk's
+// flesh than `allowed` however its elbow swivels (`deep`): its clavicle
+// turned about the trunk's up toward the wrist, the shoulder brought
+// forward (protraction) the least that lets the elbow swivel the arm out to
+// `allowed` with the wrist where it is, else as far as it goes if that is
+// shallower; within GIRDLE_MOST together with what its hold already turned
+// it (`turned`, hold_girdle) and no further than the wrist's own way. As a
+// person's shoulder comes forward round the ribs when the arm reaches across
+// or ahead of the chest (scapular protraction with horizontal adduction).
+// With the girdle held, a pistol's support arm went 2.1 cm into the
+// pectoral as the gun came up and 2.2 as it went down (test_hold_pistol,
+// #1170). The turn (radians, 0 none), its axis, the elbow there and how
+// deep the arm is then.
+girdle_clear(h: *Hands, worlds: ptr, side: int, sh: Vec3, el: Vec3, wr: Vec3, allowed: float, deep: float, turned: float, turn: Quat) -> (float, Vec3, Vec3, float) {
+    zero = core.vec3(0.0, 0.0, 0.0)
+    gj = h.girdle as int[]
+    cl = gj[side]
+    if cl < 0 || gj[2] < 0 || gj[3] < 0 { return 0.0, zero, el, deep }
+    up = core.v3_sub(pose.translation(worlds, gj[3]), pose.translation(worlds, gj[2]))
+    if core.v3_len(up) < 0.000001 { return 0.0, zero, el, deep }
+    up = core.v3_normalize(up)
+    sc = pose.translation(worlds, cl)
+    c = core.v3_sub(sh, sc)
+    c = core.v3_sub(c, core.v3_mul(up, core.v3_dot(c, up)))
+    t = core.v3_sub(wr, sc)
+    t = core.v3_sub(t, core.v3_mul(up, core.v3_dot(t, up)))
+    if core.v3_len(c) < 0.000001 || core.v3_len(t) < 0.000001 { return 0.0, zero, el, deep }
+    toward = signed_about(c, t, up)
+    sgn = 1.0
+    if toward < 0.0 { sgn = 0.0 - 1.0 }
+    room = least_of(GIRDLE_MOST - sgn * turned, core.abs_of(toward))
+    if room <= 0.000001 { return 0.0, zero, el, deep }
+    l1 = core.v3_len(core.v3_sub(el, sh))
+    l2 = core.v3_len(core.v3_sub(wr, el))
+    // Out from none in GIRDLE_TRIES steps to the first turn that clears, then
+    // halved back from there; none clearing, the shallowest. Tried at its
+    // farthest alone, the clavicle's own flesh came forward with it into an
+    // arm low before the chest, and the girdle stayed back.
+    shallow = 0.0
+    shallow_deep = deep
+    shallow_e = el
+    hi = 0.0 - 1.0
+    best_e = el
+    best_deep = deep
+    k = 1
+    while k <= GIRDLE_TRIES && hi < 0.0 {
+        a = room * (k as float) / (GIRDLE_TRIES as float)
+        d_k, e_k = girdle_try(h, worlds, side, cl, sc, up, sh, el, wr, l1, l2, sgn * a, allowed, turn)
+        if d_k <= allowed {
+            hi = a
+            best_e = e_k
+            best_deep = d_k
+        } else if d_k < shallow_deep {
+            shallow = a
+            shallow_deep = d_k
+            shallow_e = e_k
+        }
+        k = k + 1
+    }
+    if hi < 0.0 {
+        if shallow > 0.0 { return sgn * shallow, up, shallow_e, shallow_deep }
+        return 0.0, zero, el, deep
+    }
+    lo = hi - room / (GIRDLE_TRIES as float)
+    n = 0
+    while n < GIRDLE_HALVINGS {
+        mid = (lo + hi) * 0.5
+        d, e = girdle_try(h, worlds, side, cl, sc, up, sh, el, wr, l1, l2, sgn * mid, allowed, turn)
+        if d <= allowed {
+            hi = mid
+            best_e = e
+            best_deep = d
+        } else {
+            lo = mid
+        }
+        n = n + 1
+    }
+    return sgn * hi, up, best_e, best_deep
+}
+
+// Steps girdle_clear tries out to its most, and the halvings after: a step
+// of GIRDLE_MOST over 4 halved 8 times, 0.02 degrees, a shoulder 0.06 mm
+// round its 16 cm clavicle.
+const GIRDLE_TRIES = 4
+const GIRDLE_HALVINGS = 8
+
+// How deep arm `side` lies with its girdle (clavicle `cl`, its root at `sc`)
+// turned `a` about `up`, its wrist kept at `wr`: the shoulder and the
+// elbow carried round with it, the elbow put back on the circle its bones
+// allow about the new line to the wrist, nearest where it was carried, then
+// swivelled out (clear_elbow); and the elbow there. The trunk's flesh on the
+// clavicle goes with it, as drawn (`worlds` turned for the test and put
+// back).
+girdle_try(h: *Hands, worlds: ptr, side: int, cl: int, sc: Vec3, up: Vec3, sh: Vec3, el: Vec3, wr: Vec3, l1: float, l2: float, a: float, allowed: float, turn: Quat) -> (float, Vec3) {
+    sh2 = girdle_shoulder(sc, sh, up, a)
+    el2 = girdle_shoulder(sc, el, up, a)
+    line = core.v3_sub(wr, sh2)
+    d = core.v3_len(line)
+    if d < 0.000001 || d > l1 + l2 { return 1000.0, el }
+    along = core.v3_mul(line, 1.0 / d)
+    x = (d * d + l1 * l1 - l2 * l2) / (2.0 * d)
+    r2 = l1 * l1 - x * x
+    radius = 0.0
+    if r2 > 0.0 { radius = core.sqrt_of(r2) }
+    centre = core.v3_add(sh2, core.v3_mul(along, x))
+    off = core.v3_sub(el2, centre)
+    off = core.v3_sub(off, core.v3_mul(along, core.v3_dot(off, along)))
+    e = centre
+    if core.v3_len(off) > 0.000001 { e = core.v3_add(centre, core.v3_mul(core.v3_normalize(off), radius)) }
+    q0 = pose.rotation(worlds, cl)
+    pose.set_rotation(worlds, cl, core.quat_normalize(core.quat_mul(core.quat_rotate(a, up), q0)))
+    _moved, e3, deep = clear_elbow(h, worlds, side, sh2, e, wr, allowed, turn)
+    pose.set_rotation(worlds, cl, q0)
+    return deep, e3
 }
 
 // An arm's joints from `top` down to its hand made anew (pose.world_path),
