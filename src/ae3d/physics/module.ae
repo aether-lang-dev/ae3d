@@ -552,6 +552,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
         } else {
             r.ff_n = 0
         }
+        if !r.parked { knee_stops_step(r) }
         k = k + 1
     }
     // A character nothing moves stands where it is, under gravity and on
@@ -2117,6 +2118,18 @@ limp_springs(r: *Ragdoll) {
 // Its steep terms are its stops: the slope of M at the straight end, dM/dk
 // at k = 0, is 1.59 N m a degree (91.3 N m/rad), and at the bent end, 150
 // degrees (aephysics' knee), 1.57: one stiffness serves both ends within 2%.
+// Past an end the curve is no straight line: its e^(-0.150 k) term grows
+// e-fold every 6.7 degrees of hyperextension, so 0.31 rad (17.8 degrees)
+// past straight it pushes back with 128 N m more than at straight, where
+// the slope at straight gave 28. Held to that slope, a limp knee pressed
+// past straight stayed there: a car's wheel standing on a thigh in the
+// plaza (seed 3) held a knee 0.31 rad past straight for 7 s, a body and a
+// leg lying across a leg (seed 4) 0.41 rad for 8.7 s (#1165). So past an
+// end the stop is the curve's own: its
+// spring's stiffness is the moment the curve gains from the end to the
+// knee's bend now, over that bend (the secant), laid again each step as the
+// knee goes (knee_stops_step), so the spring pushes back with what the
+// curve does where the knee is; at the end itself, the slope there.
 // A soft row of Box3D's step is a spring on the row's effective mass, so the
 // hertz that gives stiffness k is sqrt(k / I) / 2 pi, I the limit row's
 // effective inertia about the stop's axis: 1 / (a.Ip^-1 a + a.Ic^-1 a),
@@ -2156,6 +2169,35 @@ knee_stop_stiffness() -> float {
     return per_degree * DEGREES
 }
 
+// The knee's passive moment, N m, at `k` degrees of flexion (Riener and
+// Edrich's curve, above).
+knee_moment(k: float) -> float {
+    return core.exp_of(1.800 - 0.0352 * k) - core.exp_of(0.0 - 3.971 + 0.0495 * k) + 4.820 + core.exp_of(2.220 - 0.150 * k)
+}
+
+// Knee `i`'s stop stiffness as its bodies lie, N m/rad: past an end of its
+// range, the moment the curve gains from that end to the bend now, over
+// the bend past it (above); within its range, the slope at straight
+// (knee_stop_stiffness), which a stop not pressed does not use. Its ends
+// are its hinge's limits: straight the one it rests at, bent the other.
+knee_stop_now(r: *Ragdoll, i: int) -> float {
+    lower, upper = ragdoll_hinge_limits(r, i)
+    rest = ragdoll_hinge_rest(r, i)
+    straight = lower
+    bent = upper
+    if core.abs_of(upper - rest) < core.abs_of(lower - rest) {
+        straight = upper
+        bent = lower
+    }
+    way = 1.0
+    if bent < straight { way = 0.0 - 1.0 }
+    flexed = (ragdoll_hinge_now(r, i) - straight) * way * DEGREES
+    end = (bent - straight) * way * DEGREES
+    if flexed < 0.0 { return (knee_moment(flexed) - knee_moment(0.0)) / (0.0 - flexed) * DEGREES }
+    if flexed > end { return (knee_moment(end) - knee_moment(flexed)) / (flexed - end) * DEGREES }
+    return knee_stop_stiffness()
+}
+
 // Bone `index`'s body's inverse inertia about axis `a` of the figure's rest
 // (its reference frames), about its centre. At the rest, not as the body
 // lies now: the stop is the same whatever the pose it is laid in, so a
@@ -2175,37 +2217,55 @@ leg_axis(r: *Ragdoll, calf: int) -> Vec3 {
     return core.quat_apply(core.quat_mul(thigh.reference_frame.q, knee.local_frame_a.q), ragdoll_hinge_local_axis(r, calf))
 }
 
-// Bone `i`'s stop stiffness, N m/rad: a knee's; 0 for a joint whose stops
-// stay rigid.
-stop_of(i: int) -> float {
-    if i == human.BONE_CALF_L || i == human.BONE_CALF_R { return knee_stop_stiffness() }
-    return 0.0
-}
+// Whether bone `i`'s stops are soft when it is limp: a knee's; a joint
+// whose stops stay rigid is not.
+soft_stop(i: int) -> bool { return i == human.BONE_CALF_L || i == human.BONE_CALF_R }
 
 // Each joint's stops as its bone's state has them: a limp bone's soft
 // (above), the rest rigid (the constraint's softness, aephysics' default).
-// From the state alone, so a snapshot read back lays them again.
+// From the state alone, its bodies' bends included, so a snapshot read back
+// lays them again.
 lay_stops(r: *Ragdoll) {
     i = 1
     while i < ragdoll_bone_count(r) {
-        bone = human.bone_at(&r.human, i)
-        if ragdoll_has_bone(r, i) && dynamics.joint_is_valid(bone.joint_id) {
-            stiffness = stop_of(i)
-            limp = r.limp_held || (r.following && !r.powered && ragdoll_bone_is_limp(r, i))
-            hertz = 0.0
-            ratio = 0.0
-            if limp && stiffness > 0.0 && dynamics.body_get_type(bone.body_id) == dynamics.BODY_DYNAMIC {
-                a = leg_axis(r, i)
-                inertia = 1.0 / (inverse_inertia_about(r, bone.parent_index, a) + inverse_inertia_about(r, i, a))
-                _hz, ratio = dynamics.joint_get_constraint_tuning(bone.joint_id)
-                hertz = core.sqrt_of(stiffness / inertia) / (2.0 * core.PI)
-            }
-            // Laid only where it changes, so a recording gains no op.
-            was_hertz, was_ratio = dynamics.joint_get_limit_tuning(bone.joint_id)
-            if was_hertz != hertz || was_ratio != ratio { dynamics.joint_set_limit_tuning(bone.joint_id, hertz, ratio) }
-        }
+        lay_stop(r, i)
         i = i + 1
     }
+}
+
+// Bone `i`'s stops as its state has them (lay_stops).
+lay_stop(r: *Ragdoll, i: int) {
+    bone = human.bone_at(&r.human, i)
+    if !ragdoll_has_bone(r, i) || !dynamics.joint_is_valid(bone.joint_id) { return }
+    limp = r.limp_held || (r.following && !r.powered && ragdoll_bone_is_limp(r, i))
+    hertz = 0.0
+    ratio = 0.0
+    // A twisting knee's twist stops (aephysics ties them to its cone's)
+    // keep the slope at straight: the curve is its bend's, not its twist's.
+    twist_hertz = 0.0
+    if limp && soft_stop(i) && dynamics.body_get_type(bone.body_id) == dynamics.BODY_DYNAMIC {
+        a = leg_axis(r, i)
+        inertia = 1.0 / (inverse_inertia_about(r, bone.parent_index, a) + inverse_inertia_about(r, i, a))
+        _hz, ratio = dynamics.joint_get_constraint_tuning(bone.joint_id)
+        hertz = core.sqrt_of(knee_stop_now(r, i) / inertia) / (2.0 * core.PI)
+        twist_hertz = core.sqrt_of(knee_stop_stiffness() / inertia) / (2.0 * core.PI)
+    }
+    // Laid only where it changes, so a recording gains no op.
+    was_hertz, was_ratio = dynamics.joint_get_limit_tuning(bone.joint_id)
+    if was_hertz != hertz || was_ratio != ratio { dynamics.joint_set_limit_tuning(bone.joint_id, hertz, ratio) }
+    if soft_stop(i) && bone.joint_kind == dynamics.JOINT_SPHERICAL {
+        was_twist, was_twist_ratio = joint_solver.spherical_joint_get_twist_limit_tuning(bone.joint_id)
+        if was_twist != twist_hertz || was_twist_ratio != ratio { joint_solver.spherical_joint_set_twist_limit_tuning(bone.joint_id, twist_hertz, ratio) }
+    }
+}
+
+// The limp knees' stops laid again for their bends this step, before the
+// world steps (lay_stops): past an end, the curve's stiffness where each
+// knee is. A figure whose stops are rigid has none to lay.
+knee_stops_step(r: *Ragdoll) {
+    if !r.limp_held && !(r.following && !r.powered && r.limp != null) { return }
+    lay_stop(r, human.BONE_CALF_L)
+    lay_stop(r, human.BONE_CALF_R)
 }
 
 // Whether ragdoll `r` stands: its pelvis more than STAND_HIGH over its
