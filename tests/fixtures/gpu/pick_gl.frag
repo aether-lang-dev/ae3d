@@ -79,6 +79,14 @@ struct Draw {
     int pick;
     int sway_mode;
     vec4 sway;
+    int meadow;
+    vec4 meadow_field;
+    vec4 meadow_heights;
+    vec4 meadow_blade;
+    vec4 meadow_lod;
+    vec4 meadow_fade;
+    vec4 meadow_root;
+    vec4 meadow_tip;
 };
 uniform Draw draw;
 uniform DrawMaterial material;

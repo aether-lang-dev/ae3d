@@ -93,6 +93,14 @@ struct Draw {
     int pick;
     int sway_mode;
     vec4 sway;
+    int meadow;
+    vec4 meadow_field;
+    vec4 meadow_heights;
+    vec4 meadow_blade;
+    vec4 meadow_lod;
+    vec4 meadow_fade;
+    vec4 meadow_root;
+    vec4 meadow_tip;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -114,6 +122,8 @@ struct WorldState {
     vec4 wind;
     vec4 wind_clock;
     vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
 };
 struct Damage {
     int on;
@@ -747,11 +757,6 @@ float ae3d_shaders_lit_ray_shadow_factor() {
     return mix(1.0, shading.shadow_intensity, blocked / 4.0);
 }
 
-float ae3d_shaders_lit_cloud_coverage_from(vec2 weather, float cover) {
-    float threshold = 1.0 - cover * (0.45 + 1.1 * weather.y);
-    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
-}
-
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
     uint vx = uint(int(floor(p.x)));
     uint vy = uint(int(floor(p.y)));
@@ -779,6 +784,24 @@ float ae3d_shaders_lit_cloud_noise2(vec2 x, float period, float seed) {
     float c = ae3d_shaders_lit_cloud_hash(vec3(i0.x, i1.y, seed));
     float d = ae3d_shaders_lit_cloud_hash(vec3(i1.x, i1.y, seed));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float ae3d_shaders_lit_ground_cloud_shadow(vec3 world_pos, vec2 drift) {
+    if (world.cloud_shadow.x <= 0.0 || world.cloud_sun.y <= 0.05) {
+        return 1.0;
+    }
+    vec3 sun = normalize(world.cloud_sun);
+    vec2 at = world_pos.xz - sun.xz * (world_pos.y / sun.y);
+    vec2 uv = (at - drift) / world.cloud_shadow.x;
+    float n = ae3d_shaders_lit_cloud_noise2(uv, 4096.0, 61.0) * 0.6 + ae3d_shaders_lit_cloud_noise2(uv * 2.0, 8192.0, 62.0) * 0.3 + ae3d_shaders_lit_cloud_noise2(uv * 4.0, 16384.0, 63.0) * 0.1;
+    float edge = 1.0 - world.cloud_shadow.y;
+    float soft = max(world.cloud_shadow.z, 0.01) * 0.5;
+    return 1.0 - world.cloud_shadow.w * smoothstep(edge - soft, edge + soft, n);
+}
+
+float ae3d_shaders_lit_cloud_coverage_from(vec2 weather, float cover) {
+    float threshold = 1.0 - cover * (0.45 + 1.1 * weather.y);
+    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
 }
 
 vec2 ae3d_shaders_lit_cloud_weather_at(vec2 uv) {
@@ -1519,7 +1542,7 @@ void main() {
     if (traced && shading.shadows != 0) {
         shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor());
     }
-    float sunlit = ae3d_shaders_lit_cloud_shadow(FragPos);
+    float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos);
     vec3 lo = vec3(0.0);
     for (int i = 0; i < 16; i += 1) {
         if (i >= world.light_count) {

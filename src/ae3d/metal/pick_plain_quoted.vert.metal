@@ -49,8 +49,17 @@ struct Draw {
     int sway_mode;
     char ae_pad0[4];
     float4 sway;
+    int meadow;
+    char ae_pad1[12];
+    float4 meadow_field;
+    float4 meadow_heights;
+    float4 meadow_blade;
+    float4 meadow_lod;
+    float4 meadow_fade;
+    float4 meadow_root;
+    float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 256, "Draw: std140");
+static_assert(sizeof(Draw) == 384, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -66,6 +75,14 @@ static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140"
 static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
 static_assert(__builtin_offsetof(Draw, sway_mode) == 232, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
+static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 288, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 304, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 320, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 336, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 352, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 368, "Draw.meadow_tip: std140");
 
 struct Cut {
     int on;
@@ -214,8 +231,10 @@ struct WorldState {
     float4 wind;
     float4 wind_clock;
     float4 wind_drift;
+    float4 cloud_shadow;
+    float4 cloud_drift;
 };
-static_assert(sizeof(WorldState) == 1440, "WorldState: std140");
+static_assert(sizeof(WorldState) == 1472, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
@@ -235,6 +254,8 @@ static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1376, "WorldSta
 static_assert(__builtin_offsetof(WorldState, wind) == 1392, "WorldState.wind: std140");
 static_assert(__builtin_offsetof(WorldState, wind_clock) == 1408, "WorldState.wind_clock: std140");
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1424, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1440, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1456, "WorldState.cloud_drift: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -244,11 +265,11 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 13088, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 13216, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 256, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 528, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2336, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2464, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -259,7 +280,7 @@ static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std14
 struct WorldBlock {
     WorldState world;
 };
-static_assert(sizeof(WorldBlock) == 1440, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 1472, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
 
 struct ae_pick_plain_vertex_in {

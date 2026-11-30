@@ -102,16 +102,16 @@ static_assert(__builtin_offsetof(DrawMaterial, emissive) == 128, "DrawMaterial.e
 static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMaterial.emissive_map: std140");
 
 struct DrawBlock {
-    char ae_pad0[256];
+    char ae_pad0[384];
     DrawMaterial material;
     char ae_pad1[128];
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2224, "DrawBlock: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 256, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 528, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 592, "DrawBlock.wounds: std140");
+static_assert(sizeof(DrawBlock) == 2352, "DrawBlock: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 720, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
     float3 BindPos [[user(locn0)]];

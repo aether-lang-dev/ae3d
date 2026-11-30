@@ -194,8 +194,17 @@ struct Draw {
     int sway_mode;
     char ae_pad0[4];
     float4 sway;
+    int meadow;
+    char ae_pad1[12];
+    float4 meadow_field;
+    float4 meadow_heights;
+    float4 meadow_blade;
+    float4 meadow_lod;
+    float4 meadow_fade;
+    float4 meadow_root;
+    float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 256, "Draw: std140");
+static_assert(sizeof(Draw) == 384, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -211,6 +220,14 @@ static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140"
 static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
 static_assert(__builtin_offsetof(Draw, sway_mode) == 232, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
+static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 288, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 304, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 320, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 336, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 352, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 368, "Draw.meadow_tip: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -235,8 +252,10 @@ struct WorldState {
     float4 wind;
     float4 wind_clock;
     float4 wind_drift;
+    float4 cloud_shadow;
+    float4 cloud_drift;
 };
-static_assert(sizeof(WorldState) == 1440, "WorldState: std140");
+static_assert(sizeof(WorldState) == 1472, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
@@ -256,6 +275,8 @@ static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1376, "WorldSta
 static_assert(__builtin_offsetof(WorldState, wind) == 1392, "WorldState.wind: std140");
 static_assert(__builtin_offsetof(WorldState, wind_clock) == 1408, "WorldState.wind_clock: std140");
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1424, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1440, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1456, "WorldState.cloud_drift: std140");
 
 struct Damage {
     int on;
@@ -388,13 +409,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2336, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2464, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 256, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 400, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 528, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 592, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2224, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 528, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 720, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2352, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -410,9 +431,9 @@ struct WorldBlock {
     WorldState world;
     Weather weather;
 };
-static_assert(sizeof(WorldBlock) == 1472, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 1504, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
-static_assert(__builtin_offsetof(WorldBlock, weather) == 1440, "WorldBlock.weather: std140");
+static_assert(__builtin_offsetof(WorldBlock, weather) == 1472, "WorldBlock.weather: std140");
 
 struct Tri {
     float3 weights;
@@ -902,11 +923,6 @@ static float ae3d_shaders_lit_lamp_shadow(int slot, float3 surface, constant Gri
     return mix(1.0, mix(shading.shadow_intensity, 1.0, lit / 9.0), strength);
 }
 
-static float ae3d_shaders_lit_cloud_coverage_from(float2 weather, float cover) {
-    float threshold = 1.0 - cover * (0.45 + 1.1 * weather.y);
-    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
-}
-
 static float ae3d_shaders_lit_cloud_hash(float3 p) {
     uint vx = uint(int(floor(p.x)));
     uint vy = uint(int(floor(p.y)));
@@ -934,6 +950,24 @@ static float ae3d_shaders_lit_cloud_noise2(float2 x, float period, float seed) {
     float c = ae3d_shaders_lit_cloud_hash(float3(i0.x, i1.y, seed));
     float d = ae3d_shaders_lit_cloud_hash(float3(i1.x, i1.y, seed));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static float ae3d_shaders_lit_ground_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
+    if (world.cloud_shadow.x <= 0.0 || world.cloud_sun.y <= 0.05) {
+        return 1.0;
+    }
+    float3 sun = normalize(world.cloud_sun);
+    float2 at = world_pos.xz - sun.xz * (world_pos.y / sun.y);
+    float2 uv = (at - drift) / world.cloud_shadow.x;
+    float n = ae3d_shaders_lit_cloud_noise2(uv, 4096.0, 61.0) * 0.6 + ae3d_shaders_lit_cloud_noise2(uv * 2.0, 8192.0, 62.0) * 0.3 + ae3d_shaders_lit_cloud_noise2(uv * 4.0, 16384.0, 63.0) * 0.1;
+    float edge = 1.0 - world.cloud_shadow.y;
+    float soft = max(world.cloud_shadow.z, 0.01) * 0.5;
+    return 1.0 - world.cloud_shadow.w * smoothstep(edge - soft, edge + soft, n);
+}
+
+static float ae3d_shaders_lit_cloud_coverage_from(float2 weather, float cover) {
+    float threshold = 1.0 - cover * (0.45 + 1.1 * weather.y);
+    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
 }
 
 static float2 ae3d_shaders_lit_cloud_weather_at(float2 uv) {
@@ -1528,7 +1562,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
         shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
     }
-    float sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, world);
+    float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, world);
     float3 lo = float3(0.0);
     for (int i = 0; i < 16; i += 1) {
         if (i >= world.light_count) {

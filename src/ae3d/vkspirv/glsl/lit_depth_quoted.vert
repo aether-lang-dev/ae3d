@@ -30,6 +30,14 @@ struct Draw {
     int pick;
     int sway_mode;
     vec4 sway;
+    int meadow;
+    vec4 meadow_field;
+    vec4 meadow_heights;
+    vec4 meadow_blade;
+    vec4 meadow_lod;
+    vec4 meadow_fade;
+    vec4 meadow_root;
+    vec4 meadow_tip;
 };
 struct Cut {
     int on;
@@ -111,6 +119,8 @@ struct WorldState {
     vec4 wind;
     vec4 wind_clock;
     vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
@@ -127,6 +137,7 @@ layout(std140, set = 1, binding = 0) uniform CameraBlock {
 layout(std140, set = 2, binding = 0) uniform WorldBlock {
     WorldState world;
 };
+layout(set = 0, binding = 4) uniform sampler2D field_map;
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inTexCoord;
 layout(location = 3) in mat4 instanceModel;
@@ -136,6 +147,15 @@ layout(location = 9) in vec4 inWeights;
 layout(location = 0) out vec3 BindPos;
 layout(location = 1) out float ClipLimb;
 layout(location = 2) out vec2 fragTexCoord;
+
+struct Blade {
+    vec3 at;
+    vec3 root;
+    float height;
+    vec3 normal;
+    vec2 uv;
+    vec3 tint;
+};
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
     int j = int((joint + 0.5));
@@ -187,29 +207,29 @@ float ae3d_shaders_lit_wind_push(vec2 at, vec2 drift) {
     return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
 }
 
-vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, vec2 drift) {
-    if (draw.sway_mode == 0 || world.wind.z <= 0.0) {
+vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, int mode, vec4 sway, float cutout, vec2 drift) {
+    if (mode == 0 || world.wind.z <= 0.0) {
         return vec3(0.0);
     }
     vec2 dir = vec2(world.wind.x, world.wind.y);
     vec2 across = vec2(0.0 - world.wind.y, world.wind.x);
-    float push = ae3d_shaders_lit_wind_push(origin.xz, drift) / max(draw.sway.x, 0.05);
+    float push = ae3d_shaders_lit_wind_push(origin.xz, drift) / max(sway.x, 0.05);
     float phase = ae3d_shaders_lit_cloud_hash(vec3(floor(origin.x * 8.0), floor(origin.z * 8.0), 17.0)) * 6.2831853;
-    float reach = max(draw.sway.y, 0.01);
+    float reach = max(sway.y, 0.01);
     float rise = max(p.y - origin.y, 0.0);
     float h = min(rise / reach, 1.5);
-    if (draw.sway_mode == 1) {
+    if (mode == 1) {
         float bend = h * h * push * reach * 0.06;
         float lean = bend * (1.0 + 0.3 * sin(world.wind_clock.x * (6.283185307179586 * 225.0 / 1024.0) + phase));
         float side = bend * 0.25 * sin(world.wind_clock.x * (6.283185307179586 * 317.0 / 1024.0) + phase * 1.7);
-        float leafy = 0.2 + 0.8 * step(0.0001, material.cutout);
+        float leafy = 0.2 + 0.8 * step(0.0001, cutout);
         float outward = min(length(p.xz - origin.xz) / (reach * 0.35), 1.0);
         float flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward);
         float spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3;
         vec3 shake = vec3(sin(world.wind_clock.x * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(world.wind_clock.x * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(world.wind_clock.x * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter;
         float drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1);
         return vec3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake;
-    } else if (draw.sway_mode == 2) {
+    } else if (mode == 2) {
         float tip = h * h;
         float lean = min(push * 0.5, 0.9) * reach * tip * (0.75 + 0.25 * sin(world.wind_clock.x * (6.283185307179586 * 921.0 / 1024.0) + phase + dot(origin.xz, dir) * 0.35));
         float drop = lean * lean * 0.5 / max(rise, reach * 0.1);
@@ -220,6 +240,79 @@ vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, vec2 drift) {
     float stream = 0.15 * push * reach * w;
     float ripple = 0.07 * reach * w * (0.3 + push) * sin(away * (6.2831853 / max(reach * 0.6, 0.05)) - world.wind_clock.x * (6.283185307179586 * 1638.0 / 1024.0) + phase);
     return vec3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple);
+}
+
+vec4 ae3d_shaders_lit_blade_hash(float cx, float cz, float b) {
+    uint vx = uint(int(cx));
+    uint vy = uint(int(cz));
+    uint vz = uint(int(b));
+    vx = vx * 0x5F356495;
+    vy = vy * uint(-482951495);
+    vz = vz * uint(-1496170881);
+    uint n = (vx ^ vy ^ vz) * 0x5F356495;
+    n = n ^ n >> 16u;
+    n = n * 0x7FEB352D;
+    n = n ^ n >> 15u;
+    n = n * uint(-2073254261);
+    n = n ^ n >> 16u;
+    return vec4(vec3(float((n & 255u)) + 0.5, float((n >> 8u & 255u)) + 0.5, float((n >> 16u & 255u)) + 0.5), float((n >> 24u)) + 0.5) * (1.0 / 256.0);
+}
+
+vec4 ae3d_shaders_lit_field_texel(int x, int y, int w, int h) {
+    vec4 c = texelFetch(field_map, ivec2(clamp(x, 0, w - 1), clamp(y, 0, h - 1)), 0);
+    return vec4(vec3((c.x * 65280.0 + c.y * 255.0) / 65535.0, c.z, c.w), 0.0);
+}
+
+vec4 ae3d_shaders_lit_field_at(vec2 uv, vec2 texels) {
+    int w = int(texels.x);
+    int h = int(texels.y);
+    float px = uv.x * texels.x - 0.5;
+    float py = uv.y * texels.y - 0.5;
+    float x0 = floor(px);
+    float y0 = floor(py);
+    float fx = px - x0;
+    float fy = py - y0;
+    int ix = int(x0);
+    int iy = int(y0);
+    vec4 a = ae3d_shaders_lit_field_texel(ix, iy, w, h);
+    vec4 b = ae3d_shaders_lit_field_texel(ix + 1, iy, w, h);
+    vec4 c = ae3d_shaders_lit_field_texel(ix, iy + 1, w, h);
+    vec4 d = ae3d_shaders_lit_field_texel(ix + 1, iy + 1, w, h);
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+Blade ae3d_shaders_lit_meadow_blade(vec4 cell) {
+    float b = floor(inPosition.x + 0.5);
+    float t = inPosition.y;
+    float side = inPosition.z;
+    float cx = floor(cell.x / cell.w + 0.5);
+    float cz = floor(cell.z / cell.w + 0.5);
+    vec4 r = ae3d_shaders_lit_blade_hash(cx, cz, b);
+    float r1 = r.x;
+    float r2 = r.y;
+    float r3 = r.z;
+    float r4 = r.w;
+    float r5 = fract(r1 * 7.13 + r4 * 5.31);
+    vec2 root_xz = vec2(cell.x + r1 * cell.w, cell.z + r2 * cell.w);
+    vec2 uv = vec2((root_xz.x - draw.meadow_field.x) * draw.meadow_field.z, (root_xz.y - draw.meadow_field.y) * draw.meadow_field.w);
+    float inside = step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
+    vec4 ground = ae3d_shaders_lit_field_at(uv, vec2(draw.meadow_heights.z, draw.meadow_heights.w));
+    float ground_y = draw.meadow_heights.x + ground.x * draw.meadow_heights.y;
+    vec3 root = vec3(root_xz.x, ground_y, root_xz.y);
+    float alive = inside * step(r3, ground.y * draw.meadow_lod.z) * (1.0 - step(0.5, ground.z));
+    float near = 1.0 - smoothstep(draw.meadow_fade.x, draw.meadow_fade.y, distance(eye.position, root));
+    float tall = draw.meadow_blade.x * (0.6 + 0.8 * r4) * near * alive * (1.0 - ground.z);
+    float wide = draw.meadow_blade.y * draw.meadow_lod.y * (0.7 + 0.6 * r5) * alive;
+    float turn = fract(r1 * 7.13 + r2 * 3.71) * 6.2831853;
+    vec2 facing = vec2(cos(turn), sin(turn));
+    vec2 across = vec2(0.0 - facing.y, facing.x);
+    float lean = tall * (0.1 + 0.3 * r4) * t * t;
+    float half_width = wide * 0.5 * (1.0 - t);
+    vec3 at = vec3(root.x + across.x * side * half_width + facing.x * lean, ground_y + t * tall, root.z + across.y * side * half_width + facing.y * lean);
+    vec3 normal = normalize(vec3(facing.x * 0.6, 1.0, facing.y * 0.6));
+    float shade = 1.0 + (r5 - 0.5) * draw.meadow_root.w;
+    vec3 tint = mix(draw.meadow_root.xyz, draw.meadow_tip.xyz, t) * shade;
+    return Blade(at, root, max(tall, 0.01), normal, uv, tint);
 }
 
 void main() {
@@ -255,8 +348,14 @@ void main() {
     vec4 placed_at = ((draw.light_space * model_matrix) * posed);
     if (draw.sway_mode != 0) {
         vec3 world_pos0 = (model_matrix * posed).xyz;
-        vec3 world_pos = world_pos0 + ae3d_shaders_lit_wind_sway(world_pos0, model_matrix[3].xyz, world.wind_drift.xy);
+        vec3 world_pos = world_pos0 + ae3d_shaders_lit_wind_sway(world_pos0, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_drift.xy);
         placed_at = (draw.light_space * vec4(world_pos, 1.0));
+    }
+    if (draw.meadow != 0) {
+        Blade blade = ae3d_shaders_lit_meadow_blade(instanceModel[0]);
+        vec4 bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0);
+        vec3 blade_at = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_drift.xy);
+        placed_at = (draw.light_space * vec4(blade_at, 1.0));
     }
     gl_Position = placed_at;
     BindPos = inPosition;

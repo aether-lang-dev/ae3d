@@ -11,4 +11,5 @@
   OpenGL 180.4 ms to 60.9 ms. Shadows unchanged (9.0 to 9.1 ms Vulkan).
 - **`doubleSided`** is the material's `double_sided`
   (`model_set_double_sided`): both faces drawn whatever the scene's face
-  culling, so two-sided leaf cards need culling off for nothing else.
+  culling, so two-sided leaf cards need culling off for nothing else; kept
+  in scene files (`double_sided`).

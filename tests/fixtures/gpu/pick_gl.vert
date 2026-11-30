@@ -30,6 +30,14 @@ struct Draw {
     int pick;
     int sway_mode;
     vec4 sway;
+    int meadow;
+    vec4 meadow_field;
+    vec4 meadow_heights;
+    vec4 meadow_blade;
+    vec4 meadow_lod;
+    vec4 meadow_fade;
+    vec4 meadow_root;
+    vec4 meadow_tip;
 };
 struct Cut {
     int on;
@@ -111,6 +119,8 @@ struct WorldState {
     vec4 wind;
     vec4 wind_clock;
     vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
 };
 uniform Draw draw;
 uniform DrawMaterial material;
@@ -178,10 +188,7 @@ float ae3d_shaders_lit_wind_push(vec2 at, vec2 drift) {
     if (world.wind.z <= 0.0) {
         return 0.0;
     }
-    vec2 moved = at - drift;
-    float broad = ae3d_shaders_lit_cloud_noise2(moved * (1.0 / 24.0), 4096.0, 91.0);
-    float fine = ae3d_shaders_lit_cloud_noise2(moved * (1.0 / 8.0), 12288.0, 92.0);
-    float gust = broad * 0.7 + fine * 0.3;
+    float gust = ae3d_shaders_lit_cloud_noise2((at - drift) * (1.0 / 16.0), 6144.0, 91.0);
     return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
 }
 
