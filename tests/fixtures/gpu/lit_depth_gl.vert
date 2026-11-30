@@ -1,6 +1,19 @@
 #version 410 core
 // lit_depth_vertex: written by ae3d.gpu from its quote.
 
+struct WorldLight {
+    vec3 position;
+    vec3 colour;
+    float intensity;
+    float temperature;
+    int kind;
+    vec3 direction;
+    float constant;
+    float linear;
+    float quadratic;
+    float cos_outer;
+    float cos_inner;
+};
 struct Draw {
     mat4 model;
     mat4 prev_model;
@@ -15,6 +28,8 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int sway_mode;
+    vec4 sway;
 };
 struct Cut {
     int on;
@@ -45,10 +60,64 @@ struct Skin {
     mat4 bones[96];
     vec4 prev_rows[288];
 };
+struct DrawMaterial {
+    vec3 diffuse;
+    vec3 specular;
+    float metallic;
+    float roughness;
+    float exposure;
+    float alpha;
+    float cutout;
+    float normal_strength;
+    float tile_breakup;
+    float tile_rotation;
+    float variation;
+    float variation_scale;
+    float detail_scale;
+    float detail_strength;
+    float detail_fade;
+    float fire;
+    float triplanar;
+    float soft;
+    float glitter;
+    float glitter_grains;
+    float glitter_strength;
+    float embers;
+    float ember_cover;
+    float ember_glow;
+    int blend;
+    float reflectivity;
+    int normal_map;
+    vec3 emissive;
+    int emissive_map;
+};
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    vec3 shadow_direction;
+    float cloud_cover;
+    float cloud_time;
+    vec3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    vec4 wind;
+    vec4 wind_clock;
+    vec4 wind_drift;
+};
 uniform Draw draw;
+uniform DrawMaterial material;
 uniform Cut cut;
 uniform Skin skin;
 uniform Eye eye;
+uniform WorldState world;
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inTexCoord;
 layout(location = 3) in mat4 instanceModel;
@@ -70,6 +139,81 @@ float ae3d_shaders_lit_clip_limb_of(vec4 joints, vec4 weights) {
         return 1.0;
     }
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w);
+}
+
+float ae3d_shaders_lit_cloud_hash(vec3 p) {
+    uint vx = uint(int(floor(p.x)));
+    uint vy = uint(int(floor(p.y)));
+    uint vz = uint(int(floor(p.z)));
+    vx = vx * 0x5F356495;
+    vy = vy * uint(-482951495);
+    vz = vz * uint(-1496170881);
+    uint n5 = (vx ^ vy ^ vz) * 0x5F356495;
+    n5 = n5 ^ n5 >> 16u;
+    n5 = n5 * 0x7FEB352D;
+    n5 = n5 ^ n5 >> 15u;
+    n5 = n5 * uint(-2073254261);
+    n5 = n5 ^ n5 >> 16u;
+    return float(n5) * (1.0 / 4294967296.0);
+}
+
+float ae3d_shaders_lit_cloud_noise2(vec2 x, float period, float seed) {
+    vec2 i = floor(x);
+    vec2 f0 = fract(x);
+    vec2 f = f0 * f0 * (vec2(3.0) - f0 * 2.0);
+    vec2 i0 = mod(i, period);
+    vec2 i1 = mod(i + vec2(1.0), period);
+    float a = ae3d_shaders_lit_cloud_hash(vec3(i0.x, i0.y, seed));
+    float b = ae3d_shaders_lit_cloud_hash(vec3(i1.x, i0.y, seed));
+    float c = ae3d_shaders_lit_cloud_hash(vec3(i0.x, i1.y, seed));
+    float d = ae3d_shaders_lit_cloud_hash(vec3(i1.x, i1.y, seed));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float ae3d_shaders_lit_wind_push(vec2 at, vec2 drift) {
+    if (world.wind.z <= 0.0) {
+        return 0.0;
+    }
+    vec2 moved = at - drift;
+    float broad = ae3d_shaders_lit_cloud_noise2(moved * (1.0 / 24.0), 4096.0, 91.0);
+    float fine = ae3d_shaders_lit_cloud_noise2(moved * (1.0 / 8.0), 12288.0, 92.0);
+    float gust = broad * 0.7 + fine * 0.3;
+    return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
+}
+
+vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, vec2 drift) {
+    if (draw.sway_mode == 0 || world.wind.z <= 0.0) {
+        return vec3(0.0);
+    }
+    vec2 dir = vec2(world.wind.x, world.wind.y);
+    vec2 across = vec2(0.0 - world.wind.y, world.wind.x);
+    float push = ae3d_shaders_lit_wind_push(origin.xz, drift) / max(draw.sway.x, 0.05);
+    float phase = ae3d_shaders_lit_cloud_hash(vec3(floor(origin.x * 8.0), floor(origin.z * 8.0), 17.0)) * 6.2831853;
+    float reach = max(draw.sway.y, 0.01);
+    float rise = max(p.y - origin.y, 0.0);
+    float h = min(rise / reach, 1.5);
+    if (draw.sway_mode == 1) {
+        float bend = h * h * push * reach * 0.06;
+        float lean = bend * (1.0 + 0.3 * sin(world.wind_clock.x * (6.283185307179586 * 225.0 / 1024.0) + phase));
+        float side = bend * 0.25 * sin(world.wind_clock.x * (6.283185307179586 * 317.0 / 1024.0) + phase * 1.7);
+        float leafy = 0.2 + 0.8 * step(0.0001, material.cutout);
+        float outward = min(length(p.xz - origin.xz) / (reach * 0.35), 1.0);
+        float flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward);
+        float spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3;
+        vec3 shake = vec3(sin(world.wind_clock.x * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(world.wind_clock.x * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(world.wind_clock.x * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter;
+        float drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1);
+        return vec3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake;
+    } else if (draw.sway_mode == 2) {
+        float tip = h * h;
+        float lean = min(push * 0.5, 0.9) * reach * tip * (0.75 + 0.25 * sin(world.wind_clock.x * (6.283185307179586 * 921.0 / 1024.0) + phase + dot(origin.xz, dir) * 0.35));
+        float drop = lean * lean * 0.5 / max(rise, reach * 0.1);
+        return vec3(dir.x * lean, 0.0 - drop, dir.y * lean);
+    }
+    float away = length(p - origin);
+    float w = min(away / reach, 1.0);
+    float stream = 0.15 * push * reach * w;
+    float ripple = 0.07 * reach * w * (0.3 + push) * sin(away * (6.2831853 / max(reach * 0.6, 0.05)) - world.wind_clock.x * (6.283185307179586 * 1638.0 / 1024.0) + phase);
+    return vec3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple);
 }
 
 void main() {
@@ -102,7 +246,13 @@ void main() {
         mat4 skin_now = ((((inWeights.x * skin.bones[int(inJoints.x)]) + (inWeights.y * skin.bones[int(inJoints.y)])) + (inWeights.z * skin.bones[int(inJoints.z)])) + (inWeights.w * skin.bones[int(inJoints.w)]));
         posed = (skin_now * posed0);
     }
-    gl_Position = ((draw.light_space * model_matrix) * posed);
+    vec4 placed_at = ((draw.light_space * model_matrix) * posed);
+    if (draw.sway_mode != 0) {
+        vec3 world_pos0 = (model_matrix * posed).xyz;
+        vec3 world_pos = world_pos0 + ae3d_shaders_lit_wind_sway(world_pos0, model_matrix[3].xyz, world.wind_drift.xy);
+        placed_at = (draw.light_space * vec4(world_pos, 1.0));
+    }
+    gl_Position = placed_at;
     BindPos = inPosition;
     ClipLimb = clip_limb;
     fragTexCoord = inTexCoord;

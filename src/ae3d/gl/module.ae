@@ -1830,6 +1830,11 @@ struct ProgramSlots {
     pose_bank_frames: int
     impostor: int
     pick_id: int
+    sway_mode: int
+    sway_params: int
+    wind_field: int
+    wind_clock: int
+    wind_drift: int
     clip: ClipSlots                // a model's cut (#545, #556)
     wound_count: int               // a model's wounds (#543)
     wound_data: int
@@ -2153,6 +2158,8 @@ struct GLRenderer {
     last_materials: int
     last_textures: int
     frame_stamp: int
+    // The draw being made is over its own cutout prepass (prepass_cutouts).
+    prepassed_draw: bool
     // The scene's depth after the opaque pass, for the transparent pass to
     // read: zero until a frame with a water surface in it captures one.
     scene_depth: int
@@ -3035,7 +3042,7 @@ renderer_pick_read(r: *GLRenderer, k: int, out: ptr) -> bool {
 // OpenGL's GLSL, as the scene's are; 0 when it would not compile.
 pick_program_of(r: *GLRenderer) -> int {
     if r.pick_program != 0 { return r.pick_program }
-    pv = lit.pick_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 })
+    pv = lit.pick_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 })
     pp = lit.pick_pixel(lit.Draw { lift: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, lit.Cut { on: 0 },
                         lit.Wounds { count: 0 }, frame.Eye { far: 0.0 }, Texture { image: null })
     if !gpu.link(pv, pp) {
@@ -3289,6 +3296,7 @@ render_pick_model(r: *GLRenderer, m: *Model, view_projection: *Mat4, light: *Lig
     gl_uniform_int(slots.pick_id, m.id)
     if is_crowd { pick_crowd_values(r, m, view_projection, cam) }
     gl_vao_bind(m.vao)
+    r.prepassed_draw = !transparent_pass && m.prepass_stamp == r.frame_stamp
 
     groups = core.model_group_count(m)
     if groups > 0 {
@@ -3491,6 +3499,11 @@ slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     s.pose_bank_frames = gl_uniform_location(program, "poseBankFrames")
     s.impostor = gl_uniform_location(program, "impostor")
     s.pick_id = gl_uniform_location(program, "pickId")
+    s.sway_mode = gl_uniform_location(program, "swayMode")
+    s.sway_params = gl_uniform_location(program, "swayParams")
+    s.wind_field = gl_uniform_location(program, "windField")
+    s.wind_clock = gl_uniform_location(program, "windClock")
+    s.wind_drift = gl_uniform_location(program, "windDrift")
     s.clip = clip_slots_of(program)
     s.wound_count = gl_uniform_location(program, "woundCount")
     s.wound_data = gl_uniform_location(program, "woundData")
@@ -4022,7 +4035,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
 
     // The scene's shaders are ae3d.shaders.lit's quoted ones, written as
     // OpenGL's GLSL from the trees the Vulkan backend's SPIR-V was made from.
-    lv = lit.lit_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 })
+    lv = lit.lit_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 })
     lp = lit_pixel_blank()
     if !gpu.link(lv, lp) {
         println("ae3d: default program failed: ${gpu.last_error()}")
@@ -4047,7 +4060,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
     lit_program(r.crowd_program)
     slots_for(r, r.crowd_program)
 
-    dv = lit.lit_depth_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 })
+    dv = lit.lit_depth_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 })
     dp = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 }, lit.DrawMaterial { alpha: 0.0 }, Texture { image: null })
     if !gpu.link(dv, dp) {
         println("ae3d: depth program failed: ${gpu.last_error()}")
@@ -5227,6 +5240,8 @@ crowd_sphere(m: *Model) -> Vec4 {
 // lamp in reach every frame.
 moves_itself(r: *GLRenderer, m: *Model) -> bool {
     if m.skeleton != null { return true }
+    // A model in the wind moves every frame it blows (#1142).
+    if core.model_sways(m) { return true }
     return m.is_instanced && (m.instances_updated || m.instances_changed == r.frames)
 }
 
@@ -5257,6 +5272,10 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
     wound_layers_slot = gl_uniform_location(r.shadow_program, "woundLayers")
     wound_core_slot = gl_uniform_location(r.shadow_program, "woundCore")
     cutout_slot = gl_uniform_location(r.shadow_program, "materialCutout")
+    sway_slot = gl_uniform_location(r.shadow_program, "swayMode")
+    sway_params_slot = gl_uniform_location(r.shadow_program, "swayParams")
+    send_wind(gl_uniform_location(r.shadow_program, "windField"), gl_uniform_location(r.shadow_program, "windClock"),
+              gl_uniform_location(r.shadow_program, "windDrift"))
     gl_uniform_int(gl_uniform_location(r.shadow_program, "textureSampler"), 0)
     gl_uniform_mat4(space_slot, space)
 
@@ -5300,6 +5319,7 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
         pose_depth(skinned_slot, bones_slot, m)
         send_clip(clip_slots, m)
         send_wounds(wound_count_slot, wound_data_slot, wound_layers_slot, wound_core_slot, m)
+        send_sway(sway_slot, sway_params_slot, m)
         gl_vao_bind(depth_vao(m))
         cast_depth(r, m, instanced, mode, a, b, cutout_slot)
     }
@@ -5316,6 +5336,7 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
                 pose_depth(skinned_slot, bones_slot, first)
                 send_clip(clip_slots, first)
                 send_wounds(wound_count_slot, wound_data_slot, wound_layers_slot, wound_core_slot, first)
+                send_sway(sway_slot, sway_params_slot, first)
                 gl_uniform_float(cutout_slot, 0.0)
                 gl_vao_bind(first.vao)
                 draw_depth(r, first, 0, core.mesh_index_count(depth_mesh(first)), 0)
@@ -5326,6 +5347,7 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
             gl_uniform_int(skinned_slot, 0)
             send_clip(clip_slots, null)
             gl_uniform_int(wound_count_slot, 0)
+            send_sway(sway_slot, sway_params_slot, first)
             gl_uniform_float(cutout_slot, 0.0)
             gl_uniform_mat4(model_slot, &identity)
             gl_vao_bind(batch.vao)
@@ -7282,7 +7304,8 @@ batch_for(r: *GLRenderer, m: *Model) -> *GLBatch {
     i = 0
     while i < r.batch_count {
         b = list.get_raw(r.batches, i) as *GLBatch
-        if b.vao == m.vao && core.material_equals(b.material as *Material, m.material) {
+        if b.vao == m.vao && core.material_equals(b.material as *Material, m.material) &&
+           core.model_sway_equals(b.first as *Model, m) {
             return b
         }
         i = i + 1
@@ -7342,7 +7365,8 @@ shadow_batch_for(r: *GLRenderer, m: *Model) -> *GLBatch {
     i = 0
     while i < r.shadow_batch_count {
         b = list.get_raw(r.shadow_batches, i) as *GLBatch
-        if b.vao == m.vao { return b }
+        // Its members cast alike: the same mesh, swaying alike.
+        if b.vao == m.vao && core.model_sway_equals(b.first as *Model, m) { return b }
         i = i + 1
     }
 
@@ -7380,6 +7404,7 @@ draw_opaque(r: *GLRenderer, view_projection: *Mat4, light: *Light, cam: *Camera)
         refresh_geometry(r, list.get_raw(r.models, i) as *Model)
         i = i + 1
     }
+    prepass_cutouts(r, view_projection)
 
     i = 0
     while i < count {
@@ -7431,6 +7456,130 @@ draw_opaque(r: *GLRenderer, view_projection: *Mat4, light: *Light, cam: *Camera)
     g_run_pass = false
 }
 
+// The alpha-tested depth prepass (#1185): every opaque cutout in view drawn
+// first as depth alone through the casters' program -- its pixel shader
+// drops the colour's clear texels -- a step farther than the surface, so
+// its lit draw after tests against it without writing (apply_transparency,
+// r.prepassed_draw) and each pixel of a wood of overlapping leaf cards is
+// lit once, by the card that shows, where it was lit once for every card
+// over it. The lit draw still drops a hole's texels: what is behind a hole
+// is farther than the card, so the card's fragment there passes the test,
+// and is dropped at the top of the lit shader before its lighting.
+// Left out, as on Vulkan: what is cut, wounded or damaged (the prepass
+// draws none of it), a skinned or crowd figure, and points.
+prepass_cutouts(r: *GLRenderer, view_projection: *Mat4) {
+    if r.shadow_program == 0 { return }
+    started = false
+    identity = core.mat4_ident()
+    program = r.shadow_program
+    model_slot = 0
+    instanced_slot = 0
+    skinned_slot = 0
+    cutout_slot = 0
+    sway_slot = 0
+    sway_params_slot = 0
+    wound_count_slot = 0
+    count = list.size(r.models)
+    i = 0
+    while i < count {
+        m = list.get_raw(r.models, i) as *Model
+        i = i + 1
+        if !cutout_prepassable(r, m) { continue }
+        core.model_sync_transform(m)
+        spread = m.is_instanced && core.model_instance_count(m) > 0
+        if core.frustum_culling() && !spread && !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
+            continue
+        }
+        if m.is_instanced && core.model_instance_count(m) <= 0 { continue }
+        if !started {
+            started = true
+            use_program(r, program)
+            gl_uniform_mat4(gl_uniform_location(program, "lightSpaceMatrix"), view_projection)
+            gl_uniform_int(gl_uniform_location(program, "instancePoints"), 0)
+            gl_uniform_int(gl_uniform_location(program, "instanceBillboard"), 0)
+            gl_uniform_int(gl_uniform_location(program, "textureSampler"), 0)
+            send_wind(gl_uniform_location(program, "windField"), gl_uniform_location(program, "windClock"),
+                      gl_uniform_location(program, "windDrift"))
+            model_slot = gl_uniform_location(program, "model")
+            instanced_slot = gl_uniform_location(program, "isInstanced")
+            skinned_slot = gl_uniform_location(program, "isSkinned")
+            cutout_slot = gl_uniform_location(program, "materialCutout")
+            sway_slot = gl_uniform_location(program, "swayMode")
+            sway_params_slot = gl_uniform_location(program, "swayParams")
+            wound_count_slot = gl_uniform_location(program, "woundCount")
+            gl_uniform_int(skinned_slot, 0)
+            send_clip(clip_slots_of(program), null)
+            gl_uniform_int(wound_count_slot, 0)
+            glapi.glColorMask(0, 0, 0, 0)
+            glapi.glEnable(glapi.POLYGON_OFFSET_FILL as uint32)
+            glapi.glPolygonOffset(0.0 as f32, 1.0 as f32)
+            gl_set_depth_mask(1)
+        }
+        instanced = 0
+        if m.is_instanced {
+            instanced = 1
+            sync_instances(r, m)
+            gl_uniform_mat4(model_slot, &identity)
+        } else {
+            gl_uniform_mat4(model_slot, &m.model_matrix)
+        }
+        gl_uniform_int(instanced_slot, instanced)
+        send_sway(sway_slot, sway_params_slot, m)
+        gl_vao_bind(m.vao)
+        groups = core.model_group_count(m)
+        if groups > 0 {
+            k = 0
+            while k < groups {
+                group = core.model_group(m, k)
+                material = group_material(m, group)
+                if group != null && core.surface_blend(m, material) == core.BLEND_OPAQUE {
+                    shadow_cutout(r, cutout_slot, material)
+                    set_face_culling(r, core.material_culled(material))
+                    prepass_draw(r, m, instanced, group.index_count, group.index_start * 4)
+                }
+                k = k + 1
+            }
+        } else {
+            shadow_cutout(r, cutout_slot, m.material)
+            set_face_culling(r, core.material_culled(m.material))
+            prepass_draw(r, m, instanced, core.mesh_index_count(m.mesh), 0)
+        }
+        m.prepass_stamp = r.frame_stamp
+    }
+    if !started { return }
+    glapi.glColorMask(1, 1, 1, 1)
+    glapi.glDisable(glapi.POLYGON_OFFSET_FILL as uint32)
+    gl_vao_bind(0)
+    set_face_culling(r, core.face_culling())
+    r.bound_texture = 0 - 1
+}
+
+// A cutout's indices into the prepass: a clustered stream's copies by the
+// runs the camera's frustum reaches, as its lit draw takes them, or all.
+prepass_draw(r: *GLRenderer, m: *Model, instanced: int, indices: int, byte_offset: int) {
+    if indices <= 0 { return }
+    if instanced == 1 {
+        if draw_runs(r, m, indices, byte_offset) { return }
+        gl_draw_elements_instanced(indices, byte_offset, core.model_instance_count(m))
+    } else {
+        gl_draw_elements(indices, byte_offset)
+    }
+    r.last_draw_calls = r.last_draw_calls + 1
+}
+
+// Whether the cutout prepass takes a model: opaque, cutting holes by its
+// colour's alpha, drawn through the scene's own program, and nothing about
+// it that the casters' program would draw otherwise than its lit draw.
+cutout_prepassable(r: *GLRenderer, m: *Model) -> bool {
+    if m == null || !m.visible || m.vao == 0 || !core.model_has_cutout(m) { return false }
+    if !model_in_pass(m, false) { return false }
+    if m.skeleton != null || core.model_pose_bank(m) != null || core.shader_valid(&m.shader) { return false }
+    if m.clip_on || m.wound_count > 0 || m.damage != null { return false }
+    if m.is_instanced && m.instances != null && geometry.inst_is_points(m.instances) == 1 { return false }
+    if core.model_is_impostor(m) { return false }
+    return true
+}
+
 fill_batch(r: *GLRenderer, b: *GLBatch) {
     while list.size(b.members) > b.count { list.remove(b.members, list.size(b.members) - 1) }
     geometry.inst_resize(b.instances, b.count)
@@ -7464,7 +7613,10 @@ draw_batch(r: *GLRenderer, b: *GLBatch, view_projection: *Mat4, light: *Light, c
     send_damage(r, slots, null)
     material = b.material as *Material
     apply_material(r, slots, material)
-    apply_transparency(r, slots, core.BLEND_OPAQUE)
+    // Its members share a material: a cutout's were prepassed alike.
+    r.prepassed_draw = (b.first as *Model).prepass_stamp == r.frame_stamp
+    apply_transparency(r, slots, core.BLEND_OPAQUE, material)
+    r.prepassed_draw = false
     apply_texture(r, slots, texture_for(r, material))
     apply_normal_map(r, slots, normal_for(r, material))
     apply_emissive_map(r, slots, emissive_for(r, material))
@@ -7480,6 +7632,8 @@ draw_batch(r: *GLRenderer, b: *GLBatch, view_projection: *Mat4, light: *Light, c
     gl_uniform_mat4(slots.model, &identity)
     // Its members stand still: last frame's matrix is this frame's.
     gl_uniform_mat4(slots.prev_model, &identity)
+    // They sway alike (batch_for), each copy by its own origin.
+    send_sway(slots.sway_mode, slots.sway_params, b.first as *Model)
 
     // A batch's members carry no settings of their own, so the program must not
     // still be holding the ones the model before them asked for.
@@ -7490,6 +7644,7 @@ draw_batch(r: *GLRenderer, b: *GLBatch, view_projection: *Mat4, light: *Light, c
     b.stale = false
     gl_draw_elements_instanced(core.mesh_index_count((b.first as *Model).mesh), 0, b.count)
     gl_vao_bind(0)
+    gl_set_depth_mask(1)
     r.last_draw_calls = r.last_draw_calls + 1
 }
 
@@ -7664,7 +7819,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
 
             if (blend != core.BLEND_OPAQUE) == transparent_pass {
                 apply_material(r, slots, material)
-                apply_transparency(r, slots, blend)
+                apply_transparency(r, slots, blend, material)
                 apply_texture(r, slots, texture_for(r, material))
                 apply_normal_map(r, slots, normal_for(r, material))
                 apply_emissive_map(r, slots, emissive_for(r, material))
@@ -7677,7 +7832,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
 
         if (blend != core.BLEND_OPAQUE) == transparent_pass {
             apply_material(r, slots, m.material)
-            apply_transparency(r, slots, blend)
+            apply_transparency(r, slots, blend, m.material)
             apply_texture(r, slots, texture_for(r, m.material))
             apply_normal_map(r, slots, normal_for(r, m.material))
             apply_emissive_map(r, slots, emissive_for(r, m.material))
@@ -7687,6 +7842,11 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
     if !transparent_pass { draw_levels(r, m, slots) }
 
     gl_vao_bind(0)
+    // What draws next writes its own depth.
+    if r.prepassed_draw {
+        r.prepassed_draw = false
+        gl_set_depth_mask(1)
+    }
 }
 
 texture_for(r: *GLRenderer, material: *Material) -> int {
@@ -7700,7 +7860,7 @@ texture_for(r: *GLRenderer, material: *Material) -> int {
 // SRC_ALPHA, ONE, so where flames cross they brighten; the rest by the
 // frame's own SRC_ALPHA, ONE_MINUS_SRC_ALPHA. The shader is told which, for
 // what alpha it writes (surfaceBlend).
-apply_transparency(r: *GLRenderer, slots: *ProgramSlots, blend: int) {
+apply_transparency(r: *GLRenderer, slots: *ProgramSlots, blend: int, material: *Material) {
     set_blend(r, true)
     if blend == core.BLEND_ADD {
         glapi.glBlendFunc(glapi.SRC_ALPHA as uint32, glapi.ONE as uint32)
@@ -7712,8 +7872,11 @@ apply_transparency(r: *GLRenderer, slots: *ProgramSlots, blend: int) {
         gl_set_depth_mask(0)
         set_face_culling(r, false)
     } else {
-        gl_set_depth_mask(1)
-        set_face_culling(r, core.face_culling())
+        // Over its own prepassed depth (prepass_cutouts) a cutout tests and
+        // does not write; every other opaque surface writes its own.
+        if r.prepassed_draw { gl_set_depth_mask(0) } else { gl_set_depth_mask(1) }
+        // Culled as its material says (doubleSided, #1185).
+        set_face_culling(r, core.material_culled(material))
     }
 }
 
@@ -7768,6 +7931,7 @@ set_frame_uniforms(r: *GLRenderer, slots: *ProgramSlots, view_projection: *Mat4,
     gl_uniform_vec3(slots.view_pos, cam.position.x, cam.position.y, cam.position.z)
     gl_uniform_float(slots.view_distance, core.camera_far(cam))
     gl_uniform_float(slots.caustics_time, r.scene_time)
+    send_wind(slots.wind_field, slots.wind_clock, slots.wind_drift)
     gl_uniform_float(slots.cloud_cover, r.cloud_cover)
     gl_uniform_float(slots.cloud_time, r.scene_time * r.cloud_wind)
     gl_uniform_float(slots.sky_overcast, r.sky_overcast)
@@ -8074,6 +8238,29 @@ set_model_matrix(slots: *ProgramSlots, m: *Model) {
     // And last frame's, for the motion vectors.
     previous = core.model_prev_matrix(m, sent)
     gl_uniform_mat4(slots.prev_model, &previous)
+    send_sway(slots.sway_mode, slots.sway_params, m)
+}
+
+// How the model `m` sways in the wind (core.model_set_sway, #1142); a
+// program keeps a uniform's value for the next draw, so every draw sends
+// its own, none for a model that stands still (or `m` null).
+send_sway(mode_slot: int, params_slot: int, m: *Model) {
+    if m == null || m.sway_mode == core.SWAY_NONE {
+        gl_uniform_int(mode_slot, core.SWAY_NONE)
+        return
+    }
+    gl_uniform_int(mode_slot, m.sway_mode)
+    gl_uniform_vec4(params_slot, m.sway_stiffness, m.sway_height, 0.0, 0.0)
+}
+
+// The wind's field (#1142) into the program whose uniforms these are: once
+// a frame for each program that draws what sways, the shadow's among them.
+send_wind(field_slot: int, clock_slot: int, drift_slot: int) {
+    gl_uniform_vec4(field_slot, core.wind_direction_x(), core.wind_direction_z(), core.wind_strength(),
+                    core.wind_gustiness())
+    gl_uniform_vec4(clock_slot, core.wind_clock(), core.wind_clock_previous(), 0.0, 0.0)
+    gl_uniform_vec4(drift_slot, core.wind_drift_x(), core.wind_drift_z(), core.wind_drift_previous_x(),
+                    core.wind_drift_previous_z())
 }
 
 // A model's matrix without its translation: what a point instance is

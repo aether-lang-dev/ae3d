@@ -77,6 +77,8 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int sway_mode;
+    vec4 sway;
 };
 uniform Draw draw;
 uniform DrawMaterial material;

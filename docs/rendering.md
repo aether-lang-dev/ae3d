@@ -1427,13 +1427,49 @@ lamp's faces, on both renderers. A model whose material groups differ (a
 leaf card on the trunk it hangs on) casts group by group, each with its own
 colour and threshold; a cutout caster is never merged into a shadow batch,
 which carries no material. A caster drawn through a depth proxy casts the
-proxy's whole shape, since the proxy's uvs are not the surface's. The
-depth prepass leaves cutouts out (they write their depth in the lit pass,
-where their holes are cut), so a cutout is correct with the prepass on.
+proxy's whole shape, since the proxy's uvs are not the surface's.
 
-`tests/test_alpha_mask.ae` holds the loader to the four modes and, on both
-renderers, a card whose texture is half transparent to half the shadow of
-the same card uncut (2814 of 5502 pixels on each, an M1 Pro).
+A cutout goes through an alpha-tested depth prepass on both renderers: its
+depth is drawn first by the casters' pixel shader, which drops the clear
+texels, so only what the leaf covers writes depth; its lit draw then tests
+against that depth without writing it, and each pixel of a wood of
+overlapping leaf cards is lit once, by the card that shows. On Vulkan it is
+the opaque prepass's own (`vkframe.set_prepass_cutout`, two more pipelines
+with the depth pixel shader); OpenGL, which has no opaque prepass, draws its
+cutouts' depth through the shadow program before the opaque draws
+(`prepass_cutouts`). The lit draw still drops a hole's texels at the top of
+its shader: the prepass's depth is a step farther than the surface's, so
+what is behind a hole passes the test there. Left out, on both: a cut,
+wounded or damaged model, a skinned or crowd figure, and points.
+
+`doubleSided` (false when absent) is the material's `double_sided`
+(`model_set_double_sided`): both faces drawn whatever the scene's face
+culling, in the lit pass and the prepass, so a two-sided leaf card does not
+need culling off for the whole scene. `core.material_culled(material)` is
+what both renderers cull by.
+
+`tests/test_alpha_mask.ae` holds the loader to the four modes and
+doubleSided and, on both renderers: a card whose texture is half
+transparent to half the shadow of the same card uncut (2814 of 5502 pixels
+on each, an M1 Pro); a cut card showing its kept half; a card behind it
+showing through its holes whole; on Vulkan the same frame with the prepass
+on and off; and, seen from behind with culling on, a double-sided card
+drawn and a one-sided one culled.
+
+`benchmarks/bench_cutout.ae` is a wood of 400 trees, each a 156-triangle
+branch mesh and 900 crossed leaf cards (1800 triangles), at 2560x1440 from
+45 degrees above, under a sun with shadows; the GPU's own pass times, median
+of 60 frames, M1 Pro:
+
+| | Vulkan scene pass | Vulkan shadows | OpenGL scene pass | OpenGL shadows |
+|---|---|---|---|---|
+| leaves opaque | 22.4 ms | 11.6 ms | 177.3 ms | 7.5 ms |
+| leaves cut out, before (no cutout prepass) | 117.3 ms | 9.0 ms | 180.4 ms | 9.0 ms |
+| leaves cut out, after | 30.9 ms | 9.1 ms | 60.9 ms | 10.7 ms |
+
+OpenGL has no prepass for opaque surfaces, so there the cut wood draws
+faster than the opaque one, whose every card is lit at every pixel it
+covers.
 
 ### Rain on the surfaces
 

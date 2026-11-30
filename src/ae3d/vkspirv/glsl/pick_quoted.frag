@@ -77,6 +77,8 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int sway_mode;
+    vec4 sway;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;

@@ -147,9 +147,11 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
-    char ae_pad0[8];
+    int sway_mode;
+    char ae_pad0[4];
+    float4 sway;
 };
-static_assert(sizeof(Draw) == 240, "Draw: std140");
+static_assert(sizeof(Draw) == 256, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -163,6 +165,8 @@ static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
 static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
 static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
 static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
+static_assert(__builtin_offsetof(Draw, sway_mode) == 232, "Draw.sway_mode: std140");
+static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -171,11 +175,11 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2208, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2224, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 240, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 512, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 576, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 256, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 528, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 592, "DrawBlock.wounds: std140");
 
 struct CameraBlock {
     Eye eye;

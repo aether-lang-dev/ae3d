@@ -66,7 +66,7 @@ exports (
     Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin, LitVertex, LitPlainVertex, LitVaryings, LitOut,
     LitDepthVertex, LitDepthPlainVertex, LitDepthVaryings, PickVertex, PickPlainVertex, PickVaryings,
     draw_layout, draw_count, draw_uniform, draw_capture, draw_field, draw_type, place, gl_name,
-    lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash
+    lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash, wind_push, wind_sway
 )
 
 // ── The draw's block ───────────────────────────────────────────────────
@@ -91,6 +91,11 @@ struct Draw {
     impostor: int
     // What the pick pass writes for this draw: its model's id (0: none).
     pick: int
+    // How the model sways in the wind (#1142, wind_sway): 0 not at all, 1 a
+    // tree, 2 grass, 3 cloth; sway.x its stiffness, sway.y the height its
+    // bending is measured against, in metres.
+    sway_mode: int
+    sway: vec4
 }
 
 // Its material (ae3d.core's Material, as the renderer writes it).
@@ -205,7 +210,7 @@ struct Skin {
 
 const DRAW_UNIFORMS[] = ["model", "prevModel", "lightSpaceMatrix", "isInstanced", "useInstanceColor", "instancePoints",
                          "instanceBillboard", "pointFlipbookColumns", "pointFlipbookRows", "pointLift", "isSkinned",
-                         "impostor", "pickId",
+                         "impostor", "pickId", "swayMode", "swayParams",
                          "diffuseColor", "specularColor", "metallic", "roughness", "exposure", "materialAlpha",
                          "materialCutout", "materialNormalStrength", "materialTileBreakup", "materialTileRotation",
                          "materialVariation", "materialVariationScale", "materialDetailScale", "materialDetailStrength",
@@ -227,7 +232,7 @@ const DRAW_UNIFORMS[] = ["model", "prevModel", "lightSpaceMatrix", "isInstanced"
                          "bones", "prevBoneRows"]
 const DRAW_CAPTURES[] = ["draw", "draw", "draw", "draw", "draw", "draw",
                          "draw", "draw", "draw", "draw", "draw",
-                         "draw", "draw",
+                         "draw", "draw", "draw", "draw",
                          "material", "material", "material", "material", "material", "material",
                          "material", "material", "material", "material",
                          "material", "material", "material", "material",
@@ -249,7 +254,7 @@ const DRAW_CAPTURES[] = ["draw", "draw", "draw", "draw", "draw", "draw",
                          "skin", "skin"]
 const DRAW_FIELDS[] = ["model", "prev_model", "light_space", "instanced", "instance_colour", "points",
                        "billboard", "flip_columns", "flip_rows", "lift", "skinned",
-                       "impostor", "pick",
+                       "impostor", "pick", "sway_mode", "sway",
                        "diffuse", "specular", "metallic", "roughness", "exposure", "alpha",
                        "cutout", "normal_strength", "tile_breakup", "tile_rotation",
                        "variation", "variation_scale", "detail_scale", "detail_strength",
@@ -271,7 +276,7 @@ const DRAW_FIELDS[] = ["model", "prev_model", "light_space", "instanced", "insta
                        "bones", "prev_rows"]
 const DRAW_TYPES[] = ["mat4", "mat4", "mat4", "int", "int", "int",
                       "int", "int", "int", "float", "int",
-                      "int", "int",
+                      "int", "int", "int", "vec4",
                       "vec3", "vec3", "float", "float", "float", "float",
                       "float", "float", "float", "float",
                       "float", "float", "float", "float",
@@ -291,7 +296,7 @@ const DRAW_TYPES[] = ["mat4", "mat4", "mat4", "int", "int", "int",
                       "int", "vec4[96]", "vec4[4]", "float",
                       "int", "vec4[4]", "vec4", "float",
                       "mat4[96]", "vec4[288]"]
-const DRAW_COUNT = 89
+const DRAW_COUNT = 91
 
 draw_count() -> int { return DRAW_COUNT }
 draw_type(k: int) -> string { return DRAW_TYPES[k] }
@@ -339,6 +344,8 @@ fn draw_offset(k: int) -> int {
         if f == "lift" { return offsetof(Draw, lift) }
         if f == "skinned" { return offsetof(Draw, skinned) }
         if f == "pick" { return offsetof(Draw, pick) }
+        if f == "sway_mode" { return offsetof(Draw, sway_mode) }
+        if f == "sway" { return offsetof(Draw, sway) }
         return offsetof(Draw, impostor)
     }
     if c == "material" { return material_offset(f) }
@@ -1112,6 +1119,98 @@ cloud_shadow(world_pos: vec3, cover: float, cloud_sun: vec3, t: float) -> float 
     up = (1400.0 + (2600.0 - 1400.0) * 0.35 - world_pos.y) / max(sun.y, 0.05)
     at = xz(world_pos) + xz(sun) * up
     return 1.0 - 0.65 * cloud_coverage(at, cover, t)
+}
+
+// ── The wind (#1142) ───────────────────────────────────────────────────
+//
+// One field over the world (WorldState): wind.xy the way it blows on the
+// ground (unit, x and z), wind.z its speed in metres a second, wind.w its
+// gustiness (0 a steady push, 1 gusts from calm to twice the mean);
+// wind_clock.x and .y the wind's seconds this frame and last, wind_drift
+// how far the gusts have travelled down the wind this frame (xy) and last
+// (zw), in metres. A model sways by it in the vertex stage of every pass
+// that draws it -- the camera's, the depth prepass, the sun's cascades,
+// the lamps' faces, the pick -- through the one function below, so its
+// shadow and its depth are where its surface is; last frame's sway, from
+// last frame's clock and drift, is its motion vector.
+//
+// The seconds wrap at WIND_PERIOD (core.wind_advance) and every
+// oscillator's rate is a whole number of turns in that period, so the
+// wrap is seamless; the drift wraps at GUST_PERIOD metres, a whole number
+// of the gust noise's tiles. A clock that grew for good would leave a float's
+// sine a tenth of a radian coarse after a day.
+
+// The push at a ground point: the speed over 10 m/s (a fresh breeze leans
+// a tree as its stiffness says), scaled by the gusts there -- a value noise
+// of 16 m cells, scrolled down the wind by the drift -- so a gust is seen
+// crossing a field and a wood. One noise: it runs for every vertex of
+// every swaying copy in every pass, twice in the camera's (now and last
+// frame), and a second octave cost a wood of 1.4 million leaf vertices
+// a third more of its frame.
+@quotable
+wind_push(at: vec2, wind: vec4, drift: vec2) -> float {
+    if wind.z <= 0.0 {
+        return 0.0
+    }
+    gust = cloud_noise2((at - drift) * (1.0 / 16.0), 6144.0, 91.0)
+    return wind.z * 0.1 * (1.0 - wind.w + wind.w * 2.0 * gust)
+}
+
+// How far the vertex at world position `p` of a model standing at `origin`
+// moves in the wind (mode: 1 a tree, 2 grass, 3 cloth; sway.x its
+// stiffness, 1 for an ordinary tree, sway.y the height in metres its
+// bending is measured against). `cutout` is the draw's material's: a
+// tree's alpha-cutout leaf cards flutter where its trunk only bends. The
+// phase is the origin's, so the copies of an instanced wood do not sway as
+// one.
+@quotable
+wind_sway(p: vec3, origin: vec3, mode: int, sway: vec4, cutout: float, wind: vec4, t: float, drift: vec2) -> vec3 {
+    if mode == 0 || wind.z <= 0.0 {
+        return splat3(0.0)
+    }
+    dir = vec2(wind.x, wind.y)
+    across = vec2(0.0 - wind.y, wind.x)
+    push = wind_push(xz(origin), wind, drift) / max(sway.x, 0.05)
+    phase = cloud_hash(vec3(floor(origin.x * 8.0), floor(origin.z * 8.0), 17.0)) * 6.2831853
+    reach = max(sway.y, 0.01)
+    rise = max(p.y - origin.y, 0.0)
+    h = min(rise / reach, 1.5)
+    if mode == 1 {
+        // The trunk bends from its foot, its top furthest (the square of the
+        // height); it rocks about the lean, and a little across it.
+        bend = h * h * push * reach * 0.06
+        lean = bend * (1.0 + 0.3 * sin(t * (6.283185307179586 * 225.0 / 1024.0) + phase))
+        side = bend * 0.25 * sin(t * (6.283185307179586 * 317.0 / 1024.0) + phase * 1.7)
+        // The leaves flutter on top of it, each vertex at its own phase,
+        // the more the higher and the further out from the trunk.
+        leafy = 0.2 + 0.8 * step(0.0001, cutout)
+        outward = min(length_v2(xz(p) - xz(origin)) / (reach * 0.35), 1.0)
+        flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward)
+        // Three rates, each a whole number of turns in the clock's period.
+        spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3
+        shake = vec3(sin(t * (6.283185307179586 * 2867.0 / 1024.0) + spot),
+                     sin(t * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7),
+                     cos(t * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter
+        drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1)
+        return vec3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake
+    } else if mode == 2 {
+        // A blade bends at its tip and stays put at its root, never further
+        // than nine tenths of its height; it bobs as the gusts pass.
+        tip = h * h
+        lean = min(push * 0.5, 0.9) * reach * tip *
+               (0.75 + 0.25 * sin(t * (6.283185307179586 * 921.0 / 1024.0) + phase + dot_v2(xz(origin), dir) * 0.35))
+        drop = lean * lean * 0.5 / max(rise, reach * 0.1)
+        return vec3(dir.x * lean, 0.0 - drop, dir.y * lean)
+    }
+    // Cloth hangs from its origin (a banner's pole top, a line's peg): the
+    // further from it, the more it streams down the wind and the more a
+    // ripple running out from the fixing throws it across.
+    away = length_v3(p - origin)
+    w = min(away / reach, 1.0)
+    stream = 0.15 * push * reach * w
+    ripple = 0.07 * reach * w * (0.3 + push) *
+             sin(away * (6.2831853 / max(reach * 0.6, 0.05)) - t * (6.283185307179586 * 1638.0 / 1024.0) + phase)
+    return vec3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple)
 }
 
 @quotable
@@ -2681,7 +2780,7 @@ clip_limb_of(joints: vec4, weights: vec4, skinned: int, joints0: int, joints1: i
 }
 
 // A model's vertex: VERTEX_DEFAULT's main, in its order.
-lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
+lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
     s = vertex("lit_vertex") quote | v: LitVertex | {
         clip_limb = clip_limb_of(v.joints, v.weights, draw.skinned, cut.joints0, cut.joints1, cut.joints2)
         mask_uv = if (v.mask_uv.x < -0.5) { v.uv } else { v.mask_uv }
@@ -2755,12 +2854,26 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
         if draw.instanced != 0 && draw.points != 0 {
             prev_model_matrix = model_matrix
         }
-        frag_pos = xyz(mul(model_matrix, posed))
+        frag_pos0 = xyz(mul(model_matrix, posed))
+        frag_pos = frag_pos0
+        clip_now0 = mul(mul_m4(eye.view_projection, model_matrix), posed)
+        clip_now = clip_now0
+        clip_prev0 = mul(mul_m4(eye.prev_view_projection, prev_model_matrix), posed_prev)
+        clip_prev = clip_prev0
+        // The wind (wind_sway): where it is now, and where it was last frame
+        // by last frame's clock, for the motion vector.
+        if draw.sway_mode != 0 {
+            frag_pos = frag_pos0 + wind_sway(frag_pos0, xyz(m4_col(model_matrix, 3)), draw.sway_mode, draw.sway,
+                                             material.cutout, world.wind, world.wind_clock.x, xy(world.wind_drift))
+            clip_now = mul(eye.view_projection, vec4(frag_pos, 1.0))
+            was = xyz(mul(prev_model_matrix, posed_prev))
+            was_swayed = was + wind_sway(was, xyz(m4_col(prev_model_matrix, 3)), draw.sway_mode, draw.sway, material.cutout,
+                                         world.wind, world.wind_clock.y, vec2(world.wind_drift.z, world.wind_drift.w))
+            clip_prev = mul(eye.prev_view_projection, vec4(was_swayed, 1.0))
+        }
         normal_out = normalize(mul_m3(model_matrix, posed_normal))
         instance_colour = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         light_space = mul(draw.light_space, vec4(frag_pos, 1.0))
-        clip_now = mul(mul_m4(eye.view_projection, model_matrix), posed)
-        clip_prev = mul(mul_m4(eye.prev_view_projection, prev_model_matrix), posed_prev)
         return LitVaryings { position: clip_now, fragTexCoord: tex_coord, Normal: normal_out, FragPos: frag_pos,
                              InstanceColor: instance_colour, FragPosLightSpace: light_space, Occlusion: v.occlusion,
                              ClipNow: clip_now, ClipPrev: clip_prev, BindPos: v.position, ClipLimb: clip_limb,
@@ -2768,12 +2881,13 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
     }
     place(s)
     vertex_hand_on(s)
+    gpu.hand_on(s, "wind_sway", "p")
     return s
 }
 
 // The same for the plain pipelines (VERTEX_DEFAULT with AE3D_UNSKINNED):
 // no skin stream, its joints and weights none and its mask's uv (-1, -1).
-lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
+lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
     s = vertex("lit_plain_vertex") quote | v: LitPlainVertex | {
         clip_limb = clip_limb_of(splat4(0.0), splat4(0.0), draw.skinned, cut.joints0, cut.joints1, cut.joints2)
         mask_uv = if (splat2(-1.0).x < -0.5) { v.uv } else { splat2(-1.0) }
@@ -2849,12 +2963,26 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
         if draw.instanced != 0 && draw.points != 0 {
             prev_model_matrix = model_matrix
         }
-        frag_pos = xyz(mul(model_matrix, posed))
+        frag_pos0 = xyz(mul(model_matrix, posed))
+        frag_pos = frag_pos0
+        clip_now0 = mul(mul_m4(eye.view_projection, model_matrix), posed)
+        clip_now = clip_now0
+        clip_prev0 = mul(mul_m4(eye.prev_view_projection, prev_model_matrix), posed_prev)
+        clip_prev = clip_prev0
+        // The wind (wind_sway): where it is now, and where it was last frame
+        // by last frame's clock, for the motion vector.
+        if draw.sway_mode != 0 {
+            frag_pos = frag_pos0 + wind_sway(frag_pos0, xyz(m4_col(model_matrix, 3)), draw.sway_mode, draw.sway,
+                                             material.cutout, world.wind, world.wind_clock.x, xy(world.wind_drift))
+            clip_now = mul(eye.view_projection, vec4(frag_pos, 1.0))
+            was = xyz(mul(prev_model_matrix, posed_prev))
+            was_swayed = was + wind_sway(was, xyz(m4_col(prev_model_matrix, 3)), draw.sway_mode, draw.sway, material.cutout,
+                                         world.wind, world.wind_clock.y, vec2(world.wind_drift.z, world.wind_drift.w))
+            clip_prev = mul(eye.prev_view_projection, vec4(was_swayed, 1.0))
+        }
         normal_out = normalize(mul_m3(model_matrix, posed_normal))
         instance_colour = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         light_space = mul(draw.light_space, vec4(frag_pos, 1.0))
-        clip_now = mul(mul_m4(eye.view_projection, model_matrix), posed)
-        clip_prev = mul(mul_m4(eye.prev_view_projection, prev_model_matrix), posed_prev)
         return LitVaryings { position: clip_now, fragTexCoord: tex_coord, Normal: normal_out, FragPos: frag_pos,
                              InstanceColor: instance_colour, FragPosLightSpace: light_space, Occlusion: v.occlusion,
                              ClipNow: clip_now, ClipPrev: clip_prev, BindPos: v.position, ClipLimb: clip_limb,
@@ -2862,6 +2990,7 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
     }
     place(s)
     vertex_hand_on(s)
+    gpu.hand_on(s, "wind_sway", "p")
     return s
 }
 
@@ -2901,7 +3030,7 @@ struct LitDepthVaryings {
     fragTexCoord: vec2
 }
 
-lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
+lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
     s = vertex("lit_depth_vertex") quote | v: LitDepthVertex | {
         clip_limb = clip_limb_of(v.joints, v.weights, draw.skinned, cut.joints0, cut.joints1, cut.joints2)
         model_matrix0 = if (draw.instanced != 0) { mul_m4(draw.model, v.instance_model) } else { draw.model }
@@ -2937,15 +3066,24 @@ lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
                               mul_fm4(v.weights.w, skin.bones[int_of(v.joints.w)]))
             posed = mul(skin_now, posed0)
         }
-        return LitDepthVaryings { position: mul(mul_m4(draw.light_space, model_matrix), posed), BindPos: v.position,
-                                  ClipLimb: clip_limb, fragTexCoord: v.uv }
+        placed_at = mul(mul_m4(draw.light_space, model_matrix), posed)
+        // The wind, as the lit pass sways the surface (wind_sway): its shadow
+        // and its prepassed depth where it is drawn.
+        if draw.sway_mode != 0 {
+            world_pos0 = xyz(mul(model_matrix, posed))
+            world_pos = world_pos0 + wind_sway(world_pos0, xyz(m4_col(model_matrix, 3)), draw.sway_mode, draw.sway,
+                                               material.cutout, world.wind, world.wind_clock.x, xy(world.wind_drift))
+            placed_at = mul(draw.light_space, vec4(world_pos, 1.0))
+        }
+        return LitDepthVaryings { position: placed_at, BindPos: v.position, ClipLimb: clip_limb, fragTexCoord: v.uv }
     }
     place(s)
     vertex_hand_on(s)
+    gpu.hand_on(s, "wind_sway", "p")
     return s
 }
 
-lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
+lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
     s = vertex("lit_depth_plain_vertex") quote | v: LitDepthPlainVertex | {
         clip_limb = clip_limb_of(splat4(0.0), splat4(0.0), draw.skinned, cut.joints0, cut.joints1, cut.joints2)
         model_matrix0 = if (draw.instanced != 0) { mul_m4(draw.model, v.instance_model) } else { draw.model }
@@ -2983,11 +3121,20 @@ lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader
                               mul_fm4(weights.w, skin.bones[int_of(joints.w)]))
             posed = mul(skin_now, posed0)
         }
-        return LitDepthVaryings { position: mul(mul_m4(draw.light_space, model_matrix), posed), BindPos: v.position,
-                                  ClipLimb: clip_limb, fragTexCoord: v.uv }
+        placed_at = mul(mul_m4(draw.light_space, model_matrix), posed)
+        // The wind, as the lit pass sways the surface (wind_sway): its shadow
+        // and its prepassed depth where it is drawn.
+        if draw.sway_mode != 0 {
+            world_pos0 = xyz(mul(model_matrix, posed))
+            world_pos = world_pos0 + wind_sway(world_pos0, xyz(m4_col(model_matrix, 3)), draw.sway_mode, draw.sway,
+                                               material.cutout, world.wind, world.wind_clock.x, xy(world.wind_drift))
+            placed_at = mul(draw.light_space, vec4(world_pos, 1.0))
+        }
+        return LitDepthVaryings { position: placed_at, BindPos: v.position, ClipLimb: clip_limb, fragTexCoord: v.uv }
     }
     place(s)
     vertex_hand_on(s)
+    gpu.hand_on(s, "wind_sway", "p")
     return s
 }
 
@@ -3059,7 +3206,7 @@ struct PickVaryings {
     Instance: float
 }
 
-pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
+pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
     s = vertex("pick_vertex") quote | v: PickVertex | {
         clip_limb = clip_limb_of(v.joints, v.weights, draw.skinned, cut.joints0, cut.joints1, cut.joints2)
         model_matrix = if (draw.instanced != 0) { mul_m4(draw.model, v.instance_model) } else { draw.model }
@@ -3074,19 +3221,28 @@ pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
             posed = mul(skin_now, posed0)
             posed_normal = mul_m3(skin_now, v.normal)
         }
-        frag_pos = xyz(mul(model_matrix, posed))
+        frag_pos0 = xyz(mul(model_matrix, posed))
+        frag_pos = frag_pos0
+        clip_now0 = mul(mul_m4(eye.view_projection, model_matrix), posed)
+        clip_now = clip_now0
+        // The wind, as the lit pass sways it: what is picked is what is seen.
+        if draw.sway_mode != 0 {
+            frag_pos = frag_pos0 + wind_sway(frag_pos0, xyz(m4_col(model_matrix, 3)), draw.sway_mode, draw.sway,
+                                             material.cutout, world.wind, world.wind_clock.x, xy(world.wind_drift))
+            clip_now = mul(eye.view_projection, vec4(frag_pos, 1.0))
+        }
         normal_out = normalize(mul_m3(model_matrix, posed_normal))
-        clip_now = mul(mul_m4(eye.view_projection, model_matrix), posed)
         return PickVaryings { position: clip_now, fragTexCoord: v.uv, Normal: normal_out, FragPos: frag_pos,
                               BindPos: v.position, ClipLimb: clip_limb, Instance: float_of(instance_index()) }
     }
     place(s)
     vertex_hand_on(s)
+    gpu.hand_on(s, "wind_sway", "p")
     return s
 }
 
 // The plain pipelines' (no skin stream): its joints and weights none.
-pick_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
+pick_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
     s = vertex("pick_plain_vertex") quote | v: PickPlainVertex | {
         clip_limb = clip_limb_of(splat4(0.0), splat4(0.0), draw.skinned, cut.joints0, cut.joints1, cut.joints2)
         model_matrix = if (draw.instanced != 0) { mul_m4(draw.model, v.instance_model) } else { draw.model }
@@ -3103,14 +3259,23 @@ pick_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye) -> *GpuShader {
             posed = mul(skin_now, posed0)
             posed_normal = mul_m3(skin_now, v.normal)
         }
-        frag_pos = xyz(mul(model_matrix, posed))
+        frag_pos0 = xyz(mul(model_matrix, posed))
+        frag_pos = frag_pos0
+        clip_now0 = mul(mul_m4(eye.view_projection, model_matrix), posed)
+        clip_now = clip_now0
+        // The wind, as the lit pass sways it: what is picked is what is seen.
+        if draw.sway_mode != 0 {
+            frag_pos = frag_pos0 + wind_sway(frag_pos0, xyz(m4_col(model_matrix, 3)), draw.sway_mode, draw.sway,
+                                             material.cutout, world.wind, world.wind_clock.x, xy(world.wind_drift))
+            clip_now = mul(eye.view_projection, vec4(frag_pos, 1.0))
+        }
         normal_out = normalize(mul_m3(model_matrix, posed_normal))
-        clip_now = mul(mul_m4(eye.view_projection, model_matrix), posed)
         return PickVaryings { position: clip_now, fragTexCoord: v.uv, Normal: normal_out, FragPos: frag_pos,
                               BindPos: v.position, ClipLimb: clip_limb, Instance: float_of(instance_index()) }
     }
     place(s)
     vertex_hand_on(s)
+    gpu.hand_on(s, "wind_sway", "p")
     return s
 }
 

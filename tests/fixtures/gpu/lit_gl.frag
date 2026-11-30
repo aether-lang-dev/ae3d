@@ -90,6 +90,8 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int sway_mode;
+    vec4 sway;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -108,6 +110,9 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
+    vec4 wind;
+    vec4 wind_clock;
+    vec4 wind_drift;
 };
 struct Damage {
     int on;
