@@ -44,7 +44,7 @@ import ae3d.metrics
 
 exports (
     Kind, Item, kind_read, kind_free, kind_error, kind_mass, kind_two_handed, kind_sockets,
-    item_new, item_free, carry, hold, draw, sheathe, swing, swing_at, swing_over, swinging, swing_rate, strike_at,
+    item_new, item_free, carry, hold, draw, sheathe, swing, swing_at, swing_over, swinging, swing_rate, hold_inertia_ratio, strike_at,
     aim, aim_off, aiming, front_of, ready, readied, READY_AIM, READY_HIGH, READY_LOW, sight_line, butt_point,
     held, carried, phase_of, holder_of, main_hand, object_of, grip_point, off_grip_point, edge_points, handle_axis,
     hits, hit_object, hit_ragdoll, hit_point, hit_kind, hit_bone, hit_velocity, hit_depth, hit_item, HIT_BODY, HIT_STATIC, HIT_OBJECT, HIT_ITEM, swing_stop, swing_ready, sweep_seconds, sweeps,
@@ -283,6 +283,14 @@ struct Item {
     high_now: float
     high_rate: float
     paced: bool                    // held at its gait's ready (`gait run`), not aimed: on its aim frame with no trunk aim and no look (pace_step)
+    bend_takes: ptr                // ptr[BEND_TAKES]: takes whose mean main elbow bend is known (stride_bend), and the means (float[])
+    bend_means: ptr
+    bend_count: int
+    bend_next: int                 // the slot the next take's mean goes in once all are filled
+    bend_side: int                 // the arm they are of
+    cycle_w: ptr                   // ptr[CYCLE_POSES]: the gait's cycle sampled (world poses) while a ready is fitted over it (fit_ready), else null
+    cycle_bend: ptr                // float[CYCLE_POSES]: the main elbow's bend in each, less their mean
+    cycle_n: int
 }
 
 var g_error: string = ""
@@ -643,6 +651,8 @@ item_free(it: *Item) {
     if it.work != null { pose.release(it.work) }
     if it.clip_pose != null { pose.release(it.clip_pose) }
     if it.clip_work != null { pose.release(it.clip_work) }
+    if it.bend_takes != null { free(it.bend_takes) }
+    if it.bend_means != null { free(it.bend_means) }
     heap.free(it)
 }
 
@@ -889,8 +899,11 @@ raise(it: *Item) -> bool {
         it.lowering = false
         it.out_at = at
         it.out_turn = turn
-        fit_ready(it, READY_LOW)
-        fit_ready(it, READY_HIGH)
+        // At its gait's ready, that ready alone (fitted over the gait's
+        // cycle, each costs its cycle's poses); the other is fitted when
+        // asked (ready_out_step).
+        if !it.paced || goal < 0.0 { fit_ready(it, READY_LOW) }
+        if !it.paced || goal > 0.0 { fit_ready(it, READY_HIGH) }
         it.fit_goal = goal
     } else {
         settle_onto(it, j, at, turn)
@@ -1098,6 +1111,141 @@ ready_out_step(it: *Item) {
     q = core.quat_rotate(low * it.low_arms, it.low_axis)
     it.aim_at = core.v3_add(core.v3_add(it.low_pivot, core.quat_apply(q, core.v3_sub(drawn_in, it.low_pivot))), core.v3_mul(it.low_push, low))
     it.aim_turn = core.quat_normalize(core.quat_mul(q, it.out_turn))
+    // As far as it is at either ready: not readied's (high less low), which
+    // passes through none going from the one to the other.
+    stride_sway(it, greater(low, high))
+}
+
+// The gait's own elbow flexion on the held arms (docs/motion/holds.md,
+// stage 2), `on` of it: the main elbow's bend as the clip has it now
+// (animator.pose_unheld) less its stride's mean (stride_bend), times the
+// arm's inertia ratio with and without the item (hold_inertia_ratio), turns
+// the item's frame about the main elbow as drawn last (its hinge), so the
+// arms flex with the stride, the less the heavier the item, and the hands
+// are put back on its handles by the hold. Moved, not turned: the ready's
+// muzzle is the posture's, the wrists keep it. The trunk's bounce, lean and
+// turn carry it already (its frame is on the aim joint).
+stride_sway(it: *Item, on: float) {
+    if on <= 0.0 { return }
+    a = it.animator as *Animator
+    h = animator.hands(a)
+    if h == null || it.aim_joint < 0 || it.work == null { return }
+    known, mean = stride_bend(it)
+    if !known { return }
+    angle = (ikrig.hands_bend_in(h, animator.pose_unheld(a), it.side) - mean) * hold_inertia_ratio(it) * on
+    if core.abs_of(angle) < 0.000001 { return }
+    k = it.kind as *Kind
+    r = animator.rig(a)
+    w = it.work
+    pose.world(r, animator.pose_now(a), w)
+    j = it.aim_joint
+    jq = pose.rotation(w, j)
+    jt = pose.translation(w, j)
+    back = core.quat_conjugate(jq)
+    shoulder = core.quat_apply(back, core.v3_sub(pose.translation(w, pose.human(r, pose.UPPERARM_L + it.side * 4)), jt))
+    elbow = core.quat_apply(back, core.v3_sub(pose.translation(w, pose.human(r, pose.LOWERARM_L + it.side * 4)), jt))
+    grip = core.v3_add(it.aim_at, core.quat_apply(it.aim_turn, core.v3_mul(grip_on_handle(k), unit_of(r))))
+    it.aim_at = core.v3_add(it.aim_at, flexed_by(shoulder, elbow, grip, angle))
+}
+
+// Takes an item keeps the main elbow's mean bend of at once (stride_bend):
+// a cache, its size trading memory against a take read again.
+const BEND_TAKES = 16
+// The most takes read as playing at once: more than a 2D blend's corners
+// and the state it fades from weigh together.
+const PLAYING_MOST = 16
+
+// The main elbow's mean bend over the takes its holder's graph plays now
+// (animator.takes_playing), each take's mean over its frames (an additive
+// layer's reference pose is its take's own: here the stride's mean), the
+// takes weighted as they play; false for none (a pose: no stride).
+stride_bend(it: *Item) -> (bool, float) {
+    a = it.animator as *Animator
+    h = animator.hands(a)
+    if h == null { return false, 0.0 }
+    if it.bend_takes == null {
+        it.bend_takes = calloc(BEND_TAKES + PLAYING_MOST, 8)
+        it.bend_means = calloc(BEND_TAKES + PLAYING_MOST, 8)
+    }
+    if it.bend_side != it.side {
+        it.bend_count = 0
+        it.bend_side = it.side
+    }
+    tk = it.bend_takes as ptr[]
+    mn = it.bend_means as float[]
+    // The playing takes after the cache's slots.
+    n = animator.takes_playing(a, it.bend_takes + BEND_TAKES * 8, it.bend_means + BEND_TAKES * 8, PLAYING_MOST)
+    if n == 0 { return false, 0.0 }
+    sum = 0.0
+    weight = 0.0
+    i = 0
+    while i < n {
+        t = tk[BEND_TAKES + i]
+        share = mn[BEND_TAKES + i]
+        mean = 0.0
+        c = 0
+        found = false
+        while c < it.bend_count && !found {
+            if tk[c] == t {
+                mean = mn[c]
+                found = true
+            }
+            c = c + 1
+        }
+        if !found {
+            mean = take_bend(it, t as *Take)
+            slot = it.bend_count
+            if slot >= BEND_TAKES {
+                slot = it.bend_next
+                it.bend_next = (it.bend_next + 1) % BEND_TAKES
+            } else {
+                it.bend_count = it.bend_count + 1
+            }
+            tk[slot] = t
+            mn[slot] = mean
+        }
+        sum = sum + mean * share
+        weight = weight + share
+        i = i + 1
+    }
+    if weight <= 0.0 { return false, 0.0 }
+    return true, sum / weight
+}
+
+// The main elbow's mean bend over take `t`'s frames (its last left out of
+// a loop's: it is its first again).
+take_bend(it: *Item, t: *Take) -> float {
+    a = it.animator as *Animator
+    r = animator.rig(a)
+    h = animator.hands(a)
+    n = clips.frames(t)
+    if clips.looping(t) && n > 1 { n = n - 1 }
+    if n <= 0 { return 0.0 }
+    local = pose.new(r)
+    sum = 0.0
+    f = 0
+    while f < n {
+        clips.sample_frame(t, r, f, local)
+        sum = sum + ikrig.hands_bend_in(h, local, it.side)
+        f = f + 1
+    }
+    pose.release(local)
+    return sum / (n as float)
+}
+
+// The share of a held arm's swing it keeps with the item in its hand: the
+// arm's moment of inertia about the shoulder without the item over with it
+// (driven by the same shoulder torque, a pendulum's swing goes as the
+// inverse of its moment), each the arm's own (ARM_INERTIA) and the item's
+// mass at its centre's reach from the shoulder (the arm's reach to the palm
+// and the centre's from the grip), shared by both arms where both hold it.
+hold_inertia_ratio(it: *Item) -> float {
+    k = it.kind as *Kind
+    reach = ARM_REACH + core.v3_len(core.v3_sub(k.centre, grip_on_handle(k)))
+    arms = 1.0
+    if kind_two_handed(k) || off_held(it) || k.off && it.paced { arms = 2.0 }
+    own = arms * ARM_INERTIA
+    return own / (own + k.mass * reach * reach)
 }
 
 // The main side's shoulder pocket as `w` (the rig's space) has the figure:
@@ -1282,46 +1430,230 @@ fit_ready(it: *Item, how: int) {
         // 57 degrees under level (test_hold_pistol; 50 so).
         most = LOW_OUT
         if it.paced {
-            ahead_way = ikrig.dir_to_ground(r, core.quat_apply(turn, k.front))
-            if core.v3_len(ahead_way) > 0.000001 {
-                ahead_way = core.v3_normalize(ahead_way)
-                most = core.clampf(LOW_OUT + core.atan2_of(ahead_way.y, core.sqrt_of(ahead_way.x * ahead_way.x + ahead_way.z * ahead_way.z)), 0.0, LOW_OUT)
+            // At its gait's ready, fitted over the gait's cycle, not the one
+            // pose the run is at as it is asked: so fitted, the run's lean
+            // and bounce took the support arm past the wrist's range
+            // (test_hold_pistol, 21 degrees to the thumb). Its muzzle LOW_OUT
+            // under level as the cycle's trunk carries it on the mean.
+            cycle_sample(it, r, h)
+            most = core.clampf(LOW_OUT + cycle_pitch(it, r, j), 0.0, LOW_OUT)
+            // Drawn in toward the chest, compressed, as far as the arms
+            // stay out of it through the cycle (fit_run_low).
+            if fit_run_low(it, r, h, w, j, most, face, unit) {
+                cycle_release(it)
+                return
             }
         }
         it.low_arms = low_turn_most(it, r, h, w, origin, turn, unit, shoulder, left, face, forward, most)
         it.low_push = core.quat_apply(back, core.v3_mul(face, low_push_least(it, r, h, w, origin, turn, unit, shoulder, left, it.low_arms, face, forward)))
+        cycle_release(it)
         return
     }
+    // At its gait's ready (`gait run high`), fitted over the gait's cycle
+    // as the low is.
+    if it.paced { cycle_sample(it, r, h) }
     // In toward the sternum as far as both hands hold it with their wrists
     // within their easy range, their arms clear of the trunk and of each
     // other (held_out_fits), on the line from the chest's flesh out to the
     // aim, searched from the chest outward; none, aimed.
     face = core.v3_normalize(core.quat_apply(jq, it.out_face))
     chest = high_out_origin(it, r, h, w, j, turn, face, unit)
+    found, u = nearest_in(it, r, h, w, j, chest, origin, turn, unit)
+    if !found { u = 1.0 }
+    it.high_at = core.quat_apply(back, core.v3_sub(core.v3_lerp(chest, origin, u), jt))
+    cycle_release(it)
+}
+
+// The share of the way from `near` (the nearest in the item may come) out
+// to `far` at which it first fits both hands (ready_fits), turned `turn`
+// (the rig's space, the pose `w`): searched from `near` outward in
+// HIGH_TRIES steps, then halved; false where none does.
+nearest_in(it: *Item, r: *pose.Rig, h: *Hands, w: ptr, j: int, near: Vec3, far: Vec3, turn: Quat, unit: float) -> (bool, float) {
+    if ready_fits(it, r, h, w, j, near, turn, unit) { return true, 0.0 }
     lo = 0.0
     hi = 1.0
-    if !held_out_fits(it, r, h, w, chest, turn, unit) {
-        n = 1
-        found = false
-        while n <= HIGH_TRIES && !found {
-            u = (n as float) / (HIGH_TRIES as float)
-            if held_out_fits(it, r, h, w, core.v3_lerp(chest, origin, u), turn, unit) {
-                found = true
-                hi = u
-                lo = u - 1.0 / (HIGH_TRIES as float)
-            }
+    n = 1
+    found = false
+    while n <= HIGH_TRIES && !found {
+        u = (n as float) / (HIGH_TRIES as float)
+        if ready_fits(it, r, h, w, j, core.v3_lerp(near, far, u), turn, unit) {
+            found = true
+            hi = u
+            lo = u - 1.0 / (HIGH_TRIES as float)
+        }
+        n = n + 1
+    }
+    if !found { return false, 1.0 }
+    span = core.v3_len(core.v3_sub(far, near))
+    while (hi - lo) * span > FIT_RESOLUTION * unit {
+        mid = (lo + hi) * 0.5
+        if ready_fits(it, r, h, w, j, core.v3_lerp(near, far, mid), turn, unit) { hi = mid } else { lo = mid }
+    }
+    return true, hi
+}
+
+// Metres a ready's search (nearest_in) halves down to. What it finds always
+// fits (the fitting side is kept): this is only how much nearer in it might
+// have come, a millimetre, under a hand's hold on its grip (5 mm, #925).
+const FIT_RESOLUTION = 0.001
+
+// Whether a ready's frame (`origin`, `turn`, the rig's space as the pose
+// `w` has the figure) fits both hands (held_out_fits): on `w` alone, or,
+// fitted over the gait's cycle (cycle_sample), on the aim joint `j` in each
+// of its poses with the gait's own elbow flexion on the held arm
+// (cycle_fits).
+ready_fits(it: *Item, r: *pose.Rig, h: *Hands, w: ptr, j: int, origin: Vec3, turn: Quat, unit: float) -> bool {
+    if it.cycle_n <= 0 { return held_out_fits(it, r, h, w, origin, turn, unit) }
+    jq = pose.rotation(w, j)
+    back = core.quat_conjugate(jq)
+    at = core.quat_apply(back, core.v3_sub(origin, pose.translation(w, j)))
+    return cycle_fits(it, r, h, j, at, core.quat_normalize(core.quat_mul(back, turn)), unit)
+}
+
+// Poses a gait's cycle is sampled at for a ready fitted over it
+// (cycle_sample): a stride's trunk and arm motion is in its first harmonics
+// (the arms swing once a cycle, the trunk bounces and turns twice, once a
+// step), and eight poses a cycle put four on each step's bounce.
+const CYCLE_POSES = 8
+
+// The cycle of what its holder's graph plays now sampled (CYCLE_POSES
+// poses, the world's of the graph's own, animator.state_sample) into
+// cycle_w, with its main elbow's bend in each less their mean (the stride's
+// own flexion, what stride_sway adds on the held arms) into cycle_bend.
+cycle_sample(it: *Item, r: *pose.Rig, h: *Hands) {
+    cycle_release(it)
+    a = it.animator as *Animator
+    s = animator.current(a)
+    it.cycle_w = calloc(CYCLE_POSES, 8)
+    it.cycle_bend = calloc(CYCLE_POSES, 8)
+    ws = it.cycle_w as ptr[]
+    bs = it.cycle_bend as float[]
+    local = pose.new(r)
+    mean = 0.0
+    i = 0
+    while i < CYCLE_POSES {
+        animator.state_sample(a, s, animator.cycle_time(a, s, (i as float) / (CYCLE_POSES as float)), local)
+        ws[i] = pose.new(r)
+        pose.world(r, local, ws[i])
+        bs[i] = ikrig.hands_bend_in(h, local, it.side)
+        mean = mean + bs[i]
+        i = i + 1
+    }
+    mean = mean / (CYCLE_POSES as float)
+    i = 0
+    while i < CYCLE_POSES {
+        bs[i] = bs[i] - mean
+        i = i + 1
+    }
+    pose.release(local)
+    it.cycle_n = CYCLE_POSES
+}
+
+cycle_release(it: *Item) {
+    if it.cycle_w == null { return }
+    ws = it.cycle_w as ptr[]
+    i = 0
+    while i < it.cycle_n {
+        pose.release(ws[i])
+        i = i + 1
+    }
+    free(it.cycle_w)
+    free(it.cycle_bend)
+    it.cycle_w = null
+    it.cycle_bend = null
+    it.cycle_n = 0
+}
+
+// The aimed frame's muzzle over level (radians, under it below 0) on the
+// mean of the sampled cycle's poses, its aim joint `j` carrying it.
+cycle_pitch(it: *Item, r: *pose.Rig, j: int) -> float {
+    k = it.kind as *Kind
+    ws = it.cycle_w as ptr[]
+    sum = 0.0
+    n = 0
+    i = 0
+    while i < it.cycle_n {
+        way = ikrig.dir_to_ground(r, core.quat_apply(core.quat_mul(pose.rotation(ws[i], j), it.out_turn), k.front))
+        if core.v3_len(way) > 0.000001 {
+            way = core.v3_normalize(way)
+            sum = sum + core.atan2_of(way.y, core.sqrt_of(way.x * way.x + way.z * way.z))
             n = n + 1
         }
-        m = 0
-        while found && m < 12 {
-            mid = (lo + hi) * 0.5
-            if held_out_fits(it, r, h, w, core.v3_lerp(chest, origin, mid), turn, unit) { hi = mid } else { lo = mid }
-            m = m + 1
-        }
-        if !found { hi = 1.0 }
-        lo = hi
+        i = i + 1
     }
-    it.high_at = core.quat_apply(back, core.v3_sub(core.v3_lerp(chest, origin, lo), jt))
+    if n == 0 { return 0.0 }
+    return sum / (n as float)
+}
+
+// Whether the frame (`at`, `turn`, on the aim joint `j`) fits both hands
+// (held_out_fits) in every pose of the sampled cycle, moved there as the
+// gait's own elbow flexion moves it (stride_sway: the main forearm's bend
+// from the stride's mean, times the arm's inertia ratio with and without
+// the item, turned about the elbow the main hand holds it with there). A
+// heavier item's arms flex less with the stride, so it fits further in.
+cycle_fits(it: *Item, r: *pose.Rig, h: *Hands, j: int, at: Vec3, turn: Quat, unit: float) -> bool {
+    k = it.kind as *Kind
+    ws = it.cycle_w as ptr[]
+    bs = it.cycle_bend as float[]
+    ratio = hold_inertia_ratio(it)
+    grip_at = core.v3_mul(grip_on_handle(k), unit)
+    i = 0
+    while i < it.cycle_n {
+        w = ws[i]
+        jq = pose.rotation(w, j)
+        origin = core.v3_add(pose.translation(w, j), core.quat_apply(jq, at))
+        tn = core.quat_normalize(core.quat_mul(jq, turn))
+        palm, facing, front = held_out_palm(it, origin, tn, unit)
+        _over, _deep, _short, shoulder, elbow, _wrist = ikrig.hands_hold_fit(h, r, w, it.side, palm, facing, front)
+        grip = core.v3_add(origin, core.quat_apply(tn, grip_at))
+        origin = core.v3_add(origin, flexed_by(shoulder, elbow, grip, bs[i] * ratio))
+        if !held_out_fits(it, r, h, w, origin, tn, unit) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// How far `grip` moves as the arm holding it (its `shoulder` and `elbow`,
+// one space) bends its elbow `angle` further (radians): along the line from
+// the shoulder, by the change in the shoulder's reach to the grip the bend
+// makes (r^2 = a^2 + b^2 + 2ab cos(bend), the upper arm `a` and the elbow to
+// the grip `b`), so the elbow bends by `angle` in its own plane and the
+// other hand follows on its grip. A straight arm reaches no further, and
+// bent past straight is not a bend.
+flexed_by(shoulder: Vec3, elbow: Vec3, grip: Vec3, angle: float) -> Vec3 {
+    zero = core.vec3(0.0, 0.0, 0.0)
+    line = core.v3_sub(grip, shoulder)
+    r0 = core.v3_len(line)
+    a = core.v3_len(core.v3_sub(elbow, shoulder))
+    b = core.v3_len(core.v3_sub(grip, elbow))
+    if core.abs_of(angle) < 0.000001 || r0 < 0.000001 || a < 0.000001 || b < 0.000001 { return zero }
+    c = core.clampf((r0 * r0 - a * a - b * b) / (2.0 * a * b), 0.0 - 1.0, 1.0)
+    bend = core.clampf(core.acos_of(c) + angle, 0.0, 3.141592653589793)
+    r1 = core.sqrt_of(a * a + b * b + 2.0 * a * b * core.cos_of(bend))
+    return core.v3_mul(line, (r1 - r0) / r0)
+}
+
+// The compressed low ready at its gait's ready: the aimed frame turned
+// `most` down at the main shoulder (the low ready's, arms straight), drawn
+// in from there toward the chest's flesh ahead of the aim joint `j` (its
+// rear on the flesh, high_out_origin: "the gun near the sternum", as police
+// instructors teach a compressed ready) as far as both hands still hold it
+// through the gait's cycle (cycle_fits). False where none of that way fits.
+fit_run_low(it: *Item, r: *pose.Rig, h: *Hands, w: ptr, j: int, most: float, face: Vec3, unit: float) -> bool {
+    jq = pose.rotation(w, j)
+    jt = pose.translation(w, j)
+    back = core.quat_conjugate(jq)
+    q = core.quat_rotate(most, it.low_axis)
+    at0 = core.v3_add(it.low_pivot, core.quat_apply(q, core.v3_sub(it.out_at, it.low_pivot)))
+    turn0 = core.quat_normalize(core.quat_mul(q, it.out_turn))
+    turn_w = core.quat_normalize(core.quat_mul(jq, turn0))
+    near = high_out_origin(it, r, h, w, j, turn_w, face, unit)
+    far = core.v3_add(jt, core.quat_apply(jq, at0))
+    found, u = nearest_in(it, r, h, w, j, near, far, turn_w, unit)
+    if !found { return false }
+    it.low_arms = most
+    it.low_push = core.v3_sub(core.quat_apply(back, core.v3_sub(core.v3_lerp(near, far, u), jt)), at0)
+    return true
 }
 
 // The most a held-out item's aimed frame (`origin`, `turn`, the rig's
@@ -1396,7 +1728,7 @@ low_frame(origin: Vec3, turn: Quat, shoulder: Vec3, left: Vec3, a: float, face: 
 // Whether that frame fits both hands (held_out_fits).
 low_fit_at(it: *Item, r: *pose.Rig, h: *Hands, w: ptr, origin: Vec3, turn: Quat, unit: float, shoulder: Vec3, left: Vec3, a: float, face: Vec3, push: float) -> bool {
     at, tn = low_frame(origin, turn, shoulder, left, a, face, push)
-    return held_out_fits(it, r, h, w, at, tn, unit)
+    return ready_fits(it, r, h, w, it.aim_joint, at, tn, unit)
 }
 
 // The most push up to `forward` at which both hands still reach the frame
@@ -1706,6 +2038,7 @@ take_holder(it: *Item, a: *Animator) {
     let_go_hands(it)
     if it.animator != null { animator.on_free_off(it.animator as *Animator, it as ptr) }
     it.animator = a as ptr
+    it.bend_count = 0
     // Told should its holder go first (holder_gone).
     animator.on_free(a, holder_gone, it as ptr)
     if it.work != null { pose.release(it.work) }
