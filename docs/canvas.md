@@ -105,12 +105,13 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 3, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 4, in the module's
 header): the eye's view and lens, its tone mapping and fog, the lights
-(ambient, a hemisphere, up to four directional and two spot lights, two of
-them casting shadows or projecting maps), the textures that are new since
+(ambient, a hemisphere, up to four directional, two spot and two point
+lights, two of them casting shadows or projecting maps), the textures that are new since
 (image files, decoded by `ae3d.picture` in the batch's own process), each
-draw's world matrix, material, map and shadow flags, and the meshes that are
+draw's world matrix, material, map, alpha map and alpha test and shadow
+flags, and the meshes that are
 new or changed since, a mesh with its vertices' colours if it has them, or
 drawn as lines.
 `batch_submit` checks the buffer whole and refuses one that is malformed or
@@ -118,12 +119,20 @@ over the host's limits with its reason, changing nothing; it then queues a
 canvas draw for each of the buffer's draws with ae3d's own pair for its
 material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, its
 MeshStandardMaterial lit by three.js's physical model with its DFG table,
-its MeshLambertMaterial, and its MeshBasicMaterial and LineBasicMaterial;
-the lit and basic ones with a colour map; and one ShaderMaterial copied by
-hand, the sky dome of three.js's webgl_lights_hemisphere example, material
-5), after each shadow map's pass
-into a data canvas of its own (`gl.renderer_canvas_new_data`, sampled by
-the lit pair as three.js samples a PCFShadowMap). `batch_draw` draws the
+its MeshLambertMaterial, its MeshPhongMaterial (material 6), and its
+MeshBasicMaterial and LineBasicMaterial; the lit and basic ones with a
+colour map and an alpha map at an alpha test; and one ShaderMaterial copied
+by hand, the sky dome of three.js's webgl_lights_hemisphere example,
+material 5), after each shadow map's pass into a data canvas of its own
+(`gl.renderer_canvas_new_data`, sampled by the lit pair as three.js samples
+a PCFShadowMap). A point light's shadow is its cube's six faces, each drawn
+by a 90 degree camera into its square of one data canvas, three across and
+two down, a pixel outside its face dropped; the lit pair reads it as
+three.js reads its cube shadow map (five compares on a Vogel disk about the
+direction, each between four texels of a face), but at a face's edge it
+reads that face's last texels where a GPU's seamless filtering would read
+the next face's. An alpha test drops a pixel from the shadow maps too, as
+three.js's depth and distance materials drop it. `batch_draw` draws the
 canvases and `batch_pixels` reads the batch's back, rows top first, for a
 host that composites the picture itself. OpenGL only so far.
 
