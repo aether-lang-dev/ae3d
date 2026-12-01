@@ -66,7 +66,8 @@ exports (
     renderer_set_upscaler, renderer_upscaler, renderer_set_screen_pass, renderer_set_screen_pass_rect, renderer_screen_draw, renderer_clear_screen_draws,
     renderer_canvas_new, renderer_canvas_new_data, renderer_canvas_texture, renderer_canvas_draw_shape,
     renderer_canvas_free, renderer_canvas_begin, renderer_canvas_draw, renderer_canvas_show,
-    renderer_canvas_pixels, renderer_draw_canvases,
+    renderer_canvas_pixels, renderer_draw_canvases, renderer_canvas_draw_instances,
+    renderer_instances_new, renderer_instances_set, renderer_instances_count, renderer_instances_free,
     renderer_mesh_new, renderer_mesh_free, renderer_texture_new, renderer_table_new, renderer_picture_texture_new, renderer_texture_free, renderer_upscale_targets, renderer_upscale_sharpness, renderer_set_dof, renderer_dof, renderer_set_environment, renderer_set_environment_look, renderer_environment,
     renderer_set_render_scale, renderer_render_scale,
     renderer_set_target, renderer_set_overlay,
@@ -908,7 +909,10 @@ texture_params(target: int, wrap: int, three: bool, mag: int, min: int) {
     texture_param(target, glapi.TEXTURE_MIN_FILTER, min)
 }
 
-gl_texture_from_image(img: ptr, srgb: int, mipmap: int) -> int {
+gl_texture_from_image(img: ptr, srgb: int, mipmap: int) -> int { return gl_texture_from_image_filtered(img, srgb, mipmap, 0) }
+
+// As gl_texture_from_image, `nearest` 1 magnifying to the nearest texel.
+gl_texture_from_image_filtered(img: ptr, srgb: int, mipmap: int, nearest: int) -> int {
     pixels = picture.pixels(img)
     width = picture.width(img)
     height = picture.height(img)
@@ -918,11 +922,13 @@ gl_texture_from_image(img: ptr, srgb: int, mipmap: int) -> int {
     if srgb != 0 { internal = glapi.SRGB8_ALPHA8 }
     glapi.glTexImage2D(glapi.TEXTURE_2D as uint32, 0, internal, width, height, 0, glapi.RGBA as uint32,
                        glapi.UNSIGNED_BYTE as uint32, pixels)
+    mag = glapi.LINEAR
+    if nearest != 0 { mag = glapi.NEAREST }
     if mipmap != 0 {
-        texture_params(glapi.TEXTURE_2D, glapi.REPEAT, false, glapi.LINEAR, glapi.LINEAR_MIPMAP_LINEAR)
+        texture_params(glapi.TEXTURE_2D, glapi.REPEAT, false, mag, glapi.LINEAR_MIPMAP_LINEAR)
         glapi.glGenerateMipmap(glapi.TEXTURE_2D as uint32)
     } else {
-        texture_params(glapi.TEXTURE_2D, glapi.REPEAT, false, glapi.LINEAR, glapi.LINEAR)
+        texture_params(glapi.TEXTURE_2D, glapi.REPEAT, false, mag, glapi.LINEAR)
     }
     glapi.glBindTexture(glapi.TEXTURE_2D as uint32, 0)
     return texture
@@ -1859,6 +1865,7 @@ struct GLRenderer {
     canvases: ptr          // the program's canvases (renderer_canvas_new): list of *GLCanvas, a freed one null
     pair_programs: ptr     // what their meshes are drawn with, a program a pair: list of *GLDrawProgram
     program_meshes: ptr    // the program's meshes (renderer_mesh_new): list of *GLProgramMesh, a freed one null
+    program_instances: ptr // the program's instance sets (renderer_instances_new): list of *GLProgramInstances, a freed one null
     // FXAA's quoted shader (ae3d.shaders.fxaa), which the program is the
     // GLSL of, and the size its texel was captured for.
     fxaa_shader: ptr
@@ -8785,6 +8792,18 @@ struct GLCanvasDraw {
     ps: ptr
     params: ptr
     vparams: ptr
+    instances: int         // an instance set's handle, 0 for one plain draw (renderer_canvas_draw_instances)
+    instance_count: int    // how many of its instances are drawn
+}
+
+// A program's instance set: one buffer of matrices (sixteen floats an
+// instance, a column at a time) and one of colours (three floats), for its
+// canvas draws to draw a mesh once an instance (renderer_canvas_draw_instances).
+struct GLProgramInstances {
+    matrices: int
+    colours: int
+    count: int
+    coloured: bool         // false: every instance white
 }
 
 // A mesh of the program's, uploaded: its handle, 0 when there is none.
@@ -8839,14 +8858,17 @@ renderer_table_new(r: *GLRenderer, width: int, height: int, rg: ptr) -> int {
 // program's canvas draws, as three.js uploads an image: mipmapped, read
 // between texels and mipmaps (linear), or with `mipmaps` false read
 // between texels alone (three.js's LinearFilter without mipmaps);
-// repeating; `srgb` decoded to linear by the sampler. The program's to
-// free with renderer_texture_free.
-renderer_picture_texture_new(r: *GLRenderer, img: ptr, srgb: bool, mipmaps: bool) -> int {
+// magnified to the nearest texel with `nearest` (three.js's magFilter
+// NearestFilter); repeating; `srgb` decoded to linear by the sampler. The
+// program's to free with renderer_texture_free.
+renderer_picture_texture_new(r: *GLRenderer, img: ptr, srgb: bool, mipmaps: bool, nearest: bool) -> int {
     s = 0
     if srgb { s = 1 }
     m = 0
     if mipmaps { m = 1 }
-    return gl_texture_from_image(img, s, m)
+    n = 0
+    if nearest { n = 1 }
+    return gl_texture_from_image_filtered(img, s, m, n)
 }
 
 renderer_texture_free(r: *GLRenderer, texture: int) { if texture != 0 { gl_texture_delete(texture) } }
@@ -8859,6 +8881,56 @@ renderer_mesh_free(r: *GLRenderer, handle: int) {
     gl_buffer_delete(m.ebo)
     heap.free(m)
     list.set(r.program_meshes, handle - 1, null)
+}
+
+// An instance set for the program's canvas draws, empty: its handle, 0
+// when there is none. renderer_instances_set fills it.
+renderer_instances_new(r: *GLRenderer) -> int {
+    if !r.initialized { return 0 }
+    if r.program_instances == null { r.program_instances = list.new() }
+    s = heap.new(GLProgramInstances)
+    s.matrices = gl_buffer_create()
+    s.colours = gl_buffer_create()
+    list.add_raw(r.program_instances, s as ptr)
+    return list.size(r.program_instances)
+}
+
+fn program_instances_of(r: *GLRenderer, handle: int) -> *GLProgramInstances {
+    if r.program_instances == null || handle < 1 || handle > list.size(r.program_instances) { return null }
+    return list.get_raw(r.program_instances, handle - 1) as *GLProgramInstances
+}
+
+// `count` instances into the set: `matrices` sixteen floats each (null
+// keeps the matrices it has, for the same count), `colours` three each
+// (null keeps its colours for the same count, and drops them for another,
+// so each instance is white). Each is copied to the GPU as it is, in one
+// call, with no work an instance.
+renderer_instances_set(r: *GLRenderer, handle: int, count: int, matrices: ptr, colours: ptr) {
+    s = program_instances_of(r, handle)
+    if s == null || count < 0 { return }
+    if count != s.count && colours == null { s.coloured = false }
+    s.count = count
+    if matrices != null { buffer_data(glapi.ARRAY_BUFFER, s.matrices, count * MATRIX_BYTES, matrices, glapi.DYNAMIC_DRAW) }
+    if colours != null {
+        buffer_data(glapi.ARRAY_BUFFER, s.colours, count * COLOR_BYTES, colours, glapi.DYNAMIC_DRAW)
+        s.coloured = true
+    }
+    glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, 0)
+}
+
+renderer_instances_count(r: *GLRenderer, handle: int) -> int {
+    s = program_instances_of(r, handle)
+    if s == null { return 0 }
+    return s.count
+}
+
+renderer_instances_free(r: *GLRenderer, handle: int) {
+    s = program_instances_of(r, handle)
+    if s == null { return }
+    gl_buffer_delete(s.matrices)
+    gl_buffer_delete(s.colours)
+    heap.free(s)
+    list.set(r.program_instances, handle - 1, null)
 }
 
 // A canvas `w` by `h` for the program's meshes: its handle, 0 when it would
@@ -8914,6 +8986,20 @@ renderer_canvas_draw_shape(r: *GLRenderer, handle: int, front: bool, lines: bool
     d = list.get_raw(c.draws, list.size(c.draws) - 1) as *GLCanvasDraw
     d.cull_front = front
     d.lines = lines
+}
+
+// The draw queued last on a canvas made one of `count` instances of set
+// `instances` (renderer_instances_new): its mesh drawn once an instance,
+// the instance's matrix on locations 3 to 6 and its colour on 7 (white
+// for a set without colours), which a vertex shader reads as the fields
+// `instance_model` and `instance_color`. The set is read as it is when
+// the canvas is drawn.
+renderer_canvas_draw_instances(r: *GLRenderer, handle: int, instances: int, count: int) {
+    c = canvas_of(r, handle)
+    if c == null || list.size(c.draws) == 0 { return }
+    d = list.get_raw(c.draws, list.size(c.draws) - 1) as *GLCanvasDraw
+    d.instances = instances
+    d.instance_count = count
 }
 
 fn canvas_of(r: *GLRenderer, handle: int) -> *GLCanvas {
@@ -9071,7 +9157,30 @@ fn draw_canvases(r: *GLRenderer) {
                     set_blend(r, d.over)
                     if d.over { glapi.glBlendFunc(glapi.SRC_ALPHA as uint32, glapi.ONE_MINUS_SRC_ALPHA as uint32) }
                     gl_vao_bind(m.vao)
-                    if d.lines {
+                    inst = program_instances_of(r, d.instances)
+                    if d.instances != 0 {
+                        // The set's buffers on the mesh's vertex array for this
+                        // draw, then taken off again: the array is the mesh's,
+                        // and its plain draws read none of them.
+                        if inst != null && d.instance_count > 0 && d.instance_count <= inst.count {
+                            glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, inst.matrices as uint32)
+                            matrix_columns()
+                            if inst.coloured {
+                                glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, inst.colours as uint32)
+                                attrib_per_instance(7, 3, COLOR_BYTES, 0)
+                            } else {
+                                glapi.glDisableVertexAttribArray(7)
+                                glapi.glVertexAttrib3f(7, 1.0 as f32, 1.0 as f32, 1.0 as f32)
+                            }
+                            gl_draw_elements_instanced(m.count, 0, d.instance_count)
+                            q = 3
+                            while q <= 7 {
+                                glapi.glDisableVertexAttribArray(q as uint32)
+                                q = q + 1
+                            }
+                            glapi.glVertexAttrib3f(7, 1.0 as f32, 1.0 as f32, 1.0 as f32)
+                        }
+                    } else if d.lines {
                         glapi.glDrawElements(glapi.LINES as uint32, m.count, glapi.UNSIGNED_INT as uint32, at_byte(0))
                     } else {
                         gl_draw_elements(m.count, 0)
@@ -9111,6 +9220,15 @@ fn free_canvases(r: *GLRenderer) {
         }
         list.free(r.program_meshes)
         r.program_meshes = null
+    }
+    if r.program_instances != null {
+        k = 0
+        while k < list.size(r.program_instances) {
+            if list.get_raw(r.program_instances, k) != null { renderer_instances_free(r, k + 1) }
+            k = k + 1
+        }
+        list.free(r.program_instances)
+        r.program_instances = null
     }
     if r.pair_programs != null {
         k = 0
