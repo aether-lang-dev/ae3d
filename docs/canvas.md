@@ -105,25 +105,60 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 3, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 6, in the module's
 header): the eye's view and lens, its tone mapping and fog, the lights
-(ambient, a hemisphere, up to four directional and two spot lights, two of
-them casting shadows or projecting maps), the textures that are new since
+(ambient, a hemisphere, up to four directional, two spot and two point
+lights, two of them casting shadows or projecting maps), the textures that are new since
 (image files, decoded by `ae3d.picture` in the batch's own process), each
-draw's world matrix, material, map and shadow flags, and the meshes that are
+draw's world matrix, material, map, alpha map and alpha test and shadow
+flags, and the meshes that are
 new or changed since, a mesh with its vertices' colours if it has them, or
-drawn as lines.
+drawn as lines. A draw can be instanced (three.js's InstancedMesh): it names
+an instance set, a matrix and a colour an instance that the batch keeps till
+it is freed and that the host sends again only when it changes, and draws
+its mesh once an instance with one GL call
+(`gl.renderer_canvas_draw_instances`), in the shadow maps too. The set's
+matrices and colours go from the host's buffer to the GPU in one copy each,
+with no work an instance.
 `batch_submit` checks the buffer whole and refuses one that is malformed or
 over the host's limits with its reason, changing nothing; it then queues a
 canvas draw for each of the buffer's draws with ae3d's own pair for its
 material (`ae3d.batchmaterials`: three.js's MeshNormalMaterial, its
 MeshStandardMaterial lit by three.js's physical model with its DFG table,
-its MeshLambertMaterial, and its MeshBasicMaterial and LineBasicMaterial;
-the lit and basic ones with a colour map; and one ShaderMaterial copied by
-hand, the sky dome of three.js's webgl_lights_hemisphere example, material
-5), after each shadow map's pass
-into a data canvas of its own (`gl.renderer_canvas_new_data`, sampled by
-the lit pair as three.js samples a PCFShadowMap). `batch_draw` draws the
+its MeshLambertMaterial, its MeshPhongMaterial (material 6), and its
+MeshBasicMaterial and LineBasicMaterial; the lit and basic ones with a
+colour map and an alpha map at an alpha test; and one ShaderMaterial copied
+by hand, the sky dome of three.js's webgl_lights_hemisphere example,
+material 5), after each shadow map's pass into a data canvas of its own
+(`gl.renderer_canvas_new_data`, sampled by the lit pair as three.js samples
+a PCFShadowMap). A point light's shadow is its cube's six faces, each drawn
+by a 90 degree camera into its square of one data canvas, three across and
+two down, a pixel outside its face dropped; the lit pair reads it as
+three.js reads its cube shadow map (five compares on a Vogel disk about the
+direction, each between four texels of a face), but at a face's edge it
+reads that face's last texels where a GPU's seamless filtering would read
+the next face's. An alpha test drops a pixel from the shadow maps too, as
+three.js's depth and distance materials drop it.
+
+An environment (three.js's `PMREMGenerator.fromScene`, a page's
+`scene.environment`) is a scene of its own in the batch: its lights and
+draws, its cube's size, blur, near, far, position and clear colour. It is
+made when it is taken, as three.js makes it: the scene drawn into a cube's
+six faces in one float canvas (`gl.renderer_canvas_new_float`: 32-bit
+floats, its levels made from its first, drawn only when
+`gl.renderer_canvas_render` asks, never with the frame's canvases), linear
+and unclamped; blurred by three.js's spherical Gaussian and mipmapped;
+then filtered level by level into its PMREM, three.js's GGX sampling for
+the sharp levels and its integration for the last three (quoted passes of
+`ae3d.batchmaterials` over a quad, each into its rectangle of the canvas:
+`gl.renderer_canvas_draw_viewport`). Only the PMREM is kept. The standard,
+Lambert and Phong materials take the scene's environment as three.js's
+lights_fragment_maps does: its irradiance from the last level, the
+standard's radiance along its bent reflection at roughnessToMip, both
+through the scene's environmentIntensity and environmentRotation. A cube
+is kept in a 2D texture, six faces three across and two down, and read as
+OpenGL reads a cube texture, seamlessly across its edges (at a corner it
+reads one face's texel where OpenGL averages three). `batch_draw` draws the
 canvases and `batch_pixels` reads the batch's back, rows top first, for a
 host that composites the picture itself. OpenGL only so far.
 
@@ -140,6 +175,7 @@ shaders (a quote shader the host names, say) can replace the mark later.
 ```aether
 b = batch.batch_new(renderer, 640, 480)          // a GLRenderer that is up, no window needed
 batch.batch_set_limits(b, 256, 1000000, 4096)    // meshes, vertices, draws
+batch.batch_set_instance_limit(b, 262144)        // live instances over every set
 why = batch.batch_submit(b, data, bytes)         // "" or why it was refused
 batch.batch_draw(b)
 pixels = batch.batch_pixels(b)
@@ -153,6 +189,17 @@ table) to 3/255; the standard material's indirect light alone (under an
 ambient and a hemisphere light: three.js's indirect diffuse and its
 indirect specular, getIndirectLightRadiance with no environment map) the
 same way; and the sky from inside a cube, 25 pixels each the colour the
-example's shader makes of the point it sees, unencoded. It draws three.js's README cube from the batches its
+example's shader makes of the point it sees, unencoded. Instances: four
+cubes of one set, each at its corner in its own colour times the
+material's, their matrices sent again alone, their colours alone, two of
+the four drawn; and the cube as one instance, its turn the instance's
+matrix, drawing the same normals, lit faces and shadow as the cube posed
+by its world. Environments: a room of one colour over 1, blurred, its
+PMREM that colour at every texel of every level and the cube's standard
+material lit by it alone as three.js's model says; a room of six coloured
+walls, its PMREM's sharp level the walls and its last level three.js's
+integration worked out on the CPU, and a white Lambert cube's faces each
+its normal's irradiance, turned by an environmentRotation and seen with
+the eye gone round. It draws three.js's README cube from the batches its
 `AeRenderer` made on sae's engine, held by three.js's own maths to within
 1/255.
