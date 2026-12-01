@@ -509,6 +509,16 @@ struct Feet {
     hips_across: Vec3              // level, unit: from its right hip to its left; zero when unknown
     going: Vec3                    // the figure's velocity over the ground, from its place frame to frame (lock_crossed)
     cross_slip: Vec3               // x and z 1 while the left's, the right's slip is one lock_crossed let go
+    yaw_was: float                 // the object's yaw where it was last seen to move (place_was)
+    turning: float                 // the figure's turn about up, radians a second, measured as going is (lock_crossed)
+    curve: float                   // the way's curvature now, 1/m toward the side a positive turn goes (path_curve's fallback)
+    // The way come since it set off (path_curve): a sample each time it
+    // was seen to move, of the distance gone and its object's yaw there.
+    path_d: ptr                    // float[PATH_SAMPLES]
+    path_yaw: ptr                  // float[PATH_SAMPLES]
+    path_count: int
+    path_next: int
+    path_dist: float
 }
 
 struct Look {
@@ -1122,6 +1132,8 @@ feet_new(rig: *pose.Rig, o: *GameObject) -> *Feet {
     f.clip_tips = calloc(6, 8)
     f.step_time = calloc(2, 8)
     f.clip_yaws = calloc(2, 8)
+    f.path_d = calloc(PATH_SAMPLES, 8)
+    f.path_yaw = calloc(PATH_SAMPLES, 8)
     f.lock_yaw = calloc(2, 8)
     f.was_locked = calloc(2, 8)
     f.held_yaw = calloc(2, 8)
@@ -1304,6 +1316,8 @@ feet_free(f: *Feet) {
     free(f.clip_tips)
     free(f.step_time)
     free(f.clip_yaws)
+    free(f.path_d)
+    free(f.path_yaw)
     free(f.lock_yaw)
     free(f.was_locked)
     free(f.held_yaw)
@@ -1442,8 +1456,9 @@ feet_lock_of(f: *Feet, side: int) -> (bool, Vec3, float, float) {
 // write returns where it ended in `out`, each read where it ended in `s`.
 
 // Floats feet_state_write writes at most: FEET_PAIRS twos, FEET_POINTS
-// sixes, 29 single values and six points (55 * 2 + 21 * 6 + 29 + 18).
-const FEET_STATE_MOST = 283
+// sixes, 35 single values, six points and the way come (55 * 2 + 21 * 6 +
+// 35 + 18 + 2 * PATH_SAMPLES).
+const FEET_STATE_MOST = 417
 
 st_put(out: float[], at: int, p: ptr, n: int) -> int {
     a = p as float[]
@@ -1513,13 +1528,16 @@ feet_state_write(f: *Feet, out: float[], at: int) -> int {
     n = feet_arrays(f, out, at, true)
     s = [st_bool(f.lock), f.raise, f.weight, st_bool(f.drawn_known), f.drop_speed, f.drop, st_bool(f.steps), st_bool(f.clip_known), f.steps_taken as float, st_bool(f.toe_known),
          f.floor_was, st_bool(f.floor_known), st_bool(f.place_known), st_bool(f.still), f.still_time, st_bool(f.ground_known), st_bool(f.stand_now), f.stride, f.upright, st_bool(f.turn_on),
-         f.turn_goal, f.turn_sign, f.body_yaw, f.yaw_off, st_bool(f.yaw_known), f.lead, f.lead_speed, st_bool(f.turn_keep), f.gait_turn]
+         f.turn_goal, f.turn_sign, f.body_yaw, f.yaw_off, st_bool(f.yaw_known), f.lead, f.lead_speed, st_bool(f.turn_keep), f.gait_turn,
+         f.yaw_was, f.turning, f.curve, f.path_count as float, f.path_next as float, f.path_dist]
     k = 0
-    while k < 29 {
+    while k < 35 {
         out[n + k] = s[k]
         k = k + 1
     }
-    n = n + 29
+    n = n + 35
+    n = st_put(out, n, f.path_d, PATH_SAMPLES)
+    n = st_put(out, n, f.path_yaw, PATH_SAMPLES)
     n = st_put_v(out, n, f.place_was)
     n = st_put_v(out, n, f.body_at)
     // What a frame leaves for the next (#858): the clip's hips (a pivot's
@@ -1570,7 +1588,16 @@ feet_state_read(f: *Feet, s: float[], at: int) -> int {
     // the turn keeps them off.
     f.turn_keep = s[n + 27] > 0.5
     f.gait_turn = s[n + 28]
-    n = n + 29
+    // Its turn and the way it came (lock_crossed, path_curve).
+    f.yaw_was = s[n + 29]
+    f.turning = s[n + 30]
+    f.curve = s[n + 31]
+    f.path_count = s[n + 32] as int
+    f.path_next = s[n + 33] as int
+    f.path_dist = s[n + 34]
+    n = n + 35
+    n = st_get(s, n, f.path_d, PATH_SAMPLES)
+    n = st_get(s, n, f.path_yaw, PATH_SAMPLES)
     f.place_was = st_v(s, n)
     f.body_at = st_v(s, n + 3)
     // The hips' middle and their line across as the last solve left them:
@@ -2685,12 +2712,19 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
     // step stood still on every drawn frame between two of them; over a
     // fixed window, it was seen to stop that late and a lock slipped 12 mm.
     here = behaviour.object_position(o)
+    ahead_now = core.quat_apply(behaviour.object_rotation(o), core.vec3(0.0, 0.0, 1.0))
+    yaw_now = core.atan2_of(ahead_now.x, ahead_now.z)
+    // Its turn about up is measured the same way (lock_crossed), and each
+    // place it is seen at kept with its yaw, the way it came (path_curve).
     if !f.place_known {
         f.place_was = here
+        f.yaw_was = yaw_now
         f.place_known = true
         f.still_time = 0.0
         f.still = true
         f.going = core.vec3(0.0, 0.0, 0.0)
+        f.turning = 0.0
+        f.path_count = 0
     } else {
         f.still_time = f.still_time + dt
         gx = here.x - f.place_was.x
@@ -2698,7 +2732,10 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         moved = core.sqrt_of(gx * gx + gz * gz)
         if moved > 0.000001 {
             f.still = moved < STEP_STILL * f.still_time
-            if f.still_time > 0.0 { f.going = core.vec3(gx / f.still_time, 0.0, gz / f.still_time) }
+            if f.still_time > 0.0 {
+                f.going = core.vec3(gx / f.still_time, 0.0, gz / f.still_time)
+                f.turning = wrap_angle(yaw_now - f.yaw_was) / f.still_time
+            }
             // Turned about the ball of a foot pivoting a turn on the spot
             // (#984), it goes round that foot and still stands, going
             // nowhere.
@@ -2708,12 +2745,29 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
                 f.going = core.vec3(0.0, 0.0, 0.0)
             }
             f.place_was = here
+            f.yaw_was = yaw_now
             f.still_time = 0.0
+            f.path_dist = f.path_dist + moved
+            (f.path_d as float[])[f.path_next] = f.path_dist
+            (f.path_yaw as float[])[f.path_next] = yaw_now
+            f.path_next = (f.path_next + 1) % PATH_SAMPLES
+            if f.path_count < PATH_SAMPLES { f.path_count = f.path_count + 1 }
         } else if f.still_time >= STILL_WINDOW {
             f.still = true
             f.going = core.vec3(0.0, 0.0, 0.0)
+            f.turning = 0.0
+            f.yaw_was = yaw_now
         }
     }
+    // The curvature of the way it goes now: its turn over its speed, while
+    // it goes. The way it came is kept through a stop: it sets off again
+    // from it. (Let go at each stop, the steps after one were bent by the
+    // curvature now or not at all until the way was kept again, and the
+    // plaza's legs flickered 212 to 220 times a seed against 189, seeds 1
+    // to 9.) Put somewhere by another writer (feet_reset), it starts anew.
+    f.curve = 0.0
+    speed_now = core.v3_len(f.going)
+    if !f.still && speed_now > 0.000001 { f.curve = core.clampf(f.turning / speed_now, 0.0 - CURVE_MOST, CURVE_MOST) }
     pose.world(rig, p, worlds)
     targets = f.targets as float[]
     shift = f.shift as float[]
@@ -2828,6 +2882,24 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
             heel = core.v3_add(heel, warp_t)
             pad = core.v3_add(pad, warp_t)
             toe = core.v3_add(toe, warp_t)
+        }
+        // And bent round the way the figure goes (curve_warp, #1178), by
+        // the curvature of the way it came over as far as the foot is from
+        // it, ahead or behind (path_curve), the whole foot carried as its
+        // ankle is. Played as straight steps under a turning body, a
+        // planted outer foot was held 0.45 to 0.73 m behind the hips and
+        // across their middle, and the plaza's walking legs splayed 2.85 s
+        // a seed. Bent by the curvature now (its turn over its speed), a
+        // step landing ahead was swung sideways as a turn came on (0 to 2
+        // rad/s in 5 steps), and the legs flickered 209 times a seed
+        // against 189 (seeds 1 to 9).
+        warp_c = curve_shift(f, facing, ankle)
+        if warp_c.x != 0.0 || warp_c.z != 0.0 {
+            ankle = core.v3_add(ankle, warp_c)
+            ball = core.v3_add(ball, warp_c)
+            heel = core.v3_add(heel, warp_c)
+            pad = core.v3_add(pad, warp_c)
+            toe = core.v3_add(toe, warp_c)
         }
         // The clip's feet taken f.raise higher (feet_set_raise): a pelvis
         // lowered onto a low seat (animator.lift_to) leaves them where the
@@ -4493,6 +4565,14 @@ lock_crossed(f: *Feet, side: int, target: Vec3, ankle: Vec3, dt: float) -> bool 
     clip = core.v3_dot(core.vec3(ankle.x - f.hips_mid.x, 0.0, ankle.z - f.hips_mid.z), toward)
     // How fast the body goes over the foot (toward the foot's own side).
     over = 0.0 - core.v3_dot(f.going, toward)
+    // And by its turn (#1178): the line across the hips turning at
+    // f.turning about up brings a foot behind or ahead of them toward
+    // their middle at the turn's rate times how far behind or ahead it is.
+    // Counted by its sideways going alone, an outer foot the hips turned
+    // over was held across their middle and 0.4 m behind them as a runner
+    // slowed to a walk round a 1 m curve, its leg splayed.
+    turned_toward = core.vec3(toward.z * f.turning, 0.0, 0.0 - toward.x * f.turning)
+    over = over + core.v3_dot(core.vec3(target.x - f.hips_mid.x, 0.0, target.z - f.hips_mid.z), turned_toward)
     // Or, held back by a wall (feet_set_held), however it goes: a body slid
     // along a wall turns to face the way it slides, and comes over a planted
     // foot by that turn, not by going sideways. Beside the plaza's steps, a
@@ -8292,7 +8372,7 @@ feet_warp_of(f: *Feet, rig: *pose.Rig, worlds: ptr, side: int) -> Vec3 {
     if f == null { return still }
     pelvis_at = pose.human(rig, pose.PELVIS)
     stride = f.stride * f.pace_stride
-    if pelvis_at < 0 || (stride == 1.0 && f.gait_turn == 0.0 && !stance_by_on(f)) { return still }
+    if pelvis_at < 0 || (stride == 1.0 && f.gait_turn == 0.0 && !stance_by_on(f) && f.still) { return still }
     facing = dir_to_ground(rig, f.forward)
     facing = core.vec3(facing.x, 0.0, facing.z)
     if core.v3_len(facing) <= 0.000001 { return still }
@@ -8301,7 +8381,94 @@ feet_warp_of(f: *Feet, rig: *pose.Rig, worlds: ptr, side: int) -> Vec3 {
     moved = still
     if stride != 1.0 || stance_by_on(f) { moved = stride_warp(f, rig, worlds, pelvis_at, side, ankle, facing, stride) }
     if f.gait_turn != 0.0 { moved = core.v3_add(moved, turn_warp(f, rig, worlds, pelvis_at, core.v3_add(ankle, moved))) }
-    return moved
+    return core.v3_add(moved, curve_shift(f, facing, core.v3_add(ankle, moved)))
+}
+
+// The tightest curve people walk round, 1 m (Orendurff et al. 2006, Gait
+// Posture 23:106; Brown, Seethapathi and Srinivasan 2021, PNAS
+// 118:e2020327118; the mover's bound below 2.99 m/s): sharper, a walker
+// turns about a planted foot within a step (Hase and Stein 1999), which
+// the curve warp does not play.
+const CURVE_MOST = 1.0
+
+// The way come kept (path_curve): a sample each fixed step the figure
+// moves. On the engine's 60 Hz step, 1.07 s: a walk's stance at 1 m/s is
+// 0.6 to 0.7 s (Perry and Burnfield 2010), the time a planted foot goes
+// from under the hips to behind them. Past it, the way the samples hold.
+const PATH_SAMPLES = 64
+
+// What the curve warp moves a foot whose clip has its ankle at `ankle`
+// (the ground's space) by, the figure facing `facing` (level, unit): bent
+// round the way it came over as far as the foot is ahead of or behind it
+// (path_curve), as a planted point's place under it goes as it goes round,
+// and the way it came the best telling of the way it goes on. Nothing
+// while it stands, nor while it is held back (feet_set_held): slid along
+// a wall, it turns to face the way it slides, going slower than its gait,
+// not round a curve at its gait's pace. Bent so, a walker pressed to the
+// deck's side at 8 degrees slid a planted toe 14.2 mm (test_feet_edges).
+curve_shift(f: *Feet, facing: Vec3, ankle: Vec3) -> Vec3 {
+    unmoved = core.vec3(0.0, 0.0, 0.0)
+    if f.still || f.held { return unmoved }
+    s = (ankle.x - f.body_at.x) * facing.x + (ankle.z - f.body_at.z) * facing.z
+    bend = path_curve(f, core.abs_of(s))
+    if bend == 0.0 { return unmoved }
+    return core.v3_sub(curve_warp(bend, f.body_at, facing, ankle), ankle)
+}
+
+// The curvature of the way the figure came over its last `back` metres,
+// 1/m toward the side a positive turn goes: how far its yaw turned over
+// them, over them (the curvature now, f.curve, while too little is kept).
+// No more than CURVE_MOST.
+path_curve(f: *Feet, back: float) -> float {
+    if f.path_count < 2 || back <= 0.000001 { return f.curve }
+    ds = f.path_d as float[]
+    ys = f.path_yaw as float[]
+    newest = (f.path_next + PATH_SAMPLES - 1) % PATH_SAMPLES
+    yaw_now = ys[newest]
+    want = f.path_dist - back
+    k = 1
+    newer = newest
+    while k < f.path_count {
+        at = (f.path_next + PATH_SAMPLES - 1 - k) % PATH_SAMPLES
+        if ds[at] <= want {
+            span = ds[newer] - ds[at]
+            u = 0.0
+            if span > 0.000001 { u = (want - ds[at]) / span }
+            yaw_then = ys[at] + wrap_angle(ys[newer] - ys[at]) * u
+            return core.clampf(wrap_angle(yaw_now - yaw_then) / back, 0.0 - CURVE_MOST, CURVE_MOST)
+        }
+        newer = at
+        k = k + 1
+    }
+    span = f.path_dist - ds[newer]
+    if span <= 0.000001 { return f.curve }
+    return core.clampf(wrap_angle(yaw_now - ys[newer]) / span, 0.0 - CURVE_MOST, CURVE_MOST)
+}
+
+// `p`, a point of a clip's foot over the ground, bent round a way that
+// curves at `curve` (1/m, toward the side a positive turn about up goes):
+// the clip goes straight along `facing` (level, unit) from the hips at
+// `hips`, its feet set down along that line; the figure goes round an arc,
+// and a foot it plants stays put as the hips go round. The point `s`
+// along the line ahead of the hips and `y` off it is put `s` along the arc
+// and `y` off it along the arc's normal there, turned by curve * s: as a
+// planted point's place under the hips goes as they go round a steady
+// curve, so a lock and its clip's foot stay together through it. A foot
+// on the inside of the curve comes `y` nearer its centre, and its stride
+// is cut by 1 - curve * y; the outer's lengthened (the inner step shorter,
+// Courtine and Schieppati 2003, Eur J Neurosci 18:177).
+curve_warp(curve: float, hips: Vec3, facing: Vec3, p: Vec3) -> Vec3 {
+    side = core.vec3(facing.z, 0.0, 0.0 - facing.x)
+    dx = p.x - hips.x
+    dz = p.z - hips.z
+    s = dx * facing.x + dz * facing.z
+    y = dx * side.x + dz * side.z
+    a = curve * s
+    sa = core.sin_of(a)
+    half = core.sin_of(a * 0.5)
+    ahead = sa / curve - y * sa
+    across = 2.0 * half * half / curve + y * core.cos_of(a)
+    return core.vec3(hips.x + facing.x * ahead + side.x * across, p.y, hips.z + facing.z * ahead + side.z * across)
 }
 
 // What the orientation warp moves a foot whose clip has its ankle at
