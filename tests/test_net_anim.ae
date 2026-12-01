@@ -83,6 +83,8 @@ import ae3d.netanim
 extern exit(code: int)
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memcmp(a: ptr, b: ptr, n: long) -> int
 
 const STEP = 0.016666666666666666
 const MANNEQUIN = "tests/fixtures/people/mannequin.glb"
@@ -148,6 +150,7 @@ const BOUND_TURN = 2.0               // degrees
 const BOUND_PLANTED = 0.005          // metres a planted foot is off the owner's once caught up
 const BOUND_RAGDOLL = 0.02           // metres a body of a peer's ragdoll is off the owner's
 const SETTLE = 30                    // ticks a late joiner has to settle in: half a second
+const HEAD_RING = 64                 // ticks of the host's ragdoll solver state kept for a late joiner's to be held to: over a second, past the 150 ms link, its jitter and buffer
 const LATENCY = 0.15
 const JITTER = 0.03
 const LOSS = 0.05
@@ -272,6 +275,20 @@ planted(c: *Character) -> int {
 }
 
 // FNV-1a over a record's 64-bit words.
+// Character `c`'s ragdoll's solver state outside its body set
+// (physics.ragdoll_state_save's first RAGDOLL_STATE_HEAD bytes) into
+// `out`; its bytes, 0 where its solver gives none (its bodies neither all
+// awake nor all asleep, or no ragdoll).
+solver_head(c: *Character, out: ptr) -> int {
+    pa = character.physanim_of(c)
+    if pa == null { return 0 }
+    data, size = physics.ragdoll_state_save(physanim.ragdoll_of(pa))
+    if data == null { return 0 }
+    memcpy(out, data, physics.RAGDOLL_STATE_HEAD as long)
+    physics.ragdoll_state_free(data, size)
+    return physics.RAGDOLL_STATE_HEAD
+}
+
 hash_of(x: float[], at: int, size: int) -> long {
     h = 1469598103934665603 as long
     k = 0
@@ -453,6 +470,9 @@ struct Run {
     sets_laid: int                   // laid on the client's ragdoll
     sets_refused: int                // refused there
     lay_us: float                    // the microseconds the laying took in all
+    heads: int                       // a late joiner's ticks its ragdoll's solver state outside the body set was compared (#1203)
+    heads_apart: int                 // of those, not the same to the byte as the host's
+    head_first_apart: int            // the first; -1 none
     host_trail: ptr                  // long[TICKS_MOST]
     client_trail: ptr
     failed: bool
@@ -468,6 +488,7 @@ run_new() -> *Run {
     r.host_trail = calloc(TICKS_MOST, 8)
     r.client_trail = calloc(TICKS_MOST, 8)
     r.first_apart = 0 - 1
+    r.head_first_apart = 0 - 1
     r.started_at = 0 - 1
     r.join_at = 0 - 1
     return r
@@ -559,6 +580,17 @@ run(g: *Gaits, latency: float, jitter: float, loss: float, seed: int, buffer: fl
     hashes_h = out.host_trail as long[]
     hashes_c = out.client_trail as long[]
     s = Script { part: P_STAND, knocked_at: 0 - 1, up_at: 0 - 1, walk_from: 0 - 1, died_at: 0 - 1, ended: 0 - 1, failed: false, tumble: kind == R_TUMBLE }
+    // A late joiner's ragdoll's solver state outside the body set (its
+    // anchors, its islands and their sleep, its joints' order: what the
+    // world carries from step to step and its bodies do not show), the
+    // host's at each of the last HEAD_RING ticks, held to the client's at
+    // every tick it plays (#1203).
+    heads_h = null
+    head_sizes = null as int[]
+    if kind == R_JOIN {
+        heads_h = calloc(HEAD_RING * physics.RAGDOLL_STATE_HEAD, 1)
+        head_sizes = calloc(HEAD_RING, 4) as int[]
+    }
     t = 0
     walk_from_bytes = 0 as long
     walk_to_bytes = 0 as long
@@ -578,6 +610,7 @@ run(g: *Gaits, latency: float, jitter: float, loss: float, seed: int, buffer: fl
             engine.engine_update(oe, STEP)
             parts[t] = s.part
             capture(oc, hp, hw, host_records, t * size)
+            if heads_h != null { head_sizes[t % HEAD_RING] = solver_head(oc, heads_h + (t % HEAD_RING) * physics.RAGDOLL_STATE_HEAD) }
             planted_h[t] = planted(oc)
             hashes_h[t] = hash_of(host_records, t * size, size)
             netanim.sent(no, now)
@@ -625,6 +658,19 @@ run(g: *Gaits, latency: float, jitter: float, loss: float, seed: int, buffer: fl
             frames = frames + 1
             if out.started_at < 0 { out.started_at = at - 1 }
             capture(wc, cp, cw, client_record, 0)
+            if heads_h != null && t - at < HEAD_RING {
+                head_c = calloc(physics.RAGDOLL_STATE_HEAD, 1)
+                size_c = solver_head(wc, head_c)
+                size_h = head_sizes[at % HEAD_RING]
+                if size_c > 0 || size_h > 0 {
+                    out.heads = out.heads + 1
+                    if size_c != size_h || memcmp(head_c, heads_h + (at % HEAD_RING) * physics.RAGDOLL_STATE_HEAD, size_c as long) != 0 {
+                        out.heads_apart = out.heads_apart + 1
+                        if out.head_first_apart < 0 { out.head_first_apart = at }
+                    }
+                }
+                free(head_c)
+            }
             hashes_c[at] = hash_of(client_record, 0, size)
             whole = true
             k = 0
@@ -752,6 +798,10 @@ run(g: *Gaits, latency: float, jitter: float, loss: float, seed: int, buffer: fl
     free(client_record as ptr)
     free(parts as ptr)
     free(planted_h as ptr)
+    if heads_h != null {
+        free(heads_h)
+        free(head_sizes as ptr)
+    }
     netanim.netanim_free(nh)
     if nc != null { netanim.netanim_free(nc) }
     if relay { netanim.netanim_free(nt) }
@@ -939,6 +989,8 @@ main() {
     }
     joined_well = true
     joined_exact = true
+    heads = 0
+    heads_apart = 0
     join_place = 0.0
     join_turn = 0.0
     j = first_join
@@ -955,6 +1007,9 @@ main() {
             }
             if late.failed || late.started_at < joins[j] - 1 || late.started_at > joins[j] + 60 || late.started_at + late.played + 1 != late.ticks { joined_well = false }
             if late.bitwise != late.played || late.first_apart >= 0 { joined_exact = false }
+            println("    its ragdoll's solver state outside the body set the same to the byte as the host's at ${late.heads - late.heads_apart} of ${late.heads} ticks (the first apart ${late.head_first_apart})")
+            heads = heads + late.heads
+            heads_apart = heads_apart + late.heads_apart
             // Every join is the same to the bit as the host's at every tick
             // played (#997): the snapshot carries the knockdown's state in
             // physanim's and character's, the ragdoll's drive powered or
@@ -988,6 +1043,14 @@ main() {
     }
     check("a client joining late starts from the snapshot it is sent and plays every tick on from it", joined_well)
     check("and plays every tick the same to the bit as the host's, joined standing, turning, knocked down or dead (#997)", joined_exact)
+    // What the world carries for the ragdoll from step to step and its
+    // bodies do not show, held as the host's (#1203): laid without its
+    // anchors' islands and sleep, a figure joined as it turned on the spot
+    // kept its pelvis anchor moving where the host's slept, and laid with
+    // its joints in its own order, its joints took other colours as its
+    // hips and legs let go at its death; its bodies parted from the
+    // host's 2.5 mm there.
+    check("and its ragdoll's solver state outside the body set (its anchors, their islands and sleep, its joints' order) the same to the byte as the host's at every tick it plays (#1203)", heads > 0 && heads_apart == 0)
     check("and one joining as the figure turns half round on the spot holds its planted feet within 5 mm of the host's (a pivot's ball lock carried, #984)", spot_planted <= BOUND_PLANTED)
     check("and one joining as it turns half round in place holds its planted feet within 5 mm of the host's (the placement turn in its inputs and its feet's state)", place_planted <= BOUND_PLANTED)
     check("and one joining half way through a stop holds its planted feet within 5 mm of the host's through the rest of it (#1024)", stop_planted <= BOUND_PLANTED)
