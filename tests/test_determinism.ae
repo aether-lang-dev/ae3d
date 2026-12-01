@@ -26,6 +26,10 @@
 //     other, every ragdoll body hashed each step; each way's trail held to
 //     itself in one process (not written: the cross-runner trail is the
 //     horde's and the physics').
+//   - A crowd alone and under load (#1205): four people walking across
+//     one another on the job pool, one knocked down and got up again,
+//     hashed each step, run again beside a thread spinning on every
+//     hardware thread; the two trails held to each other.
 //
 // Headless: sessions, hordes, a physics world, and engines with no window.
 
@@ -33,6 +37,8 @@ import std.fs
 import std.strbuilder
 import std.string
 import std.os
+import std.worker
+import aephysics.native
 import aephysics.math
 import aephysics.mesh
 import aephysics.dynamics
@@ -48,6 +54,7 @@ import ae3d.behaviour
 import ae3d.physics
 import ae3d.figure
 import ae3d.character
+import ae3d.mover
 import ae3d.physanim
 
 extern calloc(count: int, size: int) -> ptr
@@ -404,6 +411,165 @@ knockdown_trail(g: *Gaits, how: int, hashes: ptr) -> bool {
     return ok
 }
 
+// --- a crowd, alone and under load (#1205) ----------------------------------------------------
+//
+// CROWD people on a floor, each walking across a ring to its far side, the
+// job pool steering them round each other (ae3d.character), one of them
+// knocked down awake and got up again (its get-up chosen among CMU 140's and
+// planned over the pool), every person's place, turn and bodies hashed at
+// every step. Run with the machine to itself, then again beside a thread
+// spinning on every hardware thread (spin_start), so the pool's workers are
+// preempted and its blocks claimed in another order and by other workers: a
+// fixed-step simulation reads the same to the bit however loaded the machine
+// is, as lockstep, replays and every A/B over a seed need.
+const CROWD = 4
+const CROWD_STEPS = 480              // 8 s: struck at 0.75 s, told to get up at 2.4 s, standing again at 6.5 s
+const CROWD_RING = 3.0               // m: each starts on it and walks to its far side
+const CROWD_PACE = 1.2               // m/s, a walk
+const CROWD_BLOW = 45                // the step person 0 is knocked down at
+const CROWD_REST = 30                // steps struck before a body at rest is got up (the plaza's DOWN_FIRST)
+const CROWD_ARRIVED = 0.5            // m from its goal a person stops
+const CMU = "tests/fixtures/people/cmu/"
+const CMU_SKELETON = "tests/fixtures/people/cmu/140.asf"
+
+var g_crowd_risen = false            // the last crowd_trail's struck person stood again by its end
+var g_crowd_stood = 0 - 1            // and the step it was first standing again, -1 never
+
+// The spinners: told to stop, how many still spin, and how many spun.
+struct Spin {
+    stop: int
+    live: int
+    spun: int
+}
+
+spin(s: *Spin) {
+    spun = false
+    while native.atomic_load((&s.stop) as ptr) == 0 { spun = true }
+    if spun { native.atomic_add((&s.spun) as ptr, 1) }
+    native.atomic_add((&s.live) as ptr, 0 - 1)
+}
+
+// A thread spinning on every hardware thread until spin_stop.
+spin_start() -> *Spin {
+    s = calloc(1, sizeof(Spin)) as *Spin
+    n = native.processor_count()
+    i = 0
+    while i < n {
+        native.atomic_add((&s.live) as ptr, 1)
+        if !worker.run_detached(| _c: ptr | { spin(s) }) { native.atomic_add((&s.live) as ptr, 0 - 1) }
+        i = i + 1
+    }
+    return s
+}
+
+// The spinners stopped and waited for: how many spun.
+spin_stop(s: *Spin) -> int {
+    native.atomic_store((&s.stop) as ptr, 1)
+    while native.atomic_load((&s.live) as ptr) != 0 { native.yield_thread() }
+    spun = native.atomic_load((&s.spun) as ptr)
+    free(s as ptr)
+    return spun
+}
+
+// The crowd's trail into `hashes` (long[CROWD_STEPS + 1]): the step its
+// struck person was told to get up, or -1 when it never was; -2 when the
+// crowd could not be made.
+crowd_trail(g: *Gaits, lib: *GetUps, hashes: ptr) -> int {
+    trail = hashes as long[]
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, STEP)
+    physics.attach(e)
+    floor = engine.object(e, "Floor", null)
+    behaviour.object_set_position(floor, core.vec3(0.0, 0.0 - 0.5, 0.0))
+    physics.box_collider(floor, core.vec3(60.0, 0.5, 60.0), physics.material(0.8, 0.0))
+    people = calloc(CROWD, 8) as ptr[]
+    goals = calloc(CROWD * 3, 8) as float[]
+    made = true
+    k = 0
+    while k < CROWD {
+        c = character.humanoid(e, "Person", MANNEQUIN, g)
+        people[k] = c as ptr
+        if c == null {
+            made = false
+        } else {
+            turn = 6.2831853 * (k as float) / (CROWD as float) + 0.3
+            o = character.object_of(c)
+            behaviour.object_set_position(o, core.vec3(CROWD_RING * core.cos_of(turn), 0.0, CROWD_RING * core.sin_of(turn)))
+            mover.settle(character.mover_of(c))
+            physics.character_set_solid(physics.character_of(o), true)
+            made = made && character.physical(c) && character.physanim_of(c) != null
+            made = made && character.get_up_add(c, "LayToIdle") >= 0 && character.get_ups_use(c, lib) >= 0
+            goals[k * 3] = 0.0 - CROWD_RING * core.cos_of(turn)
+            goals[k * 3 + 2] = 0.0 - CROWD_RING * core.sin_of(turn)
+        }
+        k = k + 1
+    }
+    asked = 0 - 1
+    g_crowd_stood = 0 - 1
+    if made {
+        scratch = calloc(1, 8)
+        struck = people[0] as *Character
+        step = 0
+        while step <= CROWD_STEPS {
+            h = FNV_BASIS
+            k = 0
+            while k < CROWD {
+                c = people[k] as *Character
+                o = character.object_of(c)
+                h = fold_v3(h, behaviour.object_position(o), scratch)
+                q = behaviour.object_rotation(o)
+                h = fold_float(fold_float(fold_float(fold_float(h, q.x, scratch), q.y, scratch), q.z, scratch), q.w, scratch)
+                h = fold(h, ragdoll_hash(physanim.ragdoll_of(character.physanim_of(c)), scratch))
+                k = k + 1
+            }
+            trail[step] = h
+            if step == CROWD_STEPS { break }
+            if step == CROWD_BLOW {
+                rag = physanim.ragdoll_of(character.physanim_of(struck))
+                at = behaviour.object_position(physics.ragdoll_bone(rag, physanim.bone_named(character.physanim_of(struck), "Hips")))
+                side = hashed(KNOCK_SEED, 1) * 6.2831853
+                strength = 40.0 + hashed(KNOCK_SEED, 2) * 80.0
+                blow = core.v3_mul(core.vec3(core.sin_of(side), 0.15, core.cos_of(side)), strength)
+                made = character.knock(struck, blow, at, false, "Hips", true)
+            }
+            if asked < 0 && step > CROWD_BLOW + CROWD_REST && character.down(struck) {
+                _state = character.get_up(struck, null, 0.4)
+                asked = step
+            } else if asked >= 0 && g_crowd_stood < 0 && !character.acting(struck) && !character.get_up_waiting(struck) {
+                g_crowd_stood = step
+            }
+            k = 0
+            while k < CROWD {
+                c = people[k] as *Character
+                if k > 0 || step < CROWD_BLOW || (asked >= 0 && !character.acting(c) && !character.get_up_waiting(c)) {
+                    at = behaviour.object_position(character.object_of(c))
+                    to = core.vec3(goals[k * 3] - at.x, 0.0, goals[k * 3 + 2] - at.z)
+                    v = core.vec3(0.0, 0.0, 0.0)
+                    if k > 0 || step < CROWD_BLOW { if core.v3_len(to) > CROWD_ARRIVED { v = core.v3_mul(core.v3_normalize(to), CROWD_PACE) } }
+                    character.move(c, v, core.vec3(0.0, 0.0, 0.0))
+                }
+                k = k + 1
+            }
+            engine.engine_update(e, STEP)
+            step = step + 1
+        }
+        g_crowd_risen = asked >= 0 && !character.acting(struck) && !character.get_up_waiting(struck)
+        free(scratch)
+    }
+    k = 0
+    while k < CROWD {
+        if people[k] != null { character.character_free(people[k] as *Character) }
+        k = k + 1
+    }
+    free(people as ptr)
+    free(goals as ptr)
+    physics.physics_free(physics.of(e))
+    figure.figures_free(e)
+    engine.engine_free(e)
+    if !made { return 0 - 2 }
+    return asked
+}
+
 same_trail(a: ptr, b: ptr, count: int) -> bool {
     x = a as long[]
     y = b as long[]
@@ -520,6 +686,48 @@ main() {
     }
     free(forward as ptr)
     free(backward as ptr)
+
+    // A crowd alone and under load (#1205).
+    lib = character.get_ups()
+    takes = ["140_01", "140_02", "140_03", "140_04", "140_08", "140_09"]
+    i = 0
+    while i < 6 {
+        character.get_ups_add(lib, "CMU ${takes[i]}", "${CMU}${takes[i]}.amc.gz", CMU_SKELETON)
+        i = i + 1
+    }
+    calm = calloc(CROWD_STEPS + 1, 8)
+    loaded = calloc(CROWD_STEPS + 1, 8)
+    // The pool a running engine starts (engine.engine_run): a worker for
+    // every hardware thread but this one.
+    jobs.start(0)
+    pool = jobs.threads()
+    began = os.now_monotonic_ns()
+    asked_calm = crowd_trail(g, lib, calm)
+    risen_calm = g_crowd_risen
+    stood_calm = g_crowd_stood
+    calm_ns = os.now_monotonic_ns() - began
+    spinners = spin_start()
+    began = os.now_monotonic_ns()
+    asked_loaded = crowd_trail(g, lib, loaded)
+    loaded_ns = os.now_monotonic_ns() - began
+    spun = spin_stop(spinners)
+    jobs.stop()
+    calm_words = calm as long[]
+    println("  a crowd: ${CROWD} people, ${CROWD_STEPS} steps on ${pool} threads in ${(calm_ns / 1000000) as int} ms, the struck one told to get up at step ${asked_calm} and standing again at ${stood_calm}; step ${CROWD_STEPS} hashes to ${calm_words[CROWD_STEPS]}; run again beside ${spun} threads spinning in ${(loaded_ns / 1000000) as int} ms, told at step ${asked_loaded}")
+    parted = 0 - 1
+    loaded_words = loaded as long[]
+    i = 0
+    while i <= CROWD_STEPS && parted < 0 {
+        if calm_words[i] != loaded_words[i] { parted = i }
+        i = i + 1
+    }
+    if parted >= 0 { println("  the crowd under load parted at step ${parted}") }
+    check("the crowd made, struck and got up again, on a pool", asked_calm >= 0 && risen_calm && (pool > 1 || native.processor_count() <= 1))
+    check("the machine was loaded: a spinner on every hardware thread spun", spun == native.processor_count())
+    check("a crowd on the job pool reads the same to the bit under load (#1205)", parted < 0 && asked_calm == asked_loaded)
+    free(calm)
+    free(loaded)
+    character.get_ups_free(lib)
     character.gaits_free(g)
 
     path_raw = os.getenv("AE3D_DETERMINISM_TRAIL")
