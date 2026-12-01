@@ -105,12 +105,15 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 6, in the module's
-header): the eye's view and lens, its tone mapping and fog, the lights
+in one buffer a frame (`ae3d.batch`, its layout, version 7, in the module's
+header): the eye's view and lens, its tone mapping (none, three.js's
+NeutralToneMapping or its ACESFilmicToneMapping) and fog, the lights
 (ambient, a hemisphere, up to four directional, two spot and two point
 lights, two of them casting shadows or projecting maps), the textures that are new since
-(image files, decoded by `ae3d.picture` in the batch's own process), each
-draw's world matrix, material, map, alpha map and alpha test and shadow
+(image files, decoded by `ae3d.picture` in the batch's own process, read
+flipped or held at their edges as three.js's flipY and wrapping ask), each
+draw's world matrix, material, map, alpha map and alpha test, normal,
+roughness, metalness, occlusion and emissive maps, and shadow
 flags, and the meshes that are
 new or changed since, a mesh with its vertices' colours if it has them, or
 drawn as lines. A draw can be instanced (three.js's InstancedMesh): it names
@@ -162,6 +165,23 @@ reads one face's texel where OpenGL averages three). `batch_draw` draws the
 canvases and `batch_pixels` reads the batch's back, rows top first, for a
 host that composites the picture itself. OpenGL only so far.
 
+Version 7 takes a glTF's standard material whole: a draw's normal map (in
+tangent space, its frame made from the screen derivatives as three.js's
+getTangentFrame makes it for a mesh without tangents), roughness and
+metalness maps (green and blue), occlusion map (red, raised for the
+bounces on the standard) and emissive map, each with its own uv matrix,
+and the standard's roughness gains the geometry's, as three.js's has it.
+A texture can be an Ultra HDR image (three.js's UltraHDRLoader's file: the
+JPEG and its gain map, with the loader's metadata), decoded here into its
+light as that loader decodes it and kept in floats; an environment can be
+made of an equirectangular texture, a PMREM as
+PMREMGenerator.fromEquirectangular makes it, or a plain mipmapped cube as
+WebGLCubeRenderTarget.fromEquirectangularTexture makes one; and a
+background (three.js's scene.background, a texture) is drawn first from
+one, the PMREM at roughnessToMip of the blurriness or the cube at the
+level a GPU would pick, through its intensity and rotation, tone mapped
+unless its colours are sRGB.
+
 A host cannot send shader text: a batch names one of ae3d's own pairs.
 Material 5 is the one ShaderMaterial ae3d has a copy of, that example's
 sky (its GLSL ported by hand to `batchmaterials.sky_vertex` and
@@ -200,6 +220,14 @@ material lit by it alone as three.js's model says; a room of six coloured
 walls, its PMREM's sharp level the walls and its last level three.js's
 integration worked out on the CPU, and a white Lambert cube's faces each
 its normal's irradiance, turned by an environmentRotation and seen with
-the eye gone round. It draws three.js's README cube from the batches its
+the eye gone round. Version 7: the quad with each map, held to the quad
+without it or to what the map says (a normal map turning the normal along
+the tangent, the bitangent, the bitangent flipped by the normal scale;
+roughness and metalness maps as their factors; an occlusion map halving a
+Lambert's ambient light; an emissive map's colour), ACES Filmic worked out
+on the CPU, an Ultra HDR image's light three.js's at every texel of a cube
+of it (and its PMREM in half floats), an equirectangular image's faces
+where three.js's equirectUv puts them, and backgrounds of a cube and a
+PMREM. It draws three.js's README cube from the batches its
 `AeRenderer` made on sae's engine, held by three.js's own maths to within
 1/255.
