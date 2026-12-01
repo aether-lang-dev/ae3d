@@ -10,9 +10,9 @@
 // is changed, and a batch that is malformed or over the limits changes
 // nothing and says why.
 //
-// Layout, version 5: 32-bit words, little-endian (u = unsigned, f = float).
+// Layout, version 6: 32-bit words, little-endian (u = unsigned, f = float).
 //
-//   u  magic  0x31424541 ("AEB1")     u  version  5
+//   u  magic  0x31424541 ("AEB1")     u  version  6
 //   u  words, the whole batch's       u  frame, the host's count
 //   f  view[16]        the eye's view (three.js's matrixWorldInverse), a column at a time
 //   f  projection[16]  OpenGL's clip space (y up, z -1 to 1)
@@ -66,6 +66,26 @@
 //      either part alone, the other kept. A set sent with another N and no
 //      colours has none: its instances are white.
 //   u  instance sets freed, then their ids
+//   u  environments E (4 live at most), then for each a scene to make
+//      three.js's PMREM of (PMREMGenerator.fromScene), ENV_HEAD_WORDS and then:
+//        u id (not 0), u side (its cube's faces' texels, three.js's cubeSize:
+//          a power of two, 64 to 512; three.js's is 256 at least),
+//        f sigma (the blur, in radians; 0 none), f near, f far (its cube
+//          camera's), f position[3] (the camera's, in the world),
+//        f clear[3] (what the cube is cleared to: the scene's background
+//          colour or the clear colour, linear)
+//        u lights L, then L lights as the batch's (44 words each), none
+//          casting a shadow or projecting a map
+//        u draws D, then D draws as the batch's (48 words each), of the
+//          batch's meshes, textures and instance sets; none casting or
+//          receiving a shadow
+//      Each is drawn and filtered when it is taken (Environments, below);
+//      its PMREM is kept till it is freed or sent again.
+//   u  environments freed, then their ids
+//   u  environment: the one the scene is lit by (its id, 0 none),
+//      f intensity (three.js's scene.environmentIntensity),
+//      f rotation[9] (three.js's envMapRotation: scene.environmentRotation
+//        as a matrix, transposed, a column at a time)
 //   u  draws D, then for each (48 words):
 //        u mesh id, u material (1 normals, 2 standard, 3 basic, 4 Lambert, 5 sky, 6 Phong),
 //        u flags (1 both sides, 2 the mesh's colours, 4 its back side only,
@@ -90,6 +110,25 @@
 //
 // A mesh's colours ride in its uv (ae3d.batchmaterials), so a draw that
 // takes its mesh's colours has no map.
+//
+// Environments: three.js's PMREMGenerator.fromScene, made as it makes it.
+// The scene is drawn into a cube of six faces `side` texels a side, from
+// its position, a 90 degree camera a face (OpenGL's cube faces, as
+// three.js's CubeCamera draws them), its light kept linear and unclamped
+// (floats, where three.js keeps half floats; no tone mapping, no sRGB, no
+// fog), cleared to its clear colour. With a sigma, the cube is blurred twice by three.js's spherical
+// Gaussian, each pass sigma over the square root of 2 (sigma held to pi),
+// and its mipmaps made. Then the PMREM's levels: level k, of side >> k,
+// for k from 0 to log2(side) - 3, at roughness 1 - sqrt(1 - k / that);
+// the last three integrated over the cube's 16-texel level, the rest
+// sampled with GGX (256 samples, each read at the level its solid angle
+// matches). A draw with the standard, Lambert or Phong material takes the
+// scene's environment as three.js's lights_fragment_maps does: its
+// irradiance along the normal from the last level, and for the standard
+// its radiance along the reflection at roughnessToMip. Every cube is kept
+// in a 2D texture and read as OpenGL reads a cube, seamlessly
+// (ae3d.batchmaterials), but across a corner it reads one face's texel
+// where OpenGL averages three.
 //
 // The materials are ae3d.batchmaterials': three.js's MeshNormalMaterial,
 // MeshStandardMaterial, MeshLambertMaterial, MeshPhongMaterial,
@@ -116,6 +155,9 @@ import ae3d.gpu (GpuShader)
 import ae3d.shaderlib (mat4, vec2, vec3, vec4, mat4_floats, mul_m4, m4_at, Texture)
 import ae3d.batchmaterials
 import ae3d.picture
+import ae3d.offscreen
+import ae3d.glapi
+import std.time (now_ms)
 
 exports (
     Batch, batch_new, batch_free, batch_set_limits, batch_submit, batch_draw, batch_pixels,
@@ -128,7 +170,9 @@ exports (
     LIGHT_AMBIENT, LIGHT_DIRECTIONAL, LIGHT_HEMISPHERE, LIGHT_SPOT, LIGHT_POINT, MAX_LIGHTS, MAX_DIRECTIONAL, MAX_SPOT, MAX_POINT,
     MAX_HEMISPHERE, MAX_SLOTS, cube_face,
     INSTANCE_MATRICES, INSTANCE_COLOURS, MAX_INSTANCES, batch_set_instance_limit, batch_instance_count, batch_instance_set_count,
-    TONE_NONE, TONE_NEUTRAL, FOG_NONE, FOG_LINEAR
+    TONE_NONE, TONE_NEUTRAL, FOG_NONE, FOG_LINEAR,
+    ENV_HEAD_WORDS, ENV_SCENE_WORDS, MAX_ENVIRONMENTS, MIN_ENVIRONMENT_SIDE, MAX_ENVIRONMENT_SIDE, batch_environment_count,
+    batch_environment_ms, batch_environment_canvas, batch_environment_top, batch_environments_made
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -136,9 +180,11 @@ extern free(p: ptr)
 extern ldexp(x: float, e: int) -> float
 extern sqrt(x: float) -> float
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern log2(x: float) -> float
+extern pow(x: float, y: float) -> float
 
 const MAGIC = 826426689            // "AEB1", 0x31424541
-const VERSION = 5
+const VERSION = 6
 const HEADER_WORDS = 48
 const LIGHT_WORDS = 44
 const DRAW_WORDS = 48
@@ -183,6 +229,15 @@ const MAX_SLOTS = 2
 const INSTANCE_MATRICES = 1
 const INSTANCE_COLOURS = 2
 const MAX_INSTANCES = 1048576      // live instances over every set, unless a host sets fewer
+const ENV_HEAD_WORDS = 11          // an environment's words before its lights
+const ENV_SCENE_WORDS = 11         // the scene's environment: its id, intensity and rotation
+const MAX_ENVIRONMENTS = 4         // live environments
+const MIN_ENVIRONMENT_SIDE = 64
+const MAX_ENVIRONMENT_SIDE = 512
+const GGX_SAMPLES = 256.0          // three.js's PMREMGenerator's
+const INTEGRATION_SIZE = 16.0
+const INTEGRATION_LEVELS = 3
+const LOD_MIN = 3
 
 // three.js's DFG table (src/renderers/shaders/DFGLUTData.js at
 // mrdoob/three.js 6c4e631a1f, MIT, copyright 2010-2026 three.js authors):
@@ -248,6 +303,67 @@ struct BatchTexture {
     height: int
 }
 
+struct BatchEnvironment {
+    id: long
+    side: int                      // its faces' texels at level 0
+    top: int                       // its PMREM's last level
+    canvas: int                    // its PMREM, a float canvas (levels side by side, batchmaterials' env_pm_origin)
+}
+
+// Where a batch's sections are, for the checks of draws that name what
+// they hold: the textures, meshes and instance sets sent and freed.
+struct Sections {
+    tsent_at: int
+    tsent: int
+    tfreed_at: int
+    tfreed: int
+    sent_at: int
+    sent: int
+    freed_at: int
+    freed: int
+    isent_at: int
+    isent: int
+    ifreed_at: int
+    ifreed: int
+}
+
+// What a queued draw takes beside its own words: the canvas, the output
+// step (fog, tone mapping and its exposure, sRGB or linear), the shadow
+// maps and spot maps (GL textures), the normal biases, the environment
+// (on, intensity, last level, side; its texture; the rows that turn the
+// eye's space into the map's), and a viewport (vw 0 the whole canvas).
+struct DrawContext {
+    canvas: int
+    fogged: float
+    toned: float
+    exposure: float
+    encode: float
+    nb0: float
+    nb1: float
+    shadow0: int
+    shadow1: int
+    smap0: int
+    smap1: int
+    env_on: float
+    env_intensity: float
+    env_top: float
+    env_side: float
+    env_texture: int
+    e00: float
+    e01: float
+    e02: float
+    e10: float
+    e11: float
+    e12: float
+    e20: float
+    e21: float
+    e22: float
+    vx: int
+    vy: int
+    vw: int
+    vh: int
+}
+
 struct Batch {
     renderer: ptr                  // *GLRenderer, the host's
     canvas: int
@@ -283,6 +399,19 @@ struct Batch {
     sets: ptr                      // list of *BatchInstances
     instances: int                 // live, over every set
     max_instances: int
+    envs: ptr                      // list of *BatchEnvironment
+    env_ms: long                   // the last environment's making, in ms (its GPU work finished)
+    env_made: int                  // environments made so far
+    sec: ptr                       // *Sections, the batch being checked's
+    ctx: ptr                       // *DrawContext
+    quad: int                      // a quad over clip space, for the environment's passes (0 till one is made)
+    quad_mesh: ptr
+    pvs: ptr                       // the passes' vertex shaders (one a pair) and pixel shaders
+    gvs: ptr
+    ivs: ptr
+    blur_ps: ptr
+    ggx_ps: ptr
+    int_ps: ptr
 }
 
 fn identity() -> mat4 {
@@ -349,10 +478,10 @@ batch_new(r: *GLRenderer, w: int, h: int) -> *Batch {
                                      zero, uy, zero, v4, zero, uy, zero, v4, v4,
                                      zero, zero, v4, zero, zero, v4,
                                      v4, v4, v2, v2, v4, v4, 0.0,
-                                     v4, zero, vec2(0.0, 1.0),
-                                     nothing, 0.0, nothing, 0.0, nothing, nothing, nothing, nothing, nothing) as ptr
+                                     v4, zero, vec3(0.0, 1.0, 1.0), v4, ux, uy, up,
+                                     nothing, 0.0, nothing, 0.0, nothing, nothing, nothing, nothing, nothing, nothing) as ptr
     b.bvs = batchmaterials.basic_vertex(one, one, 0.0, ux, uy, ux, uy, 0.0) as ptr
-    b.bps = batchmaterials.basic_pixel(vec3(1.0, 1.0, 1.0), 1.0, 0.0, 0.0, nothing, 0.0, nothing, v4, zero, vec2(0.0, 1.0)) as ptr
+    b.bps = batchmaterials.basic_pixel(vec3(1.0, 1.0, 1.0), 1.0, 0.0, 0.0, nothing, 0.0, nothing, v4, zero, vec3(0.0, 1.0, 1.0)) as ptr
     b.kvs = batchmaterials.sky_vertex(one, one) as ptr
     b.kps = batchmaterials.sky_pixel(zero, zero, 0.0, 1.0) as ptr
     b.dvs = batchmaterials.depth_vertex(one, one, ux, uy, ux, uy, 0.0) as ptr
@@ -372,6 +501,9 @@ batch_new(r: *GLRenderer, w: int, h: int) -> *Batch {
     b.max_draws = 16384
     b.sets = list.new()
     b.max_instances = MAX_INSTANCES
+    b.envs = list.new()
+    b.sec = heap.new(Sections) as ptr
+    b.ctx = heap.new(DrawContext) as ptr
     return b
 }
 
@@ -419,6 +551,26 @@ batch_free(b: *Batch) {
         k = k + 1
     }
     list.free(b.sets)
+    k = 0
+    while k < list.size(b.envs) {
+        e = list.get_raw(b.envs, k) as *BatchEnvironment
+        gl.renderer_canvas_free(r, e.canvas)
+        heap.free(e)
+        k = k + 1
+    }
+    list.free(b.envs)
+    if b.quad != 0 {
+        gl.renderer_mesh_free(r, b.quad)
+        core.mesh_destroy(b.quad_mesh)
+        gpu.shader_free(b.pvs as *GpuShader)
+        gpu.shader_free(b.gvs as *GpuShader)
+        gpu.shader_free(b.ivs as *GpuShader)
+        gpu.shader_free(b.blur_ps as *GpuShader)
+        gpu.shader_free(b.ggx_ps as *GpuShader)
+        gpu.shader_free(b.int_ps as *GpuShader)
+    }
+    heap.free(b.sec as *Sections)
+    heap.free(b.ctx as *DrawContext)
     gl.renderer_canvas_free(r, b.canvas)
     k = 0
     while k < MAX_SLOTS {
@@ -455,6 +607,32 @@ batch_texture_count(b: *Batch) -> int { return list.size(b.texs) }
 // Live instance sets, and live instances over all of them.
 batch_instance_set_count(b: *Batch) -> int { return list.size(b.sets) }
 batch_instance_count(b: *Batch) -> int { return b.instances }
+// Live environments; the last one's making in ms (drawn, filtered and
+// its GPU work finished), and how many have been made; environment `id`'s PMREM, a float canvas (0
+// none: what a test reads back), and its last level.
+batch_environment_count(b: *Batch) -> int { return list.size(b.envs) }
+batch_environment_ms(b: *Batch) -> long { return b.env_ms }
+batch_environments_made(b: *Batch) -> int { return b.env_made }
+batch_environment_canvas(b: *Batch, id: long) -> int {
+    k = find_env(b, id)
+    if k < 0 { return 0 }
+    return (list.get_raw(b.envs, k) as *BatchEnvironment).canvas
+}
+batch_environment_top(b: *Batch, id: long) -> int {
+    k = find_env(b, id)
+    if k < 0 { return 0 - 1 }
+    return (list.get_raw(b.envs, k) as *BatchEnvironment).top
+}
+
+fn find_env(b: *Batch, id: long) -> int {
+    k = 0
+    while k < list.size(b.envs) {
+        if (list.get_raw(b.envs, k) as *BatchEnvironment).id == id { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
 // The shadow maps the last batch drew, and slot k's data canvas (0 none):
 // what a test reads the depths of.
 batch_shadow_count(b: *Batch) -> int { return b.shadows }
@@ -626,6 +804,126 @@ fn earlier(data: ptr, at: int, k: int, id: long) -> bool {
     return false
 }
 
+// The `n` lights at word `at` checked (`what` names them in a refusal):
+// their kinds, directions, shadows and maps, and how many of each. An
+// environment's (`env`) cast no shadow and project no map.
+fn check_lights(data: ptr, at: int, n: int, what: string, env: bool) -> string {
+    directional = 0
+    spots = 0
+    points = 0
+    hemis = 0
+    slots = 0
+    k = 0
+    while k < n {
+        l = at + k * LIGHT_WORDS
+        kind = word(data, l)
+        point = kind == (LIGHT_POINT as long)
+        if kind == (LIGHT_DIRECTIONAL as long) || kind == (LIGHT_SPOT as long) || kind == (LIGHT_HEMISPHERE as long) {
+            dx = wf(data, l + 4)
+            dy = wf(data, l + 5)
+            dz = wf(data, l + 6)
+            if !(dx * dx + dy * dy + dz * dz > 0.000000000001) { return "${what} ${k} has no direction" }
+        } else if kind != (LIGHT_AMBIENT as long) && !point {
+            return "${what} ${k}'s kind ${kind} is not one there is"
+        }
+        if kind == (LIGHT_DIRECTIONAL as long) { directional = directional + 1 }
+        if kind == (LIGHT_SPOT as long) { spots = spots + 1 }
+        if point { points = points + 1 }
+        if kind == (LIGHT_HEMISPHERE as long) { hemis = hemis + 1 }
+        shadow = word(data, l + 18)
+        if shadow > 1 { return "${what} ${k}'s shadow word ${shadow} is not 0 or 1" }
+        if shadow == 1 && kind != (LIGHT_DIRECTIONAL as long) && kind != (LIGHT_SPOT as long) && !point {
+            return "${what} ${k} casts a shadow, which only a directional, spot or point light does"
+        }
+        lmap = word(data, l + 17)
+        if lmap != 0 && kind != (LIGHT_SPOT as long) { return "${what} ${k} has a map, which only a spot light takes" }
+        if shadow == 1 {
+            mw = word(data, l + 23)
+            mh = word(data, l + 24)
+            if mw < 1 || mh < 1 || mw > (MAX_SHADOW_SIDE as long) || mh > (MAX_SHADOW_SIDE as long) {
+                return "${what} ${k}'s shadow map is ${mw} by ${mh}, not 1 to ${MAX_SHADOW_SIDE} a side"
+            }
+            if point && (mw != mh || mw * 3 > (MAX_SHADOW_SIDE as long)) {
+                return "batch: point light ${k}'s shadow map faces are ${mw} by ${mh}, not square and at most ${MAX_SHADOW_SIDE / 3} a side"
+            }
+        }
+        if shadow == 1 || lmap != 0 { slots = slots + 1 }
+        near = wf(data, l + 41)
+        far = wf(data, l + 42)
+        if point && shadow == 1 {
+            if !(near > 0.0) || !(far > near) || !(far < 1.0e30) { return "batch: point light ${k}'s shadow camera's near ${near} and far ${far}" }
+        } else if word(data, l + 41) != 0 || word(data, l + 42) != 0 {
+            return "${what} ${k}'s near and far words are not 0"
+        }
+        if word(data, l + 43) != 0 { return "${what} ${k}'s last word is not 0" }
+        k = k + 1
+    }
+    if directional > MAX_DIRECTIONAL { return "batch: ${directional} directional lights, more than ${MAX_DIRECTIONAL}" }
+    if spots > MAX_SPOT { return "batch: ${spots} spot lights, more than ${MAX_SPOT}" }
+    if points > MAX_POINT { return "batch: ${points} point lights, more than ${MAX_POINT}" }
+    if hemis > MAX_HEMISPHERE { return "batch: ${hemis} hemisphere lights, more than ${MAX_HEMISPHERE}" }
+    if slots > MAX_SLOTS { return "batch: ${slots} lights cast shadows or project maps, more than ${MAX_SLOTS}" }
+    if env && slots > 0 { return "${what}s cast a shadow or project a map, which an environment's do not" }
+    return ""
+}
+
+// A draw at word `d` checked (`what` names it in a refusal): its mesh,
+// material, flags, maps, alpha test and instances, against the sections
+// in b.sec.
+fn check_draw(b: *Batch, data: ptr, d: int, what: string) -> string {
+    sec = b.sec as *Sections
+    attrs = drawable(b, data, sec.sent_at, sec.sent, sec.freed_at, sec.freed, word(data, d))
+    if attrs < 0 { return "${what} names mesh ${word(data, d)}, which is not there" }
+    material = wint(data, d + 1)
+    if material < MATERIAL_NORMAL || material > MATERIAL_PHONG { return "${what}'s material ${material} is not one there is" }
+    flags = wint(data, d + 2)
+    if flags > FLAGS_ALL { return "${what}'s flags ${flags}" }
+    if (flags & FLAG_DOUBLE_SIDE) != 0 && (flags & FLAG_BACK_SIDE) != 0 { return "${what} is both sides and its back side only" }
+    if (attrs & MESH_LINES) != 0 {
+        if material != MATERIAL_BASIC { return "${what} draws lines mesh ${word(data, d)} with material ${material}, not the basic" }
+        if (flags & FLAG_CASTS) != 0 { return "${what}'s lines cast a shadow" }
+    }
+    if (flags & FLAG_MESH_COLOURS) != 0 {
+        if material == MATERIAL_NORMAL || material == MATERIAL_SKY { return "${what} asks for its mesh's colours, which its material does not take" }
+        if (attrs & MESH_COLOURS) == 0 { return "${what} asks for mesh ${word(data, d)}'s colours, which it has none of" }
+    }
+    map = word(data, d + 28)
+    if map != 0 {
+        if material == MATERIAL_NORMAL || material == MATERIAL_SKY { return "${what} has a map, which its material does not take" }
+        if (attrs & MESH_COLOURS) != 0 { return "${what} asks mesh ${word(data, d)} for a map's uv, which its colours take" }
+        if !mappable(b, data, sec.tsent_at, sec.tsent, sec.tfreed_at, sec.tfreed, map) { return "${what} names texture ${map}, which is not there" }
+    }
+    amap = word(data, d + 38)
+    if amap != 0 {
+        if material == MATERIAL_NORMAL || material == MATERIAL_SKY { return "${what} has an alpha map, which its material does not take" }
+        if (attrs & MESH_COLOURS) != 0 { return "${what} asks mesh ${word(data, d)} for an alpha map's uv, which its colours take" }
+        if !mappable(b, data, sec.tsent_at, sec.tsent, sec.tfreed_at, sec.tfreed, amap) { return "${what} names texture ${amap}, which is not there" }
+    }
+    cutoff = wf(data, d + 45)
+    if !(cutoff >= 0.0 && cutoff <= 1.0) { return "${what}'s alpha test ${cutoff} is not 0 to 1" }
+    if cutoff > 0.0 && (material == MATERIAL_NORMAL || material == MATERIAL_SKY) { return "${what} has an alpha test, which its material does not take" }
+    iset = word(data, d + 46)
+    drawn = word(data, d + 47)
+    if iset == 0 {
+        if drawn != 0 { return "${what} draws ${drawn} instances of no instance set" }
+    } else {
+        have = instanceable(b, data, sec.isent_at, sec.isent, sec.ifreed_at, sec.ifreed, iset)
+        if have < 0 { return "${what} names instance set ${iset}, which is not there" }
+        if drawn > (have as long) { return "${what} draws ${drawn} of instance set ${iset}'s ${have} instances" }
+        if material == MATERIAL_SKY { return "${what} is instanced, which its material is not" }
+        if (attrs & MESH_LINES) != 0 { return "${what} draws lines mesh ${word(data, d)} instanced; lines are not" }
+    }
+    return ""
+}
+
+// An environment section's words, from its header at `at`; checked to fit
+// first.
+fn env_words(data: ptr, at: int) -> int {
+    l = wint(data, at + ENV_HEAD_WORDS)
+    d_at = at + ENV_HEAD_WORDS + 1 + l * LIGHT_WORDS
+    return d_at + 1 + wint(data, d_at) * DRAW_WORDS - at
+}
+
 // The checks, all of them before anything changes: "" when the batch can
 // be taken, else why not.
 fn check(b: *Batch, data: ptr, bytes: int) -> string {
@@ -645,61 +943,8 @@ fn check(b: *Batch, data: ptr, bytes: int) -> string {
     if lights > (MAX_LIGHTS as long) { return "batch: ${lights} lights, more than ${MAX_LIGHTS}" }
     if (at as long) + lights * (LIGHT_WORDS as long) + 1 > (words as long) { return "batch: its lights run past the end" }
     lights_at = at
-    directional = 0
-    spots = 0
-    points = 0
-    hemis = 0
-    slots = 0
-    k = 0
-    while (k as long) < lights {
-        l = at + k * LIGHT_WORDS
-        kind = word(data, l)
-        point = kind == (LIGHT_POINT as long)
-        if kind == (LIGHT_DIRECTIONAL as long) || kind == (LIGHT_SPOT as long) || kind == (LIGHT_HEMISPHERE as long) {
-            dx = wf(data, l + 4)
-            dy = wf(data, l + 5)
-            dz = wf(data, l + 6)
-            if !(dx * dx + dy * dy + dz * dz > 0.000000000001) { return "batch: light ${k} has no direction" }
-        } else if kind != (LIGHT_AMBIENT as long) && !point {
-            return "batch: light ${k}'s kind ${kind} is not one there is"
-        }
-        if kind == (LIGHT_DIRECTIONAL as long) { directional = directional + 1 }
-        if kind == (LIGHT_SPOT as long) { spots = spots + 1 }
-        if point { points = points + 1 }
-        if kind == (LIGHT_HEMISPHERE as long) { hemis = hemis + 1 }
-        shadow = word(data, l + 18)
-        if shadow > 1 { return "batch: light ${k}'s shadow word ${shadow} is not 0 or 1" }
-        if shadow == 1 && kind != (LIGHT_DIRECTIONAL as long) && kind != (LIGHT_SPOT as long) && !point {
-            return "batch: light ${k} casts a shadow, which only a directional, spot or point light does"
-        }
-        lmap = word(data, l + 17)
-        if lmap != 0 && kind != (LIGHT_SPOT as long) { return "batch: light ${k} has a map, which only a spot light takes" }
-        if shadow == 1 {
-            mw = word(data, l + 23)
-            mh = word(data, l + 24)
-            if mw < 1 || mh < 1 || mw > (MAX_SHADOW_SIDE as long) || mh > (MAX_SHADOW_SIDE as long) {
-                return "batch: light ${k}'s shadow map is ${mw} by ${mh}, not 1 to ${MAX_SHADOW_SIDE} a side"
-            }
-            if point && (mw != mh || mw * 3 > (MAX_SHADOW_SIDE as long)) {
-                return "batch: point light ${k}'s shadow map faces are ${mw} by ${mh}, not square and at most ${MAX_SHADOW_SIDE / 3} a side"
-            }
-        }
-        if shadow == 1 || lmap != 0 { slots = slots + 1 }
-        near = wf(data, l + 41)
-        far = wf(data, l + 42)
-        if point && shadow == 1 {
-            if !(near > 0.0) || !(far > near) || !(far < 1.0e30) { return "batch: point light ${k}'s shadow camera's near ${near} and far ${far}" }
-        } else if word(data, l + 41) != 0 || word(data, l + 42) != 0 {
-            return "batch: light ${k}'s near and far words are not 0"
-        }
-        if word(data, l + 43) != 0 { return "batch: light ${k}'s last word is not 0" }
-        k = k + 1
-    }
-    if directional > MAX_DIRECTIONAL { return "batch: ${directional} directional lights, more than ${MAX_DIRECTIONAL}" }
-    if spots > MAX_SPOT { return "batch: ${spots} spot lights, more than ${MAX_SPOT}" }
-    if points > MAX_POINT { return "batch: ${points} point lights, more than ${MAX_POINT}" }
-    if hemis > MAX_HEMISPHERE { return "batch: ${hemis} hemisphere lights, more than ${MAX_HEMISPHERE}" }
-    if slots > MAX_SLOTS { return "batch: ${slots} lights cast shadows or project maps, more than ${MAX_SLOTS}" }
+    why = check_lights(data, at, lights as int, "batch: light", false)
+    if why != "" { return why }
     at = at + (lights as int) * LIGHT_WORDS
     if at + 1 > words { return "batch: no textures" }
     tsent = wint(data, at)
@@ -883,54 +1128,120 @@ fn check(b: *Batch, data: ptr, bytes: int) -> string {
     }
     at = at + ifreed
     if instances > (b.max_instances as long) { return "batch: ${instances} instances, over the limit of ${b.max_instances}" }
+    sec = b.sec as *Sections
+    sec.tsent_at = tsent_at
+    sec.tsent = tsent
+    sec.tfreed_at = tfreed_at
+    sec.tfreed = tfreed
+    sec.sent_at = sent_at
+    sec.sent = sent
+    sec.freed_at = freed_at
+    sec.freed = freed
+    sec.isent_at = isent_at
+    sec.isent = isent
+    sec.ifreed_at = ifreed_at
+    sec.ifreed = ifreed
+    // The environments: each one's scene, checked as the batch's lights
+    // and draws are; then those freed, and the one the scene is lit by.
+    if at + 1 > words { return "batch: no environments" }
+    esent = wint(data, at)
+    at = at + 1
+    esent_at = at
+    if esent > MAX_ENVIRONMENTS { return "batch: ${esent} environments sent, more than ${MAX_ENVIRONMENTS}" }
+    elive = list.size(b.envs)
+    k = 0
+    while k < esent {
+        if at + ENV_HEAD_WORDS + 1 > words { return "batch: environment ${k} runs past the end" }
+        eid = word(data, at)
+        side = word(data, at + 1)
+        if eid == 0 { return "batch: environment ${k} has id 0" }
+        if side < (MIN_ENVIRONMENT_SIDE as long) || side > (MAX_ENVIRONMENT_SIDE as long) || (side & (side - 1)) != 0 {
+            return "batch: environment ${eid}'s side ${side} is not a power of two from ${MIN_ENVIRONMENT_SIDE} to ${MAX_ENVIRONMENT_SIDE}"
+        }
+        sigma = wf(data, at + 2)
+        near = wf(data, at + 3)
+        far = wf(data, at + 4)
+        if !(sigma >= 0.0 && sigma <= 1000.0) { return "batch: environment ${eid}'s sigma ${sigma} is not 0 to 1000" }
+        if !(near > 0.0) || !(far > near) || !(far < 1.0e30) { return "batch: environment ${eid}'s near ${near} and far ${far}" }
+        q = 5
+        while q < ENV_HEAD_WORDS {
+            x = wf(data, at + q)
+            if !(x >= 0.0 - 1.0e30 && x <= 1.0e30) { return "batch: environment ${eid}'s position or clear colour is not a number" }
+            q = q + 1
+        }
+        j = esent_at
+        q = 0
+        while q < k {
+            if word(data, j) == eid { return "batch: environment ${eid} sent twice" }
+            j = j + env_words(data, j)
+            q = q + 1
+        }
+        if find_env(b, eid) < 0 { elive = elive + 1 }
+        l_at = at + ENV_HEAD_WORDS
+        el = word(data, l_at)
+        if el > (MAX_LIGHTS as long) { return "batch: environment ${eid} has ${el} lights, more than ${MAX_LIGHTS}" }
+        if (l_at as long) + 1 + el * (LIGHT_WORDS as long) + 1 > (words as long) { return "batch: environment ${eid}'s lights run past the end" }
+        why = check_lights(data, l_at + 1, el as int, "batch: environment ${eid}'s light", true)
+        if why != "" { return why }
+        d_at = l_at + 1 + (el as int) * LIGHT_WORDS
+        ed = word(data, d_at)
+        if ed > (b.max_draws as long) { return "batch: environment ${eid} has ${ed} draws, over the limit of ${b.max_draws}" }
+        if (d_at as long) + 1 + ed * (DRAW_WORDS as long) > (words as long) { return "batch: environment ${eid}'s draws run past the end" }
+        q = 0
+        while (q as long) < ed {
+            d = d_at + 1 + q * DRAW_WORDS
+            why = check_draw(b, data, d, "batch: environment ${eid}'s draw ${q}")
+            if why != "" { return why }
+            if (wint(data, d + 2) & (FLAG_CASTS + FLAG_RECEIVES)) != 0 { return "batch: environment ${eid}'s draw ${q} casts or receives a shadow" }
+            q = q + 1
+        }
+        at = d_at + 1 + (ed as int) * DRAW_WORDS
+        k = k + 1
+    }
+    if at + 1 > words { return "batch: no environment frees" }
+    efreed = wint(data, at)
+    at = at + 1
+    efreed_at = at
+    if (at as long) + (efreed as long) + 1 > (words as long) { return "batch: environment frees run past the end" }
+    k = 0
+    while k < efreed {
+        fid = word(data, at + k)
+        if find_env(b, fid) < 0 { return "batch: frees environment ${fid}, which is not there" }
+        if earlier(data, at, k, fid) { return "batch: frees environment ${fid} twice" }
+        elive = elive - 1
+        k = k + 1
+    }
+    at = at + efreed
+    if elive > MAX_ENVIRONMENTS { return "batch: ${elive} environments, over the limit of ${MAX_ENVIRONMENTS}" }
+    if at + ENV_SCENE_WORDS + 1 > words { return "batch: no scene environment" }
+    eid = word(data, at)
+    if eid != 0 {
+        named = false
+        j = esent_at
+        q = 0
+        while q < esent {
+            if word(data, j) == eid { named = true }
+            j = j + env_words(data, j)
+            q = q + 1
+        }
+        if !named && find_env(b, eid) >= 0 && !earlier(data, efreed_at, efreed, eid) { named = true }
+        if !named { return "batch: the scene's environment ${eid} is not there" }
+    }
+    q = 1
+    while q < ENV_SCENE_WORDS {
+        x = wf(data, at + q)
+        if !(x >= 0.0 - 1.0e30 && x <= 1.0e30) { return "batch: the scene's environment intensity or rotation is not a number" }
+        q = q + 1
+    }
+    at = at + ENV_SCENE_WORDS
     draws = wint(data, at)
     at = at + 1
     if draws > b.max_draws { return "batch: ${draws} draws, over the limit of ${b.max_draws}" }
     if (at as long) + (draws as long) * DRAW_WORDS != (words as long) { return "batch: its draws do not end it" }
     k = 0
     while k < draws {
-        d = at + k * DRAW_WORDS
-        attrs = drawable(b, data, sent_at, sent, freed_at, freed, word(data, d))
-        if attrs < 0 { return "batch: draw ${k} names mesh ${word(data, d)}, which is not there" }
-        material = wint(data, d + 1)
-        if material < MATERIAL_NORMAL || material > MATERIAL_PHONG { return "batch: draw ${k}'s material ${material} is not one there is" }
-        flags = wint(data, d + 2)
-        if flags > FLAGS_ALL { return "batch: draw ${k}'s flags ${flags}" }
-        if (flags & FLAG_DOUBLE_SIDE) != 0 && (flags & FLAG_BACK_SIDE) != 0 { return "batch: draw ${k} is both sides and its back side only" }
-        if (attrs & MESH_LINES) != 0 {
-            if material != MATERIAL_BASIC { return "batch: draw ${k} draws lines mesh ${word(data, d)} with material ${material}, not the basic" }
-            if (flags & FLAG_CASTS) != 0 { return "batch: draw ${k}'s lines cast a shadow" }
-        }
-        if (flags & FLAG_MESH_COLOURS) != 0 {
-            if material == MATERIAL_NORMAL || material == MATERIAL_SKY { return "batch: draw ${k} asks for its mesh's colours, which its material does not take" }
-            if (attrs & MESH_COLOURS) == 0 { return "batch: draw ${k} asks for mesh ${word(data, d)}'s colours, which it has none of" }
-        }
-        map = word(data, d + 28)
-        if map != 0 {
-            if material == MATERIAL_NORMAL || material == MATERIAL_SKY { return "batch: draw ${k} has a map, which its material does not take" }
-            if (attrs & MESH_COLOURS) != 0 { return "batch: draw ${k} asks mesh ${word(data, d)} for a map's uv, which its colours take" }
-            if !mappable(b, data, tsent_at, tsent, tfreed_at, tfreed, map) { return "batch: draw ${k} names texture ${map}, which is not there" }
-        }
-        amap = word(data, d + 38)
-        if amap != 0 {
-            if material == MATERIAL_NORMAL || material == MATERIAL_SKY { return "batch: draw ${k} has an alpha map, which its material does not take" }
-            if (attrs & MESH_COLOURS) != 0 { return "batch: draw ${k} asks mesh ${word(data, d)} for an alpha map's uv, which its colours take" }
-            if !mappable(b, data, tsent_at, tsent, tfreed_at, tfreed, amap) { return "batch: draw ${k} names texture ${amap}, which is not there" }
-        }
-        cutoff = wf(data, d + 45)
-        if !(cutoff >= 0.0 && cutoff <= 1.0) { return "batch: draw ${k}'s alpha test ${cutoff} is not 0 to 1" }
-        if cutoff > 0.0 && (material == MATERIAL_NORMAL || material == MATERIAL_SKY) { return "batch: draw ${k} has an alpha test, which its material does not take" }
-        iset = word(data, d + 46)
-        drawn = word(data, d + 47)
-        if iset == 0 {
-            if drawn != 0 { return "batch: draw ${k} draws ${drawn} instances of no instance set" }
-        } else {
-            have = instanceable(b, data, isent_at, isent, ifreed_at, ifreed, iset)
-            if have < 0 { return "batch: draw ${k} names instance set ${iset}, which is not there" }
-            if drawn > (have as long) { return "batch: draw ${k} draws ${drawn} of instance set ${iset}'s ${have} instances" }
-            if material == MATERIAL_SKY { return "batch: draw ${k} is instanced, which its material is not" }
-            if (attrs & MESH_LINES) != 0 { return "batch: draw ${k} draws lines mesh ${word(data, d)} instanced; lines are not" }
-        }
+        why = check_draw(b, data, at + k * DRAW_WORDS, "batch: draw ${k}")
+        if why != "" { return why }
         k = k + 1
     }
     return ""
@@ -1336,6 +1647,31 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
         k = k + 1
     }
     at = at + ifreed
+    // The environments: each sent drawn and filtered now, into its PMREM
+    // (environment_make), before the frame's lights are set; then those
+    // freed.
+    esent = wint(data, at)
+    at = at + 1
+    k = 0
+    while k < esent {
+        environment_make(b, data, at)
+        at = at + env_words(data, at)
+        k = k + 1
+    }
+    efreed = wint(data, at)
+    at = at + 1
+    k = 0
+    while k < efreed {
+        fk = find_env(b, word(data, at + k))
+        e = list.get_raw(b.envs, fk) as *BatchEnvironment
+        gl.renderer_canvas_free(r, e.canvas)
+        heap.free(e)
+        list.remove(b.envs, fk)
+        k = k + 1
+    }
+    at = at + efreed
+    env_at = at
+    at = at + ENV_SCENE_WORDS
     draws = wint(data, at)
     at = at + 1
     draws_at = at
@@ -1505,157 +1841,551 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
         }
         q = q + 1
     }
+    x = b.ctx as *DrawContext
+    x.canvas = b.canvas
+    x.fogged = fogged
+    x.toned = toned
+    x.exposure = exposure
+    x.encode = 1.0
+    x.nb0 = snb[0]
+    x.nb1 = snb[1]
+    x.shadow0 = shadow_tex[0]
+    x.shadow1 = shadow_tex[1]
+    x.smap0 = smaps[0]
+    x.smap1 = smaps[1]
+    x.vw = 0
+    env_context(b, x, data, env_at, view)
     gl.renderer_canvas_begin(r, b.canvas, wf(data, 36), wf(data, 37), wf(data, 38), wf(data, 39))
     k = 0
     while k < draws {
-        d = draws_at + k * DRAW_WORDS
-        mk = find(b, word(data, d))
-        m = list.get_raw(b.meshes, mk) as *BatchMesh
-        world = m4_read(data, d + 4)
-        eye = mul_m4(view, world)
-        flags = wint(data, d + 2)
-        double = (flags & FLAG_DOUBLE_SIDE) != 0
-        back = (flags & FLAG_BACK_SIDE) != 0
-        cull = !double
-        material = wint(data, d + 1)
-        tint = 0.0
-        if (flags & FLAG_MESH_COLOURS) != 0 { tint = 1.0 }
-        fog_on = fogged
-        if (flags & FLAG_NO_FOG) != 0 { fog_on = 0.0 }
-        tone_on = toned
-        if (flags & FLAG_NO_TONE) != 0 { tone_on = 0.0 }
-        mapped, map_texture = draw_map(b, data, d + 28)
-        amapped, amap_texture = draw_map(b, data, d + 38)
-        cutoff = wf(data, d + 45)
-        ihandle, icount = draw_instances(b, data, d)
-        instanced = instanced_flag(ihandle)
-        if material == MATERIAL_STANDARD || material == MATERIAL_LAMBERT || material == MATERIAL_PHONG {
-            _a = gpu.set_m4(lvs, "mvp", mul_m4(lens, eye))
-            _b = gpu.set_m4(lvs, "eye", eye)
-            _c = gpu.set_m4(lvs, "turn", normal_turn(eye))
-            _w = gpu.set_m4(lvs, "world", world)
-            _wt = gpu.set_m4(lvs, "world_turn", normal_turn(world))
-            _e = gpu.set_float(lvs, "vertex_colours", tint)
-            _in = gpu.set_float(lvs, "instanced", instanced)
-            _u0 = gpu.set_vec3(lvs, "uv0", wf(data, d + 29), wf(data, d + 30), wf(data, d + 31))
-            _u1 = gpu.set_vec3(lvs, "uv1", wf(data, d + 32), wf(data, d + 33), wf(data, d + 34))
-            _v0 = gpu.set_vec3(lvs, "auv0", wf(data, d + 39), wf(data, d + 40), wf(data, d + 41))
-            _v1 = gpu.set_vec3(lvs, "auv1", wf(data, d + 42), wf(data, d + 43), wf(data, d + 44))
-            lambert = 0.0
-            rough = wf(data, d + 23)
-            metal = wf(data, d + 24)
-            ph = vec4(vec3(0.0, 0.0, 0.0), 0.0)
-            if material == MATERIAL_LAMBERT || material == MATERIAL_PHONG {
-                lambert = 1.0
-                rough = 1.0
-                metal = 0.0
-            }
-            if material == MATERIAL_PHONG {
-                // three.js keeps the shininess at least 1e-4 (WebGLMaterials).
-                shine = wf(data, d + 23)
-                if !(shine >= 0.0001) { shine = 0.0001 }
-                ph = vec4(vec3(wf(data, d + 35), wf(data, d + 36), wf(data, d + 37)), shine)
-            }
-            receives = 0.0
-            if (flags & FLAG_RECEIVES) != 0 { receives = 1.0 }
-            _f = gpu.set_vec3(lps, "colour", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
-            _g = gpu.set_float(lps, "opacity", wf(data, d + 3))
-            _h = gpu.set_float(lps, "rough", rough)
-            _i = gpu.set_float(lps, "metal", metal)
-            _j = gpu.set_vec3(lps, "emissive", wf(data, d + 25), wf(data, d + 26), wf(data, d + 27))
-            _l = gpu.set_float(lps, "lambert", lambert)
-            _ph = gpu.set_vec4(lps, "ph", ph.x, ph.y, ph.z, ph.w)
-            _at = gpu.set_float(lps, "alpha_test", cutoff)
-            _m = gpu.set_float(lps, "mapped", mapped)
-            _am = gpu.set_float(lps, "amapped", amapped)
-            _rc = gpu.set_float(lps, "receives", receives)
-            _fg = gpu.set_vec4(lps, "fog", fog_on, wf(data, 46), wf(data, 47), 0.0)
-            _fc = gpu.set_vec3(lps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
-            _tn = gpu.set_vec2(lps, "tone", tone_on, exposure)
-            _t0 = mem.set_u32_le(b.textures, 0, b.dfg as long)
-            _t1 = mem.set_u32_le(b.textures, 4, map_texture as long)
-            _t2 = mem.set_u32_le(b.textures, 8, amap_texture as long)
-            _t3 = mem.set_u32_le(b.textures, 12, shadow_tex[0] as long)
-            _t4 = mem.set_u32_le(b.textures, 16, shadow_tex[1] as long)
-            _t5 = mem.set_u32_le(b.textures, 20, smaps[0] as long)
-            _t6 = mem.set_u32_le(b.textures, 24, smaps[1] as long)
-            // A back-sided draw's normals turned round (three.js's
-            // FLIP_SIDED, its normal bias's too); a double-sided one drawn
-            // as its back faces turned round, then its front (three.js's
-            // faceDirection, from gl_FrontFacing, which ae3d's pairs do not
-            // read).
-            if back {
-                _fb = gpu.set_float(lps, "facing", 0.0 - 1.0)
-                _n0b = gpu.set_float(lvs, "nb0", 0.0 - snb[0])
-                _n1b = gpu.set_float(lvs, "nb1", 0.0 - snb[1])
-            } else if double {
-                _fd = gpu.set_float(lps, "facing", 0.0 - 1.0)
-                gl.renderer_canvas_draw(r, b.canvas, lvs, lps, m.handle, true, false, b.textures, 7)
-                gl.renderer_canvas_draw_shape(r, b.canvas, true, false)
-                if ihandle != 0 { gl.renderer_canvas_draw_instances(r, b.canvas, ihandle, icount) }
-                _ff = gpu.set_float(lps, "facing", 1.0)
-                cull = true
-            } else {
-                _f1 = gpu.set_float(lps, "facing", 1.0)
-            }
-            gl.renderer_canvas_draw(r, b.canvas, lvs, lps, m.handle, cull, false, b.textures, 7)
-            gl.renderer_canvas_draw_shape(r, b.canvas, back, false)
-            if ihandle != 0 { gl.renderer_canvas_draw_instances(r, b.canvas, ihandle, icount) }
-            if back {
-                _n0 = gpu.set_float(lvs, "nb0", snb[0])
-                _n1 = gpu.set_float(lvs, "nb1", snb[1])
-            }
-        } else if material == MATERIAL_BASIC {
-            vs = b.bvs as *GpuShader
-            ps = b.bps as *GpuShader
-            _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
-            _b = gpu.set_m4(vs, "eye", eye)
-            _e = gpu.set_float(vs, "vertex_colours", tint)
-            _in = gpu.set_float(vs, "instanced", instanced)
-            _u0 = gpu.set_vec3(vs, "uv0", wf(data, d + 29), wf(data, d + 30), wf(data, d + 31))
-            _u1 = gpu.set_vec3(vs, "uv1", wf(data, d + 32), wf(data, d + 33), wf(data, d + 34))
-            _v0 = gpu.set_vec3(vs, "auv0", wf(data, d + 39), wf(data, d + 40), wf(data, d + 41))
-            _v1 = gpu.set_vec3(vs, "auv1", wf(data, d + 42), wf(data, d + 43), wf(data, d + 44))
-            _f = gpu.set_vec3(ps, "colour", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
-            _g = gpu.set_float(ps, "opacity", wf(data, d + 3))
-            _at = gpu.set_float(ps, "alpha_test", cutoff)
-            _m = gpu.set_float(ps, "mapped", mapped)
-            _am = gpu.set_float(ps, "amapped", amapped)
-            _fg = gpu.set_vec4(ps, "fog", fog_on, wf(data, 46), wf(data, 47), 0.0)
-            _fc = gpu.set_vec3(ps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
-            _tn = gpu.set_vec2(ps, "tone", tone_on, exposure)
-            _t0 = mem.set_u32_le(b.textures, 0, map_texture as long)
-            _t1 = mem.set_u32_le(b.textures, 4, amap_texture as long)
-            gl.renderer_canvas_draw(r, b.canvas, vs, ps, m.handle, cull && !m.lines, false, b.textures, 2)
-            gl.renderer_canvas_draw_shape(r, b.canvas, back, m.lines)
-            if ihandle != 0 { gl.renderer_canvas_draw_instances(r, b.canvas, ihandle, icount) }
-        } else if material == MATERIAL_SKY {
-            vs = b.kvs as *GpuShader
-            ps = b.kps as *GpuShader
-            _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
-            _w = gpu.set_m4(vs, "world", world)
-            _t = gpu.set_vec3(ps, "top", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
-            _o = gpu.set_float(ps, "offset", wf(data, d + 23))
-            _x = gpu.set_float(ps, "exponent", wf(data, d + 24))
-            _u = gpu.set_vec3(ps, "bottom", wf(data, d + 25), wf(data, d + 26), wf(data, d + 27))
-            gl.renderer_canvas_draw(r, b.canvas, vs, ps, m.handle, cull, false, null, 0)
-            gl.renderer_canvas_draw_shape(r, b.canvas, back, false)
-        } else {
-            vs = b.vs as *GpuShader
-            ps = b.ps as *GpuShader
-            _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
-            _b = gpu.set_m4(vs, "turn", normal_turn(eye))
-            _in = gpu.set_float(vs, "instanced", instanced)
-            _c = gpu.set_float(ps, "opacity", wf(data, d + 3))
-            gl.renderer_canvas_draw(r, b.canvas, vs, ps, m.handle, cull, false, null, 0)
-            gl.renderer_canvas_draw_shape(r, b.canvas, back, false)
-            if ihandle != 0 { gl.renderer_canvas_draw_instances(r, b.canvas, ihandle, icount) }
-        }
+        queue_draw(b, data, draws_at + k * DRAW_WORDS, view, lens, x)
         k = k + 1
     }
     b.draws = draws
     return ""
 }
+
+// A draw at word `d` queued on the context's canvas, through `view` and
+// `lens`, with the context's output step, shadows, environment and
+// viewport: the frame's draws and an environment's capture alike.
+fn queue_draw(b: *Batch, data: ptr, d: int, view: mat4, lens: mat4, x: *DrawContext) {
+    r = b.renderer as *GLRenderer
+    lvs = b.lvs as *GpuShader
+    lps = b.lps as *GpuShader
+    mk = find(b, word(data, d))
+    m = list.get_raw(b.meshes, mk) as *BatchMesh
+    world = m4_read(data, d + 4)
+    eye = mul_m4(view, world)
+    flags = wint(data, d + 2)
+    double = (flags & FLAG_DOUBLE_SIDE) != 0
+    back = (flags & FLAG_BACK_SIDE) != 0
+    cull = !double
+    material = wint(data, d + 1)
+    tint = 0.0
+    if (flags & FLAG_MESH_COLOURS) != 0 { tint = 1.0 }
+    fog_on = x.fogged
+    if (flags & FLAG_NO_FOG) != 0 { fog_on = 0.0 }
+    tone_on = x.toned
+    if (flags & FLAG_NO_TONE) != 0 { tone_on = 0.0 }
+    mapped, map_texture = draw_map(b, data, d + 28)
+    amapped, amap_texture = draw_map(b, data, d + 38)
+    cutoff = wf(data, d + 45)
+    ihandle, icount = draw_instances(b, data, d)
+    instanced = instanced_flag(ihandle)
+    if material == MATERIAL_STANDARD || material == MATERIAL_LAMBERT || material == MATERIAL_PHONG {
+        _a = gpu.set_m4(lvs, "mvp", mul_m4(lens, eye))
+        _b = gpu.set_m4(lvs, "eye", eye)
+        _c = gpu.set_m4(lvs, "turn", normal_turn(eye))
+        _w = gpu.set_m4(lvs, "world", world)
+        _wt = gpu.set_m4(lvs, "world_turn", normal_turn(world))
+        _e = gpu.set_float(lvs, "vertex_colours", tint)
+        _in = gpu.set_float(lvs, "instanced", instanced)
+        _u0 = gpu.set_vec3(lvs, "uv0", wf(data, d + 29), wf(data, d + 30), wf(data, d + 31))
+        _u1 = gpu.set_vec3(lvs, "uv1", wf(data, d + 32), wf(data, d + 33), wf(data, d + 34))
+        _v0 = gpu.set_vec3(lvs, "auv0", wf(data, d + 39), wf(data, d + 40), wf(data, d + 41))
+        _v1 = gpu.set_vec3(lvs, "auv1", wf(data, d + 42), wf(data, d + 43), wf(data, d + 44))
+        lambert = 0.0
+        rough = wf(data, d + 23)
+        metal = wf(data, d + 24)
+        ph = vec4(vec3(0.0, 0.0, 0.0), 0.0)
+        if material == MATERIAL_LAMBERT || material == MATERIAL_PHONG {
+            lambert = 1.0
+            rough = 1.0
+            metal = 0.0
+        }
+        if material == MATERIAL_PHONG {
+            // three.js keeps the shininess at least 1e-4 (WebGLMaterials).
+            shine = wf(data, d + 23)
+            if !(shine >= 0.0001) { shine = 0.0001 }
+            ph = vec4(vec3(wf(data, d + 35), wf(data, d + 36), wf(data, d + 37)), shine)
+        }
+        receives = 0.0
+        if (flags & FLAG_RECEIVES) != 0 { receives = 1.0 }
+        _f = gpu.set_vec3(lps, "colour", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
+        _g = gpu.set_float(lps, "opacity", wf(data, d + 3))
+        _h = gpu.set_float(lps, "rough", rough)
+        _i = gpu.set_float(lps, "metal", metal)
+        _j = gpu.set_vec3(lps, "emissive", wf(data, d + 25), wf(data, d + 26), wf(data, d + 27))
+        _l = gpu.set_float(lps, "lambert", lambert)
+        _ph = gpu.set_vec4(lps, "ph", ph.x, ph.y, ph.z, ph.w)
+        _at = gpu.set_float(lps, "alpha_test", cutoff)
+        _m = gpu.set_float(lps, "mapped", mapped)
+        _am = gpu.set_float(lps, "amapped", amapped)
+        _rc = gpu.set_float(lps, "receives", receives)
+        _fg = gpu.set_vec4(lps, "fog", fog_on, wf(data, 46), wf(data, 47), 0.0)
+        _fc = gpu.set_vec3(lps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
+        _tn = gpu.set_vec3(lps, "tone", tone_on, x.exposure, x.encode)
+        _t0 = mem.set_u32_le(b.textures, 0, b.dfg as long)
+        _t1 = mem.set_u32_le(b.textures, 4, map_texture as long)
+        _t2 = mem.set_u32_le(b.textures, 8, amap_texture as long)
+        _t3 = mem.set_u32_le(b.textures, 12, x.shadow0 as long)
+        _t4 = mem.set_u32_le(b.textures, 16, x.shadow1 as long)
+        _t5 = mem.set_u32_le(b.textures, 20, x.smap0 as long)
+        _t6 = mem.set_u32_le(b.textures, 24, x.smap1 as long)
+        _t7 = mem.set_u32_le(b.textures, 28, x.env_texture as long)
+        _ev = gpu.set_vec4(lps, "env", x.env_on, x.env_intensity, x.env_top, x.env_side)
+        _e0 = gpu.set_vec3(lps, "et0", x.e00, x.e01, x.e02)
+        _e1 = gpu.set_vec3(lps, "et1", x.e10, x.e11, x.e12)
+        _e2 = gpu.set_vec3(lps, "et2", x.e20, x.e21, x.e22)
+        // A back-sided draw's normals turned round (three.js's
+        // FLIP_SIDED, its normal bias's too); a double-sided one drawn
+        // as its back faces turned round, then its front (three.js's
+        // faceDirection, from gl_FrontFacing, which ae3d's pairs do not
+        // read).
+        if back {
+            _fb = gpu.set_float(lps, "facing", 0.0 - 1.0)
+            _n0b = gpu.set_float(lvs, "nb0", 0.0 - x.nb0)
+            _n1b = gpu.set_float(lvs, "nb1", 0.0 - x.nb1)
+        } else if double {
+            _fd = gpu.set_float(lps, "facing", 0.0 - 1.0)
+            gl.renderer_canvas_draw(r, x.canvas, lvs, lps, m.handle, true, false, b.textures, 8)
+            gl.renderer_canvas_draw_shape(r, x.canvas, true, false)
+            placed(r, x)
+            if ihandle != 0 { gl.renderer_canvas_draw_instances(r, x.canvas, ihandle, icount) }
+            _ff = gpu.set_float(lps, "facing", 1.0)
+            cull = true
+        } else {
+            _f1 = gpu.set_float(lps, "facing", 1.0)
+        }
+        gl.renderer_canvas_draw(r, x.canvas, lvs, lps, m.handle, cull, false, b.textures, 8)
+        gl.renderer_canvas_draw_shape(r, x.canvas, back, false)
+        placed(r, x)
+        if ihandle != 0 { gl.renderer_canvas_draw_instances(r, x.canvas, ihandle, icount) }
+        if back {
+            _n0 = gpu.set_float(lvs, "nb0", x.nb0)
+            _n1 = gpu.set_float(lvs, "nb1", x.nb1)
+        }
+    } else if material == MATERIAL_BASIC {
+        vs = b.bvs as *GpuShader
+        ps = b.bps as *GpuShader
+        _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
+        _b = gpu.set_m4(vs, "eye", eye)
+        _e = gpu.set_float(vs, "vertex_colours", tint)
+        _in = gpu.set_float(vs, "instanced", instanced)
+        _u0 = gpu.set_vec3(vs, "uv0", wf(data, d + 29), wf(data, d + 30), wf(data, d + 31))
+        _u1 = gpu.set_vec3(vs, "uv1", wf(data, d + 32), wf(data, d + 33), wf(data, d + 34))
+        _v0 = gpu.set_vec3(vs, "auv0", wf(data, d + 39), wf(data, d + 40), wf(data, d + 41))
+        _v1 = gpu.set_vec3(vs, "auv1", wf(data, d + 42), wf(data, d + 43), wf(data, d + 44))
+        _f = gpu.set_vec3(ps, "colour", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
+        _g = gpu.set_float(ps, "opacity", wf(data, d + 3))
+        _at = gpu.set_float(ps, "alpha_test", cutoff)
+        _m = gpu.set_float(ps, "mapped", mapped)
+        _am = gpu.set_float(ps, "amapped", amapped)
+        _fg = gpu.set_vec4(ps, "fog", fog_on, wf(data, 46), wf(data, 47), 0.0)
+        _fc = gpu.set_vec3(ps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
+        _tn = gpu.set_vec3(ps, "tone", tone_on, x.exposure, x.encode)
+        _t0 = mem.set_u32_le(b.textures, 0, map_texture as long)
+        _t1 = mem.set_u32_le(b.textures, 4, amap_texture as long)
+        gl.renderer_canvas_draw(r, x.canvas, vs, ps, m.handle, cull && !m.lines, false, b.textures, 2)
+        gl.renderer_canvas_draw_shape(r, x.canvas, back, m.lines)
+        placed(r, x)
+        if ihandle != 0 { gl.renderer_canvas_draw_instances(r, x.canvas, ihandle, icount) }
+    } else if material == MATERIAL_SKY {
+        vs = b.kvs as *GpuShader
+        ps = b.kps as *GpuShader
+        _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
+        _w = gpu.set_m4(vs, "world", world)
+        _t = gpu.set_vec3(ps, "top", wf(data, d + 20), wf(data, d + 21), wf(data, d + 22))
+        _o = gpu.set_float(ps, "offset", wf(data, d + 23))
+        _x = gpu.set_float(ps, "exponent", wf(data, d + 24))
+        _u = gpu.set_vec3(ps, "bottom", wf(data, d + 25), wf(data, d + 26), wf(data, d + 27))
+        gl.renderer_canvas_draw(r, x.canvas, vs, ps, m.handle, cull, false, null, 0)
+        gl.renderer_canvas_draw_shape(r, x.canvas, back, false)
+        placed(r, x)
+    } else {
+        vs = b.vs as *GpuShader
+        ps = b.ps as *GpuShader
+        _a = gpu.set_m4(vs, "mvp", mul_m4(lens, eye))
+        _b = gpu.set_m4(vs, "turn", normal_turn(eye))
+        _in = gpu.set_float(vs, "instanced", instanced)
+        _c = gpu.set_float(ps, "opacity", wf(data, d + 3))
+        gl.renderer_canvas_draw(r, x.canvas, vs, ps, m.handle, cull, false, null, 0)
+        gl.renderer_canvas_draw_shape(r, x.canvas, back, false)
+        placed(r, x)
+        if ihandle != 0 { gl.renderer_canvas_draw_instances(r, x.canvas, ihandle, icount) }
+    }
+}
+
+// The draw queued last made the context's viewport's, when it has one.
+fn placed(r: *GLRenderer, x: *DrawContext) {
+    if x.vw > 0 { gl.renderer_canvas_draw_viewport(r, x.canvas, x.vx, x.vy, x.vw, x.vh) }
+}
+
+// The context's environment: the scene's (the ENV_SCENE_WORDS at `at`),
+// or none. Its rows turn a direction in the eye's space (through `view`)
+// into the map's: the view's turn undone (three.js's
+// transformDirectionByInverseViewMatrix), then envMapRotation (a column at
+// a time, as three.js's mat3 is).
+fn env_context(b: *Batch, x: *DrawContext, data: ptr, at: int, view: mat4) {
+    x.env_on = 0.0
+    x.env_intensity = 0.0
+    x.env_top = 0.0
+    x.env_side = 1.0
+    x.env_texture = b.white
+    x.e00 = 1.0
+    x.e01 = 0.0
+    x.e02 = 0.0
+    x.e10 = 0.0
+    x.e11 = 1.0
+    x.e12 = 0.0
+    x.e20 = 0.0
+    x.e21 = 0.0
+    x.e22 = 1.0
+    id = word(data, at)
+    if id == 0 { return }
+    e = list.get_raw(b.envs, find_env(b, id)) as *BatchEnvironment
+    x.env_on = 1.0
+    x.env_intensity = wf(data, at + 1)
+    x.env_top = e.top as float
+    x.env_side = e.side as float
+    x.env_texture = gl.renderer_canvas_texture(b.renderer as *GLRenderer, e.canvas)
+    m = at + 2
+    x.e00 = env_row(data, m, 0, view, 0)
+    x.e01 = env_row(data, m, 0, view, 1)
+    x.e02 = env_row(data, m, 0, view, 2)
+    x.e10 = env_row(data, m, 1, view, 0)
+    x.e11 = env_row(data, m, 1, view, 1)
+    x.e12 = env_row(data, m, 1, view, 2)
+    x.e20 = env_row(data, m, 2, view, 0)
+    x.e21 = env_row(data, m, 2, view, 1)
+    x.e22 = env_row(data, m, 2, view, 2)
+}
+
+// Entry (i, k) of the rotation at word `m` (a column at a time) times the
+// view's turn's transpose: sum over j of rot[i][j] V[k][j], where V[k][j]
+// is m4_at(view, j, k).
+fn env_row(data: ptr, m: int, i: int, view: mat4, k: int) -> float {
+    return wf(data, m + i) * m4_at(view, 0, k) + wf(data, m + 3 + i) * m4_at(view, 1, k) + wf(data, m + 6 + i) * m4_at(view, 2, k)
+}
+
+// The lit pair's lights made the `n` at word `at` (an environment's: no
+// shadows, no maps), in the eye's space of `view`; every other light off.
+fn env_lights(b: *Batch, data: ptr, at: int, n: int, view: mat4) {
+    lvs = b.lvs as *GpuShader
+    lps = b.lps as *GpuShader
+    ar = 0.0
+    ag = 0.0
+    ab = 0.0
+    _h0 = gpu.set_vec3(lps, "sky", 0.0, 0.0, 0.0)
+    _h1 = gpu.set_vec3(lps, "ground", 0.0, 0.0, 0.0)
+    _h2 = gpu.set_vec3(lps, "up", 0.0, 1.0, 0.0)
+    k = 0
+    while k < MAX_POINT {
+        _o0 = gpu.set_vec3(lps, "pp${k}", 0.0, 0.0, 0.0)
+        _o1 = gpu.set_vec3(lps, "pc${k}", 0.0, 0.0, 0.0)
+        _o2 = gpu.set_vec4(lps, "pa${k}", 0.0, 2.0, 0.0 - 1.0, 0.0)
+        k = k + 1
+    }
+    k = 0
+    while k < MAX_DIRECTIONAL {
+        _d = gpu.set_vec3(lps, "d${k}", 0.0, 0.0, 1.0)
+        _c = gpu.set_vec3(lps, "c${k}", 0.0, 0.0, 0.0)
+        k = k + 1
+    }
+    k = 0
+    while k < MAX_SPOT {
+        _s0 = gpu.set_vec3(lps, "sp${k}", 0.0, 0.0, 0.0)
+        _s1 = gpu.set_vec3(lps, "sd${k}", 0.0, 1.0, 0.0)
+        _s2 = gpu.set_vec3(lps, "sc${k}", 0.0, 0.0, 0.0)
+        _s3 = gpu.set_vec4(lps, "sa${k}", 1.0, 1.0, 0.0, 2.0)
+        k = k + 1
+    }
+    nd = 0
+    ns = 0
+    np = 0
+    k = 0
+    while k < n {
+        l = at + k * LIGHT_WORDS
+        kind = wint(data, l)
+        if kind == LIGHT_AMBIENT {
+            ar = ar + wf(data, l + 1)
+            ag = ag + wf(data, l + 2)
+            ab = ab + wf(data, l + 3)
+        } else if kind == LIGHT_HEMISPHERE {
+            u = eye_direction(view, wf(data, l + 4), wf(data, l + 5), wf(data, l + 6))
+            _y0 = gpu.set_vec3(lps, "sky", wf(data, l + 1), wf(data, l + 2), wf(data, l + 3))
+            _y1 = gpu.set_vec3(lps, "ground", wf(data, l + 10), wf(data, l + 11), wf(data, l + 12))
+            _y2 = gpu.set_vec3(lps, "up", u.x, u.y, u.z)
+        } else if kind == LIGHT_DIRECTIONAL {
+            dd = eye_direction(view, wf(data, l + 4), wf(data, l + 5), wf(data, l + 6))
+            _d = gpu.set_vec3(lps, "d${nd}", dd.x, dd.y, dd.z)
+            _c = gpu.set_vec3(lps, "c${nd}", wf(data, l + 1), wf(data, l + 2), wf(data, l + 3))
+            nd = nd + 1
+        } else if kind == LIGHT_SPOT {
+            sp = eye_point(view, wf(data, l + 7), wf(data, l + 8), wf(data, l + 9))
+            sd = eye_direction(view, wf(data, l + 4), wf(data, l + 5), wf(data, l + 6))
+            _p = gpu.set_vec3(lps, "sp${ns}", sp.x, sp.y, sp.z)
+            _q = gpu.set_vec3(lps, "sd${ns}", sd.x, sd.y, sd.z)
+            _r = gpu.set_vec3(lps, "sc${ns}", wf(data, l + 1), wf(data, l + 2), wf(data, l + 3))
+            _a = gpu.set_vec4(lps, "sa${ns}", wf(data, l + 15), wf(data, l + 16), wf(data, l + 13), wf(data, l + 14))
+            ns = ns + 1
+        } else if kind == LIGHT_POINT {
+            pe = eye_point(view, wf(data, l + 7), wf(data, l + 8), wf(data, l + 9))
+            _p = gpu.set_vec3(lps, "pp${np}", pe.x, pe.y, pe.z)
+            _r = gpu.set_vec3(lps, "pc${np}", wf(data, l + 1), wf(data, l + 2), wf(data, l + 3))
+            _a = gpu.set_vec4(lps, "pa${np}", wf(data, l + 13), wf(data, l + 14), 0.0 - 1.0, 0.0)
+            np = np + 1
+        }
+        k = k + 1
+    }
+    _a = gpu.set_vec3(lps, "ambient", ar, ag, ab)
+    _ds = gpu.set_vec4(lps, "dslot", 0.0 - 1.0, 0.0 - 1.0, 0.0 - 1.0, 0.0 - 1.0)
+    _ss = gpu.set_vec4(lps, "sslot", 0.0 - 1.0, 0.0 - 1.0, 0.0, 0.0)
+    _p0 = gpu.set_vec4(lps, "sh0", 0.0, 0.0, 0.0, 0.0)
+    _p1 = gpu.set_vec4(lps, "sh1", 0.0, 0.0, 0.0, 0.0)
+    _z0 = gpu.set_vec2(lps, "size0", 1.0, 1.0)
+    _z1 = gpu.set_vec2(lps, "size1", 1.0, 1.0)
+    _sk = gpu.set_vec4(lps, "sk", 0.0, 0.0, 0.0, 0.0)
+    _pn = gpu.set_vec4(lps, "pn", 0.0, 0.0, 0.0, 0.0)
+    _m0 = gpu.set_m4(lvs, "s0", identity())
+    _m1 = gpu.set_m4(lvs, "s1", identity())
+    _n0 = gpu.set_float(lvs, "nb0", 0.0)
+    _n1 = gpu.set_float(lvs, "nb1", 0.0)
+}
+
+// An environment's cube face k (OpenGL's order: +x, -x, +y, -y, +z, -z):
+// `which` 0 its axis, 1 its right, 2 its up, so that a direction d lands
+// at (d.right, d.up) / d.axis on it, OpenGL's (sc, tc) / |ma|.
+fn env_face_axis(k: int, which: int) -> Vec3 {
+    if which == 0 {
+        if k == 0 { return core.vec3(1.0, 0.0, 0.0) }
+        if k == 1 { return core.vec3(0.0 - 1.0, 0.0, 0.0) }
+        if k == 2 { return core.vec3(0.0, 1.0, 0.0) }
+        if k == 3 { return core.vec3(0.0, 0.0 - 1.0, 0.0) }
+        if k == 4 { return core.vec3(0.0, 0.0, 1.0) }
+        return core.vec3(0.0, 0.0, 0.0 - 1.0)
+    }
+    if which == 1 {
+        if k == 0 { return core.vec3(0.0, 0.0, 0.0 - 1.0) }
+        if k == 1 { return core.vec3(0.0, 0.0, 1.0) }
+        if k == 5 { return core.vec3(0.0 - 1.0, 0.0, 0.0) }
+        return core.vec3(1.0, 0.0, 0.0)
+    }
+    if k == 2 { return core.vec3(0.0, 0.0, 1.0) }
+    if k == 3 { return core.vec3(0.0, 0.0, 0.0 - 1.0) }
+    return core.vec3(0.0, 0.0 - 1.0, 0.0)
+}
+
+// Face k's camera's view at `at`: rows its right, its up and minus its
+// axis, a column at a time (a turn, not a mirror: right x up = -axis).
+fn env_face_view(k: int, at: Vec3) -> mat4 {
+    a = env_face_axis(k, 0)
+    rt = env_face_axis(k, 1)
+    up = env_face_axis(k, 2)
+    return mat4_floats(rt.x, up.x, 0.0 - a.x, 0.0,
+                       rt.y, up.y, 0.0 - a.y, 0.0,
+                       rt.z, up.z, 0.0 - a.z, 0.0,
+                       0.0 - (rt.x * at.x + rt.y * at.y + rt.z * at.z), 0.0 - (up.x * at.x + up.y * at.y + up.z * at.z),
+                       a.x * at.x + a.y * at.y + a.z * at.z, 1.0)
+}
+
+fn log2_int(n: int) -> int {
+    k = 0
+    while (1 << (k + 1)) <= n { k = k + 1 }
+    return k
+}
+
+// The passes' quad and shaders, made the first time an environment is.
+fn passes_ready(b: *Batch) {
+    if b.quad != 0 { return }
+    m = core.mesh_create()
+    _r = core.mesh_reserve(m, 4, 6)
+    _a = geometry.mesh_push_vertex(m, 0.0 - 1.0, 0.0 - 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    _b = geometry.mesh_push_vertex(m, 1.0, 0.0 - 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    _c = geometry.mesh_push_vertex(m, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0)
+    _d = geometry.mesh_push_vertex(m, 0.0 - 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+    _i0 = geometry.mesh_push_index(m, 0)
+    _i1 = geometry.mesh_push_index(m, 1)
+    _i2 = geometry.mesh_push_index(m, 2)
+    _i3 = geometry.mesh_push_index(m, 0)
+    _i4 = geometry.mesh_push_index(m, 2)
+    _i5 = geometry.mesh_push_index(m, 3)
+    b.quad_mesh = m
+    b.quad = gl.renderer_mesh_new(b.renderer as *GLRenderer, m)
+    nothing = Texture { image: null }
+    zero = vec3(0.0, 0.0, 0.0)
+    b.pvs = batchmaterials.pass_vertex() as ptr
+    b.gvs = batchmaterials.pass_vertex() as ptr
+    b.ivs = batchmaterials.pass_vertex() as ptr
+    b.blur_ps = batchmaterials.env_blur_pixel(nothing, 0.1, 1.0, zero) as ptr
+    b.ggx_ps = batchmaterials.env_ggx_pixel(nothing, 0.0, 0.0, 1.0, 0.0, zero) as ptr
+    b.int_ps = batchmaterials.env_integrate_pixel(nothing, 1.0, 0.0, 1.0, 0.0, zero) as ptr
+}
+
+// A pass queued on float canvas `c`: the quad, through `vs` and `ps`,
+// reading texture `src`, into the rectangle `w` by `h` at (x, y).
+fn pass(b: *Batch, c: int, vs: ptr, ps: ptr, src: int, x: int, y: int, w: int, h: int) {
+    r = b.renderer as *GLRenderer
+    _t = mem.set_u32_le(b.textures, 0, src as long)
+    gl.renderer_canvas_draw(r, c, vs as *GpuShader, ps as *GpuShader, b.quad, false, false, b.textures, 1)
+    gl.renderer_canvas_draw_viewport(r, c, x, y, w, h)
+}
+
+// Environment section `at` made, as three.js's PMREMGenerator.fromScene
+// makes its PMREM (the batch's header says how): its scene drawn into a
+// cube (six faces three across, two down), blurred when it has a sigma,
+// its mipmaps made, then filtered level by level into its PMREM, which
+// replaces any it had. Drawn now: what draws it names is all in the batch
+// already taken.
+fn environment_make(b: *Batch, data: ptr, at: int) {
+    r = b.renderer as *GLRenderer
+    t0 = now_ms()
+    passes_ready(b)
+    id = word(data, at)
+    side = wint(data, at + 1)
+    sigma = wf(data, at + 2)
+    near = wf(data, at + 3)
+    far = wf(data, at + 4)
+    where = core.vec3(wf(data, at + 5), wf(data, at + 6), wf(data, at + 7))
+    l_at = at + ENV_HEAD_WORDS
+    nl = wint(data, l_at)
+    d_at = l_at + 1 + nl * LIGHT_WORDS
+    nd = wint(data, d_at)
+    levels = log2_int(side) + 1
+    top = log2_int(side) - LOD_MIN
+    // The cube: each face's camera, its lights in its eye's space.
+    first_levels = levels
+    if sigma > 0.0 { first_levels = 1 }
+    cube = gl.renderer_canvas_new_float(r, side * 3, side * 2, first_levels)
+    gl.renderer_canvas_begin(r, cube, wf(data, at + 8), wf(data, at + 9), wf(data, at + 10), 1.0)
+    x = b.ctx as *DrawContext
+    x.canvas = cube
+    x.fogged = 0.0
+    x.toned = 0.0
+    x.exposure = 1.0
+    x.encode = 0.0
+    x.nb0 = 0.0
+    x.nb1 = 0.0
+    x.shadow0 = b.white
+    x.shadow1 = b.white
+    x.smap0 = b.white
+    x.smap1 = b.white
+    x.vw = side
+    x.vh = side
+    lens = batch_cube_lens(near, far)
+    env_off(b, x)
+    face = 0
+    while face < 6 {
+        view = env_face_view(face, where)
+        env_lights(b, data, l_at + 1, nl, view)
+        x.vx = (face % 3) * side
+        x.vy = (face / 3) * side
+        q = 0
+        while q < nd {
+            queue_draw(b, data, d_at + 1 + q * DRAW_WORDS, view, lens, x)
+            q = q + 1
+        }
+        face = face + 1
+    }
+    gl.renderer_canvas_render(r, cube)
+    source = cube
+    if sigma > 0.0 {
+        // three.js's _blur: two passes of sigma / sqrt(2) each, sigma held
+        // to pi, the cube to a second and back to a third, mipmapped.
+        s2 = sigma
+        if s2 > 3.141592653589793 { s2 = 3.141592653589793 }
+        s2 = s2 / 1.4142135623730951
+        ps = b.blur_ps as *GpuShader
+        _s = gpu.set_float(ps, "sigma", s2)
+        _z = gpu.set_float(ps, "side", side as float)
+        _p = gpu.set_vec3(ps, "place", 0.0, 0.0, side as float)
+        once = gl.renderer_canvas_new_float(r, side * 3, side * 2, 1)
+        pass(b, once, b.pvs, b.blur_ps, gl.renderer_canvas_texture(r, cube), 0, 0, side * 3, side * 2)
+        gl.renderer_canvas_render(r, once)
+        source = gl.renderer_canvas_new_float(r, side * 3, side * 2, levels)
+        pass(b, source, b.pvs, b.blur_ps, gl.renderer_canvas_texture(r, once), 0, 0, side * 3, side * 2)
+        gl.renderer_canvas_render(r, source)
+        gl.renderer_canvas_free(r, once)
+        gl.renderer_canvas_free(r, cube)
+    }
+    // The PMREM's levels (three.js's _applyPMREM).
+    pm = gl.renderer_canvas_new_float(r, side * 3, side * 3, 1)
+    gl.renderer_canvas_begin(r, pm, 0.0, 0.0, 0.0, 1.0)
+    src = gl.renderer_canvas_texture(r, source)
+    gps = b.ggx_ps as *GpuShader
+    ips = b.int_ps as *GpuShader
+    lod = 0
+    while lod <= top {
+        rough = 0.0
+        if top > 0 { rough = 1.0 - sqrt(1.0 - (lod as float) / (top as float)) }
+        ls = side >> lod
+        ox = 0
+        oy = 0
+        if lod > 0 {
+            ox = 3 * (side - (side >> (lod - 1)))
+            oy = 2 * side
+        }
+        if lod > top - INTEGRATION_LEVELS {
+            _r = gpu.set_float(ips, "roughness", rough)
+            _l = gpu.set_float(ips, "source_lod", log2((side as float) / INTEGRATION_SIZE))
+            _z = gpu.set_float(ips, "side", side as float)
+            _t = gpu.set_float(ips, "top", (levels - 1) as float)
+            _p = gpu.set_vec3(ips, "place", ox as float, oy as float, ls as float)
+            pass(b, pm, b.ivs, b.int_ps, src, ox, oy, ls * 3, ls * 2)
+        } else {
+            bias = 0.0
+            if rough > 0.0 { bias = log2(side as float) + 0.5 * log2(6.0 / (GGX_SAMPLES * pow(rough, 4.0))) + 0.5 }
+            _r = gpu.set_float(gps, "roughness", rough)
+            _b = gpu.set_float(gps, "lod_bias", bias)
+            _z = gpu.set_float(gps, "side", side as float)
+            _t = gpu.set_float(gps, "top", (levels - 1) as float)
+            _p = gpu.set_vec3(gps, "place", ox as float, oy as float, ls as float)
+            pass(b, pm, b.gvs, b.ggx_ps, src, ox, oy, ls * 3, ls * 2)
+        }
+        lod = lod + 1
+    }
+    gl.renderer_canvas_render(r, pm)
+    gl.renderer_canvas_free(r, source)
+    glapi.glFinish()
+    old = find_env(b, id)
+    if old >= 0 {
+        e0 = list.get_raw(b.envs, old) as *BatchEnvironment
+        gl.renderer_canvas_free(r, e0.canvas)
+        heap.free(e0)
+        list.remove(b.envs, old)
+    }
+    e = heap.new(BatchEnvironment)
+    e.id = id
+    e.side = side
+    e.top = top
+    e.canvas = pm
+    list.add_raw(b.envs, e as ptr)
+    b.env_ms = now_ms() - t0
+    b.env_made = b.env_made + 1
+}
+
+// A context with no environment.
+fn env_off(b: *Batch, x: *DrawContext) {
+    x.env_on = 0.0
+    x.env_intensity = 0.0
+    x.env_top = 0.0
+    x.env_side = 1.0
+    x.env_texture = b.white
+}
+
+// A cube face's projection, as three.js's CubeCamera's: 90 degrees,
+// square, OpenGL's clip space, `near` and `far`.
+fn batch_cube_lens(near: float, far: float) -> mat4 { return cube_projection(near, far) }
 
 // The queued draws drawn into the canvas now.
 batch_draw(b: *Batch) {

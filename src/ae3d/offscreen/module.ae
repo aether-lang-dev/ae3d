@@ -14,9 +14,12 @@ exports (
     Target,
     context_create, context_destroy,
     target_create, target_destroy, target_resize,
-    target_bind, target_unbind, target_create_view, target_create_data, target_color,
-    target_width, target_height, target_byte_size, target_pixels, target_pixels_pipelined
+    target_bind, target_unbind, target_create_view, target_create_data, target_create_float, target_color,
+    target_width, target_height, target_byte_size, target_pixels, target_pixels_pipelined, target_floats,
+    target_mipmaps, target_levels
 )
+
+const TEXTURE_MAX_LEVEL = 33085          // 0x813D
 
 // A context with no window (CGL on macOS), or a hidden GLFW window's.
 // Both declared everywhere, each called only on its own platforms (a `when`
@@ -167,6 +170,7 @@ context_destroy(context: ptr) {
 
 struct OffscreenTarget {
     data: bool                       // a data target's (target_create_data): RGBA8 read back as it was written
+    levels: int                      // a float target's (target_create_float): its levels, floats; 0 for any other
     framebuffer: int
     color: int
     depth: int
@@ -257,10 +261,34 @@ attach(t: *OffscreenTarget, width: int, height: int) -> bool {
     glapi.glBindTexture(glapi.TEXTURE_2D as uint32, t.color as uint32)
     internal = glapi.RGBA
     if t.view && !t.data { internal = glapi.SRGB8_ALPHA8 }
-    glapi.glTexImage2D(glapi.TEXTURE_2D as uint32, 0, internal, w, h, 0, glapi.RGBA as uint32,
-                       glapi.UNSIGNED_BYTE as uint32, null)
-    glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_MIN_FILTER as uint32, glapi.LINEAR)
-    glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_MAG_FILTER as uint32, glapi.LINEAR)
+    if t.levels > 0 {
+        // 32-bit floats, every level made (each half the one before, at
+        // least one texel), read a texel at a time (texelFetch) or filtered
+        // between texels and levels (textureLod). Not half floats: Mesa's
+        // llvmpipe rounds a colour written to a half-float target toward
+        // zero, and over an environment's passes that left its light 0.24%
+        // dark of three.js's (whose half floats round to nearest).
+        level = 0
+        while level < t.levels {
+            lw = w >> level
+            lh = h >> level
+            if lw < 1 { lw = 1 }
+            if lh < 1 { lh = 1 }
+            glapi.glTexImage2D(glapi.TEXTURE_2D as uint32, level, glapi.RGBA32F, lw, lh, 0, glapi.RGBA as uint32,
+                               glapi.FLOAT as uint32, null)
+            level = level + 1
+        }
+        glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, TEXTURE_MAX_LEVEL as uint32, t.levels - 1)
+        min = glapi.LINEAR
+        if t.levels > 1 { min = glapi.LINEAR_MIPMAP_LINEAR }
+        glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_MIN_FILTER as uint32, min)
+        glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_MAG_FILTER as uint32, glapi.LINEAR)
+    } else {
+        glapi.glTexImage2D(glapi.TEXTURE_2D as uint32, 0, internal, w, h, 0, glapi.RGBA as uint32,
+                           glapi.UNSIGNED_BYTE as uint32, null)
+        glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_MIN_FILTER as uint32, glapi.LINEAR)
+        glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_MAG_FILTER as uint32, glapi.LINEAR)
+    }
     glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_WRAP_S as uint32, glapi.CLAMP_TO_EDGE)
     glapi.glTexParameteri(glapi.TEXTURE_2D as uint32, glapi.TEXTURE_WRAP_T as uint32, glapi.CLAMP_TO_EDGE)
     glapi.glFramebufferTexture2D(glapi.FRAMEBUFFER as uint32, glapi.COLOR_ATTACHMENT0 as uint32,
@@ -354,6 +382,59 @@ target_create_data(width: int, height: int) -> ptr {
         return null
     }
     return t as ptr
+}
+
+// A float target: as a data target (one sample, its colour a texture), but
+// its colour floats (RGBA32F) with `levels` levels (1 or more), the
+// first drawn into and the rest made from it by target_mipmaps; read a
+// texel at a time, or between texels and levels. What light that is not yet an output's (above 1, and
+// linear) is kept in: an environment map's capture and its filtered levels.
+target_create_float(width: int, height: int, levels: int) -> ptr {
+    t = calloc(1, sizeof(OffscreenTarget)) as *OffscreenTarget
+    t.pixels = calloc(2, 8)
+    t.packs = calloc(2, 4)
+    t.view = true
+    t.data = true
+    t.levels = levels
+    if t.levels < 1 { t.levels = 1 }
+    t.framebuffer = make_name(0)
+    if !attach(t, width, height) {
+        target_destroy(t as ptr)
+        return null
+    }
+    return t as ptr
+}
+
+// A float target's levels (0 for any other target).
+target_levels(target: ptr) -> int {
+    if target == null { return 0 }
+    return (target as *OffscreenTarget).levels
+}
+
+// A float target's levels after its first made again from it, each the
+// average of the four texels of the one before (glGenerateMipmap, a box
+// filter for sides that are powers of two).
+target_mipmaps(target: ptr) {
+    if target == null { return }
+    t = target as *OffscreenTarget
+    if t.levels < 2 { return }
+    glapi.glBindTexture(glapi.TEXTURE_2D as uint32, t.color as uint32)
+    glapi.glGenerateMipmap(glapi.TEXTURE_2D as uint32)
+    glapi.glBindTexture(glapi.TEXTURE_2D as uint32, 0)
+}
+
+// A float target's first level read back as floats: four a texel, rows
+// bottom first (as GL keeps them), in a buffer the caller frees; null for
+// none. What a test reads an environment map's light from.
+target_floats(target: ptr) -> ptr {
+    if target == null { return null }
+    t = target as *OffscreenTarget
+    out = calloc(t.width * t.height, 16)
+    glapi.glBindFramebuffer(glapi.FRAMEBUFFER as uint32, t.framebuffer as uint32)
+    glapi.glPixelStorei(glapi.PACK_ALIGNMENT as uint32, 4)
+    glapi.glReadPixels(0, 0, t.width, t.height, glapi.RGBA as uint32, glapi.FLOAT as uint32, out)
+    glapi.glBindFramebuffer(glapi.FRAMEBUFFER as uint32, 0)
+    return out
 }
 
 // The texture a target's colour is.

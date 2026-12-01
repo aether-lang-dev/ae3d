@@ -35,6 +35,17 @@
 // writes a shadow map's depth. The fifth is the one ShaderMaterial ae3d
 // has a copy of: webgl_lights_hemisphere's sky (sky_vertex, sky_pixel).
 //
+// The sixth is not a material: the passes that make three.js's PMREM of an
+// environment (its PMREMGenerator), each a quad over a level of a float
+// canvas (pass_vertex): the capture's blur (env_blur_pixel), and the
+// prefiltered levels, GGX's sampled (env_ggx_pixel) or integrated over a
+// small level (env_integrate_pixel). The lit material reads what they make
+// (its `env`). A cube is kept as three.js's is, an OpenGL cube texture,
+// but in one 2D texture: its six faces +x, -x, +y, -y, +z, -z three across
+// and two down (face k at column k mod 3, row k / 3), each read as OpenGL
+// reads a cube's face (env_face), seamlessly across their edges
+// (env_texel_place).
+//
 // A mesh's vertex colours ride in ae3d's vertex's uv and baked-occlusion
 // floats (red and green the uv, blue the occlusion): ae3d's vertex has no
 // colour of its own. So a mesh has colours or a uv a map can read, not
@@ -53,11 +64,12 @@
 import std.quote
 import ae3d.gpu (GpuShader, vertex, fragment)
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3,
-                       texture_lod, texture, texel_fetch, floor, fract, step, smoothstep, cos, sin, length_v3, frag_coord, clamp_v2, reflect, mix_v3,
-                       abs, abs_v3, cross, discard, m4_col, mul_m3)
+                       texture_lod, texture, texel_fetch, texel_fetch_lod, floor, fract, step, smoothstep, cos, sin, length_v3, frag_coord, clamp_v2, reflect, mix_v3,
+                       abs, abs_v3, cross, discard, m4_col, mul_m3, log, log2, exp)
+import ae3d.shaders.skyprobe (radical_inverse)
 
-exports (BatchVertex, NormalVaryings, LitVaryings, BasicVaryings, SkyVaryings, DepthVaryings, normal_vertex, normal_pixel, lit_vertex, lit_pixel,
-         basic_vertex, basic_pixel, sky_vertex, sky_pixel, depth_vertex, depth_pixel)
+exports (BatchVertex, NormalVaryings, LitVaryings, BasicVaryings, SkyVaryings, DepthVaryings, PassVaryings, normal_vertex, normal_pixel, lit_vertex, lit_pixel,
+         basic_vertex, basic_pixel, sky_vertex, sky_pixel, depth_vertex, depth_pixel, pass_vertex, env_blur_pixel, env_ggx_pixel, env_integrate_pixel)
 
 // What a batch's mesh gives a vertex, as ae3d's vertex has it, and for an
 // instanced draw (`instanced` 1) its instance's matrix and colour
@@ -100,6 +112,10 @@ struct BasicVaryings {
 struct SkyVaryings {
     position: vec4
     world_position: vec3
+}
+
+struct PassVaryings {
+    position: vec4
 }
 
 struct DepthVaryings {
@@ -347,13 +363,16 @@ batch_neutral(colour: vec3) -> vec3 {
 }
 
 // The output step, three.js's order: tone mapping (`tone` its on and its
-// exposure), sRGB's transfer function, then the fog (`fog` its on, near and
-// far, linear: three.js's Fog; `fog_colour` in the output's space, as
-// three.js gives it) at `depth`, the point's distance in front of the eye.
+// exposure), sRGB's transfer function (`tone.z` 1; 0 keeps the light
+// linear, as three.js writes into a render target of linear colour, an
+// environment's capture), then the fog (`fog` its on, near and far,
+// linear: three.js's Fog; `fog_colour` in the output's space, as three.js
+// gives it) at `depth`, the point's distance in front of the eye.
 @quotable
-batch_output(lit: vec3, tone: vec2, fog: vec4, fog_colour: vec3, depth: float) -> vec3 {
+batch_output(lit: vec3, tone: vec3, fog: vec4, fog_colour: vec3, depth: float) -> vec3 {
     mapped = batch_neutral(lit * tone.y) * tone.x + lit * (1.0 - tone.x)
-    out = vec3(batch_srgb(mapped.x), batch_srgb(mapped.y), batch_srgb(mapped.z))
+    encoded = vec3(batch_srgb(mapped.x), batch_srgb(mapped.y), batch_srgb(mapped.z))
+    out = encoded * tone.z + mapped * (1.0 - tone.z)
     k = smoothstep(fog.y, fog.z, depth) * fog.x
     return out * (1.0 - k) + fog_colour * k
 }
@@ -613,6 +632,336 @@ batch_toward(p: vec3, sp: vec3) -> vec3 {
     return normalize(sp - p)
 }
 
+// --- environment maps: three.js's PMREM, in a 2D texture -------------------
+
+// OpenGL's cube face for direction `d` and the place on it, (face, s, t),
+// s and t 0 to 1 (OpenGL's table: the face of the largest component, its
+// sc and tc over it). three.js renders a cube camera's faces so that a
+// cube texture read along `d` sees the scene along `d`.
+@quotable
+env_face(d: vec3) -> vec3 {
+    ax = abs(d.x)
+    ay = abs(d.y)
+    az = abs(d.z)
+    if ax >= ay && ax >= az {
+        if d.x > 0.0 {
+            return vec3(0.0, 0.5 - 0.5 * d.z / ax, 0.5 - 0.5 * d.y / ax)
+        }
+        return vec3(1.0, 0.5 + 0.5 * d.z / ax, 0.5 - 0.5 * d.y / ax)
+    }
+    if ay >= az {
+        if d.y > 0.0 {
+            return vec3(2.0, 0.5 + 0.5 * d.x / ay, 0.5 + 0.5 * d.z / ay)
+        }
+        return vec3(3.0, 0.5 + 0.5 * d.x / ay, 0.5 - 0.5 * d.z / ay)
+    }
+    if d.z > 0.0 {
+        return vec3(4.0, 0.5 + 0.5 * d.x / az, 0.5 - 0.5 * d.y / az)
+    }
+    return vec3(5.0, 0.5 - 0.5 * d.x / az, 0.5 - 0.5 * d.y / az)
+}
+
+// The direction of face `face` at (sc, tc), each -1 to 1: env_face's
+// inverse, not made a unit vector.
+@quotable
+env_direction(face: float, sc: float, tc: float) -> vec3 {
+    if face < 0.5 {
+        return vec3(1.0, 0.0 - tc, 0.0 - sc)
+    }
+    if face < 1.5 {
+        return vec3(0.0 - 1.0, 0.0 - tc, sc)
+    }
+    if face < 2.5 {
+        return vec3(sc, 1.0, tc)
+    }
+    if face < 3.5 {
+        return vec3(sc, 0.0 - 1.0, 0.0 - tc)
+    }
+    if face < 4.5 {
+        return vec3(sc, 0.0 - tc, 1.0)
+    }
+    return vec3(0.0 - sc, 0.0 - tc, 0.0 - 1.0)
+}
+
+// Texel (x, y) of face `face`, `side` texels a side, as (face, x, y): one
+// just past an edge is the next face's texel there, which is what an
+// OpenGL cube's seamless filtering reads (its direction taken onto the face
+// it falls on). Just past a corner, where OpenGL averages the three faces'
+// texels, it is the one face's texel.
+@quotable
+env_texel_place(face: float, x: float, y: float, side: float) -> vec3 {
+    if x >= 0.0 && x < side && y >= 0.0 && y < side {
+        return vec3(face, x, y)
+    }
+    w = env_face(env_direction(face, (x + 0.5) / side * 2.0 - 1.0, (y + 0.5) / side * 2.0 - 1.0))
+    return vec3(w.x, clamp(floor(w.y * side), 0.0, side - 1.0), clamp(floor(w.z * side), 0.0, side - 1.0))
+}
+
+// A face's side at level `level` of a cube `side0` texels a side.
+@quotable
+env_side(side0: float, level: float) -> float {
+    return max(floor(side0 * exp2(0.0 - level) + 0.5), 1.0)
+}
+
+// A source cube's texel (`p` from env_texel_place) at mip level `level`,
+// its faces at the level's place in the level (a float canvas's levels).
+@quotable
+env_src_texel(src: Texture, p: vec3, side: float, level: float) -> vec3 {
+    row = floor(p.x / 3.0)
+    col = p.x - row * 3.0
+    return xyz(texel_fetch_lod(src, col * side + p.y + 0.5, row * side + p.z + 0.5, level))
+}
+
+// Where a place on face (w.x) at (w.y, w.z) is in a cube's texture, as
+// texture coordinates (every level's faces are at the same place).
+@quotable
+env_src_uv(w: vec3) -> vec2 {
+    row = floor(w.x / 3.0)
+    col = w.x - row * 3.0
+    return vec2((col + w.y) / 3.0, (row + w.z) / 2.0)
+}
+
+// 1 when a bilinear read at (s, t) of a face `side` texels a side takes
+// all four texels from that face, else 0.
+@quotable
+env_inside(w: vec3, side: float) -> float {
+    x = w.y * side
+    y = w.z * side
+    return step(0.5, x) * step(x, side - 0.5) * step(0.5, y) * step(y, side - 0.5)
+}
+
+// A source cube read along `d` at level `level`, bilinearly, seamlessly:
+// by the sampler where the four texels are on one face, else texel by texel.
+@quotable
+env_src_bilinear(src: Texture, d: vec3, side0: float, level: float) -> vec3 {
+    side = env_side(side0, level)
+    w = env_face(d)
+    if env_inside(w, side) > 0.5 {
+        return xyz(texture_lod(src, env_src_uv(w), level))
+    }
+    px = w.y * side - 0.5
+    py = w.z * side - 0.5
+    x0 = floor(px)
+    y0 = floor(py)
+    fx = px - x0
+    fy = py - y0
+    a = env_src_texel(src, env_texel_place(w.x, x0, y0, side), side, level)
+    b = env_src_texel(src, env_texel_place(w.x, x0 + 1.0, y0, side), side, level)
+    c = env_src_texel(src, env_texel_place(w.x, x0, y0 + 1.0, side), side, level)
+    e = env_src_texel(src, env_texel_place(w.x, x0 + 1.0, y0 + 1.0, side), side, level)
+    return (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + e * fx) * fy
+}
+
+// A source cube read along `d` at `lod` as textureLod reads a mipmapped
+// cube (LinearMipmapLinear): the two levels about it, each bilinearly,
+// mixed by its fraction; `lod` held to 0 to `top`, its last level. By the
+// sampler where both levels' four texels are on one face (the coarser
+// level's are, then), else each level as env_src_bilinear reads it.
+@quotable
+env_src_lod(src: Texture, d: vec3, side0: float, lod: float, top: float) -> vec3 {
+    l = clamp(lod, 0.0, top)
+    k = floor(l)
+    f = l - k
+    if env_inside(env_face(d), env_side(side0, min(k + 1.0, top))) > 0.5 {
+        return xyz(texture_lod(src, env_src_uv(env_face(d)), l))
+    }
+    a = env_src_bilinear(src, d, side0, k)
+    if f <= 0.0 {
+        return a
+    }
+    return a * (1.0 - f) + env_src_bilinear(src, d, side0, k + 1.0) * f
+}
+
+// Where a PMREM's level `level` is in its texture: level 0's six faces
+// three across and two down from the corner, each next level's beside the
+// one before, under level 0.
+@quotable
+env_pm_origin(level: float, side0: float) -> vec2 {
+    if level < 0.5 {
+        return vec2(0.0, 0.0)
+    }
+    return vec2(3.0 * side0 * (1.0 - exp2(1.0 - level)), 2.0 * side0)
+}
+
+// A PMREM's texel (`p` from env_texel_place) at its level `level`.
+@quotable
+env_pm_texel(pm: Texture, p: vec3, side: float, level: float, side0: float) -> vec3 {
+    o = env_pm_origin(level, side0)
+    row = floor(p.x / 3.0)
+    col = p.x - row * 3.0
+    return xyz(texel_fetch(pm, vec2(o.x + col * side + p.y + 0.5, o.y + row * side + p.z + 0.5)))
+}
+
+@quotable
+env_pm_bilinear(pm: Texture, d: vec3, side0: float, level: float) -> vec3 {
+    side = env_side(side0, level)
+    w = env_face(d)
+    px = w.y * side - 0.5
+    py = w.z * side - 0.5
+    x0 = floor(px)
+    y0 = floor(py)
+    fx = px - x0
+    fy = py - y0
+    a = env_pm_texel(pm, env_texel_place(w.x, x0, y0, side), side, level, side0)
+    b = env_pm_texel(pm, env_texel_place(w.x, x0 + 1.0, y0, side), side, level, side0)
+    c = env_pm_texel(pm, env_texel_place(w.x, x0, y0 + 1.0, side), side, level, side0)
+    e = env_pm_texel(pm, env_texel_place(w.x, x0 + 1.0, y0 + 1.0, side), side, level, side0)
+    return (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + e * fx) * fy
+}
+
+// A PMREM read along `d` at `lod` (textureLod on three.js's PMREM, its
+// levels LinearMipmapLinear), `top` its last level (ENVMAP_MAX_LOD).
+@quotable
+env_pm_lod(pm: Texture, d: vec3, side0: float, lod: float, top: float) -> vec3 {
+    l = clamp(lod, 0.0, top)
+    k = floor(l)
+    f = l - k
+    a = env_pm_bilinear(pm, d, side0, k)
+    if f <= 0.0 {
+        return a
+    }
+    return a * (1.0 - f) + env_pm_bilinear(pm, d, side0, k + 1.0) * f
+}
+
+// The direction a pass's pixel stands for: `place` the level's corner in
+// the canvas (x, y) and its faces' side (z), the pixel at `fc`; the cube
+// camera's vWorldDirection there, made a unit vector.
+@quotable
+env_pass_direction(fc: vec2, place: vec3) -> vec3 {
+    lx = fc.x - place.x
+    ly = fc.y - place.y
+    col = floor(lx / place.z)
+    row = floor(ly / place.z)
+    s = (lx - col * place.z) / place.z
+    t = (ly - row * place.z) / place.z
+    return normalize(env_direction(col + row * 3.0, s * 2.0 - 1.0, t * 2.0 - 1.0))
+}
+
+// A pass's vertex: a quad's corners already in clip space, the canvas's
+// rectangle the draw's viewport.
+pass_vertex() -> *GpuShader {
+    return vertex("batch_pass_vertex") quote | v: BatchVertex | {
+        return PassVaryings {
+            position: vec4(vec3(v.position.x, v.position.y, 0.0), 1.0)
+        }
+    }
+}
+
+// three.js's PMREMSphericalGaussianBlur (PMREMGenerator._blur's pass): each
+// texel of a level-0 cube (`place`) the source (`src`, `side` a face)
+// read along 20 directions about its own on a golden-angle spiral, their
+// angles the Gaussian's of `sigma` (radians) sampled stratified and cut at
+// three of it or the antipode, weighed sin(theta) / theta.
+env_blur_pixel(src: Texture, sigma: float, side: float, place: vec3) -> *GpuShader {
+    return fragment("batch_env_blur_pixel") quote | f: PassVaryings | {
+        out = env_pass_direction(frag_coord(), place)
+        up = if (abs(out.z) < 0.999) { vec3(0.0, 0.0, 1.0) } else { vec3(1.0, 0.0, 0.0) }
+        tangent = normalize(cross(up, out))
+        bitangent = cross(out, tangent)
+        theta_max = min(3.0 * sigma, 3.141592653589793)
+        truncation = 1.0 - exp(0.0 - 0.5 * theta_max * theta_max / (sigma * sigma))
+        sum = vec3(0.0, 0.0, 0.0)
+        weight = 0.0
+        i = 0.0
+        while i < 20.0 {
+            stratum = (i + 0.5) / 20.0
+            theta = sigma * sqrt(0.0 - 2.0 * log(1.0 - stratum * truncation))
+            phi = i * 2.39996322973
+            offset = tangent * cos(phi) + bitangent * sin(phi)
+            w = sin(theta) / theta
+            sum = sum + env_src_bilinear(src, out * cos(theta) + offset * sin(theta), side, 0.0) * w
+            weight = weight + w
+            i = i + 1.0
+        }
+        return vec4(sum / weight, 1.0)
+    }
+}
+
+// three.js's PMREMGGXConvolution (a sharp level of _applyPMREM): with the
+// view along the normal, 256 Hammersley samples of GGX's visible normals
+// at `roughness`, each read from the source (`src`, `side` a face at its
+// level 0, `top` its last level) at the level that matches its solid angle
+// (`lod_bias`, the part of it that is the level's), weighed by N.L.
+env_ggx_pixel(src: Texture, roughness: float, lod_bias: float, side: float, top: float, place: vec3) -> *GpuShader {
+    return fragment("batch_env_ggx_pixel") quote | f: PassVaryings | {
+        n = env_pass_direction(frag_coord(), place)
+        if roughness < 0.001 {
+            return vec4(env_src_lod(src, n, side, 0.0, top), 1.0)
+        }
+        alpha = roughness * roughness
+        alpha2 = alpha * alpha
+        up = if (abs(n.z) < 0.999) { vec3(0.0, 0.0, 1.0) } else { vec3(1.0, 0.0, 0.0) }
+        tangent = normalize(cross(up, n))
+        bitangent = cross(n, tangent)
+        sum = vec3(0.0, 0.0, 0.0)
+        total = 0.0
+        i = 0.0
+        while i < 256.0 {
+            xi_x = i / 256.0
+            xi_y = radical_inverse(i)
+            inv_q = 1.0 / (1.0 - xi_x + alpha2 * xi_x)
+            n_dot_l = (1.0 - xi_x - alpha2 * xi_x) * inv_q
+            if n_dot_l > 0.0 {
+                phi = 6.283185307179586 * xi_y
+                sin_theta = 2.0 * alpha * sqrt(xi_x * (1.0 - xi_x)) * inv_q
+                l = n * n_dot_l + (tangent * cos(phi) + bitangent * sin(phi)) * sin_theta
+                lod = max(log2(alpha2 * inv_q) + lod_bias, 0.0)
+                sum = sum + env_src_lod(src, l, side, lod, top) * n_dot_l
+                total = total + n_dot_l
+            }
+            i = i + 1.0
+        }
+        return vec4(sum / total, 1.0)
+    }
+}
+
+// three.js's PMREMGGXIntegration (a rough level of _applyPMREM): every
+// texel of the source's level `source_lod` (its faces 16 texels a side)
+// weighed by GGX at `roughness` with the view along the normal and by its
+// solid angle, each opposite pair of faces read once, on the normal's side.
+env_integrate_pixel(src: Texture, roughness: float, source_lod: float, side: float, top: float, place: vec3) -> *GpuShader {
+    return fragment("batch_env_integrate_pixel") quote | f: PassVaryings | {
+        n = env_pass_direction(frag_coord(), place)
+        alpha = roughness * roughness
+        alpha2 = alpha * alpha
+        texel = 2.0 / 16.0
+        sum = vec3(0.0, 0.0, 0.0)
+        total = 0.0
+        face = 0.0
+        while face < 3.0 {
+            y = 0.0
+            while y < 16.0 {
+                x = 0.0
+                while x < 16.0 {
+                    u = (x + 0.5) * texel - 1.0
+                    v = (y + 0.5) * texel - 1.0
+                    dir = vec3(u, v, 1.0)
+                    if face < 1.5 {
+                        dir = vec3(u, 1.0, v)
+                    }
+                    if face < 0.5 {
+                        dir = vec3(1.0, u, v)
+                    }
+                    inv_distance = 1.0 / sqrt(1.0 + u * u + v * v)
+                    nl = dot(n, dir)
+                    if nl < 0.0 {
+                        dir = dir * (0.0 - 1.0)
+                    }
+                    nl = abs(nl) * inv_distance
+                    d = 1.0 + alpha2 + (alpha2 - 1.0) * nl
+                    w = nl * inv_distance * inv_distance * inv_distance / (d * d)
+                    sum = sum + env_src_lod(src, dir, side, source_lod, top) * w
+                    total = total + w
+                    x = x + 1.0
+                }
+                y = y + 1.0
+            }
+            face = face + 1.0
+        }
+        return vec4(sum / total, 1.0)
+    }
+}
+
 // three.js's MeshStandardMaterial (`lambert` 0), MeshLambertMaterial
 // (`lambert` 1; its roughness 1 and metalness 0) or MeshPhongMaterial (the
 // Lambert's, with `ph` its specular colour and shininess: black and 0 for
@@ -640,18 +989,23 @@ batch_toward(p: vec3, sp: vec3) -> vec3 {
 //     shadows, as three.js takes them.
 // For the standard, its indirect specular too: the ambient and hemisphere
 // light's radiance along the reflection (getIndirectLightRadiance).
+// And the environment (`env`: on, the scene's environmentIntensity, the
+// PMREM's last level and its faces' side at level 0; `envmap`; `et0`..`et2`
+// the rows that turn the eye's space into the map's): its irradiance for
+// all three, its radiance for the standard.
 // Then batch_output. The standard material's DFG table (`dfg`) is read
 // first: a pair's samplers take their units in the order the body reads
-// them, and ae3d.batch binds dfg, map, amap, shadow0, shadow1, smap0, smap1.
+// them, and ae3d.batch binds dfg, map, amap, shadow0, shadow1, smap0, smap1,
+// envmap.
 lit_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: vec3, lambert: float, ph: vec4, alpha_test: float, facing: float,
           ambient: vec3, sky: vec3, ground: vec3, up: vec3,
           d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dslot: vec4,
           sp0: vec3, sd0: vec3, sc0: vec3, sa0: vec4, sp1: vec3, sd1: vec3, sc1: vec3, sa1: vec4, sslot: vec4,
           pp0: vec3, pc0: vec3, pa0: vec4, pp1: vec3, pc1: vec3, pa1: vec4,
           sh0: vec4, sh1: vec4, size0: vec2, size1: vec2, sk: vec4, pn: vec4, receives: float,
-          fog: vec4, fog_colour: vec3, tone: vec2,
+          fog: vec4, fog_colour: vec3, tone: vec3, env: vec4, et0: vec3, et1: vec3, et2: vec3,
           dfg: Texture, mapped: float, map: Texture, amapped: float, amap: Texture,
-          shadow0: Texture, shadow1: Texture, smap0: Texture, smap1: Texture) -> *GpuShader {
+          shadow0: Texture, shadow1: Texture, smap0: Texture, smap1: Texture, envmap: Texture) -> *GpuShader {
     return fragment("batch_lit_pixel") quote | f: LitVaryings | {
         n = normalize(f.eye_normal) * facing
         v = normalize(f.eye_position * (0.0 - 1.0))
@@ -725,6 +1079,21 @@ lit_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: ve
         p1c = batch_point(p, pp1, pc1, pa1, batch_slot(pa1.z, q0, q1, receives))
         lit = lit + batch_direct(n, v, batch_toward(p, pp0), p0c, diffuse, f0, spec, comp, r, base, lambert, ph)
         lit = lit + batch_direct(n, v, batch_toward(p, pp1), p1c, diffuse, f0, spec, comp, r, base, lambert, ph)
+        // The environment (three.js's scene.environment, its PMREM), read
+        // last so its texture is the last unit: its irradiance onto the
+        // normal from its roughest level (getIBLIrradiance) for all three,
+        // and for the standard its radiance along the bent reflection at the
+        // roughness's level (getIBLRadiance's roughnessToMip), each turned
+        // into the map's frame by `et0`..`et2` (the view's inverse, then
+        // envMapRotation) and times `env.y` (the scene's
+        // environmentIntensity).
+        if env.x > 0.5 {
+            wn = vec3(dot(et0, n), dot(et1, n), dot(et2, n))
+            irr = env_pm_lod(envmap, wn, env.w, env.z, env.z) * (3.141592653589793 * env.y)
+            wr = vec3(dot(et0, rv), dot(et1, rv), dot(et2, rv))
+            rad = env_pm_lod(envmap, wr, env.w, env.z * r * (2.0 - r), env.z) * env.y
+            lit = lit + irr * diffuse * 0.3183098861837907 * kept + rad * (once + more) * (1.0 - lambert)
+        }
         lit = lit + emissive
         return vec4(batch_output(lit, tone, fog, fog_colour, 0.0 - p.z), alpha)
     }
@@ -736,7 +1105,7 @@ lit_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: ve
 // and alpha test as the lit material's, then batch_output (a material that
 // is not tone mapped or fogged has those off).
 basic_pixel(colour: vec3, opacity: float, alpha_test: float, mapped: float, map: Texture, amapped: float, amap: Texture,
-            fog: vec4, fog_colour: vec3, tone: vec2) -> *GpuShader {
+            fog: vec4, fog_colour: vec3, tone: vec3) -> *GpuShader {
     return fragment("batch_basic_pixel") quote | f: BasicVaryings | {
         texel = texture(map, f.uv)
         atexel = texture(amap, f.auv)
