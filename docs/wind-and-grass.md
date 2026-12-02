@@ -60,8 +60,10 @@ core.model_set_sway(reeds, core.SWAY_GRASS, 0.8, 1.2)
   the agent channel: `render.set` with `wind_strength`, `wind` (`[x, z]`)
   and `wind_gustiness`.
 - **What it costs.** `benchmarks/bench_cutout.ae`'s wood (400 trees of 900
-  cutout leaf cards, 720,000 leaf triangles, 2560x1440, M1 Pro, Vulkan):
-  the scene pass 3.3 ms more swaying than still, the shadow pass 1.6 ms.
+  cutout leaf cards, 720,000 leaf triangles, 2560x1440, M1 Pro, Vulkan,
+  median of 60 frames): the scene pass 25.44 ms swaying against 25.46 ms
+  still, the shadow pass 5.20 against 5.02 ms -- within a run's spread; the
+  sway is a few dozen instructions a vertex.
   `tests/test_wind.ae` draws a swaying pole and the same pole bent on the
   CPU by the same function, standing still: not a pixel differs, on either
   renderer, under the cascades, under a lamp's faces and with the prepass on
@@ -148,10 +150,13 @@ and out of the renderer in alternating blocks, the fastest block of six:
 
 | view | blades | Vulkan | OpenGL |
 |---|---|---|---|
-| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 1.10 ms | 1.49 ms |
-| the same, budget 32,000 | 32,000 | 1.89 ms | 3.51 ms |
-| the same, budget 64,000 | 64,000 | 3.27 ms | 6.30 ms |
-| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | 3.70 ms | 6.43 ms |
+| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 1.52 ms | 1.55 ms |
+| the same, budget 32,000 | 32,000 | 2.43 ms | 3.19 ms |
+| the same, budget 64,000 | 64,000 | 4.39 ms | 6.11 ms |
+| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | 4.53 ms | 7.37 ms |
+
+(A machine shared with other builds, load 6 to 10; on an idle one the
+builder's view measured 1.10 ms on Vulkan and the walker's 3.70 ms.)
 
 The vertex stage is a tenth of a millisecond of it at these counts (the same
 run with every blade made zero-sized); the rest is the pixels the blades are
