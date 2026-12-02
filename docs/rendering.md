@@ -1582,6 +1582,7 @@ Measured on an M1 Pro, Vulkan:
 |---|---|---|
 | 120 layers at 640x360, 4x MSAA (`test_vk_stages`) | 20.3 ms | 2.48 ms |
 | 120 layers at 480x270 (`test_vk_prepass`: off and on in turns, the median of 20 frames each; ten runs) | 1.81–2.51 ms | 0.53–1.17 ms |
+| The same 120 layers each with a mask (`model_enable_mask`; three runs) | 1.82–2.18 ms | 0.99–1.19 ms |
 
 The prepass is on by default on a GPU and off on a CPU rasterizer
 (lavapipe, SwiftShader). A rasterizer in software tests depth before it
@@ -1591,14 +1592,32 @@ with the prepass and 144.2 ms without. `AE3D_PREPASS=1` or `0`, or
 `vulkan.renderer_set_prepass`, decides it either way.
 
 `test_vk_prepass` holds the picture to the one without it, to the channel:
-overlapping cubes, a batch, an instanced model, a cut cube, a cutout and a
+overlapping cubes, a batch, an instanced model, a cut cube, a cutout, a
+cube with a mask painted over half of it, a sphere with damage on it and a
 glass sphere.
 
+A model with a mask or damage (`model_enable_mask`, `model_enable_damage`,
+#1128) takes part. Its mask changes the colour of the pixels it covers,
+never which ones, so the depth of its mesh is its depth. Before, it was
+left out, and runtime ground masked for its blends, most of a builder's
+frame, was lit again under everything that stood on it. With the same 120
+layers masked, the prepass saved nothing (2.10–2.32 ms off, 2.00–2.28 ms
+on, two runs); it now saves what it saves for the plain ones (table above).
+A masked model whose material has a cutout is left out by its cutout.
+
 What is left out:
-- surfaces that drop pixels: a cutout's holes, a cut, a wound, a damage
-  mask. The prepass has no pixel shader to drop them, and one that could
-  discard would cost the prepass the fast depth path it is for;
+- surfaces that drop pixels: a cutout's holes, a cut, a wound. The prepass
+  has no pixel shader to drop them, and one that could discard would cost
+  the prepass the fast depth path it is for. An instanced model whose
+  coarser levels (below) carry a cutout material is left out with them;
+- the water, whose vertex shader raises its waves and whose draw is its
+  own pass: the depth of its flat mesh would be the wrong surface;
 - impostors, crowds, cluster cuts and points, which draw by their own paths.
+
+A masked model is still drawn on its own, not merged with others of its
+mesh and material: each has its own mask texture, read at its own place in
+its UV space, and a merged draw binds one texture and carries a matrix a
+copy.
 
 These draw as before, writing their own depth. The prepass's depth is one
 step farther than the surface's, so a last bit of rounding between the two
@@ -1660,6 +1679,167 @@ cluster and inside its sphere, and that the runs hold every copy a view can
 see (on a corner view and a wide one). It also checks that the picture is
 the same with the culling as without it on both renderers, sun shadows
 included, and that a pick names the copy the game set.
+
+### Distance levels for an instanced model's still copies
+
+A prop kind scattered in the thousands (trees, rocks, land pieces) drew
+every copy at full detail, however far it stood. The engine's mesh LOD
+(`clusterlod`) takes meshes of 8,192 triangles and more; these have a few
+hundred to a few thousand, and their cost is their count. An instanced
+model may be given up to three coarser levels (`core.MAX_INSTANCE_LODS`),
+each drawn past a distance from the eye:
+
+```aether
+trees = loader.load_obj("tree.obj")            // a trunk and leaves: two material groups
+core.model_enable_instancing(trees, 2500)
+// ... the copies' places ...
+
+// Made by the engine: each material group decimated on its own
+// (geometry.mesh_decimate_runs), cells of 0.4 m, drawn past 30 m.
+core.model_add_instance_lod_decimated(trees, 0.4, 30.0)
+
+// A far card made by the artist, in a file of its own with its own
+// material, drawn past 70 m. The level is a copy of the model given
+// (model_clone), so the file's scene is freed as it always is.
+far = gltf.load("tree_far.glb")
+core.model_add_instance_lod_model(trees, gltf.primitive(far, 0), 70.0)
+gltf.scene_destroy(far)
+
+engine.engine_add_model(e, trees)
+```
+
+A tree loaded from glTF is a model a primitive (its branches, its leaf
+cards), each instanced over the same places. The far card is given to one
+of them; the others hide their copies past the same distance:
+
+```aether
+core.model_add_instance_lod_model(branches, gltf.primitive(far, 0), 70.0)
+core.model_hide_instances_past(leaves, 70.0)
+```
+
+Both are cut into the same clusters and choose by the copies' places, not
+by their meshes, so the card shows in the frame the leaves are hidden: a
+copy is never missing, nor drawn twice. `model_hide_instances_past` is
+the last level a model can have; past it nothing of the copies is drawn,
+shadows included, which is also a distance cut for small props.
+
+Or a mesh the caller made, drawn whole in the model's material, or in the
+model's groups' materials by runs of its indices:
+
+```aether
+level = core.model_add_instance_lod(rocks, geometry.mesh_decimate(core.model_mesh(rocks), 0.2), 40.0)
+// For a model of material groups: group 0 is indices 0..300 of the level's mesh, group 1 the rest.
+core.model_set_instance_lod_group(trees, level, 0, 0, 300)
+core.model_set_instance_lod_group(trees, level, 1, 300, 120)
+```
+
+- Levels go outward: each farther than the one before, or the call returns
+  -1 and takes nothing. Each returns the level (1 to 3). The model owns a
+  mesh given to `model_add_instance_lod` and frees it with itself;
+  `model_add_instance_lod_model` keeps a copy of the model it is given.
+  `model_clear_instance_lods` lets them all go.
+- The choice is per cluster of copies (the clusters the culling cuts, above),
+  made for the camera as each frame begins, for every visible model with
+  levels whether it is drawn or not: the distance from the eye to the nearest
+  point of the sphere the cluster's copies' places (their matrices' origins)
+  stand in, so no copy is drawn coarser than its own place's distance asks.
+  By places and not by the mesh, so every mesh drawn over the same places
+  (a glTF model's primitives) makes the same choice; and the clusters are
+  cut by the copies' places for the same reason. The clusters at each level
+  are drawn in runs through that
+  level's mesh. A run never joins across a cluster drawn at another level
+  (its copies would be drawn twice), so a view takes a few more draws: 89
+  runs where it took 69 in the bench below.
+- Metres, not a share of the screen: a builder's camera keeps its lens, a
+  distance is what a designer can set and check by eye, and the crowd's tiers
+  (`near_dist`, `mid_dist`) are set the same way.
+- No popping back and forth: a cluster that has gone coarser comes back only
+  once it is 10% nearer than the distance it went at
+  (`core.INSTANCE_LOD_HYSTERESIS`). The engine has no dither path in its lit
+  and depth shaders to cross-fade two levels, and one would make those
+  pipelines discard, which costs the tiled GPU's hidden-surface removal and
+  the prepass (above) the fast depth path they are for.
+- The camera's opaque draws, their depth prepass and the sun's cascades take
+  each copy at the camera's level, so a copy's shadow is cast by the mesh it
+  is drawn with. A lamp's face chooses from the lamp, with no hysteresis: a
+  lamp stands still, so its still layer is drawn once and stays as drawn.
+  The pick pass draws every copy at full detail.
+- A level that is a model of its own draws each of its groups in its own
+  material; a group with none, or a level with none, draws in the instanced
+  model's. Its materials are drawn in the opaque pass: a cutout is kept, a
+  blend is not. Its own transform plays no part: it is drawn through the
+  copies' matrices.
+- Levels need a clustered stream: still, opaque, not a crowd or points, of
+  32 copies or more. A stream that is moving is drawn whole at full detail
+  until it is still again.
+- Both renderers, every pass above. OpenGL 4.1 has no first instance, so a
+  level's runs point its vertex array's copy attributes at each run's first
+  place, as the culling's do.
+- `core.set_instance_lods(false)` draws every copy at full detail without
+  letting the levels go; `model_instance_lod_copies(m, level)` says how many
+  copies the camera's last choice put at a level.
+
+Measured on an M1 Pro, Vulkan, 2560x1440, 4x MSAA
+(`benchmarks/bench_instance_lod`): 7,500 copies of five kinds of 288 to
+2,608 triangles (a tree of two materials, a bush, a rock, a log, a land
+piece) over a 360 m map, a builder's camera 35 m up, the sun's cascades out
+to 150 m, two decimated levels past 30 m and 70 m (178 copies at full
+detail, 889 at the first level, 6,433 at the second). Each figure the median
+of 40 frames, off and on in blocks of eight; three runs on an idle machine
+(Aether 0.958.0).
+
+| | Scene pass | Shadow pass | Triangles (camera) |
+|---|---|---|---|
+| Every copy at full detail | 17.15–17.16 ms | 2.94–2.95 ms | 3.33M, in 69 runs |
+| By distance level | 9.35–9.38 ms | 1.35–1.36 ms | 0.65M, in 89 runs |
+
+On a machine running two other builds the same three runs read 31.6–32.6
+ms and 15.0–16.4 ms for the scene pass, 6.2–6.7 ms and 3.0–3.3 ms for the
+shadows: the same halving. Turned on and off every other frame instead of
+in blocks, the shadow pass read anything from 2 to 26 ms either way, which
+is why the bench turns it in blocks.
+
+`tests/test_instance_lod.ae` checks that levels are refused out of order
+and after the one that hides the copies, that no copy is drawn coarser than its own distance asks, the hysteresis
+both ways, that a view's runs over every level draw each copy it sees once
+and none twice, and that a decimated level keeps each material group's run.
+On both renderers: levels whose meshes are the model's own draw the picture
+the model draws without them, shadows included; a far level of its own
+draws in its own material; copies hidden past a distance are not drawn
+there and the near ones are drawn as they were.
+
+### A mesh for the shadow maps alone
+
+`model_set_shadow_mesh(m, mesh)` gives any model a mesh the shadow maps
+(the sun's cascades and the lamps' faces) draw in its place: a few hundred
+triangles where a shadow shows only the silhouette. The model owns the mesh
+and the renderer uploads it with the model; null puts the model's own mesh
+back.
+
+```aether
+proxy = geometry.mesh_decimate(core.model_mesh(rocks), 0.3)
+core.model_set_shadow_mesh(rocks, proxy)
+```
+
+- It is drawn in the model's frame, through its instances and their
+  clusters, so it must sit where the model's own mesh does. A skinned model
+  or a crowd's needs the same skin as the model's.
+- With distance levels, a cluster casts with the shadow mesh or its level's
+  mesh, whichever has fewer triangles.
+- The camera's depth is always the model's own mesh. So is the ray-traced
+  shadow (`renderer_set_ray_shadows`), which traces the structure of the
+  model's own mesh.
+- A caster with a shadow mesh is never merged with others of its mesh into
+  one depth draw: it casts its own.
+
+`model_set_depth_proxy(m, proxy)`, which came first, still works: the proxy
+is a model of its own, added to the renderer (hidden, where it should not
+draw), and its mesh is drawn in the shadow maps through `m`'s instances. A
+crowd's near tier casts with its far tier's mesh that way. Where a model has
+both, the shadow mesh is drawn. `test_instance_lod` checks on both renderers
+that a shadow mesh a tenth of the copies' size shrinks their shadows to
+under a third and leaves the copies as they were drawn; `test_depth_proxy`
+holds the proxy.
 
 ### How long a texture is held
 

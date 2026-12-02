@@ -1448,31 +1448,112 @@ send_clustered(m: *Model) {
 // (draw_runs); null in every other pass -- the shadows', the pick's, the
 // transparent's -- which draw a stream whole.
 var g_run_frustum: ptr = null
-var g_run_firsts: ptr = null       // int[core.RUN_LIMIT]
-var g_run_counts: ptr = null
+// The camera's opaque draws are being made: the pass a stream is drawn in
+// by runs (and by its levels, culled or not).
+var g_run_pass = false
 
-// A clustered stream's copies the frustum reaches, run by run: true when it
-// drew them so. OpenGL 4.1 has no first instance to draw from, so each run
-// points the copies' attributes at its first place and draws from there,
-// and they are pointed back at the stream's start after.
-draw_runs(r: *GLRenderer, m: *Model, count: int, byte_offset: int) -> bool {
-    if g_run_frustum == null || m.instances == null || geometry.inst_clusters(m.instances) == null { return false }
-    if g_run_firsts == null {
-        g_run_firsts = calloc(core.RUN_LIMIT, 4)
-        g_run_counts = calloc(core.RUN_LIMIT, 4)
+// The eye a frame's distance levels are chosen from (core.instance_lod_levels),
+// and the frame: the camera's, set as the frame begins, for its draws and
+// the sun's cascades alike.
+var g_lod_x = 0.0
+var g_lod_y = 0.0
+var g_lod_z = 0.0
+var g_lod_frame = 0
+
+lod_eye() -> Vec3 { return core.vec3(g_lod_x, g_lod_y, g_lod_z) }
+
+// Every visible model's levels chosen for the frame as it begins, drawn or
+// not: the hysteresis of a model whose copies were all out of view a frame
+// moves on with the rest, so the primitives of one model, each instanced
+// over the same places, keep making the same choice
+// (core.model_hide_instances_past).
+choose_levels(r: *GLRenderer) {
+    i = 0
+    while i < list.size(r.models) {
+        m = list.get_raw(r.models, i) as *Model
+        if m != null && m.visible && core.model_instance_lod_count(m) > 0 { core.instance_lod_levels(m, lod_eye(), g_lod_frame) }
+        i = i + 1
     }
-    firsts = g_run_firsts as int[]
-    counts = g_run_counts as int[]
-    runs = core.instance_runs(m, g_run_frustum, firsts, counts)
+}
+
+frustum_reaches(context: ptr, centre: Vec3, radius: float) -> bool { return core.frustum_sphere_visible(context, centre, radius) }
+
+// A clustered stream's copies at full detail (level 0) the frustum reaches,
+// run by run: true when it drew them so. OpenGL 4.1 has no first instance
+// to draw from, so each run points the copies' attributes at its first
+// place and draws from there, and they are pointed back at the stream's
+// start after. Its coarser levels are draw_levels'.
+draw_runs(r: *GLRenderer, m: *Model, count: int, byte_offset: int) -> bool {
+    if !g_run_pass || m.instances == null || geometry.inst_clusters(m.instances) == null { return false }
+    levels = core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+    // Not culled and at one level: drawn whole, in one draw.
+    if g_run_frustum == null && levels == null { return false }
+    runs = core.instance_runs_of(m, frustum_reaches, g_run_frustum, levels, 1)
     k = 0
     while k < runs {
-        point_copies(m, firsts[k])
-        gl_draw_elements_instanced(count, byte_offset, counts[k])
+        point_copies(m, core.run_first(k))
+        gl_draw_elements_instanced(count, byte_offset, core.run_count(k))
         r.last_draw_calls = r.last_draw_calls + 1
         k = k + 1
     }
     point_copies(m, 0)
     return true
+}
+
+// The copies at each coarser level (#1120) the frustum reaches, run by run,
+// as the level's model: through its own vertex array, each of its groups in
+// its own material (core.instance_lod_material). The camera's opaque
+// draws; the model's own uniforms are already set (render_model).
+draw_levels(r: *GLRenderer, m: *Model, slots: *ProgramSlots) {
+    if !g_run_pass || !m.is_instanced || m.instances == null || core.model_instance_count(m) <= 0 { return }
+    levels = core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+    if levels == null { return }
+    sync_instances(r, m)
+    apply_instancing(r, slots, 1)
+    apply_points(slots, m)
+    apply_instance_color(r, slots, 1)
+    top = core.model_instance_lod_count(m)
+    level = 1
+    while level <= top {
+        lm = core.instance_lod_model(m, level)
+        runs = 0
+        if lm != null && lm.vao != 0 { runs = core.instance_runs_of(m, frustum_reaches, g_run_frustum, levels, 1 << level) }
+        if runs > 0 {
+            gl_vao_bind(lm.vao)
+            groups = core.model_group_count(lm)
+            g = 0
+            while g < groups || (groups == 0 && g == 0) {
+                group = null as *MaterialGroup
+                first = 0
+                count = core.mesh_index_count(lm.mesh)
+                if groups > 0 {
+                    group = core.model_group(lm, g)
+                    first = group.index_start
+                    count = group.index_count
+                }
+                material = core.instance_lod_material(m, lm, group)
+                blend = core.surface_blend(m, material)
+                if blend == core.BLEND_OPAQUE && count > 0 {
+                    apply_material(r, slots, material)
+                    apply_transparency(r, slots, blend)
+                    apply_texture(r, slots, texture_for(r, material))
+                    apply_normal_map(r, slots, normal_for(r, material))
+                    apply_emissive_map(r, slots, emissive_for(r, material))
+                    k = 0
+                    while k < runs {
+                        point_copies(m, core.run_first(k))
+                        gl_draw_elements_instanced(count, first * 4, core.run_count(k))
+                        r.last_draw_calls = r.last_draw_calls + 1
+                        k = k + 1
+                    }
+                    point_copies(m, 0)
+                }
+                g = g + 1
+            }
+        }
+        level = level + 1
+    }
+    gl_vao_bind(m.vao)
 }
 
 // The model's copy attributes from place `first` of its streams.
@@ -4341,6 +4422,7 @@ renderer_add_model(r: *GLRenderer, m: *Model) {
     }
 
     gl_vao_bind(0)
+    upload_extra_meshes(r, m)
 
     // Building a mesh marks it dirty, and what was just uploaded is not an edit
     // waiting to be sent: leaving it set gives every model a private buffer on
@@ -4351,6 +4433,89 @@ renderer_add_model(r: *GLRenderer, m: *Model) {
     hold_materials(r, m)
     core.model_sort_groups_by_texture(m)
     list.add_raw(r.models, m)
+}
+
+// What a model draws besides its own mesh: its shadow mesh and its levels'
+// models (core.model_set_shadow_mesh, core.model_add_instance_lod), each
+// mesh in buffers of its own with a vertex array over them and the model's
+// instance streams, and the levels' materials held: made as the model is
+// added, and let go with it.
+upload_extra_meshes(r: *GLRenderer, m: *Model) {
+    if m.shadow_mesh != null && core.mesh_index_count(m.shadow_mesh) > 0 {
+        m.shadow_vbo = gl_buffer_create()
+        m.shadow_ebo = gl_buffer_create()
+        m.shadow_vao = extra_mesh_vao(m, m.shadow_mesh, m.shadow_vbo, m.shadow_ebo)
+    }
+    count = core.model_instance_lod_count(m)
+    level = 1
+    while level <= count {
+        lm = core.instance_lod_model(m, level)
+        if lm != null {
+            lm.vbo = gl_buffer_create()
+            lm.ebo = gl_buffer_create()
+            lm.vao = extra_mesh_vao(m, lm.mesh, lm.vbo, lm.ebo)
+            hold_materials(r, lm)
+        }
+        level = level + 1
+    }
+}
+
+free_extra_meshes(r: *GLRenderer, m: *Model) {
+    if m.shadow_vao != 0 { gl_vao_delete(m.shadow_vao) ; m.shadow_vao = 0 }
+    if m.shadow_vbo != 0 { gl_buffer_delete(m.shadow_vbo) ; m.shadow_vbo = 0 }
+    if m.shadow_ebo != 0 { gl_buffer_delete(m.shadow_ebo) ; m.shadow_ebo = 0 }
+    count = core.model_instance_lod_count(m)
+    level = 1
+    while level <= count {
+        lm = core.instance_lod_model(m, level)
+        if lm != null {
+            if lm.vao != 0 { gl_vao_delete(lm.vao) ; lm.vao = 0 }
+            if lm.vbo != 0 { gl_buffer_delete(lm.vbo) ; lm.vbo = 0 }
+            if lm.ebo != 0 { gl_buffer_delete(lm.ebo) ; lm.ebo = 0 }
+            let_go_materials(r, lm)
+        }
+        level = level + 1
+    }
+}
+
+// A vertex array over `mesh` in `vbo` and `ebo` -- its vertices, then its
+// skin after them in the one buffer -- and the model's instance streams,
+// where it has them: the mesh drawn as the model's copies.
+extra_mesh_vao(m: *Model, mesh: ptr, vbo: int, ebo: int) -> int {
+    vao = gl_vao_create()
+    gl_vao_bind(vao)
+    vertex_bytes = core.mesh_vertex_count(mesh) * STRIDE_BYTES
+    skin = geometry.mesh_skin_data(mesh)
+    skin_bytes = 0
+    if skin != null { skin_bytes = core.mesh_vertex_count(mesh) * SKIN_BYTES }
+    buffer_data(glapi.ARRAY_BUFFER, vbo, vertex_bytes + skin_bytes, null, glapi.STATIC_DRAW)
+    glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, 0, vertex_bytes as long, geometry.mesh_vertex_data(mesh))
+    gl_setup_vertex_attribs()
+    if skin != null {
+        glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, vertex_bytes as long, skin_bytes as long, skin)
+        attrib(8, 4, SKIN_BYTES, vertex_bytes)
+        attrib(9, 4, SKIN_BYTES, vertex_bytes + 16)
+        attrib(12, 2, SKIN_BYTES, vertex_bytes + 32)
+    }
+    buffer_data(glapi.ELEMENT_ARRAY_BUFFER, ebo, core.mesh_index_count(mesh) * 4, geometry.mesh_index_data(mesh), glapi.STATIC_DRAW)
+    if m.is_instanced && m.instance_vbo != 0 {
+        glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_vbo as uint32)
+        if geometry.inst_is_points(m.instances) != 0 {
+            point_attribs()
+        } else {
+            matrix_columns()
+            if m.instance_color_vbo != 0 {
+                glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_color_vbo as uint32)
+                attrib_per_instance(7, 3, COLOR_BYTES, 0)
+            }
+            if m.instance_phase_vbo != 0 {
+                glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_phase_vbo as uint32)
+                attrib_per_instance(11, 1, 4, 0)
+            }
+        }
+    }
+    gl_vao_bind(0)
+    return vao
 }
 
 // The materials a model draws with, its groups' or its own, held while it
@@ -4569,6 +4734,7 @@ renderer_remove_model(r: *GLRenderer, m: *Model) {
         m.instance_phase_vbo = 0
     }
     if m.depth_proxy_vao != 0 { gl_vao_delete(m.depth_proxy_vao) ; m.depth_proxy_vao = 0 }
+    free_extra_meshes(r, m)
     release_damage(r, m)
 
     count = list.size(r.models)
@@ -5386,6 +5552,8 @@ render_crowd_shadows(r: *GLRenderer, space: *Mat4, mode: int, a: int, b: int) {
 // time and kept with the model; it is dropped and remade if the proxy's
 // buffers are not the ones it was made over.
 depth_vao(m: *Model) -> int {
+    // A shadow mesh of its own (core.model_set_shadow_mesh) before a proxy.
+    if m.shadow_vao != 0 { return m.shadow_vao }
     if m.depth_proxy == null || !m.is_instanced || m.instance_vbo == 0 { return m.vao }
     proxy = m.depth_proxy as *Model
     if proxy.vbo == 0 || proxy.ebo == 0 || proxy.shares_geometry { return m.vao }
@@ -5399,6 +5567,7 @@ depth_vao(m: *Model) -> int {
 
 // The mesh that array draws: the proxy's where the array is the proxy's.
 depth_mesh(m: *Model) -> ptr {
+    if m.shadow_vao != 0 { return m.shadow_mesh }
     if m.depth_proxy_vao != 0 && m.depth_proxy != null { return (m.depth_proxy as *Model).mesh }
     return m.mesh
 }
@@ -5411,37 +5580,89 @@ var g_tile_a = 0
 var g_tile_b = 0
 
 tile_reaches(context: ptr, centre: Vec3, radius: float) -> bool {
+    // With the culling off a stream's levels are still drawn by runs, of
+    // every cluster.
+    if !core.frustum_culling() { return true }
     return reaches_tile(context as *GLRenderer, g_tile_mode, g_tile_a, g_tile_b, centre, radius)
 }
 
 // A clustered stream's depth by the runs the tile reaches (#19): a
-// cascade's box or a lamp's face takes the copies over it, not the map's.
-// True when it drew so.
+// cascade's box or a lamp's face takes the copies over it, not the map's;
+// and by their distance levels (#1120), the levels that cast through one
+// mesh drawn together. True when it drew so; the vertex array bound after
+// is depth_vao's.
 draw_depth_runs(r: *GLRenderer, m: *Model, mode: int, a: int, b: int) -> bool {
-    if !core.frustum_culling() || !m.is_instanced || m.instances == null || geometry.inst_clusters(m.instances) == null { return false }
-    indices = core.mesh_index_count(depth_mesh(m))
-    if indices == 0 { return true }
-    if g_run_firsts == null {
-        g_run_firsts = calloc(core.RUN_LIMIT, 4)
-        g_run_counts = calloc(core.RUN_LIMIT, 4)
-    }
+    if !m.is_instanced || m.instances == null || geometry.inst_clusters(m.instances) == null { return false }
+    levels = shadow_levels(r, m, mode, a)
+    if !core.frustum_culling() && levels == null { return false }
     g_tile_r = r as ptr
     g_tile_mode = mode
     g_tile_a = a
     g_tile_b = b
-    firsts = g_run_firsts as int[]
-    counts = g_run_counts as int[]
-    runs = core.instance_runs_by(m, tile_reaches, g_tile_r, firsts, counts)
-    k = 0
-    while k < runs {
-        point_copies(m, firsts[k])
-        gl_draw_elements_instanced(indices, 0, counts[k])
-        r.last_draw_calls = r.last_draw_calls + 1
-        k = k + 1
+    top = 0
+    if levels != null { top = core.model_instance_lod_count(m) }
+    done = 0
+    level = 0
+    while level <= top {
+        vao = shadow_vao_at(m, level)
+        if (done & (1 << level)) == 0 && vao != 0 {
+            // Every level from here that casts through the same mesh.
+            mask = 0
+            other = level
+            while other <= top {
+                if shadow_vao_at(m, other) == vao { mask = mask | (1 << other) }
+                other = other + 1
+            }
+            done = done | mask
+            indices = core.mesh_index_count(shadow_mesh_at(m, level))
+            runs = 0
+            if indices > 0 { runs = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask) }
+            if runs > 0 { gl_vao_bind(vao) }
+            k = 0
+            while k < runs {
+                point_copies(m, core.run_first(k))
+                gl_draw_elements_instanced(indices, 0, core.run_count(k))
+                r.last_draw_calls = r.last_draw_calls + 1
+                k = k + 1
+            }
+            if runs > 0 { point_copies(m, 0) }
+        }
+        level = level + 1
     }
-    point_copies(m, 0)
+    gl_vao_bind(depth_vao(m))
     g_tile_r = null
     return true
+}
+
+// The levels a tile draws a model's clusters at: a cascade the camera's, as
+// its draws take them; a lamp's face its lamp's, chosen from the lamp, which
+// never moves, so its still layer is drawn once and stays as drawn.
+shadow_levels(r: *GLRenderer, m: *Model, mode: int, slot: int) -> ptr {
+    if core.model_instance_lod_count(m) == 0 { return null }
+    if mode == 1 {
+        lamp = lampshadows.lamp_of(r.lamp_shadows as *LampShadows, slot)
+        if lamp == null { return null }
+        return core.instance_lod_levels_from(m, lamp.position)
+    }
+    return core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+}
+
+// The vertex array and the mesh a shadow map draws a model's copies at
+// `level` through: depth_vao's at 0; past it, its shadow mesh's where that
+// is no finer than the level's own (core.shadow_level_mesh), else the level's.
+shadow_vao_at(m: *Model, level: int) -> int {
+    if level == 0 { return depth_vao(m) }
+    lm = core.instance_lod_model(m, level)
+    // The level that hides the copies casts nothing.
+    if lm == null { return 0 }
+    if m.shadow_vao != 0 && core.shadow_level_mesh(m, level) == m.shadow_mesh { return m.shadow_vao }
+    return lm.vao
+}
+
+shadow_mesh_at(m: *Model, level: int) -> ptr {
+    if level == 0 { return depth_mesh(m) }
+    if m.shadow_vao != 0 && core.shadow_level_mesh(m, level) == m.shadow_mesh { return m.shadow_mesh }
+    return core.instance_lod_mesh(m, level)
 }
 
 draw_depth(r: *GLRenderer, m: *Model, instanced: int) {
@@ -6743,6 +6964,11 @@ renderer_frame_pixels(r: *GLRenderer) -> ptr {
 renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
     if !r.initialized { return }
     r.frames = r.frames + 1
+    g_lod_x = cam.position.x
+    g_lod_y = cam.position.y
+    g_lod_z = cam.position.z
+    g_lod_frame = r.frames
+    choose_levels(r)
     reupload_changed(r)
     r.last_draw_calls = 0
     // What a frame is made of, counted per frame. Draw calls and state changes
@@ -7009,6 +7235,9 @@ pose_depth(skinned_slot: int, bones_slot: int, m: *Model) {
 shadow_batchable(m: *Model) -> bool {
     if m == null || !m.visible || !m.casts_shadow || !m.shares_geometry { return false }
     if m.vao == 0 { return false }
+    // A merged depth draw is its members' shared mesh: one with a shadow
+    // mesh of its own casts that instead, on its own.
+    if m.shadow_vao != 0 { return false }
     // A cut or wounded caster casts on its own, its cut sent with it.
     if m.clip_on || m.wound_count > 0 { return false }
     return !m.is_instanced
@@ -7047,6 +7276,7 @@ draw_opaque(r: *GLRenderer, view_projection: *Mat4, light: *Light, cam: *Camera)
     r.batch_count = 0
     // The camera's opaque draws take a clustered stream's copies by the runs
     // its frustum reaches.
+    g_run_pass = true
     if core.frustum_culling() { g_run_frustum = r.frustum }
 
     count = list.size(r.models)
@@ -7103,6 +7333,7 @@ draw_opaque(r: *GLRenderer, view_projection: *Mat4, light: *Light, cam: *Camera)
         i = i + 1
     }
     g_run_frustum = null
+    g_run_pass = false
 }
 
 fill_batch(r: *GLRenderer, b: *GLBatch) {
@@ -7358,6 +7589,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
             draw(r, m, slots, core.mesh_index_count(m.mesh), 0)
         }
     }
+    if !transparent_pass { draw_levels(r, m, slots) }
 
     gl_vao_bind(0)
 }
@@ -9513,6 +9745,7 @@ renderer_cleanup(r: *GLRenderer) {
                 m.instance_phase_vbo = 0
             }
             if m.depth_proxy_vao != 0 { gl_vao_delete(m.depth_proxy_vao) ; m.depth_proxy_vao = 0 }
+            free_extra_meshes(r, m)
         }
         i = i + 1
     }
