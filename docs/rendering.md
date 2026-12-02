@@ -1426,9 +1426,14 @@ A cutout's holes are holes in its shadow: the shadow pass's pixel shader
 material's threshold, as the lit pass does, in the sun's cascades and every
 lamp's faces, on both renderers. A model whose material groups differ (a
 leaf card on the trunk it hangs on) casts group by group, each with its own
-colour and threshold; a cutout caster is never merged into a shadow batch,
-which carries no material. A caster drawn through a depth proxy casts the
-proxy's whole shape, since the proxy's uvs are not the surface's.
+colour and threshold, and casts on its own. Casters of one material that
+share a mesh and are cut by the same texture at the same threshold -- a
+wood of one tree's separate copies -- merge into one shadow draw, as opaque
+casters of one mesh do, that colour bound for it: six copies of a cut card
+cast in the draws one does, their shadow half the whole card's
+(`tests/test_alpha_mask.ae`, both renderers). A caster drawn through a depth
+proxy casts the proxy's whole shape, since the proxy's uvs are not the
+surface's.
 
 A cutout goes through an alpha-tested depth prepass on both renderers: its
 depth is drawn first by the casters' pixel shader, which drops the clear
@@ -1438,7 +1443,8 @@ overlapping leaf cards is lit once, by the card that shows. On Vulkan it is
 the opaque prepass's own (`vkframe.set_prepass_cutout`, two more pipelines
 with the depth pixel shader); OpenGL, which has no opaque prepass, draws its
 cutouts' depth through the shadow program before the opaque draws
-(`prepass_cutouts`). The lit draw still drops a hole's texels at the top of
+(`prepass_cutouts`), a merged batch of them in one instanced draw as its
+lit draw is one. The lit draw still drops a hole's texels at the top of
 its shader: the prepass's depth is a step farther than the surface's, so
 what is behind a hole passes the test there. Left out, on both: a cut,
 wounded or damaged model, a skinned or crowd figure, and points.
