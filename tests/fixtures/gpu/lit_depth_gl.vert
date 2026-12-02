@@ -297,7 +297,7 @@ Blade ae3d_shaders_lit_meadow_blade(vec4 cell) {
     float turn = fract(r1 * 7.13 + r2 * 3.71) * 6.2831853;
     vec2 facing = vec2(cos(turn), sin(turn));
     vec2 across = vec2(0.0 - facing.y, facing.x);
-    float lean = tall * (0.1 + 0.3 * r4) * t * t;
+    float lean = tall * (0.1 + 0.3 * r4) * t * t * (1.0 + 1.25 * draw.meadow_lod.w);
     float half_width = wide * 0.5 * (1.0 - t);
     vec3 at = vec3(root.x + across.x * side * half_width + facing.x * lean, ground_y + t * tall, root.z + across.y * side * half_width + facing.y * lean);
     vec3 normal = normalize(vec3(facing.x * 0.6, 1.0, facing.y * 0.6));

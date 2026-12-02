@@ -1356,7 +1356,11 @@ meadow_blade(vertex: vec3, cell: vec4, field: vec4, heights: vec4, blade: vec4, 
     turn = fract(r1 * 7.13 + r2 * 3.71) * 6.2831853
     facing = vec2(cos(turn), sin(turn))
     across = vec2(0.0 - facing.y, facing.x)
-    lean = tall * (0.1 + 0.3 * r4) * t * t
+    // A coarser level's clumps stand for the many blades of the ground they
+    // cover, and from above a clump standing up covers a sliver of it: they
+    // lie over further at each level out, so a field seen from a builder's
+    // height is covered as the blades at a walker's feet cover theirs.
+    lean = tall * (0.1 + 0.3 * r4) * t * t * (1.0 + 1.25 * lod.w)
     half_width = wide * 0.5 * (1.0 - t)
     at = vec3(root.x + across.x * side * half_width + facing.x * lean, ground_y + t * tall,
               root.z + across.y * side * half_width + facing.y * lean)
@@ -1829,6 +1833,30 @@ sky_lit(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: float, nd
     return diffuse + specular * ibl_intensity
 }
 
+// One light on a grass blade (#1141): its radiance wrapped round the blade
+// and let through it where the blade stands against the light, as a blade
+// of grass is lit -- thin, translucent, its normal a guess -- with no
+// specular. Zero past a lamp's reach or outside a spot's cone.
+@quotable
+blade_light(l: WorldLight, n: vec3, view_dir: vec3, frag_pos: vec3) -> vec3 {
+    to_light = splat3(0.0)
+    attenuation = 1.0
+    if l.kind == 1 {
+        to_light = normalize(l.direction)
+    } else {
+        gap = l.position - frag_pos
+        dist = length_v3(gap)
+        to_light = gap / max(dist, 0.0001)
+        attenuation = 1.0 / (l.constant + l.linear * dist + l.quadratic * dist * dist)
+        if l.kind == 2 {
+            attenuation = attenuation * smoothstep(l.cos_outer, l.cos_inner, dot(-to_light, normalize(l.direction)))
+        }
+    }
+    wrap = clamp((dot(n, to_light) + 0.4) / 1.4, 0.0, 1.0)
+    through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35
+    return l.colour * kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through))
+}
+
 // ── The pixel shader ───────────────────────────────────────────────────
 
 // The surface lit: FRAGMENT_DEFAULT's main, in its order.
@@ -1860,6 +1888,79 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             discard()
         }
         moved = velocity(f.ClipNow, f.ClipPrev, eye.jitter)
+        // A grass field's blade (#1141), shaded by what a blade needs and no
+        // more: its tint over the ground's colour, the lights wrapped round it
+        // and through it, the key light's shadow and the clouds', the sky's
+        // light, the lamps near it and the air. Blades are thin, and a thin
+        // triangle shades every pixel of each 2x2 quad it touches: the whole
+        // surface model cost 64,000 blades 2.6 ms where this costs a tenth
+        // of that (bench_grass). draw.meadow is the draw's, so no other
+        // surface takes the branch.
+        if draw.meadow != 0 {
+            g_n = normalize(f.Normal)
+            g_view = normalize(eye.position - f.FragPos)
+            g_albedo = material.diffuse * rgb(texture(colour_map, f.fragTexCoord)) * f.InstanceColor
+            if eye.capture == 1 {
+                return LitOut { colour: vec4(g_albedo, 1.0), velocity: moved }
+            }
+            if eye.capture == 2 {
+                return LitOut { colour: vec4(g_n * 0.5 + splat3(0.5), 1.0), velocity: moved }
+            }
+            g_shaded = 1.0
+            if cascades.on != 0 && shading.shadows != 0 {
+                g_shaded = shadow_factor(vec3(0.0, 1.0, 0.0), world.shadow_direction, eye.depth_plane, f.FragPos,
+                                         cascades.count, cascades.splits, shading.shadow_intensity, cascades.matrices,
+                                         cascades.texel_world, shadow_map, shading.shadow_softness)
+            }
+            if grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 {
+                g_shaded = lamp_shadow(grid.key_lamp, vec3(0.0, 1.0, 0.0), grid.lamp_base, cluster_lights, f.FragPos,
+                                       lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
+            }
+            g_sunlit = cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, world.cloud_time)
+            g_lo = splat3(0.0)
+            for (gi = 0; gi < 16; gi++) {
+                if gi >= world.light_count {
+                    break
+                }
+                if world.lights[gi].kind != 1 {
+                    g_gap = world.lights[gi].position - f.FragPos
+                    if dot(g_gap, g_gap) * world.lights[gi].quadratic > 64.0 {
+                        continue
+                    }
+                }
+                g_one = blade_light(world.lights[gi], g_n, g_view, f.FragPos)
+                g_lo = g_lo + (if (gi == 0) { g_one * (g_shaded * g_sunlit) } else { g_one })
+            }
+            if grid.dims.w > 0.5 {
+                g_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+                g_first = int_of(floats_at_i(cluster_words, g_cell * 2) + 0.5)
+                g_count = int_of(floats_at_i(cluster_words, g_cell * 2 + 1) + 0.5)
+                for (gk = 0; gk < g_count; gk++) {
+                    g_cl = clustered_light(cluster_lights, int_of(floats_at_i(cluster_words, g_first + gk) + 0.5))
+                    g_lgap = g_cl.light.position - f.FragPos
+                    g_far2 = dot(g_lgap, g_lgap)
+                    if g_far2 >= g_cl.reach * g_cl.reach {
+                        continue
+                    }
+                    g_lamp = blade_light(g_cl.light, g_n, g_view, f.FragPos) *
+                             (1.0 - smoothstep(0.75 * g_cl.reach, g_cl.reach, sqrt(g_far2)))
+                    if g_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(g_lamp, splat3(0.333)) > 0.002 {
+                        g_lamp = g_lamp * lamp_shadow(g_cl.slot, vec3(0.0, 1.0, 0.0), grid.lamp_base, cluster_lights,
+                                                      f.FragPos, lamp_shadow_map, shading.shadow_softness,
+                                                      shading.shadow_intensity)
+                    }
+                    g_lo = g_lo + g_lamp
+                }
+            }
+            g_sky = if (world.gi_off != 0) { splat3(0.0) } else { rgb(texture(sky_irradiance, oct_uv(normalize(g_n + vec3(0.0, 1.0, 0.0)), 16.0))) }
+            g_colour = g_albedo / 3.14159265 * (g_lo + g_sky) * material.exposure
+            if weather.fog != 0 {
+                g_haze = smoothstep(weather.fog_start, weather.fog_end, length_v3(f.FragPos - eye.position)) *
+                         weather.fog_intensity
+                g_colour = mix_v3(g_colour, weather.fog_radiance, clamp(g_haze, 0.0, 1.0))
+            }
+            return LitOut { colour: vec4(g_colour, 1.0), velocity: moved }
+        }
 
         tri_on = 0
         hex_on = 0
@@ -2178,6 +2279,79 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             discard()
         }
         moved = velocity(f.ClipNow, f.ClipPrev, eye.jitter)
+        // A grass field's blade (#1141), shaded by what a blade needs and no
+        // more: its tint over the ground's colour, the lights wrapped round it
+        // and through it, the key light's shadow and the clouds', the sky's
+        // light, the lamps near it and the air. Blades are thin, and a thin
+        // triangle shades every pixel of each 2x2 quad it touches: the whole
+        // surface model cost 64,000 blades 2.6 ms where this costs a tenth
+        // of that (bench_grass). draw.meadow is the draw's, so no other
+        // surface takes the branch.
+        if draw.meadow != 0 {
+            g_n = normalize(f.Normal)
+            g_view = normalize(eye.position - f.FragPos)
+            g_albedo = material.diffuse * rgb(texture(colour_map, f.fragTexCoord)) * f.InstanceColor
+            if eye.capture == 1 {
+                return LitOut { colour: vec4(g_albedo, 1.0), velocity: moved }
+            }
+            if eye.capture == 2 {
+                return LitOut { colour: vec4(g_n * 0.5 + splat3(0.5), 1.0), velocity: moved }
+            }
+            g_shaded = 1.0
+            if cascades.on != 0 && shading.shadows != 0 {
+                g_shaded = shadow_factor(vec3(0.0, 1.0, 0.0), world.shadow_direction, eye.depth_plane, f.FragPos,
+                                         cascades.count, cascades.splits, shading.shadow_intensity, cascades.matrices,
+                                         cascades.texel_world, shadow_map, shading.shadow_softness)
+            }
+            if grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 {
+                g_shaded = lamp_shadow(grid.key_lamp, vec3(0.0, 1.0, 0.0), grid.lamp_base, cluster_lights, f.FragPos,
+                                       lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
+            }
+            g_sunlit = cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, world.cloud_time)
+            g_lo = splat3(0.0)
+            for (gi = 0; gi < 16; gi++) {
+                if gi >= world.light_count {
+                    break
+                }
+                if world.lights[gi].kind != 1 {
+                    g_gap = world.lights[gi].position - f.FragPos
+                    if dot(g_gap, g_gap) * world.lights[gi].quadratic > 64.0 {
+                        continue
+                    }
+                }
+                g_one = blade_light(world.lights[gi], g_n, g_view, f.FragPos)
+                g_lo = g_lo + (if (gi == 0) { g_one * (g_shaded * g_sunlit) } else { g_one })
+            }
+            if grid.dims.w > 0.5 {
+                g_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+                g_first = int_of(floats_at_i(cluster_words, g_cell * 2) + 0.5)
+                g_count = int_of(floats_at_i(cluster_words, g_cell * 2 + 1) + 0.5)
+                for (gk = 0; gk < g_count; gk++) {
+                    g_cl = clustered_light(cluster_lights, int_of(floats_at_i(cluster_words, g_first + gk) + 0.5))
+                    g_lgap = g_cl.light.position - f.FragPos
+                    g_far2 = dot(g_lgap, g_lgap)
+                    if g_far2 >= g_cl.reach * g_cl.reach {
+                        continue
+                    }
+                    g_lamp = blade_light(g_cl.light, g_n, g_view, f.FragPos) *
+                             (1.0 - smoothstep(0.75 * g_cl.reach, g_cl.reach, sqrt(g_far2)))
+                    if g_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(g_lamp, splat3(0.333)) > 0.002 {
+                        g_lamp = g_lamp * lamp_shadow(g_cl.slot, vec3(0.0, 1.0, 0.0), grid.lamp_base, cluster_lights,
+                                                      f.FragPos, lamp_shadow_map, shading.shadow_softness,
+                                                      shading.shadow_intensity)
+                    }
+                    g_lo = g_lo + g_lamp
+                }
+            }
+            g_sky = if (world.gi_off != 0) { splat3(0.0) } else { rgb(texture(sky_irradiance, oct_uv(normalize(g_n + vec3(0.0, 1.0, 0.0)), 16.0))) }
+            g_colour = g_albedo / 3.14159265 * (g_lo + g_sky) * material.exposure
+            if weather.fog != 0 {
+                g_haze = smoothstep(weather.fog_start, weather.fog_end, length_v3(f.FragPos - eye.position)) *
+                         weather.fog_intensity
+                g_colour = mix_v3(g_colour, weather.fog_radiance, clamp(g_haze, 0.0, 1.0))
+            }
+            return LitOut { colour: vec4(g_colour, 1.0), velocity: moved }
+        }
 
         tri_on = 0
         hex_on = 0

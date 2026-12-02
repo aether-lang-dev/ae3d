@@ -476,7 +476,7 @@ static Blade ae3d_shaders_lit_meadow_blade(float4 cell, float3 inPosition, const
     float turn = fract(r1 * 7.13 + r2 * 3.71) * 6.2831853;
     float2 facing = float2(cos(turn), sin(turn));
     float2 across = float2(0.0 - facing.y, facing.x);
-    float lean = tall * (0.1 + 0.3 * r4) * t * t;
+    float lean = tall * (0.1 + 0.3 * r4) * t * t * (1.0 + 1.25 * draw.meadow_lod.w);
     float half_width = wide * 0.5 * (1.0 - t);
     float3 at = float3(root.x + across.x * side * half_width + facing.x * lean, ground_y + t * tall, root.z + across.y * side * half_width + facing.y * lean);
     float3 normal = normalize(float3(facing.x * 0.6, 1.0, facing.y * 0.6));

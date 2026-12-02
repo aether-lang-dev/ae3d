@@ -128,40 +128,48 @@ grass.grass_field_free(e, f)
   the cell is (1 by default, `grass_field_set_lod_pixels`), so a camera 170 m
   up draws clumps and one at head height blades, with no distances to tune.
   The nearest level's blades bend at their middle; the coarser levels'
-  clumps are a triangle each. Past `fade_start` the blades shorten into the
+  clumps are a triangle each, and they lie over further at each level out
+  (their lean times 1, 2.25 and 3.5): a clump standing up covers a sliver of
+  the ground seen from above, and the coarsest level is what a builder's
+  camera sees of the whole field. Past `fade_start` the blades shorten into the
   ground, gone by `fade_end` (240 m and 300 m, `grass_field_set_fade`).
-- **The budget.** `grass_field_set_budget(f, blades)`, 16,000 by default:
+- **The budget.** `grass_field_set_budget(f, blades)`, 64,000 by default:
   past it the levels are coarsened, never within 12 m of the camera, and with
   every cell at the coarsest that level is thinned at random until the
   blades fit. What the grass costs is the pixels its blades are shaded at,
   which follow the blades; `grass_field_blades(f)` and `grass_field_cells(f,
   k)` say what the last update drew.
 - **Shadows.** All three levels receive them; only the nearest casts (a
-  blade's shadow further off is under a pixel). The two finer levels go
-  through the depth prepass, so the blades a pixel has many of are lit once
-  there; the coarsest level's clumps rarely overlap and skip it.
+  blade's shadow further off is under a pixel). Every level goes through the
+  depth prepass, so the blades a pixel has many of are lit once there.
+- **Shading.** A blade is lit by what a blade needs and no more: its tint
+  over the ground's colour, every light wrapped round it and let through it
+  where it stands against the light (no specular), the key light's shadow
+  and the clouds', the sky's light, the lamps of its cell and the air
+  (`draw.meadow` in ae3d.shaders.lit, the same branch in the ray-traced
+  shader). Blades are thin, and a thin triangle shades every pixel of each
+  2x2 quad it touches: lit through the scene's whole surface model, 64,000
+  blades cost 2.6 ms where they cost 1.0 ms now.
 - **Saved.** A field's models are not written to a scene file: the program
   makes the field again from its own map.
 
 `benchmarks/bench_grass.ae` times a 200 m field over a ground plane under a
 sun with shadows, in a gusty wind, at 2560x1440 on an M1 Pro (Vulkan through
-MoltenVK with 4x MSAA, and OpenGL), each frame whole, the field's models in
-and out of the renderer in alternating blocks, the fastest block of six:
+MoltenVK, and OpenGL), each frame whole, the field's models in and out of the
+renderer in alternating blocks, the fastest block of six; Vulkan at 1x MSAA
+(a game drawing under TAA) and 4x (`AE3D_MSAA`):
 
-| view | blades | Vulkan | OpenGL |
-|---|---|---|---|
-| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 1.52 ms | 1.55 ms |
-| the same, budget 32,000 | 32,000 | 2.43 ms | 3.19 ms |
-| the same, budget 64,000 | 64,000 | 4.39 ms | 6.11 ms |
-| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | 4.53 ms | 7.37 ms |
+| view | blades | Vulkan 1x | Vulkan 4x | OpenGL |
+|---|---|---|---|---|
+| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 0.67 ms | 1.34 ms | 2.38 ms |
+| the same, budget 32,000 | 32,000 | 0.89 ms | 1.88 ms | 3.29 ms |
+| the same, budget 64,000 (the default) | 64,000 | 1.01 ms | 2.57 ms | 5.19 ms |
+| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | -0.38 ms | 0.59 ms | 1.21 ms |
 
-(A machine shared with other builds, load 6 to 10; on an idle one the
-builder's view measured 1.10 ms on Vulkan and the walker's 3.70 ms.)
-
-The vertex stage is a tenth of a millisecond of it at these counts (the same
-run with every blade made zero-sized); the rest is the pixels the blades are
-lit at, through the scene's own pixel shader, so the budget is what to set
-for a frame's cost.
+From a walker's height the field costs less than the bare ground it hides:
+its blades are lit for less than the ground's surface model, and through the
+prepass a covered pixel of ground is never lit. OpenGL draws without a depth
+prepass, so overlapping clumps are lit each time.
 
 `tests/test_grass.ae` holds the map's heights to the centimetre, the
 clearings to their shapes and layers, the levels to what a blade measures,
