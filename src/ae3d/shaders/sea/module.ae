@@ -35,12 +35,14 @@ import std.quote
 import ae3d.gpu
 import ae3d.gpu (GpuShader, fragment, vertex)
 import ae3d.shaders.frame
-import ae3d.shaders.frame (Eye, KeyLight, Weather)
+import ae3d.shaders.frame (Eye, KeyLight, Weather, ShadowCascades, Grid, WorldState)
 import ae3d.shaders.skydome (display_radiance, velocity)
+import ae3d.shaders.lit (ClusterLamp, cluster_of, clustered_light, shadow_factor, lamp_shadow, kelvin_to_rgb, cloud_shadow)
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, mat2, Texture, texture, texture_lod, frag_coord, rgb, xy, xz, xyz, yx,
                        abs_v2, dot, dot_v2, normalize, normalize_v2, length_v2, length_v3, distance, reflect, sqrt, sin,
                        cos, asin, atan2, exp, pow, abs, min, max, clamp, smoothstep, mix, mix_v3, fract, fract_v2, fract_v3,
-                       floor_v2, splat2, splat3, mul, m4_at, mat2_of, mul_m2, float_of, depth_clip, vec3_xv)
+                       floor_v2, splat2, splat3, mul, m4_at, mat2_of, mul_m2, float_of, depth_clip, vec3_xv, Vec4s, Floats,
+                       floats_at_i, int_of)
 
 exports (
     Water, SeaVertex, SeaVaryings, SeaOut,
@@ -89,6 +91,14 @@ struct Water {
     sky_capture: int
     ripples: int
     ripple_area: vec3
+    // The light through the crests: its tint beside the body's own colour,
+    // and how strong it is (0 for none, 1 the sea's own; #1191).
+    crest_colour: vec3
+    crest_strength: float
+    // What of the key light a shadow on the surface leaves (the scene's
+    // shadowIntensity), and how soft its edge is (#1194).
+    shadow_intensity: float
+    shadow_softness: float
 }
 
 // The surface's mesh, a vertex its position in the model and its texture
@@ -129,15 +139,17 @@ const WATER_FIELDS[] = ["model", "time", "speed", "height", "randomness", "direc
                         "speeds", "phases", "steepness", "colour", "opacity", "foam", "foam_intensity", "caustics",
                         "caustics_intensity", "caustics_scale", "reflection", "reflection_intensity", "distortion",
                         "distortion_intensity", "normal_mapping", "normal_intensity", "depth_fade", "shore_foam",
-                        "sky_colour", "horizon_colour", "sky_texture", "sky_capture", "ripples", "ripple_area"]
+                        "sky_colour", "horizon_colour", "sky_texture", "sky_capture", "ripples", "ripple_area",
+                        "crest_colour", "crest_strength", "shadow_intensity", "shadow_softness"]
 const WATER_UNIFORMS[] = ["model", "time", "waveSpeedMultiplier", "waveHeightMultiplier", "waveRandomness",
                           "waveDirections", "waveAmplitudes", "waveFrequencies", "waveSpeeds", "wavePhases",
                           "waveSteepness", "waterBaseColor", "waterOpacity", "enableFoam", "foamIntensity",
                           "enableCaustics", "causticsIntensity", "causticsScale", "enableWaterReflection",
                           "waterReflectionIntensity", "enableWaterDistortion", "waterDistortionIntensity",
                           "enableWaterNormalMapping", "waterNormalIntensity", "waterDepthFade", "waterShoreFoam",
-                          "skyColor", "horizonColor", "hasSkyTexture", "waterSkyCapture", "damageOn", "rippleArea"]
-const WATER_FIELD_COUNT = 32
+                          "skyColor", "horizonColor", "hasSkyTexture", "waterSkyCapture", "damageOn", "rippleArea",
+                          "waterCrestColor", "waterCrestStrength", "shadowIntensity", "shadowSoftness"]
+const WATER_FIELD_COUNT = 36
 
 // The fields of the struct `capture` (water, or the frame's eye, key and
 // weather), each with the scene block uniform it was.
@@ -191,6 +203,10 @@ place(s: *GpuShader, water: string, eye: string, key: string, weather: string) {
     _ae = gpu.capture_field(s, water, "sky_capture", offsetof(Water, sky_capture))
     _af = gpu.capture_field(s, water, "ripples", offsetof(Water, ripples))
     _ag = gpu.capture_field(s, water, "ripple_area", offsetof(Water, ripple_area))
+    _ah = gpu.capture_field(s, water, "crest_colour", offsetof(Water, crest_colour))
+    _ai = gpu.capture_field(s, water, "crest_strength", offsetof(Water, crest_strength))
+    _aj = gpu.capture_field(s, water, "shadow_intensity", offsetof(Water, shadow_intensity))
+    _ak = gpu.capture_field(s, water, "shadow_softness", offsetof(Water, shadow_softness))
 }
 
 // ── The vertex shader's helpers ─────────────────────────────────────────
@@ -466,19 +482,37 @@ sea_vertex(surface: Water, viewer: Eye) -> *GpuShader {
                              eye_below: m4_at(surface.model, 3, 1) + over * 1.5 - viewer.position.y }
     }
     place(s, "surface", "viewer", "", "")
+    // Its block after the scene's draw, camera and world sets, which the
+    // pixel shader reads the camera's and the world's of (#1194).
+    gpu.set_base(s, frame.SCENE_SETS)
     return s
 }
 
 // The surface lit, over the vertex shader's varyings: its colour (and the
 // alpha it is blended by) at 0, its motion vector at 1.
 //
+//   view             the camera as the water's draw is given it (Eye)
+//   eye              the camera's own block (set 1): the view's depth plane,
+//                    which the cascades and the light grid find a point by
+//   cascades, grid   the key light's cascades and the light grid (set 1)
+//   world            the world's block (set 2): the shadow's direction and
+//                    the clouds
 //   sky_image        the sky's image, the model's texture (hasSkyTexture)
 //   scene_depth      the camera's depth, what the shore reads
 //   ripple_mask      the ripples' slopes (the model's mask)
 //   sky_light_map    the sky's light, prefiltered (the scene's binding 10)
 //   sky_irradiance   its irradiance onto every normal (binding 12)
-sea(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky_image: Texture, scene_depth: Texture,
-    ripple_mask: Texture, sky_light_map: Texture, sky_irradiance: Texture) -> *GpuShader {
+//   shadow_map       the cascades' atlas (set 1, binding 1)
+//   cluster_lights   the lamps' words, cluster_words the cells' lists, and
+//   lamp_shadow_map  the lamps' shadow atlas (set 1, bindings 2 to 4)
+//
+// The water reads the camera's and the world's sets as the scene's surfaces
+// do, so it is shadowed, lit by the lamps and darkened under the clouds by
+// what shades the ground beside it (#1192, #1194), with nothing copied.
+sea(water: Water, view: Eye, key: KeyLight, climate: Weather, eye: Eye, cascades: ShadowCascades, grid: Grid,
+    world: WorldState, sky_image: Texture, scene_depth: Texture, ripple_mask: Texture, sky_light_map: Texture,
+    sky_irradiance: Texture, shadow_map: Texture, cluster_lights: Vec4s, cluster_words: Floats,
+    lamp_shadow_map: Texture) -> *GpuShader {
     s = fragment("sea") quote | f: SeaVaryings | {
         // Toward the light: a sun's direction, else the lamp's position.
         light_dir = splat3(0.0)
@@ -487,11 +521,11 @@ sea(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky_image: Texture,
         } else {
             light_dir = normalize(key.position - f.world)
         }
-        view_dir = normalize(eye.position - f.world)
-        distance_from_camera = length_v3(eye.position - f.world)
+        view_dir = normalize(view.position - f.world)
+        distance_from_camera = length_v3(view.position - f.world)
         // How far across the view the fragment is: ripples, foam and the
         // mirror's sharpness fall off with it.
-        far = smoothstep(0.0, eye.far * 0.35, distance_from_camera)
+        far = smoothstep(0.0, view.far * 0.35, distance_from_camera)
 
         // The sea's surface here (waveField), summed per pixel: the four
         // trains, then four octaves of wind waves fanned about the wind and
@@ -599,17 +633,33 @@ sea(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky_image: Texture,
         fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(mirror_norm, view_dir), 0.001), 5.0)
         mirror = if (water.reflection != 0) { clamp(water.reflection_intensity, 0.0, 1.0) } else { 0.0 }
 
-        // Radiance in the scene shader's units: the sun's colour times its
-        // intensity, the sky's light as the sky is drawn, or the captured
-        // sky's from above (its irradiance over pi).
-        sun = key.colour * key.intensity
-        sky_lit = display_radiance(overcast_sky(water.sky_colour, weather.overcast, weather.overcast_colour))
+        // The key light's shadow on the surface, as the ground beside it
+        // takes it: the sun's (or the moon's) cascades, or the key lamp's own
+        // cube, then the clouds' (#1194). The swell's normal sets the slope
+        // bias: the chop is finer than a shadow texel.
+        shaded = 1.0
+        if cascades.on != 0 {
+            shaded = shadow_factor(swell, world.shadow_direction, eye.depth_plane, f.world, cascades.count,
+                                   cascades.splits, water.shadow_intensity, cascades.matrices, cascades.texel_world,
+                                   shadow_map, water.shadow_softness)
+        }
+        if grid.key_lamp >= 0 && grid.lamp_base >= 0 {
+            shaded = lamp_shadow(grid.key_lamp, swell, grid.lamp_base, cluster_lights, f.world, lamp_shadow_map,
+                                 water.shadow_softness, water.shadow_intensity)
+        }
+        shaded = shaded * cloud_shadow(f.world, world.cloud_cover, world.cloud_sun, world.cloud_time)
+
+        // Radiance in the scene shader's units: the key light's colour times
+        // its intensity, shadowed; the sky's light as the sky is drawn, or the
+        // captured sky's from above (its irradiance over pi).
+        sun = key.colour * key.intensity * shaded
+        sky_lit = display_radiance(overcast_sky(water.sky_colour, climate.overcast, climate.overcast_colour))
         if water.sky_capture == 1 {
             sky_lit = rgb(texture(sky_irradiance, sea_oct_uv(vec3(0.0, 1.0, 0.0), 16.0))) / 3.14159265
         }
 
-        // The sun's glitter: GGX, a little rougher far off so the highlight
-        // there is a path of light and not aliased points.
+        // The key light's glitter: GGX, a little rougher far off so the
+        // highlight there is a path of light and not aliased points.
         roughness = mix(0.07, 0.22, far)
         alpha_r = roughness * roughness
         alpha2 = alpha_r * alpha_r
@@ -620,19 +670,62 @@ sea(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky_image: Texture,
         ggx_fs = 0.02 + 0.98 * pow(1.0 - v_dot_h, 5.0)
         glitter = sun * (ggx_d * ggx_g * ggx_fs) / (4.0 * n_dot_l * n_dot_v + 0.0001) * n_dot_l
 
-        // The body: its own colour lit by the sky from above and the sun
-        // where the swell faces it.
+        // The lamps of this cell of the light grid, each as the key light
+        // is taken: its glitter by the same GGX, and a little of the body's
+        // light, within its reach, through its own shadow (#1192). A harbour's
+        // lamps lay their paths of light on the water at night.
+        lamp_body = splat3(0.0)
+        if grid.dims.w > 0.5 {
+            cell_at = cluster_of(f.world, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+            first = int_of(floats_at_i(cluster_words, cell_at * 2) + 0.5)
+            count = int_of(floats_at_i(cluster_words, cell_at * 2 + 1) + 0.5)
+            for (k2 = 0; k2 < count; k2++) {
+                cl = clustered_light(cluster_lights, int_of(floats_at_i(cluster_words, first + k2) + 0.5))
+                lamp = cl.light
+                lgap = lamp.position - f.world
+                far2 = dot(lgap, lgap)
+                if far2 >= cl.reach * cl.reach {
+                    continue
+                }
+                l_dist = sqrt(far2)
+                l_dir = lgap / max(l_dist, 0.0001)
+                attenuation = 1.0 / (lamp.constant + lamp.linear * l_dist + lamp.quadratic * far2)
+                if lamp.kind == 2 {
+                    attenuation = attenuation * smoothstep(lamp.cos_outer, lamp.cos_inner, dot(-l_dir, normalize(lamp.direction)))
+                }
+                fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, l_dist)
+                radiance = lamp.colour * kelvin_to_rgb(lamp.temperature) * (lamp.intensity * attenuation * fade_out)
+                if cl.slot >= 0 && grid.lamp_base >= 0 && dot(radiance, splat3(0.333)) > 0.002 {
+                    radiance = radiance * lamp_shadow(cl.slot, swell, grid.lamp_base, cluster_lights, f.world,
+                                                      lamp_shadow_map, water.shadow_softness, water.shadow_intensity)
+                }
+                l_half = normalize(l_dir + view_dir)
+                l_ndl = max(dot(norm, l_dir), 0.0)
+                l_ndh = max(dot(norm, l_half), 0.0)
+                l_vdh = max(dot(view_dir, l_half), 0.0)
+                l_denom = l_ndh * l_ndh * (alpha2 - 1.0) + 1.0
+                l_d = alpha2 / (3.14159265 * l_denom * l_denom)
+                l_g = (n_dot_v / (n_dot_v * (1.0 - ggx_k) + ggx_k)) * (l_ndl / (l_ndl * (1.0 - ggx_k) + ggx_k))
+                l_f = 0.02 + 0.98 * pow(1.0 - l_vdh, 5.0)
+                glitter = glitter + radiance * (l_d * l_g * l_f) / (4.0 * l_ndl * n_dot_v + 0.0001) * l_ndl
+                lamp_body = lamp_body + radiance * (0.12 + 0.30 * l_ndl)
+            }
+        }
+
+        // The body: its own colour lit by the sky from above, the key light
+        // where the swell faces it and the lamps near it.
         base = water.colour
         if base.x == 0.0 && base.y == 0.0 && base.z == 0.0 {
             base = vec3(0.02, 0.08, 0.14)
         }
-        body = base * (sky_lit * 0.7 + sun * (0.12 + 0.30 * n_dot_l))
+        body = base * (sky_lit * 0.7 + sun * (0.12 + 0.30 * n_dot_l) + lamp_body)
 
-        // Light through the crests, against the table's sum.
+        // Light through the crests, against the table's sum: the body's own
+        // colour and the crest's tint, as strong as the water asks (#1191).
         tallest = (water.amplitudes[0] + water.amplitudes[1] + water.amplitudes[2] + water.amplitudes[3]) * water.height
         crest = clamp(field_height / max(tallest, 0.001), 0.0, 1.0)
         through = pow(clamp(dot(view_dir, -light_dir), 0.0, 1.0), 3.0) * (0.3 + 0.7 * crest) + crest * 0.25 * n_dot_l
-        scatter = (base * 2.5 + vec3(0.0, 0.06, 0.04)) * sun * 0.30 * through
+        scatter = (base * 2.5 + water.crest_colour) * sun * (0.30 * water.crest_strength) * through
 
         // Foam where a crest's steep face breaks, torn into patches and
         // eaten into lace by the noise.
@@ -646,94 +739,107 @@ sea(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky_image: Texture,
             foam = clamp(foam, 0.0, 1.0)
         }
 
-        sky_hit = reflected_sky(reflect(-view_dir, mirror_norm), water.sky_capture, sky_light_map, water.sky_texture,
-                                sky_image, water.sky_colour, water.horizon_colour, weather.overcast,
-                                weather.overcast_colour)
-        final_colour = mix_v3(body + scatter, sky_hit, fresnel * mirror) + glitter * (1.0 - 0.6 * foam)
-        foam_lit = splat3(0.85) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6)
-        final_colour = mix_v3(final_colour, foam_lit, foam)
-
-        // The caustic web, for a scene that lights its surface with it.
-        caustic = sea_caustics(f.world, water.time, water.caustics, water.caustics_scale, water.caustics_intensity,
-                               eye.position)
-        final_colour = final_colour + sun * caustic * 0.1
-
-        // The air between the eye and the surface, as the scene shader's.
-        if weather.fog != 0 {
-            haze = smoothstep(weather.fog_start, weather.fog_end, distance_from_camera) * weather.fog_intensity
-            final_colour = mix_v3(final_colour, weather.fog_radiance, clamp(haze, 0.0, 1.0))
-        }
-
-        // The shore: clear and pale over close ground, and a line of foam
-        // along the waterline. How much water lies along the view ray
-        // between the surface and what the scene drew behind it, in metres:
-        // the camera's depth turned back into a world position, a thousand
-        // without one. Written here and not as a helper given the matrix:
-        // read where it is used, as the hand-written water_below read its
-        // uniforms, its sums come out as that one's did on MoltenVK, whose
-        // fast math orders them by where their values were loaded.
+        // How much water lies along the view ray between the surface and
+        // what the scene drew behind it, in metres: the camera's depth turned
+        // back into a world position, a thousand without one. Written here
+        // and not as a helper given the matrix: read where it is used, as the
+        // hand-written water_below read its uniforms, its sums come out as
+        // that one's did on MoltenVK, whose fast math orders them by where
+        // their values were loaded.
         below = 1000.0
-        if eye.depth_on == 1 {
-            suv = frag_coord() / eye.screen_size
+        if view.depth_on == 1 {
+            suv = frag_coord() / view.screen_size
             dd = texture(scene_depth, suv).x
             if dd < 0.99999 {
                 ndc = suv * 2.0 - splat2(1.0)
                 clip = vec4(vec3(ndc.x, ndc.y, depth_clip(dd)), 1.0)
-                at = mul(eye.inv_view_projection, clip)
+                at = mul(view.inv_view_projection, clip)
                 ground = xyz(at) / at.w
-                below = max(distance(eye.position, ground) - distance(eye.position, f.world), 0.0)
+                below = max(distance(view.position, ground) - distance(view.position, f.world), 0.0)
             }
         }
         clear = 1.0 - exp(-below / max(water.depth_fade, 0.01))
-        if eye.depth_on == 1 && below < 999.0 {
-            wash = 1.0 - smoothstep(0.0, max(water.shore_foam, 0.01), below)
-            lace = 0.5 + 0.5 * sea_noise(p * ripple_freq * 0.8 + splat2(ripple_time * 0.3))
-            shore_foam = wash * wash * lace * 0.9
-            shore_lit = splat3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6)
-            final_colour = mix_v3(final_colour, shore_lit, clamp(shore_foam, 0.0, 1.0))
-            foam = max(foam, shore_foam)
+
+        // What the surface sends back is kept apart from what it lets
+        // through (#1193). The mirror and the glitter are the surface's at
+        // any depth; the body -- the water's own colour and the light
+        // through its crests -- covers the ground under it only as deep as
+        // the water is. Light premultiplied by its coverage (`lit`) over the
+        // coverage (`cover`): the blend takes lit / cover by cover, so over a
+        // clear shallow seen from above the ground shows through, and at a
+        // grazing look the sky still lies on it.
+        opacity = water.opacity
+        if opacity <= 0.01 {
+            opacity = 0.85
+        }
+        body_cover = opacity * clear
+        reflected = fresnel * mirror
+        cover = body_cover + reflected - body_cover * reflected
+        sky_hit = reflected_sky(reflect(-view_dir, mirror_norm), water.sky_capture, sky_light_map, water.sky_texture,
+                                sky_image, water.sky_colour, water.horizon_colour, climate.overcast,
+                                climate.overcast_colour)
+        lit = (body + scatter) * (body_cover * (1.0 - reflected)) + sky_hit * reflected + glitter * (1.0 - 0.6 * foam)
+        foam_lit = splat3(0.85) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6)
+        lit = mix_v3(lit, foam_lit, foam)
+        cover = mix(cover, 1.0, foam)
+
+        // The caustic web, for a scene that lights its surface with it.
+        caustic = sea_caustics(f.world, water.time, water.caustics, water.caustics_scale, water.caustics_intensity,
+                               view.position)
+        lit = lit + sun * (caustic * 0.1 * cover)
+
+        // The air between the eye and the surface, as the scene shader's.
+        if climate.fog != 0 {
+            haze = smoothstep(climate.fog_start, climate.fog_end, distance_from_camera) * climate.fog_intensity
+            lit = mix_v3(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0))
         }
 
-        // Opaque where it mirrors and under foam, seen through over close
-        // ground.
-        alpha = water.opacity
-        if alpha <= 0.01 {
-            alpha = 0.85
+        // The shore: a line of foam along the waterline.
+        if view.depth_on == 1 && below < 999.0 {
+            wash = 1.0 - smoothstep(0.0, max(water.shore_foam, 0.01), below)
+            lace = 0.5 + 0.5 * sea_noise(p * ripple_freq * 0.8 + splat2(ripple_time * 0.3))
+            shore_foam = clamp(wash * wash * lace * 0.9, 0.0, 1.0)
+            shore_lit = splat3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6)
+            lit = mix_v3(lit, shore_lit, shore_foam)
+            cover = mix(cover, 1.0, shore_foam)
         }
-        alpha = mix(alpha, 1.0, fresnel * mirror)
-        alpha = alpha * clear
-        alpha = mix(alpha, 1.0, foam)
 
         // From under the surface: the sky through Snell's window overhead,
         // the water's own colour toward the horizon, deepening with the
-        // diver's depth; the sun's glint and the caustic web; the murk.
+        // diver's depth; the key light's glint and the caustic web; the murk.
         underwater_depth = max(0.0, f.eye_below)
         if underwater_depth > 0.0 {
-            sky_through = display_radiance(overcast_sky(water.sky_colour, weather.overcast, weather.overcast_colour))
+            sky_through = display_radiance(overcast_sky(water.sky_colour, climate.overcast, climate.overcast_colour))
             through_sky = mix_v3(sky_through, water.colour * sky_through, 0.35)
             under = normalize(mix_v3(vec3(0.0, 1.0, 0.0), norm, 0.35))
             overhead = clamp(dot(under, -view_dir), 0.0, 1.0)
             window = smoothstep(0.15, 0.75, overhead)
             underside = mix_v3(water.colour * sky_through * 0.55, through_sky, window)
             deep = clamp(underwater_depth * 0.0025, 0.0, 0.5)
-            final_colour = mix_v3(underside, water.colour * sky_through * 0.5, deep)
+            seen_under = mix_v3(underside, water.colour * sky_through * 0.5, deep)
             refracted = normalize(reflect(-view_dir, under))
             glint = pow(max(0.0, dot(refracted, light_dir)), 48.0)
-            final_colour = final_colour + key.colour * glint * 0.8 * window
-            final_colour = final_colour + splat3(caustic * 0.35) * window
+            seen_under = seen_under + key.colour * glint * 0.8 * window
+            seen_under = seen_under + splat3(caustic * 0.35) * window
             underwater_fog = clamp(distance_from_camera * 0.0002, 0.0, 0.85)
             murk = water.colour * sky_through * 0.4
-            if weather.fog != 0 {
-                underwater_fog = smoothstep(weather.fog_start, weather.fog_end, distance_from_camera) *
-                                 weather.fog_intensity
-                murk = weather.fog_radiance
+            if climate.fog != 0 {
+                underwater_fog = smoothstep(climate.fog_start, climate.fog_end, distance_from_camera) *
+                                 climate.fog_intensity
+                murk = climate.fog_radiance
             }
-            final_colour = mix_v3(final_colour, murk, underwater_fog)
+            lit = mix_v3(seen_under, murk, underwater_fog) * cover
         }
 
-        alpha = clamp(alpha, 0.001, 0.98)
-        return SeaOut { colour: vec4(final_colour, alpha), velocity: velocity(f.clip_now, f.clip_prev, eye.jitter) }
+        alpha = clamp(cover, 0.001, 0.98)
+        return SeaOut { colour: vec4(lit / alpha, alpha), velocity: velocity(f.clip_now, f.clip_prev, view.jitter) }
     }
-    place(s, "water", "eye", "key", "weather")
+    _v = gpu.use_layout(s, 1, frame.view_layout())
+    _w = gpu.use_layout(s, 2, frame.world_layout())
+    _c = gpu.capture_binding(s, "shadow_map", 1, 1)
+    _l = gpu.capture_binding(s, "cluster_lights", 1, 2)
+    _o = gpu.capture_binding(s, "cluster_words", 1, 3)
+    _a = gpu.capture_binding(s, "lamp_shadow_map", 1, 4)
+    place(s, "water", "view", "key", "climate")
     return s
 }
