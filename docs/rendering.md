@@ -1466,19 +1466,18 @@ drawn and a one-sided one culled.
 `benchmarks/bench_cutout.ae` is a wood of 400 trees, each a 156-triangle
 branch mesh and 900 crossed leaf cards (1800 triangles), at 2560x1440 from
 45 degrees above, under a sun with shadows; the GPU's own pass times, median
-of 60 frames, M1 Pro:
+of 60 frames, M1 Pro, Vulkan:
 
-| | Vulkan scene pass | Vulkan shadows | OpenGL scene pass | OpenGL shadows |
-|---|---|---|---|---|
-| leaves opaque | 22.4 ms | 11.6 ms | 177.3 ms | 7.5 ms |
-| leaves cut out, before (no cutout prepass) | 117.3 ms | 9.0 ms | 180.4 ms | 9.0 ms |
-| leaves cut out, after | 30.9 ms | 9.1 ms | 60.9 ms | 10.7 ms |
-| after, again on main as of 2026-12-02: leaves opaque | 15.5 ms | 4.4 ms | 109.4 ms | 3.8 ms |
-| after, again: leaves cut out | 25.5 ms | 5.0 ms | 36.4 ms | 4.6 ms |
+| | Vulkan scene pass | Vulkan shadows |
+|---|---|---|
+| leaves opaque | 22.4 ms | 11.6 ms |
+| leaves cut out, before (no cutout prepass) | 117.3 ms | 9.0 ms |
+| leaves cut out, after | 30.9 ms | 9.1 ms |
+| after, again on main as of 2026-12-02: leaves opaque | 15.0 ms | 4.4 ms |
+| after, again: leaves cut out | 25.0 ms | 5.0 ms |
 
-OpenGL has no prepass for opaque surfaces, so there the cut wood draws
-faster than the opaque one, whose every card is lit at every pixel it
-covers.
+The bench measures Vulkan alone (#1129), and skips on a software
+rasteriser, whose timings describe nothing.
 
 ### Rain on the surfaces
 

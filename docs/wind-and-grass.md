@@ -162,21 +162,20 @@ grass.grass_field_free(e, f)
 
 `benchmarks/bench_grass.ae` times a 200 m field over a ground plane under a
 sun with shadows, in a gusty wind, at 2560x1440 on an M1 Pro (Vulkan through
-MoltenVK, and OpenGL), each frame whole, the field's models in and out of the
+MoltenVK; it skips on a software rasteriser), each frame whole, the field's models in and out of the
 renderer in alternating blocks, the fastest block of six; Vulkan at 1x MSAA
 (a game drawing under TAA) and 4x (`AE3D_MSAA`):
 
-| view | blades | Vulkan 1x | Vulkan 4x | OpenGL |
-|---|---|---|---|---|
-| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 0.67 ms | 1.34 ms | 2.38 ms |
-| the same, budget 32,000 | 32,000 | 0.89 ms | 1.88 ms | 3.29 ms |
-| the same, budget 64,000 (the default) | 64,000 | 1.01 ms | 2.57 ms | 5.19 ms |
-| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | -0.38 ms | 0.59 ms | 1.21 ms |
+| view | blades | Vulkan 1x | Vulkan 4x |
+|---|---|---|---|
+| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 0.67 ms | 1.34 ms |
+| the same, budget 32,000 | 32,000 | 0.89 ms | 1.88 ms |
+| the same, budget 64,000 (the default) | 64,000 | 1.02 ms | 2.57 ms |
+| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | -0.42 ms | 0.59 ms |
 
 From a walker's height the field costs less than the bare ground it hides:
 its blades are lit for less than the ground's surface model, and through the
-prepass a covered pixel of ground is never lit. OpenGL draws without a depth
-prepass, so overlapping clumps are lit each time.
+prepass a covered pixel of ground is never lit.
 
 `tests/test_grass.ae` holds the map's heights to the centimetre, the
 clearings to their shapes and layers, the levels to what a blade measures,
