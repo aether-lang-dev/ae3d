@@ -1676,13 +1676,15 @@ left out, and runtime ground masked for its blends, most of a builder's
 frame, was lit again under everything that stood on it. With the same 120
 layers masked, the prepass saved nothing (2.10–2.32 ms off, 2.00–2.28 ms
 on, two runs); it now saves what it saves for the plain ones (table above).
-A masked model whose material has a cutout is left out by its cutout.
+A masked model whose material has a cutout goes through the cutout prepass (below).
 
 What is left out:
-- surfaces that drop pixels: a cutout's holes, a cut, a wound. The prepass
-  has no pixel shader to drop them, and one that could discard would cost
-  the prepass the fast depth path it is for. An instanced model whose
-  coarser levels (below) carry a cutout material is left out with them;
+- surfaces that drop pixels by a cut or a wound. The plain prepass has no
+  pixel shader to drop them, and one that could discard would cost it the
+  fast depth path it is for. A cutout is not left out: it goes through the
+  alpha-tested prepass of its own pipelines (see Cutouts), and an instanced
+  model cut at any of its levels -- a far card is one -- takes it for all of
+  them, each level cut by its own material;
 - the water, whose vertex shader raises its waves and whose draw is its
   own pass: the depth of its flat mesh would be the wrong surface;
 - impostors, crowds, cluster cuts and points, which draw by their own paths.
@@ -1898,7 +1900,10 @@ core.model_set_shadow_mesh(rocks, proxy)
   clusters, so it must sit where the model's own mesh does. A skinned model
   or a crowd's needs the same skin as the model's.
 - With distance levels, a cluster casts with the shadow mesh or its level's
-  mesh, whichever has fewer triangles.
+  mesh, whichever has fewer triangles. A level cast through its own mesh is
+  cut through its own material's holes (a cutout far card casts a card's
+  shadow); one cast through the shadow mesh casts whole, as the shadow
+  mesh has no surface's uvs.
 - The camera's depth is always the model's own mesh. So is the ray-traced
   shadow (`renderer_set_ray_shadows`), which traces the structure of the
   model's own mesh.
