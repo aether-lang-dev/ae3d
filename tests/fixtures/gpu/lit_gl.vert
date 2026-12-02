@@ -104,7 +104,6 @@ struct WorldState {
     int light_count;
     vec3 shadow_direction;
     float cloud_cover;
-    float cloud_time;
     vec3 cloud_sun;
     float time;
     float wetness;

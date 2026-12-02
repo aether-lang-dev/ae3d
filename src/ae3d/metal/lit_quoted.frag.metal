@@ -314,8 +314,6 @@ struct WorldState {
     char ae_pad0[12];
     packed_float3 shadow_direction;
     float cloud_cover;
-    float cloud_time;
-    char ae_pad1[12];
     packed_float3 cloud_sun;
     float time;
     float wetness;
@@ -327,35 +325,34 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
-    char ae_pad2[12];
+    char ae_pad1[12];
     float4 wind;
     float4 wind_clock;
     float4 wind_drift;
     float4 cloud_shadow;
     float4 cloud_drift;
 };
-static_assert(sizeof(WorldState) == 1472, "WorldState: std140");
+static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_time) == 1312, "WorldState.cloud_time: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1328, "WorldState.cloud_sun: std140");
-static_assert(__builtin_offsetof(WorldState, time) == 1340, "WorldState.time: std140");
-static_assert(__builtin_offsetof(WorldState, wetness) == 1344, "WorldState.wetness: std140");
-static_assert(__builtin_offsetof(WorldState, normal_strength) == 1348, "WorldState.normal_strength: std140");
-static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1352, "WorldState.occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, gi_off) == 1356, "WorldState.gi_off: std140");
-static_assert(__builtin_offsetof(WorldState, rays) == 1360, "WorldState.rays: std140");
-static_assert(__builtin_offsetof(WorldState, sun_angle) == 1364, "WorldState.sun_angle: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1368, "WorldState.ray_occlusion: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1372, "WorldState.ray_occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1376, "WorldState.ray_lamp_radius: std140");
-static_assert(__builtin_offsetof(WorldState, wind) == 1392, "WorldState.wind: std140");
-static_assert(__builtin_offsetof(WorldState, wind_clock) == 1408, "WorldState.wind_clock: std140");
-static_assert(__builtin_offsetof(WorldState, wind_drift) == 1424, "WorldState.wind_drift: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1440, "WorldState.cloud_shadow: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1456, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
+static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
+static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
+static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
+static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
+static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
+static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
+static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
+static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
 
 struct Grid {
     float4 dims;
@@ -431,9 +428,9 @@ struct WorldBlock {
     WorldState world;
     Weather weather;
 };
-static_assert(sizeof(WorldBlock) == 1504, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 1488, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
-static_assert(__builtin_offsetof(WorldBlock, weather) == 1472, "WorldBlock.weather: std140");
+static_assert(__builtin_offsetof(WorldBlock, weather) == 1456, "WorldBlock.weather: std140");
 
 struct ClusterLamp {
     WorldLight light;
@@ -728,22 +725,22 @@ static float2 ae3d_shaders_lit_cloud_weather_at(float2 uv) {
     return float2(shaped, bank);
 }
 
-static float2 ae3d_shaders_lit_cloud_weather_uv(float2 at, float t) {
-    return at / 24000.0 + float2(t * 0.00012, t * 0.00004);
+static float2 ae3d_shaders_lit_cloud_weather_uv(float2 at, float2 drift) {
+    return (at - drift) / 24000.0;
 }
 
-static float ae3d_shaders_lit_cloud_coverage(float2 at, float cover, float t) {
-    return ae3d_shaders_lit_cloud_coverage_from(ae3d_shaders_lit_cloud_weather_at(ae3d_shaders_lit_cloud_weather_uv(at, t)), cover);
+static float ae3d_shaders_lit_cloud_coverage(float2 at, float cover, float2 drift) {
+    return ae3d_shaders_lit_cloud_coverage_from(ae3d_shaders_lit_cloud_weather_at(ae3d_shaders_lit_cloud_weather_uv(at, drift)), cover);
 }
 
-static float ae3d_shaders_lit_cloud_shadow(float3 world_pos, constant WorldState& world) {
+static float ae3d_shaders_lit_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
     if (world.cloud_cover <= 0.0 || world.cloud_sun.y <= 0.05) {
         return 1.0;
     }
     float3 sun = normalize(world.cloud_sun);
     float up = (1400.0 + (2600.0 - 1400.0) * 0.35 - world_pos.y) / max(sun.y, 0.05);
     float2 at = world_pos.xz + sun.xz * up;
-    return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, world.cloud_cover, world.cloud_time);
+    return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, world.cloud_cover, drift);
 }
 
 static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
@@ -1427,66 +1424,66 @@ fragment ae_lit_frag_out ae_lit_fragment(
     }
     float2 moved = ae3d_shaders_lit_velocity(ClipNow, ClipPrev, eye.jitter);
     if (draw.meadow != 0) {
-        float3 g_n = normalize(Normal);
-        float3 g_view = normalize(eye.position - FragPos);
-        float3 g_albedo = material.diffuse * colour_map.sample(ae_smp_colour_map, fragTexCoord).rgb * InstanceColor;
+        float3 blade_n = normalize(Normal);
+        float3 blade_view = normalize(eye.position - FragPos);
+        float3 blade_albedo = material.diffuse * colour_map.sample(ae_smp_colour_map, fragTexCoord).rgb * InstanceColor;
         if (eye.capture == 1) {
-            ae_out.out_colour = float4(g_albedo, 1.0);
+            ae_out.out_colour = float4(blade_albedo, 1.0);
             ae_out.out_velocity = float4(moved, 0.0, 0.0);
             return ae_out;
         }
         if (eye.capture == 2) {
-            ae_out.out_colour = float4(g_n * 0.5 + float3(0.5), 1.0);
+            ae_out.out_colour = float4(blade_n * 0.5 + float3(0.5), 1.0);
             ae_out.out_velocity = float4(moved, 0.0, 0.0);
             return ae_out;
         }
-        float g_shaded = 1.0;
+        float blade_shaded = 1.0;
         if (cascades.on != 0 && shading.shadows != 0) {
-            g_shaded = ae3d_shaders_lit_shadow_factor(float3(0.0, 1.0, 0.0), world, eye, FragPos, cascades, shading, shadow_map, ae_smp_shadow_map);
+            blade_shaded = ae3d_shaders_lit_shadow_factor(float3(0.0, 1.0, 0.0), world, eye, FragPos, cascades, shading, shadow_map, ae_smp_shadow_map);
         }
         if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
-            g_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+            blade_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
         }
-        float g_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, world);
-        float3 g_lo = float3(0.0);
-        for (int gi = 0; gi < 16; gi += 1) {
-            if (gi >= world.light_count) {
+        float blade_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
+        float3 blade_lo = float3(0.0);
+        for (int blade_gi = 0; blade_gi < 16; blade_gi += 1) {
+            if (blade_gi >= world.light_count) {
                 break;
             }
-            if (world.lights[gi].kind != 1) {
-                float3 g_gap = world.lights[gi].position - FragPos;
-                if (dot(g_gap, g_gap) * world.lights[gi].quadratic > 64.0) {
+            if (world.lights[blade_gi].kind != 1) {
+                float3 blade_gap = world.lights[blade_gi].position - FragPos;
+                if (dot(blade_gap, blade_gap) * world.lights[blade_gi].quadratic > 64.0) {
                     continue;
                 }
             }
-            float3 g_one = ae3d_shaders_lit_blade_light(world.lights[gi], g_n, g_view, FragPos);
-            g_lo = g_lo + (gi == 0 ? g_one * (g_shaded * g_sunlit) : g_one);
+            float3 blade_one = ae3d_shaders_lit_blade_light(world.lights[blade_gi], blade_n, blade_view, FragPos);
+            blade_lo = blade_lo + (blade_gi == 0 ? blade_one * (blade_shaded * blade_sunlit) : blade_one);
         }
         if (grid.dims.w > 0.5) {
-            int g_cell = ae3d_shaders_lit_cluster_of(FragPos, grid, eye);
-            int g_first = int((cluster_words[(g_cell * 2)] + 0.5));
-            int g_count = int((cluster_words[(g_cell * 2 + 1)] + 0.5));
-            for (int gk = 0; gk < g_count; gk += 1) {
-                ClusterLamp g_cl = ae3d_shaders_lit_clustered_light(int((cluster_words[(g_first + gk)] + 0.5)), cluster_lights);
-                float3 g_lgap = g_cl.light.position - FragPos;
-                float g_far2 = dot(g_lgap, g_lgap);
-                if (g_far2 >= g_cl.reach * g_cl.reach) {
+            int blade_cell = ae3d_shaders_lit_cluster_of(FragPos, grid, eye);
+            int blade_first = int((cluster_words[(blade_cell * 2)] + 0.5));
+            int blade_count = int((cluster_words[(blade_cell * 2 + 1)] + 0.5));
+            for (int blade_gk = 0; blade_gk < blade_count; blade_gk += 1) {
+                ClusterLamp blade_cl = ae3d_shaders_lit_clustered_light(int((cluster_words[(blade_first + blade_gk)] + 0.5)), cluster_lights);
+                float3 blade_lgap = blade_cl.light.position - FragPos;
+                float blade_far2 = dot(blade_lgap, blade_lgap);
+                if (blade_far2 >= blade_cl.reach * blade_cl.reach) {
                     continue;
                 }
-                float3 g_lamp = ae3d_shaders_lit_blade_light(g_cl.light, g_n, g_view, FragPos) * (1.0 - smoothstep(0.75 * g_cl.reach, g_cl.reach, sqrt(g_far2)));
-                if (g_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(g_lamp, float3(0.333)) > 0.002) {
-                    g_lamp = g_lamp * ae3d_shaders_lit_lamp_shadow(g_cl.slot, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+                float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
+                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, float3(0.333)) > 0.002) {
+                    blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
                 }
-                g_lo = g_lo + g_lamp;
+                blade_lo = blade_lo + blade_lamp;
             }
         }
-        float3 g_sky = world.gi_off != 0 ? float3(0.0) : sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(normalize(g_n + float3(0.0, 1.0, 0.0)), 16.0)).rgb;
-        float3 g_colour = g_albedo / 3.14159265 * (g_lo + g_sky) * material.exposure;
+        float3 blade_sky = world.gi_off != 0 ? float3(0.0) : sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(normalize(blade_n + float3(0.0, 1.0, 0.0)), 16.0)).rgb;
+        float3 blade_colour = blade_albedo / 3.14159265 * (blade_lo + blade_sky) * material.exposure;
         if (weather.fog != 0) {
-            float g_haze = smoothstep(weather.fog_start, weather.fog_end, length(FragPos - eye.position)) * weather.fog_intensity;
-            g_colour = mix(g_colour, weather.fog_radiance, clamp(g_haze, 0.0, 1.0));
+            float blade_haze = smoothstep(weather.fog_start, weather.fog_end, length(FragPos - eye.position)) * weather.fog_intensity;
+            blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
         }
-        ae_out.out_colour = float4(g_colour, 1.0);
+        ae_out.out_colour = float4(blade_colour, 1.0);
         ae_out.out_velocity = float4(moved, 0.0, 0.0);
         return ae_out;
     }
@@ -1645,7 +1642,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
         shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
     }
-    float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, world);
+    float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
     float3 lo = float3(0.0);
     for (int i = 0; i < 16; i += 1) {
         if (i >= world.light_count) {

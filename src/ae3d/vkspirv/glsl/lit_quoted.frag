@@ -144,7 +144,6 @@ struct WorldState {
     int light_count;
     vec3 shadow_direction;
     float cloud_cover;
-    float cloud_time;
     vec3 cloud_sun;
     float time;
     float wetness;
@@ -498,22 +497,22 @@ vec2 ae3d_shaders_lit_cloud_weather_at(vec2 uv) {
     return vec2(shaped, bank);
 }
 
-vec2 ae3d_shaders_lit_cloud_weather_uv(vec2 at, float t) {
-    return at / 24000.0 + vec2(t * 0.00012, t * 0.00004);
+vec2 ae3d_shaders_lit_cloud_weather_uv(vec2 at, vec2 drift) {
+    return (at - drift) / 24000.0;
 }
 
-float ae3d_shaders_lit_cloud_coverage(vec2 at, float cover, float t) {
-    return ae3d_shaders_lit_cloud_coverage_from(ae3d_shaders_lit_cloud_weather_at(ae3d_shaders_lit_cloud_weather_uv(at, t)), cover);
+float ae3d_shaders_lit_cloud_coverage(vec2 at, float cover, vec2 drift) {
+    return ae3d_shaders_lit_cloud_coverage_from(ae3d_shaders_lit_cloud_weather_at(ae3d_shaders_lit_cloud_weather_uv(at, drift)), cover);
 }
 
-float ae3d_shaders_lit_cloud_shadow(vec3 world_pos) {
+float ae3d_shaders_lit_cloud_shadow(vec3 world_pos, vec2 drift) {
     if (world.cloud_cover <= 0.0 || world.cloud_sun.y <= 0.05) {
         return 1.0;
     }
     vec3 sun = normalize(world.cloud_sun);
     float up = (1400.0 + (2600.0 - 1400.0) * 0.35 - world_pos.y) / max(sun.y, 0.05);
     vec2 at = world_pos.xz + sun.xz * up;
-    return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, world.cloud_cover, world.cloud_time);
+    return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, world.cloud_cover, drift);
 }
 
 vec3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
@@ -1157,66 +1156,66 @@ void main() {
     }
     vec2 moved = ae3d_shaders_lit_velocity(ClipNow, ClipPrev, eye.jitter);
     if (draw.meadow != 0) {
-        vec3 g_n = normalize(Normal);
-        vec3 g_view = normalize(eye.position - FragPos);
-        vec3 g_albedo = material.diffuse * texture(colour_map, fragTexCoord).rgb * InstanceColor;
+        vec3 blade_n = normalize(Normal);
+        vec3 blade_view = normalize(eye.position - FragPos);
+        vec3 blade_albedo = material.diffuse * texture(colour_map, fragTexCoord).rgb * InstanceColor;
         if (eye.capture == 1) {
-            out_colour = vec4(g_albedo, 1.0);
+            out_colour = vec4(blade_albedo, 1.0);
             out_velocity = moved;
             return;
         }
         if (eye.capture == 2) {
-            out_colour = vec4(g_n * 0.5 + vec3(0.5), 1.0);
+            out_colour = vec4(blade_n * 0.5 + vec3(0.5), 1.0);
             out_velocity = moved;
             return;
         }
-        float g_shaded = 1.0;
+        float blade_shaded = 1.0;
         if (cascades.on != 0 && shading.shadows != 0) {
-            g_shaded = ae3d_shaders_lit_shadow_factor(vec3(0.0, 1.0, 0.0));
+            blade_shaded = ae3d_shaders_lit_shadow_factor(vec3(0.0, 1.0, 0.0));
         }
         if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
-            g_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, vec3(0.0, 1.0, 0.0));
+            blade_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, vec3(0.0, 1.0, 0.0));
         }
-        float g_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos);
-        vec3 g_lo = vec3(0.0);
-        for (int gi = 0; gi < 16; gi += 1) {
-            if (gi >= world.light_count) {
+        float blade_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, vec2(world.cloud_drift.z, world.cloud_drift.w));
+        vec3 blade_lo = vec3(0.0);
+        for (int blade_gi = 0; blade_gi < 16; blade_gi += 1) {
+            if (blade_gi >= world.light_count) {
                 break;
             }
-            if (world.lights[gi].kind != 1) {
-                vec3 g_gap = world.lights[gi].position - FragPos;
-                if (dot(g_gap, g_gap) * world.lights[gi].quadratic > 64.0) {
+            if (world.lights[blade_gi].kind != 1) {
+                vec3 blade_gap = world.lights[blade_gi].position - FragPos;
+                if (dot(blade_gap, blade_gap) * world.lights[blade_gi].quadratic > 64.0) {
                     continue;
                 }
             }
-            vec3 g_one = ae3d_shaders_lit_blade_light(world.lights[gi], g_n, g_view);
-            g_lo = g_lo + (gi == 0 ? g_one * (g_shaded * g_sunlit) : g_one);
+            vec3 blade_one = ae3d_shaders_lit_blade_light(world.lights[blade_gi], blade_n, blade_view);
+            blade_lo = blade_lo + (blade_gi == 0 ? blade_one * (blade_shaded * blade_sunlit) : blade_one);
         }
         if (grid.dims.w > 0.5) {
-            int g_cell = ae3d_shaders_lit_cluster_of(FragPos);
-            int g_first = int((cluster_words[(g_cell * 2)] + 0.5));
-            int g_count = int((cluster_words[(g_cell * 2 + 1)] + 0.5));
-            for (int gk = 0; gk < g_count; gk += 1) {
-                ClusterLamp g_cl = ae3d_shaders_lit_clustered_light(int((cluster_words[(g_first + gk)] + 0.5)));
-                vec3 g_lgap = g_cl.light.position - FragPos;
-                float g_far2 = dot(g_lgap, g_lgap);
-                if (g_far2 >= g_cl.reach * g_cl.reach) {
+            int blade_cell = ae3d_shaders_lit_cluster_of(FragPos);
+            int blade_first = int((cluster_words[(blade_cell * 2)] + 0.5));
+            int blade_count = int((cluster_words[(blade_cell * 2 + 1)] + 0.5));
+            for (int blade_gk = 0; blade_gk < blade_count; blade_gk += 1) {
+                ClusterLamp blade_cl = ae3d_shaders_lit_clustered_light(int((cluster_words[(blade_first + blade_gk)] + 0.5)));
+                vec3 blade_lgap = blade_cl.light.position - FragPos;
+                float blade_far2 = dot(blade_lgap, blade_lgap);
+                if (blade_far2 >= blade_cl.reach * blade_cl.reach) {
                     continue;
                 }
-                vec3 g_lamp = ae3d_shaders_lit_blade_light(g_cl.light, g_n, g_view) * (1.0 - smoothstep(0.75 * g_cl.reach, g_cl.reach, sqrt(g_far2)));
-                if (g_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(g_lamp, vec3(0.333)) > 0.002) {
-                    g_lamp = g_lamp * ae3d_shaders_lit_lamp_shadow(g_cl.slot, vec3(0.0, 1.0, 0.0));
+                vec3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
+                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > 0.002) {
+                    blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, vec3(0.0, 1.0, 0.0));
                 }
-                g_lo = g_lo + g_lamp;
+                blade_lo = blade_lo + blade_lamp;
             }
         }
-        vec3 g_sky = world.gi_off != 0 ? vec3(0.0) : texture(sky_irradiance, ae3d_shaders_lit_oct_uv(normalize(g_n + vec3(0.0, 1.0, 0.0)), 16.0)).rgb;
-        vec3 g_colour = g_albedo / 3.14159265 * (g_lo + g_sky) * material.exposure;
+        vec3 blade_sky = world.gi_off != 0 ? vec3(0.0) : texture(sky_irradiance, ae3d_shaders_lit_oct_uv(normalize(blade_n + vec3(0.0, 1.0, 0.0)), 16.0)).rgb;
+        vec3 blade_colour = blade_albedo / 3.14159265 * (blade_lo + blade_sky) * material.exposure;
         if (weather.fog != 0) {
-            float g_haze = smoothstep(weather.fog_start, weather.fog_end, length(FragPos - eye.position)) * weather.fog_intensity;
-            g_colour = mix(g_colour, weather.fog_radiance, clamp(g_haze, 0.0, 1.0));
+            float blade_haze = smoothstep(weather.fog_start, weather.fog_end, length(FragPos - eye.position)) * weather.fog_intensity;
+            blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
         }
-        out_colour = vec4(g_colour, 1.0);
+        out_colour = vec4(blade_colour, 1.0);
         out_velocity = moved;
         return;
     }
@@ -1375,7 +1374,7 @@ void main() {
     if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
         shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(Normal));
     }
-    float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos);
+    float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos, vec2(world.cloud_drift.z, world.cloud_drift.w));
     vec3 lo = vec3(0.0);
     for (int i = 0; i < 16; i += 1) {
         if (i >= world.light_count) {

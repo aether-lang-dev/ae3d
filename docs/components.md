@@ -106,7 +106,7 @@ that position agree without anything syncing them.
 | Audio Source | the source (ae3d.audio, registered by `audio.register_kind`) | clip, bus (music, effects, ambience, voice), volume, pitch, loop, spatial, min and max distance, Doppler, play on start; bound to the engine's sound in its start phase |
 | Environment | the engine | sky (an image, or none), sky color, environment map (a Radiance `.hdr` or OpenEXR picture that lights the scene in place of the sky's light, or none), its intensity and its yaw in degrees, sun by time, time of day, clouds, cloud wind, overcast and its color, fog, fog start, end, density and color |
 | Rendering | the engine | FXAA, bloom and its threshold and intensity, shadows and their distance, reflections and their height and strength, ambient occlusion and its radius and intensity, temporal antialiasing, exposure, global illumination, depth of field (on, focus distance, aperture, widest blur), face culling, frustum culling |
-| Weather | the scene's weather (ae3d.weather, `weather.weather_component_kind`) | kind (clear, rain, snow, dust, storm), intensity, wind heading in degrees, wind speed; each written through `weather_set`, so the particles, the fog and the light follow |
+| Weather | the scene's weather (ae3d.weather, `weather.weather_component_kind`) | kind (clear, rain, snow, dust, storm), intensity, written through `weather_set`, so the particles, the fog and the light follow; wind heading in degrees and wind speed, the world's wind (`engine_set_wind`), which the particles blow down |
 
 `engine.object` gives every object a Transform first, and a drawn one its
 Mesh Renderer and Material. An object with no model still has a Transform:

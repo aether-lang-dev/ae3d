@@ -192,7 +192,8 @@ The feature list in full, with the reasoning behind each. The [README](../README
   order spares it the pixels the ground covers. The ground computes
   the same weather field where the sun's ray meets the layer, so their
   shadows cross the terrain as they drift. One call,
-  `engine_set_clouds(cover, wind)`, on either backend.
+  `engine_set_clouds(cover, speed)`, on either backend; they drift down the
+  world's wind (`engine_set_wind`) at `speed` times their own pace.
 - **Weather.** `ae3d.weather` puts rain, snow, dust or a storm over any
   scene with one call: `weather_set(w, STORM, 0.8)`. The particles are point
   instances -- a position, a scale, a colour and a phase each, the stream

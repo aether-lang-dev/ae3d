@@ -214,8 +214,6 @@ struct WorldState {
     char ae_pad0[12];
     packed_float3 shadow_direction;
     float cloud_cover;
-    float cloud_time;
-    char ae_pad1[12];
     packed_float3 cloud_sun;
     float time;
     float wetness;
@@ -227,35 +225,34 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
-    char ae_pad2[12];
+    char ae_pad1[12];
     float4 wind;
     float4 wind_clock;
     float4 wind_drift;
     float4 cloud_shadow;
     float4 cloud_drift;
 };
-static_assert(sizeof(WorldState) == 1472, "WorldState: std140");
+static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_time) == 1312, "WorldState.cloud_time: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1328, "WorldState.cloud_sun: std140");
-static_assert(__builtin_offsetof(WorldState, time) == 1340, "WorldState.time: std140");
-static_assert(__builtin_offsetof(WorldState, wetness) == 1344, "WorldState.wetness: std140");
-static_assert(__builtin_offsetof(WorldState, normal_strength) == 1348, "WorldState.normal_strength: std140");
-static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1352, "WorldState.occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, gi_off) == 1356, "WorldState.gi_off: std140");
-static_assert(__builtin_offsetof(WorldState, rays) == 1360, "WorldState.rays: std140");
-static_assert(__builtin_offsetof(WorldState, sun_angle) == 1364, "WorldState.sun_angle: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1368, "WorldState.ray_occlusion: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1372, "WorldState.ray_occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1376, "WorldState.ray_lamp_radius: std140");
-static_assert(__builtin_offsetof(WorldState, wind) == 1392, "WorldState.wind: std140");
-static_assert(__builtin_offsetof(WorldState, wind_clock) == 1408, "WorldState.wind_clock: std140");
-static_assert(__builtin_offsetof(WorldState, wind_drift) == 1424, "WorldState.wind_drift: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1440, "WorldState.cloud_shadow: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1456, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
+static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
+static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
+static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
+static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
+static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
+static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
+static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
+static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -280,7 +277,7 @@ static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std14
 struct WorldBlock {
     WorldState world;
 };
-static_assert(sizeof(WorldBlock) == 1472, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 1456, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
 
 struct ae_pick_vertex_in {

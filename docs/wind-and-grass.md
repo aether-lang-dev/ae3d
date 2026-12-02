@@ -69,9 +69,16 @@ core.model_set_sway(reeds, core.SWAY_GRASS, 0.8, 1.2)
   renderer, under the cascades, under a lamp's faces and with the prepass on
   and off; its motion vector is the wind's move to 0.3 px.
 
-The weather module (`ae3d.weather`) carries its own particles' wind
-(`weather_set_wind`); it does not set this field, and the sky's clouds
-drift by `engine_set_clouds`' speed as before.
+It is the one wind of the world. The weather (`ae3d.weather`) blows its rain,
+snow and dust down it: `weather_set_wind(w, direction, speed)` sets it as
+`engine_set_wind` does (its gustiness kept), and the Weather component's wind
+heading and speed are its rows. A world with no wind set is calm, and its
+rain falls straight. The sky's clouds drift down it too, at their own pace
+(`engine_set_clouds(e, cover, speed)`: 1 is about 3 m/s, as fast as they went
+when they kept a heading of their own), the weather tile, their shape, their
+puffs and their eroded edges carried alike and repeating where the drift wraps
+at the 24 km tile; the ground's cloud shadows (below) go at the wind's own
+speed.
 
 ## Grass
 
