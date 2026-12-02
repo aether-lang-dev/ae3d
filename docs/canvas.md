@@ -105,7 +105,7 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 7, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 8, in the module's
 header): the eye's view and lens, its tone mapping (none, three.js's
 NeutralToneMapping or its ACESFilmicToneMapping) and fog, the lights
 (ambient, a hemisphere, up to four directional, two spot and two point
@@ -181,6 +181,23 @@ background (three.js's scene.background, a texture) is drawn first from
 one, the PMREM at roughnessToMip of the blurriness or the cube at the
 level a GPU would pick, through its intensity and rotation, tone mapped
 unless its colours are sRGB.
+
+Version 8 draws three.js's Points and blending. A mesh can be points
+(each vertex a point, drawn as a square of its size in pixels, or with
+sizeAttenuation its size times the scale over its distance, as
+PointsMaterial draws one: the pixels whose centres it covers, a point whose
+centre is outside the clip volume not drawn) and bare (no normals or uv
+sent: a line's or a point's), which makes a geometry's drawRange cheap to
+send each frame as the part drawn. A draw can be blended over what is
+there by its alpha (three.js's NormalBlending on a transparent material) or
+added to it (its AdditiveBlending, the basic material's). A canvas of bytes
+clamps what a pixel shader writes, so a batch with a draw that adds is
+drawn first on a float canvas of its size (`gl.renderer_canvas_new_float`),
+where an adding draw writes its colour times its alpha over 2^-20 and
+2^-20 as its alpha, blended over by that alpha (`gl`'s one blend mode): what
+is there kept but for 2^-20 of it, the colour added; that canvas is then
+copied onto the batch's, clamped to 0 to 1 there, which is what WebGL's
+byte canvas does after each draw for colours that only add.
 
 A host cannot send shader text: a batch names one of ae3d's own pairs.
 Material 5 is the one ShaderMaterial ae3d has a copy of, that example's
