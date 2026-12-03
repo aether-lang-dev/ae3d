@@ -77,6 +77,12 @@ exports (
     preload_images, take_preloaded_image, release_preloaded_images, material_image_paths,
     offer_preloaded_image, drop_preloaded_image,
     instances_clusterable, instances_cluster, instance_runs, instance_runs_by, RUN_LIMIT, pick_copy_of_place,
+    instance_runs_of, run_first, run_count,
+    InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated,
+    model_add_instance_lod_model, model_hide_instances_past, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
+    model_instance_lod_distance, model_instance_lod_copies, instance_lod_at, instance_lod_model, instance_lod_mesh,
+    instance_lod_material, instance_lod_levels, instance_lod_levels_from, model_set_shadow_mesh, model_shadow_mesh,
+    shadow_level_mesh,
     model_metallic, model_plastic, model_rough_metal,
     model_polished_metal, model_matte, model_glossy, model_glass, model_transparent_plastic,
     model_add_group, model_group, model_group_count, model_sort_groups_by_texture,
@@ -91,7 +97,7 @@ exports (
     model_instance_count, model_set_instance_draw_count, model_remove_instance, light_new, light_directional, light_point, light_spot, light_set_cone,
     light_warm, light_cool, light_sun, light_free, shader_new, shader_named, shader_valid,
     SHADER_CUSTOM, SHADER_WATER, debug_enabled,
-    set_debug, frustum_culling, set_frustum_culling, face_culling, set_face_culling,
+    set_debug, frustum_culling, set_frustum_culling, instance_lods_on, set_instance_lods, face_culling, set_face_culling,
     draw_merging, set_draw_merging,
     depth_test, set_depth_test, next_model_id, backend_init, backend_render,
     backend_add_model, backend_remove_model, backend_load_texture, backend_set_skybox,
@@ -240,6 +246,7 @@ var g_debug = false
 
 var g_frustum_culling = false
 var g_draw_merging = true
+var g_instance_lods = true
 
 var g_face_culling = false
 
@@ -764,6 +771,17 @@ struct Model {
     // OpenGL's second vertex array for that: the proxy's mesh over this
     // model's instance stream, made the first time the depth pass needs it.
     depth_proxy_vao: int
+    // The mesh the shadow maps draw in this model's place (model_set_shadow_mesh),
+    // the model's own, or null; and the renderer's copy of it: Vulkan's mesh
+    // handle in shadow_vbo, OpenGL's buffers and its vertex array (over the
+    // model's instance stream, where it has one).
+    shadow_mesh: ptr
+    shadow_vbo: int
+    shadow_ebo: int
+    shadow_vao: int
+    // The coarser meshes its still copies are drawn with by their distance
+    // from the eye (*InstanceLods, model_add_instance_lod), or null.
+    instance_lods: ptr
     // The crowd sorted on the device this model draws a tier of (a
     // *DeviceCrowd, null for none) and which tier: 0 near, 1 mid, 2 far.
     device_crowd: ptr
@@ -2004,6 +2022,12 @@ draw_merging() -> bool { return g_draw_merging }
 set_draw_merging(on: bool) { g_draw_merging = on }
 
 frustum_culling() -> bool { return g_frustum_culling }
+// Whether instanced copies are drawn at their distance levels
+// (model_add_instance_lod): on unless turned off, for a game or a
+// measurement that wants every copy at full detail without letting its
+// levels go.
+instance_lods_on() -> bool { return g_instance_lods }
+set_instance_lods(on: bool) { g_instance_lods = on }
 set_frustum_culling(on: bool) { g_frustum_culling = on }
 face_culling() -> bool { return g_face_culling }
 set_face_culling(on: bool) { g_face_culling = on }
@@ -2190,6 +2214,8 @@ model_free(m: *Model) {
 
     mesh_let_go(m)
     if m.instances != null { geometry.inst_destroy(m.instances) }
+    if m.shadow_mesh != null { geometry.mesh_destroy(m.shadow_mesh) }
+    instance_lods_free(m)
 
     if m.groups != null {
         count = list.size(m.groups)
@@ -2968,6 +2994,7 @@ model_clone(src: *Model) -> *Model {
     model_set_source_path(copy, text(src.source_path))
     copy_uniforms(copy, src)
     copy_groups(copy, src)
+    if src.shadow_mesh != null { copy.shadow_mesh = geometry.mesh_clone(src.shadow_mesh) }
     model_update_matrix(copy)
     return copy
 }
@@ -4214,6 +4241,373 @@ model_set_depth_proxy(m: *Model, proxy: *Model) {
     m.depth_proxy_vao = 0
 }
 
+// The mesh the shadow maps -- the sun's cascades and the lamps' faces --
+// draw in this model's place: a caster whose silhouette is all a shadow
+// shows, cast from a few hundred triangles where the model has thousands.
+// The model owns the mesh from here (null puts its own mesh back) and the
+// renderer holding it uploads it before its next frame. It is drawn in the
+// model's frame and through its instances and their clusters, so it must
+// sit where the model's own mesh does. It takes the place of a depth proxy
+// in the shadow maps; the camera's depth is always the model's own mesh.
+model_set_shadow_mesh(m: *Model, mesh: @keep ptr) {
+    if m == null || mesh == m.shadow_mesh { return }
+    if m.shadow_mesh != null { geometry.mesh_destroy(m.shadow_mesh) }
+    m.shadow_mesh = mesh
+    model_geometry_changed(m)
+}
+
+model_shadow_mesh(m: *Model) -> ptr {
+    if m == null { return null }
+    return m.shadow_mesh
+}
+
+// --- distance levels for an instanced model's still copies (#1120) --------------------------------------------------
+//
+// A prop kind scattered in the thousands drew every copy at full detail,
+// however far: 7,500 trees and rocks of a few thousand triangles each, most
+// of them a few pixels across. A model may be given up to MAX_INSTANCE_LODS
+// coarser meshes, each drawn past a distance from the eye. The choice is
+// made per cluster of copies (geometry.inst_cluster), by the distance from
+// the eye to the nearest of its copies' places (the sphere they stand in),
+// so no copy is drawn coarser than its own place's distance asks; the
+// clusters at each level are drawn
+// in runs, as the culling draws them. Metres, not a share of the screen: a
+// builder's camera keeps its lens, a distance is what a designer can set
+// and check by eye, and the crowd's tiers are set the same way.
+//
+// A cluster that has gone coarser comes back only once it is
+// INSTANCE_LOD_HYSTERESIS nearer than the distance it went at: a camera
+// resting on a threshold would otherwise swap its clusters every frame.
+
+const MAX_INSTANCE_LODS = 3
+const INSTANCE_LOD_HYSTERESIS = 0.1
+
+// One coarser level: the model it is drawn as -- its mesh, its material
+// groups and their materials, and the renderer's copy of its mesh in its own
+// vbo, ebo and vao -- owned by the instanced model, never added to a
+// renderer itself; and the distance it is drawn past.
+struct InstanceLod {
+    model: *Model
+    distance: float
+}
+
+struct InstanceLods {
+    count: int
+    levels: ptr                    // InstanceLod[MAX_INSTANCE_LODS]
+    // The level each cluster is drawn at for the camera, byte[], chosen once
+    // a frame (instance_lod_levels); the clusters they were chosen over, and
+    // for which frame and eye.
+    chosen: ptr
+    chosen_capacity: int
+    chosen_for: ptr
+    chosen_frame: int
+    eye: Vec3
+    copies: ptr                    // int[MAX_INSTANCE_LODS + 1]: copies at each level at that choice
+    // A light's choice, made afresh for each of its faces.
+    scratch: ptr
+    scratch_capacity: int
+}
+
+instance_lod_at(l: *InstanceLods, level: int) -> *InstanceLod {
+    return (l.levels + (level - 1) * sizeof(InstanceLod)) as *InstanceLod
+}
+
+lods_of(m: *Model) -> *InstanceLods {
+    if m.instance_lods == null {
+        l = calloc(1, sizeof(InstanceLods)) as *InstanceLods
+        l.levels = calloc(MAX_INSTANCE_LODS, sizeof(InstanceLod))
+        l.copies = calloc(MAX_INSTANCE_LODS + 1, 4)
+        l.chosen_frame = 0 - 1
+        m.instance_lods = l as ptr
+    }
+    return m.instance_lods as *InstanceLods
+}
+
+// Whether a level drawn past `distance` may follow the model's levels: none
+// follows the one that hides the copies.
+level_fits(m: *Model, distance: float) -> bool {
+    if distance <= 0.0 { return false }
+    count = model_instance_lod_count(m)
+    if count >= MAX_INSTANCE_LODS { return false }
+    if count == 0 { return true }
+    last = instance_lod_at(m.instance_lods as *InstanceLods, count)
+    return last.model != null && distance > last.distance
+}
+
+add_level(m: *Model, level: *Model, distance: float) -> int {
+    l = lods_of(m)
+    l.count = l.count + 1
+    at = instance_lod_at(l, l.count)
+    at.model = level
+    at.distance = distance
+    model_geometry_changed(m)
+    return l.count
+}
+
+// A coarser mesh for the model's copies past `distance` metres from the
+// eye: the level it is, 1 for the first. The model owns the mesh from here.
+// Levels go outward in order, each farther than the one before. The mesh
+// is drawn whole in the model's material (its first group's, where it has
+// groups and no material of its own); model_set_instance_lod_group gives it
+// runs in the model's groups' materials instead. -1, and the mesh not taken,
+// when the model has MAX_INSTANCE_LODS already, the mesh has no triangle or
+// the distance is not past the last level's.
+model_add_instance_lod(m: *Model, mesh: @keep ptr, distance: float) -> int {
+    if m == null || mesh == null || geometry.mesh_index_count(mesh) < 3 || !level_fits(m, distance) { return 0 - 1 }
+    level = model_new()
+    model_set_mesh(level, mesh)
+    return add_level(m, level, distance)
+}
+
+// A coarser level that is a model of its own -- a far card loaded from a
+// file of its own (a glTF primitive, an OBJ), with its own material groups
+// and materials: drawn past `distance` metres as the model's copies,
+// through their matrices, in its own materials (a group with none, or a
+// model with none, draws in the instanced model's). The level is a copy
+// (model_clone: its mesh, groups and materials), so `level` stays the
+// caller's, freed as it would be -- a glTF scene's primitive with its
+// scene. Its transform plays no part, and its materials are drawn in the
+// opaque pass: a cutout is kept, a blend is not. -1 as model_add_instance_lod.
+model_add_instance_lod_model(m: *Model, level: *Model, distance: float) -> int {
+    if m == null || level == null || level == m || level.mesh == null || geometry.mesh_index_count(level.mesh) < 3 { return 0 - 1 }
+    if !level_fits(m, distance) { return 0 - 1 }
+    return add_level(m, model_clone(level), distance)
+}
+
+// The last level: past `distance` metres the model's copies are not drawn,
+// in the camera's draws or the shadow maps. A tree loaded from glTF is a
+// model a primitive -- its trunk, its leaves -- each instanced over the same
+// places; a far card given to one of them as its level
+// (model_add_instance_lod_model) stands in for all of them, and the others
+// hide their copies past the same distance. All are cut into the same
+// clusters and choose by the copies' places (choose_levels), so the card
+// shows in the frame the others hide. -1 where a level may not follow (as
+// model_add_instance_lod).
+model_hide_instances_past(m: *Model, distance: float) -> int {
+    if m == null || !level_fits(m, distance) { return 0 - 1 }
+    return add_level(m, null, distance)
+}
+
+// The same, its mesh made from the model's own by vertex clustering in
+// cells of `cell_size` metres (geometry.mesh_decimate_runs): each material
+// group decimated on its own and drawn in its material, so a tree's trunk
+// and its leaves keep their own materials at every level.
+model_add_instance_lod_decimated(m: *Model, cell_size: float, distance: float) -> int {
+    if m == null || m.mesh == null || !level_fits(m, distance) { return 0 - 1 }
+    groups = model_group_count(m)
+    firsts = calloc(groups + 1, 4) as int[]
+    counts = calloc(groups + 1, 4) as int[]
+    g = 0
+    while g < groups {
+        group = model_group(m, g)
+        firsts[g] = group.index_start
+        counts[g] = group.index_count
+        g = g + 1
+    }
+    coarse = geometry.mesh_decimate_runs(m.mesh, cell_size, firsts, counts, groups)
+    level = 0 - 1
+    if coarse != null && geometry.mesh_index_count(coarse) >= 3 {
+        made = model_new()
+        model_set_mesh(made, coarse)
+        g = 0
+        while g < groups {
+            if counts[g] > 0 { model_add_group(made, model_group(m, g).material, firsts[g], counts[g]) }
+            g = g + 1
+        }
+        level = add_level(m, made, distance)
+    } else if coarse != null {
+        geometry.mesh_destroy(coarse)
+    }
+    free(firsts as ptr)
+    free(counts as ptr)
+    return level
+}
+
+// A run of level `level`'s mesh drawn in the material of the model's group
+// `group`: how a coarse mesh made by the caller keeps a model's materials.
+// False, and nothing set, for a level or group the model does not have or
+// a run past the level's mesh.
+model_set_instance_lod_group(m: *Model, level: int, group: int, first_index: int, index_count: int) -> bool {
+    if m == null || group < 0 || group >= model_group_count(m) { return false }
+    if level < 1 || level > model_instance_lod_count(m) || first_index < 0 || index_count <= 0 { return false }
+    at = instance_lod_model(m, level)
+    if at == null || first_index + index_count > geometry.mesh_index_count(at.mesh) { return false }
+    model_add_group(at, model_group(m, group).material, first_index, index_count)
+    return true
+}
+
+// Level `level`'s model (1 to model_instance_lod_count), or null: none,
+// or the level that hides the copies.
+instance_lod_model(m: *Model, level: int) -> *Model {
+    if level < 1 || level > model_instance_lod_count(m) { return null }
+    return instance_lod_at(m.instance_lods as *InstanceLods, level).model
+}
+
+// What a level's run is drawn in: its group's material (null for a level
+// drawn whole), else the level's own, else the instanced model's own or
+// its first group's.
+instance_lod_material(m: *Model, level: *Model, group: *MaterialGroup) -> *Material {
+    if group != null && group.material != null { return group.material }
+    if level != null && level.material != null { return level.material }
+    if m.material == null && model_group_count(m) > 0 { return model_group(m, 0).material }
+    return m.material
+}
+
+// Every coarser level let go: the copies drawn at full detail again.
+model_clear_instance_lods(m: *Model) {
+    if m == null || m.instance_lods == null { return }
+    instance_lods_free(m)
+    model_geometry_changed(m)
+}
+
+instance_lods_free(m: *Model) {
+    if m.instance_lods == null { return }
+    l = m.instance_lods as *InstanceLods
+    k = 1
+    while k <= l.count {
+        if instance_lod_at(l, k).model != null { model_free(instance_lod_at(l, k).model) }
+        k = k + 1
+    }
+    free(l.levels)
+    free(l.copies)
+    if l.chosen != null { free(l.chosen) }
+    if l.scratch != null { free(l.scratch) }
+    free(l as ptr)
+    m.instance_lods = null
+}
+
+model_instance_lod_count(m: *Model) -> int {
+    if m == null || m.instance_lods == null { return 0 }
+    return (m.instance_lods as *InstanceLods).count
+}
+
+model_instance_lod_distance(m: *Model, level: int) -> float {
+    if level < 1 || level > model_instance_lod_count(m) { return 0.0 }
+    return instance_lod_at(m.instance_lods as *InstanceLods, level).distance
+}
+
+// Level `level`'s mesh: the model's own at 0, null at the level that hides
+// the copies.
+instance_lod_mesh(m: *Model, level: int) -> ptr {
+    if level <= 0 || level > model_instance_lod_count(m) { return m.mesh }
+    at = instance_lod_at(m.instance_lods as *InstanceLods, level).model
+    if at == null { return null }
+    return at.mesh
+}
+
+// How many copies the camera's last choice put at `level`, in view or not:
+// what a game reads to see its levels at work.
+model_instance_lod_copies(m: *Model, level: int) -> int {
+    if m == null || m.instance_lods == null || level < 0 || level > MAX_INSTANCE_LODS { return 0 }
+    return ((m.instance_lods as *InstanceLods).copies as int[])[level]
+}
+
+// The level each of the model's clusters is drawn at for an eye at `eye`
+// in frame `frame` (the renderer's count): byte[], one a cluster, made once
+// a frame and an eye and kept between passes, so the camera's draws, its
+// depth and the sun's cascades take each copy at the one level. Null where
+// the model has no levels or its copies no clusters (drawn whole, at full
+// detail).
+instance_lod_levels(m: *Model, eye: Vec3, frame: int) -> ptr {
+    if m == null || m.instance_lods == null || m.instances == null || !g_instance_lods { return null }
+    l = m.instance_lods as *InstanceLods
+    c = geometry.inst_clusters(m.instances)
+    if l.count == 0 || c == null { return null }
+    if l.chosen_for == c as ptr && l.chosen_frame == frame && l.eye.x == eye.x && l.eye.y == eye.y && l.eye.z == eye.z {
+        return l.chosen
+    }
+    // Clusters cut again have no levels to keep: each takes its own.
+    fresh = l.chosen_for != c as ptr
+    if l.chosen_capacity < c.clusters {
+        if l.chosen != null { free(l.chosen) }
+        l.chosen_capacity = c.clusters
+        l.chosen = calloc(c.clusters, 1)
+        fresh = true
+    }
+    copies = l.copies as int[]
+    k = 0
+    while k <= MAX_INSTANCE_LODS {
+        copies[k] = 0
+        k = k + 1
+    }
+    choose_levels(m, l, c, eye, l.chosen, !fresh, copies)
+    l.chosen_for = c as ptr
+    l.chosen_frame = frame
+    l.eye = eye
+    return l.chosen
+}
+
+// The levels for a light at `eye`, chosen afresh with no hysteresis: a
+// still lamp makes the same choice every frame, so the copies in its still
+// layer stay as the layer holds them. Valid until the next call.
+instance_lod_levels_from(m: *Model, eye: Vec3) -> ptr {
+    if m == null || m.instance_lods == null || m.instances == null || !g_instance_lods { return null }
+    l = m.instance_lods as *InstanceLods
+    c = geometry.inst_clusters(m.instances)
+    if l.count == 0 || c == null { return null }
+    if l.scratch_capacity < c.clusters {
+        if l.scratch != null { free(l.scratch) }
+        l.scratch_capacity = c.clusters
+        l.scratch = calloc(c.clusters, 1)
+    }
+    choose_levels(m, l, c, eye, l.scratch, false, null)
+    return l.scratch
+}
+
+// Each cluster's level into `out`: the coarsest whose distance the
+// nearest of its copies' places is past; where `keep`, the level it had,
+// unless that is finer than this or coarser than the hysteresis lets it
+// stay. By places, not the meshes' spheres: the primitives of one model,
+// each instanced over the same places, choose alike, so a far card on one
+// shows as the others hide (model_hide_instances_past), never a frame apart.
+choose_levels(m: *Model, l: *InstanceLods, c: *InstClusters, eye: Vec3, out: ptr, keep: bool, copies: int[]) {
+    levels = out as byte[]
+    first = c.first as int[]
+    sp = c.places_spheres as f32[]
+    scale = fabs(m.world_scale.x)
+    if fabs(m.world_scale.y) > scale { scale = fabs(m.world_scale.y) }
+    if fabs(m.world_scale.z) > scale { scale = fabs(m.world_scale.z) }
+    k = 0
+    while k < c.clusters {
+        centre = mat4_transform_point(m.model_matrix, vec3(sp[k * 4] as float, sp[k * 4 + 1] as float, sp[k * 4 + 2] as float))
+        dx = centre.x - eye.x
+        dy = centre.y - eye.y
+        dz = centre.z - eye.z
+        d = sqrt(dx * dx + dy * dy + dz * dz) - (sp[k * 4 + 3] as float) * scale
+        coarse = 0
+        held = 0
+        j = 1
+        while j <= l.count {
+            at = instance_lod_at(l, j).distance
+            if d >= at { coarse = j }
+            if d >= at * (1.0 - INSTANCE_LOD_HYSTERESIS) { held = j }
+            j = j + 1
+        }
+        level = coarse
+        if keep {
+            level = levels[k] as int
+            if level < coarse { level = coarse }
+            if level > held { level = held }
+        }
+        levels[k] = level as byte
+        if copies != null { copies[level] = copies[level] + first[k + 1] - first[k] }
+        k = k + 1
+    }
+}
+
+// The mesh the shadow maps draw for the copies at `level`: the model's
+// shadow mesh where it has one no finer than the level's own, else the
+// level's. At 0, the shadow mesh or null: what the renderer always drew
+// there (the model's own mesh, or its depth proxy's).
+shadow_level_mesh(m: *Model, level: int) -> ptr {
+    if level == 0 { return m.shadow_mesh }
+    own = instance_lod_mesh(m, level)
+    // A level that hides the copies casts nothing either.
+    if own == null { return null }
+    if m.shadow_mesh != null && geometry.mesh_index_count(m.shadow_mesh) <= geometry.mesh_index_count(own) { return m.shadow_mesh }
+    return own
+}
+
 // The frame is drawn: the matrix the model was drawn with becomes last
 // frame's, for the next frame's motion vectors. The renderer calls it for
 // every model at its frame's end.
@@ -5347,7 +5741,7 @@ instances_cluster(m: *Model) -> bool {
     return geometry.inst_cluster(m.instances, m.mesh)
 }
 
-var g_runs: ptr = null              // int[2 * g_runs_capacity]: a pass's runs before they are joined
+var g_runs: ptr = null              // int[3 * g_runs_capacity]: a pass's runs, their first and end places and whether the gap before may be joined
 var g_runs_capacity = 0
 
 // The runs of the model's clusters `frustum` reaches (a *Frustum), as places
@@ -5363,66 +5757,103 @@ instance_runs(m: *Model, frustum: ptr, firsts: int[], counts: int[]) -> int {
 // its sphere, in the world, reaches what is drawn: a shadow cascade's box, a
 // lamp's face, a view's frustum.
 instance_runs_by(m: *Model, reaches: fn(ptr, Vec3, float) -> bool, context: ptr, firsts: int[], counts: int[]) -> int {
+    runs = instance_runs_of(m, reaches, context, null, 1)
+    k = 0
+    while k < runs {
+        firsts[k] = run_first(k)
+        counts[k] = run_count(k)
+        k = k + 1
+    }
+    return runs
+}
+
+// The runs of the clusters `reaches` keeps whose level (`levels`, a byte a
+// cluster from instance_lod_levels; null for all at 0) is one of `mask`'s
+// bits: how many, each read with run_first and run_count until the next
+// call. Joined, past RUN_LIMIT, across the smallest gaps of clusters
+// nothing draws; a gap holding a cluster drawn at another level is never
+// joined (its copies would be drawn twice, once at each level), so a pass
+// of levels can take more than RUN_LIMIT runs.
+instance_runs_of(m: *Model, reaches: fn(ptr, Vec3, float) -> bool, context: ptr, levels: ptr, mask: int) -> int {
     c = geometry.inst_clusters(m.instances)
     if c == null {
-        firsts[0] = 0
-        counts[0] = model_instance_count(m)
+        ensure_runs(1)
+        at = g_runs as int[]
+        if (mask & 1) == 0 { return 0 }
+        at[0] = 0
+        at[1] = model_instance_count(m)
+        at[2] = 0
         return 1
     }
-    if g_runs_capacity < c.clusters {
-        if g_runs != null { free(g_runs) }
-        g_runs_capacity = c.clusters * 2
-        g_runs = calloc(g_runs_capacity * 2, 4)
-    }
+    ensure_runs(c.clusters)
     at = g_runs as int[]
     first = c.first as int[]
     sp = c.spheres as f32[]
+    level = levels as byte[]
     scale = fabs(m.world_scale.x)
     if fabs(m.world_scale.y) > scale { scale = fabs(m.world_scale.y) }
     if fabs(m.world_scale.z) > scale { scale = fabs(m.world_scale.z) }
     runs = 0
     open = false
+    joinable = true                 // nothing drawn since the last run closed
     k = 0
     while k < c.clusters {
         centre = mat4_transform_point(m.model_matrix, vec3(sp[k * 4] as float, sp[k * 4 + 1] as float, sp[k * 4 + 2] as float))
         if reaches(context, centre, (sp[k * 4 + 3] as float) * scale) {
-            if open {
-                at[(runs - 1) * 2 + 1] = first[k + 1]
+            lv = 0
+            if levels != null { lv = level[k] as int }
+            if ((mask >> lv) & 1) != 0 {
+                if open {
+                    at[(runs - 1) * 3 + 1] = first[k + 1]
+                } else {
+                    at[runs * 3] = first[k]
+                    at[runs * 3 + 1] = first[k + 1]
+                    at[runs * 3 + 2] = 0
+                    if joinable { at[runs * 3 + 2] = 1 }
+                    runs = runs + 1
+                    open = true
+                }
+                joinable = true
             } else {
-                at[runs * 2] = first[k]
-                at[runs * 2 + 1] = first[k + 1]
-                runs = runs + 1
-                open = true
+                open = false
+                joinable = false
             }
         } else {
             open = false
         }
         k = k + 1
     }
-    // Joined across the smallest gap until within the limit.
+    // Joined across the smallest gap that may be joined until within the limit.
     while runs > RUN_LIMIT {
-        best = 0
+        best = 0 - 1
         k = 1
-        while k < runs - 1 {
-            if at[(k + 1) * 2] - at[k * 2 + 1] < at[(best + 1) * 2] - at[best * 2 + 1] { best = k }
+        while k < runs {
+            if at[k * 3 + 2] == 1 && (best < 0 || at[k * 3] - at[(k - 1) * 3 + 1] < at[best * 3] - at[(best - 1) * 3 + 1]) { best = k }
             k = k + 1
         }
-        at[best * 2 + 1] = at[(best + 1) * 2 + 1]
-        k = best + 1
+        if best < 0 { break }
+        at[(best - 1) * 3 + 1] = at[best * 3 + 1]
+        k = best
         while k < runs - 1 {
-            at[k * 2] = at[(k + 1) * 2]
-            at[k * 2 + 1] = at[(k + 1) * 2 + 1]
+            at[k * 3] = at[(k + 1) * 3]
+            at[k * 3 + 1] = at[(k + 1) * 3 + 1]
+            at[k * 3 + 2] = at[(k + 1) * 3 + 2]
             k = k + 1
         }
         runs = runs - 1
     }
-    k = 0
-    while k < runs {
-        firsts[k] = at[k * 2]
-        counts[k] = at[k * 2 + 1] - at[k * 2]
-        k = k + 1
-    }
     return runs
+}
+
+// Run `k` of the last instance_runs_of: its first place and its copies.
+run_first(k: int) -> int { return (g_runs as int[])[k * 3] }
+run_count(k: int) -> int { return (g_runs as int[])[k * 3 + 1] - (g_runs as int[])[k * 3] }
+
+ensure_runs(clusters: int) {
+    if g_runs_capacity >= clusters && g_runs != null { return }
+    if g_runs != null { free(g_runs) }
+    g_runs_capacity = clusters * 2
+    g_runs = calloc(g_runs_capacity * 3, 4)
 }
 
 // A pick's answer (id, instance, depth, covered: four floats) from a pass

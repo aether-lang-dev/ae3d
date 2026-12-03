@@ -1857,6 +1857,9 @@ var g_tile_a = 0
 var g_tile_b = 0
 
 tile_reaches(context: ptr, centre: Vec3, radius: float) -> bool {
+    // With the culling off a stream's levels are still drawn by runs, of
+    // every cluster.
+    if !core.frustum_culling() { return true }
     return reaches_tile(context as *VKRenderer, g_tile_mode, g_tile_a, g_tile_b, centre, radius)
 }
 
@@ -2107,6 +2110,7 @@ sort_device_crowds(r: *VKRenderer, cam: *Camera) {
                 proxy = m.depth_proxy as *Model
                 shadow_mesh = proxy.mesh
             }
+            if m.shadow_vbo != 0 { shadow_mesh = m.shadow_mesh }
             vkcrowd.set_tier(dc.handle, m.device_tier, m.device_part, m.scale.x, m.scale.y, m.scale.z,
                                    core.mesh_index_count(m.mesh), core.mesh_index_count(shadow_mesh))
             if m.device_tier == 0 && dc.reach <= 0.0 { dc.reach = figure_reach(m) }
@@ -2224,31 +2228,74 @@ shadow_draw_model(m: *Model) {
         proxy = m.depth_proxy as *Model
         if proxy.vbo != 0 { vbo = proxy.vbo }
     }
+    // A shadow mesh of its own (core.model_set_shadow_mesh) before a proxy.
+    if m.shadow_vbo != 0 { vbo = m.shadow_vbo }
     if m.device_crowd != null {
         dc = m.device_crowd as *DeviceCrowd
         vkcrowd.shadow_draw(vbo, dc.handle, m.device_tier, m.device_part)
         return
     }
     // A clustered stream's copies by the runs the tile reaches (#19): a
-    // cascade's box or a lamp's face takes the copies over it, not the map's.
-    if g_tile_r != null && core.frustum_culling() && m.instances != null && geometry.inst_clusters(m.instances) != null {
-        if g_run_firsts == null {
-            g_run_firsts = calloc(core.RUN_LIMIT, 4)
-            g_run_counts = calloc(core.RUN_LIMIT, 4)
-        }
-        firsts = g_run_firsts as int[]
-        counts = g_run_counts as int[]
-        runs = core.instance_runs_by(m, tile_reaches, g_tile_r, firsts, counts)
-        k = 0
-        while k < runs {
-            vkframe.set_first_instance(firsts[k])
-            vkframe.shadow_draw(vbo, m.instance_vbo, counts[k])
-            k = k + 1
+    // cascade's box or a lamp's face takes the copies over it, not the map's;
+    // and by their distance levels (#1120), the levels that cast through one
+    // mesh drawn together.
+    levels = null as ptr
+    clustered = g_tile_r != null && m.instances != null && geometry.inst_clusters(m.instances) != null
+    if clustered { levels = shadow_levels(m) }
+    if clustered && (core.frustum_culling() || levels != null) {
+        top = 0
+        if levels != null { top = core.model_instance_lod_count(m) }
+        done = 0
+        level = 0
+        while level <= top {
+            through = shadow_handle(m, level, vbo)
+            if (done & (1 << level)) == 0 && through != 0 {
+                // Every level from here that casts through the same mesh.
+                mask = 0
+                other = level
+                while other <= top {
+                    if shadow_handle(m, other, vbo) == through { mask = mask | (1 << other) }
+                    other = other + 1
+                }
+                done = done | mask
+                runs = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask)
+                k = 0
+                while k < runs {
+                    vkframe.set_first_instance(core.run_first(k))
+                    vkframe.shadow_draw(through, m.instance_vbo, core.run_count(k))
+                    k = k + 1
+                }
+            }
+            level = level + 1
         }
         vkframe.set_first_instance(0)
         return
     }
     vkframe.shadow_draw(vbo, m.instance_vbo, instances)
+}
+
+// The levels a tile draws a model's clusters at: a cascade the camera's, as
+// its draws take them; a lamp's face its lamp's, chosen from the lamp, which
+// never moves, so its still layer is drawn once and stays as drawn.
+shadow_levels(m: *Model) -> ptr {
+    if core.model_instance_lod_count(m) == 0 { return null }
+    if g_tile_mode == 1 {
+        lamp = lampshadows.lamp_of((g_tile_r as *VKRenderer).lamp_shadows as *LampShadows, g_tile_a)
+        if lamp == null { return null }
+        return core.instance_lod_levels_from(m, lamp.position)
+    }
+    return core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+}
+
+// The mesh a shadow map draws a model's copies at `level` through:
+// `own` (its shadow mesh, its proxy's or its own) at 0; past it, its shadow
+// mesh where that is no finer than the level's (core.shadow_level_mesh),
+// else the level's.
+shadow_handle(m: *Model, level: int, own: int) -> int {
+    if level == 0 { return own }
+    if core.instance_lod_model(m, level) == null { return 0 }
+    if m.shadow_vbo != 0 && core.shadow_level_mesh(m, level) == m.shadow_mesh { return m.shadow_vbo }
+    return lod_handle(m, level)
 }
 
 // A model's matrix without its translation: what a point instance is
@@ -2271,6 +2318,9 @@ point_frame(m: *Model) -> Mat4 {
 // of its bind pose; it draws on its own.
 shadow_batchable(m: *Model) -> bool {
     if m.skeleton != null || !vkmesh.mesh_shared(m.vbo) { return false }
+    // A merged depth draw is its members' shared mesh: one with a shadow
+    // mesh of its own casts that instead, on its own.
+    if m.shadow_vbo != 0 { return false }
     if m.device_crowd != null { return false }
     // A cut or wounded caster casts on its own, its cut written with it.
     if m.clip_on || m.wound_count > 0 { return false }
@@ -2573,6 +2623,7 @@ renderer_add_model(r: *VKRenderer, m: *Model) {
         return
     }
     m.vbo = handle
+    upload_extra_meshes(r, m)
     // For the channel's report of the model. What the depth pass merges is
     // asked of the cache at draw time, since this is only true of the second
     // model built from a mesh and every one after.
@@ -2928,6 +2979,7 @@ renderer_remove_model(r: *VKRenderer, m: *Model) {
     if m.skeleton != null { vkrays.skin_forget(ray_key(m)) }
     if m.vbo != 0 { vkmesh.mesh_free(m.vbo) ; m.vbo = 0 }
     if m.instance_vbo != 0 { vkmesh.mesh_free(m.instance_vbo) ; m.instance_vbo = 0 }
+    free_extra_meshes(r, m)
 
     count = list.size(r.models)
     i = 0
@@ -4082,6 +4134,10 @@ renderer_prepass(r: *VKRenderer) -> bool {
 renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     if !r.initialized { return }
     r.frames = r.frames + 1
+    g_lod_x = cam.position.x
+    g_lod_y = cam.position.y
+    g_lod_z = cam.position.z
+    g_lod_frame = r.frames
     reupload_changed(r)
     r.scene_time = platform.scene_time() - r.scene_start
 
@@ -4126,6 +4182,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         if m != null && m.visible {
             refresh_geometry(m)
             refresh_instances(r, m)
+            choose_levels(m)
         }
         i = i + 1
     }
@@ -4407,6 +4464,7 @@ draw_opaque(r: *VKRenderer) {
     // pixel once (ae3d.vkframe, "the opaque depth prepass").
     // The camera's opaque draws take a clustered stream's copies by the runs
     // its frustum reaches.
+    g_run_pass = true
     if core.frustum_culling() { g_run_frustum = r.frustum }
     if renderer_prepass(r) {
         vkframe.prepass_begin(&r.frame_view_projection)
@@ -4415,6 +4473,7 @@ draw_opaque(r: *VKRenderer) {
     }
     draw_opaque_set(r)
     g_run_frustum = null
+    g_run_pass = false
     vkframe.prepass_over()
 }
 
@@ -4443,14 +4502,20 @@ draw_opaque_set(r: *VKRenderer) {
 }
 
 // Whether the prepass takes a model's opaque surfaces: none that drops
-// pixels -- a cutout's holes, a cut, a wound, a damage mask: the prepass
-// has no pixel shader to drop them -- no impostor (its picture's alpha is its shape), no
-// crowd and no cluster cut (drawn by their own paths), no points.
+// pixels -- a cutout's holes, a cut, a wound: the prepass has no pixel
+// shader to drop them -- no impostor (its picture's alpha is its shape), no
+// crowd and no cluster cut (drawn by their own paths), no points, no water.
+// A mask or damage (#1128) is taken: it changes a pixel's colour, never
+// whether it is drawn, and runtime ground masked for its blends was most of
+// a frame's pixels lit again under whatever stood on it.
 prepassable(m: *Model) -> bool {
     if m == null || m.device_crowd != null || m.pose_bank != null || m.cluster_graph > 0 { return false }
-    // A cut, a wound or a damage mask drops pixels the prepass (no pixel
-    // shader) would write.
-    if m.clip_on || m.wound_count > 0 || m.damage != null { return false }
+    // A cut or a wound drops pixels the prepass (no pixel shader) would write.
+    if m.clip_on || m.wound_count > 0 { return false }
+    // The water's own vertex shader raises its waves, and its draw is its
+    // own pass (vkframe.draw_water): a depth of its flat mesh would be
+    // the wrong surface, and the prepass would draw the sea in full.
+    if core.shader_valid(&m.shader) && m.shader.kind == core.SHADER_WATER { return false }
     if core.model_is_impostor(m) { return false }
     if m.is_instanced && m.instances != null && geometry.inst_is_points(m.instances) == 1 { return false }
     k = 0
@@ -4460,6 +4525,19 @@ prepassable(m: *Model) -> bool {
         k = k + 1
     }
     if m.material != null && m.material.cutout > 0.0 { return false }
+    // Its coarser levels are drawn with it, in their own materials.
+    level = 1
+    while level <= core.model_instance_lod_count(m) {
+        lm = core.instance_lod_model(m, level)
+        if lm != null && lm.material != null && lm.material.cutout > 0.0 { return false }
+        k = 0
+        while lm != null && k < core.model_group_count(lm) {
+            mat = core.model_group(lm, k).material
+            if mat != null && mat.cutout > 0.0 { return false }
+            k = k + 1
+        }
+        level = level + 1
+    }
     return true
 }
 
@@ -4605,6 +4683,7 @@ draw_model(r: *VKRenderer, m: *Model, transparent_pass: bool) {
             }
             i = i + 1
         }
+        if !transparent_pass { draw_levels(r, m) }
         return
     }
 
@@ -4615,6 +4694,7 @@ draw_model(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     texture = 0
     if m.material != null { texture = texture_for(r, m.material) }
     draw_instances(m, texture, instances)
+    if !transparent_pass { draw_levels(r, m) }
 }
 
 // How the surface goes over the frame (core.surface_blend, #728): the
@@ -4630,33 +4710,138 @@ set_blend_uniforms(m: *Model, material: *Material) {
 // clustered stream's copies by (draw_runs); null in every other pass -- the
 // shadows', the pick's, the transparent's -- which draw a stream whole.
 var g_run_frustum: ptr = null
-var g_run_firsts: ptr = null       // int[core.RUN_LIMIT]
-var g_run_counts: ptr = null
+// The camera's opaque draws and their prepass are being recorded: the
+// passes a stream is drawn in by runs (and by its levels, culled or not).
+var g_run_pass = false
 
-// A clustered stream's copies the frustum reaches, run by run: true when it
-// drew them so (`group`: one material group's indices, or null for all).
+// The eye a frame's distance levels are chosen from (core.instance_lod_levels),
+// and the frame: the camera's, set as the frame begins, for its draws, its
+// depth and the sun's cascades alike.
+var g_lod_x = 0.0
+var g_lod_y = 0.0
+var g_lod_z = 0.0
+var g_lod_frame = 0
+
+lod_eye() -> Vec3 { return core.vec3(g_lod_x, g_lod_y, g_lod_z) }
+
+// A model's levels chosen for the frame as it begins, drawn or not: the
+// hysteresis of a model whose copies were all out of view a frame moves on
+// with the rest, so the primitives of one model, each instanced over the
+// same places, keep making the same choice (core.model_hide_instances_past).
+choose_levels(m: *Model) {
+    if core.model_instance_lod_count(m) > 0 { core.instance_lod_levels(m, lod_eye(), g_lod_frame) }
+}
+
+frustum_reaches(context: ptr, centre: Vec3, radius: float) -> bool { return core.frustum_sphere_visible(context, centre, radius) }
+
+// A clustered stream's copies at full detail (level 0) the frustum reaches,
+// run by run: true when it drew them so (`group`: one material group's
+// indices, or null for all). Its coarser levels are draw_levels'.
 draw_runs(m: *Model, texture: int, group: *MaterialGroup) -> bool {
-    if g_run_frustum == null || vkframe.pick_on() || m.cluster_draw >= 0 || m.instances == null { return false }
+    if !g_run_pass || vkframe.pick_on() || m.cluster_draw >= 0 || m.instances == null { return false }
     if geometry.inst_clusters(m.instances) == null { return false }
-    if g_run_firsts == null {
-        g_run_firsts = calloc(core.RUN_LIMIT, 4)
-        g_run_counts = calloc(core.RUN_LIMIT, 4)
-    }
-    firsts = g_run_firsts as int[]
-    counts = g_run_counts as int[]
-    runs = core.instance_runs(m, g_run_frustum, firsts, counts)
+    levels = core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+    // Not culled and at one level: drawn whole, in one draw.
+    if g_run_frustum == null && levels == null { return false }
+    runs = core.instance_runs_of(m, frustum_reaches, g_run_frustum, levels, 1)
     k = 0
     while k < runs {
-        vkframe.set_first_instance(firsts[k])
+        vkframe.set_first_instance(core.run_first(k))
         if group == null {
-            vkframe.draw(m.vbo, texture, m.instance_vbo, counts[k])
+            vkframe.draw(m.vbo, texture, m.instance_vbo, core.run_count(k))
         } else {
-            vkframe.draw_range(m.vbo, texture, m.instance_vbo, counts[k], group.index_start, group.index_count)
+            vkframe.draw_range(m.vbo, texture, m.instance_vbo, core.run_count(k), group.index_start, group.index_count)
         }
         k = k + 1
     }
     vkframe.set_first_instance(0)
     return true
+}
+
+// The copies at each coarser level (#1120) the frustum reaches, run by run,
+// as the level's model: its mesh, each of its groups in its own material
+// (core.instance_lod_material). The camera's opaque draws and their prepass
+// only; the model's own uniforms are already set (draw_model).
+draw_levels(r: *VKRenderer, m: *Model) {
+    if !g_run_pass || vkframe.pick_on() || m.cluster_draw >= 0 || m.instances == null { return }
+    levels = core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+    if levels == null { return }
+    top = core.model_instance_lod_count(m)
+    level = 1
+    while level <= top {
+        lm = core.instance_lod_model(m, level)
+        runs = 0
+        if lm != null && lm.vbo != 0 { runs = core.instance_runs_of(m, frustum_reaches, g_run_frustum, levels, 1 << level) }
+        if runs > 0 {
+            groups = core.model_group_count(lm)
+            g = 0
+            while g < groups || (groups == 0 && g == 0) {
+                group = null as *MaterialGroup
+                if groups > 0 { group = core.model_group(lm, g) }
+                material = core.instance_lod_material(m, lm, group)
+                if group_in_pass(m, material, false) {
+                    set_material_uniforms(material)
+                    set_blend_uniforms(m, material)
+                    apply_normal_map(r, material)
+                    apply_emissive(r, material)
+                    texture = 0
+                    if material != null { texture = texture_for(r, material) }
+                    k = 0
+                    while k < runs {
+                        vkframe.set_first_instance(core.run_first(k))
+                        if group == null {
+                            vkframe.draw(lm.vbo, texture, m.instance_vbo, core.run_count(k))
+                        } else {
+                            vkframe.draw_range(lm.vbo, texture, m.instance_vbo, core.run_count(k), group.index_start, group.index_count)
+                        }
+                        k = k + 1
+                    }
+                }
+                g = g + 1
+            }
+        }
+        level = level + 1
+    }
+    vkframe.set_first_instance(0)
+}
+
+// The mesh handle a model's copies at `level` are drawn with: its own at 0.
+lod_handle(m: *Model, level: int) -> int {
+    if level == 0 { return m.vbo }
+    lm = core.instance_lod_model(m, level)
+    if lm == null { return 0 }
+    return lm.vbo
+}
+
+// What a model draws besides its own mesh, on the device: its shadow mesh
+// and its levels' meshes and materials (core.model_set_shadow_mesh,
+// core.model_add_instance_lod), uploaded and held with it and let go with it.
+upload_extra_meshes(r: *VKRenderer, m: *Model) {
+    if m.shadow_mesh != null && core.mesh_index_count(m.shadow_mesh) > 0 { m.shadow_vbo = vkmesh.mesh_upload(m.shadow_mesh) }
+    count = core.model_instance_lod_count(m)
+    level = 1
+    while level <= count {
+        lm = core.instance_lod_model(m, level)
+        if lm != null {
+            lm.vbo = vkmesh.mesh_upload(lm.mesh)
+            hold_materials(r, lm)
+        }
+        level = level + 1
+    }
+}
+
+free_extra_meshes(r: *VKRenderer, m: *Model) {
+    if m.shadow_vbo != 0 { vkmesh.mesh_free(m.shadow_vbo) ; m.shadow_vbo = 0 }
+    count = core.model_instance_lod_count(m)
+    level = 1
+    while level <= count {
+        lm = core.instance_lod_model(m, level)
+        if lm != null {
+            if lm.vbo != 0 { vkmesh.mesh_free(lm.vbo) ; lm.vbo = 0 }
+            let_go_materials(r, lm)
+        }
+        level = level + 1
+    }
 }
 
 // The draw itself: a device crowd's tier by the count the sort wrote, the
@@ -4791,6 +4976,7 @@ renderer_cleanup(r: *VKRenderer) {
             if m.skeleton != null { vkrays.skin_forget(ray_key(m)) }
             if m.vbo != 0 { vkmesh.mesh_free(m.vbo) ; m.vbo = 0 }
             if m.instance_vbo != 0 { vkmesh.mesh_free(m.instance_vbo) ; m.instance_vbo = 0 }
+            free_extra_meshes(r, m)
         }
         i = i + 1
     }
