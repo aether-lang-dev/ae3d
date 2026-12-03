@@ -24,6 +24,15 @@
   envMapRotation. The standard material alone takes one, in the scene's
   environment's place; it must be a PMREM; an environment's own draws
   have none.
+- **Normals made unit each vertex**: the normal and lit pairs' vertex
+  shaders normalise the eye-space normal before it is interpolated, as
+  three.js's normal_vertex makes vNormal (`normalize(transformedNormal)`).
+  A mesh whose normals are all one length drew the same before; one whose
+  normals are of other lengths (three.js's MarchingCubes sends its field's
+  gradients, unnormalised) was interpolated toward the longer ones, which
+  moved sharp reflections and highlights: on webgl_marchingcubes' shiny
+  pose 97.37% of the blobs' pixels were within 6/255 of three.js on the
+  same llvmpipe, 100.00% (the worst 1/255) after.
 - `tests/test_batch`: a cube texture of six PNGs of known colours, its
   plain cube's faces held to three.js's fromCubemap (+x's face is the nx
   image's, -x's px's, +y's top rows the py image's top, +z's left the pz
@@ -32,6 +41,9 @@
   one with none, and its own over the scene's the same; refusals (a
   Lambert draw with its own environment, its own a plain cube or not
   there, its intensity not a number, a cube texture as a map, faces of two
-  sizes, a cube texture with another flag, a face past its bytes). Every
+  sizes, a cube texture with another flag, a face past its bytes); a quad
+  whose left corners' normals are (1, 0, 1) and right ones' (-10, 0, 10),
+  drawn by the normal material, (0, 0, 1) halfway across (128, 128, 255;
+  (47, 128, 226) before the normals were made unit each vertex). Every
   test draw grows by its eleven words.
 - No motion code was changed.
