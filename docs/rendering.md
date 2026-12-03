@@ -192,7 +192,8 @@ The feature list in full, with the reasoning behind each. The [README](../README
   order spares it the pixels the ground covers. The ground computes
   the same weather field where the sun's ray meets the layer, so their
   shadows cross the terrain as they drift. One call,
-  `engine_set_clouds(cover, wind)`, on either backend.
+  `engine_set_clouds(cover, speed)`, on either backend; they drift down the
+  world's wind (`engine_set_wind`) at `speed` times their own pace.
 - **Weather.** `ae3d.weather` puts rain, snow, dust or a storm over any
   scene with one call: `weather_set(w, STORM, 0.8)`. The particles are point
   instances -- a position, a scale, a colour and a phase each, the stream
@@ -1407,6 +1408,77 @@ the scene DSL writes `emissive(r, g, b, strength)` and `emissive_map(path)`.
 - a half-white map glows only on its white half;
 - OpenGL and Vulkan agree to 1 of 255.
 
+### Cutouts: glTF's alphaMode, and their shadows
+
+A glTF material's `alphaMode` says how its base colour's alpha is read
+(#1185):
+
+- `OPAQUE` (the default) ignores it: a `baseColorFactor` alpha under 1 on an
+  opaque material neither blends nor cuts, as the spec says;
+- `MASK` is the engine's cutout (`model_set_cutout`) at `alphaCutoff`, 0.5
+  when absent. The spec compares the texture's alpha times the factor's, the
+  shader the texture's alone, so the cutoff is divided by the factor's alpha:
+  the same texels are cut;
+- `BLEND` blends (`BLEND_ALPHA`), at the factor's alpha.
+
+A cutout's holes are holes in its shadow: the shadow pass's pixel shader
+(`lit_depth_pixel`) reads the colour's alpha at the surface's uv against the
+material's threshold, as the lit pass does, in the sun's cascades and every
+lamp's faces, on both renderers. A model whose material groups differ (a
+leaf card on the trunk it hangs on) casts group by group, each with its own
+colour and threshold, and casts on its own. Casters of one material that
+share a mesh and are cut by the same texture at the same threshold -- a
+wood of one tree's separate copies -- merge into one shadow draw, as opaque
+casters of one mesh do, that colour bound for it: six copies of a cut card
+cast in the draws one does, their shadow half the whole card's
+(`tests/test_alpha_mask.ae`, both renderers). A caster drawn through a depth
+proxy casts the proxy's whole shape, since the proxy's uvs are not the
+surface's.
+
+A cutout goes through an alpha-tested depth prepass on both renderers: its
+depth is drawn first by the casters' pixel shader, which drops the clear
+texels, so only what the leaf covers writes depth; its lit draw then tests
+against that depth without writing it, and each pixel of a wood of
+overlapping leaf cards is lit once, by the card that shows. On Vulkan it is
+the opaque prepass's own (`vkframe.set_prepass_cutout`, two more pipelines
+with the depth pixel shader); OpenGL, which has no opaque prepass, draws its
+cutouts' depth through the shadow program before the opaque draws
+(`prepass_cutouts`), a merged batch of them in one instanced draw as its
+lit draw is one. The lit draw still drops a hole's texels at the top of
+its shader: the prepass's depth is a step farther than the surface's, so
+what is behind a hole passes the test there. Left out, on both: a cut,
+wounded or damaged model, a skinned or crowd figure, and points.
+
+`doubleSided` (false when absent) is the material's `double_sided`
+(`model_set_double_sided`): both faces drawn whatever the scene's face
+culling, in the lit pass and the prepass, so a two-sided leaf card does not
+need culling off for the whole scene. `core.material_culled(material)` is
+what both renderers cull by.
+
+`tests/test_alpha_mask.ae` holds the loader to the four modes and
+doubleSided and, on both renderers: a card whose texture is half
+transparent to half the shadow of the same card uncut (2814 of 5502 pixels
+on each, an M1 Pro); a cut card showing its kept half; a card behind it
+showing through its holes whole; on Vulkan the same frame with the prepass
+on and off; and, seen from behind with culling on, a double-sided card
+drawn and a one-sided one culled.
+
+`benchmarks/bench_cutout.ae` is a wood of 400 trees, each a 156-triangle
+branch mesh and 900 crossed leaf cards (1800 triangles), at 2560x1440 from
+45 degrees above, under a sun with shadows; the GPU's own pass times, median
+of 60 frames, M1 Pro, Vulkan:
+
+| | Vulkan scene pass | Vulkan shadows |
+|---|---|---|
+| leaves opaque | 22.4 ms | 11.6 ms |
+| leaves cut out, before (no cutout prepass) | 117.3 ms | 9.0 ms |
+| leaves cut out, after | 30.9 ms | 9.1 ms |
+| after, again on main as of 2026-12-02: leaves opaque | 15.0 ms | 4.4 ms |
+| after, again: leaves cut out | 25.0 ms | 5.0 ms |
+
+The bench measures Vulkan alone (#1129), and skips on a software
+rasteriser, whose timings describe nothing.
+
 ### Rain on the surfaces
 
 `engine_set_wetness(e, amount)` is rain on the scene: every surface that
@@ -1603,13 +1675,15 @@ left out, and runtime ground masked for its blends, most of a builder's
 frame, was lit again under everything that stood on it. With the same 120
 layers masked, the prepass saved nothing (2.10–2.32 ms off, 2.00–2.28 ms
 on, two runs); it now saves what it saves for the plain ones (table above).
-A masked model whose material has a cutout is left out by its cutout.
+A masked model whose material has a cutout goes through the cutout prepass (below).
 
 What is left out:
-- surfaces that drop pixels: a cutout's holes, a cut, a wound. The prepass
-  has no pixel shader to drop them, and one that could discard would cost
-  the prepass the fast depth path it is for. An instanced model whose
-  coarser levels (below) carry a cutout material is left out with them;
+- surfaces that drop pixels by a cut or a wound. The plain prepass has no
+  pixel shader to drop them, and one that could discard would cost it the
+  fast depth path it is for. A cutout is not left out: it goes through the
+  alpha-tested prepass of its own pipelines (see Cutouts), and an instanced
+  model cut at any of its levels -- a far card is one -- takes it for all of
+  them, each level cut by its own material;
 - the water, whose vertex shader raises its waves and whose draw is its
   own pass: the depth of its flat mesh would be the wrong surface;
 - impostors, crowds, cluster cuts and points, which draw by their own paths.
@@ -1825,7 +1899,10 @@ core.model_set_shadow_mesh(rocks, proxy)
   clusters, so it must sit where the model's own mesh does. A skinned model
   or a crowd's needs the same skin as the model's.
 - With distance levels, a cluster casts with the shadow mesh or its level's
-  mesh, whichever has fewer triangles.
+  mesh, whichever has fewer triangles. A level cast through its own mesh is
+  cut through its own material's holes (a cutout far card casts a card's
+  shadow); one cast through the shadow mesh casts whole, as the shadow
+  mesh has no surface's uvs.
 - The camera's depth is always the model's own mesh. So is the ray-traced
   shadow (`renderer_set_ray_shadows`), which traces the structure of the
   model's own mesh.

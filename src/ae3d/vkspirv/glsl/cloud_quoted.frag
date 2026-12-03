@@ -15,7 +15,7 @@ layout(std140, set = 0, binding = 0) uniform Params {
     vec3 overcast_colour;
     int frame;
     float cloud_cover;
-    float cloud_time;
+    vec2 cloud_drift;
     vec3 eye;
     int history_on;
     mat4 prev_view_projection;
@@ -181,8 +181,8 @@ float ae3d_shaders_skydome_cloud_phase(float cos_angle, float g) {
     return (1.0 - gg) / (4.0 * 3.14159265 * pow(1.0 + gg - 2.0 * g * cos_angle, 1.5));
 }
 
-vec2 ae3d_shaders_skydome_cloud_weather_uv(vec2 p, float t) {
-    return p / 24000.0 + vec2(t * 0.00012, t * 0.00004);
+vec2 ae3d_shaders_skydome_cloud_weather_uv(vec2 p, vec2 drift) {
+    return (p - drift) / 24000.0;
 }
 
 float ae3d_shaders_skydome_cloud_coverage_from(vec2 weather, float cover) {
@@ -194,8 +194,8 @@ float ae3d_shaders_skydome_remap(float v, float lo, float hi, float new_lo, floa
     return new_lo + (clamp(v, lo, hi) - lo) / max(hi - lo, 0.00001) * (new_hi - new_lo);
 }
 
-CloudSample ae3d_shaders_skydome_cloud_density(vec3 p, float cover, float t, bool detailed, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
-    vec3 weather = texture(cloud_weather, ae3d_shaders_skydome_cloud_weather_uv(p.xz, t)).rgb;
+CloudSample ae3d_shaders_skydome_cloud_density(vec3 p, float cover, vec2 drift, bool detailed, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
+    vec3 weather = texture(cloud_weather, ae3d_shaders_skydome_cloud_weather_uv(p.xz, drift)).rgb;
     float cov = ae3d_shaders_skydome_cloud_coverage_from(vec2(weather.x, weather.z), cover);
     float height = clamp((p.y - 1400.0) / (2600.0 - 1400.0), 0.0, 1.0);
     if (cov <= 0.0) {
@@ -207,7 +207,8 @@ CloudSample ae3d_shaders_skydome_cloud_density(vec3 p, float cover, float t, boo
     if (profile <= 0.0) {
         return CloudSample(0.0, height);
     }
-    vec3 sp = p * (1.0 / 1500.0) + vec3(t * 0.004, 0.0, t * 0.0015);
+    vec3 carried = vec3(drift.x, 0.0, drift.y);
+    vec3 sp = (p - carried * 2.0) * (1.0 / 1500.0);
     vec4 shape = texture(cloud_shape, sp);
     float fbm = shape.y * 0.625 + shape.z * 0.25 + shape.w * 0.125;
     float base = ae3d_shaders_skydome_remap(shape.x, fbm - 1.0, 1.0, 0.0, 1.0) * profile;
@@ -215,11 +216,11 @@ CloudSample ae3d_shaders_skydome_cloud_density(vec3 p, float cover, float t, boo
     if (d <= 0.0) {
         return CloudSample(0.0, height);
     }
-    vec4 fine = texture(cloud_shape, sp * 6.0 + vec3(0.37, 0.21, 0.63) + vec3(t * 0.01, 0.0, 0.0));
+    vec4 fine = texture(cloud_shape, sp * 6.0 + vec3(0.37, 0.21, 0.63) - carried * (1.0 / 250.0));
     float puffs = fine.y * 0.625 + fine.z * 0.25 + fine.w * 0.125;
     float detail = puffs;
     if (detailed) {
-        vec3 dp = p * (1.0 / 240.0) + vec3(t * 0.012, 0.0, t * 0.005);
+        vec3 dp = (p - carried) * (1.0 / 240.0);
         vec3 curl = texture(cloud_detail, dp * 0.25).rgb * 2.0 - vec3(1.0);
         dp = dp + curl * (0.25 * (1.0 - height));
         detail = mix(puffs, texture(cloud_detail, dp).w, 0.6);
@@ -229,19 +230,19 @@ CloudSample ae3d_shaders_skydome_cloud_density(vec3 p, float cover, float t, boo
     return CloudSample(clamp(d, 0.0, 1.0), height);
 }
 
-float ae3d_shaders_skydome_cloud_sun_shade(vec3 p, vec3 sun, float cover, float t, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
+float ae3d_shaders_skydome_cloud_sun_shade(vec3 p, vec3 sun, float cover, vec2 drift, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
     float shade = 0.0;
     float stride = (2600.0 - 1400.0) * 0.02;
     vec3 at = p;
     for (int k = 0; k < 6; k += 1) {
         at = at + sun * stride;
-        shade = shade + ae3d_shaders_skydome_cloud_density(at, cover, t, k < 2, cloud_weather, cloud_shape, cloud_detail).density * stride;
+        shade = shade + ae3d_shaders_skydome_cloud_density(at, cover, drift, k < 2, cloud_weather, cloud_shape, cloud_detail).density * stride;
         stride = stride * 1.6;
     }
     return shade;
 }
 
-vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, float t, float dither, float near_steps, float far_steps, vec3 eye, vec3 cloud_sun, vec3 cloud_sun_colour, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
+vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, vec2 drift, float dither, float near_steps, float far_steps, vec3 eye, vec3 cloud_sun, vec3 cloud_sun_colour, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
     if (cover <= 0.0 || dir.y <= 0.03) {
         return vec4(0.0);
     }
@@ -270,7 +271,7 @@ vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, f
             break;
         }
         vec3 p = vec3(eye.x, 0.0, eye.z) + dir * ray;
-        CloudSample s = ae3d_shaders_skydome_cloud_density(p, cover, t, true, cloud_weather, cloud_shape, cloud_detail);
+        CloudSample s = ae3d_shaders_skydome_cloud_density(p, cover, drift, true, cloud_weather, cloud_shape, cloud_detail);
         float d = s.density;
         if (d > 0.002) {
             if (dt > fine) {
@@ -280,7 +281,7 @@ vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, f
                 continue;
             }
             empties = 0;
-            float shade = ae3d_shaders_skydome_cloud_sun_shade(p, sun, cover, t, cloud_weather, cloud_shape, cloud_detail);
+            float shade = ae3d_shaders_skydome_cloud_sun_shade(p, sun, cover, drift, cloud_weather, cloud_shape, cloud_detail);
             float tau = shade * 0.12;
             float scattered = exp(-tau) * phase0 + 0.5 * exp(-tau * 0.25) * phase1 + 0.25 * exp(-tau * 0.0625) * phase2;
             float powder = 1.0 - 0.5 * exp(-d * 12.0);
@@ -318,7 +319,7 @@ void main() {
     vec3 dir = normalize((transpose(mat3(view)) * toward));
     vec3 sky_colour = ae3d_shaders_skydome_sky_at(dir, skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour, false);
     vec2 grain = gl_FragCoord.xy + vec2(5.588238 * float((frame % 64)));
-    vec4 clouds = ae3d_shaders_skydome_clouds_along(dir, sky_colour, cloud_cover, cloud_time, ae3d_shaders_skydome_cloud_dither(grain), 16.0, 32.0, eye, cloud_sun, cloud_sun_colour, cloud_weather, cloud_shape, cloud_detail);
+    vec4 clouds = ae3d_shaders_skydome_clouds_along(dir, sky_colour, cloud_cover, cloud_drift, ae3d_shaders_skydome_cloud_dither(grain), 16.0, 32.0, eye, cloud_sun, cloud_sun_colour, cloud_weather, cloud_shape, cloud_detail);
     if (history_on == 1) {
         vec4 was = (prev_view_projection * vec4(dir, 0.0));
         vec2 at = was.xy / max(was.w, 0.00001) * 0.5 + vec2(0.5);

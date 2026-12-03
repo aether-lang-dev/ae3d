@@ -1,0 +1,356 @@
+// Grass (#1141): a field of blades made in the vertex stage from a map and
+// the cells in view.
+//
+// The map: the ground's heights in two bytes come back to the centimetre,
+// clearings laid along a path, over a pad and round a pond take the ground
+// and lift again by their layer, and a density of nothing grows nothing.
+//
+// The cells: a camera at head height draws the finest level around it, a
+// camera 170 m up looking down draws clumps, none of the finest; a camera
+// looking away from the field draws nothing; a still camera over a still
+// field sends nothing again; a cleared cell is not streamed.
+//
+// The blade (meadow_blade, run as plain Aether over the field's map): its
+// root is in its cell, on the ground, and a cleared root grows no blade.
+//
+// On both renderers: the field draws green over a brown ground, a pad
+// cleared in it shows the ground, the two renderers cover alike, the
+// nearest level casts a shadow, and on Vulkan the frame is the same with
+// the depth prepass on and off.
+
+import std.mem
+import ae3d.core
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+import ae3d.loader
+import ae3d.geometry
+import ae3d.grass
+import ae3d.shaders.lit
+import ae3d.shaderlib (vec2, vec3, vec4, image_new, image_set, image_free, texture_of)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(to: ptr, from: ptr, bytes: int) -> ptr
+extern exit(code: int)
+
+const WIDTH = 320
+const HEIGHT = 240
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+absf(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+// A gentle slope and a hump: what the field's heights are made from.
+slope(context: ptr, x: float, z: float) -> float {
+    return 0.05 * x + 2.0 * core.sin_of(z * 0.1)
+}
+
+the_map() {
+    f = grass.grass_field_create(0.0 - 50.0, 0.0 - 50.0, 100.0, 100.0, 2.0)
+    grass.grass_field_set_height_fn(f, slope, null)
+    worst = 0.0
+    k = 0
+    while k < 50 {
+        x = 0.0 - 49.0 + (k as float) * 1.97
+        z = 0.0 - 49.0 + ((k * 7) % 50) as float * 1.97
+        i = ((x + 50.0) * 2.0) as int
+        j = ((z + 50.0) * 2.0) as int
+        at = (j * 200 + i) * 4
+        h16 = mem.get_byte(f.map.pixels, at) * 256 + mem.get_byte(f.map.pixels, at + 1)
+        decoded = f.height_min + (h16 as float) / 65535.0 * f.height_range
+        held = grass.grass_field_height_at(f, x, z)
+        if absf(decoded - held) > worst { worst = absf(decoded - held) }
+        k = k + 1
+    }
+    check("the map's two bytes of height come back to the centimetre (worst ${worst} m)", worst < 0.01)
+
+    serial = f.map.serial
+    grass.grass_field_clear_line(f, grass.CLEAR_PATHS, 0.0 - 40.0, 0.0, 40.0, 0.0, 2.0)
+    grass.grass_field_clear_rect(f, grass.CLEAR_BUILDINGS, 10.0, 10.0, 20.0, 18.0)
+    grass.grass_field_clear_circle(f, grass.CLEAR_WATER, 0.0 - 20.0, 20.0, 5.0)
+    check("a path clears its line", grass.grass_field_cleared_at(f, 0.0, 0.2) && grass.grass_field_cleared_at(f, 30.0, 0.0 - 0.4))
+    check("and not a metre and a half off it", !grass.grass_field_cleared_at(f, 0.0, 1.6))
+    check("a pad clears its rectangle and a pond its circle",
+          grass.grass_field_cleared_at(f, 15.0, 14.0) && grass.grass_field_cleared_at(f, 0.0 - 20.0, 23.0) &&
+          !grass.grass_field_cleared_at(f, 0.0 - 20.0, 26.0))
+    check("and the map changed for the renderers to upload", f.map.serial > serial)
+    check("the map's clearing byte says so", mem.get_byte(f.map.pixels, ((100 + 0) * 200 + 130) * 4 + 3) == 255)
+    grass.grass_field_lift(f, grass.CLEAR_PATHS)
+    check("lifting the paths' layer lifts the path and leaves the pad",
+          !grass.grass_field_cleared_at(f, 0.0, 0.2) && grass.grass_field_cleared_at(f, 15.0, 14.0))
+    grass.grass_field_paint_density(f, 30.0, 30.0, 4.0, 0.0)
+    check("density painted to nothing there", grass.grass_field_density_at(f, 30.0, 30.0) == 0.0 &&
+          grass.grass_field_density_at(f, 30.0, 36.0) == 1.0)
+
+    // The blade, on the CPU over the same map.
+    img = image_new(f.tx, f.tz)
+    j = 0
+    while j < f.tz {
+        i = 0
+        while i < f.tx {
+            at = (j * f.tx + i) * 4
+            image_set(img, i, j, (mem.get_byte(f.map.pixels, at) as float) / 255.0, (mem.get_byte(f.map.pixels, at + 1) as float) / 255.0,
+                      (mem.get_byte(f.map.pixels, at + 2) as float) / 255.0, (mem.get_byte(f.map.pixels, at + 3) as float) / 255.0)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    looker = core.camera_new(WIDTH, HEIGHT)
+    grass.grass_field_update(f, looker, HEIGHT)
+    core.camera_free(looker)
+    g = (f.meadows as ptr[])[0] as *Meadow
+    field = vec4(vec3(g.field.x, g.field.y, g.field.z), g.field.w)
+    heights = vec4(vec3(g.heights.x, g.heights.y, g.heights.z), g.heights.w)
+    blade = vec4(vec3(g.blade.x, g.blade.y, g.blade.z), g.blade.w)
+    lod = vec4(vec3(g.lod.x, g.lod.y, g.lod.z), g.lod.w)
+    fade = vec4(vec3(g.fade.x, g.fade.y, g.fade.z), g.fade.w)
+    root_tint = vec4(vec3(1.0, 1.0, 1.0), 0.3)
+    in_cell = 0
+    on_ground = 0
+    k = 0
+    while k < 40 {
+        b = lit.meadow_blade(vec3((k % 96) as float, 0.0, 0.0 - 1.0), vec4(vec3(0.0 - 30.0, 0.0, 0.0 - 30.0), 2.0), field, heights,
+                             blade, lod, fade, root_tint, root_tint, vec3(0.0 - 30.0, 2.0, 0.0 - 30.0), texture_of(img))
+        r = b.root as f32x4
+        if r.x >= 0.0 - 30.0 && r.x <= 0.0 - 28.0 && r.z >= 0.0 - 30.0 && r.z <= 0.0 - 28.0 { in_cell = in_cell + 1 }
+        if absf(r.y - slope(null, r.x, r.z)) < 0.25 { on_ground = on_ground + 1 }
+        k = k + 1
+    }
+    check("40 blades of a cell root in their cell (${in_cell})", in_cell == 40)
+    check("and on the ground under them, to the map's resolution (${on_ground} of 40)", on_ground == 40)
+    grown = 0
+    k = 0
+    while k < 96 {
+        b = lit.meadow_blade(vec3(k as float, 1.0, 0.0), vec4(vec3(14.0, 0.0, 12.0), 2.0), field, heights, blade, lod, fade,
+                             root_tint, root_tint, vec3(14.0, 2.0, 12.0), texture_of(img))
+        t = b.at as f32x4
+        r = b.root as f32x4
+        if t.y - r.y > 0.05 { grown = grown + 1 }
+        k = k + 1
+    }
+    check("a cell inside the cleared pad grows no blade (${grown} of 96)", grown == 0)
+    image_free(img)
+    grass.grass_field_destroy(f)
+}
+
+the_cells() {
+    f = grass.grass_field_create(0.0 - 100.0, 0.0 - 100.0, 200.0, 200.0, 2.0)
+    // The levels by what a blade measures, the budget out of the way.
+    grass.grass_field_set_budget(f, 100000000)
+    cam = core.camera_new(2560, 1440)
+    core.camera_set_far(cam, 1000.0)
+    core.camera_set_position(cam, core.vec3(0.0, 1.7, 0.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.5, 0.0 - 10.0))
+    grass.grass_field_update(f, cam, 1440)
+    near0 = grass.grass_field_cells(f, 0)
+    check("at head height the finest level is drawn round the camera (${near0} cells; ${grass.grass_field_cells(f, 1)}, ${grass.grass_field_cells(f, 2)} coarser)",
+          near0 > 100)
+    m0 = grass.grass_field_model(f, 0)
+    m0.instances_updated = false
+    grass.grass_field_update(f, cam, 1440)
+    check("a still camera over a still field sends nothing again", !m0.instances_updated)
+
+    // Within the budget: the levels coarsened, the walker's feet still in
+    // blades, and the coarsest level thinned to fit.
+    grass.grass_field_set_budget(f, 16000)
+    grass.grass_field_update(f, cam, 1440)
+    check("within a budget of 16000: ${grass.grass_field_blades(f)} blades, ${grass.grass_field_cells(f, 0)} cells of blades still at the camera's feet",
+          grass.grass_field_blades(f) <= 16000 && grass.grass_field_cells(f, 0) > 20)
+    grass.grass_field_set_budget(f, 100000000)
+    core.camera_set_position(cam, core.vec3(0.0, 170.0, 60.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    grass.grass_field_update(f, cam, 1440)
+    check("170 m up, only clumps: ${grass.grass_field_cells(f, 0)} finest, ${grass.grass_field_cells(f, 1)} middle, ${grass.grass_field_cells(f, 2)} coarse cells",
+          grass.grass_field_cells(f, 0) == 0 && grass.grass_field_cells(f, 1) + grass.grass_field_cells(f, 2) > 100)
+    top = grass.grass_field_cells(f, 1) * 16 + grass.grass_field_cells(f, 2) * 64
+    grass.grass_field_clear_rect(f, grass.CLEAR_BUILDINGS, 0.0 - 40.0, 0.0 - 40.0, 40.0, 40.0)
+    grass.grass_field_update(f, cam, 1440)
+    left = grass.grass_field_cells(f, 1) * 16 + grass.grass_field_cells(f, 2) * 64
+    check("a cleared 80 m square is not streamed, but for the ring of cells at its edge (${left} m2 of cells, from ${top})", left <= top - 5000)
+
+    core.camera_set_position(cam, core.vec3(0.0, 10.0, 150.0))
+    core.camera_look_at(cam, core.vec3(0.0, 10.0, 300.0))
+    grass.grass_field_update(f, cam, 1440)
+    check("looking away from the field draws none of it", grass.grass_field_blades(f) == 0)
+    core.camera_free(cam)
+    grass.grass_field_destroy(f)
+}
+
+frame_of(backend: *Backend) -> ptr {
+    core.backend_frame_pixels(backend)
+    return core.backend_frame_pixels(backend)
+}
+
+drawn(backend: *Backend, cam: *Camera, light: *Light) -> ptr {
+    core.backend_render(backend, cam, light)
+    core.backend_render(backend, cam, light)
+    out = calloc(WIDTH * HEIGHT, 4)
+    memcpy(out, frame_of(backend), WIDTH * HEIGHT * 4)
+    return out
+}
+
+// The pixels where green leads, in the frame's rectangle (x0, y0)-(x1, y1).
+greens(pixels: ptr, x0: int, y0: int, x1: int, y1: int) -> int {
+    n = 0
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            at = (y * WIDTH + x) * 4
+            r = mem.get_byte(pixels, at)
+            g = mem.get_byte(pixels, at + 1)
+            if g > r + 6 { n = n + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+luma(pixels: ptr, i: int) -> int {
+    return mem.get_byte(pixels, i * 4) + mem.get_byte(pixels, i * 4 + 1) + mem.get_byte(pixels, i * 4 + 2)
+}
+
+var g_cover_gl = 0
+var g_cover_vk = 0
+
+drawn_checks(backend: *Backend, name: string, vk_r: *VKRenderer) {
+    core.backend_set_clear_color(backend, 0.0, 0.0, 0.0)
+    core.backend_set_shadows(backend, true)
+    ground = loader.cube(1.0)
+    core.model_set_position(ground, 0.0, 0.0 - 0.1, 0.0)
+    core.model_set_scale(ground, 80.0, 0.2, 80.0)
+    core.model_matte(ground, 0.45, 0.32, 0.2)
+    core.backend_add_model(backend, ground)
+    f = grass.grass_field_create(0.0 - 30.0, 0.0 - 30.0, 60.0, 60.0, 4.0)
+    grass.grass_field_set_blades(f, 0.5, 0.05, 1.0)
+    grass.grass_field_set_budget(f, 100000000)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 6.0, 14.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.3, 1.0, 0.4))
+    bare = drawn(backend, cam, light)
+    bare_green = greens(bare, 0, HEIGHT / 3, WIDTH, HEIGHT)
+    k = 0
+    while k < grass.LODS {
+        core.backend_add_model(backend, grass.grass_field_model(f, k))
+        k = k + 1
+    }
+    grass.grass_field_update(f, cam, HEIGHT)
+    grown = drawn(backend, cam, light)
+    covered = greens(grown, 0, HEIGHT / 3, WIDTH, HEIGHT)
+    check("${name}: the field draws green over the bare ground (${covered} of ${WIDTH * HEIGHT * 2 / 3} pixels, ${bare_green} bare)",
+          covered > WIDTH * HEIGHT / 8 && bare_green == 0)
+    if vk_r != null { g_cover_vk = covered } else { g_cover_gl = covered }
+
+    // A pad cleared under the middle of the view shows the ground there.
+    centre = core.camera_world_to_screen(cam, core.vec3(0.0, 0.0, 0.0), WIDTH, HEIGHT)
+    cx = centre.x as int
+    cy = centre.y as int
+    before = greens(grown, cx - 10, cy - 6, cx + 10, cy + 6)
+    grass.grass_field_clear_rect(f, grass.CLEAR_BUILDINGS, 0.0 - 4.0, 0.0 - 4.0, 4.0, 4.0)
+    grass.grass_field_update(f, cam, HEIGHT)
+    cleared = drawn(backend, cam, light)
+    after = greens(cleared, cx - 10, cy - 6, cx + 10, cy + 6)
+    check("${name}: a pad cleared at run time shows the ground (${after} green pixels at its middle, ${before} before)",
+          before > 30 && after < 3)
+
+    // Shadows: the nearest level casts. The frame darkens with them on.
+    core.backend_set_shadows(backend, false)
+    unshadowed = drawn(backend, cam, light)
+    core.backend_set_shadows(backend, true)
+    shadowed = drawn(backend, cam, light)
+    darker = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        if luma(unshadowed, i) - luma(shadowed, i) > 6 { darker = darker + 1 }
+        i = i + 1
+    }
+    check("${name}: the blades cast shadows on the ground and each other (${darker} pixels darker)", darker > 500)
+
+    if vk_r != null {
+        vulkan.renderer_set_prepass(vk_r, !vulkan.renderer_prepass(vk_r))
+        other = drawn(backend, cam, light)
+        vulkan.renderer_set_prepass(vk_r, !vulkan.renderer_prepass(vk_r))
+        off = 0
+        i = 0
+        while i < WIDTH * HEIGHT {
+            d = luma(other, i) - luma(shadowed, i)
+            if d > 12 || d < 0 - 12 { off = off + 1 }
+            i = i + 1
+        }
+        check("${name}: the same frame with the depth prepass the other way (${off} pixels differ)", off < 40)
+        free(other)
+    }
+    free(bare)
+    free(grown)
+    free(cleared)
+    free(unshadowed)
+    free(shadowed)
+    k = 0
+    while k < grass.LODS {
+        core.backend_remove_model(backend, grass.grass_field_model(f, k))
+        k = k + 1
+    }
+    core.backend_remove_model(backend, ground)
+    core.model_free(ground)
+    grass.grass_field_destroy(f)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+main() {
+    println("grass: a field of blades from a map")
+    the_map()
+    the_cells()
+    context = offscreen.context_create(WIDTH, HEIGHT)
+    if context == null {
+        println("grass: no OpenGL context, the drawn checks not run there")
+    } else {
+        renderer = gl.renderer_new()
+        gl_pass = gl.backend(renderer)
+        if core.backend_init(&gl_pass, context, WIDTH, HEIGHT) {
+            target = offscreen.target_create(WIDTH, HEIGHT)
+            gl.renderer_set_target(renderer, target)
+            drawn_checks(&gl_pass, "opengl", null)
+            core.backend_cleanup(&gl_pass)
+            offscreen.target_destroy(target)
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    }
+    if !vulkan.available() {
+        println("grass: no Vulkan driver (${vulkan.last_error()}), checked OpenGL only")
+    } else {
+        vk_renderer = vulkan.renderer_new()
+        vk_pass = vulkan.backend(vk_renderer)
+        if core.backend_init(&vk_pass, null, WIDTH, HEIGHT) {
+            drawn_checks(&vk_pass, "vulkan", vk_renderer)
+            core.backend_cleanup(&vk_pass)
+        }
+        vulkan.renderer_free(vk_renderer)
+        if g_cover_gl > 0 {
+            check("the two renderers cover alike (${g_cover_gl} and ${g_cover_vk} green pixels)",
+                  g_cover_vk * 100 > g_cover_gl * 90 && g_cover_vk * 100 < g_cover_gl * 110)
+        }
+    }
+    if failures == 0 {
+        println("grass: all checks passed")
+    } else {
+        println("grass: ${failures} failure(s)")
+        exit(1)
+    }
+}

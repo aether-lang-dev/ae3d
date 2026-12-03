@@ -1,0 +1,937 @@
+// ae3d.grass -- a dense, cheap ground cover of blades over a field (#1141).
+//
+//   f = grass.grass_field_new(e, x0, z0, size_x, size_z, 4.0)
+//   grass.grass_field_heights_from(f, ground_models)         // or _height_fn
+//   grass.grass_field_clear_line(f, grass.CLEAR_PATHS, ax, az, bx, bz, 1.5)
+//   grass.grass_field_clear_rect(f, grass.CLEAR_BUILDINGS, x0, z0, x1, z1)
+//
+// Nothing of a blade is stored. The field is a map -- `texels_per_metre`
+// texels a metre over its rectangle, each the ground's height (two bytes),
+// how dense the grass grows (0..1) and whether a clearing takes the ground
+// there -- and the cells in view: each frame (grass_field_update, from the
+// engine's late update) the cells of the field the camera sees are streamed
+// as points to three models, one a level of detail, whose mesh is a template
+// of BLADES blades; the vertex stage of every pass (ae3d.shaders.lit's
+// meadow_blade) makes each template vertex into its cell's blade -- where its
+// root falls, its height, its width, which way it faces and leans, the
+// ground under it from the map, its tint from root to tip, and its sway in
+// the wind (#1142, as SWAY_GRASS). So a field is a map of a few bytes a
+// square metre and three draws, whatever its size.
+//
+// The levels of detail are cells of CELL metres, twice that and four times
+// that, each holding BLADES blades: four times fewer a square metre at each
+// step out, each four times wider (WIDTHS), so the clumps far off cover the
+// ground the many blades near do. Which a cell is drawn at is chosen by what a
+// blade would measure on the screen: the finest whose blade is at least
+// `lod_pixels` wide (1 by default) where the cell is, so a top-down camera
+// 170 m up draws clumps and a third-person camera at a metre's height
+// blades, with no distances to tune. Past `fade_start` the blades shorten
+// into the ground, gone by `fade_end`; their tint goes to the ground's.
+//
+// Clearings (paths, building pads, water) are eight layers a game lays and
+// lifts as it plays: a texel is cleared while any layer takes it, and each
+// layer can be lifted whole (grass_field_lift). A blade is gone where its
+// root's clearing is more than half, and shorter toward the clearing's edge.
+//
+// Only the nearest level casts shadows (a blade's shadow is under a pixel
+// further off); all three receive them. The colour is the ground's: the
+// field's material colour (grass_field_set_ground) times its texture across
+// the field's rectangle, times the tint from root to tip.
+
+import std.list
+import std.heap
+import std.mem
+import ae3d.core
+import ae3d.geometry
+import ae3d.scatter
+import ae3d.engine
+import ae3d.engine (Engine, Behaviour)
+
+exports (
+    GrassField, grass_field_new, grass_field_create, grass_field_free, grass_field_destroy, grass_field_model,
+    grass_field_heights_from, grass_field_set_height_fn, grass_field_set_heights, grass_field_set_density,
+    grass_field_paint_density, grass_field_clear_rect, grass_field_clear_circle, grass_field_clear_line, grass_field_lift,
+    grass_field_set_blades, grass_field_set_colours, grass_field_set_ground, grass_field_set_fade, grass_field_set_lod_pixels, grass_field_set_budget, grass_field_lod_drawn,
+    grass_field_update, grass_field_cells, grass_field_blades, grass_field_height_at, grass_field_cleared_at,
+    grass_field_density_at, LODS, BLADES, CELL, CLEAR_PATHS, CLEAR_BUILDINGS, CLEAR_WATER, CLEAR_LAYERS
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern realloc(p: ptr, size: long) -> ptr
+
+const LODS = 3
+// The blades in a cell, at every level: the template's.
+const BLADES = 128
+// The finest level's cell, in metres; each level's is twice the last's.
+const CELL = 2.0
+// The width a level's blades are drawn at, times the field's blade width:
+// a level's cells are twice as wide as the last's, so a quarter as many
+// blades a square metre, each four times as wide, and the coarsest's six
+// times again its neighbour's -- with their lean (meadow_blade), the clumps
+// a builder's camera sees lie over the ground they stand for and cover it.
+const WIDTHS[] = [1.0, 4.0, 24.0]
+// The metres round the camera the finest level always reaches.
+const NEAR = 12.0
+// The clearing layers a game names; any of the eight is its own.
+const CLEAR_PATHS = 0
+const CLEAR_BUILDINGS = 1
+const CLEAR_WATER = 2
+const CLEAR_LAYERS = 8
+// A point's floats in an instance stream (ae3d.geometry's POINT_FLOATS).
+const POINT_FLOATS = 12
+
+struct GrassField {
+    x0: float
+    z0: float
+    size_x: float
+    size_z: float
+    tx: int                      // the map's texels across (x) and deep (z)
+    tz: int
+    heights: ptr                 // float[tx * tz]: the ground, metres
+    density: ptr                 // byte[tx * tz]: 0..255
+    clear: ptr                   // byte[tx * tz]: the clearing layers taking it, a bit each
+    map: *MeadowMap
+    occupied: ptr                // byte[cells]: the finest cells that have grass
+    cells_x: int
+    cells_z: int
+    height_min: float
+    height_range: float
+    blade_height: float
+    blade_width: float
+    stiffness: float
+    root: Vec3
+    tip: Vec3
+    variation: float
+    fade_start: float
+    fade_end: float
+    lod_pixels: float
+    budget: int                  // the most blades drawn (grass_field_set_budget)
+    drawn_pixels: float          // the blade width the last update drew at
+    keep: float                  // the share of the coarsest level's clumps kept
+    models: ptr                  // *Model[LODS]
+    meadows: ptr                 // *Meadow[LODS]
+    counts: ptr                  // int[LODS]: the cells each level draws
+    frustum: ptr
+    // The view the streams were made for: a still camera over a still field
+    // sends nothing.
+    seen_at: Vec3
+    seen_front: Vec3
+    seen_pixel: float
+    stale: bool
+    engine: ptr
+    behaviour: ptr
+}
+
+// A field over the rectangle from (x0, z0), `size_x` by `size_z` metres,
+// its map `texels_per_metre` a metre: flat at height 0, grass everywhere,
+// nothing cleared. Its three models are made, not added anywhere: a
+// program drawing them itself adds grass_field_model(f, k) to its renderer
+// and calls grass_field_update each frame. Null for a size or a resolution
+// of nothing.
+grass_field_create(x0: float, z0: float, size_x: float, size_z: float, texels_per_metre: float) -> *GrassField {
+    if size_x <= 0.0 || size_z <= 0.0 || texels_per_metre <= 0.0 { return null }
+    f = heap.new(GrassField)
+    f.x0 = x0
+    f.z0 = z0
+    f.size_x = size_x
+    f.size_z = size_z
+    f.tx = (size_x * texels_per_metre + 0.5) as int
+    f.tz = (size_z * texels_per_metre + 0.5) as int
+    if f.tx < 2 { f.tx = 2 }
+    if f.tz < 2 { f.tz = 2 }
+    n = f.tx * f.tz
+    f.heights = calloc(n, 8)
+    f.density = calloc(n, 1)
+    f.clear = calloc(n, 1)
+    mem.set(f.density, 255, n as long)
+    f.map = heap.new(MeadowMap)
+    f.map.width = f.tx
+    f.map.height = f.tz
+    f.map.pixels = calloc(n, 4)
+    f.cells_x = (size_x / CELL) as int + 1
+    f.cells_z = (size_z / CELL) as int + 1
+    f.occupied = calloc(f.cells_x * f.cells_z, 1)
+    f.blade_height = 0.45
+    f.blade_width = 0.06
+    f.stiffness = 1.0
+    f.root = core.vec3(0.55, 0.62, 0.45)
+    f.tip = core.vec3(1.15, 1.2, 0.85)
+    f.variation = 0.3
+    f.fade_start = 240.0
+    f.fade_end = 300.0
+    f.lod_pixels = 1.0
+    f.budget = 64000
+    f.keep = 1.0
+    f.models = calloc(LODS, 8)
+    f.meadows = calloc(LODS, 8)
+    f.counts = calloc(LODS, 4)
+    f.frustum = core.frustum_new()
+    k = 0
+    while k < LODS {
+        g = heap.new(Meadow)
+        g.map = f.map as ptr
+        // Opaque geometry at every level: through the prepass, each pixel's
+        // nearest blade is the one lit.
+        g.prepass = true
+        (f.meadows as ptr[])[k] = g as ptr
+        m = core.model_new()
+        core.model_set_mesh(m, template(k == 0))
+        core.model_set_name(m, "grass")
+        core.model_set_diffuse(m, 0.32, 0.46, 0.16)
+        core.model_set_pbr(m, 0.0, 0.85)
+        _i = core.model_enable_instancing(m, 64)
+        _p = core.model_enable_point_instancing(m)
+        core.model_set_instance_draw_count(m, 0)
+        // A blade's shadow is under a pixel past the nearest level.
+        core.model_set_casts_shadow(m, k == 0)
+        m.meadow = g as ptr
+        (f.models as ptr[])[k] = m as ptr
+        k = k + 1
+    }
+    rebuild(f, 0, 0, f.tx - 1, f.tz - 1)
+    return f
+}
+
+// The same, its models added to the engine and its cells streamed in the
+// engine's late update from the engine's camera.
+grass_field_new(e: *Engine, x0: float, z0: float, size_x: float, size_z: float, texels_per_metre: float) -> *GrassField {
+    f = grass_field_create(x0, z0, size_x, size_z, texels_per_metre)
+    if f == null { return null }
+    f.engine = e as ptr
+    k = 0
+    while k < LODS {
+        engine.engine_add_model(e, grass_field_model(f, k))
+        k = k + 1
+    }
+    b = engine.behaviour_new("grass", f as ptr)
+    b.late_update = on_late_update
+    engine.engine_add_behaviour(e, b)
+    f.behaviour = b as ptr
+    return f
+}
+
+on_late_update(state: ptr, e: *Engine, delta: float) {
+    f = state as *GrassField
+    cam = engine.engine_camera(e)
+    if cam != null { grass_field_update(f, cam, e.height) }
+}
+
+// The field's models out of the engine, and the field freed with them.
+grass_field_free(e: *Engine, f: *GrassField) {
+    if f == null { return }
+    if f.behaviour != null { engine.engine_remove_behaviour(e, f.behaviour as *Behaviour) }
+    k = 0
+    while k < LODS {
+        engine.engine_remove_model(e, grass_field_model(f, k))
+        k = k + 1
+    }
+    if f.behaviour != null { heap.free(f.behaviour as *Behaviour) }
+    f.behaviour = null
+    grass_field_destroy(f)
+}
+
+// The field and its models freed: for one that was never handed to an
+// engine, or was taken out of its renderer.
+grass_field_destroy(f: *GrassField) {
+    if f == null { return }
+    k = 0
+    while k < LODS {
+        m = grass_field_model(f, k)
+        m.meadow = null
+        core.model_free(m)
+        heap.free((f.meadows as ptr[])[k] as *Meadow)
+        k = k + 1
+    }
+    free(f.models)
+    free(f.meadows)
+    free(f.counts)
+    free(f.heights)
+    free(f.density)
+    free(f.clear)
+    free(f.occupied)
+    free(f.map.pixels)
+    heap.free(f.map)
+    core.frustum_free(f.frustum)
+    heap.free(f)
+}
+
+// Level `k`'s model (0 the nearest), for a program drawing the field itself.
+grass_field_model(f: *GrassField, k: int) -> *Model { return (f.models as ptr[])[k] as *Model }
+
+// The cells level `k` drew from the last update, and the blades they are
+// at most after the coarsest level's thinning (the density and the
+// clearings keep fewer).
+grass_field_cells(f: *GrassField, k: int) -> int { return (f.counts as int[])[k] }
+grass_field_blades(f: *GrassField) -> int {
+    return ((f.counts as int[])[0] + (f.counts as int[])[1]) * BLADES +
+           (((f.counts as int[])[2] * BLADES) as float * f.keep) as int
+}
+
+// The template: BLADES blades, vertex (b, t, side): blade b, t up it, side
+// across it, which meadow_blade makes its cell's blade. The nearest
+// level's blades bend at their middle (five vertices: root pair, middle
+// pair, tip; three triangles); the coarser levels' clumps, a pixel or two
+// wide, are one triangle each, since the vertex stage is most of what the
+// grass costs.
+fn template(bent: bool) -> ptr {
+    mesh = core.mesh_create()
+    up = core.vec3(0.0, 1.0, 0.0)
+    b = 0
+    while b < BLADES {
+        x = b as float
+        r0 = core.mesh_push_vertex(mesh, core.vec3(x, 0.0, 0.0 - 1.0), 0.0, 0.0, up)
+        r1 = core.mesh_push_vertex(mesh, core.vec3(x, 0.0, 1.0), 0.0, 0.0, up)
+        if bent {
+            m0 = core.mesh_push_vertex(mesh, core.vec3(x, 0.5, 0.0 - 1.0), 0.0, 0.0, up)
+            m1 = core.mesh_push_vertex(mesh, core.vec3(x, 0.5, 1.0), 0.0, 0.0, up)
+            top = core.mesh_push_vertex(mesh, core.vec3(x, 1.0, 0.0), 0.0, 0.0, up)
+            core.mesh_push_triangle(mesh, r0, r1, m0)
+            core.mesh_push_triangle(mesh, r1, m1, m0)
+            core.mesh_push_triangle(mesh, m0, m1, top)
+        } else {
+            tip = core.mesh_push_vertex(mesh, core.vec3(x, 1.0, 0.0), 0.0, 0.0, up)
+            core.mesh_push_triangle(mesh, r0, r1, tip)
+        }
+        b = b + 1
+    }
+    return mesh
+}
+
+// ── The map ─────────────────────────────────────────────────────────────
+
+texel_x(f: *GrassField, x: float) -> int {
+    t = ((x - f.x0) / f.size_x * (f.tx as float)) as int
+    if x < f.x0 { t = 0 - 1 }
+    return t
+}
+
+texel_z(f: *GrassField, z: float) -> int {
+    t = ((z - f.z0) / f.size_z * (f.tz as float)) as int
+    if z < f.z0 { t = 0 - 1 }
+    return t
+}
+
+// Texel (i, j)'s centre in the world.
+centre_x(f: *GrassField, i: int) -> float { return f.x0 + ((i as float) + 0.5) * f.size_x / (f.tx as float) }
+centre_z(f: *GrassField, j: int) -> float { return f.z0 + ((j as float) + 0.5) * f.size_z / (f.tz as float) }
+
+// The map's texels from (i0, j0) to (i1, j1) written again from the
+// heights, the density and the clearings, and the finest cells over them
+// asked again whether they have grass. A change of height range writes
+// every texel, since each height is a share of it.
+fn rebuild(f: *GrassField, i0: int, j0: int, i1: int, j1: int) {
+    heights = f.heights as float[]
+    lo = heights[0]
+    hi = heights[0]
+    k = 1
+    while k < f.tx * f.tz {
+        if heights[k] < lo { lo = heights[k] }
+        if heights[k] > hi { hi = heights[k] }
+        k = k + 1
+    }
+    range = hi - lo
+    if range < 0.001 { range = 0.001 }
+    a = i0
+    b = j0
+    c = i1
+    d = j1
+    if lo != f.height_min || range != f.height_range {
+        a = 0
+        b = 0
+        c = f.tx - 1
+        d = f.tz - 1
+    }
+    f.height_min = lo
+    f.height_range = range
+    if a < 0 { a = 0 }
+    if b < 0 { b = 0 }
+    if c > f.tx - 1 { c = f.tx - 1 }
+    if d > f.tz - 1 { d = f.tz - 1 }
+    density = f.density as byte[]
+    clear = f.clear as byte[]
+    j = b
+    while j <= d {
+        i = a
+        while i <= c {
+            at = j * f.tx + i
+            h = ((heights[at] - lo) / range * 65535.0 + 0.5) as int
+            if h < 0 { h = 0 }
+            if h > 65535 { h = 65535 }
+            mem.set_byte(f.map.pixels, at * 4, h / 256)
+            mem.set_byte(f.map.pixels, at * 4 + 1, h % 256)
+            mem.set_byte(f.map.pixels, at * 4 + 2, density[at] as int)
+            taken = 0
+            if clear[at] as int != 0 { taken = 255 }
+            mem.set_byte(f.map.pixels, at * 4 + 3, taken)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    f.map.serial = f.map.serial + 1
+    occupancy(f, a, b, c, d)
+    f.stale = true
+}
+
+// Whether each finest cell over texels (a, b)..(c, d) has a texel that
+// grows grass: one with none is not streamed at all.
+fn occupancy(f: *GrassField, a: int, b: int, c: int, d: int) {
+    cx0 = ((centre_x(f, a) - f.x0) / CELL) as int - 1
+    cz0 = ((centre_z(f, b) - f.z0) / CELL) as int - 1
+    cx1 = ((centre_x(f, c) - f.x0) / CELL) as int + 1
+    cz1 = ((centre_z(f, d) - f.z0) / CELL) as int + 1
+    if cx0 < 0 { cx0 = 0 }
+    if cz0 < 0 { cz0 = 0 }
+    if cx1 > f.cells_x - 1 { cx1 = f.cells_x - 1 }
+    if cz1 > f.cells_z - 1 { cz1 = f.cells_z - 1 }
+    density = f.density as byte[]
+    clear = f.clear as byte[]
+    cz = cz0
+    while cz <= cz1 {
+        cx = cx0
+        while cx <= cx1 {
+            // The texels under the cell, a texel's margin round it (a blade's
+            // root reads the map bilinearly).
+            i0 = texel_x(f, f.x0 + (cx as float) * CELL) - 1
+            i1 = texel_x(f, f.x0 + ((cx + 1) as float) * CELL) + 1
+            j0 = texel_z(f, f.z0 + (cz as float) * CELL) - 1
+            j1 = texel_z(f, f.z0 + ((cz + 1) as float) * CELL) + 1
+            if i0 < 0 { i0 = 0 }
+            if j0 < 0 { j0 = 0 }
+            if i1 > f.tx - 1 { i1 = f.tx - 1 }
+            if j1 > f.tz - 1 { j1 = f.tz - 1 }
+            grows = 0
+            j = j0
+            while j <= j1 && grows == 0 {
+                i = i0
+                while i <= i1 {
+                    at = j * f.tx + i
+                    if density[at] as int > 0 && clear[at] as int == 0 {
+                        grows = 1
+                        break
+                    }
+                    i = i + 1
+                }
+                j = j + 1
+            }
+            mem.set_byte(f.occupied, cz * f.cells_x + cx, grows)
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+}
+
+// The ground under the field from the models given (ae3d.scatter's ground:
+// every triangle as it stands, the highest kept), sampled at the map's
+// resolution; a texel no model covers keeps its height.
+grass_field_heights_from(f: *GrassField, models: ptr) {
+    cell = f.size_x / (f.tx as float)
+    g = scatter.ground_new(models, cell)
+    if g == null { return }
+    heights = f.heights as float[]
+    j = 0
+    while j < f.tz {
+        i = 0
+        while i < f.tx {
+            x = centre_x(f, i)
+            z = centre_z(f, j)
+            if scatter.ground_covers(g, x, z) { heights[j * f.tx + i] = scatter.ground_height(g, x, z) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    scatter.ground_free(g)
+    rebuild(f, 0, 0, f.tx - 1, f.tz - 1)
+}
+
+// The ground from a function of (x, z), handed `context`: a heightfield's.
+grass_field_set_height_fn(f: *GrassField, height: fn(ptr, float, float) -> float, context: ptr) {
+    heights = f.heights as float[]
+    j = 0
+    while j < f.tz {
+        i = 0
+        while i < f.tx {
+            heights[j * f.tx + i] = height(context, centre_x(f, i), centre_z(f, j))
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, 0, 0, f.tx - 1, f.tz - 1)
+}
+
+// The ground from `values`, float[w * h] heights over the field's
+// rectangle (row j at z0 + (j + 0.5) / h of its depth), sampled to the map.
+grass_field_set_heights(f: *GrassField, values: ptr, w: int, h: int) {
+    if values == null || w <= 0 || h <= 0 { return }
+    src = values as float[]
+    heights = f.heights as float[]
+    j = 0
+    while j < f.tz {
+        i = 0
+        while i < f.tx {
+            si = (((i as float) + 0.5) / (f.tx as float) * (w as float)) as int
+            sj = (((j as float) + 0.5) / (f.tz as float) * (h as float)) as int
+            if si > w - 1 { si = w - 1 }
+            if sj > h - 1 { sj = h - 1 }
+            heights[j * f.tx + i] = src[sj * w + si]
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, 0, 0, f.tx - 1, f.tz - 1)
+}
+
+// How densely grass grows, from `values`, byte[w * h] over the field's
+// rectangle as grass_field_set_heights reads its heights: 0 none, 255 every
+// blade a cell holds.
+grass_field_set_density(f: *GrassField, values: ptr, w: int, h: int) {
+    if values == null || w <= 0 || h <= 0 { return }
+    j = 0
+    while j < f.tz {
+        i = 0
+        while i < f.tx {
+            si = (((i as float) + 0.5) / (f.tx as float) * (w as float)) as int
+            sj = (((j as float) + 0.5) / (f.tz as float) * (h as float)) as int
+            if si > w - 1 { si = w - 1 }
+            if sj > h - 1 { sj = h - 1 }
+            mem.set_byte(f.density, j * f.tx + i, mem.get_byte(values, sj * w + si))
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, 0, 0, f.tx - 1, f.tz - 1)
+}
+
+// The density within `radius` of (x, z) set to `amount` (0..1).
+grass_field_paint_density(f: *GrassField, x: float, z: float, radius: float, amount: float) {
+    value = (amount * 255.0 + 0.5) as int
+    if value < 0 { value = 0 }
+    if value > 255 { value = 255 }
+    i0 = texel_x(f, x - radius)
+    i1 = texel_x(f, x + radius)
+    j0 = texel_z(f, z - radius)
+    j1 = texel_z(f, z + radius)
+    a, b, c, d = clamped(f, i0, j0, i1, j1)
+    j = b
+    while j <= d {
+        i = a
+        while i <= c {
+            dx = centre_x(f, i) - x
+            dz = centre_z(f, j) - z
+            if dx * dx + dz * dz <= radius * radius { mem.set_byte(f.density, j * f.tx + i, value) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, i0, j0, i1, j1)
+}
+
+// Clearing layer `layer` (0..7) laid over the rectangle (x0, z0)-(x1, z1).
+grass_field_clear_rect(f: *GrassField, layer: int, x0: float, z0: float, x1: float, z1: float) {
+    if layer < 0 || layer >= CLEAR_LAYERS { return }
+    i0 = texel_x(f, x0)
+    i1 = texel_x(f, x1)
+    j0 = texel_z(f, z0)
+    j1 = texel_z(f, z1)
+    a, b, c, d = clamped(f, i0, j0, i1, j1)
+    j = b
+    while j <= d {
+        i = a
+        while i <= c {
+            x = centre_x(f, i)
+            z = centre_z(f, j)
+            if x >= x0 && x <= x1 && z >= z0 && z <= z1 { lay(f, i, j, layer) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, i0, j0, i1, j1)
+}
+
+// Clearing layer `layer` laid within `radius` of (x, z): a pond, a tree's foot.
+grass_field_clear_circle(f: *GrassField, layer: int, x: float, z: float, radius: float) {
+    if layer < 0 || layer >= CLEAR_LAYERS { return }
+    i0 = texel_x(f, x - radius)
+    i1 = texel_x(f, x + radius)
+    j0 = texel_z(f, z - radius)
+    j1 = texel_z(f, z + radius)
+    a, b, c, d = clamped(f, i0, j0, i1, j1)
+    j = b
+    while j <= d {
+        i = a
+        while i <= c {
+            dx = centre_x(f, i) - x
+            dz = centre_z(f, j) - z
+            if dx * dx + dz * dz <= radius * radius { lay(f, i, j, layer) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, i0, j0, i1, j1)
+}
+
+// Clearing layer `layer` laid along the segment (ax, az)-(bx, bz), `width`
+// metres across: a path, a road.
+grass_field_clear_line(f: *GrassField, layer: int, ax: float, az: float, bx: float, bz: float, width: float) {
+    if layer < 0 || layer >= CLEAR_LAYERS { return }
+    half = width * 0.5
+    lo_x = ax
+    hi_x = bx
+    if bx < ax {
+        lo_x = bx
+        hi_x = ax
+    }
+    lo_z = az
+    hi_z = bz
+    if bz < az {
+        lo_z = bz
+        hi_z = az
+    }
+    i0 = texel_x(f, lo_x - half)
+    i1 = texel_x(f, hi_x + half)
+    j0 = texel_z(f, lo_z - half)
+    j1 = texel_z(f, hi_z + half)
+    dx = bx - ax
+    dz = bz - az
+    length2 = dx * dx + dz * dz
+    a, b, c, d = clamped(f, i0, j0, i1, j1)
+    j = b
+    while j <= d {
+        i = a
+        while i <= c {
+            px = centre_x(f, i) - ax
+            pz = centre_z(f, j) - az
+            t = 0.0
+            if length2 > 0.0 { t = (px * dx + pz * dz) / length2 }
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+            ex = px - dx * t
+            ez = pz - dz * t
+            if ex * ex + ez * ez <= half * half { lay(f, i, j, layer) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    rebuild(f, i0, j0, i1, j1)
+}
+
+// Clearing layer `layer` lifted wherever it was laid: the paths moved, a
+// building pulled down.
+grass_field_lift(f: *GrassField, layer: int) {
+    if layer < 0 || layer >= CLEAR_LAYERS { return }
+    keep = 255 - (1 << layer)
+    n = f.tx * f.tz
+    k = 0
+    while k < n {
+        mem.set_byte(f.clear, k, (mem.get_byte(f.clear, k)) & keep)
+        k = k + 1
+    }
+    rebuild(f, 0, 0, f.tx - 1, f.tz - 1)
+}
+
+fn lay(f: *GrassField, i: int, j: int, layer: int) {
+    at = j * f.tx + i
+    mem.set_byte(f.clear, at, mem.get_byte(f.clear, at) | (1 << layer))
+}
+
+// The texels (i0, j0)-(i1, j1) clamped to the map.
+fn clamped(f: *GrassField, i0: int, j0: int, i1: int, j1: int) -> (int, int, int, int) {
+    a = i0
+    b = j0
+    c = i1
+    d = j1
+    if a < 0 { a = 0 }
+    if b < 0 { b = 0 }
+    if c > f.tx - 1 { c = f.tx - 1 }
+    if d > f.tz - 1 { d = f.tz - 1 }
+    return a, b, c, d
+}
+
+// The ground's height, the density and whether a clearing takes the ground
+// at (x, z), as the map holds them (its texel's).
+grass_field_height_at(f: *GrassField, x: float, z: float) -> float {
+    at = texel_at(f, x, z)
+    if at < 0 { return 0.0 }
+    return (f.heights as float[])[at]
+}
+
+grass_field_density_at(f: *GrassField, x: float, z: float) -> float {
+    at = texel_at(f, x, z)
+    if at < 0 { return 0.0 }
+    return (mem.get_byte(f.density, at) as float) / 255.0
+}
+
+grass_field_cleared_at(f: *GrassField, x: float, z: float) -> bool {
+    at = texel_at(f, x, z)
+    if at < 0 { return false }
+    return mem.get_byte(f.clear, at) != 0
+}
+
+fn texel_at(f: *GrassField, x: float, z: float) -> int {
+    i = texel_x(f, x)
+    j = texel_z(f, z)
+    if i < 0 || j < 0 || i >= f.tx || j >= f.tz { return 0 - 1 }
+    return j * f.tx + i
+}
+
+// ── The look ────────────────────────────────────────────────────────────
+
+// Blades `height` metres tall on average (each 0.6 to 1.4 of it) and
+// `width` wide at the root, as stiff in the wind as `stiffness` (1 an
+// ordinary blade; ae3d.core's SWAY_GRASS).
+grass_field_set_blades(f: *GrassField, height: float, width: float, stiffness: float) {
+    f.blade_height = height
+    f.blade_width = width
+    f.stiffness = stiffness
+    if f.stiffness < 0.05 { f.stiffness = 0.05 }
+}
+
+// The tints the ground's colour is multiplied by at a blade's root and its
+// tip, and how much blades differ from each other (0 alike, 0.5 by a
+// quarter either way).
+grass_field_set_colours(f: *GrassField, root: Vec3, tip: Vec3, variation: float) {
+    f.root = root
+    f.tip = tip
+    f.variation = variation
+}
+
+// The ground's colour the grass takes, and its texture spread over the
+// field's rectangle ("" for none: the colour alone).
+grass_field_set_ground(f: *GrassField, r: float, g: float, b: float, texture_path: string) {
+    k = 0
+    while k < LODS {
+        m = grass_field_model(f, k)
+        core.model_set_diffuse(m, r, g, b)
+        if texture_path != "" { core.model_set_texture(m, texture_path) }
+        k = k + 1
+    }
+}
+
+// Where the blades start shortening into the ground and where they are gone.
+grass_field_set_fade(f: *GrassField, start: float, end: float) {
+    f.fade_start = start
+    f.fade_end = end
+    if f.fade_end <= f.fade_start { f.fade_end = f.fade_start + 1.0 }
+    f.stale = true
+}
+
+// How wide on the screen, in pixels, a blade must be for a cell to be drawn
+// at a finer level: higher is cheaper and coarser.
+grass_field_set_lod_pixels(f: *GrassField, pixels: float) {
+    f.lod_pixels = pixels
+    if f.lod_pixels < 0.1 { f.lod_pixels = 0.1 }
+    f.stale = true
+}
+
+// The most blades the field draws, however much of it is in view: past
+// it the levels are coarsened -- fewer, wider clumps from nearer in --
+// and, with every cell at the coarsest, that level thinned, until the
+// blades fit. What the grass costs is the pixels its blades are shaded at,
+// which follow the blades: docs/wind-and-grass.md has the measured cost.
+grass_field_set_budget(f: *GrassField, blades: int) {
+    f.budget = blades
+    if f.budget < BLADES { f.budget = BLADES }
+    f.stale = true
+}
+
+// The blade width in pixels the last update drew the levels at: the field's
+// lod_pixels, or coarser where the budget asked.
+grass_field_lod_drawn(f: *GrassField) -> float { return f.drawn_pixels }
+
+// ── The cells in view ───────────────────────────────────────────────────
+
+// The cells `cam` sees, each at its level, streamed to the three models
+// (`screen_height` pixels tall: what a blade measures on the screen), and
+// every level's uniforms as they stand. Nothing is sent when the camera has
+// not moved and the field has not changed.
+grass_field_update(f: *GrassField, cam: *Camera, screen_height: int) {
+    write_meadows(f)
+    if update_streams(f, cam, screen_height) { write_meadows(f) }
+}
+
+// The streams made again where the view or the field changed: true then.
+fn update_streams(f: *GrassField, cam: *Camera, screen_height: int) -> bool {
+    // What a metre at a metre's distance measures on the screen, in pixels.
+    pixel = (2.0 * core.tan_of(core.deg_to_rad(cam.fov) * 0.5)) / ((screen_height as float) + 0.0001)
+    moved = core.v3_len(core.v3_sub(cam.position, f.seen_at)) > 0.25 ||
+            core.v3_dot(cam.front, f.seen_front) < 0.9999 || pixel != f.seen_pixel
+    if !moved && !f.stale { return false }
+    f.seen_at = cam.position
+    f.seen_front = cam.front
+    f.seen_pixel = pixel
+    f.stale = false
+    core.camera_fill_frustum(cam, f.frustum)
+    // Within the budget: the levels coarsened until the blades in view fit
+    // it, so what the grass costs is bounded wherever the camera is.
+    f.keep = 1.0
+    wide = f.lod_pixels
+    stream(f, cam, pixel, wide)
+    tries = 0
+    while cells_blades(f) > f.budget && tries < 8 && coarser_possible(f) {
+        over = core.sqrt_of((cells_blades(f) as float) / (f.budget as float))
+        if over < 1.2 { over = 1.2 }
+        before = cells_blades(f)
+        wide = wide * over
+        stream(f, cam, pixel, wide)
+        tries = tries + 1
+        // Only NEAR's blades left finer: coarsening has done what it can.
+        if cells_blades(f) >= before { break }
+    }
+    f.drawn_pixels = wide
+    // Still over it with every cell at the coarsest level: that level
+    // thinned, its clumps kept at random, so what the grass covers -- and
+    // what it costs, the pixels it is shaded at -- stays the budget's.
+    finer = ((f.counts as int[])[0] + (f.counts as int[])[1]) * BLADES
+    coarse = (f.counts as int[])[2] * BLADES
+    if finer + coarse > f.budget && coarse > 0 {
+        f.keep = ((f.budget - finer) as float) / (coarse as float)
+        if f.keep < 0.05 { f.keep = 0.05 }
+    }
+    return true
+}
+
+// The blades the cells hold, before the coarsest level's thinning.
+fn cells_blades(f: *GrassField) -> int {
+    return ((f.counts as int[])[0] + (f.counts as int[])[1] + (f.counts as int[])[2]) * BLADES
+}
+
+// Whether a finer level is still drawn anywhere: coarsening has more to do.
+fn coarser_possible(f: *GrassField) -> bool { return (f.counts as int[])[0] + (f.counts as int[])[1] > 0 }
+
+// The cells in view, each at the level whose blade is at least `wide`
+// pixels there, into the streams.
+fn stream(f: *GrassField, cam: *Camera, pixel: float, wide: float) {
+    // The furthest each finer level is drawn: where its blade is `wide`,
+    // and never nearer than NEAR (twice it for the middle level): however
+    // the budget coarsens the field, what is at a walker's feet is blades.
+    reach0 = f.blade_width * WIDTHS[0] / (pixel * wide)
+    reach1 = f.blade_width * WIDTHS[1] / (pixel * wide)
+    if reach0 < NEAR { reach0 = NEAR }
+    if reach1 < NEAR * 2.0 { reach1 = NEAR * 2.0 }
+    k = 0
+    while k < LODS {
+        (f.counts as int[])[k] = 0
+        k = k + 1
+    }
+    coarse = CELL * 4.0
+    // The field's coarse cells within the fade of the camera.
+    lo_x = cam.position.x - f.fade_end
+    hi_x = cam.position.x + f.fade_end
+    lo_z = cam.position.z - f.fade_end
+    hi_z = cam.position.z + f.fade_end
+    if lo_x < f.x0 { lo_x = f.x0 }
+    if lo_z < f.z0 { lo_z = f.z0 }
+    if hi_x > f.x0 + f.size_x { hi_x = f.x0 + f.size_x }
+    if hi_z > f.z0 + f.size_z { hi_z = f.z0 + f.size_z }
+    if hi_x <= lo_x || hi_z <= lo_z {
+        send_streams(f)
+        return
+    }
+    ax = ((lo_x - f.x0) / coarse) as int
+    az = ((lo_z - f.z0) / coarse) as int
+    bx = ((hi_x - f.x0) / coarse) as int
+    bz = ((hi_z - f.z0) / coarse) as int
+    cz = az
+    while cz <= bz {
+        cx = ax
+        while cx <= bx {
+            cell(f, cam, 2, f.x0 + (cx as float) * coarse, f.z0 + (cz as float) * coarse, reach0, reach1)
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+    send_streams(f)
+}
+
+// The cell of level `level` with its corner at (x, z): out if the camera
+// cannot see it, past the fade, or with no grass in it; drawn at its level
+// where a finer one's blades would be under lod_pixels there; its four
+// quarters asked again otherwise.
+fn cell(f: *GrassField, cam: *Camera, level: int, x: float, z: float, reach0: float, reach1: float) {
+    size = CELL * ((1 << level) as float)
+    if !grows_in(f, x, z, size) { return }
+    mid_y = f.height_min + f.height_range * 0.5
+    centre = core.vec3(x + size * 0.5, mid_y, z + size * 0.5)
+    radius = size * 0.7072 + f.height_range * 0.5 + f.blade_height * 1.4
+    if !core.frustum_sphere_visible(f.frustum, centre, radius) { return }
+    away = core.v3_len(core.v3_sub(centre, cam.position)) - radius
+    if away > f.fade_end { return }
+    finer = reach1
+    if level == 1 { finer = reach0 }
+    if level == 0 || away > finer {
+        emit(f, level, x, z, size)
+        return
+    }
+    half = size * 0.5
+    cell(f, cam, level - 1, x, z, reach0, reach1)
+    cell(f, cam, level - 1, x + half, z, reach0, reach1)
+    cell(f, cam, level - 1, x, z + half, reach0, reach1)
+    cell(f, cam, level - 1, x + half, z + half, reach0, reach1)
+}
+
+// Whether any finest cell under the square (x, z, size) grows grass.
+fn grows_in(f: *GrassField, x: float, z: float, size: float) -> bool {
+    a = ((x - f.x0) / CELL + 0.5) as int
+    b = ((z - f.z0) / CELL + 0.5) as int
+    n = (size / CELL + 0.5) as int
+    j = b
+    while j < b + n {
+        i = a
+        while i < a + n {
+            if i >= 0 && j >= 0 && i < f.cells_x && j < f.cells_z && mem.get_byte(f.occupied, j * f.cells_x + i) != 0 {
+                return true
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return false
+}
+
+// The cell into its level's stream: a point at its corner, its size its
+// scale.
+fn emit(f: *GrassField, level: int, x: float, z: float, size: float) {
+    m = grass_field_model(f, level)
+    count = (f.counts as int[])[level]
+    if count >= geometry.inst_count(m.instances) {
+        grown = count * 2
+        if grown < 64 { grown = 64 }
+        _e = core.model_enable_instancing(m, grown)
+    }
+    p = geometry.inst_point_data(m.instances) as f32[]
+    at = count * POINT_FLOATS
+    p[at] = x as f32
+    p[at + 1] = f.height_min as f32
+    p[at + 2] = z as f32
+    p[at + 3] = size as f32
+    (f.counts as int[])[level] = count + 1
+}
+
+fn send_streams(f: *GrassField) {
+    k = 0
+    while k < LODS {
+        m = grass_field_model(f, k)
+        core.model_set_instance_draw_count(m, (f.counts as int[])[k])
+        core.model_recalculate_bounds(m)
+        k = k + 1
+    }
+}
+
+// Every level's uniforms (ae3d.shaders.lit's Draw meadow_*) as the field
+// stands: written every update, since they are a few floats.
+fn write_meadows(f: *GrassField) {
+    k = 0
+    while k < LODS {
+        g = (f.meadows as ptr[])[k] as *Meadow
+        g.field = Vec4 { x: f.x0, y: f.z0, z: 1.0 / f.size_x, w: 1.0 / f.size_z }
+        g.heights = Vec4 { x: f.height_min, y: f.height_range, z: f.tx as float, w: f.tz as float }
+        g.blade = Vec4 { x: f.blade_height, y: f.blade_width, z: f.stiffness, w: BLADES as float }
+        keep = 1.0
+        if k == LODS - 1 { keep = f.keep }
+        g.lod = Vec4 { x: CELL * ((1 << k) as float), y: WIDTHS[k], z: keep, w: k as float }
+        g.fade = Vec4 { x: f.fade_start, y: f.fade_end, z: 0.0, w: 0.0 }
+        g.root = Vec4 { x: f.root.x, y: f.root.y, z: f.root.z, w: f.variation }
+        g.tip = Vec4 { x: f.tip.x, y: f.tip.y, z: f.tip.z, w: 0.0 }
+        k = k + 1
+    }
+}

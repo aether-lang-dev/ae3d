@@ -38,18 +38,85 @@ static_assert(__builtin_offsetof(Wounds, data) == 16, "Wounds.data: std140");
 static_assert(__builtin_offsetof(Wounds, layers) == 1552, "Wounds.layers: std140");
 static_assert(__builtin_offsetof(Wounds, core) == 1616, "Wounds.core: std140");
 
+struct DrawMaterial {
+    packed_float3 diffuse;
+    char ae_pad0[4];
+    packed_float3 specular;
+    float metallic;
+    float roughness;
+    float exposure;
+    float alpha;
+    float cutout;
+    float normal_strength;
+    float tile_breakup;
+    float tile_rotation;
+    float variation;
+    float variation_scale;
+    float detail_scale;
+    float detail_strength;
+    float detail_fade;
+    float fire;
+    float triplanar;
+    float soft;
+    float glitter;
+    float glitter_grains;
+    float glitter_strength;
+    float embers;
+    float ember_cover;
+    float ember_glow;
+    int blend;
+    float reflectivity;
+    int normal_map;
+    packed_float3 emissive;
+    int emissive_map;
+};
+static_assert(sizeof(DrawMaterial) == 144, "DrawMaterial: std140");
+static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
+static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
+static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
+static_assert(__builtin_offsetof(DrawMaterial, roughness) == 32, "DrawMaterial.roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, exposure) == 36, "DrawMaterial.exposure: std140");
+static_assert(__builtin_offsetof(DrawMaterial, alpha) == 40, "DrawMaterial.alpha: std140");
+static_assert(__builtin_offsetof(DrawMaterial, cutout) == 44, "DrawMaterial.cutout: std140");
+static_assert(__builtin_offsetof(DrawMaterial, normal_strength) == 48, "DrawMaterial.normal_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, tile_breakup) == 52, "DrawMaterial.tile_breakup: std140");
+static_assert(__builtin_offsetof(DrawMaterial, tile_rotation) == 56, "DrawMaterial.tile_rotation: std140");
+static_assert(__builtin_offsetof(DrawMaterial, variation) == 60, "DrawMaterial.variation: std140");
+static_assert(__builtin_offsetof(DrawMaterial, variation_scale) == 64, "DrawMaterial.variation_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, detail_scale) == 68, "DrawMaterial.detail_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, detail_strength) == 72, "DrawMaterial.detail_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, detail_fade) == 76, "DrawMaterial.detail_fade: std140");
+static_assert(__builtin_offsetof(DrawMaterial, fire) == 80, "DrawMaterial.fire: std140");
+static_assert(__builtin_offsetof(DrawMaterial, triplanar) == 84, "DrawMaterial.triplanar: std140");
+static_assert(__builtin_offsetof(DrawMaterial, soft) == 88, "DrawMaterial.soft: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glitter) == 92, "DrawMaterial.glitter: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glitter_grains) == 96, "DrawMaterial.glitter_grains: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glitter_strength) == 100, "DrawMaterial.glitter_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, embers) == 104, "DrawMaterial.embers: std140");
+static_assert(__builtin_offsetof(DrawMaterial, ember_cover) == 108, "DrawMaterial.ember_cover: std140");
+static_assert(__builtin_offsetof(DrawMaterial, ember_glow) == 112, "DrawMaterial.ember_glow: std140");
+static_assert(__builtin_offsetof(DrawMaterial, blend) == 116, "DrawMaterial.blend: std140");
+static_assert(__builtin_offsetof(DrawMaterial, reflectivity) == 120, "DrawMaterial.reflectivity: std140");
+static_assert(__builtin_offsetof(DrawMaterial, normal_map) == 124, "DrawMaterial.normal_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, emissive) == 128, "DrawMaterial.emissive: std140");
+static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMaterial.emissive_map: std140");
+
 struct DrawBlock {
-    char ae_pad0[512];
+    char ae_pad0[384];
+    DrawMaterial material;
+    char ae_pad1[128];
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2208, "DrawBlock: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 512, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 576, "DrawBlock.wounds: std140");
+static_assert(sizeof(DrawBlock) == 2352, "DrawBlock: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 720, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
     float3 BindPos [[user(locn0)]];
     float ClipLimb [[user(locn1)]];
+    float2 fragTexCoord [[user(locn2)]];
 };
 
 static float ae3d_shaders_lit_clip_hash(float3 p_in) {
@@ -108,15 +175,21 @@ static float ae3d_shaders_lit_wound_depth(float3 p, constant Wounds& wounds) {
 
 fragment void ae_lit_depth_fragment(
     ae_lit_depth_in ae_in [[stage_in]],
-    constant DrawBlock& ae_set0 [[buffer(0)]]) {
+    constant DrawBlock& ae_set0 [[buffer(0)]],
+    texture2d<float> colour_map [[texture(0)]], sampler ae_smp_colour_map [[sampler(0)]]) {
     float3 BindPos = ae_in.BindPos;
     float ClipLimb = ae_in.ClipLimb;
+    float2 fragTexCoord = ae_in.fragTexCoord;
+    constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
     constant Wounds& wounds = ae_set0.wounds;
     if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
         discard_fragment();
     }
     if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos, wounds) < wounds.core) {
+        discard_fragment();
+    }
+    if (material.cutout > 0.0 && colour_map.sample(ae_smp_colour_map, fragTexCoord).w < material.cutout) {
         discard_fragment();
     }
     // kept

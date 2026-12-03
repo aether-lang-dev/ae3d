@@ -2,6 +2,35 @@
 #include <metal_stdlib>
 using namespace metal;
 static inline float3x3 ae_mat3(float4x4 m) { return float3x3(m[0].xyz, m[1].xyz, m[2].xyz); }
+static inline float2 ae_mod(float2 x, float y) { return x - y * floor(x / y); }
+
+struct WorldLight {
+    packed_float3 position;
+    char ae_pad0[4];
+    packed_float3 colour;
+    float intensity;
+    float temperature;
+    int kind;
+    char ae_pad1[8];
+    packed_float3 direction;
+    float constant_;
+    float linear;
+    float quadratic;
+    float cos_outer;
+    float cos_inner;
+};
+static_assert(sizeof(WorldLight) == 80, "WorldLight: std140");
+static_assert(__builtin_offsetof(WorldLight, position) == 0, "WorldLight.position: std140");
+static_assert(__builtin_offsetof(WorldLight, colour) == 16, "WorldLight.colour: std140");
+static_assert(__builtin_offsetof(WorldLight, intensity) == 28, "WorldLight.intensity: std140");
+static_assert(__builtin_offsetof(WorldLight, temperature) == 32, "WorldLight.temperature: std140");
+static_assert(__builtin_offsetof(WorldLight, kind) == 36, "WorldLight.kind: std140");
+static_assert(__builtin_offsetof(WorldLight, direction) == 48, "WorldLight.direction: std140");
+static_assert(__builtin_offsetof(WorldLight, constant_) == 60, "WorldLight.constant_: std140");
+static_assert(__builtin_offsetof(WorldLight, linear) == 64, "WorldLight.linear: std140");
+static_assert(__builtin_offsetof(WorldLight, quadratic) == 68, "WorldLight.quadratic: std140");
+static_assert(__builtin_offsetof(WorldLight, cos_outer) == 72, "WorldLight.cos_outer: std140");
+static_assert(__builtin_offsetof(WorldLight, cos_inner) == 76, "WorldLight.cos_inner: std140");
 
 struct Draw {
     float4x4 model;
@@ -17,9 +46,20 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
-    char ae_pad0[8];
+    int sway_mode;
+    char ae_pad0[4];
+    float4 sway;
+    int meadow;
+    char ae_pad1[12];
+    float4 meadow_field;
+    float4 meadow_heights;
+    float4 meadow_blade;
+    float4 meadow_lod;
+    float4 meadow_fade;
+    float4 meadow_root;
+    float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 240, "Draw: std140");
+static_assert(sizeof(Draw) == 384, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -33,6 +73,16 @@ static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
 static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
 static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
 static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
+static_assert(__builtin_offsetof(Draw, sway_mode) == 232, "Draw.sway_mode: std140");
+static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
+static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 288, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 304, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 320, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 336, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 352, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 368, "Draw.meadow_tip: std140");
 
 struct Cut {
     int on;
@@ -95,23 +145,140 @@ static_assert(sizeof(Skin) == 10752, "Skin: std140");
 static_assert(__builtin_offsetof(Skin, bones) == 0, "Skin.bones: std140");
 static_assert(__builtin_offsetof(Skin, prev_rows) == 6144, "Skin.prev_rows: std140");
 
+struct DrawMaterial {
+    packed_float3 diffuse;
+    char ae_pad0[4];
+    packed_float3 specular;
+    float metallic;
+    float roughness;
+    float exposure;
+    float alpha;
+    float cutout;
+    float normal_strength;
+    float tile_breakup;
+    float tile_rotation;
+    float variation;
+    float variation_scale;
+    float detail_scale;
+    float detail_strength;
+    float detail_fade;
+    float fire;
+    float triplanar;
+    float soft;
+    float glitter;
+    float glitter_grains;
+    float glitter_strength;
+    float embers;
+    float ember_cover;
+    float ember_glow;
+    int blend;
+    float reflectivity;
+    int normal_map;
+    packed_float3 emissive;
+    int emissive_map;
+};
+static_assert(sizeof(DrawMaterial) == 144, "DrawMaterial: std140");
+static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
+static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
+static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
+static_assert(__builtin_offsetof(DrawMaterial, roughness) == 32, "DrawMaterial.roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, exposure) == 36, "DrawMaterial.exposure: std140");
+static_assert(__builtin_offsetof(DrawMaterial, alpha) == 40, "DrawMaterial.alpha: std140");
+static_assert(__builtin_offsetof(DrawMaterial, cutout) == 44, "DrawMaterial.cutout: std140");
+static_assert(__builtin_offsetof(DrawMaterial, normal_strength) == 48, "DrawMaterial.normal_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, tile_breakup) == 52, "DrawMaterial.tile_breakup: std140");
+static_assert(__builtin_offsetof(DrawMaterial, tile_rotation) == 56, "DrawMaterial.tile_rotation: std140");
+static_assert(__builtin_offsetof(DrawMaterial, variation) == 60, "DrawMaterial.variation: std140");
+static_assert(__builtin_offsetof(DrawMaterial, variation_scale) == 64, "DrawMaterial.variation_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, detail_scale) == 68, "DrawMaterial.detail_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, detail_strength) == 72, "DrawMaterial.detail_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, detail_fade) == 76, "DrawMaterial.detail_fade: std140");
+static_assert(__builtin_offsetof(DrawMaterial, fire) == 80, "DrawMaterial.fire: std140");
+static_assert(__builtin_offsetof(DrawMaterial, triplanar) == 84, "DrawMaterial.triplanar: std140");
+static_assert(__builtin_offsetof(DrawMaterial, soft) == 88, "DrawMaterial.soft: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glitter) == 92, "DrawMaterial.glitter: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glitter_grains) == 96, "DrawMaterial.glitter_grains: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glitter_strength) == 100, "DrawMaterial.glitter_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, embers) == 104, "DrawMaterial.embers: std140");
+static_assert(__builtin_offsetof(DrawMaterial, ember_cover) == 108, "DrawMaterial.ember_cover: std140");
+static_assert(__builtin_offsetof(DrawMaterial, ember_glow) == 112, "DrawMaterial.ember_glow: std140");
+static_assert(__builtin_offsetof(DrawMaterial, blend) == 116, "DrawMaterial.blend: std140");
+static_assert(__builtin_offsetof(DrawMaterial, reflectivity) == 120, "DrawMaterial.reflectivity: std140");
+static_assert(__builtin_offsetof(DrawMaterial, normal_map) == 124, "DrawMaterial.normal_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, emissive) == 128, "DrawMaterial.emissive: std140");
+static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMaterial.emissive_map: std140");
+
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    char ae_pad0[12];
+    packed_float3 shadow_direction;
+    float cloud_cover;
+    packed_float3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    char ae_pad1[12];
+    float4 wind;
+    float4 wind_clock;
+    float4 wind_drift;
+    float4 cloud_shadow;
+    float4 cloud_drift;
+};
+static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
+static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
+static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
+static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
+static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
+static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
+static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
+static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
+static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
+static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
+static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
+static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+
 struct DrawBlock {
     Draw draw;
-    char ae_pad0[272];
+    DrawMaterial material;
+    char ae_pad0[128];
     Cut cut;
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 13072, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 13216, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 512, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2320, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2464, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;
 };
 static_assert(sizeof(CameraBlock) == 272, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
+
+struct WorldBlock {
+    WorldState world;
+};
+static_assert(sizeof(WorldBlock) == 1456, "WorldBlock: std140");
+static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
 
 struct ae_lit_plain_vertex_in {
     float3 inPosition [[attribute(0)]];
@@ -143,6 +310,15 @@ struct ae_lit_plain_vertex_out {
     float3 FlipNext [[user(locn12)]];
 };
 
+struct Blade {
+    float3 at;
+    float3 root;
+    float height;
+    float3 normal;
+    float2 uv;
+    float3 tint;
+};
+
 static float ae3d_shaders_lit_clip_joint_on(float joint, constant Cut& cut) {
     int j = int((joint + 0.5));
     int word = j < 32 ? cut.joints0 : (j < 64 ? cut.joints1 : cut.joints2);
@@ -161,10 +337,157 @@ static float4x4 ae3d_shaders_lit_prev_bone(float joint, constant Skin& skin) {
     return transpose(float4x4(skin.prev_rows[j], skin.prev_rows[j + 1], skin.prev_rows[j + 2], float4(float3(0.0, 0.0, 0.0), 1.0)));
 }
 
+static float ae3d_shaders_lit_cloud_hash(float3 p) {
+    uint vx = uint(int(floor(p.x)));
+    uint vy = uint(int(floor(p.y)));
+    uint vz = uint(int(floor(p.z)));
+    vx = vx * 0x5F356495;
+    vy = vy * uint(-482951495);
+    vz = vz * uint(-1496170881);
+    uint n5 = (vx ^ vy ^ vz) * 0x5F356495;
+    n5 = n5 ^ n5 >> 16u;
+    n5 = n5 * 0x7FEB352D;
+    n5 = n5 ^ n5 >> 15u;
+    n5 = n5 * uint(-2073254261);
+    n5 = n5 ^ n5 >> 16u;
+    return float(n5) * (1.0 / 4294967296.0);
+}
+
+static float ae3d_shaders_lit_cloud_noise2(float2 x, float period, float seed) {
+    float2 i = floor(x);
+    float2 f0 = fract(x);
+    float2 f = f0 * f0 * (float2(3.0) - f0 * 2.0);
+    float2 i0 = ae_mod(i, period);
+    float2 i1 = ae_mod(i + float2(1.0), period);
+    float a = ae3d_shaders_lit_cloud_hash(float3(i0.x, i0.y, seed));
+    float b = ae3d_shaders_lit_cloud_hash(float3(i1.x, i0.y, seed));
+    float c = ae3d_shaders_lit_cloud_hash(float3(i0.x, i1.y, seed));
+    float d = ae3d_shaders_lit_cloud_hash(float3(i1.x, i1.y, seed));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static float ae3d_shaders_lit_wind_push(float2 at, float2 drift, constant WorldState& world) {
+    if (world.wind.z <= 0.0) {
+        return 0.0;
+    }
+    float gust = ae3d_shaders_lit_cloud_noise2((at - drift) * (1.0 / 16.0), 6144.0, 91.0);
+    return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
+}
+
+static float3 ae3d_shaders_lit_wind_sway(float3 p, float3 origin, int mode, float4 sway, float cutout, float t, float2 drift, constant WorldState& world) {
+    if (mode == 0 || world.wind.z <= 0.0) {
+        return float3(0.0);
+    }
+    float2 dir = float2(world.wind.x, world.wind.y);
+    float2 across = float2(0.0 - world.wind.y, world.wind.x);
+    float push = ae3d_shaders_lit_wind_push(origin.xz, drift, world) / max(sway.x, 0.05);
+    float phase = ae3d_shaders_lit_cloud_hash(float3(floor(origin.x * 8.0), floor(origin.z * 8.0), 17.0)) * 6.2831853;
+    float reach = max(sway.y, 0.01);
+    float rise = max(p.y - origin.y, 0.0);
+    float h = min(rise / reach, 1.5);
+    if (mode == 1) {
+        float bend = h * h * push * reach * 0.06;
+        float lean = bend * (1.0 + 0.3 * sin(t * (6.283185307179586 * 225.0 / 1024.0) + phase));
+        float side = bend * 0.25 * sin(t * (6.283185307179586 * 317.0 / 1024.0) + phase * 1.7);
+        float leafy = 0.2 + 0.8 * step(0.0001, cutout);
+        float outward = min(length(p.xz - origin.xz) / (reach * 0.35), 1.0);
+        float flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward);
+        float spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3;
+        float3 shake = float3(sin(t * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(t * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(t * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter;
+        float drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1);
+        return float3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake;
+    } else if (mode == 2) {
+        float tip = h * h;
+        float lean = min(push * 0.5, 0.9) * reach * tip * (0.75 + 0.25 * sin(t * (6.283185307179586 * 921.0 / 1024.0) + phase + dot(origin.xz, dir) * 0.35));
+        float drop = lean * lean * 0.5 / max(rise, reach * 0.1);
+        return float3(dir.x * lean, 0.0 - drop, dir.y * lean);
+    }
+    float away = length(p - origin);
+    float w = min(away / reach, 1.0);
+    float stream = 0.15 * push * reach * w;
+    float ripple = 0.07 * reach * w * (0.3 + push) * sin(away * (6.2831853 / max(reach * 0.6, 0.05)) - t * (6.283185307179586 * 1638.0 / 1024.0) + phase);
+    return float3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple);
+}
+
+static float4 ae3d_shaders_lit_blade_hash(float cx, float cz, float b) {
+    uint vx = uint(int(cx));
+    uint vy = uint(int(cz));
+    uint vz = uint(int(b));
+    vx = vx * 0x5F356495;
+    vy = vy * uint(-482951495);
+    vz = vz * uint(-1496170881);
+    uint n = (vx ^ vy ^ vz) * 0x5F356495;
+    n = n ^ n >> 16u;
+    n = n * 0x7FEB352D;
+    n = n ^ n >> 15u;
+    n = n * uint(-2073254261);
+    n = n ^ n >> 16u;
+    return float4(float3(float((n & 255u)) + 0.5, float((n >> 8u & 255u)) + 0.5, float((n >> 16u & 255u)) + 0.5), float((n >> 24u)) + 0.5) * (1.0 / 256.0);
+}
+
+static float4 ae3d_shaders_lit_field_texel(int x, int y, int w, int h, texture2d<float> field_map, sampler ae_smp_field_map) {
+    float4 c = field_map.read(uint2(int2(clamp(x, 0, w - 1), clamp(y, 0, h - 1))), 0);
+    return float4(float3((c.x * 65280.0 + c.y * 255.0) / 65535.0, c.z, c.w), 0.0);
+}
+
+static float4 ae3d_shaders_lit_field_at(float2 uv, float2 texels, texture2d<float> field_map, sampler ae_smp_field_map) {
+    int w = int(texels.x);
+    int h = int(texels.y);
+    float px = uv.x * texels.x - 0.5;
+    float py = uv.y * texels.y - 0.5;
+    float x0 = floor(px);
+    float y0 = floor(py);
+    float fx = px - x0;
+    float fy = py - y0;
+    int ix = int(x0);
+    int iy = int(y0);
+    float4 a = ae3d_shaders_lit_field_texel(ix, iy, w, h, field_map, ae_smp_field_map);
+    float4 b = ae3d_shaders_lit_field_texel(ix + 1, iy, w, h, field_map, ae_smp_field_map);
+    float4 c = ae3d_shaders_lit_field_texel(ix, iy + 1, w, h, field_map, ae_smp_field_map);
+    float4 d = ae3d_shaders_lit_field_texel(ix + 1, iy + 1, w, h, field_map, ae_smp_field_map);
+    return mix(mix(a, b, fx), mix(c, d, fx), fy);
+}
+
+static Blade ae3d_shaders_lit_meadow_blade(float4 cell, float3 inPosition, constant Draw& draw, constant Eye& eye, texture2d<float> field_map, sampler ae_smp_field_map) {
+    float b = floor(inPosition.x + 0.5);
+    float t = inPosition.y;
+    float side = inPosition.z;
+    float cx = floor(cell.x / cell.w + 0.5);
+    float cz = floor(cell.z / cell.w + 0.5);
+    float4 r = ae3d_shaders_lit_blade_hash(cx, cz, b);
+    float r1 = r.x;
+    float r2 = r.y;
+    float r3 = r.z;
+    float r4 = r.w;
+    float r5 = fract(r1 * 7.13 + r4 * 5.31);
+    float2 root_xz = float2(cell.x + r1 * cell.w, cell.z + r2 * cell.w);
+    float2 uv = float2((root_xz.x - draw.meadow_field.x) * draw.meadow_field.z, (root_xz.y - draw.meadow_field.y) * draw.meadow_field.w);
+    float inside = step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
+    float4 ground = ae3d_shaders_lit_field_at(uv, float2(draw.meadow_heights.z, draw.meadow_heights.w), field_map, ae_smp_field_map);
+    float ground_y = draw.meadow_heights.x + ground.x * draw.meadow_heights.y;
+    float3 root = float3(root_xz.x, ground_y, root_xz.y);
+    float alive = inside * step(r3, ground.y * draw.meadow_lod.z) * (1.0 - step(0.5, ground.z));
+    float near = 1.0 - smoothstep(draw.meadow_fade.x, draw.meadow_fade.y, distance(eye.position, root));
+    float tall = draw.meadow_blade.x * (0.6 + 0.8 * r4) * near * alive * (1.0 - ground.z);
+    float wide = draw.meadow_blade.y * draw.meadow_lod.y * (0.7 + 0.6 * r5) * alive;
+    float turn = fract(r1 * 7.13 + r2 * 3.71) * 6.2831853;
+    float2 facing = float2(cos(turn), sin(turn));
+    float2 across = float2(0.0 - facing.y, facing.x);
+    float lean = tall * (0.1 + 0.3 * r4) * t * t * (1.0 + 1.25 * draw.meadow_lod.w);
+    float half_width = wide * 0.5 * (1.0 - t);
+    float3 at = float3(root.x + across.x * side * half_width + facing.x * lean, ground_y + t * tall, root.z + across.y * side * half_width + facing.y * lean);
+    float3 normal = normalize(float3(facing.x * 0.6, 1.0, facing.y * 0.6));
+    float shade = 1.0 + (r5 - 0.5) * draw.meadow_root.w;
+    float3 tint = mix(draw.meadow_root.xyz, draw.meadow_tip.xyz, t) * shade;
+    return Blade{at, root, max(tall, 0.01), normal, uv, tint};
+}
+
 vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     ae_lit_plain_vertex_in ae_in [[stage_in]],
     constant DrawBlock& ae_set0 [[buffer(0)]],
-    constant CameraBlock& ae_set1 [[buffer(1)]]) {
+    constant CameraBlock& ae_set1 [[buffer(1)]],
+    constant WorldBlock& ae_set2 [[buffer(2)]],
+    texture2d<float> field_map [[texture(0)]], sampler ae_smp_field_map [[sampler(0)]]) {
     ae_lit_plain_vertex_out ae_out;
     float3 inPosition = ae_in.inPosition;
     float2 inTexCoord = ae_in.inTexCoord;
@@ -174,9 +497,11 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     float inOcclusion = ae_in.inOcclusion;
     float4 instanceExtras = ae_in.instanceExtras;
     constant Draw& draw = ae_set0.draw;
+    constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
     constant Skin& skin = ae_set0.skin;
     constant Eye& eye = ae_set1.eye;
+    constant WorldState& world = ae_set2.world;
     float clip_limb = ae3d_shaders_lit_clip_limb_of(float4(0.0), float4(0.0), draw, cut);
     float2 mask_uv = float2(-1.0).x < -0.5 ? inTexCoord : float2(-1.0);
     float4x4 model_matrix0 = draw.instanced != 0 ? (draw.model * instanceModel) : draw.model;
@@ -240,12 +565,34 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     if (draw.instanced != 0 && draw.points != 0) {
         prev_model_matrix = model_matrix;
     }
-    float3 frag_pos = (model_matrix * posed).xyz;
+    float3 frag_pos0 = (model_matrix * posed).xyz;
+    float3 frag_pos = frag_pos0;
+    float4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
+    float4 clip_now = clip_now0;
+    float4 clip_prev0 = ((eye.prev_view_projection * prev_model_matrix) * posed_prev);
+    float4 clip_prev = clip_prev0;
+    if (draw.sway_mode != 0) {
+        frag_pos = frag_pos0 + ae3d_shaders_lit_wind_sway(frag_pos0, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.x, world.wind_drift.xy, world);
+        clip_now = (eye.view_projection * float4(frag_pos, 1.0));
+        float3 was = (prev_model_matrix * posed_prev).xyz;
+        float3 was_swayed = was + ae3d_shaders_lit_wind_sway(was, prev_model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.y, float2(world.wind_drift.z, world.wind_drift.w), world);
+        clip_prev = (eye.prev_view_projection * float4(was_swayed, 1.0));
+    }
     float3 normal_out = normalize((ae_mat3(model_matrix) * posed_normal));
     float3 instance_colour = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
     float4 light_space = (draw.light_space * float4(frag_pos, 1.0));
-    float4 clip_now = ((eye.view_projection * model_matrix) * posed);
-    float4 clip_prev = ((eye.prev_view_projection * prev_model_matrix) * posed_prev);
+    if (draw.meadow != 0) {
+        Blade blade = ae3d_shaders_lit_meadow_blade(instanceModel[0], inPosition, draw, eye, field_map, ae_smp_field_map);
+        float4 bend = float4(float3(draw.meadow_blade.z, blade.height, 0.0), 0.0);
+        frag_pos = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_clock.x, world.wind_drift.xy, world);
+        float3 was_at = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_clock.y, float2(world.wind_drift.z, world.wind_drift.w), world);
+        clip_now = (eye.view_projection * float4(frag_pos, 1.0));
+        clip_prev = (eye.prev_view_projection * float4(was_at, 1.0));
+        normal_out = blade.normal;
+        tex_coord = blade.uv;
+        instance_colour = blade.tint;
+        light_space = (draw.light_space * float4(frag_pos, 1.0));
+    }
     ae_out.ae_position = clip_now;
     ae_out.fragTexCoord = tex_coord;
     ae_out.Normal = normal_out;
