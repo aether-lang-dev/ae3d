@@ -105,13 +105,16 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 9, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 10, in the module's
 header): the eye's view and lens, its tone mapping (none, three.js's
-NeutralToneMapping or its ACESFilmicToneMapping) and fog, the lights
+NeutralToneMapping or its ACESFilmicToneMapping) and fog (its Fog or
+FogExp2), the lights
 (ambient, a hemisphere, up to four directional, two spot and two point
 lights, two of them casting shadows or projecting maps), the textures that are new since
-(image files, decoded by `ae3d.picture` in the batch's own process, read
-flipped or held at their edges as three.js's flipY and wrapping ask), each
+(image files, decoded by `ae3d.picture` in the batch's own process, or
+RGBA pixels as they are, three.js's DataTexture and a CanvasTexture's
+pixels; read flipped or held at their edges as three.js's flipY and
+wrapping ask), each
 draw's world matrix, material, map, alpha map and alpha test, normal,
 roughness, metalness, occlusion and emissive maps, and shadow
 flags, and the meshes that are
