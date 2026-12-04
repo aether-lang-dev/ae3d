@@ -82,6 +82,16 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int sway_mode;
+    vec4 sway;
+    int meadow;
+    vec4 meadow_field;
+    vec4 meadow_heights;
+    vec4 meadow_blade;
+    vec4 meadow_lod;
+    vec4 meadow_fade;
+    vec4 meadow_root;
+    vec4 meadow_tip;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;

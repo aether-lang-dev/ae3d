@@ -38,6 +38,33 @@ through Vulkan and OpenGL and holds them to 0.7% of channels differing. A suite 
 itself with a message where there is none, and says so rather than
 passing.
 
+### Vulkan gates; OpenGL reports (#1129)
+
+ae3d is Vulkan only for now, with DirectX and Metal next; OpenGL gets no
+work and gates nothing. `AE3D_BACKENDS` keeps a run to one backend --
+`vulkan` or `opengl`, both when unset (`platform.backend_on`): the
+offscreen OpenGL context, the Vulkan device and every suite that starts
+an engine on OpenGL ask it, and a suite runs whatever its other backend
+checks. `ci.sh` runs a suite that touches OpenGL twice under
+`AE3D_CI_GL=report` (the default): on Vulkan alone, which gates, and on
+OpenGL, whose failures are printed as `gl` lines and counted apart in
+the summary, never failing the run. `AE3D_CI_GL=gate` holds OpenGL to the
+gate as before.
+
+- `test_backend_parity` holds the two renderers to each other, so its
+  reported run (and its run under the validation layer) takes both.
+- The editor's round trip through a scene file gates on Vulkan; its
+  OpenGL runs and the driver's report.
+- The leak check runs on Vulkan.
+- These suites check OpenGL alone and only report until they are moved to
+  Vulkan with OpenGL's removal: test_batch, test_blackhole,
+  test_crowd_ecs, test_crowd_render_scale, test_depth_clear,
+  test_engine_shadows, test_gltf_crowd, test_hierarchy,
+  test_instance_colours, test_instance_positions, test_lights,
+  test_model_mesh, test_offscreen, test_readback_buffers, test_render,
+  test_shading_knobs,
+  test_shadow_batches, test_weather.
+
 Every suite that spreads work over the job pool runs at one thread and at
 the machine's count, and the answer has to be the same.
 

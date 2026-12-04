@@ -1,0 +1,212 @@
+# Wind, grass and cloud shadows
+
+A ground that moves: one wind over the world (#1142) that trees, grass,
+banners and laundry sway in; a dense ground cover of blades made on the GPU
+(#1141); and cloud shadows at the ground's scale that the wind carries
+across a top-down view (#1127). `examples/living_ground.ae` has all three:
+
+    ./build.sh examples/living_ground.ae && ./build/living_ground
+    AE3D_LIVING_NEAR=1 ./build/living_ground      # from a walker's height
+    AE3D_LIVING_GRASS=0 ./build/living_ground     # without the grass
+
+## The wind
+
+```
+engine.engine_set_wind(e, 1.0, 0.35, 9.0, 0.7)   // toward (x, z), m/s, gustiness 0..1
+core.model_set_sway(tree, core.SWAY_TREE, 1.0, 7.0)    // mode, stiffness, height in metres
+core.model_set_sway(banner, core.SWAY_CLOTH, 1.0, 2.0)
+core.model_set_sway(reeds, core.SWAY_GRASS, 0.8, 1.2)
+```
+
+- **The field.** `engine_set_wind(e, x, z, strength, gustiness)`: the way it
+  blows on the ground (made unit), its speed in metres a second (0 calm, 5 a
+  breeze, 10 a fresh wind, 20 a gale), and its gustiness: 0 a steady push, 1
+  gusts from calm to twice the mean. The gusts are a value noise of 16 m
+  cells carried down the wind at its speed, so a gust is seen crossing a
+  field and a wood. `engine_wind_strength`, `engine_wind_gustiness` and
+  `engine_wind_direction` read it back. Its clock is the engine's frame
+  (`core.wind_advance`): a held or paused frame stands still, and a program
+  driving its own loop calls `core.wind_advance(seconds)` itself.
+  `core.wind_set_clock(t)` puts it at a moment (tests, replays).
+- **A model's sway.** `core.model_set_sway(m, mode, stiffness, height_ref)`:
+  - `SWAY_TREE`: the trunk bent from its foot, its top furthest; its leaves --
+    any surface whose material is an alpha cutout (`model_set_cutout`, glTF
+    `MASK`) -- flutter on top of it, the more the higher and the further out
+    from the trunk. A tree whose trunk and leaf cards are two models gives
+    both the same sway: they bend together.
+  - `SWAY_GRASS`: bent at the tip, still at the root, never past nine tenths
+    of its height.
+  - `SWAY_CLOTH`: streaming from the model's origin -- put it at a banner's
+    pole top or a line's peg -- with a ripple running out along it. Give the
+    mesh rows to bend (a banner of 8 by 12 quads, not two triangles).
+  - `stiffness` divides the push: 1 an ordinary tree, 3 a stiff one, 0.5 a
+    whippy one. `height_ref` is the height in metres above the origin the
+    bending is measured against: the tree's height, a blade's, a banner's
+    length.
+  - It is measured in the world from each copy's own origin, so an instanced
+    wood sways copy by copy, each at its own phase. `SWAY_NONE` stands still.
+- **Every pass alike.** The sway is one function, `wind_sway` in
+  `ae3d.shaders.lit`, run in the vertex stage of the camera's pass, the depth
+  prepass, the sun's cascades, the lamps' faces and the pick, on Vulkan and
+  OpenGL, so a tree's shadow and its depth are where its leaves are. Last
+  frame's sway, from last frame's clock, is its motion vector: the temporal
+  pass reprojects a swaying tree as it moves. A swaying model counts as
+  moving for a lamp face's static layer, stays out of the ray-traced
+  shadows' static structure (its shadow is the map's), and merges into a
+  batch only with models that sway alike.
+- **Saved.** The wind is the scene's Environment (`wind heading`, `wind
+  strength`, `wind gustiness`); a model's sway is written with it in the
+  scene file (`"sway": {"mode": "tree", "stiffness": 1, "height": 7}`). Over
+  the agent channel: `render.set` with `wind_strength`, `wind` (`[x, z]`)
+  and `wind_gustiness`.
+- **What it costs.** `benchmarks/bench_cutout.ae`'s wood (400 trees of 900
+  cutout leaf cards, 720,000 leaf triangles, 2560x1440, M1 Pro, Vulkan,
+  median of 60 frames): the scene pass 25.44 ms swaying against 25.46 ms
+  still, the shadow pass 5.20 against 5.02 ms -- within a run's spread; the
+  sway is a few dozen instructions a vertex.
+  `tests/test_wind.ae` draws a swaying pole and the same pole bent on the
+  CPU by the same function, standing still: not a pixel differs, on either
+  renderer, under the cascades, under a lamp's faces and with the prepass on
+  and off; its motion vector is the wind's move to 0.3 px.
+
+It is the one wind of the world. The weather (`ae3d.weather`) blows its rain,
+snow and dust down it: `weather_set_wind(w, direction, speed)` sets it as
+`engine_set_wind` does (its gustiness kept), and the Weather component's wind
+heading and speed are its rows. A world with no wind set is calm, and its
+rain falls straight. The sky's clouds drift down it too, at their own pace
+(`engine_set_clouds(e, cover, speed)`: 1 is about 3 m/s, as fast as they went
+when they kept a heading of their own), the weather tile, their shape, their
+puffs and their eroded edges carried alike and repeating where the drift wraps
+at the 24 km tile; the ground's cloud shadows (below) go at the wind's own
+speed.
+
+## Grass
+
+```
+f = grass.grass_field_new(e, -100.0, -100.0, 200.0, 200.0, 2.0)   // corner, size, texels a metre
+grass.grass_field_heights_from(f, ground_models)                  // or grass_field_set_height_fn / _set_heights
+grass.grass_field_set_ground(f, 0.30, 0.44, 0.15, "ground_colour.png")
+grass.grass_field_clear_line(f, grass.CLEAR_PATHS, ax, az, bx, bz, 3.0)
+grass.grass_field_clear_rect(f, grass.CLEAR_BUILDINGS, x0, z0, x1, z1)
+grass.grass_field_clear_circle(f, grass.CLEAR_WATER, x, z, radius)
+grass.grass_field_lift(f, grass.CLEAR_PATHS)                      // the paths moved: lay them again
+...
+grass.grass_field_free(e, f)
+```
+
+- **What it is.** Nothing of a blade is stored. A field is a map over its
+  rectangle -- `texels_per_metre` a metre, each the ground's height (two
+  bytes), how dense the grass grows and whether a clearing takes it -- and
+  the cells in view, streamed each frame from the engine's late update to
+  three models, one a level of detail, whose mesh is a template of 128
+  blades. The vertex stage of every pass (`meadow_blade`) makes each
+  template vertex its cell's blade: where its root falls, how tall and wide,
+  which way it faces and leans, the ground under it from the map, its tint
+  from root to tip, and its sway in the wind (as `SWAY_GRASS`). So a field of
+  a million blades is its map and three draws. A program drawing the field
+  itself makes it with `grass_field_create`, adds `grass_field_model(f, k)`
+  for k = 0..2 to its renderer and calls `grass_field_update(f, cam,
+  screen_height)` each frame.
+- **The ground.** `grass_field_heights_from(f, models)` samples the ground
+  models given (every triangle as it stands, the highest kept);
+  `grass_field_set_height_fn(f, fn(ctx, x, z) -> float, ctx)` takes a
+  heightfield's function; `grass_field_set_heights(f, floats, w, h)` a grid.
+- **Density.** `grass_field_set_density(f, bytes, w, h)` (0 none, 255 every
+  blade a cell holds) over the field's rectangle, and
+  `grass_field_paint_density(f, x, z, radius, amount)`.
+- **Clearings.** Eight layers (`CLEAR_PATHS`, `CLEAR_BUILDINGS`,
+  `CLEAR_WATER` and five of the game's own) laid with `grass_field_clear_line`
+  (a path `width` metres across), `_rect` and `_circle`, and lifted whole with
+  `grass_field_lift(f, layer)`. A texel is cleared while any layer takes it;
+  a blade is gone where its root's clearing is more than half and shorter
+  toward a clearing's edge. A change uploads the map again in the frame it is
+  made (a few hundred kilobytes for a 200 m field at two texels a metre).
+  `grass_field_cleared_at`, `_density_at` and `_height_at` read the map back.
+- **Colour.** The field's material colour times its texture spread over the
+  field's rectangle (`grass_field_set_ground(f, r, g, b, path)`, `""` for
+  none), times the tint from root to tip with blades differing by
+  `variation` (`grass_field_set_colours(f, root, tip, variation)`).
+  `grass_field_set_blades(f, height, width, stiffness)`: 0.45 m, 0.06 m and 1
+  by default.
+- **Levels of detail.** Cells of 2 m, 4 m and 8 m, each of 128 blades: four
+  times fewer a square metre at each step out, each four times wider, so the
+  clumps far off cover the ground the blades near do. A cell is drawn at the
+  finest level whose blade is at least `lod_pixels` wide on the screen where
+  the cell is (1 by default, `grass_field_set_lod_pixels`), so a camera 170 m
+  up draws clumps and one at head height blades, with no distances to tune.
+  The nearest level's blades bend at their middle; the coarser levels'
+  clumps are a triangle each, and they lie over further at each level out
+  (their lean times 1, 2.25 and 3.5): a clump standing up covers a sliver of
+  the ground seen from above, and the coarsest level is what a builder's
+  camera sees of the whole field. Past `fade_start` the blades shorten into the
+  ground, gone by `fade_end` (240 m and 300 m, `grass_field_set_fade`).
+- **The budget.** `grass_field_set_budget(f, blades)`, 64,000 by default:
+  past it the levels are coarsened, never within 12 m of the camera, and with
+  every cell at the coarsest that level is thinned at random until the
+  blades fit. What the grass costs is the pixels its blades are shaded at,
+  which follow the blades; `grass_field_blades(f)` and `grass_field_cells(f,
+  k)` say what the last update drew.
+- **Shadows.** All three levels receive them; only the nearest casts (a
+  blade's shadow further off is under a pixel). Every level goes through the
+  depth prepass, so the blades a pixel has many of are lit once there.
+- **Shading.** A blade is lit by what a blade needs and no more: its tint
+  over the ground's colour, every light wrapped round it and let through it
+  where it stands against the light (no specular), the key light's shadow
+  and the clouds', the sky's light, the lamps of its cell and the air
+  (`draw.meadow` in ae3d.shaders.lit, the same branch in the ray-traced
+  shader). Blades are thin, and a thin triangle shades every pixel of each
+  2x2 quad it touches: lit through the scene's whole surface model, 64,000
+  blades cost 2.6 ms where they cost 1.0 ms now.
+- **Saved.** A field's models are not written to a scene file: the program
+  makes the field again from its own map.
+
+`benchmarks/bench_grass.ae` times a 200 m field over a ground plane under a
+sun with shadows, in a gusty wind, at 2560x1440 on an M1 Pro (Vulkan through
+MoltenVK; it skips on a software rasteriser), each frame whole, the field's models in and out of the
+renderer in alternating blocks, the fastest block of six; Vulkan at 1x MSAA
+(a game drawing under TAA) and 4x (`AE3D_MSAA`):
+
+| view | blades | Vulkan 1x | Vulkan 4x |
+|---|---|---|---|
+| builder, 170 m off at 45 degrees (the whole field), budget 16,000 | 16,000 | 0.67 ms | 1.34 ms |
+| the same, budget 32,000 | 32,000 | 0.89 ms | 1.88 ms |
+| the same, budget 64,000 (the default) | 64,000 | 1.02 ms | 2.57 ms |
+| walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | -0.42 ms | 0.59 ms |
+
+From a walker's height the field costs less than the bare ground it hides:
+its blades are lit for less than the ground's surface model, and through the
+prepass a covered pixel of ground is never lit.
+
+`tests/test_grass.ae` holds the map's heights to the centimetre, the
+clearings to their shapes and layers, the levels to what a blade measures,
+the budget, a still camera sending nothing again, the blade's root to its
+cell and its ground, a cleared root growing nothing, and on both renderers
+the field drawing over the ground, a pad cleared at run time showing the
+ground, the nearest level's shadows, the prepass on and off alike and the
+two renderers covering alike.
+
+## Cloud shadows at the ground's scale
+
+```
+engine.engine_set_cloud_shadows(e, 40.0, 0.5, 0.4, 0.6)   // metres, cover, softness, strength
+```
+
+The sky's own cloud shadow is cells of hundreds of metres to kilometres: one
+tint over a builder's 200 m view. `engine_set_cloud_shadows(e, scale_m,
+coverage, softness, strength)` shades the ground with a pattern of its own,
+cells of `scale_m` metres (20 to 80 for a top-down or isometric camera),
+`coverage` of the sky clouded, edges `softness` soft, the sun darkened by
+`strength` under them, carried down the wind (`engine_set_wind`) at its
+speed; projected along the sun, so a roof and the ground under its eave share
+a cloud. It is a lookup in the lit pixel shader on both renderers, no
+geometry, and needs no clouds drawn in the sky; 0 metres turns it off and the
+sky's own clouds shade the ground as before. Kept in the scene file as the
+Environment's `cloud shadow scale`, `cover`, `softness` and `strength`, and
+set over the agent channel by `render.set`'s `cloud_shadows` (`[metres,
+cover, softness, strength]`).
+
+`tests/test_cloud_shadows.ae` holds the shaded share to the cover, the cells
+to their size, the darkening to the strength and the pattern to the drift
+the wind gives it, and on both renderers a 200 m ground seen from above one
+tint without them and patched with them, the two renderers shading the same
+patches.

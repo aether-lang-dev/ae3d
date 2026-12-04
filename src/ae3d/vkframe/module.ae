@@ -89,7 +89,7 @@ exports (
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     render_scale, set_taa, taa, taa_history, set_ssr, ssr, set_ssr_params, ssr_road_height, ssr_strength, set_ssao, ssao, ssao_radius,
     ssao_intensity, occlusion_pass, mark_sky_done, mark_opaque_done, mark_occlusion_done,
-    prepass_available, prepass_begin, prepass_end, prepass_over, set_prepassable, set_capture_bypass, default_texture,
+    prepass_available, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_failed, dlss_camera, clip_correct,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
@@ -1441,6 +1441,10 @@ set_emissive_map(handle: int) { g_emissive_map = handle }
 // The pose bank the draws after this are posed from, as a float texture's
 // handle, or zero for none. A crowd draw is a skinned draw with a bank bound.
 set_pose_bank(handle: int) { g_pose_bank = handle }
+// A grass field's map (#1141), the draw's auxiliary image in place of a
+// pose bank for a grass draw; 0 for every other draw.
+var g_field_map = 0
+set_field_map(handle: int) { g_field_map = handle }
 // The damage mask the next draws bind at 9 (#544): a texture handle, or 0.
 set_damage_mask(handle: int) { g_damage_mask = handle }
 set_face_culling(on: bool) {
@@ -1451,7 +1455,9 @@ set_screen_quad(handle: int) { g_screen_quad = handle }
 
 // The draw's set for `texture`, with the camera depth as the sets bind it.
 set_now(texture: int) -> ptr {
-    return vkdesc.set_for(g_frame, texture, g_normal_map, g_pose_bank, g_default_texture, vktargets.camdepth_view(),
+    aux = g_pose_bank
+    if g_field_map > 0 { aux = g_field_map }
+    return vkdesc.set_for(g_frame, texture, g_normal_map, aux, g_default_texture, vktargets.camdepth_view(),
                           vktargets.camdepth_sampler(), g_damage_mask, g_emissive_map)
 }
 
@@ -1597,6 +1603,7 @@ set_first_instance(first: int) { g_first_instance = first }
 var g_prepass_on = false           // the prepass's draws are being recorded
 var g_prepassed = false            // the lit opaque draws after a prepass
 var g_prepassable = false          // the draw being recorded is one the prepass takes
+var g_prepass_cutout = false       // and it cuts holes by its colour's alpha (#1185)
 
 // Whether this device has the prepass's pipelines.
 prepass_available() -> bool { return vkpipes.prepass(0) != null && vkpipes.scene_after(0) != null }
@@ -1638,9 +1645,21 @@ prepass_end() {
 prepass_over() {
     g_prepassed = false
     g_prepassable = false
+    g_prepass_cutout = false
 }
 
 set_prepassable(on: bool) { g_prepassable = on }
+
+// Whether the prepassed draw cuts holes by its colour's alpha (#1185): its
+// prepass then runs the casters' pixel shader, so only the texels the
+// cutout keeps write depth, and its lit draw after tests against them --
+// overlapping leaf cards are lit once a pixel, as opaque surfaces are. The
+// lit draw still drops a hole's texels: the prepass's depth is a step
+// farther than the surface's (vkpipes), so a hole over something behind it
+// passes the test, and is dropped at the top of the lit shader, before its
+// lighting, at the cost of one texture read.
+set_prepass_cutout(on: bool) { g_prepass_cutout = on }
+cutout_prepass_available() -> bool { return vkpipes.cutout_prepass(0) != null && vkpipes.skinned_cutout_prepass(0) != null }
 
 // The pipeline a lit draw of `handle` takes: by the mesh (skinned or not),
 // the pose bank (a crowd), the instances (points) and the blend state.
@@ -1672,13 +1691,25 @@ pipeline_for(handle: int, points: bool) -> ptr {
         if skinned { after = vkpipes.skinned_after(g_cull) }
         if after != null { return after }
     }
+    if g_prepassed && g_prepassable && points && g_field_map > 0 && vkpipes.points_after() != null {
+        return vkpipes.points_after()
+    }
     return opaque
 }
 
 // The prepass's pipeline for a draw, or none (the draw is not made): only a
 // plain opaque surface the renderer said the prepass takes.
 prepass_pipeline_for(handle: int, points: bool) -> ptr {
-    if !g_prepassable || g_blend || points || g_pose_bank > 0 { return null }
+    if !g_prepassable || g_blend || g_pose_bank > 0 { return null }
+    // A grass field's cells are points, its blades opaque geometry (#1141).
+    if points {
+        if g_field_map > 0 { return vkpipes.points_prepass() }
+        return null
+    }
+    if g_prepass_cutout {
+        if vkmesh.skinned(handle) { return vkpipes.skinned_cutout_prepass(g_cull) }
+        return vkpipes.cutout_prepass(g_cull)
+    }
     if vkmesh.skinned(handle) { return vkpipes.skinned_prepass(g_cull) }
     return vkpipes.prepass(g_cull)
 }
@@ -2276,14 +2307,14 @@ sky_shader() -> *GpuShader {
 sky_capture_shader() -> *GpuShader {
     z = vec3(0.0, 0.0, 0.0)
     s = skydome.sky_capture(Texture { image: null }, Texture { image: null }, Texture3D { image: null },
-                            Texture3D { image: null }, 0, z, z, z, 0.0, z, 0.0, z, 0.0, 0.0, z)
+                            Texture3D { image: null }, 0, z, z, z, 0.0, z, 0.0, z, 0.0, vec2(0.0, 0.0), z)
     _l = gpu.link(gpu.screen_vertex(), s)
     return s
 }
 cloud_shader() -> *GpuShader {
     z = vec3(0.0, 0.0, 0.0)
     s = skydome.cloud(Texture { image: null }, Texture { image: null }, Texture { image: null }, Texture3D { image: null },
-                      Texture3D { image: null }, 0, z, z, z, 0.0, z, 0.0, z, 0.0, 0.0, z, vec2(0.0, 0.0), zero_mat4(),
+                      Texture3D { image: null }, 0, z, z, z, 0.0, z, 0.0, z, 0.0, vec2(0.0, 0.0), z, vec2(0.0, 0.0), zero_mat4(),
                       zero_mat4(), zero_mat4(), 0, 0)
     _l = gpu.link(gpu.screen_vertex(), s)
     return s
@@ -2339,7 +2370,7 @@ sky_values(s: *GpuShader) {
     _o = gpu.set_float_f32(s, "overcast", sky + SKY_OVERCAST)
     _oc = gpu.set_vec3_f32(s, "overcast_colour", sky + SKY_OVERCAST_COLOUR)
     _cv = gpu.set_float_f32(s, "cloud_cover", block + vkscene.OFF_CLOUDCOVER)
-    _ct = gpu.set_float_f32(s, "cloud_time", block + vkscene.OFF_CLOUDTIME)
+    _ct = gpu.set_vec2_f32(s, "cloud_drift", block + vkscene.OFF_CLOUDDRIFT + 8)
     _e = gpu.set_vec3_f32(s, "eye", block + vkscene.OFF_VIEWPOS)
 }
 
@@ -2536,8 +2567,11 @@ shadow_begin() -> bool {
 // A caster's draw into the map: the depth pipeline for its instances (as
 // points), its skin, or its crowd's poses -- a crowd casts from the poses
 // its bank gives each instance, or its shadows would stand in the bind
-// pose under walking figures.
-shadow_draw(handle: int, instances: int, instance_count: int) {
+// pose under walking figures. `texture` is the colour a cutout's holes are
+// read from (0 for a caster with none), and the draw is `index_count`
+// indices from `first_index`, a material group's run, or the whole mesh
+// when the count is negative.
+shadow_draw(handle: int, texture: int, instances: int, instance_count: int, first_index: int, index_count: int) {
     pipeline = vkpipes.shadow()
     if pipeline == null || !g_in_shadow_pass { return }
     if instances_are_points(instances, instance_count) && vkpipes.point_shadow() != null {
@@ -2547,7 +2581,9 @@ shadow_draw(handle: int, instances: int, instance_count: int) {
         if g_pose_bank > 0 && crowd_shadow_pipeline() != null { pipeline = crowd_shadow_pipeline() }
     }
     vkdesc.set_program(vkdesc.PROGRAM_SCENE)
-    draw_pipeline(pipeline, handle, g_default_texture, instances, instance_count)
+    tex = texture
+    if tex == 0 { tex = g_default_texture }
+    draw_pipeline_range(pipeline, handle, tex, instances, instance_count, first_index, index_count)
 }
 
 // The tile of the atlas the next shadow draws land in: `size` texels a side
@@ -4320,7 +4356,7 @@ run_dlss(source: int) -> int {
 // the one they were made from (vkquote.fresh). Their values are set through
 // the scene's blocks, not their cells, so the trees are dropped after.
 lit_fresh() {
-    vs = lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 })
+    vs = lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
     vkquote.fresh(vs, vkspirv.LIT_QUOTED_VERTEX_HASH)
     gpu.shader_free(vs)
     ps = lit.lit_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Surface { shadows: 0 }, Cut { on: 0 },
@@ -4341,26 +4377,26 @@ lit_fresh() {
                           Vec4s { data: null }, Texture { image: null })
     vkquote.fresh(rq, vkspirv.LIT_RQ_QUOTED_HASH)
     gpu.shader_free(rq)
-    pv = lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 })
+    pv = lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
     vkquote.fresh(pv, vkspirv.LIT_PLAIN_QUOTED_HASH)
     gpu.shader_free(pv)
-    dv = lit.lit_depth_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 })
+    dv = lit.lit_depth_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
     vkquote.fresh(dv, vkspirv.LIT_DEPTH_QUOTED_VERTEX_HASH)
     gpu.shader_free(dv)
-    dp = lit.lit_depth_pixel(Cut { on: 0 }, Wounds { count: 0 })
+    dp = lit.lit_depth_pixel(Cut { on: 0 }, Wounds { count: 0 }, DrawMaterial { alpha: 0.0 }, Texture { image: null })
     vkquote.fresh(dp, vkspirv.LIT_DEPTH_QUOTED_HASH)
     gpu.shader_free(dp)
-    dpv = lit.lit_depth_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 })
+    dpv = lit.lit_depth_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
     vkquote.fresh(dpv, vkspirv.LIT_DEPTH_PLAIN_QUOTED_HASH)
     gpu.shader_free(dpv)
-    kv = lit.pick_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 })
+    kv = lit.pick_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 })
     vkquote.fresh(kv, vkspirv.PICK_QUOTED_VERTEX_HASH)
     gpu.shader_free(kv)
     kp = lit.pick_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Cut { on: 0 }, Wounds { count: 0 }, Eye { far: 0.0 },
                         Texture { image: null })
     vkquote.fresh(kp, vkspirv.PICK_QUOTED_HASH)
     gpu.shader_free(kp)
-    kpv = lit.pick_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 })
+    kpv = lit.pick_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 })
     vkquote.fresh(kpv, vkspirv.PICK_PLAIN_QUOTED_HASH)
     gpu.shader_free(kpv)
 }

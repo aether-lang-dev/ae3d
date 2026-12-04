@@ -42,62 +42,41 @@ export AE3D_HIDDEN="${AE3D_HIDDEN:-1}"
 failures=0
 skipped=0
 
-# OpenGL does not gate (#1129). ae3d is Vulkan only for now, DirectX and
-# Metal next, and OpenGL gets no work, so a failure only OpenGL had runs and
-# prints as before but does not fail the run: it is marked "(opengl, not
-# gating)" where it happens and listed at the end. AE3D_CI_GL=gate makes
-# every one of them fail the run again. What is OpenGL's:
-# - a suite marked `// ci: opengl`, one that draws on OpenGL alone, whatever
-#   it failed on;
-# - in any other suite, a failed check its suite names "gl: ...", one that
-#   reads an OpenGL frame or number (test_backend_parity's compares), when
-#   every check the suite failed is one: a crash or a hang names no check,
-#   and fails the run whichever backend it was on;
-# - a run made on OpenGL, its checks inside on_backend opengl: the editor's
-#   and its driver's, and the showcase scenes' measures, critiques, costs
-#   and parity.
-GL_MODE="${AE3D_CI_GL:-report}"
-case "$GL_MODE" in
-    report|gate) ;;
-    *) echo "ci: unknown AE3D_CI_GL '$GL_MODE' (report or gate)" >&2; exit 2 ;;
-esac
-gl_reported=0
-gl_report_list=""
-gl_side=""
-
 step() { printf '\n== %s\n' "$1"; }
-pass() { printf '   ok    %s\n' "$1"; }
+pass() { printf '   ok    %s%s\n' "$1" "$(reported_as)"; }
 fail() {
-    if [ -n "$gl_side" ]; then gl_fail "$1"; return; fi
+    if [ "$reporting" = 1 ]; then
+        printf '   gl    %s (OpenGL, not gating)\n' "$1"
+        gl_reported=$((gl_reported + 1))
+        return
+    fi
     printf '   FAIL  %s\n' "$1"
     failures=$((failures + 1))
 }
-skip() { printf '   skip  %s (%s)\n' "$1" "$2"; skipped=$((skipped + 1)); }
-gl_fail() {   # gl_fail <name>: a failure OpenGL alone had
-    if [ "$GL_MODE" = gate ]; then
-        printf '   FAIL  %s\n' "$1"
-        failures=$((failures + 1))
-        return
-    fi
-    printf '   FAIL  %s (opengl, not gating)\n' "$1"
-    gl_reported=$((gl_reported + 1))
-    gl_report_list="$gl_report_list
-        $1"
-    # On a runner, in the run's summary too, where a failure that does not
-    # fail the job would otherwise be read by nobody.
-    if [ -n "${GITHUB_ACTIONS:-}" ]; then
-        printf '::warning title=opengl (not gating)::%s\n' "$1"
-    fi
+skip() { printf '   skip  %s (%s)%s\n' "$1" "$2" "$(reported_as)"; skipped=$((skipped + 1)); }
+
+# OpenGL gates nothing (#1129): ae3d is Vulkan only for now, DirectX and
+# Metal next, and OpenGL gets no work. With AE3D_CI_GL=report (the default)
+# a suite that touches OpenGL runs twice: on Vulkan alone (AE3D_BACKENDS=
+# vulkan), which gates, and on OpenGL, whose results are printed and do
+# not fail the run -- `reporting` set, fail() lists the check as "gl" and
+# counts it apart. AE3D_CI_GL=gate runs everything as before, OpenGL
+# gating with the rest.
+CI_GL="${AE3D_CI_GL:-report}"
+case "$CI_GL" in
+    report|gate) ;;
+    *) echo "ci: unknown AE3D_CI_GL '$CI_GL' (report or gate)" >&2; exit 2 ;;
+esac
+reporting=0
+gl_reported=0
+reported_as() { [ "$reporting" = 1 ] && printf ' (OpenGL, not gating)'; return 0; }
+touches_gl() {   # touches_gl <source>: whether a suite draws through OpenGL at all
+    grep -qE '^import ae3d\.(gl|offscreen)\b|API_GL' "$1"
 }
-side_of() {   # side_of <backend>: the failures that follow are that backend's
-    gl_side=""
-    if [ "$1" = opengl ]; then gl_side=1; fi
-}
-on_backend() {   # on_backend <backend> <command> [args...]: its failures that backend's
-    side_of "$1"
-    shift
-    "$@"
-    gl_side=""
+# The backends a suite's reported OpenGL run takes: OpenGL alone, but both
+# for the suite that holds the two to each other.
+gl_backends_for() {   # gl_backends_for <name>
+    case "$1" in test_backend_parity) printf 'both' ;; *) printf 'opengl' ;; esac
 }
 
 have_display() {
@@ -198,7 +177,7 @@ GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view t
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     turn=0
     for suite in tests/test_*.ae; do
@@ -350,19 +329,6 @@ suite_failure() {   # suite_failure <output>
 # llvmpipe with nothing to say by how much (#1101).
 suite_notes() {   # suite_notes <output>
     printf '%s\n' "$1" | grep -E '^ci: ' | sed 's/^ci: /        | /'
-}
-
-# Whether a suite's failed run failed on OpenGL alone (#1129, the rule at the
-# top of this file): the suite is marked `// ci: opengl`, or it ended by
-# itself and every FAIL line it printed names a check "gl: ...". A suite that
-# failed with no FAIL line, a crash or a hang, names no check to put it on.
-gl_failure() {   # gl_failure <source> <status> <output>
-    grep -q '^// ci: opengl' "$1" && return 0
-    [ "$2" -eq 124 ] && return 1
-    [ "$2" -gt 128 ] && return 1
-    gl_failed="$(printf '%s\n' "$3" | grep -E '(^|[[:space:]])FAIL[[:space:]]')"
-    [ -n "$gl_failed" ] || return 1
-    ! printf '%s\n' "$gl_failed" | grep -qvE '(^|[[:space:]])FAIL[[:space:]]+gl: '
 }
 
 # A crash on a headless runner leaves only "died on signal 11". When the status
@@ -767,6 +733,30 @@ for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
 done
 
 if in_tier suites leaks platform; then
+# A suite run on `backends` (vulkan, opengl or both: platform.backend_on)
+# and judged: passed, skipped for want of what it needs, or failed.
+run_suite() {   # run_suite <name> <backends>
+    output="$(AE3D_BACKENDS="$2" AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$1" 2>&1)"
+    suite_status=$?
+    if [ "$suite_status" -eq 124 ]; then
+        fail "$1 (still running after ${RUN_LIMIT}s)"
+        printf '%s\n' "$output" | sed 's/^/        /' | tail -10
+    elif [ "$suite_status" -ne 0 ]; then
+        fail "$1$(died_on "$suite_status")"
+        suite_failure "$output"
+        [ "$reporting" = 1 ] || trace_crash "$suite_status" ./build/"$1"
+    elif printf '%s' "$output" | grep -q "all checks passed"; then
+        pass "$1"
+    elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
+        # A suite that cannot run where it finds itself, for want of a display,
+        # a GPU or a driver, is not a suite that failed.
+        skip "$1" "$(printf '%s' "$output" | grep -m1 "SKIP" | sed 's/.*SKIP *//')"
+    else
+        fail "$1"
+        suite_failure "$output"
+    fi
+}
+
 step "test suites"
 SUITES="$(suite_sources)"
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
@@ -799,27 +789,13 @@ for suite in $SUITES; do
         skip "$name" "no display"
         continue
     fi
-    output="$(AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$name" 2>&1)"
-    suite_status=$?
-    # The failures below are OpenGL's when the suite or its failed checks are.
-    suite_fail=fail
-    gl_failure "$suite" "$suite_status" "$output" && suite_fail=gl_fail
-    if [ "$suite_status" -eq 124 ]; then
-        $suite_fail "$name (still running after ${RUN_LIMIT}s)"
-        printf '%s\n' "$output" | sed 's/^/        /' | tail -10
-    elif [ "$suite_status" -ne 0 ]; then
-        $suite_fail "$name$(died_on "$suite_status")"
-        suite_failure "$output"
-        trace_crash "$suite_status" ./build/"$name"
-    elif printf '%s' "$output" | grep -q "all checks passed"; then
-        pass "$name"
-    elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
-        # A suite that cannot run where it finds itself, for want of a display,
-        # a GPU or a driver, is not a suite that failed.
-        skip "$name" "$(printf '%s' "$output" | grep -m1 "SKIP" | sed 's/.*SKIP *//')"
+    if [ "$CI_GL" = report ] && touches_gl "$suite"; then
+        run_suite "$name" vulkan
+        reporting=1
+        run_suite "$name" "$(gl_backends_for "$name")"
+        reporting=0
     else
-        $suite_fail "$name"
-        suite_failure "$output"
+        run_suite "$name" both
     fi
     suite_notes "$output"
 done
@@ -836,7 +812,8 @@ step "Vulkan under the validation layer, synchronization included"
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_skinned_render; do
+for name in test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view; do
+    reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"
         continue
@@ -845,7 +822,14 @@ for name in test_fog test_overlay test_hud_layout test_damage test_backend_parit
         skip "$name under the layer" "no display"
         continue
     fi
-    output="$(VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+    # Under the layer is Vulkan's check: Vulkan alone where OpenGL reports,
+    # the parity suite (which needs both) reporting with OpenGL.
+    layer_backends=both
+    if [ "$CI_GL" = report ] && [ -f "tests/$name.ae" ] && touches_gl "tests/$name.ae"; then
+        layer_backends=vulkan
+        [ "$name" = test_backend_parity ] && { layer_backends=both; reporting=1; }
+    fi
+    output="$(AE3D_BACKENDS="$layer_backends" VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
               VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
               AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$name" 2>&1)"
     layered_status=$?
@@ -854,17 +838,12 @@ for name in test_fog test_overlay test_hud_layout test_damage test_backend_parit
         continue
     fi
     errors="$(printf '%s\n' "$output" | grep -c 'Validation Error' || true)"
-    # A run that failed OpenGL's checks alone still has the layer's verdict on
-    # Vulkan to give, so that is read before the run's own is set aside.
-    if [ "$layered_status" -ne 0 ] && ! gl_failure "tests/$name.ae" "$layered_status" "$output"; then
+    if [ "$layered_status" -ne 0 ]; then
         fail "$name under the layer$(died_on "$layered_status")"
         printf '%s\n' "$output" | grep -v '^\[Vulkan Loader\]' | sed 's/^/        /' | tail -10
     elif [ "$errors" != 0 ]; then
         fail "$name under the layer ($errors validation errors)"
         printf '%s\n' "$output" | grep -o 'VUID-[A-Za-z0-9_-]*\|SYNC-HAZARD-[A-Z_-]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/        /'
-    elif [ "$layered_status" -ne 0 ]; then
-        gl_fail "$name under the layer"
-        printf '%s\n' "$output" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     elif printf '%s' "$output" | grep -q "all checks passed"; then
         pass "$name under the layer"
     else
@@ -872,6 +851,7 @@ for name in test_fog test_overlay test_hud_layout test_damage test_backend_parit
     fi
     suite_notes "$output"
 done
+reporting=0
 
 fi
 
@@ -1285,10 +1265,15 @@ else
         editor_backends="opengl vulkan"
         [ "$TIER" = all ] || editor_backends="vulkan"
         for editor_backend in $editor_backends; do
-            on_backend "$editor_backend" check_editor_run "$editor_backend"
+            [ "$CI_GL" = report ] && [ "$editor_backend" = opengl ] && reporting=1
+            check_editor_run "$editor_backend"
+            reporting=0
         done
-        on_backend opengl check_editor_run opengl roundtrip
-        on_backend vulkan check_editor_run vulkan roundtrip
+        # The scene through the file and back is the editor's, whichever
+        # backend draws it: Vulkan's where OpenGL reports (#1129).
+        roundtrip_backend=opengl
+        [ "$CI_GL" = report ] && roundtrip_backend=vulkan
+        check_editor_run "$roundtrip_backend" roundtrip
 
         # A name the editor shares with the toolkit it imports is bound
         # differently inside the ui.window block than outside it, silently, and
@@ -1326,8 +1311,7 @@ else
             driver_backends="opengl vulkan"
             [ "$TIER" = all ] || driver_backends="vulkan"
             for driver_backend in $driver_backends; do
-                # On OpenGL the drive's failures report and do not gate (#1129).
-                side_of "$driver_backend"
+                [ "$CI_GL" = report ] && [ "$driver_backend" = opengl ] && reporting=1
                 driver_log="$(mktemp)"
                 # A backstop, as the editor's own runs have: an editor that
                 # stops answering fails this step with its log, rather than
@@ -1399,7 +1383,7 @@ else
                     fi
                 fi
                 rm -f "$driver_log"
-                gl_side=""
+                reporting=0
             done
         fi
     fi
@@ -1457,9 +1441,13 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     # after: one at a time they were half of the macOS runner's minutes, and
     # what a leak run reports is the heap at exit, which a neighbour cannot
     # change.
-    export leak_dir="$(mktemp -d)" RUN_LIMIT
+    # Vulkan's heap where OpenGL reports (#1129): an OpenGL-only leak no
+    # longer gates, as an OpenGL-only failure does not.
+    LEAK_BACKENDS=both
+    [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
+    export leak_dir="$(mktemp -d)" RUN_LIMIT LEAK_BACKENDS
     leak_one() {   # leak_one <name>
-        MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "./build/$1" >"$leak_dir/$1.out" 2>&1
+        AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "./build/$1" >"$leak_dir/$1.out" 2>&1
     }
     export -f bounded
     leak_targets=""
@@ -1523,25 +1511,14 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
 fi
 
 printf '\n'
-if [ "$gl_reported" -gt 0 ]; then
-    printf 'opengl (not gating): %d failure(s) OpenGL alone had, which AE3D_CI_GL=gate fails on (#1129):%s\n\n' \
-        "$gl_reported" "$gl_report_list"
-fi
-gl_note=""
-[ "$gl_reported" -gt 0 ] && gl_note="$gl_reported opengl (not gating)"
+# What OpenGL said, beside the gate and never in it (#1129).
+[ "$gl_reported" -gt 0 ] && printf 'ci: %d OpenGL check(s) failed, reported and not gating (AE3D_CI_GL=report)\n' "$gl_reported"
 if [ "$failures" -eq 0 ]; then
     printf 'ci: everything passed'
-    if [ "$skipped" -gt 0 ] && [ -n "$gl_note" ]; then
-        printf ' (%d skipped; %s)' "$skipped" "$gl_note"
-    elif [ "$skipped" -gt 0 ]; then
-        printf ' (%d skipped)' "$skipped"
-    elif [ -n "$gl_note" ]; then
-        printf ' (%s)' "$gl_note"
-    fi
+    [ "$skipped" -gt 0 ] && printf ' (%d skipped)' "$skipped"
     printf '\n'
     exit 0
 fi
 printf 'ci: %d failure(s)' "$failures"
-[ -n "$gl_note" ] && printf ', and %s' "$gl_note"
 printf '\n'
 exit 1

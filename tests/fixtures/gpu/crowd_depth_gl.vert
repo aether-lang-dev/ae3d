@@ -13,6 +13,7 @@ uniform Throng throng;
 uniform Shadow shadow;
 uniform sampler2D pose_bank;
 layout(location = 0) in vec3 inPosition;
+layout(location = 1) in vec2 inTexCoord;
 layout(location = 3) in mat4 instanceModel;
 layout(location = 8) in vec4 inJoints;
 layout(location = 9) in vec4 inWeights;
@@ -20,6 +21,7 @@ layout(location = 11) in float instancePhase;
 
 out vec3 BindPos;
 out float ClipLimb;
+out vec2 fragTexCoord;
 
 mat4 ae3d_shaders_throng_bone_at(sampler2D bank, int bone, int frame) {
     int x = bone * 4;
@@ -36,6 +38,7 @@ void main() {
         gl_Position = vec4(vec3(2.0, 2.0, 2.0), 1.0);
         BindPos = inPosition;
         ClipLimb = 1.0;
+        fragTexCoord = inTexCoord;
         return;
     }
     float fpos = instancePhase * float(throng.frames);
@@ -58,4 +61,5 @@ void main() {
     gl_Position = ((shadow.light_space * model_matrix) * posed);
     BindPos = inPosition;
     ClipLimb = 1.0;
+    fragTexCoord = inTexCoord;
 }
