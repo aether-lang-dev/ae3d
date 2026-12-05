@@ -31,7 +31,7 @@ import ae3d.vkspirv
 import ae3d.core
 
 exports (
-    start, stop, frame_start, create, destroy, valid, capacity, place, placed, draw, count, reach, shadow_draw, caster_reach, TILE
+    start, stop, frame_start, create, destroy, valid, capacity, place, placed, draw, count, reach, shadow_draw, TILE, CASCADES
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -46,14 +46,13 @@ const MAX_FIELDS = 8
 // The side of a tile, in metres: a workgroup's ground.
 const TILE = 4.0
 const COMMAND_BYTES = 20
-const COMMANDS = 3
-// Params: six planes, then eye, field, heights, blade, view, clump and
-// shade as vec4s, then the grid as an ivec4 -- fifteen vec4s.
-const PARAMS_BYTES = 240
+// The near and far streams' commands, then a cascade's casters' each.
+const COMMANDS = 6
+const CASCADES = 4
+// Params: six planes, then eye, field, heights, blade, view, clump, front,
+// splits and texels as vec4s, then the grid as an ivec4 -- sixteen vec4s.
+const PARAMS_BYTES = 256
 const BINDINGS = 6
-// The least height on the screen, in pixels, a blade casts at: a shadow
-// shorter than this is under a texel of the nearest cascade.
-const CASTER_PIXELS = 6.0
 // The record: an instance's twenty floats (ae3d.vkpipes' INSTANCE_STRIDE).
 const RECORD_BYTES = 80
 
@@ -75,7 +74,7 @@ struct GrassState {
     casters: ptr                   // the blades that cast, for the shadow maps
     casters_memory: ptr
     caster_mesh: int               // the mesh they cast with: the far template
-    draws: *HostBuffer             // the three commands
+    draws: *HostBuffer             // the six commands
     // The commands as each frame slot's pass left them, copied after it:
     // read when the slot comes round, its fence passed, so a count is a
     // whole frame's and never one the device is still adding to.
@@ -322,7 +321,8 @@ create(capacity: int, width: int, height: int) -> int {
     far = vkhost.device_buffer(capacity * RECORD_BYTES, streams)
     c.far = far.buffer
     c.far_memory = far.memory
-    casters = vkhost.device_buffer(capacity * RECORD_BYTES, streams)
+    // Each cascade's casters in a quarter of room for half the blades.
+    casters = vkhost.device_buffer((capacity / 2) * CASCADES * RECORD_BYTES, streams)
     c.casters = casters.buffer
     c.casters_memory = casters.memory
     c.draws = vkhost.mapped_buffer(COMMANDS * COMMAND_BYTES,
@@ -404,7 +404,7 @@ destroy(handle: int) {
 }
 
 // How many blades the pass last put in stream `level` (0 near, 1 far, 2
-// the casters): read
+// on cascade 0's casters and the rest's): read
 // from the command, so of the last frame the device finished. A statistic,
 // not a synchronised read.
 count(handle: int, level: int) -> int {
@@ -466,7 +466,8 @@ put_vec4(at: f32[], k: int, v: Vec4) {
 // that the fade reaches, and the streams and commands made visible to the
 // vertex input and the indirect reads that follow.
 place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: float, pixels: float,
-      near_indices: int, far_indices: int, far_mesh: int) -> bool {
+      near_indices: int, far_indices: int, far_mesh: int, front: Vec3, cascades: int, splits: ptr,
+      texels: ptr) -> bool {
     if !vkframe.recording() || vkframe.pass_open() || !valid(handle) || g == null { return false }
     c = field_at(handle - 1)
     if c.placed { return true }
@@ -541,7 +542,12 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     memset(g_commands, 0, (COMMANDS * COMMAND_BYTES) as long)
     words[0] = near_indices
     words[5] = far_indices
-    words[10] = far_indices
+    k = 0
+    while k < CASCADES {
+        words[(2 + k) * 5] = far_indices
+        words[(2 + k) * 5 + 4] = k * (c.capacity / 2)
+        k = k + 1
+    }
     c.caster_mesh = far_mesh
     vk.vkCmdUpdateBuffer(commands, c.draws.buffer, 0, (COMMANDS * COMMAND_BYTES) as long, g_commands)
     buffer_barrier(commands, c.draws.buffer, vk.ACCESS_TRANSFER_WRITE_BIT,
@@ -598,15 +604,27 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     at[45] = TILE as f32
     at[46] = g.fade.z as f32
     at[47] = g.fade.w as f32
-    at[48] = CASTER_PIXELS as f32
-    at[49] = 0.0
-    at[50] = 0.0
-    at[51] = 0.0
+    at[48] = front.x as f32
+    at[49] = front.y as f32
+    at[50] = front.z as f32
+    drawn_cascades = cascades
+    if splits == null || texels == null || drawn_cascades > CASCADES { drawn_cascades = 0 }
+    at[51] = drawn_cascades as f32
+    k = 0
+    while k < CASCADES {
+        at[52 + k] = 0.0
+        at[56 + k] = 0.0
+        if k < drawn_cascades {
+            at[52 + k] = (splits as float[])[k] as f32
+            at[56 + k] = (texels as float[])[k] as f32
+        }
+        k = k + 1
+    }
     grid = params.mapped as int[]
-    grid[52] = tx0
-    grid[53] = tz0
-    grid[54] = c.capacity
-    grid[55] = 0
+    grid[60] = tx0
+    grid[61] = tz0
+    grid[62] = c.capacity
+    grid[63] = 0
 
     vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_pipeline)
     one = cell()
@@ -647,16 +665,12 @@ draw(mesh: int, texture: int, handle: int, level: int) {
     vkframe.draw_indirect(mesh, texture, stream, c.draws.buffer, (level * COMMAND_BYTES) as long, false)
 }
 
-// The field's casters into the shadow pass, with the far template.
-shadow_draw(handle: int) {
-    if !valid(handle) { return }
+// Cascade `cascade`'s casters of the field into the shadow pass, with the
+// far template.
+shadow_draw(handle: int, cascade: int) {
+    if !valid(handle) || cascade < 0 || cascade >= CASCADES { return }
     c = field_at(handle - 1)
     if !c.placed || c.caster_mesh == 0 { return }
     vkframe.draw_indirect(c.caster_mesh, vkframe.default_texture(), c.casters, c.draws.buffer,
-                          (2 * COMMAND_BYTES) as long, true)
+                          ((2 + cascade) * COMMAND_BYTES) as long, true)
 }
-
-// How far from the eye a blade can stand and still cast (CASTER_PIXELS
-// tall on the screen), for blades `tallest` metres at most and `pixels`
-// pixels a metre at a metre.
-caster_reach(tallest: float, pixels: float) -> float { return tallest * pixels / CASTER_PIXELS }

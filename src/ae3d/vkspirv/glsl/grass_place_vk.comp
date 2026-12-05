@@ -10,22 +10,47 @@ layout(std430, set = 0, binding = 0) readonly buffer Params {
     vec4 blade;          // height, width, variation, blades a tile at full density
     vec4 view;           // D0, the near stream's least height in pixels, fade start, fade end
     vec4 clump;          // the clumps' cell in metres, the tile's metres, the lean, the cover from above
-    vec4 casting;        // the casters' least height in pixels, 0, 0, 0
+    vec4 front;          // the view's way (a unit vector), and the cascades drawn
+    vec4 splits;         // where each cascade ends along the view, in metres
+    vec4 texels;         // a texel of each cascade, in metres
     ivec4 grid;          // the first tile (x, z) of the dispatch, the streams' capacity, 0
 } params;
 layout(std430, set = 0, binding = 1) readonly buffer FieldMap { uint texels[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer NearBlades { vec4 nearOut[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer FarBlades { vec4 farOut[]; };
-// Three VkDrawIndexedIndirectCommands, five uints each: the near stream's,
-// the far stream's and the casters', their instance counts (the second
-// word) the counters.
+// Six VkDrawIndexedIndirectCommands, five uints each: the near stream's,
+// the far stream's and each cascade's casters', their instance counts (the
+// second word) the counters.
 layout(std430, set = 0, binding = 4) buffer Draws { uint draws[]; };
-// The casters: the blades in view that stand at least `casting.x` pixels tall
-// -- the ones whose shadow can show -- again, for the shadow maps, drawn
-// with the far template (a shadow is soft). A shadow map's cascade asked
-// for the whole of the near and far streams drew every blade of a field
-// seen from far off into the cascade by the eye, for none of them to show.
+// The casters, cascade by cascade, each cascade's in its own quarter of
+// the stream (its command's first instance): a blade casts into the
+// cascades its depth along the view falls in -- and the next one too in
+// the band the lit pass blends the two over, and a blade's height past
+// either end, for a shadow cast over the line -- where it stands at least
+// CASTER_TEXELS of that cascade's texels tall. Drawn with the far template
+// (a shadow is soft). Every cascade drew every blade before: a field's
+// blades two hundred metres off went into the nearest cascade, and a
+// blade at the walker's feet into the furthest, where its shadow is under
+// a texel.
 layout(std430, set = 0, binding = 5) writeonly buffer CasterBlades { vec4 casterOut[]; };
+
+const float CASTER_TEXELS = 1.5;
+
+// Blade record c0..c4 into cascade k's casters, as tall as `height`.
+void castInto(uint k, uint room, vec4 c0, vec4 c1, vec4 c2, vec4 c3, vec4 c4) {
+    uint counter = (2u + k) * 5u + 1u;
+    uint slot = atomicAdd(draws[counter], 1u);
+    if (slot >= room) {
+        atomicAdd(draws[counter], 0xFFFFFFFFu);
+        return;
+    }
+    uint q = (k * room + slot) * 5u;
+    casterOut[q] = c0;
+    casterOut[q + 1u] = c1;
+    casterOut[q + 2u] = c2;
+    casterOut[q + 3u] = c3;
+    casterOut[q + 4u] = c4;
+}
 
 shared bool tileSeen;
 shared uint tileCandidates;
@@ -114,6 +139,12 @@ void main() {
         vec2 at = lo + r.xy * size;
         vec2 uv = (at - params.field.xy) * params.field.zw;
         if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
+        float rank = (float(i) + 0.5) / n;
+        // The rank against the nearest the root can be -- its ground
+        // anywhere in the map's range -- before the map is read: most of a
+        // tile's candidates past its nearest corner end here, for a hash.
+        float lowest = clamp(params.eye.y, params.heights.x, params.heights.x + params.heights.y);
+        if (rank >= keepAt(distance(params.eye.xyz, vec3(at.x, lowest, at.y)))) continue;
         vec3 ground = fieldAt(uv);
         // The density keeps its share, by a number of the blade's own; a
         // clearing takes it past half, and shortens the blades at its edge.
@@ -121,8 +152,11 @@ void main() {
         vec3 root = vec3(at.x, params.heights.x + ground.x * params.heights.y, at.y);
         float d = distance(params.eye.xyz, root);
         float keep = keepAt(d);
-        float rank = (float(i) + 0.5) / n;
         if (rank >= keep || d >= params.view.w) continue;
+        // In the view at its tallest and widest (before its clump says
+        // how tall), before the clump is looked for.
+        float most = params.blade.x * 1.4 * 1.3 * 4.0;
+        if (!sphereSeen(root + vec3(0.0, most * 0.5, 0.0), most + params.blade.y * inversesqrt(keep) * 4.0)) continue;
         float thin = 1.0 - smoothstep(0.6 * keep, keep, rank);
         float fade = 1.0 - smoothstep(params.view.z, params.view.w, d);
 
@@ -174,6 +208,10 @@ void main() {
         float footprint = max(params.blade.y * inversesqrt(keep) * params.blade.x * 0.92 * 0.476 * 0.8, 1e-6);
         float wanted = params.clump.w / (params.blade.w / (size * size) * keep);
         float grow = mix(1.0, sqrt(max(wanted / footprint, 1.0)), above);
+        // How tall the blade it stands for is, upright: a tuft grown from
+        // above lies over the ground, and casts as the blades it stands
+        // for would.
+        float real = tall;
         wide = wide * grow;
         tall = tall * grow;
         // Its way -- the way its face looks and it leans, as a blade bends
@@ -205,18 +243,25 @@ void main() {
         vec4 c3 = vec4(0.0, 0.0, 0.0, 1.0);
         vec4 c4 = vec4(tint, 0.0);
         uint o = slot * 5u;
-        if (tall * params.eye.w / max(d, 0.001) >= params.casting.x) {
-            uint caster = atomicAdd(draws[11u], 1u);
-            if (caster < capacity) {
-                uint q = caster * 5u;
-                casterOut[q] = c0;
-                casterOut[q + 1u] = c1;
-                casterOut[q + 2u] = c2;
-                casterOut[q + 3u] = c3;
-                casterOut[q + 4u] = c4;
-            } else {
-                atomicAdd(draws[11u], 0xFFFFFFFFu);
+        float upright = real * sqrt(max(1.0 - lean * lean, 0.0));
+        float depth = dot(params.front.xyz, root - params.eye.xyz);
+        uint cascades = uint(params.front.w);
+        uint room = capacity / 2u;
+        float start = 0.0;
+        for (uint k = 0u; k < cascades; k++) {
+            float end = params.splits[k];
+            // Its own cascade, or the one before's blend band.
+            float from = (k == 0u ? 0.0 : start - (params.splits[k - 1u] - (k == 1u ? 0.0 : params.splits[k - 2u])) * 0.1);
+            if (depth + real >= from && depth - real <= end) {
+                float texel = params.texels[k] * CASTER_TEXELS;
+                if (upright >= texel) {
+                    // Its shadow grows in over half the least height again,
+                    // so none pops in as the camera comes nearer.
+                    float grown = smoothstep(texel, texel * 1.5, upright);
+                    castInto(k, room, vec4(root, tall * grown), c1, c2, c3, c4);
+                }
             }
+            start = end;
         }
         if (near) {
             nearOut[o] = c0;
