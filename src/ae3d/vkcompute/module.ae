@@ -1,0 +1,456 @@
+// ae3d.vkcompute -- a program's kernels (ae3d.gpu's kernel, a quote that
+// works out an index's worth and writes it into buffers) run on the GPU
+// through Vulkan compute, with or without a window.
+//
+// A kernel's buffers are Floats whose values are in memory the host and the
+// device both see: `buffer(n)` gives one, its data that memory. So one
+// Floats is read and written by the program, by the kernel run natively
+// (ae3d.quotegen's native_add) and by gpu.cpu_run, and here on the device:
+// a dispatch finds the device's buffer behind each Floats the kernel
+// captured by where its data is.
+//
+// Kernels are given to the device's one queue in order and run in order, a
+// barrier between each, as a chain: a layer forward, the next layer
+// forward, the loss, the error back, the update. `run_begin()`, a
+// `dispatch` for each, then `run_wait()`, which waits once, at the end; what
+// they wrote is in the buffers then. A kernel's params (the ints and floats
+// it captured) are as their variables are when it is dispatched.
+//
+//     ok = vkcompute.open()
+//     x = vkcompute.buffer(784 * 64)
+//     ...
+//     s = layers.forward(x, w, b, a, 784, 128, 1)
+//     vkcompute.run_begin()
+//     vkcompute.dispatch(s, layers_spirv.forward(), 0, 64 * 128)
+//     vkcompute.run_wait()
+//
+// `open` makes a device of its own, with no window, when the program has
+// none open (a 2D program, a test); with ae3d's window open it uses that
+// device. The kernel's SPIR-V is made at the program's build by
+// ae3d.quotegen's add_kernel; a tree that hashes otherwise than it was made
+// from is refused, naming the kernel, as a screen pass's is.
+
+import std.list
+import contrib.vulkan.vk
+import ae3d.vkdevice
+import ae3d.vkhost
+import ae3d.vkhost (HostBuffer)
+import ae3d.gpu
+import ae3d.gpu (GpuShader, QuotedKernel)
+import ae3d.shaderlib (Floats, floats_of)
+
+exports (open, close, opened, buffer, buffer_free, run_begin, dispatch, run_wait, last_error)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+
+// A kernel's pipeline, made the first time it is dispatched, by its SPIR-V.
+struct Pipeline {
+    spirv: ptr          // *QuotedKernel it was made from
+    pipeline: ptr       // VkPipeline
+    layout: ptr         // VkPipelineLayout
+    set_layout: ptr     // VkDescriptorSetLayout: 0 its params, 1 on its buffers
+    buffers: int
+}
+
+var g_own = false           // the device was opened here, and is closed here
+var g_buffers: ptr = null   // list of *HostBuffer, every buffer() not yet freed
+var g_pipes: ptr = null     // list of *Pipeline
+var g_commands: ptr = null  // the run being recorded
+var g_pool: ptr = null      // its descriptor sets' pool
+var g_kept: ptr = null      // list of *HostBuffer: its params blocks, freed at run_wait
+var g_count = 0             // dispatches in the run, for the barriers between
+var g_error = ""
+
+last_error() -> string { return g_error }
+
+fn cell() -> ptr { return calloc(1, 8) }
+
+fn taken(c: ptr) -> ptr {
+    v = (c as ptr[])[0]
+    free(c)
+    return v
+}
+
+fn failed(why: string) -> bool {
+    g_error = why
+    return false
+}
+
+// A device to run kernels on: the one ae3d's window has, or one of its own
+// with no window. False, with last_error, where Vulkan is not to be had.
+open() -> bool {
+    g_error = ""
+    if vkdevice.device() == null {
+        if !vkdevice.open(null) { return failed("no Vulkan device: ${vkdevice.last_error()}") }
+        if !vkhost.start() {
+            vkdevice.close()
+            return failed("no command pool: ${vkdevice.last_error()}")
+        }
+        g_own = true
+    }
+    if g_buffers == null { g_buffers = list.new() }
+    if g_pipes == null { g_pipes = list.new() }
+    return true
+}
+
+opened() -> bool { return vkdevice.device() != null && g_buffers != null }
+
+// The buffers and pipelines made here gone, and the device with them when
+// it was opened here.
+close() {
+    d = vkdevice.device()
+    if d != null { vk.vkDeviceWaitIdle(d) }
+    if g_buffers != null {
+        k = 0
+        while k < list.size(g_buffers) {
+            vkhost.host_buffer_free(list.get_raw(g_buffers, k) as *HostBuffer)
+            k = k + 1
+        }
+        list.free(g_buffers)
+        g_buffers = null
+    }
+    if g_pipes != null {
+        k = 0
+        while k < list.size(g_pipes) {
+            p = list.get_raw(g_pipes, k) as *Pipeline
+            if d != null {
+                vk.vkDestroyPipeline(d, p.pipeline, null)
+                vk.vkDestroyPipelineLayout(d, p.layout, null)
+                vk.vkDestroyDescriptorSetLayout(d, p.set_layout, null)
+            }
+            free(p as ptr)
+            k = k + 1
+        }
+        list.free(g_pipes)
+        g_pipes = null
+    }
+    if g_own {
+        vkhost.stop()
+        vkdevice.close()
+        g_own = false
+    }
+}
+
+// A buffer of `count` floats, zeroed, the host's and the device's both:
+// its Floats reads and writes it directly. An empty Floats (data null) when
+// it could not be made, with last_error.
+buffer(count: int) -> Floats {
+    if !opened() && !open() { return floats_of(null, 0) }
+    bytes = count * 4
+    if bytes < 4 { bytes = 4 }
+    b = vkhost.mapped_buffer(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    if b == null {
+        g_error = "a buffer of ${count} floats could not be made"
+        return floats_of(null, 0)
+    }
+    i = 0
+    while i < bytes {
+        (b.mapped as byte[])[i] = 0 as byte
+        i = i + 1
+    }
+    list.add(g_buffers, b as ptr)
+    return floats_of(b.mapped, count)
+}
+
+// The buffer behind `f` gone; its Floats must not be read again.
+buffer_free(f: Floats) {
+    if g_buffers == null || f.data == null { return }
+    k = 0
+    while k < list.size(g_buffers) {
+        b = list.get_raw(g_buffers, k) as *HostBuffer
+        if b.mapped == f.data {
+            if g_commands == null { vk.vkDeviceWaitIdle(vkdevice.device()) }
+            vkhost.host_buffer_free(b)
+            list.remove(g_buffers, k)
+            return
+        }
+        k = k + 1
+    }
+}
+
+fn host_of(data: ptr) -> *HostBuffer {
+    k = 0
+    while k < list.size(g_buffers) {
+        b = list.get_raw(g_buffers, k) as *HostBuffer
+        if b.mapped == data { return b }
+        k = k + 1
+    }
+    return null
+}
+
+// The pipeline of `spirv`: binding 0 its params (a uniform block), 1 on its
+// buffers, a push constant of two ints, the range dispatched.
+fn pipeline_of(spirv: *QuotedKernel, buffers: int) -> *Pipeline {
+    k = 0
+    while k < list.size(g_pipes) {
+        p = list.get_raw(g_pipes, k) as *Pipeline
+        if p.spirv == spirv as ptr { return p }
+        k = k + 1
+    }
+    d = vkdevice.device()
+    n = buffers + 1
+    bindings = calloc(n, sizeof(VkDescriptorSetLayoutBinding))
+    i = 0
+    while i < n {
+        b = (bindings + i * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
+        b.binding = i
+        b.descriptorCount = 1
+        b.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
+        b.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        if i == 0 { b.descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+        i = i + 1
+    }
+    info = calloc(1, sizeof(VkDescriptorSetLayoutCreateInfo)) as *VkDescriptorSetLayoutCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    info.bindingCount = n
+    info.pBindings = bindings
+    out = cell()
+    r = vk.vkCreateDescriptorSetLayout(d, info as ptr, null, out)
+    set_layout = taken(out)
+    free(info as ptr)
+    free(bindings)
+    if r != vk.SUCCESS {
+        g_error = "vkCreateDescriptorSetLayout failed (${r})"
+        return null
+    }
+    range = calloc(1, sizeof(VkPushConstantRange)) as *VkPushConstantRange
+    range.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
+    range.size = 8
+    layouts = cell()
+    (layouts as ptr[])[0] = set_layout
+    pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
+    pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    pl.setLayoutCount = 1
+    pl.pSetLayouts = layouts
+    pl.pushConstantRangeCount = 1
+    pl.pPushConstantRanges = range as ptr
+    out = cell()
+    r = vk.vkCreatePipelineLayout(d, pl as ptr, null, out)
+    layout = taken(out)
+    free(pl as ptr)
+    free(layouts)
+    free(range as ptr)
+    if r != vk.SUCCESS {
+        vk.vkDestroyDescriptorSetLayout(d, set_layout, null)
+        g_error = "vkCreatePipelineLayout failed (${r})"
+        return null
+    }
+    sm = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
+    sm.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    sm.codeSize = spirv.bytes
+    sm.pCode = spirv.words
+    out = cell()
+    r = vk.vkCreateShaderModule(d, sm as ptr, null, out)
+    shader = taken(out)
+    free(sm as ptr)
+    if r != vk.SUCCESS {
+        vk.vkDestroyPipelineLayout(d, layout, null)
+        vk.vkDestroyDescriptorSetLayout(d, set_layout, null)
+        g_error = "vkCreateShaderModule failed (${r})"
+        return null
+    }
+    compute = calloc(1, sizeof(VkComputePipelineCreateInfo)) as *VkComputePipelineCreateInfo
+    compute.sType = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    compute.stage.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    compute.stage.stage = vk.SHADER_STAGE_COMPUTE_BIT
+    compute.stage.module = shader
+    compute.stage.pName = "main"
+    compute.layout = layout
+    out = cell()
+    r = vk.vkCreateComputePipelines(d, null, 1, compute as ptr, null, out)
+    made = taken(out)
+    free(compute as ptr)
+    vk.vkDestroyShaderModule(d, shader, null)
+    if r != vk.SUCCESS {
+        vk.vkDestroyPipelineLayout(d, layout, null)
+        vk.vkDestroyDescriptorSetLayout(d, set_layout, null)
+        g_error = "vkCreateComputePipelines failed (${r})"
+        return null
+    }
+    p = calloc(1, sizeof(Pipeline)) as *Pipeline
+    p.spirv = spirv as ptr
+    p.pipeline = made
+    p.layout = layout
+    p.set_layout = set_layout
+    p.buffers = buffers
+    list.add(g_pipes, p as ptr)
+    return p
+}
+
+// A run begun: the dispatches after it are recorded, in order, and given
+// to the device at run_wait. False, with last_error, when no device is
+// open or a run is begun already.
+run_begin() -> bool {
+    if !opened() { return failed("vkcompute.open() first") }
+    if g_commands != null { return failed("a run is begun already: run_wait() first") }
+    d = vkdevice.device()
+    sets = 64
+    sizes = calloc(2, sizeof(VkDescriptorPoolSize))
+    s0 = sizes as *VkDescriptorPoolSize
+    s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
+    s0.descriptorCount = sets
+    s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+    s1.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+    s1.descriptorCount = sets * 16
+    pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
+    pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    pool.maxSets = sets
+    pool.poolSizeCount = 2
+    pool.pPoolSizes = sizes
+    out = cell()
+    r = vk.vkCreateDescriptorPool(d, pool as ptr, null, out)
+    g_pool = taken(out)
+    free(pool as ptr)
+    free(sizes)
+    if r != vk.SUCCESS {
+        g_pool = null
+        return failed("vkCreateDescriptorPool failed (${r})")
+    }
+    g_commands = vkhost.once_begin()
+    if g_commands == null {
+        vk.vkDestroyDescriptorPool(d, g_pool, null)
+        g_pool = null
+        return failed("no command buffer for the run")
+    }
+    g_kept = list.new()
+    g_count = 0
+    return true
+}
+
+fn buffer_write(w: *VkWriteDescriptorSet, set: @keep ptr, binding: int, info: *VkDescriptorBufferInfo, kind: int) {
+    w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    w.dstSet = set
+    w.dstBinding = binding
+    w.descriptorCount = 1
+    w.descriptorType = kind
+    w.pBufferInfo = info as ptr
+}
+
+// Kernel `s` run for each index from `from` to `to`, its SPIR-V `spirv`
+// (quotegen's add_kernel of the same tree), after everything dispatched
+// before it in the run has run. Its params are as their variables are now;
+// its buffers each a Floats of buffer(). False, with last_error, and
+// nothing recorded, when one is not, or the SPIR-V is not of its tree.
+dispatch(s: *GpuShader, spirv: *QuotedKernel, from: int, to: int) -> bool {
+    if g_commands == null { return failed("run_begin() first") }
+    if !gpu.is_kernel(s) { return failed("${gpu.shader_name(s)} is not a kernel") }
+    if spirv == null || spirv.hash != gpu.shader_hash(s) {
+        return failed("${gpu.shader_name(s)}: its SPIR-V is not of its tree as it is now: run its generator again")
+    }
+    if to <= from { return true }
+    nb = gpu.buffers_count(s)
+    hosts = calloc(nb + 1, 8)
+    k = 0
+    while k < nb {
+        h = host_of(gpu.buffers_data(s, k))
+        if h == null {
+            free(hosts)
+            return failed("${gpu.shader_name(s)}: its buffer ${gpu.buffers_name(s, k)} is not one of vkcompute.buffer()'s")
+        }
+        (hosts as ptr[])[k] = h as ptr
+        k = k + 1
+    }
+    p = pipeline_of(spirv, nb)
+    if p == null {
+        free(hosts)
+        return false
+    }
+    d = vkdevice.device()
+    // its params, a block of their own, kept until the run is waited for
+    size = gpu.params_size(s)
+    if size < 16 { size = 16 }
+    params = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+    if params == null {
+        free(hosts)
+        return failed("${gpu.shader_name(s)}: no buffer for its params")
+    }
+    gpu.params_write(s, params.mapped)
+    list.add(g_kept, params as ptr)
+    alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
+    alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    alloc.descriptorPool = g_pool
+    alloc.descriptorSetCount = 1
+    lay = cell()
+    (lay as ptr[])[0] = p.set_layout
+    alloc.pSetLayouts = lay
+    sets = cell()
+    r = vk.vkAllocateDescriptorSets(d, alloc as ptr, sets)
+    free(alloc as ptr)
+    free(lay)
+    if r != vk.SUCCESS {
+        free(sets)
+        free(hosts)
+        return failed("${gpu.shader_name(s)}: vkAllocateDescriptorSets failed (${r}): more than 64 dispatches in a run")
+    }
+    set = (sets as ptr[])[0]
+    infos = calloc(nb + 1, sizeof(VkDescriptorBufferInfo))
+    writes = calloc(nb + 1, sizeof(VkWriteDescriptorSet))
+    i = 0
+    while i <= nb {
+        info = (infos + i * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+        w = (writes + i * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        if i == 0 {
+            info.buffer = params.buffer
+            info.range = size
+            buffer_write(w, set, 0, info, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+        } else {
+            h = (hosts as ptr[])[i - 1] as *HostBuffer
+            info.buffer = h.buffer
+            info.range = h.bytes
+            buffer_write(w, set, i, info, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        }
+        i = i + 1
+    }
+    vk.vkUpdateDescriptorSets(d, nb + 1, writes, 0, null)
+    free(writes)
+    free(infos)
+    free(hosts)
+    c = g_commands
+    // after what was dispatched before it: its writes seen by this one's reads
+    if g_count > 0 {
+        b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+        b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+        b.srcAccessMask = vk.ACCESS_SHADER_WRITE_BIT
+        b.dstAccessMask = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT
+        vk.vkCmdPipelineBarrier(c, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, b as ptr, 0, null, 0, null)
+        free(b as ptr)
+    }
+    vk.vkCmdBindPipeline(c, vk.PIPELINE_BIND_POINT_COMPUTE, p.pipeline)
+    vk.vkCmdBindDescriptorSets(c, vk.PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, sets, 0, null)
+    free(sets)
+    push = calloc(1, 8) as int[]
+    push[0] = from
+    push[1] = to
+    vk.vkCmdPushConstants(c, p.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 8, push as ptr)
+    free(push as ptr)
+    vk.vkCmdDispatch(c, (to - from + gpu.KERNEL_GROUP - 1) / gpu.KERNEL_GROUP, 1, 1)
+    g_count = g_count + 1
+    return true
+}
+
+// The run given to the device and waited for, once: what its kernels wrote
+// is in their buffers after it.
+run_wait() {
+    if g_commands == null { return }
+    // the kernels' writes made the host's
+    b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    b.srcAccessMask = vk.ACCESS_SHADER_WRITE_BIT
+    b.dstAccessMask = vk.ACCESS_HOST_READ_BIT
+    vk.vkCmdPipelineBarrier(g_commands, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_HOST_BIT, 0, 1, b as ptr, 0, null, 0, null)
+    free(b as ptr)
+    vkhost.once_end(g_commands)
+    g_commands = null
+    d = vkdevice.device()
+    vk.vkDestroyDescriptorPool(d, g_pool, null)
+    g_pool = null
+    k = 0
+    while k < list.size(g_kept) {
+        vkhost.host_buffer_free(list.get_raw(g_kept, k) as *HostBuffer)
+        k = k + 1
+    }
+    list.free(g_kept)
+    g_kept = null
+}
