@@ -100,6 +100,9 @@ struct DrawMaterial {
     int normal_map;
     vec3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
 };
 struct ShadowCascades {
     int on;
@@ -205,6 +208,8 @@ layout(set = 2, binding = 3) uniform sampler2D sky_irradiance;
 layout(set = 0, binding = 4) uniform sampler2D scene_depth;
 layout(set = 0, binding = 3) uniform sampler2D normal_map;
 layout(set = 0, binding = 9) uniform sampler2D damage_mask;
+layout(set = 0, binding = 12) uniform sampler2D rough_metal;
+layout(set = 0, binding = 13) uniform sampler2D baked_occlusion;
 layout(set = 1, binding = 5) uniform sampler2D occlusion_map;
 layout(set = 2, binding = 1) uniform sampler2D sky_light;
 layout(set = 2, binding = 2) uniform sampler2D brdf_lut;
@@ -930,7 +935,7 @@ vec3 ae3d_shaders_lit_apply_energy_conservation(vec3 diffuse, vec3 specular, vec
     return total;
 }
 
-DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir, vec3 albedo, vec3 f0, float ndotv, float adjusted_roughness, float wet_mirror) {
+DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir, vec3 albedo, vec3 f0, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness) {
     vec3 adjusted_colour = l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature);
     vec3 light_dir = vec3(0.0);
     float attenuation = 1.0;
@@ -956,7 +961,7 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
     vec3 f = ae3d_shaders_lit_fresnel_schlick(hdotv, f0);
     vec3 ks = f;
     vec3 kd0 = vec3(1.0) - ks;
-    vec3 kd = kd0 * (1.0 - material.metallic);
+    vec3 kd = kd0 * (1.0 - metallic);
     vec3 numerator = f * (ndf * g);
     float denominator = 4.0 * ndotv * ndotl + 0.0001;
     vec3 specular0 = numerator / denominator;
@@ -972,7 +977,7 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
     vec3 clearcoat = ae3d_shaders_lit_calculate_clearcoat(norm, view_dir, light_dir, halfway, albedo);
     vec3 sheen = ae3d_shaders_lit_calculate_sheen(norm, view_dir, light_dir, halfway);
     vec3 transmission = ae3d_shaders_lit_calculate_transmission(norm, view_dir, light_dir, albedo);
-    vec3 specular = ae3d_shaders_lit_compensate_energy_loss(specular1, ndotv, material.roughness);
+    vec3 specular = ae3d_shaders_lit_compensate_energy_loss(specular1, ndotv, roughness);
     float hemisphere = max(ndotl_raw, 0.0);
     float fill = max(-ndotl_raw * 0.3, 0.0);
     vec3 back_fill = adjusted_colour * fill * albedo * 0.2 * attenuation;
@@ -1335,9 +1340,16 @@ void main() {
         float noise_value = ae3d_shaders_lit_turbulence(noise_coord, shading.noise_octaves);
         albedo6 = mix(albedo5, albedo5 * (1.0 + noise_value * 0.3), shading.noise_intensity);
     }
+    float metal = material.metallic;
+    float rough = material.roughness;
+    if (material.rough_metal_map != 0) {
+        vec4 rm = texture(rough_metal, fragTexCoord);
+        rough = material.roughness * rm.y;
+        metal = material.metallic * rm.z;
+    }
     vec3 f0a = vec3(0.04) * material.specular;
     vec3 f0 = f0a;
-    if (material.metallic > 0.5) {
+    if (metal > 0.5) {
         vec3 metal_f0 = albedo6;
         if (albedo6.x > albedo6.y && albedo6.x > albedo6.z) {
             metal_f0 = mix(vec3(0.95, 0.64, 0.54), albedo6, 0.7);
@@ -1348,12 +1360,12 @@ void main() {
         } else {
             metal_f0 = mix(vec3(0.95, 0.93, 0.88), albedo6, 0.7);
         }
-        f0 = mix(f0a, metal_f0, material.metallic);
+        f0 = mix(f0a, metal_f0, metal);
     } else {
-        f0 = mix(f0a, albedo6, material.metallic);
+        f0 = mix(f0a, albedo6, metal);
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
-    float adjusted0 = max(sqrt(material.roughness * material.roughness + normal_variance), 0.08);
+    float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
     float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
     float wet = wet0 * wet0;
@@ -1389,7 +1401,7 @@ void main() {
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough);
         lo = lo + (i == 0 ? dl.lit * sunlit * shaded : dl.lit) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -1411,7 +1423,7 @@ void main() {
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough);
             vec3 lit = ldl.lit * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
@@ -1421,8 +1433,12 @@ void main() {
             lo = lo + lit * shade;
         }
     }
-    float shut = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion();
-    vec3 colour0 = ae3d_shaders_lit_sky_lit(norm, view_dir, albedo, f0, adjusted, material.metallic, ndotv) * shut + lo;
+    float baked_ao = 1.0;
+    if (material.occlusion_map != 0) {
+        baked_ao = 1.0 + material.occlusion_strength * (texture(baked_occlusion, fragTexCoord).x - 1.0);
+    }
+    float shut = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion() * baked_ao;
+    vec3 colour0 = ae3d_shaders_lit_sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     vec3 volumetric = ae3d_shaders_lit_calculate_volumetric_lighting(FragPos, world.lights[0].position, eye.position);
     vec3 colour1 = colour0 + volumetric;

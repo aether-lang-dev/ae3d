@@ -175,8 +175,12 @@ struct DrawMaterial {
     int normal_map;
     packed_float3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
+    char ae_pad1[4];
 };
-static_assert(sizeof(DrawMaterial) == 144, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 160, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -206,6 +210,9 @@ static_assert(__builtin_offsetof(DrawMaterial, reflectivity) == 120, "DrawMateri
 static_assert(__builtin_offsetof(DrawMaterial, normal_map) == 124, "DrawMaterial.normal_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, emissive) == 128, "DrawMaterial.emissive: std140");
 static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMaterial.emissive_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, rough_metal_map) == 144, "DrawMaterial.rough_metal_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, occlusion_map) == 148, "DrawMaterial.occlusion_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, occlusion_strength) == 152, "DrawMaterial.occlusion_strength: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -261,11 +268,11 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 13216, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 13232, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2464, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 672, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2480, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;

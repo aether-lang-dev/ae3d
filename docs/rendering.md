@@ -159,6 +159,27 @@ The feature list in full, with the reasoning behind each. The [README](../README
   waterline. From underneath, the
   surface is the sky through the swell and the seabed is lit by a two-scale
   caustic web with a chromatic fringe.
+- **Water lit as the ground beside it is (#1190-#1194, Vulkan).** The sea's
+  pixel shader reads the frame's camera and world sets as every lit surface
+  does, with nothing copied: the sun's (or the moon's) cascades and the key
+  lamp's cube shadow its glitter, body and crest light, as dark as
+  `water.simulation_set_shadow` says (1 takes all of the key light, the
+  sky's light stays); the clouds' shadows drift across it; and the light
+  grid's lamps lay their paths of glitter on it and light its body within
+  their reach, through their own shadows. Its key light is the scene's key,
+  the sun by day and the moon by night, not the first lamp in the list.
+  What it reflects is kept apart from what it lets through (premultiplied
+  by its coverage): the body thins with the depth under it, the mirror and
+  the glitter do not, so a clear shallow is seen through from above and
+  still mirrors the sky at a grazing look. The light through the crests
+  takes a tint and a strength, `water.simulation_set_crest_light(w, r, g,
+  b, strength)` (0.0, 0.06, 0.04 and 1 by default; 0 for none), saved in
+  scene files. A water draw costs what any draw does: its blocks are filled
+  by copies resolved once (41 surfaces, 0.5 ms of CPU a frame against 7.3
+  before; `benchmarks/bench_water.ae`); the shadows and the clouds add
+  about 3 ms of GPU to those 41 at 2560x1440, 4x MSAA, on an M1 Pro.
+  `tests/test_water_light.ae` holds the shadow, a lamp at night and the key
+  light; `tests/test_gpu_sea.ae` the lighting point by point.
 - **Volumetric clouds.** A layer of cloud marched in the sky shader over
   whatever sky is set, built the way a production sky builds it: a weather
   map says where cloud is and what kind, from a low stratus to a tall
@@ -1407,6 +1428,27 @@ the scene DSL writes `emissive(r, g, b, strength)` and `emissive_map(path)`.
 - an emissive orange reads 225 195 0;
 - a half-white map glows only on its white half;
 - OpenGL and Vulkan agree to 1 of 255.
+
+### A surface's roughness, metallic and occlusion maps (#1113, Vulkan)
+
+Wet mud beside dry grass, polished metal beside its rust: one material whose
+roughness and metallic vary across it.
+- `core.model_set_roughness_map(m, path)` (`material_set_roughness_path`)
+  reads roughness from the map's G and metallic from its B, times the
+  material's roughness and metallic (`model_set_pbr`), as glTF's
+  `metallicRoughnessTexture` is;
+- `core.model_set_occlusion_map(m, path, strength)`
+  (`material_set_occlusion_path`) reads baked ambient occlusion from its R,
+  which darkens the sky's light on the surface by `strength` (0 none, 1 all
+  of it) and leaves the lights', as glTF's `occlusionTexture` is.
+
+Both are data, read linear. Vulkan's draw set has them at bindings 12 and
+13; a material without them binds the default texture there and reads
+neither. glTF materials bring theirs, an ORM image packing all three read
+once; the scene file keeps `roughness_path`, `occlusion_path` and
+`occlusion_strength`. `tests/test_surface_maps.ae` holds a map's G of 1 to
+the factor's roughness and its G of 0.1 to a smooth surface, its B to metal,
+and an occlusion map's R of 0 to a darker sky light, none at strength 0.
 
 ### Cutouts: glTF's alphaMode, and their shadows
 

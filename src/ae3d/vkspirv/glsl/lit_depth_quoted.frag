@@ -47,6 +47,9 @@ struct DrawMaterial {
     int normal_map;
     vec3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     vec4 draw_unread[24];

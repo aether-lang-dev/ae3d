@@ -230,6 +230,23 @@ renderer in alternating blocks, the fastest block of six; Vulkan at 1x MSAA
 | the same, budget 64,000 (the default) | 64,000 | 1.02 ms | 2.57 ms |
 | walker at 1.7 m, budget 16,000 (grass to the horizon, most of the frame) | 16,000 | -0.42 ms | 0.59 ms |
 
+The blades the device places (#1237), on the same machine and field, its
+ground covered from above (the cells left it bare between their clumps):
+
+| view | blades | Vulkan 1x | Vulkan 4x |
+|---|---|---|---|
+| builder, 170 m off at 45 degrees, budget 16,000 | 14,673 | 2.37 ms | 5.82 ms |
+| the same, budget 32,000 | 28,972 | 3.08 ms | 6.06 ms |
+| the same, budget 64,000 | 57,941 | 6.15 ms | 8.59 ms |
+| walker at 1.7 m, budget 16,000 | 15,464 | -1.89 ms | 1.07 ms |
+
+Of the builder's 2.37 ms at 1x, the placement's compute is 0.5 to 0.7 ms and
+the cascades' casters about 1.5 ms; the scene pass itself takes 0.24 ms
+more. At 4x the blades' edges cost the scene pass 5 ms more. A walker's view
+costs less than the bare ground, as the cells' does. These runs are the
+fastest of six blocks on a shared machine, which moved a bare frame between
+16 and 22 ms: read them to a millisecond.
+
 From a walker's height the field costs less than the bare ground it hides:
 its blades are lit for less than the ground's surface model, and through the
 prepass a covered pixel of ground is never lit.
