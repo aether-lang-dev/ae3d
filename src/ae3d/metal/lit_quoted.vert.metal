@@ -46,11 +46,11 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
-    char ae_pad0[4];
     float4 sway;
     int meadow;
-    char ae_pad1[12];
+    char ae_pad0[12];
     float4 meadow_field;
     float4 meadow_heights;
     float4 meadow_blade;
@@ -73,7 +73,8 @@ static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
 static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
 static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
 static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
-static_assert(__builtin_offsetof(Draw, sway_mode) == 232, "Draw.sway_mode: std140");
+static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colour: std140");
+static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
 static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
@@ -301,6 +302,7 @@ struct ae_lit_vertex_in {
     float inOcclusion [[attribute(10)]];
     float2 inMaskUV [[attribute(12)]];
     float4 instanceExtras [[attribute(13)]];
+    float4 inColour [[attribute(14)]];
 };
 
 struct ae_lit_vertex_out {
@@ -548,6 +550,7 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     float inOcclusion = ae_in.inOcclusion;
     float2 inMaskUV = ae_in.inMaskUV;
     float4 instanceExtras = ae_in.instanceExtras;
+    float4 inColour = ae_in.inColour;
     constant Draw& draw = ae_set0.draw;
     constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
@@ -630,6 +633,9 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     }
     float3 normal_out = normalize((ae_mat3(model_matrix) * posed_normal));
     float3 instance_colour = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
+    if (draw.vertex_colour != 0) {
+        instance_colour = instance_colour * inColour.xyz;
+    }
     float4 light_space = (draw.light_space * float4(frag_pos, 1.0));
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade(inPosition, instanceModel, instanceColor, draw, eye, field_map, ae_smp_field_map);

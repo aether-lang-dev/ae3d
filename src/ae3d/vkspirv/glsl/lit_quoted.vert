@@ -28,6 +28,7 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
     vec4 sway;
     int meadow;
@@ -150,6 +151,7 @@ layout(location = 9) in vec4 inWeights;
 layout(location = 10) in float inOcclusion;
 layout(location = 12) in vec2 inMaskUV;
 layout(location = 13) in vec4 instanceExtras;
+layout(location = 14) in vec4 inColour;
 
 layout(location = 0) out vec2 fragTexCoord;
 layout(location = 1) out vec3 Normal;
@@ -453,6 +455,9 @@ void main() {
     }
     vec3 normal_out = normalize((mat3(model_matrix) * posed_normal));
     vec3 instance_colour = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    if (draw.vertex_colour != 0) {
+        instance_colour = instance_colour * inColour.xyz;
+    }
     vec4 light_space = (draw.light_space * vec4(frag_pos, 1.0));
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade();

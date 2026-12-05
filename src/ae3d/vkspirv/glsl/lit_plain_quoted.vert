@@ -28,6 +28,7 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
     vec4 sway;
     int meadow;

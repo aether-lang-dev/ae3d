@@ -1276,11 +1276,13 @@ model's second UV set, or its first when it has none.
   surface by its value and the channel's strength
   (`model_set_damage_colour`).
 - **The second UV set.** `mesh_set_uv1`, read from glTF's TEXCOORD_1, is
-  carried in the skin stream, which is now three vec4s a vertex: joints,
-  weights, then the UV set and two spare floats (the alignment the compute
-  skinning reads). A vertex without one reads (-1, -1), from the stride-zero
-  empty element on Vulkan and the generic attribute on OpenGL, and the
-  shader takes the first set. Give a figure whose first UVs are mirrored or
+  carried in the mesh's second stream, three vec4s a vertex: joints,
+  weights, then the UV set, the vertex's colour (RGBA8 in one float's
+  bytes) and a spare float (the alignment the compute skinning reads). The
+  stream is a mesh's whether or not a skeleton poses it: a static mesh with
+  a second UV set or colours draws through the pipelines that read it, its
+  vertices unposed (#1125, Vulkan). A vertex without one reads (-1, -1)
+  and the shader takes the first set. Give a figure whose first UVs are mirrored or
   tiled a second set: a mask over overlapping UVs puts two places in one
   texel.
 - **Sending it.** OpenGL writes a changed mask with `glTexSubImage2D`.
@@ -1318,7 +1320,8 @@ texels, the same texels on both renderers. On a 256 x 256 mask a hit costs
 - **The second UV set:** on a skinned grid whose first UVs mirror its left
   half onto its right, a splat on the right draws 517 blood pixels there and
   none on the left (517 there too without the second set), and the blood
-  moves with the skin.
+  moves with the skin. The same grid with no skeleton draws 587 on the
+  right and none on the left (Vulkan).
 - **Validation:** none under the Khronos layer with synchronisation
   validation.
 
@@ -1449,6 +1452,21 @@ once; the scene file keeps `roughness_path`, `occlusion_path` and
 `occlusion_strength`. `tests/test_surface_maps.ae` holds a map's G of 1 to
 the factor's roughness and its G of 0.1 to a smooth surface, its B to metal,
 and an occlusion map's R of 0 to a darker sky light, none at strength 0.
+
+### Vertex colour (#1126, Vulkan)
+
+A terrain's tint, a foliage card's darkening at its base, a prop's painted
+grime: a colour per vertex, multiplying the material's (and an instance's).
+`core.mesh_set_color(mesh, i, r, g, b, a)` sets one, `mesh_has_colors` and
+`mesh_color` read them back; glTF's `COLOR_0` (VEC3 or VEC4, floats or
+normalized bytes or shorts) is read into it. The colour is four bytes in the
+mesh's second stream, beside the second UV set, so a skinned figure keeps
+its colours and a static mesh with colours draws as one with a second UV
+set does. Decimation averages it where vertices merge. A mesh without
+colours reads white and pays nothing: the draw's `vertex_colour` flag is off
+and its pipeline reads no stream. `tests/test_vertex_colour.ae` holds a
+square's red and blue vertices to red and blue on screen, static and
+skinned, and the square without them to one even grey.
 
 ### Cutouts: glTF's alphaMode, and their shadows
 

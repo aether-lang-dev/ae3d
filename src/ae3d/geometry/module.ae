@@ -31,11 +31,11 @@
 // its loops on the thread that calls them.
 
 exports (
-    GeoMesh, GeoInstances, VERTEX_FLOATS, SKIN_FLOATS, POINT_FLOATS,
+    GeoMesh, GeoInstances, VERTEX_FLOATS, SKIN_FLOATS, STREAM_UV1, STREAM_COLOUR, WHITE, POINT_FLOATS,
     MAX_MESH_VERTICES, MAX_MESH_INDICES, MAX_INSTANCES,
     mesh_create, mesh_clone, mesh_destroy, mesh_reserve, mesh_push_vertex, mesh_push_index, mesh_append_raw,
     mesh_set_skin, mesh_is_skinned, mesh_skin_data, mesh_skin_joint, mesh_skin_weight,
-    mesh_set_uv1, mesh_has_uv1, mesh_uv1,
+    mesh_set_uv1, mesh_has_uv1, mesh_uv1, mesh_has_stream, mesh_set_color, mesh_has_colors, mesh_color,
     mesh_set_occlusion, mesh_occlusion, mesh_vertex_count, mesh_index_count,
     mesh_pos_x, mesh_pos_y, mesh_pos_z, mesh_set_pos, mesh_set_uv, mesh_set_normal,
     mesh_norm_x, mesh_norm_y, mesh_norm_z, mesh_u, mesh_v, mesh_index_at, mesh_recalc_normals,
@@ -69,12 +69,18 @@ extern cos(x: float) -> float
 extern geometry_yaw_rows_for_pool(context: ptr, start: int, end: int)
 
 const VERTEX_FLOATS = 9
-// A skinned vertex's stream: four joints, four weights, and the mesh's
-// second UV set (#544) with two floats to spare -- three vec4s, the
-// alignment the compute skinning reads it at. A vertex with no second UV
-// set holds (-1, -1) there, and the scene's shader takes its first.
+// A vertex's second stream: four joints, four weights, the mesh's second UV
+// set (#544), its colour (#1126) as four bytes in one float's place, and
+// one float to spare -- three vec4s, the alignment the compute skinning
+// reads it at. A mesh has it when it is skinned, or has a second UV set or
+// colours, skinned or not (#1125): a vertex not skinned is joint 0's whole,
+// which nothing poses. A vertex with no second UV set holds (-1, -1) there,
+// and the scene's shader takes its first; one with no colour is white.
 const SKIN_FLOATS = 12
+const STREAM_UV1 = 8
+const STREAM_COLOUR = 10
 const NO_UV1 = 0.0 - 1.0
+const WHITE = 0 - 1
 // A point: where it is and its scale, its colour, its phase, then its
 // alpha, how much of its life is gone and its turn (#728), and how long it
 // is drawn along that turn over its width (#738, 0 for square).
@@ -115,6 +121,10 @@ struct GeoMesh {
     // The second UV set (#544), f32[vertex_capacity * 2], or null: what a
     // damage mask is laid out over where the first is mirrored or tiled.
     uv1: ptr
+    // Whether its stream has joints a skeleton poses (mesh_set_skin), and
+    // whether a vertex was given a colour (mesh_set_color).
+    jointed: int
+    coloured: int
 }
 
 // ae3d_inst in native/gpu/stores.h, field for field.
@@ -181,6 +191,8 @@ mesh_clone(handle: ptr) -> ptr {
         memcpy(copy.skin, src.skin, vertices * ((SKIN_FLOATS * 4) as long))
         copy.skin_dirty = 1
     }
+    copy.jointed = src.jointed
+    copy.coloured = src.coloured
     if src.uv1 != null && src.vertex_count > 0 {
         copy.uv1 = calloc(src.vertex_count, 2 * 4)
         if copy.uv1 == null { mesh_destroy(copy as ptr); return null }
@@ -238,7 +250,7 @@ grow_vertices(m: *GeoMesh, needed: int) -> bool {
         if skin == null { return false }
         memset(skin + span(old, SKIN_FLOATS * 4), 0, span(capacity - old, SKIN_FLOATS * 4))
         m.skin = skin
-        skin_uv1_blank(m, old, capacity)
+        stream_blank(m, old, capacity)
     }
     if m.uv1 != null {
         uv1 = realloc(m.uv1, span(capacity, 2 * 4))
@@ -342,19 +354,8 @@ mesh_set_skin(handle: ptr, i: int, j0: int, j1: int, j2: int, j3: int,
     if handle == null { return 0 }
     m = handle as *GeoMesh
     if i < 0 || i >= m.vertex_count { return 0 }
-    if m.skin == null {
-        m.skin = calloc(m.vertex_capacity, SKIN_FLOATS * 4)
-        if m.skin == null { return 0 }
-        skin_uv1_blank(m, 0, m.vertex_capacity)
-        // A second UV set set before the skin rides in it from now on.
-        if m.uv1 != null {
-            k = 0
-            while k < m.vertex_count {
-                skin_uv1_write(m, k)
-                k = k + 1
-            }
-        }
-    }
+    if !ensure_stream(m) { return 0 }
+    m.jointed = 1
     s = m.skin as f32[]
     at = i * SKIN_FLOATS
     s[at] = j0
@@ -378,29 +379,51 @@ mesh_set_skin(handle: ptr, i: int, j0: int, j1: int, j2: int, j3: int,
     return 1
 }
 
-// The skin stream's second-UV floats for vertices [from, to), as none.
-skin_uv1_blank(m: *GeoMesh, from: int, to: int) {
+// The stream's vertices [from, to) as an unwritten vertex is: joint 0's
+// whole, no second UV, white.
+stream_blank(m: *GeoMesh, from: int, to: int) {
     s = m.skin as f32[]
+    w = m.skin as int[]
     k = from
     while k < to {
-        s[k * SKIN_FLOATS + 8] = NO_UV1
-        s[k * SKIN_FLOATS + 9] = NO_UV1
+        s[k * SKIN_FLOATS + 4] = 1.0
+        s[k * SKIN_FLOATS + STREAM_UV1] = NO_UV1
+        s[k * SKIN_FLOATS + STREAM_UV1 + 1] = NO_UV1
+        w[k * SKIN_FLOATS + STREAM_COLOUR] = WHITE
         k = k + 1
     }
+}
+
+// The mesh's second stream, made blank where it has none, with a second
+// UV set set before it written in. False when it could not be made.
+ensure_stream(m: *GeoMesh) -> bool {
+    if m.skin != null { return true }
+    m.skin = calloc(m.vertex_capacity, SKIN_FLOATS * 4)
+    if m.skin == null { return false }
+    stream_blank(m, 0, m.vertex_capacity)
+    if m.uv1 != null {
+        k = 0
+        while k < m.vertex_count {
+            skin_uv1_write(m, k)
+            k = k + 1
+        }
+    }
+    m.skin_dirty = 1
+    return true
 }
 
 // Vertex i's second UV, from the mesh's own set into the skin stream.
 skin_uv1_write(m: *GeoMesh, i: int) {
     s = m.skin as f32[]
     u = m.uv1 as f32[]
-    s[i * SKIN_FLOATS + 8] = u[i * 2]
-    s[i * SKIN_FLOATS + 9] = u[i * 2 + 1]
+    s[i * SKIN_FLOATS + STREAM_UV1] = u[i * 2]
+    s[i * SKIN_FLOATS + STREAM_UV1 + 1] = u[i * 2 + 1]
 }
 
 // Vertex i's place in the mesh's second UV set (#544): glTF's TEXCOORD_1,
-// a damage mask's unwrap where the first set is mirrored or tiled. Kept
-// with the mesh, and in the skin stream where the mesh is skinned, which is
-// where the renderers read it from.
+// a damage mask's unwrap where the first set is mirrored or tiled, a
+// lightmap's. Kept with the mesh, and in its second stream, skinned or not
+// (#1125), which is where the renderers read it from.
 mesh_set_uv1(handle: ptr, i: int, u: float, v: float) -> int {
     if handle == null { return 0 }
     m = handle as *GeoMesh
@@ -412,11 +435,47 @@ mesh_set_uv1(handle: ptr, i: int, u: float, v: float) -> int {
     t = m.uv1 as f32[]
     t[i * 2] = u as f32
     t[i * 2 + 1] = v as f32
-    if m.skin != null {
-        skin_uv1_write(m, i)
-        m.skin_dirty = 1
-    }
+    if !ensure_stream(m) { return 0 }
+    skin_uv1_write(m, i)
+    m.skin_dirty = 1
     return 1
+}
+
+// Vertex i's colour (#1126), each channel 0 to 1: it multiplies the
+// surface's albedo, as glTF's COLOR_0 does -- a terrain's tint, a foliage
+// card's, occlusion baked per vertex. Kept in the second stream as four
+// bytes; a vertex never given one is white.
+mesh_set_color(handle: ptr, i: int, r: float, g: float, b: float, a: float) -> int {
+    if handle == null { return 0 }
+    m = handle as *GeoMesh
+    if i < 0 || i >= m.vertex_count { return 0 }
+    if !ensure_stream(m) { return 0 }
+    packed = unit_byte(r) | (unit_byte(g) << 8) | (unit_byte(b) << 16) | (unit_byte(a) << 24)
+    (m.skin as int[])[i * SKIN_FLOATS + STREAM_COLOUR] = packed
+    m.coloured = 1
+    m.skin_dirty = 1
+    return 1
+}
+
+unit_byte(x: float) -> int {
+    if x <= 0.0 { return 0 }
+    if x >= 1.0 { return 255 }
+    return (x * 255.0 + 0.5) as int
+}
+
+mesh_has_colors(handle: ptr) -> int {
+    if handle == null { return 0 }
+    return (handle as *GeoMesh).coloured
+}
+
+// Vertex i's colour channel `c` (0 red to 3 alpha), 0 to 1; white where it
+// has none.
+mesh_color(handle: ptr, i: int, c: int) -> float {
+    if handle == null || c < 0 || c > 3 { return 1.0 }
+    m = handle as *GeoMesh
+    if m.skin == null || i < 0 || i >= m.vertex_count { return 1.0 }
+    word = (m.skin as int[])[i * SKIN_FLOATS + STREAM_COLOUR]
+    return ((word >> (c * 8)) & 255) as float / 255.0
 }
 
 mesh_has_uv1(handle: ptr) -> int {
@@ -438,7 +497,14 @@ mesh_uv1(handle: ptr, i: int) -> (float, float) {
     return t[i * 2] as float, t[i * 2 + 1] as float
 }
 
+// Whether a skeleton poses it: its stream has joints (mesh_set_skin).
 mesh_is_skinned(handle: ptr) -> int {
+    if handle == null { return 0 }
+    return (handle as *GeoMesh).jointed
+}
+
+// Whether it has a second stream: skinned, or a second UV set or colours.
+mesh_has_stream(handle: ptr) -> int {
     if handle == null { return 0 }
     if (handle as *GeoMesh).skin != null { return 1 }
     return 0
@@ -907,7 +973,8 @@ mesh_decimate(handle: ptr, cell_size: float) -> ptr {
     if n <= 0 { return null }
     ic = src.index_count
     inv = 1.0 / cell_size
-    skinned = src.skin != null
+    skinned = src.jointed != 0
+    coloured = src.coloured != 0
     cap = 64
     while cap < n * 2 { cap = cap * 2 }
 
@@ -925,6 +992,10 @@ mesh_decimate(handle: ptr, cell_size: float) -> ptr {
         weight_block = calloc(n * DECIMATE_JOINTS, 8)
         joints_used_block = calloc(n, 4)
     }
+    // A coloured mesh's colours, averaged over each cell as its positions are.
+    colour_block = null as ptr
+    if coloured { colour_block = calloc(n * 4, 8) }
+    tint = colour_block as float[]
     remap = remap_block as int[]
     acc = acc_block as float[]
     counts = count_block as int[]
@@ -978,6 +1049,13 @@ mesh_decimate(handle: ptr, cell_size: float) -> ptr {
             k = k + 1
         }
         counts[r] = counts[r] + 1
+        if coloured {
+            c4 = 0
+            while c4 < 4 {
+                tint[r * 4 + c4] = tint[r * 4 + c4] + mesh_color(handle, i, c4)
+                c4 = c4 + 1
+            }
+        }
         if skinned {
             k = 0
             while k < 4 {
@@ -1031,6 +1109,15 @@ mesh_decimate(handle: ptr, cell_size: float) -> ptr {
                          acc[base + 3] / c, acc[base + 4] / c, nx, ny, nz)
         r = r + 1
     }
+    if coloured {
+        r = 0
+        while r < reps {
+            c = 1.0
+            if counts[r] > 0 { c = counts[r] as float }
+            _t = mesh_set_color(out, r, tint[r * 4] / c, tint[r * 4 + 1] / c, tint[r * 4 + 2] / c, tint[r * 4 + 3] / c)
+            r = r + 1
+        }
+    }
     // The skin: the four heaviest joints of each representative's cell.
     if skinned {
         top_block = calloc(4, 4)
@@ -1081,6 +1168,7 @@ mesh_decimate(handle: ptr, cell_size: float) -> ptr {
 
     free(remap_block)
     free(acc_block)
+    if colour_block != null { free(colour_block) }
     free(count_block)
     free(key_block)
     free(value_block)
