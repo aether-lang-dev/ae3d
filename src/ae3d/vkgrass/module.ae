@@ -75,9 +75,14 @@ struct GrassState {
     casters: ptr                   // the blades that cast, for the shadow maps
     casters_memory: ptr
     caster_mesh: int               // the mesh they cast with: the far template
-    draws: *HostBuffer             // the two commands, mapped for their counts
+    draws: *HostBuffer             // the three commands
+    // The commands as each frame slot's pass left them, copied after it:
+    // read when the slot comes round, its fence passed, so a count is a
+    // whole frame's and never one the device is still adding to.
+    readback: ptr                  // *HostBuffer[FRAMES]
     sets: ptr                      // VkDescriptorSet[FRAMES]
     placed: bool                   // placed this frame
+    read_slot: int                 // the slot whose readback was last finished
     d0: float                      // the distance the thinning starts at, as the budget brought it
 }
 
@@ -240,6 +245,7 @@ free_field(c: *GrassState) {
     while i < FRAMES {
         if c.params != null { vkhost.host_buffer_free((c.params as ptr[])[i] as *HostBuffer) }
         if c.staging != null { vkhost.host_buffer_free((c.staging as ptr[])[i] as *HostBuffer) }
+        if c.readback != null { vkhost.host_buffer_free((c.readback as ptr[])[i] as *HostBuffer) }
         if c.sets != null && (c.sets as ptr[])[i] != null && g_pool != null {
             one = cell()
             (one as ptr[])[0] = (c.sets as ptr[])[i]
@@ -260,6 +266,7 @@ release_record(c: *GrassState) {
     if c.params != null { free(c.params) }
     if c.staging != null { free(c.staging) }
     if c.staged != null { free(c.staged) }
+    if c.readback != null { free(c.readback) }
     if c.sets != null { free(c.sets) }
     memset(c as ptr, 0, sizeof(GrassState) as long)
 }
@@ -288,6 +295,7 @@ create(capacity: int, width: int, height: int) -> int {
     c.params = calloc(FRAMES, 8)
     c.staging = calloc(FRAMES, 8)
     c.staged = calloc(FRAMES, 4)
+    c.readback = calloc(FRAMES, 8)
     c.sets = calloc(FRAMES, 8)
     map_bytes = width * height * 4
     ok = true
@@ -298,7 +306,10 @@ create(capacity: int, width: int, height: int) -> int {
         (c.params as ptr[])[i] = params as ptr
         (c.staging as ptr[])[i] = staging as ptr
         (c.staged as int[])[i] = 0 - 1
-        if params == null || staging == null { ok = false }
+        back = vkhost.host_buffer(COMMANDS * COMMAND_BYTES)
+        (c.readback as ptr[])[i] = back as ptr
+        if back != null { memset(back.mapped, 0, (COMMANDS * COMMAND_BYTES) as long) }
+        if params == null || staging == null || back == null { ok = false }
         i = i + 1
     }
     map = vkhost.device_buffer(map_bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT)
@@ -316,7 +327,7 @@ create(capacity: int, width: int, height: int) -> int {
     c.casters_memory = casters.memory
     c.draws = vkhost.mapped_buffer(COMMANDS * COMMAND_BYTES,
                                    vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                                   vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+                                   vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
     ok = ok && c.map != null && c.near != null && c.far != null && c.casters != null && c.draws != null
     if !ok {
         free_field(c)
@@ -398,7 +409,9 @@ destroy(handle: int) {
 // not a synchronised read.
 count(handle: int, level: int) -> int {
     if !valid(handle) || level < 0 || level >= COMMANDS { return 0 }
-    return ((field_at(handle - 1).draws.mapped) as uint32[])[level * 5 + 1] as int
+    c = field_at(handle - 1)
+    back = (c.readback as ptr[])[c.read_slot] as *HostBuffer
+    return (back.mapped as uint32[])[level * 5 + 1] as int
 }
 
 // The distance the thinning starts at, as the budget last set it.
@@ -465,7 +478,10 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     if reach <= 0.0 { return false }
 
     // The distance the thinning starts at: where a blade is lod_pixels
-    // wide, brought in while the frames before placed past the budget.
+    // wide, brought in while the frames before placed past the budget and
+    // let out while they placed well under it. This slot's last frame is
+    // finished (its fence passed): its counts are whole.
+    c.read_slot = frame
     width = g.blade.y
     lod_pixels = g.lod.x
     if lod_pixels <= 0.0 { lod_pixels = 1.0 }
@@ -474,11 +490,18 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     if c.d0 <= 0.0 { c.d0 = sharp }
     drawn = (count(handle, 0) + count(handle, 1)) as float
     if budget > 0.0 && drawn > 0.0 {
-        // The count of a view goes as D0 squared: a square root's step,
-        // held to a tenth a frame so the thinning eases.
-        step = sqrt(budget / drawn)
-        if step < 0.9 { step = 0.9 }
-        if step > 1.1 { step = 1.1 }
+        // The count of a view goes as D0 squared: a square root's step
+        // toward the budget, held still between 0.85 and 1 of it (a still
+        // camera's thinning does not move) and to 2% a frame outside it,
+        // which the fade at the edge of each blade's keep takes smoothly.
+        step = 1.0
+        if drawn > budget { step = sqrt(budget / drawn) }
+        if drawn < budget * 0.85 { step = sqrt(budget * 0.92 / drawn) }
+        if step < 0.98 { step = 0.98 }
+        if step > 1.02 { step = 1.02 }
+        // A stream full is blades dropped in whatever order the device
+        // placed them, which differs frame to frame: a fifth in at once.
+        if count(handle, 0) >= c.capacity || count(handle, 1) >= c.capacity { step = 0.8 }
         c.d0 = c.d0 * step
     }
     if c.d0 > sharp { c.d0 = sharp }
@@ -593,8 +616,15 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     vk.vkCmdDispatch(commands, tx1 - tx0 + 1, tz1 - tz0 + 1, 1)
 
     buffer_barrier(commands, c.draws.buffer, vk.ACCESS_SHADER_WRITE_BIT,
-                   vk.ACCESS_INDIRECT_COMMAND_READ_BIT | vk.ACCESS_HOST_READ_BIT,
-                   vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_DRAW_INDIRECT_BIT | vk.PIPELINE_STAGE_HOST_BIT)
+                   vk.ACCESS_INDIRECT_COMMAND_READ_BIT | vk.ACCESS_TRANSFER_READ_BIT,
+                   vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_DRAW_INDIRECT_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT)
+    back = (c.readback as ptr[])[frame] as *HostBuffer
+    region = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
+    region.size = COMMANDS * COMMAND_BYTES
+    vk.vkCmdCopyBuffer(commands, c.draws.buffer, back.buffer, 1, region as ptr)
+    free(region as ptr)
+    buffer_barrier(commands, back.buffer, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_HOST_READ_BIT,
+                   vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_HOST_BIT)
     buffer_barrier(commands, c.near, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
                    vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
     buffer_barrier(commands, c.far, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
