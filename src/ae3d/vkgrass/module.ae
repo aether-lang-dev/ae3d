@@ -31,7 +31,7 @@ import ae3d.vkspirv
 import ae3d.core
 
 exports (
-    start, stop, frame_start, create, destroy, valid, capacity, place, placed, draw, count, reach, TILE
+    start, stop, frame_start, create, destroy, valid, capacity, place, placed, draw, count, reach, shadow_draw, caster_reach, TILE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -46,11 +46,14 @@ const MAX_FIELDS = 8
 // The side of a tile, in metres: a workgroup's ground.
 const TILE = 4.0
 const COMMAND_BYTES = 20
-const COMMANDS = 2
-// Params: six planes, then eye, field, heights, blade, view and clump as
-// vec4s, then the grid as an ivec4 -- fourteen vec4s.
-const PARAMS_BYTES = 224
-const BINDINGS = 5
+const COMMANDS = 3
+// Params: six planes, then eye, field, heights, blade, view, clump and
+// shade as vec4s, then the grid as an ivec4 -- fifteen vec4s.
+const PARAMS_BYTES = 240
+const BINDINGS = 6
+// The least height on the screen, in pixels, a blade casts at: a shadow
+// shorter than this is under a texel of the nearest cascade.
+const CASTER_PIXELS = 6.0
 // The record: an instance's twenty floats (ae3d.vkpipes' INSTANCE_STRIDE).
 const RECORD_BYTES = 80
 
@@ -69,6 +72,9 @@ struct GrassState {
     near_memory: ptr
     far: ptr
     far_memory: ptr
+    casters: ptr                   // the blades that cast, for the shadow maps
+    casters_memory: ptr
+    caster_mesh: int               // the mesh they cast with: the far template
     draws: *HostBuffer             // the two commands, mapped for their counts
     sets: ptr                      // VkDescriptorSet[FRAMES]
     placed: bool                   // placed this frame
@@ -245,6 +251,7 @@ free_field(c: *GrassState) {
     vkhost.device_buffer_free(DeviceBuffer { buffer: c.map, memory: c.map_memory })
     vkhost.device_buffer_free(DeviceBuffer { buffer: c.near, memory: c.near_memory })
     vkhost.device_buffer_free(DeviceBuffer { buffer: c.far, memory: c.far_memory })
+    vkhost.device_buffer_free(DeviceBuffer { buffer: c.casters, memory: c.casters_memory })
     vkhost.host_buffer_free(c.draws)
     release_record(c)
 }
@@ -304,10 +311,13 @@ create(capacity: int, width: int, height: int) -> int {
     far = vkhost.device_buffer(capacity * RECORD_BYTES, streams)
     c.far = far.buffer
     c.far_memory = far.memory
+    casters = vkhost.device_buffer(capacity * RECORD_BYTES, streams)
+    c.casters = casters.buffer
+    c.casters_memory = casters.memory
     c.draws = vkhost.mapped_buffer(COMMANDS * COMMAND_BYTES,
                                    vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                    vk.BUFFER_USAGE_TRANSFER_DST_BIT)
-    ok = ok && c.map != null && c.near != null && c.far != null && c.draws != null
+    ok = ok && c.map != null && c.near != null && c.far != null && c.casters != null && c.draws != null
     if !ok {
         free_field(c)
         return 0
@@ -337,6 +347,7 @@ create(capacity: int, width: int, height: int) -> int {
                 if b == 2 { info.buffer = c.near }
                 if b == 3 { info.buffer = c.far }
                 if b == 4 { info.buffer = c.draws.buffer }
+                if b == 5 { info.buffer = c.casters }
                 info.offset = 0
                 info.range = vk.WHOLE_SIZE
                 w = (writes + b * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
@@ -381,7 +392,8 @@ destroy(handle: int) {
     free_field(c)
 }
 
-// How many blades the pass last put in stream `level` (0 near, 1 far): read
+// How many blades the pass last put in stream `level` (0 near, 1 far, 2
+// the casters): read
 // from the command, so of the last frame the device finished. A statistic,
 // not a synchronised read.
 count(handle: int, level: int) -> int {
@@ -441,7 +453,7 @@ put_vec4(at: f32[], k: int, v: Vec4) {
 // that the fade reaches, and the streams and commands made visible to the
 // vertex input and the indirect reads that follow.
 place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: float, pixels: float,
-      near_indices: int, far_indices: int) -> bool {
+      near_indices: int, far_indices: int, far_mesh: int) -> bool {
     if !vkframe.recording() || vkframe.pass_open() || !valid(handle) || g == null { return false }
     c = field_at(handle - 1)
     if c.placed { return true }
@@ -506,6 +518,8 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     memset(g_commands, 0, (COMMANDS * COMMAND_BYTES) as long)
     words[0] = near_indices
     words[5] = far_indices
+    words[10] = far_indices
+    c.caster_mesh = far_mesh
     vk.vkCmdUpdateBuffer(commands, c.draws.buffer, 0, (COMMANDS * COMMAND_BYTES) as long, g_commands)
     buffer_barrier(commands, c.draws.buffer, vk.ACCESS_TRANSFER_WRITE_BIT,
                    vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT,
@@ -561,11 +575,15 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     at[45] = TILE as f32
     at[46] = g.fade.z as f32
     at[47] = g.fade.w as f32
+    at[48] = CASTER_PIXELS as f32
+    at[49] = 0.0
+    at[50] = 0.0
+    at[51] = 0.0
     grid = params.mapped as int[]
-    grid[48] = tx0
-    grid[49] = tz0
-    grid[50] = c.capacity
-    grid[51] = 0
+    grid[52] = tx0
+    grid[53] = tz0
+    grid[54] = c.capacity
+    grid[55] = 0
 
     vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_pipeline)
     one = cell()
@@ -581,18 +599,34 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
                    vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
     buffer_barrier(commands, c.far, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
                    vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
+    buffer_barrier(commands, c.casters, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+                   vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
     c.placed = true
     return true
 }
 
-// A draw of `mesh` with stream `level` (0 near, 1 far) of field `handle` as
-// its instances, as many as the pass placed: lit through the current
-// pipeline family, or into the shadow pass (`shadow`).
-draw(mesh: int, texture: int, handle: int, level: int, shadow: bool) {
-    if !valid(handle) || level < 0 || level >= COMMANDS { return }
+// A lit draw of `mesh` with stream `level` (0 near, 1 far) of field
+// `handle` as its instances, as many as the pass placed, through the
+// current pipeline family.
+draw(mesh: int, texture: int, handle: int, level: int) {
+    if !valid(handle) || level < 0 || level > 1 { return }
     c = field_at(handle - 1)
     if !c.placed { return }
     stream = c.near
     if level == 1 { stream = c.far }
-    vkframe.draw_indirect(mesh, texture, stream, c.draws.buffer, (level * COMMAND_BYTES) as long, shadow)
+    vkframe.draw_indirect(mesh, texture, stream, c.draws.buffer, (level * COMMAND_BYTES) as long, false)
 }
+
+// The field's casters into the shadow pass, with the far template.
+shadow_draw(handle: int) {
+    if !valid(handle) { return }
+    c = field_at(handle - 1)
+    if !c.placed || c.caster_mesh == 0 { return }
+    vkframe.draw_indirect(c.caster_mesh, vkframe.default_texture(), c.casters, c.draws.buffer,
+                          (2 * COMMAND_BYTES) as long, true)
+}
+
+// How far from the eye a blade can stand and still cast (CASTER_PIXELS
+// tall on the screen), for blades `tallest` metres at most and `pixels`
+// pixels a metre at a metre.
+caster_reach(tallest: float, pixels: float) -> float { return tallest * pixels / CASTER_PIXELS }
