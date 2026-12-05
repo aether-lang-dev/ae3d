@@ -160,6 +160,63 @@ grass.grass_field_free(e, f)
 - **Saved.** A field's models are not written to a scene file: the program
   makes the field again from its own map.
 
+### On Vulkan: blades placed on the device (#1237)
+
+On a Vulkan engine (`grass_field_new`, or `grass_field_set_device(f, true)`
+for a program drawing the field itself) no cell is streamed. A compute pass
+(`ae3d.vkgrass`, the shader `COMPUTE_GRASS_PLACE`) makes the blades the view
+sees every frame from the same map, one blade an instance, and the draws
+read their counts from indirect commands: the CPU sends the view's planes,
+the eye and a few numbers, and nothing of a blade comes back. OpenGL 4.1 has
+no compute and keeps the cells.
+
+- **Placement.** A workgroup a 4 m tile of the square round the eye the fade
+  reaches; a tile out of the view is dropped whole. A tile's blades are
+  `grass_field_set_blades_per_metre` (48 by default) a square metre at
+  their densest, each from its hash and the map under it: its root and
+  ground, the density's share and the clearings as the cells had them.
+- **Thinning without bands.** Blade i of a tile has the rank (i + 0.5) / N
+  and is kept where its rank is under keep(d) = min(1, (D0 / d)^2), d its own
+  distance: the blades a pixel holds are the same at every distance, and the
+  count of a view grows with the log of its reach. A kept blade is drawn
+  1/sqrt(keep) wider, so the cover holds; the last two fifths of a blade's
+  keep shrink it to nothing, so it leaves without a pop. D0 is where a blade
+  is `lod_pixels` wide, brought in while the frames before placed past the
+  budget (counted from each frame slot's own copy once its fence has
+  passed, so a count is never half-written) and held still within 15% under
+  it: a still camera's thinning does not move.
+- **Seen from above.** A thinned blade the eye looks down on grows, its
+  width and length alike, and lies over, until the blades cover the ground
+  twice over (at random, e^-2 of it, an eighth, shows between them): a
+  builder's camera sees the field covered by tufts, a walker's by blades,
+  with no level between. Weighted by how steeply the eye looks down and how
+  thinned the blade is, so a blade at full density, or seen from the side,
+  is as it was.
+- **The blade.** A cubic Bezier from its root to its tip (Jahrmann and
+  Wimmer; Ghost of Tsushima, GDC 2021): upright at the root, arched by its
+  bend, its tip leaning along its way, its width tapering. Seen edge on it
+  turns toward the eye by how edge on it is, so it never thins to a line
+  that comes and goes. Its normal is the curve's, rounded across the blade,
+  turned to the eye and drawn toward the sky with distance. Blades grow in
+  clumps (a Voronoi cell of `grass_field_set_clumps`' metres, 1.1 by
+  default) that share a way, a height and a shade, and splay out from the
+  clump's middle.
+- **Two templates.** A blade standing 24 pixels tall or more on the screen
+  is drawn with seven rows (15 vertices), the rest with three (7): the
+  rows of each crowd toward the tip, where the curve turns, and at the
+  switch the two differ by under half a pixel.
+- **Shadows.** The blades cast cascade by cascade: the compute sorts each
+  into the cascades its depth along the view falls in (the next one too in
+  the band the lit pass blends them over, and its height past either end),
+  where it stands at least one and a half of that cascade's texels tall
+  upright, and each cascade draws its own with the three-row template. Its
+  shadow grows in over the next half texel, so none pops. A lamp's faces
+  take the nearest cascade's, the blades round the eye.
+- **The budget.** 20,000 blades by default when the program sets none
+  (64,000 for the cells, whose clumps were a triangle each).
+  `grass_field_blades(f)` and `grass_field_cells(f, 0)` / `(f, 1)` read the
+  near and far counts back, a frame or two behind.
+
 `benchmarks/bench_grass.ae` times a 200 m field over a ground plane under a
 sun with shadows, in a gusty wind, at 2560x1440 on an M1 Pro (Vulkan through
 MoltenVK; it skips on a software rasteriser), each frame whole, the field's models in and out of the
