@@ -1,0 +1,297 @@
+// Kernels (ae3d.gpu's kernel) run three ways from one quote: on the GPU by
+// ae3d.vkcompute (their SPIR-V tests/lib/kernelcard_spirv), natively
+// (tests/lib/kernelcard_native) and by gpu.cpu_run over the tree. A dense
+// layer forward over a batch, then its weights and biases moved down their
+// gradients by what it wrote, as one run on the GPU: the update reads the
+// forward's buffer, a barrier between, a wait at the end. Sizes that are
+// not a workgroup's (37 inputs, 13 outputs, a batch of 19), each of the
+// activations, ReLU, sigmoid, tanh and none. Native and cpu_run agree to a
+// single's last bits; the GPU to a few of them (its exp and tanh are its
+// own). Without Vulkan the GPU's part is skipped, said.
+
+import std.heap
+import ae3d.gpu
+import ae3d.vkcompute
+import ae3d.shaderlib (Floats, floats_of, floats_at_i, floats_set, Ints, ints_of, ints_at_i, ints_set)
+import tests.lib.kernelcard
+import tests.lib.kernelcard_spirv
+import tests.lib.kernelcard_native
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+var g_fails = 0
+
+check(what: string, ok: bool) {
+    if ok {
+        println("  [PASS] ${what}")
+    } else {
+        println("  [FAIL] ${what}")
+        g_fails = g_fails + 1
+    }
+}
+
+absf(a: float) -> float { if a < 0.0 { return 0.0 - a } return a }
+
+const INS = 37
+const OUTS = 13
+const BATCH = 19
+const STEP = 0.05
+
+// a host buffer of n floats, zeroed: what the native and cpu_run ways write;
+// let go of by let_go
+fn host(n: int) -> Floats { return floats_of(calloc(n, 4), n) }
+fn let_go(a: Floats) { free(a.data) }
+fn let_go_ints(a: Ints) { free(a.data) }
+
+// the same numbers into each of the three ways' inputs: -1 to 1, from a
+// seed, as a network's are
+var g_seed: long = 12345
+fn fill(a: Floats, b: Floats, c: Floats, n: int) {
+    i = 0
+    while i < n {
+        g_seed = (g_seed * 1103515245 + 12345) % 2147483648
+        v = (g_seed % 20001) / 10000.0 - 1.0
+        floats_set(a, i, v)
+        floats_set(b, i, v)
+        floats_set(c, i, v)
+        i = i + 1
+    }
+}
+
+fn worst(a: Floats, b: Floats, n: int) -> float {
+    w = 0.0
+    i = 0
+    while i < n {
+        d = absf(floats_at_i(a, i) - floats_at_i(b, i))
+        if d > w { w = d }
+        i = i + 1
+    }
+    return w
+}
+
+// the kernel over 0 to n by cpu_run, and it let go of
+fn interpreted(s: *GpuShader, n: int) -> bool {
+    ok = interpret(s, n)
+    gpu.shader_free(s)
+    return ok
+}
+
+fn interpret(s: *GpuShader, n: int) -> bool {
+    cx = gpu.cpu_new(s)
+    i = 0
+    while i < n {
+        p = gpu.v1(i * 1.0)
+        got = gpu.cpu_run(cx, p)
+        heap.free(p)
+        if got != null { heap.free(got) }
+        if gpu.last_error() != "" {
+            println("  cpu_run at ${i}: ${gpu.last_error()}")
+            gpu.cpu_free(cx)
+            return false
+        }
+        i = i + 1
+    }
+    gpu.cpu_free(cx)
+    return true
+}
+
+main() {
+    println("test_kernel")
+    f = floats_of(null, 0)
+    hf = kernelcard.forward(f, f, f, f, 1, 1, 0)
+    hu = kernelcard.update(f, f, f, f, f, f, 1, 1, 1, 0.0)
+    check("the native forward is the kernel's as it is now (its hash the tree's)",
+          kernelcard_native.forward_hash() == gpu.shader_hash(hf))
+    check("the SPIR-V of the update is the kernel's as it is now",
+          kernelcard_spirv.update().hash == gpu.shader_hash(hu))
+    gpu.shader_free(hf)
+    gpu.shader_free(hu)
+    gpu_ok = vkcompute.open()
+    if !gpu_ok { println("  [SKIP] the GPU's runs: ${vkcompute.last_error()}") }
+    nw = OUTS * INS
+    for act in [0, 1, 2, 3] {
+        // the three ways' buffers: x, w, b in; a out; w1, b1 the update's.
+        // The GPU's are vkcompute's, none without it
+        gx = floats_of(null, 0)
+        gw = floats_of(null, 0)
+        gb = floats_of(null, 0)
+        ga = floats_of(null, 0)
+        gw1 = floats_of(null, 0)
+        gb1 = floats_of(null, 0)
+        if gpu_ok {
+            gx = vkcompute.buffer(BATCH * INS)
+            gw = vkcompute.buffer(nw)
+            gb = vkcompute.buffer(OUTS)
+            ga = vkcompute.buffer(BATCH * OUTS)
+            gw1 = vkcompute.buffer(nw)
+            gb1 = vkcompute.buffer(OUTS)
+        }
+        nx = host(BATCH * INS)
+        nwt = host(nw)
+        nb = host(OUTS)
+        na = host(BATCH * OUTS)
+        nw1 = host(nw)
+        nb1 = host(OUTS)
+        cx = host(BATCH * INS)
+        cw = host(nw)
+        cb = host(OUTS)
+        ca = host(BATCH * OUTS)
+        cw1 = host(nw)
+        cb1 = host(OUTS)
+        if gpu_ok {
+            fill(gx, nx, cx, BATCH * INS)
+            fill(gw, nwt, cw, nw)
+            fill(gb, nb, cb, OUTS)
+        } else {
+            fill(nx, nx, cx, BATCH * INS)
+            fill(nwt, nwt, cw, nw)
+            fill(nb, nb, cb, OUTS)
+        }
+
+        // natively: forward over every output of every sample, then the update
+        i = 0
+        while i < BATCH * OUTS {
+            kernelcard_native.forward(OUTS, INS, nb, nwt, nx, act, na, i)
+            i = i + 1
+        }
+        i = 0
+        while i < nw + OUTS {
+            kernelcard_native.update(OUTS, INS, BATCH, na, nx, nw1, nwt, STEP, nb1, nb, i)
+            i = i + 1
+        }
+
+        // natively again, by the module's run of the kernel itself: its
+        // captures read from it, as the GPU and cpu_run read them
+        ra = host(BATCH * OUTS)
+        rk = kernelcard.forward(nx, nwt, nb, ra, INS, OUTS, act)
+        ran = kernelcard_native.forward_run(rk, 0, BATCH * OUTS)
+        gpu.shader_free(rk)
+        check("act ${act}: forward_run, of the kernel, is the native forward's (worst ${worst(ra, na, BATCH * OUTS)})",
+              ran && worst(ra, na, BATCH * OUTS) == 0.0)
+
+        // by cpu_run over the trees
+        ok_f = interpreted(kernelcard.forward(cx, cw, cb, ca, INS, OUTS, act), BATCH * OUTS)
+        ok_u = interpreted(kernelcard.update(cw, cb, ca, cx, cw1, cb1, INS, OUTS, BATCH, STEP), nw + OUTS)
+        check("act ${act}: cpu_run ran both kernels", ok_f && ok_u)
+        check("act ${act}: native and cpu_run forward agree (worst ${worst(na, ca, BATCH * OUTS)})",
+              worst(na, ca, BATCH * OUTS) < 0.000001)
+        check("act ${act}: native and cpu_run update agree (worst ${worst(nw1, cw1, nw)}, ${worst(nb1, cb1, OUTS)})",
+              worst(nw1, cw1, nw) < 0.000001 && worst(nb1, cb1, OUTS) < 0.000001)
+
+        if gpu_ok {
+            // one run: the forward, then the update reading what it wrote
+            fs = kernelcard.forward(gx, gw, gb, ga, INS, OUTS, act)
+            us = kernelcard.update(gw, gb, ga, gx, gw1, gb1, INS, OUTS, BATCH, STEP)
+            began = vkcompute.run_begin()
+            d1 = vkcompute.dispatch(fs, kernelcard_spirv.forward(), 0, BATCH * OUTS)
+            d2 = vkcompute.dispatch(us, kernelcard_spirv.update(), 0, nw + OUTS)
+            vkcompute.run_wait()
+            if !(began && d1 && d2) { println("  ${vkcompute.last_error()}") }
+            check("act ${act}: the GPU ran the chain", began && d1 && d2)
+            check("act ${act}: the GPU's forward is native's (worst ${worst(ga, na, BATCH * OUTS)})",
+                  worst(ga, na, BATCH * OUTS) < 0.00001)
+            check("act ${act}: the GPU's update, from the forward it ran before it, is native's (worst ${worst(gw1, nw1, nw)}, ${worst(gb1, nb1, OUTS)})",
+                  worst(gw1, nw1, nw) < 0.00001 && worst(gb1, nb1, OUTS) < 0.00001)
+            some = 0
+            i = 0
+            while i < nw {
+                if floats_at_i(gw1, i) != floats_at_i(gw, i) { some = some + 1 }
+                i = i + 1
+            }
+            check("act ${act}: the update moved the weights (${some} of ${nw})", some > nw / 2)
+            gpu.shader_free(fs)
+            gpu.shader_free(us)
+        }
+        for h in [nx, nwt, nb, na, nw1, nb1, cx, cw, cb, ca, cw1, cb1, ra] { let_go(h) }
+    }
+    // gather: bytes packed four to an int picked out by an index buffer, as
+    // floats and int labels, every byte of every sample, three ways
+    gins = 16
+    nsamp = 30
+    nbatch = 11
+    nbytes = nsamp * gins + nsamp
+    nwords = (nbytes + 3) / 4
+    hd = ints_of(calloc(nwords, 4), nwords)
+    hi = ints_of(calloc(nbatch, 4), nbatch)
+    w = 0
+    while w < nwords {
+        g_seed = (g_seed * 1103515245 + 12345) % 2147483648
+        ints_set(hd, w, (g_seed & 2147483647) as int)
+        w = w + 1
+    }
+    w = 0
+    while w < nbatch {
+        ints_set(hi, w, ((w * 7 + 3) % nsamp))
+        w = w + 1
+    }
+    nx = host(nbatch * gins)
+    ny = ints_of(calloc(nbatch, 4), nbatch)
+    cx = host(nbatch * gins)
+    cy = ints_of(calloc(nbatch, 4), nbatch)
+    i = 0
+    while i < nbatch * gins {
+        kernelcard_native.gather(gins, hi, 0, nx, hd, nsamp * gins, ny, i)
+        i = i + 1
+    }
+    ok_g = interpreted(kernelcard.gather(hd, hi, cx, cy, gins, 0, nsamp * gins), nbatch * gins)
+    same_y = 0
+    w = 0
+    while w < nbatch {
+        if ints_at_i(ny, w) == ints_at_i(cy, w) && ints_at_i(ny, w) == ((ints_at_i(hd, (nsamp * gins + ints_at_i(hi, w)) >> 2) >> (((nsamp * gins + ints_at_i(hi, w)) & 3) * 8)) & 255) { same_y = same_y + 1 }
+        w = w + 1
+    }
+    check("gather: cpu_run ran it", ok_g)
+    check("gather: native and cpu_run pick the same bytes (worst ${worst(nx, cx, nbatch * gins)}) and labels (${same_y} of ${nbatch} as packed)",
+          worst(nx, cx, nbatch * gins) == 0.0 && same_y == nbatch)
+    if gpu_ok {
+        gd = vkcompute.ints(nwords)
+        gi = vkcompute.ints(nbatch)
+        gx = vkcompute.buffer(nbatch * gins)
+        gy = vkcompute.ints(nbatch)
+        w = 0
+        while w < nwords {
+            ints_set(gd, w, ints_at_i(hd, w))
+            w = w + 1
+        }
+        w = 0
+        while w < nbatch {
+            ints_set(gi, w, ints_at_i(hi, w))
+            w = w + 1
+        }
+        gs = kernelcard.gather(gd, gi, gx, gy, gins, 0, nsamp * gins)
+        began = vkcompute.run_begin()
+        d1 = vkcompute.dispatch(gs, kernelcard_spirv.gather(), 0, nbatch * gins)
+        vkcompute.run_wait()
+        gy_same = 0
+        w = 0
+        while w < nbatch {
+            if ints_at_i(gy, w) == ints_at_i(ny, w) { gy_same = gy_same + 1 }
+            w = w + 1
+        }
+        // a GPU's division is not rounded exactly (2.5 ulp in Vulkan's rules)
+        check("gather: the GPU picks native's bytes (worst ${worst(gx, nx, nbatch * gins)}) and labels (${gy_same} of ${nbatch})",
+              began && d1 && worst(gx, nx, nbatch * gins) < 0.000001 && gy_same == nbatch)
+        gpu.shader_free(gs)
+    }
+    let_go(nx)
+    let_go(cx)
+    for h in [hd, hi, ny, cy] { let_go_ints(h) }
+    // a dispatch of SPIR-V not of the kernel's tree is refused
+    if gpu_ok {
+        b = vkcompute.buffer(4)
+        s = kernelcard.forward(b, b, b, b, 1, 1, 0)
+        _r = vkcompute.run_begin()
+        refused = !vkcompute.dispatch(s, kernelcard_spirv.update(), 0, 4)
+        vkcompute.run_wait()
+        check("SPIR-V of another kernel is refused (${vkcompute.last_error()})", refused)
+        gpu.shader_free(s)
+        vkcompute.close()
+    }
+    if g_fails == 0 {
+        println("test_kernel: all checks passed")
+    } else {
+        println("test_kernel: ${g_fails} failed")
+        exit(1)
+    }
+}
