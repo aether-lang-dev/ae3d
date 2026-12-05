@@ -1305,6 +1305,236 @@ void main() {
 }
 GLSL_END
 
+// A grass field's blades placed on the device (#1237), every frame, from
+// nothing but the field's map: no blade is stored, and the CPU sends the
+// view and the field's numbers. One workgroup a TILE-metre tile of the
+// field round the eye (the dispatch's grid, from `grid`): the tile's box
+// is tested against the view's planes and dropped whole, then its threads
+// take its candidate blades -- `blade.w` a tile at their densest, as many
+// of them as the tile's nearest point keeps (below) -- each blade's root,
+// height, way and tint from its hash and the map under it, and write the
+// survivors' records into the near or the far stream by how tall the blade
+// stands on the screen, counted by an atomic on that stream's indirect
+// command. Nothing comes back to the CPU.
+//
+// The thinning has no bands. Blade i of a tile has the rank (i + 0.5) / N
+// and is kept where its rank is under keep(d) = min(1, (D0 / d)^2), d its
+// own distance: the ground a blade covers on the screen falls with d^2, so
+// the blades a pixel holds stay the same at every distance; each kept blade
+// is drawn 1/sqrt(keep) wider, so the field covers the ground as densely at
+// 200 m as at the walker's feet. The ranks rise with i, so the blades a tile
+// keeps are its first k whatever its distance: the tile's nearest point
+// bounds the candidates, and the last quarter of a blade's keep shrinks it
+// to nothing, so a blade leaves as the camera backs off without a pop.
+// Seen from above, a kept blade is widened to 1/keep and lies over (below),
+// so the cover holds for a camera looking down as for one looking along.
+//
+// Clumps: the blades of a Voronoi cell of `fade.z` metres share a way, a
+// height and a shade, as grass grows in tufts (Ghost of Tsushima, GDC
+// 2021). A record is the twenty floats an instance is (ae3d.vkpipes'
+// INSTANCE_STRIDE): the root and the height, the way it faces and its
+// width and lean, its bend and the map's uv, and its tint as the instance
+// colour -- what meadow_blade's device path makes a Bezier blade of.
+const COMPUTE_GRASS_PLACE = <<GLSL_END
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Params {
+    vec4 planes[6];      // the view's frustum, inward: dot(n, p) + w >= 0 inside
+    vec4 eye;            // the eye, and the pixels a metre at a metre away
+    vec4 field;          // x0, z0, 1 / size x, 1 / size z
+    vec4 heights;        // the map's lowest height, its range, its texels across and deep
+    vec4 blade;          // height, width, variation, blades a tile at full density
+    vec4 view;           // D0, the near stream's least height in pixels, fade start, fade end
+    vec4 clump;          // the clumps' cell in metres, the tile's metres, the lean, 0
+    ivec4 grid;          // the first tile (x, z) of the dispatch, the streams' capacity, 0
+} params;
+layout(std430, set = 0, binding = 1) readonly buffer FieldMap { uint texels[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer NearBlades { vec4 nearOut[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer FarBlades { vec4 farOut[]; };
+// Two VkDrawIndexedIndirectCommands, five uints each: the near stream's and
+// the far stream's, their instance counts (the second word) the counters.
+layout(std430, set = 0, binding = 4) buffer Draws { uint draws[]; };
+
+shared bool tileSeen;
+shared uint tileCandidates;
+
+uint mixed(uint n) {
+    n = n ^ (n >> 16);
+    n = n * 0x7FEB352Du;
+    n = n ^ (n >> 15);
+    n = n * 0x846CA68Bu;
+    n = n ^ (n >> 16);
+    return n;
+}
+
+uint hash3(int x, int z, uint i) {
+    return mixed(uint(x) * 0x5F356495u ^ uint(z) * 0xE3364F49u ^ i * 0xA6D3B47Fu);
+}
+
+vec4 unit4(uint n) {
+    return (vec4(n & 255u, (n >> 8) & 255u, (n >> 16) & 255u, n >> 24) + 0.5) * (1.0 / 256.0);
+}
+
+// The map's texel (x, y), clamped: its height (two bytes, 0..1), density and clearing.
+vec3 texel(int x, int y) {
+    int w = int(params.heights.z);
+    int h = int(params.heights.w);
+    uint c = texels[clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1)];
+    return vec3(float(((c & 255u) << 8) | ((c >> 8) & 255u)) / 65535.0,
+                float((c >> 16) & 255u) / 255.0, float(c >> 24) / 255.0);
+}
+
+// The map at uv, bilinear (the height is two bytes of one number, which a
+// filtering sampler would blend apart): as ae3d.shaders.lit's field_at.
+vec3 fieldAt(vec2 uv) {
+    vec2 p = uv * params.heights.zw - 0.5;
+    vec2 f = fract(p);
+    ivec2 i = ivec2(floor(p));
+    vec3 a = texel(i.x, i.y);
+    vec3 b = texel(i.x + 1, i.y);
+    vec3 c = texel(i.x, i.y + 1);
+    vec3 d = texel(i.x + 1, i.y + 1);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// The box's corner furthest along each plane's normal inside: out of the
+// view when that corner is.
+bool boxSeen(vec3 lo, vec3 hi) {
+    for (int k = 0; k < 6; k++) {
+        vec4 p = params.planes[k];
+        vec3 far = mix(lo, hi, step(vec3(0.0), p.xyz));
+        if (dot(p.xyz, far) + p.w < 0.0) return false;
+    }
+    return true;
+}
+
+bool sphereSeen(vec3 c, float r) {
+    for (int k = 0; k < 6; k++) {
+        vec4 p = params.planes[k];
+        if (dot(p.xyz, c) + p.w < -r) return false;
+    }
+    return true;
+}
+
+float keepAt(float d) {
+    float s = params.view.x / max(d, 0.001);
+    return min(1.0, s * s);
+}
+
+void main() {
+    ivec2 tile = params.grid.xy + ivec2(gl_WorkGroupID.xy);
+    float size = params.clump.y;
+    vec2 lo = vec2(tile) * size;
+    if (gl_LocalInvocationIndex == 0u) {
+        vec3 boxLo = vec3(lo.x, params.heights.x, lo.y);
+        vec3 boxHi = vec3(lo.x + size, params.heights.x + params.heights.y + params.blade.x * 1.4, lo.y + size);
+        float nearest = distance(params.eye.xyz, clamp(params.eye.xyz, boxLo, boxHi));
+        tileSeen = nearest < params.view.w && boxSeen(boxLo, boxHi);
+        tileCandidates = uint(ceil(params.blade.w * keepAt(nearest)));
+    }
+    barrier();
+    if (!tileSeen) return;
+    float n = params.blade.w;
+    uint capacity = uint(params.grid.z);
+    for (uint i = gl_LocalInvocationIndex; i < tileCandidates; i += 64u) {
+        vec4 r = unit4(hash3(tile.x, tile.y, i));
+        vec4 s = unit4(hash3(tile.x, tile.y, i + 0x10000u));
+        vec2 at = lo + r.xy * size;
+        vec2 uv = (at - params.field.xy) * params.field.zw;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
+        vec3 ground = fieldAt(uv);
+        // The density keeps its share, by a number of the blade's own; a
+        // clearing takes it past half, and shortens the blades at its edge.
+        if (r.z >= ground.y || ground.z >= 0.5) continue;
+        vec3 root = vec3(at.x, params.heights.x + ground.x * params.heights.y, at.y);
+        float d = distance(params.eye.xyz, root);
+        float keep = keepAt(d);
+        float rank = (float(i) + 0.5) / n;
+        if (rank >= keep || d >= params.view.w) continue;
+        float thin = 1.0 - smoothstep(0.75 * keep, keep, rank);
+        float fade = 1.0 - smoothstep(params.view.z, params.view.w, d);
+
+        // The clump: the nearest of the 3x3 cells' hashed points.
+        float cellSize = params.clump.x;
+        vec2 cell = floor(at / cellSize);
+        float best = 1e9;
+        uint clumpHash = 0u;
+        vec2 centre = at;
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                vec2 c = cell + vec2(dx, dz);
+                uint h = hash3(int(c.x), int(c.y), 0x7FFFu);
+                vec2 p = (c + unit4(h).xy) * cellSize;
+                float e = dot(p - at, p - at);
+                if (e < best) {
+                    best = e;
+                    clumpHash = h;
+                    centre = p;
+                }
+            }
+        }
+        vec4 k = unit4(mixed(clumpHash));
+        float tall = params.blade.x * (0.65 + 0.7 * r.w) * (0.7 + 0.6 * k.x) * fade * thin * (1.0 - ground.z);
+        if (tall < 0.01) continue;
+        // Kept blades widen to cover what their thinned neighbours did:
+        // seen from the side a blade covers by its height and width, so
+        // 1/sqrt(keep) wider keeps the cover; seen from above it covers by
+        // its width and how far it lies over, so a blade the eye looks down
+        // on widens to 1/keep and lies further over -- a builder's camera
+        // high over the field sees it covered, as a walker's does, by the
+        // same blades, with no level between.
+        float steep = clamp((params.eye.y - root.y) / max(d, 0.001), 0.0, 1.0);
+        steep = steep * steep;
+        float spread = inversesqrt(keep);
+        float wide = params.blade.y * (0.75 + 0.5 * s.x) * spread * mix(1.0, spread, steep);
+        // Its way -- the way its face looks and it leans, as a blade bends
+        // over its face: its own, drawn toward its clump's and out from the
+        // clump's centre, as a tuft splays.
+        float own = s.y * 6.2831853;
+        float theirs = k.y * 6.2831853;
+        vec2 out_ = at - centre;
+        vec2 way = normalize(vec2(cos(own), sin(own)) + 1.2 * vec2(cos(theirs), sin(theirs)) +
+                             out_ * (1.5 / max(cellSize, 0.01)) + vec2(1e-4, 0.0));
+        float lean = params.clump.z * (0.35 + 0.65 * s.z) * (0.6 + 0.8 * k.z);
+        lean = mix(min(lean, 0.9), 0.92, steep * (1.0 - keep));
+        float bend = 0.25 + 0.6 * s.w;
+        // Its sphere in the view: a blade over the tile's edge, or behind
+        // the eye, is not drawn.
+        if (!sphereSeen(root + vec3(0.0, tall * 0.5, 0.0), tall * 0.6 + wide)) continue;
+        float shade = 1.0 + (r.w - 0.5) * params.blade.z + (k.w - 0.5) * params.blade.z * 0.8;
+        vec3 tint = vec3(shade * (1.0 + (k.z - 0.5) * 0.12), shade, shade * (1.0 - (k.z - 0.5) * 0.18));
+        bool near = tall * params.eye.w / max(d, 0.001) >= params.view.y;
+        uint command = near ? 0u : 5u;
+        uint slot = atomicAdd(draws[command + 1u], 1u);
+        if (slot >= capacity) {
+            atomicAdd(draws[command + 1u], 0xFFFFFFFFu);
+            continue;
+        }
+        vec4 c0 = vec4(root, tall);
+        vec4 c1 = vec4(way, wide, lean);
+        vec4 c2 = vec4(bend, uv, rank);
+        vec4 c3 = vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 c4 = vec4(tint, 0.0);
+        uint o = slot * 5u;
+        if (near) {
+            nearOut[o] = c0;
+            nearOut[o + 1u] = c1;
+            nearOut[o + 2u] = c2;
+            nearOut[o + 3u] = c3;
+            nearOut[o + 4u] = c4;
+        } else {
+            farOut[o] = c0;
+            farOut[o + 1u] = c1;
+            farOut[o + 2u] = c2;
+            farOut[o + 3u] = c3;
+            farOut[o + 4u] = c4;
+        }
+    }
+}
+GLSL_END
+
 // The cluster cut (#536), three passes over the cluster graphs of the
 // frame's clustered models (ae3d.clusterlod builds them, ae3d.vkclusterlod
 // keeps them on the device). The cull: a thread an instance's cluster,

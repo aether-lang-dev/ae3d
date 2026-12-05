@@ -391,6 +391,41 @@ static float3 ae3d_shaders_lit_wind_sway(float3 p, float3 origin, int mode, floa
     return float3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple);
 }
 
+static Blade ae3d_shaders_lit_meadow_device_blade(float3 colour, float3 inPosition, float4x4 instanceModel, constant Draw& draw, constant Eye& eye) {
+    float t = inPosition.y;
+    float side = inPosition.z;
+    float4 c0 = instanceModel[0];
+    float4 c1 = instanceModel[1];
+    float4 c2 = instanceModel[2];
+    float3 root = c0.xyz;
+    float tall = c0.w;
+    float3 way = float3(c1.x, 0.0, c1.y);
+    float lean = c1.w;
+    float3 up = float3(0.0, 1.0, 0.0);
+    float3 tip = root + up * (tall * sqrt(max(1.0 - lean * lean, 0.0))) + way * (tall * lean);
+    float3 p1 = root + up * (tall * 0.45);
+    float3 p2 = mix(p1, tip, 0.5) + up * (tall * 0.25 * c2.x);
+    float u = 1.0 - t;
+    float3 curve = root * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + tip * (t * t * t);
+    float3 slope = (p1 - root) * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (tip - p2) * (3.0 * t * t);
+    float3 to_eye = normalize(eye.position - root);
+    float3 flat_eye = normalize(float3(to_eye.x, 0.0, to_eye.z) + float3(0.0001, 0.0, 0.0));
+    float3 across0 = float3(0.0 - way.z, 0.0, way.x);
+    float3 eye_side = float3(0.0 - flat_eye.z, 0.0, flat_eye.x);
+    float edge = 1.0 - abs(dot(flat_eye, way));
+    float3 eye_across = eye_side * (step(0.0, dot(across0, eye_side)) * 2.0 - 1.0);
+    float3 across = normalize(mix(across0, eye_across, 0.6 * edge));
+    float half_width = c1.z * 0.5 * (1.0 - pow(t, 1.5));
+    float3 at = curve + across * (side * half_width);
+    float3 face0 = normalize(cross(slope, across));
+    float3 face = face0 * (step(0.0, dot(face0, to_eye)) * 2.0 - 1.0);
+    float3 rounded = normalize(face + across * (side * 0.45));
+    float far = smoothstep(8.0, 60.0, distance(eye.position, root));
+    float3 normal = normalize(mix(rounded, up, 0.3 + 0.5 * far));
+    float3 tint = mix(draw.meadow_root.xyz, draw.meadow_tip.xyz, t) * colour * (0.7 + 0.3 * t);
+    return Blade{at, root, max(tall, 0.01), normal, float2(c2.y, c2.z), tint};
+}
+
 static float4 ae3d_shaders_lit_blade_hash(float cx, float cz, float b) {
     uint vx = uint(int(cx));
     uint vy = uint(int(cz));
@@ -430,7 +465,11 @@ static float4 ae3d_shaders_lit_field_at(float2 uv, float2 texels, texture2d<floa
     return mix(mix(a, b, fx), mix(c, d, fx), fy);
 }
 
-static Blade ae3d_shaders_lit_meadow_blade(float4 cell, float3 inPosition, constant Draw& draw, constant Eye& eye, texture2d<float> field_map, sampler ae_smp_field_map) {
+static Blade ae3d_shaders_lit_meadow_blade(float3 colour, float3 inPosition, float4x4 instanceModel, constant Draw& draw, constant Eye& eye, texture2d<float> field_map, sampler ae_smp_field_map) {
+    if (draw.meadow == 2) {
+        return ae3d_shaders_lit_meadow_device_blade(colour, inPosition, instanceModel, draw, eye);
+    }
+    float4 cell = instanceModel[0];
     float b = floor(inPosition.x + 0.5);
     float t = inPosition.y;
     float side = inPosition.z;
@@ -518,7 +557,7 @@ vertex ae_lit_depth_vertex_out ae_lit_depth_vertex_vertex(
         placed_at = (draw.light_space * float4(world_pos, 1.0));
     }
     if (draw.meadow != 0) {
-        Blade blade = ae3d_shaders_lit_meadow_blade(instanceModel[0], inPosition, draw, eye, field_map, ae_smp_field_map);
+        Blade blade = ae3d_shaders_lit_meadow_blade(float3(1.0), inPosition, instanceModel, draw, eye, field_map, ae_smp_field_map);
         float4 bend = float4(float3(draw.meadow_blade.z, blade.height, 0.0), 0.0);
         float3 blade_at = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_drift.xy, world);
         placed_at = (draw.light_space * float4(blade_at, 1.0));

@@ -1,0 +1,597 @@
+// ae3d.vkgrass -- a grass field's blades placed on the device (#1237).
+//
+// Every frame a compute pass (ae3d.shaders' COMPUTE_GRASS_PLACE) makes the
+// blades of the field that the view sees from the field's map alone -- a
+// workgroup a TILE-metre tile round the eye, the tile dropped whole outside
+// the view, each blade from its hash and the map under it -- and writes
+// them, twenty floats each, into two instance streams: the near one, whose
+// blades stand tall enough on the screen for the template of NEAR_ROWS
+// rows, and the far one, drawn with FAR_ROWS (ae3d.grass). The streams' counts are the
+// instance counts of two indirect commands the draws read, so nothing of a
+// blade is on the CPU, and what the CPU sends a frame is a few hundred
+// bytes: the view's planes, the eye and the field's numbers.
+//
+// How many blades a tile keeps falls with the square of its distance past
+// D0 (the shader's keepAt), so the blades a pixel holds are the same at
+// every distance and the count over a view grows with the log of its
+// reach, not its square. D0 is where a blade is `lod_pixels` wide on the
+// screen, brought in when the last frames placed more than the field's
+// budget, and let out again when they placed fewer: a builder's camera
+// over a whole field and a walker's in the middle of it place about the
+// same number.
+//
+// Vulkan only: OpenGL 4.1 has no compute, and keeps the cells streamed from
+// the CPU (ae3d.grass).
+
+import contrib.vulkan.vk
+import ae3d.vkhost
+import ae3d.vkdevice
+import ae3d.vkframe
+import ae3d.vkspirv
+import ae3d.core
+
+exports (
+    start, stop, frame_start, create, destroy, valid, capacity, place, placed, draw, count, reach, TILE
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(dst: ptr, c: int, n: long) -> ptr
+extern floor(x: float) -> float
+extern sqrt(x: float) -> float
+
+const FRAMES = 2
+const MAX_FIELDS = 8
+// The side of a tile, in metres: a workgroup's ground.
+const TILE = 4.0
+const COMMAND_BYTES = 20
+const COMMANDS = 2
+// Params: six planes, then eye, field, heights, blade, view and clump as
+// vec4s, then the grid as an ivec4 -- fourteen vec4s.
+const PARAMS_BYTES = 224
+const BINDINGS = 5
+// The record: an instance's twenty floats (ae3d.vkpipes' INSTANCE_STRIDE).
+const RECORD_BYTES = 80
+
+struct GrassState {
+    in_use: bool
+    capacity: int                  // the most blades a stream holds
+    width: int                     // the map's texels
+    height: int
+    params: ptr                    // *HostBuffer[FRAMES]
+    staging: ptr                   // *HostBuffer[FRAMES], the map on its way
+    staged: ptr                    // int[FRAMES]: the serial each staging holds, -1 for none
+    map: ptr                       // VkBuffer: the map, in the device's memory
+    map_memory: ptr
+    map_serial: int                // the serial the device's map holds, -1 for none
+    near: ptr
+    near_memory: ptr
+    far: ptr
+    far_memory: ptr
+    draws: *HostBuffer             // the two commands, mapped for their counts
+    sets: ptr                      // VkDescriptorSet[FRAMES]
+    placed: bool                   // placed this frame
+    d0: float                      // the distance the thinning starts at, as the budget brought it
+}
+
+var g_fields: ptr = null
+var g_set_layout: ptr = null
+var g_pool: ptr = null
+var g_layout: ptr = null
+var g_pipeline: ptr = null
+var g_commands: ptr = null
+
+field_at(index: int) -> *GrassState {
+    return (g_fields + index * sizeof(GrassState)) as *GrassState
+}
+
+cell() -> ptr { return calloc(1, 8) }
+taken(c: ptr) -> ptr {
+    h = (c as ptr[])[0]
+    free(c)
+    return h
+}
+
+// The pass's descriptor set layout (five storage buffers), pool, pipeline
+// layout and pipeline. False, with the reason in the backend's last error,
+// when one would not make.
+start() -> bool {
+    d = vkdevice.device()
+    if g_fields == null { g_fields = calloc(MAX_FIELDS, sizeof(GrassState)) }
+    if g_commands == null { g_commands = calloc(COMMANDS * 5, 4) }
+    bindings = calloc(BINDINGS, sizeof(VkDescriptorSetLayoutBinding))
+    i = 0
+    while i < BINDINGS {
+        b = (bindings + i * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
+        b.binding = i
+        b.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        b.descriptorCount = 1
+        b.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
+        i = i + 1
+    }
+    layout = calloc(1, sizeof(VkDescriptorSetLayoutCreateInfo)) as *VkDescriptorSetLayoutCreateInfo
+    layout.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    layout.bindingCount = BINDINGS
+    layout.pBindings = bindings
+    out = cell()
+    r = vk.vkCreateDescriptorSetLayout(d, layout as ptr, null, out)
+    g_set_layout = taken(out)
+    free(layout as ptr)
+    free(bindings)
+    if r != vk.SUCCESS {
+        g_set_layout = null
+        vkdevice.fail("grass vkCreateDescriptorSetLayout failed")
+        return false
+    }
+
+    size = calloc(1, sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+    size.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+    size.descriptorCount = BINDINGS * MAX_FIELDS * FRAMES
+    pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
+    pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    pool.flags = vk.DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
+    pool.maxSets = MAX_FIELDS * FRAMES
+    pool.poolSizeCount = 1
+    pool.pPoolSizes = size as ptr
+    out = cell()
+    r = vk.vkCreateDescriptorPool(d, pool as ptr, null, out)
+    g_pool = taken(out)
+    free(pool as ptr)
+    free(size as ptr)
+    if r != vk.SUCCESS {
+        g_pool = null
+        vkdevice.fail("grass vkCreateDescriptorPool failed")
+        return false
+    }
+
+    layouts = cell()
+    (layouts as ptr[])[0] = g_set_layout
+    info = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    info.setLayoutCount = 1
+    info.pSetLayouts = layouts
+    out = cell()
+    r = vk.vkCreatePipelineLayout(d, info as ptr, null, out)
+    g_layout = taken(out)
+    free(info as ptr)
+    free(layouts)
+    if r != vk.SUCCESS {
+        g_layout = null
+        vkdevice.fail("grass vkCreatePipelineLayout failed")
+        return false
+    }
+
+    code = vkspirv.code(vkspirv.GRASS_PLACE_COMP)
+    module_info = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
+    module_info.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    module_info.codeSize = vkspirv.bytes(vkspirv.GRASS_PLACE_COMP)
+    module_info.pCode = code
+    out = cell()
+    r = vk.vkCreateShaderModule(d, module_info as ptr, null, out)
+    shader = taken(out)
+    free(module_info as ptr)
+    free(code)
+    if r != vk.SUCCESS {
+        vkdevice.fail("grass vkCreateShaderModule failed")
+        return false
+    }
+    compute = calloc(1, sizeof(VkComputePipelineCreateInfo)) as *VkComputePipelineCreateInfo
+    compute.sType = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    compute.stage.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    compute.stage.stage = vk.SHADER_STAGE_COMPUTE_BIT
+    compute.stage.module = shader
+    compute.stage.pName = "main"
+    compute.layout = g_layout
+    out = cell()
+    r = vk.vkCreateComputePipelines(d, null, 1, compute as ptr, null, out)
+    g_pipeline = taken(out)
+    free(compute as ptr)
+    vk.vkDestroyShaderModule(d, shader, null)
+    if r != vk.SUCCESS {
+        g_pipeline = null
+        vkdevice.fail("grass vkCreateComputePipelines failed")
+        return false
+    }
+    return true
+}
+
+// Every field and the pass's objects destroyed, the device idle: before the
+// frame shuts down (ae3d.vkframe).
+stop() {
+    d = vkdevice.device()
+    if d == null || g_fields == null { return }
+    vk.vkDeviceWaitIdle(d)
+    k = 0
+    while k < MAX_FIELDS {
+        free_field(field_at(k))
+        k = k + 1
+    }
+    if g_pipeline != null { vk.vkDestroyPipeline(d, g_pipeline, null) }
+    if g_layout != null { vk.vkDestroyPipelineLayout(d, g_layout, null) }
+    if g_pool != null { vk.vkDestroyDescriptorPool(d, g_pool, null) }
+    if g_set_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_set_layout, null) }
+    g_pipeline = null
+    g_layout = null
+    g_pool = null
+    g_set_layout = null
+}
+
+// Every field unplaced, at the frame's start.
+frame_start() {
+    if g_fields == null { return }
+    k = 0
+    while k < MAX_FIELDS {
+        field_at(k).placed = false
+        k = k + 1
+    }
+}
+
+free_field(c: *GrassState) {
+    if !c.in_use { return }
+    d = vkdevice.device()
+    i = 0
+    while i < FRAMES {
+        if c.params != null { vkhost.host_buffer_free((c.params as ptr[])[i] as *HostBuffer) }
+        if c.staging != null { vkhost.host_buffer_free((c.staging as ptr[])[i] as *HostBuffer) }
+        if c.sets != null && (c.sets as ptr[])[i] != null && g_pool != null {
+            one = cell()
+            (one as ptr[])[0] = (c.sets as ptr[])[i]
+            vk.vkFreeDescriptorSets(d, g_pool, 1, one)
+            free(one)
+        }
+        i = i + 1
+    }
+    vkhost.device_buffer_free(DeviceBuffer { buffer: c.map, memory: c.map_memory })
+    vkhost.device_buffer_free(DeviceBuffer { buffer: c.near, memory: c.near_memory })
+    vkhost.device_buffer_free(DeviceBuffer { buffer: c.far, memory: c.far_memory })
+    vkhost.host_buffer_free(c.draws)
+    release_record(c)
+}
+
+release_record(c: *GrassState) {
+    if c.params != null { free(c.params) }
+    if c.staging != null { free(c.staging) }
+    if c.staged != null { free(c.staged) }
+    if c.sets != null { free(c.sets) }
+    memset(c as ptr, 0, sizeof(GrassState) as long)
+}
+
+// A field of up to `capacity` blades a stream, its map `width` by `height`
+// texels. Returns the handle, or 0 when the device has no room for it.
+create(capacity: int, width: int, height: int) -> int {
+    if !vkframe.ready() || g_pipeline == null || capacity <= 0 || width <= 0 || height <= 0 { return 0 }
+    slot = 0 - 1
+    k = 0
+    while k < MAX_FIELDS && slot < 0 {
+        if !field_at(k).in_use { slot = k }
+        k = k + 1
+    }
+    if slot < 0 {
+        vkdevice.fail("grass field table full")
+        return 0
+    }
+    c = field_at(slot)
+    memset(c as ptr, 0, sizeof(GrassState) as long)
+    c.in_use = true
+    c.capacity = capacity
+    c.width = width
+    c.height = height
+    c.map_serial = 0 - 1
+    c.params = calloc(FRAMES, 8)
+    c.staging = calloc(FRAMES, 8)
+    c.staged = calloc(FRAMES, 4)
+    c.sets = calloc(FRAMES, 8)
+    map_bytes = width * height * 4
+    ok = true
+    i = 0
+    while i < FRAMES {
+        params = vkhost.mapped_buffer(PARAMS_BYTES, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        staging = vkhost.upload_buffer(map_bytes)
+        (c.params as ptr[])[i] = params as ptr
+        (c.staging as ptr[])[i] = staging as ptr
+        (c.staged as int[])[i] = 0 - 1
+        if params == null || staging == null { ok = false }
+        i = i + 1
+    }
+    map = vkhost.device_buffer(map_bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    c.map = map.buffer
+    c.map_memory = map.memory
+    streams = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_VERTEX_BUFFER_BIT
+    near = vkhost.device_buffer(capacity * RECORD_BYTES, streams)
+    c.near = near.buffer
+    c.near_memory = near.memory
+    far = vkhost.device_buffer(capacity * RECORD_BYTES, streams)
+    c.far = far.buffer
+    c.far_memory = far.memory
+    c.draws = vkhost.mapped_buffer(COMMANDS * COMMAND_BYTES,
+                                   vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                   vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    ok = ok && c.map != null && c.near != null && c.far != null && c.draws != null
+    if !ok {
+        free_field(c)
+        return 0
+    }
+    memset(c.draws.mapped, 0, (COMMANDS * COMMAND_BYTES) as long)
+    layouts = cell()
+    (layouts as ptr[])[0] = g_set_layout
+    alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
+    alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    alloc.descriptorPool = g_pool
+    alloc.descriptorSetCount = 1
+    alloc.pSetLayouts = layouts
+    buffers = calloc(BINDINGS, sizeof(VkDescriptorBufferInfo))
+    writes = calloc(BINDINGS, sizeof(VkWriteDescriptorSet))
+    i = 0
+    while i < FRAMES && ok {
+        out = cell()
+        ok = vk.vkAllocateDescriptorSets(vkdevice.device(), alloc as ptr, out) == vk.SUCCESS
+        set = taken(out)
+        if ok {
+            (c.sets as ptr[])[i] = set
+            b = 0
+            while b < BINDINGS {
+                info = (buffers + b * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+                if b == 0 { info.buffer = ((c.params as ptr[])[i] as *HostBuffer).buffer }
+                if b == 1 { info.buffer = c.map }
+                if b == 2 { info.buffer = c.near }
+                if b == 3 { info.buffer = c.far }
+                if b == 4 { info.buffer = c.draws.buffer }
+                info.offset = 0
+                info.range = vk.WHOLE_SIZE
+                w = (writes + b * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+                w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+                w.dstSet = set
+                w.dstBinding = b
+                w.descriptorCount = 1
+                w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+                w.pBufferInfo = info as ptr
+                b = b + 1
+            }
+            vk.vkUpdateDescriptorSets(vkdevice.device(), BINDINGS, writes, 0, null)
+        }
+        i = i + 1
+    }
+    free(writes)
+    free(buffers)
+    free(alloc as ptr)
+    free(layouts)
+    if !ok {
+        free_field(c)
+        return 0
+    }
+    return slot + 1
+}
+
+valid(handle: int) -> bool {
+    return g_fields != null && handle > 0 && handle <= MAX_FIELDS && field_at(handle - 1).in_use
+}
+
+// After the renderer has shut down the record is already gone with the
+// device: a field freed after its engine finds nothing to do.
+destroy(handle: int) {
+    if g_fields == null || handle <= 0 || handle > MAX_FIELDS { return }
+    c = field_at(handle - 1)
+    d = vkdevice.device()
+    if d == null {
+        if c.in_use { release_record(c) }
+        return
+    }
+    vk.vkDeviceWaitIdle(d)
+    free_field(c)
+}
+
+// How many blades the pass last put in stream `level` (0 near, 1 far): read
+// from the command, so of the last frame the device finished. A statistic,
+// not a synchronised read.
+count(handle: int, level: int) -> int {
+    if !valid(handle) || level < 0 || level >= COMMANDS { return 0 }
+    return ((field_at(handle - 1).draws.mapped) as uint32[])[level * 5 + 1] as int
+}
+
+// The distance the thinning starts at, as the budget last set it.
+reach(handle: int) -> float {
+    if !valid(handle) { return 0.0 }
+    return field_at(handle - 1).d0
+}
+
+placed(handle: int) -> bool { return valid(handle) && field_at(handle - 1).placed }
+
+capacity(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return field_at(handle - 1).capacity
+}
+
+buffer_barrier(commands: ptr, buffer: @keep ptr, src_access: int, dst_access: int, src_stage: int, dst_stage: int) {
+    b = calloc(1, sizeof(VkBufferMemoryBarrier)) as *VkBufferMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER
+    b.srcAccessMask = src_access
+    b.dstAccessMask = dst_access
+    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.buffer = buffer
+    b.size = vk.WHOLE_SIZE
+    vk.vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 0, null, 1, b as ptr, 0, null)
+    free(b as ptr)
+}
+
+put_plane(at: f32[], k: int, p: *FrustumPlane) {
+    at[k] = p.normal.x as f32
+    at[k + 1] = p.normal.y as f32
+    at[k + 2] = p.normal.z as f32
+    at[k + 3] = p.distance as f32
+}
+
+put_vec4(at: f32[], k: int, v: Vec4) {
+    at[k] = v.x as f32
+    at[k + 1] = v.y as f32
+    at[k + 2] = v.z as f32
+    at[k + 3] = v.w as f32
+}
+
+// The field `g` (its near level's Meadow, as ae3d.grass writes it for the
+// device: blade = height, width, stiffness, blades a square metre; lod =
+// lod_pixels, the near stream's least pixels, the budget, the clumps'
+// metres; root.w the variation; fade.z the lean) placed for the view
+// `frustum` from the eye (ex, ey, ez), `pixels` the pixels a metre spans a
+// metre from the eye, recorded into this frame's commands before any pass
+// opens: the map copied in where it changed, the commands reset with the
+// templates' index counts, a workgroup a tile of the square round the eye
+// that the fade reaches, and the streams and commands made visible to the
+// vertex input and the indirect reads that follow.
+place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: float, pixels: float,
+      near_indices: int, far_indices: int) -> bool {
+    if !vkframe.recording() || vkframe.pass_open() || !valid(handle) || g == null { return false }
+    c = field_at(handle - 1)
+    if c.placed { return true }
+    map = g.map as *MeadowMap
+    if map == null || map.width != c.width || map.height != c.height { return false }
+    frame = vkframe.frame_slot()
+    commands = vkframe.frame_commands()
+    reach = g.fade.y
+    if reach <= 0.0 { return false }
+
+    // The distance the thinning starts at: where a blade is lod_pixels
+    // wide, brought in while the frames before placed past the budget.
+    width = g.blade.y
+    lod_pixels = g.lod.x
+    if lod_pixels <= 0.0 { lod_pixels = 1.0 }
+    sharp = width * pixels / lod_pixels
+    budget = g.lod.z
+    if c.d0 <= 0.0 { c.d0 = sharp }
+    drawn = (count(handle, 0) + count(handle, 1)) as float
+    if budget > 0.0 && drawn > 0.0 {
+        // The count of a view goes as D0 squared: a square root's step,
+        // held to a tenth a frame so the thinning eases.
+        step = sqrt(budget / drawn)
+        if step < 0.9 { step = 0.9 }
+        if step > 1.1 { step = 1.1 }
+        c.d0 = c.d0 * step
+    }
+    if c.d0 > sharp { c.d0 = sharp }
+    if c.d0 < 1.0 { c.d0 = 1.0 }
+
+    // The frame before read the streams and the commands, and its pass
+    // wrote them: this one's writes come after both.
+    barrier = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    barrier.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    barrier.srcAccessMask = vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.ACCESS_INDIRECT_COMMAND_READ_BIT |
+                            vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT
+    barrier.dstAccessMask = vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT
+    vk.vkCmdPipelineBarrier(commands,
+                            vk.PIPELINE_STAGE_VERTEX_INPUT_BIT | vk.PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                            vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 1, barrier as ptr, 0, null, 0, null)
+    free(barrier as ptr)
+
+    // The map, where it changed since the device's copy: staged in this
+    // frame's buffer (the frame that last used it has finished) and copied.
+    if c.map_serial != map.serial {
+        staging = (c.staging as ptr[])[frame] as *HostBuffer
+        bytes = c.width * c.height * 4
+        if (c.staged as int[])[frame] != map.serial {
+            memcpy(staging.mapped, map.pixels, bytes as long)
+            (c.staged as int[])[frame] = map.serial
+        }
+        region = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
+        region.size = bytes
+        vk.vkCmdCopyBuffer(commands, staging.buffer, c.map, 1, region as ptr)
+        free(region as ptr)
+        c.map_serial = map.serial
+    }
+
+    words = g_commands as uint32[]
+    memset(g_commands, 0, (COMMANDS * COMMAND_BYTES) as long)
+    words[0] = near_indices
+    words[5] = far_indices
+    vk.vkCmdUpdateBuffer(commands, c.draws.buffer, 0, (COMMANDS * COMMAND_BYTES) as long, g_commands)
+    buffer_barrier(commands, c.draws.buffer, vk.ACCESS_TRANSFER_WRITE_BIT,
+                   vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT,
+                   vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+    buffer_barrier(commands, c.map, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT,
+                   vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+
+    // The tiles: the square round the eye the fade reaches, cut to the field.
+    x0 = g.field.x
+    z0 = g.field.y
+    x1 = x0 + 1.0 / g.field.z
+    z1 = z0 + 1.0 / g.field.w
+    lo_x = ex - reach
+    if lo_x < x0 { lo_x = x0 }
+    hi_x = ex + reach
+    if hi_x > x1 { hi_x = x1 }
+    lo_z = ez - reach
+    if lo_z < z0 { lo_z = z0 }
+    hi_z = ez + reach
+    if hi_z > z1 { hi_z = z1 }
+    if hi_x <= lo_x || hi_z <= lo_z {
+        c.placed = true
+        return true
+    }
+    tx0 = floor(lo_x / TILE) as int
+    tz0 = floor(lo_z / TILE) as int
+    tx1 = floor(hi_x / TILE) as int
+    tz1 = floor(hi_z / TILE) as int
+
+    params = (c.params as ptr[])[frame] as *HostBuffer
+    at = params.mapped as f32[]
+    put_plane(at, 0, &frustum.left)
+    put_plane(at, 4, &frustum.right)
+    put_plane(at, 8, &frustum.bottom)
+    put_plane(at, 12, &frustum.top)
+    put_plane(at, 16, &frustum.near)
+    put_plane(at, 20, &frustum.far)
+    at[24] = ex as f32
+    at[25] = ey as f32
+    at[26] = ez as f32
+    at[27] = pixels as f32
+    put_vec4(at, 28, g.field)
+    put_vec4(at, 32, g.heights)
+    at[36] = g.blade.x as f32
+    at[37] = g.blade.y as f32
+    at[38] = g.root.w as f32
+    at[39] = (g.blade.w * TILE * TILE) as f32
+    at[40] = c.d0 as f32
+    at[41] = g.lod.y as f32
+    at[42] = g.fade.x as f32
+    at[43] = g.fade.y as f32
+    at[44] = g.lod.w as f32
+    at[45] = TILE as f32
+    at[46] = g.fade.z as f32
+    at[47] = 0.0
+    grid = params.mapped as int[]
+    grid[48] = tx0
+    grid[49] = tz0
+    grid[50] = c.capacity
+    grid[51] = 0
+
+    vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_pipeline)
+    one = cell()
+    (one as ptr[])[0] = (c.sets as ptr[])[frame]
+    vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, one, 0, null)
+    free(one)
+    vk.vkCmdDispatch(commands, tx1 - tx0 + 1, tz1 - tz0 + 1, 1)
+
+    buffer_barrier(commands, c.draws.buffer, vk.ACCESS_SHADER_WRITE_BIT,
+                   vk.ACCESS_INDIRECT_COMMAND_READ_BIT | vk.ACCESS_HOST_READ_BIT,
+                   vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_DRAW_INDIRECT_BIT | vk.PIPELINE_STAGE_HOST_BIT)
+    buffer_barrier(commands, c.near, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+                   vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
+    buffer_barrier(commands, c.far, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+                   vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
+    c.placed = true
+    return true
+}
+
+// A draw of `mesh` with stream `level` (0 near, 1 far) of field `handle` as
+// its instances, as many as the pass placed: lit through the current
+// pipeline family, or into the shadow pass (`shadow`).
+draw(mesh: int, texture: int, handle: int, level: int, shadow: bool) {
+    if !valid(handle) || level < 0 || level >= COMMANDS { return }
+    c = field_at(handle - 1)
+    if !c.placed { return }
+    stream = c.near
+    if level == 1 { stream = c.far }
+    vkframe.draw_indirect(mesh, texture, stream, c.draws.buffer, (level * COMMAND_BYTES) as long, shadow)
+}

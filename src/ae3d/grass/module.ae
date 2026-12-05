@@ -34,7 +34,21 @@
 // root's clearing is more than half, and shorter toward the clearing's edge.
 //
 // Only the nearest level casts shadows (a blade's shadow is under a pixel
-// further off); all three receive them. The colour is the ground's: the
+// further off); all three receive them.
+//
+// On Vulkan (grass_field_new on a Vulkan engine, or grass_field_set_device)
+// no cell is streamed: the device places the blades itself every frame
+// (#1237, ae3d.vkgrass) from the same map, one blade an instance, so the
+// CPU's update writes a few numbers and nothing else. Its blades are cubic
+// Bezier curves (meadow_blade's device path) in two templates -- NEAR_ROWS
+// rows for the blades that stand tall on the screen, FAR_ROWS for the rest
+// -- `blades_per_metre` a square metre at the walker's feet, thinned with
+// the square of the distance past where a blade is lod_pixels wide (each
+// kept blade widened to cover what its neighbours did), so the count of a
+// view grows with the log of its reach and no band shows where a level
+// gives way to the next. Blades grow in clumps that share a way, a height
+// and a shade. The budget is the most blades the device places: past it,
+// the thinning starts nearer. The colour is the ground's: the
 // field's material colour (grass_field_set_ground) times its texture across
 // the field's rectangle, times the tint from root to tip.
 
@@ -46,14 +60,16 @@ import ae3d.geometry
 import ae3d.scatter
 import ae3d.engine
 import ae3d.engine (Engine, Behaviour)
+import ae3d.platform
 
 exports (
     GrassField, grass_field_new, grass_field_create, grass_field_free, grass_field_destroy, grass_field_model,
     grass_field_heights_from, grass_field_set_height_fn, grass_field_set_heights, grass_field_set_density,
     grass_field_paint_density, grass_field_clear_rect, grass_field_clear_circle, grass_field_clear_line, grass_field_lift,
-    grass_field_set_blades, grass_field_set_colours, grass_field_set_ground, grass_field_set_fade, grass_field_set_lod_pixels, grass_field_set_budget, grass_field_lod_drawn,
+    grass_field_set_blades, grass_field_set_colours, grass_field_set_device, grass_field_device,
+    grass_field_set_blades_per_metre, grass_field_set_clumps, grass_field_set_ground, grass_field_set_fade, grass_field_set_lod_pixels, grass_field_set_budget, grass_field_lod_drawn,
     grass_field_update, grass_field_cells, grass_field_blades, grass_field_height_at, grass_field_cleared_at,
-    grass_field_density_at, LODS, BLADES, CELL, CLEAR_PATHS, CLEAR_BUILDINGS, CLEAR_WATER, CLEAR_LAYERS
+    grass_field_density_at, LODS, BLADES, CELL, NEAR_ROWS, FAR_ROWS, CLEAR_PATHS, CLEAR_BUILDINGS, CLEAR_WATER, CLEAR_LAYERS
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -78,6 +94,10 @@ const CLEAR_PATHS = 0
 const CLEAR_BUILDINGS = 1
 const CLEAR_WATER = 2
 const CLEAR_LAYERS = 8
+// The rows of the device's blade templates (#1237): a near blade's curve
+// is seven segments (fifteen vertices), a far one's three (seven).
+const NEAR_ROWS = 7
+const FAR_ROWS = 3
 // A point's floats in an instance stream (ae3d.geometry's POINT_FLOATS).
 const POINT_FLOATS = 12
 
@@ -107,6 +127,15 @@ struct GrassField {
     fade_end: float
     lod_pixels: float
     budget: int                  // the most blades drawn (grass_field_set_budget)
+    // The device's placement (#1237): whether it places the blades, how
+    // many a square metre it grows at the walker's feet, how tall on the
+    // screen a blade stands to be drawn with the near template, the
+    // clumps' cell and how far a blade leans.
+    device: bool
+    blades_per_metre: float
+    near_pixels: float
+    clump: float
+    lean: float
     drawn_pixels: float          // the blade width the last update drew at
     keep: float                  // the share of the coarsest level's clumps kept
     models: ptr                  // *Model[LODS]
@@ -163,6 +192,10 @@ grass_field_create(x0: float, z0: float, size_x: float, size_z: float, texels_pe
     f.lod_pixels = 1.0
     f.budget = 64000
     f.keep = 1.0
+    f.blades_per_metre = 48.0
+    f.near_pixels = 24.0
+    f.clump = 1.1
+    f.lean = 0.35
     f.models = calloc(LODS, 8)
     f.meadows = calloc(LODS, 8)
     f.counts = calloc(LODS, 4)
@@ -198,6 +231,7 @@ grass_field_create(x0: float, z0: float, size_x: float, size_z: float, texels_pe
 grass_field_new(e: *Engine, x0: float, z0: float, size_x: float, size_z: float, texels_per_metre: float) -> *GrassField {
     f = grass_field_create(x0, z0, size_x, size_z, texels_per_metre)
     if f == null { return null }
+    if e.api == platform.API_VULKAN { grass_field_set_device(f, true) }
     f.engine = e as ptr
     k = 0
     while k < LODS {
@@ -262,10 +296,77 @@ grass_field_model(f: *GrassField, k: int) -> *Model { return (f.models as ptr[])
 // The cells level `k` drew from the last update, and the blades they are
 // at most after the coarsest level's thinning (the density and the
 // clearings keep fewer).
-grass_field_cells(f: *GrassField, k: int) -> int { return (f.counts as int[])[k] }
+// Placed on the device: the blades level `k` drew (0 near, 1 far, 2 none),
+// as the renderer last read them back, a frame or two behind.
+grass_field_cells(f: *GrassField, k: int) -> int {
+    if f.device { return ((f.meadows as ptr[])[k] as *Meadow).drawn }
+    return (f.counts as int[])[k]
+}
 grass_field_blades(f: *GrassField) -> int {
+    if f.device { return grass_field_cells(f, 0) + grass_field_cells(f, 1) }
     return ((f.counts as int[])[0] + (f.counts as int[])[1]) * BLADES +
            (((f.counts as int[])[2] * BLADES) as float * f.keep) as int
+}
+
+// The blades placed on the device (#1237), or the cells streamed from the
+// CPU: the device's on a Vulkan renderer only, whose compute places them
+// (OpenGL 4.1 has none). grass_field_new chooses by the engine's backend;
+// a program drawing the field itself chooses by its renderer's. The levels
+// take the templates of the way chosen: two device levels of one blade
+// each (near, far) with the third hidden, or three of BLADES blades
+// streamed as points.
+grass_field_set_device(f: *GrassField, on: bool) {
+    if f.device == on { return }
+    f.device = on
+    k = 0
+    while k < LODS {
+        m = grass_field_model(f, k)
+        g = (f.meadows as ptr[])[k] as *Meadow
+        if on {
+            core.model_disable_instancing(m)
+            rows = NEAR_ROWS
+            if k == 1 { rows = FAR_ROWS }
+            if k < 2 { core.model_set_mesh(m, blade_template(rows)) }
+            g.device = k + 1
+            if k == 2 { g.device = 0 }
+            m.visible = k < 2
+            // Both faces of a blade are seen; the near and far blades cast
+            // (each only as far from the eye as its shadow shows).
+            core.model_set_double_sided(m, true)
+            core.model_set_casts_shadow(m, k < 2)
+        } else {
+            core.model_set_mesh(m, template(k == 0))
+            _i = core.model_enable_instancing(m, 64)
+            _p = core.model_enable_point_instancing(m)
+            core.model_set_instance_draw_count(m, 0)
+            g.device = 0
+            m.visible = true
+            core.model_set_double_sided(m, false)
+            core.model_set_casts_shadow(m, k == 0)
+        }
+        k = k + 1
+    }
+    f.stale = true
+    write_meadows(f)
+}
+
+grass_field_device(f: *GrassField) -> bool { return f.device }
+
+// How many blades a square metre grows at the walker's feet, placed on the
+// device: the thinning keeps this to where a blade is lod_pixels wide.
+grass_field_set_blades_per_metre(f: *GrassField, blades: float) {
+    f.blades_per_metre = blades
+    if f.blades_per_metre < 1.0 { f.blades_per_metre = 1.0 }
+}
+
+// The device's clumps: blades in a cell of `metres` share a way, a height
+// and a shade; each leans `lean` of its height (0 upright, 0.6 well over).
+grass_field_set_clumps(f: *GrassField, metres: float, lean: float) {
+    f.clump = metres
+    if f.clump < 0.1 { f.clump = 0.1 }
+    f.lean = lean
+    if f.lean < 0.0 { f.lean = 0.0 }
+    if f.lean > 0.9 { f.lean = 0.9 }
 }
 
 // The template: BLADES blades, vertex (b, t, side): blade b, t up it, side
@@ -295,6 +396,33 @@ fn template(bent: bool) -> ptr {
         }
         b = b + 1
     }
+    return mesh
+}
+
+// The device's template (#1237): one blade of `rows` rows, vertex (0, t,
+// side), t up it and side across it, closed by its tip -- which
+// meadow_blade's device path bends into the blade's Bezier curve. Its
+// rows crowd toward the tip, where the curve turns most.
+fn blade_template(rows: int) -> ptr {
+    mesh = core.mesh_create()
+    up = core.vec3(0.0, 1.0, 0.0)
+    r = 0
+    while r < rows {
+        a = (r as float) / (rows as float)
+        t = 1.0 - (1.0 - a) * (1.0 - a) * 0.35 - (1.0 - a) * 0.65
+        core.mesh_push_vertex(mesh, core.vec3(0.0, t, 0.0 - 1.0), 0.0, t, up)
+        core.mesh_push_vertex(mesh, core.vec3(0.0, t, 1.0), 1.0, t, up)
+        r = r + 1
+    }
+    tip = core.mesh_push_vertex(mesh, core.vec3(0.0, 1.0, 0.0), 0.5, 1.0, up)
+    r = 0
+    while r < rows - 1 {
+        a = r * 2
+        core.mesh_push_triangle(mesh, a, a + 1, a + 2)
+        core.mesh_push_triangle(mesh, a + 1, a + 3, a + 2)
+        r = r + 1
+    }
+    core.mesh_push_triangle(mesh, (rows - 1) * 2, (rows - 1) * 2 + 1, tip)
     return mesh
 }
 
@@ -746,6 +874,8 @@ grass_field_lod_drawn(f: *GrassField) -> float { return f.drawn_pixels }
 // not moved and the field has not changed.
 grass_field_update(f: *GrassField, cam: *Camera, screen_height: int) {
     write_meadows(f)
+    // Placed on the device: the numbers above are all it needs.
+    if f.device { return }
     if update_streams(f, cam, screen_height) { write_meadows(f) }
 }
 
@@ -923,6 +1053,11 @@ fn write_meadows(f: *GrassField) {
     k = 0
     while k < LODS {
         g = (f.meadows as ptr[])[k] as *Meadow
+        if f.device {
+            write_device_meadow(f, g)
+            k = k + 1
+            continue
+        }
         g.field = Vec4 { x: f.x0, y: f.z0, z: 1.0 / f.size_x, w: 1.0 / f.size_z }
         g.heights = Vec4 { x: f.height_min, y: f.height_range, z: f.tx as float, w: f.tz as float }
         g.blade = Vec4 { x: f.blade_height, y: f.blade_width, z: f.stiffness, w: BLADES as float }
@@ -934,4 +1069,19 @@ fn write_meadows(f: *GrassField) {
         g.tip = Vec4 { x: f.tip.x, y: f.tip.y, z: f.tip.z, w: 0.0 }
         k = k + 1
     }
+}
+
+// A level's numbers for the device's placement (ae3d.vkgrass.place): the
+// field and its heights as the cells', the blades' height, width,
+// stiffness and count a square metre, the thinning's pixels, the near
+// template's pixels, the budget and the clumps' cell, the fade and the
+// lean, and the tints.
+fn write_device_meadow(f: *GrassField, g: *Meadow) {
+    g.field = Vec4 { x: f.x0, y: f.z0, z: 1.0 / f.size_x, w: 1.0 / f.size_z }
+    g.heights = Vec4 { x: f.height_min, y: f.height_range, z: f.tx as float, w: f.tz as float }
+    g.blade = Vec4 { x: f.blade_height, y: f.blade_width, z: f.stiffness, w: f.blades_per_metre }
+    g.lod = Vec4 { x: f.lod_pixels, y: f.near_pixels, z: f.budget as float, w: f.clump }
+    g.fade = Vec4 { x: f.fade_start, y: f.fade_end, z: f.lean, w: 0.0 }
+    g.root = Vec4 { x: f.root.x, y: f.root.y, z: f.root.z, w: f.variation }
+    g.tip = Vec4 { x: f.tip.x, y: f.tip.y, z: f.tip.z, w: 0.0 }
 }

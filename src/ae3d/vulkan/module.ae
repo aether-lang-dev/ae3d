@@ -32,6 +32,7 @@ import ae3d.vkdevice
 import ae3d.vkrays
 import ae3d.vkddgi
 import ae3d.vkcrowd
+import ae3d.vkgrass
 import ae3d.vkclusterlod
 import ae3d.vkpipes
 import ae3d.vkframe
@@ -482,7 +483,7 @@ renderer_init(r: *VKRenderer, window: ptr, width: int, height: int) -> int {
         return 0
     }
     vkrays.start()
-    if !vkcrowd.start() || !vksky.start() {
+    if !vkcrowd.start() || !vkgrass.start() || !vksky.start() {
         println("ae3d: Vulkan init failed (${vkdevice.last_error()})")
         return 0
     }
@@ -934,6 +935,7 @@ apply_clusters(r: *VKRenderer) {
 // stream of points, not a program of its own (water).
 clusterable(m: *Model) -> bool {
     if m.skeleton != null || m.device_crowd != null || m.pose_bank != null || vkmesh.skinned(m.vbo) { return false }
+    if device_grass(m) { return false }
     if core.shader_valid(&m.shader) { return false }
     if m.is_instanced && m.instances != null && geometry.inst_is_points(m.instances) == 1 { return false }
     return core.mesh_index_count(m.mesh) / 3 >= CUT_TRIANGLES
@@ -1147,7 +1149,7 @@ traced(m: *Model) -> bool {
 // through a matrix stream.
 in_structure(m: *Model) -> bool {
     if m == null || !m.visible || m.vbo == 0 { return false }
-    if m.skeleton != null || m.pose_bank != null || m.device_crowd != null { return false }
+    if m.skeleton != null || m.pose_bank != null || m.device_crowd != null || device_grass(m) { return false }
     if m.is_instanced && core.model_instance_points(m) { return false }
     if m.depth_proxy != null { return false }
     // A model that sways in the wind moves in the vertex stage, where a
@@ -1754,6 +1756,7 @@ reaches_tile(r: *VKRenderer, mode: int, a: int, b: int, centre: Vec3, radius: fl
 // where its instances do, and its bounds are one figure's.
 caster_sphere(m: *Model) -> Vec4 {
     if m.device_crowd != null { return device_crowd_sphere(m) }
+    if device_grass(m) { return (m.meadow as *Meadow).bounds }
     if m.pose_bank != null && m.device_crowd == null && m.is_instanced && core.model_instance_count(m) > 0 {
         geometry.inst_compute_bounds(m.instances)
         return Vec4 { x: geometry.inst_bound_x(m.instances) + m.world_position.x,
@@ -1838,7 +1841,7 @@ batch_reaches(r: *VKRenderer, mode: int, a: int, b: int, batch: *VKBatch) -> boo
 // is the static layer's, drawn once: it counted as moving, and a lamp drew
 // every instanced prop in reach into each of its six faces every frame.
 moves_itself(r: *VKRenderer, m: *Model) -> bool {
-    if m.skeleton != null || m.pose_bank != null || m.device_crowd != null { return true }
+    if m.skeleton != null || m.pose_bank != null || m.device_crowd != null || device_grass(m) { return true }
     // A model in the wind moves every frame it blows (#1142).
     if core.model_sways(m) { return true }
     return m.is_instanced && m.instances_changed == r.frames
@@ -2099,6 +2102,87 @@ face_contents(r: *VKRenderer, ls: *LampShadows, slot: int, f: int) -> (long, boo
 // tier draws that follow, lit and shadow, read the streams and the counts
 // it wrote. The near tier's lit draw takes only the figures that can be in
 // `cam`'s frustum: the cone round its front through the frustum's corners.
+// The most blades a grass field's device stream holds (#1237): 40 MB of
+// records a stream. A budget past it (a test's "no budget") is held to it.
+const GRASS_MOST = 524288
+// How far from the eye a grass field's far blades are asked into the
+// shadows: the cascades past it hold a blade's shadow under a texel.
+const GRASS_SHADOW_REACH = 40.0
+
+// Whether `m` is a level of a grass field whose blades the device places
+// (#1237): drawn by the count the placement wrote, its bounds the field's.
+device_grass(m: *Model) -> bool {
+    return m.meadow != null && (m.meadow as *Meadow).device > 0
+}
+
+// Every grass field the device places, placed for this frame's camera
+// before any pass opens (ae3d.vkgrass): made on the device the first frame
+// it is drawn, each field once however many of its levels are in.
+place_grass(r: *VKRenderer, cam: *Camera) {
+    count = list.size(r.models)
+    framed = false
+    i = 0
+    while i < count {
+        m = list.get_raw(r.models, i) as *Model
+        if m != null && m.visible && device_grass(m) && (m.meadow as *Meadow).device == 1 {
+            g = m.meadow as *Meadow
+            map = g.map as *MeadowMap
+            // Room for half the budget again, so a view past it is seen
+            // and the thinning brought in, not its blades dropped.
+            wanted = (g.lod.z * 1.5) as int
+            if wanted > GRASS_MOST { wanted = GRASS_MOST }
+            if wanted < 1024 { wanted = 1024 }
+            if map.vk_grass != 0 && (!vkgrass.valid(map.vk_grass) || vkgrass.capacity(map.vk_grass) != wanted) {
+                vkgrass.destroy(map.vk_grass)
+                map.vk_grass = 0
+            }
+            if map.vk_grass == 0 { map.vk_grass = vkgrass.create(wanted, map.width, map.height) }
+            if map.vk_grass != 0 {
+                if !framed {
+                    core.camera_fill_frustum(cam, r.frustum)
+                    framed = true
+                }
+                pixels = cam.projection.m5 * (vkframe.render_height() as float) * 0.5
+                far_indices = 0
+                far = grass_level(r, map, 2)
+                if far != null { far_indices = core.mesh_index_count(far.mesh) }
+                vkgrass.place(map.vk_grass, g, r.frustum, cam.position.x, cam.position.y, cam.position.z, pixels,
+                              core.mesh_index_count(m.mesh), far_indices)
+                // The near blades' sphere, for the shadow casters: round the
+                // eye as far as a blade stands the near stream's pixels tall.
+                reach = g.blade.x * 2.0 * pixels / g.lod.y
+                if reach > g.fade.y { reach = g.fade.y }
+                g.bounds = Vec4 { x: cam.position.x, y: cam.position.y, z: cam.position.z, w: reach }
+                g.drawn = vkgrass.count(map.vk_grass, 0)
+                if far != null {
+                    // The far blades cast as far as a grass blade's shadow
+                    // is more than a texel of the nearer cascades.
+                    far_reach = GRASS_SHADOW_REACH
+                    if far_reach > g.fade.y { far_reach = g.fade.y }
+                    fg = far.meadow as *Meadow
+                    fg.bounds = Vec4 { x: cam.position.x, y: cam.position.y, z: cam.position.z, w: far_reach }
+                    fg.drawn = vkgrass.count(map.vk_grass, 1)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// The level of the field `map` that draws device stream `device`, or null.
+grass_level(r: *VKRenderer, map: *MeadowMap, device: int) -> *Model {
+    i = 0
+    while i < list.size(r.models) {
+        m = list.get_raw(r.models, i) as *Model
+        if m != null && m.visible && m.meadow != null {
+            g = m.meadow as *Meadow
+            if g.map == map as ptr && g.device == device { return m }
+        }
+        i = i + 1
+    }
+    return null
+}
+
 sort_device_crowds(r: *VKRenderer, cam: *Camera) {
     half = core.deg_to_rad(cam.fov) * 0.5
     up = tan(half)
@@ -2203,7 +2287,7 @@ shadow_draw_model(r: *VKRenderer, m: *Model) {
     if m.is_instanced && instances <= 0 && m.device_crowd == null { return }
     instanced = 0
     if instances > 0 { instanced = 1 }
-    if m.device_crowd != null { instanced = 1 }
+    if m.device_crowd != null || device_grass(m) { instanced = 1 }
     // The same rule as the lit draw: an instanced model's transform is
     // already in every instance, so the model matrix goes as the identity
     // or the scale is applied twice. Sent as the model's own, a grid of
@@ -2244,6 +2328,11 @@ shadow_draw_model(r: *VKRenderer, m: *Model) {
         vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
         dc = m.device_crowd as *DeviceCrowd
         vkcrowd.shadow_draw(vbo, dc.handle, m.device_tier, m.device_part)
+        return
+    }
+    if device_grass(m) {
+        g = m.meadow as *Meadow
+        vkgrass.draw(vbo, vkframe.default_texture(), (g.map as *MeadowMap).vk_grass, g.device - 1, true)
         return
     }
     shadow_casts(r, m, vbo, instances)
@@ -2423,7 +2512,7 @@ shadow_batchable(m: *Model) -> bool {
     // A merged depth draw is its members' shared mesh: one with a shadow
     // mesh of its own casts that instead, on its own.
     if m.shadow_vbo != 0 { return false }
-    if m.device_crowd != null { return false }
+    if m.device_crowd != null || device_grass(m) { return false }
     // A cut or wounded caster casts on its own, its cut written with it. A
     // cutout casts through its colour's holes: one material's merges with
     // casters cut by the same texture at the same threshold, its colour
@@ -3071,6 +3160,29 @@ atlas_in_use(r: *VKRenderer, a: *DamageAtlas, leaving: *Model) -> bool {
     return false
 }
 
+// A grass field's device objects -- its map's texture, its placement
+// (#1237) -- gone with the last of its levels to leave the renderer; made
+// again if it comes back.
+let_go_meadow(r: *VKRenderer, leaving: *Model) {
+    map = (leaving.meadow as *Meadow).map as *MeadowMap
+    i = 0
+    while i < list.size(r.models) {
+        m = list.get_raw(r.models, i) as *Model
+        if m != leaving && m != null && m.meadow != null && (m.meadow as *Meadow).map == map as ptr { return }
+        i = i + 1
+    }
+    if map.vk_texture != 0 {
+        vkdesc.forget_texture(map.vk_texture)
+        vktexture.destroy(map.vk_texture)
+        map.vk_texture = 0
+    }
+    map.vk_uploaded = 0
+    if map.vk_grass != 0 {
+        vkgrass.destroy(map.vk_grass)
+        map.vk_grass = 0
+    }
+}
+
 renderer_remove_model(r: *VKRenderer, m: *Model) {
     if m == null { return }
     if m.damage != null {
@@ -3091,6 +3203,7 @@ renderer_remove_model(r: *VKRenderer, m: *Model) {
             d.texture = 0
         }
     }
+    if m.meadow != null { let_go_meadow(r, m) }
     release_cut(m)
     let_go_materials(r, m)
     if m.vbo != 0 { vkmesh.mesh_free(m.vbo) ; m.vbo = 0 }
@@ -3293,6 +3406,8 @@ set_scene_uniforms(r: *VKRenderer, m: *Model) {
     // A device crowd's tier has its instances on the device, however many
     // the sort counted: an instanced draw with an empty CPU stream.
     if m.device_crowd != null { instanced = 1 }
+    // So does a grass field's placed on the device (#1237).
+    if device_grass(m) { instanced = 1 }
 
     // CRITICAL: an instanced model's transform is already in every instance.
     // model_set_instance_position fills each instance's matrix from the model's
@@ -3368,7 +3483,7 @@ upload_meadows(r: *VKRenderer) {
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
-        if m != null && m.meadow != null {
+        if m != null && m.meadow != null && (m.meadow as *Meadow).device == 0 {
             map = (m.meadow as *Meadow).map as *MeadowMap
             if map.vk_texture == 0 || !vktexture.valid(map.vk_texture) {
                 map.vk_texture = vktexture.texture_create_rgba(map.width, map.height, 1, map.pixels)
@@ -3392,7 +3507,11 @@ set_meadow_uniforms(m: *Model) {
         return
     }
     g = m.meadow as *Meadow
-    vkdesc.set_int(vkscene.OFF_MEADOWON, 1)
+    // 2 for blades placed on the device (meadow_blade's records), 1 for
+    // the CPU's cells.
+    mode = 1
+    if g.device > 0 { mode = 2 }
+    vkdesc.set_int(vkscene.OFF_MEADOWON, mode)
     meadow_vec4(vkscene.OFF_MEADOWFIELD, g.field)
     meadow_vec4(vkscene.OFF_MEADOWHEIGHTS, g.heights)
     meadow_vec4(vkscene.OFF_MEADOWBLADE, g.blade)
@@ -4291,6 +4410,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     vkrays.begin()
     vkddgi.begin()
     vkcrowd.frame_start()
+    vkgrass.frame_start()
     // Which lamps have a shadow of their own this frame, before the clusters
     // are cut: each clustered lamp carries its slot.
     choose_lamps(r, active_light, cam)
@@ -4323,6 +4443,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     choose_skinned(r, cam)
     reserve_ray_scene(r)
     sort_device_crowds(r, cam)
+    place_grass(r, cam)
     // The cut as early as the frame knows its camera, so it has run long
     // before the scene pass reads it: recorded just before that pass, the
     // pass waited a millisecond for it on an M1, with nothing to overlap.
@@ -4508,7 +4629,7 @@ batchable(m: *Model) -> bool {
     // at the origin -- a figure that had walked up the street vanished the
     // moment the origin left the view, and stood in view while it did.
     if m.skeleton != null { return false }
-    if m.device_crowd != null { return false }
+    if m.device_crowd != null || device_grass(m) { return false }
     // A cluster cut is the model's own, chosen for its instances.
     if m.cluster_graph > 0 { return false }
     // A cut, a wound or a damage mask is the model's own: it draws on its own.
@@ -4770,7 +4891,9 @@ draw_model(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     if m.skeleton != null { skin.skeleton_fit(m.skeleton as *Skeleton, m) }
     // A device crowd's bounds are its figures', which the CPU never sees:
     // the sort's distance cull is its cull, and the sphere test is skipped.
-    if m.device_crowd == null && core.frustum_culling() &&
+    // So is a grass field's placed on the device: its placement culls each
+    // tile and blade.
+    if m.device_crowd == null && !device_grass(m) && core.frustum_culling() &&
        !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
         return
     }
@@ -5016,6 +5139,14 @@ draw_instances(m: *Model, texture: int, instances: int) {
         vkcrowd.draw(m.vbo, texture, dc.handle, m.device_tier, m.device_part)
         return
     }
+    if device_grass(m) {
+        // Blades are not what a click means: the pick pass leaves them out,
+        // as it leaves out the CPU's cells (points).
+        if vkframe.pick_on() { return }
+        g = m.meadow as *Meadow
+        vkgrass.draw(m.vbo, texture, (g.map as *MeadowMap).vk_grass, g.device - 1, false)
+        return
+    }
     vkframe.draw(m.vbo, texture, m.instance_vbo, instances)
 }
 
@@ -5027,7 +5158,7 @@ draw_group(m: *Model, texture: int, instances: int, group: *MaterialGroup, index
         draw_cut(m, texture, instances, index)
         return
     }
-    if m.device_crowd != null {
+    if m.device_crowd != null || device_grass(m) {
         draw_instances(m, texture, instances)
         return
     }
@@ -5142,6 +5273,7 @@ renderer_cleanup(r: *VKRenderer) {
     vkddgi.stop()
     vksky.stop()
     vkcrowd.stop()
+    vkgrass.stop()
     vkclusterlod.stop()
     vkrays.stop()
     vkpick.destroy()
