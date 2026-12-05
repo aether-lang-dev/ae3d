@@ -65,7 +65,9 @@ no compute.
 
 `quotegen.native_add` writes a kernel as Aether, as it does a pixel shader
 (see screen-pass.md): the program calls it for each index, its captures
-first in the order the tree has them, then the index. It works in singles,
+first in the order the tree has them, then the index; or, simpler,
+`layers_native.forward_run(s, from, to)`, which reads the captures from the
+kernel `s` itself, as a dispatch does. It works in singles,
 as the GPU does.
 
 ## Checked by
