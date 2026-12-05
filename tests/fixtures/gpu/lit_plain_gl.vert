@@ -102,6 +102,10 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
+    int layers;
+    vec4 layer_scale;
+    vec4 layer_roughness;
+    float layer_blend;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -153,6 +157,7 @@ out float ClipLimb;
 out vec2 MaskUV;
 out float ParticleAlpha;
 out vec3 FlipNext;
+out vec4 Splat;
 
 struct Blade {
     vec3 at;
@@ -471,4 +476,5 @@ void main() {
     MaskUV = mask_uv;
     ParticleAlpha = particle_alpha;
     FlipNext = flip_next;
+    Splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
 }

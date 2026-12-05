@@ -49,6 +49,7 @@ layout(location = 9) out float ClipLimb;
 layout(location = 10) out vec2 MaskUV;
 layout(location = 11) out float ParticleAlpha;
 layout(location = 12) out vec3 FlipNext;
+layout(location = 13) out vec4 Splat;
 
 mat4 ae3d_shaders_throng_bone_at(sampler2D bank, int bone, int frame) {
     int x = bone * 4;
@@ -110,6 +111,7 @@ void main() {
         MaskUV = inTexCoord;
         ParticleAlpha = 1.0;
         FlipNext = vec3(0.0, 0.0, -1.0);
+        Splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
         return;
     }
     mat4 skin = ae3d_shaders_throng_skin_at_phase(pose_bank, inJoints, inWeights, instancePhase, throng.frames);
@@ -137,4 +139,5 @@ void main() {
     MaskUV = inTexCoord;
     ParticleAlpha = 1.0;
     FlipNext = vec3(0.0, 0.0, -1.0);
+    Splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
 }

@@ -1445,10 +1445,14 @@ roughness and metallic vary across it.
   which darkens the sky's light on the surface by `strength` (0 none, 1 all
   of it) and leaves the lights', as glTF's `occlusionTexture` is.
 
-Both are data, read linear. Vulkan's draw set has them at bindings 12 and
-13; a material without them binds the default texture there and reads
-neither. glTF materials bring theirs, an ORM image packing all three read
-once; the scene file keeps `roughness_path`, `occlusion_path` and
+Both are data, read linear, and drawn as one texture in glTF's ORM layout
+(occlusion R, roughness G, metallic B) at binding 12 of Vulkan's draw set:
+an image named for both (glTF's ORM files) is that texture as it is, and
+two different images are packed into one at load, at the larger's size. A
+material without them binds the default texture there and reads neither.
+One binding, not two, keeps the ray-query lit shader within the sixteen
+samplers a Metal stage takes, and a pixel reads one texel for the three.
+The scene file keeps `roughness_path`, `occlusion_path` and
 `occlusion_strength`. `tests/test_surface_maps.ae` holds a map's G of 1 to
 the factor's roughness and its G of 0.1 to a smooth surface, its B to metal,
 and an occlusion map's R of 0 to a darker sky light, none at strength 0.
@@ -1467,6 +1471,49 @@ colours reads white and pays nothing: the draw's `vertex_colour` flag is off
 and its pipeline reads no stream. `tests/test_vertex_colour.ae` holds a
 square's red and blue vertices to red and blue on screen, static and
 skinned, and the square without them to one even grey.
+
+### Ground layers: up to four surfaces in one (#1114, Vulkan)
+
+Terrain made of grass, mud, sand and rock with soft borders between them,
+in one mesh and one draw:
+- `core.model_set_layer(m, k, albedo, normal, scale, roughness)`
+  (`material_set_layer`) sets layer `k` (0 to 3): its colour map, whose
+  alpha is the layer's height (opaque for none), its normal map ("" for a
+  level one), how many times it repeats a UV unit (or, for a triplanar
+  material, the metres of a repeat) and its roughness factor. A material
+  with layers draws them in place of its texture and normal map.
+- `core.mesh_set_splat(mesh, i, w0, w1, w2, w3)` gives a vertex its
+  weights of the four, taken over their sum. They ride in the mesh's
+  second stream as four bytes, beside the second UV set and the colour; a
+  vertex with none is all layer 0, and decimation averages them.
+- `core.model_set_layer_blend(m, depth)` blends by height: each layer's
+  height is added to its weight and only the layers within `depth` of the
+  highest are kept, each by its weight. At a border the higher texture
+  shows through first, so the line follows it (grass over sand) instead of
+  fading straight across. 0 blends by the weights alone; 0.15 is the
+  default.
+- The material's triplanar mapping and hex tile-breakup (#737) apply to
+  every layer, and its variation and detail to the result.
+
+The layers are two array textures, the colours (sRGB) and the normals
+(linear), each layer at the largest layer's size (smaller ones resampled
+to it, wrapping as they repeat), at bindings 14 and 15 of the draw set.
+Two materials naming the same layers share the arrays. The pixel shader
+reads a layer only where the weights give it any, at the gradients of the
+quad's UV (`texture_layer_grad`): a two-layer border costs two layers'
+reads, not four. `tests/test_ground_layers.ae` covers:
+- the layers drawn where their weights put them;
+- a border that mixes with no blend depth and follows a checkered height
+  with one (93% of the border's pixels one layer or the other, against
+  none);
+- a layer's normal map turning only its own surface;
+- triplanar layers read by position (a checker along a border on a mesh
+  with no UVs);
+- hex tiling.
+
+A scene file keeps a material's layers and blend depth, and the mesh file
+of a generated mesh (a terrain) keeps its second UV, colours and layer
+weights, so a saved ground comes back painted.
 
 ### Cutouts: glTF's alphaMode, and their shadows
 

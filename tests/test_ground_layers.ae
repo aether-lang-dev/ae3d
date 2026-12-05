@@ -1,0 +1,318 @@
+// A ground's layers blended by vertex weights (#1114), on Vulkan.
+//
+// A square six metres across seen from above, 160 by 90, its vertices all
+// red layer on the left, all blue layer on the right and blended across the
+// middle three metres, against the same square drawn with no layers:
+//   - its left is the red layer and its right the blue, where the plain
+//     square is its material's grey;
+//   - across the middle with no blend depth the two mix, every pixel a
+//     purple between them; with a blend depth of 0.1 and the blue layer's
+//     height a checker of high and low, the border follows the checker: most
+//     pixels there are one layer or the other, not a mix;
+//   - a normal map on the blue layer, tilted toward the sun, brightens the
+//     right and leaves the left as it was;
+//   - triplanar, the layers are read by where the surface is, not its uv:
+//     on a square whose uvs are all zero, the height-blended border is a
+//     straight line through one texel of the checker read by uv, and
+//     follows the checker read triplanar, red and blue switching along
+//     each row;
+//   - with the tiling broken into hexagons (#737), the border follows the
+//     checker turned and shifted cell by cell: still one layer or the
+//     other, along a different line;
+// and the layers are images of different sizes, each resampled to the
+// largest.
+
+import std.mem
+import ae3d.core
+import ae3d.picture
+import ae3d.vulkan
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 160
+const HEIGHT = 90
+const CELLS = 24
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+// A side by side image under `name`, every texel (r, g, b) and its alpha
+// `high` and `low` in a checker of `cell` texels.
+paint(name: string, side: int, r: int, g: int, b: int, high: int, low: int, cell: int) {
+    px = calloc(side * side, 4)
+    y = 0
+    while y < side {
+        x = 0
+        while x < side {
+            at = (y * side + x) * 4
+            mem.set_byte(px, at, r)
+            mem.set_byte(px, at + 1, g)
+            mem.set_byte(px, at + 2, b)
+            a = high
+            if ((x / cell) + (y / cell)) % 2 == 1 { a = low }
+            mem.set_byte(px, at + 3, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, px, side, side)
+    free(px)
+}
+
+// The square, CELLS by CELLS, its uv 0 to 1 across it (or all zero), each
+// vertex's blue layer weight 0 left of x = -1.5, 1 right of 1.5 and a ramp
+// between.
+square(no_uv: bool) -> ptr {
+    mesh = core.mesh_create()
+    row = 0
+    while row <= CELLS {
+        col = 0
+        while col <= CELLS {
+            x = (col as float) / (CELLS as float) * 6.0 - 3.0
+            z = (row as float) / (CELLS as float) * 6.0 - 3.0
+            u = (col as float) / (CELLS as float)
+            v = (row as float) / (CELLS as float)
+            if no_uv {
+                u = 0.0
+                v = 0.0
+            }
+            core.mesh_push_vertex(mesh, core.vec3(x, 0.0, z), u, v, core.vec3(0.0, 1.0, 0.0))
+            blue = core.clampf((x + 1.5) / 3.0, 0.0, 1.0)
+            core.mesh_set_splat(mesh, row * (CELLS + 1) + col, 1.0 - blue, blue, 0.0, 0.0)
+            col = col + 1
+        }
+        row = row + 1
+    }
+    row = 0
+    while row < CELLS {
+        col = 0
+        while col < CELLS {
+            a = row * (CELLS + 1) + col
+            core.mesh_push_triangle(mesh, a, a + CELLS + 1, a + 1)
+            core.mesh_push_triangle(mesh, a + 1, a + CELLS + 1, a + CELLS + 2)
+            col = col + 1
+        }
+        row = row + 1
+    }
+    return mesh
+}
+
+// The frame's channel `c` mean over columns x0 to x1, the middle third of
+// the rows.
+channel(pixels: ptr, c: int, x0: int, x1: int) -> float {
+    sum = 0.0
+    n = 0
+    y = HEIGHT / 3
+    while y < HEIGHT * 2 / 3 {
+        x = x0
+        while x < x1 {
+            sum = sum + mem.get_byte(pixels, (y * WIDTH + x) * 4 + c) as float
+            n = n + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return sum / (n as float)
+}
+
+// Of the pixels in columns x0 to x1 (the middle third of the rows), the
+// share that is one layer: red or blue three times the other.
+pure(pixels: ptr, x0: int, x1: int) -> float {
+    n = 0
+    one = 0
+    y = HEIGHT / 3
+    while y < HEIGHT * 2 / 3 {
+        x = x0
+        while x < x1 {
+            at = (y * WIDTH + x) * 4
+            red = mem.get_byte(pixels, at) as float
+            blue = mem.get_byte(pixels, at + 2) as float
+            if red > blue * 3.0 || blue > red * 3.0 { one = one + 1 }
+            n = n + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return (one as float) / (n as float)
+}
+
+// How many times a row of the middle band switches between red and blue
+// (each three times the other), over the middle third of the rows.
+switches(pixels: ptr, x0: int, x1: int) -> float {
+    total = 0
+    rows = 0
+    y = HEIGHT / 3
+    while y < HEIGHT * 2 / 3 {
+        last = 0
+        x = x0
+        while x < x1 {
+            at = (y * WIDTH + x) * 4
+            red = mem.get_byte(pixels, at) as float
+            blue = mem.get_byte(pixels, at + 2) as float
+            now = 0
+            if red > blue * 3.0 { now = 1 }
+            if blue > red * 3.0 { now = 2 }
+            if now != 0 && last != 0 && now != last { total = total + 1 }
+            if now != 0 { last = now }
+            x = x + 1
+        }
+        rows = rows + 1
+        y = y + 1
+    }
+    return (total as float) / (rows as float)
+}
+
+const LEFT0 = 30
+const LEFT1 = 50
+const RIGHT0 = 110
+const RIGHT1 = 130
+const MIDDLE0 = 72
+const MIDDLE1 = 88
+
+var g_left_red = 0.0
+var g_left_blue = 0.0
+var g_right_red = 0.0
+var g_right_blue = 0.0
+var g_left = 0.0
+var g_right = 0.0
+var g_pure = 0.0
+var g_switches = 0.0
+
+// The square drawn with the layers given (none when `layered` is false):
+// its left and right's red and blue, their brightness, and the middle's
+// share of pure pixels.
+shot(backend: *Backend, cam: *Camera, sun: *Light, layered: bool, blue_normal: string, blend: float, triplanar: float,
+     no_uv: bool) {
+    shot_with(backend, cam, sun, layered, blue_normal, blend, triplanar, no_uv, false)
+}
+
+var g_band: ptr = null    // the middle band's last frame, WIDTH * HEIGHT * 4 bytes
+
+shot_with(backend: *Backend, cam: *Camera, sun: *Light, layered: bool, blue_normal: string, blend: float, triplanar: float,
+          no_uv: bool, breakup: bool) {
+    m = core.model_new()
+    core.model_set_mesh(m, square(no_uv))
+    core.model_matte(m, 0.9, 0.9, 0.9)
+    if layered {
+        core.model_set_layer(m, 0, "ground_test#red", "", 1.0, 1.0)
+        core.model_set_layer(m, 1, "ground_test#blue", blue_normal, 2.0, 1.0)
+        core.model_set_layer_blend(m, blend)
+    }
+    if triplanar > 0.0 { core.model_set_triplanar(m, triplanar) }
+    if breakup { core.model_set_tile_breakup(m, true, 1.0) }
+    core.backend_add_model(backend, m)
+    i = 0
+    while i < 2 {
+        core.backend_render(backend, cam, sun)
+        i = i + 1
+    }
+    px = core.backend_frame_pixels(backend)
+    g_left_red = channel(px, 0, LEFT0, LEFT1)
+    g_left_blue = channel(px, 2, LEFT0, LEFT1)
+    g_right_red = channel(px, 0, RIGHT0, RIGHT1)
+    g_right_blue = channel(px, 2, RIGHT0, RIGHT1)
+    g_left = (g_left_red + channel(px, 1, LEFT0, LEFT1) + g_left_blue) / 3.0
+    g_right = (g_right_red + channel(px, 1, RIGHT0, RIGHT1) + g_right_blue) / 3.0
+    g_pure = pure(px, MIDDLE0, MIDDLE1)
+    g_switches = switches(px, 45, 115)
+    if g_band == null { g_band = calloc(WIDTH * HEIGHT, 4) }
+    mem.copy(g_band, px, WIDTH * HEIGHT * 4)
+    core.backend_remove_model(backend, m)
+    core.model_free(m)
+}
+
+main() {
+    println("ground layers: four surfaces in one, blended by vertex weights and heights (#1114)")
+    if !vulkan.available() {
+        println("  vulkan: SKIP no Vulkan driver (${vulkan.last_error()})")
+        println("ground layers: all checks passed")
+        return
+    }
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        println("ground layers: all checks passed")
+        return
+    }
+    backend = &pass
+    core.backend_set_clear_color(backend, 0.0, 0.0, 0.0)
+    // Red at a middling height, 4 texels a side; blue a checker of high and
+    // low, 16 a side: the red resampled up to it.
+    paint("ground_test#red", 4, 230, 30, 30, 128, 128, 4)
+    paint("ground_test#blue", 16, 30, 30, 230, 255, 0, 4)
+    // A normal tilted toward +x, where the sun is.
+    paint("ground_test#tilted", 4, 200, 128, 210, 255, 255, 4)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 6.0, 0.01))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    sun = core.light_directional(core.vec3(0.8, 0.6, 0.0), core.vec3(1.0, 1.0, 1.0), 1.0)
+
+    shot(backend, cam, sun, false, "", 0.0, 0.0, false)
+    println("  no layers: left red ${g_left_red} blue ${g_left_blue}, right red ${g_right_red} blue ${g_right_blue}")
+    check("with no layers the square is its material's grey, left as right",
+          g_left_red > 40.0 && g_left_red - g_left_blue < g_left_red * 0.3 && g_right_red - g_right_blue < g_right_red * 0.3)
+
+    shot(backend, cam, sun, true, "", 0.0, 0.0, false)
+    linear_pure = g_pure
+    flat_right = g_right
+    flat_left = g_left
+    println("  layered: left red ${g_left_red} blue ${g_left_blue}, right red ${g_right_red} blue ${g_right_blue}; middle ${linear_pure} pure")
+    check("the left is the red layer", g_left_red > g_left_blue * 3.0)
+    check("the right is the blue layer", g_right_blue > g_right_red * 3.0)
+    check("with no blend depth the border is a mix: few pixels of one layer", linear_pure < 0.25)
+
+    shot(backend, cam, sun, true, "", 0.1, 0.0, false)
+    println("  height blend 0.1: middle ${g_pure} pure")
+    check("with a blend depth the border follows the blue's heights: most pixels one layer or the other",
+          g_pure > 0.6 && g_pure > linear_pure + 0.4)
+
+    plain_band = calloc(WIDTH * HEIGHT, 4)
+    mem.copy(plain_band, g_band, WIDTH * HEIGHT * 4)
+    shot_with(backend, cam, sun, true, "", 0.1, 0.0, false, true)
+    moved = 0
+    k = 0
+    while k < WIDTH * HEIGHT * 4 {
+        if mem.get_byte(plain_band, k) != mem.get_byte(g_band, k) { moved = moved + 1 }
+        k = k + 1
+    }
+    free(plain_band)
+    println("  hexagons: middle ${g_pure} pure, ${moved} channels differ from the plain tiling's")
+    check("hex tiling, the border still follows the heights", g_pure > 0.6)
+    check("along another line than the plain tiling's", moved > WIDTH * HEIGHT / 10)
+
+    shot(backend, cam, sun, true, "ground_test#tilted", 0.0, 0.0, false)
+    println("  blue's normal tilted to the sun: left ${g_left} (flat ${flat_left}), right ${g_right} (flat ${flat_right})")
+    check("a layer's normal map turns its surface: the right faces the sun more", g_right > flat_right * 1.1)
+    check("and the other layer is as it was", g_left > flat_left - 2.0 && g_left < flat_left + 2.0)
+
+    shot(backend, cam, sun, true, "", 0.1, 0.0, true)
+    by_uv = g_switches
+    shot(backend, cam, sun, true, "", 0.1, 2.0, true)
+    println("  zero uvs, height blend: ${by_uv} switches a row read by uv, ${g_switches} triplanar; triplanar left red ${g_left_red} blue ${g_left_blue}, right red ${g_right_red} blue ${g_right_blue}")
+    check("read by uv, zero uvs give one texel of the checker: a straight border", by_uv < 1.5)
+    check("triplanar, the checker is read where the surface is: the border switches along the row", g_switches > 2.5)
+    check("and the layers are where their weights put them",
+          g_left_red > g_left_blue * 3.0 && g_right_blue > g_right_red * 3.0)
+
+    core.light_free(sun)
+    core.camera_free(cam)
+    core.backend_cleanup(backend)
+    vulkan.renderer_free(r)
+    if g_failures == 0 {
+        println("ground layers: all checks passed")
+    } else {
+        println("ground layers: ${g_failures} failure(s)")
+        exit(1)
+    }
+}

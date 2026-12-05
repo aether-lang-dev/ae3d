@@ -73,9 +73,13 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
-    char ae_pad1[4];
+    int layers;
+    float4 layer_scale;
+    float4 layer_roughness;
+    float layer_blend;
+    char ae_pad1[12];
 };
-static_assert(sizeof(DrawMaterial) == 160, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 208, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -108,6 +112,10 @@ static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMateri
 static_assert(__builtin_offsetof(DrawMaterial, rough_metal_map) == 144, "DrawMaterial.rough_metal_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, occlusion_map) == 148, "DrawMaterial.occlusion_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, occlusion_strength) == 152, "DrawMaterial.occlusion_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layers) == 156, "DrawMaterial.layers: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_scale) == 160, "DrawMaterial.layer_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_roughness) == 176, "DrawMaterial.layer_roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 192, "DrawMaterial.layer_blend: std140");
 
 struct Eye {
     float4x4 view_projection;
@@ -200,11 +208,11 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2368, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2416, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 672, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 736, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 784, "DrawBlock.wounds: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -331,9 +339,7 @@ static float2 ae3d_shaders_lit_hex_offset(int cx, int cy) {
     return fract(sin(float2(dot(q, float2(127.1, 311.7)), dot(q, float2(269.5, 183.3)))) * 43758.5453);
 }
 
-static Hex ae3d_shaders_lit_hex_setup(float2 uv, float rotation) {
-    float2 dx = dfdx(uv);
-    float2 dy = dfdy(uv);
+static Hex ae3d_shaders_lit_hex_setup_at(float2 uv, float2 dx, float2 dy, float rotation) {
     float2 skewed = (float2x2(1.0, -0.57735027, 0.0, 1.15470054) * (uv * 3.46410162));
     int bx = int(floor(skewed.x));
     int by = int(floor(skewed.y));
@@ -359,6 +365,10 @@ static Hex ae3d_shaders_lit_hex_setup(float2 uv, float rotation) {
     float2 middle2 = (float2x2(1.0, 0.0, 0.5, 0.86602540) * float2(float(c2x), float(c2y))) / 3.46410162;
     float2 uv2 = (turn2 * (uv - middle2)) + middle2 + ae3d_shaders_lit_hex_offset(c2x, c2y);
     return Hex{uv0, uv1, uv2, turn0, turn1, turn2, dx, dy, weights};
+}
+
+static Hex ae3d_shaders_lit_hex_setup(float2 uv, float rotation) {
+    return ae3d_shaders_lit_hex_setup_at(uv, dfdx(uv), dfdy(uv), rotation);
 }
 
 static HexColour ae3d_shaders_lit_hex_texture(texture2d<float> tex, sampler ae_smp_tex, Hex hx) {
