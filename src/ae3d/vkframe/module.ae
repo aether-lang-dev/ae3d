@@ -71,6 +71,7 @@ import ae3d.shaders.throng (Throng)
 import ae3d.vkquote (VertexRing)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, Floats, Vec4s, zero_mat4, splat4, AccelerationStructure)
 import std.io
+import std.string
 
 exports (
     set_first_instance,
@@ -363,6 +364,24 @@ const WATER_FROM_SKY = 2
 // look, the time) and the key light's four flat names; zero until set.
 var g_water_words: ptr = null
 const WATER_SLOT = 64
+// What a water draw's blocks are made of, resolved once (#1190): for each
+// leaf of the pixel shader's own block and of the vertex shader's, a copy
+// of WATER_COPY ints -- the source (WATER_FROM_*), the byte offset there,
+// the byte offset in the block, the 32-bit words -- and the two blocks
+// filled by those copies alone, draw by draw. Before this every draw found
+// each of its fifty-odd fields by name, and forty-one surfaces spent 7 ms of
+// CPU a frame on string compares.
+var g_water_plan: ptr = null
+var g_water_plan_count = 0
+var g_water_vplan: ptr = null
+var g_water_vplan_count = 0
+var g_water_params: ptr = null
+var g_water_vparams: ptr = null
+const WATER_COPY = 4
+// The pixel shader's places of its five images in its sampler order
+// (WATER_IMAGE_NAMES), -1 for one it does not sample.
+var g_water_images: ptr = null
+const WATER_IMAGES = 5
 // The crowd's vertex shaders (ae3d.shaders.throng), each a ring of blocks
 // drawn with the scene's or the depth pass's hand-written pixel shader: the
 // lit crowd (its opaque pipelines, culled or not, and its blended one), the
@@ -404,8 +423,10 @@ var g_crowd_words: ptr = null
 const CROWD_CAPTURES[] = ["throng", "viewer", "shadow"]
 var g_crowd_views: ptr = null
 var g_crowd_samplers: ptr = null
-// A quoted draw's textures, in its shader's order, at most QUOTED_TEXTURES.
-const QUOTED_TEXTURES = 5
+// A quoted draw's textures, in its shader's order, at most QUOTED_TEXTURES:
+// those a scene set binds keep their places in the order (the sea's seven:
+// its five and the camera set's two shadow maps).
+const QUOTED_TEXTURES = 8
 var g_quoted_views: ptr = null
 var g_quoted_samplers: ptr = null
 const BLOOM_DOWN_DRAWS = 8  // the SSR's 2 blurs + vktargets' BLOOM_LEVELS (6)
@@ -1088,6 +1109,16 @@ shutdown() {
     g_water_sources = null
     free(g_water_words)
     g_water_words = null
+    free(g_water_plan)
+    g_water_plan = null
+    free(g_water_vplan)
+    g_water_vplan = null
+    free(g_water_params)
+    g_water_params = null
+    free(g_water_vparams)
+    g_water_vparams = null
+    free(g_water_images)
+    g_water_images = null
     free(g_quoted_views)
     free(g_quoted_samplers)
     g_quoted_views = null
@@ -2037,11 +2068,11 @@ draw_pulled(texture: int, pulled: @keep ptr, indices: ptr, draws: ptr, command: 
     if !g_prepass_on { g_draw_calls = g_draw_calls + 1 }
 }
 
-// The water's shaders with nothing set: what a draw's values are copied
-// into (water_values).
+// The water's shaders with nothing set: what its blocks' places are read
+// from once (water_plans).
 sea_vertex_shader() -> *GpuShader { return sea.sea_vertex(Water { time: 0.0 }, Eye { far: 0.0 }) }
 sea_shader() -> *GpuShader {
-    return sea.sea(Water { time: 0.0 }, Eye { far: 0.0 }, KeyLight { intensity: 0.0 }, Weather { fog: 0 },
+    return sea.sea(Water { time: 0.0 }, KeyLight { intensity: 0.0 }, Weather { fog: 0 },
                    Eye { far: 0.0 }, ShadowCascades { on: 0 }, Grid { lamp_base: 0 }, WorldState { light_count: 0 },
                    Texture { image: null }, Texture { image: null }, Texture { image: null }, Texture { image: null },
                    Texture { image: null }, Texture { image: null }, Vec4s { data: null }, Floats { data: null },
@@ -2049,9 +2080,10 @@ sea_shader() -> *GpuShader {
 }
 
 // The structs the water reads, and the names each shader captures them as
-// ("" for one it does not).
+// in its own block ("" for one it does not: the pixel shader reads the eye
+// from the frame's camera set, as the scene's surfaces do).
 const WATER_CAPTURE_NAMES[] = ["water", "eye", "key", "weather"]
-const WATER_PIXEL_NAMES[] = ["water", "view", "key", "climate"]
+const WATER_PIXEL_NAMES[] = ["water", "", "key", "climate"]
 const WATER_VERTEX_NAMES[] = ["surface", "viewer", "", ""]
 
 // Where each of the water's captured fields is: in the scene block where
@@ -2141,41 +2173,126 @@ set_water_array(offset: int, values: ptr, count: int, lanes: int) {
     }
 }
 
-// What the water is drawn from into `s`'s captured structs, word for word
-// (the water program's block, the water's own words, the sky's): the
-// draw's water, the frame's eye, key light and weather, each where the
-// shader captures it (the vertex shader's `vertex`: surface and viewer). A
-// capture the shader does not have is passed over.
-water_values(s: *GpuShader, vertex: bool) {
-    sources = [vkdesc.block(vkdesc.PROGRAM_WATER), g_water_words, sky_words()]
-    c = 0
-    while c < WATER_CAPTURES {
-        kind = WATER_CAPTURE_NAMES[c]
-        name = WATER_PIXEL_NAMES[c]
-        if vertex { name = WATER_VERTEX_NAMES[c] }
+// The copies that make the block of `s` (the water's pixel shader, or with
+// `vertex` its vertex shader) from what the water is drawn from -- the
+// water program's block, the water's own words, the sky's -- word for word:
+// the draw's water, the frame's eye, key light and weather, each where the
+// shader captures it in its own block (the vertex shader's: surface and
+// viewer). A leaf of another block (the camera's and the world's sets the
+// pixel shader reads, the frame fills) is passed over. Into `count` copies
+// of WATER_COPY ints at the returned pointer.
+water_plan(s: *GpuShader, vertex: bool) -> (ptr, int) {
+    leaves = gpu.uniforms_count(s)
+    plan = calloc(leaves + 1, WATER_COPY * 4)
+    n = 0
+    u = 0
+    while u < leaves {
+        name = gpu.uniforms_name(s, u)
+        dot_at = string.index_of(name, ".")
+        if dot_at > 0 {
+            cap = string.substring(name, 0, dot_at)
+            rest = string.substring(name, dot_at + 1, string.length(name))
+            element = 0
+            br = string.index_of(rest, "[")
+            if br >= 0 {
+                at_el, _e = string.to_int(string.substring(rest, br + 1, string.length(rest) - 1))
+                element = at_el
+                rest = string.substring(rest, 0, br)
+            }
+            c = 0
+            while c < WATER_CAPTURES {
+                own = WATER_PIXEL_NAMES[c]
+                if vertex { own = WATER_VERTEX_NAMES[c] }
+                if own != "" && own == cap {
+                    kind = WATER_CAPTURE_NAMES[c]
+                    k = 0
+                    while k < sea.fields(kind) && k < WATER_FIELDS_MOST {
+                        if sea.field_of(kind, k) == rest {
+                            t = gpu.uniforms_type(s, u)
+                            words = 1
+                            if t == "vec2" { words = 2 }
+                            if t == "vec3" { words = 3 }
+                            if t == "vec4" { words = 4 }
+                            if t == "mat4" { words = 16 }
+                            slot = c * WATER_FIELDS_MOST + k
+                            copy = (plan + n * WATER_COPY * 4) as int[]
+                            copy[0] = (g_water_sources as int[])[slot]
+                            // An array's elements sixteen bytes apart in every
+                            // source (std140), as in the block.
+                            copy[1] = (g_water_offsets as int[])[slot] + element * 16
+                            copy[2] = gpu.uniforms_offset(s, u)
+                            copy[3] = words
+                            n = n + 1
+                        }
+                        k = k + 1
+                    }
+                }
+                c = c + 1
+            }
+        }
+        u = u + 1
+    }
+    return plan, n
+}
+
+// The plans and the two blocks they fill, made once the pass is: the
+// blocks start as the shaders' own (every leaf is then overwritten by its
+// copy, draw by draw); and the pixel shader's images' places.
+water_plans() {
+    if g_water_pass == null || g_water_offsets == null { return }
+    p = g_water_pass as *QuotedPass
+    vs = vkquote.vertex_shader(p)
+    ps = vkquote.shader(p)
+    g_water_plan, g_water_plan_count = water_plan(ps, false)
+    g_water_vplan, g_water_vplan_count = water_plan(vs, true)
+    g_water_params = calloc(gpu.params_size(ps) + 16, 1)
+    g_water_vparams = calloc(gpu.params_size(vs) + 16, 1)
+    gpu.params_write(ps, g_water_params)
+    gpu.params_write(vs, g_water_vparams)
+    g_water_images = calloc(WATER_IMAGES, 4)
+    i = 0
+    while i < WATER_IMAGES {
+        (g_water_images as int[])[i] = 0 - 1
         k = 0
-        while name != "" && k < sea.fields(kind) && k < WATER_FIELDS_MOST {
-            at = (g_water_offsets as int[])[c * WATER_FIELDS_MOST + k]
-            from = sources[(g_water_sources as int[])[c * WATER_FIELDS_MOST + k]]
-            _w = gpu.set_field_words(s, name, sea.field_of(kind, k), from + at)
+        while k < gpu.samplers_count(ps) && k < QUOTED_TEXTURES {
+            if gpu.samplers_name(ps, k) == WATER_IMAGE_NAMES[i] { (g_water_images as int[])[i] = k }
             k = k + 1
         }
-        c = c + 1
+        i = i + 1
+    }
+}
+const WATER_IMAGE_NAMES[] = ["sky_image", "scene_depth", "ripple_mask", "sky_light_map", "sky_irradiance"]
+const WATER_IMAGE_SKY = 0
+const WATER_IMAGE_DEPTH = 1
+const WATER_IMAGE_RIPPLES = 2
+const WATER_IMAGE_LIGHT = 3
+const WATER_IMAGE_IRRADIANCE = 4
+
+// The block `to` made by `count` copies of `plan` from this draw's sources.
+water_fill(plan: ptr, count: int, to: ptr) {
+    block = vkdesc.block(vkdesc.PROGRAM_WATER)
+    sky = sky_words()
+    i = 0
+    while i < count {
+        copy = (plan + i * WATER_COPY * 4) as int[]
+        from = block
+        if copy[0] == WATER_FROM_OWN { from = g_water_words } else if copy[0] == WATER_FROM_SKY { from = sky }
+        _m = memcpy(to + copy[2], from + copy[1], copy[3] * 4)
+        i = i + 1
     }
 }
 
-// A view and its sampler where the shader of `p` samples `name`.
-quoted_view(p: *QuotedPass, name: string, view: @keep ptr, sampler: @keep ptr) {
-    quoted_cells()
-    s = vkquote.shader(p)
-    k = 0
-    while k < gpu.samplers_count(s) && k < QUOTED_TEXTURES {
-        if gpu.samplers_name(s, k) == name {
-            (g_quoted_views as ptr[])[k] = view
-            (g_quoted_samplers as ptr[])[k] = sampler
-        }
-        k = k + 1
-    }
+// The image `view` and `sampler` at the water's image `which`.
+water_image(which: int, view: @keep ptr, sampler: @keep ptr) {
+    at = (g_water_images as int[])[which]
+    if at < 0 { return }
+    (g_quoted_views as ptr[])[at] = view
+    (g_quoted_samplers as ptr[])[at] = sampler
+}
+water_texture(which: int, handle: int) {
+    tex = handle
+    if !vktexture.valid(tex) { tex = g_default_texture }
+    water_image(which, vktexture.view(tex), vktexture.sampler_of(tex))
 }
 
 // A water surface's draw of `indices` indices from `first` of mesh `handle`,
@@ -2187,20 +2304,23 @@ quoted_view(p: *QuotedPass, name: string, view: @keep ptr, sampler: @keep ptr) {
 // culling choose.
 draw_water(handle: int, texture: int, instances: int, instance_count: int, first: int, indices: int) {
     p = g_water_pass as *QuotedPass
-    water_values(vkquote.vertex_shader(p), true)
-    water_values(vkquote.shader(p), false)
-    quoted_texture(p, "sky_image", texture)
+    if g_water_plan == null { water_plans() }
+    if g_water_plan == null { return }
+    quoted_cells()
+    water_fill(g_water_vplan, g_water_vplan_count, g_water_vparams)
+    water_fill(g_water_plan, g_water_plan_count, g_water_params)
+    water_texture(WATER_IMAGE_SKY, texture)
     if g_pose_bank == vkdesc.AUX_SCENE_DEPTH && vktargets.camdepth_view() != null && vktargets.camdepth_sampler() != null {
-        quoted_view(p, "scene_depth", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+        water_image(WATER_IMAGE_DEPTH, vktargets.camdepth_view(), vktargets.camdepth_sampler())
     } else {
-        quoted_texture(p, "scene_depth", g_default_texture)
+        water_texture(WATER_IMAGE_DEPTH, g_default_texture)
     }
-    quoted_texture(p, "ripple_mask", g_damage_mask)
-    quoted_view(p, "sky_light_map", vkdesc.sky_view(0), vkdesc.sky_sampler(0))
-    quoted_view(p, "sky_irradiance", vkdesc.sky_view(2), vkdesc.sky_sampler(2))
+    water_texture(WATER_IMAGE_RIPPLES, g_damage_mask)
+    water_image(WATER_IMAGE_LIGHT, vkdesc.sky_view(0), vkdesc.sky_sampler(0))
+    water_image(WATER_IMAGE_IRRADIANCE, vkdesc.sky_view(2), vkdesc.sky_sampler(2))
     draw = g_water_draw
     g_water_draw = g_water_draw + 1
-    set = vkquote.prepare(p, g_frame, draw, g_quoted_views, g_quoted_samplers)
+    set = vkquote.prepare_with(p, g_frame, draw, g_quoted_views, g_quoted_samplers, g_water_params, g_water_vparams)
     vset = vkquote.vertex_set(p, g_frame, draw)
     if set == null || vset == null { return }
     bind_pipeline(vkquote.mesh_pipeline(p, g_blend, g_cull == 1))
