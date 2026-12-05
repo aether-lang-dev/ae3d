@@ -83,7 +83,7 @@ exports (
     offscreen_width, offscreen_height, draw, draw_range, set_additive, draw_indirect, draw_cut, draw_pulled, draw_sky, cloud_pass, sky_capture_pass, set_screen_quad, set_blend, set_normal_map, set_emissive_map, set_surface_map, set_layer_maps, set_pose_bank, set_damage_mask,
     set_face_culling, set_shadows, shadows, shadow_begin, shadow_draw, shadow_end, shadow_viewport, shadow_done,
     lamp_shadow_begin, lamp_shadow_tile, lamp_static_begin, lamp_copy, lamp_shadow_generation,
-    clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, queue_screen_draw, clear_screen_draws,
+    clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, set_screen_pass_stage, program_reads_depth, queue_screen_draw, clear_screen_draws,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, pass_ms, pipeline_binds, set_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
@@ -254,6 +254,9 @@ var g_program_shader: ptr = null
 var g_program_spirv: ptr = null
 var g_program_pass: ptr = null
 var g_program_failed = false
+// Whether it runs in the scene's light, before the tone curve, into its
+// own target (set_screen_pass_stage); over the shown frame when not.
+var g_program_before = false
 // Where in the frame it is drawn, in pixels from the top left; 0 wide is the
 // whole frame (set_screen_pass_rect).
 var g_program_x = 0
@@ -1474,7 +1477,8 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     g_occlusion_serial = vktargets.camdepth_serial()
     g_depth_split = false
     g_depth_resolved = false
-    wanted = g_ssr_enabled || g_scene_depth_wanted || g_ssao_enabled || g_taa_enabled || g_dlss_mode != 0 || g_dof_enabled
+    wanted = g_ssr_enabled || g_scene_depth_wanted || g_ssao_enabled || g_taa_enabled || g_dlss_mode != 0 || g_dof_enabled ||
+             program_reads_depth()
     if wanted && depth_resolvable() {
         ensure_camdepth()
         g_depth_split = vktargets.camdepth_framebuffer() != null
@@ -3252,6 +3256,101 @@ set_screen_pass(s: *GpuShader, spirv: *QuotedSpirv) {
     g_program_shader = s as ptr
     g_program_spirv = spirv as ptr
     g_program_failed = false
+    if s == null { vktargets.screen_release() }
+}
+
+// The program's pass in the scene's light (`before`): after the temporal
+// pass and before the upscaler, depth of field, bloom and the tone curve,
+// into a target of its own at the size of the light it reads, which is the
+// scene's light from there on, over the whole frame. Otherwise over the
+// shown frame, in its rectangle. Either way what it writes is written as
+// it is. Its pipeline
+// is made against the one pass or the other, so a change makes it again.
+set_screen_pass_stage(before: bool) {
+    if before == g_program_before { return }
+    if g_program_pass != null {
+        vk.vkDeviceWaitIdle(vkdevice.device())
+        vkquote.pass_free(g_program_pass as *QuotedPass)
+        g_program_pass = null
+    }
+    g_program_before = before
+    g_program_failed = false
+    if !before { vktargets.screen_release() }
+}
+
+// Whether the program's pass samples the scene's depth
+// (gpu.bind_scene_depth), so the frame makes it.
+program_reads_depth() -> bool {
+    if g_program_shader == null || g_program_failed { return false }
+    return gpu.scene_depth_sampler(g_program_shader as *GpuShader) >= 0
+}
+
+// The program's pass made on its first frame, against the pass its stage
+// draws in; null, said once, where it will not make.
+program_pass() -> *QuotedPass {
+    if g_program_shader == null || g_program_spirv == null || g_program_failed { return null }
+    if g_program_pass == null {
+        render_pass = vktargets.post_pass()
+        if g_program_before { render_pass = vktargets.hdr_pass() }
+        g_program_pass = vkquote.program_pass_new(g_program_shader as *GpuShader, g_program_spirv as *QuotedSpirv,
+                                                  render_pass, 1, 0) as ptr
+        if g_program_pass == null {
+            io.stderr_write("ae3d: the program's screen pass ${gpu.shader_name(g_program_shader as *GpuShader)} could not be made\n")
+            g_program_failed = true
+            return null
+        }
+    }
+    return g_program_pass as *QuotedPass
+}
+
+// What the engine binds for the program's pass (#1119): the scene's light
+// `scene` and its depth where it named them (gpu.bind_scene_color,
+// bind_scene_depth), the default texture at every other texture (a program
+// pass samples none of its own), and the camera's inv_view_projection and
+// view_pos where it captures them, so a pixel's depth gives its world
+// position (ae3d.shaders.ssao's world_at). The depth is the default texture
+// (1, far) on a frame that did not make it.
+program_inputs(p: *QuotedPass, scene: int) {
+    quoted_cells()
+    s = vkquote.shader(p)
+    count = gpu.samplers_count(s)
+    k = 0
+    while k < count && k < QUOTED_TEXTURES {
+        (g_quoted_views as ptr[])[k] = vktexture.view(g_default_texture)
+        (g_quoted_samplers as ptr[])[k] = vktexture.sampler_of(g_default_texture)
+        k = k + 1
+    }
+    c = gpu.scene_color_sampler(s)
+    if c >= 0 && c < QUOTED_TEXTURES && vktexture.valid(scene) {
+        (g_quoted_views as ptr[])[c] = vktexture.view(scene)
+        (g_quoted_samplers as ptr[])[c] = vktexture.sampler_of(scene)
+    }
+    d = gpu.scene_depth_sampler(s)
+    if d >= 0 && d < QUOTED_TEXTURES && g_depth_resolved && vktargets.camdepth_framebuffer() != null {
+        (g_quoted_views as ptr[])[d] = vktargets.camdepth_view()
+        (g_quoted_samplers as ptr[])[d] = vktargets.camdepth_sampler()
+    }
+    block = vkdesc.block(vkdesc.PROGRAM_SCENE)
+    _iv = gpu.set_mat4_f32(s, "inv_view_projection", block + vkscene.OFF_INVVIEWPROJECTION)
+    eye = (block + vkscene.OFF_VIEWPOS) as f32[]
+    _ey = gpu.set_vec3(s, "view_pos", eye[0] as float, eye[1] as float, eye[2] as float)
+}
+
+// The program's pass in the scene's light: `source`, `w` by `h`, read and
+// written changed into its own target, which is returned to stand for the
+// scene's light; 0 where it is not on or could not run, the light left.
+program_before(source: int, w: int, h: int) -> int {
+    if !g_program_before || g_capture_bypass || source <= 0 { return 0 }
+    p = program_pass()
+    if p == null || !vktargets.screen_ensure(w, h) { return 0 }
+    begin_pass(vktargets.hdr_pass(), vktargets.screen_framebuffer(), w, h, 0)
+    vkhost.set_pass_open(true)
+    viewport(w, h)
+    program_inputs(p, source)
+    draw_quoted_with(p, 0)
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    return vktargets.screen_texture()
 }
 
 // The rectangle of the frame the program's pass is drawn in, `w` by `h` from
@@ -3266,22 +3365,16 @@ set_screen_pass_rect(x: int, y: int, w: int, h: int) {
 }
 
 draw_program_pass(fw: int, fh: int) {
-    if g_program_shader == null || g_program_spirv == null || g_program_failed { return }
-    if g_program_pass == null {
-        g_program_pass = vkquote.program_pass_new(g_program_shader as *GpuShader, g_program_spirv as *QuotedSpirv,
-                                                  vktargets.post_pass(), 1, 0) as ptr
-        if g_program_pass == null {
-            io.stderr_write("ae3d: the program's screen pass ${gpu.shader_name(g_program_shader as *GpuShader)} could not be made\n")
-            g_program_failed = true
-            return
-        }
-    }
+    if g_program_before { return }
+    p = program_pass()
+    if p == null { return }
+    program_inputs(p, g_composited)
     if g_program_w > 0 && g_program_h > 0 {
         viewport_at(g_program_x, g_program_y, g_program_w, g_program_h)
-        draw_quoted_with(g_program_pass as *QuotedPass, 0)
+        draw_quoted_with(p, 0)
         viewport(fw, fh)
     } else {
-        draw_quoted_with(g_program_pass as *QuotedPass, 0)
+        draw_quoted_with(p, 0)
     }
 }
 
@@ -4198,6 +4291,11 @@ frame_end() -> bool {
             vktargets.set_taa_history(true)
             vktargets.set_taa_current(old)
         }
+
+        // The program's pass in the scene's light (#1119), where it asked
+        // for it: what it makes is the light the rest of the chain reads.
+        changed = program_before(source, source_w, source_h)
+        if changed > 0 { source = changed }
 
         // The bloom over what the composite will show, and the composite, at
         // the frame's own size: the scene drawn smaller is scaled up by the
