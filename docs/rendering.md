@@ -1302,6 +1302,38 @@ joint is the plain cut to the channel. `tests/test_shadows` shows that a
 sphere skinned in two halves, cut the same way, still throws three quarters
 of its shadow.
 
+### Occluders seen through: a fade and a section (#1115)
+
+In a top-down, isometric or third-person view, a wall or a roof between the
+camera and what it looks at should thin instead of popping, and a building
+can be cut at a storey to show its rooms. Both are how the camera sees the
+model: its shadow, and what it hides from the lights, stay whole.
+
+- `core.model_set_fade(m, amount)`, 0 whole to 1 gone: the model stays
+  opaque and drops `amount` of its pixels by a screen-door of interleaved
+  gradient noise over the screen, so it needs no sorting and hides what is
+  behind it as far as it is drawn. Where the temporal pass is on, the pattern
+  turns each frame by the golden ratio's fraction and the frames fold into an
+  even veil; without it the pattern holds still rather than crawl. Ease the
+  amount over a few frames for a fade. A pick goes through the pixels it
+  drops, so a faded-out wall does not catch the pointer.
+- `core.model_set_section(m, normal, distance, cap)`: nothing on the side
+  `normal` points to, past `distance` from the origin, in the world, is drawn,
+  and the model's inside shows through the cut as a flat cap of colour `cap`:
+  its back faces, drawn while the model is cut and shaded matte as a surface
+  facing the plane, so the cut reads as solid. `core.model_clear_section(m)`
+  puts it back. The model's mesh should be closed for the cap to cover the cut.
+
+Both ride the cut's block with the gore cut's plane (`Cut`), in the lit
+pixel shaders (Vulkan and OpenGL, the ray-query one too) and the pick one; a
+faded or sectioned model draws on its own and outside the depth prepass, as a
+cut model does. The camera's depth, which the occlusion, the reflections and
+the water read, is the lit pass's own, so it is cut and faded with it.
+`tests/test_fade_section.ae` measures both on Vulkan: half faded, 50% of a
+wall's pixels show what is behind it, every 8 by 6 block of them between 46%
+and 54%; a box cut at its middle shows its green cap where its lid was, and
+its sides below the plane.
+
 ### Wounds
 
 `core.model_set_wound(m, index, centre, radii, rotation)` puts a wound on a

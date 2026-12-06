@@ -23,6 +23,11 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
+    float fade;
+    float fade_turn;
+    int section_on;
+    vec4 section_plane;
+    vec4 section_cap;
 };
 struct Wounds {
     int count;
@@ -330,6 +335,21 @@ bool ae3d_shaders_lit_clipped_away(vec3 bind_pos) {
         side = side0 + cut.noise * (ae3d_shaders_lit_clip_value_noise(bind_pos * cut.noise_scale) * 2.0 - 1.0);
     }
     return side > 0.0;
+}
+
+bool ae3d_shaders_lit_faded_out(vec2 pixel) {
+    if (cut.fade <= 0.0) {
+        return false;
+    }
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    return fract(grain + cut.fade_turn) < cut.fade;
+}
+
+bool ae3d_shaders_lit_sectioned_away() {
+    if (cut.section_on == 0) {
+        return false;
+    }
+    return dot(cut.section_plane.xyz, FragPos) > cut.section_plane.w;
 }
 
 vec3 ae3d_shaders_lit_wound_unturn(vec4 q, vec3 v) {
@@ -1317,6 +1337,9 @@ void main() {
     if (ae3d_shaders_lit_clipped_away(BindPos)) {
         discard;
     }
+    if (ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_sectioned_away()) {
+        discard;
+    }
     float wound_at = wounds.count > 0 ? ae3d_shaders_lit_wound_depth(BindPos) : 2.0;
     if (wound_at < wounds.core) {
         discard;
@@ -1543,6 +1566,16 @@ void main() {
         norm = laid.normal;
         rough = laid.rough;
     }
+    int inside = 0;
+    if (cut.section_on != 0 && dot(Normal, eye.position - FragPos) < 0.0) {
+        inside = 1;
+        albedo6 = cut.section_cap.xyz;
+        norm = cut.section_plane.xyz;
+        rough = 1.0;
+        metal = 0.0;
+        coat = 0.0;
+        normal_variance = 0.0;
+    }
     vec3 f0a = vec3(0.04) * material.specular;
     vec3 f0 = f0a;
     if (metal > 0.5) {
@@ -1642,9 +1675,9 @@ void main() {
     if (material.embers > 0.0) {
         colour4 = colour3 + ae3d_shaders_lit_ember_light();
     }
-    if (material.emissive_map != 0) {
+    if (inside == 0 && material.emissive_map != 0) {
         colour4 = colour4 + material.emissive * texture(emissive_map, fragTexCoord).rgb;
-    } else {
+    } else if (inside == 0) {
         colour4 = colour4 + material.emissive;
     }
     vec3 colour = colour4;

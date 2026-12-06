@@ -13,9 +13,14 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
-    char ae_pad1[8];
+    float fade;
+    float fade_turn;
+    int section_on;
+    char ae_pad1[12];
+    float4 section_plane;
+    float4 section_cap;
 };
-static_assert(sizeof(Cut) == 64, "Cut: std140");
+static_assert(sizeof(Cut) == 112, "Cut: std140");
 static_assert(__builtin_offsetof(Cut, on) == 0, "Cut.on: std140");
 static_assert(__builtin_offsetof(Cut, plane) == 16, "Cut.plane: std140");
 static_assert(__builtin_offsetof(Cut, detached) == 32, "Cut.detached: std140");
@@ -24,6 +29,11 @@ static_assert(__builtin_offsetof(Cut, noise_scale) == 40, "Cut.noise_scale: std1
 static_assert(__builtin_offsetof(Cut, joints0) == 44, "Cut.joints0: std140");
 static_assert(__builtin_offsetof(Cut, joints1) == 48, "Cut.joints1: std140");
 static_assert(__builtin_offsetof(Cut, joints2) == 52, "Cut.joints2: std140");
+static_assert(__builtin_offsetof(Cut, fade) == 56, "Cut.fade: std140");
+static_assert(__builtin_offsetof(Cut, fade_turn) == 60, "Cut.fade_turn: std140");
+static_assert(__builtin_offsetof(Cut, section_on) == 64, "Cut.section_on: std140");
+static_assert(__builtin_offsetof(Cut, section_plane) == 80, "Cut.section_plane: std140");
+static_assert(__builtin_offsetof(Cut, section_cap) == 96, "Cut.section_cap: std140");
 
 struct Wounds {
     int count;
@@ -213,11 +223,11 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2416, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2464, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
 static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 784, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 832, "DrawBlock.wounds: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -250,6 +260,7 @@ struct HexColour {
 };
 
 struct ae_pick_in {
+    float4 ae_frag_coord [[position]];
     float2 fragTexCoord [[user(locn0)]];
     float3 Normal [[user(locn1)]];
     float3 FragPos [[user(locn2)]];
@@ -292,6 +303,21 @@ static bool ae3d_shaders_lit_clipped_away(float3 bind_pos, constant Cut& cut, fl
         side = side0 + cut.noise * (ae3d_shaders_lit_clip_value_noise(bind_pos * cut.noise_scale) * 2.0 - 1.0);
     }
     return side > 0.0;
+}
+
+static bool ae3d_shaders_lit_faded_out(float2 pixel, constant Cut& cut) {
+    if (cut.fade <= 0.0) {
+        return false;
+    }
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    return fract(grain + cut.fade_turn) < cut.fade;
+}
+
+static bool ae3d_shaders_lit_sectioned_away(float3 FragPos, constant Cut& cut) {
+    if (cut.section_on == 0) {
+        return false;
+    }
+    return dot(cut.section_plane.xyz, FragPos) > cut.section_plane.w;
 }
 
 static float3 ae3d_shaders_lit_wound_unturn(float4 q, float3 v) {
@@ -393,6 +419,7 @@ fragment ae_pick_frag_out ae_pick_fragment(
     constant CameraBlock& ae_set1 [[buffer(1)]],
     texture2d<float> colour_map [[texture(0)]], sampler ae_smp_colour_map [[sampler(0)]]) {
     ae_pick_frag_out ae_out;
+    float4 ae_frag_coord = ae_in.ae_frag_coord;
     float2 fragTexCoord = ae_in.fragTexCoord;
     float3 Normal = ae_in.Normal;
     float3 FragPos = ae_in.FragPos;
@@ -405,6 +432,9 @@ fragment ae_pick_frag_out ae_pick_fragment(
     constant Wounds& wounds = ae_set0.wounds;
     constant Eye& eye = ae_set1.eye;
     if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
+        discard_fragment();
+    }
+    if (ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut) || ae3d_shaders_lit_sectioned_away(FragPos, cut)) {
         discard_fragment();
     }
     float wound_at = wounds.count > 0 ? ae3d_shaders_lit_wound_depth(BindPos, wounds) : 2.0;

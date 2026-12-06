@@ -10,6 +10,11 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
+    float fade;
+    float fade_turn;
+    int section_on;
+    vec4 section_plane;
+    vec4 section_cap;
 };
 struct Wounds {
     int count;
@@ -173,6 +178,21 @@ bool ae3d_shaders_lit_clipped_away(vec3 bind_pos) {
     return side > 0.0;
 }
 
+bool ae3d_shaders_lit_faded_out(vec2 pixel) {
+    if (cut.fade <= 0.0) {
+        return false;
+    }
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    return fract(grain + cut.fade_turn) < cut.fade;
+}
+
+bool ae3d_shaders_lit_sectioned_away() {
+    if (cut.section_on == 0) {
+        return false;
+    }
+    return dot(cut.section_plane.xyz, FragPos) > cut.section_plane.w;
+}
+
 vec3 ae3d_shaders_lit_wound_unturn(vec4 q, vec3 v) {
     vec3 u = -q.xyz;
     vec3 t = cross(u, v) * 2.0;
@@ -269,6 +289,9 @@ layout(location = 0) out vec4 FragColor;
 
 void main() {
     if (ae3d_shaders_lit_clipped_away(BindPos)) {
+        discard;
+    }
+    if (ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_sectioned_away()) {
         discard;
     }
     float wound_at = wounds.count > 0 ? ae3d_shaders_lit_wound_depth(BindPos) : 2.0;

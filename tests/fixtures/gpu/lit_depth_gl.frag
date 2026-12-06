@@ -10,6 +10,11 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
+    float fade;
+    float fade_turn;
+    int section_on;
+    vec4 section_plane;
+    vec4 section_cap;
 };
 struct Wounds {
     int count;
