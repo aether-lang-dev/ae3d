@@ -6,6 +6,8 @@ drawn each frame before the frame's own passes and shown in a rectangle of
 the frame as its shaders wrote it, through no tone curve. A world of the
 program's making (terrain a vertex shader raises, say), or anything a
 vertex and a pixel shader of its own draw better than ae3d's materials.
+The same pair can draw a canvas on the CPU too, with no GPU
+([On the CPU](#on-the-cpu-the-same-pair-native-over-every-core)).
 
 ```aether
 canvas = engine.engine_canvas_new(e, 480, 480)          // once the engine has started
@@ -83,7 +85,104 @@ through the view blit, as a view's picture is (`engine_view_blit`): its
 colour written as it is and sampled through an sRGB view, so what was
 written is what is shown.
 
+## On the CPU: the same pair, native, over every core
+
+A canvas can also be drawn with no GPU at all, by `ae3d.cpucanvas`: the
+same pair, written out by `ae3d.quotegen.native_add_pair` as ordinary
+Aether the program compiles with itself, run over a mesh's triangles into
+a picture with depth in memory. The generator beside the program adds it
+next to the SPIR-V:
+
+```aether,fragment
+n = quotegen.native_begin("examples/lib/canvasglobe_native/module.ae", "examples/canvas.ae's pair")
+quotegen.native_add_pair(n, "globe", canvasglobe.globe_vertex(ident(), ident()), canvasglobe.globe_lit(...))
+os.exit(quotegen.native_finish(n))
+```
+
+and the program draws with it as it would on the GPU:
+
+```aether,fragment
+jobs.start(0)                                              // the pool, once: a thread a core
+c = cpucanvas.new(480, 480)
+...
+_l = gpu.set_m4(vs, "lens", cpucanvas.lens(frustum))      // each frame
+cpucanvas.begin(c, 0.1, 0.12, 0.2, 1.0)
+p = globe_native.globe_cpu(vs, ps)                         // the shaders' inputs as they are now
+cpucanvas.draw(c, p, mesh, true, false)                    // the ae3d.core mesh itself, culled, not over
+cpucanvas.pair_free(p)
+rgba = cpucanvas.pixels(c)                                 // 480 * 480 * 4 bytes, row 0 the top
+```
+
+`globe_cpu(vs, ps)` reads both shaders' inputs (the captures `gpu.set_*`
+sets) as they are when it is called, and is null when `vs` and `ps` are
+not of the trees the module was written from (`globe_hash()`, as the
+SPIR-V's). A draw is done when `draw` returns, and stays drawn until
+`begin`.
+
+It draws by the GPU canvas's rules, so the two pictures are one:
+
+- **Clip space is Vulkan's** (y down, z 0 to 1), the space a quoted
+  shader's native code works in (`screen_y_sign()` is -1 there):
+  `cpucanvas.lens(m)` makes an OpenGL frustum that, as
+  `engine_canvas_lens` does on Vulkan. Triangles are clipped to the near
+  and far planes.
+- **Pixel centres at a half, the top-left rule** at an edge two triangles
+  share (a pixel on it is drawn once), corners snapped to 1/256 of a pixel.
+- **The depth test less or equal**, written as a single, so the same mesh
+  drawn again wins; **counter-clockwise in front**, the back culled when
+  asked; `discard()` writes neither colour nor depth.
+- **`over`** lays the colour on by the pixel shader's alpha and writes that
+  alpha as it is; each colour is rounded to a byte as a UNORM target does.
+- **Varyings interpolated as the perspective has them**, every float a
+  single, as on a GPU.
+
+The work is spread over `ae3d.jobs`'s pool when it has been started: the
+vertices in blocks, then the picture's rows in strips, each strip every
+triangle in the order given, each strip a worker's alone. The picture is the
+same bytes on one thread or on twelve. `frag_coord()` and `vertex_index()`
+are handed to the native shaders rather than read from shaderlib's globals,
+so the workers can run them at once.
+
+What it takes, so far: a vertex shader's mesh attributes `position`, `uv`,
+`normal` and `occlusion`; varyings of `float`, `vec2`, `vec3` and `vec4`;
+captures of `float`, `int`, `bool`, `vec2` to `vec4`, `mat4` and `Texture`;
+a pixel shader returning one `vec4`. Not yet: a picture sampled as the
+canvas samples one (shaderlib's `texture()` filters between texels on the
+CPU, where the canvas reads the one texel a place falls in), derivatives
+(`dfdx` and kin are 0, as `cpu_run` has them), instanced draws, and a helper
+that reads `frag_coord()` (it would read the global).
+
+**Shown in a window.** The picture goes to the GPU as a picture of the
+program's: `engine_texture_new` once, `engine_texture_update` each frame it
+changes (on Vulkan the bytes are copied then and reach the texture at the
+start of the next frame, before the canvases are drawn), drawn over the
+whole of the GPU canvas by a pair that reads it as it is.
+`examples/canvas.ae` does this: C switches its globe between the GPU and
+the CPU.
+
+**How fast.** The globe of `examples/canvas.ae`, 2,304 triangles into a 480 x
+480 canvas, on an Apple M6: 2.9 ms a frame on one thread, 0.71 ms on its
+twelve (the mean of 200).
+
 ## Checked by
+
+`tests/test_cpucanvas` draws seven scenes on the CPU and on the GPU's
+canvas, OpenGL and Vulkan, and compares every pixel: the globe (culled), a
+floor of checks from under the eye to the far distance (the varyings'
+perspective, and triangles clipped where they pass the eye), one quad from
+behind the eye to past the far plane (cut by both), cards in order at one
+depth, a card facing away culled and not, a grid of half see-through
+triangles over a card (each pixel laid on once), and stripes discarded. On
+an Apple M6 no pixel of any scene is more than one step of 255 from the
+GPU's, on either renderer; the test allows a few dozen at the edges for
+another GPU's rounding of where a corner is. Each of these breaks of the
+rasteriser fails it: the top-left rule taken out, varyings interpolated
+straight across the screen, no clipping behind the eye, the front face the
+wrong way, the depth test less than, `over`'s alpha blended, `discard`
+ignored. It also holds the picture drawn on one thread to the picture drawn
+on all of them, byte for byte, and a CPU picture shown through the canvas,
+then given the next picture's bytes by `engine_texture_update`, to be every
+byte the CPU's on both renderers.
 
 `tests/test_canvas` holds a canvas to what is said here, on OpenGL and on
 Vulkan, every pixel worked out by the test: a 4 x 4 picture read on a card

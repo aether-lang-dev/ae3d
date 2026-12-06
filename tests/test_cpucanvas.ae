@@ -1,0 +1,611 @@
+// A canvas drawn on the CPU (ae3d.cpucanvas) held to the GPU's canvas
+// (engine_canvas_*): the same pairs, as native code from
+// quotegen.native_add_pair and as SPIR-V or GLSL, the same meshes and the
+// same inputs, each scene drawn by both and read back, every pixel
+// compared. Each scene is one of the GPU's rules the CPU must keep:
+//
+//   - globe: a lit, banded ball, its back faces culled;
+//   - floor: a floor of checks running from under the eye to the far
+//     distance, cut by the near plane: the varyings interpolated as the
+//     perspective has them, and the triangles clipped where they pass the eye;
+//   - order: cards at one depth drawn in turn (the later wins, the depth
+//     test less or equal) and one behind them (unseen);
+//   - cull: a card facing away, culled where asked and drawn where not;
+//   - deep: one quad from behind the eye to past the far plane, each of its
+//     triangles cut by both, its checks across the whole of it;
+//   - over: a grid of half see-through triangles over a card, each pixel
+//     laid on once: an edge two triangles share is drawn by one of them;
+//   - cut: stripes discarded, writing neither colour nor depth.
+//
+// And a CPU canvas shown in ae3d's window as a program shows one: its bytes
+// a picture (engine_texture_new) drawn over its GPU canvas, every byte as
+// it is; then the picture given another frame's bytes (engine_texture_update),
+// every byte of those.
+//
+// The two differ only where an edge of a triangle crosses a pixel's centre
+// by less than the GPU's own rounding of where its corners are; the bound
+// on that is per scene, below, with the worst difference anywhere else
+// one step of 255. With the jobs pool started the CPU's picture is drawn
+// in strips over every core, and is the same picture as on one.
+
+import std.mem
+import ae3d.core
+import ae3d.core (Backend)
+import ae3d.gl
+import ae3d.gl (GLRenderer)
+import ae3d.vulkan
+import ae3d.vulkan (VKRenderer)
+import ae3d.offscreen
+import ae3d.gpu
+import ae3d.gpu (GpuShader, QuotedSpirv)
+import ae3d.jobs
+import ae3d.png
+import std.os (os_getenv)
+import ae3d.cpucanvas
+import ae3d.cpucanvas (CpuCanvas, CpuPair)
+import ae3d.shaderlib (vec3, vec4, mat4, mat4_floats, m4_at, Texture)
+import examples.lib.canvasglobe
+import examples.lib.canvasglobe_spirv
+import examples.lib.canvasglobe_native
+import tests.lib.canvascard
+import tests.lib.canvascard_spirv
+import tests.lib.cpucard
+import tests.lib.cpucard_spirv
+import tests.lib.cpucard_native
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern exit(code: int)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const SIZE = 192
+const SCENES = 7
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+struct Side {
+    name: string
+    vk: bool
+    gl: *GLRenderer
+    vkr: *VKRenderer
+    target: ptr
+    pass: *Backend
+}
+
+fn identity() -> mat4 {
+    return mat4_floats(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+// OpenGL's clip space made the GPU side's, as engine_canvas_lens makes it.
+fn side_lens(s: *Side, m: mat4) -> mat4 {
+    if !s.vk { return m }
+    return cpucanvas.lens(m)
+}
+
+// A frustum, a third of the distance each way, near 1 and far 20, the eye
+// `back` behind the origin and `up` above it, looking down by `tilt`.
+fn frustum(back: float, up: float, tilt: float) -> mat4 {
+    n = 1.0
+    f = 20.0
+    t = 1.0 / 3.0
+    c = cos(tilt)
+    s = sin(tilt)
+    // the view: turned down by tilt about x, then moved back and down
+    // (columns): rotation about x, then the translation
+    v = mat4_floats(1.0, 0.0, 0.0, 0.0,
+                    0.0, c, s, 0.0,
+                    0.0, 0.0 - s, c, 0.0,
+                    0.0, 0.0 - up * c + back * s, 0.0 - up * s - back * c, 1.0)
+    p = mat4_floats(n / t, 0.0, 0.0, 0.0,
+                    0.0, n / t, 0.0, 0.0,
+                    0.0, 0.0, (f + n) / (n - f), -1.0,
+                    0.0, 0.0, (2.0 * f * n) / (n - f), 0.0)
+    return mul4(p, v)
+}
+
+fn mul4(a: mat4, b: mat4) -> mat4 {
+    o = calloc(16, 8) as float[]
+    i = 0
+    while i < 4 {
+        j = 0
+        while j < 4 {
+            sum = 0.0
+            k = 0
+            while k < 4 {
+                sum = sum + shaderlib_at(a, i, k) * shaderlib_at(b, k, j)
+                k = k + 1
+            }
+            o[j * 4 + i] = sum
+            j = j + 1
+        }
+        i = i + 1
+    }
+    m = mat4_floats(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15])
+    free(o as ptr)
+    return m
+}
+
+// row i, column j
+fn shaderlib_at(m: mat4, i: int, j: int) -> float { return m4_at(m, j, i) }
+
+// A grid of n x n quads from (x0, z0) to (x1, z1) at height y, facing up,
+// uv 0 to 1 across it.
+fn grid_mesh(x0: float, z0: float, x1: float, z1: float, y: float, n: int) -> ptr {
+    m = core.mesh_create()
+    up = core.vec3(0.0, 1.0, 0.0)
+    j = 0
+    while j <= n {
+        i = 0
+        while i <= n {
+            u = (i * 1.0) / n
+            w = (j * 1.0) / n
+            _v = core.mesh_push_vertex(m, core.vec3(x0 + (x1 - x0) * u, y, z0 + (z1 - z0) * w), u, w, up)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < n {
+        i = 0
+        while i < n {
+            a = j * (n + 1) + i
+            b = a + n + 1
+            // counter-clockwise seen from above
+            core.mesh_push_triangle(m, a, b, b + 1)
+            core.mesh_push_triangle(m, a, b + 1, a + 1)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return m
+}
+
+// A card in the plane z, from (x0, y0) to (x1, y1), facing +z
+// (counter-clockwise seen from in front), or away when `away`.
+fn card_mesh(x0: float, y0: float, x1: float, y1: float, z: float, away: bool) -> ptr {
+    m = core.mesh_create()
+    n = core.vec3(0.0, 0.0, 1.0)
+    _a = core.mesh_push_vertex(m, core.vec3(x0, y0, z), 0.0, 1.0, n)
+    _b = core.mesh_push_vertex(m, core.vec3(x1, y0, z), 1.0, 1.0, n)
+    _c = core.mesh_push_vertex(m, core.vec3(x1, y1, z), 1.0, 0.0, n)
+    _d = core.mesh_push_vertex(m, core.vec3(x0, y1, z), 0.0, 0.0, n)
+    if away {
+        core.mesh_push_triangle(m, 0, 2, 1)
+        core.mesh_push_triangle(m, 0, 3, 2)
+    } else {
+        core.mesh_push_triangle(m, 0, 1, 2)
+        core.mesh_push_triangle(m, 0, 2, 3)
+    }
+    return m
+}
+
+const RINGS = 24
+const SEGMENTS = 48
+
+fn globe_mesh() -> ptr {
+    m = core.mesh_create()
+    r = 0
+    while r <= RINGS {
+        theta = 3.141592653589793 * r / RINGS
+        s = 0
+        while s <= SEGMENTS {
+            phi = 6.283185307179586 * s / SEGMENTS
+            p = core.vec3(sin(theta) * sin(phi), cos(theta), sin(theta) * cos(phi))
+            _v = core.mesh_push_vertex(m, p, (s * 1.0) / SEGMENTS, (r * 1.0) / RINGS, p)
+            s = s + 1
+        }
+        r = r + 1
+    }
+    r = 0
+    while r < RINGS {
+        s = 0
+        while s < SEGMENTS {
+            a = r * (SEGMENTS + 1) + s
+            b = a + SEGMENTS + 1
+            core.mesh_push_triangle(m, a, b, b + 1)
+            core.mesh_push_triangle(m, a, b + 1, a + 1)
+            s = s + 1
+        }
+        r = r + 1
+    }
+    return m
+}
+
+// --- one scene, on both ------------------------------------------------------------------------------------
+
+// A draw of a scene: which pair, its mesh, culled, over.
+struct Item {
+    pair: int           // 0 globe, 1 shade, 2 colour, 3 cut
+    mesh: ptr
+    model: mat4
+    colour: vec4
+    cull: bool
+    over: bool
+}
+
+struct Scene {
+    name: string
+    lens: mat4          // OpenGL's
+    items: ptr          // *Item[]
+    count: int
+    edges: int          // pixels allowed to differ by more than a step, at edges
+}
+
+fn item(sc: *Scene, pair: int, mesh: @keep ptr, model: mat4, colour: vec4, cull: bool, over: bool) {
+    it = (sc.items + ((sc.count * sizeof(Item)) as long)) as *Item
+    it.pair = pair
+    it.mesh = mesh
+    it.model = model
+    it.colour = colour
+    it.cull = cull
+    it.over = over
+    sc.count = sc.count + 1
+}
+
+fn scene_new(name: string, lens: mat4, edges: int) -> *Scene {
+    sc = calloc(1, sizeof(Scene)) as *Scene
+    sc.name = name
+    sc.lens = lens
+    sc.items = calloc(16, sizeof(Item))
+    sc.count = 0
+    sc.edges = edges
+    return sc
+}
+
+fn shaders(it: *Item, lens: mat4) -> (*GpuShader, *GpuShader) {
+    if it.pair == 0 {
+        return (canvasglobe.globe_vertex(lens, it.model),
+                canvasglobe.globe_lit(vec3(0.0 - 0.577, 0.577, 0.577), vec3(0.9, 0.6, 0.3), vec3(0.3, 0.5, 0.9)))
+    }
+    vs = cpucard.cpucard_vertex(lens, it.model)
+    if it.pair == 1 { return (vs, cpucard.cpucard_shade(it.colour)) }
+    if it.pair == 2 { return (vs, cpucard.cpucard_colour(it.colour)) }
+    return (vs, cpucard.cpucard_cut(it.colour))
+}
+
+fn spirv_of(pair: int) -> *QuotedSpirv {
+    if pair == 0 { return canvasglobe_spirv.globe() }
+    if pair == 1 { return cpucard_spirv.shade() }
+    if pair == 2 { return cpucard_spirv.colour() }
+    return cpucard_spirv.cut()
+}
+
+fn native_of(pair: int, vs: *GpuShader, ps: *GpuShader) -> *CpuPair {
+    if pair == 0 { return canvasglobe_native.globe_cpu(vs, ps) }
+    if pair == 1 { return cpucard_native.shade_cpu(vs, ps) }
+    if pair == 2 { return cpucard_native.colour_cpu(vs, ps) }
+    return cpucard_native.cut_cpu(vs, ps)
+}
+
+// The scene on the GPU side: RGBA rows, top first, the caller's to free.
+fn on_gpu(s: *Side, sc: *Scene, cam: ptr, light: ptr) -> ptr {
+    canvas = 0
+    if s.vk { canvas = vulkan.renderer_canvas_new(s.vkr, SIZE, SIZE) } else { canvas = gl.renderer_canvas_new(s.gl, SIZE, SIZE) }
+    if s.vk { vulkan.renderer_canvas_begin(s.vkr, canvas, 0.1, 0.12, 0.2, 1.0) } else { gl.renderer_canvas_begin(s.gl, canvas, 0.1, 0.12, 0.2, 1.0) }
+    handles = calloc(sc.count, 4) as int[]
+    shown = calloc(sc.count * 2, 8) as ptr[]
+    k = 0
+    while k < sc.count {
+        it = (sc.items + ((k * sizeof(Item)) as long)) as *Item
+        vs, ps = shaders(it, side_lens(s, sc.lens))
+        shown[k * 2] = vs as ptr
+        shown[k * 2 + 1] = ps as ptr
+        if s.vk {
+            handles[k] = vulkan.renderer_mesh_new(s.vkr, it.mesh)
+            vulkan.renderer_canvas_draw(s.vkr, canvas, vs, ps, spirv_of(it.pair), handles[k], it.cull, it.over, null, 0)
+        } else {
+            handles[k] = gl.renderer_mesh_new(s.gl, it.mesh)
+            gl.renderer_canvas_draw(s.gl, canvas, vs, ps, handles[k], it.cull, it.over, null, 0)
+        }
+        k = k + 1
+    }
+    ok = false
+    if s.vk { ok = vulkan.renderer_canvas_show(s.vkr, canvas, 0, 0, SIZE, SIZE) } else { ok = gl.renderer_canvas_show(s.gl, canvas, 0, 0, SIZE, SIZE) }
+    if !ok { println("  (${s.name}: the canvas was not shown)") }
+    core.backend_render(s.pass, cam as *Camera, light as *Light)
+    from = offscreen.target_pixels(s.target)
+    if s.vk { from = vulkan.offscreen_pixels() }
+    out = calloc(SIZE * SIZE * 4, 1)
+    i = 0
+    while i < SIZE * SIZE * 4 {
+        mem.set_uint8(out, i, mem.get_uint8(from, i))
+        i = i + 1
+    }
+    k = 0
+    while k < sc.count {
+        if s.vk { vulkan.renderer_mesh_free(s.vkr, handles[k]) } else { gl.renderer_mesh_free(s.gl, handles[k]) }
+        gpu.shader_free(shown[k * 2] as *GpuShader)
+        gpu.shader_free(shown[k * 2 + 1] as *GpuShader)
+        k = k + 1
+    }
+    if s.vk { vulkan.renderer_canvas_free(s.vkr, canvas) } else { gl.renderer_canvas_free(s.gl, canvas) }
+    free(handles as ptr)
+    free(shown as ptr)
+    return out
+}
+
+// The scene on the CPU: its canvas, the caller's to free.
+fn on_cpu(sc: *Scene) -> *CpuCanvas {
+    c = cpucanvas.new(SIZE, SIZE)
+    cpucanvas.begin(c, 0.1, 0.12, 0.2, 1.0)
+    k = 0
+    while k < sc.count {
+        it = (sc.items + ((k * sizeof(Item)) as long)) as *Item
+        vs, ps = shaders(it, cpucanvas.lens(sc.lens))
+        p = native_of(it.pair, vs, ps)
+        if p == null { println("  (${sc.name}: the native pair is not of its shaders)") }
+        _d = cpucanvas.draw(c, p, it.mesh, it.cull, it.over)
+        cpucanvas.pair_free(p)
+        gpu.shader_free(vs)
+        gpu.shader_free(ps)
+        k = k + 1
+    }
+    return c
+}
+
+// How many pixels differ by more than one step of 255 in any channel, and
+// the worst difference.
+fn compare(a: ptr, b: ptr) -> (int, int) {
+    n = 0
+    worst = 0
+    i = 0
+    while i < SIZE * SIZE {
+        far = 0
+        ch = 0
+        while ch < 4 {
+            d = mem.get_uint8(a, i * 4 + ch) - mem.get_uint8(b, i * 4 + ch)
+            if d < 0 { d = 0 - d }
+            if d > far { far = d }
+            ch = ch + 1
+        }
+        if far > 1 { n = n + 1 }
+        if far > worst { worst = far }
+        i = i + 1
+    }
+    return (n, worst)
+}
+
+fn run(s: *Side, sc: *Scene, cam: ptr, light: ptr) {
+    g = on_gpu(s, sc, cam, light)
+    c = on_cpu(sc)
+    n, worst = compare(g, cpucanvas.pixels(c))
+    check("${s.name}: ${sc.name}: ${n} of ${SIZE * SIZE} pixels more than a step from the GPU's (at most ${sc.edges}), worst ${worst}, ${cpucanvas.triangles_drawn(c)} triangles",
+          n <= sc.edges)
+    // AE3D_CPUCANVAS_DUMP=<dir>: both pictures of a scene that fails, to look at
+    dir = os_getenv("AE3D_CPUCANVAS_DUMP")
+    if n > sc.edges && dir != null && dir != "" {
+        _a = png.write("${dir}/${s.name}_${sc.name}_gpu.png", g, SIZE, SIZE)
+        _b = png.write("${dir}/${s.name}_${sc.name}_cpu.png", cpucanvas.pixels(c), SIZE, SIZE)
+    }
+    cpucanvas.canvas_free(c)
+    free(g)
+}
+
+fn turn_y(a: float) -> mat4 {
+    return mat4_floats(cos(a), 0.0, 0.0 - sin(a), 0.0, 0.0, 1.0, 0.0, 0.0, sin(a), 0.0, cos(a), 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+fn scenes() -> ptr {
+    all = calloc(SCENES, 8) as ptr[]
+    // the globe from 3 back, turned
+    globe = scene_new("globe", frustum(4.0, 0.0, 0.0), 40)
+    item(globe, 0, globe_mesh(), turn_y(0.6), vec4(vec3(1.0, 1.0, 1.0), 1.0), true, false)
+    all[0] = globe as ptr
+    // a floor 1 under the eye, from 2 behind it to 18 ahead, looking down a little
+    floor = scene_new("floor", frustum(0.0, 1.0, 0.25), 60)
+    item(floor, 1, grid_mesh(-8.0, 2.0, 8.0, -18.0, 0.0, 8), identity(), vec4(vec3(1.0, 0.8, 0.9), 1.0), false, false)
+    all[1] = floor as ptr
+    // a red card, then the same card green (one mesh, so its depths are the
+    // red's to the bit on a GPU too: it wins), a card of its own at that
+    // depth in yellow (where the GPU's depths are its own, as ae3d's
+    // are not asked to be), and blue behind them all
+    order = scene_new("order", frustum(4.0, 0.0, 0.0), 20)
+    same = card_mesh(-1.0, -1.0, 0.6, 0.6, 0.0, false)
+    item(order, 2, same, identity(), vec4(vec3(1.0, 0.0, 0.0), 1.0), true, false)
+    item(order, 2, same, identity(), vec4(vec3(0.0, 1.0, 0.0), 1.0), true, false)
+    item(order, 2, card_mesh(0.7, 0.7, 1.1, 1.1, 0.0, false), identity(), vec4(vec3(1.0, 1.0, 0.0), 1.0), true, false)
+    item(order, 2, card_mesh(-1.2, -0.2, 1.2, 0.2, -0.5, false), identity(), vec4(vec3(0.0, 0.0, 1.0), 1.0), true, false)
+    all[2] = order as ptr
+    // a card facing away: culled on the left, drawn on the right
+    cull = scene_new("cull", frustum(4.0, 0.0, 0.0), 20)
+    item(cull, 2, card_mesh(-1.2, -0.5, -0.2, 0.5, 0.0, true), identity(), vec4(vec3(1.0, 1.0, 0.0), 1.0), true, false)
+    item(cull, 2, card_mesh(0.2, -0.5, 1.2, 0.5, 0.0, true), identity(), vec4(vec3(0.0, 1.0, 1.0), 1.0), false, false)
+    all[3] = cull as ptr
+    // a grid of half see-through triangles over a card
+    over = scene_new("over", frustum(4.0, 0.0, 0.0), 40)
+    item(over, 2, card_mesh(-1.0, -1.0, 1.0, 1.0, -0.2, false), identity(), vec4(vec3(0.2, 0.3, 0.9), 1.0), true, false)
+    item(over, 2, grid_mesh(-1.2, 1.2, 1.2, -1.2, 0.0, 7), turn_x(1.5707963), vec4(vec3(1.0, 0.9, 0.2), 0.5), false, true)
+    all[4] = over as ptr
+    // stripes cut out of a card in front, the card behind seen through them
+    cut = scene_new("cut", frustum(4.0, 0.0, 0.0), 40)
+    item(cut, 3, card_mesh(-1.0, -1.0, 1.0, 1.0, 0.3, false), identity(), vec4(vec3(1.0, 0.5, 0.0), 1.0), true, false)
+    item(cut, 2, card_mesh(-1.2, -0.4, 1.2, 0.4, 0.0, false), identity(), vec4(vec3(0.2, 0.9, 0.4), 1.0), true, false)
+    all[5] = cut as ptr
+    // one quad 32 deep, from 2 behind the eye to 10 past the far plane
+    deep = scene_new("deep", frustum(0.0, 1.0, 0.1), 60)
+    item(deep, 1, grid_mesh(-12.0, 2.0, 12.0, -30.0, 0.0, 1), identity(), vec4(vec3(0.9, 1.0, 0.8), 1.0), false, false)
+    all[6] = deep as ptr
+    return all as ptr
+}
+
+fn turn_x(a: float) -> mat4 {
+    return mat4_floats(1.0, 0.0, 0.0, 0.0, 0.0, cos(a), sin(a), 0.0, 0.0, 0.0 - sin(a), cos(a), 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+// The whole of clip space, uv 0, 0 at the top left: a picture over a canvas.
+fn whole_card() -> ptr {
+    m = core.mesh_create()
+    n = core.vec3(0.0, 0.0, 1.0)
+    _a = core.mesh_push_vertex(m, core.vec3(-1.0, 1.0, 0.0), 0.0, 0.0, n)
+    _b = core.mesh_push_vertex(m, core.vec3(1.0, 1.0, 0.0), 1.0, 0.0, n)
+    _c = core.mesh_push_vertex(m, core.vec3(1.0, -1.0, 0.0), 1.0, 1.0, n)
+    _d = core.mesh_push_vertex(m, core.vec3(-1.0, -1.0, 0.0), 0.0, 1.0, n)
+    core.mesh_push_triangle(m, 0, 1, 2)
+    core.mesh_push_triangle(m, 0, 2, 3)
+    return m
+}
+
+// The CPU's picture of one scene shown through the GPU's canvas, then of
+// another by an update of the same texture: each frame every byte the CPU's.
+fn shown_check(s: *Side, cam: ptr, light: ptr) {
+    all = scenes() as ptr[]
+    first = on_cpu(all[0] as *Scene)
+    second = on_cpu(all[1] as *Scene)
+    tex = 0
+    if s.vk { tex = vulkan.renderer_texture_new(s.vkr, SIZE, SIZE, cpucanvas.pixels(first)) } else { tex = gl.renderer_texture_new(s.gl, SIZE, SIZE, cpucanvas.pixels(first)) }
+    card = whole_card()
+    handle = 0
+    if s.vk { handle = vulkan.renderer_mesh_new(s.vkr, card) } else { handle = gl.renderer_mesh_new(s.gl, card) }
+    canvas = 0
+    if s.vk { canvas = vulkan.renderer_canvas_new(s.vkr, SIZE, SIZE) } else { canvas = gl.renderer_canvas_new(s.gl, SIZE, SIZE) }
+    vs = canvascard.card_vertex(side_lens(s, identity()))
+    ps = canvascard.card_picture(Texture { image: null })
+    textures = calloc(1, 8) as long[]
+    textures[0] = tex as long
+    k = 0
+    while k < 2 {
+        want = first
+        if k == 1 {
+            want = second
+            ok = false
+            if s.vk { ok = vulkan.renderer_texture_update(s.vkr, tex, cpucanvas.pixels(second)) } else { ok = gl.renderer_texture_update(s.gl, tex, SIZE, SIZE, cpucanvas.pixels(second)) }
+            check("${s.name}: the picture takes new bytes", ok)
+        }
+        if s.vk { vulkan.renderer_canvas_begin(s.vkr, canvas, 0.0, 0.0, 0.0, 1.0) } else { gl.renderer_canvas_begin(s.gl, canvas, 0.0, 0.0, 0.0, 1.0) }
+        if s.vk {
+            vulkan.renderer_canvas_draw(s.vkr, canvas, vs, ps, canvascard_spirv.picture(), handle, false, false, textures as ptr, 1)
+            _w = vulkan.renderer_canvas_show(s.vkr, canvas, 0, 0, SIZE, SIZE)
+        } else {
+            gl.renderer_canvas_draw(s.gl, canvas, vs, ps, handle, false, false, textures as ptr, 1)
+            _w = gl.renderer_canvas_show(s.gl, canvas, 0, 0, SIZE, SIZE)
+        }
+        core.backend_render(s.pass, cam as *Camera, light as *Light)
+        frame = offscreen.target_pixels(s.target)
+        if s.vk { frame = vulkan.offscreen_pixels() }
+        n, worst = compare(frame, cpucanvas.pixels(want))
+        check("${s.name}: the CPU's ${(all[k] as *Scene).name} shown through the canvas: ${n} pixels off, worst ${worst}", worst == 0)
+        k = k + 1
+    }
+    if s.vk { vulkan.renderer_canvas_free(s.vkr, canvas) } else { gl.renderer_canvas_free(s.gl, canvas) }
+    if s.vk { vulkan.renderer_mesh_free(s.vkr, handle) } else { gl.renderer_mesh_free(s.gl, handle) }
+    if s.vk { vulkan.renderer_texture_free(s.vkr, tex) } else { gl.renderer_texture_free(s.gl, tex) }
+    gpu.shader_free(vs)
+    gpu.shader_free(ps)
+    core.mesh_destroy(card)
+    free(textures as ptr)
+    cpucanvas.canvas_free(first)
+    cpucanvas.canvas_free(second)
+    scenes_free(all as ptr)
+}
+
+fn all_scenes(s: *Side, cam: ptr, light: ptr) {
+    shown_check(s, cam, light)
+    made = scenes()
+    all = made as ptr[]
+    k = 0
+    while k < SCENES {
+        run(s, all[k] as *Scene, cam, light)
+        k = k + 1
+    }
+    scenes_free(made)
+}
+
+// One picture drawn on one core and on every core: the same bytes.
+fn strips_check() {
+    all_made = scenes()
+    sc = (all_made as ptr[])[1] as *Scene
+    c1 = on_cpu(sc)
+    jobs.start(0)
+    c2 = on_cpu(sc)
+    same = true
+    i = 0
+    while i < SIZE * SIZE * 4 {
+        if mem.get_uint8(cpucanvas.pixels(c1), i) != mem.get_uint8(cpucanvas.pixels(c2), i) { same = false }
+        i = i + 1
+    }
+    check("the floor on 1 thread and on ${jobs.threads()}: the same bytes (${jobs.blocks()} blocks run)", same && jobs.threads() > 1)
+    cpucanvas.canvas_free(c1)
+    cpucanvas.canvas_free(c2)
+    scenes_free(all_made)
+}
+
+// Every scene of `scenes()` gone, each mesh once.
+fn scenes_free(all: ptr) {
+    a = all as ptr[]
+    k = 0
+    while k < SCENES {
+        sc = a[k] as *Scene
+        i = 0
+        while i < sc.count {
+            it = (sc.items + ((i * sizeof(Item)) as long)) as *Item
+            seen = false
+            j = 0
+            while j < i {
+                if ((sc.items + ((j * sizeof(Item)) as long)) as *Item).mesh == it.mesh { seen = true }
+                j = j + 1
+            }
+            if !seen { core.mesh_destroy(it.mesh) }
+            i = i + 1
+        }
+        free(sc.items)
+        free(sc as ptr)
+        k = k + 1
+    }
+    free(all)
+}
+
+main() {
+    println("test_cpucanvas")
+    strips_check()
+    cam = core.camera_new(SIZE, SIZE)
+    light = core.light_sun(core.vec3(0.3, 0.6, 0.8))
+    context = offscreen.context_create(SIZE, SIZE)
+    if context == null {
+        println("  skip no OpenGL context")
+    } else {
+        renderer = gl.renderer_new()
+        pass = gl.backend(renderer)
+        if !core.backend_init(&pass, context, SIZE, SIZE) {
+            check("OpenGL starts", false)
+        } else {
+            target = offscreen.target_create(SIZE, SIZE)
+            gl.renderer_set_target(renderer, target)
+            side = Side { name: "opengl", vk: false, gl: renderer, vkr: null, target: target, pass: &pass }
+            all_scenes(&side, cam as ptr, light as ptr)
+            offscreen.target_destroy(target)
+            gl.renderer_free(renderer)
+        }
+        offscreen.context_destroy(context)
+    }
+    if !vulkan.available() {
+        println("  skip no Vulkan driver (${vulkan.last_error()})")
+    } else {
+        vkr = vulkan.renderer_new()
+        vpass = vulkan.backend(vkr)
+        if !core.backend_init(&vpass, null, SIZE, SIZE) {
+            println("  skip Vulkan would not start (${vulkan.last_error()})")
+        } else {
+            vside = Side { name: "vulkan", vk: true, gl: null, vkr: vkr, target: null, pass: &vpass }
+            all_scenes(&vside, cam as ptr, light as ptr)
+            vulkan.renderer_free(vkr)
+        }
+    }
+    core.camera_free(cam)
+    core.light_free(light)
+    jobs.stop()
+    if g_failures > 0 {
+        println("test_cpucanvas: ${g_failures} failed")
+        exit(1)
+    }
+    println("test_cpucanvas: all checks passed")
+}
