@@ -1,0 +1,580 @@
+// A car on a circuit (#1231): a front-engined GT, 1300 kg and about 400 hp
+// on soft road springs -- it squats, dives and rolls as such a car does --
+// or with AE3D_CAR=formula a 1990s open-wheeler, 700 hp in 600 kg, on
+// ae3d.vehicle's tyres, suspension, aero and drivetrain, stepped at 400 Hz
+// in the engine's loop by ae3d.car. The circuit is an
+// oval of two 300 m straights and two 90 m hairpins, tarmac on grass: the
+// tarmac grips as the tyres were measured, the grass at 55% of that, so a
+// car run wide loses the rear. Nothing here is animated by hand: the
+// chassis is a rigid body and the wheels are drawn where their struts,
+// steer and spin put them. The chase camera hangs on a critically damped
+// spring behind a heading that lags the car's, backing off and widening
+// with speed, so the car moves in the frame as it brakes, accelerates and
+// turns rather than the world sliding under a car pinned to the screen.
+//
+//   ./build.sh examples/race_track.ae && ./build/race_track
+//
+//   W        throttle                  S   brake
+//   A / D    steer                     Q / E   shift down and up
+//   T        traction control on and off
+//
+// Left alone for three seconds the car drives itself round (a pure-pursuit
+// line, braking for the hairpins from how fast it can take them), so the
+// scene runs unattended (AE3D_FRAMES=n for a fixed run).
+
+import std.string
+import std.os
+import ae3d.assets
+import ae3d.core
+import ae3d.platform
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.input
+import ae3d.loader
+import ae3d.hud
+import ae3d.physics
+import ae3d.vehicle
+import ae3d.vehicle (Vehicle, VehicleSpec)
+import ae3d.car
+import ae3d.car (Car)
+import aephysics.math
+
+extern atan(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+
+const HZ = 400.0
+const STRAIGHT = 300.0               // m, each straight
+const BEND = 90.0                    // m, each hairpin's radius on the line
+const WIDTH = 14.0                   // m of tarmac
+const KERB = 1.2                     // m of kerb inside each hairpin
+const TARMAC = 1                     // the grounds' user materials
+const GRASS = 2
+const GRASS_GRIP = 0.55
+const IDLE_HANDOVER = 3.0            // s with no key before the car drives itself
+const TRACTION = 0.08                // the slip ratio traction control holds when on
+const CAR_MANIFEST = "resources/blender/car/manifest.json"
+const SHADOWS = 120.0                // m the sun's shadow cascades reach: the car's own detail, not the county's
+
+struct Race {
+    c: *Car
+    spec: *VehicleSpec
+    line_at: float                   // m round the line the car is nearest
+    idle: float                      // s since a key was last down
+    shifted: float                   // s since the last shift
+    pedal: float                     // the throttle the driver has fed in
+    steer: float                     // the keyboard's steer, eased toward the key
+    grip: float                      // g the driver trusts in a bend
+    camera_pos: Vec3
+    camera_vel: Vec3
+    follow: Vec3                     // the heading the camera hangs behind, lagging the car's
+    fov: float
+}
+
+// --- the circuit ---------------------------------------------------------------------------------------------
+
+lap() -> float { return 2.0 * STRAIGHT + 2.0 * core.PI * BEND }
+
+// The racing line's centre `s` metres round: up the right straight toward
+// -z, round the far hairpin to the left, down the left straight and round
+// the near one.
+line_point(at: float) -> Vec3 {
+    s = at
+    total = lap()
+    while s < 0.0 { s = s + total }
+    while s >= total { s = s - total }
+    half = STRAIGHT * 0.5
+    arc = core.PI * BEND
+    if s < STRAIGHT { return core.vec3(BEND, 0.0, half - s) }
+    s = s - STRAIGHT
+    if s < arc {
+        a = s / BEND
+        return core.vec3(BEND * core.cos_of(a), 0.0, 0.0 - half - BEND * core.sin_of(a))
+    }
+    s = s - arc
+    if s < STRAIGHT { return core.vec3(0.0 - BEND, 0.0, 0.0 - half + s) }
+    s = s - STRAIGHT
+    a = s / BEND
+    return core.vec3(0.0 - BEND * core.cos_of(a), 0.0, half + BEND * core.sin_of(a))
+}
+
+// The line's heading at `s`, unit, flat.
+line_heading(at: float) -> Vec3 {
+    d = core.v3_sub(line_point(at + 0.5), line_point(at - 0.5))
+    return core.v3_normalize(d)
+}
+
+// The radius the line turns at `s`, metres (a straight's very large).
+line_radius(at: float) -> float {
+    s = at
+    total = lap()
+    while s < 0.0 { s = s + total }
+    while s >= total { s = s - total }
+    if s < STRAIGHT { return 100000.0 }
+    if s < STRAIGHT + core.PI * BEND { return BEND }
+    if s < 2.0 * STRAIGHT + core.PI * BEND { return 100000.0 }
+    return BEND
+}
+
+// A flat band along the line from `from` to `to` metres, `inner` to `outer`
+// metres to its left (negative: right), `y` up, every other `stripe`
+// metres only when `odd` is 0 or 1 (-1: all of it), as one model.
+band(from: float, to: float, inner: float, outer: float, y: float, stripe: float, odd: int) -> *Model {
+    m = core.model_new()
+    step = 2.0
+    s = from
+    k = 0
+    while s < to - 0.001 {
+        next = s + step
+        if next > to { next = to }
+        keep = odd < 0 || ((s / stripe) as int) % 2 == odd
+        if keep {
+            a = edge(s, inner, y)
+            b = edge(s, outer, y)
+            c = edge(next, outer, y)
+            d = edge(next, inner, y)
+            up = core.vec3(0.0, 1.0, 0.0)
+            base = core.mesh_push_vertex(m.mesh, a, 0.0, s / 8.0, up)
+            core.mesh_push_vertex(m.mesh, b, 1.0, s / 8.0, up)
+            core.mesh_push_vertex(m.mesh, c, 1.0, next / 8.0, up)
+            core.mesh_push_vertex(m.mesh, d, 0.0, next / 8.0, up)
+            // Wound to face up whichever side of the line the band is.
+            n = core.v3_cross(core.v3_sub(b, a), core.v3_sub(c, a))
+            if n.y > 0.0 {
+                core.mesh_push_triangle(m.mesh, base, base + 1, base + 2)
+                core.mesh_push_triangle(m.mesh, base, base + 2, base + 3)
+            } else {
+                core.mesh_push_triangle(m.mesh, base, base + 2, base + 1)
+                core.mesh_push_triangle(m.mesh, base, base + 3, base + 2)
+            }
+        }
+        s = next
+        k = k + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The point `left` metres to the line's left at `s`, `y` up.
+edge(at: float, left: float, y: float) -> Vec3 {
+    p = line_point(at)
+    h = line_heading(at)
+    side = core.vec3(h.z, 0.0, 0.0 - h.x)
+    return core.vec3(p.x + side.x * left, y, p.z + side.z * left)
+}
+
+surface(id: int, friction: float) -> SurfaceMaterial {
+    m = physics.material(friction, 0.0)
+    m.user_material_id = id as long
+    return m
+}
+
+circuit(e: *Engine) {
+    ground_model = loader.cube(1.0)
+    core.model_set_diffuse(ground_model, 0.16, 0.30, 0.11)
+    core.model_set_pbr(ground_model, 0.0, 0.95)
+    ground = engine.object(e, "Grass", ground_model)
+    behaviour.object_set_scale(ground, core.vec3(1200.0, 2.0, 1200.0))
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 1.0, 0.0))
+    physics.box_collider(ground, core.vec3(600.0, 1.0, 600.0), surface(GRASS, 1.0))
+
+    // The tarmac a centimetre proud of the grass, so its own triangles are
+    // what a wheel on it finds.
+    tarmac_model = band(0.0, lap(), 0.0 - WIDTH * 0.5, WIDTH * 0.5, 0.01, 1.0, 0 - 1)
+    core.model_set_diffuse(tarmac_model, 0.11, 0.11, 0.12)
+    core.model_set_pbr(tarmac_model, 0.0, 0.8)
+    tarmac = engine.object(e, "Tarmac", tarmac_model)
+    physics.mesh_collider_of_model(tarmac, surface(TARMAC, 1.0))
+
+    // Red and white kerbs on the inside of each hairpin, drawn on the tarmac.
+    arc_from = STRAIGHT
+    arc_to = STRAIGHT + core.PI * BEND
+    second_from = 2.0 * STRAIGHT + core.PI * BEND
+    inside = WIDTH * 0.5 - KERB
+    kerb(e, arc_from, arc_to, inside, WIDTH * 0.5)
+    kerb(e, second_from, lap(), inside, WIDTH * 0.5)
+}
+
+kerb(e: *Engine, from: float, to: float, inner: float, outer: float) {
+    red = band(from, to, inner, outer, 0.012, 2.0, 0)
+    core.model_set_diffuse(red, 0.75, 0.08, 0.06)
+    core.model_set_pbr(red, 0.0, 0.6)
+    _r = engine.object(e, "Kerb red", red)
+    white = band(from, to, inner, outer, 0.012, 2.0, 1)
+    core.model_set_diffuse(white, 0.9, 0.9, 0.88)
+    core.model_set_pbr(white, 0.0, 0.6)
+    _w = engine.object(e, "Kerb white", white)
+}
+
+// --- the car -------------------------------------------------------------------------------------------------
+
+// A part of the car's body: a box `size` at `at` in the chassis's frame.
+part(e: *Engine, chassis: *GameObject, name: string, size: Vec3, at: Vec3, r: float, g: float, b: float, metal: float) {
+    m = loader.cube(1.0)
+    core.model_set_diffuse(m, r, g, b)
+    core.model_set_pbr(m, metal, 0.35)
+    o = engine.object(e, name, m)
+    behaviour.object_set_scale(o, size)
+    behaviour.object_set_position(o, at)
+    core.model_set_parent(behaviour.object_transform(o), behaviour.object_transform(chassis))
+}
+
+// The car's body about its centre of mass, 0.30 m up: a tub, a nose, wings,
+// sidepods and the driver's helmet.
+body(e: *Engine, chassis: *GameObject) {
+    part(e, chassis, "Tub", core.vec3(0.75, 0.42, 3.2), core.vec3(0.0, 0.0 - 0.02, 0.1), 0.78, 0.05, 0.04, 0.3)
+    part(e, chassis, "Nose", core.vec3(0.32, 0.22, 1.3), core.vec3(0.0, 0.0 - 0.06, 0.0 - 2.1), 0.78, 0.05, 0.04, 0.3)
+    part(e, chassis, "Front wing", core.vec3(1.9, 0.04, 0.5), core.vec3(0.0, 0.0 - 0.22, 0.0 - 2.55), 0.05, 0.05, 0.06, 0.2)
+    part(e, chassis, "Rear wing", core.vec3(1.0, 0.05, 0.38), core.vec3(0.0, 0.62, 2.15), 0.05, 0.05, 0.06, 0.2)
+    part(e, chassis, "Endplate L", core.vec3(0.03, 0.5, 0.45), core.vec3(0.0 - 0.5, 0.4, 2.15), 0.78, 0.05, 0.04, 0.3)
+    part(e, chassis, "Endplate R", core.vec3(0.03, 0.5, 0.45), core.vec3(0.5, 0.4, 2.15), 0.78, 0.05, 0.04, 0.3)
+    part(e, chassis, "Sidepod L", core.vec3(0.45, 0.32, 1.5), core.vec3(0.0 - 0.58, 0.0 - 0.07, 0.55), 0.78, 0.05, 0.04, 0.3)
+    part(e, chassis, "Sidepod R", core.vec3(0.45, 0.32, 1.5), core.vec3(0.58, 0.0 - 0.07, 0.55), 0.78, 0.05, 0.04, 0.3)
+    part(e, chassis, "Engine cover", core.vec3(0.4, 0.3, 1.2), core.vec3(0.0, 0.3, 1.0), 0.78, 0.05, 0.04, 0.3)
+    helmet = loader.sphere(0.14, 16, 10)
+    core.model_set_diffuse(helmet, 0.95, 0.8, 0.1)
+    core.model_set_pbr(helmet, 0.0, 0.25)
+    h = engine.object(e, "Helmet", helmet)
+    behaviour.object_set_position(h, core.vec3(0.0, 0.3, 0.05))
+    core.model_set_parent(behaviour.object_transform(h), behaviour.object_transform(chassis))
+}
+
+// A wheel: a tyre, its axle along x, and a rim's spoke that shows it turn.
+wheel(e: *Engine, c: *Car, k: int, radius: float) {
+    tyre_model = loader.cylinder(radius, 0.19, 32)
+    core.model_set_diffuse(tyre_model, 0.05, 0.05, 0.05)
+    core.model_set_pbr(tyre_model, 0.0, 0.9)
+    w = engine.object(e, "Wheel", tyre_model)
+    spoke = loader.cube(1.0)
+    core.model_set_diffuse(spoke, 0.7, 0.7, 0.72)
+    core.model_set_pbr(spoke, 0.9, 0.3)
+    s = engine.object(e, "Spoke", spoke)
+    behaviour.object_set_scale(s, core.vec3(0.4, 0.42, 0.07))
+    core.model_set_parent(behaviour.object_transform(s), behaviour.object_transform(w))
+    car.set_wheel(c, k, w)
+}
+
+// The GT: ae3d's road car (resources/blender/car), its body 0.14 m above
+// the centre of mass and 0.054 m behind it, its glass, roof and lamps on
+// the body, its wheels the export's with their hubs. Null without the
+// export.
+gt_body(e: *Engine, chassis: *GameObject) -> ptr {
+    cm = assets.manifest_load(CAR_MANIFEST)
+    if cm == null {
+        println("race_track: ${assets.last_error()}")
+        return null
+    }
+    body_model = assets.entry_load_model(cm, assets.manifest_find_by_object(cm, "Car_Body"))
+    if body_model == null {
+        assets.manifest_free(cm)
+        return null
+    }
+    shell = engine.object(e, "Body", body_model)
+    behaviour.object_set_position(shell, core.vec3(0.0, 0.14, 0.054))
+    core.model_set_parent(body_model, behaviour.object_transform(chassis))
+    count = assets.manifest_count(cm)
+    i = 0
+    while i < count {
+        entry = assets.manifest_entry(cm, i)
+        if assets.entry_parent(entry) == "Car_Body" {
+            part = assets.entry_load_model(cm, entry)
+            if part != null {
+                name = assets.entry_object(entry)
+                core.model_set_parent(part, body_model)
+                if string.contains(name, "Lamp") == 1 { core.model_set_exposure(part, 16.0) }
+                if string.contains(name, "Tail") == 1 { core.model_set_exposure(part, 10.0) }
+                engine.engine_add_model(e, part)
+            }
+        }
+        i = i + 1
+    }
+    return cm as ptr
+}
+
+gt_wheel_name(k: int) -> string {
+    if k == 0 { return "Car_Wheel_FL" }
+    if k == 1 { return "Car_Wheel_FR" }
+    if k == 2 { return "Car_Wheel_RL" }
+    return "Car_Wheel_RR"
+}
+
+gt_hub_name(k: int) -> string {
+    if k == 0 { return "Car_Hub_FL" }
+    if k == 1 { return "Car_Hub_FR" }
+    if k == 2 { return "Car_Hub_RL" }
+    return "Car_Hub_RR"
+}
+
+gt_wheel(e: *Engine, c: *Car, cm: *Manifest, k: int) {
+    tyre_model = assets.entry_load_model(cm, assets.manifest_find_by_object(cm, gt_wheel_name(k)))
+    if tyre_model == null { return }
+    w = engine.object(e, "Wheel", tyre_model)
+    hub = assets.entry_load_model(cm, assets.manifest_find_by_object(cm, gt_hub_name(k)))
+    if hub != null {
+        core.model_set_parent(hub, tyre_model)
+        engine.engine_add_model(e, hub)
+    }
+    car.set_wheel(c, k, w)
+}
+
+// --- driving -------------------------------------------------------------------------------------------------
+
+// The metres round the line nearest the car, searched near where it was.
+nearest(at: float, p: Vec3) -> float {
+    best = at
+    best_d = 1000000000.0
+    s = at - 20.0
+    while s <= at + 40.0 {
+        q = line_point(s)
+        d = (q.x - p.x) * (q.x - p.x) + (q.z - p.z) * (q.z - p.z)
+        if d < best_d {
+            best_d = d
+            best = s
+        }
+        s = s + 0.5
+    }
+    total = lap()
+    while best < 0.0 { best = best + total }
+    while best >= total { best = best - total }
+    return best
+}
+
+// The driver: steer at a point ahead on the line (pure pursuit), and the
+// fastest speed it can be doing here and still slow for every bend within
+// its braking distance, at a grip it trusts.
+drive_itself(r: *Race, v: *Vehicle, at: Vec3, ahead: Vec3, speed: float, step: float) {
+    look = 8.0 + 0.6 * speed
+    target = line_point(r.line_at + look)
+    to = core.v3_sub(target, at)
+    to = core.vec3(to.x, 0.0, to.z)
+    // The angle to the target, positive to the left.
+    left = core.vec3(ahead.z, 0.0, 0.0 - ahead.x)
+    across = core.v3_dot(to, left)
+    along = core.v3_dot(to, core.vec3(ahead.x, 0.0, ahead.z))
+    base = vehicle.spec_corner(r.spec, 2).mount.z - vehicle.spec_corner(r.spec, 0).mount.z
+    distance = sqrt(across * across + along * along)
+    steer = atan(2.0 * base * across / (distance * distance + 0.01))
+    vehicle.set_steer(v, steer / r.spec.max_steer)
+
+    // The speed the bends ahead allow at the grip the driver trusts,
+    // braking to them at nine tenths of it.
+    grip = r.grip * 9.81
+    want = 85.0
+    d = 0.0
+    while d < 250.0 {
+        corner = sqrt(grip * line_radius(r.line_at + d))
+        reach = sqrt(corner * corner + 2.0 * 0.9 * grip * d)
+        if reach < want { want = reach }
+        d = d + 5.0
+    }
+    // The throttle fed in, never more than all of it in half a second, and
+    // held back while the wheel is still turned: the rears' grip is shared
+    // between driving and cornering.
+    asked = 0.0
+    if speed < want { asked = math.clamp_float((want - speed) * 0.5, 0.0, 1.0) }
+    turned = steer / r.spec.max_steer
+    if turned < 0.0 { turned = 0.0 - turned }
+    cap = math.clamp_float(1.0 - 2.5 * turned, 0.15, 1.0)
+    if asked > cap { asked = cap }
+    if asked > r.pedal + 2.0 * step { asked = r.pedal + 2.0 * step }
+    r.pedal = asked
+    vehicle.set_throttle(v, asked)
+    if speed > want {
+        vehicle.set_brake(v, math.clamp_float((speed - want) * 0.25, 0.0, 1.0))
+    } else {
+        vehicle.set_brake(v, 0.0)
+    }
+    // Up near the limiter, down where the revs fall away.
+    if r.shifted > 0.3 {
+        g = vehicle.gear(v)
+        top = r.spec.drive.limiter
+        if vehicle.rpm(v) > top - 400.0 && g < vehicle.gear_count(v) - 1 {
+            vehicle.set_gear(v, g + 1)
+            r.shifted = 0.0
+        } else if vehicle.rpm(v) < top * 0.55 && g > 2 {
+            vehicle.set_gear(v, g - 1)
+            r.shifted = 0.0
+        }
+    }
+}
+
+// Each step, before the world's: the driver's controls on the car. Keys
+// down hand it to whoever is at them.
+fixed(state: ptr, go: *GameObject, step: float) {
+    r = state as *Race
+    e = engine.of(go)
+    keys = engine.engine_input(e)
+    v = car.vehicle_of(r.c)
+    o = car.object_of(r.c)
+    at = behaviour.object_world_position(o)
+    ahead = core.quat_apply(behaviour.object_world_rotation(o), core.vec3(0.0, 0.0, 0.0 - 1.0))
+    speed = vehicle.speed(v)
+    r.line_at = nearest(r.line_at, at)
+    r.shifted = r.shifted + step
+    throttle = input.axis(keys, "throttle")
+    steer = input.axis(keys, "steer")
+    braking = input.held(keys, "brake")
+    if throttle != 0.0 || steer != 0.0 || braking { r.idle = 0.0 } else { r.idle = r.idle + step }
+    if r.idle >= IDLE_HANDOVER {
+        drive_itself(r, v, at, ahead, speed, step)
+        return
+    }
+    // A key is all or nothing: the steer eases toward it over a fifth of a
+    // second, and at speed asks for less lock, as a pad's assist does.
+    toward = steer / (1.0 + speed / 18.0)
+    most = 5.0 * step
+    if toward > r.steer + most { r.steer = r.steer + most } else if toward < r.steer - most { r.steer = r.steer - most } else { r.steer = toward }
+    vehicle.set_throttle(v, math.clamp_float(throttle, 0.0, 1.0))
+    vehicle.set_steer(v, r.steer)
+    if braking { vehicle.set_brake(v, 1.0) } else { vehicle.set_brake(v, 0.0) }
+}
+
+// Once the window is up: the camera sees the whole circuit.
+race_start(state: ptr, go: *GameObject) {
+    core.camera_set_far(engine.engine_camera(engine.of(go)), 1500.0)
+}
+
+gear_name(g: int) -> string {
+    if g == 0 { return "R" }
+    if g == 1 { return "N" }
+    return "${g - 1}"
+}
+
+// Each frame: shifts and traction control from their keys, the chase
+// camera, and the dash.
+update(state: ptr, go: *GameObject, delta: float) {
+    r = state as *Race
+    e = engine.of(go)
+    keys = engine.engine_input(e)
+    v = car.vehicle_of(r.c)
+    if input.pressed(keys, "up") { vehicle.set_gear(v, vehicle.gear(v) + 1) }
+    if input.pressed(keys, "down") { vehicle.set_gear(v, vehicle.gear(v) - 1) }
+    if input.pressed(keys, "traction") {
+        if r.spec.drive.traction > 0.0 { r.spec.drive.traction = 0.0 } else { r.spec.drive.traction = TRACTION }
+    }
+
+    // The chase camera. It hangs behind a heading that turns toward the
+    // car's at 2.5 a second, so a turn swings the car across the frame; on
+    // a spring (8 rad/s, critically damped) to where it wants to be, so the
+    // car pulls away under power and comes back under the brakes; further
+    // back, higher and wider the faster the car goes.
+    o = car.object_of(r.c)
+    at = behaviour.object_world_position(o)
+    ahead = core.quat_apply(behaviour.object_world_rotation(o), core.vec3(0.0, 0.0, 0.0 - 1.0))
+    flat = core.v3_normalize(core.vec3(ahead.x, 0.0, ahead.z))
+    speed = vehicle.speed(v)
+    if speed < 0.0 { speed = 0.0 - speed }
+    turn = 1.0 - exp(0.0 - delta * 2.5)
+    r.follow = core.v3_normalize(core.v3_add(r.follow, core.v3_mul(core.v3_sub(flat, r.follow), turn)))
+    back = 5.2 + 0.035 * speed
+    up = 1.45 + 0.006 * speed
+    wanted = core.v3_add(core.v3_sub(at, core.v3_mul(r.follow, back)), core.vec3(0.0, up, 0.0))
+    // The spring, in steps no longer than a 240th so a slow frame stays put.
+    left = delta
+    while left > 0.0 {
+        h = left
+        if h > 1.0 / 240.0 { h = 1.0 / 240.0 }
+        omega = 8.0
+        pull = core.v3_sub(core.v3_mul(core.v3_sub(wanted, r.camera_pos), omega * omega), core.v3_mul(r.camera_vel, 2.0 * omega))
+        r.camera_vel = core.v3_add(r.camera_vel, core.v3_mul(pull, h))
+        r.camera_pos = core.v3_add(r.camera_pos, core.v3_mul(r.camera_vel, h))
+        left = left - h
+    }
+    aim = core.v3_add(at, core.v3_add(core.v3_mul(r.follow, 4.0), core.vec3(0.0, 0.55, 0.0)))
+    widen = 1.0 - exp(0.0 - delta * 3.0)
+    r.fov = r.fov + (52.0 + 16.0 * math.clamp_float(speed / 70.0, 0.0, 1.0) - r.fov) * widen
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, r.fov)
+    core.camera_set_position(cam, r.camera_pos)
+    core.camera_look_at(cam, aim)
+
+    ui = engine.engine_hud(e)
+    white = hud.rgba(1.0, 1.0, 1.0, 1.0)
+    shadow = hud.rgba(0.0, 0.0, 0.0, 0.7)
+    kmh = (vehicle.speed(v) * 3.6 + 0.5) as int
+    rpm = (vehicle.rpm(v) + 0.5) as int
+    hud.text_shadowed(ui, 24.0, 20.0, 40.0, "${kmh} km/h", white, shadow, 2.0)
+    hud.text_shadowed(ui, 24.0, 66.0, 26.0, "gear ${gear_name(vehicle.gear(v))}   ${rpm} rpm", white, shadow, 2.0)
+    who = "you"
+    if r.idle >= IDLE_HANDOVER { who = "driving itself" }
+    tc = "off"
+    if r.spec.drive.traction > 0.0 { tc = "on" }
+    rear = vehicle.wheel_tyre(v, 2)
+    hud.text_shadowed(ui, 24.0, 100.0, 18.0, "${who}, traction control ${tc}, rear tyre ${(rear.temperature + 0.5) as int} C, downforce ${(vehicle.downforce(v) + 0.5) as int} N",
+                      hud.rgba(0.85, 0.88, 0.92, 1.0), shadow, 1.0)
+}
+
+main() {
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "ae3d - race track")
+    engine.engine_set_time_of_day(e, 15.0)
+    engine.engine_set_fixed_step(e, 1.0 / HZ)
+    engine.engine_set_shadow_distance(e, SHADOWS)
+    p = physics.attach(e)
+    physics.physics_set_gravity(p, math.vec3(0.0, 0.0 - 9.81, 0.0))
+    circuit(e)
+
+    // On the grid: the middle of the right straight, facing up it, its
+    // centre of mass a centimetre over where it rests.
+    formula = os.getenv("AE3D_CAR") != null && core.text(os.getenv("AE3D_CAR")) == "formula"
+    start = line_point(STRAIGHT * 0.5)
+    chassis = engine.object(e, "Car", null)
+    spec = vehicle.spec_gt()
+    mass = vehicle.gt_mass()
+    moments = vehicle.gt_inertia()
+    height = 0.51
+    grip = 0.9
+    manifest = null as ptr
+    if formula {
+        vehicle.spec_free(spec)
+        spec = vehicle.spec_formula()
+        mass = vehicle.formula_mass()
+        moments = vehicle.formula_inertia()
+        height = 0.31
+        grip = 1.15
+        body(e, chassis)
+    } else {
+        manifest = gt_body(e, chassis)
+    }
+    behaviour.object_set_position(chassis, core.vec3(start.x, height, start.z))
+    // What the car hits things with: its body's box.
+    physics.rigidbody(chassis, physics.DYNAMIC)
+    if formula {
+        physics.box_collider(chassis, core.vec3(0.45, 0.2, 2.2), physics.material(0.4, 0.0))
+    } else {
+        physics.box_collider(chassis, core.vec3(0.84, 0.3, 2.0), physics.material(0.4, 0.0))
+    }
+    spec.drive.traction = TRACTION
+    c = car.attach(chassis, spec, mass, moments)
+    v = car.vehicle_of(c)
+    _tarmac = vehicle.set_surface_grip(v, TARMAC as long, 1.0)
+    _grass = vehicle.set_surface_grip(v, GRASS as long, GRASS_GRIP)
+    k = 0
+    while k < 4 {
+        if manifest != null { gt_wheel(e, c, manifest as *Manifest, k) } else { wheel(e, c, k, vehicle.spec_corner(spec, k).radius) }
+        // Warm tyres, as after an out lap.
+        vehicle.wheel_tyre(v, k).temperature = vehicle.spec_corner(spec, k).tyre.best_temperature
+        k = k + 1
+    }
+    if manifest != null { assets.manifest_free(manifest as *Manifest) }
+    vehicle.set_gear(v, 2)
+
+    keys = engine.engine_input(e)
+    input.bind_axis(keys, "throttle", platform.KEY_W, platform.KEY_S)
+    input.bind_axis(keys, "steer", platform.KEY_A, platform.KEY_D)
+    input.bind_key(keys, "brake", platform.KEY_S)
+    input.bind_key(keys, "up", platform.KEY_E)
+    input.bind_key(keys, "down", platform.KEY_Q)
+    input.bind_key(keys, "traction", platform.KEY_T)
+
+    behind = core.vec3(0.0, 0.0, 0.0 - 1.0)
+    race = Race { c: c, spec: spec, line_at: STRAIGHT * 0.5, idle: IDLE_HANDOVER, shifted: 1.0, pedal: 0.0, steer: 0.0, grip: grip,
+                  camera_pos: core.vec3(start.x, 1.5, start.z + 6.0), camera_vel: core.vec3(0.0, 0.0, 0.0), follow: behind, fov: 52.0 }
+    driver = engine.object(e, "Driver", null)
+    engine.script(driver, "driver", (&race) as ptr, race_start, update, fixed)
+    engine.engine_run(e)
+    engine.engine_free(e)
+    vehicle.spec_free(spec)
+}
