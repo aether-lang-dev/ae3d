@@ -102,6 +102,8 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
+    float clearcoat;
+    float clearcoat_roughness;
     int layers;
     vec4 layer_scale;
     vec4 layer_roughness;

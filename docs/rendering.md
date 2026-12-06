@@ -1533,6 +1533,37 @@ The scene file keeps `roughness_path`, `occlusion_path` and
 the factor's roughness and its G of 0.1 to a smooth surface, its B to metal,
 and an occlusion map's R of 0 to a darker sky light, none at strength 0.
 
+A map made in memory is a map like any other: a program composing one at
+load (a livery's wear, rubber on a racing line) registers its RGBA under a
+name (`picture.register_rgba(name, rgba, w, h)`) and gives that name as the
+path.
+
+### Clear coat (#1232)
+
+Car paint, varnished wood, a lacquered floor: a smooth dielectric layer
+over a surface that may be rough. `core.model_set_clearcoat(m, amount,
+roughness)` (`material_set_clearcoat`) lays one, `amount` 0 (none) to 1, at
+its own roughness, as glTF's `KHR_materials_clearcoat` does (its
+`clearcoatFactor` and `clearcoatRoughnessFactor` are read by the glTF
+loader). The coat is one lobe for the sun, the lamps and the sky's light:
+- it reflects as a dielectric of reflectance 0.04 (index 1.5), GGX at its
+  roughness, off its own face: the geometry's normal, smooth over whatever
+  a normal map does to the surface under it;
+- the surface under it has what the coat lets through: its diffuse,
+  specular and sheen are scaled by one less the coat's Fresnel.
+
+The roughness map's alpha is the coat's amount texel by texel, as glTF's
+`clearcoatTexture` is: opaque for the whole coat, lower where grime, soot
+or a hand has worn it and the surface under it shows (a dark paint's
+smudges read as gloss, not colour). An image with no alpha is opaque. The
+coat's amount and roughness are two floats of the draw block; it adds no
+binding. The model's shading preset's clear coat (`rendering.Config`) is
+drawn by the same lobe where the material has none. The scene file keeps
+`clearcoat` and `clearcoat_roughness`. `tests/test_clearcoat.ae` holds a
+smooth coat over a rough surface to a sharp highlight nearly three times
+the bare surface's peak, a rough coat to a dimmer one, and the map's alpha
+to the coat whole (opaque) and gone (clear).
+
 ### Vertex colour (#1126, Vulkan)
 
 A terrain's tint, a foliage card's darkening at its base, a prop's painted

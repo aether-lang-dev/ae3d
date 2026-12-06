@@ -160,6 +160,10 @@ struct DrawMaterial {
     rough_metal_map: int
     occlusion_map: int
     occlusion_strength: float
+    // Its clear coat (#1232, KHR_materials_clearcoat): how much of a
+    // dielectric coat lies over it (0 none) and that coat's roughness.
+    clearcoat: float
+    clearcoat_roughness: float
     // Its ground layers (#1114): how many (0 none), each's repeat and
     // roughness factor, and how far a layer's height softens a border.
     layers: int
@@ -251,7 +255,7 @@ const DRAW_UNIFORMS[] = ["model", "prevModel", "lightSpaceMatrix", "isInstanced"
                          "materialEmberGlow", "surfaceBlend", "reflectivity", "hasNormalMap",
                          "materialEmissive", "hasEmissiveMap", "hasRoughMetalMap", "hasOcclusionMap",
                          "occlusionMapStrength", "materialLayers", "materialLayerScale", "materialLayerRoughness",
-                         "materialLayerBlend",
+                         "materialLayerBlend", "materialClearcoat", "materialClearcoatRoughness",
                          "enableShadows", "shadowIntensity", "shadowSoftness", "enableClearcoat", "clearcoatRoughness",
                          "clearcoatIntensity", "enableSheen", "sheenColor", "sheenRoughness", "enableTransmission",
                          "transmissionFactor", "enableMultipleScattering", "enableEnergyConservation",
@@ -276,7 +280,7 @@ const DRAW_CAPTURES[] = ["draw", "draw", "draw", "draw", "draw", "draw",
                          "material", "material", "material", "material",
                          "material", "material", "material", "material",
                          "material", "material", "material", "material",
-                         "material",
+                         "material", "material", "material",
                          "shading", "shading", "shading", "shading", "shading",
                          "shading", "shading", "shading", "shading", "shading",
                          "shading", "shading", "shading",
@@ -301,6 +305,7 @@ const DRAW_FIELDS[] = ["model", "prev_model", "light_space", "instanced", "insta
                        "ember_glow", "blend", "reflectivity", "normal_map",
                        "emissive", "emissive_map", "rough_metal_map", "occlusion_map",
                        "occlusion_strength", "layers", "layer_scale", "layer_roughness", "layer_blend",
+                       "clearcoat", "clearcoat_roughness",
                        "shadows", "shadow_intensity", "shadow_softness", "clearcoat", "clearcoat_roughness",
                        "clearcoat_intensity", "sheen", "sheen_colour", "sheen_roughness", "transmission",
                        "transmission_factor", "multiple_scattering", "energy_conservation",
@@ -325,6 +330,7 @@ const DRAW_TYPES[] = ["mat4", "mat4", "mat4", "int", "int", "int",
                       "float", "int", "float", "int",
                       "vec3", "int", "int", "int",
                       "float", "int", "vec4", "vec4", "float",
+                      "float", "float",
                       "int", "float", "float", "int", "float",
                       "float", "int", "vec3", "float", "int",
                       "float", "int", "int",
@@ -337,7 +343,7 @@ const DRAW_TYPES[] = ["mat4", "mat4", "mat4", "int", "int", "int",
                       "int", "vec4[96]", "vec4[4]", "float",
                       "int", "vec4[4]", "vec4", "float",
                       "mat4[96]", "vec4[288]"]
-const DRAW_COUNT = 103
+const DRAW_COUNT = 105
 
 draw_count() -> int { return DRAW_COUNT }
 draw_type(k: int) -> string { return DRAW_TYPES[k] }
@@ -462,6 +468,8 @@ fn material_offset(f: string) -> int {
     if f == "layer_scale" { return offsetof(DrawMaterial, layer_scale) }
     if f == "layer_roughness" { return offsetof(DrawMaterial, layer_roughness) }
     if f == "layer_blend" { return offsetof(DrawMaterial, layer_blend) }
+    if f == "clearcoat" { return offsetof(DrawMaterial, clearcoat) }
+    if f == "clearcoat_roughness" { return offsetof(DrawMaterial, clearcoat_roughness) }
     return offsetof(DrawMaterial, normal_map)
 }
 
@@ -1094,16 +1102,40 @@ geometry_smith(n: vec3, v: vec3, l: vec3, rough: float) -> float {
     return ggx1 * ggx2
 }
 
+// The clear coat's specular lobe off its face `n`: a dielectric of
+// reflectance 0.04 (index 1.5), GGX at the coat's roughness.
 @quotable
-calculate_clearcoat(n: vec3, v: vec3, l: vec3, h: vec3, base_colour: vec3, on: int, rough: float, intensity: float) -> vec3 {
-    if on == 0 {
-        return splat3(0.0)
-    }
+calculate_clearcoat(n: vec3, v: vec3, l: vec3, h: vec3, rough: float) -> vec3 {
     ndf = distribution_ggx(n, h, rough)
     g = geometry_smith(n, v, l, rough)
     f = fresnel_schlick(max(dot(h, v), 0.0), splat3(0.04))
-    specular = (f * (ndf * g)) / (4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0) + 0.001)
-    return specular * intensity
+    return (f * (ndf * g)) / (4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0) + 0.001)
+}
+
+// What of the light the coat reflects at the cosine `c`: Schlick's, from
+// 0.04 head on.
+@quotable
+coat_fresnel(c: float) -> float {
+    return 0.04 + 0.96 * pow(1.0 - clamp(c, 0.0, 1.0), 5.0)
+}
+
+// The sky's light `base` on a surface under its clear coat: the coat's
+// reflection of the sky at its roughness, off its own face `coat_n`, over
+// the base, which loses what the coat reflects. `base` as it was with no
+// coat.
+@quotable
+coat_sky(base: vec3, v: vec3, coat_n: vec3, coat: float, coat_rough: float, gi_off: int, ibl: int, ibl_intensity: float,
+         sky_light_map: Texture, brdf_lut: Texture) -> vec3 {
+    if coat <= 0.0 || gi_off != 0 {
+        return base
+    }
+    nv = clamp(dot(coat_n, v), 0.001, 1.0)
+    covered = base * (1.0 - coat * coat_fresnel(nv))
+    if ibl == 0 {
+        return covered
+    }
+    ab = xy(texture(brdf_lut, vec2(nv, coat_rough)))
+    return covered + sky_reflection(reflect(-v, coat_n), coat_rough, sky_light_map) * ((0.04 * ab.x + ab.y) * coat * ibl_intensity)
 }
 
 @quotable
@@ -1926,8 +1958,8 @@ mapped_normal(normal: vec3, position: vec3, uv: vec2, strength_global: float, st
 // One light's contribution, and its back fill.
 @quotable
 direct_light(l: WorldLight, norm: vec3, view_dir: vec3, albedo: vec3, f0: vec3, ndotv: float, adjusted_roughness: float,
-             wet_mirror: float, frag_pos: vec3, metallic: float, reflectivity: float, roughness: float, clearcoat_on: int,
-             clearcoat_roughness: float, clearcoat_intensity: float, sheen_on: int, sheen_roughness: float,
+             wet_mirror: float, frag_pos: vec3, metallic: float, reflectivity: float, roughness: float, coat: float,
+             coat_rough: float, coat_n: vec3, sheen_on: int, sheen_roughness: float,
              sheen_colour: vec3, transmission_on: int, transmission_factor: float, multiple_on: int,
              conservation_on: int) -> DirectLight {
     adjusted_colour = l.colour * kelvin_to_rgb(l.temperature)
@@ -1968,17 +2000,24 @@ direct_light(l: WorldLight, norm: vec3, view_dir: vec3, albedo: vec3, f0: vec3, 
     } else {
         specular1 = specular0 * (view_attenuation * 0.5)
     }
-    clearcoat = calculate_clearcoat(norm, view_dir, light_dir, halfway, albedo, clearcoat_on, clearcoat_roughness,
-                                    clearcoat_intensity)
+    // The clear coat (KHR_materials_clearcoat): its own reflection, off its
+    // own smooth face, over a base that loses what the coat reflects.
+    clearcoat = splat3(0.0)
+    under = 1.0
+    if coat > 0.0 {
+        coat_l = max(dot(coat_n, light_dir), 0.0)
+        clearcoat = calculate_clearcoat(coat_n, view_dir, light_dir, halfway, coat_rough) * (coat * coat_l)
+        under = 1.0 - coat * coat_fresnel(hdotv)
+    }
     sheen = calculate_sheen(norm, view_dir, light_dir, halfway, sheen_on, sheen_roughness, sheen_colour)
     transmission = calculate_transmission(norm, view_dir, light_dir, albedo, transmission_on, transmission_factor)
     specular = compensate_energy_loss(specular1, ndotv, roughness, multiple_on)
     hemisphere = max(ndotl_raw, 0.0)
     fill = max(-ndotl_raw * 0.3, 0.0)
     back_fill = adjusted_colour * fill * albedo * 0.2 * attenuation
-    lit = apply_energy_conservation(kd * albedo / 3.14159265359 * radiance * hemisphere, specular * radiance * hemisphere,
-                                    clearcoat * radiance * hemisphere, sheen * radiance * hemisphere, conservation_on) +
-          transmission
+    lit = apply_energy_conservation(kd * albedo / 3.14159265359 * radiance * (hemisphere * under),
+                                    specular * radiance * (hemisphere * under), clearcoat * radiance,
+                                    sheen * radiance * (hemisphere * under), conservation_on) + transmission * under
     return DirectLight { lit: lit, back_fill: back_fill }
 }
 
@@ -2332,6 +2371,17 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         }
 
         norm = normalize(f.Normal)
+        // The clear coat (#1232): the material's, or the model's shading
+        // preset's where the material has none; its face the geometry's,
+        // smooth over whatever the maps do to the surface under it.
+        coat_n = norm
+        coat = material.clearcoat
+        coat_rough = material.clearcoat_roughness
+        if coat <= 0.0 && shading.clearcoat != 0 {
+            coat = shading.clearcoat_intensity
+            coat_rough = shading.clearcoat_roughness
+        }
+        coat_rough = clamp(coat_rough, 0.03, 1.0)
         normal_variance = 0.0
         if draw.impostor != 0 {
             // The picture's normal, baked in the figure's frame, turned into
@@ -2423,6 +2473,10 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             rm = texture(surface_map, f.fragTexCoord)
             rough = material.roughness * rm.y
             metal = material.metallic * rm.z
+            // The map's alpha is the clear coat's amount (glTF's
+            // clearcoatTexture), opaque for the whole coat: grime and soot
+            // wear it off, and the surface under it shows.
+            coat = coat * rm.w
         }
         if material.layers > 0 {
             rough = rough * gr.rough
@@ -2507,8 +2561,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 }
             }
             dl = direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, f.FragPos,
-                              metal, material.reflectivity, rough, shading.clearcoat,
-                              shading.clearcoat_roughness, shading.clearcoat_intensity, shading.sheen,
+                              metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                               shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                               shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation)
             lo = lo + (if (i == 0) { dl.lit * sunlit * shaded } else { dl.lit }) + dl.back_fill
@@ -2534,8 +2587,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 }
                 fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2))
                 ldl = direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, f.FragPos,
-                                   metal, material.reflectivity, rough, shading.clearcoat,
-                                   shading.clearcoat_roughness, shading.clearcoat_intensity, shading.sheen,
+                                   metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                                    shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                                    shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation)
                 lit = ldl.lit * fade_out
@@ -2557,8 +2609,10 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, f.fragTexCoord).x - 1.0)
         }
         shut = mix(1.0, f.Occlusion, world.occlusion_strength) * screen_occlusion(eye.history, f.ClipPrev, occlusion_map) * baked_ao
-        colour0 = sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
-                            shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut) * shut + lo
+        colour0 = coat_sky(sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
+                                   shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut),
+                           view_dir, coat_n, coat, coat_rough, world.gi_off, shading.ibl, shading.ibl_intensity, sky_light,
+                           brdf_lut) * shut + lo
 
         distance_to_camera = length_v3(f.FragPos - eye.position)
         colour2 = colour0 + caustic_light(f.FragPos, norm, shading.caustics, shading.caustics_water_level, shading.caustics_scale,
@@ -2768,6 +2822,17 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         }
 
         norm = normalize(f.Normal)
+        // The clear coat (#1232): the material's, or the model's shading
+        // preset's where the material has none; its face the geometry's,
+        // smooth over whatever the maps do to the surface under it.
+        coat_n = norm
+        coat = material.clearcoat
+        coat_rough = material.clearcoat_roughness
+        if coat <= 0.0 && shading.clearcoat != 0 {
+            coat = shading.clearcoat_intensity
+            coat_rough = shading.clearcoat_roughness
+        }
+        coat_rough = clamp(coat_rough, 0.03, 1.0)
         normal_variance = 0.0
         if draw.impostor != 0 {
             // The picture's normal, baked in the figure's frame, turned into
@@ -2859,6 +2924,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             rm = texture(surface_map, f.fragTexCoord)
             rough = material.roughness * rm.y
             metal = material.metallic * rm.z
+            // The map's alpha is the clear coat's amount (glTF's
+            // clearcoatTexture), opaque for the whole coat: grime and soot
+            // wear it off, and the surface under it shows.
+            coat = coat * rm.w
         }
         if material.layers > 0 {
             rough = rough * gr.rough
@@ -2949,8 +3018,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 }
             }
             dl = direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, f.FragPos,
-                              metal, material.reflectivity, rough, shading.clearcoat,
-                              shading.clearcoat_roughness, shading.clearcoat_intensity, shading.sheen,
+                              metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                               shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                               shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation)
             lo = lo + (if (i == 0) { dl.lit * sunlit * shaded } else { dl.lit }) + dl.back_fill
@@ -2976,8 +3044,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 }
                 fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2))
                 ldl = direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, f.FragPos,
-                                   metal, material.reflectivity, rough, shading.clearcoat,
-                                   shading.clearcoat_roughness, shading.clearcoat_intensity, shading.sheen,
+                                   metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                                    shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                                    shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation)
                 lit = ldl.lit * fade_out
@@ -3014,9 +3081,12 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             shut = shut0 * ray_occlusion_factor(scene, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion,
                                                 world.ray_occlusion_strength)
         }
-        colour0 = sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
-                                 shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut, f.FragPos, probes.on, probes.dims,
-                                 probes.base, probes.spacing, probes.atlas, ddgi_irradiance, ddgi_distance, ddgi_state) * shut + lo
+        colour0 = coat_sky(sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
+                                          shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut, f.FragPos, probes.on,
+                                          probes.dims, probes.base, probes.spacing, probes.atlas, ddgi_irradiance,
+                                          ddgi_distance, ddgi_state),
+                           view_dir, coat_n, coat, coat_rough, world.gi_off, shading.ibl, shading.ibl_intensity, sky_light,
+                           brdf_lut) * shut + lo
 
         distance_to_camera = length_v3(f.FragPos - eye.position)
         colour2 = colour0 + caustic_light(f.FragPos, norm, shading.caustics, shading.caustics_water_level, shading.caustics_scale,
