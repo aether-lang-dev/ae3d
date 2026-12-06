@@ -2,6 +2,23 @@
 
 ## [current]
 
+### Kernels, and a quote shader run natively
+
+- `gpu.kernel(name) quote | i: int | { ... }`: a quote run for each index
+  of a range, reading and writing `Floats` and `Ints` buffers
+  (`floats_set`, `ints_at_i`, `ints_set`; `tanh` in `ae3d.shaderlib`).
+  `quotegen.add_kernel` makes its SPIR-V; `ae3d.vkcompute` runs it on
+  Vulkan compute, with or without a window: buffers the host and the device
+  both see, up to 64 dispatches chained in a run with a barrier between,
+  one wait at the end ([kernels](docs/compute.md)).
+- `quotegen.native_begin` / `native_add` / `native_finish` write a quote
+  shader or kernel out as ordinary Aether, compiled with the program and
+  rounded to singles as a GPU is: a kernel's `<name>_run(k, from, to)`, a
+  pixel shader's function, each with its tree's hash. Native code equals
+  `gpu.cpu_run` to the bit on kernels and runs 520 to 810 times as fast on
+  a noise shader; the GPU is within 1e-6 (`tests/test_kernel`,
+  `tests/test_quote_native`).
+
 ### The global illumination, cheaper at the same look
 
 - Probes with nothing in reach, or inside geometry, sleep as RTXGI's do:
