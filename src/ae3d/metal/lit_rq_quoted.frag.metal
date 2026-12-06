@@ -287,10 +287,6 @@ struct Surface {
     int energy_conservation;
     int ibl;
     float ibl_intensity;
-    int volumetric;
-    float volumetric_intensity;
-    int volumetric_steps;
-    float volumetric_scattering;
     int perlin;
     float noise_scale;
     int noise_octaves;
@@ -302,7 +298,7 @@ struct Surface {
     float caustics_water_level;
     float caustics_depth;
 };
-static_assert(sizeof(Surface) == 128, "Surface: std140");
+static_assert(sizeof(Surface) == 112, "Surface: std140");
 static_assert(__builtin_offsetof(Surface, shadows) == 0, "Surface.shadows: std140");
 static_assert(__builtin_offsetof(Surface, shadow_intensity) == 4, "Surface.shadow_intensity: std140");
 static_assert(__builtin_offsetof(Surface, shadow_softness) == 8, "Surface.shadow_softness: std140");
@@ -318,20 +314,16 @@ static_assert(__builtin_offsetof(Surface, multiple_scattering) == 56, "Surface.m
 static_assert(__builtin_offsetof(Surface, energy_conservation) == 60, "Surface.energy_conservation: std140");
 static_assert(__builtin_offsetof(Surface, ibl) == 64, "Surface.ibl: std140");
 static_assert(__builtin_offsetof(Surface, ibl_intensity) == 68, "Surface.ibl_intensity: std140");
-static_assert(__builtin_offsetof(Surface, volumetric) == 72, "Surface.volumetric: std140");
-static_assert(__builtin_offsetof(Surface, volumetric_intensity) == 76, "Surface.volumetric_intensity: std140");
-static_assert(__builtin_offsetof(Surface, volumetric_steps) == 80, "Surface.volumetric_steps: std140");
-static_assert(__builtin_offsetof(Surface, volumetric_scattering) == 84, "Surface.volumetric_scattering: std140");
-static_assert(__builtin_offsetof(Surface, perlin) == 88, "Surface.perlin: std140");
-static_assert(__builtin_offsetof(Surface, noise_scale) == 92, "Surface.noise_scale: std140");
-static_assert(__builtin_offsetof(Surface, noise_octaves) == 96, "Surface.noise_octaves: std140");
-static_assert(__builtin_offsetof(Surface, noise_intensity) == 100, "Surface.noise_intensity: std140");
-static_assert(__builtin_offsetof(Surface, caustics) == 104, "Surface.caustics: std140");
-static_assert(__builtin_offsetof(Surface, caustics_intensity) == 108, "Surface.caustics_intensity: std140");
-static_assert(__builtin_offsetof(Surface, caustics_scale) == 112, "Surface.caustics_scale: std140");
-static_assert(__builtin_offsetof(Surface, caustics_speed) == 116, "Surface.caustics_speed: std140");
-static_assert(__builtin_offsetof(Surface, caustics_water_level) == 120, "Surface.caustics_water_level: std140");
-static_assert(__builtin_offsetof(Surface, caustics_depth) == 124, "Surface.caustics_depth: std140");
+static_assert(__builtin_offsetof(Surface, perlin) == 72, "Surface.perlin: std140");
+static_assert(__builtin_offsetof(Surface, noise_scale) == 76, "Surface.noise_scale: std140");
+static_assert(__builtin_offsetof(Surface, noise_octaves) == 80, "Surface.noise_octaves: std140");
+static_assert(__builtin_offsetof(Surface, noise_intensity) == 84, "Surface.noise_intensity: std140");
+static_assert(__builtin_offsetof(Surface, caustics) == 88, "Surface.caustics: std140");
+static_assert(__builtin_offsetof(Surface, caustics_intensity) == 92, "Surface.caustics_intensity: std140");
+static_assert(__builtin_offsetof(Surface, caustics_scale) == 96, "Surface.caustics_scale: std140");
+static_assert(__builtin_offsetof(Surface, caustics_speed) == 100, "Surface.caustics_speed: std140");
+static_assert(__builtin_offsetof(Surface, caustics_water_level) == 104, "Surface.caustics_water_level: std140");
+static_assert(__builtin_offsetof(Surface, caustics_depth) == 108, "Surface.caustics_depth: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -446,13 +438,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2528, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2512, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
 static_assert(__builtin_offsetof(DrawBlock, shading) == 592, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 784, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2416, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 704, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 768, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2400, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -1665,28 +1657,6 @@ static float3 ae3d_shaders_lit_sky_lit_probed(float3 n, float3 v, float3 albedo,
     return diffuse + specular * shading.ibl_intensity;
 }
 
-static float3 ae3d_shaders_lit_calculate_volumetric_lighting(float3 world_pos, float3 light_pos, float3 view_pos, constant Surface& shading, constant WorldState& world) {
-    if (shading.volumetric == 0) {
-        return float3(0.0);
-    }
-    float3 to_surface = world_pos - view_pos;
-    float ray_length = length(to_surface);
-    if (ray_length < 0.001) {
-        return float3(0.0);
-    }
-    float3 ray_dir = to_surface / ray_length;
-    int steps = clamp(shading.volumetric_steps, 8, 32);
-    float3 tint = world.lights[0].colour * ae3d_shaders_lit_kelvin_to_rgb(world.lights[0].temperature);
-    float scatter = 0.0;
-    float step_size = ray_length / float(steps);
-    for (int i = 0; i < steps && i < 32; i += 1) {
-        float3 sample_pos = view_pos + ray_dir * (step_size * (float(i) + 0.5));
-        float d = length(light_pos - sample_pos);
-        scatter = scatter + step_size / (1.0 + d * d * shading.volumetric_scattering);
-    }
-    return tint * scatter * shading.volumetric_intensity;
-}
-
 static float ae3d_shaders_lit_caustic_web(float2 uv, float t, constant Surface& shading) {
     float2 drift = float2(0.7, 0.3) * shading.caustics_speed * t;
     float a = ae3d_shaders_lit_perlin_noise3d(float3(uv + drift, t * shading.caustics_speed * 0.5));
@@ -2135,9 +2105,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     float3 colour0 = ae3d_shaders_lit_sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal_, ndotv, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
-    float3 volumetric = ae3d_shaders_lit_calculate_volumetric_lighting(FragPos, world.lights[0].position, eye.position, shading, world);
-    float3 colour1 = colour0 + volumetric;
-    float3 colour2 = colour1 + ae3d_shaders_lit_caustic_light(FragPos, norm, shading, world) * albedo;
+    float3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm, shading, world) * albedo;
     float3 colour3 = colour2 * material.exposure;
     float3 colour4 = colour3;
     if (material.embers > 0.0) {

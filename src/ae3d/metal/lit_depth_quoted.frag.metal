@@ -119,14 +119,14 @@ static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 192, "DrawMateria
 struct DrawBlock {
     char ae_pad0[384];
     DrawMaterial material;
-    char ae_pad1[128];
+    char ae_pad1[112];
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2416, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2400, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 784, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 704, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 768, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
     float3 BindPos [[user(locn0)]];

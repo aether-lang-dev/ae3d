@@ -132,7 +132,7 @@ struct WorldState {
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
     DrawMaterial material;
-    vec4 shading_unread[8];
+    vec4 shading_unread[7];
     Cut cut;
     vec4 wounds_unread[102];
     vec4 damage_unread[7];

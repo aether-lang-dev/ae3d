@@ -1,0 +1,715 @@
+// ae3d.vkfog -- volumetric fog in a froxel grid (#915), on the device.
+//
+// The air between the eye and the scene in a grid over the view, GRID_X by
+// GRID_Y cells across it and GRID_Z deep, the slices exponential in the
+// distance along each ray from NEAR to the fog's reach: a metre deep near
+// the eye, tens of metres at the far end. Each frame, three compute passes
+// (ae3d.shaders' COMPUTE_FOG_LIGHT, _INTEGRATE and _APPLY):
+//   - each cell's medium, a height fog, and the light it scatters toward
+//     the eye: the sun through its shadow cascades (a shaft where a gap
+//     lets it through, shadow through the air where a wall does not), the
+//     lamps within their reach, the sky's light on the fog; at a point
+//     jittered along the cell each frame and folded into the cell where
+//     it was last frame, so the grid is smooth and steady;
+//   - down each column, front to back, the light gathered and the
+//     transmittance left;
+//   - the scene's light seen through it, every pixel by the distance its
+//     depth gives, into a target of its own the post chain reads on
+//     (ae3d.vkframe, before the temporal pass and the tone curve).
+// Three volumes of half floats (two the lit grid's, this frame's and last
+// frame's, one the integral), 7.4 MB each, and the fogged frame.
+//
+// Vulkan only: OpenGL 4.1 has no compute, and keeps the distance fog.
+
+import contrib.vulkan.vk
+import ae3d.vkhost
+import ae3d.vkhost (HostBuffer, VKImage)
+import ae3d.vkdevice
+import ae3d.vkdesc
+import ae3d.vkscene
+import ae3d.vkspirv
+import ae3d.vktexture
+
+exports (
+    start, stop, configure, enabled, set_sun, set_ambient, clear_lamps, add_lamp, lamp_count, run, forget_history,
+    GRID_X, GRID_Y, GRID_Z, MAX_LAMPS, NEAR
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(dst: ptr, c: int, n: long) -> ptr
+extern log(x: float) -> float
+
+const FRAMES = 2
+const GRID_X = 160
+const GRID_Y = 90
+const GRID_Z = 64
+const MAX_LAMPS = 16
+// Where the first slice starts, in metres from the eye.
+const NEAR = 0.5
+// How much of last frame's grid a cell keeps, where the cell was in it.
+const HISTORY = 0.9
+const BINDINGS = 10
+
+// The parameters' places, as COMPUTE_FOG_*'s Fog block has them (std140).
+const P_INVVP = 0
+const P_PREVVP = 64
+const P_CASCADES = 128
+const P_EYE = 384
+const P_PREVEYE = 400
+const P_SPLITS = 416
+const P_DEPTHPLANE = 432
+const P_SUNDIRECTION = 448
+const P_SUNCOLOUR = 464
+const P_AMBIENT = 480
+const P_MEDIUM = 496
+const P_RANGE = 512
+const P_GRID = 528
+const P_LAMPS = 544
+const PARAMS_BYTES = 1568
+
+var g_ready = false
+var g_failed = false
+var g_set_layout: ptr = null
+var g_layout: ptr = null
+var g_pool: ptr = null
+var g_sets: ptr = null           // VkDescriptorSet[FRAMES]
+var g_light: ptr = null          // the three pipelines
+var g_integrate: ptr = null
+var g_apply: ptr = null
+var g_linear: ptr = null         // the volumes' sampler: linear, clamped
+var g_buffers: ptr = null        // *HostBuffer[FRAMES], the parameters
+var g_params: ptr = null         // PARAMS_BYTES, this frame's
+var g_scatter: ptr = null        // *VKImage[2], the lit grid: this frame's and last frame's
+var g_integrated: ptr = null     // *VKImage
+var g_volumes_fresh = false      // made and not yet moved to the general layout
+var g_out = 0                    // the fogged frame, a texture of the table
+var g_out_width = 0
+var g_out_height = 0
+var g_current = 0                // which lit grid this frame writes
+var g_history = false            // whether the other holds last frame's
+var g_frame_count = 0
+var g_prev_eye: ptr = null       // f32[3]
+
+// The settings (configure).
+var g_on = false
+var g_density = 0.02
+var g_falloff = 0.1
+var g_base = 0.0
+var g_reach = 96.0
+var g_anisotropy = 0.6
+var g_albedo = 0.9
+var g_sun_dir: ptr = null        // f32[3], the way toward the sun
+var g_sun_colour: ptr = null     // f32[3], its radiance
+var g_ambient: ptr = null        // f32[3]
+var g_lamps: ptr = null          // f32[MAX_LAMPS * 16]
+var g_lamp_count = 0
+
+fn cell() -> ptr { return calloc(1, 8) }
+
+fn taken(c: ptr) -> ptr {
+    v = (c as ptr[])[0]
+    free(c)
+    return v
+}
+
+fn failed(why: string) -> bool {
+    vkdevice.fail(why)
+    g_failed = true
+    return false
+}
+
+fn floats3() -> ptr { return calloc(3, 4) }
+
+// The fog on or off, and its medium: `density` the extinction a metre at
+// and below `base` metres up, falling by e every 1 / `falloff` metres above
+// it (0, a fog as thick at every height); drawn out to `reach` metres from
+// the eye, past which the scene is seen through all of it; `anisotropy`
+// the phase's g (0 scatters every way alike, toward 1 forward, into the
+// shafts round the sun); `albedo` the share of what it takes out of a ray
+// that it scatters (the rest it absorbs). The grid's history is let go.
+configure(on: bool, density: float, falloff: float, base: float, reach: float, anisotropy: float, albedo: float) {
+    g_on = on
+    g_density = density
+    if g_density < 0.0 { g_density = 0.0 }
+    g_falloff = falloff
+    if g_falloff < 0.0 { g_falloff = 0.0 }
+    g_base = base
+    g_reach = reach
+    if g_reach < NEAR * 4.0 { g_reach = NEAR * 4.0 }
+    g_anisotropy = anisotropy
+    if g_anisotropy < -0.95 { g_anisotropy = -0.95 }
+    if g_anisotropy > 0.95 { g_anisotropy = 0.95 }
+    g_albedo = albedo
+    if g_albedo < 0.0 { g_albedo = 0.0 }
+    if g_albedo > 1.0 { g_albedo = 1.0 }
+    g_history = false
+}
+
+enabled() -> bool { return g_on && !g_failed }
+
+// The grid made anew next frame: after a cut, or a change the last frame's
+// grid would smear.
+forget_history() { g_history = false }
+
+ensure_cells() {
+    if g_sun_dir != null { return }
+    g_sun_dir = floats3()
+    g_sun_colour = floats3()
+    g_ambient = floats3()
+    g_prev_eye = floats3()
+    g_lamps = calloc(MAX_LAMPS * 16, 4)
+    (g_sun_dir as f32[])[1] = 1.0 as f32
+}
+
+// This frame's sun: the way toward it (a directional light's direction)
+// and its radiance (colour times intensity); a radiance of 0 for none.
+set_sun(dx: float, dy: float, dz: float, r: float, g: float, b: float) {
+    ensure_cells()
+    d = g_sun_dir as f32[]
+    d[0] = dx as f32
+    d[1] = dy as f32
+    d[2] = dz as f32
+    c = g_sun_colour as f32[]
+    c[0] = r as f32
+    c[1] = g as f32
+    c[2] = b as f32
+}
+
+// The sky's light on the fog, its radiance: what a cell in the open
+// scatters with no sun or lamp on it.
+set_ambient(r: float, g: float, b: float) {
+    ensure_cells()
+    a = g_ambient as f32[]
+    a[0] = r as f32
+    a[1] = g as f32
+    a[2] = b as f32
+}
+
+clear_lamps() { g_lamp_count = 0 }
+lamp_count() -> int { return g_lamp_count }
+
+// A lamp in the fog this frame, as the scene shades it: where it is, how
+// far it reaches (where its falloff ends), its radiance (colour, its
+// temperature's tint and intensity), its falloff's constant, linear and
+// quadratic terms, and for a spot (`spot`) the way it points and its
+// cone's inner and outer cosines. False once MAX_LAMPS are in.
+add_lamp(x: float, y: float, z: float, reach: float, r: float, g: float, b: float, constant: float, linear: float,
+         quadratic: float, spot: bool, ax: float, ay: float, az: float, cos_inner: float, cos_outer: float) -> bool {
+    ensure_cells()
+    if g_lamp_count >= MAX_LAMPS { return false }
+    l = (g_lamps + g_lamp_count * 64) as f32[]
+    l[0] = x as f32
+    l[1] = y as f32
+    l[2] = z as f32
+    l[3] = reach as f32
+    l[4] = r as f32
+    l[5] = g as f32
+    l[6] = b as f32
+    l[7] = constant as f32
+    l[8] = linear as f32
+    l[9] = quadratic as f32
+    l[10] = cos_inner as f32
+    l[11] = cos_outer as f32
+    l[12] = ax as f32
+    l[13] = ay as f32
+    l[14] = az as f32
+    l[15] = 0.0 as f32
+    if spot { l[15] = 2.0 as f32 }
+    g_lamp_count = g_lamp_count + 1
+    return true
+}
+
+// A compute pipeline over the set layout from shader `id`.
+fn pipeline(id: int, what: string) -> ptr {
+    d = vkdevice.device()
+    code = vkspirv.code(id)
+    info = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    info.codeSize = vkspirv.bytes(id)
+    info.pCode = code
+    out = cell()
+    r = vk.vkCreateShaderModule(d, info as ptr, null, out)
+    shader = taken(out)
+    free(info as ptr)
+    free(code)
+    if r != vk.SUCCESS {
+        vkdevice.fail("${what} vkCreateShaderModule failed")
+        return null
+    }
+    compute = calloc(1, sizeof(VkComputePipelineCreateInfo)) as *VkComputePipelineCreateInfo
+    compute.sType = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    compute.stage.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    compute.stage.stage = vk.SHADER_STAGE_COMPUTE_BIT
+    compute.stage.module = shader
+    compute.stage.pName = "main"
+    compute.layout = g_layout
+    out = cell()
+    r = vk.vkCreateComputePipelines(d, null, 1, compute as ptr, null, out)
+    made = taken(out)
+    free(compute as ptr)
+    vk.vkDestroyShaderModule(d, shader, null)
+    if r != vk.SUCCESS {
+        vkdevice.fail("${what} vkCreateComputePipelines failed")
+        return null
+    }
+    return made
+}
+
+// The kind of each binding of the one set the three passes share: 0 the
+// parameters; 1 the lit grid written, 2 last frame's read, 3 the shadow
+// cascades; 4 the lit grid read, 5 the integral written; 6 the integral
+// read, 7 the scene's light, 8 its depth, 9 the fogged frame written.
+fn binding_kind(i: int) -> int {
+    if i == 0 { return vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+    if i == 1 || i == 5 || i == 9 { return vk.DESCRIPTOR_TYPE_STORAGE_IMAGE }
+    return vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+}
+
+fn make_layouts() -> bool {
+    d = vkdevice.device()
+    bindings = calloc(BINDINGS, sizeof(VkDescriptorSetLayoutBinding))
+    i = 0
+    while i < BINDINGS {
+        b = (bindings + i * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
+        b.binding = i
+        b.descriptorCount = 1
+        b.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
+        b.descriptorType = binding_kind(i)
+        i = i + 1
+    }
+    info = calloc(1, sizeof(VkDescriptorSetLayoutCreateInfo)) as *VkDescriptorSetLayoutCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    info.bindingCount = BINDINGS
+    info.pBindings = bindings
+    out = cell()
+    r = vk.vkCreateDescriptorSetLayout(d, info as ptr, null, out)
+    g_set_layout = taken(out)
+    free(info as ptr)
+    free(bindings)
+    if r != vk.SUCCESS { return failed("fog vkCreateDescriptorSetLayout failed") }
+
+    sizes = calloc(3, sizeof(VkDescriptorPoolSize))
+    kinds = [vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER]
+    counts = [1, 3, 6]
+    k = 0
+    while k < 3 {
+        size = (sizes + k * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+        size.type = kinds[k]
+        size.descriptorCount = counts[k] * FRAMES
+        k = k + 1
+    }
+    pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
+    pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    pool.maxSets = FRAMES
+    pool.poolSizeCount = 3
+    pool.pPoolSizes = sizes
+    out = cell()
+    r = vk.vkCreateDescriptorPool(d, pool as ptr, null, out)
+    g_pool = taken(out)
+    free(pool as ptr)
+    free(sizes)
+    if r != vk.SUCCESS { return failed("fog vkCreateDescriptorPool failed") }
+
+    layouts = cell()
+    (layouts as ptr[])[0] = g_set_layout
+    pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
+    pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    pl.setLayoutCount = 1
+    pl.pSetLayouts = layouts
+    out = cell()
+    r = vk.vkCreatePipelineLayout(d, pl as ptr, null, out)
+    g_layout = taken(out)
+    free(pl as ptr)
+    free(layouts)
+    if r != vk.SUCCESS { return failed("fog vkCreatePipelineLayout failed") }
+
+    g_sets = calloc(FRAMES, 8)
+    all = calloc(FRAMES, 8)
+    k = 0
+    while k < FRAMES {
+        (all as ptr[])[k] = g_set_layout
+        k = k + 1
+    }
+    alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
+    alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    alloc.descriptorPool = g_pool
+    alloc.descriptorSetCount = FRAMES
+    alloc.pSetLayouts = all
+    r = vk.vkAllocateDescriptorSets(d, alloc as ptr, g_sets)
+    free(alloc as ptr)
+    free(all)
+    if r != vk.SUCCESS { return failed("fog vkAllocateDescriptorSets failed") }
+    return true
+}
+
+// A volume of the grid's size in half floats, written by the passes and
+// sampled by the next; null when the device would not make it.
+fn volume() -> *VKImage {
+    d = vkdevice.device()
+    ci = calloc(1, sizeof(VkImageCreateInfo)) as *VkImageCreateInfo
+    ci.sType = vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO
+    ci.imageType = vk.IMAGE_TYPE_3D
+    ci.format = vk.FORMAT_R16G16B16A16_SFLOAT
+    ci.extent.width = GRID_X
+    ci.extent.height = GRID_Y
+    ci.extent.depth = GRID_Z
+    ci.mipLevels = 1
+    ci.arrayLayers = 1
+    ci.samples = vk.SAMPLE_COUNT_1_BIT
+    ci.tiling = vk.IMAGE_TILING_OPTIMAL
+    ci.usage = vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    ci.sharingMode = vk.SHARING_MODE_EXCLUSIVE
+    ci.initialLayout = vk.IMAGE_LAYOUT_UNDEFINED
+    out = cell()
+    r = vk.vkCreateImage(d, ci as ptr, null, out)
+    free(ci as ptr)
+    image = taken(out)
+    if r != vk.SUCCESS { return null }
+    needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
+    vk.vkGetImageMemoryRequirements(d, image, needs as ptr)
+    memory = vkhost.allocate(needs, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    free(needs as ptr)
+    if memory == null {
+        vk.vkDestroyImage(d, image, null)
+        return null
+    }
+    vk.vkBindImageMemory(d, image, memory, 0)
+    vi = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
+    vi.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    vi.image = image
+    vi.viewType = vk.IMAGE_VIEW_TYPE_3D
+    vi.format = vk.FORMAT_R16G16B16A16_SFLOAT
+    vi.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    vi.subresourceRange.levelCount = 1
+    vi.subresourceRange.layerCount = 1
+    out = cell()
+    r = vk.vkCreateImageView(d, vi as ptr, null, out)
+    free(vi as ptr)
+    view = taken(out)
+    if r != vk.SUCCESS {
+        vk.vkDestroyImage(d, image, null)
+        vk.vkFreeMemory(d, memory, null)
+        return null
+    }
+    made = calloc(1, sizeof(VKImage)) as *VKImage
+    made.image = image
+    made.memory = memory
+    made.view = view
+    return made
+}
+
+fn volume_free(v: *VKImage) {
+    if v == null { return }
+    vkhost.image_free(VKImage { image: v.image, memory: v.memory, view: v.view })
+    free(v as ptr)
+}
+
+// Everything the fog needs, made the first frame it runs. False, with the
+// reason in the backend's last error, when one would not make; the fog
+// then stays off.
+start() -> bool {
+    if g_ready { return true }
+    if g_failed { return false }
+    ensure_cells()
+    if !make_layouts() { return false }
+    g_light = pipeline(vkspirv.FOG_LIGHT_COMP, "fog light")
+    g_integrate = pipeline(vkspirv.FOG_INTEGRATE_COMP, "fog integrate")
+    g_apply = pipeline(vkspirv.FOG_APPLY_COMP, "fog apply")
+    if g_light == null || g_integrate == null || g_apply == null { return failed("fog pipelines failed") }
+    g_linear = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_NEAREST, 0.0, 0.0)
+    if g_linear == null { return failed("fog vkCreateSampler failed") }
+    g_buffers = calloc(FRAMES, 8)
+    f = 0
+    while f < FRAMES {
+        made = vkhost.mapped_buffer(PARAMS_BYTES, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        if made == null { return failed("fog parameter buffer failed") }
+        (g_buffers as ptr[])[f] = made as ptr
+        f = f + 1
+    }
+    g_params = calloc(PARAMS_BYTES, 1)
+    g_scatter = calloc(2, 8)
+    (g_scatter as ptr[])[0] = volume() as ptr
+    (g_scatter as ptr[])[1] = volume() as ptr
+    g_integrated = volume() as ptr
+    if (g_scatter as ptr[])[0] == null || (g_scatter as ptr[])[1] == null || g_integrated == null {
+        return failed("fog volumes failed")
+    }
+    g_volumes_fresh = true
+    g_history = false
+    g_ready = true
+    return true
+}
+
+// The fogged frame at `w` by `h`, made again when the size changes (the
+// device idle first: the last frames may still read it).
+fn ensure_out(w: int, h: int) -> bool {
+    if g_out != 0 && g_out_width == w && g_out_height == h { return true }
+    release_out()
+    made = vkhost.image(w, h, 1, vk.FORMAT_R16G16B16A16_SFLOAT, vk.SAMPLE_COUNT_1_BIT,
+                        vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT, vk.IMAGE_ASPECT_COLOR_BIT)
+    if made.image == null { return failed("fog target failed") }
+    sampler = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_LINEAR, 1.0, 0.0)
+    if sampler == null {
+        vkhost.image_free(made)
+        return failed("fog target vkCreateSampler failed")
+    }
+    handle = vktexture.adopt_target(made, sampler, w, h)
+    if handle == 0 {
+        vk.vkDestroySampler(vkhost.device(), sampler, null)
+        vkhost.image_free(made)
+        return failed("fog target: texture table full")
+    }
+    g_out = handle
+    g_out_width = w
+    g_out_height = h
+    return true
+}
+
+fn release_out() {
+    if g_out == 0 { return }
+    vk.vkDeviceWaitIdle(vkdevice.device())
+    vkdesc.texture_destroy(g_out)
+    g_out = 0
+    g_out_width = 0
+    g_out_height = 0
+}
+
+// Everything let go, the device idle: before the frame shuts down.
+stop() {
+    d = vkdevice.device()
+    if d == null || !g_ready {
+        g_failed = false
+        return
+    }
+    vk.vkDeviceWaitIdle(d)
+    release_out()
+    volume_free((g_scatter as ptr[])[0] as *VKImage)
+    volume_free((g_scatter as ptr[])[1] as *VKImage)
+    volume_free(g_integrated as *VKImage)
+    free(g_scatter)
+    g_scatter = null
+    g_integrated = null
+    f = 0
+    while f < FRAMES {
+        vkhost.host_buffer_free((g_buffers as ptr[])[f] as *HostBuffer)
+        f = f + 1
+    }
+    free(g_buffers)
+    g_buffers = null
+    free(g_params)
+    g_params = null
+    if g_linear != null { vk.vkDestroySampler(d, g_linear, null) }
+    if g_light != null { vk.vkDestroyPipeline(d, g_light, null) }
+    if g_integrate != null { vk.vkDestroyPipeline(d, g_integrate, null) }
+    if g_apply != null { vk.vkDestroyPipeline(d, g_apply, null) }
+    if g_layout != null { vk.vkDestroyPipelineLayout(d, g_layout, null) }
+    if g_pool != null { vk.vkDestroyDescriptorPool(d, g_pool, null) }
+    if g_set_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_set_layout, null) }
+    free(g_sets)
+    g_sets = null
+    g_linear = null
+    g_light = null
+    g_integrate = null
+    g_apply = null
+    g_layout = null
+    g_pool = null
+    g_set_layout = null
+    g_ready = false
+    g_failed = false
+    g_history = false
+}
+
+fn put(at: int, value: float) { ((g_params + at) as f32[])[0] = value as f32 }
+
+fn put4(at: int, x: float, y: float, z: float, w: float) {
+    p = (g_params + at) as f32[]
+    p[0] = x as f32
+    p[1] = y as f32
+    p[2] = z as f32
+    p[3] = w as f32
+}
+
+fn copy_from(block: ptr, from: int, at: int, bytes: int) {
+    memcpy(g_params + at, block + from, bytes as long)
+}
+
+// This frame's parameters from the scene program's block (the camera, the
+// cascades) and the settings.
+fn fill_params(block: ptr) {
+    memset(g_params, 0, PARAMS_BYTES as long)
+    copy_from(block, vkscene.OFF_INVVIEWPROJECTION, P_INVVP, 64)
+    copy_from(block, vkscene.OFF_PREVVIEWPROJECTION, P_PREVVP, 64)
+    copy_from(block, vkscene.OFF_CASCADEMATRICES, P_CASCADES, 256)
+    eye = (block + vkscene.OFF_VIEWPOS) as f32[]
+    // The golden ratio's steps: every point along a cell, evenly, over the
+    // frames the history holds.
+    jitter = (g_frame_count as float) * 0.6180339887
+    jitter = jitter - ((jitter as int) as float)
+    put4(P_EYE, eye[0] as float, eye[1] as float, eye[2] as float, jitter)
+    prev = g_prev_eye as f32[]
+    keep = 0.0
+    if g_history { keep = HISTORY }
+    put4(P_PREVEYE, prev[0] as float, prev[1] as float, prev[2] as float, keep)
+    copy_from(block, vkscene.OFF_CASCADESPLITS, P_SPLITS, 16)
+    copy_from(block, vkscene.OFF_VIEWDEPTH, P_DEPTHPLANE, 16)
+    count = ((block + vkscene.OFF_CASCADECOUNT) as int[])[0]
+    shadowed = ((block + vkscene.OFF_HASSHADOWMAP) as int[])[0]
+    sd = g_sun_dir as f32[]
+    put4(P_SUNDIRECTION, sd[0] as float, sd[1] as float, sd[2] as float, count as float)
+    sc = g_sun_colour as f32[]
+    has = 0.0
+    if shadowed != 0 { has = 1.0 }
+    put4(P_SUNCOLOUR, sc[0] as float, sc[1] as float, sc[2] as float, has)
+    am = g_ambient as f32[]
+    put4(P_AMBIENT, am[0] as float, am[1] as float, am[2] as float, g_anisotropy)
+    put4(P_MEDIUM, g_density, g_falloff, g_base, g_albedo)
+    put4(P_RANGE, NEAR, g_reach, log(g_reach / NEAR), GRID_Z as float)
+    put4(P_GRID, GRID_X as float, GRID_Y as float, GRID_Z as float, g_lamp_count as float)
+    memcpy(g_params + P_LAMPS, g_lamps, (g_lamp_count * 64) as long)
+    prev[0] = eye[0]
+    prev[1] = eye[1]
+    prev[2] = eye[2]
+}
+
+fn image_info(at: ptr, sampler: @keep ptr, view: @keep ptr, layout: int) {
+    i = at as *VkDescriptorImageInfo
+    i.sampler = sampler
+    i.imageView = view
+    i.imageLayout = layout
+}
+
+// The frame slot's set, every binding this frame's.
+fn write_set(set: @keep ptr, params: *HostBuffer, source_view: @keep ptr, source_sampler: @keep ptr, depth_view: @keep ptr,
+             depth_sampler: @keep ptr, shadow_view: @keep ptr, shadow_sampler: @keep ptr) {
+    general = vk.IMAGE_LAYOUT_GENERAL
+    read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    written = ((g_scatter as ptr[])[g_current] as *VKImage).view
+    last = ((g_scatter as ptr[])[1 - g_current] as *VKImage).view
+    integral = (g_integrated as *VKImage).view
+    images = calloc(BINDINGS, sizeof(VkDescriptorImageInfo))
+    step = sizeof(VkDescriptorImageInfo)
+    image_info(images + step, null, written, general)
+    image_info(images + 2 * step, g_linear, last, general)
+    image_info(images + 3 * step, shadow_sampler, shadow_view, read)
+    image_info(images + 4 * step, g_linear, written, general)
+    image_info(images + 5 * step, null, integral, general)
+    image_info(images + 6 * step, g_linear, integral, general)
+    image_info(images + 7 * step, source_sampler, source_view, read)
+    image_info(images + 8 * step, depth_sampler, depth_view, read)
+    image_info(images + 9 * step, null, vktexture.view(g_out), general)
+    buffer = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+    buffer.buffer = params.buffer
+    buffer.range = PARAMS_BYTES
+    writes = calloc(BINDINGS, sizeof(VkWriteDescriptorSet))
+    i = 0
+    while i < BINDINGS {
+        w = (writes + i * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        w.dstSet = set
+        w.dstBinding = i
+        w.descriptorCount = 1
+        w.descriptorType = binding_kind(i)
+        if i == 0 {
+            w.pBufferInfo = buffer as ptr
+        } else {
+            w.pImageInfo = images + i * step
+        }
+        i = i + 1
+    }
+    vk.vkUpdateDescriptorSets(vkdevice.device(), BINDINGS, writes, 0, null)
+    free(writes)
+    free(buffer as ptr)
+    free(images)
+}
+
+fn memory_barrier(commands: ptr, src_stage: int, dst_stage: int, src_access: int, dst_access: int) {
+    b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    b.srcAccessMask = src_access
+    b.dstAccessMask = dst_access
+    vk.vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 1, b as ptr, 0, null, 0, null)
+    free(b as ptr)
+}
+
+fn image_barrier(commands: ptr, image: @keep ptr, from: int, to: int, src_access: int, dst_access: int, src_stage: int,
+                 dst_stage: int) {
+    b = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    b.oldLayout = from
+    b.newLayout = to
+    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.image = image
+    b.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    b.subresourceRange.levelCount = 1
+    b.subresourceRange.layerCount = 1
+    b.srcAccessMask = src_access
+    b.dstAccessMask = dst_access
+    vk.vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 0, null, 0, null, 1, b as ptr)
+    free(b as ptr)
+}
+
+fn bind_and_dispatch(commands: ptr, pipeline: @keep ptr, set: @keep ptr, x: int, y: int, z: int) {
+    vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, pipeline)
+    cells = cell()
+    (cells as ptr[])[0] = set
+    vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, cells, 0, null)
+    free(cells)
+    vk.vkCmdDispatch(commands, x, y, z)
+}
+
+// The fog over the scene's light `source` (a texture of the table, `w` by
+// `h`, in shader-read layout), recorded into `commands` outside any render
+// pass for frame slot `frame`: its depth `depth_view`, the shadow
+// cascades' atlas (any texture where the frame drew none: the parameters
+// then say so), the camera and cascades from the scene program's block.
+// The fogged frame, a texture of the table in shader-read layout; 0 where
+// the fog is off or would not run, the light then left as it was.
+run(commands: ptr, frame: int, source: int, w: int, h: int, depth_view: @keep ptr, depth_sampler: @keep ptr,
+    shadow_view: @keep ptr, shadow_sampler: @keep ptr) -> int {
+    if !enabled() || commands == null || source <= 0 || w < 1 || h < 1 { return 0 }
+    if !start() || !ensure_out(w, h) { return 0 }
+    fill_params(vkdesc.block(vkdesc.PROGRAM_SCENE))
+    params = (g_buffers as ptr[])[frame] as *HostBuffer
+    memcpy(params.mapped, g_params, PARAMS_BYTES as long)
+    set = (g_sets as ptr[])[frame]
+    write_set(set, params, vktexture.view(source), vktexture.sampler_of(source), depth_view, depth_sampler, shadow_view,
+              shadow_sampler)
+
+    compute = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    if g_volumes_fresh {
+        k = 0
+        while k < 3 {
+            image = (g_integrated as *VKImage).image
+            if k < 2 { image = ((g_scatter as ptr[])[k] as *VKImage).image }
+            image_barrier(commands, image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_GENERAL, 0,
+                          vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, compute)
+            k = k + 1
+        }
+        g_volumes_fresh = false
+    }
+    // What the frame's passes wrote (the scene's light, its depth, the
+    // shadow cascades) and last frame's grid, seen by the compute passes.
+    memory_barrier(commands, vk.PIPELINE_STAGE_ALL_GRAPHICS_BIT | compute, compute,
+                   vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT,
+                   vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT)
+    out_image = vktexture.image_of(g_out)
+    image_barrier(commands, out_image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_GENERAL, vk.ACCESS_SHADER_READ_BIT,
+                  vk.ACCESS_SHADER_WRITE_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | compute, compute)
+
+    bind_and_dispatch(commands, g_light, set, GRID_X / 4, (GRID_Y + 3) / 4, GRID_Z / 4)
+    memory_barrier(commands, compute, compute, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    bind_and_dispatch(commands, g_integrate, set, GRID_X / 8, (GRID_Y + 7) / 8, 1)
+    memory_barrier(commands, compute, compute, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    bind_and_dispatch(commands, g_apply, set, (w + 7) / 8, (h + 7) / 8, 1)
+    image_barrier(commands, out_image, vk.IMAGE_LAYOUT_GENERAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, compute,
+                  vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | compute)
+
+    g_current = 1 - g_current
+    g_history = true
+    g_frame_count = g_frame_count + 1
+    return g_out
+}

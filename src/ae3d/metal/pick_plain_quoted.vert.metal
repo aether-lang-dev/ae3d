@@ -273,16 +273,16 @@ static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.c
 struct DrawBlock {
     Draw draw;
     DrawMaterial material;
-    char ae_pad0[128];
+    char ae_pad0[112];
     Cut cut;
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 13280, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 13264, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2528, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 704, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2512, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;

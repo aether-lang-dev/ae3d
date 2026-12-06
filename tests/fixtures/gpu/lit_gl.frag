@@ -132,10 +132,6 @@ struct Surface {
     int energy_conservation;
     int ibl;
     float ibl_intensity;
-    int volumetric;
-    float volumetric_intensity;
-    int volumetric_steps;
-    float volumetric_scattering;
     int perlin;
     float noise_scale;
     int noise_octaves;
@@ -1167,28 +1163,6 @@ vec3 ae3d_shaders_lit_sky_lit(vec3 n, vec3 v, vec3 albedo, vec3 f0, float rough,
     return diffuse + specular * shading.ibl_intensity;
 }
 
-vec3 ae3d_shaders_lit_calculate_volumetric_lighting(vec3 world_pos, vec3 light_pos, vec3 view_pos) {
-    if (shading.volumetric == 0) {
-        return vec3(0.0);
-    }
-    vec3 to_surface = world_pos - view_pos;
-    float ray_length = length(to_surface);
-    if (ray_length < 0.001) {
-        return vec3(0.0);
-    }
-    vec3 ray_dir = to_surface / ray_length;
-    int steps = clamp(shading.volumetric_steps, 8, 32);
-    vec3 tint = world.lights[0].colour * ae3d_shaders_lit_kelvin_to_rgb(world.lights[0].temperature);
-    float scatter = 0.0;
-    float step_size = ray_length / float(steps);
-    for (int i = 0; i < steps && i < 32; i += 1) {
-        vec3 sample_pos = view_pos + ray_dir * (step_size * (float(i) + 0.5));
-        float d = length(light_pos - sample_pos);
-        scatter = scatter + step_size / (1.0 + d * d * shading.volumetric_scattering);
-    }
-    return tint * scatter * shading.volumetric_intensity;
-}
-
 float ae3d_shaders_lit_caustic_web(vec2 uv, float t) {
     vec2 drift = vec2(0.7, 0.3) * shading.caustics_speed * t;
     float a = ae3d_shaders_lit_perlin_noise3d(vec3(uv + drift, t * shading.caustics_speed * 0.5));
@@ -1573,9 +1547,7 @@ void main() {
     float shut = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion() * baked_ao;
     vec3 colour0 = ae3d_shaders_lit_sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
-    vec3 volumetric = ae3d_shaders_lit_calculate_volumetric_lighting(FragPos, world.lights[0].position, eye.position);
-    vec3 colour1 = colour0 + volumetric;
-    vec3 colour2 = colour1 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
+    vec3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
     vec3 colour3 = colour2 * material.exposure;
     vec3 colour4 = colour3;
     if (material.embers > 0.0) {

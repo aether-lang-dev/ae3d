@@ -80,11 +80,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   move ([Shadows](#shadows), both
   backends), volumetric clouds and their shadows, a sky drawn from the sun by
   the hour or a painted one, fog mixed in as light before the frame's one
-  tone curve and the key
-  lamp's light scattered in the fogged air (the haze stands around a lamp
-  and thins away from it, marched along the view ray; both backends,
-  `rendering.set_frame_haze`), MSAA, FXAA and bloom. Screen-space
-  reflections on wet surfaces on Vulkan.
+  tone curve, volumetric fog on Vulkan (the sun's shafts, shadows through
+  the air and lamps glowing in it; [Volumetric fog](#volumetric-fog)),
+  MSAA, FXAA and bloom. Screen-space reflections on wet surfaces on Vulkan.
 - **A wet road, not a mirror.** The reflection (`engine_set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
@@ -1093,6 +1091,49 @@ quarter megabyte it is halved the frame rate. `street_drive` and
 `zombie_city` run with it; it is off by default, so a scene lit for its
 exposure keeps it and a test's pixels do not move under it
 (`tests/test_exposure`).
+
+### Volumetric fog
+
+`engine_set_volumetric_fog(e, density, falloff, base, reach, anisotropy,
+albedo)` fills the air between the eye and the scene with a participating
+medium, on Vulkan (#915). The sun comes through a gap between buildings as a
+shaft, a wall's shadow falls through the air, and a street lamp glows in the
+mist within its reach. It all happens in the scene's light, after the
+screen-space reflections and before TAA and the tone curve, so the fog is
+light like any other and the frame's one exposure and curve apply to it.
+
+- **The medium.** `density` is the extinction per metre at and below `base`
+  metres up: 0.02 is a light haze, 0.1 a thick fog, 0 turns it off. Above
+  `base` it falls by e every 1/`falloff` metres; 0 keeps it alike at every
+  height, and 0.5 lays mist in the low ground. `albedo` is the share of what
+  it takes out that it scatters. `anisotropy` is the Henyey-Greenstein g:
+  0 scatters every way, and 0.9 gathers bright shafts round the sun.
+- **The grid.** A froxel grid of 160 by 90 by 64 cells covers the view out to
+  `reach` metres, its slices spread in log depth from 0.5 m. There are three
+  compute passes:
+  - **Light:** each cell takes the sun through the shadow cascades, the sky's
+    light (the colour of `engine_set_fog`) and the 16 lamps nearest the eye
+    that reach the view, with the lit shader's own attenuation, cut at each
+    lamp's reach.
+  - **Integrate:** each column is integrated front to back, conserving energy
+    across a slice (Hillaire 2015).
+  - **Apply:** the scene is seen through the column at its depth; past
+    `reach`, it is seen through all of the column.
+- **Stable.** The cell's sample is jittered along its slice each frame and
+  blended with the last frame's at the same world point (reprojected by the
+  previous view-projection), nine parts history to one. A still camera's
+  frames agree to within the jitter's step. Setting the fog again lets the
+  history go.
+- **Cost.** Measured at 2560×1440 on an M1 Pro: 0.95 ms (post 3.05 ms to
+  4.00 ms over 300 frames, unthrottled). The grid is the same at any
+  resolution, so only the apply pass grows with the pixels.
+- **On OpenGL** the distance fog stands alone. The old per-model
+  `volumetric_*` preset, a march inside each material towards the key light,
+  is retired: the grid lights all the air once, for every lamp and the sun,
+  and with shadows.
+
+`AE3D_VFOG=n` turns it on in any program at n thousandths a metre, which is
+handy for looking at a scene in fog without changing its code.
 
 ### Billboards
 
