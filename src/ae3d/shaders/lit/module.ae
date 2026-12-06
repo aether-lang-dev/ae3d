@@ -497,10 +497,10 @@ fn surface_offset(f: string) -> int {
 // ones'.
 const IMAGE_UNIFORMS[] = ["textureSampler", "normalMap", "sceneDepth", "damageMask", "shadowMap", "clusterLights",
                           "clusterWords", "lampShadowMap", "occlusionMap", "skyLight", "brdfLut", "skyIrradiance",
-                          "emissiveMap", "fieldMap", "surfaceMap", "layerAlbedo", "layerNormal"]
+                          "emissiveMap", "fieldMap", "surfaceMap", "layerMaps", "decalMaps"]
 const IMAGE_NAMES[] = ["colour_map", "normal_map", "scene_depth", "damage_mask", "shadow_map", "cluster_lights",
                        "cluster_words", "lamp_shadow_map", "occlusion_map", "sky_light", "brdf_lut", "sky_irradiance",
-                       "emissive_map", "field_map", "surface_map", "layer_albedo", "layer_normal"]
+                       "emissive_map", "field_map", "surface_map", "layer_maps", "decal_maps"]
 const IMAGE_COUNT = 17
 
 // The GLSL name the quoted scene shaders give what the hand-written ones
@@ -580,10 +580,13 @@ place(s: *GpuShader) {
     // The surface's map (#1113) at 12: occlusion R, roughness G, metallic
     // B, glTF's ORM layout.
     _r = gpu.capture_binding(s, "surface_map", 0, 12)
-    // The ground's layers (#1114): colours with heights at 14, normals at 15,
-    // each an array of four.
-    _g = gpu.capture_binding(s, "layer_albedo", 0, 14)
-    _h = gpu.capture_binding(s, "layer_normal", 0, 15)
+    // The ground's layers (#1114) at 14: one array, the four colours with
+    // their heights, then the four normal maps.
+    _g = gpu.capture_binding(s, "layer_maps", 0, 14)
+    // The decals' pictures (#1116), one array, in the camera's set after
+    // the lamps' (9; 6 to 8 are the probes'). Their records and lists are
+    // in the lamps' buffers.
+    _dm = gpu.capture_binding(s, "decal_maps", 1, 9)
     gpu.read_in_place(s)
 }
 
@@ -726,6 +729,69 @@ clustered_light(lamps: Vec4s, i: int) -> ClusterLamp {
                                         kind: int_of(c.w + 0.5), direction: xyz(c), constant: d.x, linear: d.y,
                                         quadratic: d.z, cos_outer: e.x, cos_inner: e.y },
                          reach: a.w, slot: int_of(floor(e.z + 0.5)) }
+}
+
+// A surface under its decals (ae3d.decals, #1116): its colour, normal and
+// roughness once every decal of its cell has been laid on it.
+struct DecalSurface {
+    albedo: vec3
+    normal: vec3
+    rough: float
+}
+
+// The decals of a cell laid on the surface at `p`, in the order they were
+// added. Their records and lists share the lamps' buffers, after the
+// lamps' own (`base` the first record, in vec4s; `first` the cell's list,
+// in words), so decals bind nothing more than their pictures: each one's box finds the point's place in it (three dot products
+// against its axes over their half sizes, -1..1 inside), its picture is
+// read there, projected down its y axis, with the derivatives the surface
+// has (`dpdx`, `dpdy`, taken where every pixel of the quad runs), and its
+// coverage fades on a surface turning from its up (`facing`, the
+// geometry's normal) and over the last tenth of its depth. The colour and
+// roughness are blended by the coverage; a normal map bends the surface's
+// normal in the box's frame, by the coverage, over whatever bent it
+// before. The pictures are one sRGB array, the normal maps in it encoded
+// for it (picture.encode_for_srgb), as the ground's layers are.
+@quotable
+lay_decals(p: vec3, dpdx: vec3, dpdy: vec3, facing: vec3, albedo: vec3, norm: vec3, rough: float, first: int, count: int,
+           base: int, records: Vec4s, words: Floats, maps: TextureArray) -> DecalSurface {
+    laid_albedo = albedo
+    laid_normal = norm
+    laid_rough = rough
+    for (dk = 0; dk < count; dk++) {
+        di = base + int_of(floats_at_i(words, first + dk) + 0.5) * 5
+        da = vec4s_at_i(records, di)
+        dx = vec4s_at_i(records, di + 1)
+        dy = vec4s_at_i(records, di + 2)
+        dz = vec4s_at_i(records, di + 3)
+        de = vec4s_at_i(records, di + 4)
+        rel = p - xyz(da)
+        local = vec3(dot(xyz(dx), rel), dot(xyz(dy), rel), dot(xyz(dz), rel))
+        reach = abs_v3(local)
+        if reach.x > 1.0 || reach.y > 1.0 || reach.z > 1.0 {
+            continue
+        }
+        up = normalize(xyz(dy))
+        turned = smoothstep(de.y, de.x, dot(facing, up))
+        deep = 1.0 - smoothstep(0.9, 1.0, reach.y)
+        uv = vec2(local.x, local.z) * 0.5 + splat2(0.5)
+        uv_dx = vec2(dot(xyz(dx), dpdx), dot(xyz(dz), dpdx)) * 0.5
+        uv_dy = vec2(dot(xyz(dx), dpdy), dot(xyz(dz), dpdy)) * 0.5
+        picture = texture_layer_grad(maps, uv, dx.w, uv_dx, uv_dy)
+        cover = clamp(picture.w * dz.w * turned * deep, 0.0, 1.0)
+        if cover <= 0.0 {
+            continue
+        }
+        laid_albedo = mix_v3(laid_albedo, rgb(picture), cover)
+        if dy.w >= 0.0 {
+            bump = xyz(texture_layer_grad(maps, uv, dy.w, uv_dx, uv_dy)) * 2.0 - splat3(1.0)
+            laid_normal = normalize(laid_normal + (normalize(xyz(dx)) * bump.x + normalize(xyz(dz)) * bump.y) * cover)
+        }
+        if de.z >= 0.0 {
+            laid_rough = mix(laid_rough, de.z, cover)
+        }
+    }
+    return DecalSurface { albedo: laid_albedo, normal: laid_normal, rough: laid_rough }
 }
 
 // How much of a soft particle's alpha this fragment keeps.
@@ -1663,8 +1729,11 @@ hex_normal(normal_map: Texture, hx: Hex, weights: vec3) -> vec3 {
 
 // ── Ground layers (#1114) ──
 //
-// Up to four surfaces in one, in two array textures: each layer's colour
-// with its height in alpha, and its normal map. A layer is read only where
+// Up to four surfaces in one, in one array texture of eight layers: each
+// layer's colour with its height in alpha at 0 to 3, and its normal map at
+// 4 to 7. The array is sRGB, as a colour is; a normal map is stored
+// encoded for it (picture.encode_for_srgb), so the read decodes it back to
+// the map's own values and filters them as they are. A layer is read only where
 // the vertex weights give it any, so each read takes the gradients of the
 // quad's uv, taken where every pixel runs (a branch's own derivatives are
 // undefined); its uv is the surface's times its scale, or for a triplanar
@@ -1752,7 +1821,7 @@ layer_share(splat: vec4, heights: vec4, depth: float) -> vec4 {
 // layers are read at.
 @quotable
 ground(splat: vec4, mode: int, n: vec3, strength: float, uv: vec2, rotation: float, position: vec3, scale: vec4,
-       rough: vec4, depth: float, albedo: TextureArray, normals: TextureArray) -> Ground {
+       rough: vec4, depth: float, layers: TextureArray) -> Ground {
     dx = dfdx_v2(uv)
     dy = dfdy_v2(uv)
     tri = tri_setup(n, position, 1.0)
@@ -1767,30 +1836,30 @@ ground(splat: vec4, mode: int, n: vec3, strength: float, uv: vec2, rotation: flo
     a2 = splat4(0.0)
     a3 = splat4(0.0)
     if w0.x > 0.002 {
-        a0 = layer_colour(albedo, 0.0, mode, uv, dx, dy, rotation, tri, tg, s.x)
+        a0 = layer_colour(layers, 0.0, mode, uv, dx, dy, rotation, tri, tg, s.x)
     }
     if w0.y > 0.002 {
-        a1 = layer_colour(albedo, 1.0, mode, uv, dx, dy, rotation, tri, tg, s.y)
+        a1 = layer_colour(layers, 1.0, mode, uv, dx, dy, rotation, tri, tg, s.y)
     }
     if w0.z > 0.002 {
-        a2 = layer_colour(albedo, 2.0, mode, uv, dx, dy, rotation, tri, tg, s.z)
+        a2 = layer_colour(layers, 2.0, mode, uv, dx, dy, rotation, tri, tg, s.z)
     }
     if w0.w > 0.002 {
-        a3 = layer_colour(albedo, 3.0, mode, uv, dx, dy, rotation, tri, tg, s.w)
+        a3 = layer_colour(layers, 3.0, mode, uv, dx, dy, rotation, tri, tg, s.w)
     }
     w = layer_share(w0, vec4(vec3(a0.w, a1.w, a2.w), a3.w), depth)
     nt = splat4(0.0)
     if w.x > 0.002 {
-        nt = nt + layer_normal(normals, 0.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.x) * w.x
+        nt = nt + layer_normal(layers, 4.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.x) * w.x
     }
     if w.y > 0.002 {
-        nt = nt + layer_normal(normals, 1.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.y) * w.y
+        nt = nt + layer_normal(layers, 5.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.y) * w.y
     }
     if w.z > 0.002 {
-        nt = nt + layer_normal(normals, 2.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.z) * w.z
+        nt = nt + layer_normal(layers, 6.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.z) * w.z
     }
     if w.w > 0.002 {
-        nt = nt + layer_normal(normals, 3.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.w) * w.w
+        nt = nt + layer_normal(layers, 7.0, mode, n, strength, uv, dx, dy, rotation, tri, tg, s.w) * w.w
     }
     colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w
     return Ground { colour: vec4(rgb(colour), 1.0), normal: xyz(nt),
@@ -2114,7 +2183,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
           scene_depth: Texture, damage_mask: Texture, shadow_map: Texture, cluster_lights: Vec4s, cluster_words: Floats,
           lamp_shadow_map: Texture, occlusion_map: Texture, sky_light: Texture, brdf_lut: Texture,
           sky_irradiance: Texture, emissive_map: Texture, surface_map: Texture,
-          layer_albedo: TextureArray, layer_normal: TextureArray) -> *GpuShader {
+          layer_maps: TextureArray, decal_maps: TextureArray) -> *GpuShader {
     s = gpu.fragment("lit") quote | f: LitVaryings | {
         // A cut model's far side, not drawn (#545); a wound's core a hole (#543).
         if clipped_away(f.BindPos, cut.on, f.ClipLimb, cut.detached, cut.plane, cut.noise, cut.noise_scale) {
@@ -2214,7 +2283,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             ground_mode = if (material.triplanar > 0.0) { 2 } else { if (material.tile_breakup > 0.0) { 1 } else { 0 } }
             gr = ground(f.Splat, ground_mode, normalize(f.Normal), world.normal_strength * material.normal_strength,
                         f.fragTexCoord, material.tile_rotation, f.FragPos, material.layer_scale,
-                        material.layer_roughness, material.layer_blend, layer_albedo, layer_normal)
+                        material.layer_roughness, material.layer_blend, layer_maps)
             tex_colour = gr.colour
         } else if material.triplanar > 0.0 {
             tri = tri_setup(normalize(f.Normal), f.FragPos, material.triplanar)
@@ -2357,6 +2426,20 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         }
         if material.layers > 0 {
             rough = rough * gr.rough
+        }
+        // The decals over the surface (#1116), laid before it is lit, so
+        // they take its light, shadow and fog as the surface does.
+        decal_dpdx = dfdx_v3(f.FragPos)
+        decal_dpdy = dfdy_v3(f.FragPos)
+        if grid.decals > 0 && grid.dims.w > 0.5 {
+            decal_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+            laid = lay_decals(f.FragPos, decal_dpdx, decal_dpdy, normalize(f.Normal), albedo6, norm, rough,
+                              grid.decal_words + int_of(floats_at_i(cluster_words, grid.decal_words + decal_cell * 2) + 0.5),
+                              int_of(floats_at_i(cluster_words, grid.decal_words + decal_cell * 2 + 1) + 0.5),
+                              grid.decal_base, cluster_lights, cluster_words, decal_maps)
+            albedo6 = laid.albedo
+            norm = laid.normal
+            rough = laid.rough
         }
         f0a = splat3(0.04) * material.specular
         f0 = f0a
@@ -2536,7 +2619,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
           lamp_shadow_map: Texture, occlusion_map: Texture, sky_light: Texture, brdf_lut: Texture,
           sky_irradiance: Texture, scene: AccelerationStructure, ddgi_irradiance: Texture, ddgi_distance: Texture,
           ddgi_state: Vec4s, emissive_map: Texture, surface_map: Texture,
-          layer_albedo: TextureArray, layer_normal: TextureArray) -> *GpuShader {
+          layer_maps: TextureArray, decal_maps: TextureArray) -> *GpuShader {
     s = gpu.fragment("lit_rq") quote | f: LitVaryings | {
         // A cut model's far side, not drawn (#545); a wound's core a hole (#543).
         if clipped_away(f.BindPos, cut.on, f.ClipLimb, cut.detached, cut.plane, cut.noise, cut.noise_scale) {
@@ -2636,7 +2719,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             ground_mode = if (material.triplanar > 0.0) { 2 } else { if (material.tile_breakup > 0.0) { 1 } else { 0 } }
             gr = ground(f.Splat, ground_mode, normalize(f.Normal), world.normal_strength * material.normal_strength,
                         f.fragTexCoord, material.tile_rotation, f.FragPos, material.layer_scale,
-                        material.layer_roughness, material.layer_blend, layer_albedo, layer_normal)
+                        material.layer_roughness, material.layer_blend, layer_maps)
             tex_colour = gr.colour
         } else if material.triplanar > 0.0 {
             tri = tri_setup(normalize(f.Normal), f.FragPos, material.triplanar)
@@ -2779,6 +2862,20 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         }
         if material.layers > 0 {
             rough = rough * gr.rough
+        }
+        // The decals over the surface (#1116), laid before it is lit, so
+        // they take its light, shadow and fog as the surface does.
+        decal_dpdx = dfdx_v3(f.FragPos)
+        decal_dpdy = dfdy_v3(f.FragPos)
+        if grid.decals > 0 && grid.dims.w > 0.5 {
+            decal_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+            laid = lay_decals(f.FragPos, decal_dpdx, decal_dpdy, normalize(f.Normal), albedo6, norm, rough,
+                              grid.decal_words + int_of(floats_at_i(cluster_words, grid.decal_words + decal_cell * 2) + 0.5),
+                              int_of(floats_at_i(cluster_words, grid.decal_words + decal_cell * 2 + 1) + 0.5),
+                              grid.decal_base, cluster_lights, cluster_words, decal_maps)
+            albedo6 = laid.albedo
+            norm = laid.normal
+            rough = laid.rough
         }
         f0a = splat3(0.04) * material.specular
         f0 = f0a

@@ -235,14 +235,20 @@ struct Grid {
     float4x4 view_projection;
     int lamp_base;
     int key_lamp;
-    char ae_pad0[8];
+    int decals;
+    int decal_base;
+    int decal_words;
+    char ae_pad0[12];
 };
-static_assert(sizeof(Grid) == 112, "Grid: std140");
+static_assert(sizeof(Grid) == 128, "Grid: std140");
 static_assert(__builtin_offsetof(Grid, dims) == 0, "Grid.dims: std140");
 static_assert(__builtin_offsetof(Grid, depth) == 16, "Grid.depth: std140");
 static_assert(__builtin_offsetof(Grid, view_projection) == 32, "Grid.view_projection: std140");
 static_assert(__builtin_offsetof(Grid, lamp_base) == 96, "Grid.lamp_base: std140");
 static_assert(__builtin_offsetof(Grid, key_lamp) == 100, "Grid.key_lamp: std140");
+static_assert(__builtin_offsetof(Grid, decals) == 104, "Grid.decals: std140");
+static_assert(__builtin_offsetof(Grid, decal_base) == 108, "Grid.decal_base: std140");
+static_assert(__builtin_offsetof(Grid, decal_words) == 112, "Grid.decal_words: std140");
 
 struct Weather {
     int fog;
@@ -280,7 +286,7 @@ struct CameraBlock {
     ShadowCascades cascades;
     Grid grid;
 };
-static_assert(sizeof(CameraBlock) == 704, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 720, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 static_assert(__builtin_offsetof(CameraBlock, cascades) == 272, "CameraBlock.cascades: std140");
 static_assert(__builtin_offsetof(CameraBlock, grid) == 592, "CameraBlock.grid: std140");

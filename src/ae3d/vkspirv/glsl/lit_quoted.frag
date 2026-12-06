@@ -171,6 +171,9 @@ struct Grid {
     mat4 view_projection;
     int lamp_base;
     int key_lamp;
+    int decals;
+    int decal_base;
+    int decal_words;
 };
 struct Weather {
     int fog;
@@ -206,12 +209,12 @@ layout(set = 0, binding = 1) uniform sampler2D colour_map;
 layout(set = 1, binding = 1) uniform sampler2D shadow_map;
 layout(set = 1, binding = 4) uniform sampler2D lamp_shadow_map;
 layout(set = 2, binding = 3) uniform sampler2D sky_irradiance;
-layout(set = 0, binding = 14) uniform sampler2DArray layer_albedo;
-layout(set = 0, binding = 15) uniform sampler2DArray layer_normal;
+layout(set = 0, binding = 14) uniform sampler2DArray layer_maps;
 layout(set = 0, binding = 4) uniform sampler2D scene_depth;
 layout(set = 0, binding = 3) uniform sampler2D normal_map;
 layout(set = 0, binding = 9) uniform sampler2D damage_mask;
 layout(set = 0, binding = 12) uniform sampler2D surface_map;
+layout(set = 1, binding = 9) uniform sampler2DArray decal_maps;
 layout(set = 1, binding = 5) uniform sampler2D occlusion_map;
 layout(set = 2, binding = 1) uniform sampler2D sky_light;
 layout(set = 2, binding = 2) uniform sampler2D brdf_lut;
@@ -274,6 +277,12 @@ struct Frame {
 struct MappedNormal {
     vec3 normal;
     float variance;
+};
+
+struct DecalSurface {
+    vec3 albedo;
+    vec3 normal;
+    float rough;
 };
 
 struct DirectLight {
@@ -664,20 +673,20 @@ Hex ae3d_shaders_lit_hex_setup_at(vec2 uv, vec2 dx, vec2 dy, float rotation) {
 
 vec4 ae3d_shaders_lit_layer_colour(float layer, int mode, vec2 dx, vec2 dy, Tri tri, TriGrad tg, float s) {
     if (mode == 2) {
-        return textureGrad(layer_albedo, vec3((tri.x * s), layer), (tg.xdx * s), (tg.xdy * s)) * tri.weights.x + textureGrad(layer_albedo, vec3((tri.y * s), layer), (tg.ydx * s), (tg.ydy * s)) * tri.weights.y + textureGrad(layer_albedo, vec3((tri.z * s), layer), (tg.zdx * s), (tg.zdy * s)) * tri.weights.z;
+        return textureGrad(layer_maps, vec3((tri.x * s), layer), (tg.xdx * s), (tg.xdy * s)) * tri.weights.x + textureGrad(layer_maps, vec3((tri.y * s), layer), (tg.ydx * s), (tg.ydy * s)) * tri.weights.y + textureGrad(layer_maps, vec3((tri.z * s), layer), (tg.zdx * s), (tg.zdy * s)) * tri.weights.z;
     }
     if (mode == 1) {
         Hex hx = ae3d_shaders_lit_hex_setup_at(fragTexCoord * s, dx * s, dy * s, material.tile_rotation);
-        vec4 c0 = textureGrad(layer_albedo, vec3(hx.uv0, layer), (hx.turn0 * hx.dx), (hx.turn0 * hx.dy));
-        vec4 c1 = textureGrad(layer_albedo, vec3(hx.uv1, layer), (hx.turn1 * hx.dx), (hx.turn1 * hx.dy));
-        vec4 c2 = textureGrad(layer_albedo, vec3(hx.uv2, layer), (hx.turn2 * hx.dx), (hx.turn2 * hx.dy));
+        vec4 c0 = textureGrad(layer_maps, vec3(hx.uv0, layer), (hx.turn0 * hx.dx), (hx.turn0 * hx.dy));
+        vec4 c1 = textureGrad(layer_maps, vec3(hx.uv1, layer), (hx.turn1 * hx.dx), (hx.turn1 * hx.dy));
+        vec4 c2 = textureGrad(layer_maps, vec3(hx.uv2, layer), (hx.turn2 * hx.dx), (hx.turn2 * hx.dy));
         vec3 luma = vec3(0.299, 0.587, 0.114);
         vec3 bright = mix(vec3(1.0), vec3(dot(c0.rgb, luma), dot(c1.rgb, luma), dot(c2.rgb, luma)), 0.6);
         vec3 w0 = bright * pow(hx.weights, vec3(7.0));
         vec3 w = w0 / max(w0.x + w0.y + w0.z, 1e-6);
         return c0 * w.x + c1 * w.y + c2 * w.z;
     }
-    return textureGrad(layer_albedo, vec3((fragTexCoord * s), layer), (dx * s), (dy * s));
+    return textureGrad(layer_maps, vec3((fragTexCoord * s), layer), (dx * s), (dy * s));
 }
 
 vec4 ae3d_shaders_lit_layer_share(vec4 splat, vec4 heights) {
@@ -695,9 +704,9 @@ vec4 ae3d_shaders_lit_layer_share(vec4 splat, vec4 heights) {
 
 vec4 ae3d_shaders_lit_layer_normal(float layer, int mode, vec3 n, float strength, vec2 dx, vec2 dy, Tri tri, TriGrad tg, float s) {
     if (mode == 2) {
-        vec3 tx0 = textureGrad(layer_normal, vec3((tri.x * s), layer), (tg.xdx * s), (tg.xdy * s)).xyz * 2.0 - vec3(1.0);
-        vec3 ty0 = textureGrad(layer_normal, vec3((tri.y * s), layer), (tg.ydx * s), (tg.ydy * s)).xyz * 2.0 - vec3(1.0);
-        vec3 tz0 = textureGrad(layer_normal, vec3((tri.z * s), layer), (tg.zdx * s), (tg.zdy * s)).xyz * 2.0 - vec3(1.0);
+        vec3 tx0 = textureGrad(layer_maps, vec3((tri.x * s), layer), (tg.xdx * s), (tg.xdy * s)).xyz * 2.0 - vec3(1.0);
+        vec3 ty0 = textureGrad(layer_maps, vec3((tri.y * s), layer), (tg.ydx * s), (tg.ydy * s)).xyz * 2.0 - vec3(1.0);
+        vec3 tz0 = textureGrad(layer_maps, vec3((tri.z * s), layer), (tg.zdx * s), (tg.zdy * s)).xyz * 2.0 - vec3(1.0);
         float len = length(tx0) * tri.weights.x + length(ty0) * tri.weights.y + length(tz0) * tri.weights.z;
         vec3 tx = vec3(tx0.xy * strength + n.zy, abs(tx0.z) * n.x);
         vec3 ty = vec3(ty0.xy * strength + n.xz, abs(ty0.z) * n.y);
@@ -708,13 +717,13 @@ vec4 ae3d_shaders_lit_layer_normal(float layer, int mode, vec3 n, float strength
         Hex hx = ae3d_shaders_lit_hex_setup_at(fragTexCoord * s, dx * s, dy * s, material.tile_rotation);
         vec3 hw0 = pow(hx.weights, vec3(7.0));
         vec3 hw = hw0 / max(hw0.x + hw0.y + hw0.z, 1e-6);
-        vec3 s0 = textureGrad(layer_normal, vec3(hx.uv0, layer), (hx.turn0 * hx.dx), (hx.turn0 * hx.dy)).xyz * 2.0 - vec3(1.0);
-        vec3 s1 = textureGrad(layer_normal, vec3(hx.uv1, layer), (hx.turn1 * hx.dx), (hx.turn1 * hx.dy)).xyz * 2.0 - vec3(1.0);
-        vec3 s2 = textureGrad(layer_normal, vec3(hx.uv2, layer), (hx.turn2 * hx.dx), (hx.turn2 * hx.dy)).xyz * 2.0 - vec3(1.0);
+        vec3 s0 = textureGrad(layer_maps, vec3(hx.uv0, layer), (hx.turn0 * hx.dx), (hx.turn0 * hx.dy)).xyz * 2.0 - vec3(1.0);
+        vec3 s1 = textureGrad(layer_maps, vec3(hx.uv1, layer), (hx.turn1 * hx.dx), (hx.turn1 * hx.dy)).xyz * 2.0 - vec3(1.0);
+        vec3 s2 = textureGrad(layer_maps, vec3(hx.uv2, layer), (hx.turn2 * hx.dx), (hx.turn2 * hx.dy)).xyz * 2.0 - vec3(1.0);
         vec3 h = vec3((transpose(hx.turn0) * s0.xy), s0.z) * hw.x + vec3((transpose(hx.turn1) * s1.xy), s1.z) * hw.y + vec3((transpose(hx.turn2) * s2.xy), s2.z) * hw.z;
         return vec4(vec3(h.xy * strength, h.z), length(h));
     }
-    vec3 t = textureGrad(layer_normal, vec3((fragTexCoord * s), layer), (dx * s), (dy * s)).xyz * 2.0 - vec3(1.0);
+    vec3 t = textureGrad(layer_maps, vec3((fragTexCoord * s), layer), (dx * s), (dy * s)).xyz * 2.0 - vec3(1.0);
     return vec4(vec3(t.xy * strength, t.z), length(t));
 }
 
@@ -750,16 +759,16 @@ Ground ae3d_shaders_lit_ground(int mode, vec3 n, float strength) {
     vec4 w = ae3d_shaders_lit_layer_share(w0, vec4(vec3(a0.w, a1.w, a2.w), a3.w));
     vec4 nt = vec4(0.0);
     if (w.x > 0.002) {
-        nt = nt + ae3d_shaders_lit_layer_normal(0.0, mode, n, strength, dx, dy, tri, tg, s.x) * w.x;
+        nt = nt + ae3d_shaders_lit_layer_normal(4.0, mode, n, strength, dx, dy, tri, tg, s.x) * w.x;
     }
     if (w.y > 0.002) {
-        nt = nt + ae3d_shaders_lit_layer_normal(1.0, mode, n, strength, dx, dy, tri, tg, s.y) * w.y;
+        nt = nt + ae3d_shaders_lit_layer_normal(5.0, mode, n, strength, dx, dy, tri, tg, s.y) * w.y;
     }
     if (w.z > 0.002) {
-        nt = nt + ae3d_shaders_lit_layer_normal(2.0, mode, n, strength, dx, dy, tri, tg, s.z) * w.z;
+        nt = nt + ae3d_shaders_lit_layer_normal(6.0, mode, n, strength, dx, dy, tri, tg, s.z) * w.z;
     }
     if (w.w > 0.002) {
-        nt = nt + ae3d_shaders_lit_layer_normal(3.0, mode, n, strength, dx, dy, tri, tg, s.w) * w.w;
+        nt = nt + ae3d_shaders_lit_layer_normal(7.0, mode, n, strength, dx, dy, tri, tg, s.w) * w.w;
     }
     vec4 colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w;
     return Ground(vec4(colour.rgb, 1.0), nt.xyz, material.layer_roughness.x * w.x + material.layer_roughness.y * w.y + material.layer_roughness.z * w.z + material.layer_roughness.w * w.w, ae3d_shaders_lit_toksvig(nt.w, strength));
@@ -951,6 +960,46 @@ float ae3d_shaders_lit_turbulence(vec3 p, int octaves) {
         frequency = frequency * 2.0;
     }
     return value / most;
+}
+
+DecalSurface ae3d_shaders_lit_lay_decals(vec3 dpdx, vec3 dpdy, vec3 facing, vec3 albedo, vec3 norm, float rough, int first, int count) {
+    vec3 laid_albedo = albedo;
+    vec3 laid_normal = norm;
+    float laid_rough = rough;
+    for (int dk = 0; dk < count; dk += 1) {
+        int di = grid.decal_base + int((cluster_words[(first + dk)] + 0.5)) * 5;
+        vec4 da = cluster_lights[di];
+        vec4 dx = cluster_lights[(di + 1)];
+        vec4 dy = cluster_lights[(di + 2)];
+        vec4 dz = cluster_lights[(di + 3)];
+        vec4 de = cluster_lights[(di + 4)];
+        vec3 rel = FragPos - da.xyz;
+        vec3 local = vec3(dot(dx.xyz, rel), dot(dy.xyz, rel), dot(dz.xyz, rel));
+        vec3 reach = abs(local);
+        if (reach.x > 1.0 || reach.y > 1.0 || reach.z > 1.0) {
+            continue;
+        }
+        vec3 up = normalize(dy.xyz);
+        float turned = smoothstep(de.y, de.x, dot(facing, up));
+        float deep = 1.0 - smoothstep(0.9, 1.0, reach.y);
+        vec2 uv = vec2(local.x, local.z) * 0.5 + vec2(0.5);
+        vec2 uv_dx = vec2(dot(dx.xyz, dpdx), dot(dz.xyz, dpdx)) * 0.5;
+        vec2 uv_dy = vec2(dot(dx.xyz, dpdy), dot(dz.xyz, dpdy)) * 0.5;
+        vec4 picture = textureGrad(decal_maps, vec3(uv, dx.w), uv_dx, uv_dy);
+        float cover = clamp(picture.w * dz.w * turned * deep, 0.0, 1.0);
+        if (cover <= 0.0) {
+            continue;
+        }
+        laid_albedo = mix(laid_albedo, picture.rgb, cover);
+        if (dy.w >= 0.0) {
+            vec3 bump = textureGrad(decal_maps, vec3(uv, dy.w), uv_dx, uv_dy).xyz * 2.0 - vec3(1.0);
+            laid_normal = normalize(laid_normal + (normalize(dx.xyz) * bump.x + normalize(dz.xyz) * bump.y) * cover);
+        }
+        if (de.z >= 0.0) {
+            laid_rough = mix(laid_rough, de.z, cover);
+        }
+    }
+    return DecalSurface(laid_albedo, laid_normal, laid_rough);
 }
 
 float ae3d_shaders_lit_ground_cloud_shadow(vec3 world_pos, vec2 drift) {
@@ -1460,6 +1509,15 @@ void main() {
     }
     if (material.layers > 0) {
         rough = rough * gr.rough;
+    }
+    vec3 decal_dpdx = dFdx(FragPos);
+    vec3 decal_dpdy = dFdy(FragPos);
+    if (grid.decals > 0 && grid.dims.w > 0.5) {
+        int decal_cell = ae3d_shaders_lit_cluster_of(FragPos);
+        DecalSurface laid = ae3d_shaders_lit_lay_decals(decal_dpdx, decal_dpdy, normalize(Normal), albedo6, norm, rough, grid.decal_words + int((cluster_words[(grid.decal_words + decal_cell * 2)] + 0.5)), int((cluster_words[(grid.decal_words + decal_cell * 2 + 1)] + 0.5)));
+        albedo6 = laid.albedo;
+        norm = laid.normal;
+        rough = laid.rough;
     }
     vec3 f0a = vec3(0.04) * material.specular;
     vec3 f0 = f0a;

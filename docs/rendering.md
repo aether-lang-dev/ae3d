@@ -1571,10 +1571,15 @@ in one mesh and one draw:
 - The material's triplanar mapping and hex tile-breakup (#737) apply to
   every layer, and its variation and detail to the result.
 
-The layers are two array textures, the colours (sRGB) and the normals
-(linear), each layer at the largest layer's size (smaller ones resampled
-to it, wrapping as they repeat), at bindings 14 and 15 of the draw set.
-Two materials naming the same layers share the arrays. The pixel shader
+The layers are one sRGB array texture at binding 14 of the draw set: the
+colours in layers 0 to 3 and the normal maps in 4 to 7, each layer at the
+largest layer's size (smaller ones resampled to it, wrapping as they
+repeat). The normal maps are encoded for the sRGB read
+(`picture.encode_for_srgb`: each byte becomes the sRGB byte that reads
+back nearest it, within about a byte), so the sampler hands back what the
+file held; one array in place of two keeps the scene's pixel shader within
+the 16 samplers a stage of a Metal device takes. Two materials naming the
+same layers share the array. The pixel shader
 reads a layer only where the weights give it any, at the gradients of the
 quad's UV (`texture_layer_grad`): a two-layer border costs two layers'
 reads, not four. `tests/test_ground_layers.ae` covers:
@@ -1590,6 +1595,54 @@ reads, not four. `tests/test_ground_layers.ae` covers:
 A scene file keeps a material's layers and blend depth, and the mesh file
 of a generated mesh (a terrain) keeps its second UV, colours and layer
 weights, so a saved ground comes back painted.
+
+### Decals: pictures laid on whatever lies under them (#1116, Vulkan)
+
+Dirt round a building's foot, a worn path, scorch after a fire, rubber on
+a racing line. A decal is a box in the world (`ae3d.decals`):
+
+- `decals.decal_new(colour, normal, position, rotation, size)` makes one:
+  its colour picture (the alpha its coverage), a normal map in the box's
+  frame or "", its box's centre, turn and whole size. The picture is
+  projected down the box's y axis onto every opaque surface inside it, so
+  a decal follows a slope, a kerb or a step where a flat mesh laid on the
+  ground floats over a dip and cuts into a rise.
+- `set_place`, `set_opacity`, `set_roughness` (the roughness it lays where
+  it covers, below 0 to keep the surface's) and `set_angle_fade(start,
+  end)`: the decal is whole on surfaces turned up to `start` degrees from
+  its up and gone past `end` (60 to 80 by default), so a decal laid on a
+  floor does not smear down the sides of a step. It also fades over the
+  last tenth of its box's depth.
+- `engine_add_decal(e, d)` lays it, over the decals added before it;
+  `engine_remove_decal` takes it off. The decal stays the caller's, and a
+  change to it shows from the next frame.
+
+Decals are clustered as id's Doom (2016) has them, not drawn as geometry:
+each frame every decal is listed in the cells of the view its box's
+sphere reaches, on the same cells as the lamps' (a second `LightGrid` over
+the same camera, `lightgrid.build_records`), and the scene's pixel shader
+walks its cell's decals before it lights the pixel (`lay_decals`). A
+decal's colour, normal and roughness become the surface's, so it is lit,
+shadowed, fogged and reflected as the surface is, with no second pass, no
+sorting and no depth fighting. Its records (five vec4s each: centre and
+radius, then each axis over its half size with its layers, opacity, the
+fade's cosines and roughness) and its cells' lists ride in the lamps'
+storage buffers after the lamps' own (`decalBase`, `decalWords`), so
+decals bind nothing more than their pictures: one sRGB array at binding 9
+of the camera set, a layer a picture however many decals use it, normal
+maps encoded for it as the ground's layers are. The array is made again
+only when a picture is added.
+
+`tests/test_decals.ae` covers:
+- the set: pictures shared by path, normal maps flagged, the records as
+  the shader reads them;
+- a decal colouring the surface inside its box and leaving what is outside
+  as it was;
+- half opacity between the surface and the picture;
+- a later decal over an earlier one;
+- the angle fade (turned 50 degrees it lays its picture, 85 none);
+- a normal map turning the surface toward the sun;
+- the frame as it was once every decal is taken off.
 
 ### Cutouts: glTF's alphaMode, and their shadows
 
