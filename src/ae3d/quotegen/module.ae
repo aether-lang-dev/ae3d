@@ -30,6 +30,7 @@
 // which glslang made them.
 
 import std.os
+import std.quote
 import std.list
 import std.string
 import std.strbuilder
@@ -40,7 +41,7 @@ import ae3d.blob
 import ae3d.gpu
 import ae3d.gpu (GpuShader)
 
-exports (QuoteGen, begin, add, add_pair, finish)
+exports (QuoteGen, begin, add, add_pair, add_kernel, finish, NativeGen, native_begin, native_add, native_add_pair, native_finish)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
@@ -82,7 +83,7 @@ begin(path: string, about: string) -> *QuoteGen {
     // ae3d.gpu whole as well as the one name: a module reached only by
     // selective imports had its own imports left out before Aether 0.946.0,
     // and ae3d.gpu's std.string with them
-    strbuilder.append(g.body, "import ae3d.gpu\nimport ae3d.gpu (QuotedSpirv)\n\nEXPORTS_HERE\n\n")
+    strbuilder.append(g.body, "import ae3d.gpu\nimport ae3d.gpu (QuotedSpirv, QuotedKernel)\n\nEXPORTS_HERE\n\n")
     strbuilder.append(g.body, "extern malloc(size: long) -> ptr\nextern memcpy(dst: ptr, src: ptr, n: long) -> ptr\n")
     return g
 }
@@ -194,6 +195,42 @@ add_pair(g: *QuoteGen, name: string, vs: *GpuShader, ps: *GpuShader) {
     gpu.shader_free(ps)
 }
 
+// A kernel (ae3d.gpu's kernel, which it frees) into the module as
+// `<name>()`, a *QuotedKernel: its compute shader's SPIR-V, for
+// ae3d.vkcompute, and the hash of its tree.
+add_kernel(g: *QuoteGen, name: string, s: *GpuShader) {
+    if g == null || s == null { return }
+    text = gpu.emit_kernel_glsl(s, gpu.VULKAN)
+    if text == "" {
+        println("quotegen: ${name}: ${gpu.last_error()}")
+        g.failed = g.failed + 1
+        gpu.shader_free(s)
+        return
+    }
+    size = calloc(1, 4) as int[]
+    words_of = compiled(g, name, "comp", text, size)
+    if words_of == null {
+        g.failed = g.failed + 1
+    } else {
+        b = g.body
+        strbuilder.append(b, "\nvar g_${name}: ptr = null\n\n")
+        strbuilder.append(b, "// ${gpu.shader_name(s)}: its compute shader, ${size[0]} bytes.\n")
+        strbuilder.append(b, "${name}() -> *QuotedKernel {\n    if g_${name} != null { return g_${name} as *QuotedKernel }\n")
+        strbuilder.append(b, "    c = [\n")
+        words(b, words_of, size[0])
+        strbuilder.append(b, "    ]\n    q = malloc(sizeof(QuotedKernel) as long) as *QuotedKernel\n")
+        strbuilder.append(b, "    q.words = malloc(${size[0]} as long)\n    _c = memcpy(q.words, c, ${size[0]} as long)\n")
+        strbuilder.append(b, "    q.bytes = ${size[0]}\n    q.hash = ${gpu.shader_hash(s)}\n")
+        strbuilder.append(b, "    g_${name} = q as ptr\n    return q\n}\n")
+        if g.count > 0 { strbuilder.append(g.names, ", ") }
+        strbuilder.append(g.names, name)
+        g.count = g.count + 1
+        blob.free_bytes(words_of)
+    }
+    free(size as ptr)
+    gpu.shader_free(s)
+}
+
 // The two stages' GLSL compiled, and the module's function for them written.
 fn written(g: *QuoteGen, name: string, about: string, vert_text: string, frag_text: string, hash: long) {
     vsize = calloc(1, 4) as int[]
@@ -239,5 +276,657 @@ finish(g: *QuoteGen) -> int {
     text = string.replace_all(strbuilder.finish(g.body), "EXPORTS_HERE", "exports (${strbuilder.finish(g.names)})")
     if !write_text(g.path, text) { return 1 }
     println("quotegen: ${g.path}: ${g.count} pass(es)")
+    return 0
+}
+
+// ---- the same quote, native on the CPU ----
+//
+// A quoted shader is Aether to begin with, and ae3d.shaderlib's functions
+// are the GLSL built-ins written in Aether, so a quote written back out as
+// Aether is an ordinary function the program compiles with itself: one
+// source, run on the GPU as SPIR-V and on the CPU as native code, where
+// gpu.cpu_run walks the tree a node at a time. As a GPU and cpu_run do,
+// the native code works in singles: Aether's `float` is a double, so each
+// scalar float a node makes, an operation's, a call's or a literal's, is
+// rounded to a single as it is made (f32r), and so are the float captures
+// and parameters as they come in; the vectors are lanes of singles
+// already. A hash of sin, as noise is made, takes the last bit of that
+// rounding a long way, so without it a native frame is not the GPU's.
+//
+// A generator beside the program writes the module, as for the SPIR-V:
+//
+//     g = quotegen.native_begin("field_native.ae", "Surface's field")
+//     quotegen.native_add(g, "field_cpu", field.field(...))
+//     os.exit(quotegen.native_finish(g))
+//
+// and the program calls `field_native.field_cpu(captures..., params...)`,
+// the quote's captures first, in the order the tree has them, then its own
+// parameters. The values a capture had when the generator ran are not
+// kept: the program passes the ones it has. The quote's helpers (its
+// @quotable functions) are written into the module from their trees too,
+// each once, by the same rule.
+
+struct NativeGen {
+    path: string        // the module written
+    body: ptr           // *strbuilder: the module's functions
+    names: ptr          // *strbuilder: their names, for the exports
+    helpers: string     // the helpers written, ",name," each
+    count: int
+    failed: int
+    pairs: int          // pairs added: the module imports ae3d.cpucanvas
+}
+
+native_begin(path: string, about: string) -> *NativeGen {
+    g = calloc(1, sizeof(NativeGen)) as *NativeGen
+    g.path = path
+    g.body = strbuilder.new(65536)
+    g.names = strbuilder.new(256)
+    g.helpers = ","
+    strbuilder.append(g.body, "// ${about}: its quoted shaders as native Aether, GENERATED by ae3d.quotegen.\n")
+    strbuilder.append(g.body, "// Do not edit: run the generator again after the shaders change.\n\n")
+    strbuilder.append(g.body, "import std.quote\nimport ae3d.gpu\nimport ae3d.gpu (GpuShader)\nimport ae3d.shaderlib (*)\nIMPORTS_HERE\nEXPORTS_HERE\n\n")
+    strbuilder.append(g.body, "// a float as a single holds it, as a GPU makes each one\n")
+    strbuilder.append(g.body, "f32r(x: float) -> float { return (x as f32) as float }\n")
+    return g
+}
+
+fn npad(depth: int) -> string {
+    s = ""
+    i = 0
+    while i < depth {
+        s = "${s}    "
+        i = i + 1
+    }
+    return s
+}
+
+// A scalar float made by this node is rounded to a single: a float's, and
+// an f32's (a vector's lane times a literal is otherwise made in double).
+fn rounds(n: quote.Node) -> bool { return quote.type_of(n) == "float" || quote.type_of(n) == "f32" }
+
+fn nargs(n: quote.Node) -> string {
+    s = ""
+    i = 0
+    while i < quote.child_count(n) {
+        if i > 0 { s = "${s}, " }
+        s = "${s}${nexpr(quote.child(n, i))}"
+        i = i + 1
+    }
+    return s
+}
+
+// Every operand parenthesised: the source is generated, not read.
+fn nexpr(n: quote.Node) -> string {
+    k = quote.kind(n)
+    if k == quote.LIT {
+        if rounds(n) { return "f32r(${quote.lit(n)})" }
+        return quote.lit(n)
+    }
+    if k == quote.LOCAL || k == quote.CAPTURE {
+        if g_flat != "" && k == quote.LOCAL && quote.name(n) == g_flat {
+            g_native_error = "${g_flat} is handed on whole; a pair's native code takes its fields one at a time"
+        }
+        return quote.name(n)
+    }
+    if k == quote.UNARY {
+        e = "${quote.op(n)}(${nexpr(quote.child(n, 0))})"
+        if rounds(n) { return "f32r(${e})" }
+        return e
+    }
+    if k == quote.BINARY {
+        e = "(${nexpr(quote.child(n, 0))}) ${quote.op(n)} (${nexpr(quote.child(n, 1))})"
+        if rounds(n) { return "f32r(${e})" }
+        return "(${e})"
+    }
+    if k == quote.CHOOSE {
+        return "(if (${nexpr(quote.child(n, 0))}) { ${nexpr(quote.child(n, 1))} } else { ${nexpr(quote.child(n, 2))} })"
+    }
+    if k == quote.CALL && g_stage == 2 && quote.name(n) == "frag_coord" { return "vec2(frag_x, frag_y)" }
+    if k == quote.CALL && g_stage == 1 && quote.name(n) == "vertex_index" { return "vertex_at" }
+    if k == quote.CALL && g_stage != 0 && (quote.name(n) == "discard" || quote.name(n) == "discarded" ||
+                                           quote.name(n) == "set_frag_coord" || quote.name(n) == "set_vertex_index") {
+        g_native_error = "${quote.name(n)}() in a pair's ${stage_name()} shader where native code does not take it"
+        return "0"
+    }
+    if k == quote.CALL || k == quote.HELPER_CALL {
+        e = "${quote.name(n)}(${nargs(n)})"
+        if rounds(n) { return "f32r(${e})" }
+        return e
+    }
+    if k == quote.FIELD {
+        b = quote.child(n, 0)
+        // a pair's struct parameter read a field at a time: each field a
+        // parameter of its own
+        if g_flat != "" && quote.kind(b) == quote.LOCAL && quote.name(b) == g_flat { return "${g_flat}_${quote.name(n)}" }
+        return "(${nexpr(b)}).${quote.name(n)}"
+    }
+    if k == quote.INDEX { return "(${nexpr(quote.child(n, 0))})[${nexpr(quote.child(n, 1))}]" }
+    if k == quote.MAKE {
+        s = "${quote.type_of(n)} {"
+        i = 0
+        while i < quote.child_count(n) {
+            f = quote.child(n, i)
+            if i > 0 { s = "${s}," }
+            s = "${s} ${quote.name(f)}: ${nexpr(quote.child(f, 0))}"
+            i = i + 1
+        }
+        return "${s} }"
+    }
+    g_native_error = "a ${quote.kind_name(k)} node, which native code does not take yet"
+    return "0"
+}
+
+var g_native_error = ""
+// While a pair is written: the struct parameter read a field at a time, and
+// which shader (1 the vertex shader, 2 the pixel shader; 0 neither).
+var g_flat = ""
+var g_stage = 0
+// The vertex shader's varyings as it returns them: ",name:type:offset," each.
+var g_layout = ","
+
+fn stage_name() -> string {
+    if g_stage == 1 { return "vertex" }
+    return "pixel"
+}
+
+fn nclause(n: quote.Node) -> string {
+    k = quote.kind(n)
+    if k == quote.LET { return "${quote.name(n)} = ${nexpr(quote.child(n, 0))}" }
+    if k == quote.ASSIGN {
+        // a compound assignment written out, so its result is rounded too
+        o = quote.op(n)
+        target = nexpr(quote.child(n, 0))
+        v = nexpr(quote.child(n, 1))
+        if o != "=" && rounds(quote.child(n, 0)) {
+            return "${target} = f32r((${target}) ${string.substring(o, 0, string.length(o) - 1)} (${v}))"
+        }
+        return "${target} ${o} ${v}"
+    }
+    if k == quote.EXPR { return nexpr(quote.child(n, 0)) }
+    return nexpr(n)
+}
+
+fn nblock(n: quote.Node, depth: int) -> string {
+    s = "{\n"
+    i = 0
+    while i < quote.child_count(n) {
+        s = "${s}${nstmt(quote.child(n, i), depth + 1)}"
+        i = i + 1
+    }
+    return "${s}${npad(depth)}}"
+}
+
+fn nstmt(n: quote.Node, depth: int) -> string {
+    ind = npad(depth)
+    k = quote.kind(n)
+    if g_stage == 2 && k == quote.EXPR && quote.kind(quote.child(n, 0)) == quote.CALL && quote.name(quote.child(n, 0)) == "discard" {
+        // the pixel discarded: said, and the rest of the shader not run
+        return "${ind}ints_set(kill, 0, 1)\n${ind}return\n"
+    }
+    if g_stage == 2 && k == quote.RETURN && quote.child_count(n) == 1 {
+        // its colour into `out`
+        c = nexpr(quote.child(n, 0))
+        return "${ind}_c = ${c}\n${ind}floats_set(out, 0, _c.x)\n${ind}floats_set(out, 1, _c.y)\n${ind}floats_set(out, 2, _c.z)\n${ind}floats_set(out, 3, _c.w)\n${ind}return\n"
+    }
+    if g_stage == 1 && k == quote.RETURN && quote.child_count(n) == 1 {
+        return vertex_return(quote.child(n, 0), ind)
+    }
+    if k == quote.LET || k == quote.ASSIGN || k == quote.EXPR { return "${ind}${nclause(n)}\n" }
+    if k == quote.RETURN {
+        if quote.child_count(n) == 0 { return "${ind}return\n" }
+        return "${ind}return ${nexpr(quote.child(n, 0))}\n"
+    }
+    if k == quote.BREAK { return "${ind}break\n" }
+    if k == quote.CONTINUE { return "${ind}continue\n" }
+    if k == quote.BLOCK { return "${ind}${nblock(n, depth)}\n" }
+    if k == quote.IF { return "${ind}${nif(n, depth)}\n" }
+    if k == quote.WHILE {
+        return "${ind}while ${nexpr(quote.child(n, 0))} ${nblock(quote.child(n, 1), depth)}\n"
+    }
+    if k == quote.FOR {
+        h = "for (${nclause(quote.child(n, 0))}; ${nexpr(quote.child(n, 1))}; ${nclause(quote.child(n, 2))})"
+        return "${ind}${h} ${nblock(quote.child(n, 3), depth)}\n"
+    }
+    g_native_error = "a ${quote.kind_name(k)} statement, which native code does not take yet"
+    return ""
+}
+
+fn nif(n: quote.Node, depth: int) -> string {
+    s = "if ${nexpr(quote.child(n, 0))} ${nblock(quote.child(n, 1), depth)}"
+    if quote.child_count(n) > 2 {
+        e = quote.child(n, 2)
+        if quote.kind(e) == quote.IF { return "${s} else ${nif(e, depth)}" }
+        return "${s} else ${nblock(e, depth)}"
+    }
+    return s
+}
+
+// A function of `name`, its parameters `params` ("a: T, ..."), the float
+// ones among `floats` rounded as they come in, its return type `ret`, its
+// body the tree's.
+fn nfunction(b: ptr, name: string, params: string, floats: ptr, ret: string, body: quote.Node) {
+    arrow = ""
+    if ret != "" && ret != "void" { arrow = " -> ${ret}" }
+    strbuilder.append(b, "${name}(${params})${arrow} {\n")
+    strbuilder.append(b, strbuilder.finish(floats))
+    inner = nblock(body, 0)
+    // the block's own braces off: its statements are the function's
+    strbuilder.append(b, string.substring(inner, 2, string.length(inner) - 1))
+    strbuilder.append(b, "}\n")
+}
+
+// A tree's parameters (and captures first, for the quote itself) as a
+// parameter list, the float ones rounded as they come in.
+fn nparam(params: ptr, floats: ptr, first: bool, name: string, typ: string) {
+    if !first { strbuilder.append(params, ", ") }
+    strbuilder.append(params, "${name}: ${typ}")
+    if typ == "float" { strbuilder.append(floats, "    ${name} = f32r(${name})\n") }
+}
+
+// The quote's helpers (its @quotable functions) into the module, each once.
+fn native_helpers(g: *NativeGen, s: *GpuShader) {
+    t = gpu.shader_tree(s)
+    b = g.body
+    h = 0
+    while h < quote.helper_count(t) {
+        ht = quote.helper(t, h)
+        hn = quote.function_name(ht)
+        mark = ",${hn},"
+        if string.index_of(g.helpers, mark) < 0 {
+            g.helpers = "${g.helpers}${hn},"
+            hp = strbuilder.new(256)
+            hf = strbuilder.new(256)
+            j = 0
+            while j < quote.param_count(ht) {
+                nparam(hp, hf, j == 0, quote.param_name(ht, j), quote.param_type(ht, j))
+                j = j + 1
+            }
+            strbuilder.append(b, "\n// ${gpu.shader_name(s)}'s helper ${hn}\n")
+            nfunction(b, hn, strbuilder.finish(hp), hf, quote.return_type(ht), quote.body(ht))
+        }
+        h = h + 1
+    }
+}
+
+// The quoted shader `s` (which it frees) into the module as `<name>`: its
+// captures, then its parameters, its body the quote's, every scalar float
+// a single; its helpers before it, each once. Its hash is `<name>_hash()`,
+// to hold the module to the shader it was made from as the SPIR-V is.
+native_add(g: *NativeGen, name: string, s: *GpuShader) {
+    if g == null || s == null { return }
+    t = gpu.shader_tree(s)
+    g_native_error = ""
+    b = g.body
+    native_helpers(g, s)
+    params = strbuilder.new(256)
+    floats = strbuilder.new(256)
+    k = 0
+    while k < quote.capture_count(t) {
+        c = quote.capture(t, k)
+        nparam(params, floats, k == 0, quote.capture_name(c), quote.capture_type(c))
+        k = k + 1
+    }
+    j = 0
+    while j < quote.param_count(t) {
+        nparam(params, floats, k + j == 0, quote.param_name(t, j), quote.param_type(t, j))
+        j = j + 1
+    }
+    strbuilder.append(b, "\n// ${gpu.shader_name(s)}, natively\n")
+    nfunction(b, name, strbuilder.finish(params), floats, quote.return_type(t), quote.body(t))
+    strbuilder.append(b, "\n${name}_hash() -> long { return ${gpu.shader_hash(s)} }\n")
+    // A kernel's run: its captures read from the kernel `k` as the GPU and
+    // cpu_run read them (their cells), then each index of the range;
+    // false, and nothing run, when `k` is not of the tree this was made of.
+    if gpu.is_kernel(s) && quote.param_count(t) == 1 && quote.param_type(t, 0) == "int" {
+        args = strbuilder.new(256)
+        reads = strbuilder.new(1024)
+        k = 0
+        while k < quote.capture_count(t) {
+            c = quote.capture(t, k)
+            ty = quote.capture_type(c)
+            v = "c${k}"
+            if ty == "int" {
+                strbuilder.append(reads, "    ${v} = quote.get_int(quote.capture(t, ${k}))\n")
+            } else if ty == "float" {
+                strbuilder.append(reads, "    ${v} = quote.get_float(quote.capture(t, ${k}))\n")
+            } else if ty == "Floats" {
+                strbuilder.append(reads, "    p${k} = quote.cell(quote.capture(t, ${k})) as *Floats\n    ${v} = floats_of(p${k}.data, p${k}.count)\n")
+            } else if ty == "Ints" {
+                strbuilder.append(reads, "    p${k} = quote.cell(quote.capture(t, ${k})) as *Ints\n    ${v} = ints_of(p${k}.data, p${k}.count)\n")
+            } else {
+                g_native_error = "${name}: a kernel's capture of ${ty} is not read by its run"
+            }
+            strbuilder.append(args, "${v}, ")
+            k = k + 1
+        }
+        strbuilder.append(b, "\n// ${gpu.shader_name(s)} run natively for each index from `from` to `to`, its\n")
+        strbuilder.append(b, "// captures as kernel `k` has them now\n")
+        strbuilder.append(b, "${name}_run(k: *GpuShader, from: int, to: int) -> bool {\n")
+        strbuilder.append(b, "    if gpu.shader_hash(k) != ${gpu.shader_hash(s)} { return false }\n")
+        strbuilder.append(b, "    t = gpu.shader_tree(k)\n")
+        strbuilder.append(b, strbuilder.finish(reads))
+        strbuilder.append(b, "    i = from\n    while i < to {\n")
+        strbuilder.append(b, "        ${name}(${strbuilder.finish(args)}i)\n")
+        strbuilder.append(b, "        i = i + 1\n    }\n    return true\n}\n")
+        if g.count > 0 { strbuilder.append(g.names, ", ") }
+        strbuilder.append(g.names, "${name}_run")
+        g.count = g.count + 1
+    }
+    if g_native_error != "" {
+        println("quotegen: ${name}: ${g_native_error}")
+        g.failed = g.failed + 1
+    }
+    if g.count > 0 { strbuilder.append(g.names, ", ") }
+    strbuilder.append(g.names, "${name}, ${name}_hash")
+    g.count = g.count + 1
+    gpu.shader_free(s)
+}
+
+// ---- a pair, native, for a canvas on the CPU (ae3d.cpucanvas) ----
+
+// How many floats a varying of type `t` is; 0 for one native code does not hand on.
+fn floats_of_type(t: string) -> int {
+    if t == "float" { return 1 }
+    if t == "vec2" { return 2 }
+    if t == "vec3" { return 3 }
+    if t == "vec4" { return 4 }
+    return 0
+}
+
+// The first struct literal a vertex shader returns.
+fn first_make(n: quote.Node) -> quote.Node {
+    if quote.kind(n) == quote.RETURN && quote.child_count(n) == 1 && quote.kind(quote.child(n, 0)) == quote.MAKE {
+        return quote.child(n, 0)
+    }
+    i = 0
+    while i < quote.child_count(n) {
+        m = first_make(quote.child(n, i))
+        if (m as ptr) != null { return m }
+        i = i + 1
+    }
+    return null as quote.Node
+}
+
+// A field of the layout ",name:type:offset,": its type and offset, or ("", -1).
+fn layout_of(name: string) -> (string, int) {
+    at = string.index_of(g_layout, ",${name}:")
+    if at < 0 { return ("", 0 - 1) }
+    rest = string.substring(g_layout, at + string.length(name) + 2, string.length(g_layout))
+    colon = string.index_of(rest, ":")
+    comma = string.index_of(rest, ",")
+    off, _e = string.to_long(string.substring(rest, colon + 1, comma))
+    return (string.substring(rest, 0, colon), off as int)
+}
+
+fn lane(i: int) -> string {
+    if i == 0 { return "x" }
+    if i == 1 { return "y" }
+    if i == 2 { return "z" }
+    return "w"
+}
+
+// A vertex shader's `return Varyings { ... }`: each field into `out` at its
+// place in the layout, the clip position first.
+fn vertex_return(mk: quote.Node, ind: string) -> string {
+    if quote.kind(mk) != quote.MAKE {
+        g_native_error = "a vertex shader returns its varyings as a struct literal"
+        return ""
+    }
+    s = ""
+    i = 0
+    while i < quote.child_count(mk) {
+        f = quote.child(mk, i)
+        t, off = layout_of(quote.name(f))
+        if off < 0 {
+            g_native_error = "the vertex shader returns ${quote.name(f)} in one place and not in another"
+            return ""
+        }
+        n = floats_of_type(t)
+        s = "${s}${ind}_v${i} = ${nexpr(quote.child(f, 0))}\n"
+        if n == 1 {
+            s = "${s}${ind}floats_set(out, ${off}, _v${i})\n"
+        } else {
+            j = 0
+            while j < n {
+                s = "${s}${ind}floats_set(out, ${off + j}, _v${i}.${lane(j)})\n"
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return "${s}${ind}return\n"
+}
+
+// The fields of `param` a tree reads, ",name," each, in the order first read.
+fn fields_read(n: quote.Node, param: string, seen: string) -> string {
+    if quote.kind(n) == quote.FIELD {
+        b = quote.child(n, 0)
+        if quote.kind(b) == quote.LOCAL && quote.name(b) == param {
+            mark = ",${quote.name(n)},"
+            if string.index_of(seen, mark) < 0 { return "${seen}${quote.name(n)}," }
+            return seen
+        }
+    }
+    out = seen
+    i = 0
+    while i < quote.child_count(n) {
+        out = fields_read(quote.child(n, i), param, out)
+        i = i + 1
+    }
+    return out
+}
+
+// The names between the commas of ",a,b,": how many, and the i-th.
+fn names_count(marks: string) -> int {
+    n = 0
+    i = 1
+    while i < string.length(marks) {
+        if string.char_at(marks, i) == 44 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn name_at(marks: string, which: int) -> string {
+    from = 1
+    n = 0
+    i = 1
+    while i < string.length(marks) {
+        if string.char_at(marks, i) == 44 {
+            if n == which { return string.substring(marks, from, i) }
+            n = n + 1
+            from = i + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// A mesh vertex's attribute (ae3d.geometry's VERTEX_FLOATS, as the
+// renderers lay it out): its type and its first float, or ("", -1).
+fn attribute(name: string) -> (string, int) {
+    if name == "position" { return ("vec3", 0) }
+    if name == "uv" { return ("vec2", 3) }
+    if name == "normal" { return ("vec3", 5) }
+    if name == "occlusion" { return ("float", 8) }
+    return ("", 0 - 1)
+}
+
+// `n` floats of `buf` from `off` as a value of type `t`.
+fn read_floats(buf: string, t: string, off: int) -> string {
+    if t == "float" { return "floats_at_i(${buf}, ${off})" }
+    if t == "vec2" { return "cpucanvas.v2(${buf}, ${off})" }
+    if t == "vec3" { return "cpucanvas.v3(${buf}, ${off})" }
+    return "cpucanvas.v4(${buf}, ${off})"
+}
+
+// A capture of tree `tree` (a local of the generated code) read as the GPU
+// reads it when it is drawn.
+fn read_capture(tree: string, k: int, t: string) -> string {
+    c = "quote.capture(${tree}, ${k})"
+    if t == "float" { return "quote.get_float(${c})" }
+    if t == "f32" { return "quote.get_f32(${c})" }
+    if t == "int" { return "quote.get_int(${c})" }
+    if t == "bool" { return "quote.get_bool(${c})" }
+    if t == "vec2" || t == "vec3" || t == "vec4" { return "quote.get_f32x4(${c}) as ${t}" }
+    if t == "mat4" { return "cpucanvas.mat4_cell(quote.cell(${c}))" }
+    if t == "Texture" { return "cpucanvas.texture_cell(quote.cell(${c}))" }
+    g_native_error = "a capture of ${t}, which a pair's native code does not read yet"
+    return "0"
+}
+
+// A program's pair (as add_pair takes it, which it frees) into the module
+// for ae3d.cpucanvas: `<name>_vertex` and `<name>_pixel`, the two shaders as
+// native functions, each struct parameter's fields parameters of their own
+// and the varyings written to and read from floats; and `<name>_cpu(vs,
+// ps)`, which reads both shaders' inputs as they are now and gives the
+// *CpuPair a cpucanvas.draw takes, or null when `vs` and `ps` are not of the
+// trees this was written from. frag_coord() is the pixel's centre and
+// vertex_index() the vertex's, each handed in rather than read from
+// shaderlib's globals, so the workers can run the pair at once; discard()
+// ends the pixel.
+native_add_pair(g: *NativeGen, name: string, vs: *GpuShader, ps: *GpuShader) {
+    if g == null || vs == null || ps == null { return }
+    g_native_error = ""
+    if !gpu.link(vs, ps) {
+        println("quotegen: ${name}: ${gpu.last_error()}")
+        g.failed = g.failed + 1
+        gpu.shader_free(vs)
+        gpu.shader_free(ps)
+        return
+    }
+    hash = gpu.pair_hash(vs, ps)
+    vt = gpu.shader_tree(vs)
+    pt = gpu.shader_tree(ps)
+    b = g.body
+    native_helpers(g, vs)
+    native_helpers(g, ps)
+    // the varyings, the clip position first
+    g_layout = ",position:vec4:0,"
+    mk = first_make(quote.body(vt))
+    vary = 0
+    if (mk as ptr) == null {
+        g_native_error = "a vertex shader returns its varyings as a struct literal"
+    } else {
+        i = 0
+        while i < quote.child_count(mk) {
+            f = quote.child(mk, i)
+            t = quote.type_of(f)
+            if t == "f32" { t = "float" }
+            if quote.name(f) != "position" {
+                n = floats_of_type(t)
+                if n == 0 { g_native_error = "the varying ${quote.name(f)} is a ${t}, which native code does not hand on" }
+                g_layout = "${g_layout}${quote.name(f)}:${t}:${4 + vary},"
+                vary = vary + n
+            }
+            i = i + 1
+        }
+    }
+    // the vertex shader: its captures, the attributes it reads, the vertex's index, out
+    vparams = strbuilder.new(256)
+    vfloats = strbuilder.new(256)
+    k = 0
+    while k < quote.capture_count(vt) {
+        c = quote.capture(vt, k)
+        nparam(vparams, vfloats, k == 0, quote.capture_name(c), quote.capture_type(c))
+        k = k + 1
+    }
+    vp = quote.param_name(vt, 0)
+    attrs = fields_read(quote.body(vt), vp, ",")
+    vargs = ""
+    j = 0
+    while j < names_count(attrs) {
+        an = name_at(attrs, j)
+        at, aoff = attribute(an)
+        if aoff < 0 { g_native_error = "the vertex shader reads ${an}, which a mesh's vertex on the CPU does not have" }
+        nparam(vparams, vfloats, k + j == 0, "${vp}_${an}", at)
+        vargs = "${vargs}${read_floats("src", at, aoff)}, "
+        j = j + 1
+    }
+    strbuilder.append(vparams, ", vertex_at: int, out: Floats")
+    g_flat = vp
+    g_stage = 1
+    strbuilder.append(b, "\n// ${gpu.shader_name(vs)}, natively, for a canvas on the CPU\n")
+    nfunction(b, "${name}_vertex", strbuilder.finish(vparams), vfloats, "", quote.body(vt))
+    // the pixel shader: its captures, the varyings it reads, the pixel, kill and out
+    pparams = strbuilder.new(256)
+    pfloats = strbuilder.new(256)
+    k = 0
+    while k < quote.capture_count(pt) {
+        c = quote.capture(pt, k)
+        nparam(pparams, pfloats, k == 0, quote.capture_name(c), quote.capture_type(c))
+        k = k + 1
+    }
+    pp = quote.param_name(pt, 0)
+    reads = fields_read(quote.body(pt), pp, ",")
+    pargs = ""
+    j = 0
+    while j < names_count(reads) {
+        rn = name_at(reads, j)
+        rt, roff = layout_of(rn)
+        nparam(pparams, pfloats, k + j == 0, "${pp}_${rn}", rt)
+        pargs = "${pargs}${read_floats("vary", rt, roff - 4)}, "
+        j = j + 1
+    }
+    if k + names_count(reads) > 0 { strbuilder.append(pparams, ", ") }
+    strbuilder.append(pparams, "frag_x: float, frag_y: float, kill: Ints, out: Floats")
+    g_flat = pp
+    g_stage = 2
+    strbuilder.append(b, "\n// ${gpu.shader_name(ps)}, natively, for a canvas on the CPU\n")
+    nfunction(b, "${name}_pixel", strbuilder.finish(pparams), pfloats, "", quote.body(pt))
+    g_flat = ""
+    g_stage = 0
+    // the pair, its inputs read as they are when it is drawn
+    caps = ""
+    vcaps = ""
+    k = 0
+    while k < quote.capture_count(vt) {
+        c = quote.capture(vt, k)
+        caps = "${caps}    a${k} = ${read_capture("vt", k, quote.capture_type(c))}\n"
+        vcaps = "${vcaps}a${k}, "
+        k = k + 1
+    }
+    pcaps = ""
+    k = 0
+    while k < quote.capture_count(pt) {
+        c = quote.capture(pt, k)
+        caps = "${caps}    b${k} = ${read_capture("pt", k, quote.capture_type(c))}\n"
+        pcaps = "${pcaps}b${k}, "
+        k = k + 1
+    }
+    strbuilder.append(b, "\n// the pair ${name} for cpucanvas.draw, its shaders' inputs as they are now; null\n")
+    strbuilder.append(b, "// when vs and ps are not of the trees this was written from\n")
+    strbuilder.append(b, "${name}_cpu(vs: *GpuShader, ps: *GpuShader) -> *CpuPair {\n")
+    strbuilder.append(b, "    if gpu.pair_hash(vs, ps) != ${hash} { return null }\n")
+    strbuilder.append(b, "    vt = gpu.shader_tree(vs)\n    pt = gpu.shader_tree(ps)\n")
+    strbuilder.append(b, caps)
+    strbuilder.append(b, "    vertex = |src: Floats, at: int, out: Floats| { ${name}_vertex(${vcaps}${vargs}at, out) }\n")
+    strbuilder.append(b, "    pixel = |vary: Floats, x: float, y: float, kill: Ints, out: Floats| { ${name}_pixel(${pcaps}${pargs}x, y, kill, out) }\n")
+    strbuilder.append(b, "    return cpucanvas.pair(${vary}, vertex, pixel, ${hash})\n}\n")
+    strbuilder.append(b, "\n${name}_hash() -> long { return ${hash} }\n")
+    if g_native_error != "" {
+        println("quotegen: ${name}: ${g_native_error}")
+        g.failed = g.failed + 1
+    }
+    if g.count > 0 { strbuilder.append(g.names, ", ") }
+    strbuilder.append(g.names, "${name}_vertex, ${name}_pixel, ${name}_cpu, ${name}_hash")
+    g.count = g.count + 1
+    g.pairs = g.pairs + 1
+    gpu.shader_free(vs)
+    gpu.shader_free(ps)
+}
+
+native_finish(g: *NativeGen) -> int {
+    if g == null { return 1 }
+    if g.failed > 0 {
+        println("quotegen: ${g.failed} shader(s) could not be written; ${g.path} is left as it was")
+        return 1
+    }
+    text = string.replace_all(strbuilder.finish(g.body), "EXPORTS_HERE", "exports (${strbuilder.finish(g.names)})")
+    imports = ""
+    if g.pairs > 0 { imports = "import ae3d.cpucanvas\nimport ae3d.cpucanvas (CpuPair)\n" }
+    text = string.replace_all(text, "IMPORTS_HERE\n", imports)
+    if !write_text(g.path, text) { return 1 }
+    println("quotegen: ${g.path}: ${g.count} native function(s)")
     return 0
 }
