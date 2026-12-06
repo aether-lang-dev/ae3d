@@ -1,0 +1,872 @@
+// ae3d.vehicle -- a racing car on aephysics (#1231): its tyres from slip
+// and load (ae3d.tyre), its suspension, aero, drivetrain and brakes as
+// data, stepped deterministically at a fixed high rate.
+//
+// The car is one rigid body, the chassis: its mass, centre of mass and
+// inertia are the whole car's, the wheels' included. Each wheel is a ray
+// down the chassis's up from the top of its strut (mount), as long as the
+// suspension's travel and the wheel's radius; where it meets the ground the
+// spring and the damper push the chassis up, and the tyre pushes it along
+// and across. Every force goes on the chassis at its contact point, but
+// the lateral one, which acts at the axle's roll centre (`roll_centre`
+// metres up from the contact patch, along the chassis's up): what the
+// suspension's links would make of the cornering force, as the roll
+// centre is defined (Milliken and Milliken, Race Car Vehicle Dynamics,
+// chapter 17).
+//
+//   Suspension, per wheel: the spring (N/m at the wheel), a preload (N at
+//   full droop), a two-stage damper in bump and in rebound (N s/m below
+//   and above the knee speed), a progressive bump stop over the last
+//   `bump_gap` metres of travel, and per axle an anti-roll bar (N/m at the
+//   wheel for a wheel's travel against the other's).
+//
+//   Aero: drag and lift areas (Cd A and Cl A, m squared, downforce
+//   positive), the downforce split front and rear by the centre of
+//   pressure, each axle's by its ride height (a gain per metre below the
+//   reference height, as a floor's ground effect is), and a wing setting
+//   that scales the rear's downforce and drag.
+//
+//   Drivetrain: an engine's torque curve (N m at full throttle, by rpm),
+//   its friction (engine braking) and inertia, a rev limiter; a clutch of
+//   a torque capacity; a gearbox of ratios and a final drive; a
+//   differential on the driven axle, open, locked or limited-slip (a
+//   preload and a lock share of the torque through it, on power and on
+//   coast, as a ramp-and-plate diff locks). Brakes: a torque at the
+//   pedal's full press, split front and rear by the bias. Traction control,
+//   if the car has it: past the slip ratio it holds, the engine's torque is
+//   cut in proportion, to none at twice that slip, as an ignition cut does.
+//
+// The wheels' spin and the drivetrain are one small system of rotating
+// bodies -- the engine, the wheels -- coupled by the clutch, the gearbox
+// and the differential, with the brakes as friction on each wheel: solved
+// each sub-step by sequential impulses (Catto's, as aephysics solves its
+// joints), each coupling's impulse held to what it can carry (the clutch's
+// capacity, the diff's locking torque, the brake's torque). So a wheel the
+// brakes hold stops and stays stopped rather than chattering through zero,
+// a clutch slips when asked for more than it holds, and an open diff
+// splits the torque equally whatever the wheels do.
+//
+// Rates. The chassis moves with the world's step; the wheels and the tyres'
+// lag run `sub_steps` times within it, the forces on the chassis their
+// mean. A race car wants the world at 400 Hz or more (engine_set_fixed_step)
+// and the wheels at four times that: a tyre's stiffness against a wheel's
+// inertia is the fastest thing in the car.
+//
+// Deterministic: the same controls from the same state give the same car to
+// the bit, everything here done in one fixed order with no clock and no
+// threads, as aephysics steps.
+
+import std.heap
+import aephysics.math
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.shape
+import ae3d.tyre
+import ae3d.tyre (TyreModel, TyreState, TyreForce, Slips)
+
+exports (
+    Vehicle, VehicleSpec, Corner, Aero, Drivetrain, WheelReading,
+    spec_new, spec_free, spec_corner, set_corner, set_torque_curve, set_gears,
+    vehicle_new, vehicle_free, step,
+    set_throttle, set_brake, set_steer, set_clutch, set_gear, set_wing, set_surface_grip,
+    speed, rpm, gear, gear_count, downforce, drag, wheel, wheel_load, wheel_spin, wheel_tyre,
+    DIFF_OPEN, DIFF_LOCKED, DIFF_LIMITED, DRIVE_REAR, DRIVE_FRONT, AIR_DENSITY, RPM
+)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern atan(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const DIFF_OPEN = 0
+const DIFF_LOCKED = 1
+const DIFF_LIMITED = 2
+const DRIVE_REAR = 0
+const DRIVE_FRONT = 1
+const AIR_DENSITY = 1.225           // kg/m^3, sea level at 15 C
+const RPM = 9.549296585513721       // rpm per rad/s
+const ITERATIONS = 12               // the drivetrain's impulse passes a sub-step
+const WHEELS = 4                    // front left, front right, rear left, rear right
+const GRAVITY = 9.81
+const SURFACES = 32                 // grounds of their own grip a car tells apart
+
+// A wheel's corner: where its strut is, its suspension and its tyre.
+struct Corner {
+    mount: Vec3                      // the strut's top, in the chassis's frame (centre of mass at its origin)
+    radius: float                    // m
+    inertia: float                   // kg m^2, the wheel and what spins with it
+    travel: float                    // m, full droop to full bump
+    spring: float                    // N/m at the wheel
+    preload: float                   // N at full droop
+    bump: float                      // N s/m, compression below the knee
+    bump_fast: float                 // above it
+    rebound: float                   // N s/m, extension below the knee
+    rebound_fast: float
+    knee: float                      // m/s
+    bump_gap: float                  // m of travel the bump stop works over
+    bump_stop: float                 // N/m^2: the stop's force is this times its squeeze squared
+    roll_centre: float               // m above the contact where the lateral force acts
+    tyre: TyreModel
+}
+
+struct Aero {
+    drag_area: float                 // Cd A, m^2
+    lift_front: float                // Cl A at the front axle, m^2, downforce positive
+    lift_rear: float
+    ride_reference: float            // m of strut length the areas were measured at
+    ride_gain: float                 // the areas' growth per metre lower than that
+    wing_drag: float                 // extra Cd A per unit of rear wing setting past 1
+    drag_height: float               // m above the centre of mass the drag acts at
+}
+
+struct Drivetrain {
+    curve_rpm: ptr                   // float[points]
+    curve_torque: ptr                // float[points], N m at full throttle
+    points: int
+    idle: float                      // rpm the engine holds with no throttle
+    limiter: float                   // rpm the fuel is cut at
+    friction: float                  // N m of engine braking at rest
+    friction_rpm: float              // and per 1000 rpm
+    inertia: float                   // kg m^2, the engine and flywheel
+    clutch: float                    // N m the clutch carries engaged
+    ratios: ptr                      // float[gears]: 0 reverse (negative), 1 neutral (0), 2 first, ...
+    gears: int
+    final_drive: float
+    efficiency: float                // of the gears and diff
+    shift_time: float                // s the drive is cut while a gear changes
+    driven: int                      // DRIVE_REAR or DRIVE_FRONT
+    diff: int                        // DIFF_OPEN, DIFF_LOCKED or DIFF_LIMITED
+    preload: float                   // N m the limited-slip diff locks with at no torque
+    power_lock: float                // share of the torque through it it locks with on power
+    coast_lock: float                // and on coast
+    traction: float                  // the driven wheels' slip ratio traction control holds, 0 none
+}
+
+struct VehicleSpec {
+    corners: ptr                     // *Corner[WHEELS]
+    anti_roll_front: float           // N/m at the wheel
+    anti_roll_rear: float
+    max_steer: float                 // rad at the outer front wheel, full lock
+    ackermann: float                 // 0 parallel steer, 1 full Ackermann
+    brake_torque: float              // N m a wheel's pair at full pedal, all four together
+    brake_bias: float                // the front's share
+    aero: Aero
+    drive: Drivetrain
+    sub_steps: int
+    air: float                       // C, for the tyres' cooling
+}
+
+// A wheel as it is after a step: its contact, load, slips, forces and
+// tyre, for telemetry and for the game's own lap sim to compare against.
+struct WheelReading {
+    contact: bool
+    point: Vec3                      // world
+    normal: Vec3
+    material: long                   // the ground's user material id
+    length: float                    // m of strut out (0 full bump, travel full droop)
+    load: float                      // N
+    spin: float                      // rad/s, forward rolling positive
+    steer: float                     // rad
+    kappa: float
+    alpha: float
+    fx: float                        // N along the wheel's heading, the sub-steps' mean
+    fy: float                        // N across
+}
+
+struct Wheel {
+    spin: float
+    state: TyreState
+    reading: WheelReading
+    // This step's contact frame and velocities, and the strut.
+    forward: Vec3
+    side: Vec3
+    up: Vec3
+    vx: float
+    vy: float
+    last_length: float
+    fx_sum: float
+    fy_sum: float
+}
+
+struct Vehicle {
+    world: WorldId
+    body: BodyId
+    spec: *VehicleSpec
+    wheels: ptr                      // *Wheel[WHEELS]
+    engine_spin: float               // rad/s
+    gear_index: int
+    shift_left: float
+    throttle: float
+    brake: float
+    steer: float
+    clutch: float                    // 0 out, 1 engaged
+    wing: float
+    // The grounds of a grip of their own (set_surface_grip): their user
+    // material ids and grips, SURFACES at most.
+    surface_ids: ptr                 // long[SURFACES]
+    surface_grips: ptr               // float[SURFACES]
+    surface_count: int
+    // The step's working rows, made once: each wheel's strut length and
+    // load, and each brake's impulse so far in a sub-step.
+    lengths: ptr                     // float[WHEELS]
+    loads: ptr                       // float[WHEELS]
+    brake_totals: ptr                // float[WHEELS]
+    downforce_now: float
+    drag_now: float
+}
+
+// --- the spec ------------------------------------------------------------------------------------------------
+
+// A car with nothing set: four corners and an engine of no torque. The
+// caller fills it (spec_corner, set_corner, set_torque_curve, set_gears).
+spec_new() -> *VehicleSpec {
+    s = heap.new(VehicleSpec)
+    s.corners = calloc(WHEELS, 8)
+    k = 0
+    while k < WHEELS {
+        c = heap.new(Corner)
+        c.tyre = tyre.model_passenger()
+        c.radius = 0.3
+        c.inertia = 1.0
+        c.travel = 0.1
+        c.knee = 0.1
+        (s.corners as ptr[])[k] = c as ptr
+        k = k + 1
+    }
+    s.brake_bias = 0.6
+    s.max_steer = 0.35
+    s.ackermann = 0.0
+    s.sub_steps = 4
+    s.air = 20.0
+    s.drive.efficiency = 0.92
+    s.drive.final_drive = 1.0
+    s.drive.inertia = 0.1
+    s.drive.idle = 1000.0
+    s.drive.limiter = 8000.0
+    s.drive.driven = DRIVE_REAR
+    s.drive.diff = DIFF_OPEN
+    s.aero.ride_reference = 0.0
+    return s
+}
+
+spec_free(s: *VehicleSpec) {
+    if s == null { return }
+    k = 0
+    while k < WHEELS {
+        heap.free((s.corners as ptr[])[k])
+        k = k + 1
+    }
+    free(s.corners)
+    if s.drive.curve_rpm != null { free(s.drive.curve_rpm) }
+    if s.drive.curve_torque != null { free(s.drive.curve_torque) }
+    if s.drive.ratios != null { free(s.drive.ratios) }
+    heap.free(s)
+}
+
+// Corner `k` (0 front left, 1 front right, 2 rear left, 3 rear right).
+spec_corner(s: *VehicleSpec, k: int) -> *Corner { return (s.corners as ptr[])[k] as *Corner }
+
+// A corner's whole suspension at once, the damper's fast rates the slow
+// ones until set apart.
+set_corner(s: *VehicleSpec, k: int, mount: Vec3, radius: float, inertia: float, travel: float, spring: float,
+           preload: float, bump: float, rebound: float) {
+    c = spec_corner(s, k)
+    c.mount = mount
+    c.radius = radius
+    c.inertia = inertia
+    c.travel = travel
+    c.spring = spring
+    c.preload = preload
+    c.bump = bump
+    c.bump_fast = bump
+    c.rebound = rebound
+    c.rebound_fast = rebound
+}
+
+// The engine's torque at full throttle by rpm, `points` pairs, rpm rising.
+set_torque_curve(s: *VehicleSpec, rpms: ptr, torques: ptr, points: int) {
+    if s.drive.curve_rpm != null { free(s.drive.curve_rpm) }
+    if s.drive.curve_torque != null { free(s.drive.curve_torque) }
+    s.drive.curve_rpm = calloc(points, 8)
+    s.drive.curve_torque = calloc(points, 8)
+    i = 0
+    while i < points {
+        (s.drive.curve_rpm as float[])[i] = (rpms as float[])[i]
+        (s.drive.curve_torque as float[])[i] = (torques as float[])[i]
+        i = i + 1
+    }
+    s.drive.points = points
+}
+
+// The gearbox: `count` forward ratios after a reverse one (negative), and
+// the final drive. Gear 0 is reverse, 1 neutral, 2 first.
+set_gears(s: *VehicleSpec, reverse: float, forward: ptr, count: int, final_drive: float) {
+    if s.drive.ratios != null { free(s.drive.ratios) }
+    s.drive.ratios = calloc(count + 2, 8)
+    r = s.drive.ratios as float[]
+    r[0] = reverse
+    r[1] = 0.0
+    i = 0
+    while i < count {
+        r[i + 2] = (forward as float[])[i]
+        i = i + 1
+    }
+    s.drive.gears = count + 2
+    s.drive.final_drive = final_drive
+}
+
+// --- the car -------------------------------------------------------------------------------------------------
+
+// The car on the chassis `body` of `world`: its wheels at rest, the engine
+// at idle in neutral. The spec is the caller's and must outlive the car.
+vehicle_new(world: WorldId, body: BodyId, s: *VehicleSpec) -> *Vehicle {
+    v = heap.new(Vehicle)
+    v.world = world
+    v.body = body
+    v.spec = s
+    v.wheels = calloc(WHEELS, 8)
+    k = 0
+    while k < WHEELS {
+        w = heap.new(Wheel)
+        w.state = tyre.state_new(s.air)
+        w.last_length = spec_corner(s, k).travel
+        (v.wheels as ptr[])[k] = w as ptr
+        k = k + 1
+    }
+    v.engine_spin = s.drive.idle / RPM
+    v.gear_index = 1
+    v.clutch = 1.0
+    v.wing = 1.0
+    v.surface_ids = calloc(SURFACES, 8)
+    v.surface_grips = calloc(SURFACES, 8)
+    v.lengths = calloc(WHEELS, 8)
+    v.loads = calloc(WHEELS, 8)
+    v.brake_totals = calloc(WHEELS, 8)
+    return v
+}
+
+vehicle_free(v: *Vehicle) {
+    if v == null { return }
+    k = 0
+    while k < WHEELS {
+        heap.free((v.wheels as ptr[])[k])
+        k = k + 1
+    }
+    free(v.wheels)
+    free(v.surface_ids)
+    free(v.surface_grips)
+    free(v.lengths)
+    free(v.loads)
+    free(v.brake_totals)
+    heap.free(v)
+}
+
+wheel_of(v: *Vehicle, k: int) -> *Wheel { return (v.wheels as ptr[])[k] as *Wheel }
+
+clamp(x: float, lo: float, hi: float) -> float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+set_throttle(v: *Vehicle, t: float) { v.throttle = clamp(t, 0.0, 1.0) }
+set_brake(v: *Vehicle, b: float) { v.brake = clamp(b, 0.0, 1.0) }
+set_steer(v: *Vehicle, s: float) { v.steer = clamp(s, 0.0 - 1.0, 1.0) }
+set_clutch(v: *Vehicle, c: float) { v.clutch = clamp(c, 0.0, 1.0) }
+set_wing(v: *Vehicle, w: float) { v.wing = clamp(w, 0.0, 4.0) }
+
+// Gear `g` (0 reverse, 1 neutral, 2 first...): the drive cut for the
+// shift's time.
+set_gear(v: *Vehicle, g: int) {
+    if g < 0 || g >= v.spec.drive.gears || g == v.gear_index { return }
+    v.gear_index = g
+    v.shift_left = v.spec.drive.shift_time
+}
+
+// The grip of the ground whose user material is `material` (1 the dry
+// road the tyres were measured on): a kerb, grass, a wet patch. False when
+// the car already tells SURFACES grounds apart.
+set_surface_grip(v: *Vehicle, material: long, grip: float) -> bool {
+    ids = v.surface_ids as long[]
+    grips = v.surface_grips as float[]
+    i = 0
+    while i < v.surface_count {
+        if ids[i] == material {
+            grips[i] = grip
+            return true
+        }
+        i = i + 1
+    }
+    if v.surface_count >= SURFACES { return false }
+    ids[v.surface_count] = material
+    grips[v.surface_count] = grip
+    v.surface_count = v.surface_count + 1
+    return true
+}
+
+surface_grip(v: *Vehicle, material: long) -> float {
+    ids = v.surface_ids as long[]
+    i = 0
+    while i < v.surface_count {
+        if ids[i] == material { return (v.surface_grips as float[])[i] }
+        i = i + 1
+    }
+    return 1.0
+}
+
+// --- readings ------------------------------------------------------------------------------------------------
+
+// The chassis's speed along its heading (its -z), m/s.
+speed(v: *Vehicle) -> float {
+    q = dynamics.body_get_rotation(v.body)
+    ahead = math.rotate_vector(q, math.vec3(0.0, 0.0, 0.0 - 1.0))
+    return math.dot(dynamics.body_get_linear_velocity(v.body), ahead)
+}
+
+rpm(v: *Vehicle) -> float { return v.engine_spin * RPM }
+gear(v: *Vehicle) -> int { return v.gear_index }
+gear_count(v: *Vehicle) -> int { return v.spec.drive.gears }
+downforce(v: *Vehicle) -> float { return v.downforce_now }
+drag(v: *Vehicle) -> float { return v.drag_now }
+wheel(v: *Vehicle, k: int) -> WheelReading { return wheel_of(v, k).reading }
+wheel_load(v: *Vehicle, k: int) -> float { return wheel_of(v, k).reading.load }
+wheel_spin(v: *Vehicle, k: int) -> float { return wheel_of(v, k).spin }
+wheel_tyre(v: *Vehicle, k: int) -> *TyreState { return &wheel_of(v, k).state }
+
+// --- the engine and gearbox ----------------------------------------------------------------------------------
+
+// Full-throttle torque at `r` rpm, between the curve's points, held at its
+// ends.
+curve_at(d: *Drivetrain, r: float) -> float {
+    if d.points == 0 { return 0.0 }
+    rpms = d.curve_rpm as float[]
+    torques = d.curve_torque as float[]
+    if r <= rpms[0] { return torques[0] }
+    i = 1
+    while i < d.points {
+        if r <= rpms[i] {
+            t = (r - rpms[i - 1]) / (rpms[i] - rpms[i - 1])
+            return torques[i - 1] + (torques[i] - torques[i - 1]) * t
+        }
+        i = i + 1
+    }
+    return torques[d.points - 1]
+}
+
+// The engine's own torque now: the throttle's share of the curve less its
+// friction, the fuel cut past the limiter, held up at idle.
+engine_torque(v: *Vehicle) -> float {
+    d = &v.spec.drive
+    r = v.engine_spin * RPM
+    throttle = v.throttle * traction_share(v)
+    if r < d.idle {
+        // The idle's governor: enough throttle to hold idle, as an engine's does.
+        hold = (d.idle - r) / 200.0
+        if hold > throttle { throttle = clamp(hold, 0.0, 1.0) }
+    }
+    if r >= d.limiter { throttle = 0.0 }
+    friction = d.friction + d.friction_rpm * r / 1000.0
+    if r <= 0.0 { friction = 0.0 }
+    return throttle * curve_at(d, r) - friction
+}
+
+// The share of the throttle traction control lets through: all of it to
+// the slip ratio it holds, then less in proportion, none at twice that.
+traction_share(v: *Vehicle) -> float {
+    d = &v.spec.drive
+    if d.traction <= 0.0 { return 1.0 }
+    left = 2
+    if d.driven == DRIVE_FRONT { left = 0 }
+    slip = 0.0
+    k = left
+    while k < left + 2 {
+        w = wheel_of(v, k)
+        if w.reading.contact && w.state.kappa > slip { slip = w.state.kappa }
+        k = k + 1
+    }
+    return clamp((2.0 * d.traction - slip) / d.traction, 0.0, 1.0)
+}
+
+// The overall ratio from the engine to the driven wheels' mean, 0 in neutral.
+overall_ratio(v: *Vehicle) -> float {
+    d = &v.spec.drive
+    if d.ratios == null { return 0.0 }
+    return (d.ratios as float[])[v.gear_index] * d.final_drive
+}
+
+// --- the step ------------------------------------------------------------------------------------------------
+
+struct Hit {
+    found: bool
+    fraction: float
+    point: Vec3
+    normal: Vec3
+    material: long
+    body: BodyId
+}
+
+wheel_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float, material: long, triangle: int, child: int,
+              context: ptr) -> float {
+    hit = context as *Hit
+    owner = dynamics.shape_get_body(shape_id)
+    if owner.index1 == hit.body.index1 && owner.world0 == hit.body.world0 && owner.generation == hit.body.generation {
+        return 0.0 - 1.0
+    }
+    hit.found = true
+    hit.fraction = fraction
+    hit.point = point
+    hit.normal = normal
+    hit.material = material
+    return fraction
+}
+
+// Each front wheel's steer angle: the outer one at the lock's share, the
+// inner one as far toward Ackermann's as `ackermann` says, by the
+// wheelbase and track.
+steer_angle(v: *Vehicle, k: int) -> float {
+    s = v.spec
+    if k >= 2 { return 0.0 }
+    outer = v.steer * s.max_steer
+    if outer == 0.0 || s.ackermann == 0.0 { return outer }
+    front = spec_corner(s, 0).mount
+    rear = spec_corner(s, 2).mount
+    base = front.z - rear.z
+    if base < 0.0 { base = 0.0 - base }
+    track = spec_corner(s, 1).mount.x - spec_corner(s, 0).mount.x
+    if track < 0.0 { track = 0.0 - track }
+    turn = outer
+    if turn < 0.0 { turn = 0.0 - turn }
+    // The radius the outer wheel's angle gives, about the rear axle.
+    radius = base / tan(turn) - track * 0.5
+    if radius < track { radius = track }
+    inner = atan(base / radius)
+    left = v.steer > 0.0                // positive steer turns left
+    is_inner = (k == 0 && left) || (k == 1 && !left)
+    if !is_inner { return outer }
+    angle = turn + (inner - turn) * s.ackermann
+    if v.steer < 0.0 { return 0.0 - angle }
+    return angle
+}
+
+// One step of the world's `dt`: the struts, the aero and the tyres' mean
+// forces over the sub-steps onto the chassis. Called before the world steps.
+step(v: *Vehicle, dt: float) {
+    s = v.spec
+    body = v.body
+    xf = dynamics.body_get_transform(body)
+    q = xf.q
+    up = math.rotate_vector(q, math.vec3(0.0, 1.0, 0.0))
+    ahead = math.rotate_vector(q, math.vec3(0.0, 0.0, 0.0 - 1.0))
+    centre = dynamics.body_get_world_center(body)
+    velocity = dynamics.body_get_linear_velocity(body)
+    forward_speed = math.dot(velocity, ahead)
+
+    // The struts: where each wheel meets the ground, and the load.
+    lengths = v.lengths as float[]
+    k = 0
+    while k < WHEELS {
+        c = spec_corner(s, k)
+        w = wheel_of(v, k)
+        origin = math.transform_point(xf, c.mount)
+        reach = c.travel + c.radius
+        hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: body }
+        _stats = physics_world.cast_ray(v.world, origin, math.mul_sv(0.0 - reach, up), shape.default_query_filter(),
+                                        wheel_visitor, (&hit) as ptr)
+        w.reading.contact = hit.found && hit.fraction * reach <= reach
+        length = c.travel
+        if hit.found {
+            length = hit.fraction * reach - c.radius
+            if length < 0.0 { length = 0.0 }
+            if length > c.travel { length = c.travel }
+        }
+        lengths[k] = length
+        w.reading.length = length
+        w.reading.point = hit.point
+        w.reading.normal = hit.normal
+        w.reading.material = hit.material
+        w.reading.steer = steer_angle(v, k)
+        k = k + 1
+    }
+
+    // The loads: spring, damper, bump stop and the axle's anti-roll bar.
+    loads = v.loads as float[]
+    k = 0
+    while k < WHEELS {
+        c = spec_corner(s, k)
+        w = wheel_of(v, k)
+        if !w.reading.contact {
+            loads[k] = 0.0
+            w.last_length = lengths[k]
+            k = k + 1
+            continue
+        }
+        squeeze = c.travel - lengths[k]
+        f = c.preload + c.spring * squeeze
+        // The strut's speed, compression positive.
+        rate = (w.last_length - lengths[k]) / dt
+        if rate >= 0.0 {
+            f = f + damp(rate, c.bump, c.bump_fast, c.knee)
+        } else {
+            f = f - damp(0.0 - rate, c.rebound, c.rebound_fast, c.knee)
+        }
+        if lengths[k] < c.bump_gap {
+            into = c.bump_gap - lengths[k]
+            f = f + c.bump_stop * into * into
+        }
+        partner = k ^ 1
+        bar = s.anti_roll_front
+        if k >= 2 { bar = s.anti_roll_rear }
+        f = f + bar * (lengths[partner] - lengths[k])
+        if f < 0.0 { f = 0.0 }
+        loads[k] = f
+        w.last_length = lengths[k]
+        k = k + 1
+    }
+
+    // Aero, at this speed and ride height.
+    a = &s.aero
+    q_dyn = 0.5 * AIR_DENSITY * forward_speed * forward_speed
+    front_ride = (lengths[0] + lengths[1]) * 0.5
+    rear_ride = (lengths[2] + lengths[3]) * 0.5
+    front_down = q_dyn * a.lift_front * ride_factor(a, front_ride)
+    rear_down = q_dyn * a.lift_rear * v.wing * ride_factor(a, rear_ride)
+    wing_extra = 0.0
+    if v.wing > 1.0 { wing_extra = (v.wing - 1.0) * a.wing_drag }
+    drag_force = q_dyn * (a.drag_area + wing_extra)
+    v.downforce_now = front_down + rear_down
+    v.drag_now = drag_force
+    front_axle = math.transform_point(xf, mid_mount(s, 0, 1))
+    rear_axle = math.transform_point(xf, mid_mount(s, 2, 3))
+    dynamics.body_apply_force(body, math.mul_sv(0.0 - front_down, up), front_axle, true)
+    dynamics.body_apply_force(body, math.mul_sv(0.0 - rear_down, up), rear_axle, true)
+    if forward_speed != 0.0 {
+        drag_dir = ahead
+        if forward_speed > 0.0 { drag_dir = math.neg(ahead) }
+        drag_at = math.add(centre, math.mul_sv(a.drag_height, up))
+        dynamics.body_apply_force(body, math.mul_sv(drag_force, drag_dir), drag_at, true)
+    }
+
+    // Each wheel's contact frame and the contact's velocity there.
+    k = 0
+    while k < WHEELS {
+        w = wheel_of(v, k)
+        w.fx_sum = 0.0
+        w.fy_sum = 0.0
+        if w.reading.contact {
+            n = w.reading.normal
+            steer_q_heading = turn_about(ahead, up, w.reading.steer)
+            fwd = math.normalize(math.sub(steer_q_heading, math.mul_sv(math.dot(steer_q_heading, n), n)))
+            side = math.cross(n, fwd)
+            w.forward = fwd
+            w.side = side
+            w.up = n
+            contact_velocity = dynamics.body_get_world_point_velocity(body, w.reading.point)
+            w.vx = math.dot(contact_velocity, fwd)
+            w.vy = math.dot(contact_velocity, side)
+        } else {
+            w.vx = 0.0
+            w.vy = 0.0
+        }
+        w.reading.load = loads[k]
+        k = k + 1
+    }
+
+    // The wheels and the drivetrain, sub-stepped.
+    h = dt / (s.sub_steps as float)
+    sub = 0
+    while sub < s.sub_steps {
+        wheels_substep(v, h)
+        sub = sub + 1
+    }
+
+    // The mean tyre forces, the struts' loads and the rolling resistance onto
+    // the chassis.
+    k = 0
+    while k < WHEELS {
+        c = spec_corner(s, k)
+        w = wheel_of(v, k)
+        if w.reading.contact {
+            fx = w.fx_sum / (s.sub_steps as float)
+            fy = w.fy_sum / (s.sub_steps as float)
+            w.reading.fx = fx
+            w.reading.fy = fy
+            p = w.reading.point
+            dynamics.body_apply_force(body, math.mul_sv(loads[k], up), p, true)
+            dynamics.body_apply_force(body, math.mul_sv(fx, w.forward), p, true)
+            roll_point = math.add(p, math.mul_sv(c.roll_centre, up))
+            dynamics.body_apply_force(body, math.mul_sv(fy, w.side), roll_point, true)
+            rolling = c.tyre.rolling * loads[k]
+            if w.vx > 0.05 {
+                dynamics.body_apply_force(body, math.mul_sv(0.0 - rolling, w.forward), p, true)
+            } else if w.vx < 0.0 - 0.05 {
+                dynamics.body_apply_force(body, math.mul_sv(rolling, w.forward), p, true)
+            }
+        } else {
+            w.reading.fx = 0.0
+            w.reading.fy = 0.0
+        }
+        w.reading.spin = w.spin
+        w.reading.kappa = w.state.kappa
+        w.reading.alpha = w.state.alpha
+        k = k + 1
+    }
+    if v.shift_left > 0.0 { v.shift_left = v.shift_left - dt }
+}
+
+// A damper's force at `rate` m/s: `slow` N s/m to the knee, `fast` past it.
+damp(rate: float, slow: float, fast: float, knee: float) -> float {
+    if rate <= knee { return slow * rate }
+    return slow * knee + fast * (rate - knee)
+}
+
+// How much more the floor makes of the downforce `ride` metres of strut
+// out (lower than the reference makes more), never below none.
+ride_factor(a: *Aero, ride: float) -> float {
+    f = 1.0 + a.ride_gain * (a.ride_reference - ride)
+    if f < 0.0 { return 0.0 }
+    return f
+}
+
+mid_mount(s: *VehicleSpec, a: int, b: int) -> Vec3 {
+    return math.mul_sv(0.5, math.add(spec_corner(s, a).mount, spec_corner(s, b).mount))
+}
+
+// `heading` turned by `angle` about `axis` (unit), positive turning left
+// (counter-clockwise seen from above with `axis` up).
+turn_about(heading: Vec3, axis: Vec3, angle: float) -> Vec3 {
+    if angle == 0.0 { return heading }
+    c = cos(angle)
+    s = sin(angle)
+    // Rodrigues: v cos + (k x v) sin + k (k . v)(1 - cos).
+    return math.add(math.add(math.mul_sv(c, heading), math.mul_sv(s, math.cross(axis, heading))),
+                    math.mul_sv(math.dot(axis, heading) * (1.0 - c), axis))
+}
+
+// One sub-step of `h`: the tyres' forces from their slips, the wheels' and
+// the engine's spin under them and the drivetrain's couplings, the slips
+// relaxed toward the new spin.
+wheels_substep(v: *Vehicle, h: float) {
+    s = v.spec
+    d = &s.drive
+    // The tyre forces now, and their torque on each wheel.
+    k = 0
+    while k < WHEELS {
+        c = spec_corner(s, k)
+        w = wheel_of(v, k)
+        if w.reading.contact {
+            slip_x = w.spin * c.radius - w.vx
+            grip = surface_grip(v, w.reading.material)
+            f = tyre.force(&c.tyre, &w.state, w.reading.load, grip, slip_x, w.vy)
+            w.fx_sum = w.fx_sum + f.fx
+            w.fy_sum = w.fy_sum + f.fy
+            // The ground's force along drives the chassis and holds the wheel back.
+            w.spin = w.spin - f.fx * c.radius * h / c.inertia
+            tyre.heat(&c.tyre, &w.state, f.slip_power, w.vx, s.air, h)
+        } else {
+            tyre.heat(&c.tyre, &w.state, 0.0, w.vx, s.air, h)
+        }
+        k = k + 1
+    }
+    // The engine's own torque.
+    v.engine_spin = v.engine_spin + engine_torque(v) * h / d.inertia
+    if v.engine_spin < 0.0 { v.engine_spin = 0.0 }
+
+    // The couplings, by sequential impulses.
+    ratio = overall_ratio(v)
+    drive_on = ratio != 0.0 && v.shift_left <= 0.0 && v.clutch > 0.0
+    left = 2
+    right = 3
+    if d.driven == DRIVE_FRONT {
+        left = 0
+        right = 1
+    }
+    wl = wheel_of(v, left)
+    wr = wheel_of(v, right)
+    il = spec_corner(s, left).inertia
+    ir = spec_corner(s, right).inertia
+    clutch_most = d.clutch * v.clutch * h
+    clutch_total = 0.0
+    diff_total = 0.0
+    brake_totals = v.brake_totals as float[]
+    k = 0
+    while k < WHEELS {
+        brake_totals[k] = 0.0
+        k = k + 1
+    }
+    // The diff's lock: what the torque through it allows, from the clutch's
+    // impulse of the pass before (on power or on coast).
+    iter = 0
+    while iter < ITERATIONS {
+        // The clutch and gearbox: the engine at the ratio times the driven
+        // axle's mean spin, the impulse within the clutch's capacity.
+        if drive_on {
+            half = ratio * 0.5
+            mass = 1.0 / (1.0 / d.inertia + half * half / il + half * half / ir)
+            cdot = v.engine_spin - half * (wl.spin + wr.spin)
+            impulse = 0.0 - cdot * mass
+            old = clutch_total
+            clutch_total = clamp(old + impulse, 0.0 - clutch_most, clutch_most)
+            impulse = clutch_total - old
+            v.engine_spin = v.engine_spin + impulse / d.inertia
+            // The gearbox's losses on the way to the wheels.
+            to_wheels = 0.0 - impulse * half * d.efficiency
+            wl.spin = wl.spin + to_wheels / il
+            wr.spin = wr.spin + to_wheels / ir
+        }
+        // The differential: the two wheels' spins held together, as far as
+        // the diff's locking torque allows.
+        if d.diff != DIFF_OPEN {
+            most = 1000000000.0 * h
+            if d.diff == DIFF_LIMITED {
+                through = clutch_total * ratio / h
+                if through < 0.0 { through = 0.0 - through }
+                lock = d.power_lock
+                if clutch_total * ratio < 0.0 { lock = d.coast_lock }
+                most = (d.preload + lock * through) * h
+            }
+            mass = 1.0 / (1.0 / il + 1.0 / ir)
+            cdot = wl.spin - wr.spin
+            impulse = 0.0 - cdot * mass
+            old = diff_total
+            diff_total = clamp(old + impulse, 0.0 - most, most)
+            impulse = diff_total - old
+            wl.spin = wl.spin + impulse / il
+            wr.spin = wr.spin - impulse / ir
+        }
+        // The brakes: each wheel's spin toward none, within its torque.
+        k = 0
+        while k < WHEELS {
+            c = spec_corner(s, k)
+            w = wheel_of(v, k)
+            share = s.brake_bias * 0.5
+            if k >= 2 { share = (1.0 - s.brake_bias) * 0.5 }
+            most = s.brake_torque * v.brake * share * h
+            if most > 0.0 {
+                impulse = 0.0 - w.spin * c.inertia
+                old = brake_totals[k]
+                brake_totals[k] = clamp(old + impulse, 0.0 - most, most)
+                impulse = brake_totals[k] - old
+                w.spin = w.spin + impulse / c.inertia
+            }
+            k = k + 1
+        }
+        iter = iter + 1
+    }
+
+    // The slips toward the new spin.
+    k = 0
+    while k < WHEELS {
+        c = spec_corner(s, k)
+        w = wheel_of(v, k)
+        if w.reading.contact {
+            t = tyre.slip_targets(w.vx, w.vy, w.spin * c.radius)
+            tyre.relax(&c.tyre, &w.state, t.kappa, t.alpha, w.vx, h)
+        } else {
+            // A wheel in the air: no slip, and it spins down slowly.
+            tyre.reset(&w.state)
+        }
+        k = k + 1
+    }
+}
