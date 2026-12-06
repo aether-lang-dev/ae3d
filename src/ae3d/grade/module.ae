@@ -1,0 +1,396 @@
+// ae3d.grade -- colour grading tables (#1118): a 3D lookup from the colour a
+// pixel shows to the colour it is graded to, as an image tool authors one.
+//
+// A grade is `size` cubed RGBA bytes: the graded colour of each input
+// colour on a `size`-step lattice, red fastest, then green, then blue (a
+// 3D texture's x, y and z). The frame looks it up on the colour it shows,
+// after the tone curve and the sRGB encoding, trilinearly between the
+// lattice's points: the lattice's ends are the texture's texel centres, so
+// an input of 0 and 1 is the first and last entry exactly.
+//
+// Two files make one:
+//
+//   - a strip PNG, `size` squared wide and `size` high (1024 by 32 for the
+//     common 32): `size` squares side by side, blue rising from square to
+//     square, red rising to the right inside each and green rising down.
+//     It is what a grade made on a screenshot in an image tool comes out
+//     as: write_strip(neutral(32), path) writes the strip that changes
+//     nothing, which is pasted beside the screenshot, graded with it and
+//     cut back out;
+//   - an Adobe/Resolve .cube file: LUT_3D_SIZE n, then n cubed lines of
+//     red, green and blue in 0 to 1, red fastest. Its DOMAIN_MIN and
+//     DOMAIN_MAX must be 0 and 1 (the frame's colours are), a 1D table is
+//     not a grade, and a size is 2 to 64.
+//
+// Which it is goes by the extension: .cube, any case, or a picture.
+
+import std.fs
+import std.mem
+import std.string
+import ae3d.core
+import ae3d.picture
+import ae3d.png
+
+exports (
+    Grade, load, from_strip, from_cube, neutral, strip, write_strip, lookup, grade_free, error,
+    SIZE_LEAST, SIZE_MOST
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const SIZE_LEAST = 2
+const SIZE_MOST = 64
+
+struct Grade {
+    size: int
+    texels: ptr                      // size * size * size RGBA bytes, red fastest
+}
+
+var g_error: string = ""
+
+// Why the last load, from_strip or from_cube gave null.
+error() -> string { return g_error }
+
+// A grade of `size` steps, all its entries 0: what the readers fill.
+made(size: int) -> *Grade {
+    texels = calloc(size * size * size, 4)
+    if texels == null { return null }
+    g = calloc(1, sizeof(Grade)) as *Grade
+    g.size = size
+    g.texels = texels
+    return g
+}
+
+// The grade that changes nothing, `size` steps (SIZE_LEAST to SIZE_MOST):
+// each entry its own colour, rounded to the byte.
+neutral(size: int) -> *Grade {
+    if size < SIZE_LEAST || size > SIZE_MOST { return null }
+    g = made(size)
+    if g == null { return null }
+    b = 0
+    while b < size {
+        gg = 0
+        while gg < size {
+            r = 0
+            while r < size {
+                at = ((b * size + gg) * size + r) * 4
+                mem.set_uint8(g.texels, at, step_byte(r, size))
+                mem.set_uint8(g.texels, at + 1, step_byte(gg, size))
+                mem.set_uint8(g.texels, at + 2, step_byte(b, size))
+                mem.set_uint8(g.texels, at + 3, 255)
+                r = r + 1
+            }
+            gg = gg + 1
+        }
+        b = b + 1
+    }
+    return g
+}
+
+// Step `i` of `size` as a byte.
+step_byte(i: int, size: int) -> int {
+    return ((i as float) * 255.0 / ((size - 1) as float) + 0.5) as int
+}
+
+// 0 to 1 as a byte, outside it clamped.
+unit_byte(v: float) -> int {
+    if v <= 0.0 { return 0 }
+    if v >= 1.0 { return 255 }
+    return (v * 255.0 + 0.5) as int
+}
+
+// A strip's RGBA bytes, `width` by `height`, top row first (as strip gives
+// them), as a grade: its height the size and its width the size squared;
+// null otherwise (error()).
+from_strip(rgba: ptr, width: int, height: int) -> *Grade {
+    return strip_rows(rgba, width, height, false)
+}
+
+// The same with the rows bottom first, as ae3d.picture keeps them, when
+// `bottom_first`.
+strip_rows(rgba: ptr, width: int, height: int, bottom_first: bool) -> *Grade {
+    g_error = ""
+    if rgba == null {
+        g_error = "no pixels"
+        return null
+    }
+    size = height
+    if width != size * size || size < SIZE_LEAST || size > SIZE_MOST {
+        g_error = "a grade's strip is its size squared wide and its size high (1024 by 32), from ${SIZE_LEAST} to ${SIZE_MOST} high; this is ${width} by ${height}"
+        return null
+    }
+    g = made(size)
+    if g == null {
+        g_error = "out of memory"
+        return null
+    }
+    b = 0
+    while b < size {
+        gg = 0
+        while gg < size {
+            r = 0
+            while r < size {
+                row = gg
+                if bottom_first { row = size - 1 - gg }
+                from = (row * width + b * size + r) * 4
+                to = ((b * size + gg) * size + r) * 4
+                mem.set_uint8(g.texels, to, mem.get_byte(rgba, from))
+                mem.set_uint8(g.texels, to + 1, mem.get_byte(rgba, from + 1))
+                mem.set_uint8(g.texels, to + 2, mem.get_byte(rgba, from + 2))
+                mem.set_uint8(g.texels, to + 3, 255)
+                r = r + 1
+            }
+            gg = gg + 1
+        }
+        b = b + 1
+    }
+    return g
+}
+
+// The grade as its strip: size squared by size RGBA bytes, top row first
+// (the caller frees them); null when out of memory.
+strip(g: *Grade) -> ptr {
+    if g == null { return null }
+    size = g.size
+    width = size * size
+    rgba = calloc(width * size, 4)
+    if rgba == null { return null }
+    b = 0
+    while b < size {
+        gg = 0
+        while gg < size {
+            r = 0
+            while r < size {
+                from = ((b * size + gg) * size + r) * 4
+                to = (gg * width + b * size + r) * 4
+                mem.set_uint8(rgba, to, mem.get_byte(g.texels, from))
+                mem.set_uint8(rgba, to + 1, mem.get_byte(g.texels, from + 1))
+                mem.set_uint8(rgba, to + 2, mem.get_byte(g.texels, from + 2))
+                mem.set_uint8(rgba, to + 3, 255)
+                r = r + 1
+            }
+            gg = gg + 1
+        }
+        b = b + 1
+    }
+    return rgba
+}
+
+// The grade written as its strip PNG at `path`: true when it was.
+write_strip(g: *Grade, path: string) -> bool {
+    rgba = strip(g)
+    if rgba == null { return false }
+    ok = png.write(path, rgba, g.size * g.size, g.size)
+    free(rgba)
+    return ok
+}
+
+// A line's words, split on spaces and tabs, the empty fields skipped.
+cube_word(words: ptr, index: int) -> string {
+    seen = 0
+    i = 0
+    while i < string.array_size(words) {
+        value = string.array_get(words, i)
+        if string.length(value) > 0 {
+            if seen == index { return value }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+cube_words(words: ptr) -> int {
+    count = 0
+    i = 0
+    while i < string.array_size(words) {
+        if string.length(string.array_get(words, i)) > 0 { count = count + 1 }
+        i = i + 1
+    }
+    return count
+}
+
+// Three numbers from a line's words, from `first`; false when they are not.
+cube_three(words: ptr, first: int, into: ptr) -> bool {
+    k = 0
+    while k < 3 {
+        v, bad = string.to_float(cube_word(words, first + k))
+        if bad != "" { return false }
+        (into as float[])[k] = v
+        k = k + 1
+    }
+    return true
+}
+
+// A .cube file's text as a grade; null otherwise (error() says which line).
+from_cube(text: string) -> *Grade {
+    g_error = ""
+    flat = string.replace_all(text, "\t", " ")
+    lines = string.split(flat, "\n")
+    count = string.array_size(lines)
+    three = calloc(3, 8)
+    g = null as *Grade
+    size = 0
+    filled = 0
+    good = true
+    i = 0
+    while i < count && good {
+        line = string.trim(string.array_get(lines, i))
+        i = i + 1
+        if string.length(line) == 0 || string.char_at(line, 0) == 35 { continue }
+        words = string.split(line, " ")
+        n = cube_words(words)
+        first = cube_word(words, 0)
+        if string.equals(first, "TITLE") == 1 {
+            // A name, nothing the frame reads.
+        } else if string.equals(first, "LUT_1D_SIZE") == 1 {
+            g_error = "line ${i}: a 1D table is not a grade"
+            good = false
+        } else if string.equals(first, "LUT_3D_SIZE") == 1 {
+            v, bad = string.to_int(cube_word(words, 1))
+            if bad != "" || n != 2 || v < SIZE_LEAST || v > SIZE_MOST || g != null {
+                g_error = "line ${i}: LUT_3D_SIZE is one size from ${SIZE_LEAST} to ${SIZE_MOST}, once"
+                good = false
+            } else {
+                size = v
+                g = made(size)
+                if g == null {
+                    g_error = "out of memory"
+                    good = false
+                }
+            }
+        } else if string.equals(first, "DOMAIN_MIN") == 1 || string.equals(first, "DOMAIN_MAX") == 1 {
+            want = 0.0
+            if string.equals(first, "DOMAIN_MAX") == 1 { want = 1.0 }
+            if n != 4 || !cube_three(words, 1, three) {
+                g_error = "line ${i}: ${first} is three numbers"
+                good = false
+            } else {
+                d = three as float[]
+                if d[0] != want || d[1] != want || d[2] != want {
+                    g_error = "line ${i}: a grade's domain is 0 to 1, the frame's colours'"
+                    good = false
+                }
+            }
+        } else if g == null {
+            g_error = "line ${i}: `${line}` before LUT_3D_SIZE"
+            good = false
+        } else if n != 3 || !cube_three(words, 0, three) {
+            g_error = "line ${i}: `${line}` is not a red, green and blue"
+            good = false
+        } else if filled >= size * size * size {
+            g_error = "line ${i}: more than ${size * size * size} entries"
+            good = false
+        } else {
+            d = three as float[]
+            at = filled * 4
+            mem.set_uint8(g.texels, at, unit_byte(d[0]))
+            mem.set_uint8(g.texels, at + 1, unit_byte(d[1]))
+            mem.set_uint8(g.texels, at + 2, unit_byte(d[2]))
+            mem.set_uint8(g.texels, at + 3, 255)
+            filled = filled + 1
+        }
+        string.array_free(words)
+    }
+    string.array_free(lines)
+    string.free(flat)
+    free(three)
+    if good && g == null {
+        g_error = "no LUT_3D_SIZE"
+        good = false
+    }
+    if good && filled != size * size * size {
+        g_error = "${filled} entries of ${size * size * size}"
+        good = false
+    }
+    if !good {
+        grade_free(g)
+        return null
+    }
+    return g
+}
+
+// The grade in the file at `path`: a .cube, or a strip picture; null
+// otherwise (error()).
+load(path: string) -> *Grade {
+    g_error = ""
+    lower = string.to_lower(path)
+    cube = string.ends_with(lower, ".cube") == 1
+    string.free(lower)
+    if cube {
+        text, err = fs.read(path)
+        if err != "" {
+            g_error = "cannot read ${path}"
+            return null
+        }
+        g = from_cube(text)
+        string.free(text)
+        if g == null { g_error = "${path}: ${g_error}" }
+        return g
+    }
+    image = picture.load(path)
+    if image == null {
+        g_error = "${path}: ${picture.error()}"
+        return null
+    }
+    g = strip_rows(picture.pixels(image), picture.width(image), picture.height(image), true)
+    picture.dispose(image)
+    if g == null { g_error = "${path}: ${g_error}" }
+    return g
+}
+
+// The entry at lattice point (r, g, b), channel `c`, 0 to 1.
+entry(gr: *Grade, r: int, g: int, b: int, c: int) -> float {
+    return (mem.get_byte(gr.texels, ((b * gr.size + g) * gr.size + r) * 4 + c) as float) / 255.0
+}
+
+// `colour` (0 to 1, outside it clamped) graded, between the lattice's points
+// as the frame's texture filter takes it: what a pixel showing `colour`
+// shows graded, to the filter's rounding.
+lookup(gr: *Grade, colour: Vec3) -> Vec3 {
+    if gr == null { return colour }
+    last = (gr.size - 1) as float
+    pr = clamp_unit(colour.x) * last
+    pg = clamp_unit(colour.y) * last
+    pb = clamp_unit(colour.z) * last
+    r0 = lattice_cell(pr, gr.size)
+    g0 = lattice_cell(pg, gr.size)
+    b0 = lattice_cell(pb, gr.size)
+    fr = pr - (r0 as float)
+    fg = pg - (g0 as float)
+    fb = pb - (b0 as float)
+    return core.vec3(trilinear(gr, r0, g0, b0, fr, fg, fb, 0), trilinear(gr, r0, g0, b0, fr, fg, fb, 1),
+                     trilinear(gr, r0, g0, b0, fr, fg, fb, 2))
+}
+
+// The lattice cell a point `p` steps along falls in: its lower corner, the
+// last cell's for the far end.
+lattice_cell(p: float, size: int) -> int {
+    cell = p as int
+    if cell > size - 2 { cell = size - 2 }
+    return cell
+}
+
+// Channel `c` between the eight corners of the cell at (r0, g0, b0).
+trilinear(gr: *Grade, r0: int, g0: int, b0: int, fr: float, fg: float, fb: float, c: int) -> float {
+    near = mix1(mix1(entry(gr, r0, g0, b0, c), entry(gr, r0 + 1, g0, b0, c), fr),
+                mix1(entry(gr, r0, g0 + 1, b0, c), entry(gr, r0 + 1, g0 + 1, b0, c), fr), fg)
+    far = mix1(mix1(entry(gr, r0, g0, b0 + 1, c), entry(gr, r0 + 1, g0, b0 + 1, c), fr),
+               mix1(entry(gr, r0, g0 + 1, b0 + 1, c), entry(gr, r0 + 1, g0 + 1, b0 + 1, c), fr), fg)
+    return mix1(near, far, fb)
+}
+
+mix1(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+clamp_unit(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+grade_free(g: *Grade) {
+    if g == null { return }
+    free(g.texels)
+    free(g as ptr)
+}

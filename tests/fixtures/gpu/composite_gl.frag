@@ -13,9 +13,14 @@ uniform int bloom_on;
 uniform float bloom_intensity;
 uniform int dof_on;
 uniform float frame_exposure;
+uniform int grade_on;
+uniform vec2 grade_steps;
+uniform float grade_mix;
 uniform sampler2D screen;
 uniform sampler2D bloom;
 uniform sampler2D dof;
+uniform sampler3D grade_a;
+uniform sampler3D grade_b;
 
 struct HazePoint {
     vec2 at;
@@ -100,6 +105,14 @@ void main() {
     }
     vec3 shown = ae3d_shaders_composite_aces(radiance * frame_exposure);
     shown = vec3(ae3d_shaders_composite_srgb_encode(shown.x), ae3d_shaders_composite_srgb_encode(shown.y), ae3d_shaders_composite_srgb_encode(shown.z));
+    if (grade_on != 0) {
+        vec3 graded = texture(grade_a, shown * ((grade_steps.x - 1.0) / grade_steps.x) + vec3(0.5 / grade_steps.x)).rgb;
+        if (grade_mix > 0.0) {
+            vec3 toward = texture(grade_b, shown * ((grade_steps.y - 1.0) / grade_steps.y) + vec3(0.5 / grade_steps.y)).rgb;
+            graded = mix(graded, toward, grade_mix);
+        }
+        shown = graded;
+    }
     float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
     FragColor = vec4(shown + vec3(noise / 255.0), 1.0);
 }

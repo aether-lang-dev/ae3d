@@ -82,7 +82,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   the hour or a painted one, fog mixed in as light before the frame's one
   tone curve, volumetric fog on Vulkan (the sun's shafts, shadows through
   the air and lamps glowing in it; [Volumetric fog](#volumetric-fog)),
-  MSAA, FXAA and bloom. Screen-space reflections on wet surfaces on Vulkan.
+  MSAA, FXAA and bloom, a colour grade from a strip PNG or a .cube
+  ([Colour grading](#colour-grading)). Screen-space reflections on wet
+  surfaces on Vulkan.
 - **A wet road, not a mirror.** The reflection (`engine_set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
@@ -1134,6 +1136,39 @@ light like any other and the frame's one exposure and curve apply to it.
 
 `AE3D_VFOG=n` turns it on in any program at n thousandths a metre, which is
 handy for looking at a scene in fog without changing its code.
+
+### Colour grading
+
+A grade is the art-directed look of a frame: warm at dawn, cold at night, a
+sickly green in a poisoned fog. It is made the way colourists make one. Take
+a screenshot, paste the neutral strip beside it, grade both together in an
+image tool, and cut the strip back out. On both renderers (#1118):
+
+- `grade.write_strip(grade.neutral(32), "neutral.png")` writes the neutral
+  strip: 1024 by 32, thirty-two squares side by side. Blue rises from square
+  to square, red rises to the right inside each square and green rises down.
+- `engine_load_grade(e, path)` reads a strip PNG of any size n (n² wide by n
+  high, n from 2 to 64) or an Adobe/Resolve `.cube` file (`LUT_3D_SIZE`, a
+  domain of 0 to 1). It returns a handle, or 0 after printing why.
+  `engine_add_grade(e, table)` takes a table a program made with
+  `ae3d.grade` instead.
+- `engine_set_grade(e, a, b, t)` grades the frame by `a`, `t` of the way (0
+  to 1) toward `b`. A day's look moves with `t` over the hour, from dawn's
+  grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
+  `engine_free_grade` lets one go.
+
+The table is a 3D texture read trilinearly in the composite. The lookup
+happens on the colour the pixel shows: after the exposure, ACES and the sRGB
+encoding, and before the grain, FXAA, and the program's own after-tone-map
+pass. A grade authored on a screenshot therefore applies exactly as
+authored. Colour c is looked up at c·(n−1)/n + 0.5/n, so 0 and 1 land on the
+first and last texel centres, and the neutral table returns every colour
+within half an 8-bit step. The cost is one or two texture taps a pixel.
+`grade.lookup(table, colour)` is the same lookup on the CPU, for colouring a
+HUD to match or checking a table.
+
+`AE3D_GRADE=look.cube` grades any program by a file, to judge a look on a
+real scene without changing its code.
 
 ### Billboards
 
