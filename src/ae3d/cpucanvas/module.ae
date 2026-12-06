@@ -1,0 +1,526 @@
+// ae3d.cpucanvas -- a canvas drawn on the CPU: a program's quoted pair of
+// shaders (a vertex shader and a pixel shader, as engine_canvas_draw takes)
+// run as native code over a mesh's triangles into a picture with depth,
+// with no GPU. The pair is ae3d.quotegen's native_add_pair's: the module it
+// writes has `<name>_cpu(vs, ps)`, which reads the shaders' inputs as they
+// are and gives the *CpuPair a draw takes.
+//
+//     c = cpucanvas.new(480, 480)
+//     cpucanvas.begin(c, 0.1, 0.12, 0.2, 1.0)                 // cleared, depth at its far
+//     cpucanvas.draw(c, globe_native.globe_cpu(vs, ps), mesh, true, false)
+//     rgba = cpucanvas.pixels(c)                              // w * h * 4 bytes, row 0 the top
+//
+// It draws as the GPU canvas does, so the two pictures agree but at the
+// edges of triangles: clip space is Vulkan's (y down, z 0 to 1), which is
+// what a quoted shader's native code works in (shaderlib.screen_y_sign() is
+// -1 there), so the same matrix from engine_canvas_lens on Vulkan serves;
+// pixel centres at a half; the top-left rule at an edge; the depth test
+// less or equal, and written; counter-clockwise in front, the back culled
+// when asked; `over` blends by the pixel shader's alpha, the alpha written
+// its own; each colour rounded to a byte as a UNORM target does.
+//
+// A draw is run at once: the vertex shader for each vertex, then the
+// triangles clipped to the near and far planes and set up, then the rows
+// of the picture in strips, each strip every triangle in the order given.
+// The vertices and the strips are spread over ae3d.jobs's pool when it has
+// been started (jobs.start), each strip a worker's alone, so the picture is
+// the same whatever the number of workers. A draw stays drawn until
+// `begin`.
+
+import std.lanes
+import ae3d.shaderlib (Floats, floats_of, Ints, ints_of, vec2, vec3, vec4, mat4, Texture, mat4_floats, m4_at)
+import ae3d.jobs
+import ae3d.geometry (GeoMesh, VERTEX_FLOATS)
+
+exports (CpuCanvas, CpuPair, new, canvas_free, begin, draw, pixels, width, height, pair, pair_free, last_error, triangles_drawn,
+         lens, v2, v3, v4, mat4_cell, texture_cell)
+
+extern calloc(count: long, size: long) -> ptr
+extern free(p: ptr)
+extern floor(x: float) -> float
+extern ceil(x: float) -> float
+
+// A pair as native code. `vertex(src, index, out)`: the vertex at `src`
+// (a mesh's VERTEX_FLOATS) to `out`, its clip position then its varyings,
+// `vary` floats; `pixel(vary, x, y, kill, out)`: the varyings at the pixel
+// whose centre is x, y to its colour in `out`, or `kill[0]` set if it
+// discards. Each reads only what it is given, so the workers may run it at
+// once. `hash` is the pair's (gpu.pair_hash), to say which it is.
+struct CpuPair {
+    vary: int
+    vertex: ptr         // boxed |src: Floats, index: int, out: Floats|
+    pixel: ptr          // boxed |vary: Floats, x: float, y: float, kill: Ints, out: Floats|
+    hash: long
+}
+
+struct CpuCanvas {
+    w: int
+    h: int
+    color: ptr          // u8[w * h * 4], RGBA, row 0 the top
+    depth: ptr          // f32[w * h]
+    drawn: int          // triangles drawn since begin, after clipping and culling
+}
+
+var g_error = ""
+
+// A projection made for OpenGL's clip space (y up, z -1 to 1, as a frustum
+// is) made a CPU canvas's, which is Vulkan's: its y turned over and its z
+// halved into 0 to 1, as engine_canvas_lens does on Vulkan.
+lens(m: mat4) -> mat4 {
+    return mat4_floats(m4_at(m, 0, 0), 0.0 - m4_at(m, 0, 1), 0.5 * (m4_at(m, 0, 2) + m4_at(m, 0, 3)), m4_at(m, 0, 3),
+                       m4_at(m, 1, 0), 0.0 - m4_at(m, 1, 1), 0.5 * (m4_at(m, 1, 2) + m4_at(m, 1, 3)), m4_at(m, 1, 3),
+                       m4_at(m, 2, 0), 0.0 - m4_at(m, 2, 1), 0.5 * (m4_at(m, 2, 2) + m4_at(m, 2, 3)), m4_at(m, 2, 3),
+                       m4_at(m, 3, 0), 0.0 - m4_at(m, 3, 1), 0.5 * (m4_at(m, 3, 2) + m4_at(m, 3, 3)), m4_at(m, 3, 3))
+}
+
+// What a pair's native code (ae3d.quotegen's native_add_pair) reads its
+// vertices, varyings and captures with.
+v2(f: Floats, at: int) -> vec2 {
+    d = f.data as f32[]
+    return lanes.f32x4(d[at] as float, d[at + 1] as float, 0.0, 0.0) as vec2
+}
+v3(f: Floats, at: int) -> vec3 {
+    d = f.data as f32[]
+    return lanes.f32x4(d[at] as float, d[at + 1] as float, d[at + 2] as float, 0.0) as vec3
+}
+v4(f: Floats, at: int) -> vec4 {
+    d = f.data as f32[]
+    return lanes.f32x4(d[at] as float, d[at + 1] as float, d[at + 2] as float, d[at + 3] as float) as vec4
+}
+// A mat4 capture's cell: four f32 columns.
+mat4_cell(p: ptr) -> mat4 {
+    d = p as f32[]
+    return mat4 { c0: lanes.f32x4(d[0] as float, d[1] as float, d[2] as float, d[3] as float) as vec4,
+                  c1: lanes.f32x4(d[4] as float, d[5] as float, d[6] as float, d[7] as float) as vec4,
+                  c2: lanes.f32x4(d[8] as float, d[9] as float, d[10] as float, d[11] as float) as vec4,
+                  c3: lanes.f32x4(d[12] as float, d[13] as float, d[14] as float, d[15] as float) as vec4 }
+}
+// A Texture capture's cell: its image, which texture() reads on the CPU.
+texture_cell(p: ptr) -> Texture {
+    t = p as *Texture
+    return Texture { image: t.image }
+}
+
+last_error() -> string { return g_error }
+
+// The pair of `vertex` and `pixel`, `vary` floats of varyings between them:
+// the program's to give back with pair_free.
+pair(vary: int, vertex: @keep fn, pixel: @keep fn, hash: long) -> *CpuPair {
+    p = calloc(1, sizeof(CpuPair)) as *CpuPair
+    p.vary = vary
+    p.vertex = box_closure(vertex)
+    p.pixel = box_closure(pixel)
+    p.hash = hash
+    return p
+}
+
+// A pair given back, and the inputs its shaders were drawn with.
+pair_free(p: *CpuPair) {
+    if p == null { return }
+    release_closure(p.vertex)
+    release_closure(p.pixel)
+    free(p as ptr)
+}
+
+new(w: int, h: int) -> *CpuCanvas {
+    if w <= 0 || h <= 0 { return null }
+    c = calloc(1, sizeof(CpuCanvas)) as *CpuCanvas
+    c.w = w
+    c.h = h
+    c.color = calloc((w * h * 4) as long, 1)
+    c.depth = calloc((w * h) as long, 4)
+    begin(c, 0.0, 0.0, 0.0, 0.0)
+    return c
+}
+
+canvas_free(c: *CpuCanvas) {
+    if c == null { return }
+    free(c.color)
+    free(c.depth)
+    free(c as ptr)
+}
+
+width(c: *CpuCanvas) -> int { return c.w }
+height(c: *CpuCanvas) -> int { return c.h }
+
+// Its RGBA bytes, row 0 the top: the canvas's own, valid until it is freed.
+pixels(c: *CpuCanvas) -> ptr { return c.color }
+
+// Triangles drawn since `begin`, after clipping and culling: a test's proof.
+triangles_drawn(c: *CpuCanvas) -> int { return c.drawn }
+
+// A colour as a UNORM target holds it: clamped, then the nearest byte.
+fn unorm(x: float) -> int {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return 255 }
+    return floor(x * 255.0 + 0.5) as int
+}
+
+// Cleared to the colour, the depth at its far (1), the draws gone.
+begin(c: *CpuCanvas, red: float, green: float, blue: float, alpha: float) {
+    r = unorm(red)
+    g = unorm(green)
+    b = unorm(blue)
+    a = unorm(alpha)
+    px = c.color as byte[]
+    d = c.depth as f32[]
+    n = c.w * c.h
+    i = 0
+    while i < n {
+        px[i * 4] = r as byte
+        px[i * 4 + 1] = g as byte
+        px[i * 4 + 2] = b as byte
+        px[i * 4 + 3] = a as byte
+        d[i] = 1.0 as f32
+        i = i + 1
+    }
+    c.drawn = 0
+}
+
+// --- a draw -------------------------------------------------------------------------------------------
+
+// A screen vertex: x, y (pixels, snapped to 1/256), z (0 to 1), 1/w, then
+// the varyings over w: SV + vary floats.
+const SV = 4
+// The most vertices a triangle cut by three planes (w kept off zero, the
+// near, the far) can have, each plane adding at most one: 6, a fan of 4
+// triangles.
+const MOST_CLIPPED = 6
+
+struct Draw {
+    c: *CpuCanvas
+    p: *CpuPair
+    verts: ptr          // the mesh's f32, VERTEX_FLOATS a vertex
+    clip: ptr           // f32: 4 + vary a vertex, the vertex shader's
+    stride: int         // 4 + vary
+    tris: ptr           // f32: 3 * (SV + vary) a screen triangle
+    count: int          // screen triangles
+    over: bool
+    scratch: ptr        // f32: per worker, vary + 4 + 1 floats
+    kills: ptr          // i32: per worker, one
+}
+
+fn vertex_block(start: int, end: int, worker: int, context: ptr) {
+    d = context as *Draw
+    vertex = unbox_closure(d.p.vertex)
+    i = start
+    while i < end {
+        src = floats_of(d.verts + ((i * VERTEX_FLOATS * 4) as long), VERTEX_FLOATS)
+        out = floats_of(d.clip + ((i * d.stride * 4) as long), d.stride)
+        call(vertex, src, i, out)
+        i = i + 1
+    }
+}
+
+fn snap(x: float) -> float { return floor(x * 256.0 + 0.5) / 256.0 }
+
+// The polygon `n` vertices of `stride` floats at `a` cut by the plane
+// k(v) >= 0, into `b`: how many it has after. Clip space is linear, so each
+// float of a new vertex is the two's mixed by where the edge meets the plane.
+fn cut(a: f32[], n: int, stride: int, b: f32[], plane: int) -> int {
+    m = 0
+    i = 0
+    while i < n {
+        j = i + 1
+        if j == n { j = 0 }
+        di = side(a, i * stride, plane)
+        dj = side(a, j * stride, plane)
+        if di >= 0.0 {
+            k = 0
+            while k < stride {
+                b[m * stride + k] = a[i * stride + k]
+                k = k + 1
+            }
+            m = m + 1
+        }
+        if (di >= 0.0) != (dj >= 0.0) {
+            t = di / (di - dj)
+            k = 0
+            while k < stride {
+                x = a[i * stride + k] as float
+                y = a[j * stride + k] as float
+                b[m * stride + k] = (x + (y - x) * t) as f32
+                k = k + 1
+            }
+            m = m + 1
+        }
+        i = i + 1
+    }
+    return m
+}
+
+// How far inside a plane a clip-space vertex is: 0 the near (z >= 0), 1
+// the far (z <= w), 2 w kept off zero.
+fn side(a: f32[], at: int, plane: int) -> float {
+    z = a[at + 2] as float
+    w = a[at + 3] as float
+    if plane == 0 { return z }
+    if plane == 1 { return w - z }
+    return w - 0.000001
+}
+
+// The screen vertex of clip vertex `at` of `a`, into `t` at `to`.
+fn screen(d: *Draw, a: f32[], at: int, t: f32[], to: int) {
+    w = a[at + 3] as float
+    iw = 1.0 / w
+    t[to] = snap(((a[at] as float) * iw * 0.5 + 0.5) * d.c.w) as f32
+    t[to + 1] = snap(((a[at + 1] as float) * iw * 0.5 + 0.5) * d.c.h) as f32
+    t[to + 2] = ((a[at + 2] as float) * iw) as f32
+    t[to + 3] = iw as f32
+    k = 0
+    while k < d.p.vary {
+        t[to + SV + k] = ((a[at + 4 + k] as float) * iw) as f32
+        k = k + 1
+    }
+}
+
+// Twice the signed area of a screen triangle (x right, y down): negative
+// when it goes counter-clockwise as it is seen, Vulkan's front.
+fn area2(t: f32[], at: int, sv: int) -> float {
+    x0 = t[at] as float
+    y0 = t[at + 1] as float
+    x1 = t[at + sv] as float
+    y1 = t[at + sv + 1] as float
+    x2 = t[at + 2 * sv] as float
+    y2 = t[at + 2 * sv + 1] as float
+    return (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+}
+
+// The mesh's triangles clipped, culled and set up as screen triangles.
+fn assemble(d: *Draw, mesh: *GeoMesh, cull: bool) {
+    stride = d.stride
+    sv = SV + d.p.vary
+    nt = mesh.index_count / 3
+    // a triangle clipped is at most MOST_CLIPPED vertices, a fan of
+    // MOST_CLIPPED - 2 screen triangles
+    d.tris = calloc((nt * (MOST_CLIPPED - 2) * 3 * sv) as long, 4)
+    idx = mesh.indices as int[]
+    clip = d.clip as f32[]
+    poly_a = calloc((MOST_CLIPPED * 2 * stride) as long, 4) as f32[]
+    poly_b = calloc((MOST_CLIPPED * 2 * stride) as long, 4) as f32[]
+    fan = calloc((MOST_CLIPPED * 2 * sv) as long, 4) as f32[]
+    tris = d.tris as f32[]
+    count = 0
+    i = 0
+    while i < nt {
+        k = 0
+        while k < 3 {
+            v = idx[i * 3 + k]
+            j = 0
+            while j < stride {
+                poly_a[k * stride + j] = clip[v * stride + j]
+                j = j + 1
+            }
+            k = k + 1
+        }
+        n = cut(poly_a, 3, stride, poly_b, 2)
+        n = cut(poly_b, n, stride, poly_a, 0)
+        n = cut(poly_a, n, stride, poly_b, 1)
+        if n >= 3 {
+            k = 0
+            while k < n {
+                screen(d, poly_b, k * stride, fan, k * sv)
+                k = k + 1
+            }
+            // culled as the whole triangle faces, the first of its fan
+            keep = true
+            if cull {
+                a = 0.0
+                k = 1
+                while k + 1 < n {
+                    // the fan's triangles all face one way; the largest says it surest
+                    j = 0
+                    while j < sv {
+                        tris[count * 3 * sv + j] = fan[j]
+                        tris[count * 3 * sv + sv + j] = fan[k * sv + j]
+                        tris[count * 3 * sv + 2 * sv + j] = fan[(k + 1) * sv + j]
+                        j = j + 1
+                    }
+                    a = a + area2(tris, count * 3 * sv, sv)
+                    k = k + 1
+                }
+                keep = a < 0.0
+            }
+            if keep {
+                k = 1
+                while k + 1 < n {
+                    j = 0
+                    while j < sv {
+                        tris[count * 3 * sv + j] = fan[j]
+                        tris[count * 3 * sv + sv + j] = fan[k * sv + j]
+                        tris[count * 3 * sv + 2 * sv + j] = fan[(k + 1) * sv + j]
+                        j = j + 1
+                    }
+                    if area2(tris, count * 3 * sv, sv) != 0.0 { count = count + 1 }
+                    k = k + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    free(poly_a as ptr)
+    free(poly_b as ptr)
+    free(fan as ptr)
+    d.count = count
+}
+
+// Whether an edge from (ax, ay) to (bx, by) of a triangle whose area2 is
+// positive (clockwise as seen, y down) is a top or a left one, by Vulkan's
+// rule: a pixel centre on it is the triangle's.
+fn top_left(ax: float, ay: float, bx: float, by: float) -> bool {
+    // going clockwise, the top edge runs level to the right and the left
+    // edge runs up
+    if ay == by { return bx > ax }
+    return by < ay
+}
+
+fn rows_block(start: int, end: int, worker: int, context: ptr) {
+    d = context as *Draw
+    c = d.c
+    sv = SV + d.p.vary
+    tris = d.tris as f32[]
+    px = c.color as byte[]
+    zb = c.depth as f32[]
+    vary = floats_of(d.scratch + ((worker * (d.p.vary + 5) * 4) as long), d.p.vary)
+    out = floats_of(d.scratch + (((worker * (d.p.vary + 5) + d.p.vary) * 4) as long), 4)
+    kill = ints_of(d.kills + ((worker * 4) as long), 1)
+    killed = kill.data as int[]
+    rgba = out.data as f32[]
+    vs = vary.data as f32[]
+    pixel = unbox_closure(d.p.pixel)
+    t = 0
+    while t < d.count {
+        at = t * 3 * sv
+        // its corners turned so its area2 is positive, each weight positive inside
+        i0 = at
+        i1 = at + sv
+        i2 = at + 2 * sv
+        if area2(tris, at, sv) < 0.0 {
+            i1 = at + 2 * sv
+            i2 = at + sv
+        }
+        x0 = tris[i0] as float
+        y0 = tris[i0 + 1] as float
+        x1 = tris[i1] as float
+        y1 = tris[i1 + 1] as float
+        x2 = tris[i2] as float
+        y2 = tris[i2 + 1] as float
+        top = y0
+        if y1 < top { top = y1 }
+        if y2 < top { top = y2 }
+        bottom = y0
+        if y1 > bottom { bottom = y1 }
+        if y2 > bottom { bottom = y2 }
+        // the rows whose centres it may cover, within the strip
+        r0 = ceil(top - 0.5) as int
+        r1 = ceil(bottom - 0.5) as int
+        if r0 < start { r0 = start }
+        if r1 > end { r1 = end }
+        if r0 < r1 {
+            left = x0
+            if x1 < left { left = x1 }
+            if x2 < left { left = x2 }
+            right = x0
+            if x1 > right { right = x1 }
+            if x2 > right { right = x2 }
+            c0 = ceil(left - 0.5) as int
+            c1 = ceil(right - 0.5) as int
+            if c0 < 0 { c0 = 0 }
+            if c1 > c.w { c1 = c.w }
+            area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+            tl0 = top_left(x1, y1, x2, y2)
+            tl1 = top_left(x2, y2, x0, y0)
+            tl2 = top_left(x0, y0, x1, y1)
+            row = r0
+            while row < r1 {
+                py = row + 0.5
+                col = c0
+                while col < c1 {
+                    pxc = col + 0.5
+                    // each weight the area of the triangle the pixel makes with an edge
+                    e0 = (x2 - x1) * (py - y1) - (pxc - x1) * (y2 - y1)
+                    e1 = (x0 - x2) * (py - y2) - (pxc - x2) * (y0 - y2)
+                    e2 = (x1 - x0) * (py - y0) - (pxc - x0) * (y1 - y0)
+                    inside = (e0 > 0.0 || (e0 == 0.0 && tl0)) && (e1 > 0.0 || (e1 == 0.0 && tl1)) && (e2 > 0.0 || (e2 == 0.0 && tl2))
+                    if inside {
+                        b0 = e0 / area
+                        b1 = e1 / area
+                        b2 = e2 / area
+                        // as the depth target holds it, a single, so the same triangle
+                        // drawn again passes the test it set
+                        z = ((b0 * (tris[i0 + 2] as float) + b1 * (tris[i1 + 2] as float) + b2 * (tris[i2 + 2] as float)) as f32) as float
+                        at_px = row * c.w + col
+                        if z >= 0.0 && z <= 1.0 && z <= (zb[at_px] as float) {
+                            iw = b0 * (tris[i0 + 3] as float) + b1 * (tris[i1 + 3] as float) + b2 * (tris[i2 + 3] as float)
+                            k = 0
+                            while k < d.p.vary {
+                                v = b0 * (tris[i0 + SV + k] as float) + b1 * (tris[i1 + SV + k] as float) + b2 * (tris[i2 + SV + k] as float)
+                                vs[k] = (v / iw) as f32
+                                k = k + 1
+                            }
+                            killed[0] = 0
+                            call(pixel, vary, pxc, py, kill, out)
+                            if killed[0] == 0 {
+                                o = at_px * 4
+                                a = rgba[3] as float
+                                if d.over {
+                                    if a < 0.0 { a = 0.0 }
+                                    if a > 1.0 { a = 1.0 }
+                                    k = 0
+                                    while k < 3 {
+                                        dst = (px[o + k] as int) / 255.0
+                                        px[o + k] = unorm((rgba[k] as float) * a + dst * (1.0 - a)) as byte
+                                        k = k + 1
+                                    }
+                                } else {
+                                    px[o] = unorm(rgba[0] as float) as byte
+                                    px[o + 1] = unorm(rgba[1] as float) as byte
+                                    px[o + 2] = unorm(rgba[2] as float) as byte
+                                }
+                                px[o + 3] = unorm(rgba[3] as float) as byte
+                                zb[at_px] = z as f32
+                            }
+                        }
+                    }
+                    col = col + 1
+                }
+                row = row + 1
+            }
+        }
+        t = t + 1
+    }
+}
+
+// The rows a strip of the picture is: small enough to share the rows of a
+// small canvas among the workers, large enough that a strip's walk of the
+// triangles is not most of its work.
+const STRIP = 8
+
+// The mesh (an ae3d.core mesh, its triangles by its indices) drawn with the
+// pair, its back faces culled when `cull`, blended over what is there by
+// the pixel shader's alpha when `over`. False, and last_error() says why,
+// when there is nothing to draw it with.
+draw(c: *CpuCanvas, p: *CpuPair, mesh: ptr, cull: bool, over: bool) -> bool {
+    g_error = ""
+    if c == null || p == null || mesh == null {
+        g_error = "a canvas, a pair and a mesh"
+        return false
+    }
+    m = mesh as *GeoMesh
+    if m.vertex_count <= 0 || m.index_count < 3 { return true }
+    d = Draw { c: c, p: p, verts: m.vertices, clip: null, stride: 4 + p.vary, tris: null, count: 0, over: over,
+               scratch: null, kills: null }
+    d.clip = calloc((m.vertex_count * d.stride) as long, 4)
+    jobs.parallel_for(vertex_block, m.vertex_count, 256, (&d) as ptr)
+    assemble(&d, m, cull)
+    workers = jobs.threads()
+    d.scratch = calloc((workers * (p.vary + 5)) as long, 4)
+    d.kills = calloc(workers as long, 4)
+    jobs.parallel_for(rows_block, c.h, STRIP, (&d) as ptr)
+    c.drawn = c.drawn + d.count
+    free(d.clip)
+    free(d.tris)
+    free(d.scratch)
+    free(d.kills)
+    return true
+}

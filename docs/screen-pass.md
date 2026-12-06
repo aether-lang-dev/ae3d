@@ -106,6 +106,35 @@ OpenGL compiles the tree's GLSL when the pass is set, and needs no SPIR-V:
 `engine_set_screen_pass(e, s, null)` is enough there. On Vulkan a pass with
 no SPIR-V is left out, and said.
 
+## On the CPU: the same shader, native
+
+The quote is Aether to begin with, so `ae3d.quotegen` can also write it out
+as an ordinary Aether function that the program compiles with itself, where
+`gpu.cpu_run` walks its tree a node at a time. The generator beside the
+program:
+
+```aether,fragment
+import ae3d.quotegen
+
+main() {
+    g = quotegen.native_begin("examples/lib/screenpass_native/module.ae", "examples/screen_pass.ae's pass")
+    quotegen.native_add(g, "rings_cpu", screenpass.rings(vec2(1.0, 1.0), 0.0))
+    os.exit(quotegen.native_finish(g))
+}
+```
+
+and the program calls `screenpass_native.rings_cpu(...)` a pixel at a time,
+the quote's captures first, in the order the tree has them (the order its
+body first reads them; the module's signature says), then its parameter.
+The module works in singles, as a GPU does: each scalar float is rounded to
+a single as it is made, and the quote's helpers are written in beside it.
+`rings_cpu_hash()` is the tree's hash, to know the module is the shader's
+as it is now. `tests/test_quote_native.ae` holds it to `cpu_run`, within
+3.0e-8 on every pixel, and runs 520 to 810 times as fast as it (a frame of
+96 x 64 of its noise shader in 0.37 to 1.13 ms on an Apple M6). A kernel, a
+quote run for each index of a range, is written out the same way
+([compute.md](compute.md)).
+
 ## Checked by
 
 `examples/screen_pass.ae` draws the same picture on Vulkan and on OpenGL,
