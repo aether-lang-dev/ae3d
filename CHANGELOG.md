@@ -2,6 +2,26 @@
 
 ## [current]
 
+### A canvas drawn on the CPU
+
+- `ae3d.cpucanvas`: a program's canvas drawn with no GPU, by the same
+  quoted pair as native code (`quotegen.native_add_pair`, which writes
+  `<name>_cpu(vs, ps)`), over a mesh's triangles into RGBA and depth: the
+  vertices, then the rows in strips, spread over `ae3d.jobs`'s pool. By the
+  GPU canvas's rules (Vulkan's clip space, the top-left rule, depth less or
+  equal, `over`, `discard`), so on an Apple M6 no pixel of seven test scenes
+  is more than a step of 255 from the GPU's on Vulkan or OpenGL
+  (`tests/test_cpucanvas`). The globe of `examples/canvas.ae` (C switches
+  it) at 480 x 480: 2.9 ms on one thread, 0.71 ms on twelve.
+- `engine_texture_update`: a program's picture given new bytes; on Vulkan
+  copied into the texture at the start of the next frame, before the
+  canvases. The slot's staging of in-frame texture updates is now let go
+  by `vkframe.frame_begin`, after its fence.
+- OpenGL's canvas `over` writes the source's alpha, as Vulkan's does (it
+  blended the alpha too: 0.5 over 1 was 0.75 on OpenGL, 0.5 on Vulkan).
+- A quote's native code rounds an `f32` node to a single too (a vector's
+  lane times a literal was made in double).
+
 ### Kernels, and a quote shader run natively
 
 - `gpu.kernel(name) quote | i: int | { ... }`: a quote run for each index
