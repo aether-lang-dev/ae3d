@@ -521,11 +521,20 @@ fi
 # every shader's SPIR-V is, byte for byte, what glslang makes of it. It
 # needs glslang 16.6.0, the version the SPIR-V is made with, and says so when
 # it is not on PATH (scripts/glslang.sh fetches Khronos' build on Linux).
+# On Linux x86_64 that glslang is fetched (and kept) here as the CI workflow
+# does, so a lab machine with its distro's older glslang checks the shaders
+# too, rather than reporting them out of date. Elsewhere, PATH's is used.
+shaders_path="$PATH"
+if [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ]; then
+    if glslang_bin=$(./scripts/glslang.sh 2>/tmp/ae3d_glslang.log); then
+        shaders_path="$glslang_bin:$PATH"
+    fi
+fi
 step "Vulkan shaders regenerated"
 if ! ./build.sh tools/generate_shaders.ae >/tmp/ae3d_shaders.log 2>&1; then
     fail "generate_shaders (build)"
     sed "s/^/        /" /tmp/ae3d_shaders.log | head -12
-elif ./build/generate_shaders --check >/tmp/ae3d_shaders.log 2>&1; then
+elif PATH="$shaders_path" ./build/generate_shaders --check >/tmp/ae3d_shaders.log 2>&1; then
     pass "src/ae3d/vkspirv/glsl, vkscene, vkspirv's SPIR-V and src/ae3d/metal are what src/ae3d/shaders and the quoted shaders produce"
 else
     fail "generated Vulkan shaders are out of date; run build/generate_shaders"
