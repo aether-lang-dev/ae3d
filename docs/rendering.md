@@ -2337,9 +2337,15 @@ past its distance there were no shadows at all.
 
 - **The splits.** The view is cut in depth into four slices, out to the
   shadow distance (`engine_set_shadow_distance`), or as far as the scene
-  reaches when none is set. The cuts are three-quarters logarithmic and a
-  quarter uniform, so the near slice is short and sharp and the far one
-  long.
+  reaches when none is set. The cuts are 95% logarithmic and 5% uniform,
+  and the logarithmic cut runs from a metre out rather than from the
+  camera's near plane, so the near slice is a few metres deep on any
+  scene. Logarithmic from a tenth of a metre, its first cut fell under a
+  metre out and needed a quarter uniform to be usable, and on a scene a
+  kilometre deep the quarter made the near slice the depth of the scene
+  over sixteen: on `examples/race_track.ae`, 1130 m deep, the near slice
+  was 71 m and its texels about 7 cm, a car's shadow a staircase. It is
+  now 19.6 m and 1.9 cm.
 - **One map each.** Every slice gets a 2048-texel map in one 4096-texel
   depth atlas, two by two.
 - **The fit.** Each map is fitted to the smallest sphere around its slice
@@ -2362,6 +2368,14 @@ past its distance there were no shadows at all.
   and 250 with the test. Vulkan draws the casters kind by kind -- plain and batched,
   skinned, crowds, point streams -- each into every cascade in turn, so each
   pipeline is bound once.
+- **The bias.** The shader reads a receiver off its surface by world
+  lengths in its cascade's texels: along its normal by a texel, more as it
+  turns from the light, and toward the light by as many texels as the
+  filter's taps lie out. It used to subtract a fixed share of the map's
+  depth instead, and that depth runs back as far as the scene does: on the
+  1130 m track the share was most of a metre, every shadow within it of
+  its caster was lost, and a car's shadow started a body's length from its
+  wheels.
 - **The seams.** The scene shader picks a pixel's cascade by its depth
   along the view and blends the next one in over the last tenth of each, so
   no seam shows where the texels change size.
