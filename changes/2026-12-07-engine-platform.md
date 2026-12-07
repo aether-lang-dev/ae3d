@@ -29,3 +29,11 @@
   engine finds GLFW's native functions when it runs, so a GLFW built for X11
   alone, for Wayland alone (Debian 12's `libglfw3-wayland`) or for both (3.4)
   all link and run. ChromeOS's Venus GPU presents through nothing else.
+
+### Scripts
+
+- A script rebuilt over the agent channel (`script.reload` with a source) runs
+  its build through `bash` when the tool is a shell script, as
+  `tools/drive_editor.ae` already did: Windows starts only a program, and
+  `scripts/build_script.sh` handed to it failed to spawn, so
+  `test_agent_script` failed its first build there (#1156).
