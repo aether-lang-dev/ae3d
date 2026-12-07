@@ -1,0 +1,307 @@
+// Parallax occlusion (#1264), on Vulkan.
+//
+// A 6 m square, black for u under a quarter and white over it, so its colour's
+// edge is a line across the square; a camera 6 m off looking down at it from
+// 60 and then 80 degrees off its normal, the edge a row of the frame:
+//   - its height all 0 under the reference plane 1, 0.3 m deep: the eye's
+//     ray meets the bottom, and the square looks as the same square lowered
+//     0.3 m without parallax. The edge's row on both within a pixel; the
+//     same at 80 degrees, where a lookup unshifted would be far off. That
+//     is the analytic h tan(theta), drawn by real geometry rather than
+//     computed, so no camera model is assumed;
+//   - with no parallax the edge stays where the square's own uv puts it,
+//     rows away from the lowered square's;
+//   - past the fade's end the march is off: the edge is the plain square's;
+//   - a ridge of height 1 across the square (u 0.225 to 0.275), the rest a
+//     pit 0.3 m deep, under a low sun from one side: with its own shadow
+//     the lee side of the ridge is darker than the side facing the sun,
+//     and without it the two are alike.
+// The maps are painted images, registered by name.
+
+import std.mem
+import ae3d.core
+import ae3d.picture
+import ae3d.vulkan
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 320
+const HEIGHT = 240
+const DEEP = 0.3
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(x: float) -> float { if x < 0.0 { return 0.0 - x } return x }
+
+// A 64 by 4 image under `name`, grey `low` with u in [from, to) grey `high`.
+paint(name: string, low: int, high: int, from: float, to: float) { paint_alpha(name, low, high, from, to, 255) }
+
+// The same, its alpha `alpha` (a ground layer's height).
+paint_alpha(name: string, low: int, high: int, from: float, to: float, alpha: int) {
+    px = calloc(64 * 4, 4)
+    y = 0
+    while y < 4 {
+        x = 0
+        while x < 64 {
+            u = ((x as float) + 0.5) / 64.0
+            v = low
+            if u >= from && u < to { v = high }
+            i = (y * 64 + x) * 4
+            mem.set_byte(px, i, v)
+            mem.set_byte(px, i + 1, v)
+            mem.set_byte(px, i + 2, v)
+            mem.set_byte(px, i + 3, alpha)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, px, 64, 4)
+    free(px)
+}
+
+// A flat normal map, 4 by 4, under `name`.
+paint_flat_normal(name: string) {
+    px = calloc(16, 4)
+    i = 0
+    while i < 16 {
+        mem.set_byte(px, i * 4, 128)
+        mem.set_byte(px, i * 4 + 1, 128)
+        mem.set_byte(px, i * 4 + 2, 255)
+        mem.set_byte(px, i * 4 + 3, 255)
+        i = i + 1
+    }
+    _r = picture.register_rgba(name, px, 4, 4)
+    free(px)
+}
+
+bright(pixels: ptr, x: int, y: int) -> float {
+    i = (y * WIDTH + x) * 4
+    return (mem.get_byte(pixels, i) as float + mem.get_byte(pixels, i + 1) as float + mem.get_byte(pixels, i + 2) as float) / 3.0
+}
+
+// The row, to a fraction, where the middle column crosses between dark and
+// light (half way between its least and most) nearest the frame's middle
+// row; -1 when it does not. The nearest, as the colour repeats: far rows
+// whose uv the march moves past 1 cross again.
+edge_row(pixels: ptr) -> float {
+    x = WIDTH / 2
+    least = 1000.0
+    most = 0.0
+    y = 0
+    while y < HEIGHT {
+        b = bright(pixels, x, y)
+        if b < least { least = b }
+        if b > most { most = b }
+        y = y + 1
+    }
+    if most - least < 20.0 { return 0.0 - 1.0 }
+    mid = (least + most) * 0.5
+    best = 0.0 - 1.0
+    y = 1
+    while y < HEIGHT {
+        a = bright(pixels, x, y - 1)
+        b = bright(pixels, x, y)
+        if (a - mid) * (b - mid) <= 0.0 && a != b {
+            at = (y - 1) as float + (mid - a) / (b - a)
+            if best < 0.0 || absf(at - (HEIGHT / 2) as float) < absf(best - (HEIGHT / 2) as float) { best = at }
+        }
+        y = y + 1
+    }
+    return best
+}
+
+// The mean of the frame's columns left of the middle and right of it.
+halves(pixels: ptr) -> (float, float) {
+    left = 0.0
+    right = 0.0
+    y = 0
+    while y < HEIGHT {
+        x = 0
+        while x < WIDTH / 2 {
+            left = left + bright(pixels, x, y)
+            right = right + bright(pixels, WIDTH - 1 - x, y)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    n = (WIDTH / 2 * HEIGHT) as float
+    return left / n, right / n
+}
+
+// A 6 m square, its u 0 to 0.5 along x and v 0 to 1 along z: the march
+// moves the uv toward u 1 and never past it, so the colour does not repeat.
+square_model() -> *Model {
+    m = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    core.mesh_reserve(m.mesh, 4, 6)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0, 0.0, 0.0), 0.0, 0.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0, 0.0, 6.0), 0.0, 1.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(6.0, 0.0, 0.0), 0.5, 0.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(6.0, 0.0, 6.0), 0.5, 1.0, up)
+    core.mesh_push_triangle(m.mesh, 0, 3, 2)
+    core.mesh_push_triangle(m.mesh, 0, 1, 3)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+var g_layered = false
+var g_left = 0.0
+var g_right = 0.0
+
+// The square at height `y`, coloured `colour`, its height `height` ("" none)
+// at `amplitude` metres with its own shadow's `shadow` steps, fading over
+// `fade_start` to `fade_end`: the edge's row, the halves in g_left, g_right.
+shot(backend: *Backend, cam: *Camera, sun: *Light, y: float, colour: string, height: string, amplitude: float,
+     shadow: float, fade_start: float, fade_end: float) -> float {
+    square = square_model()
+    core.model_set_position(square, 0.0 - 3.0, y, 0.0 - 3.0)
+    core.model_set_diffuse(square, 1.0, 1.0, 1.0)
+    core.model_set_pbr(square, 0.0, 1.0)
+    core.model_ensure_material(square)
+    m = core.model_material_at(square, 0)
+    if g_layered {
+        // One ground layer, its colour's A its height, repeated once.
+        core.material_set_layer(m, 0, colour, "parallax_test#flat", 1.0, 1.0)
+        core.material_set_parallax(m, amplitude, 1.0, 16.0, 64.0, fade_start, fade_end)
+    } else {
+        core.model_set_texture(square, colour)
+    }
+    if height != "" {
+        core.material_set_height_path(m, height)
+        core.material_set_parallax(m, amplitude, 1.0, 16.0, 64.0, fade_start, fade_end)
+        core.material_set_parallax_shadow(m, shadow)
+    }
+    core.backend_add_model(backend, square)
+    i = 0
+    while i < 3 {
+        core.backend_render(backend, cam, sun)
+        i = i + 1
+    }
+    pixels = core.backend_frame_pixels(backend)
+    row = edge_row(pixels)
+    g_left, g_right = halves(pixels)
+    core.backend_remove_model(backend, square)
+    core.model_free(square)
+    return row
+}
+
+// The camera 6 m from the square's middle, `degrees` off its normal, looking
+// along +x at it.
+aim(cam: *Camera, degrees: float) {
+    t = degrees * 0.017453292519943295
+    core.camera_set_position(cam, core.vec3(0.0 - 6.0 * core.sin_of(t), 6.0 * core.cos_of(t), 0.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+}
+
+main() {
+    println("parallax: parallax occlusion from a material's height (#1264)")
+    if !vulkan.available() {
+        println("  vulkan: SKIP no Vulkan driver (${vulkan.last_error()})")
+        println("parallax: all checks passed")
+        return
+    }
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        println("parallax: all checks passed")
+        return
+    }
+    backend = &pass
+    core.backend_set_clear_color(backend, 0.4, 0.5, 0.6)
+    paint("parallax_test#edge", 0, 255, 0.25, 2.0)
+    paint("parallax_test#white", 255, 255, 0.0, 2.0)
+    paint("parallax_test#pit", 0, 0, 0.0, 2.0)
+    paint("parallax_test#ridge", 0, 255, 0.225, 0.275)
+    paint_alpha("parallax_test#layer_edge", 0, 255, 0.25, 2.0, 0)
+    paint_flat_normal("parallax_test#flat")
+    cam = core.camera_new(WIDTH, HEIGHT)
+    sun = core.light_sun(core.vec3(0.0, 1.0, 0.0))
+
+    angles = [60.0, 80.0]
+    k = 0
+    while k < 2 {
+        aim(cam, angles[k])
+        plain = shot(backend, cam, sun, 0.0, "parallax_test#edge", "", 0.0, 0.0, 30.0, 40.0)
+        lowered = shot(backend, cam, sun, 0.0 - DEEP, "parallax_test#edge", "", 0.0, 0.0, 30.0, 40.0)
+        marched = shot(backend, cam, sun, 0.0, "parallax_test#edge", "parallax_test#pit", DEEP, 0.0, 30.0, 40.0)
+        faded = shot(backend, cam, sun, 0.0, "parallax_test#edge", "parallax_test#pit", DEEP, 0.0, 1.0, 2.0)
+        // The fade across the distance where the eye's ray to the edge, DEEP
+        // down, crosses the square: part way, not a pop. The band 5 m wide: the
+        // shift (DEEP tan theta, 1.7 m at 80 degrees) times the fade's steepest
+        // slope (1.5 over the band) kept under 1, or the faded uv folds back
+        // on itself and the edge shows twice (material_set_parallax).
+        t = angles[k] * 0.017453292519943295
+        up = 6.0 * core.cos_of(t)
+        along = 6.0 * core.sin_of(t)
+        crossing = core.sqrt_of(along * along + (up + DEEP) * (up + DEEP)) * up / (up + DEEP)
+        halfway = shot(backend, cam, sun, 0.0, "parallax_test#edge", "parallax_test#pit", DEEP, 0.0, crossing - 2.5, crossing + 2.5)
+        println("  ${angles[k]} degrees: the edge's row plain ${plain}, the square lowered ${DEEP} m ${lowered}, marched ${marched}, past the fade ${faded}")
+        check("${angles[k]} degrees: marched, the edge is where the lowered square's is, within a pixel",
+              plain >= 0.0 && lowered >= 0.0 && marched >= 0.0 && absf(marched - lowered) <= 1.0)
+        check("${angles[k]} degrees: unmarched, it is rows away from it", absf(plain - lowered) > 3.0)
+        check("${angles[k]} degrees: past the fade's end the march is off", absf(faded - plain) <= 0.5)
+        lo = plain
+        hi = marched
+        if lo > hi {
+            lo = marched
+            hi = plain
+        }
+        println("    in the fade's middle the edge's row ${halfway}")
+        check("${angles[k]} degrees: in the fade's middle the edge is part way between, not at either end",
+              halfway > lo + 1.0 && halfway < hi - 1.0)
+        k = k + 1
+    }
+
+    // The same pit on a layered ground (#1114), its one layer's colour's A
+    // its height: Paddock's track.
+    aim(cam, 60.0)
+    lowered = shot(backend, cam, sun, 0.0 - DEEP, "parallax_test#edge", "", 0.0, 0.0, 30.0, 40.0)
+    g_layered = true
+    layered = shot(backend, cam, sun, 0.0, "parallax_test#layer_edge", "", DEEP, 0.0, 30.0, 40.0)
+    layered_flat = shot(backend, cam, sun, 0.0, "parallax_test#layer_edge", "", 0.0, 0.0, 30.0, 40.0)
+    g_layered = false
+    println("  layered ground, 60 degrees: the lowered square's edge ${lowered}, marched ${layered}, no parallax ${layered_flat}")
+    check("a layered ground marches its layers' heights: its edge where the lowered square's is, within a pixel",
+          layered >= 0.0 && absf(layered - lowered) <= 1.0)
+    check("and without parallax it stays rows away", absf(layered_flat - lowered) > 3.0)
+
+    // The ridge under a low sun from -x, seen from above: its lee side +x.
+    core.light_free(sun)
+    sun = core.light_sun(core.vec3(0.0 - 0.8, 0.6, 0.0))
+    core.camera_set_position(cam, core.vec3(0.0, 6.0, 2.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    _a = shot(backend, cam, sun, 0.0, "parallax_test#white", "parallax_test#ridge", DEEP, 0.0, 30.0, 40.0)
+    unshadowed_l = g_left
+    unshadowed_r = g_right
+    _b = shot(backend, cam, sun, 0.0, "parallax_test#white", "parallax_test#ridge", DEEP, 16.0, 30.0, 40.0)
+    shadowed_l = g_left
+    shadowed_r = g_right
+    println("  ridge: without its shadow the sun's side ${unshadowed_l}, the lee ${unshadowed_r}; with it ${shadowed_l}, ${shadowed_r}")
+    check("without its own shadow the ridge's two sides are alike", absf(unshadowed_l - unshadowed_r) < 1.0)
+    check("with it the lee side is darker", shadowed_r < shadowed_l - 2.0)
+    check("and the side facing the sun is as it was", absf(shadowed_l - unshadowed_l) < 1.0)
+
+    core.light_free(sun)
+    core.camera_free(cam)
+    core.backend_cleanup(backend)
+    vulkan.renderer_free(r)
+    if g_failures == 0 {
+        println("parallax: all checks passed")
+    } else {
+        println("parallax: ${g_failures} failure(s)")
+        exit(1)
+    }
+}

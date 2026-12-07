@@ -59,6 +59,8 @@ struct DrawMaterial {
     vec4 layer_scale;
     vec4 layer_roughness;
     float layer_blend;
+    vec4 parallax;
+    vec4 parallax_steps;
 };
 uniform DrawMaterial material;
 uniform Cut cut;

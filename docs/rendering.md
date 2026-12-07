@@ -1591,6 +1591,65 @@ A scene file keeps a material's layers and blend depth, and the mesh file
 of a generated mesh (a terrain) keeps its second UV, colours and layer
 weights, so a saved ground comes back painted.
 
+### Parallax occlusion: a height in the surface (#1264, Vulkan)
+
+Paving stones, a cobbled street, asphalt's grains, a brick wall's mortar:
+a surface's height drawn by moving where each pixel reads its maps, with no
+more geometry. This is UE5's ParallaxOcclusionMapping node and HDRP Lit's
+pixel displacement.
+- `core.material_set_height_path(m, path)` names a height map: white is
+  the top, black the bottom, and its R is read. It is packed into the
+  surface texture's A beside the ORM maps above, so it takes no sampler of
+  its own. A ground with layers needs none: each layer's colour's alpha is
+  already its height, weighted as the vertex weights the layers.
+- `core.material_set_parallax(m, amplitude, reference, steps_least,
+  steps_most, fade_start, fade_end)` turns it on:
+  - `amplitude`: the height's depth in metres;
+  - `reference`: where the mesh's own surface sits in it, 1 by default (the
+    top, the height carved in, so nothing rises past the silhouette);
+  - `steps_least` and `steps_most`: the march's steps face on and at a
+    grazing angle;
+  - `fade_start` and `fade_end`: the distances over which it fades out to
+    plain mapping (30 to 40 m by default). Beyond `fade_end` nothing is
+    marched.
+- `core.material_set_parallax_shadow(m, steps)` adds the height's own
+  shadow from the key light, a short march from the hit toward the sun
+  (0 none).
+
+The pixel shader walks the eye's ray down from the top of the height in
+steps, then refines the crossing by the secant between the last two. The
+ray's slope comes from the UV's own gradients in the world, so the
+amplitude is in metres whatever the UV's stretch. The heights are read at
+the mesh UV's footprint (`textureGrad`), so a grazing march reads the mip a
+plain lookup would and does not shimmer. The normal map's frame stays the
+mesh's own.
+
+It is not drawn on a triplanar surface, or on layers with their tiles
+broken up: their lookups are not the mesh's UV.
+
+The fade band wants to be wider than 1.5 times the shift it fades (the
+amplitude times the tangent of the eye's angle off the normal at
+`fade_start`). If it is narrower, the faded UV folds back and an edge shows
+twice. The defaults keep 2 cm of asphalt clear of that seen from 0.8 m up.
+
+The scene file keeps `height_path` and the `parallax_*` fields.
+
+`tests/test_parallax.ae` checks:
+- a height of 0 under a reference of 1, 0.3 m deep, puts a colour edge on
+  the row where the same square lowered 0.3 m puts it, within a pixel, at 60
+  and 80 degrees (measured: within 0.001 of a row), on a plain material and
+  on a layered ground;
+- the fade's middle lands part way, and past its end the march is off;
+- with its shadow, a ridge's lee side is darker under a low sun.
+
+`benchmarks/bench_parallax.ae` (1920x1080, 4x MSAA, RTX 4070 Ti, a 2 km road
+of 2 cm grains), the GPU opaque stage:
+
+| View | Parallax | And its shadow |
+|---|---|---|
+| A cockpit 0.8 m up | +0.29 ms (0.24 to 0.53) | +0.42 ms |
+| Looking down from 1.7 m | +0.08 ms | +0.14 ms |
+
 ### Cutouts: glTF's alphaMode, and their shadows
 
 A glTF material's `alphaMode` says how its base colour's alpha is read
