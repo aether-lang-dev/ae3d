@@ -39,9 +39,9 @@ forward(x: Floats, w: Floats, b: Floats, a: Floats, ins: int, outs: int) -> *Gpu
   captures are its buffers: `floats_at_i(b, k)` and `ints_at_i(b, k)` read
   them, `floats_set(b, k, v)` and `ints_set(b, k, v)` write them. A buffer
   the kernel never writes is bound read only on the GPU.
-- **Params.** Every other value it captures (ints and floats) is a param,
-  read as its variable is when the kernel is dispatched or run. Ints of a
-  kernel are 32 bits, as GLSL's.
+- **Params.** Every other value it captures (ints, floats, vectors) is a
+  param, read as its variable is when the kernel is dispatched or run. Ints
+  of a kernel are 32 bits, as GLSL's.
 - **Each index is its own.** A thread runs one index and sees no other
   thread's work: there is no shared memory, no atomics and no order among
   the indices of one dispatch. A sum across many values is a loop inside
