@@ -12,3 +12,20 @@
   the height kept (to 0.1 mm, against 5 cm before), whatever the runner's speed.
   On a slow CI runner the agent took the checkpoint frames after the test read
   the height, and the check failed (#1225).
+
+### Vulkan
+
+- The device is the best that can draw and present: a discrete GPU, then an
+  integrated one, a virtual one, any other, and a CPU rasterizer last,
+  whatever order the loader lists them in (#1247). It used to be the first
+  listed, a GPU first only where Mesa's device-select layer sorted them: with
+  MoltenVK and lavapipe both loaded, lavapipe listed first was taken. Now the
+  M1 is taken in either order. `AE3D_VK_DEVICE` names one by index or by a
+  piece of its name; one that cannot draw or present stops the program with
+  the list, rather than another taken in its place. A failed swapchain or
+  present names the device, its kind and the window system.
+- On Linux a window presents through Wayland where GLFW chose Wayland,
+  through `VK_KHR_wayland_surface`, and through X11 otherwise (#1246). The
+  engine finds GLFW's native functions when it runs, so a GLFW built for X11
+  alone, for Wayland alone (Debian 12's `libglfw3-wayland`) or for both (3.4)
+  all link and run. ChromeOS's Venus GPU presents through nothing else.
