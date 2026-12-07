@@ -1,0 +1,426 @@
+// A racing car on aephysics (#1231), held to what the physics says it must
+// do, each check against a result worked out apart from the simulation:
+//
+//   - at rest, the wheels carry the car's weight, split front and rear as
+//     its centre of mass sits between the axles (statics);
+//   - flat out in top gear it settles at the speed where the engine's
+//     torque through the gears meets drag and rolling resistance (a power
+//     balance, solved here by bisection);
+//   - on a skidpad at a steady speed and steer it runs the radius the
+//     bicycle model gives, R = (L + K v^2) / delta, its understeer gradient
+//     K = m / L (b / Cf - a / Cr) from the tyres' cornering stiffness at the
+//     axles' loads (Milliken and Milliken, Race Car Vehicle Dynamics, ch. 5);
+//   - there the open diff turns the outer wheel faster than the inner by
+//     the radii they run, and a locked diff turns them alike;
+//   - braking below the limit, it slows at the brakes' torque over the
+//     wheels' radius on the car's mass and its wheels' inertia, the front
+//     taking the bias's share; at full pedal the wheels lock and stay
+//     locked, not chattering through zero;
+//   - at speed the wheels carry the downforce, 1/2 rho Cl A v^2, besides
+//     the weight;
+//   - two runs from the same start with the same controls are the same
+//     car to the bit, and a car restored to a saved state steps on as it
+//     did.
+
+import aephysics.math
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.hull
+import aephysics.shape
+import ae3d.vehicle
+import ae3d.vehicle (Vehicle, VehicleSpec, Corner)
+import ae3d.tyre
+extern exit(code: int)
+extern sin(x: float) -> float
+extern atan(x: float) -> float
+extern asin(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const HZ = 400.0
+const STEP = 0.0025
+// spec_formula's car, as its doc gives it.
+const MASS = 600.0
+const WHEELBASE = 2.95
+const FRONT_SHARE = 0.45             // of the weight on the front axle
+const COG = 0.30                     // m up from the ground
+const RADIUS = 0.33
+const WHEEL_INERTIA = 1.2
+const G = 9.81
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+
+struct Rig {
+    world: WorldId
+    body: BodyId
+    spec: *VehicleSpec
+    car: *Vehicle
+    ground: *HullData                // the ground's shape, the caller's to free after the world
+}
+
+// Behind the centre of mass, the front axle's distance a and the rear's b.
+axle_a() -> float { return WHEELBASE * (1.0 - FRONT_SHARE) }
+axle_b() -> float { return WHEELBASE * FRONT_SHARE }
+
+// ae3d.vehicle's open-wheel car, `aero` false taking its wings off so a
+// check sees the tyres alone, its diff `diff`, driven as a driver would:
+// traction control on, not spinning the rears up.
+race_spec(aero: bool, diff: int) -> *VehicleSpec {
+    s = vehicle.spec_formula()
+    if !aero {
+        s.aero.lift_front = 0.0
+        s.aero.lift_rear = 0.0
+    }
+    s.drive.diff = diff
+    s.drive.traction = 0.12
+    return s
+}
+
+// A flat world as far as the car will go, gravity at g, and the car on it.
+rig_new(aero: bool, diff: int) -> Rig {
+    return rig_of(race_spec(aero, diff), MASS, vehicle.formula_inertia(), COG)
+}
+
+// A flat world, gravity at g, and the car `s` on it: its whole `mass`, its
+// principal moments, its centre of mass `height` up.
+rig_of(s: *VehicleSpec, mass: float, m: Vec3, height: float) -> Rig {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - G, 0.0)
+    world = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    ground = dynamics.create_body(world, &gdef)
+    sdef = dynamics.default_shape_def()
+    ground_hull = hull.make_box_hull(10000.0, 1.0, 10000.0)
+    _g = dynamics.create_hull_shape(ground, &sdef, ground_hull)
+    cdef = dynamics.default_body_def()
+    cdef.kind = dynamics.BODY_DYNAMIC
+    cdef.position = math.vec3(0.0, height + 0.01, 0.0)
+    cdef.enable_sleep = false
+    body = dynamics.create_body(world, &cdef)
+    inertia = Matrix3 { cx: math.vec3(m.x, 0.0, 0.0), cy: math.vec3(0.0, m.y, 0.0), cz: math.vec3(0.0, 0.0, m.z) }
+    dynamics.body_set_mass_data(body, MassData { mass: mass, center: math.vec3_zero(), inertia: inertia })
+    car = vehicle.vehicle_new(world, body, s)
+    // The tyres at their working temperature, as after an out lap: the
+    // checks see their full grip.
+    k = 0
+    while k < 4 {
+        tyre.set_temperature(vehicle.wheel_tyre(car, k), vehicle.spec_corner(s, k).tyre.best_temperature)
+        k = k + 1
+    }
+    return Rig { world: world, body: body, spec: s, car: car, ground: ground_hull }
+}
+
+rig_free(r: *Rig) {
+    vehicle.vehicle_free(r.car)
+    vehicle.spec_free(r.spec)
+    dynamics.destroy_world(r.world)
+    hull.destroy_hull(r.ground)
+}
+
+tick(r: *Rig) {
+    vehicle.step(r.car, STEP)
+    physics_world.step(r.world, STEP, 1)
+}
+
+// Steps for `seconds`, the throttle holding `target` m/s (a PI governor,
+// its integral held while the throttle is pinned, so it does not wind up
+// and overshoot), 0 target none.
+drive(r: *Rig, seconds: float, target: float) {
+    n = (seconds * HZ) as int
+    integral = 0.0
+    i = 0
+    while i < n {
+        if target > 0.0 {
+            err = target - vehicle.speed(r.car)
+            out = 0.15 * err + 0.05 * (integral + err * STEP)
+            if out > 0.0 && out < 1.0 { integral = integral + err * STEP }
+            vehicle.set_throttle(r.car, 0.15 * err + 0.05 * integral)
+        }
+        tick(r)
+        i = i + 1
+    }
+}
+
+// Two seconds braking into a turn from wherever the car is: the sum of the
+// chassis's x and the wheels' spins, which any difference shows in.
+rewind_run(r: *Rig) -> float {
+    vehicle.set_throttle(r.car, 0.0)
+    vehicle.set_brake(r.car, 0.6)
+    vehicle.set_steer(r.car, 0.3)
+    i = 0
+    while i < 800 {
+        tick(r)
+        i = i + 1
+    }
+    sum = dynamics.body_get_position(r.body).x
+    k = 0
+    while k < 4 {
+        sum = sum + vehicle.wheel_spin(r.car, k) + vehicle.wheel_tyre(r.car, k).temperature
+        k = k + 1
+    }
+    return sum
+}
+
+total_load(r: *Rig) -> float {
+    return vehicle.wheel_load(r.car, 0) + vehicle.wheel_load(r.car, 1) + vehicle.wheel_load(r.car, 2) + vehicle.wheel_load(r.car, 3)
+}
+
+// The engine's torque at full throttle less its friction, by rpm, as the
+// spec has it.
+net_torque(s: *VehicleSpec, r: float) -> float {
+    d = &s.drive
+    rpms = d.curve_rpm as float[]
+    nms = d.curve_torque as float[]
+    t = nms[d.points - 1]
+    i = 1
+    while i < d.points {
+        if r <= rpms[i] {
+            t = nms[i - 1] + (nms[i] - nms[i - 1]) * (r - rpms[i - 1]) / (rpms[i] - rpms[i - 1])
+            break
+        }
+        i = i + 1
+    }
+    return t - d.friction - d.friction_rpm * r / 1000.0
+}
+
+main() {
+    println("vehicle: a racing car on aephysics, held to its physics (#1231)")
+
+    // ── Statics ──
+    r = rig_new(false, vehicle.DIFF_OPEN)
+    check("the test's car is spec_formula's", absf(vehicle.formula_mass() - MASS) < 0.0000001 &&
+          absf(vehicle.spec_corner(r.spec, 2).mount.z - vehicle.spec_corner(r.spec, 0).mount.z - WHEELBASE) < 0.0000001 &&
+          absf(vehicle.spec_corner(r.spec, 0).radius - RADIUS) < 0.0000001 && absf(vehicle.spec_corner(r.spec, 0).inertia - WHEEL_INERTIA) < 0.0000001)
+    vehicle.set_gear(r.car, 1)
+    drive(&r, 3.0, 0.0)
+    weight = MASS * G
+    total = total_load(&r)
+    front = vehicle.wheel_load(r.car, 0) + vehicle.wheel_load(r.car, 1)
+    println("  at rest: the wheels carry ${total} N of ${weight}, the front ${front / total}")
+    check("at rest the wheels carry the car's weight", absf(total - weight) < 0.005 * weight)
+    check("split as its centre of mass sits between the axles", absf(front / total - FRONT_SHARE) < 0.01)
+    check("left and right alike", absf(vehicle.wheel_load(r.car, 0) - vehicle.wheel_load(r.car, 1)) < 0.001 * weight)
+    rig_free(&r)
+
+    // ── Top speed: the power balance ──
+    r = rig_new(true, vehicle.DIFF_OPEN)
+    s = r.spec
+    gear = 2
+    vehicle.set_gear(r.car, gear)
+    vehicle.set_throttle(r.car, 1.0)
+    t = 0.0
+    shifted = 0.0
+    while t < 60.0 {
+        // Up a gear near the limiter, as a driver shifts, once the last
+        // shift has taken.
+        if vehicle.rpm(r.car) > 13000.0 && vehicle.gear(r.car) < vehicle.gear_count(r.car) - 1 && t - shifted > 0.5 {
+            vehicle.set_gear(r.car, vehicle.gear(r.car) + 1)
+            shifted = t
+        }
+        tick(&r)
+        t = t + STEP
+    }
+    top = vehicle.speed(r.car)
+    // In the gear it settles in: a top gear it never reaches the shift in is slower.
+    top_ratio = (s.drive.ratios as float[])[vehicle.gear(r.car)] * s.drive.final_drive
+    // The speed where drive meets drag and rolling, by bisection.
+    lo = 10.0
+    hi = 150.0
+    it = 0
+    while it < 60 {
+        mid = (lo + hi) * 0.5
+        engine_rpm = mid / RADIUS * top_ratio * vehicle.RPM
+        push = net_torque(s, engine_rpm) * top_ratio * s.drive.efficiency / RADIUS
+        q = 0.5 * vehicle.AIR_DENSITY * mid * mid
+        resist = q * s.aero.drag_area + vehicle.spec_corner(s, 0).tyre.rolling * (MASS * G + q * (s.aero.lift_front + s.aero.lift_rear))
+        if push > resist { lo = mid } else { hi = mid }
+        it = it + 1
+    }
+    println("  flat out in gear ${vehicle.gear(r.car)}: ${top} m/s, the power balance ${lo}")
+    check("flat out it settles where drive meets drag and rolling, within 1.5%", absf(top - lo) < 0.015 * lo)
+    down = vehicle.downforce(r.car)
+    want_down = 0.5 * vehicle.AIR_DENSITY * top * top * (s.aero.lift_front + s.aero.lift_rear)
+    check("the downforce is 1/2 rho Cl A v^2 (${down} N, ${want_down})", absf(down - want_down) < 0.002 * want_down)
+    loaded = total_load(&r)
+    check("and the wheels carry it besides the weight (${loaded} N)", absf(loaded - (MASS * G + down)) < 0.01 * (MASS * G + down))
+    rig_free(&r)
+
+    // ── The skidpad: the bicycle model's radius ──
+    delta = 0.05
+    v = 15.0
+    r = rig_new(false, vehicle.DIFF_OPEN)
+    s = r.spec
+    vehicle.set_gear(r.car, 2)
+    drive(&r, 6.0, v)
+    vehicle.set_steer(r.car, delta / s.max_steer)
+    drive(&r, 20.0, v)
+    yaw = math.dot(dynamics.body_get_angular_velocity(r.body), math.vec3(0.0, 1.0, 0.0))
+    went = vehicle.speed(r.car)
+    radius = went / absf(yaw)
+    a = axle_a()
+    b = axle_b()
+    front_load = MASS * G * FRONT_SHARE * 0.5
+    rear_load = MASS * G * (1.0 - FRONT_SHARE) * 0.5
+    tm = &vehicle.spec_corner(s, 0).tyre
+    cf = 2.0 * tm.pky1 * tm.fz0 * sin(2.0 * atan(front_load / (tm.pky2 * tm.fz0)))
+    cr = 2.0 * tm.pky1 * tm.fz0 * sin(2.0 * atan(rear_load / (tm.pky2 * tm.fz0)))
+    understeer = MASS / WHEELBASE * (b / cf - a / cr)
+    predicted = (WHEELBASE + understeer * went * went) / delta
+    println("  skidpad at ${went} m/s, steer ${delta}: radius ${radius} m, the bicycle model ${predicted} (K ${understeer})")
+    check("on the skidpad it runs the bicycle model's radius, within 4%", absf(radius - predicted) < 0.04 * predicted)
+    check("turning left for a positive steer", yaw > 0.0)
+    inner = vehicle.wheel_spin(r.car, 2)
+    outer = vehicle.wheel_spin(r.car, 3)
+    track = 0.85 * 2.0
+    want_ratio = (radius - track * 0.5) / (radius + track * 0.5)
+    println("  the open diff: inner ${inner}, outer ${outer} rad/s, ratio ${inner / outer} against ${want_ratio}")
+    check("the open diff turns the wheels by the radii they run, within 1%", absf(inner / outer - want_ratio) < 0.01)
+    rig_free(&r)
+
+    r = rig_new(false, vehicle.DIFF_LOCKED)
+    vehicle.set_gear(r.car, 2)
+    drive(&r, 6.0, v)
+    vehicle.set_steer(r.car, delta / r.spec.max_steer)
+    drive(&r, 10.0, v)
+    check("a locked diff turns them alike", absf(vehicle.wheel_spin(r.car, 2) - vehicle.wheel_spin(r.car, 3)) < 0.0001)
+    rig_free(&r)
+
+    // ── The GT car: at rest where its body's mesh has it, rolling as its
+    //    springs and bars say ──
+    gt = vehicle.spec_gt()
+    gt.drive.traction = 0.08
+    r = rig_of(gt, vehicle.gt_mass(), vehicle.gt_inertia(), 0.5)
+    vehicle.set_gear(r.car, 1)
+    drive(&r, 3.0, 0.0)
+    centre = vehicle.wheel_local(r.car, 0).p.y
+    sits = dynamics.body_get_position(r.body).y
+    level = math.rotate_vector(dynamics.body_get_rotation(r.body), math.vec3(0.0, 0.0, 0.0 - 1.0))
+    println("  the GT at rest: its centre of mass ${sits} m up, a front wheel's centre ${centre} m under it, nose ${level.y}")
+    check("the GT rests where its body's mesh has it: the centre of mass 0.50 m up, the wheels 0.14 m under it, level",
+          absf(sits - 0.5) < 0.005 && absf(centre + 0.14) < 0.005 && absf(level.y) < 0.002)
+    vehicle.set_gear(r.car, 2)
+    drive(&r, 6.0, 15.0)
+    vehicle.set_steer(r.car, 0.12)
+    drive(&r, 12.0, 15.0)
+    yaw_rate = dynamics.body_get_angular_velocity(r.body).y
+    lateral = vehicle.speed(r.car) * yaw_rate
+    across = math.rotate_vector(dynamics.body_get_rotation(r.body), math.vec3(1.0, 0.0, 0.0))
+    roll = asin(across.y)
+    // The roll gradient: the roll axis's height under the centre of mass,
+    // each axle's roll stiffness t^2 (k / 2 + bar), and gravity's own moment
+    // as the body leans.
+    front_c = vehicle.spec_corner(gt, 0)
+    rear_c = vehicle.spec_corner(gt, 2)
+    base = rear_c.mount.z - front_c.mount.z
+    axis = front_c.roll_centre + (rear_c.roll_centre - front_c.roll_centre) * (0.0 - front_c.mount.z) / base
+    arm = 0.5 - axis
+    track_gt = 1.84
+    stiff = track_gt * track_gt * (front_c.spring * 0.5 + gt.anti_roll_front + rear_c.spring * 0.5 + gt.anti_roll_rear)
+    want_roll = vehicle.gt_mass() * absf(lateral) * arm / (stiff - vehicle.gt_mass() * G * arm)
+    println("  the GT at ${lateral / G} g: rolled ${roll} rad, the roll gradient's ${want_roll}")
+    check("in a steady bend it rolls toward the outside", lateral > 0.0 && roll < 0.0)
+    check("by the roll gradient its springs, bars and roll centres give, within 5%", absf(absf(roll) - want_roll) < 0.05 * want_roll)
+    rig_free(&r)
+
+    // ── Brakes ──
+    r = rig_new(false, vehicle.DIFF_OPEN)
+    s = r.spec
+    vehicle.set_gear(r.car, 3)
+    drive(&r, 8.0, 30.0)
+    vehicle.set_throttle(r.car, 0.0)
+    vehicle.set_gear(r.car, 1)
+    pedal = 0.1
+    vehicle.set_brake(r.car, pedal)
+    drive(&r, 0.4, 0.0)
+    v0 = vehicle.speed(r.car)
+    drive(&r, 0.5, 0.0)
+    v1 = vehicle.speed(r.car)
+    decel = (v0 - v1) / 0.5
+    mid_v = (v0 + v1) * 0.5
+    resist = s.brake_torque * pedal / RADIUS + vehicle.spec_corner(s, 0).tyre.rolling * MASS * G +
+             0.5 * vehicle.AIR_DENSITY * mid_v * mid_v * s.aero.drag_area
+    want = resist / (MASS + 4.0 * WHEEL_INERTIA / (RADIUS * RADIUS))
+    println("  braking at ${pedal}: ${decel} m/s^2 against ${want}")
+    check("below the limit it slows at the brakes' torque on mass and wheels, within 2%", absf(decel - want) < 0.02 * want)
+    fr = vehicle.wheel(r.car, 0).fx + vehicle.wheel(r.car, 1).fx
+    all = fr + vehicle.wheel(r.car, 2).fx + vehicle.wheel(r.car, 3).fx
+    check("the front takes the bias's share (${fr / all})", absf(fr / all - s.brake_bias) < 0.02)
+    vehicle.set_brake(r.car, 1.0)
+    drive(&r, 0.3, 0.0)
+    held = true
+    i = 0
+    while i < 40 {
+        tick(&r)
+        k = 0
+        while k < 4 {
+            if vehicle.wheel_spin(r.car, k) != 0.0 { held = false }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    check("at full pedal the wheels lock and stay locked, not chattering through zero", held && vehicle.speed(r.car) > 1.0)
+    rig_free(&r)
+
+    // ── Determinism ──
+    first = rig_new(true, vehicle.DIFF_LIMITED)
+    second = rig_new(true, vehicle.DIFF_LIMITED)
+    vehicle.set_gear(first.car, 2)
+    vehicle.set_gear(second.car, 2)
+    i = 0
+    while i < 4000 {
+        throttle = 0.5 + 0.5 * sin((i as float) * 0.003)
+        steer = 0.4 * sin((i as float) * 0.002)
+        vehicle.set_throttle(first.car, throttle)
+        vehicle.set_throttle(second.car, throttle)
+        vehicle.set_steer(first.car, steer)
+        vehicle.set_steer(second.car, steer)
+        tick(&first)
+        tick(&second)
+        i = i + 1
+    }
+    pa = dynamics.body_get_position(first.body)
+    pb = dynamics.body_get_position(second.body)
+    same = pa.x == pb.x && pa.y == pb.y && pa.z == pb.z && vehicle.rpm(first.car) == vehicle.rpm(second.car)
+    k = 0
+    while k < 4 {
+        if vehicle.wheel_spin(first.car, k) != vehicle.wheel_spin(second.car, k) { same = false }
+        k = k + 1
+    }
+    check("two runs with the same controls are the same car to the bit (${pa.x}, ${pa.z})", same)
+
+    // ── Rewind: the car's state and its chassis's, saved and restored ──
+    saved = calloc(vehicle.STATE_FLOATS, 8)
+    vehicle.save(first.car, saved)
+    at = dynamics.body_get_transform(first.body)
+    moving = dynamics.body_get_linear_velocity(first.body)
+    turning = dynamics.body_get_angular_velocity(first.body)
+    ahead_x = rewind_run(&first)
+    vehicle.restore(first.car, saved)
+    dynamics.body_set_transform(first.body, at.p, at.q)
+    dynamics.body_set_linear_velocity(first.body, moving)
+    dynamics.body_set_angular_velocity(first.body, turning)
+    again_x = rewind_run(&first)
+    check("restored, the car steps on to the bit as it did (${ahead_x}, ${again_x})", ahead_x == again_x)
+    free(saved)
+    rig_free(&first)
+    rig_free(&second)
+
+    if g_failures == 0 {
+        println("vehicle: all checks passed")
+        return
+    }
+    println("vehicle: ${g_failures} check(s) failed")
+    exit(1)
+}

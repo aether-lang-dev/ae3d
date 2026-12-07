@@ -618,8 +618,11 @@ static float2 ae3d_shaders_lit_velocity(float4 now, float4 prev, float2 nudge) {
     return uv_now - uv_prev;
 }
 
-static float ae3d_shaders_lit_cascade_lit(int c, float3 surface, float slope, constant ShadowCascades& cascades, float3 FragPos, texture2d<float> shadow_map, sampler ae_smp_shadow_map, constant Surface& shading) {
-    float4 light_space = (cascades.matrices[c] * float4(FragPos + surface * cascades.texel_world[c] * (1.0 + slope), 1.0));
+static float ae3d_shaders_lit_cascade_lit(int c, float3 surface, float3 to_light, float slope, constant ShadowCascades& cascades, float3 FragPos, texture2d<float> shadow_map, sampler ae_smp_shadow_map, constant Surface& shading) {
+    float texel_metres = cascades.texel_world[c];
+    float radius = max(shading.shadow_softness, 1.0);
+    float3 off = surface * texel_metres * (1.0 + slope) + to_light * texel_metres * radius;
+    float4 light_space = (cascades.matrices[c] * float4(FragPos + off, 1.0));
     float3 projected = light_space.xyz / light_space.w;
     float2 pxy = projected.xy * 0.5 + float2(0.5);
     float pz = projected.z;
@@ -630,18 +633,16 @@ static float ae3d_shaders_lit_cascade_lit(int c, float3 surface, float slope, co
         return 1.0;
     }
     float2 texel = float2(1.0) / float2(float(shadow_map.get_width()), float(shadow_map.get_height()));
-    float radius = max(shading.shadow_softness, 1.0);
     float2 tile = float2(float((c % 2)), float((c / 2))) * 0.5;
     float2 centre = tile + pxy * 0.5;
     float2 lo = tile + texel * (radius + 0.5);
     float2 hi = tile + float2(0.5) - texel * (radius + 0.5);
-    float bias = radius / (float2(float(shadow_map.get_width()), float(shadow_map.get_height())).x * 0.5);
     float lit = 0.0;
     for (int sx = -1; sx <= 1; sx += 1) {
         for (int sy = -1; sy <= 1; sy += 1) {
             float2 at = clamp(centre + float2(float(sx), float(sy)) * texel * radius, lo, hi);
             float closest = shadow_map.sample(ae_smp_shadow_map, at).x;
-            lit = lit + (pz - bias > closest ? 0.0 : 1.0);
+            lit = lit + (pz > closest ? 0.0 : 1.0);
         }
     }
     return lit / 9.0;
@@ -663,13 +664,13 @@ static float ae3d_shaders_lit_shadow_factor(float3 normal, constant WorldState& 
     if (c < 0) {
         return 1.0;
     }
-    float lit = ae3d_shaders_lit_cascade_lit(c, surface, slope, cascades, FragPos, shadow_map, ae_smp_shadow_map, shading);
+    float lit = ae3d_shaders_lit_cascade_lit(c, surface, to_light, slope, cascades, FragPos, shadow_map, ae_smp_shadow_map, shading);
     if (c + 1 < cascades.count) {
         float start = c == 0 ? 0.0 : cascades.splits[(c - 1)];
         float band = (cascades.splits[c] - start) * 0.1;
         float into = (cascades.splits[c] - depth) / max(band, 0.0001);
         if (into < 1.0) {
-            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, slope, cascades, FragPos, shadow_map, ae_smp_shadow_map, shading), lit, into);
+            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, to_light, slope, cascades, FragPos, shadow_map, ae_smp_shadow_map, shading), lit, into);
         }
     }
     return mix(shading.shadow_intensity, 1.0, lit);

@@ -358,8 +358,11 @@ vec2 ae3d_shaders_lit_velocity(vec4 now, vec4 prev, vec2 nudge) {
     return uv_now - uv_prev;
 }
 
-float ae3d_shaders_lit_cascade_lit(int c, vec3 surface, float slope) {
-    vec4 light_space = (cascades.matrices[c] * vec4(FragPos + surface * cascades.texel_world[c] * (1.0 + slope), 1.0));
+float ae3d_shaders_lit_cascade_lit(int c, vec3 surface, vec3 to_light, float slope) {
+    float texel_metres = cascades.texel_world[c];
+    float radius = max(shading.shadow_softness, 1.0);
+    vec3 off = surface * texel_metres * (1.0 + slope) + to_light * texel_metres * radius;
+    vec4 light_space = (cascades.matrices[c] * vec4(FragPos + off, 1.0));
     vec3 projected = light_space.xyz / light_space.w;
     vec2 pxy = projected.xy * 0.5 + vec2(0.5);
     float pz = projected.z;
@@ -370,18 +373,16 @@ float ae3d_shaders_lit_cascade_lit(int c, vec3 surface, float slope) {
         return 1.0;
     }
     vec2 texel = vec2(1.0) / vec2(textureSize(shadow_map, 0));
-    float radius = max(shading.shadow_softness, 1.0);
     vec2 tile = vec2(float((c % 2)), float((c / 2))) * 0.5;
     vec2 centre = tile + pxy * 0.5;
     vec2 lo = tile + texel * (radius + 0.5);
     vec2 hi = tile + vec2(0.5) - texel * (radius + 0.5);
-    float bias = radius / (vec2(textureSize(shadow_map, 0)).x * 0.5);
     float lit = 0.0;
     for (int sx = -1; sx <= 1; sx += 1) {
         for (int sy = -1; sy <= 1; sy += 1) {
             vec2 at = clamp(centre + vec2(float(sx), float(sy)) * texel * radius, lo, hi);
             float closest = texture(shadow_map, at).x;
-            lit = lit + (pz - bias > closest ? 0.0 : 1.0);
+            lit = lit + (pz > closest ? 0.0 : 1.0);
         }
     }
     return lit / 9.0;
@@ -403,13 +404,13 @@ float ae3d_shaders_lit_shadow_factor(vec3 normal) {
     if (c < 0) {
         return 1.0;
     }
-    float lit = ae3d_shaders_lit_cascade_lit(c, surface, slope);
+    float lit = ae3d_shaders_lit_cascade_lit(c, surface, to_light, slope);
     if (c + 1 < cascades.count) {
         float start = c == 0 ? 0.0 : cascades.splits[(c - 1)];
         float band = (cascades.splits[c] - start) * 0.1;
         float into = (cascades.splits[c] - depth) / max(band, 0.0001);
         if (into < 1.0) {
-            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, slope), lit, into);
+            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, to_light, slope), lit, into);
         }
     }
     return mix(shading.shadow_intensity, 1.0, lit);

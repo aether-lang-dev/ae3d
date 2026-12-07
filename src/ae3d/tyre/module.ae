@@ -1,0 +1,297 @@
+// ae3d.tyre -- a tyre's forces from its slip and its load (#1231): the
+// Magic Formula, as Pacejka sets it out for MF-Tyre 5.2 (Tyre and Vehicle
+// Dynamics, 2nd ed., 2006, section 4.3.2), with the carcass's lag and the
+// tread's heat and wear the game reads and seeds.
+//
+// Pure slip. The longitudinal force from the slip ratio kappa and the
+// lateral force from the slip angle alpha, each
+//
+//     F = D sin(C atan(B x - E (B x - atan(B x))))
+//
+// at the load Fz, its change from the nominal load dfz = (Fz - Fz0) / Fz0
+// moving the peak (D = mu Fz, mu = pD1 + pD2 dfz), the curvature (E) and the
+// slip stiffness (B C D, the force's slope at no slip: Kxk = Fz (pKx1 + pKx2
+// dfz) exp(pKx3 dfz) along, Kya = pKy1 Fz0 sin(2 atan(Fz / (pKy2 Fz0)))
+// across, which saturates with load as a tyre's does).
+//
+// Combined slip. A tyre sliding both ways at once has less of each:
+// MF 5.2's weighting functions, Gxa = cos(rCx1 atan(Bxa alpha)) with Bxa =
+// rBx1 cos(atan(rBx2 kappa)), and Gyk = cos(rCy1 atan(Byk kappa)) with Byk
+// = rBy1 cos(atan(rBy2 alpha)), scale the pure forces.
+//
+// What is left out, and said here so a game knows: camber (camber thrust
+// and the peak's camber term), the horizontal and vertical shifts (ply
+// steer and conicity, which pull a car a few newtons to one side), turn
+// slip, the aligning moment and rolling resistance's dependence on speed.
+// The force curves are symmetric: a positive slip gives the force that
+// opposes it, the same as a negative one gives the other way.
+//
+// Sign. The coefficients are in the convention where a peak D and a slip
+// stiffness are positive (a set written with the lateral force negative
+// for a positive slip angle has pDy1, pDy2 and pKy1 the other way round),
+// and force() returns the force on the wheel that opposes its slip: along, positive when the tread turns faster
+// than the ground passes (kappa > 0, driving); across, positive toward +y
+// when the contact slides toward -y.
+//
+// The carcass's lag. A tyre does not reach its force the instant it slips:
+// the slips are first-order lags with relaxation lengths (Pacejka 7.2),
+// d(kappa)/dt = (kappa_ss - kappa) |vx| / sigma, the same across. The
+// carcass is a spring in series with the tread, so the relaxation length is
+// the slip characteristic's slope over the carcass's stiffness: sigma_k at
+// no slip, sigma_k (dFx/dkappa) / (dFx/dkappa at 0) at the slip now, and
+// none once the tread slides past the peak, where the force follows the
+// slip at once. A constant length let a wheel braked by a sliding tyre
+// spin on through zero and backward, its lagged slip still past the peak.
+// Below walking pace the lag is what keeps a car at rest from chattering on
+// a slip ratio of a tiny speed's ratio: the lag's rate is held to that of
+// LOW_SPEED.
+//
+// Heat and wear (the game reads and seeds them; their constants are the
+// tyre's data). The tread heats by a share of the power its slip dissipates
+// and cools toward the air the faster it runs, C dT/dt = share P_slip - (h0
+// + h1 v) (T - T_air); it wears by the energy, dW/dt = wear_rate P_slip.
+// Grip scales by the window the compound works in, 1 - window (T - T_best)^2
+// (no lower than cold_grip), and by what is left of the tread, 1 -
+// wear_loss W.
+
+import std.math
+
+exports (
+    TyreModel, TyreState, TyreForce, Slips,
+    model_passenger, state_new, reset, grip, slip_targets, relax, force, heat, set_temperature, set_wear,
+    LOW_SPEED
+)
+
+const LOW_SPEED = 0.5                // m/s: the slips' lag runs no slower than at this speed
+
+struct TyreModel {
+    fz0: float                       // N, nominal load
+    // Pure longitudinal slip.
+    pcx1: float
+    pdx1: float
+    pdx2: float
+    pex1: float
+    pex2: float
+    pex3: float
+    pex4: float
+    pkx1: float
+    pkx2: float
+    pkx3: float
+    // Pure lateral slip.
+    pcy1: float
+    pdy1: float
+    pdy2: float
+    pey1: float
+    pey2: float
+    pky1: float
+    pky2: float
+    // Combined slip.
+    rbx1: float
+    rbx2: float
+    rcx1: float
+    rby1: float
+    rby2: float
+    rcy1: float
+    // The carcass's relaxation lengths, m.
+    sigma_k: float
+    sigma_a: float
+    // Rolling resistance: a share of the load, against the rolling.
+    rolling: float
+    // Heat: the share of slip power into the tread, its heat capacity (J/K),
+    // its cooling at rest and per m/s (W/K), the compound's best working
+    // temperature (C), how fast grip falls away from it (per K squared) and
+    // the least grip that is left cold or overheated.
+    heat_share: float
+    heat_capacity: float
+    cool_still: float
+    cool_speed: float
+    best_temperature: float
+    window: float
+    cold_grip: float
+    // Wear: per joule of slip, and the grip a worn-out tread loses.
+    wear_rate: float
+    wear_loss: float
+}
+
+// What a tyre is now: its lagged slips, its tread's temperature (C) and
+// wear (0 new, 1 gone).
+struct TyreState {
+    kappa: float
+    alpha: float
+    temperature: float
+    wear: float
+}
+
+// The slips a contact's motion asks for.
+struct Slips {
+    kappa: float
+    alpha: float
+}
+
+struct TyreForce {
+    fx: float                        // N along the wheel's heading
+    fy: float                        // N across, toward +y
+    slip_power: float                // W dissipated in the contact
+}
+
+// A passenger car tyre (205/60 R15, 4 kN nominal), its pure and combined
+// coefficients the MF 5.2 set of Pacejka's appendix 3 as we read it, in
+// this module's convention (the peaks and stiffnesses positive, so the
+// grip falls with load: pDx2 and pDy2 negative). Check it against the book
+// before tuning a car on it.
+// The heat and wear constants are a road tyre's order of magnitude, for a
+// game to replace with its compound's.
+model_passenger() -> TyreModel {
+    return TyreModel {
+        fz0: 4000.0,
+        pcx1: 1.685, pdx1: 1.210, pdx2: 0.0 - 0.037, pex1: 0.344, pex2: 0.095, pex3: 0.0 - 0.020, pex4: 0.0,
+        pkx1: 21.51, pkx2: 0.0 - 0.163, pkx3: 0.245,
+        pcy1: 1.193, pdy1: 0.990, pdy2: 0.0 - 0.145, pey1: 0.0 - 1.003, pey2: 0.0 - 0.537, pky1: 14.95, pky2: 2.130,
+        rbx1: 12.35, rbx2: 10.77, rcx1: 1.092, rby1: 6.461, rby2: 4.196, rcy1: 1.081,
+        sigma_k: 0.1, sigma_a: 0.3,
+        rolling: 0.012,
+        heat_share: 0.1, heat_capacity: 9000.0, cool_still: 6.0, cool_speed: 1.2,
+        best_temperature: 85.0, window: 0.00012, cold_grip: 0.75,
+        wear_rate: 0.000000002, wear_loss: 0.25
+    }
+}
+
+state_new(temperature: float) -> TyreState {
+    return TyreState { kappa: 0.0, alpha: 0.0, temperature: temperature, wear: 0.0 }
+}
+
+reset(s: *TyreState) {
+    s.kappa = 0.0
+    s.alpha = 0.0
+}
+
+set_temperature(s: *TyreState, celsius: float) { s.temperature = celsius }
+
+set_wear(s: *TyreState, wear: float) {
+    s.wear = wear
+    if s.wear < 0.0 { s.wear = 0.0 }
+    if s.wear > 1.0 { s.wear = 1.0 }
+}
+
+// The share of its grip the tyre has at its temperature and wear.
+grip(m: *TyreModel, s: *TyreState) -> float {
+    d = s.temperature - m.best_temperature
+    hot = 1.0 - m.window * d * d
+    if hot < m.cold_grip { hot = m.cold_grip }
+    return hot * (1.0 - m.wear_loss * s.wear)
+}
+
+// The steady slips of a contact moving at `vx` along the wheel's heading
+// and `vy` across it, the tread's surface at `vr` (the wheel's spin times
+// its radius): kappa = (vr - vx) / |vx|, alpha = atan(vy / |vx|), each held
+// below walking pace to what LOW_SPEED gives.
+slip_targets(vx: float, vy: float, vr: float) -> Slips {
+    speed = vx
+    if speed < 0.0 { speed = 0.0 - speed }
+    if speed < LOW_SPEED { speed = LOW_SPEED }
+    return Slips { kappa: (vr - vx) / speed, alpha: math.atan(vy / speed) }
+}
+
+// The slips moved toward their steady values over `dt`, at the rate the
+// relaxation lengths give at the contact's speed `v` (|vx|) and the slips
+// now under the load `fz` on `surface`, exactly for a first-order lag held
+// over the step, so a long step does not overshoot.
+relax(m: *TyreModel, s: *TyreState, fz: float, surface: float, kappa_ss: float, alpha_ss: float, v: float, dt: float) {
+    speed = v
+    if speed < 0.0 { speed = 0.0 - speed }
+    if speed < LOW_SPEED { speed = LOW_SPEED }
+    g = grip(m, s) * surface
+    s.kappa = lag(s.kappa, kappa_ss, speed * dt, m.sigma_k * slope_share(m, g, fz, s.kappa, true))
+    s.alpha = lag(s.alpha, alpha_ss, speed * dt, m.sigma_a * slope_share(m, g, fz, s.alpha, false))
+}
+
+// A slip `now` lagging toward `target` over `rolled` metres of a
+// relaxation length `sigma`; none, it is there.
+lag(now: float, target: float, rolled: float, sigma: float) -> float {
+    if sigma <= 0.0 { return target }
+    return target + (now - target) * math.exp(0.0 - rolled / sigma)
+}
+
+// The slope of the pure force at `slip` over its slope at none, held to
+// [0, 1]: the share of the relaxation length left (none sliding, past the
+// peak). Along when `along`, else across.
+slope_share(m: *TyreModel, g: float, fz: float, slip: float, along: bool) -> float {
+    if fz <= 0.0 { return 1.0 }
+    d = 0.0001
+    zero = (pure(m, g, fz, d, along) - pure(m, g, fz, 0.0 - d, along)) / (2.0 * d)
+    if zero == 0.0 { return 1.0 }
+    here = (pure(m, g, fz, slip + d, along) - pure(m, g, fz, slip - d, along)) / (2.0 * d)
+    share = here / zero
+    if share < 0.0 { return 0.0 }
+    if share > 1.0 { return 1.0 }
+    return share
+}
+
+// The pure-slip force's magnitude by the Magic Formula at the load `fz`
+// and grip `g`: along at slip ratio `slip`, else across at slip angle `slip`.
+pure(m: *TyreModel, g: float, fz: float, slip: float, along: bool) -> float {
+    dfz = (fz - m.fz0) / m.fz0
+    if along {
+        cx = m.pcx1
+        dx = (m.pdx1 + m.pdx2 * dfz) * g * fz
+        ex = (m.pex1 + m.pex2 * dfz + m.pex3 * dfz * dfz) * (1.0 - m.pex4 * sign_of(slip))
+        if ex > 1.0 { ex = 1.0 }
+        kxk = fz * (m.pkx1 + m.pkx2 * dfz) * math.exp(m.pkx3 * dfz)
+        return magic(kxk / (cx * dx + 0.000001), cx, dx, ex, slip)
+    }
+    cy = m.pcy1
+    dy = (m.pdy1 + m.pdy2 * dfz) * g * fz
+    ey = m.pey1 + m.pey2 * dfz
+    if ey > 1.0 { ey = 1.0 }
+    kya = m.pky1 * m.fz0 * math.sin(2.0 * math.atan(fz / (m.pky2 * m.fz0)))
+    return magic(kya / (cy * dy + 0.000001), cy, dy, ey, slip)
+}
+
+// The Magic Formula's sine of the arctangent.
+magic(b: float, c: float, d: float, e: float, x: float) -> float {
+    bx = b * x
+    return d * math.sin(c * math.atan(bx - e * (bx - math.atan(bx))))
+}
+
+sign_of(v: float) -> float {
+    if v < 0.0 { return 0.0 - 1.0 }
+    return 1.0
+}
+
+// The force on the wheel at the load `fz` (N) from the tyre's slips now,
+// its grip scaled by its heat and wear and by the surface's friction
+// `surface` (1 for the dry road the coefficients were measured on); the
+// contact's slip velocities `slip_x` and `slip_y` (m/s) give the power it
+// dissipates.
+force(m: *TyreModel, s: *TyreState, fz: float, surface: float, slip_x: float, slip_y: float) -> TyreForce {
+    if fz <= 0.0 { return TyreForce { fx: 0.0, fy: 0.0, slip_power: 0.0 } }
+    g = grip(m, s) * surface
+    kappa = s.kappa
+    alpha = s.alpha
+    fx0 = pure(m, g, fz, kappa, true)
+    fy0 = pure(m, g, fz, alpha, false)
+
+    // Combined.
+    bxa = m.rbx1 * math.cos(math.atan(m.rbx2 * kappa))
+    gxa = math.cos(m.rcx1 * math.atan(bxa * alpha))
+    byk = m.rby1 * math.cos(math.atan(m.rby2 * alpha))
+    gyk = math.cos(m.rcy1 * math.atan(byk * kappa))
+    fx = fx0 * gxa
+    fy = 0.0 - fy0 * gyk
+    power = fx * slip_x
+    if power < 0.0 { power = 0.0 - power }
+    side = fy * slip_y
+    if side < 0.0 { side = 0.0 - side }
+    return TyreForce { fx: fx, fy: fy, slip_power: power + side }
+}
+
+// The tread's heat and wear over `dt` from the power its slip dissipated,
+// running at `speed` m/s through air at `air` C.
+heat(m: *TyreModel, s: *TyreState, slip_power: float, speed: float, air: float, dt: float) {
+    v = speed
+    if v < 0.0 { v = 0.0 - v }
+    cooling = (m.cool_still + m.cool_speed * v) * (s.temperature - air)
+    s.temperature = s.temperature + (m.heat_share * slip_power - cooling) * dt / m.heat_capacity
+    s.wear = s.wear + m.wear_rate * slip_power * dt
+    if s.wear > 1.0 { s.wear = 1.0 }
+}
