@@ -42,3 +42,11 @@
 
 - `ci.sh` says what the suites' runs cost, as it says the builds': `ran N in T s; slowest: ...`, each suite timed
   by itself (#1209). The builds' slowest were all a log said, and what a suite cost to run was nowhere.
+
+### Scene tools
+
+- `anim_showcase`'s movers look toward the camera's orbit at the simulation's own time, not at the camera drawn:
+  `AE3D_WATCH`, or a camera flown by hand, turned their heads and changed the run (#1210). The orbit is one
+  function of the clock for both. An audit of the examples and tools found no other simulation decision read from
+  the drawn camera (the plaza's was fixed with #1205); `zombie_city`'s horde hunts the camera by design, the camera
+  being the player, and `AE3D_HUNT=0` turns it off.
