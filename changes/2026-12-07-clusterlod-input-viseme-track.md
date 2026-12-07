@@ -9,3 +9,9 @@
   #1266, which turned out to be a use-after-free in the game, not this.
 - **The crash handler prints the whole signal number**: SIGSEGV showed as
   "signal 1", its last digit.
+
+### `visemes.Track` is `visemes.VisemeTrack` (#1269)
+
+- **Renamed** so an engine type no longer takes "Track", a name games want
+  for their own (a racing game's clashed). Code that names
+  `visemes.Track` says `visemes.VisemeTrack`.
