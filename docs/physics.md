@@ -178,6 +178,54 @@ world holds a trigger: one capsule query per character per step.
   each told once;
 - nothing told again a step later.
 
+### Objects that do not collide, and layers
+
+A game keeps two objects, or two groups of them, from colliding while each
+still collides with everything else (#1261): a part broken off a car falls
+from inside the car's collider without the two being thrown apart; debris
+meets the road and not other debris; a camera's probe passes the car it
+follows.
+
+```aether
+physics.ignore_collision(wing, nose, true)          // a pair, as Unity's IgnoreCollision
+physics.set_layer(debris, DEBRIS)                   // a layer, 0 to 63; every object starts on 0
+physics.set_layers_meet(p, DEBRIS, DEBRIS, false)   // a pair of layers: the layer matrix
+physics.ray_hit_object(p, eye, ahead, 30.0, physics.ALL_LAYERS ^ physics.layer_mask(CAR))
+```
+
+- **A pair** is a filter joint between the two bodies, as the ragdolls keep
+  their own limbs apart: their contacts go that step, and set back
+  (`ignore_collision(a, b, false)`) the broad phase pairs them again at the
+  next, so two left overlapping push apart. `ignoring(a, b)` reads it.
+- **A layer** is the shapes' filter, its bit their category and its row of
+  the matrix their mask, so two layers that do not meet are never paired by
+  the broad phase at all. The matrix is symmetric; `layers_meet` reads it,
+  `layer_of` an object's layer. Changing either refilters the shapes it
+  touches.
+- **The object's, whatever its colliders**: a collider added later takes its
+  body's layer, a filter joint holds between bodies, and a pair or a layer
+  set before the object has a body is kept until it has one, and forgotten
+  when the body goes.
+- **Queries** take a mask of the layers they see, every layer unless given:
+  `ray_hits`, `ray_hit_object`, `ray_distance`, `ray_static_hit`,
+  `ray_static_distance`, `ray_static_hits`, `ray_dynamic_hit`. Characters,
+  ragdoll bones and wheels are on layer 0.
+- **Moving a body** (`rigidbody_place`) wakes a dynamic one, so one asleep
+  on the ground and put in the air falls.
+
+Held to (`tests/test_collision_filter.ae`): two boxes 0.3 m apart, 1 m wide,
+set to ignore each other land on the ground and come to rest still 0.3 m
+apart within 1 cm; set back they push apart to 1 m. A pair set before one
+of them has a body, and a collider added to the other after, keep to it. A
+box on a layer the slab's does not meet falls through the slab to the
+ground while a box on layer 0 rests on it, and with a collider added later
+still falls through; the layers set to meet, the slab holds it. A ray down
+through the slab sees the slab, with the slab's layer masked out the box
+under it, and with only that layer the slab. Two runs of the same scene
+are the same to the bit. A pair costs about 1.5 µs to set and 0.3 µs to set
+back (Apple M1 Pro), and 240 steps of 200 boxes take the same 34 ms with 199
+pairs set as without.
+
 ## Ragdolls
 
 `ragdoll(e, name, position, friction_torque, hertz, damping_ratio)` is
@@ -368,12 +416,20 @@ dent.reset(body)                                          // repaired
 dent.load(body, saved, bytes)                             // as it was, to the bit
 ```
 
-- **Profiles**: `ROUND`, a bowl, `(1 - t²)²`; `SHARP`, a crease,
-  `(1 - t)²`; `FLAT`, a floor to half the radius rounding up to it.
-  `impact` takes the point, push, depth and radius in the world, in
-  metres, through the model's position, turn and scale (uneven scale
-  too); `impact_local` takes them in the model's own space, its bind
-  space where it is skinned.
+- **Profiles and the crush**: an impact pushes in the metal at its point
+  and behind it, as a crash structure gives: the push is full over the
+  depth along it and falls to nothing 2.5 depths behind, and across the push
+  it falls off over the radius by its profile, `ROUND` a bowl `(1 - t²)²`,
+  `SHARP` a crease `(1 - t)²`, `FLAT` a floor to half the radius rounding up
+  to it. `impact_line` presses along a segment, a pole's or a rail's line, as
+  one crease. `impact` takes the point, push, depth and radius in the world,
+  in metres, through the model's position, turn and scale (uneven scale
+  too); `impact_local` takes them in the model's own space, its bind space
+  where it is skinned.
+- **Folds**: `set_folds(m, height, spacing)` folds the crushed metal as
+  sheet steel folds, bands across the push standing off it by `height` per
+  metre of crush, `spacing` apart, with a fixed noise so the same crash
+  folds the same way; 0 dents smooth.
 - **Plastic and accumulative**: each vertex's distance is measured where
   it is now, so a second blow deforms what the first left; each vertex's
   offset from its rest is capped by the model's `set_most` or its own
@@ -417,6 +473,57 @@ drawn draws, its shadow on the ground too, exactly as one built dented,
 and the two backends agree. On a 20,164 vertex panel (Apple M1 Pro,
 -O2) the first impact, which builds the state, takes 2.0 ms; a 30 cm blow
 (about 700 vertices) 0.14 ms; a metre-wide one 1.0 ms.
+
+## Crashes
+
+A body given a crush force dents where it is struck, as hard as it was
+struck, from the physics's own contacts (`ae3d.crumple`, #1258); the game
+works nothing out.
+
+```aether
+c = crumple.attach(car, 400000.0)           // a crush structure that gives at 400 kN
+crumple.add_part(c, bonnet)                 // the body's own model is a part already
+crumple.set_yield_speed(c, 2.0)             // no dent below 2 m/s of closing speed
+crumple.on_crush(c, heard, game)            // each press: what struck, where, how deep, the joules
+```
+
+- **How deep**: a contact's step takes `J (v + v') / 2` of the pair's
+  normal energy, `J` its normal impulse, `v` its closing speed and `v' = v -
+  J/m` after it, `m` the pair's reduced mass. What is past the yield,
+  `(1 - v0²/v²)` of it, is spent crushing, and between two crumpling bodies
+  shared as two crush structures in series share it, the softer taking the
+  more. The crush is that energy over the crush force: `depth = E / F`.
+- **How wide, and how shaped**: the other body's surface at the contact
+  (`physics.surface_radius`: a pole's thickness, a ball's radius, a wall's
+  breadth) and the panel's own radius (`set_radius`, each part's bounding
+  radius unset) make one Hertz radius `R = 1/(1/r1 + 1/r2)`; pressed to `d`
+  the dent reaches `sqrt(2 R d) + d`. A presser under a quarter of the
+  panel's radius presses `SHARP`, over four times it `FLAT`, else `ROUND`;
+  a pole, a rail or an edge (`physics.surface_line`) presses along its line.
+- **Where**: at the contact's centre (`hit.centre`), along its normal, into
+  every part, so a blow across two panels dents both and their seam stays
+  matched. Parts fold as sheet steel by default (`set_folds`).
+- **No crash, no dent**: below the yield speed nothing is pressed, so a car
+  at rest, a slide along a wall or a slow push leave the mesh alone. Each
+  step a contact closes faster, at enter or while it stays, it presses again
+  from where the dent is now. The physics is deterministic, and so is this.
+
+Held to numbers (`tests/test_crumple.ae`, a 1000 kg box 2 m long at
+500 kN): driven into a wall at 10, 20 and 30 m/s it crushes 0.0995, 0.411
+and 0.930 m against `m (v² - v0²) / 2F`'s 0.096, 0.396 and 0.896, the
+energy spent within 4% of the crash's past the yield, and stops against
+the wall. At the yield speed, and resting on the ground two seconds,
+nothing moves. A pole presses SHARP and narrow, reaching 324 vertices, a
+wall FLAT and broad, 629, for the same crash's energy. The game hears each
+press at the middle of the box's front. Two equal boxes met head on dent
+equally, each as deep as its force says. The same crash twice is the same
+mesh to the bit. A crash's press, from the contact to the dent with the
+state built, takes 2.9 ms on 1734 vertices, an event's time; contact dents
+without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
+crash, a wall crash and a head-on one on Vulkan.
+
+Parts that break off (#1259) and damage that changes how the car drives
+(#1260) come next.
 
 ## Characters
 
