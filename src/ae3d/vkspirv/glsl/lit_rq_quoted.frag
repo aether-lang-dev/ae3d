@@ -1689,10 +1689,15 @@ void main() {
     vec3 pos_dy = dFdy(FragPos);
     Parallax px = Parallax(fragTexCoord, 1.0, vec2(0.0));
     int px_layered = material.layers > 0 ? 1 : 0;
-    float px_total = Splat.x + Splat.y + Splat.z + Splat.w;
-    vec4 px_w = px_total > 0.0001 ? Splat / px_total : vec4(vec3(1.0, 0.0, 0.0), 0.0);
+    vec4 px_w = vec4(vec3(1.0, 0.0, 0.0), 0.0);
     bool px_on = material.parallax.x > 0.0 && material.triplanar <= 0.0 && (material.layers == 0 || material.tile_breakup <= 0.0);
     if (px_on) {
+        if (material.layers > 0) {
+            float px_total = Splat.x + Splat.y + Splat.z + Splat.w;
+            if (px_total > 0.0001) {
+                px_w = Splat / px_total;
+            }
+        }
         px = ae3d_shaders_lit_parallax_uv(px_layered, px_w, uv_dx, uv_dy, normalize(Normal), pos_dx, pos_dy);
     }
     vec2 uv = px.uv;
