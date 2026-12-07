@@ -28,6 +28,7 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
     vec4 sway;
     int meadow;
@@ -98,6 +99,13 @@ struct DrawMaterial {
     int normal_map;
     vec3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
+    int layers;
+    vec4 layer_scale;
+    vec4 layer_roughness;
+    float layer_blend;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -124,7 +132,7 @@ struct WorldState {
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
     DrawMaterial material;
-    vec4 shading_unread[8];
+    vec4 shading_unread[7];
     Cut cut;
     vec4 wounds_unread[102];
     vec4 damage_unread[7];

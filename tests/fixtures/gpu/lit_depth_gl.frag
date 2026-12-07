@@ -47,6 +47,13 @@ struct DrawMaterial {
     int normal_map;
     vec3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
+    int layers;
+    vec4 layer_scale;
+    vec4 layer_roughness;
+    float layer_blend;
 };
 uniform DrawMaterial material;
 uniform Cut cut;

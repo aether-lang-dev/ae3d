@@ -56,7 +56,7 @@ struct ae_sea_vertex_out {
     float4 ae_position [[position]];
     float2 uv [[user(locn0)]];
     float3 normal [[user(locn1)]];
-    float3 world [[user(locn2)]];
+    float3 world_pos [[user(locn2)]];
     float4 clip_now [[user(locn3)]];
     float4 clip_prev [[user(locn4)]];
     float eye_below [[user(locn5)]];
@@ -118,7 +118,7 @@ static float3 ae3d_shaders_sea_gerstner_normal(float3 position, float3 direction
 
 vertex ae_sea_vertex_out ae_sea_vertex_vertex(
     ae_sea_vertex_in ae_in [[stage_in]],
-    constant ae_VertexParams& ae_params [[buffer(1)]]) {
+    constant ae_VertexParams& ae_params [[buffer(3)]]) {
     ae_sea_vertex_out ae_out;
     float3 inPosition = ae_in.inPosition;
     float2 inTexCoord = ae_in.inTexCoord;
@@ -157,7 +157,7 @@ vertex ae_sea_vertex_out ae_sea_vertex_vertex(
     ae_out.ae_position = now;
     ae_out.uv = inTexCoord;
     ae_out.normal = normal_out;
-    ae_out.world = displaced;
+    ae_out.world_pos = displaced;
     ae_out.clip_now = now;
     ae_out.clip_prev = prev;
     ae_out.eye_below = surface.model[3][1] + over * 1.5 - viewer.position.y;

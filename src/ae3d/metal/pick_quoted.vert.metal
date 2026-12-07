@@ -46,11 +46,11 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
-    char ae_pad0[4];
     float4 sway;
     int meadow;
-    char ae_pad1[12];
+    char ae_pad0[12];
     float4 meadow_field;
     float4 meadow_heights;
     float4 meadow_blade;
@@ -73,7 +73,8 @@ static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
 static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
 static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
 static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
-static_assert(__builtin_offsetof(Draw, sway_mode) == 232, "Draw.sway_mode: std140");
+static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colour: std140");
+static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
 static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
@@ -176,8 +177,16 @@ struct DrawMaterial {
     int normal_map;
     packed_float3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
+    int layers;
+    float4 layer_scale;
+    float4 layer_roughness;
+    float layer_blend;
+    char ae_pad1[12];
 };
-static_assert(sizeof(DrawMaterial) == 144, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 208, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -207,6 +216,13 @@ static_assert(__builtin_offsetof(DrawMaterial, reflectivity) == 120, "DrawMateri
 static_assert(__builtin_offsetof(DrawMaterial, normal_map) == 124, "DrawMaterial.normal_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, emissive) == 128, "DrawMaterial.emissive: std140");
 static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMaterial.emissive_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, rough_metal_map) == 144, "DrawMaterial.rough_metal_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, occlusion_map) == 148, "DrawMaterial.occlusion_map: std140");
+static_assert(__builtin_offsetof(DrawMaterial, occlusion_strength) == 152, "DrawMaterial.occlusion_strength: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layers) == 156, "DrawMaterial.layers: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_scale) == 160, "DrawMaterial.layer_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_roughness) == 176, "DrawMaterial.layer_roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 192, "DrawMaterial.layer_blend: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -257,16 +273,16 @@ static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.c
 struct DrawBlock {
     Draw draw;
     DrawMaterial material;
-    char ae_pad0[128];
+    char ae_pad0[112];
     Cut cut;
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 13216, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 13264, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 656, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2464, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 704, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2512, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;

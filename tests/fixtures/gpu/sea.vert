@@ -19,7 +19,7 @@ struct Eye {
     mat4 prev_view_projection;
     vec3 position;
 };
-layout(std140, set = 1, binding = 0) uniform VertexParams {
+layout(std140, set = 3, binding = 0) uniform VertexParams {
     Water surface;
     Eye viewer;
 };
@@ -28,7 +28,7 @@ layout(location = 1) in vec2 inTexCoord;
 
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec3 normal;
-layout(location = 2) out vec3 world;
+layout(location = 2) out vec3 world_pos;
 layout(location = 3) out vec4 clip_now;
 layout(location = 4) out vec4 clip_prev;
 layout(location = 5) out float eye_below;
@@ -121,7 +121,7 @@ void main() {
     gl_Position = now;
     uv = inTexCoord;
     normal = normal_out;
-    world = displaced;
+    world_pos = displaced;
     clip_now = now;
     clip_prev = prev;
     eye_below = surface.model[3][1] + over * 1.5 - viewer.position.y;

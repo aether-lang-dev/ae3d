@@ -28,6 +28,7 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
     vec4 sway;
     int meadow;
@@ -98,6 +99,13 @@ struct DrawMaterial {
     int normal_map;
     vec3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
+    int layers;
+    vec4 layer_scale;
+    vec4 layer_roughness;
+    float layer_blend;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -138,6 +146,8 @@ layout(location = 9) in vec4 inWeights;
 layout(location = 10) in float inOcclusion;
 layout(location = 12) in vec2 inMaskUV;
 layout(location = 13) in vec4 instanceExtras;
+layout(location = 14) in vec4 inColour;
+layout(location = 15) in vec4 inSplat;
 
 out vec2 fragTexCoord;
 out vec3 Normal;
@@ -152,6 +162,7 @@ out float ClipLimb;
 out vec2 MaskUV;
 out float ParticleAlpha;
 out vec3 FlipNext;
+out vec4 Splat;
 
 struct Blade {
     vec3 at;
@@ -252,6 +263,41 @@ vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, int mode, vec4 sway, float 
     return vec3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple);
 }
 
+Blade ae3d_shaders_lit_meadow_device_blade() {
+    float t = inPosition.y;
+    float side = inPosition.z;
+    vec4 c0 = instanceModel[0];
+    vec4 c1 = instanceModel[1];
+    vec4 c2 = instanceModel[2];
+    vec3 root = c0.xyz;
+    float tall = c0.w;
+    vec3 way = vec3(c1.x, 0.0, c1.y);
+    float lean = c1.w;
+    vec3 up = vec3(0.0, 1.0, 0.0);
+    vec3 tip = root + up * (tall * sqrt(max(1.0 - lean * lean, 0.0))) + way * (tall * lean);
+    vec3 p1 = root + up * (tall * 0.45);
+    vec3 p2 = mix(p1, tip, 0.5) + up * (tall * 0.25 * c2.x);
+    float u = 1.0 - t;
+    vec3 curve = root * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + tip * (t * t * t);
+    vec3 slope = (p1 - root) * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (tip - p2) * (3.0 * t * t);
+    vec3 to_eye = normalize(eye.position - root);
+    vec3 flat_eye = normalize(vec3(to_eye.x, 0.0, to_eye.z) + vec3(0.0001, 0.0, 0.0));
+    vec3 across0 = vec3(0.0 - way.z, 0.0, way.x);
+    vec3 eye_side = vec3(0.0 - flat_eye.z, 0.0, flat_eye.x);
+    float edge = 1.0 - abs(dot(flat_eye, way));
+    vec3 eye_across = eye_side * (step(0.0, dot(across0, eye_side)) * 2.0 - 1.0);
+    vec3 across = normalize(mix(across0, eye_across, 0.6 * edge));
+    float half_width = c1.z * 0.5 * (1.0 - pow(t, 1.5));
+    vec3 at = curve + across * (side * half_width);
+    vec3 face0 = normalize(cross(slope, across));
+    vec3 face = face0 * (step(0.0, dot(face0, to_eye)) * 2.0 - 1.0);
+    vec3 rounded = normalize(face + across * (side * 0.45));
+    float far = smoothstep(8.0, 60.0, distance(eye.position, root));
+    vec3 normal = normalize(mix(rounded, up, 0.3 + 0.5 * far));
+    vec3 tint = mix(draw.meadow_root.xyz, draw.meadow_tip.xyz, t) * instanceColor * (0.7 + 0.3 * t);
+    return Blade(at, root, max(tall, 0.01), normal, vec2(c2.y, c2.z), tint);
+}
+
 vec4 ae3d_shaders_lit_blade_hash(float cx, float cz, float b) {
     uint vx = uint(int(cx));
     uint vy = uint(int(cz));
@@ -291,7 +337,11 @@ vec4 ae3d_shaders_lit_field_at(vec2 uv, vec2 texels) {
     return mix(mix(a, b, fx), mix(c, d, fx), fy);
 }
 
-Blade ae3d_shaders_lit_meadow_blade(vec4 cell) {
+Blade ae3d_shaders_lit_meadow_blade() {
+    if (draw.meadow == 2) {
+        return ae3d_shaders_lit_meadow_device_blade();
+    }
+    vec4 cell = instanceModel[0];
     float b = floor(inPosition.x + 0.5);
     float t = inPosition.y;
     float side = inPosition.z;
@@ -402,9 +452,12 @@ void main() {
     }
     vec3 normal_out = normalize((mat3(model_matrix) * posed_normal));
     vec3 instance_colour = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    if (draw.vertex_colour != 0) {
+        instance_colour = instance_colour * inColour.xyz;
+    }
     vec4 light_space = (draw.light_space * vec4(frag_pos, 1.0));
     if (draw.meadow != 0) {
-        Blade blade = ae3d_shaders_lit_meadow_blade(instanceModel[0]);
+        Blade blade = ae3d_shaders_lit_meadow_blade();
         vec4 bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0);
         frag_pos = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_clock.x, world.wind_drift.xy);
         vec3 was_at = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_clock.y, vec2(world.wind_drift.z, world.wind_drift.w));
@@ -429,4 +482,5 @@ void main() {
     MaskUV = mask_uv;
     ParticleAlpha = particle_alpha;
     FlipNext = flip_next;
+    Splat = inSplat;
 }
