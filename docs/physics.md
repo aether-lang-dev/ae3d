@@ -383,7 +383,9 @@ dent.load(body, saved, bytes)                             // as it was, to the b
   shadows, the depth prepass, the pick and the rays' structures all see
   the dent; a model's shadow mesh (`core.model_set_shadow_mesh`) is
   pressed with it. `model_clone` copies the dents with the mesh; a new
-  mesh (`model_set_mesh`) starts whole. The bounds follow the surface.
+  mesh (`model_set_mesh`) starts whole. A mesh several models draw
+  (`core.model_share_mesh`, a glTF file's figures) is never dented in
+  place: the model struck is given a copy of its own first. The bounds follow the surface.
 - **Its state** is one block on the model, made at the first impact: the
   rest positions and normals, the offsets, a grid of the rest positions
   (about two vertices a cell) to find an impact's vertices, which
