@@ -47,6 +47,28 @@ MSYS2 names its GLFW by hand:
 GLFW_CFLAGS="-I/c/msys64/ucrt64/include" GLFW_LIBS="-L/c/msys64/ucrt64/lib -lglfw3" ./build.sh examples/spinning_cube.ae
 ```
 
+On Linux a window presents through X11 or Wayland, whichever GLFW chose
+when it started (#1246): GLFW 3.4 is built for both and takes Wayland in a
+Wayland session; GLFW 3.3 is built for one, Debian's `libglfw3` for X11 and
+`libglfw3-wayland` for Wayland, and either works. The engine finds GLFW's
+X11 or Wayland functions when it runs (`native/platform/glfw_native.c`)
+rather than linking them, so one build runs on both. Some GPUs present only
+through Wayland: ChromeOS's Venus, in Crostini, fails to make a swapchain
+over X11.
+
+### The device
+
+Of the devices the Vulkan loader lists, the engine draws on the best one
+that can draw and present to the window (#1247): a discrete GPU, then an
+integrated one, then a virtual one (a guest's view of the host's GPU), then
+a CPU rasterizer (lavapipe, llvmpipe, SwiftShader), whatever order the
+loader lists them in. `AE3D_VK_DEVICE` takes one by its index in the list or
+a piece of its name, any case (`AE3D_VK_DEVICE=llvmpipe` runs on lavapipe
+beside a GPU). If it names no device that can draw and present, the program
+stops and lists what there is; it never takes another device in its place,
+nor falls back to OpenGL. A swapchain or a present that fails names the
+device, its kind and the window system with the VkResult.
+
 ## Building a program
 
 With the toolchain alone, from the repository root:
@@ -189,7 +211,7 @@ for (`AE3D_CI_TIER`, set in the workflow's matrix, #511):
 | runner | tier | what it runs |
 |---|---|---|
 | Linux | `suites` | every suite, the readback suites again under the Vulkan validation layer, the checks of what is generated from the tree, and the benchmarks' smoke run |
-| Linux | `apps` | the examples and the editor, its bounded run on OpenGL only through the saved and reopened scene; the showcase scenes (item 6, `scripts/ci_scenes.sh`) only with `AE3D_CI_SCENES=1` |
+| Linux | `apps` | the examples and the editor, its bounded run on Vulkan and, through the saved and reopened scene, on both (OpenGL's not gating, [testing.md](testing.md#opengl-does-not-gate)); the showcase scenes (item 6, `scripts/ci_scenes.sh`) only with `AE3D_CI_SCENES=1` |
 | macOS | `leaks` | every suite, each then held to `leaks`, several at a time |
 | Windows | `platform` | the suites over code that differs by platform: sockets, threads, files and formats, float rounding, scripts |
 
@@ -214,12 +236,16 @@ to read them.
 | Variable | Effect |
 |---|---|
 | `AE3D_API=opengl` | run through OpenGL instead of Vulkan |
+| `AE3D_VK_DEVICE=n\|name` | the Vulkan device by its index or a piece of its name, in place of the best ranked ([The device](#the-device)) |
 | `AE3D_FRAMES=n` | stop after `n` frames, so any example is a smoke test |
 | `AE3D_HIDDEN=1` | no window on screen; rendering still happens, at the size asked: a hidden window is drawn at its points, not a Retina display's pixels |
 | `AE3D_PIXEL_SCALE=1` | a shown window drawn at its points too, half the pixels a side on a display that scales |
-| `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size |
+| `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size; a window larger than the desktop's work area is clamped to it by the system, hidden or not (`AE3D_WINDOW` for the monitor's whole size) |
+| `AE3D_WINDOW=windowed|borderless|exclusive` | how the window takes the screen: its own size (default); covering the monitor at the desktop's mode (`engine_set_window_mode`, #1277); or the monitor changed to `AE3D_WIDTH` by `AE3D_HEIGHT` |
+| `AE3D_PRESENT=fifo|mailbox|immediate` | how a frame reaches the display: FIFO waits for its refresh (vsync, the default, and the wait is inside a frame's time); mailbox and immediate do not, for measuring a frame's own cost (`engine_set_present`, #1274). AE3D_PERF's and AE3D_PROFILE's lines name the one in force |
 | `AE3D_SNAPSHOT=path.png` | write the last frame; `AE3D_SNAPSHOT_BURST=k` for the last `k` |
 | `AE3D_PERF=1` | print the frame's cost by stage at exit ([performance.md](performance.md)) |
+| `AE3D_PROFILE=1` | print the frame's cost by system at exit, mean and worst frame ([performance.md](performance.md#a-frames-cost-by-system)); `AE3D_PROFILE_FROM=n` frames left out first (60) |
 | `AE3D_JOBS=n` | the job pool's thread count, the machine's by default |
 | `AE3D_AGENT=port` | open the control channel on loopback; `auto` for a port the system picks, written to `AE3D_AGENT_PORT_FILE` ([agent.md](agent.md)) |
 | `AE3D_AGENT_RECORD=path` | write the channel's whole session to `path`, every request and answer, for `tools/agent_replay.ae` ([agent.md](agent.md#recording-a-session-and-replaying-it)) |

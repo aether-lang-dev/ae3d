@@ -20,14 +20,21 @@ new one is that it says what it measured and what it wanted, in numbers:
 physics: all checks passed (240 fixed steps)
 ```
 
+`ci.sh` prints a failing suite's FAIL lines and its last lines, and a
+passing one's name alone. A line a suite begins with `ci: ` is printed
+under its name either way: the measure a check is held to and its bound,
+so a log says how near the bound a check passed and by how much it
+failed (`test_backend_parity` prints every frame comparison so, #1101).
+
 Most suites are headless: the math, the loaders, the ECS, the horde, the
 flow field, the pose bank, the physics, the scene files, the undo history,
-the input, the agent protocol. The rendering suites draw through the
-offscreen target on both backends and read the pixels back
-(`test_render`, `test_shadows`, `test_ray_shadows`, `test_ssr`, `test_taa`,
-`test_fog`, `test_lights`, `test_impostor`, `test_skinned_render`, ...);
-`test_backend_parity` draws one scene through Vulkan and OpenGL and holds
-them to 0.7% of channels differing. A suite that needs a device skips
+the input, the agent protocol. The rendering suites
+(`test_shadows`, `test_ray_shadows`, `test_ssr`, `test_taa`, `test_fog`,
+`test_impostor`, `test_skinned_render`, ...) draw through the offscreen
+target and read the pixels back: on Vulkan, which gates, and on OpenGL
+where a suite still checks it, which only reports
+([below](#opengl-does-not-gate)). `test_backend_parity` draws one scene
+through Vulkan and OpenGL and holds them to 0.7% of channels differing. A suite that needs a device skips
 itself with a message where there is none, and says so rather than
 passing.
 
@@ -60,6 +67,48 @@ gate as before.
 
 Every suite that spreads work over the job pool runs at one thread and at
 the machine's count, and the answer has to be the same.
+
+## OpenGL does not gate
+
+ae3d is Vulkan only for now, with DirectX and Metal next, and OpenGL gets
+no work (#1129). Nothing of OpenGL is deleted: it still builds (the
+`-lopengl32` link stays), and every OpenGL check still runs and prints in
+`ci.sh`. A failure only OpenGL had is printed as
+`FAIL  <name> (opengl, not gating)`, listed again at the end under
+`opengl (not gating)`, and given as a warning in a runner's summary, but it
+does not fail the run. `AE3D_CI_GL=gate` makes every one of them fail the
+run as before; the default is `AE3D_CI_GL=report`. What counts as OpenGL's:
+
+- **A suite marked `// ci: opengl`**, a line of its own like
+  `// ci: optimised`: one that draws or runs on OpenGL alone, whatever it
+  fails on. These are `test_batch`, `test_blackhole`, `test_crowd_ecs`,
+  `test_crowd_render_scale`, `test_depth_clear`, `test_engine_shadows`,
+  `test_gltf_crowd`, `test_hierarchy`, `test_instance_colours`,
+  `test_instance_positions`, `test_lights`, `test_model_mesh`,
+  `test_offscreen`, `test_readback_buffers`, `test_render`,
+  `test_shading_knobs`, `test_shadow_batches` and `test_weather`: each
+  makes an OpenGL renderer or an engine on `platform.API_GL`, and none a
+  Vulkan one.
+- **A check named `gl: ...`** in any other suite, on its FAIL line: one that
+  reads an OpenGL frame or number, alone or beside Vulkan's.
+  `test_backend_parity` names every such check so (`check_gl`, and
+  `check_on` for a case run on each backend in turn): every compare between
+  the two backends, and every check of OpenGL's own frame. A suite whose
+  FAIL lines are all `gl: ` checks has failed on OpenGL alone, in the suites
+  and under the validation layer, where any validation error still fails
+  it; one with a single other FAIL line, or that crashed or hung, which
+  names no check, fails the run whichever backend it was on. Its checks on
+  Vulkan alone (that the lamp reaches the Vulkan frame, that each effect
+  changes it, the shadow target a resize leaves) gate as before.
+- **A run made on OpenGL**, which `ci.sh` makes inside `on_backend opengl`:
+  the editor's bounded runs and its driver's drive on OpenGL, and in the
+  showcase scenes the demo rig measured, critiqued and costed on OpenGL and
+  every scene parity view. The editor's roundtrip, a check of the scene
+  file rather than of a renderer, runs on Vulkan as well as on OpenGL, so
+  that it still gates.
+
+A suite that draws on both backends but is not a parity suite gates as it
+did, OpenGL's checks with it, until it names them `gl: `.
 
 ## Benchmarks
 

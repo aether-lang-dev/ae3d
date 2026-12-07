@@ -71,6 +71,41 @@ advancing: the simulation -- which is where a frame goes once the device
 is done with it: half a million zombies are 8 ms of device and 25 of
 simulation.
 
+## A frame's cost by system
+
+`AE3D_PROFILE=1` says, when the engine shuts down, where the frame's CPU
+time went system by system, as UE's stat groups and Unity's profiler
+markers split it (`ae3d.profiler`, #1182): each section's mean a frame,
+its worst frame and which frame that was, and how many times a frame it
+ran, past the first `AE3D_PROFILE_FROM` frames (60):
+
+```
+profile frames=2340 (from frame 61)
+profile frame: simulation: mean=9.03425 worst=215.941 at=1501 calls=1
+profile character: steering: mean=2.87741 worst=4.5698 at=1916 calls=21.5038
+profile physics: world step: mean=0.979817 worst=2.2398 at=1652 calls=1
+```
+
+(`tools/plaza_showcase.ae`, seed 3, 2,400 frames, 24 figures and a car
+striking them, 2026-11-30 on an i7-13700K under other builds: the frame's
+worst there is the tool's own report every 5 s, which it times as
+`plaza: its report every 5 s`, and `plaza: the frame's simulation less its
+measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
+
+The engine times each behaviour's phases by name (`character: fixed
+update`, `physics: pose`), the frame's simulation and its drawing (the
+backend's frame, the device's wait in it), and its systems mark their
+own parts: the physics step and the ragdolls driven and read back, the
+characters' steering, mover and get-up planning by stage, and the
+animator's sections (`animator.profile`'s: the graph, the feet, the
+look) where the figures are evaluated on the calling thread (`AE3D_JOBS=1`,
+or the animator's pool off), since the profiler is read and written on
+one thread. A section nests in the one around it and is counted in both.
+
+A system adds its own with `profiler.section(name)` once, then
+`t = profiler.now()` and `t = profiler.add(id, t)` round what it times.
+Off, `now` and `add` cost a branch on a global and read no clock.
+
 `scripts/perf.sh [scene ...]` runs each scene hidden on Vulkan for
 `AE3D_PERF_FRAMES` frames (240) `AE3D_PERF_RUNS` times (3) and keeps the
 run with the highest frame rate: on a machine where anything else is using

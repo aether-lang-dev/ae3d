@@ -1,3 +1,7 @@
+// FROZEN (#854): bug fixes only until #860 retires this module. New motion
+// work goes into the pipeline's layers (docs/animation-pipeline.md, "The old
+// modules: frozen").
+//
 // ae3d.motion -- natural motion: an active ragdoll (#414).
 //
 // The motion GTA IV and V get from NaturalMotion's Euphoria: a figure whose
@@ -84,6 +88,7 @@ import std.heap
 import aephysics.human
 import aephysics.dynamics
 import ae3d.core
+import ae3d.fdlibm
 import ae3d.behaviour
 import ae3d.engine
 import ae3d.physics
@@ -96,8 +101,8 @@ import ae3d.ikrig
 exports (
     Motion, ANIMATED, POWERED, LIMP, GETTING_UP,
     active_ragdoll, motion_free, set_mode, mode, set_strength, strength, set_recovery,
-    hit, shove, bone_weakness, motion_step, pose, attach, tracking_error, tilt, muscle, full_assist, body_assist,
-    set_protective, protective, set_muscles, muscles, falling, lying, set_stepping, stepping, steps_taken, staggering,
+    hit, shove, bone_weakness, motion_step, pose, attach, tracking_error, tilt, muscle, full_assist, body_assist, touching_world,
+    set_protective, protective, set_muscles, muscles, falling, lying, heading_off, set_stepping, stepping, steps_taken, staggering,
     set_bracing, bracing, braced, BRACE_SPEED, BRACE_REACH, BRACE_FAR, BRACE_SECONDS,
     set_writhing, writhing, wound, crawl, stop_crawl, crawling, set_hit_reaction, hit_reaction, holding_wound,
     PART_HEAD, PART_SPINE, PART_ARM_L, PART_ARM_R, PART_LEG_L, PART_LEG_R, PARTS,
@@ -113,9 +118,6 @@ exports (
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern sqrt(x: float) -> float
-extern exp(x: float) -> float
-extern sin(x: float) -> float
-extern cos(x: float) -> float
 
 const ANIMATED = 1
 const POWERED = 2
@@ -127,9 +129,14 @@ const ACTING = 5                       // not set, but got to: sit(), stand_up()
 // in newton metres; the joints' own are in `muscle`. Measured on the
 // engine's figure (tests/test_motion.ae): at this it stands on its capsule
 // feet, comes back from a 60 N s shove to the chest and falls from 400; at
-// 600 it could not hold itself upright, at 2500 not even 400 felled it.
-const FULL_ASSIST = 1200.0
-const ASSIST_REACH = 0.4
+// 300 it could not hold itself upright, at 1250 not even 400 felled it.
+// These name the torque the assist's parallel joint applies. They were
+// measured as caps of 1200 and m g 0.4 (and 600 and 2500 above) when
+// aephysics' parallel joint applied at most half its cap (its rows are the
+// half angle's); since aephysics#211 the cap is the torque applied, and
+// these are what the old caps applied.
+const FULL_ASSIST = 600.0
+const ASSIST_REACH = 0.2
 const WEAK_STRUCK = 0.95              // the budget a struck bone loses, at the most
 const WEAK_NEAR = 0.5                 // and the bones joined to it
 // A blow takes as much of that as the speed it gives the bone struck, over
@@ -185,6 +192,12 @@ const HEADING_HOLD = 60.0
 // impulse through the whole fall: an assist nobody had asked for, which
 // every setting before had been chosen on top of.)
 const FALL_TILT = 0.35
+// Out of the protective fall only once the trunk tips under RECOVER_SPIN
+// (found_feet): about where trip studies part the people who recover by
+// stepping from those who fall, by how fast the trunk turns over the
+// recovery step. The 6 m/s chest shove of tests/test_fall_heap.ae turns it
+// at 10.
+const RECOVER_SPIN = 2.0
 const REACH_DOWN = 0.7
 const TUCK = 0.8
 const CURL = 0.5
@@ -301,6 +314,26 @@ const SETTLE_STEPS = 10
 // SETTLED, a kneeling figure can still go over; it then falls again (in
 // protect).
 const CAUGHT_STEPS = 20
+// And a fall that has come down in a heap -- its pelvis within HEAPED
+// metres of the ground under it for HEAP_STEPS, leaning less than
+// LYING_TILT or propped up off its lowest point -- has landed too, and lets
+// go as one lying does (#951). Read only as lying or caught, a figure
+// thrown down half sitting, its pelvis 0.27 to 0.47 m up and leaning about
+// 0.9 rad, went on falling: its arms reaching at REACH_STRENGTH and the
+// balance at FALL_ASSIST pushed the heap up off the ground and along it at
+// 0.2 to 0.5 m/s, too fast to read as caught, for two seconds and more
+// before it tipped flat. Over 48 knock-downs of 4 to 15 m/s
+// (tests/test_fall_heap.ae) a figure was heaped so 0.50 s on average and
+// 2.47 at the most, 0.24 and 0.67 now, and lies 2.79 s after the blow on
+// average, not 3.09. HEAPED is under the pelvis of a figure caught on
+// its hands and knees, its thighs upright under it, which keeps its
+// caught shape; one sitting is a heap and lets go. Over a
+// sixth of a second (SETTLE_STEPS) a fall sideways was read as a heap as
+// its knees gave and its head met the ground faster (0.33 m/s against
+// 0.28); over a third the thirty falls each way of tests/test_falls.ae
+// come down exactly as they did.
+const HEAPED = 0.45
+const HEAP_STEPS = 20
 const LANDED_MUSCLE = 0.4
 // Stepping: the capture point may leave the ground between the feet by
 // STEP_MARGIN metres before a foot moves -- as far as the balance the
@@ -381,7 +414,8 @@ const SHIFT_SECONDS = 0.12
 // not lifted at once: the body leans onto the other foot first, the pelvis
 // carried over its ankle at LEAN_SPEED, both legs solved down to where the
 // feet stand (lean_onto), until the foot carries under LEAN_UNLOADED of it,
-// LEAN_LONGEST at the most (#705, #752). Lifted loaded, a third of a side
+// for as long as the lean is worth its time (lean_time), LEAN_LONGEST at
+// the most (#705, #752). Lifted loaded, a third of a side
 // stagger's swinging feet dragged on the ground, 1.36 times the body's
 // weight on them as they went, and the drag twisted the body: of 75 side
 // shoves of 1.2 to 1.6 m/s, the box man fell in 7 in 398 steps, 2 now in
@@ -403,6 +437,16 @@ const SHIFT_SECONDS = 0.12
 const HOME_CALM = 0.5
 const HOME_SPEED = 0.12
 const HOME_TILT = 0.15
+// A stance is home while the feet's places relative to each other are
+// within HOME_HELD of the home stance's: as far as they vary in the
+// neutral idle take (100STYLE Neutral_ID) standing still on both feet,
+// 1.9 cm over 26 s (tools/measure_idle_feet.ae). Each foot's place from
+// the pelvis strays 7.1 cm there with the hips' sway, so the feet are
+// read from each other. Home while each foot was within HOME_OFF of its
+// place, a foot a stagger left 3 to 10 cm off its stance stayed planted
+// there and was never squared (#1002, #1019). A foot further off than
+// HOME_OFF is stepped home (settle_feet); a nearer one its leg brings.
+const HOME_HELD = 0.019
 const HOME_OFF = 0.1
 const HOME_KNEE = 0.5
 const HOME_SHIFT = 0.2
@@ -558,7 +602,8 @@ const BRACE_HEAD_ON = 0.7            // going at the wall this square on (the co
 // away from the holding shoulder is covered from the bone's front (the
 // right hand stopped 28 cm short of the outside of the left upper arm,
 // its forearm against the arm). The arm turns there at WOUND_TURN radians
-// a second at most, upper arm and forearm alike, a hand's pace reaching:
+// a second at most, the upper arm and the elbow alike (so the forearm at
+// twice that in the world), a hand's pace reaching:
 // aimed at the whole reach at once, the elbow swung out to its side and
 // the forearm in at 25 rad/s. A wound to the trunk folds the spine toward it,
 // WOUND_FOLD radians at each of its two joints for a blow that takes
@@ -572,10 +617,13 @@ const BRACE_HEAD_ON = 0.7            // going at the wall this square on (the co
 // longer left the one face up and the other face down, and in
 // tests/test_falls.ae the protected head no longer met the ground slower
 // than its twin's in 29 of 30 forwards and sideways.
-// The reach is two bones solved to a point, and the trunk is not reached
-// around: across the chest to the other upper arm the forearm comes to
-// rest against the chest and the palm about 10 cm in front of the arm
-// (#700).
+// The reach goes round the body (#700, cover_search): of the arm's poses
+// within its joints' limits, the one whose capsules clear the bodies they
+// collide with and whose palm comes nearest. Two bones solved to a point
+// do not reach round the trunk: across the chest to the other upper arm the
+// forearm came to rest against the chest and the palm 0.30 m off the
+// wound, where within the limits and clear of the body it comes within
+// 0.17 m.
 const WOUND_SECONDS = 2.5
 const WOUND_IN = 0.3
 const WOUND_OUT = 0.4
@@ -587,12 +635,45 @@ const WOUND_FULL = 0.5
 const WOUND_LEAST = 0.25
 const WOUND_PUSH = 0.3
 const WOUND_TURN = 4.5
+// A holding arm's pole is sought in turns of POLE_STEP radians (5 degrees)
+// about the line from its shoulder to its hand, half a turn either way, and
+// narrowed in POLE_REFINE halvings of the last (pole_within_limits).
+const POLE_STEP = 0.0872664626
+const POLE_TURNS = 36
+const POLE_REFINE = 6
+// The covering arm's search (cover_search). At a blow, a grid over its
+// range: the upper arm's swing in COVER_RINGS rings out to its cone's edge
+// (6 * ring directions on each, 127 in all), COVER_TWISTS twists across
+// its twist's range and the elbow in COVER_BENDS steps across its own;
+// then a pattern search from the best, each coordinate stepped by the
+// grid's spacing, the steps halved COVER_HALVINGS times (to a 64th of it:
+// about 0.1 degrees of swing on a 45 degree cone) when no step betters
+// it. Each step after, the pose is followed from the last one, stepped
+// from an eighth of the grid's spacing, halved COVER_TRACK times, so it
+// moves with the body and the wound rather than jumping between basins.
+// A search is held to COVER_MOVES moves, its cost to 8 tries a move.
+// COVER_FLOATS per body it is tried against: its capsule's ends and radius.
+const COVER_RINGS = 6
+const COVER_TWISTS = 5
+const COVER_BENDS = 12
+const COVER_HALVINGS = 6
+const COVER_TRACK = 3
+const COVER_MOVES = 40
+const COVER_FLOATS = 7
+// A pose put on its limits (within_limits) reads past them by round-off:
+// so little, radians, is within.
+const COVER_ROUNDING = 0.000001
 const FOOT_LENGTH = 0.2
 const GRAVITY = 9.81
 // A target is kept LIMIT_MARGIN radians inside its joint's limits: one
 // past them only saturates the motor, whose torque, against the limit,
 // turns the body instead of the limb.
 const LIMIT_MARGIN = 0.05
+// A limb solved (solve_limb) or bent onto an end (keep_end) is held
+// SOLVE_SHORT metres short of straight and SOLVE_GAP past its bones'
+// difference (ikrig.limb_span).
+const SOLVE_SHORT = 0.001
+const SOLVE_GAP = 0.01
 // Writhing: its limbs move with WRITHE_MUSCLE of their budget (the rest
 // keep WRITHE_REST). The legs draw up together and let down
 // once every WRITHE_PERIOD seconds, the hips bending forward to WRITHE_HIP
@@ -670,9 +751,31 @@ const BLEND = 0.25
 // round from where its swinging legs had turned it turned 10.2 rad/s at the
 // hips and its neck 11 (test_handback_blend).
 const HANDBACK_RATE = 8.0
+// And a way up's first stage, from the bodies as they lay, no faster than
+// the stages it was made with go: their lengths were set to keep the limbs
+// near 5 degrees a step (SWING_STAGE: a shin and a forearm at 8 and 9.6
+// brought to 4.7 and 5.6), and face up its first stage swings 5.6 rad/s.
+const RISE_RATE = 5.5
 const DOWN_TILT = 1.0
 const DOWN_HEIGHT = 0.45
 const REST_MOVE = 0.002
+
+// A pose of a wound's covering arm (#700, cover_search): its upper arm
+// swung from its shoulder cone's centre about the axis (sx, sy, 0) of the
+// joint's frame turned onto that centre, by the length of (sx, sy), and
+// twisted `twist` about itself as the joint reads its twist (limits_past);
+// its elbow turned `bend` about its hinge from its rest (hinge_turn). And,
+// so placed, how far its capsules lie in the bodies they collide with past
+// aephysics' slop (`over`, metres summed over the pairs) and how far its
+// palm is from where it covers the wound (`off`).
+struct CoverPose {
+    sx: float
+    sy: float
+    twist: float
+    bend: float
+    over: float
+    off: float
+}
 
 struct Motion {
     ragdoll: *Ragdoll
@@ -692,6 +795,7 @@ struct Motion {
     landed: bool                       // fell, and holds the shape it landed in
     lying: bool                        // landed, and still: on the ground
     still_steps: int                   // steps it has been down on the ground
+    heap_steps: int                    // steps its pelvis has been within HEAPED of the ground, falling
     caught_steps: int                  // steps its trunk has been still, falling
     caught: bool                       // landed caught (kneeling, sitting) rather than lying down
     quiet_steps: int                   // steps its trunk has been still, landed
@@ -771,13 +875,26 @@ struct Motion {
     beyond: bool                       // its capture point past any step's reach
     soles_down: bool                   // the feet rolling as the reference's, the figure down (physics.ragdoll_set_soles)
     risen_left: float                  // seconds its soles stay flat after a rise from its face (RISEN_SECONDS)
-    lift_l: float                      // m the left foot is lifted, settling onto its feet risen
-    lift_r: float                      // and the right
-    stepped_l: bool                    // the left foot has taken its settling step
-    stepped_r: bool                    // and the right
-    settled_for: float                 // seconds since a settling foot was last lifted
+    phase_l: float                     // how far through its settling step the left foot is, 0 to 1; 0 planted
+    phase_r: float                     // and the right
+    over_v: Vec3                       // m/s the stance is moving at, settling
+    aimed: bool                        // settling, the feet's aims taken
+    aim_l: Vec3                        // where the left ankle is drawn, settling: its ground lock planted
+    aim_r: Vec3                        // and the right's
+    aim_vl: Vec3                       // m/s the left aim is brought onto its foot at, planted
+    aim_vr: Vec3                       // and the right's
+    nearest_l: float                   // m the left foot has come closest to its settling step's spot
+    nearest_r: float                   // and the right
+    moved_l: bool                      // the left foot's spot moved to where it stands: it could not reach its own
+    moved_r: bool                      // and the right's
+    feet_set: bool                     // settling, both feet planted on their spots (or where they moved to)
+    locked_l: bool                     // the left foot's aim is on the foot, or on the spot its step set it down on
+    locked_r: bool                     // and the right's
+    from_l: Vec3                       // where the left foot's settling step set off
+    from_r: Vec3                       // and the right's
+    settled_for: float                // seconds since a settling foot was last lifted
     assist_base: float                 // the balance assist the budget allows, N m
-    support: float                     // the share of it the feet can back, 0 to 1 (SUPPORT_FADE)
+    support: float                     // the share of it the feet and the ground can back, 0 to 1 (SUPPORT_FADE, touching_world)
     shove_left: float                  // seconds of it still to push
     shove_rate: Vec3                   // its impulse a second
     shift_left: float                  // seconds of the weight's shift before the step lifts
@@ -818,7 +935,10 @@ struct Motion {
     wound_arm: int                     // the upper arm whose hand holds it, or -1
     wound_size: float                  // how hard, 0 to 1 (WOUND_FULL and past is 1)
     wound_upper: Quat                  // the holding upper arm's aim, turning toward the wound
-    wound_fore: Vec3                   // and the way its forearm is aimed
+    wound_bend: float                  // and its elbow's, the turn about the hinge from its rest (hinge_turn)
+    wound_reach: CoverPose             // the pose round the body its hand last reached for (cover_search)
+    wound_reached: bool                // whether there is one: none until the first step after a blow
+    cover_bodies: ptr                  // float[2 * MAX_BONE_COUNT * COVER_FLOATS]: what the covering arm's two bones collide with (cover_arm)
     slumping: bool                     // hurt, caught on its hands and knees, and letting go to lie
     // Body parts (#573): which are let go, each bone's lasting share of
     // its muscle, and, for a figure that follows its clip, what the clip
@@ -847,7 +967,7 @@ full_assist() -> float { return FULL_ASSIST }
 // by -- its weight about a point ASSIST_REACH off, under FULL_ASSIST --
 // before its strength and its wounds take their share (#641). What a game
 // takes a share of, to cap a crippled figure's balance: of full_assist(),
-// half (600 N m) capped nothing on an 86 kg figure, whose whole is 337.
+// half (300 N m) capped nothing on an 86 kg figure, whose whole is 169.
 body_assist(m: *Motion) -> float {
     most = body_mass(m) * GRAVITY * ASSIST_REACH
     if most < FULL_ASSIST { return most }
@@ -865,7 +985,53 @@ muscle(index: int) -> float {
     if index == human.BONE_UPPER_ARM_L || index == human.BONE_UPPER_ARM_R { return 80.0 }
     if index == human.BONE_LOWER_ARM_L || index == human.BONE_LOWER_ARM_R { return 60.0 }
     if index == human.BONE_FOOT_L || index == human.BONE_FOOT_R { return 120.0 }
+    // The physics asset's further bones (#858): spine_02 carries the body
+    // as the spine does, on a figure more than this (bone_muscle); a clavicle carries its whole arm, so it holds what
+    // the shoulder holds; the head sits on the neck's upper joints, half
+    // the neck's; a wrist turns the hand with about a fifth of an elbow's.
+    if index == human.BONE_SPINE_02 { return 250.0 }
+    if index == human.BONE_CLAVICLE_L || index == human.BONE_CLAVICLE_R { return 80.0 }
+    if index == human.BONE_HEAD { return 20.0 }
+    if index == human.BONE_HAND_L || index == human.BONE_HAND_R { return 12.0 }
     return 0.0
+}
+
+// A bone's muscle on this figure's ragdoll: muscle()'s, but spine joints
+// in series take their strength from the inertia each carries (#858).
+// The physics asset's spine_02 splits the twelve's joint between the
+// lower spine and the chest in two, spine_02's below the chest's: the
+// chest's joint carries what it carried in the twelve and keeps its
+// muscle, and spine_02's carries all of that and its own body besides,
+// further from the joint, so it takes the chest's muscle times the
+// inertia it carries over the chest's (ragdoll_carried_inertia). Given
+// the chest's 250 N m, the joint under the chest gave first: the box man
+// crawled 0.44 m in 10 s (2.82 without spine_02), the lower joint bent
+// to its limit under the stroke's pull. The twelve's own bones are
+// muscle()'s, as before.
+//
+// An upper arm driven across its girdle (physics.ragdoll_girdle_drive,
+// #1040) keeps muscle()'s: the drive from the chest moves what the
+// twelve's shoulder moved, the upper arm, forearm and hand (4.20 kg and
+// 339 g m2 about the shoulder on the box man, 4.25 kg and 338 g m2 in the
+// twelve), so the same torque per kilogram square metre. Its clavicle
+// then holds only the shoulder's place: its own body and the arm's mass
+// carried at the shoulder (physics.ragdoll_girdle_inertia), at the
+// shoulder's torque per kilogram square metre of what it moves, the
+// upper arm's muscle times that inertia over the upper arm's.
+bone_muscle(m: *Motion, index: int) -> float {
+    if index == human.BONE_SPINE_02 && has_bone(m, index) {
+        chest = physics.ragdoll_carried_inertia(m.ragdoll, human.BONE_SPINE_03)
+        if chest > 0.0 { return muscle(human.BONE_SPINE_03) * physics.ragdoll_carried_inertia(m.ragdoll, index) / chest }
+    }
+    if (index == human.BONE_CLAVICLE_L || index == human.BONE_CLAVICLE_R) && has_bone(m, index) {
+        arm = human.BONE_UPPER_ARM_L
+        if index == human.BONE_CLAVICLE_R { arm = human.BONE_UPPER_ARM_R }
+        if physics.ragdoll_girdle_drive(m.ragdoll, arm) {
+            moved = physics.ragdoll_carried_inertia(m.ragdoll, arm)
+            if moved > 0.0 { return muscle(arm) * physics.ragdoll_girdle_inertia(m.ragdoll, index) / moved }
+        }
+    }
+    return muscle(index)
 }
 
 // An active ragdoll on a dressed ragdoll, ANIMATED to begin with. Null when
@@ -902,6 +1068,7 @@ active_ragdoll(r: *Ragdoll) -> *Motion {
     m.reach = calloc(RISE_KEYS * LIMB_UPPER * REACH_FLOATS, 8)
     m.stage_lengths = calloc(RISE_KEYS, 8)
     m.now = calloc(human.MAX_BONE_COUNT * physics.POSE_STRIDE, 8)
+    m.cover_bodies = calloc(2 * human.MAX_BONE_COUNT * COVER_FLOATS, 8)
     m.part_limp = calloc(PARTS, 4)
     m.part_powered = calloc(PARTS, 4)
     m.part_strength = calloc(human.MAX_BONE_COUNT, 8)
@@ -937,6 +1104,7 @@ motion_free(m: *Motion) {
     free(m.reach)
     free(m.stage_lengths)
     free(m.now)
+    free(m.cover_bodies)
     free(m.part_limp)
     free(m.part_powered)
     free(m.part_strength)
@@ -947,11 +1115,29 @@ motion_free(m: *Motion) {
 
 set_mode(m: *Motion, to: int) {
     was = m.mode
+    // LIMP, its pelvis is the truth of where it is and the figure's object
+    // follows it on the ground (physics.ragdoll_set_limp); out of it, the
+    // object rides the pelvis as the two stand.
+    if to == LIMP {
+        physics.ragdoll_set_limp(m.ragdoll, true)
+    } else if was == LIMP {
+        physics.ragdoll_set_limp(m.ragdoll, false)
+    }
     m.falling = false
     m.landed = false
     m.lying = false
+    // Its feet planted afresh (stand_on_feet): a lock kept from before a
+    // fall would hold a leg to where the foot once stood. Handed to its
+    // balance, at once: planted only at the next step, the first was
+    // driven to the animation's legs, and a risen figure's loaded foot slid
+    // 2.6 cm in it.
+    physics.ragdoll_plant_foot(m.ragdoll, 0, false)
+    physics.ragdoll_plant_foot(m.ragdoll, 1, false)
+    new_home(m)
+    if to == POWERED { stand_on_feet(m, true) }
     physics.ragdoll_let_go_shape(m.ragdoll)
     m.still_steps = 0
+    m.heap_steps = 0
     m.down_seconds = 0.0
     m.rest_steps = 0
     m.settled = false
@@ -989,9 +1175,9 @@ set_mode(m: *Motion, to: int) {
             // figure's arms jumped 16 degrees back as the blend began.
             if m.calm > 0.0 {
                 w = m.calm * m.calm * (3.0 - 2.0 * m.calm)
-                k = human.BONE_UPPER_ARM_L
-                while k <= human.BONE_LOWER_ARM_R {
-                    set_rotation(key_at(m, 0), k, core.quat_slerp(pose_rotation(key_at(m, 0), k), pose_rotation(key_at(m, 1), k), w))
+                k = 0
+                while k < physics.ragdoll_bone_count(m.ragdoll) {
+                    if is_arm(k) && has_bone(m, k) { set_rotation(key_at(m, 0), k, core.quat_slerp(pose_rotation(key_at(m, 0), k), pose_rotation(key_at(m, 1), k), w)) }
                     k = k + 1
                 }
                 m.calm = 0.0
@@ -1201,6 +1387,9 @@ down(m: *Motion) -> bool { return m.settled }
 // lay so the rest of the minute.
 on_ground(m: *Motion) -> bool {
     if m.lying { return true }
+    // LIMP, it has no tone to hold a crouch: not standing, it is down
+    // however it lies (physics.ragdoll_stands, #1002).
+    if m.mode == LIMP { return !physics.ragdoll_stands(m.ragdoll) }
     if tilt(m) > DOWN_TILT { return true }
     physics.ragdoll_body_pose(m.ragdoll, m.now)
     low = physics.ragdoll_pose_lowest(m.ragdoll, m.now)
@@ -1253,10 +1442,13 @@ start_way(m: *Motion, count: int, stage: float, ends_in: int) {
     m.planned_last = 0
     m.planned_from = 1
     m.level_stage = 0 - 1
-    m.lift_l = 0.0
-    m.lift_r = 0.0
-    m.stepped_l = false
-    m.stepped_r = false
+    m.phase_l = 0.0
+    m.phase_r = 0.0
+    m.over_v = core.vec3(0.0, 0.0, 0.0)
+    m.aimed = false
+    m.moved_l = false
+    m.moved_r = false
+    m.feet_set = false
     m.settled_for = SETTLE_STILL
     lengths = m.stage_lengths as float[]
     i = 0
@@ -1328,6 +1520,7 @@ get_up(m: *Motion) -> bool {
     physics.ragdoll_let_go_shape(m.ragdoll)
     physics.ragdoll_clear_aims(r)
     physics.ragdoll_follow(r)
+    physics.ragdoll_set_limp(r, false)
     m.mode = GETTING_UP
     m.action = ACTION_NONE
     m.blending = false
@@ -1346,15 +1539,22 @@ get_up(m: *Motion) -> bool {
         lengths[3] = PRONE_STAGE * SWING_STAGE
         lengths[planned] = PRONE_STAGE * SWING_STAGE
     }
+    // The first stage, from however it lay, as long as keeps every body
+    // within RISE_RATE: lying at last with its joints untoned (#1002), the
+    // limp figure of test_get_up lay with its right forearm so far from its
+    // first key that over SUPINE_STAGE it swung 6.9 degrees in a step.
+    lengths[0] = keys_time(m, lengths[0], RISE_RATE)
     return true
 }
 
-// How long a hand-back from key 0 to key 1 takes: BLEND, or longer where a
-// body turns further than HANDBACK_RATE allows in it.
-handback_time(m: *Motion) -> float {
+// How long the change from key 0 to key 1 takes: `least` seconds, or longer
+// where a body turns further than `rate` (rad/s) allows in it (a smooth
+// step's fastest is 1.5 of its mean).
+keys_time(m: *Motion, least: float, rate: float) -> float {
     most = 0.0
     k = 0
     while k < physics.ragdoll_bone_count(m.ragdoll) {
+        if !has_bone(m, k) { k = k + 1; continue }
         a = pose_rotation(key_at(m, 0), k)
         b = pose_rotation(key_at(m, 1), k)
         d = core.abs_of(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)
@@ -1363,10 +1563,14 @@ handback_time(m: *Motion) -> float {
         if turn > most { most = turn }
         k = k + 1
     }
-    seconds = 1.5 * most / HANDBACK_RATE
-    if seconds < BLEND { return BLEND }
+    seconds = 1.5 * most / rate
+    if seconds < least { return least }
     return seconds
 }
+
+// How long a hand-back from key 0 to key 1 takes: BLEND, or longer where a
+// body turns further than HANDBACK_RATE allows in it.
+handback_time(m: *Motion) -> float { return keys_time(m, BLEND, HANDBACK_RATE) }
 
 // The animation's pose turned about its pelvis to face as the pelvis's body
 // does, and carried level to stand under it: what a POWERED figure is handed
@@ -2127,10 +2331,15 @@ mouth(m: *Motion) -> Vec3 {
     r = m.ragdoll
     block = calloc(human.MAX_BONE_COUNT * physics.POSE_STRIDE, 8)
     physics.ragdoll_body_pose(r, block)
+    // The neck's body is the neck and the head, from the neck's joint to the
+    // crown; with a head body of its own (#858) the neck's line ends at the
+    // head's joint, and the crown is the head's end, the girth the head's.
+    face = human.BONE_NECK
+    if has_bone(m, human.BONE_HEAD) { face = human.BONE_HEAD }
     base = pose_position(block, human.BONE_NECK)
-    top = physics.ragdoll_pose_end(r, block, human.BONE_NECK)
+    top = physics.ragdoll_pose_end(r, block, face)
     free(block)
-    radius = dynamics.shape_get_capsule(human.bone_at(physics.ragdoll_human(r), human.BONE_NECK).shape_id).radius
+    radius = dynamics.shape_get_capsule(human.bone_at(physics.ragdoll_human(r), face).shape_id).radius
     way = m.seat_way
     if !sitting(m) { way = rest_forward(m) }
     return core.v3_add(core.v3_lerp(base, top, MOUTH_UP), core.v3_mul(level(way), radius))
@@ -2169,13 +2378,7 @@ carry_held(m: *Motion, step: float) {
         }
         up_share = up_share * up_share * (3.0 - 2.0 * up_share)
     }
-    turn = core.quat_from_to(core.vec3(0.0, 0.0, 1.0), way)
-    if m.one_hand != 0 {
-        // Tipped toward the face as it comes up: about the figure's side,
-        // its top turned back over the lips.
-        across = core.v3_cross(core.vec3(0.0, 1.0, 0.0), way)
-        turn = core.quat_mul(core.quat_rotate(0.0 - CUP_TILT * up_share, across), turn)
-    }
+    turn = held_turn(m, way, up_share)
     if !m.letting {
         behaviour.object_set_position(item, core.v3_lerp(lap, at_mouth, up_share))
         behaviour.object_set_rotation(item, turn)
@@ -2211,8 +2414,56 @@ carry_held(m: *Motion, step: float) {
     on = on * on * (3.0 - 2.0 * on)
     m.holding = on
     pin_arms(m, on)
-    if m.one_hand != 3 { set_reach(m, last, 2, core.v3_lerp(m.lap_l, gl, on), core.v3_normalize(core.v3_lerp(m.lap_l_pole, core.v3_normalize(pole_l), on))) }
-    if m.one_hand != 2 { set_reach(m, last, 3, core.v3_lerp(m.lap_r, gr, on), core.v3_normalize(core.v3_lerp(m.lap_r_pole, core.v3_normalize(pole_r), on))) }
+    // Each holding arm's elbow toward its pole as far as its shoulder's
+    // limits let it (pole_within_limits): a cup held over the right thigh,
+    // its elbow out and down, asked the shoulder 78 degrees of twist
+    // against its 60. The pinned forearm held the elbow's hinge 5.4 degrees
+    // open against an upper arm stopped at 67, and let go on standing up,
+    // the hinge closed in a step, the forearm turning 8.4 degrees (#858).
+    // The pole is sought where the thing rests, in the lap, and eased back
+    // to the bite's own as it comes up: sought on the way, where the hand
+    // moves and the mouth with the bodies, the least turn within jumped from
+    // 55 degrees to none as the cup rose, the arm turning 45 degrees in a
+    // step. Tried on `now`, which the step's pose (pose_along) writes over.
+    base_l = core.v3_normalize(core.v3_lerp(m.lap_l_pole, core.v3_normalize(pole_l), on))
+    base_r = core.v3_normalize(core.v3_lerp(m.lap_r_pole, core.v3_normalize(pole_r), on))
+    rest_l = gl
+    rest_r = gr
+    if !m.letting && up_share > 0.0 { rest_l, rest_r = held_grips(m, lap, held_turn(m, way, 0.0)) }
+    if m.one_hand != 3 {
+        rest = held_pole(m, human.BONE_UPPER_ARM_L, core.v3_lerp(m.lap_l, rest_l, on), base_l)
+        set_reach(m, last, 2, core.v3_lerp(m.lap_l, gl, on), core.v3_lerp(rest, base_l, up_share))
+    }
+    if m.one_hand != 2 {
+        rest = held_pole(m, human.BONE_UPPER_ARM_R, core.v3_lerp(m.lap_r, rest_r, on), base_r)
+        set_reach(m, last, 3, core.v3_lerp(m.lap_r, gr, on), core.v3_lerp(rest, base_r, up_share))
+    }
+}
+
+// What it holds turned `share` of the way up a bite: a cup tipped toward
+// the face as it comes up, about the figure's side, its top turned back
+// over the lips (carry_held).
+held_turn(m: *Motion, way: Vec3, share: float) -> Quat {
+    turn = core.quat_from_to(core.vec3(0.0, 0.0, 1.0), way)
+    if m.one_hand == 0 { return turn }
+    across = core.v3_cross(core.vec3(0.0, 1.0, 0.0), way)
+    return core.quat_mul(core.quat_rotate(0.0 - CUP_TILT * share, across), turn)
+}
+
+// The grips of what it holds at `at` turned `turn`, each to the hand
+// carry_held gives it this step.
+held_grips(m: *Motion, at: Vec3, turn: Quat) -> (Vec3, Vec3) {
+    gl = core.v3_add(at, core.quat_apply(turn, m.grip_l))
+    gr = core.v3_add(at, core.quat_apply(turn, m.grip_r))
+    if m.swapped { return gr, gl }
+    return gl, gr
+}
+
+// A holding arm's pole: `pole` turned as little as keeps the upper arm
+// within its shoulder's limits with the hand at `to`, tried on `now`; where
+// no turn does, the turn of the least past them.
+held_pole(m: *Motion, arm: int, to: Vec3, pole: Vec3) -> Vec3 {
+    return pole_within_limits(m, m.now, arm, joint_at(m, m.now, arm), to, pole, true)
 }
 
 // What it holds in its palms on the figure drawn (#858), after the bodies
@@ -2348,7 +2599,7 @@ hands_on_thighs(m: *Motion, k: int, way: Vec3) {
 // knee.
 hand_share(m: *Motion, n: int, shoulder: Vec3, from: Vec3, along: Vec3) -> float {
     upper, lower = limb_lengths(m, limb_upper(n))
-    relaxed = core.sqrt_of(upper * upper + lower * lower + 2.0 * upper * lower * core.cos_of(SIT_ELBOW))
+    relaxed = ikrig.limb_folded(upper, lower, SIT_ELBOW)
     offset = core.v3_sub(from, shoulder)
     if core.v3_len(core.v3_add(offset, core.v3_mul(along, SIT_HANDS))) <= relaxed { return SIT_HANDS }
     // |offset + s along| = relaxed: the share nearest SIT_HANDS it holds at.
@@ -2498,8 +2749,10 @@ drawn_body_lowest(m: *Motion, pose: ptr) -> float {
     low = 1000000.0
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
-        t = drawn_lowest(m, pose, i, core.vec3(0.0, 0.0, 0.0), 0.0 - 1.0)
-        if t < low { low = t }
+        if has_bone(m, i) {
+            t = drawn_lowest(m, pose, i, core.vec3(0.0, 0.0, 0.0), 0.0 - 1.0)
+            if t < low { low = t }
+        }
         i = i + 1
     }
     return low
@@ -2541,6 +2794,9 @@ const SWING_STAGE = 1.7                // times as long, a stage that swings a l
 const ARRIVED_TILT = 0.03              // rad the pelvis is off the last key, arrived
 const ARRIVE_LATE = 1.0                // s the last key is held at most for the bodies to arrive
 const OVER_SPEED = 0.24                // m/s the stance is brought onto the feet at, settling: under what reads as a planted foot sliding (5 mm a step); at 0.3, 5 mm a step, a figure up from kneeling slid its drawn feet that much (#841)
+const OVER_ACCEL = 1.2                 // m/s/s the stance and a planted foot's aim speed up and slow down at, settling: to OVER_SPEED in a fifth of a second, as a person shifts their weight
+const LOCK_ACCEL = 6.0                 // m/s/s a planted foot's aim speeds up and slows down at as it is brought onto the foot, settling: 20 cm in a third of a second
+const REACH_CLOSING = 0.03             // m/s a settling step's foot held over its spot must still close on it at
 const FOOT_OFF = 0.02                  // m a foot may be off its spot, settled
 const SETTLE_LIFT = 0.05               // m a foot off its spot is lifted, settling
 const SETTLE_RATE = 0.4                // m/s it is lifted and set down at
@@ -2606,17 +2862,22 @@ solve_limb(m: *Motion, pose: ptr, upper: int, target: Vec3, pole: Vec3) {
     d = core.v3_len(to)
     if d < 0.0001 { return }
     dir = core.v3_mul(to, 1.0 / d)
-    d = core.clampf(d, core.abs_of(a - b) + 0.01, a + b - 0.001)
-    near = folded_reach(m, upper)
-    if d < near { d = near }
-    c = core.clampf((a * a + d * d - b * b) / (2.0 * a * d), 0.0 - 1.0, 1.0)
-    s = sqrt(1.0 - c * c)
     side = core.v3_sub(pole, core.v3_mul(dir, core.v3_dot(pole, dir)))
     if core.v3_len(side) < 0.0001 { side = core.v3_cross(dir, core.vec3(0.0, 1.0, 0.0)) }
     if core.v3_len(side) < 0.0001 { side = core.vec3(1.0, 0.0, 0.0) }
     side = core.v3_normalize(side)
-    knee = core.v3_add(root, core.v3_add(core.v3_mul(dir, a * c), core.v3_mul(side, a * s)))
-    end = core.v3_add(root, core.v3_mul(dir, d))
+    // Where the middle joint and the end go is the pose rig's solve
+    // (ikrig.limb_points); what is the physical figure's own is turning its
+    // bodies onto the two points.
+    // An arm reaching near straight eases into it (ikrig.soft_reach, as the
+    // pose rig's limbs do): its elbow's bend for the reach turns ever faster
+    // as the reach nears the arm's length, and an arm brought to 0.99 of it
+    // getting up from its back straightened its elbow 5.9 degrees in a step
+    // where it turns 4 either side (test_get_up). A leg keeps the reach
+    // asked: it stands straight on the ground.
+    reach = d
+    if upper == human.BONE_UPPER_ARM_L || upper == human.BONE_UPPER_ARM_R { reach = ikrig.soft_reach(d, a + b - SOLVE_SHORT, 0.0) }
+    knee, end = ikrig.limb_points(root, a, b, dir, reach, side, hinge_room(m, upper + 1) - LIMIT_MARGIN, a + b - SOLVE_SHORT, SOLVE_GAP)
     udir = core.v3_normalize(core.v3_sub(knee, root))
     ldir = core.v3_normalize(core.v3_sub(end, knee))
     seg = core.v3_normalize(core.v3_sub(lo.local_frame_a.p, up.local_frame_b.p))
@@ -2628,11 +2889,8 @@ solve_limb(m: *Motion, pose: ptr, upper: int, target: Vec3, pole: Vec3) {
     // flipped 116 degrees in a step.
     n = core.v3_cross(side, dir)
     if core.v3_len(n) > 0.001 {
-        way = 1.0
-        rest = rest_hinge(m, upper + 1)
-        if lo.twist_limit.y - rest < rest - lo.twist_limit.x { way = 0.0 - 1.0 }
-        want = core.v3_mul(core.v3_normalize(n), way)
-        hinge = core.quat_apply(core.quat_mul(q_up, lo.local_frame_a.q), core.vec3(0.0, 0.0, 1.0))
+        want = core.v3_mul(core.v3_normalize(n), hinge_way(m, upper + 1))
+        hinge = core.quat_apply(core.quat_mul(q_up, lo.local_frame_a.q), physics.ragdoll_hinge_local_axis(m.ragdoll, upper + 1))
         hp = core.v3_sub(hinge, core.v3_mul(udir, core.v3_dot(hinge, udir)))
         if core.v3_len(hp) > 0.0001 {
             hp = core.v3_normalize(hp)
@@ -2645,6 +2903,18 @@ solve_limb(m: *Motion, pose: ptr, upper: int, target: Vec3, pole: Vec3) {
     q_lo = core.quat_mul(core.quat_from_to(along, ldir), carried)
     set_rotation(pose, upper, core.quat_normalize(q_up))
     set_rotation(pose, upper + 1, core.quat_normalize(q_lo))
+    // A hand of its own (#858) carried by its forearm as at rest.
+    hand = hand_of(upper + 1)
+    if hand >= 0 && has_bone(m, hand) {
+        set_rotation(pose, hand, core.quat_normalize(core.quat_mul(q_lo, core.quat_mul(core.quat_conjugate(lo.reference_frame.q), human.bone_at(h, hand).reference_frame.q))))
+    }
+}
+
+// A forearm's hand, or -1 for any other bone.
+hand_of(forearm: int) -> int {
+    if forearm == human.BONE_LOWER_ARM_L { return human.BONE_HAND_L }
+    if forearm == human.BONE_LOWER_ARM_R { return human.BONE_HAND_R }
+    return 0 - 1
 }
 
 // A key's trunk: the pelvis, spine, chest and neck leant `lean` degrees
@@ -2657,9 +2927,13 @@ trunk_key(m: *Motion, pose: ptr, way: Vec3, hips: Vec3, lean: float, neck: float
     across = core.v3_normalize(core.v3_cross(core.vec3(0.0, 1.0, 0.0), forward_rest))
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
+        if !has_bone(m, i) { i = i + 1; continue }
         angle = 0.0
-        if i <= human.BONE_SPINE_03 { angle = lean }
-        if i == human.BONE_NECK { angle = neck }
+        // The physics asset's further bones (#858) as the bones they go
+        // with: spine_02 and the clavicles as the trunk, the head as the
+        // neck; a hand as its forearm once that is solved (solve_limb).
+        if i <= human.BONE_SPINE_03 || i == human.BONE_SPINE_02 || i == human.BONE_CLAVICLE_L || i == human.BONE_CLAVICLE_R { angle = lean }
+        if i == human.BONE_NECK || i == human.BONE_HEAD { angle = neck }
         bend = core.quat_rotate(angle * 0.0174533, across)
         set_rotation(pose, i, core.quat_normalize(core.quat_mul(face, core.quat_mul(bend, human.bone_at(h, i).reference_frame.q))))
         i = i + 1
@@ -2687,6 +2961,117 @@ floor_at(m: *Motion, x: float, z: float, around: float) -> float {
 // `at` level, `up` over the ground under it.
 on_floor(m: *Motion, at: Vec3, up: float, around: float) -> Vec3 {
     return core.vec3(at.x, floor_at(m, at.x, at.z, around) + up, at.z)
+}
+
+// Foot `calf`'s ankle set down at `at`, `up` over the ground, its sole flat
+// and facing `way`, with the whole sole on one surface, as a walking foot's
+// footprint is (ikrig, #1012): its heel, its toe and the two edges of its
+// middle read the ground its middle stands on, within ikrig.SAME_PLANE. If
+// some do not (a toe over a kerb's edge, a heel over a drop), the foot is
+// moved along the ground, ikrig.FOOT_SHIFT_STEP at a time up to its sole's
+// length, to where they all do and ikrig.FOOT_SHIFT_MARGIN further: onto
+// the surface `from` (the ground the foot comes from) where it can be,
+// else the nearest; left where it was if none is found. Read under the
+// ankle alone, a figure rising before a kerb planned its front foot on the
+// kerb's edge with the heel 11 cm over the drop; brought forward it caught
+// its toes on the corner and rose standing on them, its heels in the air,
+// and handed to its balance it slid back off the corner, the body dropping
+// 19 cm and moving 8.5 cm in the second after (test_get_up_kerb, 2 m).
+sole_spot(m: *Motion, calf: int, at: Vec3, way: Vec3, up: float, around: float, from: float) -> Vec3 {
+    ahead = level(way)
+    if core.v3_len(ahead) < 0.5 { return at }
+    across = core.vec3(0.0 - ahead.z, 0.0, ahead.x)
+    // The sole as it stands at rest, from its ankle, turned to face `way`:
+    // how far its capsule reaches ahead of and behind the ankle, and to
+    // either side.
+    h = physics.ragdoll_human(m.ragdoll)
+    leg = human.bone_at(h, calf)
+    body = leg
+    shape = leg.foot_shape_id
+    if has_ankles(m) {
+        body = human.bone_at(h, foot_of(calf))
+        shape = body.shape_id
+    }
+    if !dynamics.shape_is_valid(shape) { return at }
+    c = dynamics.shape_get_capsule(shape)
+    rest_ankle = core.v3_add(leg.reference_frame.p, core.quat_apply(leg.reference_frame.q, human.human_bone_far_end(h, calf)))
+    turn = core.quat_from_to(rest_forward(m), ahead)
+    a = core.quat_apply(turn, core.v3_sub(core.v3_add(body.reference_frame.p, core.quat_apply(body.reference_frame.q, c.center1)), rest_ankle))
+    b = core.quat_apply(turn, core.v3_sub(core.v3_add(body.reference_frame.p, core.quat_apply(body.reference_frame.q, c.center2)), rest_ankle))
+    toe = core.v3_dot(a, ahead)
+    heel = core.v3_dot(b, ahead)
+    if heel > toe {
+        heel = toe
+        toe = core.v3_dot(b, ahead)
+    }
+    left = core.v3_dot(a, across)
+    right = core.v3_dot(b, across)
+    if right > left {
+        right = left
+        left = core.v3_dot(b, across)
+    }
+    toe = toe + c.radius
+    heel = heel - c.radius
+    left = left + c.radius
+    right = right - c.radius
+    mid_ahead = (toe + heel) * 0.5
+    mid_across = (left + right) * 0.5
+    base = core.vec3(at.x, 0.0, at.z)
+    mid = core.v3_add(base, core.v3_add(core.v3_mul(ahead, mid_ahead), core.v3_mul(across, mid_across)))
+    at_heel = core.v3_add(base, core.v3_add(core.v3_mul(ahead, heel), core.v3_mul(across, mid_across)))
+    at_toe = core.v3_add(base, core.v3_add(core.v3_mul(ahead, toe), core.v3_mul(across, mid_across)))
+    at_left = core.v3_add(base, core.v3_add(core.v3_mul(ahead, mid_ahead), core.v3_mul(across, left)))
+    at_right = core.v3_add(base, core.v3_add(core.v3_mul(ahead, mid_ahead), core.v3_mul(across, right)))
+    points = [at_heel, at_toe, at_left, at_right]
+    g = floor_at(m, mid.x, mid.z, around)
+    away = core.vec3(0.0, 0.0, 0.0)
+    k = 0
+    while k < 4 {
+        if core.abs_of(floor_at(m, points[k].x, points[k].z, around) - g) > ikrig.SAME_PLANE {
+            away = core.v3_add(away, core.vec3(mid.x - points[k].x, 0.0, mid.z - points[k].z))
+        }
+        k = k + 1
+    }
+    if core.v3_len(away) < 0.000001 { return at }
+    away = core.v3_normalize(away)
+    // Both ways, nearer first, as far as the sole is long: onto the surface
+    // its middle reads, or back over the edge onto the other. A spot on the
+    // surface the foot comes from is taken first; else the nearest.
+    most = toe - heel
+    if left - right > most { most = left - right }
+    found = false
+    best = at
+    d = ikrig.FOOT_SHIFT_STEP
+    while d <= most + 0.000001 {
+        way_n = 0
+        while way_n < 2 {
+            dir = away
+            if way_n == 1 { dir = core.v3_mul(away, 0.0 - 1.0) }
+            if sole_on_one(m, points, mid, core.v3_mul(dir, d), around) && sole_on_one(m, points, mid, core.v3_mul(dir, d + ikrig.FOOT_SHIFT_MARGIN), around) {
+                spot = on_floor(m, core.v3_add(at, core.v3_mul(dir, d + ikrig.FOOT_SHIFT_MARGIN)), up, around)
+                if core.abs_of(spot.y - up - from) <= ikrig.SAME_PLANE { return spot }
+                if !found {
+                    found = true
+                    best = spot
+                }
+            }
+            way_n = way_n + 1
+        }
+        d = d + ikrig.FOOT_SHIFT_STEP
+    }
+    return best
+}
+
+// Whether a sole's `points`, moved by `moved`, all read the ground its
+// middle `mid` there reads, within ikrig.SAME_PLANE.
+sole_on_one(m: *Motion, points: Vec3[], mid: Vec3, moved: Vec3, around: float) -> bool {
+    g = floor_at(m, mid.x + moved.x, mid.z + moved.z, around)
+    k = 0
+    while k < 4 {
+        if core.abs_of(floor_at(m, points[k].x + moved.x, points[k].z + moved.z, around) - g) > ikrig.SAME_PLANE { return false }
+        k = k + 1
+    }
+    return true
 }
 
 // Limb `n`'s end and pole in key `k`.
@@ -2733,13 +3118,10 @@ place_limb(m: *Motion, k: int, n: int, target: Vec3, pole: Vec3) {
 hinge_pole(m: *Motion, pose: ptr, upper: int, dir: Vec3) -> Vec3 {
     h = physics.ragdoll_human(m.ragdoll)
     lo = human.bone_at(h, upper + 1)
-    hinge = core.quat_apply(core.quat_mul(pose_rotation(pose, upper), lo.local_frame_a.q), core.vec3(0.0, 0.0, 1.0))
+    hinge = core.quat_apply(core.quat_mul(pose_rotation(pose, upper), lo.local_frame_a.q), physics.ragdoll_hinge_local_axis(m.ragdoll, upper + 1))
     hp = core.v3_sub(hinge, core.v3_mul(dir, core.v3_dot(hinge, dir)))
     if core.v3_len(hp) < 0.0001 { return core.vec3(0.0, 0.0, 0.0) }
-    way = 1.0
-    rest = rest_hinge(m, upper + 1)
-    if lo.twist_limit.y - rest < rest - lo.twist_limit.x { way = 0.0 - 1.0 }
-    return core.v3_cross(dir, core.v3_mul(core.v3_normalize(hp), way))
+    return core.v3_cross(dir, core.v3_mul(core.v3_normalize(hp), hinge_way(m, upper + 1)))
 }
 
 // Every limb's end and pole in key `k` read off the pose as it is: for a
@@ -2849,7 +3231,8 @@ plan_from_front(m: *Motion, way: Vec3, ground: float) -> (int, Vec3) {
     k3 = key_at(m, 3)
     trunk_key(m, k3, way, on_floor(m, core.v3_add(hips2, core.v3_mul(way, 0.05)), KNEE_UP + leg_a, ground), 25.0, 10.0)
     right_hip = joint_at(m, k3, human.BONE_THIGH_R)
-    front = on_floor(m, core.v3_add(right_hip, core.v3_mul(way, leg_a * 0.95)), ANKLE_UP, ground)
+    knelt = reach_target(m, 2, 1)
+    front = sole_spot(m, limb_upper(1) + 1, on_floor(m, core.v3_add(right_hip, core.v3_mul(way, leg_a * 0.95)), ANKLE_UP, ground), way, ANKLE_UP, ground, floor_at(m, knelt.x, knelt.z, ground))
     place_limb(m, 3, 1, front, core.v3_add(way, up))
     place_limb(m, 3, 0, reach_target(m, 2, 0), way)
     chain(m, k3)
@@ -2877,8 +3260,11 @@ plan_from_front(m: *Motion, way: Vec3, ground: float) -> (int, Vec3) {
     place_feet(m, 4, way)
     // Standing, the front foot where it is planted, the other beside it.
     hips4 = mid_of(joint_at(m, k4, human.BONE_THIGH_L), joint_at(m, k4, human.BONE_THIGH_R))
+    // The other foot's sole, too, wholly on one surface (sole_spot).
     beside = level(core.v3_sub(hips4, joint_at(m, k4, human.BONE_THIGH_R)))
-    return 4, core.v3_add(front, core.v3_mul(beside, core.v3_len(core.v3_sub(joint_at(m, k4, human.BONE_THIGH_L), joint_at(m, k4, human.BONE_THIGH_R))) * 0.5))
+    other = core.v3_add(front, core.v3_mul(beside, core.v3_len(core.v3_sub(joint_at(m, k4, human.BONE_THIGH_L), joint_at(m, k4, human.BONE_THIGH_R)))))
+    other = sole_spot(m, human.BONE_CALF_L, on_floor(m, other, ANKLE_UP, ground), way, ANKLE_UP, ground, front.y - ANKLE_UP)
+    return 4, mid_of(front, other)
 }
 
 // Face up: sat up on its hands, the feet drawn in flat, rocked forward over
@@ -2896,7 +3282,7 @@ plan_from_back(m: *Motion, way: Vec3, ground: float) -> (int, Vec3) {
     n = 0
     while n < 2 {
         hip = joint_at(m, k1, limb_upper(n))
-        foot = on_floor(m, core.v3_add(hip, core.v3_mul(way, leg_a * 0.95)), ANKLE_UP, ground)
+        foot = sole_spot(m, limb_upper(n) + 1, on_floor(m, core.v3_add(hip, core.v3_mul(way, leg_a * 0.95)), ANKLE_UP, ground), way, ANKLE_UP, ground, floor_at(m, hips0.x, hips0.z, ground))
         place_limb(m, 1, n, foot, core.v3_add(up, core.v3_mul(way, 0.3)))
         n = n + 1
     }
@@ -3334,6 +3720,16 @@ pose_stage(m: *Motion, k: int, u: float) {
         set_rotation(now, i, core.quat_slerp(pose_rotation(a, i), pose_rotation(b, i), e))
         i = i + 1
     }
+    // The physics asset's bones (#858) are eased as the trunk is: the head,
+    // spine_02 and the clavicles, which place the chest, the shoulders and
+    // the crown, and the hands at the ends of the arms solved below. Left
+    // out, they kept whatever pose was last written, and the head body was
+    // never drawn on its way up.
+    i = human.BONE_HEAD
+    while i < human.MAX_BONE_COUNT {
+        if has_bone(m, i) { set_rotation(now, i, core.quat_slerp(pose_rotation(a, i), pose_rotation(b, i), e)) }
+        i = i + 1
+    }
     set_position(now, human.BONE_PELVIS, core.v3_lerp(pose_position(a, human.BONE_PELVIS), pose_position(b, human.BONE_PELVIS), e))
     chain(m, now)
     n = 0
@@ -3530,9 +3926,9 @@ keep_end(m: *Motion, pose: ptr, upper: int, target: Vec3) {
     c = core.v3_len(l)
     axis = core.v3_cross(u, l)
     if a > 0.0001 && c > 0.0001 && core.v3_len(axis) > 0.000001 {
-        d = core.clampf(core.v3_len(core.v3_sub(target, root)), core.abs_of(a - c) + 0.01, a + c - 0.001)
+        d = ikrig.limb_span(a, c, core.v3_len(core.v3_sub(target, root)), 0.0, a + c - SOLVE_SHORT, SOLVE_GAP)
         bend = core.acos_of(core.clampf(core.v3_dot(u, l) / (a * c), 0.0 - 1.0, 1.0))
-        want = core.acos_of(core.clampf((d * d - a * a - c * c) / (2.0 * a * c), 0.0 - 1.0, 1.0))
+        want = ikrig.limb_bend_for(a, c, d)
         turn = core.quat_rotate(want - bend, core.v3_normalize(axis))
         set_rotation(pose, upper + 1, core.quat_normalize(core.quat_mul(turn, pose_rotation(pose, upper + 1))))
         end = core.v3_add(knee, core.quat_apply(turn, l))
@@ -3548,7 +3944,7 @@ keep_end(m: *Motion, pose: ptr, upper: int, target: Vec3) {
     lo = human.bone_at(physics.ragdoll_human(m.ragdoll), upper + 1)
     if core.v3_len(line) > 0.0001 {
         line = core.v3_normalize(line)
-        was = core.quat_apply(core.quat_mul(pose_rotation(pose, upper), lo.local_frame_a.q), core.vec3(0.0, 0.0, 1.0))
+        was = core.quat_apply(core.quat_mul(pose_rotation(pose, upper), lo.local_frame_a.q), physics.ragdoll_hinge_local_axis(m.ragdoll, upper + 1))
         now_at = core.quat_apply(swing, was)
         was = core.v3_sub(was, core.v3_mul(line, core.v3_dot(was, line)))
         now_at = core.v3_sub(now_at, core.v3_mul(line, core.v3_dot(now_at, line)))
@@ -3577,18 +3973,21 @@ face_up(m: *Motion) -> bool {
 }
 
 // Every bone placed from its parent through their joint, from the pelvis
-// out: the joint's point on the parent is its point on the child.
+// out: the joint's point on the parent is its point on the child. Each
+// after its parent (physics.ragdoll_bone_in_order: a clavicle carries an
+// upper arm of a lower index, #858).
 chain(m: *Motion, pose: ptr) {
     h = physics.ragdoll_human(m.ragdoll)
-    i = 0
-    while i < physics.ragdoll_bone_count(m.ragdoll) {
+    n = 0
+    while n < physics.ragdoll_ordered_count(m.ragdoll) {
+        i = physics.ragdoll_bone_in_order(m.ragdoll, n)
         bone = human.bone_at(h, i)
         if bone.parent_index >= 0 {
             parent = bone.parent_index
             joint = core.v3_add(pose_position(pose, parent), core.quat_apply(pose_rotation(pose, parent), bone.local_frame_a.p))
             set_position(pose, i, core.v3_sub(joint, core.quat_apply(pose_rotation(pose, i), bone.local_frame_b.p)))
         }
-        i = i + 1
+        n = n + 1
     }
 }
 
@@ -3696,11 +4095,25 @@ step_way(m: *Motion, step: float) {
         // And a foot set down is let come to rest, SETTLE_STILL: handed over
         // as it was set down, the leg drawn from the bodies still turned 2.7
         // degrees in that step.
-        if m.ends_in == POWERED && !m.blending && ((!late && !arrived(m, stages)) || m.lift_l > 0.0 || m.lift_r > 0.0 || m.settled_for < SETTLE_STILL) {
+        if m.ends_in == POWERED && !m.blending && ((!late && !arrived(m, stages)) || m.phase_l > 0.0 || m.phase_r > 0.0 || m.settled_for < SETTLE_STILL) {
             settle_risen(m, stages, step, late)
             return
         }
-        physics.ragdoll_restore_animation(m.ragdoll)
+        // Handed to its balance, the balance stands on the pose it settled
+        // in (physics.ragdoll_stand_on_drawn), each bone until its clip sets
+        // it: its legs drawn onto where its planted feet stand, as the
+        // balance's are (physics.ragdoll_plant_foot). Put back on the
+        // animation's own legs first, the knees and hips turned 3 to 5
+        // degrees in the step it was handed over (tests/test_get_up.ae).
+        // The animation's own pose is kept for its hand-back: taken for the
+        // animation's, the settled pose stayed on every bone the idle clip
+        // keys none of, and a figure given back to the horde was drawn 44 mm
+        // off the bank's pose (tests/test_handover.ae).
+        if m.ends_in != POWERED || m.blending {
+            physics.ragdoll_restore_animation(m.ragdoll)
+        } else {
+            physics.ragdoll_stand_on_drawn(m.ragdoll)
+        }
         if !m.blending { m.rise_seconds = m.along }
         ends_in = m.ends_in
         was_blending = m.blending
@@ -3828,22 +4241,116 @@ pushed_way(m: *Motion, step: float) -> bool {
 // their anchors the feet bear little and slide as the body rises over them
 // -- the planted one 7 cm back, the other landing 5 to 11 cm short -- and
 // are not the key's to drag back over the ground. So the stance, the last
-// key (`stages` on from the first), is moved level onto the foot nearer its
-// spot, at OVER_SPEED at most, and the other foot, off its spot by more
-// than FOOT_OFF, is lifted SETTLE_LIFT and set down on it: a last short
-// step. Handed over with the back foot short, the balance dragged it 10 cm
-// over the ground in a tenth of a second, and the body went 6 cm with it.
-// Moved onto the feet at once, the hips drawn jumped 175 mm in a step.
+// key (`stages` on from the first), is moved level onto the middle of the
+// feet (onto the standing foot while the other steps), at OVER_SPEED at
+// most, each planted foot is held where it stands,
+// and a foot that the stance leaves off its spot by more than FOOT_OFF is
+// lifted SETTLE_LIFT and set down on it: a last short step. Handed over
+// with the back foot short, the balance dragged it 10 cm over the ground
+// in a tenth of a second, and the body went 6 cm with it. Moved onto the
+// feet at once, the hips drawn jumped 175 mm in a step.
 settle_risen(m: *Motion, stages: int, step: float, late: bool) {
     r = m.ragdoll
     key = key_at(m, stages)
     left = ankle(m, human.BONE_CALF_L)
     right = ankle(m, human.BONE_CALF_R)
-    off_l = level_offset(left, physics.ragdoll_pose_end(r, key, human.BONE_CALF_L))
-    off_r = level_offset(right, physics.ragdoll_pose_end(r, key, human.BONE_CALF_R))
-    by = off_l
-    if core.v3_len(off_r) < core.v3_len(off_l) { by = off_r }
-    if core.v3_len(by) > OVER_SPEED * step { by = core.v3_mul(core.v3_normalize(by), OVER_SPEED * step) }
+    // The spots the stance's feet have before it moves this step.
+    spot_l = physics.ragdoll_pose_end(r, key, human.BONE_CALF_L)
+    spot_r = physics.ragdoll_pose_end(r, key, human.BONE_CALF_R)
+    off_l = level_offset(left, spot_l)
+    off_r = level_offset(right, spot_r)
+    // Both feet down, the stance comes onto the middle of the feet, as the
+    // balance it is handed to stands the animation over its planted feet
+    // (physics.ragdoll_plant_foot): brought onto the nearer foot, the stance
+    // was 1.5 cm off the balance's at the hand-over, and the trunk moved
+    // after it. While a step is due or under way it comes onto the
+    // standing foot instead (below).
+    mid = core.v3_mul(core.v3_add(off_l, off_r), 0.5)
+    // Each foot is drawn to its aim, which only ever moves smoothly: the
+    // bodies are driven with their targets' acceleration (physics
+    // feed_forward), so a target that jumps carries its body with it in
+    // that step. Drawn to where it stood once planted and to its spot again
+    // as a step began, a foot's target jumped 1.8 to 2.7 cm, and the foot
+    // slid 5 cm over the ground in three steps (test_get_up_kerb, 1 m).
+    if !m.aimed {
+        // From the spots the way's last step drew the feet to, at rest.
+        m.aim_l = spot_l
+        m.aim_r = spot_r
+        m.aim_vl = core.vec3(0.0, 0.0, 0.0)
+        m.aim_vr = core.vec3(0.0, 0.0, 0.0)
+        m.locked_l = false
+        m.locked_r = false
+        m.moved_l = false
+        m.moved_r = false
+        m.aimed = true
+    }
+    // Planted, a foot's aim is its ground lock: brought level onto the foot
+    // where it stands, at LOCK_ACCEL, and held there. The stance changes by
+    // the pelvis (above) and by steps, never by sliding a planted foot:
+    // brought onto it only as fast as the stance, a foot 18 cm off was
+    // dragged after its spot for 0.8 s and the pelvis tipped 0.09 rad.
+    // No faster than OVER_SPEED, under what reads as a planted foot
+    // sliding: the aim is the drawn foot, and brought on at LOCK_ACCEL alone
+    // the drawn toe of a foot the way had drawn 2.3 cm from where it stood
+    // slid 6.8 mm in a step as it closed (test_kneel, standing up).
+    if m.phase_l <= 0.0 && !m.locked_l {
+        move_l, v_l = settle_approach(level_offset(left, m.aim_l), m.aim_vl, OVER_SPEED, LOCK_ACCEL, step)
+        m.aim_l = core.v3_add(m.aim_l, move_l)
+        m.aim_vl = v_l
+        if level_len(core.v3_sub(m.aim_l, left)) <= 0.0001 { m.locked_l = true }
+    }
+    if m.phase_r <= 0.0 && !m.locked_r {
+        move_r, v_r = settle_approach(level_offset(right, m.aim_r), m.aim_vr, OVER_SPEED, LOCK_ACCEL, step)
+        m.aim_r = core.v3_add(m.aim_r, move_r)
+        m.aim_vr = v_r
+        if level_len(core.v3_sub(m.aim_r, right)) <= 0.0001 { m.locked_r = true }
+    }
+    // Each foot's spot once the stance has come onto the middle of the feet.
+    // A foot steps when its lock is off that by more than FOOT_OFF, and
+    // only then; one foot at a time, the one further off first, none begun
+    // past ARRIVE_LATE. Stepped only once the stance had come, the back
+    // foot's step was cut short by ARRIVE_LATE; both lifted at once, the
+    // figure hung on its anchors, and a foot stepping 2 cm swung 8 cm back
+    // in the air.
+    fin_l = core.v3_add(spot_l, mid)
+    fin_r = core.v3_add(spot_r, mid)
+    miss_l = level_len(core.v3_sub(m.aim_l, fin_l))
+    miss_r = level_len(core.v3_sub(m.aim_r, fin_r))
+    // A foot whose spot moved to where it can stand (below) steps no more.
+    if m.moved_l { miss_l = 0.0 }
+    if m.moved_r { miss_r = 0.0 }
+    down = m.phase_l <= 0.0 && m.phase_r <= 0.0
+    go_l = !late && down && miss_l > FOOT_OFF && miss_l >= miss_r
+    go_r = !late && down && miss_r > FOOT_OFF && !go_l
+    if go_l {
+        m.from_l = m.aim_l
+        m.nearest_l = 1000.0
+    }
+    if go_r {
+        m.from_r = m.aim_r
+        m.nearest_r = 1000.0
+    }
+    // While a step is due or under way, the stance comes over the standing
+    // foot, as a person's weight goes onto the foot that stays before the
+    // other lifts, and the stepping foot's spot is the one that stance
+    // gives it; over the middle of the feet only once both are down. Over
+    // the middle all along, the stance went after the stepping foot as it
+    // moved, and a drawn toe slid 5.3 mm in a step while it bore, 4.1 now
+    // (test_kneel, standing up).
+    near = mid
+    if m.phase_l > 0.0 || go_l {
+        near = off_r
+        fin_l = core.v3_add(spot_l, off_r)
+    } else if m.phase_r > 0.0 || go_r {
+        near = off_l
+        fin_r = core.v3_add(spot_r, off_l)
+    }
+    // Speeding up and slowing down at OVER_ACCEL: driven with their
+    // targets' acceleration (physics feed_forward), the figure was shoved
+    // as a whole as a stance moving at OVER_SPEED set off and stopped
+    // within a step.
+    by, over_v = settle_approach(near, m.over_v, OVER_SPEED, OVER_ACCEL, step)
+    m.over_v = over_v
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
         set_position(key, i, core.v3_add(pose_position(key, i), by))
@@ -3858,52 +4365,178 @@ settle_risen(m: *Motion, stages: int, step: float, late: bool) {
     // it was, the hips jumped back 54 to 153 mm at the hand-over.
     physics.ragdoll_move_animation(r, core.vec3(0.0, 0.0, 0.0), core.quat_ident(), by)
     pose_between(m, stages - 1, 1.0)
-    // Each lift eased up and down at SETTLE_RATE, the leg turned from the
-    // key's pose toward the lifted one as far as it is lifted: switched
-    // on and off, the shin turned 20 degrees in a step.
-    // One step a foot, as a person settles: stepped again whenever it crept
-    // past FOOT_OFF under its anchors, the foot was lifted three times over.
-    want_l = settle_want(core.v3_sub(off_l, by))
-    want_r = settle_want(core.v3_sub(off_r, by))
-    if late || (m.stepped_l && m.lift_l <= 0.0) { want_l = 0.0 }
-    if late || (m.stepped_r && m.lift_r <= 0.0) { want_r = 0.0 }
-    m.lift_l = toward(m.lift_l, want_l, SETTLE_RATE * step)
-    m.lift_r = toward(m.lift_r, want_r, SETTLE_RATE * step)
-    if m.lift_l > 0.0 { m.stepped_l = true }
-    if m.lift_r > 0.0 { m.stepped_r = true }
-    m.settled_for = m.settled_for + step
-    if m.lift_l > 0.0 || m.lift_r > 0.0 { m.settled_for = 0.0 }
-    n = 0
-    while n < 2 {
-        lift = m.lift_l
-        if n == 1 { lift = m.lift_r }
-        if lift > 0.0 {
-            upper = limb_upper(n)
-            thigh = pose_rotation(m.now, upper)
-            shin = pose_rotation(m.now, upper + 1)
-            spot = reach_target(m, stages, n)
-            solve_limb(m, m.now, upper, core.vec3(spot.x, spot.y + SETTLE_LIFT, spot.z), reach_pole(m, stages, n))
-            w = lift / SETTLE_LIFT
-            set_rotation(m.now, upper, core.quat_slerp(thigh, pose_rotation(m.now, upper), w))
-            set_rotation(m.now, upper + 1, core.quat_slerp(shin, pose_rotation(m.now, upper + 1), w))
-        }
-        n = n + 1
+    // A step lifts the foot SETTLE_LIFT and carries it from where it set off
+    // to its spot over its phase, both eased in and out, up and down at
+    // SETTLE_RATE on average: once begun it goes all the way and comes down
+    // on its spot, so it ends. Lifted and carried at a steady rate, its
+    // target turned from up to down within a step.
+    rate = SETTLE_RATE / (2.0 * SETTLE_LIFT)
+    // Held at its top while the foot closes on its spot; closing no more
+    // and still off it, the spot is not where the foot can stand (a kerb's
+    // edge, the leg's reach) and moves to where the foot comes down: held
+    // over a spot it never came to, a foot on a kerb 1.6 m ahead hung in
+    // the air and the get-up never ended.
+    if go_l || m.phase_l > 0.0 {
+        p_l, near_l, stuck_l = settle_phase(m.phase_l, rate * step, level_len(core.v3_sub(left, fin_l)), m.nearest_l, step)
+        m.phase_l = p_l
+        m.nearest_l = near_l
+        if stuck_l { m.moved_l = true }
     }
+    if go_r || m.phase_r > 0.0 {
+        p_r, near_r, stuck_r = settle_phase(m.phase_r, rate * step, level_len(core.v3_sub(right, fin_r)), m.nearest_r, step)
+        m.phase_r = p_r
+        m.nearest_r = near_r
+        if stuck_r { m.moved_r = true }
+    }
+    if m.phase_l > 0.0 { m.aim_l = settle_stride(m.from_l, fin_l, core.clampf(m.phase_l, 0.0, 1.0)) }
+    if m.phase_r > 0.0 { m.aim_r = settle_stride(m.from_r, fin_r, core.clampf(m.phase_r, 0.0, 1.0)) }
+    // Set down: its aim brought onto where it stands, as a planted foot's,
+    // at rest. Locked on the spot it was set down over, a foot that came
+    // down 3 cm short was pulled after it loaded, and the pelvis tipped.
+    if m.phase_l >= 1.0 {
+        m.phase_l = 0.0
+        m.locked_l = false
+        m.aim_vl = core.vec3(0.0, 0.0, 0.0)
+    }
+    if m.phase_r >= 1.0 {
+        m.phase_r = 0.0
+        m.locked_r = false
+        m.aim_vr = core.vec3(0.0, 0.0, 0.0)
+    }
+    // Its feet set: each planted where it stands, on its spot or on where
+    // its spot moved to.
+    m.feet_set = m.phase_l <= 0.0 && m.phase_r <= 0.0 && m.locked_l && m.locked_r && miss_l <= FOOT_OFF && miss_r <= FOOT_OFF
+    m.settled_for = m.settled_for + step
+    if m.phase_l > 0.0 || m.phase_r > 0.0 { m.settled_for = 0.0 }
+    settle_leg(m, stages, 0, m.aim_l, m.phase_l)
+    settle_leg(m, stages, 1, m.aim_r, m.phase_r)
     chain(m, m.now)
     physics.ragdoll_show_pose(r, m.now)
 }
 
-// SETTLE_LIFT for a foot `off` its spot by more than FOOT_OFF, else none.
-settle_want(off: Vec3) -> float {
-    if core.v3_len(off) > FOOT_OFF { return SETTLE_LIFT }
-    return 0.0
+// Leg `n` drawn to `aim`, its settling step at phase `p` (0 planted): a
+// stepping leg turned from its pose on the ground under the aim toward
+// its pose SETTLE_LIFT up as far as it is lifted. Solved straight onto the
+// lifted aim, a straight leg's knee bent 18 degrees for the first
+// centimetre and its thigh turned 6.1 degrees in a step (test_get_up,
+// face down).
+settle_leg(m: *Motion, stages: int, n: int, aim: Vec3, p: float) {
+    upper = limb_upper(n)
+    pole = reach_pole(m, stages, n)
+    if p <= 0.0 {
+        solve_limb(m, m.now, upper, aim, pole)
+        return
+    }
+    lift = settle_lift(core.clampf(p, 0.0, 1.0))
+    ground = core.vec3(aim.x, aim.y - lift, aim.z)
+    solve_limb(m, m.now, upper, ground, pole)
+    thigh = pose_rotation(m.now, upper)
+    shin = pose_rotation(m.now, upper + 1)
+    solve_limb(m, m.now, upper, core.vec3(ground.x, ground.y + SETTLE_LIFT, ground.z), pole)
+    w = lift / SETTLE_LIFT
+    set_rotation(m.now, upper, core.quat_slerp(thigh, pose_rotation(m.now, upper), w))
+    set_rotation(m.now, upper + 1, core.quat_slerp(shin, pose_rotation(m.now, upper + 1), w))
 }
 
-// `from` moved toward `to` by `most` at the most.
-toward(from: float, to: float, most: float) -> float {
-    if to > from + most { return from + most }
-    if to < from - most { return from - most }
-    return to
+// How far a settling step at phase `p` (0 to 1) has the foot lifted:
+// SETTLE_LIFT at its middle, eased up and down.
+settle_lift(p: float) -> float {
+    return SETTLE_LIFT * 0.5 * (1.0 - core.cos_of(2.0 * core.PI * p))
+}
+
+// A move toward a point `d` away, at velocity `v`: speeding up and slowing
+// down at `accel` at the most and no faster than `most` (any, 0), so it
+// comes to rest on it. The move this step and the velocity after it.
+settle_approach(d: Vec3, v: Vec3, most: float, accel: float, step: float) -> (Vec3, Vec3) {
+    still = core.vec3(0.0, 0.0, 0.0)
+    dist = core.v3_len(d)
+    want = still
+    if dist > 0.000001 {
+        speed = core.sqrt_of(2.0 * accel * dist)
+        if most > 0.0 && speed > most { speed = most }
+        want = core.v3_mul(d, speed / dist)
+    }
+    dv = core.v3_sub(want, v)
+    if core.v3_len(dv) > accel * step { dv = core.v3_mul(dv, accel * step / core.v3_len(dv)) }
+    now = core.v3_add(v, dv)
+    move = core.v3_mul(now, step)
+    if core.v3_len(move) >= dist { return d, still }
+    return move, now
+}
+
+// Standing on its own feet (`on`): each foot planted where it stands for
+// its balance (physics.ragdoll_plant_foot), its leg drawn onto it, while
+// it is down, not stepping (an aimed leg is the step's) and its stance is
+// home (at_home). Feet a stagger has left out of their stance are not
+// planted: the legs bring them back to the animation's stance, and once
+// home they are planted again. The stance is the two feet's places from
+// each other (HOME_HELD), which does not say which foot moved, so both
+// are let go. Planted where the stagger left them, the settle could not
+// square the feet: 53 of 60 shoves not at rest in 8 s and the second
+// shove felling 13 (tests/test_settle.ae). Stepping them home with the
+// weight shifted is #1019.
+stand_on_feet(m: *Motion, on: bool) {
+    planted = on && at_home(m)
+    physics.ragdoll_plant_foot(m.ragdoll, 0, planted)
+    physics.ragdoll_plant_foot(m.ragdoll, 1, planted)
+}
+
+// Its home stance forgotten, to be taken afresh from the stance it stands
+// in once still (settle_feet): handed to a mode (a get-up handing over, a
+// figure put or let stand) or a fall ended, the figure stands in a stance
+// of its own. Kept from before a fall, a risen figure's stance read 1.9 to
+// 6.2 cm off it, and its feet were let go as it stood (test_get_up,
+// test_get_up_feet, test_fall_heap).
+new_home(m: *Motion) {
+    m.home_steps = 0 - 1
+}
+
+// Whether its stance is home, by the settle's measure (settle_feet): the
+// feet's places from each other within HOME_HELD of the home stance's.
+// It is while the figure has no home yet or has not stepped since it last
+// stood there.
+at_home(m: *Motion) -> bool {
+    if m.home_steps < 0 || m.home_steps == m.steps { return true }
+    return stance_off(m) <= HOME_HELD
+}
+
+// How far the feet's places from each other are from the home stance's,
+// along the ground, across and ahead the way the figure faces.
+stance_off(m: *Motion) -> float {
+    ahead = standing_front(m)
+    across = core.v3_cross(core.vec3(0.0, 1.0, 0.0), ahead)
+    d = level_offset(ankle(m, human.BONE_CALF_R), ankle(m, human.BONE_CALF_L))
+    now = core.vec3(core.v3_dot(d, across), 0.0, core.v3_dot(d, ahead))
+    return core.v3_len(core.v3_sub(now, core.v3_sub(m.home_r, m.home_l)))
+}
+
+// A settling step's phase `p` on by `by`: held at the top, its middle,
+// while the foot, `off` its spot along the ground and `nearest` at the
+// closest yet, is not over it and still closing on it by REACH_CLOSING;
+// the phase, the closest, and whether it came down short of its spot.
+settle_phase(p: float, by: float, off: float, nearest: float, step: float) -> (float, float, bool) {
+    if p < 0.5 && p + by >= 0.5 { return 0.5, nearest, false }
+    if p >= 0.5 && p < 0.5 + by * 0.5 && off > FOOT_OFF {
+        if off < nearest - REACH_CLOSING * step { return 0.5, off, false }
+        return p + by, nearest, true
+    }
+    return p + by, nearest, false
+}
+
+// Where a settling step from `from` to `spot` has the foot at phase `p`
+// (0 to 1): carried there going up, lifted SETTLE_LIFT at the middle and
+// set straight down, eased so it sets off and comes down at rest.
+settle_stride(from: Vec3, spot: Vec3, p: float) -> Vec3 {
+    s = core.clampf(2.0 * p, 0.0, 1.0)
+    s = s * s * (3.0 - 2.0 * s)
+    at = core.v3_lerp(from, spot, s)
+    lift = settle_lift(p)
+    return core.vec3(at.x, at.y + lift, at.z)
+}
+
+// The length of `v` along the ground.
+level_len(v: Vec3) -> float {
+    return core.v3_len(core.vec3(v.x, 0.0, v.z))
 }
 
 // `have` from `want`, along the ground.
@@ -3913,16 +4546,23 @@ level_offset(have: Vec3, want: Vec3) -> Vec3 {
 
 // Whether a rising figure's bodies have come to its last key: the pelvis
 // within ARRIVED_TILT of it, the trunk slower than HANG_SPEED, each foot
-// within FOOT_OFF of its spot or its settling step taken, and the centre
-// of mass over the ground the feet cover.
+// within FOOT_OFF of its spot (settling, planted where it stands within
+// FOOT_OFF of its spot, or of where its spot moved to if it could not
+// reach its own: settle_risen), and the centre of mass over the ground
+// the feet cover.
 arrived(m: *Motion, stages: int) -> bool {
     r = m.ragdoll
     if physics.ragdoll_tilt(r) > ARRIVED_TILT || trunk_speed(m) > HANG_SPEED { return false }
     key = key_at(m, stages)
     left = ankle(m, human.BONE_CALF_L)
     right = ankle(m, human.BONE_CALF_R)
-    if !m.stepped_l && core.v3_len(level_offset(left, physics.ragdoll_pose_end(r, key, human.BONE_CALF_L))) > FOOT_OFF { return false }
-    if !m.stepped_r && core.v3_len(level_offset(right, physics.ragdoll_pose_end(r, key, human.BONE_CALF_R))) > FOOT_OFF { return false }
+    if m.aimed {
+        // Settling: its feet set (settle_risen).
+        if !m.feet_set { return false }
+    } else {
+        if core.v3_len(level_offset(left, physics.ragdoll_pose_end(r, key, human.BONE_CALF_L))) > FOOT_OFF { return false }
+        if core.v3_len(level_offset(right, physics.ragdoll_pose_end(r, key, human.BONE_CALF_R))) > FOOT_OFF { return false }
+    }
     com = physics.ragdoll_center_of_mass(r)
     ahead = core.v3_mul(standing_front(m), FOOT_LENGTH)
     return off_feet(core.vec3(com.x, left.y, com.z), left, core.v3_add(left, ahead), right, core.v3_add(right, ahead)) <= 0.0
@@ -3959,7 +4599,7 @@ set_recovery(m: *Motion, seconds: float) {
 // dropped toward the fist. Left out (any value under 0), the blow costs by
 // the speed it gives the bone struck, over BLOW_FULL_SPEED (#595).
 hit(m: *Motion, index: int, point: Vec3, impulse: Vec3, push: bool = true, cost: float = 0.0 - 1.0) {
-    if index < 0 || index >= physics.ragdoll_bone_count(m.ragdoll) { return }
+    if !has_bone(m, index) { return }
     m.wound = index
     if push { physics.ragdoll_apply_impulse(m.ragdoll, index, impulse, point) }
     answer(m, impulse)
@@ -3992,7 +4632,7 @@ hit(m: *Motion, index: int, point: Vec3, impulse: Vec3, push: bool = true, cost:
 // chest several times that and folded the figure double at the hips in a
 // tenth of a second (tools/motion_showcase.ae).
 shove(m: *Motion, index: int, impulse: Vec3) {
-    if index < 0 || index >= physics.ragdoll_bone_count(m.ragdoll) { return }
+    if !has_bone(m, index) { return }
     m.shove_bone = index
     m.shove_left = SHOVE_SECONDS
     m.shove_rate = core.v3_mul(impulse, 1.0 / SHOVE_SECONDS)
@@ -4055,7 +4695,7 @@ body_mass(m: *Motion) -> float {
     total = 0.0
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
-        total = total + dynamics.body_get_mass(human.bone_at(h, i).body_id)
+        if has_bone(m, i) { total = total + dynamics.body_get_mass(human.bone_at(h, i).body_id) }
         i = i + 1
     }
     return total
@@ -4075,19 +4715,21 @@ startle(m: *Motion, step: float) {
 
     weak = m.weakness as float[]
     if m.startle_left <= 0.0 {
-        k = human.BONE_UPPER_ARM_L
-        while k <= human.BONE_LOWER_ARM_R {
-            physics.ragdoll_clear_aim(m.ragdoll, k)
-            set_drive(m, k, muscle(k) * m.strength * (1.0 - weak[k]))
+        k = 0
+        while k < physics.ragdoll_bone_count(m.ragdoll) {
+            if is_arm(k) && has_bone(m, k) {
+                physics.ragdoll_clear_aim(m.ragdoll, k)
+                set_drive(m, k, bone_muscle(m, k) * m.strength * (1.0 - weak[k]))
+            }
             k = k + 1
         }
         return
     }
     size = m.startle_size
     if size >= 1.0 {
-        k = human.BONE_UPPER_ARM_L
-        while k <= human.BONE_LOWER_ARM_R {
-            set_drive(m, k, muscle(k) * m.strength * REACH_STRENGTH * (1.0 - weak[k]))
+        k = 0
+        while k < physics.ragdoll_bone_count(m.ragdoll) {
+            if is_arm(k) && has_bone(m, k) { set_drive(m, k, bone_muscle(m, k) * m.strength * REACH_STRENGTH * (1.0 - weak[k])) }
             k = k + 1
         }
         want = core.v3_normalize(core.vec3(m.startle_way.x, 0.0 - REACH_DOWN * 0.5, m.startle_way.z))
@@ -4133,7 +4775,7 @@ balance_arm(m: *Motion, arm: int, size: float) {
     }
     e = into * into * (3.0 - 2.0 * into)
     lift = ARMS_LIFT * (1.0 + size)
-    pose = core.v3_add(core.vec3(0.0, 0.0 - cos(lift), 0.0), core.v3_mul(out, sin(lift)))
+    pose = core.v3_add(core.vec3(0.0, 0.0 - fdlibm.cos(lift), 0.0), core.v3_mul(out, fdlibm.sin(lift)))
     // The clip's arm as its joint drives it: under the chest as the chest
     // is, not as the rig would have it.
     parent = human.bone_at(physics.ragdoll_human(r), arm).parent_index
@@ -4166,7 +4808,7 @@ apply_budget(m: *Motion) {
         // a blow has taken; the rest are the clip's.
         i = 1
         while i < physics.ragdoll_bone_count(m.ragdoll) {
-            if physics.ragdoll_bone_is_own(m.ragdoll, i) { set_drive(m, i, muscle(i) * m.strength * (1.0 - weak[i])) }
+            if physics.ragdoll_bone_is_own(m.ragdoll, i) { set_drive(m, i, bone_muscle(m, i) * m.strength * (1.0 - weak[i])) }
             i = i + 1
         }
         return
@@ -4174,18 +4816,18 @@ apply_budget(m: *Motion) {
     if m.mode != POWERED { return }
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
-        set_drive(m, i, muscle(i) * m.strength * (1.0 - weak[i]))
+        set_drive(m, i, bone_muscle(m, i) * m.strength * (1.0 - weak[i]))
         i = i + 1
     }
     // Ankles balancing keep their clip hold yielded (ankle_strategy).
     if m.ankles_yield { hold_ankles(m, ANKLE_HOLD) }
     // No more than the feet could hold the body by (#626): its weight about
     // a point ASSIST_REACH off -- what a person's ankles and hips hold
-    // standing on flat feet. At 1200 N m a figure standing still held three
-    // times a person's shove; at m g 0.4, on flat feet, a person's. At
-    // m g 0.3 a figure that had caught itself hung bent 16 degrees over a
+    // standing on flat feet. At 600 N m applied a figure standing still held
+    // three times a person's shove; at m g 0.2, on flat feet, a person's. At
+    // m g 0.15 a figure that had caught itself hung bent 16 degrees over a
     // toe for two seconds, the assist at its cap and not righting it (#638);
-    // at 0.4 it stands up straight, and from behind it holds 0.8 m/s
+    // at 0.2 it stands up straight, and from behind it holds 0.8 m/s
     // standing and 1.2 stepping (tests/test_balance.ae). The whole of it
     // is what a blow's weakness takes its share of: capped after, a tap on
     // the hip and a heavy blow left the same.
@@ -4196,9 +4838,9 @@ apply_budget(m: *Motion) {
     // seconds more to come to rest.
     if m.falling { assist = assist * FALL_ASSIST }
     if m.brace_arm >= 0 && !m.falling {
-        k = human.BONE_UPPER_ARM_L
-        while k <= human.BONE_LOWER_ARM_R {
-            set_drive(m, k, muscle(k) * m.strength * BRACE_STRENGTH * (1.0 - weak[k]))
+        k = 0
+        while k < physics.ragdoll_bone_count(m.ragdoll) {
+            if is_arm(k) && has_bone(m, k) { set_drive(m, k, bone_muscle(m, k) * m.strength * BRACE_STRENGTH * (1.0 - weak[k])) }
             k = k + 1
         }
     }
@@ -4209,9 +4851,9 @@ apply_budget(m: *Motion) {
         // FALL_TILT: at full from the start, a figure pushed onto its heels
         // that would have righted itself was pulled over by its own arms.
         over = core.clampf((physics.ragdoll_tilt(m.ragdoll) - m.fall_from) / REACH_RAMP, 0.0, 1.0)
-        k = human.BONE_UPPER_ARM_L
-        while k <= human.BONE_LOWER_ARM_R {
-            set_drive(m, k, muscle(k) * m.strength * (1.0 + (REACH_STRENGTH - 1.0) * over) * (1.0 - weak[k]))
+        k = 0
+        while k < physics.ragdoll_bone_count(m.ragdoll) {
+            if is_arm(k) && has_bone(m, k) { set_drive(m, k, bone_muscle(m, k) * m.strength * (1.0 + (REACH_STRENGTH - 1.0) * over) * (1.0 - weak[k])) }
             k = k + 1
         }
     }
@@ -4219,7 +4861,7 @@ apply_budget(m: *Motion) {
         assist = 0.0
         i = 0
         while i < physics.ragdoll_bone_count(m.ragdoll) {
-            set_drive(m, i, muscle(i) * m.strength * WRITHE_REST * (1.0 - weak[i]))
+            set_drive(m, i, bone_muscle(m, i) * m.strength * WRITHE_REST * (1.0 - weak[i]))
             i = i + 1
         }
     }
@@ -4231,7 +4873,7 @@ apply_budget(m: *Motion) {
             if m.lying && !m.caught && is_arm(i) { share = LANDED_ARM }
             if m.lying && !m.caught && !face_up(m) && is_lower_leg(i) { share = LANDED_LEG }
             if m.caught { share = 1.0 }
-            set_drive(m, i, muscle(i) * m.strength * share * (1.0 - weak[i]))
+            set_drive(m, i, bone_muscle(m, i) * m.strength * share * (1.0 - weak[i]))
             i = i + 1
         }
         if m.writhe_left > 0.0 { writhe_budget(m) }
@@ -4283,6 +4925,7 @@ set_protective(m: *Motion, on: bool) {
         physics.ragdoll_clear_aims(m.ragdoll)
         physics.ragdoll_let_go_shape(m.ragdoll)
         apply_budget(m)
+        new_home(m)
     }
 }
 
@@ -4556,40 +5199,22 @@ balance(m: *Motion, step: float) {
         return
     }
     m.beyond = false
-    // A little past the capture point, from the stance foot's side, and
-    // within a stride of under the hip.
-    away = core.vec3(capture.x - stance.x, 0.0, capture.z - stance.z)
-    if core.v3_len(away) > 0.0001 { away = core.v3_normalize(away) }
-    // Where the capture point will be when the foot lands, not where it is
-    // now (#626): it runs away from the stance foot as e^(omega t), omega
-    // the inverted pendulum's sqrt(g / height). Aimed where it was, under
-    // the capped assist the foot landed short of a body still falling.
-    // Aside, a foot still carrying LEAN_LOAD of the body is not lifted at
-    // once: the body leans onto the other first (#705, #752).
-    lean_first = !backing && core.abs_of(lateral) > core.abs_of(onward) &&
-                 sole_load(m, thigh + 1, step) > LEAN_LOAD * body_mass(m) * GRAVITY
-    landing = SHIFT_SECONDS + step_seconds(m)
-    if !backing { landing = step_seconds(m) }
-    grow = exp(sqrt(GRAVITY / height) * landing)
-    aim = core.vec3(stance.x + (capture.x - stance.x) * grow, ground, stance.z + (capture.z - stance.z) * grow)
-    target = core.vec3(aim.x + away.x * STEP_BEYOND, ground, aim.z + away.z * STEP_BEYOND)
-    if crossing {
-        ahead_by = core.v3_mul(standing_front(m), CROSS_AHEAD)
-        target = core.vec3(target.x + ahead_by.x, ground, target.z + ahead_by.z)
+    // A foot still carrying LEAN_LOAD of the body is not lifted at once: the
+    // body leans onto the other first (#705, #752), for as long as the lean
+    // is worth its time (lean_time). The step lands that much later, and
+    // is aimed for then; a step back lands SHIFT_SECONDS later.
+    lean_for = 0.0
+    planar = sqrt(lateral * lateral + onward * onward)
+    if !backing && planar > 0.0001 && sole_load(m, thigh + 1, step) > LEAN_LOAD * body_mass(m) * GRAVITY {
+        lean_for = lean_time(off, sqrt(GRAVITY / height), core.abs_of(lateral) / planar)
     }
-    hip = behaviour.object_position(physics.ragdoll_bone(r, thigh))
-    stride = core.vec3(target.x - hip.x, 0.0, target.z - hip.z)
-    if core.v3_len(stride) > STEP_REACH {
-        stride = core.v3_mul(core.v3_normalize(stride), STEP_REACH)
-        target = core.vec3(hip.x + stride.x, ground, hip.z + stride.z)
-    }
+    landing = step_seconds(m) + lean_for
+    if backing { landing = SHIFT_SECONDS + step_seconds(m) }
+    target = step_aim(m, thigh, landing, crossing)
     m.step_leg = thigh
     m.last_leg = thigh
     m.step_target = target
-    // Its knee lifted high aside and back, less ahead (STEP_KNEE).
-    m.step_knee = STEP_KNEE
-    swung = core.vec3(target.x - stance.x, 0.0, target.z - stance.z)
-    if core.v3_len(swung) > 0.0001 && core.v3_dot(core.v3_normalize(swung), front) > STEP_AHEAD { m.step_knee = STEP_KNEE_AHEAD }
+    m.step_knee = step_knee_for(m, thigh, target)
     m.step_time = 0.0
     // Only a step back shifts the weight onto the stance foot first
     // (SHIFT_SECONDS, #578). Forward and aside the body falls off the foot
@@ -4599,9 +5224,9 @@ balance(m: *Motion, step: float) {
     m.shift_left = 0.0
     if backing { m.shift_left = SHIFT_SECONDS }
     m.leaning = false
-    if lean_first {
+    if lean_for > 0.0 {
         m.leaning = true
-        m.shift_left = LEAN_LONGEST
+        m.shift_left = lean_for
         m.weight_at = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_PELVIS))
     }
     if !m.staggering {
@@ -4727,6 +5352,8 @@ back_assist(m: *Motion) {
     if m.unpin > 0.0 && ((!m.falling && !m.lying) || m.brace_arm >= 0) && !releasing {
         m.unpin = core.clampf(m.unpin - (1.0 / 60.0) / PIN_REGAIN, 0.0, 1.0)
     }
+    // And only while the world can back it (touching_world): none in the air.
+    if !touching_world(m) { share = 0.0 }
     if share != m.support || pinned != pin_held(m) {
         m.support = share
         physics.ragdoll_set_balance_assist(m.ragdoll, m.assist_base * share * pin_held(m))
@@ -4780,7 +5407,7 @@ on_wall(m: *Motion) -> bool {
     touching = g_touching as ContactData[]
     i = 0
     while i < physics.ragdoll_bone_count(r) {
-        if i != human.BONE_CALF_L && i != human.BONE_CALF_R && i != human.BONE_FOOT_L && i != human.BONE_FOOT_R {
+        if physics.ragdoll_has_bone(r, i) && i != human.BONE_CALF_L && i != human.BONE_CALF_R && i != human.BONE_FOOT_L && i != human.BONE_FOOT_R {
             id = human.bone_at(h, i).body_id
             n = dynamics.body_get_contact_data(id, touching, TOUCHING_ROOM)
             k = 0
@@ -4811,7 +5438,7 @@ leaning_on(m: *Motion) -> bool {
     touching = g_touching as ContactData[]
     i = 0
     while i < physics.ragdoll_bone_count(r) {
-        if i != human.BONE_CALF_L && i != human.BONE_CALF_R && i != human.BONE_FOOT_L && i != human.BONE_FOOT_R {
+        if physics.ragdoll_has_bone(r, i) && i != human.BONE_CALF_L && i != human.BONE_CALF_R && i != human.BONE_FOOT_L && i != human.BONE_FOOT_R {
             id = human.bone_at(h, i).body_id
             n = dynamics.body_get_contact_data(id, touching, TOUCHING_ROOM)
             k = 0
@@ -4842,11 +5469,13 @@ lean_ahead(m: *Motion) -> float {
 
 // A fixed step of standing still (#697): once still for HOME_CALM (slower
 // than HOME_SPEED, leaning under HOME_TILT), the stance it stands in is
-// its home if it has not stepped since it last stood there; if it has, the
-// foot past HOME_OFF of its home place that bears the least steps back
-// there, the body leaning off it first (lean_onto) for HOME_SHIFT at the
-// most, and called off if the foot is still loaded then. Not while a
-// wound holds a leg or a hand is braced.
+// its home if it has not stepped since it last stood there, or if its
+// feet are home again (at_home); if not, the foot that bears the least
+// steps back to its home place when it is more than HOME_OFF from it, the
+// body leaning off it first (lean_onto) for HOME_SHIFT at the most, and
+// called off if the foot is still loaded then; nearer, its leg brings it
+// there unplanted (stand_on_feet). Not while a wound holds a leg or a
+// hand is braced.
 settle_feet(m: *Motion, step: float, speed: float) {
     if speed >= HOME_SPEED || tilt(m) >= HOME_TILT {
         m.calm_for = 0.0
@@ -4866,14 +5495,14 @@ settle_feet(m: *Motion, step: float, speed: float) {
         m.home_steps = m.steps
         return
     }
+    if at_home(m) {
+        m.home_steps = m.steps
+        return
+    }
     want_l = from_stance(m.home_l, pelvis, ahead, across)
     want_r = from_stance(m.home_r, pelvis, ahead, across)
     off_l = core.v3_len(level_offset(left, want_l))
     off_r = core.v3_len(level_offset(right, want_r))
-    if off_l <= HOME_OFF && off_r <= HOME_OFF {
-        m.home_steps = m.steps
-        return
-    }
     // The foot the body bears least, the one further from under its centre
     // of mass; once it is home, the body over it frees the other.
     com = physics.ragdoll_center_of_mass(r)
@@ -4916,13 +5545,62 @@ from_stance(place: Vec3, pelvis: Vec3, ahead: Vec3, across: Vec3) -> Vec3 {
 // What the ground pushes up on a foot with, newtons, over the last step:
 // the weight it carries. Whatever it stands on but the figure itself.
 sole_load(m: *Motion, calf: int, step: float) -> float {
-    r = m.ragdoll
-    h = physics.ragdoll_human(r)
     bone = calf
     if has_ankles(m) { bone = foot_of(calf) }
+    if step <= 0.0 { return 0.0 }
+    return pushed_up(m, human.bone_at(physics.ragdoll_human(m.ragdoll), bone).body_id) / step
+}
+
+// Whether the world can back its balance (#858): a body of the figure
+// touches the ground or another static or kinematic body, in the contacts
+// the last step solved. The balance assist stands in for what the feet
+// and hands do through what they touch, a moment taken out of the
+// figure's angular momentum about its centre of mass. With nothing
+// touching it must not act: only gravity acts on a body in the air, and
+// gravity has no moment about the centre of mass, so that angular
+// momentum cannot change. Acting there, the assist braked a figure struck
+// 15 m/s from in front as it cartwheeled through the air, and it tumbled
+// 4.5 s without landing until it went off its ground (test_fall_heap).
+// Touching, the assist is whole. Scaled by the ground's load over the
+// weight instead, it fell away in every swing, push-off and drop where
+// the feet carry less than the weight (side shoves of 1.4 and 1.6 m/s
+// fell in test_stagger, 19 of test_settle's 60 first shoves fell against
+// 3). The stricter bound, F_n d (the load times how far the centre of
+// pressure can move), is the right physics as well; it belongs to the
+// balance's redesign (#1025, #1019), where the assist's budget goes
+// toward nothing, not to this gate.
+touching_world(m: *Motion) -> bool {
+    r = m.ragdoll
+    h = physics.ragdoll_human(r)
     if g_touching == null { g_touching = calloc(TOUCHING_ROOM, sizeof(ContactData)) }
     touching = g_touching as ContactData[]
-    id = human.bone_at(h, bone).body_id
+    i = 0
+    while i < physics.ragdoll_bone_count(r) {
+        if has_bone(m, i) {
+            id = human.bone_at(h, i).body_id
+            n = dynamics.body_get_contact_data(id, touching, TOUCHING_ROOM)
+            k = 0
+            while k < n {
+                other = dynamics.shape_get_body(touching[k].shape_id_a)
+                if other.index1 == id.index1 && other.generation == id.generation { other = dynamics.shape_get_body(touching[k].shape_id_b) }
+                if dynamics.body_get_type(other) != dynamics.BODY_DYNAMIC && touching[k].manifold_count > 0 {
+                    manifolds = touching[k].manifolds as Manifold[]
+                    if manifolds[0].point_count > 0 { return true }
+                }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The normal impulse body `id` took over the last step from whatever it
+// touches but the figure itself.
+pushed_up(m: *Motion, id: BodyId) -> float {
+    r = m.ragdoll
+    if g_touching == null { g_touching = calloc(TOUCHING_ROOM, sizeof(ContactData)) }
+    touching = g_touching as ContactData[]
     n = dynamics.body_get_contact_data(id, touching, TOUCHING_ROOM)
     total = 0.0
     k = 0
@@ -4943,8 +5621,7 @@ sole_load(m: *Motion, calf: int, step: float) -> float {
         }
         k = k + 1
     }
-    if step <= 0.0 { return 0.0 }
-    return total / step
+    return total
 }
 
 // A fixed step of a weight shift (#705): the pelvis carried toward over
@@ -5018,6 +5695,10 @@ shift(m: *Motion) {
     point_limb(m, stance, core.vec3(0.0, 0.0 - 1.0, 0.0))
     hinge_bend(m, stance + 1, 0.0)
 }
+
+// How far a POWERED figure faces off the way its animation holds its pelvis,
+// radians about up (what hold_heading holds, #938).
+heading_off(m: *Motion) -> float { return heading_error(m) }
 
 // The way the figure faces off the way its pelvis is held to face, radians
 // about the up axis.
@@ -5211,7 +5892,12 @@ sole_on_ground(m: *Motion, calf: int) -> bool {
 }
 
 // Whether the figure's feet are bones of their own (#709).
-has_ankles(m: *Motion) -> bool { return physics.ragdoll_bone_count(m.ragdoll) > human.BONE_COUNT }
+has_ankles(m: *Motion) -> bool { return physics.ragdoll_has_ankles(m.ragdoll) }
+
+// Whether the figure's ragdoll has bone `k`: a ragdoll with any of the
+// physics asset's further bones has aephysics' MAX_BONE_COUNT slots, and
+// those it was not given hold no body (#858).
+has_bone(m: *Motion, k: int) -> bool { return physics.ragdoll_has_bone(m.ragdoll, k) }
 
 // The foot bone below a calf.
 foot_of(calf: int) -> int {
@@ -5252,7 +5938,6 @@ const CRAWL_FORCE = 0.45                  // of the body's weight, an arm's pull
 const CRAWL_ON_BACK = 0.08                // m over the chest a forearm lies across the back
 const CRAWL_ON_SIDE = 0.3                 // the chest's front this far below level or higher, it rolls over
 const CRAWL_PRONE = 0.8                   // until it is this far down
-const CRAWL_STACKED = 0.1                 // m apart in height, the shoulders lie level
 const CRAWL_CLEAR = 0.2                   // m out to its own side a forearm is clear of the trunk
 const CRAWL_ARM = 2.0
 const CRAWL_LEG = 1.0
@@ -5274,6 +5959,7 @@ crawl(m: *Motion, way: Vec3) {
         grip = m.crawl_grip as float[]
         i = 0
         while i < physics.ragdoll_bone_count(m.ragdoll) {
+            if !has_bone(m, i) { i = i + 1; continue }
             grip[i] = dynamics.shape_get_friction(human.bone_at(h, i).shape_id)
             foot = human.bone_at(h, i).foot_shape_id
             if dynamics.shape_is_valid(foot) { grip[human.MAX_BONE_COUNT + i] = dynamics.shape_get_friction(foot) }
@@ -5298,7 +5984,7 @@ crawl(m: *Motion, way: Vec3) {
         if is_arm(i) { share = CRAWL_ARM }
         if i >= human.BONE_THIGH_L && i <= human.BONE_CALF_R { share = CRAWL_LEG }
         if i == human.BONE_FOOT_L || i == human.BONE_FOOT_R { share = CRAWL_FOOT }
-        set_drive(m, i, muscle(i) * m.strength * share * (1.0 - weak[i]))
+        set_drive(m, i, bone_muscle(m, i) * m.strength * share * (1.0 - weak[i]))
         i = i + 1
     }
 }
@@ -5308,7 +5994,11 @@ crawl(m: *Motion, way: Vec3) {
 // were given the arms' share, twice their muscle crawling, and stiff at
 // the clip's turn their toes dug in and levered the body onto its side
 // (#813).
-is_arm(i: int) -> bool { return i >= human.BONE_UPPER_ARM_L && i <= human.BONE_LOWER_ARM_R }
+// The physics asset's clavicles and hands (#858) are their arms'.
+is_arm(i: int) -> bool {
+    if i == human.BONE_CLAVICLE_L || i == human.BONE_CLAVICLE_R || i == human.BONE_HAND_L || i == human.BONE_HAND_R { return true }
+    return i >= human.BONE_UPPER_ARM_L && i <= human.BONE_LOWER_ARM_R
+}
 
 // Whether bone `i` is below a knee: a calf, or an ankled figure's foot.
 is_lower_leg(i: int) -> bool { return i == human.BONE_CALF_L || i == human.BONE_CALF_R || i == human.BONE_FOOT_L || i == human.BONE_FOOT_R }
@@ -5321,9 +6011,11 @@ stop_crawl(m: *Motion) {
     grip = m.crawl_grip as float[]
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
-        dynamics.shape_set_friction(human.bone_at(h, i).shape_id, grip[i])
-        foot = human.bone_at(h, i).foot_shape_id
-        if dynamics.shape_is_valid(foot) { dynamics.shape_set_friction(foot, grip[human.MAX_BONE_COUNT + i]) }
+        if has_bone(m, i) {
+            dynamics.shape_set_friction(human.bone_at(h, i).shape_id, grip[i])
+            foot = human.bone_at(h, i).foot_shape_id
+            if dynamics.shape_is_valid(foot) { dynamics.shape_set_friction(foot, grip[human.MAX_BONE_COUNT + i]) }
+        }
         i = i + 1
     }
     physics.ragdoll_clear_aims(r)
@@ -5338,9 +6030,9 @@ crawling(m: *Motion) -> bool { return m.crawling }
 // the arms pulled it on.
 set_grip(m: *Motion, arms: float, trunk: float) {
     h = physics.ragdoll_human(m.ragdoll)
-    k = human.BONE_UPPER_ARM_L
-    while k <= human.BONE_LOWER_ARM_R {
-        dynamics.shape_set_friction(human.bone_at(h, k).shape_id, arms)
+    k = 0
+    while k < physics.ragdoll_bone_count(m.ragdoll) {
+        if is_arm(k) && has_bone(m, k) { dynamics.shape_set_friction(human.bone_at(h, k).shape_id, arms) }
         k = k + 1
     }
     k = human.BONE_PELVIS
@@ -5354,6 +6046,9 @@ set_grip(m: *Motion, arms: float, trunk: float) {
         dynamics.shape_set_friction(human.bone_at(h, human.BONE_FOOT_L).shape_id, trunk)
         dynamics.shape_set_friction(human.bone_at(h, human.BONE_FOOT_R).shape_id, trunk)
     }
+    // The head and spine_02 (#858) slide with the trunk they are of.
+    if has_bone(m, human.BONE_HEAD) { dynamics.shape_set_friction(human.bone_at(h, human.BONE_HEAD).shape_id, trunk) }
+    if has_bone(m, human.BONE_SPINE_02) { dynamics.shape_set_friction(human.bone_at(h, human.BONE_SPINE_02).shape_id, trunk) }
 }
 
 // Out to an arm's own side of the trunk, level, across the way it crawls.
@@ -5366,37 +6061,97 @@ own_side(m: *Motion, arm: int) -> Vec3 {
     return across
 }
 
+// A trunk segment's turn from the reference pose: the reference stands,
+// so its long axis is up and its front the figure's rest forward.
+segment_turn(m: *Motion, i: int) -> Quat {
+    h = physics.ragdoll_human(m.ragdoll)
+    return core.quat_mul(physics.ragdoll_bone_rotation(m.ragdoll, i), core.quat_conjugate(human.bone_at(h, i).reference_frame.q))
+}
+
+segment_front(m: *Motion, i: int) -> Vec3 { return core.quat_apply(segment_turn(m, i), rest_forward(m)) }
+
+// The turn about a long axis `up` that brings the front `front` straight
+// down: a segment laid level on its front.
+level_about(up: Vec3, front: Vec3) -> Quat {
+    has = core.v3_sub(front, core.v3_mul(up, core.v3_dot(front, up)))
+    down = core.vec3(0.0, 0.0 - 1.0, 0.0)
+    wants = core.v3_sub(down, core.v3_mul(up, core.v3_dot(down, up)))
+    if core.v3_len(has) < 0.001 || core.v3_len(wants) < 0.001 { return core.quat_ident() }
+    return core.quat_from_to(core.v3_normalize(has), core.v3_normalize(wants))
+}
+
+// Trunk segment `i` aimed level on its front, about its own long axis.
+aim_level(m: *Motion, i: int) {
+    if !has_bone(m, i) { return }
+    t = segment_turn(m, i)
+    q = level_about(core.quat_apply(t, core.vec3(0.0, 1.0, 0.0)), core.quat_apply(t, rest_forward(m)))
+    physics.ragdoll_aim(m.ragdoll, i, core.quat_mul(q, physics.ragdoll_bone_rotation(m.ragdoll, i)))
+}
+
+// The grip of the shoulders' segment (the chest and what it carries:
+// spine_02, the neck and head) and of the pelvis's (the lumbar, the legs,
+// the feet); the arms slide.
+roll_grip(m: *Motion, shoulders: float, hips: float) {
+    set_grip(m, CRAWL_SLIDE, hips)
+    h = physics.ragdoll_human(m.ragdoll)
+    k = 0
+    while k < physics.ragdoll_bone_count(m.ragdoll) {
+        if has_bone(m, k) && (k == human.BONE_SPINE_03 || k == human.BONE_SPINE_02 || k == human.BONE_NECK || k == human.BONE_HEAD) {
+            dynamics.shape_set_friction(human.bone_at(h, k).shape_id, shoulders)
+        }
+        k = k + 1
+    }
+}
+
 // Not on its front -- on its side, or rolled onto its back -- it rolls
-// over first, the stroke still: the far arm (on its side the upper one,
-// on its back the one away from the way it rolls) reaches level across
-// the chest the way the chest faces, and its weight carries the far side
-// over. Stroking on its side, one arm's strut rolled it onto its back and
-// it crawled on face up; aimed across and down, the arm struck the ground
-// ahead of the chest and pushed it onto its back too. From CRAWL_ON_SIDE
-// until CRAWL_PRONE: the crawl's heave tips the chest's front up to level
-// each stroke. Flat on its back it does not get over yet: the far arm and
-// knee thrown across did not carry the body (#625).
+// over first, the stroke still, as people roll: segmentally, the trunk
+// leading (Richter, VanSant and Newton 1989, Phys Ther 69:63, adult
+// rolling: the shoulders or the pelvis lead, the other follows). The
+// shoulders lead: the chest and the spine above the pelvis turn level onto
+// the front about their long axes, the pelvis and legs gripping the
+// ground, until the chest lies on its front; then the pelvis follows, the
+// lumbar spine turned back to its rest over it while the chest grips. Both
+// arms reach ahead along the way meanwhile, clear of the trunk. With the
+// far arm held level across the chest for its weight to carry the body
+// over, the arm under the body propped it on its side: about the trunk's
+// long axis the lower arm put +44 N m on it against the far arm's -12,
+// and the body lay still for 10 s (strike 35 of test_crawl, #1057); on
+// the arms' pulls and pushes the roll went backward. From CRAWL_ON_SIDE
+// until the chest is CRAWL_PRONE and the pelvis no longer on its side:
+// of 50 side strikes that landed off their front, 36 now roll onto it, 9
+// before.
 roll_over(m: *Motion) -> bool {
     r = m.ragdoll
     front = lying_front(m, m.now)
+    hips = segment_front(m, human.BONE_PELVIS)
     if front.y > 0.0 - CRAWL_ON_SIDE { m.crawl_rolling = true }
-    if front.y < 0.0 - CRAWL_PRONE { m.crawl_rolling = false }
+    if front.y < 0.0 - CRAWL_PRONE && hips.y < 0.0 - CRAWL_ON_SIDE {
+        if m.crawl_rolling {
+            physics.ragdoll_clear_aim(r, human.BONE_SPINE_01)
+            physics.ragdoll_clear_aim(r, human.BONE_SPINE_02)
+            physics.ragdoll_clear_aim(r, human.BONE_SPINE_03)
+        }
+        m.crawl_rolling = false
+    }
     if !m.crawl_rolling { return false }
     m.crawl_time = 0.0
-    roll = core.vec3(front.x, 0.0, front.z)
-    if core.v3_len(roll) < 0.001 { roll = own_side(m, human.BONE_UPPER_ARM_R) }
-    roll = core.v3_normalize(roll)
-    left = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_UPPER_ARM_L))
-    right = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_UPPER_ARM_R))
-    far = human.BONE_UPPER_ARM_L
-    if right.y > left.y { far = human.BONE_UPPER_ARM_R }
-    if right.y - left.y < CRAWL_STACKED && left.y - right.y < CRAWL_STACKED {
-        far = human.BONE_UPPER_ARM_R
-        if (right.x - left.x) * roll.x + (right.z - left.z) * roll.z > 0.0 { far = human.BONE_UPPER_ARM_L }
+    arm = human.BONE_UPPER_ARM_L
+    while arm <= human.BONE_UPPER_ARM_R {
+        aim_along(r, arm, m.crawl_way)
+        aim_along(r, arm + 1, m.crawl_way)
+        arm = arm + 2
     }
-    set_grip(m, CRAWL_HOLD, CRAWL_SLIDE)
-    aim_along(r, far, roll)
-    aim_along(r, far + 1, roll)
+    aim_level(m, human.BONE_SPINE_03)
+    aim_level(m, human.BONE_SPINE_02)
+    if front.y > 0.0 - CRAWL_PRONE {
+        aim_level(m, human.BONE_SPINE_01)
+        roll_grip(m, CRAWL_SLIDE, CRAWL_HOLD)
+    } else {
+        // The lumbar back to its rest over the pelvis: the same turn.
+        h = physics.ragdoll_human(r)
+        physics.ragdoll_aim(r, human.BONE_SPINE_01, core.quat_mul(segment_turn(m, human.BONE_PELVIS), human.bone_at(h, human.BONE_SPINE_01).reference_frame.q))
+        roll_grip(m, CRAWL_HOLD, CRAWL_SLIDE)
+    }
     return true
 }
 
@@ -5410,12 +6165,33 @@ trapped(m: *Motion, arm: int) -> bool {
     return fore.y > chest.y + CRAWL_ON_BACK && (fore.x - chest.x) * out.x + (fore.z - chest.z) * out.z < CRAWL_CLEAR
 }
 
+// The turn about the chest's long axis that would lay it level, its front
+// straight down: none for a chest that lies so.
+crawl_level_turn(m: *Motion) -> Quat {
+    r = m.ragdoll
+    up = core.v3_sub(behaviour.object_position(physics.ragdoll_bone(r, human.BONE_NECK)), behaviour.object_position(physics.ragdoll_bone(r, human.BONE_SPINE_03)))
+    if core.v3_len(up) < 0.001 { return core.quat_ident() }
+    return level_about(core.v3_normalize(up), lying_front(m, m.now))
+}
+
+// How far the chest, turned level by `turn` about its centre `at`, would
+// stand off the ground at `ground`: its capsule's lowest point over it.
+chest_off_ground(m: *Motion, turn: Quat, at: Vec3, ground: float) -> float {
+    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), human.BONE_SPINE_03)
+    c = dynamics.shape_get_capsule(bone.shape_id)
+    one = core.v3_add(at, core.quat_apply(turn, core.v3_sub(dynamics.body_get_world_point(bone.body_id, c.center1), at)))
+    two = core.v3_add(at, core.quat_apply(turn, core.v3_sub(dynamics.body_get_world_point(bone.body_id, c.center2), at)))
+    low = one.y
+    if two.y < low { low = two.y }
+    return low - c.radius - ground
+}
+
 crawl_step(m: *Motion, step: float) {
     r = m.ragdoll
     h = physics.ragdoll_human(r)
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
-        dynamics.body_set_awake(human.bone_at(h, i).body_id, true)
+        if has_bone(m, i) { dynamics.body_set_awake(human.bone_at(h, i).body_id, true) }
         i = i + 1
     }
     // An arm thrown across the back in the fall cannot be aimed forward
@@ -5447,6 +6223,9 @@ crawl_step(m: *Motion, step: float) {
     flat = core.v3_normalize(core.vec3(m.crawl_way.x, 0.0 - 0.05, m.crawl_way.z))
     both_planted = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_LOWER_ARM_L)).y < ground + CRAWL_PLANTED &&
                    behaviour.object_position(physics.ragdoll_bone(r, human.BONE_LOWER_ARM_R)).y < ground + CRAWL_PLANTED
+    level_turn = crawl_level_turn(m)
+    chest_at = dynamics.body_get_world_center(human.bone_at(h, human.BONE_SPINE_03).body_id)
+    off_ground = chest_off_ground(m, level_turn, chest_at, ground)
     arm = human.BONE_UPPER_ARM_L
     while arm <= human.BONE_UPPER_ARM_R {
         if freeing {
@@ -5459,13 +6238,34 @@ crawl_step(m: *Motion, step: float) {
             continue
         }
         shoulder = behaviour.object_position(physics.ragdoll_bone(r, arm))
+        // The stroke laid out from the chest as if it lay level on the
+        // ground (crawl_level_turn, chest_off_ground): from the shoulder
+        // where it would be, so the arm reaches as it would from there,
+        // and the chest's weight comes down onto the forearms. A person
+        // crawling keeps the trunk's long axis level and low; laid out
+        // from the shoulder where it is, the elbow aimed at a height over
+        // the ground levered the trunk. A chest tipped up on one side
+        // aimed the high arm down and the low one up: the high forearm
+        // planted, its arm straight, and carried the chest's weight off
+        // the ground (the forearm 300 to 450 N, the chest none), the
+        // ground's push up through it +26 N m about the trunk's long axis
+        // against the chest's -13, and the first stroke heaved the body
+        // from front.y -0.76 onto its side, -0.26, in 0.5 s (strike 1 of
+        // test_crawl, #1057); the low arm, its shoulder on the ground,
+        // carried nothing. Laid out level, the low arm presses and the high
+        // one lifts, and the same stroke lays the chest flat (-1.0 in
+        // 0.3 s). And a chest pushed up off the ground on both forearms
+        // rose further each pull, each arm aimed down from a higher
+        // shoulder, until it tipped (the shoulders at 0.45 to 0.52 m).
+        flat_shoulder = core.v3_add(chest_at, core.quat_apply(level_turn, core.v3_sub(shoulder, chest_at)))
+        flat_shoulder = core.vec3(flat_shoulder.x, flat_shoulder.y - off_ground, flat_shoulder.z)
         reach = CRAWL_REACH
         if !reaching { reach = 0.0 - CRAWL_PULL }
-        at = core.v3_add(shoulder, core.v3_mul(m.crawl_way, reach))
+        at = core.v3_add(flat_shoulder, core.v3_mul(m.crawl_way, reach))
         lift = 0.0
         if reaching { lift = CRAWL_LIFT }
         elbow = core.vec3(at.x, ground + CRAWL_ELBOW + lift, at.z)
-        toward = core.v3_sub(elbow, shoulder)
+        toward = core.v3_sub(elbow, flat_shoulder)
         if core.v3_len(toward) > 0.001 { aim_along(r, arm, core.v3_normalize(toward)) }
         aim_along(r, arm + 1, flat)
         // The pull itself: what the arm's muscles carry from a forearm
@@ -5495,7 +6295,7 @@ wake_all(m: *Motion) {
     h = physics.ragdoll_human(m.ragdoll)
     i = 0
     while i < physics.ragdoll_bone_count(m.ragdoll) {
-        dynamics.body_set_awake(human.bone_at(h, i).body_id, true)
+        if has_bone(m, i) { dynamics.body_set_awake(human.bone_at(h, i).body_id, true) }
         i = i + 1
     }
 }
@@ -5510,6 +6310,111 @@ step_seconds(m: *Motion) -> float {
 step_rest(m: *Motion) -> float {
     if m.run >= 1 && m.staggering { return STAGGER_REST }
     return STEP_REST
+}
+
+// How long a lean before a step is worth, seconds: its capture point `off`
+// the ground both feet cover, omega the pendulum's sqrt(g / h), `share` how
+// much of the way it goes is across the feet (|lateral| over the way's
+// length in the feet's frame).
+//
+// The lean delays the lift, and meanwhile the capture point leaves the
+// feet as off e^(omega t) (Pratt et al. 2006, Koolen et al. 2012: off the
+// ground the feet can press on, it diverges at omega times its distance).
+// What the lean buys is the weight carried across the feet at LEAN_SPEED;
+// along the feet it carries nothing the step needs. So in people: before
+// forward and backward catch steps (McIlroy and Maki 1999, Gait & Posture
+// 9:190) the lateral weight shift came in 70% of them but too small and
+// brief to move the centre of mass much before the lift; cued to step,
+// with time to spare, it was larger and carried the centre of mass over
+// the stance foot first. So the lean is worth waiting for
+// while the capture point leaves the feet slower than the lean carries the
+// weight, omega off e^(omega t) <= LEAN_SPEED share, LEAN_LONGEST at the
+// most: t = ln(LEAN_SPEED share / (omega off)) / omega, and none once it
+// already leaves faster. The time goes to nothing continuously as either
+// side nears the other.
+//
+// Chosen instead on |lateral| > |onward| and the load alone, the lean
+// held the lift for LEAN_LONGEST whatever it cost. Shoved into the 0.9 m
+// wall (tests/test_wall_catch.ae), the third step after the rebound has
+// its two near equal (-0.094 against 0.078: its feet split one before the
+// other, so across is nearly the way it faces) and a foot carrying 0.395 of
+// the weight; with the capture point 0.27 m off the feet, waiting let the
+// figure tip from 0.41 to 0.62 rad and it fell, in 12 of 21 runs over an
+// assist of 0.95 to 1.05 of its own. Leaving at omega off = 0.89 m/s
+// against the lean's 0.46 (0.6 times a share of 0.77), it now steps at
+// once, and falls in none.
+lean_time(off: float, omega: float, share: float) -> float {
+    useful = LEAN_SPEED * share
+    rate = off * omega
+    if rate * fdlibm.exp(omega * LEAN_LONGEST) <= useful { return LEAN_LONGEST }
+    if rate >= useful { return 0.0 }
+    return ln_of(useful / rate) / omega
+}
+
+// Where a catch step on `thigh` lands, `landing` seconds on: a little past
+// the capture point, from the stance foot's side, within a stride of under
+// the hip; CROSS_AHEAD further ahead when it crosses. The capture point
+// runs away from the stance foot as e^(omega landing) meanwhile (#626),
+// omega the inverted pendulum's sqrt(g / height). Aimed where it was, under
+// the capped assist the foot landed short of a body still falling.
+step_aim(m: *Motion, thigh: int, landing: float, crossing: bool) -> Vec3 {
+    r = m.ragdoll
+    com = physics.ragdoll_center_of_mass(r)
+    left = ankle(m, human.BONE_CALF_L)
+    right = ankle(m, human.BONE_CALF_R)
+    ground = left.y
+    if right.y < ground { ground = right.y }
+    height = com.y - ground
+    reach = sqrt(height / GRAVITY)
+    v = m.com_velocity
+    capture = core.vec3(com.x + v.x * reach, ground, com.z + v.z * reach)
+    stance = right
+    if thigh == human.BONE_THIGH_R { stance = left }
+    away = core.vec3(capture.x - stance.x, 0.0, capture.z - stance.z)
+    if core.v3_len(away) > 0.0001 { away = core.v3_normalize(away) }
+    grow = fdlibm.exp(sqrt(GRAVITY / height) * landing)
+    aim = core.vec3(stance.x + (capture.x - stance.x) * grow, ground, stance.z + (capture.z - stance.z) * grow)
+    target = core.vec3(aim.x + away.x * STEP_BEYOND, ground, aim.z + away.z * STEP_BEYOND)
+    if crossing {
+        ahead_by = core.v3_mul(standing_front(m), CROSS_AHEAD)
+        target = core.vec3(target.x + ahead_by.x, ground, target.z + ahead_by.z)
+    }
+    hip = behaviour.object_position(physics.ragdoll_bone(r, thigh))
+    stride = core.vec3(target.x - hip.x, 0.0, target.z - hip.z)
+    if core.v3_len(stride) > STEP_REACH {
+        stride = core.v3_mul(core.v3_normalize(stride), STEP_REACH)
+        target = core.vec3(hip.x + stride.x, ground, hip.z + stride.z)
+    }
+    return target
+}
+
+// Its knee lifted high aside and back, less ahead (STEP_KNEE).
+step_knee_for(m: *Motion, thigh: int, target: Vec3) -> float {
+    stance = ankle(m, human.BONE_CALF_R)
+    if thigh == human.BONE_THIGH_R { stance = ankle(m, human.BONE_CALF_L) }
+    swung = core.vec3(target.x - stance.x, 0.0, target.z - stance.z)
+    if core.v3_len(swung) > 0.0001 && core.v3_dot(core.v3_normalize(swung), standing_front(m)) > STEP_AHEAD { return STEP_KNEE_AHEAD }
+    return STEP_KNEE
+}
+
+// The natural log of `q` >= 1 from its series in y = (q - 1) / (q + 1),
+// 2 (y + y^3 / 3 + y^5 / 5 + ...), summed until a term no longer changes
+// the sum; fdlibm has no log, and libm's differs between platforms, where
+// the motion must not (a networked figure replays it).
+ln_of(q: float) -> float {
+    y = (q - 1.0) / (q + 1.0)
+    yy = y * y
+    term = y
+    sum = 0.0
+    k = 1
+    while k < 1000 {
+        next = sum + term / (k as float)
+        if next == sum { return 2.0 * sum }
+        sum = next
+        term = term * yy
+        k = k + 2
+    }
+    return 2.0 * sum
 }
 
 end_step(m: *Motion) {
@@ -5611,12 +6516,14 @@ writhe_budget(m: *Motion) {
     weak = m.weakness as float[]
     i = human.BONE_THIGH_L
     while i < physics.ragdoll_bone_count(m.ragdoll) {
+        // The limbs writhe: the head and spine_02 (#858) are the trunk's.
+        if !has_bone(m, i) || i == human.BONE_HEAD || i == human.BONE_SPINE_02 { i = i + 1; continue }
         share = WRITHE_REST
         if physics.ragdoll_is_aimed(m.ragdoll, i) {
             share = WRITHE_MUSCLE
             if is_arm(i) && !face_up(m) { share = WRITHE_PRONE_ARMS }
         }
-        set_drive(m, i, muscle(i) * m.strength * share * (1.0 - weak[i]))
+        set_drive(m, i, bone_muscle(m, i) * m.strength * share * (1.0 - weak[i]))
         i = i + 1
     }
 }
@@ -5630,7 +6537,7 @@ kick(m: *Motion, thigh: int, cycle: float, fade: float, hip: float, knee: float)
         physics.ragdoll_clear_aim(m.ragdoll, calf)
         return
     }
-    drawn = (0.5 - 0.5 * cos(TAU * cycle)) * fade
+    drawn = (0.5 - 0.5 * fdlibm.cos(TAU * cycle)) * fade
     bend(m, thigh, human.BONE_PELVIS, hip * drawn, 0.0)
     bend(m, calf, thigh, 0.0 - knee * drawn, 0.0)
 }
@@ -5639,7 +6546,7 @@ kick(m: *Motion, thigh: int, cycle: float, fade: float, hip: float, knee: float)
 // -- and rocking there. An arm a blow left weak, or the struck arm itself,
 // stays where it lies.
 clutch(m: *Motion, fade: float) {
-    rock = CLUTCH_ROCK * sin(TAU * m.writhe_time / CLUTCH_PERIOD) * fade
+    rock = CLUTCH_ROCK * fdlibm.sin(TAU * m.writhe_time / CLUTCH_PERIOD) * fade
     fold(m, human.BONE_UPPER_ARM_L, human.BONE_LOWER_ARM_L, 1.0, rock)
     fold(m, human.BONE_UPPER_ARM_R, human.BONE_LOWER_ARM_R, 0.0 - 1.0, rock)
 }
@@ -5712,6 +6619,19 @@ reach(m: *Motion, arm: int, forearm: int, way: Vec3) {
     want = core.v3_normalize(core.vec3(way.x + side.x * 0.3, 0.0 - REACH_DOWN, way.z + side.z * 0.3))
     aim_coming(r, arm, want, fall_into(m))
     aim_coming(r, forearm, want, fall_into(m))
+    // The hand to meet the ground palm down, level and pointing the way it
+    // falls, the wrist bent back, as a person's catches a fall. Along the
+    // arm, the wrist straight, its fingertips reached 2.1 steps before the
+    // knees going forward, where a person's knees are down first.
+    reach_hand(m, forearm, core.v3_normalize(core.vec3(want.x, 0.0, want.z)))
+}
+
+// A hand of its own (#858) turned `want`, coming in with the reach: left
+// to the rig's pose under the forearm, it met the ground bent at the
+// wrist, however it was.
+reach_hand(m: *Motion, forearm: int, want: Vec3) {
+    hand = hand_of(forearm)
+    if hand >= 0 && has_bone(m, hand) { aim_coming(m.ragdoll, hand, want, fall_into(m)) }
 }
 
 // An arm reaching straight for `point` on a wall, a little out to its own
@@ -5728,6 +6648,7 @@ reach_to(m: *Motion, arm: int, forearm: int, point: Vec3) {
     want = core.v3_normalize(core.v3_add(core.v3_normalize(to), core.v3_mul(side, 0.3)))
     aim_coming(r, arm, want, fall_into(m))
     aim_coming(r, forearm, want, fall_into(m))
+    reach_hand(m, forearm, want)
 }
 
 // The wall the figure is going toward, `way` (level): where a ray from its
@@ -5869,10 +6790,18 @@ start_wound(m: *Motion, index: int, point: Vec3, impulse: Vec3, share: float) {
     if !arm_able(m, arm) { arm = other }
     if arm >= 0 && !arm_able(m, arm) { arm = 0 - 1 }
     m.wound_arm = arm
+    m.wound_reached = false
     if arm >= 0 {
         m.wound_upper = physics.ragdoll_bone_rotation(r, arm)
-        m.wound_fore = core.quat_apply(physics.ragdoll_bone_rotation(r, arm + 1), physics.ragdoll_bone_axis(r, arm + 1))
+        m.wound_bend = elbow_bend_now(m, arm + 1)
     }
+}
+
+// How far forearm `fore`'s elbow is bent now, as hinge_turn takes it.
+elbow_bend_now(m: *Motion, fore: int) -> float {
+    r = m.ragdoll
+    bend, _found = hinge_turn_toward(m, fore, physics.ragdoll_bone_rotation(r, fore - 1), core.quat_apply(physics.ragdoll_bone_rotation(r, fore), physics.ragdoll_bone_axis(r, fore)))
+    return bend
 }
 
 // Where the wound is now, in the world: carried with its bone.
@@ -5967,11 +6896,137 @@ cover_point(m: *Motion, shoulder: Vec3) -> Vec3 {
     return core.v3_add(at, core.v3_add(core.v3_mul(axis, along), core.v3_mul(out, depth + WOUND_OFF)))
 }
 
+// The pole the holding arm `arm` bends its elbow toward to put its hand at
+// `cover` from `shoulder` (#858): `pole` (the elbow out to the side and
+// down) turned about the line from the shoulder to the hand as little as it
+// takes for the upper arm to lie within its shoulder's limits, its cone
+// and its twist (limits_past); of two turns alike, the one with the
+// elbow lower. A person covering their belly brings the elbow down and in,
+// flexing and adducting the shoulder, rather than turning the arm in past
+// its range: solved out to the side, the arm asked 97.8 degrees of twist
+// against the shoulder's 60, was held at 66.8, and its hand stayed 22 cm
+// off the wound. Where no turn comes within (a hand reaching across to the
+// other upper arm), `pole` itself: the turn past the least there brought
+// the elbow in and low, and the forearm, held on the chest, kept the hand
+// 52 cm off where out to the side it came within 27; with `least`, the
+// turn of the least past instead (a held cup's arm, whose hand is on its
+// grip whichever way the elbow goes). A turn found between
+// two of POLE_STEP is narrowed to where the limits begin (POLE_REFINE
+// halvings), so a pole sought each step as the hand moves turns smoothly:
+// taken whole, it jumped POLE_STEP about the line whenever the least turn
+// within crossed one. The arm is solved on `pose` to try each turn; its
+// parent must be placed there.
+pole_within_limits(m: *Motion, pose: ptr, arm: int, shoulder: Vec3, cover: Vec3, pole: Vec3, least: bool) -> Vec3 {
+    to = core.v3_sub(cover, shoulder)
+    if core.v3_len(to) < 0.0001 { return pole }
+    line = core.v3_normalize(to)
+    best = pole
+    least_past = 1000.0
+    least_at = 0.0
+    k = 0
+    while k <= POLE_TURNS {
+        chosen = 0
+        chosen_low = 0.0
+        s = 0
+        while s < 2 {
+            angle = (k as float) * POLE_STEP
+            if s == 1 { angle = 0.0 - angle }
+            if s == 0 || k > 0 {
+                p = core.quat_apply(core.quat_rotate(angle, line), pole)
+                solve_limb(m, pose, arm, cover, p)
+                past = limits_past(m, pose, arm)
+                if past < least_past {
+                    least_past = past
+                    least_at = angle
+                }
+                if past <= 0.0 && k > 0 {
+                    // Within at this turn and past one POLE_STEP short of
+                    // it: the least turn within lies between the two.
+                    inside = angle
+                    outside = angle - POLE_STEP
+                    if s == 1 { outside = angle + POLE_STEP }
+                    h = 0
+                    while h < POLE_REFINE {
+                        mid = 0.5 * (inside + outside)
+                        solve_limb(m, pose, arm, cover, core.quat_apply(core.quat_rotate(mid, line), pole))
+                        if limits_past(m, pose, arm) <= 0.0 { inside = mid } else { outside = mid }
+                        h = h + 1
+                    }
+                    p = core.quat_apply(core.quat_rotate(inside, line), pole)
+                    solve_limb(m, pose, arm, cover, p)
+                }
+                low = joint_at(m, pose, arm + 1).y
+                if past <= 0.0 && (chosen == 0 || low < chosen_low) {
+                    chosen = 1
+                    chosen_low = low
+                    best = p
+                }
+            }
+            s = s + 1
+        }
+        if chosen == 1 { return best }
+        k = k + 1
+    }
+    if !least { return pole }
+    // The turn of the least past, narrowed between its neighbours.
+    lo = least_at - POLE_STEP
+    hi = least_at + POLE_STEP
+    h = 0
+    while h < 2 * POLE_REFINE {
+        a = lo + (hi - lo) / 3.0
+        b = hi - (hi - lo) / 3.0
+        solve_limb(m, pose, arm, cover, core.quat_apply(core.quat_rotate(a, line), pole))
+        pa = limits_past(m, pose, arm)
+        solve_limb(m, pose, arm, cover, core.quat_apply(core.quat_rotate(b, line), pole))
+        if pa < limits_past(m, pose, arm) { hi = b } else { lo = a }
+        h = h + 1
+    }
+    return core.quat_apply(core.quat_rotate(0.5 * (lo + hi), line), pole)
+}
+
+// How far bone `index` of pose `pose` lies past its joint's limits on its
+// parent, LIMIT_MARGIN inside them, radians: past its cone (as
+// within_cone turns it back) and past its twist limits (about its cone's
+// centre, as the joint measures it); 0 within.
+limits_past(m: *Motion, pose: ptr, index: int) -> float {
+    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
+    if bone.parent_index < 0 { return 0.0 }
+    return limits_past_of(m, index, pose_rotation(pose, index), pose_rotation(pose, bone.parent_index))
+}
+
+// The same, of bone `index` turned `q` in the world under a parent turned
+// `parent`.
+limits_past_of(m: *Motion, index: int, q: Quat, parent: Quat) -> float {
+    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
+    if bone.parent_index < 0 { return 0.0 }
+    inside = physics.ragdoll_within_cone_of(m.ragdoll, index, q, parent, LIMIT_MARGIN)
+    d = core.quat_mul(inside, core.quat_conjugate(q))
+    past = 2.0 * core.acos_of(core.clampf(core.abs_of(d.w), 0.0, 1.0))
+    frame = core.quat_mul(parent, bone.local_frame_a.q)
+    rel = core.quat_mul(core.quat_conjugate(frame), core.quat_mul(q, bone.local_frame_b.q))
+    // A cone centred off frame A's z reads its twist from its centre, as
+    // the joint does (aephysics#204): about z, the split is lost near the
+    // far pole, an arm raised overhead from a rest hanging down.
+    c = bone.cone_axis
+    if c.x != 0.0 || c.y != 0.0 || c.z <= 0.0 {
+        rel = core.quat_mul(core.quat_conjugate(core.quat_from_to(core.vec3(0.0, 0.0, 1.0), core.v3_normalize(c))), rel)
+    }
+    if rel.w < 0.0 { rel = core.quat(0.0 - rel.x, 0.0 - rel.y, 0.0 - rel.z, 0.0 - rel.w) }
+    twist = 2.0 * core.atan2_of(rel.z, rel.w)
+    low = bone.twist_limit.x + LIMIT_MARGIN
+    high = bone.twist_limit.y - LIMIT_MARGIN
+    if twist < low { past = past + low - twist }
+    if twist > high { past = past + twist - high }
+    return past
+}
+
 // The holding arm on its way to the wound: the two bones solved so the
 // palm is where the hand covers it (the wrist PALM short of it along the
-// forearm the first solution gives), the elbow out to the side and down,
-// and each aim turned toward that at WOUND_TURN at most; letting go,
-// `into` (1 to 0) of the way from where the arm is.
+// forearm the first solution gives), the elbow out to the side and down;
+// where that pose lies in the body, the pose round it its search finds
+// (cover_search, #700); the upper arm's aim and the elbow's bend each
+// turned toward the one at WOUND_TURN at most; letting go, `into` (1 to 0)
+// of the way from where the arm is.
 hand_to_wound(m: *Motion, into: float, step: float) {
     r = m.ragdoll
     arm = m.wound_arm
@@ -5980,18 +7035,494 @@ hand_to_wound(m: *Motion, into: float, step: float) {
     chest = behaviour.object_position(physics.ragdoll_bone(r, human.BONE_SPINE_03))
     side = core.vec3(shoulder.x - chest.x, 0.0, shoulder.z - chest.z)
     if core.v3_len(side) > 0.0001 { side = core.v3_normalize(side) }
-    pole = core.v3_add(side, core.vec3(0.0, 0.0 - 0.5, 0.0))
     cover = cover_point(m, shoulder)
+    c = cover_arm(m, arm, shoulder, cover)
+    pole = pole_within_limits(m, m.now, arm, shoulder, cover, core.v3_add(side, core.vec3(0.0, 0.0 - 0.5, 0.0)), false)
     solve_limb(m, m.now, arm, cover, pole)
     fore = core.quat_apply(pose_rotation(m.now, arm + 1), physics.ragdoll_bone_axis(r, arm + 1))
     solve_limb(m, m.now, arm, core.v3_sub(cover, core.v3_mul(fore, PALM)), pole)
+    held = within_limits(m, arm, pose_rotation(m.now, arm))
+    // The elbow turns at the same pace about its hinge, toward the bend
+    // that lays the forearm nearest the solve's on the upper arm as it is
+    // held (#858). The forearm's way in the world, swung there at
+    // WOUND_TURN and laid on the hinge's plane as the upper arm had it
+    // that moment, gave no bend while that way lay along the hinge:
+    // reaching across the chest, a hanging arm's elbow axis points across
+    // it until the upper arm has turned in, so the box man's right elbow
+    // (the physics asset on, its clavicles bodies) stayed straight 0.22 s
+    // and then bent 1.7 rad in 0.23 s, the forearm turning 15 rad/s while
+    // the upper arm turned 5 (test_hit_reaction).
+    bend, found = hinge_turn_toward(m, arm + 1, held, core.quat_apply(pose_rotation(m.now, arm + 1), physics.ragdoll_bone_axis(r, arm + 1)))
+    // The solve tried against the last step's pose round the body, the
+    // better followed; at a blow, against the arm as it is and the whole
+    // of its range.
+    best = CoverPose { sx: 0.0, sy: 0.0, twist: 0.0, bend: 0.0, over: COVER_NONE, off: COVER_NONE }
+    if found { best = cover_pose_of(m, &c, held, bend, best) }
+    if m.wound_reached {
+        p = m.wound_reach
+        within, over, off = cover_try(m, &c, p.sx, p.sy, p.twist, p.bend)
+        if within && cover_better(over, off, best.over, best.off) { best = CoverPose { sx: p.sx, sy: p.sy, twist: p.twist, bend: p.bend, over: over, off: off } }
+        if best.over < COVER_NONE {
+            best = cover_refine(m, &c, best, 0.125 * cover_swing_step(&c), 0.125 * cover_twist_step(&c), 0.125 * cover_bend_step(&c), COVER_TRACK)
+        }
+    } else {
+        best = cover_pose_of(m, &c, within_limits(m, arm, physics.ragdoll_bone_rotation(r, arm)), elbow_bend_now(m, arm + 1), best)
+        best = cover_search(m, &c, best)
+    }
+    if best.over < COVER_NONE {
+        m.wound_reach = best
+        m.wound_reached = true
+        held = cover_upper(&c, best.sx, best.sy, best.twist)
+        bend = best.bend
+        found = true
+    }
     most = WOUND_TURN * step
-    m.wound_upper = turn_toward(m.wound_upper, within_cone(m, arm, pose_rotation(m.now, arm)), most)
-    m.wound_fore = swing_toward(m.wound_fore, core.quat_apply(pose_rotation(m.now, arm + 1), physics.ragdoll_bone_axis(r, arm + 1)), most)
+    last_upper = m.wound_upper
+    last_bend = m.wound_bend
+    m.wound_upper = turn_toward(m.wound_upper, held, most)
+    if found { m.wound_bend = m.wound_bend + core.clampf(bend - m.wound_bend, 0.0 - most, most) }
+    // Never further ahead of the arm than its drive trails an aim turning
+    // at WOUND_TURN (physics.ragdoll_drive_trail): an aim that ran on while
+    // the arm was held back (on the belly) pulled it after itself all at
+    // once when it came free.
+    have = physics.ragdoll_bone_rotation(r, arm)
+    now_bend = elbow_bend_now(m, arm + 1)
+    lead = physics.ragdoll_drive_trail(r, arm, WOUND_TURN)
+    lead_bend = physics.ragdoll_drive_trail(r, arm + 1, WOUND_TURN)
+    m.wound_upper = turn_toward(have, m.wound_upper, lead)
+    m.wound_bend = core.clampf(m.wound_bend, now_bend - lead_bend, now_bend + lead_bend)
+    // And clear of the body, the way there from where the arm is as well:
+    // aimed through it, or past it with the arm's turn there cutting
+    // through it, the right upper arm pressed on the belly, stuck and broke
+    // free at 9 to 14 rad/s (the asset on, test_hit_reaction).
+    m.wound_upper, m.wound_bend = cover_way(m, &c, CoverAim { upper: have, bend: now_bend, turn: lead, fold: lead_bend },
+                                            CoverAim { upper: last_upper, bend: last_bend, turn: most, fold: most }, m.wound_upper, m.wound_bend)
     physics.ragdoll_aim(r, arm, core.quat_slerp(physics.ragdoll_bone_rotation(r, arm), m.wound_upper, into))
-    now_way = core.quat_apply(physics.ragdoll_bone_rotation(r, arm + 1), physics.ragdoll_bone_axis(r, arm + 1))
-    way = core.v3_add(now_way, core.v3_mul(core.v3_sub(m.wound_fore, now_way), into))
-    if core.v3_len(way) > 0.0001 { point_hinge(m, arm + 1, core.v3_normalize(way)) }
+    hinge_turn(m, arm + 1, now_bend + (m.wound_bend - now_bend) * into)
+}
+
+// A covering arm's reach round the body (#700). Two bones solved to a
+// point take the shortest way there, and across the chest to the other
+// upper arm that way runs through the chest: the forearm came to rest on
+// it and the palm 0.30 m off the wound. The arm's poses are searched
+// instead, in its joints' own coordinates (CoverPose), so every pose
+// tried lies within the shoulder's cone and twist and the elbow's range,
+// LIMIT_MARGIN inside them as motion aims; each is scored first on how far
+// its capsules lie in the bodies they collide with (as the world pairs
+// them, ragdoll_bones_collide) past aephysics' slop, then on how far its
+// palm is from the cover point. A pose clear of the body is so always
+// taken over one in it, and of the clear ones the nearest. This is the
+// sampling that showed the figure can reach (every pose within the limits
+// and clear, the palm 0.167 m from the wound), searched rather than
+// swept: a grid and a pattern search (Hooke and Jeeves 1961, J ACM
+// 8:212-229), at a blow; each step after, the pattern search from the last
+// pose alone.
+const COVER_NONE = 1000.0
+
+// What a covering arm's poses are tried against, as the body is this step:
+// the shoulder joint's frame turned onto its cone's centre, the bones'
+// joints and capsules in their own frames, where the shoulder and the
+// cover point are, its limits, and how many bodies each of its bones
+// collides with (their capsules in m.cover_bodies, the upper arm's first).
+struct CoverArm {
+    arm: int
+    parent: Quat
+    frame: Quat
+    frame_b: Quat
+    shoulder: Vec3
+    upper_at: Vec3
+    elbow_at: Vec3
+    hinge: Vec3
+    under: Quat
+    fore_at: Vec3
+    palm: Vec3
+    upper_a: Vec3
+    upper_b: Vec3
+    upper_r: float
+    fore_a: Vec3
+    fore_b: Vec3
+    fore_r: float
+    cover: Vec3
+    twist_low: float
+    twist_high: float
+    bend_low: float
+    bend_high: float
+    swing_most: float
+    upper_count: int
+    fore_count: int
+}
+
+// Covering arm `arm` (an upper arm) as the body is in m.now, its hand
+// going to `cover` from `shoulder`.
+cover_arm(m: *Motion, arm: int, shoulder: Vec3, cover: Vec3) -> CoverArm {
+    r = m.ragdoll
+    h = physics.ragdoll_human(r)
+    up = human.bone_at(h, arm)
+    lo = human.bone_at(h, arm + 1)
+    centre = core.quat(0.0, 0.0, 0.0, 1.0)
+    cone = up.cone_axis
+    if cone.x != 0.0 || cone.y != 0.0 || cone.z <= 0.0 { centre = core.quat_from_to(core.vec3(0.0, 0.0, 1.0), core.v3_normalize(cone)) }
+    parent = pose_rotation(m.now, up.parent_index)
+    ua, ub, ur = physics.ragdoll_bone_capsule(r, arm)
+    fa, fb, fr = physics.ragdoll_bone_capsule(r, arm + 1)
+    rest = rest_hinge(m, arm + 1)
+    most = up.swing_limit
+    if up.swing_minor_limit > most { most = up.swing_minor_limit }
+    c = CoverArm {
+        arm: arm,
+        parent: parent,
+        frame: core.quat_mul(core.quat_mul(parent, up.local_frame_a.q), centre),
+        frame_b: up.local_frame_b.q,
+        shoulder: shoulder,
+        upper_at: up.local_frame_b.p,
+        elbow_at: lo.local_frame_a.p,
+        hinge: core.quat_apply(lo.local_frame_a.q, physics.ragdoll_hinge_local_axis(r, arm + 1)),
+        under: core.quat_mul(core.quat_conjugate(up.reference_frame.q), lo.reference_frame.q),
+        fore_at: lo.local_frame_b.p,
+        palm: core.v3_mul(physics.ragdoll_bone_axis(r, arm + 1), limb_far(m, arm + 1) + PALM),
+        upper_a: ua, upper_b: ub, upper_r: ur,
+        fore_a: fa, fore_b: fb, fore_r: fr,
+        cover: cover,
+        twist_low: up.twist_limit.x + LIMIT_MARGIN,
+        twist_high: up.twist_limit.y - LIMIT_MARGIN,
+        bend_low: hinge_low(m, arm + 1) + LIMIT_MARGIN - rest,
+        bend_high: hinge_high(m, arm + 1) - LIMIT_MARGIN - rest,
+        swing_most: most,
+        upper_count: 0,
+        fore_count: 0
+    }
+    // The bodies its bones collide with, where they are: not its own, nor
+    // a hand it carries.
+    o = m.cover_bodies as float[]
+    k = 0
+    while k < human.MAX_BONE_COUNT {
+        if k != arm && k != arm + 1 && physics.ragdoll_has_bone(r, k) && human.bone_at(h, k).parent_index != arm + 1 {
+            _a, _b, radius = physics.ragdoll_bone_capsule(r, k)
+            if radius > 0.0 {
+                a, b, _r = physics.ragdoll_bone_segment(r, k)
+                if physics.ragdoll_bones_collide(r, arm, k) {
+                    cover_body(o, c.upper_count, a, b, radius)
+                    c.upper_count = c.upper_count + 1
+                }
+                if physics.ragdoll_bones_collide(r, arm + 1, k) {
+                    cover_body(o, human.MAX_BONE_COUNT + c.fore_count, a, b, radius)
+                    c.fore_count = c.fore_count + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    return c
+}
+
+cover_body(o: float[], slot: int, a: Vec3, b: Vec3, radius: float) {
+    at = slot * COVER_FLOATS
+    o[at] = a.x
+    o[at + 1] = a.y
+    o[at + 2] = a.z
+    o[at + 3] = b.x
+    o[at + 4] = b.y
+    o[at + 5] = b.z
+    o[at + 6] = radius
+}
+
+// The grid's spacing in each coordinate (cover_search).
+cover_swing_step(c: *CoverArm) -> float { return c.swing_most / (COVER_RINGS as float) }
+cover_twist_step(c: *CoverArm) -> float { return (c.twist_high - c.twist_low) / ((COVER_TWISTS - 1) as float) }
+cover_bend_step(c: *CoverArm) -> float { return (c.bend_high - c.bend_low) / (COVER_BENDS as float) }
+
+// The upper arm's turn in the world at swing (sx, sy) and `twist`.
+cover_upper(c: *CoverArm, sx: float, sy: float, twist: float) -> Quat {
+    s = core.sqrt_of(sx * sx + sy * sy)
+    swing = core.quat(0.0, 0.0, 0.0, 1.0)
+    if s > 0.000000001 { swing = core.quat_rotate(s, core.vec3(sx / s, sy / s, 0.0)) }
+    rel = core.quat_mul(swing, core.quat_rotate(twist, core.vec3(0.0, 0.0, 1.0)))
+    return core.quat_normalize(core.quat_mul(core.quat_mul(c.frame, rel), core.quat_conjugate(c.frame_b)))
+}
+
+// The elbow, the upper arm turned `q`.
+cover_elbow(c: *CoverArm, q: Quat) -> Vec3 {
+    return core.v3_add(c.shoulder, core.quat_apply(q, core.v3_sub(c.elbow_at, c.upper_at)))
+}
+
+// The forearm's turn in the world, the upper arm turned `q` and the elbow
+// `bend` from its rest (as hinge_turn turns it).
+cover_fore(c: *CoverArm, q: Quat, bend: float) -> Quat {
+    return core.quat_mul(core.quat_rotate(bend, core.quat_apply(q, c.hinge)), core.quat_mul(q, c.under))
+}
+
+// How far the palm is from the cover point, the forearm turned `qf` from
+// the elbow at `elbow`.
+cover_off(c: *CoverArm, qf: Quat, elbow: Vec3) -> float {
+    return core.v3_len(core.v3_sub(core.v3_add(elbow, core.quat_apply(qf, core.v3_sub(c.palm, c.fore_at))), c.cover))
+}
+
+// How far the upper arm, turned `q`, lies in the bodies it collides with.
+cover_over_upper(m: *Motion, c: *CoverArm, q: Quat) -> float {
+    at = core.v3_sub(c.shoulder, core.quat_apply(q, c.upper_at))
+    return cover_overlap(m, 0, c.upper_count, core.v3_add(at, core.quat_apply(q, c.upper_a)), core.v3_add(at, core.quat_apply(q, c.upper_b)), c.upper_r)
+}
+
+// And the forearm, turned `qf` from the elbow at `elbow`.
+cover_over_fore(m: *Motion, c: *CoverArm, qf: Quat, elbow: Vec3) -> float {
+    at = core.v3_sub(elbow, core.quat_apply(qf, c.fore_at))
+    return cover_overlap(m, human.MAX_BONE_COUNT, c.fore_count, core.v3_add(at, core.quat_apply(qf, c.fore_a)), core.v3_add(at, core.quat_apply(qf, c.fore_b)), c.fore_r)
+}
+
+// How far the capsule from `a` to `b` of `radius` lies in `count` bodies of
+// m.cover_bodies from `first` on, summed.
+cover_overlap(m: *Motion, first: int, count: int, a: Vec3, b: Vec3, radius: float) -> float {
+    o = m.cover_bodies as float[]
+    over = 0.0
+    k = 0
+    while k < count {
+        at = (first + k) * COVER_FLOATS
+        gap = physics.segments_apart(a, b, core.vec3(o[at], o[at + 1], o[at + 2]), core.vec3(o[at + 3], o[at + 4], o[at + 5])) - radius - o[at + 6]
+        if gap < 0.0 { over = over - gap }
+        k = k + 1
+    }
+    return over
+}
+
+// Whether a pose (over_a, off_a) betters one (over_b, off_b): the less in
+// the body, then the palm the nearer.
+cover_better(over_a: float, off_a: float, over_b: float, off_b: float) -> bool {
+    return over_a < over_b || (over_a == over_b && off_a < off_b)
+}
+
+// Arm pose (sx, sy, twist, bend) tried: whether it lies within the limits,
+// and if so how far it lies in the body and its palm from the cover point.
+cover_try(m: *Motion, c: *CoverArm, sx: float, sy: float, twist: float, bend: float) -> (bool, float, float) {
+    if bend < c.bend_low || bend > c.bend_high || twist < c.twist_low || twist > c.twist_high { return false, 0.0, 0.0 }
+    q = cover_upper(c, sx, sy, twist)
+    if limits_past_of(m, c.arm, q, c.parent) > COVER_ROUNDING { return false, 0.0, 0.0 }
+    elbow = cover_elbow(c, q)
+    qf = cover_fore(c, q, bend)
+    return true, cover_over_upper(m, c, q) + cover_over_fore(m, c, qf, elbow), cover_off(c, qf, elbow)
+}
+
+// `best`, or the upper arm turned `q` with the elbow `bend` from its rest
+// (put within the elbow's range) where that betters it.
+cover_pose_of(m: *Motion, c: *CoverArm, q: Quat, bend: float, best: CoverPose) -> CoverPose {
+    rel = core.quat_mul(core.quat_conjugate(c.frame), core.quat_mul(q, c.frame_b))
+    if rel.w < 0.0 { rel = core.quat(0.0 - rel.x, 0.0 - rel.y, 0.0 - rel.z, 0.0 - rel.w) }
+    twist = 2.0 * core.atan2_of(rel.z, rel.w)
+    swing = core.quat_mul(rel, core.quat_rotate(0.0 - twist, core.vec3(0.0, 0.0, 1.0)))
+    if swing.w < 0.0 { swing = core.quat(0.0 - swing.x, 0.0 - swing.y, 0.0 - swing.z, 0.0 - swing.w) }
+    across = core.sqrt_of(swing.x * swing.x + swing.y * swing.y)
+    sx = 0.0
+    sy = 0.0
+    if across > 0.000000001 {
+        angle = 2.0 * core.atan2_of(across, swing.w)
+        sx = swing.x / across * angle
+        sy = swing.y / across * angle
+    }
+    b = core.clampf(bend, c.bend_low, c.bend_high)
+    within, over, off = cover_try(m, c, sx, sy, twist, b)
+    if within && cover_better(over, off, best.over, best.off) { return CoverPose { sx: sx, sy: sy, twist: twist, bend: b, over: over, off: off } }
+    return best
+}
+
+// At a blow: the best of `best` and a grid over the arm's range
+// (COVER_RINGS, COVER_TWISTS, COVER_BENDS), refined (cover_refine). A pose
+// is tried in the body only where it could better the best: its palm
+// nearer, or none clear yet.
+cover_search(m: *Motion, c: *CoverArm, start: CoverPose) -> CoverPose {
+    best = start
+    ring = 0
+    while ring <= COVER_RINGS {
+        angle = c.swing_most * (ring as float) / (COVER_RINGS as float)
+        count = 6 * ring
+        if ring == 0 { count = 1 }
+        j = 0
+        while j < count {
+            around = 2.0 * core.PI * (j as float) / (count as float)
+            sx = angle * core.cos_of(around)
+            sy = angle * core.sin_of(around)
+            t = 0
+            while t < COVER_TWISTS {
+                twist = c.twist_low + (c.twist_high - c.twist_low) * (t as float) / ((COVER_TWISTS - 1) as float)
+                q = cover_upper(c, sx, sy, twist)
+                if limits_past_of(m, c.arm, q, c.parent) <= COVER_ROUNDING {
+                    elbow = cover_elbow(c, q)
+                    upper_over = 0.0 - 1.0
+                    b = 0
+                    while b <= COVER_BENDS {
+                        bend = c.bend_low + (c.bend_high - c.bend_low) * (b as float) / (COVER_BENDS as float)
+                        qf = cover_fore(c, q, bend)
+                        off = cover_off(c, qf, elbow)
+                        if best.over > 0.0 || off < best.off {
+                            if upper_over < 0.0 { upper_over = cover_over_upper(m, c, q) }
+                            if best.over > 0.0 || upper_over <= 0.0 {
+                                over = upper_over + cover_over_fore(m, c, qf, elbow)
+                                if cover_better(over, off, best.over, best.off) { best = CoverPose { sx: sx, sy: sy, twist: twist, bend: bend, over: over, off: off } }
+                            }
+                        }
+                        b = b + 1
+                    }
+                }
+                t = t + 1
+            }
+            j = j + 1
+        }
+        ring = ring + 1
+    }
+    if best.over >= COVER_NONE { return best }
+    return cover_refine(m, c, best, cover_swing_step(c), cover_twist_step(c), cover_bend_step(c), COVER_HALVINGS)
+}
+
+// A pattern search from `start`: each coordinate stepped either way by its
+// step (`swing`, `twist`, `bend`), the best of the eight taken where it
+// betters the pose, the steps halved where none does, `halvings` times,
+// COVER_MOVES moves at the most.
+cover_refine(m: *Motion, c: *CoverArm, start: CoverPose, swing: float, twist: float, bend: float, halvings: int) -> CoverPose {
+    best = start
+    ds = swing
+    dt = twist
+    db = bend
+    h = 0
+    moves = 0
+    while h < halvings && moves < COVER_MOVES {
+        next = best
+        k = 0
+        while k < 8 {
+            way = 1.0
+            if k % 2 == 1 { way = 0.0 - 1.0 }
+            sx = best.sx
+            sy = best.sy
+            tw = best.twist
+            bd = best.bend
+            if k < 2 {
+                sx = sx + way * ds
+            } else if k < 4 {
+                sy = sy + way * ds
+            } else if k < 6 {
+                tw = tw + way * dt
+            } else {
+                bd = bd + way * db
+            }
+            within, over, off = cover_try(m, c, sx, sy, tw, bd)
+            if within && cover_better(over, off, next.over, next.off) { next = CoverPose { sx: sx, sy: sy, twist: tw, bend: bd, over: over, off: off } }
+            k = k + 1
+        }
+        if cover_better(next.over, next.off, best.over, best.off) {
+            best = next
+        } else {
+            ds = 0.5 * ds
+            dt = 0.5 * dt
+            db = 0.5 * db
+            h = h + 1
+        }
+        moves = moves + 1
+    }
+    return best
+}
+
+// The angle between turns `a` and `b`, radians.
+cover_turn(a: Quat, b: Quat) -> float {
+    d = core.quat_mul(a, core.quat_conjugate(b))
+    return 2.0 * core.acos_of(core.clampf(core.abs_of(d.w), 0.0, 1.0))
+}
+
+// A pose an aim is held near: a turn of the upper arm in the world and a
+// bend of the elbow, and how far from them an aim may turn (`turn`) and
+// bend (`fold`).
+struct CoverAim {
+    upper: Quat
+    bend: float
+    turn: float
+    fold: float
+}
+
+// The pose halfway along the arm's turn from (`from`, `from_bend`) to
+// (`q`, `bend`), as its drive turns it there: how far it lies in the body.
+cover_over_way(m: *Motion, c: *CoverArm, from: Quat, from_bend: float, q: Quat, bend: float) -> float {
+    mid = core.quat_normalize(core.quat_slerp(from, q, 0.5))
+    mid_bend = 0.5 * (from_bend + bend)
+    return cover_over_upper(m, c, mid) + cover_over_fore(m, c, cover_fore(c, mid, mid_bend), cover_elbow(c, mid))
+}
+
+// The larger of `a` and `b`.
+cover_larger(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// A covering arm's aim this step, its upper arm `upper` and its elbow
+// `bend`, held within its reach of where the arm is (`now`) and of the
+// last step's aim (`last`): as it is where it, and the way to it from
+// where the arm is, lie clear of the body; where not, of the poses within
+// those reaches, the one whose way lies least in the body, and of those
+// the nearest it. The arm goes round the body rather than into it. The
+// same pattern search as cover_refine's, from the aim, each coordinate
+// stepped by the last aim's reach and halved COVER_TRACK times.
+cover_way(m: *Motion, c: *CoverArm, now: CoverAim, last: CoverAim, upper: Quat, bend: float) -> (Quat, float) {
+    q = within_limits(m, c.arm, upper)
+    b = core.clampf(bend, c.bend_low, c.bend_high)
+    start = cover_pose_of(m, c, q, b, CoverPose { sx: 0.0, sy: 0.0, twist: 0.0, bend: 0.0, over: COVER_NONE, off: COVER_NONE })
+    if start.over >= COVER_NONE { return upper, bend }
+    start_in = start.over + cover_over_way(m, c, now.upper, now.bend, q, b)
+    if start_in <= 0.0 { return upper, bend }
+    // Each reach at least the aim's own.
+    now_turn = cover_larger(now.turn, cover_turn(q, now.upper))
+    now_fold = cover_larger(now.fold, core.abs_of(b - now.bend))
+    last_turn = cover_larger(last.turn, cover_turn(q, last.upper))
+    last_fold = cover_larger(last.fold, core.abs_of(b - last.bend))
+    best = start
+    best_in = start_in
+    best_far = 0.0
+    step = last.turn
+    h = 0
+    moves = 0
+    while h < COVER_TRACK && moves < COVER_MOVES {
+        next = best
+        next_in = best_in
+        next_far = best_far
+        k = 0
+        while k < 8 {
+            way = 1.0
+            if k % 2 == 1 { way = 0.0 - 1.0 }
+            sx = best.sx
+            sy = best.sy
+            tw = best.twist
+            bd = best.bend
+            if k < 2 {
+                sx = sx + way * step
+            } else if k < 4 {
+                sy = sy + way * step
+            } else if k < 6 {
+                tw = tw + way * step
+            } else {
+                bd = bd + way * step
+            }
+            if core.abs_of(bd - now.bend) <= now_fold && core.abs_of(bd - last.bend) <= last_fold {
+                aim = cover_upper(c, sx, sy, tw)
+                if cover_turn(aim, now.upper) <= now_turn && cover_turn(aim, last.upper) <= last_turn {
+                    within, over, off = cover_try(m, c, sx, sy, tw, bd)
+                    if within {
+                        inside = over + cover_over_way(m, c, now.upper, now.bend, aim, bd)
+                        far = cover_turn(aim, q) + core.abs_of(bd - b)
+                        if cover_better(inside, far, next_in, next_far) {
+                            next = CoverPose { sx: sx, sy: sy, twist: tw, bend: bd, over: over, off: off }
+                            next_in = inside
+                            next_far = far
+                        }
+                    }
+                }
+            }
+            k = k + 1
+        }
+        if cover_better(next_in, next_far, best_in, best_far) {
+            best = next
+            best_in = next_in
+            best_far = next_far
+        } else {
+            step = 0.5 * step
+            h = h + 1
+        }
+        moves = moves + 1
+    }
+    return cover_upper(c, best.sx, best.sy, best.twist), best.bend
 }
 
 // `from` turned toward `to` by `most` radians at the most.
@@ -5999,19 +7530,9 @@ turn_toward(from: Quat, to: Quat, most: float) -> Quat {
     d = core.quat_normalize(core.quat_mul(to, core.quat_conjugate(from)))
     w = core.abs_of(d.w)
     if w > 1.0 { w = 1.0 }
-    angle = 2.0 * acos(w)
+    angle = 2.0 * fdlibm.acos(w)
     if angle <= most { return to }
     return core.quat_normalize(core.quat_slerp(from, to, most / angle))
-}
-
-// The direction `from` swung toward `to` by `most` radians at the most.
-swing_toward(from: Vec3, to: Vec3, most: float) -> Vec3 {
-    if core.v3_len(from) < 0.0001 || core.v3_len(to) < 0.0001 { return to }
-    a = core.v3_normalize(from)
-    b = core.v3_normalize(to)
-    angle = acos(core.clampf(core.v3_dot(a, b), 0.0 - 1.0, 1.0))
-    if angle <= most { return b }
-    return core.v3_normalize(core.quat_apply(core.quat_slerp(core.quat(0.0, 0.0, 0.0, 1.0), core.quat_from_to(a, b), most / angle), a))
 }
 
 // The answer over: what it aimed let go.
@@ -6108,40 +7629,77 @@ within_cone(m: *Motion, index: int, rotation: Quat) -> Quat {
     return physics.ragdoll_within_cone(m.ragdoll, index, rotation, LIMIT_MARGIN)
 }
 
+// The same, and turned about itself back within its joint's twist limits,
+// LIMIT_MARGIN inside them, the twist read as the joint reads it (about its
+// cone's centre, aephysics#204; limits_past): a target twisted past its
+// limit saturates the motor as one past its cone does. A wound's covering
+// arm (#858), whose hand no pole within the shoulder's limits brings to
+// the wound, was aimed 0.16 to 0.24 rad past them, and a shoved figure
+// covering it leaned 0.27 rad over 1.5 s where it had stood.
+within_limits(m: *Motion, index: int, rotation: Quat) -> Quat {
+    q = within_cone(m, index, rotation)
+    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
+    if bone.parent_index < 0 || bone.twist_limit.y <= bone.twist_limit.x { return q }
+    frame = core.quat_mul(physics.ragdoll_bone_rotation(m.ragdoll, bone.parent_index), bone.local_frame_a.q)
+    rel = core.quat_mul(core.quat_conjugate(frame), core.quat_mul(q, bone.local_frame_b.q))
+    centre = core.quat(0.0, 0.0, 0.0, 1.0)
+    c = bone.cone_axis
+    if c.x != 0.0 || c.y != 0.0 || c.z <= 0.0 { centre = core.quat_from_to(core.vec3(0.0, 0.0, 1.0), core.v3_normalize(c)) }
+    rel = core.quat_mul(core.quat_conjugate(centre), rel)
+    if rel.w < 0.0 { rel = core.quat(0.0 - rel.x, 0.0 - rel.y, 0.0 - rel.z, 0.0 - rel.w) }
+    twist = 2.0 * core.atan2_of(rel.z, rel.w)
+    low = bone.twist_limit.x + LIMIT_MARGIN
+    high = bone.twist_limit.y - LIMIT_MARGIN
+    held = core.clampf(twist, low, high)
+    if held == twist { return q }
+    // rel = swing * twist about z: the swing kept, the twist held.
+    swing = core.quat_mul(rel, core.quat(0.0, 0.0, 0.0 - core.sin_of(0.5 * twist), core.cos_of(0.5 * twist)))
+    rel = core.quat_mul(swing, core.quat(0.0, 0.0, core.sin_of(0.5 * held), core.cos_of(0.5 * held)))
+    rel = core.quat_mul(centre, rel)
+    return core.quat_normalize(core.quat_mul(core.quat_mul(frame, rel), core.quat_conjugate(bone.local_frame_b.q)))
+}
+
 // A bone on a hinge (a knee, an elbow) turned about it from its rest place
 // under its parent as far toward pointing along `want` as its limits let
 // it, LIMIT_MARGIN inside them.
 point_hinge(m: *Motion, index: int, want: Vec3) {
+    turn, found = hinge_turn_toward(m, index, physics.ragdoll_bone_rotation(m.ragdoll, human.bone_at(physics.ragdoll_human(m.ragdoll), index).parent_index), want)
+    if !found { return }
+    hinge_turn(m, index, turn)
+}
+
+// The turn about its hinge, from its rest place under a parent at
+// `parent`, that points bone `index` the nearest it can along `want`, as
+// hinge_turn takes it; and false where `want` lies along the hinge, whose
+// plane then gives no bend.
+hinge_turn_toward(m: *Motion, index: int, parent: Quat, want: Vec3) -> (float, bool) {
     r = m.ragdoll
-    rest = rest_under(m, index)
-    axis = hinge_axis(m, index)
+    h = physics.ragdoll_human(r)
+    bone = human.bone_at(h, index)
+    under = core.quat_mul(core.quat_conjugate(human.bone_at(h, bone.parent_index).reference_frame.q), bone.reference_frame.q)
+    rest = core.quat_mul(parent, under)
+    axis = core.quat_apply(core.quat_mul(parent, bone.local_frame_a.q), physics.ragdoll_hinge_local_axis(r, index))
     from = core.quat_apply(rest, physics.ragdoll_bone_axis(r, index))
     f = core.v3_sub(from, core.v3_mul(axis, core.v3_dot(from, axis)))
     w = core.v3_sub(want, core.v3_mul(axis, core.v3_dot(want, axis)))
-    if core.v3_len(f) < 0.000001 || core.v3_len(w) < 0.000001 { return }
-    turn = core.atan2_of(core.v3_dot(core.v3_cross(f, w), axis), core.v3_dot(f, w))
-    hinge_turn(m, index, turn)
+    if core.v3_len(f) < 0.000001 || core.v3_len(w) < 0.000001 { return 0.0, false }
+    return core.atan2_of(core.v3_dot(core.v3_cross(f, w), axis), core.v3_dot(f, w)), true
 }
 
 // A bone on a hinge bent `bend` radians from its rest place under its
 // parent, toward the limit it has the more room to turn to -- the way a
 // knee or an elbow bends -- within its limits.
 hinge_bend(m: *Motion, index: int, bend: float) {
-    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
-    rest = rest_hinge(m, index)
-    way = 1.0
-    if bone.twist_limit.y - rest < rest - bone.twist_limit.x { way = 0.0 - 1.0 }
-    hinge_turn(m, index, way * bend)
+    hinge_turn(m, index, hinge_way(m, index) * bend)
 }
 
 // A hinged bone turned `turn` radians about its hinge from its rest place
 // under its parent, the angle kept LIMIT_MARGIN inside the limits.
 hinge_turn(m: *Motion, index: int, turn: float) {
-    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
     rest = rest_hinge(m, index)
     angle = rest + turn
-    low = bone.twist_limit.x + LIMIT_MARGIN
-    high = bone.twist_limit.y - LIMIT_MARGIN
+    low = hinge_low(m, index) + LIMIT_MARGIN
+    high = hinge_high(m, index) - LIMIT_MARGIN
     if angle < low { angle = low }
     if angle > high { angle = high }
     physics.ragdoll_aim(m.ragdoll, index, core.quat_mul(core.quat_rotate(angle - rest, hinge_axis(m, index)), rest_under(m, index)))
@@ -6152,9 +7710,7 @@ hinge_turn(m: *Motion, index: int, turn: float) {
 // man's legs, whose knees bend 149 degrees. Nothing where it folds flat.
 folded_reach(m: *Motion, upper: int) -> float {
     a, b = limb_lengths(m, upper)
-    most = hinge_room(m, upper + 1) - LIMIT_MARGIN
-    if most <= 0.0 || most >= core.PI { return 0.0 }
-    return sqrt(a * a + b * b + 2.0 * a * b * core.cos_of(most))
+    return ikrig.limb_folded(a, b, hinge_room(m, upper + 1) - LIMIT_MARGIN)
 }
 
 // Key `k`'s trunk raised as far as it takes for each leg, folded as far as
@@ -6186,15 +7742,16 @@ crouch_within(m: *Motion, k: int, from: int) {
 // How far a hinge bends from its place in the reference's pose, the way it
 // has the more room to (hinge_bend).
 hinge_room(m: *Motion, index: int) -> float {
-    bone = human.bone_at(physics.ragdoll_human(m.ragdoll), index)
     rest = rest_hinge(m, index)
-    room = bone.twist_limit.y - rest
-    if rest - bone.twist_limit.x > room { room = rest - bone.twist_limit.x }
+    room = hinge_high(m, index) - rest
+    if rest - hinge_low(m, index) > room { room = rest - hinge_low(m, index) }
     return room
 }
 
 // A hinge's angle in the reference's pose.
 rest_hinge(m: *Motion, index: int) -> float {
+    // A twisting hinge (#858) reads its bend as physics does.
+    if physics.ragdoll_twisting_hinge(m.ragdoll, index) { return physics.ragdoll_hinge_rest(m.ragdoll, index) }
     h = physics.ragdoll_human(m.ragdoll)
     bone = human.bone_at(h, index)
     qa = core.quat_mul(human.bone_at(h, bone.parent_index).reference_frame.q, bone.local_frame_a.q)
@@ -6207,7 +7764,27 @@ rest_hinge(m: *Motion, index: int) -> float {
 hinge_axis(m: *Motion, index: int) -> Vec3 {
     r = m.ragdoll
     bone = human.bone_at(physics.ragdoll_human(r), index)
-    return core.quat_apply(core.quat_mul(physics.ragdoll_bone_rotation(r, bone.parent_index), bone.local_frame_a.q), core.vec3(0.0, 0.0, 1.0))
+    return core.quat_apply(core.quat_mul(physics.ragdoll_bone_rotation(r, bone.parent_index), bone.local_frame_a.q), physics.ragdoll_hinge_local_axis(r, index))
+}
+
+// The least and most a hinge bends (physics.ragdoll_hinge_limits: a
+// revolute's limits, or a twisting hinge's arc, #858), as rest_hinge reads.
+hinge_low(m: *Motion, index: int) -> float {
+    low, _high = physics.ragdoll_hinge_limits(m.ragdoll, index)
+    return low
+}
+
+hinge_high(m: *Motion, index: int) -> float {
+    _low, high = physics.ragdoll_hinge_limits(m.ragdoll, index)
+    return high
+}
+
+// Which way a hinge bends from its rest, toward the limit it has the more
+// room to: 1 or -1 (hinge_bend).
+hinge_way(m: *Motion, index: int) -> float {
+    rest = rest_hinge(m, index)
+    if hinge_high(m, index) - rest < rest - hinge_low(m, index) { return 0.0 - 1.0 }
+    return 1.0
 }
 
 // A fixed step of the protective fall: into it past FALL_TILT, the arms'
@@ -6222,11 +7799,12 @@ protect(m: *Motion) {
         m.falling = true
         m.fall_from = lean
         m.fall_time = 0.0
+        m.heap_steps = 0
         // The balance, which lets the stagger's bend go, stops here: the
         // bend would stay on through a fall that is not the stagger's.
         let_go_hips(m)
         apply_budget(m)
-    } else if lean < FALL_TILT * 0.5 {
+    } else if found_feet(m, lean) {
         m.falling = false
         m.slumping = false
         m.landed = false
@@ -6234,6 +7812,7 @@ protect(m: *Motion) {
         physics.ragdoll_let_go_shape(m.ragdoll)
         physics.ragdoll_clear_aims(m.ragdoll)
         apply_budget(m)
+        new_home(m)
         return
     }
     if m.lying {
@@ -6246,6 +7825,7 @@ protect(m: *Motion) {
             m.landed = false
             m.lying = false
             m.still_steps = 0
+            m.heap_steps = 0
             m.caught_steps = 0
             physics.ragdoll_let_go_shape(m.ragdoll)
             apply_budget(m)
@@ -6262,13 +7842,18 @@ protect(m: *Motion) {
         }
         return
     }
-    pelvis = behaviour.object_position(physics.ragdoll_bone(m.ragdoll, human.BONE_PELVIS)).y
+    pelvis_at = behaviour.object_position(physics.ragdoll_bone(m.ragdoll, human.BONE_PELVIS))
+    pelvis = pelvis_at.y
     down = pelvis - physics.ragdoll_pose_lowest(m.ragdoll, null) < GROUNDED
     if lean > LYING_TILT && down { m.still_steps = m.still_steps + 1 } else { m.still_steps = 0 }
+    // Or come down in a heap (HEAPED): landed too, let go as one lying is.
+    under = floor_at(m, pelvis_at.x, pelvis_at.z, pelvis)
+    if !m.slumping && pelvis - under < HEAPED { m.heap_steps = m.heap_steps + 1 } else { m.heap_steps = 0 }
+    heaped = m.heap_steps >= HEAP_STEPS
     // Or caught -- on its hands and knees, sitting -- and still there.
     if trunk_speed(m) < SETTLED { m.caught_steps = m.caught_steps + 1 } else { m.caught_steps = 0 }
-    if m.still_steps >= SETTLE_STEPS || m.caught_steps >= CAUGHT_STEPS {
-        m.caught = m.still_steps < SETTLE_STEPS && !m.slumping
+    if m.still_steps >= SETTLE_STEPS || heaped || m.caught_steps >= CAUGHT_STEPS {
+        m.caught = m.still_steps < SETTLE_STEPS && !heaped && !m.slumping
         // Hurt, it does not stay on its hands and knees or sit up: it lets
         // go and goes down, to writhe where it comes to lie.
         if m.caught && m.writhe_for > 0.0 {
@@ -6342,13 +7927,101 @@ protect(m: *Motion) {
                 core.quat_mul(core.quat_rotate(0.0 - CURL * into, across), carried(m, human.BONE_SPINE_01, human.BONE_PELVIS)))
             physics.ragdoll_aim(m.ragdoll, human.BONE_SPINE_03,
                 core.quat_mul(core.quat_rotate(0.0 - 2.0 * CURL * into, across), carried(m, human.BONE_SPINE_03, human.BONE_PELVIS)))
+            // spine_02 of its own (#858) between the two it lies between.
+            if has_bone(m, human.BONE_SPINE_02) {
+                physics.ragdoll_aim(m.ragdoll, human.BONE_SPINE_02,
+                    core.quat_mul(core.quat_rotate(0.0 - 1.5 * CURL * into, across), carried(m, human.BONE_SPINE_02, human.BONE_PELVIS)))
+            }
         }
         // The head away from the fall, from where the chest carries it at
         // rest (the neck's frame is not the chest's: aimed as the chest,
         // the head was tucked by their difference too, 18 degrees more).
-        physics.ragdoll_aim(m.ragdoll, human.BONE_NECK,
-                            core.quat_mul(core.quat_rotate(0.0 - TUCK * into, across), carried(m, human.BONE_NECK, human.BONE_SPINE_03)))
+        neck = core.quat_mul(core.quat_rotate(0.0 - TUCK * into, across), carried(m, human.BONE_NECK, human.BONE_SPINE_03))
+        physics.ragdoll_aim(m.ragdoll, human.BONE_NECK, neck)
+        // A head of its own (#858) held on its tucked neck as at rest, as
+        // physanim's protective fall holds it: left to the rig's pose under
+        // the neck, on the head's lighter muscle, it flopped past the tuck.
+        if has_bone(m, human.BONE_HEAD) {
+            h_rest = physics.ragdoll_human(m.ragdoll)
+            physics.ragdoll_aim(m.ragdoll, human.BONE_HEAD,
+                core.quat_normalize(core.quat_mul(neck, core.quat_mul(core.quat_conjugate(human.bone_at(h_rest, human.BONE_NECK).reference_frame.q), human.bone_at(h_rest, human.BONE_HEAD).reference_frame.q))))
+        }
     }
+}
+
+// Whether a figure in its protective fall has found its feet, as
+// capture-point balance control has it: upright (its lean under half
+// FALL_TILT), not tipping (its trunk turning about a level axis under
+// RECOVER_SPIN), and on its feet with the capture point within a step's
+// reach (STEP_REACH from under either hip, as balance steps). Upright
+// alone, a figure shoved 6 m/s at the chest somersaulted onto its feet in
+// a crouch still going 4.2 m/s, its capture point 0.7 to 0.8 m from its
+// hips: read as found, it staggered, vaulted 0.5 m up over its braking
+// leg and stood, where a person goes down (tests/test_fall_heap.ae).
+found_feet(m: *Motion, lean: float) -> bool {
+    if lean >= FALL_TILT * 0.5 { return false }
+    if tipping(m) >= RECOVER_SPIN { return false }
+    if !foot_down(m, human.BONE_CALF_L) && !foot_down(m, human.BONE_CALF_R) { return false }
+    left = ankle(m, human.BONE_CALF_L)
+    right = ankle(m, human.BONE_CALF_R)
+    ground = left.y
+    if right.y < ground { ground = right.y }
+    com = physics.ragdoll_center_of_mass(m.ragdoll)
+    height = com.y - ground
+    if height <= 0.1 { return false }
+    v = com_velocity_now(m)
+    reach = sqrt(height / GRAVITY)
+    capture = core.vec3(com.x + v.x * reach, ground, com.z + v.z * reach)
+    hip_l = behaviour.object_position(physics.ragdoll_bone(m.ragdoll, human.BONE_THIGH_L))
+    hip_r = behaviour.object_position(physics.ragdoll_bone(m.ragdoll, human.BONE_THIGH_R))
+    from_l = core.v3_len(core.vec3(capture.x - hip_l.x, 0.0, capture.z - hip_l.z))
+    from_r = core.v3_len(core.vec3(capture.x - hip_r.x, 0.0, capture.z - hip_r.z))
+    return from_l <= STEP_REACH || from_r <= STEP_REACH
+}
+
+// How fast its trunk tips: the pelvis's and the spine's turning about level
+// axes (a turn about the vertical is no fall), weighted by their masses.
+tipping(m: *Motion) -> float {
+    h = physics.ragdoll_human(m.ragdoll)
+    sum = core.vec3(0.0, 0.0, 0.0)
+    total = 0.0
+    i = human.BONE_PELVIS
+    while i <= human.BONE_SPINE_03 {
+        id = human.bone_at(h, i).body_id
+        mass = dynamics.body_get_mass(id)
+        w = dynamics.body_get_angular_velocity(id)
+        sum = core.v3_add(sum, core.v3_mul(core.vec3(w.x, 0.0, w.z), mass))
+        total = total + mass
+        i = i + 1
+    }
+    // The trunk's spine_02 (#858) too.
+    if has_bone(m, human.BONE_SPINE_02) {
+        id = human.bone_at(h, human.BONE_SPINE_02).body_id
+        mass = dynamics.body_get_mass(id)
+        w = dynamics.body_get_angular_velocity(id)
+        sum = core.v3_add(sum, core.v3_mul(core.vec3(w.x, 0.0, w.z), mass))
+        total = total + mass
+    }
+    if total <= 0.0 { return 0.0 }
+    return core.v3_len(sum) / total
+}
+
+// Its centre of mass's velocity now, from its bodies'.
+com_velocity_now(m: *Motion) -> Vec3 {
+    h = physics.ragdoll_human(m.ragdoll)
+    sum = core.vec3(0.0, 0.0, 0.0)
+    total = 0.0
+    i = 0
+    while i < physics.ragdoll_bone_count(m.ragdoll) {
+        if !has_bone(m, i) { i = i + 1; continue }
+        id = human.bone_at(h, i).body_id
+        mass = dynamics.body_get_mass(id)
+        sum = core.v3_add(sum, core.v3_mul(dynamics.body_get_linear_velocity(id), mass))
+        total = total + mass
+        i = i + 1
+    }
+    if total <= 0.0 { return sum }
+    return core.v3_mul(sum, 1.0 / total)
 }
 
 // The lean past which it is falling: FALL_TILT, or STAGGER_TILT while it
@@ -6421,6 +8094,7 @@ motion_step(m: *Motion, step: float) {
     keep_flanks(m)
     if m.lying && m.writhe_left > 0.0 { writhe(m, step) }
     if m.mode == POWERED && m.stepping && !m.falling && !m.lying { balance(m, step) }
+    stand_on_feet(m, m.mode == POWERED && !m.falling && !m.lying && !down(m))
     if m.mode == POWERED { back_assist(m) }
     ankle_strategy(m, m.mode == POWERED && !m.falling && !m.lying && !down(m))
     if m.mode == POWERED && !m.falling && !m.lying && tilt(m) < FALL_TILT && !down(m) { hold_heading(m) }
@@ -6525,15 +8199,31 @@ part_count(part: int) -> int {
     return 2
 }
 
-// A part's bones on this figure: a leg's foot with it where it has ankles.
+// A part's bones on this figure: a leg's foot with it where it has ankles;
+// and the slots of the physics asset's further bones (#858), an arm's
+// clavicle and hand, the head's head, the spine's spine_02, which a loop
+// over them asks has_bone of.
 part_size(m: *Motion, part: int) -> int {
     if has_ankles(m) && (part == PART_LEG_L || part == PART_LEG_R) { return part_count(part) + 1 }
+    if part == PART_ARM_L || part == PART_ARM_R { return part_count(part) + 2 }
+    if part == PART_HEAD || part == PART_SPINE { return part_count(part) + 1 }
     return part_count(part)
 }
 
-// The `n`th of a part's bones: its run in the human's order, then the foot.
+// The `n`th of a part's bones: its run in the human's order, then the
+// foot, or the further bones.
 part_bone(part: int, n: int) -> int {
     if n < part_count(part) { return part_first(part) + n }
+    if part == PART_HEAD { return human.BONE_HEAD }
+    if part == PART_SPINE { return human.BONE_SPINE_02 }
+    if part == PART_ARM_L {
+        if n == part_count(part) { return human.BONE_CLAVICLE_L }
+        return human.BONE_HAND_L
+    }
+    if part == PART_ARM_R {
+        if n == part_count(part) { return human.BONE_CLAVICLE_R }
+        return human.BONE_HAND_R
+    }
     if part == PART_LEG_R { return human.BONE_FOOT_R }
     return human.BONE_FOOT_L
 }
@@ -6572,7 +8262,7 @@ set_part_mode(m: *Motion, part: int, to: int) -> bool {
         // Drawn from where it hung back to its clip, not at once.
         n = 0
         while n < part_size(m, part) {
-            start_part_blend(m, part_bone(part, n))
+            if has_bone(m, part_bone(part, n)) { start_part_blend(m, part_bone(part, n)) }
             n = n + 1
         }
     } else {
@@ -6581,8 +8271,10 @@ set_part_mode(m: *Motion, part: int, to: int) -> bool {
     n = 0
     while n < part_size(m, part) {
         i = part_bone(part, n)
-        physics.ragdoll_set_bone_limp(m.ragdoll, i, to == LIMP)
-        if to == LIMP { physics.ragdoll_clear_aim(m.ragdoll, i) }
+        if has_bone(m, i) {
+            physics.ragdoll_set_bone_limp(m.ragdoll, i, to == LIMP)
+            if to == LIMP { physics.ragdoll_clear_aim(m.ragdoll, i) }
+        }
         n = n + 1
     }
     own_bones(m)
@@ -6599,6 +8291,7 @@ own_bones(m: *Motion) {
     h = physics.ragdoll_human(m.ragdoll)
     i = 1
     while i < physics.ragdoll_bone_count(m.ragdoll) {
+        if !has_bone(m, i) { i = i + 1; continue }
         own = false
         at = i
         while at > 0 && !own {
@@ -6620,6 +8313,10 @@ own_bones(m: *Motion) {
 part_of(m: *Motion, bone: int) -> int {
     if bone == human.BONE_FOOT_L && has_ankles(m) { return PART_LEG_L }
     if bone == human.BONE_FOOT_R && has_ankles(m) { return PART_LEG_R }
+    if bone == human.BONE_HEAD { return PART_HEAD }
+    if bone == human.BONE_SPINE_02 { return PART_SPINE }
+    if bone == human.BONE_CLAVICLE_L || bone == human.BONE_HAND_L { return PART_ARM_L }
+    if bone == human.BONE_CLAVICLE_R || bone == human.BONE_HAND_R { return PART_ARM_R }
     p = 0
     while p < PARTS {
         if bone >= part_first(p) && bone < part_first(p) + part_count(p) { return p }
@@ -6644,7 +8341,7 @@ set_part_strength(m: *Motion, part: int, share: float) {
     if share > 1.0 { share = 1.0 }
     n = 0
     while n < part_size(m, part) {
-        (m.part_strength as float[])[part_bone(part, n)] = share
+        if has_bone(m, part_bone(part, n)) { (m.part_strength as float[])[part_bone(part, n)] = share }
         n = n + 1
     }
     apply_budget(m)
@@ -6668,7 +8365,7 @@ part_drawing_blend(m: *Motion, bone: int) -> float {
 set_drive(m: *Motion, bone: int, torque: float) {
     share = (m.part_strength as float[])[bone]
     if physics.ragdoll_bone_is_limp(m.ragdoll, bone) { share = 0.0 }
-    nominal = muscle(bone)
+    nominal = bone_muscle(m, bone)
     if nominal > 0.0 { physics.ragdoll_set_bone_activation(m.ragdoll, bone, torque * share / nominal) }
     physics.ragdoll_set_bone_drive(m.ragdoll, bone, torque * share)
 }
@@ -6790,9 +8487,9 @@ draw_calm_arms(m: *Motion, delta: float) {
     }
     if m.calm <= 0.0 { return }
     w = m.calm * m.calm * (3.0 - 2.0 * m.calm)
-    k = human.BONE_UPPER_ARM_L
-    while k <= human.BONE_LOWER_ARM_R {
-        physics.ragdoll_draw_toward_clip(m.ragdoll, k, w)
+    k = 0
+    while k < physics.ragdoll_bone_count(m.ragdoll) {
+        if is_arm(k) && has_bone(m, k) { physics.ragdoll_draw_toward_clip(m.ragdoll, k, w) }
         k = k + 1
     }
 }

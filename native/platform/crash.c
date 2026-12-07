@@ -39,11 +39,15 @@ static void ae3d_crash_handler(int sig) {
     void *frames[64];
     ae3d_console_crash();
     int n = backtrace(frames, 64);
-    char digit[2];
-    digit[0] = (char)('0' + (sig % 10));
-    digit[1] = '\n';
+    /* The signal's whole number: its last digit alone printed SIGSEGV (11)
+       as "signal 1" (#1266). Signals are below 100 everywhere this runs. */
+    char digits[4];
+    int at = 0;
+    if (sig >= 10) digits[at++] = (char)('0' + (sig / 10) % 10);
+    digits[at++] = (char)('0' + sig % 10);
+    digits[at++] = '\n';
     ae3d_say("\nae3d: native crash, signal ");
-    { ssize_t w = write(2, digit, 2); (void)w; }
+    { ssize_t w = write(2, digits, (size_t)at); (void)w; }
     backtrace_symbols_fd(frames, n, 2);
     signal(sig, SIG_DFL);
     raise(sig);
