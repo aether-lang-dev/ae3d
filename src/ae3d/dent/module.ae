@@ -1,0 +1,949 @@
+// ae3d.dent -- dents a struck surface keeps (#1255).
+//
+// A hard body pushed in where it is struck, and left so: a car's nose shortened
+// by a barrier, a sidepod crushed by another car's wheel, a wing's endplate
+// bent. An impact is a point, a direction and a depth, falling off over a
+// radius by a profile, as the damage of the racing and driving games is made
+// (Burnout, GTA, Forza, Gran Turismo: a deformation field over the mesh):
+//
+//     dent.set_most(nose, 0.12)                                  // no vertex goes deeper than 12 cm
+//     dent.impact(nose, hit, push, 0.08, 0.35, dent.ROUND)       // 8 cm deep at `hit`, gone 35 cm away
+//     saved, bytes = dent.save(nose)                             // the car's state, for its save
+//     dent.reset(nose)                                           // repaired
+//     dent.load(nose, saved, bytes)                              // and back as it was
+//
+// What moves is the model's own mesh, in its own space -- the bind space of a
+// skinned one -- so a dent stays on the part however the body moves, and every
+// pass that draws the mesh draws it dented: the scene, the shadows, the depth
+// prepass, the pick, the rays' structures, on Vulkan and OpenGL alike. A
+// dent marks no other car: model_clone copies the mesh, and a mesh several
+// models share (a glTF file's figures) is copied for the one struck first.
+// The mesh is marked edited and each renderer uploads it again before the next
+// frame: a dent is an event, not a per-frame cost. A model with a shadow mesh
+// of its own (core.model_set_shadow_mesh) has the same impact pressed into
+// that, so its shadow keeps matching its surface.
+//
+// Plastic and accumulative: a vertex's distance from the impact is measured
+// where the surface is now, so a second impact deforms from where the first
+// left it, and each vertex's offset from its rest position is capped
+// (set_most, set_vertex_most), so a panel does not pass through what is behind
+// it. Vertices that share a position -- a seam of the UVs, a hard edge -- move
+// together, so the mesh does not tear.
+//
+// Normals: a moved vertex's authored normal is turned by the rotation the
+// surface around it went through -- the area-weighted normal of its smoothing
+// group's faces at its position (those whose vertex there has its authored
+// normal), at rest and now -- so a dent catches the light, a hard edge stays
+// hard with each side turned as its own face turned, a smoothing group split
+// by its UVs stays smooth, and the shading meets the untouched surface without
+// a seam where the dent fades out.
+//
+// The state is the model's, in one block (core's Model.dents): the rest
+// positions and normals, the offsets, a grid of the rest positions to find a
+// point's vertices, which vertices share a position, and the faces at each.
+// It is made at the first impact and goes with the model, or with its mesh
+// when the mesh is replaced.
+
+import std.heap
+import std.string
+import ae3d.core
+import ae3d.geometry
+
+exports (
+    ROUND, SHARP, FLAT,
+    impact, impact_local, set_most, set_vertex_most, most,
+    dented, moved, deepest, offset, reset, save, load, weight
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+
+// How an impact falls off from its point to its radius (t from 0 to 1).
+const ROUND = 0     // a bowl, (1 - t^2)^2: a barrier's rounded face, a fist
+const SHARP = 1     // a crease, (1 - t)^2: a pole, a wheel's edge, a corner
+const FLAT = 2      // a flat floor to half the radius, rounding up to it: a wall met square
+
+const MAGIC = 1414415940             // "DENT" read as a little-endian word
+
+// The block: this header, then its arrays at the byte offsets it names. Sizes
+// in vertices (n) and triangles (t); f32 arrays of three a vertex, int arrays
+// of one.
+struct Dents {
+    bytes: int                       // the block's size: first, as core copies it by
+    vertices: int
+    triangles: int
+    cells_x: int
+    cells_y: int
+    cells_z: int
+    cell: float                      // the grid's cell, in the model's units
+    origin_x: float
+    origin_y: float
+    origin_z: float
+    most: float                      // the deepest a vertex goes, in the model's units; 0 for no limit
+    deepest: float                   // the deepest any vertex is now
+    moved: int                       // how many vertices are off their rest
+    stamp: int                       // the impact's mark, for the scratch marks
+    shrunk: int                      // a vertex as deep as the deepest drawn back: measure again
+    rest: int                        // f32[3n] where each vertex was
+    normals: int                     // f32[3n] its authored normal
+    faces: int                       // f32[3n] its smoothing group's faces' normal at rest
+    offsets: int                     // f32[3n] where it is now, from rest
+    limits: int                      // f32[n] its own deepest, 0 for the model's
+    starts: int                      // int[cells + 1] the grid's cells into items
+    items: int                       // int[n] the vertices by cell
+    shared: int                      // int[n] the first vertex at its position
+    member_starts: int               // int[n + 1] each shared position's vertices
+    members: int                     // int[n]
+    face_starts: int                 // int[n + 1] each shared position's triangles
+    face_items: int                  // int[3t]
+    marks: int                       // int[n] scratch: the positions whose normals turn
+    ring_marks: int                  // int[n] scratch: a shared position to turn
+    ring: int                        // int[n] scratch: those positions
+}
+
+f32s(d: *Dents, at: int) -> f32[] { return ((d as ptr) + at) as f32[] }
+ints(d: *Dents, at: int) -> int[] { return ((d as ptr) + at) as int[] }
+
+// The falloff at t of the radius, 0 past it.
+weight(profile: int, t: float) -> float {
+    if t >= 1.0 { return 0.0 }
+    if t < 0.0 { t = 0.0 }
+    if profile == SHARP {
+        u = 1.0 - t
+        return u * u
+    }
+    if profile == FLAT {
+        if t <= 0.5 { return 1.0 }
+        t = (t - 0.5) * 2.0
+    }
+    v = 1.0 - t * t
+    return v * v
+}
+
+// --- the block ------------------------------------------------------------------
+
+// The state for `mesh`, made from it as it is: its rest.
+state_for(mesh: ptr) -> *Dents {
+    n = geometry.mesh_vertex_count(mesh)
+    index_count = geometry.mesh_index_count(mesh)
+    t = index_count / 3
+    if n == 0 || t == 0 { return null }
+    vertices = geometry.mesh_vertex_data(mesh) as f32[]
+    indices = geometry.mesh_index_data(mesh) as int[]
+
+    // The grid: about two vertices a cell over the rest bounds.
+    lo_x = vertices[0] as float
+    lo_y = vertices[1] as float
+    lo_z = vertices[2] as float
+    hi_x = lo_x
+    hi_y = lo_y
+    hi_z = lo_z
+    i = 1
+    while i < n {
+        x = vertices[i * geometry.VERTEX_FLOATS] as float
+        y = vertices[i * geometry.VERTEX_FLOATS + 1] as float
+        z = vertices[i * geometry.VERTEX_FLOATS + 2] as float
+        if x < lo_x { lo_x = x }
+        if y < lo_y { lo_y = y }
+        if z < lo_z { lo_z = z }
+        if x > hi_x { hi_x = x }
+        if y > hi_y { hi_y = y }
+        if z > hi_z { hi_z = z }
+        i = i + 1
+    }
+    ex = hi_x - lo_x
+    ey = hi_y - lo_y
+    ez = hi_z - lo_z
+    span = ex
+    if ey > span { span = ey }
+    if ez > span { span = ez }
+    if span <= 0.0 { span = 1.0 }
+    // A cell of the volume's share of two vertices, the flat axes counted as
+    // a hundredth of the span so a panel's grid is two-dimensional.
+    fx = ex
+    fy = ey
+    fz = ez
+    if fx < span * 0.01 { fx = span * 0.01 }
+    if fy < span * 0.01 { fy = span * 0.01 }
+    if fz < span * 0.01 { fz = span * 0.01 }
+    cell = cube_root(fx * fy * fz * 2.0 / (n as float))
+    if cell < span * 0.001 { cell = span * 0.001 }
+    cx = (floor(ex / cell) as int) + 1
+    cy = (floor(ey / cell) as int) + 1
+    cz = (floor(ez / cell) as int) + 1
+    cells = cx * cy * cz
+
+    // The layout.
+    at = sizeof(Dents)
+    at = (at + 15) / 16 * 16
+    rest = at
+    at = at + n * 12
+    normals = at
+    at = at + n * 12
+    faces = at
+    at = at + n * 12
+    offsets = at
+    at = at + n * 12
+    limits = at
+    at = at + n * 4
+    at = (at + 7) / 8 * 8
+    starts = at
+    at = at + (cells + 1) * 4
+    items = at
+    at = at + n * 4
+    shared = at
+    at = at + n * 4
+    member_starts = at
+    at = at + (n + 1) * 4
+    members = at
+    at = at + n * 4
+    face_starts = at
+    at = at + (n + 1) * 4
+    face_items = at
+    at = at + t * 3 * 4
+    marks = at
+    at = at + n * 4
+    ring_marks = at
+    at = at + n * 4
+    ring = at
+    at = at + n * 4
+
+    d = calloc(1, at) as *Dents
+    d.bytes = at
+    d.vertices = n
+    d.triangles = t
+    d.cells_x = cx
+    d.cells_y = cy
+    d.cells_z = cz
+    d.cell = cell
+    d.origin_x = lo_x
+    d.origin_y = lo_y
+    d.origin_z = lo_z
+    d.rest = rest
+    d.normals = normals
+    d.faces = faces
+    d.offsets = offsets
+    d.limits = limits
+    d.starts = starts
+    d.items = items
+    d.shared = shared
+    d.member_starts = member_starts
+    d.members = members
+    d.face_starts = face_starts
+    d.face_items = face_items
+    d.marks = marks
+    d.ring_marks = ring_marks
+    d.ring = ring
+
+    r = f32s(d, rest)
+    nr = f32s(d, normals)
+    i = 0
+    while i < n {
+        k = i * geometry.VERTEX_FLOATS
+        r[i * 3] = vertices[k]
+        r[i * 3 + 1] = vertices[k + 1]
+        r[i * 3 + 2] = vertices[k + 2]
+        nr[i * 3] = vertices[k + 5]
+        nr[i * 3 + 1] = vertices[k + 6]
+        nr[i * 3 + 2] = vertices[k + 7]
+        i = i + 1
+    }
+
+    // The grid: each cell's count, summed to where each cell ends, then the
+    // vertices placed back to front, each cell's end stepping back to its
+    // start. (There may be more cells than vertices: no scratch of either.)
+    st = ints(d, starts)
+    it = ints(d, items)
+    i = 0
+    while i < n {
+        c = cell_of(d, r[i * 3] as float, r[i * 3 + 1] as float, r[i * 3 + 2] as float)
+        st[c] = st[c] + 1
+        i = i + 1
+    }
+    c = 1
+    while c < cells {
+        st[c] = st[c] + st[c - 1]
+        c = c + 1
+    }
+    st[cells] = n
+    i = n - 1
+    while i >= 0 {
+        c = cell_of(d, r[i * 3] as float, r[i * 3 + 1] as float, r[i * 3 + 2] as float)
+        st[c] = st[c] - 1
+        it[st[c]] = i
+        i = i - 1
+    }
+    fill = ints(d, marks)
+
+    // Vertices at one position: the first of them in its cell stands for all.
+    sh = ints(d, shared)
+    near = span * 0.000001
+    near2 = near * near
+    i = 0
+    while i < n {
+        sh[i] = i
+        c = cell_of(d, r[i * 3] as float, r[i * 3 + 1] as float, r[i * 3 + 2] as float)
+        j = st[c]
+        found = false
+        while j < st[c + 1] && !found {
+            other = it[j]
+            if other < i {
+                dx = (r[other * 3] - r[i * 3]) as float
+                dy = (r[other * 3 + 1] - r[i * 3 + 1]) as float
+                dz = (r[other * 3 + 2] - r[i * 3 + 2]) as float
+                if dx * dx + dy * dy + dz * dz <= near2 {
+                    sh[i] = sh[other]
+                    found = true
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    // Each position's vertices and its triangles, by counts and sums.
+    ms = ints(d, member_starts)
+    mb = ints(d, members)
+    i = 0
+    while i < n {
+        ms[sh[i] + 1] = ms[sh[i] + 1] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        ms[i + 1] = ms[i + 1] + ms[i]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        s = sh[i]
+        mb[ms[s] + fill[s]] = i
+        fill[s] = fill[s] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        fill[i] = 0
+        i = i + 1
+    }
+    fs = ints(d, face_starts)
+    fi = ints(d, face_items)
+    q = 0
+    while q < t * 3 {
+        s = sh[indices[q]]
+        fs[s + 1] = fs[s + 1] + 1
+        q = q + 1
+    }
+    i = 0
+    while i < n {
+        fs[i + 1] = fs[i + 1] + fs[i]
+        i = i + 1
+    }
+    q = 0
+    while q < t * 3 {
+        s = sh[indices[q]]
+        fi[fs[s] + fill[s]] = q / 3
+        fill[s] = fill[s] + 1
+        q = q + 1
+    }
+    i = 0
+    while i < n {
+        fill[i] = 0
+        i = i + 1
+    }
+    // Each vertex's smoothing group's faces' normal at rest.
+    fn_ = f32s(d, faces)
+    i = 0
+    while i < n {
+        g = face_normal(d, indices, i, r, null)
+        fn_[i * 3] = g.x as f32
+        fn_[i * 3 + 1] = g.y as f32
+        fn_[i * 3 + 2] = g.z as f32
+        i = i + 1
+    }
+    return d
+}
+
+cube_root(x: float) -> float {
+    if x <= 0.0 { return 0.0 }
+    // Newton's steps from a guess of the right size.
+    y = x
+    if y > 1.0 { y = x / 3.0 + 0.5 } else { y = 1.0 }
+    k = 0
+    while k < 60 {
+        y = y - (y * y * y - x) / (3.0 * y * y)
+        k = k + 1
+    }
+    return y
+}
+
+cell_index(d: *Dents, v: float, origin: float, count: int) -> int {
+    c = floor((v - origin) / d.cell) as int
+    if c < 0 { return 0 }
+    if c >= count { return count - 1 }
+    return c
+}
+
+cell_of(d: *Dents, x: float, y: float, z: float) -> int {
+    return (cell_index(d, z, d.origin_z, d.cells_z) * d.cells_y + cell_index(d, y, d.origin_y, d.cells_y)) * d.cells_x +
+           cell_index(d, x, d.origin_x, d.cells_x)
+}
+
+// The area-weighted normal of vertex v's smoothing group's triangles at its
+// position -- those whose corner there has v's authored normal -- from the
+// positions `r` plus `off` (null: rest), unit length; zero where it has none.
+face_normal(d: *Dents, indices: int[], v: int, r: f32[], off: f32[]) -> Vec3 {
+    fs = ints(d, d.face_starts)
+    fi = ints(d, d.face_items)
+    sh = ints(d, d.shared)
+    nr = f32s(d, d.normals)
+    s = sh[v]
+    sum = core.vec3(0.0, 0.0, 0.0)
+    j = fs[s]
+    while j < fs[s + 1] {
+        tri = fi[j]
+        corner = indices[tri * 3]
+        if sh[corner] != s { corner = indices[tri * 3 + 1] }
+        if sh[corner] != s { corner = indices[tri * 3 + 2] }
+        if smooth_with(nr, corner, v) {
+            a = at(indices[tri * 3], r, off)
+            b = at(indices[tri * 3 + 1], r, off)
+            c = at(indices[tri * 3 + 2], r, off)
+            sum = core.v3_add(sum, core.v3_cross(core.v3_sub(b, a), core.v3_sub(c, a)))
+        }
+        j = j + 1
+    }
+    l = core.v3_len(sum)
+    if l <= 0.0 { return core.vec3(0.0, 0.0, 0.0) }
+    return core.v3_mul(sum, 1.0 / l)
+}
+
+// Whether vertices a and b at one position are smoothed together: their
+// authored normals one, within the rounding a mesh's export leaves (a
+// degree). A hard edge's sides are tens of degrees apart.
+smooth_with(nr: f32[], a: int, b: int) -> bool {
+    if a == b { return true }
+    c = (nr[a * 3] * nr[b * 3] + nr[a * 3 + 1] * nr[b * 3 + 1] + nr[a * 3 + 2] * nr[b * 3 + 2]) as float
+    return c > 0.99985
+}
+
+// Vertex v where the mesh has it: its rest plus its offset, summed in single
+// precision as the mesh holds it.
+at(v: int, r: f32[], off: f32[]) -> Vec3 {
+    if off == null { return core.vec3(r[v * 3] as float, r[v * 3 + 1] as float, r[v * 3 + 2] as float) }
+    return core.vec3((r[v * 3] + off[v * 3]) as float, (r[v * 3 + 1] + off[v * 3 + 1]) as float,
+                     (r[v * 3 + 2] + off[v * 3 + 2]) as float)
+}
+
+// The model's state for its mesh, made at the first need; null for a model
+// that has no mesh to dent, or is drawn as instances. A mesh several models
+// draw (core.model_share_mesh: a glTF file's, every figure of it) is never
+// changed in place: the model dented is given a copy of its own first, so
+// the others stay whole.
+dents_of(m: *Model) -> *Dents {
+    if m == null || m.mesh == null || m.is_instanced { return null }
+    if core.model_mesh_users(m) > 1 { core.model_set_mesh(m, geometry.mesh_clone(m.mesh)) }
+    if m.dents == null || (m.dents as *Dents).vertices != geometry.mesh_vertex_count(m.mesh) {
+        if m.dents != null { free(m.dents) }
+        m.dents = state_for(m.mesh) as ptr
+    }
+    return m.dents as *Dents
+}
+
+shadow_dents_of(m: *Model) -> *Dents {
+    if m == null || m.shadow_mesh == null { return null }
+    if m.shadow_dents == null || (m.shadow_dents as *Dents).vertices != geometry.mesh_vertex_count(m.shadow_mesh) {
+        if m.shadow_dents != null { free(m.shadow_dents) }
+        m.shadow_dents = state_for(m.shadow_mesh) as ptr
+        if m.shadow_dents != null && m.dents != null { (m.shadow_dents as *Dents).most = (m.dents as *Dents).most }
+    }
+    return m.shadow_dents as *Dents
+}
+
+// --- an impact --------------------------------------------------------------------
+
+// What an impact is, in the model's own space: its point, its push (the
+// direction times the depth), and how a model-space difference measures in
+// metres (the model's scale on each axis; 1 for impact_local).
+struct Press {
+    px: float
+    py: float
+    pz: float
+    dx: float
+    dy: float
+    dz: float
+    sx: float
+    sy: float
+    sz: float
+    radius: float
+    profile: int
+}
+
+// An impact at `point` in the world, pushing along `direction` by `depth`
+// metres at the point and less out to `radius` metres by `profile`. Answers
+// how many vertices moved. Pressed into the shadow mesh as well, where the
+// model has one.
+impact(m: *Model, point: Vec3, direction: Vec3, depth: float, radius: float, profile: int) -> int {
+    if m == null || radius <= 0.0 || depth == 0.0 { return 0 }
+    // The world as the model's matrix makes it: T R S, no shear.
+    back = core.quat_conjugate(m.world_rotation)
+    s = m.world_scale
+    if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 { return 0 }
+    rel = core.quat_apply(back, core.v3_sub(point, m.world_position))
+    push = core.quat_apply(back, core.v3_mul(core.v3_normalize(direction), depth))
+    p = Press { px: rel.x / s.x, py: rel.y / s.y, pz: rel.z / s.z, dx: push.x / s.x, dy: push.y / s.y, dz: push.z / s.z,
+                sx: abs(s.x), sy: abs(s.y), sz: abs(s.z), radius: radius, profile: profile }
+    return press_model(m, &p)
+}
+
+// The same, in the model's own space: its bind space where it is skinned,
+// its point, direction, depth and radius in the model's own units.
+impact_local(m: *Model, point: Vec3, direction: Vec3, depth: float, radius: float, profile: int) -> int {
+    if m == null || radius <= 0.0 || depth == 0.0 { return 0 }
+    push = core.v3_mul(core.v3_normalize(direction), depth)
+    p = Press { px: point.x, py: point.y, pz: point.z, dx: push.x, dy: push.y, dz: push.z,
+                sx: 1.0, sy: 1.0, sz: 1.0, radius: radius, profile: profile }
+    return press_model(m, &p)
+}
+
+abs(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+press_model(m: *Model, p: *Press) -> int {
+    d = dents_of(m)
+    if d == null { return 0 }
+    moved = press(d, m.mesh, p)
+    sd = shadow_dents_of(m)
+    if sd != null { press(sd, m.shadow_mesh, p) }
+    if moved > 0 { core.model_recalculate_bounds(m) }
+    return moved
+}
+
+// The impact pressed into one mesh; how many of its vertices moved.
+press(d: *Dents, mesh: ptr, p: *Press) -> int {
+    r = f32s(d, d.rest)
+    off = f32s(d, d.offsets)
+    lim = f32s(d, d.limits)
+    st = ints(d, d.starts)
+    it = ints(d, d.items)
+    d.stamp = d.stamp + 1
+
+    // The vertices that may be in reach: where they rest within the radius,
+    // in the model's units at its narrowest scale, and the deepest any has
+    // moved since.
+    narrow = p.sx
+    if p.sy < narrow { narrow = p.sy }
+    if p.sz < narrow { narrow = p.sz }
+    reach = p.radius / narrow + d.deepest
+    x0 = cell_index(d, p.px - reach, d.origin_x, d.cells_x)
+    x1 = cell_index(d, p.px + reach, d.origin_x, d.cells_x)
+    y0 = cell_index(d, p.py - reach, d.origin_y, d.cells_y)
+    y1 = cell_index(d, p.py + reach, d.origin_y, d.cells_y)
+    z0 = cell_index(d, p.pz - reach, d.origin_z, d.cells_z)
+    z1 = cell_index(d, p.pz + reach, d.origin_z, d.cells_z)
+    // A vertex in reach of an impact past the grid's last cell is in it.
+    count = 0
+    ring = ints(d, d.ring)
+    cz = z0
+    while cz <= z1 {
+        cy = y0
+        while cy <= y1 {
+            cx = x0
+            while cx <= x1 {
+                c = (cz * d.cells_y + cy) * d.cells_x + cx
+                j = st[c]
+                while j < st[c + 1] {
+                    v = it[j]
+                    if push_vertex(d, p, v, r, off, lim) {
+                        ring[count] = v
+                        count = count + 1
+                    }
+                    j = j + 1
+                }
+                cx = cx + 1
+            }
+            cy = cy + 1
+        }
+        cz = cz + 1
+    }
+    if count == 0 { return 0 }
+
+    // The positions written; the deepest measured again only where a vertex
+    // that was it has been drawn back by its own cap.
+    i = 0
+    while i < count {
+        v = ring[i]
+        geometry.mesh_set_pos(mesh, v, (r[v * 3] + off[v * 3]) as float, (r[v * 3 + 1] + off[v * 3 + 1]) as float,
+                              (r[v * 3 + 2] + off[v * 3 + 2]) as float)
+        i = i + 1
+    }
+    if d.shrunk != 0 { tally(d) }
+    turn_normals(d, mesh, count)
+    return count
+}
+
+// One vertex pushed by the impact, capped; whether it moved.
+push_vertex(d: *Dents, p: *Press, v: int, r: f32[], off: f32[], lim: f32[]) -> bool {
+    ox = off[v * 3] as float
+    oy = off[v * 3 + 1] as float
+    oz = off[v * 3 + 2] as float
+    // Where it is now, from the impact, in metres.
+    ax = ((r[v * 3] as float) + ox - p.px) * p.sx
+    ay = ((r[v * 3 + 1] as float) + oy - p.py) * p.sy
+    az = ((r[v * 3 + 2] as float) + oz - p.pz) * p.sz
+    dist = sqrt(ax * ax + ay * ay + az * az)
+    w = weight(p.profile, dist / p.radius)
+    if w <= 0.0 { return false }
+    nx = ox + p.dx * w
+    ny = oy + p.dy * w
+    nz = oz + p.dz * w
+    most = lim[v] as float
+    if most <= 0.0 { most = d.most }
+    if most > 0.0 {
+        l = sqrt(nx * nx + ny * ny + nz * nz)
+        if l > most {
+            k = most / l
+            nx = nx * k
+            ny = ny * k
+            nz = nz * k
+        }
+    }
+    // Moved only where the mesh's own single precision moves: a push of the
+    // falloff's last whisper at the radius, or one the cap takes back whole,
+    // leaves the vertex as it was.
+    fx = nx as f32
+    fy = ny as f32
+    fz = nz as f32
+    if r[v * 3] + fx == r[v * 3] + off[v * 3] && r[v * 3 + 1] + fy == r[v * 3 + 1] + off[v * 3 + 1] &&
+       r[v * 3 + 2] + fz == r[v * 3 + 2] + off[v * 3 + 2] {
+        return false
+    }
+    off[v * 3] = fx
+    off[v * 3 + 1] = fy
+    off[v * 3 + 2] = fz
+    // The count and the deepest kept as it goes: an impact costs its own
+    // vertices, not the mesh's.
+    was = length(ox, oy, oz)
+    now = length(fx as float, fy as float, fz as float)
+    if was == 0.0 && now > 0.0 { d.moved = d.moved + 1 }
+    if was > 0.0 && now == 0.0 { d.moved = d.moved - 1 }
+    if now > d.deepest { d.deepest = now }
+    if now < was && was >= d.deepest { d.shrunk = 1 }
+    return true
+}
+
+// An offset's length, measured one way wherever it is compared.
+length(x: float, y: float, z: float) -> float { return sqrt(x * x + y * y + z * z) }
+
+// The deepest offset and how many vertices are off their rest.
+tally(d: *Dents) {
+    off = f32s(d, d.offsets)
+    deepest = 0.0
+    moved = 0
+    i = 0
+    while i < d.vertices {
+        x = off[i * 3] as float
+        y = off[i * 3 + 1] as float
+        z = off[i * 3 + 2] as float
+        l = length(x, y, z)
+        if l > 0.0 {
+            moved = moved + 1
+            if l > deepest { deepest = l }
+        }
+        i = i + 1
+    }
+    d.deepest = deepest
+    d.moved = moved
+    d.shrunk = 0
+}
+
+// The normals where the surface moved: every shared position on a triangle
+// with a vertex moved this impact (marked with the stamp; `count` of them in
+// the ring), each of its vertices' authored normals turned by how its faces
+// turned.
+turn_normals(d: *Dents, mesh: ptr, count: int) {
+    indices = geometry.mesh_index_data(mesh) as int[]
+    sh = ints(d, d.shared)
+    fs = ints(d, d.face_starts)
+    fi = ints(d, d.face_items)
+    rm = ints(d, d.ring_marks)
+    ring = ints(d, d.ring)
+    stamp = d.stamp
+    // The moved vertices' positions, then every position on their faces: the
+    // ring grows behind the moved, which are read first.
+    positions = ints(d, d.marks)
+    found = 0
+    i = 0
+    while i < count {
+        s = sh[ring[i]]
+        j = fs[s]
+        while j < fs[s + 1] {
+            tri = fi[j]
+            k = 0
+            while k < 3 {
+                q = sh[indices[tri * 3 + k]]
+                if rm[q] != stamp {
+                    rm[q] = stamp
+                    positions[found] = q
+                    found = found + 1
+                }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < found {
+        turn_position(d, mesh, indices, positions[i])
+        i = i + 1
+    }
+}
+
+// Every vertex at shared position `s`: its authored normal turned from its
+// smoothing group's faces' rest normal to their normal now.
+turn_position(d: *Dents, mesh: ptr, indices: int[], s: int) {
+    r = f32s(d, d.rest)
+    off = f32s(d, d.offsets)
+    fr = f32s(d, d.faces)
+    nr = f32s(d, d.normals)
+    ms = ints(d, d.member_starts)
+    mb = ints(d, d.members)
+    j = ms[s]
+    while j < ms[s + 1] {
+        v = mb[j]
+        was = core.vec3(fr[v * 3] as float, fr[v * 3 + 1] as float, fr[v * 3 + 2] as float)
+        turn = turn_between(was, face_normal(d, indices, v, r, off))
+        authored = core.vec3(nr[v * 3] as float, nr[v * 3 + 1] as float, nr[v * 3 + 2] as float)
+        n = core.v3_normalize(core.quat_apply(turn, authored))
+        geometry.mesh_set_normal(mesh, v, n.x, n.y, n.z)
+        j = j + 1
+    }
+}
+
+// The shortest rotation taking unit `a` to unit `b`; none where either is
+// zero or they are opposite (a face turned inside out has no one rotation).
+turn_between(a: Vec3, b: Vec3) -> Quat {
+    c = core.v3_dot(a, b)
+    if core.v3_len_sq(a) == 0.0 || core.v3_len_sq(b) == 0.0 || c < 0.0 - 0.9999 { return core.quat(0.0, 0.0, 0.0, 1.0) }
+    x = core.v3_cross(a, b)
+    q = core.quat(x.x, x.y, x.z, 1.0 + c)
+    l = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    return core.quat(q.x / l, q.y / l, q.z / l, q.w / l)
+}
+
+// --- limits, reading, saving -----------------------------------------------------
+
+// No vertex of the model goes further than `depth` from its rest, in the
+// model's own units (metres at scale 1); 0 for no limit.
+set_most(m: *Model, depth: float) {
+    d = dents_of(m)
+    if d == null { return }
+    d.most = depth
+    sd = shadow_dents_of(m)
+    if sd != null { sd.most = depth }
+}
+
+most(m: *Model) -> float {
+    if m == null || m.dents == null { return 0.0 }
+    return (m.dents as *Dents).most
+}
+
+// Vertex i's own limit, over the model's: a panel's edge held where it meets
+// a frame, a nose allowed further than its sides. 0 gives it the model's.
+// Every vertex at its position takes it, so a seam held on one side is held
+// on the other and does not open.
+set_vertex_most(m: *Model, i: int, depth: float) {
+    d = dents_of(m)
+    if d == null || i < 0 || i >= d.vertices { return }
+    lim = f32s(d, d.limits)
+    ms = ints(d, d.member_starts)
+    mb = ints(d, d.members)
+    s = (ints(d, d.shared))[i]
+    j = ms[s]
+    while j < ms[s + 1] {
+        lim[mb[j]] = depth as f32
+        j = j + 1
+    }
+}
+
+// Whether any vertex of the model is off its rest.
+dented(m: *Model) -> bool { return moved(m) > 0 }
+
+// How many of its vertices are.
+moved(m: *Model) -> int {
+    if m == null || m.dents == null { return 0 }
+    return (m.dents as *Dents).moved
+}
+
+// How far the deepest is from its rest, in the model's units.
+deepest(m: *Model) -> float {
+    if m == null || m.dents == null { return 0.0 }
+    return (m.dents as *Dents).deepest
+}
+
+// Vertex i's offset from its rest, in the model's own space.
+offset(m: *Model, i: int) -> Vec3 {
+    if m == null || m.dents == null { return core.vec3(0.0, 0.0, 0.0) }
+    d = m.dents as *Dents
+    if i < 0 || i >= d.vertices { return core.vec3(0.0, 0.0, 0.0) }
+    off = f32s(d, d.offsets)
+    return core.vec3(off[i * 3] as float, off[i * 3 + 1] as float, off[i * 3 + 2] as float)
+}
+
+// Every dent taken out: the mesh as it was before the first, and its shadow
+// mesh.
+reset(m: *Model) {
+    if m == null { return }
+    if m.dents != null { restore(m.dents as *Dents, m.mesh) }
+    if m.shadow_dents != null { restore(m.shadow_dents as *Dents, m.shadow_mesh) }
+    core.model_recalculate_bounds(m)
+}
+
+restore(d: *Dents, mesh: ptr) {
+    r = f32s(d, d.rest)
+    nr = f32s(d, d.normals)
+    off = f32s(d, d.offsets)
+    i = 0
+    while i < d.vertices {
+        if off[i * 3] != (0.0 as f32) || off[i * 3 + 1] != (0.0 as f32) || off[i * 3 + 2] != (0.0 as f32) {
+            geometry.mesh_set_pos(mesh, i, r[i * 3] as float, r[i * 3 + 1] as float, r[i * 3 + 2] as float)
+            off[i * 3] = 0.0 as f32
+            off[i * 3 + 1] = 0.0 as f32
+            off[i * 3 + 2] = 0.0 as f32
+        }
+        geometry.mesh_set_normal(mesh, i, nr[i * 3] as float, nr[i * 3 + 1] as float, nr[i * 3 + 2] as float)
+        i = i + 1
+    }
+    d.deepest = 0.0
+    d.moved = 0
+    d.shrunk = 0
+}
+
+// The model's dents as bytes, for a game's save, and how many: the vertices
+// off their rest and their offsets, of the mesh and then of its shadow mesh.
+// The caller frees them. Null and 0 for a model with none.
+save(m: *Model) -> (ptr, int) {
+    if m == null || m.dents == null { return null, 0 }
+    d = m.dents as *Dents
+    sd = null as *Dents
+    if m.shadow_dents != null { sd = m.shadow_dents as *Dents }
+    words = 2 + section_words(d) + section_words(sd)
+    out = calloc(words, 4)
+    w = out as uint32[]
+    w[0] = MAGIC as uint32
+    w[1] = 1 as uint32
+    at = 2
+    at = write_section(d, out, at)
+    at = write_section(sd, out, at)
+    return out, words * 4
+}
+
+section_words(d: *Dents) -> int {
+    if d == null { return 2 }
+    return 2 + d.moved * 4
+}
+
+// A section: its vertex count, how many records, then each moved vertex's
+// index and offset.
+write_section(d: *Dents, out: ptr, at: int) -> int {
+    w = out as uint32[]
+    f = out as f32[]
+    if d == null {
+        w[at] = 0 as uint32
+        w[at + 1] = 0 as uint32
+        return at + 2
+    }
+    w[at] = d.vertices as uint32
+    w[at + 1] = d.moved as uint32
+    at = at + 2
+    off = f32s(d, d.offsets)
+    i = 0
+    while i < d.vertices {
+        if off[i * 3] != (0.0 as f32) || off[i * 3 + 1] != (0.0 as f32) || off[i * 3 + 2] != (0.0 as f32) {
+            w[at] = i as uint32
+            f[at + 1] = off[i * 3]
+            f[at + 2] = off[i * 3 + 1]
+            f[at + 3] = off[i * 3 + 2]
+            at = at + 4
+        }
+        i = i + 1
+    }
+    return at
+}
+
+// The dents `save` made put back on the model, over whatever it has now.
+// False, and the model left as it was, when the bytes are not a save of
+// this model's meshes (another vertex count, cut short, not a save).
+load(m: *Model, data: ptr, bytes: int) -> bool {
+    if m == null || data == null || bytes < 24 || bytes % 4 != 0 { return false }
+    w = data as uint32[]
+    words = bytes / 4
+    if w[0] as int != MAGIC || w[1] as int != 1 { return false }
+    // Checked whole before anything is written: the mesh's section, then the
+    // shadow mesh's (an empty one where the save had none), ending the bytes.
+    at = 2
+    shadow_at = check_section(data, words, at, geometry.mesh_vertex_count(m.mesh))
+    if shadow_at < 0 || shadow_at + 2 > words { return false }
+    has_shadow = w[shadow_at] as int != 0 || w[shadow_at + 1] as int != 0
+    end = shadow_at + 2
+    if has_shadow {
+        if m.shadow_mesh == null { return false }
+        end = check_section(data, words, shadow_at, geometry.mesh_vertex_count(m.shadow_mesh))
+    }
+    if end != words { return false }
+    d = dents_of(m)
+    if d == null { return false }
+    restore(d, m.mesh)
+    read_section(d, m.mesh, data, at)
+    // The shadow mesh as the save had it: dented as it was, or whole.
+    if m.shadow_dents != null { restore(m.shadow_dents as *Dents, m.shadow_mesh) }
+    if has_shadow {
+        sd = shadow_dents_of(m)
+        if sd != null { read_section(sd, m.shadow_mesh, data, shadow_at) }
+    }
+    core.model_recalculate_bounds(m)
+    return true
+}
+
+// Where the section after the one at `at` begins, -1 where this one does not
+// fit `words` or is not of `vertices` vertices.
+check_section(data: ptr, words: int, at: int, vertices: int) -> int {
+    w = data as uint32[]
+    if at + 2 > words { return 0 - 1 }
+    if w[at] as int != vertices { return 0 - 1 }
+    records = w[at + 1] as int
+    if records < 0 || records > vertices || at + 2 + records * 4 > words { return 0 - 1 }
+    k = 0
+    while k < records {
+        if w[at + 2 + k * 4] as int >= vertices { return 0 - 1 }
+        k = k + 1
+    }
+    return at + 2 + records * 4
+}
+
+read_section(d: *Dents, mesh: ptr, data: ptr, at: int) {
+    w = data as uint32[]
+    f = data as f32[]
+    records = w[at + 1] as int
+    r = f32s(d, d.rest)
+    off = f32s(d, d.offsets)
+    ring = ints(d, d.ring)
+    d.stamp = d.stamp + 1
+    k = 0
+    while k < records {
+        v = w[at + 2 + k * 4] as int
+        off[v * 3] = f[at + 3 + k * 4]
+        off[v * 3 + 1] = f[at + 4 + k * 4]
+        off[v * 3 + 2] = f[at + 5 + k * 4]
+        geometry.mesh_set_pos(mesh, v, (r[v * 3] + off[v * 3]) as float, (r[v * 3 + 1] + off[v * 3 + 1]) as float,
+                              (r[v * 3 + 2] + off[v * 3 + 2]) as float)
+        ring[k] = v
+        k = k + 1
+    }
+    tally(d)
+    turn_normals(d, mesh, records)
+}
