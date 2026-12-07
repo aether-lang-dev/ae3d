@@ -581,6 +581,16 @@ to its cell. A probe a quarter of whose rays met backs is off, and moves
 out through the nearest back; one nearer a face than 15% of its spacing
 moves toward the open side, never past its cell's 45%.
 
+Light that changes at a stroke is learned at once, not eased into: the next
+frame traces every probe and keeps none of what it held. A new environment
+map, or the map turned or brightened (#1168), does it; so does the
+directional light (#1155) when its radiance halves or doubles, is put out or
+lit, or the sun turns more than 30 degrees, in one frame. A time of day
+turning the sun a fraction of a degree a frame, or a cloud dimming it a
+little, eases in as before. Cut to night, the probes were the day's light for
+hundreds of frames, and the agent's explanation of a model the night left
+dark read it as lit.
+
 The lit shader reads the eight probes round a point, at the point moved off
 the surface toward its normal and the eye: trilinear, each weighed by
 whether it faces the surface and whether, by its distances, it can see it
