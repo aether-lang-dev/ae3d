@@ -21,21 +21,24 @@ import std.heap
 import std.list
 import std.string
 import ae3d.core
+import ae3d.morph
 import ae3d.skin
 
 exports (
     Rig, FLOATS,
     ROOT, PELVIS, SPINE_01, SPINE_02, SPINE_03, NECK, HEAD,
     CLAVICLE_L, UPPERARM_L, LOWERARM_L, HAND_L, CLAVICLE_R, UPPERARM_R, LOWERARM_R, HAND_R,
-    THIGH_L, CALF_L, FOOT_L, BALL_L, THIGH_R, CALF_R, FOOT_R, BALL_R, FINGERS, SLOTS,
-    SCHEME_NONE, SCHEME_UE5, SCHEME_RIGIFY, SCHEME_MIXAMO, SCHEME_BVH, SCHEME_QUATERNIUS, SCHEME_ASF,
-    of_skeleton, of_joints, rig_free, count, name, parent, find, joint, human, scheme, slot_name, skeleton, add_skin, flesh_extreme,
+    THIGH_L, CALF_L, FOOT_L, BALL_L, THIGH_R, CALF_R, FOOT_R, BALL_R, FINGERS, EYE_L, EYE_R, SLOTS,
+    SCHEME_NONE, SCHEME_UE5, SCHEME_RIGIFY, SCHEME_MIXAMO, SCHEME_BVH, SCHEME_QUATERNIUS, SCHEME_ASF, SCHEME_VROID, SCHEME_CMU, find_eye,
+    of_skeleton, of_joints, rig_free, count, name, parent, find, joint, human, scheme, slot_name, skeleton, add_skin, flesh_extreme, flesh_extremes,
     order, rest, base_model,
     new, release, copy, rest_pose, read, apply,
     translation, rotation, scale, set_translation, set_rotation, set_scale,
     blend, blend_weighted, difference, add, add_weighted,
-    world, local_rotation_of, mask, mask_free, subtree_contains, rest_world,
-    mirror, mirror_of, mirror_normal
+    world, world_under, world_path, drawn_between, unworld, local_rotation_of, mask, mask_free, subtree_contains, rest_world,
+    mirror, mirror_of, mirror_normal,
+    add_curve, add_morph_curves, curve_count, curve_name, find_curve, curve_mirror, curve_model, curve_target, size, curve, set_curve,
+    copy_curves, blend_curves, add_curves
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -72,7 +75,12 @@ const BALL_R = 22
 // middle, ring, pinky), phalanx 1 to 3, at FINGERS + side * 15 + finger * 3
 // + phalanx - 1.
 const FINGERS = 23
-const SLOTS = 53
+// The eyes after the fingers (#910): a joint each that turns the eyeball,
+// where the rig has them (a VRoid figure's J_Adj_L_FaceEye, Mixamo's
+// LeftEye, a MetaHuman's FACIAL_L_Eye), whatever naming the body is in.
+const EYE_L = 53
+const EYE_R = 54
+const SLOTS = 55
 
 const SCHEME_NONE = 0 - 1
 const SCHEME_UE5 = 0
@@ -90,8 +98,28 @@ const SCHEME_QUATERNIUS = 4
 // r* mirror; a joint at each bone's start (ae3d.bvh.load_asf). The hip
 // joints and lowerback are left out, their turn riding into what hangs
 // from them; its hands are a lump, a thumb and fingers, and map no finger.
+// The hand is lhand, the joint that flexes the palm (its dof rx rz, the
+// wrist's flexion and deviation): lwrist is the forearm's far part (a third
+// of its length), turning only about itself (its dof ry, the forearm's
+// pronation), and its turn rides into the hand that hangs from it. Mapped
+// to lwrist, a retargeted hand pointed straight on along the forearm
+// whatever the wrist did: CMU 140's face-down get-up pushed on the
+// mannequin's fingertips, the palm turned up off the floor, where the
+// actor's palm was flat on it (#1091).
 const SCHEME_ASF = 5
-const SCHEMES = 6
+// VRoid Studio's figures (VRM): J_Bip_C_Hips, J_Bip_C_Spine, J_Bip_C_Chest,
+// J_Bip_C_UpperChest, J_Bip_L_UpperArm... and the eyes J_Adj_L_FaceEye.
+const SCHEME_VROID = 6
+// The BVH conversion of CMU's database (Bruce Hahne's, cgspeed's amc2bvh):
+// the ASF layout renamed, LowerBack, Spine, Spine1, Neck, Neck1, Head,
+// LeftShoulder, LeftArm... LeftUpLeg, LeftLeg, LeftFoot, LeftToeBase. Its
+// slots are the ASF's bones (Spine1 the thorax, Neck and Neck1 the lower
+// and upper neck). Read as Mixamo's names, which it shares but for its
+// spine and neck, its lower neck was taken for the neck and spine_03 was
+// left with nothing, the upper neck's turn lost. Its hand is
+// LeftFingerBase, the ASF's lhand (LeftHand is lwrist, as SCHEME_ASF says).
+const SCHEME_CMU = 7
+const SCHEMES = 8
 
 struct Name {
     text: string
@@ -103,6 +131,9 @@ struct Rig {
     names: ptr                     // list of the joints' names, owned copies
     parents: ptr                   // int[count]: each joint's parent, -1 for a top joint
     order: ptr                     // int[count]: the joints, every parent before its children
+    below: ptr                     // int[count]: the joints depth first, each followed by every joint under it
+    below_at: ptr                  // int[count]: each joint's place in below (-1 under no top joint: a loop)
+    below_end: ptr                 // int[count]: one past the last place in below of the joints under it
     rest: ptr                      // float[count * FLOATS]: the rest pose, as the file left the joints
     human: ptr                     // int[SLOTS]: the joint in each humanoid slot, -1 when none
     scheme: int                    // the naming the humanoid map was read from
@@ -113,6 +144,20 @@ struct Rig {
     middle: Vec3                   // and a point on it
     skeleton: ptr                  // *Skeleton the rig was read from (of_skeleton), borrowed; null for one made of joints
     skins: ptr                     // list of *Skeleton over these same joints (a figure in parts has one a part), borrowed
+    // Curves (#910): numbers a pose carries after its joints, one each, that
+    // the pipeline samples, blends, adds and inertializes as it does the
+    // joints -- a face's morph target weights, as UE5's animation curves
+    // are -- each written at the frame's end to the model weight it drives.
+    curves: int
+    curve_list: ptr                // list of *Curve
+}
+
+// A curve's name (a morph target's), and the model and the morph target
+// whose weight it is (the model borrowed).
+struct Curve {
+    text: string
+    model: ptr
+    target: int
 }
 
 // --- the rig ------------------------------------------------------------------------------------
@@ -217,13 +262,121 @@ rig_free(r: *Rig) {
     free(r.joints)
     free(r.parents)
     free(r.order)
+    free(r.below)
+    free(r.below_at)
+    free(r.below_end)
     free(r.rest)
     free(r.human)
     free(r.mirrors)
     free(r.rest_worlds)
     if r.skins != null { list.free(r.skins) }
+    if r.curve_list != null {
+        i = 0
+        while i < list.size(r.curve_list) {
+            cv = list.get_raw(r.curve_list, i) as *Curve
+            string.free(cv.text)
+            heap.free(cv)
+            i = i + 1
+        }
+        list.free(r.curve_list)
+    }
     heap.free(r)
 }
+
+// --- curves (#910) --------------------------------------------------------------------------------
+
+// A curve added after the joints: `name`, driving morph target `target` of
+// `model` (core.model_set_morph_weight; its driver's, where it draws by
+// one). Its rest value is the weight as it stands. Its index among the
+// curves. Curves go on before any pose, take or animator is made for the
+// rig: they make every pose longer.
+add_curve(r: *Rig, curve_name: string, model: @keep ptr, target: int) -> int {
+    if r.curve_list == null { r.curve_list = list.new() }
+    cv = heap.new(Curve)
+    cv.text = string.copy(curve_name)
+    cv.model = model
+    cv.target = target
+    list.add_raw(r.curve_list, cv as ptr)
+    joints = r.count * FLOATS
+    grown = calloc(joints + r.curves + 2, 8)
+    old = r.rest as float[]
+    now = grown as float[]
+    i = 0
+    while i < joints + r.curves {
+        now[i] = old[i]
+        i = i + 1
+    }
+    now[joints + r.curves] = core.model_morph_weight(model as *Model, target)
+    free(r.rest)
+    r.rest = grown
+    r.curves = r.curves + 1
+    return r.curves - 1
+}
+
+// A curve for each morph target of `m` (named as the targets are), driving
+// the weights `m` draws by: its driver's where it has one. The first's
+// index, -1 for a model with none.
+add_morph_curves(r: *Rig, m: *Model) -> int {
+    if m == null || m.morph == null { return 0 - 1 }
+    owner = m
+    if m.morph_driver != null { owner = m.morph_driver as *Model }
+    s = m.morph as *MorphSet
+    first = 0 - 1
+    t = 0
+    while t < morph.count(s) {
+        c = add_curve(r, morph.name(s, t), owner as ptr, t)
+        if first < 0 { first = c }
+        t = t + 1
+    }
+    return first
+}
+
+curve_count(r: *Rig) -> int { return r.curves }
+
+curve_name(r: *Rig, c: int) -> string {
+    if c < 0 || c >= r.curves { return "" }
+    return (list.get_raw(r.curve_list, c) as *Curve).text
+}
+
+// The curve of that name, -1 for none.
+find_curve(r: *Rig, wanted: string) -> int {
+    c = 0
+    while c < r.curves {
+        if curve_name(r, c) == wanted { return c }
+        c = c + 1
+    }
+    return 0 - 1
+}
+
+// The curve on the other side of the face from curve `c` (eyeBlinkLeft's
+// is eyeBlinkRight, mouth_smile_L's mouth_smile_R), itself on the middle.
+curve_mirror(r: *Rig, c: int) -> int {
+    other = swapped_side(curve_name(r, c))
+    found = c
+    if string.length(other) > 0 {
+        k = find_curve(r, other)
+        if k >= 0 { found = k }
+    }
+    string.free(other)
+    return found
+}
+
+curve_model(r: *Rig, c: int) -> *Model {
+    if c < 0 || c >= r.curves { return null }
+    return (list.get_raw(r.curve_list, c) as *Curve).model as *Model
+}
+
+curve_target(r: *Rig, c: int) -> int {
+    if c < 0 || c >= r.curves { return 0 - 1 }
+    return (list.get_raw(r.curve_list, c) as *Curve).target
+}
+
+// How many numbers a pose of the rig is: its joints' and its curves'.
+size(r: *Rig) -> int { return r.count * FLOATS + r.curves }
+
+curve(r: *Rig, p: ptr, c: int) -> float { return (p as float[])[r.count * FLOATS + c] }
+
+set_curve(r: *Rig, p: ptr, c: int, value: float) { (p as float[])[r.count * FLOATS + c] = value }
 
 // The joints in an order that puts every parent before its children: a
 // joint's depth first, then its index. A skin need not list them so.
@@ -259,6 +412,68 @@ sort_parents_first(r: *Rig) {
         d = d + 1
     }
     free(depth as ptr)
+    sort_depth_first(r)
+}
+
+// The joints depth first (r.below), each joint's place there and the end of
+// the joints under it, for world_under: each top joint in index order, then
+// each joint's children in index order, each followed by its own. A joint
+// on a loop of parents, under no top joint, has no place.
+sort_depth_first(r: *Rig) {
+    n = r.count
+    parents = r.parents as int[]
+    order = r.order as int[]
+    r.below = calloc(n + 1, 4)
+    r.below_at = calloc(n + 1, 4)
+    r.below_end = calloc(n + 1, 4)
+    below = r.below as int[]
+    at = r.below_at as int[]
+    ends = r.below_end as int[]
+    sizes = calloc(n + 1, 4) as int[]
+    stack = calloc(n + 1, 4) as int[]
+    i = 0
+    while i < n {
+        at[i] = 0 - 1
+        ends[i] = 0 - 1
+        sizes[i] = 1
+        i = i + 1
+    }
+    // How many joints each one's subtree holds: children after parents in
+    // order, so summed from the deepest up.
+    k = n - 1
+    while k >= 0 {
+        j = order[k]
+        if parents[j] >= 0 { sizes[parents[j]] = sizes[parents[j]] + sizes[j] }
+        k = k - 1
+    }
+    placed = 0
+    top = 0
+    while top < n {
+        if parents[top] < 0 {
+            depth = 1
+            stack[0] = top
+            while depth > 0 && placed < n {
+                depth = depth - 1
+                j = stack[depth]
+                below[placed] = j
+                at[j] = placed
+                ends[j] = placed + sizes[j]
+                placed = placed + 1
+                // Children pushed last first, so the first comes off next.
+                c = n - 1
+                while c >= 0 {
+                    if parents[c] == j && depth < n {
+                        stack[depth] = c
+                        depth = depth + 1
+                    }
+                    c = c - 1
+                }
+            }
+        }
+        top = top + 1
+    }
+    free(sizes as ptr)
+    free(stack as ptr)
 }
 
 count(r: *Rig) -> int { return r.count }
@@ -317,6 +532,44 @@ flesh_extreme(r: *Rig, j: int, direction: Vec3) -> Extreme {
     return best
 }
 
+// The farthest points of that flesh along each of `n` directions (`dirs`,
+// x, y, z floats, the world's), as flesh_extreme finds each, into `out`
+// (x, y, z floats, the world's): over each skin's flesh once
+// (skin.skeleton_bone_points_near), not once a direction. False, and `out`
+// untouched, when no skin weights flesh to it.
+flesh_extremes(r: *Rig, j: int, dirs: float[], n: int, out: float[]) -> bool {
+    if r == null || r.skins == null || j < 0 || j >= r.count { return false }
+    found = false
+    i = 0
+    while i < list.size(r.skins) {
+        block, count = skin.skeleton_bone_points_near(list.get_raw(r.skins, i) as *Skeleton, j, core.vec3(0.0, 0.0, 0.0), 0.0 - 1.0)
+        if block != null {
+            pts = block as float[]
+            d = 0
+            while d < n {
+                best = 0.0
+                if found { best = out[d * 3] * dirs[d * 3] + out[d * 3 + 1] * dirs[d * 3 + 1] + out[d * 3 + 2] * dirs[d * 3 + 2] }
+                v = 0
+                while v < count {
+                    along = pts[v * 3] * dirs[d * 3] + pts[v * 3 + 1] * dirs[d * 3 + 1] + pts[v * 3 + 2] * dirs[d * 3 + 2]
+                    if (!found && v == 0) || along > best {
+                        best = along
+                        out[d * 3] = pts[v * 3]
+                        out[d * 3 + 1] = pts[v * 3 + 1]
+                        out[d * 3 + 2] = pts[v * 3 + 2]
+                    }
+                    v = v + 1
+                }
+                d = d + 1
+            }
+            if count > 0 { found = true }
+            free(block)
+        }
+        i = i + 1
+    }
+    return found
+}
+
 // The joint named `wanted`, or -1.
 find(r: *Rig, wanted: string) -> int {
     i = 0
@@ -338,7 +591,16 @@ human(r: *Rig, slot: int) -> int {
 // The name a slot's bone has in `scheme`, made for this call (the caller
 // frees it); "" where the scheme has no such bone.
 slot_name(sch: int, slot: int) -> string {
+    if slot >= EYE_L { return eye_name(sch, slot) }
     if slot >= FINGERS { return finger_name(sch, slot) }
+    if sch == SCHEME_VROID {
+        vroid = ["", "J_Bip_C_Hips", "J_Bip_C_Spine", "J_Bip_C_Chest", "J_Bip_C_UpperChest", "J_Bip_C_Neck", "J_Bip_C_Head",
+                 "J_Bip_L_Shoulder", "J_Bip_L_UpperArm", "J_Bip_L_LowerArm", "J_Bip_L_Hand",
+                 "J_Bip_R_Shoulder", "J_Bip_R_UpperArm", "J_Bip_R_LowerArm", "J_Bip_R_Hand",
+                 "J_Bip_L_UpperLeg", "J_Bip_L_LowerLeg", "J_Bip_L_Foot", "J_Bip_L_ToeBase",
+                 "J_Bip_R_UpperLeg", "J_Bip_R_LowerLeg", "J_Bip_R_Foot", "J_Bip_R_ToeBase"]
+        return string.copy(vroid[slot])
+    }
     if sch == SCHEME_UE5 {
         ue = ["root", "pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "head",
               "clavicle_l", "upperarm_l", "lowerarm_l", "hand_l", "clavicle_r", "upperarm_r", "lowerarm_r", "hand_r",
@@ -368,9 +630,15 @@ slot_name(sch: int, slot: int) -> string {
     }
     if sch == SCHEME_ASF {
         asf = ["", "root", "upperback", "thorax", "lowerneck", "upperneck", "head",
-               "lclavicle", "lhumerus", "lradius", "lwrist", "rclavicle", "rhumerus", "rradius", "rwrist",
+               "lclavicle", "lhumerus", "lradius", "lhand", "rclavicle", "rhumerus", "rradius", "rhand",
                "lfemur", "ltibia", "lfoot", "ltoes", "rfemur", "rtibia", "rfoot", "rtoes"]
         return string.copy(asf[slot])
+    }
+    if sch == SCHEME_CMU {
+        cmu = ["", "Hips", "Spine", "Spine1", "Neck", "Neck1", "Head",
+               "LeftShoulder", "LeftArm", "LeftForeArm", "LeftFingerBase", "RightShoulder", "RightArm", "RightForeArm", "RightFingerBase",
+               "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase", "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase"]
+        return string.copy(cmu[slot])
     }
     if sch == SCHEME_QUATERNIUS {
         quaternius = ["Root", "Hips", "Abdomen", "Torso", "Chest", "Neck", "Head",
@@ -379,6 +647,45 @@ slot_name(sch: int, slot: int) -> string {
         return string.copy(quaternius[slot])
     }
     return string.copy("")
+}
+
+// An eye's joint in naming `sch`: the scheme's own where it has one.
+// map_humanoid tries the other tools' names too (EYE_NAMES), since a head
+// is often rigged apart from its body.
+eye_name(sch: int, slot: int) -> string {
+    left = slot == EYE_L
+    if sch == SCHEME_VROID {
+        if left { return string.copy("J_Adj_L_FaceEye") }
+        return string.copy("J_Adj_R_FaceEye")
+    }
+    if sch == SCHEME_MIXAMO {
+        if left { return string.copy("LeftEye") }
+        return string.copy("RightEye")
+    }
+    if sch == SCHEME_UE5 {
+        if left { return string.copy("FACIAL_L_Eye") }
+        return string.copy("FACIAL_R_Eye")
+    }
+    if sch == SCHEME_RIGIFY {
+        if left { return string.copy("ORG-eye.L") }
+        return string.copy("ORG-eye.R")
+    }
+    if left { return string.copy("eye_l") }
+    return string.copy("eye_r")
+}
+
+// An eye's joint by any of the names the common tools give it, -1 for none.
+find_eye(r: *Rig, left: bool) -> int {
+    lefts = ["J_Adj_L_FaceEye", "LeftEye", "FACIAL_L_Eye", "ORG-eye.L", "DEF-eye.L", "eye.L", "eye_l", "Eye_L", "EyeLeft", "Eye.L", "L_Eye", "eye_L"]
+    rights = ["J_Adj_R_FaceEye", "RightEye", "FACIAL_R_Eye", "ORG-eye.R", "DEF-eye.R", "eye.R", "eye_r", "Eye_R", "EyeRight", "Eye.R", "R_Eye", "eye_R"]
+    k = 0
+    while k < 12 {
+        found = 0 - 1
+        if left { found = find_like(r, lefts[k]) } else { found = find_like(r, rights[k]) }
+        if found >= 0 { return found }
+        k = k + 1
+    }
+    return 0 - 1
 }
 
 finger_name(sch: int, slot: int) -> string {
@@ -404,6 +711,11 @@ finger_name(sch: int, slot: int) -> string {
         hand = "LeftHand"
         if side == 1 { hand = "RightHand" }
         out = string.concat(hand, string.concat(title[finger], number))
+    } else if sch == SCHEME_VROID {
+        vroid = ["Thumb", "Index", "Middle", "Ring", "Little"]
+        lr = "J_Bip_L_"
+        if side == 1 { lr = "J_Bip_R_" }
+        out = string.concat(lr, string.concat(vroid[finger], number))
     } else if sch == SCHEME_QUATERNIUS {
         // Thumb1.L, Index1.L... (the men's hands number from 2, and map in part).
         lr = ".L"
@@ -470,6 +782,8 @@ map_humanoid(r: *Rig) {
         }
         slot = slot + 1
     }
+    if human[EYE_L] < 0 { human[EYE_L] = find_eye(r, true) }
+    if human[EYE_R] < 0 { human[EYE_R] = find_eye(r, false) }
 }
 
 find_like(r: *Rig, wanted: string) -> int {
@@ -581,9 +895,15 @@ mirror(r: *Rig, p: ptr, out: ptr) {
         set_scale(flipped, c, scale(worlds, j))
         j = j + 1
     }
-    // Back into each joint's parent's frame.
+    // Back into each joint's parent's frame; each curve given to its other
+    // side's, as the joints are (eyeBlinkLeft's weight to eyeBlinkRight).
     parents = r.parents as int[]
-    local = calloc(n * FLOATS, 8)
+    local = calloc(size(r) + 1, 8)
+    k = 0
+    while k < r.curves {
+        set_curve(r, local, curve_mirror(r, k), curve(r, p, k))
+        k = k + 1
+    }
     c = 0
     while c < n {
         up = parents[c]
@@ -624,18 +944,31 @@ reflect_point(r: *Rig, x: Vec3) -> Vec3 {
 // --- poses ----------------------------------------------------------------------------------------
 
 new(r: *Rig) -> ptr {
-    p = calloc(r.count * FLOATS, 8)
+    p = calloc(size(r) + 1, 8)
     copy(r, r.rest, p)
     return p
 }
 
 release(p: ptr) { if p != null { free(p) } }
 
+// Joints and curves.
 copy(r: *Rig, from: ptr, to: ptr) {
     a = from as float[]
     b = to as float[]
     i = 0
-    while i < r.count * FLOATS {
+    while i < size(r) {
+        b[i] = a[i]
+        i = i + 1
+    }
+}
+
+// The curves alone, from `from` to `to`.
+copy_curves(r: *Rig, from: ptr, to: ptr) {
+    if r.curves == 0 || from == to { return }
+    a = from as float[]
+    b = to as float[]
+    i = r.count * FLOATS
+    while i < size(r) {
         b[i] = a[i]
         i = i + 1
     }
@@ -659,6 +992,11 @@ read(r: *Rig, out: ptr) {
         }
         i = i + 1
     }
+    c = 0
+    while c < r.curves {
+        set_curve(r, out, c, core.model_morph_weight(curve_model(r, c), curve_target(r, c)))
+        c = c + 1
+    }
 }
 
 copy_joint(from: ptr, to: ptr, j: int) {
@@ -674,18 +1012,22 @@ copy_joint(from: ptr, to: ptr, j: int) {
 // `p` written to the joints: the frame's one write. Nothing for a rig no
 // skin wears.
 apply(r: *Rig, p: ptr) {
+    // Parents first, each joint's matrix built once on its parent's new
+    // one: in the skin's order a child went before its parent, and was
+    // built again when the frame's transforms were brought up to date.
     joints = r.joints as ptr[]
-    i = 0
-    while i < r.count {
+    order = r.order as int[]
+    at = 0
+    while at < r.count {
+        i = order[at]
         m = joints[i] as *Model
-        if m != null {
-            t = translation(p, i)
-            s = scale(p, i)
-            core.model_set_position(m, t.x, t.y, t.z)
-            core.model_set_rotation(m, rotation(p, i))
-            core.model_set_scale(m, s.x, s.y, s.z)
-        }
-        i = i + 1
+        if m != null { core.model_set_transform(m, translation(p, i), rotation(p, i), scale(p, i)) }
+        at = at + 1
+    }
+    c = 0
+    while c < r.curves {
+        core.model_set_morph_weight(curve_model(r, c), curve_target(r, c), curve(r, p, c))
+        c = c + 1
     }
 }
 
@@ -745,16 +1087,41 @@ blend(r: *Rig, a: ptr, b: ptr, w: float, out: ptr) {
         blend_joint(a, b, j, w, out)
         j = j + 1
     }
+    blend_curves(r, a, b, w, out)
 }
 
 // As blend, each joint by `w` times its weight in `weights` (float[count], a
-// mask): an upper body played over the legs.
+// mask): an upper body played over the legs. The curves by `w`: a mask is
+// the body's.
 blend_weighted(r: *Rig, a: ptr, b: ptr, weights: ptr, w: float, out: ptr) {
     mw = weights as float[]
     j = 0
     while j < r.count {
         blend_joint(a, b, j, w * mw[j], out)
         j = j + 1
+    }
+    blend_curves(r, a, b, w, out)
+}
+
+// The curves lerped, `w` of the way from `a`'s to `b`'s, held at either end
+// as the joints are: a weight is a number, and a blend of two takes' is the
+// blend of their numbers.
+blend_curves(r: *Rig, a: ptr, b: ptr, w: float, out: ptr) {
+    if r.curves == 0 { return }
+    fa = a as float[]
+    fb = b as float[]
+    fo = out as float[]
+    at = r.count * FLOATS
+    k = 0
+    while k < r.curves {
+        if w <= 0.0 {
+            fo[at + k] = fa[at + k]
+        } else if w >= 1.0 {
+            fo[at + k] = fb[at + k]
+        } else {
+            fo[at + k] = fa[at + k] + (fb[at + k] - fa[at + k]) * w
+        }
+        k = k + 1
     }
 }
 
@@ -818,6 +1185,21 @@ difference(r: *Rig, p: ptr, base: ptr, out: ptr) {
         set_scale(out, j, core.vec3(ratio(ps.x, bs.x), ratio(ps.y, bs.y), ratio(ps.z, bs.z)))
         j = j + 1
     }
+    // A curve's difference is its number less the base's.
+    c = 0
+    while c < r.curves {
+        set_curve(r, out, c, curve(r, p, c) - curve(r, base, c))
+        c = c + 1
+    }
+}
+
+// `delta`'s curves laid `w` deep over `base`'s, into `out`.
+add_curves(r: *Rig, base: ptr, delta: ptr, w: float, out: ptr) {
+    c = 0
+    while c < r.curves {
+        set_curve(r, out, c, curve(r, base, c) + curve(r, delta, c) * w)
+        c = c + 1
+    }
 }
 
 ratio(a: float, b: float) -> float {
@@ -832,6 +1214,7 @@ add(r: *Rig, base: ptr, delta: ptr, w: float, out: ptr) {
         add_joint(base, delta, j, w, out)
         j = j + 1
     }
+    add_curves(r, base, delta, w, out)
 }
 
 add_weighted(r: *Rig, base: ptr, delta: ptr, weights: ptr, w: float, out: ptr) {
@@ -841,6 +1224,7 @@ add_weighted(r: *Rig, base: ptr, delta: ptr, weights: ptr, w: float, out: ptr) {
         add_joint(base, delta, j, w * mw[j], out)
         j = j + 1
     }
+    add_curves(r, base, delta, w, out)
 }
 
 add_joint(base: ptr, delta: ptr, j: int, w: float, out: ptr) {
@@ -865,20 +1249,128 @@ world(r: *Rig, p: ptr, out: ptr) {
     at = 0
     while at < r.count {
         j = order[at]
+        world_joint(p, out, j, parents[j])
+        at = at + 1
+    }
+}
+
+// Joint `j`'s transform in the rig's space from its parent `up`'s in `out`.
+world_joint(p: ptr, out: ptr, j: int, up: int) {
+    if up < 0 {
+        set_translation(out, j, translation(p, j))
+        set_rotation(out, j, rotation(p, j))
+        set_scale(out, j, scale(p, j))
+    } else {
+        ps = scale(out, up)
+        t = translation(p, j)
+        local = core.vec3(t.x * ps.x, t.y * ps.y, t.z * ps.z)
+        set_translation(out, j, core.v3_add(translation(out, up), core.quat_apply(rotation(out, up), local)))
+        set_rotation(out, j, core.quat_normalize(core.quat_mul(rotation(out, up), rotation(p, j))))
+        s = scale(p, j)
+        set_scale(out, j, core.vec3(s.x * ps.x, s.y * ps.y, s.z * ps.z))
+    }
+}
+
+
+// The pose drawn `alpha` of the way between two steps (#563, #1240), into
+// `out` (local): `before` and `now` are the steps' poses in the rig's space
+// (world), each drawn with the rig's base at its own place (`at0`, `turn0`,
+// `s0` and `at1`, `turn1`, `s1`), and the frame drawn with it at `at`,
+// `turn`, `s`. Each joint goes as the engine draws a model moved by the
+// steps (core.interp_apply): its place over the ground taken straight from
+// the one step's to the other's, its turn along the shorter way, its scale
+// straight; then put under its parent as the frame draws it. Blended joint
+// by joint in the rig's space instead, a pose the readers of the frame's
+// pose took (held items, meters) was not the one drawn: a planted foot,
+// still in the ground at both steps, slid with an object that moved 88 mm
+// in the step.
+drawn_between(r: *Rig, before: ptr, at0: Vec3, turn0: Quat, s0: Vec3, now: ptr, at1: Vec3, turn1: Quat, s1: Vec3, alpha: float, at: Vec3, turn: Quat, s: Vec3, out: ptr) {
+    order = r.order as int[]
+    back = core.quat_conjugate(turn)
+    // The frame's joints in the rig's space, made local once all are (unworld).
+    k = 0
+    while k < r.count {
+        j = order[k]
+        a = translation(before, j)
+        b = translation(now, j)
+        ga = core.v3_add(at0, core.quat_apply(turn0, core.vec3(a.x * s0.x, a.y * s0.y, a.z * s0.z)))
+        gb = core.v3_add(at1, core.quat_apply(turn1, core.vec3(b.x * s1.x, b.y * s1.y, b.z * s1.z)))
+        g = core.v3_add(ga, core.v3_mul(core.v3_sub(gb, ga), alpha))
+        v = core.quat_apply(back, core.v3_sub(g, at))
+        set_translation(out, j, core.vec3(v.x / s.x, v.y / s.y, v.z / s.z))
+        qa = core.quat_mul(turn0, rotation(before, j))
+        qb = core.quat_mul(turn1, rotation(now, j))
+        set_rotation(out, j, core.quat_normalize(core.quat_mul(back, core.quat_slerp(qa, qb, alpha))))
+        sa = scale(before, j)
+        sb = scale(now, j)
+        wa = core.vec3(sa.x * s0.x, sa.y * s0.y, sa.z * s0.z)
+        wb = core.vec3(sb.x * s1.x, sb.y * s1.y, sb.z * s1.z)
+        w = core.v3_add(wa, core.v3_mul(core.v3_sub(wb, wa), alpha))
+        set_scale(out, j, core.vec3(w.x / s.x, w.y / s.y, w.z / s.z))
+        k = k + 1
+    }
+    unworld(r, out)
+}
+
+// Pose `p`, given in the rig's space (world, as pose.world makes it), made
+// local in place: each joint under its parent, from the leaves up.
+unworld(r: *Rig, p: ptr) {
+    parents = r.parents as int[]
+    order = r.order as int[]
+    k = r.count - 1
+    while k >= 0 {
+        j = order[k]
         up = parents[j]
-        if up < 0 {
-            set_translation(out, j, translation(p, j))
-            set_rotation(out, j, rotation(p, j))
-            set_scale(out, j, scale(p, j))
-        } else {
-            ps = scale(out, up)
-            t = translation(p, j)
-            local = core.vec3(t.x * ps.x, t.y * ps.y, t.z * ps.z)
-            set_translation(out, j, core.v3_add(translation(out, up), core.quat_apply(rotation(out, up), local)))
-            set_rotation(out, j, core.quat_normalize(core.quat_mul(rotation(out, up), rotation(p, j))))
-            s = scale(p, j)
-            set_scale(out, j, core.vec3(s.x * ps.x, s.y * ps.y, s.z * ps.z))
+        if up >= 0 {
+            ps = scale(p, up)
+            uq = core.quat_conjugate(rotation(p, up))
+            d = core.quat_apply(uq, core.v3_sub(translation(p, j), translation(p, up)))
+            set_translation(p, j, core.vec3(d.x / ps.x, d.y / ps.y, d.z / ps.z))
+            set_rotation(p, j, core.quat_normalize(core.quat_mul(uq, rotation(p, j))))
+            js = scale(p, j)
+            set_scale(p, j, core.vec3(js.x / ps.x, js.y / ps.y, js.z / ps.z))
         }
+        k = k - 1
+    }
+}
+
+// The joints from `top` down to `j` (under it), each the parent of the
+// next, into `out` anew from `p`, the rest of `out` as it is: for a solver
+// that turns a chain joint by joint and reads only the joints below the one
+// it turned on the way to the last (a spine's to its chest), the rest made
+// anew once at its end (world_under). False, and nothing done, when `j` is
+// not `top` or under it.
+world_path(r: *Rig, p: ptr, out: ptr, top: int, j: int) -> bool {
+    if top < 0 || j < 0 || !subtree_contains(r, top, j) { return false }
+    world_down_to(r, p, out, top, j)
+    return true
+}
+
+world_down_to(r: *Rig, p: ptr, out: ptr, top: int, j: int) {
+    up = (r.parents as int[])[j]
+    if j != top && up >= 0 { world_down_to(r, p, out, top, up) }
+    world_joint(p, out, j, up)
+}
+
+// Joint `top` and every joint under it into `out` (world's layout) anew from
+// `p`, the rest of `out` as it is: what world gives, for a solver that has
+// changed only `top`'s and its children's local transforms since `out` was
+// last world's, `top`'s parent and everything above it unchanged. A hand's
+// fingers bent one joint at a time: the whole rig made anew after each, the
+// fingers of a held pistol cost about 17 us a hand a frame (#1099).
+world_under(r: *Rig, p: ptr, out: ptr, top: int) {
+    if top < 0 || top >= r.count { return }
+    at = (r.below_at as int[])[top]
+    if at < 0 {
+        world(r, p, out)
+        return
+    }
+    below = r.below as int[]
+    parents = r.parents as int[]
+    end = (r.below_end as int[])[top]
+    while at < end {
+        j = below[at]
+        world_joint(p, out, j, parents[j])
         at = at + 1
     }
 }

@@ -150,7 +150,7 @@ in_tier() {   # in_tier <tier>...: whether this run covers any of them
 }
 PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
     test_net_events test_net_fields test_net_handover test_net_horde
-    test_net_sight test_net_udp test_players test_agent test_agent_net
+    test_net_sight test_net_udp test_net_anim test_fdlibm test_players test_agent test_agent_net
     test_jobs test_assets test_obj_cache test_image_decode test_gltf
     test_loader test_scene_io test_font test_determinism test_gmath
     test_script"
@@ -161,7 +161,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_screen_stage test_volumetric_fog test_colour_grade test_clouds
+GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_parallax test_vertex_colour test_ground_layers test_screen_stage test_volumetric_fog test_colour_grade test_clouds
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -319,6 +319,16 @@ suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
     printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+}
+
+# The lines a suite asks the log to keep, passing or failing: each one
+# beginning "ci: ", the measure a check is held to beside its bound. A
+# failing suite's own lines are its FAIL lines and its last ones, and a
+# passing suite's none, so how near a bound a check sits was never in a
+# log: test_backend_parity's "two lights" failed two runs in three on
+# llvmpipe with nothing to say by how much (#1101).
+suite_notes() {   # suite_notes <output>
+    printf '%s\n' "$1" | grep -E '^ci: ' | sed 's/^ci: /        | /'
 }
 
 # A crash on a headless runner leaves only "died on signal 11". When the status
@@ -512,6 +522,21 @@ else
     sed "s/^/        /" /tmp/ae3d_docs.log | head -12
 fi
 
+step "docs/motion's code is its examples' code"
+# Every code block in docs/motion is a region of a program under
+# examples/docs, which the examples' step builds and runs (#1027): a block
+# with no program behind it, or one that drifted from its program, fails.
+./scripts/check_doc_examples.sh >/tmp/ae3d_doc_examples.log 2>&1
+doc_examples_status=$?
+if [ "$doc_examples_status" -eq 0 ]; then
+    pass "$(tail -1 /tmp/ae3d_doc_examples.log)"
+elif [ "$doc_examples_status" -ne 1 ]; then
+    skip "docs/motion's code" "$(head -1 /tmp/ae3d_doc_examples.log)"
+else
+    fail "docs/motion's code differs from examples/docs"
+    sed "s/^/        /" /tmp/ae3d_doc_examples.log | head -24
+fi
+
 # The Vulkan shaders are generated from the GLSL in src/ae3d/shaders, and
 # from the trees of the shaders written with `quote` (ae3d.shaders.fxaa), and
 # checked in. An edit to the GLSL without the generator run after it leaves
@@ -591,6 +616,19 @@ if [ "$(uname -s)" = "Darwin" ]; then
         fail "native/platform/metal_surface.m"
         sed 's/^/        /' /tmp/ae3d_cc.log | head -20
     fi
+fi
+
+# The motion modules retired onto the pipeline (#860, docs/animation-
+# pipeline.md, "The old modules: frozen") stay gone: nothing in the engine,
+# its tests, tools, examples or editor imports one again.
+if in_tier suites && first_shard; then
+step "retired motion modules stay retired"
+if git grep -nE '^import ae3d\.(idle|lookat|feet|locomotion)\b' -- src tests tools examples editor scripts benchmarks >/tmp/ae3d_retired.log 2>/dev/null; then
+    fail "an import of a retired motion module"
+    sed 's/^/        /' /tmp/ae3d_retired.log | head -10
+else
+    pass "no import of ae3d.idle, ae3d.lookat, ae3d.feet or ae3d.locomotion"
+fi
 fi
 
 # One runner is enough to say a module stopped compiling: the check is the
@@ -707,8 +745,12 @@ if in_tier suites leaks platform; then
 # A suite run on `backends` (vulkan, opengl or both: platform.backend_on)
 # and judged: passed, skipped for want of what it needs, or failed.
 run_suite() {   # run_suite <name> <backends>
+    run_started=$SECONDS
     output="$(AE3D_BACKENDS="$2" AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$1" 2>&1)"
     suite_status=$?
+    # What each run cost, for the slowest said after the suites (#1209): the
+    # build's costs are said with the builds, and the runs' were nowhere.
+    echo "$((SECONDS - run_started)) $1" >>"$BUILD_DIR/runs"
     if [ "$suite_status" -eq 124 ]; then
         fail "$1 (still running after ${RUN_LIMIT}s)"
         printf '%s\n' "$output" | sed 's/^/        /' | tail -10
@@ -742,6 +784,8 @@ fi
 export SUITE_CFLAGS=-O0
 build_together $SUITES
 unset SUITE_CFLAGS
+: >"$BUILD_DIR/runs"
+runs_started=$SECONDS
 for suite in $SUITES; do
     name="$(basename "$suite" .ae)"
     if ! built_ok "$name"; then
@@ -768,7 +812,13 @@ for suite in $SUITES; do
     else
         run_suite "$name" both
     fi
+    suite_notes "$output"
 done
+if [ -s "$BUILD_DIR/runs" ]; then
+    printf '        ran %d in %d s; slowest:' "$(wc -l <"$BUILD_DIR/runs")" "$((SECONDS - runs_started))"
+    sort -rn "$BUILD_DIR/runs" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
+    printf '\n'
+fi
 
 fi
 
@@ -819,6 +869,7 @@ for name in test_fog test_overlay test_hud_layout test_damage test_backend_parit
     else
         skip "$name under the layer" "$(printf '%s' "$output" | grep -m1 "SKIP" | sed 's/.*SKIP *//')"
     fi
+    suite_notes "$output"
 done
 reporting=0
 
@@ -871,9 +922,16 @@ fi
 # the eight that build a world at start-up (2 to 5 times slower so) are
 # marked `// ci: optimised`.
 export SUITE_CFLAGS=-O0
-build_together examples/*.ae $scene_tools
+# The showcases and the animation viewer a person watches run as the
+# examples do: the motion showcase crashed on its first frame for 43 commits
+# while every suite passed, its people's shared takes freed under them.
+showcases="tools/anim_showcase.ae tools/plaza_showcase.ae tools/people_plaza.ae tools/anim_viewer.ae"
+# The programs docs/motion shows its code from (#1027): built and run as the
+# examples are, each exiting 0 only when what it did is what the page says.
+doc_examples="$(ls examples/docs/*.ae 2>/dev/null)"
+build_together examples/*.ae $doc_examples $showcases $scene_tools
 unset SUITE_CFLAGS
-for example in examples/*.ae; do
+for example in examples/*.ae $doc_examples $showcases; do
     name="$(basename "$example" .ae)"
     if ! built_ok "$name"; then
         fail "$name (build)"
@@ -1221,6 +1279,9 @@ else
         # fell. A runner runs it alone on OpenGL, since it fails wherever the
         # scene as built would; the local gate runs both, which says which of
         # the two broke.
+        # Each run's failures are its backend's: on OpenGL they report and
+        # do not gate (#1129), and the roundtrip, which is the scene file's
+        # check and no renderer's, runs on Vulkan too so that it still gates.
         editor_backends="opengl vulkan"
         [ "$TIER" = all ] || editor_backends="vulkan"
         for editor_backend in $editor_backends; do
@@ -1478,5 +1539,6 @@ if [ "$failures" -eq 0 ]; then
     printf '\n'
     exit 0
 fi
-printf 'ci: %d failure(s)\n' "$failures"
+printf 'ci: %d failure(s)' "$failures"
+printf '\n'
 exit 1
