@@ -217,7 +217,9 @@ to read them.
 | `AE3D_FRAMES=n` | stop after `n` frames, so any example is a smoke test |
 | `AE3D_HIDDEN=1` | no window on screen; rendering still happens, at the size asked: a hidden window is drawn at its points, not a Retina display's pixels |
 | `AE3D_PIXEL_SCALE=1` | a shown window drawn at its points too, half the pixels a side on a display that scales |
-| `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size |
+| `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size; a window larger than the desktop's work area is clamped to it by the system, hidden or not (`AE3D_WINDOW` for the monitor's whole size) |
+| `AE3D_WINDOW=windowed|borderless|exclusive` | how the window takes the screen: its own size (default); covering the monitor at the desktop's mode (`engine_set_window_mode`, #1277); or the monitor changed to `AE3D_WIDTH` by `AE3D_HEIGHT` |
+| `AE3D_PRESENT=fifo|mailbox|immediate` | how a frame reaches the display: FIFO waits for its refresh (vsync, the default, and the wait is inside a frame's time); mailbox and immediate do not, for measuring a frame's own cost (`engine_set_present`, #1274). AE3D_PERF's and AE3D_PROFILE's lines name the one in force |
 | `AE3D_SNAPSHOT=path.png` | write the last frame; `AE3D_SNAPSHOT_BURST=k` for the last `k` |
 | `AE3D_PERF=1` | print the frame's cost by stage at exit ([performance.md](performance.md)) |
 | `AE3D_PROFILE=1` | print the frame's cost by system at exit, mean and worst frame ([performance.md](performance.md#a-frames-cost-by-system)); `AE3D_PROFILE_FROM=n` frames left out first (60) |

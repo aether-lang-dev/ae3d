@@ -1,0 +1,5 @@
+### Present mode and full screen (`ae3d.engine`, `ae3d.vktargets`, `ae3d.platform`, #1274, #1277)
+
+- **A frame shown without waiting for the display**: `AE3D_PRESENT=fifo|mailbox|immediate` and `engine_set_present` (a game's vsync option, changeable while running). FIFO stays the default. A mode the surface does not offer is FIFO, said once. Under FIFO the wait for the display was inside every frame's time, so a scene under the refresh rate could not show its headroom: `spinning_cube` reads 142 fps under FIFO on a 144 Hz display and 1796 fps under immediate.
+- **Full screen**: `AE3D_WINDOW=windowed|borderless|exclusive` and `engine_set_window_mode`. Borderless covers the monitor at the desktop's own mode, as UE5's WindowedFullscreen and Unity's FullScreenWindow do. Exclusive changes the monitor to the engine's size. Leaving full screen returns to the windowed size. A window larger than the work area is clamped by the system, hidden or not, so measuring at a monitor's whole size takes borderless.
+- **The numbers say how they were taken**: AE3D_PERF's line and AE3D_PROFILE's header name the present mode and the size drawn.
