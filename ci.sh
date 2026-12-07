@@ -165,7 +165,7 @@ GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view t
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_crowd_ecs test_crowd_render test_crowd_render_scale
-    test_culling test_damage test_depth_clear test_depth_proxy test_device_crowd
+    test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
     test_hud_layout test_impostor test_instance_colours test_instance_positions test_interpolation
@@ -745,8 +745,12 @@ if in_tier suites leaks platform; then
 # A suite run on `backends` (vulkan, opengl or both: platform.backend_on)
 # and judged: passed, skipped for want of what it needs, or failed.
 run_suite() {   # run_suite <name> <backends>
+    run_started=$SECONDS
     output="$(AE3D_BACKENDS="$2" AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$1" 2>&1)"
     suite_status=$?
+    # What each run cost, for the slowest said after the suites (#1209): the
+    # build's costs are said with the builds, and the runs' were nowhere.
+    echo "$((SECONDS - run_started)) $1" >>"$BUILD_DIR/runs"
     if [ "$suite_status" -eq 124 ]; then
         fail "$1 (still running after ${RUN_LIMIT}s)"
         printf '%s\n' "$output" | sed 's/^/        /' | tail -10
@@ -780,6 +784,8 @@ fi
 export SUITE_CFLAGS=-O0
 build_together $SUITES
 unset SUITE_CFLAGS
+: >"$BUILD_DIR/runs"
+runs_started=$SECONDS
 for suite in $SUITES; do
     name="$(basename "$suite" .ae)"
     if ! built_ok "$name"; then
@@ -808,6 +814,11 @@ for suite in $SUITES; do
     fi
     suite_notes "$output"
 done
+if [ -s "$BUILD_DIR/runs" ]; then
+    printf '        ran %d in %d s; slowest:' "$(wc -l <"$BUILD_DIR/runs")" "$((SECONDS - runs_started))"
+    sort -rn "$BUILD_DIR/runs" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
+    printf '\n'
+fi
 
 fi
 

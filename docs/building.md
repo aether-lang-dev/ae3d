@@ -47,6 +47,28 @@ MSYS2 names its GLFW by hand:
 GLFW_CFLAGS="-I/c/msys64/ucrt64/include" GLFW_LIBS="-L/c/msys64/ucrt64/lib -lglfw3" ./build.sh examples/spinning_cube.ae
 ```
 
+On Linux a window presents through X11 or Wayland, whichever GLFW chose
+when it started (#1246): GLFW 3.4 is built for both and takes Wayland in a
+Wayland session; GLFW 3.3 is built for one, Debian's `libglfw3` for X11 and
+`libglfw3-wayland` for Wayland, and either works. The engine finds GLFW's
+X11 or Wayland functions when it runs (`native/platform/glfw_native.c`)
+rather than linking them, so one build runs on both. Some GPUs present only
+through Wayland: ChromeOS's Venus, in Crostini, fails to make a swapchain
+over X11.
+
+### The device
+
+Of the devices the Vulkan loader lists, the engine draws on the best one
+that can draw and present to the window (#1247): a discrete GPU, then an
+integrated one, then a virtual one (a guest's view of the host's GPU), then
+a CPU rasterizer (lavapipe, llvmpipe, SwiftShader), whatever order the
+loader lists them in. `AE3D_VK_DEVICE` takes one by its index in the list or
+a piece of its name, any case (`AE3D_VK_DEVICE=llvmpipe` runs on lavapipe
+beside a GPU). If it names no device that can draw and present, the program
+stops and lists what there is; it never takes another device in its place,
+nor falls back to OpenGL. A swapchain or a present that fails names the
+device, its kind and the window system with the VkResult.
+
 ## Building a program
 
 With the toolchain alone, from the repository root:
@@ -214,6 +236,7 @@ to read them.
 | Variable | Effect |
 |---|---|
 | `AE3D_API=opengl` | run through OpenGL instead of Vulkan |
+| `AE3D_VK_DEVICE=n\|name` | the Vulkan device by its index or a piece of its name, in place of the best ranked ([The device](#the-device)) |
 | `AE3D_FRAMES=n` | stop after `n` frames, so any example is a smoke test |
 | `AE3D_HIDDEN=1` | no window on screen; rendering still happens, at the size asked: a hidden window is drawn at its points, not a Retina display's pixels |
 | `AE3D_PIXEL_SCALE=1` | a shown window drawn at its points too, half the pixels a side on a display that scales |
