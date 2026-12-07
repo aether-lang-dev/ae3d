@@ -166,6 +166,13 @@ struct DrawMaterial {
     layer_scale: vec4
     layer_roughness: vec4
     layer_blend: float
+    // Its parallax (#1264), the height in the surface map's A: the
+    // amplitude in metres (0 off), where height 0.5 sits (the reference
+    // plane, 0 to 1), and the distances over which the march fades to
+    // plain normal mapping; then the least and most steps, and the steps
+    // of its own shadow from the key light (0: none).
+    parallax: vec4
+    parallax_steps: vec4
 }
 
 // What a model carries by name (ae3d.rendering's Config, the water's):
@@ -262,7 +269,7 @@ const DRAW_UNIFORMS[] = ["model", "prevModel", "lightSpaceMatrix", "isInstanced"
                          "materialEmberGlow", "surfaceBlend", "reflectivity", "hasNormalMap",
                          "materialEmissive", "hasEmissiveMap", "hasRoughMetalMap", "hasOcclusionMap",
                          "occlusionMapStrength", "materialLayers", "materialLayerScale", "materialLayerRoughness",
-                         "materialLayerBlend",
+                         "materialLayerBlend", "materialParallax", "materialParallaxSteps",
                          "enableShadows", "shadowIntensity", "shadowSoftness", "enableClearcoat", "clearcoatRoughness",
                          "clearcoatIntensity", "enableSheen", "sheenColor", "sheenRoughness", "enableTransmission",
                          "transmissionFactor", "enableMultipleScattering", "enableEnergyConservation",
@@ -288,7 +295,7 @@ const DRAW_CAPTURES[] = ["draw", "draw", "draw", "draw", "draw", "draw",
                          "material", "material", "material", "material",
                          "material", "material", "material", "material",
                          "material", "material", "material", "material",
-                         "material",
+                         "material", "material", "material",
                          "shading", "shading", "shading", "shading", "shading",
                          "shading", "shading", "shading", "shading", "shading",
                          "shading", "shading", "shading",
@@ -313,7 +320,7 @@ const DRAW_FIELDS[] = ["model", "prev_model", "light_space", "instanced", "insta
                        "glitter_grains", "glitter_strength", "embers", "ember_cover",
                        "ember_glow", "blend", "reflectivity", "normal_map",
                        "emissive", "emissive_map", "rough_metal_map", "occlusion_map",
-                       "occlusion_strength", "layers", "layer_scale", "layer_roughness", "layer_blend",
+                       "occlusion_strength", "layers", "layer_scale", "layer_roughness", "layer_blend", "parallax", "parallax_steps",
                        "shadows", "shadow_intensity", "shadow_softness", "clearcoat", "clearcoat_roughness",
                        "clearcoat_intensity", "sheen", "sheen_colour", "sheen_roughness", "transmission",
                        "transmission_factor", "multiple_scattering", "energy_conservation",
@@ -338,7 +345,7 @@ const DRAW_TYPES[] = ["mat4", "mat4", "mat4", "int", "int", "int",
                       "float", "float", "float", "float",
                       "float", "int", "float", "int",
                       "vec3", "int", "int", "int",
-                      "float", "int", "vec4", "vec4", "float",
+                      "float", "int", "vec4", "vec4", "float", "vec4", "vec4",
                       "int", "float", "float", "int", "float",
                       "float", "int", "vec3", "float", "int",
                       "float", "int", "int",
@@ -352,7 +359,7 @@ const DRAW_TYPES[] = ["mat4", "mat4", "mat4", "int", "int", "int",
                       "int", "vec4[96]", "vec4[4]", "float",
                       "int", "vec4[4]", "vec4", "float",
                       "int", "int"]
-const DRAW_COUNT = 108
+const DRAW_COUNT = 110
 
 draw_count() -> int { return DRAW_COUNT }
 draw_type(k: int) -> string { return DRAW_TYPES[k] }
@@ -482,6 +489,8 @@ fn material_offset(f: string) -> int {
     if f == "layer_scale" { return offsetof(DrawMaterial, layer_scale) }
     if f == "layer_roughness" { return offsetof(DrawMaterial, layer_roughness) }
     if f == "layer_blend" { return offsetof(DrawMaterial, layer_blend) }
+    if f == "parallax" { return offsetof(DrawMaterial, parallax) }
+    if f == "parallax_steps" { return offsetof(DrawMaterial, parallax_steps) }
     return offsetof(DrawMaterial, normal_map)
 }
 
@@ -1584,6 +1593,147 @@ caustic_light(world_pos: vec3, norm: vec3, on: int, water_level: float, scale: f
     return key * key_intensity * web * facing * attenuation * intensity
 }
 
+// The height parallax reads (#1264) at `uv`: the surface map's A, or on a
+// layered ground (`layered` 1) its layers' heights (their colours' A, as
+// their blend reads them) by the vertex's weights `w`, each at its repeat
+// `s`. Read with the footprint `dx`, `dy`.
+@quotable
+height_at(surface: Texture, albedo: TextureArray, layered: int, w: vec4, s: vec4, uv: vec2, dx: vec2, dy: vec2) -> float {
+    if layered == 0 {
+        return texture_grad(surface, uv, dx, dy).w
+    }
+    h = 0.0
+    if w.x > 0.002 {
+        h = h + w.x * texture_layer_grad(albedo, uv * s.x, 0.0, dx * s.x, dy * s.x).w
+    }
+    if w.y > 0.002 {
+        h = h + w.y * texture_layer_grad(albedo, uv * s.y, 1.0, dx * s.y, dy * s.y).w
+    }
+    if w.z > 0.002 {
+        h = h + w.z * texture_layer_grad(albedo, uv * s.z, 2.0, dx * s.z, dy * s.z).w
+    }
+    if w.w > 0.002 {
+        h = h + w.w * texture_layer_grad(albedo, uv * s.w, 3.0, dx * s.w, dy * s.w).w
+    }
+    return h
+}
+
+// Parallax occlusion (#1264): the uv the eye's ray meets the surface's
+// height at, the height in `surface`'s A (1 the top, 0 the bottom of
+// `amplitude` metres, the mesh's own surface at `reference`). The ray is
+// walked down from the top in steps, fewer face on (`steps_least`) than at
+// a grazing angle (`steps_most`), and the last step refined where it
+// crossed (the secant between the two heights). Its slope comes from the
+// uv's own gradients in the world, so the depth is in metres whatever the
+// uv's stretch: a metre down moves the uv by the gradients' dot with the
+// ray, over the ray's own descent. The heights are read with the uv's
+// footprint (`dx`, `dy`, the derivatives taken where every pixel of the
+// quad runs), so a grazing march reads the mip a plain lookup would.
+// Faded to the uv as it is between `fade_start` and `fade_end` metres from
+// the eye, and beyond, no march. Returns the uv and the hit's height.
+struct Parallax {
+    uv: vec2
+    height: float
+    slope: vec2                    // uv a metre down, along the ray
+}
+
+@quotable
+parallax_uv(surface: Texture, albedo: TextureArray, layered: int, w: vec4, s: vec4, uv: vec2, dx: vec2, dy: vec2, normal: vec3, position: vec3, eye: vec3,
+            amplitude: float, reference: float, fade_start: float, fade_end: float, steps_least: float,
+            steps_most: float, dpx: vec3, dpy: vec3) -> Parallax {
+    gap = position - eye
+    far = length_v3(gap)
+    fade = 1.0 - smoothstep(fade_start, fade_end, far)
+    out = Parallax { uv: uv, height: reference, slope: splat2(0.0) }
+    if fade <= 0.0 || amplitude <= 0.0 {
+        return out
+    }
+    ray = gap / max(far, 0.0001)
+    descent = 0.0 - dot(ray, normal)
+    if descent <= 0.02 {
+        return out
+    }
+    // The uv's gradients in the world (the cotangent frame unscaled).
+    perp_y = cross(dpy, normal)
+    perp_x = cross(normal, dpx)
+    det = dot(dpx, perp_y)
+    if abs(det) < 0.0000000001 {
+        return out
+    }
+    grad_u = (perp_y * dx.x + perp_x * dy.x) / det
+    grad_v = (perp_y * dx.y + perp_x * dy.y) / det
+    slope = vec2(dot(grad_u, ray), dot(grad_v, ray)) / descent
+    span = slope * amplitude
+    // The top of the march: the uv where the ray crossed height 1.
+    top = uv - span * (1.0 - reference)
+    count = mix(steps_most, steps_least, clamp(descent, 0.0, 1.0))
+    n = int_of(count + 0.5)
+    step_depth = 1.0 / max(float_of(n), 1.0)
+    depth = 0.0
+    was_depth = 0.0
+    was_gap = 0.0 - 1.0
+    hit_uv = top + span
+    hit_height = 0.0
+    for (k = 0; k < 64; k++) {
+        if k > n {
+            break
+        }
+        here = top + span * depth
+        h = height_at(surface, albedo, layered, w, s, here, dx, dy)
+        // Above the surface while the ray's height (1 - depth) is over it.
+        above = (1.0 - depth) - h
+        if above <= 0.0 {
+            // Crossed between the last step and this: where the two
+            // gaps meet zero.
+            share = if (k == 0) { 0.0 } else { was_gap / max(was_gap - above, 0.000001) }
+            d = mix(was_depth, depth, clamp(share, 0.0, 1.0))
+            hit_uv = top + span * d
+            hit_height = 1.0 - d
+            break
+        }
+        was_gap = above
+        was_depth = depth
+        depth = depth + step_depth
+    }
+    return Parallax { uv: uv + (hit_uv - uv) * fade, height: mix(reference, hit_height, fade), slope: slope }
+}
+
+// How much of the key light reaches a parallax hit (#1264): a short march
+// from the hit's height toward the light over `surface`'s heights, 1 where
+// nothing of the height stands over the ray, falling to 0 where it stands
+// `soft` of the amplitude over it.
+@quotable
+parallax_shadow(surface: Texture, albedo: TextureArray, layered: int, w: vec4, s: vec4, at: Parallax, dx: vec2, dy: vec2, normal: vec3, to_light: vec3,
+                amplitude: float, steps: float, dpx: vec3, dpy: vec3) -> float {
+    rise = dot(to_light, normal)
+    if rise <= 0.02 || amplitude <= 0.0 {
+        return 1.0
+    }
+    perp_y = cross(dpy, normal)
+    perp_x = cross(normal, dpx)
+    det = dot(dpx, perp_y)
+    if abs(det) < 0.0000000001 {
+        return 1.0
+    }
+    grad_u = (perp_y * dx.x + perp_x * dy.x) / det
+    grad_v = (perp_y * dx.y + perp_x * dy.y) / det
+    // The uv a whole amplitude up, toward the light.
+    span = vec2(dot(grad_u, to_light), dot(grad_v, to_light)) / rise * amplitude
+    n = int_of(steps + 0.5)
+    climb = (1.0 - at.height) / max(float_of(n), 1.0)
+    lit = 1.0
+    for (k = 1; k < 33; k++) {
+        if k > n {
+            break
+        }
+        up = climb * float_of(k)
+        h = height_at(surface, albedo, layered, w, s, at.uv + span * up, dx, dy)
+        over = h - (at.height + up)
+        lit = min(lit, 1.0 - clamp(over * 8.0, 0.0, 1.0))
+    }
+    return lit
+}
+
 // The tangent frame from the derivatives of the position and the uv.
 @quotable
 cotangent_frame(normal: vec3, position: vec3, uv: vec2) -> Frame {
@@ -1772,10 +1922,10 @@ layer_share(splat: vec4, heights: vec4, depth: float) -> vec4 {
 // Called where every pixel of the quad runs: it takes the gradients the
 // layers are read at.
 @quotable
-ground(splat: vec4, mode: int, n: vec3, strength: float, uv: vec2, rotation: float, position: vec3, scale: vec4,
+ground(splat: vec4, mode: int, n: vec3, strength: float, uv: vec2, frame_uv: vec2, rotation: float, position: vec3, scale: vec4,
        rough: vec4, depth: float, albedo: TextureArray, normals: TextureArray) -> Ground {
-    dx = dfdx_v2(uv)
-    dy = dfdy_v2(uv)
+    dx = dfdx_v2(frame_uv)
+    dy = dfdy_v2(frame_uv)
     tri = tri_setup(n, position, 1.0)
     tg = TriGrad { xdx: dfdx_v2(tri.x), xdy: dfdy_v2(tri.x), ydx: dfdx_v2(tri.y), ydy: dfdy_v2(tri.y),
                    zdx: dfdx_v2(tri.z), zdy: dfdy_v2(tri.z) }
@@ -1856,7 +2006,7 @@ tri_normal(n: vec3, strength: float, tri: Tri, normal_map: Texture) -> MappedNor
 }
 
 @quotable
-mapped_normal(normal: vec3, position: vec3, uv: vec2, strength_global: float, strength_material: float, tri_on: int, tri: Tri,
+mapped_normal(normal: vec3, position: vec3, uv: vec2, frame_uv: vec2, strength_global: float, strength_material: float, tri_on: int, tri: Tri,
               hex_on: int, hx: Hex, weights: vec3, detail_weight: float, detail_scale: float, normal_map: Texture) -> MappedNormal {
     strength = strength_global * strength_material
     if tri_on != 0 {
@@ -1871,7 +2021,7 @@ mapped_normal(normal: vec3, position: vec3, uv: vec2, strength_global: float, st
     }
     sxy = xy_v3(sampled1) * strength
     sampled = vec3_of_v2(sxy, sampled1.z)
-    fr = cotangent_frame(normal, position, uv)
+    fr = cotangent_frame(normal, position, frame_uv)
     return MappedNormal { normal: normalize(mul_cols3(fr.tangent, fr.bitangent, fr.normal, sampled)), variance: variance }
 }
 
@@ -2220,6 +2370,26 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             return LitOut { colour: vec4(blade_colour, 1.0), velocity: moved }
         }
 
+        // Parallax occlusion (#1264): the uv the eye's ray meets the
+        // surface's height at, read for every map below; the frame and the
+        // footprint stay the mesh's own uv's. On a layered ground its
+        // layers' heights by the vertex's weights; not where the lookups
+        // are not this uv's (triplanar, or tiles broken up).
+        uv_dx = dfdx_v2(f.fragTexCoord)
+        uv_dy = dfdy_v2(f.fragTexCoord)
+        pos_dx = dfdx_v3(f.FragPos)
+        pos_dy = dfdy_v3(f.FragPos)
+        px = Parallax { uv: f.fragTexCoord, height: 1.0, slope: splat2(0.0) }
+        px_layered = if (material.layers > 0) { 1 } else { 0 }
+        px_total = f.Splat.x + f.Splat.y + f.Splat.z + f.Splat.w
+        px_w = if (px_total > 0.0001) { f.Splat / px_total } else { vec4(vec3(1.0, 0.0, 0.0), 0.0) }
+        px_on = material.parallax.x > 0.0 && material.triplanar <= 0.0 && (material.layers == 0 || material.tile_breakup <= 0.0)
+        if px_on {
+            px = parallax_uv(surface_map, layer_albedo, px_layered, px_w, material.layer_scale, f.fragTexCoord, uv_dx, uv_dy, normalize(f.Normal), f.FragPos, eye.position,
+                             material.parallax.x, material.parallax.y, material.parallax.z, material.parallax.w,
+                             material.parallax_steps.x, material.parallax_steps.y, pos_dx, pos_dy)
+        }
+        uv = px.uv
         tri_on = 0
         hex_on = 0
         tri = Tri { weights: vec3(0.0, 1.0, 0.0), x: splat2(0.0), y: splat2(0.0), z: splat2(0.0) }
@@ -2234,7 +2404,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         if material.layers > 0 {
             ground_mode = if (material.triplanar > 0.0) { 2 } else { if (material.tile_breakup > 0.0) { 1 } else { 0 } }
             gr = ground(f.Splat, ground_mode, normalize(f.Normal), world.normal_strength * material.normal_strength,
-                        f.fragTexCoord, material.tile_rotation, f.FragPos, material.layer_scale,
+                        uv, f.fragTexCoord, material.tile_rotation, f.FragPos, material.layer_scale,
                         material.layer_roughness, material.layer_blend, layer_albedo, layer_normal)
             tex_colour = gr.colour
         } else if material.triplanar > 0.0 {
@@ -2242,13 +2412,13 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             tri_on = 1
             tex_colour = tri_texture(colour_map, tri)
         } else if material.tile_breakup > 0.0 {
-            hx = hex_setup(f.fragTexCoord, material.tile_rotation)
+            hx = hex_setup(uv, material.tile_rotation)
             hex_on = 1
             hc = hex_texture(colour_map, hx)
             tex_colour = hc.colour
             hex_weights = hc.weights
         } else {
-            tex_colour = texture(colour_map, f.fragTexCoord)
+            tex_colour = texture(colour_map, uv)
             if f.FlipNext.z >= 0.0 {
                 tex_colour = mix_v4(tex_colour, texture(colour_map, xy_v3(f.FlipNext)), f.FlipNext.z)
             }
@@ -2292,7 +2462,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 discard()
             }
             facing = normalize(f.Normal)
-            baked = xyz(texture(normal_map, f.fragTexCoord)) * 2.0 - splat3(1.0)
+            baked = xyz(texture(normal_map, uv)) * 2.0 - splat3(1.0)
             norm = normalize(facing * baked.x + vec3(0.0, baked.y, 0.0) + vec3(-facing.z, 0.0, facing.x) * baked.z)
         } else if material.layers > 0 {
             if material.triplanar > 0.0 {
@@ -2303,7 +2473,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             }
             normal_variance = gr.variance
         } else if material.normal_map != 0 {
-            mn = mapped_normal(norm, f.FragPos, f.fragTexCoord, world.normal_strength, material.normal_strength, tri_on, tri,
+            mn = mapped_normal(norm, f.FragPos, uv, f.fragTexCoord, world.normal_strength, material.normal_strength, tri_on, tri,
                                hex_on, hx, hex_weights, detail_weight, material.detail_scale, normal_map)
             norm = mn.normal
             normal_variance = mn.variance
@@ -2347,8 +2517,8 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         // The detail layer's colour, as a ratio to the texture's own mean.
         albedo4 = albedo3
         if detail_weight > 0.0 {
-            fine = rgb(texture(colour_map, f.fragTexCoord * material.detail_scale))
-            mean = max_v3(rgb(texture_lod(colour_map, f.fragTexCoord, 16.0)), splat3(0.02))
+            fine = rgb(texture(colour_map, uv * material.detail_scale))
+            mean = max_v3(rgb(texture_lod(colour_map, uv, 16.0)), splat3(0.02))
             albedo4 = albedo3 * mix_v3(splat3(1.0), clamp_v3(fine / mean, splat3(0.0), splat3(2.0)), detail_weight)
         }
         // Patches over the world.
@@ -2372,7 +2542,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         metal = material.metallic
         rough = material.roughness
         if material.rough_metal_map != 0 {
-            rm = texture(surface_map, f.fragTexCoord)
+            rm = texture(surface_map, uv)
             rough = material.roughness * rm.y
             metal = material.metallic * rm.z
         }
@@ -2429,6 +2599,11 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         sunlit = if (world.cloud_shadow.x > 0.0) {
             ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
         } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+        // The height's own shadow from the key light (#1264), where asked.
+        if px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+            shaded = shaded * parallax_shadow(surface_map, layer_albedo, px_layered, px_w, material.layer_scale, px, uv_dx, uv_dy, normalize(f.Normal), normalize(world.lights[0].direction),
+                                              material.parallax.x, material.parallax_steps.z, pos_dx, pos_dy)
+        }
         lo = splat3(0.0)
         for (i = 0; i < 16; i++) {
             if i >= world.light_count {
@@ -2492,7 +2667,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         // as glTF's occlusionTexture does, not the lights'.
         baked_ao = 1.0
         if material.occlusion_map != 0 {
-            baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, f.fragTexCoord).x - 1.0)
+            baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, uv).x - 1.0)
         }
         shut = mix(1.0, f.Occlusion, world.occlusion_strength) * screen_occlusion(eye.history, f.ClipPrev, occlusion_map) * baked_ao
         colour0 = sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
@@ -2510,7 +2685,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         }
         // Its own light: a lit window, a lamp's pane, an ember of a glTF's.
         if material.emissive_map != 0 {
-            colour4 = colour4 + material.emissive * rgb(texture(emissive_map, f.fragTexCoord))
+            colour4 = colour4 + material.emissive * rgb(texture(emissive_map, uv))
         } else {
             colour4 = colour4 + material.emissive
         }
@@ -2642,6 +2817,26 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             return LitOut { colour: vec4(blade_colour, 1.0), velocity: moved }
         }
 
+        // Parallax occlusion (#1264): the uv the eye's ray meets the
+        // surface's height at, read for every map below; the frame and the
+        // footprint stay the mesh's own uv's. On a layered ground its
+        // layers' heights by the vertex's weights; not where the lookups
+        // are not this uv's (triplanar, or tiles broken up).
+        uv_dx = dfdx_v2(f.fragTexCoord)
+        uv_dy = dfdy_v2(f.fragTexCoord)
+        pos_dx = dfdx_v3(f.FragPos)
+        pos_dy = dfdy_v3(f.FragPos)
+        px = Parallax { uv: f.fragTexCoord, height: 1.0, slope: splat2(0.0) }
+        px_layered = if (material.layers > 0) { 1 } else { 0 }
+        px_total = f.Splat.x + f.Splat.y + f.Splat.z + f.Splat.w
+        px_w = if (px_total > 0.0001) { f.Splat / px_total } else { vec4(vec3(1.0, 0.0, 0.0), 0.0) }
+        px_on = material.parallax.x > 0.0 && material.triplanar <= 0.0 && (material.layers == 0 || material.tile_breakup <= 0.0)
+        if px_on {
+            px = parallax_uv(surface_map, layer_albedo, px_layered, px_w, material.layer_scale, f.fragTexCoord, uv_dx, uv_dy, normalize(f.Normal), f.FragPos, eye.position,
+                             material.parallax.x, material.parallax.y, material.parallax.z, material.parallax.w,
+                             material.parallax_steps.x, material.parallax_steps.y, pos_dx, pos_dy)
+        }
+        uv = px.uv
         tri_on = 0
         hex_on = 0
         tri = Tri { weights: vec3(0.0, 1.0, 0.0), x: splat2(0.0), y: splat2(0.0), z: splat2(0.0) }
@@ -2656,7 +2851,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         if material.layers > 0 {
             ground_mode = if (material.triplanar > 0.0) { 2 } else { if (material.tile_breakup > 0.0) { 1 } else { 0 } }
             gr = ground(f.Splat, ground_mode, normalize(f.Normal), world.normal_strength * material.normal_strength,
-                        f.fragTexCoord, material.tile_rotation, f.FragPos, material.layer_scale,
+                        uv, f.fragTexCoord, material.tile_rotation, f.FragPos, material.layer_scale,
                         material.layer_roughness, material.layer_blend, layer_albedo, layer_normal)
             tex_colour = gr.colour
         } else if material.triplanar > 0.0 {
@@ -2664,13 +2859,13 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             tri_on = 1
             tex_colour = tri_texture(colour_map, tri)
         } else if material.tile_breakup > 0.0 {
-            hx = hex_setup(f.fragTexCoord, material.tile_rotation)
+            hx = hex_setup(uv, material.tile_rotation)
             hex_on = 1
             hc = hex_texture(colour_map, hx)
             tex_colour = hc.colour
             hex_weights = hc.weights
         } else {
-            tex_colour = texture(colour_map, f.fragTexCoord)
+            tex_colour = texture(colour_map, uv)
             if f.FlipNext.z >= 0.0 {
                 tex_colour = mix_v4(tex_colour, texture(colour_map, xy_v3(f.FlipNext)), f.FlipNext.z)
             }
@@ -2714,7 +2909,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 discard()
             }
             facing = normalize(f.Normal)
-            baked = xyz(texture(normal_map, f.fragTexCoord)) * 2.0 - splat3(1.0)
+            baked = xyz(texture(normal_map, uv)) * 2.0 - splat3(1.0)
             norm = normalize(facing * baked.x + vec3(0.0, baked.y, 0.0) + vec3(-facing.z, 0.0, facing.x) * baked.z)
         } else if material.layers > 0 {
             if material.triplanar > 0.0 {
@@ -2725,7 +2920,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             }
             normal_variance = gr.variance
         } else if material.normal_map != 0 {
-            mn = mapped_normal(norm, f.FragPos, f.fragTexCoord, world.normal_strength, material.normal_strength, tri_on, tri,
+            mn = mapped_normal(norm, f.FragPos, uv, f.fragTexCoord, world.normal_strength, material.normal_strength, tri_on, tri,
                                hex_on, hx, hex_weights, detail_weight, material.detail_scale, normal_map)
             norm = mn.normal
             normal_variance = mn.variance
@@ -2769,8 +2964,8 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // The detail layer's colour, as a ratio to the texture's own mean.
         albedo4 = albedo3
         if detail_weight > 0.0 {
-            fine = rgb(texture(colour_map, f.fragTexCoord * material.detail_scale))
-            mean = max_v3(rgb(texture_lod(colour_map, f.fragTexCoord, 16.0)), splat3(0.02))
+            fine = rgb(texture(colour_map, uv * material.detail_scale))
+            mean = max_v3(rgb(texture_lod(colour_map, uv, 16.0)), splat3(0.02))
             albedo4 = albedo3 * mix_v3(splat3(1.0), clamp_v3(fine / mean, splat3(0.0), splat3(2.0)), detail_weight)
         }
         // Patches over the world.
@@ -2794,7 +2989,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         metal = material.metallic
         rough = material.roughness
         if material.rough_metal_map != 0 {
-            rm = texture(surface_map, f.fragTexCoord)
+            rm = texture(surface_map, uv)
             rough = material.roughness * rm.y
             metal = material.metallic * rm.z
         }
@@ -2857,6 +3052,11 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         sunlit = if (world.cloud_shadow.x > 0.0) {
             ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
         } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+        // The height's own shadow from the key light (#1264), where asked.
+        if px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+            shaded = shaded * parallax_shadow(surface_map, layer_albedo, px_layered, px_w, material.layer_scale, px, uv_dx, uv_dy, normalize(f.Normal), normalize(world.lights[0].direction),
+                                              material.parallax.x, material.parallax_steps.z, pos_dx, pos_dy)
+        }
         lo = splat3(0.0)
         for (i = 0; i < 16; i++) {
             if i >= world.light_count {
@@ -2930,7 +3130,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // as glTF's occlusionTexture does, not the lights'.
         baked_ao = 1.0
         if material.occlusion_map != 0 {
-            baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, f.fragTexCoord).x - 1.0)
+            baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, uv).x - 1.0)
         }
         shut0 = mix(1.0, f.Occlusion, world.occlusion_strength) * screen_occlusion(eye.history, f.ClipPrev, occlusion_map) * baked_ao
         shut = shut0
@@ -2954,7 +3154,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         }
         // Its own light: a lit window, a lamp's pane, an ember of a glTF's.
         if material.emissive_map != 0 {
-            colour4 = colour4 + material.emissive * rgb(texture(emissive_map, f.fragTexCoord))
+            colour4 = colour4 + material.emissive * rgb(texture(emissive_map, uv))
         } else {
             colour4 = colour4 + material.emissive
         }
