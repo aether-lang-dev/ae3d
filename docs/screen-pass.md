@@ -30,6 +30,51 @@ shader that measures from the top turns it over where `screen_y_sign()`
 says 1. A raymarcher with sliders draws its shader this way, in the
 640 x 480 rectangle under them.
 
+## Reading the scene, before or after the tone curve
+
+A pass over the scene can read it (#1119). The program names which of its
+shader's textures the engine binds, and the engine fills them each frame:
+
+```aether
+s = mist.pass(Texture { image: null }, Texture { image: null }, ident, 0.0)
+_c = gpu.bind_scene_color(s, "scene")      // the scene's HDR light
+_d = gpu.bind_scene_depth(s, "depth")      // the camera's depth, 0 near to 1 far
+engine.engine_set_screen_pass(e, s, mist_spirv.pass())
+engine.engine_set_screen_pass_stage(e, engine.BEFORE_TONEMAP)
+```
+
+Each returns false, and binds nothing, where the shader samples no
+texture of that name. Its other textures are bound a white texel. The
+engine also sets two of the shader's captures, where it has them:
+`inv_view_projection` (mat4) and `view_pos` (vec3), the camera's. With them
+a pixel's depth gives its world position, by `ae3d.shaders.ssao`'s
+`@quotable world_at(inv_view_projection, uv, texture(depth, uv).x)`: a mist
+that lies below a height, a fog by distance from `view_pos`, an outline
+where the depth jumps. A depth of 1 is the far plane, where the scene drew
+nothing. A frame with no depth of its own makes one for a pass that reads
+it.
+
+`engine_set_screen_pass_stage(e, stage)` says where the pass runs:
+
+- `AFTER_TONEMAP`, the default: last, over the shown frame, as above.
+  `scene` is the HDR light the composite read, in its own scale: what the
+  composite maps through exposure and the tone curve.
+- `BEFORE_TONEMAP` (Vulkan): in the scene's light, after the temporal pass
+  and before the upscaler, depth of field, bloom and the tone curve, at the
+  size of the light it reads. What it writes is the scene's light from
+  there on, over the whole frame (its rectangle is for after), so the pass
+  reads `scene` and returns it changed; what it adds then blooms, is
+  exposed and graded as the scene is. It costs one full-screen pass into a
+  target of its own, made the first frame it runs. OpenGL draws it after
+  the tone curve.
+
+`tests/test_screen_stage.ae` (`tests/lib/scenepass`) checks both stages.
+It draws a ground and a cube one to two metres up, and its pass marks
+each pixel by the world position its depth gives (the ground red, the
+cube blue) and passes the sky through. After the curve the marks are
+written as they are. Before it they go through the tone curve, and the sky
+is the frame drawn with no pass, to the last digit.
+
 ## Many draws: a program's sprites
 
 `engine_screen_draw(e, s, spirv, x, y, w, h)` queues a draw of a quoted

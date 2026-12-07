@@ -29,6 +29,8 @@ import ae3d.scene
 import ae3d.lampshadows
 import ae3d.loader
 import ae3d.exposure
+import ae3d.grade
+import ae3d.grade (Grade)
 import ae3d.hud
 import ae3d.hud (HudMark)
 import ae3d.menu
@@ -57,9 +59,9 @@ exports (
     engine_add_light, engine_remove_light,
     engine_camera, engine_window, engine_renderer_failed, engine_backend_name,
     engine_set_size, engine_set_title, engine_set_msaa, engine_set_decorated, engine_set_post,
-    engine_set_render_scale, engine_render_scale, engine_set_screen_pass, engine_set_screen_pass_rect, engine_screen_draw, engine_screen_draws_clear, engine_set_screen_clip,
+    engine_set_render_scale, engine_render_scale, engine_set_screen_pass, engine_set_screen_pass_rect, engine_set_screen_pass_stage, engine_screen_pass_stage, AFTER_TONEMAP, BEFORE_TONEMAP, engine_screen_draw, engine_screen_draws_clear, engine_set_screen_clip,
     engine_canvas_new, engine_canvas_free, engine_canvas_begin, engine_canvas_draw, engine_canvas_show, engine_canvas_lens,
-    engine_mesh_new, engine_mesh_free, engine_texture_new, engine_texture_update, engine_texture_free, engine_set_upscaler, engine_upscaler, engine_upscale_sharpness, engine_set_depth_of_field, engine_depth_of_field, engine_set_environment, engine_set_environment_yaw, engine_set_environment_look, engine_environment, engine_environment_intensity, engine_environment_yaw, engine_dof_focus, engine_dof_aperture, engine_dof_max_radius, engine_environment_error, UPSCALER_BILINEAR, UPSCALER_SPATIAL, engine_ssao, engine_bloom, engine_fxaa, engine_set_shadows, engine_shadows, engine_set_fog, engine_fog, engine_set_shadow_distance, engine_shadow_distance, engine_set_lamp_shadow_limit, engine_lamp_shadow_limit, transparent_share,
+    engine_mesh_new, engine_mesh_free, engine_texture_new, engine_texture_update, engine_texture_free, engine_set_upscaler, engine_upscaler, engine_upscale_sharpness, engine_set_depth_of_field, engine_depth_of_field, engine_set_volumetric_fog, engine_volumetric_fog, engine_load_grade, engine_add_grade, engine_set_grade, engine_grade, engine_free_grade, engine_set_environment, engine_set_environment_yaw, engine_set_environment_look, engine_environment, engine_environment_intensity, engine_environment_yaw, engine_dof_focus, engine_dof_aperture, engine_dof_max_radius, engine_environment_error, UPSCALER_BILINEAR, UPSCALER_SPATIAL, engine_ssao, engine_bloom, engine_fxaa, engine_set_shadows, engine_shadows, engine_set_fog, engine_fog, engine_set_shadow_distance, engine_shadow_distance, engine_set_lamp_shadow_limit, engine_lamp_shadow_limit, transparent_share,
     engine_set_vsync, engine_set_camera_input, engine_set_fixed_step,
     engine_set_camera_collision, engine_camera_collision, engine_set_camera_radius, engine_camera_radius,
     engine_camera_move, engine_camera_boom, engine_camera_prepare, engine_viewpoint,
@@ -293,6 +295,7 @@ struct Engine {
     screen_y: int
     screen_w: int
     screen_h: int
+    screen_stage: int      // before or after the tone curve (engine_set_screen_pass_stage)
     // What the program's queued draws are cut to (engine_set_screen_clip); 0
     // wide is the frame.
     clip_x: int
@@ -305,6 +308,21 @@ struct Engine {
     dof_focus: float
     dof_aperture: float
     dof_max_radius: float
+    // Volumetric fog (#915; engine_set_volumetric_fog): its medium and phase,
+    // off with a density of 0.
+    fog_density: float
+    fog_falloff: float
+    fog_base: float
+    fog_reach: float
+    fog_anisotropy: float
+    fog_albedo: float
+    // The colour grade (#1118; engine_set_grade): the grades loaded
+    // (*EngineGrade each, a handle its place plus one), the two the frame
+    // is graded between (0 none) and how far from the first to the second.
+    grades: ptr
+    grade_a: int
+    grade_b: int
+    grade_t: float
     // The environment map that lights the scene in place of the sky (#869):
     // its file ("" for the sky) and the scale on its light.
     env_path: string
@@ -1245,6 +1263,18 @@ settings_defaults(e: *Engine) {
     e.dof_focus = 10.0
     e.dof_aperture = 12.0
     e.dof_max_radius = 16.0
+    e.fog_density = 0.0
+    e.fog_falloff = 0.1
+    e.fog_base = 0.0
+    e.fog_reach = 96.0
+    e.fog_anisotropy = 0.6
+    e.fog_albedo = 0.9
+    // Made by the first grade added (engine_add_grade): a defaults engine
+    // (engine_defaults) owns nothing to free.
+    e.grades = null
+    e.grade_a = 0
+    e.grade_b = 0
+    e.grade_t = 0.0
     e.env_path = ""
     e.env_intensity = 1.0
     e.env_yaw = 0.0
@@ -1717,6 +1747,7 @@ engine_free(e: *Engine) {
         heap.free(e)
         return
     }
+    free_grades(e)
     if e.api == platform.API_VULKAN {
         vulkan.renderer_free(e.backend_state as *VKRenderer)
     } else {
@@ -1884,6 +1915,31 @@ engine_set_screen_pass_rect(e: *Engine, x: int, y: int, w: int, h: int) {
     e.screen_h = h
     if e.running { apply_screen_pass(e) }
 }
+
+// Where in the frame the program's screen pass runs (#1119):
+//
+// - AFTER_TONEMAP, as it does unless this is called: over the shown frame,
+//   once the tone curve and FXAA are done, in its rectangle
+//   (engine_set_screen_pass_rect). A picture, a raymarch, a look over the
+//   frame (gpu.bind_scene_color gives it the HDR light the composite read).
+// - BEFORE_TONEMAP (Vulkan): in the scene's light, after the temporal pass
+//   and before the upscaler, depth of field, bloom and the tone curve, at
+//   the scene's size. What it writes is the scene's light from there on,
+//   over the whole frame (its rectangle is for after), so it reads the
+//   scene (gpu.bind_scene_color) and returns it changed: a fog that pools
+//   under the scene's geometry (gpu.bind_scene_depth), murk, god rays, an
+//   outline, each then bloomed and graded as the scene is. OpenGL draws it
+//   after the tone curve.
+const AFTER_TONEMAP = 0
+const BEFORE_TONEMAP = 1
+
+engine_set_screen_pass_stage(e: *Engine, stage: int) {
+    e.screen_stage = AFTER_TONEMAP
+    if stage == BEFORE_TONEMAP { e.screen_stage = BEFORE_TONEMAP }
+    if e.running { apply_screen_pass(e) }
+}
+
+engine_screen_pass_stage(e: *Engine) -> int { return e.screen_stage }
 
 // A draw of the program's quoted shader `s` over every frame from the next,
 // until engine_screen_draws_clear: its quad `w` by `h` from (x, y), in the
@@ -2075,6 +2131,7 @@ apply_screen_pass(e: *Engine) {
             return
         }
         vulkan.renderer_set_screen_pass(e.backend_state as *VKRenderer, s, e.screen_spirv as *QuotedSpirv)
+        vulkan.renderer_set_screen_pass_stage(e.backend_state as *VKRenderer, e.screen_stage == BEFORE_TONEMAP)
         vulkan.renderer_set_screen_pass_rect(e.backend_state as *VKRenderer, e.screen_x, e.screen_y,
                                              e.screen_w, e.screen_h)
     } else if e.gl_renderer != null {
@@ -2124,6 +2181,157 @@ apply_dof(e: *Engine) {
 }
 
 engine_depth_of_field(e: *Engine) -> bool { return e.dof_on }
+
+// Volumetric fog (#915): the air between the eye and the scene in a grid
+// over the view, lit by the sun through its shadows (shafts where a gap
+// lets it through, shadow through the air where a wall does not), by the
+// lamps within their reach and by the sky, and the scene seen through it,
+// in the scene's light before the tone curve. `density` is how much a
+// metre of it takes out of a ray at and below `base` metres up (0.02 a
+// light haze, 0.1 a thick fog; 0 turns it off), falling by e every
+// 1 / `falloff` metres above (0 as thick at every height: mist lies in the
+// low ground with a falloff of 0.5); `reach` how far from the eye it is
+// drawn (metres; the scene past it is seen through all of it);
+// `anisotropy` how forward it scatters, 0 every way to 0.9 into bright
+// shafts round the sun; `albedo` the share of what it takes out that it
+// scatters. The sky's light on it is the fog's colour (engine_set_fog).
+// Vulkan; OpenGL keeps the distance fog alone.
+engine_set_volumetric_fog(e: *Engine, density: float, falloff: float, base: float, reach: float, anisotropy: float,
+                          albedo: float) {
+    e.fog_density = density
+    e.fog_falloff = falloff
+    e.fog_base = base
+    e.fog_reach = reach
+    e.fog_anisotropy = anisotropy
+    e.fog_albedo = albedo
+    if e.running { apply_volumetric_fog(e) }
+}
+
+engine_volumetric_fog(e: *Engine) -> bool { return e.fog_density > 0.0 }
+
+apply_volumetric_fog(e: *Engine) {
+    if e.api == platform.API_VULKAN && e.backend_state != null {
+        vulkan.renderer_set_volumetric_fog(e.backend_state as *VKRenderer, e.fog_density, e.fog_falloff, e.fog_base,
+                                           e.fog_reach, e.fog_anisotropy, e.fog_albedo)
+    }
+}
+
+// A colour grade the engine holds: its table, and its texture on the
+// renderer (0 until the renderer is up).
+struct EngineGrade {
+    table: *Grade
+    texture: int
+}
+
+// The colour grade in the file at `path` (#1118; ae3d.grade): a strip PNG,
+// 1024 by 32 for 32 steps a side (as grade.write_strip writes the neutral
+// one, to grade beside a screenshot in an image tool), or a .cube file. Its
+// handle for engine_set_grade, or 0 when it could not be read (said why).
+engine_load_grade(e: *Engine, path: string) -> int {
+    table = grade.load(path)
+    if table == null {
+        println("ae3d: no grade: ${grade.error()}")
+        return 0
+    }
+    return engine_add_grade(e, table)
+}
+
+// A grade the program made (ae3d.grade), taken by the engine, which frees
+// it: its handle for engine_set_grade.
+engine_add_grade(e: *Engine, table: *Grade) -> int {
+    if table == null { return 0 }
+    g = heap.new(EngineGrade)
+    g.table = table
+    g.texture = 0
+    if e.grades == null { e.grades = list.new() }
+    list.add(e.grades, g as ptr)
+    if e.running { upload_grade(e, g) }
+    return list.size(e.grades)
+}
+
+// The frame graded (#1118): looked up in the grade `a` after the tone curve
+// and before FXAA and the program's own screen pass, `t` of the way (0 to 1)
+// toward its look in `b`. A day's light from dawn's grade to noon's is `t`
+// moved over the hour; `b` 0 is `a` alone, and `a` 0 is no grade. Both
+// renderers.
+engine_set_grade(e: *Engine, a: int, b: int, t: float) {
+    e.grade_a = a
+    e.grade_b = b
+    e.grade_t = t
+    if e.grade_t < 0.0 { e.grade_t = 0.0 }
+    if e.grade_t > 1.0 { e.grade_t = 1.0 }
+    if e.running { apply_grade(e) }
+}
+
+engine_grade(e: *Engine) -> int { return e.grade_a }
+
+// A grade let go: no longer graded by, its texture freed.
+engine_free_grade(e: *Engine, handle: int) {
+    g = grade_at(e, handle)
+    if g == null { return }
+    if e.grade_a == handle { e.grade_a = 0 }
+    if e.grade_b == handle { e.grade_b = 0 }
+    if g.texture != 0 { engine_texture_free(e, g.texture) }
+    grade.grade_free(g.table)
+    heap.free(g)
+    list.set(e.grades, handle - 1, null)
+    if e.running { apply_grade(e) }
+}
+
+grade_at(e: *Engine, handle: int) -> *EngineGrade {
+    if e.grades == null || handle <= 0 || handle > list.size(e.grades) { return null }
+    return list.get_raw(e.grades, handle - 1) as *EngineGrade
+}
+
+upload_grade(e: *Engine, g: *EngineGrade) {
+    if g.texture != 0 { return }
+    size = g.table.size
+    if e.api == platform.API_VULKAN && e.backend_state != null {
+        g.texture = vulkan.renderer_grade_new(e.backend_state as *VKRenderer, size, g.table.texels)
+    } else if e.gl_renderer != null {
+        g.texture = gl.renderer_grade_new(e.gl_renderer as *GLRenderer, size, g.table.texels)
+    }
+}
+
+apply_grade(e: *Engine) {
+    a = grade_at(e, e.grade_a)
+    b = grade_at(e, e.grade_b)
+    ta = 0
+    sa = 2
+    tb = 0
+    sb = 2
+    if a != null {
+        upload_grade(e, a)
+        ta = a.texture
+        sa = a.table.size
+    }
+    if b != null && a != null {
+        upload_grade(e, b)
+        tb = b.texture
+        sb = b.table.size
+    }
+    if e.api == platform.API_VULKAN && e.backend_state != null {
+        vulkan.renderer_set_grade(e.backend_state as *VKRenderer, ta, sa, tb, sb, e.grade_t)
+    } else if e.gl_renderer != null {
+        gl.renderer_set_grade(e.gl_renderer as *GLRenderer, ta, sa, tb, sb, e.grade_t)
+    }
+}
+
+// The grades' tables, with the engine: their textures go with the renderer.
+free_grades(e: *Engine) {
+    if e.grades == null { return }
+    i = 0
+    while i < list.size(e.grades) {
+        g = list.get_raw(e.grades, i) as *EngineGrade
+        if g != null {
+            grade.grade_free(g.table)
+            heap.free(g)
+        }
+        i = i + 1
+    }
+    list.free(e.grades)
+    e.grades = null
+}
 
 // The scene lit by an environment map instead of the sky (#869): a Radiance
 // .hdr or an OpenEXR picture, equirectangular (the width twice the height),
@@ -3850,6 +4058,23 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
     } else if e.dof_on {
         apply_dof(e)
     }
+    // AE3D_VFOG=n: volumetric fog at n thousandths a metre, over the
+    // program's (engine_set_volumetric_fog), to look at any scene in it.
+    thousandths = core.env_int("AE3D_VFOG", 0 - 1)
+    if thousandths >= 0 { e.fog_density = (thousandths as float) / 1000.0 }
+    apply_volumetric_fog(e)
+    // AE3D_GRADE=look.cube (or a strip PNG) grades the frame by that file,
+    // over what the program asked for: to look at any scene in a grade.
+    grade_file = core.text(os.getenv("AE3D_GRADE"))
+    if grade_file != "" {
+        looked = engine_load_grade(e, grade_file)
+        if looked != 0 {
+            e.grade_a = looked
+            e.grade_b = 0
+            e.grade_t = 0.0
+        }
+    }
+    apply_grade(e)
     // AE3D_ENV=studio.hdr lights the scene from that map (AE3D_ENV_INTENSITY=2
     // scales it); what a program asked for stands under it.
     env_file = core.text(os.getenv("AE3D_ENV"))

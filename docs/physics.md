@@ -280,6 +280,72 @@ wheel body unrotated, so the wheel rests where the joint has nothing to
 undo. A first car crawled because its free wheels had motors at speed zero
 -- a motor holding a wheel still is a brake.
 
+## Racing cars
+
+`vehicle()` above is a car on joints, for a street. A car to race is
+`ae3d.vehicle` (#1231): one rigidbody, its chassis, and four wheels that are
+not bodies at all but a model each, stepped with the world.
+
+- **The tyres** (`ae3d.tyre`) are Pacejka's Magic Formula 5.2: each
+  force's peak, its slope at no slip (the cornering and slip stiffness)
+  and how both fall with load, combined slip, and a contact patch that
+  heats with the power it slides and cools rolling, gripping best in its
+  window and wearing as it slides. The slips lag the road by a relaxation
+  length scaled by how steep the force curve is, so a rolling tyre builds
+  force over a few tenths of a metre and a sliding one, past its peak,
+  follows at once instead of ringing through zero.
+- **The car** (`ae3d.vehicle`): a ray down each strut finds the road under
+  the wheel; springs and two-rate dampers with bump stops, anti-roll
+  bars, roll centres that move the lateral force's height, Ackermann
+  steering, brakes with a front bias, downforce and drag. The drivetrain is
+  an engine on a torque curve with a gearbox, a clutch, and an open,
+  locked or limited-slip differential, solved by sequential impulses
+  between the engine, the axle and the wheels. Traction control cuts the
+  throttle between a target slip ratio and twice it; the clutch bites by
+  the revs over idle or the road speed through the gear, whichever is
+  more, and eases with traction control. `save` and `restore` take the
+  car's whole state as floats, for rewinds and replays.
+- **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
+  and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
+  dives and squats where it can be seen).
+- **In the engine** (`ae3d.car`): `attach(chassis, spec, mass, inertia)`
+  puts a car on the chassis's rigidbody and steps it from the physics's
+  step hooks (`physics_add_step_hook`), before the world steps and after
+  its transforms come back. `set_wheel` parents a wheel object to the
+  chassis and places it each step at its strut, steered and turned by the
+  road it rolled. `marks(c, n)` lays skid marks where a tread slides past
+  2.5 m/s, a segment every 0.3 m of road, as instances of one quad, the
+  oldest laid over when all `n` are down; `smoke(c, seed)` puffs from each
+  tyre sliding past 5 m/s; and `sound(c, cylinders)` plays an engine note
+  pitched by the revs and the firing order, tyre squeal by the slide and
+  wind by the speed, made at start-up, so no audio file ships.
+
+`examples/race_track.ae` is an oval with kerbs, tarmac and grass of
+different grip: the GT from `resources/blender/car` drives itself round
+on a pure-pursuit line until a key is pressed (`AE3D_CAR=formula` for the
+open-wheeler), followed by a sprung chase camera that widens its view
+with speed.
+
+Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
+- the tyre's lateral peak and cornering stiffness are the formula's to
+  the newton; the slip after one relaxation length is 63% of its step;
+  three minutes of 40 kW sliding at 30 m/s brings the tread to 74 C;
+- at rest the wheels carry the car's weight, split as its centre of
+  mass sits; flat out in sixth it settles at 84.84 m/s where the power
+  balance says 85.17; the downforce is ½ρC_LAv² to the newton; on a
+  skidpad it runs a 59.3 m radius where the bicycle model with its
+  understeer gradient says 58.6; the open diff turns the wheels in the
+  ratio of their radii within 1%;
+- the GT at 0.49 g rolls 0.0137 rad where its springs, bars and roll
+  centres give 0.0136; below the limit it brakes at 4.575 m/s² against
+  4.572; at full pedal the wheels lock and stay locked;
+- two runs with the same controls are the same car to the bit, and a
+  restored car steps on to the bit as it did;
+- stepped by the engine, the car is the car stepped by hand, to the bit;
+  a front wheel's drawn turn is the road it rolled within 0.001 rad; a
+  wheel rolling lays no marks, and wheels locked from 25 m/s lay a segment
+  every 0.3 m of the road they slid.
+
 ## Characters
 
 `physics.character_controller(object, radius, height)` gives a game object a

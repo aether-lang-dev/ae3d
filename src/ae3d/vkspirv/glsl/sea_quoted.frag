@@ -1,6 +1,19 @@
 #version 450
 // sea: written by ae3d.gpu from its quote.
 
+struct WorldLight {
+    vec3 position;
+    vec3 colour;
+    float intensity;
+    float temperature;
+    int kind;
+    vec3 direction;
+    float constant;
+    float linear;
+    float quadratic;
+    float cos_outer;
+    float cos_inner;
+};
 struct KeyLight {
     vec3 position;
     vec3 direction;
@@ -8,12 +21,19 @@ struct KeyLight {
     float intensity;
 };
 struct Eye {
+    mat4 view_projection;
+    mat4 prev_view_projection;
     mat4 inv_view_projection;
     vec3 position;
     float far;
     vec2 jitter;
     vec2 screen_size;
     int depth_on;
+    vec4 depth_plane;
+    int history;
+    int capture;
+    float ray_reach;
+    int ray_frame;
 };
 struct Water {
     float time;
@@ -45,6 +65,46 @@ struct Water {
     int sky_capture;
     int ripples;
     vec3 ripple_area;
+    vec3 crest_colour;
+    float crest_strength;
+    float shadow_intensity;
+    float shadow_softness;
+};
+struct ShadowCascades {
+    int on;
+    mat4 matrices[4];
+    vec4 splits;
+    vec4 texel_world;
+    int count;
+};
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    vec3 shadow_direction;
+    float cloud_cover;
+    vec3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    vec4 wind;
+    vec4 wind_clock;
+    vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
+};
+struct Grid {
+    vec4 dims;
+    vec4 depth;
+    mat4 view_projection;
+    int lamp_base;
+    int key_lamp;
 };
 struct Weather {
     int fog;
@@ -55,17 +115,39 @@ struct Weather {
     float overcast;
     vec3 overcast_colour;
 };
+layout(std140, set = 1, binding = 0) uniform CameraBlock {
+    Eye eye;
+    ShadowCascades cascades;
+    Grid grid;
+};
+layout(std140, set = 2, binding = 0) uniform WorldBlock {
+    WorldState world;
+};
 layout(std140, set = 0, binding = 0) uniform Params {
     KeyLight key;
-    Eye eye;
     Water water;
-    Weather weather;
+    Weather climate;
 };
 layout(set = 0, binding = 1) uniform sampler2D ripple_mask;
+layout(set = 1, binding = 1) uniform sampler2D shadow_map;
+layout(set = 1, binding = 4) uniform sampler2D lamp_shadow_map;
 layout(set = 0, binding = 2) uniform sampler2D sky_irradiance;
-layout(set = 0, binding = 3) uniform sampler2D sky_light_map;
-layout(set = 0, binding = 4) uniform sampler2D sky_image;
-layout(set = 0, binding = 5) uniform sampler2D scene_depth;
+layout(set = 0, binding = 3) uniform sampler2D scene_depth;
+layout(set = 0, binding = 4) uniform sampler2D sky_light_map;
+layout(set = 0, binding = 5) uniform sampler2D sky_image;
+layout(std430, set = 1, binding = 2) readonly buffer cluster_lights_buffer { vec4 cluster_lights[]; };
+layout(std430, set = 1, binding = 3) readonly buffer cluster_words_buffer { float cluster_words[]; };
+
+struct ClusterLamp {
+    WorldLight light;
+    float reach;
+    int slot;
+};
+
+layout(location = 2) in vec3 world_pos;
+layout(location = 3) in vec4 clip_now;
+layout(location = 4) in vec4 clip_prev;
+layout(location = 5) in float eye_below;
 
 float ae3d_shaders_sea_sea_hash(vec2 p) {
     vec3 p3_0 = fract(vec3(p.x, p.y, p.x) * 0.1031);
@@ -99,6 +181,188 @@ vec3 ae3d_shaders_sea_sea_noised(vec2 st) {
     return vec3(a + k1 * u.x + k2 * u.y + k3 * u.x * u.y, du * vec2(k1 + k3 * u.y, k2 + k3 * u.x));
 }
 
+float ae3d_shaders_lit_cascade_lit(int c, vec3 surface, vec3 to_light, float slope) {
+    float texel_metres = cascades.texel_world[c];
+    float radius = max(water.shadow_softness, 1.0);
+    vec3 off = surface * texel_metres * (1.0 + slope) + to_light * texel_metres * radius;
+    vec4 light_space = (cascades.matrices[c] * vec4(world_pos + off, 1.0));
+    vec3 projected = light_space.xyz / light_space.w;
+    vec2 pxy = projected.xy * 0.5 + vec2(0.5);
+    float pz = projected.z;
+    if (pz > 1.0) {
+        return 1.0;
+    }
+    if (pxy.x < 0.0 || pxy.x > 1.0 || pxy.y < 0.0 || pxy.y > 1.0) {
+        return 1.0;
+    }
+    vec2 texel = vec2(1.0) / vec2(textureSize(shadow_map, 0));
+    vec2 tile = vec2(float((c % 2)), float((c / 2))) * 0.5;
+    vec2 centre = tile + pxy * 0.5;
+    vec2 lo = tile + texel * (radius + 0.5);
+    vec2 hi = tile + vec2(0.5) - texel * (radius + 0.5);
+    float lit = 0.0;
+    for (int sx = -1; sx <= 1; sx += 1) {
+        for (int sy = -1; sy <= 1; sy += 1) {
+            vec2 at = clamp(centre + vec2(float(sx), float(sy)) * texel * radius, lo, hi);
+            float closest = texture(shadow_map, at).x;
+            lit = lit + (pz > closest ? 0.0 : 1.0);
+        }
+    }
+    return lit / 9.0;
+}
+
+float ae3d_shaders_lit_shadow_factor(vec3 normal) {
+    vec3 surface = normalize(normal);
+    vec3 to_light = normalize(-world.shadow_direction);
+    float facing = max(dot(surface, to_light), 0.0);
+    float slope = min(sqrt(1.0 - facing * facing) / max(facing, 0.02), 32.0);
+    float depth = dot(eye.depth_plane.xyz, world_pos) + eye.depth_plane.w;
+    int c = -1;
+    for (int i = 0; i < 4; i += 1) {
+        if (i < cascades.count && depth <= cascades.splits[i]) {
+            c = i;
+            break;
+        }
+    }
+    if (c < 0) {
+        return 1.0;
+    }
+    float lit = ae3d_shaders_lit_cascade_lit(c, surface, to_light, slope);
+    if (c + 1 < cascades.count) {
+        float start = c == 0 ? 0.0 : cascades.splits[(c - 1)];
+        float band = (cascades.splits[c] - start) * 0.1;
+        float into = (cascades.splits[c] - depth) / max(band, 0.0001);
+        if (into < 1.0) {
+            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, to_light, slope), lit, into);
+        }
+    }
+    return mix(water.shadow_intensity, 1.0, lit);
+}
+
+float ae3d_shaders_lit_lamp_distance(float depth, float near, float far) {
+    return near * far / (far - depth * (far - near));
+}
+
+float ae3d_shaders_lit_lamp_shadow(int slot, vec3 surface) {
+    int base = grid.lamp_base + slot * 26;
+    vec4 head = cluster_lights[base];
+    vec4 more = cluster_lights[(base + 1)];
+    vec3 v = world_pos - head.xyz;
+    float far = head.w;
+    float strength = more.x;
+    float near = more.y;
+    vec3 a = abs(v);
+    int face = 0;
+    float along = 0.0;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = v.x > 0.0 ? 0 : 1;
+        along = a.x;
+    } else if (a.y >= a.z) {
+        face = v.y > 0.0 ? 2 : 3;
+        along = a.y;
+    } else {
+        face = v.z > 0.0 ? 4 : 5;
+        along = a.z;
+    }
+    if (strength <= 0.0 || along >= far || along <= near) {
+        return 1.0;
+    }
+    vec3 to_lamp = -v / max(length(v), 0.0001);
+    float facing = max(dot(surface, to_lamp), 0.0);
+    float slope = min(sqrt(1.0 - facing * facing) / max(facing, 0.02), 32.0);
+    float texel_world = 2.0 * along / (vec2(textureSize(lamp_shadow_map, 0)).x / 8.0);
+    int m = base + 2 + face * 4;
+    mat4 face_matrix = mat4(cluster_lights[m], cluster_lights[(m + 1)], cluster_lights[(m + 2)], cluster_lights[(m + 3)]);
+    vec4 light_space = (face_matrix * vec4(world_pos + surface * texel_world * (1.0 + slope), 1.0));
+    vec3 projected = light_space.xyz / light_space.w;
+    vec2 pxy = clamp(projected.xy * 0.5 + vec2(0.5), vec2(0.0), vec2(1.0));
+    float mine = ae3d_shaders_lit_lamp_distance(projected.z, near, far);
+    int tile = slot * 6 + face;
+    float share = 1.0 / 8.0;
+    vec2 origin = vec2(float((tile % 8)), float((tile / 8))) * share;
+    vec2 texel = vec2(1.0) / vec2(textureSize(lamp_shadow_map, 0));
+    float radius = max(water.shadow_softness, 1.0);
+    vec2 centre = origin + pxy * share;
+    vec2 lo = origin + texel * (radius + 0.5);
+    vec2 hi = origin + vec2(share) - texel * (radius + 0.5);
+    float bias = texel_world * 1.5;
+    float lit = 0.0;
+    for (int sx = -1; sx <= 1; sx += 1) {
+        for (int sy = -1; sy <= 1; sy += 1) {
+            vec2 at = clamp(centre + vec2(float(sx), float(sy)) * texel * radius, lo, hi);
+            float closest = ae3d_shaders_lit_lamp_distance(texture(lamp_shadow_map, at).x, near, far);
+            lit = lit + (mine - bias > closest ? 0.0 : 1.0);
+        }
+    }
+    return mix(1.0, mix(water.shadow_intensity, 1.0, lit / 9.0), strength);
+}
+
+float ae3d_shaders_lit_cloud_coverage_from(vec2 weather) {
+    float threshold = 1.0 - world.cloud_cover * (0.45 + 1.1 * weather.y);
+    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
+}
+
+float ae3d_shaders_lit_cloud_hash(vec3 p) {
+    uint vx = uint(int(floor(p.x)));
+    uint vy = uint(int(floor(p.y)));
+    uint vz = uint(int(floor(p.z)));
+    vx = vx * 0x5F356495;
+    vy = vy * uint(-482951495);
+    vz = vz * uint(-1496170881);
+    uint n5 = (vx ^ vy ^ vz) * 0x5F356495;
+    n5 = n5 ^ n5 >> 16u;
+    n5 = n5 * 0x7FEB352D;
+    n5 = n5 ^ n5 >> 15u;
+    n5 = n5 * uint(-2073254261);
+    n5 = n5 ^ n5 >> 16u;
+    return float(n5) * (1.0 / 4294967296.0);
+}
+
+float ae3d_shaders_lit_cloud_noise2(vec2 x, float period, float seed) {
+    vec2 i = floor(x);
+    vec2 f0 = fract(x);
+    vec2 f = f0 * f0 * (vec2(3.0) - f0 * 2.0);
+    vec2 i0 = mod(i, period);
+    vec2 i1 = mod(i + vec2(1.0), period);
+    float a = ae3d_shaders_lit_cloud_hash(vec3(i0.x, i0.y, seed));
+    float b = ae3d_shaders_lit_cloud_hash(vec3(i1.x, i0.y, seed));
+    float c = ae3d_shaders_lit_cloud_hash(vec3(i0.x, i1.y, seed));
+    float d = ae3d_shaders_lit_cloud_hash(vec3(i1.x, i1.y, seed));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+vec2 ae3d_shaders_lit_cloud_weather_at(vec2 uv) {
+    float shape = 0.0;
+    float amp = 0.5;
+    float freq = 6.0;
+    for (int o = 0; o < 5; o += 1) {
+        shape = shape + amp * ae3d_shaders_lit_cloud_noise2(uv * freq, freq, float((41 + o * 17)));
+        amp = amp * 0.5;
+        freq = freq * 2.0;
+    }
+    float shaped = clamp((shape - 0.3) / 0.4, 0.0, 1.0);
+    float bank = ae3d_shaders_lit_cloud_noise2(uv * 3.0, 3.0, 8.0);
+    return vec2(shaped, bank);
+}
+
+vec2 ae3d_shaders_lit_cloud_weather_uv(vec2 at, vec2 drift) {
+    return (at - drift) / 24000.0;
+}
+
+float ae3d_shaders_lit_cloud_coverage(vec2 at, vec2 drift) {
+    return ae3d_shaders_lit_cloud_coverage_from(ae3d_shaders_lit_cloud_weather_at(ae3d_shaders_lit_cloud_weather_uv(at, drift)));
+}
+
+float ae3d_shaders_lit_cloud_shadow(vec3 world_pos, vec2 drift) {
+    if (world.cloud_cover <= 0.0 || world.cloud_sun.y <= 0.05) {
+        return 1.0;
+    }
+    vec3 sun = normalize(world.cloud_sun);
+    float up = (1400.0 + (2600.0 - 1400.0) * 0.35 - world_pos.y) / max(sun.y, 0.05);
+    vec2 at = world_pos.xz + sun.xz * up;
+    return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, drift);
+}
+
 float ae3d_shaders_skydome_aces_inverse(float y_in) {
     float y = clamp(y_in, 0.0, 0.9999);
     float a = 2.51 - 2.43 * y;
@@ -115,12 +379,12 @@ vec3 ae3d_shaders_skydome_display_radiance(vec3 shown) {
     return vec3(ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.x)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.y)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.z)));
 }
 
-vec3 ae3d_shaders_sea_overcast_sky(vec3 shown, float overcast, vec3 overcast_colour) {
-    if (overcast <= 0.0) {
+vec3 ae3d_shaders_sea_overcast_sky(vec3 shown) {
+    if (climate.overcast <= 0.0) {
         return shown;
     }
     float luma = dot(shown, vec3(0.299, 0.587, 0.114));
-    return mix(shown, overcast_colour * (0.35 + 0.65 * luma), clamp(overcast, 0.0, 1.0));
+    return mix(shown, climate.overcast_colour * (0.35 + 0.65 * luma), clamp(climate.overcast, 0.0, 1.0));
 }
 
 vec2 ae3d_shaders_sea_sea_oct_uv(vec3 d_in, float size) {
@@ -130,6 +394,44 @@ vec2 ae3d_shaders_sea_sea_oct_uv(vec3 d_in, float size) {
         p = (vec2(1.0) - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
     }
     return ((p * 0.5 + vec2(0.5)) * (size - 2.0) + vec2(1.0)) / size;
+}
+
+int ae3d_shaders_lit_cluster_of(vec3 p) {
+    vec4 clip = (grid.view_projection * vec4(p, 1.0));
+    float w = clip.w != 0.0 ? clip.w : 1.0;
+    vec2 ndc = clip.xy / w;
+    float depth = dot(eye.depth_plane.xyz, p) + eye.depth_plane.w;
+    vec3 dims = grid.dims.xyz + vec3(0.5);
+    int dx = int(dims.x);
+    int dy = int(dims.y);
+    int dz = int(dims.z);
+    int x = clamp(int(floor((ndc.x * 0.5 + 0.5) * float(dx))), 0, dx - 1);
+    int y = clamp(int(floor((ndc.y * 0.5 + 0.5) * float(dy))), 0, dy - 1);
+    int z = 0;
+    if (depth > grid.depth.x) {
+        z = clamp(int(floor(log(depth) * grid.depth.z + grid.depth.w)), 0, dz - 1);
+    }
+    return (z * dy + y) * dx + x;
+}
+
+ClusterLamp ae3d_shaders_lit_clustered_light(int i) {
+    vec4 a = cluster_lights[(i * 5)];
+    vec4 b = cluster_lights[(i * 5 + 1)];
+    vec4 c = cluster_lights[(i * 5 + 2)];
+    vec4 d = cluster_lights[(i * 5 + 3)];
+    vec4 e = cluster_lights[(i * 5 + 4)];
+    return ClusterLamp(WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5)));
+}
+
+vec3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
+    float kelvin = clamp(kelvin_in, 1000.0, 12000.0);
+    if (kelvin < 3000.0) {
+        return mix(vec3(1.0, 0.4, 0.0), vec3(1.0, 0.7, 0.3), (kelvin - 1000.0) / 2000.0);
+    } else if (kelvin < 6500.0) {
+        return mix(vec3(1.0, 0.7, 0.3), vec3(1.0, 1.0, 1.0), (kelvin - 3000.0) / 3500.0);
+    } else {
+        return mix(vec3(1.0, 1.0, 1.0), vec3(0.7, 0.8, 1.0), (kelvin - 6500.0) / 5500.0);
+    }
 }
 
 float ae3d_shaders_sea_sea_fbm(vec2 st_in) {
@@ -150,19 +452,19 @@ float ae3d_shaders_sea_sea_ridged(vec2 st) {
     return 1.0 - abs(n * 2.0 - 1.0);
 }
 
-vec3 ae3d_shaders_sea_reflected_sky(vec3 ray_in, int sky_capture, sampler2D sky_light, int sky_texture, sampler2D sky_image, vec3 sky_colour, vec3 horizon_colour, float overcast, vec3 overcast_colour) {
+vec3 ae3d_shaders_sea_reflected_sky(vec3 ray_in) {
     vec3 ray = vec3(ray_in.x, abs(ray_in.y), ray_in.z);
-    if (sky_capture == 1) {
-        return textureLod(sky_light, ae3d_shaders_sea_sea_oct_uv(normalize(ray), 256.0), 0.5).rgb;
+    if (water.sky_capture == 1) {
+        return textureLod(sky_light_map, ae3d_shaders_sea_sea_oct_uv(normalize(ray), 256.0), 0.5).rgb;
     }
-    if (sky_texture == 1) {
+    if (water.sky_texture == 1) {
         float theta = atan(ray.z, ray.x);
         float phi = asin(clamp(ray.y, -1.0, 1.0));
         vec3 shown = textureLod(sky_image, vec2((theta + 3.14159265) / 6.28318531, (phi + 1.57079633) / 3.14159265), 0.0).rgb;
-        return ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(shown, overcast, overcast_colour));
+        return ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(shown));
     }
-    vec3 zenith = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(sky_colour, overcast, overcast_colour));
-    vec3 rim = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(horizon_colour, overcast, overcast_colour));
+    vec3 zenith = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour));
+    vec3 rim = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.horizon_colour));
     return mix(rim, zenith, smoothstep(0.0, 0.35, ray.y));
 }
 
@@ -178,21 +480,21 @@ float ae3d_shaders_sea_sea_perlin(vec2 p, int octaves) {
     return value;
 }
 
-float ae3d_shaders_sea_sea_caustics(vec3 world, float time, int on, float scale, float intensity, vec3 eye) {
-    if (on == 0) {
+float ae3d_shaders_sea_sea_caustics() {
+    if (water.caustics == 0) {
         return 0.0;
     }
-    vec2 coord = world.xz * scale;
-    vec2 warp1 = vec2(ae3d_shaders_sea_sea_perlin(coord * 0.5 + vec2(time * 0.02), 2), ae3d_shaders_sea_sea_perlin(coord * 0.5 + vec2(time * 0.025) + vec2(5.2, 1.3), 2));
-    float caustic1 = ae3d_shaders_sea_sea_perlin(coord + warp1 * 0.3 + vec2(time * 0.015), 3);
-    vec2 warp2 = vec2(ae3d_shaders_sea_sea_perlin(coord * 0.8 - vec2(time * 0.018), 2), ae3d_shaders_sea_sea_perlin(coord * 0.8 - vec2(time * 0.022) + vec2(3.7, 2.1), 2));
-    float caustic2 = ae3d_shaders_sea_sea_perlin(coord * 1.3 + warp2 * 0.25 - vec2(time * 0.012), 3);
-    float caustic3 = ae3d_shaders_sea_sea_perlin(coord * 2.0 + vec2(time * 0.03), 2);
+    vec2 coord = world_pos.xz * water.caustics_scale;
+    vec2 warp1 = vec2(ae3d_shaders_sea_sea_perlin(coord * 0.5 + vec2(water.time * 0.02), 2), ae3d_shaders_sea_sea_perlin(coord * 0.5 + vec2(water.time * 0.025) + vec2(5.2, 1.3), 2));
+    float caustic1 = ae3d_shaders_sea_sea_perlin(coord + warp1 * 0.3 + vec2(water.time * 0.015), 3);
+    vec2 warp2 = vec2(ae3d_shaders_sea_sea_perlin(coord * 0.8 - vec2(water.time * 0.018), 2), ae3d_shaders_sea_sea_perlin(coord * 0.8 - vec2(water.time * 0.022) + vec2(3.7, 2.1), 2));
+    float caustic2 = ae3d_shaders_sea_sea_perlin(coord * 1.3 + warp2 * 0.25 - vec2(water.time * 0.012), 3);
+    float caustic3 = ae3d_shaders_sea_sea_perlin(coord * 2.0 + vec2(water.time * 0.03), 2);
     float combined = caustic1 * 0.5 + caustic2 * 0.3 + caustic3 * 0.2;
     combined = pow(abs(combined), 2.5) * 1.3;
     combined = smoothstep(0.2, 0.8, combined);
-    float attenuation = 1.0 / (1.0 + length(world.xz - eye.xz) * 0.00005);
-    return combined * intensity * attenuation;
+    float attenuation = 1.0 / (1.0 + length(world_pos.xz - eye.position.xz) * 0.00005);
+    return combined * water.caustics_intensity * attenuation;
 }
 
 vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
@@ -203,11 +505,6 @@ vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     vec2 uv_prev = prev.xy / prev.w * 0.5 + vec2(0.5);
     return uv_now - uv_prev;
 }
-
-layout(location = 2) in vec3 world;
-layout(location = 3) in vec4 clip_now;
-layout(location = 4) in vec4 clip_prev;
-layout(location = 5) in float eye_below;
 layout(location = 0) out vec4 out_colour;
 layout(location = 1) out vec2 out_velocity;
 
@@ -216,12 +513,12 @@ void main() {
     if (key.direction.x != 0.0 || key.direction.y != 0.0 || key.direction.z != 0.0) {
         light_dir = normalize(key.direction);
     } else {
-        light_dir = normalize(key.position - world);
+        light_dir = normalize(key.position - world_pos);
     }
-    vec3 view_dir = normalize(eye.position - world);
-    float distance_from_camera = length(eye.position - world);
+    vec3 view_dir = normalize(eye.position - world_pos);
+    float distance_from_camera = length(eye.position - world_pos);
     float far = smoothstep(0.0, eye.far * 0.35, distance_from_camera);
-    vec2 p = world.xz;
+    vec2 p = world_pos.xz;
     float t = water.time;
     float dhx = 0.0;
     float dhz = 0.0;
@@ -309,8 +606,16 @@ void main() {
     float v_dot_h = max(dot(view_dir, half_dir), 0.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(mirror_norm, view_dir), 0.001), 5.0);
     float mirror = water.reflection != 0 ? clamp(water.reflection_intensity, 0.0, 1.0) : 0.0;
-    vec3 sun = key.colour * key.intensity;
-    vec3 sky_lit = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour, weather.overcast, weather.overcast_colour));
+    float shaded = 1.0;
+    if (cascades.on != 0) {
+        shaded = ae3d_shaders_lit_shadow_factor(swell);
+    }
+    if (grid.key_lamp >= 0 && grid.lamp_base >= 0) {
+        shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, swell);
+    }
+    shaded = shaded * ae3d_shaders_lit_cloud_shadow(world_pos, vec2(world.cloud_drift.z, world.cloud_drift.w));
+    vec3 sun = key.colour * key.intensity * shaded;
+    vec3 sky_lit = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour));
     if (water.sky_capture == 1) {
         sky_lit = texture(sky_irradiance, ae3d_shaders_sea_sea_oct_uv(vec3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
@@ -323,15 +628,51 @@ void main() {
     float ggx_g = n_dot_v / (n_dot_v * (1.0 - ggx_k) + ggx_k) * (n_dot_l / (n_dot_l * (1.0 - ggx_k) + ggx_k));
     float ggx_fs = 0.02 + 0.98 * pow(1.0 - v_dot_h, 5.0);
     vec3 glitter = sun * (ggx_d * ggx_g * ggx_fs) / (4.0 * n_dot_l * n_dot_v + 0.0001) * n_dot_l;
+    vec3 lamp_body = vec3(0.0);
+    if (grid.dims.w > 0.5) {
+        int cell_at = ae3d_shaders_lit_cluster_of(world_pos);
+        int first = int((cluster_words[(cell_at * 2)] + 0.5));
+        int count = int((cluster_words[(cell_at * 2 + 1)] + 0.5));
+        for (int k2 = 0; k2 < count; k2 += 1) {
+            ClusterLamp cl = ae3d_shaders_lit_clustered_light(int((cluster_words[(first + k2)] + 0.5)));
+            WorldLight lamp = cl.light;
+            vec3 lgap = lamp.position - world_pos;
+            float far2 = dot(lgap, lgap);
+            if (far2 >= cl.reach * cl.reach) {
+                continue;
+            }
+            float l_dist = sqrt(far2);
+            vec3 l_dir = lgap / max(l_dist, 0.0001);
+            float attenuation = 1.0 / (lamp.constant + lamp.linear * l_dist + lamp.quadratic * far2);
+            if (lamp.kind == 2) {
+                attenuation = attenuation * smoothstep(lamp.cos_outer, lamp.cos_inner, dot(-l_dir, normalize(lamp.direction)));
+            }
+            float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, l_dist);
+            vec3 radiance = lamp.colour * ae3d_shaders_lit_kelvin_to_rgb(lamp.temperature) * (lamp.intensity * attenuation * fade_out);
+            if (cl.slot >= 0 && grid.lamp_base >= 0 && dot(radiance, vec3(0.333)) > 0.002) {
+                radiance = radiance * ae3d_shaders_lit_lamp_shadow(cl.slot, swell);
+            }
+            vec3 l_half = normalize(l_dir + view_dir);
+            float l_ndl = max(dot(norm, l_dir), 0.0);
+            float l_ndh = max(dot(norm, l_half), 0.0);
+            float l_vdh = max(dot(view_dir, l_half), 0.0);
+            float l_denom = l_ndh * l_ndh * (alpha2 - 1.0) + 1.0;
+            float l_d = alpha2 / (3.14159265 * l_denom * l_denom);
+            float l_g = n_dot_v / (n_dot_v * (1.0 - ggx_k) + ggx_k) * (l_ndl / (l_ndl * (1.0 - ggx_k) + ggx_k));
+            float l_f = 0.02 + 0.98 * pow(1.0 - l_vdh, 5.0);
+            glitter = glitter + radiance * (l_d * l_g * l_f) / (4.0 * l_ndl * n_dot_v + 0.0001) * l_ndl;
+            lamp_body = lamp_body + radiance * (0.12 + 0.30 * l_ndl);
+        }
+    }
     vec3 base = water.colour;
     if (base.x == 0.0 && base.y == 0.0 && base.z == 0.0) {
         base = vec3(0.02, 0.08, 0.14);
     }
-    vec3 body = base * (sky_lit * 0.7 + sun * (0.12 + 0.30 * n_dot_l));
+    vec3 body = base * (sky_lit * 0.7 + sun * (0.12 + 0.30 * n_dot_l) + lamp_body);
     float tallest = (water.amplitudes[0] + water.amplitudes[1] + water.amplitudes[2] + water.amplitudes[3]) * water.height;
     float crest = clamp(field_height / max(tallest, 0.001), 0.0, 1.0);
     float through = pow(clamp(dot(view_dir, -light_dir), 0.0, 1.0), 3.0) * (0.3 + 0.7 * crest) + crest * 0.25 * n_dot_l;
-    vec3 scatter = (base * 2.5 + vec3(0.0, 0.06, 0.04)) * sun * 0.30 * through;
+    vec3 scatter = (base * 2.5 + water.crest_colour) * sun * (0.30 * water.crest_strength) * through;
     float foam = 0.0;
     if (water.foam != 0 && tallest > 0.0) {
         float torn = ae3d_shaders_sea_sea_ridged(p * ripple_freq * 0.08 + vec2(water.time * 0.02));
@@ -340,16 +681,6 @@ void main() {
         foam = foam * (0.55 + 0.45 * ae3d_shaders_sea_sea_noise(p * ripple_freq * 1.5 + vec2(ripple_time * 0.5)));
         foam = foam * (clamp(water.foam_intensity, 0.0, 2.0) * (1.0 - 0.7 * far));
         foam = clamp(foam, 0.0, 1.0);
-    }
-    vec3 sky_hit = ae3d_shaders_sea_reflected_sky(reflect(-view_dir, mirror_norm), water.sky_capture, sky_light_map, water.sky_texture, sky_image, water.sky_colour, water.horizon_colour, weather.overcast, weather.overcast_colour);
-    vec3 final_colour = mix(body + scatter, sky_hit, fresnel * mirror) + glitter * (1.0 - 0.6 * foam);
-    vec3 foam_lit = vec3(0.85) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
-    final_colour = mix(final_colour, foam_lit, foam);
-    float caustic = ae3d_shaders_sea_sea_caustics(world, water.time, water.caustics, water.caustics_scale, water.caustics_intensity, eye.position);
-    final_colour = final_colour + sun * caustic * 0.1;
-    if (weather.fog != 0) {
-        float haze = smoothstep(weather.fog_start, weather.fog_end, distance_from_camera) * weather.fog_intensity;
-        final_colour = mix(final_colour, weather.fog_radiance, clamp(haze, 0.0, 1.0));
     }
     float below = 1000.0;
     if (eye.depth_on == 1) {
@@ -360,48 +691,59 @@ void main() {
             vec4 clip = vec4(vec3(ndc.x, ndc.y, dd), 1.0);
             vec4 at = (eye.inv_view_projection * clip);
             vec3 ground = at.xyz / at.w;
-            below = max(distance(eye.position, ground) - distance(eye.position, world), 0.0);
+            below = max(distance(eye.position, ground) - distance(eye.position, world_pos), 0.0);
         }
     }
     float clear = 1.0 - exp(-below / max(water.depth_fade, 0.01));
+    float opacity = water.opacity;
+    if (opacity <= 0.01) {
+        opacity = 0.85;
+    }
+    float body_cover = opacity * clear;
+    float reflected = fresnel * mirror;
+    float cover = body_cover + reflected - body_cover * reflected;
+    vec3 sky_hit = ae3d_shaders_sea_reflected_sky(reflect(-view_dir, mirror_norm));
+    vec3 lit = (body + scatter) * (body_cover * (1.0 - reflected)) + sky_hit * reflected + glitter * (1.0 - 0.6 * foam);
+    vec3 foam_lit = vec3(0.85) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
+    lit = mix(lit, foam_lit, foam);
+    cover = mix(cover, 1.0, foam);
+    float caustic = ae3d_shaders_sea_sea_caustics();
+    lit = lit + sun * (caustic * 0.1 * cover);
+    if (climate.fog != 0) {
+        float haze = smoothstep(climate.fog_start, climate.fog_end, distance_from_camera) * climate.fog_intensity;
+        lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
+    }
     if (eye.depth_on == 1 && below < 999.0) {
         float wash = 1.0 - smoothstep(0.0, max(water.shore_foam, 0.01), below);
         float lace = 0.5 + 0.5 * ae3d_shaders_sea_sea_noise(p * ripple_freq * 0.8 + vec2(ripple_time * 0.3));
-        float shore_foam = wash * wash * lace * 0.9;
+        float shore_foam = clamp(wash * wash * lace * 0.9, 0.0, 1.0);
         vec3 shore_lit = vec3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
-        final_colour = mix(final_colour, shore_lit, clamp(shore_foam, 0.0, 1.0));
-        foam = max(foam, shore_foam);
+        lit = mix(lit, shore_lit, shore_foam);
+        cover = mix(cover, 1.0, shore_foam);
     }
-    float alpha = water.opacity;
-    if (alpha <= 0.01) {
-        alpha = 0.85;
-    }
-    alpha = mix(alpha, 1.0, fresnel * mirror);
-    alpha = alpha * clear;
-    alpha = mix(alpha, 1.0, foam);
     float underwater_depth = max(0.0, eye_below);
     if (underwater_depth > 0.0) {
-        vec3 sky_through = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour, weather.overcast, weather.overcast_colour));
+        vec3 sky_through = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour));
         vec3 through_sky = mix(sky_through, water.colour * sky_through, 0.35);
         vec3 under = normalize(mix(vec3(0.0, 1.0, 0.0), norm, 0.35));
         float overhead = clamp(dot(under, -view_dir), 0.0, 1.0);
         float window = smoothstep(0.15, 0.75, overhead);
         vec3 underside = mix(water.colour * sky_through * 0.55, through_sky, window);
         float deep = clamp(underwater_depth * 0.0025, 0.0, 0.5);
-        final_colour = mix(underside, water.colour * sky_through * 0.5, deep);
+        vec3 seen_under = mix(underside, water.colour * sky_through * 0.5, deep);
         vec3 refracted = normalize(reflect(-view_dir, under));
         float glint = pow(max(0.0, dot(refracted, light_dir)), 48.0);
-        final_colour = final_colour + key.colour * glint * 0.8 * window;
-        final_colour = final_colour + vec3(caustic * 0.35) * window;
+        seen_under = seen_under + key.colour * glint * 0.8 * window;
+        seen_under = seen_under + vec3(caustic * 0.35) * window;
         float underwater_fog = clamp(distance_from_camera * 0.0002, 0.0, 0.85);
         vec3 murk = water.colour * sky_through * 0.4;
-        if (weather.fog != 0) {
-            underwater_fog = smoothstep(weather.fog_start, weather.fog_end, distance_from_camera) * weather.fog_intensity;
-            murk = weather.fog_radiance;
+        if (climate.fog != 0) {
+            underwater_fog = smoothstep(climate.fog_start, climate.fog_end, distance_from_camera) * climate.fog_intensity;
+            murk = climate.fog_radiance;
         }
-        final_colour = mix(final_colour, murk, underwater_fog);
+        lit = mix(seen_under, murk, underwater_fog) * cover;
     }
-    alpha = clamp(alpha, 0.001, 0.98);
-    out_colour = vec4(final_colour, alpha);
+    float alpha = clamp(cover, 0.001, 0.98);
+    out_colour = vec4(lit / alpha, alpha);
     out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter);
 }

@@ -80,11 +80,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   move ([Shadows](#shadows), both
   backends), volumetric clouds and their shadows, a sky drawn from the sun by
   the hour or a painted one, fog mixed in as light before the frame's one
-  tone curve and the key
-  lamp's light scattered in the fogged air (the haze stands around a lamp
-  and thins away from it, marched along the view ray; both backends,
-  `rendering.set_frame_haze`), MSAA, FXAA and bloom. Screen-space
-  reflections on wet surfaces on Vulkan.
+  tone curve, volumetric fog on Vulkan (the sun's shafts, shadows through
+  the air and lamps glowing in it; [Volumetric fog](#volumetric-fog)),
+  MSAA, FXAA and bloom, a colour grade from a strip PNG or a .cube
+  ([Colour grading](#colour-grading)). Screen-space reflections on wet
+  surfaces on Vulkan.
 - **A wet road, not a mirror.** The reflection (`engine_set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
@@ -159,6 +159,27 @@ The feature list in full, with the reasoning behind each. The [README](../README
   waterline. From underneath, the
   surface is the sky through the swell and the seabed is lit by a two-scale
   caustic web with a chromatic fringe.
+- **Water lit as the ground beside it is (#1190-#1194, Vulkan).** The sea's
+  pixel shader reads the frame's camera and world sets as every lit surface
+  does, with nothing copied: the sun's (or the moon's) cascades and the key
+  lamp's cube shadow its glitter, body and crest light, as dark as
+  `water.simulation_set_shadow` says (1 takes all of the key light, the
+  sky's light stays); the clouds' shadows drift across it; and the light
+  grid's lamps lay their paths of glitter on it and light its body within
+  their reach, through their own shadows. Its key light is the scene's key,
+  the sun by day and the moon by night, not the first lamp in the list.
+  What it reflects is kept apart from what it lets through (premultiplied
+  by its coverage): the body thins with the depth under it, the mirror and
+  the glitter do not, so a clear shallow is seen through from above and
+  still mirrors the sky at a grazing look. The light through the crests
+  takes a tint and a strength, `water.simulation_set_crest_light(w, r, g,
+  b, strength)` (0.0, 0.06, 0.04 and 1 by default; 0 for none), saved in
+  scene files. A water draw costs what any draw does: its blocks are filled
+  by copies resolved once (41 surfaces, 0.5 ms of CPU a frame against 7.3
+  before; `benchmarks/bench_water.ae`); the shadows and the clouds add
+  about 3 ms of GPU to those 41 at 2560x1440, 4x MSAA, on an M1 Pro.
+  `tests/test_water_light.ae` holds the shadow, a lamp at night and the key
+  light; `tests/test_gpu_sea.ae` the lighting point by point.
 - **Volumetric clouds.** A layer of cloud marched in the sky shader over
   whatever sky is set, built the way a production sky builds it: a weather
   map says where cloud is and what kind, from a low stratus to a tall
@@ -1073,6 +1094,82 @@ quarter megabyte it is halved the frame rate. `street_drive` and
 exposure keeps it and a test's pixels do not move under it
 (`tests/test_exposure`).
 
+### Volumetric fog
+
+`engine_set_volumetric_fog(e, density, falloff, base, reach, anisotropy,
+albedo)` fills the air between the eye and the scene with a participating
+medium, on Vulkan (#915). The sun comes through a gap between buildings as a
+shaft, a wall's shadow falls through the air, and a street lamp glows in the
+mist within its reach. It all happens in the scene's light, after the
+screen-space reflections and before TAA and the tone curve, so the fog is
+light like any other and the frame's one exposure and curve apply to it.
+
+- **The medium.** `density` is the extinction per metre at and below `base`
+  metres up: 0.02 is a light haze, 0.1 a thick fog, 0 turns it off. Above
+  `base` it falls by e every 1/`falloff` metres; 0 keeps it alike at every
+  height, and 0.5 lays mist in the low ground. `albedo` is the share of what
+  it takes out that it scatters. `anisotropy` is the Henyey-Greenstein g:
+  0 scatters every way, and 0.9 gathers bright shafts round the sun.
+- **The grid.** A froxel grid of 160 by 90 by 64 cells covers the view out to
+  `reach` metres, its slices spread in log depth from 0.5 m. There are three
+  compute passes:
+  - **Light:** each cell takes the sun through the shadow cascades, the sky's
+    light (the colour of `engine_set_fog`) and the 16 lamps nearest the eye
+    that reach the view, with the lit shader's own attenuation, cut at each
+    lamp's reach.
+  - **Integrate:** each column is integrated front to back, conserving energy
+    across a slice (Hillaire 2015).
+  - **Apply:** the scene is seen through the column at its depth; past
+    `reach`, it is seen through all of the column.
+- **Stable.** The cell's sample is jittered along its slice each frame and
+  blended with the last frame's at the same world point (reprojected by the
+  previous view-projection), nine parts history to one. A still camera's
+  frames agree to within the jitter's step. Setting the fog again lets the
+  history go.
+- **Cost.** Measured at 2560×1440 on an M1 Pro: 0.95 ms (post 3.05 ms to
+  4.00 ms over 300 frames, unthrottled). The grid is the same at any
+  resolution, so only the apply pass grows with the pixels.
+- **On OpenGL** the distance fog stands alone. The old per-model
+  `volumetric_*` preset, a march inside each material towards the key light,
+  is retired: the grid lights all the air once, for every lamp and the sun,
+  and with shadows.
+
+`AE3D_VFOG=n` turns it on in any program at n thousandths a metre, which is
+handy for looking at a scene in fog without changing its code.
+
+### Colour grading
+
+A grade is the art-directed look of a frame: warm at dawn, cold at night, a
+sickly green in a poisoned fog. It is made the way colourists make one. Take
+a screenshot, paste the neutral strip beside it, grade both together in an
+image tool, and cut the strip back out. On both renderers (#1118):
+
+- `grade.write_strip(grade.neutral(32), "neutral.png")` writes the neutral
+  strip: 1024 by 32, thirty-two squares side by side. Blue rises from square
+  to square, red rises to the right inside each square and green rises down.
+- `engine_load_grade(e, path)` reads a strip PNG of any size n (n² wide by n
+  high, n from 2 to 64) or an Adobe/Resolve `.cube` file (`LUT_3D_SIZE`, a
+  domain of 0 to 1). It returns a handle, or 0 after printing why.
+  `engine_add_grade(e, table)` takes a table a program made with
+  `ae3d.grade` instead.
+- `engine_set_grade(e, a, b, t)` grades the frame by `a`, `t` of the way (0
+  to 1) toward `b`. A day's look moves with `t` over the hour, from dawn's
+  grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
+  `engine_free_grade` lets one go.
+
+The table is a 3D texture read trilinearly in the composite. The lookup
+happens on the colour the pixel shows: after the exposure, ACES and the sRGB
+encoding, and before the grain, FXAA, and the program's own after-tone-map
+pass. A grade authored on a screenshot therefore applies exactly as
+authored. Colour c is looked up at c·(n−1)/n + 0.5/n, so 0 and 1 land on the
+first and last texel centres, and the neutral table returns every colour
+within half an 8-bit step. The cost is one or two texture taps a pixel.
+`grade.lookup(table, colour)` is the same lookup on the CPU, for colouring a
+HUD to match or checking a table.
+
+`AE3D_GRADE=look.cube` grades any program by a file, to judge a look on a
+real scene without changing its code.
+
 ### Billboards
 
 `model_set_billboard(m, mode)` turns a point-instanced model's mesh to the
@@ -1255,11 +1352,13 @@ model's second UV set, or its first when it has none.
   surface by its value and the channel's strength
   (`model_set_damage_colour`).
 - **The second UV set.** `mesh_set_uv1`, read from glTF's TEXCOORD_1, is
-  carried in the skin stream, which is now three vec4s a vertex: joints,
-  weights, then the UV set and two spare floats (the alignment the compute
-  skinning reads). A vertex without one reads (-1, -1), from the stride-zero
-  empty element on Vulkan and the generic attribute on OpenGL, and the
-  shader takes the first set. Give a figure whose first UVs are mirrored or
+  carried in the mesh's second stream, three vec4s a vertex: joints,
+  weights, then the UV set, the vertex's colour (RGBA8 in one float's
+  bytes) and a spare float (the alignment the compute skinning reads). The
+  stream is a mesh's whether or not a skeleton poses it: a static mesh with
+  a second UV set or colours draws through the pipelines that read it, its
+  vertices unposed (#1125, Vulkan). A vertex without one reads (-1, -1)
+  and the shader takes the first set. Give a figure whose first UVs are mirrored or
   tiled a second set: a mask over overlapping UVs puts two places in one
   texel.
 - **Sending it.** OpenGL writes a changed mask with `glTexSubImage2D`.
@@ -1297,7 +1396,8 @@ texels, the same texels on both renderers. On a 256 x 256 mask a hit costs
 - **The second UV set:** on a skinned grid whose first UVs mirror its left
   half onto its right, a splat on the right draws 517 blood pixels there and
   none on the left (517 there too without the second set), and the blood
-  moves with the skin.
+  moves with the skin. The same grid with no skeleton draws 587 on the
+  right and none on the left (Vulkan).
 - **Validation:** none under the Khronos layer with synchronisation
   validation.
 
@@ -1407,6 +1507,89 @@ the scene DSL writes `emissive(r, g, b, strength)` and `emissive_map(path)`.
 - an emissive orange reads 225 195 0;
 - a half-white map glows only on its white half;
 - OpenGL and Vulkan agree to 1 of 255.
+
+### A surface's roughness, metallic and occlusion maps (#1113, Vulkan)
+
+Wet mud beside dry grass, polished metal beside its rust: one material whose
+roughness and metallic vary across it.
+- `core.model_set_roughness_map(m, path)` (`material_set_roughness_path`)
+  reads roughness from the map's G and metallic from its B, times the
+  material's roughness and metallic (`model_set_pbr`), as glTF's
+  `metallicRoughnessTexture` is;
+- `core.model_set_occlusion_map(m, path, strength)`
+  (`material_set_occlusion_path`) reads baked ambient occlusion from its R,
+  which darkens the sky's light on the surface by `strength` (0 none, 1 all
+  of it) and leaves the lights', as glTF's `occlusionTexture` is.
+
+Both are data, read linear, and drawn as one texture in glTF's ORM layout
+(occlusion R, roughness G, metallic B) at binding 12 of Vulkan's draw set:
+an image named for both (glTF's ORM files) is that texture as it is, and
+two different images are packed into one at load, at the larger's size. A
+material without them binds the default texture there and reads neither.
+One binding, not two, keeps the ray-query lit shader within the sixteen
+samplers a Metal stage takes, and a pixel reads one texel for the three.
+The scene file keeps `roughness_path`, `occlusion_path` and
+`occlusion_strength`. `tests/test_surface_maps.ae` holds a map's G of 1 to
+the factor's roughness and its G of 0.1 to a smooth surface, its B to metal,
+and an occlusion map's R of 0 to a darker sky light, none at strength 0.
+
+### Vertex colour (#1126, Vulkan)
+
+A terrain's tint, a foliage card's darkening at its base, a prop's painted
+grime: a colour per vertex, multiplying the material's (and an instance's).
+`core.mesh_set_color(mesh, i, r, g, b, a)` sets one, `mesh_has_colors` and
+`mesh_color` read them back; glTF's `COLOR_0` (VEC3 or VEC4, floats or
+normalized bytes or shorts) is read into it. The colour is four bytes in the
+mesh's second stream, beside the second UV set, so a skinned figure keeps
+its colours and a static mesh with colours draws as one with a second UV
+set does. Decimation averages it where vertices merge. A mesh without
+colours reads white and pays nothing: the draw's `vertex_colour` flag is off
+and its pipeline reads no stream. `tests/test_vertex_colour.ae` holds a
+square's red and blue vertices to red and blue on screen, static and
+skinned, and the square without them to one even grey.
+
+### Ground layers: up to four surfaces in one (#1114, Vulkan)
+
+Terrain made of grass, mud, sand and rock with soft borders between them,
+in one mesh and one draw:
+- `core.model_set_layer(m, k, albedo, normal, scale, roughness)`
+  (`material_set_layer`) sets layer `k` (0 to 3): its colour map, whose
+  alpha is the layer's height (opaque for none), its normal map ("" for a
+  level one), how many times it repeats a UV unit (or, for a triplanar
+  material, the metres of a repeat) and its roughness factor. A material
+  with layers draws them in place of its texture and normal map.
+- `core.mesh_set_splat(mesh, i, w0, w1, w2, w3)` gives a vertex its
+  weights of the four, taken over their sum. They ride in the mesh's
+  second stream as four bytes, beside the second UV set and the colour; a
+  vertex with none is all layer 0, and decimation averages them.
+- `core.model_set_layer_blend(m, depth)` blends by height: each layer's
+  height is added to its weight and only the layers within `depth` of the
+  highest are kept, each by its weight. At a border the higher texture
+  shows through first, so the line follows it (grass over sand) instead of
+  fading straight across. 0 blends by the weights alone; 0.15 is the
+  default.
+- The material's triplanar mapping and hex tile-breakup (#737) apply to
+  every layer, and its variation and detail to the result.
+
+The layers are two array textures, the colours (sRGB) and the normals
+(linear), each layer at the largest layer's size (smaller ones resampled
+to it, wrapping as they repeat), at bindings 14 and 15 of the draw set.
+Two materials naming the same layers share the arrays. The pixel shader
+reads a layer only where the weights give it any, at the gradients of the
+quad's UV (`texture_layer_grad`): a two-layer border costs two layers'
+reads, not four. `tests/test_ground_layers.ae` covers:
+- the layers drawn where their weights put them;
+- a border that mixes with no blend depth and follows a checkered height
+  with one (93% of the border's pixels one layer or the other, against
+  none);
+- a layer's normal map turning only its own surface;
+- triplanar layers read by position (a checker along a border on a mesh
+  with no UVs);
+- hex tiling.
+
+A scene file keeps a material's layers and blend depth, and the mesh file
+of a generated mesh (a terrain) keeps its second UV, colours and layer
+weights, so a saved ground comes back painted.
 
 ### Cutouts: glTF's alphaMode, and their shadows
 
@@ -2154,9 +2337,15 @@ past its distance there were no shadows at all.
 
 - **The splits.** The view is cut in depth into four slices, out to the
   shadow distance (`engine_set_shadow_distance`), or as far as the scene
-  reaches when none is set. The cuts are three-quarters logarithmic and a
-  quarter uniform, so the near slice is short and sharp and the far one
-  long.
+  reaches when none is set. The cuts are 95% logarithmic and 5% uniform,
+  and the logarithmic cut runs from a metre out rather than from the
+  camera's near plane, so the near slice is a few metres deep on any
+  scene. Logarithmic from a tenth of a metre, its first cut fell under a
+  metre out and needed a quarter uniform to be usable, and on a scene a
+  kilometre deep the quarter made the near slice the depth of the scene
+  over sixteen: on `examples/race_track.ae`, 1130 m deep, the near slice
+  was 71 m and its texels about 7 cm, a car's shadow a staircase. It is
+  now 19.6 m and 1.9 cm.
 - **One map each.** Every slice gets a 2048-texel map in one 4096-texel
   depth atlas, two by two.
 - **The fit.** Each map is fitted to the smallest sphere around its slice
@@ -2179,6 +2368,14 @@ past its distance there were no shadows at all.
   and 250 with the test. Vulkan draws the casters kind by kind -- plain and batched,
   skinned, crowds, point streams -- each into every cascade in turn, so each
   pipeline is bound once.
+- **The bias.** The shader reads a receiver off its surface by world
+  lengths in its cascade's texels: along its normal by a texel, more as it
+  turns from the light, and toward the light by as many texels as the
+  filter's taps lie out. It used to subtract a fixed share of the map's
+  depth instead, and that depth runs back as far as the scene does: on the
+  1130 m track the share was most of a metre, every shadow within it of
+  its caster was lost, and a car's shadow started a body's length from its
+  wheels.
 - **The seams.** The scene shader picks a pixel's cascade by its depth
   along the view and blends the next one in over the last tenth of each, so
   no seam shows where the texels change size.

@@ -105,6 +105,22 @@ struct QuotedPass {
     over: ptr             // a program's pair's: laid over what is there by its alpha, depth-tested and written
     over_culled: ptr      // the same, its back faces culled
     borrowed: bool        // a program's pass: its shader is the program's, never freed here
+    scene: bool           // a pair whose pixel shader reads the scene's camera and world sets (1 and 2), its
+                          // vertex block after them at 3: the water's (#1194)
+    sampled: int          // the textures its shader samples, own and placed; -1 until read (sampling)
+    placed: long          // a bit for each of them a scene set binds: found by name, read once (#1190)
+}
+
+// The textures a pass's own set holds: those its shader samples that no
+// capture_binding placed in a scene set, in the shader's order.
+own_textures(s: *GpuShader) -> int {
+    n = 0
+    k = 0
+    while k < gpu.samplers_count(s) {
+        if !gpu.sampler_placed(s, k) { n = n + 1 }
+        k = k + 1
+    }
+    return n
 }
 
 // The pass of `s` (which it then owns) drawn into `render_pass` up to
@@ -120,6 +136,7 @@ pass_new(s: *GpuShader, vert: int, frag: int, hash: long, render_pass: @keep ptr
         return null
     }
     p = calloc(1, sizeof(QuotedPass)) as *QuotedPass
+    p.sampled = 0 - 1
     p.shader = s as ptr
     p.hash = hash
     p.size = gpu.params_size(s)
@@ -159,6 +176,7 @@ program_pass_new(s: *GpuShader, spirv: *QuotedSpirv, render_pass: @keep ptr, dra
         return null
     }
     p = calloc(1, sizeof(QuotedPass)) as *QuotedPass
+    p.sampled = 0 - 1
     p.shader = s as ptr
     p.borrowed = true
     p.hash = spirv.hash
@@ -205,6 +223,7 @@ program_pair_new(vs: *GpuShader, ps: *GpuShader, spirv: *QuotedSpirv, render_pas
     }
     stale_pair(vs, ps, spirv.hash)
     p = calloc(1, sizeof(QuotedPass)) as *QuotedPass
+    p.sampled = 0 - 1
     p.shader = ps as ptr
     p.vshader = vs as ptr
     p.borrowed = true
@@ -280,13 +299,15 @@ pair_new(vs: *GpuShader, ps: *GpuShader, vert: int, frag: int, vhash: long, phas
         return null
     }
     p = calloc(1, sizeof(QuotedPass)) as *QuotedPass
+    p.sampled = 0 - 1
     p.shader = ps as ptr
     p.hash = phash
     p.vshader = vs as ptr
     p.vhash = vhash
     p.size = gpu.params_size(ps)
     p.vsize = gpu.params_size(vs)
-    p.textures = gpu.samplers_count(ps)
+    p.textures = own_textures(ps)
+    p.scene = gpu.vertex_set(vs) == vkdesc.SCENE_SETS
     p.base = 0
     if p.size > 0 { p.base = 1 }
     p.image_layout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -395,7 +416,9 @@ make_layouts(p: *QuotedPass) -> bool {
         return false
     }
     free(cell)
-    // A pair's vertex block, read by the vertex stage, at set 1.
+    // A pair's vertex block, read by the vertex stage, at set 1; or at 3,
+    // after the scene's camera and world sets its pixel shader reads at 1
+    // and 2 (scene).
     sets = 1
     if p.vshader != null {
         vb = calloc(1, sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
@@ -418,10 +441,15 @@ make_layouts(p: *QuotedPass) -> bool {
             return false
         }
         sets = 2
+        if p.scene { sets = vkdesc.SCENE_SETS + 1 }
     }
     cell = calloc(sets, 8)
     (cell as ptr[])[0] = p.set_layout
-    if sets == 2 { (cell as ptr[])[1] = p.vset_layout }
+    if p.scene && p.vshader != null {
+        (cell as ptr[])[1] = vkdesc.view_layout()
+        (cell as ptr[])[2] = vkdesc.world_layout()
+    }
+    if sets > 1 { (cell as ptr[])[sets - 1] = p.vset_layout }
     pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
     pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
     pl.setLayoutCount = sets
@@ -593,7 +621,26 @@ set_shader(p: *QuotedPass, s: *GpuShader) {
     fresh(s, p.hash)
     gpu.shader_free(p.shader as *GpuShader)
     p.shader = s as ptr
+    p.sampled = 0 - 1
 }
+
+// How many textures the pass's shader samples, and which of them a scene
+// set binds, read from the shader once: each is found by name, and a draw
+// asked it of every texture twice (#1190).
+sampling(p: *QuotedPass) {
+    if p.sampled >= 0 { return }
+    ps = p.shader as *GpuShader
+    all = gpu.samplers_count(ps)
+    bits = 0 as long
+    t = 0
+    while t < all && t < 64 {
+        if gpu.sampler_placed(ps, t) { bits = bits | ((1 as long) << t) }
+        t = t + 1
+    }
+    p.placed = bits
+    p.sampled = all
+}
+placed_at(p: *QuotedPass, t: int) -> bool { return ((p.placed >> t) & (1 as long)) != 0 }
 
 // Nothing when `s`'s tree hashes to `made_from`, the hash ae3d.vkspirv's
 // words for it were made from. Otherwise the program ends, non-zero, naming
@@ -669,19 +716,22 @@ prepare_with(p: *QuotedPass, slot: int, draw: int, views: ptr, samplers: ptr, pa
     block = (p.blocks as ptr[])[at] as *HostBuffer
     if set == null || (p.base == 1 && block == null) { return null }
     if p.textures > 0 && (views == null || samplers == null) { return null }
-    // The count in a local, never below 0, so the allocations below are not
-    // sized by a negative int widened (gcc's -Walloc-size-larger-than).
-    n = p.textures
-    if n < 0 { return null }
+    // The views and samplers are given for every texture the shader samples,
+    // in its order; the pass's own set names those that are its own (a
+    // texture placed in a scene set is bound with that set).
+    ps = p.shader as *GpuShader
+    sampling(p)
+    all = p.sampled
+    if all < 0 { return null }
     t = 0
-    while t < n {
-        if (views as ptr[])[t] == null || (samplers as ptr[])[t] == null { return null }
+    while t < all && p.textures > 0 {
+        if !placed_at(p, t) && ((views as ptr[])[t] == null || (samplers as ptr[])[t] == null) { return null }
         t = t + 1
     }
     if block != null && params != null {
         _m = memcpy(block.mapped, params, p.size)
     } else if block != null {
-        gpu.params_write(p.shader as *GpuShader, block.mapped)
+        gpu.params_write(ps, block.mapped)
     }
     if p.vshader != null {
         vblock = (p.vblocks as ptr[])[at] as *HostBuffer
@@ -692,21 +742,29 @@ prepare_with(p: *QuotedPass, slot: int, draw: int, views: ptr, samplers: ptr, pa
             gpu.params_write(p.vshader as *GpuShader, vblock.mapped)
         }
     }
+    // The count in a local, never below 0, so the allocations below are not
+    // sized by a negative int widened (gcc's -Walloc-size-larger-than).
+    n = p.textures
+    if n < 0 { return null }
     images = calloc(n, sizeof(VkDescriptorImageInfo))
     writes = calloc(n, sizeof(VkWriteDescriptorSet))
+    own = 0
     t = 0
-    while t < n {
-        image = (images + t * sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
-        image.imageLayout = p.image_layout
-        image.imageView = (views as ptr[])[t]
-        image.sampler = (samplers as ptr[])[t]
-        write = (writes + t * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
-        write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-        write.dstSet = set
-        write.dstBinding = p.base + t
-        write.descriptorCount = 1
-        write.descriptorType = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-        write.pImageInfo = image as ptr
+    while t < all && own < n {
+        if !placed_at(p, t) {
+            image = (images + own * sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
+            image.imageLayout = p.image_layout
+            image.imageView = (views as ptr[])[t]
+            image.sampler = (samplers as ptr[])[t]
+            write = (writes + own * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+            write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+            write.dstSet = set
+            write.dstBinding = p.base + own
+            write.descriptorCount = 1
+            write.descriptorType = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            write.pImageInfo = image as ptr
+            own = own + 1
+        }
         t = t + 1
     }
     if n > 0 { vk.vkUpdateDescriptorSets(vkhost.device(), n, writes, 0, null) }

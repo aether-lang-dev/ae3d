@@ -1,0 +1,121 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(std140, set = 0, binding = 0) uniform Fog {
+    mat4 invViewProjection;
+    mat4 prevViewProjection;
+    mat4 cascades[4];
+    vec4 eye;          // xyz the eye; w this frame's jitter along a cell, 0 to 1
+    vec4 prevEye;      // xyz last frame's eye; w how much of last frame's grid a cell keeps (0 none)
+    vec4 splits;       // the cascades' far view depths
+    vec4 depthPlane;   // view depth = dot(xyz, p) + w
+    vec4 sunDirection; // xyz toward the sun; w the cascades' count
+    vec4 sunColour;    // rgb its radiance; w 1 where its shadow map is drawn
+    vec4 ambient;      // rgb the sky's light on the fog; w the phase's anisotropy g
+    vec4 medium;       // x density at and below the base, y its falloff a metre up, z the base height, w the albedo
+    vec4 range;        // x near, y far, z log(far / near), w the slices
+    vec4 grid;         // xyz the cells; w the lamps
+    // Four each: xyz where, w its reach; rgb its radiance, w the constant
+    // falloff; the linear and the quadratic, a spot's inner and outer cone
+    // cosines; xyz the way it points, w 2 for a spot.
+    vec4 lamps[64];
+};
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D scatterOut;
+layout(set = 0, binding = 2) uniform sampler3D scatterHistory;
+layout(set = 0, binding = 3) uniform sampler2D shadowMap;
+
+const float PI = 3.14159265;
+
+vec3 worldAt(vec2 uv, float depth) {
+    vec4 w = invViewProjection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return w.xyz / w.w;
+}
+
+float henyeyGreenstein(float g, float cosine) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosine, 1e-4), 1.5));
+}
+
+// How lit by the sun the air at `p` is: its cascade's shadow map, one
+// tap -- the jitter and the history soften it.
+float sunLit(vec3 p) {
+    if (sunColour.w < 0.5) { return 1.0; }
+    float depth = dot(depthPlane.xyz, p) + depthPlane.w;
+    int count = int(sunDirection.w);
+    int c = -1;
+    for (int i = 0; i < 4; i++) {
+        if (i < count && depth <= splits[i]) { c = i; break; }
+    }
+    if (c < 0) { return 1.0; }
+    vec4 ls = cascades[c] * vec4(p, 1.0);
+    vec3 projected = ls.xyz / ls.w;
+    vec2 at = projected.xy * 0.5 + 0.5;
+    if (projected.z > 1.0 || at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { return 1.0; }
+    vec2 tile = vec2(float(c % 2), float(c / 2)) * 0.5;
+    float closest = textureLod(shadowMap, tile + at * 0.5, 0.0).x;
+    return projected.z - 0.0015 > closest ? 0.0 : 1.0;
+}
+
+// The distance along a ray where slice coordinate `s` (0 to the slices) is.
+float sliceDistance(float s) {
+    return range.x * exp(s / range.w * range.z);
+}
+
+void main() {
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    ivec3 dims = ivec3(grid.xyz);
+    if (any(greaterThanEqual(cell, dims))) { return; }
+    vec2 uv = (vec2(cell.xy) + 0.5) / grid.xy;
+    // A different point along the cell each frame, and beside it in the
+    // next pixel's: the history averages them into the cell's whole depth.
+    float noise = fract(52.9829189 * fract(dot(vec2(cell.xy), vec2(0.06711056, 0.00583715))));
+    float along = fract(eye.w + noise);
+    float t = sliceDistance(float(cell.z) + along);
+    vec3 ray = normalize(worldAt(uv, 1.0) - eye.xyz);
+    vec3 p = eye.xyz + ray * t;
+
+    float density = medium.x * exp(-medium.y * max(p.y - medium.z, 0.0));
+    vec3 light = ambient.rgb;
+    vec3 toSun = normalize(sunDirection.xyz);
+    light += sunColour.rgb * (sunLit(p) * henyeyGreenstein(ambient.w, dot(ray, toSun)) * 4.0 * PI);
+    int lampCount = int(grid.w);
+    // A lamp's light falls off as the scene's does, and ends at its reach.
+    for (int i = 0; i < lampCount; i++) {
+        vec4 at = lamps[i * 4];
+        vec3 d = at.xyz - p;
+        float d2 = dot(d, d);
+        float r2 = at.w * at.w;
+        if (d2 < r2) {
+            vec4 colour = lamps[i * 4 + 1];
+            vec4 fall = lamps[i * 4 + 2];
+            vec4 aim = lamps[i * 4 + 3];
+            float dist = sqrt(d2);
+            float window = 1.0 - d2 / r2;
+            float strength = window * window / max(colour.w + fall.x * dist + fall.y * d2, 1e-4);
+            if (aim.w > 1.5) {
+                strength *= smoothstep(fall.w, fall.z, dot(-d / max(dist, 1e-4), normalize(aim.xyz)));
+            }
+            light += colour.rgb * strength;
+        }
+    }
+    // Scattered toward the eye, a metre of it: the medium's scattering
+    // (albedo times extinction) times the light over the sphere with the
+    // phase's weight -- the sun's carried in its term above, the rest
+    // isotropic.
+    vec4 here = vec4(light * (density * medium.w / (4.0 * PI)), density);
+
+    if (prevEye.w > 0.0) {
+        vec4 clip = prevViewProjection * vec4(p, 1.0);
+        if (clip.w > 0.0) {
+            vec2 was = clip.xy / clip.w * 0.5 + 0.5;
+            float s = log(max(distance(p, prevEye.xyz), 1e-3) / range.x) / range.z * range.w;
+            vec3 coord = vec3(was, (s - 0.5) / range.w);
+            if (all(greaterThanEqual(coord, vec3(0.0))) && all(lessThanEqual(coord, vec3(1.0)))) {
+                here = mix(here, textureLod(scatterHistory, coord, 0.0), prevEye.w);
+            }
+        }
+    }
+    imageStore(scatterOut, cell, here);
+}

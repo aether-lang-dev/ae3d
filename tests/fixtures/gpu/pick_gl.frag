@@ -52,6 +52,13 @@ struct DrawMaterial {
     int normal_map;
     vec3 emissive;
     int emissive_map;
+    int rough_metal_map;
+    int occlusion_map;
+    float occlusion_strength;
+    int layers;
+    vec4 layer_scale;
+    vec4 layer_roughness;
+    float layer_blend;
 };
 struct Eye {
     mat4 view_projection;
@@ -82,6 +89,7 @@ struct Draw {
     int skinned;
     int impostor;
     int pick;
+    int vertex_colour;
     int sway_mode;
     vec4 sway;
     int meadow;
@@ -213,9 +221,7 @@ vec2 ae3d_shaders_lit_hex_offset(int cx, int cy) {
     return fract(sin(vec2(dot(q, vec2(127.1, 311.7)), dot(q, vec2(269.5, 183.3)))) * 43758.5453);
 }
 
-Hex ae3d_shaders_lit_hex_setup(vec2 uv, float rotation) {
-    vec2 dx = dFdx(uv);
-    vec2 dy = dFdy(uv);
+Hex ae3d_shaders_lit_hex_setup_at(vec2 uv, vec2 dx, vec2 dy, float rotation) {
     vec2 skewed = (mat2(1.0, -0.57735027, 0.0, 1.15470054) * (uv * 3.46410162));
     int bx = int(floor(skewed.x));
     int by = int(floor(skewed.y));
@@ -241,6 +247,10 @@ Hex ae3d_shaders_lit_hex_setup(vec2 uv, float rotation) {
     vec2 middle2 = (mat2(1.0, 0.0, 0.5, 0.86602540) * vec2(float(c2x), float(c2y))) / 3.46410162;
     vec2 uv2 = (turn2 * (uv - middle2)) + middle2 + ae3d_shaders_lit_hex_offset(c2x, c2y);
     return Hex(uv0, uv1, uv2, turn0, turn1, turn2, dx, dy, weights);
+}
+
+Hex ae3d_shaders_lit_hex_setup(vec2 uv, float rotation) {
+    return ae3d_shaders_lit_hex_setup_at(uv, dFdx(uv), dFdy(uv), rotation);
 }
 
 HexColour ae3d_shaders_lit_hex_texture(sampler2D tex, Hex hx) {

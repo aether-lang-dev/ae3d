@@ -558,6 +558,13 @@ sky(...) -> *GpuShader {
    (tests/test_gpu_struct_arrays).
 3. **`Texture3D`** (`sampler3D`), read by `texture_3d(t, p)`; on the CPU a
    `ShaderImage3D`, trilinear across its slices.
+   **`TextureArray`** (`sampler2DArray`, MSL's `texture2d_array<float>`),
+   read by `texture_layer(t, uv, layer)` (GLSL's `texture(t, vec3(uv,
+   layer))`) and `texture_layer_grad(t, uv, layer, dx, dy)` (`textureGrad`,
+   for a read in a branch not every pixel of a quad takes, where implicit
+   derivatives are undefined); on the CPU a `ShaderImageArray`, the layer
+   nearest `layer` read bilinearly. The ground's layers are its first user
+   (#1114).
 4. **`emit_glsl` of a vertex shader**, both dialects; `emit_screen_vertex`
    becomes the first vertex quote (below).
 

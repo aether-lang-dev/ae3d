@@ -70,6 +70,7 @@ struct ae_crowd_pull_vertex_out {
     float2 MaskUV [[user(locn10)]];
     float ParticleAlpha [[user(locn11)]];
     float3 FlipNext [[user(locn12)]];
+    float4 Splat [[user(locn13)]];
 };
 
 static float4x4 ae3d_shaders_throng_bone_at(texture2d<float> bank, sampler ae_smp_bank, int bone, int frame) {
@@ -155,6 +156,7 @@ vertex ae_crowd_pull_vertex_out ae_crowd_pull_vertex_vertex(
         ae_out.MaskUV = uv;
         ae_out.ParticleAlpha = 1.0;
         ae_out.FlipNext = float3(0.0, 0.0, -1.0);
+        ae_out.Splat = float4(float3(1.0, 0.0, 0.0), 0.0);
         ae_out.ae_position.y = -ae_out.ae_position.y;
         return ae_out;
     }
@@ -183,6 +185,7 @@ vertex ae_crowd_pull_vertex_out ae_crowd_pull_vertex_vertex(
     ae_out.MaskUV = uv;
     ae_out.ParticleAlpha = 1.0;
     ae_out.FlipNext = float3(0.0, 0.0, -1.0);
+    ae_out.Splat = float4(float3(1.0, 0.0, 0.0), 0.0);
     ae_out.ae_position.y = -ae_out.ae_position.y;
     return ae_out;
 }

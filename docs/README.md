@@ -12,7 +12,7 @@ at the root is the front page; this is the map.
 | [Architecture](architecture.md) | How the engine is put together: the modules, the frame, the two renderers, the job pool, what is still C and why |
 | [Building](building.md) | Toolchain, dependencies per platform, `build.sh`, `ci.sh`, the editor's build, the shader generator, the environment variables every program honours |
 | [Rendering](rendering.md) | Every rendering feature, with the reasoning and the measurement behind each: shading, shadows, ray queries, DLSS, impostors, the crowd sorted on the device |
-| [Physics](physics.md) | `ae3d.physics` over aephysics: rigidbodies, colliders, ragdolls, vehicles, hit events; the four reference scenes and the driven street |
+| [Physics](physics.md) | `ae3d.physics` over aephysics: rigidbodies, colliders, ragdolls, vehicles, racing cars on Pacejka tyres, hit events; the four reference scenes and the driven street |
 | [Crowds and navigation](crowds.md) | Pose banks, the horde's kernels, the flow field, the ECS, the job pool the simulation runs on |
 | [The asset pipeline](pipeline.md) | Blender to engine: the exporter, the manifest, the critique, glTF from anywhere |
 | [The agent channel](agent.md) | The JSON channel a program, a test or an AI agent drives a running scene through |

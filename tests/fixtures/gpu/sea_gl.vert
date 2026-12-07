@@ -26,7 +26,7 @@ layout(location = 1) in vec2 inTexCoord;
 
 out vec2 uv;
 out vec3 normal;
-out vec3 world;
+out vec3 world_pos;
 out vec4 clip_now;
 out vec4 clip_prev;
 out float eye_below;
@@ -119,7 +119,7 @@ void main() {
     gl_Position = now;
     uv = inTexCoord;
     normal = normal_out;
-    world = displaced;
+    world_pos = displaced;
     clip_now = now;
     clip_prev = prev;
     eye_below = surface.model[3][1] + over * 1.5 - viewer.position.y;
