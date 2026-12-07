@@ -49,15 +49,15 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
-    float fade;
-    float fade_turn;
-    int section_on;
-    vec4 section_plane;
-    vec4 section_cap;
+    int joints3;
+    int joints4;
+    int joints5;
+    int joints6;
+    int joints7;
 };
 struct Skin {
-    mat4 bones[96];
-    vec4 prev_rows[288];
+    int base;
+    int prev_base;
 };
 struct Eye {
     mat4 view_projection;
@@ -107,12 +107,12 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
-    float clearcoat;
-    float clearcoat_roughness;
     int layers;
     vec4 layer_scale;
     vec4 layer_roughness;
     float layer_blend;
+    vec4 parallax;
+    vec4 parallax_steps;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -142,6 +142,7 @@ uniform Cut cut;
 uniform Skin skin;
 uniform Eye eye;
 uniform WorldState world;
+uniform sampler2D skin_rows;
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inTexCoord;
 layout(location = 2) in vec3 inNormal;
@@ -156,15 +157,25 @@ out float Instance;
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
     int j = int((joint + 0.5));
-    int word = j < 32 ? cut.joints0 : (j < 64 ? cut.joints1 : cut.joints2);
+    int w = j >> 5;
+    int word = w < 4 ? (w < 2 ? (w == 0 ? cut.joints0 : cut.joints1) : (w == 2 ? cut.joints2 : cut.joints3)) : (w < 6 ? (w == 4 ? cut.joints4 : cut.joints5) : (w == 6 ? cut.joints6 : cut.joints7));
     return float((word >> (j & 31) & 1));
 }
 
 float ae3d_shaders_lit_clip_limb_of(vec4 joints, vec4 weights) {
-    if (draw.skinned == 0 || (cut.joints0 | cut.joints1 | cut.joints2) == 0) {
+    if (draw.skinned == 0 || (cut.joints0 | cut.joints1 | cut.joints2 | cut.joints3 | cut.joints4 | cut.joints5 | cut.joints6 | cut.joints7) == 0) {
         return 1.0;
     }
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w);
+}
+
+mat4 ae3d_shaders_lit_skin_bone(float joint) {
+    int j = skin.base + int((joint + 0.5)) * 4;
+    return mat4(texelFetch(skin_rows, ivec2(j % 1024, j / 1024), 0), texelFetch(skin_rows, ivec2((j + 1) % 1024, (j + 1) / 1024), 0), texelFetch(skin_rows, ivec2((j + 2) % 1024, (j + 2) / 1024), 0), texelFetch(skin_rows, ivec2((j + 3) % 1024, (j + 3) / 1024), 0));
+}
+
+mat4 ae3d_shaders_lit_skin_now_of(vec4 joints, vec4 weights) {
+    return ((((weights.x * ae3d_shaders_lit_skin_bone(joints.x)) + (weights.y * ae3d_shaders_lit_skin_bone(joints.y))) + (weights.z * ae3d_shaders_lit_skin_bone(joints.z))) + (weights.w * ae3d_shaders_lit_skin_bone(joints.w)));
 }
 
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
@@ -248,7 +259,7 @@ void main() {
     if (draw.skinned != 0) {
         vec4 weights = vec4(0.0);
         vec4 joints = vec4(0.0);
-        mat4 skin_now = ((((weights.x * skin.bones[int(joints.x)]) + (weights.y * skin.bones[int(joints.y)])) + (weights.z * skin.bones[int(joints.z)])) + (weights.w * skin.bones[int(joints.w)]));
+        mat4 skin_now = ae3d_shaders_lit_skin_now_of(joints, weights);
         posed = (skin_now * posed0);
         posed_normal = (mat3(skin_now) * inNormal);
     }

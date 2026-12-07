@@ -28,15 +28,17 @@ import ae3d.platform
 // DLSS without the Streamline SDK: every call answers "not built". build.sh
 // swaps in the real one when AE3D_STREAMLINE_ROOT names the SDK, in the
 // engine's shared library, and leaves this copy out. The Metal layer MoltenVK
-// draws into is made in Objective-C, on macOS alone.
+// draws into is made in Objective-C, on macOS alone. Which window system GLFW
+// chose on Linux, and a window's handles in it, are asked in C.
 @source("../../../native/dlss/stub.c")
+@source("../../../native/platform/glfw_native.c")
 when target.os == "darwin" {
     @source("../../../native/platform/metal_surface.m")
 }
 
 exports (
     available, request_dlss, open, close,
-    instance, surface, physical, device, name, software, ray_query, storage_formats, cluster_draws, dlss_loaded,
+    instance, surface, physical, device, name, software, describe, choose, rank, ray_query, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
     uses_msl, set_msl, timestamp_period, max_image_2d, max_anisotropy, lod_bias_usable, uniform_alignment, max_draw_indirect, timestamps_usable, portable, last_error, fail
 )
@@ -57,13 +59,15 @@ extern getenv(name: string) -> string
 // (aether-lang-dev/aether#2275).
 extern glfwGetWin32Window(window: ptr) -> ptr
 extern ae3d_vk_native_layer(window: ptr, scaled: int) -> ptr
-extern glfwGetX11Display() -> ptr
-extern glfwGetX11Window(window: ptr) -> ptr
+extern ae3d_glfw_window_kind() -> int
+extern ae3d_glfw_display(kind: int) -> ptr
+extern ae3d_glfw_window(kind: int, window: ptr) -> ptr
 extern setenv(name: string, value: string, overwrite: int) -> int
 
 // contrib.vulkan's window kinds (vk.surface_create).
 const WINDOW_WIN32 = 1
 const WINDOW_X11 = 3
+const WINDOW_WAYLAND = 4
 const WINDOW_METAL_LAYER = 5
 
 // A device layered over another API (the portability subset: MoltenVK over
@@ -84,6 +88,7 @@ var g_graphics = 0
 var g_present = 0
 var g_ray = false
 var g_name = ""
+var g_kind = 0                     // the device's VkPhysicalDeviceType
 var g_software = false             // a CPU device: a software rasterizer (lavapipe, SwiftShader)
 var g_storage_formats = false      // shaderStorageImageExtendedFormats: a two-channel half-float storage image
 var g_cluster_draws = false        // multiDrawIndirect and drawIndirectFirstInstance: a draw a cluster cut (ae3d.vkclusterlod)
@@ -220,15 +225,26 @@ taken(c: ptr) -> ptr {
     return h
 }
 
-// The window kind this platform's surfaces are made from.
+// The window kind this platform's surfaces are made from: on Linux and the
+// BSDs the one GLFW chose when it started, Wayland or X11 (#1246).
 window_kind() -> int {
     when target.os == "windows" {
         return WINDOW_WIN32
     } else when target.os == "darwin" {
         return WINDOW_METAL_LAYER
     } else {
-        return WINDOW_X11
+        return ae3d_glfw_window_kind()
     }
+}
+
+// The window system's name, for what is said when something fails.
+window_system() -> string {
+    kind = window_kind()
+    if kind == WINDOW_WIN32 { return "Win32" }
+    if kind == WINDOW_METAL_LAYER { return "Metal" }
+    if kind == WINDOW_X11 { return "X11" }
+    if kind == WINDOW_WAYLAND { return "Wayland" }
+    return "no window system GLFW offers"
 }
 
 // The instance: the surface extensions for a window (none offscreen),
@@ -254,8 +270,17 @@ make_instance(windowed: bool) -> bool {
     // A string stored into C memory viewed as `string[]` takes no reference:
     // this local keeps the window's surface extension alive until
     // vkCreateInstance has read it.
-    surface = vk.surface_extension(window_kind())
+    // GLFW is asked which window system it chose only for a window: a program
+    // with none has not started GLFW.
+    surface = ""
     if windowed {
+        if window_kind() == 0 {
+            free(names)
+            free(app as ptr)
+            fail("GLFW offers neither X11 nor Wayland here: no window to present to")
+            return false
+        }
+        surface = vk.surface_extension(window_kind())
         (names as string[])[0] = vk.KHR_SURFACE_EXTENSION_NAME
         (names as string[])[1] = surface
         count = 2
@@ -302,19 +327,85 @@ make_surface(window: ptr) -> bool {
             return false
         }
     } else {
-        display = glfwGetX11Display()
-        handle = glfwGetX11Window(window)
+        kind = window_kind()
+        display = ae3d_glfw_display(kind)
+        handle = ae3d_glfw_window(kind, window)
+        if display == null || handle == null {
+            fail("GLFW gave no ${window_system()} display or window to make a surface from")
+            return false
+        }
     }
     g_surface = vk.surface_create(g_instance, window_kind(), display, handle)
     if g_surface == null {
-        fail("surface creation failed (${vk.last_error()})")
+        fail("${window_system()} surface creation failed (${vk.last_error()})")
         return false
     }
     return true
 }
 
-// The first device with a graphics queue and, for a window, a queue that
-// presents to its surface: the one the frame is drawn on.
+// How much a device of a kind is preferred: a discrete GPU, then an
+// integrated one, then a virtual one (a guest's view of the host's: Venus,
+// virgl), then any other, then a CPU rasterizer (lavapipe, llvmpipe,
+// SwiftShader) last.
+rank(kind: int) -> int {
+    if kind == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU { return 4 }
+    if kind == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { return 3 }
+    if kind == vk.PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU { return 2 }
+    if kind == vk.PHYSICAL_DEVICE_TYPE_CPU { return 0 }
+    return 1
+}
+
+kind_name(kind: int) -> string {
+    if kind == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU { return "discrete GPU" }
+    if kind == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { return "integrated GPU" }
+    if kind == vk.PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU { return "virtual GPU" }
+    if kind == vk.PHYSICAL_DEVICE_TYPE_CPU { return "CPU" }
+    return "other device"
+}
+
+// Which of `count` devices the frame is drawn on, by their kinds, whether
+// each can draw and present (`usable`, 1 or 0), and their names: the one
+// `wanted` names -- its index in the list, or a piece of its name, any case
+// (AE3D_VK_DEVICE) -- or, wanted "", the best ranked usable one, the first
+// of equals. -1 when none is usable, -2 when the one wanted is not or is not
+// there: the device asked for, or nothing, never another in its place.
+choose(kinds: ptr, usable: ptr, names: ptr, count: int, wanted: string) -> int {
+    if wanted != "" {
+        index, bad = string.to_int(wanted)
+        want = string.to_lower(wanted)
+        i = 0
+        while i < count {
+            named = false
+            if bad == "" {
+                named = index == i
+            } else {
+                low = string.to_lower((names as string[])[i])
+                named = string.contains(low, want) == 1
+            }
+            if named {
+                if (usable as int[])[i] != 0 { return i }
+                return 0 - 2
+            }
+            i = i + 1
+        }
+        return 0 - 2
+    }
+    best = 0 - 1
+    i = 0
+    while i < count {
+        if (usable as int[])[i] != 0 {
+            if best < 0 || rank((kinds as int[])[i]) > rank((kinds as int[])[best]) { best = i }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// The device the frame is drawn on: of those with a graphics queue and, for
+// a window, a queue that presents to its surface, the one choose() takes
+// (#1247). A loader's own order put a GPU first only where Mesa's
+// device-select layer sorts them; ranked here, a GPU beside lavapipe is
+// taken whatever the order.
 pick(windowed: bool) -> bool {
     devices, count, _r = vk.vkEnumeratePhysicalDevices_all(g_instance)
     if count == 0 {
@@ -322,10 +413,23 @@ pick(windowed: bool) -> bool {
         fail("no Vulkan physical device")
         return false
     }
+    kinds = calloc(count, 8)
+    usable = calloc(count, 8)
+    graphics_of = calloc(count, 8)
+    present_of = calloc(count, 8)
+    // Each name kept (string.keep) until the choice is made: a string stored
+    // into C memory takes no reference of its own.
+    names = calloc(count, 8)
     supported = calloc(1, 4)
+    props = calloc(1, sizeof(VkPhysicalDeviceProperties)) as *VkPhysicalDeviceProperties
+    seen = ""
     i = 0
-    while i < count && g_physical == null {
+    while i < count {
         candidate = (devices as ptr[])[i]
+        vk.vkGetPhysicalDeviceProperties(candidate, props as ptr)
+        name = string.copy(props.deviceName)
+        (names as ptr[])[i] = string.keep(name)
+        (kinds as int[])[i] = (props.deviceType) as int
         families, family_count = vk.vkGetPhysicalDeviceQueueFamilyProperties_all(candidate)
         graphics = 0 - 1
         present = 0 - 1
@@ -343,25 +447,56 @@ pick(windowed: bool) -> bool {
             q = q + 1
         }
         vk.array_free(families)
-        if graphics >= 0 && present >= 0 {
-            g_physical = candidate
-            g_graphics = graphics
-            g_present = present
-        }
+        (graphics_of as int[])[i] = graphics
+        (present_of as int[])[i] = present
+        if graphics >= 0 && present >= 0 { (usable as int[])[i] = 1 }
+        can = ""
+        if (usable as int[])[i] == 0 { can = ", cannot draw and present here" }
+        if seen != "" { seen = "${seen}; " }
+        seen = "${seen}${i} ${name} (${kind_name((kinds as int[])[i])}${can})"
         i = i + 1
     }
+    free(props as ptr)
     free(supported)
+    wanted = ""
+    asked = getenv("AE3D_VK_DEVICE")
+    if asked != null { wanted = asked }
+    which = choose(kinds, usable, names, count, wanted)
+    if which >= 0 {
+        g_physical = (devices as ptr[])[which]
+        g_graphics = (graphics_of as int[])[which]
+        g_present = (present_of as int[])[which]
+        g_name = string.copy((names as string[])[which])
+        g_kind = (kinds as int[])[which]
+        g_software = g_kind == vk.PHYSICAL_DEVICE_TYPE_CPU
+    }
+    i = 0
+    while i < count {
+        string.release_kept((names as ptr[])[i])
+        i = i + 1
+    }
+    free(names)
+    free(present_of)
+    free(graphics_of)
+    free(usable)
+    free(kinds)
     vk.array_free(devices)
-    if g_physical == null {
-        fail("no device with both graphics and present queues")
+    if which == 0 - 2 {
+        fail("AE3D_VK_DEVICE=${wanted} names no device that can draw and present here (${seen})")
         return false
     }
-    props = calloc(1, sizeof(VkPhysicalDeviceProperties)) as *VkPhysicalDeviceProperties
-    vk.vkGetPhysicalDeviceProperties(g_physical, props as ptr)
-    g_name = string.copy(props.deviceName)
-    g_software = (props.deviceType as int) == vk.PHYSICAL_DEVICE_TYPE_CPU
-    free(props as ptr)
+    if which < 0 {
+        fail("no device with both graphics and present queues (${seen})")
+        return false
+    }
     return true
+}
+
+// The device drawn on and how it presents, for what is said when something
+// fails: its name, its kind, and the window system.
+describe() -> string {
+    if g_surface == null { return "${g_name} (${kind_name(g_kind)}), offscreen" }
+    return "${g_name} (${kind_name(g_kind)}) over ${window_system()}"
 }
 
 // Whether the device takes ray queries: the instance and the device are

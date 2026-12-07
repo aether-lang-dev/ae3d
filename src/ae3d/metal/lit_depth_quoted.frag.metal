@@ -12,14 +12,14 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
-    float fade;
-    float fade_turn;
-    int section_on;
-    char ae_pad1[12];
-    float4 section_plane;
-    float4 section_cap;
+    int joints3;
+    int joints4;
+    int joints5;
+    int joints6;
+    int joints7;
+    char ae_pad1[4];
 };
-static_assert(sizeof(Cut) == 112, "Cut: std140");
+static_assert(sizeof(Cut) == 80, "Cut: std140");
 static_assert(__builtin_offsetof(Cut, on) == 0, "Cut.on: std140");
 static_assert(__builtin_offsetof(Cut, plane) == 16, "Cut.plane: std140");
 static_assert(__builtin_offsetof(Cut, detached) == 32, "Cut.detached: std140");
@@ -28,11 +28,11 @@ static_assert(__builtin_offsetof(Cut, noise_scale) == 40, "Cut.noise_scale: std1
 static_assert(__builtin_offsetof(Cut, joints0) == 44, "Cut.joints0: std140");
 static_assert(__builtin_offsetof(Cut, joints1) == 48, "Cut.joints1: std140");
 static_assert(__builtin_offsetof(Cut, joints2) == 52, "Cut.joints2: std140");
-static_assert(__builtin_offsetof(Cut, fade) == 56, "Cut.fade: std140");
-static_assert(__builtin_offsetof(Cut, fade_turn) == 60, "Cut.fade_turn: std140");
-static_assert(__builtin_offsetof(Cut, section_on) == 64, "Cut.section_on: std140");
-static_assert(__builtin_offsetof(Cut, section_plane) == 80, "Cut.section_plane: std140");
-static_assert(__builtin_offsetof(Cut, section_cap) == 96, "Cut.section_cap: std140");
+static_assert(__builtin_offsetof(Cut, joints3) == 56, "Cut.joints3: std140");
+static_assert(__builtin_offsetof(Cut, joints4) == 60, "Cut.joints4: std140");
+static_assert(__builtin_offsetof(Cut, joints5) == 64, "Cut.joints5: std140");
+static_assert(__builtin_offsetof(Cut, joints6) == 68, "Cut.joints6: std140");
+static_assert(__builtin_offsetof(Cut, joints7) == 72, "Cut.joints7: std140");
 
 struct Wounds {
     int count;
@@ -82,16 +82,15 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
-    float clearcoat;
-    float clearcoat_roughness;
     int layers;
-    char ae_pad1[8];
     float4 layer_scale;
     float4 layer_roughness;
     float layer_blend;
-    char ae_pad2[12];
+    char ae_pad1[12];
+    float4 parallax;
+    float4 parallax_steps;
 };
-static_assert(sizeof(DrawMaterial) == 224, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 240, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -124,12 +123,12 @@ static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMateri
 static_assert(__builtin_offsetof(DrawMaterial, rough_metal_map) == 144, "DrawMaterial.rough_metal_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, occlusion_map) == 148, "DrawMaterial.occlusion_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, occlusion_strength) == 152, "DrawMaterial.occlusion_strength: std140");
-static_assert(__builtin_offsetof(DrawMaterial, clearcoat) == 156, "DrawMaterial.clearcoat: std140");
-static_assert(__builtin_offsetof(DrawMaterial, clearcoat_roughness) == 160, "DrawMaterial.clearcoat_roughness: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layers) == 164, "DrawMaterial.layers: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layer_scale) == 176, "DrawMaterial.layer_scale: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layer_roughness) == 192, "DrawMaterial.layer_roughness: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 208, "DrawMaterial.layer_blend: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layers) == 156, "DrawMaterial.layers: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_scale) == 160, "DrawMaterial.layer_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_roughness) == 176, "DrawMaterial.layer_roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 192, "DrawMaterial.layer_blend: std140");
+static_assert(__builtin_offsetof(DrawMaterial, parallax) == 208, "DrawMaterial.parallax: std140");
+static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 224, "DrawMaterial.parallax_steps: std140");
 
 struct DrawBlock {
     char ae_pad0[384];
@@ -138,10 +137,10 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2464, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2448, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 832, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 736, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 816, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
     float3 BindPos [[user(locn0)]];

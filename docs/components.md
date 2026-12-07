@@ -112,6 +112,14 @@ that position agree without anything syncing them.
 Mesh Renderer and Material. An object with no model still has a Transform:
 its model is a group that is never drawn.
 
+The model `engine.object` is handed is the object's: it goes into the
+renderer with the object and out of it when the object leaves the scene, by
+`engine.destroy`, by a roll back (`persist.rollback`), by a load, or by
+`behaviour.scene_remove`. A model an object is lent with
+`behaviour.object_set_model` is its owner's, who put it in the renderer
+(`engine_add_model`) and takes it out (`engine_remove_model`): it stays drawn
+however the object leaves (#1157).
+
 ## The scene is an object
 
 `behaviour.scene_root(scene)` is the scene itself, a game object named

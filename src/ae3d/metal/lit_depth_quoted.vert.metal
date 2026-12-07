@@ -94,14 +94,14 @@ struct Cut {
     int joints0;
     int joints1;
     int joints2;
-    float fade;
-    float fade_turn;
-    int section_on;
-    char ae_pad1[12];
-    float4 section_plane;
-    float4 section_cap;
+    int joints3;
+    int joints4;
+    int joints5;
+    int joints6;
+    int joints7;
+    char ae_pad1[4];
 };
-static_assert(sizeof(Cut) == 112, "Cut: std140");
+static_assert(sizeof(Cut) == 80, "Cut: std140");
 static_assert(__builtin_offsetof(Cut, on) == 0, "Cut.on: std140");
 static_assert(__builtin_offsetof(Cut, plane) == 16, "Cut.plane: std140");
 static_assert(__builtin_offsetof(Cut, detached) == 32, "Cut.detached: std140");
@@ -110,11 +110,11 @@ static_assert(__builtin_offsetof(Cut, noise_scale) == 40, "Cut.noise_scale: std1
 static_assert(__builtin_offsetof(Cut, joints0) == 44, "Cut.joints0: std140");
 static_assert(__builtin_offsetof(Cut, joints1) == 48, "Cut.joints1: std140");
 static_assert(__builtin_offsetof(Cut, joints2) == 52, "Cut.joints2: std140");
-static_assert(__builtin_offsetof(Cut, fade) == 56, "Cut.fade: std140");
-static_assert(__builtin_offsetof(Cut, fade_turn) == 60, "Cut.fade_turn: std140");
-static_assert(__builtin_offsetof(Cut, section_on) == 64, "Cut.section_on: std140");
-static_assert(__builtin_offsetof(Cut, section_plane) == 80, "Cut.section_plane: std140");
-static_assert(__builtin_offsetof(Cut, section_cap) == 96, "Cut.section_cap: std140");
+static_assert(__builtin_offsetof(Cut, joints3) == 56, "Cut.joints3: std140");
+static_assert(__builtin_offsetof(Cut, joints4) == 60, "Cut.joints4: std140");
+static_assert(__builtin_offsetof(Cut, joints5) == 64, "Cut.joints5: std140");
+static_assert(__builtin_offsetof(Cut, joints6) == 68, "Cut.joints6: std140");
+static_assert(__builtin_offsetof(Cut, joints7) == 72, "Cut.joints7: std140");
 
 struct Eye {
     float4x4 view_projection;
@@ -148,12 +148,13 @@ static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140"
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 
 struct Skin {
-    float4x4 bones[96];
-    float4 prev_rows[288];
+    int base;
+    int prev_base;
+    char ae_pad0[8];
 };
-static_assert(sizeof(Skin) == 10752, "Skin: std140");
-static_assert(__builtin_offsetof(Skin, bones) == 0, "Skin.bones: std140");
-static_assert(__builtin_offsetof(Skin, prev_rows) == 6144, "Skin.prev_rows: std140");
+static_assert(sizeof(Skin) == 16, "Skin: std140");
+static_assert(__builtin_offsetof(Skin, base) == 0, "Skin.base: std140");
+static_assert(__builtin_offsetof(Skin, prev_base) == 4, "Skin.prev_base: std140");
 
 struct DrawMaterial {
     packed_float3 diffuse;
@@ -189,16 +190,15 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
-    float clearcoat;
-    float clearcoat_roughness;
     int layers;
-    char ae_pad1[8];
     float4 layer_scale;
     float4 layer_roughness;
     float layer_blend;
-    char ae_pad2[12];
+    char ae_pad1[12];
+    float4 parallax;
+    float4 parallax_steps;
 };
-static_assert(sizeof(DrawMaterial) == 224, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 240, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -231,12 +231,12 @@ static_assert(__builtin_offsetof(DrawMaterial, emissive_map) == 140, "DrawMateri
 static_assert(__builtin_offsetof(DrawMaterial, rough_metal_map) == 144, "DrawMaterial.rough_metal_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, occlusion_map) == 148, "DrawMaterial.occlusion_map: std140");
 static_assert(__builtin_offsetof(DrawMaterial, occlusion_strength) == 152, "DrawMaterial.occlusion_strength: std140");
-static_assert(__builtin_offsetof(DrawMaterial, clearcoat) == 156, "DrawMaterial.clearcoat: std140");
-static_assert(__builtin_offsetof(DrawMaterial, clearcoat_roughness) == 160, "DrawMaterial.clearcoat_roughness: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layers) == 164, "DrawMaterial.layers: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layer_scale) == 176, "DrawMaterial.layer_scale: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layer_roughness) == 192, "DrawMaterial.layer_roughness: std140");
-static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 208, "DrawMaterial.layer_blend: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layers) == 156, "DrawMaterial.layers: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_scale) == 160, "DrawMaterial.layer_scale: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_roughness) == 176, "DrawMaterial.layer_roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 192, "DrawMaterial.layer_blend: std140");
+static_assert(__builtin_offsetof(DrawMaterial, parallax) == 208, "DrawMaterial.parallax: std140");
+static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 224, "DrawMaterial.parallax_steps: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -292,11 +292,11 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 13328, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2576, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 720, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2576, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 736, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2560, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -339,15 +339,25 @@ struct Blade {
 
 static float ae3d_shaders_lit_clip_joint_on(float joint, constant Cut& cut) {
     int j = int((joint + 0.5));
-    int word = j < 32 ? cut.joints0 : (j < 64 ? cut.joints1 : cut.joints2);
+    int w = j >> 5;
+    int word = w < 4 ? (w < 2 ? (w == 0 ? cut.joints0 : cut.joints1) : (w == 2 ? cut.joints2 : cut.joints3)) : (w < 6 ? (w == 4 ? cut.joints4 : cut.joints5) : (w == 6 ? cut.joints6 : cut.joints7));
     return float((word >> (j & 31) & 1));
 }
 
 static float ae3d_shaders_lit_clip_limb_of(float4 joints, float4 weights, constant Draw& draw, constant Cut& cut) {
-    if (draw.skinned == 0 || (cut.joints0 | cut.joints1 | cut.joints2) == 0) {
+    if (draw.skinned == 0 || (cut.joints0 | cut.joints1 | cut.joints2 | cut.joints3 | cut.joints4 | cut.joints5 | cut.joints6 | cut.joints7) == 0) {
         return 1.0;
     }
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x, cut) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y, cut) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z, cut) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w, cut);
+}
+
+static float4x4 ae3d_shaders_lit_skin_bone(float joint, const device float4* skin_rows, constant Skin& skin) {
+    int j = skin.base + int((joint + 0.5)) * 4;
+    return float4x4(skin_rows[j], skin_rows[(j + 1)], skin_rows[(j + 2)], skin_rows[(j + 3)]);
+}
+
+static float4x4 ae3d_shaders_lit_skin_now_of(float4 inJoints, float4 inWeights, const device float4* skin_rows, constant Skin& skin) {
+    return ((((inWeights.x * ae3d_shaders_lit_skin_bone(inJoints.x, skin_rows, skin)) + (inWeights.y * ae3d_shaders_lit_skin_bone(inJoints.y, skin_rows, skin))) + (inWeights.z * ae3d_shaders_lit_skin_bone(inJoints.z, skin_rows, skin))) + (inWeights.w * ae3d_shaders_lit_skin_bone(inJoints.w, skin_rows, skin)));
 }
 
 static float ae3d_shaders_lit_cloud_hash(float3 p) {
@@ -539,7 +549,8 @@ vertex ae_lit_depth_vertex_out ae_lit_depth_vertex_vertex(
     constant DrawBlock& ae_set0 [[buffer(0)]],
     constant CameraBlock& ae_set1 [[buffer(1)]],
     constant WorldBlock& ae_set2 [[buffer(2)]],
-    texture2d<float> field_map [[texture(0)]], sampler ae_smp_field_map [[sampler(0)]]) {
+    texture2d<float> field_map [[texture(0)]], sampler ae_smp_field_map [[sampler(0)]],
+    const device float4* skin_rows [[buffer(8)]]) {
     ae_lit_depth_vertex_out ae_out;
     float3 inPosition = ae_in.inPosition;
     float2 inTexCoord = ae_in.inTexCoord;
@@ -578,7 +589,7 @@ vertex ae_lit_depth_vertex_out ae_lit_depth_vertex_vertex(
     float4 posed0 = float4(inPosition, 1.0);
     float4 posed = posed0;
     if (draw.skinned != 0) {
-        float4x4 skin_now = ((((inWeights.x * skin.bones[int(inJoints.x)]) + (inWeights.y * skin.bones[int(inJoints.y)])) + (inWeights.z * skin.bones[int(inJoints.z)])) + (inWeights.w * skin.bones[int(inJoints.w)]));
+        float4x4 skin_now = ae3d_shaders_lit_skin_now_of(inJoints, inWeights, skin_rows, skin);
         posed = (skin_now * posed0);
     }
     float4 placed_at = ((draw.light_space * model_matrix) * posed);
