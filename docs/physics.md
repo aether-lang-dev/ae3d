@@ -113,6 +113,10 @@ component.set_triggers(kind, picked_up, null, null)       // fn(ptr, *GameObject
   N s, over all four sub-steps. A crate resting on the ground reads its
   weight over a step, `test_contacts` to 0.05.
 - `hit.speed`: the fastest closing speed at a point, in m/s.
+- `hit.centre`: the centre of the step's push, the contact's points
+  weighted by their impulse: the middle of a face met square, where
+  `point` is one of its corners. A crash's dent is pressed here
+  (`ae3d.crumple`).
 
 An exit says only `other`: they no longer touch.
 

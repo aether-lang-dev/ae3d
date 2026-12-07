@@ -55,7 +55,7 @@ exports (
     Physics, Rigidbody, Ragdoll, Vehicle, ragdoll_bone_count,
     DYNAMIC, KINEMATIC, STATIC, KIND_RIGIDBODY, WHEEL_COUNT,
     attach, of, physics_free, physics_world_id, physics_add_step_hook, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_ankles, physics_ankles, physics_body_count, physics_shape_count,
-    material, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
+    material, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, surface_radius, surface_line, FLAT_RADIUS, rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
     rigidbody_apply_impulse, rigidbody_apply_force, rigidbody_apply_force_at, rigidbody_world_point,
     rigidbody_point_velocity, rigidbody_mass, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_collider, sphere_collider, capsule_collider, mesh_collider, hull_collider,
@@ -189,6 +189,7 @@ struct Rigidbody {
     density: float
     trigger: bool                  // the first collider a trigger, for the scene file
     colliders: ptr                 // list of *Collider: its shapes, and what each was made from
+    hit_events: bool               // its shapes report hits, those added later too
 }
 
 // A shape on a body and the hull or mesh it was made from, which the world
@@ -822,6 +823,7 @@ keep_collider(rb: *Rigidbody, shape: ShapeId, h: @keep ptr, md: @keep ptr) -> Sh
         p.triggers = p.triggers + 1
     }
     list.add_raw(rb.colliders, col as ptr)
+    if rb.hit_events && dynamics.shape_is_valid(shape) { dynamics.shape_enable_hit_events(shape, true) }
     return shape
 }
 
@@ -846,6 +848,141 @@ rigidbody_set_kind(rb: *Rigidbody, kind: int) {
 }
 
 rigidbody_kind(rb: *Rigidbody) -> int { return rb.kind }
+
+// --- how round a body is where it was struck (#1258) ---------------------------------------------------------
+//
+// What a struck panel is pressed by decides the dent's width: a pole leaves a
+// narrow crease, a wall a broad flat. The body's surface radius at a point,
+// met along `normal` (from the struck side into the body): a sphere's or a
+// capsule's radius; a hull's half of its narrowest width across the normal,
+// a pole's thickness or a wall's breadth, measured on its points; the ground
+// and every mesh FLAT_RADIUS. Of a body with several shapes, the one whose
+// bounds are nearest the point. 0 for an object with no solid shape.
+const FLAT_RADIUS = 1000000.0
+
+surface_radius(o: *GameObject, point: Vec3, normal: Vec3) -> float {
+    best = nearest_shape(o, point)
+    if !dynamics.shape_is_valid(best) { return 0.0 }
+    kind = dynamics.shape_get_type(best)
+    if kind == shape.SHAPE_SPHERE { return dynamics.shape_get_sphere(best).radius }
+    if kind == shape.SHAPE_CAPSULE { return dynamics.shape_get_capsule(best).radius }
+    if kind != shape.SHAPE_HULL { return FLAT_RADIUS }
+    // Two directions across the normal, in the body's own frame.
+    n = core.v3_normalize(normal)
+    side = core.vec3(1.0, 0.0, 0.0)
+    if core.abs_of(n.x) > 0.7 { side = core.vec3(0.0, 1.0, 0.0) }
+    u = core.v3_normalize(core.v3_cross(n, side))
+    v = core.v3_cross(n, u)
+    back = core.quat_conjugate(dynamics.body_get_rotation(dynamics.shape_get_body(best)))
+    lu = core.quat_apply(back, u)
+    lv = core.quat_apply(back, v)
+    h = dynamics.shape_get_hull(best)
+    points = hull.hull_points(h)
+    lo_u = core.v3_dot(points[0], lu)
+    hi_u = lo_u
+    lo_v = core.v3_dot(points[0], lv)
+    hi_v = lo_v
+    k = 1
+    while k < h.vertex_count {
+        a = core.v3_dot(points[k], lu)
+        b = core.v3_dot(points[k], lv)
+        if a < lo_u { lo_u = a }
+        if a > hi_u { hi_u = a }
+        if b < lo_v { lo_v = b }
+        if b > hi_v { hi_v = b }
+        k = k + 1
+    }
+    narrow = hi_u - lo_u
+    if hi_v - lo_v < narrow { narrow = hi_v - lo_v }
+    return narrow * 0.5
+}
+
+no_shape() -> ShapeId { return ShapeId { index1: 0, world0: 0, generation: 0 } }
+
+// The line the body presses along where it is long and narrow across the
+// normal -- a capsule's axis, a hull's long side where it is under a quarter
+// as narrow as it is long (a pole, a rail, a kerb's edge) -- as half of it,
+// a world vector through the body's centre across the normal; zero where it
+// presses as a point or a face.
+surface_line(o: *GameObject, point: Vec3, normal: Vec3) -> Vec3 {
+    nothing = core.vec3(0.0, 0.0, 0.0)
+    best = nearest_shape(o, point)
+    if !dynamics.shape_is_valid(best) { return nothing }
+    n = core.v3_normalize(normal)
+    q = dynamics.body_get_rotation(dynamics.shape_get_body(best))
+    kind = dynamics.shape_get_type(best)
+    if kind == shape.SHAPE_CAPSULE {
+        c = dynamics.shape_get_capsule(best)
+        axis = core.quat_apply(q, core.v3_mul(core.v3_sub(c.center2, c.center1), 0.5))
+        across = core.v3_sub(axis, core.v3_mul(n, core.v3_dot(axis, n)))
+        if core.v3_len(across) < c.radius { return nothing }
+        return across
+    }
+    if kind != shape.SHAPE_HULL { return nothing }
+    side = core.vec3(1.0, 0.0, 0.0)
+    if core.abs_of(n.x) > 0.7 { side = core.vec3(0.0, 1.0, 0.0) }
+    u = core.v3_normalize(core.v3_cross(n, side))
+    v = core.v3_cross(n, u)
+    back = core.quat_conjugate(q)
+    lu = core.quat_apply(back, u)
+    lv = core.quat_apply(back, v)
+    h = dynamics.shape_get_hull(best)
+    points = hull.hull_points(h)
+    lo_u = core.v3_dot(points[0], lu)
+    hi_u = lo_u
+    lo_v = core.v3_dot(points[0], lv)
+    hi_v = lo_v
+    k = 1
+    while k < h.vertex_count {
+        a = core.v3_dot(points[k], lu)
+        b = core.v3_dot(points[k], lv)
+        if a < lo_u { lo_u = a }
+        if a > hi_u { hi_u = a }
+        if b < lo_v { lo_v = b }
+        if b > hi_v { hi_v = b }
+        k = k + 1
+    }
+    wu = hi_u - lo_u
+    wv = hi_v - lo_v
+    if wu * 4.0 < wv { return core.v3_mul(v, wv * 0.5) }
+    if wv * 4.0 < wu { return core.v3_mul(u, wu * 0.5) }
+    return nothing
+}
+
+// Of the body's solid shapes, the one whose bounds are nearest the point.
+nearest_shape(o: *GameObject, point: Vec3) -> ShapeId {
+    best = no_shape()
+    rb = rigidbody_of(o)
+    if rb == null { return best }
+    best_d = 0.0
+    i = 0
+    while i < list.size(rb.colliders) {
+        c = list.get_raw(rb.colliders, i) as *Collider
+        if !c.trigger && dynamics.shape_is_valid(c.shape) {
+            d = aabb_distance(dynamics.shape_get_aabb(c.shape), point)
+            if !dynamics.shape_is_valid(best) || d < best_d {
+                best = c.shape
+                best_d = d
+            }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// How far a point is outside a box; 0 inside it.
+aabb_distance(b: AABB, p: Vec3) -> float {
+    dx = 0.0
+    if p.x < b.lower.x { dx = b.lower.x - p.x }
+    if p.x > b.upper.x { dx = p.x - b.upper.x }
+    dy = 0.0
+    if p.y < b.lower.y { dy = b.lower.y - p.y }
+    if p.y > b.upper.y { dy = p.y - b.upper.y }
+    dz = 0.0
+    if p.z < b.lower.z { dz = b.lower.z - p.z }
+    if p.z > b.upper.z { dz = p.z - b.upper.z }
+    return sqrt(dx * dx + dy * dy + dz * dz)
+}
 
 rigidbody_body(rb: *Rigidbody) -> BodyId { return rb.body_id }
 rigidbody_set_velocity(rb: *Rigidbody, v: Vec3) { dynamics.body_set_linear_velocity(rb.body_id, v) }
@@ -873,9 +1010,12 @@ rigidbody_set_damping(rb: *Rigidbody, linear: float, angular: float) {
     dynamics.body_set_angular_damping(rb.body_id, angular)
 }
 
-// Hit events on every shape of the body: what it strikes faster than
-// the world's threshold is reported by hit_event after the step.
+// Hit events on every shape of the body, and on any it is given later: what
+// it strikes faster than the world's threshold is reported by hit_event after
+// the step, and its contacts' closing speeds are measured before the solve
+// (Collision.speed), which the solver otherwise leaves at zero.
 rigidbody_enable_hit_events(rb: *Rigidbody, flag: bool) {
+    rb.hit_events = flag
     p = rb.physics as *Physics
     ids_block = calloc(64, sizeof(ShapeId))
     ids = ids_block as ShapeId[]
@@ -972,12 +1112,17 @@ character_object(c: ptr) -> *GameObject {
 // Where and how hard a pair touches now, as `side` (shape_a's, or shape_b's
 // when `from_b`) is told: the deepest point of the contact's manifolds, its
 // normal turned to point from the side's shape into the other's, the step's
-// normal impulse over every point, and the fastest closing speed at one.
+// normal impulse over every point, the fastest closing speed at one, and the
+// centre of the push -- the points weighted by their impulse, the middle of
+// a face met square where the deepest is one of its corners (the deepest
+// where no point pushed).
 touch_collision(t: *Touch, from_b: bool, out: *Collision) {
     out.point = core.vec3(0.0, 0.0, 0.0)
     out.normal = core.vec3(0.0, 0.0, 0.0)
     out.impulse = 0.0
     out.speed = 0.0
+    out.centre = core.vec3(0.0, 0.0, 0.0)
+    weighted = core.vec3(0.0, 0.0, 0.0)
     data = dynamics.contact_get_data(t.contact)
     if data.manifold_count <= 0 || data.manifolds == null { return }
     // The manifold's normal points from the contact's shape a into its b; the
@@ -997,19 +1142,22 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
         while k < m.point_count {
             mp = dynamics.manifold_point_at(m, k)
             // The whole step's push: normal_impulse is the last sub-step's alone.
-            out.impulse = out.impulse + (mp.total_normal_impulse as float)
+            pushed = mp.total_normal_impulse as float
+            out.impulse = out.impulse + pushed
             closing = 0.0 - (mp.normal_velocity as float)
             if closing > out.speed { out.speed = closing }
+            // Each anchor is its body's centre of mass to the point; the
+            // two agree to within the separation, and the middle is taken
+            // as the solver's hit events take it.
+            on_a = core.v3_add(centre_a, math.widen3(mp.anchor_a))
+            on_b = core.v3_add(centre_b, math.widen3(mp.anchor_b))
+            at = core.v3_mul(core.v3_add(on_a, on_b), 0.5)
+            weighted = core.v3_add(weighted, core.v3_mul(at, pushed))
             depth = mp.separation as float
             if !found || depth < deepest {
                 deepest = depth
                 found = true
-                // Each anchor is its body's centre of mass to the point; the
-                // two agree to within the separation, and the middle is taken
-                // as the solver's hit events take it.
-                on_a = core.v3_add(centre_a, math.widen3(mp.anchor_a))
-                on_b = core.v3_add(centre_b, math.widen3(mp.anchor_b))
-                out.point = core.v3_mul(core.v3_add(on_a, on_b), 0.5)
+                out.point = at
                 out.normal = math.widen3(m.normal)
             }
             k = k + 1
@@ -1017,6 +1165,8 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
         i = i + 1
     }
     if flip { out.normal = core.v3_mul(out.normal, 0.0 - 1.0) }
+    out.centre = out.point
+    if out.impulse > 0.0 { out.centre = core.v3_mul(weighted, 1.0 / out.impulse) }
 }
 
 // Both sides of a pair told one phase, each with the other; a side given as
@@ -1034,7 +1184,8 @@ tell_touch(p: *Physics, t: *Touch, phase: int, skip: *GameObject) {
         if second != skip { behaviour.object_trigger(second, phase, first) }
         return
     }
-    hit = Collision { other: second, point: core.vec3(0.0, 0.0, 0.0), normal: core.vec3(0.0, 0.0, 0.0), impulse: 0.0, speed: 0.0 }
+    hit = Collision { other: second, point: core.vec3(0.0, 0.0, 0.0), normal: core.vec3(0.0, 0.0, 0.0), impulse: 0.0, speed: 0.0,
+                      centre: core.vec3(0.0, 0.0, 0.0) }
     if phase != behaviour.CONTACT_EXIT { touch_collision(t, false, &hit) }
     if first != skip { behaviour.object_collide(first, phase, &hit) }
     hit.other = first

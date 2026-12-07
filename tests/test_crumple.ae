@@ -1,0 +1,389 @@
+// Crashes dent the body from the physics's contacts (#1258, ae3d.crumple).
+//
+// A 1000 kg box, 2 m long, its own mesh a grid of 16 a side on every face,
+// with no gravity and no friction, driven into a fixed wall:
+//
+//   - the crush grows with the crash's energy as the crush force says,
+//     depth = m (v² - v0²) / 2F, within 10% at 10, 20 and 30 m/s, and the
+//     energy spent is the crash's past the yield within 10%;
+//   - at the yield speed, and resting on the ground under gravity, none;
+//   - a pole leaves a narrow crease (SHARP), a wall a broad flat (FLAT): the
+//     pole's dent reaches fewer vertices, the wall's reaches the face;
+//   - the game hears each press with the body met, the point, the depth and
+//     the energy;
+//   - two runs of the same crash make the same mesh, to the bit;
+//   - two crumpling boxes met head on share the crash as their crush forces
+//     say: equal forces, equal dents, the energies summing to the crash's;
+//   - what a crash's contacts cost to turn into dents, measured.
+
+import aephysics.math
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.loader
+import ae3d.physics
+import ae3d.dent
+import ae3d.crumple
+import ae3d.crumple (Crumple, Crush)
+import ae3d.core (Model)
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern clock_ns() -> long
+
+const STEP = 0.004166666666666667    // 240 Hz
+const MASS = 1000.0
+const FORCE = 500000.0               // N: the box's crush structure gives at 500 kN
+const YIELD = 2.0
+const GRID = 16
+const ROUNDS = 40
+
+const WALL = 0
+const POLE = 1
+
+var g_failures = 0
+var g_checks = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+
+// A box of half extents (hx, hy, hz) whose every face is a grid of n by n
+// quads, each face its own vertices (hard edges, as a body panel's).
+box_grid(hx: float, hy: float, hz: float, n: int) -> *Model {
+    m = core.model_new()
+    face(m.mesh, core.vec3(hx, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0 - hz), core.vec3(0.0, hy, 0.0), n)
+    face(m.mesh, core.vec3(0.0 - hx, 0.0, 0.0), core.vec3(0.0, 0.0, hz), core.vec3(0.0, hy, 0.0), n)
+    face(m.mesh, core.vec3(0.0, hy, 0.0), core.vec3(hx, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0 - hz), n)
+    face(m.mesh, core.vec3(0.0, 0.0 - hy, 0.0), core.vec3(hx, 0.0, 0.0), core.vec3(0.0, 0.0, hz), n)
+    face(m.mesh, core.vec3(0.0, 0.0, hz), core.vec3(hx, 0.0, 0.0), core.vec3(0.0, hy, 0.0), n)
+    face(m.mesh, core.vec3(0.0, 0.0, 0.0 - hz), core.vec3(0.0 - hx, 0.0, 0.0), core.vec3(0.0, hy, 0.0), n)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// A face at `centre` spanning +-u and +-v, facing out along u x v.
+face(mesh: ptr, centre: Vec3, u: Vec3, v: Vec3, n: int) {
+    normal = core.v3_normalize(core.v3_cross(u, v))
+    base = core.mesh_vertex_count(mesh)
+    i = 0
+    while i <= n {
+        j = 0
+        while j <= n {
+            a = (i as float) / (n as float) * 2.0 - 1.0
+            b = (j as float) / (n as float) * 2.0 - 1.0
+            p = core.v3_add(centre, core.v3_add(core.v3_mul(u, a), core.v3_mul(v, b)))
+            core.mesh_push_vertex(mesh, p, (i as float) / (n as float), (j as float) / (n as float), normal)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        j = 0
+        while j < n {
+            k = base + i * (n + 1) + j
+            core.mesh_push_triangle(mesh, k, k + n + 1, k + n + 2)
+            core.mesh_push_triangle(mesh, k, k + n + 2, k + 1)
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// --- one crash ------------------------------------------------------------------------------
+
+struct Heard {
+    count: int
+    other: ptr
+    depth: float
+    energy: float
+    radius: float
+    profile: int
+    point_x: float
+}
+
+heard(state: ptr, c: *Crush) {
+    h = state as *Heard
+    h.count = h.count + 1
+    h.other = c.other as ptr
+    h.depth = h.depth + c.depth
+    h.energy = h.energy + c.energy
+    h.radius = c.radius
+    h.profile = c.profile
+    h.point_x = c.point.x
+}
+
+struct Crash {
+    e: *Engine
+    body: *GameObject
+    model: *Model
+    c: *Crumple
+    other: *GameObject
+}
+
+// A box at the origin driven along +x at `speed` into a wall or a pole,
+// crumpling (or not, for the cost's baseline).
+crash_new(speed: float, what: int, crumples: bool, h: *Heard) -> Crash {
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    physics.physics_set_gravity(p, math.vec3(0.0, 0.0, 0.0))
+    model = box_grid(1.0, 0.5, 0.5, GRID)
+    body = engine.object(e, "Box", model)
+    physics.rigidbody(body, physics.DYNAMIC)
+    physics.box_collider(body, core.vec3(1.0, 0.5, 0.5), physics.material(0.0, 0.0), MASS / 2.0)
+    other = engine.object(e, "Wall", loader.cube(1.0))
+    if what == WALL {
+        behaviour.object_set_position(other, core.vec3(1.5 + 0.2, 0.0, 0.0))
+        physics.box_collider(other, core.vec3(0.2, 10.0, 10.0), physics.material(0.0, 0.0))
+    } else {
+        behaviour.object_set_position(other, core.vec3(1.5 + 0.05, 0.0, 0.0))
+        physics.box_collider(other, core.vec3(0.05, 10.0, 0.05), physics.material(0.0, 0.0))
+    }
+    c = null as *Crumple
+    if crumples {
+        c = crumple.attach(body, FORCE)
+        crumple.set_yield_speed(c, YIELD)
+        if h != null { crumple.on_crush(c, heard, h as ptr) }
+    }
+    physics.rigidbody_set_velocity(physics.rigidbody_of(body), core.vec3(speed, 0.0, 0.0))
+    return Crash { e: e, body: body, model: model, c: c, other: other }
+}
+
+// Half a second: met, stopped and still.
+run(r: Crash) {
+    k = 0
+    while k < 120 {
+        engine.engine_update(r.e, STEP)
+        k = k + 1
+    }
+}
+
+// The crush the crash's energy past the yield says.
+expected_depth(speed: float, mass: float) -> float {
+    return 0.5 * mass * (speed * speed - YIELD * YIELD) / FORCE
+}
+
+// --- the checks -------------------------------------------------------------------------------
+
+by_speed() {
+    println("into a wall at 10, 20 and 30 m/s")
+    speeds = [10.0, 20.0, 30.0]
+    k = 0
+    while k < 3 {
+        v = speeds[k]
+        h = Heard { count: 0, other: null, depth: 0.0, energy: 0.0, radius: 0.0, profile: 0 - 1, point_x: 0.0 }
+        r = crash_new(v, WALL, true, &h)
+        run(r)
+        want = expected_depth(v, MASS)
+        got = dent.deepest(r.model)
+        crash_energy = 0.5 * MASS * (v * v - YIELD * YIELD)
+        check("at ${v} m/s it crushes ${got} m where m (v² - v0²) / 2F is ${want}", absf(got - want) < want * 0.1)
+        check("  spending ${crumple.energy(r.c)} J of the crash's ${crash_energy}", absf(crumple.energy(r.c) - crash_energy) < crash_energy * 0.1)
+        // Stopped: what it comes back off at is the solver's push out of the
+        // wall it reached into, a few percent of what it hit at.
+        back = physics.rigidbody_velocity(physics.rigidbody_of(r.body)).x
+        check("  the box stopped against the wall (back off at ${back} m/s)", back <= 0.0 && back > 0.0 - v * 0.05)
+        if k == 1 {
+            check("the game heard each press (${h.count}), from the wall, the depths summing to the crush (${h.depth})",
+                  h.count == crumple.crushes(r.c) && h.count > 0 && h.other == r.other as ptr && absf(h.depth - got) < want * 0.1)
+            check("  at the middle of the box's front, where the wall's face is (${h.point_x})", absf(h.point_x - 1.5) < 0.02)
+            check("  a wall pressing broad and flat (radius ${h.radius} m)", h.profile == dent.FLAT && h.radius > 0.6)
+            check("  the front's middle went back, its far end did not", front_moved(r.model) && !back_moved(r.model))
+        }
+        engine.engine_free(r.e)
+        k = k + 1
+    }
+}
+
+// Whether the front face's middle vertex (x = 1) moved back along x, and
+// the back face's did at all.
+front_moved(m: *Model) -> bool {
+    middle = (GRID / 2) * (GRID + 1) + GRID / 2
+    return core.mesh_position(m.mesh, middle).x < 0.99
+}
+
+back_moved(m: *Model) -> bool {
+    first = (GRID + 1) * (GRID + 1)
+    i = 0
+    while i < (GRID + 1) * (GRID + 1) {
+        if dent.offset(m, first + i).x != 0.0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+no_crash() {
+    println("no crash, no dent")
+    r = crash_new(YIELD, WALL, true, null)
+    run(r)
+    check("met at the yield speed, nothing moved (${dent.moved(r.model)})", !dent.dented(r.model) && crumple.crushes(r.c) == 0)
+    engine.engine_free(r.e)
+
+    // At rest on the ground under gravity, two seconds.
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    physics.physics_set_gravity(p, math.vec3(0.0, 0.0 - 9.81, 0.0))
+    ground = engine.object(e, "Ground", loader.cube(1.0))
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 1.0, 0.0))
+    physics.box_collider(ground, core.vec3(20.0, 1.0, 20.0), physics.material(1.0, 0.0))
+    model = box_grid(1.0, 0.5, 0.5, GRID)
+    body = engine.object(e, "Box", model)
+    behaviour.object_set_position(body, core.vec3(0.0, 0.51, 0.0))
+    physics.rigidbody(body, physics.DYNAMIC)
+    physics.box_collider(body, core.vec3(1.0, 0.5, 0.5), physics.material(1.0, 0.0), MASS / 2.0)
+    c = crumple.attach(body, FORCE)
+    k = 0
+    while k < 480 {
+        engine.engine_update(e, STEP)
+        k = k + 1
+    }
+    check("resting on the ground two seconds, nothing moved (${dent.moved(model)})", !dent.dented(model) && crumple.crushes(c) == 0)
+    engine.engine_free(e)
+}
+
+pole_and_wall() {
+    println("a pole and a wall")
+    hw = Heard { count: 0, other: null, depth: 0.0, energy: 0.0, radius: 0.0, profile: 0 - 1, point_x: 0.0 }
+    w = crash_new(15.0, WALL, true, &hw)
+    run(w)
+    hp = Heard { count: 0, other: null, depth: 0.0, energy: 0.0, radius: 0.0, profile: 0 - 1, point_x: 0.0 }
+    p = crash_new(15.0, POLE, true, &hp)
+    run(p)
+    check("a pole presses SHARP and narrow (radius ${hp.radius} m), a wall FLAT and broad (${hw.radius} m)",
+          hp.profile == dent.SHARP && hw.profile == dent.FLAT && hp.radius < hw.radius * 0.6)
+    check("the pole's crease reaches fewer vertices (${dent.moved(p.model)}) than the wall's flat (${dent.moved(w.model)})",
+          dent.moved(p.model) > 0 && dent.moved(p.model) * 5 < dent.moved(w.model) * 3)
+    check("the same crash's energy either way (${crumple.energy(p.c)} J against ${crumple.energy(w.c)})",
+          absf(crumple.energy(p.c) - crumple.energy(w.c)) < crumple.energy(w.c) * 0.1)
+    engine.engine_free(w.e)
+    engine.engine_free(p.e)
+}
+
+same_twice() {
+    println("the same crash twice")
+    a = crash_new(20.0, WALL, true, null)
+    run(a)
+    b = crash_new(20.0, WALL, true, null)
+    run(b)
+    n = core.mesh_vertex_count(a.model.mesh)
+    same = true
+    i = 0
+    while i < n {
+        pa = core.mesh_position(a.model.mesh, i)
+        pb = core.mesh_position(b.model.mesh, i)
+        na = core.mesh_normal(a.model.mesh, i)
+        nb = core.mesh_normal(b.model.mesh, i)
+        if pa.x != pb.x || pa.y != pb.y || pa.z != pb.z || na.x != nb.x || na.y != nb.y || na.z != nb.z { same = false }
+        i = i + 1
+    }
+    check("the same mesh, to the bit (${dent.moved(a.model)} vertices moved)", same && dent.moved(a.model) > 0)
+    engine.engine_free(a.e)
+    engine.engine_free(b.e)
+}
+
+head_on() {
+    println("two crumpling boxes head on")
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    physics.physics_set_gravity(p, math.vec3(0.0, 0.0, 0.0))
+    ma = box_grid(1.0, 0.5, 0.5, GRID)
+    a = engine.object(e, "A", ma)
+    behaviour.object_set_position(a, core.vec3(0.0 - 1.25, 0.0, 0.0))
+    physics.rigidbody(a, physics.DYNAMIC)
+    physics.box_collider(a, core.vec3(1.0, 0.5, 0.5), physics.material(0.0, 0.0), MASS / 2.0)
+    mb = box_grid(1.0, 0.5, 0.5, GRID)
+    b = engine.object(e, "B", mb)
+    behaviour.object_set_position(b, core.vec3(1.25, 0.0, 0.0))
+    physics.rigidbody(b, physics.DYNAMIC)
+    physics.box_collider(b, core.vec3(1.0, 0.5, 0.5), physics.material(0.0, 0.0), MASS / 2.0)
+    ca = crumple.attach(a, FORCE)
+    cb = crumple.attach(b, FORCE)
+    physics.rigidbody_set_velocity(physics.rigidbody_of(a), core.vec3(10.0, 0.0, 0.0))
+    physics.rigidbody_set_velocity(physics.rigidbody_of(b), core.vec3(0.0 - 10.0, 0.0, 0.0))
+    k = 0
+    while k < 120 {
+        engine.engine_update(e, STEP)
+        k = k + 1
+    }
+    // Closing at 20 m/s, a reduced mass of 500 kg: the crash is 500 (20² - 2²) / 2.
+    crash_energy = 0.5 * (MASS * 0.5) * (400.0 - YIELD * YIELD)
+    both = crumple.energy(ca) + crumple.energy(cb)
+    check("equal forces, equal dents (${dent.deepest(ma)} and ${dent.deepest(mb)} m)",
+          absf(dent.deepest(ma) - dent.deepest(mb)) < dent.deepest(ma) * 0.02 && dent.deepest(ma) > 0.0)
+    check("the two spend the crash between them (${both} J of ${crash_energy})", absf(both - crash_energy) < crash_energy * 0.1)
+    check("each half of it as deep as its force says (${dent.deepest(ma)} for ${crash_energy * 0.5 / FORCE})",
+          absf(dent.deepest(ma) - crash_energy * 0.5 / FORCE) < crash_energy * 0.5 / FORCE * 0.1)
+    engine.engine_free(e)
+}
+
+shares() {
+    println("the rules")
+    check("a body that does not crumple leaves the crash to the one that does", crumple.share(FORCE, 0.0) == 1.0)
+    check("the softer of two structures takes the more", crumple.share(100000.0, 300000.0) == 0.75)
+    check("a pole is sharp on a panel, a wall flat, a ball round",
+          crumple.profile_for(0.05, 1.2) == dent.SHARP && crumple.profile_for(physics.FLAT_RADIUS, 1.2) == dent.FLAT &&
+          crumple.profile_for(1.0, 1.2) == dent.ROUND)
+    // A wall on a 1.2 m panel pressed 10 cm: the panel's own chord, widened by the depth.
+    w = crumple.footprint(physics.FLAT_RADIUS, 1.2, 0.1)
+    check("a wall's footprint is the panel's chord, widened by the depth (${w})", absf(w - (0.48990 + 0.1)) < 0.0001)
+}
+
+cost() {
+    println("the cost")
+    began = clock_ns()
+    k = 0
+    while k < ROUNDS {
+        r = crash_new(25.0, WALL, false, null)
+        run(r)
+        engine.engine_free(r.e)
+        k = k + 1
+    }
+    plain = clock_ns() - began
+    presses = 0
+    began = clock_ns()
+    k = 0
+    while k < ROUNDS {
+        r = crash_new(25.0, WALL, true, null)
+        run(r)
+        presses = presses + crumple.crushes(r.c)
+        engine.engine_free(r.e)
+        k = k + 1
+    }
+    dented = clock_ns() - began
+    each_us = (dented - plain) / 1000 / (presses as long)
+    println("  ${ROUNDS} crashes: ${plain / 1000000} ms without dents, ${dented / 1000000} ms with (${presses} presses on ${(GRID + 1) * (GRID + 1) * 6} vertices)")
+    // Each crash's first press builds the mesh's dent state as well.
+    println("  a crash's press, the contact to the dent, its state built: ${each_us} us")
+    check("a crash's press costs an event's time, not a frame's (${each_us} us)", each_us < 4000)
+}
+
+main() {
+    println("crumple: crashes dent the body from the physics's contacts")
+    shares()
+    by_speed()
+    no_crash()
+    pole_and_wall()
+    same_twice()
+    head_on()
+    cost()
+    if g_failures == 0 {
+        println("crumple: all checks passed (${g_checks})")
+    } else {
+        println("crumple: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
