@@ -14,6 +14,13 @@
 //
 // The pass draws at the scene's own size, one sample: the id of a pixel is
 // not an average of its samples'.
+//
+// The marks (#1117) are the same draws of the few models outlined or seen
+// through walls (core.model_set_outline, model_set_xray), every frame that
+// has any, into a target of their own over the same pass and pipelines,
+// which the frame's overlay then samples (vkframe's marks overlay): each
+// pixel a marked model's id and its depth, drawn whole, in front of or
+// behind whatever the scene has there.
 
 import contrib.vulkan.vk
 import ae3d.vkhost
@@ -23,7 +30,8 @@ import ae3d.vkspirv
 import ae3d.vktargets
 
 exports (
-    SLOTS, MOST, ask, asked, forget, ready, prepare, begin, finish, pass, pipeline, answer_slot, answered_frame, read, destroy
+    SLOTS, MOST, ask, asked, forget, ready, prepare, begin, finish, pass, pipeline, answer_slot, answered_frame, read, destroy,
+    marks_begin, marks_finish, marks_view, marks_width, marks_height
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -53,6 +61,14 @@ struct Pick {
     answered: int                    // how many the last frame answered
     slot: int                        // the slot holding the last answers, or -1
     answered_frame: long             // the frame (vkframe.frame_serial) that answered them
+    // The marks' target (#1117): its colour sampled by the overlay; their
+    // pass, the pick's attachments left to be read.
+    marks_pass: ptr
+    marks_color: vkhost.VKImage
+    marks_depth: vkhost.VKImage
+    marks_framebuffer: ptr
+    marks_width: int
+    marks_height: int
 }
 
 var g_pick: ptr = null
@@ -138,10 +154,18 @@ fn dependency(at: ptr, src: uint32, dst: uint32, src_stage: int, dst_stage: int,
 // The render pass: the colour cleared to nothing and left to be copied from,
 // the depth cleared and let go. What the last pick's copy read is done with
 // before this one's writes; what this one writes is the copy's.
-fn make_pass() -> ptr {
+//
+// `sampled`: the marks' (#1117), the colour left for a pixel shader to
+// read. Their dependencies are the pick's, which name both readers -- the
+// copy and the overlay's pixel shader -- since passes differing in them
+// are not compatible and the pick pipelines draw in both.
+fn make_pass(sampled: bool) -> ptr {
     a = calloc(2, sizeof(VkAttachmentDescription))
-    attachment(a, vk.FORMAT_R32G32B32A32_SFLOAT, vk.ATTACHMENT_LOAD_OP_CLEAR, vk.ATTACHMENT_STORE_OP_STORE,
-               vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    final_layout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    if sampled { final_layout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+    reader_stage = vk.PIPELINE_STAGE_TRANSFER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    reader_access = vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_SHADER_READ_BIT
+    attachment(a, vk.FORMAT_R32G32B32A32_SFLOAT, vk.ATTACHMENT_LOAD_OP_CLEAR, vk.ATTACHMENT_STORE_OP_STORE, final_layout)
     attachment(a + sizeof(VkAttachmentDescription), vktargets.depth_format(), vk.ATTACHMENT_LOAD_OP_CLEAR,
                vk.ATTACHMENT_STORE_OP_DONT_CARE, vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
     colour_ref = calloc(1, sizeof(VkAttachmentReference)) as *VkAttachmentReference
@@ -158,10 +182,10 @@ fn make_pass() -> ptr {
     deps = calloc(2, sizeof(VkSubpassDependency))
     writes = vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
              vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
-    dependency(deps, vk.SUBPASS_EXTERNAL, 0, vk.PIPELINE_STAGE_TRANSFER_BIT, writes, vk.ACCESS_TRANSFER_READ_BIT,
+    dependency(deps, vk.SUBPASS_EXTERNAL, 0, reader_stage, writes, reader_access,
                vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
     dependency(deps + sizeof(VkSubpassDependency), 0, vk.SUBPASS_EXTERNAL, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-               vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+               reader_stage, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, reader_access)
     info = calloc(1, sizeof(VkRenderPassCreateInfo)) as *VkRenderPassCreateInfo
     info.sType = vk.STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
     info.attachmentCount = 2
@@ -184,17 +208,17 @@ fn make_pass() -> ptr {
     return made
 }
 
-fn make_framebuffer(p: *Pick) -> ptr {
+fn make_framebuffer(pass: @keep ptr, color: @keep ptr, depth: @keep ptr, w: int, h: int) -> ptr {
     views = calloc(2, 8)
-    (views as ptr[])[0] = p.color.view
-    (views as ptr[])[1] = p.depth.view
+    (views as ptr[])[0] = color
+    (views as ptr[])[1] = depth
     info = calloc(1, sizeof(VkFramebufferCreateInfo)) as *VkFramebufferCreateInfo
     info.sType = vk.STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
-    info.renderPass = p.pass
+    info.renderPass = pass
     info.attachmentCount = 2
     info.pAttachments = views
-    info.width = p.width
-    info.height = p.height
+    info.width = w
+    info.height = h
     info.layers = 1
     cell = calloc(1, 8)
     r = vk.vkCreateFramebuffer(vkhost.device(), info as ptr, null, cell)
@@ -222,14 +246,47 @@ fn pipe(vert: int, skinned: bool, cull: bool) -> ptr {
     return made
 }
 
-// The target at `w` by `h`, the pass over it and its four pipelines, made
-// the first time a pick is asked and again when the scene's size moves.
-// False, with the reason in the backend's last error, when they would not
-// make.
+// The pass and its four pipelines, made the first time a pick or a mark is
+// drawn, whatever the size. False, with the reason in the backend's last
+// error, when they would not make.
+fn prepare_pipes() -> bool {
+    p = held()
+    if p.pass != null && ready() { return true }
+    if p.pass == null {
+        p.pass = make_pass(false)
+        if p.pass == null {
+            vkdevice.fail("pick vkCreateRenderPass failed")
+            return false
+        }
+        // A pass the pipelines are built over is not one of the scene's, so
+        // they draw a sample, not the scene's four.
+        vkpipes.single_sample(p.pass)
+    }
+    cull = 0
+    while cull < 2 {
+        if (p.pipes as ptr[])[cull] == null {
+            (p.pipes as ptr[])[cull] = pipe(vkspirv.PICK_PLAIN_QUOTED_VERT, false, cull == 1)
+        }
+        if (p.pipes as ptr[])[2 + cull] == null {
+            (p.pipes as ptr[])[2 + cull] = pipe(vkspirv.PICK_QUOTED_VERT, true, cull == 1)
+        }
+        cull = cull + 1
+    }
+    if !ready() {
+        vkdevice.fail("pick vkCreateGraphicsPipelines failed")
+        return false
+    }
+    return true
+}
+
+// The pick's target at `w` by `h` over the pass, made the first time a pick
+// is asked and again when the scene's size moves. False, with the reason in
+// the backend's last error, when it would not make.
 prepare(w: int, h: int) -> bool {
     p = held()
-    if p.pass != null && p.width == w && p.height == h && ready() { return true }
-    destroy()
+    if !prepare_pipes() { return false }
+    if p.framebuffer != null && p.width == w && p.height == h { return true }
+    free_target(p)
     p.width = w
     p.height = h
     p.color = vkhost.image(w, h, 1, vk.FORMAT_R32G32B32A32_SFLOAT, vk.SAMPLE_COUNT_1_BIT,
@@ -238,27 +295,9 @@ prepare(w: int, h: int) -> bool {
     p.depth = vkhost.image(w, h, 1, vktargets.depth_format(), vk.SAMPLE_COUNT_1_BIT,
                            vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, vk.IMAGE_ASPECT_DEPTH_BIT)
     if p.depth.image == null { return false }
-    p.pass = make_pass()
-    if p.pass == null {
-        vkdevice.fail("pick vkCreateRenderPass failed")
-        return false
-    }
-    p.framebuffer = make_framebuffer(p)
+    p.framebuffer = make_framebuffer(p.pass, p.color.view, p.depth.view, w, h)
     if p.framebuffer == null {
         vkdevice.fail("pick vkCreateFramebuffer failed")
-        return false
-    }
-    // A pass the pipelines are built over is not one of the scene's, so
-    // they draw a sample, not the scene's four.
-    vkpipes.single_sample(p.pass)
-    cull = 0
-    while cull < 2 {
-        (p.pipes as ptr[])[cull] = pipe(vkspirv.PICK_PLAIN_QUOTED_VERT, false, cull == 1)
-        (p.pipes as ptr[])[2 + cull] = pipe(vkspirv.PICK_QUOTED_VERT, true, cull == 1)
-        cull = cull + 1
-    }
-    if !ready() {
-        vkdevice.fail("pick vkCreateGraphicsPipelines failed")
         return false
     }
     f = 0
@@ -291,26 +330,7 @@ begin(commands: @keep ptr, w: int, h: int, frame_w: int, frame_h: int) -> bool {
             k = k + 1
         }
     }
-    clears = calloc(2, 16)
-    memset(clears, 0, 32 as long)
-    (clears as f32[])[4] = 1.0
-    b = calloc(1, sizeof(VkRenderPassBeginInfo)) as *VkRenderPassBeginInfo
-    b.sType = vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
-    b.renderPass = p.pass
-    b.framebuffer = p.framebuffer
-    b.renderArea.extent.width = w
-    b.renderArea.extent.height = h
-    b.clearValueCount = 2
-    b.pClearValues = clears
-    vk.vkCmdBeginRenderPass(commands, b as ptr, vk.SUBPASS_CONTENTS_INLINE)
-    free(b as ptr)
-    free(clears)
-    v = calloc(1, sizeof(VkViewport)) as *VkViewport
-    v.width = w as f32
-    v.height = h as f32
-    v.maxDepth = 1.0
-    vk.vkCmdSetViewport(commands, 0, 1, v as ptr)
-    free(v as ptr)
+    begin_on(commands, p.pass, p.framebuffer, w, h)
     // Only the pixels asked about are drawn: the box round them, a pixel
     // spare each side. The whole scene was shaded again for a hover's one
     // pixel, about 20 ms of a frame at 2560x1440 on an M1 Pro.
@@ -340,6 +360,116 @@ begin(commands: @keep ptr, w: int, h: int, frame_w: int, frame_h: int) -> bool {
     vk.vkCmdSetScissor(commands, 0, 1, s as ptr)
     free(s as ptr)
     return true
+}
+
+// The pass begun over `framebuffer`, `w` by `h`: its colour cleared to
+// nothing, its depth to the farthest; the viewport the whole of it.
+fn begin_on(commands: @keep ptr, pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int) {
+    clears = calloc(2, 16)
+    memset(clears, 0, 32 as long)
+    (clears as f32[])[4] = 1.0
+    b = calloc(1, sizeof(VkRenderPassBeginInfo)) as *VkRenderPassBeginInfo
+    b.sType = vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
+    b.renderPass = pass
+    b.framebuffer = framebuffer
+    b.renderArea.extent.width = w
+    b.renderArea.extent.height = h
+    b.clearValueCount = 2
+    b.pClearValues = clears
+    vk.vkCmdBeginRenderPass(commands, b as ptr, vk.SUBPASS_CONTENTS_INLINE)
+    free(b as ptr)
+    free(clears)
+    v = calloc(1, sizeof(VkViewport)) as *VkViewport
+    v.width = w as f32
+    v.height = h as f32
+    v.maxDepth = 1.0
+    vk.vkCmdSetViewport(commands, 0, 1, v as ptr)
+    free(v as ptr)
+}
+
+// The marks' pass (#1117) begun in `commands` over their target at `w` by
+// `h` (the scene's size), made or made again as it changes: the whole of it
+// drawn. False when it would not make.
+marks_begin(commands: @keep ptr, w: int, h: int) -> bool {
+    p = held()
+    if !prepare_pipes() { return false }
+    if p.marks_pass == null {
+        p.marks_pass = make_pass(true)
+        if p.marks_pass == null {
+            vkdevice.fail("marks vkCreateRenderPass failed")
+            return false
+        }
+    }
+    if p.marks_framebuffer == null || p.marks_width != w || p.marks_height != h {
+        free_marks(p)
+        p.marks_color = vkhost.image(w, h, 1, vk.FORMAT_R32G32B32A32_SFLOAT, vk.SAMPLE_COUNT_1_BIT,
+                                     vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT, vk.IMAGE_ASPECT_COLOR_BIT)
+        p.marks_depth = vkhost.image(w, h, 1, vktargets.depth_format(), vk.SAMPLE_COUNT_1_BIT,
+                                     vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, vk.IMAGE_ASPECT_DEPTH_BIT)
+        if p.marks_color.image == null || p.marks_depth.image == null {
+            free_marks(p)
+            return false
+        }
+        p.marks_framebuffer = make_framebuffer(p.marks_pass, p.marks_color.view, p.marks_depth.view, w, h)
+        if p.marks_framebuffer == null {
+            vkdevice.fail("marks vkCreateFramebuffer failed")
+            free_marks(p)
+            return false
+        }
+        p.marks_width = w
+        p.marks_height = h
+    }
+    begin_on(commands, p.marks_pass, p.marks_framebuffer, w, h)
+    s = calloc(1, sizeof(VkRect2D)) as *VkRect2D
+    s.extent.width = w
+    s.extent.height = h
+    vk.vkCmdSetScissor(commands, 0, 1, s as ptr)
+    free(s as ptr)
+    return true
+}
+
+// The marks' pass ended: their colour left, by the pass, for the overlay's
+// pixel shader to read.
+marks_finish(commands: @keep ptr) {
+    vk.vkCmdEndRenderPass(commands)
+}
+
+// The marks' colour, for the overlay, and its size.
+marks_view() -> ptr { return held().marks_color.view }
+marks_width() -> int { return held().marks_width }
+marks_height() -> int { return held().marks_height }
+
+fn free_marks(p: *Pick) {
+    d = vkhost.device()
+    if d == null { return }
+    if p.marks_framebuffer != null {
+        vk.vkDeviceWaitIdle(d)
+        vk.vkDestroyFramebuffer(d, p.marks_framebuffer, null)
+    }
+    vkhost.image_free(p.marks_color)
+    vkhost.image_free(p.marks_depth)
+    p.marks_framebuffer = null
+    p.marks_color = vkhost.VKImage { image: null, memory: null, view: null }
+    p.marks_depth = vkhost.VKImage { image: null, memory: null, view: null }
+    p.marks_width = 0
+    p.marks_height = 0
+}
+
+// The pick's target gone (the device idled first: a frame may still read it).
+fn free_target(p: *Pick) {
+    d = vkhost.device()
+    if d == null { return }
+    if p.framebuffer != null {
+        vk.vkDeviceWaitIdle(d)
+        vk.vkDestroyFramebuffer(d, p.framebuffer, null)
+    }
+    vkhost.image_free(p.color)
+    vkhost.image_free(p.depth)
+    p.framebuffer = null
+    p.color = vkhost.VKImage { image: null, memory: null, view: null }
+    p.depth = vkhost.VKImage { image: null, memory: null, view: null }
+    p.width = 0
+    p.height = 0
 }
 
 clamp_to(v: int, lo: int, hi: int) -> int {
@@ -426,10 +556,10 @@ destroy() {
             (p.pipes as ptr[])[i] = null
             i = i + 1
         }
-        if p.framebuffer != null { vk.vkDestroyFramebuffer(d, p.framebuffer, null) }
+        free_target(p)
+        free_marks(p)
         if p.pass != null { vk.vkDestroyRenderPass(d, p.pass, null) }
-        vkhost.image_free(p.color)
-        vkhost.image_free(p.depth)
+        if p.marks_pass != null { vk.vkDestroyRenderPass(d, p.marks_pass, null) }
     }
     f = 0
     while f < SLOTS {
@@ -438,10 +568,6 @@ destroy() {
         f = f + 1
     }
     p.slot = 0 - 1
-    p.framebuffer = null
     p.pass = null
-    p.color = vkhost.VKImage { image: null, memory: null, view: null }
-    p.depth = vkhost.VKImage { image: null, memory: null, view: null }
-    p.width = 0
-    p.height = 0
+    p.marks_pass = null
 }

@@ -1302,6 +1302,34 @@ joint is the plain cut to the channel. `tests/test_shadows` shows that a
 sphere skinned in two halves, cut the same way, still throws three quarters
 of its shadow.
 
+### Marks: an outline, and a model seen through walls (#1117, Vulkan)
+
+Strategy and builder games outline the building hovered or the unit
+picked, and show a unit's silhouette while something stands in front of it.
+
+- `core.model_set_outline(m, rgba, width_px)` draws an outline `width_px`
+  pixels wide (up to `core.OUTLINE_MOST`, 8) round the model, of `rgba`
+  laid over the frame by its alpha; `model_clear_outline(m)` takes it away.
+- `core.model_set_xray(m, rgba)` draws the model's silhouette in `rgba`
+  where something stands in front of it; `model_clear_xray(m)`.
+
+The marked models -- up to eight a frame, the first the renderer meets --
+are drawn whole a second time, ahead of the scene pass, by the pick pass's
+pipelines into a target of their own (`ae3d.vkpick`'s marks: each pixel the
+model's id and its depth). Over the shown frame, after the tone curve and
+FXAA, so a mark is exactly the colour given and as sharp as the screen, one
+full-screen pass (`ae3d.shaders.marks`) lays them: a pixel that is not a
+marked model's, with that model within its width (sixteen directions at a
+third, two thirds and the whole of the width), is its outline; a marked
+model's pixel deeper than the scene's resolved depth there is its x-ray. An
+outline goes round the whole model, what stands in front of it included,
+and an x-ray asks the frame for its depth. A frame with nothing marked draws
+nothing of this, and a program that never marks a model never looks for one.
+OpenGL draws no marks. `tests/test_outline.ae` measures both on Vulkan (and
+on lavapipe with validation): a 3-pixel outline is 3 pixels past the card's
+edge, the card's own pixels and the black away from it untouched; a card
+behind a wall is yellow where the wall hides it and drawn as itself in front.
+
 ### Occluders seen through: a fade and a section (#1115)
 
 In a top-down, isometric or third-person view, a wall or a roof between the

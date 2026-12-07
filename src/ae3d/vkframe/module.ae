@@ -60,6 +60,8 @@ import ae3d.shaders.ssr
 import ae3d.shaders.skydome
 import ae3d.shaders.composite
 import ae3d.shaders.composite (Haze)
+import ae3d.shaders.marks
+import ae3d.shaders.marks (Marks)
 import ae3d.shaders.sea
 import ae3d.shaders.sea (Water)
 import ae3d.shaders.lettering
@@ -78,6 +80,7 @@ import std.string
 exports (picture_update, 
     set_first_instance,
     STAGE_MEASURE, STAGE_DRAW, STAGE_READ, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
+    marks_begin, marks_end, set_marks, MARKS,
     VIEW_FRAME_CELLS, view_frame_new, view_frame_in, view_frame_out, view_frame_on, view_blit,
     start, shutdown, ready, resize, frame_begin, frame_end, flush_uploads,
     add_hooks, frame_wait, frame_done, set_fence_wait_ms, hold_fence, frame_bgr, frame_commands, frame_slot, frame_image, frame_view, frame_format,
@@ -1171,6 +1174,9 @@ shutdown() {
     vkpipes.destroy()
     vkquote.pass_free(g_fxaa_pass as *QuotedPass)
     g_fxaa_pass = null
+    vkquote.pass_free(g_marks_pass as *QuotedPass)
+    g_marks_pass = null
+    g_marks_failed = false
     vkquote.pass_free(g_program_pass as *QuotedPass)
     g_program_pass = null
     free_screen_draws()
@@ -1559,6 +1565,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     vkhost.set_pass_open(false)
     g_in_shadow_pass = false
     g_pick_on = false
+    g_marks_drawn = false
     // Two halves when something reads the scene's depth this frame: the
     // renderer says what wants it before the frame (set_scene_depth, the
     // occlusion, the reflection), and the target is made at the size of the
@@ -2034,6 +2041,105 @@ view_frame_out(cells: ptr) {
     view_frame_swap(cells)
     g_view_frame = false
     g_dlss_mode = g_view_dlss
+}
+
+// --- the marks (#1117) ------------------------------------------------------------------------------------------
+
+// The most models marked in a frame.
+const MARKS = marks.MOST
+
+// The frame's marks (set_marks): how many, and each one's id and width
+// (info), outline and x-ray colours, four floats each (f32[MARKS * 12]).
+var g_marks_count = 0
+var g_marks_words: ptr = null
+// Whether the marks' pass drew this frame, for the overlay.
+var g_marks_drawn = false
+// The overlay's pass, made the first frame that has marks; failed, never
+// tried again.
+var g_marks_pass: ptr = null
+var g_marks_failed = false
+
+// The marks the next frame draws: `count` (at most MARKS) and their values
+// in `words` (f32[MARKS * 12], copied).
+set_marks(count: int, words: ptr) {
+    if g_marks_words == null { g_marks_words = calloc(MARKS * 12, 4) }
+    g_marks_count = count
+    if g_marks_count > MARKS { g_marks_count = MARKS }
+    if count > 0 { _m = memcpy(g_marks_words, words, (MARKS * 12 * 4) as long) }
+}
+
+// The marks' pass begun (#1117): the marked models drawn whole, by the pick
+// pipelines, into the marks' target, ahead of the scene pass. False when
+// the frame has none or the pass would not begin; the draws between
+// marks_begin and marks_end are the marked models'.
+marks_begin() -> bool {
+    if g_marks_count <= 0 || g_marks_failed { return false }
+    if !vkhost.recording() || vkhost.pass_open() || !frame_sets_now() { return false }
+    if !vkpick.marks_begin(commands_now(), vktargets.render_width(), vktargets.render_height()) { return false }
+    crowd_pick_ring()
+    vkhost.set_pass_open(true)
+    g_pick_on = true
+    g_bound_pipeline = null
+    g_bound_texture = 0 - 1
+    g_bound_normal = 0 - 1
+    g_bound_emissive = 0 - 1
+    g_bound_surface = 0 - 1
+    return true
+}
+
+marks_end() {
+    if !g_pick_on { return }
+    vkpick.marks_finish(commands_now())
+    vkhost.set_pass_open(false)
+    g_pick_on = false
+    g_marks_drawn = true
+    g_bound_pipeline = null
+    g_bound_texture = 0 - 1
+    g_bound_normal = 0 - 1
+    g_bound_emissive = 0 - 1
+    g_bound_surface = 0 - 1
+}
+
+// The marks laid over the shown frame (ae3d.shaders.marks), in the frame's
+// last pass: outlines and the silhouettes seen through walls, by their
+// alpha.
+draw_marks(fw: int, fh: int) {
+    if !g_marks_drawn || g_marks_failed || vkpick.marks_view() == null { return }
+    if g_marks_pass == null {
+        s = marks.marks_overlay(Texture { image: null }, Texture { image: null }, 0, vec2(1.0, 1.0), vec2(1.0, 1.0),
+                                Marks { count: 0 })
+        g_marks_pass = vkquote.pass_blended_new(s, vkspirv.MARKS_QUOTED_VERT, vkspirv.MARKS_QUOTED_FRAG, vkspirv.MARKS_QUOTED_HASH,
+                                                vktargets.post_pass(), 1, vkpipes.BLEND_PREMULTIPLIED) as ptr
+        if g_marks_pass == null {
+            g_marks_failed = true
+            return
+        }
+    }
+    p = g_marks_pass as *QuotedPass
+    sh = vkquote.shader(p)
+    mw = vkpick.marks_width()
+    mh = vkpick.marks_height()
+    _sc = gpu.set_vec2(sh, "scale", (mw as float) / (fw as float), (mh as float) / (fh as float))
+    _sz = gpu.set_vec2(sh, "size", mw as float, mh as float)
+    _mk = marks.set_marks(sh, g_marks_count, g_marks_words)
+    // The x-ray reads the scene's depth where it was resolved this frame,
+    // at the marks' size; a frame with none draws the outlines alone.
+    depth_on = 0
+    depth_view = vktexture.view(g_default_texture)
+    depth_sampler = vktexture.sampler_of(g_default_texture)
+    if g_depth_resolved && vktargets.camdepth_view() != null && vktargets.camdepth_sampler() != null &&
+       vktargets.render_width() == mw && vktargets.render_height() == mh {
+        depth_on = 1
+        depth_view = vktargets.camdepth_view()
+        depth_sampler = vktargets.camdepth_sampler()
+    }
+    _d = gpu.set_int(sh, "depth_on", depth_on)
+    quoted_cells()
+    (g_quoted_views as ptr[])[0] = vkpick.marks_view()
+    (g_quoted_samplers as ptr[])[0] = g_nearest_sampler
+    (g_quoted_views as ptr[])[1] = depth_view
+    (g_quoted_samplers as ptr[])[1] = depth_sampler
+    draw_quoted_with(p, 0)
 }
 
 // --- the pick pass (#865) ---------------------------------------------------------------------------------------
@@ -3347,6 +3453,7 @@ draw_composite(source: int, bloom: int, dof_texture: int) {
         draw_quoted_with(p, 0)
     }
     if !fxaa {
+        draw_marks(fw, fh)
         draw_program_pass(fw, fh)
         draw_screen_draws(fw, fh)
         draw_view_blits()
@@ -3366,6 +3473,7 @@ draw_composite(source: int, bloom: int, dof_texture: int) {
     viewport(fw, fh)
     ldr = vktargets.ldr_texture()
     draw_quoted(g_fxaa_pass as *QuotedPass, 0, vktexture.view(ldr), vktexture.sampler_of(ldr))
+    draw_marks(fw, fh)
     draw_program_pass(fw, fh)
     draw_screen_draws(fw, fh)
     draw_view_blits()
