@@ -102,7 +102,7 @@ exports (
     Motion, ANIMATED, POWERED, LIMP, GETTING_UP,
     active_ragdoll, motion_free, set_mode, mode, set_strength, strength, set_recovery,
     hit, shove, bone_weakness, motion_step, pose, attach, tracking_error, tilt, muscle, full_assist, body_assist, touching_world,
-    set_protective, protective, set_muscles, muscles, falling, lying, heading_off, set_stepping, stepping, steps_taken, staggering,
+    set_protective, protective, set_muscles, muscles, falling, lying, heading_off, set_stepping, stepping, steps_taken, staggering, sole_load,
     set_bracing, bracing, braced, BRACE_SPEED, BRACE_REACH, BRACE_FAR, BRACE_SECONDS,
     set_writhing, writhing, wound, crawl, stop_crawl, crawling, set_hit_reaction, hit_reaction, holding_wound,
     PART_HEAD, PART_SPINE, PART_ARM_L, PART_ARM_R, PART_LEG_L, PART_LEG_R, PARTS,
@@ -914,6 +914,8 @@ struct Motion {
     last_com: Vec3
     com_known: bool
     com_velocity: Vec3                 // over the ground, this step (balance)
+    follow_p: Vec3                     // the centre of pressure the balance last commanded (follow_move, #1019)
+    follow_on: bool                    // and whether it commanded one this step
     capture_off: float                 // its capture point past its feet, this step; 0 when too slow to step (balance)
     capture_out: float                 // seconds its capture point has been past HELD_EDGE, its body going further off its feet (balance)
     last_tilt: float                   // its tilt the step before (back_assist)
@@ -1134,7 +1136,7 @@ set_mode(m: *Motion, to: int) {
     physics.ragdoll_plant_foot(m.ragdoll, 0, false)
     physics.ragdoll_plant_foot(m.ragdoll, 1, false)
     new_home(m)
-    if to == POWERED { stand_on_feet(m, true) }
+    if to == POWERED { stand_on_feet(m, true, 0.0) }
     physics.ragdoll_let_go_shape(m.ragdoll)
     m.still_steps = 0
     m.heap_steps = 0
@@ -4464,21 +4466,94 @@ settle_approach(d: Vec3, v: Vec3, most: float, accel: float, step: float) -> (Ve
     return move, now
 }
 
-// Standing on its own feet (`on`): each foot planted where it stands for
-// its balance (physics.ragdoll_plant_foot), its leg drawn onto it, while
-// it is down, not stepping (an aimed leg is the step's) and its stance is
-// home (at_home). Feet a stagger has left out of their stance are not
-// planted: the legs bring them back to the animation's stance, and once
-// home they are planted again. The stance is the two feet's places from
-// each other (HOME_HELD), which does not say which foot moved, so both
-// are let go. Planted where the stagger left them, the settle could not
-// square the feet: 53 of 60 shoves not at rest in 8 s and the second
-// shove felling 13 (tests/test_settle.ae). Stepping them home with the
-// weight shifted is #1019.
-stand_on_feet(m: *Motion, on: bool) {
-    planted = on && at_home(m)
+// Standing on its own feet (`on`): each foot on the ground planted where it
+// stands for its balance (physics.ragdoll_plant_foot), home or not, and
+// the planted legs aiming the hips as the follower of the centre of
+// pressure the balance commands (follow_move, #1019): the body goes where
+// that pressure under the soles takes it, and no faster. A stepping leg is
+// aimed and so not held. Feet a stagger left out of their stance were let
+// go before, for the clip's leg angles to drag them home under the weight:
+// a bearing foot slid 0.57 m (tests/test_settle.ae). AE3D_FOLLOW=0 keeps
+// that way, for comparison.
+stand_on_feet(m: *Motion, on: bool, step: float) {
+    if g_follow < 0 { g_follow = core.env_int("AE3D_FOLLOW", 1) }
+    follow = on && g_follow == 1
+    planted = on && (follow || at_home(m))
     physics.ragdoll_plant_foot(m.ragdoll, 0, planted)
     physics.ragdoll_plant_foot(m.ragdoll, 1, planted)
+    move = core.vec3(0.0, 0.0, 0.0)
+    if follow { follow, move = follow_move(m, step) }
+    m.follow_on = follow
+    physics.ragdoll_hips_follow(m.ragdoll, follow, move)
+}
+
+var g_follow: int = 0 - 1
+
+// The pelvis's level move over physics.POWER_TAU the planted legs ask:
+// the velocity the linear inverted pendulum (Kajita et al. 2001) gives the
+// centre of mass x, v under the centre of pressure p the balance commands
+// for a step, v + w^2 (x - p) dt, w = sqrt(g / h), carried over the servo's
+// time constant. p closes the loop on the divergent component of motion
+// xi = x + v / w toward the feet's middle (Englsberger, Ott and
+// Albu-Schaeffer 2015, eq. 33, both poles at -w): p = 2 xi - mid, held
+// inside the soles less SOLE_MARGIN. Whether there is a support to follow
+// on, and the move.
+follow_move(m: *Motion, step: float) -> (bool, Vec3) {
+    zero = core.vec3(0.0, 0.0, 0.0)
+    r = m.ragdoll
+    lo = core.vec3(1.0e9, 0.0, 1.0e9)
+    hi = core.vec3(0.0 - 1.0e9, 0.0, 0.0 - 1.0e9)
+    mid = zero
+    n = 0
+    ground = 0.0
+    side = 0
+    while side < 2 {
+        calf = human.BONE_CALF_L
+        if side == 1 { calf = human.BONE_CALF_R }
+        if sole_on_ground(m, calf) {
+            a, b, radius = sole_ends(m, calf)
+            lo = core.vec3(min_of(lo.x, min_of(a.x, b.x) - radius), 0.0, min_of(lo.z, min_of(a.z, b.z) - radius))
+            hi = core.vec3(max_of(hi.x, max_of(a.x, b.x) + radius), 0.0, max_of(hi.z, max_of(a.z, b.z) + radius))
+            mid = core.v3_add(mid, core.v3_mul(core.v3_add(a, b), 0.5))
+            ground = ground + min_of(a.y, b.y) - radius
+            n = n + 1
+        }
+        side = side + 1
+    }
+    if n == 0 { return false, zero }
+    mid = core.v3_mul(mid, 1.0 / (n as float))
+    ground = ground / (n as float)
+    com = physics.ragdoll_center_of_mass(r)
+    v = physics.ragdoll_com_velocity(r)
+    h = com.y - ground
+    if h < 0.2 { return false, zero }
+    w = sqrt(GRAVITY / h)
+    xi = core.vec3(com.x + v.x / w, 0.0, com.z + v.z / w)
+    p = core.vec3(2.0 * xi.x - mid.x, 0.0, 2.0 * xi.z - mid.z)
+    p = core.vec3(core.clampf(p.x, lo.x + SOLE_MARGIN, hi.x - SOLE_MARGIN), 0.0, core.clampf(p.z, lo.z + SOLE_MARGIN, hi.z - SOLE_MARGIN))
+    m.follow_p = p
+    ax = w * w * (com.x - p.x)
+    az = w * w * (com.z - p.z)
+    vx = v.x + ax * step
+    vz = v.z + az * step
+    return true, core.vec3(vx * physics.POWER_TAU, 0.0, vz * physics.POWER_TAU)
+}
+
+// Metres the commanded centre of pressure stays inside the soles' extent.
+const SOLE_MARGIN = 0.01
+
+// A leg's sole: its foot's capsule's two ends and radius, in the world.
+sole_ends(m: *Motion, calf: int) -> (Vec3, Vec3, float) {
+    h = physics.ragdoll_human(m.ragdoll)
+    bone = human.bone_at(h, calf)
+    shape = bone.foot_shape_id
+    if has_ankles(m) {
+        bone = human.bone_at(h, foot_of(calf))
+        shape = bone.shape_id
+    }
+    t = dynamics.body_get_transform(bone.body_id)
+    c = dynamics.shape_get_capsule(shape)
+    return core.v3_add(t.p, core.quat_apply(t.q, c.center1)), core.v3_add(t.p, core.quat_apply(t.q, c.center2)), c.radius
 }
 
 // Its home stance forgotten, to be taken afresh from the stance it stands
@@ -4974,6 +5049,10 @@ off_feet(p: Vec3, heel_l: Vec3, toe_l: Vec3, heel_r: Vec3, toe_r: Vec3) -> float
 
 min_of(a: float, b: float) -> float {
     if b < a { return b }
+    return a
+}
+max_of(a: float, b: float) -> float {
+    if b > a { return b }
     return a
 }
 
@@ -5841,6 +5920,11 @@ ankle_strategy(m: *Motion, standing: bool) {
     if height < 0.2 { return }
     t = sqrt(height / GRAVITY)
     off = core.vec3(com.x - mid.x + v.x * t, 0.0, com.z - mid.z + v.z * t)
+    // Followed (#1019): the ankles press at the centre of pressure the
+    // balance commands (follow_move), the one the planted legs move the hips
+    // by, so the body goes as the follower asks; read at the capture point
+    // instead, the ankles pushed back half as hard as the follower counted on.
+    if g_follow == 1 && m.follow_on { off = core.vec3(m.follow_p.x - mid.x, 0.0, m.follow_p.z - mid.z) }
     // Turning the body back from `off`: about off x up.
     tau = core.v3_mul(core.v3_cross(off, core.vec3(0.0, 1.0, 0.0)), body_mass(m) * GRAVITY * ANKLE_GAIN / (n as float))
     side = 0
@@ -8094,7 +8178,7 @@ motion_step(m: *Motion, step: float) {
     keep_flanks(m)
     if m.lying && m.writhe_left > 0.0 { writhe(m, step) }
     if m.mode == POWERED && m.stepping && !m.falling && !m.lying { balance(m, step) }
-    stand_on_feet(m, m.mode == POWERED && !m.falling && !m.lying && !down(m))
+    stand_on_feet(m, m.mode == POWERED && !m.falling && !m.lying && !down(m), step)
     if m.mode == POWERED { back_assist(m) }
     ankle_strategy(m, m.mode == POWERED && !m.falling && !m.lying && !down(m))
     if m.mode == POWERED && !m.falling && !m.lying && tilt(m) < FALL_TILT && !down(m) { hold_heading(m) }
