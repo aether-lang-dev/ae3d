@@ -303,8 +303,14 @@ not bodies at all but a model each, stepped with the world.
   between the engine, the axle and the wheels. Traction control cuts the
   throttle between a target slip ratio and twice it; the clutch bites by
   the revs over idle or the road speed through the gear, whichever is
-  more, and eases with traction control. `save` and `restore` take the
-  car's whole state as floats, for rewinds and replays.
+  more, and eases with traction control. A gear change cuts the drive for
+  `shift_time`, then the clutch takes up over `engage_time`. With
+  `rev_match` (a semi-automatic box), a change down blips the engine to the
+  new gear's revs, so braking at the threshold stays within 1% of steady
+  braking in that gear and the rears hold below their peak slip. Without
+  it, the game blips through `set_throttle` and slips the clutch through
+  `set_clutch`, heel and toe. `save` and `restore` take the car's whole
+  state as floats, for rewinds and replays.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
@@ -345,6 +351,73 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
   a front wheel's drawn turn is the road it rolled within 0.001 rad; a
   wheel rolling lays no marks, and wheels locked from 25 m/s lay a segment
   every 0.3 m of the road they slid.
+
+## Dents
+
+A struck body keeps the shape it was struck into: `ae3d.dent` (#1255)
+presses an impact into a model's own mesh, a point, a push and a depth
+falling off over a radius, the deformation field the racing and driving
+games build their damage from.
+
+```
+dent.set_most(body, 0.12)                                 // no vertex further than 12 cm from its rest
+dent.impact(body, hit, push, 0.08, 0.35, dent.ROUND)      // 8 cm deep at `hit`, gone 35 cm away
+saved, bytes = dent.save(body)                            // for the game's save; the caller frees it
+dent.reset(body)                                          // repaired
+dent.load(body, saved, bytes)                             // as it was, to the bit
+```
+
+- **Profiles**: `ROUND`, a bowl, `(1 - t²)²`; `SHARP`, a crease,
+  `(1 - t)²`; `FLAT`, a floor to half the radius rounding up to it.
+  `impact` takes the point, push, depth and radius in the world, in
+  metres, through the model's position, turn and scale (uneven scale
+  too); `impact_local` takes them in the model's own space, its bind
+  space where it is skinned.
+- **Plastic and accumulative**: each vertex's distance is measured where
+  it is now, so a second blow deforms what the first left; each vertex's
+  offset from its rest is capped by the model's `set_most` or its own
+  `set_vertex_most` (a panel held where it meets its frame). Vertices
+  sharing a position, a UV seam or a hard edge, move together and are
+  capped together, so the mesh does not tear.
+- **Normals** turn with the surface: each vertex's authored normal is
+  turned by the rotation its smoothing group's faces at its position went
+  through, so a dent catches the light, a hard edge stays hard with each
+  side turned as its face turned, and the shading meets the untouched
+  surface without a seam.
+- **Drawn everywhere at once**: the mesh is marked edited and both
+  renderers upload it again before the next frame, so the scene, its
+  shadows, the depth prepass, the pick and the rays' structures all see
+  the dent; a model's shadow mesh (`core.model_set_shadow_mesh`) is
+  pressed with it. `model_clone` copies the dents with the mesh; a new
+  mesh (`model_set_mesh`) starts whole. A mesh several models draw
+  (`core.model_share_mesh`, a glTF file's figures) is never dented in
+  place: the model struck is given a copy of its own first. The bounds follow the surface.
+- **Its state** is one block on the model, made at the first impact: the
+  rest positions and normals, the offsets, a grid of the rest positions
+  (about two vertices a cell) to find an impact's vertices, which
+  vertices share a position, and the faces at each. An impact costs the
+  vertices in its reach, not the mesh's.
+
+Scratches and paint go on as damage masks (`ae3d.damage`, #544): a dent
+is the shape, a mask the surface.
+
+Held to numbers (`tests/test_dent.ae`): on a 2 m panel struck 10 cm deep
+over 50 cm, every vertex inside the radius moves by the bowl's depth at
+its distance within 4 nm, straight down, and none outside it; the slope's
+normal at half the radius leans by the bowl's analytic slope (0.3) within
+0.01 and the floor's stays upright; a second blow deepens the floor by
+the 0.9216 its new distance gives; the model's and a vertex's caps hold
+under a blow ten times as deep. A cylinder struck where its seam meets
+its end's rim, and a cube struck on its corner, stay closed and keep
+their hard edges. A save of three blows, repaired and loaded, is the
+mesh and its shadow mesh to the bit; a save cut short, unmarked, of
+another mesh or naming a vertex the mesh lacks is refused with the model
+unchanged. A panel scaled (2, 1.5, 3), turned and moved is struck where
+the world says within 0.13 µm. On Vulkan and OpenGL a roof dented while
+drawn draws, its shadow on the ground too, exactly as one built dented,
+and the two backends agree. On a 20,164 vertex panel (Apple M1 Pro,
+-O2) the first impact, which builds the state, takes 2.0 ms; a 30 cm blow
+(about 700 vertices) 0.14 ms; a metre-wide one 1.0 ms.
 
 ## Characters
 
