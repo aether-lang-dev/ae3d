@@ -37,3 +37,8 @@
   `tools/drive_editor.ae` already did: Windows starts only a program, and
   `scripts/build_script.sh` handed to it failed to spawn, so
   `test_agent_script` failed its first build there (#1156).
+
+### CI
+
+- `ci.sh` says what the suites' runs cost, as it says the builds': `ran N in T s; slowest: ...`, each suite timed
+  by itself (#1209). The builds' slowest were all a log said, and what a suite cost to run was nowhere.
