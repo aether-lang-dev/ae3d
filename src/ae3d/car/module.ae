@@ -32,7 +32,10 @@
 //               squeal as they slide; the wind, rising with the speed's
 //               square. Made, not read: a cycle of harmonics with the
 //               half orders a V engine's uneven firing gives, and resonant
-//               noise, seeded, so every run hears the same.
+//               noise, seeded, so every run hears the same. Or, given
+//               the engine's recordings (sound_recorded), the engine heard
+//               from them through ae3d.enginevoice: a voice on load and,
+//               if given, one off load, crossfaded by the throttle.
 //
 // The car is freed with the physics unless freed first (car_free); the
 // spec stays the caller's.
@@ -50,8 +53,10 @@ import ae3d.audio
 import ae3d.audio (AudioSource)
 import ae3d.particles
 import ae3d.particles (Emitter)
+import ae3d.enginevoice
+import ae3d.enginevoice (Voice)
 
-exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, marks, marks_laid, smoke, sound,
+exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, marks, marks_laid, smoke, sound, sound_recorded, sound_load,
          MARK_SLIP, MARK_STEP, SMOKE_SLIP)
 
 extern calloc(count: int, size: int) -> ptr
@@ -71,6 +76,10 @@ const RATE = 48000                   // the sounds' samples a second
 const ENGINE_BASE = 60.0             // Hz the engine's loop is made at
 const SQUEAL_SLIP = 1.0              // m/s a tread slides before it is heard
 const SQUEAL_FULL = 6.0
+const VOICE_AHEAD = 0.05             // s of a recorded voice kept queued ahead of the mixer
+const VOICE_CHUNK = 256              // samples a recorded voice is made in
+const LOAD_SECONDS = 0.08            // s the voice takes to go from off load to on (and back)
+const OFF_LEVEL = 0.5                // the on-load voice's level off load, when no off-load voice is given
 
 struct Car {
     physics: ptr                     // *Physics
@@ -89,6 +98,16 @@ struct Car {
     squeal: ptr
     wind: ptr
     cylinders: int
+    // A recorded engine (sound_recorded): the voices on and off load, the
+    // rate they are heard at, the load as heard (eased), the samples made
+    // and the f32 ones pushed.
+    voice_on: ptr                    // *Voice
+    voice_off: ptr                   // *Voice, or null
+    voice_rate: int
+    load_heard: float
+    voice_made: ptr                  // float[VOICE_CHUNK]
+    voice_made_off: ptr              // float[VOICE_CHUNK]
+    voice_out: ptr                   // f32[VOICE_CHUNK]
 }
 
 // The car `spec` on the chassis object `o`, its whole mass (kg) and its
@@ -327,6 +346,60 @@ sound(c: *Car, cylinders: int) -> bool {
     return true
 }
 
+// The car heard as `sound` hears it, but its engine from recordings
+// (ae3d.enginevoice, #1262): `on` the engine pulling, `off` (or null) the
+// engine on the overrun, both at `rate`. The voices stay the caller's.
+// False without ae3d.audio, or with no voice on load.
+sound_recorded(c: *Car, cylinders: int, on: *Voice, off: *Voice, rate: int) -> bool {
+    if on == null || rate < 1000 { return false }
+    o = c.object as *GameObject
+    if audio.of(engine.of(o)) == null { return false }
+    if c.engine_sound == null {
+        if !sound(c, cylinders) { return false }
+    }
+    // The made engine gives way to the recorded one.
+    audio.remove(c.engine_sound as *AudioSource)
+    s = audio.source_stream(o, rate, rate / 2, audio.EFFECTS)
+    audio.set_distances(s, 3.0, 200.0)
+    audio.play(s)
+    c.engine_sound = s as ptr
+    c.voice_on = on as ptr
+    c.voice_off = off as ptr
+    c.voice_rate = rate
+    c.load_heard = (c.car as *Vehicle).throttle
+    if c.voice_made == null {
+        c.voice_made = calloc(VOICE_CHUNK, 8)
+        c.voice_made_off = calloc(VOICE_CHUNK, 8)
+        c.voice_out = calloc(VOICE_CHUNK, 4)
+    }
+    sound_step(c)
+    return true
+}
+
+// The load the recorded engine is heard at now, 0 (off) to 1 (on).
+sound_load(c: *Car) -> float { return c.load_heard }
+
+// The recorded engine kept VOICE_AHEAD ahead of the mixer at the revs and
+// load now: on and off load crossfaded at equal power by the throttle,
+// eased over LOAD_SECONDS so a step of the throttle does not click.
+voice_feed(c: *Car, rpm: float, throttle: float) {
+    s = c.engine_sound as *AudioSource
+    ahead = (VOICE_AHEAD * c.voice_rate as float) as int
+    rounds = 0
+    while audio.stream_queued(s) < ahead && rounds < 64 {
+        enginevoice.voice_render(c.voice_on as *Voice, rpm, c.voice_made, VOICE_CHUNK)
+        off = null
+        if c.voice_off != null {
+            enginevoice.voice_render(c.voice_off as *Voice, rpm, c.voice_made_off, VOICE_CHUNK)
+            off = c.voice_made_off
+        }
+        ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
+        c.load_heard = enginevoice.load_mix(c.voice_made, off, c.voice_out, VOICE_CHUNK, c.load_heard, throttle, ease, OFF_LEVEL)
+        if audio.stream_push(s, c.voice_out, VOICE_CHUNK) < VOICE_CHUNK { rounds = 64 }
+        rounds = rounds + 1
+    }
+}
+
 looped(o: *GameObject, samples: ptr, frames: int, near: float, far: float) -> *AudioSource {
     s = audio.source_pcm(o, samples, frames, RATE, audio.EFFECTS)
     free(samples)
@@ -341,10 +414,15 @@ sound_step(c: *Car) {
     v = c.car as *Vehicle
     firing = vehicle.rpm(v) / 60.0 * (c.cylinders as float) * 0.5
     engine_s = c.engine_sound as *AudioSource
-    // The loop's firing order sits at the base, its half orders below it.
-    audio.set_pitch(engine_s, firing / ENGINE_BASE)
     load = v.throttle
-    audio.set_volume(engine_s, 0.28 + 0.5 * load)
+    if c.voice_on != null {
+        voice_feed(c, vehicle.rpm(v), load)
+        audio.set_volume(engine_s, 1.0)
+    } else {
+        // The loop's firing order sits at the base, its half orders below it.
+        audio.set_pitch(engine_s, firing / ENGINE_BASE)
+        audio.set_volume(engine_s, 0.28 + 0.5 * load)
+    }
     slide = 0.0
     k = 0
     while k < WHEELS {
@@ -480,6 +558,11 @@ released(state: ptr) {
         audio.remove(c.engine_sound as *AudioSource)
         audio.remove(c.squeal as *AudioSource)
         audio.remove(c.wind as *AudioSource)
+    }
+    if c.voice_made != null {
+        free(c.voice_made)
+        free(c.voice_made_off)
+        free(c.voice_out)
     }
     if c.mark_from != null { free(c.mark_from) }
     if c.marking != null { free(c.marking) }

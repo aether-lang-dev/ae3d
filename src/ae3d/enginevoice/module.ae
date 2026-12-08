@@ -1,0 +1,740 @@
+// ae3d.enginevoice -- an engine heard from its own recording (#1262), not
+// made: a recording of the engine with its revs through time, played at
+// the revs a vehicle asks for, as it plays.
+//
+//   v = enginevoice.voice_new(samples, frames, 44100, times, rpms, clears, points, 2.5)
+//   enginevoice.voice_render(v, rpm, out, n)     // n samples, the revs eased to rpm over them
+//
+// The input is the recording (one channel) and a track of its revs: points
+// in time (seconds), the revs there, and how clear the pitch was read there
+// (0 to 1, the normalised square difference's peak: McLeod and Wyvill,
+// ICMC 2005). `order` is how many times the recording's pitch repeats a
+// revolution (a four stroke V engine heard from one bank: its cylinders a
+// bank over 2), so a cycle of the sound is 60 / (rpm order) seconds.
+// Reading the track from a recording is the game's tool, or later an import
+// tool; nothing here knows a game.
+//
+// How it plays (the method Paddock measured by ear and by roughness, its
+// docs/audio.md, "Hearing an engine", version 3):
+//
+//   - The sound is the recording's own and runs on as it was recorded: one
+//     engine cycle repeated is a buzz, and stretches drawn from all over the
+//     recording one after another every 23 ms are a rattle, their timbre and
+//     level moving at 43 Hz, a rate the ear hears as roughness (Zwicker and
+//     Fastl, Psychoacoustics, chapter 11).
+//   - So the voice reads one pull (RUN_LEAST or more clear climbing track
+//     points in a row) where its revs are, forward or back as the revs move,
+//     each stretch read faster or slower by the revs wanted over the revs
+//     there, and moves to another pull only where this one does not reach.
+//   - Each step lays `grain` samples (about 46 ms, several engine cycles at
+//     any revs) where their waveform best continues what is already out,
+//     searched over one period: waveform similarity overlap-add (Verhelst
+//     and Roelands, ICASSP 1993).
+//   - Over each overlap the two stretches are crossfaded keeping their
+//     power, a^2 + b^2 + 2 rho a b = 1, rho their measured correlation
+//     (signal-matched power-complementary crossfading: Fink, Holters and
+//     Zoelzer, DAFx 2016): Hann fades alone keep a lined-up periodic sound's
+//     level but dip two stretches' noise 3 dB at each crossover.
+//   - One gain a pull brings its level to the recording's middle, so the
+//     level within a pull moves as it was recorded.
+//   - Steady revs, which a car holds all the time, cannot be one stretch
+//     read over and over (a loop of 46 ms). There the voice reads on at the
+//     recording's own pace, its pitch brought to the revs, while the revs it
+//     reads stay within BAND of those asked; past that it enters a pull that
+//     holds the revs again, chosen and entered at random (seeded), so no
+//     stretch of the recording comes back on a fixed period.
+//   - Revs no pull holds: the read runs on through the nearest pull at the
+//     recording's own pace, turning back at its ends, its pitch brought to
+//     the revs.
+//
+// Deterministic: the same recording, track, seed and revs give the same
+// samples, so a recorded replay sounds the same.
+import std.heap
+exports (Voice, voice_new, voice_free, voice_reset, voice_render, voice_pulls, voice_low, voice_high, voice_jumps,
+         load_mix, roughness, repeat_peak, line_share, loudness,
+         CLEAR_LEAST, RUN_LEAST, BAND, GRAIN_SECONDS)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern cos(x: float) -> float
+extern fabs(x: float) -> float
+extern log2(x: float) -> float
+extern sin(x: float) -> float
+
+const CLEAR_LEAST = 0.6              // the clarity a track point is read at, at least
+const RISE = 4                       // points either side over which a pull must climb
+const RUN_LEAST = 8                  // clear climbing points in a row a pull is, at least
+const GRAIN_SECONDS = 0.0464         // a stretch, several engine cycles at any revs
+const BAND = 0.04                    // steady revs: the share the revs read may stray from those asked
+const FOLLOW = 0.25                  // the revs' place moving this share of a step's read, at least, is a sweep to follow
+const GAIN_MOST = 4.0                // a pull's gain, at most and at least
+const GAIN_LEAST = 0.25
+const PI = 3.141592653589793
+
+struct Voice {
+    x: ptr                           // float[frames], the recording (a copy)
+    frames: int
+    rate: int
+    order: float
+    points: int
+    at: ptr                          // float[points]: each track point's sample
+    mono: ptr                        // float[points]: revs, never falling along a pull
+    runs: int
+    run_from: ptr                    // int[runs]: a pull's first and last track points
+    run_to: ptr
+    run_gain: ptr                    // float[runs]
+    low: float                       // the revs the pulls hold, lowest and highest
+    high: float
+    grain: int
+    step: int
+    head: ptr                        // float[grain]: the stretch being laid
+    tail: ptr                        // float[step]: the last stretch's second half
+    ready: ptr                       // float[step]: samples finished and not yet handed out
+    ready_at: int
+    started: bool
+    cur: int                         // the pull read
+    before: float                    // where the last stretch began in the recording
+    wanted_before: float             // where the revs asked were found then
+    onward: float                    // the read's way through revs no pull holds
+    last_speed: float
+    rpm_was: float                   // the revs the last render ended at
+    seed: long
+    first_seed: long
+    jumps: int                       // pulls entered for steady revs, since made or reset
+    leave: float                     // steady revs: the share over those asked this read leaves at
+}
+
+// A voice from `frames` samples of a recording (float[], one channel, at
+// `rate`) and its track of `points` (times in seconds, revs, clarity, each a
+// float[]). The arrays are copied. Null when the track holds no pull.
+voice_new(samples: ptr, frames: int, rate: int, times: ptr, rpms: ptr, clears: ptr, points: int, order: float) -> *Voice {
+    if samples == null || frames < 1 || rate < 1000 || points < RUN_LEAST + 2 * RISE || order <= 0.0 { return null }
+    src = samples as float[]
+    t = times as float[]
+    r = rpms as float[]
+    cl = clears as float[]
+    v = heap.new(Voice)
+    v.frames = frames
+    v.rate = rate
+    v.order = order
+    v.points = points
+    v.grain = ((GRAIN_SECONDS * rate as float) as int / 2) * 2
+    v.step = v.grain / 2
+    v.x = calloc(frames + 1, 8)
+    x = v.x as float[]
+    i = 0
+    while i < frames {
+        x[i] = src[i]
+        i = i + 1
+    }
+    v.at = calloc(points, 8)
+    v.mono = calloc(points, 8)
+    at = v.at as float[]
+    mono = v.mono as float[]
+    i = 0
+    while i < points {
+        at[i] = t[i] * rate as float
+        i = i + 1
+    }
+    // A point is read when it is clear, its revs climb over RISE either side
+    // (a pull: the throttle open, the revs rising as the recording ran), and
+    // a stretch from it lies within the recording.
+    ok = calloc(points + 1, 8) as int[]
+    level = calloc(points + 1, 8) as float[]
+    i = RISE
+    while i < points - RISE {
+        if r[i] > 0.0 && cl[i] >= CLEAR_LEAST && r[i + RISE] > r[i - RISE] && at[i] >= v.grain as float && (at[i] as int) + v.grain * 3 < frames {
+            ok[i] = 1
+            level[i] = loudness(v.x, (at[i] as int) - v.grain / 2, v.grain)
+        }
+        i = i + 1
+    }
+    v.run_from = calloc(points + 1, 8)
+    v.run_to = calloc(points + 1, 8)
+    v.run_gain = calloc(points + 1, 8)
+    from = v.run_from as int[]
+    to = v.run_to as int[]
+    gains = v.run_gain as float[]
+    levels = calloc(points + 1, 8) as float[]
+    every = 0
+    v.runs = 0
+    v.low = 0.0
+    v.high = 0.0
+    i = 0
+    while i < points {
+        if ok[i] == 1 {
+            e = i
+            while e + 1 < points && ok[e + 1] == 1 { e = e + 1 }
+            if e - i + 1 >= RUN_LEAST {
+                from[v.runs] = i
+                to[v.runs] = e
+                top = 0.0
+                j = i
+                while j <= e {
+                    if r[j] > top { top = r[j] }
+                    mono[j] = top
+                    levels[every] = level[j]
+                    every = every + 1
+                    j = j + 1
+                }
+                if v.runs == 0 || mono[i] < v.low { v.low = mono[i] }
+                if mono[e] > v.high { v.high = mono[e] }
+                v.runs = v.runs + 1
+            }
+            i = e + 1
+        } else {
+            i = i + 1
+        }
+    }
+    if v.runs == 0 {
+        free(ok as ptr)
+        free(level as ptr)
+        free(levels as ptr)
+        voice_free(v)
+        return null
+    }
+    middle = middle_of(levels, every)
+    k = 0
+    while k < v.runs {
+        n = 0
+        j = from[k]
+        while j <= to[k] {
+            levels[n] = level[j]
+            n = n + 1
+            j = j + 1
+        }
+        here = middle_of(levels, n)
+        g = 1.0
+        if here > 0.0 { g = middle / here }
+        if g > GAIN_MOST { g = GAIN_MOST }
+        if g < GAIN_LEAST { g = GAIN_LEAST }
+        gains[k] = g
+        k = k + 1
+    }
+    free(ok as ptr)
+    free(level as ptr)
+    free(levels as ptr)
+    v.head = calloc(v.grain, 8)
+    v.tail = calloc(v.step, 8)
+    v.ready = calloc(v.step, 8)
+    v.first_seed = 12345 as long
+    voice_reset(v)
+    return v
+}
+
+voice_free(v: *Voice) {
+    if v == null { return }
+    if v.x != null { free(v.x) }
+    if v.at != null { free(v.at) }
+    if v.mono != null { free(v.mono) }
+    if v.run_from != null { free(v.run_from) }
+    if v.run_to != null { free(v.run_to) }
+    if v.run_gain != null { free(v.run_gain) }
+    if v.head != null { free(v.head) }
+    if v.tail != null { free(v.tail) }
+    if v.ready != null { free(v.ready) }
+    free(v as ptr)
+}
+
+// Back to before its first sample: what it plays after is what it played
+// after it was made.
+voice_reset(v: *Voice) {
+    v.started = false
+    v.cur = 0 - 1
+    v.before = 0.0
+    v.wanted_before = 0.0
+    v.onward = 1.0
+    v.last_speed = 1.0
+    v.rpm_was = 0.0
+    v.ready_at = v.step
+    v.seed = v.first_seed
+    v.jumps = 0
+    v.leave = BAND
+}
+
+voice_pulls(v: *Voice) -> int { return v.runs }
+voice_low(v: *Voice) -> float { return v.low }
+voice_high(v: *Voice) -> float { return v.high }
+voice_jumps(v: *Voice) -> int { return v.jumps }
+
+// `n` samples into `out` (float[]), the revs eased in a line from where the
+// last call ended to `rpm` over them (the first call starts at `rpm`).
+voice_render(v: *Voice, rpm: float, out: ptr, n: int) {
+    o = out as float[]
+    ready = v.ready as float[]
+    if v.rpm_was <= 0.0 { v.rpm_was = rpm }
+    i = 0
+    while i < n {
+        if v.ready_at >= v.step {
+            share = i as float / n as float
+            lay(v, v.rpm_was + (rpm - v.rpm_was) * share)
+            v.ready_at = 0
+        }
+        o[i] = ready[v.ready_at]
+        v.ready_at = v.ready_at + 1
+        i = i + 1
+    }
+    v.rpm_was = rpm
+}
+
+// On load and off load heard together (`n` samples each, float[]) into
+// `out` (f32[]): crossfaded at equal power, the load eased from `load` to
+// `load_to` by at most `ease` a sample, so a step of the throttle does not
+// click. With no off-load voice (`off` null), the on-load one at
+// `off_level` of its level off load. Returns the load reached.
+load_mix(on: ptr, off: ptr, out: ptr, n: int, load: float, load_to: float, ease: float, off_level: float) -> float {
+    a = on as float[]
+    b = off as float[]
+    o = out as f32[]
+    now = load
+    i = 0
+    while i < n {
+        if now < load_to {
+            now = now + ease
+            if now > load_to { now = load_to }
+        } else if now > load_to {
+            now = now - ease
+            if now < load_to { now = load_to }
+        }
+        y = 0.0
+        if off != null {
+            y = a[i] * sin(0.5 * PI * now) + b[i] * sin(0.5 * PI * (1.0 - now))
+        } else {
+            y = a[i] * (off_level + (1.0 - off_level) * now)
+        }
+        o[i] = y as f32
+        i = i + 1
+    }
+    return now
+}
+
+// --- a step ---------------------------------------------------------------------------------------------------
+
+// One stretch laid at `rpm`: `step` more samples finished.
+lay(v: *Voice, rpm_asked: float) {
+    rpm = rpm_asked
+    if rpm < 1.0 { rpm = 1.0 }
+    mono = v.mono as float[]
+    from = v.run_from as int[]
+    to = v.run_to as int[]
+    at = v.at as float[]
+    step = v.step as float
+    natural = v.before + step * v.last_speed
+    entered = false
+    if v.cur < 0 || rpm < mono[from[v.cur]] || rpm > mono[to[v.cur]] {
+        c = pull_for(v, rpm)
+        if c != v.cur {
+            v.cur = c
+            entered = true
+        }
+    }
+    lo = at[from[v.cur]]
+    hi = at[to[v.cur]]
+    start = lo
+    if rpm >= mono[from[v.cur]] && rpm <= mono[to[v.cur]] {
+        wanted = place_of(v, v.cur, rpm)
+        moved = fabs(wanted - v.wanted_before)
+        if !v.started || entered || moved >= FOLLOW * step * v.last_speed {
+            // A sweep: the read follows the revs' place in the pull.
+            start = wanted
+        } else {
+            // Steady revs: on at the recording's own pace while the revs
+            // there stay within BAND of those asked.
+            start = natural
+            there = revs_at(v, v.cur, start)
+            if start > hi || there > rpm * (1.0 + v.leave) || there < rpm * (1.0 - BAND) {
+                start = enter(v, rpm)
+            }
+        }
+        v.wanted_before = wanted
+        v.onward = 1.0
+    } else {
+        // Revs no pull holds: on through the nearest pull at the recording's
+        // own pace, turning back at its ends.
+        start = v.before + v.onward * step * v.last_speed
+        if !v.started || entered { start = lo }
+        if start > hi {
+            start = hi
+            v.onward = 0.0 - 1.0
+        }
+        if start < lo {
+            start = lo
+            v.onward = 1.0
+        }
+    }
+    // The revs at the stretch's middle, where its pitch is heard: read at
+    // its start, a steady read climbing through the pull came out 0.8% flat.
+    there = revs_at(v, v.cur, start)
+    speed = rpm / there
+    there = revs_at(v, v.cur, start + 0.5 * v.grain as float * speed)
+    speed = rpm / there
+    period = v.rate as float * 60.0 / (there * v.order)
+    // The half laid over the last stretch's tail is read at that stretch's
+    // speed, so the two are the same samples of the recording; the new
+    // speed takes over in the second half. Read whole at the new speed, a
+    // steady read climbing a pull drifted 7 samples across the overlap
+    // (0.7% a step), its tenth harmonic half a turn out, correlation 0.87,
+    // and the crossfade dipped 43 times a second (3.5% of the level's
+    // movement at the step rate, against the recording's 0.6%).
+    first = speed
+    if v.started { first = v.last_speed }
+    lag = 0.0
+    if v.started { lag = aligned(v, start, first, period) }
+    gain = (v.run_gain as float[])[v.cur]
+    x = v.x as float[]
+    head = v.head as float[]
+    tail = v.tail as float[]
+    ready = v.ready as float[]
+    j = 0
+    while j < v.grain {
+        pos = start + lag + j as float * first
+        if j > v.step { pos = start + lag + step * first + (j - v.step) as float * speed }
+        i0 = pos as int
+        head[j] = 0.0
+        if i0 >= 0 && i0 + 1 < v.frames {
+            frac = pos - i0 as float
+            head[j] = gain * (x[i0] + (x[i0 + 1] - x[i0]) * frac)
+        }
+        j = j + 1
+    }
+    rho = 1.0
+    if v.started {
+        cross = 0.0
+        ea = 0.0
+        eb = 0.0
+        j = 0
+        while j < v.step {
+            cross = cross + tail[j] * head[j]
+            ea = ea + tail[j] * tail[j]
+            eb = eb + head[j] * head[j]
+            j = j + 1
+        }
+        rho = 0.0
+        if ea > 0.0 && eb > 0.0 { rho = cross / sqrt(ea * eb) }
+        if rho < 0.0 { rho = 0.0 }
+    }
+    j = 0
+    while j < v.step {
+        win = 0.5 - 0.5 * cos(2.0 * PI * j as float / v.grain as float)
+        if v.started {
+            a = 1.0 - win
+            b = win
+            ready[j] = (a * tail[j] + b * head[j]) / sqrt(a * a + b * b + 2.0 * rho * a * b)
+        } else {
+            ready[j] = win * head[j]
+        }
+        tail[j] = head[v.step + j]
+        j = j + 1
+    }
+    // Where this stretch was really read from, its lag in: continued from
+    // `start` alone, a steady read lost the lag every step and searched it
+    // back, its crossfade meeting a stretch up to a period off 43 times a
+    // second (2.1% of the level's movement at the step rate, against the
+    // recording's 0.6%).
+    // Kept so that the next natural start, `before + step * speed`, is this
+    // stretch's sample `step`.
+    v.before = start + lag + step * (first - speed)
+    v.last_speed = speed
+    v.started = true
+}
+
+// Where in pull `c` the revs are `rpm`: between the last point under them
+// and the first at or over them, a sample of the recording.
+place_of(v: *Voice, c: int, rpm: float) -> float {
+    mono = v.mono as float[]
+    at = v.at as float[]
+    w = (v.run_from as int[])[c]
+    last = (v.run_to as int[])[c]
+    while w < last && mono[w] < rpm { w = w + 1 }
+    if w > (v.run_from as int[])[c] && rpm < mono[w] && mono[w] > mono[w - 1] {
+        share = (rpm - mono[w - 1]) / (mono[w] - mono[w - 1])
+        if share < 0.0 { share = 0.0 }
+        return at[w - 1] + share * (at[w] - at[w - 1])
+    }
+    return at[w]
+}
+
+// The revs at sample `pos` of pull `c`, between its points.
+revs_at(v: *Voice, c: int, pos: float) -> float {
+    mono = v.mono as float[]
+    at = v.at as float[]
+    first = (v.run_from as int[])[c]
+    last = (v.run_to as int[])[c]
+    if pos <= at[first] { return mono[first] }
+    if pos >= at[last] { return mono[last] }
+    w = first
+    while w < last && at[w + 1] < pos { w = w + 1 }
+    span = at[w + 1] - at[w]
+    if span <= 0.0 { return mono[w] }
+    return mono[w] + (mono[w + 1] - mono[w]) * (pos - at[w]) / span
+}
+
+// Steady revs that have run out of the band: a pull holding `rpm` drawn
+// at random (the one read among them), entered at a random point below the
+// revs and left at a random point above them, so the read runs up through
+// the band and no two reads line up. Drawn from all that hold the revs,
+// not "another than this one": with two pulls holding them, that took
+// them in turn, a level beat on a near fixed period (the held check read
+// 0.56 against the recording's own 0.07).
+enter(v: *Voice, rpm: float) -> float {
+    mono = v.mono as float[]
+    from = v.run_from as int[]
+    to = v.run_to as int[]
+    holding = 0
+    k = 0
+    while k < v.runs {
+        if rpm >= mono[from[k]] && rpm <= mono[to[k]] { holding = holding + 1 }
+        k = k + 1
+    }
+    if holding > 0 {
+        pick = (draw(v) * holding as float) as int
+        if pick >= holding { pick = holding - 1 }
+        chosen = 0 - 1
+        k = 0
+        while k < v.runs && chosen < 0 {
+            if rpm >= mono[from[k]] && rpm <= mono[to[k]] {
+                if pick == 0 { chosen = k }
+                pick = pick - 1
+            }
+            k = k + 1
+        }
+        v.cur = chosen
+    }
+    v.jumps = v.jumps + 1
+    v.leave = BAND * (0.3 + 0.7 * draw(v))
+    entry = rpm * (1.0 - BAND * draw(v))
+    if entry < mono[from[v.cur]] { entry = mono[from[v.cur]] }
+    return place_of(v, v.cur, entry)
+}
+
+// A number in [0, 1) from the voice's own sequence (Park and Miller's
+// minimal standard generator).
+draw(v: *Voice) -> float {
+    v.seed = (v.seed * (48271 as long)) % (2147483647 as long)
+    return (v.seed as float) / 2147483647.0
+}
+
+// The pull to read `rpm` from: of those that reach it, the longest (the
+// most room to run on in); else the one whose revs come nearest.
+pull_for(v: *Voice, rpm: float) -> int {
+    mono = v.mono as float[]
+    from = v.run_from as int[]
+    to = v.run_to as int[]
+    best = 0 - 1
+    longest = 0 - 1
+    k = 0
+    while k < v.runs {
+        if rpm >= mono[from[k]] && rpm <= mono[to[k]] && to[k] - from[k] > longest {
+            longest = to[k] - from[k]
+            best = k
+        }
+        k = k + 1
+    }
+    if best >= 0 { return best }
+    gap = 1000000.0
+    k = 0
+    while k < v.runs {
+        d = fabs(log2(rpm / mono[from[k]]))
+        e = fabs(log2(rpm / mono[to[k]]))
+        if e < d { d = e }
+        if d < gap {
+            gap = d
+            best = k
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// The lag, in samples of the recording within half a period either side of
+// `start`, at which a stretch read at `speed` best matches (normalised
+// correlation) the last stretch's second half. Half a period reaches every
+// phase; searched over a whole one, lags a period apart scored alike on a
+// periodic sound and the recording's noise chose between them, the read
+// slipping a period and its noise unlike across the crossfade.
+aligned(v: *Voice, start: float, speed: float, period: float) -> float {
+    x = v.x as float[]
+    tail = v.tail as float[]
+    reach = (0.5 * period + 0.5) as int
+    best = 0.0
+    best_score = 0.0 - 2.0
+    lag = 0 - reach
+    while lag <= reach {
+        cross = 0.0
+        ea = 0.0
+        eb = 0.0
+        j = 0
+        // Every other sample: the match is of a waveform a period long or more.
+        while j < v.step {
+            pos = start + lag as float + j as float * speed
+            i0 = pos as int
+            if i0 >= 0 && i0 + 1 < v.frames {
+                a = tail[j]
+                b = x[i0]
+                cross = cross + a * b
+                ea = ea + a * a
+                eb = eb + b * b
+            }
+            j = j + 2
+        }
+        score = 0.0
+        if ea > 0.0 && eb > 0.0 { score = cross / sqrt(ea * eb) }
+        if score > best_score {
+            best_score = score
+            best = lag as float
+        }
+        lag = lag + 1
+    }
+    return best
+}
+
+// --- measures -------------------------------------------------------------------------------------------------
+
+// The root mean square of `n` samples (float[]) from `at`.
+loudness(samples: ptr, at: int, n: int) -> float {
+    x = samples as float[]
+    if n < 1 { return 0.0 }
+    e = 0.0
+    j = 0
+    while j < n {
+        e = e + x[at + j] * x[at + j]
+        j = j + 1
+    }
+    return sqrt(e / n as float)
+}
+
+// The level's track: the root mean square over `ms` milliseconds, every
+// millisecond, its mean taken out. Calloc'd (the caller frees it) with its
+// length.
+level_track(samples: ptr, frames: int, rate: int, ms: int) -> (ptr, int) {
+    hop = rate / 1000
+    win = hop * ms
+    n = (frames - win) / hop
+    if n < 1 { return null, 0 }
+    env = calloc(n, 8) as float[]
+    mean = 0.0
+    i = 0
+    while i < n {
+        env[i] = loudness(samples, i * hop, win)
+        mean = mean + env[i]
+        i = i + 1
+    }
+    mean = mean / n as float
+    i = 0
+    while i < n {
+        env[i] = env[i] - mean
+        i = i + 1
+    }
+    return env as ptr, n
+}
+
+// How rough a sound is: the share of its level's movement (root mean
+// square over 5 ms, every millisecond) at 20 to 100 Hz, of all of it from
+// 0.5 to 500 Hz. The ear hears level moving at about 15 to 300 Hz as
+// roughness, most near 70 Hz (Zwicker and Fastl, chapter 11); a sound laid
+// in steps moves its level at the step rate. Each frequency's power by
+// Goertzel's recurrence over the Hann-windowed level. 0 under a second.
+roughness(samples: ptr, frames: int, rate: int) -> float {
+    return band_share(samples, frames, rate, 20.0, 100.0)
+}
+
+// The share of the level's movement (as roughness reads it) at `hz`, within
+// a hertz either side: a sound laid in steps shows a line at the step rate.
+line_share(samples: ptr, frames: int, rate: int, hz: float) -> float {
+    return band_share(samples, frames, rate, hz - 1.0, hz + 1.0)
+}
+
+band_share(samples: ptr, frames: int, rate: int, lo: float, hi: float) -> float {
+    p, n = level_track(samples, frames, rate, 5)
+    if p == null { return 0.0 }
+    env = p as float[]
+    if n < 1000 {
+        free(p)
+        return 0.0
+    }
+    i = 0
+    while i < n {
+        env[i] = env[i] * (0.5 - 0.5 * cos(2.0 * PI * i as float / n as float))
+        i = i + 1
+    }
+    inside = 0.0
+    all = 0.0
+    bin = (0.5 * n as float / 1000.0) as int + 1
+    last = (500.0 * n as float / 1000.0) as int
+    while bin <= last {
+        f = bin as float * 1000.0 / n as float
+        c = 2.0 * cos(2.0 * PI * bin as float / n as float)
+        s1 = 0.0
+        s2 = 0.0
+        i = 0
+        while i < n {
+            s0 = env[i] + c * s1 - s2
+            s2 = s1
+            s1 = s0
+            i = i + 1
+        }
+        power = s1 * s1 + s2 * s2 - c * s1 * s2
+        all = all + power
+        if f >= lo && f <= hi { inside = inside + power }
+        bin = bin + 1
+    }
+    free(p)
+    if all <= 0.0 { return 0.0 }
+    return inside / all
+}
+
+// How strongly a sound's material repeats: the highest normalised
+// autocorrelation of its level over 50 ms (every millisecond) at lags from
+// `shortest` to `longest` seconds. A stretch looped every 0.3 s reads near
+// 1 at 0.3; a sound that does not repeat, near 0. Level moving faster than
+// 20 Hz is roughness, read by roughness and line_share, not here: a ripple
+// at a step rate correlates at every lag and would read as a repeat.
+repeat_peak(samples: ptr, frames: int, rate: int, shortest: float, longest: float) -> float {
+    p, n = level_track(samples, frames, rate, 50)
+    if p == null { return 0.0 }
+    env = p as float[]
+    zero = 0.0
+    i = 0
+    while i < n {
+        zero = zero + env[i] * env[i]
+        i = i + 1
+    }
+    best = 0.0
+    lag = (shortest * 1000.0) as int
+    if lag < 1 { lag = 1 }
+    most = (longest * 1000.0) as int
+    while lag <= most && lag < n {
+        r = 0.0
+        i = 0
+        while i + lag < n {
+            r = r + env[i] * env[i + lag]
+            i = i + 1
+        }
+        // Scaled to the overlap, so a long lag is not read as weaker for it.
+        if zero > 0.0 {
+            r = r / zero * n as float / (n - lag) as float
+            if r > best { best = r }
+        }
+        lag = lag + 1
+    }
+    free(p)
+    return best
+}
+
+// The middle of n values (sorted in place).
+middle_of(v: float[], n: int) -> float {
+    if n < 1 { return 0.0 }
+    i = 1
+    while i < n {
+        y = v[i]
+        j = i - 1
+        while j >= 0 && v[j] > y {
+            v[j + 1] = v[j]
+            j = j - 1
+        }
+        v[j + 1] = y
+        i = i + 1
+    }
+    return v[n / 2]
+}

@@ -1,0 +1,431 @@
+// An engine heard from its recording (#1262), held to numbers. The
+// recording is made here, so every answer is known: an engine whose sound
+// repeats ORDER times a revolution (a V10 heard from one bank), harmonics
+// and seeded noise, revved through three pulls with gear changes between,
+// its track of revs and clarity every 23 ms as a pitch tracker reads one.
+//
+//   - the pulls are found where the revs climb clearly, the drops left out;
+//   - swept from 5000 to 11000 rpm over 4 s, the pitch heard follows the
+//     revs asked (each 46 ms window's period measured), with no click (no
+//     sample step past the recording's own) and no gap (no 5 ms level under
+//     a third of the middle);
+//   - held at 7500 rpm for 6 s, the pitch holds and nothing repeats: the
+//     level's autocorrelation from 0.05 to 1 s stays low, where a stretch of
+//     the recording looped every 0.3 s reads near 1;
+//   - roughness (the level's movement at 20 to 100 Hz, Zwicker and Fastl)
+//     against the recording's own;
+//   - the throttle stepped from 0 to 1 crosses from off load to on in
+//     LOAD_SECONDS with no click;
+//   - the same revs give the same samples (a replay);
+//   - fed to a stream source of a headless mix, it plays with no underrun;
+//   - what a second of the voice costs.
+import std.audio as mix
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.audio as sound
+import ae3d.platform
+import ae3d.enginevoice
+import ae3d.enginevoice (Voice)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+extern fflush(stream: ptr) -> int
+
+const RATE = 44100
+const ORDER = 2.5                    // the sound's repeats a revolution
+const HOP = 1024                     // samples between track points (23 ms)
+const SECONDS = 7.5
+const PI = 3.141592653589793
+const LOAD_SECONDS = 0.08
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, condition: bool) {
+    g_checks = g_checks + 1
+    if condition {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+    fflush(null)
+}
+
+// The revs of the made recording at `t` seconds, and whether they climb
+// there: steady, three pulls with a drop between each, steady.
+revs(t: float) -> (float, bool) {
+    if t < 0.5 { return 4000.0, false }
+    if t < 3.0 { return 4000.0 + 6000.0 * (t - 0.5) / 2.5, true }
+    if t < 3.3 { return 10000.0 - 3000.0 * (t - 3.0) / 0.3, false }
+    if t < 5.3 { return 7000.0 + 4500.0 * (t - 3.3) / 2.0, true }
+    if t < 5.6 { return 11500.0 - 3500.0 * (t - 5.3) / 0.3, false }
+    if t < 7.0 { return 8000.0 + 3000.0 * (t - 5.6) / 1.4, true }
+    return 11000.0, false
+}
+
+var g_noise: long = 7
+
+noise() -> float {
+    g_noise = (g_noise * (48271 as long)) % (2147483647 as long)
+    return (g_noise as float) / 2147483647.0 * 2.0 - 1.0
+}
+
+// The recording: harmonics of the engine's repeat, their levels moving a
+// little with the revs, and noise.
+recording(frames: int) -> ptr {
+    p = calloc(frames, 8)
+    x = p as float[]
+    phase = 0.0
+    i = 0
+    while i < frames {
+        t = i as float / RATE as float
+        rpm, _climb = revs(t)
+        phase = phase + 2.0 * PI * rpm * ORDER / 60.0 / RATE as float
+        y = 0.0
+        h = 1
+        while h <= 10 {
+            level = 1.0 / sqrt(h as float)
+            if h == 3 { level = level * (0.7 + 0.3 * rpm / 11500.0) }
+            y = y + level * sin(phase * h as float + 0.37 * (h * h) as float)
+            h = h + 1
+        }
+        x[i] = 0.12 * y + 0.08 * noise()
+        i = i + 1
+    }
+    return p
+}
+
+// The period of `n` samples from `at` near `expected` (within a fifth),
+// by normalised autocorrelation refined by a parabola.
+period_of(x: float[], at: int, n: int, expected: float) -> float {
+    lo = (expected * 0.8) as int
+    hi = (expected * 1.25) as int + 1
+    best = 0.0 - 2.0
+    best_lag = lo
+    scores = calloc(hi + 2, 8) as float[]
+    lag = lo - 1
+    while lag <= hi + 1 {
+        r = 0.0
+        ea = 0.0
+        eb = 0.0
+        j = 0
+        while j < n - lag {
+            r = r + x[at + j] * x[at + j + lag]
+            ea = ea + x[at + j] * x[at + j]
+            eb = eb + x[at + j + lag] * x[at + j + lag]
+            j = j + 1
+        }
+        s = 0.0
+        if ea > 0.0 && eb > 0.0 { s = r / sqrt(ea * eb) }
+        scores[lag] = s
+        if lag >= lo && lag <= hi && s > best {
+            best = s
+            best_lag = lag
+        }
+        lag = lag + 1
+    }
+    a = scores[best_lag - 1]
+    b = scores[best_lag]
+    c = scores[best_lag + 1]
+    shift = 0.0
+    d = a - 2.0 * b + c
+    if d < 0.0 { shift = 0.5 * (a - c) / d }
+    free(scores as ptr)
+    return best_lag as float + shift
+}
+
+// The voice rendered over `seconds` in chunks of 256 as a car feeds it, the
+// revs at each chunk from `rpm_at`: (samples, frames, the revs asked per
+// sample).
+render(v: *Voice, seconds: float, from_rpm: float, to_rpm: float) -> (ptr, int, ptr) {
+    frames = (seconds * RATE as float) as int
+    out = calloc(frames + 256, 8)
+    asked = calloc(frames + 256, 8) as float[]
+    chunk = calloc(256, 8) as float[]
+    o = out as float[]
+    at = 0
+    while at < frames {
+        rpm = from_rpm + (to_rpm - from_rpm) * at as float / frames as float
+        enginevoice.voice_render(v, rpm, chunk as ptr, 256)
+        j = 0
+        while j < 256 {
+            o[at + j] = chunk[j]
+            asked[at + j] = rpm
+            j = j + 1
+        }
+        at = at + 256
+    }
+    free(chunk as ptr)
+    return out, frames, asked as ptr
+}
+
+// The pitch heard against the revs asked, a window every 23 ms after the
+// first 0.1 s: (the median error, the share within 1%, the worst), errors
+// as shares.
+pitch_error(out: ptr, frames: int, asked: ptr) -> (float, float, float) {
+    x = out as float[]
+    r = asked as float[]
+    n = 2048
+    errors = calloc(frames / HOP + 2, 8) as float[]
+    count = 0
+    within = 0
+    worst = 0.0
+    at = RATE / 10
+    while at + n * 2 < frames {
+        rpm = r[at + n / 2]
+        expected = RATE as float * 60.0 / (rpm * ORDER)
+        p = period_of(x, at, n, expected)
+        heard = RATE as float * 60.0 / (p * ORDER)
+        e = fabs(heard / rpm - 1.0)
+        errors[count] = e
+        count = count + 1
+        if e <= 0.01 { within = within + 1 }
+        if e > worst { worst = e }
+        at = at + HOP
+    }
+    // The middle.
+    i = 1
+    while i < count {
+        y = errors[i]
+        j = i - 1
+        while j >= 0 && errors[j] > y {
+            errors[j + 1] = errors[j]
+            j = j - 1
+        }
+        errors[j + 1] = y
+        i = i + 1
+    }
+    middle = errors[count / 2]
+    free(errors as ptr)
+    return middle, within as float / count as float, worst
+}
+
+largest_step(x: float[], from: int, to: int) -> float {
+    most = 0.0
+    i = from + 1
+    while i < to {
+        d = fabs(x[i] - x[i - 1])
+        if d > most { most = d }
+        i = i + 1
+    }
+    return most
+}
+
+// The quietest 5 ms against the middle level, after the first 50 ms.
+least_level(out: ptr, frames: int) -> float {
+    win = RATE / 200
+    n = (frames - RATE / 20) / win
+    if n < 3 { return 0.0 }
+    levels = calloc(n, 8) as float[]
+    i = 0
+    while i < n {
+        levels[i] = enginevoice.loudness(out, RATE / 20 + i * win, win)
+        i = i + 1
+    }
+    least = levels[0]
+    total = 0.0
+    i = 0
+    while i < n {
+        if levels[i] < least { least = levels[i] }
+        total = total + levels[i]
+        i = i + 1
+    }
+    free(levels as ptr)
+    return least / (total / n as float)
+}
+
+main() {
+    println("engine_voice: an engine heard from its recording (#1262)")
+    frames = (SECONDS * RATE as float) as int
+    rec = recording(frames)
+    points = frames / HOP - 2
+    times = calloc(points, 8) as float[]
+    rpms = calloc(points, 8) as float[]
+    clears = calloc(points, 8) as float[]
+    i = 0
+    while i < points {
+        t = ((i * HOP + HOP) as float) / RATE as float
+        rpm, climbing = revs(t)
+        times[i] = t
+        rpms[i] = rpm
+        clears[i] = 0.9
+        if !climbing { clears[i] = 0.4 }
+        i = i + 1
+    }
+    // A steady stretch reads clear too, but does not climb: not a pull.
+    i = 0
+    while i < points {
+        if times[i] < 0.45 { clears[i] = 0.9 }
+        i = i + 1
+    }
+    v = enginevoice.voice_new(rec, frames, RATE, times as ptr, rpms as ptr, clears as ptr, points, ORDER)
+    check("a voice is made from the recording and its track", v != null)
+    if v == null {
+        println("engine_voice: ${g_failures} of ${g_checks} checks failed")
+        return
+    }
+    println("  pulls ${enginevoice.voice_pulls(v)}, revs ${enginevoice.voice_low(v)} to ${enginevoice.voice_high(v)}")
+    check("the three pulls are found, the drops and the steady stretches left out", enginevoice.voice_pulls(v) == 3)
+    check("the pulls hold the revs from under 4300 to over 11000", enginevoice.voice_low(v) < 4300.0 && enginevoice.voice_high(v) > 11000.0)
+
+    x = rec as float[]
+    own_step = largest_step(x, 0, frames)
+
+    // A sweep.
+    started = platform.time()
+    out, n, asked = render(v, 4.0, 5000.0, 11000.0)
+    spent = platform.time() - started
+    middle, within, worst = pitch_error(out, n, asked)
+    o = out as float[]
+    step = largest_step(o, 0, n)
+    least = least_level(out, n)
+    println("  sweep 5000 to 11000 in 4 s: pitch off by ${middle * 100.0}% in the middle, ${within * 100.0}% of windows within 1%, ${worst * 100.0}% at worst; largest step ${step} (the recording's ${own_step}); quietest 5 ms ${least} of the middle")
+    check("swept, the pitch heard is within 1% of the revs asked in the middle, and in 90% of windows", middle <= 0.01 && within >= 0.9)
+    check("swept, no click: no sample step past 1.5 times the recording's largest", step <= own_step * 1.5)
+    check("swept, no gap: no 5 ms under a third of the middle level", least >= 0.33)
+    rough_sweep = enginevoice.roughness(out, n, RATE)
+
+    // The same revs again: the same samples.
+    enginevoice.voice_reset(v)
+    again, n2, asked2 = render(v, 4.0, 5000.0, 11000.0)
+    same = n2 == n
+    a2 = again as float[]
+    i = 0
+    while same && i < n {
+        if a2[i] != o[i] { same = false }
+        i = i + 1
+    }
+    check("the same revs give the same samples (a replay)", same)
+    free(again)
+    free(asked2)
+    free(out)
+    free(asked)
+
+    // Steady revs.
+    enginevoice.voice_reset(v)
+    held, hn, held_asked = render(v, 6.0, 7500.0, 7500.0)
+    hmiddle, hwithin, hworst = pitch_error(held, hn, held_asked)
+    repeat = enginevoice.repeat_peak(held, hn, RATE, 0.05, 1.0)
+    jumps = enginevoice.voice_jumps(v)
+    hstep = largest_step(held as float[], 0, hn)
+    hleast = least_level(held, hn)
+    rough_held = enginevoice.roughness(held, hn, RATE)
+    step_hz = RATE as float / 1024.0
+    line_held = enginevoice.line_share(held, hn, RATE, step_hz)
+    // The control: 0.3 s of the recording looped, which must read as repeating.
+    loop_frames = (6.0 * RATE as float) as int
+    looped = calloc(loop_frames, 8)
+    lo = looped as float[]
+    piece = (0.3 * RATE as float) as int
+    from = (1.5 * RATE as float) as int
+    i = 0
+    while i < loop_frames {
+        lo[i] = x[from + i % piece]
+        i = i + 1
+    }
+    loop_repeat = enginevoice.repeat_peak(looped, loop_frames, RATE, 0.05, 1.0)
+    free(looped)
+    println("  held at 7500 for 6 s: pitch off by ${hmiddle * 100.0}% in the middle, ${hwithin * 100.0}% within 1%, ${hworst * 100.0}% at worst; ${jumps} pulls entered; repeat ${repeat} (0.3 s looped: ${loop_repeat}); largest step ${hstep}; quietest 5 ms ${hleast}")
+    check("held, the pitch heard is within 1% of the revs in the middle, and in 90% of windows", hmiddle <= 0.01 && hwithin >= 0.9)
+    check("held, nothing repeats: the level's autocorrelation from 0.05 to 1 s under 0.5, where a 0.3 s loop reads over 0.8", repeat < 0.5 && loop_repeat > 0.8)
+    check("held, no click and no gap", hstep <= own_step * 1.5 && hleast >= 0.33)
+    // The recording's own roughness, over its pulls.
+    pull_from = (0.6 * RATE as float) as int
+    pull_frames = (2.3 * RATE as float) as int
+    pull = calloc(pull_frames, 8)
+    pl = pull as float[]
+    i = 0
+    while i < pull_frames {
+        pl[i] = x[pull_from + i]
+        i = i + 1
+    }
+    rough_own = enginevoice.roughness(pull, pull_frames, RATE)
+    own_repeat = enginevoice.repeat_peak(pull, pull_frames, RATE, 0.05, 1.0)
+    println("  the recording's own pull repeats ${own_repeat}")
+    println("  roughness: the recording's pull ${rough_own}, swept ${rough_sweep}, held ${rough_held}")
+    line_own = enginevoice.line_share(pull, pull_frames, RATE, step_hz)
+    println("  the level's line at the step rate (${step_hz} Hz): the recording ${line_own * 100.0}%, held ${line_held * 100.0}%")
+    check("roughness within 0.1 of the recording's own, swept and held", rough_sweep <= rough_own + 0.1 && rough_held <= rough_own + 0.1)
+    check("held, the step rate's line under 1% of the level's movement (Paddock's bound)", line_held < 0.01)
+    free(pull)
+    free(held)
+    free(held_asked)
+
+    // The throttle stepped, off load to on.
+    chunk = 4410
+    on = calloc(chunk, 8) as float[]
+    off = calloc(chunk, 8) as float[]
+    i = 0
+    while i < chunk {
+        on[i] = 0.5 * sin(2.0 * PI * 300.0 * i as float / RATE as float)
+        off[i] = 0.5 * sin(2.0 * PI * 300.0 * i as float / RATE as float + 1.0)
+        i = i + 1
+    }
+    mixed = calloc(chunk, 4)
+    load = enginevoice.load_mix(on as ptr, off as ptr, mixed, chunk, 0.0, 1.0, 1.0 / (LOAD_SECONDS * RATE as float), 0.5)
+    m = mixed as f32[]
+    mstep = 0.0
+    i = 1
+    while i < chunk {
+        d = fabs((m[i] as float) - (m[i - 1] as float))
+        if d > mstep { mstep = d }
+        i = i + 1
+    }
+    // Where it reached on load: the last sample, compared with the on voice alone.
+    tail_off = fabs((m[chunk - 1] as float) - on[chunk - 1])
+    own_sine = 2.0 * PI * 300.0 / RATE as float * 0.5
+    println("  throttle 0 to 1: load ${load} after 0.1 s; largest step ${mstep} against the tone's own ${own_sine}")
+    check("the throttle stepped 0 to 1 reaches on load within LOAD_SECONDS, with no click", load >= 1.0 && tail_off < 0.000001 && mstep <= own_sine * 1.6)
+    free(mixed)
+    free(on as ptr)
+    free(off as ptr)
+
+    // Played through a stream source.
+    e = engine.engine_new()
+    a = sound.attach_headless(e, 48000)
+    if !sound.headless(a) {
+        println("  SKIP the stream: no headless mix")
+    } else {
+        obj = engine.object(e, "car", null)
+        s = sound.source_stream(obj, RATE, RATE / 2, sound.EFFECTS)
+        sound.set_spatial(s, false)
+        sound.play(s)
+        enginevoice.voice_reset(v)
+        buf = calloc(256, 8) as float[]
+        f32s = calloc(256, 4)
+        peak = 0.0
+        k = 0
+        while k < 50 {
+            while sound.stream_queued(s) < RATE / 20 {
+                enginevoice.voice_render(v, 8000.0, buf as ptr, 256)
+                enginevoice.load_mix(buf as ptr, null, f32s, 256, 1.0, 1.0, 0.0, 0.5)
+                sound.stream_push(s, f32s, 256)
+            }
+            engine.engine_update(e, 0.02)
+            mix.render(48000 / 50)
+            p = mix.rendered_peak(0)
+            if p > peak { peak = p }
+            k = k + 1
+        }
+        under = sound.stream_underruns(s)
+        println("  streamed 1 s: peak ${peak}, underruns ${under}")
+        check("fed to a stream source, the voice plays with no underrun", peak > 0.05 && under == 0 as long)
+        free(buf as ptr)
+        free(f32s)
+    }
+    engine.engine_free(e)
+
+    println("  cost: ${spent / 4.0 * 1000.0} ms of work a second of voice")
+    check("a second of voice costs under 20 ms of work", spent / 4.0 < 0.02)
+    enginevoice.voice_free(v)
+    free(rec)
+    free(times as ptr)
+    free(rpms as ptr)
+    free(clears as ptr)
+    println("engine_voice: ${g_checks - g_failures} of ${g_checks} checks passed")
+}
