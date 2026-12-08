@@ -32,7 +32,7 @@ import ae3d.vkrays
 import ae3d.vkdesc
 
 exports (
-    CASCADES, offered, start, stop, ready, set_grid, set_share, begin, record, dispatch, irradiance_at, census, rays_per_frame,
+    CASCADES, offered, start, stop, ready, set_grid, set_share, begin, record, dispatch, relight, irradiance_at, census, rays_per_frame,
     dims, base_cell, spacing, atlas_size, irradiance_view, distance_view, sampler, state_buffer, state_bytes
 )
 
@@ -93,6 +93,50 @@ var g_sets: ptr = null               // VkDescriptorSet[FRAMES * 3]: the trace's
 var g_cursor = 0                     // the next probe the round of updates reaches
 var g_turn = 0                       // frames since start, for the rays' rotation
 var g_bases: ptr = null              // float[CASCADES * 3]: each cascade's first cell
+// The light changed all at once (relight): the next dispatch traces every
+// probe and takes what it finds whole.
+var g_relight = false
+
+// The light the probes learned is gone at a stroke -- another environment
+// map, the map turned or brightened (#1168): the next frame traces every
+// probe, not its share, and keeps none of what they held, so the scene is
+// lit by the new sky that frame instead of easing into it over hundreds
+// (the hysteresis keeps 0.97 of a probe's light an update, and a probe is
+// updated one frame in g_share). A frame's spike of rays, once; the
+// bounces after the first settle as they always do. The probes' distances
+// stand: the geometry did not move.
+relight() { g_relight = true }
+
+// The directional light the probes last learned: its radiance summed over
+// the sun and the moon (a luminance), and the key's direction.
+var g_sun_seen = false
+var g_sun_radiance = 0.0
+var g_sun_x = 0.0
+var g_sun_y = 0.0
+var g_sun_z = 0.0
+
+// A change of the directional light no easing should carry: the sun put out
+// or lit, the radiance halved or doubled, or the key turned more than 30
+// degrees, in one frame (#1155). A time of day turning the sun a fraction of
+// a degree a frame, or a cloud dimming it a little, eases in as before; a
+// cut to night was the probes' old day for hundreds of frames, the
+// explanation of a model the night left dark reading it lit.
+const STROKE_SHARE = 0.5
+const STROKE_FLOOR = 0.05             // radiance below which a change is no stroke
+const STROKE_TURN = 0.866             // cos 30 degrees
+
+sun_stroke(radiance: float, x: float, y: float, z: float) -> bool {
+    if !g_sun_seen { return false }
+    change = radiance - g_sun_radiance
+    if change < 0.0 { change = 0.0 - change }
+    most = radiance
+    if g_sun_radiance > most { most = g_sun_radiance }
+    if change > STROKE_FLOOR && change > STROKE_SHARE * most { return true }
+    if radiance > STROKE_FLOOR && g_sun_radiance > STROKE_FLOOR {
+        if x * g_sun_x + y * g_sun_y + z * g_sun_z < STROKE_TURN { return true }
+    }
+    return false
+}
 
 cell() -> ptr { return calloc(1, 8) }
 
@@ -338,6 +382,7 @@ offered() -> bool { return vkdevice.ray_query() && vkdevice.storage_formats() }
 // make where they are not offered.
 start() -> bool {
     g_ready = false
+    g_sun_seen = false
     if !offered() { return true }
     if g_spacing == null { set_grid(g_x, g_y, g_z, 2.0, 8.0) }
     if g_bases == null { g_bases = calloc(CASCADES * 3, 8) }
@@ -680,7 +725,10 @@ dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, lamp_count: int,
     p[32] = lamp_count as f32
     p[33] = RAYS as f32
     p[34] = g_turn as f32
+    whole = g_relight
+    g_relight = false
     p[36] = HYSTERESIS as f32
+    if whole { p[36] = 0.0 as f32 }
     p[37] = HYSTERESIS as f32
     count = 0
     if key != null && key.mode == core.MODE_DIRECTIONAL {
@@ -697,6 +745,31 @@ dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, lamp_count: int,
         i = i + 1
     }
     p[35] = count as f32
+    // The directional light this frame against what the probes learned.
+    radiance = 0.0
+    k = 0
+    while k < count {
+        at = 40 + k * 8
+        radiance = radiance + 0.2126 * (p[at + 4] as float) + 0.7152 * (p[at + 5] as float) + 0.0722 * (p[at + 6] as float)
+        k = k + 1
+    }
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0
+    if count > 0 {
+        sx = p[40] as float
+        sy = p[41] as float
+        sz = p[42] as float
+    }
+    if sun_stroke(radiance, sx, sy, sz) {
+        whole = true
+        p[36] = 0.0 as f32
+    }
+    g_sun_seen = true
+    g_sun_radiance = radiance
+    g_sun_x = sx
+    g_sun_y = sy
+    g_sun_z = sz
     if key != null && key.mode != core.MODE_DIRECTIONAL {
         lightgrid.pack((p as ptr) + 72 * 4, key, spacing(CASCADES - 1) * (g_x as float))
         p[38] = 1.0 as f32
@@ -754,6 +827,10 @@ dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, lamp_count: int,
     total = probes() * CASCADES
     batch = (total + g_share - 1) / g_share
     first = g_cursor
+    if whole {
+        first = 0
+        batch = total
+    }
     if first + batch > total { batch = total - first }
     push = calloc(1, 8) as uint32[]
     push[0] = first as uint32

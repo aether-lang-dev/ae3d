@@ -43,6 +43,38 @@ a thickness, so a figure reflects as a figure and not as a stripe; the critique
 measures that the rows under its feet hold the feet mirrored, not the torso
 smeared.*
 
+### A set that arrives lit (#1233)
+
+A Blender set's emission and lights come through the export, in physical
+units, so a game loads a lit set and places no light by name:
+
+- A Principled BSDF's Emission Color times its Emission Strength is written
+  as the material's `Ke` (and an image on the colour as `map_Ke`), as
+  Blender's own OBJ exporter writes it: radiance in W/m^2/sr. The engine
+  reads it as `Ke * 683` cd/m^2 of emissive (times `SKY_PHOTOMETRIC`, the
+  engine's radiance a cd/m^2): a fluorescent tube's strength of 20 is 13,660
+  cd/m^2, about a real tube's.
+- Every light object goes into the manifest's `lights`, in the engine's
+  frame, converted as Blender's glTF exporter converts (683 lm/W): a point's
+  or a spot's watts spread over the sphere, `W * 683 / 4 pi` candela; a
+  spot's cone its half size, whole within `(1 - blend)` of it; a sun's W/m^2
+  `* 683` lux; an area light, the nearest the engine draws, a Lambertian
+  emitter, `W * 683 / pi` candela at its normal, as a spot with a
+  hemisphere's cone -- or, longer than it is wide, a row of up to eight such
+  spots along it sharing its light (a strip). A light's custom distance is
+  its range.
+- `assets.manifest_load_lights(m)` makes them, the caller's to add and free:
+  `core.light_point_photometric`, `light_spot_photometric` and
+  `light_directional_photometric`, whose light falls as the inverse square of
+  the distance and whose pool ends where it falls under a tenth of a lux.
+
+`tests/fixtures/lights.blend` (`tools/blender/make_lights_fixture.py`), a pit
+garage's bay with an emissive strip, an area light under it, a point and a
+spot, is exported into `tests/fixtures/exported_lights`;
+`tests/test_blender_lights.ae` holds each value to Blender's through the
+conversions and draws the bay at night on Vulkan: dark without its lights,
+its floor lit with them and the strip glowing.
+
 What makes the pipeline usable by a program rather than a person:
 
 - **The export is deterministic.** Blender is not: regenerating a scene gives
@@ -175,8 +207,13 @@ both renderers morph a mesh on the GPU before skinning it, the active
 targets only, and a rig carries the weights as pose curves
 (`pose.add_morph_curves`) that takes, blends and the animator treat as they
 do the joints. `ae3d.face` maps a head's targets onto ARKit's 52 shapes by
-name and blinks it. What is not read -- cameras, lights -- is named in the
-scene's warnings, and the rest of the file loads. The palette holds ninety-six
+name and blinks it. A material's `KHR_materials_emissive_strength` and
+`KHR_materials_clearcoat` (#1232) are read, and `KHR_lights_punctual`'s
+lights (#1233) become lamps in physical units where their nodes put them
+(`gltf.light_count`, `gltf.light`): a point's or a spot's intensity is
+candela, a directional's lux, a spot's cone its inner and outer angles,
+each shining down its node's -Z. What is not read -- cameras -- is named in
+the scene's warnings, and the rest of the file loads. The palette holds ninety-six
 bones, which is a Mixamo rig with its fingers. `examples/gltf_viewer.ae`
 frames any file on a floor -- every vertex, skinned, over sixteen points of
 the clip it plays, filling 55% of the frame's height from a three-quarter

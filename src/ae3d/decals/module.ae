@@ -1,0 +1,281 @@
+// Decals: pictures laid on whatever surface lies under them (#1116).
+//
+// A decal is a box in the world. Every opaque surface inside it takes the
+// decal's picture, projected down the box's own y axis: dirt round a
+// building's foot, a worn path, scorch after a fire, rubber on a racing
+// line. The box sets where the picture lands; the surface sets its shape,
+// so a decal follows a slope, a kerb or a step where a flat mesh laid on
+// the ground floats over a dip and cuts into a rise.
+//
+// Decals are drawn the way the clustered lamps are (ae3d.lightgrid,
+// #468), not as extra geometry. Each frame every decal is listed in the
+// cells of the view its box reaches, on the same cells as the lamps', and
+// the scene's pixel shader walks its own cell's decals before it lights
+// the pixel: the decal's colour, normal and roughness become the
+// surface's, so a decal is lit, shadowed, fogged and reflected exactly as
+// the surface it lies on, with no second pass, no sorting and no depth
+// fighting. That is the clustered decals of id Software's Doom (2016,
+// "The Devil is in the Details", SIGGRAPH 2016).
+//
+// A decal fades:
+//   - over the last tenth of its box's depth, so its picture does not end
+//     in an edge where the box does;
+//   - on surfaces that turn away from its up axis, between two angles
+//     (set_angle_fade), so a decal laid on a floor does not smear down the
+//     sides of a step it overlaps.
+//
+// A decal's pictures are a colour (its alpha the coverage) and, if given, a
+// normal map in the box's frame. Every picture of the scene is one layer
+// of one array texture, all of a size (SIZE texels a side), so a frame
+// with any number of decals binds one texture. The layers are this
+// module's: a picture is given its layer once, by its path, however many
+// decals use it.
+//
+// Records, LIGHT_FLOATS (20) floats a decal, five vec4s, as the shader
+// reads them (ae3d.shaders.lit, decal_at):
+//   centre.xyz, radius           the sphere the cells are cut by
+//   x / half x, colour layer     the box's axes, each over its half size,
+//   y / half y, normal layer       so a point's place in the box is three
+//   z / half z, opacity            dot products, each within -1..1 inside
+//   fade start, fade end,        the cosines, between the surface's normal
+//   roughness, 0                   and the box's up, the fade runs over;
+//                                  the roughness laid (-1 keeps the
+//                                  surface's)
+//
+// Decals are drawn on Vulkan; OpenGL leaves them out.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.lightgrid
+
+exports (
+    Decal, DecalSet, decal_new, decal_free, set_place, set_opacity, set_angle_fade, set_roughness,
+    set_new, set_free, add, remove, count, decal_at, pack, records, spheres, picture_count, picture_at,
+    pictures_stamp, picture_is_normal, layer_of, SIZE, NO_LAYER
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern realloc(p: ptr, size: long) -> ptr
+extern free(p: ptr)
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+// Texels a side of every decal picture in the array.
+const SIZE = 512
+// The normal layer of a decal with no normal map.
+const NO_LAYER = 0 - 1
+const PI = 3.141592653589793
+
+struct Decal {
+    position: Vec3               // the box's centre
+    rotation: Quat
+    size: Vec3                   // the box's whole size: across (x), deep (y, the projection) and along (z)
+    colour: string               // the colour picture's path, its alpha the coverage
+    normal: string               // the normal map's path, or ""
+    opacity: float
+    fade_start: float            // cosines, the surface's normal to the box's up
+    fade_end: float
+    roughness: float             // the roughness laid, or -1 to keep the surface's
+}
+
+// A decal of the picture at `colour` (and the normal map at `normal`, or
+// ""), its box at `position` turned by `rotation` and `size` big: it lays
+// the picture on what lies within the box, projected down its y axis. Whole
+// strength, fading on surfaces turned 60 to 80 degrees from its up, the
+// surfaces' own roughness kept.
+decal_new(colour: string, normal: string, position: Vec3, rotation: Quat, size: Vec3) -> *Decal {
+    d = calloc(1, sizeof(Decal)) as *Decal
+    d.colour = string.copy(colour)
+    d.normal = string.copy(normal)
+    d.position = position
+    d.rotation = rotation
+    d.size = size
+    d.opacity = 1.0
+    d.fade_start = cos(60.0 * PI / 180.0)
+    d.fade_end = cos(80.0 * PI / 180.0)
+    d.roughness = 0.0 - 1.0
+    return d
+}
+
+decal_free(d: *Decal) {
+    if d == null { return }
+    string.free(d.colour)
+    string.free(d.normal)
+    free(d as ptr)
+}
+
+set_place(d: *Decal, position: Vec3, rotation: Quat, size: Vec3) {
+    d.position = position
+    d.rotation = rotation
+    d.size = size
+}
+
+set_opacity(d: *Decal, opacity: float) { d.opacity = clamp01(opacity) }
+
+// The decal whole on surfaces turned up to `start` degrees from its up
+// axis, gone past `end`.
+set_angle_fade(d: *Decal, start: float, end: float) {
+    d.fade_start = cos(start * PI / 180.0)
+    d.fade_end = cos(end * PI / 180.0)
+    if d.fade_end > d.fade_start - 0.001 { d.fade_end = d.fade_start - 0.001 }
+}
+
+// The roughness the decal lays where it covers (a wet patch 0.1, chalk
+// 0.9), or below 0 to keep the surface's.
+set_roughness(d: *Decal, roughness: float) { d.roughness = roughness }
+
+clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// The scene's decals, and the pictures they use, each one layer.
+struct DecalSet {
+    decals: ptr                  // *Decal list, in the order added: a later one lies over an earlier
+    pictures: ptr                // string.keep references, a layer each
+    normals: ptr                 // int[normals_capacity]: 1 where the layer is a normal map
+    normals_capacity: int
+    stamp: int                   // bumped when a picture is added
+    records: ptr                 // f32[capacity * LIGHT_FLOATS]
+    spheres: ptr                 // float[capacity * 4]
+    capacity: int
+}
+
+set_new() -> *DecalSet {
+    s = calloc(1, sizeof(DecalSet)) as *DecalSet
+    s.decals = list.new()
+    s.pictures = list.new()
+    s.capacity = 16
+    s.records = calloc(s.capacity * lightgrid.LIGHT_FLOATS, 4)
+    s.spheres = calloc(s.capacity * 4, 8)
+    return s
+}
+
+// The set and its own copies freed; the decals are their makers'.
+set_free(s: *DecalSet) {
+    if s == null { return }
+    list.free(s.decals)
+    i = 0
+    while i < list.size(s.pictures) {
+        string.release_kept(list.get_raw(s.pictures, i))
+        i = i + 1
+    }
+    list.free(s.pictures)
+    free(s.normals)
+    free(s.records)
+    free(s.spheres)
+    free(s as ptr)
+}
+
+add(s: *DecalSet, d: *Decal) {
+    if d == null { return }
+    list.add_raw(s.decals, d as ptr)
+    _c = layer_of(s, d.colour, false)
+    if string.length(d.normal) > 0 { _n = layer_of(s, d.normal, true) }
+}
+
+remove(s: *DecalSet, d: *Decal) {
+    i = 0
+    while i < list.size(s.decals) {
+        if list.get_raw(s.decals, i) == d as ptr {
+            list.remove(s.decals, i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+count(s: *DecalSet) -> int { return list.size(s.decals) }
+decal_at(s: *DecalSet, i: int) -> *Decal { return list.get_raw(s.decals, i) as *Decal }
+picture_count(s: *DecalSet) -> int { return list.size(s.pictures) }
+picture_at(s: *DecalSet, i: int) -> string {
+    text, _why = string.from_ptr(list.get_raw(s.pictures, i))
+    return text
+}
+pictures_stamp(s: *DecalSet) -> int { return s.stamp }
+// Whether layer `i` holds a normal map (its texels encoded for the sRGB
+// array, so the shader reads them back linear) or a colour.
+picture_is_normal(s: *DecalSet, i: int) -> bool { return (s.normals as int[])[i] != 0 }
+
+// The layer of the picture at `path`, given one if it has none yet; a
+// normal map's if `normal`.
+layer_of(s: *DecalSet, path: string, normal: bool) -> int {
+    i = 0
+    while i < list.size(s.pictures) {
+        if string.equals(picture_at(s, i), path) == 1 { return i }
+        i = i + 1
+    }
+    n = list.size(s.pictures)
+    if n >= s.normals_capacity {
+        s.normals_capacity = s.normals_capacity * 2 + 8
+        s.normals = realloc(s.normals, (s.normals_capacity * 4) as long)
+    }
+    (s.normals as int[])[n] = 0
+    if normal { (s.normals as int[])[n] = 1 }
+    list.add_raw(s.pictures, string.keep(path))
+    s.stamp = s.stamp + 1
+    return n
+}
+
+// Every decal's record and sphere written, as the shader and the grid read
+// them; how many.
+pack(s: *DecalSet) -> int {
+    n = list.size(s.decals)
+    if n > s.capacity {
+        while s.capacity < n { s.capacity = s.capacity * 2 }
+        s.records = realloc(s.records, (s.capacity * lightgrid.LIGHT_FLOATS * 4) as long)
+        s.spheres = realloc(s.spheres, (s.capacity * 4 * 8) as long)
+    }
+    out = s.records as f32[]
+    at = s.spheres as float[]
+    i = 0
+    while i < n {
+        d = list.get_raw(s.decals, i) as *Decal
+        hx = max_of(d.size.x * 0.5, 0.001)
+        hy = max_of(d.size.y * 0.5, 0.001)
+        hz = max_of(d.size.z * 0.5, 0.001)
+        ax = core.quat_apply(d.rotation, core.vec3(1.0, 0.0, 0.0))
+        ay = core.quat_apply(d.rotation, core.vec3(0.0, 1.0, 0.0))
+        az = core.quat_apply(d.rotation, core.vec3(0.0, 0.0, 1.0))
+        radius = sqrt(hx * hx + hy * hy + hz * hz)
+        normal_layer = NO_LAYER
+        if string.length(d.normal) > 0 { normal_layer = layer_of(s, d.normal, true) }
+        o = i * lightgrid.LIGHT_FLOATS
+        out[o] = d.position.x as f32
+        out[o + 1] = d.position.y as f32
+        out[o + 2] = d.position.z as f32
+        out[o + 3] = radius as f32
+        out[o + 4] = (ax.x / hx) as f32
+        out[o + 5] = (ax.y / hx) as f32
+        out[o + 6] = (ax.z / hx) as f32
+        out[o + 7] = layer_of(s, d.colour, false) as f32
+        out[o + 8] = (ay.x / hy) as f32
+        out[o + 9] = (ay.y / hy) as f32
+        out[o + 10] = (ay.z / hy) as f32
+        out[o + 11] = normal_layer as f32
+        out[o + 12] = (az.x / hz) as f32
+        out[o + 13] = (az.y / hz) as f32
+        out[o + 14] = (az.z / hz) as f32
+        out[o + 15] = d.opacity as f32
+        out[o + 16] = d.fade_start as f32
+        out[o + 17] = d.fade_end as f32
+        out[o + 18] = d.roughness as f32
+        out[o + 19] = 0.0 as f32
+        at[i * 4] = d.position.x
+        at[i * 4 + 1] = d.position.y
+        at[i * 4 + 2] = d.position.z
+        at[i * 4 + 3] = radius
+        i = i + 1
+    }
+    return n
+}
+
+records(s: *DecalSet) -> ptr { return s.records }
+spheres(s: *DecalSet) -> ptr { return s.spheres }
+
+max_of(a: float, b: float) -> float {
+    if b > a { return b }
+    return a
+}

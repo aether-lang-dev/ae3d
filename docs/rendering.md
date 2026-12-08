@@ -581,6 +581,16 @@ to its cell. A probe a quarter of whose rays met backs is off, and moves
 out through the nearest back; one nearer a face than 15% of its spacing
 moves toward the open side, never past its cell's 45%.
 
+Light that changes at a stroke is learned at once, not eased into: the next
+frame traces every probe and keeps none of what it held. A new environment
+map, or the map turned or brightened (#1168), does it; so does the
+directional light (#1155) when its radiance halves or doubles, is put out or
+lit, or the sun turns more than 30 degrees, in one frame. A time of day
+turning the sun a fraction of a degree a frame, or a cloud dimming it a
+little, eases in as before. Cut to night, the probes were the day's light for
+hundreds of frames, and the agent's explanation of a model the night left
+dark read it as lit.
+
 The lit shader reads the eight probes round a point, at the point moved off
 the surface toward its normal and the eye: trilinear, each weighed by
 whether it faces the surface and whether, by its distances, it can see it
@@ -1302,6 +1312,66 @@ joint is the plain cut to the channel. `tests/test_shadows` shows that a
 sphere skinned in two halves, cut the same way, still throws three quarters
 of its shadow.
 
+### Marks: an outline, and a model seen through walls (#1117, Vulkan)
+
+Strategy and builder games outline the building hovered or the unit
+picked, and show a unit's silhouette while something stands in front of it.
+
+- `core.model_set_outline(m, rgba, width_px)` draws an outline `width_px`
+  pixels wide (up to `core.OUTLINE_MOST`, 8) round the model, of `rgba`
+  laid over the frame by its alpha; `model_clear_outline(m)` takes it away.
+- `core.model_set_xray(m, rgba)` draws the model's silhouette in `rgba`
+  where something stands in front of it; `model_clear_xray(m)`.
+
+The marked models -- up to eight a frame, the first the renderer meets --
+are drawn whole a second time, ahead of the scene pass, by the pick pass's
+pipelines into a target of their own (`ae3d.vkpick`'s marks: each pixel the
+model's id and its depth). Over the shown frame, after the tone curve and
+FXAA, so a mark is exactly the colour given and as sharp as the screen, one
+full-screen pass (`ae3d.shaders.marks`) lays them: a pixel that is not a
+marked model's, with that model within its width (sixteen directions at a
+third, two thirds and the whole of the width), is its outline; a marked
+model's pixel deeper than the scene's resolved depth there is its x-ray. An
+outline goes round the whole model, what stands in front of it included,
+and an x-ray asks the frame for its depth. A frame with nothing marked draws
+nothing of this, and a program that never marks a model never looks for one.
+OpenGL draws no marks. `tests/test_outline.ae` measures both on Vulkan (and
+on lavapipe with validation): a 3-pixel outline is 3 pixels past the card's
+edge, the card's own pixels and the black away from it untouched; a card
+behind a wall is yellow where the wall hides it and drawn as itself in front.
+
+### Occluders seen through: a fade and a section (#1115)
+
+In a top-down, isometric or third-person view, a wall or a roof between the
+camera and what it looks at should thin instead of popping, and a building
+can be cut at a storey to show its rooms. Both are how the camera sees the
+model: its shadow, and what it hides from the lights, stay whole.
+
+- `core.model_set_fade(m, amount)`, 0 whole to 1 gone: the model stays
+  opaque and drops `amount` of its pixels by a screen-door of interleaved
+  gradient noise over the screen, so it needs no sorting and hides what is
+  behind it as far as it is drawn. Where the temporal pass is on, the pattern
+  turns each frame by the golden ratio's fraction and the frames fold into an
+  even veil; without it the pattern holds still rather than crawl. Ease the
+  amount over a few frames for a fade. A pick goes through the pixels it
+  drops, so a faded-out wall does not catch the pointer.
+- `core.model_set_section(m, normal, distance, cap)`: nothing on the side
+  `normal` points to, past `distance` from the origin, in the world, is drawn,
+  and the model's inside shows through the cut as a flat cap of colour `cap`:
+  its back faces, drawn while the model is cut and shaded matte as a surface
+  facing the plane, so the cut reads as solid. `core.model_clear_section(m)`
+  puts it back. The model's mesh should be closed for the cap to cover the cut.
+
+Both ride the cut's block with the gore cut's plane (`Cut`), in the lit
+pixel shaders (Vulkan and OpenGL, the ray-query one too) and the pick one; a
+faded or sectioned model draws on its own and outside the depth prepass, as a
+cut model does. The camera's depth, which the occlusion, the reflections and
+the water read, is the lit pass's own, so it is cut and faded with it.
+`tests/test_fade_section.ae` measures both on Vulkan: half faded, 50% of a
+wall's pixels show what is behind it, every 8 by 6 block of them between 46%
+and 54%; a box cut at its middle shows its green cap where its lid was, and
+its sides below the plane.
+
 ### Wounds
 
 `core.model_set_wound(m, index, centre, radii, rotation)` puts a wound on a
@@ -1533,6 +1603,37 @@ The scene file keeps `roughness_path`, `occlusion_path` and
 the factor's roughness and its G of 0.1 to a smooth surface, its B to metal,
 and an occlusion map's R of 0 to a darker sky light, none at strength 0.
 
+A map made in memory is a map like any other: a program composing one at
+load (a livery's wear, rubber on a racing line) registers its RGBA under a
+name (`picture.register_rgba(name, rgba, w, h)`) and gives that name as the
+path.
+
+### Clear coat (#1232)
+
+Car paint, varnished wood, a lacquered floor: a smooth dielectric layer
+over a surface that may be rough. `core.model_set_clearcoat(m, amount,
+roughness)` (`material_set_clearcoat`) lays one, `amount` 0 (none) to 1, at
+its own roughness, as glTF's `KHR_materials_clearcoat` does (its
+`clearcoatFactor` and `clearcoatRoughnessFactor` are read by the glTF
+loader). The coat is one lobe for the sun, the lamps and the sky's light:
+- it reflects as a dielectric of reflectance 0.04 (index 1.5), GGX at its
+  roughness, off its own face: the geometry's normal, smooth over whatever
+  a normal map does to the surface under it;
+- the surface under it has what the coat lets through: its diffuse,
+  specular and sheen are scaled by one less the coat's Fresnel.
+
+The roughness map's alpha is the coat's amount texel by texel, as glTF's
+`clearcoatTexture` is: opaque for the whole coat, lower where grime, soot
+or a hand has worn it and the surface under it shows (a dark paint's
+smudges read as gloss, not colour). An image with no alpha is opaque. The
+coat's amount and roughness are two floats of the draw block; it adds no
+binding. The model's shading preset's clear coat (`rendering.Config`) is
+drawn by the same lobe where the material has none. The scene file keeps
+`clearcoat` and `clearcoat_roughness`. `tests/test_clearcoat.ae` holds a
+smooth coat over a rough surface to a sharp highlight nearly three times
+the bare surface's peak, a rough coat to a dimmer one, and the map's alpha
+to the coat whole (opaque) and gone (clear).
+
 ### Vertex colour (#1126, Vulkan)
 
 A terrain's tint, a foliage card's darkening at its base, a prop's painted
@@ -1571,10 +1672,15 @@ in one mesh and one draw:
 - The material's triplanar mapping and hex tile-breakup (#737) apply to
   every layer, and its variation and detail to the result.
 
-The layers are two array textures, the colours (sRGB) and the normals
-(linear), each layer at the largest layer's size (smaller ones resampled
-to it, wrapping as they repeat), at bindings 14 and 15 of the draw set.
-Two materials naming the same layers share the arrays. The pixel shader
+The layers are one sRGB array texture at binding 14 of the draw set: the
+colours in layers 0 to 3 and the normal maps in 4 to 7, each layer at the
+largest layer's size (smaller ones resampled to it, wrapping as they
+repeat). The normal maps are encoded for the sRGB read
+(`picture.encode_for_srgb`: each byte becomes the sRGB byte that reads
+back nearest it, within about a byte), so the sampler hands back what the
+file held; one array in place of two keeps the scene's pixel shader within
+the 16 samplers a stage of a Metal device takes. Two materials naming the
+same layers share the array. The pixel shader
 reads a layer only where the weights give it any, at the gradients of the
 quad's UV (`texture_layer_grad`): a two-layer border costs two layers'
 reads, not four. `tests/test_ground_layers.ae` covers:
@@ -1591,6 +1697,54 @@ A scene file keeps a material's layers and blend depth, and the mesh file
 of a generated mesh (a terrain) keeps its second UV, colours and layer
 weights, so a saved ground comes back painted.
 
+### Decals: pictures laid on whatever lies under them (#1116, Vulkan)
+
+Dirt round a building's foot, a worn path, scorch after a fire, rubber on
+a racing line. A decal is a box in the world (`ae3d.decals`):
+
+- `decals.decal_new(colour, normal, position, rotation, size)` makes one:
+  its colour picture (the alpha its coverage), a normal map in the box's
+  frame or "", its box's centre, turn and whole size. The picture is
+  projected down the box's y axis onto every opaque surface inside it, so
+  a decal follows a slope, a kerb or a step where a flat mesh laid on the
+  ground floats over a dip and cuts into a rise.
+- `set_place`, `set_opacity`, `set_roughness` (the roughness it lays where
+  it covers, below 0 to keep the surface's) and `set_angle_fade(start,
+  end)`: the decal is whole on surfaces turned up to `start` degrees from
+  its up and gone past `end` (60 to 80 by default), so a decal laid on a
+  floor does not smear down the sides of a step. It also fades over the
+  last tenth of its box's depth.
+- `engine_add_decal(e, d)` lays it, over the decals added before it;
+  `engine_remove_decal` takes it off. The decal stays the caller's, and a
+  change to it shows from the next frame.
+
+Decals are clustered as id's Doom (2016) has them, not drawn as geometry:
+each frame every decal is listed in the cells of the view its box's
+sphere reaches, on the same cells as the lamps' (a second `LightGrid` over
+the same camera, `lightgrid.build_records`), and the scene's pixel shader
+walks its cell's decals before it lights the pixel (`lay_decals`). A
+decal's colour, normal and roughness become the surface's, so it is lit,
+shadowed, fogged and reflected as the surface is, with no second pass, no
+sorting and no depth fighting. Its records (five vec4s each: centre and
+radius, then each axis over its half size with its layers, opacity, the
+fade's cosines and roughness) and its cells' lists ride in the lamps'
+storage buffers after the lamps' own (`decalBase`, `decalWords`), so
+decals bind nothing more than their pictures: one sRGB array at binding 9
+of the camera set, a layer a picture however many decals use it, normal
+maps encoded for it as the ground's layers are. The array is made again
+only when a picture is added.
+
+`tests/test_decals.ae` covers:
+- the set: pictures shared by path, normal maps flagged, the records as
+  the shader reads them;
+- a decal colouring the surface inside its box and leaving what is outside
+  as it was;
+- half opacity between the surface and the picture;
+- a later decal over an earlier one;
+- the angle fade (turned 50 degrees it lays its picture, 85 none);
+- a normal map turning the surface toward the sun;
+- the frame as it was once every decal is taken off.
+
 ### Parallax occlusion: a height in the surface (#1264, Vulkan)
 
 Paving stones, a cobbled street, asphalt's grains, a brick wall's mortar:
@@ -1600,7 +1754,8 @@ pixel displacement.
 - `core.material_set_height_path(m, path)` names a height map: white is
   the top, black the bottom, and its R is read. It is packed into the
   surface texture's A beside the ORM maps above, so it takes no sampler of
-  its own. A ground with layers needs none: each layer's colour's alpha is
+  its own; there it takes the place of the roughness map's alpha, so a
+  surface with a height has its clear coat whole. A ground with layers needs none: each layer's colour's alpha is
   already its height, weighted as the vertex weights the layers.
 - `core.material_set_parallax(m, amplitude, reference, steps_least,
   steps_most, fade_start, fade_end)` turns it on:
