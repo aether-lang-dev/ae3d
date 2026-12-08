@@ -15,8 +15,10 @@
   engine, on and off load crossfaded at equal power over 80 ms
   (`car.sound_load`).
 - Measured on a recording with known revs (`tests/test_engine_voice.ae`):
-  pitch within 1% of the revs in every window, swept and held; nothing
-  repeating (0.20 against a loop's 0.99); roughness 0.13 swept, 0.15 held
-  (the recording 0.17); no click, no gap, no underrun; 6.5 ms of work a
+  played at its own revs it is the recording (0.9996 a window); pitch
+  0.10% off swept (pitched at a stretch's middle, where it is heard: at
+  its start, 0.5% flat) and within 1% in every window held; nothing
+  repeating (0.20 against a loop's 0.99); roughness 0.12 swept, 0.15 held
+  (the recording 0.17); no click, no gap, no underrun; 6.1 ms of work a
   second of voice. docs/audio.md, "An engine from its recording", with a
   spectrogram of the sweep.

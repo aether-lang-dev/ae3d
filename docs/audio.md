@@ -169,6 +169,9 @@ How it plays, and why:
   (Zwicker and Fastl). So the voice reads one *pull* (a run of clear,
   climbing track points) where its revs are, each stretch read faster or
   slower by the revs wanted over the revs there.
+- **In time with the revs.** A stretch is pitched to the revs asked at
+  its middle, where it is heard, not at its start: pitched as it starts,
+  a sweep lagged the revs by 23 ms and came out 0.5% flat.
 - **Joined without a seam.** Stretches of 46 ms overlap by half. A fresh
   start is placed where its waveform best continues what is out (WSOLA,
   Verhelst and Roelands 1993), and every overlap is crossfaded keeping its
@@ -185,14 +188,15 @@ pulls with gear changes, ten harmonics and noise) and holds the voice to:
 
 | Check | Measured |
 |---|---|
-| Swept 5000 to 11000 rpm in 4 s: the pitch heard against the revs asked | 0.53% off in the middle, every window within 1% |
+| Played at the recording's own revs through a pull | each 46 ms window matches the recording at 0.9996, its level 0.995 of the recording's |
+| Swept 5000 to 11000 rpm in 4 s: the pitch heard against the revs asked | 0.10% off in the middle, 0.22% at worst |
 | Held at 7500 rpm for 6 s: the pitch | 0.33% off in the middle, every window within 1% |
 | Held: anything repeating (the level's autocorrelation, 0.05 to 1 s) | 0.20, where a 0.3 s loop reads 0.99 |
 | Held: the level moving at the 43 Hz step rate | 0.87% of its movement (bound 1%; the recording's own 0.58%) |
-| Roughness (level movement at 20 to 100 Hz) | swept 0.13, held 0.15; the recording 0.17 |
+| Roughness (level movement at 20 to 100 Hz) | swept 0.12, held 0.15; the recording 0.17 |
 | Clicks and gaps | largest sample step 0.20 (the recording's 0.24); quietest 5 ms 0.80 of the middle |
 | Through a headless mix's stream source | no underrun |
-| Cost | 6.5 ms of work a second of voice |
+| Cost | 6.1 ms of work a second of voice |
 
 ## In the editor
 
