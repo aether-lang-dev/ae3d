@@ -355,8 +355,14 @@ not bodies at all but a model each, stepped with the world.
   between the engine, the axle and the wheels. Traction control cuts the
   throttle between a target slip ratio and twice it; the clutch bites by
   the revs over idle or the road speed through the gear, whichever is
-  more, and eases with traction control. `save` and `restore` take the
-  car's whole state as floats, for rewinds and replays.
+  more, and eases with traction control. A gear change cuts the drive for
+  `shift_time`, then the clutch takes up over `engage_time`. With
+  `rev_match` (a semi-automatic box), a change down blips the engine to the
+  new gear's revs, so braking at the threshold stays within 1% of steady
+  braking in that gear and the rears hold below their peak slip. Without
+  it, the game blips through `set_throttle` and slips the clutch through
+  `set_clutch`, heel and toe. `save` and `restore` take the car's whole
+  state as floats, for rewinds and replays.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).

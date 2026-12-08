@@ -855,7 +855,8 @@ def linked_image(socket):
 def principled_surface(material):
     """Base colour, metallic, roughness and the base-colour image, if any."""
     surface = {"diffuse": (0.8, 0.8, 0.8), "metallic": 0.0,
-               "roughness": 0.5, "texture": None, "normal": None}
+               "roughness": 0.5, "texture": None, "normal": None,
+               "emission": (0.0, 0.0, 0.0), "emission_image": None}
     if not material:
         return surface
     if not getattr(material, "node_tree", None):
@@ -873,6 +874,18 @@ def principled_surface(material):
             socket = node.inputs.get(name)
             if socket is not None:
                 surface[key] = float(socket.default_value)
+        # Its own light (#1233): Emission Color times Emission Strength, in
+        # Blender's units (radiance, W/m^2/sr), as Blender's own OBJ exporter
+        # writes Ke; an image on the colour is its emissive map.
+        glow = node.inputs.get("Emission Color") or node.inputs.get("Emission")
+        strength = node.inputs.get("Emission Strength")
+        if glow is not None:
+            power = float(strength.default_value) if strength is not None else 1.0
+            surface["emission"] = tuple(float(c) * power for c in glow.default_value[:3])
+            surface["emission_image"] = linked_image(glow)
+            if surface["emission_image"] is not None and max(surface["emission"]) <= 0.0:
+                # An image with the colour unset glows at the strength alone.
+                surface["emission"] = (power, power, power)
         # A normal map arrives through a normal-map node, so its image is one
         # link further away than the base colour's is.
         shaped = node.inputs.get("Normal")
@@ -910,6 +923,15 @@ def write_mtl(material, path, out_directory):
         written_normal = export_image(surface["normal"], out_directory)
         if written_normal:
             lines.append("norm %s" % written_normal)
+
+    # Its own light, written only when it has any, so a material without
+    # reads as it did.
+    if max(surface["emission"]) > 0.0:
+        lines.append("Ke %.6f %.6f %.6f" % tuple(rounded(c) for c in surface["emission"]))
+        if surface["emission_image"] is not None:
+            written_glow = export_image(surface["emission_image"], out_directory)
+            if written_glow:
+                lines.append("map_Ke %s" % written_glow)
 
     with open(path, "w", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
@@ -1077,6 +1099,8 @@ def main(argv):
     markers = {marker.name: rounded((marker.frame - frame_origin(scene)) * seconds_per_frame(scene))
                for marker in scene.timeline_markers}
 
+    lights = export_lights(scene, args.only, warnings)
+
     manifest = {
         "exporter_version": EXPORTER_VERSION,
         "blender": bpy.app.version_string,
@@ -1087,6 +1111,9 @@ def main(argv):
         "objects": records,
         "warnings": warnings,
     }
+    # Written only when the scene has any, so a scene without reads as it did.
+    if lights:
+        manifest["lights"] = lights
     manifest_path = os.path.join(args.out, "manifest.json")
     with open(manifest_path, "w", newline="\n") as handle:
         json.dump(manifest, handle, indent=2, sort_keys=True)
@@ -1096,6 +1123,84 @@ def main(argv):
     for warning in warnings:
         print("ae3d_export: warning: %s" % warning)
     return 0
+
+
+# Blender's lights are radiometric (watts, or W/m^2 for a sun); the engine's
+# are photometric, as KHR_lights_punctual's: candela for a point or a spot, lux
+# for a sun. The conversion is the one Blender's glTF exporter makes: 683 lumens
+# a watt (the luminous efficacy at 555 nm, by which the candela is defined),
+# and a point's or a spot's watts spread over the whole sphere (a spot's cone
+# only masks a point light, in Blender as in glTF). An area light gives its
+# watts into the hemisphere it faces, a Lambertian emitter's: pi steradians'
+# worth at its normal.
+LUMENS_PER_WATT = 683.0
+# An area light longer than it is wide is drawn as a row of spots along it, at
+# most this many: a fluorescent strip's light spread along the strip.
+STRIP_POINTS = 8
+
+
+def light_record(name, kind, colour, intensity, position, direction, inner=0.0, outer=0.0, radius=0.0):
+    return {"name": name, "type": kind,
+            "colour": [rounded(c) for c in colour],
+            "intensity": rounded(intensity),
+            "position": [rounded(c) for c in position],
+            "direction": [rounded(c) for c in direction],
+            "inner_degrees": rounded(inner), "outer_degrees": rounded(outer),
+            "range": rounded(radius)}
+
+
+def export_lights(scene, only, warnings):
+    """Every light object as the engine's lamps, in its units, in the world."""
+    import math
+    import mathutils
+    records = []
+    for obj in sorted((o for o in scene.objects if o.type == "LIGHT"), key=lambda o: o.name):
+        if only and obj.name != only:
+            continue
+        lamp = obj.data
+        world = obj.matrix_world
+        position = to_y_up(*world.translation)
+        # A Blender light shines down its own -Z.
+        axis = (world.to_3x3() @ mathutils.Vector((0.0, 0.0, -1.0))).normalized()
+        direction = to_y_up(*axis)
+        colour = tuple(lamp.color[:3])
+        reach = lamp.cutoff_distance if getattr(lamp, "use_custom_distance", False) else 0.0
+        if lamp.type == "POINT":
+            candela = lamp.energy * LUMENS_PER_WATT / (4.0 * math.pi)
+            records.append(light_record(obj.name, "point", colour, candela, position, direction, radius=reach))
+        elif lamp.type == "SPOT":
+            candela = lamp.energy * LUMENS_PER_WATT / (4.0 * math.pi)
+            outer = math.degrees(lamp.spot_size) * 0.5
+            inner = outer * (1.0 - lamp.spot_blend)
+            records.append(light_record(obj.name, "spot", colour, candela, position, direction,
+                                        inner, outer, reach))
+        elif lamp.type == "SUN":
+            # A sun's direction is toward it, as the engine's are.
+            toward = tuple(-c for c in direction)
+            records.append(light_record(obj.name, "directional", colour, lamp.energy * LUMENS_PER_WATT,
+                                        position, toward))
+        elif lamp.type == "AREA":
+            candela = lamp.energy * LUMENS_PER_WATT / math.pi
+            width = lamp.size * world.to_scale().x
+            length = width
+            if lamp.shape in ("RECTANGLE", "ELLIPSE"):
+                length = lamp.size_y * world.to_scale().y
+            # Along the longer side, the area's own x or y.
+            along_axis = mathutils.Vector((1.0, 0.0, 0.0)) if width >= length else mathutils.Vector((0.0, 1.0, 0.0))
+            long_side = max(width, length)
+            short_side = max(min(width, length), 1e-6)
+            count = max(1, min(STRIP_POINTS, int(round(long_side / short_side))))
+            along = (world.to_3x3() @ along_axis).normalized()
+            for k in range(count):
+                offset = ((k + 0.5) / count - 0.5) * long_side
+                at = world.translation + along * offset
+                suffix = "" if count == 1 else ".%d" % k
+                # Lambertian: whole at its normal, gone edge-on.
+                records.append(light_record(obj.name + suffix, "spot", colour, candela / count,
+                                            to_y_up(*at), direction, 0.0, 90.0, reach))
+        else:
+            warnings.append("light %s: type %s is not drawn" % (obj.name, lamp.type))
+    return records
 
 
 # How far a ray looks for something to be occluded by, and how many it casts.

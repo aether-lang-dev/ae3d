@@ -195,6 +195,141 @@ net_torque(s: *VehicleSpec, r: float) -> float {
     return t - d.friction - d.friction_rpm * r / 1000.0
 }
 
+// ── Changing down under braking (#1288) ──
+//
+// A brake run from 45 m/s at a pedal below the rears' lock, changing down
+// into 3rd, 2nd and 1st as the speed passes DOWN_AT's. Over the WINDOW
+// after each change, the deceleration, the rear axle's worst slip ratio and
+// the engine's speed off the gear's when the drive comes back.
+
+const CHANGES = 3
+const WINDOW = 120                   // ticks: 0.3 s
+const RPM_PER = 9.549296585513721    // rpm per rad/s
+const PEDAL = 0.4                    // below the rears' peak slip braking steadily in each gear
+
+struct Downshifts {
+    decel: ptr                       // float[CHANGES], m/s^2 over the window
+    slip: ptr                        // float[CHANGES], the rears' most braking slip ratio (negative)
+    peak: ptr                        // float[CHANGES], the slip ratio of the rears' most braking force at their load then
+    off: ptr                         // float[CHANGES], rpm the engine is off the gear's as the drive comes back
+}
+
+down_at(i: int) -> float {
+    if i == 0 { return 44.0 }
+    if i == 1 { return 39.0 }
+    return 33.0
+}
+
+// The slip ratio, braking, of the most force the tyre `k` gives at its load
+// and state now (the Magic Formula's peak, swept to 0.001).
+peak_kappa(r: *Rig, k: int) -> float {
+    c = vehicle.spec_corner(r.spec, k)
+    now = vehicle.wheel_tyre(r.car, k)
+    scratch = tyre.state_new(now.temperature)
+    scratch.temperature = now.temperature
+    scratch.wear = now.wear
+    load = vehicle.wheel_load(r.car, k)
+    best = 0.0
+    most = 0.0
+    x = 0.0
+    while x > 0.0 - 0.5 {
+        scratch.kappa = x
+        f = absf(tyre.force(&c.tyre, &scratch, load, 1.0, 0.0, 0.0).fx)
+        if f > most {
+            most = f
+            best = x
+        }
+        x = x - 0.001
+    }
+    return best
+}
+
+// The engine's rpm the gear asks at the rears' spin now.
+gear_rpm(r: *Rig) -> float {
+    return (vehicle.wheel_spin(r.car, 2) + vehicle.wheel_spin(r.car, 3)) * 0.5 * gear_ratio(r) * RPM_PER
+}
+
+gear_ratio(r: *Rig) -> float {
+    return (r.spec.drive.ratios as float[])[r.car.gear_index] * r.spec.drive.final_drive
+}
+
+// The run, `matched` spec_formula's rev_match and take-up as it sets them,
+// else off (the drive cut, then the clutch closed at once). `ideal` the
+// change (0..CHANGES-1) made as steady braking in its gear has it: the gear
+// in at once, the engine at its revs, no cut; -1 none. Only that change's
+// window is measured then.
+downshift_run(matched: bool, ideal: int, out: *Downshifts) {
+    s = race_spec(true, vehicle.DIFF_LIMITED)
+    if !matched {
+        s.drive.rev_match = false
+        s.drive.engage_time = 0.0
+    }
+    r = rig_of(s, MASS, vehicle.formula_inertia(), COG)
+    vehicle.set_gear(r.car, 5)
+    drive(&r, 9.0, 45.0)
+    vehicle.set_throttle(r.car, 0.0)
+    vehicle.set_brake(r.car, PEDAL)
+    saved = calloc(vehicle.STATE_FLOATS, 8)
+    i = 0
+    while i < CHANGES {
+        while vehicle.speed(r.car) > down_at(i) { tick(&r) }
+        if i == ideal {
+            vehicle.save(r.car, saved)
+            f = saved as float[]
+            f[1] = (4 - i) as float
+            f[2] = 0.0
+            f[8] = 0.0
+            f[9] = 0.0
+            vehicle.restore(r.car, saved)
+            f[0] = gear_rpm(&r) / RPM_PER
+            vehicle.restore(r.car, saved)
+        } else {
+            vehicle.set_gear(r.car, 4 - i)
+        }
+        v0 = vehicle.speed(r.car)
+        worst = 0.0
+        peak = 0.0 - 1.0
+        off = 0.0
+        cut = r.car.shift_left > 0.0
+        n = 0
+        while n < WINDOW {
+            tick(&r)
+            k = 2
+            while k < 4 {
+                kappa = vehicle.wheel(r.car, k).kappa
+                if kappa < worst {
+                    worst = kappa
+                    peak = peak_kappa(&r, k)
+                }
+                k = k + 1
+            }
+            if cut && r.car.shift_left <= 0.0 {
+                cut = false
+                off = vehicle.rpm(r.car) - gear_rpm(&r)
+            }
+            n = n + 1
+        }
+        (out.decel as float[])[i] = (v0 - vehicle.speed(r.car)) / (WINDOW as float * STEP)
+        (out.slip as float[])[i] = worst
+        (out.peak as float[])[i] = peak
+        (out.off as float[])[i] = off
+        if i == ideal { i = CHANGES } else { i = i + 1 }
+    }
+    free(saved)
+    rig_free(&r)
+}
+
+downshifts_new() -> Downshifts {
+    return Downshifts { decel: calloc(CHANGES, 8), slip: calloc(CHANGES, 8), peak: calloc(CHANGES, 8), off: calloc(CHANGES, 8) }
+}
+
+downshifts_free(d: *Downshifts) {
+    free(d.decel)
+    free(d.slip)
+    free(d.peak)
+    free(d.off)
+}
+
 main() {
     println("vehicle: a racing car on aephysics, held to its physics (#1231)")
 
@@ -372,6 +507,43 @@ main() {
     }
     check("at full pedal the wheels lock and stay locked, not chattering through zero", held && vehicle.speed(r.car) > 1.0)
     rig_free(&r)
+
+    // ── Changing down under braking (#1288) ──
+    plain = downshifts_new()
+    matched = downshifts_new()
+    steady = downshifts_new()
+    one = downshifts_new()
+    downshift_run(false, 0 - 1, &plain)
+    downshift_run(true, 0 - 1, &matched)
+    i = 0
+    while i < CHANGES {
+        downshift_run(true, i, &one)
+        (steady.decel as float[])[i] = (one.decel as float[])[i]
+        (steady.slip as float[])[i] = (one.slip as float[])[i]
+        (steady.peak as float[])[i] = (one.peak as float[])[i]
+        i = i + 1
+    }
+    within = true
+    held = true
+    slipped = false
+    i = 0
+    while i < CHANGES {
+        sd = (steady.decel as float[])[i]
+        md = (matched.decel as float[])[i]
+        println("  into gear ${3 - i} at ${down_at(i)} m/s: ${(plain.decel as float[])[i]} m/s^2 cut and closed, ${md} rev-matched, ${sd} steady in the gear")
+        println("    rear slip ${(plain.slip as float[])[i]} / ${(matched.slip as float[])[i]} / ${(steady.slip as float[])[i]}, peak ${(matched.peak as float[])[i]}; rpm off as the drive returns ${(plain.off as float[])[i]} / ${(matched.off as float[])[i]}")
+        if absf(md - sd) > 0.05 * sd { within = false }
+        if (matched.slip as float[])[i] < (matched.peak as float[])[i] { held = false }
+        if (plain.slip as float[])[i] < (plain.peak as float[])[i] { slipped = true }
+        i = i + 1
+    }
+    check("the clutch closed at once after the cut pulls a rear past its peak (what rev-matching is for)", slipped)
+    check("rev-matched, each change down brakes within 5% of steady braking in its gear", within)
+    check("and no rear passes its peak slip through a change", held)
+    downshifts_free(&plain)
+    downshifts_free(&matched)
+    downshifts_free(&steady)
+    downshifts_free(&one)
 
     // ── Determinism ──
     first = rig_new(true, vehicle.DIFF_LIMITED)

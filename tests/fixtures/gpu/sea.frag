@@ -105,6 +105,9 @@ struct Grid {
     mat4 view_projection;
     int lamp_base;
     int key_lamp;
+    int decals;
+    int decal_base;
+    int decal_words;
 };
 struct Weather {
     int fog;

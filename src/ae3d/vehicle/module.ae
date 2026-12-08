@@ -127,7 +127,7 @@ const GRAVITY = 9.81
 const SURFACES = 32                 // grounds of their own grip a car tells apart
 const WHEEL_FLOATS = 12             // a wheel's share of the saved state
 const DAMAGE_FLOATS = 5             // the car's damage beyond its wheels'
-const STATE_FLOATS = 61             // the car's own state (save, restore): 8, WHEEL_FLOATS a wheel, DAMAGE_FLOATS
+const STATE_FLOATS = 63             // the car's own state (save, restore): 10, WHEEL_FLOATS a wheel, DAMAGE_FLOATS
 
 // Damage (#1260).
 const THERMOSTAT = 90.0             // C: below it the radiator is shut
@@ -187,6 +187,8 @@ struct Drivetrain {
     final_drive: float
     efficiency: float                // of the gears and diff
     shift_time: float                // s the drive is cut while a gear changes
+    rev_match: bool                  // a downshift blips the engine to the new gear's revs, as a semi-automatic box's ECU does
+    engage_time: float               // s the clutch's capacity rises over after a change, 0 at once
     driven: int                      // DRIVE_REAR or DRIVE_FRONT
     diff: int                        // DIFF_OPEN, DIFF_LOCKED or DIFF_LIMITED
     preload: float                   // N m the limited-slip diff locks with at no torque
@@ -251,6 +253,8 @@ struct Vehicle {
     engine_spin: float               // rad/s
     gear_index: int
     shift_left: float
+    engage_left: float               // s of the clutch's take-up left after a change
+    matching: bool                   // a downshift's blip still raising the engine to the gear's revs
     throttle: float
     brake: float
     steer: float
@@ -398,6 +402,13 @@ spec_formula() -> *VehicleSpec {
     s.drive.clutch = 1200.0
     s.drive.launch_rpm = 8000.0
     s.drive.shift_time = 0.05
+    // A semi-automatic box: the ECU blips the downshifts, and the clutch
+    // takes up over 0.05 s, the least that holds each change down under
+    // threshold braking within 1% of steady braking in its gear
+    // (test_vehicle; the blip alone falls 4% short into first, longer
+    // take-ups change nothing).
+    s.drive.rev_match = true
+    s.drive.engage_time = 0.05
     s.drive.diff = DIFF_LIMITED
     s.drive.preload = 50.0
     s.drive.power_lock = 0.4
@@ -784,11 +795,16 @@ set_clutch(v: *Vehicle, c: float) { v.clutch = clamp(c, 0.0, 1.0) }
 set_wing(v: *Vehicle, w: float) { v.wing = clamp(w, 0.0, 4.0) }
 
 // Gear `g` (0 reverse, 1 neutral, 2 first...): the drive cut for the
-// shift's time.
+// shift's time, then the clutch taking up over the spec's engage_time. With
+// the spec's rev_match, a change down between forward gears blips the
+// engine toward the new gear's revs through the cut and the take-up (#1288).
 set_gear(v: *Vehicle, g: int) {
     if g < 0 || g >= v.spec.drive.gears || g == v.gear_index { return }
+    down = g >= 2 && g < v.gear_index
     v.gear_index = g
     v.shift_left = v.spec.drive.shift_time
+    v.engage_left = v.spec.drive.engage_time
+    v.matching = down && v.spec.drive.rev_match
 }
 
 // The grip of the ground whose user material is `material` (1 the dry
@@ -873,10 +889,13 @@ save(v: *Vehicle, out: ptr) {
     f[5] = v.steer
     f[6] = v.clutch
     f[7] = v.wing
+    f[8] = v.engage_left
+    f[9] = 0.0
+    if v.matching { f[9] = 1.0 }
     k = 0
     while k < WHEELS {
         w = wheel_of(v, k)
-        at = 8 + k * WHEEL_FLOATS
+        at = 10 + k * WHEEL_FLOATS
         f[at] = w.spin
         f[at + 1] = w.angle
         f[at + 2] = w.state.kappa
@@ -891,7 +910,7 @@ save(v: *Vehicle, out: ptr) {
         f[at + 11] = leak(v, k)
         k = k + 1
     }
-    at = 8 + WHEELS * WHEEL_FLOATS
+    at = 10 + WHEELS * WHEEL_FLOATS
     f[at] = v.aero_front
     f[at + 1] = v.aero_rear
     f[at + 2] = v.engine_health
@@ -909,10 +928,12 @@ restore(v: *Vehicle, from: ptr) {
     v.steer = f[5]
     v.clutch = f[6]
     v.wing = f[7]
+    v.engage_left = f[8]
+    v.matching = f[9] > 0.5
     k = 0
     while k < WHEELS {
         w = wheel_of(v, k)
-        at = 8 + k * WHEEL_FLOATS
+        at = 10 + k * WHEEL_FLOATS
         w.spin = f[at]
         w.angle = f[at + 1]
         w.state.kappa = f[at + 2]
@@ -927,7 +948,7 @@ restore(v: *Vehicle, from: ptr) {
         set_leak(v, k, f[at + 11])
         k = k + 1
     }
-    at = 8 + WHEELS * WHEEL_FLOATS
+    at = 10 + WHEELS * WHEEL_FLOATS
     v.aero_front = f[at]
     v.aero_rear = f[at + 1]
     v.engine_health = f[at + 2]
@@ -961,6 +982,11 @@ engine_torque(v: *Vehicle) -> float {
     d = &v.spec.drive
     r = v.engine_spin * RPM
     throttle = v.throttle * traction_share(v)
+    // A downshift's blip: full throttle while the engine is below the
+    // gear's revs at the driven wheels' speed. Engine-side torque: through
+    // the cut nothing of it reaches the wheels, and in the take-up it
+    // closes the gap the clutch would otherwise pull from the axle.
+    if v.matching && v.engine_spin < gear_spin(v) { throttle = 1.0 }
     if r < d.idle {
         // The idle's governor: enough throttle to hold idle, as an engine's does.
         hold = (d.idle - r) / 200.0
@@ -1005,6 +1031,23 @@ traction_share(v: *Vehicle) -> float {
         k = k + 1
     }
     return clamp((2.0 * d.traction - slip) / d.traction, 0.0, 1.0)
+}
+
+// The engine's speed (rad/s) the gear asks at the driven wheels' mean spin.
+gear_spin(v: *Vehicle) -> float {
+    left = 2
+    if v.spec.drive.driven == DRIVE_FRONT { left = 0 }
+    return overall_ratio(v) * 0.5 * (wheel_of(v, left).spin + wheel_of(v, left + 1).spin)
+}
+
+// The share of the clutch's capacity the take-up after a change gives:
+// none while the drive is cut, then a smoothstep to all of it over the
+// spec's engage_time.
+take_up(v: *Vehicle) -> float {
+    e = v.spec.drive.engage_time
+    if e <= 0.0 || v.engage_left <= 0.0 { return 1.0 }
+    x = clamp(1.0 - v.engage_left / e, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
 }
 
 // The overall ratio from the engine to the driven wheels' mean, 0 in neutral.
@@ -1239,7 +1282,12 @@ step(v: *Vehicle, dt: float) {
         w.reading.alpha = w.state.alpha
         k = k + 1
     }
-    if v.shift_left > 0.0 { v.shift_left = v.shift_left - dt }
+    if v.shift_left > 0.0 {
+        v.shift_left = v.shift_left - dt
+    } else if v.engage_left > 0.0 {
+        v.engage_left = v.engage_left - dt
+        if v.engage_left <= 0.0 { v.matching = false }
+    }
 
     // The tyres' leaks, and the engine's coolant.
     k = 0
@@ -1308,6 +1356,8 @@ wheels_substep(v: *Vehicle, h: float) {
     // The engine's own torque.
     v.engine_spin = v.engine_spin + engine_torque(v) * h / d.inertia
     if v.engine_spin < 0.0 { v.engine_spin = 0.0 }
+    // The blip ends once the engine has the gear's revs.
+    if v.matching && v.engine_spin >= gear_spin(v) { v.matching = false }
 
     // The couplings, by sequential impulses.
     ratio = overall_ratio(v)
@@ -1322,7 +1372,7 @@ wheels_substep(v: *Vehicle, h: float) {
     wr = wheel_of(v, right)
     il = spec_corner(s, left).inertia
     ir = spec_corner(s, right).inertia
-    clutch_most = d.clutch * v.clutch * bite(v) * h
+    clutch_most = d.clutch * v.clutch * bite(v) * take_up(v) * h
     clutch_total = 0.0
     diff_total = 0.0
     brake_totals = v.brake_totals as float[]
