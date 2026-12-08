@@ -132,6 +132,132 @@ nearer than the distance plays the near clip, further off the far one.
   rain (0.2 centred); its near thunder at 0.6 and far at 0.3 play as 0.424
   and 0.212 over their volumes.
 
+## An engine from its recording
+
+A synthesised engine sounds like a synthesiser. `ae3d.enginevoice` (#1262)
+plays a real one: give it a recording of the engine revving and a track of
+its revs through that recording, and it plays the engine at whatever revs a
+car asks for, as it drives.
+
+![The voice swept from 5000 to 11000 rpm over four seconds: each harmonic of the engine is a bright line rising with the revs, and the dashed line along each is where the revs asked put it.](images/engine-voice.png)
+
+*Four seconds of the voice, revs swept from 5000 to 11000 rpm, as a
+spectrogram: time across, 0 to 2400 Hz up, 60 dB of level from ink to
+white. The dashes are the revs asked, at the sound's order and its
+harmonics; the voice's harmonics lie on them. The recording is the test's
+own, made with known revs (`AE3D_VOICE_PICTURE=file.png
+./build/test_engine_voice` draws it).*
+
+```aether
+v = enginevoice.voice_new(samples, frames, 44100, times, rpms, clears, points, 2.5)
+car.sound_recorded(c, 10, v, null, 44100)    // the car's engine, from now on
+```
+
+The track is a pitch tracker's output: times, revs, and how clear the pitch
+was there (0 to 1). `order` (2.5 above) is how often the sound repeats a
+revolution: a four stroke V10 heard from one bank. A car plays the voice
+through a stream source (`audio.source_stream`), kept 50 ms ahead, its load
+crossfading an on-load and an off-load voice at equal power over 80 ms
+(`sound_load` says where it is). Reading the track from a recording is the
+game's tool; the engine knows no game.
+
+How it plays, and why:
+
+- **The recording's own sound, running on.** One engine cycle looped is a
+  buzz; stretches pulled from all over the recording every 23 ms are a
+  rattle, their timbre moving at 43 Hz, which the ear hears as roughness
+  (Zwicker and Fastl). So the voice reads one *pull* (a run of clear,
+  climbing track points) where its revs are, each stretch read faster or
+  slower by the revs wanted over the revs there.
+- **In time with the revs.** A stretch is pitched to the revs asked at
+  its middle, where it is heard, not at its start: pitched as it starts,
+  a sweep lagged the revs by 23 ms and came out 0.5% flat.
+- **Joined without a seam.** Stretches of 46 ms overlap by half. A fresh
+  start is placed where its waveform best continues what is out (WSOLA,
+  Verhelst and Roelands 1993), and every overlap is crossfaded keeping its
+  power, a² + b² + 2ρab = 1 with ρ measured (Fink, Holters and Zölzer,
+  DAFx 2016). Hann fades alone dip two stretches' noise 3 dB each time.
+- **Steady revs never loop.** A car holds its revs all the time, and a held
+  stretch would loop. The voice reads on at the recording's pace, its pitch
+  brought to the revs, until the revs it reads stray 4% off; then it jumps
+  to a pull holding the revs, chosen and entered at random (seeded, so a
+  replay is exact), the jump blended over 93 ms.
+
+`tests/test_engine_voice.ae` makes a recording whose revs are known (three
+pulls with gear changes, ten harmonics and noise) and holds the voice to:
+
+| Check | Measured |
+|---|---|
+| Played at the recording's own revs through a pull | each 46 ms window matches the recording at 0.9996, its level 0.995 of the recording's |
+| Swept 5000 to 11000 rpm in 4 s: the pitch heard against the revs asked | 0.10% off in the middle, 0.22% at worst |
+| Held at 7500 rpm for 6 s: the pitch | 0.33% off in the middle, every window within 1% |
+| Held: anything repeating (the level's autocorrelation, 0.05 to 1 s) | 0.20, where a 0.3 s loop reads 0.99 |
+| Held: the level moving at the 43 Hz step rate | 0.87% of its movement (bound 1%; the recording's own 0.58%) |
+| Roughness (level movement at 20 to 100 Hz) | swept 0.12, held 0.15; the recording 0.17 |
+| Clicks and gaps | largest sample step 0.20 (the recording's 0.24); quietest 5 ms 0.80 of the middle |
+| Through a headless mix's stream source | no underrun |
+| Cost | 6.1 ms of work a second of voice |
+
+### Loop banks
+
+The other way racing games build an engine is FMOD's and Wwise's engine
+templates: loops recorded on a dyno at a ladder of steady revs, on load and
+off. `enginevoice.Bank` holds them; the two loops either side of the revs
+play, each pitched by the revs over its own, crossfaded at equal power by
+where the revs lie between theirs on a log scale, so the blend is even in
+pitch. A silent loop keeps its place and comes back mid-loop.
+
+```aether
+b = enginevoice.bank_new(44100)
+enginevoice.bank_add(b, on_4000, frames, 4000.0, true)   // ...a loop a rung, on load
+enginevoice.bank_add(b, off_6000, frames, 6000.0, false) // and off load
+car.sound_bank(c, 10, b, 44100)
+```
+
+A loop must be cut to loop, a whole number of cycles, as a dyno loop is
+delivered; the bank does not hide a seam. Three loops at 4000, 7000 and
+10000 rpm ramped from 4500 to 9500 rpm in 4 s: the pitch 0.08% off the revs
+in the middle, 0.17% at worst; the largest sample step 0.23 against the
+loops' own 0.22; the quietest 5 ms 0.80 of the middle.
+
+### Levels
+
+A recording's level is its own, so the car brings a recorded engine (its
+pulls' middle level, `enginevoice.voice_level`, or a bank's on-load level)
+to the made engine's at full throttle. The wind is set against it: 25 dB
+under the engine at full throttle at 300 km/h through the air, rising with
+the cube of the speed (aerodynamic noise is a dipole's, its power with the
+sixth power of speed). A 1990s V10 measured 126 to 140 dB trackside; a road
+car's aerodynamic pass-by noise overtakes its tyres' near 130 km/h and gains
+7.5 to 11 dB to 200 km/h. The wind follows the chassis's whole speed through
+the air, eased over 0.1 s: read along the nose each step, a shift's jolt
+stepped it, 2 ms clicks at 5 to 27 times the engine's level, and set 21 dB
+over a recording it made the mix a noise loop (Paddock, both).
+`car.sound_levels(c, engine, squeal, wind)` rebalances them (each 1 as
+made), for an onboard camera say. The squeal follows the
+tyres' slide through an envelope, rising with a 15 ms time constant and
+falling with 120 ms (`car.squeal_heard`): set straight from each step's
+slip, a few milliseconds of rear slip at a shift switched it fully on and
+off, a click at every upshift that Paddock measured at 0.3 to 0.6 against
+the engine's 0.02.
+
+### Shifts, the limiter and backfires
+
+The car reads three events from the vehicle's own state each step and
+counts them (`car.engine_events`); given a sound (`car.sound_event(c,
+car.SHIFT, source)`) it plays it from its start:
+- **SHIFT:** the gear changed.
+- **LIMITER:** the revs reached the limiter with the throttle open, once
+  until they fall back off it.
+- **BACKFIRE:** the throttle open past 0.7 snapped under 0.15 in one step at
+  60% of the limiter's revs or more.
+
+While a gear changes and while the limiter cuts the fuel, the recorded
+engine is heard off load, as a real one is. `tests/test_car` drives a
+formula car flat out in first to its 13800 rpm limiter, changes up and
+snaps the throttle shut: one limiter cut, one shift, one backfire, and no
+event before its cause.
+
 ## In the editor
 
 `audio.register_kind()` makes **Audio Source** a component kind (#567).
@@ -157,4 +283,5 @@ and its fields in the file.
 
 ## Not yet
 
-OGG Vorbis is aether#2364.
+OGG Vorbis is aether#2364; until then a game decodes its engine recordings
+itself and hands `voice_new` the samples.
