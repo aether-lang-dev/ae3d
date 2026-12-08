@@ -65,6 +65,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 **Physics** ([docs](docs/physics.md))
 - [aephysics](https://github.com/aether-lang-dev/aephysics), a rigid body engine on Box3D's design written in Aether: hulls, meshes, every joint, ragdolls that wear a skinned figure, vehicles, continuous collision, and a parallel step identical to the bit at any thread count.
 - A character controller over kerbs, stairs and slopes: 10,000 random moves through the street end no deeper than the solver's 5 mm slop.
+- Racing cars on Pacejka tyres that heat and wear, with a drivetrain, aero and a tyre spring in the ride: a wheel hops at 23.345 Hz where its springs and mass give 23.337, and over a measured class A road the chassis shakes within 6% of a pitch-plane car's model ([racing cars](docs/physics.md#racing-cars)).
 
 **Crowds and navigation** ([docs](docs/crowds.md))
 - Walk cycles baked into pose banks, every instance posed on the GPU from its own phase, in three tiers by distance down to lit impostors, sorted and drawn indirect on the device.
