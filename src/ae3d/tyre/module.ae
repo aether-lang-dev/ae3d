@@ -53,12 +53,26 @@
 // Grip scales by the window the compound works in, 1 - window (T - T_best)^2
 // (no lower than cold_grip), and by what is left of the tread, 1 -
 // wear_loss W.
+//
+// A racing tyre's heat (West and Limebeer 2022, Vehicle System Dynamics 60;
+// Farroni et al. 2014): a second node, the carcass, under the tread. It
+// conducts to the tread (G (T_c - T_t), G = p3 pi D W) and takes the heat
+// of its own flexing as it rolls, slid or not (Q2 = flex |u| (kx |Fx| + ky
+// |Fy| + kz |Fz|)), so it is the store that keeps a raced tread in its
+// window down a straight. The tread cools by forced convection over its
+// face less the patch (their eq. 10: h = (K / L) 0.0239 (u L / nu)^0.805,
+// L = 1 / (1/D + 1/W), the air's K and nu at the film temperature from
+// Incropera's Table A.4) and by conduction into the track over the patch's
+// adhering share (their eqs. 12 to 14, the patch Wp long by 0.056 Fz^0.7,
+// Fz in kN). Every one of these is off at zero, and a model with none of
+// them is the one-node tyre above to the bit (model_passenger).
 
 import std.math
 
 exports (
     TyreModel, TyreState, TyreForce, Slips,
-    model_passenger, state_new, reset, grip, slip_targets, relax, force, heat, set_temperature, set_wear,
+    model_passenger, state_new, reset, grip, slip_targets, relax, force, heat, heat_rolling, set_temperature,
+    set_carcass_temperature, set_wear, air_conductivity, air_viscosity, patch_length,
     LOW_SPEED
 )
 
@@ -111,6 +125,30 @@ struct TyreModel {
     // Wear: per joule of slip, and the grip a worn-out tread loses.
     wear_rate: float
     wear_loss: float
+    // A racing tyre's heat (all zero for a one-node tyre). The carcass's
+    // heat capacity (J/K) and its conductance to the tread (W/K, p3 pi D W).
+    carcass_capacity: float
+    carcass_conductance: float
+    // The flexing heat per newton and m/s (p2 m_c / D) and the weights of
+    // the forces along, across and down (k1, k2, k3).
+    flex: float
+    flex_x: float
+    flex_y: float
+    flex_z: float
+    // Forced convection: the tread's outer face (m^2, the patch is taken
+    // off it) and the length the air runs over (m, 1 / (1/D + 1/W)).
+    air_area: float
+    air_length: float
+    // Conduction into the track (W/(m^2 K)) over the patch, its width (m),
+    // its length's coefficient (m at 1 kN, growing as the load^0.7), and
+    // the patch's adhering share at no slip, at `adhesion_angle` (rad) of
+    // slip and past it.
+    road_conductance: float
+    patch_width: float
+    patch_coeff: float
+    adhesion_still: float
+    adhesion_slid: float
+    adhesion_angle: float
 }
 
 // What a tyre is now: its lagged slips, its tread's temperature (C) and
@@ -120,6 +158,7 @@ struct TyreState {
     alpha: float
     temperature: float
     wear: float
+    carcass: float                   // C, the carcass's temperature (follows the tread on a one-node tyre)
 }
 
 // The slips a contact's motion asks for.
@@ -152,12 +191,15 @@ model_passenger() -> TyreModel {
         rolling: 0.012,
         heat_share: 0.1, heat_capacity: 9000.0, cool_still: 6.0, cool_speed: 1.2,
         best_temperature: 85.0, window: 0.00012, cold_grip: 0.75,
-        wear_rate: 0.000000002, wear_loss: 0.25
+        wear_rate: 0.000000002, wear_loss: 0.25,
+        carcass_capacity: 0.0, carcass_conductance: 0.0, flex: 0.0, flex_x: 0.0, flex_y: 0.0, flex_z: 0.0,
+        air_area: 0.0, air_length: 0.0, road_conductance: 0.0, patch_width: 0.0, patch_coeff: 0.0,
+        adhesion_still: 0.0, adhesion_slid: 0.0, adhesion_angle: 0.0
     }
 }
 
 state_new(temperature: float) -> TyreState {
-    return TyreState { kappa: 0.0, alpha: 0.0, temperature: temperature, wear: 0.0 }
+    return TyreState { kappa: 0.0, alpha: 0.0, temperature: temperature, wear: 0.0, carcass: temperature }
 }
 
 reset(s: *TyreState) {
@@ -165,7 +207,14 @@ reset(s: *TyreState) {
     s.alpha = 0.0
 }
 
-set_temperature(s: *TyreState, celsius: float) { s.temperature = celsius }
+// Seeds the tread and the carcass at one temperature (a tyre off its blanket).
+set_temperature(s: *TyreState, celsius: float) {
+    s.temperature = celsius
+    s.carcass = celsius
+}
+
+// Seeds the carcass alone.
+set_carcass_temperature(s: *TyreState, celsius: float) { s.carcass = celsius }
 
 set_wear(s: *TyreState, wear: float) {
     s.wear = wear
@@ -286,12 +335,83 @@ force(m: *TyreModel, s: *TyreState, fz: float, surface: float, slip_x: float, sl
 }
 
 // The tread's heat and wear over `dt` from the power its slip dissipated,
-// running at `speed` m/s through air at `air` C.
+// running at `speed` m/s through air at `air` C: heat_rolling with no
+// forces and the track at the air's temperature.
 heat(m: *TyreModel, s: *TyreState, slip_power: float, speed: float, air: float, dt: float) {
+    heat_rolling(m, s, slip_power, 0.0, 0.0, 0.0, 0.0, speed, air, air, dt)
+}
+
+// Incropera's Table A.4 (air at 1 atm), 250 to 450 K, linear between its
+// rows and held at its ends: the thermal conductivity (W/(m K)) and the
+// kinematic viscosity (m^2/s) at `kelvin`.
+air_row(kelvin: float, r0: float, r1: float, r2: float, r3: float, r4: float) -> float {
+    x = (kelvin - 250.0) / 50.0
+    if x <= 0.0 { return r0 }
+    if x >= 4.0 { return r4 }
+    if x < 1.0 { return r0 + (r1 - r0) * x }
+    if x < 2.0 { return r1 + (r2 - r1) * (x - 1.0) }
+    if x < 3.0 { return r2 + (r3 - r2) * (x - 2.0) }
+    return r3 + (r4 - r3) * (x - 3.0)
+}
+
+air_conductivity(kelvin: float) -> float { return air_row(kelvin, 0.0223, 0.0263, 0.0300, 0.0338, 0.0373) }
+air_viscosity(kelvin: float) -> float { return air_row(kelvin, 0.00001144, 0.00001589, 0.00002092, 0.00002641, 0.00003239) }
+
+// The contact patch's length (m) at the load `fz` (N).
+patch_length(m: *TyreModel, fz: float) -> float {
+    if fz <= 0.0 || m.patch_coeff <= 0.0 { return 0.0 }
+    return m.patch_coeff * math.exp(0.7 * math.log(fz / 1000.0))
+}
+
+// The tread's and the carcass's heat and the tread's wear over `dt`: the
+// slip's power `slip_power` (W), the forces `fx`, `fy` and the load `fz`
+// (N) the tyre carries, its slip angle `alpha` (rad), rolling at `speed`
+// m/s through air at `air` C on a track at `track` C.
+heat_rolling(m: *TyreModel, s: *TyreState, slip_power: float, fx: float, fy: float, fz: float, alpha: float,
+             speed: float, air: float, track: float, dt: float) {
     v = speed
     if v < 0.0 { v = 0.0 - v }
     cooling = (m.cool_still + m.cool_speed * v) * (s.temperature - air)
-    s.temperature = s.temperature + (m.heat_share * slip_power - cooling) * dt / m.heat_capacity
+    q = m.heat_share * slip_power - cooling
+    // The flexing heat, into the carcass (into the tread on a one-node tyre).
+    flexing = 0.0
+    if m.flex > 0.0 {
+        flexing = m.flex * v * (m.flex_x * absf(fx) + m.flex_y * absf(fy) + m.flex_z * absf(fz))
+    }
+    patch = 0.0
+    if m.patch_width > 0.0 { patch = m.patch_width * patch_length(m, fz) }
+    if m.air_area > 0.0 && v > 0.0 {
+        kelvin = 0.5 * (s.temperature + air) + 273.15
+        nu = air_viscosity(kelvin)
+        reynolds = v * m.air_length / nu
+        h = air_conductivity(kelvin) / m.air_length * 0.0239 * math.exp(0.805 * math.log(reynolds))
+        face = m.air_area - patch
+        if face < 0.0 { face = 0.0 }
+        q = q - h * face * (s.temperature - air)
+    }
+    if m.road_conductance > 0.0 && patch > 0.0 {
+        share = m.adhesion_still
+        if m.adhesion_angle > 0.0 {
+            t = absf(alpha) / m.adhesion_angle
+            if t > 1.0 { t = 1.0 }
+            share = m.adhesion_still + (m.adhesion_slid - m.adhesion_still) * t
+        }
+        q = q - m.road_conductance * patch * share * (s.temperature - track)
+    }
+    if m.carcass_capacity > 0.0 {
+        across = m.carcass_conductance * (s.carcass - s.temperature)
+        s.carcass = s.carcass + (flexing - across) * dt / m.carcass_capacity
+        q = q + across
+    } else {
+        q = q + flexing
+    }
+    s.temperature = s.temperature + q * dt / m.heat_capacity
+    if m.carcass_capacity <= 0.0 { s.carcass = s.temperature }
     s.wear = s.wear + m.wear_rate * slip_power * dt
     if s.wear > 1.0 { s.wear = 1.0 }
+}
+
+absf(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
 }
