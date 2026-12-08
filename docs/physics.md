@@ -363,6 +363,9 @@ not bodies at all but a model each, stepped with the world.
   takes the forces, load and slip angle; `heat` is the same with none.
   `set_temperature` seeds both nodes, `set_carcass_temperature` the
   carcass alone.
+  Eq. 5's forces are in kN (`flex` = p2 m_c / D / 1000 per N): in N the
+  flexing heat would pass the rolling resistance's whole work many times
+  over.
 - **The car** (`ae3d.vehicle`): a ray down each strut finds the road under
   the wheel; springs and two-rate dampers with bump stops, anti-roll
   bars, roll centres that move the lateral force's height, Ackermann
@@ -411,7 +414,13 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
   10 kW slip step at rest lifts the front super-soft's tread 5.25 K in the
   first second and its carcass 0.025 K, the pair relaxing over 7.7 s
   and matching the two-mass closed form to 4 digits after 60 s, every
-  joule accounted for;
+  joule accounted for; on a lap of a game car's duty
+  (`tests/fixtures/tyre/duty_class_a.csv`, 71.6 s, looped 24 times) the
+  super-softs' carcasses swing 0.3 to 0.5 K while their treads swing 10.5
+  to 13.7 K, heating in every sample past 15 kW of slip, where a lumped
+  one-node tyre swings 1.2 K. That car settles its treads at 40 to 49 C:
+  it averages 2.3 kW of slip a front tyre, where holding 97 C takes about
+  7.5 kW, so the paper's constants are a fit to its car, not every car's;
 - at rest the wheels carry the car's weight, split as its centre of
   mass sits; flat out in sixth it settles at 84.84 m/s where the power
   balance says 85.17; the downforce is ½ρC_LAv² to the newton; on a

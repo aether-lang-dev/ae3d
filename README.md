@@ -64,6 +64,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 
 **Physics** ([docs](docs/physics.md))
 - [aephysics](https://github.com/aether-lang-dev/aephysics), a rigid body engine on Box3D's design written in Aether: hulls, meshes, every joint, ragdolls that wear a skinned figure, vehicles, continuous collision, and a parallel step identical to the bit at any thread count.
+- Racing tyres that heat as two bodies, a tread over a carcass that stores the heat of its flexing (West and Limebeer 2022), so a hard stop or a fast corner shows in the tread while the carcass barely moves.
 - A character controller over kerbs, stairs and slopes: 10,000 random moves through the street end no deeper than the solver's 5 mm slop.
 
 **Crowds and navigation** ([docs](docs/crowds.md))
