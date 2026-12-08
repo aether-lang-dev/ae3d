@@ -1,0 +1,466 @@
+// What a crash does to how the car drives (#1260), on ae3d.vehicle's
+// open-wheel car, each check against what the damage's own numbers say:
+//
+//   - a front wheel toed by an angle pulls the car as steering both front
+//     wheels by half of it does, to the toed wheel's side;
+//   - camber on a front wheel pulls toward its lean, a strut bent short
+//     drops its corner;
+//   - with the rear wing gone, the fastest speed it holds a 120 m bend at
+//     falls to what the downforce left gives, by the steady state of each
+//     axle's grip, mu (W + D) = m_axle v^2 / R, calibrated on the whole car;
+//   - an engine at half health makes half its power from its peak torque
+//     up, on the dyno and at the driven wheels, and revs less far;
+//   - a punctured tyre is flat in the seconds its leak says, and the car
+//     pulls to it;
+//   - a broken radiator lets the coolant past OVERHEAT at full power, and
+//     the engine loses health, where a sound one holds it at the thermostat;
+//   - repaired, the car drives as new to the bit, and the damage is saved
+//     and restored with the rest of its state.
+
+import aephysics.math
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.hull
+import aephysics.shape
+import ae3d.vehicle
+import ae3d.vehicle (Vehicle, VehicleSpec, Corner)
+import ae3d.tyre
+extern exit(code: int)
+extern sin(x: float) -> float
+extern atan(x: float) -> float
+extern asin(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern cos(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const HZ = 400.0
+const STEP = 0.0025
+// spec_formula's car, as its doc gives it.
+const MASS = 600.0
+const WHEELBASE = 2.95
+const FRONT_SHARE = 0.45             // of the weight on the front axle
+const COG = 0.30                     // m up from the ground
+const RADIUS = 0.33
+const WHEEL_INERTIA = 1.2
+const G = 9.81
+
+var g_failures = 0
+var g_checks = 0
+var g_trace = false
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+
+struct Rig {
+    world: WorldId
+    body: BodyId
+    spec: *VehicleSpec
+    car: *Vehicle
+    ground: *HullData                // the ground's shape, the caller's to free after the world
+}
+
+// Behind the centre of mass, the front axle's distance a and the rear's b.
+axle_a() -> float { return WHEELBASE * (1.0 - FRONT_SHARE) }
+axle_b() -> float { return WHEELBASE * FRONT_SHARE }
+
+// ae3d.vehicle's open-wheel car, `aero` false taking its wings off so a
+// check sees the tyres alone, its diff `diff`, driven as a driver would:
+// traction control on, not spinning the rears up.
+race_spec(aero: bool, diff: int) -> *VehicleSpec {
+    s = vehicle.spec_formula()
+    if !aero {
+        s.aero.lift_front = 0.0
+        s.aero.lift_rear = 0.0
+    }
+    s.drive.diff = diff
+    s.drive.traction = 0.12
+    return s
+}
+
+// A flat world as far as the car will go, gravity at g, and the car on it.
+rig_new(aero: bool, diff: int) -> Rig {
+    return rig_of(race_spec(aero, diff), MASS, vehicle.formula_inertia(), COG)
+}
+
+// A flat world, gravity at g, and the car `s` on it: its whole `mass`, its
+// principal moments, its centre of mass `height` up.
+rig_of(s: *VehicleSpec, mass: float, m: Vec3, height: float) -> Rig {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - G, 0.0)
+    world = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    ground = dynamics.create_body(world, &gdef)
+    sdef = dynamics.default_shape_def()
+    ground_hull = hull.make_box_hull(10000.0, 1.0, 10000.0)
+    _g = dynamics.create_hull_shape(ground, &sdef, ground_hull)
+    cdef = dynamics.default_body_def()
+    cdef.kind = dynamics.BODY_DYNAMIC
+    cdef.position = math.vec3(0.0, height + 0.01, 0.0)
+    cdef.enable_sleep = false
+    body = dynamics.create_body(world, &cdef)
+    inertia = Matrix3 { cx: math.vec3(m.x, 0.0, 0.0), cy: math.vec3(0.0, m.y, 0.0), cz: math.vec3(0.0, 0.0, m.z) }
+    dynamics.body_set_mass_data(body, MassData { mass: mass, center: math.vec3_zero(), inertia: inertia })
+    car = vehicle.vehicle_new(world, body, s)
+    // The tyres at their working temperature, as after an out lap: the
+    // checks see their full grip.
+    k = 0
+    while k < 4 {
+        tyre.set_temperature(vehicle.wheel_tyre(car, k), vehicle.spec_corner(s, k).tyre.best_temperature)
+        k = k + 1
+    }
+    return Rig { world: world, body: body, spec: s, car: car, ground: ground_hull }
+}
+
+rig_free(r: *Rig) {
+    vehicle.vehicle_free(r.car)
+    vehicle.spec_free(r.spec)
+    dynamics.destroy_world(r.world)
+    hull.destroy_hull(r.ground)
+}
+
+tick(r: *Rig) {
+    vehicle.step(r.car, STEP)
+    physics_world.step(r.world, STEP, 1)
+}
+
+// Steps for `seconds`, the throttle holding `target` m/s (a PI governor,
+// its integral held while the throttle is pinned, so it does not wind up
+// and overshoot), 0 target none.
+drive(r: *Rig, seconds: float, target: float) {
+    n = (seconds * HZ) as int
+    integral = 0.0
+    i = 0
+    while i < n {
+        if target > 0.0 {
+            err = target - vehicle.speed(r.car)
+            out = 0.15 * err + 0.05 * (integral + err * STEP)
+            if out > 0.0 && out < 1.0 { integral = integral + err * STEP }
+            vehicle.set_throttle(r.car, 0.15 * err + 0.05 * integral)
+        }
+        tick(r)
+        i = i + 1
+    }
+}
+
+
+// The car's heading off -z, rad, positive to the left.
+heading(r: *Rig) -> float {
+    q = dynamics.body_get_rotation(r.body)
+    ahead = math.rotate_vector(q, math.vec3(0.0, 0.0, 0.0 - 1.0))
+    return atan2(0.0 - ahead.x, 0.0 - ahead.z)
+}
+
+// `seconds` at `speed` with the wheel straight: where it went across (x)
+// and its heading.
+straight(r: *Rig, speed: float, seconds: float) -> Vec3 {
+    vehicle.set_gear(r.car, 4)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - speed))
+    drive(r, seconds, speed)
+    p = dynamics.body_get_position(r.body)
+    return math.vec3(p.x, heading(r), p.z)
+}
+
+pulls() {
+    println("a bent wheel pulls")
+    toe = 0.01745                    // a degree
+    a = rig_new(true, vehicle.DIFF_LIMITED)
+    vehicle.set_toe(a.car, 0, toe)
+    ta = straight(&a, 20.0, 4.0)
+    b = rig_new(true, vehicle.DIFF_LIMITED)
+    vehicle.set_steer(b.car, (toe * 0.5) / b.spec.max_steer)
+    tb = straight(&b, 20.0, 4.0)
+    c = rig_new(true, vehicle.DIFF_LIMITED)
+    tc = straight(&c, 20.0, 4.0)
+    println("  4 s at 20 m/s: toed a degree, heading ${ta.y} rad, ${ta.x} m across; both steered half a degree, ${tb.y} rad; true, ${tc.y} rad")
+    check("a front wheel toed left, the car pulls left with the wheel straight", ta.y > 0.02 && ta.x < 0.0 - 0.5)
+    check("as much as its toe says: as both front wheels steered half of it, within 10%", absf(ta.y - tb.y) < 0.1 * absf(tb.y))
+    check("a true car runs straight (${tc.y} rad)", absf(tc.y) < 0.001)
+    rig_free(&a)
+    rig_free(&b)
+    rig_free(&c)
+
+    d = rig_new(true, vehicle.DIFF_LIMITED)
+    vehicle.set_camber(d.car, 0, 0.0524)     // three degrees, top to the left
+    td = straight(&d, 20.0, 4.0)
+    check("a front wheel leaning left pulls left (${td.y} rad)", td.y > 0.001)
+    rig_free(&d)
+
+    e = rig_new(true, vehicle.DIFF_LIMITED)
+    drive(&e, 2.0, 0.0)
+    level = dynamics.body_get_position(e.body).y
+    vehicle.set_strut(e.car, 0, 0.0 - 0.02)
+    drive(&e, 2.0, 0.0)
+    q = dynamics.body_get_rotation(e.body)
+    right = math.rotate_vector(q, math.vec3(1.0, 0.0, 0.0))
+    check("a front left strut bent 2 cm short drops that corner: the car leans left (${right.y})", right.y > 0.001)
+    rig_free(&e)
+}
+
+// The fastest speed the car holds a bend of radius `radius` at, the speed
+// rising slowly: steered onto the circle about the origin by pure pursuit,
+// the fastest it went before it ran 1.5 m off the line or slid.
+bend_speed(aero_rear: float, radius: float) -> float {
+    r = rig_new(true, vehicle.DIFF_LIMITED)
+    vehicle.set_aero(r.car, 1.0, aero_rear)
+    // On the circle at (radius, 0), heading -z: the bend turns left.
+    dynamics.body_set_transform(r.body, math.vec3(radius, COG + 0.01, 0.0), math.quat_identity())
+    // From first gear's idle speed, rising half a metre a second each second.
+    start = 12.0
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - start))
+    // Second gear: 12 to 46 m/s with no shift, whose cut would unsettle it.
+    vehicle.set_gear(r.car, 3)
+    wheelbase = WHEELBASE
+    integral = 0.0
+    lost = 0.0
+    held = 0.0
+    t = 0.0
+    while t < 120.0 && lost == 0.0 {
+        target = start + 0.5 * t
+        p = dynamics.body_get_position(r.body)
+        out = math.sqrt_float(p.x * p.x + p.z * p.z)
+        // Lost when it runs wide of the line or slides: its velocity more
+        // than 4 degrees off its heading.
+        q0 = dynamics.body_get_rotation(r.body)
+        local = math.rotate_vector(math.conjugate(q0), dynamics.body_get_linear_velocity(r.body))
+        slide = atan(absf(local.x) / (absf(local.z) + 0.1))
+        if out > radius + 1.5 || out < radius - 1.5 || slide > 0.07 {
+            lost = held
+        } else if vehicle.speed(r.car) > held {
+            held = vehicle.speed(r.car)
+        }
+        if g_trace && (t * 4.0) as int != ((t - STEP) * 4.0) as int { println("    t ${t} v ${vehicle.speed(r.car)} r ${out} gear ${vehicle.gear(r.car)} rpm ${vehicle.rpm(r.car)} steer ${vehicle.wheel(r.car, 0).steer} k2 ${vehicle.wheel(r.car, 2).kappa} k3 ${vehicle.wheel(r.car, 3).kappa} load2 ${vehicle.wheel(r.car, 2).load} target ${start + 0.5 * t} integral ${integral}") }
+        // A point 12 m on round the circle, and the steer that reaches it.
+        angle = atan2(p.z, p.x) - 12.0 / radius
+        aim = math.vec3(radius * cos(angle), 0.0, radius * sin(angle))
+        q = dynamics.body_get_rotation(r.body)
+        to = math.rotate_vector(math.conjugate(q), math.sub(aim, p))
+        alpha = atan2(0.0 - to.x, 0.0 - to.z)
+        reach = math.sqrt_float(to.x * to.x + to.z * to.z)
+        steer = atan(2.0 * wheelbase * sin(alpha) / reach)
+        vehicle.set_steer(r.car, steer / r.spec.max_steer)
+        err = target - vehicle.speed(r.car)
+        // The integral held while the throttle is pinned, so it does not wind up.
+        pedal = 0.3 * err + 0.1 * (integral + err * STEP)
+        if pedal > 0.0 && pedal < 1.0 { integral = integral + err * STEP }
+        vehicle.set_throttle(r.car, 0.3 * err + 0.1 * integral)
+        tick(&r)
+        t = t + STEP
+    }
+    rig_free(&r)
+    return lost
+}
+
+wing() {
+    println("the rear wing gone")
+    radius = 120.0
+    whole = bend_speed(1.0, radius)
+    without = bend_speed(0.0, radius)
+    // The rear axle's grip holds the car to the bend: mu (Wr + Dr) =
+    // m_r v^2 / R, its downforce rho/2 Cl_r A v^2. Calibrated on the whole
+    // car (its mu), the bend's speed without the wing.
+    s = vehicle.spec_formula()
+    rear_mass = MASS * (1.0 - FRONT_SHARE)
+    k_rear = 0.5 * vehicle.AIR_DENSITY * s.aero.lift_rear
+    mu = rear_mass * whole * whole / radius / (rear_mass * G + k_rear * whole * whole)
+    want = math.sqrt_float(mu * rear_mass * G / (rear_mass / radius))
+    vehicle.spec_free(s)
+    println("  a ${radius} m bend: ${whole} m/s with the wing, ${without} m/s without; the rear's grip says ${want}")
+    check("with the rear wing gone it holds the bend slower", without < whole - 3.0)
+    check("as the downforce lost says, within 5%", absf(without - want) < 0.05 * want)
+}
+
+engine() {
+    println("a hurt engine")
+    r = rig_new(false, vehicle.DIFF_LIMITED)
+    peak = vehicle.engine_peak_rpm(r.car)
+    whole = vehicle.full_torque(r.car, 12000.0) + r.spec.drive.friction + r.spec.drive.friction_rpm * 12.0
+    vehicle.set_engine_health(r.car, 0.5)
+    half = vehicle.full_torque(r.car, 12000.0) + r.spec.drive.friction + r.spec.drive.friction_rpm * 12.0
+    at_peak = vehicle.full_torque(r.car, peak) + r.spec.drive.friction + r.spec.drive.friction_rpm * peak / 1000.0
+    check("at half health, half the torque, so half the power, at 12000 rpm past its peak's ${peak} (${half} of ${whole} N m)", absf(half - 0.5 * whole) < 0.001)
+    check("and at the peak itself", absf(at_peak - 0.5 * 410.0) < 0.001)
+    check("it revs less far: the limiter ${vehicle.rev_limit(r.car)} rpm of ${r.spec.drive.limiter}", vehicle.rev_limit(r.car) < r.spec.drive.limiter - 1000.0)
+    rig_free(&r)
+
+    // At the wheels: on a rolling road, held at 55 m/s in third (11140 rpm)
+    // flat out, the driven wheels push as the engine's torque less its
+    // friction says: its torque's half, its friction all of it.
+    push_whole = wheel_push(1.0)
+    push_half = wheel_push(0.5)
+    println("  on a rolling road at 55 m/s in third: the rears push ${push_whole.x} N sound at ${push_whole.y} rpm (its torque says ${push_whole.z}), ${push_half.x} N at half health at ${push_half.y} rpm (${push_half.z})")
+    check("the sound engine's push is what its torque says, within 1%", absf(push_whole.x - push_whole.z) < 0.01 * push_whole.z)
+    check("the hurt engine's push is what its half torque says, within 1%", absf(push_half.x - push_half.z) < 0.01 * push_half.z)
+}
+
+// The rear tyres' push flat out in third, the car held at 55 m/s as on a
+// rolling road (so nothing goes into speeding the engine and wheels up),
+// and the engine's rpm there.
+wheel_push(health: float) -> Vec3 {
+    r = rig_new(false, vehicle.DIFF_LIMITED)
+    r.spec.drive.traction = 0.0
+    // A road the tyres cannot spin on: the push is all the engine's.
+    vehicle.set_surface_grip(r.car, 0 as long, 4.0)
+    vehicle.set_engine_health(r.car, health)
+    vehicle.set_gear(r.car, 4)
+    vehicle.set_throttle(r.car, 1.0)
+    i = 0
+    while i < 1600 {
+        dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - 55.0))
+        dynamics.body_set_angular_velocity(r.body, math.vec3_zero())
+        tick(&r)
+        i = i + 1
+    }
+    // What its torque at this rpm, less its friction, says through third
+    // and the final drive, the gearbox's efficiency and the wheels' radius.
+    d = &r.spec.drive
+    through = (d.ratios as float[])[4] * d.final_drive * d.efficiency / vehicle.spec_corner(r.spec, 2).radius
+    out = math.vec3(vehicle.wheel(r.car, 2).fx + vehicle.wheel(r.car, 3).fx, vehicle.rpm(r.car),
+                    vehicle.full_torque(r.car, vehicle.rpm(r.car)) * through)
+    rig_free(&r)
+    return out
+}
+
+puncture() {
+    println("a puncture")
+    // The GT: its tyre's flat drop is within its strut's droop, so the
+    // flat corner stays on the road (the open-wheeler's stiff springs and
+    // bars lift a flat wheel clear and balance it on the other diagonal).
+    r = rig_of(vehicle.spec_gt(), vehicle.gt_mass(), vehicle.gt_inertia(), 0.5)
+    vehicle.set_leak(r.car, 1, 0.25)         // front right, flat in 4 s
+    vehicle.set_gear(r.car, 4)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - 20.0))
+    drive(&r, 2.0, 20.0)
+    mid = vehicle.pressure(r.car, 1)
+    drive(&r, 2.0, 20.0)
+    flat = vehicle.pressure(r.car, 1)
+    check("half its air gone in 2 s at a quarter a second (${mid})", absf(mid - 0.5) < 0.01)
+    check("flat in the 4 s its leak says (${flat})", flat < 0.000001)
+    w = vehicle.wheel(r.car, 1)
+    check("on its rim, the flat wheel still on the road (${w.load} N)", w.contact && w.load > 1000.0)
+    before = heading(&r)
+    drive(&r, 3.0, 20.0)
+    turned = heading(&r) - before
+    check("and the car pulls to it, right (${turned} rad in 3 s)", turned < 0.0 - 0.01)
+    rig_free(&r)
+}
+
+radiator() {
+    println("a broken radiator")
+    hot = run_hot(0.1)
+    sound = run_hot(1.0)
+    println("  a minute flat out at 50 m/s: coolant ${hot.x} C, engine ${hot.y}, broken; ${sound.x} C, engine ${sound.y}, sound")
+    check("the sound radiator holds the coolant within its rise over the thermostat", sound.x < vehicle.THERMOSTAT + 12.0 && sound.y == 1.0)
+    check("the broken one lets it past overheating", hot.x > vehicle.OVERHEAT)
+    check("and the engine is hurt by it", hot.y < 1.0)
+}
+
+run_hot(health: float) -> Vec3 {
+    r = rig_new(false, vehicle.DIFF_LIMITED)
+    vehicle.set_radiator(r.car, health)
+    vehicle.set_gear(r.car, 6)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - 50.0))
+    // Held at 50 m/s flat out: the brakes take what the engine gives.
+    i = 0
+    while i < 24000 {
+        vehicle.set_throttle(r.car, 1.0)
+        err = vehicle.speed(r.car) - 50.0
+        b = err * 0.2
+        if b < 0.0 { b = 0.0 }
+        vehicle.set_brake(r.car, b)
+        tick(&r)
+        i = i + 1
+    }
+    out = math.vec3(vehicle.coolant(r.car), vehicle.engine_health(r.car), 0.0)
+    rig_free(&r)
+    return out
+}
+
+// Every kind of damage at once.
+hurt(v: *Vehicle) {
+    vehicle.set_toe(v, 0, 0.02)
+    vehicle.set_camber(v, 1, 0.0 - 0.03)
+    vehicle.set_strut(v, 2, 0.0 - 0.015)
+    vehicle.set_leak(v, 3, 0.1)
+    vehicle.set_pressure(v, 3, 0.7)
+    vehicle.set_aero(v, 0.6, 0.2)
+    vehicle.set_engine_health(v, 0.4)
+    vehicle.set_radiator(v, 0.3)
+    vehicle.set_coolant(v, 115.0)
+}
+
+// Two seconds braking into a turn: the chassis's place and the wheels'
+// spins, which any difference shows in.
+run_bits(r: *Rig) -> float {
+    vehicle.set_gear(r.car, 3)
+    vehicle.set_throttle(r.car, 0.8)
+    vehicle.set_steer(r.car, 0.2)
+    i = 0
+    while i < 800 {
+        tick(r)
+        i = i + 1
+    }
+    p = dynamics.body_get_position(r.body)
+    sum = p.x + p.z
+    k = 0
+    while k < 4 {
+        sum = sum + vehicle.wheel_spin(r.car, k)
+        k = k + 1
+    }
+    return sum + vehicle.coolant(r.car)
+}
+
+repaired() {
+    println("repaired")
+    a = rig_new(true, vehicle.DIFF_LIMITED)
+    hurt(a.car)
+    vehicle.repair(a.car)
+    b = rig_new(true, vehicle.DIFF_LIMITED)
+    ra = run_bits(&a)
+    rb = run_bits(&b)
+    check("repaired, it drives as new to the bit (${ra}, ${rb})", ra == rb)
+    rig_free(&a)
+    rig_free(&b)
+
+    c = rig_new(true, vehicle.DIFF_LIMITED)
+    hurt(c.car)
+    saved = calloc(vehicle.STATE_FLOATS, 8)
+    vehicle.save(c.car, saved)
+    d = rig_new(true, vehicle.DIFF_LIMITED)
+    vehicle.restore(d.car, saved)
+    rc = run_bits(&c)
+    rd = run_bits(&d)
+    check("its damage is saved and restored with the rest: a restored car drives as the damaged one to the bit", rc == rd)
+    e = rig_new(true, vehicle.DIFF_LIMITED)
+    re = run_bits(&e)
+    check("and not as a sound one", re != rc)
+    free(saved)
+    rig_free(&c)
+    rig_free(&d)
+    rig_free(&e)
+}
+
+main() {
+    println("vehicle damage: what a crash does to how the car drives (#1260)")
+    pulls()
+    wing()
+    engine()
+    puncture()
+    radiator()
+    repaired()
+    if g_failures > 0 {
+        println("vehicle damage: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+    println("vehicle damage: all checks passed (${g_checks})")
+}

@@ -19,10 +19,22 @@
 // rBx1 cos(atan(rBx2 kappa)), and Gyk = cos(rCy1 atan(Byk kappa)) with Byk
 // = rBy1 cos(atan(rBy2 alpha)), scale the pure forces.
 //
-// What is left out, and said here so a game knows: camber (camber thrust
-// and the peak's camber term), the horizontal and vertical shifts (ply
-// steer and conicity, which pull a car a few newtons to one side), turn
-// slip, the aligning moment and rolling resistance's dependence on speed.
+// Camber. A wheel leaning over pushes toward the side it leans to: MF
+// 5.2's camber thrust, the lateral force shifted by Fz (pVy3 + pVy4 dfz)
+// gamma, with the peak falling as (1 - pDy3 gamma^2) and the cornering
+// stiffness as (1 - pKy3 |gamma|). Camber here is the tyre state's
+// (`camber`, rad): positive is the wheel's top leaning toward +y.
+//
+// Pressure. A tyre losing its air (the state's `pressure`, the car's to
+// set) keeps flat_grip of its grip and flat_stiffness of its slip
+// stiffness when flat, rolls on flat_drop less of its radius
+// (rolling_radius) and drags flat_rolling times more (rolling_share), each
+// in proportion between full and flat.
+//
+// What is left out, and said here so a game knows: the horizontal shifts
+// (ply steer and conicity, which pull a car a few newtons to one side) and
+// camber's (pHy3), turn slip, the aligning moment and rolling resistance's
+// dependence on speed.
 // The force curves are symmetric: a positive slip gives the force that
 // opposes it, the same as a negative one gives the other way.
 //
@@ -59,6 +71,7 @@ import std.math
 exports (
     TyreModel, TyreState, TyreForce, Slips,
     model_passenger, state_new, reset, grip, slip_targets, relax, force, heat, set_temperature, set_wear,
+    rolling_radius, rolling_share,
     LOW_SPEED
 )
 
@@ -85,6 +98,12 @@ struct TyreModel {
     pey2: float
     pky1: float
     pky2: float
+    // Camber: the peak's fall (per rad^2), the stiffness's (per rad), and
+    // the thrust (a share of the load per rad, and its change with load).
+    pdy3: float
+    pky3: float
+    pvy3: float
+    pvy4: float
     // Combined slip.
     rbx1: float
     rbx2: float
@@ -111,6 +130,14 @@ struct TyreModel {
     // Wear: per joule of slip, and the grip a worn-out tread loses.
     wear_rate: float
     wear_loss: float
+    // Flat (pressure none, #1260): the share of its grip and of its slip
+    // stiffness a flat tyre keeps, the share of its radius it loses to the
+    // rim, and how many times its rolling resistance it adds; each in
+    // proportion between.
+    flat_grip: float
+    flat_stiffness: float
+    flat_drop: float
+    flat_rolling: float
 }
 
 // What a tyre is now: its lagged slips, its tread's temperature (C) and
@@ -120,6 +147,8 @@ struct TyreState {
     alpha: float
     temperature: float
     wear: float
+    camber: float                    // rad the wheel leans, its top toward +y positive: the car's to set
+    pressure: float                  // its set pressure's share, 1 full, 0 flat: the car's to set
 }
 
 // The slips a contact's motion asks for.
@@ -138,7 +167,9 @@ struct TyreForce {
 // coefficients the MF 5.2 set of Pacejka's appendix 3 as we read it, in
 // this module's convention (the peaks and stiffnesses positive, so the
 // grip falls with load: pDx2 and pDy2 negative). Check it against the book
-// before tuning a car on it.
+// before tuning a car on it. The camber terms are a road tyre's order of
+// magnitude: a degree pushes some 70 N at 4 kN, a tenth of what a degree of
+// slip angle does.
 // The heat and wear constants are a road tyre's order of magnitude, for a
 // game to replace with its compound's.
 model_passenger() -> TyreModel {
@@ -147,17 +178,19 @@ model_passenger() -> TyreModel {
         pcx1: 1.685, pdx1: 1.210, pdx2: 0.0 - 0.037, pex1: 0.344, pex2: 0.095, pex3: 0.0 - 0.020, pex4: 0.0,
         pkx1: 21.51, pkx2: 0.0 - 0.163, pkx3: 0.245,
         pcy1: 1.193, pdy1: 0.990, pdy2: 0.0 - 0.145, pey1: 0.0 - 1.003, pey2: 0.0 - 0.537, pky1: 14.95, pky2: 2.130,
+        pdy3: 4.0, pky3: 0.4, pvy3: 1.0, pvy4: 0.0,
         rbx1: 12.35, rbx2: 10.77, rcx1: 1.092, rby1: 6.461, rby2: 4.196, rcy1: 1.081,
         sigma_k: 0.1, sigma_a: 0.3,
         rolling: 0.012,
         heat_share: 0.1, heat_capacity: 9000.0, cool_still: 6.0, cool_speed: 1.2,
         best_temperature: 85.0, window: 0.00012, cold_grip: 0.75,
-        wear_rate: 0.000000002, wear_loss: 0.25
+        wear_rate: 0.000000002, wear_loss: 0.25,
+        flat_grip: 0.45, flat_stiffness: 0.3, flat_drop: 0.25, flat_rolling: 12.0
     }
 }
 
 state_new(temperature: float) -> TyreState {
-    return TyreState { kappa: 0.0, alpha: 0.0, temperature: temperature, wear: 0.0 }
+    return TyreState { kappa: 0.0, alpha: 0.0, temperature: temperature, wear: 0.0, camber: 0.0, pressure: 1.0 }
 }
 
 reset(s: *TyreState) {
@@ -173,12 +206,31 @@ set_wear(s: *TyreState, wear: float) {
     if s.wear > 1.0 { s.wear = 1.0 }
 }
 
-// The share of its grip the tyre has at its temperature and wear.
+// The share of its grip the tyre has at its temperature, wear and pressure.
 grip(m: *TyreModel, s: *TyreState) -> float {
     d = s.temperature - m.best_temperature
     hot = 1.0 - m.window * d * d
     if hot < m.cold_grip { hot = m.cold_grip }
-    return hot * (1.0 - m.wear_loss * s.wear)
+    return hot * (1.0 - m.wear_loss * s.wear) * flat_share(m.flat_grip, s)
+}
+
+// What a flat tyre keeps of something, `kept` of it flat, all of it full,
+// in proportion between.
+flat_share(kept: float, s: *TyreState) -> float {
+    p = s.pressure
+    if p < 0.0 { p = 0.0 }
+    if p > 1.0 { p = 1.0 }
+    return kept + (1.0 - kept) * p
+}
+
+// The tyre's rolling radius at its pressure, of `radius` at full.
+rolling_radius(m: *TyreModel, s: *TyreState, radius: float) -> float {
+    return radius * (1.0 - m.flat_drop * (1.0 - flat_share(0.0, s)))
+}
+
+// Its rolling resistance's share of the load at its pressure.
+rolling_share(m: *TyreModel, s: *TyreState) -> float {
+    return m.rolling * (1.0 + m.flat_rolling * (1.0 - flat_share(0.0, s)))
 }
 
 // The steady slips of a contact moving at `vx` along the wheel's heading
@@ -201,8 +253,8 @@ relax(m: *TyreModel, s: *TyreState, fz: float, surface: float, kappa_ss: float, 
     if speed < 0.0 { speed = 0.0 - speed }
     if speed < LOW_SPEED { speed = LOW_SPEED }
     g = grip(m, s) * surface
-    s.kappa = lag(s.kappa, kappa_ss, speed * dt, m.sigma_k * slope_share(m, g, fz, s.kappa, true))
-    s.alpha = lag(s.alpha, alpha_ss, speed * dt, m.sigma_a * slope_share(m, g, fz, s.alpha, false))
+    s.kappa = lag(s.kappa, kappa_ss, speed * dt, m.sigma_k * slope_share(m, s, g, fz, s.kappa, true))
+    s.alpha = lag(s.alpha, alpha_ss, speed * dt, m.sigma_a * slope_share(m, s, g, fz, s.alpha, false))
 }
 
 // A slip `now` lagging toward `target` over `rolled` metres of a
@@ -215,12 +267,12 @@ lag(now: float, target: float, rolled: float, sigma: float) -> float {
 // The slope of the pure force at `slip` over its slope at none, held to
 // [0, 1]: the share of the relaxation length left (none sliding, past the
 // peak). Along when `along`, else across.
-slope_share(m: *TyreModel, g: float, fz: float, slip: float, along: bool) -> float {
+slope_share(m: *TyreModel, s: *TyreState, g: float, fz: float, slip: float, along: bool) -> float {
     if fz <= 0.0 { return 1.0 }
     d = 0.0001
-    zero = (pure(m, g, fz, d, along) - pure(m, g, fz, 0.0 - d, along)) / (2.0 * d)
+    zero = (pure(m, s, g, fz, d, along) - pure(m, s, g, fz, 0.0 - d, along)) / (2.0 * d)
     if zero == 0.0 { return 1.0 }
-    here = (pure(m, g, fz, slip + d, along) - pure(m, g, fz, slip - d, along)) / (2.0 * d)
+    here = (pure(m, s, g, fz, slip + d, along) - pure(m, s, g, fz, slip - d, along)) / (2.0 * d)
     share = here / zero
     if share < 0.0 { return 0.0 }
     if share > 1.0 { return 1.0 }
@@ -228,22 +280,28 @@ slope_share(m: *TyreModel, g: float, fz: float, slip: float, along: bool) -> flo
 }
 
 // The pure-slip force's magnitude by the Magic Formula at the load `fz`
-// and grip `g`: along at slip ratio `slip`, else across at slip angle `slip`.
-pure(m: *TyreModel, g: float, fz: float, slip: float, along: bool) -> float {
+// and grip `g`: along at slip ratio `slip`, else across at slip angle
+// `slip`, its peak and stiffness less for the wheel's camber (the thrust
+// is force()'s) and its stiffness less for its pressure.
+pure(m: *TyreModel, s: *TyreState, g: float, fz: float, slip: float, along: bool) -> float {
     dfz = (fz - m.fz0) / m.fz0
+    soft = flat_share(m.flat_stiffness, s)
+    camber = s.camber
     if along {
         cx = m.pcx1
         dx = (m.pdx1 + m.pdx2 * dfz) * g * fz
         ex = (m.pex1 + m.pex2 * dfz + m.pex3 * dfz * dfz) * (1.0 - m.pex4 * sign_of(slip))
         if ex > 1.0 { ex = 1.0 }
-        kxk = fz * (m.pkx1 + m.pkx2 * dfz) * math.exp(m.pkx3 * dfz)
+        kxk = fz * (m.pkx1 + m.pkx2 * dfz) * math.exp(m.pkx3 * dfz) * soft
         return magic(kxk / (cx * dx + 0.000001), cx, dx, ex, slip)
     }
     cy = m.pcy1
-    dy = (m.pdy1 + m.pdy2 * dfz) * g * fz
+    lean = camber
+    if lean < 0.0 { lean = 0.0 - lean }
+    dy = (m.pdy1 + m.pdy2 * dfz) * (1.0 - m.pdy3 * camber * camber) * g * fz
     ey = m.pey1 + m.pey2 * dfz
     if ey > 1.0 { ey = 1.0 }
-    kya = m.pky1 * m.fz0 * math.sin(2.0 * math.atan(fz / (m.pky2 * m.fz0)))
+    kya = m.pky1 * m.fz0 * math.sin(2.0 * math.atan(fz / (m.pky2 * m.fz0))) * (1.0 - m.pky3 * lean) * soft
     return magic(kya / (cy * dy + 0.000001), cy, dy, ey, slip)
 }
 
@@ -268,8 +326,8 @@ force(m: *TyreModel, s: *TyreState, fz: float, surface: float, slip_x: float, sl
     g = grip(m, s) * surface
     kappa = s.kappa
     alpha = s.alpha
-    fx0 = pure(m, g, fz, kappa, true)
-    fy0 = pure(m, g, fz, alpha, false)
+    fx0 = pure(m, s, g, fz, kappa, true)
+    fy0 = pure(m, s, g, fz, alpha, false)
 
     // Combined.
     bxa = m.rbx1 * math.cos(math.atan(m.rbx2 * kappa))
@@ -277,7 +335,11 @@ force(m: *TyreModel, s: *TyreState, fz: float, surface: float, slip_x: float, sl
     byk = m.rby1 * math.cos(math.atan(m.rby2 * alpha))
     gyk = math.cos(m.rcy1 * math.atan(byk * kappa))
     fx = fx0 * gxa
-    fy = 0.0 - fy0 * gyk
+    // The camber's thrust, toward the side it leans to, its share of the
+    // grip as the slip's force has.
+    dfz = (fz - m.fz0) / m.fz0
+    thrust = fz * (m.pvy3 + m.pvy4 * dfz) * s.camber * g
+    fy = (thrust - fy0) * gyk
     power = fx * slip_x
     if power < 0.0 { power = 0.0 - power }
     side = fy * slip_y
