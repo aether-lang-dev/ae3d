@@ -371,12 +371,37 @@ not bodies at all but a model each, stepped with the world.
   it and the road, as a quarter-car has it (Gillespie 1992, ch. 5). The
   tyre's squeeze is the load its grip reads; the strut's force is what the
   chassis gets; the wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi. The
-  road's rise comes from how the ray's distance changed over the step
-  before, so the tyre's damper acts on the road rising under it. Give the
+  road is met where each wheel will be at each of its sub-steps, a ray
+  each from the mount carried on at its speed, so the tyre's spring and
+  damper act on the road under it as it comes. There are enough sub-steps
+  for no more than 0.3 m of road to pass between two (a contact patch's
+  length) and for the hop to turn no more than 0.62 rad in one. Through the
+  step, the chassis answers the struts: each mount moves as the rigid
+  chassis moves under the change in their pushes since the step began.
+  Give the
   chassis body the sprung mass (the car's less four unsprung): the wheels
   weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
   drawing the tyre. Unset, a wheel meets the road as a rigid radius, as
-  before, to the bit. It costs about 1.6 µs a wheel a step.
+  before, to the bit. It costs about 2.4 µs a wheel a step.
+
+  Stepped at a game's 1/60 s it holds (#1310). Before, the road was met
+  by one ray a step, its rise carried on from the step before, and each
+  mount was held to its speed as the step began, so the chassis met a
+  23 Hz hop 140 degrees late. The strut's damper then fed the hop: a front
+  tyre's load at rest swung 550 to 2,260 N and grew, and at 70 m/s on a
+  class A road the tyre was off the road more than half the time and the
+  car slowed from 70 to 45 m/s. The chassis's own modes, under 5 Hz, are
+  still the world's, a step late. A step's load is its sub-steps' mean.
+  Over the same 1/60 s windows, at 70 m/s on class A
+  (`tests/test_tyre_ride.ae`, 2026-12-08), a front tyre's load swings:
+
+  | the world stepped at | 60 Hz | 90 Hz | 120 Hz | 240 Hz | 500 Hz | 1 kHz |
+  |---|---|---|---|---|---|---|
+  | load swing over 1/60 s | 43% | 40% | 44% | 48% | 52% | 53% |
+
+  For a load within a few percent of the fine step's, step the world at
+  240 Hz or more (`engine_set_fixed_step`), as racing simulators step their
+  cars at 333 to 400 Hz.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
