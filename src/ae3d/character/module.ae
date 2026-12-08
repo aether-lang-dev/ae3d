@@ -63,7 +63,7 @@ exports (
     Character, Gaits, gaits, gaits_set, gaits_add_stop, gaits_stop_count, gaits_stop_chosen, gaits_stop_path, STOPS_MOST, gaits_free, GAIT_FW, GAIT_BW, GAIT_SW, GAIT_FR, GAIT_BR, GAIT_SR, GAIT_START, GAIT_STOP, GAIT_STAND,
     humanoid, graphed, graph_of, character_free, capsule_off, match_add, matching, use_takes, use, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
     USE_NONE, USE_GO, USE_TURN, USE_ENTER, USE_LOOP, USE_EXIT, move, look, look_ahead, look_free, aim, aim_off, aims, keep_place,
-    act, act_stop, acting, ACT_OUT, swing, get_up_add, get_up_add_take, GetUps, get_ups, get_ups_add, get_ups_use, get_ups_free, get_up, get_up_waiting, room_to_rise, get_up_count, get_up_longest, get_up_state, get_up_cost, get_up_step_cost, get_up_lift_end, get_up_plan, get_up_pops, LIES_UP, LIES_DOWN, LIES_LEFT, LIES_RIGHT, set_avoidance, avoiding, set_ledges, project_goal, hit, physical, physanim_of, body_mass, laden_pace, LOAD_SLOW, animator_of, mover_of, feet_of, object_of, idle_state, move_state, standing, error,
+    act, act_stop, acting, ACT_OUT, swing, get_up_add, get_up_add_take, GetUps, get_ups, get_ups_add, get_ups_use, get_ups_free, get_up, get_up_waiting, room_to_rise, get_up_count, get_up_longest, get_up_state, get_up_cost, get_up_step_cost, get_up_lift_end, get_up_plan, get_up_pops, LIES_UP, LIES_DOWN, LIES_LEFT, LIES_RIGHT, set_avoidance, avoiding, obstacle_add, obstacle_remove, OBSTACLE_POINTS, set_ledges, project_goal, hit, physical, physanim_of, body_mass, laden_pace, LOAD_SLOW, animator_of, mover_of, feet_of, object_of, idle_state, move_state, standing, error,
     jump_takes, jump, falling, landed, land_speed, set_landing, LAND_NONE, LAND_SOFT, LAND_HARD, LAND_ROLL, LAND_LIMP, SOFT_FALL, HARD_FALL, ROLL_FALL,
     die, dead, DEATH_FALL, STATE_FLOATS, state_write, state_read, knock, knocked, down, shove, staggering, STAGGER_MOST, STAGGER_BASE, STAGGER_PER, STAGGER_SWAY
 )
@@ -10390,6 +10390,31 @@ const AVOID_EASE = 0.12
 const DETOUR_NOW = 0.5
 
 var g_people: ptr = null                // list of *Character: every character, for avoidance
+var g_obstacles: ptr = null             // list of *Obstacle: bodies walkers steer round (obstacle_add)
+
+// A body walkers steer round (#1187), as Unity's NavMeshObstacle and UE's
+// RVO obstacles: a car, a cart, a crate on a rigidbody, its footprint a
+// box `half_x` across and `half_z` along in its own frame. A moving one is
+// met where it will be: each point of its footprint carried at its own
+// velocity (the body's turn included), and the turn to clear it is all the
+// walker's, as for a body lying, for it does not steer round them. Walked
+// into instead, a car going off at 5 km/h knocked down whoever met its
+// nose or side (the car plaza, seeds 3, 9 and 11): people step round a
+// car pulling away rather than into it.
+struct Obstacle {
+    rigidbody: ptr                   // *Rigidbody
+    half_x: float
+    half_z: float
+}
+
+// Points a footprint's edge is read as at most (and its four corners), and
+// the metres between them (obstacle_near).
+const OBSTACLE_POINTS = 60
+const OBSTACLE_SPACING = 0.25
+// What meeting an obstacle within the horizon costs over its time's cost:
+// more than the widest turn and the keeping to the last (AVOID_TURN 1 a
+// whole speed's turn, at most 2; AVOID_KEEP 0.6, at most 1.2).
+const OBSTACLE_MEET = 4.0
 
 // A body lying (#979): a character paused, its ragdoll let go to another
 // writer (a fall, struck), is no capsule but its bodies on the ground, and
@@ -10484,6 +10509,92 @@ project_goal(c: *Character, point: Vec3, reach: float) -> (bool, Vec3) {
     return physics.character_project(c.capsule as *CharacterController, point, reach)
 }
 
+// Adds a rigidbody walkers steer round, its footprint `half_x` by `half_z`
+// (m, its own x across and z along). Remove it (obstacle_remove) before
+// the body goes.
+obstacle_add(rb: *Rigidbody, half_x: float, half_z: float) {
+    if rb == null { return }
+    if g_obstacles == null { g_obstacles = list.new() }
+    ob = heap.new(Obstacle)
+    ob.rigidbody = rb as ptr
+    ob.half_x = half_x
+    ob.half_z = half_z
+    list.add_raw(g_obstacles, ob as ptr)
+}
+
+obstacle_remove(rb: *Rigidbody) {
+    if g_obstacles == null { return }
+    i = 0
+    while i < list.size(g_obstacles) {
+        ob = list.get_raw(g_obstacles, i) as *Obstacle
+        if ob.rigidbody == rb as ptr {
+            list.remove(g_obstacles, i)
+            heap.free(ob)
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Obstacle `ob`'s footprint as steer's neighbours from `n` on, those a
+// walker at `here` going `going` could meet within the horizon, each point
+// carried at its own velocity: the count of neighbours after them, all of
+// them group `group`, a body on the move (stills 2). Its edge is read as
+// discs on it as wide as they are apart (OBSTACLE_SPACING, fewer for a
+// big one up to OBSTACLE_POINTS), so the footprint read is never short of
+// the box: between two discs it reaches 0.87 of a disc past the edge, at
+// a disc a whole one. Read as discs inset by half its narrower half side,
+// its corners were 19 cm short, and a walker passing behind a car pulling
+// away grazed its corner (test_walk_round_car).
+obstacle_near(ob: *Obstacle, here: Vec3, going: float, r_mine: float, near: float[], groups: int[], stills: int[], n: int, group: int) -> int {
+    rb = ob.rigidbody as *Rigidbody
+    centre = physics.rigidbody_world_point(rb, core.vec3(0.0, 0.0, 0.0))
+    v_centre = physics.rigidbody_point_velocity(rb, centre)
+    span = core.sqrt_of(ob.half_x * ob.half_x + ob.half_z * ob.half_z)
+    cx = centre.x - here.x
+    cz = centre.z - here.z
+    closing = (going + core.sqrt_of(v_centre.x * v_centre.x + v_centre.z * v_centre.z)) * AVOID_HORIZON + r_mine + span + 1.0
+    if cx * cx + cz * cz > closing * closing { return n }
+    // The spacing: OBSTACLE_SPACING, or wider to keep within the points.
+    perimeter = 4.0 * (ob.half_x + ob.half_z)
+    spacing = OBSTACLE_SPACING
+    if perimeter / spacing > OBSTACLE_POINTS as float { spacing = perimeter / (OBSTACLE_POINTS as float) }
+    across = 1 + (2.0 * ob.half_x / spacing) as int
+    along = 1 + (2.0 * ob.half_z / spacing) as int
+    reach = r_mine + spacing + AVOID_ROOM
+    count = n
+    a = 0
+    while a <= across {
+        b = 0
+        while b <= along {
+            // Its edge only: a walker never stands inside it.
+            if (a == 0 || a == across || b == 0 || b == along) && count - n < OBSTACLE_POINTS + 4 {
+                lx = 0.0 - ob.half_x + 2.0 * ob.half_x * (a as float) / (across as float)
+                lz = 0.0 - ob.half_z + 2.0 * ob.half_z * (b as float) / (along as float)
+                there = physics.rigidbody_world_point(rb, core.vec3(lx, 0.0, lz))
+                v = physics.rigidbody_point_velocity(rb, there)
+                at = count * AVOID_STRIDE
+                groups[count] = group
+                stills[count] = 2
+                near[at] = reach
+                near[at + 1] = there.x - here.x
+                near[at + 2] = there.z - here.z
+                j = 0
+                while j < AVOID_SAMPLES {
+                    t = (j + 1) as float * AVOID_DT
+                    near[at + 3 + j * 2] = near[at + 1] + v.x * t
+                    near[at + 4 + j * 2] = near[at + 2] + v.z * t
+                    j = j + 1
+                }
+                count = count + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return count
+}
+
 people_add(c: *Character) {
     if g_people == null { g_people = list.new() }
     list.add_raw(g_people, c as ptr)
@@ -10525,9 +10636,14 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     speed = core.sqrt_of(asked.x * asked.x + asked.z * asked.z)
     if speed < 0.05 || c.capsule == null || c.mover == null { return asked }
     mine = c.capsule as *CharacterController
-    people = !c.avoid_off && c.avoid_weight > 0.0 && g_people != null && physics.character_solid(mine)
+    avoid = !c.avoid_off && c.avoid_weight > 0.0 && physics.character_solid(mine)
+    people = avoid && g_people != null
+    // The obstacles in its own world (obstacle_add).
+    bodies = 0
+    world = physics.of(c.engine as *Engine)
+    if avoid && g_obstacles != null && world != null { bodies = list.size(g_obstacles) }
     ledges = !physics.character_walks_off(mine)
-    if !people && !ledges { return asked }
+    if !people && bodies == 0 && !ledges { return asked }
     // Between its weighings (steer_due) it keeps the way the last chose,
     // eased toward it as each step eases.
     if c.steered_known && !steer_due(c, asked) {
@@ -10557,7 +10673,7 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     n = 0
     count = 0
     if people { count = list.size(g_people) }
-    most = count * (1 + LYING_MOST) + 1
+    most = count * (1 + LYING_MOST) + bodies * (OBSTACLE_POINTS + 4) + 1
     near = calloc(most * AVOID_STRIDE, 8) as float[]
     // Each neighbour's group: a person's own, or every point of one body
     // lying; and whether it stands still (a body lying: the whole turn is
@@ -10603,6 +10719,15 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
             }
         }
         i = i + 1
+    }
+    // The bodies it steers round, each a group of its own after the people.
+    b = 0
+    while b < bodies {
+        ob = list.get_raw(g_obstacles, b) as *Obstacle
+        if (ob.rigidbody as *Rigidbody).physics == world as ptr {
+            n = obstacle_near(ob, here, going, r_mine, near, groups, stills, n, count + b)
+        }
+        b = b + 1
     }
     // The moving neighbours' ways ahead (mover.path_on: doing as each
     // does), each its own row, over the job pool (ahead_block).
@@ -10679,6 +10804,16 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     // the walk to a stop, and walkers were carried 12 to 16 s on a stop
     // (#1039; since, a stop once chosen is braked through).
     stood = c.steered_known && c.steered.x == 0.0 && c.steered.z == 0.0
+    // A body on the move near (an obstacle): standing still too, letting
+    // it go by, as a person waits for a car pulling out. Offered no stop,
+    // a walker beside a car going off at a walk turned to walk with it,
+    // was met by its side and carried along it (test_walk_round_car).
+    moving_near = false
+    k = 0
+    while k < n {
+        if stills[k] == 2 { moving_near = true }
+        k = k + 1
+    }
     // The ways weighed: each turn at each share of the pace, standing still
     // only straight on, and only at a ledge or stood for one.
     ws = heap.new(SteerWays)
@@ -10699,7 +10834,7 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     while a < count_ways {
         s = 0
         while s < 3 {
-            if s < 2 || ((edge || stood) && a == 0) {
+            if s < 2 || ((edge || stood || moving_near) && a == 0) {
                 which[ws.count * 2] = a
                 which[ws.count * 2 + 1] = s
                 ws.count = ws.count + 1
@@ -10945,13 +11080,17 @@ steer_ways_block(start: int, end: int, worker: int, context: ptr) {
         // points is met.
         k = 0
         while k < n {
-            t = meet_on(near, k, base, way, stills[k] == 1)
+            t = meet_on(near, k, base, way, stills[k] >= 1)
             g = groups[k]
-            whole = stills[k] == 1
+            whole = stills[k] >= 1
+            lying = stills[k] == 1
+            body = stills[k] == 2
             k = k + 1
             while k < n && groups[k] == g {
-                u = meet_on(near, k, base, way, stills[k] == 1)
+                u = meet_on(near, k, base, way, stills[k] >= 1)
                 if u < t { t = u }
+                if stills[k] == 1 { lying = true }
+                if stills[k] == 2 { body = true }
                 k = k + 1
             }
             // A body lying is met where the way reaches it, however slowly
@@ -10965,7 +11104,10 @@ steer_ways_block(start: int, end: int, worker: int, context: ptr) {
             // (test_walk_round_body, seed 10). A person crossing still
             // gives way to a slower walk, as RVO's reciprocal reading
             // has it.
-            if whole && STEER_SHARES[s] > 0.0 && t < AVOID_HORIZON { t = t * STEER_SHARES[s] }
+            // A body on the move (an obstacle, obstacle_add) is another
+            // matter: slower, the walker lets it go by, and its meeting is
+            // read as it comes.
+            if lying && STEER_SHARES[s] > 0.0 && t < AVOID_HORIZON { t = t * STEER_SHARES[s] }
             // Met now, a body lying is left by the way that goes least deep
             // into it, as RVO resolves an overlap by the way out (#1234):
             // every way meeting it now cost the same, the turn's cost
@@ -10982,6 +11124,14 @@ steer_ways_block(start: int, end: int, worker: int, context: ptr) {
             share = c.avoid_weight
             if whole { share = 2.0 * share }
             if t < AVOID_HORIZON { cost = cost + share * AVOID_MEET * (1.0 / t - 1.0 / AVOID_HORIZON) }
+            // A body on the move is a velocity obstacle (as RVO and ORCA
+            // read one that does not turn): a way meeting it within the
+            // horizon costs more than any turn, so the walker takes the
+            // least turn that clears it, or waits, and meets it only when
+            // no way clears. Costed as a person is, by how soon, a walker
+            // turned only when a meeting was near, too late to clear a car
+            // 1.8 m wide closing at 2.6 m/s, and was pinned on its nose.
+            if body && t < AVOID_HORIZON { cost = cost + OBSTACLE_MEET }
         }
         (ws.costs as float[])[i] = cost
         (ws.vx as float[])[i] = vx
@@ -11114,7 +11264,7 @@ deepest_in(near: float[], groups: int[], stills: int[], n: int, group: int, way:
         deepest = 0.0
         k = 0
         while k < n {
-            if groups[k] == group && stills[k] == 1 {
+            if groups[k] == group && stills[k] >= 1 {
                 at = k * AVOID_STRIDE
                 gx = near[at + 1] - mx
                 gz = near[at + 2] - mz
