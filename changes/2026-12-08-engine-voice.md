@@ -22,3 +22,10 @@
   (the recording 0.17); no click, no gap, no underrun; 6.1 ms of work a
   second of voice. docs/audio.md, "An engine from its recording", with a
   spectrogram of the sweep.
+- Loop banks (`enginevoice.Bank`, `car.sound_bank`): dyno loops tagged with
+  revs and load, the two either side of the revs crossfaded at equal power
+  on a log scale. Three loops ramped 4500 to 9500 rpm: pitch 0.08% off, no
+  click at a crossfade or a loop's end, no gap.
+- Engine events from the vehicle's state (`car.engine_events`,
+  `car.sound_event`): SHIFT, LIMITER, BACKFIRE, each counted and, given a
+  sound, played; the drive cut heard off load.

@@ -198,6 +198,45 @@ pulls with gear changes, ten harmonics and noise) and holds the voice to:
 | Through a headless mix's stream source | no underrun |
 | Cost | 6.1 ms of work a second of voice |
 
+### Loop banks
+
+The other way racing games build an engine is FMOD's and Wwise's engine
+templates: loops recorded on a dyno at a ladder of steady revs, on load and
+off. `enginevoice.Bank` holds them; the two loops either side of the revs
+play, each pitched by the revs over its own, crossfaded at equal power by
+where the revs lie between theirs on a log scale, so the blend is even in
+pitch. A silent loop keeps its place and comes back mid-loop.
+
+```aether
+b = enginevoice.bank_new(44100)
+enginevoice.bank_add(b, on_4000, frames, 4000.0, true)   // ...a loop a rung, on load
+enginevoice.bank_add(b, off_6000, frames, 6000.0, false) // and off load
+car.sound_bank(c, 10, b, 44100)
+```
+
+A loop must be cut to loop, a whole number of cycles, as a dyno loop is
+delivered; the bank does not hide a seam. Three loops at 4000, 7000 and
+10000 rpm ramped from 4500 to 9500 rpm in 4 s: the pitch 0.08% off the revs
+in the middle, 0.17% at worst; the largest sample step 0.23 against the
+loops' own 0.22; the quietest 5 ms 0.80 of the middle.
+
+### Shifts, the limiter and backfires
+
+The car reads three events from the vehicle's own state each step and
+counts them (`car.engine_events`); given a sound (`car.sound_event(c,
+car.SHIFT, source)`) it plays it from its start:
+- **SHIFT:** the gear changed.
+- **LIMITER:** the revs reached the limiter with the throttle open, once
+  until they fall back off it.
+- **BACKFIRE:** the throttle open past 0.7 snapped under 0.15 in one step at
+  60% of the limiter's revs or more.
+
+While a gear changes and while the limiter cuts the fuel, the recorded
+engine is heard off load, as a real one is. `tests/test_car` drives a
+formula car flat out in first to its 13800 rpm limiter, changes up and
+snaps the throttle shut: one limiter cut, one shift, one backfire, and no
+event before its cause.
+
 ## In the editor
 
 `audio.register_kind()` makes **Audio Source** a component kind (#567).

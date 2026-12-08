@@ -55,10 +55,13 @@
 // samples, so a recorded replay sounds the same.
 import std.heap
 exports (Voice, voice_new, voice_free, voice_reset, voice_render, voice_pulls, voice_low, voice_high, voice_jumps,
+         Bank, bank_new, bank_free, bank_add, bank_has, bank_count, bank_render,
          load_mix, roughness, repeat_peak, line_share, loudness,
          CLEAR_LEAST, RUN_LEAST, BAND, GRAIN_SECONDS)
 
 extern calloc(count: int, size: int) -> ptr
+extern realloc(p: ptr, size: int) -> ptr
+extern log(x: float) -> float
 extern free(p: ptr)
 extern sqrt(x: float) -> float
 extern cos(x: float) -> float
@@ -679,6 +682,171 @@ aligned(v: *Voice, start: float, speed: float, period: float) -> float {
         lag = lag + 1
     }
     return best
+}
+
+// --- loop banks -----------------------------------------------------------------------------------------------
+//
+// The other way racing games build an engine (FMOD's and Wwise's engine
+// templates, Forza, Assetto Corsa): loops recorded on a dyno at a ladder of
+// steady revs, on load (throttle open against the brake) and off load
+// (throttle shut). The two loops either side of the revs play, each pitched
+// by the revs over its own, crossfaded at equal power by where the revs lie
+// between theirs on a log scale (a ratio of revs is a musical interval, so
+// the crossfade is even in pitch). Each loop keeps its place while it is
+// silent, so it comes back mid-loop, not from its start. A loop must be cut
+// to loop (a whole number of cycles, as a dyno loop is delivered); the bank
+// does not hide a seam.
+//
+//   b = enginevoice.bank_new(44100)
+//   enginevoice.bank_add(b, samples, frames, 7000.0, true)   // on load at 7000 rpm
+//   enginevoice.bank_render(b, rpm, true, out, n)             // the on set, revs eased to rpm
+//
+// The car crossfades the on and off sets by the load (`load_mix`), as it
+// does two voices.
+
+const BANK_MOST = 32                 // loops a bank holds, at most
+
+struct Bank {
+    rate: int
+    count: int
+    data: ptr                        // float[]: every loop's samples, one after another
+    total: int
+    begin: ptr                       // int[BANK_MOST]: where each loop starts in data
+    frames: ptr                      // int[BANK_MOST]
+    rpm: ptr                         // float[BANK_MOST]: the revs each was recorded at
+    on: ptr                          // int[BANK_MOST]: 1 on load, 0 off
+    place: ptr                       // float[BANK_MOST]: each loop's read, in its samples
+    was_on: float                    // the revs each set's last render ended at
+    was_off: float
+}
+
+bank_new(rate: int) -> *Bank {
+    if rate < 1000 { return null }
+    b = heap.new(Bank)
+    b.rate = rate
+    b.begin = calloc(BANK_MOST, 8)
+    b.frames = calloc(BANK_MOST, 8)
+    b.rpm = calloc(BANK_MOST, 8)
+    b.on = calloc(BANK_MOST, 8)
+    b.place = calloc(BANK_MOST, 8)
+    return b
+}
+
+bank_free(b: *Bank) {
+    if b == null { return }
+    if b.data != null { free(b.data) }
+    free(b.begin)
+    free(b.frames)
+    free(b.rpm)
+    free(b.on)
+    free(b.place)
+    free(b as ptr)
+}
+
+// A loop of `frames` samples (float[], one channel, at the bank's rate)
+// recorded at `rpm`, on load or off. Copied. False when the bank is full or
+// the loop is empty.
+bank_add(b: *Bank, samples: ptr, frames: int, rpm: float, on_load: bool) -> bool {
+    if b == null || samples == null || frames < 2 || rpm <= 0.0 || b.count >= BANK_MOST { return false }
+    grown = realloc(b.data, (b.total + frames) * 8)
+    if grown == null { return false }
+    b.data = grown
+    d = b.data as float[]
+    src = samples as float[]
+    i = 0
+    while i < frames {
+        d[b.total + i] = src[i]
+        i = i + 1
+    }
+    k = b.count
+    (b.begin as int[])[k] = b.total
+    (b.frames as int[])[k] = frames
+    (b.rpm as float[])[k] = rpm
+    (b.on as int[])[k] = 0
+    if on_load { (b.on as int[])[k] = 1 }
+    (b.place as float[])[k] = 0.0
+    b.total = b.total + frames
+    b.count = b.count + 1
+    return true
+}
+
+bank_count(b: *Bank) -> int { return b.count }
+
+// Whether the bank holds any loop on load (or off).
+bank_has(b: *Bank, on_load: bool) -> bool {
+    want = 0
+    if on_load { want = 1 }
+    k = 0
+    while k < b.count {
+        if (b.on as int[])[k] == want { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// `n` samples of the on set (or the off set) into `out` (float[]), the revs
+// eased in a line from where that set's last render ended to `rpm`. Silence
+// when the set is empty.
+bank_render(b: *Bank, rpm: float, on_load: bool, out: ptr, n: int) {
+    o = out as float[]
+    want = 0
+    if on_load { want = 1 }
+    was = b.was_off
+    if on_load { was = b.was_on }
+    if was <= 0.0 { was = rpm }
+    revs = (b.rpm as float[])
+    sets = (b.on as int[])
+    i = 0
+    while i < n {
+        r = was + (rpm - was) * i as float / n as float
+        if r < 1.0 { r = 1.0 }
+        // The loops either side: the highest at or under the revs and the
+        // lowest at or over them, of this set.
+        below = 0 - 1
+        above = 0 - 1
+        k = 0
+        while k < b.count {
+            if sets[k] == want {
+                if revs[k] <= r && (below < 0 || revs[k] > revs[below]) { below = k }
+                if revs[k] >= r && (above < 0 || revs[k] < revs[above]) { above = k }
+            }
+            k = k + 1
+        }
+        y = 0.0
+        if below < 0 && above >= 0 {
+            y = bank_read(b, above, r)
+        } else if above < 0 && below >= 0 {
+            y = bank_read(b, below, r)
+        } else if below >= 0 {
+            if below == above || revs[above] <= revs[below] {
+                y = bank_read(b, below, r)
+            } else {
+                w = log(r / revs[below]) / log(revs[above] / revs[below])
+                y = cos(0.5 * PI * w) * bank_read(b, below, r) + sin(0.5 * PI * w) * bank_read(b, above, r)
+            }
+        }
+        o[i] = y
+        i = i + 1
+    }
+    if on_load { b.was_on = rpm } else { b.was_off = rpm }
+}
+
+// The next sample of loop `k` pitched to `rpm`, its read moved on.
+bank_read(b: *Bank, k: int, rpm: float) -> float {
+    d = b.data as float[]
+    first = (b.begin as int[])[k]
+    frames = (b.frames as int[])[k]
+    places = b.place as float[]
+    at = places[k]
+    i0 = at as int
+    frac = at - i0 as float
+    i1 = i0 + 1
+    if i1 >= frames { i1 = 0 }
+    y = d[first + i0] + (d[first + i1] - d[first + i0]) * frac
+    at = at + rpm / (b.rpm as float[])[k]
+    while at >= frames as float { at = at - frames as float }
+    places[k] = at
+    return y
 }
 
 // --- measures -------------------------------------------------------------------------------------------------
