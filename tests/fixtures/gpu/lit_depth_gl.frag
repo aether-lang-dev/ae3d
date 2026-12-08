@@ -15,6 +15,11 @@ struct Cut {
     int joints5;
     int joints6;
     int joints7;
+    float fade;
+    float fade_turn;
+    int section_on;
+    vec4 section_plane;
+    vec4 section_cap;
 };
 struct Wounds {
     int count;
@@ -55,6 +60,8 @@ struct DrawMaterial {
     int rough_metal_map;
     int occlusion_map;
     float occlusion_strength;
+    float clearcoat;
+    float clearcoat_roughness;
     int layers;
     vec4 layer_scale;
     vec4 layer_roughness;

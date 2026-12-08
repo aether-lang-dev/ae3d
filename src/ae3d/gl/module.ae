@@ -1619,7 +1619,7 @@ draw_levels(r: *GLRenderer, m: *Model, slots: *ProgramSlots) {
                 blend = core.surface_blend(m, material)
                 if blend == core.BLEND_OPAQUE && count > 0 {
                     apply_material(r, slots, material)
-                    apply_transparency(r, slots, blend, material)
+                    apply_transparency(r, slots, m, blend, material)
                     apply_texture(r, slots, texture_for(r, material))
                     apply_normal_map(r, slots, normal_for(r, material))
                     apply_emissive_map(r, slots, emissive_for(r, material))
@@ -2088,11 +2088,15 @@ const MAX_LIGHTS = 16
 const LIGHT_SLOTS = 11
 
 struct ProgramSlots {
-    // The ground's layers' arrays (#1114): never bound here, but given a
-    // unit of their own, as a sampler2DArray left at unit 0 beside the
-    // colour's sampler2D is a draw the driver refuses.
-    layer_albedo: int
-    layer_normal: int
+    // The ground's layers' array (#1114) and the decals' pictures and
+    // lists (#1116): never bound here, but given units of their own, as a
+    // sampler2DArray left at unit 0 beside the colour's sampler2D is a draw
+    // the driver refuses. The decals' buffers share the lamps' units, being
+    // of their type, and are never read: the decal count is 0.
+    layer_maps: int
+    decal_maps: int
+    decal_records: int
+    decal_words: int
     program: int
     frame_stamp: int
     // The clustered lamps (#468): the grid's shape and the matrices a
@@ -2218,6 +2222,8 @@ struct ProgramSlots {
     emissive_sampler: int
     has_emissive_map: int
     material_emissive: int
+    material_clearcoat: int
+    material_clearcoat_roughness: int
     normal_strength: int
     occlusion_strength: int
     capture_channel: int
@@ -3756,7 +3762,8 @@ lit_pixel_blank() -> *GpuShader {
                          Texture { image: null }, Texture { image: null }, Vec4s { data: null }, Floats { data: null },
                          Texture { image: null }, Texture { image: null }, Texture { image: null }, Texture { image: null },
                          Texture { image: null }, Texture { image: null }, Texture { image: null },
-                         TextureArray { image: null }, TextureArray { image: null })
+                         TextureArray { image: null },
+                         TextureArray { image: null })
 }
 
 compile_program(vertex_source: string, fragment_source: string, label: string) -> int {
@@ -3914,6 +3921,8 @@ slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     s.emissive_sampler = gl_uniform_location(program, "emissiveMap")
     s.has_emissive_map = gl_uniform_location(program, "hasEmissiveMap")
     s.material_emissive = gl_uniform_location(program, "materialEmissive")
+    s.material_clearcoat = gl_uniform_location(program, "materialClearcoat")
+    s.material_clearcoat_roughness = gl_uniform_location(program, "materialClearcoatRoughness")
     s.has_normal_map = gl_uniform_location(program, "hasNormalMap")
     s.normal_strength = gl_uniform_location(program, "normalStrength")
     s.occlusion_strength = gl_uniform_location(program, "occlusionStrength")
@@ -3929,8 +3938,10 @@ slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     s.fog_end = gl_uniform_location(program, "fogEnd")
     s.fog_radiance = gl_uniform_location(program, "fogRadiance")
     s.fog_intensity = gl_uniform_location(program, "fogIntensity")
-    s.layer_albedo = gl_uniform_location(program, "layerAlbedo")
-    s.layer_normal = gl_uniform_location(program, "layerNormal")
+    s.layer_maps = gl_uniform_location(program, "layerMaps")
+    s.decal_maps = gl_uniform_location(program, "decalMaps")
+    s.decal_records = gl_uniform_location(program, "decalRecords")
+    s.decal_words = gl_uniform_location(program, "decalWords")
     s.loaded_names = 0 as uint64
     // Nothing has been written into this program yet, so what it holds is
     // whatever GLSL leaves a uniform at, which is not what a default is.
@@ -4178,6 +4189,11 @@ struct ClipSlots {
     joints6: int
     joints7: int
     detached: int
+    fade: int
+    fade_turn: int
+    section_on: int
+    section_plane: int
+    section_cap: int
 }
 
 clip_slots_of(program: int) -> ClipSlots {
@@ -4194,7 +4210,12 @@ clip_slots_of(program: int) -> ClipSlots {
         joints5: gl_uniform_location(program, "clipJoints5"),
         joints6: gl_uniform_location(program, "clipJoints6"),
         joints7: gl_uniform_location(program, "clipJoints7"),
-        detached: gl_uniform_location(program, "clipDetached")
+        detached: gl_uniform_location(program, "clipDetached"),
+        fade: gl_uniform_location(program, "fade"),
+        fade_turn: gl_uniform_location(program, "fadeTurn"),
+        section_on: gl_uniform_location(program, "sectionOn"),
+        section_plane: gl_uniform_location(program, "sectionPlane"),
+        section_cap: gl_uniform_location(program, "sectionCap")
     }
 }
 
@@ -4211,7 +4232,12 @@ send_clip_joints(c: ClipSlots, m: *Model) {
     gl_uniform_int(c.joints7, core.model_clip_word(m, 7))
 }
 
+// A faded model's screen-door's turn this frame (#1115): turned each frame
+// where the temporal pass folds the frames, still where nothing does.
+var g_fade_turn = 0.0
+
 send_clip(c: ClipSlots, m: *Model) {
+    send_view_cut(c, m)
     if m == null || !m.clip_on {
         gl_uniform_int(c.on, 0)
         // The vertex stage reads the joints whether or not there is a cut.
@@ -4226,6 +4252,21 @@ send_clip(c: ClipSlots, m: *Model) {
     detached = 0
     if m.clip_detached { detached = 1 }
     gl_uniform_int(c.detached, detached)
+}
+
+// How a model is seen (#1115): its fade and its section, or neither.
+send_view_cut(c: ClipSlots, m: *Model) {
+    fade = 0.0
+    if m != null { fade = m.fade }
+    gl_uniform_float(c.fade, fade)
+    gl_uniform_float(c.fade_turn, g_fade_turn)
+    if m == null || !m.section_on {
+        gl_uniform_int(c.section_on, 0)
+        return
+    }
+    gl_uniform_int(c.section_on, 1)
+    gl_uniform_vec4(c.section_plane, m.section_plane.x, m.section_plane.y, m.section_plane.z, m.section_plane.w)
+    gl_uniform_vec4(c.section_cap, m.section_cap.x, m.section_cap.y, m.section_cap.z, 1.0)
 }
 
 // A model's wounds (#543), or none, likewise sent for every model drawn
@@ -7069,7 +7110,8 @@ renderer_sky_irradiance(r: *GLRenderer, n: Vec3) -> Vec3 {
 // screen's occlusion after them.
 const SKY_LIGHT_UNIT = 10
 const OCCLUSION_UNIT = 13
-// The ground's layers' two arrays, past the grass field's (#1114).
+// The ground's layers' array (#1114) and the decals' pictures (#1116),
+// past the grass field's.
 const LAYER_UNIT = 15
 // The bloom's levels at most, as the Vulkan backend has them (vktargets).
 const BLOOM_LEVELS = 6
@@ -7592,6 +7634,11 @@ renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
     r.last_materials = 0
     r.last_textures = 0
     r.frame_stamp = r.frame_stamp + 1
+    g_fade_turn = 0.0
+    if r.enable_taa {
+        turn = ((r.frame_stamp % 4096) as float) * 0.6180339887
+        g_fade_turn = turn - ((turn as int) as float)
+    }
     r.scene_time = platform.scene_time() - r.scene_start
     r.bound_material = null
     r.bound_material_set = false
@@ -7757,8 +7804,9 @@ batchable(r: *GLRenderer, m: *Model) -> bool {
     // A skinned figure draws on its own (see the Vulkan renderer's batchable):
     // the merge pass culls by the bind pose's bounds at the origin.
     if m.skeleton != null { return false }
-    // A cut, a wound or a damage mask is the model's own: it draws on its own.
-    if m.clip_on || m.wound_count > 0 || m.damage != null { return false }
+    // A cut, a fade or a section (#1115), a wound or a damage mask is the
+    // model's own: it draws on its own.
+    if core.model_cut(m) || m.wound_count > 0 || m.damage != null { return false }
     if core.model_group_count(m) > 0 { return false }
     if core.model_uniform_count(m) > 0 { return false }
     if core.shader_valid(&m.shader) { return false }
@@ -8313,7 +8361,7 @@ cutout_prepassable(r: *GLRenderer, m: *Model) -> bool {
     if m == null || !m.visible || m.vao == 0 || !cut_anywhere(m) { return false }
     if !model_in_pass(m, false) { return false }
     if m.skeleton != null || core.model_pose_bank(m) != null || core.shader_valid(&m.shader) { return false }
-    if m.clip_on || m.wound_count > 0 || m.damage != null { return false }
+    if core.model_cut(m) || m.wound_count > 0 || m.damage != null { return false }
     if m.is_instanced && m.instances != null && geometry.inst_is_points(m.instances) == 1 { return false }
     if core.model_is_impostor(m) { return false }
     return true
@@ -8355,7 +8403,7 @@ draw_batch(r: *GLRenderer, b: *GLBatch, view_projection: *Mat4, light: *Light, c
     apply_material(r, slots, material)
     // Its members share a material: a cutout's were prepassed alike.
     r.prepassed_draw = (b.first as *Model).prepass_stamp == r.frame_stamp
-    apply_transparency(r, slots, core.BLEND_OPAQUE, material)
+    apply_transparency(r, slots, null, core.BLEND_OPAQUE, material)
     r.prepassed_draw = false
     apply_texture(r, slots, texture_for(r, material))
     apply_normal_map(r, slots, normal_for(r, material))
@@ -8560,7 +8608,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
 
             if (blend != core.BLEND_OPAQUE) == transparent_pass {
                 apply_material(r, slots, material)
-                apply_transparency(r, slots, blend, material)
+                apply_transparency(r, slots, m, blend, material)
                 apply_texture(r, slots, texture_for(r, material))
                 apply_normal_map(r, slots, normal_for(r, material))
                 apply_emissive_map(r, slots, emissive_for(r, material))
@@ -8573,7 +8621,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
 
         if (blend != core.BLEND_OPAQUE) == transparent_pass {
             apply_material(r, slots, m.material)
-            apply_transparency(r, slots, blend, m.material)
+            apply_transparency(r, slots, m, blend, m.material)
             apply_texture(r, slots, texture_for(r, m.material))
             apply_normal_map(r, slots, normal_for(r, m.material))
             apply_emissive_map(r, slots, emissive_for(r, m.material))
@@ -8601,7 +8649,7 @@ texture_for(r: *GLRenderer, material: *Material) -> int {
 // SRC_ALPHA, ONE, so where flames cross they brighten; the rest by the
 // frame's own SRC_ALPHA, ONE_MINUS_SRC_ALPHA. The shader is told which, for
 // what alpha it writes (surfaceBlend).
-apply_transparency(r: *GLRenderer, slots: *ProgramSlots, blend: int, material: *Material) {
+apply_transparency(r: *GLRenderer, slots: *ProgramSlots, m: *Model, blend: int, material: *Material) {
     set_blend(r, true)
     if blend == core.BLEND_ADD {
         glapi.glBlendFunc(glapi.SRC_ALPHA as uint32, glapi.ONE as uint32)
@@ -8616,8 +8664,9 @@ apply_transparency(r: *GLRenderer, slots: *ProgramSlots, blend: int, material: *
         // Over its own prepassed depth (prepass_cutouts) a cutout tests and
         // does not write; every other opaque surface writes its own.
         if r.prepassed_draw { gl_set_depth_mask(0) } else { gl_set_depth_mask(1) }
-        // Culled as its material says (doubleSided, #1185).
-        set_face_culling(r, core.material_culled(material))
+        // Culled as its material says (doubleSided, #1185), and not where
+        // the model is sectioned: its inside is the cap (#1115).
+        set_face_culling(r, core.model_culls(m, material))
     }
 }
 
@@ -8698,8 +8747,8 @@ set_frame_uniforms(r: *GLRenderer, slots: *ProgramSlots, view_projection: *Mat4,
     gl_uniform_int(slots.brdf_lut, SKY_LIGHT_UNIT + 1)
     gl_uniform_int(slots.sky_irradiance, SKY_LIGHT_UNIT + 2)
     gl_uniform_int(slots.occlusion_map, OCCLUSION_UNIT)
-    gl_uniform_int(slots.layer_albedo, LAYER_UNIT)
-    gl_uniform_int(slots.layer_normal, LAYER_UNIT)
+    gl_uniform_int(slots.layer_maps, LAYER_UNIT)
+    gl_uniform_int(slots.decal_maps, LAYER_UNIT)
     gl_uniform_int(slots.occlusion_history, r.occlusion_history)
     gi_off = 0
     if r.gi == core.GI_OFF { gi_off = 1 }
@@ -8824,6 +8873,8 @@ cluster_uniforms(r: *GLRenderer, slots: *ProgramSlots) {
     gl_uniform_mat4(slots.cluster_view_projection, &g.view_projection)
     gl_uniform_int(slots.cluster_lights, CLUSTER_LIGHT_UNIT)
     gl_uniform_int(slots.cluster_words, CLUSTER_WORD_UNIT)
+    gl_uniform_int(slots.decal_records, CLUSTER_LIGHT_UNIT)
+    gl_uniform_int(slots.decal_words, CLUSTER_WORD_UNIT)
 }
 
 // Whichever light the scene is shadowed and shaded by: the one the caller
@@ -9061,6 +9112,8 @@ set_material_uniforms(slots: *ProgramSlots, material: *Material) {
     gl_uniform_float(slots.material_ember_cover, material.ember_cover)
     gl_uniform_float(slots.material_ember_glow, material.ember_glow)
     gl_uniform_vec3(slots.material_emissive, material.emissive.x, material.emissive.y, material.emissive.z)
+    gl_uniform_float(slots.material_clearcoat, material.clearcoat)
+    gl_uniform_float(slots.material_clearcoat_roughness, material.clearcoat_roughness)
 }
 
 // A shadow mesh edited after the model was added -- dented with it (ae3d.dent)

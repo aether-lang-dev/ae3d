@@ -161,7 +161,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_parallax test_vertex_colour test_ground_layers test_screen_stage test_volumetric_fog test_colour_grade test_clouds
+GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -465,6 +465,7 @@ if command -v blender >/dev/null 2>&1 || [ -n "${BLENDER:-}" ]; then
     check_exported resources/blender/showcase.blend resources/blender/showcase
     check_exported resources/blender/zombie_street.blend resources/blender/zombie_street
     check_exported resources/blender/car.blend resources/blender/car
+    check_exported tests/fixtures/lights.blend tests/fixtures/exported_lights
 else
     skip "exported fixtures" "no Blender"
 fi
