@@ -1960,6 +1960,25 @@ lands on the rows the numbers give, within a pixel; a crowd of foxes at
 their own poses the same; a walking group followed stays 55-62% of the
 height and never moves the camera further in a frame than it moved.
 
+**It rolls** (#1272). `core.camera_set_roll(c, radians)` turns the view
+about its direction, its top toward its right: a cockpit camera whose
+horizon follows the chassis by a share, as racing sims' "roll chassis"
+setting does, the roll read from the car each frame. The view's right and
+up are turned after they are built level from the world's up, so the view
+matrix, culling (from the view-projection's planes), the temporal
+reprojection and the shadow cascades all take it; free-look and its keys
+keep their level basis (`camera_level_right`). `camera_set_up(c, up)`
+builds the view from an up of its own instead, for a camera held to an
+object's whole rotation; (0, 0, 0) gives the world's back. A roll of 0 is
+the view as it was, to the bit. The Camera component and a scene file carry
+`roll` in degrees beside yaw and pitch. `tests/test_camera_roll`: on
+Vulkan (Apple and lavapipe) a level ground's horizon under a 0.2 rad roll
+lies within 0.52 px of the line the projection gives, across the image; a
+camera rolled and rolled back draws its first image to the byte; at a 90
+degree roll every slice's corners are inside its cascade's map (the
+farthest at 0.96 of its half width: a cascade is a sphere about the view's
+axis, so a roll never uncovers a band).
+
 ### Camera controllers (#823)
 
 Two controllers, each a module of its own that the engine runs from its update
