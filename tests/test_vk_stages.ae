@@ -17,12 +17,28 @@
 //   - transparent: the transparent stage carries it, more than the
 //     occlusion stage before it.
 // Compared stage against stage, not against a number of milliseconds, so a
-// faster or slower device holds the same. Headless; SKIP without Vulkan.
+// faster or slower device holds the same.
+//
+// The newer passes have stages of their own (#1275), each charged with its
+// work and nothing with it off: a grass field the device places (its
+// placing, and where stamps land between draws its blades), volumetric
+// fog, a program's screen pass, and the composite with a colour grade in
+// it. The leaf stages add up to the frame (shadow, scene and post), and
+// with the profiler on each stage is a `gpu: <stage>` section beside the
+// CPU's, its mean, its worst and the frame it was worst in. Headless; SKIP
+// without Vulkan.
 
 import std.list
+import std.string
 import ae3d.core
 import ae3d.vulkan
 import ae3d.loader
+import ae3d.grass
+import ae3d.grade
+import ae3d.profiler
+import ae3d.shaderlib (mat4_floats, Texture)
+import tests.lib.scenepass
+import tests.lib.scenepass_spirv
 
 const WIDTH = 640
 const HEIGHT = 360
@@ -124,6 +140,165 @@ median(v: float[], from: int, n: int) -> float {
     return (v[from + n / 2 - 1] + v[from + n / 2]) * 0.5
 }
 
+// The stage named `name`'s index.
+stage_of(name: string) -> int {
+    k = 0
+    while k < vulkan.STAGE_COUNT {
+        if string.equals(vulkan.stage_name(k), name) == 1 { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// The profiler's section named `name`, or -1.
+section_of(name: string) -> int {
+    k = 0
+    while k < profiler.sections() {
+        if string.equals(profiler.name(k), name) == 1 { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// The grass, the fog, the screen pass and the composite's grade, each on
+// and off, over a ground under a camera looking along it.
+newer_stages(backend: *Backend, r: *VKRenderer, ms: float[]) {
+    grass_stage = stage_of("grass")
+    fog_stage = stage_of("fog")
+    screen_stage = stage_of("screen_pass")
+    composite_stage = stage_of("composite")
+    check("the grass, the fog, the screen pass and the composite are stages",
+          grass_stage > 0 && fog_stage > 0 && screen_stage > 0 && composite_stage > 0 && stage_of("post_rest") > 0)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 6.0, 14.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.3, 1.0, 0.4))
+    ground = loader.cube(1.0)
+    core.model_set_position(ground, 0.0, 0.0 - 0.1, 0.0)
+    core.model_set_scale(ground, 80.0, 0.2, 80.0)
+    core.model_matte(ground, 0.45, 0.32, 0.2)
+    core.backend_add_model(backend, ground)
+
+    measure(backend, r, cam, light, ms)
+    bare_grass = ms[grass_stage]
+    bare_fog = ms[fog_stage]
+    bare_screen = ms[screen_stage]
+    println("    bare ground: grass ${bare_grass}, fog ${bare_fog}, screen pass ${bare_screen}, composite ${ms[composite_stage]} ms")
+    // Nothing is two stamps side by side, the timer's step: lavapipe's
+    // 0.07 to 0.085 ms, an M1's 0.02 (the grass's two spans, 0.05).
+    check("with none of them on, the grass, the fog and the screen pass cost nothing (under 0.15 ms)",
+          bare_grass < 0.15 && bare_fog < 0.15 && bare_screen < 0.15)
+    check("and the composite, which every frame draws, costs something (${ms[composite_stage]} ms)", ms[composite_stage] > 0.0)
+    // A pass over the frame, as the screen pass is: what one costs here.
+    full_screen = ms[composite_stage]
+
+    // A field of grass the device places.
+    f = grass.grass_field_create(0.0 - 30.0, 0.0 - 30.0, 60.0, 60.0, 4.0)
+    grass.grass_field_set_blades(f, 0.5, 0.05, 1.0)
+    grass.grass_field_set_budget(f, 100000000)
+    grass.grass_field_set_device(f, true)
+    k = 0
+    while k < grass.LODS {
+        core.backend_add_model(backend, grass.grass_field_model(f, k))
+        k = k + 1
+    }
+    grass.grass_field_update(f, cam, HEIGHT)
+    measure(backend, r, cam, light, ms)
+    println("    grass: grass ${ms[grass_stage]}, opaque ${ms[5]} ms")
+    check("a field of grass is the grass stage's (${ms[grass_stage]} ms against ${bare_grass})",
+          ms[grass_stage] > bare_grass + 0.01)
+    k = 0
+    while k < grass.LODS {
+        core.backend_remove_model(backend, grass.grass_field_model(f, k))
+        k = k + 1
+    }
+    grass.grass_field_destroy(f)
+
+    // Volumetric fog.
+    vulkan.renderer_set_volumetric_fog(r, 0.08, 0.0, 0.0, 40.0, 0.0, 1.0)
+    measure(backend, r, cam, light, ms)
+    println("    fog: fog ${ms[fog_stage]}, post_rest ${ms[stage_of("post_rest")]} ms")
+    check("volumetric fog is the fog stage's (${ms[fog_stage]} ms against ${bare_fog})", ms[fog_stage] > bare_fog + 0.01)
+    vulkan.renderer_set_volumetric_fog(r, 0.0, 0.0, 0.0, 40.0, 0.0, 1.0)
+
+    // A program's screen pass.
+    ident = mat4_floats(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    pass = scenepass.scene_mark(Texture { image: null }, Texture { image: null }, ident, 2.0)
+    vulkan.renderer_set_screen_pass(r, pass, scenepass_spirv.mark())
+    vulkan.renderer_set_screen_pass_stage(r, true)
+    measure(backend, r, cam, light, ms)
+    println("    screen pass: screen_pass ${ms[screen_stage]} ms")
+    // A pass over the frame is the composite's cost or so. Where that is
+    // within the timer's step (an M1's 0.02 ms at this size), the stage
+    // holds only that it took no one else's work; where it is past it
+    // (lavapipe's 1.9 ms), it carries a quarter of one at least.
+    if full_screen > 0.15 {
+        check("a program's screen pass is the screen pass stage's (${ms[screen_stage]} ms against ${bare_screen}, a pass over the frame ${full_screen})",
+              ms[screen_stage] > bare_screen + full_screen * 0.25)
+    } else {
+        check("a program's screen pass, within the timer's step here, takes no other pass's work (${ms[screen_stage]} ms)",
+              ms[screen_stage] < 0.15)
+    }
+    vulkan.renderer_set_screen_pass(r, null, null)
+
+    // A colour grade, in the composite: the composite stage carries it.
+    g = grade.neutral(16)
+    lut = vulkan.renderer_grade_new(r, g.size, g.texels)
+    vulkan.renderer_set_grade(r, lut, g.size, 0, 0, 0.0)
+    measure(backend, r, cam, light, ms)
+    println("    graded: composite ${ms[composite_stage]} ms")
+    check("graded, the composite is its own stage, costing something (${ms[composite_stage]} ms)", ms[composite_stage] > 0.0)
+
+    // One frame's leaves against its whole: the stamps between them
+    // telescope, so they agree to the timer's rounding.
+    vulkan.renderer_set_volumetric_fog(r, 0.08, 0.0, 0.0, 40.0, 0.0, 1.0)
+    core.backend_render(backend, cam, light)
+    core.backend_render(backend, cam, light)
+    core.backend_render(backend, cam, light)
+    whole = vulkan.renderer_stage_ms(r, 0) + vulkan.renderer_stage_ms(r, 1) + vulkan.renderer_stage_ms(r, 2)
+    leaves = 0.0
+    k = 3
+    while k < vulkan.STAGE_COUNT {
+        leaves = leaves + vulkan.renderer_stage_ms(r, k)
+        k = k + 1
+    }
+    check("a frame's leaf stages add up to its shadow, scene and post (${leaves} against ${whole} ms)",
+          whole > 0.0 && leaves > whole - 0.001 && leaves < whole + 0.001)
+
+    // The profiler: each stage a `gpu:` section, its worst the worst of
+    // the frames it was given, at one of them.
+    profiler.set_on(true, 0)
+    first = profiler.frame_number()
+    i = 0
+    while i < 12 {
+        core.backend_render(backend, cam, light)
+        profiler.frame_end()
+        i = i + 1
+    }
+    fog_section = section_of("gpu: fog")
+    composite_section = section_of("gpu: composite")
+    check("with the profiler on, each stage is a gpu: section (fog ${fog_section}, composite ${composite_section}, of ${profiler.sections()})",
+          fog_section >= 0 && composite_section >= 0 && section_of("gpu: grass") >= 0 && section_of("gpu: screen_pass") >= 0)
+    if fog_section >= 0 {
+        mean = profiler.mean_ms(fog_section)
+        worst = profiler.worst_ms(fog_section)
+        at = profiler.worst_frame(fog_section)
+        println("    profile gpu: fog mean=${mean} worst=${worst} at=${at} calls=${profiler.calls_per_frame(fog_section)}")
+        check("its mean is the fog's and its worst no less, at a frame that was drawn (${at}, of ${first} to ${first + 11})",
+              mean > 0.0 && worst >= mean && at >= first && at <= first + 11)
+    }
+    profiler.set_on(false, 0)
+    vulkan.renderer_set_volumetric_fog(r, 0.0, 0.0, 0.0, 40.0, 0.0, 1.0)
+    vulkan.renderer_set_grade(r, 0, 0, 0, 0, 0.0)
+    vulkan.renderer_texture_free(r, lut)
+    grade.grade_free(g)
+
+    core.backend_remove_model(backend, ground)
+    core.model_free(ground)
+    core.light_free(light)
+    core.camera_free(cam)
+}
+
 main() {
     println("vk_stages: each stage of the Vulkan frame charged with its own work")
     if !vulkan.available() {
@@ -164,6 +339,8 @@ main() {
     println("    transparent scene: camdepth ${ms[3]}, opaque ${ms[5]}, occlusion ${ms[6]}, transparent ${ms[7]} ms a frame, the median of ${FRAMES - 2}")
     check("the transparent draws are the transparent stage's, not the occlusion's", ms[7] > 0.0 && ms[7] > ms[6] && ms[7] > ms[5])
     drop_layers(&backend, glass)
+
+    newer_stages(&backend, r, ms)
 
     free(block)
     core.light_free(light)

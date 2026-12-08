@@ -75,6 +75,7 @@ import ae3d.shaders.throng (Throng)
 import ae3d.vkquote (VertexRing)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, TextureArray, Floats, Vec4s, zero_mat4, splat4, AccelerationStructure)
 import std.io
+import ae3d.profiler
 import std.string
 
 exports (picture_update, 
@@ -92,6 +93,7 @@ exports (picture_update,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, pass_ms, pipeline_binds, set_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
+    stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     render_scale, set_taa, taa, taa_history, set_ssr, ssr, set_ssr_params, ssr_road_height, ssr_strength, set_ssao, ssao, ssao_radius,
     ssao_intensity, occlusion_pass, mark_sky_done, mark_opaque_done, mark_occlusion_done,
@@ -125,13 +127,40 @@ const FRAMES = 2
 // semaphore that the frame's submit signals and its present waits on.
 const PRESENT_IMAGES = 16
 // Timestamps a frame, and the stages they split its time into: 0 shadow
-// (all of 8 to 10), 1 scene (all of 3 to 7), 2 post, 3 camera depth, 4 sky,
-// 5 opaque, 6 occlusion, 7 transparent, and the shadow stage's own split:
-// 8 the crowds' sorts, 9 the rays' structure, 10 the maps (and any lamp's
-// faces). The stamps in order: the frame's start, the sorts done, the
-// structure built, the shadow work done, then the scene's five and post.
-const STAMPS = 10
-const STAGES = 11
+// (the sorts, the grass's placing, the rays' structure and the maps), 1
+// scene (camera depth to transparent, the grass's blades among them), 2
+// post (all of it), 3 camera depth, 4 sky, 5 opaque, 6 occlusion, 7
+// transparent, 8 the crowds' sorts (and the clusters' cut), 9 the rays'
+// structure, 10 the maps (and any lamp's faces), 11 grass (its placing and
+// its blades' draws, #1275), 12 volumetric fog, 13 the program's screen
+// pass, 14 the composite (the tone curve and the colour grade), 15 the
+// rest of post (the reflection, the temporal pass or DLSS, the upscaler,
+// depth of field, the bloom, the hooks). The leaves -- 3 to 15 less 0 to 2
+// -- add up to the frame. The stamps in order: the frame's start, the
+// sorts done, the grass placed, the structure built, the shadow work done;
+// the camera depth, the opaque draws, the grass's, the sky, the occlusion,
+// the transparent draws done; the fog's start and end, the screen pass's,
+// the composite's, and post's end.
+const STAMPS = 18
+const STAGES = 16
+// The stamps by name.
+const STAMP_SORTED = 1
+const STAMP_GRASS_PLACED = 2
+const STAMP_RAYS = 3
+const STAMP_SHADOW = 4
+const STAMP_CAMDEPTH = 5
+const STAMP_OPAQUE = 6
+const STAMP_GRASS_DRAWN = 7
+const STAMP_SKY = 8
+const STAMP_OCCLUSION = 9
+const STAMP_SCENE = 10
+const STAMP_FOG_START = 11
+const STAMP_FOG_END = 12
+const STAMP_SCREEN_START = 13
+const STAMP_SCREEN_END = 14
+const STAMP_COMPOSITE_START = 15
+const STAMP_COMPOSITE_END = 16
+const STAMP_POST = 17
 // When in the frame's end a hook records: what measures the scene, then
 // what draws over it, then what reads the finished picture.
 const STAGE_MEASURE = 0
@@ -178,6 +207,8 @@ var g_fence_stuck = false          // a fence wait ran out: no more are tried
 var g_stamp_next = 0
 var g_pass_ms: ptr = null          // float[STAGES]
 var g_ticks: ptr = null            // long[STAMPS]
+var g_stamp_frames: ptr = null     // int[FRAMES]: the profiler's frame each slot's stamps are of
+var g_stage_sections: ptr = null   // int[STAGES]: the profiler's sections, made when it is first on
 
 // What a frame costs in changes of mind, the same way the OpenGL backend
 // counts them. A pipeline bound twice in a row is bound once.
@@ -531,6 +562,7 @@ scratch() {
     g_sent = calloc(FRAMES, 4)
     g_pass_ms = calloc(STAGES, 8)
     g_ticks = calloc(STAMPS, 8)
+    g_stamp_frames = calloc(FRAMES, 4)
     g_scene_clear = calloc(4, 4)
     g_dlss_camera = calloc(1, DLSS_CAMERA_BYTES)
     g_dlss_images = calloc(4, DLSS_IMAGE_BYTES)
@@ -726,12 +758,18 @@ span(a: int, b: int) -> float {
 // built. A frame that did neither gets them where it is.
 mark_sorted() {
     if !vkhost.recording() || vkhost.pass_open() { return }
-    stamp_through(1)
+    stamp_through(STAMP_SORTED)
+}
+
+// The grass fields placed on the device for this frame (#1237), or none.
+mark_grass_placed() {
+    if !vkhost.recording() || vkhost.pass_open() { return }
+    stamp_through(STAMP_GRASS_PLACED)
 }
 
 mark_rays_built() {
     if !vkhost.recording() || vkhost.pass_open() { return }
-    stamp_through(2)
+    stamp_through(STAMP_RAYS)
 }
 
 // The stamps this frame slot wrote last time round. Called after the
@@ -748,18 +786,68 @@ collect_stamps() {
                                  vk.QUERY_RESULT_64_BIT)
     if r != vk.SUCCESS { return }
     ms = g_pass_ms as float[]
-    ms[0] = span(0, 3)
-    ms[1] = span(3, 8)
-    ms[2] = span(8, 9)
-    ms[3] = span(3, 4)
-    // The opaque draws come before the sky (stamps 4 to 5, then 5 to 6).
-    ms[4] = span(5, 6)
-    ms[5] = span(4, 5)
-    ms[6] = span(6, 7)
-    ms[7] = span(7, 8)
-    ms[8] = span(0, 1)
-    ms[9] = span(1, 2)
-    ms[10] = span(2, 3)
+    ms[0] = span(0, STAMP_SHADOW)
+    ms[1] = span(STAMP_SHADOW, STAMP_SCENE)
+    ms[2] = span(STAMP_SCENE, STAMP_POST)
+    ms[3] = span(STAMP_SHADOW, STAMP_CAMDEPTH)
+    // The opaque draws, then the grass's, then the sky.
+    ms[4] = span(STAMP_GRASS_DRAWN, STAMP_SKY)
+    ms[5] = span(STAMP_CAMDEPTH, STAMP_OPAQUE)
+    ms[6] = span(STAMP_SKY, STAMP_OCCLUSION)
+    ms[7] = span(STAMP_OCCLUSION, STAMP_SCENE)
+    ms[8] = span(0, STAMP_SORTED)
+    ms[9] = span(STAMP_GRASS_PLACED, STAMP_RAYS)
+    ms[10] = span(STAMP_RAYS, STAMP_SHADOW)
+    ms[11] = span(STAMP_SORTED, STAMP_GRASS_PLACED) + span(STAMP_OPAQUE, STAMP_GRASS_DRAWN)
+    ms[12] = span(STAMP_FOG_START, STAMP_FOG_END)
+    ms[13] = span(STAMP_SCREEN_START, STAMP_SCREEN_END)
+    ms[14] = span(STAMP_COMPOSITE_START, STAMP_COMPOSITE_END)
+    ms[15] = span(STAMP_SCENE, STAMP_FOG_START) + span(STAMP_FOG_END, STAMP_SCREEN_START) +
+             span(STAMP_SCREEN_END, STAMP_COMPOSITE_START) + span(STAMP_COMPOSITE_END, STAMP_POST)
+    profile_stages()
+}
+
+// The stages of the finished frame into the profiler (AE3D_PROFILE, #1275),
+// as `gpu: <stage>`, at the frame they were recorded in. Nothing while it is
+// off.
+profile_stages() {
+    if !profiler.on() || g_stamp_frames == null { return }
+    if g_stage_sections == null {
+        g_stage_sections = calloc(STAGES, 4)
+        k = 0
+        while k < STAGES {
+            (g_stage_sections as int[])[k] = profiler.section("gpu: ${stage_name(k)}")
+            k = k + 1
+        }
+    }
+    frame = (g_stamp_frames as int[])[g_frame]
+    ms = g_pass_ms as float[]
+    k = 0
+    while k < STAGES {
+        profiler.add_finished((g_stage_sections as int[])[k], (ms[k] * 1000000.0) as long, frame)
+        k = k + 1
+    }
+}
+
+// A stage's name, as AE3D_PERF, the agent and the profiler say it.
+stage_name(stage: int) -> string {
+    if stage == 0 { return "shadow" }
+    if stage == 1 { return "scene" }
+    if stage == 2 { return "post" }
+    if stage == 3 { return "camdepth" }
+    if stage == 4 { return "sky" }
+    if stage == 5 { return "opaque" }
+    if stage == 6 { return "occlusion" }
+    if stage == 7 { return "transparent" }
+    if stage == 8 { return "sorts" }
+    if stage == 9 { return "rays" }
+    if stage == 10 { return "maps" }
+    if stage == 11 { return "grass" }
+    if stage == 12 { return "fog" }
+    if stage == 13 { return "screen_pass" }
+    if stage == 14 { return "composite" }
+    if stage == 15 { return "post_rest" }
+    return "?"
 }
 
 // What a stage of the last finished frame cost on the device, in
@@ -1460,7 +1548,7 @@ open_scene_pass() {
     // gone (the depth is resolved after the opaque draws), so its stage is
     // nothing, and the opaque draws are 4 to 5 -- the stage named for them.
     // Written as 3 alone, the opaque draws were reported as "camdepth".
-    stamp_through(4)
+    stamp_through(STAMP_CAMDEPTH)
     memset(g_clears, 0, 48 as long)
     c = g_clears as f32[]
     clear = g_scene_clear as f32[]
@@ -2838,7 +2926,7 @@ draw_sky(handle: int, texture: int, clouds: int) {
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
     g_bound_surface = 0 - 1
-    if stamps_between_draws() { stamp_through(6) }
+    if stamps_between_draws() { stamp_through(STAMP_SKY) }
 }
 
 // The clouds marched into `framebuffer`, `w` by `h` (#317), with the sky's
@@ -2908,7 +2996,14 @@ quoted_screen_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, p: p
 mark_opaque_done() {
     if !vkhost.recording() { return }
     open_scene_pass()
-    if stamps_between_draws() { stamp_through(5) }
+    if stamps_between_draws() { stamp_through(STAMP_OPAQUE) }
+}
+
+// The grass's blades drawn (after the other opaque draws, #1275), or none.
+mark_grass_drawn() {
+    if !vkhost.recording() { return }
+    open_scene_pass()
+    if stamps_between_draws() { stamp_through(STAMP_GRASS_DRAWN) }
 }
 
 // Whether a stamp written between two draws of a pass lands there. On a
@@ -2927,7 +3022,7 @@ stamps_between_draws() -> bool { return !vkdevice.portable() }
 mark_sky_done() {
     if !vkhost.recording() { return }
     open_scene_pass()
-    if stamps_between_draws() { stamp_through(6) }
+    if stamps_between_draws() { stamp_through(STAMP_SKY) }
 }
 
 // The depth resolved and the occlusion's input made: stamp 7, so the
@@ -2936,7 +3031,7 @@ mark_sky_done() {
 // particles, glass) was reported as "occlusion".
 mark_occlusion_done() {
     if !vkhost.recording() { return }
-    stamp_through(7)
+    stamp_through(STAMP_OCCLUSION)
 }
 
 // --- the shadow pass ---------------------------------------------------------------------------------------------
@@ -3130,7 +3225,7 @@ clusters_words() -> ptr { return vkdesc.clusters_words(g_frame) }
 // faces) and not as the camera depth that comes next.
 shadow_done() {
     if !vkhost.recording() || vkhost.pass_open() { return }
-    stamp_through(3)
+    stamp_through(STAMP_SHADOW)
 }
 
 shadow_end() {
@@ -3138,7 +3233,7 @@ shadow_end() {
     vk.vkCmdEndRenderPass(commands_now())
     g_in_shadow_pass = false
     vkhost.set_pass_open(false)
-    stamp_through(3)
+    stamp_through(STAMP_SHADOW)
     viewport(vktargets.render_width(), vktargets.render_height())
 }
 
@@ -3184,7 +3279,7 @@ resolve_scene_depth() -> bool {
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
     // The scene pass's edge: the opaque draws and the sky are done.
-    stamp_through(6)
+    stamp_through(STAMP_SKY)
     g_depth_resolved = true
     memset(g_clears, 0, 48 as long)
     (g_clears as f32[])[0] = 1.0
@@ -4461,7 +4556,7 @@ frame_end() -> bool {
     commands = commands_now()
     vk.vkCmdEndRenderPass(commands)
     vkhost.set_pass_open(false)
-    stamp_through(8)
+    stamp_through(STAMP_SCENE)
 
     if g_post_active {
         rw = vktargets.render_width()
@@ -4517,7 +4612,9 @@ frame_end() -> bool {
 
         // The volumetric fog (#915), over the scene's light at its size and
         // before the temporal pass, which smooths what its grid leaves.
+        stamp_through(STAMP_FOG_START)
         fogged = fog_pass(source, rw, rh)
+        stamp_through(STAMP_FOG_END)
         if fogged > 0 { source = fogged }
 
         // DLSS, in the temporal pass's place: the scene at its size, its
@@ -4567,7 +4664,9 @@ frame_end() -> bool {
 
         // The program's pass in the scene's light (#1119), where it asked
         // for it: what it makes is the light the rest of the chain reads.
+        stamp_through(STAMP_SCREEN_START)
         changed = program_before(source, source_w, source_h)
+        stamp_through(STAMP_SCREEN_END)
         if changed > 0 { source = changed }
 
         // The bloom over what the composite will show, and the composite, at
@@ -4594,7 +4693,9 @@ frame_end() -> bool {
 
         bloom = 0
         if g_bloom && !g_capture_bypass { bloom = bloom_chain(source, source_w, source_h) }
+        stamp_through(STAMP_COMPOSITE_START)
         draw_composite(source, bloom, blurred)
+        stamp_through(STAMP_COMPOSITE_END)
     }
 
     // The Aether modules' parts, by stage: its light measured (ae3d.vkmeter),
@@ -4606,9 +4707,10 @@ frame_end() -> bool {
     if !g_view_frame { run_hooks(0) }
     if !g_view_frame { g_blit_count = 0 }
 
-    stamp_through(9)
+    stamp_through(STAMP_POST)
     stamped = 0
     if g_stamp_next == STAMPS { stamped = 1 }
+    if g_stamp_frames != null { (g_stamp_frames as int[])[g_frame] = profiler.frame_number() }
     (g_stamped as int[])[g_frame] = stamped
     vk.vkEndCommandBuffer(commands)
 
