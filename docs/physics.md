@@ -363,6 +363,20 @@ not bodies at all but a model each, stepped with the world.
   it, the game blips through `set_throttle` and slips the clutch through
   `set_clutch`, heel and toe. `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
+- **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
+  damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
+  and the corner's unsprung mass (the wheel, upright, brake and half the
+  links). Set, each wheel is a mass of its own on its strut's line: the
+  strut between it and the chassis, the tyre a spring and a damper between
+  it and the road, as a quarter-car has it (Gillespie 1992, ch. 5). The
+  tyre's squeeze is the load its grip reads; the strut's force is what the
+  chassis gets; the wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi. The
+  road's rise comes from how the ray's distance changed over the step
+  before, so the tyre's damper acts on the road rising under it. Give the
+  chassis body the sprung mass (the car's less four unsprung): the wheels
+  weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
+  drawing the tyre. Unset, a wheel meets the road as a rigid radius, as
+  before, to the bit. It costs about 1.6 µs a wheel a step.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
@@ -384,7 +398,8 @@ on a pure-pursuit line until a key is pressed (`AE3D_CAR=formula` for the
 open-wheeler), followed by a sprung chase camera that widens its view
 with speed.
 
-Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
+Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
+`test_tyre_ride.ae`):
 - the tyre's lateral peak and cornering stiffness are the formula's to
   the newton; the slip after one relaxation length is 63% of its step;
   three minutes of 40 kW sliding at 30 m/s brings the tread to 74 C;
@@ -402,7 +417,15 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
 - stepped by the engine, the car is the car stepped by hand, to the bit;
   a front wheel's drawn turn is the road it rolled within 0.001 rad; a
   wheel rolling lays no marks, and wheels locked from 25 m/s lay a segment
-  every 0.3 m of the road they slid.
+  every 0.3 m of the road they slid;
+- with the tyre in the ride (280 kN/m, 20 kg a corner): at rest each tyre
+  is squeezed by its load over its stiffness to rounding, the four carrying
+  the whole car; held and dropped 2 mm, a front wheel hops at 23.345 Hz
+  where sqrt((k_t + k_s) / m_u) / 2 pi gives 23.337; at 30 m/s down 200 m
+  of an ISO 8608 class A road (2.8 mm rms) the chassis's vertical
+  acceleration is 1.91 m/s² rms against 2.04 from a pitch-plane car (heave,
+  pitch and two unsprung masses) integrated beside it; a restored car steps
+  on to the bit. Without it, `test_vehicle` reads the same to the digit.
 
 ## Dents
 
@@ -523,12 +546,78 @@ wall FLAT and broad, 629, for the same crash's energy. The game hears each
 press at the middle of the box's front. Two equal boxes met head on dent
 equally, each as deep as its force says. The same crash twice is the same
 mesh to the bit. A crash's press, from the contact to the dent with the
-state built, takes 2.9 ms on 1734 vertices, an event's time; contact dents
+state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
+time: the normals around it read the moved corners from the mesh, where
+the press has put them, rather than working out each one's folds again
+for every face around it. Contact dents
 without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
 crash, a wall crash and a head-on one on Vulkan.
 
-Parts that break off (#1259) and damage that changes how the car drives
-(#1260) come next.
+### Parts that break off
+
+A part held at points comes off as it is struck (`ae3d.breakoff`, #1259): a
+bumper hanging by one corner and then dropping to the road, a mirror
+knocked off, a door that swings open after a side hit and stays on its
+hinges.
+
+```aether
+b = breakoff.attach(car)                        // the car has a rigidbody and a crumple
+bumper = breakoff.part(b, bumper_object, 9.0)   // its model a child of the car's; 9 kg
+breakoff.mount(bumper, core.vec3(-0.1, 0.0, -0.8), 100000.0)   // a bolt, in the bumper's own
+breakoff.mount(bumper, core.vec3(-0.1, 0.0, 0.8), 100000.0)    // space, giving at 100 kN
+breakoff.on_break(b, broke, game)               // each mount that lets go, the mass the car lost
+breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none at rest past 60 m
+```
+
+- **Rigid**: the part's hull (from its mesh) is a collider of the body at
+  the part's place, its mass the body's, and it dents with the body.
+- **What loosens a mount**: a crush whose point is on the part pushes at
+  the body's crush force through the part's mounts still holding, each a
+  share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
+  takes most of it. A mount whose share is past what it has left lets go;
+  one that holds is loosened by half its share, so blows add up.
+- **Hanging**: once a mount lets go, the part is a body of its own, as the
+  body's material at its place was moving, held at each mount still holding
+  by a ball joint: one and it dangles, two and it swings about the line
+  through them (a hinge), three or more and it is held stiff, askew. A blow
+  on it loads its mounts as one on the body did, and a joint the solver
+  pulls past what its mount has left lets go (dragged, yanked). The part
+  and the body collide, a door swinging back against its frame, unless
+  the part's hull was authored deep into the body's: then the two keep
+  apart until it is clear (`physics.shape_overlaps_body`).
+- **Free**: when the last mount lets go, a body in the world with its own
+  hull, its dents in it, and its own crumple.
+- **What the game hears**: each mount that lets go, with the part, where
+  the mount was, how many still hold, and the mass the body lost (the
+  part's, when it first hangs; the body's mass drops by it). A wing's
+  downforce or a bumper's crush structure lost is the game's to take off.
+- **The physics underneath**: `physics.ball_joint(a, b, at, force, data)`
+  holds two bodies at a world point, turning freely about it, reported by
+  `physics.broken_joints` / `broken_joint(p, i)` (its `data`) after a step
+  that pulled it past `force`; `joint_free` lets it go.
+  `physics.hull_of_mesh_placed` is a mesh's hull in another body's frame,
+  and `hull_volume` what a density times it weighs.
+- **Debris**: past the count the oldest free part is removed, and one at
+  rest further than the distance from the body is.
+- **When**: every change to the world (a collider off the body, a body and
+  its joints made, a joint gone) is made at the start of the next step,
+  from what the last step's crushes and joints asked, so nothing changes
+  under contacts being told.
+
+Held to numbers (`tests/test_breakoff.ae`, a 1200 kg car 4 m long at
+400 kN, struck by a 300 kg block): a bumper on four 100 kN bolts struck at
+a corner at 9 m/s loses that corner's bolt and hangs from the other three,
+the car 10 kg lighter and the game told; struck at the other end at 12 m/s
+it drops and comes to rest on the road. A door on two hinges and a 30 kN
+latch, struck at its rear edge, loses the latch; the car struck again
+behind it spins away and leaves the door swinging open 23 degrees on its
+hinges, never through the body, and it stays on. A part with no mounts never comes off. The same
+run twice leaves the bumper to the bit where it lay. The step a bumper
+lets go in takes about 65 us, its hull of 294 vertices made and jointed.
+`tools/breakoff_showcase.ae` draws a car with its bumper hanging and its
+door swung open, and one whose bumper lies on the road, on Vulkan.
+
+Damage that changes how the car drives (#1260) comes next.
 
 ## Characters
 
