@@ -158,7 +158,8 @@ elif ! have_display; then
 elif ! built_ok zombie_street; then
     skip "zombie_street (measured)" "it did not build"
 else
-    run_measure opengl 7913
+    # On OpenGL its failures report and do not gate (ci.sh's on_backend, #1129).
+    on_backend opengl run_measure opengl 7913
     run_measure vulkan 7914
 fi
 
@@ -255,7 +256,7 @@ elif ! have_display; then
 elif ! built_ok zombie_street; then
     skip "zombie_street (critique)" "it did not build"
 else
-    run_critique opengl 7914
+    on_backend opengl run_critique opengl 7914
     run_critique vulkan 7926
 fi
 
@@ -321,7 +322,7 @@ elif ! have_display; then
 elif ! built_ok zombie_street; then
     skip "zombie_street (frame cost)" "it did not build"
 else
-    frame_cost opengl 7915
+    on_backend opengl frame_cost opengl 7915
     frame_cost vulkan 7916
 fi
 
@@ -453,6 +454,9 @@ scene_parity() {   # scene_parity <program> <name> <port> [VAR=value ...]
     parity_name="scene parity ($2)"
     parity_port="$3"
     shift 3
+    # OpenGL against Vulkan: a check that needs OpenGL, so its failures
+    # report and do not gate (ci.sh's on_backend, #1129).
+    side_of opengl
     parity_log="$(mktemp)"
     parity_gl_log="$(mktemp)"
     parity_vk_log="$(mktemp)"
@@ -518,6 +522,7 @@ scene_parity() {   # scene_parity <program> <name> <port> [VAR=value ...]
     wait "$parity_gl" 2>/dev/null
     wait "$parity_vk" 2>/dev/null
     rm -f "$parity_log" "$parity_gl_log" "$parity_vk_log"
+    gl_side=""
 }
 if ! built_ok scene_parity; then
     fail "scene_parity (build)"
