@@ -552,11 +552,12 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
   by a ball joint: one and it dangles, two and it swings about the line
   through them (a hinge), three or more and it is held stiff, askew. A blow
   on it loads its mounts as one on the body did, and a joint the solver
-  pulls past what its mount has left lets go (dragged, yanked). The body
-  and the part do not collide while it hangs.
+  pulls past what its mount has left lets go (dragged, yanked). The part
+  and the body collide, a door swinging back against its frame, unless
+  the part's hull was authored deep into the body's: then the two keep
+  apart until it is clear (`physics.shape_overlaps_body`).
 - **Free**: when the last mount lets go, a body in the world with its own
-  hull, its dents in it, and its own crumple; it collides with the body
-  again once clear of it.
+  hull, its dents in it, and its own crumple.
 - **What the game hears**: each mount that lets go, with the part, where
   the mount was, how many still hold, and the mass the body lost (the
   part's, when it first hangs; the body's mass drops by it). A wing's
@@ -579,10 +580,13 @@ Held to numbers (`tests/test_breakoff.ae`, a 1200 kg car 4 m long at
 a corner at 9 m/s loses that corner's bolt and hangs from the other three,
 the car 10 kg lighter and the game told; struck at the other end at 12 m/s
 it drops and comes to rest on the road. A door on two hinges and a 30 kN
-latch, struck at its rear edge, swings open on the hinges, 150 degrees in
-a second, and stays on. A part with no mounts never comes off. The same
+latch, struck at its rear edge, loses the latch; the car struck again
+behind it spins away and leaves the door swinging open 23 degrees on its
+hinges, never through the body, and it stays on. A part with no mounts never comes off. The same
 run twice leaves the bumper to the bit where it lay. The step a bumper
 lets go in takes about 65 us, its hull of 294 vertices made and jointed.
+`tools/breakoff_showcase.ae` draws a car with its bumper hanging and its
+door swung open, and one whose bumper lies on the road, on Vulkan.
 
 Damage that changes how the car drives (#1260) comes next.
 
