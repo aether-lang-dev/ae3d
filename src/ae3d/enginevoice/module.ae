@@ -27,9 +27,10 @@
 //     each stretch read faster or slower by the revs wanted over the revs
 //     there, and moves to another pull only where this one does not reach.
 //   - Each step lays `grain` samples (about 46 ms, several engine cycles at
-//     any revs) where their waveform best continues what is already out,
-//     searched over one period: waveform similarity overlap-add (Verhelst
-//     and Roelands, ICASSP 1993).
+//     any revs). A read that runs on is the last stretch's own continuation;
+//     one that starts afresh is placed where its waveform best continues
+//     what is already out, searched half a period either side: waveform
+//     similarity overlap-add (Verhelst and Roelands, ICASSP 1993).
 //   - Over each overlap the two stretches are crossfaded keeping their
 //     power, a^2 + b^2 + 2 rho a b = 1, rho their measured correlation
 //     (signal-matched power-complementary crossfading: Fink, Holters and
@@ -42,7 +43,10 @@
 //     recording's own pace, its pitch brought to the revs, while the revs it
 //     reads stay within BAND of those asked; past that it enters a pull that
 //     holds the revs again, chosen and entered at random (seeded), so no
-//     stretch of the recording comes back on a fixed period.
+//     stretch of the recording comes back on a fixed period. The jump is
+//     blended over FADE_STEPS (93 ms), the read left behind running on
+//     beside the new one: laid in one step, the jumps came 9 times a second
+//     and the level moved at the step rate.
 //   - Revs no pull holds: the read runs on through the nearest pull at the
 //     recording's own pace, turning back at its ends, its pitch brought to
 //     the revs.
@@ -70,6 +74,7 @@ const BAND = 0.04                    // steady revs: the share the revs read may
 const FOLLOW = 0.25                  // the revs' place moving this share of a step's read, at least, is a sweep to follow
 const GAIN_MOST = 4.0                // a pull's gain, at most and at least
 const GAIN_LEAST = 0.25
+const FADE_STEPS = 4                 // steady revs: a jump into a pull blended over this many steps (93 ms)
 const PI = 3.141592653589793
 
 struct Voice {
@@ -103,6 +108,12 @@ struct Voice {
     first_seed: long
     jumps: int                       // pulls entered for steady revs, since made or reset
     leave: float                     // steady revs: the share over those asked this read leaves at
+    other: ptr                       // float[grain]: the read left behind, while a jump blends
+    old_cur: int                     // the pull it reads
+    old_at: float                    // where its next stretch begins
+    old_speed: float                 // the speed its next stretch's first half is read at
+    fade_left: int                   // steps of the blend still to lay
+    fade_rho: float                  // the two reads' correlation, measured as the blend began
 }
 
 // A voice from `frames` samples of a recording (float[], one channel, at
@@ -218,6 +229,7 @@ voice_new(samples: ptr, frames: int, rate: int, times: ptr, rpms: ptr, clears: p
     v.head = calloc(v.grain, 8)
     v.tail = calloc(v.step, 8)
     v.ready = calloc(v.step, 8)
+    v.other = calloc(v.grain, 8)
     v.first_seed = 12345 as long
     voice_reset(v)
     return v
@@ -234,6 +246,7 @@ voice_free(v: *Voice) {
     if v.head != null { free(v.head) }
     if v.tail != null { free(v.tail) }
     if v.ready != null { free(v.ready) }
+    if v.other != null { free(v.other) }
     free(v as ptr)
 }
 
@@ -251,6 +264,7 @@ voice_reset(v: *Voice) {
     v.seed = v.first_seed
     v.jumps = 0
     v.leave = BAND
+    v.fade_left = 0
 }
 
 voice_pulls(v: *Voice) -> int { return v.runs }
@@ -341,9 +355,21 @@ lay(v: *Voice, rpm_asked: float) {
         } else {
             // Steady revs: on at the recording's own pace while the revs
             // there stay within BAND of those asked.
+            // A jump is blended over FADE_STEPS, the read left behind
+            // running on beside the new one: laid in one step, two
+            // unrelated stretches met in 23 ms some 9 times a second, and
+            // the level moved at the step rate (2.2% of its movement, where
+            // reads that never jumped held the recording's own 0.6%). While
+            // a blend runs, only the pull's end makes another jump.
             start = natural
             there = revs_at(v, v.cur, start)
-            if start > hi || there > rpm * (1.0 + v.leave) || there < rpm * (1.0 - BAND) {
+            if start > hi || (v.fade_left == 0 && (there > rpm * (1.0 + v.leave) || there < rpm * (1.0 - BAND))) {
+                if v.started {
+                    v.old_cur = v.cur
+                    v.old_at = natural
+                    v.old_speed = v.last_speed
+                    v.fade_left = FADE_STEPS
+                }
                 start = enter(v, rpm)
             }
         }
@@ -379,8 +405,12 @@ lay(v: *Voice, rpm_asked: float) {
     // movement at the step rate, against the recording's 0.6%).
     first = speed
     if v.started { first = v.last_speed }
+    // Searched only where the read starts afresh: the natural continuation
+    // is the last stretch's own samples, matched by construction, and a
+    // search there (a sample off on a fractional start) chose a lag a
+    // sample out about one step in three, correlation 0.93.
     lag = 0.0
-    if v.started { lag = aligned(v, start, first, period) }
+    if v.started && start != natural { lag = aligned(v, start, first, period) }
     gain = (v.run_gain as float[])[v.cur]
     x = v.x as float[]
     head = v.head as float[]
@@ -398,6 +428,7 @@ lay(v: *Voice, rpm_asked: float) {
         }
         j = j + 1
     }
+    if v.fade_left > 0 { blend(v, rpm) }
     rho = 1.0
     if v.started {
         cross = 0.0
@@ -427,16 +458,68 @@ lay(v: *Voice, rpm_asked: float) {
         tail[j] = head[v.step + j]
         j = j + 1
     }
-    // Where this stretch was really read from, its lag in: continued from
-    // `start` alone, a steady read lost the lag every step and searched it
-    // back, its crossfade meeting a stretch up to a period off 43 times a
-    // second (2.1% of the level's movement at the step rate, against the
-    // recording's 0.6%).
-    // Kept so that the next natural start, `before + step * speed`, is this
-    // stretch's sample `step`.
+    // Where this stretch was really read from, its lag in, kept so that the
+    // next natural start, `before + step * speed`, is this stretch's sample
+    // `step`. Continued from `start` alone, a steady read lost the lag every
+    // step and searched it back, its crossfade meeting a stretch up to a
+    // period off 43 times a second.
     v.before = start + lag + step * (first - speed)
     v.last_speed = speed
     v.started = true
+}
+
+// A jump's blend, one step of it: the read left behind laid on at `rpm`
+// (its overlap at its last speed, as `lay` reads) and `head` brought from it
+// to the new read over FADE_STEPS steps, sample by sample, at the power of
+// either (a^2 + b^2 + 2 rho a b = 1, rho the two reads' correlation).
+blend(v: *Voice, rpm: float) {
+    x = v.x as float[]
+    head = v.head as float[]
+    other = v.other as float[]
+    step = v.step as float
+    there = revs_at(v, v.old_cur, v.old_at + 0.5 * v.grain as float * v.old_speed)
+    speed = rpm / there
+    gain = (v.run_gain as float[])[v.old_cur]
+    cross = 0.0
+    ea = 0.0
+    eb = 0.0
+    j = 0
+    while j < v.grain {
+        pos = v.old_at + j as float * v.old_speed
+        if j > v.step { pos = v.old_at + step * v.old_speed + (j - v.step) as float * speed }
+        i0 = pos as int
+        other[j] = 0.0
+        if i0 >= 0 && i0 + 1 < v.frames {
+            frac = pos - i0 as float
+            other[j] = gain * (x[i0] + (x[i0 + 1] - x[i0]) * frac)
+        }
+        cross = cross + other[j] * head[j]
+        ea = ea + other[j] * other[j]
+        eb = eb + head[j] * head[j]
+        j = j + 1
+    }
+    // One correlation for the whole blend: measured afresh each step, the
+    // power kept moved a little at every step's edge, a level at the step
+    // rate again (1.7% of its movement).
+    if v.fade_left == FADE_STEPS {
+        v.fade_rho = 0.0
+        if ea > 0.0 && eb > 0.0 { v.fade_rho = cross / sqrt(ea * eb) }
+        if v.fade_rho < 0.0 { v.fade_rho = 0.0 }
+    }
+    rho = v.fade_rho
+    done = (FADE_STEPS - v.fade_left) as float * step
+    whole = FADE_STEPS as float * step
+    j = 0
+    while j < v.grain {
+        g = (done + j as float) / whole
+        if g > 1.0 { g = 1.0 }
+        a = 1.0 - g
+        head[j] = (a * other[j] + g * head[j]) / sqrt(a * a + g * g + 2.0 * rho * a * g)
+        j = j + 1
+    }
+    v.old_at = v.old_at + step * v.old_speed
+    v.old_speed = speed
+    v.fade_left = v.fade_left - 1
 }
 
 // Where in pull `c` the revs are `rpm`: between the last point under them
@@ -571,7 +654,7 @@ aligned(v: *Voice, start: float, speed: float, period: float) -> float {
             i0 = pos as int
             if i0 >= 0 && i0 + 1 < v.frames {
                 a = tail[j]
-                b = x[i0]
+                b = x[i0] + (x[i0 + 1] - x[i0]) * (pos - i0 as float)
                 cross = cross + a * b
                 ea = ea + a * a
                 eb = eb + b * b

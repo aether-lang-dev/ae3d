@@ -1,0 +1,22 @@
+### An engine heard from its recording (#1262)
+
+- `ae3d.enginevoice`: a recording of an engine and a track of its revs play
+  the engine at the revs a car asks for. The recording's clear climbing
+  pulls are read where the revs are, each 46 ms stretch at the revs wanted
+  over the revs there; fresh starts placed by WSOLA (Verhelst and Roelands
+  1993), overlaps crossfaded at constant power with the measured
+  correlation (Fink, Holters and Zoelzer, DAFx 2016), one gain a pull.
+- Steady revs never loop: the read runs on at the recording's pace and
+  jumps, seeded and at random, to a pull holding the revs once it strays 4%,
+  the jump blended over 93 ms (laid in one step, the level moved at the
+  43 Hz step rate: 2.2% of its movement, now 0.87%).
+- `audio.source_stream`, `stream_push`, `stream_queued`, `stream_underruns`:
+  a source fed as it plays. `car.sound_recorded` gives a car its recorded
+  engine, on and off load crossfaded at equal power over 80 ms
+  (`car.sound_load`).
+- Measured on a recording with known revs (`tests/test_engine_voice.ae`):
+  pitch within 1% of the revs in every window, swept and held; nothing
+  repeating (0.20 against a loop's 0.99); roughness 0.13 swept, 0.15 held
+  (the recording 0.17); no click, no gap, no underrun; 6.5 ms of work a
+  second of voice. docs/audio.md, "An engine from its recording", with a
+  spectrogram of the sweep.
