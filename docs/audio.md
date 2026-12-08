@@ -220,6 +220,17 @@ delivered; the bank does not hide a seam. Three loops at 4000, 7000 and
 in the middle, 0.17% at worst; the largest sample step 0.23 against the
 loops' own 0.22; the quietest 5 ms 0.80 of the middle.
 
+### Levels
+
+A recording's level is its own. `car.sound_levels(c, engine, squeal, wind)`
+balances the engine against the sounds the car makes (each 1 as made); the
+car no longer forces the engine's source to full. The squeal follows the
+tyres' slide through an envelope, rising with a 15 ms time constant and
+falling with 120 ms (`car.squeal_heard`): set straight from each step's
+slip, a few milliseconds of rear slip at a shift switched it fully on and
+off, a click at every upshift that Paddock measured at 0.3 to 0.6 against
+the engine's 0.02.
+
 ### Shifts, the limiter and backfires
 
 The car reads three events from the vehicle's own state each step and

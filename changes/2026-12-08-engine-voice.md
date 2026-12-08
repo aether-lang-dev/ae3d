@@ -29,3 +29,10 @@
 - Engine events from the vehicle's state (`car.engine_events`,
   `car.sound_event`): SHIFT, LIMITER, BACKFIRE, each counted and, given a
   sound, played; the drive cut heard off load.
+- `car.sound_levels`: the engine, squeal and wind balanced by the game (the
+  engine's source was forced to full). The squeal eased (15 ms attack,
+  120 ms release; `car.squeal_heard`): straight from each step's slip it
+  clicked at every upshift (Paddock).
+- The voice held to revs past every pull (held at 12500 and falling 13000
+  to 11000 over pulls that end at 11500) and falling through one (11500 to
+  7500 in 1.5 s, braking): pitch within 1%, no gap.
