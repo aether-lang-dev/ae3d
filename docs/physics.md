@@ -346,6 +346,23 @@ not bodies at all but a model each, stepped with the world.
   length scaled by how steep the force curve is, so a rolling tyre builds
   force over a few tenths of a metre and a sliding one, past its peak,
   follows at once instead of ringing through zero.
+- **A racing tyre's heat** (#1303) is two nodes, as West and Limebeer
+  model a slick (Vehicle System Dynamics 60, 2022). The tread sits on a
+  carcass that conducts to it (`carcass_conductance`, p3 pi D W) and
+  takes the heat of its own flexing as it rolls, slid or not (`flex`
+  times the speed times kx |Fx| + ky |Fy| + kz |Fz|). The carcass is the
+  store that keeps a raced tread in its window down a straight: on one
+  node a raced super-soft fell from 97.5 C to 45 C in 15 km. The tread
+  cools by forced convection over its face, less the patch (`air_area`,
+  `air_length`; h = (K/L) 0.0239 Re^0.805, with the air's K and nu at the
+  film temperature from Incropera's Table A.4). It also cools by
+  conduction into the track (`VehicleSpec.track`) over the patch's
+  adhering share (`road_conductance`, `patch_width`, `patch_coeff`,
+  `adhesion_*`). Each term is off at zero, and `model_passenger` has none
+  of them, so a road tyre heats to the bit as before. `heat_rolling`
+  takes the forces, load and slip angle; `heat` is the same with none.
+  `set_temperature` seeds both nodes, `set_carcass_temperature` the
+  carcass alone.
 - **The car** (`ae3d.vehicle`): a ray down each strut finds the road under
   the wheel; springs and two-rate dampers with bump stops, anti-roll
   bars, roll centres that move the lateral force's height, Ackermann
@@ -388,6 +405,13 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
 - the tyre's lateral peak and cornering stiffness are the formula's to
   the newton; the slip after one relaxation length is 63% of its step;
   three minutes of 40 kW sliding at 30 m/s brings the tread to 74 C;
+- a road tyre heats to the bit as the one-node law, forces and a hot
+  track or not (`test_tyre_heat.ae`); the air's K and nu at a 61 C film
+  are 0.0288 W/(m K) and 19.33e-6 m^2/s, Incropera's rows interpolated; a
+  10 kW slip step at rest lifts the front super-soft's tread 5.25 K in the
+  first second and its carcass 0.025 K, the pair relaxing over 7.7 s
+  and matching the two-mass closed form to 4 digits after 60 s, every
+  joule accounted for;
 - at rest the wheels carry the car's weight, split as its centre of
   mass sits; flat out in sixth it settles at 84.84 m/s where the power
   balance says 85.17; the downforce is ½ρC_LAv² to the newton; on a
