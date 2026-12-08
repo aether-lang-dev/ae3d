@@ -32,7 +32,15 @@
 //               squeal as they slide; the wind, rising with the speed's
 //               square. Made, not read: a cycle of harmonics with the
 //               half orders a V engine's uneven firing gives, and resonant
-//               noise, seeded, so every run hears the same.
+//               noise, seeded, so every run hears the same. Or, given
+//               the engine's recordings (sound_recorded), the engine heard
+//               from them through ae3d.enginevoice: a voice on load and,
+//               if given, one off load, crossfaded by the throttle; or a
+//               bank of dyno loops (sound_bank). The drive cut (a gear
+//               change, the limiter's fuel cut) is heard off load.
+//   events      a gear change, the limiter cutting in and a backfire as the
+//               throttle snaps shut at high revs, each counted
+//               (engine_events) and, given a sound (sound_event), played.
 //
 // Crashes (feel): told of each crush its chassis's crumple takes
 // (ae3d.crumple), the car is harmed where it was struck, by the energy the
@@ -76,8 +84,11 @@ import ae3d.particles (Emitter)
 import ae3d.crumple
 import ae3d.crumple (Crumple, Crush)
 import ae3d.dent
+import ae3d.enginevoice
+import ae3d.enginevoice (Voice, Bank)
 
-exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, marks, marks_laid, smoke, sound,
+exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, marks, marks_laid, smoke, sound, sound_recorded, sound_load,
+         sound_bank, sound_event, engine_events, sound_levels, squeal_heard, wind_heard, SHIFT, LIMITER, BACKFIRE,
          feel, set_zone, ZONE_ENGINE, ZONE_RADIATOR, ZONE_FRONT_WING, ZONE_REAR_WING,
          BEND_ENERGY, BEND_PER_J, BEND_MOST, STRUT_PER_J, STRUT_MOST, WHEEL_REACH,
          PUNCTURE_ENERGY, PUNCTURE_LEAK, BLOWOUT_ENERGY, BLOWOUT_LEAK, ENGINE_ENERGY, RADIATOR_ENERGY, WING_ENERGY,
@@ -87,6 +98,7 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern sin(x: float) -> float
 extern sqrt(x: float) -> float
+extern exp(x: float) -> float
 
 const WHEELS = 4
 const MARK_SLIP = 2.5                // m/s a tread slides before it marks the road
@@ -100,6 +112,25 @@ const RATE = 48000                   // the sounds' samples a second
 const ENGINE_BASE = 60.0             // Hz the engine's loop is made at
 const SQUEAL_SLIP = 1.0              // m/s a tread slides before it is heard
 const SQUEAL_FULL = 6.0
+const VOICE_AHEAD = 0.05             // s of a recorded voice kept queued ahead of the mixer
+const VOICE_CHUNK = 256              // samples a recorded voice is made in
+const LOAD_SECONDS = 0.08            // s the voice takes to go from off load to on (and back)
+const OFF_LEVEL = 0.5                // the on-load voice's level off load, when no off-load voice is given
+const ENGINE_FULL = 0.78             // the made engine's volume at full load (0.28 + 0.5)
+const AIR_REF = 83.3                 // m/s (300 km/h) the wind's level is set at
+const WIND_UNDER = 0.056             // the wind's level there against the engine's at full load: 25 dB under (see sound_step)
+const WIND_MOST = 1.5                // of that, at most
+const AIR_EASE = 0.1                 // s, the time constant the speed through the air is heard with
+const SQUEAL_ATTACK = 0.015          // s the squeal's level takes to rise toward the slide's (a time constant)
+const SQUEAL_RELEASE = 0.12          // and to fall
+const SHIFT = 0                      // engine events: a gear change
+const LIMITER = 1                    // the limiter's fuel cut coming in
+const BACKFIRE = 2                   // the throttle snapped shut at high revs
+const EVENTS = 3
+const LIMITER_SHARE = 0.995          // of the limiter's revs, the cut heard from
+const BACKFIRE_FROM = 0.7            // throttle open this far, at least, a step before
+const BACKFIRE_TO = 0.15             // and shut to this, at most
+const BACKFIRE_REVS = 0.6            // of the limiter's revs, at least
 
 // Crashes: the joules a crush spends at a part, and what they do to it.
 const BEND_ENERGY = 400.0            // J a wheel's arms take before they bend
@@ -143,6 +174,34 @@ struct Car {
     crumple: ptr                     // *Crumple
     zones: ptr                       // Vec3[ZONES]
     reaches: ptr                     // float[ZONES]
+    // A recorded engine (sound_recorded): the voices on and off load, the
+    // rate they are heard at, the load as heard (eased), the samples made
+    // and the f32 ones pushed.
+    voice_on: ptr                    // *Voice
+    voice_off: ptr                   // *Voice, or null
+    voice_rate: int
+    load_heard: float
+    voice_made: ptr                  // float[VOICE_CHUNK]
+    voice_made_off: ptr              // float[VOICE_CHUNK]
+    voice_out: ptr                   // f32[VOICE_CHUNK]
+    bank: ptr                        // *Bank, the dyno loops (sound_bank), or null
+    // Engine events: each one's count and sound (an *AudioSource or null),
+    // and what they are read from, as the last step left it.
+    event_counts: ptr                // int[EVENTS]
+    shift_sound: ptr                 // *AudioSource, or null
+    limiter_sound: ptr
+    backfire_sound: ptr
+    squeal_level: float              // the squeal's slide as heard, eased (SQUEAL_ATTACK, SQUEAL_RELEASE)
+    engine_gain: float               // the engine's, the squeal's and the wind's levels (sound_levels)
+    squeal_gain: float
+    wind_gain: float
+    engine_rms: float                // the made engine's level at full load (rms): what a recording is brought to
+    wind_rms: float                  // the wind loop's own level (rms)
+    voice_scale: float               // a recorded engine's volume that brings it to engine_rms
+    air_heard: float                 // the speed through the air, eased (AIR_EASE)
+    gear_was: int
+    cut_was: bool
+    throttle_was: float
 }
 
 // The car `spec` on the chassis object `o`, its whole mass (kg) and its
@@ -163,6 +222,10 @@ attach(o: *GameObject, spec: *VehicleSpec, mass: float, inertia: Vec3) -> *Car {
     c.physics = p as ptr
     c.object = o as ptr
     c.car = vehicle.vehicle_new(physics.physics_world_id(p), body, spec) as ptr
+    c.gear_was = vehicle.gear(c.car as *Vehicle)
+    c.engine_gain = 1.0
+    c.squeal_gain = 1.0
+    c.wind_gain = 1.0
     c.wheels = calloc(WHEELS, 8)
     physics.physics_add_step_hook(p, before_step, after_step, released, c as ptr)
     return c
@@ -192,7 +255,8 @@ after_step(state: ptr, step: float) {
     place_wheels(c)
     if c.marks != null { lay_marks(c) }
     if c.smoke != null { puff(c) }
-    if c.engine_sound != null { sound_step(c) }
+    events_step(c)
+    if c.engine_sound != null { sound_step(c, step) }
 }
 
 // --- crashes -------------------------------------------------------------------------------------------------
@@ -468,13 +532,210 @@ sound(c: *Car, cylinders: int) -> bool {
     if c.cylinders < 1 { c.cylinders = 1 }
     // The engine: two cycles of the base, so the half orders fit the loop.
     frames = ((RATE as float) / ENGINE_BASE) as int * 2
-    c.engine_sound = looped(o, engine_wave(frames), frames, 3.0, 200.0) as ptr
+    wave = engine_wave(frames)
+    c.engine_rms = rms_of(wave, frames) * ENGINE_FULL
+    c.engine_sound = looped(o, wave, frames, 3.0, 200.0) as ptr
     squeal_frames = RATE
     c.squeal = looped(o, squeal_wave(squeal_frames), squeal_frames, 3.0, 120.0) as ptr
     wind_frames = RATE * 2
-    c.wind = looped(o, wind_wave(wind_frames), wind_frames, 2.0, 60.0) as ptr
+    wwave = wind_wave(wind_frames)
+    c.wind_rms = rms_of(wwave, wind_frames)
+    c.wind = looped(o, wwave, wind_frames, 2.0, 60.0) as ptr
     sound_step(c)
     return true
+}
+
+// The car heard as `sound` hears it, but its engine from recordings
+// (ae3d.enginevoice, #1262): `on` the engine pulling, `off` (or null) the
+// engine on the overrun, both at `rate`. The voices stay the caller's.
+// False without ae3d.audio, or with no voice on load.
+sound_recorded(c: *Car, cylinders: int, on: *Voice, off: *Voice, rate: int) -> bool {
+    if on == null || rate < 1000 { return false }
+    o = c.object as *GameObject
+    if audio.of(engine.of(o)) == null { return false }
+    if c.engine_sound == null {
+        if !sound(c, cylinders) { return false }
+    }
+    // The made engine gives way to the recorded one.
+    audio.remove(c.engine_sound as *AudioSource)
+    s = audio.source_stream(o, rate, rate / 2, audio.EFFECTS)
+    audio.set_distances(s, 3.0, 200.0)
+    audio.play(s)
+    c.engine_sound = s as ptr
+    c.voice_on = on as ptr
+    c.voice_off = off as ptr
+    c.bank = null
+    scale_to(c, enginevoice.voice_level(on))
+    c.voice_rate = rate
+    c.load_heard = (c.car as *Vehicle).throttle
+    if c.voice_made == null {
+        c.voice_made = calloc(VOICE_CHUNK, 8)
+        c.voice_made_off = calloc(VOICE_CHUNK, 8)
+        c.voice_out = calloc(VOICE_CHUNK, 4)
+    }
+    sound_step(c)
+    return true
+}
+
+// The car heard as `sound` hears it, but its engine from a bank of dyno
+// loops (ae3d.enginevoice's Bank: loops tagged with their revs, on load and
+// off) at `rate`. The bank stays the caller's. False without ae3d.audio or
+// with no loop on load.
+sound_bank(c: *Car, cylinders: int, bank: *Bank, rate: int) -> bool {
+    if bank == null || !enginevoice.bank_has(bank, true) || rate < 1000 { return false }
+    o = c.object as *GameObject
+    if audio.of(engine.of(o)) == null { return false }
+    if c.engine_sound == null {
+        if !sound(c, cylinders) { return false }
+    }
+    if c.voice_on == null {
+        audio.remove(c.engine_sound as *AudioSource)
+        s = audio.source_stream(o, rate, rate / 2, audio.EFFECTS)
+        audio.set_distances(s, 3.0, 200.0)
+        audio.play(s)
+        c.engine_sound = s as ptr
+    }
+    c.bank = bank as ptr
+    c.voice_on = null
+    scale_to(c, enginevoice.bank_level(bank))
+    c.voice_off = null
+    c.voice_rate = rate
+    c.load_heard = (c.car as *Vehicle).throttle
+    if c.voice_made == null {
+        c.voice_made = calloc(VOICE_CHUNK, 8)
+        c.voice_made_off = calloc(VOICE_CHUNK, 8)
+        c.voice_out = calloc(VOICE_CHUNK, 4)
+    }
+    sound_step(c)
+    return true
+}
+
+// The engine's, the squeal's and the wind's levels, each 1 as made: a
+// recording's level is its own, and the game balances it here against the
+// sounds the car makes.
+sound_levels(c: *Car, engine_level: float, squeal: float, wind: float) {
+    c.engine_gain = engine_level
+    c.squeal_gain = squeal
+    c.wind_gain = wind
+}
+
+// The wind as heard now, against the engine at full load (WIND_UNDER at
+// 300 km/h through the air).
+wind_heard(c: *Car) -> float {
+    share = c.air_heard / AIR_REF
+    wind = WIND_UNDER * share * share * share
+    if wind > WIND_UNDER * WIND_MOST { wind = WIND_UNDER * WIND_MOST }
+    return wind
+}
+
+// The tyres' squeal as heard now, 0 to 1 of its most: the slide eased.
+squeal_heard(c: *Car) -> float { return c.squeal_level }
+
+// The sound engine event `which` (SHIFT, LIMITER, BACKFIRE) plays from now
+// on: a source the caller made on the car's object (ae3d.audio's `source`
+// or `source_pcm`), played from its start at each event. Null for none.
+sound_event(c: *Car, which: int, s: *AudioSource) {
+    if which < 0 || which >= EVENTS { return }
+    if which == SHIFT { c.shift_sound = s as ptr }
+    if which == LIMITER { c.limiter_sound = s as ptr }
+    if which == BACKFIRE { c.backfire_sound = s as ptr }
+}
+
+// How many times engine event `which` has happened since the car was made.
+engine_events(c: *Car, which: int) -> int {
+    if which < 0 || which >= EVENTS || c.event_counts == null { return 0 }
+    return (c.event_counts as int[])[which]
+}
+
+events_made(c: *Car) {
+    if c.event_counts == null { c.event_counts = calloc(EVENTS, 8) }
+}
+
+// The events a step brings, from the vehicle's own state: a gear changed;
+// the revs reaching the limiter with the throttle open (its fuel cut
+// coming in, once until the revs fall back off it); the throttle open past
+// BACKFIRE_FROM shut to under BACKFIRE_TO in one step at BACKFIRE_REVS of
+// the limiter or more (unburnt fuel lighting in a hot exhaust).
+events_step(c: *Car) {
+    events_made(c)
+    v = c.car as *Vehicle
+    limiter = v.spec.drive.limiter
+    rpm = vehicle.rpm(v)
+    gear = vehicle.gear(v)
+    if gear != c.gear_was { event(c, SHIFT) }
+    c.gear_was = gear
+    cut = limiter > 0.0 && rpm >= limiter * LIMITER_SHARE && v.throttle > 0.0
+    if cut && !c.cut_was { event(c, LIMITER) }
+    c.cut_was = cut
+    if c.throttle_was >= BACKFIRE_FROM && v.throttle <= BACKFIRE_TO && limiter > 0.0 && rpm >= limiter * BACKFIRE_REVS { event(c, BACKFIRE) }
+    c.throttle_was = v.throttle
+}
+
+event(c: *Car, which: int) {
+    counts = c.event_counts as int[]
+    counts[which] = counts[which] + 1
+    s = c.shift_sound
+    if which == LIMITER { s = c.limiter_sound }
+    if which == BACKFIRE { s = c.backfire_sound }
+    if s != null {
+        audio.stop(s as *AudioSource)
+        audio.play(s as *AudioSource)
+    }
+}
+
+// The load the recorded engine is heard at now, 0 (off) to 1 (on).
+sound_load(c: *Car) -> float { return c.load_heard }
+
+// The recorded engine kept VOICE_AHEAD ahead of the mixer at the revs and
+// load now: on and off load crossfaded at equal power by the throttle,
+// eased over LOAD_SECONDS so a step of the throttle does not click.
+voice_feed(c: *Car, rpm: float, throttle: float) {
+    s = c.engine_sound as *AudioSource
+    ahead = (VOICE_AHEAD * c.voice_rate as float) as int
+    rounds = 0
+    while audio.stream_queued(s) < ahead && rounds < 64 {
+        off = null
+        if c.bank != null {
+            b = c.bank as *Bank
+            enginevoice.bank_render(b, rpm, true, c.voice_made, VOICE_CHUNK)
+            if enginevoice.bank_has(b, false) {
+                enginevoice.bank_render(b, rpm, false, c.voice_made_off, VOICE_CHUNK)
+                off = c.voice_made_off
+            }
+        } else {
+            enginevoice.voice_render(c.voice_on as *Voice, rpm, c.voice_made, VOICE_CHUNK)
+            if c.voice_off != null {
+                enginevoice.voice_render(c.voice_off as *Voice, rpm, c.voice_made_off, VOICE_CHUNK)
+                off = c.voice_made_off
+            }
+        }
+        ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
+        c.load_heard = enginevoice.load_mix(c.voice_made, off, c.voice_out, VOICE_CHUNK, c.load_heard, throttle, ease, OFF_LEVEL)
+        if audio.stream_push(s, c.voice_out, VOICE_CHUNK) < VOICE_CHUNK { rounds = 64 }
+        rounds = rounds + 1
+    }
+}
+
+// The level (rms) of `frames` f32 samples, as the made sounds are.
+rms_of(samples: ptr, frames: int) -> float {
+    x = samples as f32[]
+    e = 0.0
+    i = 0
+    while i < frames {
+        y = x[i] as float
+        e = e + y * y
+        i = i + 1
+    }
+    if frames < 1 { return 0.0 }
+    return sqrt(e / frames as float)
+}
+
+// A recorded engine's volume: its level brought to the made engine's at
+// full load, so a recording's own level (whatever it was recorded and cut
+// at) does not set the car's balance against its tyres and wind.
+scale_to(c: *Car, level: float) {
+    c.voice_scale = 1.0
+    if level > 0.0 && c.engine_rms > 0.0 { c.voice_scale = c.engine_rms / level }
 }
 
 looped(o: *GameObject, samples: ptr, frames: int, near: float, far: float) -> *AudioSource {
@@ -487,14 +748,22 @@ looped(o: *GameObject, samples: ptr, frames: int, near: float, far: float) -> *A
     return s
 }
 
-sound_step(c: *Car) {
+sound_step(c: *Car, dt: float = 0.0) {
     v = c.car as *Vehicle
     firing = vehicle.rpm(v) / 60.0 * (c.cylinders as float) * 0.5
     engine_s = c.engine_sound as *AudioSource
-    // The loop's firing order sits at the base, its half orders below it.
-    audio.set_pitch(engine_s, firing / ENGINE_BASE)
     load = v.throttle
-    audio.set_volume(engine_s, 0.28 + 0.5 * load)
+    // The drive cut is heard off load: while a gear changes, and while the
+    // limiter cuts the fuel.
+    if v.shift_left > 0.0 || c.cut_was { load = 0.0 }
+    if c.voice_on != null || c.bank != null {
+        voice_feed(c, vehicle.rpm(v), load)
+        audio.set_volume(engine_s, c.engine_gain * c.voice_scale)
+    } else {
+        // The loop's firing order sits at the base, its half orders below it.
+        audio.set_pitch(engine_s, firing / ENGINE_BASE)
+        audio.set_volume(engine_s, (0.28 + 0.5 * load) * c.engine_gain)
+    }
     slide = 0.0
     k = 0
     while k < WHEELS {
@@ -505,13 +774,43 @@ sound_step(c: *Car) {
         }
         k = k + 1
     }
+    // Eased: set straight from the step's slip, a few milliseconds of rear
+    // slip as a gear's drive cut and took up switched the squeal fully on
+    // and off, a click at every upshift (Paddock, 0.3 to 0.6 against the
+    // engine's 0.02). A tyre's squeal swells and dies away.
+    if dt > 0.0 {
+        tau = SQUEAL_RELEASE
+        if slide > c.squeal_level { tau = SQUEAL_ATTACK }
+        c.squeal_level = c.squeal_level + (slide - c.squeal_level) * (1.0 - exp(0.0 - dt / tau))
+    }
+    heard = c.squeal_level
     squeal_s = c.squeal as *AudioSource
-    audio.set_volume(squeal_s, 0.55 * slide)
-    audio.set_pitch(squeal_s, 0.9 + 0.25 * slide)
-    speed = vehicle.speed(v)
-    wind = math.clamp_float(speed * speed / 4900.0, 0.0, 1.0)
-    audio.set_volume(c.wind as *AudioSource, 0.45 * wind)
-    audio.set_pitch(c.wind as *AudioSource, 0.8 + 0.5 * wind)
+    audio.set_volume(squeal_s, 0.55 * heard * c.squeal_gain)
+    audio.set_pitch(squeal_s, 0.9 + 0.25 * heard)
+    // The wind: the chassis's speed through the air (its whole velocity,
+    // not along its nose), eased over AIR_EASE. Read each step along the
+    // nose, a gear's cut and take-up pitched the chassis and jolted it, and
+    // the wind's volume and pitch stepped with it: 2 ms clicks at every
+    // shift, 5 to 27 times the engine's level (Paddock).
+    //
+    // Its level: aerodynamic noise is a dipole's, its power rising with the
+    // speed's sixth power (NATO STO-EN-AVT-287, ch. 7 and 11), so its
+    // amplitude with the cube. At 300 km/h it sits WIND_UNDER (25 dB) under
+    // the engine at full load: a 1990s V10 measured 126 to 140 dB
+    // trackside, where a road car's aerodynamic pass-by noise overtakes its
+    // tyres' at about 130 km/h and gains 7.5 to 11 dB to 200 km/h on the
+    // fourth and sixth power laws; an open-wheeler's wind is a few dB over
+    // that again. Made 21 dB over the engine (0.099 against a recording's
+    // 0.009, Paddock's chase camera), the mix was a noise loop.
+    air = math.length(dynamics.body_get_linear_velocity(v.body))
+    if dt > 0.0 { c.air_heard = c.air_heard + (air - c.air_heard) * (1.0 - exp(0.0 - dt / AIR_EASE)) }
+    share = c.air_heard / AIR_REF
+    wind = WIND_UNDER * share * share * share
+    if wind > WIND_UNDER * WIND_MOST { wind = WIND_UNDER * WIND_MOST }
+    level = 0.0
+    if c.wind_rms > 0.0 { level = wind * c.engine_rms / c.wind_rms }
+    audio.set_volume(c.wind as *AudioSource, level * c.wind_gain)
+    audio.set_pitch(c.wind as *AudioSource, 0.8 + 0.5 * math.clamp_float(share, 0.0, 1.0))
 }
 
 // Two cycles of the base: the firing's orders 1 to 8, falling off, and the
@@ -637,6 +936,12 @@ released(state: ptr) {
     if c.zones != null {
         free(c.zones)
         free(c.reaches)
+    }
+    if c.event_counts != null { free(c.event_counts) }
+    if c.voice_made != null {
+        free(c.voice_made)
+        free(c.voice_made_off)
+        free(c.voice_out)
     }
     if c.mark_from != null { free(c.mark_from) }
     if c.marking != null { free(c.marking) }
