@@ -36,3 +36,7 @@
 - The voice held to revs past every pull (held at 12500 and falling 13000
   to 11000 over pulls that end at 11500) and falling through one (11500 to
   7500 in 1.5 s, braking): pitch within 1%, no gap.
+- A recorded engine brought to the made engine's full-throttle level
+  (`voice_level`, `bank_level`); the wind 25 dB under it at 300 km/h by the
+  cube of the speed through the air, eased over 0.1 s (it clicked at every
+  shift, read along the nose; and sat 21 dB over a recording, Paddock).

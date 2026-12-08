@@ -222,9 +222,19 @@ loops' own 0.22; the quietest 5 ms 0.80 of the middle.
 
 ### Levels
 
-A recording's level is its own. `car.sound_levels(c, engine, squeal, wind)`
-balances the engine against the sounds the car makes (each 1 as made); the
-car no longer forces the engine's source to full. The squeal follows the
+A recording's level is its own, so the car brings a recorded engine (its
+pulls' middle level, `enginevoice.voice_level`, or a bank's on-load level)
+to the made engine's at full throttle. The wind is set against it: 25 dB
+under the engine at full throttle at 300 km/h through the air, rising with
+the cube of the speed (aerodynamic noise is a dipole's, its power with the
+sixth power of speed). A 1990s V10 measured 126 to 140 dB trackside; a road
+car's aerodynamic pass-by noise overtakes its tyres' near 130 km/h and gains
+7.5 to 11 dB to 200 km/h. The wind follows the chassis's whole speed through
+the air, eased over 0.1 s: read along the nose each step, a shift's jolt
+stepped it, 2 ms clicks at 5 to 27 times the engine's level, and set 21 dB
+over a recording it made the mix a noise loop (Paddock, both).
+`car.sound_levels(c, engine, squeal, wind)` rebalances them (each 1 as
+made), for an onboard camera say. The squeal follows the
 tyres' slide through an envelope, rising with a 15 ms time constant and
 falling with 120 ms (`car.squeal_heard`): set straight from each step's
 slip, a few milliseconds of rear slip at a shift switched it fully on and
