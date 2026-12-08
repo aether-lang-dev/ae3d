@@ -140,7 +140,7 @@ The file's statements: `take` (a take of the figure's file, or `from` another fi
 
 Measured (`test_anim_pipeline`, 2026-11-19, `bea4c991`): the 1D blend's feet carry the ground at the speed asked within 0% from 1 to 8 m/s; the 2D blend at 8 directions and 0.6, 1.0 and 1.3 m/s slides a planted toe 0.49 mm at worst (held to 5 mm), its speed 2e-14% off the speed asked; idle, walk, jog, sprint and back, in step, turned no joint faster than 35.80 rad/s against the takes' own 35.54 (held to the takes' own plus 2%).
 
-Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure at 0.8, 1.2 and 1.6 m/s, its alternate-foot touchdowns counted over 6 s: steps 0.545, 0.672 and 0.754 m against the law's 0.545, 0.673 and 0.780; 88, 108 and 127 steps a minute against 88, 107 and 123 (held to 5%); a planted toe skated under 0.5 mm (held to 10).
+Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure at 0.8, 1.2 and 1.6 m/s, its alternate-foot touchdowns counted over 6 s: steps 0.545, 0.672 and 0.754 m against the law's 0.545, 0.673 and 0.780; 88, 108 and 127 steps a minute against 88, 107 and 123 (held to 5%); a planted toe skated under 0.5 mm (held to 10). Run at 2.5, 3.5 and 4.5 m/s: steps 0.909, 1.227 and 1.525 m at 165, 173 and 177 a minute, against a runner's 0.909, 1.228 and 1.525 m at 165, 171 and 177 (`run_strides`: 75.01 + 3.006 v strides a minute, van Oeveren et al. 2019). Played at UAL1's jog's own 129 steps a minute, the figure stepped 2.10 m at 4.5 m/s (#1236).
 
 ## Transitions
 
