@@ -517,12 +517,74 @@ wall FLAT and broad, 629, for the same crash's energy. The game hears each
 press at the middle of the box's front. Two equal boxes met head on dent
 equally, each as deep as its force says. The same crash twice is the same
 mesh to the bit. A crash's press, from the contact to the dent with the
-state built, takes 2.9 ms on 1734 vertices, an event's time; contact dents
+state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
+time: the normals around it read the moved corners from the mesh, where
+the press has put them, rather than working out each one's folds again
+for every face around it. Contact dents
 without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
 crash, a wall crash and a head-on one on Vulkan.
 
-Parts that break off (#1259) and damage that changes how the car drives
-(#1260) come next.
+### Parts that break off
+
+A part held at points comes off as it is struck (`ae3d.breakoff`, #1259): a
+bumper hanging by one corner and then dropping to the road, a mirror
+knocked off, a door that swings open after a side hit and stays on its
+hinges.
+
+```aether
+b = breakoff.attach(car)                        // the car has a rigidbody and a crumple
+bumper = breakoff.part(b, bumper_object, 9.0)   // its model a child of the car's; 9 kg
+breakoff.mount(bumper, core.vec3(-0.1, 0.0, -0.8), 100000.0)   // a bolt, in the bumper's own
+breakoff.mount(bumper, core.vec3(-0.1, 0.0, 0.8), 100000.0)    // space, giving at 100 kN
+breakoff.on_break(b, broke, game)               // each mount that lets go, the mass the car lost
+breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none at rest past 60 m
+```
+
+- **Rigid**: the part's hull (from its mesh) is a collider of the body at
+  the part's place, its mass the body's, and it dents with the body.
+- **What loosens a mount**: a crush whose point is on the part pushes at
+  the body's crush force through the part's mounts still holding, each a
+  share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
+  takes most of it. A mount whose share is past what it has left lets go;
+  one that holds is loosened by half its share, so blows add up.
+- **Hanging**: once a mount lets go, the part is a body of its own, as the
+  body's material at its place was moving, held at each mount still holding
+  by a ball joint: one and it dangles, two and it swings about the line
+  through them (a hinge), three or more and it is held stiff, askew. A blow
+  on it loads its mounts as one on the body did, and a joint the solver
+  pulls past what its mount has left lets go (dragged, yanked). The body
+  and the part do not collide while it hangs.
+- **Free**: when the last mount lets go, a body in the world with its own
+  hull, its dents in it, and its own crumple; it collides with the body
+  again once clear of it.
+- **What the game hears**: each mount that lets go, with the part, where
+  the mount was, how many still hold, and the mass the body lost (the
+  part's, when it first hangs; the body's mass drops by it). A wing's
+  downforce or a bumper's crush structure lost is the game's to take off.
+- **The physics underneath**: `physics.ball_joint(a, b, at, force, data)`
+  holds two bodies at a world point, turning freely about it, reported by
+  `physics.broken_joints` / `broken_joint(p, i)` (its `data`) after a step
+  that pulled it past `force`; `joint_free` lets it go.
+  `physics.hull_of_mesh_placed` is a mesh's hull in another body's frame,
+  and `hull_volume` what a density times it weighs.
+- **Debris**: past the count the oldest free part is removed, and one at
+  rest further than the distance from the body is.
+- **When**: every change to the world (a collider off the body, a body and
+  its joints made, a joint gone) is made at the start of the next step,
+  from what the last step's crushes and joints asked, so nothing changes
+  under contacts being told.
+
+Held to numbers (`tests/test_breakoff.ae`, a 1200 kg car 4 m long at
+400 kN, struck by a 300 kg block): a bumper on four 100 kN bolts struck at
+a corner at 9 m/s loses that corner's bolt and hangs from the other three,
+the car 10 kg lighter and the game told; struck at the other end at 12 m/s
+it drops and comes to rest on the road. A door on two hinges and a 30 kN
+latch, struck at its rear edge, swings open on the hinges, 150 degrees in
+a second, and stays on. A part with no mounts never comes off. The same
+run twice leaves the bumper to the bit where it lay. The step a bumper
+lets go in takes about 65 us, its hull of 294 vertices made and jointed.
+
+Damage that changes how the car drives (#1260) comes next.
 
 ## Characters
 
