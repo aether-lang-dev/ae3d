@@ -363,6 +363,20 @@ not bodies at all but a model each, stepped with the world.
   it, the game blips through `set_throttle` and slips the clutch through
   `set_clutch`, heel and toe. `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
+- **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
+  damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
+  and the corner's unsprung mass (the wheel, upright, brake and half the
+  links). Set, each wheel is a mass of its own on its strut's line: the
+  strut between it and the chassis, the tyre a spring and a damper between
+  it and the road, as a quarter-car has it (Gillespie 1992, ch. 5). The
+  tyre's squeeze is the load its grip reads; the strut's force is what the
+  chassis gets; the wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi. The
+  road's rise comes from how the ray's distance changed over the step
+  before, so the tyre's damper acts on the road rising under it. Give the
+  chassis body the sprung mass (the car's less four unsprung): the wheels
+  weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
+  drawing the tyre. Unset, a wheel meets the road as a rigid radius, as
+  before, to the bit. It costs about 1.6 µs a wheel a step.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
@@ -384,7 +398,8 @@ on a pure-pursuit line until a key is pressed (`AE3D_CAR=formula` for the
 open-wheeler), followed by a sprung chase camera that widens its view
 with speed.
 
-Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
+Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
+`test_tyre_ride.ae`):
 - the tyre's lateral peak and cornering stiffness are the formula's to
   the newton; the slip after one relaxation length is 63% of its step;
   three minutes of 40 kW sliding at 30 m/s brings the tread to 74 C;
@@ -402,7 +417,15 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
 - stepped by the engine, the car is the car stepped by hand, to the bit;
   a front wheel's drawn turn is the road it rolled within 0.001 rad; a
   wheel rolling lays no marks, and wheels locked from 25 m/s lay a segment
-  every 0.3 m of the road they slid.
+  every 0.3 m of the road they slid;
+- with the tyre in the ride (280 kN/m, 20 kg a corner): at rest each tyre
+  is squeezed by its load over its stiffness to rounding, the four carrying
+  the whole car; held and dropped 2 mm, a front wheel hops at 23.345 Hz
+  where sqrt((k_t + k_s) / m_u) / 2 pi gives 23.337; at 30 m/s down 200 m
+  of an ISO 8608 class A road (2.8 mm rms) the chassis's vertical
+  acceleration is 1.91 m/s² rms against 2.04 from a pitch-plane car (heave,
+  pitch and two unsprung masses) integrated beside it; a restored car steps
+  on to the bit. Without it, `test_vehicle` reads the same to the digit.
 
 ## Dents
 
