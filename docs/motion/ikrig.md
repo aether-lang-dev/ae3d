@@ -153,8 +153,7 @@ Per solve, `test_ik_constraints` on 2026-11-30 at `83958b0e` (`-O2`, the pose's 
 - Walking a 20 degree ramp at the walk's full stride, the trailing toe stood 16 mm off the slope (at `bea4c991`); `test_ik_constraints` walks it at 0.7 of the stride (#857, #1093).
 - The toe split: a held tip lifted 25 to 40 mm in a frame by the ground's follow (#1104), a lock let go dropping the sole's down in one frame (#1130).
 - Touchdowns and lift-offs: a slip step rising onto a tread scrapes its heel along it (#1131, `test_feet_edges` walk 10); a toe moves over the ground at lift-off between steps (#1132, `test_frame_rates` at 1/144 s).
-- A walker held at a wall's side 16 to 28 degrees off square at 1.3 to 2.2 m/s skims a swinging toe along the floor, 115 to 137 mm (#1329): the clip has the foot 4 to 5 cm under the floor there, so the swing keeps only its least clearance. `test_character_walls` sweeps it with `AE3D_WALLS_ALL=1`.
-- A turn step that takes over a foot still in its slip step turned the foot joint 0.85 rad in a frame (#1324); it does not reproduce on the plaza at this pin, so it stays open until a seed shows it.
+- A foot in a slip step whose stance a stop take carries is let go as a plain release: with the other foot down its heading goes back to an earlier release's, with it up it is held at once where the clip has it, a toe thrown 11 to 20 m/s in a frame (#1324, plaza seeds 1 and 12).
 - A swing reads the ground under its sole only, never along its way ahead, so it can go through the side of a raised obstacle (#1051).
 - A reach across the trunk: the forearm rests 22 cm short of a wound on the other arm (#700).
 - `feet_reset` lays a foot flat in one frame and a locked foot drifts round its toe (#995).
