@@ -136,6 +136,7 @@ Walk 10's 6.41 mm is a slip step rising onto a tread with its heel scraping the 
 
 The retired feet and look modules' numbers, which the ikrig feet and the animator's look are held to (each as written into the docs at the commit named):
 - `tests/test_feet.ae` (the Rigify mannequin, no window): on a 15 degree slope across the stance each sole within 2.7 mm of it, the pelvis down 4.3 cm for the lower foot; stood on a 20 cm kerb with the plank under its other foot taken away, that foot reaches the road and the pelvis comes down 20 cm at 1 cm a frame at most (on the spring alone, 3.6 cm a frame) (`7909fb52`, 2026-11-18).
+- `tests/test_character_walls.ae` (#1180): walking off a 0.15 m deck's edge and up onto it from eight starts, the pelvis's height moves at most 54 mm in a frame off it (150 before: the capsule drops the step's height in a frame, the drop is raised by as much to keep the pelvis where it was, and was then held to the clip's height in the next frame) and 13.6 mm onto it. The drop is now let down from where the step carried it (`drop_top`), within reach of every foot on the ground. Over the car plaza's 30 seeds the pelvis jumps over 5 cm in a frame went from 143 to 6 on seeds 1 to 6; toe skating at worst 143.6 to 28.9 mm, the fastest joint 88.5 to 65.0 rad/s, flicker 0.65 to 0.52 rad on the mean. The 54 mm left is the leading foot finding the lower ground late (#1350).
 - `tests/test_hips_writers.ae`: walking on a 10 degree slope across its way, stopping and setting off every second for 12 s, standing at the end of each second the pelvis, less the drop, is where it was the second before to 0.6 mm (`7909fb52`, 2026-11-18).
 - `tests/test_lookat.ae` (the box man's idle beside a twin with no look): a point 31 degrees aside faced to 0.29 degrees; a point 86 degrees aside holds the way at 1.3 rad; the head turns 5.6 degrees a frame at most, the clip included; cleared, back on its clip exactly; no joint outside the chest, neck and head moves (`de44af6e`, 2026-11-18).
 
@@ -145,7 +146,7 @@ Per solve, `test_ik_constraints` on 2026-11-30 at `83958b0e` (`-O2`, the pose's 
 
 ## State
 
-`ikrig.feet_state_write` (in the animator's state, up to `FEET_STATE_MOST` floats, 433 on this line with the lay of the ground each foot stood on, the landing's tilt and the touchdown brakes, #1063, #1093, #1081): each foot's lock (the point it is held by, heel or toe, and its heading), its release and step in progress, the pelvis's drop and its spring, the turn on the spot under way. `look_state_write` and `aim_state_write` carry the look's and the aim's current ways. A late joiner missing the feet's state had a turn-on-the-spot join apart by 0.2 mm and 0.04 degrees (#858, 2026-11-19).
+`ikrig.feet_state_write` (in the animator's state, up to `FEET_STATE_MOST` floats, 434 on this line with the lay of the ground each foot stood on, the landing's tilt and the touchdown brakes, #1063, #1093, #1081): each foot's lock (the point it is held by, heel or toe, and its heading), its release and step in progress, the pelvis's drop and its spring, the turn on the spot under way. `look_state_write` and `aim_state_write` carry the look's and the aim's current ways. A late joiner missing the feet's state had a turn-on-the-spot join apart by 0.2 mm and 0.04 degrees (#858, 2026-11-19).
 
 ## Limits and known issues
 
