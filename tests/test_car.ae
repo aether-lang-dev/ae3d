@@ -5,6 +5,17 @@
 //     world: the seam adds nothing to its physics and takes nothing away;
 //   - each wheel object, parented to the chassis, sits where the wheel is
 //     in the chassis's frame and has rolled the road it has run over;
+//   - the engine's events come from the car's own state: flat out in first
+//     the limiter cuts in, a gear changed is one shift, and the throttle
+//     snapped shut at high revs is one backfire, none of them before;
+//   - the tyres' squeal swells and dies away: a launch's wheelspin heard
+//     no faster than SQUEAL_ATTACK's 15 ms and let go no faster than
+//     SQUEAL_RELEASE's 120 ms, so a few milliseconds of slip at a shift is
+//     not a click;
+//   - the wind follows the speed through the air, eased: over launches,
+//     shifts and lifts its level never steps faster than AIR_EASE allows,
+//     and at speed it sits 25 dB under the engine at 300 km/h by the cube
+//     of the speed;
 //   - a car still on the physics when the engine is freed is freed with it.
 
 import aephysics.math
@@ -21,9 +32,13 @@ import ae3d.vehicle
 import ae3d.vehicle (Vehicle, VehicleSpec)
 import ae3d.car
 import ae3d.car (Car)
+import ae3d.particles
+import ae3d.particles (Emitter)
+import ae3d.audio as sound
 import ae3d.core (Model)
 extern exit(code: int)
 extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
 
 const STEP = 0.0025
 const SUB_STEPS = 4                  // the engine's physics's, a fixed step
@@ -131,6 +146,140 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 heap_wheels() -> ptr { return calloc(4, 8) }
 
+// A corner taken faster and faster (#1279): the car on a steady lock
+// `steer`, held by the speed governor to a speed that rises RAMP m/s a
+// second from CORNER_FROM, in gear `gear`, until it has run `seconds`.
+// Each step its sideways acceleration (its speed times how fast its way of
+// travel turns, eased over CORNER_EASE), the furthest any tyre slips past
+// its peak (slip_share), the marks laid and the smoke alive.
+const CORNER_STEER = 0.3            // of full lock: the formula car's 0.3 rad, about a 40 m corner at its limit
+const CORNER_SECONDS = 50.0
+const CORNER_FROM = 12.0
+const RAMP = 0.5
+const CORNER_EASE = 0.25
+struct Corner {
+    most: float                      // m/s2, the most sideways acceleration it reached
+    share_at_most: float             // the furthest past its peak any tyre slipped then
+    under_marks: int                 // marks laid while under UNDER of the most, before reaching it
+    under_smoke: int                 // the most smoke alive then
+    under_share: float               // the furthest past its peak a tyre slipped then
+    marks: int                       // marks laid in all, past the most
+    smoke: int                       // the most smoke alive, past the most
+    share: float                     // the furthest past its peak a tyre slipped, past the most
+    speed_at_most: float
+}
+const UNDER = 0.95
+smoke_alive(c: *Car) -> int {
+    n = 0
+    k = 0
+    while k < 4 {
+        n = n + particles.alive((c.smoke as ptr[])[k] as *Emitter)
+        k = k + 1
+    }
+    return n
+}
+worst_share(v: *Vehicle) -> float {
+    worst = 0.0
+    k = 0
+    while k < 4 {
+        w = vehicle.wheel(v, k)
+        if w.contact && w.slip_share > worst { worst = w.slip_share }
+        k = k + 1
+    }
+    return worst
+}
+corner(steer: float, gear: int, seconds: float) -> Corner {
+    out = Corner { most: 0.0, share_at_most: 0.0, under_marks: 0, under_smoke: 0, under_share: 0.0, marks: 0, smoke: 0, share: 0.0, speed_at_most: 0.0 }
+    r = engine_run_new()
+    car.marks(r.c, 8192)
+    car.smoke(r.c, 7)
+    v = car.vehicle_of(r.c)
+    vehicle.set_gear(v, gear)
+    _went = cruise(&r, CORNER_FROM, 3000)
+    vehicle.set_steer(v, steer)
+    _settled = cruise(&r, CORNER_FROM, 800)
+    n = (seconds / STEP) as int
+    lat = calloc(n, 8) as float[]
+    marks = calloc(n, 8) as int[]
+    smoke = calloc(n, 8) as int[]
+    shares = calloc(n, 8) as float[]
+    speeds = calloc(n, 8) as float[]
+    o = car.object_of(r.c)
+    was = behaviour.object_world_position(o)
+    course_was = 0.0
+    known = false
+    eased = 0.0
+    i = 0
+    while i < n {
+        target = CORNER_FROM + RAMP * (i as float) * STEP
+        err = target - vehicle.speed(v)
+        out_t = 0.15 * err + 0.05 * (r.integral + err * STEP)
+        if out_t > 0.0 && out_t < 1.0 { r.integral = r.integral + err * STEP }
+        vehicle.set_throttle(v, core.clampf(0.15 * err + 0.05 * r.integral, 0.0, 1.0))
+        engine.engine_update(r.e, STEP)
+        at = behaviour.object_world_position(o)
+        vx = (at.x - was.x) / STEP
+        vz = (at.z - was.z) / STEP
+        was = at
+        speed = core.sqrt_of(vx * vx + vz * vz)
+        course = atan2(vx, vz)
+        a = 0.0
+        if known {
+            d = course - course_was
+            while d > 3.141592653589793 { d = d - TWO_PI }
+            while d < 0.0 - 3.141592653589793 { d = d + TWO_PI }
+            a = absf(speed * d / STEP)
+        }
+        course_was = course
+        known = true
+        eased = eased + (a - eased) * core.clampf(STEP / CORNER_EASE, 0.0, 1.0)
+        lat[i] = eased
+        marks[i] = car.marks_laid(r.c)
+        smoke[i] = smoke_alive(r.c)
+        shares[i] = worst_share(v)
+        speeds[i] = vehicle.speed(v)
+        i = i + 1
+    }
+    top = 0
+    i = (1.0 / STEP) as int
+    while i < n {
+        if lat[i] > out.most {
+            out.most = lat[i]
+            top = i
+        }
+        i = i + 1
+    }
+    out.share_at_most = shares[top]
+    out.speed_at_most = speeds[top]
+    base = marks[0]
+    i = 0
+    while i < top {
+        if lat[i] < UNDER * out.most {
+            if marks[i] - base > out.under_marks { out.under_marks = marks[i] - base }
+            if smoke[i] > out.under_smoke { out.under_smoke = smoke[i] }
+            if shares[i] > out.under_share { out.under_share = shares[i] }
+        }
+        i = i + 1
+    }
+    i = top
+    while i < n {
+        if smoke[i] > out.smoke { out.smoke = smoke[i] }
+        if shares[i] > out.share { out.share = shares[i] }
+        i = i + 1
+    }
+    out.marks = marks[n - 1] - marks[top]
+    free(lat as ptr)
+    free(marks as ptr)
+    free(smoke as ptr)
+    free(shares as ptr)
+    free(speeds as ptr)
+    spec = r.spec
+    engine.engine_free(r.e)
+    vehicle.spec_free(spec)
+    free(r.wheels)
+    return out
+}
+
 main() {
     println("car: a racing car in the engine's loop (#1231)")
 
@@ -196,6 +345,106 @@ main() {
     }
     check("each wheel object sits at its wheel's place in the chassis's frame", placed)
 
+    // ── The squeal eased ──
+    sq = engine_run_new()
+    _a = sound.attach_headless(sq.e, 48000)
+    heard_on = car.sound(sq.c, 10)
+    sq_v = car.vehicle_of(sq.c)
+    rise_most = 1.0 - exp(0.0 - STEP / 0.015)
+    fall_most = 1.0 - exp(0.0 - STEP / 0.12)
+    eased = true
+    loudest = 0.0
+    was = car.squeal_heard(sq.c)
+    i = 0
+    while i < 1600 {
+        vehicle.set_throttle(sq_v, 1.0)
+        if (i / 200) % 2 == 1 { vehicle.set_throttle(sq_v, 0.0) }
+        engine.engine_update(sq.e, STEP)
+        now = car.squeal_heard(sq.c)
+        if now - was > rise_most * (1.0 - was) + 0.000001 { eased = false }
+        if was - now > fall_most * was + 0.000001 { eased = false }
+        if now > loudest { loudest = now }
+        was = now
+        i = i + 1
+    }
+    println("  squeal: heard ${heard_on}; loudest ${loudest} over launches and lifts, eased ${eased}")
+    check("the squeal swells and dies away, never a step (a launch's wheelspin heard)", heard_on && eased && loudest > 0.1)
+    spec_sq = sq.spec
+    engine.engine_free(sq.e)
+    vehicle.spec_free(spec_sq)
+    free(sq.wheels)
+
+    // ── The wind eased and balanced ──
+    wd = engine_run_new()
+    _wa = sound.attach_headless(wd.e, 48000)
+    _w_on = car.sound(wd.c, 10)
+    wd_v = car.vehicle_of(wd.c)
+    wgear = 2
+    wind_was = car.wind_heard(wd.c)
+    wind_step = 0.0
+    i = 0
+    while i < 8000 {
+        vehicle.set_throttle(wd_v, 1.0)
+        if vehicle.rpm(wd_v) > 12500.0 && wgear < 7 {
+            wgear = wgear + 1
+            vehicle.set_gear(wd_v, wgear)
+        }
+        engine.engine_update(wd.e, STEP)
+        now = car.wind_heard(wd.c)
+        if absf(now - wind_was) > wind_step { wind_step = absf(now - wind_was) }
+        wind_was = now
+        i = i + 1
+    }
+    air = vehicle.speed(wd_v)
+    cube = 0.056 * (air / 83.3) * (air / 83.3) * (air / 83.3)
+    // An eased level moves at most (its whole range) x dt / AIR_EASE a step.
+    bound = 0.056 * 1.5 * STEP / 0.1
+    println("  wind: ${air} m/s after 20 s flat out through the gears (${wgear}); heard ${wind_was} of the engine's level (cube law ${cube}); largest step ${wind_step} (bound ${bound})")
+    check("the wind eased (no step at a shift) and at the cube of the speed, 25 dB under the engine at 300 km/h", wind_step <= bound && absf(wind_was - cube) <= 0.1 * cube)
+    spec_wd = wd.spec
+    engine.engine_free(wd.e)
+    vehicle.spec_free(spec_wd)
+    free(wd.wheels)
+
+    // ── The engine's events ──
+    ev = engine_run_new()
+    ev_v = car.vehicle_of(ev.c)
+    engine.engine_update(ev.e, STEP)          // into first, as the run starts
+    shifts_from = car.engine_events(ev.c, car.SHIFT)
+    quiet = car.engine_events(ev.c, car.LIMITER) == 0 && car.engine_events(ev.c, car.BACKFIRE) == 0
+    vehicle.set_throttle(ev_v, 1.0)
+    limiter = ev.spec.drive.limiter
+    top = 0.0
+    i = 0
+    while i < 4000 && car.engine_events(ev.c, car.LIMITER) == 0 {
+        engine.engine_update(ev.e, STEP)
+        if vehicle.rpm(ev_v) > top { top = vehicle.rpm(ev_v) }
+        i = i + 1
+    }
+    limited_at = i
+    no_shift_yet = car.engine_events(ev.c, car.SHIFT) == shifts_from && car.engine_events(ev.c, car.BACKFIRE) == 0
+    vehicle.set_gear(ev_v, 3)
+    engine.engine_update(ev.e, STEP)
+    shifted = car.engine_events(ev.c, car.SHIFT) == shifts_from + 1
+    i = 0
+    while i < 4000 && vehicle.rpm(ev_v) < 0.8 * limiter {
+        engine.engine_update(ev.e, STEP)
+        i = i + 1
+    }
+    backfires_before = car.engine_events(ev.c, car.BACKFIRE)
+    vehicle.set_throttle(ev_v, 0.0)
+    engine.engine_update(ev.e, STEP)
+    engine.engine_update(ev.e, STEP)
+    backfired = car.engine_events(ev.c, car.BACKFIRE) == backfires_before + 1
+    println("  events: the limiter (${limiter} rpm) cut in after ${limited_at} steps flat out in first (revs ${top}); shifts ${car.engine_events(ev.c, car.SHIFT) - shifts_from} after a change; backfires ${car.engine_events(ev.c, car.BACKFIRE)}")
+    check("no event before its cause", quiet && no_shift_yet && backfires_before == 0)
+    check("flat out in first, the limiter cuts in", car.engine_events(ev.c, car.LIMITER) >= 1)
+    check("a gear changed is one shift, the throttle snapped shut at high revs one backfire", shifted && backfired)
+    spec_ev = ev.spec
+    engine.engine_free(ev.e)
+    vehicle.spec_free(spec_ev)
+    free(ev.wheels)
+
     vehicle.vehicle_free(by_hand)
     vehicle.spec_free(spec)
     dynamics.destroy_world(world)
@@ -218,7 +467,7 @@ main() {
     spec_straight = straight.spec
 
     // Skid marks: none from a wheel rolling, and from wheels locked at
-    // speed a segment every MARK_STEP of road each slid past MARK_SLIP --
+    // speed a segment every MARK_STEP of road each slipped past MARK_SLIP --
     // the road the tyres slid over is the marks laid, to within the part
     // of a segment each wheel's run starts and ends in.
     skid = engine_run_new()
@@ -249,7 +498,7 @@ main() {
         k = 0
         while k < 4 {
             reading = vehicle.wheel(sv, k)
-            if reading.contact && reading.slip >= car.MARK_SLIP {
+            if reading.contact && reading.slip_share >= car.MARK_SLIP {
                 if sliding[k] == 0 { runs = runs + 1 }
                 sliding[k] = 1
                 slid = slid + math.length(math.sub(reading.point, lasts[k]))
@@ -285,6 +534,15 @@ main() {
     engine.engine_free(skid.e)
     vehicle.spec_free(spec_skid)
     free(skid.wheels)
+
+    // #1279: a car on a steady lock, faster and faster through the corner.
+    // At its limit it holds its line on tyres at their peak: no marks, no
+    // smoke. Past it, sliding, it marks and smokes.
+    cn = corner(CORNER_STEER, 3, CORNER_SECONDS)
+    println("  corner: at most ${cn.most} m/s2 sideways at ${cn.speed_at_most} m/s, a tyre ${cn.share_at_most} of its peak then; under ${UNDER} of that ${cn.under_marks} marks, ${cn.under_smoke} smoke, a tyre at most ${cn.under_share} of its peak; past it ${cn.marks} marks, ${cn.smoke} smoke, a tyre ${cn.share} of its peak")
+    check("a corner at its limit: its tyres at their peak (0.8 to 1.05 of it) as it corners hardest", cn.share_at_most >= 0.8 && cn.share_at_most <= 1.05)
+    check("held under its limit, no tyre past its peak, no mark and no smoke", cn.under_share <= car.MARK_SLIP && cn.under_marks == 0 && cn.under_smoke == 0)
+    check("pushed past its limit it slides, marks the road and smokes", cn.share > car.SMOKE_SLIP && cn.marks > 0 && cn.smoke > 0)
 
     // Freed with the cars still on: the physics frees them.
     engine.engine_free(straight.e)

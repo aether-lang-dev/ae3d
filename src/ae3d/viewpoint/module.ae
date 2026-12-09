@@ -19,11 +19,14 @@
 //     viewpoint.scan_end(v)
 //     eye = viewpoint.sweep(v, eye, move)           // the fly camera's move
 //     eye = viewpoint.boom(v, pivot, wanted)        // a chase camera's, from what it follows
+//     eye = viewpoint.boom_past(v, pivot, wanted, bodies, n)  // and past the bodies it follows
 //
 // What it collides with is an aephysics world. When the scene has physics
 // (physics.attach lends its world, use_world), it is that world's static
 // bodies -- the ground, the buildings, what the scene said stands still --
-// and nothing that moves. When it has none, it is a world of the
+// and, for a chase camera's boom, what moves too (a car, a crate, a
+// figure's bodies), less the bodies it follows (boom_past), as UE's spring
+// arm probes its channel past its own actor (#1348). When it has none, it is a world of the
 // viewpoint's own, made from the scene's static models: every model the
 // renderer draws that nothing moves -- not skinned, not a crowd, not
 // driven by a clip, not instanced unless the model says its instances
@@ -65,7 +68,7 @@ exports (
     viewpoint_new, viewpoint_free, viewpoint_set_radius, viewpoint_radius,
     use_world, use_models, lends_world,
     scan_begin, scan_mark_animated, scan_model, scan_end, prepare, forget,
-    sweep, boom, clearance, lowest, has_lowest, nearest_surface, nearest_model, inside_count,
+    sweep, boom, boom_past, clearance, lowest, has_lowest, nearest_surface, nearest_model, inside_count,
     solid_count, body_count, mesh_count, collision_triangles,
     points_new, points_free, points_clear, points_add, points_add_box, points_add_model, points_add_bank,
     points_count, points_at, points_lo, points_hi,
@@ -78,6 +81,9 @@ extern free(block: ptr)
 extern exp(x: float) -> float
 
 const PLANES = 32
+// The most bodies a boom goes past (boom_past): a figure's ragdoll and the
+// object it stands for.
+const PAST_MOST = 64
 const ITERATIONS = 5
 // Two of the solver's slops (math.LINEAR_SLOP): what the sphere collides
 // at beyond its radius, so the eye ends no nearer a surface than the radius.
@@ -127,6 +133,9 @@ struct Viewpoint {
     world_id: WorldId
     made: bool                     // its own world exists
     lent: bool                     // a physics world is lent: its static bodies are the scene
+    moving: bool                   // this query meets a lent world's moving bodies too (boom_past)
+    past: ptr                      // BodyId[PAST_MOST]: and goes past the first past_count of these, its own copy
+    past_count: int
     pieces: ptr                    // list of *Piece
     by_id: ptr                     // int[ids]: a model id's piece, index + 1
     animated: ptr                  // int[ids]: the scan a clip was found driving the model
@@ -149,6 +158,7 @@ viewpoint_new(radius: float) -> *Viewpoint {
     v.pieces = list.new()
     v.held = list.new()
     v.planes = calloc(PLANES, sizeof(CollisionPlane))
+    v.past = calloc(PAST_MOST, sizeof(BodyId))
     return v
 }
 
@@ -160,6 +170,7 @@ viewpoint_free(v: *Viewpoint) {
     if v.by_id != null { free(v.by_id) }
     if v.animated != null { free(v.animated) }
     free(v.planes)
+    free(v.past)
     heap.free(v)
 }
 
@@ -807,11 +818,29 @@ static_shape(id: ShapeId) -> bool {
     return dynamics.body_get_type(dynamics.shape_get_body(id)) == dynamics.BODY_STATIC
 }
 
-cast_filter(id: ShapeId, context: ptr) -> bool { return static_shape(id) }
+// What a query of `v` meets in a lent world: its static shapes, and for a
+// boom (v.moving) every other solid one but on the bodies it goes past.
+// Static alone, a chase camera's boom went through a dynamic box between
+// it and its pivot to the eye it wanted 7 m off, and stood inside the car
+// behind the one it followed (Paddock's double pit stop, #1348).
+meets(v: *Viewpoint, id: ShapeId) -> bool {
+    if static_shape(id) { return true }
+    if !v.moving || dynamics.shape_is_sensor(id) { return false }
+    body = dynamics.shape_get_body(id)
+    past = v.past as BodyId[]
+    i = 0
+    while i < v.past_count {
+        if past[i].index1 == body.index1 && past[i].world0 == body.world0 && past[i].generation == body.generation { return false }
+        i = i + 1
+    }
+    return true
+}
+
+cast_filter(id: ShapeId, context: ptr) -> bool { return meets(context as *Viewpoint, id) }
 
 plane_visitor(id: ShapeId, results: PlaneResult[], count: int, context: ptr) -> bool {
     v = context as *Viewpoint
-    if v.lent && !static_shape(id) { return true }
+    if v.lent && !meets(v, id) { return true }
     planes = v.planes as CollisionPlane[]
     i = 0
     while i < count && v.plane_count < PLANES {
@@ -883,7 +912,7 @@ sweep(v: *Viewpoint, eye: Vec3, translation: Vec3) -> Vec3 {
     while iteration < ITERATIONS {
         remaining = floor_clip(v, at, remaining)
         if core.v3_len(remaining) < 0.00001 { break }
-        fraction = physics_world.cast_mover(v.world_id, at, sphere, remaining, filter, v.lent, cast_filter, null)
+        fraction = physics_world.cast_mover(v.world_id, at, sphere, remaining, filter, v.lent, cast_filter, v as ptr)
         at = core.v3_add(at, core.v3_mul(remaining, fraction))
         at = solve_out(v, at, sphere)
         remaining = mover.clip_vector(core.v3_mul(remaining, 1.0 - fraction), v.planes as CollisionPlane[], v.plane_count)
@@ -897,15 +926,34 @@ sweep(v: *Viewpoint, eye: Vec3, translation: Vec3) -> Vec3 {
 // where it wants to be, as far as the sphere gets, so a wall between the
 // two brings the camera in front of the wall rather than behind it.
 boom(v: *Viewpoint, pivot: Vec3, wanted: Vec3) -> Vec3 {
+    return boom_past(v, pivot, wanted, null, 0)
+}
+
+// boom, going past the `count` bodies of `past` (BodyId[], the first
+// PAST_MOST of them): the ones the camera follows, whose own shapes would
+// stop it inside them. In a lent world it meets the moving bodies as well
+// as the static ones.
+boom_past(v: *Viewpoint, pivot: Vec3, wanted: Vec3, past: ptr, count: int) -> Vec3 {
     if v == null { return wanted }
     if !ready(v) { return above_lowest(v, wanted) }
     gather_segment(v, pivot, wanted)
+    v.moving = true
+    from = past as BodyId[]
+    mine = v.past as BodyId[]
+    v.past_count = 0
+    while past != null && v.past_count < count && v.past_count < PAST_MOST {
+        mine[v.past_count] = from[v.past_count]
+        v.past_count = v.past_count + 1
+    }
     sphere = eye_sphere(v)
     start = above_lowest(v, solve_out(v, pivot, sphere))
     reach = floor_clip(v, start, core.v3_sub(wanted, start))
-    fraction = physics_world.cast_mover(v.world_id, start, sphere, reach, shape.default_query_filter(), v.lent, cast_filter, null)
+    fraction = physics_world.cast_mover(v.world_id, start, sphere, reach, shape.default_query_filter(), v.lent, cast_filter, v as ptr)
     at = core.v3_add(start, core.v3_mul(reach, fraction))
-    return above_lowest(v, solve_out(v, at, sphere))
+    at = above_lowest(v, solve_out(v, at, sphere))
+    v.moving = false
+    v.past_count = 0
+    return at
 }
 
 // How far the nearest surface facing `at` is, looking no further than
