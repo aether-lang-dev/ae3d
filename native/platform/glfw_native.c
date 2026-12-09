@@ -11,6 +11,13 @@
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 
+// RTLD_DEFAULT is POSIX only since 2024: glibc 2.44 declares it outright,
+// but 2.35 (Ubuntu 22.04) only under _GNU_SOURCE, and without it this file
+// did not compile there. Before any header, which is where glibc reads it.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <dlfcn.h>
 #include <stddef.h>
 
