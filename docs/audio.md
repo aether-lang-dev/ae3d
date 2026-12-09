@@ -51,6 +51,9 @@ way (Wwise's and FMOD's volume ramps). Each ramp starts from the gain the
 last one went to. A fade is taken up when the sound is next mixed, so a
 source placed twice before it was first heard began its second ramp from
 full volume, and twenty cars at a race's start clipped for 43 ms.
+A sound played again after it stopped comes in at its gain at once, as a
+new sound does. Ramped from where it stopped, a thunder voice reused for a
+nearer strike rose from the last strike's level through its first frame.
 
 ## Buses
 
