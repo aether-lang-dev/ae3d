@@ -47,7 +47,10 @@ never set in a step. Set once a frame, a moving source's gain went up and
 down in steps the frame apart. At 20 frames a second that is a level moving
 at 20 Hz, which the ear hears as roughness, and every car in a passing pack
 carried it. Mixers interpolate a volume over their next buffer the same
-way (Wwise's and FMOD's volume ramps).
+way (Wwise's and FMOD's volume ramps). Each ramp starts from the gain the
+last one went to. A fade is taken up when the sound is next mixed, so a
+source placed twice before it was first heard began its second ramp from
+full volume, and twenty cars at a race's start clipped for 43 ms.
 
 ## Buses
 
@@ -80,6 +83,7 @@ exactly:
 | Effects bus at half volume | the effect at half, 0.17677; the music untouched |
 | Two centred sources | 0.70706, the two summed |
 | Music ducked under a voice to 0.35 | 0.35 while the voice plays, 1 after it |
+| Placed twice before it is first mixed, 40 m off | its first 2.5 ms at 1.000 of its gain (19.98 ramped from the fade's own level) |
 | Moving away at 20 frames a second, 4 m to 8 m | the level's largest move in 2.5 ms 0.09 of a frame's change (1.82 set in steps) |
 | 258 sources placed | 0.023 ms a frame at worst |
 
@@ -200,8 +204,10 @@ How it plays, and why:
   its timbre until it rattles (#1327). So at `new` the voice measures the
   harmonic envelope of the top 10% of the top pull (48 orders of the
   firing), and above it blends in a firing layer: those harmonics drawn at
-  the revs asked, rising over 20% past the top to 0.75 of the power
-  (`voice_set_firing` changes it). On a real car's race trace the
+  the revs asked, rising over 20% past the top to the share of the power
+  `voice_set_firing` asks. It is off until a game asks: at 0.75, one car
+  in a race reads smoother (0.139 against 0.182 at 20 frames a second),
+  but a 20-car field reads rougher (0.377 against 0.303). On a real car's race trace the
   roughness above the top fell from 0.172 to 0.138, the same as within
   its pulls. The voice with the layer is exactly as loud as the recording
   alone at the same revs. Its power is held to the recording's, both
