@@ -422,7 +422,17 @@ critique (`tools/critique_scene`) holds it to what a bloom does: the ring of
 cells round the street's lights is 17% lighter with it, and half again as
 many cells burn bright. Colour textures are stored
 sRGB and sampled as light, data textures (normal maps, masks, the pose
-bank, the clouds' noise) as their bytes. Colours given as they should
+bank, the clouds' noise) as their bytes. A cutout material's colour
+(glTF MASK, `model_set_cutout`) keeps its cover with distance: on Vulkan
+its mips are made on the CPU (`vktexture.texture_create_cutout`), each
+level's alpha scaled so the share of texels at or past the cutout is the
+full size's (I. Castano, "Computing Alpha Mipmaps", 2010; UE's and Unity's
+"preserve coverage"). Averaged as the GPU's blits average a chain, a needle
+card's strokes fell under the cutout from the fourth level and Paddock's
+pines were bare past 45 m (#1352). A level averaged to one grey has no share
+to keep and is kept whole or not at all; drawing cutouts with alpha to
+coverage under MSAA is what keeps that share (#1353).
+`tests/test_cutout_mips` holds the levels to it. Colours given as they should
 look -- the clear colour, the fog, the sky, the overcast -- are taken
 back through the curve to the light that shows as them
 (`core.display_radiance`), so a fog of mid grey still shows mid grey at an
