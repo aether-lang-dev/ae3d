@@ -430,12 +430,25 @@ not bodies at all but a model each, stepped with the world.
   step hooks (`physics_add_step_hook`), before the world steps and after
   its transforms come back. `set_wheel` parents a wheel object to the
   chassis and places it each step at its strut, steered and turned by the
-  road it rolled. `marks(c, n)` lays skid marks where a tread slides past
-  2.5 m/s, a segment every 0.3 m of road, as instances of one quad, the
-  oldest laid over when all `n` are down; `smoke(c, seed)` puffs from each
-  tyre sliding past 5 m/s; and `sound(c, cylinders)` plays an engine note
-  pitched by the revs and the firing order, tyre squeal by the slide and
-  wind by the speed, made at start-up, so no audio file ships.
+  road it rolled. The tyre effects are keyed on how far past its peak each
+  tyre slips (#1279): `tyre.slip_share`, its slip ratio and angle each over
+  the slip its Magic Formula peaks at (`tyre.peak_slip`), combined as the
+  friction ellipse combines them, so 1 is the peak. Keyed on the tread's
+  sliding speed, a car at its limit at 80 m/s (6 degrees of slip, 8.4 m/s
+  of slide) smoked and marked through every fast corner. `marks(c, n)` lays
+  skid marks past the peak (`MARK_SLIP` 1.0), a segment every 0.3 m of
+  road, as instances of one quad, the oldest laid over when all `n` are
+  down; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
+  2, weighted by the power its patch turns to heat (full at 50 kW), so a
+  slow slide does not billow; and `sound(c, cylinders)` plays an engine
+  note pitched by the revs and the firing order, tyre squeal from 0.85 of
+  the peak (a car is heard at its limit) and wind by the speed, made at
+  start-up, so no audio file ships.
+  test_car holds it to a corner: the formula car on a steady 0.3 lock,
+  its speed rising 0.5 m/s a second, corners hardest at 9.47 m/s2 and
+  27.8 m/s with its tyres at 0.955 of their peak; under 95% of that no
+  tyre passes its peak and it lays no mark and puffs no smoke, and pushed
+  past its limit it slides (10.8 of the peak), marking and smoking.
 
 `examples/race_track.ae` is an oval with kerbs, tarmac and grass of
 different grip: the GT from `resources/blender/car` drives itself round
@@ -812,8 +825,8 @@ pavements on the export's gait cycle, sprung or driven until the car's
 hit events name them, and fall as their ragdolls fall. The street is
 five blocks into a fog whole by 230 m; `AE3D_CAMX/Y/Z` and
 `AE3D_AIMX/Y/Z` place the camera by number. The chase camera hangs on a
-boom from over the car (`engine_camera_boom`) against the world's static
-bodies, so a building or a lamp post between the car and where it wants
+boom from over the car (`physics.camera_boom`) against the world's
+bodies, static or moving, all but the car's own (#1348), so a building or a lamp post between the car and where it wants
 to be brings it in front, not through; `AE3D_DIAG=1` says the nearest it
 came to them. Left
 alone for three seconds the car drives itself up and down the street with
