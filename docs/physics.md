@@ -346,6 +346,26 @@ not bodies at all but a model each, stepped with the world.
   length scaled by how steep the force curve is, so a rolling tyre builds
   force over a few tenths of a metre and a sliding one, past its peak,
   follows at once instead of ringing through zero.
+- **A racing tyre's heat** (#1303) is two nodes, as West and Limebeer
+  model a slick (Vehicle System Dynamics 60, 2022). The tread sits on a
+  carcass that conducts to it (`carcass_conductance`, p3 pi D W) and
+  takes the heat of its own flexing as it rolls, slid or not (`flex`
+  times the speed times kx |Fx| + ky |Fy| + kz |Fz|). The carcass is the
+  store that keeps a raced tread in its window down a straight: on one
+  node a raced super-soft fell from 97.5 C to 45 C in 15 km. The tread
+  cools by forced convection over its face, less the patch (`air_area`,
+  `air_length`; h = (K/L) 0.0239 Re^0.805, with the air's K and nu at the
+  film temperature from Incropera's Table A.4). It also cools by
+  conduction into the track (`VehicleSpec.track`) over the patch's
+  adhering share (`road_conductance`, `patch_width`, `patch_coeff`,
+  `adhesion_*`). Each term is off at zero, and `model_passenger` has none
+  of them, so a road tyre heats to the bit as before. `heat_rolling`
+  takes the forces, load and slip angle; `heat` is the same with none.
+  `set_temperature` seeds both nodes, `set_carcass_temperature` the
+  carcass alone.
+  Eq. 5's forces are in kN (`flex` = p2 m_c / D / 1000 per N): in N the
+  flexing heat would pass the rolling resistance's whole work many times
+  over.
 - **The car** (`ae3d.vehicle`): a ray down each strut finds the road under
   the wheel; springs and two-rate dampers with bump stops, anti-roll
   bars, roll centres that move the lateral force's height, Ackermann
@@ -371,12 +391,37 @@ not bodies at all but a model each, stepped with the world.
   it and the road, as a quarter-car has it (Gillespie 1992, ch. 5). The
   tyre's squeeze is the load its grip reads; the strut's force is what the
   chassis gets; the wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi. The
-  road's rise comes from how the ray's distance changed over the step
-  before, so the tyre's damper acts on the road rising under it. Give the
+  road is met where each wheel will be at each of its sub-steps, a ray
+  each from the mount carried on at its speed, so the tyre's spring and
+  damper act on the road under it as it comes. There are enough sub-steps
+  for no more than 0.3 m of road to pass between two (a contact patch's
+  length) and for the hop to turn no more than 0.62 rad in one. Through the
+  step, the chassis answers the struts: each mount moves as the rigid
+  chassis moves under the change in their pushes since the step began.
+  Give the
   chassis body the sprung mass (the car's less four unsprung): the wheels
   weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
   drawing the tyre. Unset, a wheel meets the road as a rigid radius, as
-  before, to the bit. It costs about 1.6 µs a wheel a step.
+  before, to the bit. It costs about 2.4 µs a wheel a step.
+
+  Stepped at a game's 1/60 s it holds (#1310). Before, the road was met
+  by one ray a step, its rise carried on from the step before, and each
+  mount was held to its speed as the step began, so the chassis met a
+  23 Hz hop 140 degrees late. The strut's damper then fed the hop: a front
+  tyre's load at rest swung 550 to 2,260 N and grew, and at 70 m/s on a
+  class A road the tyre was off the road more than half the time and the
+  car slowed from 70 to 45 m/s. The chassis's own modes, under 5 Hz, are
+  still the world's, a step late. A step's load is its sub-steps' mean.
+  Over the same 1/60 s windows, at 70 m/s on class A
+  (`tests/test_tyre_ride.ae`, 2026-12-08), a front tyre's load swings:
+
+  | the world stepped at | 60 Hz | 90 Hz | 120 Hz | 240 Hz | 500 Hz | 1 kHz |
+  |---|---|---|---|---|---|---|
+  | load swing over 1/60 s | 43% | 40% | 44% | 48% | 52% | 53% |
+
+  For a load within a few percent of the fine step's, step the world at
+  240 Hz or more (`engine_set_fixed_step`), as racing simulators step their
+  cars at 333 to 400 Hz.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
@@ -403,6 +448,19 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
 - the tyre's lateral peak and cornering stiffness are the formula's to
   the newton; the slip after one relaxation length is 63% of its step;
   three minutes of 40 kW sliding at 30 m/s brings the tread to 74 C;
+- a road tyre heats to the bit as the one-node law, forces and a hot
+  track or not (`test_tyre_heat.ae`); the air's K and nu at a 61 C film
+  are 0.0288 W/(m K) and 19.33e-6 m^2/s, Incropera's rows interpolated; a
+  10 kW slip step at rest lifts the front super-soft's tread 5.25 K in the
+  first second and its carcass 0.025 K, the pair relaxing over 7.7 s
+  and matching the two-mass closed form to 4 digits after 60 s, every
+  joule accounted for; on a lap of a game car's duty
+  (`tests/fixtures/tyre/duty_class_a.csv`, 71.6 s, looped 24 times) the
+  super-softs' carcasses swing 0.3 to 0.5 K while their treads swing 10.5
+  to 13.7 K, heating in every sample past 15 kW of slip, where a lumped
+  one-node tyre swings 1.2 K. That car settles its treads at 40 to 49 C:
+  it averages 2.3 kW of slip a front tyre, where holding 97 C takes about
+  7.5 kW, so the paper's constants are a fit to its car, not every car's;
 - at rest the wheels carry the car's weight, split as its centre of
   mass sits; flat out in sixth it settles at 84.84 m/s where the power
   balance says 85.17; the downforce is ½ρC_LAv² to the newton; on a
@@ -626,7 +684,13 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
 ```
 
 - **Rigid**: the part's hull (from its mesh) is a collider of the body at
-  the part's place, its mass the body's, and it dents with the body.
+  the part's place, its mass the body's, and it dents with the body. A
+  body whose mass was set by hand (`physics.rigidbody_set_mass_data`, as
+  `car.attach` sets a car's) keeps it: the part adds its own mass, centre
+  and inertia (by the parallel axis) and takes exactly those with it when
+  it hangs, so a 505 kg car with a 12 kg wing weighs 517 kg, not what its
+  colliders' densities give (#1331). Any collider added to or removed from
+  such a body does the same.
 - **What loosens a mount**: a crush whose point is on the part pushes at
   the body's crush force through the part's mounts still holding, each a
   share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow

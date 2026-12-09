@@ -199,7 +199,7 @@ A figure with no animator plays clips through `ae3d.figure` itself: the crowd's 
 | one figure's graph evaluation (states, blends, transitions), UE5 mannequin | 6.3 µs | `benchmarks/bench_animlod.ae` at -O2, #862, 2026-11-09 |
 | a whole figure every step: graph, feet, look, mover, pose write | 27.0 µs | the same |
 | 2,000 motion matching searches over 1,655 frames | 1.44 ms | `test_anim_pipeline`, 2026-11-19, `bea4c991` |
-| a graph's cost as the budget sees it | `animator.graph_cost(a)`, measured each evaluation | [performance.md](performance.md) |
+| a graph's cost as the budget sees it | `animator.graph_cost(a)`, measured each evaluation, a stalled one capped (`animator.cost_averaged`) | [performance.md](performance.md) |
 
 ## Limits and known issues
 

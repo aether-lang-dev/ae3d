@@ -77,7 +77,7 @@ Let go, the mover brakes at the stop take's own deceleration, the graph enters t
 faced = steps(e, hero, m, 120, still, core.vec3(0.0 - 1.0, 0.0, 0.0))   // no velocity, a facing: it turns on the spot
 ```
 
-A facing with no velocity turns it on the spot: the eyes lead, then the chest, then the hips, and the feet step round in one pivot for up to about 180 degrees (#984).
+A facing with no velocity turns it on the spot: the eyes lead, then the chest, then the hips, and the feet step round in one pivot for up to about 180 degrees (#984), or round the hips in place where someone stands across the pivot's arc (#1308).
 
 ## What it did
 
