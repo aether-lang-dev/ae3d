@@ -498,6 +498,62 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
   pitch and two unsprung masses) integrated beside it; a restored car steps
   on to the bit. Without it, `test_vehicle` reads the same to the digit.
 
+### Damage (#1260)
+
+What a crash does to how the car drives, each a number on the car that a
+game, a save or a replay can read and set, and `repair` puts back:
+
+- **The wheels' geometry**: `set_toe` (turned from true, added to the
+  steer), `set_camber` (leaned: the tyre's camber thrust, and its grip
+  falling away as it leans off its contact) and `set_strut` (bent longer
+  or shorter: the corner rides higher or lower). A toed or leaning wheel
+  pulls the car; a bent strut leans it.
+- **The tyres**: `set_pressure` and `set_leak`. A flat (`ae3d.tyre`'s
+  `flat_grip`, `flat_stiffness`, `flat_drop`, `flat_rolling`) has under
+  half its grip, a third of its stiffness, rolls on a quarter less radius
+  and drags twelve times as hard: a puncture pulls the car to its side.
+- **The wings**: `set_aero(front, rear)`, the share of each wing's
+  downforce left, its drag with it.
+- **The engine**: `set_engine_health` scales its torque and pulls its rev
+  limit in toward three quarters; `set_radiator` is how well the coolant
+  sheds the engine's heat, read as a temperature (`coolant`) that holds at
+  the thermostat's 90 C on a sound radiator and climbs with a broken one;
+  past 120 C the engine harms itself.
+
+**From crashes** (`ae3d.car`): `feel(c, crumple)` listens to the chassis's
+crumple, and each crush harms what is near where it struck, weighted by
+distance, by the energy it spent there:
+
+- a wheel struck within its radius and 20 cm is bent about its centre as
+  the blow's moment turns it -- toe, camber and strut -- past 400 J, about
+  a degree for each 1.5 kJ more, to 0.2 rad;
+- a sharp crush (a corner, an edge, a post) at the tyre punctures it past
+  800 J, flat in seven seconds; past 6 kJ it bursts;
+- `set_zone(c, ZONE_ENGINE | ZONE_RADIATOR | ZONE_FRONT_WING |
+  ZONE_REAR_WING, centre, reach)` places the parts under the body: the
+  engine's health is lost a joule in 60 kJ, the radiator's in 12 kJ, a
+  wing's in 4 kJ. A wing made an `ae3d.breakoff` part is gone when it comes
+  off: its `on_break` sets the wing's share to 0.
+
+Held to numbers (`tests/test_vehicle_damage.ae`, `test_car_crash.ae`):
+- a degree of toe on both fronts turns the car as half a degree of steer
+  does each (0.1725 rad against 0.1773 at their tyres);
+- on a 120 m circle, the formula car holds 38.1 m/s with its wings and
+  31.7 without, where its grip alone says 31.2;
+- at half health the engine gives half its torque at 12 000 rpm and at its
+  peak, and its limiter falls to 12 575 rpm; on a rolling road its push is
+  its torque through the gears within 0.01%;
+- the GT's front left punctured flat in four seconds keeps its wheel on the
+  road and pulls the car right; a radiator at a tenth runs the engine to
+  126 C and its health down to 0.70, a sound one holds 94.5 C;
+- a 300 kg block at 14 m/s, broadside at the GT's front left wheel ahead of
+  its axle, toes it right and leans its top in, touching no other wheel;
+  driven straight the car turns 0.11 rad right in three seconds where an
+  unstruck twin turns 10^-9; a 10 cm block's corner bursts a tyre, slower a
+  slow puncture, a broad face none; a nose blow harms the radiator more
+  than the engine behind it, the front wing and not the rear, and no wheel;
+  a 3 m/s tap bends nothing.
+
 ## Dents
 
 A struck body keeps the shape it was struck into: `ae3d.dent` (#1255)
