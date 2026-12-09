@@ -153,7 +153,7 @@ Per solve, `test_ik_constraints` on 2026-11-30 at `83958b0e` (`-O2`, the pose's 
 - Walking a 20 degree ramp at the walk's full stride, the trailing toe stood 16 mm off the slope (at `bea4c991`); `test_ik_constraints` walks it at 0.7 of the stride (#857, #1093).
 - The toe split: a held tip lifted 25 to 40 mm in a frame by the ground's follow (#1104), a lock let go dropping the sole's down in one frame (#1130).
 - Touchdowns and lift-offs: a slip step rising onto a tread scrapes its heel along it (#1131, `test_feet_edges` walk 10); a toe moves over the ground at lift-off between steps (#1132, `test_frame_rates` at 1/144 s).
-- A walker held at a wall's side 16 to 28 degrees off square at 1.3 to 2.2 m/s skims a swinging toe along the floor, 115 to 137 mm (#1329): the clip has the foot 4 to 5 cm under the floor there, so the swing keeps only its least clearance. `test_character_walls` sweeps it with `AE3D_WALLS_ALL=1`.
+- A walker stopping at a wall's side at 2.2 m/s, 10 and 16 degrees off square, lays a foot peeled on its toe flat about its ankle as its stand step starts: the tip goes 11 mm back in a frame (#1324). `test_character_walls` sweeps it with `AE3D_WALLS_ALL=1`. The 60 to 203 mm skims read there before were the meter's: a toe swung 4 to 5 mm into the wall's face was read on the block's top (#1329).
 - A turn step that takes over a foot still in its slip step turns the foot joint 0.85 rad in a frame (#1324).
 - A swing reads the ground under its sole only, never along its way ahead, so it can go through the side of a raised obstacle (#1051).
 - A reach across the trunk: the forearm rests 22 cm short of a wound on the other arm (#700).
