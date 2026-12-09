@@ -676,7 +676,8 @@ mesh to the bit. A crash's press, from the contact to the dent with the
 state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
 time: the normals around it read the moved corners from the mesh, where
 the press has put them, rather than working out each one's folds again
-for every face around it. Contact dents
+for every face around it; `press_ns(c)` reads what a crumple's presses
+took, the listeners left out. Contact dents
 without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
 crash, a wall crash and a head-on one on Vulkan.
 
