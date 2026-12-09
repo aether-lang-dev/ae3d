@@ -42,6 +42,19 @@ does.
 A source that is not spatial (music, a voice in the player's head) plays
 centred at its own volume.
 
+A source's gain is ramped through the frame to the frame's new value,
+never set in a step. Set once a frame, a moving source's gain went up and
+down in steps the frame apart. At 20 frames a second that is a level moving
+at 20 Hz, which the ear hears as roughness, and every car in a passing pack
+carried it. Mixers interpolate a volume over their next buffer the same
+way (Wwise's and FMOD's volume ramps). Each ramp starts from the gain the
+last one went to. A fade is taken up when the sound is next mixed, so a
+source placed twice before it was first heard began its second ramp from
+full volume, and twenty cars at a race's start clipped for 43 ms.
+A sound played again after it stopped comes in at its gain at once, as a
+new sound does. Ramped from where it stopped, a thunder voice reused for a
+nearer strike rose from the last strike's level through its first frame.
+
 ## Buses
 
 MUSIC, EFFECTS, AMBIENCE and VOICE are `std.audio` groups, each with a
@@ -73,6 +86,8 @@ exactly:
 | Effects bus at half volume | the effect at half, 0.17677; the music untouched |
 | Two centred sources | 0.70706, the two summed |
 | Music ducked under a voice to 0.35 | 0.35 while the voice plays, 1 after it |
+| Placed twice before it is first mixed, 40 m off | its first 2.5 ms at 1.000 of its gain (19.98 ramped from the fade's own level) |
+| Moving away at 20 frames a second, 4 m to 8 m | the level's largest move in 2.5 ms 0.09 of a frame's change (1.82 set in steps) |
 | 258 sources placed | 0.023 ms a frame at worst |
 
 ## The world's sounds
@@ -156,8 +171,13 @@ car.sound_recorded(c, 10, v, null, 44100)    // the car's engine, from now on
 The track is a pitch tracker's output: times, revs, and how clear the pitch
 was there (0 to 1). `order` (2.5 above) is how often the sound repeats a
 revolution: a four stroke V10 heard from one bank. A car plays the voice
-through a stream source (`audio.source_stream`), kept 50 ms ahead, its load
-crossfading an on-load and an off-load voice at equal power over 80 ms
+through a stream source (`audio.source_stream`), made as the game's time
+goes: each physics step makes its own length of the voice, its revs going
+from the last step's to this one's, so a slow frame's voice follows the revs
+through it rather than holding its first step's (#1325). It is kept queued
+50 ms ahead at the least, and 1.5 times the longest frame of late plus 20 ms
+(`audio.frame_seconds`), so the mixer never runs dry before the next frame
+feeds it. Its load crossfades an on-load and an off-load voice at equal power over 80 ms
 (`sound_load` says where it is). Reading the track from a recording is the
 game's tool; the engine knows no game.
 
@@ -182,6 +202,30 @@ How it plays, and why:
   brought to the revs, until the revs it reads stray 4% off; then it jumps
   to a pull holding the revs, chosen and entered at random (seeded, so a
   replay is exact), the jump blended over 93 ms.
+- **Past the top pull, the firing itself.** No pull reaches revs above
+  the recording's top one, and stretching the top pull further sharpens
+  its timbre until it rattles (#1327). So at `new` the voice measures the
+  harmonic envelope of the top 10% of the top pull (48 orders of the
+  firing), and above it blends in a firing layer: those harmonics drawn at
+  the revs asked, rising over 20% past the top to the share of the power
+  `voice_set_firing` asks. It is off until a game asks: at 0.75, one car
+  in a race reads smoother (0.139 against 0.182 at 20 frames a second),
+  but a 20-car field reads rougher (0.377 against 0.303). On a real car's race trace the
+  roughness above the top fell from 0.172 to 0.138, the same as within
+  its pulls. The voice with the layer is exactly as loud as the recording
+  alone at the same revs. Its power is held to the recording's, both
+  eased over 0.3 s, which is too slow to carry any roughness. The layer
+  and the recording share their harmonics, so they add coherently, by as
+  much as their phases happen to line up. Unmatched, a 20-car field on its
+  limiters at the start read up to 3 dB louder and clipped. As read from
+  the top pull, the layer's own level held 0.14 to 1.37 of the voice's
+  across eight recorded engines, and a car bouncing on its limiter across
+  the blend rose and fell up to 6 dB at half the frame rate. With the
+  layer, those eight engines now read 0.91 to 1.08 of the recording alone
+  in the blend and 0.98 to 1.00 past it. A layer phase-locked to the
+  recording's harmonics was tried and dropped: locked to a recording
+  stretched past its top, it took on the recording's grain-rate phase
+  jumps (roughness 0.589).
 
 `tests/test_engine_voice.ae` makes a recording whose revs are known (three
 pulls with gear changes, ten harmonics and noise) and holds the voice to:
@@ -194,6 +238,8 @@ pulls with gear changes, ten harmonics and noise) and holds the voice to:
 | Held: anything repeating (the level's autocorrelation, 0.05 to 1 s) | 0.20, where a 0.3 s loop reads 0.99 |
 | Held: the level moving at the 43 Hz step rate | 0.87% of its movement (bound 1%; the recording's own 0.58%) |
 | Roughness (level movement at 20 to 100 Hz) | swept 0.12, held 0.15; the recording 0.17 |
+| Past the top pull, to 1.4 times its revs (#1327) | pitch 0.22% off; roughness 0.036 with the firing layer, 0.720 without |
+| Held in the firing layer's blend (1.1 times the top) and past it (1.3) | level 0.999 and 0.975 of the recording alone there (bound 0.5 dB; unmatched 1.031 and 0.941) |
 | Clicks and gaps | largest sample step 0.20 (the recording's 0.24); quietest 5 ms 0.80 of the middle |
 | Through a headless mix's stream source | no underrun |
 | Cost | 6.1 ms of work a second of voice |
