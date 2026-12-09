@@ -444,6 +444,11 @@ not bodies at all but a model each, stepped with the world.
   note pitched by the revs and the firing order, tyre squeal from 0.85 of
   the peak (a car is heard at its limit) and wind by the speed, made at
   start-up, so no audio file ships.
+  test_car holds it to a corner: the formula car on a steady 0.3 lock,
+  its speed rising 0.5 m/s a second, corners hardest at 9.47 m/s2 and
+  27.8 m/s with its tyres at 0.955 of their peak; under 95% of that no
+  tyre passes its peak and it lays no mark and puffs no smoke, and pushed
+  past its limit it slides (10.8 of the peak), marking and smoking.
 
 `examples/race_track.ae` is an oval with kerbs, tarmac and grass of
 different grip: the GT from `resources/blender/car` drives itself round
