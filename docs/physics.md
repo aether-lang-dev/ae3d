@@ -346,6 +346,26 @@ not bodies at all but a model each, stepped with the world.
   length scaled by how steep the force curve is, so a rolling tyre builds
   force over a few tenths of a metre and a sliding one, past its peak,
   follows at once instead of ringing through zero.
+- **A racing tyre's heat** (#1303) is two nodes, as West and Limebeer
+  model a slick (Vehicle System Dynamics 60, 2022). The tread sits on a
+  carcass that conducts to it (`carcass_conductance`, p3 pi D W) and
+  takes the heat of its own flexing as it rolls, slid or not (`flex`
+  times the speed times kx |Fx| + ky |Fy| + kz |Fz|). The carcass is the
+  store that keeps a raced tread in its window down a straight: on one
+  node a raced super-soft fell from 97.5 C to 45 C in 15 km. The tread
+  cools by forced convection over its face, less the patch (`air_area`,
+  `air_length`; h = (K/L) 0.0239 Re^0.805, with the air's K and nu at the
+  film temperature from Incropera's Table A.4). It also cools by
+  conduction into the track (`VehicleSpec.track`) over the patch's
+  adhering share (`road_conductance`, `patch_width`, `patch_coeff`,
+  `adhesion_*`). Each term is off at zero, and `model_passenger` has none
+  of them, so a road tyre heats to the bit as before. `heat_rolling`
+  takes the forces, load and slip angle; `heat` is the same with none.
+  `set_temperature` seeds both nodes, `set_carcass_temperature` the
+  carcass alone.
+  Eq. 5's forces are in kN (`flex` = p2 m_c / D / 1000 per N): in N the
+  flexing heat would pass the rolling resistance's whole work many times
+  over.
 - **The car** (`ae3d.vehicle`): a ray down each strut finds the road under
   the wheel; springs and two-rate dampers with bump stops, anti-roll
   bars, roll centres that move the lateral force's height, Ackermann
@@ -363,6 +383,45 @@ not bodies at all but a model each, stepped with the world.
   it, the game blips through `set_throttle` and slips the clutch through
   `set_clutch`, heel and toe. `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
+- **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
+  damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
+  and the corner's unsprung mass (the wheel, upright, brake and half the
+  links). Set, each wheel is a mass of its own on its strut's line: the
+  strut between it and the chassis, the tyre a spring and a damper between
+  it and the road, as a quarter-car has it (Gillespie 1992, ch. 5). The
+  tyre's squeeze is the load its grip reads; the strut's force is what the
+  chassis gets; the wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi. The
+  road is met where each wheel will be at each of its sub-steps, a ray
+  each from the mount carried on at its speed, so the tyre's spring and
+  damper act on the road under it as it comes. There are enough sub-steps
+  for no more than 0.3 m of road to pass between two (a contact patch's
+  length) and for the hop to turn no more than 0.62 rad in one. Through the
+  step, the chassis answers the struts: each mount moves as the rigid
+  chassis moves under the change in their pushes since the step began.
+  Give the
+  chassis body the sprung mass (the car's less four unsprung): the wheels
+  weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
+  drawing the tyre. Unset, a wheel meets the road as a rigid radius, as
+  before, to the bit. It costs about 2.4 µs a wheel a step.
+
+  Stepped at a game's 1/60 s it holds (#1310). Before, the road was met
+  by one ray a step, its rise carried on from the step before, and each
+  mount was held to its speed as the step began, so the chassis met a
+  23 Hz hop 140 degrees late. The strut's damper then fed the hop: a front
+  tyre's load at rest swung 550 to 2,260 N and grew, and at 70 m/s on a
+  class A road the tyre was off the road more than half the time and the
+  car slowed from 70 to 45 m/s. The chassis's own modes, under 5 Hz, are
+  still the world's, a step late. A step's load is its sub-steps' mean.
+  Over the same 1/60 s windows, at 70 m/s on class A
+  (`tests/test_tyre_ride.ae`, 2026-12-08), a front tyre's load swings:
+
+  | the world stepped at | 60 Hz | 90 Hz | 120 Hz | 240 Hz | 500 Hz | 1 kHz |
+  |---|---|---|---|---|---|---|
+  | load swing over 1/60 s | 43% | 40% | 44% | 48% | 52% | 53% |
+
+  For a load within a few percent of the fine step's, step the world at
+  240 Hz or more (`engine_set_fixed_step`), as racing simulators step their
+  cars at 333 to 400 Hz.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
@@ -371,12 +430,25 @@ not bodies at all but a model each, stepped with the world.
   step hooks (`physics_add_step_hook`), before the world steps and after
   its transforms come back. `set_wheel` parents a wheel object to the
   chassis and places it each step at its strut, steered and turned by the
-  road it rolled. `marks(c, n)` lays skid marks where a tread slides past
-  2.5 m/s, a segment every 0.3 m of road, as instances of one quad, the
-  oldest laid over when all `n` are down; `smoke(c, seed)` puffs from each
-  tyre sliding past 5 m/s; and `sound(c, cylinders)` plays an engine note
-  pitched by the revs and the firing order, tyre squeal by the slide and
-  wind by the speed, made at start-up, so no audio file ships.
+  road it rolled. The tyre effects are keyed on how far past its peak each
+  tyre slips (#1279): `tyre.slip_share`, its slip ratio and angle each over
+  the slip its Magic Formula peaks at (`tyre.peak_slip`), combined as the
+  friction ellipse combines them, so 1 is the peak. Keyed on the tread's
+  sliding speed, a car at its limit at 80 m/s (6 degrees of slip, 8.4 m/s
+  of slide) smoked and marked through every fast corner. `marks(c, n)` lays
+  skid marks past the peak (`MARK_SLIP` 1.0), a segment every 0.3 m of
+  road, as instances of one quad, the oldest laid over when all `n` are
+  down; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
+  2, weighted by the power its patch turns to heat (full at 50 kW), so a
+  slow slide does not billow; and `sound(c, cylinders)` plays an engine
+  note pitched by the revs and the firing order, tyre squeal from 0.85 of
+  the peak (a car is heard at its limit) and wind by the speed, made at
+  start-up, so no audio file ships.
+  test_car holds it to a corner: the formula car on a steady 0.3 lock,
+  its speed rising 0.5 m/s a second, corners hardest at 9.47 m/s2 and
+  27.8 m/s with its tyres at 0.955 of their peak; under 95% of that no
+  tyre passes its peak and it lays no mark and puffs no smoke, and pushed
+  past its limit it slides (10.8 of the peak), marking and smoking.
 
 `examples/race_track.ae` is an oval with kerbs, tarmac and grass of
 different grip: the GT from `resources/blender/car` drives itself round
@@ -384,10 +456,24 @@ on a pure-pursuit line until a key is pressed (`AE3D_CAR=formula` for the
 open-wheeler), followed by a sprung chase camera that widens its view
 with speed.
 
-Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
+Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
+`test_tyre_ride.ae`):
 - the tyre's lateral peak and cornering stiffness are the formula's to
   the newton; the slip after one relaxation length is 63% of its step;
   three minutes of 40 kW sliding at 30 m/s brings the tread to 74 C;
+- a road tyre heats to the bit as the one-node law, forces and a hot
+  track or not (`test_tyre_heat.ae`); the air's K and nu at a 61 C film
+  are 0.0288 W/(m K) and 19.33e-6 m^2/s, Incropera's rows interpolated; a
+  10 kW slip step at rest lifts the front super-soft's tread 5.25 K in the
+  first second and its carcass 0.025 K, the pair relaxing over 7.7 s
+  and matching the two-mass closed form to 4 digits after 60 s, every
+  joule accounted for; on a lap of a game car's duty
+  (`tests/fixtures/tyre/duty_class_a.csv`, 71.6 s, looped 24 times) the
+  super-softs' carcasses swing 0.3 to 0.5 K while their treads swing 10.5
+  to 13.7 K, heating in every sample past 15 kW of slip, where a lumped
+  one-node tyre swings 1.2 K. That car settles its treads at 40 to 49 C:
+  it averages 2.3 kW of slip a front tyre, where holding 97 C takes about
+  7.5 kW, so the paper's constants are a fit to its car, not every car's;
 - at rest the wheels carry the car's weight, split as its centre of
   mass sits; flat out in sixth it settles at 84.84 m/s where the power
   balance says 85.17; the downforce is ½ρC_LAv² to the newton; on a
@@ -402,7 +488,15 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`):
 - stepped by the engine, the car is the car stepped by hand, to the bit;
   a front wheel's drawn turn is the road it rolled within 0.001 rad; a
   wheel rolling lays no marks, and wheels locked from 25 m/s lay a segment
-  every 0.3 m of the road they slid.
+  every 0.3 m of the road they slid;
+- with the tyre in the ride (280 kN/m, 20 kg a corner): at rest each tyre
+  is squeezed by its load over its stiffness to rounding, the four carrying
+  the whole car; held and dropped 2 mm, a front wheel hops at 23.345 Hz
+  where sqrt((k_t + k_s) / m_u) / 2 pi gives 23.337; at 30 m/s down 200 m
+  of an ISO 8608 class A road (2.8 mm rms) the chassis's vertical
+  acceleration is 1.91 m/s² rms against 2.04 from a pitch-plane car (heave,
+  pitch and two unsprung masses) integrated beside it; a restored car steps
+  on to the bit. Without it, `test_vehicle` reads the same to the digit.
 
 ## Dents
 
@@ -523,12 +617,84 @@ wall FLAT and broad, 629, for the same crash's energy. The game hears each
 press at the middle of the box's front. Two equal boxes met head on dent
 equally, each as deep as its force says. The same crash twice is the same
 mesh to the bit. A crash's press, from the contact to the dent with the
-state built, takes 2.9 ms on 1734 vertices, an event's time; contact dents
+state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
+time: the normals around it read the moved corners from the mesh, where
+the press has put them, rather than working out each one's folds again
+for every face around it. Contact dents
 without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
 crash, a wall crash and a head-on one on Vulkan.
 
-Parts that break off (#1259) and damage that changes how the car drives
-(#1260) come next.
+### Parts that break off
+
+A part held at points comes off as it is struck (`ae3d.breakoff`, #1259): a
+bumper hanging by one corner and then dropping to the road, a mirror
+knocked off, a door that swings open after a side hit and stays on its
+hinges.
+
+```aether
+b = breakoff.attach(car)                        // the car has a rigidbody and a crumple
+bumper = breakoff.part(b, bumper_object, 9.0)   // its model a child of the car's; 9 kg
+breakoff.mount(bumper, core.vec3(-0.1, 0.0, -0.8), 100000.0)   // a bolt, in the bumper's own
+breakoff.mount(bumper, core.vec3(-0.1, 0.0, 0.8), 100000.0)    // space, giving at 100 kN
+breakoff.on_break(b, broke, game)               // each mount that lets go, the mass the car lost
+breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none at rest past 60 m
+```
+
+- **Rigid**: the part's hull (from its mesh) is a collider of the body at
+  the part's place, its mass the body's, and it dents with the body. A
+  body whose mass was set by hand (`physics.rigidbody_set_mass_data`, as
+  `car.attach` sets a car's) keeps it: the part adds its own mass, centre
+  and inertia (by the parallel axis) and takes exactly those with it when
+  it hangs, so a 505 kg car with a 12 kg wing weighs 517 kg, not what its
+  colliders' densities give (#1331). Any collider added to or removed from
+  such a body does the same.
+- **What loosens a mount**: a crush whose point is on the part pushes at
+  the body's crush force through the part's mounts still holding, each a
+  share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
+  takes most of it. A mount whose share is past what it has left lets go;
+  one that holds is loosened by half its share, so blows add up.
+- **Hanging**: once a mount lets go, the part is a body of its own, as the
+  body's material at its place was moving, held at each mount still holding
+  by a ball joint: one and it dangles, two and it swings about the line
+  through them (a hinge), three or more and it is held stiff, askew. A blow
+  on it loads its mounts as one on the body did, and a joint the solver
+  pulls past what its mount has left lets go (dragged, yanked). The part
+  and the body collide, a door swinging back against its frame, unless
+  the part's hull was authored deep into the body's: then the two keep
+  apart until it is clear (`physics.shape_overlaps_body`).
+- **Free**: when the last mount lets go, a body in the world with its own
+  hull, its dents in it, and its own crumple.
+- **What the game hears**: each mount that lets go, with the part, where
+  the mount was, how many still hold, and the mass the body lost (the
+  part's, when it first hangs; the body's mass drops by it). A wing's
+  downforce or a bumper's crush structure lost is the game's to take off.
+- **The physics underneath**: `physics.ball_joint(a, b, at, force, data)`
+  holds two bodies at a world point, turning freely about it, reported by
+  `physics.broken_joints` / `broken_joint(p, i)` (its `data`) after a step
+  that pulled it past `force`; `joint_free` lets it go.
+  `physics.hull_of_mesh_placed` is a mesh's hull in another body's frame,
+  and `hull_volume` what a density times it weighs.
+- **Debris**: past the count the oldest free part is removed, and one at
+  rest further than the distance from the body is.
+- **When**: every change to the world (a collider off the body, a body and
+  its joints made, a joint gone) is made at the start of the next step,
+  from what the last step's crushes and joints asked, so nothing changes
+  under contacts being told.
+
+Held to numbers (`tests/test_breakoff.ae`, a 1200 kg car 4 m long at
+400 kN, struck by a 300 kg block): a bumper on four 100 kN bolts struck at
+a corner at 9 m/s loses that corner's bolt and hangs from the other three,
+the car 10 kg lighter and the game told; struck at the other end at 12 m/s
+it drops and comes to rest on the road. A door on two hinges and a 30 kN
+latch, struck at its rear edge, loses the latch; the car struck again
+behind it spins away and leaves the door swinging open 23 degrees on its
+hinges, never through the body, and it stays on. A part with no mounts never comes off. The same
+run twice leaves the bumper to the bit where it lay. The step a bumper
+lets go in takes about 65 us, its hull of 294 vertices made and jointed.
+`tools/breakoff_showcase.ae` draws a car with its bumper hanging and its
+door swung open, and one whose bumper lies on the road, on Vulkan.
+
+Damage that changes how the car drives (#1260) comes next.
 
 ## Characters
 
@@ -603,8 +769,8 @@ pavements on the export's gait cycle, sprung or driven until the car's
 hit events name them, and fall as their ragdolls fall. The street is
 five blocks into a fog whole by 230 m; `AE3D_CAMX/Y/Z` and
 `AE3D_AIMX/Y/Z` place the camera by number. The chase camera hangs on a
-boom from over the car (`engine_camera_boom`) against the world's static
-bodies, so a building or a lamp post between the car and where it wants
+boom from over the car (`physics.camera_boom`) against the world's
+bodies, static or moving, all but the car's own (#1348), so a building or a lamp post between the car and where it wants
 to be brings it in front, not through; `AE3D_DIAG=1` says the nearest it
 came to them. Left
 alone for three seconds the car drives itself up and down the street with

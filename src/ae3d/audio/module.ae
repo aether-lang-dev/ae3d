@@ -46,10 +46,10 @@ import ae3d.component
 
 exports (
     Audio, AudioSource,
-    attach, attach_headless, of, audio_free, source, source_pcm, source_of, remove, play, stop, is_playing,
+    attach, attach_headless, of, audio_free, source, source_pcm, source_stream, stream_push, stream_queued, stream_underruns, source_of, remove, play, stop, is_playing,
     set_volume, set_pitch, set_looping, set_spatial, set_distances, set_doppler,
     set_listener, set_bus_volume, bus_volume, duck,
-    gain, pan, pitch, source_count, headless, update_seconds,
+    gain, pan, pitch, source_count, headless, update_seconds, frame_seconds,
     register_kind, set_muted, muted,
     MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE
 )
@@ -91,6 +91,8 @@ struct AudioSource {
     applied_gain: float
     applied_pan: float
     applied_pitch: float
+    ramped: ptr                      // the std.audio source its gain is ramped on (place), null before the first
+    ramped_to: float                 // the gain the last ramp went to: the next one's start
     // As a component the inspector edits and the scene file keeps (#567):
     // its clip, whether it loops, whether it starts with the play, and the
     // clip it was last loaded from.
@@ -98,6 +100,7 @@ struct AudioSource {
     looping: bool
     play_on_start: bool
     loaded: string
+    streamed: bool                   // a queue the game feeds (source_stream)
 }
 
 struct Audio {
@@ -116,6 +119,7 @@ struct Audio {
     is_headless: bool
     clips: ptr                       // list of *SoundClip: encoded bytes by path, read once
     update_seconds: float            // what the last frame's placing took
+    frame_most: float                // the longest frame of late (FRAME_HOLD), s: what a fed stream must outlast
     is_muted: bool                   // every bus silent (the editor outside its play)
 }
 
@@ -211,6 +215,15 @@ of(e: *Engine) -> *Audio {
 headless(a: *Audio) -> bool { return a != null && a.is_headless }
 
 // What placing the sources took on the last frame, in seconds.
+// The longest frame of late, seconds (a frame's own, held FRAME_HOLD as it
+// lets down): how long a stream fed once a frame waits for its next feed.
+// 0 before a frame has passed.
+const FRAME_HOLD = 2.0
+frame_seconds(a: *Audio) -> float {
+    if a == null { return 0.0 }
+    return a.frame_most
+}
+
 update_seconds(a: *Audio) -> float {
     if a == null { return 0.0 }
     return a.update_seconds
@@ -380,6 +393,70 @@ source_pcm(o: *GameObject, samples: ptr, frames: int, rate: int, bus: int) -> *A
     return s
 }
 
+// A source the game feeds as it plays (#1262): one channel at `rate`, a
+// queue of up to `capacity` frames the mixer draws from, silent where the
+// queue runs dry (counted as underruns) rather than ended. For a sound made
+// as it is heard, such as an engine voice following the revs. Playing from
+// the start; spatial as any source.
+source_stream(o: *GameObject, rate: int, capacity: int, bus: int) -> *AudioSource {
+    e = engine.of(o)
+    a = of(e)
+    if a == null { return null }
+    s = heap.new(AudioSource)
+    s.audio = a as ptr
+    s.object = o as ptr
+    s.bus = bus
+    if s.bus < 0 || s.bus >= BUSES { s.bus = EFFECTS }
+    s.volume = 1.0
+    s.pitch = 1.0
+    s.spatial = true
+    s.doppler = 1.0
+    s.min_distance = 1.0
+    s.max_distance = 100.0
+    s.applied_gain = 1.0
+    s.applied_pitch = 1.0
+    s.streamed = true
+    if a.opened {
+        sound, err = mix.stream_open(rate, 1, mix.FORMAT_F32, capacity)
+        if err != "" {
+            println("ae3d: audio: a stream: ${err}")
+        } else {
+            s.sound = sound
+            mix.set_group(s.sound, (a.groups as ptr[])[s.bus])
+        }
+    }
+    comp = behaviour.component_new("AudioSource", KIND_AUDIO_SOURCE, s as ptr)
+    comp.destroy = source_gone
+    behaviour.object_add_component(o, comp)
+    list.add_raw(a.sources, s as ptr)
+    place(a, s, listener_position(a), listener_right(a), core.vec3(0.0, 0.0, 0.0), 0.0)
+    return s
+}
+
+// `frames` samples (f32[], one channel) onto a stream source's queue: the
+// frames taken, fewer when the queue is full (push the rest later), 0 for a
+// silent or non-stream source.
+stream_push(s: *AudioSource, samples: ptr, frames: int) -> int {
+    if s == null || s.sound == null || !s.streamed || frames < 1 { return 0 }
+    data = bytes.string_from_ptr(samples, frames * 4)
+    n, err = mix.stream_push(s.sound, data, frames * 4)
+    string.free(data)
+    if err != "" { return 0 }
+    return n
+}
+
+// Frames pushed onto a stream source and not yet played (0 when silent).
+stream_queued(s: *AudioSource) -> int {
+    if s == null || s.sound == null || !s.streamed { return 0 }
+    return mix.stream_queued(s.sound)
+}
+
+// Frames of silence the mixer played for a stream source run dry.
+stream_underruns(s: *AudioSource) -> long {
+    if s == null || s.sound == null || !s.streamed { return 0 as long }
+    return mix.stream_underruns(s.sound)
+}
+
 // The AudioSource on an object, or null.
 source_of(o: *GameObject) -> *AudioSource {
     c = behaviour.object_find_component(o, KIND_AUDIO_SOURCE)
@@ -424,8 +501,14 @@ remove(s: *AudioSource) {
     }
 }
 
+// A sound started from silence comes in at its gain, as a new one does:
+// ramped from the gain it stopped at, a thunder voice played again for a
+// nearer strike rose from the last strike's level over its first frame.
 play(s: *AudioSource) {
-    if s != null && s.sound != null { mix.play(s.sound) }
+    if s != null && s.sound != null {
+        if !mix.is_playing(s.sound) { s.ramped = null }
+        mix.play(s.sound)
+    }
 }
 
 stop(s: *AudioSource) {
@@ -749,7 +832,28 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
     s.applied_pan = pan_value
     s.applied_pitch = s.pitch * shift
     if s.sound != null {
-        mix.volume(s.sound, gain)
+        // The gain ramped over the frame to this frame's (std.audio's fade,
+        // a factor on a volume held at 1), not set: set once a frame, a
+        // moving source's gain went up and down in steps the frame apart,
+        // a level moving at the frame rate (20 Hz at 20 frames a second),
+        // which the ear hears as roughness (Zwicker and Fastl), every car
+        // of a pack passing by in it (Paddock). A mixer interpolates a
+        // volume asked over its next buffer the same way (Wwise's and
+        // FMOD's volume ramps). The first, a new sound's and a sound's played again are set at once.
+        // Each ramp from the gain the last went to, not from wherever the
+        // fade is: a fade is taken up as the sound is next mixed, so asked
+        // twice before that (a source placed before it plays), the second
+        // began from the fade's own 1, and twenty cars at a race's start
+        // came in at full volume together for their first 43 ms, clipping
+        // (Paddock).
+        if s.ramped != s.sound || delta <= 0.0 {
+            mix.volume(s.sound, 1.0)
+            mix.fade_ms(s.sound, gain, gain, 0)
+            s.ramped = s.sound
+        } else {
+            mix.fade_ms(s.sound, s.ramped_to, gain, (delta * 1000.0 + 0.5) as long)
+        }
+        s.ramped_to = gain
         mix.pan(s.sound, pan_value)
         mix.pitch(s.sound, s.applied_pitch)
     }
@@ -760,6 +864,10 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
 on_frame(state: ptr, e: *Engine, delta: float) {
     a = state as *Audio
     started = platform.time()
+    // The longest frame of late, let down over FRAME_HOLD: a stream the
+    // game feeds once a frame must hold that much and more queued.
+    a.frame_most = a.frame_most * core.clampf(1.0 - delta / FRAME_HOLD, 0.0, 1.0)
+    if delta > a.frame_most { a.frame_most = delta }
     at = listener_position(a)
     right = listener_right(a)
     listener_velocity = core.vec3(0.0, 0.0, 0.0)

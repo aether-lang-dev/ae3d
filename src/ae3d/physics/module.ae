@@ -59,10 +59,10 @@ exports (
     ragdoll_twisting_hinge, ragdoll_hinge_local_axis, ragdoll_hinge_rest, ragdoll_hinge_now, ragdoll_hinge_limits,
     DYNAMIC, KINEMATIC, STATIC, KIND_RIGIDBODY, WHEEL_COUNT,
     attach, of, physics_free, physics_world_id, physics_add_step_hook, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
-    material, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
+    material, camera_boom, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
     surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, LAYERS, ALL_LAYERS,
     rigidbody_apply_impulse, rigidbody_apply_force, rigidbody_apply_force_at, rigidbody_world_point,
-    rigidbody_point_velocity, rigidbody_mass, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
+    rigidbody_point_velocity, rigidbody_angular_velocity, rigidbody_set_angular_velocity, ball_joint, joint_free, joint_valid, broken_joints, broken_joint, hull_of_mesh_placed, hull_volume, shape_overlaps_body, rigidbody_mass, rigidbody_set_mass_data, rigidbody_mass_set, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_collider, sphere_collider, capsule_collider, mesh_collider, hull_collider,
     hull_of_mesh, mesh_of_mesh, convex_collider_of_model, mesh_collider_of_model,
     vehicle, vehicle_free, vehicle_drive, vehicle_speed, vehicle_chassis, vehicle_wheel,
@@ -226,6 +226,7 @@ struct Rigidbody {
     colliders: ptr                 // list of *Collider: its shapes, and what each was made from
     hit_events: bool               // its shapes report hits, those added later too
     layer: int                     // its collision layer (set_layer), every shape's
+    mass_set: bool                 // its mass set by the game (rigidbody_set_mass_data), not its shapes': colliders add or take their own
 }
 
 // A shape on a body and the hull or mesh it was made from, which the world
@@ -958,7 +959,13 @@ collider_remove(o: *GameObject, shape: ShapeId) -> bool {
             // Whoever touched it told it is gone, then the shape.
             let_go_touches(rb.physics as *Physics, null, (&shape) as ptr, false)
             if col.trigger { (rb.physics as *Physics).triggers = (rb.physics as *Physics).triggers - 1 }
-            dynamics.destroy_shape(col.shape, true)
+            if rb.mass_set {
+                taken = dynamics.shape_compute_mass_data(col.shape)
+                dynamics.destroy_shape(col.shape, false)
+                mass_add(rb, taken, 0.0 - 1.0)
+            } else {
+                dynamics.destroy_shape(col.shape, true)
+            }
             list.remove(rb.colliders, i)
             release_source(rb.physics as *Physics, col)
             heap.free(col)
@@ -988,7 +995,51 @@ keep_collider(rb: *Rigidbody, shape: ShapeId, h: @keep ptr, md: @keep ptr) -> Sh
     }
     list.add_raw(rb.colliders, col as ptr)
     if rb.hit_events && dynamics.shape_is_valid(shape) { dynamics.shape_enable_hit_events(shape, true) }
+    if rb.mass_set && dynamics.shape_is_valid(shape) { mass_add(rb, dynamics.shape_compute_mass_data(shape), 1.0) }
     return shape
+}
+
+// The body's mass, its centre and inertia set by hand (kg; the centre in
+// the body's frame; the inertia about that centre, kg m^2), as a car or a
+// game's own figure has them rather than what its colliders' densities
+// give. Colliders added after bring their own mass to it, at their place
+// (the parallel axis), and take exactly that with them when removed: a
+// part bolted to a 505 kg car makes it 517 kg, not the 13.92 kg its
+// shapes weigh (ae3d.breakoff, #1331).
+rigidbody_set_mass_data(rb: *Rigidbody, mass: float, center: Vec3, inertia: Matrix3) {
+    if rb == null { return }
+    rb.mass_set = true
+    dynamics.body_set_mass_data(rb.body_id, MassData { mass: mass, center: center, inertia: inertia })
+}
+
+// Whether the body's mass was set by hand (rigidbody_set_mass_data).
+rigidbody_mass_set(rb: *Rigidbody) -> bool { return rb != null && rb.mass_set }
+
+// A shape's mass data added to the body's set mass (`sign` 1), or taken
+// from it (-1): mass and centre by their moments, the inertia moved to the
+// new centre by the parallel axis theorem (Steiner), as the solver sums
+// its shapes (dynamics.update_body_mass_data). Taken, it is the exact
+// inverse of the add.
+mass_add(rb: *Rigidbody, part: MassData, sign: float) {
+    if part.mass <= 0.0 { return }
+    had = dynamics.body_get_mass_data(rb.body_id)
+    mass = had.mass + sign * part.mass
+    if mass <= 0.0 {
+        dynamics.body_set_mass_data(rb.body_id, MassData { mass: 0.0, center: had.center, inertia: math.mat3_zero() })
+        return
+    }
+    center = math.mul_sv(1.0 / mass, math.add(math.mul_sv(had.mass, had.center), math.mul_sv(sign * part.mass, part.center)))
+    inertia = math.mat3_zero()
+    if sign > 0.0 {
+        inertia = math.add_mm(math.add_mm(had.inertia, math.steiner(had.mass, math.sub(had.center, center))),
+                              math.add_mm(part.inertia, math.steiner(part.mass, math.sub(part.center, center))))
+    } else {
+        // The whole about its centre is the rest's and the part's, each
+        // moved there; take the part's, then move the rest to its own.
+        rest = math.sub_mm(math.sub_mm(had.inertia, part.inertia), math.steiner(part.mass, math.sub(part.center, had.center)))
+        inertia = math.sub_mm(rest, math.steiner(mass, math.sub(center, had.center)))
+    }
+    dynamics.body_set_mass_data(rb.body_id, MassData { mass: mass, center: center, inertia: inertia })
 }
 
 rigidbody_of(o: *GameObject) -> *Rigidbody {
@@ -1402,6 +1453,42 @@ rigidbody_apply_force_at(rb: *Rigidbody, force: Vec3, point: Vec3) { dynamics.bo
 rigidbody_world_point(rb: *Rigidbody, local: Vec3) -> Vec3 { return dynamics.body_get_world_point(rb.body_id, local) }
 // How fast the body's material at a world point moves, its spin included.
 rigidbody_point_velocity(rb: *Rigidbody, point: Vec3) -> Vec3 { return dynamics.body_get_world_point_velocity(rb.body_id, point) }
+rigidbody_angular_velocity(rb: *Rigidbody) -> Vec3 { return dynamics.body_get_angular_velocity(rb.body_id) }
+rigidbody_set_angular_velocity(rb: *Rigidbody, w: Vec3) { dynamics.body_set_angular_velocity(rb.body_id, w) }
+
+// --- ball joints that break ----------------------------------------------------------------------------------
+//
+// Two bodies held at a world point, each free to turn about it: two such
+// points make a hinge about the line through them, three or more hold the
+// pair together. A joint pulled harder than `force` newtons is reported by
+// broken_joint after the step that pulled it (the solver's joint events);
+// the game, or ae3d.breakoff, lets it go. `data` comes back with it. The
+// pair still collide, a door swung shut against its frame; where they
+// should not (ignore_collision), the game says so.
+ball_joint(a: *Rigidbody, b: *Rigidbody, at: Vec3, force: float, data: ptr) -> JointId {
+    sdef = dynamics.default_spherical_joint_def()
+    sdef.base.body_id_a = a.body_id
+    sdef.base.body_id_b = b.body_id
+    sdef.base.local_frame_a = math.transform(dynamics.body_get_local_point(a.body_id, at), math.quat_identity())
+    sdef.base.local_frame_b = math.transform(dynamics.body_get_local_point(b.body_id, at), math.quat_identity())
+    if force > 0.0 { sdef.base.force_threshold = force }
+    sdef.base.user_data = data
+    sdef.base.collide_connected = true
+    p = a.physics as *Physics
+    return dynamics.create_spherical_joint(p.world_id, &sdef)
+}
+
+joint_free(j: JointId) {
+    if dynamics.joint_is_valid(j) { dynamics.destroy_joint(j, true) }
+}
+
+joint_valid(j: JointId) -> bool { return dynamics.joint_is_valid(j) }
+
+// The joints the last step pulled past their force, and each one's data.
+broken_joints(p: *Physics) -> int { return dynamics.world_joint_event_count(dynamics.get_world(p.world_id.index1 - 1)) }
+broken_joint(p: *Physics, i: int) -> ptr {
+    return dynamics.world_joint_event(dynamics.get_world(p.world_id.index1 - 1), i).user_data
+}
 rigidbody_mass(rb: *Rigidbody) -> float { return dynamics.body_get_mass(rb.body_id) }
 rigidbody_is_awake(rb: *Rigidbody) -> bool { return dynamics.body_is_awake(rb.body_id) }
 rigidbody_set_damping(rb: *Rigidbody, linear: float, angular: float) {
@@ -1904,6 +1991,10 @@ collider_def(rb: *Rigidbody, m: SurfaceMaterial, density: float, trigger: bool) 
     sdef.enable_sensor_events = true
     sdef.is_sensor = trigger
     sdef.filter = layer_filter(rb.physics as *Physics, rb.layer)
+    // A body whose mass the game set keeps it: the shape's own mass is
+    // added to it in keep_collider, not the body's made again from its
+    // shapes (#1331).
+    if rb.mass_set { sdef.update_body_mass = false }
     return sdef
 }
 
@@ -2132,6 +2223,12 @@ physics_attachments(state: ptr) -> ptr {
 // The convex hull of a drawn mesh's vertices, scaled: what a crate, a
 // bin or a bench collides as. Null for a mesh with no volume.
 hull_of_mesh(drawn: ptr, scale: Vec3) -> *HullData {
+    return hull_of_mesh_placed(drawn, scale, math.vec3_zero(), math.quat_identity())
+}
+
+// The mesh's hull, its vertices scaled, turned by `rotation` and moved by
+// `position`: a part's hull in the frame of the body that carries it.
+hull_of_mesh_placed(drawn: ptr, scale: Vec3, position: Vec3, rotation: Quat) -> *HullData {
     count = core.mesh_vertex_count(drawn)
     if count < 4 { return null }
     block = calloc(count, sizeof(Vec3))
@@ -2139,7 +2236,7 @@ hull_of_mesh(drawn: ptr, scale: Vec3) -> *HullData {
     i = 0
     while i < count {
         v = core.mesh_position(drawn, i)
-        points[i] = math.vec3(v.x * scale.x, v.y * scale.y, v.z * scale.z)
+        points[i] = math.add(position, math.rotate_vector(rotation, math.vec3(v.x * scale.x, v.y * scale.y, v.z * scale.z)))
         i = i + 1
     }
     // The hull with the most vertices the engine's hull holds. A drawn
@@ -2157,6 +2254,61 @@ hull_of_mesh(drawn: ptr, scale: Vec3) -> *HullData {
     }
     free(block)
     return h
+}
+
+// Whether hull `s` of the object's body is deep in another of its hulls --
+// a part authored into the panel it is fixed to -- rather than apart or
+// only touching it, face to face: a centimetre in from its own faces it
+// still meets one. Two hulls deep in each other cannot be two bodies that
+// collide without being thrown apart.
+shape_overlaps_body(o: *GameObject, s: ShapeId) -> bool {
+    rb = rigidbody_of(o)
+    if rb == null || !dynamics.shape_is_valid(s) || dynamics.shape_get_type(s) != shape.SHAPE_HULL { return false }
+    h = dynamics.shape_get_hull(s)
+    // Its points a centimetre toward its centre (no further than halfway).
+    from = hull.hull_points(h)
+    n = h.vertex_count
+    centre = math.vec3_zero()
+    i = 0
+    while i < n {
+        centre = math.add(centre, from[i])
+        i = i + 1
+    }
+    centre = math.mul_sv(1.0 / (n as float), centre)
+    block = calloc(n, sizeof(Vec3))
+    pulled = block as Vec3[]
+    i = 0
+    while i < n {
+        towards = math.sub(centre, from[i])
+        l = math.length(towards)
+        step = 0.01
+        if step > l * 0.5 { step = l * 0.5 }
+        pulled[i] = from[i]
+        if l > 0.0 { pulled[i] = math.add(from[i], math.mul_sv(step / l, towards)) }
+        i = i + 1
+    }
+    deep = false
+    k = 0
+    while k < list.size(rb.colliders) && !deep {
+        col = list.get_raw(rb.colliders, k) as *Collider
+        t = col.shape
+        same = t.index1 == s.index1 && t.world0 == s.world0 && t.generation == s.generation
+        if !same && dynamics.shape_get_type(t) == shape.SHAPE_HULL {
+            input = DistanceInput { proxy_a: hull.hull_proxy(dynamics.shape_get_hull(t)), proxy_b: distance.shape_proxy(block, n, 0.0),
+                                    transform: math.transform_identity(), use_radii: false }
+            cache = distance.empty_cache()
+            if distance.shape_distance(&input, &cache, null, 0).distance <= 0.0 { deep = true }
+        }
+        k = k + 1
+    }
+    free(block)
+    return deep
+}
+
+// The hull's volume, cubic metres: what a density times it weighs.
+hull_volume(h: *HullData) -> float {
+    if h == null { return 0.0 }
+    return hull.compute_hull_mass(h, 1.0).mass
 }
 
 // A drawn mesh as a collision mesh: its triangles, unscaled (the mesh
@@ -4774,6 +4926,38 @@ ragdoll_state_restore(r: *Ragdoll, keys: ptr, key_count: int, data: ptr, size: i
     free(map_block)
     if done { pull_ragdoll(r) }
     return done
+}
+
+// A chase camera's eye on the scene's boom (engine.engine_camera_boom),
+// from `pivot` over `followed` toward `wanted`, meeting what moves in the
+// world as well as what stands still, and going past `followed`'s own
+// bodies: its Rigidbody's (a car's), the ragdoll bone's it draws, and the
+// bones of a ragdoll that stands for it (a figure's driven bodies), as
+// UE's spring arm traces past its own actor (#1348). Null `followed` goes
+// past nothing.
+camera_boom(e: *Engine, pivot: Vec3, wanted: Vec3, followed: *GameObject) -> Vec3 {
+    p = of(e)
+    if p == null || followed == null { return engine.engine_camera_boom(e, pivot, wanted) }
+    block = calloc(human.MAX_BONE_COUNT + 1, sizeof(BodyId))
+    ids = block as BodyId[]
+    n = 0
+    own = object_body(p, followed)
+    if dynamics.body_is_valid(own) {
+        ids[0] = own
+        n = 1
+    }
+    i = 0
+    while i < list.size(p.ragdolls) {
+        r = list.get_raw(p.ragdolls, i) as *Ragdoll
+        if r.object == followed as ptr {
+            n = n + ragdoll_body_ids(r, (block + n * sizeof(BodyId)) as ptr)
+            break
+        }
+        i = i + 1
+    }
+    at = engine.engine_camera_boom_past(e, pivot, wanted, block, n)
+    free(block)
+    return at
 }
 
 // The body of a game object in this world: its Rigidbody's, or the body of
