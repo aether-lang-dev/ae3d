@@ -42,6 +42,13 @@ does.
 A source that is not spatial (music, a voice in the player's head) plays
 centred at its own volume.
 
+A source's gain is ramped through the frame to the frame's new value,
+never set in a step. Set once a frame, a moving source's gain went up and
+down in steps the frame apart. At 20 frames a second that is a level moving
+at 20 Hz, which the ear hears as roughness, and every car in a passing pack
+carried it. Mixers interpolate a volume over their next buffer the same
+way (Wwise's and FMOD's volume ramps).
+
 ## Buses
 
 MUSIC, EFFECTS, AMBIENCE and VOICE are `std.audio` groups, each with a
@@ -73,6 +80,7 @@ exactly:
 | Effects bus at half volume | the effect at half, 0.17677; the music untouched |
 | Two centred sources | 0.70706, the two summed |
 | Music ducked under a voice to 0.35 | 0.35 while the voice plays, 1 after it |
+| Moving away at 20 frames a second, 4 m to 8 m | the level's largest move in 2.5 ms 0.09 of a frame's change (1.82 set in steps) |
 | 258 sources placed | 0.023 ms a frame at worst |
 
 ## The world's sounds
@@ -195,7 +203,16 @@ How it plays, and why:
   the revs asked, rising over 20% past the top to 0.75 of the power
   (`voice_set_firing` changes it). On a real car's race trace the
   roughness above the top fell from 0.172 to 0.138, the same as within
-  its pulls.
+  its pulls. The layer plays at the level the recording is playing at,
+  eased over 0.3 s, at whatever revs. As read from the top pull, the
+  harmonics alone held 0.14 to 1.37 of the voice's level across eight
+  recorded engines, and less the higher the revs. A car bouncing on its
+  limiter across the blend rose and fell up to 6 dB at half the frame
+  rate, and a 20-car field read rougher with the layer than without
+  (0.350 against 0.303). Across those eight engines the level now moves
+  0.87 to 1.23 times through the blend (it was 0.47 to 1.10). What is left
+  is the layer and the recording adding coherently, since their harmonics
+  are the same.
 
 `tests/test_engine_voice.ae` makes a recording whose revs are known (three
 pulls with gear changes, ten harmonics and noise) and holds the voice to:
@@ -208,7 +225,8 @@ pulls with gear changes, ten harmonics and noise) and holds the voice to:
 | Held: anything repeating (the level's autocorrelation, 0.05 to 1 s) | 0.20, where a 0.3 s loop reads 0.99 |
 | Held: the level moving at the 43 Hz step rate | 0.87% of its movement (bound 1%; the recording's own 0.58%) |
 | Roughness (level movement at 20 to 100 Hz) | swept 0.12, held 0.15; the recording 0.17 |
-| Past the top pull, to 1.4 times its revs (#1327) | pitch 0.31% off; roughness 0.040 with the firing layer, 0.720 without |
+| Past the top pull, to 1.4 times its revs (#1327) | pitch 0.22% off; roughness 0.036 with the firing layer, 0.720 without |
+| Held under the top, in the firing layer's blend (1.1 times) and past it (1.3) | level 1.010 and 1.031 of under it (bound 0.5 dB; an unscaled layer 0.949 and 0.839) |
 | Clicks and gaps | largest sample step 0.20 (the recording's 0.24); quietest 5 ms 0.80 of the middle |
 | Through a headless mix's stream source | no underrun |
 | Cost | 6.1 ms of work a second of voice |
