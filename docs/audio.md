@@ -156,8 +156,13 @@ car.sound_recorded(c, 10, v, null, 44100)    // the car's engine, from now on
 The track is a pitch tracker's output: times, revs, and how clear the pitch
 was there (0 to 1). `order` (2.5 above) is how often the sound repeats a
 revolution: a four stroke V10 heard from one bank. A car plays the voice
-through a stream source (`audio.source_stream`), kept 50 ms ahead, its load
-crossfading an on-load and an off-load voice at equal power over 80 ms
+through a stream source (`audio.source_stream`), made as the game's time
+goes: each physics step makes its own length of the voice, its revs going
+from the last step's to this one's, so a slow frame's voice follows the revs
+through it rather than holding its first step's (#1325). It is kept queued
+50 ms ahead at the least, and 1.5 times the longest frame of late plus 20 ms
+(`audio.frame_seconds`), so the mixer never runs dry before the next frame
+feeds it. Its load crossfades an on-load and an off-load voice at equal power over 80 ms
 (`sound_load` says where it is). Reading the track from a recording is the
 game's tool; the engine knows no game.
 
