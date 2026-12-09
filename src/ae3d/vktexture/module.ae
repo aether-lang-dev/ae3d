@@ -33,7 +33,7 @@ import ae3d.core
 
 exports (
     SCENE, RGBA, FLOATS, TABLE, ENVIRONMENT,
-    texture_create, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_float, texture_create_table, texture_create_environment, mip_chain,
+    texture_create, texture_create_cutout, cutout_levels, cover_at, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_float, texture_create_table, texture_create_environment, mip_chain,
     valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, adopt, adopt_target, destroy, rebias, set_anisotropy, clear,
     update_in_frame, update_region_in_frame, collect_slot
 )
@@ -303,6 +303,200 @@ texture_create(width: int, height: int, rgba: ptr, srgb: bool) -> int {
     handle = upload(width, height, 1, rgba, width * height * 4, format, levels, SCENE)
     if handle != 0 && srgb { slot_at(handle).mean = texel_mean(width, height, rgba) }
     return handle
+}
+
+// A scene texture for a cutout material (alpha tested at `cutout`), its mip
+// chain made here so it keeps its cover with distance: each level a 2 by 2
+// box of the one above (its colour filtered as light where `srgb`, as the
+// blits filter it), its alpha then scaled so the share of its texels at or
+// past the cutout is the first level's (I. Castano, "Computing Alpha
+// Mipmaps", 2010; UE's and Unity's "preserve coverage"). Averaged as the
+// blits average it, a needle card's 3-texel strokes fell under the cutout
+// from the fourth level and the needles were gone past 45 m (#1352). A
+// cutout at or past 1 cuts everything at every level: mipped as
+// texture_create mips.
+texture_create_cutout(width: int, height: int, rgba: ptr, srgb: bool, cutout: float) -> int {
+    if cutout <= 0.0 || cutout >= 1.0 || width <= 0 || height <= 0 || rgba == null { return texture_create(width, height, rgba, srgb) }
+    format = vk.FORMAT_R8G8B8A8_UNORM
+    if srgb { format = vk.FORMAT_R8G8B8A8_SRGB }
+    all, bytes, levels = cutout_levels(width, height, rgba, srgb, cutout)
+    handle = upload_levels(width, height, all, bytes, format, levels)
+    if handle != 0 && srgb { slot_at(handle).mean = texel_mean(width, height, rgba) }
+    free(all)
+    return handle
+}
+
+// texture_create_cutout's levels, made on the CPU: every level's RGBA bytes
+// one after another (the first `width` by `height`, each halved after it,
+// the caller's to free), how many bytes, and how many levels.
+cutout_levels(width: int, height: int, rgba: ptr, srgb: bool, cutout: float) -> (ptr, int, int) {
+    levels = 1
+    extent = width
+    if height > extent { extent = height }
+    while extent > 1 {
+        extent = extent / 2
+        levels = levels + 1
+    }
+    bytes = 0
+    w = width
+    h = height
+    k = 0
+    while k < levels {
+        bytes = bytes + w * h * 4
+        if w > 1 { w = w / 2 }
+        if h > 1 { h = h / 2 }
+        k = k + 1
+    }
+    all = calloc(bytes, 1)
+    memcpy(all, rgba, (width * height * 4) as long)
+    decode = calloc(256, 8) as float[]
+    i = 0
+    while i < 256 {
+        decode[i] = (i as float) / 255.0
+        if srgb { decode[i] = core.srgb_decode_of(decode[i]) }
+        i = i + 1
+    }
+    target = cover_at(all, width * height, cutout, 1.0)
+    at = 0
+    w = width
+    h = height
+    k = 1
+    while k < levels {
+        nw = w
+        if w > 1 { nw = w / 2 }
+        nh = h
+        if h > 1 { nh = h / 2 }
+        next = at + w * h * 4
+        halve(all + at, w, h, all + next, nw, nh, decode, srgb)
+        keep_cover(all + next, nw * nh, cutout, target)
+        at = next
+        w = nw
+        h = nh
+        k = k + 1
+    }
+    free(decode as ptr)
+    return all, bytes, levels
+}
+
+// Level `src` (`w` by `h` texels) halved into `dst` (`nw` by `nh`): each
+// texel the mean of the 2 by 2 above it (an odd edge's last texel taken
+// twice), its colour averaged as light through `decode` where `srgb`, its
+// alpha as it is.
+halve(src: ptr, w: int, h: int, dst: ptr, nw: int, nh: int, decode: float[], srgb: bool) {
+    a = src as uint8[]
+    b = dst as uint8[]
+    y = 0
+    while y < nh {
+        y0 = y * 2
+        y1 = y0 + 1
+        if y1 >= h { y1 = h - 1 }
+        if y0 >= h { y0 = h - 1 }
+        x = 0
+        while x < nw {
+            x0 = x * 2
+            x1 = x0 + 1
+            if x1 >= w { x1 = w - 1 }
+            if x0 >= w { x0 = w - 1 }
+            p0 = (y0 * w + x0) * 4
+            p1 = (y0 * w + x1) * 4
+            p2 = (y1 * w + x0) * 4
+            p3 = (y1 * w + x1) * 4
+            o = (y * nw + x) * 4
+            c = 0
+            while c < 3 {
+                v = (decode[a[p0 + c] as int] + decode[a[p1 + c] as int] + decode[a[p2 + c] as int] + decode[a[p3 + c] as int]) * 0.25
+                if srgb { v = core.srgb_encode_of(v) }
+                b[o + c] = (core.clampf(v * 255.0 + 0.5, 0.0, 255.0) as int) as uint8
+                c = c + 1
+            }
+            alpha = ((a[p0 + 3] as int) + (a[p1 + 3] as int) + (a[p2 + 3] as int) + (a[p3 + 3] as int) + 2) / 4
+            b[o + 3] = alpha as uint8
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// The share of `count` texels at `texels` whose alpha, scaled by `scale`,
+// is at or past `cutout`: what of them a cutout keeps.
+cover_at(texels: ptr, count: int, cutout: float, scale: float) -> float {
+    a = texels as uint8[]
+    kept = 0
+    i = 0
+    while i < count {
+        if (a[i * 4 + 3] as float) / 255.0 * scale >= cutout { kept = kept + 1 }
+        i = i + 1
+    }
+    return (kept as float) / (count as float)
+}
+
+// A level's alpha scaled so the share it keeps past `cutout` is `target`
+// (cover_at), the scale found by halving (Castano 2010's search).
+keep_cover(texels: ptr, count: int, cutout: float, target: float) {
+    if target <= 0.0 || cover_at(texels, count, cutout, 1.0) >= target { return }
+    lo = 1.0
+    hi = 1.0 / cutout
+    // Past where the faintest non-zero texel is kept, scaling keeps no more.
+    while cover_at(texels, count, cutout, hi) < target && hi < 256.0 { hi = hi * 2.0 }
+    n = 0
+    while n < 16 {
+        m = (lo + hi) * 0.5
+        if cover_at(texels, count, cutout, m) < target { lo = m } else { hi = m }
+        n = n + 1
+    }
+    a = texels as uint8[]
+    i = 0
+    while i < count {
+        v = (a[i * 4 + 3] as float) * hi
+        if v > 255.0 { v = 255.0 }
+        a[i * 4 + 3] = ((v + 0.5) as int) as uint8
+        i = i + 1
+    }
+}
+
+// A texture of `levels` mip levels whose bytes are all at `texels`, the
+// first level `width` by `height` and each halved after it, uploaded level
+// by level (no blits): made, uploaded and adopted, its handle or 0.
+upload_levels(width: int, height: int, texels: ptr, bytes: int, format: int, levels: int) -> int {
+    vkhost.device()
+    staging = vkhost.upload_buffer(bytes)
+    if staging == null { return 0 }
+    memcpy(staging.mapped, texels, bytes as long)
+    made = make_layers(width, height, 1, 1, false, levels, format, false)
+    if made.image == null {
+        vkhost.host_buffer_free(staging)
+        return 0
+    }
+    commands = vkhost.once_begin()
+    turn_layers(commands, made.image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, levels, 1)
+    region = calloc(1, sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
+    offset = 0
+    w = width
+    h = height
+    k = 0
+    while k < levels {
+        memset(region as ptr, 0, sizeof(VkBufferImageCopy) as long)
+        region.bufferOffset = offset
+        region.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+        region.imageSubresource.mipLevel = k
+        region.imageSubresource.layerCount = 1
+        region.imageExtent.width = w
+        region.imageExtent.height = h
+        region.imageExtent.depth = 1
+        vk.vkCmdCopyBufferToImage(commands, staging.buffer, made.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region as ptr)
+        offset = offset + w * h * 4
+        if w > 1 { w = w / 2 }
+        if h > 1 { h = h / 2 }
+        k = k + 1
+    }
+    free(region as ptr)
+    turn_layers(commands, made.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
+                vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, levels, 1)
+    vkhost.once_end(commands)
+    vkhost.host_buffer_free(staging)
+    return adopt(made.image, made.memory, made.view, width, height, levels, SCENE)
 }
 
 // A scene texture of `layers` layers of RGBA bytes, each width by height,
