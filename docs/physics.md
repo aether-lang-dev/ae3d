@@ -628,7 +628,13 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
 ```
 
 - **Rigid**: the part's hull (from its mesh) is a collider of the body at
-  the part's place, its mass the body's, and it dents with the body.
+  the part's place, its mass the body's, and it dents with the body. A
+  body whose mass was set by hand (`physics.rigidbody_set_mass_data`, as
+  `car.attach` sets a car's) keeps it: the part adds its own mass, centre
+  and inertia (by the parallel axis) and takes exactly those with it when
+  it hangs, so a 505 kg car with a 12 kg wing weighs 517 kg, not what its
+  colliders' densities give (#1331). Any collider added to or removed from
+  such a body does the same.
 - **What loosens a mount**: a crush whose point is on the part pushes at
   the body's crush force through the part's mounts still holding, each a
   share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
