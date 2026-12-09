@@ -50,11 +50,19 @@
 //   - Revs no pull holds: the read runs on through the nearest pull at the
 //     recording's own pace, turning back at its ends, its pitch brought to
 //     the revs.
+//   - Over the top pull's revs a firing layer comes in under it (#1327):
+//     the firing order's harmonics, each at the amplitude the top pull's
+//     own spectrum has at its frequency, so the engine's resonances stay
+//     where they are as the revs climb past the recording, as a car revved
+//     past it sounds; FIRING_MOST of the voice's power FIRING_SPAN over the
+//     top (voice_set_firing). Its harmonics move as the revs do, with no
+//     stretch of the recording come back on a period, so it is smooth where
+//     a pull pitched far up and read back and forth is rough.
 //
 // Deterministic: the same recording, track, seed and revs give the same
 // samples, so a recorded replay sounds the same.
 import std.heap
-exports (Voice, voice_new, voice_free, voice_reset, voice_render, voice_pulls, voice_low, voice_high, voice_jumps,
+exports (Voice, voice_new, voice_free, voice_reset, voice_render, voice_pulls, voice_set_firing, voice_low, voice_high, voice_jumps,
          voice_level, Bank, bank_new, bank_free, bank_add, bank_has, bank_count, bank_render, bank_level,
          load_mix, roughness, repeat_peak, line_share, loudness,
          CLEAR_LEAST, RUN_LEAST, BAND, GRAIN_SECONDS)
@@ -78,6 +86,17 @@ const FOLLOW = 0.25                  // the revs' place moving this share of a s
 const GAIN_MOST = 4.0                // a pull's gain, at most and at least
 const GAIN_LEAST = 0.25
 const FADE_STEPS = 4                 // steady revs: a jump into a pull blended over this many steps (93 ms)
+const HARMONICS = 48                 // the firing order's harmonics the layer over the top is made of, at most
+const TOP_REGION = 0.1               // the share of the top pull's revs under its top its harmonics are measured over
+const TOP_WINDOW = 4096              // samples a measuring window is
+const FIRING_SPAN = 0.2              // the share over the top the firing layer comes in over
+// And its share of the voice's power there. On Paddock's V10 (Commons
+// 10827929, its top pull at 9,256 rpm) along a race's revs, 66% of a lap
+// over the top: roughness over the top 0.172 with no layer, 0.157 at 0.3,
+// 0.150 at 0.5, 0.141 at 0.7, 0.138 at 0.75 (the revs within the pulls'
+// 0.138), 0.122 at 0.9; over 150 s of a race, 0.200 to 0.175 at 0.75.
+const FIRING_MOST = 0.75
+const ROTATE_EVERY = 64              // samples between the oscillators' steps being worked out afresh
 const PI = 3.141592653589793
 
 struct Voice {
@@ -118,6 +137,16 @@ struct Voice {
     old_speed: float                 // the speed its next stretch's first half is read at
     fade_left: int                   // steps of the blend still to lay
     fade_rho: float                  // the two reads' correlation, measured as the blend began
+    // Over the top pull's revs, the firing layer (firing_sample).
+    top_hz: float                    // the top pull's firing frequency where its harmonics were measured
+    top_amps: ptr                    // float[HARMONICS + 2]: their amplitudes, harmonic k at k * top_hz
+    osc_c: ptr                       // float[HARMONICS + 1]: each harmonic's oscillator, cos and sin
+    osc_s: ptr
+    rot_c: ptr                       // float[HARMONICS + 1]: its turn a sample, cos and sin
+    rot_s: ptr
+    osc_count: int                   // harmonics sounding (under 0.45 of the rate)
+    osc_left: int                    // samples until the turns are worked out afresh
+    firing_most: float               // the firing layer's share of the voice's power, at most (voice_set_firing)
 }
 
 // A voice from `frames` samples of a recording (float[], one channel, at
@@ -235,9 +264,127 @@ voice_new(samples: ptr, frames: int, rate: int, times: ptr, rpms: ptr, clears: p
     v.tail = calloc(v.step, 8)
     v.ready = calloc(v.step, 8)
     v.other = calloc(v.grain, 8)
+    measure_top(v, gains)
+    v.firing_most = FIRING_MOST
+    v.osc_c = calloc(HARMONICS + 1, 8)
+    v.osc_s = calloc(HARMONICS + 1, 8)
+    v.rot_c = calloc(HARMONICS + 1, 8)
+    v.rot_s = calloc(HARMONICS + 1, 8)
     v.first_seed = 12345 as long
     voice_reset(v)
     return v
+}
+
+// The top pull's firing harmonics (#1327): over the top TOP_REGION of the
+// pull with the highest revs, in Hann windows of TOP_WINDOW, each harmonic
+// k of the firing frequency read where the track has it, its amplitude
+// averaged over the windows at the pull's gain. Fixed in frequency, they are
+// the engine's resonances there: its intake, its exhaust, its block, which
+// the revs do not move (a source and filter, as a voice's formants are).
+measure_top(v: *Voice, gains: float[]) {
+    mono = v.mono as float[]
+    at = v.at as float[]
+    to = v.run_to as int[]
+    x = v.x as float[]
+    v.top_amps = calloc(HARMONICS + 2, 8)
+    amps = v.top_amps as float[]
+    top = 0
+    k = 1
+    while k < v.runs {
+        if mono[to[k]] > mono[to[top]] { top = k }
+        k = k + 1
+    }
+    lo = place_of(v, top, mono[to[top]] * (1.0 - TOP_REGION)) as int
+    hi = at[to[top]] as int
+    if hi - lo < TOP_WINDOW { lo = hi - TOP_WINDOW }
+    if lo < 0 { lo = 0 }
+    windows = 0
+    hz_sum = 0.0
+    w0 = lo
+    while w0 + TOP_WINDOW <= hi && w0 + TOP_WINDOW <= v.frames {
+        hz = revs_at(v, top, (w0 + TOP_WINDOW / 2) as float) * v.order / 60.0
+        hz_sum = hz_sum + hz
+        h = 1
+        while h <= HARMONICS && h as float * hz < 0.45 * v.rate as float {
+            turn = 2.0 * PI * h as float * hz / v.rate as float
+            re = 0.0
+            im = 0.0
+            wsum = 0.0
+            j = 0
+            while j < TOP_WINDOW {
+                win = 0.5 - 0.5 * cos(2.0 * PI * j as float / TOP_WINDOW as float)
+                re = re + win * x[w0 + j] * cos(turn * j as float)
+                im = im + win * x[w0 + j] * sin(turn * j as float)
+                wsum = wsum + win
+                j = j + 1
+            }
+            amps[h] = amps[h] + 2.0 * sqrt(re * re + im * im) / wsum
+            h = h + 1
+        }
+        windows = windows + 1
+        w0 = w0 + TOP_WINDOW / 2
+    }
+    if windows == 0 { return }
+    v.top_hz = hz_sum / windows as float
+    h = 1
+    while h <= HARMONICS {
+        amps[h] = amps[h] / windows as float * gains[top]
+        h = h + 1
+    }
+}
+
+// One sample of the firing layer at `rpm`: each harmonic of the firing
+// frequency at the amplitude the top pull's envelope has at its frequency
+// (measure_top, between its harmonics), the oscillators turned by
+// recurrence and their turns worked out afresh every ROTATE_EVERY samples.
+firing_sample(v: *Voice, rpm: float) -> float {
+    if v.top_hz <= 0.0 { return 0.0 }
+    oc = v.osc_c as float[]
+    os = v.osc_s as float[]
+    rc = v.rot_c as float[]
+    rs = v.rot_s as float[]
+    amps = v.top_amps as float[]
+    if v.osc_left <= 0 {
+        hz = rpm * v.order / 60.0
+        v.osc_count = 0
+        h = 1
+        while h <= HARMONICS && h as float * hz < 0.45 * v.rate as float {
+            turn = 2.0 * PI * h as float * hz / v.rate as float
+            rc[h] = cos(turn)
+            rs[h] = sin(turn)
+            // Kept on the unit circle against the recurrence's drift.
+            len = sqrt(oc[h] * oc[h] + os[h] * os[h])
+            if len > 0.0 {
+                oc[h] = oc[h] / len
+                os[h] = os[h] / len
+            }
+            v.osc_count = h
+            h = h + 1
+        }
+        v.osc_left = ROTATE_EVERY
+    }
+    v.osc_left = v.osc_left - 1
+    hz_now = rpm * v.order / 60.0
+    y = 0.0
+    h = 1
+    while h <= v.osc_count {
+        // The envelope at this harmonic's frequency, between the top's.
+        place = h as float * hz_now / v.top_hz
+        k = place as int
+        a = 0.0
+        if k >= 1 && k < HARMONICS {
+            f = place - k as float
+            a = amps[k] + (amps[k + 1] - amps[k]) * f
+        } else if k < 1 {
+            a = amps[1] * place
+        }
+        c = oc[h] * rc[h] - os[h] * rs[h]
+        os[h] = oc[h] * rs[h] + os[h] * rc[h]
+        oc[h] = c
+        y = y + a * os[h]
+        h = h + 1
+    }
+    return y
 }
 
 voice_free(v: *Voice) {
@@ -252,6 +399,11 @@ voice_free(v: *Voice) {
     if v.tail != null { free(v.tail) }
     if v.ready != null { free(v.ready) }
     if v.other != null { free(v.other) }
+    if v.top_amps != null { free(v.top_amps) }
+    if v.osc_c != null { free(v.osc_c) }
+    if v.osc_s != null { free(v.osc_s) }
+    if v.rot_c != null { free(v.rot_c) }
+    if v.rot_s != null { free(v.rot_s) }
     free(v as ptr)
 }
 
@@ -270,9 +422,31 @@ voice_reset(v: *Voice) {
     v.jumps = 0
     v.leave = BAND
     v.fade_left = 0
+    v.osc_left = 0
+    if v.osc_c != null {
+        oc = v.osc_c as float[]
+        os = v.osc_s as float[]
+        h = 0
+        while h <= HARMONICS {
+            // Each harmonic set off at its own phase (a fixed spread, so
+            // the layer does not start as one click).
+            oc[h] = cos(0.37 * (h * h) as float)
+            os[h] = sin(0.37 * (h * h) as float)
+            h = h + 1
+        }
+    }
 }
 
 voice_pulls(v: *Voice) -> int { return v.runs }
+// The firing layer's share of the voice's power over its top pull's revs,
+// at most (0 none, 1 the layer alone; FIRING_MOST at first): tuned by ear,
+// as the recording's own roughness and the game's taste set it.
+voice_set_firing(v: *Voice, most: float) {
+    if v == null { return }
+    v.firing_most = most
+    if v.firing_most < 0.0 { v.firing_most = 0.0 }
+    if v.firing_most > 1.0 { v.firing_most = 1.0 }
+}
 // The level it plays at (rms): the pulls' middle, each pull brought to it.
 voice_level(v: *Voice) -> float { return v.level }
 voice_low(v: *Voice) -> float { return v.low }
@@ -295,7 +469,19 @@ voice_render(v: *Voice, rpm: float, out: ptr, n: int) {
             lay(v, v.rpm_was + (rpm - v.rpm_was) * share, v.rpm_was + (rpm - v.rpm_was) * ahead)
             v.ready_at = 0
         }
-        o[i] = ready[v.ready_at]
+        y = ready[v.ready_at]
+        // Over the top, the firing layer comes in over FIRING_SPAN to
+        // FIRING_MOST of the voice's power, the recording kept under it at
+        // equal power.
+        now = v.rpm_was + (rpm - v.rpm_was) * i as float / n as float
+        if now > v.high && v.firing_most > 0.0 {
+            u = (now - v.high) / (v.high * FIRING_SPAN)
+            if u > 1.0 { u = 1.0 }
+            u = u * u * (3.0 - 2.0 * u)
+            b = sqrt(v.firing_most * u)
+            y = y * sqrt(1.0 - b * b) + b * firing_sample(v, now)
+        }
+        o[i] = y
         v.ready_at = v.ready_at + 1
         i = i + 1
     }

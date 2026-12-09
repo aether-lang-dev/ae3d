@@ -187,6 +187,15 @@ How it plays, and why:
   brought to the revs, until the revs it reads stray 4% off; then it jumps
   to a pull holding the revs, chosen and entered at random (seeded, so a
   replay is exact), the jump blended over 93 ms.
+- **Past the top pull, the firing itself.** No pull reaches revs above
+  the recording's top one, and stretching the top pull further sharpens
+  its timbre until it rattles (#1327). So at `new` the voice measures the
+  harmonic envelope of the top 10% of the top pull (48 orders of the
+  firing), and above it blends in a firing layer: those harmonics drawn at
+  the revs asked, rising over 20% past the top to 0.75 of the power
+  (`voice_set_firing` changes it). On a real car's race trace the
+  roughness above the top fell from 0.172 to 0.138, the same as within
+  its pulls.
 
 `tests/test_engine_voice.ae` makes a recording whose revs are known (three
 pulls with gear changes, ten harmonics and noise) and holds the voice to:
@@ -199,6 +208,7 @@ pulls with gear changes, ten harmonics and noise) and holds the voice to:
 | Held: anything repeating (the level's autocorrelation, 0.05 to 1 s) | 0.20, where a 0.3 s loop reads 0.99 |
 | Held: the level moving at the 43 Hz step rate | 0.87% of its movement (bound 1%; the recording's own 0.58%) |
 | Roughness (level movement at 20 to 100 Hz) | swept 0.12, held 0.15; the recording 0.17 |
+| Past the top pull, to 1.4 times its revs (#1327) | pitch 0.31% off; roughness 0.040 with the firing layer, 0.720 without |
 | Clicks and gaps | largest sample step 0.20 (the recording's 0.24); quietest 5 ms 0.80 of the middle |
 | Through a headless mix's stream source | no underrun |
 | Cost | 6.1 ms of work a second of voice |
