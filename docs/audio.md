@@ -203,16 +203,20 @@ How it plays, and why:
   the revs asked, rising over 20% past the top to 0.75 of the power
   (`voice_set_firing` changes it). On a real car's race trace the
   roughness above the top fell from 0.172 to 0.138, the same as within
-  its pulls. The layer plays at the level the recording is playing at,
-  eased over 0.3 s, at whatever revs. As read from the top pull, the
-  harmonics alone held 0.14 to 1.37 of the voice's level across eight
-  recorded engines, and less the higher the revs. A car bouncing on its
-  limiter across the blend rose and fell up to 6 dB at half the frame
-  rate, and a 20-car field read rougher with the layer than without
-  (0.350 against 0.303). Across those eight engines the level now moves
-  0.87 to 1.23 times through the blend (it was 0.47 to 1.10). What is left
-  is the layer and the recording adding coherently, since their harmonics
-  are the same.
+  its pulls. The voice with the layer is exactly as loud as the recording
+  alone at the same revs. Its power is held to the recording's, both
+  eased over 0.3 s, which is too slow to carry any roughness. The layer
+  and the recording share their harmonics, so they add coherently, by as
+  much as their phases happen to line up. Unmatched, a 20-car field on its
+  limiters at the start read up to 3 dB louder and clipped. As read from
+  the top pull, the layer's own level held 0.14 to 1.37 of the voice's
+  across eight recorded engines, and a car bouncing on its limiter across
+  the blend rose and fell up to 6 dB at half the frame rate. With the
+  layer, those eight engines now read 0.91 to 1.08 of the recording alone
+  in the blend and 0.98 to 1.00 past it. A layer phase-locked to the
+  recording's harmonics was tried and dropped: locked to a recording
+  stretched past its top, it took on the recording's grain-rate phase
+  jumps (roughness 0.589).
 
 `tests/test_engine_voice.ae` makes a recording whose revs are known (three
 pulls with gear changes, ten harmonics and noise) and holds the voice to:
@@ -226,7 +230,7 @@ pulls with gear changes, ten harmonics and noise) and holds the voice to:
 | Held: the level moving at the 43 Hz step rate | 0.87% of its movement (bound 1%; the recording's own 0.58%) |
 | Roughness (level movement at 20 to 100 Hz) | swept 0.12, held 0.15; the recording 0.17 |
 | Past the top pull, to 1.4 times its revs (#1327) | pitch 0.22% off; roughness 0.036 with the firing layer, 0.720 without |
-| Held under the top, in the firing layer's blend (1.1 times) and past it (1.3) | level 1.010 and 1.031 of under it (bound 0.5 dB; an unscaled layer 0.949 and 0.839) |
+| Held in the firing layer's blend (1.1 times the top) and past it (1.3) | level 0.999 and 0.975 of the recording alone there (bound 0.5 dB; unmatched 1.031 and 0.941) |
 | Clicks and gaps | largest sample step 0.20 (the recording's 0.24); quietest 5 ms 0.80 of the middle |
 | Through a headless mix's stream source | no underrun |
 | Cost | 6.1 ms of work a second of voice |
