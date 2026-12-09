@@ -422,7 +422,17 @@ critique (`tools/critique_scene`) holds it to what a bloom does: the ring of
 cells round the street's lights is 17% lighter with it, and half again as
 many cells burn bright. Colour textures are stored
 sRGB and sampled as light, data textures (normal maps, masks, the pose
-bank, the clouds' noise) as their bytes. Colours given as they should
+bank, the clouds' noise) as their bytes. A cutout material's colour
+(glTF MASK, `model_set_cutout`) keeps its cover with distance: on Vulkan
+its mips are made on the CPU (`vktexture.texture_create_cutout`), each
+level's alpha scaled so the share of texels at or past the cutout is the
+full size's (I. Castano, "Computing Alpha Mipmaps", 2010; UE's and Unity's
+"preserve coverage"). Averaged as the GPU's blits average a chain, a needle
+card's strokes fell under the cutout from the fourth level and Paddock's
+pines were bare past 45 m (#1352). A level averaged to one grey has no share
+to keep and is kept whole or not at all; drawing cutouts with alpha to
+coverage under MSAA is what keeps that share (#1353).
+`tests/test_cutout_mips` holds the levels to it. Colours given as they should
 look -- the clear colour, the fog, the sky, the overcast -- are taken
 back through the curve to the light that shows as them
 (`core.display_radiance`), so a fog of mid grey still shows mid grey at an
@@ -1967,6 +1977,25 @@ behind the near plane; drawn through OpenGL and Vulkan off the screen, each
 lands on the rows the numbers give, within a pixel; a crowd of foxes at
 their own poses the same; a walking group followed stays 55-62% of the
 height and never moves the camera further in a frame than it moved.
+
+**It rolls** (#1272). `core.camera_set_roll(c, radians)` turns the view
+about its direction, its top toward its right: a cockpit camera whose
+horizon follows the chassis by a share, as racing sims' "roll chassis"
+setting does, the roll read from the car each frame. The view's right and
+up are turned after they are built level from the world's up, so the view
+matrix, culling (from the view-projection's planes), the temporal
+reprojection and the shadow cascades all take it; free-look and its keys
+keep their level basis (`camera_level_right`). `camera_set_up(c, up)`
+builds the view from an up of its own instead, for a camera held to an
+object's whole rotation; (0, 0, 0) gives the world's back. A roll of 0 is
+the view as it was, to the bit. The Camera component and a scene file carry
+`roll` in degrees beside yaw and pitch. `tests/test_camera_roll`: on
+Vulkan (Apple and lavapipe) a level ground's horizon under a 0.2 rad roll
+lies within 0.52 px of the line the projection gives, across the image; a
+camera rolled and rolled back draws its first image to the byte; at a 90
+degree roll every slice's corners are inside its cascade's map (the
+farthest at 0.96 of its half width: a cascade is a sphere about the view's
+axis, so a roll never uncovers a band).
 
 ### Camera controllers (#823)
 
