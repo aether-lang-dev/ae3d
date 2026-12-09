@@ -64,11 +64,19 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 
 **Physics** ([docs](docs/physics.md))
 - [aephysics](https://github.com/aether-lang-dev/aephysics), a rigid body engine on Box3D's design written in Aether: hulls, meshes, every joint, ragdolls that wear a skinned figure, vehicles, continuous collision, and a parallel step identical to the bit at any thread count.
+- Racing tyres that heat as two bodies, a tread over a carcass that stores the heat of its flexing (West and Limebeer 2022), so a hard stop or a fast corner shows in the tread while the carcass barely moves.
 - A character controller over kerbs, stairs and slopes: 10,000 random moves through the street end no deeper than the solver's 5 mm slop.
+- Racing cars on Pacejka tyres that heat and wear, with a drivetrain, aero and a tyre spring in the ride: a wheel hops at 23.345 Hz where its springs and mass give 23.337, and over a measured class A road the chassis shakes within 6% of a pitch-plane car's model ([racing cars](docs/physics.md#racing-cars)).
 
 **Crowds and navigation** ([docs](docs/crowds.md))
 - Walk cycles baked into pose banks, every instance posed on the GPU from its own phase, in three tiers by distance down to lit impostors, sorted and drawn indirect on the device.
 - Half a million animated zombies at 79 fps, steered by a flow field over the ground.
+
+**Sound** ([docs](docs/audio.md))
+- Sources placed in 3D with distance, Doppler and equal-power panning, on buses that duck one another; rain, wind, thunder and contacts heard from the systems that make them.
+- Cars that sound like their own recorded engines at any revs: the recording read on where the revs are, joined without a seam and never looping, its pitch within 1% of the revs asked.
+
+![A spectrogram of the engine voice as the revs climb from 5000 to 11000 rpm: bright harmonic lines rising together, each on the dashed line the revs asked put it](docs/images/engine-voice.png)
 
 **Multiplayer** ([docs](docs/networking.md))
 - UDP with a reliable ordered channel of its own, TCP, or loopback with simulated latency, jitter and loss.
@@ -78,7 +86,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 **Tools and assets**
 - A scene editor in the Unity mould: objects as their components, gizmos, terrain sculpting, Simulate, and Play as a host with clients ([editor](docs/editor.md)).
 - A Blender pipeline whose builds are critiqued (texel density, planted feet, lit windows) and held to a frame budget ([pipeline](docs/pipeline.md)).
-- glTF 2.0 with skins, animations, data URIs and sparse accessors; OBJ; OpenEXR; 3D audio with buses and ducking ([audio](docs/audio.md)); distance-field text for game UI ([UI](docs/ui.md)).
+- glTF 2.0 with skins, animations, data URIs and sparse accessors; OBJ; OpenEXR; distance-field text for game UI ([UI](docs/ui.md)).
 
 ## Quick start
 

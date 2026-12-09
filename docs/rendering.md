@@ -1924,6 +1924,14 @@ A camera a script places each frame -- `street_drive`'s chase camera --
 asks `engine_camera_boom(e, pivot, wanted)`: the sphere cast from over
 what it follows toward where it wants to be, so a wall that comes between
 them brings the camera in front of the wall rather than through it.
+With physics the boom meets what moves too, a parked car or a crate, as
+UE's spring arm probes its camera channel against pawns and vehicles. A
+chase camera that follows a body asks `physics.camera_boom(e, pivot,
+wanted, followed)`, which goes past the followed object's own bodies (its
+Rigidbody, or the bones of a ragdoll that stands for it), so it does not
+stop inside the car it chases (#1348). `engine_camera_boom_past` takes the
+bodies to go past as a list. The fly camera (`engine_camera_move`) still
+meets the static bodies alone.
 
 `tests/test_camera_collision` flies the camera by injected keys into a
 road, a wall and a corner at 60 and 200 m/s, and holds it, every frame,

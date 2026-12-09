@@ -59,9 +59,10 @@ exports (
     ragdoll_twisting_hinge, ragdoll_hinge_local_axis, ragdoll_hinge_rest, ragdoll_hinge_now, ragdoll_hinge_limits,
     DYNAMIC, KINEMATIC, STATIC, KIND_RIGIDBODY, WHEEL_COUNT,
     attach, of, physics_free, physics_world_id, physics_add_step_hook, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
-    material, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
+    material, camera_boom, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
+    surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, LAYERS, ALL_LAYERS,
     rigidbody_apply_impulse, rigidbody_apply_force, rigidbody_apply_force_at, rigidbody_world_point,
-    rigidbody_point_velocity, rigidbody_mass, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
+    rigidbody_point_velocity, rigidbody_angular_velocity, rigidbody_set_angular_velocity, ball_joint, joint_free, joint_valid, broken_joints, broken_joint, hull_of_mesh_placed, hull_volume, shape_overlaps_body, rigidbody_mass, rigidbody_set_mass_data, rigidbody_mass_set, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_collider, sphere_collider, capsule_collider, mesh_collider, hull_collider,
     hull_of_mesh, mesh_of_mesh, convex_collider_of_model, mesh_collider_of_model,
     vehicle, vehicle_free, vehicle_drive, vehicle_speed, vehicle_chassis, vehicle_wheel,
@@ -175,6 +176,28 @@ struct Physics {
     passing: int                   // how many ragdolls pass along a way now (ragdoll_pass_along)
     passers: ptr                   // list of *Ragdoll: those, or null before the first
     hooks: ptr                     // list of *StepHook, in the order added
+    // Collision layers and ignored pairs (#1261): each layer's mask of the
+    // layers it meets (long[LAYERS]); the pairs set apart, list of
+    // *Ignored; and the layers given objects before they had a body, list
+    // of *Placed.
+    meets: ptr
+    ignored: ptr
+    placed: ptr
+}
+
+// Two objects that do not collide with each other (ignore_collision): a
+// filter joint between their bodies once both have one.
+struct Ignored {
+    a: ptr                         // *GameObject
+    b: ptr
+    joint: JointId
+    made: bool
+}
+
+// A layer given an object that has no body yet.
+struct Placed {
+    object: ptr                    // *GameObject
+    layer: int
 }
 
 // What steps with the world (physics_add_step_hook): `before` once a fixed
@@ -201,6 +224,9 @@ struct Rigidbody {
     density: float
     trigger: bool                  // the first collider a trigger, for the scene file
     colliders: ptr                 // list of *Collider: its shapes, and what each was made from
+    hit_events: bool               // its shapes report hits, those added later too
+    layer: int                     // its collision layer (set_layer), every shape's
+    mass_set: bool                 // its mass set by the game (rigidbody_set_mass_data), not its shapes': colliders add or take their own
 }
 
 // A shape on a body and the hull or mesh it was made from, which the world
@@ -420,6 +446,14 @@ attach(e: *Engine) -> *Physics {
     p.characters = list.new()
     p.touches = list.new()
     p.hooks = list.new()
+    p.meets = calloc(LAYERS, 8)
+    k = 0
+    while k < LAYERS {
+        (p.meets as long[])[k] = ALL_LAYERS
+        k = k + 1
+    }
+    p.ignored = list.new()
+    p.placed = list.new()
     p.sub_steps = 4
     // AE3D_ANKLES=1: every ragdoll made here with feet of its own
     // (physics_set_ankles), as the muscles were tuned on; read once, here.
@@ -739,6 +773,17 @@ physics_free(p: *Physics) {
         heap.free(hook)
     }
     list.free(p.hooks)
+    while list.size(p.ignored) > 0 {
+        heap.free(list.get_raw(p.ignored, 0))
+        list.remove(p.ignored, 0)
+    }
+    list.free(p.ignored)
+    while list.size(p.placed) > 0 {
+        heap.free(list.get_raw(p.placed, 0))
+        list.remove(p.placed, 0)
+    }
+    list.free(p.placed)
+    free(p.meets)
     // Every body off its object, the last first: the component's destroy
     // hook releases the body, its shapes' hulls and meshes and its record.
     while list.size(p.rigidbodies) > 0 {
@@ -830,6 +875,9 @@ rigidbody(o: *GameObject, kind: int) -> *Rigidbody {
     c.destroy = rigidbody_gone
     behaviour.object_add_component(o, c)
     list.add_raw(p.rigidbodies, rb as ptr)
+    // A layer and pairs set before it had a body are its now.
+    rb.layer = placed_layer(p, o)
+    join_ignored(p)
     return rb
 }
 
@@ -844,6 +892,8 @@ rigidbody_gone(state: ptr, o: *GameObject) {
 release_rigidbody(rb: *Rigidbody) {
     p = rb.physics as *Physics
     let_go_touches(p, rb as ptr, null, false)
+    // Its pairs go with it (their joints with its body).
+    forget_object(p, rb.object)
     if dynamics.body_is_valid(rb.body_id) { dynamics.destroy_body(rb.body_id) }
     n = list.size(p.rigidbodies)
     i = 0
@@ -909,7 +959,13 @@ collider_remove(o: *GameObject, shape: ShapeId) -> bool {
             // Whoever touched it told it is gone, then the shape.
             let_go_touches(rb.physics as *Physics, null, (&shape) as ptr, false)
             if col.trigger { (rb.physics as *Physics).triggers = (rb.physics as *Physics).triggers - 1 }
-            dynamics.destroy_shape(col.shape, true)
+            if rb.mass_set {
+                taken = dynamics.shape_compute_mass_data(col.shape)
+                dynamics.destroy_shape(col.shape, false)
+                mass_add(rb, taken, 0.0 - 1.0)
+            } else {
+                dynamics.destroy_shape(col.shape, true)
+            }
             list.remove(rb.colliders, i)
             release_source(rb.physics as *Physics, col)
             heap.free(col)
@@ -938,7 +994,52 @@ keep_collider(rb: *Rigidbody, shape: ShapeId, h: @keep ptr, md: @keep ptr) -> Sh
         p.triggers = p.triggers + 1
     }
     list.add_raw(rb.colliders, col as ptr)
+    if rb.hit_events && dynamics.shape_is_valid(shape) { dynamics.shape_enable_hit_events(shape, true) }
+    if rb.mass_set && dynamics.shape_is_valid(shape) { mass_add(rb, dynamics.shape_compute_mass_data(shape), 1.0) }
     return shape
+}
+
+// The body's mass, its centre and inertia set by hand (kg; the centre in
+// the body's frame; the inertia about that centre, kg m^2), as a car or a
+// game's own figure has them rather than what its colliders' densities
+// give. Colliders added after bring their own mass to it, at their place
+// (the parallel axis), and take exactly that with them when removed: a
+// part bolted to a 505 kg car makes it 517 kg, not the 13.92 kg its
+// shapes weigh (ae3d.breakoff, #1331).
+rigidbody_set_mass_data(rb: *Rigidbody, mass: float, center: Vec3, inertia: Matrix3) {
+    if rb == null { return }
+    rb.mass_set = true
+    dynamics.body_set_mass_data(rb.body_id, MassData { mass: mass, center: center, inertia: inertia })
+}
+
+// Whether the body's mass was set by hand (rigidbody_set_mass_data).
+rigidbody_mass_set(rb: *Rigidbody) -> bool { return rb != null && rb.mass_set }
+
+// A shape's mass data added to the body's set mass (`sign` 1), or taken
+// from it (-1): mass and centre by their moments, the inertia moved to the
+// new centre by the parallel axis theorem (Steiner), as the solver sums
+// its shapes (dynamics.update_body_mass_data). Taken, it is the exact
+// inverse of the add.
+mass_add(rb: *Rigidbody, part: MassData, sign: float) {
+    if part.mass <= 0.0 { return }
+    had = dynamics.body_get_mass_data(rb.body_id)
+    mass = had.mass + sign * part.mass
+    if mass <= 0.0 {
+        dynamics.body_set_mass_data(rb.body_id, MassData { mass: 0.0, center: had.center, inertia: math.mat3_zero() })
+        return
+    }
+    center = math.mul_sv(1.0 / mass, math.add(math.mul_sv(had.mass, had.center), math.mul_sv(sign * part.mass, part.center)))
+    inertia = math.mat3_zero()
+    if sign > 0.0 {
+        inertia = math.add_mm(math.add_mm(had.inertia, math.steiner(had.mass, math.sub(had.center, center))),
+                              math.add_mm(part.inertia, math.steiner(part.mass, math.sub(part.center, center))))
+    } else {
+        // The whole about its centre is the rest's and the part's, each
+        // moved there; take the part's, then move the rest to its own.
+        rest = math.sub_mm(math.sub_mm(had.inertia, part.inertia), math.steiner(part.mass, math.sub(part.center, had.center)))
+        inertia = math.sub_mm(rest, math.steiner(mass, math.sub(center, had.center)))
+    }
+    dynamics.body_set_mass_data(rb.body_id, MassData { mass: mass, center: center, inertia: inertia })
 }
 
 rigidbody_of(o: *GameObject) -> *Rigidbody {
@@ -963,6 +1064,367 @@ rigidbody_set_kind(rb: *Rigidbody, kind: int) {
 
 rigidbody_kind(rb: *Rigidbody) -> int { return rb.kind }
 
+// --- objects that do not collide, and collision layers (#1261) ------------------------------------------------
+//
+// A game keeps two objects, or two groups of them, from colliding while each
+// still collides with everything else: a wing broken off the nose falls from
+// inside the nose's collider without the two being thrown apart; a car's own
+// parts on separate bodies do not fight each other; debris meets the track
+// and not other debris; a camera's probe passes the car it follows.
+//
+//   physics.ignore_collision(wing, nose, true)        // a pair, Unity's IgnoreCollision
+//   physics.set_layer(debris, DEBRIS)                 // a layer, 0 to 63; every object starts on 0
+//   physics.set_layers_meet(p, DEBRIS, DEBRIS, false) // a layer pair, the layer matrix
+//   physics.ray_hit_object(p, eye, ahead, 30.0, physics.ALL_LAYERS - physics.layer_mask(CAR))
+//
+// A pair is a filter joint between the two bodies, as the ragdolls keep
+// their own limbs apart: their contacts go at once, and set back the pair is
+// tried again by the broad phase at the next step, so two bodies left
+// overlapping push apart. A layer is the shapes' filter -- its bit their
+// category, its row of the matrix their mask -- so two layers that do not
+// meet never pair at all. Both are the object's, whatever its colliders: a
+// collider added later takes its body's layer, a filter joint holds between
+// bodies, and either set before the object has a body is kept for it.
+// Ragdoll bones, wheels and characters are on layer 0. The queries take a
+// mask of the layers they see, all of them unless given.
+
+const LAYERS = 64
+const ALL_LAYERS = -1            // every bit: a long of all ones
+
+// The mask of one layer.
+layer_mask(layer: int) -> long {
+    if layer < 0 || layer >= LAYERS { return 0 as long }
+    return (1 as long) << (layer as long)
+}
+
+layer_filter(p: *Physics, layer: int) -> Filter {
+    f = shape.default_filter()
+    if p == null { return f }
+    f.category_bits = layer_mask(layer)
+    f.mask_bits = (p.meets as long[])[layer]
+    return f
+}
+
+// A query that sees the layers in `mask`, whatever the shapes' own masks.
+query_filter(mask: long) -> QueryFilter {
+    q = shape.default_query_filter()
+    q.category_bits = ALL_LAYERS
+    q.mask_bits = mask
+    return q
+}
+
+// Whether `a` and `b` collide with each other again (`ignore` false) or
+// not, every collider of both, those added later too. False where either
+// object is not in a world with physics.
+ignore_collision(a: *GameObject, b: *GameObject, ignore: bool) -> bool {
+    if a == null || b == null || a == b { return false }
+    p = of(engine.of(a))
+    if p == null || of(engine.of(b)) != p { return false }
+    at = find_ignored(p, a, b)
+    if ignore {
+        if at < 0 {
+            g = heap.new(Ignored)
+            g.a = a as ptr
+            g.b = b as ptr
+            g.joint = dynamics.null_joint_id()
+            list.add_raw(p.ignored, g as ptr)
+            join_ignored(p)
+        }
+        return true
+    }
+    if at >= 0 {
+        g = list.get_raw(p.ignored, at) as *Ignored
+        if g.made && dynamics.joint_is_valid(g.joint) {
+            // The pair tried again by the broad phase, then let go of.
+            dynamics.joint_set_collide_connected(g.joint, true)
+            dynamics.destroy_joint(g.joint, true)
+        }
+        list.remove(p.ignored, at)
+        heap.free(g)
+    }
+    return true
+}
+
+// Whether the two are set not to collide with each other.
+ignoring(a: *GameObject, b: *GameObject) -> bool {
+    if a == null || b == null { return false }
+    p = of(engine.of(a))
+    if p == null { return false }
+    return find_ignored(p, a, b) >= 0
+}
+
+find_ignored(p: *Physics, a: *GameObject, b: *GameObject) -> int {
+    i = 0
+    while i < list.size(p.ignored) {
+        g = list.get_raw(p.ignored, i) as *Ignored
+        if (g.a == a as ptr && g.b == b as ptr) || (g.a == b as ptr && g.b == a as ptr) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Each pair whose two objects both have bodies now held apart by a joint.
+join_ignored(p: *Physics) {
+    i = 0
+    while i < list.size(p.ignored) {
+        g = list.get_raw(p.ignored, i) as *Ignored
+        if !g.made {
+            ra = rigidbody_of(g.a as *GameObject)
+            rb = rigidbody_of(g.b as *GameObject)
+            if ra != null && rb != null {
+                fdef = dynamics.default_filter_joint_def()
+                fdef.base.body_id_a = ra.body_id
+                fdef.base.body_id_b = rb.body_id
+                g.joint = dynamics.create_filter_joint(p.world_id, &fdef)
+                g.made = true
+            }
+        }
+        i = i + 1
+    }
+}
+
+// An object's body gone: its pairs and a waiting layer with it.
+forget_object(p: *Physics, o: ptr) {
+    i = 0
+    while i < list.size(p.ignored) {
+        g = list.get_raw(p.ignored, i) as *Ignored
+        if g.a == o || g.b == o {
+            list.remove(p.ignored, i)
+            heap.free(g)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// The object's collision layer, 0 to LAYERS - 1: every collider it has and
+// is given. Kept for it where it has no body yet.
+set_layer(o: *GameObject, layer: int) {
+    if o == null || layer < 0 || layer >= LAYERS { return }
+    p = of(engine.of(o))
+    if p == null { return }
+    rb = rigidbody_of(o)
+    if rb == null {
+        i = 0
+        while i < list.size(p.placed) {
+            w = list.get_raw(p.placed, i) as *Placed
+            if w.object == o as ptr {
+                w.layer = layer
+                return
+            }
+            i = i + 1
+        }
+        w = heap.new(Placed)
+        w.object = o as ptr
+        w.layer = layer
+        list.add_raw(p.placed, w as ptr)
+        return
+    }
+    rb.layer = layer
+    refilter(p, rb)
+}
+
+layer_of(o: *GameObject) -> int {
+    rb = rigidbody_of(o)
+    if rb != null { return rb.layer }
+    p = of(engine.of(o))
+    if p == null { return 0 }
+    i = 0
+    while i < list.size(p.placed) {
+        w = list.get_raw(p.placed, i) as *Placed
+        if w.object == o as ptr { return w.layer }
+        i = i + 1
+    }
+    return 0
+}
+
+// The layer waiting for an object given its body, taken; 0 for none.
+placed_layer(p: *Physics, o: *GameObject) -> int {
+    i = 0
+    while i < list.size(p.placed) {
+        w = list.get_raw(p.placed, i) as *Placed
+        if w.object == o as ptr {
+            layer = w.layer
+            list.remove(p.placed, i)
+            heap.free(w)
+            return layer
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Whether layers `a` and `b` collide (the matrix is symmetric). Every body on
+// either is filtered again at once.
+set_layers_meet(p: *Physics, a: int, b: int, meet: bool) {
+    if p == null || a < 0 || b < 0 || a >= LAYERS || b >= LAYERS { return }
+    rows = p.meets as long[]
+    if meet {
+        rows[a] = rows[a] | layer_mask(b)
+        rows[b] = rows[b] | layer_mask(a)
+    } else {
+        rows[a] = rows[a] & (ALL_LAYERS ^ layer_mask(b))
+        rows[b] = rows[b] & (ALL_LAYERS ^ layer_mask(a))
+    }
+    i = 0
+    while i < list.size(p.rigidbodies) {
+        rb = list.get_raw(p.rigidbodies, i) as *Rigidbody
+        if rb.layer == a || rb.layer == b { refilter(p, rb) }
+        i = i + 1
+    }
+}
+
+layers_meet(p: *Physics, a: int, b: int) -> bool {
+    if p == null || a < 0 || b < 0 || a >= LAYERS || b >= LAYERS { return false }
+    return ((p.meets as long[])[a] & layer_mask(b)) != (0 as long)
+}
+
+// Every shape of the body given its layer's filter.
+refilter(p: *Physics, rb: *Rigidbody) {
+    f = layer_filter(p, rb.layer)
+    i = 0
+    while i < list.size(rb.colliders) {
+        c = list.get_raw(rb.colliders, i) as *Collider
+        if dynamics.shape_is_valid(c.shape) { dynamics.shape_set_filter(c.shape, f) }
+        i = i + 1
+    }
+}
+
+// --- how round a body is where it was struck (#1258) ---------------------------------------------------------
+//
+// What a struck panel is pressed by decides the dent's width: a pole leaves a
+// narrow crease, a wall a broad flat. The body's surface radius at a point,
+// met along `normal` (from the struck side into the body): a sphere's or a
+// capsule's radius; a hull's half of its narrowest width across the normal,
+// a pole's thickness or a wall's breadth, measured on its points; the ground
+// and every mesh FLAT_RADIUS. Of a body with several shapes, the one whose
+// bounds are nearest the point. 0 for an object with no solid shape.
+const FLAT_RADIUS = 1000000.0
+
+surface_radius(o: *GameObject, point: Vec3, normal: Vec3) -> float {
+    best = nearest_shape(o, point)
+    if !dynamics.shape_is_valid(best) { return 0.0 }
+    kind = dynamics.shape_get_type(best)
+    if kind == shape.SHAPE_SPHERE { return dynamics.shape_get_sphere(best).radius }
+    if kind == shape.SHAPE_CAPSULE { return dynamics.shape_get_capsule(best).radius }
+    if kind != shape.SHAPE_HULL { return FLAT_RADIUS }
+    // Two directions across the normal, in the body's own frame.
+    n = core.v3_normalize(normal)
+    side = core.vec3(1.0, 0.0, 0.0)
+    if core.abs_of(n.x) > 0.7 { side = core.vec3(0.0, 1.0, 0.0) }
+    u = core.v3_normalize(core.v3_cross(n, side))
+    v = core.v3_cross(n, u)
+    back = core.quat_conjugate(dynamics.body_get_rotation(dynamics.shape_get_body(best)))
+    lu = core.quat_apply(back, u)
+    lv = core.quat_apply(back, v)
+    h = dynamics.shape_get_hull(best)
+    points = hull.hull_points(h)
+    lo_u = core.v3_dot(points[0], lu)
+    hi_u = lo_u
+    lo_v = core.v3_dot(points[0], lv)
+    hi_v = lo_v
+    k = 1
+    while k < h.vertex_count {
+        a = core.v3_dot(points[k], lu)
+        b = core.v3_dot(points[k], lv)
+        if a < lo_u { lo_u = a }
+        if a > hi_u { hi_u = a }
+        if b < lo_v { lo_v = b }
+        if b > hi_v { hi_v = b }
+        k = k + 1
+    }
+    narrow = hi_u - lo_u
+    if hi_v - lo_v < narrow { narrow = hi_v - lo_v }
+    return narrow * 0.5
+}
+
+no_shape() -> ShapeId { return ShapeId { index1: 0, world0: 0, generation: 0 } }
+
+// The line the body presses along where it is long and narrow across the
+// normal -- a capsule's axis, a hull's long side where it is under a quarter
+// as narrow as it is long (a pole, a rail, a kerb's edge) -- as half of it,
+// a world vector through the body's centre across the normal; zero where it
+// presses as a point or a face.
+surface_line(o: *GameObject, point: Vec3, normal: Vec3) -> Vec3 {
+    nothing = core.vec3(0.0, 0.0, 0.0)
+    best = nearest_shape(o, point)
+    if !dynamics.shape_is_valid(best) { return nothing }
+    n = core.v3_normalize(normal)
+    q = dynamics.body_get_rotation(dynamics.shape_get_body(best))
+    kind = dynamics.shape_get_type(best)
+    if kind == shape.SHAPE_CAPSULE {
+        c = dynamics.shape_get_capsule(best)
+        axis = core.quat_apply(q, core.v3_mul(core.v3_sub(c.center2, c.center1), 0.5))
+        across = core.v3_sub(axis, core.v3_mul(n, core.v3_dot(axis, n)))
+        if core.v3_len(across) < c.radius { return nothing }
+        return across
+    }
+    if kind != shape.SHAPE_HULL { return nothing }
+    side = core.vec3(1.0, 0.0, 0.0)
+    if core.abs_of(n.x) > 0.7 { side = core.vec3(0.0, 1.0, 0.0) }
+    u = core.v3_normalize(core.v3_cross(n, side))
+    v = core.v3_cross(n, u)
+    back = core.quat_conjugate(q)
+    lu = core.quat_apply(back, u)
+    lv = core.quat_apply(back, v)
+    h = dynamics.shape_get_hull(best)
+    points = hull.hull_points(h)
+    lo_u = core.v3_dot(points[0], lu)
+    hi_u = lo_u
+    lo_v = core.v3_dot(points[0], lv)
+    hi_v = lo_v
+    k = 1
+    while k < h.vertex_count {
+        a = core.v3_dot(points[k], lu)
+        b = core.v3_dot(points[k], lv)
+        if a < lo_u { lo_u = a }
+        if a > hi_u { hi_u = a }
+        if b < lo_v { lo_v = b }
+        if b > hi_v { hi_v = b }
+        k = k + 1
+    }
+    wu = hi_u - lo_u
+    wv = hi_v - lo_v
+    if wu * 4.0 < wv { return core.v3_mul(v, wv * 0.5) }
+    if wv * 4.0 < wu { return core.v3_mul(u, wu * 0.5) }
+    return nothing
+}
+
+// Of the body's solid shapes, the one whose bounds are nearest the point.
+nearest_shape(o: *GameObject, point: Vec3) -> ShapeId {
+    best = no_shape()
+    rb = rigidbody_of(o)
+    if rb == null { return best }
+    best_d = 0.0
+    i = 0
+    while i < list.size(rb.colliders) {
+        c = list.get_raw(rb.colliders, i) as *Collider
+        if !c.trigger && dynamics.shape_is_valid(c.shape) {
+            d = aabb_distance(dynamics.shape_get_aabb(c.shape), point)
+            if !dynamics.shape_is_valid(best) || d < best_d {
+                best = c.shape
+                best_d = d
+            }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// How far a point is outside a box; 0 inside it.
+aabb_distance(b: AABB, p: Vec3) -> float {
+    dx = 0.0
+    if p.x < b.lower.x { dx = b.lower.x - p.x }
+    if p.x > b.upper.x { dx = p.x - b.upper.x }
+    dy = 0.0
+    if p.y < b.lower.y { dy = b.lower.y - p.y }
+    if p.y > b.upper.y { dy = p.y - b.upper.y }
+    dz = 0.0
+    if p.z < b.lower.z { dz = b.lower.z - p.z }
+    if p.z > b.upper.z { dz = p.z - b.upper.z }
+    return sqrt(dx * dx + dy * dy + dz * dz)
+}
+
 rigidbody_body(rb: *Rigidbody) -> BodyId { return rb.body_id }
 // The body's key for the order contacts that begin together take
 // (physics_set_canonical_order): 0 or more, -1 none (then its order is
@@ -976,8 +1438,11 @@ rigidbody_set_velocity(rb: *Rigidbody, v: Vec3) { dynamics.body_set_linear_veloc
 // world next: a network session's rewind (#499) puts a body where a client
 // drew it and back. Not a move -- nothing it passes is pushed -- and a
 // kinematic body is driven back to its object at the next step.
+// A teleport: a dynamic body is woken where it is put, so one asleep on the
+// ground and put in the air falls, as a moved body does in any engine.
 rigidbody_place(rb: *Rigidbody, position: Vec3, rotation: Quat) {
     dynamics.body_set_transform(rb.body_id, position, rotation)
+    if rigidbody_kind(rb) == DYNAMIC { dynamics.body_set_awake(rb.body_id, true) }
 }
 rigidbody_velocity(rb: *Rigidbody) -> Vec3 { return dynamics.body_get_linear_velocity(rb.body_id) }
 rigidbody_apply_impulse(rb: *Rigidbody, impulse: Vec3) { dynamics.body_apply_linear_impulse_to_center(rb.body_id, impulse, true) }
@@ -988,6 +1453,42 @@ rigidbody_apply_force_at(rb: *Rigidbody, force: Vec3, point: Vec3) { dynamics.bo
 rigidbody_world_point(rb: *Rigidbody, local: Vec3) -> Vec3 { return dynamics.body_get_world_point(rb.body_id, local) }
 // How fast the body's material at a world point moves, its spin included.
 rigidbody_point_velocity(rb: *Rigidbody, point: Vec3) -> Vec3 { return dynamics.body_get_world_point_velocity(rb.body_id, point) }
+rigidbody_angular_velocity(rb: *Rigidbody) -> Vec3 { return dynamics.body_get_angular_velocity(rb.body_id) }
+rigidbody_set_angular_velocity(rb: *Rigidbody, w: Vec3) { dynamics.body_set_angular_velocity(rb.body_id, w) }
+
+// --- ball joints that break ----------------------------------------------------------------------------------
+//
+// Two bodies held at a world point, each free to turn about it: two such
+// points make a hinge about the line through them, three or more hold the
+// pair together. A joint pulled harder than `force` newtons is reported by
+// broken_joint after the step that pulled it (the solver's joint events);
+// the game, or ae3d.breakoff, lets it go. `data` comes back with it. The
+// pair still collide, a door swung shut against its frame; where they
+// should not (ignore_collision), the game says so.
+ball_joint(a: *Rigidbody, b: *Rigidbody, at: Vec3, force: float, data: ptr) -> JointId {
+    sdef = dynamics.default_spherical_joint_def()
+    sdef.base.body_id_a = a.body_id
+    sdef.base.body_id_b = b.body_id
+    sdef.base.local_frame_a = math.transform(dynamics.body_get_local_point(a.body_id, at), math.quat_identity())
+    sdef.base.local_frame_b = math.transform(dynamics.body_get_local_point(b.body_id, at), math.quat_identity())
+    if force > 0.0 { sdef.base.force_threshold = force }
+    sdef.base.user_data = data
+    sdef.base.collide_connected = true
+    p = a.physics as *Physics
+    return dynamics.create_spherical_joint(p.world_id, &sdef)
+}
+
+joint_free(j: JointId) {
+    if dynamics.joint_is_valid(j) { dynamics.destroy_joint(j, true) }
+}
+
+joint_valid(j: JointId) -> bool { return dynamics.joint_is_valid(j) }
+
+// The joints the last step pulled past their force, and each one's data.
+broken_joints(p: *Physics) -> int { return dynamics.world_joint_event_count(dynamics.get_world(p.world_id.index1 - 1)) }
+broken_joint(p: *Physics, i: int) -> ptr {
+    return dynamics.world_joint_event(dynamics.get_world(p.world_id.index1 - 1), i).user_data
+}
 rigidbody_mass(rb: *Rigidbody) -> float { return dynamics.body_get_mass(rb.body_id) }
 rigidbody_is_awake(rb: *Rigidbody) -> bool { return dynamics.body_is_awake(rb.body_id) }
 rigidbody_set_damping(rb: *Rigidbody, linear: float, angular: float) {
@@ -995,9 +1496,12 @@ rigidbody_set_damping(rb: *Rigidbody, linear: float, angular: float) {
     dynamics.body_set_angular_damping(rb.body_id, angular)
 }
 
-// Hit events on every shape of the body: what it strikes faster than
-// the world's threshold is reported by hit_event after the step.
+// Hit events on every shape of the body, and on any it is given later: what
+// it strikes faster than the world's threshold is reported by hit_event after
+// the step, and its contacts' closing speeds are measured before the solve
+// (Collision.speed), which the solver otherwise leaves at zero.
 rigidbody_enable_hit_events(rb: *Rigidbody, flag: bool) {
+    rb.hit_events = flag
     p = rb.physics as *Physics
     ids_block = calloc(64, sizeof(ShapeId))
     ids = ids_block as ShapeId[]
@@ -1094,12 +1598,17 @@ character_object(c: ptr) -> *GameObject {
 // Where and how hard a pair touches now, as `side` (shape_a's, or shape_b's
 // when `from_b`) is told: the deepest point of the contact's manifolds, its
 // normal turned to point from the side's shape into the other's, the step's
-// normal impulse over every point, and the fastest closing speed at one.
+// normal impulse over every point, the fastest closing speed at one, and the
+// centre of the push -- the points weighted by their impulse, the middle of
+// a face met square where the deepest is one of its corners (the deepest
+// where no point pushed).
 touch_collision(t: *Touch, from_b: bool, out: *Collision) {
     out.point = core.vec3(0.0, 0.0, 0.0)
     out.normal = core.vec3(0.0, 0.0, 0.0)
     out.impulse = 0.0
     out.speed = 0.0
+    out.centre = core.vec3(0.0, 0.0, 0.0)
+    weighted = core.vec3(0.0, 0.0, 0.0)
     data = dynamics.contact_get_data(t.contact)
     if data.manifold_count <= 0 || data.manifolds == null { return }
     // The manifold's normal points from the contact's shape a into its b; the
@@ -1119,19 +1628,22 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
         while k < m.point_count {
             mp = dynamics.manifold_point_at(m, k)
             // The whole step's push: normal_impulse is the last sub-step's alone.
-            out.impulse = out.impulse + (mp.total_normal_impulse as float)
+            pushed = mp.total_normal_impulse as float
+            out.impulse = out.impulse + pushed
             closing = 0.0 - (mp.normal_velocity as float)
             if closing > out.speed { out.speed = closing }
+            // Each anchor is its body's centre of mass to the point; the
+            // two agree to within the separation, and the middle is taken
+            // as the solver's hit events take it.
+            on_a = core.v3_add(centre_a, math.widen3(mp.anchor_a))
+            on_b = core.v3_add(centre_b, math.widen3(mp.anchor_b))
+            at = core.v3_mul(core.v3_add(on_a, on_b), 0.5)
+            weighted = core.v3_add(weighted, core.v3_mul(at, pushed))
             depth = mp.separation as float
             if !found || depth < deepest {
                 deepest = depth
                 found = true
-                // Each anchor is its body's centre of mass to the point; the
-                // two agree to within the separation, and the middle is taken
-                // as the solver's hit events take it.
-                on_a = core.v3_add(centre_a, math.widen3(mp.anchor_a))
-                on_b = core.v3_add(centre_b, math.widen3(mp.anchor_b))
-                out.point = core.v3_mul(core.v3_add(on_a, on_b), 0.5)
+                out.point = at
                 out.normal = math.widen3(m.normal)
             }
             k = k + 1
@@ -1139,6 +1651,8 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
         i = i + 1
     }
     if flip { out.normal = core.v3_mul(out.normal, 0.0 - 1.0) }
+    out.centre = out.point
+    if out.impulse > 0.0 { out.centre = core.v3_mul(weighted, 1.0 / out.impulse) }
 }
 
 // Both sides of a pair told one phase, each with the other; a side given as
@@ -1156,7 +1670,8 @@ tell_touch(p: *Physics, t: *Touch, phase: int, skip: *GameObject) {
         if second != skip { behaviour.object_trigger(second, phase, first) }
         return
     }
-    hit = Collision { other: second, point: core.vec3(0.0, 0.0, 0.0), normal: core.vec3(0.0, 0.0, 0.0), impulse: 0.0, speed: 0.0 }
+    hit = Collision { other: second, point: core.vec3(0.0, 0.0, 0.0), normal: core.vec3(0.0, 0.0, 0.0), impulse: 0.0, speed: 0.0,
+                      centre: core.vec3(0.0, 0.0, 0.0) }
     if phase != behaviour.CONTACT_EXIT { touch_collision(t, false, &hit) }
     if first != skip { behaviour.object_collide(first, phase, &hit) }
     hit.other = first
@@ -1475,6 +1990,11 @@ collider_def(rb: *Rigidbody, m: SurfaceMaterial, density: float, trigger: bool) 
     sdef.enable_contact_events = true
     sdef.enable_sensor_events = true
     sdef.is_sensor = trigger
+    sdef.filter = layer_filter(rb.physics as *Physics, rb.layer)
+    // A body whose mass the game set keeps it: the shape's own mass is
+    // added to it in keep_collider, not the body's made again from its
+    // shapes (#1331).
+    if rb.mass_set { sdef.update_body_mass = false }
     return sdef
 }
 
@@ -1703,6 +2223,12 @@ physics_attachments(state: ptr) -> ptr {
 // The convex hull of a drawn mesh's vertices, scaled: what a crate, a
 // bin or a bench collides as. Null for a mesh with no volume.
 hull_of_mesh(drawn: ptr, scale: Vec3) -> *HullData {
+    return hull_of_mesh_placed(drawn, scale, math.vec3_zero(), math.quat_identity())
+}
+
+// The mesh's hull, its vertices scaled, turned by `rotation` and moved by
+// `position`: a part's hull in the frame of the body that carries it.
+hull_of_mesh_placed(drawn: ptr, scale: Vec3, position: Vec3, rotation: Quat) -> *HullData {
     count = core.mesh_vertex_count(drawn)
     if count < 4 { return null }
     block = calloc(count, sizeof(Vec3))
@@ -1710,7 +2236,7 @@ hull_of_mesh(drawn: ptr, scale: Vec3) -> *HullData {
     i = 0
     while i < count {
         v = core.mesh_position(drawn, i)
-        points[i] = math.vec3(v.x * scale.x, v.y * scale.y, v.z * scale.z)
+        points[i] = math.add(position, math.rotate_vector(rotation, math.vec3(v.x * scale.x, v.y * scale.y, v.z * scale.z)))
         i = i + 1
     }
     // The hull with the most vertices the engine's hull holds. A drawn
@@ -1728,6 +2254,61 @@ hull_of_mesh(drawn: ptr, scale: Vec3) -> *HullData {
     }
     free(block)
     return h
+}
+
+// Whether hull `s` of the object's body is deep in another of its hulls --
+// a part authored into the panel it is fixed to -- rather than apart or
+// only touching it, face to face: a centimetre in from its own faces it
+// still meets one. Two hulls deep in each other cannot be two bodies that
+// collide without being thrown apart.
+shape_overlaps_body(o: *GameObject, s: ShapeId) -> bool {
+    rb = rigidbody_of(o)
+    if rb == null || !dynamics.shape_is_valid(s) || dynamics.shape_get_type(s) != shape.SHAPE_HULL { return false }
+    h = dynamics.shape_get_hull(s)
+    // Its points a centimetre toward its centre (no further than halfway).
+    from = hull.hull_points(h)
+    n = h.vertex_count
+    centre = math.vec3_zero()
+    i = 0
+    while i < n {
+        centre = math.add(centre, from[i])
+        i = i + 1
+    }
+    centre = math.mul_sv(1.0 / (n as float), centre)
+    block = calloc(n, sizeof(Vec3))
+    pulled = block as Vec3[]
+    i = 0
+    while i < n {
+        towards = math.sub(centre, from[i])
+        l = math.length(towards)
+        step = 0.01
+        if step > l * 0.5 { step = l * 0.5 }
+        pulled[i] = from[i]
+        if l > 0.0 { pulled[i] = math.add(from[i], math.mul_sv(step / l, towards)) }
+        i = i + 1
+    }
+    deep = false
+    k = 0
+    while k < list.size(rb.colliders) && !deep {
+        col = list.get_raw(rb.colliders, k) as *Collider
+        t = col.shape
+        same = t.index1 == s.index1 && t.world0 == s.world0 && t.generation == s.generation
+        if !same && dynamics.shape_get_type(t) == shape.SHAPE_HULL {
+            input = DistanceInput { proxy_a: hull.hull_proxy(dynamics.shape_get_hull(t)), proxy_b: distance.shape_proxy(block, n, 0.0),
+                                    transform: math.transform_identity(), use_radii: false }
+            cache = distance.empty_cache()
+            if distance.shape_distance(&input, &cache, null, 0).distance <= 0.0 { deep = true }
+        }
+        k = k + 1
+    }
+    free(block)
+    return deep
+}
+
+// The hull's volume, cubic metres: what a density times it weighs.
+hull_volume(h: *HullData) -> float {
+    if h == null { return 0.0 }
+    return hull.compute_hull_mass(h, 1.0).mass
 }
 
 // A drawn mesh as a collision mesh: its triangles, unscaled (the mesh
@@ -4345,6 +4926,38 @@ ragdoll_state_restore(r: *Ragdoll, keys: ptr, key_count: int, data: ptr, size: i
     free(map_block)
     if done { pull_ragdoll(r) }
     return done
+}
+
+// A chase camera's eye on the scene's boom (engine.engine_camera_boom),
+// from `pivot` over `followed` toward `wanted`, meeting what moves in the
+// world as well as what stands still, and going past `followed`'s own
+// bodies: its Rigidbody's (a car's), the ragdoll bone's it draws, and the
+// bones of a ragdoll that stands for it (a figure's driven bodies), as
+// UE's spring arm traces past its own actor (#1348). Null `followed` goes
+// past nothing.
+camera_boom(e: *Engine, pivot: Vec3, wanted: Vec3, followed: *GameObject) -> Vec3 {
+    p = of(e)
+    if p == null || followed == null { return engine.engine_camera_boom(e, pivot, wanted) }
+    block = calloc(human.MAX_BONE_COUNT + 1, sizeof(BodyId))
+    ids = block as BodyId[]
+    n = 0
+    own = object_body(p, followed)
+    if dynamics.body_is_valid(own) {
+        ids[0] = own
+        n = 1
+    }
+    i = 0
+    while i < list.size(p.ragdolls) {
+        r = list.get_raw(p.ragdolls, i) as *Ragdoll
+        if r.object == followed as ptr {
+            n = n + ragdoll_body_ids(r, (block + n * sizeof(BodyId)) as ptr)
+            break
+        }
+        i = i + 1
+    }
+    at = engine.engine_camera_boom_past(e, pivot, wanted, block, n)
+    free(block)
+    return at
 }
 
 // The body of a game object in this world: its Rigidbody's, or the body of
@@ -7273,9 +7886,9 @@ ragdoll_human(r: *Ragdoll) -> *Human { return &r.human }
 
 // Whether the ray from `origin` along `direction` (a unit vector) meets any
 // shape within `reach` metres.
-ray_hits(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> bool {
+ray_hits(p: *Physics, origin: Vec3, direction: Vec3, reach: float, mask: long = ALL_LAYERS) -> bool {
     if p == null { return false }
-    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter())
+    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask))
     return hit.hit
 }
 
@@ -7283,9 +7896,9 @@ ray_hits(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> bool {
 // unit vector) meets first within `reach` metres; null when it meets
 // nothing, or a shape no Rigidbody of this world owns (a ragdoll's bone, a
 // character).
-ray_hit_object(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> *GameObject {
+ray_hit_object(p: *Physics, origin: Vec3, direction: Vec3, reach: float, mask: long = ALL_LAYERS) -> *GameObject {
     if p == null { return null }
-    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter())
+    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask))
     if !hit.hit { return null }
     data = dynamics.body_get_user_data(dynamics.shape_get_body(hit.shape_id))
     if data == null { return null }
@@ -7301,9 +7914,9 @@ ray_hit_object(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> *Gam
 // How far along the ray from `origin` along `direction` (a unit vector)
 // the first shape it meets is, within `reach` metres; -1 for none. Where a
 // player dropped over a scene stands.
-ray_distance(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> float {
+ray_distance(p: *Physics, origin: Vec3, direction: Vec3, reach: float, mask: long = ALL_LAYERS) -> float {
     if p == null { return 0.0 - 1.0 }
-    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter())
+    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask))
     if !hit.hit { return 0.0 - 1.0 }
     return hit.fraction * reach
 }
@@ -7333,10 +7946,10 @@ static_ray_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float
 // Where the ray from `origin` along `direction` (a unit vector) first
 // meets the static world within `reach` metres: the point, the surface's
 // normal there and the fraction of the reach. Not hit when it meets none.
-ray_static_hit(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> StaticRayHit {
+ray_static_hit(p: *Physics, origin: Vec3, direction: Vec3, reach: float, mask: long = ALL_LAYERS) -> StaticRayHit {
     found = StaticRayHit { fraction: 1.0, hit: false, point: origin, normal: core.vec3(0.0, 1.0, 0.0), body: dynamics.null_body_id() }
     if p == null || reach <= 0.0 { return found }
-    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter(), static_ray_visitor, (&found) as ptr)
+    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask), static_ray_visitor, (&found) as ptr)
     return found
 }
 
@@ -7402,7 +8015,7 @@ static_ground_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: fl
 ray_static_ground(p: *Physics, origin: Vec3, direction: Vec3, reach: float, least_up: float) -> StaticRayHit {
     probe = StaticGroundProbe { found: StaticRayHit { fraction: 1.0, hit: false, point: origin, normal: core.vec3(0.0, 1.0, 0.0), body: dynamics.null_body_id() }, least_up: least_up }
     if p == null || reach <= 0.0 { return probe.found }
-    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter(), static_ground_visitor, (&probe) as ptr)
+    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), query_filter(ALL_LAYERS), static_ground_visitor, (&probe) as ptr)
     return probe.found
 }
 
@@ -7712,20 +8325,20 @@ static_depth(p: *Physics, point: Vec3, reach: float) -> float {
     ShapeId[INSIDE_MOST] held
     inside = StaticInside { shapes: held, count: 0, top: 0.0, found: false }
     down = core.vec3(0.0, 0.0 - 1.0, 0.0)
-    physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y + INSIDE_SKIN, point.z), core.v3_mul(down, 0.001), shape.default_query_filter(), static_inside_visitor, (&inside) as ptr)
+    physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y + INSIDE_SKIN, point.z), core.v3_mul(down, 0.001), query_filter(ALL_LAYERS), static_inside_visitor, (&inside) as ptr)
     depth = 0.0
     if inside.count > 0 {
         // Down from over it, the solid's surface over it; up from under it,
         // its surface under it (the nearest each way: the highest met).
         depth = reach
-        physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y + reach, point.z), core.v3_mul(down, reach), shape.default_query_filter(), static_top_visitor, (&inside) as ptr)
+        physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y + reach, point.z), core.v3_mul(down, reach), query_filter(ALL_LAYERS), static_top_visitor, (&inside) as ptr)
         if inside.found && inside.top - point.y < depth { depth = inside.top - point.y }
         inside.found = false
         // Up to the skin over it, where it was read inside from: a heel
         // 0.9 mm under a bench's underside is in it by the skin's reading,
         // and a ray up that stopped at the heel missed the underside, so it
         // read the bench's top over it, 351 mm (#937).
-        physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y - reach, point.z), core.vec3(0.0, reach + INSIDE_SKIN, 0.0), shape.default_query_filter(), static_top_visitor, (&inside) as ptr)
+        physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y - reach, point.z), core.vec3(0.0, reach + INSIDE_SKIN, 0.0), query_filter(ALL_LAYERS), static_top_visitor, (&inside) as ptr)
         if inside.found && point.y - inside.top < depth { depth = point.y - inside.top }
         // Or out through its side: a sole 5 mm into a 0.6 m deck's face is
         // 5 mm in it, not the 600 mm down from its top (#978).
@@ -7751,7 +8364,7 @@ side_depth(p: *Physics, point: Vec3, way: Vec3, reach: float, inside: *StaticIns
     inside.found = false
     inside.top = 0.0
     from = core.v3_add(point, core.v3_mul(way, reach))
-    physics_world.cast_ray(p.world_id, from, core.v3_mul(way, 0.0 - reach), shape.default_query_filter(), static_side_visitor, inside as ptr)
+    physics_world.cast_ray(p.world_id, from, core.v3_mul(way, 0.0 - reach), query_filter(ALL_LAYERS), static_side_visitor, inside as ptr)
     if !inside.found { return reach * 2.0 }
     return reach * (1.0 - inside.top)
 }
@@ -7822,7 +8435,7 @@ static_way_along(p: *Physics, point: Vec3, way: Vec3, reach: float) -> float {
     hop = 0
     while hop < WAY_OUT_HOPS {
         inside = StaticInside { shapes: calloc(INSIDE_MOST, sizeof(ShapeId)), count: 0, top: 0.0, found: false }
-        physics_world.cast_ray(p.world_id, core.vec3(at.x, at.y + INSIDE_SKIN, at.z), core.vec3(0.0, 0.0 - 0.001, 0.0), shape.default_query_filter(), static_inside_visitor, (&inside) as ptr)
+        physics_world.cast_ray(p.world_id, core.vec3(at.x, at.y + INSIDE_SKIN, at.z), core.vec3(0.0, 0.0 - 0.001, 0.0), query_filter(ALL_LAYERS), static_inside_visitor, (&inside) as ptr)
         n = inside.count
         d = 0.0
         if n > 0 { d = side_depth(p, at, way, reach, &inside) }
@@ -7842,7 +8455,7 @@ static_way_along(p: *Physics, point: Vec3, way: Vec3, reach: float) -> float {
 // Whether `point` is inside a static solid (INSIDE_SKIN under its surface).
 inside_static(p: *Physics, point: Vec3) -> bool {
     inside = StaticInside { shapes: calloc(INSIDE_MOST, sizeof(ShapeId)), count: 0, top: 0.0, found: false }
-    physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y + INSIDE_SKIN, point.z), core.vec3(0.0, 0.0 - 0.001, 0.0), shape.default_query_filter(), static_inside_visitor, (&inside) as ptr)
+    physics_world.cast_ray(p.world_id, core.vec3(point.x, point.y + INSIDE_SKIN, point.z), core.vec3(0.0, 0.0 - 0.001, 0.0), query_filter(ALL_LAYERS), static_inside_visitor, (&inside) as ptr)
     n = inside.count
     free(inside.shapes)
     return n > 0
@@ -7860,10 +8473,10 @@ ragdoll_bone_of_body(r: *Ragdoll, body: BodyId) -> int {
     return 0 - 1
 }
 
-ray_static_distance(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> float {
+ray_static_distance(p: *Physics, origin: Vec3, direction: Vec3, reach: float, mask: long = ALL_LAYERS) -> float {
     if p == null { return 0.0 - 1.0 }
     found = StaticRayHit { fraction: 1.0, hit: false, point: origin, normal: core.vec3(0.0, 1.0, 0.0), body: dynamics.null_body_id() }
-    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter(), static_ray_visitor, (&found) as ptr)
+    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask), static_ray_visitor, (&found) as ptr)
     if !found.hit { return 0.0 - 1.0 }
     return found.fraction * reach
 }
@@ -7882,10 +8495,10 @@ any_static_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float
 // the static world -- the ground, the buildings -- within `reach` metres:
 // whether a wall stands between an eye and what it looks at (ae3d.net's
 // sight, #487).
-ray_static_hits(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> bool {
+ray_static_hits(p: *Physics, origin: Vec3, direction: Vec3, reach: float, mask: long = ALL_LAYERS) -> bool {
     if p == null || reach <= 0.0 { return false }
     found = StaticRayHit { fraction: 1.0, hit: false, point: origin, normal: core.vec3(0.0, 1.0, 0.0), body: dynamics.null_body_id() }
-    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter(), any_static_visitor, (&found) as ptr)
+    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask), any_static_visitor, (&found) as ptr)
     return found.hit
 }
 
@@ -8005,11 +8618,11 @@ dynamic_ray_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: floa
 // vector) meets within `reach` metres, past `ignore`'s own (its Rigidbody,
 // the ragdoll standing for it; null for none): where it was met and what
 // it was. A held item's edge is swept by these (ae3d.items).
-ray_dynamic_hit(p: *Physics, origin: Vec3, direction: Vec3, reach: float, ignore: ptr) -> DynamicRayHit {
+ray_dynamic_hit(p: *Physics, origin: Vec3, direction: Vec3, reach: float, ignore: ptr, mask: long = ALL_LAYERS) -> DynamicRayHit {
     none_found = DynamicRayHit { fraction: 1.0, hit: false, point: origin, normal: core.vec3(0.0, 1.0, 0.0), object: null, ragdoll: null, bone: 0 - 1 }
     if p == null || reach <= 0.0 { return none_found }
     probe = DynamicRayProbe { found: none_found, physics: p as ptr, ignore: ignore }
-    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter(), dynamic_ray_visitor, (&probe) as ptr)
+    physics_world.cast_ray(p.world_id, origin, core.v3_mul(direction, reach), query_filter(mask), dynamic_ray_visitor, (&probe) as ptr)
     return probe.found
 }
 
@@ -8145,7 +8758,7 @@ ragdoll_pose_push(r: *Ragdoll, pose: ptr) -> Vec3 {
         probe.radius = c.radius
         reach = core.vec3(c.radius, c.radius, c.radius)
         box = AABB { lower: core.v3_sub(math.min_vec3(probe.p1, probe.p2), reach), upper: core.v3_add(math.max_vec3(probe.p1, probe.p2), reach) }
-        physics_world.overlap_aabb(p.world_id, box, shape.default_query_filter(), push_visitor, (&probe) as ptr)
+        physics_world.overlap_aabb(p.world_id, box, query_filter(ALL_LAYERS), push_visitor, (&probe) as ptr)
         i = i + 1
     }
     free(probe.points)
@@ -8333,7 +8946,7 @@ capsule_clear(p: *Physics, feet: Vec3, radius: float, height: float) -> bool {
     if top < bottom { top = bottom }
     probe = ClearProbe { deepest: 0.0 }
     physics_world.collide_mover(p.world_id, feet, Capsule { center1: core.vec3(0.0, bottom, 0.0), center2: core.vec3(0.0, top, 0.0), radius: radius },
-                                shape.default_query_filter(), clear_visitor, (&probe) as ptr)
+                                query_filter(ALL_LAYERS), clear_visitor, (&probe) as ptr)
     return probe.deepest <= 0.001
 }
 
@@ -8412,7 +9025,7 @@ struct RagdollHit {
 ragdoll_at(p: *Physics, origin: Vec3, direction: Vec3, reach: float) -> RagdollHit {
     out = RagdollHit { ragdoll: null, bone: 0 - 1, point: origin }
     if p == null { return out }
-    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter())
+    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), query_filter(ALL_LAYERS))
     if !hit.hit { return out }
     r = ragdoll_of_shape(p, hit.shape_id)
     if r == null { return out }
@@ -11680,7 +12293,7 @@ ray_json(p: *Physics, request: ptr) -> ptr {
     node = json.object_get_raw(request, "reach")
     if node != null { reach = json.get_number(node) }
     out = json.obj()
-    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), shape.default_query_filter())
+    hit = physics_world.cast_ray_closest(p.world_id, origin, core.v3_mul(direction, reach), query_filter(ALL_LAYERS))
     json.object_set_raw(out, "hit", json.boolean(hit.hit))
     if hit.hit {
         body = dynamics.shape_get_body(hit.shape_id)

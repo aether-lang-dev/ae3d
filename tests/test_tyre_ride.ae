@@ -1,0 +1,679 @@
+// The tyre in the ride (#1301): ae3d.vehicle's open-wheel car with its
+// tyres' vertical stiffness and damping and its corners' unsprung mass
+// (vehicle.set_tyre_ride), each check against a result worked out apart
+// from the simulation:
+//
+//   - at rest, each tyre is squeezed by its load over its stiffness, within
+//     2%, and the four carry the whole car (statics);
+//   - the chassis held still and dropped 2 mm (a step input), undamped, a front
+//     wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi, within 5% (held, its
+//     tyres carry the wheels' and struts' load alone, about 7 mm squeezed:
+//     dropped a centimetre, the wheel left the ground each cycle);
+//   - driven at 30 m/s down 200 m of an ISO 8608 class A road (a height
+//     field, its profile a seeded sum of sines on the class's spectrum),
+//     the chassis's vertical acceleration (rms) is a pitch-plane car's,
+//     integrated here beside it on the same road under the same wheels
+//     (heave and pitch of the sprung mass, a front and a rear unsprung
+//     mass, each corner's strut and tyre), within 10%;
+//   - at 70 m/s on the same road stepped at 1/60 s, as a game steps it
+//     (#1310), the ride holds (the tyre off the road under 2% of the time,
+//     the speed held) and the front tyre's load swings as a 1 kHz step's
+//     over the same 1/60 s, within 25%;
+//   - a car saved on the road and restored steps on as it did, to the bit;
+//   - and what the ride costs a wheel a step, said.
+//
+// The car rides on the sprung mass: the chassis body is the car's 600 kg
+// less its corners' 4 x 20 kg, the wheels weighing on their own tyres.
+
+import std.os
+import aephysics.math
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.hull
+import aephysics.height_field
+import aephysics.shape
+import ae3d.vehicle
+import ae3d.vehicle (Vehicle, VehicleSpec, Corner)
+import ae3d.tyre
+extern exit(code: int)
+extern sin(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern log(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const STEP = 0.0025
+const G = 9.81
+const CAR = 600.0                    // kg, spec_formula's whole car
+const UNSPRUNG = 20.0                // kg a corner
+// The tyre's stiffness and damping here are test values, not a car's: no
+// published figure for a racing slick's vertical stiffness was found
+// (makers give spring rates on request). Measured car tyres damp 2.86 to
+// 4.89 kN s/m (Wong, Theory of Ground Vehicles, 4th ed., 1.6, Table 1.10),
+// about ten times TYRE_C; a game with sourced tyre data sets its own.
+const TYRE_K = 280000.0              // N/m, a test value
+const TYRE_C = 300.0                 // N s/m, a test value
+const COG = 0.30
+const SPEED = 30.0                   // m/s down the road
+const ROAD = 200.0                   // m of class A road
+const ROAD_CELL = 0.1                // m between its grid lines along it
+const ROAD_FLAT = 10.0               // m flat before it, to settle on
+const WAVES = 160                    // sines in its profile
+const DEFLECTION_WITHIN = 0.02
+const HOP_WITHIN = 0.05
+const RIDE_WITHIN = 0.10
+const PI = 3.141592653589793
+
+var g_failures = 0
+var g_seed: long = 12345
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+
+// 0 to 1, seeded.
+random() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) % 2147483648
+    if g_seed < 0 { g_seed = 0 - g_seed }
+    return (g_seed as float) / 2147483648.0
+}
+
+// spec_formula's car with its tyres in the ride, its dampers made linear
+// (bump the same as rebound, one rate) so a linear model can follow it.
+ride_spec() -> *VehicleSpec {
+    s = vehicle.spec_formula()
+    s.aero.lift_front = 0.0
+    s.aero.lift_rear = 0.0
+    s.drive.traction = 0.12
+    k = 0
+    while k < 4 {
+        c = vehicle.spec_corner(s, k)
+        c.rebound = c.bump
+        c.rebound_fast = c.bump
+        c.bump_fast = c.bump
+        vehicle.set_tyre_ride(s, k, TYRE_K, TYRE_C, UNSPRUNG)
+        k = k + 1
+    }
+    return s
+}
+
+struct Rig {
+    world: WorldId
+    body: BodyId
+    spec: *VehicleSpec
+    car: *Vehicle
+    ground: *HullData
+    road: *HeightFieldData
+}
+
+// A world at g with a flat ground under the car, or a class A road ahead
+// of it (`road`), and the car `s` on its chassis body of `kind`, its centre
+// of mass `height` up.
+rig_of(s: *VehicleSpec, kind: int, road: bool, height: float) -> Rig {
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - G, 0.0)
+    world = dynamics.create_world(&wdef)
+    ground_hull = null as *HullData
+    field = null as *HeightFieldData
+    gdef = dynamics.default_body_def()
+    sdef = dynamics.default_shape_def()
+    if road {
+        field = road_field()
+        // Its rows along z, from ROAD_FLAT behind the car's start to the
+        // road's end ahead (the car drives toward -z).
+        gdef.position = math.vec3(0.0 - 1.5, 0.0, 0.0 - ROAD - ROAD_FLAT)
+        ground = dynamics.create_body(world, &gdef)
+        _r = dynamics.create_height_field_shape(ground, &sdef, field)
+    } else {
+        gdef.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+        ground = dynamics.create_body(world, &gdef)
+        ground_hull = hull.make_box_hull(1000.0, 1.0, 1000.0)
+        _g = dynamics.create_hull_shape(ground, &sdef, ground_hull)
+    }
+    cdef = dynamics.default_body_def()
+    cdef.kind = kind
+    cdef.position = math.vec3(0.0, height, 0.0 - 2.0)
+    cdef.enable_sleep = false
+    body = dynamics.create_body(world, &cdef)
+    m = vehicle.formula_inertia()
+    inertia = Matrix3 { cx: math.vec3(m.x, 0.0, 0.0), cy: math.vec3(0.0, m.y, 0.0), cz: math.vec3(0.0, 0.0, m.z) }
+    dynamics.body_set_mass_data(body, MassData { mass: CAR - 4.0 * UNSPRUNG, center: math.vec3_zero(), inertia: inertia })
+    car = vehicle.vehicle_new(world, body, s)
+    k = 0
+    while k < 4 {
+        tyre.set_temperature(vehicle.wheel_tyre(car, k), vehicle.spec_corner(s, k).tyre.best_temperature)
+        k = k + 1
+    }
+    return Rig { world: world, body: body, spec: s, car: car, ground: ground_hull, road: field }
+}
+
+rig_free(r: *Rig) {
+    vehicle.vehicle_free(r.car)
+    vehicle.spec_free(r.spec)
+    dynamics.destroy_world(r.world)
+    if r.ground != null { hull.destroy_hull(r.ground) }
+    if r.road != null { height_field.destroy_height_field(r.road) }
+}
+
+tick(r: *Rig) {
+    vehicle.step(r.car, STEP)
+    physics_world.step(r.world, STEP, 1)
+}
+
+// A step with the chassis pinned where `at` has it, still: aephysics's
+// kinematic body takes the forces the car applies to it and drifts by
+// millimetres, a slow mode of its own under the wheel's.
+tick_held(r: *Rig, at: Transform) {
+    tick(r)
+    dynamics.body_set_transform(r.body, at.p, at.q)
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0))
+    dynamics.body_set_angular_velocity(r.body, math.vec3(0.0, 0.0, 0.0))
+}
+
+// --- the road --------------------------------------------------------------------------------------------------
+
+var g_road_n: ptr = null              // float[WAVES]: each sine's spatial frequency, cycles/m
+var g_road_a: ptr = null              // its amplitude, m
+var g_road_p: ptr = null              // its phase
+
+// ISO 8608's class A: a displacement spectrum G(n) = G0 (n / n0)^-2 about
+// n0 = 0.1 cycles/m, G0 the class's upper bound, 32e-6 m^3, over the 0.5 to
+// 25 m wavelengths Paddock's surface has. As WAVES sines log-spaced in n,
+// each of amplitude sqrt(2 G(n) dn), their phases seeded.
+road_make() {
+    g_road_n = calloc(WAVES, 8)
+    g_road_a = calloc(WAVES, 8)
+    g_road_p = calloc(WAVES, 8)
+    least = 1.0 / 25.0
+    most = 1.0 / 0.5
+    span = log(most / least)
+    i = 0
+    while i < WAVES {
+        lo = least * exp(span * (i as float) / (WAVES as float))
+        hi = least * exp(span * ((i + 1) as float) / (WAVES as float))
+        n = sqrt(lo * hi)
+        g = 32.0e-6 / ((n / 0.1) * (n / 0.1))
+        (g_road_n as float[])[i] = n
+        (g_road_a as float[])[i] = sqrt(2.0 * g * (hi - lo))
+        (g_road_p as float[])[i] = random() * 2.0 * PI
+        i = i + 1
+    }
+}
+
+// The road's height `d` metres along it from its start (0 on the flat).
+road_height(d: float) -> float {
+    if d <= 0.0 { return 0.0 }
+    y = 0.0
+    i = 0
+    while i < WAVES {
+        y = y + (g_road_a as float[])[i] * sin(2.0 * PI * (g_road_n as float[])[i] * d + (g_road_p as float[])[i])
+        i = i + 1
+    }
+    // Eased on over its first 2 m from the flat.
+    if d < 2.0 { y = y * d / 2.0 }
+    return y
+}
+
+// How far along the road world z is: the flat from z = 0 to -ROAD_FLAT
+// (the car starting on it at -2), the road from there toward -z.
+along(z: float) -> float { return 0.0 - z - ROAD_FLAT }
+
+// The road as a height field: 4 grid lines across (x from -1.5 by 1 m),
+// rows ROAD_CELL apart along z from the road's end to ROAD_FLAT past the
+// car's start.
+road_field() -> *HeightFieldData {
+    rows = ((ROAD + ROAD_FLAT) / ROAD_CELL) as int + 1
+    cols = 4
+    heights = calloc(rows * cols, 8) as float[]
+    r = 0
+    while r < rows {
+        z = 0.0 - ROAD - ROAD_FLAT + (r as float) * ROAD_CELL
+        h = road_height(along(z))
+        c = 0
+        while c < cols {
+            heights[r * cols + c] = h
+            c = c + 1
+        }
+        r = r + 1
+    }
+    def = height_field.height_field_def()
+    def.heights = heights as ptr
+    def.scale = math.vec3(1.0, 1.0, ROAD_CELL)
+    def.count_x = cols
+    def.count_z = rows
+    def.global_minimum_height = 0.0 - 0.05
+    def.global_maximum_height = 0.05
+    f = height_field.create_height_field(&def)
+    free(heights as ptr)
+    return f
+}
+
+// --- the pitch-plane car ---------------------------------------------------------------------------------------
+
+// The car as a linear pitch-plane model about its rest: the sprung mass's
+// heave z and pitch p (its nose up), the front and rear unsprung masses'
+// heights u and w, each axle's two corners as one. A strut pushes by its
+// stiffness and damping on the wheel's rise past its corner of the body, a
+// tyre by its own on the road's rise past the wheel.
+struct Plane {
+    z: float
+    zv: float
+    p: float
+    pv: float
+    u: float
+    uv: float
+    w: float
+    wv: float
+    accel: float                     // the heave's acceleration, m/s^2
+}
+
+// One step of `h` with the roads under the front and rear wheels at `rf`
+// and `rr`, rising at `rfv` and `rrv`.
+plane_step(q: *Plane, s: *VehicleSpec, a: float, b: float, pitch: float, rf: float, rfv: float, rr: float, rrv: float, h: float) {
+    cf = vehicle.spec_corner(s, 0)
+    cr = vehicle.spec_corner(s, 2)
+    sprung = CAR - 4.0 * UNSPRUNG
+    front = q.z + a * q.p
+    front_v = q.zv + a * q.pv
+    rear = q.z - b * q.p
+    rear_v = q.zv - b * q.pv
+    sf = 2.0 * (cf.spring * (q.u - front) + cf.bump * (q.uv - front_v))
+    sr = 2.0 * (cr.spring * (q.w - rear) + cr.bump * (q.wv - rear_v))
+    tf = 2.0 * (TYRE_K * (rf - q.u) + TYRE_C * (rfv - q.uv))
+    tr = 2.0 * (TYRE_K * (rr - q.w) + TYRE_C * (rrv - q.wv))
+    q.accel = (sf + sr) / sprung
+    q.zv = q.zv + h * q.accel
+    q.pv = q.pv + h * (sf * a - sr * b) / pitch
+    q.uv = q.uv + h * (tf - sf) / (2.0 * UNSPRUNG)
+    q.wv = q.wv + h * (tr - sr) / (2.0 * UNSPRUNG)
+    q.z = q.z + h * q.zv
+    q.p = q.p + h * q.pv
+    q.u = q.u + h * q.uv
+    q.w = q.w + h * q.wv
+}
+
+// --- the checks ------------------------------------------------------------------------------------------------
+
+// At rest on the flat: each tyre's squeeze against its load over its
+// stiffness, the worst share off, and the four loads' sum over the car's
+// weight.
+at_rest() -> (float, float) {
+    r = rig_of(ride_spec(), dynamics.BODY_DYNAMIC, false, COG + 0.01)
+    i = 0
+    while i < 1600 {
+        tick(&r)
+        i = i + 1
+    }
+    worst = 0.0
+    total = 0.0
+    k = 0
+    while k < 4 {
+        w = vehicle.wheel(r.car, k)
+        want = w.load / TYRE_K
+        off = absf(w.deflection / want - 1.0)
+        println("    wheel ${k}: load ${w.load} N, squeezed ${w.deflection * 1000.0} mm against ${want * 1000.0}")
+        if off > worst { worst = off }
+        total = total + w.load
+        k = k + 1
+    }
+    rig_free(&r)
+    return worst, total / (CAR * G)
+}
+
+// The chassis held (kinematic), let settle, then dropped 2 mm: the
+// front-left wheel's strut length over the next second, undamped, its
+// crossings of its own mean timed. Its hop's frequency, Hz, and whether its
+// tyre stayed on the ground throughout.
+const DROP = 0.002
+hop() -> (float, bool) {
+    s = ride_spec()
+    k = 0
+    while k < 4 {
+        c = vehicle.spec_corner(s, k)
+        c.bump = 0.0
+        c.bump_fast = 0.0
+        c.rebound = 0.0
+        c.rebound_fast = 0.0
+        vehicle.set_tyre_ride(s, k, TYRE_K, 0.0, UNSPRUNG)
+        k = k + 1
+    }
+    // Held 0.28 m up: its mounts 0.37 m over the ground, within the struts'
+    // reach (0.39), the wheels settling about 47 mm out of their 60.
+    r = rig_of(s, dynamics.BODY_KINEMATIC, false, 0.28)
+    held = dynamics.body_get_transform(r.body)
+    // Settled with some damping first, then let ring.
+    k = 0
+    while k < 4 {
+        vehicle.set_tyre_ride(s, k, TYRE_K, 2000.0, UNSPRUNG)
+        k = k + 1
+    }
+    i = 0
+    while i < 1600 {
+        tick_held(&r, held)
+        i = i + 1
+    }
+    k = 0
+    while k < 4 {
+        vehicle.set_tyre_ride(s, k, TYRE_K, 0.0, UNSPRUNG)
+        k = k + 1
+    }
+    held.p = math.sub(held.p, math.vec3(0.0, DROP, 0.0))
+    dynamics.body_set_transform(r.body, held.p, held.q)
+    n = 400
+    lengths = calloc(n, 8) as float[]
+    grounded = true
+    i = 0
+    while i < n {
+        tick_held(&r, held)
+        lengths[i] = vehicle.wheel(r.car, 0).length
+        if !vehicle.wheel(r.car, 0).contact { grounded = false }
+        i = i + 1
+    }
+    mean = 0.0
+    i = 0
+    while i < n {
+        mean = mean + lengths[i]
+        i = i + 1
+    }
+    mean = mean / (n as float)
+    first = 0.0 - 1.0
+    last = 0.0
+    crossings = 0
+    i = 1
+    while i < n {
+        a = lengths[i - 1] - mean
+        b = lengths[i] - mean
+        if (a < 0.0 && b >= 0.0) || (a > 0.0 && b <= 0.0) {
+            t = ((i - 1) as float + a / (a - b)) * STEP
+            if first < 0.0 { first = t }
+            last = t
+            crossings = crossings + 1
+        }
+        i = i + 1
+    }
+    free(lengths as ptr)
+    rig_free(&r)
+    if crossings < 3 { return 0.0, grounded }
+    return ((crossings - 1) as float) / (2.0 * (last - first)), grounded
+}
+
+struct Ride {
+    car_rms: float                   // m/s^2, the chassis's vertical acceleration
+    plane_rms: float                 // the pitch-plane car's
+    road_rms: float                  // m, the road's under the front left
+    same: bool                       // restored and stepped on, the same to the bit
+    per_wheel: float                 // ms a wheel a step, the ride's whole step
+}
+
+// Down the road at SPEED, the throttle holding it; the pitch-plane car fed
+// the road under the front and rear wheels as the car meets it.
+ride() -> Ride {
+    r = rig_of(ride_spec(), dynamics.BODY_DYNAMIC, true, COG + 0.01)
+    s = r.spec
+    mounts_f = vehicle.spec_corner(s, 0).mount
+    mounts_r = vehicle.spec_corner(s, 2).mount
+    // The front axle ahead of the centre of mass (-z) by a, the rear
+    // behind it by b.
+    a = 0.0 - mounts_f.z
+    b = mounts_r.z
+    pitch = vehicle.formula_inertia().x
+    // Settled at rest, then set going at SPEED with its wheels rolling.
+    i = 0
+    while i < 800 {
+        tick(&r)
+        i = i + 1
+    }
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - SPEED))
+    q = Plane { z: 0.0, zv: 0.0, p: 0.0, pv: 0.0, u: 0.0, uv: 0.0, w: 0.0, wv: 0.0, accel: 0.0 }
+    was_v = dynamics.body_get_linear_velocity(r.body).y
+    rf_was = 0.0
+    rr_was = 0.0
+    car_sum = 0.0
+    plane_sum = 0.0
+    road_sum = 0.0
+    counted = 0
+    integral = 0.0
+    saved = calloc(vehicle.STATE_FLOATS, 8)
+    saved_xf = dynamics.body_get_transform(r.body)
+    saved_v = math.vec3(0.0, 0.0, 0.0)
+    saved_w = math.vec3(0.0, 0.0, 0.0)
+    replay_from = 0 - 1
+    throttles = calloc(201, 8) as float[]
+    first_y = 0.0
+    spent = 0 as long
+    steps = ((ROAD - 4.0) / SPEED / STEP) as int
+    i = 0
+    while i < steps {
+        // The throttle holds SPEED (a PI governor), the brakes off.
+        err = SPEED - vehicle.speed(r.car)
+        integral = integral + err * STEP
+        throttle = 0.3 * err + 0.2 * integral
+        if throttle < 0.0 { throttle = 0.0 }
+        if throttle > 1.0 { throttle = 1.0 }
+        vehicle.set_throttle(r.car, throttle)
+        if vehicle.gear(r.car) < 5 { vehicle.set_gear(r.car, 5) }
+        if replay_from >= 0 && i - replay_from <= 200 { throttles[i - replay_from] = throttle }
+        if i == steps / 2 {
+            throttles[0] = throttle
+            vehicle.save(r.car, saved)
+            saved_xf = dynamics.body_get_transform(r.body)
+            saved_v = dynamics.body_get_linear_velocity(r.body)
+            saved_w = dynamics.body_get_angular_velocity(r.body)
+            replay_from = i
+        }
+        began = os.now_monotonic_ns()
+        vehicle.step(r.car, STEP)
+        spent = spent + (os.now_monotonic_ns() - began)
+        physics_world.step(r.world, STEP, 1)
+        if i == steps / 2 + 200 { first_y = dynamics.body_get_position(r.body).y }
+        v_now = dynamics.body_get_linear_velocity(r.body).y
+        accel = (v_now - was_v) / STEP
+        was_v = v_now
+        // The road under each axle where the car is now.
+        centre = dynamics.body_get_position(r.body)
+        rf = road_height(along(centre.z - a))
+        rr = road_height(along(centre.z + b))
+        rfv = (rf - rf_was) / STEP
+        rrv = (rr - rr_was) / STEP
+        if i == 0 {
+            rfv = 0.0
+            rrv = 0.0
+        }
+        rf_was = rf
+        rr_was = rr
+        plane_step(&q, s, a, b, pitch, rf, rfv, rr, rrv, STEP)
+        // Counted once the front axle is 20 m onto the road.
+        if along(centre.z - a) > 20.0 {
+            car_sum = car_sum + accel * accel
+            plane_sum = plane_sum + q.accel * q.accel
+            road_sum = road_sum + rf * rf
+            counted = counted + 1
+        }
+        i = i + 1
+    }
+    // Back to the saved state and on again 200 steps: the same body height.
+    same = false
+    if replay_from >= 0 {
+        vehicle.restore(r.car, saved)
+        dynamics.body_set_transform(r.body, saved_xf.p, saved_xf.q)
+        dynamics.body_set_linear_velocity(r.body, saved_v)
+        dynamics.body_set_angular_velocity(r.body, saved_w)
+        i = 0
+        while i <= 200 {
+            vehicle.set_throttle(r.car, throttles[i])
+            vehicle.step(r.car, STEP)
+            physics_world.step(r.world, STEP, 1)
+            i = i + 1
+        }
+        same = dynamics.body_get_position(r.body).y == first_y
+    }
+    free(saved)
+    free(throttles as ptr)
+    rig_free(&r)
+    out = Ride { car_rms: 0.0, plane_rms: 0.0, road_rms: 0.0, same: same, per_wheel: 0.0 }
+    if counted > 0 {
+        out.car_rms = sqrt(car_sum / (counted as float))
+        out.plane_rms = sqrt(plane_sum / (counted as float))
+        out.road_rms = sqrt(road_sum / (counted as float))
+    }
+    if steps > 0 { out.per_wheel = (spent as float) / (steps as float) / 4.0 / 1000000.0 }
+    return out
+}
+
+// --- the load at racing speed, the step a game's against 1 kHz (#1310) ----------------------------------------
+
+const FAST = 70.0                    // m/s, racing speed down the road
+const FAST_GEAR = 7                  // sixth: 8,900 rpm at FAST
+const GAME_STEP = 0.016666666666666666
+const FINE_STEP = 0.001
+const SWING_WITHIN = 0.25
+
+// Down the road at FAST stepped by `h`: the front left tyre's load swing,
+// each `window` seconds' mean load taken as one (a step's load is its
+// sub-steps' mean, so a game's 1/60 s reading is compared with the fine
+// step's own over the same 1/60 s), its rms about a straight line through
+// them (downforce and drag trend it) over their mean, from the front axle
+// 20 m onto the road to 4 m short of its end.
+swing(h: float, window: float) -> (float, float, float) {
+    r = rig_of(ride_spec(), dynamics.BODY_DYNAMIC, true, COG + 0.01)
+    a = 0.0 - vehicle.spec_corner(r.spec, 0).mount.z
+    i = 0
+    settle = (2.0 / h) as int
+    while i < settle {
+        vehicle.step(r.car, h)
+        physics_world.step(r.world, h, 1)
+        i = i + 1
+    }
+    dynamics.body_set_linear_velocity(r.body, math.vec3(0.0, 0.0, 0.0 - FAST))
+    room = ((ROAD / FAST) / h) as int + 2
+    ts = calloc(room, 8) as float[]
+    fs = calloc(room, 8) as float[]
+    air = 0
+    seen = 0
+    each = (window / h + 0.5) as int
+    if each < 1 { each = 1 }
+    n = 0
+    got = 0
+    sum_t = 0.0
+    sum_f = 0.0
+    integral = 0.0
+    i = 0
+    while i < room {
+        err = FAST - vehicle.speed(r.car)
+        integral = integral + err * h
+        throttle = 0.3 * err + 0.2 * integral
+        if throttle < 0.0 { throttle = 0.0 }
+        if throttle > 1.0 { throttle = 1.0 }
+        vehicle.set_throttle(r.car, throttle)
+        if vehicle.gear(r.car) != FAST_GEAR { vehicle.set_gear(r.car, FAST_GEAR) }
+        vehicle.step(r.car, h)
+        physics_world.step(r.world, h, 1)
+        d = along(dynamics.body_get_position(r.body).z - a)
+        if d > ROAD - 4.0 { break }
+        if d > 20.0 {
+            seen = seen + 1
+            if vehicle.wheel(r.car, 0).load <= 0.0 { air = air + 1 }
+            sum_t = sum_t + (i as float) * h
+            sum_f = sum_f + vehicle.wheel(r.car, 0).load
+            got = got + 1
+            if got == each {
+                ts[n] = sum_t / (each as float)
+                fs[n] = sum_f / (each as float)
+                n = n + 1
+                got = 0
+                sum_t = 0.0
+                sum_f = 0.0
+            }
+        }
+        i = i + 1
+    }
+    speed = vehicle.speed(r.car)
+    rig_free(&r)
+    out = spread(ts, fs, n)
+    free(ts as ptr)
+    free(fs as ptr)
+    flying = 0.0
+    if seen > 0 { flying = (air as float) / (seen as float) }
+    return out, flying, speed
+}
+
+// The rms of `fs` about the least-squares line through it over `ts`, over
+// its mean.
+spread(ts: float[], fs: float[], n: int) -> float {
+    if n < 10 { return 0.0 }
+    mt = 0.0
+    mf = 0.0
+    i = 0
+    while i < n {
+        mt = mt + ts[i]
+        mf = mf + fs[i]
+        i = i + 1
+    }
+    mt = mt / (n as float)
+    mf = mf / (n as float)
+    stt = 0.0
+    stf = 0.0
+    i = 0
+    while i < n {
+        stt = stt + (ts[i] - mt) * (ts[i] - mt)
+        stf = stf + (ts[i] - mt) * (fs[i] - mf)
+        i = i + 1
+    }
+    slope = stf / stt
+    sum = 0.0
+    i = 0
+    while i < n {
+        e = fs[i] - (mf + slope * (ts[i] - mt))
+        sum = sum + e * e
+        i = i + 1
+    }
+    return sqrt(sum / (n as float)) / mf
+}
+
+main() {
+    println("tyre_ride: the tyre's spring in the ride (#1301)")
+    road_make()
+
+    worst, carried = at_rest()
+    println("  at rest: a tyre's squeeze off its load over its stiffness by ${worst * 100.0}% at worst; the four carry ${carried * 100.0}% of the car's weight")
+    check("at rest each tyre is squeezed by its load over its stiffness, within 2%", worst < DEFLECTION_WITHIN)
+    check("and the four tyres carry the car's whole weight, within 1%", absf(carried - 1.0) < 0.01)
+
+    formula = vehicle.spec_formula()
+    want = sqrt((TYRE_K + vehicle.spec_corner(formula, 0).spring) / UNSPRUNG) / (2.0 * PI)
+    vehicle.spec_free(formula)
+    hz, grounded = hop()
+    println("  wheel hop: ${hz} Hz against sqrt((k_t + k_s) / m_u) / 2 pi = ${want} Hz, its tyre on the ground throughout: ${grounded}")
+    check("dropped 2 mm, a front wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi, within 5%", grounded && absf(hz / want - 1.0) < HOP_WITHIN)
+
+    rd = ride()
+    println("  class A road at ${SPEED} m/s: the road ${rd.road_rms * 1000.0} mm rms; the chassis ${rd.car_rms} m/s^2 rms against the pitch-plane car's ${rd.plane_rms}")
+    check("on a class A road the chassis's vertical acceleration is the pitch-plane car's, within 10%", rd.plane_rms > 0.0 && absf(rd.car_rms / rd.plane_rms - 1.0) < RIDE_WITHIN)
+    check("a car saved on the road and restored steps on as it did, to the bit", rd.same)
+    println("  cost: ${rd.per_wheel * 1000.0} us a wheel a step (the whole vehicle step over four)")
+
+    game, flew, kept = swing(GAME_STEP, GAME_STEP)
+    fine, fine_flew, _fine_kept = swing(FINE_STEP, GAME_STEP)
+    raw, _raw_flew, _raw_kept = swing(FINE_STEP, FINE_STEP)
+    println("  at ${FAST} m/s on class A: the front left load swings ${game * 100.0}% stepped at 1/60 s against ${fine * 100.0}% at 1 kHz read over the same 1/60 s (${raw * 100.0}% read each ms); its tyre off the road ${flew * 100.0}% of the time (${fine_flew * 100.0}% at 1 kHz), ${kept} m/s at the end")
+    check("stepped at 1/60 s at ${FAST} m/s on class A, the ride holds: the tyre off the road under 2% of the time, the speed held within 5%", flew < 0.02 && kept > 0.95 * FAST)
+    check("and the front tyre's load swings as the 1 kHz step's over the same 1/60 s, within 25%", fine > 0.0 && absf(game / fine - 1.0) < SWING_WITHIN)
+
+    free(g_road_n)
+    free(g_road_a)
+    free(g_road_p)
+    if g_failures == 0 {
+        println("tyre_ride: all checks passed")
+        return
+    }
+    println("tyre_ride: ${g_failures} failure(s)")
+    exit(1)
+}

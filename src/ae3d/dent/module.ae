@@ -48,10 +48,12 @@ import std.heap
 import std.string
 import ae3d.core
 import ae3d.geometry
+import ae3d.noise
+import ae3d.noise (Perlin)
 
 exports (
     ROUND, SHARP, FLAT,
-    impact, impact_local, set_most, set_vertex_most, most,
+    impact, impact_line, impact_local, set_most, set_vertex_most, most, set_folds, folds,
     dented, moved, deepest, offset, reset, save, load, weight
 )
 
@@ -64,6 +66,10 @@ extern floor(x: float) -> float
 const ROUND = 0     // a bowl, (1 - t^2)^2: a barrier's rounded face, a fist
 const SHARP = 1     // a crease, (1 - t)^2: a pole, a wheel's edge, a corner
 const FLAT = 2      // a flat floor to half the radius, rounding up to it: a wall met square
+
+// How far behind an impact's point the metal gives, in depths: a crush of
+// d shortens the CRUSH_ZONE d behind it by d, as crash structures fold.
+const CRUSH_ZONE = 2.5
 
 const MAGIC = 1414415940             // "DENT" read as a little-endian word
 
@@ -86,8 +92,11 @@ struct Dents {
     moved: int                       // how many vertices are off their rest
     stamp: int                       // the impact's mark, for the scratch marks
     shrunk: int                      // a vertex as deep as the deepest drawn back: measure again
+    fold: float                      // the folds' height per metre of crush, 0 for none
+    fold_wave: float                 // the folds' spacing, in the model's units
     rest: int                        // f32[3n] where each vertex was
     normals: int                     // f32[3n] its authored normal
+    outward: int                     // f32[3n] at a shared position: its vertices' normals summed, unit
     faces: int                       // f32[3n] its smoothing group's faces' normal at rest
     offsets: int                     // f32[3n] where it is now, from rest
     limits: int                      // f32[n] its own deepest, 0 for the model's
@@ -182,6 +191,8 @@ state_for(mesh: ptr) -> *Dents {
     at = at + n * 12
     normals = at
     at = at + n * 12
+    outward = at
+    at = at + n * 12
     faces = at
     at = at + n * 12
     offsets = at
@@ -223,6 +234,7 @@ state_for(mesh: ptr) -> *Dents {
     d.origin_z = lo_z
     d.rest = rest
     d.normals = normals
+    d.outward = outward
     d.faces = faces
     d.offsets = offsets
     d.limits = limits
@@ -352,11 +364,35 @@ state_for(mesh: ptr) -> *Dents {
         fill[i] = 0
         i = i + 1
     }
+    // Each shared position's way out: its vertices' normals together, a
+    // hard corner's the diagonal between its faces.
+    ow = f32s(d, outward)
+    i = 0
+    while i < n {
+        s = sh[i]
+        ow[s * 3] = ow[s * 3] + nr[i * 3]
+        ow[s * 3 + 1] = ow[s * 3 + 1] + nr[i * 3 + 1]
+        ow[s * 3 + 2] = ow[s * 3 + 2] + nr[i * 3 + 2]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        if sh[i] == i {
+            l = sqrt((ow[i * 3] * ow[i * 3] + ow[i * 3 + 1] * ow[i * 3 + 1] + ow[i * 3 + 2] * ow[i * 3 + 2]) as float)
+            if l > 0.0 {
+                ow[i * 3] = ((ow[i * 3] as float) / l) as f32
+                ow[i * 3 + 1] = ((ow[i * 3 + 1] as float) / l) as f32
+                ow[i * 3 + 2] = ((ow[i * 3 + 2] as float) / l) as f32
+            }
+        }
+        i = i + 1
+    }
+
     // Each vertex's smoothing group's faces' normal at rest.
     fn_ = f32s(d, faces)
     i = 0
     while i < n {
-        g = face_normal(d, indices, i, r, null)
+        g = face_normal(d, indices, i, r, 3)
         fn_[i * 3] = g.x as f32
         fn_[i * 3 + 1] = g.y as f32
         fn_[i * 3 + 2] = g.z as f32
@@ -392,8 +428,10 @@ cell_of(d: *Dents, x: float, y: float, z: float) -> int {
 
 // The area-weighted normal of vertex v's smoothing group's triangles at its
 // position -- those whose corner there has v's authored normal -- from the
-// positions `r` plus `off` (null: rest), unit length; zero where it has none.
-face_normal(d: *Dents, indices: int[], v: int, r: f32[], off: f32[]) -> Vec3 {
+// positions in `pos`, vertex i's at i * stride (the rest, or the mesh's own
+// vertices, which a press has already placed: its folds are not worked out
+// again for every face around), unit length; zero where it has none.
+face_normal(d: *Dents, indices: int[], v: int, pos: f32[], stride: int) -> Vec3 {
     fs = ints(d, d.face_starts)
     fi = ints(d, d.face_items)
     sh = ints(d, d.shared)
@@ -407,9 +445,9 @@ face_normal(d: *Dents, indices: int[], v: int, r: f32[], off: f32[]) -> Vec3 {
         if sh[corner] != s { corner = indices[tri * 3 + 1] }
         if sh[corner] != s { corner = indices[tri * 3 + 2] }
         if smooth_with(nr, corner, v) {
-            a = at(indices[tri * 3], r, off)
-            b = at(indices[tri * 3 + 1], r, off)
-            c = at(indices[tri * 3 + 2], r, off)
+            a = point_at(pos, stride, indices[tri * 3])
+            b = point_at(pos, stride, indices[tri * 3 + 1])
+            c = point_at(pos, stride, indices[tri * 3 + 2])
             sum = core.v3_add(sum, core.v3_cross(core.v3_sub(b, a), core.v3_sub(c, a)))
         }
         j = j + 1
@@ -428,8 +466,112 @@ smooth_with(nr: f32[], a: int, b: int) -> bool {
     return c > 0.99985
 }
 
-// Vertex v where the mesh has it: its rest plus its offset, summed in single
-// precision as the mesh holds it.
+// Vertex v's position in `pos`, its floats from v * stride.
+point_at(pos: f32[], stride: int, v: int) -> Vec3 {
+    k = v * stride
+    return core.vec3(pos[k] as float, pos[k + 1] as float, pos[k + 2] as float)
+}
+
+// --- folds ----------------------------------------------------------------------------
+//
+// Sheet metal crushed far does not stay smooth: it buckles. A crushed
+// vertex is moved on from its offset by folds whose height grows with how
+// far it was crushed, up to a fold's spacing, and then holds: across the
+// crush, out along the way its position faces (a side panel bowing out and
+// rippling, more out than in, as the metal pushed back has somewhere to go),
+// and along the crush, half as much (the front crinkling). The pattern is a
+// noise over the rest positions at the folds' spacing, fixed for the mesh,
+// so a vertex's folds follow from its offset alone: the same crush, the same
+// folds, saved and loaded and cloned alike, the same at a seam's two sides.
+
+var g_folds: ptr = null
+
+fold_noise() -> *Perlin {
+    if g_folds == null { g_folds = noise.perlin_new(1255 as long) as ptr }
+    return g_folds as *Perlin
+}
+
+clamp1(x: float) -> float {
+    if x > 1.0 { return 1.0 }
+    if x < 0.0 - 1.0 { return 0.0 - 1.0 }
+    return x
+}
+
+// Vertex v where its offset and its folds put it.
+shaped(d: *Dents, v: int, r: f32[], off: f32[]) -> Vec3 {
+    base = at(v, r, off)
+    if d.fold <= 0.0 || d.fold_wave <= 0.0 { return base }
+    ox = off[v * 3] as float
+    oy = off[v * 3 + 1] as float
+    oz = off[v * 3 + 2] as float
+    l = sqrt(ox * ox + oy * oy + oz * oz)
+    if l <= 0.0 { return base }
+    crushed = l
+    if crushed > d.fold_wave { crushed = d.fold_wave }
+    height = d.fold * crushed
+    u = core.vec3(ox / l, oy / l, oz / l)
+    ow = f32s(d, d.outward)
+    s = (ints(d, d.shared))[v]
+    way = core.vec3(ow[s * 3] as float, ow[s * 3 + 1] as float, ow[s * 3 + 2] as float)
+    across = core.v3_sub(way, core.v3_mul(u, core.v3_dot(way, u)))
+    k = 1.0 / d.fold_wave
+    px = (r[v * 3] as float) * k
+    py = (r[v * 3 + 1] as float) * k
+    pz = (r[v * 3 + 2] as float) * k
+    pn = fold_noise()
+    // Bands across the crush, an accordion's, wandering as real buckles do;
+    // the face met crinkling over them.
+    band = (px * u.x + py * u.y + pz * u.z) * core.TWO_PI + 2.5 * noise.noise3(pn, px * 0.5, py * 0.5, pz * 0.5)
+    out = clamp1(0.35 + 1.3 * core.sin_of(band))
+    along = clamp1(1.6 * noise.noise3(pn, px + 17.31, py + 5.17, pz + 11.73))
+    return core.v3_add(base, core.v3_add(core.v3_mul(across, height * out), core.v3_mul(u, height * 0.5 * along)))
+}
+
+// Folds on the model's crushed metal: `height` metres of fold per metre of
+// crush, at `spacing` (0 for none). Its dents are shaped again at once.
+set_folds(m: *Model, height: float, spacing: float) {
+    d = dents_of(m)
+    if d == null { return }
+    d.fold = height
+    d.fold_wave = spacing
+    reshape(d, m.mesh)
+    sd = shadow_dents_of(m)
+    if sd != null {
+        sd.fold = height
+        sd.fold_wave = spacing
+        reshape(sd, m.shadow_mesh)
+    }
+    core.model_recalculate_bounds(m)
+}
+
+folds(m: *Model) -> (float, float) {
+    if m == null || m.dents == null { return 0.0, 0.0 }
+    d = m.dents as *Dents
+    return d.fold, d.fold_wave
+}
+
+// Every moved vertex placed again, and the normals around them.
+reshape(d: *Dents, mesh: ptr) {
+    r = f32s(d, d.rest)
+    off = f32s(d, d.offsets)
+    ring = ints(d, d.ring)
+    d.stamp = d.stamp + 1
+    count = 0
+    v = 0
+    while v < d.vertices {
+        if off[v * 3] != (0.0 as f32) || off[v * 3 + 1] != (0.0 as f32) || off[v * 3 + 2] != (0.0 as f32) {
+            p = shaped(d, v, r, off)
+            geometry.mesh_set_pos(mesh, v, p.x, p.y, p.z)
+            ring[count] = v
+            count = count + 1
+        }
+        v = v + 1
+    }
+    turn_normals(d, mesh, count)
+}
+
+// Vertex v at its rest plus its offset, summed in single precision as the
+// mesh holds it.
 at(v: int, r: f32[], off: f32[]) -> Vec3 {
     if off == null { return core.vec3(r[v * 3] as float, r[v * 3 + 1] as float, r[v * 3 + 2] as float) }
     return core.vec3((r[v * 3] + off[v * 3]) as float, (r[v * 3 + 1] + off[v * 3 + 1]) as float,
@@ -478,6 +620,9 @@ struct Press {
     sz: float
     radius: float
     profile: int
+    ax: float                        // half the presser's line, model units; zero for a point
+    ay: float
+    az: float
 }
 
 // An impact at `point` in the world, pushing along `direction` by `depth`
@@ -493,7 +638,26 @@ impact(m: *Model, point: Vec3, direction: Vec3, depth: float, radius: float, pro
     rel = core.quat_apply(back, core.v3_sub(point, m.world_position))
     push = core.quat_apply(back, core.v3_mul(core.v3_normalize(direction), depth))
     p = Press { px: rel.x / s.x, py: rel.y / s.y, pz: rel.z / s.z, dx: push.x / s.x, dy: push.y / s.y, dz: push.z / s.z,
-                sx: abs(s.x), sy: abs(s.y), sz: abs(s.z), radius: radius, profile: profile }
+                sx: abs(s.x), sy: abs(s.y), sz: abs(s.z), radius: radius, profile: profile, ax: 0.0, ay: 0.0, az: 0.0 }
+    return press_model(m, &p)
+}
+
+// An impact along a line, from `a` to `b` in the world: what a pole, a
+// kerb's edge, a barrier's rail or another car's sill presses, a crease its
+// length rather than a bowl. Each vertex's distance is to the nearest point
+// of the line; the rest is as impact.
+impact_line(m: *Model, a: Vec3, b: Vec3, direction: Vec3, depth: float, radius: float, profile: int) -> int {
+    if m == null || radius <= 0.0 || depth == 0.0 { return 0 }
+    back = core.quat_conjugate(m.world_rotation)
+    s = m.world_scale
+    if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 { return 0 }
+    mid = core.v3_mul(core.v3_add(a, b), 0.5)
+    rel = core.quat_apply(back, core.v3_sub(mid, m.world_position))
+    half = core.quat_apply(back, core.v3_mul(core.v3_sub(b, a), 0.5))
+    push = core.quat_apply(back, core.v3_mul(core.v3_normalize(direction), depth))
+    p = Press { px: rel.x / s.x, py: rel.y / s.y, pz: rel.z / s.z, dx: push.x / s.x, dy: push.y / s.y, dz: push.z / s.z,
+                sx: abs(s.x), sy: abs(s.y), sz: abs(s.z), radius: radius, profile: profile,
+                ax: half.x / s.x, ay: half.y / s.y, az: half.z / s.z }
     return press_model(m, &p)
 }
 
@@ -503,7 +667,7 @@ impact_local(m: *Model, point: Vec3, direction: Vec3, depth: float, radius: floa
     if m == null || radius <= 0.0 || depth == 0.0 { return 0 }
     push = core.v3_mul(core.v3_normalize(direction), depth)
     p = Press { px: point.x, py: point.y, pz: point.z, dx: push.x, dy: push.y, dz: push.z,
-                sx: 1.0, sy: 1.0, sz: 1.0, radius: radius, profile: profile }
+                sx: 1.0, sy: 1.0, sz: 1.0, radius: radius, profile: profile, ax: 0.0, ay: 0.0, az: 0.0 }
     return press_model(m, &p)
 }
 
@@ -537,13 +701,15 @@ press(d: *Dents, mesh: ptr, p: *Press) -> int {
     narrow = p.sx
     if p.sy < narrow { narrow = p.sy }
     if p.sz < narrow { narrow = p.sz }
-    reach = p.radius / narrow + d.deepest
-    x0 = cell_index(d, p.px - reach, d.origin_x, d.cells_x)
-    x1 = cell_index(d, p.px + reach, d.origin_x, d.cells_x)
-    y0 = cell_index(d, p.py - reach, d.origin_y, d.cells_y)
-    y1 = cell_index(d, p.py + reach, d.origin_y, d.cells_y)
-    z0 = cell_index(d, p.pz - reach, d.origin_z, d.cells_z)
-    z1 = cell_index(d, p.pz + reach, d.origin_z, d.cells_z)
+    reach = (p.radius + depth_of(p) * CRUSH_ZONE) / narrow + d.deepest
+    // Folds move a vertex on from its offset by at most its fold's height.
+    reach = reach + d.fold * d.fold_wave
+    x0 = cell_index(d, p.px - abs(p.ax) - reach, d.origin_x, d.cells_x)
+    x1 = cell_index(d, p.px + abs(p.ax) + reach, d.origin_x, d.cells_x)
+    y0 = cell_index(d, p.py - abs(p.ay) - reach, d.origin_y, d.cells_y)
+    y1 = cell_index(d, p.py + abs(p.ay) + reach, d.origin_y, d.cells_y)
+    z0 = cell_index(d, p.pz - abs(p.az) - reach, d.origin_z, d.cells_z)
+    z1 = cell_index(d, p.pz + abs(p.az) + reach, d.origin_z, d.cells_z)
     // A vertex in reach of an impact past the grid's last cell is in it.
     count = 0
     ring = ints(d, d.ring)
@@ -576,8 +742,8 @@ press(d: *Dents, mesh: ptr, p: *Press) -> int {
     i = 0
     while i < count {
         v = ring[i]
-        geometry.mesh_set_pos(mesh, v, (r[v * 3] + off[v * 3]) as float, (r[v * 3 + 1] + off[v * 3 + 1]) as float,
-                              (r[v * 3 + 2] + off[v * 3 + 2]) as float)
+        q = shaped(d, v, r, off)
+        geometry.mesh_set_pos(mesh, v, q.x, q.y, q.z)
         i = i + 1
     }
     if d.shrunk != 0 { tally(d) }
@@ -585,17 +751,56 @@ press(d: *Dents, mesh: ptr, p: *Press) -> int {
     return count
 }
 
+// The impact's depth in metres.
+depth_of(p: *Press) -> float {
+    x = p.dx * p.sx
+    y = p.dy * p.sy
+    z = p.dz * p.sz
+    return sqrt(x * x + y * y + z * z)
+}
+
 // One vertex pushed by the impact, capped; whether it moved.
 push_vertex(d: *Dents, p: *Press, v: int, r: f32[], off: f32[], lim: f32[]) -> bool {
     ox = off[v * 3] as float
     oy = off[v * 3 + 1] as float
     oz = off[v * 3 + 2] as float
-    // Where it is now, from the impact, in metres.
+    // Where it is now from the impact, in metres: how far behind the point
+    // along the push, and how far from it -- or from its line -- across.
     ax = ((r[v * 3] as float) + ox - p.px) * p.sx
     ay = ((r[v * 3 + 1] as float) + oy - p.py) * p.sy
     az = ((r[v * 3 + 2] as float) + oz - p.pz) * p.sz
+    ux = p.dx * p.sx
+    uy = p.dy * p.sy
+    uz = p.dz * p.sz
+    depth = sqrt(ux * ux + uy * uy + uz * uz)
+    if depth <= 0.0 { return false }
+    ux = ux / depth
+    uy = uy / depth
+    uz = uz / depth
+    behind = ax * ux + ay * uy + az * uz
+    ax = ax - ux * behind
+    ay = ay - uy * behind
+    az = az - uz * behind
+    lx = p.ax * p.sx
+    ly = p.ay * p.sy
+    lz = p.az * p.sz
+    ll = lx * lx + ly * ly + lz * lz
+    if ll > 0.0 {
+        t = (ax * lx + ay * ly + az * lz) / ll
+        if t > 1.0 { t = 1.0 }
+        if t < 0.0 - 1.0 { t = 0.0 - 1.0 }
+        ax = ax - lx * t
+        ay = ay - ly * t
+        az = az - lz * t
+    }
     dist = sqrt(ax * ax + ay * ay + az * az)
-    w = weight(p.profile, dist / p.radius)
+    // The presser's face goes `depth` past the point. What stands proud of
+    // the point is pressed flat against it; behind it, the metal gives over
+    // a crush zone CRUSH_ZONE times the depth, compressed into it (where the
+    // folds stand), nothing past it.
+    along = (depth - behind) / depth
+    if behind > 0.0 { along = 1.0 - behind / (CRUSH_ZONE * depth) }
+    w = weight(p.profile, dist / p.radius) * along
     if w <= 0.0 { return false }
     nx = ox + p.dx * w
     ny = oy + p.dy * w
@@ -696,18 +901,20 @@ turn_normals(d: *Dents, mesh: ptr, count: int) {
         }
         i = i + 1
     }
+    // The moved vertices are in the mesh where the press put them, and the
+    // rest where they were: the faces' normals read their corners there.
+    placed = geometry.mesh_vertex_data(mesh) as f32[]
     i = 0
     while i < found {
-        turn_position(d, mesh, indices, positions[i])
+        turn_position(d, mesh, indices, placed, positions[i])
         i = i + 1
     }
 }
 
 // Every vertex at shared position `s`: its authored normal turned from its
-// smoothing group's faces' rest normal to their normal now.
-turn_position(d: *Dents, mesh: ptr, indices: int[], s: int) {
-    r = f32s(d, d.rest)
-    off = f32s(d, d.offsets)
+// smoothing group's faces' rest normal to their normal now, the mesh's
+// vertices `placed` as they are.
+turn_position(d: *Dents, mesh: ptr, indices: int[], placed: f32[], s: int) {
     fr = f32s(d, d.faces)
     nr = f32s(d, d.normals)
     ms = ints(d, d.member_starts)
@@ -716,7 +923,7 @@ turn_position(d: *Dents, mesh: ptr, indices: int[], s: int) {
     while j < ms[s + 1] {
         v = mb[j]
         was = core.vec3(fr[v * 3] as float, fr[v * 3 + 1] as float, fr[v * 3 + 2] as float)
-        turn = turn_between(was, face_normal(d, indices, v, r, off))
+        turn = turn_between(was, face_normal(d, indices, v, placed, geometry.VERTEX_FLOATS))
         authored = core.vec3(nr[v * 3] as float, nr[v * 3 + 1] as float, nr[v * 3 + 2] as float)
         n = core.v3_normalize(core.quat_apply(turn, authored))
         geometry.mesh_set_normal(mesh, v, n.x, n.y, n.z)
@@ -939,8 +1146,8 @@ read_section(d: *Dents, mesh: ptr, data: ptr, at: int) {
         off[v * 3] = f[at + 3 + k * 4]
         off[v * 3 + 1] = f[at + 4 + k * 4]
         off[v * 3 + 2] = f[at + 5 + k * 4]
-        geometry.mesh_set_pos(mesh, v, (r[v * 3] + off[v * 3]) as float, (r[v * 3 + 1] + off[v * 3 + 1]) as float,
-                              (r[v * 3 + 2] + off[v * 3 + 2]) as float)
+        p = shaped(d, v, r, off)
+        geometry.mesh_set_pos(mesh, v, p.x, p.y, p.z)
         ring[k] = v
         k = k + 1
     }
