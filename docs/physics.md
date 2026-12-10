@@ -663,7 +663,9 @@ crumple.on_crush(c, heard, game)            // each press: what struck, where, h
   over its crush. `set_crush_length(c, length, behind)` crushes `length`
   metres at the crush force, then gives at `behind` newtons, the stiffer
   member it is mounted on (a car's survival cell), so a fast crash's rest
-  buys little more depth; `set_curve(c, depths, forces, n)` takes a whole
+  buys little more depth; `behind` of 0 is a rigid stop, crushed to its
+  length and no further, the rest of the crash left to the contact;
+  `set_curve(c, depths, forces, n)` takes a whole
   piecewise force-deflection curve (Kamal's lumped model). A press goes on
   along the curve from the crush already taken at its spot, kept in the
   body's own space (`crushed_at`): the depth whose integral of the curve is
