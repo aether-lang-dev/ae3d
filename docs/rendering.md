@@ -24,7 +24,13 @@ The feature list in full, with the reasoning behind each. The [README](../README
   horizon the key light is the moon, across the sky on the sun's arc, and
   the night is lit and shadowed from above; the sky stays the hour's whatever
   the key light is, with the stars and the moon's disc over it at night
-  (#526). A light's back fill, the light it lends the side turned from it,
+  (#526). The sun's disc is the sun's size (the one `engine_set_sun_size`
+  gives the rays' shadows, else the real 0.53 degrees) and the moon's its
+  0.52, each drawn as radiance, not as the sky's shown colour: the light it
+  gives over the solid angle it fills, the sun's darkened toward its limb,
+  at most 512 a channel, so with bloom on it glares (#1395). Drawn as shown
+  colour it was clamped to the frame's white, a flat coin 2.8 to 4.3
+  degrees across. A light's back fill, the light it lends the side turned from it,
   is never shadowed: under the sun's map, cast up through the ground, it
   had been a night's whole light, and a shadow took a third of it.
 - **Ground that holds up to the horizon (#737).** Scene textures filter
@@ -1009,7 +1015,7 @@ street's.
 The sun has a size: `engine_set_sun_size(e, degrees)`, the angle its
 disc subtends (`AE3D_SUN_SIZE=n` in tenths of a degree; the real sun is
 about half a degree, and zero, the default, is a point sun and a hard
-edge). With a size, a lit pixel traces four rays into the cone the disc
+edge). The sky draws its disc that size, the real sun's where none is set. With a size, a lit pixel traces four rays into the cone the disc
 subtends, on a spiral turned by a per-pixel noise and by the frame's
 jitter, and takes the blocked share: a shadow sharp where it meets what
 casts it and soft where the caster stands far off, the way shadows are,
