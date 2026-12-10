@@ -204,7 +204,7 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 10, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 11, in the module's
 header): the eye's view and lens, its tone mapping (none, three.js's
 NeutralToneMapping or its ACESFilmicToneMapping) and fog (its Fog or
 FogExp2), the lights
@@ -313,6 +313,19 @@ standard material can name an environment of its own (three.js's
 material.envMap, which WebGLCubeUVMaps makes a PMREM), with its
 envMapIntensity and envMapRotation, taken in the scene's environment's
 place.
+
+Version 11 takes a Lambert's or Phong's own envMap, which three.js reads as
+it is, not as a PMREM: a draw of the Lambert or Phong material names a
+plain cube of a cube texture as its environment, with its mapping
+(three.js's CubeReflectionMapping or CubeRefractionMapping), combine
+(MultiplyOperation, MixOperation or AddOperation), reflectivity and
+refractionRatio, and its envMapRotation less the turn round of x a
+CubeTexture is given (the plain cube has it). As three.js's
+envmap_fragment does, the view's direction to the pixel is reflected about
+its normal or refracted through it, read from the cube at the level the
+pixel's footprint asks, and combined with the material's outgoing light
+(the cube's colour times it, mixed in at the reflectivity, or added at
+it). The draw is not lit by it, nor by the scene's environment.
 
 A host cannot send shader text: a batch names one of ae3d's own pairs.
 Material 5 is the one ShaderMaterial ae3d has a copy of, that example's
