@@ -219,7 +219,12 @@ it drives, named `<animation>:<node>`, STEP, LINEAR and CUBICSPLINE alike.
 Images embedded in a `.glb`'s buffer views or written as base64 `data:` URIs
 are decoded (by what the bytes are: PNG, JPEG, TGA, BMP) and registered under
 `<file>#image<n>`, a name any texture path resolves; a buffer may be a
-`data:` URI too. A sparse accessor (#868) is made whole as it is opened, the
+`data:` URI too. A file's images decode together over the engine's job pool
+(#1378), before its materials ask for them, so a load costs about its
+slowest image rather than the sum: a pine of a 2048² PNG atlas and six 1k
+JPEGs from 200 ms to 121 ms on 24 threads. Images beside a `.gltf` decode
+over the pool too (`core.preload_images`). Decoding across files loaded
+together, and GPU-compressed textures, are #1385. A sparse accessor (#868) is made whole as it is opened, the
 base values (zeros with no buffer view) with the sparse elements written over
 them, so positions, normals, UVs and indices alike come out substituted; one
 that names an element it lacks is refused whole, with a warning. Morph
