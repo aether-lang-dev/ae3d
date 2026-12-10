@@ -204,7 +204,7 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 12, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 13, in the module's
 header): the eye's view and lens, its tone mapping (none, three.js's
 NeutralToneMapping or its ACESFilmicToneMapping) and fog (its Fog or
 FogExp2), the lights
@@ -343,6 +343,31 @@ direction the eye's own, (0, 0, 1), everywhere (its isOrthographic).
 A texture's flags carry its anisotropy too (bits 16 to 20, three.js's
 texture.anisotropy, at most 16): a mipmapped 2D texture is filtered across
 that many texels at a slant, capped at the context's most.
+
+Version 13 takes three.js's MeshPhysicalMaterial (material 7) with its
+clearcoat, sheen and specular layers: draws grow to 166 words, the last 56
+the physical material's (all 0 for any other). Its maps (the clearcoat's,
+its roughness's and its normal map, the sheen's colour and roughness maps,
+the specular's intensity and colour maps) are each read from one of four
+slots a draw names, a texture and its uv matrix each, the maps of one
+texture and one matrix (a glTF's) sharing one; it draws with a pixel shader
+of its own (`batchmaterials.physical_pixel`, beside the lit vertex shader),
+whose sixteen samplers are the standard's but for a spot light's projected
+map, which does not reach a physical draw, and the four slots. As three.js's
+meshphysical.glsl.js does: the specular colour from the index of refraction,
+specularColor and specularIntensity, and F90 the intensity mixed to 1 by
+the metalness; the clearcoat's GGX on each light and its EnvironmentBRDF on
+the ambient, hemisphere and environment's radiance along its own normal (its
+normal map in a frame of its own uv) at its own roughness, over the rest
+times one less its Fresnel; the sheen's Charlie BRDF on each light and its
+IBLSheenBRDF on the irradiance, the light below it scaled by their energy
+compensation. The transmission's words (transmission, its map, thickness,
+its map, attenuation distance and colour) are in the layout and refused
+unless 0: ae3d does not draw a transmission pass yet. A texture can be a
+cube of pixels (a CubeTexture of DataTextures, HDRCubeTextureLoader's:
+six square faces of RGBA bytes or half floats, flipY false), and a cube
+texture read without mipmaps (three.js's LinearFilter with
+generateMipmaps false) has a plain cube of its first level alone.
 
 A host cannot send shader text: a batch names one of ae3d's own pairs.
 Material 5 is the one ShaderMaterial ae3d has a copy of, that example's

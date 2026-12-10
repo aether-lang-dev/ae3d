@@ -64,13 +64,13 @@
 
 import std.quote
 import ae3d.gpu (GpuShader, vertex, fragment)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, sqrt, exp2, pow, splat3,
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, mul, xyz, normalize, dot, clamp, max, min, min_v3, sqrt, exp2, pow, splat3,
                        texture_lod, texture, texel_fetch, texel_fetch_lod, floor, fract, step, smoothstep, cos, sin, length_v3, frag_coord, clamp_v2, reflect, mix_v3,
                        abs, abs_v3, cross, discard, m4_col, mul_m3, log, log2, exp, dfdx_v2, dfdy_v2, dfdx_v3, dfdy_v3, inversesqrt, max_v3,
                        atan2, asin)
 import ae3d.shaders.skyprobe (radical_inverse)
 
-exports (BatchVertex, NormalVaryings, LitVaryings, BasicVaryings, SkyVaryings, DepthVaryings, PassVaryings, normal_vertex, normal_pixel, lit_vertex, lit_pixel,
+exports (BatchVertex, NormalVaryings, LitVaryings, BasicVaryings, SkyVaryings, DepthVaryings, PassVaryings, normal_vertex, normal_pixel, lit_vertex, lit_pixel, physical_pixel,
          basic_vertex, basic_pixel, sky_vertex, sky_pixel, depth_vertex, depth_pixel, pass_vertex, env_blur_pixel, env_ggx_pixel, env_integrate_pixel,
          env_equirect_pixel, env_cubemap_pixel, background_vertex, background_pixel, point_vertex, layer_pixel)
 
@@ -1479,6 +1479,362 @@ lit_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: ve
         if ec.x > 0.5 {
             lit = batch_env_combine(lit, v * (0.0 - 1.0), n, ec, et0, et1, et2, envmap, env.w, env.z)
         }
+        return vec4(batch_output(lit, tone, fog, fog_colour, 0.0 - p.z), alpha)
+    }
+}
+
+// --- three.js's MeshPhysicalMaterial (version 13) --------------------------
+
+// three.js's F_Schlick with its f90 (batch_fresnel's is 1).
+@quotable
+batch_fresnel90(f0: vec3, f90: float, dot_vh: float) -> vec3 {
+    fresnel = exp2((0.0 - 5.55473 * dot_vh - 6.98316) * dot_vh)
+    return f0 * (1.0 - fresnel) + splat3(f90 * fresnel)
+}
+
+// GGX's V times D at roughness `rough` (three.js's V_GGX_SmithCorrelated
+// and D_GGX, alpha the roughness squared), `l` toward the light.
+@quotable
+batch_ggx_vd(n: vec3, v: vec3, l: vec3, rough: float) -> float {
+    dot_nl = clamp(dot(n, l), 0.0, 1.0)
+    dot_nv = clamp(dot(n, v), 0.0, 1.0)
+    h = normalize(l + v)
+    dot_nh = clamp(dot(n, h), 0.0, 1.0)
+    alpha = rough * rough
+    a2 = alpha * alpha
+    gv = dot_nl * sqrt(a2 + (1.0 - a2) * dot_nv * dot_nv)
+    gl = dot_nv * sqrt(a2 + (1.0 - a2) * dot_nl * dot_nl)
+    vis = 0.5 / max(gv + gl, 0.000001)
+    den = dot_nh * dot_nh * (a2 - 1.0) + 1.0
+    return vis * (0.3183098861837907 * a2 / (den * den))
+}
+
+// three.js's IBLSheenBRDF: the Charlie sheen's albedo at `dot_nv`, a curve
+// fit (Estevez and Kulla).
+@quotable
+batch_sheen_albedo(dot_nv: float, rough: float) -> float {
+    r2 = rough * rough
+    rinv = 1.0 / (rough + 0.1)
+    a = 0.0 - 1.9362 + 1.0678 * rough + 0.4573 * r2 - 0.8469 * rinv
+    b = 0.0 - 0.6014 + 0.5538 * rough - 0.467 * r2 - 0.1255 * rinv
+    return clamp(exp(a * dot_nv + b), 0.0, 1.0)
+}
+
+// three.js's BRDF_Sheen: `sheen` its colour (xyz) and roughness (w),
+// D_Charlie times V_Neubelt.
+@quotable
+batch_sheen_brdf(n: vec3, v: vec3, l: vec3, sheen: vec4) -> vec3 {
+    h = normalize(l + v)
+    dot_nl = clamp(dot(n, l), 0.0, 1.0)
+    dot_nv = clamp(dot(n, v), 0.0, 1.0)
+    dot_nh = clamp(dot(n, h), 0.0, 1.0)
+    alpha = sheen.w * sheen.w
+    inv = 1.0 / alpha
+    sin2h = max(1.0 - dot_nh * dot_nh, 0.0078125)
+    d = (2.0 + inv) * pow(sin2h, inv * 0.5) / 6.283185307179586
+    vis = clamp(1.0 / (4.0 * (dot_nl + dot_nv - dot_nl * dot_nv)), 0.0, 1.0)
+    return xyz(sheen) * (d * vis)
+}
+
+// The largest of a colour's three (three.js's max3).
+@quotable
+batch_max3(c: vec3) -> float {
+    return max(max(c.x, c.y), c.z)
+}
+
+// One light's share at a point for the physical material: three.js's
+// RE_Direct_Physical, `l` toward the light (a unit vector) and `light` its
+// colour as it arrives, in the eye's space; `diffuse` the diffuse
+// contribution, `f0` the specular colour blended by the metalness
+// (specularColorBlended), `spec` the specular colour (specularColor, from
+// the ior, specularColor and specularIntensity), `f90` specularF90, `comp`
+// the multiple-scattering make-up, `rough` the roughness; `sheen` the sheen's
+// colour (xyz, black for none) and roughness (w): its BRDF_Sheen on the
+// light's irradiance, then the irradiance scaled by its energy compensation.
+// The clearcoat's own is batch_clearcoat_direct.
+@quotable
+batch_physical_direct(n: vec3, v: vec3, l: vec3, light: vec3, diffuse: vec3, f0: vec3, spec: vec3, f90: float, comp: vec3,
+                      rough: float, sheen: vec4) -> vec3 {
+    dot_nl = clamp(dot(n, l), 0.0, 1.0)
+    h = normalize(l + v)
+    dot_vh = clamp(dot(v, h), 0.0, 1.0)
+    irradiance = light * dot_nl
+    sheen_light = splat3(0.0)
+    if batch_max3(xyz(sheen)) > 0.0 {
+        sheen_light = irradiance * batch_sheen_brdf(n, v, l, sheen)
+        albedo_v = batch_sheen_albedo(clamp(dot(n, v), 0.0, 1.0), sheen.w)
+        albedo_l = batch_sheen_albedo(dot_nl, sheen.w)
+        irradiance = irradiance * (1.0 - batch_max3(xyz(sheen)) * max(albedo_v, albedo_l))
+    }
+    specular = irradiance * batch_fresnel90(f0, f90, dot_vh) * batch_ggx_vd(n, v, l, rough) * comp
+    physical = irradiance * diffuse * 0.3183098861837907 * (splat3(1.0) - batch_fresnel90(spec, f90, dot_vh))
+    return specular + physical + sheen_light
+}
+
+// One light's share of the clearcoat (three.js's RE_Direct_Physical's
+// USE_CLEARCOAT): the light's irradiance on the clearcoat's normal `ccn`
+// times BRDF_GGX_Clearcoat (F0 0.04, F90 1, its roughness `ccr`).
+@quotable
+batch_clearcoat_direct(ccn: vec3, v: vec3, l: vec3, light: vec3, ccr: float) -> vec3 {
+    dot_nl = clamp(dot(ccn, l), 0.0, 1.0)
+    h = normalize(l + v)
+    dot_vh = clamp(dot(v, h), 0.0, 1.0)
+    return light * dot_nl * batch_fresnel90(splat3(0.04), 1.0, dot_vh) * batch_ggx_vd(ccn, v, l, ccr)
+}
+
+// A physical map's texel: slot `k`'s (1 to 4: `s0`..`s3`, each its texture
+// read through its own uv matrix), or white for `k` 0 (no map).
+@quotable
+batch_slot_texel(k: float, s0: vec4, s1: vec4, s2: vec4, s3: vec4) -> vec4 {
+    if k < 0.5 {
+        return vec4(vec3(1.0, 1.0, 1.0), 1.0)
+    }
+    if k < 1.5 {
+        return s0
+    }
+    if k < 2.5 {
+        return s1
+    }
+    if k < 3.5 {
+        return s2
+    }
+    return s3
+}
+
+// Slot `k`'s uv (1 to 4), for a map whose frame is made from its uv's
+// derivatives (the clearcoat normal map).
+@quotable
+batch_slot_uv(k: float, u0: vec2, u1: vec2, u2: vec2, u3: vec2) -> vec2 {
+    if k < 1.5 {
+        return u0
+    }
+    if k < 2.5 {
+        return u1
+    }
+    if k < 3.5 {
+        return u2
+    }
+    return u3
+}
+
+// three.js's MeshPhysicalMaterial (meshphysical.glsl.js, with PHYSICAL:
+// IOR and USE_SPECULAR), its own pair's pixel shader: everything lit_pixel
+// does for the standard (its maps, lights, shadows, environment, occlusion,
+// output step and the same uniforms by the same names), but no spot
+// light's projected map (`smap0`, `smap1`: this pair's units are spent on
+// the physical maps), and on top, as lights_physical_fragment,
+// lights_physical_pars_fragment and meshphysical's main have it:
+//   - the specular colour from the index of refraction: `spec.xyz`
+//     specularColor and `spec.w` specularIntensity (times their maps'
+//     colour and alpha, slots `spec_maps.y` and `spec_maps.x`), `spec_maps.z`
+//     the ior: material.specularColor min(((ior - 1) / (ior + 1))^2 times
+//     the colour, 1) times the intensity, specularF90 the intensity mixed
+//     to 1 by the metalness;
+//   - the clearcoat (`cc`: clearcoat, clearcoatRoughness, its map's slot
+//     (red) and its roughness map's slot (green); `ccn`: its normal map's
+//     slot, its normalScale): its normal the unperturbed normal, or its
+//     normal map in the frame getTangentFrame makes from its own uv; its
+//     roughness at least 0.045 plus the geometry's, at most 1; each light's
+//     BRDF_GGX_Clearcoat on it, and the ambient, hemisphere and
+//     environment's radiance along its bent reflection times
+//     EnvironmentBRDF (F0 0.04, F90 1) (lights_fragment_maps), occluded by
+//     computeSpecularOcclusion; the outgoing light times 1 less the
+//     clearcoat times its Fresnel, plus the clearcoat's light times the
+//     clearcoat;
+//   - the sheen (`sheen`: sheenColor times sheen, black for none, and
+//     sheenRoughness, held to 0.0001 to 1; their maps' slots `sheen_maps.x`
+//     (colour) and `.y` (alpha)): BRDF_Sheen on each light and the
+//     irradiance times IBLSheenBRDF, each with its energy compensation on
+//     the light below it, added to the outgoing light before the clearcoat.
+// Slots: four textures (`x0`..`x3`), each read through its own uv matrix's
+// rows (`xa0`/`xb0` .. `xa3`/`xb3`) from the mesh's uv, a map naming its
+// slot (1 to 4; 0 none). A pair's samplers take their units in the order
+// the body reads them, and ae3d.batch binds dmap, map, amap, nmap, rmap,
+// mmap, omap, emap, x0, x1, x2, x3, dfg, shadow0, shadow1, envmap: sixteen,
+// the most a context must have.
+physical_pixel(colour: vec3, opacity: float, rough: float, metal: float, emissive: vec3, alpha_test: float, facing: float,
+               ambient: vec3, sky: vec3, ground: vec3, up: vec3,
+               d0: vec3, c0: vec3, d1: vec3, c1: vec3, d2: vec3, c2: vec3, d3: vec3, c3: vec3, dslot: vec4,
+               sp0: vec3, sd0: vec3, sc0: vec3, sa0: vec4, sp1: vec3, sd1: vec3, sc1: vec3, sa1: vec4, sslot: vec4,
+               pp0: vec3, pc0: vec3, pa0: vec4, pp1: vec3, pc1: vec3, pa1: vec4, pp2: vec3, pc2: vec3, pa2: vec4,
+               sh0: vec4, sh1: vec4, size0: vec2, size1: vec2, sk: vec4, pn: vec4, receives: float,
+               fog: vec4, fog_colour: vec3, tone: vec3, env: vec4, et0: vec3, et1: vec3, et2: vec3,
+               nmapped: float, nuv0: vec3, nuv1: vec3, nscale: vec2, tbn_turn: float,
+               rmapped: float, ruv0: vec3, ruv1: vec3, mmapped: float, muv0: vec3, muv1: vec3,
+               omapped: float, ouv0: vec3, ouv1: vec3, ao: float, emapped: float, euv0: vec3, euv1: vec3,
+               xa0: vec3, xb0: vec3, xa1: vec3, xb1: vec3, xa2: vec3, xb2: vec3, xa3: vec3, xb3: vec3,
+               cc: vec4, ccn: vec4, sheen: vec4, sheen_maps: vec4, spec: vec4, spec_maps: vec4,
+               dfg: Texture, mapped: float, map: Texture, amapped: float, amap: Texture,
+               nmap: Texture, rmap: Texture, mmap: Texture, omap: Texture, emap: Texture,
+               x0: Texture, x1: Texture, x2: Texture, x3: Texture,
+               shadow0: Texture, shadow1: Texture, envmap: Texture, ortho: float, dmap: Texture) -> *GpuShader {
+    return fragment("batch_physical_pixel") quote | f: LitVaryings | {
+        first = batch_unit_zero(dmap)
+        flat_n = normalize(f.eye_normal) * facing
+        p = f.eye_position
+        v = if (ortho > 0.5) { vec3(0.0, 0.0, 1.0) } else { normalize(p * (0.0 - 1.0)) }
+        texel = texture(map, f.uv)
+        atexel = texture(amap, f.auv)
+        nuv = batch_map_uv(f.ruv, nuv0, nuv1)
+        ntexel = texture(nmap, nuv)
+        rtexel = texture(rmap, batch_map_uv(f.ruv, ruv0, ruv1))
+        mtexel = texture(mmap, batch_map_uv(f.ruv, muv0, muv1))
+        otexel = texture(omap, batch_map_uv(f.ruv, ouv0, ouv1))
+        etexel = texture(emap, batch_map_uv(f.ruv, euv0, euv1))
+        u0 = batch_map_uv(f.ruv, xa0, xb0)
+        u1 = batch_map_uv(f.ruv, xa1, xb1)
+        u2 = batch_map_uv(f.ruv, xa2, xb2)
+        u3 = batch_map_uv(f.ruv, xa3, xb3)
+        s0 = texture(x0, u0)
+        s1 = texture(x1, u1)
+        s2 = texture(x2, u2)
+        s3 = texture(x3, u3)
+        alpha = opacity * (texel.w * mapped + 1.0 - mapped) * (atexel.y * amapped + 1.0 - amapped) + first
+        if alpha < alpha_test {
+            discard()
+        }
+        n = flat_n
+        if nmapped > 0.5 {
+            tt = batch_tangent(p, flat_n, nuv) * tbn_turn
+            bt = batch_bitangent(p, flat_n, nuv) * tbn_turn
+            mn = xyz(ntexel) * 2.0 - splat3(1.0)
+            n = normalize(tt * (mn.x * nscale.x) + bt * (mn.y * nscale.y) + flat_n * mn.z)
+        }
+        // The clearcoat's normal (clearcoat_normal_fragment_begin, _maps).
+        ccnorm = flat_n
+        if ccn.x > 0.5 {
+            ccuv = batch_slot_uv(ccn.x, u0, u1, u2, u3)
+            ct = batch_tangent(p, flat_n, ccuv) * tbn_turn
+            cb = batch_bitangent(p, flat_n, ccuv) * tbn_turn
+            cn = xyz(batch_slot_texel(ccn.x, s0, s1, s2, s3)) * 2.0 - splat3(1.0)
+            ccnorm = normalize(ct * (cn.x * ccn.y) + cb * (cn.y * ccn.z) + flat_n * cn.z)
+        }
+        gd = max_v3(abs_v3(dfdx_v3(flat_n)), abs_v3(dfdy_v3(flat_n)))
+        geometry_rough = max(max(gd.x, gd.y), gd.z)
+        rough_map = rough * (rtexel.y * rmapped + 1.0 - rmapped)
+        r = min(max(rough_map, 0.045) + geometry_rough, 1.0)
+        nv = clamp(dot(n, v), 0.0, 1.0)
+        fab = texture_lod(dfg, vec2(r, nv), 0.0)
+        fc = frag_coord()
+        q0 = batch_slot_shadow(shadow0, size0, f.p0, sh0, sk.x, vec2(pn.x, pn.y), fc)
+        q1 = batch_slot_shadow(shadow1, size1, f.p1, sh1, sk.y, vec2(pn.z, pn.w), fc)
+        metal_map = metal * (mtexel.z * mmapped + 1.0 - mmapped)
+        base = colour * f.tint * (xyz(texel) * mapped + splat3(1.0 - mapped))
+        diffuse = base * (1.0 - metal_map)
+        // lights_physical_fragment's IOR and USE_SPECULAR.
+        intensity = spec.w * batch_slot_texel(spec_maps.x, s0, s1, s2, s3).w
+        tinted = xyz(spec) * xyz(batch_slot_texel(spec_maps.y, s0, s1, s2, s3))
+        ratio = (spec_maps.z - 1.0) / (spec_maps.z + 1.0)
+        spec_colour = min_v3(tinted * (ratio * ratio), splat3(1.0)) * intensity
+        f90 = intensity * (1.0 - metal_map) + metal_map
+        f0 = spec_colour * (1.0 - metal_map) + base * metal_map
+        ess = fab.x + fab.y
+        comp = splat3(1.0) + f0 * (1.0 / ess - 1.0)
+        // The clearcoat's and the sheen's own (lights_physical_fragment).
+        clearcoat = clamp(cc.x * batch_slot_texel(cc.z, s0, s1, s2, s3).x, 0.0, 1.0)
+        ccr = min(max(cc.y * batch_slot_texel(cc.w, s0, s1, s2, s3).y, 0.045) + geometry_rough, 1.0)
+        sheen_colour = xyz(sheen) * xyz(batch_slot_texel(sheen_maps.x, s0, s1, s2, s3))
+        sheen_rough = clamp(sheen.w, 0.0001, 1.0) * batch_slot_texel(sheen_maps.y, s0, s1, s2, s3).w
+        sh = vec4(sheen_colour, sheen_rough)
+        sheen_on = batch_max3(sheen_colour)
+        // The direct lights.
+        l0 = c0 * batch_slot(dslot.x, q0, q1, receives)
+        l1 = c1 * batch_slot(dslot.y, q0, q1, receives)
+        l2 = c2 * batch_slot(dslot.z, q0, q1, receives)
+        l3 = c3 * batch_slot(dslot.w, q0, q1, receives)
+        s0c = batch_spot(p, sp0, sd0, sc0, sa0, splat3(1.0), batch_slot(sslot.x, q0, q1, receives))
+        s1c = batch_spot(p, sp1, sd1, sc1, sa1, splat3(1.0), batch_slot(sslot.y, q0, q1, receives))
+        p0c = batch_point(p, pp0, pc0, pa0, batch_slot(pa0.z, q0, q1, receives))
+        p1c = batch_point(p, pp1, pc1, pa1, batch_slot(pa1.z, q0, q1, receives))
+        p2c = batch_point(p, pp2, pc2, pa2, batch_slot(pa2.z, q0, q1, receives))
+        ls0 = batch_toward(p, sp0)
+        ls1 = batch_toward(p, sp1)
+        lp0 = batch_toward(p, pp0)
+        lp1 = batch_toward(p, pp1)
+        lp2 = batch_toward(p, pp2)
+        lit = batch_physical_direct(n, v, d0, l0, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, d1, l1, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, d2, l2, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, d3, l3, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, ls0, s0c, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, ls1, s1c, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, lp0, p0c, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, lp1, p1c, diffuse, f0, spec_colour, f90, comp, r, sh)
+        lit = lit + batch_physical_direct(n, v, lp2, p2c, diffuse, f0, spec_colour, f90, comp, r, sh)
+        cc_direct = splat3(0.0)
+        if cc.x > 0.0 {
+            cc_direct = batch_clearcoat_direct(ccnorm, v, d0, l0, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, d1, l1, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, d2, l2, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, d3, l3, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, ls0, s0c, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, ls1, s1c, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, lp0, p0c, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, lp1, p1c, ccr)
+            cc_direct = cc_direct + batch_clearcoat_direct(ccnorm, v, lp2, p2c, ccr)
+        }
+        // The indirect light: the ambient and hemisphere light's irradiance
+        // and the environment's (getIBLIrradiance), and their radiance along
+        // the bent reflections of the normal and the clearcoat's normal
+        // (getIndirectLightRadiance, getIBLRadiance).
+        hw = 0.5 * dot(n, up) + 0.5
+        irradiance = ambient + ground * (1.0 - hw) + sky * hw
+        r4 = r * r * r * r
+        rv = normalize(reflect(v * (0.0 - 1.0), n) * (1.0 - r4) + n * r4)
+        rw = 0.5 * dot(rv, up) + 0.5
+        radiance = (ambient + ground * (1.0 - rw) + sky * rw) * 0.3183098861837907
+        cc4 = ccr * ccr * ccr * ccr
+        crv = normalize(reflect(v * (0.0 - 1.0), ccnorm) * (1.0 - cc4) + ccnorm * cc4)
+        crw = 0.5 * dot(crv, up) + 0.5
+        cc_radiance = (ambient + ground * (1.0 - crw) + sky * crw) * 0.3183098861837907
+        if env.x > 0.5 {
+            wn = vec3(dot(et0, n), dot(et1, n), dot(et2, n))
+            irradiance = irradiance + env_pm_lod(envmap, wn, env.w, env.z, env.z) * (3.141592653589793 * env.y)
+            wr = vec3(dot(et0, rv), dot(et1, rv), dot(et2, rv))
+            radiance = radiance + env_pm_lod(envmap, wr, env.w, env.z * r * (2.0 - r), env.z) * env.y
+            if cc.x > 0.0 {
+                wc = vec3(dot(et0, crv), dot(et1, crv), dot(et2, crv))
+                cc_radiance = cc_radiance + env_pm_lod(envmap, wc, env.w, env.z * ccr * (2.0 - ccr), env.z) * env.y
+            }
+        }
+        // RE_IndirectDiffuse_Physical: less what the specular lobe's single
+        // and multiple scattering take (computeMultiscattering), and the
+        // sheen's albedo.
+        ems = 1.0 - ess
+        fss_ess = spec_colour * fab.x + splat3(f90 * fab.y)
+        favg = spec_colour + (splat3(1.0) - spec_colour) * 0.047619
+        fms = fss_ess * favg / (splat3(1.0) - favg * ems)
+        indirect_diffuse = irradiance * diffuse * 0.3183098861837907 * (splat3(1.0) - fss_ess - fms * ems)
+        sheen_albedo = batch_sheen_albedo(nv, sheen_rough)
+        sheen_indirect = irradiance * sheen_colour * (sheen_albedo * 0.3183098861837907)
+        sheen_kept = 1.0 - sheen_on * sheen_albedo
+        indirect_diffuse = indirect_diffuse * sheen_kept
+        // RE_IndirectSpecular_Physical: the dielectric's and the metal's
+        // scattering mixed by the metalness.
+        fss_metal = base * fab.x + splat3(f90 * fab.y)
+        favg_metal = base + (splat3(1.0) - base) * 0.047619
+        fms_metal = fss_metal * favg_metal / (splat3(1.0) - favg_metal * ems)
+        once = mix_v3(fss_ess, fss_metal, metal_map)
+        more = mix_v3(fms * ems, fms_metal * ems, metal_map)
+        indirect_specular = radiance * (once + more) * sheen_kept
+        cc_nv = clamp(dot(ccnorm, v), 0.0, 1.0)
+        cfab = texture_lod(dfg, vec2(ccr, cc_nv), 0.0)
+        cc_indirect = cc_radiance * (cfab.x * 0.04 + cfab.y)
+        // aomap_fragment.
+        occlusion = (otexel.x - 1.0) * ao + 1.0
+        if omapped > 0.5 {
+            indirect_diffuse = indirect_diffuse * batch_multi_bounce(occlusion, diffuse)
+            cc_indirect = cc_indirect * clamp(pow(cc_nv + occlusion, exp2(0.0 - 16.0 * ccr - 1.0)) - 1.0 + occlusion, 0.0, 1.0)
+            sheen_indirect = sheen_indirect * occlusion
+            spec_occlusion = clamp(pow(nv + occlusion, exp2(0.0 - 16.0 * r - 1.0)) - 1.0 + occlusion, 0.0, 1.0)
+            indirect_specular = indirect_specular * batch_multi_bounce(spec_occlusion, f0)
+        }
+        lit = lit + indirect_diffuse + indirect_specular
+        lit = lit + emissive * (xyz(etexel) * emapped + splat3(1.0 - emapped))
+        lit = lit + sheen_indirect
+        // meshphysical's USE_CLEARCOAT.
+        fcc = batch_fresnel90(splat3(0.04), 1.0, cc_nv)
+        lit = lit * (splat3(1.0) - fcc * clearcoat) + (cc_direct + cc_indirect) * clearcoat
         return vec4(batch_output(lit, tone, fog, fog_colour, 0.0 - p.z), alpha)
     }
 }
