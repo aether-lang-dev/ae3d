@@ -266,6 +266,28 @@ delivered; the bank does not hide a seam. Three loops at 4000, 7000 and
 in the middle, 0.17% at worst; the largest sample step 0.23 against the
 loops' own 0.22; the quietest 5 ms 0.80 of the middle.
 
+### A field of cars on one recording (#1379)
+
+The analysis of a recording (its pulls, their gains, the top pull's
+harmonics) is made once and shared read only; each car plays a light voice
+of its own, as Wwise's voices play a SoundBank's media and FMOD's channels
+a sound:
+
+```aether
+rec = enginevoice.recording_new(samples, frames, 44100, times, rpms, clears, points, 2.5)
+v = enginevoice.voice_of(rec)                // a car's voice: its own read, oscillators
+car.sound_recorded(c, 10, v, null, 44100)
+// ... enginevoice.voice_free(v) for each car, then recording_free(rec)
+second = enginevoice.bank_share(b)           // a second car on the same dyno loops
+```
+
+A voice of a recording plays what a `voice_new` of its own would, sample
+for sample; it is made in 16 us against the analysis's 23 ms (the test's
+recording; 40 ms for Paddock's 12 s one), so twenty cars cost one analysis.
+The recording outlives its voices. A shared bank plays its source's loops
+with places of its own; a bank shared from takes no more loops. `car.sound`
+makes its engine, squeal and wind loops once for every car.
+
 ### Levels
 
 A recording's level is its own, so the car brings a recorded engine (its

@@ -1743,6 +1743,44 @@ smooth coat over a rough surface to a sharp highlight nearly three times
 the bare surface's peak, a rough coat to a dimmer one, and the map's alpha
 to the coat whole (opaque) and gone (clear).
 
+### Diffuse transmission: leaves and cloth lit from behind (#1373, Vulkan)
+
+A leaf, a sheet of paper, a lampshade or a thin curtain lets part of the
+light on its back through, in its own colour: a pine against a low sun
+glows green at its edges instead of reading as a black cutout.
+`core.model_set_diffuse_transmission(m, share, r, g, b)`
+(`material_set_diffuse_transmission`) sets the share of the diffuse let
+through (0 none, 1 all) and its tint, as glTF's
+`KHR_materials_diffuse_transmission` does. The glTF loader reads its
+`diffuseTransmissionFactor` and `diffuseTransmissionColorFactor`; the
+extension's two textures are not read yet (#1380).
+
+The surface is thin-walled, as the extension has it: a card drawn on both
+faces (`model_set_double_sided`), not a closed solid, whose own back would
+shadow its front.
+- The light on its face keeps one less the share. Lit on its face, a leaf
+  letting half through reads as a plain leaf of half its albedo, as the
+  extension splits the diffuse between the faces. This is the
+  extension's physics, not a loss: what leaves the front is what came
+  through from the back.
+- The light on its back comes through as the diffuse's albedo times the
+  tint times the share, by the light's cosine on the back face. It is
+  shadowed from the back: the sun's cascades, the key lamp's map and, on
+  the ray-query path, a traced shadow, each read off the surface's other
+  side.
+- The sky's light and the probes' are mixed the same way, their irradiance
+  about the back's normal by the share.
+
+The share and the tint are one vec4 of the draw block; nothing is read
+for a surface with no share. The scene file keeps `diffuse_transmission`
+and `transmission_colour`. The scene-wide `transmission` of a shading
+preset (`rendering.Config`) is a separate, older effect and is left as
+it is. `tests/test_diffuse_transmission.ae` holds a leaf card against a
+sun 15 degrees up behind it to glowing in its own green (122 against
+the plain leaf's 36), a wall between the sun and the leaf to taking that
+away, and the leaf lit on its face to the plain leaf of half its albedo
+(156 against 156).
+
 ### Vertex colour (#1126, Vulkan)
 
 A terrain's tint, a foliage card's darkening at its base, a prop's painted
@@ -1991,7 +2029,21 @@ rasteriser, whose timings describe nothing.
 faces up goes darker (its pores filled), smoother, and a mirror at a
 grazing angle, so the lamps smear down a wet road; walls, which water
 runs off, hardly change. The weather sets it with the rain and the storm
-and takes it back with the clear.
+and takes it back with the clear; set before `engine_run`, it is kept
+until the renderer is up.
+
+How each surface takes the water is its porosity (#1376;
+`core.model_set_porosity(m, p)`, `material_set_porosity`; S. Lagarde,
+"Water drop 2b: Dynamic rain and its effects", 2013). Sealed (0, the
+default: asphalt's binder, paint, metal, glass), the water films it over:
+darker by a third, smoothed toward a roughness of 0.05, and a mirror at a
+grazing look. Porous (1: grass, soil, gravel, dry concrete), it takes the
+water in: the albedo darkened toward a fifth, the roughness eased to 0.6
+of itself, no film and no mirror. Between, a share of each. Wet grass is
+then darker and matte beside a shining track (`tests/test_porosity.ae`).
+The scene file keeps `porosity`. The screen's reflection on the wet road
+(`engine_set_ssr`) still mirrors every pixel at the road's height; it
+following the surface's film is #1376's second part.
 
 ### The camera
 

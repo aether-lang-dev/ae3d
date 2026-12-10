@@ -852,13 +852,55 @@ def linked_image(socket):
     return node.image
 
 
+def alpha_clip(socket):
+    """The threshold a Principled BSDF's Alpha is clipped at, or None (#1375).
+
+    The pattern glTF's exporter reads as alphaMode MASK: the image's alpha
+    through Math LESS_THAN against the threshold, then 1 minus that
+    (SUBTRACT from 1), into Alpha. Also GREATER_THAN straight into Alpha
+    (1 above the threshold), the same clip written the other way round."""
+    if not socket or not socket.is_linked:
+        return None
+    node = socket.links[0].from_node
+    if node.type != "MATH":
+        return None
+
+    def compared(math, op):
+        # The threshold of `alpha op threshold`, the alpha linked from an
+        # image, the threshold the other input's value.
+        if math.type != "MATH" or math.operation != op:
+            return None
+        first, second = math.inputs[0], math.inputs[1]
+        if first.is_linked and not second.is_linked:
+            return float(second.default_value)
+        return None
+
+    if node.operation == "GREATER_THAN":
+        return compared(node, "GREATER_THAN")
+    if node.operation == "SUBTRACT":
+        one, less = node.inputs[0], node.inputs[1]
+        if one.is_linked or abs(float(one.default_value) - 1.0) > 1e-6 or not less.is_linked:
+            return None
+        return compared(less.links[0].from_node, "LESS_THAN")
+    return None
+
+
 def principled_surface(material):
     """Base colour, metallic, roughness and the base-colour image, if any."""
     surface = {"diffuse": (0.8, 0.8, 0.8), "metallic": 0.0,
                "roughness": 0.5, "texture": None, "normal": None,
-               "emission": (0.0, 0.0, 0.0), "emission_image": None}
+               "emission": (0.0, 0.0, 0.0), "emission_image": None,
+               "cutout": None, "double_sided": False,
+               "coat": 0.0, "coat_roughness": 0.03}
     if not material:
         return surface
+    # Backface culling off draws both faces in Blender (glTF's exporter
+    # writes it as doubleSided). Where the mesh is open, a card or a sheet,
+    # that is how it looks: write_mtl carries it only there.
+    surface["double_sided"] = not getattr(material, "use_backface_culling", True)
+    # Blender before 4.2 said a clip outright.
+    if getattr(material, "blend_method", None) == "CLIP":
+        surface["cutout"] = float(getattr(material, "alpha_threshold", 0.5))
     if not getattr(material, "node_tree", None):
         surface["diffuse"] = tuple(material.diffuse_color[:3])
         return surface
@@ -870,10 +912,24 @@ def principled_surface(material):
         if base is not None:
             surface["diffuse"] = tuple(base.default_value[:3])
             surface["texture"] = linked_image(base)
+        clip = alpha_clip(node.inputs.get("Alpha"))
+        if clip is not None:
+            surface["cutout"] = clip
         for name, key in (("Metallic", "metallic"), ("Roughness", "roughness")):
             socket = node.inputs.get(name)
             if socket is not None:
                 surface[key] = float(socket.default_value)
+        # Its clear coat (#1387): Coat Weight and Coat Roughness (Blender
+        # 4.0 on; Clearcoat and Clearcoat Roughness before), written as the
+        # PBR .mtl extension's Pc and Pcr, as Blender's own OBJ exporter
+        # does. A car's paint, a visor, lacquered carbon.
+        for names, key in ((("Coat Weight", "Clearcoat"), "coat"),
+                           (("Coat Roughness", "Clearcoat Roughness"), "coat_roughness")):
+            for name in names:
+                socket = node.inputs.get(name)
+                if socket is not None:
+                    surface[key] = float(socket.default_value)
+                    break
         # Its own light (#1233): Emission Color times Emission Strength, in
         # Blender's units (radiance, W/m^2/sr), as Blender's own OBJ exporter
         # writes Ke; an image on the colour is its emissive map.
@@ -897,8 +953,25 @@ def principled_surface(material):
     return surface
 
 
-def write_mtl(material, path, out_directory):
+def mesh_open(mesh):
+    """Whether the mesh has an edge with fewer than two faces: a card, a
+    sheet, a plane. A closed one's back faces are never seen, so drawing
+    them changes nothing but the cost."""
+    used = {}
+    for polygon in mesh.polygons:
+        for key in polygon.edge_keys:
+            used[key] = used.get(key, 0) + 1
+    if len(used) < len(mesh.edges):
+        return True    # an edge with no face at all
+    return any(count < 2 for count in used.values())
+
+
+def write_mtl(material, path, out_directory, open_mesh=True):
     surface = principled_surface(material)
+    # Two-sided only where a back face can be seen (#1375): Blender's
+    # default material has its culling off, and a closed solid drawn from
+    # both sides looks the same at twice the raster work.
+    surface["double_sided"] = surface["double_sided"] and open_mesh
 
     lines = ["# exported by ae3d_export.py v%d" % EXPORTER_VERSION,
              "newmtl %s" % material.name,
@@ -915,6 +988,23 @@ def write_mtl(material, path, out_directory):
         written_texture = export_image(texture, out_directory)
         if written_texture:
             lines.append("map_Kd %s" % written_texture)
+
+    # A clipped alpha and a two-sided material (#1375), written only when
+    # set, so a material without either reads as it did. OBJ has no word
+    # for either: alpha_cutoff and double_sided are ae3d's, after glTF's
+    # alphaCutoff and doubleSided, and other readers skip them; map_d says
+    # in OBJ's own terms that the alpha is the texture's.
+    if surface["cutout"] is not None:
+        if written_texture:
+            lines.append("map_d %s" % written_texture)
+        lines.append("alpha_cutoff %.6f" % rounded(surface["cutout"]))
+    if surface["double_sided"]:
+        lines.append("double_sided 1")
+    # A clear coat (#1387), only where there is one, so an uncoated
+    # material's file reads as it did.
+    if surface["coat"] > 0.0:
+        lines.append("Pc %.6f" % rounded(surface["coat"]))
+        lines.append("Pcr %.6f" % rounded(surface["coat_roughness"]))
 
     # `norm` is what OBJ grew for a tangent-space normal map. map_Bump is a
     # height map and means something else, however often the two are confused.
@@ -1029,7 +1119,7 @@ def main(argv):
         files = {"mesh": os.path.basename(obj_path)}
         if material:
             mtl_path = os.path.join(args.out, stem + ".mtl")
-            texture, normal = write_mtl(material, mtl_path, args.out)
+            texture, normal = write_mtl(material, mtl_path, args.out, mesh_open(obj.data))
             files["material"] = os.path.basename(mtl_path)
             if texture:
                 files["texture"] = texture
