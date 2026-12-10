@@ -667,7 +667,8 @@ crumple.on_crush(c, heard, game)            // each press: what struck, where, h
   piecewise force-deflection curve (Kamal's lumped model). A press goes on
   along the curve from the crush already taken at its spot, kept in the
   body's own space (`crushed_at`): the depth whose integral of the curve is
-  the energy (`crush_by`). With neither, the crush force holds at every
+  the energy (`crush_by`). Its spots go with a game's save beside
+  `dent.save` (`crumple.save`, `load`, `reset` to repair). With neither, the crush force holds at every
   depth, and a formula car into a wall at 200 km/h dented 4.6 m, past its
   tail.
 - **How wide, and how shaped**: the other body's surface at the contact
