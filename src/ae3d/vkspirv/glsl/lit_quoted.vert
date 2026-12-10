@@ -421,6 +421,9 @@ void main() {
     mat4 model_matrix0 = draw.instanced != 0 ? (draw.model * instanceModel) : draw.model;
     mat4 model_matrix = model_matrix0;
     float particle_alpha = 1.0;
+    if (draw.instanced != 0 && draw.points == 0 && draw.instance_colour > 1) {
+        particle_alpha = instanceExtras.w;
+    }
     vec3 flip_next = vec3(0.0, 0.0, -1.0);
     vec2 tex_coord = inTexCoord;
     if (draw.instanced != 0 && draw.points != 0) {
