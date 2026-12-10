@@ -1,4 +1,25 @@
-### OpenGL draws into its host's framebuffer, and instanced copies written past the draw count land
+### Both renderers draw into their host's window or image, and instanced copies written past the draw count land
+
+- Vulkan presents into a window the host owns (#374):
+  `vulkan.set_native_window(kind, display, handle)` before the backend
+  starts, with no GLFW window. The kinds are aether-ui's
+  `native_view_kind()`, the same as contrib.vulkan's (HWND, NSView, X11
+  Window, wl_surface, CAMetalLayer). The swapchain is the panel's size, a
+  resize of the panel is the renderer's resize, and a kind the platform has
+  no surface for or a window given once Vulkan has started is refused.
+  `tests/test_vk_native_window.ae` presents a cube into a window's native
+  handle on its own, 160x120 then 240x160, and reads it back; clean under
+  the validation layer with synchronization validation.
+- Vulkan draws into a target its host keeps, as OpenGL does with
+  `offscreen.target_create` and `gl.renderer_set_target`:
+  `vulkan.target_create`, or `target_wrap` for an image the host made on
+  `device_handle()`, then `renderer_set_target`; `target_pixels`,
+  `renderer_wait`, `target_destroy`. The image is RGBA8 unorm left in
+  transfer-source layout each frame; the renderer never destroys a host's
+  image, and a target destroyed while drawn into leaves it on its own image
+  at once. `tests/test_vk_host_target.ae`: FXAA and bloom on and off,
+  another size, the host's own image, a target destroyed in use; clean
+  under the validation layer. Documented in `docs/rendering.md`.
 
 - A renderer with no target of its own bound framebuffer 0 for its output.
   A toolkit that hands it a GL context may draw that context into a

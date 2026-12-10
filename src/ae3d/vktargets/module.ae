@@ -25,6 +25,7 @@ import ae3d.lampshadows
 exports (
     LAMP_SHADOW_SIZE,
     PRESENT_FIFO, PRESENT_MAILBOX, PRESENT_IMMEDIATE, set_present, present, present_name,
+    set_host_image, host_image, image_pixels,
     choose_formats, pick_samples, create_frame, destroy_frame, create_passes, destroy_passes, create_framebuffers,
     samples, color_format, scene_format, depth_format, velocity_format, offscreen, can_capture, image_count, image,
     image_view, swapchain, width, height, render_width, render_height, render_scale, set_render_scale, scaled,
@@ -107,7 +108,13 @@ var g_swapchain: ptr = null
 var g_image_count = 0
 var g_images: ptr = null           // VkImage[image_count]
 var g_views: ptr = null            // VkImageView[image_count]
-var g_offscreen_memory: ptr = null // the offscreen image's memory
+var g_offscreen_memory: ptr = null // the offscreen image's memory; null for the host's image
+// The host's image the frame is drawn into in place of the offscreen one
+// this module would make (set_host_image): the host made it and owns it, and
+// it is never destroyed here.
+var g_host_image: ptr = null
+var g_host_width = 0
+var g_host_height = 0
 var g_can_capture = false          // the surface allows a transfer-source swapchain
 // The scene's own targets: the multisampled colour, the depth, the
 // multisampled motion vectors and the resolved ones as a texture.
@@ -512,9 +519,23 @@ create_colour() -> bool {
     return true
 }
 
+// The image the frame is drawn into in place of the one create_offscreen
+// makes: the host's, RGBA8 unorm, `w` by `h`, usable as a colour attachment
+// and a transfer source; null goes back to this module's own. Taken the next
+// time the frame is made (vkframe.resize).
+set_host_image(image: @keep ptr, w: int, h: int) {
+    g_host_image = image
+    g_host_width = w
+    g_host_height = h
+}
+
+host_image() -> ptr { return g_host_image }
+
 // The offscreen equivalent of a swapchain: one image the pass resolves
-// into, which is then copied to a host-visible buffer for the caller.
+// into, which is then copied to a host-visible buffer for the caller -- or
+// the host's own image, drawn into and left to the host.
 create_offscreen(w: int, h: int) -> bool {
+    if g_host_image != null { return create_hosted() }
     g_width = w
     g_height = h
     if g_width < 1 { g_width = 1 }
@@ -529,6 +550,37 @@ create_offscreen(w: int, h: int) -> bool {
     (g_images as ptr[])[0] = made.image
     (g_views as ptr[])[0] = made.view
     g_offscreen_memory = made.memory
+    if !create_colour() { return false }
+    return create_depth()
+}
+
+// The frame drawn into the host's image: its size the image's, a view of it
+// made here (and destroyed with the frame), the image itself left alone.
+create_hosted() -> bool {
+    g_width = g_host_width
+    g_height = g_host_height
+    scale_extent()
+    g_image_count = 1
+    g_images = calloc(1, 8)
+    g_views = calloc(1, 8)
+    (g_images as ptr[])[0] = g_host_image
+    g_offscreen_memory = null
+    vi = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
+    vi.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    vi.image = g_host_image
+    vi.viewType = vk.IMAGE_VIEW_TYPE_2D
+    vi.format = g_color_format
+    vi.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    vi.subresourceRange.levelCount = 1
+    vi.subresourceRange.layerCount = 1
+    c = cell()
+    r = vk.vkCreateImageView(vkhost.device(), vi as ptr, null, c)
+    free(vi as ptr)
+    if r != vk.SUCCESS {
+        vkdevice.fail("the host's image would not take a view (VkResult ${r})")
+        return false
+    }
+    (g_views as ptr[])[0] = (c as ptr[])[0]
     if !create_colour() { return false }
     return create_depth()
 }
@@ -1159,6 +1211,64 @@ fn cleared_view_image() -> bool {
 
 var g_view_read: ptr = null
 var g_view_read_bytes = 0
+
+var g_image_read: ptr = null
+var g_image_read_bytes = 0
+
+// An RGBA8 image's pixels, top row first, `w` by `h`, read back with the
+// device waited on: the image is in `layout` and is left in it. In a buffer
+// of this module's that the next read overwrites; null when it could not be
+// read. What a host reads its own image with, as OpenGL's
+// offscreen.target_pixels.
+image_pixels(image: ptr, w: int, h: int, layout: int) -> ptr {
+    if image == null || w < 1 || h < 1 { return null }
+    bytes = w * h * 4
+    host = vkhost.host_buffer(bytes)
+    if host == null { return null }
+    commands = vkhost.once_begin()
+    if commands == null {
+        vkhost.host_buffer_free(host)
+        return null
+    }
+    barrier = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
+    barrier.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    barrier.oldLayout = layout
+    barrier.newLayout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    barrier.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    barrier.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    barrier.image = image
+    barrier.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    barrier.subresourceRange.levelCount = 1
+    barrier.subresourceRange.layerCount = 1
+    barrier.srcAccessMask = vk.ACCESS_MEMORY_WRITE_BIT
+    barrier.dstAccessMask = vk.ACCESS_TRANSFER_READ_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null,
+                            1, barrier as ptr)
+    region = calloc(1, sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
+    region.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    region.imageSubresource.layerCount = 1
+    region.imageExtent.width = w
+    region.imageExtent.height = h
+    region.imageExtent.depth = 1
+    vk.vkCmdCopyImageToBuffer(commands, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.buffer, 1, region as ptr)
+    free(region as ptr)
+    barrier.oldLayout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    barrier.newLayout = layout
+    barrier.srcAccessMask = vk.ACCESS_TRANSFER_READ_BIT
+    barrier.dstAccessMask = vk.ACCESS_MEMORY_READ_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, null, 0, null,
+                            1, barrier as ptr)
+    free(barrier as ptr)
+    vkhost.once_end(commands)
+    if bytes > g_image_read_bytes {
+        if g_image_read != null { free(g_image_read) }
+        g_image_read = malloc(bytes as long)
+        g_image_read_bytes = bytes
+    }
+    memcpy(g_image_read, host.mapped, bytes as long)
+    vkhost.host_buffer_free(host)
+    return g_image_read
+}
 
 // The loaded view's final image as RGBA bytes, top row first, `w` by `h`,
 // read back with the device waited on: in a buffer of this module's that the
@@ -2148,11 +2258,13 @@ destroy_frame() {
     g_views = null
     g_post_framebuffers = null
     // An offscreen target's image is owned here, unlike a swapchain's,
-    // which the swapchain owns and destroys with itself. (The buffers a
-    // frame is read back into are ae3d.vkreadback's, released by its hook.)
-    if g_offscreen && g_images != null && (g_images as ptr[])[0] != null {
+    // which the swapchain owns and destroys with itself, or the host's,
+    // whose memory is not ours either: an image this module made is the one
+    // with memory it allocated. (The buffers a frame is read back into are
+    // ae3d.vkreadback's, released by its hook.)
+    if g_offscreen && g_images != null && (g_images as ptr[])[0] != null && g_offscreen_memory != null {
         vk.vkDestroyImage(d, (g_images as ptr[])[0], null)
-        if g_offscreen_memory != null { vk.vkFreeMemory(d, g_offscreen_memory, null) }
+        vk.vkFreeMemory(d, g_offscreen_memory, null)
         g_offscreen_memory = null
     }
     if g_images != null { free(g_images) }

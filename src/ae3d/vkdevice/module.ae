@@ -37,7 +37,7 @@ when target.os == "darwin" {
 }
 
 exports (
-    available, request_dlss, open, close,
+    available, request_dlss, open, close, use_native, native_kind,
     instance, surface, physical, device, name, software, describe, choose, rank, ray_query, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
     uses_msl, set_msl, timestamp_period, max_image_2d, max_anisotropy, lod_bias_usable, uniform_alignment, max_draw_indirect, timestamps_usable, portable, last_error, fail
@@ -64,8 +64,10 @@ extern ae3d_glfw_display(kind: int) -> ptr
 extern ae3d_glfw_window(kind: int, window: ptr) -> ptr
 extern setenv(name: string, value: string, overwrite: int) -> int
 
-// contrib.vulkan's window kinds (vk.surface_create).
+// contrib.vulkan's window kinds (vk.surface_create), numbered as aether-ui's
+// native_view_kind() numbers its panels' handles.
 const WINDOW_WIN32 = 1
+const WINDOW_NSVIEW = 2
 const WINDOW_X11 = 3
 const WINDOW_WAYLAND = 4
 const WINDOW_METAL_LAYER = 5
@@ -92,6 +94,14 @@ var g_kind = 0                     // the device's VkPhysicalDeviceType
 var g_software = false             // a CPU device: a software rasterizer (lavapipe, SwiftShader)
 var g_storage_formats = false      // shaderStorageImageExtendedFormats: a two-channel half-float storage image
 var g_cluster_draws = false        // multiDrawIndirect and drawIndirectFirstInstance: a draw a cluster cut (ae3d.vkclusterlod)
+
+// A window the host owns, not GLFW's (#374): a toolkit's panel the frame is
+// presented into -- aether-ui's native_view hands one out -- with the
+// toolkit's own chrome around it. Its kind, its window system's connection
+// (X11's Display*, Wayland's wl_display*; null elsewhere) and its handle.
+var g_native_kind = 0
+var g_native_display: ptr = null
+var g_native_handle: ptr = null
 
 instance() -> ptr { return g_instance }
 surface() -> ptr { return g_surface }
@@ -225,9 +235,57 @@ taken(c: ptr) -> ptr {
     return h
 }
 
-// The window kind this platform's surfaces are made from: on Linux and the
-// BSDs the one GLFW chose when it started, Wayland or X11 (#1246).
+// The device's surface made from a window the host owns rather than one GLFW
+// made: `kind` one of contrib.vulkan's WINDOW_ kinds (aether-ui's
+// native_view_kind()), `display` the connection an X11 or Wayland handle
+// belongs to, `handle` the window. Asked before the device is opened, which
+// is then windowed with no GLFW window; false, with the reason, for a kind
+// this platform cannot make a surface from or once the device is open. Kind
+// 0 goes back to GLFW's windows.
+use_native(kind: int, display: @keep ptr, handle: @keep ptr) -> bool {
+    if g_device != null {
+        fail("a host's window has to be given before Vulkan starts")
+        return false
+    }
+    if kind == 0 {
+        g_native_kind = 0
+        g_native_display = null
+        g_native_handle = null
+        return true
+    }
+    if !native_kind_here(kind) {
+        fail("no Vulkan surface is made from a window of kind ${kind} on this platform")
+        return false
+    }
+    if handle == null || ((kind == WINDOW_X11 || kind == WINDOW_WAYLAND) && display == null) {
+        fail("the host's window of kind ${kind} came with no handle or no display")
+        return false
+    }
+    g_native_kind = kind
+    g_native_display = display
+    g_native_handle = handle
+    return true
+}
+
+// The kind of the host's window the surface is made from, 0 for GLFW's.
+native_kind() -> int { return g_native_kind }
+
+// Whether this platform makes surfaces from a window of `kind`.
+native_kind_here(kind: int) -> bool {
+    when target.os == "windows" {
+        return kind == WINDOW_WIN32
+    } else when target.os == "darwin" {
+        return kind == WINDOW_NSVIEW || kind == WINDOW_METAL_LAYER
+    } else {
+        return kind == WINDOW_X11 || kind == WINDOW_WAYLAND
+    }
+}
+
+// The window kind this platform's surfaces are made from: the host's window
+// when one was given (use_native); otherwise on Linux and the BSDs the one
+// GLFW chose when it started, Wayland or X11 (#1246).
 window_kind() -> int {
+    if g_native_kind != 0 { return g_native_kind }
     when target.os == "windows" {
         return WINDOW_WIN32
     } else when target.os == "darwin" {
@@ -241,7 +299,7 @@ window_kind() -> int {
 window_system() -> string {
     kind = window_kind()
     if kind == WINDOW_WIN32 { return "Win32" }
-    if kind == WINDOW_METAL_LAYER { return "Metal" }
+    if kind == WINDOW_METAL_LAYER || kind == WINDOW_NSVIEW { return "Metal" }
     if kind == WINDOW_X11 { return "X11" }
     if kind == WINDOW_WAYLAND { return "Wayland" }
     return "no window system GLFW offers"
@@ -312,10 +370,19 @@ make_instance(windowed: bool) -> bool {
     return true
 }
 
-// The window's surface, from its native handle.
+// The window's surface, from its native handle: the host's (use_native) or
+// GLFW's window's.
 make_surface(window: ptr) -> bool {
     handle = null
     display = null
+    if g_native_kind != 0 {
+        g_surface = vk.surface_create(g_instance, g_native_kind, g_native_display, g_native_handle)
+        if g_surface == null {
+            fail("${window_system()} surface creation over the host's window failed (${vk.last_error()})")
+            return false
+        }
+        return true
+    }
     when target.os == "windows" {
         handle = glfwGetWin32Window(window)
     } else when target.os == "darwin" {
@@ -655,13 +722,13 @@ make_device(windowed: bool) -> bool {
     return true
 }
 
-// The device for `window` (null: offscreen), made and handed to the
-// backend. False, with the reason in the backend's last error, leaves
-// nothing made.
+// The device for `window` (null: offscreen, unless the host gave its own
+// window with use_native), made and handed to the backend. False, with the
+// reason in the backend's last error, leaves nothing made.
 open(window: ptr) -> bool {
     if g_device != null { return true }
     if !available() { return false }
-    windowed = window != null
+    windowed = window != null || g_native_kind != 0
     // Streamline's interposer, when DLSS was asked for, from the instance
     // itself on: its vkCreateInstance is the one that adds what DLSS needs.
     if g_gipa != null { vk.load_instance_with(g_gipa, null) }
