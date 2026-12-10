@@ -438,7 +438,12 @@ not bodies at all but a model each, stepped with the world.
   of slide) smoked and marked through every fast corner. `marks(c, n)` lays
   skid marks past the peak (`MARK_SLIP` 1.0), a segment every 0.3 m of
   road, as instances of one quad, the oldest laid over when all `n` are
-  down; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
+  down, each as dark as the tyre slipped over it (#1390, `mark_dark`):
+  half the marks' darkness at the peak (`MARK_FAINT`), all of it from twice
+  the peak's slip (`MARK_FULL`), as the rubber laid a square metre only
+  doubles from a race's 10th to its 99th percentile of sliding wheel steps
+  (paddock#61), so a bend taken at the limit lays a mark that fades in and
+  out, not even dashes; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
   slow slide does not billow; `spray(c, seed)` (#1377) throws the road's
   water from each tyre, by the world's wetness (`engine_wetness`) and the
