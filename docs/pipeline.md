@@ -43,6 +43,40 @@ a thickness, so a figure reflects as a figure and not as a stripe; the critique
 measures that the rows under its feet hold the feet mirrored, not the torso
 smeared.*
 
+### Cutout cards and two-sided surfaces (#1375)
+
+A pine line on vertical cards, a fence, a sheet of foliage: the export
+carries a clipped alpha and a two-sided material, so the game sets neither
+by the piece's name.
+
+- A Principled BSDF whose Alpha is the image's alpha clipped (the pattern
+  glTF's exporter reads as `alphaMode: MASK`: Math `LESS_THAN` against the
+  threshold, then `1 -` it, into Alpha; or `GREATER_THAN` straight in; or,
+  before Blender 4.2, the material's Clip blend mode) is written as
+  `alpha_cutoff <threshold>`, with `map_d` naming the image, OBJ's own word
+  for an alpha from a texture. The loader cuts the surface where the
+  texture's alpha is under it (`Material.cutout`), as `ae3d.gltf` does
+  for MASK.
+- Backface culling off is written as `double_sided 1` (glTF's
+  `doubleSided`) on an open mesh: a card, a sheet, a plane, whose back is
+  seen. A closed mesh's back faces never are, so it keeps culling: Blender's
+  default material has culling off, and a solid drawn from both sides looks
+  the same at twice the raster work.
+
+OBJ has no words for either; `alpha_cutoff` and `double_sided` are ae3d's,
+named after glTF's, and other readers skip them. A material with neither
+writes neither and reads as before.
+
+### Clear coats (#1387)
+
+Car paint, a helmet's visor, lacquered carbon: the Principled BSDF's Coat
+Weight and Coat Roughness (Clearcoat and Clearcoat Roughness before
+Blender 4.0) are written as `Pc` and `Pcr`, the PBR extension's words for
+them, as Blender's own OBJ exporter writes them. The loader reads them as
+the material's clear coat (`material_set_clearcoat`, glTF's
+`KHR_materials_clearcoat`), so the paint arrives lacquered rather than
+satin. A material with no coat writes neither and reads as before.
+
 ### A set that arrives lit (#1233)
 
 A Blender set's emission and lights come through the export, in physical
@@ -195,7 +229,12 @@ it drives, named `<animation>:<node>`, STEP, LINEAR and CUBICSPLINE alike.
 Images embedded in a `.glb`'s buffer views or written as base64 `data:` URIs
 are decoded (by what the bytes are: PNG, JPEG, TGA, BMP) and registered under
 `<file>#image<n>`, a name any texture path resolves; a buffer may be a
-`data:` URI too. A sparse accessor (#868) is made whole as it is opened, the
+`data:` URI too. A file's images decode together over the engine's job pool
+(#1378), before its materials ask for them, so a load costs about its
+slowest image rather than the sum: a pine of a 2048² PNG atlas and six 1k
+JPEGs from 200 ms to 121 ms on 24 threads. Images beside a `.gltf` decode
+over the pool too (`core.preload_images`). Decoding across files loaded
+together, and GPU-compressed textures, are #1385. A sparse accessor (#868) is made whole as it is opened, the
 base values (zeros with no buffer view) with the sparse elements written over
 them, so positions, normals, UVs and indices alike come out substituted; one
 that names an element it lacks is refused whole, with a warning. Morph

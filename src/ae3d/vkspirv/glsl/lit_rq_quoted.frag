@@ -123,6 +123,8 @@ struct DrawMaterial {
     float layer_blend;
     vec4 parallax;
     vec4 parallax_steps;
+    vec4 diffuse_transmission;
+    float porosity;
 };
 struct ShadowCascades {
     int on;
@@ -321,10 +323,13 @@ struct DecalSurface {
 struct DirectLight {
     vec3 lit;
     vec3 back_fill;
+    vec3 through;
 };
 
 struct Probed {
     vec3 irradiance;
+    vec3 reflected;
+    vec3 overhead;
     float total;
 };
 
@@ -1143,8 +1148,8 @@ bool ae3d_shaders_lit_ray_blocked(vec3 origin, vec3 direction) {
     return ae3d_shaders_lit_ray_blocked_to(origin, direction, 500.0);
 }
 
-float ae3d_shaders_lit_ray_shadow_factor() {
-    vec3 surface = normalize(Normal);
+float ae3d_shaders_lit_ray_shadow_factor(vec3 normal) {
+    vec3 surface = normalize(normal);
     vec3 to_light = normalize(-world.shadow_direction);
     if (dot(surface, to_light) <= 0.0) {
         return shading.shadow_intensity;
@@ -1357,8 +1362,11 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
     float hemisphere = max(ndotl_raw, 0.0);
     float fill = max(-ndotl_raw * 0.3, 0.0);
     vec3 back_fill = adjusted_colour * fill * albedo * 0.2 * attenuation;
-    vec3 lit = ae3d_shaders_lit_apply_energy_conservation(kd * albedo / 3.14159265359 * radiance * (hemisphere * under), specular * radiance * (hemisphere * under), clearcoat * radiance, sheen * radiance * (hemisphere * under)) + transmission * under;
-    return DirectLight(lit, back_fill);
+    float kept = 1.0 - material.diffuse_transmission.w;
+    float behind = max(-ndotl_raw, 0.0);
+    vec3 through = kd * albedo * material.diffuse_transmission.xyz * (material.diffuse_transmission.w * behind / 3.14159265359) * radiance * under;
+    vec3 lit = ae3d_shaders_lit_apply_energy_conservation(kd * albedo / 3.14159265359 * radiance * (hemisphere * under * kept), specular * radiance * (hemisphere * under), clearcoat * radiance, sheen * radiance * (hemisphere * under)) + transmission * under;
+    return DirectLight(lit, back_fill, through);
 }
 
 vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
@@ -1528,7 +1536,7 @@ vec2 ae3d_shaders_lit_ddgi_uv(int index, vec3 n, float side, vec2 atlas) {
     return (ae3d_shaders_lit_ddgi_corner(index, side) + vec2(1.0) + o * side) / atlas;
 }
 
-Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
+Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v, vec3 r) {
     float cell = probes.spacing[c];
     vec3 biased = FragPos + (n * 0.2 + v * 0.8) * (0.3 * cell);
     vec3 grid_pos = ae3d_shaders_lit_ddgi_grid(c, biased);
@@ -1537,6 +1545,8 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
     int g0z = int(floor(grid_pos.z));
     vec3 alpha = clamp(grid_pos - vec3(float(g0x), float(g0y), float(g0z)), vec3(0.0), vec3(1.0));
     vec3 sum = vec3(0.0);
+    vec3 sum_r = vec3(0.0);
+    vec3 sum_up = vec3(0.0);
     float total = 0.0;
     for (int i = 0; i < 8; i += 1) {
         int ox = i & 1;
@@ -1551,11 +1561,10 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
         }
         vec3 probe = ae3d_shaders_lit_ddgi_probe_position(c, gx, gy, gz, index);
         vec3 tri = vec3(mix(1.0 - alpha.x, alpha.x, float(ox)), mix(1.0 - alpha.y, alpha.y, float(oy)), mix(1.0 - alpha.z, alpha.z, float(oz)));
-        float weight = tri.x * tri.y * tri.z;
         vec3 to_probe = probe - FragPos;
         vec3 dir_to_probe = normalize(to_probe);
         float facing = (dot(dir_to_probe, n) + 1.0) * 0.5;
-        weight = weight * (facing * facing + 0.2);
+        float weight = facing * facing + 0.2;
         vec3 from_probe = biased - probe;
         float far = length(from_probe);
         vec2 moments = textureLod(ddgi_distance, ae3d_shaders_lit_ddgi_uv(index, from_probe / max(far, 0.0001), 14.0, vec2(probes.atlas.z, probes.atlas.w)), 0.0).xy;
@@ -1566,40 +1575,53 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
             visible = variance / (variance + gap * gap);
             visible = max(visible * visible * visible, 0.0);
         }
-        weight = weight * max(visible, 0.05);
+        weight = max(weight * max(visible, 0.05), 0.000001);
         if (weight < 0.2) {
             weight = weight * (weight * weight / 0.04);
         }
+        weight = weight * tri.x * tri.y * tri.z;
         vec3 light = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, n, 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
         sum = sum + light * weight;
+        vec3 seen = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, r, 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
+        sum_r = sum_r + seen * weight;
+        vec3 above = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, vec3(0.0, 1.0, 0.0), 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
+        sum_up = sum_up + above * weight;
         total = total + weight;
     }
     if (total <= 0.0) {
-        return Probed(vec3(0.0), total);
+        return Probed(vec3(0.0), vec3(0.0), vec3(0.0), total);
     }
-    return Probed(sum / total * 3.14159265, total);
+    return Probed(sum / total * 3.14159265, sum_r / total * 3.14159265, sum_up / total * 3.14159265, total);
 }
 
-vec3 ae3d_shaders_lit_ddgi_irradiance(vec3 n, vec3 v, vec3 beyond) {
+Probed ae3d_shaders_lit_ddgi_irradiance(vec3 n, vec3 v, vec3 r, vec3 beyond, vec3 beyond_r, vec3 beyond_up) {
     vec3 result = vec3(0.0);
+    vec3 result_r = vec3(0.0);
+    vec3 result_up = vec3(0.0);
     float left = 1.0;
     for (int c = 0; c < 2; c += 1) {
         float inside = ae3d_shaders_lit_ddgi_inside(c);
         if (inside <= 0.0) {
             continue;
         }
-        Probed found = ae3d_shaders_lit_ddgi_cascade(c, n, v);
+        Probed found = ae3d_shaders_lit_ddgi_cascade(c, n, v, r);
         if (found.total <= 0.0) {
             continue;
         }
         float share = clamp(inside, 0.0, 1.0) * left;
         result = result + found.irradiance * share;
+        result_r = result_r + found.reflected * share;
+        result_up = result_up + found.overhead * share;
         left = left - share;
         if (left <= 0.0) {
-            return result;
+            return Probed(result, result_r, result_up, 1.0);
         }
     }
-    return result + beyond * left;
+    return Probed(result + beyond * left, result_r + beyond_r * left, result_up + beyond_up * left, 1.0);
+}
+
+float ae3d_shaders_lit_luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
 vec3 ae3d_shaders_lit_sky_lit_probed(vec3 n, vec3 v, vec3 albedo, vec3 f0, float rough, float metal, float ndotv) {
@@ -1608,16 +1630,37 @@ vec3 ae3d_shaders_lit_sky_lit_probed(vec3 n, vec3 v, vec3 albedo, vec3 f0, float
     }
     vec3 f = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
+    vec3 r = reflect(-v, n);
     vec3 irradiance = ae3d_shaders_lit_sky_irradiance(n);
+    vec3 open_r = ae3d_shaders_lit_sky_irradiance(r);
+    vec3 open_up = ae3d_shaders_lit_sky_irradiance(vec3(0.0, 1.0, 0.0));
+    vec3 around = open_r;
+    vec3 over = open_up;
     if (probes.on != 0) {
-        irradiance = ae3d_shaders_lit_ddgi_irradiance(n, v, irradiance);
+        Probed found = ae3d_shaders_lit_ddgi_irradiance(n, v, r, irradiance, open_r, open_up);
+        irradiance = found.irradiance;
+        around = found.reflected;
+        over = found.overhead;
+    }
+    if (material.diffuse_transmission.w > 0.0) {
+        vec3 behind = ae3d_shaders_lit_sky_irradiance(-n);
+        if (probes.on != 0) {
+            Probed back = ae3d_shaders_lit_ddgi_irradiance(-n, v, r, behind, open_r, open_up);
+            behind = back.irradiance;
+        }
+        irradiance = irradiance * (1.0 - material.diffuse_transmission.w) + behind * material.diffuse_transmission.xyz * material.diffuse_transmission.w;
     }
     vec3 diffuse = kd * albedo * irradiance / 3.14159265;
     if (shading.ibl == 0) {
         return diffuse;
     }
     vec2 ab = texture(brdf_lut, vec2(ndotv, rough)).xy;
-    vec3 specular = ae3d_shaders_lit_sky_reflection(reflect(-v, n), rough) * (f0 * ab.x + vec3(ab.y));
+    float seen_r = ae3d_shaders_lit_luminance(around) / max(ae3d_shaders_lit_luminance(open_r), 0.0001);
+    float seen_up = ae3d_shaders_lit_luminance(over) / max(ae3d_shaders_lit_luminance(open_up), 0.0001);
+    float seen = clamp(max(seen_r, seen_up), 0.0, 1.0);
+    float kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0);
+    vec3 reflected = mix(around / 3.14159265, ae3d_shaders_lit_sky_reflection(r, rough), kept);
+    vec3 specular = reflected * (f0 * ab.x + vec3(ab.y));
     return diffuse + specular * shading.ibl_intensity;
 }
 
@@ -1988,9 +2031,12 @@ void main() {
     float wet_mirror = 0.0;
     vec3 albedo = albedo6;
     if (wet > 0.001) {
-        albedo = albedo6 * (1.0 - 0.35 * wet);
-        adjusted = max(mix(adjusted0, 0.05, wet), 0.08);
-        wet_mirror = wet * 0.7;
+        float soak = wet * material.porosity * (1.0 - metal);
+        float film = wet * (1.0 - material.porosity);
+        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
     }
@@ -2002,9 +2048,22 @@ void main() {
     if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
         shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(Normal));
     }
+    float shaded_back = shaded;
+    if (material.diffuse_transmission.w > 0.0 && shading.shadows != 0) {
+        shaded_back = 1.0;
+        if (cascades.on != 0) {
+            shaded_back = ae3d_shaders_lit_shadow_factor(-Normal);
+        }
+        if (grid.key_lamp >= 0 && grid.lamp_base >= 0) {
+            shaded_back = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(-Normal));
+        }
+    }
     bool traced = world.rays == 1 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
     if (traced && shading.shadows != 0) {
-        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor());
+        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal));
+        if (material.diffuse_transmission.w > 0.0) {
+            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal));
+        }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos, vec2(world.cloud_drift.z, world.cloud_drift.w));
     if (px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -2025,7 +2084,7 @@ void main() {
             }
         }
         DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n);
-        lo = lo + (i == 0 ? dl.lit * sunlit * shaded : dl.lit) + dl.back_fill;
+        lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
         lo = lo + ae3d_shaders_lit_glitter(norm, view_dir, world.lights[0]) * sunlit * shaded;
@@ -2047,7 +2106,7 @@ void main() {
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
             DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n);
-            vec3 lit = ldl.lit * fade_out;
+            vec3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
             if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {

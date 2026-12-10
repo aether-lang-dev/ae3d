@@ -161,7 +161,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax
+GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -175,9 +175,9 @@ GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view t
     test_ray_occlusion test_ray_shadows test_readback_buffers
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
-    test_shadows test_skinned_render test_ssr test_taa test_texture_swap
+    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages test_instance_still test_host_framebuffer test_vk_host_target test_vk_native_window"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     turn=0
     for suite in tests/test_*.ae; do
@@ -833,7 +833,7 @@ step "Vulkan under the validation layer, synchronization included"
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view; do
+for name in test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
     reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"

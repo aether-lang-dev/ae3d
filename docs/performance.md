@@ -12,23 +12,42 @@ builds, the cost of starting and not of a frame):
 
 ```
 perf backend=vulkan frames=110 fps=86 gpu_shadow_ms=0.03 gpu_scene_ms=7.25 gpu_post_ms=0.01 cpu_ms=0.14 draws=6 width=1280 height=800
-perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03
+perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03 grass=0.00 fog=0.00 screen_pass=0.00 composite=0.01 post_rest=0.00
 ```
 
-On Vulkan the frame is split by ten timestamps -- the start, the crowds'
-sorts done, the rays' structure built, the end of the shadow work, the
-camera-depth prepass, the sky, the opaque draws, the occlusion, the
-transparent draws and the post chain -- so the second line says which
-stage a frame's cost is in: the scene's five, and the shadow work's three
-(the sorts, the rays' structure with the skinned figures posed into it,
-and the maps: the cascades and the lamps' faces). The same split is in the
+On Vulkan the frame is split by eighteen timestamps -- the start, the
+crowds' sorts done, the grass placed, the rays' structure built, the end of
+the shadow work; the camera depth, the opaque draws, the grass's blades,
+the sky, the occlusion, the transparent draws; the volumetric fog's start
+and end, the screen pass's, the composite's, and the post chain's end -- so
+the second line says which stage a frame's cost is in: the scene's five,
+the shadow work's three (the sorts, the rays' structure with the skinned
+figures posed into it, and the maps: the cascades and the lamps' faces),
+and the newer passes' own (#1275):
+
+- `grass`: the grass fields the device places, placed (a compute pass
+  before the shadows) and their blades drawn (after the other opaque
+  draws, between stamps of their own).
+- `fog`: the volumetric fog over the scene's light.
+- `screen_pass`: a program's pass in the scene's light
+  (`engine_set_screen_pass`).
+- `composite`: the tone curve, the colour grade (#1251) and FXAA. The grade
+  is a lookup inside the composite's pixel shader, not a pass, so its cost
+  is the composite's with it against without.
+- `post_rest`: the rest of post: the reflection, the temporal pass or
+  DLSS, the upscaler, depth of field, the bloom, the hooks (the overlay,
+  the readback).
+
+These leaves add up to the frame (the shadow work, the scene and post),
+since the stamps between them telescope: `test_vk_stages` holds a frame's
+leaves to its whole within a microsecond. The same split is in the
 editor's stats bar and in the agent channel's `frame.stats`.
 
 What each scene stage holds:
 
 - `camdepth`: nothing now. The depth is resolved after the opaque draws,
   so the stage stays, at zero, for a reader that names it.
-- `opaque`: the opaque draws.
+- `opaque`: the opaque draws, the grass's blades apart.
 - `sky`: the sky, drawn after them.
 - `occlusion`: the depth resolved for the occlusion, the reflection and the
   water.
@@ -101,6 +120,21 @@ animator's sections (`animator.profile`'s: the graph, the feet, the
 look) where the figures are evaluated on the calling thread (`AE3D_JOBS=1`,
 or the animator's pool off), since the profiler is read and written on
 one thread. A section nests in the one around it and is counted in both.
+
+On Vulkan the device's stages are sections too, one line each beside the
+CPU's (#1275): `profile gpu: <stage>: mean=... worst=... at=... calls=1`
+for each stage AE3D_PERF names, from the frame's timestamps. The device
+finishes a frame a frame or two after the CPU recorded it; its stages are
+counted at the frame it was recorded in, so `at=` is the same frame
+number as the CPU sections', and a worst frame is told apart as the CPU's
+or the device's. Where the device keeps no time (`timestamps_usable`), or
+the profiler is off, nothing is added and nothing is read.
+
+```
+profile gpu: fog: mean=0.226198 worst=0.268584 at=4 calls=1
+```
+
+(`test_vk_stages`' fogged ground, 12 frames at 640x360 on an M1 Pro.)
 
 A system adds its own with `profiler.section(name)` once, then
 `t = profiler.now()` and `t = profiler.add(id, t)` round what it times.

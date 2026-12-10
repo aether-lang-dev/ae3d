@@ -122,6 +122,8 @@ struct DrawMaterial {
     float layer_blend;
     vec4 parallax;
     vec4 parallax_steps;
+    vec4 diffuse_transmission;
+    float porosity;
 };
 struct ShadowCascades {
     int on;
@@ -308,6 +310,7 @@ struct DecalSurface {
 struct DirectLight {
     vec3 lit;
     vec3 back_fill;
+    vec3 through;
 };
 
 layout(location = 0) in vec2 fragTexCoord;
@@ -1293,8 +1296,11 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
     float hemisphere = max(ndotl_raw, 0.0);
     float fill = max(-ndotl_raw * 0.3, 0.0);
     vec3 back_fill = adjusted_colour * fill * albedo * 0.2 * attenuation;
-    vec3 lit = ae3d_shaders_lit_apply_energy_conservation(kd * albedo / 3.14159265359 * radiance * (hemisphere * under), specular * radiance * (hemisphere * under), clearcoat * radiance, sheen * radiance * (hemisphere * under)) + transmission * under;
-    return DirectLight(lit, back_fill);
+    float kept = 1.0 - material.diffuse_transmission.w;
+    float behind = max(-ndotl_raw, 0.0);
+    vec3 through = kd * albedo * material.diffuse_transmission.xyz * (material.diffuse_transmission.w * behind / 3.14159265359) * radiance * under;
+    vec3 lit = ae3d_shaders_lit_apply_energy_conservation(kd * albedo / 3.14159265359 * radiance * (hemisphere * under * kept), specular * radiance * (hemisphere * under), clearcoat * radiance, sheen * radiance * (hemisphere * under)) + transmission * under;
+    return DirectLight(lit, back_fill, through);
 }
 
 vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
@@ -1366,6 +1372,9 @@ vec3 ae3d_shaders_lit_sky_lit(vec3 n, vec3 v, vec3 albedo, vec3 f0, float rough,
     vec3 f = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
     vec3 irradiance = ae3d_shaders_lit_sky_irradiance(n);
+    if (material.diffuse_transmission.w > 0.0) {
+        irradiance = irradiance * (1.0 - material.diffuse_transmission.w) + ae3d_shaders_lit_sky_irradiance(-n) * material.diffuse_transmission.xyz * material.diffuse_transmission.w;
+    }
     vec3 diffuse = kd * albedo * irradiance / 3.14159265;
     if (shading.ibl == 0) {
         return diffuse;
@@ -1742,9 +1751,12 @@ void main() {
     float wet_mirror = 0.0;
     vec3 albedo = albedo6;
     if (wet > 0.001) {
-        albedo = albedo6 * (1.0 - 0.35 * wet);
-        adjusted = max(mix(adjusted0, 0.05, wet), 0.08);
-        wet_mirror = wet * 0.7;
+        float soak = wet * material.porosity * (1.0 - metal);
+        float film = wet * (1.0 - material.porosity);
+        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
     }
@@ -1755,6 +1767,16 @@ void main() {
     float shaded = shaded0;
     if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
         shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(Normal));
+    }
+    float shaded_back = shaded;
+    if (material.diffuse_transmission.w > 0.0 && shading.shadows != 0) {
+        shaded_back = 1.0;
+        if (cascades.on != 0) {
+            shaded_back = ae3d_shaders_lit_shadow_factor(-Normal);
+        }
+        if (grid.key_lamp >= 0 && grid.lamp_base >= 0) {
+            shaded_back = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(-Normal));
+        }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos, vec2(world.cloud_drift.z, world.cloud_drift.w));
     if (px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -1775,7 +1797,7 @@ void main() {
             }
         }
         DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n);
-        lo = lo + (i == 0 ? dl.lit * sunlit * shaded : dl.lit) + dl.back_fill;
+        lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
         lo = lo + ae3d_shaders_lit_glitter(norm, view_dir, world.lights[0]) * sunlit * shaded;
@@ -1797,7 +1819,7 @@ void main() {
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
             DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n);
-            vec3 lit = ldl.lit * fade_out;
+            vec3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
             if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {

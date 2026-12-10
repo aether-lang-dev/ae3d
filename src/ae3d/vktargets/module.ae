@@ -25,6 +25,7 @@ import ae3d.lampshadows
 exports (
     LAMP_SHADOW_SIZE,
     PRESENT_FIFO, PRESENT_MAILBOX, PRESENT_IMMEDIATE, set_present, present, present_name,
+    set_host_image, host_image, image_pixels,
     choose_formats, pick_samples, create_frame, destroy_frame, create_passes, destroy_passes, create_framebuffers,
     samples, color_format, scene_format, depth_format, velocity_format, offscreen, can_capture, image_count, image,
     image_view, swapchain, width, height, render_width, render_height, render_scale, set_render_scale, scaled,
@@ -45,6 +46,8 @@ exports (
     taa_framebuffer, taa_texture, taa_history_valid, set_taa_history, taa_current, set_taa_current,
     upscale_ensure, upscale_texture, upscale_framebuffer, upscale_release, upscale_count,
     dof_ensure, dof_texture, dof_framebuffer, dof_width, dof_height,
+    blur_ensure, blur_texture, blur_framebuffer, blur_tiles_width, blur_tiles_height, blur_width, blur_height,
+    destroy_blur_target, BLUR_TILE,
     screen_ensure, screen_texture, screen_framebuffer, screen_release,
     dlss_output, dlss_output_create, dlss_output_destroy, dlss_output_fresh, set_dlss_output_fresh,
     lod_bias_for_scale,
@@ -107,7 +110,13 @@ var g_swapchain: ptr = null
 var g_image_count = 0
 var g_images: ptr = null           // VkImage[image_count]
 var g_views: ptr = null            // VkImageView[image_count]
-var g_offscreen_memory: ptr = null // the offscreen image's memory
+var g_offscreen_memory: ptr = null // the offscreen image's memory; null for the host's image
+// The host's image the frame is drawn into in place of the offscreen one
+// this module would make (set_host_image): the host made it and owns it, and
+// it is never destroyed here.
+var g_host_image: ptr = null
+var g_host_width = 0
+var g_host_height = 0
 var g_can_capture = false          // the surface allows a transfer-source swapchain
 // The scene's own targets: the multisampled colour, the depth, the
 // multisampled motion vectors and the resolved ones as a texture.
@@ -212,6 +221,12 @@ var g_dof_textures: ptr = null         // int[2]
 var g_dof_framebuffers: ptr = null     // VkFramebuffer[2]
 var g_dof_width = 0
 var g_dof_height = 0
+var g_blur_textures: ptr = null        // int[5]: the tiles, their neighbours', the blurred light, the tiles' rows, the pixels
+var g_blur_framebuffers: ptr = null    // VkFramebuffer[5]
+var g_blur_tiles_width = 0
+var g_blur_tiles_height = 0
+var g_blur_width = 0
+var g_blur_height = 0
 
 // The program's screen pass before the tone curve (#1119): the scene's
 // light as it leaves it, in the scene's format at the size of what it
@@ -512,9 +527,23 @@ create_colour() -> bool {
     return true
 }
 
+// The image the frame is drawn into in place of the one create_offscreen
+// makes: the host's, RGBA8 unorm, `w` by `h`, usable as a colour attachment
+// and a transfer source; null goes back to this module's own. Taken the next
+// time the frame is made (vkframe.resize).
+set_host_image(image: @keep ptr, w: int, h: int) {
+    g_host_image = image
+    g_host_width = w
+    g_host_height = h
+}
+
+host_image() -> ptr { return g_host_image }
+
 // The offscreen equivalent of a swapchain: one image the pass resolves
-// into, which is then copied to a host-visible buffer for the caller.
+// into, which is then copied to a host-visible buffer for the caller -- or
+// the host's own image, drawn into and left to the host.
 create_offscreen(w: int, h: int) -> bool {
+    if g_host_image != null { return create_hosted() }
     g_width = w
     g_height = h
     if g_width < 1 { g_width = 1 }
@@ -529,6 +558,37 @@ create_offscreen(w: int, h: int) -> bool {
     (g_images as ptr[])[0] = made.image
     (g_views as ptr[])[0] = made.view
     g_offscreen_memory = made.memory
+    if !create_colour() { return false }
+    return create_depth()
+}
+
+// The frame drawn into the host's image: its size the image's, a view of it
+// made here (and destroyed with the frame), the image itself left alone.
+create_hosted() -> bool {
+    g_width = g_host_width
+    g_height = g_host_height
+    scale_extent()
+    g_image_count = 1
+    g_images = calloc(1, 8)
+    g_views = calloc(1, 8)
+    (g_images as ptr[])[0] = g_host_image
+    g_offscreen_memory = null
+    vi = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
+    vi.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    vi.image = g_host_image
+    vi.viewType = vk.IMAGE_VIEW_TYPE_2D
+    vi.format = g_color_format
+    vi.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    vi.subresourceRange.levelCount = 1
+    vi.subresourceRange.layerCount = 1
+    c = cell()
+    r = vk.vkCreateImageView(vkhost.device(), vi as ptr, null, c)
+    free(vi as ptr)
+    if r != vk.SUCCESS {
+        vkdevice.fail("the host's image would not take a view (VkResult ${r})")
+        return false
+    }
+    (g_views as ptr[])[0] = (c as ptr[])[0]
     if !create_colour() { return false }
     return create_depth()
 }
@@ -1159,6 +1219,64 @@ fn cleared_view_image() -> bool {
 
 var g_view_read: ptr = null
 var g_view_read_bytes = 0
+
+var g_image_read: ptr = null
+var g_image_read_bytes = 0
+
+// An RGBA8 image's pixels, top row first, `w` by `h`, read back with the
+// device waited on: the image is in `layout` and is left in it. In a buffer
+// of this module's that the next read overwrites; null when it could not be
+// read. What a host reads its own image with, as OpenGL's
+// offscreen.target_pixels.
+image_pixels(image: ptr, w: int, h: int, layout: int) -> ptr {
+    if image == null || w < 1 || h < 1 { return null }
+    bytes = w * h * 4
+    host = vkhost.host_buffer(bytes)
+    if host == null { return null }
+    commands = vkhost.once_begin()
+    if commands == null {
+        vkhost.host_buffer_free(host)
+        return null
+    }
+    barrier = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
+    barrier.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    barrier.oldLayout = layout
+    barrier.newLayout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    barrier.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    barrier.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    barrier.image = image
+    barrier.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    barrier.subresourceRange.levelCount = 1
+    barrier.subresourceRange.layerCount = 1
+    barrier.srcAccessMask = vk.ACCESS_MEMORY_WRITE_BIT
+    barrier.dstAccessMask = vk.ACCESS_TRANSFER_READ_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null,
+                            1, barrier as ptr)
+    region = calloc(1, sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
+    region.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    region.imageSubresource.layerCount = 1
+    region.imageExtent.width = w
+    region.imageExtent.height = h
+    region.imageExtent.depth = 1
+    vk.vkCmdCopyImageToBuffer(commands, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.buffer, 1, region as ptr)
+    free(region as ptr)
+    barrier.oldLayout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    barrier.newLayout = layout
+    barrier.srcAccessMask = vk.ACCESS_TRANSFER_READ_BIT
+    barrier.dstAccessMask = vk.ACCESS_MEMORY_READ_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, null, 0, null,
+                            1, barrier as ptr)
+    free(barrier as ptr)
+    vkhost.once_end(commands)
+    if bytes > g_image_read_bytes {
+        if g_image_read != null { free(g_image_read) }
+        g_image_read = malloc(bytes as long)
+        g_image_read_bytes = bytes
+    }
+    memcpy(g_image_read, host.mapped, bytes as long)
+    vkhost.host_buffer_free(host)
+    return g_image_read
+}
 
 // The loaded view's final image as RGBA bytes, top row first, `w` by `h`,
 // read back with the device waited on: in a buffer of this module's that the
@@ -1956,6 +2074,97 @@ destroy_dof_target() {
     g_dof_width = 0
     g_dof_height = 0
 }
+// Motion blur's targets (#1273), in the scene's format: its tiles and their
+// neighbours' at a tile a texel, BLUR_TILE pixels of the scene's (0 and 1);
+// the blurred light at the light's size, `out_w` by `out_h` (the scene's,
+// or the frame's where DLSS made the light) (2); the tiles' rows, a tile
+// across and a pixel down (3), which the tiles are taken from; and each
+// pixel's streak and depth, packed, at the scene's size (4). Made when
+// first asked for and gone with the frame.
+const BLUR_TILE = 20
+const BLUR_TARGETS = 5
+blur_ensure(out_w: int, out_h: int) -> bool {
+    if g_blur_textures != null { return true }
+    if g_hdr_pass == null { return false }
+    tw = (g_render_width + BLUR_TILE - 1) / BLUR_TILE
+    th = (g_render_height + BLUR_TILE - 1) / BLUR_TILE
+    if tw < 1 { tw = 1 }
+    if th < 1 { th = 1 }
+    textures = calloc(BLUR_TARGETS, 4)
+    framebuffers = calloc(BLUR_TARGETS, 8)
+    views = calloc(1, 8)
+    k = 0
+    while k < BLUR_TARGETS {
+        w = tw
+        h = th
+        if k == 2 {
+            w = out_w
+            h = out_h
+        }
+        if k == 3 { h = g_render_height }
+        if k == 4 {
+            w = g_render_width
+            h = g_render_height
+        }
+        handle = colour_texture(w, h, "motion-blur")
+        fb = null as ptr
+        if handle != 0 {
+            (views as ptr[])[0] = vktexture.view(handle)
+            fb = made_framebuffer(g_hdr_pass, views, 1, w, h)
+        }
+        (textures as int[])[k] = handle
+        (framebuffers as ptr[])[k] = fb
+        if handle == 0 || fb == null {
+            if fb == null && handle != 0 { vkdevice.fail("motion blur vkCreateFramebuffer failed") }
+            free(views)
+            g_blur_textures = textures
+            g_blur_framebuffers = framebuffers
+            destroy_blur_target()
+            return false
+        }
+        k = k + 1
+    }
+    free(views)
+    g_blur_textures = textures
+    g_blur_framebuffers = framebuffers
+    g_blur_tiles_width = tw
+    g_blur_tiles_height = th
+    g_blur_width = out_w
+    g_blur_height = out_h
+    return true
+}
+blur_texture(k: int) -> int {
+    if g_blur_textures == null { return 0 }
+    return (g_blur_textures as int[])[k]
+}
+blur_framebuffer(k: int) -> ptr {
+    if g_blur_framebuffers == null { return null }
+    return (g_blur_framebuffers as ptr[])[k]
+}
+blur_tiles_width() -> int { return g_blur_tiles_width }
+blur_tiles_height() -> int { return g_blur_tiles_height }
+blur_width() -> int { return g_blur_width }
+blur_height() -> int { return g_blur_height }
+destroy_blur_target() {
+    if g_blur_textures == null { return }
+    d = vkhost.device()
+    k = 0
+    while k < BLUR_TARGETS {
+        fb = (g_blur_framebuffers as ptr[])[k]
+        if fb != null { vk.vkDestroyFramebuffer(d, fb, null) }
+        handle = (g_blur_textures as int[])[k]
+        if handle != 0 { vkdesc.texture_destroy(handle) }
+        k = k + 1
+    }
+    free(g_blur_textures)
+    free(g_blur_framebuffers)
+    g_blur_textures = null
+    g_blur_framebuffers = null
+    g_blur_tiles_width = 0
+    g_blur_tiles_height = 0
+    g_blur_width = 0
+    g_blur_height = 0
+}
 upscale_texture(k: int) -> int {
     if g_upscale_textures == null { return 0 }
     return (g_upscale_textures as int[])[k]
@@ -2148,11 +2357,13 @@ destroy_frame() {
     g_views = null
     g_post_framebuffers = null
     // An offscreen target's image is owned here, unlike a swapchain's,
-    // which the swapchain owns and destroys with itself. (The buffers a
-    // frame is read back into are ae3d.vkreadback's, released by its hook.)
-    if g_offscreen && g_images != null && (g_images as ptr[])[0] != null {
+    // which the swapchain owns and destroys with itself, or the host's,
+    // whose memory is not ours either: an image this module made is the one
+    // with memory it allocated. (The buffers a frame is read back into are
+    // ae3d.vkreadback's, released by its hook.)
+    if g_offscreen && g_images != null && (g_images as ptr[])[0] != null && g_offscreen_memory != null {
         vk.vkDestroyImage(d, (g_images as ptr[])[0], null)
-        if g_offscreen_memory != null { vk.vkFreeMemory(d, g_offscreen_memory, null) }
+        vk.vkFreeMemory(d, g_offscreen_memory, null)
         g_offscreen_memory = null
     }
     if g_images != null { free(g_images) }
@@ -2176,6 +2387,7 @@ destroy_frame() {
     destroy_cloud_target()
     destroy_upscale_target()
     destroy_dof_target()
+    destroy_blur_target()
     destroy_screen_target()
     unkept(g_colour)
     g_colour = null
@@ -2190,8 +2402,8 @@ destroy_frame() {
     g_image_count = 0
 }
 // --- generated by scripts/gen_view_swap.py: the state a view swaps ---
-// 82 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
-const VIEW_CELLS = 82
+// 91 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
+const VIEW_CELLS = 91
 
 view_save(cells: ptr) {
     ((cells + 0) as int[])[0] = g_bloom_count
@@ -2214,68 +2426,77 @@ view_save(cells: ptr) {
     ((cells + 136) as ptr[])[0] = g_images
     ((cells + 144) as ptr[])[0] = g_views
     ((cells + 152) as ptr[])[0] = g_offscreen_memory
-    ((cells + 160) as ptr[])[0] = g_colour
-    ((cells + 168) as ptr[])[0] = g_depth
-    ((cells + 176) as ptr[])[0] = g_velocity
-    ((cells + 184) as int[])[0] = g_velocity_texture
-    ((cells + 192) as ptr[])[0] = g_scene_pass
-    ((cells + 200) as ptr[])[0] = g_scene_pass_first
-    ((cells + 208) as ptr[])[0] = g_scene_pass_rest
-    ((cells + 216) as ptr[])[0] = g_shadow_pass
-    ((cells + 224) as ptr[])[0] = g_lamp_pass
-    ((cells + 232) as ptr[])[0] = g_camdepth_pass
-    ((cells + 240) as ptr[])[0] = g_hdr_pass
-    ((cells + 248) as ptr[])[0] = g_ldr_pass
-    ((cells + 256) as ptr[])[0] = g_post_pass
-    ((cells + 264) as ptr[])[0] = g_shadow_framebuffer
-    ((cells + 272) as ptr[])[0] = g_shadow
-    ((cells + 280) as ptr[])[0] = g_shadow_sampler
-    ((cells + 288) as int[])[0] = g_shadow_targets
-    if g_shadow_ready { ((cells + 296) as int[])[0] = 1 } else { ((cells + 296) as int[])[0] = 0 }
-    ((cells + 304) as ptr[])[0] = g_lamp
-    ((cells + 312) as ptr[])[0] = g_lamp_static
-    ((cells + 320) as ptr[])[0] = g_lamp_framebuffer
-    ((cells + 328) as ptr[])[0] = g_lamp_static_framebuffer
-    ((cells + 336) as ptr[])[0] = g_lamp_sampler
-    ((cells + 344) as int[])[0] = g_lamp_generation
-    ((cells + 352) as int[])[0] = g_shadow_tile
-    ((cells + 360) as int[])[0] = g_lamp_face
-    if g_is_view { ((cells + 368) as int[])[0] = 1 } else { ((cells + 368) as int[])[0] = 0 }
-    ((cells + 376) as ptr[])[0] = g_scene_framebuffer
-    ((cells + 384) as ptr[])[0] = g_resolve_framebuffer
-    ((cells + 392) as ptr[])[0] = g_post_framebuffers
-    ((cells + 400) as int[])[0] = g_post_texture
-    ((cells + 408) as int[])[0] = g_ldr_texture
-    ((cells + 416) as ptr[])[0] = g_ldr_framebuffer
-    ((cells + 424) as ptr[])[0] = g_camdepth_framebuffer
-    ((cells + 432) as ptr[])[0] = g_camdepth
-    ((cells + 440) as ptr[])[0] = g_camdepth_sampler
-    ((cells + 448) as int[])[0] = g_camdepth_width
-    ((cells + 456) as int[])[0] = g_camdepth_height
-    ((cells + 464) as int[])[0] = g_camdepth_serial
-    ((cells + 472) as ptr[])[0] = g_ssr_framebuffer
-    ((cells + 480) as int[])[0] = g_ssr_reflect_texture
-    ((cells + 488) as ptr[])[0] = g_ssr_blur_textures
-    ((cells + 496) as ptr[])[0] = g_ssr_blur_framebuffers
-    ((cells + 504) as int[])[0] = g_occlusion_texture
-    ((cells + 512) as ptr[])[0] = g_occlusion_framebuffer
-    ((cells + 520) as ptr[])[0] = g_taa_texture
-    ((cells + 528) as ptr[])[0] = g_taa_framebuffer
-    if g_taa_history_valid { ((cells + 536) as int[])[0] = 1 } else { ((cells + 536) as int[])[0] = 0 }
-    ((cells + 544) as int[])[0] = g_taa_current
-    ((cells + 552) as ptr[])[0] = g_upscale_textures
-    ((cells + 560) as ptr[])[0] = g_upscale_framebuffers
-    ((cells + 568) as ptr[])[0] = g_dof_textures
-    ((cells + 576) as ptr[])[0] = g_dof_framebuffers
-    ((cells + 584) as int[])[0] = g_dof_width
-    ((cells + 592) as int[])[0] = g_dof_height
-    ((cells + 600) as int[])[0] = g_screen_texture
-    ((cells + 608) as ptr[])[0] = g_screen_framebuffer
-    ((cells + 616) as int[])[0] = g_screen_width
-    ((cells + 624) as int[])[0] = g_screen_height
-    ((cells + 632) as int[])[0] = g_dlss_output
-    if g_dlss_output_fresh { ((cells + 640) as int[])[0] = 1 } else { ((cells + 640) as int[])[0] = 0 }
-    ((cells + 648) as int[])[0] = g_view_texture
+    ((cells + 160) as ptr[])[0] = g_host_image
+    ((cells + 168) as int[])[0] = g_host_width
+    ((cells + 176) as int[])[0] = g_host_height
+    ((cells + 184) as ptr[])[0] = g_colour
+    ((cells + 192) as ptr[])[0] = g_depth
+    ((cells + 200) as ptr[])[0] = g_velocity
+    ((cells + 208) as int[])[0] = g_velocity_texture
+    ((cells + 216) as ptr[])[0] = g_scene_pass
+    ((cells + 224) as ptr[])[0] = g_scene_pass_first
+    ((cells + 232) as ptr[])[0] = g_scene_pass_rest
+    ((cells + 240) as ptr[])[0] = g_shadow_pass
+    ((cells + 248) as ptr[])[0] = g_lamp_pass
+    ((cells + 256) as ptr[])[0] = g_camdepth_pass
+    ((cells + 264) as ptr[])[0] = g_hdr_pass
+    ((cells + 272) as ptr[])[0] = g_ldr_pass
+    ((cells + 280) as ptr[])[0] = g_post_pass
+    ((cells + 288) as ptr[])[0] = g_shadow_framebuffer
+    ((cells + 296) as ptr[])[0] = g_shadow
+    ((cells + 304) as ptr[])[0] = g_shadow_sampler
+    ((cells + 312) as int[])[0] = g_shadow_targets
+    if g_shadow_ready { ((cells + 320) as int[])[0] = 1 } else { ((cells + 320) as int[])[0] = 0 }
+    ((cells + 328) as ptr[])[0] = g_lamp
+    ((cells + 336) as ptr[])[0] = g_lamp_static
+    ((cells + 344) as ptr[])[0] = g_lamp_framebuffer
+    ((cells + 352) as ptr[])[0] = g_lamp_static_framebuffer
+    ((cells + 360) as ptr[])[0] = g_lamp_sampler
+    ((cells + 368) as int[])[0] = g_lamp_generation
+    ((cells + 376) as int[])[0] = g_shadow_tile
+    ((cells + 384) as int[])[0] = g_lamp_face
+    if g_is_view { ((cells + 392) as int[])[0] = 1 } else { ((cells + 392) as int[])[0] = 0 }
+    ((cells + 400) as ptr[])[0] = g_scene_framebuffer
+    ((cells + 408) as ptr[])[0] = g_resolve_framebuffer
+    ((cells + 416) as ptr[])[0] = g_post_framebuffers
+    ((cells + 424) as int[])[0] = g_post_texture
+    ((cells + 432) as int[])[0] = g_ldr_texture
+    ((cells + 440) as ptr[])[0] = g_ldr_framebuffer
+    ((cells + 448) as ptr[])[0] = g_camdepth_framebuffer
+    ((cells + 456) as ptr[])[0] = g_camdepth
+    ((cells + 464) as ptr[])[0] = g_camdepth_sampler
+    ((cells + 472) as int[])[0] = g_camdepth_width
+    ((cells + 480) as int[])[0] = g_camdepth_height
+    ((cells + 488) as int[])[0] = g_camdepth_serial
+    ((cells + 496) as ptr[])[0] = g_ssr_framebuffer
+    ((cells + 504) as int[])[0] = g_ssr_reflect_texture
+    ((cells + 512) as ptr[])[0] = g_ssr_blur_textures
+    ((cells + 520) as ptr[])[0] = g_ssr_blur_framebuffers
+    ((cells + 528) as int[])[0] = g_occlusion_texture
+    ((cells + 536) as ptr[])[0] = g_occlusion_framebuffer
+    ((cells + 544) as ptr[])[0] = g_taa_texture
+    ((cells + 552) as ptr[])[0] = g_taa_framebuffer
+    if g_taa_history_valid { ((cells + 560) as int[])[0] = 1 } else { ((cells + 560) as int[])[0] = 0 }
+    ((cells + 568) as int[])[0] = g_taa_current
+    ((cells + 576) as ptr[])[0] = g_upscale_textures
+    ((cells + 584) as ptr[])[0] = g_upscale_framebuffers
+    ((cells + 592) as ptr[])[0] = g_dof_textures
+    ((cells + 600) as ptr[])[0] = g_dof_framebuffers
+    ((cells + 608) as int[])[0] = g_dof_width
+    ((cells + 616) as int[])[0] = g_dof_height
+    ((cells + 624) as ptr[])[0] = g_blur_textures
+    ((cells + 632) as ptr[])[0] = g_blur_framebuffers
+    ((cells + 640) as int[])[0] = g_blur_tiles_width
+    ((cells + 648) as int[])[0] = g_blur_tiles_height
+    ((cells + 656) as int[])[0] = g_blur_width
+    ((cells + 664) as int[])[0] = g_blur_height
+    ((cells + 672) as int[])[0] = g_screen_texture
+    ((cells + 680) as ptr[])[0] = g_screen_framebuffer
+    ((cells + 688) as int[])[0] = g_screen_width
+    ((cells + 696) as int[])[0] = g_screen_height
+    ((cells + 704) as int[])[0] = g_dlss_output
+    if g_dlss_output_fresh { ((cells + 712) as int[])[0] = 1 } else { ((cells + 712) as int[])[0] = 0 }
+    ((cells + 720) as int[])[0] = g_view_texture
 }
 
 view_load(cells: ptr) {
@@ -2299,68 +2520,77 @@ view_load(cells: ptr) {
     g_images = ((cells + 136) as ptr[])[0]
     g_views = ((cells + 144) as ptr[])[0]
     g_offscreen_memory = ((cells + 152) as ptr[])[0]
-    g_colour = ((cells + 160) as ptr[])[0]
-    g_depth = ((cells + 168) as ptr[])[0]
-    g_velocity = ((cells + 176) as ptr[])[0]
-    g_velocity_texture = ((cells + 184) as int[])[0]
-    g_scene_pass = ((cells + 192) as ptr[])[0]
-    g_scene_pass_first = ((cells + 200) as ptr[])[0]
-    g_scene_pass_rest = ((cells + 208) as ptr[])[0]
-    g_shadow_pass = ((cells + 216) as ptr[])[0]
-    g_lamp_pass = ((cells + 224) as ptr[])[0]
-    g_camdepth_pass = ((cells + 232) as ptr[])[0]
-    g_hdr_pass = ((cells + 240) as ptr[])[0]
-    g_ldr_pass = ((cells + 248) as ptr[])[0]
-    g_post_pass = ((cells + 256) as ptr[])[0]
-    g_shadow_framebuffer = ((cells + 264) as ptr[])[0]
-    g_shadow = ((cells + 272) as ptr[])[0]
-    g_shadow_sampler = ((cells + 280) as ptr[])[0]
-    g_shadow_targets = ((cells + 288) as int[])[0]
-    g_shadow_ready = ((cells + 296) as int[])[0] != 0
-    g_lamp = ((cells + 304) as ptr[])[0]
-    g_lamp_static = ((cells + 312) as ptr[])[0]
-    g_lamp_framebuffer = ((cells + 320) as ptr[])[0]
-    g_lamp_static_framebuffer = ((cells + 328) as ptr[])[0]
-    g_lamp_sampler = ((cells + 336) as ptr[])[0]
-    g_lamp_generation = ((cells + 344) as int[])[0]
-    g_shadow_tile = ((cells + 352) as int[])[0]
-    g_lamp_face = ((cells + 360) as int[])[0]
-    g_is_view = ((cells + 368) as int[])[0] != 0
-    g_scene_framebuffer = ((cells + 376) as ptr[])[0]
-    g_resolve_framebuffer = ((cells + 384) as ptr[])[0]
-    g_post_framebuffers = ((cells + 392) as ptr[])[0]
-    g_post_texture = ((cells + 400) as int[])[0]
-    g_ldr_texture = ((cells + 408) as int[])[0]
-    g_ldr_framebuffer = ((cells + 416) as ptr[])[0]
-    g_camdepth_framebuffer = ((cells + 424) as ptr[])[0]
-    g_camdepth = ((cells + 432) as ptr[])[0]
-    g_camdepth_sampler = ((cells + 440) as ptr[])[0]
-    g_camdepth_width = ((cells + 448) as int[])[0]
-    g_camdepth_height = ((cells + 456) as int[])[0]
-    g_camdepth_serial = ((cells + 464) as int[])[0]
-    g_ssr_framebuffer = ((cells + 472) as ptr[])[0]
-    g_ssr_reflect_texture = ((cells + 480) as int[])[0]
-    g_ssr_blur_textures = ((cells + 488) as ptr[])[0]
-    g_ssr_blur_framebuffers = ((cells + 496) as ptr[])[0]
-    g_occlusion_texture = ((cells + 504) as int[])[0]
-    g_occlusion_framebuffer = ((cells + 512) as ptr[])[0]
-    g_taa_texture = ((cells + 520) as ptr[])[0]
-    g_taa_framebuffer = ((cells + 528) as ptr[])[0]
-    g_taa_history_valid = ((cells + 536) as int[])[0] != 0
-    g_taa_current = ((cells + 544) as int[])[0]
-    g_upscale_textures = ((cells + 552) as ptr[])[0]
-    g_upscale_framebuffers = ((cells + 560) as ptr[])[0]
-    g_dof_textures = ((cells + 568) as ptr[])[0]
-    g_dof_framebuffers = ((cells + 576) as ptr[])[0]
-    g_dof_width = ((cells + 584) as int[])[0]
-    g_dof_height = ((cells + 592) as int[])[0]
-    g_screen_texture = ((cells + 600) as int[])[0]
-    g_screen_framebuffer = ((cells + 608) as ptr[])[0]
-    g_screen_width = ((cells + 616) as int[])[0]
-    g_screen_height = ((cells + 624) as int[])[0]
-    g_dlss_output = ((cells + 632) as int[])[0]
-    g_dlss_output_fresh = ((cells + 640) as int[])[0] != 0
-    g_view_texture = ((cells + 648) as int[])[0]
+    g_host_image = ((cells + 160) as ptr[])[0]
+    g_host_width = ((cells + 168) as int[])[0]
+    g_host_height = ((cells + 176) as int[])[0]
+    g_colour = ((cells + 184) as ptr[])[0]
+    g_depth = ((cells + 192) as ptr[])[0]
+    g_velocity = ((cells + 200) as ptr[])[0]
+    g_velocity_texture = ((cells + 208) as int[])[0]
+    g_scene_pass = ((cells + 216) as ptr[])[0]
+    g_scene_pass_first = ((cells + 224) as ptr[])[0]
+    g_scene_pass_rest = ((cells + 232) as ptr[])[0]
+    g_shadow_pass = ((cells + 240) as ptr[])[0]
+    g_lamp_pass = ((cells + 248) as ptr[])[0]
+    g_camdepth_pass = ((cells + 256) as ptr[])[0]
+    g_hdr_pass = ((cells + 264) as ptr[])[0]
+    g_ldr_pass = ((cells + 272) as ptr[])[0]
+    g_post_pass = ((cells + 280) as ptr[])[0]
+    g_shadow_framebuffer = ((cells + 288) as ptr[])[0]
+    g_shadow = ((cells + 296) as ptr[])[0]
+    g_shadow_sampler = ((cells + 304) as ptr[])[0]
+    g_shadow_targets = ((cells + 312) as int[])[0]
+    g_shadow_ready = ((cells + 320) as int[])[0] != 0
+    g_lamp = ((cells + 328) as ptr[])[0]
+    g_lamp_static = ((cells + 336) as ptr[])[0]
+    g_lamp_framebuffer = ((cells + 344) as ptr[])[0]
+    g_lamp_static_framebuffer = ((cells + 352) as ptr[])[0]
+    g_lamp_sampler = ((cells + 360) as ptr[])[0]
+    g_lamp_generation = ((cells + 368) as int[])[0]
+    g_shadow_tile = ((cells + 376) as int[])[0]
+    g_lamp_face = ((cells + 384) as int[])[0]
+    g_is_view = ((cells + 392) as int[])[0] != 0
+    g_scene_framebuffer = ((cells + 400) as ptr[])[0]
+    g_resolve_framebuffer = ((cells + 408) as ptr[])[0]
+    g_post_framebuffers = ((cells + 416) as ptr[])[0]
+    g_post_texture = ((cells + 424) as int[])[0]
+    g_ldr_texture = ((cells + 432) as int[])[0]
+    g_ldr_framebuffer = ((cells + 440) as ptr[])[0]
+    g_camdepth_framebuffer = ((cells + 448) as ptr[])[0]
+    g_camdepth = ((cells + 456) as ptr[])[0]
+    g_camdepth_sampler = ((cells + 464) as ptr[])[0]
+    g_camdepth_width = ((cells + 472) as int[])[0]
+    g_camdepth_height = ((cells + 480) as int[])[0]
+    g_camdepth_serial = ((cells + 488) as int[])[0]
+    g_ssr_framebuffer = ((cells + 496) as ptr[])[0]
+    g_ssr_reflect_texture = ((cells + 504) as int[])[0]
+    g_ssr_blur_textures = ((cells + 512) as ptr[])[0]
+    g_ssr_blur_framebuffers = ((cells + 520) as ptr[])[0]
+    g_occlusion_texture = ((cells + 528) as int[])[0]
+    g_occlusion_framebuffer = ((cells + 536) as ptr[])[0]
+    g_taa_texture = ((cells + 544) as ptr[])[0]
+    g_taa_framebuffer = ((cells + 552) as ptr[])[0]
+    g_taa_history_valid = ((cells + 560) as int[])[0] != 0
+    g_taa_current = ((cells + 568) as int[])[0]
+    g_upscale_textures = ((cells + 576) as ptr[])[0]
+    g_upscale_framebuffers = ((cells + 584) as ptr[])[0]
+    g_dof_textures = ((cells + 592) as ptr[])[0]
+    g_dof_framebuffers = ((cells + 600) as ptr[])[0]
+    g_dof_width = ((cells + 608) as int[])[0]
+    g_dof_height = ((cells + 616) as int[])[0]
+    g_blur_textures = ((cells + 624) as ptr[])[0]
+    g_blur_framebuffers = ((cells + 632) as ptr[])[0]
+    g_blur_tiles_width = ((cells + 640) as int[])[0]
+    g_blur_tiles_height = ((cells + 648) as int[])[0]
+    g_blur_width = ((cells + 656) as int[])[0]
+    g_blur_height = ((cells + 664) as int[])[0]
+    g_screen_texture = ((cells + 672) as int[])[0]
+    g_screen_framebuffer = ((cells + 680) as ptr[])[0]
+    g_screen_width = ((cells + 688) as int[])[0]
+    g_screen_height = ((cells + 696) as int[])[0]
+    g_dlss_output = ((cells + 704) as int[])[0]
+    g_dlss_output_fresh = ((cells + 712) as int[])[0] != 0
+    g_view_texture = ((cells + 720) as int[])[0]
 }
 
 // Every variable as a frame with nothing made has it.
@@ -2385,6 +2615,9 @@ view_reset() {
     g_images = null
     g_views = null
     g_offscreen_memory = null
+    g_host_image = null
+    g_host_width = 0
+    g_host_height = 0
     g_colour = null
     g_depth = null
     g_velocity = null
@@ -2440,6 +2673,12 @@ view_reset() {
     g_dof_framebuffers = null
     g_dof_width = 0
     g_dof_height = 0
+    g_blur_textures = null
+    g_blur_framebuffers = null
+    g_blur_tiles_width = 0
+    g_blur_tiles_height = 0
+    g_blur_width = 0
+    g_blur_height = 0
     g_screen_texture = 0
     g_screen_framebuffer = null
     g_screen_width = 0

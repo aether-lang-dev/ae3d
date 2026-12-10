@@ -440,7 +440,15 @@ not bodies at all but a model each, stepped with the world.
   road, as instances of one quad, the oldest laid over when all `n` are
   down; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
-  slow slide does not billow; and `sound(c, cylinders)` plays an engine
+  slow slide does not billow; `spray(c, seed)` (#1377) throws the road's
+  water from each tyre, by the world's wetness (`engine_wetness`) and the
+  tread's speed (from 3 m/s, full at 50), from the back of the contact, up
+  and back at 0.09 of the tread's speed. The drops are mostly 0.1 mm and
+  under (TRL's spray studies; Weir, Strange and Heffley, FHWA 1978), the
+  air's within 0.03 s (Stokes), so the spray is a mist that rises a metre
+  or so, hangs in the wake and settles at 0.3 m/s: the car behind drives
+  into it. Soaked at 25 m/s, test_car has it about a metre up and metres
+  behind; dry, or at a crawl, there is none; and `sound(c, cylinders)` plays an engine
   note pitched by the revs and the firing order, tyre squeal from 0.85 of
   the peak (a car is heard at its limit) and wind by the speed, made at
   start-up, so no audio file ships.
@@ -676,7 +684,8 @@ mesh to the bit. A crash's press, from the contact to the dent with the
 state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
 time: the normals around it read the moved corners from the mesh, where
 the press has put them, rather than working out each one's folds again
-for every face around it. Contact dents
+for every face around it; `press_ns(c)` reads what a crumple's presses
+took, the listeners left out. Contact dents
 without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
 crash, a wall crash and a head-on one on Vulkan.
 

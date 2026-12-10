@@ -50,6 +50,7 @@ import ae3d.gpu (GpuShader, QuotedSpirv)
 import ae3d.shaders.fxaa
 import ae3d.shaders.upscale
 import ae3d.shaders.dof
+import ae3d.shaders.motionblur
 import ae3d.shaders.bloom
 import ae3d.shaders.depth
 import ae3d.shaders.resolve
@@ -75,6 +76,7 @@ import ae3d.shaders.throng (Throng)
 import ae3d.vkquote (VertexRing)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, TextureArray, Floats, Vec4s, zero_mat4, splat4, AccelerationStructure)
 import std.io
+import ae3d.profiler
 import std.string
 
 exports (picture_update, 
@@ -84,7 +86,7 @@ exports (picture_update,
     VIEW_FRAME_CELLS, view_frame_new, view_frame_in, view_frame_out, view_frame_on, view_blit,
     start, shutdown, ready, resize, set_present, present_name_now, frame_begin, frame_end, flush_uploads,
     add_hooks, frame_wait, frame_done, set_fence_wait_ms, hold_fence, frame_bgr, frame_commands, frame_slot, frame_image, frame_view, frame_format,
-    frame_offscreen, frame_copyable, frame_width, frame_height, render_width, render_height, recording, pass_open,
+    remake, frame_offscreen, frame_hosted, frame_copyable, frame_width, frame_height, render_width, render_height, recording, pass_open,
     offscreen_width, offscreen_height, draw, draw_range, set_additive, draw_indirect, draw_cut, draw_pulled, draw_sky, cloud_pass, sky_capture_pass, set_screen_quad, set_blend, set_normal_map, set_emissive_map, set_surface_map, set_layer_maps, set_pose_bank, set_damage_mask,
     set_face_culling, set_shadows, shadows, shadow_begin, shadow_draw, shadow_end, shadow_viewport, shadow_done,
     lamp_shadow_begin, lamp_shadow_tile, lamp_static_begin, lamp_copy, lamp_shadow_generation,
@@ -92,7 +94,9 @@ exports (picture_update,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, pass_ms, pipeline_binds, set_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
+    stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
+    set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_ssr, ssr, set_ssr_params, ssr_road_height, ssr_strength, set_ssao, ssao, ssao_radius,
     ssao_intensity, occlusion_pass, mark_sky_done, mark_opaque_done, mark_occlusion_done,
     prepass_available, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
@@ -125,13 +129,40 @@ const FRAMES = 2
 // semaphore that the frame's submit signals and its present waits on.
 const PRESENT_IMAGES = 16
 // Timestamps a frame, and the stages they split its time into: 0 shadow
-// (all of 8 to 10), 1 scene (all of 3 to 7), 2 post, 3 camera depth, 4 sky,
-// 5 opaque, 6 occlusion, 7 transparent, and the shadow stage's own split:
-// 8 the crowds' sorts, 9 the rays' structure, 10 the maps (and any lamp's
-// faces). The stamps in order: the frame's start, the sorts done, the
-// structure built, the shadow work done, then the scene's five and post.
-const STAMPS = 10
-const STAGES = 11
+// (the sorts, the grass's placing, the rays' structure and the maps), 1
+// scene (camera depth to transparent, the grass's blades among them), 2
+// post (all of it), 3 camera depth, 4 sky, 5 opaque, 6 occlusion, 7
+// transparent, 8 the crowds' sorts (and the clusters' cut), 9 the rays'
+// structure, 10 the maps (and any lamp's faces), 11 grass (its placing and
+// its blades' draws, #1275), 12 volumetric fog, 13 the program's screen
+// pass, 14 the composite (the tone curve and the colour grade), 15 the
+// rest of post (the reflection, the temporal pass or DLSS, the upscaler,
+// depth of field, the bloom, the hooks). The leaves -- 3 to 15 less 0 to 2
+// -- add up to the frame. The stamps in order: the frame's start, the
+// sorts done, the grass placed, the structure built, the shadow work done;
+// the camera depth, the opaque draws, the grass's, the sky, the occlusion,
+// the transparent draws done; the fog's start and end, the screen pass's,
+// the composite's, and post's end.
+const STAMPS = 18
+const STAGES = 16
+// The stamps by name.
+const STAMP_SORTED = 1
+const STAMP_GRASS_PLACED = 2
+const STAMP_RAYS = 3
+const STAMP_SHADOW = 4
+const STAMP_CAMDEPTH = 5
+const STAMP_OPAQUE = 6
+const STAMP_GRASS_DRAWN = 7
+const STAMP_SKY = 8
+const STAMP_OCCLUSION = 9
+const STAMP_SCENE = 10
+const STAMP_FOG_START = 11
+const STAMP_FOG_END = 12
+const STAMP_SCREEN_START = 13
+const STAMP_SCREEN_END = 14
+const STAMP_COMPOSITE_START = 15
+const STAMP_COMPOSITE_END = 16
+const STAMP_POST = 17
 // When in the frame's end a hook records: what measures the scene, then
 // what draws over it, then what reads the finished picture.
 const STAGE_MEASURE = 0
@@ -178,6 +209,8 @@ var g_fence_stuck = false          // a fence wait ran out: no more are tried
 var g_stamp_next = 0
 var g_pass_ms: ptr = null          // float[STAGES]
 var g_ticks: ptr = null            // long[STAMPS]
+var g_stamp_frames: ptr = null     // int[FRAMES]: the profiler's frame each slot's stamps are of
+var g_stage_sections: ptr = null   // int[STAGES]: the profiler's sections, made when it is first on
 
 // What a frame costs in changes of mind, the same way the OpenGL backend
 // counts them. A pipeline bound twice in a row is bound once.
@@ -258,6 +291,18 @@ var g_dof_aperture = 12.0
 var g_dof_max_radius = 16.0
 var g_dof_coc_pass: ptr = null
 var g_dof_gather_pass: ptr = null
+// Motion blur (#1273): off, the share of a frame the shutter is open, the
+// longest streak (pixels of a 1080-line frame), the taps a pixel gathers,
+// and its three quoted passes.
+var g_motion_blur = false
+var g_blur_scale = 0.5
+var g_blur_max = 40.0
+var g_blur_samples = 8
+var g_mb_rows_pass: ptr = null
+var g_mb_tiles_pass: ptr = null
+var g_mb_neighbour_pass: ptr = null
+var g_mb_prepare_pass: ptr = null
+var g_mb_gather_pass: ptr = null
 // FXAA's pass, from its quoted shader (ae3d.shaders.fxaa), and the frame
 // size its tree's texel was captured for; null where it would not build.
 var g_fxaa_pass: ptr = null
@@ -531,6 +576,7 @@ scratch() {
     g_sent = calloc(FRAMES, 4)
     g_pass_ms = calloc(STAGES, 8)
     g_ticks = calloc(STAMPS, 8)
+    g_stamp_frames = calloc(FRAMES, 4)
     g_scene_clear = calloc(4, 4)
     g_dlss_camera = calloc(1, DLSS_CAMERA_BYTES)
     g_dlss_images = calloc(4, DLSS_IMAGE_BYTES)
@@ -676,6 +722,8 @@ frame_format() -> int { return vktargets.color_format() }
 // Whether the frame's image can be copied from: an offscreen target always
 // is; a swapchain's only when its usage allowed it.
 frame_offscreen() -> bool { return vktargets.offscreen() }
+// Whether the frame is drawn into the host's own image (vktargets.set_host_image).
+frame_hosted() -> bool { return vktargets.offscreen() && vktargets.host_image() != null }
 frame_copyable() -> bool { return vktargets.offscreen() || vktargets.can_capture() }
 // The size of the frame being drawn, the swapchain's extent; and the size
 // the scene is drawn at, the frame's times the render scale.
@@ -726,12 +774,18 @@ span(a: int, b: int) -> float {
 // built. A frame that did neither gets them where it is.
 mark_sorted() {
     if !vkhost.recording() || vkhost.pass_open() { return }
-    stamp_through(1)
+    stamp_through(STAMP_SORTED)
+}
+
+// The grass fields placed on the device for this frame (#1237), or none.
+mark_grass_placed() {
+    if !vkhost.recording() || vkhost.pass_open() { return }
+    stamp_through(STAMP_GRASS_PLACED)
 }
 
 mark_rays_built() {
     if !vkhost.recording() || vkhost.pass_open() { return }
-    stamp_through(2)
+    stamp_through(STAMP_RAYS)
 }
 
 // The stamps this frame slot wrote last time round. Called after the
@@ -748,18 +802,68 @@ collect_stamps() {
                                  vk.QUERY_RESULT_64_BIT)
     if r != vk.SUCCESS { return }
     ms = g_pass_ms as float[]
-    ms[0] = span(0, 3)
-    ms[1] = span(3, 8)
-    ms[2] = span(8, 9)
-    ms[3] = span(3, 4)
-    // The opaque draws come before the sky (stamps 4 to 5, then 5 to 6).
-    ms[4] = span(5, 6)
-    ms[5] = span(4, 5)
-    ms[6] = span(6, 7)
-    ms[7] = span(7, 8)
-    ms[8] = span(0, 1)
-    ms[9] = span(1, 2)
-    ms[10] = span(2, 3)
+    ms[0] = span(0, STAMP_SHADOW)
+    ms[1] = span(STAMP_SHADOW, STAMP_SCENE)
+    ms[2] = span(STAMP_SCENE, STAMP_POST)
+    ms[3] = span(STAMP_SHADOW, STAMP_CAMDEPTH)
+    // The opaque draws, then the grass's, then the sky.
+    ms[4] = span(STAMP_GRASS_DRAWN, STAMP_SKY)
+    ms[5] = span(STAMP_CAMDEPTH, STAMP_OPAQUE)
+    ms[6] = span(STAMP_SKY, STAMP_OCCLUSION)
+    ms[7] = span(STAMP_OCCLUSION, STAMP_SCENE)
+    ms[8] = span(0, STAMP_SORTED)
+    ms[9] = span(STAMP_GRASS_PLACED, STAMP_RAYS)
+    ms[10] = span(STAMP_RAYS, STAMP_SHADOW)
+    ms[11] = span(STAMP_SORTED, STAMP_GRASS_PLACED) + span(STAMP_OPAQUE, STAMP_GRASS_DRAWN)
+    ms[12] = span(STAMP_FOG_START, STAMP_FOG_END)
+    ms[13] = span(STAMP_SCREEN_START, STAMP_SCREEN_END)
+    ms[14] = span(STAMP_COMPOSITE_START, STAMP_COMPOSITE_END)
+    ms[15] = span(STAMP_SCENE, STAMP_FOG_START) + span(STAMP_FOG_END, STAMP_SCREEN_START) +
+             span(STAMP_SCREEN_END, STAMP_COMPOSITE_START) + span(STAMP_COMPOSITE_END, STAMP_POST)
+    profile_stages()
+}
+
+// The stages of the finished frame into the profiler (AE3D_PROFILE, #1275),
+// as `gpu: <stage>`, at the frame they were recorded in. Nothing while it is
+// off.
+profile_stages() {
+    if !profiler.on() || g_stamp_frames == null { return }
+    if g_stage_sections == null {
+        g_stage_sections = calloc(STAGES, 4)
+        k = 0
+        while k < STAGES {
+            (g_stage_sections as int[])[k] = profiler.section("gpu: ${stage_name(k)}")
+            k = k + 1
+        }
+    }
+    frame = (g_stamp_frames as int[])[g_frame]
+    ms = g_pass_ms as float[]
+    k = 0
+    while k < STAGES {
+        profiler.add_finished((g_stage_sections as int[])[k], (ms[k] * 1000000.0) as long, frame)
+        k = k + 1
+    }
+}
+
+// A stage's name, as AE3D_PERF, the agent and the profiler say it.
+stage_name(stage: int) -> string {
+    if stage == 0 { return "shadow" }
+    if stage == 1 { return "scene" }
+    if stage == 2 { return "post" }
+    if stage == 3 { return "camdepth" }
+    if stage == 4 { return "sky" }
+    if stage == 5 { return "opaque" }
+    if stage == 6 { return "occlusion" }
+    if stage == 7 { return "transparent" }
+    if stage == 8 { return "sorts" }
+    if stage == 9 { return "rays" }
+    if stage == 10 { return "maps" }
+    if stage == 11 { return "grass" }
+    if stage == 12 { return "fog" }
+    if stage == 13 { return "screen_pass" }
+    if stage == 14 { return "composite" }
+    if stage == 15 { return "post_rest" }
+    return "?"
 }
 
 // What a stage of the last finished frame cost on the device, in
@@ -1004,6 +1108,23 @@ start(width: int, height: int) -> bool {
     g_dof_gather_pass = vkquote.pass_new(dof.dof_gather(Texture { image: null }, vec2(0.0, 0.0), 0.0),
                                          vkspirv.DOF_GATHER_QUOTED_VERT, vkspirv.DOF_GATHER_QUOTED_FRAG,
                                          vkspirv.DOF_GATHER_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_mb_rows_pass = vkquote.pass_new(motionblur.mb_tile_rows(Texture { image: null }, vec2(0.0, 0.0), 0.0, 0.0, 0.0),
+                                      vkspirv.MB_TILE_ROWS_QUOTED_VERT, vkspirv.MB_TILE_ROWS_QUOTED_FRAG,
+                                      vkspirv.MB_TILE_ROWS_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_mb_tiles_pass = vkquote.pass_new(motionblur.mb_tiles(Texture { image: null }, 0.0),
+                                       vkspirv.MB_TILES_QUOTED_VERT, vkspirv.MB_TILES_QUOTED_FRAG,
+                                       vkspirv.MB_TILES_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_mb_neighbour_pass = vkquote.pass_new(motionblur.mb_neighbour(Texture { image: null }),
+                                           vkspirv.MB_NEIGHBOUR_QUOTED_VERT, vkspirv.MB_NEIGHBOUR_QUOTED_FRAG,
+                                           vkspirv.MB_NEIGHBOUR_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_mb_prepare_pass = vkquote.pass_new(motionblur.mb_prepare(Texture { image: null }, Texture { image: null }, vec2(0.0, 0.0), 0.0,
+                                                               0.0, vec2(0.0, 0.0)),
+                                         vkspirv.MB_PREPARE_QUOTED_VERT, vkspirv.MB_PREPARE_QUOTED_FRAG,
+                                         vkspirv.MB_PREPARE_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_mb_gather_pass = vkquote.pass_new(motionblur.mb_gather(Texture { image: null }, Texture { image: null }, Texture { image: null },
+                                                             vec2(0.0, 0.0), vec2(0.0, 0.0), 0.0, 0.0),
+                                        vkspirv.MB_GATHER_QUOTED_VERT, vkspirv.MB_GATHER_QUOTED_FRAG,
+                                        vkspirv.MB_GATHER_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
     g_bloom_down_pass = vkquote.pass_new(bloom.bloom_down(Texture { image: null }, vec2(0.0, 0.0), 0, 1.0, 1.0),
                                          vkspirv.BLOOM_DOWN_QUOTED_VERT, vkspirv.BLOOM_DOWN_QUOTED_FRAG,
                                          vkspirv.BLOOM_DOWN_QUOTED_HASH, vktargets.hdr_pass(), BLOOM_DOWN_DRAWS) as ptr
@@ -1189,6 +1310,16 @@ shutdown() {
     g_dof_coc_pass = null
     vkquote.pass_free(g_dof_gather_pass as *QuotedPass)
     g_dof_gather_pass = null
+    vkquote.pass_free(g_mb_rows_pass as *QuotedPass)
+    g_mb_rows_pass = null
+    vkquote.pass_free(g_mb_tiles_pass as *QuotedPass)
+    g_mb_tiles_pass = null
+    vkquote.pass_free(g_mb_neighbour_pass as *QuotedPass)
+    g_mb_neighbour_pass = null
+    vkquote.pass_free(g_mb_prepare_pass as *QuotedPass)
+    g_mb_prepare_pass = null
+    vkquote.pass_free(g_mb_gather_pass as *QuotedPass)
+    g_mb_gather_pass = null
     vkquote.pass_free(g_bloom_down_pass as *QuotedPass)
     g_bloom_down_pass = null
     vkquote.pass_free(g_bloom_up_pass as *QuotedPass)
@@ -1282,6 +1413,7 @@ shutdown() {
     g_render_scale = 0.0
     g_upscaler = 0
     g_dof_enabled = false
+    g_motion_blur = false
     vktargets.set_render_scale(0.0)
     g_ready = false
 }
@@ -1375,6 +1507,15 @@ set_present(mode: int) {
 present_name_now() -> string { return vktargets.present_name(vktargets.present()) }
 
 // The frame remade at the next frame's start.
+// The frame remade now rather than at the next frame: after the host's
+// image it was drawn into is taken away (vulkan.target_destroy), whose view
+// the frame still holds. False when it could not be remade.
+remake(width: int, height: int) -> bool {
+    if !g_ready { return true }
+    g_needs_resize = false
+    return rebuild(width, height)
+}
+
 resize(width: int, height: int) {
     if !g_ready { return }
     g_needs_resize = true
@@ -1460,7 +1601,7 @@ open_scene_pass() {
     // gone (the depth is resolved after the opaque draws), so its stage is
     // nothing, and the opaque draws are 4 to 5 -- the stage named for them.
     // Written as 3 alone, the opaque draws were reported as "camdepth".
-    stamp_through(4)
+    stamp_through(STAMP_CAMDEPTH)
     memset(g_clears, 0, 48 as long)
     c = g_clears as f32[]
     clear = g_scene_clear as f32[]
@@ -1585,7 +1726,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     g_occlusion_serial = vktargets.camdepth_serial()
     g_depth_split = false
     g_depth_resolved = false
-    wanted = g_ssr_enabled || g_scene_depth_wanted || g_ssao_enabled || g_taa_enabled || g_dlss_mode != 0 || g_dof_enabled ||
+    wanted = g_ssr_enabled || g_scene_depth_wanted || g_ssao_enabled || g_taa_enabled || g_dlss_mode != 0 || g_dof_enabled || g_motion_blur ||
              program_reads_depth() || vkfog.enabled()
     if wanted && depth_resolvable() {
         ensure_camdepth()
@@ -2838,7 +2979,7 @@ draw_sky(handle: int, texture: int, clouds: int) {
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
     g_bound_surface = 0 - 1
-    if stamps_between_draws() { stamp_through(6) }
+    if stamps_between_draws() { stamp_through(STAMP_SKY) }
 }
 
 // The clouds marched into `framebuffer`, `w` by `h` (#317), with the sky's
@@ -2908,7 +3049,14 @@ quoted_screen_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, p: p
 mark_opaque_done() {
     if !vkhost.recording() { return }
     open_scene_pass()
-    if stamps_between_draws() { stamp_through(5) }
+    if stamps_between_draws() { stamp_through(STAMP_OPAQUE) }
+}
+
+// The grass's blades drawn (after the other opaque draws, #1275), or none.
+mark_grass_drawn() {
+    if !vkhost.recording() { return }
+    open_scene_pass()
+    if stamps_between_draws() { stamp_through(STAMP_GRASS_DRAWN) }
 }
 
 // Whether a stamp written between two draws of a pass lands there. On a
@@ -2927,7 +3075,7 @@ stamps_between_draws() -> bool { return !vkdevice.portable() }
 mark_sky_done() {
     if !vkhost.recording() { return }
     open_scene_pass()
-    if stamps_between_draws() { stamp_through(6) }
+    if stamps_between_draws() { stamp_through(STAMP_SKY) }
 }
 
 // The depth resolved and the occlusion's input made: stamp 7, so the
@@ -2936,7 +3084,7 @@ mark_sky_done() {
 // particles, glass) was reported as "occlusion".
 mark_occlusion_done() {
     if !vkhost.recording() { return }
-    stamp_through(7)
+    stamp_through(STAMP_OCCLUSION)
 }
 
 // --- the shadow pass ---------------------------------------------------------------------------------------------
@@ -3130,7 +3278,7 @@ clusters_words() -> ptr { return vkdesc.clusters_words(g_frame) }
 // faces) and not as the camera depth that comes next.
 shadow_done() {
     if !vkhost.recording() || vkhost.pass_open() { return }
-    stamp_through(3)
+    stamp_through(STAMP_SHADOW)
 }
 
 shadow_end() {
@@ -3138,7 +3286,7 @@ shadow_end() {
     vk.vkCmdEndRenderPass(commands_now())
     g_in_shadow_pass = false
     vkhost.set_pass_open(false)
-    stamp_through(3)
+    stamp_through(STAMP_SHADOW)
     viewport(vktargets.render_width(), vktargets.render_height())
 }
 
@@ -3184,7 +3332,7 @@ resolve_scene_depth() -> bool {
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
     // The scene pass's edge: the opaque draws and the sky are done.
-    stamp_through(6)
+    stamp_through(STAMP_SKY)
     g_depth_resolved = true
     memset(g_clears, 0, 48 as long)
     (g_clears as f32[])[0] = 1.0
@@ -3277,7 +3425,7 @@ set_taa(on: bool) {
     if !g_ready { return }
     vk.vkDeviceWaitIdle(vkdevice.device())
     vktargets.camdepth_destroy()
-    if on || g_ssr_enabled || g_ssao_enabled || g_scene_depth_wanted || g_dof_enabled {
+    if on || g_ssr_enabled || g_ssao_enabled || g_scene_depth_wanted || g_dof_enabled || g_motion_blur {
         vktargets.camdepth_create(vktargets.render_width(), vktargets.render_height(), on)
     }
 }
@@ -4309,6 +4457,114 @@ dof_chain(source: int) -> int {
     return vktargets.dof_texture(1)
 }
 
+// Motion blur on: the share of a frame the shutter is open (a 180 degree
+// shutter, 0.5; the engine works a shutter time out against each frame's
+// length), the longest streak in pixels of a 1080-line frame, and the taps
+// each pixel gathers (1 to 64).
+set_motion_blur(on: bool, scale: float, max_px: float, samples: int) {
+    g_motion_blur = on
+    g_blur_scale = (scale as f32) as float
+    g_blur_max = (max_px as f32) as float
+    g_blur_samples = samples
+    if g_blur_samples < 1 { g_blur_samples = 1 }
+    if g_blur_samples > 64 { g_blur_samples = 64 }
+    if !g_ready || !on { return }
+    ensure_camdepth()
+}
+motion_blur() -> bool { return g_motion_blur }
+motion_blur_scale() -> float { return g_blur_scale }
+motion_blur_max() -> float { return g_blur_max }
+motion_blur_samples() -> int { return g_blur_samples }
+
+// Motion blur over the light `source`, `sw` by `sh` (the temporal pass's,
+// or DLSS's at the frame's size): the motion vectors' longest streak in
+// each tile, the longest about each tile, and the gather along it (#1273,
+// ae3d.shaders.motionblur). The blurred light; 0 where the depth or the
+// vectors are not there this frame or the passes would not make.
+motion_blur_chain(source: int, sw: int, sh: int) -> int {
+    if g_mb_rows_pass == null || g_mb_tiles_pass == null || g_mb_neighbour_pass == null || g_mb_prepare_pass == null ||
+       g_mb_gather_pass == null || source <= 0 ||
+       !vkhost.recording() || vkhost.pass_open() { return 0 }
+    if vktargets.camdepth_view() == null || vktargets.camdepth_sampler() == null || !g_depth_resolved { return 0 }
+    motion = vktargets.velocity_texture()
+    if motion == 0 { return 0 }
+    // The blurred light at the light's size: DLSS's, the frame's, once on.
+    if vktargets.blur_texture(2) != 0 && (vktargets.blur_width() != sw || vktargets.blur_height() != sh) {
+        vk.vkDeviceWaitIdle(vkdevice.device())
+        vktargets.destroy_blur_target()
+    }
+    if !vktargets.blur_ensure(sw, sh) { return 0 }
+    rw = vktargets.render_width()
+    rh = vktargets.render_height()
+    tw = vktargets.blur_tiles_width()
+    th = vktargets.blur_tiles_height()
+    tile = vktargets.BLUR_TILE * 1.0
+    // The longest streak: pixels of a 1080-line frame, in the light's and
+    // in the vectors' pixels.
+    most = g_blur_max * sh / 1080.0
+    most_motion = g_blur_max * rh / 1080.0
+    // The longest along each row of a tile, then down the tile's rows.
+    rows_shader = vkquote.shader(g_mb_rows_pass as *QuotedPass)
+    _ts = gpu.set_vec2(rows_shader, "screen_size", rw * 1.0, rh * 1.0)
+    _tt = gpu.set_float(rows_shader, "tile", tile)
+    _tc = gpu.set_float(rows_shader, "scale", g_blur_scale)
+    _tm = gpu.set_float(rows_shader, "max_px", most_motion)
+    begin_pass(vktargets.hdr_pass(), vktargets.blur_framebuffer(3), tw, rh, 0)
+    vkhost.set_pass_open(true)
+    viewport(tw, rh)
+    draw_quoted(g_mb_rows_pass as *QuotedPass, 0, vktexture.view(motion), vktexture.sampler_of(motion))
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    rows = vktargets.blur_texture(3)
+    _tr = gpu.set_float(vkquote.shader(g_mb_tiles_pass as *QuotedPass), "tile", tile)
+    begin_pass(vktargets.hdr_pass(), vktargets.blur_framebuffer(0), tw, th, 0)
+    vkhost.set_pass_open(true)
+    viewport(tw, th)
+    draw_quoted(g_mb_tiles_pass as *QuotedPass, 0, vktexture.view(rows), vktexture.sampler_of(rows))
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    first = vktargets.blur_texture(0)
+    begin_pass(vktargets.hdr_pass(), vktargets.blur_framebuffer(1), tw, th, 0)
+    vkhost.set_pass_open(true)
+    viewport(tw, th)
+    draw_quoted(g_mb_neighbour_pass as *QuotedPass, 0, vktexture.view(first), vktexture.sampler_of(first))
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    near = vktargets.blur_texture(1)
+    // Each pixel's streak, in the light's pixels, and its view depth, by
+    // the inverse view-projection's w row, its z and w terms (column-major).
+    block = vkdesc.block(vkdesc.PROGRAM_SCENE)
+    inverse = (block + vkscene.OFF_INVVIEWPROJECTION) as f32[]
+    prepare = vkquote.shader(g_mb_prepare_pass as *QuotedPass)
+    _ps = gpu.set_vec2(prepare, "screen_size", sw * 1.0, sh * 1.0)
+    _pc = gpu.set_float(prepare, "scale", g_blur_scale)
+    _px = gpu.set_float(prepare, "max_px", most)
+    _pw = gpu.set_vec2(prepare, "depth_w", inverse[11] as float, inverse[15] as float)
+    begin_pass(vktargets.hdr_pass(), vktargets.blur_framebuffer(4), rw, rh, 0)
+    vkhost.set_pass_open(true)
+    viewport(rw, rh)
+    draw_quoted2(g_mb_prepare_pass as *QuotedPass, 0, vktexture.view(motion), vktexture.sampler_of(motion),
+                 vktargets.camdepth_view(), vktargets.camdepth_sampler())
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    pixels = vktargets.blur_texture(4)
+    gather = vkquote.shader(g_mb_gather_pass as *QuotedPass)
+    _gs = gpu.set_vec2(gather, "screen_size", sw * 1.0, sh * 1.0)
+    _gm = gpu.set_vec2(gather, "motion_scale", (rw * 1.0) / (sw * 1.0), (rh * 1.0) / (sh * 1.0))
+    _gt = gpu.set_float(gather, "tile", tile)
+    _gn = gpu.set_float(gather, "samples", g_blur_samples * 1.0)
+    begin_pass(vktargets.hdr_pass(), vktargets.blur_framebuffer(2), sw, sh, 0)
+    vkhost.set_pass_open(true)
+    viewport(sw, sh)
+    // Its textures by first use in the shader: the light, the tiles' reach,
+    // the pixels' streaks and depths.
+    draw_quoted3(g_mb_gather_pass as *QuotedPass, 0, vktexture.view(source), vktexture.sampler_of(source),
+                 vktexture.view(near), vktexture.sampler_of(near), vktexture.view(pixels), vktexture.sampler_of(pixels))
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    return vktargets.blur_texture(2)
+}
+
 // The scene `source`, `sw` by `sh` texels, made the frame's size: the
 // edge-adaptive upscale into the first of two frame-size targets and, with a
 // sharpness, the sharpen into the second. The texture the composite then
@@ -4461,7 +4717,7 @@ frame_end() -> bool {
     commands = commands_now()
     vk.vkCmdEndRenderPass(commands)
     vkhost.set_pass_open(false)
-    stamp_through(8)
+    stamp_through(STAMP_SCENE)
 
     if g_post_active {
         rw = vktargets.render_width()
@@ -4517,7 +4773,9 @@ frame_end() -> bool {
 
         // The volumetric fog (#915), over the scene's light at its size and
         // before the temporal pass, which smooths what its grid leaves.
+        stamp_through(STAMP_FOG_START)
         fogged = fog_pass(source, rw, rh)
+        stamp_through(STAMP_FOG_END)
         if fogged > 0 { source = fogged }
 
         // DLSS, in the temporal pass's place: the scene at its size, its
@@ -4565,9 +4823,19 @@ frame_end() -> bool {
             vktargets.set_taa_current(old)
         }
 
+        // Motion blur (#1273), over the temporal pass's light and before the
+        // composite's tonemap: the light streaked along the motion vectors
+        // for the share of the frame the shutter is open.
+        if g_motion_blur && !g_capture_bypass && source > 0 {
+            streaked = motion_blur_chain(source, source_w, source_h)
+            if streaked > 0 { source = streaked }
+        }
+
         // The program's pass in the scene's light (#1119), where it asked
         // for it: what it makes is the light the rest of the chain reads.
+        stamp_through(STAMP_SCREEN_START)
         changed = program_before(source, source_w, source_h)
+        stamp_through(STAMP_SCREEN_END)
         if changed > 0 { source = changed }
 
         // The bloom over what the composite will show, and the composite, at
@@ -4594,7 +4862,9 @@ frame_end() -> bool {
 
         bloom = 0
         if g_bloom && !g_capture_bypass { bloom = bloom_chain(source, source_w, source_h) }
+        stamp_through(STAMP_COMPOSITE_START)
         draw_composite(source, bloom, blurred)
+        stamp_through(STAMP_COMPOSITE_END)
     }
 
     // The Aether modules' parts, by stage: its light measured (ae3d.vkmeter),
@@ -4606,9 +4876,10 @@ frame_end() -> bool {
     if !g_view_frame { run_hooks(0) }
     if !g_view_frame { g_blit_count = 0 }
 
-    stamp_through(9)
+    stamp_through(STAMP_POST)
     stamped = 0
     if g_stamp_next == STAMPS { stamped = 1 }
+    if g_stamp_frames != null { (g_stamp_frames as int[])[g_frame] = profiler.frame_number() }
     (g_stamped as int[])[g_frame] = stamped
     vk.vkEndCommandBuffer(commands)
 
