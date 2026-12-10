@@ -21,6 +21,27 @@
 // force, the force the structure gives at (energy a metre of crush
 // absorbs), as crash structures are built to give: depth = E / F.
 //
+// A crash structure is specified by its force over its crush, a
+// force-deflection curve (#1400): it gives at about its mean force over its
+// crushable length, and past that the stiff structure behind it is reached
+// (a car's survival cell, tested statically at far higher loads), so the
+// rest of a crash's energy buys little more depth. Car crash models keep
+// it so, a piecewise force-deflection curve per structure (Kamal's lumped
+// mass-spring model, 1970) or a crush length with a stiffer member behind:
+//
+//     crumple.set_crush_length(c, 0.6, 1500000.0)    // 0.6 m at the crush force, then 1.5 MN
+//     crumple.set_curve(c, [0.0, 0.3, 0.6], [100000.0, 200000.0, 1500000.0], 3)
+//
+// The crush taken goes on along the curve from where that spot is crushed
+// already: each crushed spot is kept in the body's own space (its point,
+// the way it was pushed and how deep), and a press there, the same way
+// within CRUSH_SITE_TURN, starts its energy at that depth; E = the integral
+// of F over the depth pressed. With no curve the force is the crush force
+// at every depth, as before. Between two crumpling bodies each one's force
+// is its curve's at its own spot's crush. Unbounded, a formula car into a
+// wall at 200 km/h (707751 J at 152955 N) dented its bodywork 4627 mm,
+// past its tail (Paddock's crash scene).
+//
 // The dent's width is the contact's: what presses is the other body's
 // surface (physics.surface_radius -- a pole's thickness, a ball's radius, a
 // wall's breadth) against the panel's own (set_radius; the part's bounding
@@ -47,10 +68,13 @@ import ae3d.dent
 exports (
     Crumple, Crush, KIND_CRUMPLE,
     attach, of, add_part, remove_part, part_count, set_yield_speed, yield_speed, set_radius, set_crush_force, crush_force, set_folds, fold, fold_spacing,
-    on_crush, off_crush, crushes, press_ns, energy, deepest_crush, footprint, profile_for, share
+    on_crush, off_crush, crushes, press_ns, energy, deepest_crush, footprint, profile_for, share,
+    set_crush_length, crush_length, set_curve, curve_count, force_at, crush_by, crushed_at
 )
 
 extern sqrt(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
 
 const KIND_CRUMPLE = 11
 
@@ -72,8 +96,24 @@ struct Crush {
     profile: int                   // dent.ROUND, dent.SHARP or dent.FLAT
     energy: float                  // joules spent crushing
     speed: float                   // the closing speed, m/s
-    force: float                   // N: the push it was made at, the structure's crush force
+    force: float                   // N: the force its structure gives at now, its curve's at the spot's crush
 }
+
+// A spot crushed so far, in the body's own space.
+struct Site {
+    point: Vec3                    // where it was first struck
+    push: Vec3                     // the way it is pushed in, unit
+    reach: float                   // metres across it, its dent's widest
+    depth: float                   // metres crushed there
+}
+
+// A press the same way as a crushed spot within this angle (60 degrees,
+// as its cosine) goes on crushing it; one further round is a new spot.
+const CRUSH_SITE_TURN = 0.5
+
+// The least a spot reaches across, metres: a press beside a narrow crease
+// is the same spot.
+const CRUSH_SITE_LEAST = 0.1
 
 struct Listener {
     heard: fn(ptr, *Crush)
@@ -93,6 +133,12 @@ struct Crumple {
     energy: float
     deepest: float
     pressing: long                 // ns its presses took, the listeners' time left out
+    length: float                  // m: crushed at force for this far, then `behind`; 0 for no end
+    behind: float                  // N: the stiffer structure behind its crush length
+    curve_d: ptr                   // float[curve_n]: a force-deflection curve's depths, or null
+    curve_f: ptr                   // float[curve_n]: and its forces there
+    curve_n: int
+    sites: ptr                     // list of *Site
 }
 
 // The body's crumple: a component on `o`, which has a rigidbody, giving at
@@ -109,6 +155,7 @@ attach(o: *GameObject, force: float) -> *Crumple {
     c.object = o as ptr
     c.parts = list.new()
     c.heard = list.new()
+    c.sites = list.new()
     c.force = force
     c.yield_speed = 2.0
     c.fold = FOLD
@@ -144,6 +191,14 @@ released(state: ptr) {
         i = i + 1
     }
     list.free(c.heard)
+    i = 0
+    while i < list.size(c.sites) {
+        heap.free(list.get_raw(c.sites, i))
+        i = i + 1
+    }
+    list.free(c.sites)
+    if c.curve_d != null { free(c.curve_d) }
+    if c.curve_f != null { free(c.curve_f) }
     heap.free(c)
 }
 
@@ -205,6 +260,140 @@ set_radius(c: *Crumple, r: float) { c.radius = r }
 set_crush_force(c: *Crumple, force: float) { c.force = force }
 
 crush_force(c: *Crumple) -> float { return c.force }
+
+// The structure crushes `length` metres at its crush force, then gives at
+// `behind` newtons (the stiffer member it is mounted on) however far on.
+// A length of 0 has no end: the crush force at every depth.
+set_crush_length(c: *Crumple, length: float, behind: float) {
+    c.length = length
+    c.behind = behind
+}
+
+crush_length(c: *Crumple) -> float { return c.length }
+
+// Its force-deflection curve: force `forces[k]` newtons at `depths[k]`
+// metres of crush (rising depths from 0; two points at one depth a step),
+// straight between them, the last force past the last depth. Copied. It
+// takes the place of the crush force and length; n of 0 clears it.
+set_curve(c: *Crumple, depths: float[], forces: float[], n: int) {
+    if c.curve_d != null { free(c.curve_d) }
+    if c.curve_f != null { free(c.curve_f) }
+    c.curve_d = null
+    c.curve_f = null
+    c.curve_n = 0
+    if n <= 0 { return }
+    c.curve_d = calloc(n, 8)
+    c.curve_f = calloc(n, 8)
+    k = 0
+    while k < n {
+        (c.curve_d as float[])[k] = depths[k]
+        (c.curve_f as float[])[k] = forces[k]
+        k = k + 1
+    }
+    c.curve_n = n
+}
+
+curve_count(c: *Crumple) -> int { return c.curve_n }
+
+// The curve's points: its own, or the crush force (to its length, then
+// the force behind it).
+points(c: *Crumple) -> int {
+    if c.curve_n > 0 { return c.curve_n }
+    if c.length > 0.0 && c.behind > 0.0 { return 3 }
+    return 1
+}
+
+point_at(c: *Crumple, k: int) -> (float, float) {
+    if c.curve_n > 0 { return (c.curve_d as float[])[k], (c.curve_f as float[])[k] }
+    if k == 0 { return 0.0, c.force }
+    if k == 1 { return c.length, c.force }
+    return c.length, c.behind
+}
+
+// The force it gives at `depth` metres of crush, N.
+force_at(c: *Crumple, depth: float) -> float {
+    n = points(c)
+    x0, f0 = point_at(c, 0)
+    if depth <= x0 { return f0 }
+    k = 1
+    while k < n {
+        x1, f1 = point_at(c, k)
+        if depth < x1 {
+            if x1 - x0 <= 0.0 { return f1 }
+            return f0 + (f1 - f0) * (depth - x0) / (x1 - x0)
+        }
+        x0 = x1
+        f0 = f1
+        k = k + 1
+    }
+    return f0
+}
+
+// How much further `energy` joules crush it from `from` metres in: the
+// depth whose integral of the curve from `from` is the energy, metres. 0
+// where the force is none.
+crush_by(c: *Crumple, from: float, energy: float) -> float {
+    if energy <= 0.0 { return 0.0 }
+    left = energy
+    x = from
+    n = points(c)
+    k = 1
+    while k < n {
+        x1, f1 = point_at(c, k)
+        if x1 > x {
+            fx = force_at(c, x)
+            whole = (fx + f1) * 0.5 * (x1 - x)
+            if left <= whole {
+                g = (f1 - fx) / (x1 - x)
+                s = 0.0
+                if core.abs_of(g) < 0.000001 {
+                    if fx <= 0.0 { return x - from }
+                    s = left / fx
+                } else {
+                    // fx s + g s^2 / 2 = left, the root from 0.
+                    s = 2.0 * left / (fx + sqrt(fx * fx + 2.0 * g * left))
+                }
+                return x + s - from
+            }
+            left = left - whole
+            x = x1
+        }
+        k = k + 1
+    }
+    _xl, fl = point_at(c, n - 1)
+    if fl <= 0.0 { return x - from }
+    return x + left / fl - from
+}
+
+// The body's crushed spot a press at `point` (the world) pushed `push`
+// (unit) meets, or null: one pushed the same way, its point within its
+// reach across the push.
+site_of(c: *Crumple, point: Vec3, push: Vec3) -> *Site {
+    o = c.object as *GameObject
+    turn = core.quat_conjugate(behaviour.object_world_rotation(o))
+    local = core.quat_apply(turn, core.v3_sub(point, behaviour.object_world_position(o)))
+    way = core.quat_apply(turn, push)
+    i = 0
+    while i < list.size(c.sites) {
+        st = list.get_raw(c.sites, i) as *Site
+        if core.v3_dot(st.push, way) >= CRUSH_SITE_TURN {
+            d = core.v3_sub(local, st.point)
+            across = core.v3_sub(d, core.v3_mul(st.push, core.v3_dot(d, st.push)))
+            if core.v3_len(across) <= st.reach { return st }
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// Metres crushed at `point` (the world) the way `push` (unit) goes: its
+// spot's, 0 where none is.
+crushed_at(c: *Crumple, point: Vec3, push: Vec3) -> float {
+    if c == null { return 0.0 }
+    st = site_of(c, point, push)
+    if st == null { return 0.0 }
+    return st.depth
+}
 
 // `heard(state, crush)` after each press, the crush the listener's to read
 // during the call. Each listener is told in the order added: the game's
@@ -276,7 +465,7 @@ struck(state: ptr, o: *GameObject, hit: *Collision) {
     began = os.now_monotonic_ns()
     c = state as *Crumple
     v = hit.speed
-    if v <= c.yield_speed || hit.impulse <= 0.0 || c.force <= 0.0 { return }
+    if v <= c.yield_speed || hit.impulse <= 0.0 || (c.force <= 0.0 && c.curve_n == 0) { return }
     rb = physics.rigidbody_of(o)
     if rb == null { return }
     // The pair's reduced mass along the normal; the struck body's own where
@@ -292,16 +481,21 @@ struck(state: ptr, o: *GameObject, hit: *Collision) {
     if after < 0.0 { after = 0.0 }
     taken = hit.impulse * (v + after) * 0.5
     spent = taken * (1.0 - c.yield_speed * c.yield_speed / (v * v))
+    // The contact's normal points from this body into the other: it is
+    // pushed back along it, the other the other way.
+    push = core.v3_mul(core.v3_normalize(hit.normal), 0.0 - 1.0)
+    // Each structure's force where it is crushed already (its curve).
+    site = site_of(c, hit.centre, push)
+    from = 0.0
+    if site != null { from = site.depth }
+    force_now = force_at(c, from)
+    if force_now <= 0.0 { return }
     other_force = 0.0
     oc = of(hit.other)
-    if oc != null { other_force = oc.force }
-    spent = spent * share(c.force, other_force)
-    depth = spent / c.force
+    if oc != null { other_force = force_at(oc, crushed_at(oc, hit.centre, core.v3_mul(push, 0.0 - 1.0))) }
+    spent = spent * share(force_now, other_force)
+    depth = crush_by(c, from, spent)
     if depth <= 0.0 { return }
-
-    // The contact's normal points from this body into the other: it is
-    // pushed back along it.
-    push = core.v3_mul(core.v3_normalize(hit.normal), 0.0 - 1.0)
     presser = physics.surface_radius(hit.other, hit.centre, push)
     if presser <= 0.0 { presser = physics.FLAT_RADIUS }
     // A pole, a rail, an edge: pressed along its line, as a crease.
@@ -328,12 +522,24 @@ struck(state: ptr, o: *GameObject, hit: *Collision) {
         if reach > widest { widest = reach }
         i = i + 1
     }
+    // The spot crushed so far, kept in the body's own space.
+    if site == null {
+        o_turn = core.quat_conjugate(behaviour.object_world_rotation(o))
+        site = heap.new(Site)
+        site.point = core.quat_apply(o_turn, core.v3_sub(hit.centre, behaviour.object_world_position(o)))
+        site.push = core.quat_apply(o_turn, push)
+        site.depth = 0.0
+        site.reach = CRUSH_SITE_LEAST
+        list.add_raw(c.sites, site as ptr)
+    }
+    site.depth = site.depth + depth
+    if widest > site.reach { site.reach = widest }
     c.count = c.count + 1
     c.energy = c.energy + spent
     if depth > c.deepest { c.deepest = depth }
     c.pressing = c.pressing + (os.now_monotonic_ns() - began)
     crush = Crush { other: hit.other, point: hit.centre, push: push, depth: depth, radius: widest, profile: profile,
-                    energy: spent, speed: v, force: c.force }
+                    energy: spent, speed: v, force: force_at(c, site.depth) }
     i = 0
     while i < list.size(c.heard) {
         l = list.get_raw(c.heard, i) as *Listener

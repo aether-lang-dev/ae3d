@@ -659,6 +659,17 @@ crumple.on_crush(c, heard, game)            // each press: what struck, where, h
   `(1 - v0²/v²)` of it, is spent crushing, and between two crumpling bodies
   shared as two crush structures in series share it, the softer taking the
   more. The crush is that energy over the crush force: `depth = E / F`.
+- **How far it gives** (#1400): a crash structure is specified by its force
+  over its crush. `set_crush_length(c, length, behind)` crushes `length`
+  metres at the crush force, then gives at `behind` newtons, the stiffer
+  member it is mounted on (a car's survival cell), so a fast crash's rest
+  buys little more depth; `set_curve(c, depths, forces, n)` takes a whole
+  piecewise force-deflection curve (Kamal's lumped model). A press goes on
+  along the curve from the crush already taken at its spot, kept in the
+  body's own space (`crushed_at`): the depth whose integral of the curve is
+  the energy (`crush_by`). With neither, the crush force holds at every
+  depth, and a formula car into a wall at 200 km/h dented 4.6 m, past its
+  tail.
 - **How wide, and how shaped**: the other body's surface at the contact
   (`physics.surface_radius`: a pole's thickness, a ball's radius, a wall's
   breadth) and the panel's own radius (`set_radius`, each part's bounding
@@ -683,7 +694,9 @@ nothing moves. A pole presses SHARP and narrow, reaching 324 vertices, a
 wall FLAT and broad, 629, for the same crash's energy. The game hears each
 press at the middle of the box's front. Two equal boxes met head on dent
 equally, each as deep as its force says. The same crash twice is the same
-mesh to the bit. A crash's press, from the contact to the dent with the
+mesh to the bit. At 40 m/s on 150 kN for 0.6 m, then 1.5 MN behind it,
+the box crushes 1.09 m against the curve's 1.07 (E / F alone says 5.3 m,
+past the box's own length). A crash's press, from the contact to the dent with the
 state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
 time: the normals around it read the moved corners from the mesh, where
 the press has put them, rather than working out each one's folds again
