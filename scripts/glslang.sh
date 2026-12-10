@@ -15,9 +15,10 @@
 #   PATH="$(./scripts/glslang.sh):$PATH" ./build/generate_shaders --check
 #
 # A directory that already holds it is used as it is (CI caches it). Linux
-# x86_64, the runner that runs the check, and Windows x86_64 (MSYS2 or Git
-# Bash), where Khronos' archive holds glslang.exe alone, no glslangValidator:
-# generate_shaders runs glslang by either name (#1076).
+# x86_64, the runner that runs the check; Windows x86_64 (MSYS2 or Git Bash),
+# where Khronos' archive holds glslang.exe alone, no glslangValidator:
+# generate_shaders runs glslang by either name (#1076); and macOS, Khronos'
+# universal build, so ./ci.sh on a Mac checks with the pinned one too.
 set -eu
 
 VERSION=16.6.0
@@ -32,9 +33,15 @@ case "$(uname -s)-$(uname -m)" in
         sha="82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b"
         binary_sha="9643709c02c83e26773f96b6a87f197ab2e84f78be0879ad8fb3619418b5d9ad"
         program=glslang.exe ;;
+    Darwin-arm64|Darwin-x86_64)
+        # Khronos' universal build, one binary for both. Homebrew's glslang
+        # moves on (16.7.0 by 2026-12), and generate_shaders --check then
+        # fails on a Mac where CI passes; this is the pinned one there too.
+        asset="glslang-$VERSION-macos-universal-release.tar.gz"
+        sha="4f8c05f2888a73ed0b7b274bc524af9130e09ae94b43c0f3f9ed83cfae852834"
+        binary_sha="18c23a68d6f4a21e822a8dcee212a2a448a66494b8f58aaf1655ef6328543d11"
+        program=glslang ;;
     *)
-        # Khronos also builds macOS (universal); Homebrew's glslang is 16.6.0
-        # on a Mac.
         echo "glslang.sh: no pinned glslang $VERSION download for $(uname -s) $(uname -m) here; install glslang $VERSION and put it on PATH" >&2
         exit 2 ;;
 esac
