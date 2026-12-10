@@ -62,6 +62,32 @@
 //               ENGINE_ENERGY;
 //   radiator    ZONE_RADIATOR: a joule in RADIATOR_ENERGY (the engine
 //               then runs hot, ae3d.vehicle);
+//   torn off    set_wheel_strength(c, k, newtons) (#1403): the force a
+//               corner's links and upright carry before they fail. Each
+//               step's contacts on the chassis load them two ways: the
+//               wheel's mass times the change of velocity the contact's
+//               impulse gives the chassis at the wheel's centre (its push
+//               and its turn, J/M + I^-1 (r x J) x r'), over the step: the
+//               force its links must give to stop the wheel with the
+//               chassis, which a wall stopping the nose puts on them; and
+//               a contact within the wheel's reach (its radius and
+//               WHEEL_REACH) its impulse over the step, 1 - d / reach of
+//               it, as the harm above is weighed. Where the chassis's crush
+//               structure (feel) still crushes at the contact, its push is
+//               no more than the structure's force there: the chassis slows
+//               over the crush, not in the solver's step; spent, at its
+//               rigid stop, the push is whole. Past the strength the
+//               wheel is torn off at the next step's start:
+//               the corner gives nothing more (vehicle.set_wheel_off) and
+//               the wheel's object leaves as a body of its own (its corner's
+//               unsprung mass, its mesh's hull, the chassis's velocity at its
+//               place from before the blow, its spin about its axle), no
+//               tether holding it (the period before 1999's). A chassis that
+//               carried the wheel's mass (no set_tyre_ride) loses it, its
+//               centre and inertia with it. Told (on_wheel_off). Read from
+//               the contact, not the crush: a crush structure at its rigid
+//               stop (crumple.set_crush_length) spends no more, and the
+//               rest of a fast strike is the contact's;
 //   wings       ZONE_FRONT_WING, ZONE_REAR_WING: what is left of the
 //               wing's downforce, a joule in WING_ENERGY. A wing made a
 //               part of an ae3d.breakoff is gone when it comes off: its
@@ -71,7 +97,9 @@
 // spec stays the caller's.
 
 import std.heap
+import std.list
 import aephysics.math
+import aephysics.hull
 import aephysics.dynamics
 import ae3d.core
 import ae3d.behaviour
@@ -89,7 +117,7 @@ import ae3d.dent
 import ae3d.enginevoice
 import ae3d.enginevoice (Voice, Bank)
 
-exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
+exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, set_wheel_strength, wheel_strength, on_wheel_off, wheels_torn, tear_wheel, wheel_link_load, WHEEL_MASS, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
          sound_bank, sound_event, engine_events, sound_levels, squeal_heard, wind_heard, SHIFT, LIMITER, BACKFIRE,
          feel, set_zone, ZONE_ENGINE, ZONE_RADIATOR, ZONE_FRONT_WING, ZONE_REAR_WING,
          BEND_ENERGY, BEND_PER_J, BEND_MOST, STRUT_PER_J, STRUT_MOST, WHEEL_REACH,
@@ -99,6 +127,7 @@ exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, marks, marks_l
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern sin(x: float) -> float
+extern cos(x: float) -> float
 extern sqrt(x: float) -> float
 extern exp(x: float) -> float
 
@@ -176,6 +205,23 @@ const ZONE_FRONT_WING = 2
 const ZONE_REAR_WING = 3
 const ZONES = 4
 
+// A component kind of the car's own: its chassis's contacts (#1403).
+const KIND_CAR_HITS = 14
+
+// A wheel's mass where its corner gives none (set_tyre_ride): a formula
+// car's wheel and tyre with its upright and brake, 20 kg; a game sets its
+// own (set_wheel_strength's mass).
+const WHEEL_MASS = 20.0
+
+// A wheel's tyre across, a share of its radius, for its hull where its
+// object has no mesh: a 13 in formula front's 0.28 m on 0.33 m.
+const TYRE_WIDTH = 0.85
+
+struct OffListener {
+    heard: fn(ptr, int, Vec3, float)
+    state: ptr
+}
+
 struct Car {
     physics: ptr                     // *Physics
     object: ptr                      // *GameObject, the chassis
@@ -199,6 +245,19 @@ struct Car {
     crumple: ptr                     // *Crumple
     zones: ptr                       // Vec3[ZONES]
     reaches: ptr                     // float[ZONES]
+    // Wheels torn off (#1403): each corner's strength (N, 0 never), the
+    // tear asked by the last step's contacts and its point and force, the
+    // chassis's motion as each step began, the contact hook and listeners.
+    strengths: ptr                   // float[WHEELS]
+    tearing: ptr                     // float[WHEELS]: the force that asked it, 0 none
+    loaded: ptr                      // float[WHEELS]: each corner's links' load this step, N
+    tear_at: ptr                     // Vec3[WHEELS], the world
+    went_v: Vec3                     // m/s, the chassis's velocity as the step began
+    went_w: Vec3                     // rad/s, and its spin
+    step_s: float                    // s, the step's length
+    hit_hook: ptr                    // *Component, or null
+    offs_heard: ptr                  // list of *OffListener, or null
+    torn: int
     // A recorded engine (sound_recorded): the voices on and off load, the
     // rate they are heard at, the load as heard (eased), the samples made
     // and the f32 ones pushed.
@@ -276,7 +335,241 @@ set_wheel(c: *Car, k: int, wheel: *GameObject) {
 
 before_step(state: ptr, step: float) {
     c = state as *Car
+    if c.tearing != null {
+        tear_asked(c)
+        k = 0
+        while k < WHEELS {
+            (c.loaded as float[])[k] = 0.0
+            k = k + 1
+        }
+    }
+    rb = physics.rigidbody_of(c.object as *GameObject)
+    c.went_v = physics.rigidbody_velocity(rb)
+    c.went_w = physics.rigidbody_angular_velocity(rb)
+    c.step_s = step
     vehicle.step(c.car as *Vehicle, step)
+}
+
+// --- wheels torn off (#1403) -------------------------------------------------------------------------------
+
+// Wheel `k`'s links and upright give at `newtons` (0: never), the wheel
+// `mass` kg when torn (0: its corner's unsprung mass, else WHEEL_MASS).
+set_wheel_strength(c: *Car, k: int, newtons: float, mass: float = 0.0) {
+    if k < 0 || k >= WHEELS { return }
+    if c.strengths == null {
+        c.strengths = calloc(WHEELS * 2, 8)
+        c.tearing = calloc(WHEELS, 8)
+        c.loaded = calloc(WHEELS, 8)
+        c.tear_at = calloc(WHEELS, sizeof(Vec3))
+    }
+    (c.strengths as float[])[k] = newtons
+    (c.strengths as float[])[WHEELS + k] = mass
+    if c.hit_hook == null {
+        o = c.object as *GameObject
+        rb = physics.rigidbody_of(o)
+        if rb != null { physics.rigidbody_enable_hit_events(rb, true) }
+        h = behaviour.component_new("CarHits", KIND_CAR_HITS, c as ptr)
+        h.on_collision_enter = chassis_hit
+        h.on_collision_stay = chassis_hit
+        behaviour.object_add_component(o, h)
+        c.hit_hook = h as ptr
+    }
+}
+
+wheel_strength(c: *Car, k: int) -> float {
+    if c.strengths == null || k < 0 || k >= WHEELS { return 0.0 }
+    return (c.strengths as float[])[k]
+}
+
+// `heard(state, k, point, newtons)` as wheel k is torn off.
+on_wheel_off(c: *Car, heard: fn(ptr, int, Vec3, float), state: @keep ptr) {
+    if c.offs_heard == null { c.offs_heard = list.new() }
+    l = heap.new(OffListener)
+    l.heard = heard
+    l.state = state
+    list.add_raw(c.offs_heard, l as ptr)
+}
+
+// Wheels torn off so far.
+wheels_torn(c: *Car) -> int { return c.torn }
+
+// A contact on the chassis: each corner's links loaded by what it takes to
+// stop the wheel with the chassis, and by the push itself within the
+// wheel's reach (see the head of this file); a tear asked past the
+// corner's strength.
+chassis_hit(state: ptr, o: *GameObject, hit: *Collision) {
+    c = state as *Car
+    if c.strengths == null || hit.impulse <= 0.0 || c.step_s <= 0.0 { return }
+    v = c.car as *Vehicle
+    body = physics.rigidbody_body(physics.rigidbody_of(o))
+    xf = dynamics.body_get_transform(body)
+    at = math.inv_transform_point(xf, hit.centre)
+    mass = dynamics.body_get_mass(body)
+    if mass <= 0.0 { return }
+    centre = dynamics.body_get_world_center(body)
+    // The impulse on the chassis: back along the normal (from it into the
+    // other). Where its crush structure (feel's crumple) still crushes at
+    // that spot, the chassis slows at the structure's force and no faster:
+    // the solver stops a body in its step, the structure over its crush.
+    // Spent (its rigid stop, crumple.set_crush_length), the push is whole.
+    push = math.normalize(hit.normal)
+    impulse = hit.impulse
+    if c.crumple != null {
+        k0 = c.crumple as *Crumple
+        gives = crumple.force_at(k0, crumple.crushed_at(k0, hit.centre, math.neg(push)))
+        if gives * c.step_s < impulse { impulse = gives * c.step_s }
+    }
+    j = math.mul_sv(0.0 - impulse, push)
+    turned = math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(body), math.cross(math.sub(hit.centre, centre), j))
+    force = impulse / c.step_s
+    k = 0
+    while k < WHEELS {
+        strength = (c.strengths as float[])[k]
+        if strength > 0.0 && !vehicle.wheel_off(v, k) {
+            wheel = vehicle.wheel_local(v, k).p
+            r = math.sub(math.transform_point(xf, wheel), centre)
+            dv = math.add(math.mul_sv(1.0 / mass, j), math.cross(turned, r))
+            load = wheel_mass(c, k) * math.length(dv) / c.step_s
+            reach = vehicle.wheel_radius(v, k) + WHEEL_REACH
+            d = math.length(math.sub(at, wheel))
+            if d < reach { load = load + force * (1.0 - d / reach) }
+            loads = c.loaded as float[]
+            loads[k] = loads[k] + load
+            if loads[k] > strength && loads[k] > (c.tearing as float[])[k] {
+                (c.tearing as float[])[k] = loads[k]
+                (c.tear_at as Vec3[])[k] = hit.centre
+            }
+        }
+        k = k + 1
+    }
+}
+
+// Wheel `k`'s mass torn off: the game's, its corner's unsprung, or WHEEL_MASS.
+wheel_mass(c: *Car, k: int) -> float {
+    m = 0.0
+    if c.strengths != null { m = (c.strengths as float[])[WHEELS + k] }
+    if m <= 0.0 { m = vehicle.spec_corner((c.car as *Vehicle).spec, k).unsprung }
+    if m <= 0.0 { m = WHEEL_MASS }
+    return m
+}
+
+// Corner `k`'s links' load from the last step's contacts, N.
+wheel_link_load(c: *Car, k: int) -> float {
+    if c.loaded == null || k < 0 || k >= WHEELS { return 0.0 }
+    return (c.loaded as float[])[k]
+}
+
+// The tears the last step's contacts asked, made before this one's.
+tear_asked(c: *Car) {
+    k = 0
+    while k < WHEELS {
+        load = (c.tearing as float[])[k]
+        if load > 0.0 {
+            (c.tearing as float[])[k] = 0.0
+            tear_wheel(c, k, (c.tear_at as Vec3[])[k], load)
+        }
+        k = k + 1
+    }
+}
+
+// Wheel `k` torn off now (as a contact past its strength does): the corner
+// gone from the car, its object a body of its own. Also for a game's own
+// failure (a wheel nut, a hub).
+tear_wheel(c: *Car, k: int, point: Vec3, newtons: float) {
+    v = c.car as *Vehicle
+    if k < 0 || k >= WHEELS || vehicle.wheel_off(v, k) { return }
+    chassis = c.object as *GameObject
+    body_rb = physics.rigidbody_of(chassis)
+    xf = dynamics.body_get_transform(physics.rigidbody_body(body_rb))
+    local = vehicle.wheel_local(v, k)
+    centre = math.transform_point(xf, local.p)
+    turned = math.mul_quat(xf.q, local.q)
+    corner = vehicle.spec_corner(v.spec, k)
+    mass = wheel_mass(c, k)
+    // The chassis's velocity and spin as the step that tore it began: the
+    // wheel goes on as it was going, the chassis it was bolted to stopped.
+    arm = math.sub(centre, dynamics.body_get_world_center(physics.rigidbody_body(body_rb)))
+    going = math.add(c.went_v, math.cross(c.went_w, arm))
+    axle = math.rotate_vector(turned, math.vec3(1.0, 0.0, 0.0))
+    spin = math.add(c.went_w, math.mul_sv(0.0 - vehicle.wheel_spin(v, k), axle))
+    vehicle.set_wheel_off(v, k, true)
+    // A chassis that carried the wheel's mass loses it.
+    if !(corner.tyre_stiffness > 0.0 && corner.unsprung > 0.0) { shed_mass(body_rb, centre, mass) }
+    o = null as *GameObject
+    if c.wheels != null { o = (c.wheels as ptr[])[k] as *GameObject }
+    if o != null {
+        (c.wheels as ptr[])[k] = null
+        m = behaviour.object_transform(o)
+        core.model_set_parent(m, null)
+        core.model_set_position(m, centre.x, centre.y, centre.z)
+        core.model_set_rotation(m, turned)
+        core.model_update_matrix(m)
+        rb = physics.rigidbody(o, physics.DYNAMIC)
+        h = null as *HullData
+        if m.mesh != null && core.mesh_vertex_count(m.mesh) >= 4 { h = physics.hull_of_mesh(m.mesh, m.world_scale) }
+        if h == null { h = tyre_hull(vehicle.wheel_radius(v, k)) }
+        shape = physics.hull_collider(o, h, physics.material(body_rb.friction, body_rb.restitution), mass / physics.hull_volume(h))
+        if physics.shape_overlaps_body(chassis, shape) { physics.ignore_collision(o, chassis, true) }
+        physics.rigidbody_set_velocity(rb, going)
+        physics.rigidbody_set_angular_velocity(rb, spin)
+    }
+    c.torn = c.torn + 1
+    if c.offs_heard != null {
+        i = 0
+        while i < list.size(c.offs_heard) {
+            l = list.get_raw(c.offs_heard, i) as *OffListener
+            l.heard(l.state, k, point, newtons)
+            i = i + 1
+        }
+    }
+}
+
+// A tyre's hull, its axle along x: two rims of TYRE_SIDES points.
+const TYRE_SIDES = 16
+
+tyre_hull(radius: float) -> *HullData {
+    half = 0.5 * TYRE_WIDTH * radius
+    block = calloc(2 * TYRE_SIDES, sizeof(Vec3))
+    pts = block as Vec3[]
+    i = 0
+    while i < TYRE_SIDES {
+        a = 2.0 * 3.141592653589793 * (i as float) / (TYRE_SIDES as float)
+        y = radius * sin(a)
+        z = radius * cos(a)
+        pts[i] = math.vec3(0.0 - half, y, z)
+        pts[TYRE_SIDES + i] = math.vec3(half, y, z)
+        i = i + 1
+    }
+    h = hull.create_hull(pts, 2 * TYRE_SIDES, 2 * TYRE_SIDES)
+    free(block)
+    return h
+}
+
+// The chassis's mass less `mass` kg at `at` (the world): its centre moved
+// off it and its inertia about the new centre less the point's (the
+// parallel axis theorem both ways).
+shed_mass(rb: *Rigidbody, at: Vec3, mass: float) {
+    body = physics.rigidbody_body(rb)
+    md = dynamics.body_get_mass_data(body)
+    if md.mass <= mass * 2.0 { return }
+    xf = dynamics.body_get_transform(body)
+    p = math.inv_transform_point(xf, at)
+    left = md.mass - mass
+    centre = math.mul_sv(1.0 / left, math.sub(math.mul_sv(md.mass, md.center), math.mul_sv(mass, p)))
+    // About the old centre, less the point; then about the new one.
+    r = math.sub(p, md.center)
+    i_old = point_inertia(md.inertia, r, 0.0 - mass)
+    d = math.sub(centre, md.center)
+    inertia = point_inertia(i_old, d, 0.0 - left)
+    physics.rigidbody_set_mass_data(rb, left, centre, inertia)
+}
+
+// `i` plus a point mass `m` at `r`: m (|r|^2 E - r r^T).
+point_inertia(i: Matrix3, r: Vec3, m: float) -> Matrix3 {
+    rr = math.dot(r, r)
+    return Matrix3 { cx: math.vec3(i.cx.x + m * (rr - r.x * r.x), i.cx.y - m * r.x * r.y, i.cx.z - m * r.x * r.z),
+                     cy: math.vec3(i.cy.x - m * r.y * r.x, i.cy.y + m * (rr - r.y * r.y), i.cy.z - m * r.y * r.z),
+                     cz: math.vec3(i.cz.x - m * r.z * r.x, i.cz.y - m * r.z * r.y, i.cz.z + m * (rr - r.z * r.z)) }
 }
 
 after_step(state: ptr, step: float) {
@@ -1064,6 +1357,11 @@ place_wheels(c: *Car) {
         if wheels[k] != null {
             o = wheels[k] as *GameObject
             t = vehicle.wheel_local(v, k)
+            // A wheel torn off is a body of its own (tear_wheel).
+            if vehicle.wheel_off(v, k) {
+                k = k + 1
+                continue
+            }
             behaviour.object_set_position(o, t.p)
             behaviour.object_set_rotation(o, t.q)
         }
@@ -1118,6 +1416,21 @@ released(state: ptr) {
     }
     if c.mark_from != null { free(c.mark_from) }
     if c.marking != null { free(c.marking) }
+    if c.hit_hook != null { behaviour.object_remove_component(c.object as *GameObject, c.hit_hook as *Component) }
+    if c.strengths != null {
+        free(c.strengths)
+        free(c.tearing)
+        free(c.loaded)
+        free(c.tear_at)
+    }
+    if c.offs_heard != null {
+        i = 0
+        while i < list.size(c.offs_heard) {
+            heap.free(list.get_raw(c.offs_heard, i))
+            i = i + 1
+        }
+        list.free(c.offs_heard)
+    }
     vehicle.vehicle_free(c.car as *Vehicle)
     free(c.wheels)
     heap.free(c)

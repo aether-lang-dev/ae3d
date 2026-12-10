@@ -546,6 +546,24 @@ distance, by the energy it spent there:
   wing's in 4 kJ. A wing made an `ae3d.breakoff` part is gone when it comes
   off: its `on_break` sets the wing's share to 0.
 
+**Wheels torn off** (#1403): `set_wheel_strength(c, k, newtons)` gives a
+corner's links and upright the force they carry before they fail. Each
+step's contacts on the chassis load them by the force it takes to stop the
+wheel with the chassis (its mass times the change of velocity the push and
+turn give the chassis at the wheel, over the step) and by a blow within the
+wheel's reach. Where the chassis's crush structure still crushes, the push is
+no more than its force there: the chassis slows over its crush. Spent, at
+its rigid stop, the push is whole. Past the strength the wheel is torn off:
+its corner gives nothing more (`vehicle.set_wheel_off`, saved with the
+car's state), the wheel object leaves as a body with the corner's mass,
+its mesh's hull (a tyre's without one), the chassis's velocity at its place
+from before the blow and its spin, and the game is told (`on_wheel_off`).
+A chassis that carried the wheel's mass loses it, its centre and inertia
+with it. `tests/test_car_tear.ae`: the GT with 0.6 m of crush at 300 kN
+then its rigid cell, links at 60 kN: into a wall at 200 km/h the links see
+450 kN and all four wheels leave, the chassis 80 kg lighter; at 40 km/h
+they see 7.8 kN and hold.
+
 Held to numbers (`tests/test_vehicle_damage.ae`, `test_car_crash.ae`):
 - a degree of toe on both fronts turns the car as half a degree of steer
   does each (0.1725 rad against 0.1773 at their tyres);
