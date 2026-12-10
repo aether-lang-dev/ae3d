@@ -1,0 +1,307 @@
+// ae3d.shaders.motionblur on the CPU (#1273): the passes over pictures with
+// known answers, run by ae3d.gpu's interpreter as the GPU runs the GLSL and
+// MSL they are written as.
+//
+//   - a streak is the vector in pixels times half the shutter's share, held
+//     to half the longest;
+//   - a still frame is the frame, to the bit: no tile moves, and each pixel
+//     is fetched exactly;
+//   - the depth comes back through the inverse view-projection's w row as
+//     the camera's planar depth;
+//   - the tiles (along each row of a tile, then down its rows) keep their
+//     longest streak and the neighbours the longest of the nine about them;
+//   - a near block crossing a far still ground at 16 pixels a frame, under
+//     a 180 degree shutter: its edges ramp from the ground to the block over
+//     the 8 pixels it moves while the shutter is open, within a pixel; the
+//     block's middle and the ground away from it are their own light; and
+//     the ground behind the block's trailing edge shows through as the block
+//     uncovers it.
+
+import std.heap
+import std.lanes
+import ae3d.core
+import ae3d.core (Mat4, Vec3, Vec4)
+import ae3d.gpu
+import ae3d.shaders.motionblur
+import ae3d.shaderlib (vec2, vec4, Texture, ShaderImage, image_new, image_set, image_channel, image_free,
+                       texture_of)
+
+extern exit(code: int)
+
+var g_failures = 0
+var g_checks = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+
+// The GL clip space's matrix as Vulkan's (y down, depth 0 to 1), as the
+// renderer's camera block holds it.
+vulkan_clip(m: Mat4) -> Mat4 {
+    return Mat4 {
+        m0: m.m0, m1: 0.0 - m.m1, m2: 0.5 * (m.m2 + m.m3), m3: m.m3,
+        m4: m.m4, m5: 0.0 - m.m5, m6: 0.5 * (m.m6 + m.m7), m7: m.m7,
+        m8: m.m8, m9: 0.0 - m.m9, m10: 0.5 * (m.m10 + m.m11), m11: m.m11,
+        m12: m.m12, m13: 0.0 - m.m13, m14: 0.5 * (m.m14 + m.m15), m15: m.m15
+    }
+}
+
+const NEAR = 0.1
+const FAR = 100.0
+
+// The stored depth (0..1) of a point at view distance `z`.
+depth_of(z: float) -> float { return FAR * (z - NEAR) / (z * (FAR - NEAR)) }
+
+// One run of a quoted pixel shader at pixel (x, y) of a w x h target.
+run(cx: *GpuRun, x: int, y: int, w: int, h: int) -> f32x4 {
+    gpu.cpu_set_frag_coord(cx, (x as float) + 0.5, (y as float) + 0.5)
+    uv = gpu.v2(((x as float) + 0.5) / (w as float), ((y as float) + 0.5) / (h as float))
+    got = gpu.cpu_run(cx, uv)
+    heap.free(uv)
+    if got == null {
+        println("  cpu_run failed: ${gpu.last_error()}")
+        return lanes.splat4(0.0 - 99.0)
+    }
+    out = lanes.f32x4(gpu.val_x(got), gpu.val_y(got), gpu.val_z(got), gpu.val_w(got))
+    heap.free(got)
+    return out
+}
+
+// A pass run over every pixel of a w x h target, into a picture.
+pass(s: *GpuShader, w: int, h: int) -> *ShaderImage {
+    out = image_new(w, h)
+    cx = gpu.cpu_new(s)
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            v = run(cx, x, y, w, h)
+            image_set(out, x, y, v.x, v.y, v.z, v.w)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    gpu.cpu_free(cx)
+    gpu.shader_free(s)
+    return out
+}
+
+const W = 96
+const H = 8
+const TILE = 8.0
+const SPEED = 16.0                    // pixels a frame
+const SHUTTER = 0.5                   // 180 degrees
+const MAX_PX = 40.0
+const SAMPLES = 24.0
+const BLOCK = 40                      // the block's left edge, at mid-shutter
+const BLOCK_END = 72
+
+main() {
+    println("ae3d.shaders.motionblur on the CPU")
+    proj = core.mat4_perspective(1.0, (W as float) / (H as float), NEAR, FAR)
+    view = core.mat4_look_at(core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0 - 1.0), core.vec3(0.0, 1.0, 0.0))
+    vk_inv = core.mat4_inverse(vulkan_clip(core.mat4_mul(proj, view)))
+    // Its w row's z and w terms, which the gather takes the depth by.
+    depth_w = vec2(vk_inv.m11, vk_inv.m15)
+    size = vec2(W * 1.0, H * 1.0)
+
+    // ── the streak ──
+    h = motionblur.streak(vec2(16.0 / 96.0, 0.0), size, SHUTTER, MAX_PX)
+    check("16 px a frame under a 180 degree shutter: a half streak of 4 px (${h.x})", absf(h.x - 4.0) < 0.00001 && h.y == 0.0)
+    held = motionblur.streak(vec2(1.0, 0.0), size, 1.0, MAX_PX)
+    check("held to half the longest (${held.x})", absf(held.x - MAX_PX * 0.5) < 0.00001)
+
+    // ── the pictures ──
+    // A grey ground at 20 m and a white block at 5 m across the middle third,
+    // moving right at SPEED; the ground still.
+    light = image_new(W, H)
+    vel = image_new(W, H)
+    still = image_new(W, H)
+    depth = image_new(W, H)
+    y = 0
+    while y < H {
+        x = 0
+        while x < W {
+            on = x >= BLOCK && x < BLOCK_END
+            if on {
+                image_set(light, x, y, 1.0, 1.0, 1.0, 1.0)
+                image_set(vel, x, y, SPEED / (W as float), 0.0, 0.0, 0.0)
+                image_set(depth, x, y, depth_of(5.0), 0.0, 0.0, 0.0)
+            } else {
+                image_set(light, x, y, 0.2, 0.2, 0.2, 1.0)
+                image_set(vel, x, y, 0.0, 0.0, 0.0, 0.0)
+                image_set(depth, x, y, depth_of(20.0), 0.0, 0.0, 0.0)
+            }
+            image_set(still, x, y, 0.0, 0.0, 0.0, 0.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    tw = W / (TILE as int)
+    th = 1
+
+    // ── the depth ──
+    // Taken back through the inverse's w row alone: the block's 5 m and the
+    // ground's 20 m, as the camera's planar depth.
+    block_z = motionblur.scene_depth(texture_of(depth), vec2(50.0, 4.0), depth_w)
+    ground_z = motionblur.scene_depth(texture_of(depth), vec2(10.0, 4.0), depth_w)
+    check("the depth back from the w row: the block at 5 m (${block_z}), the ground at 20 (${ground_z})",
+          absf(block_z - 5.0) < 0.001 && absf(ground_z - 20.0) < 0.01)
+
+    // ── a still frame ──
+    still_rows = pass(motionblur.mb_tile_rows(texture_of(still), size, TILE, SHUTTER, MAX_PX), tw, H)
+    still_tiles = pass(motionblur.mb_tiles(texture_of(still_rows), TILE), tw, th)
+    still_near = pass(motionblur.mb_neighbour(texture_of(still_tiles)), tw, th)
+    still_pixels = pass(motionblur.mb_prepare(texture_of(still), texture_of(depth), size, SHUTTER, MAX_PX, depth_w), W, H)
+    still_out = pass(motionblur.mb_gather(texture_of(light), texture_of(still_near), texture_of(still_pixels), size,
+                                          vec2(1.0, 1.0), TILE, SAMPLES), W, H)
+    same = 0
+    y = 0
+    while y < H {
+        x = 0
+        while x < W {
+            // The interpreter's lanes are single precision, as the GPU's are:
+            // the picture's value as one.
+            if image_channel(still_out, x, y, 0) == ((image_channel(light, x, y, 0) as f32) as float) &&
+               image_channel(still_out, x, y, 3) == ((image_channel(light, x, y, 3) as f32) as float) { same = same + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    check("a still frame is the frame, to the bit (${same} of ${W * H})", same == W * H)
+
+    // ── the tiles ──
+    rows = pass(motionblur.mb_tile_rows(texture_of(vel), size, TILE, SHUTTER, MAX_PX), tw, H)
+    tiles = pass(motionblur.mb_tiles(texture_of(rows), TILE), tw, th)
+    near = pass(motionblur.mb_neighbour(texture_of(tiles)), tw, th)
+    // The block covers tiles 5 to 8 (x 40 to 71).
+    check("a tile over the block keeps its streak (${image_channel(tiles, 6, 0, 0)})", absf(image_channel(tiles, 6, 0, 0) - 4.0) < 0.00001)
+    check("a tile off it none (${image_channel(tiles, 3, 0, 0)})", image_channel(tiles, 3, 0, 0) == 0.0)
+    check("a tile all on the block's shortest is its streak, one off it none (${image_channel(tiles, 6, 0, 2)}, ${image_channel(tiles, 3, 0, 2)})",
+          absf(image_channel(tiles, 6, 0, 2) - 4.0) < 0.00001 && image_channel(tiles, 3, 0, 2) == 0.0)
+    check("and about the block's edge the shortest is none (${image_channel(near, 5, 0, 2)})", image_channel(near, 5, 0, 2) == 0.0)
+    check("its neighbour the block's (${image_channel(near, 4, 0, 0)})", absf(image_channel(near, 4, 0, 0) - 4.0) < 0.00001)
+    check("two tiles off, none (${image_channel(near, 3, 0, 0)})", image_channel(near, 3, 0, 0) == 0.0)
+
+    // ── the gather ──
+    pixels = pass(motionblur.mb_prepare(texture_of(vel), texture_of(depth), size, SHUTTER, MAX_PX, depth_w), W, H)
+    check("each pixel's streak and depth: the block's 4 px at 5 m (${image_channel(pixels, 50, 4, 0)}, ${image_channel(pixels, 50, 4, 1)})",
+          absf(image_channel(pixels, 50, 4, 0) - 4.0) < 0.00001 && absf(image_channel(pixels, 50, 4, 1) - 5.0) < 0.001)
+    check("the ground's none at 20 m (${image_channel(pixels, 10, 4, 0)}, ${image_channel(pixels, 10, 4, 1)})",
+          image_channel(pixels, 10, 4, 0) == 0.0 && absf(image_channel(pixels, 10, 4, 1) - 20.0) < 0.01)
+    out = pass(motionblur.mb_gather(texture_of(light), texture_of(near), texture_of(pixels), size, vec2(1.0, 1.0), TILE, SAMPLES),
+               W, H)
+    // Each edge's ramp on the middle row: from the first pixel past 2% of
+    // the way from the ground to the block to the last short of 98%.
+    row = 4
+    lead_from = 0 - 1
+    lead_to = 0 - 1
+    x = 0
+    while x < W / 2 + 8 {
+        share = (image_channel(out, x, row, 0) - 0.2) / 0.8
+        if share > 0.02 && lead_from < 0 { lead_from = x }
+        if share < 0.98 { lead_to = x }
+        x = x + 1
+    }
+    trail_from = 0 - 1
+    trail_to = 0 - 1
+    x = W - 1
+    while x >= W / 2 + 8 {
+        share = (image_channel(out, x, row, 0) - 0.2) / 0.8
+        if share > 0.02 && trail_from < 0 { trail_from = x }
+        if share < 0.98 { trail_to = x }
+        x = x - 1
+    }
+    lead = lead_to - lead_from + 1
+    trail = trail_from - trail_to + 1
+    line = "   "
+    x = BLOCK - 8
+    while x < BLOCK + 8 {
+        line = "${line} ${image_channel(out, x, row, 0)}"
+        x = x + 1
+    }
+    println("  the left edge (x ${BLOCK - 8} to ${BLOCK + 7}):${line}")
+    println("  the left edge ramps over x ${lead_from} to ${lead_to} (${lead} px), the right over ${trail_to} to ${trail_from} (${trail} px)")
+    want = SPEED * SHUTTER
+    check("the left edge ramps over the 8 px it moves with the shutter open, within a pixel", absf((lead as float) - want) <= 1.0)
+    check("and the right edge", absf((trail as float) - want) <= 1.0)
+    check("the ramps straddle the edges", lead_from < BLOCK && lead_to >= BLOCK - 1 && trail_from >= BLOCK_END - 1 && trail_to < BLOCK_END)
+    mid = image_channel(out, (BLOCK + BLOCK_END) / 2, row, 0)
+    far_ground = image_channel(out, 8, row, 0)
+    check("the block's middle is its own light (${mid})", absf(mid - 1.0) < 0.00001)
+    check("the ground away from it its own (${far_ground})", absf(far_ground - 0.2) < 0.00001)
+
+    // ── a pan ──
+    // Everything moving alike at SPEED, as under a camera turning: the light
+    // a step from 1 to 0.2 at BLOCK, which ramps over the 8 px of the streak
+    // by the even average, as the block's edge did.
+    pan_light = image_new(W, H)
+    pan_vel = image_new(W, H)
+    y = 0
+    while y < H {
+        x = 0
+        while x < W {
+            if x < BLOCK { image_set(pan_light, x, y, 1.0, 1.0, 1.0, 1.0) } else { image_set(pan_light, x, y, 0.2, 0.2, 0.2, 1.0) }
+            image_set(pan_vel, x, y, SPEED / (W as float), 0.0, 0.0, 0.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    pan_rows = pass(motionblur.mb_tile_rows(texture_of(pan_vel), size, TILE, SHUTTER, MAX_PX), tw, H)
+    pan_tiles = pass(motionblur.mb_tiles(texture_of(pan_rows), TILE), tw, th)
+    pan_near = pass(motionblur.mb_neighbour(texture_of(pan_tiles)), tw, th)
+    check("panning, the shortest streak about a tile is its longest (${image_channel(pan_near, 5, 0, 2)})",
+          absf(image_channel(pan_near, 5, 0, 2) - 4.0) < 0.00001)
+    pan_pixels = pass(motionblur.mb_prepare(texture_of(pan_vel), texture_of(depth), size, SHUTTER, MAX_PX, depth_w), W, H)
+    pan_out = pass(motionblur.mb_gather(texture_of(pan_light), texture_of(pan_near), texture_of(pan_pixels), size, vec2(1.0, 1.0),
+                                        TILE, SAMPLES), W, H)
+    pan_from = 0 - 1
+    pan_to = 0 - 1
+    x = 0
+    while x < W {
+        share = (image_channel(pan_out, x, row, 0) - 0.2) / 0.8
+        if share < 0.98 && pan_from < 0 { pan_from = x }
+        if share > 0.02 { pan_to = x }
+        x = x + 1
+    }
+    pan = pan_to - pan_from + 1
+    check("and the step ramps over the 8 px of the streak (x ${pan_from} to ${pan_to}, ${pan} px)",
+          absf((pan as float) - want) <= 1.0 && pan_from < BLOCK && pan_to >= BLOCK - 1)
+    check("away from it the light is its own (${image_channel(pan_out, 8, row, 0)}, ${image_channel(pan_out, 80, row, 0)})",
+          absf(image_channel(pan_out, 8, row, 0) - 1.0) < 0.00001 && absf(image_channel(pan_out, 80, row, 0) - 0.2) < 0.00001)
+    image_free(pan_light)
+    image_free(pan_vel)
+    image_free(pan_rows)
+    image_free(pan_tiles)
+    image_free(pan_near)
+    image_free(pan_pixels)
+    image_free(pan_out)
+
+    image_free(light)
+    image_free(vel)
+    image_free(still)
+    image_free(depth)
+    image_free(still_rows)
+    image_free(still_tiles)
+    image_free(still_near)
+    image_free(still_pixels)
+    image_free(still_out)
+    image_free(rows)
+    image_free(tiles)
+    image_free(near)
+    image_free(pixels)
+    image_free(out)
+    if g_failures > 0 {
+        println("motion blur: ${g_failures} of ${g_checks} failed")
+        exit(1)
+    }
+    println("motion blur: all checks passed (${g_checks})")
+}

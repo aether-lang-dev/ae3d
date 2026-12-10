@@ -1,0 +1,278 @@
+// ae3d.shaders.motionblur: motion blur from the motion vectors (#1273), three
+// passes written with `quote`, after the temporal pass and before the
+// composite's tonemap.
+//
+// A film frame is exposed while the shutter is open, so what moves across it
+// is streaked along its path. The scene pass already writes where each
+// pixel's surface was last frame (the motion vectors the temporal pass
+// reads: texture space, this frame's position less last frame's, the
+// camera's motion in them), so the streak is that vector in pixels times the
+// share of the frame the shutter is open, `scale` (a 180 degree shutter, a
+// half), held to `max_px`. The reconstruction is McGuire, Hennessy, Bukowski
+// and Osman, "A Reconstruction Filter for Plausible Motion Blur" (I3D 2012),
+// with its tile-max and neighbour-max (Guertin, McGuire and Nowrouzezahrai,
+// HPG 2014):
+//
+// mb_tile_rows, mb_tiles: for each tile of `tile` pixels, the longest
+// streak in it, in pixels (a half of it: the streak reaches that far either
+// side of where the surface is at mid-shutter). In two passes, along each
+// row of a tile and then down the tile's rows: one pass over a tile's
+// pixels runs a fragment a tile, too few to keep the GPU busy, each walking
+// tile squared pixels (it was 1.4 ms of a 1080p frame where the two are a
+// fraction of one).
+//
+// The tiles carry the shortest streak in them beside the longest (z).
+//
+// mb_neighbour: for each tile, the longest of its own and its eight
+// neighbours': a pixel can be streaked over by a surface up to a tile away
+// whose streak reaches it; and the shortest of the nine.
+//
+// mb_prepare: each pixel's half streak and view depth, packed, which the
+// gather's taps read in one fetch (Jimenez's, below): a tap is its fetch of
+// the light and this, not the motion vector's, the depth's, a square root
+// and a divide.
+//
+// mb_gather: each pixel gathers `samples` taps evenly along its
+// neighbourhood's longest streak, both ways, turned at each pixel by an
+// interleaved-gradient noise so the taps read as grain. A tap stands for
+// its stretch of the streak, and its weight is the share of the exposure
+// the pixel sees that stretch's surface for (Jimenez's reading of
+// McGuire's filter, "Next Generation Post Processing in Call of Duty:
+// Advanced Warfare", SIGGRAPH 2014): a surface whose half streak is h passes
+// over the pixel for the stretch's length over 2h of the exposure, where it
+// reaches the pixel:
+//   - a tap in front of the pixel, or on its surface, by its own streak (a
+//     fast near thing smears over what is behind it; a moving surface's own
+//     pattern is streaked along it);
+//   - a tap behind it by the pixel's own streak (the pixel's surface, moving
+//     off, uncovers what is behind it).
+// Where the shortest streak about the pixel is near its longest, everything
+// there moves alike (the camera turning) and the taps are simply averaged,
+// with no depth to weigh.
+// What the taps leave of the exposure is the pixel's own light. So an edge
+// of a surface moving v pixels a frame over a still one ramps between them
+// over v times the shutter's share, as film exposes it. In front and
+// behind are soft, over a hundredth of the depth. A pixel whose
+// neighbourhood moves less than half a pixel is its own light, fetched
+// exactly: a still frame is the frame, byte for byte.
+//
+//   screen              the scene's light (the temporal pass's)
+//   velocity            the motion vectors, texture space a frame
+//   depth               the scene's depth
+//   neighbour           mb_neighbour's tiles
+//   pixels              mb_prepare's
+//   screen_size         the light's size in pixels (the tile rows': the
+//                       motion vectors')
+//   motion_scale        the motion vectors' and depth's size over the
+//                       light's (1, 1 but where DLSS has made the light the
+//                       frame's size from a smaller scene)
+//   tile                the tiles' size in pixels of the motion vectors
+//   scale               the share of a frame the shutter is open
+//   max_px              the longest streak, in pixels of this frame
+//   samples             the taps a pixel gathers
+//   depth_w             the w row of the camera's inverse view-projection,
+//                       its z and w terms: the view depth at clip depth z
+//                       is 1 / (depth_w.x z + depth_w.y), a perspective
+//                       camera's x and y terms being nothing
+
+import std.quote
+import ae3d.gpu (GpuShader, fragment)
+import ae3d.shaders.ssao (dither)
+import ae3d.shaderlib (vec2, vec3, vec4, Texture, texture_size, texel_fetch, rgb, xy, abs, max, min, clamp, length_v2,
+                       floor_v2, clamp_v2, frag_coord, depth_clip)
+
+exports (mb_tile_rows, mb_tiles, mb_neighbour, mb_prepare, mb_gather, streak, cover, in_front, scene_depth, motion_pixel)
+
+const SOFT_DEPTH = 0.01               // of the depth: how far behind is behind
+const FAR = 60000.0                   // the view depth where nothing was drawn, as half floats hold it
+const ALIKE = 0.9                     // the shortest streak about a tile, of its longest, that is moving alike
+
+// The half streak of a motion vector `v` (texture space a frame) at
+// `screen_size`: pixels, times the shutter's share, held to half of
+// `max_px` (the whole streak no longer than it).
+@quotable
+streak(v: vec2, screen_size: vec2, scale: float, max_px: float) -> vec2 {
+    h = vec2(v.x * screen_size.x, v.y * screen_size.y) * (scale * 0.5)
+    len = length_v2(h)
+    most = max_px * 0.5
+    if len > most {
+        return h * (most / len)
+    }
+    return h
+}
+
+// The share of the exposure a pixel sees a stretch of `span` pixels of a
+// surface `dist` away whose half streak is `reach`: the stretch over the
+// whole streak, 2 reach, where the streak reaches the pixel (to half a pixel
+// past it, the pixel's own width), none where it does not. None on the
+// pixel itself: its own light is what the taps leave.
+@quotable
+cover(dist: float, reach: float, span: float) -> float {
+    if dist < 0.5 {
+        return 0.0
+    }
+    return clamp(reach - dist + 0.5, 0.0, 1.0) * span / max(2.0 * reach, span)
+}
+
+// 1 when depth `a` is in front of depth `b`, falling to 0 a hundredth of
+// the depth behind it.
+@quotable
+in_front(a: float, b: float) -> float {
+    return clamp(1.0 - (a - b) / (SOFT_DEPTH * max(max(a, b), 0.0001)), 0.0, 1.0)
+}
+
+// The pixel of the motion vectors and depth under the light's pixel `p`.
+@quotable
+motion_pixel(p: vec2, motion_scale: vec2) -> vec2 {
+    return floor_v2(vec2((p.x + 0.5) * motion_scale.x, (p.y + 0.5) * motion_scale.y))
+}
+
+// The view depth at pixel `p` of the depth texture: far past the far plane
+// where nothing was drawn. The depth's unprojection's w, as ae3d.shaders.dof's
+// view_depth takes it, from the two terms of it that are not nothing.
+@quotable
+scene_depth(depth: Texture, p: vec2, depth_w: vec2) -> float {
+    d = texel_fetch(depth, p).x
+    if d >= 0.99999 {
+        return FAR
+    }
+    return 1.0 / max(abs(depth_w.x * depth_clip(d) + depth_w.y), 0.0000001)
+}
+
+mb_tile_rows(velocity: Texture, screen_size: vec2, tile: float, scale: float, max_px: float) -> *GpuShader {
+    return fragment("mb_tile_rows") quote | uv: vec2 | {
+        fc = floor_v2(frag_coord())
+        left = fc.x * tile
+        last = screen_size.x - 1.0
+        longest = vec2(0.0, 0.0)
+        most = 0.0
+        least = max_px
+        x = 0.0
+        while x < tile {
+            h = streak(xy(texel_fetch(velocity, vec2(min(left + x, last), fc.y))), screen_size, scale, max_px)
+            len = length_v2(h)
+            if len > most {
+                most = len
+                longest = h
+            }
+            least = min(least, len)
+            x = x + 1.0
+        }
+        return vec4(vec3(longest.x, longest.y, least), 1.0)
+    }
+}
+
+mb_tiles(rows: Texture, tile: float) -> *GpuShader {
+    return fragment("mb_tiles") quote | uv: vec2 | {
+        fc = floor_v2(frag_coord())
+        top = fc.y * tile
+        last = texture_size(rows).y - 1.0
+        longest = vec2(0.0, 0.0)
+        most = 0.0
+        least = 1000000.0
+        y = 0.0
+        while y < tile {
+            row = texel_fetch(rows, vec2(fc.x, min(top + y, last)))
+            h = xy(row)
+            len = length_v2(h)
+            if len > most {
+                most = len
+                longest = h
+            }
+            least = min(least, row.z)
+            y = y + 1.0
+        }
+        return vec4(vec3(longest.x, longest.y, least), 1.0)
+    }
+}
+
+mb_neighbour(tiles: Texture) -> *GpuShader {
+    return fragment("mb_neighbour") quote | uv: vec2 | {
+        fc = floor_v2(frag_coord())
+        last = texture_size(tiles) - vec2(1.0, 1.0)
+        longest = vec2(0.0, 0.0)
+        most = 0.0
+        least = 1000000.0
+        y = -1.0
+        while y <= 1.0 {
+            x = -1.0
+            while x <= 1.0 {
+                t = texel_fetch(tiles, clamp_v2(fc + vec2(x, y), vec2(0.0, 0.0), last))
+                h = xy(t)
+                len = length_v2(h)
+                if len > most {
+                    most = len
+                    longest = h
+                }
+                least = min(least, t.z)
+                x = x + 1.0
+            }
+            y = y + 1.0
+        }
+        return vec4(vec3(longest.x, longest.y, least), 1.0)
+    }
+}
+
+mb_prepare(velocity: Texture, depth: Texture, screen_size: vec2, scale: float, max_px: float, depth_w: vec2) -> *GpuShader {
+    return fragment("mb_prepare") quote | uv: vec2 | {
+        p = floor_v2(frag_coord())
+        len = length_v2(streak(xy(texel_fetch(velocity, p)), screen_size, scale, max_px))
+        return vec4(vec3(len, min(scene_depth(depth, p, depth_w), FAR), 0.0), 1.0)
+    }
+}
+
+mb_gather(screen: Texture, neighbour: Texture, pixels: Texture, screen_size: vec2, motion_scale: vec2, tile: float,
+          samples: float) -> *GpuShader {
+    return fragment("mb_gather") quote | uv: vec2 | {
+        px = floor_v2(frag_coord())
+        own = texel_fetch(screen, px)
+        last = screen_size - vec2(1.0, 1.0)
+        tiles_last = texture_size(neighbour) - vec2(1.0, 1.0)
+        mx = motion_pixel(px, motion_scale)
+        near = texel_fetch(neighbour, clamp_v2(floor_v2(mx * (1.0 / tile)), vec2(0.0, 0.0), tiles_last))
+        alike = near.z >= length_v2(xy(near)) * ALIKE
+        reach = vec2(near.x / motion_scale.x, near.y / motion_scale.y)
+        reach_len = length_v2(reach)
+        if reach_len < 0.5 {
+            return own
+        }
+        turn = dither(px + vec2(0.5, 0.5)) - 0.5
+        if alike {
+            // Everything about the pixel moves alike (a camera's pan): the
+            // light along the streak, evenly.
+            even = vec3(0.0, 0.0, 0.0)
+            j = 0.0
+            while j < samples {
+                t = -1.0 + 2.0 * (j + 0.5 + turn) / samples
+                even = even + rgb(texel_fetch(screen, clamp_v2(floor_v2(px + vec2(0.5, 0.5) + reach * t), vec2(0.0, 0.0), last)))
+                j = j + 1.0
+            }
+            return vec4(even * (1.0 / samples), own.w)
+        }
+        mine = texel_fetch(pixels, mx)
+        len_x = mine.x
+        z_x = mine.y
+        // Each tap's stretch of the streak, both ways.
+        span = 2.0 * reach_len / samples
+        sum = vec3(0.0, 0.0, 0.0)
+        seen = 0.0
+        i = 0.0
+        while i < samples {
+            t = -1.0 + 2.0 * (i + 0.5 + turn) / samples
+            p = clamp_v2(floor_v2(px + vec2(0.5, 0.5) + reach * t), vec2(0.0, 0.0), last)
+            dist = length_v2(p - px)
+            theirs = texel_fetch(pixels, motion_pixel(p, motion_scale))
+            front = in_front(theirs.y, z_x)
+            w = front * cover(dist, theirs.x, span) + (1.0 - front) * cover(dist, len_x, span)
+            sum = sum + rgb(texel_fetch(screen, p)) * w
+            seen = seen + w
+            i = i + 1.0
+        }
+        // More than the whole exposure (surfaces crossing), shared out.
+        if seen > 1.0 {
+            sum = sum * (1.0 / seen)
+            seen = 1.0
+        }
+        return vec4(sum + rgb(own) * (1.0 - seen), own.w)
+    }
+}

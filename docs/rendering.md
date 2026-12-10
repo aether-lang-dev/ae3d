@@ -811,6 +811,85 @@ and a box far (both blurred, the ball not; focused on the box, the box is the
 one least changed) on both backends: 0 of 147,456 channels differ at one
 sample, 1.4% at 4x (the depth at silhouettes differs by a sample).
 
+### Motion blur
+
+`engine_set_motion_blur(e, on, shutter, max_px, samples)`, or
+`AE3D_MOTION_BLUR=1` with `AE3D_MOTION_BLUR_SHUTTER`, `AE3D_MOTION_BLUR_MAX`
+and `AE3D_MOTION_BLUR_SAMPLES` (#1273), on Vulkan. Off by default, and off the
+frame is what it was, byte for byte. What moves across the frame streaks along
+its motion as film exposes it: the camera's own motion and every thing's,
+from the motion vectors the scene pass already writes for the temporal pass.
+
+- **`shutter`** is the share of the frame the shutter is open: 0.5 (the
+  default) is a film camera's 180 degrees, 1 the whole frame. The streak is
+  the frame's motion times it, so it shortens as the frame rate climbs, as a
+  camera's does. `engine_set_motion_blur_time(e, seconds)` (or
+  `AE3D_MOTION_BLUR_TIME`) opens the shutter for a fixed time instead, its
+  share of each frame's time (held to the whole frame), so the streaks are as
+  long at 120 frames a second as at 60; 0 goes back to the share.
+- **`max_px`** is the longest streak, in pixels of a 1080-line frame (40 by
+  default), scaled by the frame's height like depth of field's.
+- **`samples`** is the taps each pixel takes along it (8 by default, 1 to
+  64).
+
+They are on the scene's **Rendering** component beside depth of field:
+`motion blur`, `motion blur shutter`, `motion blur max`, `motion blur samples`
+and `motion blur time`; the scene file and a view carry them as depth of
+field's are carried.
+
+It runs after the temporal pass (or DLSS) and before a program's own pass and
+the composite, in the scene's light, so a bright streak is bright and the
+tone curve is applied once. Five quoted passes (`ae3d.shaders.motionblur`,
+with the MSL), the reconstruction filter of McGuire et al. (I3D 2012) in its
+tile form (Guertin et al., HPG 2014) with Jimenez's weights (SIGGRAPH 2014):
+
+- **`mb_tile_rows`**, **`mb_tiles`**: for each tile of 20 pixels, its longest
+  streak and its shortest, along each row of the tile and then down its
+  rows. One pass a tile ran a fragment a tile, too few to keep the GPU busy,
+  each walking 400 pixels: 1.4 ms of a 1080p frame, against 0.16 for the two.
+- **`mb_neighbour`**: the longest of the nine tiles about each, and the
+  shortest. A pixel can be streaked over by a thing a tile away.
+- **`mb_prepare`**: each pixel's half streak and its view depth, packed, so a
+  tap is two fetches.
+- **`mb_gather`**: `samples` taps both ways along the neighbourhood's longest
+  streak, turned at each pixel by an interleaved-gradient noise. A tap stands
+  for its stretch of the streak and is weighed by the share of the exposure
+  the pixel sees it for: a tap in front of the pixel (or on its surface) by
+  its own streak, so a fast near thing smears over what is behind it; one
+  behind by the pixel's own, so a thing moving off uncovers the ground. What
+  the taps leave is the pixel's own light. A pixel whose neighbourhood moves
+  less than half a pixel is fetched exactly, which is what makes a still
+  frame byte-identical; where the shortest streak about it is nine tenths of
+  the longest (a camera turning), the taps are averaged with no depth to
+  weigh.
+
+It reads the scene's depth, which is resolved for it as for the occlusion. A
+capture channel is data and is not blurred. The overlay is drawn after the
+composite and is never blurred; a cockpit, or a held thing, that moves with
+the camera writes no motion and stays sharp. There is no per-object opt-out:
+the motion vectors are two half floats with no room for a mark, and
+widening them would cost every frame with the temporal pass or DLSS on.
+
+Measured on the dev GPU (Apple M1 Pro, 4x MSAA) at 1920x1080 with the camera
+moving through a field of boxes against a still sky, most of the frame
+streaking: 0.44 ms with 8 taps, 0.56 with 12 and 0.69 with 16, of which the
+tiles are 0.16. Where nothing else reads the depth (no temporal pass, no
+occlusion, reflection or depth of field), resolving it costs the scene pass
+0.17 ms more. A still frame costs the tiles and a pass that copies.
+
+`tests/test_gpu_motion_blur` runs the passes on the CPU over pictures with
+known answers: a streak in pixels, the depth back through the camera's
+inverse, a still frame to the bit, the tiles' longest and shortest, a near
+block crossing a far ground at 16 pixels a frame under a 180-degree shutter
+whose edges ramp over 8 pixels, within one, with its middle and the ground
+away from it their own light, and a pan whose step ramps over the streak by
+the even average. `tests/test_motion_blur` draws a cube sliding 21 pixels a
+frame on Vulkan: off its edge is sharp; under a 180-degree shutter its edge
+ramps over half its motion (9.8 px, by the curve's coverage in linear light
+with the tone curve undone), under 360 degrees over the whole (20.5), held to
+the longest asked for, and a still frame is the frame without it, byte for
+byte, as is the frame after it is turned off.
+
 ### Ray-traced shadows
 
 `engine_set_ray_shadows(e, on)`, or `AE3D_RAYS=1`, on Vulkan where the
