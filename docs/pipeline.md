@@ -43,6 +43,30 @@ a thickness, so a figure reflects as a figure and not as a stripe; the critique
 measures that the rows under its feet hold the feet mirrored, not the torso
 smeared.*
 
+### Cutout cards and two-sided surfaces (#1375)
+
+A pine line on vertical cards, a fence, a sheet of foliage: the export
+carries a clipped alpha and a two-sided material, so the game sets neither
+by the piece's name.
+
+- A Principled BSDF whose Alpha is the image's alpha clipped (the pattern
+  glTF's exporter reads as `alphaMode: MASK`: Math `LESS_THAN` against the
+  threshold, then `1 -` it, into Alpha; or `GREATER_THAN` straight in; or,
+  before Blender 4.2, the material's Clip blend mode) is written as
+  `alpha_cutoff <threshold>`, with `map_d` naming the image, OBJ's own word
+  for an alpha from a texture. The loader cuts the surface where the
+  texture's alpha is under it (`Material.cutout`), as `ae3d.gltf` does
+  for MASK.
+- Backface culling off is written as `double_sided 1` (glTF's
+  `doubleSided`) on an open mesh: a card, a sheet, a plane, whose back is
+  seen. A closed mesh's back faces never are, so it keeps culling: Blender's
+  default material has culling off, and a solid drawn from both sides looks
+  the same at twice the raster work.
+
+OBJ has no words for either; `alpha_cutoff` and `double_sided` are ae3d's,
+named after glTF's, and other readers skip them. A material with neither
+writes neither and reads as before.
+
 ### A set that arrives lit (#1233)
 
 A Blender set's emission and lights come through the export, in physical
