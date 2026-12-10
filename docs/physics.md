@@ -436,7 +436,10 @@ not bodies at all but a model each, stepped with the world.
   friction ellipse combines them, so 1 is the peak. Keyed on the tread's
   sliding speed, a car at its limit at 80 m/s (6 degrees of slip, 8.4 m/s
   of slide) smoked and marked through every fast corner. `marks(c, n)` lays
-  skid marks past the peak (`MARK_SLIP` 1.0), a segment every 0.3 m of
+  skid marks past the peak (`MARK_SLIP` 1.0) and on until the tyre falls
+  under half of it (`MARK_HOLD` 0.5, half its patch still sliding, #1398),
+  so a tyre scrubbing in and out of its peak through a bend lays one mark,
+  not dashes (`mark_on(c, k)` reads it), a segment every 0.3 m of
   road, as instances of one quad, the oldest laid over when all `n` are
   down; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
