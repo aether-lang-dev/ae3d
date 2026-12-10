@@ -1,0 +1,216 @@
+// Motion blur on the Vulkan frame (#1273), drawn and read back.
+//
+// A red cube slides to the right across a still camera at a known speed
+// on the screen. With motion blur on, its edges streak: the cube lights
+// a stretch wider than it is by the frame's motion times the
+// shutter, to a pixel, at a 180-degree shutter and a 360-degree one. The streak is no longer than the longest asked for.
+// A frame where nothing moves is the frame motion blur off draws, byte
+// for byte, and so is one with motion blur off after it was on.
+//
+// The weighting itself (the tiles, the neighbours, the gather, a thing in
+// front keeping its edge) is held on the CPU by test_gpu_motion_blur.
+
+import std.mem
+import ae3d.core
+import ae3d.vulkan
+import ae3d.loader
+extern exit(code: int)
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+extern pow(x: float, y: float) -> float
+
+const WIDTH = 320
+const HEIGHT = 240
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+// One frame drawn and its pixels, kept.
+frame(backend: *Backend, cam: *Camera, light: *Light, into: ptr) {
+    core.backend_render(backend, cam, light)
+    pixels = core.backend_frame_pixels(backend)
+    mem.copy(into, pixels, WIDTH * HEIGHT * 4)
+}
+
+red(pixels: ptr, x: int, y: int) -> int {
+    return mem.get_byte(pixels, (y * WIDTH + x) * 4)
+}
+
+same(a: ptr, b: ptr) -> bool {
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if mem.get_byte(a, i) != mem.get_byte(b, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The light a byte of the frame stands for: the sRGB encoding and the
+// ACES curve the composite put it through, undone (the exposure is a
+// scale, and the coverage below a ratio, so it is left in).
+aces(x: float) -> float {
+    return (x * (x * 2.51 + 0.03)) / (x * (x * 2.43 + 0.59) + 0.14)
+}
+light(byte: int) -> float {
+    e = byte / 255.0
+    shown = e / 12.92
+    if e > 0.04045 { shown = pow((e + 0.055) / 1.055, 2.4) }
+    lo = 0.0
+    hi = 64.0
+    i = 0
+    while i < 60 {
+        mid = (lo + hi) * 0.5
+        if aces(mid) < shown { lo = mid } else { hi = mid }
+        i = i + 1
+    }
+    return (lo + hi) * 0.5
+}
+
+// The width of the cube's left edge on row `y`, in pixels: with c the
+// share of the cube's light a pixel shows, the sum of c (1 - c) over the
+// pixels left of its middle, six times -- the width of a straight ramp,
+// and what the curve's ends lost to the bytes counts for little in it.
+// A sharp edge is a pixel the samples share, a width of 1.5 at most.
+edge_width(pixels: ptr, y: int, middle: int) -> float {
+    full = light(red(pixels, middle, y))
+    sum = 0.0
+    x = 0
+    while x < middle {
+        c = light(red(pixels, x, y)) / full
+        // The face's grain (half a step of the byte) is the face.
+        if c > 0.97 { c = 1.0 }
+        sum = sum + c * (1.0 - c)
+        x = x + 1
+    }
+    return sum * 6.0
+}
+
+// Over the rows about the middle: the gather's dither turns its taps from
+// row to row.
+edge_of(pixels: ptr, middle: int) -> float {
+    total = 0.0
+    y = HEIGHT / 2 - 10
+    while y < HEIGHT / 2 + 10 {
+        total = total + edge_width(pixels, y, middle)
+        y = y + 1
+    }
+    return total / 20.0
+}
+
+screen_x(cam: *Camera, p: Vec3) -> float {
+    s = core.camera_world_to_screen(cam, p, WIDTH, HEIGHT)
+    return s.x
+}
+
+// The cube drawn three frames sliding `step` metres a frame; the last
+// frame's pixels into `into`, and the screen speed of its front face.
+slide(backend: *Backend, cam: *Camera, light: *Light, cube: *Model, step: float, into: ptr) -> float {
+    x = 0.0 - 1.0
+    core.model_set_position(cube, x, 0.0, 0.0)
+    frame(backend, cam, light, into)
+    i = 0
+    while i < 3 {
+        before = screen_x(cam, core.vec3(x - 0.5, 0.0, 0.5))
+        x = x + step
+        core.model_set_position(cube, x, 0.0, 0.0)
+        frame(backend, cam, light, into)
+        speed = screen_x(cam, core.vec3(x - 0.5, 0.0, 0.5)) - before
+        i = i + 1
+    }
+    return speed
+}
+
+run(backend: *Backend, r: *VKRenderer) {
+    core.backend_set_clear_color(backend, 0.0, 0.0, 0.0)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 0.0, 6.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.0, 0.3, 1.0))
+    cube = loader.cube(1.0)
+    core.model_set_diffuse(cube, 1.0, 0.0, 0.0)
+    core.backend_add_model(backend, cube)
+    sharp = malloc(WIDTH * HEIGHT * 4)
+    blurred = malloc(WIDTH * HEIGHT * 4)
+
+    // Off: the edge is a pixel or so.
+    speed = slide(backend, cam, light, cube, 0.4, sharp)
+    middle = screen_x(cam, core.vec3(0.4 * 3.0 - 1.0, 0.0, 0.5)) as int
+    check("the cube slides ${speed} px a frame", speed > 15.0)
+    sharp_edge = edge_of(sharp, middle)
+    check("off, its edge is sharp (${sharp_edge} px)", sharp_edge <= 1.5)
+
+    // A 180-degree shutter: the edge ramps over half a frame's motion.
+    vulkan.renderer_set_motion_blur(r, true, 0.5, 200.0, 16)
+    check("motion blur is on", vulkan.renderer_motion_blur(r))
+    speed = slide(backend, cam, light, cube, 0.4, blurred)
+    edge = edge_of(blurred, middle)
+    want = speed * 0.5
+    check("a 180-degree shutter streaks the edge over half the frame's ${speed} px (${edge} px, want ${want})",
+          edge > want - 1.0 && edge < want + 1.0)
+    check("and the cube's face, far from its edges, is its colour (${red(blurred, middle, HEIGHT / 2)} against ${red(sharp, middle, HEIGHT / 2)})",
+          red(blurred, middle, HEIGHT / 2) == red(sharp, middle, HEIGHT / 2))
+
+    // A 360-degree shutter: over the whole of it.
+    vulkan.renderer_set_motion_blur(r, true, 1.0, 200.0, 16)
+    speed = slide(backend, cam, light, cube, 0.4, blurred)
+    edge = edge_of(blurred, middle)
+    check("a 360-degree shutter streaks it over the whole ${speed} px (${edge} px)", edge > speed - 1.0 && edge < speed + 1.0)
+
+    // The longest streak: 40 pixels of a 1080-line frame, under 9 of these.
+    vulkan.renderer_set_motion_blur(r, true, 1.0, 40.0, 16)
+    speed = slide(backend, cam, light, cube, 0.4, blurred)
+    edge = edge_of(blurred, middle)
+    most = 40.0 * HEIGHT / 1080.0
+    check("held to the longest asked for (${edge} px, at most ${most})", edge < most + 1.0)
+
+    // Nothing moving: the frame is the frame without it, byte for byte.
+    core.model_set_position(cube, 0.0, 0.0, 0.0)
+    vulkan.renderer_set_motion_blur(r, false, 0.5, 40.0, 16)
+    frame(backend, cam, light, sharp)
+    frame(backend, cam, light, sharp)
+    vulkan.renderer_set_motion_blur(r, true, 0.5, 40.0, 16)
+    frame(backend, cam, light, blurred)
+    frame(backend, cam, light, blurred)
+    check("a still frame is the frame without motion blur, byte for byte", same(sharp, blurred))
+    vulkan.renderer_set_motion_blur(r, false, 0.5, 40.0, 16)
+    frame(backend, cam, light, blurred)
+    check("and off again, the same", same(sharp, blurred))
+
+    free(sharp)
+    free(blurred)
+    core.backend_remove_model(backend, cube)
+    core.model_free(cube)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+main() {
+    if !vulkan.available() {
+        println("motion blur: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("motion blur: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    run(&pass, r)
+    core.backend_cleanup(&pass)
+    vulkan.renderer_free(r)
+    if failures == 0 {
+        println("motion blur: all checks passed")
+    } else {
+        println("motion blur: ${failures} failure(s)")
+        exit(1)
+    }
+}
