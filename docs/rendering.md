@@ -609,6 +609,26 @@ one over its last cell, the far one into the sky's light over its own. The
 result is the irradiance the sky's light was, so the rest of the shading --
 the occlusion on it, the reflections -- is as it was.
 
+The reflections take the probes too (#1372). Without them a glossy surface
+reflects the open sky wherever it stands: screen and baked occlusion cannot
+see a roof metres up, so a grandstand's steel underside, a garaged car or a
+shutter shone as pale as the sky. The same probes, weighed the same way,
+are read about the reflection and straight up, and the sky is reflected as
+far as they see it: the larger of the two over the open sky's irradiance
+the same ways. Straight up, a roof's underside; about the reflection, a
+garage's walls; and the floor, which the sky's map has as sky, is never
+over a point, so a surface in the open keeps its sky whole. Frostbite's
+specular occlusion by roughness (Lagarde and de Rousiers, "Moving
+Frostbite to Physically Based Rendering", 2014, section 4.10) turns that
+into how much of the sky a lobe keeps, a mirror losing it where its ray
+meets the roof and a rough surface by its lobe; what is lost is the
+probes' mean radiance about the reflection, the roof's own light, not
+black. A polished steel block's top reads 199 in the open and 46 in a
+garage, against 187 with the sky's light alone
+(`tests/test_specular_occlusion.ae`); zombie_street's frame costs 0.03 ms
+more of the GPU, within its rounds' spread. SSR and reflection captures
+(#1322) draw the roof's actual picture over it where they reach.
+
 A probe with nothing within its reach -- the box one and a half cells out
 each way, where the surfaces it can light are -- is asleep, and a probe
 inside something is off: neither is read by the shading, and each traces

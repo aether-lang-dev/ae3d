@@ -325,6 +325,8 @@ struct DirectLight {
 
 struct Probed {
     vec3 irradiance;
+    vec3 reflected;
+    vec3 overhead;
     float total;
 };
 
@@ -1528,7 +1530,7 @@ vec2 ae3d_shaders_lit_ddgi_uv(int index, vec3 n, float side, vec2 atlas) {
     return (ae3d_shaders_lit_ddgi_corner(index, side) + vec2(1.0) + o * side) / atlas;
 }
 
-Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
+Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v, vec3 r) {
     float cell = probes.spacing[c];
     vec3 biased = FragPos + (n * 0.2 + v * 0.8) * (0.3 * cell);
     vec3 grid_pos = ae3d_shaders_lit_ddgi_grid(c, biased);
@@ -1537,6 +1539,8 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
     int g0z = int(floor(grid_pos.z));
     vec3 alpha = clamp(grid_pos - vec3(float(g0x), float(g0y), float(g0z)), vec3(0.0), vec3(1.0));
     vec3 sum = vec3(0.0);
+    vec3 sum_r = vec3(0.0);
+    vec3 sum_up = vec3(0.0);
     float total = 0.0;
     for (int i = 0; i < 8; i += 1) {
         int ox = i & 1;
@@ -1572,34 +1576,46 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v) {
         }
         vec3 light = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, n, 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
         sum = sum + light * weight;
+        vec3 seen = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, r, 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
+        sum_r = sum_r + seen * weight;
+        vec3 above = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, vec3(0.0, 1.0, 0.0), 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
+        sum_up = sum_up + above * weight;
         total = total + weight;
     }
     if (total <= 0.0) {
-        return Probed(vec3(0.0), total);
+        return Probed(vec3(0.0), vec3(0.0), vec3(0.0), total);
     }
-    return Probed(sum / total * 3.14159265, total);
+    return Probed(sum / total * 3.14159265, sum_r / total * 3.14159265, sum_up / total * 3.14159265, total);
 }
 
-vec3 ae3d_shaders_lit_ddgi_irradiance(vec3 n, vec3 v, vec3 beyond) {
+Probed ae3d_shaders_lit_ddgi_irradiance(vec3 n, vec3 v, vec3 r, vec3 beyond, vec3 beyond_r, vec3 beyond_up) {
     vec3 result = vec3(0.0);
+    vec3 result_r = vec3(0.0);
+    vec3 result_up = vec3(0.0);
     float left = 1.0;
     for (int c = 0; c < 2; c += 1) {
         float inside = ae3d_shaders_lit_ddgi_inside(c);
         if (inside <= 0.0) {
             continue;
         }
-        Probed found = ae3d_shaders_lit_ddgi_cascade(c, n, v);
+        Probed found = ae3d_shaders_lit_ddgi_cascade(c, n, v, r);
         if (found.total <= 0.0) {
             continue;
         }
         float share = clamp(inside, 0.0, 1.0) * left;
         result = result + found.irradiance * share;
+        result_r = result_r + found.reflected * share;
+        result_up = result_up + found.overhead * share;
         left = left - share;
         if (left <= 0.0) {
-            return result;
+            return Probed(result, result_r, result_up, 1.0);
         }
     }
-    return result + beyond * left;
+    return Probed(result + beyond * left, result_r + beyond_r * left, result_up + beyond_up * left, 1.0);
+}
+
+float ae3d_shaders_lit_luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
 vec3 ae3d_shaders_lit_sky_lit_probed(vec3 n, vec3 v, vec3 albedo, vec3 f0, float rough, float metal, float ndotv) {
@@ -1608,16 +1624,29 @@ vec3 ae3d_shaders_lit_sky_lit_probed(vec3 n, vec3 v, vec3 albedo, vec3 f0, float
     }
     vec3 f = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
+    vec3 r = reflect(-v, n);
     vec3 irradiance = ae3d_shaders_lit_sky_irradiance(n);
+    vec3 open_r = ae3d_shaders_lit_sky_irradiance(r);
+    vec3 open_up = ae3d_shaders_lit_sky_irradiance(vec3(0.0, 1.0, 0.0));
+    vec3 around = open_r;
+    vec3 over = open_up;
     if (probes.on != 0) {
-        irradiance = ae3d_shaders_lit_ddgi_irradiance(n, v, irradiance);
+        Probed found = ae3d_shaders_lit_ddgi_irradiance(n, v, r, irradiance, open_r, open_up);
+        irradiance = found.irradiance;
+        around = found.reflected;
+        over = found.overhead;
     }
     vec3 diffuse = kd * albedo * irradiance / 3.14159265;
     if (shading.ibl == 0) {
         return diffuse;
     }
     vec2 ab = texture(brdf_lut, vec2(ndotv, rough)).xy;
-    vec3 specular = ae3d_shaders_lit_sky_reflection(reflect(-v, n), rough) * (f0 * ab.x + vec3(ab.y));
+    float seen_r = ae3d_shaders_lit_luminance(around) / max(ae3d_shaders_lit_luminance(open_r), 0.0001);
+    float seen_up = ae3d_shaders_lit_luminance(over) / max(ae3d_shaders_lit_luminance(open_up), 0.0001);
+    float seen = clamp(max(seen_r, seen_up), 0.0, 1.0);
+    float kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0);
+    vec3 reflected = mix(around / 3.14159265, ae3d_shaders_lit_sky_reflection(r, rough), kept);
+    vec3 specular = reflected * (f0 * ab.x + vec3(ab.y));
     return diffuse + specular * shading.ibl_intensity;
 }
 
