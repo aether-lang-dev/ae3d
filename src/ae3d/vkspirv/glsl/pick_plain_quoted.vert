@@ -120,6 +120,7 @@ struct DrawMaterial {
     float layer_blend;
     vec4 parallax;
     vec4 parallax_steps;
+    vec4 diffuse_transmission;
 };
 struct WorldState {
     WorldLight lights[16];

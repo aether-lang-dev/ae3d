@@ -68,6 +68,7 @@ struct DrawMaterial {
     float layer_blend;
     vec4 parallax;
     vec4 parallax_steps;
+    vec4 diffuse_transmission;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     vec4 draw_unread[24];
