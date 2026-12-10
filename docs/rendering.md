@@ -422,7 +422,17 @@ critique (`tools/critique_scene`) holds it to what a bloom does: the ring of
 cells round the street's lights is 17% lighter with it, and half again as
 many cells burn bright. Colour textures are stored
 sRGB and sampled as light, data textures (normal maps, masks, the pose
-bank, the clouds' noise) as their bytes. Colours given as they should
+bank, the clouds' noise) as their bytes. A cutout material's colour
+(glTF MASK, `model_set_cutout`) keeps its cover with distance: on Vulkan
+its mips are made on the CPU (`vktexture.texture_create_cutout`), each
+level's alpha scaled so the share of texels at or past the cutout is the
+full size's (I. Castano, "Computing Alpha Mipmaps", 2010; UE's and Unity's
+"preserve coverage"). Averaged as the GPU's blits average a chain, a needle
+card's strokes fell under the cutout from the fourth level and Paddock's
+pines were bare past 45 m (#1352). A level averaged to one grey has no share
+to keep and is kept whole or not at all; drawing cutouts with alpha to
+coverage under MSAA is what keeps that share (#1353).
+`tests/test_cutout_mips` holds the levels to it. Colours given as they should
 look -- the clear colour, the fog, the sky, the overcast -- are taken
 back through the curve to the light that shows as them
 (`core.display_radiance`), so a fog of mid grey still shows mid grey at an
@@ -800,6 +810,85 @@ within 0.015 (0.008 turned; unturned, 32 taps were 0.029 out and 48 0.026);
 and a box far (both blurred, the ball not; focused on the box, the box is the
 one least changed) on both backends: 0 of 147,456 channels differ at one
 sample, 1.4% at 4x (the depth at silhouettes differs by a sample).
+
+### Motion blur
+
+`engine_set_motion_blur(e, on, shutter, max_px, samples)`, or
+`AE3D_MOTION_BLUR=1` with `AE3D_MOTION_BLUR_SHUTTER`, `AE3D_MOTION_BLUR_MAX`
+and `AE3D_MOTION_BLUR_SAMPLES` (#1273), on Vulkan. Off by default, and off the
+frame is what it was, byte for byte. What moves across the frame streaks along
+its motion as film exposes it: the camera's own motion and every thing's,
+from the motion vectors the scene pass already writes for the temporal pass.
+
+- **`shutter`** is the share of the frame the shutter is open: 0.5 (the
+  default) is a film camera's 180 degrees, 1 the whole frame. The streak is
+  the frame's motion times it, so it shortens as the frame rate climbs, as a
+  camera's does. `engine_set_motion_blur_time(e, seconds)` (or
+  `AE3D_MOTION_BLUR_TIME`) opens the shutter for a fixed time instead, its
+  share of each frame's time (held to the whole frame), so the streaks are as
+  long at 120 frames a second as at 60; 0 goes back to the share.
+- **`max_px`** is the longest streak, in pixels of a 1080-line frame (40 by
+  default), scaled by the frame's height like depth of field's.
+- **`samples`** is the taps each pixel takes along it (8 by default, 1 to
+  64).
+
+They are on the scene's **Rendering** component beside depth of field:
+`motion blur`, `motion blur shutter`, `motion blur max`, `motion blur samples`
+and `motion blur time`; the scene file and a view carry them as depth of
+field's are carried.
+
+It runs after the temporal pass (or DLSS) and before a program's own pass and
+the composite, in the scene's light, so a bright streak is bright and the
+tone curve is applied once. Five quoted passes (`ae3d.shaders.motionblur`,
+with the MSL), the reconstruction filter of McGuire et al. (I3D 2012) in its
+tile form (Guertin et al., HPG 2014) with Jimenez's weights (SIGGRAPH 2014):
+
+- **`mb_tile_rows`**, **`mb_tiles`**: for each tile of 20 pixels, its longest
+  streak and its shortest, along each row of the tile and then down its
+  rows. One pass a tile ran a fragment a tile, too few to keep the GPU busy,
+  each walking 400 pixels: 1.4 ms of a 1080p frame, against 0.16 for the two.
+- **`mb_neighbour`**: the longest of the nine tiles about each, and the
+  shortest. A pixel can be streaked over by a thing a tile away.
+- **`mb_prepare`**: each pixel's half streak and its view depth, packed, so a
+  tap is two fetches.
+- **`mb_gather`**: `samples` taps both ways along the neighbourhood's longest
+  streak, turned at each pixel by an interleaved-gradient noise. A tap stands
+  for its stretch of the streak and is weighed by the share of the exposure
+  the pixel sees it for: a tap in front of the pixel (or on its surface) by
+  its own streak, so a fast near thing smears over what is behind it; one
+  behind by the pixel's own, so a thing moving off uncovers the ground. What
+  the taps leave is the pixel's own light. A pixel whose neighbourhood moves
+  less than half a pixel is fetched exactly, which is what makes a still
+  frame byte-identical; where the shortest streak about it is nine tenths of
+  the longest (a camera turning), the taps are averaged with no depth to
+  weigh.
+
+It reads the scene's depth, which is resolved for it as for the occlusion. A
+capture channel is data and is not blurred. The overlay is drawn after the
+composite and is never blurred; a cockpit, or a held thing, that moves with
+the camera writes no motion and stays sharp. There is no per-object opt-out:
+the motion vectors are two half floats with no room for a mark, and
+widening them would cost every frame with the temporal pass or DLSS on.
+
+Measured on the dev GPU (Apple M1 Pro, 4x MSAA) at 1920x1080 with the camera
+moving through a field of boxes against a still sky, most of the frame
+streaking: 0.44 ms with 8 taps, 0.56 with 12 and 0.69 with 16, of which the
+tiles are 0.16. Where nothing else reads the depth (no temporal pass, no
+occlusion, reflection or depth of field), resolving it costs the scene pass
+0.17 ms more. A still frame costs the tiles and a pass that copies.
+
+`tests/test_gpu_motion_blur` runs the passes on the CPU over pictures with
+known answers: a streak in pixels, the depth back through the camera's
+inverse, a still frame to the bit, the tiles' longest and shortest, a near
+block crossing a far ground at 16 pixels a frame under a 180-degree shutter
+whose edges ramp over 8 pixels, within one, with its middle and the ground
+away from it their own light, and a pan whose step ramps over the streak by
+the even average. `tests/test_motion_blur` draws a cube sliding 21 pixels a
+frame on Vulkan: off its edge is sharp; under a 180-degree shutter its edge
+ramps over half its motion (9.8 px, by the curve's coverage in linear light
+with the tone curve undone), under 360 degrees over the whole (20.5), held to
+the longest asked for, and a still frame is the frame without it, byte for
+byte, as is the frame after it is turned off.
 
 ### Ray-traced shadows
 
@@ -1967,6 +2056,25 @@ behind the near plane; drawn through OpenGL and Vulkan off the screen, each
 lands on the rows the numbers give, within a pixel; a crowd of foxes at
 their own poses the same; a walking group followed stays 55-62% of the
 height and never moves the camera further in a frame than it moved.
+
+**It rolls** (#1272). `core.camera_set_roll(c, radians)` turns the view
+about its direction, its top toward its right: a cockpit camera whose
+horizon follows the chassis by a share, as racing sims' "roll chassis"
+setting does, the roll read from the car each frame. The view's right and
+up are turned after they are built level from the world's up, so the view
+matrix, culling (from the view-projection's planes), the temporal
+reprojection and the shadow cascades all take it; free-look and its keys
+keep their level basis (`camera_level_right`). `camera_set_up(c, up)`
+builds the view from an up of its own instead, for a camera held to an
+object's whole rotation; (0, 0, 0) gives the world's back. A roll of 0 is
+the view as it was, to the bit. The Camera component and a scene file carry
+`roll` in degrees beside yaw and pitch. `tests/test_camera_roll`: on
+Vulkan (Apple and lavapipe) a level ground's horizon under a 0.2 rad roll
+lies within 0.52 px of the line the projection gives, across the image; a
+camera rolled and rolled back draws its first image to the byte; at a 90
+degree roll every slice's corners are inside its cascade's map (the
+farthest at 0.96 of its half width: a cascade is a sphere about the view's
+axis, so a roll never uncovers a band).
 
 ### Camera controllers (#823)
 
