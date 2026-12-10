@@ -124,6 +124,7 @@ struct DrawMaterial {
     vec4 parallax;
     vec4 parallax_steps;
     vec4 diffuse_transmission;
+    float porosity;
 };
 struct ShadowCascades {
     int on;
@@ -1560,11 +1561,10 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v, vec3 r) {
         }
         vec3 probe = ae3d_shaders_lit_ddgi_probe_position(c, gx, gy, gz, index);
         vec3 tri = vec3(mix(1.0 - alpha.x, alpha.x, float(ox)), mix(1.0 - alpha.y, alpha.y, float(oy)), mix(1.0 - alpha.z, alpha.z, float(oz)));
-        float weight = tri.x * tri.y * tri.z;
         vec3 to_probe = probe - FragPos;
         vec3 dir_to_probe = normalize(to_probe);
         float facing = (dot(dir_to_probe, n) + 1.0) * 0.5;
-        weight = weight * (facing * facing + 0.2);
+        float weight = facing * facing + 0.2;
         vec3 from_probe = biased - probe;
         float far = length(from_probe);
         vec2 moments = textureLod(ddgi_distance, ae3d_shaders_lit_ddgi_uv(index, from_probe / max(far, 0.0001), 14.0, vec2(probes.atlas.z, probes.atlas.w)), 0.0).xy;
@@ -1575,10 +1575,11 @@ Probed ae3d_shaders_lit_ddgi_cascade(int c, vec3 n, vec3 v, vec3 r) {
             visible = variance / (variance + gap * gap);
             visible = max(visible * visible * visible, 0.0);
         }
-        weight = weight * max(visible, 0.05);
+        weight = max(weight * max(visible, 0.05), 0.000001);
         if (weight < 0.2) {
             weight = weight * (weight * weight / 0.04);
         }
+        weight = weight * tri.x * tri.y * tri.z;
         vec3 light = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, n, 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
         sum = sum + light * weight;
         vec3 seen = textureLod(ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, r, 6.0, vec2(probes.atlas.x, probes.atlas.y)), 0.0).rgb;
@@ -2030,9 +2031,12 @@ void main() {
     float wet_mirror = 0.0;
     vec3 albedo = albedo6;
     if (wet > 0.001) {
-        albedo = albedo6 * (1.0 - 0.35 * wet);
-        adjusted = max(mix(adjusted0, 0.05, wet), 0.08);
-        wet_mirror = wet * 0.7;
+        float soak = wet * material.porosity * (1.0 - metal);
+        float film = wet * (1.0 - material.porosity);
+        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
     }

@@ -241,8 +241,10 @@ struct DrawMaterial {
     float4 parallax;
     float4 parallax_steps;
     float4 diffuse_transmission;
+    float porosity;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 272, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -284,6 +286,7 @@ static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 208, "DrawMateria
 static_assert(__builtin_offsetof(DrawMaterial, parallax) == 224, "DrawMaterial.parallax: std140");
 static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMaterial.parallax_steps: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
+static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
 
 struct ShadowCascades {
     int on;
@@ -475,13 +478,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2640, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2656, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 656, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 768, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 896, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2528, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 672, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 784, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 912, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2544, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -1821,11 +1824,10 @@ static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r,
         }
         float3 probe = ae3d_shaders_lit_ddgi_probe_position(c, gx, gy, gz, index, probes, ddgi_state);
         float3 tri = float3(mix(1.0 - alpha.x, alpha.x, float(ox)), mix(1.0 - alpha.y, alpha.y, float(oy)), mix(1.0 - alpha.z, alpha.z, float(oz)));
-        float weight = tri.x * tri.y * tri.z;
         float3 to_probe = probe - FragPos;
         float3 dir_to_probe = normalize(to_probe);
         float facing = (dot(dir_to_probe, n) + 1.0) * 0.5;
-        weight = weight * (facing * facing + 0.2);
+        float weight = facing * facing + 0.2;
         float3 from_probe = biased - probe;
         float far = length(from_probe);
         float2 moments = ddgi_distance.sample(ae_smp_ddgi_distance, ae3d_shaders_lit_ddgi_uv(index, from_probe / max(far, 0.0001), 14.0, float2(probes.atlas.z, probes.atlas.w), probes), level(0.0)).xy;
@@ -1836,10 +1838,11 @@ static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r,
             visible_ = variance / (variance + gap * gap);
             visible_ = max(visible_ * visible_ * visible_, 0.0);
         }
-        weight = weight * max(visible_, 0.05);
+        weight = max(weight * max(visible_, 0.05), 0.000001);
         if (weight < 0.2) {
             weight = weight * (weight * weight / 0.04);
         }
+        weight = weight * tri.x * tri.y * tri.z;
         float3 light = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, n, 6.0, float2(probes.atlas.x, probes.atlas.y), probes), level(0.0)).rgb;
         sum = sum + light * weight;
         float3 seen = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, r, 6.0, float2(probes.atlas.x, probes.atlas.y), probes), level(0.0)).rgb;
@@ -2340,9 +2343,12 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     float wet_mirror = 0.0;
     float3 albedo = albedo6;
     if (wet > 0.001) {
-        albedo = albedo6 * (1.0 - 0.35 * wet);
-        adjusted = max(mix(adjusted0, 0.05, wet), 0.08);
-        wet_mirror = wet * 0.7;
+        float soak = wet * material.porosity * (1.0 - metal_);
+        float film = wet * (1.0 - material.porosity);
+        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
     }

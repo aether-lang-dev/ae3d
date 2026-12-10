@@ -67,6 +67,16 @@ OBJ has no words for either; `alpha_cutoff` and `double_sided` are ae3d's,
 named after glTF's, and other readers skip them. A material with neither
 writes neither and reads as before.
 
+### Clear coats (#1387)
+
+Car paint, a helmet's visor, lacquered carbon: the Principled BSDF's Coat
+Weight and Coat Roughness (Clearcoat and Clearcoat Roughness before
+Blender 4.0) are written as `Pc` and `Pcr`, the PBR extension's words for
+them, as Blender's own OBJ exporter writes them. The loader reads them as
+the material's clear coat (`material_set_clearcoat`, glTF's
+`KHR_materials_clearcoat`), so the paint arrives lacquered rather than
+satin. A material with no coat writes neither and reads as before.
+
 ### A set that arrives lit (#1233)
 
 A Blender set's emission and lights come through the export, in physical

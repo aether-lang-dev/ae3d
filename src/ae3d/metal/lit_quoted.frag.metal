@@ -232,8 +232,10 @@ struct DrawMaterial {
     float4 parallax;
     float4 parallax_steps;
     float4 diffuse_transmission;
+    float porosity;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 272, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -275,6 +277,7 @@ static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 208, "DrawMateria
 static_assert(__builtin_offsetof(DrawMaterial, parallax) == 224, "DrawMaterial.parallax: std140");
 static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMaterial.parallax_steps: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
+static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
 
 struct ShadowCascades {
     int on;
@@ -451,13 +454,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2640, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2656, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 656, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 768, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 896, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2528, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 672, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 784, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 912, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2544, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -2042,9 +2045,12 @@ fragment ae_lit_frag_out ae_lit_fragment(
     float wet_mirror = 0.0;
     float3 albedo = albedo6;
     if (wet > 0.001) {
-        albedo = albedo6 * (1.0 - 0.35 * wet);
-        adjusted = max(mix(adjusted0, 0.05, wet), 0.08);
-        wet_mirror = wet * 0.7;
+        float soak = wet * material.porosity * (1.0 - metal_);
+        float film = wet * (1.0 - material.porosity);
+        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
     }

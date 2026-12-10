@@ -212,8 +212,10 @@ struct DrawMaterial {
     float4 parallax;
     float4 parallax_steps;
     float4 diffuse_transmission;
+    float porosity;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 272, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -255,6 +257,7 @@ static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 208, "DrawMateria
 static_assert(__builtin_offsetof(DrawMaterial, parallax) == 224, "DrawMaterial.parallax: std140");
 static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMaterial.parallax_steps: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
+static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -310,11 +313,11 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 2656, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2672, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 768, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2640, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 784, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2656, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;

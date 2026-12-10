@@ -890,7 +890,8 @@ def principled_surface(material):
     surface = {"diffuse": (0.8, 0.8, 0.8), "metallic": 0.0,
                "roughness": 0.5, "texture": None, "normal": None,
                "emission": (0.0, 0.0, 0.0), "emission_image": None,
-               "cutout": None, "double_sided": False}
+               "cutout": None, "double_sided": False,
+               "coat": 0.0, "coat_roughness": 0.03}
     if not material:
         return surface
     # Backface culling off draws both faces in Blender (glTF's exporter
@@ -918,6 +919,17 @@ def principled_surface(material):
             socket = node.inputs.get(name)
             if socket is not None:
                 surface[key] = float(socket.default_value)
+        # Its clear coat (#1387): Coat Weight and Coat Roughness (Blender
+        # 4.0 on; Clearcoat and Clearcoat Roughness before), written as the
+        # PBR .mtl extension's Pc and Pcr, as Blender's own OBJ exporter
+        # does. A car's paint, a visor, lacquered carbon.
+        for names, key in ((("Coat Weight", "Clearcoat"), "coat"),
+                           (("Coat Roughness", "Clearcoat Roughness"), "coat_roughness")):
+            for name in names:
+                socket = node.inputs.get(name)
+                if socket is not None:
+                    surface[key] = float(socket.default_value)
+                    break
         # Its own light (#1233): Emission Color times Emission Strength, in
         # Blender's units (radiance, W/m^2/sr), as Blender's own OBJ exporter
         # writes Ke; an image on the colour is its emissive map.
@@ -988,6 +1000,11 @@ def write_mtl(material, path, out_directory, open_mesh=True):
         lines.append("alpha_cutoff %.6f" % rounded(surface["cutout"]))
     if surface["double_sided"]:
         lines.append("double_sided 1")
+    # A clear coat (#1387), only where there is one, so an uncoated
+    # material's file reads as it did.
+    if surface["coat"] > 0.0:
+        lines.append("Pc %.6f" % rounded(surface["coat"]))
+        lines.append("Pcr %.6f" % rounded(surface["coat_roughness"]))
 
     # `norm` is what OBJ grew for a tangent-space normal map. map_Bump is a
     # height map and means something else, however often the two are confused.

@@ -2029,7 +2029,21 @@ rasteriser, whose timings describe nothing.
 faces up goes darker (its pores filled), smoother, and a mirror at a
 grazing angle, so the lamps smear down a wet road; walls, which water
 runs off, hardly change. The weather sets it with the rain and the storm
-and takes it back with the clear.
+and takes it back with the clear; set before `engine_run`, it is kept
+until the renderer is up.
+
+How each surface takes the water is its porosity (#1376;
+`core.model_set_porosity(m, p)`, `material_set_porosity`; S. Lagarde,
+"Water drop 2b: Dynamic rain and its effects", 2013). Sealed (0, the
+default: asphalt's binder, paint, metal, glass), the water films it over:
+darker by a third, smoothed toward a roughness of 0.05, and a mirror at a
+grazing look. Porous (1: grass, soil, gravel, dry concrete), it takes the
+water in: the albedo darkened toward a fifth, the roughness eased to 0.6
+of itself, no film and no mirror. Between, a share of each. Wet grass is
+then darker and matte beside a shining track (`tests/test_porosity.ae`).
+The scene file keeps `porosity`. The screen's reflection on the wet road
+(`engine_set_ssr`) still mirrors every pixel at the road's height; it
+following the surface's film is #1376's second part.
 
 ### The camera
 

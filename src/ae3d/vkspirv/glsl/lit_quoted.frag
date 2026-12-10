@@ -123,6 +123,7 @@ struct DrawMaterial {
     vec4 parallax;
     vec4 parallax_steps;
     vec4 diffuse_transmission;
+    float porosity;
 };
 struct ShadowCascades {
     int on;
@@ -1750,9 +1751,12 @@ void main() {
     float wet_mirror = 0.0;
     vec3 albedo = albedo6;
     if (wet > 0.001) {
-        albedo = albedo6 * (1.0 - 0.35 * wet);
-        adjusted = max(mix(adjusted0, 0.05, wet), 0.08);
-        wet_mirror = wet * 0.7;
+        float soak = wet * material.porosity * (1.0 - metal);
+        float film = wet * (1.0 - material.porosity);
+        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
     }

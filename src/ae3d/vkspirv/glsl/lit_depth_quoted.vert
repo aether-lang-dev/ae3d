@@ -121,6 +121,7 @@ struct DrawMaterial {
     vec4 parallax;
     vec4 parallax_steps;
     vec4 diffuse_transmission;
+    float porosity;
 };
 struct WorldState {
     WorldLight lights[16];
