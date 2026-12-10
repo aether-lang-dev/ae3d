@@ -2884,7 +2884,8 @@ Given before the backend starts, the frame is presented straight into it:
 
 ```aether
 // kind: the panel's native_view_kind() -- 1 HWND, 2 NSView, 3 X11 Window,
-// 4 wl_surface; display: the X11 Display* or wl_display* (null elsewhere)
+// 4 wl_surface, 5 CAMetalLayer, 6 ANativeWindow; display: the X11 Display*
+// or wl_display* (null elsewhere)
 vulkan.set_native_window(kind, display, handle)
 core.backend_init(&pass, null, w, h)      // no GLFW window
 // the panel resized: the renderer's resize
@@ -2895,6 +2896,14 @@ The swapchain is the panel's size in pixels, the device is picked for
 presenting to it, and nothing of GLFW is asked. A kind the platform has no
 surface for, or a window given once Vulkan has started, is refused with the
 reason in `vulkan.last_error()`. `tests/test_vk_native_window.ae`.
+
+Android's `ANativeWindow` (kind 6) is taken where Linux is, as a `when` sees
+Android as `"linux"`, and contrib.vulkan makes its surface only in an
+Android build with Aether 0.979.0 or later. Ae3D does not build for Android
+yet: every window and input here comes through GLFW, which has none, and
+`build.sh` builds for the machine it runs on. Until a Vulkan-only build
+without GLFW, packaged through aether-ui's APK tooling, runs a suite on the
+emulator, kind 6 is accepted but unproven.
 
 **An image the host keeps.** On OpenGL, `offscreen.target_create` and
 `gl.renderer_set_target`, or a framebuffer the host has bound when the frame
