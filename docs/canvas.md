@@ -204,11 +204,11 @@ with `over`, agreeing between Vulkan and OpenGL to within 2/255.
 ## A frame from a host: `ae3d.batch`
 
 A host that is not Aether, a sae page running three.js, describes its frame
-in one buffer a frame (`ae3d.batch`, its layout, version 11, in the module's
+in one buffer a frame (`ae3d.batch`, its layout, version 12, in the module's
 header): the eye's view and lens, its tone mapping (none, three.js's
 NeutralToneMapping or its ACESFilmicToneMapping) and fog (its Fog or
 FogExp2), the lights
-(ambient, a hemisphere, up to four directional, two spot and two point
+(ambient, a hemisphere, up to four directional, two spot and three point
 lights, two of them casting shadows or projecting maps), the textures that are new since
 (image files, decoded by `ae3d.picture` in the batch's own process, or
 RGBA pixels as they are, three.js's DataTexture and a CanvasTexture's
@@ -326,6 +326,23 @@ its normal or refracted through it, read from the cube at the level the
 pixel's footprint asks, and combined with the material's outgoing light
 (the cube's colour times it, mixed in at the reflectivity, or added at
 it). The draw is not lit by it, nor by the scene's environment.
+
+Version 12 takes a displacement map on the standard, Lambert and Phong
+materials: a texture, its uv matrix (three.js's displacementMapTransform),
+its scale and bias (displacementScale, displacementBias). As three.js's
+displacementmap_vertex does, each vertex is moved along its unit normal by
+the map's red, read at its first level, times the scale plus the bias, in
+the object's space, and its normal is left as it is; the draw's shadow is
+cast from where it is moved to. A pair's textures take their units in the
+order each of its shaders reads them, from 0, so the lit and depth pixel
+shaders name the displacement map first (`batch_unit_zero`): it is the
+pair's first texture in both. Version 12 also lights by three point lights
+(two before), and draws with an orthographic projection (its last row
+(0, 0, 0, 1)) as three.js does for an OrthographicCamera: the view
+direction the eye's own, (0, 0, 1), everywhere (its isOrthographic).
+A texture's flags carry its anisotropy too (bits 16 to 20, three.js's
+texture.anisotropy, at most 16): a mipmapped 2D texture is filtered across
+that many texels at a slant, capped at the context's most.
 
 A host cannot send shader text: a batch names one of ae3d's own pairs.
 Material 5 is the one ShaderMaterial ae3d has a copy of, that example's
