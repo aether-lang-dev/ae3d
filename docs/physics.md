@@ -561,13 +561,17 @@ no more than its force there: the chassis slows over its crush. Spent, at
 its rigid stop, the push is whole. Past the strength the wheel is torn off:
 its corner gives nothing more (`vehicle.set_wheel_off`, saved with the
 car's state), the wheel object leaves as a body with the corner's mass,
-its mesh's hull (a tyre's without one), the chassis's velocity at its place
-from before the blow and its spin, and the game is told (`on_wheel_off`).
+its mesh's hull (a tyre's without one) and a tyre's material (the tyre
+model's peak grip, a bounce of 0.5), set clear of the road it stood
+squeezed into, at its hub's velocity and spin as the tearing step ended
+(its links held through that step), and the game is told (`on_wheel_off`).
 A chassis that carried the wheel's mass loses it, its centre and inertia
 with it. `tests/test_car_tear.ae`: the GT with 0.6 m of crush at 300 kN
 then its rigid cell, links at 60 kN: into a wall at 200 km/h the links see
-450 kN and all four wheels leave, the chassis 80 kg lighter; at 40 km/h
-they see 7.8 kN and hold.
+450 kN and all four wheels leave, the chassis 80 kg lighter, the wheels on
+toward the wall at 2.3 m/s at most (55.2 given the chassis's velocity from
+before the blow), up at 2.4 m/s at most (9.9 started in the road), and
+bouncing; at 40 km/h they see 7.8 kN and hold.
 
 Held to numbers (`tests/test_vehicle_damage.ae`, `test_car_crash.ae`):
 - a degree of toe on both fronts turns the car as half a degree of steer
