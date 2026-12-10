@@ -767,6 +767,13 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
   `tests/test_breakoff.ae`'s 150 kg engine on four 40 kN mounts, the car
   into a wall with 0.6 m of crush at 400 kN then rigid, lets go at 200
   km/h and holds at 40.
+- **Parts on parts** (#1404): `part_on(b, o, mass, holder)` mounts a part
+  on another (its model a child of the holder's): a rear wing on the
+  gearbox, a gearbox on the engine. Rigid with the body while its holder
+  is; when the holder hangs it goes with it, a rigid part of the holder's
+  own body (a breakoff of the holder's, heard by the same listeners), so
+  the car loses both masses and the holder's body weighs both, and a blow
+  on the wing later tears it off the flying gearbox.
 - **Hanging**: once a mount lets go, the part is a body of its own, as the
   body's material at its place was moving, held at each mount still holding
   by a ball joint: one and it dangles, two and it swings about the line
