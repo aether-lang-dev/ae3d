@@ -69,7 +69,12 @@ The feature list in full, with the reasoning behind each. The [README](../README
   triangle zombie is one instanced call per distance tier, and the bake is
   *in place*: the clip's travel is taken out of the poses and handed back to
   the simulation as speed, so feet plant instead of skating and nothing
-  snaps at the loop.
+  snaps at the loop. A bank's texture is made once, by whichever model over
+  it draws first, and every model over that bank draws with it (#1396), so a
+  crowd of many figures over shared banks needs one set of images a bank.
+  Made per model, 24 models over one bank were 24 sets, and past the crowd
+  shader's 16 sets in a frame the rest were not drawn
+  (`tests/test_pose_bank_sets.ae`).
 - **A data-oriented ECS** (`ae3d.ecs`): entities as integer handles, components
   in dense columns a system walks in one pass, a crowd rendering straight from
   the position column's buffer. The crowd step, separation grid and
