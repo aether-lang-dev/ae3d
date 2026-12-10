@@ -890,7 +890,7 @@ def principled_surface(material):
     surface = {"diffuse": (0.8, 0.8, 0.8), "metallic": 0.0,
                "roughness": 0.5, "texture": None, "normal": None,
                "emission": (0.0, 0.0, 0.0), "emission_image": None,
-               "cutout": None, "double_sided": False,
+               "cutout": None, "double_sided": False, "blend": False,
                "coat": 0.0, "coat_roughness": 0.03}
     if not material:
         return surface
@@ -901,6 +901,10 @@ def principled_surface(material):
     # Blender before 4.2 said a clip outright.
     if getattr(material, "blend_method", None) == "CLIP":
         surface["cutout"] = float(getattr(material, "alpha_threshold", 0.5))
+    # Blended (#1394): Blender 4.2's render method, or blend_method BLEND
+    # before it. glTF's exporter writes either as alphaMode BLEND.
+    if getattr(material, "surface_render_method", None) == "BLENDED" or getattr(material, "blend_method", None) == "BLEND":
+        surface["blend"] = True
     if not getattr(material, "node_tree", None):
         surface["diffuse"] = tuple(material.diffuse_color[:3])
         return surface
@@ -1000,6 +1004,12 @@ def write_mtl(material, path, out_directory, open_mesh=True):
         lines.append("alpha_cutoff %.6f" % rounded(surface["cutout"]))
     if surface["double_sided"]:
         lines.append("double_sided 1")
+    # Blended (#1394), after glTF's alphaMode, and the texture's alpha as
+    # what blends (map_d) where the clip has not already said it.
+    if surface["blend"] and surface["cutout"] is None:
+        if written_texture:
+            lines.append("map_d %s" % written_texture)
+        lines.append("alpha_mode BLEND")
     # A clear coat (#1387), only where there is one, so an uncoated
     # material's file reads as it did.
     if surface["coat"] > 0.0:

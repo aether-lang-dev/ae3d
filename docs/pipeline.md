@@ -62,10 +62,17 @@ by the piece's name.
   seen. A closed mesh's back faces never are, so it keeps culling: Blender's
   default material has culling off, and a solid drawn from both sides looks
   the same at twice the raster work.
+- The Blended render method (Blender 4.2's `surface_render_method`, or
+  `blend_method` BLEND before it; glTF's `alphaMode: BLEND`) is written as
+  `alpha_mode BLEND`, with `map_d` naming the image (#1394). The loader
+  gives the material its own blend (`core.material_set_blend`), so that
+  part is drawn mixed over what is behind it by its texture's alpha, though
+  its `d` is 1 and its model sets no blend: a fence's wire, a window's
+  grime. A model's own blend (`model_set_blend`) still wins.
 
-OBJ has no words for either; `alpha_cutoff` and `double_sided` are ae3d's,
-named after glTF's, and other readers skip them. A material with neither
-writes neither and reads as before.
+OBJ has no words for these; `alpha_cutoff`, `double_sided` and
+`alpha_mode` are ae3d's, named after glTF's, and other readers skip them.
+A material with none writes none and reads as before.
 
 ### Clear coats (#1387)
 

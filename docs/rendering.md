@@ -1636,6 +1636,20 @@ mostly its first frame a quarter through its life and mostly its second
 three quarters through, two added particles at one place 531 bright
 against one's 384, and a blended one at alpha 0.5 at 243 against 384.
 
+A mesh instance has an opacity of its own too (#1390):
+`core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
+alpha, which before kept an alpha for points alone. Each instance of an
+alpha-blended model is drawn that much of the material's alpha, as UE5's
+and Unity's instanced decals carry a per-instance fade and Unity's
+Skidmarks a segment's intensity: one model for a skid mark fading along its
+length, not one model a shade. It rides in the float after the instance's
+colour, so the 80-byte instance record does not grow. A crowd's figures
+carry their walk's phase there, so a stream with phases refuses an
+opacity. The draw tells the lit shader which it has (`instance_colour` 2).
+`tests/test_instance_opacity.ae`, Vulkan: five dark strips over a ground
+reading 211, all about 35 with no opacity set; given 0.2 to 1.0 they read
+200, 185, 161, 119 and 36, the last as dark as before.
+
 The engine's fire (#738). `set_fire(em, kelvin)` makes each particle a
 flame simulated by `ae3d.flames`: a small 2D fluid (Stam's stable fluids,
 with vorticity confinement, Fedkiw et al.) run once at load, a puff of hot

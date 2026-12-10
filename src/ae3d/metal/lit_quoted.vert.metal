@@ -623,6 +623,9 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     float4x4 model_matrix0 = draw.instanced != 0 ? (draw.model * instanceModel) : draw.model;
     float4x4 model_matrix = model_matrix0;
     float particle_alpha = 1.0;
+    if (draw.instanced != 0 && draw.points == 0 && draw.instance_colour > 1) {
+        particle_alpha = instanceExtras.w;
+    }
     float3 flip_next = float3(0.0, 0.0, -1.0);
     float2 tex_coord = inTexCoord;
     if (draw.instanced != 0 && draw.points != 0) {

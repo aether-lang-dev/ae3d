@@ -172,6 +172,7 @@ struct VKRenderer {
     batches: ptr
     batch_count: int
     opaque_singles: ptr            // the opaque models drawn on their own this frame
+    opaque_grass: ptr              // and the grass fields' levels, drawn after them (their stage, #1275)
     // The opaque depth prepass (ae3d.vkframe): 1 on, 0 off, -1 the device's
     // to say (renderer_prepass), from AE3D_PREPASS or renderer_set_prepass;
     // and the camera's view-projection it places by, the lit pass's.
@@ -382,6 +383,7 @@ renderer_new() -> *VKRenderer {
     r.cut_matrix = calloc(16, 4)
     r.batches = list.new()
     r.opaque_singles = list.new()
+    r.opaque_grass = list.new()
     r.prepass = core.env_int("AE3D_PREPASS", 0 - 1)
     if r.prepass > 1 { r.prepass = 1 }
     r.shadow_batches = list.new()
@@ -419,6 +421,7 @@ renderer_free(r: *VKRenderer) {
     if r.shadow_singles != null { list.free(r.shadow_singles) }
     if r.lamp_singles != null { list.free(r.lamp_singles) }
     if r.opaque_singles != null { list.free(r.opaque_singles) }
+    if r.opaque_grass != null { list.free(r.opaque_grass) }
     if r.lamp_shadows != null { lampshadows.lamps_free(r.lamp_shadows as *LampShadows) }
     if r.lamp_copy != null { free(r.lamp_copy) }
     if r.lamp_move != null { free(r.lamp_move) }
@@ -4139,8 +4142,11 @@ set_scene_uniforms(r: *VKRenderer, m: *Model) {
     vkdesc.set_int(vkscene.OFF_POINTFLIPBOOKROWS, points * m.flipbook_rows)
     vkdesc.set_float(vkscene.OFF_POINTLIFT, (points as float) * m.billboard_lift)
     // This backend draws a model's own instances and nothing else, so a model
-    // that has instances always has a colour for each of them.
-    vkdesc.set_int(vkscene.OFF_USEINSTANCECOLOR, instanced)
+    // that has instances always has a colour for each of them; 2 when each
+    // also has an opacity (#1390), in the float after its colour.
+    tinted = instanced
+    if instanced == 1 && points == 0 && core.model_instance_has_alphas(m) { tinted = 2 }
+    vkdesc.set_int(vkscene.OFF_USEINSTANCECOLOR, tinted)
     // Its mesh's own colours (#1126), when its second stream carries some.
     coloured = 0
     if m.mesh != null && core.mesh_has_colors(m.mesh) && vkmesh.skinned(m.vbo) { coloured = 1 }
@@ -5318,12 +5324,13 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     choose_skinned(r, cam)
     reserve_ray_scene(r)
     sort_device_crowds(r, cam)
-    place_grass(r, cam)
     // The cut as early as the frame knows its camera, so it has run long
     // before the scene pass reads it: recorded just before that pass, the
     // pass waited a millisecond for it on an M1, with nothing to overlap.
     cut_clusters(r, cam)
     vkframe.mark_sorted()
+    place_grass(r, cam)
+    vkframe.mark_grass_placed()
     build_ray_scene(r)
     vkframe.mark_rays_built()
 
@@ -5441,7 +5448,6 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // the marks' target the frame's overlay reads.
     render_marks(r)
     draw_opaque(r)
-    vkframe.mark_opaque_done()
     // The sky after the opaque draws, at the far plane under the depth
     // test: a pixel the ground covers is rejected before its shader runs,
     // where drawn first every pixel marched the clouds (#317). Its motion
@@ -5564,6 +5570,7 @@ batch_for(r: *VKRenderer, m: *Model) -> *VKBatch {
 draw_opaque(r: *VKRenderer) {
     r.batch_count = 0
     list.clear(r.opaque_singles)
+    list.clear(r.opaque_grass)
 
     count = list.size(r.models)
     i = 0
@@ -5588,6 +5595,8 @@ draw_opaque(r: *VKRenderer) {
             }
             if moved { b.stale = true }
             b.count = b.count + 1
+        } else if m != null && m.meadow != null {
+            list.add_raw(r.opaque_grass, m as ptr)
         } else {
             list.add_raw(r.opaque_singles, m as ptr)
         }
@@ -5611,9 +5620,15 @@ draw_opaque(r: *VKRenderer) {
     if renderer_prepass(r) {
         vkframe.prepass_begin(&r.frame_view_projection)
         draw_opaque_set(r)
+        draw_grass_set(r)
         vkframe.prepass_end()
     }
     draw_opaque_set(r)
+    // The grass's blades after the other opaque draws, between stamps of
+    // their own: the grass stage (#1275), which was the opaque stage's.
+    vkframe.mark_opaque_done()
+    draw_grass_set(r)
+    vkframe.mark_grass_drawn()
     g_run_frustum = null
     g_run_pass = false
     vkframe.prepass_over()
@@ -5640,6 +5655,20 @@ draw_opaque_set(r: *VKRenderer) {
         } else if b.count > 1 {
             draw_batch(r, b)
         }
+        i = i + 1
+    }
+    vkframe.set_prepassable(false)
+    vkframe.set_prepass_cutout(false)
+}
+
+// The grass fields' levels gathered (ae3d.grass), each drawn on its own.
+draw_grass_set(r: *VKRenderer) {
+    i = 0
+    while i < list.size(r.opaque_grass) {
+        m = list.get_raw(r.opaque_grass, i) as *Model
+        vkframe.set_prepassable(prepassable(m))
+        vkframe.set_prepass_cutout(cut_anywhere(m))
+        draw_model(r, m, false)
         i = i + 1
     }
     vkframe.set_prepassable(false)
@@ -6206,30 +6235,21 @@ renderer_draw_calls(r: *VKRenderer) -> int {
 renderer_post_active(r: *VKRenderer) -> bool { return vkframe.post_active() }
 renderer_shadow_ms(r: *VKRenderer) -> float { return r.last_shadow_ms }
 
-// The frame's stages, as the device timed them: 0 shadow (the whole of 8
-// to 10), 1 scene (the whole of 3 to 7), 2 post, 3 camera depth (nothing
+// The frame's stages, as the device timed them: 0 shadow (the whole of 8,
+// the grass's placing, 9 and 10), 1 scene (the whole of 3 to 7 and the
+// grass's blades), 2 post (the whole of 12 to 15), 3 camera depth (nothing
 // now: the depth is resolved after the opaque draws, inside the occlusion
-// stage), 4 sky, 5 opaque, 6 occlusion (the depth resolve and the
-// occlusion over it), 7 transparent, 8 the crowds' sorts, 9 the rays'
-// structure (the skinned figures posed for it and its build), 10 the
-// shadow maps and any lamp's faces. What a change to the engine changes,
-// stage by stage.
-const STAGE_COUNT = 11
+// stage), 4 sky, 5 opaque (the grass's blades apart), 6 occlusion (the
+// depth resolve and the occlusion over it), 7 transparent, 8 the crowds'
+// sorts and the clusters' cut, 9 the rays' structure (the skinned figures
+// posed for it and its build), 10 the shadow maps and any lamp's faces, 11
+// grass (its placing on the device and its blades' draws), 12 volumetric
+// fog, 13 the program's screen pass, 14 the composite (the tone curve, the
+// colour grade and FXAA), 15 the rest of post. What a change to the engine
+// changes, stage by stage (vkframe.stage_name names them).
+const STAGE_COUNT = 16
 renderer_stage_ms(r: *VKRenderer, stage: int) -> float { return vkframe.pass_ms(stage) }
-stage_name(stage: int) -> string {
-    if stage == 0 { return "shadow" }
-    if stage == 1 { return "scene" }
-    if stage == 2 { return "post" }
-    if stage == 3 { return "camdepth" }
-    if stage == 4 { return "sky" }
-    if stage == 5 { return "opaque" }
-    if stage == 6 { return "occlusion" }
-    if stage == 7 { return "transparent" }
-    if stage == 8 { return "sorts" }
-    if stage == 9 { return "rays" }
-    if stage == 10 { return "maps" }
-    return "?"
-}
+stage_name(stage: int) -> string { return vkframe.stage_name(stage) }
 renderer_scene_ms(r: *VKRenderer) -> float { return r.last_scene_ms }
 renderer_cpu_work_ms(r: *VKRenderer) -> float { return r.last_cpu_work_ms }
 renderer_post_ms(r: *VKRenderer) -> float { return r.last_post_ms }
