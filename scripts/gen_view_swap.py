@@ -23,7 +23,7 @@ SHARED = [
     "g_color_format", "g_scene_format", "g_color_space", "g_present_mode", "g_present_wanted",
     "g_present", "g_present_said", "g_depth_format",
     "g_velocity_format", "g_samples", "g_can_capture", "g_cell", "g_view_pass",
-    "g_view_read", "g_view_read_bytes",
+    "g_view_read", "g_view_read_bytes", "g_image_read", "g_image_read_bytes",
 ]
 
 def variables(text):

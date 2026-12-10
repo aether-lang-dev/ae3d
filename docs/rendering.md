@@ -2872,6 +2872,57 @@ Held to numbers: `tests/test_lamp_shadows.ae`, offscreen on both renderers.
   past the ball from a lamp alike (403 each, 598 with the ball casting
   nothing).
 
+## Drawn into a host's window or image (#374)
+
+A program that is not the engine's own window -- a toolkit's panel with
+menus and inspectors around it, an app with passes of its own -- has the
+frame drawn where it says, on both renderers.
+
+**A window the host owns** (Vulkan). aether-ui's `native_view` is a panel the
+toolkit lays out and never paints, and it hands out its platform handle.
+Given before the backend starts, the frame is presented straight into it:
+
+```aether
+// kind: the panel's native_view_kind() -- 1 HWND, 2 NSView, 3 X11 Window,
+// 4 wl_surface; display: the X11 Display* or wl_display* (null elsewhere)
+vulkan.set_native_window(kind, display, handle)
+core.backend_init(&pass, null, w, h)      // no GLFW window
+// the panel resized: the renderer's resize
+core.backend_update_viewport(&pass, w, h)
+```
+
+The swapchain is the panel's size in pixels, the device is picked for
+presenting to it, and nothing of GLFW is asked. A kind the platform has no
+surface for, or a window given once Vulkan has started, is refused with the
+reason in `vulkan.last_error()`. `tests/test_vk_native_window.ae`.
+
+**An image the host keeps.** On OpenGL, `offscreen.target_create` and
+`gl.renderer_set_target`, or a framebuffer the host has bound when the frame
+begins (a toolkit's `GtkGLArea`, aether-ui's `gpuview`): the frame is drawn
+into it and every bind of framebuffer 0 means it
+(`tests/test_host_framebuffer.ae`). On Vulkan, a target on the renderer's
+device, started offscreen:
+
+```aether
+core.backend_init(&pass, null, w, h)
+t = vulkan.target_create(w, h)            // or target_wrap(image, w, h): the host's own
+vulkan.renderer_set_target(r, t)          // another size is the frame's resize
+core.backend_render(&pass, cam, light)
+pixels = vulkan.target_pixels(t)          // or sample t's image; renderer_wait first off the queue
+vulkan.target_destroy(t)                  // before backend_cleanup
+```
+
+The image is `TARGET_FORMAT` (RGBA8 unorm) and every frame leaves it in
+`TARGET_LAYOUT` (transfer source). A frame's work is submitted on the
+renderer's queue (`queue_family()`) when `backend_render` returns: work the
+host submits to that queue after it is ordered after it; anything else
+waits with `renderer_wait`. A host making its own image does it on
+`device_handle()`, with colour-attachment and transfer-source usage at
+least, and destroys it itself once the renderer has let go of it -- a target
+destroyed while drawn into leaves the renderer on its own image at once. The
+frame drawn into a target is not also copied out every frame, as an
+offscreen frame is. `tests/test_vk_host_target.ae`.
+
 ## How it is put together
 
 - **Aether never handles float32.** A model owns a native mesh holding
