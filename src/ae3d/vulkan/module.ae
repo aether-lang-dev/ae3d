@@ -41,6 +41,8 @@ import ae3d.vkpipes
 import ae3d.vkframe
 import ae3d.vkdesc
 import ae3d.vktargets
+import ae3d.vkhost
+import contrib.vulkan.vk
 import ae3d.posing
 import ae3d.geometry
 import ae3d.picture
@@ -53,7 +55,9 @@ import ae3d.lampshadows
 exports (
     VKRenderer,
     renderer_new, renderer_free, backend,
-    available, device_name, last_error,
+    available, device_name, last_error, set_native_window, native_window_kind,
+    VKTarget, target_create, target_wrap, target_destroy, target_image, target_width, target_height, target_pixels,
+    renderer_set_target, renderer_wait, device_handle, physical_handle, instance_handle, queue_family, TARGET_FORMAT, TARGET_LAYOUT,
     renderer_morph_stats, renderer_read_vertices, renderer_read_posed, renderer_time_morph,
     renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_set_clear_color,
     renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
@@ -484,6 +488,161 @@ backend(r: *VKRenderer) -> Backend {
         set_overlay: renderer_set_overlay,
         cleanup: renderer_cleanup as fn(ptr)
     }
+}
+
+// Present into a window the host owns rather than one GLFW made (#374): a
+// toolkit's panel -- aether-ui's native_view -- with the toolkit's own chrome
+// around it. `kind` is the panel's native_view_kind(), the same numbering as
+// contrib.vulkan's WINDOW_ kinds (1 HWND, 2 NSView, 3 X11 Window, 4
+// wl_surface, 5 CAMetalLayer), `display` the X11 Display* or wl_display* the
+// window belongs to (null elsewhere), `handle` the panel's handle. Said before
+// the backend is initialised, which is then given no GLFW window: the frame is
+// presented into the panel and sized by it, and a resize of the panel is the
+// backend's resize. False, with the reason in last_error(), for a kind this
+// platform has no surface for, or once Vulkan has started.
+set_native_window(kind: int, display: @keep ptr, handle: @keep ptr) -> bool {
+    if !vkdevice.available() { return false }
+    return vkdevice.use_native(kind, display, handle)
+}
+
+// The kind of the host's window the frame is presented into, 0 for GLFW's
+// window or none.
+native_window_kind() -> int { return vkdevice.native_kind() }
+
+// --- a target the host owns (#374) ------------------------------------------------------------------------------
+//
+// What OpenGL's offscreen.target_create and gl.renderer_set_target are on
+// Vulkan: an image on the renderer's device the frame is drawn into, which
+// the host keeps -- to sample in its own passes, to hand to a toolkit, to
+// read. The renderer must be started offscreen (no window, no host window);
+// the target is the frame's size, and setting a target of another size is
+// the renderer's resize.
+//
+// The image is TARGET_FORMAT (RGBA8 unorm, the offscreen frame's) and is
+// left in TARGET_LAYOUT (transfer source) by every frame. A frame's work is
+// submitted when backend_render returns, on the renderer's queue
+// (queue_family): work the host submits to that queue after it is ordered
+// after it; anything else waits for it with renderer_wait.
+
+const TARGET_FORMAT = 37         // VK_FORMAT_R8G8B8A8_UNORM
+const TARGET_LAYOUT = 6          // VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+
+struct VKTarget {
+    image: ptr                   // VkImage
+    memory: ptr                  // VkDeviceMemory, null for a host's image (target_wrap)
+    view: ptr                    // VkImageView, null for a host's image
+    width: int
+    height: int
+}
+
+// The renderer's device, physical device, instance and queue family, for a
+// host making its own image (target_wrap) or ordering its own work after a
+// frame's. Null (0) before the backend is initialised.
+device_handle() -> ptr { return vkdevice.device() }
+physical_handle() -> ptr { return vkdevice.physical() }
+instance_handle() -> ptr { return vkdevice.instance() }
+queue_family() -> int { return vkdevice.graphics_family() }
+
+// A target made on the renderer's device, `width` by `height`: a colour
+// attachment, a transfer source and destination, and sampled. Null before
+// the backend is initialised or when it could not be made (last_error).
+target_create(width: int, height: int) -> *VKTarget {
+    if vkdevice.device() == null {
+        vkdevice.fail("a target is made on the renderer's device: initialise the backend first")
+        return null
+    }
+    if width < 1 || height < 1 { return null }
+    usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT |
+            vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    made = vkhost.image(width, height, 1, TARGET_FORMAT, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT)
+    if made.image == null { return null }
+    t = heap.new(VKTarget)
+    t.image = made.image
+    t.memory = made.memory
+    t.view = made.view
+    t.width = width
+    t.height = height
+    return t
+}
+
+// The host's own image as a target: made by the host on the renderer's
+// device (device_handle), TARGET_FORMAT, `width` by `height`, with at least
+// colour-attachment and transfer-source usage. The host keeps it and
+// destroys it; target_destroy lets go of it without.
+target_wrap(image: @keep ptr, width: int, height: int) -> *VKTarget {
+    if image == null || width < 1 || height < 1 { return null }
+    t = heap.new(VKTarget)
+    t.image = image
+    t.memory = null
+    t.view = null
+    t.width = width
+    t.height = height
+    return t
+}
+
+target_image(t: *VKTarget) -> ptr { return t.image }
+target_width(t: *VKTarget) -> int { return t.width }
+target_height(t: *VKTarget) -> int { return t.height }
+
+// The target gone: let go of by the renderer if it is drawing into it (the
+// frame is remade on its own image now, not at the next frame, since the
+// frame holds a view of this one), then destroyed if target_create made it.
+// Before the backend is cleaned up: the device goes with it.
+target_destroy(t: *VKTarget) {
+    if t == null { return }
+    d = vkdevice.device()
+    if d != null {
+        vk.vkDeviceWaitIdle(d)
+        if vktargets.host_image() == t.image {
+            vktargets.set_host_image(null, 0, 0)
+            _remade = vkframe.remake(t.width, t.height)
+        }
+        if t.memory != null {
+            vk.vkDestroyImageView(d, t.view, null)
+            vk.vkDestroyImage(d, t.image, null)
+            vk.vkFreeMemory(d, t.memory, null)
+        }
+    }
+    free(t as ptr)
+}
+
+// The target's pixels as RGBA, top row first, read back with the device
+// waited on; null before a frame has been drawn into it. In a buffer the
+// next read overwrites.
+target_pixels(t: *VKTarget) -> ptr {
+    if t == null || vkdevice.device() == null { return null }
+    return vktargets.image_pixels(t.image, t.width, t.height, TARGET_LAYOUT)
+}
+
+// Draw the frame into `t` from the next frame on, at its size; null goes
+// back to the renderer's own offscreen image at the size it last had. False
+// for a renderer presenting into a window, which has no offscreen frame to
+// replace, or one not yet initialised.
+renderer_set_target(r: *VKRenderer, t: @keep *VKTarget) -> bool {
+    if !r.initialized {
+        vkdevice.fail("the renderer is given a target once it is initialised")
+        return false
+    }
+    if vkdevice.surface() != null {
+        vkdevice.fail("a renderer presenting into a window draws into no target")
+        return false
+    }
+    if t == null {
+        if vktargets.host_image() == null { return true }
+        vktargets.set_host_image(null, 0, 0)
+        vkframe.resize(vktargets.width(), vktargets.height())
+        return true
+    }
+    vktargets.set_host_image(t.image, t.width, t.height)
+    vkframe.resize(t.width, t.height)
+    return true
+}
+
+// Every frame submitted so far finished: for a host reading or handing on
+// its target outside the renderer's queue.
+renderer_wait(r: *VKRenderer) {
+    d = vkdevice.device()
+    if d != null { vk.vkQueueWaitIdle(vkdevice.graphics_queue()) }
 }
 
 renderer_init(r: *VKRenderer, window: ptr, width: int, height: int) -> int {

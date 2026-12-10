@@ -59,7 +59,7 @@ gate as before.
 - These suites check OpenGL alone and only report until they are moved to
   Vulkan with OpenGL's removal: test_batch, test_blackhole,
   test_crowd_ecs, test_crowd_render_scale, test_depth_clear,
-  test_engine_shadows, test_gltf_crowd, test_hierarchy,
+  test_engine_shadows, test_gltf_crowd, test_hierarchy, test_host_framebuffer,
   test_instance_colours, test_instance_positions, test_lights,
   test_model_mesh, test_offscreen, test_readback_buffers, test_render,
   test_shading_knobs,
@@ -83,7 +83,7 @@ run as before; the default is `AE3D_CI_GL=report`. What counts as OpenGL's:
   `// ci: optimised`: one that draws or runs on OpenGL alone, whatever it
   fails on. These are `test_batch`, `test_blackhole`, `test_crowd_ecs`,
   `test_crowd_render_scale`, `test_depth_clear`, `test_engine_shadows`,
-  `test_gltf_crowd`, `test_hierarchy`, `test_instance_colours`,
+  `test_gltf_crowd`, `test_hierarchy`, `test_host_framebuffer`, `test_instance_colours`,
   `test_instance_positions`, `test_lights`, `test_model_mesh`,
   `test_offscreen`, `test_readback_buffers`, `test_render`,
   `test_shading_knobs`, `test_shadow_batches` and `test_weather`: each
