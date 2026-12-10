@@ -28,6 +28,8 @@
 //   joint, how far, the steps back, and its feet's state, ikrig.feet_describe;
 //   AE3D_FEETOF=k, walker k's feet every walking step)
 //   AE3D_NOCAR=1 (no car)
+//   AE3D_ARMS_OFF=1 (the free arms as the take has them, no ae3d.arms)
+//   AE3D_CLIPARMS=1 (the arm swing meter reads the take's own hands)
 //   AE3D_LAUNCH=1 (whatever goes up faster than the car comes: the car,
 //   the people near it and the fastest; AE3D_LAUNCH_AT=n, steps n to n+30
 //   body by body, #982)
@@ -73,6 +75,7 @@ import ae3d.metrics
 import ae3d.input
 import ae3d.platform
 import ae3d.profiler
+import ae3d.arms
 import aephysics.human
 import aephysics.dynamics
 import aephysics.math
@@ -221,8 +224,8 @@ struct Walker {
     most: ptr                        // float[2]: the farthest each toe has slid in this stance
     ankle_z: ptr                     // float[2]
     ankle_most: ptr                  // float[2]: the same for the ankle
-    thick: ptr                       // float[PARTS]: each part's half thickness, its bone's capsule radius (inside)
-    joints: ptr                      // float[PART_JOINTS * 4]: the parts' joints as drawn this step, x y z, then a sphere about them
+    thick: ptr                       // float[4]: the hips', chest's and each knee's half thickness, its bodies' capsule radii
+    arm_fa: ptr                      // float[6]: each hand's least and most ahead of the hips this stride, and its foot off the ground last step (arms)
     hinges: ptr                      // float[6]: each knee's hinge, in its thigh's frame
     reach: ptr                       // float[18]: each thigh's line down, out and ahead, in the hips' frame as it stood
     framed: bool                     // hinges and reach taken, at its first scored step
@@ -300,6 +303,11 @@ struct Plaza {
     scuff_t: float                   // seconds a stepping foot dragged a heel or toe along the ground, walking (#1357)
     scuff_steps: int                 // steps that dragged one
     scuff_most: float                // the farthest one step dragged, metres
+    arm_in_t: float                  // seconds a walker's forearm was drawn inside a thigh's flesh past ARM_IN, walking (#1370)
+    arm_in_most: float               // and how deep at most, metres
+    swing_sum: float                 // each hand's travel ahead and back over a stride, summed over strides walked at SWING_FROM to SWING_TO (#1369)
+    swing_n: int
+    swing_speed: float               // and those strides' speeds, summed
     car_body: ptr                    // *Rigidbody: the vehicle's chassis
     vehicle: ptr                     // *Vehicle
     wheels: ptr                      // *GameObject[WHEEL_COUNT]
@@ -621,7 +629,9 @@ person(p: *Plaza, e: *Engine, w: *Walker, i: int) -> bool {
     w.drawn = pose.new(r)
     w.worlds = pose.new(r)
     w.thick = part_thickness(physanim.ragdoll_of(character.physanim_of(c)))
-    w.joints = calloc(PART_JOINTS * 3 + 4, 8)
+    // AE3D_ARMS_OFF=1: the free arms as the take has them (no ae3d.arms).
+    if core.env_int("AE3D_ARMS_OFF", 0) == 1 { arms.arms_set_weight(animator.arms_of(character.animator_of(c)), 0.0) }
+    w.arm_fa = calloc(6, 8)
     marks(p, e, w)
     pick_goal(p, w)
     return true
@@ -1298,6 +1308,73 @@ scuffing(p: *Plaza, w: *Walker, step: float) {
     }
 }
 
+// A walking figure's arms, as drawn: how deep either forearm is inside a
+// thigh's flesh, past ARM_IN (#1370); and how far each hand travels ahead
+// and back of the hips over its leg's stride, from one landing of its foot
+// to the next, at a walk between SWING_FROM and SWING_TO m/s (#1369).
+// AE3D_CLIPARMS=1 reads the take's own hands (the graph's pose, before any
+// layer) instead.
+const ARM_IN = 0.005
+const SWING_FROM = 1.1
+const SWING_TO = 1.7
+
+arms(p: *Plaza, w: *Walker, step: float) {
+    // Inside: each forearm against both thighs' flesh, the skin's fitted
+    // at rest (ae3d.arms), on the pose drawn.
+    a_of = animator.arms_of(character.animator_of(w.person as *Character))
+    deepest = 0.0
+    side = 0
+    while side < 2 {
+        deep = arms.arms_inside(a_of, w.worlds, side)
+        if deep > deepest { deepest = deep }
+        side = side + 1
+    }
+    if deepest > ARM_IN { p.arm_in_t = p.arm_in_t + step }
+    if deepest > p.arm_in_most { p.arm_in_most = deepest }
+    feet = character.feet_of(w.person as *Character)
+    if feet == null { return }
+    fa = w.arm_fa as float[]
+    hips = joint_at(w, pose.PELVIS)
+    ahead = core.quat_apply(behaviour.object_rotation(w.object as *GameObject), core.vec3(0.0, 0.0, 1.0))
+    speed = core.v3_len(mover.velocity(character.mover_of(w.person as *Character)))
+    side = 0
+    while side < 2 {
+        o = side * 3
+        h = joint_at(w, pose.HAND_L + (pose.HAND_R - pose.HAND_L) * side)
+        d = core.v3_dot(core.v3_sub(h, hips), ahead)
+        if core.env_int("AE3D_CLIPARMS", 0) == 1 {
+            // The take's own hand, the graph's pose before any layer.
+            a = character.animator_of(w.person as *Character)
+            rg = animator.rig(a)
+            if animator.pose_graph(a) != null {
+                cw = pose.new(rg)
+                pose.world(rg, animator.pose_graph(a), cw)
+                ch = clips.ground_point(rg, pose.translation(cw, pose.human(rg, pose.HAND_L + (pose.HAND_R - pose.HAND_L) * side)))
+                cp = clips.ground_point(rg, pose.translation(cw, pose.human(rg, pose.PELVIS)))
+                pose.release(cw)
+                d = core.v3_dot(core.v3_sub(ch, cp), ahead)
+            }
+        }
+        // A stride from one of its foot's landings to the next: the clip's
+        // contact on it rising past a half.
+        stepping = animator.contact_weight(character.animator_of(w.person as *Character), side) < 0.5
+        if stepping && fa[o + 2] < 0.5 {
+            if fa[o + 1] > fa[o] && speed >= SWING_FROM && speed <= SWING_TO {
+                p.swing_sum = p.swing_sum + (fa[o + 1] - fa[o])
+                p.swing_n = p.swing_n + 1
+                p.swing_speed = p.swing_speed + speed
+            }
+            fa[o] = d
+            fa[o + 1] = d
+        }
+        if d < fa[o] { fa[o] = d }
+        if d > fa[o + 1] { fa[o + 1] = d }
+        fa[o + 2] = 0.0
+        if stepping { fa[o + 2] = 1.0 }
+        side = side + 1
+    }
+}
+
 // The meters, from METER_FROM on: a walker's walking, a risen one's getting
 // up and standing again.
 meter(p: *Plaza, step: float) {
@@ -1315,6 +1392,7 @@ meter(p: *Plaza, step: float) {
             skating(p, w, step)
             in_air(p, w, step)
             scuffing(p, w, step)
+            arms(p, w, step)
         } else {
             w.toe_seen = false
             w.was_known = false
@@ -1570,12 +1648,6 @@ score(p: *Plaza, step: float) {
         }
         score_legs(p, w, 0, step)
         score_legs(p, w, 1, step)
-        place_parts(w)
-        i = i + 1
-    }
-    i = 0
-    while i < p.count {
-        w = ws[i] as *Walker
         j = i + 1
         while j < p.count {
             if inside(w, ws[j] as *Walker) {
@@ -1632,93 +1704,20 @@ score_body(p: *Plaza, w: *Walker, step: float) {
 
 ragdoll_of(w: *Walker) -> *Ragdoll { return physanim.ragdoll_of(character.physanim_of(w.person as *Character)) }
 
-// The parts two figures are read inside each other by, as the get-up
-// planner reads a way (character's way_overlap): the ragdoll's bones in the
-// human's order (pelvis, spine, chest, neck, each thigh and calf, each upper
-// and lower arm), each a capsule between two of PART_JOINTS joints as drawn,
-// as thick as its bone's capsule. Read by spheres at the hips, chest and
-// knees, two figures a get-up lays touching (the planner reading them 0 in)
-// were read 8 to 10 mm inside each other, the spheres standing in for
-// capsules (#1186).
-const PARTS = 12
-const PART_JOINTS = 17
-
-part_slot(k: int) -> int {
-    slots = [pose.PELVIS, pose.SPINE_01, pose.SPINE_03, pose.NECK, pose.HEAD,
-             pose.THIGH_L, pose.CALF_L, pose.FOOT_L, pose.THIGH_R, pose.CALF_R, pose.FOOT_R,
-             pose.UPPERARM_L, pose.LOWERARM_L, pose.HAND_L, pose.UPPERARM_R, pose.LOWERARM_R, pose.HAND_R]
-    return slots[k]
-}
-
-part_from(k: int) -> int {
-    from = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
-    return from[k]
-}
-
-part_to(k: int) -> int {
-    to = [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16]
-    return to[k]
-}
-
-// Walker `w`'s parts' joints as drawn this step, and the sphere about them
-// and its thickest part (inside's quick miss).
-place_parts(w: *Walker) {
-    v = w.joints as float[]
-    sum = core.vec3(0.0, 0.0, 0.0)
-    k = 0
-    while k < PART_JOINTS {
-        q = joint_at(w, part_slot(k))
-        v[k * 3] = q.x
-        v[k * 3 + 1] = q.y
-        v[k * 3 + 2] = q.z
-        sum = core.v3_add(sum, q)
-        k = k + 1
-    }
-    c = core.v3_mul(sum, 1.0 / (PART_JOINTS as float))
-    reach = 0.0
-    k = 0
-    while k < PART_JOINTS {
-        d = core.v3_len(core.vec3(v[k * 3] - c.x, v[k * 3 + 1] - c.y, v[k * 3 + 2] - c.z))
-        if d > reach { reach = d }
-        k = k + 1
-    }
-    v[PART_JOINTS * 3] = c.x
-    v[PART_JOINTS * 3 + 1] = c.y
-    v[PART_JOINTS * 3 + 2] = c.z
-    v[PART_JOINTS * 3 + 3] = reach + thickest(w)
-}
-
-thickest(w: *Walker) -> float {
-    t = w.thick as float[]
-    most = 0.0
-    k = 0
-    while k < PARTS {
-        if t[k] > most { most = t[k] }
-        k = k + 1
-    }
-    return most
-}
-
-part_point(v: float[], k: int) -> Vec3 { return core.vec3(v[k * 3], v[k * 3 + 1], v[k * 3 + 2]) }
-
-// Whether two figures, as drawn (place_parts), are inside each other: any
-// part of one nearer any of the other's than the two are thick by more than
-// OVERLAP_GIVE, as CAR_SINK is held past a contact's give: two bodies lying
-// one on the other touch within it.
+// Whether two figures, as drawn, are inside each other: any of one's hips,
+// chest and knees nearer any of the other's than the two parts are thick
+// (their bodies' capsule radii, summed) by more than OVERLAP_GIVE, as
+// CAR_SINK is held past a contact's give: two bodies lying one on the other
+// touch within it.
 inside(a: *Walker, b: *Walker) -> bool {
-    va = a.joints as float[]
-    vb = b.joints as float[]
-    m = PART_JOINTS * 3
-    if core.v3_len(core.vec3(va[m] - vb[m], va[m + 1] - vb[m + 1], va[m + 2] - vb[m + 2])) > va[m + 3] + vb[m + 3] { return false }
     ta = a.thick as float[]
     tb = b.thick as float[]
     i = 0
-    while i < PARTS {
-        a1 = part_point(va, part_from(i))
-        a2 = part_point(va, part_to(i))
+    while i < 4 {
+        pa = drawn_point(a, i)
         k = 0
-        while k < PARTS {
-            if physics.segments_apart(a1, a2, part_point(vb, part_from(k)), part_point(vb, part_to(k))) < ta[i] + tb[k] - OVERLAP_GIVE { return true }
+        while k < 4 {
+            if core.v3_len(core.v3_sub(pa, drawn_point(b, k))) < ta[i] + tb[k] - OVERLAP_GIVE { return true }
             k = k + 1
         }
         i = i + 1
@@ -1726,16 +1725,30 @@ inside(a: *Walker, b: *Walker) -> bool {
     return false
 }
 
-// A person's parts' half thickness (float[PARTS]): its bones' capsule radii.
+drawn_point(w: *Walker, i: int) -> Vec3 {
+    if i == 1 { return joint_at(w, pose.SPINE_03) }
+    if i == 2 { return joint_at(w, pose.CALF_L) }
+    if i == 3 { return joint_at(w, pose.CALF_R) }
+    return joint_at(w, pose.PELVIS)
+}
+
+// A person's parts' half thickness (float[4]: hips, chest, left knee, right
+// knee): its bodies' capsule radii, the pelvis's, the chest's and each
+// calf's.
 part_thickness(r: *Ragdoll) -> ptr {
-    out = calloc(PARTS, 8)
+    out = calloc(4, 8)
     t = out as float[]
-    k = 0
-    while k < PARTS {
-        t[k] = 0.1
-        if r != null { t[k] = physics.ragdoll_bone_radius(r, k) }
-        k = k + 1
+    i = 0
+    while i < 4 {
+        t[i] = 0.1
+        i = i + 1
     }
+    if r == null { return out }
+    h = physics.ragdoll_human(r)
+    t[0] = dynamics.shape_get_capsule(human.bone_at(h, human.BONE_PELVIS).shape_id).radius
+    t[1] = dynamics.shape_get_capsule(human.bone_at(h, human.BONE_SPINE_03).shape_id).radius
+    t[2] = dynamics.shape_get_capsule(human.bone_at(h, human.BONE_CALF_L).shape_id).radius
+    t[3] = dynamics.shape_get_capsule(human.bone_at(h, human.BONE_CALF_R).shape_id).radius
     return out
 }
 
@@ -2924,7 +2937,13 @@ meters_report(p: *Plaza) {
         if core.env_int("AE3D_EACH", 0) == 1 { println("  person ${k} (struck ${w.knocks}): skate ${metrics.meter_worst(m, metrics.SKATE) * 1000.0} mm at ${metrics.meter_when(m, metrics.SKATE)} s, cross ${metrics.meter_worst(m, metrics.FEET_CROSS) * 1000.0} mm at ${metrics.meter_when(m, metrics.FEET_CROSS)} s, pop ${metrics.meter_worst(m, metrics.POP)} (${pose.name(animator.rig(character.animator_of(w.person as *Character)), metrics.meter_joint(m, metrics.POP))}) at ${metrics.meter_when(m, metrics.POP)} s, thrown ${metrics.meter_worst(m, metrics.FOOT_THROW)} at ${metrics.meter_when(m, metrics.FOOT_THROW)} s, flicker ${metrics.meter_worst(m, metrics.FLICKER)} (${flicker_joint(w, m)}) at ${metrics.meter_when(m, metrics.FLICKER)} s, ${metrics.meter_flickers(m)} past ${metrics.FLICKER_ANGLE}") }
         k = k + 1
     }
-    println("plaza meters ${p.seconds as int} s: walking, a toe skating ${skate * 1000.0} mm at worst, a sole ${sunk * 1000.0} mm into the ground, a foot ${cross * 1000.0} mm past the hips' middle (below 0, never); the fastest joint ${pop} rad/s, the takes' own ${own}; a toe thrown ${thrown} m/s faster than its clip has it; a leg flickering ${flicker} rad at worst, ${flickers} flickers past ${metrics.FLICKER_ANGLE} rad; getting up, a joint ${p.rise_pop} rad/s past its get-up's own fastest at worst (get-up ${p.rise_pop_k}); ${p.air_long} steps in the air past ${AIR_LONG} s, the longest ${p.air_most} s; a stepping foot scuffing the ground ${p.scuff_t} s over ${p.scuff_steps} steps, ${p.scuff_most * 1000.0} mm in one at most")
+    swing_mean = 0.0
+    swing_at = 0.0
+    if p.swing_n > 0 {
+        swing_mean = p.swing_sum / (p.swing_n as float)
+        swing_at = p.swing_speed / (p.swing_n as float)
+    }
+    println("plaza meters ${p.seconds as int} s: walking, a toe skating ${skate * 1000.0} mm at worst, a sole ${sunk * 1000.0} mm into the ground, a foot ${cross * 1000.0} mm past the hips' middle (below 0, never); the fastest joint ${pop} rad/s, the takes' own ${own}; a toe thrown ${thrown} m/s faster than its clip has it; a leg flickering ${flicker} rad at worst, ${flickers} flickers past ${metrics.FLICKER_ANGLE} rad; getting up, a joint ${p.rise_pop} rad/s past its get-up's own fastest at worst (get-up ${p.rise_pop_k}); ${p.air_long} steps in the air past ${AIR_LONG} s, the longest ${p.air_most} s; a stepping foot scuffing the ground ${p.scuff_t} s over ${p.scuff_steps} steps, ${p.scuff_most * 1000.0} mm in one at most; a forearm inside a thigh ${p.arm_in_t} s past ${ARM_IN * 1000.0} mm, ${p.arm_in_most * 1000.0} mm at most; a hand's swing ${swing_mean * 1000.0} mm ahead and back a stride over ${p.swing_n} strides at ${swing_at} m/s")
 }
 
 new_walker() -> *Walker {
@@ -2950,7 +2969,7 @@ walker_free(w: *Walker) {
     if w.drawn != null { pose.release(w.drawn) }
     if w.worlds != null { pose.release(w.worlds) }
     if w.thick != null { free(w.thick) }
-    if w.joints != null { free(w.joints) }
+    if w.arm_fa != null { free(w.arm_fa) }
     if w.marks != null { free(w.marks) }
     free(w.hinges)
     free(w.reach)
