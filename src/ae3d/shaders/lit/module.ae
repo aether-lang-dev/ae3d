@@ -2364,6 +2364,12 @@ sky_irradiance(n: vec3, sky_irradiance_map: Texture) -> vec3 {
     return rgb(texture(sky_irradiance_map, oct_uv(n, 16.0)))
 }
 
+// A linear colour's luminance (Rec. 709's weights).
+@quotable
+luminance(c: vec3) -> float {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722))
+}
+
 @quotable
 sky_reflection(r: vec3, rough: float, sky_light_map: Texture) -> vec3 {
     level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0)
@@ -3731,9 +3737,12 @@ ddgi_uv(index: int, n: vec3, side: float, atlas: vec2, dims: vec4) -> vec2 {
     return (ddgi_corner(index, side, dims) + splat2(1.0) + o * side) / atlas
 }
 
-// What a cascade gives a point: the irradiance and the weights' sum.
+// What a cascade gives a point: the irradiance, the irradiance about its
+// reflection (specular occlusion, #1372) and the weights' sum.
 struct Probed {
     irradiance: vec3
+    reflected: vec3
+    overhead: vec3
     total: float
 }
 
@@ -3742,9 +3751,11 @@ struct Probed {
 // whether it faces the surface and by whether, by its distance moments, it can
 // see it (Chebyshev). The irradiance the probes keep is the cosine average of
 // the radiance, so pi times it is the irradiance; a weight sum of nothing is
-// for the caller to take what lies beyond.
+// for the caller to take what lies beyond. The same probes, so weighed, read
+// about R too, and straight up: what the surface's reflection sees and what
+// is over it, a roof where it is under one (#1372), at two fetches more each.
 @quotable
-ddgi_cascade(c: int, p: vec3, n: vec3, v: vec3, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4,
+ddgi_cascade(c: int, p: vec3, n: vec3, v: vec3, r: vec3, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4,
              irradiance_map: Texture, distance_map: Texture, state: Vec4s) -> Probed {
     cell = lane_at(spacing, c)
     biased = p + (n * 0.2 + v * 0.8) * (0.3 * cell)
@@ -3754,6 +3765,8 @@ ddgi_cascade(c: int, p: vec3, n: vec3, v: vec3, dims: vec4, base: vec4[2], spaci
     g0z = int_of(floor(grid_pos.z))
     alpha = clamp_v3(grid_pos - vec3(float_of(g0x), float_of(g0y), float_of(g0z)), splat3(0.0), splat3(1.0))
     sum = splat3(0.0)
+    sum_r = splat3(0.0)
+    sum_up = splat3(0.0)
     total = 0.0
     for (i = 0; i < 8; i++) {
         ox = i & 1
@@ -3793,12 +3806,16 @@ ddgi_cascade(c: int, p: vec3, n: vec3, v: vec3, dims: vec4, base: vec4[2], spaci
         }
         light = rgb(texture_lod(irradiance_map, ddgi_uv(index, n, 6.0, vec2(atlas.x, atlas.y), dims), 0.0))
         sum = sum + light * weight
+        seen = rgb(texture_lod(irradiance_map, ddgi_uv(index, r, 6.0, vec2(atlas.x, atlas.y), dims), 0.0))
+        sum_r = sum_r + seen * weight
+        above = rgb(texture_lod(irradiance_map, ddgi_uv(index, vec3(0.0, 1.0, 0.0), 6.0, vec2(atlas.x, atlas.y), dims), 0.0))
+        sum_up = sum_up + above * weight
         total = total + weight
     }
     if total <= 0.0 {
-        return Probed { irradiance: splat3(0.0), total: total }
+        return Probed { irradiance: splat3(0.0), reflected: splat3(0.0), overhead: splat3(0.0), total: total }
     }
-    return Probed { irradiance: sum / total * 3.14159265, total: total }
+    return Probed { irradiance: sum / total * 3.14159265, reflected: sum_r / total * 3.14159265, overhead: sum_up / total * 3.14159265, total: total }
 }
 
 // How far inside cascade c point P is, in cells from its nearest face: past
@@ -3816,27 +3833,32 @@ ddgi_inside(c: int, p: vec3, dims: vec4, base: vec4[2], spacing: vec4) -> float 
 // cascade out, so a point the near one holds whole reads its eight probes and
 // no more.
 @quotable
-ddgi_irradiance(p: vec3, n: vec3, v: vec3, beyond: vec3, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4,
-                irradiance_map: Texture, distance_map: Texture, state: Vec4s) -> vec3 {
+ddgi_irradiance(p: vec3, n: vec3, v: vec3, r: vec3, beyond: vec3, beyond_r: vec3, beyond_up: vec3, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4,
+                irradiance_map: Texture, distance_map: Texture, state: Vec4s) -> Probed {
     result = splat3(0.0)
+    result_r = splat3(0.0)
+    result_up = splat3(0.0)
     left = 1.0
     for (c = 0; c < 2; c++) {
         inside = ddgi_inside(c, p, dims, base, spacing)
         if inside <= 0.0 {
             continue
         }
-        found = ddgi_cascade(c, p, n, v, dims, base, spacing, atlas, irradiance_map, distance_map, state)
+        found = ddgi_cascade(c, p, n, v, r, dims, base, spacing, atlas, irradiance_map, distance_map, state)
         if found.total <= 0.0 {
             continue
         }
         share = clamp(inside, 0.0, 1.0) * left
         result = result + found.irradiance * share
+        result_r = result_r + found.reflected * share
+        result_up = result_up + found.overhead * share
         left = left - share
         if left <= 0.0 {
-            return result
+            return Probed { irradiance: result, reflected: result_r, overhead: result_up, total: 1.0 }
         }
     }
-    return result + beyond * left
+    return Probed { irradiance: result + beyond * left, reflected: result_r + beyond_r * left, overhead: result_up + beyond_up * left,
+                    total: 1.0 }
 }
 
 // What the sky gives a surface where the probes may add to it: sky_lit, with
@@ -3851,16 +3873,41 @@ sky_lit_probed(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: fl
     }
     f = f0 + (max_v3(splat3(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0)
     kd = (splat3(1.0) - f) * (1.0 - metal)
+    r = reflect(-v, n)
     irradiance = sky_irradiance(n, sky_irradiance_map)
+    open_r = sky_irradiance(r, sky_irradiance_map)
+    open_up = sky_irradiance(vec3(0.0, 1.0, 0.0), sky_irradiance_map)
+    around = open_r
+    over = open_up
     if probes_on != 0 {
-        irradiance = ddgi_irradiance(frag_pos, n, v, irradiance, dims, base, spacing, atlas, irradiance_map, distance_map, state)
+        found = ddgi_irradiance(frag_pos, n, v, r, irradiance, open_r, open_up, dims, base, spacing, atlas, irradiance_map, distance_map,
+                                state)
+        irradiance = found.irradiance
+        around = found.reflected
+        over = found.overhead
     }
     diffuse = kd * albedo * irradiance / 3.14159265
     if ibl == 0 {
         return diffuse
     }
     ab = xy(texture(brdf_lut, vec2(ndotv, rough)))
-    specular = sky_reflection(reflect(-v, n), rough, sky_light_map) * (f0 * ab.x + splat3(ab.y))
+    // The sky is reflected as far as the probes see it (#1372): their
+    // irradiance about R over the open sky's, a garage's walls and ceiling
+    // well under it; or, the more of the two, straight up over the sky's
+    // zenith, a roof's underside. About R alone, a reflection near level in
+    // the open was read 4% shut by the floor in its cosine lobe, which the
+    // sky's map has as sky; overhead, the floor is never in it, and in the
+    // open the sky is seen whole. Its specular occlusion by roughness
+    // (Lagarde and de Rousiers, Moving Frostbite to PBR, 2014, section 4.10):
+    // a mirror loses the sky where its one ray meets the roof, a rough
+    // surface by its lobe. What it loses is what is around it, the probes'
+    // mean radiance about R, not black.
+    seen_r = luminance(around) / max(luminance(open_r), 0.0001)
+    seen_up = luminance(over) / max(luminance(open_up), 0.0001)
+    seen = clamp(max(seen_r, seen_up), 0.0, 1.0)
+    kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0)
+    reflected = mix_v3(around / 3.14159265, sky_reflection(r, rough, sky_light_map), kept)
+    specular = reflected * (f0 * ab.x + splat3(ab.y))
     return diffuse + specular * ibl_intensity
 }
 
