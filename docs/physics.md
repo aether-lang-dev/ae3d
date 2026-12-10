@@ -755,6 +755,18 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
   share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
   takes most of it. A mount whose share is past what it has left lets go;
   one that holds is loosened by half its share, so blows add up.
+- **Its own weight** (#1404): a contact on the body closing past the
+  crumple's yield changes the body's velocity at the part's centre, and
+  its mounts must give the part's mass times that over the step to keep it
+  with the body, shared by nearness as a blow's push is. While the body's
+  crush structure still crushes at the contact the push is no more than
+  its force there: the body slows over its crush. A pull held through a
+  crush's steps breaks a mount past what it has left and loosens nothing,
+  and a body at rest loads nothing. So an engine, a gearbox, a battery is
+  torn loose when its body is stopped under it hard enough:
+  `tests/test_breakoff.ae`'s 150 kg engine on four 40 kN mounts, the car
+  into a wall with 0.6 m of crush at 400 kN then rigid, lets go at 200
+  km/h and holds at 40.
 - **Hanging**: once a mount lets go, the part is a body of its own, as the
   body's material at its place was moving, held at each mount still holding
   by a ball joint: one and it dangles, two and it swings about the line
