@@ -19,8 +19,8 @@
 //
 // This module makes the image, its memory and its view, stages the texels
 // through a host buffer (ae3d.vkhost's) and records the upload, the mip
-// chain and the layout changes into a one-off command buffer (ae3d.vkhost's)
-// submitted and waited on, then puts it in the table (adopt), which gives it
+// chain and the layout changes into the upload batch (ae3d.vkhost's), run
+// before the next frame, then puts it in the table (adopt), which gives it
 // its sampler and a handle. The targets the frame draws into and a later
 // pass samples go in the same table (adopt_target), so a set binds them as
 // it binds any texture.
@@ -245,6 +245,25 @@ filterable(format: int) -> bool {
     return ok
 }
 
+// A texture's copies and mips are recorded into the upload batch
+// (vkhost.batch_commands), as a mesh's are, and run with it before the
+// next frame (vkhost.flush): its staging kept until then. A submit and a
+// wait each, Paddock's 20-car race took 2.4 s to take up its textures
+// before its first frame (#1443); 48 textures of 1024 texels a side here
+// waited on the queue 49 times (test_start_uploads).
+staged_kept(staging: *vkhost.HostBuffer) {
+    vkhost.batch_keep(staging.buffer, staging.memory)
+    free(staging as ptr)
+}
+
+// An image made for an upload that could not be recorded, let go.
+destroy_made(made: Made) {
+    d = vkhost.device()
+    if made.view != null { vk.vkDestroyImageView(d, made.view, null) }
+    if made.image != null { vk.vkDestroyImage(d, made.image, null) }
+    if made.memory != null { vk.vkFreeMemory(d, made.memory, null) }
+}
+
 // A texture from `bytes` bytes of texels at `texels`, of a format and a
 // kind, made, uploaded and adopted: its handle, or 0.
 upload(width: int, height: int, depth: int, texels: ptr, bytes: int, format: int, levels: int, kind: int) -> int {
@@ -264,7 +283,12 @@ upload_layers(width: int, height: int, depth: int, layers: int, arrayed: bool, t
         vkhost.host_buffer_free(staging)
         return 0
     }
-    commands = vkhost.once_begin()
+    commands = vkhost.batch_commands()
+    if commands == null {
+        vkhost.host_buffer_free(staging)
+        destroy_made(made)
+        return 0
+    }
     // Every level to transfer-destination, not only the one the copy
     // writes: the chain's blits write the rest, and a level still undefined
     // when it was blitted into was hundreds of the validation layer's
@@ -280,8 +304,7 @@ upload_layers(width: int, height: int, depth: int, layers: int, arrayed: bool, t
                     vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
                     vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, layers)
     }
-    vkhost.once_end(commands)
-    vkhost.host_buffer_free(staging)
+    staged_kept(staging)
     return adopt(made.image, made.memory, made.view, width, height, levels, kind)
 }
 
@@ -419,6 +442,26 @@ cutout_levels(width: int, height: int, rgba: ptr, srgb: bool, cutout: float) -> 
         if srgb { decode[i] = core.srgb_decode_of(decode[i]) }
         i = i + 1
     }
+    // The light at which each byte gives way to the next one up, as
+    // srgb_encode_of and rounding place it: (k + 0.5) / 255 decoded; and
+    // the byte at the start of each of ENCODE_CELLS cells of light.
+    bounds = calloc(256, 8) as float[]
+    i = 0
+    while i < 255 {
+        bounds[i] = ((i as float) + 0.5) / 255.0
+        if srgb { bounds[i] = core.srgb_decode_of(bounds[i]) }
+        i = i + 1
+    }
+    bounds[255] = 2.0
+    starts = calloc(ENCODE_CELLS, 4) as int[]
+    i = 0
+    b = 0
+    while i < ENCODE_CELLS {
+        from = (i as float) / (ENCODE_CELLS as float)
+        while b < 255 && from >= bounds[b] { b = b + 1 }
+        starts[i] = b
+        i = i + 1
+    }
     target = cover_at(all, width * height, cutout, 1.0)
     at = 0
     w = width
@@ -430,7 +473,7 @@ cutout_levels(width: int, height: int, rgba: ptr, srgb: bool, cutout: float) -> 
         nh = h
         if h > 1 { nh = h / 2 }
         next = at + w * h * 4
-        halve(all + at, w, h, all + next, nw, nh, decode, srgb)
+        halve(all + at, w, h, all + next, nw, nh, decode, bounds, starts)
         keep_cover(all + next, nw * nh, cutout, target)
         at = next
         w = nw
@@ -438,14 +481,16 @@ cutout_levels(width: int, height: int, rgba: ptr, srgb: bool, cutout: float) -> 
         k = k + 1
     }
     free(decode as ptr)
+    free(bounds as ptr)
+    free(starts as ptr)
     return all, bytes, levels
 }
 
 // Level `src` (`w` by `h` texels) halved into `dst` (`nw` by `nh`): each
 // texel the mean of the 2 by 2 above it (an odd edge's last texel taken
-// twice), its colour averaged as light through `decode` where `srgb`, its
-// alpha as it is.
-halve(src: ptr, w: int, h: int, dst: ptr, nw: int, nh: int, decode: float[], srgb: bool) {
+// twice), its colour averaged as light through `decode` and made a byte
+// again by `bounds` and `starts` (ENCODE_CELLS), its alpha as it is.
+halve(src: ptr, w: int, h: int, dst: ptr, nw: int, nh: int, decode: float[], bounds: float[], starts: int[]) {
     a = src as uint8[]
     b = dst as uint8[]
     y = 0
@@ -468,8 +513,12 @@ halve(src: ptr, w: int, h: int, dst: ptr, nw: int, nh: int, decode: float[], srg
             c = 0
             while c < 3 {
                 v = (decode[a[p0 + c] as int] + decode[a[p1 + c] as int] + decode[a[p2 + c] as int] + decode[a[p3 + c] as int]) * 0.25
-                if srgb { v = core.srgb_encode_of(v) }
-                b[o + c] = (core.clampf(v * 255.0 + 0.5, 0.0, 255.0) as int) as uint8
+                cell = (v * (ENCODE_CELLS as float)) as int
+                if cell >= ENCODE_CELLS { cell = ENCODE_CELLS - 1 }
+                if cell < 0 { cell = 0 }
+                put = starts[cell]
+                if v >= bounds[put] { put = put + 1 }
+                b[o + c] = put as uint8
                 c = c + 1
             }
             alpha = ((a[p0 + 3] as int) + (a[p1 + 3] as int) + (a[p2 + 3] as int) + (a[p3 + 3] as int) + 2) / 4
@@ -480,33 +529,68 @@ halve(src: ptr, w: int, h: int, dst: ptr, nw: int, nh: int, decode: float[], srg
     }
 }
 
+// The byte light `v` is written as, what srgb_encode_of and rounding give
+// without a pow a channel (a 1024 texel cutout's levels took 14.4 ms to
+// make, 9.6 of them its second level's encoding; #1443): the byte at the
+// start of v's cell of ENCODE_CELLS, or the next where v is past the one
+// bound the cell can hold. The bounds are no nearer than sRGB's first two
+// in light, 1 / 255 / 12.92 = 3.0e-4 apart, and a cell is 2.4e-4 wide.
+const ENCODE_CELLS = 4096
+
 // The share of `count` texels at `texels` whose alpha, scaled by `scale`,
 // is at or past `cutout`: what of them a cutout keeps.
 cover_at(texels: ptr, count: int, cutout: float, scale: float) -> float {
+    counts = alpha_counts(texels, count)
+    share = counted_cover(counts, count, cutout, scale)
+    free(counts as ptr)
+    return share
+}
+
+// How many of `count` texels have each alpha, 0 to 255.
+alpha_counts(texels: ptr, count: int) -> int[] {
     a = texels as uint8[]
-    kept = 0
+    counts = calloc(256, 8) as int[]
     i = 0
     while i < count {
-        if (a[i * 4 + 3] as float) / 255.0 * scale >= cutout { kept = kept + 1 }
+        v = a[i * 4 + 3] as int
+        counts[v] = counts[v] + 1
         i = i + 1
+    }
+    return counts
+}
+
+// cover_at from the alphas' counts: the texels of each alpha kept or not
+// together.
+counted_cover(counts: int[], count: int, cutout: float, scale: float) -> float {
+    kept = 0
+    v = 0
+    while v < 256 {
+        if (v as float) / 255.0 * scale >= cutout { kept = kept + counts[v] }
+        v = v + 1
     }
     return (kept as float) / (count as float)
 }
 
 // A level's alpha scaled so the share it keeps past `cutout` is `target`
-// (cover_at), the scale found by halving (Castano 2010's search).
+// (cover_at), the scale found by halving (Castano 2010's search), each
+// try read from the level's alpha counts, not its texels again.
 keep_cover(texels: ptr, count: int, cutout: float, target: float) {
-    if target <= 0.0 || cover_at(texels, count, cutout, 1.0) >= target { return }
+    counts = alpha_counts(texels, count)
+    if target <= 0.0 || counted_cover(counts, count, cutout, 1.0) >= target {
+        free(counts as ptr)
+        return
+    }
     lo = 1.0
     hi = 1.0 / cutout
     // Past where the faintest non-zero texel is kept, scaling keeps no more.
-    while cover_at(texels, count, cutout, hi) < target && hi < 256.0 { hi = hi * 2.0 }
+    while counted_cover(counts, count, cutout, hi) < target && hi < 256.0 { hi = hi * 2.0 }
     n = 0
     while n < 16 {
         m = (lo + hi) * 0.5
-        if cover_at(texels, count, cutout, m) < target { lo = m } else { hi = m }
+        if counted_cover(counts, count, cutout, m) < target { lo = m } else { hi = m }
         n = n + 1
     }
+    free(counts as ptr)
     a = texels as uint8[]
     i = 0
     while i < count {
@@ -530,7 +614,12 @@ upload_levels(width: int, height: int, texels: ptr, bytes: int, format: int, lev
         vkhost.host_buffer_free(staging)
         return 0
     }
-    commands = vkhost.once_begin()
+    commands = vkhost.batch_commands()
+    if commands == null {
+        vkhost.host_buffer_free(staging)
+        destroy_made(made)
+        return 0
+    }
     turn_layers(commands, made.image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0, vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, levels, 1)
     region = calloc(1, sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
@@ -557,8 +646,7 @@ upload_levels(width: int, height: int, texels: ptr, bytes: int, format: int, lev
     turn_layers(commands, made.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
                 vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, levels, 1)
-    vkhost.once_end(commands)
-    vkhost.host_buffer_free(staging)
+    staged_kept(staging)
     return adopt(made.image, made.memory, made.view, width, height, levels, SCENE)
 }
 
@@ -941,6 +1029,8 @@ adopt_target(made: @keep vkhost.VKImage, sampler: @keep ptr, width: int, height:
 destroy(handle: int) {
     if !valid(handle) || vkhost.device() == null { return }
     d = vkhost.device()
+    // The upload batch may still name its image (staged_kept): run first.
+    vkhost.flush()
     vk.vkDeviceWaitIdle(d)
     t = slot_at(handle)
     if t.sampler != null { vk.vkDestroySampler(d, t.sampler, null) }
