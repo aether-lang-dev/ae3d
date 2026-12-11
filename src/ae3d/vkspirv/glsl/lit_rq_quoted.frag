@@ -335,6 +335,20 @@ struct Probed {
     float total;
 };
 
+struct HookSurface {
+    vec3 albedo;
+    vec3 normal;
+    float rough;
+    float metal;
+    vec3 emissive;
+    float alpha;
+    vec3 position;
+    vec2 uv;
+    vec3 colour;
+    vec3 eye;
+    float time;
+};
+
 layout(location = 0) in vec2 fragTexCoord;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec3 FragPos;
@@ -1133,6 +1147,10 @@ DecalSurface ae3d_shaders_lit_lay_decals(vec3 dpdx, vec3 dpdy, vec3 facing, vec3
         }
     }
     return DecalSurface(laid_albedo, laid_normal, laid_rough);
+}
+
+HookSurface ae3d_shaders_lit_surface_hook(HookSurface s) {
+    return s;
 }
 
 vec3 ae3d_shaders_lit_f0_under_coat(vec3 f0) {
@@ -2046,6 +2064,17 @@ void main() {
         coat = 0.0;
         normal_variance = 0.0;
     }
+    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface(albedo6, norm, rough, metal, vec3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x));
+    float own_alpha = tex_colour.w;
+    vec3 own_light = vec3(0.0);
+    if (inside == 0) {
+        albedo6 = own.albedo;
+        norm = own.normal;
+        rough = own.rough;
+        metal = own.metal;
+        own_alpha = own.alpha;
+        own_light = own.emissive;
+    }
     vec3 f0a = vec3(0.04) * material.specular;
     vec3 f0 = f0a;
     if (metal > 0.5) {
@@ -2187,19 +2216,20 @@ void main() {
     } else if (inside == 0) {
         colour4 = colour4 + material.emissive;
     }
+    colour4 = colour4 + own_light;
     vec3 colour = colour4;
     if (weather.fog != 0) {
         float haze = smoothstep(weather.fog_start, weather.fog_end, distance_to_camera) * weather.fog_intensity;
         colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
     }
-    float final0 = tex_colour.w * material.alpha;
+    float final0 = own_alpha * material.alpha;
     float final1 = final0;
     if (material.alpha >= 0.99) {
         final1 = 1.0;
     }
     float final_alpha = final1;
     if (material.blend != 0) {
-        final_alpha = tex_colour.w * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade();
+        final_alpha = own_alpha * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade();
     }
     out_colour = vec4(colour, final_alpha);
     out_velocity = moved;
