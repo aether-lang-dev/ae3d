@@ -201,6 +201,21 @@ no compute and keeps the cells.
   clumps (a Voronoi cell of `grass_field_set_clumps`' metres, 1.1 by
   default) that share a way, a height and a shade, and splay out from the
   clump's middle.
+- **The lean** (#1420). Which way the grass is laid, a texel at a time:
+  a mower's roller lays a pass's blades the way it went and the next pass
+  the other way, so seen down the stripes the blades leaning away show
+  their lit faces and those leaning toward the eye their shaded side; wind
+  flattens a patch the same way, and a path is trodden.
+  `grass_field_set_lean(f, ways, kept, w, h)` takes a grid as the density
+  does (a way in radians from +x toward +z, and the share of the clumps'
+  own way and lean kept: 1 the field as it grew, 0 every blade laid);
+  `grass_field_lean_line(f, ax, az, bx, bz, width, way, kept)` lays a pass,
+  `grass_field_clear_lean` lifts it all. Read nearest, so a stripe's edge
+  is sharp, from a word a texel after the map in the device's buffer; a
+  field with no lean is placed exactly as before. `tests/test_grass` lays
+  the left half toward the eye and the right half away under a low sun
+  behind it: 139 against 207 of mean light, where the field as it grew
+  gives 179.6 and 179.4.
 - **Two templates.** A blade standing 24 pixels tall or more on the screen
   is drawn with seven rows (15 vertices), the rest with three (7): the
   rows of each crowd toward the tip, where the curve turns, and at the
