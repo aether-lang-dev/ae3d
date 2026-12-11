@@ -1133,6 +1133,10 @@ DecalSurface ae3d_shaders_lit_lay_decals(vec3 dpdx, vec3 dpdy, vec3 facing, vec3
     return DecalSurface(laid_albedo, laid_normal, laid_rough);
 }
 
+vec3 ae3d_shaders_lit_f0_under_coat(vec3 f0) {
+    return clamp(f0 * (f0 * (vec3(0.941892) - f0 * 0.263008) + vec3(0.346479)) - vec3(0.0285998), vec3(0.0), vec3(1.0));
+}
+
 bool ae3d_shaders_lit_ray_hit(vec3 origin, float near, vec3 direction, float far) {
     rayQueryEXT q;
     rayQueryInitializeEXT(q, scene, uint((int(gl_RayFlagsTerminateOnFirstHitEXT) | int(gl_RayFlagsOpaqueEXT))), uint(1), origin, near, direction, far);
@@ -2022,6 +2026,9 @@ void main() {
         f0 = mix(f0a, metal_f0, metal);
     } else {
         f0 = mix(f0a, albedo6, metal);
+    }
+    if (coat > 0.0) {
+        f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);

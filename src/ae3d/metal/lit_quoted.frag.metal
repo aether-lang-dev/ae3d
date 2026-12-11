@@ -1363,6 +1363,10 @@ static DecalSurface ae3d_shaders_lit_lay_decals(float3 dpdx, float3 dpdy, float3
     return DecalSurface{laid_albedo, laid_normal, laid_rough};
 }
 
+static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
+    return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
+}
+
 static float ae3d_shaders_lit_ground_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
     if (world.cloud_shadow.x <= 0.0 || world.cloud_sun.y <= 0.05) {
         return 1.0;
@@ -2036,6 +2040,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
         f0 = mix(f0a, metal_f0, metal_);
     } else {
         f0 = mix(f0a, albedo6, metal_);
+    }
+    if (coat > 0.0) {
+        f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
