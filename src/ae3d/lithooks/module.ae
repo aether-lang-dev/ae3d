@@ -1,0 +1,297 @@
+// ae3d.lithooks: a program's own hooks in the scene's lit shaders
+// (docs/lit-hooks.md).
+//
+// The scene's lit shaders (ae3d.shaders.lit) call two @quotable helpers that
+// hand back what they are given: vertex_hook, on each vertex in the world
+// before the wind, in the lit pass and in the passes that draw the model's
+// shape (its shadow's casters, the depth prepass, the pick); and
+// surface_hook, on the surface the lit pass is about to light. A program
+// writes its own as quotes, in a builder:
+//
+//     h = lithooks.hooks("wheat") {
+//         vertex() quote | v: HookVertex | {
+//             ...
+//             return HookVertex { position: bent, ... }
+//         }
+//         field("push", "at", offsetof(Pushers, at))
+//         surface() quote | s: HookSurface | {
+//             ...
+//         }
+//     }
+//
+// and ae3d.quotegen's add_lit writes the lit shaders with them in, as
+// SPIR-V, at the program's build. A hook's captures are its inputs, read
+// from their cells each time the engine draws: on Vulkan a block and
+// textures in a set of their own after the scene's three (HOOK_SET), the
+// vertex hook's from VERTEX_BINDING and the surface hook's from
+// SURFACE_BINDING; on OpenGL uniforms by name (gpu.hook_prefix).
+
+import std.quote
+import std.heap
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.shaders.lit
+import ae3d.shaders.lit (Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin, HookVertex, HookSurface)
+import ae3d.shaders.frame
+import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, WorldState, Weather)
+import ae3d.shaderlib (Texture, TextureArray, Floats, Vec4s, AccelerationStructure)
+
+exports (
+    LitHooks, LitSpirv, hooks, vertex, surface, field, hooks_free, hooks_name, vertex_of, surface_of, hooks_error,
+    HOOK_SET, VERTEX_BINDING, SURFACE_BINDING, MAX_TEXTURES, VERTEX_HOOK, SURFACE_HOOK,
+    STAGES, LIT_VERTEX, LIT_PLAIN_VERTEX, LIT_DEPTH_VERTEX, LIT_DEPTH_PLAIN_VERTEX, PICK_VERTEX, PICK_PLAIN_VERTEX,
+    LIT_PIXEL, LIT_RQ_PIXEL, stage_name, stage_is_vertex, stage_wanted, stage_shader, scene_stage, hash, spirv_words, spirv_bytes
+)
+
+// The set a hook's captures are in on Vulkan: the one after the scene's
+// draw, camera and world sets (frame.SCENE_SETS), which no lit pipeline
+// has had.
+const HOOK_SET = 3
+// The vertex hook's block at binding 0 of it, its textures at 1 to 7; the
+// surface hook's block at 8, its textures at 9 to 15.
+const VERTEX_BINDING = 0
+const SURFACE_BINDING = 8
+const MAX_TEXTURES = 7
+// The helpers they take the place of.
+const VERTEX_HOOK = "vertex_hook"
+const SURFACE_HOOK = "surface_hook"
+
+// A program's hooks: a name (the shaders' and their SPIR-V's), its vertex
+// hook and its surface hook, either or both null for the scene's own.
+struct LitHooks {
+    name: string
+    vertex: *GpuShader
+    surface: *GpuShader
+    last: *GpuShader     // the hook field() places a capture's fields in
+    error: string        // the first thing the builder refused, "" for none
+}
+
+// The hooks `name`, filled by the block after it.
+hooks(name: string) -> *LitHooks {
+    h = heap.new(LitHooks)
+    h.name = name
+    h.vertex = null
+    h.surface = null
+    h.last = null
+    h.error = ""
+    return h
+}
+
+fn refused(h: *LitHooks, why: string) {
+    if h.error == "" { h.error = why }
+    println("lithooks: ${h.name}: ${why}")
+}
+
+// The vertex hook: its quote takes a HookVertex and returns one.
+vertex(_ctx: ptr, t: quote.Tree) {
+    h = _ctx as *LitHooks
+    if h == null {
+        quote.free(t)
+        return
+    }
+    if h.vertex != null { gpu.shader_free(h.vertex) }
+    h.vertex = gpu.hook("${h.name}_vertex", t)
+    h.last = h.vertex
+}
+
+// The surface hook: its quote takes a HookSurface and returns one.
+surface(_ctx: ptr, t: quote.Tree) {
+    h = _ctx as *LitHooks
+    if h == null {
+        quote.free(t)
+        return
+    }
+    if h.surface != null { gpu.shader_free(h.surface) }
+    h.surface = gpu.hook("${h.name}_surface", t)
+    h.last = h.surface
+}
+
+// Where the field `name` of the struct the last hook captures as `capture`
+// is in its cell (offsetof), as gpu.capture_field: a struct of values and
+// fixed arrays of them, such as a dozen pushers' places.
+field(_ctx: ptr, capture: string, name: string, at: int) {
+    h = _ctx as *LitHooks
+    if h == null { return }
+    if h.last == null {
+        refused(h, "field(${capture}, ${name}) before any hook")
+        return
+    }
+    if !gpu.capture_field(h.last, capture, name, at) {
+        refused(h, "${gpu.shader_name(h.last)} has no struct ${capture} to place ${name} in")
+    }
+}
+
+hooks_name(h: *LitHooks) -> string { return h.name }
+vertex_of(h: *LitHooks) -> *GpuShader { return h.vertex }
+surface_of(h: *LitHooks) -> *GpuShader { return h.surface }
+hooks_error(h: *LitHooks) -> string { return h.error }
+
+// The hooks and their trees gone; their captures' variables stay the
+// program's.
+hooks_free(h: *LitHooks) {
+    if h == null { return }
+    if h.vertex != null { gpu.shader_free(h.vertex) }
+    if h.surface != null { gpu.shader_free(h.surface) }
+    h.vertex = null
+    h.surface = null
+    h.last = null
+    h.name = ""
+    h.error = ""
+    heap.free(h)
+}
+
+// ── The lit shaders a hook goes into ───────────────────────────────────
+
+// The stages, as ae3d.vkspirv names the scene's own: the lit pass's skinned
+// and plain vertex shaders, the depth pass's (the casters' and the
+// prepass), the pick's, and the lit pass's pixel shader and its ray-query
+// form.
+const STAGES = 8
+const LIT_VERTEX = 0
+const LIT_PLAIN_VERTEX = 1
+const LIT_DEPTH_VERTEX = 2
+const LIT_DEPTH_PLAIN_VERTEX = 3
+const PICK_VERTEX = 4
+const PICK_PLAIN_VERTEX = 5
+const LIT_PIXEL = 6
+const LIT_RQ_PIXEL = 7
+
+const STAGE_NAMES[] = ["lit", "lit_plain", "lit_depth", "lit_depth_plain", "pick", "pick_plain", "lit", "lit_rq"]
+
+// A stage's name, its shader's file's in ae3d.vkspirv (lit_plain of
+// lit_plain_quoted.vert), and whether it is a vertex shader.
+stage_name(stage: int) -> string { return STAGE_NAMES[stage] }
+stage_is_vertex(stage: int) -> bool { return stage < LIT_PIXEL }
+
+// Whether the hooks change the stage: the vertex stages where there is a
+// vertex hook, the pixel stages where there is a surface hook.
+stage_wanted(h: *LitHooks, stage: int) -> bool {
+    if stage_is_vertex(stage) { return h.vertex != null }
+    return h.surface != null
+}
+
+// The stage's lit shader with the hooks in (gpu.set_hook), its captures
+// blank (the tree's shape is the same for any); the caller frees it. A
+// pixel shader is linked to the lit vertex shader. Null, said, when the
+// stage is not wanted or a hook cannot go in (gpu.last_error).
+stage_shader(h: *LitHooks, stage: int) -> *GpuShader {
+    if h == null || !stage_wanted(h, stage) { return null }
+    if h.error != "" { return null }
+    s = scene_stage(stage)
+    if s == null {
+        refused(h, gpu.last_error())
+        return null
+    }
+    if stage_is_vertex(stage) {
+        if !gpu.set_hook(s, VERTEX_HOOK, h.vertex, HOOK_SET, VERTEX_BINDING) {
+            refused(h, gpu.last_error())
+            gpu.shader_free(s)
+            return null
+        }
+        return s
+    }
+    if !gpu.set_hook(s, SURFACE_HOOK, h.surface, HOOK_SET, SURFACE_BINDING) {
+        refused(h, gpu.last_error())
+        gpu.shader_free(s)
+        return null
+    }
+    return s
+}
+
+// The stage's lit shader as the scene's own, with no hook and its
+// captures blank, as tools/generate_shaders writes it; a pixel shader
+// linked to the lit vertex shader. Null when the link fails (it does not).
+scene_stage(stage: int) -> *GpuShader {
+    s = blank_stage(stage)
+    if stage_is_vertex(stage) { return s }
+    vs = blank_stage(LIT_VERTEX)
+    linked = gpu.link(vs, s)
+    gpu.shader_free(vs)
+    if !linked {
+        gpu.shader_free(s)
+        return null
+    }
+    return s
+}
+
+// The hash the hooks' SPIR-V is made for: of each wanted stage's shader,
+// the lit tree and the hook in it (gpu.shader_hash), in the stages' order;
+// 0 when there is nothing to hook or a hook cannot go in. The engine holds
+// a program's LitSpirv to it, as ae3d holds its own shaders to theirs.
+hash(h: *LitHooks) -> long {
+    if h == null { return 0 }
+    sum = 0 as long
+    any = false
+    stage = 0
+    while stage < STAGES {
+        if stage_wanted(h, stage) {
+            s = stage_shader(h, stage)
+            if s == null { return 0 }
+            sum = (sum * 1099511628211) ^ gpu.shader_hash(s) ^ ((stage + 1) as long)
+            any = true
+            gpu.shader_free(s)
+        }
+        stage = stage + 1
+    }
+    if !any { return 0 }
+    return sum
+}
+
+// A program's hooked lit shaders as SPIR-V, written by ae3d.quotegen's
+// add_lit: each stage's words and their byte count (null and 0 for a stage
+// the hooks leave as the scene's), and hash().
+struct LitSpirv {
+    words: ptr      // ptr[STAGES]
+    bytes: ptr      // int[STAGES]
+    hash: long
+}
+
+spirv_words(q: *LitSpirv, stage: int) -> ptr { return (q.words as ptr[])[stage] }
+spirv_bytes(q: *LitSpirv, stage: int) -> int { return (q.bytes as int[])[stage] }
+
+// Each stage's shader with nothing set, as tools/generate_shaders makes
+// the scene's own.
+fn blank_stage(stage: int) -> *GpuShader {
+    if stage == LIT_VERTEX {
+        return lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 },
+                              WorldState { light_count: 0 }, Texture { image: null })
+    }
+    if stage == LIT_PLAIN_VERTEX {
+        return lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 },
+                                    WorldState { light_count: 0 }, Texture { image: null })
+    }
+    if stage == LIT_DEPTH_VERTEX {
+        return lit.lit_depth_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 },
+                                    WorldState { light_count: 0 }, Texture { image: null })
+    }
+    if stage == LIT_DEPTH_PLAIN_VERTEX {
+        return lit.lit_depth_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 },
+                                          DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
+    }
+    if stage == PICK_VERTEX {
+        return lit.pick_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 },
+                               WorldState { light_count: 0 })
+    }
+    if stage == PICK_PLAIN_VERTEX {
+        return lit.pick_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 },
+                                     WorldState { light_count: 0 })
+    }
+    if stage == LIT_RQ_PIXEL {
+        return lit.lit_rq_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Surface { shadows: 0 }, Cut { on: 0 },
+                                Wounds { count: 0 }, Damage { on: 0 }, Eye { far: 0.0 }, ShadowCascades { on: 0 },
+                                Grid { lamp_base: 0 }, Probes { on: 0 }, WorldState { light_count: 0 }, Weather { fog: 0 },
+                                Texture { image: null }, Texture { image: null }, Texture { image: null },
+                                Texture { image: null }, Texture { image: null }, Vec4s { data: null }, Floats { data: null },
+                                Texture { image: null }, Texture { image: null }, Texture { image: null }, Texture { image: null },
+                                Texture { image: null }, AccelerationStructure { handle: null }, Texture { image: null },
+                                Texture { image: null }, Vec4s { data: null }, Texture { image: null }, Texture { image: null },
+                                TextureArray { image: null }, TextureArray { image: null })
+    }
+    return lit.lit_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Surface { shadows: 0 }, Cut { on: 0 },
+                         Wounds { count: 0 }, Damage { on: 0 }, Eye { far: 0.0 }, ShadowCascades { on: 0 },
+                         Grid { lamp_base: 0 }, WorldState { light_count: 0 }, Weather { fog: 0 }, Texture { image: null },
+                         Texture { image: null }, Texture { image: null }, Texture { image: null }, Texture { image: null },
+                         Vec4s { data: null }, Floats { data: null }, Texture { image: null }, Texture { image: null },
+                         Texture { image: null }, Texture { image: null }, Texture { image: null }, Texture { image: null },
+                         Texture { image: null }, TextureArray { image: null }, TextureArray { image: null })
+}
