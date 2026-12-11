@@ -66,4 +66,17 @@
   fingerprint (its graph of a fixed grid, hashed), as UE's derived data
   cache keeps Nanite builds. Read back: 13 to 20 ms, the same clusters,
   triangles and references.
-- **aephysics** dfe962a (bit-identical to 07b1240 for ae3d; #325 shares a tree link's response among its contacts).
+- **Ways up scored 20 times a second (#1171, part):** two people rising
+  side by side were scored against each other's ways 10 times a second,
+  the other's time rounded to its nearest sample, so a knee going about
+  1 m/s past the other's could cross between samples. With the stand step
+  keeping up with its take, two 0.3 m apart turned a quarter drew a knee
+  5.6 mm into the other's for 0.05 s (`test_get_up_pair`). At 20 a
+  second that layout is clear, the longest wait past the plan goes 1.29
+  to 0.78 s, and a knockdown's planning 2.98 to 3.22 ms on average.
+- **Hold cost (#1198, part):** the hands' keep-out reads each torso
+  joint's world balls and flesh points once a pose, not once a call
+  (`arm_depth` ran 37 to 151 times a step). An aimed hold's step 165 to
+  139 us, ready 164 to 137 us; `test_hold_pistol` prints the same, line
+  for line.
+- **aephysics** 4063540 (bit-identical to 07b1240 for ae3d; #325 shares a tree link's response among its contacts, #326 takes coupled contacts' responses once a pose, #327 factors a floating root's 6x6 solve once a pose: ragdolls 4 to 6% faster a step).
