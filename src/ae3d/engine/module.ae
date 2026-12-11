@@ -12,6 +12,8 @@ import ae3d.core
 import ae3d.cascades
 import ae3d.jobs
 import ae3d.profiler
+import ae3d.pacing
+import ae3d.pacing (Pacer)
 import ae3d.platform
 import ae3d.gl
 import ae3d.vulkan
@@ -61,7 +63,7 @@ exports (
     engine_add_model, engine_remove_model, engine_set_light, engine_light,
     engine_add_light, engine_remove_light,
     engine_camera, engine_window, engine_renderer_failed, engine_backend_name,
-    engine_set_size, engine_set_title, engine_set_msaa, engine_set_present, engine_set_window_mode, engine_set_decorated, engine_set_post,
+    engine_set_size, engine_set_title, engine_set_msaa, engine_set_present, engine_set_frame_pacing, engine_frame_pacing, engine_frame_paced, engine_set_window_mode, engine_set_decorated, engine_set_post,
     engine_set_render_scale, engine_render_scale, engine_set_screen_pass, engine_set_screen_pass_rect, engine_set_screen_pass_stage, engine_screen_pass_stage, AFTER_TONEMAP, BEFORE_TONEMAP, engine_screen_draw, engine_screen_draws_clear, engine_set_screen_clip,
     engine_canvas_new, engine_canvas_free, engine_canvas_begin, engine_canvas_draw, engine_canvas_show, engine_canvas_lens,
     engine_mesh_new, engine_mesh_free, engine_texture_new, engine_texture_update, engine_texture_free, engine_set_upscaler, engine_upscaler, engine_upscale_sharpness, engine_set_depth_of_field, engine_depth_of_field, engine_set_volumetric_fog, engine_volumetric_fog, engine_add_decal, engine_remove_decal, engine_decals, engine_load_grade, engine_add_grade, engine_set_grade, engine_grade, engine_free_grade, engine_set_environment, engine_set_environment_yaw, engine_set_environment_look, engine_environment, engine_environment_intensity, engine_environment_yaw, engine_dof_focus, engine_dof_aperture, engine_dof_max_radius, engine_set_motion_blur, engine_set_motion_blur_time, engine_motion_blur, engine_motion_blur_shutter,
@@ -436,6 +438,11 @@ struct Engine {
     tick: float
     clock: float
     hold_at: int
+    // Frame pacing under vsync (#1428, ae3d.pacing): the pacer the loop's
+    // deltas go through, and whether a game turned it off
+    // (engine_set_frame_pacing, AE3D_FRAME_PACING=0).
+    pacer: ptr
+    raw_frames: bool
 
     // AE3D_PERF=1: what the run cost, summed over its frames and said at
     // the end -- the device's own time in each pass, the CPU's in
@@ -1576,6 +1583,7 @@ size_from_env(e: *Engine) {
     if present == "mailbox" { e.present = 1 }
     if present == "immediate" { e.present = 2 }
     if present == "fifo" { e.present = 0 }
+    if core.env_int("AE3D_FRAME_PACING", 1) == 0 { e.raw_frames = true }
     if present != "" && present != "fifo" && present != "mailbox" && present != "immediate" {
         println("ae3d: AE3D_PRESENT=${present} is not fifo, mailbox or immediate; fifo")
     }
@@ -1713,6 +1721,10 @@ bind_backend(e: *Engine, b: @keep Backend) {
 engine_free(e: *Engine) {
     if e == null { return }
     if g_running == e as ptr { g_running = null }
+    if e.pacer != null {
+        pacing.pacer_free(e.pacer as *Pacer)
+        e.pacer = null
+    }
     // The systems that were not freed first, while the scene they act on
     // still stands. Each takes its hook back as it goes.
     if e.on_free != null {
@@ -1869,6 +1881,25 @@ engine_set_window_mode(e: *Engine, mode: int) {
 engine_set_present(e: *Engine, mode: int) {
     e.present = mode
     if e.api == platform.API_VULKAN && e.backend_state != null { vulkan.set_present(mode) }
+}
+
+// Frame pacing under vsync (#1428): on (the default), a visible window
+// presenting FIFO steps its world by the display's refreshes, a refresh a
+// frame or as many as a frame missed, not by the loop's clock, which under
+// FIFO runs a burst of short frames and then a long one while the display
+// still shows one frame a refresh (ae3d.pacing). Off, the world takes the
+// loop's clock as it is. AE3D_FRAME_PACING=0 turns it off for a run.
+engine_set_frame_pacing(e: *Engine, on: bool) { e.raw_frames = !on }
+engine_frame_pacing(e: *Engine) -> bool { return !e.raw_frames }
+// Whether the frames are being paced now: on, presenting FIFO in a visible
+// window, and the frames measured as paced by the display.
+engine_frame_paced(e: *Engine) -> bool {
+    if e.pacer == null || !frame_pacing_applies(e) { return false }
+    return pacing.pacer_locked(e.pacer as *Pacer)
+}
+
+frame_pacing_applies(e: *Engine) -> bool {
+    return !e.raw_frames && e.present == 0 && e.visible && e.tick <= 0.0
 }
 
 // Post-processing is a backend capability rather than a renderer-specific call,
@@ -4917,6 +4948,17 @@ engine_loop(e: *Engine) {
         now = platform.time()
         delta = now - last_time
         last_time = now
+        // Under FIFO, the display's refreshes rather than the loop's
+        // bursts (#1428); a run it does not apply to has its raw time.
+        if frame_pacing_applies(e) {
+            if e.pacer == null {
+                hz = platform.monitor_refresh()
+                nominal = 0.0
+                if hz > 0 { nominal = 1.0 / (hz as float) }
+                e.pacer = pacing.pacer_new(nominal) as ptr
+            }
+            delta = pacing.pacer_step(e.pacer as *Pacer, delta)
+        }
         // A stall is not a frame. The frame in which the scripts start
         // spans whatever they load (the street reads its export in it), a
         // window dragged or a debugger held stops the clock for seconds,

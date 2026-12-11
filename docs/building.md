@@ -243,6 +243,7 @@ to read them.
 | `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size; a window larger than the desktop's work area is clamped to it by the system, hidden or not (`AE3D_WINDOW` for the monitor's whole size) |
 | `AE3D_WINDOW=windowed|borderless|exclusive` | how the window takes the screen: its own size (default); covering the monitor at the desktop's mode (`engine_set_window_mode`, #1277); or the monitor changed to `AE3D_WIDTH` by `AE3D_HEIGHT` |
 | `AE3D_PRESENT=fifo|mailbox|immediate` | how a frame reaches the display: FIFO waits for its refresh (vsync, the default, and the wait is inside a frame's time); mailbox and immediate do not, for measuring a frame's own cost (`engine_set_present`, #1274). AE3D_PERF's and AE3D_PROFILE's lines name the one in force |
+| `AE3D_FRAME_PACING=0` | the world steps by the loop's clock as it is. On (the default), a visible window presenting FIFO steps its world by whole display refreshes, carrying the rest to the next frame: under FIFO the loop runs bursts of short frames and then a long one while the display shows a frame each refresh, which jerked everything moving (#1428, `engine_set_frame_pacing`, `ae3d.pacing`) |
 | `AE3D_SNAPSHOT=path.png` | write the last frame; `AE3D_SNAPSHOT_BURST=k` for the last `k` |
 | `AE3D_PERF=1` | print the frame's cost by stage at exit ([performance.md](performance.md)) |
 | `AE3D_PROFILE=1` | print the frame's cost by system at exit, mean and worst frame ([performance.md](performance.md#a-frames-cost-by-system)); `AE3D_PROFILE_FROM=n` frames left out first (60) |
