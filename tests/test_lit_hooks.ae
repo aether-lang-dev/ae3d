@@ -1,0 +1,417 @@
+// A program's own hooks in the scene's lit shaders (ae3d.lithooks,
+// docs/lit-hooks.md), through ae3d.gpu's set_hook and ae3d.quotegen's
+// add_lit, with tests/lib/wheathooks's: a vertex hook that bends stalks
+// away from a captured struct of twelve pushers, and a surface hook that
+// adds a captured tint times a sampled texture.
+//
+//   - with no hook, each of the eight lit stages is written as the Vulkan
+//     GLSL the generator wrote (src/ae3d/vkspirv/glsl), to the byte;
+//   - with the hooks, each stage's Vulkan GLSL compiles with glslang and
+//     passes spirv-val, and its OpenGL GLSL (all but the ray-query form's)
+//     is taken by glslang; the hooks' captures are a block and samplers in
+//     set 3 (the vertex hook's from binding 0, the surface hook's from 8),
+//     and on OpenGL uniforms named after the helper;
+//   - the hash covers the hooks, not their captures' values;
+//   - a hook of the wrong type, or one that captures a buffer, is refused;
+//   - on the CPU the vertex hook moves a vertex where its arithmetic in
+//     plain Aether does, and reads its captures as they are when run; the
+//     lit pixel shader with the surface hook is the one without it plus
+//     the hook's light;
+//   - add_lit writes the SPIR-V module, with lithooks.hash's hash.
+
+import std.os
+import std.file
+import std.list
+import std.string
+import std.heap
+import ae3d.gpu
+import ae3d.gpu (GpuShader, GpuVal)
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.quotegen
+import ae3d.shaders.lit
+import ae3d.shaders.lit (Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin)
+import ae3d.shaders.frame (Eye, ShadowCascades, Grid, WorldState, Weather)
+import ae3d.shaderlib (vec2, vec3, vec4, Texture, TextureArray, Floats, Vec4s, ShaderImage, image_new, image_set, image_free,
+                       texture_of)
+import tests.lib.wheathooks
+import tests.lib.wheathooks (Pushers)
+
+extern exit(code: int)
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+absf(a: float) -> float { if a < 0.0 { return 0.0 - a } return a }
+
+// How many times `needle` is in `text`.
+occurrences(text: string, needle: string) -> int {
+    return (string.length(text) - string.length(string.replace_all(text, needle, ""))) / string.length(needle)
+}
+
+var g_glslang = true
+
+// glslang over `text`: -V to SPIR-V (vulkan1.2 for `rq`) and spirv-val,
+// or, for OpenGL's GLSL, its check of it. True where they are not on PATH.
+compiles(label: string, text: string, stage: string, opengl: bool, rq: bool) -> bool {
+    if !g_glslang { return true }
+    tmp = os.temp_dir()
+    src = "${tmp}/ae3d_hooks_${label}.${stage}"
+    spv = "${tmp}/ae3d_hooks_${label}.${stage}.spv"
+    _w = file.write(src, text)
+    argv = list.new()
+    if !opengl {
+        if rq {
+            list.add(argv, "--target-env")
+            list.add(argv, "vulkan1.2")
+        }
+        list.add(argv, "-V")
+        list.add(argv, "-o")
+        list.add(argv, spv)
+    }
+    list.add(argv, src)
+    out, status, _err = os.run_capture("glslangValidator", argv, null)
+    list.free(argv)
+    if status != 0 {
+        println(out)
+        return false
+    }
+    if opengl || string.length(os.which("spirv-val")) == 0 { return true }
+    vargv = list.new()
+    if rq {
+        list.add(vargv, "--target-env")
+        list.add(vargv, "vulkan1.2")
+    }
+    list.add(vargv, spv)
+    vout, vstatus, _verr = os.run_capture("spirv-val", vargv, null)
+    list.free(vargv)
+    if vstatus != 0 { println(vout) }
+    return vstatus == 0
+}
+
+emitted(s: *GpuShader, stage: int, dialect: int) -> string {
+    if lithooks.stage_is_vertex(stage) { return gpu.emit_vertex_glsl(s, dialect, "", "") }
+    return gpu.emit_glsl(s, dialect)
+}
+
+ext(stage: int) -> string {
+    if lithooks.stage_is_vertex(stage) { return "vert" }
+    return "frag"
+}
+
+flat_picture(r: float, g: float, b: float, a: float) -> *ShaderImage {
+    img = image_new(4, 4)
+    y = 0
+    while y < 4 {
+        x = 0
+        while x < 4 {
+            image_set(img, x, y, r, g, b, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return img
+}
+
+pixel(material: DrawMaterial, eye: Eye, colour: Texture, flat: Texture) -> *GpuShader {
+    return lit.lit_pixel(Draw { lift: 0.0 }, material, Surface { shadows: 0 }, Cut { on: 0 }, Wounds { count: 0 },
+                         Damage { on: 0 }, eye, ShadowCascades { on: 0 }, Grid { lamp_base: 0 },
+                         WorldState { light_count: 0 }, Weather { fog: 0 }, colour, flat, flat, flat, flat,
+                         Vec4s { data: null }, Floats { data: null }, flat, flat, flat, flat, flat, flat, flat,
+                         TextureArray { image: null }, TextureArray { image: null })
+}
+
+varyings() -> *GpuVal {
+    v = gpu.vstruct()
+    gpu.val_set(v, "fragTexCoord", gpu.v2(0.5, 0.5))
+    gpu.val_set(v, "Normal", gpu.v3(0.0, 0.6, 0.8))
+    gpu.val_set(v, "FragPos", gpu.v3(1.0, 0.5, -3.0))
+    gpu.val_set(v, "InstanceColor", gpu.v3(1.0, 1.0, 1.0))
+    gpu.val_set(v, "FragPosLightSpace", gpu.v4(0.0, 0.0, 0.0, 1.0))
+    gpu.val_set(v, "Occlusion", gpu.v1(1.0))
+    gpu.val_set(v, "ClipNow", gpu.v4(0.2, -0.1, 0.5, 2.0))
+    gpu.val_set(v, "ClipPrev", gpu.v4(0.1, 0.1, 0.5, 2.0))
+    gpu.val_set(v, "BindPos", gpu.v3(0.0, 0.0, 0.0))
+    gpu.val_set(v, "ClipLimb", gpu.v1(0.0))
+    gpu.val_set(v, "MaskUV", gpu.v2(0.0, 0.0))
+    gpu.val_set(v, "ParticleAlpha", gpu.v1(1.0))
+    gpu.val_set(v, "FlipNext", gpu.v3(0.0, 0.0, -1.0))
+    gpu.val_set(v, "Splat", gpu.v4(0.0, 0.0, 0.0, 0.0))
+    return v
+}
+
+// The lit pixel shader's colour at one point, with the surface hook of
+// `h` in (null: none).
+lit_colour(material: DrawMaterial, eye: Eye, colour: Texture, flat: Texture, h: *LitHooks) -> *GpuVal {
+    s = pixel(material, eye, colour, flat)
+    vs = lithooks.scene_stage(lithooks.LIT_VERTEX)
+    _l = gpu.link(vs, s)
+    if h != null {
+        _h = gpu.set_hook(s, lithooks.SURFACE_HOOK, lithooks.surface_of(h), lithooks.HOOK_SET, lithooks.SURFACE_BINDING)
+    }
+    cx = gpu.cpu_new(s)
+    gpu.cpu_set_frag_coord(cx, 10.5, 7.5)
+    v = varyings()
+    out = gpu.cpu_run(cx, v)
+    if out == null { println("  cpu_run: ${gpu.last_error()}") }
+    gpu.val_free(v)
+    gpu.cpu_free(cx)
+    gpu.shader_free(vs)
+    gpu.shader_free(s)
+    return out
+}
+
+// Where the vertex hook puts `at` (extras.x the cut), by cpu_run through
+// the carrier shader; its w the tint's red.
+hooked_at(h: *LitHooks, at: vec3, cut: float) -> *GpuVal {
+    s = wheathooks.carrier(at, vec4(vec3(cut, 0.0, 0.0), 1.0))
+    if h != null {
+        _h = gpu.set_hook(s, lithooks.VERTEX_HOOK, lithooks.vertex_of(h), lithooks.HOOK_SET, lithooks.VERTEX_BINDING)
+    }
+    cx = gpu.cpu_new(s)
+    p = gpu.v2(0.5, 0.5)
+    out = gpu.cpu_run(cx, p)
+    if out == null { println("  cpu_run: ${gpu.last_error()}") }
+    heap.free(p)
+    gpu.cpu_free(cx)
+    gpu.shader_free(s)
+    return out
+}
+
+// The same in plain Aether: the hook's helper is an ordinary function too.
+expected_at(push: Pushers, bend: float, at: vec3, cut: float) -> vec3 {
+    shift = vec3(0.0, 0.0, 0.0)
+    i = 0
+    while i < push.count {
+        shift = shift + wheathooks.pushed(at, push.at[i], push.strength)
+        i = i + 1
+    }
+    k = bend * (1.0 - cut)
+    return vec3(at.x + shift.x * k, at.y + shift.y * k, at.z + shift.z * k)
+}
+
+near3(v: *GpuVal, want: vec3, tol: float) -> bool {
+    if v == null { return false }
+    return absf(gpu.val_x(v) - want.x) < tol && absf(gpu.val_y(v) - want.y) < tol && absf(gpu.val_z(v) - want.z) < tol
+}
+
+main() {
+    println("ae3d.lithooks: a program's hooks in the lit shaders")
+    g_glslang = string.length(os.which("glslangValidator")) > 0
+    if !g_glslang { println("  skip glslang (not on PATH): the GLSL is not compiled") }
+
+    // ── No hook: the scene's own, to the byte ──
+    same = 0
+    stage = 0
+    while stage < lithooks.STAGES {
+        s = lithooks.scene_stage(stage)
+        text = emitted(s, stage, gpu.VULKAN)
+        held, _e = file.read("src/ae3d/vkspirv/glsl/${lithooks.stage_name(stage)}_quoted.${ext(stage)}")
+        if text != "" && text == held { same = same + 1 } else { println("  ${lithooks.stage_name(stage)}.${ext(stage)} differs") }
+        gpu.shader_free(s)
+        stage = stage + 1
+    }
+    check("with no hook each of the 8 lit stages is the GLSL the generator wrote, to the byte (${same} of 8)", same == 8)
+
+    // ── The hooks in ──
+    push = Pushers { count: 2, strength: 0.4 }
+    push.at[0] = vec4(vec3(1.0, 0.0, 0.0), 2.0)
+    push.at[1] = vec4(vec3(-1.0, 0.0, 1.0), 1.5)
+    grey = flat_picture(0.5, 0.5, 0.5, 1.0)
+    straw = texture_of(grey)
+    tint = vec3(0.9, 0.7, 0.2)
+    h = wheathooks.wheat(push, 1.0, tint, 0.5, straw)
+    check("the builder took both hooks and placed the pushers' fields", lithooks.vertex_of(h) != null &&
+          lithooks.surface_of(h) != null && lithooks.hooks_error(h) == "")
+    vk_ok = 0
+    gl_ok = 0
+    differ = 0
+    vk_lit_vert = ""
+    gl_lit_vert = ""
+    vk_lit_frag = ""
+    gl_lit_frag = ""
+    stage = 0
+    while stage < lithooks.STAGES {
+        name = lithooks.stage_name(stage)
+        s = lithooks.stage_shader(h, stage)
+        vk = ""
+        gl = ""
+        if s != null {
+            vk = emitted(s, stage, gpu.VULKAN)
+            if vk == "" { println("  ${name} (Vulkan): ${gpu.last_error()}") }
+            // The ray-query form is Vulkan's alone.
+            if stage != lithooks.LIT_RQ_PIXEL {
+                gl = emitted(s, stage, gpu.GL)
+                if gl == "" { println("  ${name} (OpenGL): ${gpu.last_error()}") }
+            }
+        } else {
+            println("  ${name}: ${lithooks.hooks_error(h)}")
+        }
+        held, _e = file.read("src/ae3d/vkspirv/glsl/${name}_quoted.${ext(stage)}")
+        if vk != "" && vk != held { differ = differ + 1 }
+        if vk != "" && compiles("${name}_hooked", vk, ext(stage), false, stage == lithooks.LIT_RQ_PIXEL) { vk_ok = vk_ok + 1 }
+        if gl != "" && compiles("${name}_hooked_gl", gl, ext(stage), true, false) { gl_ok = gl_ok + 1 }
+        if stage == lithooks.LIT_VERTEX {
+            vk_lit_vert = vk
+            gl_lit_vert = gl
+        }
+        if stage == lithooks.LIT_PIXEL {
+            vk_lit_frag = vk
+            gl_lit_frag = gl
+        }
+        if s != null { gpu.shader_free(s) }
+        stage = stage + 1
+    }
+    check("with the hooks each stage is written anew (${differ} of 8)", differ == 8)
+    check("each stage's Vulkan GLSL compiles with glslang and passes spirv-val (${vk_ok} of 8)", vk_ok == 8)
+    check("each stage's OpenGL GLSL but the ray-query form's is taken by glslang (${gl_ok} of 7)", gl_ok == 7)
+    check("the vertex hook's values are a block at set 3, binding 0, named after the helper",
+          string.contains(vk_lit_vert, "layout(std140, set = 3, binding = 0) uniform vertex_hook_block {\n    Pushers vertex_hook_push;\n    float vertex_hook_bend;\n};") != 0)
+    check("the surface hook's at set 3, binding 8, and its texture at 9",
+          string.contains(vk_lit_frag, "layout(std140, set = 3, binding = 8) uniform surface_hook_block {\n    vec3 surface_hook_tint;\n    float surface_hook_sheen;\n};") != 0 &&
+          string.contains(vk_lit_frag, "layout(set = 3, binding = 9) uniform sampler2D surface_hook_straw;") != 0)
+    check("on OpenGL each is a uniform by the helper's prefix and its name",
+          string.contains(gl_lit_vert, "uniform Pushers vertex_hook_push;") != 0 &&
+          string.contains(gl_lit_vert, "uniform float vertex_hook_bend;") != 0 &&
+          string.contains(gl_lit_frag, "uniform vec3 surface_hook_tint;") != 0 &&
+          string.contains(gl_lit_frag, "uniform sampler2D surface_hook_straw;") != 0 &&
+          gpu.hook_prefix(lithooks.VERTEX_HOOK) == "vertex_hook_")
+    check("the hook's helper is written beside the shader's, and the hook in vertex_hook's place",
+          string.contains(vk_lit_vert, "_pushed(vec3 p, vec4 at, float strength) {") != 0 &&
+          string.contains(vk_lit_vert, "HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {\n    vec3 shift = vec3(0.0);") != 0)
+    vh = lithooks.vertex_of(h)
+    check("the vertex hook's block is the pushers (208 bytes) then bend, 224 in all, as params_write fills it",
+          gpu.params_count(vh) == 2 && gpu.params_offset(vh, 1) == 208 && gpu.params_size(vh) == 224)
+    sh = lithooks.surface_of(h)
+    check("the surface hook's is tint and sheen, and one texture", gpu.params_size(sh) == 16 &&
+          gpu.params_offset(sh, 1) == 12 && gpu.samplers_count(sh) == 1 && gpu.samplers_name(sh, 0) == "straw")
+
+    // ── The hash ──
+    scene = lithooks.scene_stage(lithooks.LIT_PIXEL)
+    hooked = lithooks.stage_shader(h, lithooks.LIT_PIXEL)
+    check("a hooked shader's hash is not the scene's", gpu.shader_hash(hooked) != gpu.shader_hash(scene))
+    gpu.shader_free(hooked)
+    other = wheathooks.wheat(push, 3.0, vec3(0.1, 0.2, 0.3), 2.0, straw)
+    plain = wheathooks.plain()
+    check("the hooks' hash is the same for other values, and another for another hook",
+          lithooks.hash(h) != 0 && lithooks.hash(h) == lithooks.hash(other) && lithooks.hash(plain) != lithooks.hash(h) &&
+          lithooks.hash(plain) != 0)
+    plain_frag = lithooks.stage_shader(plain, lithooks.LIT_PIXEL)
+    wheat_frag = lithooks.stage_shader(h, lithooks.LIT_PIXEL)
+    check("a surface hook that captures nothing is written in MSL too; one that captures is refused there",
+          string.contains(gpu.emit_msl(plain_frag), "surface_hook") != 0 && gpu.emit_msl(wheat_frag) == "")
+    gpu.shader_free(wheat_frag)
+    gpu.shader_free(plain_frag)
+    lithooks.hooks_free(other)
+
+    // ── Refused ──
+    lv = lithooks.scene_stage(lithooks.LIT_VERTEX)
+    bt = wheathooks.bad_type()
+    wrong = !gpu.set_hook(lv, lithooks.VERTEX_HOOK, bt, 3, 0)
+    wrong_why = gpu.last_error()
+    bb = wheathooks.bad_buffer(Floats { data: null })
+    buffer = !gpu.set_hook(lv, lithooks.VERTEX_HOOK, bb, 3, 0)
+    buffer_why = gpu.last_error()
+    nowhere = !gpu.set_hook(scene, lithooks.VERTEX_HOOK, vh, 3, 0)
+    check("a hook of another type is refused (${wrong_why})", wrong && string.contains(wrong_why, "HookVertex") != 0)
+    check("so is one that captures a buffer (${buffer_why})", buffer && string.contains(buffer_why, "storage buffer") != 0)
+    check("and a hook for a helper the shader does not call", nowhere)
+    gpu.shader_free(bt)
+    gpu.shader_free(bb)
+    gpu.shader_free(lv)
+    gpu.shader_free(scene)
+
+    // ── On the CPU: the vertex hook ──
+    points = [vec3(1.5, 0.3, 0.2), vec3(-0.5, 0.0, 0.5), vec3(4.0, 0.0, 4.0), vec3(1.2, 0.0, -0.4)]
+    cuts = [0.0, 0.0, 0.0, 1.0]
+    moved = 0
+    kept = 0
+    k = 0
+    while k < 4 {
+        want = expected_at(push, 1.0, points[k], cuts[k])
+        got = hooked_at(h, points[k], cuts[k])
+        if near3(got, want, 0.00001) && absf(gpu.val_w(got) - 0.25) < 0.00001 { moved = moved + 1 } else if got != null {
+            println("  ${k}: ${gpu.val_x(got)} ${gpu.val_y(got)} ${gpu.val_z(got)} for ${want.x} ${want.y} ${want.z}")
+        }
+        gpu.val_free(got)
+        bare = hooked_at(null, points[k], cuts[k])
+        if near3(bare, points[k], 0.00001) { kept = kept + 1 }
+        gpu.val_free(bare)
+        k = k + 1
+    }
+    check("the vertex hook moves each of 4 points where plain Aether does: pushed, between two, out of reach, cut (${moved} of 4)",
+          moved == 4)
+    check("and the scene's own hands each back as it was (${kept} of 4)", kept == 4)
+    first = expected_at(push, 1.0, points[0], 0.0)
+    check("the first point is moved at all", absf(first.x - points[0].x) > 0.01)
+    _b = gpu.set_float(vh, "bend", 2.0)
+    cell = gpu.capture_struct(vh, "push", "Pushers") as *Pushers
+    cell.strength = 0.8
+    push.strength = 0.8
+    twice = hooked_at(h, points[0], 0.0)
+    check("its captures are read from their cells as it runs: bend and the pushers' strength set anew",
+          cell != null && near3(twice, expected_at(push, 2.0, points[0], 0.0), 0.00001))
+    gpu.val_free(twice)
+
+    // ── On the CPU: the surface hook in the lit pixel shader ──
+    red = flat_picture(0.8, 0.4, 0.2, 1.0)
+    colour = texture_of(red)
+    material = DrawMaterial { diffuse: vec3(0.5, 1.0, 0.25), alpha: 1.0, exposure: 1.0 }
+    eye = Eye { position: vec3(0.0, 1.0, 2.0), far: 100.0, jitter: vec2(0.01, -0.02), screen_size: vec2(64.0, 36.0) }
+    bare_out = lit_colour(material, eye, colour, straw, null)
+    hooked_out = lit_colour(material, eye, colour, straw, h)
+    glow = vec3(0.9 * 0.5 * 0.5, 0.7 * 0.5 * 0.5, 0.2 * 0.5 * 0.5)
+    lit_ok = false
+    if bare_out != null && hooked_out != null {
+        b = gpu.val_field(bare_out, "colour")
+        c = gpu.val_field(hooked_out, "colour")
+        dx = gpu.val_x(c) - gpu.val_x(b)
+        dy = gpu.val_y(c) - gpu.val_y(b)
+        dz = gpu.val_z(c) - gpu.val_z(b)
+        lit_ok = absf(dx - glow.x) < 0.00001 && absf(dy - glow.y) < 0.00001 && absf(dz - glow.z) < 0.00001 &&
+                 absf(gpu.val_w(c) - gpu.val_w(b)) < 0.00001
+        if !lit_ok { println("  the hook added ${dx} ${dy} ${dz} for ${glow.x} ${glow.y} ${glow.z}") }
+    }
+    check("the lit pixel shader with the surface hook is the one without it plus the hook's light, tint times straw times sheen",
+          lit_ok)
+    gpu.val_free(bare_out)
+    gpu.val_free(hooked_out)
+
+    // ── ae3d.quotegen's add_lit ──
+    if g_glslang {
+        path = "build/quotegen/test_lit_hooks_spirv.ae"
+        want_hash = lithooks.hash(h)
+        g = quotegen.begin(path, "tests/test_lit_hooks.ae's hooks")
+        quotegen.add_lit(g, "wheat", wheathooks.wheat(push, 1.0, tint, 0.5, straw))
+        quotegen.add_lit(g, "plain", wheathooks.plain())
+        done = quotegen.finish(g)
+        text, _r = file.read(path)
+        check("add_lit writes the module (${path})", done == 0 && string.contains(text, "wheat() -> *LitSpirv {") != 0 &&
+              string.contains(text, "plain() -> *LitSpirv {") != 0 &&
+              string.contains(text, "import ae3d.lithooks (LitSpirv)") != 0)
+        check("with each stage the hooks change: the wheat's 8, the plain's 2 pixel stages",
+              string.contains(text, "(q.words as ptr[])[0] = w0") != 0 && string.contains(text, "(q.words as ptr[])[7] = w7") != 0 &&
+              occurrences(text, "(q.words as ptr[])[") == 10)
+        check("and lithooks.hash's hash", string.contains(text, "    q.hash = ${want_hash}\n") != 0)
+    }
+
+    lithooks.hooks_free(plain)
+    lithooks.hooks_free(h)
+    image_free(red)
+    image_free(grey)
+    if g_failures > 0 {
+        println("test_lit_hooks: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+    println("test_lit_hooks: all checks passed (${g_checks})")
+}
