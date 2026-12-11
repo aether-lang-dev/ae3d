@@ -855,9 +855,11 @@ from the motion vectors the scene pass already writes for the temporal pass.
   default) is a film camera's 180 degrees, 1 the whole frame. The streak is
   the frame's motion times it, so it shortens as the frame rate climbs, as a
   camera's does. `engine_set_motion_blur_time(e, seconds)` (or
-  `AE3D_MOTION_BLUR_TIME`) opens the shutter for a fixed time instead, its
-  share of each frame's time (held to the whole frame), so the streaks are as
-  long at 120 frames a second as at 60; 0 goes back to the share.
+  `AE3D_MOTION_BLUR_TIME`) opens the shutter for a fixed time instead: a
+  streak is the thing's speed times `seconds`, as UE scales its motion blur to
+  a target frame rate, so the streaks are as long at 144 frames a second as at
+  30, even where the time is longer than the frame; 0 goes back to the share.
+  For a 180-degree look at 30 frames a second whatever the frame rate, 1/60.
 - **`max_px`** is the longest streak, in pixels of a 1080-line frame (40 by
   default), scaled by the frame's height like depth of field's.
 - **`samples`** is the taps each pixel takes along it (8 by default, 1 to
