@@ -976,6 +976,12 @@ texture's coverage packed one bit a texel at the mip level nearest
 at Metal's sixteen. Shadows switched off on the backend cast none by
 ray either, as by map. `tests/test_alpha_mask` holds the rays' cut
 shadow to half the whole card's, as the map's is.
+The probes' rays (`ae3d.vkddgi`) read the same table (binding 11 of
+their set), so a hedge of leaf cards lets the sky's light and its bounces
+through its holes in the global illumination as in its shadow (#1432).
+In `tests/test_gi`, a sealed room's wall made a half-cut leaf card lights
+the far wall to 0.123 from the probes, against 0.049 with the card solid
+and 0.217 with the wall gone; traced as solid, it was 0.021.
 
 A crowd sorted on the device goes into the rays too:
 `crowd.device_crowd_rays(dc, far, bank)` skins the far tier's mesh (a
