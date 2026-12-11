@@ -443,7 +443,14 @@ card's strokes fell under the cutout from the fourth level and Paddock's
 pines were bare past 45 m (#1352). A level averaged to one grey has no share
 to keep and is kept whole or not at all; drawing cutouts with alpha to
 coverage under MSAA is what keeps that share (#1353).
-`tests/test_cutout_mips` holds the levels to it. Colours given as they should
+`tests/test_cutout_mips` holds the levels to it. The levels are made on
+the CPU, each colour byte from light through a 4,096-cell table whose
+cells are narrower than sRGB's nearest two byte bounds, so a byte is the
+cell's or the next: the bytes `pow` gave, 4 ms a 1024-texel card, not
+13 (#1443). A texture's copies and mips go into the upload batch a mesh's
+go into and run once before the next frame, not a submit and a wait each:
+48 textures of 1024 texels waited on the queue once, not 49 times
+(`tests/test_start_uploads`). Colours given as they should
 look -- the clear colour, the fog, the sky, the overcast -- are taken
 back through the curve to the light that shows as them
 (`core.display_radiance`), so a fog of mid grey still shows mid grey at an

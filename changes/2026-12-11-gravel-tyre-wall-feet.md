@@ -1,4 +1,4 @@
-### Gravel beds, tyre walls, a stand step that keeps up, a toe lock on the bent tip, kinds kept across a clear
+### Gravel beds, tyre walls, a stand step that keeps up, a toe lock on the bent tip, kinds kept across a clear, textures taken up together
 
 - **Gravel drag (#1439):** `vehicle.set_surface_drag(car, material, share)`
   pushes a share of each wheel's load against its travel on that ground,
@@ -45,4 +45,16 @@
   ramp from its side 28.4 to 13.5, and the walk beside the ramp's raised
   side unchanged at 24.0. The slab test's walk onto the slab now runs by
   default.
+- **Textures taken up together (#1443, part):** each texture was staged,
+  submitted and waited for on its own; Paddock's 20-car race spent 2.4 s
+  on its textures before its first frame. Their copies and mips now go
+  into the upload batch meshes use, run once before the next frame (a
+  one-off submit runs the batch first; a texture freed runs it before it
+  goes). `test_start_uploads`: 48 textures of 1024 texels, 387 to 316 ms
+  and 49 waits to 1, the rest being the PNGs' decoding (5.4 ms each,
+  which Paddock does ahead in parallel). A cutout's mips, made on the
+  CPU, encode each byte through a 4,096-cell table instead of a `pow` a
+  channel, and the cover search reads a 256-bin alpha count instead of
+  the level 20 times: 13.2 to 4 ms for a 1024-texel card, every byte the
+  same (0 of 786,432 differ).
 - **aephysics** 6441dea.
