@@ -436,7 +436,10 @@ not bodies at all but a model each, stepped with the world.
   friction ellipse combines them, so 1 is the peak. Keyed on the tread's
   sliding speed, a car at its limit at 80 m/s (6 degrees of slip, 8.4 m/s
   of slide) smoked and marked through every fast corner. `marks(c, n)` lays
-  skid marks past the peak (`MARK_SLIP` 1.0), a segment every 0.3 m of
+  skid marks past the peak (`MARK_SLIP` 1.0) and on until the tyre falls
+  under half of it (`MARK_HOLD` 0.5, half its patch still sliding, #1398),
+  so a tyre scrubbing in and out of its peak through a bend lays one mark,
+  not dashes (`mark_on(c, k)` reads it), a segment every 0.3 m of
   road, as instances of one quad, the oldest laid over when all `n` are
   down, each as dark as the tyre slipped over it (#1390, `mark_dark`):
   half the marks' darkness at the peak (`MARK_FAINT`), all of it from twice
@@ -547,6 +550,28 @@ distance, by the energy it spent there:
   engine's health is lost a joule in 60 kJ, the radiator's in 12 kJ, a
   wing's in 4 kJ. A wing made an `ae3d.breakoff` part is gone when it comes
   off: its `on_break` sets the wing's share to 0.
+
+**Wheels torn off** (#1403): `set_wheel_strength(c, k, newtons)` gives a
+corner's links and upright the force they carry before they fail. Each
+step's contacts on the chassis load them by the force it takes to stop the
+wheel with the chassis (its mass times the change of velocity the push and
+turn give the chassis at the wheel, over the step) and by a blow within the
+wheel's reach. Where the chassis's crush structure still crushes, the push is
+no more than its force there: the chassis slows over its crush. Spent, at
+its rigid stop, the push is whole. Past the strength the wheel is torn off:
+its corner gives nothing more (`vehicle.set_wheel_off`, saved with the
+car's state), the wheel object leaves as a body with the corner's mass,
+its mesh's hull (a tyre's without one) and a tyre's material (the tyre
+model's peak grip, a bounce of 0.5), set clear of the road it stood
+squeezed into, at its hub's velocity and spin as the tearing step ended
+(its links held through that step), and the game is told (`on_wheel_off`).
+A chassis that carried the wheel's mass loses it, its centre and inertia
+with it. `tests/test_car_tear.ae`: the GT with 0.6 m of crush at 300 kN
+then its rigid cell, links at 60 kN: into a wall at 200 km/h the links see
+450 kN and all four wheels leave, the chassis 80 kg lighter, the wheels on
+toward the wall at 2.3 m/s at most (55.2 given the chassis's velocity from
+before the blow), up at 2.4 m/s at most (9.9 started in the road), and
+bouncing; at 40 km/h they see 7.8 kN and hold.
 
 Held to numbers (`tests/test_vehicle_damage.ae`, `test_car_crash.ae`):
 - a degree of toe on both fronts turns the car as half a degree of steer
@@ -661,6 +686,20 @@ crumple.on_crush(c, heard, game)            // each press: what struck, where, h
   `(1 - v0²/v²)` of it, is spent crushing, and between two crumpling bodies
   shared as two crush structures in series share it, the softer taking the
   more. The crush is that energy over the crush force: `depth = E / F`.
+- **How far it gives** (#1400): a crash structure is specified by its force
+  over its crush. `set_crush_length(c, length, behind)` crushes `length`
+  metres at the crush force, then gives at `behind` newtons, the stiffer
+  member it is mounted on (a car's survival cell), so a fast crash's rest
+  buys little more depth; `behind` of 0 is a rigid stop, crushed to its
+  length and no further, the rest of the crash left to the contact;
+  `set_curve(c, depths, forces, n)` takes a whole
+  piecewise force-deflection curve (Kamal's lumped model). A press goes on
+  along the curve from the crush already taken at its spot, kept in the
+  body's own space (`crushed_at`): the depth whose integral of the curve is
+  the energy (`crush_by`). Its spots go with a game's save beside
+  `dent.save` (`crumple.save`, `load`, `reset` to repair). With neither, the crush force holds at every
+  depth, and a formula car into a wall at 200 km/h dented 4.6 m, past its
+  tail.
 - **How wide, and how shaped**: the other body's surface at the contact
   (`physics.surface_radius`: a pole's thickness, a ball's radius, a wall's
   breadth) and the panel's own radius (`set_radius`, each part's bounding
@@ -685,7 +724,9 @@ nothing moves. A pole presses SHARP and narrow, reaching 324 vertices, a
 wall FLAT and broad, 629, for the same crash's energy. The game hears each
 press at the middle of the box's front. Two equal boxes met head on dent
 equally, each as deep as its force says. The same crash twice is the same
-mesh to the bit. A crash's press, from the contact to the dent with the
+mesh to the bit. At 40 m/s on 150 kN for 0.6 m, then 1.5 MN behind it,
+the box crushes 1.09 m against the curve's 1.07 (E / F alone says 5.3 m,
+past the box's own length). A crash's press, from the contact to the dent with the
 state built, takes 0.2 to 0.7 ms on 1734 vertices (M1 Pro), an event's
 time: the normals around it read the moved corners from the mesh, where
 the press has put them, rather than working out each one's folds again
@@ -723,6 +764,25 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
   share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
   takes most of it. A mount whose share is past what it has left lets go;
   one that holds is loosened by half its share, so blows add up.
+- **Its own weight** (#1404): a contact on the body closing past the
+  crumple's yield changes the body's velocity at the part's centre, and
+  its mounts must give the part's mass times that over the step to keep it
+  with the body, shared by nearness as a blow's push is. While the body's
+  crush structure still crushes at the contact the push is no more than
+  its force there: the body slows over its crush. A pull held through a
+  crush's steps breaks a mount past what it has left and loosens nothing,
+  and a body at rest loads nothing. So an engine, a gearbox, a battery is
+  torn loose when its body is stopped under it hard enough:
+  `tests/test_breakoff.ae`'s 150 kg engine on four 40 kN mounts, the car
+  into a wall with 0.6 m of crush at 400 kN then rigid, lets go at 200
+  km/h and holds at 40.
+- **Parts on parts** (#1404): `part_on(b, o, mass, holder)` mounts a part
+  on another (its model a child of the holder's): a rear wing on the
+  gearbox, a gearbox on the engine. Rigid with the body while its holder
+  is; when the holder hangs it goes with it, a rigid part of the holder's
+  own body (a breakoff of the holder's, heard by the same listeners), so
+  the car loses both masses and the holder's body weighs both, and a blow
+  on the wing later tears it off the flying gearbox.
 - **Hanging**: once a mount lets go, the part is a body of its own, as the
   body's material at its place was moving, held at each mount still holding
   by a ball joint: one and it dangles, two and it swings about the line

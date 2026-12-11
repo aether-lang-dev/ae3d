@@ -14,9 +14,10 @@ struct ae_Params {
     packed_float3 flat_colour;
     float overcast;
     packed_float3 overcast_colour;
+    float sun_radius;
     float cloud_cover;
+    char ae_pad3[4];
     float2 screen_size;
-    char ae_pad3[8];
 };
 static_assert(sizeof(ae_Params) == 112, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, kind) == 0, "ae_Params.kind: std140");
@@ -27,8 +28,9 @@ static_assert(__builtin_offsetof(ae_Params, turbidity) == 60, "ae_Params.turbidi
 static_assert(__builtin_offsetof(ae_Params, flat_colour) == 64, "ae_Params.flat_colour: std140");
 static_assert(__builtin_offsetof(ae_Params, overcast) == 76, "ae_Params.overcast: std140");
 static_assert(__builtin_offsetof(ae_Params, overcast_colour) == 80, "ae_Params.overcast_colour: std140");
-static_assert(__builtin_offsetof(ae_Params, cloud_cover) == 92, "ae_Params.cloud_cover: std140");
-static_assert(__builtin_offsetof(ae_Params, screen_size) == 96, "ae_Params.screen_size: std140");
+static_assert(__builtin_offsetof(ae_Params, sun_radius) == 92, "ae_Params.sun_radius: std140");
+static_assert(__builtin_offsetof(ae_Params, cloud_cover) == 96, "ae_Params.cloud_cover: std140");
+static_assert(__builtin_offsetof(ae_Params, screen_size) == 104, "ae_Params.screen_size: std140");
 
 struct ae_sky_in {
     float4 ae_frag_coord [[position]];
@@ -106,23 +108,17 @@ static float3 ae3d_shaders_skydome_daylight(float3 dir_in, float3 sun, float tur
     return max(lin, float3(0.0)) * (2.0e-5 * below);
 }
 
-static float3 ae3d_shaders_skydome_procedural_sky(float3 dir, float3 sun, float3 sun_colour, float turbidity, bool discs) {
+static float3 ae3d_shaders_skydome_procedural_sky(float3 dir, float3 sun, float3 sun_colour, float turbidity) {
     float3 dusk = ae3d_shaders_skydome_dusk_sky(dir, sun, sun_colour);
     float day_share = smoothstep(0.0, 0.25, sun.y);
     float3 sky_colour = dusk;
     if (day_share > 0.0) {
         sky_colour = mix(dusk, ae3d_shaders_skydome_shown_of(ae3d_shaders_skydome_daylight(dir, sun, turbidity)), day_share);
     }
-    if (discs) {
-        float cos_angle = dot(dir, sun);
-        float day = smoothstep(-0.14, 0.06, sun.y);
-        float disc = smoothstep(0.9993, 0.9997, cos_angle);
-        sky_colour = sky_colour + sun_colour * disc * (0.6 + 1.4 * day);
-    }
     return sky_colour;
 }
 
-static float3 ae3d_shaders_skydome_night_sky(float3 dir, float3 moon, float night, bool discs) {
+static float3 ae3d_shaders_skydome_night_sky(float3 dir, float3 moon, float night) {
     if (night <= 0.0 || dir.y <= 0.0) {
         return float3(0.0);
     }
@@ -137,15 +133,12 @@ static float3 ae3d_shaders_skydome_night_sky(float3 dir, float3 moon, float nigh
     }
     if (moon.y > 0.0) {
         float c = dot(dir, moon);
-        if (discs) {
-            add = add + float3(0.82, 0.86, 0.95) * smoothstep(0.99955, 0.99975, c) * 1.4;
-        }
         add = add + float3(0.30, 0.34, 0.45) * pow(max(c, 0.0), 60.0) * 0.18;
     }
     return add * night;
 }
 
-static float3 ae3d_shaders_skydome_sky_at(float3 dir, texture2d<float> skybox, sampler ae_smp_skybox, int kind, float3 sky_sun, float3 cloud_sun, float3 cloud_sun_colour, float turbidity, float3 flat_colour, float overcast, float3 overcast_colour, bool discs) {
+static float3 ae3d_shaders_skydome_sky_at(float3 dir, texture2d<float> skybox, sampler ae_smp_skybox, int kind, float3 sky_sun, float3 cloud_sun, float3 cloud_sun_colour, float turbidity, float3 flat_colour, float overcast, float3 overcast_colour) {
     float theta = atan2(dir.z, dir.x);
     float phi = asin(dir.y);
     float u = (theta + 3.14159265) / 6.28318531;
@@ -153,9 +146,9 @@ static float3 ae3d_shaders_skydome_sky_at(float3 dir, texture2d<float> skybox, s
     float3 sky_colour = skybox.sample(ae_smp_skybox, float2(u, v), level(0.0)).rgb;
     if (kind == 1) {
         float3 hour_sun = normalize(sky_sun);
-        sky_colour = ae3d_shaders_skydome_procedural_sky(dir, hour_sun, cloud_sun_colour, turbidity, discs);
+        sky_colour = ae3d_shaders_skydome_procedural_sky(dir, hour_sun, cloud_sun_colour, turbidity);
         float night = 1.0 - smoothstep(-0.14, -0.02, hour_sun.y);
-        sky_colour = sky_colour + ae3d_shaders_skydome_night_sky(dir, normalize(cloud_sun), night, discs);
+        sky_colour = sky_colour + ae3d_shaders_skydome_night_sky(dir, normalize(cloud_sun), night);
     }
     if (kind == 2) {
         sky_colour = flat_colour;
@@ -169,6 +162,39 @@ static float3 ae3d_shaders_skydome_sky_at(float3 dir, texture2d<float> skybox, s
         sky_colour = mix(sky_colour, overcast_colour * (0.35 + 0.65 * luma), clamp(overcast, 0.0, 1.0));
     }
     return sky_colour;
+}
+
+static float3 ae3d_shaders_skydome_disc_radiance(float3 dir, float3 centre, float radius, float3 irradiance, float limb) {
+    if (radius <= 0.0) {
+        return float3(0.0);
+    }
+    float x = length(dir - centre) / radius;
+    if (x >= 1.02) {
+        return float3(0.0);
+    }
+    float mu = sqrt(max(1.0 - x * x, 0.0));
+    float shade = (1.0 - limb * (1.0 - mu)) / (1.0 - limb / 3.0);
+    float edge = 1.0 - smoothstep(0.98, 1.02, x);
+    float3 l = irradiance / (3.14159265 * radius * radius);
+    float peak = max(l.x, max(l.y, l.z));
+    if (peak > 512.0) {
+        l = l * (512.0 / peak);
+    }
+    return l * (shade * edge);
+}
+
+static float3 ae3d_shaders_skydome_sky_discs(float3 dir, int kind, float3 sky_sun, float3 cloud_sun, float3 cloud_sun_colour, float overcast, float sun_radius) {
+    if (kind != 1) {
+        return float3(0.0);
+    }
+    float3 hour_sun = normalize(sky_sun);
+    float night = 1.0 - smoothstep(-0.14, -0.02, hour_sun.y);
+    float3 add = ae3d_shaders_skydome_disc_radiance(dir, hour_sun, sun_radius, cloud_sun_colour, 0.6);
+    float3 moon = normalize(cloud_sun);
+    if (night > 0.0 && moon.y > 0.0) {
+        add = add + ae3d_shaders_skydome_disc_radiance(dir, moon, 0.00452, cloud_sun_colour, 0.0) * night;
+    }
+    return add * (1.0 - clamp(overcast, 0.0, 1.0));
 }
 
 static float ae3d_shaders_skydome_aces_inverse(float y_in) {
@@ -214,15 +240,17 @@ fragment ae_sky_frag_out ae_sky_fragment(
     constant packed_float3& flat_colour = ae_params.flat_colour;
     constant float& overcast = ae_params.overcast;
     constant packed_float3& overcast_colour = ae_params.overcast_colour;
+    constant float& sun_radius = ae_params.sun_radius;
     constant float& cloud_cover = ae_params.cloud_cover;
     constant float2& screen_size = ae_params.screen_size;
     float3 dir = normalize(tex_coords);
-    float3 sky_colour = ae3d_shaders_skydome_sky_at(dir, skybox, ae_smp_skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour, true);
+    float3 sky_colour = ae3d_shaders_skydome_sky_at(dir, skybox, ae_smp_skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
+    float3 discs = ae3d_shaders_skydome_sky_discs(dir, kind, sky_sun, cloud_sun, cloud_sun_colour, overcast, sun_radius);
     float4 clouds = float4(0.0);
     if (cloud_cover > 0.0) {
         clouds = cloud_buffer.sample(ae_smp_cloud_buffer, (ae_frag_coord.xy / screen_size));
     }
-    ae_out.out_colour = float4(ae3d_shaders_skydome_display_radiance(sky_colour) * (1.0 - clouds.w) + clouds.rgb, 1.0);
+    ae_out.out_colour = float4((ae3d_shaders_skydome_display_radiance(sky_colour) + discs) * (1.0 - clouds.w) + clouds.rgb, 1.0);
     ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, float2(0.0)), 0.0, 0.0);
     return ae_out;
 }

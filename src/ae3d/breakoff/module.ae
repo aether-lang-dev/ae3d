@@ -27,6 +27,17 @@
 // pulled past the mount's strength lets go (the solver's joint events):
 // the second blow, the road dragging at it.
 //
+// And a part is loaded by its own mass (#1404): a contact on the body
+// closing past the crumple's yield changes the body's velocity at the
+// part's centre of mass by dv (its push and its turn, J/M + I^-1 (r x J)
+// x r'), and the part's mounts must give m dv / dt to keep it with the
+// body, shared by how near each is to that centre, 1 / (d + 1 cm). Where
+// the body's crush structure still crushes at the contact the push is no
+// more than its force there (crumple.force_at): the body slows over its
+// crush, not in the solver's step. So an engine on its mounts, a gearbox
+// on the tub, is torn loose when the tub is stopped under it hard enough,
+// as a struck panel is torn by the blow on it.
+//
 // Every change to the world -- a collider off the body, a new body, a joint
 // gone -- is made in the step's `before`, from what the last step's crushes
 // and joints asked, so nothing changes under the contacts being told.
@@ -37,6 +48,7 @@
 
 import std.list
 import std.heap
+import aephysics.math
 import aephysics.dynamics
 import ae3d.core
 import ae3d.behaviour
@@ -47,7 +59,7 @@ import ae3d.crumple (Crumple, Crush)
 
 exports (
     Breakoff, Part, Mount, Breaking, KIND_BREAKOFF, KIND_BREAKOFF_PART, RIGID, HANGING, FREE,
-    attach, of, part, mount, on_break, set_debris,
+    attach, of, part, part_on, mount, on_break, set_debris,
     part_state, held, mount_count, mount_held, mount_left, part_object, part_count, debris_count, breaks,
     share
 )
@@ -101,6 +113,7 @@ struct Part {
     own: *Crumple                  // its own, once it hangs
     marker: *Component             // on its object once it hangs: told when the object goes
     gone: bool                     // its object went (the game destroyed it)
+    holder: ptr                    // *Part it is mounted on (part_on), or null: the body
 }
 
 struct Listener {
@@ -119,6 +132,7 @@ struct Breakoff {
     debris_max: int
     debris_distance: float
     breaks: int
+    step_s: float                  // s, the step's length
 }
 
 extern sqrt(x: float) -> float
@@ -145,6 +159,9 @@ attach(body: *GameObject) -> *Breakoff {
     physics.physics_add_step_hook(b.physics as *Physics, stepping, stepped, physics_gone, b as ptr)
     k = behaviour.component_new("Breakoff", KIND_BREAKOFF, b as ptr)
     k.dispose = released
+    k.on_collision_enter = body_hit
+    k.on_collision_stay = body_hit
+    physics.rigidbody_enable_hit_events(rb, true)
     behaviour.object_add_component(body, k)
     return b
 }
@@ -205,6 +222,61 @@ part(b: *Breakoff, o: *GameObject, mass: float) -> *Part {
     list.add_raw(b.parts, p as ptr)
     crumple.add_part(b.crumple, m)
     return p
+}
+
+// `o` a part of `mass` kg mounted on part `holder` (its model a child of
+// the holder's), not on the body (#1404): a rear wing on the gearbox, a
+// gearbox on the engine. Rigid with the body while the holder is; when the
+// holder hangs, it goes with it, a rigid part of the holder's own body
+// (a breakoff of the holder's, heard by the same listeners), its mounts on
+// the holder from then on, so a wing can come off a gearbox flying free.
+part_on(b: *Breakoff, o: *GameObject, mass: float, holder: *Part) -> *Part {
+    p = part(b, o, mass)
+    if p != null { p.holder = holder as ptr }
+    return p
+}
+
+// Parts held by `p`, rigid on the body: carried onto p's own body now it
+// hangs (part_on).
+carry(b: *Breakoff, p: *Part) {
+    b2 = null as *Breakoff
+    i = 0
+    while i < list.size(b.parts) {
+        q = list.get_raw(b.parts, i) as *Part
+        if q.holder == p as ptr && q.state == RIGID {
+            if b2 == null {
+                b2 = attach(p.object)
+                if b2 == null { return }
+                b2.debris_max = b.debris_max
+                b2.debris_distance = b.debris_distance
+                k = 0
+                while k < list.size(b.heard) {
+                    l = list.get_raw(b.heard, k) as *Listener
+                    on_break(b2, l.heard, l.state)
+                    k = k + 1
+                }
+            }
+            physics.collider_remove(b.object, q.shape)
+            crumple.remove_part(b.crumple, q.model)
+            position, rotation = in_body(b2, q.model)
+            h = physics.hull_of_mesh_placed(q.model.mesh, q.model.world_scale, position, rotation)
+            rb = physics.rigidbody_of(p.object)
+            q.shape = physics.hull_collider(p.object, h, physics.material(rb.friction, rb.restitution), q.mass / physics.hull_volume(h))
+            crumple.add_part(b2.crumple, q.model)
+            q.b = b2 as ptr
+            q.holder = null
+            // Mounts the same step asked to let go are let go from there.
+            k = 0
+            while k < list.size(q.mounts) {
+                if (list.get_raw(q.mounts, k) as *Mount).asked { b2.asked = b2.asked + 1 }
+                k = k + 1
+            }
+            list.add_raw(b2.parts, q as ptr)
+            list.remove(b.parts, i)
+        } else {
+            i = i + 1
+        }
+    }
 }
 
 // The part's place in the body's frame: where the body's shapes are.
@@ -313,6 +385,59 @@ take(b: *Breakoff, p: *Part, c: *Crush) {
     }
 }
 
+// A contact on the body closing past the crumple's yield: each rigid part's
+// mounts loaded by what keeping the part with the body takes (see the head
+// of this file).
+body_hit(state: ptr, o: *GameObject, hit: *Collision) {
+    b = state as *Breakoff
+    if hit.impulse <= 0.0 || b.step_s <= 0.0 || hit.speed <= crumple.yield_speed(b.crumple) { return }
+    body = physics.rigidbody_body(physics.rigidbody_of(o))
+    mass = dynamics.body_get_mass(body)
+    if mass <= 0.0 { return }
+    push = core.v3_normalize(hit.normal)
+    impulse = hit.impulse
+    gives = crumple.force_at(b.crumple, crumple.crushed_at(b.crumple, hit.centre, core.v3_mul(push, 0.0 - 1.0)))
+    if gives * b.step_s < impulse { impulse = gives * b.step_s }
+    j = core.v3_mul(push, 0.0 - impulse)
+    centre = dynamics.body_get_world_center(body)
+    turned = math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(body), core.v3_cross(core.v3_sub(hit.centre, centre), j))
+    i = 0
+    while i < list.size(b.parts) {
+        p = list.get_raw(b.parts, i) as *Part
+        if p.state == RIGID && p.held > 0 {
+            core.model_sync_transform(p.model)
+            core.model_recalculate_bounds(p.model)
+            at = p.model.bounding_center
+            dv = core.v3_add(core.v3_mul(j, 1.0 / mass), core.v3_cross(turned, core.v3_sub(at, centre)))
+            pulled(b, p, at, p.mass * core.v3_len(dv) / b.step_s)
+        }
+        i = i + 1
+    }
+}
+
+// Part `p` pulled at `at` (its centre) with `force` newtons: its mounts
+// still holding share it by how near each is, as a blow's push is (take),
+// and one past what it has left lets go.
+pulled(b: *Breakoff, p: *Part, at: Vec3, force: float) {
+    total = 0.0
+    k = 0
+    while k < list.size(p.mounts) {
+        t = list.get_raw(p.mounts, k) as *Mount
+        if t.held && !t.asked { total = total + 1.0 / (core.v3_distance(at, mount_point(p, t)) + NEAR) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.mounts) {
+        t = list.get_raw(p.mounts, k) as *Mount
+        if t.held && !t.asked {
+            // A pull held through the steps of a crush is a load, not a
+            // blow: it loosens nothing, and breaks what it passes.
+            if force * share(core.v3_distance(at, mount_point(p, t)), total) > t.left { ask(b, t) }
+        }
+        k = k + 1
+    }
+}
+
 // A blow on a hanging part: its mounts still holding take it.
 crushed_part(state: ptr, c: *Crush) {
     p = state as *Part
@@ -330,15 +455,24 @@ ask(b: *Breakoff, t: *Mount) {
 // What the last step asked, made: mounts let go, parts hung and freed.
 stepping(state: ptr, step: float) {
     b = state as *Breakoff
+    b.step_s = step
     forget_gone(b)
     if b.asked == 0 { return }
     b.asked = 0
+    // Over a copy: a part let go carries what it holds off the list (carry).
+    them = list.new()
     i = 0
     while i < list.size(b.parts) {
-        p = list.get_raw(b.parts, i) as *Part
-        if p.state != FREE { let_go(b, p) }
+        list.add_raw(them, list.get_raw(b.parts, i))
         i = i + 1
     }
+    i = 0
+    while i < list.size(them) {
+        p = list.get_raw(them, i) as *Part
+        if p.b == b as ptr && p.state != FREE { let_go(b, p) }
+        i = i + 1
+    }
+    list.free(them)
 }
 
 // The part's asked mounts let go: a rigid part hangs from the rest, a
@@ -419,6 +553,8 @@ hang(b: *Breakoff, p: *Part) {
     behaviour.object_add_component(p.object, k0)
     p.marker = k0
     p.state = HANGING
+    // What it holds goes with it (part_on).
+    carry(b, p)
     k = 0
     while k < list.size(p.mounts) {
         t = list.get_raw(p.mounts, k) as *Mount
