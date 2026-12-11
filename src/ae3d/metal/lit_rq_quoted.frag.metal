@@ -2414,8 +2414,8 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             shaded_back = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(-Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
         }
     }
-    bool traced = world.rays == 1 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
-    if (traced && shading.shadows != 0) {
+    bool traced = world.rays != 0 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
+    if (traced && world.rays == 1 && shading.shadows != 0) {
         shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal, scene, cuts, FragPos, world, shading, eye, ae_frag_coord));
         if (material.diffuse_transmission.w > 0.0) {
             shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal, scene, cuts, FragPos, world, shading, eye, ae_frag_coord));
@@ -2468,7 +2468,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, float3(0.333)) > 0.002) {
                 shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
             }
-            if (traced && shading.shadows != 0) {
+            if (traced && world.rays == 1 && shading.shadows != 0) {
                 if (dot(lit, float3(0.333)) > 0.002) {
                     shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, cuts, Normal, FragPos, world, eye, shading, ae_frag_coord);
                 } else {

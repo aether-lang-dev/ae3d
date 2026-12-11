@@ -974,7 +974,10 @@ binding 5 of the world's set): each cut triangle's UVs, and the
 texture's coverage packed one bit a texel at the mip level nearest
 512 (`vktexture`), so no texture binding is added to a shader already
 at Metal's sixteen. Shadows switched off on the backend cast none by
-ray either, as by map. `tests/test_alpha_mask` holds the rays' cut
+ray either, as by map; the sky's occlusion by ray is not a shadow and
+still traces, as the screen-space pass it stands in for draws with the
+shadows off (the scene block's `rays` is 2 then: occlusion alone).
+`tests/test_ray_occlusion` runs with the shadows off. `tests/test_alpha_mask` holds the rays' cut
 shadow to half the whole card's, as the map's is.
 The probes' rays (`ae3d.vkddgi`) read the same table (binding 11 of
 their set), so a hedge of leaf cards lets the sky's light and its bounces
