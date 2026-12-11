@@ -57,6 +57,7 @@ fall where it is.
 |---|---|
 | `rigidbody(o, DYNAMIC \| KINEMATIC \| STATIC)` | the component; a collider on an object without one makes a static body |
 | `box_collider`, `sphere_collider`, `capsule_collider` | shapes about the object's origin, with a `material(friction, restitution)` and a density |
+| `compliant(m, stiffness, ratio, mass)` | material `m` made to give like a spring of `stiffness` N/m damped at `ratio`, for a body of `mass` kg against it (for two moving bodies, their reduced mass): a tyre wall, foam, a mattress (#1440). `test_contacts`: a 600 kg car at 10 m/s into `compliant(m, 140000.0, 0.7, 600.0)` goes 0.281 m in at 20.1 g, where the spring and damper give 0.30 m and 21.8 g; rigid, 61.6 g in a step |
 | `cylinder_collider(o, center1, center2, radius, m)` | a round cylinder between its caps' centres: a wheel or a barrel rolls on it, its contact under its axis, where a hull of its section spun fast strikes the ground with each corner |
 | `hull_collider(o, hull, m)`, `convex_collider_of_model(o, m)` | a convex hull, or the hull of the object's own mesh at the model's scale |
 | `mesh_collider(o, mesh, m)`, `mesh_collider_of_model(o, m)` | the object's triangles themselves, for ground and buildings |

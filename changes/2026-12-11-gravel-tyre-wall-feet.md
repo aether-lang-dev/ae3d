@@ -1,0 +1,48 @@
+### Gravel beds, tyre walls, a stand step that keeps up, a toe lock on the bent tip, kinds kept across a clear
+
+- **Gravel drag (#1439):** `vehicle.set_surface_drag(car, material, share)`
+  pushes a share of each wheel's load against its travel on that ground,
+  on top of the tyre's rolling resistance. A 0.5 m bed of 16 to 32 mm
+  gravel slows a coasting car at 0.205 to 0.294 g (Ambroz, Trajkovski and
+  Kunc, Sustainability 2020): with the road's rolling and the air taken
+  off, a drag of 0.17 to 0.26. The drag slows the wheels' spin too, so the
+  car slows by its mass over its mass and the wheels' I / r^2: in
+  `test_vehicle_damage` a drag of 0.17 adds 0.1586 g against the 0.1584 g
+  that gives. `surface_grip` and `surface_drag` read a ground's values.
+- **Compliant contacts (#1440):** `physics.compliant(material, stiffness,
+  ratio, mass)` makes a surface give like a spring of `stiffness` N/m
+  damped at `ratio`, for a body of `mass` against it (two moving bodies:
+  their reduced mass). aephysics 07b1240 (aephysics#321) makes a
+  compliant contact one spring on the bodies' mass and stops it braking a
+  body before it touches. In `test_contacts` a 600 kg car at 10 m/s into
+  a tyre wall of 140 kN/m damped at 0.7 goes 0.281 m in at 20.1 g; the
+  spring and damper give 0.30 m and 21.8 g. Rigid, it stops in a step at
+  61.6 g.
+- **Kinds kept across a clear (#1441):** `component.kinds_clear()` freed
+  the kinds engine (Environment, Rendering) and components (Transform,
+  Renderer, Light and the rest) keep, and an engine made after it used
+  them freed: `test_contacts` crashed 17 of 20 runs. `component.clears()`
+  counts the clears, and both register their kinds again when it moves.
+- **A stand step keeps up with its clip (#1171, part):** a stand step
+  chasing where the clip has the foot went no faster than its toe's
+  `TURN_TOE_SPEED` (1.4 m/s) over the ground, so a foot the clip carried
+  faster fell behind and caught up in a pop. It now goes as fast as the
+  clip's own foot plus that. Over 602 knockdown landings (library off),
+  get-ups whose fastest joint passes the clip's own went 30 to 19, the
+  walk-on's worst 38.0 to 35.3 rad/s; seed 76's foot 31.0 to 19.3.
+- **A toe lock on the bent tip (#1436):** as a lock went from the heel to
+  the toe's tip, it took the tip where the take had it, straight. With the
+  toes bent up by `toes_flat`, the drawn tip lies back from there by
+  h (1 - cos b) + v sin b. The lock is now set on the drawn tip, and walk
+  16 of `test_feet_edges` slides its toe 0.62 mm.
+- **A slab's side seen in time (#1051, part):** a swing read the faces
+  ahead of its toe at 2 and 8 cm over it, both under the plaza slab's 8 cm
+  gap, so it met the side 0.2 m out and was carried up 18 cm over the last
+  frames, a calf at 31.5 rad/s. It now reads every 6 cm up to a step's
+  height, and a solid whose underside is over the foot's top (its ankle
+  over its toe) is one the foot goes under, not a step: onto the slab
+  18.8 rad/s (the open floor's 17.4), `test_feet_edges` walk 17 onto the
+  ramp from its side 28.4 to 13.5, and the walk beside the ramp's raised
+  side unchanged at 24.0. The slab test's walk onto the slab now runs by
+  default.
+- **aephysics** 6441dea.
