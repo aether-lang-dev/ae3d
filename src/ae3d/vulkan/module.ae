@@ -30,6 +30,7 @@ import ae3d.vktexture
 import ae3d.vkmesh
 import ae3d.vkdevice
 import ae3d.vkrays
+import ae3d.vkcuts
 import ae3d.vkmorph
 import ae3d.morph
 import ae3d.vkddgi
@@ -54,7 +55,7 @@ import ae3d.lampshadows
 
 exports (
     VKRenderer,
-    renderer_new, renderer_free, renderer_serial, backend,
+    renderer_new, renderer_free, renderer_serial, backend, start_clock, pipeline_cache_path, pipeline_cache_loaded,
     available, device_name, last_error, set_native_window, native_window_kind,
     VKTarget, target_create, target_wrap, target_destroy, target_image, target_width, target_height, target_pixels,
     renderer_set_target, renderer_wait, device_handle, physical_handle, instance_handle, queue_family, TARGET_FORMAT, TARGET_LAYOUT,
@@ -64,7 +65,7 @@ exports (
     renderer_set_normal_strength, renderer_set_anisotropy, renderer_set_ground_bounce, renderer_set_haze, renderer_set_occlusion_strength, renderer_set_capture_channel, renderer_set_wetness, renderer_set_frame_exposure, renderer_set_meter, renderer_meter, renderer_material_texture_size,
     renderer_grade_new, renderer_set_grade, renderer_load_texture, renderer_release_texture, renderer_texture_count, renderer_sample_count, renderer_set_post,
     renderer_set_bloom_intensity, renderer_bloom_intensity, renderer_sky_irradiance,
-    renderer_set_shadows, renderer_shadows, renderer_set_ssr, renderer_ssr, renderer_set_ssr_params, renderer_ssr_road_height, renderer_ssr_strength, renderer_set_taa, renderer_taa, renderer_set_upscaler, renderer_upscaler, renderer_set_screen_pass, renderer_set_screen_pass_rect, renderer_set_screen_pass_stage, renderer_screen_draw, renderer_clear_screen_draws, renderer_canvas_new, renderer_canvas_free, renderer_canvas_begin, renderer_canvas_draw, renderer_canvas_show, renderer_mesh_new, renderer_mesh_free, renderer_texture_new, renderer_texture_free, renderer_texture_update, renderer_upscale_targets, renderer_upscale_sharpness, renderer_set_dof, renderer_dof, renderer_set_motion_blur, renderer_motion_blur, renderer_set_environment, renderer_set_environment_look, renderer_environment, request_dlss, dlss_available, renderer_set_dlss, renderer_dlss, set_samples, renderer_ray_query, renderer_set_ray_shadows, renderer_ray_shadows, renderer_set_gi, renderer_gi, renderer_set_clusters, renderer_clusters, renderer_cut_census, renderer_set_gi_probes, renderer_indirect_irradiance, renderer_gi_census, renderer_set_sun_size, renderer_sun_size, renderer_set_ray_occlusion, renderer_ray_occlusion, renderer_set_lamp_size, renderer_set_ray_budget, renderer_ray_budget, renderer_ray_figures, renderer_ray_reach, renderer_set_ray_skinned, renderer_ray_skinned, renderer_map_drawn, renderer_add_light, renderer_remove_light,
+    renderer_set_shadows, renderer_shadows, renderer_set_ssr, renderer_ssr, renderer_set_ssr_params, renderer_ssr_road_height, renderer_ssr_strength, renderer_set_taa, renderer_taa, renderer_set_upscaler, renderer_upscaler, renderer_set_screen_pass, renderer_set_screen_pass_rect, renderer_set_screen_pass_stage, renderer_screen_draw, renderer_clear_screen_draws, renderer_canvas_new, renderer_canvas_free, renderer_canvas_begin, renderer_canvas_draw, renderer_canvas_show, renderer_mesh_new, renderer_mesh_free, renderer_texture_new, renderer_texture_free, renderer_texture_update, renderer_upscale_targets, renderer_upscale_sharpness, renderer_set_dof, renderer_dof, renderer_set_motion_blur, renderer_motion_blur, renderer_set_environment, renderer_set_environment_look, renderer_environment, request_dlss, dlss_available, renderer_set_dlss, renderer_dlss, set_samples, renderer_ray_query, renderer_set_ray_shadows, renderer_ray_shadows, renderer_set_gi, renderer_gi, renderer_set_clusters, renderer_clusters, renderer_cut_census, renderer_set_gi_probes, renderer_indirect_irradiance, renderer_gi_census, renderer_set_sun_size, renderer_sun_size, renderer_sun_rays, renderer_set_ray_occlusion, renderer_ray_occlusion, renderer_set_lamp_size, renderer_set_ray_budget, renderer_ray_budget, renderer_ray_figures, renderer_ray_reach, renderer_set_ray_skinned, renderer_ray_skinned, renderer_map_drawn, renderer_add_light, renderer_remove_light,
     renderer_set_fog, renderer_fog, renderer_set_volumetric_fog, renderer_volumetric_fog, renderer_set_decals, renderer_set_clouds, renderer_set_sky_overcast, renderer_set_sky_turbidity, renderer_set_sky_sun, renderer_set_shadow_distance, renderer_shadow_distance, set_present, present_name,
     renderer_set_ssao, renderer_ssao,
     skybox_create, skybox_free,
@@ -991,6 +992,17 @@ dlss_available() -> bool { return vkframe.dlss_available() }
 // and, later, occlusion and reflections by ray are built on.
 renderer_ray_query(r: *VKRenderer) -> bool { return vkrays.query() }
 
+// The sun's rays a pixel a frame for a soft sun (#1430): one where a
+// temporal pass (TAA or DLSS) averages the frames, each frame's ray turned
+// across the sun's disc, as UE5 traces a directional light's source angle
+// and leaves the rest to its denoiser; four where nothing averages them.
+sun_rays() -> int {
+    if vkframe.taa() || vkframe.dlss() != 0 { return 1 }
+    return 4
+}
+
+renderer_sun_rays(r: *VKRenderer) -> int { return sun_rays() }
+
 // Shadows by ray: a ray from every lit surface toward the sun through
 // the scene's acceleration structure, built each frame from the models
 // that cast -- exact at any distance, with no map's texel to fit the
@@ -1554,11 +1566,16 @@ reserve_ray_scene(r: *VKRenderer) {
 build_ray_scene(r: *VKRenderer) {
     // Not traced this frame: the slot still has a structure, empty if it
     // never had another, for the pipelines' binding.
+    // The cut-outs' table is bound wherever the scene's pipelines trace,
+    // whether or not this frame does: an empty one when it does not.
+    vkcuts.begin()
     if !vkrays.traced() {
         vkrays.empty()
+        _e = vkcuts.upload()
         return
     }
     count = list.size(r.models)
+    cut_index = 0
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
@@ -1569,6 +1586,20 @@ build_ray_scene(r: *VKRenderer) {
             if vkrays.probes() {
                 record = probe_record(m, vkmesh.vertex_address(m.vbo), vkmesh.index_address(m.vbo), vkmesh.STRIDE / 4)
             }
+            // A cut-out surface: not opaque in the structure, and its
+            // triangles in the cut-outs' table at its custom index -- the
+            // probes' record where they are on, else its own (#1421).
+            if (mask & vkrays.RAY_SHADOW) != 0 {
+                cut = cut_surface(r, m)
+                if cut >= 0 {
+                    if !vkrays.probes() {
+                        record = cut_index
+                        cut_index = cut_index + 1
+                    }
+                    vkcuts.entry(record, cut)
+                    mask = mask | vkrays.RAY_CUT
+                }
+            }
             if m.is_instanced && core.model_instance_count(m) > 0 {
                 vkrays.add(vkmesh.blas_address(m.vbo), geometry.inst_matrix_data(m.instances), core.model_instance_count(m), mask, record)
             } else if !m.is_instanced {
@@ -1578,8 +1609,58 @@ build_ray_scene(r: *VKRenderer) {
         i = i + 1
     }
     pose_skinned(r)
+    _u = vkcuts.upload()
     // Nothing traced in view this frame: an empty structure all the same.
     if !vkrays.build() { vkrays.empty() }
+}
+
+// A model's cut-out surface in the cut-outs' table (ae3d.vkcuts): its
+// triangles' UVs and each its group's cover, made the first time the mesh is
+// seen with these textures; -1 when none of its groups is cut (an
+// alpha-tested material whose colour has a cover: vktexture's cutout
+// textures).
+cut_surface(r: *VKRenderer, m: *Model) -> int {
+    if m.mesh == null { return 0 - 1 }
+    groups = core.model_group_count(m)
+    n = groups
+    if n == 0 { n = 1 }
+    firsts = calloc(n, 4) as int[]
+    counts = calloc(n, 4) as int[]
+    textures = calloc(n, 4) as int[]
+    key = 17
+    any = false
+    g = 0
+    while g < n {
+        material = m.material
+        if groups == 0 {
+            firsts[g] = 0
+            counts[g] = geometry.mesh_index_count(m.mesh)
+        } else {
+            group = core.model_group(m, g)
+            material = level_material(m, null, group)
+            firsts[g] = group.index_start
+            counts[g] = group.index_count
+        }
+        textures[g] = 0
+        if material != null && material.cutout > 0.0 {
+            handle = texture_for(r, material)
+            if handle != 0 && vktexture.cover_of(handle) != null {
+                textures[g] = handle
+                any = true
+            }
+        }
+        key = key * 31 + textures[g] + 1
+        g = g + 1
+    }
+    at = 0 - 1
+    if any {
+        at = vkcuts.surface_of(m.mesh, key)
+        if at < 0 { at = vkcuts.surface_make(m.mesh, key, n, firsts, counts, textures) }
+    }
+    free(firsts as ptr)
+    free(counts as ptr)
+    free(textures as ptr)
+    return at
 }
 
 // What a skinned figure posed into the rays is held as: a caster, and seen
@@ -1854,6 +1935,12 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
     vkdesc.set_program(core.SHADER_CUSTOM)
 
     gather_casters(r, false)
+    // The way the key light travels, for the shadow rays as for the map:
+    // each frame, whether the cascades are drawn or not. Where the rays
+    // shade every caster the cascades are skipped below, and the rays were
+    // left the direction of the last frame that fitted them, or none at all
+    // in a scene the rays had whole from its first frame (#1421).
+    if light.mode == core.MODE_DIRECTIONAL { r.shadow_direction = cascades.travel_of(light, cam.position) }
     // The key light's cascades when it is the sun or the moon. A lamp that
     // is the key light has a cube of its own below, like every lamp. Where
     // the rays shade everything that casts -- the static scene, the skinned
@@ -3093,6 +3180,11 @@ renderer_add_model(r: *VKRenderer, m: *Model) {
         return
     }
 
+    // Its mesh's and its textures' taking up timed for AE3D_START_TIMES
+    // (vkdevice's clocks), less the batched copies waited for meanwhile,
+    // which are the flush's.
+    mesh_from = platform.time()
+    flush_from = vkdevice.clock_of(vkdevice.CLOCK_FLUSH)
     handle = mesh_upload_for(m)
     if handle == 0 {
         println("ae3d: Vulkan mesh upload failed (${vkdevice.last_error()})")
@@ -3118,9 +3210,20 @@ renderer_add_model(r: *VKRenderer, m: *Model) {
         m.instance_colors_updated = false
         m.instance_phases_updated = false
     }
+    took_up(vkdevice.CLOCK_MESHES, mesh_from, flush_from)
 
+    tex_from = platform.time()
+    flush_from = vkdevice.clock_of(vkdevice.CLOCK_FLUSH)
     hold_materials(r, m)
+    took_up(vkdevice.CLOCK_TEXTURES, tex_from, flush_from)
     list.add_raw(r.models, m)
+}
+
+// The seconds since `from` on vkdevice's clock `kind`, less what the flush
+// clock gained since `flush_from`.
+took_up(kind: int, from: float, flush_from: float) {
+    flushed = vkdevice.clock_of(vkdevice.CLOCK_FLUSH) - flush_from
+    vkdevice.clock_add(kind, platform.time() - from - flushed)
 }
 
 // The materials a model draws with, its groups' or its own, held while it
@@ -5286,6 +5389,11 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // The frame's structure starts empty, with no probes' records, and
     // every crowd unsorted.
     vkrays.begin()
+    // Shadows switched off cast none by ray either, as by map.
+    vkrays.set_frame_shadows(vkframe.shadows())
+    // The sky's occlusion by ray is not a shadow: it traces with the
+    // scene's shadows off, as the screen-space pass it replaces draws.
+    vkrays.set_frame_occlusion(r.ray_occlusion && vkframe.ssao())
     vkddgi.begin()
     vkcrowd.frame_start()
     vkgrass.frame_start()
@@ -5368,7 +5476,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     ssr_on = vkframe.ssr()
     ssao_on = vkframe.ssao()
     // By ray, the occlusion is the scene shader's and the pass is skipped.
-    traced_occlusion = ssao_on && r.ray_occlusion && vkrays.shadows_now()
+    traced_occlusion = ssao_on && r.ray_occlusion && vkrays.occlusion_now()
     if traced_occlusion { ssao_on = false }
     taa_on = vkframe.taa()
     // A faded model's screen-door (#1115) turns each frame where the
@@ -5395,8 +5503,11 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         vkdesc.set_clip_mat4(vkscene.OFF_PREVVIEWPROJECTION, &previous)
         vkdesc.set_float(vkscene.OFF_JITTER, r.jitter_x)
         vkdesc.set_float(vkscene.OFF_JITTER + 4, r.jitter_y)
+        // 1: the rays cast the shadows (and trace the occlusion where it
+        // is on); 2: the scene's shadows are off and the rays trace the
+        // sky's occlusion alone.
         traced_now = 0
-        if vkrays.shadows_now() { traced_now = 1 }
+        if vkrays.shadows_now() { traced_now = 1 } else if traced_occlusion { traced_now = 2 }
         vkdesc.set_int(vkscene.OFF_RAYSHADOWS, traced_now)
         vkdesc.set_float(vkscene.OFF_SUNANGLE, r.sun_angle)
         reach = 0.0
@@ -5404,6 +5515,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         vkdesc.set_float(vkscene.OFF_RAYOCCLUSION, reach)
         vkdesc.set_float(vkscene.OFF_RAYOCCLUSIONSTRENGTH, vkframe.ssao_intensity())
         vkdesc.set_float(vkscene.OFF_RAYLAMPRADIUS, r.lamp_radius)
+        vkdesc.set_int(vkscene.OFF_SUNRAYS, sun_rays())
         // The rays trace within the shadow distance, as the map covers.
         vkdesc.set_float(vkscene.OFF_RAYREACH, r.shadow_distance)
         vkdesc.set_int(vkscene.OFF_RAYFRAME, r.sort_serial)
@@ -6209,6 +6321,7 @@ renderer_cleanup(r: *VKRenderer) {
     vkclusterlod.stop()
     vkmorph.stop()
     vkrays.stop()
+    vkcuts.reset()
     vkpick.destroy()
     // The frame's meshes, textures and targets go with it (vkframe.shutdown),
     // and the device after them.
@@ -6355,3 +6468,13 @@ renderer_set_clear_color(r: *VKRenderer, red: float, green: float, blue: float) 
     r.clear_g = green
     r.clear_b = blue
 }
+
+// The seconds the backend's start has spent on part `kind` so far
+// (vkdevice's clocks, #1434): 0 pipelines, 1 meshes, 2 textures, 3 the
+// batched copies and structures waited for.
+start_clock(kind: int) -> float { return vkdevice.clock_of(kind) }
+
+// The pipelines' cache's file ("" for none) and the bytes it was started
+// from (0: none, or the driver took none of it).
+pipeline_cache_path() -> string { return vkdevice.pipeline_cache_path() }
+pipeline_cache_loaded() -> int { return vkdevice.pipeline_cache_loaded() }

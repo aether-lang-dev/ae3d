@@ -22,6 +22,9 @@
 
 import std.string
 import std.fs
+import std.os
+import std.path
+import std.bytes
 import contrib.vulkan.vk
 import ae3d.platform
 
@@ -40,6 +43,7 @@ exports (
     available, request_dlss, open, close, use_native, native_kind,
     instance, surface, physical, device, name, software, describe, choose, rank, ray_query, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
+    graphics_pipelines, compute_pipelines, pipeline_cache_path, pipeline_cache_loaded, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
     uses_msl, set_msl, timestamp_period, max_image_2d, max_anisotropy, lod_bias_usable, uniform_alignment, max_draw_indirect, timestamps_usable, portable, last_error, fail
 )
 
@@ -745,6 +749,7 @@ open(window: ptr) -> bool {
     if ok { ok = pick(windowed) }
     if ok { ok = make_device(windowed) }
     if ok { read_device() }
+    if ok { cache_open() }
     if !ok { close() }
     return ok
 }
@@ -753,6 +758,7 @@ open(window: ptr) -> bool {
 // device, the surface, the instance, and the commands pointed back at the
 // loader's own entry points.
 close() {
+    cache_close()
     if g_device != null {
         vk.vkDestroyDevice(g_device, null)
         g_device = null
@@ -839,4 +845,141 @@ read_device() {
         g_timestamps_usable = (family.timestampValidBits) as int > 0
     }
     vk.array_free(families)
+}
+
+// --- the pipelines' cache, and the start's clocks (#1434) ----------------------------------------------------------
+//
+// Every pipeline the backend makes goes through graphics_pipelines or
+// compute_pipelines: made against one VkPipelineCache of the engine's own,
+// read at open from a file beside the executable (ae3d_pipelines.cache, or
+// AE3D_PIPELINE_CACHE's path; AE3D_PIPELINE_CACHE=0 for none) and written
+// back at close, as UE's PSO cache and Unity's are. A driver keeps one of its
+// own as well, but not every driver does and not across its updates: with
+// the engine's, a cold start on any driver makes its pipelines as a warm one
+// does. The data carries the device's and the driver's identity in its
+// header (VkPipelineCacheHeaderVersionOne), and a driver given another's
+// starts from empty, so a file from another machine costs nothing.
+//
+// And the seconds each part of the backend's start took, added up as they
+// run (clock_add): the pipelines made, the meshes and the textures taken
+// up, and the batched copies and structures waited for. The engine reads
+// them for AE3D_START_TIMES's table.
+
+const CLOCK_PIPELINES = 0
+const CLOCK_MESHES = 1
+const CLOCK_TEXTURES = 2
+const CLOCK_FLUSH = 3
+const CLOCKS = 4
+const CACHE_FILE = "ae3d_pipelines.cache"
+
+var g_cache: ptr = null
+var g_cache_path = ""
+var g_cache_loaded = 0               // bytes the cache was started from, 0 for none
+var g_clocks: ptr = null             // float[CLOCKS]
+
+clock_add(kind: int, seconds: float) {
+    if kind < 0 || kind >= CLOCKS { return }
+    if g_clocks == null { g_clocks = calloc(CLOCKS, 8) }
+    (g_clocks as float[])[kind] = (g_clocks as float[])[kind] + seconds
+}
+
+clock_of(kind: int) -> float {
+    if g_clocks == null || kind < 0 || kind >= CLOCKS { return 0.0 }
+    return (g_clocks as float[])[kind]
+}
+
+// Where the cache is read from and written to: "" for none.
+pipeline_cache_path() -> string { return g_cache_path }
+
+// Bytes the cache was started from: 0 where there was no file, or the
+// driver took none of it.
+pipeline_cache_loaded() -> int { return g_cache_loaded }
+
+cache_where() -> string {
+    asked = getenv("AE3D_PIPELINE_CACHE")
+    if asked != null {
+        if string.equals(asked, "0") == 1 { return "" }
+        if string.length(asked) > 0 { return string.concat(asked, "") }
+    }
+    exe = os.argv0()
+    if string.length(exe) == 0 { return string.concat(CACHE_FILE, "") }
+    dir = path.dirname(exe)
+    at = path.join(dir, CACHE_FILE)
+    string.free(dir)
+    string.free(exe)
+    return at
+}
+
+cache_open() {
+    if g_device == null || g_cache != null { return }
+    g_cache_path = cache_where()
+    g_cache_loaded = 0
+    info = calloc(1, sizeof(VkPipelineCacheCreateInfo)) as *VkPipelineCacheCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+    held = null as ptr
+    if string.length(g_cache_path) > 0 && fs.exists(g_cache_path) == 1 {
+        content, length, err = fs.read_binary(g_cache_path)
+        if err == "" && length > 0 {
+            held = bytes.new(length) as ptr
+            bytes.copy_from_string(held, 0, content, length)
+            info.initialDataSize = length
+            info.pInitialData = bytes.data(held)
+            g_cache_loaded = length
+        }
+    }
+    out = calloc(1, 8)
+    r = vk.vkCreatePipelineCache(g_device, info as ptr, null, out)
+    if r != vk.SUCCESS && g_cache_loaded > 0 {
+        // Refused whole: started empty.
+        info.initialDataSize = 0
+        info.pInitialData = null
+        g_cache_loaded = 0
+        r = vk.vkCreatePipelineCache(g_device, info as ptr, null, out)
+    }
+    if r == vk.SUCCESS { g_cache = (out as ptr[])[0] }
+    free(out)
+    free(info as ptr)
+    if held != null { bytes.free(held) }
+}
+
+// The cache written back to its file, then let go of.
+cache_close() {
+    if g_cache == null || g_device == null { return }
+    if string.length(g_cache_path) > 0 {
+        size = calloc(1, 8)
+        r = vk.vkGetPipelineCacheData(g_device, g_cache, size, null)
+        n = (size as long[])[0] as int
+        if r == vk.SUCCESS && n > 0 {
+            data = bytes.new(n)
+            r = vk.vkGetPipelineCacheData(g_device, g_cache, size, bytes.data(data))
+            n = (size as long[])[0] as int
+            // Written whole or not at all (a temporary file renamed over it),
+            // so programs closing at once never leave a torn one; and only
+            // where it holds more than it was started from.
+            if r == vk.SUCCESS && n > 0 && n != g_cache_loaded {
+                err = fs.write_atomic(g_cache_path, (bytes.data(data) as byte[])[0..n])
+                if err != "" { println("ae3d: the pipelines' cache was not written to ${g_cache_path}: ${err}") }
+            }
+            bytes.free(data)
+        }
+        free(size)
+    }
+    vk.vkDestroyPipelineCache(g_device, g_cache, null)
+    g_cache = null
+}
+
+// vkCreateGraphicsPipelines on the engine's cache, timed.
+graphics_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
+    from = platform.time()
+    r = vk.vkCreateGraphicsPipelines(d, g_cache, count, infos, allocator, out)
+    clock_add(CLOCK_PIPELINES, platform.time() - from)
+    return r
+}
+
+// vkCreateComputePipelines on the engine's cache, timed.
+compute_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
+    from = platform.time()
+    r = vk.vkCreateComputePipelines(d, g_cache, count, infos, allocator, out)
+    clock_add(CLOCK_PIPELINES, platform.time() - from)
+    return r
 }

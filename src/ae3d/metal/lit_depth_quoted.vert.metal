@@ -275,7 +275,8 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
-    char ae_pad1[12];
+    int sun_rays;
+    char ae_pad1[8];
     float4 wind;
     float4 wind_clock;
     float4 wind_drift;
@@ -298,6 +299,7 @@ static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun
 static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
 static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
 static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, sun_rays) == 1364, "WorldState.sun_rays: std140");
 static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
 static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");

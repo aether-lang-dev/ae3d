@@ -47,7 +47,7 @@ exports (
     look_new, look_free, look_set, look_sight, look_cut, look_solve, look_weight, look_spine, look_carry, look_carry_restart, look_carry_need, hands_carry, hands_owned, wrist_angles, wrist_past, aim_chain,
     look_eyes, look_eye_offsets, look_shift, head_share_of, look_eye_at, look_eye_forward, look_head_forward, look_eye_error, eye_place, LOOK_YAW_MOST, LOOK_FADE, LOOK_TURN,
     feet_set_airborne,
-    feet_set_crouch,
+    feet_set_crouch, feet_set_footfall,
     HEAD_LAG, EYE_RANGE,
     Aim, AIM_MOST, aim_new, aim_free, aim_set, aim_set_line, aim_weight, aim_solve,
     chain_solve, move_joint, SPINE_CONE,
@@ -140,6 +140,9 @@ const SETTLE = 15.0
 // (the cosine) the ground under its heel and its toe can be and still be
 // one surface.
 const SWING_SETTLE = 50.0
+// Metres a second a swinging foot is brought down onto lower ground at most:
+// a run's foot comes down to land at 1 to 2.5 m/s.
+const SWING_FALL_MOST = 2.5
 // A swing's landing (#1012) is planned once its clip's sole comes down
 // faster than LAND_DOWN_V metres a second and would reach its floor within
 // LAND_AHEAD seconds. Its footprint there is put wholly on one surface, the
@@ -503,6 +506,11 @@ struct Feet {
     far_off: ptr                   // float[2]: 1 while a foot stands well off its stance before a turn has begun, to be brought in first (off_stance)
     pivot_ask: ptr                 // float[2]: 1 while a planted foot is to be held on its toe's tip to pivot on it
     land_in: ptr                   // float[2]: seconds until a swing lands, as its clip comes down; -1 for none planned
+    fall_in: ptr                   // float[2]: seconds until a swing's next footfall as its clip has it, -1 for none known (feet_set_footfall, #1416)
+    fall_by: ptr                   // float[6]: how far the clip carries each swing's ball by then, in the rig's space
+    figure_was: Vec3               // where the figure's object stood last solve, and its velocity from it
+    figure_v: Vec3
+    figure_known: bool
     aims: ptr                      // float[6]: how far each foot is put off where its clip has it (x, 0, z), to land wholly on one surface (footprint_shift)
     brakes: ptr                    // float[6]: how far each foot coming down is held back of where it is taken (x, 0, z), its speed over the ground let down as it comes within ON_GROUND (touch_brake)
     near_was: ptr                  // float[2]: how high over the ground under it each foot not held was drawn to go last frame (touch_brake), 0 once held
@@ -1418,6 +1426,10 @@ feet_new(rig: *pose.Rig, o: *GameObject) -> *Feet {
     f.stance_held = calloc(2, 8)
     f.pivot_ask = calloc(2, 8)
     f.land_in = calloc(2, 8)
+    f.fall_in = calloc(2, 8)
+    (f.fall_in as float[])[0] = 0.0 - 1.0
+    (f.fall_in as float[])[1] = 0.0 - 1.0
+    f.fall_by = calloc(6, 8)
     f.aims = calloc(6, 8)
     f.brakes = calloc(6, 8)
     f.near_was = calloc(2, 8)
@@ -1606,6 +1618,8 @@ feet_free(f: *Feet) {
     free(f.stance_held)
     free(f.pivot_ask)
     free(f.land_in)
+    free(f.fall_in)
+    free(f.fall_by)
     free(f.aims)
     free(f.brakes)
     free(f.near_was)
@@ -1691,7 +1705,7 @@ feet_describe(f: *Feet, side: int) -> string {
     lands = (f.land_in as float[])[side]
     brake = core.v3_len(slot(f.brakes as float[], side))
     near = (f.near_was as float[])[side]
-    return "lock ${lock} on ${on} rel ${rel} slip ${slip} peel ${peel} toe ${toe} step ${st} plan ${planned} land ${land} ease ${ease} shift ${shift} ground ${ground} miss ${miss} clipup ${up} clear ${clear} reflick ${flick} goal_y ${goal_y} drawn_y ${drawn_y} drop ${f.drop} aim ${aim} lands_in ${lands} brake ${brake} near ${near}"
+    return "lock ${lock} on ${on} rel ${rel} slip ${slip} peel ${peel} toe ${toe} step ${st} plan ${planned} land ${land} ease ${ease} shift ${shift} ground ${ground} miss ${miss} clipup ${up} clear ${clear} reflick ${flick} goal_y ${goal_y} drawn_y ${drawn_y} drop ${f.drop} aim ${aim} lands_in ${lands} brake ${brake} near ${near} time ${(f.step_time as float[])[side]} turn_on ${f.turn_on} goal ${f.turn_goal} sign ${f.turn_sign} yaw ${f.body_yaw} still ${f.still}"
 }
 
 // Foot `side`'s lock (#911): whether it is held, the point it is held by
@@ -3235,6 +3249,13 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         drawn_at, _dq, _ds = core.model_drawn_transform(behaviour.object_model(o))
         floor = drawn_at.y
     }
+    // The figure's own travel, for where a swing lands (feet_set_footfall).
+    standing_at = behaviour.object_position(o)
+    if f.figure_known && dt > 0.0 {
+        f.figure_v = core.v3_mul(core.v3_sub(standing_at, f.figure_was), 1.0 / dt)
+    }
+    f.figure_was = standing_at
+    f.figure_known = true
     // The figure's object carried up or down a step at once (a capsule
     // stepping up a stair): the feet and the pelvis kept where they were in
     // the world, and eased to their new heights over it from there. Taken
@@ -4086,6 +4107,16 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         omega = SETTLE
         if soles[side] < 0.5 || g - floor + stand < shift[side] { omega = SWING_SETTLE }
         rise, rising = spring(shift[side], speeds[side], g - floor + stand, omega, dt)
+        // A swing comes down onto lower ground no faster than a foot is
+        // brought down to land (SWING_FALL_MOST): followed on the swing's
+        // spring alone, a run's swing over a ramp's 0.31 m side edge dropped
+        // 10 cm a frame, about 6 m/s, as the capsule stepped down under it,
+        // the calf at 22 rad/s (test_feet_edges walk 16, #1416).
+        cap_down = SWING_FALL_MOST
+        if soles[side] < 0.5 && !locked_now && rising < 0.0 - cap_down {
+            rising = 0.0 - cap_down
+            if rise < shift[side] - cap_down * dt { rise = shift[side] - cap_down * dt }
+        }
         // A figure not yet seen stands on the ground under it at once
         // (feet_stand): eased onto a block from the floor, a figure's first
         // 0.3 s had its foot 12 cm into the block.
@@ -4186,6 +4217,26 @@ feet_solve_now(f: *Feet, rig: *pose.Rig, p: ptr, worlds: ptr, left: float, right
         if reach > full { reach = full }
         reaches[side] = reach
         goal = core.vec3(targets[side * 3], targets[side * 3 + 1], targets[side * 3 + 2])
+        // A swing reaches for the ground it will land on, not the ground under
+        // it now (#1416): stepping off a kerb, a person's pelvis comes down
+        // through the swing. Where it lands is its clip's next footfall
+        // (feet_set_footfall) carried on by the figure's travel. Read under the
+        // foot alone, the ground fell away 0.31 m in two frames as a run's
+        // swing passed over the ramp's edge, the pelvis followed on its spring
+        // a frame or two behind, and the leg landed at full reach, toe first
+        // 15 cm up, its heel dropping 13 cm in three frames (calf 26.4 rad/s,
+        // test_feet_edges walk 23). Only ground lower than under it now: a
+        // step up is the swing's own to clear.
+        fall_t = (f.fall_in as float[])[side]
+        if fall_t >= 0.0 && (f.locked as float[])[side] < 0.5 {
+            by_rig = slot(f.fall_by as float[], side)
+            by = core.v3_sub(to_ground(rig, by_rig), to_ground(rig, core.vec3(0.0, 0.0, 0.0)))
+            land_x = goal.x + by.x + f.figure_v.x * fall_t
+            land_z = goal.z + by.z + f.figure_v.z * fall_t
+            g_now, _n_now = ground_at(f, goal.x, goal.z, goal.y, floor)
+            g_land, _n_land = ground_at(f, land_x, land_z, goal.y, floor)
+            if g_land < g_now { goal = core.vec3(goal.x, goal.y - (g_now - g_land), goal.z) }
+        }
         goal = core.vec3(goal.x, goal.y - settles[side], goal.z)
         dx = goal.x - hip.x
         dz = goal.z - hip.z
@@ -10666,6 +10717,17 @@ feet_set_airborne(f: *Feet, on: bool, near: bool = false) {
 // The pelvis let down `metres` more over the feet, the knees bent to keep
 // them where they are (a hard landing's compression, #986); 0 for none.
 feet_set_crouch(f: *Feet, metres: float) { if f != null { f.crouch = metres } }
+
+// Where swing `side` next comes down as its clip has it (#1416): in
+// `seconds`, its ball carried `by` (the rig's space) from where the clip has
+// it now; seconds under 0 for none known. The animator's, each frame before
+// the solve (animator's footfalls). The pelvis comes down through the swing
+// for ground lower there than under the foot now.
+feet_set_footfall(f: *Feet, side: int, seconds: float, by: Vec3) {
+    if f == null || side < 0 || side > 1 { return }
+    (f.fall_in as float[])[side] = seconds
+    put(f.fall_by as float[], side, by)
+}
 
 // The steps taken since the feet were made.
 feet_steps(f: *Feet) -> int { return f.steps_taken }

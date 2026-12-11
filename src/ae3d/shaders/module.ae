@@ -238,6 +238,9 @@ layout(set = 0, binding = 1, std140) uniform DdgiParams { vec4 params[DDGI_PARAM
 // addresses, the floats a vertex spans, and its albedo and emission.
 layout(set = 0, binding = 2, std430) readonly buffer Records { uvec4 records[]; };
 layout(set = 0, binding = 3, std430) readonly buffer Lamps { vec4 lamps[]; };
+// The cut-out surfaces' table (ae3d.vkcuts), by the same custom index: a
+// probe's ray passes through a leaf card's holes as a shadow ray does (#1432).
+layout(set = 0, binding = 11, std430) readonly buffer Cuts { vec4 cuts[]; };
 layout(set = 0, binding = 4, std430) readonly buffer State { vec4 probeState[]; };
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D rayImage;
 layout(set = 0, binding = 6) uniform sampler2D skyLight;
@@ -475,12 +478,49 @@ vec3 fibonacci_direction(uint i, uint n) {
     return vec3(cos(phi) * r, y, sin(phi) * r);
 }
 
+// Whether a ray passes through triangle `triangle` of the cut-out surface
+// whose custom index is `instance`, at `bary`: the lit shader's cut_through
+// (ae3d.shaders.lit), the same table and the same texel read.
+bool cut_through(int instance, int triangle, vec2 bary) {
+    vec4 entry = cuts[instance];
+    if (entry.x < 0.0) { return false; }
+    int at = int(entry.x) + triangle * 2;
+    vec4 a = cuts[at];
+    vec4 b = cuts[at + 1];
+    if (b.w <= 0.0) { return false; }
+    float w0 = 1.0 - bary.x - bary.y;
+    vec2 uv = a.xy * w0 + a.zw * bary.x + b.xy * bary.y;
+    int size = int(b.w);
+    int width = size >> 12;
+    int height = size & 4095;
+    int x = clamp(int(floor(fract(uv.x) * float(width))), 0, width - 1);
+    int y = clamp(int(floor(fract(uv.y) * float(height))), 0, height - 1);
+    int texel = y * width + x;
+    int word = texel >> 4;
+    vec4 v = cuts[int(entry.y) + int(b.z) + (word >> 2)];
+    int lane = int(v[word & 3]);
+    return ((lane >> (texel & 15)) & 1) == 0;
+}
+
+// A ray query's candidates walked: each cut-out triangle's hit confirmed
+// unless its cover has a hole there (opaque triangles are committed by the
+// query itself). A macro: a ray query is not passed to a function.
+#define WALK_CUTS(q) \
+    while (rayQueryProceedEXT(q)) { \
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT && \
+            !cut_through(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), \
+                         rayQueryGetIntersectionPrimitiveIndexEXT(q, false), \
+                         rayQueryGetIntersectionBarycentricsEXT(q, false))) { \
+            rayQueryConfirmIntersectionEXT(q); \
+        } \
+    }
+
 // Whether anything that casts a shadow (mask bit 1) lies within `far` of
 // `from` along `dir`.
 bool blocked(vec3 from, vec3 dir, float far) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x01, from, 0.0, dir, far);
-    while (rayQueryProceedEXT(q)) { }
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, 0x01, from, 0.0, dir, far);
+    WALK_CUTS(q)
     return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
@@ -533,8 +573,8 @@ void main() {
     float far = DDGI_SPACING(c) * float(DDGI_DIMS.x) * 0.5;
 
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0x02, origin, 0.0, dir, far);
-    while (rayQueryProceedEXT(q)) { }
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, 0x02, origin, 0.0, dir, far);
+    WALK_CUTS(q)
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         vec3 sky = textureLod(skyLight, oct_uv(dir, SKY_SIZE), 0.0).rgb;
         imageStore(rayImage, ivec2(ray, probe), vec4(sky, 1e4));
@@ -1526,6 +1566,19 @@ vec3 texel(int x, int y) {
                 float((c >> 16) & 255u) / 255.0, float(c >> 24) / 255.0);
 }
 
+// The field's lean at uv (#1420), from the map's second half, a word a
+// texel: the way it is laid (byte 0, a turn in 256ths from +x toward +z),
+// how much of the clump's own random lean is kept (byte 1, 255 all of it,
+// the field as it grew), and how far over it lies against the clump's lean
+// (byte 2, 128 the same). The nearest texel: a mown stripe's edge is sharp.
+vec3 leanAt(vec2 uv) {
+    int w = int(params.heights.z);
+    int h = int(params.heights.w);
+    ivec2 i = clamp(ivec2(floor(uv * params.heights.zw)), ivec2(0), ivec2(w - 1, h - 1));
+    uint c = texels[w * h + i.y * w + i.x];
+    return vec3(float(c & 255u) * (6.2831853 / 256.0), float((c >> 8) & 255u) / 255.0, float((c >> 16) & 255u) / 128.0);
+}
+
 // The map at uv, bilinear (the height is two bytes of one number, which a
 // filtering sampler would blend apart): as ae3d.shaders.lit's field_at.
 vec3 fieldAt(vec2 uv) {
@@ -1665,9 +1718,19 @@ void main() {
         float own = s.y * 6.2831853;
         float theirs = k.y * 6.2831853;
         vec2 out_ = at - centre;
-        vec2 way = normalize(vec2(cos(own), sin(own)) + 1.2 * vec2(cos(theirs), sin(theirs)) +
-                             out_ * (1.5 / max(cellSize, 0.01)) + vec2(1e-4, 0.0));
-        float lean = params.clump.z * (0.35 + 0.65 * s.z) * (0.6 + 0.8 * k.z);
+        vec2 grown = normalize(vec2(cos(own), sin(own)) + 1.2 * vec2(cos(theirs), sin(theirs)) +
+                               out_ * (1.5 / max(cellSize, 0.01)) + vec2(1e-4, 0.0));
+        float wild = params.clump.z * (0.35 + 0.65 * s.z) * (0.6 + 0.8 * k.z);
+        // Laid by the field's lean (#1420): a mower's roller lays a pass's
+        // blades the way it went, wind or a foot a patch; the share kept is
+        // the clump's own way and lean, the rest the laid way at the
+        // clump's lean, a little of each blade's own still in it.
+        vec3 laid = leanAt(uv);
+        vec2 layWay = vec2(cos(laid.x), sin(laid.x));
+        // Nothing laid (all kept, as far over): the field as it grew, exactly.
+        bool asGrown = laid.y >= 1.0 && laid.z == 1.0;
+        vec2 way = asGrown ? grown : normalize(mix(normalize(layWay + 0.15 * vec2(cos(own), sin(own))), grown, laid.y) + vec2(1e-4, 0.0));
+        float lean = asGrown ? wild : mix(params.clump.z * (0.9 + 0.2 * s.z), wild, laid.y) * laid.z;
         lean = mix(min(lean, 0.9), 0.92, above);
         float bend = 0.25 + 0.6 * s.w;
         // Its sphere in the view: a blade over the tile's edge, or behind

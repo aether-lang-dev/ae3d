@@ -176,6 +176,7 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
+    int sun_rays;
     vec4 wind;
     vec4 wind_clock;
     vec4 wind_drift;
@@ -249,6 +250,7 @@ layout(set = 0, binding = 11) uniform sampler2D emissive_map;
 layout(std430, set = 1, binding = 2) readonly buffer cluster_lights_buffer { vec4 cluster_lights[]; };
 layout(std430, set = 1, binding = 3) readonly buffer cluster_words_buffer { float cluster_words[]; };
 layout(set = 2, binding = 4) uniform accelerationStructureEXT scene;
+layout(std430, set = 2, binding = 5) readonly buffer cuts_buffer { vec4 cuts[]; };
 layout(std430, set = 1, binding = 8) readonly buffer ddgi_state_buffer { vec4 ddgi_state[]; };
 
 struct ClusterLamp {
@@ -1137,10 +1139,41 @@ vec3 ae3d_shaders_lit_f0_under_coat(vec3 f0) {
     return clamp(f0 * (f0 * (vec3(0.941892) - f0 * 0.263008) + vec3(0.346479)) - vec3(0.0285998), vec3(0.0), vec3(1.0));
 }
 
+bool ae3d_shaders_lit_cut_through(int instance, int triangle, vec2 bary) {
+    vec4 entry = cuts[instance];
+    if (entry.x < 0.0) {
+        return false;
+    }
+    int at = int(entry.x) + triangle * 2;
+    vec4 a = cuts[at];
+    vec4 b = cuts[(at + 1)];
+    if (b.w <= 0.0) {
+        return false;
+    }
+    float w0 = 1.0 - bary.x - bary.y;
+    vec2 uv = vec2(a.x, a.y) * w0 + vec2(a.z, a.w) * bary.x + vec2(b.x, b.y) * bary.y;
+    int size = int(b.w);
+    int width = size >> 12;
+    int height = size & 4095;
+    int x = clamp(int(floor(fract(uv.x) * float(width))), 0, width - 1);
+    int y = clamp(int(floor(fract(uv.y) * float(height))), 0, height - 1);
+    int texel = y * width + x;
+    int word = texel >> 4;
+    vec4 v = cuts[(int(entry.y) + int(b.z) + (word >> 2))];
+    int lane = int(v[(word & 3)]);
+    return (lane >> (texel & 15) & 1) == 0;
+}
+
 bool ae3d_shaders_lit_ray_hit(vec3 origin, float near, vec3 direction, float far) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, uint((int(gl_RayFlagsTerminateOnFirstHitEXT) | int(gl_RayFlagsOpaqueEXT))), uint(1), origin, near, direction, far);
-    rayQueryProceedEXT(q);
+    rayQueryInitializeEXT(q, scene, uint(int(gl_RayFlagsTerminateOnFirstHitEXT)), uint(1), origin, near, direction, far);
+    while (rayQueryProceedEXT(q)) {
+        if ((rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT)) {
+            if (!ae3d_shaders_lit_cut_through(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false), rayQueryGetIntersectionBarycentricsEXT(q, false))) {
+                rayQueryConfirmIntersectionEXT(q);
+            }
+        }
+    }
     return (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT);
 }
 
@@ -1171,16 +1204,19 @@ float ae3d_shaders_lit_ray_shadow_factor(vec3 normal) {
     vec2 pixel = gl_FragCoord.xy;
     float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
     float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
+    float ring = fract(52.9829189 * fract(0.00583715 * pixel.x + 0.06711056 * pixel.y) + float(eye.ray_frame) * 0.7548776662);
+    int taps = clamp(world.sun_rays, 1, 4);
+    float share = 1.0 / float(taps);
     float blocked = 0.0;
-    for (int i = 0; i < 4; i += 1) {
-        float radius = spread * sqrt((float(i) + 0.5) / 4.0);
+    for (int i = 0; i < taps; i += 1) {
+        float radius = spread * sqrt((float(i) + ring) * share);
         float angle = float(i) * 2.3999632 + turn;
         vec3 direction = normalize(to_light + side * (radius * cos(angle)) + up * (radius * sin(angle)));
         if (ae3d_shaders_lit_ray_blocked(origin, direction)) {
             blocked = blocked + 1.0;
         }
     }
-    return mix(1.0, shading.shadow_intensity, blocked / 4.0);
+    return mix(1.0, shading.shadow_intensity, blocked * share);
 }
 
 float ae3d_shaders_lit_ground_cloud_shadow(vec3 world_pos, vec2 drift) {
@@ -2065,8 +2101,8 @@ void main() {
             shaded_back = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(-Normal));
         }
     }
-    bool traced = world.rays == 1 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
-    if (traced && shading.shadows != 0) {
+    bool traced = world.rays != 0 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
+    if (traced && world.rays == 1 && shading.shadows != 0) {
         shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal));
         if (material.diffuse_transmission.w > 0.0) {
             shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal));
@@ -2119,7 +2155,7 @@ void main() {
             if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {
                 shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal));
             }
-            if (traced && shading.shadows != 0) {
+            if (traced && world.rays == 1 && shading.shadows != 0) {
                 if (dot(lit, vec3(0.333)) > 0.002) {
                     shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position);
                 } else {

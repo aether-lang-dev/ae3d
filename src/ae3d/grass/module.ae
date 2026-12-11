@@ -66,6 +66,7 @@ exports (
     GrassField, grass_field_new, grass_field_create, grass_field_free, grass_field_destroy, grass_field_model,
     grass_field_heights_from, grass_field_set_height_fn, grass_field_set_heights, grass_field_set_density,
     grass_field_paint_density, grass_field_clear_rect, grass_field_clear_circle, grass_field_clear_line, grass_field_lift,
+    grass_field_set_lean, grass_field_lean_line, grass_field_clear_lean, grass_field_lean_at,
     grass_field_set_blades, grass_field_set_colours, grass_field_set_device, grass_field_device,
     grass_field_set_blades_per_metre, grass_field_set_clumps, grass_field_set_ground, grass_field_set_fade, grass_field_set_lod_pixels, grass_field_set_budget, grass_field_lod_drawn,
     grass_field_update, grass_field_cells, grass_field_blades, grass_field_height_at, grass_field_cleared_at,
@@ -296,6 +297,7 @@ grass_field_destroy(f: *GrassField) {
     free(f.clear)
     free(f.occupied)
     free(f.map.pixels)
+    if f.map.lean != null { free(f.map.lean) }
     heap.free(f.map)
     core.frustum_free(f.frustum)
     heap.free(f)
@@ -678,6 +680,153 @@ grass_field_paint_density(f: *GrassField, x: float, z: float, radius: float, amo
         j = j + 1
     }
     rebuild(f, i0, j0, i1, j1, false)
+}
+
+// --- the lean (#1420) -----------------------------------------------------
+//
+// Which way the grass is laid over the field, a texel at a time: a mower's
+// roller lays every blade of a pass the way the pass went and the next pass
+// the other way, so seen down the stripes the blades leaning away show
+// their lit faces and those leaning toward the eye their shaded side, the
+// strongest cue a mown verge has. Wind flattens a patch the same way, a
+// path is trodden, a crop lodges. Per texel: the way, an angle in the
+// ground plane (radians from +x toward +z); and `kept`, the share of the
+// clumps' own random way and lean kept (1 the field as it grew, 0 every
+// blade laid that way). As UE5's and Unity's foliage take a painted
+// direction map. Placed on the device (Vulkan, ae3d.vkgrass); the streamed
+// cells of the other path keep their own way.
+
+// The lean from `ways` (float[w * h], radians) and `kept` (float[w * h],
+// 0..1; null for 0 everywhere, laid flat), over the field's rectangle as
+// grass_field_set_heights reads its heights.
+grass_field_set_lean(f: *GrassField, ways: ptr, kept: ptr, w: int, h: int) {
+    if ways == null || w <= 0 || h <= 0 { return }
+    lean_words(f)
+    angle = ways as float[]
+    share = kept as float[]
+    j = 0
+    while j < f.tz {
+        i = 0
+        while i < f.tx {
+            si = (((i as float) + 0.5) / (f.tx as float) * (w as float)) as int
+            sj = (((j as float) + 0.5) / (f.tz as float) * (h as float)) as int
+            if si > w - 1 { si = w - 1 }
+            if sj > h - 1 { sj = h - 1 }
+            k = 0.0
+            if kept != null { k = share[sj * w + si] }
+            lean_set(f, i, j, angle[sj * w + si], k)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    lean_changed(f)
+}
+
+// The lean along the segment (ax, az)-(bx, bz), `width` metres across --
+// a mower's pass -- laid `way` radians from +x toward +z, keeping `kept` of
+// the clumps' own lean.
+grass_field_lean_line(f: *GrassField, ax: float, az: float, bx: float, bz: float, width: float, way: float, kept: float) {
+    lean_words(f)
+    half = width * 0.5
+    lo_x = ax
+    hi_x = bx
+    if bx < ax {
+        lo_x = bx
+        hi_x = ax
+    }
+    lo_z = az
+    hi_z = bz
+    if bz < az {
+        lo_z = bz
+        hi_z = az
+    }
+    dx = bx - ax
+    dz = bz - az
+    length2 = dx * dx + dz * dz
+    a, b, c, d = clamped(f, texel_x(f, lo_x - half), texel_z(f, lo_z - half), texel_x(f, hi_x + half), texel_z(f, hi_z + half))
+    j = b
+    while j <= d {
+        i = a
+        while i <= c {
+            px = centre_x(f, i) - ax
+            pz = centre_z(f, j) - az
+            t = 0.0
+            if length2 > 0.0 { t = (px * dx + pz * dz) / length2 }
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+            ex = px - dx * t
+            ez = pz - dz * t
+            if ex * ex + ez * ez <= half * half { lean_set(f, i, j, way, kept) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    lean_changed(f)
+}
+
+// The field as it grew again: every clump its own way.
+grass_field_clear_lean(f: *GrassField) {
+    if f.map.lean == null { return }
+    free(f.map.lean)
+    f.map.lean = null
+    lean_changed(f)
+}
+
+// The lean at (x, z): its way in radians and the share kept, as the map
+// holds them (the way in 256ths of a turn); (0, 1) where nothing is laid.
+grass_field_lean_at(f: *GrassField, x: float, z: float) -> (float, float) {
+    if f.map.lean == null { return 0.0, 1.0 }
+    i = texel_x(f, x)
+    j = texel_z(f, z)
+    if i < 0 { i = 0 }
+    if j < 0 { j = 0 }
+    if i > f.tx - 1 { i = f.tx - 1 }
+    if j > f.tz - 1 { j = f.tz - 1 }
+    word = (f.map.lean as int[])[j * f.tx + i]
+    return ((word % 256) as float) * (6.283185307179586 / 256.0), (((word / 256) % 256) as float) / 255.0
+}
+
+// The words, made the first time a lean is laid: every texel as it grew.
+lean_words(f: *GrassField) {
+    if f.map.lean != null { return }
+    n = f.tx * f.tz
+    f.map.lean = calloc(n, 4)
+    words = f.map.lean as int[]
+    k = 0
+    while k < n {
+        words[k] = lean_word(0.0, 1.0)
+        k = k + 1
+    }
+}
+
+lean_set(f: *GrassField, i: int, j: int, way: float, kept: float) {
+    (f.map.lean as int[])[j * f.tx + i] = lean_word(way, kept)
+}
+
+// A texel's word: the way in 256ths of a turn (byte 0), the share kept
+// (byte 1), as far over as the clumps lean (byte 2, 128), as ae3d.shaders'
+// leanAt reads it.
+lean_word(way: float, kept: float) -> int {
+    turns = way / 6.283185307179586
+    turns = turns - floor_of(turns)
+    a = (turns * 256.0 + 0.5) as int
+    if a > 255 { a = 0 }
+    k = (kept * 255.0 + 0.5) as int
+    if k < 0 { k = 0 }
+    if k > 255 { k = 255 }
+    return a + k * 256 + 128 * 65536
+}
+
+floor_of(x: float) -> float {
+    t = x as int
+    if (t as float) > x { t = t - 1 }
+    return t as float
+}
+
+// The device's copy is staged again with the map's next serial.
+lean_changed(f: *GrassField) {
+    f.map.serial = f.map.serial + 1
+    f.stale = true
 }
 
 // Clearing layer `layer` (0..7) laid over the rectangle (x0, z0)-(x1, z1).

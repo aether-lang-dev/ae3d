@@ -870,6 +870,21 @@ They are on the scene's **Rendering** component beside depth of field:
 and `motion blur time`; the scene file and a view carry them as depth of
 field's are carried.
 
+A wheel at racing speed turns more than half its spokes' spacing in a frame,
+and the motion vector its matrix gives a spoke's point is the chord the short
+way round, not its arc. The streaks at the tyre's edge then run along its
+tangent, out over whatever is beside it, and the spokes, whose chords cross,
+stay nearly sharp (#1417). `core.model_set_still_spin(m, axis)` leaves a
+model's spin about `axis` (its own frame, through its origin) out of its
+motion vectors and keeps its travel and any other turn. Each frame, the
+relative motion is split into a twist about the axis and the rest, and
+last frame's matrix is taken forward by the twist. The game then draws its
+rim spin-blurred at speed, as GT and Forza do. `car.set_wheel_still_spin(c,
+true)` does it for a car's wheels, about their axles. `tests/test_motion_blur`
+spins a cube 2.5 radians a frame in place: 3250 pixels blur, and with its spin
+left out the frame is the one drawn with no motion blur, byte for byte; moving
+as well, it blurs by its travel alone.
+
 It runs after the temporal pass (or DLSS) and before a program's own pass and
 the composite, in the scene's light, so a bright streak is bright and the
 tone curve is applied once. Five quoted passes (`ae3d.shaders.motionblur`,
@@ -949,6 +964,27 @@ or on a device that does not trace, nothing changes;
 holds the rays' shadow to the map's -- the same ground shaded to the
 same depth, the same edge -- and past the edge, a ray's ground fully lit
 where a map's filtered edge is still part way.
+
+A cut-out surface (an alpha-tested material, `material.cutout`) casts
+its holes by ray as it does in the map. Its instance goes into the
+structure as not opaque, so the shadow ray stops at each of its
+triangles, and the shader confirms the hit only where the texture keeps
+the texel. That texel is read from the cut-outs' table (`ae3d.vkcuts`,
+binding 5 of the world's set): each cut triangle's UVs, and the
+texture's coverage packed one bit a texel at the mip level nearest
+512 (`vktexture`), so no texture binding is added to a shader already
+at Metal's sixteen. Shadows switched off on the backend cast none by
+ray either, as by map; the sky's occlusion by ray is not a shadow and
+still traces, as the screen-space pass it stands in for draws with the
+shadows off (the scene block's `rays` is 2 then: occlusion alone).
+`tests/test_ray_occlusion` runs with the shadows off. `tests/test_alpha_mask` holds the rays' cut
+shadow to half the whole card's, as the map's is.
+The probes' rays (`ae3d.vkddgi`) read the same table (binding 11 of
+their set), so a hedge of leaf cards lets the sky's light and its bounces
+through its holes in the global illumination as in its shadow (#1432).
+In `tests/test_gi`, a sealed room's wall made a half-cut leaf card lights
+the far wall to 0.123 from the probes, against 0.049 with the card solid
+and 0.217 with the wall gone; traced as solid, it was 0.021.
 
 A crowd sorted on the device goes into the rays too:
 `crowd.device_crowd_rays(dc, far, bank)` skins the far tier's mesh (a
@@ -1035,6 +1071,18 @@ dark and the far ground as lit, and a point sun to the hard edge again;
 millisecond of scene time in the city at 720p (3.4 to 4.5 ms with 400
 figures); the shadow map's penumbra is untouched, since only what the
 rays shadow takes the size.
+
+Under a temporal pass (TAA or DLSS) a lit pixel traces one ray a frame
+instead of four (#1430), as UE5 traces a directional light's source
+angle and leaves the average to its denoiser. Each frame's ray falls on
+another ring of the disc, the rings stratified and jittered by a second
+per-pixel noise turned on the plastic number, so the frames the pass folds
+cover the whole disc. The soft sun then costs about what a point sun does:
+in `examples/race_track` at 720p the real sun's size added 0.037 ms of
+scene time with four rays and adds 0.003 ms with one. `tests/test_ray_shadows`
+holds the folded frame to the same half-lit edge as four rays
+(`renderer_sun_rays` says which is in force); `AE3D_RAY_DUMP` writes it as
+`ray_soft_taa.png`.
 
 Occlusion by ray: `engine_set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
 with the rays and the occlusion (`engine_set_ssao`) both on. The scene
@@ -1191,7 +1239,9 @@ frame's exposure is steered from it, the way an eye adapts:
 - the steering (`ae3d.exposure`, arithmetic a test drives by numbers): part
   of the way toward a mid-grey key (a night street stays night), down half a
   stop for every doubling of the near-white share past 0.2% of the frame,
-  never up while lamps or a lit face are in view, faster down (0.4 s) than
+  up no further than half a stop for each halving under that share (none
+  at it, so lamps hold a night street and a sunlit frame's few glints do
+  not hold it down, #1435), faster down (0.4 s) than
   up (1.2 s), between two stops under and one and a half over;
 - the result, `frameExposure`, scales the scene's light in the composite,
   before the tone curve; the resolve and the temporal pass weigh brightness
