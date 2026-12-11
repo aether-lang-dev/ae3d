@@ -28,6 +28,8 @@
 //   joint, how far, the steps back, and its feet's state, ikrig.feet_describe;
 //   AE3D_FEETOF=k, walker k's feet every walking step)
 //   AE3D_NOCAR=1 (no car)
+//   AE3D_ARMS_OFF=1 (the free arms as the take has them, no ae3d.arms)
+//   AE3D_CLIPARMS=1 (the arm swing meter reads the take's own hands)
 //   AE3D_LAUNCH=1 (whatever goes up faster than the car comes: the car,
 //   the people near it and the fastest; AE3D_LAUNCH_AT=n, steps n to n+30
 //   body by body, #982)
@@ -73,6 +75,7 @@ import ae3d.metrics
 import ae3d.input
 import ae3d.platform
 import ae3d.profiler
+import ae3d.arms
 import aephysics.human
 import aephysics.dynamics
 import aephysics.math
@@ -208,6 +211,7 @@ struct Walker {
     takes_states: int                // and over how many states it was read, 0 not yet
     air_l: float                     // seconds its left foot has been in a step (ikrig.feet_stepping), walking, 0 down
     air_r: float                     // and its right
+    scuff: ptr                       // float[12]: per foot its heel's x z, its toe's x z, 1 known, metres dragged this step (scuffing)
     drawn: ptr                       // its pose as drawn this step, and in the rig's space
     worlds: ptr
     head_last: Quat
@@ -221,6 +225,7 @@ struct Walker {
     ankle_z: ptr                     // float[2]
     ankle_most: ptr                  // float[2]: the same for the ankle
     thick: ptr                       // float[4]: the hips', chest's and each knee's half thickness, its bodies' capsule radii
+    arm_fa: ptr                      // float[6]: each hand's least and most ahead of the hips this stride, and its foot off the ground last step (arms)
     hinges: ptr                      // float[6]: each knee's hinge, in its thigh's frame
     reach: ptr                       // float[18]: each thigh's line down, out and ahead, in the hips' frame as it stood
     framed: bool                     // hinges and reach taken, at its first scored step
@@ -295,6 +300,14 @@ struct Plaza {
     rise_pop_k: int
     air_long: int                    // steps a walker's foot was in the air past AIR_LONG, walking (#1345)
     air_most: float                  // the longest a foot was in a step, seconds
+    scuff_t: float                   // seconds a stepping foot dragged a heel or toe along the ground, walking (#1357)
+    scuff_steps: int                 // steps that dragged one
+    scuff_most: float                // the farthest one step dragged, metres
+    arm_in_t: float                  // seconds a walker's forearm was drawn inside a thigh's flesh past ARM_IN, walking (#1370)
+    arm_in_most: float               // and how deep at most, metres
+    swing_sum: float                 // each hand's travel ahead and back over a stride, summed over strides walked at SWING_FROM to SWING_TO (#1369)
+    swing_n: int
+    swing_speed: float               // and those strides' speeds, summed
     car_body: ptr                    // *Rigidbody: the vehicle's chassis
     vehicle: ptr                     // *Vehicle
     wheels: ptr                      // *GameObject[WHEEL_COUNT]
@@ -616,6 +629,9 @@ person(p: *Plaza, e: *Engine, w: *Walker, i: int) -> bool {
     w.drawn = pose.new(r)
     w.worlds = pose.new(r)
     w.thick = part_thickness(physanim.ragdoll_of(character.physanim_of(c)))
+    // AE3D_ARMS_OFF=1: the free arms as the take has them (no ae3d.arms).
+    if core.env_int("AE3D_ARMS_OFF", 0) == 1 { arms.arms_set_weight(animator.arms_of(character.animator_of(c)), 0.0) }
+    w.arm_fa = calloc(6, 8)
     marks(p, e, w)
     pick_goal(p, w)
     return true
@@ -1243,6 +1259,122 @@ in_air(p: *Plaza, w: *Walker, step: float) {
     }
 }
 
+// A stepping foot (ikrig.feet_stepping) scuffing: its heel or toe within
+// metrics.CONTACT of the ground under it and moving over it faster than
+// SKATE_SPEED, the plaza's seconds of it, the steps that did, and the
+// farthest one step dragged. A foot turned in place that drags its toe
+// round before lifting its heel is what #1357 counts; a foot down (its
+// stance) is the skating meter's.
+scuffing(p: *Plaza, w: *Walker, step: float) {
+    feet = character.feet_of(w.person as *Character)
+    if feet == null || step <= 0.0 { return }
+    a = character.animator_of(w.person as *Character)
+    r = animator.rig(a)
+    ph = physics.of(p.engine as *Engine)
+    sc = w.scuff as float[]
+    side = 0
+    while side < 2 {
+        o = side * 6
+        if ikrig.feet_stepping(feet, side) {
+            heel, _pad, toe = ikrig.feet_soles(feet, r, w.worlds, side)
+            if sc[o + 4] > 0.5 {
+                dragged = 0.0
+                q = 0
+                while q < 2 {
+                    s = heel
+                    if q == 1 { s = toe }
+                    went = core.v3_len(core.vec3(s.x - sc[o + q * 2], 0.0, s.z - sc[o + q * 2 + 1]))
+                    ground = physics.ground_below(ph, s, 0.6, 1.6, ikrig.STAND_UP)
+                    if ground.hit && s.y - ground.point.y < metrics.CONTACT && went / step > SKATE_SPEED && went > dragged { dragged = went }
+                    q = q + 1
+                }
+                if dragged > 0.0 {
+                    if sc[o + 5] <= 0.0 { p.scuff_steps = p.scuff_steps + 1 }
+                    p.scuff_t = p.scuff_t + step
+                    sc[o + 5] = sc[o + 5] + dragged
+                    if sc[o + 5] > p.scuff_most { p.scuff_most = sc[o + 5] }
+                }
+            }
+            sc[o] = heel.x
+            sc[o + 1] = heel.z
+            sc[o + 2] = toe.x
+            sc[o + 3] = toe.z
+            sc[o + 4] = 1.0
+        } else {
+            sc[o + 4] = 0.0
+            sc[o + 5] = 0.0
+        }
+        side = side + 1
+    }
+}
+
+// A walking figure's arms, as drawn: how deep either forearm is inside a
+// thigh's flesh, past ARM_IN (#1370); and how far each hand travels ahead
+// and back of the hips over its leg's stride, from one landing of its foot
+// to the next, at a walk between SWING_FROM and SWING_TO m/s (#1369).
+// AE3D_CLIPARMS=1 reads the take's own hands (the graph's pose, before any
+// layer) instead.
+const ARM_IN = 0.005
+const SWING_FROM = 1.1
+const SWING_TO = 1.7
+
+arms(p: *Plaza, w: *Walker, step: float) {
+    // Inside: each forearm against both thighs' flesh, the skin's fitted
+    // at rest (ae3d.arms), on the pose drawn.
+    a_of = animator.arms_of(character.animator_of(w.person as *Character))
+    deepest = 0.0
+    side = 0
+    while side < 2 {
+        deep = arms.arms_inside(a_of, w.worlds, side)
+        if deep > deepest { deepest = deep }
+        side = side + 1
+    }
+    if deepest > ARM_IN { p.arm_in_t = p.arm_in_t + step }
+    if deepest > p.arm_in_most { p.arm_in_most = deepest }
+    feet = character.feet_of(w.person as *Character)
+    if feet == null { return }
+    fa = w.arm_fa as float[]
+    hips = joint_at(w, pose.PELVIS)
+    ahead = core.quat_apply(behaviour.object_rotation(w.object as *GameObject), core.vec3(0.0, 0.0, 1.0))
+    speed = core.v3_len(mover.velocity(character.mover_of(w.person as *Character)))
+    side = 0
+    while side < 2 {
+        o = side * 3
+        h = joint_at(w, pose.HAND_L + (pose.HAND_R - pose.HAND_L) * side)
+        d = core.v3_dot(core.v3_sub(h, hips), ahead)
+        if core.env_int("AE3D_CLIPARMS", 0) == 1 {
+            // The take's own hand, the graph's pose before any layer.
+            a = character.animator_of(w.person as *Character)
+            rg = animator.rig(a)
+            if animator.pose_graph(a) != null {
+                cw = pose.new(rg)
+                pose.world(rg, animator.pose_graph(a), cw)
+                ch = clips.ground_point(rg, pose.translation(cw, pose.human(rg, pose.HAND_L + (pose.HAND_R - pose.HAND_L) * side)))
+                cp = clips.ground_point(rg, pose.translation(cw, pose.human(rg, pose.PELVIS)))
+                pose.release(cw)
+                d = core.v3_dot(core.v3_sub(ch, cp), ahead)
+            }
+        }
+        // A stride from one of its foot's landings to the next: the clip's
+        // contact on it rising past a half.
+        stepping = animator.contact_weight(character.animator_of(w.person as *Character), side) < 0.5
+        if stepping && fa[o + 2] < 0.5 {
+            if fa[o + 1] > fa[o] && speed >= SWING_FROM && speed <= SWING_TO {
+                p.swing_sum = p.swing_sum + (fa[o + 1] - fa[o])
+                p.swing_n = p.swing_n + 1
+                p.swing_speed = p.swing_speed + speed
+            }
+            fa[o] = d
+            fa[o + 1] = d
+        }
+        if d < fa[o] { fa[o] = d }
+        if d > fa[o + 1] { fa[o + 1] = d }
+        fa[o + 2] = 0.0
+        if stepping { fa[o + 2] = 1.0 }
+        side = side + 1
+    }
+}
+
 // The meters, from METER_FROM on: a walker's walking, a risen one's getting
 // up and standing again.
 meter(p: *Plaza, step: float) {
@@ -1259,11 +1391,16 @@ meter(p: *Plaza, step: float) {
             watch_feet(p, w)
             skating(p, w, step)
             in_air(p, w, step)
+            scuffing(p, w, step)
+            arms(p, w, step)
         } else {
             w.toe_seen = false
             w.was_known = false
             w.air_l = 0.0
             w.air_r = 0.0
+            sc = w.scuff as float[]
+            sc[4] = 0.0
+            sc[10] = 0.0
         }
         if w.state == RISING || w.state == RISEN { metrics.meter_take(w.rise as *Meter, step) }
         i = i + 1
@@ -2800,7 +2937,13 @@ meters_report(p: *Plaza) {
         if core.env_int("AE3D_EACH", 0) == 1 { println("  person ${k} (struck ${w.knocks}): skate ${metrics.meter_worst(m, metrics.SKATE) * 1000.0} mm at ${metrics.meter_when(m, metrics.SKATE)} s, cross ${metrics.meter_worst(m, metrics.FEET_CROSS) * 1000.0} mm at ${metrics.meter_when(m, metrics.FEET_CROSS)} s, pop ${metrics.meter_worst(m, metrics.POP)} (${pose.name(animator.rig(character.animator_of(w.person as *Character)), metrics.meter_joint(m, metrics.POP))}) at ${metrics.meter_when(m, metrics.POP)} s, thrown ${metrics.meter_worst(m, metrics.FOOT_THROW)} at ${metrics.meter_when(m, metrics.FOOT_THROW)} s, flicker ${metrics.meter_worst(m, metrics.FLICKER)} (${flicker_joint(w, m)}) at ${metrics.meter_when(m, metrics.FLICKER)} s, ${metrics.meter_flickers(m)} past ${metrics.FLICKER_ANGLE}") }
         k = k + 1
     }
-    println("plaza meters ${p.seconds as int} s: walking, a toe skating ${skate * 1000.0} mm at worst, a sole ${sunk * 1000.0} mm into the ground, a foot ${cross * 1000.0} mm past the hips' middle (below 0, never); the fastest joint ${pop} rad/s, the takes' own ${own}; a toe thrown ${thrown} m/s faster than its clip has it; a leg flickering ${flicker} rad at worst, ${flickers} flickers past ${metrics.FLICKER_ANGLE} rad; getting up, a joint ${p.rise_pop} rad/s past its get-up's own fastest at worst (get-up ${p.rise_pop_k}); ${p.air_long} steps in the air past ${AIR_LONG} s, the longest ${p.air_most} s")
+    swing_mean = 0.0
+    swing_at = 0.0
+    if p.swing_n > 0 {
+        swing_mean = p.swing_sum / (p.swing_n as float)
+        swing_at = p.swing_speed / (p.swing_n as float)
+    }
+    println("plaza meters ${p.seconds as int} s: walking, a toe skating ${skate * 1000.0} mm at worst, a sole ${sunk * 1000.0} mm into the ground, a foot ${cross * 1000.0} mm past the hips' middle (below 0, never); the fastest joint ${pop} rad/s, the takes' own ${own}; a toe thrown ${thrown} m/s faster than its clip has it; a leg flickering ${flicker} rad at worst, ${flickers} flickers past ${metrics.FLICKER_ANGLE} rad; getting up, a joint ${p.rise_pop} rad/s past its get-up's own fastest at worst (get-up ${p.rise_pop_k}); ${p.air_long} steps in the air past ${AIR_LONG} s, the longest ${p.air_most} s; a stepping foot scuffing the ground ${p.scuff_t} s over ${p.scuff_steps} steps, ${p.scuff_most * 1000.0} mm in one at most; a forearm inside a thigh ${p.arm_in_t} s past ${ARM_IN * 1000.0} mm, ${p.arm_in_most * 1000.0} mm at most; a hand's swing ${swing_mean * 1000.0} mm ahead and back a stride over ${p.swing_n} strides at ${swing_at} m/s")
 }
 
 new_walker() -> *Walker {
@@ -2815,6 +2958,7 @@ new_walker() -> *Walker {
     w.turned = calloc(2, 8)
     w.low = calloc(2, 8)
     w.toe_last = calloc(6, 8)
+    w.scuff = calloc(12, 8)
     return w
 }
 
@@ -2825,6 +2969,7 @@ walker_free(w: *Walker) {
     if w.drawn != null { pose.release(w.drawn) }
     if w.worlds != null { pose.release(w.worlds) }
     if w.thick != null { free(w.thick) }
+    if w.arm_fa != null { free(w.arm_fa) }
     if w.marks != null { free(w.marks) }
     free(w.hinges)
     free(w.reach)
@@ -2836,6 +2981,7 @@ walker_free(w: *Walker) {
     free(w.turned)
     free(w.low)
     free(w.toe_last)
+    free(w.scuff)
     if w.feet_pose != null { pose.release(w.feet_pose) }
     free(w as ptr)
 }

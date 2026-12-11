@@ -30,6 +30,8 @@ A start is played by the distance come and a stop by the distance left to rest (
 
 A walk's stop ends within one to two steps, as people's do (Jaeger and Vanitchatchavan 1992, J Biomech 25(10); Sparrow and Tirosh 2005, Gait & Posture 22(4); #1024). The library's stops, measured by `tools/measure_stops.ae` (#1024, 2026-11-18): 19 stops, none from a run, braking from 0.63 to 1.66 m/s over 1.0 to 2.95 s and 0.38 to 2.44 m; their peak deceleration over 0.2 s 1.1 to 4.3 m/s^2.
 
+- **Leaving a stop.** A stop under way is left for the walk, or for a start if it had come to rest, when going has been asked for `mover.GO_COMMIT` (0.15 s, about a person's simple reaction time) without a break: the graph's `go_for`. It counts only what is asked, not "go" kept on through a steered ask passing through nothing (`GO_HOLD`). Left at once, an ask that flickered for a few frames (a wall's read letting go) took a stop to the walk and back, a stepping foot drawn 30 cm on in a frame (plaza seeds 2 and 6, #1389). `test_stop_commit`: asked for 0.1 s a third of a second into a stop, it keeps the stop; asked for 0.5 s, it sets off.
+
 `test_stop_speeds` (the UE5 mannequin on 100STYLE's gaits, let go at each speed; 6 checks, 2026-11-30, `83958b0e`):
 
 | from | at rest in | over | footfalls | peak braking over 0.2 s | a toe's skate | a foot after rest |

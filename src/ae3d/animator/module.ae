@@ -49,6 +49,7 @@ import ae3d.physics
 import ae3d.jobs
 import ae3d.profiler
 import ae3d.springs
+import ae3d.arms
 
 exports (
     springs_of, springs_from_file, of_object,
@@ -61,7 +62,7 @@ exports (
     root_moved, ground_speed, add_layer, layer_weight, layer_weight_now, layer_restart, layer_time, layer_rate, layer_done,
     face_on, face_off, blink, blinker, saccades, look, speak, speak_off,
     breathe_on, breathe_off, breath_weight, breath, sway, BREATH_SECONDS, BREATH_PITCH, WEIGHT_SECONDS, WEIGHT_SHIFT, BREATH_STILL,
-    set_feet, feet, set_hands, hands, look_at, look_off, look_sight, look_cut, aim_at, aim_off, trunk_aim, set_body, body, evaluate, pose_now, pose_graph, pose_unheld, pose_shown, add_post, remove_post, hold, on_free, on_free_off, show, set_fixed, fixed,
+    set_feet, feet, set_hands, hands, set_arms, arms_of, look_at, look_off, look_sight, look_cut, aim_at, aim_off, trunk_aim, set_body, body, evaluate, pose_now, pose_graph, pose_unheld, pose_shown, add_post, remove_post, hold, on_free, on_free_off, show, set_fixed, fixed,
     contact_weight, plant_weight, duty, takes_playing, running, stopping, RUN_DUTY, figure_object, update_now,
     event_count, event_name, fired,
     take_over, set_every, update_every, graph_cost, cost_averaged, state_sample,
@@ -219,6 +220,8 @@ struct Animator {
     blend_t: float
     eased_from: float              // the largest joint offset the last transition eased out of, radians
     eased_need: float              // the fastest its easing turns a joint, radians a second
+    cycle_drawn: float             // cycle_share as last drawn
+    cycle_from: float              // and as the transition under way began: eased out of (cycle_share)
     blend_time: float
     layers: ptr                    // list of *Layer
     takes: ptr                     // list of *Take this animator loaded and frees
@@ -238,6 +241,7 @@ struct Animator {
     rest_ref: ptr                // scratch: the gait's pose where the stop rests, the rig's space
     feet: ptr                      // *Feet (ikrig), or null
     hands: ptr                     // *Hands (ikrig), or null
+    arms: ptr                      // *Arms (ae3d.arms): the free arms' swing and clearance, or null
     look: ptr                      // *Look (ikrig), or null
     // The face (#910, face_on): procedural blinks laid over the curves of
     // the eyes' blink shapes, and saccades the look turns the eyes by;
@@ -586,6 +590,7 @@ animator_free(a: *Animator) {
     if a.feet != null { ikrig.feet_free(a.feet as *Feet) }
     if a.shaper != null { heap.free(a.shaper as *Shaper) }
     if a.hands != null { ikrig.hands_free(a.hands as *Hands) }
+    if a.arms != null { arms.arms_free(a.arms as *Arms) }
     if a.look != null { ikrig.look_free(a.look as *Look) }
     face_off(a)
     speak_off(a)
@@ -1091,6 +1096,8 @@ inertialize(a: *Animator, now: ptr, before: ptr, target: ptr, ahead: ptr, second
     a.eased_from = 0.0
     a.eased_need = 0.0
     a.ease_feet = false
+    // The gait's share as drawn, eased out of with the pose (cycle_share).
+    a.cycle_from = a.cycle_drawn
     // The feet's contacts as last drawn, eased into the new state's through
     // this transition (#966), whatever began it: taken in play alone, a
     // matcher's change eased from a stale weight, a foot in the air read as
@@ -1750,7 +1757,7 @@ blend_pace(s: *State, cycle: float) -> float {
         // Its walking takes at a walker's step for the speed asked and the
         // figure's legs (WALK_STEP, #1238), by how much they weigh: never
         // slower than the takes' own pace, as the feet shorten a stride
-        // (state_stride) but do not lengthen one past the clip's.
+        // (state_stride) and lengthen one only past PACE_MOST.
         if s.cadence == CADENCE_HUMAN {
             ran = run_share(s)
             own = pace
@@ -1773,8 +1780,13 @@ blend_pace(s: *State, cycle: float) -> float {
 // What blend `s`'s pace leaves of its stride (ikrig.feet_set_pace_stride):
 // played faster than its parameter's speed (held at PACE_LEAST), its steps
 // as much shorter, so they cover the ground the figure does, as UE5 cuts a
-// stride its play rate is clamped at. A take, or a blend whose parameter
-// is no speed, keeps its stride.
+// stride its play rate is clamped at; played slower (held at PACE_MOST),
+// as much longer, as UE5's stride warping lengthens one, up to
+// ikrig.STRIDE_MOST. Kept to its own stride there, a figure asked 6 m/s of
+// gaits that play 2.99 at the most outran its feet: each planted toe was
+// carried 0.32 m on with the figure before its lock let it go as a slip,
+// and the swing caught its clip up at 19 m/s (test_feet_edges walk 24,
+// #1413). A take, or a blend whose parameter is no speed, keeps its stride.
 state_stride(s: *State) -> float {
     if s == null || (s.kind != STATE_BLEND && s.kind != STATE_BLEND2) { return 1.0 }
     cycle = blend_cycle(s)
@@ -1782,8 +1794,8 @@ state_stride(s: *State) -> float {
     played = blend_speed(s, cycle) * s.pace
     asked = s.param
     if s.kind == STATE_BLEND2 { asked = core.sqrt_of(s.param * s.param + s.param2 * s.param2) }
-    if played <= 0.0001 || asked < 0.0 || asked >= played { return 1.0 }
-    return asked / played
+    if played <= 0.0001 || asked < 0.0 { return 1.0 }
+    return core.clampf(asked / played, 0.0, ikrig.STRIDE_MOST)
 }
 
 // The stride the gait drawn steps at (state_stride), eased through a
@@ -1895,7 +1907,15 @@ duty(a: *Animator) -> float {
 // only a gait's steps go round a curve. Bent as if walking, a get-up's feet
 // were carried round the curve its body turned on the ground, a planted
 // foot let go and drawn from its take, its calf at 51.9 rad/s against the
-// take's own 43.5 (test_knockdowns seed 22, #1213).
+// take's own 43.5 (test_knockdowns seed 22, #1213). Rising through an
+// inertialized transition (a gait taken up), it eases from the share drawn
+// as it began, as the pose eases from the pose drawn: taken whole at once,
+// a walk taken up out of its stop bent a foot round the curve the stop had
+// turned on 22 cm in a frame, its target thrown at 7.2 m/s (plaza seed 8's
+// person 14, #1388). Falling (a gait into its stop or an act), it goes at
+// once, as before: eased out too, the plaza's thrown toes rose from a
+// median of 4.58 to 5.65 m/s a seed over seeds 1 to 20 (eased in alone,
+// 4.63, and the feet crossing 84 to 79 mm a seed at worst, on the mean).
 cycle_share(a: *Animator) -> float {
     s = state_at(a, a.current)
     if s == null { return 0.0 }
@@ -1905,8 +1925,13 @@ cycle_share(a: *Animator) -> float {
         if old != null {
             u = core.clampf(a.fade_t / a.fade_time, 0.0, 1.0)
             w = u * u * (3.0 - 2.0 * u)
-            return state_cycles(old) * (1.0 - w) + now * w
+            now = state_cycles(old) * (1.0 - w) + now * w
         }
+    }
+    if a.blend_time > 0.0 && a.blend_t < a.blend_time && now > a.cycle_from {
+        u = core.clampf(a.blend_t / a.blend_time, 0.0, 1.0)
+        w = u * u * (3.0 - 2.0 * u)
+        now = a.cycle_from * (1.0 - w) + now * w
     }
     return now
 }
@@ -2160,6 +2185,11 @@ set_feet(a: *Animator, f: *Feet) {
 // Hands put on grips by `h` (ae3d.ikrig.hands_new), taken by the animator and
 // freed with it; the game moves the grips (ikrig.hands_set).
 set_hands(a: *Animator, h: *Hands) { a.hands = h as ptr }
+
+// The free arms' layer (ae3d.arms), solved after the feet and before the
+// aim, the look and the holds; freed with the animator, as its feet are.
+set_arms(a: *Animator, x: *Arms) { a.arms = x as ptr }
+arms_of(a: *Animator) -> *Arms { return a.arms as *Arms }
 hands(a: *Animator) -> *Hands { return a.hands as *Hands }
 feet(a: *Animator) -> *Feet { return a.feet as *Feet }
 
@@ -3313,6 +3343,8 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         }
     }
     clock = profile_add(PROF_GRAPH, clock)
+    // The gait's share drawn this frame: what the next transition eases out of.
+    a.cycle_drawn = cycle_share(a)
     // The graph's own pose, kept for the transitions that ease out of it:
     // the layers, aims, lift and feet go on after it, and on whatever comes
     // next. Eased out of the pose drawn, a transition took its lift and
@@ -3338,7 +3370,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     if a.feet != null {
         orient_step(a, dt)
         ikrig.feet_set_gait_turn(a.feet as *Feet, a.orient)
-        ikrig.feet_set_cycle(a.feet as *Feet, cycle_share(a))
+        ikrig.feet_set_cycle(a.feet as *Feet, a.cycle_drawn)
         stride_now = pace_stride(a)
         ikrig.feet_set_pace_stride(a.feet as *Feet, stride_now)
         rest_settle(a, stride_now)
@@ -3419,6 +3451,28 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     }
     clock = profile_add(PROF_LOOK, clock)
     apply_face(a, dt)
+    // The free arms swung with the walk and kept off the thighs (#1369,
+    // #1370), after the aim and the look have turned the trunk that carries
+    // them: solved before the look, a walker turning its chest to watch a
+    // car carried its cleared forearm 8 mm back into its thigh. The body's
+    // reach and the holds take an arm they use from here.
+    if a.arms != null {
+        held = 0
+        while held < 2 {
+            arms.arms_set_free(a.arms as *Arms, held, 1.0 - ikrig.hands_owned(a.hands as *Hands, held))
+            held = held + 1
+        }
+        // A gait's, standing (cycle_share, as the feet bend round a curve
+        // only in one): a get-up's take, its trunk up and its root moving,
+        // had its hands' push off the floor read as a stride and swung
+        // further, a joint 24 cm under the floor (test_knockdowns).
+        stand_share = ikrig.trunk_upright(r, a.worlds) * a.cycle_drawn
+        from_takes = 1.0
+        now_state = state_at(a, a.current)
+        if shaping(a) || now_state != null && now_state.kind == STATE_POSE { from_takes = 0.0 }
+        arms.arms_set_stand(a.arms as *Arms, stand_share, from_takes)
+        arms.arms_solve(a.arms as *Arms, a.out, a.worlds, a.ground_speed, dt)
+    }
     if a.body != null { ikrig.body_solve(a.body as *Body, r, a.out, a.worlds) }
     if a.hands != null {
         if a.unheld == null { a.unheld = pose.new(r) }
@@ -5433,13 +5487,14 @@ state_size(a: *Animator) -> int {
     }
     n = n + ikrig.FEET_STATE_MOST + 96
     if a.springs != null { n = n + springs.state_size(a.springs as *Springs) }
+    n = n + 1 + arms.ARMS_STATE
     return n
 }
 
 // Everything the animator carries from one step to the next, into `out`
 // from `at`: the poses it drew and eases from, its inertialization, its
 // states' times and blends, its layers, its parameters, its fades, lift
-// and warp, and its feet, look, aims and springs whole (ikrig's and
+// and warp, and its feet, look, aims, springs and arms whole (ikrig's and
 // springs' state_write). What a copy of the figure on another peer takes
 // to draw as this one does from here (ae3d.netanim's snapshot, #911); its
 // graph, takes and rig are its own, made the same way. Returns where it
@@ -5541,6 +5596,9 @@ state_write(a: *Animator, out: float[], at: int) -> int {
     out[n] = state_flag(a.springs != null)
     n = n + 1
     if a.springs != null { n = springs.state_write(a.springs as *Springs, out, n) }
+    out[n] = state_flag(a.arms != null)
+    n = n + 1
+    if a.arms != null { n = arms.arms_state_write(a.arms as *Arms, out, n) }
     return n
 }
 
@@ -5733,6 +5791,17 @@ state_read(a: *Animator, saved: float[], at: int, blend: float) -> int {
     }
     if saved[n] > 0.5 {
         n = springs.state_read(springs_of(a), saved, n + 1)
+    } else {
+        n = n + 1
+    }
+    // The arms only if this figure has them (a character's are made with
+    // it); a state without them leaves these as they were.
+    if saved[n] > 0.5 {
+        if a.arms != null {
+            n = arms.arms_state_read(a.arms as *Arms, saved, n + 1)
+        } else {
+            n = n + 1 + arms.ARMS_STATE
+        }
     } else {
         n = n + 1
     }
