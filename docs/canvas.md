@@ -361,9 +361,20 @@ the ambient, hemisphere and environment's radiance along its own normal (its
 normal map in a frame of its own uv) at its own roughness, over the rest
 times one less its Fresnel; the sheen's Charlie BRDF on each light and its
 IBLSheenBRDF on the irradiance, the light below it scaled by their energy
-compensation. The transmission's words (transmission, its map, thickness,
-its map, attenuation distance and colour) are in the layout and refused
-unless 0: ae3d does not draw a transmission pass yet. A texture can be a
+compensation. The transmission (its words were in version 13 from the
+start, so it took no new version): a batch with a transmissive draw first
+draws three.js's transmission target, a float canvas of its size with its
+whole mip chain, holding the background and the opaque draws in linear
+light (and, for a double-sided transmissive draw, its back faces, drawn into
+a second canvas that reads the first: ae3d's canvases have no multisampling,
+so the one three.js resolves from cannot be read while it is drawn into);
+the draw refracts the view's direction through its normal at 1 / ior,
+projects the exit point at its thickness (times the world matrix's scale)
+to the target, reads it with three.js's bicubic filter at a level its
+roughness and ior ask, and mixes its diffuse to that by the transmission,
+with Beer's law for an attenuation colour and distance. The target takes
+the fourth slot's unit, so a transmissive draw's maps have three. Its
+edges are one sample's where three.js's target has four. A texture can be a
 cube of pixels (a CubeTexture of DataTextures, HDRCubeTextureLoader's:
 six square faces of RGBA bytes or half floats, flipY false), and a cube
 texture read without mipmaps (three.js's LinearFilter with
