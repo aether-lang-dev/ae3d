@@ -24,6 +24,11 @@
 // asked for, so a scene settles in a frame or two; a frame past them draws
 // what fitted.
 
+import std.string
+import std.fs
+import std.os
+import std.path
+import std.bytes
 import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkdevice
@@ -36,13 +41,14 @@ import ae3d.core
 
 exports (
     start, stop, started, acquire, release, materials, clusters_of, frame_start, queue, queue_pulled, pull_set, cull,
-    index_buffer, command_buffer, COMMAND_BYTES, kept_last, indices_last
+    index_buffer, command_buffer, COMMAND_BYTES, kept_last, indices_last, cache_reads, cache_writes, cache_dir, triangles_of, vertex_refs_of
 )
 
 extern calloc(count: int, size: int) -> ptr
 extern malloc(size: long) -> ptr
 extern realloc(p: ptr, size: long) -> ptr
 extern free(p: ptr)
+extern getenv(name: string) -> string
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern memmove(dst: ptr, src: ptr, n: long) -> ptr
 extern memset(p: ptr, value: int, n: long) -> ptr
@@ -507,6 +513,171 @@ replace(buffer: ptr, memory: ptr, bytes: int, usage: int) -> DeviceBuffer {
 // `ranges` (first index, count, `range_count` pairs; null for one): built
 // the first time a model asks, shared by every model after. Its handle, or
 // 0 when it could not be made.
+// --- the graphs' cache (#1443) ---------------------------------------------------------------------------------
+//
+// A graph is the mesh's bytes and its material ranges built, and nothing
+// else, so it is kept on disk keyed by them, as UE's derived data cache keeps
+// a Nanite build and ae3d_pipelines.cache keeps pipelines: a file a mesh in
+// ae3d_clusters beside the executable (AE3D_CLUSTER_CACHE's directory; 0 for
+// none), named by a 64-bit hash of the vertices, the indices, the ranges and
+// the builder's fingerprint -- its own graph of a fixed grid, hashed -- so a
+// builder that makes other graphs reads none of the old ones. Built, a mesh
+// the size of Paddock's armco (163,216 vertices, 970,224 indices) held the
+// start 1.56 s, 1.22 of it simplifying (test_start_uploads).
+const CACHE_DIR = "ae3d_clusters"
+const FINGER_SIDE = 24
+
+var g_cache_dir = ""
+var g_cache_known = false
+var g_finger = 0 as long
+var g_cache_reads = 0
+var g_cache_writes = 0
+
+// How many graphs the cache gave and took, for as long as the process runs.
+cache_reads() -> int { return g_cache_reads }
+cache_writes() -> int { return g_cache_writes }
+
+cache_dir() -> string {
+    if g_cache_known { return g_cache_dir }
+    g_cache_known = true
+    asked = getenv("AE3D_CLUSTER_CACHE")
+    if asked != null && string.equals(asked, "0") == 1 { return g_cache_dir }
+    if asked != null && string.length(asked) > 0 {
+        g_cache_dir = string.concat(asked, "")
+    } else {
+        exe = os.argv0()
+        if string.length(exe) == 0 {
+            g_cache_dir = string.concat(CACHE_DIR, "")
+        } else {
+            dir = path.dirname(exe)
+            g_cache_dir = path.join(dir, CACHE_DIR)
+            string.free(dir)
+        }
+        string.free(exe)
+    }
+    g_finger = fingerprint()
+    return g_cache_dir
+}
+
+// `bytes` bytes at `p` hashed into `h` (FNV-1a's prime over 64-bit words,
+// then the bytes left).
+hash_in(h: long, p: ptr, bytes: int) -> long {
+    if p == null || bytes <= 0 { return h }
+    words = p as long[]
+    n = bytes / 8
+    i = 0
+    while i < n {
+        h = (h ^ words[i]) * 1099511628211
+        h = h ^ (h >> 29)
+        i = i + 1
+    }
+    tail = p as uint8[]
+    i = n * 8
+    while i < bytes {
+        h = (h ^ (tail[i] as long)) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+// The builder's graph of a FINGER_SIDE grid of hills, packed and hashed.
+fingerprint() -> long {
+    side = FINGER_SIDE
+    vertices = calloc(side * side * clusterlod.VERTEX_FLOATS, 4) as f32[]
+    i = 0
+    while i < side * side {
+        x = (i % side) as float
+        z = (i / side) as float
+        vertices[i * clusterlod.VERTEX_FLOATS] = x as f32
+        vertices[i * clusterlod.VERTEX_FLOATS + 1] = (core.sin_of(x * 0.7) * core.cos_of(z * 0.5)) as f32
+        vertices[i * clusterlod.VERTEX_FLOATS + 2] = z as f32
+        vertices[i * clusterlod.VERTEX_FLOATS + 4] = 1.0 as f32
+        i = i + 1
+    }
+    quads = (side - 1) * (side - 1)
+    indices = calloc(quads * 6, 4) as int[]
+    q = 0
+    while q < quads {
+        x = q % (side - 1)
+        z = q / (side - 1)
+        a = z * side + x
+        indices[q * 6] = a
+        indices[q * 6 + 1] = a + side
+        indices[q * 6 + 2] = a + 1
+        indices[q * 6 + 3] = a + 1
+        indices[q * 6 + 4] = a + side
+        indices[q * 6 + 5] = a + side + 1
+        q = q + 1
+    }
+    h = 1469598103934665603 as long
+    cm = clusterlod.build(vertices as ptr, side * side, indices as ptr, quads * 6, null, 0)
+    if cm != null {
+        packed, length = clusterlod.graph_pack(cm)
+        h = hash_in(h, packed, length)
+        free(packed)
+        clusterlod.free_mesh(cm)
+    }
+    free(indices as ptr)
+    free(vertices as ptr)
+    return h
+}
+
+// The cache's file for a mesh: its key as 16 hex digits.
+cache_file(dir: string, key: long) -> string {
+    digits = "0123456789abcdef"
+    name = ""
+    k = 0
+    while k < 16 {
+        nibble = ((key >> ((15 - k) * 4)) & 15) as int
+        next = string.concat(name, string.substring(digits, nibble, nibble + 1))
+        string.free(name)
+        name = next
+        k = k + 1
+    }
+    file = string.concat(name, ".clusters")
+    string.free(name)
+    at = path.join(dir, file)
+    string.free(file)
+    return at
+}
+
+// The mesh's graph: from the cache where it holds it, else built (and kept
+// there when it made one).
+built(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ranges: ptr, range_count: int) -> *ClusterMesh {
+    dir = cache_dir()
+    if string.length(dir) == 0 { return clusterlod.build(vertices, vertex_count, indices, index_count, ranges, range_count) }
+    key = g_finger
+    key = hash_in(key, vertices, vertex_count * clusterlod.VERTEX_FLOATS * 4)
+    key = hash_in(key ^ (vertex_count as long), indices, index_count * 4)
+    key = hash_in(key ^ (index_count as long), ranges, range_count * 8)
+    key = key ^ (range_count as long)
+    file = cache_file(dir, key)
+    if fs.exists(file) == 1 {
+        content, length, err = fs.read_binary(file)
+        if err == "" && length > 0 {
+            held = bytes.new(length)
+            bytes.copy_from_string(held, 0, content, length)
+            cm = clusterlod.graph_unpack(bytes.data(held), length)
+            bytes.free(held)
+            if cm != null {
+                g_cache_reads = g_cache_reads + 1
+                string.free(file)
+                return cm
+            }
+        }
+    }
+    cm = clusterlod.build(vertices, vertex_count, indices, index_count, ranges, range_count)
+    if cm != null && clusterlod.refused(cm) == clusterlod.REFUSED_NONE && clusterlod.cluster_count(cm) > 0 {
+        packed, length = clusterlod.graph_pack(cm)
+        _made = fs.mkdir_p(dir)
+        err = fs.write_atomic(file, (packed as byte[])[0..length])
+        if err == "" { g_cache_writes = g_cache_writes + 1 } else { println("ae3d: a cluster graph was not kept in ${dir}: ${err}") }
+        free(packed)
+    }
+    string.free(file)
+    return cm
+}
+
 acquire(mesh: int, source: ptr, ranges: ptr, range_count: int) -> int {
     if !g_started || mesh <= 0 { return 0 }
     h = 1
@@ -518,8 +689,8 @@ acquire(mesh: int, source: ptr, ranges: ptr, range_count: int) -> int {
         }
         h = h + 1
     }
-    cm = clusterlod.build(geometry.mesh_vertex_data(source), geometry.mesh_vertex_count(source),
-                          geometry.mesh_index_data(source), geometry.mesh_index_count(source), ranges, range_count)
+    cm = built(geometry.mesh_vertex_data(source), geometry.mesh_vertex_count(source),
+               geometry.mesh_index_data(source), geometry.mesh_index_count(source), ranges, range_count)
     // A mesh whose indices or ranges run outside it gets no graph and is
     // drawn whole, and says why (#1266).
     if cm != null && clusterlod.refused(cm) != clusterlod.REFUSED_NONE {
@@ -663,6 +834,17 @@ materials(handle: int) -> int {
 clusters_of(handle: int) -> int {
     if !valid(handle) { return 0 }
     return graph_at(handle).count
+}
+
+// A graph's triangles and vertex references over all its clusters.
+triangles_of(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return graph_at(handle).tri_count
+}
+
+vertex_refs_of(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return graph_at(handle).ref_count
 }
 
 forget_graph_buffers() {

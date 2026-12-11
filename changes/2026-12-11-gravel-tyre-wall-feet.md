@@ -1,4 +1,4 @@
-### Gravel beds, tyre walls, a stand step that keeps up, a toe lock on the bent tip, kinds kept across a clear, textures taken up together
+### Gravel beds, tyre walls, a stand step that keeps up, a toe lock on the bent tip, kinds kept across a clear, textures taken up together, cluster graphs cached
 
 - **Gravel drag (#1439):** `vehicle.set_surface_drag(car, material, share)`
   pushes a share of each wheel's load against its travel on that ground,
@@ -57,4 +57,13 @@
   channel, and the cover search reads a 256-bin alpha count instead of
   the level 20 times: 13.2 to 4 ms for a 1024-texel card, every byte the
   same (0 of 786,432 differ).
+- **Cluster graphs kept on disk (#1443, part):** a mesh's cluster LOD
+  graph was built on the CPU as the model was added: 1.56 s for one mesh
+  the size of Paddock's armco, 1.22 s of it simplifying, while its upload
+  took 3.6 ms. The graph depends only on the mesh's bytes and material
+  ranges, so it is now kept in `ae3d_clusters` beside the executable
+  (`AE3D_CLUSTER_CACHE`), keyed by their hash and the builder's
+  fingerprint (its graph of a fixed grid, hashed), as UE's derived data
+  cache keeps Nanite builds. Read back: 13 to 20 ms, the same clusters,
+  triangles and references.
 - **aephysics** dfe962a (bit-identical to 07b1240 for ae3d; #325 shares a tree link's response among its contacts).
