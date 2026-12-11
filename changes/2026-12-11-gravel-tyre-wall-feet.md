@@ -74,6 +74,21 @@
   5.6 mm into the other's for 0.05 s (`test_get_up_pair`). At 20 a
   second that layout is clear, the longest wait past the plan goes 1.29
   to 0.78 s, and a knockdown's planning 2.98 to 3.22 ms on average.
+- **A peeled toe lock let go once, not twice:** a toe lock the leg could
+  not reach was let go from the ankle as drawn, which carried its peel,
+  and the peel's ease-out turned it again about the tip. A walker turning
+  on the spot with crossed legs, peeled 1.05 rad, had its ankle put 21 cm
+  on in a frame (the plaza's seed 3 person 12, toe thrown 8.4 m/s). It is
+  let go from the ankle asked for before the peel, as a slip is (#1388):
+  0.6 m/s in that frame.
+- **A slip step lifted by its clip is not set down by a touch:** stepping
+  down off the kerb, a trailing foot's slip step touched the kerb's top
+  0.23 m up, was locked there, let go the next frame and held four frames
+  as the clip swung on, then caught up at 8.6 m/s (seed 8 person 13). A
+  touch sets a slip down only where the clip has the foot down. Over the
+  plaza's seeds 3 to 8 the worst toe thrown goes 8.41 / 3.67 / 2.20 / 4.87
+  / 5.44 / 8.60 to 4.15 / 3.67 / 2.95 / 4.87 / 3.51 / 4.39 m/s (main
+  4.12 / 5.22 / 3.60 / 4.14 / 6.02 / 4.39).
 - **Hold cost (#1198, part):** the hands' keep-out reads each torso
   joint's world balls and flesh points once a pose, not once a call
   (`arm_depth` ran 37 to 151 times a step). An aimed hold's step 165 to
