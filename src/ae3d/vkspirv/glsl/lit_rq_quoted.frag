@@ -176,6 +176,7 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
+    int sun_rays;
     vec4 wind;
     vec4 wind_clock;
     vec4 wind_drift;
@@ -1203,16 +1204,19 @@ float ae3d_shaders_lit_ray_shadow_factor(vec3 normal) {
     vec2 pixel = gl_FragCoord.xy;
     float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
     float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
+    float ring = fract(52.9829189 * fract(0.00583715 * pixel.x + 0.06711056 * pixel.y) + float(eye.ray_frame) * 0.7548776662);
+    int taps = clamp(world.sun_rays, 1, 4);
+    float share = 1.0 / float(taps);
     float blocked = 0.0;
-    for (int i = 0; i < 4; i += 1) {
-        float radius = spread * sqrt((float(i) + 0.5) / 4.0);
+    for (int i = 0; i < taps; i += 1) {
+        float radius = spread * sqrt((float(i) + ring) * share);
         float angle = float(i) * 2.3999632 + turn;
         vec3 direction = normalize(to_light + side * (radius * cos(angle)) + up * (radius * sin(angle)));
         if (ae3d_shaders_lit_ray_blocked(origin, direction)) {
             blocked = blocked + 1.0;
         }
     }
-    return mix(1.0, shading.shadow_intensity, blocked / 4.0);
+    return mix(1.0, shading.shadow_intensity, blocked * share);
 }
 
 float ae3d_shaders_lit_ground_cloud_shadow(vec3 world_pos, vec2 drift) {

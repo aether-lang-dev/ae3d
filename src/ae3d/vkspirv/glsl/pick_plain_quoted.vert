@@ -139,6 +139,7 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
+    int sun_rays;
     vec4 wind;
     vec4 wind_clock;
     vec4 wind_drift;

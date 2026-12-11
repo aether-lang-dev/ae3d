@@ -1048,6 +1048,18 @@ millisecond of scene time in the city at 720p (3.4 to 4.5 ms with 400
 figures); the shadow map's penumbra is untouched, since only what the
 rays shadow takes the size.
 
+Under a temporal pass (TAA or DLSS) a lit pixel traces one ray a frame
+instead of four (#1430), as UE5 traces a directional light's source
+angle and leaves the average to its denoiser. Each frame's ray falls on
+another ring of the disc, the rings stratified and jittered by a second
+per-pixel noise turned on the plastic number, so the frames the pass folds
+cover the whole disc. The soft sun then costs about what a point sun does:
+in `examples/race_track` at 720p the real sun's size added 0.037 ms of
+scene time with four rays and adds 0.003 ms with one. `tests/test_ray_shadows`
+holds the folded frame to the same half-lit edge as four rays
+(`renderer_sun_rays` says which is in force); `AE3D_RAY_DUMP` writes it as
+`ray_soft_taa.png`.
+
 Occlusion by ray: `engine_set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
 with the rays and the occlusion (`engine_set_ssao`) both on. The scene
 shader traces four cosine-weighted rays into the hemisphere over every

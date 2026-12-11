@@ -376,7 +376,8 @@ struct WorldState {
     float ray_occlusion;
     float ray_occlusion_strength;
     float ray_lamp_radius;
-    char ae_pad1[12];
+    int sun_rays;
+    char ae_pad1[8];
     float4 wind;
     float4 wind_clock;
     float4 wind_drift;
@@ -399,6 +400,7 @@ static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun
 static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
 static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
 static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, sun_rays) == 1364, "WorldState.sun_rays: std140");
 static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
 static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
@@ -1465,16 +1467,19 @@ static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, instance_accelera
     float2 pixel = ae_frag_coord.xy;
     float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
     float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
+    float ring = fract(52.9829189 * fract(0.00583715 * pixel.x + 0.06711056 * pixel.y) + float(eye.ray_frame) * 0.7548776662);
+    int taps = clamp(world.sun_rays, 1, 4);
+    float share = 1.0 / float(taps);
     float blocked = 0.0;
-    for (int i = 0; i < 4; i += 1) {
-        float radius = spread * sqrt((float(i) + 0.5) / 4.0);
+    for (int i = 0; i < taps; i += 1) {
+        float radius = spread * sqrt((float(i) + ring) * share);
         float angle = float(i) * 2.3999632 + turn;
         float3 direction = normalize(to_light + side * (radius * cos(angle)) + up * (radius * sin(angle)));
         if (ae3d_shaders_lit_ray_blocked(origin, direction, scene, cuts)) {
             blocked = blocked + 1.0;
         }
     }
-    return mix(1.0, shading.shadow_intensity, blocked / 4.0);
+    return mix(1.0, shading.shadow_intensity, blocked * share);
 }
 
 static float ae3d_shaders_lit_ground_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
