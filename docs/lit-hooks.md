@@ -6,9 +6,10 @@ surface hook that changes what the lit pass is about to light. Both are
 written in Aether with `quote`, as a screen pass is
 ([screen-pass.md](screen-pass.md)), and may capture values and textures of
 their own. A field of wheat drawn as instances is the case they were made
-for: each clump bent away from whatever walks through it, its cut and
-growth read from its instance, its heads given a sheen on the crests of the
-gusts, and the rest of its lighting, shadows, fog and motion the scene's.
+for: each clump bent away from whatever walks through it, its ripeness
+read from its instance, its heads given a sheen on the crests of the
+gusts, and the rest of its lighting, shadows, fog and pick the scene's.
+`examples/wheat_field.ae` is that field ([below](#the-example)).
 
 ```aether
 wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *LitHooks {
@@ -21,7 +22,7 @@ wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *
                 shift = shift + pushed(v.position, push.at[i], push.strength)   // a @quotable helper
                 i = i + 1
             }
-            standing = 1.0 - v.extras.x                                         // the instance's cut
+            standing = v.extras.x                                               // 0 for a cut stalk
             return HookVertex { position: v.position + shift * (bend * standing), normal: v.normal, uv: v.uv,
                                 colour: v.colour, paint: v.paint, local: v.local, origin: v.origin,
                                 extras: v.extras, eye: v.eye, time: v.time, wind: v.wind }
@@ -47,6 +48,19 @@ used in its place. The same can be written with plain calls, the hooks
 given first: `h = lithooks.hooks("plain")`, then
 `lithooks.surface(h) quote | s: HookSurface | -> s`.
 
+A model is drawn with them by `lithooks.attach`, its hooks' textures named
+in its block, on either backend:
+
+```aether,fragment
+lithooks.attach(stalks, wheat(push, 1.0, tint, 0.5, straw), wheathooks_spirv.wheat()) {
+    hook_texture(lithooks.SURFACE_HOOK, 0, straw_texture)    // engine_texture_new's, a loaded texture's
+}
+```
+
+and the program changes what they capture between frames through the hook
+(`gpu.set_float(lithooks.vertex_of(h), "bend", 2.0)`, `gpu.capture_struct`
+for a struct's cell), as below.
+
 ## What a hook reads and writes
 
 The lit shaders call two `@quotable` helpers of `ae3d.shaders.lit`,
@@ -65,7 +79,7 @@ every field of a struct literal is set, as GLSL's constructors need.
 | `paint` | the mesh's own colour (ones where it has none) | no |
 | `local` | the mesh's vertex, posed | no |
 | `origin` | where the model or the instance stands | no |
-| `extras` | the instance's four floats after its colour: a mesh instance's first three are the program's (`model_set_instance_extras`), its fourth its opacity | no |
+| `extras` | the instance's own numbers (`lit.hook_extras`): a point's alpha, life, turn and stretch; for a mesh, its instance's colour (white where it has none: a model with no instance colours, or no instances) and its opacity (1 where none), alike on OpenGL and Vulkan. A program carries three numbers of its own an instance in its instance colour, the hook giving the vertex the colour it is to have | no |
 | `eye` | the camera | no |
 | `time` | the wind's clock, in seconds | no |
 | `wind` | the wind: its direction's x and z, its strength, its gusts | no |
@@ -122,6 +136,10 @@ refuses them, saying which.
 | `lithooks.scene_stage(stage)` | The same stage with no hook. |
 | `lithooks.hash(h) -> long` | The hash a program's SPIR-V for these hooks is made for. |
 | `lithooks.hooks_free(h)` | The hooks and their trees gone. |
+| `lithooks.attach(m, h, spirv) { ... }` | The model drawn with the hooks (`core.model_set_lit_hooks`), the block's `hook_texture(hook, k, texture)` naming the textures they sample. |
+| `core.model_set_lit_hooks(m, h, spirv) -> bool` | The same without the block; false, said, when `spirv` was made for other hooks. Null `h` takes them away. |
+| `core.model_set_lit_hook_texture(m, hook, k, texture)` | The texture handle the hook `hook` (`VERTEX_HOOK`, `SURFACE_HOOK`) samples as its `k`th. |
+| `core.model_has_lit_hooks(m)` | Whether the model is drawn with hooks. |
 
 The stages, as `ae3d.vkspirv` names the scene's own: `LIT_VERTEX`
 (`lit_quoted.vert`), `LIT_PLAIN_VERTEX`, `LIT_DEPTH_VERTEX`,
@@ -214,56 +232,93 @@ with do not matter, their shape does. A module with lit shaders imports
 lit pixel shader's SPIR-V is 229 KB, its ray-query form's 263 KB. There is
 no native (CPU) form of the lit shaders; `cpu_run` runs the hooks in them.
 
-## What the engine still has to do
+## How the engine draws them
 
-The shader side is done: the hooks are written into the lit shaders and
-compiled, and their captures are laid out. Drawing a model with them is
-not yet done. What it takes:
+`core.model_set_lit_hooks(m, h, spirv)` holds the program's hooks and
+their SPIR-V on the model, both the program's and kept as long as it draws
+with them; several models may share one `LitHooks`, each draw reading the
+captures as they are then. SPIR-V whose hash is not `lithooks.hash(h)` is
+refused when it is set, the model drawn as it was, and said, naming the
+hooks and saying to run the generator again (core does not import the
+shaders: `lithooks.hooks` gives it the check). `spirv` may be null on
+OpenGL. A hooked model is never merged into another's draw, and counts as
+moving for the lamps' static shadow layers.
 
-- **A model's setter.** `core.model_set_lit_hooks(m, h, spirv)`: the model
-  drawn with the hooks `h` (`*LitHooks`, the program's, not freed) and their
-  SPIR-V (`*LitSpirv`, null on OpenGL), and the textures its hooks capture
-  given as the renderer's texture handles in `gpu.samplers_*`'s order
-  (`engine_texture_new`, as a canvas's are): `model_set_lit_hook_texture(m,
-  lithooks.VERTEX_HOOK, k, texture)`. On Vulkan a model whose SPIR-V's hash
-  is not `lithooks.hash(h)` is refused when it is set, naming the hooks and
-  saying to run the generator again, as `vkquote.fresh` does. Several
-  models may share one `LitHooks`; each draw writes its own block.
-- **Vulkan pipelines per hooks** (`src/ae3d/vkpipes`). For each `LitHooks`
-  the first time a model with them is drawn, and kept: a descriptor set
-  layout for set 3 with the bindings above that its hooks have (a uniform
-  buffer at 0 and 8, combined image samplers after them, each in its
-  stage), a pipeline layout of the scene's three set layouts and it, and
-  the scene's pipelines built again with the hooks' shader modules in place
-  of the stages they change: the lit pass's (opaque, culled and not, over a
-  prepass, blended, added; skinned and plain; points), the depth pass's
-  (casters and prepass, with the scene's `lit_depth_quoted.frag`) and the
-  pick's (with `pick_quoted.frag`). `LIT_RQ_PIXEL` where the device traces
-  rays, as `vkpipes` picks `LIT_RQ_QUOTED_FRAG`.
-- **Binding per draw** (`src/ae3d/vkframe`). Each draw of a hooked model
-  binds its hooks' pipeline, the scene's three sets as now, and a set 3 of
-  its own for the frame in flight: its blocks written by
-  `gpu.params_write(lithooks.vertex_of(h), ...)` and
-  `params_write(lithooks.surface_of(h), ...)` that frame, and its textures'
-  views. The depth and pick passes bind the same set 3 (their pixel shaders
-  read none of it). A model with no hooks is drawn as now.
-- **OpenGL** (`src/ae3d/gl`). A program for each `LitHooks`, compiled when
-  first drawn from `gpu.emit_vertex_glsl(lithooks.stage_shader(h,
-  LIT_VERTEX), gpu.GL, "", "")` and `gpu.emit_glsl(stage_shader(h,
-  LIT_PIXEL), gpu.GL)`, and its shadow and pick programs from
-  `LIT_DEPTH_VERTEX` and `PICK_VERTEX` with the scene's depth and pick pixel
-  shaders, as `default_program`, `shadow_program` and `pick_program` are
-  made now. Each draw sets the scene's uniforms as now, then each hook's
-  values by name (`hook_prefix` + `uniforms_name`, from a block
-  `params_write` filled, as `quoted_uniforms_of` does for a program's pass) and its
-  samplers to free units. OpenGL has no ray queries, and needs no SPIR-V.
-- **Metal.** A hook that captures nothing can be written as MSL;
-  one that captures needs its blocks and textures handed from the entry
-  point down to the hook, which `ae3d.gpu`'s METAL dialect does not do yet.
-- **The instance's floats.** `HookVertex.extras` is the instance's extras
-  stream as the scene draws it now; a farm's cut, growth and golden go in
-  its first three (`model_set_instance_extras`), its fourth being the
-  instance's opacity.
+**Vulkan** (`ae3d.vkhooks`). `ae3d.vkpipes` keeps every pipeline it builds
+on the scene's layout from a lit, depth or pick vertex shader, with how it
+was built: the lit pass's (opaque, culled and not, over a prepass,
+blended, added; skinned and plain; points), the depth pass's (the shadow
+casters', the prepass's and the cutout prepass's) and the pick's (and the
+marks', which draw with the pick's). For each `LitHooks`, the first time a
+model with them is drawn: a set layout for set 3 with the bindings above
+that its hooks have, a pipeline layout of the scene's three set layouts and
+it, and each kept pipeline built again on it with the hooks' SPIR-V in
+place of the stages they change, `LIT_RQ_PIXEL` where the device traces
+rays and the lit pass's pixel shader is the ray-query form. A pipeline kept
+later (the pick's, made the first time one is asked) is built again the
+next time the hooks draw. Each hooked model has a set 3 and a block for
+each hook per frame in flight (its `lit_hook_draw`), written the first time
+it is drawn in a frame -- `gpu.params_write` of each hook and its textures'
+views (the default texture for one not given) -- once the slot's fence has
+passed. A frame draws a hooked model through the pipeline that stands for
+the one it chose and binds its set 3 after the scene's three, in the lit
+pass, the shadow maps, the prepass and the pick alike. Without SPIR-V the
+model is drawn without its hooks, said once.
+
+**OpenGL** (`ae3d.gl`). For each `LitHooks`, the first time a model with
+them is drawn, the scene's lit program with them in, from
+`gpu.emit_vertex_glsl(lithooks.stage_shader(h, LIT_VERTEX), ...)` and
+`gpu.emit_glsl(stage_shader(h, LIT_PIXEL), ...)` (the scene's stage where a
+hook leaves it), and for a vertex hook its casters' and pick programs,
+from `LIT_DEPTH_VERTEX` and `PICK_VERTEX` with the scene's depth and pick
+pixel shaders. Each draw sets the scene's uniforms as for any model, then
+each hook's values by name (`hook_prefix` + `uniforms_name`, from a block
+`params_write` filled) and its samplers on units of their own (the vertex
+hook's from 32, the surface hook's from 40). A hooked model is left out of
+OpenGL's cutout prepass and draws its own depth. OpenGL has no ray
+queries, and needs no SPIR-V.
+
+What a hook does not reach:
+
+- **Metal.** A hook that captures nothing can be written as MSL; one that
+  captures needs its blocks and textures handed from the entry point down
+  to the hook, which `ae3d.gpu`'s METAL dialect does not do yet. On
+  MoltenVK the hooked stages are the program's SPIR-V, as a program's
+  screen pass is.
+- **A crowd, the water, a grass field's blades on the device, and on
+  OpenGL a model with its own GLSL.** They are drawn through their own
+  pipelines and programs, which the hooks are not built into: such a model
+  is drawn without them.
+- **A section's cap**, as above.
+- **Motion vectors of what a captured time moves.** The lit pass runs the
+  vertex hook for the last frame with `time` the last frame's wind clock;
+  a hook that sways by a time of its own capture is given the same value
+  both times, so what it moves has no motion vector of its own (TAA and
+  motion blur see it still). Swaying by `v.time` has one.
+- **Three numbers of a mesh instance's own.** A mesh instance's stream has
+  its matrix and its colour and nothing more; a program's numbers ride in
+  its colour (`extras` above), or in a point stream's own four.
+
+## The example
+
+`examples/wheat_field.ae` is a field of 2,304 clumps of five stalks each,
+one instanced model, drawn with `examples/lib/wheat`'s hooks after the
+farm game's crops shader: the vertex hook bends each clump from its foot
+by the square of its height -- a lean down the wind, a sway of its own, a
+gust's crest rolling across the field -- and away from up to twelve
+pushers (a ball rolling through the wheat and a hare running rings), the
+wind, the time and the pushers captured and set every frame; it hands the
+surface hook, through the colour it writes, the clump's ripeness (its
+instance colour's red), how far up the stalk the vertex is and how far
+inside a crest it stands; the surface hook colours the wheat green to
+gold by ripeness, darker at the foot, streaked by a texture of its own,
+and lays a pale sheen on the heads in a crest. Its SPIR-V is
+`examples/lib/wheat_spirv`, written by `tools/wheat_field_spirv.ae`:
+
+```bash
+./build.sh tools/wheat_field_spirv.ae && ./build/wheat_field_spirv   # after examples/lib/wheat changes
+./build.sh examples/wheat_field.ae && ./build/wheat_field            # AE3D_API=opengl for OpenGL
+```
 
 ## Checked by
 
@@ -276,3 +331,15 @@ refusals, and on the CPU the vertex hook moving four points where the same
 arithmetic in plain Aether puts them (to 1e-5) and the lit pixel shader
 with the surface hook being the one without it plus the hook's light; and
 `add_lit` writing the module with `lithooks.hash`'s hash.
+
+`tests/test_lit_hooks_drawn.ae` draws the same hooks on OpenGL and on
+Vulkan (their SPIR-V `tests/lib/wheathooks_spirv`, written by
+`tools/lit_hooks_test_spirv.ae`): three stalks, a cube's instances, on a
+ground beside a sphere under a low sun. With the hooks' values at nothing
+the frame is the unhooked one to the channel; the surface hook's sheen
+makes the stalks redder and no greener; a pusher bends them, the pick
+finding no stalk where the middle one stood and the stalks where it went;
+their shadow alone (the stalks faded from the camera's view) moves with the
+pusher and is the unhooked one's with it at nothing; the sphere is the same
+in every frame; SPIR-V made for other hooks is refused and the model drawn
+as it was; and with the hooks taken away the frame is the unhooked one.

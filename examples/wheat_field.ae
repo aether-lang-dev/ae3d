@@ -1,0 +1,278 @@
+// A field of wheat drawn with the program's own hooks in the scene's lit
+// shaders (docs/lit-hooks.md): two thousand clumps, one instanced model,
+// bent by a gusting wind and pushed aside by a ball rolling through them
+// and a hare running circles, their colour each clump's ripeness, and the
+// rest -- the sun, the shadows (which bend and part with them), the fog,
+// the pick -- the scene's.
+//
+//     ./build.sh examples/wheat_field.ae && ./build/wheat_field
+//     AE3D_API=opengl ./build/wheat_field
+//
+// The hooks are examples/lib/wheat's, written in Aether with `quote`. Vulkan
+// draws them from SPIR-V made at build time, examples/lib/wheat_spirv,
+// written by tools/wheat_field_spirv.ae (ae3d.quotegen's add_lit); OpenGL
+// compiles the same trees' GLSL. The program keeps the hooks, and sets
+// what they capture -- the wind, the time, the pushers -- between frames.
+
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.loader
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.shaderlib (vec3, vec4, Texture)
+import examples.lib.wheat
+import examples.lib.wheat (Pushers)
+import examples.lib.wheat_spirv
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+const ACROSS = 48          // clumps a side
+const SPACING = 0.42       // metres between them
+const HEIGHT = 1.1         // a clump's height, metres
+const STALKS = 5           // a clump's stalks
+const ROWS = 6             // each stalk's segments, so it bends as a curve
+
+var g_seed = 1234
+rand() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) & 2147483647
+    return (g_seed as float) / 2147483648.0
+}
+
+// ── The clump ──────────────────────────────────────────────────────────
+
+// Five stalks from one foot, each a strip ROWS long turned its own way, an
+// ear on its top quarter; its uv's v up the stalk. Drawn from both sides.
+clump() -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    s = 0
+    while s < STALKS {
+        turn = (s as float) * 2.399 + rand() * 0.6
+        fx = cos(turn)
+        fz = sin(turn)
+        // A foot a little off the clump's middle, and a lean of its own.
+        ox = (rand() - 0.5) * 0.10
+        oz = (rand() - 0.5) * 0.10
+        lx = (rand() - 0.5) * 0.12
+        lz = (rand() - 0.5) * 0.12
+        tall = HEIGHT * (0.82 + rand() * 0.18)
+        // The strip's width runs across its face (fz, -fx); its normal is the
+        // face's, tipped up so it takes the sky.
+        nx = fx * 0.75
+        nz = fz * 0.75
+        base = core.mesh_vertex_count(mesh)
+        j = 0
+        while j <= ROWS {
+            t = (j as float) / (ROWS as float)
+            y = tall * t
+            w = 0.012
+            if t > 0.70 { w = 0.030 * (1.0 - (t - 0.70) / 0.30 * 0.6) }
+            cx = ox + lx * t * t
+            cz = oz + lz * t * t
+            normal = core.vec3(nx, 0.66, nz)
+            core.mesh_push_vertex(mesh, core.vec3(cx + fz * w, y, cz - fx * w), 0.0, t, normal)
+            core.mesh_push_vertex(mesh, core.vec3(cx - fz * w, y, cz + fx * w), 1.0, t, normal)
+            j = j + 1
+        }
+        j = 0
+        while j < ROWS {
+            a = base + j * 2
+            core.mesh_push_triangle(mesh, a, a + 1, a + 3)
+            core.mesh_push_triangle(mesh, a, a + 3, a + 2)
+            j = j + 1
+        }
+        s = s + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_double_sided(m, true)
+    return m
+}
+
+// The ground: a square of soil `size` metres a side.
+ground(size: float) -> *Model {
+    m = core.model_new()
+    cells = 8
+    row = 0
+    while row <= cells {
+        col = 0
+        while col <= cells {
+            x = (col as float) / (cells as float) * size - size * 0.5
+            z = (row as float) / (cells as float) * size - size * 0.5
+            core.mesh_push_vertex(m.mesh, core.vec3(x, 0.0, z), x * 0.25, z * 0.25, core.vec3(0.0, 1.0, 0.0))
+            col = col + 1
+        }
+        row = row + 1
+    }
+    row = 0
+    while row < cells {
+        col = 0
+        while col < cells {
+            a = row * (cells + 1) + col
+            core.mesh_push_triangle(m.mesh, a, a + cells + 1, a + 1)
+            core.mesh_push_triangle(m.mesh, a + 1, a + cells + 1, a + cells + 2)
+            col = col + 1
+        }
+        row = row + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    core.model_matte(m, 0.28, 0.21, 0.14)
+    return m
+}
+
+// How ripe the clump at (x, z) is, 0 green to 1 gold: riper to the east,
+// in broad patches, a little of its own.
+ripeness(x: float, z: float) -> float {
+    r = 0.55 + x * 0.045 + sin(z * 0.35 + x * 0.1) * 0.22 + (rand() - 0.5) * 0.18
+    if r < 0.0 { return 0.0 }
+    if r > 1.0 { return 1.0 }
+    return r
+}
+
+// The field: ACROSS by ACROSS clumps, jittered, each turned and sized its
+// own way, its ripeness in its instance colour's red, which the hooks read
+// (lit.hook_extras) and turn into its colour.
+field() -> *Model {
+    m = clump()
+    count = ACROSS * ACROSS
+    _i = core.model_enable_instancing(m, count)
+    _c = core.model_enable_instance_colors(m)
+    half = (ACROSS as float) * SPACING * 0.5
+    k = 0
+    while k < count {
+        x = ((k % ACROSS) as float) * SPACING - half + (rand() - 0.5) * SPACING * 0.8
+        z = ((k / ACROSS) as float) * SPACING - half + (rand() - 0.5) * SPACING * 0.8
+        size = 0.85 + rand() * 0.3
+        turn = core.quat_from_euler(0.0, rand() * 6.283, 0.0)
+        core.model_set_instance_transform(m, k, core.vec3(x, 0.0, z), core.vec3(size, size, size), turn)
+        core.model_set_instance_color(m, k, ripeness(x, z), 0.0, 0.0)
+        k = k + 1
+    }
+    return m
+}
+
+// A texture of fine streaks up the stalks, for the surface hook's grain.
+grain_texture(e: *Engine) -> int {
+    w = 16
+    h = 64
+    rgba = calloc(w * h, 4)
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            v = 150 + (((x * 7 + y / 9) * 37) % 100)
+            at = (y * w + x) * 4
+            mem.set_byte(rgba, at, v)
+            mem.set_byte(rgba, at + 1, v)
+            mem.set_byte(rgba, at + 2, v)
+            mem.set_byte(rgba, at + 3, 255)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    t = engine.engine_texture_new(e, w, h, rgba)
+    free(rgba)
+    return t
+}
+
+// ── What moves ─────────────────────────────────────────────────────────
+
+struct Farm {
+    hooks: *LitHooks
+    wheat: *Model
+    ball: *Model
+    hare: *Model
+    time: float
+    grain: int
+}
+
+var g_farm: ptr = null
+
+// The camera over the field, and the hooks on it with their grain.
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    f = g_farm as *Farm
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(-3.0, 4.2, 15.0))
+    core.camera_look_at(cam, core.vec3(0.5, 0.4, 0.0))
+    f.grain = grain_texture(e)
+    lithooks.attach(f.wheat, f.hooks, wheat_spirv.wheat_field()) {
+        hook_texture(lithooks.SURFACE_HOOK, 0, f.grain)
+    }
+    if !core.model_has_lit_hooks(f.wheat) { println("wheat field: the hooks were refused; the wheat stands still") }
+}
+
+// The wind gusting, the ball rolling a figure through the field and the
+// hare running rings, each a pusher; the hooks' captures set for the frame.
+update(state: ptr, go: *GameObject, delta: float) {
+    f = g_farm as *Farm
+    f.time = f.time + delta
+    t = f.time
+    vh = lithooks.vertex_of(f.hooks)
+    _t = gpu.set_float(vh, "time", t)
+    strength = 0.55 + 0.25 * sin(t * 0.13)
+    _w = gpu.set_vec4(vh, "wind", 0.92, 0.39, strength, 0.65 + 0.2 * sin(t * 0.07 + 1.0))
+
+    bx = 6.5 * sin(t * 0.23)
+    bz = 4.5 * sin(t * 0.31 + 1.0)
+    core.model_set_position(f.ball, bx, 0.45, bz)
+    hx = 3.5 * cos(t * 0.9) + 2.0
+    hz = 3.5 * sin(t * 1.3) - 1.0
+    core.model_set_position(f.hare, hx, 0.18, hz)
+
+    push = gpu.capture_struct(vh, "push", "Pushers") as *Pushers
+    push.count = 2
+    push.at[0] = vec4(vec3(bx, bz, 2.4), 1.6)
+    push.at[1] = vec4(vec3(hx, hz, 0.9), 1.0)
+}
+
+main() {
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "ae3d - a field of wheat, the program's own hooks in the lit shaders")
+    engine.engine_set_clear_color(e, 0.58, 0.70, 0.86)
+    sun = core.light_sun(core.vec3(0.55, 0.62, -0.45))
+    engine.engine_set_light(e, sun)
+    engine.engine_set_shadow_distance(e, 40.0)
+
+    engine.engine_add_model(e, ground(60.0))
+    wheat_model = field()
+    engine.engine_add_model(e, wheat_model)
+    ball = loader.sphere(0.45, 20, 14)
+    core.model_matte(ball, 0.75, 0.18, 0.12)
+    engine.engine_add_model(e, ball)
+    hare = loader.sphere(0.18, 12, 8)
+    core.model_set_scale(hare, 1.6, 0.9, 1.0)
+    core.model_matte(hare, 0.45, 0.34, 0.24)
+    engine.engine_add_model(e, hare)
+
+    // The hooks: their captures' first values, changed by update every frame.
+    f = calloc(1, sizeof(Farm)) as *Farm
+    f.hooks = wheat.wheat(vec4(vec3(0.92, 0.39, 0.55), 0.65), 0.0, HEIGHT, Pushers { count: 0 },
+                          vec3(0.36, 0.55, 0.16), vec3(0.86, 0.66, 0.26), vec3(1.0, 0.91, 0.70), 0.35,
+                          Texture { image: null })
+    f.wheat = wheat_model
+    f.ball = ball
+    f.hare = hare
+    g_farm = f as ptr
+    if lithooks.hooks_error(f.hooks) != "" { println("wheat field: ${lithooks.hooks_error(f.hooks)}") }
+
+    game = engine.object(e, "Farm", null)
+    engine.script(game, "wind and pushers", null, start, update)
+    engine.engine_run(e)
+    println("wheat field: ${engine.engine_frame_count(e)} frames at ${engine.engine_fps(e)} fps")
+    engine.engine_free(e)
+    lithooks.hooks_free(f.hooks)
+    free(f as ptr)
+    core.light_free(sun)
+}
