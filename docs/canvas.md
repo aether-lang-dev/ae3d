@@ -361,7 +361,12 @@ the ambient, hemisphere and environment's radiance along its own normal (its
 normal map in a frame of its own uv) at its own roughness, over the rest
 times one less its Fresnel; the sheen's Charlie BRDF on each light and its
 IBLSheenBRDF on the irradiance, the light below it scaled by their energy
-compensation. The transmission (its words were in version 13 from the
+compensation. The base under a clearcoat keeps its F0 against air, as
+three.js's does (three.js does not remap it), so a batched physical draw
+matches three.js's image; ae3d's own lit shader (`ae3d.shaders.lit`)
+remaps it to the coat's index, as Filament's f0ClearCoatToSurface does,
+and a coated surface there reads a little darker (#1419, #1422). The
+transmission (its words were in version 13 from the
 start, so it took no new version): a batch with a transmissive draw first
 draws three.js's transmission target, a float canvas of its size with its
 whole mip chain, holding the background and the opaque draws in linear
