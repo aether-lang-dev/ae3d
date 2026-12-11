@@ -287,6 +287,9 @@ ae3d_runtime_link() {
     case "$ae3d_rt_undefined" in *ZSTD_*) ae3d_rt_deps="$ae3d_rt_deps -lzstd" ;; esac
     case "$ae3d_rt_undefined" in *nghttp2_*) ae3d_rt_deps="$ae3d_rt_deps -lnghttp2" ;; esac
     case "$ae3d_rt_undefined" in *pcre2_*) ae3d_rt_deps="$ae3d_rt_deps -lpcre2-8" ;; esac
+    # std.brotli's decoder (BrotliDecoder*) is libbrotlidec's, beside the
+    # encoder's libbrotlienc; both stand on libbrotlicommon.
+    case "$ae3d_rt_undefined" in *BrotliDecoder*) ae3d_rt_deps="$ae3d_rt_deps -lbrotlidec" ;; esac
     case "$ae3d_rt_undefined" in *Brotli*) ae3d_rt_deps="$ae3d_rt_deps -lbrotlienc -lbrotlicommon" ;; esac
     case "$ae3d_rt_undefined" in *" fy_"*) ae3d_rt_deps="$ae3d_rt_deps -lfyaml" ;; esac
     # shellcheck disable=SC2086
