@@ -253,9 +253,11 @@
 //          f ior (1 to MAX_IOR), f specularIntensity, f specularColor[3],
 //            u the intensity map's slot (alpha), u the colour map's slot
 //            (rgb)   (41 to 47)
-//          f transmission, u its map's slot, f thickness, u its map's slot,
-//            f attenuationDistance, f attenuationColor[3]   (48 to 55: not
-//            drawn yet, and refused unless 0)
+//          f transmission (0 to 1), u its map's slot (red), f thickness
+//            (at least 0), u its map's slot (green), f attenuationDistance
+//            (0 for three.js's Infinity: none), f attenuationColor[3]
+//            (48 to 55; drawn since step 21 of three.js's sae port, no
+//            new version: Transmission, below)
 //        a map's slot 1 to PHYSICAL_SLOTS, one with a texture, or 0 none;
 //        drawn as three.js's meshphysical.glsl.js draws it
 //        (batchmaterials.physical_pixel): the specular colour from the
@@ -263,7 +265,8 @@
 //        clearcoat's GGX and EnvironmentBRDF along its own normal at its
 //        own roughness over the rest times one less its Fresnel; the
 //        sheen's Charlie BRDF and IBLSheenBRDF with their energy
-//        compensation; no spot light's projected map
+//        compensation; the transmission's refraction of the transmission
+//        target (below); no spot light's projected map
 //      A lines mesh is drawn with the basic material alone, and not instanced.
 //      So is a points mesh, without maps, casting no shadow: each point a
 //      square as three.js's PointsMaterial draws it, its size in pixels in
@@ -292,6 +295,39 @@
 // kept as a float where WebGL rounds it to a byte after each draw, and
 // clamped to 1 when it is copied, where WebGL clamps after each draw (the
 // same, for colours that only add).
+//
+// Transmission: three.js's WebGLRenderer.renderTransmissionPass. A batch
+// with a physical draw whose transmission is over 0 (a transmissive draw)
+// first draws its transmission target: a float canvas of the batch's
+// size with every level of its mip chain, cleared to the clear colour
+// made linear (white at half alpha when the clear alpha is under 1), the
+// background and then every opaque draw (one neither blended, adding nor
+// transmissive), in the batch's order, drawn into it as onto the canvas
+// but not tone mapped and not sRGB encoded (linear, as three.js writes a
+// render target of its working colour space; the fog's colour made
+// linear), and its levels made. Then, when a transmissive draw is double
+// sided, its back faces are drawn too, as three.js draws them into its
+// target: into a second canvas, its background and opaque draws drawn
+// again, the back faces reading the first (three.js's target is
+// multisampled, so it draws into its samples while it reads what was
+// resolved; ae3d's canvases are not, and a canvas read while it is drawn
+// into is a feedback loop), and its levels made. Those back faces are not
+// blended by the canvas, whose blending keeps the source's alpha where
+// three.js's keeps the target's (an alpha map's clear stripe would make a
+// hole in its alpha, and the glass in front of it would read that as
+// light let through); their pixel shader blends them over what the first
+// target holds at the pixel, the alpha as three.js's blending leaves it
+// (batchmaterials.physical_pixel's `tback`). A transmissive draw reads
+// the last of them in its fourth slot's unit, so it has three slots for its
+// maps (a texture in the fourth is refused). Not the same as three.js's:
+// its target has 4 samples a pixel (#26177) and half floats; ae3d's has
+// one sample and floats, so an edge in it is one sample's; its
+// transmissionResolutionScale is the host's to send as 1. A host sends
+// transmissive draws after the opaque ones and before the blended ones
+// (three.js's WebGLRenderList: opaque, transmissive, transparent); an
+// environment's draw is not transmissive. The draws read and refract it
+// as batchmaterials.physical_pixel says, through a perspective camera's
+// view (an orthographic one's is drawn as if it were one).
 //
 // The standard material's roughness is three.js's: at least 0.045, plus
 // how fast the surface's normal turns across the pixel (its
@@ -383,7 +419,8 @@ exports (
     TONE_NONE, TONE_NEUTRAL, TONE_ACES, FOG_NONE, FOG_LINEAR, FOG_EXP2,
     ENV_HEAD_WORDS, ENV_SCENE_WORDS, BACKGROUND_WORDS, ENV_PMREM, ENV_CUBE, MIN_CUBE_SIDE, MAX_CUBE_SIDE, BACKGROUND_NO_TONE,
     MAX_ENVIRONMENTS, MIN_ENVIRONMENT_SIDE, MAX_ENVIRONMENT_SIDE, batch_environment_count, batch_background_count,
-    batch_environment_ms, batch_environment_canvas, batch_environment_top, batch_environments_made
+    batch_environment_ms, batch_environment_canvas, batch_environment_top, batch_environments_made,
+    batch_transmission_passes
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -637,6 +674,8 @@ struct DrawContext {
     vy: int
     vw: int
     vh: int
+    trans_texture: int             // the transmission target a transmissive draw reads (0 none)
+    back_only: bool                // a double-sided draw's back faces alone (into the transmission target)
 }
 
 struct Batch {
@@ -699,6 +738,10 @@ struct Batch {
     layer_due: bool                // drawn at the next batch_draw
     anisotropy_most: int           // the context's most anisotropy, 0 until asked, 1 for none
     layered: bool                  // the last batch was
+    trans: int                     // the transmission target, a float canvas of the batch's size and its mip chain (0 till one is)
+    trans_back: int                //   and the second, with the transmissive draws' back faces (0 till one is)
+    trans_due: int                 // the targets to draw at the next batch_draw: 0, 1 or 2
+    trans_passes: int              // the targets the last batch drew
 }
 
 fn identity() -> mat4 {
@@ -778,6 +821,7 @@ batch_new(r: *GLRenderer, w: int, h: int) -> *Batch {
                                            0.0, ux, uy, v2, 1.0, 0.0, ux, uy, 0.0, ux, uy, 0.0, ux, uy, 1.0, 0.0, ux, uy,
                                            ux, uy, ux, uy, ux, uy, ux, uy,
                                            v4, v4, v4, v4, vec4(vec3(1.0, 1.0, 1.0), 1.0), vec4(vec3(0.0, 0.0, 1.5), 0.0),
+                                           v4, v4, ux, uy, up, v4, v4, vec4(vec3(0.0, 0.0, 0.0), 1.0), v2, 0.0,
                                            nothing, 0.0, nothing, 0.0, nothing, nothing, nothing, nothing, nothing, nothing,
                                            nothing, nothing, nothing, nothing,
                                            nothing, nothing, nothing, 0.0, nothing) as ptr
@@ -879,6 +923,8 @@ batch_free(b: *Batch) {
     heap.free(b.ctx as *DrawContext)
     gl.renderer_canvas_free(r, b.canvas)
     if b.layer != 0 { gl.renderer_canvas_free(r, b.layer) }
+    if b.trans != 0 { gl.renderer_canvas_free(r, b.trans) }
+    if b.trans_back != 0 { gl.renderer_canvas_free(r, b.trans_back) }
     if b.layer_ps != null { gpu.shader_free(b.layer_ps as *GpuShader) }
     gpu.shader_free(b.pvs_points as *GpuShader)
     k = 0
@@ -1055,7 +1101,8 @@ fn check_map(b: *Batch, data: ptr, d: int, m: int, takes: bool, which: string, w
 // for any material but the physical; for the physical, each slot's
 // texture a 2D one that is there (or none, its uv rows numbers), each map
 // naming a slot that has one (1 to 4) or none (0), its numbers in three.js's
-// ranges, and no transmission yet (its words 0).
+// ranges; a transmissive one's fourth slot empty (its unit the
+// transmission target's).
 fn check_physical(b: *Batch, data: ptr, d: int, physical: bool, what: string, attrs: int) -> string {
     at = d + DRAW_PHYSICAL
     if !physical {
@@ -1099,12 +1146,26 @@ fn check_physical(b: *Batch, data: ptr, d: int, physical: bool, what: string, at
     if !(wf(data, at + 41) >= 1.0 && wf(data, at + 41) <= MAX_IOR) { return "${what}'s ior ${wf(data, at + 41)} is not 1 to ${MAX_IOR}" }
     if !(wf(data, at + 42) >= 0.0 && wf(data, at + 42) <= 1.0) { return "${what}'s specular intensity ${wf(data, at + 42)} is not 0 to 1" }
     if wf(data, at + 43) < 0.0 || wf(data, at + 44) < 0.0 || wf(data, at + 45) < 0.0 { return "${what}'s specular colour is under 0" }
-    q = 48
-    while q < PHYSICAL_WORDS {
-        if word(data, at + q) != 0 { return "${what} has transmission words, which ae3d.batch does not draw yet" }
-        q = q + 1
+    if !(wf(data, at + 48) >= 0.0 && wf(data, at + 48) <= 1.0) { return "${what}'s transmission ${wf(data, at + 48)} is not 0 to 1" }
+    if wf(data, at + 50) < 0.0 { return "${what}'s thickness ${wf(data, at + 50)} is under 0" }
+    if wf(data, at + 52) < 0.0 { return "${what}'s attenuation distance ${wf(data, at + 52)} is under 0" }
+    if wf(data, at + 53) < 0.0 || wf(data, at + 54) < 0.0 || wf(data, at + 55) < 0.0 { return "${what}'s attenuation colour is under 0" }
+    if wf(data, at + 48) > 0.0 && word(data, at + 3 * SLOT_WORDS) != 0 {
+        return "${what} is transmissive and has a texture in slot 4, whose unit the transmission target takes"
     }
     return ""
+}
+
+// Whether the draw at word `d` is transmissive: the physical material with
+// a transmission over 0.
+fn transmissive(data: ptr, d: int) -> bool {
+    return wint(data, d + 1) == MATERIAL_PHYSICAL && wf(data, d + DRAW_PHYSICAL + 48) > 0.0
+}
+
+// sRGB's transfer function undone: a colour the canvas shows made linear.
+fn srgb_linear(c: float) -> float {
+    if c <= 0.04045 { return c * 0.0773993808 }
+    return pow(c * 0.9478672986 + 0.0521327014, 2.4)
 }
 
 fn number(x: float) -> bool { return x >= 0.0 - 1.0e30 && x <= 1.0e30 }
@@ -1815,6 +1876,7 @@ fn check(b: *Batch, data: ptr, bytes: int) -> string {
             if (wint(data, d + 2) & (FLAG_CASTS + FLAG_RECEIVES)) != 0 { return "batch: environment ${eid}'s draw ${q} casts or receives a shadow" }
             if (wint(data, d + 2) & FLAG_ADDITIVE_BLENDING) != 0 { return "batch: environment ${eid}'s draw ${q} adds; an environment's draws do not" }
             if word(data, d + DRAW_ENV) != 0 { return "batch: environment ${eid}'s draw ${q} has an environment of its own; an environment's draws do not" }
+            if transmissive(data, d) { return "batch: environment ${eid}'s draw ${q} is transmissive; an environment's draws are not" }
             q = q + 1
         }
         at = d_at + 1 + (ed as int) * DRAW_WORDS
@@ -3001,6 +3063,8 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
     }
     x = b.ctx as *DrawContext
     x.canvas = b.canvas
+    x.trans_texture = 0
+    x.back_only = false
     if layered {
         passes_ready(b)
         if b.layer == 0 { b.layer = gl.renderer_canvas_new_float(r, b.width, b.height, 1) }
@@ -3022,7 +3086,16 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
     x.smap1 = smaps[1]
     x.vw = 0
     x.env_at = env_at
+    x.trans_texture = 0
+    x.back_only = false
     env_context(b, x, data, env_at, view)
+    // The transmission target, when a draw is transmissive (the header's
+    // Transmission): drawn at batch_draw, before the canvas.
+    transmission_queue(b, data, draws_at, draws, bg_at, view, lens, x)
+    x.canvas = b.canvas
+    if layered { x.canvas = b.layer }
+    x.toned = toned
+    x.encode = 1.0
     gl.renderer_canvas_begin(r, b.canvas, wf(data, 36), wf(data, 37), wf(data, 38), wf(data, 39))
     if layered {
         _t = mem.set_u32_le(b.textures, 0, gl.renderer_canvas_texture(r, b.layer) as long)
@@ -3036,6 +3109,137 @@ batch_submit(b: *Batch, data: ptr, bytes: int) -> string {
     }
     b.draws = draws
     return ""
+}
+
+// The fog's colour (header words 43 to 45, as the canvas shows it) set on
+// `ps`: made linear for a context that writes linear light (the
+// transmission target's: three.js gives a render target's draws their
+// uniforms' colours in its working space).
+fn fog_colour_set(ps: *GpuShader, data: ptr, x: *DrawContext) -> bool {
+    if x.encode < 0.5 { return gpu.set_vec3(ps, "fog_colour", srgb_linear(wf(data, 43)), srgb_linear(wf(data, 44)), srgb_linear(wf(data, 45))) }
+    return gpu.set_vec3(ps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
+}
+
+// A transmissive draw's own (the transmission words at DRAW_PHYSICAL + 48)
+// set on the physical pixel shader `ps`, and the transmission target `x`
+// has bound in the fourth slot's unit; a draw that is not transmissive has
+// `trans` 0, which the shader skips. `world` the draw's matrix, `view` and
+// `lens` the eye's.
+fn transmission_set(b: *Batch, ps: *GpuShader, data: ptr, d: int, world: mat4, view: mat4, lens: mat4, x: *DrawContext) {
+    at = d + DRAW_PHYSICAL
+    back = 0.0
+    if x.back_only { back = 1.0 }
+    _k = gpu.set_float(ps, "tback", back)
+    if !transmissive(data, d) || x.trans_texture == 0 {
+        _o = gpu.set_vec4(ps, "trans", 0.0, 0.0, 0.0, 0.0)
+        return
+    }
+    _t = gpu.set_vec4(ps, "trans", wf(data, at + 48), wint(data, at + 49) as float, wf(data, at + 50), wint(data, at + 51) as float)
+    _a = gpu.set_vec4(ps, "tatt", wf(data, at + 53), wf(data, at + 54), wf(data, at + 55), wf(data, at + 52))
+    // three.js's modelScale (the world matrix's columns' lengths) on the
+    // world's axes, in the eye's space: V diag(s) V^T, V the view's turn.
+    s0 = sqrt(m4_at(world, 0, 0) * m4_at(world, 0, 0) + m4_at(world, 0, 1) * m4_at(world, 0, 1) + m4_at(world, 0, 2) * m4_at(world, 0, 2))
+    s1 = sqrt(m4_at(world, 1, 0) * m4_at(world, 1, 0) + m4_at(world, 1, 1) * m4_at(world, 1, 1) + m4_at(world, 1, 2) * m4_at(world, 1, 2))
+    s2 = sqrt(m4_at(world, 2, 0) * m4_at(world, 2, 0) + m4_at(world, 2, 1) * m4_at(world, 2, 1) + m4_at(world, 2, 2) * m4_at(world, 2, 2))
+    names = ["ts0", "ts1", "ts2"]
+    i = 0
+    while i < 3 {
+        e0 = m4_at(view, 0, i) * s0 * m4_at(view, 0, 0) + m4_at(view, 1, i) * s1 * m4_at(view, 1, 0) + m4_at(view, 2, i) * s2 * m4_at(view, 2, 0)
+        e1 = m4_at(view, 0, i) * s0 * m4_at(view, 0, 1) + m4_at(view, 1, i) * s1 * m4_at(view, 1, 1) + m4_at(view, 2, i) * s2 * m4_at(view, 2, 1)
+        e2 = m4_at(view, 0, i) * s0 * m4_at(view, 0, 2) + m4_at(view, 1, i) * s1 * m4_at(view, 1, 2) + m4_at(view, 2, i) * s2 * m4_at(view, 2, 2)
+        _r = gpu.set_vec3(ps, names[i], e0, e1, e2)
+        i = i + 1
+    }
+    _p0 = gpu.set_vec4(ps, "tp0", m4_at(lens, 0, 0), m4_at(lens, 1, 0), m4_at(lens, 2, 0), m4_at(lens, 3, 0))
+    _p1 = gpu.set_vec4(ps, "tp1", m4_at(lens, 0, 1), m4_at(lens, 1, 1), m4_at(lens, 2, 1), m4_at(lens, 3, 1))
+    _p3 = gpu.set_vec4(ps, "tp3", m4_at(lens, 0, 3), m4_at(lens, 1, 3), m4_at(lens, 2, 3), m4_at(lens, 3, 3))
+    _z = gpu.set_vec2(ps, "tsize", b.width as float, b.height as float)
+    _x = mem.set_u32_le(b.textures, 44, x.trans_texture as long)
+}
+
+// The transmission target queued (the header's Transmission), when one of
+// the `draws` at word `draws_at` is transmissive: the background (its
+// words at `bg_at`) and the opaque draws into b.trans, linear; and, when a
+// transmissive draw is double sided, the same and those draws' back faces,
+// reading b.trans, into b.trans_back. `x` the frame's context, left with
+// the target the frame's transmissive draws read (its canvas, tone mapping
+// and encoding the caller's to put back).
+fn transmission_queue(b: *Batch, data: ptr, draws_at: int, draws: int, bg_at: int, view: mat4, lens: mat4, x: *DrawContext) {
+    r = b.renderer as *GLRenderer
+    b.trans_due = 0
+    any = false
+    doubled = false
+    k = 0
+    while k < draws {
+        d = draws_at + k * DRAW_WORDS
+        if transmissive(data, d) {
+            any = true
+            if (wint(data, d + 2) & FLAG_DOUBLE_SIDE) != 0 { doubled = true }
+        }
+        k = k + 1
+    }
+    if !any { return }
+    passes_ready(b)
+    levels = log2_int(b.width) + 1
+    if b.height > b.width { levels = log2_int(b.height) + 1 }
+    if b.trans == 0 { b.trans = gl.renderer_canvas_new_float(r, b.width, b.height, levels) }
+    if doubled && b.trans_back == 0 { b.trans_back = gl.renderer_canvas_new_float(r, b.width, b.height, levels) }
+    // three.js clears its target to the clear colour in its working space,
+    // or to white at half alpha when the clear alpha is under 1.
+    cr = srgb_linear(wf(data, 36))
+    cg = srgb_linear(wf(data, 37))
+    cb = srgb_linear(wf(data, 38))
+    ca = wf(data, 39)
+    if ca < 1.0 {
+        cr = 1.0
+        cg = 1.0
+        cb = 1.0
+        ca = 0.5
+    }
+    x.toned = 0.0
+    x.encode = 0.0
+    x.back_only = false
+    x.trans_texture = 0
+    passes = 1
+    if doubled { passes = 2 }
+    pass_k = 0
+    while pass_k < passes {
+        c = b.trans
+        if pass_k == 1 { c = b.trans_back }
+        x.canvas = c
+        gl.renderer_canvas_begin(r, c, cr, cg, cb, ca)
+        background_queue(b, data, bg_at, view, lens, x)
+        k = 0
+        while k < draws {
+            d = draws_at + k * DRAW_WORDS
+            if (wint(data, d + 2) & (FLAG_NORMAL_BLENDING + FLAG_ADDITIVE_BLENDING)) == 0 && !transmissive(data, d) {
+                queue_draw(b, data, d, view, lens, x)
+            }
+            k = k + 1
+        }
+        if pass_k == 1 {
+            x.trans_texture = gl.renderer_canvas_texture(r, b.trans)
+            x.back_only = true
+            k = 0
+            while k < draws {
+                d = draws_at + k * DRAW_WORDS
+                if transmissive(data, d) && (wint(data, d + 2) & FLAG_DOUBLE_SIDE) != 0 { queue_draw(b, data, d, view, lens, x) }
+                k = k + 1
+            }
+            x.back_only = false
+        }
+        pass_k = pass_k + 1
+    }
+    b.trans_due = passes
+    x.trans_texture = gl.renderer_canvas_texture(r, b.trans)
+    if doubled { x.trans_texture = gl.renderer_canvas_texture(r, b.trans_back) }
+}
+
+// The transmission targets drawn in the last batch: 0, 1 (the target), or
+// 2 (and the second, with the transmissive draws' back faces).
+batch_transmission_passes(b: *Batch) -> int {
+    if b == null { return 0 }
+    return b.trans_passes
 }
 
 // A draw at word `d` queued on the context's canvas, through `view` and
@@ -3057,6 +3261,10 @@ fn queue_draw(b: *Batch, data: ptr, d: int, view: mat4, lens: mat4, x: *DrawCont
     // Blended over what is there by its alpha: normal blending, and adding
     // on the layer (the basic pixel shader's `adding`).
     blended = (flags & (FLAG_NORMAL_BLENDING + FLAG_ADDITIVE_BLENDING)) != 0
+    // A transmissive draw's back faces in the transmission target blend in
+    // their pixel shader (batchmaterials.physical_pixel's `tback`): a
+    // canvas's blending would keep their alpha, not three.js's.
+    if x.back_only { blended = false }
     tint = 0.0
     if (flags & FLAG_MESH_COLOURS) != 0 { tint = 1.0 }
     fog_on = x.fogged
@@ -3116,7 +3324,7 @@ fn queue_draw(b: *Batch, data: ptr, d: int, view: mat4, lens: mat4, x: *DrawCont
         _am = gpu.set_float(ps, "amapped", amapped)
         _rc = gpu.set_float(ps, "receives", receives)
         _fg = gpu.set_vec4(ps, "fog", fog_on, wf(data, 46), wf(data, 47), fog_kind(data))
-        _fc = gpu.set_vec3(ps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
+        _fc = fog_colour_set(ps, data, x)
         _tn = gpu.set_vec3(ps, "tone", tone_on, x.exposure, x.encode)
         // The other maps (version 7), each with its uv matrix's rows; the
         // samplers in the order the pixel shader reads them.
@@ -3169,6 +3377,7 @@ fn queue_draw(b: *Batch, data: ptr, d: int, view: mat4, lens: mat4, x: *DrawCont
             // light's map.
             units = 16
             physical_set(b, ps, data, d)
+            transmission_set(b, ps, data, d, world, view, lens, x)
             _p0 = mem.set_u32_le(b.textures, 48, b.dfg as long)
             _p1 = mem.set_u32_le(b.textures, 52, x.shadow0 as long)
             _p2 = mem.set_u32_le(b.textures, 56, x.shadow1 as long)
@@ -3219,6 +3428,9 @@ fn queue_draw(b: *Batch, data: ptr, d: int, view: mat4, lens: mat4, x: *DrawCont
             if ihandle != 0 { gl.renderer_canvas_draw_instances(r, x.canvas, ihandle, icount) }
             _ff = gpu.set_float(ps, "facing", 1.0)
             _tf = gpu.set_float(ps, "tbn_turn", 1.0)
+            // Its back faces alone: into the transmission target (three.js's
+            // BackSide for a DoubleSide transmissive draw there).
+            if x.back_only { return }
             cull = true
         } else {
             _f1 = gpu.set_float(ps, "facing", 1.0)
@@ -3266,7 +3478,7 @@ fn queue_draw(b: *Batch, data: ptr, d: int, view: mat4, lens: mat4, x: *DrawCont
         _m = gpu.set_float(ps, "mapped", mapped)
         _am = gpu.set_float(ps, "amapped", amapped)
         _fg = gpu.set_vec4(ps, "fog", fog_on, wf(data, 46), wf(data, 47), fog_kind(data))
-        _fc = gpu.set_vec3(ps, "fog_colour", wf(data, 43), wf(data, 44), wf(data, 45))
+        _fc = fog_colour_set(ps, data, x)
         _tn = gpu.set_vec3(ps, "tone", tone_on, x.exposure, x.encode)
         _t0 = mem.set_u32_le(b.textures, 0, map_texture as long)
         _t1 = mem.set_u32_le(b.textures, 4, amap_texture as long)
@@ -3326,7 +3538,7 @@ fn background_queue(b: *Batch, data: ptr, at: int, view: mat4, lens: mat4, x: *D
     _ln = gpu.set_vec4(ps, "lens", 1.0 / m4_at(lens, 0, 0), 1.0 / m4_at(lens, 1, 1), m4_at(lens, 2, 0), m4_at(lens, 2, 1))
     _z = gpu.set_vec2(ps, "size", b.width as float, b.height as float)
     _i = gpu.set_float(ps, "intensity", wf(data, at + 3))
-    _tn = gpu.set_vec3(ps, "tone", toned, x.exposure, 1.0)
+    _tn = gpu.set_vec3(ps, "tone", toned, x.exposure, x.encode)
     _t0 = mem.set_u32_le(b.textures, 0, gl.renderer_canvas_texture(r, e.canvas) as long)
     gl.renderer_canvas_draw(r, x.canvas, b.bgvs as *GpuShader, ps, b.quad, false, false, b.textures, 1)
     b.backgrounds = b.backgrounds + 1
@@ -3752,13 +3964,20 @@ fn env_off(b: *Batch, x: *DrawContext) {
 // square, OpenGL's clip space, `near` and `far`.
 fn batch_cube_lens(near: float, far: float) -> mat4 { return cube_projection(near, far) }
 
-// The queued draws drawn into the canvas now: a batch's layer first, when
-// it has one (after the shadow maps it reads), then the canvas.
+// The queued draws drawn into the canvas now: a batch's transmission
+// targets and its layer first, when it has them (after the shadow maps
+// they read), then the canvas.
 batch_draw(b: *Batch) {
     if b == null { return }
     r = b.renderer as *GLRenderer
+    if (b.layer_due || b.trans_due > 0) && b.shadows > 0 { gl.renderer_draw_canvases(r) }
+    b.trans_passes = b.trans_due
+    if b.trans_due > 0 {
+        gl.renderer_canvas_render(r, b.trans)
+        if b.trans_due > 1 { gl.renderer_canvas_render(r, b.trans_back) }
+        b.trans_due = 0
+    }
     if b.layer_due {
-        if b.shadows > 0 { gl.renderer_draw_canvases(r) }
         gl.renderer_canvas_render(r, b.layer)
         b.layer_due = false
     }
