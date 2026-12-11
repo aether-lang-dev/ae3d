@@ -167,6 +167,54 @@ static_assert(sizeof(Skin) == 16, "Skin: std140");
 static_assert(__builtin_offsetof(Skin, base) == 0, "Skin.base: std140");
 static_assert(__builtin_offsetof(Skin, prev_base) == 4, "Skin.prev_base: std140");
 
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    char ae_pad0[12];
+    packed_float3 shadow_direction;
+    float cloud_cover;
+    packed_float3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    int sun_rays;
+    char ae_pad1[8];
+    float4 wind;
+    float4 wind_clock;
+    float4 wind_drift;
+    float4 cloud_shadow;
+    float4 cloud_drift;
+};
+static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
+static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
+static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
+static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
+static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
+static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
+static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
+static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
+static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
+static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, sun_rays) == 1364, "WorldState.sun_rays: std140");
+static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
+static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
+static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+
 struct DrawMaterial {
     packed_float3 diffuse;
     char ae_pad0[4];
@@ -259,54 +307,6 @@ static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMate
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
 static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
 
-struct WorldState {
-    WorldLight lights[16];
-    int light_count;
-    char ae_pad0[12];
-    packed_float3 shadow_direction;
-    float cloud_cover;
-    packed_float3 cloud_sun;
-    float time;
-    float wetness;
-    float normal_strength;
-    float occlusion_strength;
-    int gi_off;
-    int rays;
-    float sun_angle;
-    float ray_occlusion;
-    float ray_occlusion_strength;
-    float ray_lamp_radius;
-    int sun_rays;
-    char ae_pad1[8];
-    float4 wind;
-    float4 wind_clock;
-    float4 wind_drift;
-    float4 cloud_shadow;
-    float4 cloud_drift;
-};
-static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
-static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
-static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
-static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
-static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
-static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
-static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
-static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
-static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
-static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
-static_assert(__builtin_offsetof(WorldState, sun_rays) == 1364, "WorldState.sun_rays: std140");
-static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
-static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
-static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
-
 struct DrawBlock {
     Draw draw;
     DrawMaterial material;
@@ -378,6 +378,20 @@ struct Blade {
     float3 tint;
 };
 
+struct HookVertex {
+    float3 position;
+    float3 normal;
+    float2 uv;
+    float3 colour;
+    float4 paint;
+    float3 local;
+    float3 origin;
+    float4 extras;
+    float3 eye;
+    float time;
+    float4 wind;
+};
+
 static float ae3d_shaders_lit_clip_joint_on(float joint, constant Cut& cut) {
     int j = int((joint + 0.5));
     int w = j >> 5;
@@ -408,6 +422,21 @@ static float4x4 ae3d_shaders_lit_prev_bone(float joint, const device float4* ski
 
 static float4x4 ae3d_shaders_lit_skin_prev_of(float4 inJoints, float4 inWeights, const device float4* skin_rows, constant Skin& skin) {
     return ((((inWeights.x * ae3d_shaders_lit_prev_bone(inJoints.x, skin_rows, skin)) + (inWeights.y * ae3d_shaders_lit_prev_bone(inJoints.y, skin_rows, skin))) + (inWeights.z * ae3d_shaders_lit_prev_bone(inJoints.z, skin_rows, skin))) + (inWeights.w * ae3d_shaders_lit_prev_bone(inJoints.w, skin_rows, skin)));
+}
+
+static float4 ae3d_shaders_lit_hook_extras(float3 tint, float4 instanceExtras, constant Draw& draw) {
+    if (draw.instanced != 0 && draw.points != 0) {
+        return instanceExtras;
+    }
+    float opacity = 1.0;
+    if (draw.instanced != 0 && draw.instance_colour > 1) {
+        opacity = instanceExtras.w;
+    }
+    return float4(tint, opacity);
+}
+
+static HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
+    return v;
 }
 
 static float ae3d_shaders_lit_cloud_hash(float3 p) {
@@ -690,18 +719,37 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     float4 clip_now = clip_now0;
     float4 clip_prev0 = ((eye.prev_view_projection * prev_model_matrix) * posed_prev);
     float4 clip_prev = clip_prev0;
+    float3 normal0 = normalize((ae_mat3(model_matrix) * posed_normal));
+    float3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
+    float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
+    float3 tint = tint0;
+    float4 paint = float4(1.0);
+    if (draw.vertex_colour != 0) {
+        paint = inColour;
+        tint = tint0 * inColour.xyz;
+    }
+    float3 was0 = (prev_model_matrix * posed_prev).xyz;
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex{frag_pos0, normal0, tex_coord, tint, paint, posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind});
+    HookVertex hooked_was = ae3d_shaders_lit_vertex_hook(HookVertex{was0, normal0, tex_coord, tint, paint, posed_prev.xyz, prev_model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.y, world.wind});
+    float3 hook_shift = hooked.position - frag_pos0;
+    float3 stood = frag_pos0;
+    float3 stood_was = was0;
+    if (dot(hook_shift, hook_shift) > 0.0) {
+        stood = hooked.position;
+        stood_was = hooked_was.position;
+        frag_pos = stood;
+        clip_now = (eye.view_projection * float4(stood, 1.0));
+        clip_prev = (eye.prev_view_projection * float4(stood_was, 1.0));
+    }
+    tex_coord = hooked.uv;
     if (draw.sway_mode != 0) {
-        frag_pos = frag_pos0 + ae3d_shaders_lit_wind_sway(frag_pos0, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.x, world.wind_drift.xy, world);
+        frag_pos = stood + ae3d_shaders_lit_wind_sway(stood, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.x, world.wind_drift.xy, world);
         clip_now = (eye.view_projection * float4(frag_pos, 1.0));
-        float3 was = (prev_model_matrix * posed_prev).xyz;
-        float3 was_swayed = was + ae3d_shaders_lit_wind_sway(was, prev_model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.y, float2(world.wind_drift.z, world.wind_drift.w), world);
+        float3 was_swayed = stood_was + ae3d_shaders_lit_wind_sway(stood_was, prev_model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.y, float2(world.wind_drift.z, world.wind_drift.w), world);
         clip_prev = (eye.prev_view_projection * float4(was_swayed, 1.0));
     }
-    float3 normal_out = normalize((ae_mat3(model_matrix) * posed_normal));
-    float3 instance_colour = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
-    if (draw.vertex_colour != 0) {
-        instance_colour = instance_colour * inColour.xyz;
-    }
+    float3 normal_out = hooked.normal;
+    float3 instance_colour = hooked.colour;
     float4 light_space = (draw.light_space * float4(frag_pos, 1.0));
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade(inPosition, instanceModel, instanceColor, draw, eye, field_map, ae_smp_field_map);

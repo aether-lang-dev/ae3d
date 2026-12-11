@@ -79,6 +79,29 @@ struct Skin {
     int base;
     int prev_base;
 };
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    vec3 shadow_direction;
+    float cloud_cover;
+    vec3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    int sun_rays;
+    vec4 wind;
+    vec4 wind_clock;
+    vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
+};
 struct DrawMaterial {
     vec3 diffuse;
     vec3 specular;
@@ -123,29 +146,6 @@ struct DrawMaterial {
     vec4 diffuse_transmission;
     float porosity;
 };
-struct WorldState {
-    WorldLight lights[16];
-    int light_count;
-    vec3 shadow_direction;
-    float cloud_cover;
-    vec3 cloud_sun;
-    float time;
-    float wetness;
-    float normal_strength;
-    float occlusion_strength;
-    int gi_off;
-    int rays;
-    float sun_angle;
-    float ray_occlusion;
-    float ray_occlusion_strength;
-    float ray_lamp_radius;
-    int sun_rays;
-    vec4 wind;
-    vec4 wind_clock;
-    vec4 wind_drift;
-    vec4 cloud_shadow;
-    vec4 cloud_drift;
-};
 uniform Draw draw;
 uniform DrawMaterial material;
 uniform Cut cut;
@@ -156,7 +156,10 @@ uniform sampler2D field_map;
 uniform sampler2D skin_rows;
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inTexCoord;
+layout(location = 2) in vec3 inNormal;
 layout(location = 3) in mat4 instanceModel;
+layout(location = 7) in vec3 instanceColor;
+layout(location = 13) in vec4 instanceExtras;
 
 out vec3 BindPos;
 out float ClipLimb;
@@ -169,6 +172,20 @@ struct Blade {
     vec3 normal;
     vec2 uv;
     vec3 tint;
+};
+
+struct HookVertex {
+    vec3 position;
+    vec3 normal;
+    vec2 uv;
+    vec3 colour;
+    vec4 paint;
+    vec3 local;
+    vec3 origin;
+    vec4 extras;
+    vec3 eye;
+    float time;
+    vec4 wind;
 };
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
@@ -192,6 +209,21 @@ mat4 ae3d_shaders_lit_skin_bone(float joint) {
 
 mat4 ae3d_shaders_lit_skin_now_of(vec4 joints, vec4 weights) {
     return ((((weights.x * ae3d_shaders_lit_skin_bone(joints.x)) + (weights.y * ae3d_shaders_lit_skin_bone(joints.y))) + (weights.z * ae3d_shaders_lit_skin_bone(joints.z))) + (weights.w * ae3d_shaders_lit_skin_bone(joints.w)));
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+    if (draw.instanced != 0 && draw.points != 0) {
+        return instanceExtras;
+    }
+    float opacity = 1.0;
+    if (draw.instanced != 0 && draw.instance_colour > 1) {
+        opacity = instanceExtras.w;
+    }
+    return vec4(tint, opacity);
+}
+
+HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
+    return v;
 }
 
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
@@ -404,16 +436,28 @@ void main() {
     }
     vec4 posed0 = vec4(inPosition, 1.0);
     vec4 posed = posed0;
+    vec3 posed_normal = inNormal;
     if (draw.skinned != 0) {
         vec4 weights = vec4(0.0);
         vec4 joints = vec4(0.0);
         mat4 skin_now = ae3d_shaders_lit_skin_now_of(joints, weights);
         posed = (skin_now * posed0);
+        posed_normal = (mat3(skin_now) * inNormal);
     }
     vec4 placed_at = ((draw.light_space * model_matrix) * posed);
+    vec3 world_pos0 = (model_matrix * posed).xyz;
+    vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec3 tint = tint0;
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(world_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind));
+    vec3 hook_shift = hooked.position - world_pos0;
+    vec3 stood = world_pos0;
+    if (dot(hook_shift, hook_shift) > 0.0) {
+        stood = hooked.position;
+        placed_at = (draw.light_space * vec4(stood, 1.0));
+    }
     if (draw.sway_mode != 0) {
-        vec3 world_pos0 = (model_matrix * posed).xyz;
-        vec3 world_pos = world_pos0 + ae3d_shaders_lit_wind_sway(world_pos0, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_drift.xy);
+        vec3 world_pos = stood + ae3d_shaders_lit_wind_sway(stood, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_drift.xy);
         placed_at = (draw.light_space * vec4(world_pos, 1.0));
     }
     if (draw.meadow != 0) {

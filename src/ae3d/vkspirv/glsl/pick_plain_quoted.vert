@@ -79,6 +79,29 @@ struct Eye {
     float ray_reach;
     int ray_frame;
 };
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    vec3 shadow_direction;
+    float cloud_cover;
+    vec3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    int sun_rays;
+    vec4 wind;
+    vec4 wind_clock;
+    vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
+};
 struct DrawMaterial {
     vec3 diffuse;
     vec3 specular;
@@ -123,29 +146,6 @@ struct DrawMaterial {
     vec4 diffuse_transmission;
     float porosity;
 };
-struct WorldState {
-    WorldLight lights[16];
-    int light_count;
-    vec3 shadow_direction;
-    float cloud_cover;
-    vec3 cloud_sun;
-    float time;
-    float wetness;
-    float normal_strength;
-    float occlusion_strength;
-    int gi_off;
-    int rays;
-    float sun_angle;
-    float ray_occlusion;
-    float ray_occlusion_strength;
-    float ray_lamp_radius;
-    int sun_rays;
-    vec4 wind;
-    vec4 wind_clock;
-    vec4 wind_drift;
-    vec4 cloud_shadow;
-    vec4 cloud_drift;
-};
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
     DrawMaterial material;
@@ -166,6 +166,8 @@ layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inTexCoord;
 layout(location = 2) in vec3 inNormal;
 layout(location = 3) in mat4 instanceModel;
+layout(location = 7) in vec3 instanceColor;
+layout(location = 13) in vec4 instanceExtras;
 
 layout(location = 0) out vec2 fragTexCoord;
 layout(location = 1) out vec3 Normal;
@@ -173,6 +175,20 @@ layout(location = 2) out vec3 FragPos;
 layout(location = 3) out vec3 BindPos;
 layout(location = 4) out float ClipLimb;
 layout(location = 5) out float Instance;
+
+struct HookVertex {
+    vec3 position;
+    vec3 normal;
+    vec2 uv;
+    vec3 colour;
+    vec4 paint;
+    vec3 local;
+    vec3 origin;
+    vec4 extras;
+    vec3 eye;
+    float time;
+    vec4 wind;
+};
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
     int j = int((joint + 0.5));
@@ -195,6 +211,21 @@ mat4 ae3d_shaders_lit_skin_bone(float joint) {
 
 mat4 ae3d_shaders_lit_skin_now_of(vec4 joints, vec4 weights) {
     return ((((weights.x * ae3d_shaders_lit_skin_bone(joints.x)) + (weights.y * ae3d_shaders_lit_skin_bone(joints.y))) + (weights.z * ae3d_shaders_lit_skin_bone(joints.z))) + (weights.w * ae3d_shaders_lit_skin_bone(joints.w)));
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+    if (draw.instanced != 0 && draw.points != 0) {
+        return instanceExtras;
+    }
+    float opacity = 1.0;
+    if (draw.instanced != 0 && draw.instance_colour > 1) {
+        opacity = instanceExtras.w;
+    }
+    return vec4(tint, opacity);
+}
+
+HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
+    return v;
 }
 
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
@@ -286,13 +317,24 @@ void main() {
     vec3 frag_pos = frag_pos0;
     vec4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     vec4 clip_now = clip_now0;
+    vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec3 tint = tint0;
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind));
+    vec3 hook_shift = hooked.position - frag_pos0;
+    vec3 stood = frag_pos0;
+    if (dot(hook_shift, hook_shift) > 0.0) {
+        stood = hooked.position;
+        frag_pos = stood;
+        clip_now = (eye.view_projection * vec4(stood, 1.0));
+    }
     if (draw.sway_mode != 0) {
-        frag_pos = frag_pos0 + ae3d_shaders_lit_wind_sway(frag_pos0, model_matrix[3].xyz, world.wind_drift.xy);
+        frag_pos = stood + ae3d_shaders_lit_wind_sway(stood, model_matrix[3].xyz, world.wind_drift.xy);
         clip_now = (eye.view_projection * vec4(frag_pos, 1.0));
     }
-    vec3 normal_out = normalize((mat3(model_matrix) * posed_normal));
+    vec3 normal_out = hooked.normal;
     gl_Position = clip_now;
-    fragTexCoord = inTexCoord;
+    fragTexCoord = hooked.uv;
     Normal = normal_out;
     FragPos = frag_pos;
     BindPos = inPosition;
