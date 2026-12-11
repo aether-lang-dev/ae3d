@@ -870,6 +870,21 @@ They are on the scene's **Rendering** component beside depth of field:
 and `motion blur time`; the scene file and a view carry them as depth of
 field's are carried.
 
+A wheel at racing speed turns more than half its spokes' spacing in a frame,
+and the motion vector its matrix gives a spoke's point is the chord the short
+way round, not its arc. The streaks at the tyre's edge then run along its
+tangent, out over whatever is beside it, and the spokes, whose chords cross,
+stay nearly sharp (#1417). `core.model_set_still_spin(m, axis)` leaves a
+model's spin about `axis` (its own frame, through its origin) out of its
+motion vectors and keeps its travel and any other turn. Each frame, the
+relative motion is split into a twist about the axis and the rest, and
+last frame's matrix is taken forward by the twist. The game then draws its
+rim spin-blurred at speed, as GT and Forza do. `car.set_wheel_still_spin(c,
+true)` does it for a car's wheels, about their axles. `tests/test_motion_blur`
+spins a cube 2.5 radians a frame in place: 3250 pixels blur, and with its spin
+left out the frame is the one drawn with no motion blur, byte for byte; moving
+as well, it blurs by its travel alone.
+
 It runs after the temporal pass (or DLSS) and before a program's own pass and
 the composite, in the scene's light, so a bright streak is bright and the
 tone curve is applied once. Five quoted passes (`ae3d.shaders.motionblur`,
