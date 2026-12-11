@@ -1,0 +1,607 @@
+// ae3d.vkhooks -- a program's own hooks in the lit shaders on Vulkan
+// (core.model_set_lit_hooks, docs/lit-hooks.md).
+//
+// For each program's LitHooks, the first time a model with them is drawn:
+// a descriptor set layout for set 3 (lithooks.HOOK_SET), with the bindings
+// its hooks have -- the vertex hook's block at 0 and its textures after it,
+// read by the vertex stage; the surface hook's block at 8 and its textures
+// after it, by the pixel stage -- a pipeline layout of the scene's three
+// set layouts and it, and every pipeline ae3d.vkpipes keeps (the lit
+// pass's, the depth pass's and the pick's, as they were built) built again
+// on it, the hooked stages' SPIR-V (the program's LitSpirv) in place of the
+// scene's. A frame draws a hooked model through the pipeline that stands
+// for the one it chose (hooked).
+//
+// For each hooked model (HookDraw, the model's lit_hook_draw): a set 3 and
+// a block for each hook per frame in flight, written the first time the
+// model is drawn in a frame -- its hooks' captures as their cells hold
+// them then (gpu.params_write) and the model's textures for them
+// (core.model_set_lit_hook_texture) -- once the slot's fence has passed.
+// The shadow maps, the depth prepass and the pick bind the same set.
+//
+// Nothing here is drawn for Metal's MSL: a hooked stage is always the
+// program's SPIR-V.
+
+import contrib.vulkan.vk
+import std.list
+import std.heap
+import std.io
+import ae3d.core
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks, LitSpirv)
+import ae3d.vkhost
+import ae3d.vkhost (HostBuffer)
+import ae3d.vkdesc
+import ae3d.vkpipes
+import ae3d.vkspirv
+import ae3d.vktexture
+
+exports (
+    HookPipes, HookDraw, pipes_for, hooked, is_hooked, layout_of, draw_for, prepare, draw_free, shutdown
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memset(p: ptr, value: int, n: long) -> ptr
+
+// One program's hooks on this device.
+struct HookPipes {
+    hooks: ptr            // *LitHooks, the program's
+    spirv: ptr            // *LitSpirv, the program's
+    generation: int       // vkpipes.generation() its pipelines were built at
+    set_layout: ptr       // set 3's
+    layout: ptr           // the scene's three sets and set 3
+    base: ptr             // ptr[room]: a kept pipeline of the scene's
+    hooked: ptr           // ptr[room]: the same built with the hooks
+    count: int
+    room: int
+    vsize: int            // the vertex hook's block, bytes (0 for none)
+    ssize: int            // the surface hook's
+    vtex: int             // the vertex hook's textures
+    stex: int             // the surface hook's
+    failed: bool          // its layouts would not make: the models draw without
+}
+
+// A hooked model's set 3 and blocks, one each a frame in flight.
+struct HookDraw {
+    pipes: ptr            // *HookPipes its sets are laid out by
+    epoch: int            // the device's (g_epoch) they were made on
+    pool: ptr
+    sets: ptr             // ptr[FRAMES]
+    vblocks: ptr          // *HostBuffer[FRAMES]
+    sblocks: ptr          // *HostBuffer[FRAMES]
+    serials: ptr          // long[FRAMES]: the frame each was last written for
+}
+
+var g_pipes: ptr = null   // list of *HookPipes
+// Moves when the device goes: what was made on the last one is not this one's.
+var g_epoch = 1
+
+// The hooks' pipelines on this device, made the first time, and built
+// again for the scene's pipelines kept since (vkpipes.generation). Null for
+// hooks that cannot be drawn here: no SPIR-V (said once), or layouts the
+// device would not make.
+pipes_for(h: *LitHooks, spirv: *LitSpirv) -> *HookPipes {
+    if h == null { return null }
+    if g_pipes == null { g_pipes = list.new() }
+    p = null as *HookPipes
+    i = 0
+    while i < list.size(g_pipes) && p == null {
+        e = list.get_raw(g_pipes, i) as *HookPipes
+        if e.hooks == h as ptr { p = e }
+        i = i + 1
+    }
+    if p == null {
+        p = heap.new(HookPipes)
+        p.hooks = h as ptr
+        p.spirv = spirv as ptr
+        p.generation = 0
+        p.room = 0
+        p.count = 0
+        p.failed = false
+        list.add_raw(g_pipes, p as ptr)
+        if spirv == null {
+            io.stderr_write("ae3d: lit hooks ${lithooks.hooks_name(h)} have no SPIR-V (core.model_set_lit_hooks); on Vulkan the models with them are drawn without them\n")
+            p.failed = true
+        } else if !make_layouts(p) {
+            io.stderr_write("ae3d: lit hooks ${lithooks.hooks_name(h)}: the device would not make their set's layout; the models with them are drawn without them\n")
+            p.failed = true
+        }
+    }
+    if p.failed { return null }
+    if p.generation != vkpipes.generation() { build(p) }
+    return p
+}
+
+// The pipeline that stands for `base` with the hooks in; null where there
+// is none (a pipeline that is none of the kept: a crowd's, the water's).
+hooked(p: *HookPipes, base: ptr) -> ptr {
+    if p == null || base == null { return null }
+    i = 0
+    while i < p.count {
+        if (p.base as ptr[])[i] == base { return (p.hooked as ptr[])[i] }
+        i = i + 1
+    }
+    return null
+}
+
+// Whether `pipeline` is one of the hooks' own: a draw through it binds set 3.
+is_hooked(p: *HookPipes, pipeline: ptr) -> bool {
+    if p == null || pipeline == null { return false }
+    i = 0
+    while i < p.count {
+        if (p.hooked as ptr[])[i] == pipeline { return true }
+        i = i + 1
+    }
+    return false
+}
+
+layout_of(p: *HookPipes) -> ptr { return p.layout }
+
+// ── The layouts ────────────────────────────────────────────────────────
+
+fn binding_at(bindings: ptr, at: int, number: int, kind: int, stage: int) {
+    b = (bindings + at * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
+    b.binding = number
+    b.descriptorType = kind
+    b.descriptorCount = 1
+    b.stageFlags = stage
+}
+
+make_layouts(p: *HookPipes) -> bool {
+    h = p.hooks as *LitHooks
+    vs = lithooks.vertex_of(h)
+    ps = lithooks.surface_of(h)
+    p.vsize = 0
+    p.ssize = 0
+    p.vtex = 0
+    p.stex = 0
+    if vs != null {
+        p.vsize = gpu.params_size(vs)
+        p.vtex = gpu.samplers_count(vs)
+    }
+    if ps != null {
+        p.ssize = gpu.params_size(ps)
+        p.stex = gpu.samplers_count(ps)
+    }
+    if p.vtex > lithooks.MAX_TEXTURES || p.stex > lithooks.MAX_TEXTURES { return false }
+    d = vkhost.device()
+    bindings = calloc(2 + p.vtex + p.stex, sizeof(VkDescriptorSetLayoutBinding))
+    n = 0
+    if p.vsize > 0 {
+        binding_at(bindings, n, lithooks.VERTEX_BINDING, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.SHADER_STAGE_VERTEX_BIT)
+        n = n + 1
+    }
+    k = 0
+    while k < p.vtex {
+        binding_at(bindings, n, lithooks.VERTEX_BINDING + 1 + k, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                   vk.SHADER_STAGE_VERTEX_BIT)
+        n = n + 1
+        k = k + 1
+    }
+    if p.ssize > 0 {
+        binding_at(bindings, n, lithooks.SURFACE_BINDING, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.SHADER_STAGE_FRAGMENT_BIT)
+        n = n + 1
+    }
+    k = 0
+    while k < p.stex {
+        binding_at(bindings, n, lithooks.SURFACE_BINDING + 1 + k, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                   vk.SHADER_STAGE_FRAGMENT_BIT)
+        n = n + 1
+        k = k + 1
+    }
+    info = calloc(1, sizeof(VkDescriptorSetLayoutCreateInfo)) as *VkDescriptorSetLayoutCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    info.bindingCount = n
+    info.pBindings = bindings
+    cell = calloc(1, 8)
+    r = vk.vkCreateDescriptorSetLayout(d, info as ptr, null, cell)
+    p.set_layout = (cell as ptr[])[0]
+    free(info as ptr)
+    free(bindings)
+    free(cell)
+    if r != vk.SUCCESS {
+        p.set_layout = null
+        return false
+    }
+    layouts = calloc(vkdesc.SCENE_SETS + 1, 8)
+    vkpipes.scene_layouts(layouts)
+    (layouts as ptr[])[vkdesc.SCENE_SETS] = p.set_layout
+    pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
+    pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    pl.setLayoutCount = vkdesc.SCENE_SETS + 1
+    pl.pSetLayouts = layouts
+    out = calloc(1, 8)
+    r = vk.vkCreatePipelineLayout(d, pl as ptr, null, out)
+    p.layout = (out as ptr[])[0]
+    free(out)
+    free(pl as ptr)
+    free(layouts)
+    if r != vk.SUCCESS {
+        p.layout = null
+        return false
+    }
+    return true
+}
+
+// ── The pipelines ──────────────────────────────────────────────────────
+
+// The lit stage (lithooks') a shader of ae3d.vkspirv's is, -1 for none.
+stage_of(which: int) -> int {
+    if which == vkspirv.LIT_QUOTED_VERT { return lithooks.LIT_VERTEX }
+    if which == vkspirv.LIT_PLAIN_QUOTED_VERT { return lithooks.LIT_PLAIN_VERTEX }
+    if which == vkspirv.LIT_DEPTH_QUOTED_VERT { return lithooks.LIT_DEPTH_VERTEX }
+    if which == vkspirv.LIT_DEPTH_PLAIN_QUOTED_VERT { return lithooks.LIT_DEPTH_PLAIN_VERTEX }
+    if which == vkspirv.PICK_QUOTED_VERT { return lithooks.PICK_VERTEX }
+    if which == vkspirv.PICK_PLAIN_QUOTED_VERT { return lithooks.PICK_PLAIN_VERTEX }
+    if which == vkspirv.LIT_QUOTED_FRAG { return lithooks.LIT_PIXEL }
+    if which == vkspirv.LIT_RQ_QUOTED_FRAG { return lithooks.LIT_RQ_PIXEL }
+    return 0 - 1
+}
+
+// The modules one build makes, by the shader of vkspirv's each stands for.
+const MODULES = 16
+var g_module_which: ptr = null
+var g_module: ptr = null
+var g_module_count = 0
+
+// The module for vkspirv's shader `which` with the hooks in where they
+// change its stage, the scene's where not; made once a build.
+module_for(p: *HookPipes, which: int) -> ptr {
+    if which < 0 { return null }
+    if g_module == null {
+        g_module = calloc(MODULES, 8)
+        g_module_which = calloc(MODULES, 4)
+    }
+    i = 0
+    while i < g_module_count {
+        if (g_module_which as int[])[i] == which { return (g_module as ptr[])[i] }
+        i = i + 1
+    }
+    if g_module_count >= MODULES { return null }
+    made = null as ptr
+    stage = stage_of(which)
+    q = p.spirv as *LitSpirv
+    if stage >= 0 && lithooks.spirv_words(q, stage) != null {
+        made = vkpipes.shader_words(lithooks.spirv_words(q, stage), lithooks.spirv_bytes(q, stage))
+    } else {
+        made = vkpipes.shader(which)
+    }
+    (g_module_which as int[])[g_module_count] = which
+    (g_module as ptr[])[g_module_count] = made
+    g_module_count = g_module_count + 1
+    return made
+}
+
+modules_done() {
+    i = 0
+    while i < g_module_count {
+        m = (g_module as ptr[])[i]
+        if m != null { vk.vkDestroyShaderModule(vkhost.device(), m, null) }
+        i = i + 1
+    }
+    g_module_count = 0
+}
+
+// Each kept pipeline the hooks have not built, built; each they built
+// whose scene pipeline is gone, destroyed (the device idle first: it may
+// have drawn with it). A pipeline the device would not build is drawn as
+// the scene's, said once.
+build(p: *HookPipes) {
+    // Gone first.
+    idle = false
+    i = 0
+    while i < p.count {
+        base = (p.base as ptr[])[i]
+        still = false
+        k = 0
+        while k < vkpipes.kept_count() && !still {
+            if vkpipes.kept_pipeline(k) == base { still = true }
+            k = k + 1
+        }
+        if !still {
+            if !idle {
+                vk.vkDeviceWaitIdle(vkhost.device())
+                idle = true
+            }
+            made = (p.hooked as ptr[])[i]
+            if made != null { vk.vkDestroyPipeline(vkhost.device(), made, null) }
+            last = p.count - 1
+            (p.base as ptr[])[i] = (p.base as ptr[])[last]
+            (p.hooked as ptr[])[i] = (p.hooked as ptr[])[last]
+            p.count = last
+        } else {
+            i = i + 1
+        }
+    }
+    // Then the new.
+    refused = 0
+    k = 0
+    while k < vkpipes.kept_count() {
+        base = vkpipes.kept_pipeline(k)
+        known = false
+        i = 0
+        while i < p.count && !known {
+            if (p.base as ptr[])[i] == base { known = true }
+            i = i + 1
+        }
+        if !known {
+            v = module_for(p, vkpipes.kept_vertex(k))
+            f = module_for(p, vkpipes.kept_fragment(k))
+            made = null as ptr
+            if v != null && (f != null || vkpipes.kept_fragment(k) < 0) {
+                made = vkpipes.kept_build(k, v, f, p.layout)
+            }
+            if made == null { refused = refused + 1 }
+            grow(p)
+            (p.base as ptr[])[p.count] = base
+            (p.hooked as ptr[])[p.count] = made
+            p.count = p.count + 1
+        }
+        k = k + 1
+    }
+    modules_done()
+    if refused > 0 {
+        io.stderr_write("ae3d: lit hooks ${lithooks.hooks_name(p.hooks as *LitHooks)}: ${refused} pipeline(s) would not build; those draws are made without the hooks\n")
+    }
+    p.generation = vkpipes.generation()
+}
+
+grow(p: *HookPipes) {
+    if p.count < p.room { return }
+    room = p.room * 2
+    if room < 32 { room = 32 }
+    nb = calloc(room, 8)
+    nh = calloc(room, 8)
+    i = 0
+    while i < p.count {
+        (nb as ptr[])[i] = (p.base as ptr[])[i]
+        (nh as ptr[])[i] = (p.hooked as ptr[])[i]
+        i = i + 1
+    }
+    if p.base != null { free(p.base) }
+    if p.hooked != null { free(p.hooked) }
+    p.base = nb
+    p.hooked = nh
+    p.room = room
+}
+
+// ── A model's sets ─────────────────────────────────────────────────────
+
+// The model's sets for `p`'s hooks, made the first time, and again when its
+// hooks changed or the device did. Null when the device would not make them.
+draw_for(m: *Model, p: *HookPipes) -> *HookDraw {
+    d = m.lit_hook_draw as *HookDraw
+    if d != null && d.pipes == p as ptr && d.epoch == g_epoch { return d }
+    if d != null {
+        // Its sets were laid out by other hooks', or made on a device that is gone.
+        draw_free(d)
+        m.lit_hook_draw = null
+    }
+    d = heap.new(HookDraw)
+    d.pipes = p as ptr
+    d.epoch = g_epoch
+    d.sets = calloc(vkdesc.FRAMES, 8)
+    d.vblocks = calloc(vkdesc.FRAMES, 8)
+    d.sblocks = calloc(vkdesc.FRAMES, 8)
+    d.serials = calloc(vkdesc.FRAMES, 8)
+    f = 0
+    while f < vkdesc.FRAMES {
+        (d.serials as long[])[f] = 0 - 1
+        f = f + 1
+    }
+    if !make_sets(d, p) {
+        draw_free(d)
+        return null
+    }
+    m.lit_hook_draw = d as ptr
+    return d
+}
+
+make_sets(d: *HookDraw, p: *HookPipes) -> bool {
+    dev = vkhost.device()
+    sizes = calloc(2, sizeof(VkDescriptorPoolSize))
+    kinds = 0
+    blocks = 0
+    if p.vsize > 0 { blocks = blocks + 1 }
+    if p.ssize > 0 { blocks = blocks + 1 }
+    if blocks > 0 {
+        s0 = sizes as *VkDescriptorPoolSize
+        s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        s0.descriptorCount = blocks * vkdesc.FRAMES
+        kinds = 1
+    }
+    if p.vtex + p.stex > 0 {
+        s1 = (sizes + kinds * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+        s1.type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        s1.descriptorCount = (p.vtex + p.stex) * vkdesc.FRAMES
+        kinds = kinds + 1
+    }
+    if kinds == 0 {
+        // Hooks that capture nothing: a set with no bindings all the same.
+        s0 = sizes as *VkDescriptorPoolSize
+        s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        s0.descriptorCount = 1
+        kinds = 1
+    }
+    info = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    info.maxSets = vkdesc.FRAMES
+    info.poolSizeCount = kinds
+    info.pPoolSizes = sizes
+    cell = calloc(1, 8)
+    r = vk.vkCreateDescriptorPool(dev, info as ptr, null, cell)
+    d.pool = (cell as ptr[])[0]
+    free(info as ptr)
+    free(sizes)
+    if r != vk.SUCCESS {
+        d.pool = null
+        free(cell)
+        return false
+    }
+    ok = true
+    f = 0
+    while f < vkdesc.FRAMES && ok {
+        (cell as ptr[])[0] = p.set_layout
+        alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
+        alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+        alloc.descriptorPool = d.pool
+        alloc.descriptorSetCount = 1
+        alloc.pSetLayouts = cell
+        out = calloc(1, 8)
+        r = vk.vkAllocateDescriptorSets(dev, alloc as ptr, out)
+        set = (out as ptr[])[0]
+        free(out)
+        free(alloc as ptr)
+        if r != vk.SUCCESS {
+            ok = false
+        } else {
+            (d.sets as ptr[])[f] = set
+            if p.vsize > 0 {
+                b = block_for(set, lithooks.VERTEX_BINDING, p.vsize)
+                (d.vblocks as ptr[])[f] = b as ptr
+                if b == null { ok = false }
+            }
+            if p.ssize > 0 {
+                b = block_for(set, lithooks.SURFACE_BINDING, p.ssize)
+                (d.sblocks as ptr[])[f] = b as ptr
+                if b == null { ok = false }
+            }
+        }
+        f = f + 1
+    }
+    free(cell)
+    return ok
+}
+
+// A mapped block of `bytes` named by `set` at `binding` for good.
+block_for(set: @keep ptr, binding: int, bytes: int) -> *HostBuffer {
+    size = ((bytes + 15) / 16) * 16
+    block = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+    if block == null { return null }
+    buffer = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+    buffer.buffer = block.buffer
+    buffer.offset = 0
+    buffer.range = size
+    write = calloc(1, sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+    write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = set
+    write.dstBinding = binding
+    write.descriptorCount = 1
+    write.descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
+    write.pBufferInfo = buffer as ptr
+    vk.vkUpdateDescriptorSets(vkhost.device(), 1, write as ptr, 0, null)
+    free(write as ptr)
+    free(buffer as ptr)
+    return block
+}
+
+// Frame slot `slot`'s set for the model's draws in the frame `serial`: the
+// first time in that frame, its blocks filled from the hooks' captures now
+// and its textures named (the model's, `fallback` -- a texture handle --
+// where it gave none). Called once the slot's fence has passed.
+prepare(d: *HookDraw, m: *Model, slot: int, serial: long, fallback: int) -> ptr {
+    if d == null || slot < 0 || slot >= vkdesc.FRAMES { return null }
+    set = (d.sets as ptr[])[slot]
+    if (d.serials as long[])[slot] == serial { return set }
+    p = d.pipes as *HookPipes
+    h = p.hooks as *LitHooks
+    vb = (d.vblocks as ptr[])[slot] as *HostBuffer
+    if vb != null { gpu.params_write(lithooks.vertex_of(h), vb.mapped) }
+    sb = (d.sblocks as ptr[])[slot] as *HostBuffer
+    if sb != null { gpu.params_write(lithooks.surface_of(h), sb.mapped) }
+    n = p.vtex + p.stex
+    if n > 0 {
+        images = calloc(n, sizeof(VkDescriptorImageInfo))
+        writes = calloc(n, sizeof(VkWriteDescriptorSet))
+        at = 0
+        k = 0
+        while k < p.vtex {
+            name_image(images, writes, at, set, lithooks.VERTEX_BINDING + 1 + k,
+                       core.model_lit_hook_texture(m, lithooks.VERTEX_HOOK, k), fallback)
+            at = at + 1
+            k = k + 1
+        }
+        k = 0
+        while k < p.stex {
+            name_image(images, writes, at, set, lithooks.SURFACE_BINDING + 1 + k,
+                       core.model_lit_hook_texture(m, lithooks.SURFACE_HOOK, k), fallback)
+            at = at + 1
+            k = k + 1
+        }
+        vk.vkUpdateDescriptorSets(vkhost.device(), n, writes, 0, null)
+        free(writes)
+        free(images)
+    }
+    (d.serials as long[])[slot] = serial
+    return set
+}
+
+fn name_image(images: @keep ptr, writes: ptr, at: int, set: @keep ptr, binding: int, texture: int, fallback: int) {
+    tex = texture
+    if !vktexture.valid(tex) { tex = fallback }
+    image = (images + at * sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
+    image.imageLayout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    image.imageView = vktexture.view(tex)
+    image.sampler = vktexture.sampler_of(tex)
+    write = (writes + at * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+    write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    write.dstSet = set
+    write.dstBinding = binding
+    write.descriptorCount = 1
+    write.descriptorType = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+    write.pImageInfo = image as ptr
+}
+
+// A model's sets gone, the device idle first: a frame in flight may read them.
+draw_free(d: *HookDraw) {
+    if d == null { return }
+    if d.epoch == g_epoch && vkhost.device() != null {
+        vk.vkDeviceWaitIdle(vkhost.device())
+        f = 0
+        while f < vkdesc.FRAMES {
+            vb = (d.vblocks as ptr[])[f] as *HostBuffer
+            if vb != null { vkhost.host_buffer_free(vb) }
+            sb = (d.sblocks as ptr[])[f] as *HostBuffer
+            if sb != null { vkhost.host_buffer_free(sb) }
+            f = f + 1
+        }
+        if d.pool != null { vk.vkDestroyDescriptorPool(vkhost.device(), d.pool, null) }
+    }
+    if d.sets != null { free(d.sets) }
+    if d.vblocks != null { free(d.vblocks) }
+    if d.sblocks != null { free(d.sblocks) }
+    if d.serials != null { free(d.serials) }
+    heap.free(d)
+}
+
+// Every hooks' pipelines and layouts gone, the device idle: at its
+// shutdown. A model's sets made on it are let go when it is next drawn or
+// removed.
+shutdown() {
+    if g_pipes == null { return }
+    dev = vkhost.device()
+    i = 0
+    while i < list.size(g_pipes) {
+        p = list.get_raw(g_pipes, i) as *HookPipes
+        if dev != null {
+            k = 0
+            while k < p.count {
+                made = (p.hooked as ptr[])[k]
+                if made != null { vk.vkDestroyPipeline(dev, made, null) }
+                k = k + 1
+            }
+            if p.layout != null { vk.vkDestroyPipelineLayout(dev, p.layout, null) }
+            if p.set_layout != null { vk.vkDestroyDescriptorSetLayout(dev, p.set_layout, null) }
+        }
+        if p.base != null { free(p.base) }
+        if p.hooked != null { free(p.hooked) }
+        heap.free(p)
+        i = i + 1
+    }
+    list.free(g_pipes)
+    g_pipes = null
+    g_epoch = g_epoch + 1
+}
