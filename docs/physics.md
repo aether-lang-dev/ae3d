@@ -57,6 +57,7 @@ fall where it is.
 |---|---|
 | `rigidbody(o, DYNAMIC \| KINEMATIC \| STATIC)` | the component; a collider on an object without one makes a static body |
 | `box_collider`, `sphere_collider`, `capsule_collider` | shapes about the object's origin, with a `material(friction, restitution)` and a density |
+| `cylinder_collider(o, center1, center2, radius, m)` | a round cylinder between its caps' centres: a wheel or a barrel rolls on it, its contact under its axis, where a hull of its section spun fast strikes the ground with each corner |
 | `hull_collider(o, hull, m)`, `convex_collider_of_model(o, m)` | a convex hull, or the hull of the object's own mesh at the model's scale |
 | `mesh_collider(o, mesh, m)`, `mesh_collider_of_model(o, m)` | the object's triangles themselves, for ground and buildings |
 | `rigidbody_set_velocity`, `rigidbody_apply_impulse`, `rigidbody_apply_force`, `rigidbody_set_damping` | the usual |
@@ -135,7 +136,7 @@ twice.
 
 **Triggers.** Any convex collider is a trigger when it is made with
 `trigger = true` (`box_collider(o, half, material, density, true)`, and the
-same last argument on `sphere_collider`, `capsule_collider`, `hull_collider`
+same last argument on `sphere_collider`, `capsule_collider`, `cylinder_collider`, `hull_collider`
 and `convex_collider_of_model`). A trigger is a sensor: it collides with
 nothing, and it tells what overlaps it and is told it.
 
