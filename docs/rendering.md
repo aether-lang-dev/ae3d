@@ -950,6 +950,18 @@ holds the rays' shadow to the map's -- the same ground shaded to the
 same depth, the same edge -- and past the edge, a ray's ground fully lit
 where a map's filtered edge is still part way.
 
+A cut-out surface (an alpha-tested material, `material.cutout`) casts
+its holes by ray as it does in the map. Its instance goes into the
+structure as not opaque, so the shadow ray stops at each of its
+triangles, and the shader confirms the hit only where the texture keeps
+the texel. That texel is read from the cut-outs' table (`ae3d.vkcuts`,
+binding 5 of the world's set): each cut triangle's UVs, and the
+texture's coverage packed one bit a texel at the mip level nearest
+512 (`vktexture`), so no texture binding is added to a shader already
+at Metal's sixteen. Shadows switched off on the backend cast none by
+ray either, as by map. `tests/test_alpha_mask` holds the rays' cut
+shadow to half the whole card's, as the map's is.
+
 A crowd sorted on the device goes into the rays too:
 `crowd.device_crowd_rays(dc, far, bank)` skins the far tier's mesh (a
 hundred and sixty-eight triangles) at every frame of the pose bank on

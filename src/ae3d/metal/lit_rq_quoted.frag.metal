@@ -1400,22 +1400,53 @@ static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
     return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
 }
 
-static bool ae3d_shaders_lit_ray_hit(float3 origin, float near, float3 direction, float far, instance_acceleration_structure scene) {
+static bool ae3d_shaders_lit_cut_through(int instance, int triangle, float2 bary, const device float4* cuts) {
+    float4 entry = cuts[instance];
+    if (entry.x < 0.0) {
+        return false;
+    }
+    int at = int(entry.x) + triangle * 2;
+    float4 a = cuts[at];
+    float4 b = cuts[(at + 1)];
+    if (b.w <= 0.0) {
+        return false;
+    }
+    float w0 = 1.0 - bary.x - bary.y;
+    float2 uv = float2(a.x, a.y) * w0 + float2(a.z, a.w) * bary.x + float2(b.x, b.y) * bary.y;
+    int size = int(b.w);
+    int width = size >> 12;
+    int height = size & 4095;
+    int x = clamp(int(floor(fract(uv.x) * float(width))), 0, width - 1);
+    int y = clamp(int(floor(fract(uv.y) * float(height))), 0, height - 1);
+    int texel = y * width + x;
+    int word = texel >> 4;
+    float4 v = cuts[(int(entry.y) + int(b.z) + (word >> 2))];
+    int lane = int(v[(word & 3)]);
+    return (lane >> (texel & 15) & 1) == 0;
+}
+
+static bool ae3d_shaders_lit_ray_hit(float3 origin, float near, float3 direction, float far, instance_acceleration_structure scene, const device float4* cuts) {
     intersection_query<triangle_data, instancing> q;
-    q.reset(ray(origin, direction, near, far), scene, uint(1), ae_ray_params((4 | 1)));
-    q.next();
+    q.reset(ray(origin, direction, near, far), scene, uint(1), ae_ray_params(4));
+    while (q.next()) {
+        if ((q.get_candidate_intersection_type() == intersection_type::triangle)) {
+            if (!ae3d_shaders_lit_cut_through(int(q.get_candidate_user_instance_id()), int(q.get_candidate_primitive_id()), q.get_candidate_triangle_barycentric_coord(), cuts)) {
+                q.commit_triangle_intersection();
+            }
+        }
+    }
     return (q.get_committed_intersection_type() != intersection_type::none);
 }
 
-static bool ae3d_shaders_lit_ray_blocked_to(float3 origin, float3 direction, float far, instance_acceleration_structure scene) {
-    return ae3d_shaders_lit_ray_hit(origin, 0.01, direction, far, scene);
+static bool ae3d_shaders_lit_ray_blocked_to(float3 origin, float3 direction, float far, instance_acceleration_structure scene, const device float4* cuts) {
+    return ae3d_shaders_lit_ray_hit(origin, 0.01, direction, far, scene, cuts);
 }
 
-static bool ae3d_shaders_lit_ray_blocked(float3 origin, float3 direction, instance_acceleration_structure scene) {
-    return ae3d_shaders_lit_ray_blocked_to(origin, direction, 500.0, scene);
+static bool ae3d_shaders_lit_ray_blocked(float3 origin, float3 direction, instance_acceleration_structure scene, const device float4* cuts) {
+    return ae3d_shaders_lit_ray_blocked_to(origin, direction, 500.0, scene, cuts);
 }
 
-static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, instance_acceleration_structure scene, float3 FragPos, constant WorldState& world, constant Surface& shading, constant Eye& eye, float4 ae_frag_coord) {
+static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, instance_acceleration_structure scene, const device float4* cuts, float3 FragPos, constant WorldState& world, constant Surface& shading, constant Eye& eye, float4 ae_frag_coord) {
     float3 surface = normalize(normal);
     float3 to_light = normalize(-world.shadow_direction);
     if (dot(surface, to_light) <= 0.0) {
@@ -1423,7 +1454,7 @@ static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, instance_accelera
     }
     float3 origin = FragPos + surface * 0.02;
     if (world.sun_angle <= 0.0) {
-        if (ae3d_shaders_lit_ray_blocked(origin, to_light, scene)) {
+        if (ae3d_shaders_lit_ray_blocked(origin, to_light, scene, cuts)) {
             return shading.shadow_intensity;
         }
         return 1.0;
@@ -1439,7 +1470,7 @@ static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, instance_accelera
         float radius = spread * sqrt((float(i) + 0.5) / 4.0);
         float angle = float(i) * 2.3999632 + turn;
         float3 direction = normalize(to_light + side * (radius * cos(angle)) + up * (radius * sin(angle)));
-        if (ae3d_shaders_lit_ray_blocked(origin, direction, scene)) {
+        if (ae3d_shaders_lit_ray_blocked(origin, direction, scene, cuts)) {
             blocked = blocked + 1.0;
         }
     }
@@ -1661,7 +1692,7 @@ static float3 ae3d_shaders_lit_glitter(float3 n, float3 v, WorldLight l_in, floa
     return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength / (scale * scale);
 }
 
-static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration_structure scene, float3 Normal, float3 FragPos, constant WorldState& world, constant Eye& eye, constant Surface& shading, float4 ae_frag_coord) {
+static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant WorldState& world, constant Eye& eye, constant Surface& shading, float4 ae_frag_coord) {
     float3 surface = normalize(Normal);
     float3 to_lamp0 = lamp - FragPos;
     float span = length(to_lamp0);
@@ -1684,7 +1715,7 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
     float far = length(toward);
     float3 direction = toward / far;
     float3 origin = FragPos + surface * 0.02;
-    if (ae3d_shaders_lit_ray_blocked_to(origin, direction, max(far - 0.6, 0.05), scene)) {
+    if (ae3d_shaders_lit_ray_blocked_to(origin, direction, max(far - 0.6, 0.05), scene, cuts)) {
         return shading.shadow_intensity;
     }
     return 1.0;
@@ -1705,7 +1736,7 @@ static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipPre
     return found.x;
 }
 
-static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structure scene, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
+static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
     float3 surface = normalize(Normal);
     float3 origin = FragPos + surface * 0.02;
     float3 side = normalize(cross(surface, abs(surface.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
@@ -1720,7 +1751,7 @@ static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structu
         float cos_theta = sqrt(1.0 - u);
         float angle = float(i) * 2.3999632 + turn;
         float3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
-        if (ae3d_shaders_lit_ray_hit(origin, 0.12, direction, world.ray_occlusion, scene)) {
+        if (ae3d_shaders_lit_ray_hit(origin, 0.12, direction, world.ray_occlusion, scene, cuts)) {
             blocked = blocked + 1.0;
         }
     }
@@ -2032,6 +2063,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     const device float4* cluster_lights [[buffer(2)]],
     const device float* cluster_words [[buffer(3)]],
     instance_acceleration_structure scene [[buffer(6)]],
+    const device float4* cuts [[buffer(7)]],
     const device float4* ddgi_state [[buffer(4)]]) {
     ae_lit_rq_frag_out ae_out;
     float4 ae_frag_coord = ae_in.ae_frag_coord;
@@ -2379,9 +2411,9 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     bool traced = world.rays == 1 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
     if (traced && shading.shadows != 0) {
-        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal, scene, FragPos, world, shading, eye, ae_frag_coord));
+        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal, scene, cuts, FragPos, world, shading, eye, ae_frag_coord));
         if (material.diffuse_transmission.w > 0.0) {
-            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal, scene, FragPos, world, shading, eye, ae_frag_coord));
+            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal, scene, cuts, FragPos, world, shading, eye, ae_frag_coord));
         }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
@@ -2433,7 +2465,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             }
             if (traced && shading.shadows != 0) {
                 if (dot(lit, float3(0.333)) > 0.002) {
-                    shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, Normal, FragPos, world, eye, shading, ae_frag_coord);
+                    shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, cuts, Normal, FragPos, world, eye, shading, ae_frag_coord);
                 } else {
                     shade = 1.0;
                 }
@@ -2448,7 +2480,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     float shut0 = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion(eye, ClipPrev, occlusion_map, ae_smp_occlusion_map) * baked_ao;
     float shut = shut0;
     if (traced && world.ray_occlusion > 0.0) {
-        shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor(scene, Normal, FragPos, eye, world, ae_frag_coord);
+        shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
     }
     float3 colour0 = ae3d_shaders_lit_coat_sky(ae3d_shaders_lit_sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal_, ndotv, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, material), view_dir, coat_n, coat, coat_rough, world, shading, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);

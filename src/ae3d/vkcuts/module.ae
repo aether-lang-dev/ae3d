@@ -1,0 +1,348 @@
+// ae3d.vkcuts -- the cut-out surfaces' table the scene's shadow rays read
+// (#1421), on the Vulkan backend where the device traces rays.
+//
+// A cut-out surface (an alpha-tested material, a glTF MASK one: a card of
+// needles, a fence, a leaf) is in the rays' structure as not opaque
+// (vkrays.RAY_CUT), so a shadow ray stops at each of its triangles and asks
+// this table whether it passes through there (ae3d.shaders.lit's
+// cut_through), as the raster pass discards the texels under the cutout. UE's
+// and Unity's ray-traced shadows test masked materials the same way: an
+// any-hit, or a ray query's candidates, against the material's alpha.
+//
+// One storage buffer a frame slot (set 2, binding 5), of vec4s:
+//   - an entry for every custom index from 0 (the instance's, vkrays): its
+//     first triangle's vec4 and the surfaces' first vec4, then 0 0; -1 in x
+//     for an index that is no cut-out's;
+//   - then the surfaces: a mesh's triangles, two vec4s each, its corners'
+//     UVs (u0 v0 u1 v1) and then u2 v2, its cover's first vec4 counted from
+//     the surfaces' first, and its cover's width times 4096 plus its height
+//     -- 0 for a triangle of a group that is not cut, which is a hit;
+//   - and the covers (vktexture.cover_pack: a cutout texture's texels at or
+//     past its cutout, sixteen a float), each where its triangles say.
+// The surfaces and the covers are made once a mesh and once a texture, kept
+// on the host, and copied into a slot's buffer when it has not had them
+// since they last grew; the entries are written every frame.
+
+import contrib.vulkan.vk
+import ae3d.vkhost
+import ae3d.vkhost (HostBuffer)
+import ae3d.vktexture
+import ae3d.geometry
+
+exports (
+    begin, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+
+const FRAMES = 2
+const VEC4_BYTES = 16
+const FIRST_ROOM = 64                  // entries a slot's buffer is first made for
+const COVER_SIZE_SCALE = 4096          // a cover's width times this plus its height, in a triangle's last float
+
+// The surfaces made: a mesh with its groups' textures (a key of the cut
+// textures by group) at a vec4 from the surfaces' first.
+struct Surface {
+    mesh: ptr
+    key: int
+    at: int
+}
+
+// A cover copied in: a texture's (its handle and its cover's floats, which
+// a texture remade gets anew) at a vec4 from the surfaces' first.
+struct Cover {
+    handle: int
+    cover: ptr
+    at: int
+}
+
+var g_surfaces: ptr = null           // Surface[g_surface_room]
+var g_surface_count = 0
+var g_surface_room = 0
+var g_covers: ptr = null             // Cover[g_cover_room]
+var g_cover_count = 0
+var g_cover_room = 0
+var g_static: ptr = null             // f32[g_static_room * 4]: the surfaces and covers
+var g_static_count = 0               // vec4s of it in use
+var g_static_room = 0
+var g_version = 0                    // bumped whenever the surfaces or covers grow
+var g_entries: ptr = null            // int[g_entry_room]: each custom index's surface, -1 none
+var g_entry_count = 0
+var g_entry_room = 0
+var g_buffers: ptr = null            // *HostBuffer[FRAMES]
+var g_buffer_room: ptr = null        // int[FRAMES]: entries the slot's buffer has room for
+var g_buffer_version: ptr = null     // int[FRAMES]: the surfaces' version the slot's buffer holds
+
+// The frame's entries begin: none yet.
+begin() { g_entry_count = 0 }
+
+// Custom index `index` is a cut-out's, whose triangles are at `at`
+// (surface_of, surface_make).
+entry(index: int, at: int) {
+    if index < 0 { return }
+    if index >= g_entry_room {
+        room = FIRST_ROOM
+        while room <= index { room = room * 2 }
+        grown = calloc(room, 4)
+        if g_entries != null {
+            memcpy(grown, g_entries, (g_entry_room * 4) as long)
+            free(g_entries)
+        }
+        g_entries = grown
+        g_entry_room = room
+    }
+    e = g_entries as int[]
+    while g_entry_count <= index {
+        e[g_entry_count] = 0 - 1
+        g_entry_count = g_entry_count + 1
+    }
+    e[index] = at
+}
+
+// The surface made for `mesh` under `key`: its first vec4 from the
+// surfaces' first, or -1 when there is none yet.
+surface_of(mesh: ptr, key: int) -> int {
+    i = 0
+    while i < g_surface_count {
+        s = (g_surfaces + i * sizeof(Surface)) as *Surface
+        if s.mesh == mesh && s.key == key { return s.at }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// `mesh`'s surface under `key`: each of its triangles' UVs and cover, the
+// cover of the cutout texture of the group the triangle is in. `groups`
+// groups, each `firsts[g]` and `counts[g]` of the mesh's indices and its
+// cutout texture `textures[g]` (0 for a group that is not cut). Its first
+// vec4, or -1 when the mesh has no triangles or none of its groups has a cover.
+surface_make(mesh: @keep ptr, key: int, groups: int, firsts: int[], counts: int[], textures: int[]) -> int {
+    indices = geometry.mesh_index_count(mesh)
+    triangles = indices / 3
+    if triangles <= 0 { return 0 - 1 }
+    covers = calloc(groups + 1, 4) as int[]
+    any = false
+    g = 0
+    while g < groups {
+        covers[g] = 0 - 1
+        if textures[g] != 0 && vktexture.cover_of(textures[g]) != null {
+            covers[g] = cover_at(textures[g])
+            any = true
+        }
+        g = g + 1
+    }
+    if !any {
+        free(covers as ptr)
+        return 0 - 1
+    }
+    at = static_grow(triangles * 2)
+    floats = g_static as f32[]
+    t = 0
+    while t < triangles {
+        // The group the triangle is in: the last whose indices start at or
+        // before its own.
+        group = 0 - 1
+        g = 0
+        while g < groups {
+            if firsts[g] <= t * 3 && t * 3 < firsts[g] + counts[g] { group = g }
+            g = g + 1
+        }
+        o = (at + t * 2) * 4
+        k = 0
+        while k < 3 {
+            v = geometry.mesh_index_at(mesh, t * 3 + k)
+            floats[o + k * 2] = geometry.mesh_u(mesh, v) as f32
+            floats[o + k * 2 + 1] = geometry.mesh_v(mesh, v) as f32
+            k = k + 1
+        }
+        floats[o + 6] = 0.0 as f32
+        floats[o + 7] = 0.0 as f32
+        if group >= 0 && covers[group] >= 0 {
+            tex = textures[group]
+            floats[o + 6] = covers[group] as f32
+            floats[o + 7] = (vktexture.cover_width(tex) * COVER_SIZE_SCALE + vktexture.cover_height(tex)) as f32
+        }
+        t = t + 1
+    }
+    free(covers as ptr)
+    remember_surface(mesh, key, at)
+    return at
+}
+
+// The cover of texture `handle`: its first vec4, copied in once.
+cover_at(handle: int) -> int {
+    cover = vktexture.cover_of(handle)
+    i = 0
+    while i < g_cover_count {
+        c = (g_covers + i * sizeof(Cover)) as *Cover
+        if c.handle == handle && c.cover == cover { return c.at }
+        i = i + 1
+    }
+    w = vktexture.cover_width(handle)
+    h = vktexture.cover_height(handle)
+    n = vktexture.cover_floats(w, h)
+    at = static_grow(n / 4)
+    memcpy(g_static + at * VEC4_BYTES, cover, (n * 4) as long)
+    if g_cover_count >= g_cover_room {
+        room = 16
+        if g_cover_room > 0 { room = g_cover_room * 2 }
+        grown = calloc(room, sizeof(Cover))
+        if g_covers != null {
+            memcpy(grown, g_covers, (g_cover_count * sizeof(Cover)) as long)
+            free(g_covers)
+        }
+        g_covers = grown
+        g_cover_room = room
+    }
+    c = (g_covers + g_cover_count * sizeof(Cover)) as *Cover
+    c.handle = handle
+    c.cover = cover
+    c.at = at
+    g_cover_count = g_cover_count + 1
+    return at
+}
+
+remember_surface(mesh: @keep ptr, key: int, at: int) {
+    if g_surface_count >= g_surface_room {
+        room = 16
+        if g_surface_room > 0 { room = g_surface_room * 2 }
+        grown = calloc(room, sizeof(Surface))
+        if g_surfaces != null {
+            memcpy(grown, g_surfaces, (g_surface_count * sizeof(Surface)) as long)
+            free(g_surfaces)
+        }
+        g_surfaces = grown
+        g_surface_room = room
+    }
+    s = (g_surfaces + g_surface_count * sizeof(Surface)) as *Surface
+    s.mesh = mesh
+    s.key = key
+    s.at = at
+    g_surface_count = g_surface_count + 1
+}
+
+// `count` vec4s more of the surfaces and covers, zeroed: the first of them.
+static_grow(count: int) -> int {
+    at = g_static_count
+    if at + count > g_static_room {
+        room = 1024
+        if g_static_room > 0 { room = g_static_room }
+        while room < at + count { room = room * 2 }
+        grown = calloc(room, VEC4_BYTES)
+        if g_static != null {
+            memcpy(grown, g_static, (g_static_count * VEC4_BYTES) as long)
+            free(g_static)
+        }
+        g_static = grown
+        g_static_room = room
+    }
+    g_static_count = at + count
+    g_version = g_version + 1
+    return at
+}
+
+// This frame's entries, and the surfaces where the slot's buffer has not
+// had them since they grew, into the slot's buffer: remade bigger when it
+// has not the room. Before the frame's sets name it (vkframe's
+// frame_sets_now); its fence passed, so nothing reads the slot's buffer.
+upload() -> bool {
+    frame = vkhost.frame_slot()
+    if frame < 0 || frame >= FRAMES { return false }
+    if g_buffers == null {
+        g_buffers = calloc(FRAMES, 8)
+        g_buffer_room = calloc(FRAMES, 4)
+        g_buffer_version = calloc(FRAMES, 4)
+    }
+    room = FIRST_ROOM
+    while room < g_entry_count { room = room * 2 }
+    have = (g_buffers as ptr[])[frame] as *HostBuffer
+    need = (room + g_static_count) * VEC4_BYTES
+    if have == null || have.bytes < need || (g_buffer_room as int[])[frame] != room {
+        if have != null { vkhost.host_buffer_free(have) }
+        size = need
+        if have != null && have.bytes > size { size = have.bytes }
+        have = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        (g_buffers as ptr[])[frame] = have as ptr
+        if have == null { return false }
+        (g_buffer_room as int[])[frame] = room
+        (g_buffer_version as int[])[frame] = 0 - 1
+    }
+    out = have.mapped as f32[]
+    e = g_entries as int[]
+    i = 0
+    while i < room {
+        at = 0 - 1
+        if i < g_entry_count { at = e[i] }
+        if at >= 0 {
+            out[i * 4] = (room + at) as f32
+        } else {
+            out[i * 4] = (0.0 - 1.0) as f32
+        }
+        out[i * 4 + 1] = room as f32
+        out[i * 4 + 2] = 0.0 as f32
+        out[i * 4 + 3] = 0.0 as f32
+        i = i + 1
+    }
+    if (g_buffer_version as int[])[frame] != g_version && g_static_count > 0 {
+        memcpy(have.mapped + room * VEC4_BYTES, g_static, (g_static_count * VEC4_BYTES) as long)
+    }
+    (g_buffer_version as int[])[frame] = g_version
+    return true
+}
+
+// Slot `frame`'s buffer and its size, for the world set's binding 5; null
+// before the first upload.
+buffer(frame: int) -> ptr {
+    if g_buffers == null || frame < 0 || frame >= FRAMES { return null }
+    b = (g_buffers as ptr[])[frame] as *HostBuffer
+    if b == null { return null }
+    return b.buffer
+}
+
+bytes(frame: int) -> int {
+    if g_buffers == null || frame < 0 || frame >= FRAMES { return 0 }
+    b = (g_buffers as ptr[])[frame] as *HostBuffer
+    if b == null { return 0 }
+    return b.bytes
+}
+
+// The vec4s of surfaces and covers made, and this frame's entries: what a
+// test reads the table's size by.
+surfaces() -> int { return g_static_count }
+entries() -> int { return g_entry_count }
+
+// Everything gone: the buffers (the device idle), the surfaces and covers.
+reset() {
+    if g_buffers != null {
+        f = 0
+        while f < FRAMES {
+            vkhost.host_buffer_free((g_buffers as ptr[])[f] as *HostBuffer)
+            f = f + 1
+        }
+        free(g_buffers)
+        free(g_buffer_room)
+        free(g_buffer_version)
+        g_buffers = null
+        g_buffer_room = null
+        g_buffer_version = null
+    }
+    if g_surfaces != null { free(g_surfaces) }
+    if g_covers != null { free(g_covers) }
+    if g_static != null { free(g_static) }
+    if g_entries != null { free(g_entries) }
+    g_surfaces = null
+    g_covers = null
+    g_static = null
+    g_entries = null
+    g_surface_count = 0
+    g_surface_room = 0
+    g_cover_count = 0
+    g_cover_room = 0
+    g_static_count = 0
+    g_static_room = 0
+    g_entry_count = 0
+    g_entry_room = 0
+    g_version = g_version + 1
+}
