@@ -57,4 +57,4 @@
   channel, and the cover search reads a 256-bin alpha count instead of
   the level 20 times: 13.2 to 4 ms for a 1024-texel card, every byte the
   same (0 of 786,432 differ).
-- **aephysics** 6441dea.
+- **aephysics** dfe962a (bit-identical to 07b1240 for ae3d; #325 shares a tree link's response among its contacts).
