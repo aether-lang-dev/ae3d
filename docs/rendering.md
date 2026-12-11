@@ -1230,7 +1230,9 @@ frame's exposure is steered from it, the way an eye adapts:
 - the steering (`ae3d.exposure`, arithmetic a test drives by numbers): part
   of the way toward a mid-grey key (a night street stays night), down half a
   stop for every doubling of the near-white share past 0.2% of the frame,
-  never up while lamps or a lit face are in view, faster down (0.4 s) than
+  up no further than half a stop for each halving under that share (none
+  at it, so lamps hold a night street and a sunlit frame's few glints do
+  not hold it down, #1435), faster down (0.4 s) than
   up (1.2 s), between two stops under and one and a half over;
 - the result, `frameExposure`, scales the scene's light in the composite,
   before the tone curve; the resolve and the temporal pass weigh brightness
