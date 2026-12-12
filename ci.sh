@@ -830,6 +830,10 @@ engine_library() {
     fi
     ln -s "$ROOT/tests" "$lib_dir/consumer/tests"
     ln -s "$ROOT/examples" "$lib_dir/consumer/examples"
+    # -O0 as build.sh compiles a suite's own C (SUITE_CFLAGS); the engine in
+    # the library is optimised. At ae build's -O2, GCC's range analysis read
+    # test_engine_voice's sample buffers as possibly 2^64 bytes long
+    # (-Walloc-size-larger-than), and a warning fails a suite here.
     cat >"$lib_dir/consumer/aether.toml" <<EOF
 [package]
 name = "ae3d-suites"
@@ -841,7 +845,7 @@ name = "ae3d-suites"
 "github.com/aether-lang-dev/aephysics" = "$ROOT/deps/aephysics"
 
 [build]
-cflags = "-ffp-contract=off"
+cflags = "-ffp-contract=off -O0"
 EOF
     AE3D_CI_LIB_DIR="$lib_dir"
     echo "        libae3d built in $((SECONDS - lib_started)) s, $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log") of its functions left out of it"
