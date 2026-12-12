@@ -1,0 +1,1854 @@
+// ae3d.creatures -- cheap rigid creatures (docs/creatures.md): birds,
+// fish, herds, pets, wildlife at the edge of the world, an RTS's ambient
+// units. Each is a body and a few rigid parts drawn instanced, moved by
+// Reynolds' steering (ae3d.steer) and animated without a skeleton -- a bob,
+// a waddle, a tail's sway or wag, wings' flap, a head that grazes, legs that
+// swing -- by writing the parts' transforms, so a few thousand cost a few
+// instanced draws and a pass over packed arrays.
+//
+//     birds = creatures.flock(bird, 300) {
+//         seed(7)
+//         around(0.0, 12.0, 0.0, 10.0)
+//         wander(1.0)
+//         separate(1.5, 2.0)
+//         align(4.0, 1.0)
+//         cohere(6.0, 0.8)
+//         bounds(0.0 - 40.0, 0.0, 0.0 - 40.0, 40.0, 30.0, 40.0)
+//         altitude(6.0, 20.0)
+//         flee_camera(camera, 8.0, 3.0)
+//         part(left_wing, 0.08, 0.0, 0.0, creatures.FLAP_LEFT)
+//         part(right_wing, 0.0 - 0.08, 0.0, 0.0, creatures.FLAP_RIGHT)
+//         flap(0.9, 7.0)
+//     }
+//     ...
+//     creatures.advance(delta)           // every frame, from the game's update
+//
+// Three kinds, which differ in their defaults and in what holds them up:
+// a flock flies (kept between `altitude` metres over the ground, never under
+// it, never slower than its least speed), a herd walks (stood on the ground
+// every step, `lift` metres up, leaning with its slope, and stops to graze
+// as `rest` says), a school swims (free in three dimensions inside its
+// bounds, its body and tail swaying as it goes). Every behaviour and every
+// animation is a setter, in the flock's block or called on it later
+// (`creatures.separate(birds, 2.0, 2.5)`), and each weight is the share of
+// the creature's strength (`force`) it asks for.
+//
+// A step is the same from the same seed on every machine: every random
+// draw is the flock's own seeded stream taken in creature order, every
+// neighbour is asked for in the grid's fixed order, every creature's new
+// velocity is made from the others' old ones, and an advance of more than
+// STEP seconds is cut into equal steps no longer than it.
+//
+// Drawing: the body model and each part's are made instanced, one instance
+// a creature, and each frame every instance's matrix is written whole.
+// A model given here is held at the origin: its own rotation, scale and
+// position when it was given are kept as its shape, and applied under every
+// creature's transform. A model faces +Z (glTF's forward), its left is +X;
+// `facing` turns one built otherwise.
+import std.heap
+import std.list
+import ae3d.core
+import ae3d.geometry
+import ae3d.fdlibm
+import ae3d.steer
+import ae3d.steer (SteerGrid, SteerRng)
+import ae3d.nav
+import ae3d.nav (FlowField, Path)
+import ae3d.scatter
+import ae3d.scatter (Ground)
+
+exports (
+    Flock, CreaturePart, CreatureThreat,
+    FLY, WALK, SWIM, STILL, FLAP_LEFT, FLAP_RIGHT, SWAY, WAG, NOD, STRIDE_A, STRIDE_B, STEP,
+    flock, herd, school, flock_new, flock_free, flock_advance, flock_draw, advance, clear, flocks,
+    count, kind, time, position, velocity, heading, climb, bank_of, resting, alarmed, pace, size_of,
+    set_position, set_velocity, ground_height, threat_move, threat_set, part_count, part_model,
+    bob_offset, roll_offset, sway_offset, part_angle,
+    seed, around, in_box, speed, force, turn, body, fright, wander, seek, arrive, arrive_off,
+    pursue, separate, align, cohere, neighbours, bounds, bounds_margin, ground, ground_flat,
+    ground_from, lift, altitude, follow_slope, obstacle, avoid, waypoint, path_from_nav, path_follow,
+    path_clear, field, flee_point, flee_model, flee_pusher, flee_camera, rest, bob, stride, waddle,
+    sway, wag, flap, glide, bank, facing, vary, tint, part, part_amount, part_phase, hook_data
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+
+// The kinds.
+const FLY = 1
+const WALK = 2
+const SWIM = 3
+
+// How a part moves on its creature.
+const STILL = 0                  // carried, not moved
+const FLAP_LEFT = 1              // a wing on the creature's left (+X): turned up and down about the way it faces
+const FLAP_RIGHT = 2             // the right one, mirrored
+const SWAY = 3                   // a fish's tail, a cow's: side to side about +Y, with the stride or the swim
+const WAG = 4                    // a dog's tail: side to side fast, on the clock, the harder the gladder (alarmed: still)
+const NOD = 5                    // a head: down to graze while resting, a little with each step walking
+const STRIDE_A = 6               // legs swung about +X: front left and back right
+const STRIDE_B = 7               // and the other pair, half a stride out
+
+// The longest step: an advance longer is cut into equal steps no longer.
+const STEP = 0.0333333333333333
+const PI = 3.14159265358979324
+const TAU = 6.28318530717958648
+
+// Threats' and targets' kinds.
+const AT_POINT = 0
+const AT_MODEL = 1
+const AT_PUSHER = 2
+const AT_CAMERA = 3
+
+// Grounds.
+const GROUND_FLAT = 0
+const GROUND_FN = 1
+const GROUND_MODELS = 2
+
+// A rigid part of a creature: its model, where its pivot is on the body,
+// how it moves and by how much.
+struct CreaturePart {
+    model: *Model
+    x: float
+    y: float
+    z: float
+    motion: int
+    amount: float                  // radians; 0 takes the flock's (flap, sway, wag, nod, stride)
+    phase: float                   // radians ahead of the creature's own
+    shape: CreatureBasis           // the model's own rotation and scale when it was given
+    sx: float                      // and its position
+    sy: float
+    sz: float
+}
+
+// What a flock flees (or pursues): a point the game moves, a model, a
+// pusher or a camera, how near it frightens and how much.
+struct CreatureThreat {
+    kind: int
+    what: ptr
+    x: float
+    y: float
+    z: float
+    vx: float                      // its velocity, from where it was last advance
+    vy: float
+    vz: float
+    lx: float                      // where it was last advance
+    ly: float
+    lz: float
+    seen: bool
+    radius: float
+    weight: float
+}
+
+struct CreatureBasis {
+    a: float, b: float, c: float   // rows
+    d: float, e: float, f: float
+    g: float, h: float, i: float
+}
+
+struct Flock {
+    n: int
+    kind: int
+    seed: int
+    rng: *SteerRng
+    grid: *SteerGrid
+    parts: ptr                     // list of *CreaturePart; the body is the first
+    threats: ptr                   // list of *CreatureThreat
+    near: ptr                      // int[most]: a query's answer
+    most: int                      // neighbours weighed at most (0: all)
+
+    // Each creature: float[3 n] places and velocities and the next step's,
+    // and float[n] each of the rest.
+    pos: ptr
+    vel: ptr
+    npos: ptr
+    nvel: ptr
+    yaw: ptr                       // radians about +Y from +Z
+    climb: ptr                     // radians up
+    roll: ptr                      // radians, the bank or the slope across
+    phase: ptr                     // the animation's, radians
+    wa: ptr                        // the wander's angles: round the circle, and up
+    wl: ptr
+    rest_left: ptr                 // seconds left resting; 0 walking
+    alarm: ptr                     // 1 while a threat is near
+    pace: ptr                      // its own share of the speed, 0.85 to 1.15
+    size: ptr                      // its own scale
+    shade: ptr                     // its own brightness
+    glide: ptr                     // 0 flapping to 1 gliding
+    path_at: ptr                   // int[n]: the waypoint each is making for
+
+    time: float
+    steps: int
+
+    // Spawning.
+    sx: float
+    sy: float
+    sz: float
+    s_radius: float
+    s_box: bool
+    s_hx: float
+    s_hy: float
+    s_hz: float
+
+    // Motion.
+    max_speed: float
+    min_speed: float
+    max_force: float
+    turn_rate: float
+    radius: float
+    fright: float
+
+    wander_w: float
+    wander_dist: float
+    wander_r: float
+    wander_jitter: float
+
+    seek_w: float
+    seek_x: float
+    seek_y: float
+    seek_z: float
+    arrive_w: float
+    arrive_x: float
+    arrive_y: float
+    arrive_z: float
+    arrive_slow: float
+    pursue_w: float
+    pursued: *CreatureThreat
+
+    sep_r: float
+    sep_w: float
+    ali_r: float
+    ali_w: float
+    coh_r: float
+    coh_w: float
+
+    has_bounds: bool
+    lo: Vec3
+    hi: Vec3
+    margin: float
+    bounds_w: float
+
+    ground_kind: int
+    ground_y: float
+    height: fn(ptr, float, float) -> float
+    height_context: ptr
+    ground: *Ground
+    owns_ground: bool
+    lift: float
+    alt_low: float
+    alt_high: float
+    alt_w: float
+    slope: bool
+
+    obstacles: ptr                 // float[4 k]: x, y, z, radius
+    obstacle_n: int
+    obstacle_cap: int
+    look: float                    // seconds looked ahead for obstacles
+    avoid_w: float
+
+    path: ptr                      // float[3 k]
+    path_n: int
+    path_cap: int
+    path_r: float
+    path_loop: bool
+    path_w: float
+
+    field: *FlowField
+    field_w: float
+
+    rest_chance: float             // a second, while wandering
+    rest_min: float
+    rest_max: float
+
+    // Animation.
+    bob_h: float
+    stride_len: float
+    waddle_a: float
+    sway_a: float
+    sway_hz: float
+    wag_a: float
+    wag_hz: float
+    flap_a: float
+    flap_hz: float
+    glide_share: float
+    bank_gain: float
+    bank_most: float
+    nod_a: float
+    stride_a: float
+    face: float
+
+    size_jitter: float
+    shade_jitter: float
+    tint_r: float
+    tint_g: float
+    tint_b: float
+    colours: bool                  // instance colours wanted
+    colours_dirty: bool
+    data: bool                     // instance data written for lit hooks
+    data_buf: ptr                  // f32[4 n]
+}
+
+var g_flocks: ptr = null           // list of *Flock, in the order made
+
+flocks() -> ptr {
+    if g_flocks == null { g_flocks = list.new() }
+    return g_flocks
+}
+
+// ── Making one ─────────────────────────────────────────────────────────
+
+// `count` birds of `model`, flying; the block after it sets the rest.
+flock(model: @keep *Model, count: int) -> *Flock { return flock_new(model, count, FLY) }
+// `count` walkers of `model`, on the ground.
+herd(model: @keep *Model, count: int) -> *Flock { return flock_new(model, count, WALK) }
+// `count` swimmers of `model`.
+school(model: @keep *Model, count: int) -> *Flock { return flock_new(model, count, SWIM) }
+
+flock_new(model: @keep *Model, count: int, kind: int) -> *Flock {
+    f = heap.new(Flock)
+    n = count
+    if n < 0 { n = 0 }
+    f.n = n
+    f.kind = kind
+    f.seed = 1
+    f.rng = steer.rng_new(1 as long)
+    f.grid = steer.grid_new()
+    f.parts = list.new()
+    f.threats = list.new()
+    f.most = 0
+    k = n
+    if k < 1 { k = 1 }
+    f.near = calloc(k, 4)
+    f.pos = calloc(k * 3, 8)
+    f.vel = calloc(k * 3, 8)
+    f.npos = calloc(k * 3, 8)
+    f.nvel = calloc(k * 3, 8)
+    f.yaw = calloc(k, 8)
+    f.climb = calloc(k, 8)
+    f.roll = calloc(k, 8)
+    f.phase = calloc(k, 8)
+    f.wa = calloc(k, 8)
+    f.wl = calloc(k, 8)
+    f.rest_left = calloc(k, 8)
+    f.alarm = calloc(k, 8)
+    f.pace = calloc(k, 8)
+    f.size = calloc(k, 8)
+    f.shade = calloc(k, 8)
+    f.glide = calloc(k, 8)
+    f.path_at = calloc(k, 4)
+    f.s_radius = 5.0
+    f.ground_kind = GROUND_FLAT
+    f.ground_y = 0.0
+    f.alt_w = 1.0
+    f.margin = 4.0
+    f.bounds_w = 2.0
+    f.look = 1.0
+    f.avoid_w = 2.0
+    f.path_r = 1.0
+    f.path_w = 1.0
+    f.field_w = 1.0
+    f.fright = 1.6
+    f.face = 0.0
+    f.tint_r = 1.0
+    f.tint_g = 1.0
+    f.tint_b = 1.0
+    f.wander_dist = 2.0
+    f.wander_r = 1.0
+    f.wander_jitter = 3.0
+    f.rest_min = 2.0
+    f.rest_max = 6.0
+    f.arrive_slow = 3.0
+    f.slope = true
+    if kind == FLY {
+        f.max_speed = 6.0
+        f.min_speed = 2.5
+        f.max_force = 8.0
+        f.turn_rate = 4.0
+        f.radius = 0.3
+        f.wander_w = 0.6
+        f.sep_r = 1.5
+        f.sep_w = 2.0
+        f.ali_r = 4.0
+        f.ali_w = 1.0
+        f.coh_r = 6.0
+        f.coh_w = 0.8
+        f.alt_low = 4.0
+        f.alt_high = 16.0
+        f.flap_a = 0.8
+        f.flap_hz = 6.0
+        f.glide_share = 0.5
+        f.bob_h = 0.04
+        f.bank_gain = 0.35
+        f.bank_most = 0.9
+        f.s_radius = 8.0
+        f.sy = 10.0
+    } else if kind == SWIM {
+        f.max_speed = 2.0
+        f.min_speed = 0.6
+        f.max_force = 3.0
+        f.turn_rate = 3.0
+        f.radius = 0.15
+        f.wander_w = 0.6
+        f.sep_r = 0.6
+        f.sep_w = 2.0
+        f.ali_r = 1.8
+        f.ali_w = 1.0
+        f.coh_r = 2.5
+        f.coh_w = 0.7
+        f.sway_a = 0.35
+        f.sway_hz = 2.0
+        f.bank_gain = 0.15
+        f.bank_most = 0.5
+        f.s_radius = 3.0
+    } else {
+        f.kind = WALK
+        f.max_speed = 1.4
+        f.min_speed = 0.0
+        f.max_force = 4.0
+        f.turn_rate = 3.0
+        f.radius = 0.4
+        f.wander_w = 1.0
+        f.wander_jitter = 2.0
+        f.sep_r = 1.2
+        f.sep_w = 2.0
+        f.ali_r = 3.0
+        f.ali_w = 0.3
+        f.coh_r = 6.0
+        f.coh_w = 0.3
+        f.rest_chance = 0.15
+        f.bob_h = 0.03
+        f.stride_len = 0.8
+        f.waddle_a = 0.0
+        f.nod_a = 0.6
+        f.stride_a = 0.45
+        f.sway_a = 0.25
+        f.sway_hz = 1.0
+        f.wag_a = 0.5
+        f.wag_hz = 5.0
+    }
+    if f.kind == FLY { f.sway_a = 0.2 }
+    if f.kind == FLY { f.sway_hz = 1.0 }
+    f.wag_hz = 5.0
+    if f.wag_a == 0.0 { f.wag_a = 0.5 }
+    if f.stride_len == 0.0 { f.stride_len = 0.8 }
+    if f.stride_a == 0.0 { f.stride_a = 0.45 }
+    if f.nod_a == 0.0 { f.nod_a = 0.5 }
+    if model != null { add_part(f, model, 0.0, 0.0, 0.0, STILL) }
+    place_all(f)
+    list.add_raw(flocks(), f as ptr)
+    return f
+}
+
+flock_free(f: *Flock) {
+    if f == null { return }
+    all = flocks()
+    k = 0
+    while k < list.size(all) {
+        if list.get_raw(all, k) == f as ptr {
+            list.remove(all, k)
+            break
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(f.parts) {
+        heap.free(list.get_raw(f.parts, k) as *CreaturePart)
+        k = k + 1
+    }
+    list.free(f.parts)
+    k = 0
+    while k < list.size(f.threats) {
+        heap.free(list.get_raw(f.threats, k) as *CreatureThreat)
+        k = k + 1
+    }
+    list.free(f.threats)
+    if f.pursued != null { heap.free(f.pursued) }
+    steer.grid_free(f.grid)
+    heap.free(f.rng)
+    if f.owns_ground && f.ground != null { scatter.ground_free(f.ground) }
+    free(f.near)
+    free(f.pos)
+    free(f.vel)
+    free(f.npos)
+    free(f.nvel)
+    free(f.yaw)
+    free(f.climb)
+    free(f.roll)
+    free(f.phase)
+    free(f.wa)
+    free(f.wl)
+    free(f.rest_left)
+    free(f.alarm)
+    free(f.pace)
+    free(f.size)
+    free(f.shade)
+    free(f.glide)
+    free(f.path_at)
+    if f.obstacles != null { free(f.obstacles) }
+    if f.path != null { free(f.path) }
+    if f.data_buf != null { free(f.data_buf) }
+    heap.free(f)
+}
+
+// Every flock freed (their models are the game's).
+clear() {
+    all = flocks()
+    while list.size(all) > 0 {
+        flock_free(list.get_raw(all, list.size(all) - 1) as *Flock)
+    }
+}
+
+// Every creature placed afresh from the seed: in the spawn ball (or box),
+// each its own heading, pace, size and shade, moving off at a middling
+// speed (a walker standing).
+place_all(f: *Flock) {
+    steer.rng_seed(f.rng, f.seed as long)
+    r = f.rng
+    p = f.pos as float[]
+    v = f.vel as float[]
+    i = 0
+    while i < f.n {
+        x = 0.0
+        y = 0.0
+        z = 0.0
+        if f.s_box {
+            x = steer.rng_signed(r) * f.s_hx
+            y = steer.rng_signed(r) * f.s_hy
+            z = steer.rng_signed(r) * f.s_hz
+        } else {
+            // A point in the ball (a disc on the ground for a herd), by
+            // rejection so it is uniform.
+            tries = 0
+            while tries < 32 {
+                x = steer.rng_signed(r)
+                y = steer.rng_signed(r)
+                z = steer.rng_signed(r)
+                if f.kind == WALK { y = 0.0 }
+                if x * x + y * y + z * z <= 1.0 { break }
+                tries = tries + 1
+            }
+            x = x * f.s_radius
+            y = y * f.s_radius
+            z = z * f.s_radius
+            if f.kind == FLY { y = y * 0.3 }
+        }
+        p[i * 3] = f.sx + x
+        p[i * 3 + 1] = f.sy + y
+        p[i * 3 + 2] = f.sz + z
+        a = steer.rng_float(r) * TAU
+        (f.yaw as float[])[i] = a
+        (f.climb as float[])[i] = 0.0
+        (f.roll as float[])[i] = 0.0
+        (f.phase as float[])[i] = steer.rng_float(r) * TAU
+        (f.wa as float[])[i] = steer.rng_signed(r) * PI
+        (f.wl as float[])[i] = 0.0
+        (f.rest_left as float[])[i] = 0.0
+        (f.alarm as float[])[i] = 0.0
+        (f.pace as float[])[i] = 0.85 + 0.3 * steer.rng_float(r)
+        (f.size as float[])[i] = 1.0 + steer.rng_signed(r) * f.size_jitter
+        (f.shade as float[])[i] = 1.0 + steer.rng_signed(r) * f.shade_jitter
+        (f.glide as float[])[i] = 0.0
+        (f.path_at as int[])[i] = 0
+        s = 0.0
+        if f.kind != WALK { s = (f.min_speed + f.max_speed) * 0.5 }
+        v[i * 3] = fdlibm.sin(a) * s
+        v[i * 3 + 1] = 0.0
+        v[i * 3 + 2] = fdlibm.cos(a) * s
+        i = i + 1
+    }
+    f.colours_dirty = true
+}
+
+// ── The block's settings (each also a plain call on a flock) ───────────
+
+
+// The seed every draw comes from; the creatures placed afresh from it.
+seed(_ctx: ptr, s: int) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.seed = s
+    place_all(f)
+}
+
+// Placed afresh in a ball `radius` across round (x, y, z) -- a disc for a
+// herd, flattened for a flock.
+around(_ctx: ptr, x: float, y: float, z: float, radius: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.sx = x
+    f.sy = y
+    f.sz = z
+    f.s_radius = radius
+    f.s_box = false
+    place_all(f)
+}
+
+// Placed afresh in the box from (x0, y0, z0) to (x1, y1, z1).
+in_box(_ctx: ptr, x0: float, y0: float, z0: float, x1: float, y1: float, z1: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.sx = (x0 + x1) * 0.5
+    f.sy = (y0 + y1) * 0.5
+    f.sz = (z0 + z1) * 0.5
+    f.s_hx = fabs(x1 - x0) * 0.5
+    f.s_hy = fabs(y1 - y0) * 0.5
+    f.s_hz = fabs(z1 - z0) * 0.5
+    f.s_box = true
+    place_all(f)
+}
+
+// Metres a second at most and at least (a bird stalls below its least).
+speed(_ctx: ptr, most: float, least: float = 0.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.max_speed = most
+    if f.max_speed < 0.0 { f.max_speed = 0.0 }
+    f.min_speed = least
+    if f.min_speed > f.max_speed { f.min_speed = f.max_speed }
+    if f.min_speed < 0.0 { f.min_speed = 0.0 }
+}
+
+// Its strength: the most its velocity changes, metres a second a second.
+force(_ctx: ptr, most: float) {
+    f = _ctx as *Flock
+    if f != null { f.max_force = most }
+}
+
+// How fast it turns to face where it goes, radians a second.
+turn(_ctx: ptr, rate: float) {
+    f = _ctx as *Flock
+    if f != null { f.turn_rate = rate }
+}
+
+// Its body's radius, metres: what it keeps off obstacles and the ground by.
+body(_ctx: ptr, radius: float) {
+    f = _ctx as *Flock
+    if f != null { f.radius = radius }
+}
+
+// How much faster and stronger it is with a threat near (1.6 when not set).
+fright(_ctx: ptr, share: float) {
+    f = _ctx as *Flock
+    if f != null { f.fright = share }
+}
+
+// Reynolds' wander: a point `radius` round a circle `distance` ahead,
+// drifting `jitter` radians a second. Weight 0 turns it off.
+wander(_ctx: ptr, weight: float, distance: float = 2.0, radius: float = 1.0, jitter: float = 3.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.wander_w = weight
+    f.wander_dist = distance
+    f.wander_r = radius
+    f.wander_jitter = jitter
+}
+
+// Toward (x, y, z) at full speed. Weight 0 turns it off.
+seek(_ctx: ptr, x: float, y: float, z: float, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.seek_x = x
+    f.seek_y = y
+    f.seek_z = z
+    f.seek_w = weight
+}
+
+// To (x, y, z), slowing over the last `slow` metres and stopping on it.
+arrive(_ctx: ptr, x: float, y: float, z: float, slow: float = 3.0, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.arrive_x = x
+    f.arrive_y = y
+    f.arrive_z = z
+    f.arrive_slow = slow
+    f.arrive_w = weight
+}
+
+arrive_off(_ctx: ptr) {
+    f = _ctx as *Flock
+    if f != null { f.arrive_w = 0.0 }
+}
+
+// After a model, to where it is going (a dog after a ball). Null: none.
+pursue(_ctx: ptr, m: @keep *Model, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    if f.pursued == null { f.pursued = heap.new(CreatureThreat) }
+    f.pursued.kind = AT_MODEL
+    f.pursued.what = m as ptr
+    f.pursued.seen = false
+    f.pursue_w = weight
+    if m == null { f.pursue_w = 0.0 }
+}
+
+// Apart from the others nearer than `radius`, the nearer the harder.
+separate(_ctx: ptr, radius: float, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.sep_r = radius
+    f.sep_w = weight
+}
+
+// Going the way the others within `radius` go.
+align(_ctx: ptr, radius: float, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.ali_r = radius
+    f.ali_w = weight
+}
+
+// Toward the middle of the others within `radius`.
+cohere(_ctx: ptr, radius: float, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.coh_r = radius
+    f.coh_w = weight
+}
+
+// At most `most` neighbours weighed, the first the grid gives (0: all): a
+// bound on a dense flock's cost.
+neighbours(_ctx: ptr, most: int) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.most = most
+    if f.most < 0 { f.most = 0 }
+}
+
+// Kept inside the box from (x0, y0, z0) to (x1, y1, z1): turned back within
+// its margin of a side, and never past one. A herd's y is its ground's.
+bounds(_ctx: ptr, x0: float, y0: float, z0: float, x1: float, y1: float, z1: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.has_bounds = true
+    f.lo = core.vec3(x0, y0, z0)
+    f.hi = core.vec3(x1, y1, z1)
+}
+
+// How far in from a side the turning back starts, and its weight.
+bounds_margin(_ctx: ptr, margin: float, weight: float = 2.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.margin = margin
+    f.bounds_w = weight
+}
+
+// The ground: a function of (x, z) handed `context` (a heightfield's, a
+// terrain's), as ae3d.grass takes one.
+ground(_ctx: ptr, height: fn(ptr, float, float) -> float, context: @keep ptr) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.height = height
+    f.height_context = context
+    f.ground_kind = GROUND_FN
+}
+
+// The ground flat at `y` (0 when not set).
+ground_flat(_ctx: ptr, y: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.ground_y = y
+    f.ground_kind = GROUND_FLAT
+}
+
+// The ground the models make (a list of *Model), sampled every `cell`
+// metres by ae3d.scatter's height field; off it, flat at ground_flat's y.
+ground_from(_ctx: ptr, models: ptr, cell: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    g = scatter.ground_new(models, cell)
+    if g == null { return }
+    if f.owns_ground && f.ground != null { scatter.ground_free(f.ground) }
+    f.ground = g
+    f.owns_ground = true
+    f.ground_kind = GROUND_MODELS
+}
+
+// A walker's origin `metres` above the ground under it.
+lift(_ctx: ptr, metres: float) {
+    f = _ctx as *Flock
+    if f != null { f.lift = metres }
+}
+
+// A flier kept between `low` and `high` metres over the ground.
+altitude(_ctx: ptr, low: float, high: float, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.alt_low = low
+    f.alt_high = high
+    if f.alt_high < f.alt_low { f.alt_high = f.alt_low }
+    f.alt_w = weight
+}
+
+// Whether a walker leans with the ground's slope (it does when not set).
+follow_slope(_ctx: ptr, on: bool) {
+    f = _ctx as *Flock
+    if f != null { f.slope = on }
+}
+
+// A sphere it steers round (a walker: a post, its height ignored).
+obstacle(_ctx: ptr, x: float, y: float, z: float, radius: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    if f.obstacle_n >= f.obstacle_cap {
+        cap = f.obstacle_cap * 2
+        if cap < 8 { cap = 8 }
+        grown = calloc(cap * 4, 8)
+        k = 0
+        while k < f.obstacle_n * 4 {
+            (grown as float[])[k] = (f.obstacles as float[])[k]
+            k = k + 1
+        }
+        if f.obstacles != null { free(f.obstacles) }
+        f.obstacles = grown
+        f.obstacle_cap = cap
+    }
+    o = f.obstacles as float[]
+    at = f.obstacle_n * 4
+    o[at] = x
+    o[at + 1] = y
+    o[at + 2] = z
+    o[at + 3] = radius
+    f.obstacle_n = f.obstacle_n + 1
+}
+
+// How many seconds ahead it looks for obstacles, and the avoidance's weight.
+avoid(_ctx: ptr, seconds: float, weight: float = 2.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.look = seconds
+    f.avoid_w = weight
+}
+
+// A point on the path every creature follows, after the last.
+waypoint(_ctx: ptr, x: float, y: float, z: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    if f.path_n >= f.path_cap {
+        cap = f.path_cap * 2
+        if cap < 8 { cap = 8 }
+        grown = calloc(cap * 3, 8)
+        k = 0
+        while k < f.path_n * 3 {
+            (grown as float[])[k] = (f.path as float[])[k]
+            k = k + 1
+        }
+        if f.path != null { free(f.path) }
+        f.path = grown
+        f.path_cap = cap
+    }
+    pa = f.path as float[]
+    pa[f.path_n * 3] = x
+    pa[f.path_n * 3 + 1] = y
+    pa[f.path_n * 3 + 2] = z
+    f.path_n = f.path_n + 1
+}
+
+// The corners of a walk ae3d.nav found (nav.flow_path) as the path, at
+// height `y`.
+path_from_nav(_ctx: ptr, p: *Path, y: float) {
+    f = _ctx as *Flock
+    if f == null || p == null { return }
+    path_clear(f as ptr)
+    k = 0
+    while k < p.count {
+        waypoint(f as ptr, nav.path_point_x(p, k), y, nav.path_point_z(p, k))
+        k = k + 1
+    }
+}
+
+// How near a waypoint counts as reached, whether the path goes round again
+// (or stops at its end), and its weight.
+path_follow(_ctx: ptr, radius: float, loop: bool = true, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.path_r = radius
+    f.path_loop = loop
+    f.path_w = weight
+}
+
+path_clear(_ctx: ptr) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.path_n = 0
+    k = 0
+    while k < f.n {
+        (f.path_at as int[])[k] = 0
+        k = k + 1
+    }
+}
+
+// The way an ae3d.nav flow field says from wherever each stands. Null: none.
+field(_ctx: ptr, flow: @keep *FlowField, weight: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.field = flow
+    f.field_w = weight
+}
+
+new_threat(f: *Flock, kind: int, what: @keep ptr, radius: float, weight: float) -> *CreatureThreat {
+    t = heap.new(CreatureThreat)
+    t.kind = kind
+    t.what = what
+    t.radius = radius
+    t.weight = weight
+    t.seen = false
+    list.add_raw(f.threats, t as ptr)
+    return t
+}
+
+// Fled from inside `radius` metres of (x, y, z): a place the game moves
+// (threat_move), a dog, a gunshot.
+flee_point(_ctx: ptr, x: float, y: float, z: float, radius: float, weight: float = 2.0) -> *CreatureThreat {
+    f = _ctx as *Flock
+    if f == null { return null }
+    t = new_threat(f, AT_POINT, null, radius, weight)
+    t.x = x
+    t.y = y
+    t.z = z
+    return t
+}
+
+// Fled from a model (the player's, a car), ahead of where it is going.
+flee_model(_ctx: ptr, m: @keep *Model, radius: float, weight: float = 2.0) -> *CreatureThreat {
+    f = _ctx as *Flock
+    if f == null || m == null { return null }
+    return new_threat(f, AT_MODEL, m as ptr, radius, weight)
+}
+
+// Fled from one of the world's pushers (core.pusher, docs/pushers.md):
+// what bends the grass scatters the birds in it. A pusher removed is not
+// fled; its record, reused by a later core.pusher, would be again.
+flee_pusher(_ctx: ptr, p: @keep *Pusher, radius: float, weight: float = 2.0) -> *CreatureThreat {
+    f = _ctx as *Flock
+    if f == null || p == null { return null }
+    return new_threat(f, AT_PUSHER, p as ptr, radius, weight)
+}
+
+// Fled from the camera: wildlife that will not let the player near.
+flee_camera(_ctx: ptr, cam: @keep *Camera, radius: float, weight: float = 2.0) -> *CreatureThreat {
+    f = _ctx as *Flock
+    if f == null || cam == null { return null }
+    return new_threat(f, AT_CAMERA, cam as ptr, radius, weight)
+}
+
+// A point threat moved (its velocity taken from the move at the next advance).
+threat_move(t: *CreatureThreat, x: float, y: float, z: float) {
+    if t == null { return }
+    t.x = x
+    t.y = y
+    t.z = z
+}
+
+// A threat's reach and weight changed; a radius of 0 frightens nobody.
+threat_set(t: *CreatureThreat, radius: float, weight: float) {
+    if t == null { return }
+    t.radius = radius
+    t.weight = weight
+}
+
+// Stopping to graze, preen or look about: each second wandering, a chance
+// of `chance` to stand for `least` to `most` seconds. A threat ends it.
+rest(_ctx: ptr, chance: float, least: float = 2.0, most: float = 6.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.rest_chance = chance
+    f.rest_min = least
+    f.rest_max = most
+    if f.rest_max < f.rest_min { f.rest_max = f.rest_min }
+}
+
+// The body's rise and fall, metres: a walker's at each footfall, a bird's
+// with the beat of its wings.
+bob(_ctx: ptr, metres: float) {
+    f = _ctx as *Flock
+    if f != null { f.bob_h = metres }
+}
+
+// Metres a walker covers in a stride (two footfalls), and how far its legs
+// swing (STRIDE_A, STRIDE_B parts), radians.
+stride(_ctx: ptr, metres: float, swing: float = 0.45) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.stride_len = metres
+    if f.stride_len < 0.05 { f.stride_len = 0.05 }
+    f.stride_a = swing
+}
+
+// A walker's rock from foot to foot, radians: a duck's, a penguin's.
+waddle(_ctx: ptr, radians: float) {
+    f = _ctx as *Flock
+    if f != null { f.waddle_a = radians }
+}
+
+// A tail's sway (SWAY parts), radians and a swimmer's beats a second; a
+// swimmer's body sways a quarter of it.
+sway(_ctx: ptr, radians: float, hz: float = 1.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.sway_a = radians
+    f.sway_hz = hz
+}
+
+// A tail's wag (WAG parts), radians and wags a second.
+wag(_ctx: ptr, radians: float, hz: float = 5.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.wag_a = radians
+    f.wag_hz = hz
+}
+
+// Wings' beat (FLAP_LEFT, FLAP_RIGHT parts): radians up and down, beats a second.
+flap(_ctx: ptr, radians: float, hz: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.flap_a = radians
+    f.flap_hz = hz
+}
+
+// How readily a bird glides, wings held, when it is not climbing: 0 never, 1 always.
+glide(_ctx: ptr, share: float) {
+    f = _ctx as *Flock
+    if f != null { f.glide_share = share }
+}
+
+// How far it leans into a turn: radians a radian a second of turn, and at most.
+bank(_ctx: ptr, gain: float, most: float = 0.9) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.bank_gain = gain
+    f.bank_most = most
+}
+
+// The model's forward turned by `radians` about +Y from +Z: a model built
+// facing +X is facing(0.0 - 1.5708).
+facing(_ctx: ptr, radians: float) {
+    f = _ctx as *Flock
+    if f != null { f.face = radians }
+}
+
+// Each creature its own size, 1 +- `size`, and brightness, 1 +- `shade`.
+vary(_ctx: ptr, size: float, shade: float = 0.0) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.size_jitter = size
+    f.shade_jitter = shade
+    if shade > 0.0 { f.colours = true }
+    // The sizes and shades drawn again, from their own stream, so a flock
+    // keeps its places.
+    r = steer.rng_new((f.seed as long) * (7919 as long) + (17 as long))
+    i = 0
+    while i < f.n {
+        (f.size as float[])[i] = 1.0 + steer.rng_signed(r) * size
+        (f.shade as float[])[i] = 1.0 + steer.rng_signed(r) * shade
+        i = i + 1
+    }
+    heap.free(r)
+    f.colours_dirty = true
+}
+
+// Every creature's colour, times its shade (the model's material times it).
+tint(_ctx: ptr, r: float, g: float, b: float) {
+    f = _ctx as *Flock
+    if f == null { return }
+    f.tint_r = r
+    f.tint_g = g
+    f.tint_b = b
+    f.colours = true
+    f.colours_dirty = true
+}
+
+// Each creature's numbers for a lit hook (core.model_set_instance_data,
+// HookVertex.data) on every model of it: its animation's phase, its speed's
+// share of its most, 1 alarmed, its index.
+hook_data(_ctx: ptr) {
+    f = _ctx as *Flock
+    if f != null { f.data = true }
+}
+
+// A rigid part on the body: `model` with its pivot at (x, y, z) in the
+// body's frame, moving by `motion` (STILL, FLAP_LEFT...). Its own block
+// sets part_amount and part_phase.
+part(_ctx: ptr, model: @keep *Model, x: float, y: float, z: float, motion: int = 0) -> *CreaturePart {
+    f = _ctx as *Flock
+    if f == null || model == null { return null }
+    return add_part(f, model, x, y, z, motion)
+}
+
+// How far this part moves, radians (0: the flock's).
+part_amount(_ctx: ptr, radians: float) {
+    p = _ctx as *CreaturePart
+    if p != null { p.amount = radians }
+}
+
+// How far ahead of the creature's own its motion is, radians: the second
+// leg of a pair, a tail behind its body.
+part_phase(_ctx: ptr, radians: float) {
+    p = _ctx as *CreaturePart
+    if p != null { p.phase = radians }
+}
+
+add_part(f: *Flock, model: @keep *Model, x: float, y: float, z: float, motion: int) -> *CreaturePart {
+    p = heap.new(CreaturePart)
+    p.model = model
+    p.x = x
+    p.y = y
+    p.z = z
+    p.motion = motion
+    // The model's own transform kept as its shape, the model then held at
+    // the origin: the renderer puts its matrix over every instance's.
+    p.shape = basis_scaled(basis_of_quat(model.rotation), model.scale.x, model.scale.y, model.scale.z)
+    p.sx = model.position.x
+    p.sy = model.position.y
+    p.sz = model.position.z
+    core.model_set_position(model, 0.0, 0.0, 0.0)
+    core.model_set_scale(model, 1.0, 1.0, 1.0)
+    core.model_set_rotation(model, core.quat(0.0, 0.0, 0.0, 1.0))
+    core.model_update_matrix(model)
+    _ok = core.model_enable_instancing(model, f.n)
+    list.add_raw(f.parts, p as ptr)
+    f.colours_dirty = true
+    return p
+}
+
+// ── Asking ─────────────────────────────────────────────────────────────
+
+count(f: *Flock) -> int { return f.n }
+kind(f: *Flock) -> int { return f.kind }
+time(f: *Flock) -> float { return f.time }
+part_count(f: *Flock) -> int { return list.size(f.parts) }
+part_model(f: *Flock, k: int) -> *Model { return (list.get_raw(f.parts, k) as *CreaturePart).model }
+
+position(f: *Flock, i: int) -> Vec3 {
+    p = f.pos as float[]
+    return core.vec3(p[i * 3], p[i * 3 + 1], p[i * 3 + 2])
+}
+
+velocity(f: *Flock, i: int) -> Vec3 {
+    v = f.vel as float[]
+    return core.vec3(v[i * 3], v[i * 3 + 1], v[i * 3 + 2])
+}
+
+heading(f: *Flock, i: int) -> float { return (f.yaw as float[])[i] }
+climb(f: *Flock, i: int) -> float { return (f.climb as float[])[i] }
+bank_of(f: *Flock, i: int) -> float { return (f.roll as float[])[i] }
+resting(f: *Flock, i: int) -> bool { return (f.rest_left as float[])[i] > 0.0 }
+alarmed(f: *Flock, i: int) -> bool { return (f.alarm as float[])[i] > 0.0 }
+pace(f: *Flock, i: int) -> float { return (f.pace as float[])[i] }
+size_of(f: *Flock, i: int) -> float { return (f.size as float[])[i] }
+
+set_position(f: *Flock, i: int, p: Vec3) {
+    if i < 0 || i >= f.n { return }
+    a = f.pos as float[]
+    a[i * 3] = p.x
+    a[i * 3 + 1] = p.y
+    a[i * 3 + 2] = p.z
+}
+
+set_velocity(f: *Flock, i: int, v: Vec3) {
+    if i < 0 || i >= f.n { return }
+    a = f.vel as float[]
+    a[i * 3] = v.x
+    a[i * 3 + 1] = v.y
+    a[i * 3 + 2] = v.z
+    if v.x * v.x + v.z * v.z > 0.000001 { (f.yaw as float[])[i] = steer.yaw_of(v) }
+}
+
+// The flock's ground under (x, z).
+ground_height(f: *Flock, x: float, z: float) -> float {
+    if f.ground_kind == GROUND_FN { return f.height(f.height_context, x, z) }
+    if f.ground_kind == GROUND_MODELS && scatter.ground_covers(f.ground, x, z) { return scatter.ground_height(f.ground, x, z) }
+    return f.ground_y
+}
+
+// ── The step ───────────────────────────────────────────────────────────
+
+// Every flock advanced `seconds` and drawn, in the order they were made:
+// once a frame, from the game's update.
+advance(seconds: float) {
+    all = flocks()
+    k = 0
+    while k < list.size(all) {
+        flock_advance(list.get_raw(all, k) as *Flock, seconds)
+        k = k + 1
+    }
+}
+
+// One flock advanced `seconds`, in equal steps of at most STEP, and its
+// instances written. 0 draws it where it is.
+flock_advance(f: *Flock, seconds: float) {
+    if f == null { return }
+    if seconds > 0.0 {
+        watch_threats(f, seconds)
+        steps = 1
+        while seconds / (steps as float) > STEP + 0.0000001 { steps = steps + 1 }
+        dt = seconds / (steps as float)
+        s = 0
+        while s < steps {
+            step(f, dt)
+            s = s + 1
+        }
+    } else {
+        watch_threats(f, 0.0)
+        if f.kind == WALK { stand_all(f) }
+    }
+    flock_draw(f)
+}
+
+// Where each threat is now, and how fast it went since the last advance.
+watch_threats(f: *Flock, seconds: float) {
+    k = 0
+    while k < list.size(f.threats) {
+        watch(list.get_raw(f.threats, k) as *CreatureThreat, seconds)
+        k = k + 1
+    }
+    if f.pursued != null { watch(f.pursued, seconds) }
+}
+
+watch(t: *CreatureThreat, seconds: float) {
+    x = t.x
+    y = t.y
+    z = t.z
+    if t.kind == AT_MODEL {
+        at = core.model_world_position(t.what as *Model)
+        x = at.x
+        y = at.y
+        z = at.z
+    } else if t.kind == AT_PUSHER {
+        p = t.what as *Pusher
+        if !core.pusher_live(p) {
+            t.seen = false
+            return
+        }
+        x = core.pusher_x(p)
+        y = core.pusher_y(p)
+        z = core.pusher_z(p)
+    } else if t.kind == AT_CAMERA {
+        cam = t.what as *Camera
+        x = cam.position.x
+        y = cam.position.y
+        z = cam.position.z
+    }
+    if t.seen && seconds > 0.0 {
+        t.vx = (x - t.lx) / seconds
+        t.vy = (y - t.ly) / seconds
+        t.vz = (z - t.lz) / seconds
+    } else if !t.seen {
+        t.vx = 0.0
+        t.vy = 0.0
+        t.vz = 0.0
+    }
+    t.x = x
+    t.y = y
+    t.z = z
+    t.lx = x
+    t.ly = y
+    t.lz = z
+    t.seen = true
+}
+
+stand_all(f: *Flock) {
+    p = f.pos as float[]
+    i = 0
+    while i < f.n {
+        p[i * 3 + 1] = ground_height(f, p[i * 3], p[i * 3 + 2]) + f.lift
+        i = i + 1
+    }
+}
+
+add_w(a: Vec3, b: Vec3, w: float) -> Vec3 { return core.vec3(a.x + b.x * w, a.y + b.y * w, a.z + b.z * w) }
+
+// One step of `dt` seconds: every creature's new velocity and place from
+// the old ones, then all at once.
+step(f: *Flock, dt: float) {
+    n = f.n
+    if n <= 0 { return }
+    pos = f.pos as float[]
+    vel = f.vel as float[]
+    npos = f.npos as float[]
+    nvel = f.nvel as float[]
+    yaw = f.yaw as float[]
+    climb_a = f.climb as float[]
+    roll = f.roll as float[]
+    phase = f.phase as float[]
+    wa = f.wa as float[]
+    wl = f.wl as float[]
+    rest_left = f.rest_left as float[]
+    alarm = f.alarm as float[]
+    pace_a = f.pace as float[]
+    glide_a = f.glide as float[]
+    near = f.near as int[]
+    r = f.rng
+
+    if f.kind == WALK { stand_all(f) }
+
+    reach = 0.0
+    if f.sep_w != 0.0 && f.sep_r > reach { reach = f.sep_r }
+    if f.ali_w != 0.0 && f.ali_r > reach { reach = f.ali_r }
+    if f.coh_w != 0.0 && f.coh_r > reach { reach = f.coh_r }
+    social = reach > 0.0 && n > 1
+    most = n
+    if f.most > 0 && f.most < most { most = f.most }
+    if social { steer.grid_build(f.grid, f.pos, n, reach) }
+
+    i = 0
+    while i < n {
+        p = core.vec3(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2])
+        v = core.vec3(vel[i * 3], vel[i * 3 + 1], vel[i * 3 + 2])
+        sp = sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+        ahead = core.vec3(fdlibm.sin(yaw[i]), 0.0, fdlibm.cos(yaw[i]))
+        if sp > 0.05 && f.kind != WALK { ahead = core.v3_mul(v, 1.0 / sp) }
+        ms = f.max_speed * pace_a[i]
+        mf = f.max_force
+
+        // The threats first: one near and the creature is alarmed, faster
+        // and stronger, and done resting.
+        frc = core.vec3(0.0, 0.0, 0.0)
+        afraid = false
+        k = 0
+        while k < list.size(f.threats) {
+            t = list.get_raw(f.threats, k) as *CreatureThreat
+            if t.seen && t.radius > 0.0 {
+                q = core.vec3(t.x, t.y, t.z)
+                if f.kind == WALK { q = core.vec3(t.x, p.y, t.z) }
+                dq = core.v3_sub(p, q)
+                if core.v3_len_sq(dq) < t.radius * t.radius {
+                    afraid = true
+                    qv = core.vec3(t.vx, t.vy, t.vz)
+                    if f.kind == WALK { qv = core.vec3(t.vx, 0.0, t.vz) }
+                    frc = add_w(frc, steer.evade(p, v, q, qv, ms * f.fright, 1.0, t.radius), t.weight)
+                }
+            }
+            k = k + 1
+        }
+        if afraid {
+            alarm[i] = 1.0
+            rest_left[i] = 0.0
+            ms = ms * f.fright
+            mf = mf * f.fright
+        } else {
+            alarm[i] = 0.0
+        }
+
+        // Resting: counted down; not resting, a chance to start.
+        still = rest_left[i] > 0.0
+        if still {
+            rest_left[i] = rest_left[i] - dt
+            if rest_left[i] <= 0.0 {
+                rest_left[i] = 0.0
+                still = false
+            }
+        } else if !afraid && f.rest_chance > 0.0 {
+            if steer.rng_float(r) < f.rest_chance * dt {
+                rest_left[i] = steer.rng_range(r, f.rest_min, f.rest_max)
+                still = true
+            }
+        }
+
+        // The neighbours: their push apart, their mean velocity, their
+        // middle. One resting is pushed only by those within half the
+        // radius, so a grazing herd does not drift about on its feet.
+        sep_r = f.sep_r
+        if still { sep_r = f.sep_r * 0.5 }
+        if social {
+            got = steer.grid_near(f.grid, p.x, p.y, p.z, reach, i, f.near, most)
+            push = core.vec3(0.0, 0.0, 0.0)
+            vsum = core.vec3(0.0, 0.0, 0.0)
+            psum = core.vec3(0.0, 0.0, 0.0)
+            vn = 0
+            pn = 0
+            j = 0
+            while j < got {
+                o = near[j]
+                ox = pos[o * 3]
+                oy = pos[o * 3 + 1]
+                oz = pos[o * 3 + 2]
+                dx = p.x - ox
+                dy = p.y - oy
+                dz = p.z - oz
+                d2 = dx * dx + dy * dy + dz * dz
+                if d2 < sep_r * sep_r && d2 > 0.0000000001 {
+                    d = sqrt(d2)
+                    w = (sep_r - d) / (sep_r * d)
+                    push = core.vec3(push.x + dx * w, push.y + dy * w, push.z + dz * w)
+                }
+                if d2 < f.ali_r * f.ali_r {
+                    vsum = core.vec3(vsum.x + vel[o * 3], vsum.y + vel[o * 3 + 1], vsum.z + vel[o * 3 + 2])
+                    vn = vn + 1
+                }
+                if d2 < f.coh_r * f.coh_r {
+                    psum = core.vec3(psum.x + ox, psum.y + oy, psum.z + oz)
+                    pn = pn + 1
+                }
+                j = j + 1
+            }
+            if f.sep_w != 0.0 { frc = add_w(frc, steer.separation(v, push, ms), f.sep_w) }
+            if !still {
+                if f.ali_w != 0.0 { frc = add_w(frc, steer.alignment(v, vsum, vn), f.ali_w) }
+                if f.coh_w != 0.0 { frc = add_w(frc, steer.cohesion(p, v, psum, pn, ms), f.coh_w) }
+            }
+        }
+
+        if still {
+            // Standing: brought to a stop.
+            frc = add_w(frc, v, 0.0 - 4.0)
+        } else {
+            if f.wander_w != 0.0 {
+                wa[i] = steer.wrap_angle(wa[i] + steer.rng_signed(r) * f.wander_jitter * dt)
+                if f.kind != WALK {
+                    wl[i] = wl[i] + steer.rng_signed(r) * f.wander_jitter * dt * 0.5
+                    if wl[i] > 0.6 { wl[i] = 0.6 }
+                    if wl[i] < 0.0 - 0.6 { wl[i] = 0.0 - 0.6 }
+                }
+                frc = add_w(frc, steer.wander_force(p, v, ahead, yaw[i] + wa[i], wl[i], f.wander_dist, f.wander_r, ms), f.wander_w)
+            }
+            if f.seek_w != 0.0 {
+                frc = add_w(frc, steer.seek(p, v, flat(f, core.vec3(f.seek_x, f.seek_y, f.seek_z), p), ms), f.seek_w)
+            }
+            if f.arrive_w != 0.0 {
+                frc = add_w(frc, steer.arrive(p, v, flat(f, core.vec3(f.arrive_x, f.arrive_y, f.arrive_z), p), ms, f.arrive_slow), f.arrive_w)
+            }
+            if f.pursue_w != 0.0 && f.pursued != null && f.pursued.seen {
+                t = f.pursued
+                frc = add_w(frc, steer.pursue(p, v, flat(f, core.vec3(t.x, t.y, t.z), p), core.vec3(t.vx, t.vy, t.vz), ms, 2.0), f.pursue_w)
+            }
+            if f.path_n > 0 && f.path_w != 0.0 {
+                frc = add_w(frc, follow_path(f, i, p, v, ms), f.path_w)
+            }
+            if f.field != null && f.field_w != 0.0 {
+                way = nav.flow_direction(f.field, p.x, p.z)
+                if way.x != 0.0 || way.z != 0.0 {
+                    frc = add_w(frc, core.vec3(way.x * ms - v.x, 0.0, way.z * ms - v.z), f.field_w)
+                }
+            }
+        }
+
+        // Obstacles, the box and the air.
+        if f.obstacle_n > 0 && f.avoid_w != 0.0 {
+            ob = f.obstacles as float[]
+            k = 0
+            while k < f.obstacle_n {
+                c = core.vec3(ob[k * 4], ob[k * 4 + 1], ob[k * 4 + 2])
+                if f.kind == WALK { c = core.vec3(c.x, p.y, c.z) }
+                frc = add_w(frc, steer.avoid_sphere(p, v, c, ob[k * 4 + 3] + f.radius, sp * f.look, ms), f.avoid_w)
+                k = k + 1
+            }
+        }
+        if f.has_bounds && f.bounds_w != 0.0 {
+            lo = f.lo
+            hi = f.hi
+            if f.kind == WALK {
+                lo = core.vec3(lo.x, 1.0, lo.z)
+                hi = core.vec3(hi.x, 0.0 - 1.0, hi.z)
+            }
+            frc = add_w(frc, steer.boundary(p, v, lo, hi, f.margin, ms), f.bounds_w)
+        }
+        if f.kind == FLY && f.alt_w != 0.0 {
+            g = ground_height(f, p.x, p.z)
+            frc = add_w(frc, steer.altitude(p, v, g, f.alt_low, f.alt_high, ms), f.alt_w * 2.0)
+        }
+        if f.kind == WALK { frc = core.vec3(frc.x, 0.0, frc.z) }
+        frc = steer.truncate(frc, mf)
+
+        // The velocity and the place.
+        nv = core.vec3(v.x + frc.x * dt, v.y + frc.y * dt, v.z + frc.z * dt)
+        least = f.min_speed * pace_a[i]
+        if still || f.kind == WALK { least = 0.0 }
+        nv = steer.clamp_speed(nv, least, ms, ahead)
+        if f.kind == WALK { nv = core.vec3(nv.x, 0.0, nv.z) }
+        np = core.vec3(p.x + nv.x * dt, p.y + nv.y * dt, p.z + nv.z * dt)
+        if f.has_bounds {
+            np, nv = keep_in(f, np, nv)
+        }
+        if f.kind == WALK {
+            if f.obstacle_n > 0 { np = push_out(f, np) }
+            np = core.vec3(np.x, ground_height(f, np.x, np.z) + f.lift, np.z)
+        } else if f.kind == FLY {
+            floor_y = ground_height(f, np.x, np.z) + f.radius
+            if np.y < floor_y {
+                np = core.vec3(np.x, floor_y, np.z)
+                if nv.y < 0.0 { nv = core.vec3(nv.x, 0.0, nv.z) }
+            }
+        }
+        npos[i * 3] = np.x
+        npos[i * 3 + 1] = np.y
+        npos[i * 3 + 2] = np.z
+        nvel[i * 3] = nv.x
+        nvel[i * 3 + 1] = nv.y
+        nvel[i * 3 + 2] = nv.z
+
+        // Facing: turned toward the way it goes; leaning into the turn (a
+        // flier, a swimmer) or with the ground (a walker).
+        nsp = sqrt(nv.x * nv.x + nv.z * nv.z)
+        was = yaw[i]
+        if nsp > 0.05 { yaw[i] = steer.turn_toward(was, steer.yaw_of(nv), f.turn_rate * dt) }
+        turned = steer.wrap_angle(yaw[i] - was) / dt
+        ease = dt * 4.0
+        if ease > 1.0 { ease = 1.0 }
+        if f.kind == WALK {
+            want_climb = 0.0
+            want_roll = 0.0
+            if f.slope {
+                fx = fdlibm.sin(yaw[i])
+                fz = fdlibm.cos(yaw[i])
+                l = f.radius + 0.1
+                front = ground_height(f, np.x + fx * l, np.z + fz * l)
+                back = ground_height(f, np.x - fx * l, np.z - fz * l)
+                left = ground_height(f, np.x + fz * l, np.z - fx * l)
+                right = ground_height(f, np.x - fz * l, np.z + fx * l)
+                want_climb = fdlibm.atan2(front - back, 2.0 * l)
+                want_roll = fdlibm.atan2(left - right, 2.0 * l)
+            }
+            climb_a[i] = climb_a[i] + (want_climb - climb_a[i]) * ease
+            roll[i] = roll[i] + (want_roll - roll[i]) * ease
+        } else {
+            want_roll = 0.0 - turned * f.bank_gain
+            if want_roll > f.bank_most { want_roll = f.bank_most }
+            if want_roll < 0.0 - f.bank_most { want_roll = 0.0 - f.bank_most }
+            roll[i] = roll[i] + (want_roll - roll[i]) * ease
+            climb_a[i] = climb_a[i] + (steer.pitch_of(nv) - climb_a[i]) * ease
+        }
+
+        // The animation's clock: strides for a walker, beats for a flier
+        // or a swimmer; a flier glides when it is not climbing, as its share says.
+        full = sqrt(nv.x * nv.x + nv.y * nv.y + nv.z * nv.z)
+        if f.kind == WALK {
+            phase[i] = phase[i] + TAU * nsp * dt / f.stride_len
+        } else if f.kind == FLY {
+            gl = 0.0
+            if nv.y < 0.0 - 0.3 && !afraid { gl = f.glide_share }
+            glide_a[i] = glide_a[i] + (gl - glide_a[i]) * ease * 0.5
+            phase[i] = phase[i] + TAU * f.flap_hz * dt * pace_a[i] * (1.0 - glide_a[i] * 0.7)
+        } else {
+            share = full / (f.max_speed + 0.0001)
+            phase[i] = phase[i] + TAU * f.sway_hz * dt * (0.5 + share)
+        }
+        if phase[i] > 1000.0 * TAU { phase[i] = phase[i] - 1000.0 * TAU }
+        i = i + 1
+    }
+    // All at once.
+    swap = f.pos
+    f.pos = f.npos
+    f.npos = swap
+    swap = f.vel
+    f.vel = f.nvel
+    f.nvel = swap
+    f.time = f.time + dt
+    f.steps = f.steps + 1
+}
+
+// A target on a walker's own level, so it seeks across the ground.
+flat(f: *Flock, target: Vec3, p: Vec3) -> Vec3 {
+    if f.kind == WALK { return core.vec3(target.x, p.y, target.z) }
+    return target
+}
+
+// Toward the waypoint creature `i` is making for, on to the next once
+// within its radius; at the end, round again or arriving.
+follow_path(f: *Flock, i: int, p: Vec3, v: Vec3, ms: float) -> Vec3 {
+    at = (f.path_at as int[])[i]
+    pa = f.path as float[]
+    if at >= f.path_n { at = f.path_n - 1 }
+    w = flat(f, core.vec3(pa[at * 3], pa[at * 3 + 1], pa[at * 3 + 2]), p)
+    if core.v3_len_sq(core.v3_sub(w, p)) < f.path_r * f.path_r {
+        if at + 1 < f.path_n {
+            at = at + 1
+        } else if f.path_loop {
+            at = 0
+        }
+        (f.path_at as int[])[i] = at
+        w = flat(f, core.vec3(pa[at * 3], pa[at * 3 + 1], pa[at * 3 + 2]), p)
+    }
+    if !f.path_loop && at == f.path_n - 1 { return steer.arrive(p, v, w, ms, f.path_r * 3.0) }
+    return steer.seek(p, v, w, ms)
+}
+
+// Never past a side of the box: held on it, the velocity out of it dropped.
+keep_in(f: *Flock, p: Vec3, v: Vec3) -> (Vec3, Vec3) {
+    x = p.x
+    y = p.y
+    z = p.z
+    vx = v.x
+    vy = v.y
+    vz = v.z
+    if x < f.lo.x { x = f.lo.x; if vx < 0.0 { vx = 0.0 - vx * 0.5 } }
+    if x > f.hi.x { x = f.hi.x; if vx > 0.0 { vx = 0.0 - vx * 0.5 } }
+    if z < f.lo.z { z = f.lo.z; if vz < 0.0 { vz = 0.0 - vz * 0.5 } }
+    if z > f.hi.z { z = f.hi.z; if vz > 0.0 { vz = 0.0 - vz * 0.5 } }
+    if f.kind != WALK {
+        if y < f.lo.y { y = f.lo.y; if vy < 0.0 { vy = 0.0 - vy * 0.5 } }
+        if y > f.hi.y { y = f.hi.y; if vy > 0.0 { vy = 0.0 - vy * 0.5 } }
+    }
+    return core.vec3(x, y, z), core.vec3(vx, vy, vz)
+}
+
+// A walker out of every post it has come inside, to its edge.
+push_out(f: *Flock, p: Vec3) -> Vec3 {
+    ob = f.obstacles as float[]
+    x = p.x
+    z = p.z
+    k = 0
+    while k < f.obstacle_n {
+        cx = ob[k * 4]
+        cz = ob[k * 4 + 2]
+        clear = ob[k * 4 + 3] + f.radius
+        dx = x - cx
+        dz = z - cz
+        d2 = dx * dx + dz * dz
+        if d2 < clear * clear {
+            if d2 < 0.00000001 {
+                dx = 1.0
+                dz = 0.0
+                d2 = 1.0
+            }
+            s = clear / sqrt(d2)
+            x = cx + dx * s
+            z = cz + dz * s
+        }
+        k = k + 1
+    }
+    return core.vec3(x, p.y, z)
+}
+
+// ── The animation ──────────────────────────────────────────────────────
+
+// How fast it goes as a share of its most, 0 to 1.
+speed_share(f: *Flock, i: int) -> float {
+    v = f.vel as float[]
+    s = sqrt(v[i * 3] * v[i * 3] + v[i * 3 + 1] * v[i * 3 + 1] + v[i * 3 + 2] * v[i * 3 + 2])
+    k = s / (f.max_speed + 0.0001)
+    if k > 1.0 { k = 1.0 }
+    return k
+}
+
+// The body's rise this frame, metres: a walker's at each footfall (twice
+// a stride), the more the faster; a flier's against its wings' beat.
+bob_offset(f: *Flock, i: int) -> float {
+    ph = (f.phase as float[])[i]
+    sz = (f.size as float[])[i]
+    if f.kind == WALK { return f.bob_h * sz * fabs(fdlibm.sin(ph)) * speed_share(f, i) }
+    if f.kind == FLY { return 0.0 - f.bob_h * sz * fdlibm.cos(ph) * (1.0 - (f.glide as float[])[i]) }
+    return 0.0
+}
+
+// The body's roll from its waddle, radians, the more the faster.
+roll_offset(f: *Flock, i: int) -> float {
+    if f.kind != WALK || f.waddle_a == 0.0 { return 0.0 }
+    return f.waddle_a * fdlibm.sin((f.phase as float[])[i]) * speed_share(f, i)
+}
+
+// A swimmer's body's sway about +Y, radians: a quarter of its tail's.
+sway_offset(f: *Flock, i: int) -> float {
+    if f.kind != SWIM { return 0.0 }
+    return f.sway_a * 0.25 * fdlibm.sin((f.phase as float[])[i])
+}
+
+// Part `k`'s turn on creature `i` this frame, radians, about its axis.
+part_angle(f: *Flock, k: int, i: int) -> float {
+    p = list.get_raw(f.parts, k) as *CreaturePart
+    return motion_angle(f, p, i)
+}
+
+motion_angle(f: *Flock, p: *CreaturePart, i: int) -> float {
+    if p.motion == STILL { return 0.0 }
+    ph = (f.phase as float[])[i] + p.phase
+    if p.motion == FLAP_LEFT || p.motion == FLAP_RIGHT {
+        a = p.amount
+        if a == 0.0 { a = f.flap_a }
+        g = (f.glide as float[])[i]
+        // Gliding, the wings held a little up.
+        return a * fdlibm.sin(ph) * (1.0 - g) + a * 0.15 * g
+    }
+    if p.motion == SWAY {
+        a = p.amount
+        if a == 0.0 { a = f.sway_a }
+        if f.kind == WALK {
+            // A walker's tail swings with its stride and idly when it stands.
+            return a * fdlibm.sin(ph * 0.5 + f.time * TAU * f.sway_hz * 0.3)
+        }
+        return a * fdlibm.sin(ph - 0.9)
+    }
+    if p.motion == WAG {
+        a = p.amount
+        if a == 0.0 { a = f.wag_a }
+        if (f.alarm as float[])[i] > 0.0 { return 0.0 }
+        return a * fdlibm.sin(f.time * TAU * f.wag_hz + (i as float) * 1.7 + p.phase)
+    }
+    if p.motion == NOD {
+        a = p.amount
+        if a == 0.0 { a = f.nod_a }
+        if (f.rest_left as float[])[i] > 0.0 {
+            // Grazing: the head down, dipping now and then.
+            return a * (0.75 + 0.25 * fdlibm.sin(f.time * TAU * 0.7 + (i as float) * 2.3))
+        }
+        return a * 0.15 * fdlibm.sin(ph * 2.0) * speed_share(f, i)
+    }
+    if p.motion == STRIDE_A || p.motion == STRIDE_B {
+        a = p.amount
+        if a == 0.0 { a = f.stride_a }
+        s = a * fdlibm.sin(ph) * speed_share(f, i)
+        if p.motion == STRIDE_B { return 0.0 - s }
+        return s
+    }
+    return 0.0
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+basis_of_quat(q: Quat) -> CreatureBasis {
+    x = q.x
+    y = q.y
+    z = q.z
+    w = q.w
+    return CreatureBasis {
+        a: 1.0 - 2.0 * (y * y + z * z), b: 2.0 * (x * y - w * z), c: 2.0 * (x * z + w * y),
+        d: 2.0 * (x * y + w * z), e: 1.0 - 2.0 * (x * x + z * z), f: 2.0 * (y * z - w * x),
+        g: 2.0 * (x * z - w * y), h: 2.0 * (y * z + w * x), i: 1.0 - 2.0 * (x * x + y * y)
+    }
+}
+
+// The basis with its columns scaled: a scale applied before it.
+basis_scaled(m: CreatureBasis, sx: float, sy: float, sz: float) -> CreatureBasis {
+    return CreatureBasis { a: m.a * sx, b: m.b * sy, c: m.c * sz, d: m.d * sx, e: m.e * sy, f: m.f * sz,
+                           g: m.g * sx, h: m.h * sy, i: m.i * sz }
+}
+
+mul(m: CreatureBasis, n: CreatureBasis) -> CreatureBasis {
+    return CreatureBasis {
+        a: m.a * n.a + m.b * n.d + m.c * n.g, b: m.a * n.b + m.b * n.e + m.c * n.h, c: m.a * n.c + m.b * n.f + m.c * n.i,
+        d: m.d * n.a + m.e * n.d + m.f * n.g, e: m.d * n.b + m.e * n.e + m.f * n.h, f: m.d * n.c + m.e * n.f + m.f * n.i,
+        g: m.g * n.a + m.h * n.d + m.i * n.g, h: m.g * n.b + m.h * n.e + m.i * n.h, i: m.g * n.c + m.h * n.f + m.i * n.i
+    }
+}
+
+apply(m: CreatureBasis, x: float, y: float, z: float) -> Vec3 {
+    return core.vec3(m.a * x + m.b * y + m.c * z, m.d * x + m.e * y + m.f * z, m.g * x + m.h * y + m.i * z)
+}
+
+rot_x(t: float) -> CreatureBasis {
+    c = fdlibm.cos(t)
+    s = fdlibm.sin(t)
+    return CreatureBasis { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: c, f: 0.0 - s, g: 0.0, h: s, i: c }
+}
+
+rot_y(t: float) -> CreatureBasis {
+    c = fdlibm.cos(t)
+    s = fdlibm.sin(t)
+    return CreatureBasis { a: c, b: 0.0, c: s, d: 0.0, e: 1.0, f: 0.0, g: 0.0 - s, h: 0.0, i: c }
+}
+
+rot_z(t: float) -> CreatureBasis {
+    c = fdlibm.cos(t)
+    s = fdlibm.sin(t)
+    return CreatureBasis { a: c, b: 0.0 - s, c: 0.0, d: s, e: c, f: 0.0, g: 0.0, h: 0.0, i: 1.0 }
+}
+
+write(m: f32[], at: int, b: CreatureBasis, t: Vec3) {
+    k = at * 16
+    m[k] = b.a as f32
+    m[k + 1] = b.d as f32
+    m[k + 2] = b.g as f32
+    m[k + 3] = 0.0 as f32
+    m[k + 4] = b.b as f32
+    m[k + 5] = b.e as f32
+    m[k + 6] = b.h as f32
+    m[k + 7] = 0.0 as f32
+    m[k + 8] = b.c as f32
+    m[k + 9] = b.f as f32
+    m[k + 10] = b.i as f32
+    m[k + 11] = 0.0 as f32
+    m[k + 12] = t.x as f32
+    m[k + 13] = t.y as f32
+    m[k + 14] = t.z as f32
+    m[k + 15] = 1.0 as f32
+}
+
+// Every creature's body and parts written into their models' instances:
+// the body where the creature is, turned to its heading, climb and roll
+// (and its bob, waddle and sway), scaled by its size; each part on it at
+// its pivot, turned by its motion, under its model's shape.
+flock_draw(f: *Flock) {
+    if f == null || f.n <= 0 { return }
+    pos = f.pos as float[]
+    yaw = f.yaw as float[]
+    climb_a = f.climb as float[]
+    roll = f.roll as float[]
+    size = f.size as float[]
+    parts = list.size(f.parts)
+    if f.colours_dirty { write_colours(f) }
+    i = 0
+    while i < f.n {
+        sz = size[i]
+        turn_by = rot_y(yaw[i] + f.face + sway_offset(f, i))
+        body_b = mul(mul(turn_by, rot_x(0.0 - climb_a[i])), rot_z(roll[i] + roll_offset(f, i)))
+        body_b = basis_scaled(body_b, sz, sz, sz)
+        at = core.vec3(pos[i * 3], pos[i * 3 + 1] + bob_offset(f, i), pos[i * 3 + 2])
+        k = 0
+        while k < parts {
+            p = list.get_raw(f.parts, k) as *CreaturePart
+            if p.model.instances != null {
+                a = motion_angle(f, p, i)
+                turn_part = rot_x(0.0)
+                if p.motion == FLAP_LEFT { turn_part = rot_z(a) }
+                if p.motion == FLAP_RIGHT { turn_part = rot_z(0.0 - a) }
+                if p.motion == SWAY || p.motion == WAG { turn_part = rot_y(a) }
+                if p.motion == NOD || p.motion == STRIDE_A || p.motion == STRIDE_B { turn_part = rot_x(a) }
+                local = mul(turn_part, p.shape)
+                b = mul(body_b, local)
+                off = apply(turn_part, p.sx, p.sy, p.sz)
+                t = apply(body_b, p.x + off.x, p.y + off.y, p.z + off.z)
+                write(geometry.inst_matrix_data(p.model.instances) as f32[], i, b, core.vec3(at.x + t.x, at.y + t.y, at.z + t.z))
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    if f.data { write_data(f) }
+    k = 0
+    while k < parts {
+        p = list.get_raw(f.parts, k) as *CreaturePart
+        p.model.instances_updated = true
+        core.model_recalculate_bounds(p.model)
+        k = k + 1
+    }
+}
+
+write_colours(f: *Flock) {
+    f.colours_dirty = false
+    if !f.colours { return }
+    shade = f.shade as float[]
+    k = 0
+    while k < list.size(f.parts) {
+        p = list.get_raw(f.parts, k) as *CreaturePart
+        m = p.model
+        if core.model_enable_instance_colors(m) {
+            i = 0
+            while i < f.n {
+                s = shade[i]
+                core.model_set_instance_color(m, i, f.tint_r * s, f.tint_g * s, f.tint_b * s)
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+write_data(f: *Flock) {
+    if f.data_buf == null { f.data_buf = calloc(f.n * 4 + 4, 4) }
+    d = f.data_buf as f32[]
+    i = 0
+    while i < f.n {
+        d[i * 4] = (f.phase as float[])[i] as f32
+        d[i * 4 + 1] = speed_share(f, i) as f32
+        d[i * 4 + 2] = (f.alarm as float[])[i] as f32
+        d[i * 4 + 3] = i as f32
+        i = i + 1
+    }
+    k = 0
+    while k < list.size(f.parts) {
+        p = list.get_raw(f.parts, k) as *CreaturePart
+        _ok = core.model_set_instance_datas(p.model, f.data_buf, f.n)
+        k = k + 1
+    }
+}
