@@ -161,6 +161,7 @@ layout(location = 3) in mat4 instanceModel;
 layout(location = 7) in vec3 instanceColor;
 layout(location = 10) in float inOcclusion;
 layout(location = 13) in vec4 instanceExtras;
+layout(location = 11) in vec4 instanceData;
 
 out vec2 fragTexCoord;
 out vec3 Normal;
@@ -176,6 +177,7 @@ out vec2 MaskUV;
 out float ParticleAlpha;
 out vec3 FlipNext;
 out vec4 Splat;
+out vec4 HookData;
 
 struct Blade {
     vec3 at;
@@ -198,6 +200,7 @@ struct HookVertex {
     vec3 eye;
     float time;
     vec4 wind;
+    vec4 data;
 };
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
@@ -241,6 +244,13 @@ vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
         opacity = instanceExtras.w;
     }
     return vec4(tint, opacity);
+}
+
+vec4 ae3d_shaders_lit_hook_data() {
+    if (draw.instanced != 0 && draw.points == 0) {
+        return instanceData;
+    }
+    return vec4(0.0);
 }
 
 HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
@@ -507,10 +517,11 @@ void main() {
     vec3 normal0 = normalize((mat3(model_matrix) * posed_normal));
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
     vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
     vec3 was0 = (prev_model_matrix * posed_prev).xyz;
-    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normal0, tex_coord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind));
-    HookVertex hooked_was = ae3d_shaders_lit_vertex_hook(HookVertex(was0, normal0, tex_coord, tint, vec4(1.0), posed_prev.xyz, prev_model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.y, world.wind));
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normal0, tex_coord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0));
+    HookVertex hooked_was = ae3d_shaders_lit_vertex_hook(HookVertex(was0, normal0, tex_coord, tint, vec4(1.0), posed_prev.xyz, prev_model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.y, world.wind, hook_data0));
     vec3 hook_shift = hooked.position - frag_pos0;
     vec3 stood = frag_pos0;
     vec3 stood_was = was0;
@@ -558,4 +569,5 @@ void main() {
     ParticleAlpha = particle_alpha;
     FlipNext = flip_next;
     Splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
+    HookData = hooked.data;
 }

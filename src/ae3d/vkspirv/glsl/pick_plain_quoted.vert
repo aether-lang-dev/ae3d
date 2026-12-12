@@ -168,6 +168,7 @@ layout(location = 2) in vec3 inNormal;
 layout(location = 3) in mat4 instanceModel;
 layout(location = 7) in vec3 instanceColor;
 layout(location = 13) in vec4 instanceExtras;
+layout(location = 11) in vec4 instanceData;
 
 layout(location = 0) out vec2 fragTexCoord;
 layout(location = 1) out vec3 Normal;
@@ -188,6 +189,7 @@ struct HookVertex {
     vec3 eye;
     float time;
     vec4 wind;
+    vec4 data;
 };
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
@@ -222,6 +224,13 @@ vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
         opacity = instanceExtras.w;
     }
     return vec4(tint, opacity);
+}
+
+vec4 ae3d_shaders_lit_hook_data() {
+    if (draw.instanced != 0 && draw.points == 0) {
+        return instanceData;
+    }
+    return vec4(0.0);
 }
 
 HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
@@ -319,8 +328,9 @@ void main() {
     vec4 clip_now = clip_now0;
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
     vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
-    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind));
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0));
     vec3 hook_shift = hooked.position - frag_pos0;
     vec3 stood = frag_pos0;
     if (dot(hook_shift, hook_shift) > 0.0) {

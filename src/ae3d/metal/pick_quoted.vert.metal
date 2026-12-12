@@ -346,6 +346,7 @@ struct ae_pick_vertex_in {
     float4 inWeights [[attribute(9)]];
     float4 instanceExtras [[attribute(13)]];
     float4 inColour [[attribute(14)]];
+    float4 instanceData [[attribute(11)]];
 };
 
 struct ae_pick_vertex_out {
@@ -370,6 +371,7 @@ struct HookVertex {
     float3 eye;
     float time;
     float4 wind;
+    float4 data;
 };
 
 static float ae3d_shaders_lit_clip_joint_on(float joint, constant Cut& cut) {
@@ -404,6 +406,13 @@ static float4 ae3d_shaders_lit_hook_extras(float3 tint, float4 instanceExtras, c
         opacity = instanceExtras.w;
     }
     return float4(tint, opacity);
+}
+
+static float4 ae3d_shaders_lit_hook_data(float4 instanceData, constant Draw& draw) {
+    if (draw.instanced != 0 && draw.points == 0) {
+        return instanceData;
+    }
+    return float4(0.0);
 }
 
 static HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
@@ -499,6 +508,7 @@ vertex ae_pick_vertex_out ae_pick_vertex_vertex(
     float4 inWeights = ae_in.inWeights;
     float4 instanceExtras = ae_in.instanceExtras;
     float4 inColour = ae_in.inColour;
+    float4 instanceData = ae_in.instanceData;
     constant Draw& draw = ae_set0.draw;
     constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
@@ -521,13 +531,14 @@ vertex ae_pick_vertex_out ae_pick_vertex_vertex(
     float4 clip_now = clip_now0;
     float3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
     float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
+    float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;
     float4 paint = float4(1.0);
     if (draw.vertex_colour != 0) {
         paint = inColour;
         tint = tint0 * inColour.xyz;
     }
-    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex{frag_pos0, normalize((ae_mat3(model_matrix) * posed_normal)), inTexCoord, tint, paint, posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind});
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex{frag_pos0, normalize((ae_mat3(model_matrix) * posed_normal)), inTexCoord, tint, paint, posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0});
     float3 hook_shift = hooked.position - frag_pos0;
     float3 stood = frag_pos0;
     if (dot(hook_shift, hook_shift) > 0.0) {

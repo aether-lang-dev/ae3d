@@ -569,6 +569,7 @@ struct HookSurface {
     float3 colour;
     float3 eye;
     float time;
+    float4 data;
 };
 
 struct ae_lit_in {
@@ -586,6 +587,7 @@ struct ae_lit_in {
     float ParticleAlpha [[user(locn11)]];
     float3 FlipNext [[user(locn12)]];
     float4 Splat [[user(locn13)]];
+    float4 HookData [[user(locn14)]];
 };
 
 struct ae_lit_frag_out {
@@ -1771,6 +1773,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     float ParticleAlpha = ae_in.ParticleAlpha;
     float3 FlipNext = ae_in.FlipNext;
     float4 Splat = ae_in.Splat;
+    float4 HookData = ae_in.HookData;
     constant Draw& draw = ae_set0.draw;
     constant DrawMaterial& material = ae_set0.material;
     constant Surface& shading = ae_set0.shading;
@@ -2044,7 +2047,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
         coat = 0.0;
         normal_variance = 0.0;
     }
-    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x});
+    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData});
     float own_alpha = tex_colour.w;
     float3 own_light = float3(0.0);
     if (inside == 0) {
