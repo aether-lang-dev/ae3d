@@ -216,9 +216,8 @@ flock keeps its places.
 
 On the machine these were measured on (a Chromebook, one core), three
 thousand birds flocking -- separation, alignment and cohesion over the grid,
-wander, bounds and the altitude band -- take 4.3 to 6.5 ms a frame (as busy as the
-machine was) to step and to
-write into their instances. A creature costs its neighbours: a dense flock
+wander, bounds and the altitude band -- take 4.3 to 6.5 ms a frame (as busy
+as the machine was) to step and to write into their instances. A creature costs its neighbours: a dense flock
 whose radii take in dozens can be bounded by `neighbours(most)`.
 
 ## What it is built on, and why it is a module of its own
