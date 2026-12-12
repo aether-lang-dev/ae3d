@@ -1,0 +1,341 @@
+// Sound made as it is heard (docs/audio-dsp.md): wind that gusts, a kart's
+// engine that follows its revs round a track, footsteps that change from
+// grass to gravel, menu blips and an evening bed -- every one made by
+// ae3d.synth from oscillators, noise, filters and envelopes, not a sample
+// among them, with a HUD of what each is doing.
+//
+//   ./build.sh examples/audio_dsp.ae && ./build/audio_dsp
+//   AE3D_API=opengl ./build/audio_dsp
+//   AE3D_DSP_WAV=build/audio_dsp.wav ./build/audio_dsp     (eight seconds of it written first, no device needed)
+//
+// The sounds are written in the trailing-block form: a mixer's buses and
+// their effects, and each voice's chain, nested as they run. Each frame
+// the game says what is happening -- the revs, where the kart is, the
+// ground under the walker's feet -- and the voices glide to it. The same
+// advance() makes the WAV offline, so what is written is what is played.
+
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.loader
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.dsp
+import ae3d.synth
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const RATE = 48000
+const TRACK = 18.0                   // m: the kart's circle
+const STEP_EVERY = 0.45              // s between footsteps
+const BLIP_EVERY = 1.6               // s between menu blips
+const WAV_SECONDS = 8
+
+// What the sound is doing, and what the HUD shows of it.
+struct Scene {
+    mixer: *SynthMixer
+    wind: *SynthVoice
+    engine: *SynthVoice
+    steps: *SynthVoice
+    blip: *SynthVoice
+    bed: *SynthVoice
+    t: float
+    rpm: float
+    gust: float
+    gravel: bool
+    next_step: float
+    next_blip: float
+    blips: int
+    kart: Vec3
+    walker: Vec3
+    kart_model: ptr                  // *Model, or null offline
+    walker_model: ptr
+}
+
+// The mixer and its voices: everything the scene sounds of.
+sounds(s: *Scene) {
+    m = synth.mixer(RATE) {
+        bus("ambience") {
+            reverb(0.85, 0.45, 0.28)
+        }
+        bus("world") {
+            compressor(0.0 - 16.0, 3.0, 0.004, 0.2)
+        }
+        bus("ui") {
+            delay(0.19, 0.3, 0.25, 6000.0)
+            highpass(200.0)
+        }
+        master() {
+            limiter(0.0 - 1.0)
+        }
+    }
+    s.mixer = m
+    // Wind: pink noise through a resonant band-pass whose centre wanders
+    // (a sample-and-hold LFO two octaves either way, glided), and a gust
+    // level the game moves.
+    s.wind = synth.voice(m, "ambience") {
+        seed(3)
+        pink(0.9)
+        bandpass(450.0, 1.4)
+        tag("whistle")
+        lfo(0.25, 0.8, dsp.S_HOLD)
+        lowpass1(2500.0)
+        gain(0.5)
+        tag("gust")
+        glide(0.4)
+    }
+    // The kart's engine: two detuned saws and a narrow pulse an octave up,
+    // through a low-pass that opens with the revs, a little drive, placed
+    // where the kart is, with Doppler and air.
+    s.engine = synth.voice(m, "world") {
+        saw(40.0)
+        saw(40.2, 0.8)
+        square(80.0, 0.35, 0.2)
+        lowpass(600.0, 2.0)
+        tag("tone")
+        drive(3.0, 0.5)
+        gain(0.35)
+        at(TRACK, 0.0, 0.0)
+        distances(3.0, 120.0)
+        doppler(1.0)
+        air(1.0)
+    }
+    // Footsteps: a burst of noise through a band-pass the ground sets
+    // (grass soft and low, gravel bright), a fast envelope.
+    s.steps = synth.voice(m, "world") {
+        seed(9)
+        white(1.0)
+        bandpass(900.0, 1.2)
+        tag("ground")
+        adsr(0.002, 0.06, 0.0, 0.03)
+        gain(0.8)
+        tag("weight")
+        at(0.0, 0.0, 6.0)
+        distances(2.0, 40.0)
+    }
+    // A menu blip: a sine chirping up a fifth, plucked.
+    s.blip = synth.voice(m, "ui") {
+        sine(660.0)
+        sweep(1.5, 0.05)
+        triangle(1320.0, 0.2)
+        adsr(0.003, 0.09, 0.0, 0.05)
+        gain(0.25)
+        tag("note")
+    }
+    // The evening: brown noise low, a soft open fifth that breathes.
+    s.bed = synth.voice(m, "ambience") {
+        seed(5)
+        brown(0.6)
+        lowpass(300.0)
+        triangle(110.0, 0.08)
+        triangle(164.8, 0.06)
+        lfo(0.07, 0.01)
+        gain(0.4)
+        lfo(0.05, 0.3)
+    }
+    s.next_step = 0.2
+    s.next_blip = 0.5
+}
+
+// The world `dt` on: the kart round its track, the revs, the gusts, the
+// walker's ground and the blips, said to the voices. Offline as live.
+advance(s: *Scene, dt: float) {
+    s.t = s.t + dt
+    t = s.t
+    // The kart speeds up and lifts off the throttle twice a lap.
+    speed = 0.55 + 0.35 * sin(t * 0.9)
+    angle = t * 0.75
+    s.kart = core.vec3(TRACK * cos(angle), 0.6, TRACK * sin(angle))
+    s.rpm = 1500.0 + 7000.0 * speed
+    engine = s.engine
+    synth.set_pitch(engine, s.rpm / 1500.0)
+    synth.set(engine, "tone", 300.0 + s.rpm * 0.35)
+    synth.place(engine, s.kart.x, s.kart.y, s.kart.z)
+
+    // Gusts: the wind's level and its whistle swelling together.
+    s.gust = 0.5 + 0.5 * sin(t * 0.31) * sin(t * 0.13 + 1.0)
+    wind = s.wind
+    synth.set(wind, "gust", 0.25 + 0.6 * s.gust)
+    synth.set(wind, "whistle", 300.0 + 700.0 * s.gust)
+
+    // The walker crosses grass (x < 0) and gravel (x >= 0) and back.
+    x = 9.0 * sin(t * 0.22)
+    s.walker = core.vec3(x, 0.5, 6.0)
+    s.gravel = x >= 0.0
+    steps = s.steps
+    synth.place(steps, x, 0.0, 6.0)
+    if t >= s.next_step {
+        if s.gravel {
+            synth.set(steps, "ground", 2600.0)
+            synth.set_q(steps, "ground", 0.8)
+            synth.set(steps, "weight", 0.9)
+        } else {
+            synth.set(steps, "ground", 500.0)
+            synth.set_q(steps, "ground", 1.5)
+            synth.set(steps, "weight", 0.6)
+        }
+        synth.trigger(steps, 0.03)
+        s.next_step = s.next_step + STEP_EVERY
+    }
+    // A blip, a third higher each time round four.
+    if t >= s.next_blip {
+        blip = s.blip
+        synth.set_pitch(blip, 1.0 + 0.26 * (s.blips % 4) as float)
+        synth.trigger(blip, 0.04)
+        s.blips = s.blips + 1
+        s.next_blip = s.next_blip + BLIP_EVERY
+    }
+}
+
+// The camera's place, offline as live.
+const EYE_Y = 12.0
+const EYE_Z = 34.0
+
+// Eight seconds made offline and written as a WAV, the listener where the
+// camera is.
+write_offline(path: string) {
+    s = Scene { t: 0.0, rpm: 0.0, gust: 0.0, gravel: false, next_step: 0.0, next_blip: 0.0, blips: 0 }
+    sounds(&s)
+    m = s.mixer
+    synth.listener(m, core.vec3(0.0, EYE_Y, EYE_Z), core.vec3(1.0, 0.0, 0.0))
+    frame = RATE / 60
+    frames = WAV_SECONDS * 60
+    out = calloc(frame * frames * 2, 4)
+    k = 0
+    while k < frames {
+        advance(&s, 1.0 / 60.0)
+        synth.render(m, out + k * frame * 8, frame)
+        k = k + 1
+    }
+    err = synth.write_wav(path, out, frame * frames, 2, RATE)
+    if err == "" {
+        println("audio_dsp: wrote ${WAV_SECONDS} s to ${path} (peak ${dsp.peak_f32(out, 0, frame * frames * 2, 1)})")
+    } else {
+        println("audio_dsp: ${path}: ${err}")
+    }
+    free(out)
+    synth.mixer_free(m)
+}
+
+// The camera, once there is one: where the listener is.
+scene_start(state: ptr, go: *GameObject) {
+    cam = engine.engine_camera(engine.of(go))
+    core.camera_set_position(cam, core.vec3(0.0, EYE_Y, EYE_Z))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+}
+
+scene_update(state: ptr, go: *GameObject, delta: float) {
+    s = state as *Scene
+    advance(s, delta)
+    core.model_set_position(s.kart_model as *Model, s.kart.x - 1.0, s.kart.y - 0.6, s.kart.z - 1.0)
+    core.model_set_position(s.walker_model as *Model, s.walker.x - 0.4, 0.0, s.walker.z - 0.4)
+    e = engine.of(go)
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    screen_h = hud.screen_height(ui)
+
+    glass = hud.rgba(0.04, 0.06, 0.09, 0.78)
+    rim = hud.rgba(0.55, 0.72, 0.9, 0.9)
+    amber = hud.rgba(1.0, 0.72, 0.22, 1.0)
+    cream = hud.rgba(0.95, 0.93, 0.86, 1.0)
+    dim = hud.rgba(1.0, 1.0, 1.0, 0.14)
+    engine_voice = s.engine
+    revs = (s.rpm - 1500.0) / 7000.0
+    blip_lit = s.t - (s.next_blip - BLIP_EVERY) < 0.12
+    ground = "grass"
+    if s.gravel { ground = "gravel" }
+
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(16.0, 16.0, 300.0, 196.0) {
+                radius(14.0)
+                fill(glass)
+                stroke(1.5, rim)
+                text(16.0, 10.0, 17.0, "Made, not sampled") { colour(cream) }
+                // The revs.
+                text(16.0, 40.0, 13.0, "engine ${s.rpm as int} rpm") { colour(rim) }
+                panel(130.0, 42.0, 154.0, 12.0) { radius(6.0) fill(dim) }
+                panel(130.0, 42.0, 154.0 * revs, 12.0) { radius(6.0) fill(amber) }
+                // The engine's gain at the listener: distance and air.
+                text(16.0, 64.0, 13.0, "heard at ${(synth.voice_gain(engine_voice) * 100.0) as int}%") { colour(rim) }
+                panel(130.0, 66.0, 154.0, 12.0) { radius(6.0) fill(dim) }
+                panel(130.0, 66.0, 154.0 * synth.voice_gain(engine_voice), 12.0) { radius(6.0) fill(hud.rgba(0.4, 0.8, 1.0, 1.0)) }
+                // The pan: a dot from left to right.
+                text(16.0, 88.0, 13.0, "pan") { colour(rim) }
+                line(130.0, 94.0, 284.0, 94.0) { thickness(2.0) colour(dim) }
+                circle(207.0 + 77.0 * synth.voice_pan(engine_voice), 94.0, 6.0) { fill(cream) }
+                // The wind's gust.
+                text(16.0, 112.0, 13.0, "wind") { colour(rim) }
+                panel(130.0, 114.0, 154.0, 12.0) { radius(6.0) fill(dim) }
+                panel(130.0, 114.0, 154.0 * s.gust, 12.0) { radius(6.0) fill(hud.rgba(0.7, 0.9, 0.8, 1.0)) }
+                // The ground under the walker.
+                text(16.0, 136.0, 13.0, "footsteps on ${ground}") { colour(rim) }
+                // The blips.
+                text(16.0, 160.0, 13.0, "menu blips ${s.blips}") { colour(rim) }
+                if blip_lit {
+                    circle(207.0, 166.0, 7.0) { fill(amber) }
+                } else {
+                    circle(207.0, 166.0, 7.0) { stroke(1.5, rim) }
+                }
+            }
+            text(16.0, screen_h / k - 30.0, 12.0, "ae3d.synth: oscillators, noise, biquads, envelopes, a reverb, a delay, a compressor and a limiter") { colour(cream) }
+        }
+    }
+}
+
+main() {
+    raw = os.getenv("AE3D_DSP_WAV")
+    if raw != null {
+        path = string.copy(raw)
+        string.free(raw)
+        write_offline(path)
+    }
+
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "ae3d - sound made as it is heard")
+    engine.engine_set_clear_color(e, 0.32, 0.42, 0.6)
+    light = core.light_sun(core.vec3(0.5, 0.8, 0.2))
+    engine.engine_set_light(e, light)
+    grass = loader.plane(8, 7.0)
+    core.model_set_position(grass, 0.0 - 28.0, 0.0, 0.0 - 28.0)
+    core.model_matte(grass, 0.3, 0.5, 0.25)
+    engine.object(e, "Grass", grass)
+    gravel = loader.plane(4, 4.5)
+    core.model_set_position(gravel, 0.0, 0.01, 1.0)
+    core.model_matte(gravel, 0.55, 0.52, 0.48)
+    engine.object(e, "Gravel", gravel)
+
+    kart = loader.cube(1.0)
+    core.model_set_scale(kart, 2.0, 1.2, 2.0)
+    core.model_plastic(kart, 0.85, 0.2, 0.15, 0.4)
+    engine.object(e, "Kart", kart)
+    walker = loader.cube(1.0)
+    core.model_set_scale(walker, 0.8, 1.8, 0.8)
+    core.model_matte(walker, 0.9, 0.85, 0.7)
+    engine.object(e, "Walker", walker)
+
+    s = Scene { t: 0.0, rpm: 0.0, gust: 0.0, gravel: false, next_step: 0.0, next_blip: 0.0, blips: 0 }
+    sounds(&s)
+    s.kart_model = kart as ptr
+    s.walker_model = walker as ptr
+    m = s.mixer
+    // Fed to the device after every frame, the listener the camera; with
+    // no device it runs on silently.
+    _player = synth.play(e, m)
+    manager = engine.object(e, "Sound", null)
+    engine.script(manager, "Sound", &s, scene_start, scene_update)
+
+    engine.engine_run(e)
+
+    core.light_free(light)
+    engine.engine_free(e)
+    synth.mixer_free(m)
+}
