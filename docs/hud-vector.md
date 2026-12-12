@@ -215,11 +215,36 @@ The same, a call at a time; `hudvg` is these underneath, and
 offscreen at 400 x 240, reads the frame back and asks about it in numbers
 (and with `AE3D_HUD_VECTOR_PNG=dir` writes each frame as a picture):
 
-MEASURED_TABLE
+On this machine (OpenGL on virgl, Vulkan on Venus, both over an Intel
+ADL GT2; 2026-12-12):
+
+| What | Number |
+|---|---|
+| A circle of radius 30: each of its 204 edge pixels against its coverage (worked out by sampling the pixel 8 x 8) | within 12 of 255 on both renderers; every pixel wholly in or out white or the frame |
+| A box whose edge is on a half pixel | 138 there, the frame (20) and white half and half (137.5) |
+| A rounded box | white to its straight edges, the frame in its corner past the radius |
+| A stroke 4 wide | red in the 4 pixels inside the edge, blue inside it |
+| An arc from twelve to three, and one with round ends from six to nine | white at 9 of 9 points along each, the frame at the turns they do not span; the round ends reach 3 px past, the butt ends do not |
+| A circle of radius 70 in an 80 x 60 clip | 4800 of 4800 pixels white inside, 0 outside |
+| A box turned an eighth of a turn in a clip that cuts it in half | a diamond (its tips drawn, its unturned corner not); 0 pixels past the clip (cut in the fragment shader) |
+| A circle of 10 under scale 3 | radius 30 |
+| "UP" under a quarter turn | 212 pixels inked turned (214 on Vulkan), none where it would lie unturned |
+| A concave L filled | its arms white, its notch the frame, its edge within a pixel |
+| A ring icon (two circles, the inner wound the other way) from SVG path data | its hole the frame; its outer edge blended over 2 pixels or fewer at 96 px and at 24, at the radius its path gives |
+| The same HUD by `ae3d.hudvg` and by the plain calls | 0 bytes apart, on each renderer |
+| The overlay's rectangles, as they were | white to their edges, blended half over the frame |
+| Vulkan against OpenGL, six frames | 129 channels of 1.7 million differ by more than 16 of 255 |
+| Draws | one, whatever is asked for |
 
 The existing suites hold the overlay's text, rectangles, clips, images
 and menus where they were (`test_overlay`, `test_hud_layout`, `test_menu`,
-`test_hud_hold`); FRAMES_SENTENCE
+`test_hud_hold`); and four examples that draw the overlay, text in
+the world, a canvas and screen draws over lit models (`game_hud`,
+`world_labels`, `canvas`, `screen_draws`, 90 frames at `AE3D_TICK=60`,
+640 x 360) give frames identical to the byte to the engine's before the
+shapes, on OpenGL and on Vulkan (lavapipe, `LP_NUM_THREADS=0`). A quad
+that is not a shape writes the nine floats it wrote before and zeros
+after, and the shader's arithmetic for it is what it was.
 
 ## Not built
 
