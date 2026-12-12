@@ -101,9 +101,11 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
-    vec4 pushers[32];
-    vec4 pusher_motion[32];
-    int pusher_count;
+};
+struct Presses {
+    vec4 at[32];
+    vec4 motion[32];
+    int count;
 };
 struct DrawMaterial {
     vec3 diffuse;
@@ -163,6 +165,8 @@ layout(std140, set = 1, binding = 0) uniform CameraBlock {
 };
 layout(std140, set = 2, binding = 0) uniform WorldBlock {
     WorldState world;
+    vec4 weather_unread[2];
+    Presses presses;
 };
 layout(std430, set = 0, binding = 10) readonly buffer skin_rows_buffer { vec4 skin_rows[]; };
 layout(location = 0) in vec3 inPosition;
@@ -245,11 +249,11 @@ vec2 ae3d_shaders_lit_pushed_lean(vec3 foot, int then) {
     float most = 0.0;
     int i = 0;
     while (i < 32) {
-        if (i >= world.pusher_count) {
+        if (i >= presses.count) {
             break;
         }
-        vec4 a = world.pushers[i];
-        vec4 m = world.pusher_motion[i];
+        vec4 a = presses.at[i];
+        vec4 m = presses.motion[i];
         float cx = a.x;
         float cz = a.z;
         float strength = m.x;
@@ -393,7 +397,7 @@ void main() {
         frag_pos = stood;
         clip_now = (eye.view_projection * vec4(stood, 1.0));
     }
-    if (draw.sway.z > 0.0 && world.pusher_count > 0) {
+    if (draw.sway.z > 0.0 && presses.count > 0) {
         vec3 foot = model_matrix[3].xyz;
         vec2 lean = ae3d_shaders_lit_pushed_lean(vec3(stood.x, foot.y, stood.z), 0);
         stood = stood + ae3d_shaders_lit_pushed_bend(stood, foot, lean * draw.sway.z);

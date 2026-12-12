@@ -156,18 +156,24 @@ that captures is not written yet ([lit-hooks.md](lit-hooks.md)).
 
 ## Where the presses are
 
-They are the end of the world block (`ae3d.shaders.frame`'s `WorldState`),
-after the wind and the cloud shadows: `pushers: vec4[32]` (x, y, z, reach),
-`pusher_motion: vec4[32]` (strength, last strength, last x, last z) and
-`pusher_count: int`, 1,040 bytes of a world block of 2,528. On Vulkan they
-are written into every program's block with the wind (`wind_uniforms`) and
-reach set 2 once a frame; on OpenGL they are the uniforms `pushers`,
-`pusherMotion` and `pusherCount` (`world.pushers[0]` and the rest in the
-quoted shaders' names), sent with the wind to each program that draws once
+They are the last struct of the world block (`ae3d.shaders.frame`'s
+`Presses`, after `WorldState` and `Weather`): `at: vec4[32]` (x, y, z,
+reach), `motion: vec4[32]` (strength, last strength, last x, last z) and
+`count: int`, 1,040 bytes of a world block of 2,528. Only the vertex shaders
+that bend by them declare them, padding past the Weather; the pixel shaders
+declare the world block they did before there were pushers, every field at
+the offset it had. (With the presses inside `WorldState` the Weather moved
+a kilobyte on, and the masked layers of `test_vk_prepass` lost a fortieth of
+what the depth prepass saves them on Venus, the same pixel shaders reading
+the same values from a block laid out otherwise.) On Vulkan they are written
+into every program's block with the wind (`wind_uniforms`) and reach set 2
+once a frame; on OpenGL they are the uniforms `pushers`, `pusherMotion` and
+`pusherCount` (`presses.at[0]` and the rest in the quoted shaders' names),
+sent with the wind to each program that draws once
 a frame. A model's push is the draw block's `sway.z` (response) and
 `sway.w` (height), beside its wind sway, so the draw block is the size it
 was. The lit, depth and pick vertex shaders test `sway.z > 0` and
-`pusher_count > 0` before anything else, so a model not pushable, and every
+`count > 0` before anything else, so a model not pushable, and every
 model in a frame with no presses, runs what it ran before. Last frame's
 y is taken to be this frame's: a press that rises or falls has a motion
 vector across the ground only.
