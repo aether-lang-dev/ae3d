@@ -142,7 +142,7 @@ h = lithooks.hooks("reeds") {
         moved = v.position + pushed_bend(v.position, v.origin, 1.4, lean)
         return HookVertex { position: moved, normal: v.normal, uv: v.uv, colour: v.colour, paint: v.paint,
                             local: v.local, origin: v.origin, extras: v.extras, eye: v.eye, time: v.time,
-                            wind: v.wind }
+                            wind: v.wind, data: v.data }
     }
 }
 ```
