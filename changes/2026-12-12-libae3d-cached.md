@@ -1,0 +1,5 @@
+### libae3d kept in the compile cache between runs
+
+- `ci.sh` keeps the engine library it builds for the suites (#1456) under `AE3D_AETHERC_CACHE`, which the workflow already restores and saves with each shard's compile cache, with a stamp that hashes every file under `src/` and `deps/aephysics` (path and content), the `ae` and `aetherc` that built it, and the build's arguments. While the stamp holds, the next run copies the library back instead of building it; a change that touches the engine builds it once again and stores it for the next run.
+- It was rebuilt on every shard of every run, and on a warm runner it became the longest thing in the build step: on linux-3 it took 361 s while the 48 suites that stay on `build.sh` took 424 s from their own cache. With nothing changed it now takes no time; the log says `libae3d from the compile cache`.
+- Checked by building the library twice into an empty cache (57 s, then 0 s from the cache), a suite built against the cached copy passing, and a one-line edit under `src/` rebuilding it. The library adds 16 MB to each shard's cache.

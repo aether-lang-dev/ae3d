@@ -841,8 +841,10 @@ engine_library_start() {
 engine_library_said() {   # after the suites' builds: how the library went
     [ -n "${AE3D_CI_LIB_DIR:-}" ] || return 0
     wait "$lib_pid" 2>/dev/null || true
-    read -r lib_how lib_secs lib_left <"$AE3D_CI_LIB_DIR/state"
-    if [ "$lib_how" = built ]; then
+    read -r lib_how lib_secs lib_left lib_from <"$AE3D_CI_LIB_DIR/state"
+    if [ "$lib_how" = built ] && [ "$lib_from" = cached ]; then
+        echo "        libae3d from the compile cache (nothing it is built from changed), $lib_left of its functions left out of it"
+    elif [ "$lib_how" = built ]; then
         echo "        libae3d built in $lib_secs s beside them, $lib_left of its functions left out of it"
     else
         echo "        libae3d did not build ($lib_secs s); every suite built from source:"
@@ -850,14 +852,53 @@ engine_library_said() {   # after the suites' builds: how the library went
     fi
 }
 
+# The library from the last run, while nothing it is built from has changed:
+# kept under AE3D_AETHERC_CACHE (the workflow restores and saves that
+# directory with the compile cache), with a stamp that hashes every file
+# under src/ and deps/aephysics, path and content, the ae and aetherc it was
+# built by, and how. Built anew on every shard of every run, it was the
+# longest thing in a warm linux-3's build step: 361 s, where the 48 suites
+# that stayed on build.sh took 424 s from their own cache. A run whose change
+# touches the engine builds it once again, and stores it for the next.
+LIB_BUILD_ARGS="--emit=lib --package ae3d --shared-runtime --with=fs,net,os,extern --lib src"
+engine_library_stamp() {
+    if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
+    {
+        $lib_sum "$(command -v ae)" "$(command -v aetherc)" | cut -d' ' -f1
+        echo "$LIB_BUILD_ARGS"
+        find src deps/aephysics -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
+            tr '\n' '\0' | xargs -0 $lib_sum
+    } | $lib_sum | cut -d' ' -f1
+}
+
 engine_library() {   # engine_library <dir> <ext>
     lib_dir="$1"
+    lib_file="libae3d.$2"
     lib_started=$SECONDS
-    if ! ae build --emit=lib --package ae3d --shared-runtime --with=fs,net,os,extern --lib src \
-            -o "$lib_dir/libae3d.$2" >"$lib_dir/build.log" 2>&1; then
-        echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
-        mv "$lib_dir/state.part" "$lib_dir/state"
-        return 0
+    lib_cache=""
+    lib_from=built
+    if [ -n "${AE3D_AETHERC_CACHE:-}" ]; then
+        lib_cache="$AE3D_AETHERC_CACHE/libae3d"
+        lib_stamp="$(engine_library_stamp)"
+        if [ -f "$lib_cache/$lib_file" ] && [ -f "$lib_cache/stamp" ] &&
+           [ "$(cat "$lib_cache/stamp")" = "$lib_stamp" ] &&
+           cp "$lib_cache/$lib_file" "$lib_dir/$lib_file" &&
+           cp "$lib_cache/build.log" "$lib_dir/build.log"; then
+            lib_from=cached
+        fi
+    fi
+    if [ "$lib_from" = built ]; then
+        if ! ae build $LIB_BUILD_ARGS -o "$lib_dir/$lib_file" >"$lib_dir/build.log" 2>&1; then
+            echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
+            mv "$lib_dir/state.part" "$lib_dir/state"
+            return 0
+        fi
+        if [ -n "$lib_cache" ]; then
+            rm -rf "$lib_cache"
+            mkdir -p "$lib_cache"
+            cp "$lib_dir/$lib_file" "$lib_dir/build.log" "$lib_cache/" &&
+                printf '%s' "$lib_stamp" >"$lib_cache/stamp"
+        fi
     fi
     ln -s "$ROOT/tests" "$lib_dir/consumer/tests"
     ln -s "$ROOT/examples" "$lib_dir/consumer/examples"
@@ -878,7 +919,7 @@ name = "ae3d-suites"
 [build]
 cflags = "-ffp-contract=off -O0"
 EOF
-    echo "built $((SECONDS - lib_started)) $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log")" \
+    echo "built $((SECONDS - lib_started)) $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log") $lib_from" \
         >"$lib_dir/state.part"
     mv "$lib_dir/state.part" "$lib_dir/state"
 }
