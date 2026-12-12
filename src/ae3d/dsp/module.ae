@@ -1,0 +1,1337 @@
+// ae3d.dsp -- the units sound is made and shaped with (docs/audio-dsp.md):
+// oscillators, noise, filters, envelopes and modulators, delay, reverb,
+// dynamics and a waveshaper, the laws a sound is placed in the world by, and
+// the measures a test holds them to. Each unit is a small struct a step at a
+// time, one sample in and one out, or a block of them; nothing here opens a
+// device, reads a clock or allocates past a unit's making, so the same
+// arguments give the same samples, offline or in a game's frame.
+//
+//     o = dsp.osc_new(dsp.SAW)
+//     f = dsp.biquad_new(dsp.LOWPASS, 800.0, 0.707, 0.0, 48000)
+//     env = dsp.adsr_new(0.01, 0.1, 0.6, 0.3, 48000)
+//     dsp.adsr_on(env)
+//     y = dsp.biquad_step(f, dsp.osc_step(o, 110.0 / 48000.0)) * dsp.adsr_step(env)
+//
+// ae3d.synth puts them together: voices, buses, a mixer, a builder for each
+// and a feed to the sound device through ae3d.audio. This module is the
+// arithmetic alone, for a game that wants one filter without a mixer.
+//
+// The units, and the texts they follow:
+//
+//   - oscillators: a phase accumulator, sine from the library's sin; saw and
+//     square/pulse with a polynomial band-limited step at each jump (polyBLEP,
+//     Valimaki and Huovilainen, IEEE Signal Processing Magazine 2007) so the
+//     harmonics past half the rate do not fold back as loudly; triangle
+//     straight from the phase, its harmonics falling at 12 dB an octave;
+//   - noise: white from a 64-bit linear congruential stream, the one
+//     ae3d.worldsound made its rain and wind from (moved here); pink by Paul
+//     Kellet's refined filter of white (-3 dB an octave); brown, white through
+//     a leaky integrator with its corner at BROWN_CORNER (-6 dB an octave
+//     above it);
+//   - filters: the one-pole low-pass (y += a (x - y)) and its high-pass
+//     complement; biquads from Robert Bristow-Johnson's Audio EQ Cookbook --
+//     low-, high- and band-pass, notch, peaking, low and high shelf, all-pass
+//     -- run in the transposed direct form II, with their magnitude response
+//     at any frequency worked from the coefficients (biquad_response);
+//   - envelopes: ADSR with straight segments, attack from wherever the level
+//     is (a retrigger does not click); an LFO (sine, triangle, square, saw,
+//     sample-and-hold) and a ramp, linear or exponential, as modulators; and
+//     the one-pole smoother a live parameter moves through (no zipper noise);
+//   - delay: a ring with a fractional read (linear between two samples), a
+//     feedback path through a one-pole low-pass (each echo duller);
+//   - reverb: Jezar's Freeverb -- eight low-pass feedback combs and four
+//     all-passes a side, their lengths scaled from 44.1 kHz to the rate, the
+//     right side's 23 samples longer (a Schroeder-Moorer design);
+//   - dynamics: a feed-forward compressor, a peak follower with attack and
+//     release, and a gain computer with a soft knee (Giannoulis, Massberg and
+//     Reiss, JAES 2012); a limiter is one with an infinite ratio and an
+//     instant attack, so no sample leaves above its ceiling;
+//   - a waveshaper: tanh soft clip normalised to its drive, a hard clip and a
+//     fold-back;
+//   - pan: equal power (left cos, right sin of (p + 1) pi / 4), the law
+//     std.audio's pan and the Web Audio StereoPannerNode use;
+//   - the world: distance gain (min / d held between min and max), pan from
+//     where a sound lies across the listener's right, the Doppler ratio --
+//     the laws ae3d.audio places its sources by, moved here so both use one
+//     -- and a low-pass cutoff for the air between (air_cutoff).
+//
+// Samples are `float` (double) inside a unit; a block is f32 where it meets
+// the device and float[] where it is worked. Feedback paths (the biquads'
+// state, the combs, the all-passes, the delay) flush anything under 1e-20 to
+// zero, so a tail dying away never sinks into denormals and slows the mix.
+import std.heap
+import ae3d.core
+
+exports (
+    DspSmooth, DspOsc, DspNoise, DspOnePole, DspBiquad, DspAdsr, DspLfo, DspRamp, DspDelay, DspReverb, DspComp, DspShaper,
+    // smoothing
+    smooth_new, smooth_init, smooth_set, smooth_snap, smooth_step, smooth_settled, smooth_coef,
+    // oscillators
+    osc_new, osc_step, osc_reset, osc_set_width, poly_blep,
+    // noise
+    noise_new, noise_seed, white, pink, brown, noise_step,
+    // filters
+    onepole_new, onepole_coef, onepole_set, onepole_set_coef, onepole_lowpass, onepole_highpass, onepole_reset,
+    biquad_new, biquad_set, biquad_step, biquad_reset, biquad_response, biquad_response_of,
+    // envelopes and modulators
+    adsr_new, adsr_set, adsr_on, adsr_off, adsr_step, adsr_level, adsr_stage, adsr_idle,
+    lfo_new, lfo_step, lfo_set_rate, ramp_new, ramp_start, ramp_step, ramp_done,
+    // effects
+    delay_new, delay_free, delay_set, delay_step, delay_clear,
+    reverb_new, reverb_free, reverb_set, reverb_step, reverb_clear, reverb_out_left, reverb_out_right,
+    comp_new, comp_set, comp_step_gain, comp_gain_db, comp_static_db, comp_reduction_db,
+    limiter_new, shaper_new, shaper_step, shape,
+    // pan and the world
+    pan_left, pan_right, distance_gain, spatial_pan, doppler_ratio, air_cutoff,
+    // measures
+    db_of, gain_of, undenormal, goertzel, goertzel_f32, rms, rms_f32, peak_f32, zero_crossings_f32,
+    fft, band_power, count_bad_f32,
+    // constants
+    SINE, SAW, SQUARE, TRIANGLE, WHITE, PINK, BROWN,
+    LOWPASS, HIGHPASS, BANDPASS, NOTCH, PEAK, LOWSHELF, HIGHSHELF, ALLPASS,
+    S_HOLD, LINEAR, EXPONENTIAL, SOFT, HARD, FOLD,
+    IDLE, ATTACK, DECAY, SUSTAIN, RELEASE,
+    PI, TAU, BROWN_CORNER, FLUSH, DOPPLER_LOW, DOPPLER_HIGH, AIR_NEAR, AIR_METRES
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern log10(x: float) -> float
+extern tanh(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.14159265358979324
+const TAU = 6.28318530717958648
+
+// Waveforms (an oscillator's and an LFO's) and the noises.
+const SINE = 0
+const SAW = 1
+const SQUARE = 2
+const TRIANGLE = 3
+const S_HOLD = 4                     // an LFO's: a new random level each cycle
+const WHITE = 10
+const PINK = 11
+const BROWN = 12
+
+// Biquad kinds.
+const LOWPASS = 0
+const HIGHPASS = 1
+const BANDPASS = 2
+const NOTCH = 3
+const PEAK = 4
+const LOWSHELF = 5
+const HIGHSHELF = 6
+const ALLPASS = 7
+
+// Ramp curves, and the waveshaper's kinds.
+const LINEAR = 0
+const EXPONENTIAL = 1
+const SOFT = 0
+const HARD = 1
+const FOLD = 2
+
+// An envelope's stages.
+const IDLE = 0
+const ATTACK = 1
+const DECAY = 2
+const SUSTAIN = 3
+const RELEASE = 4
+
+const BROWN_CORNER = 5.0             // Hz: brown noise falls 6 dB an octave above this
+const FLUSH = 0.00000000000000000001 // 1e-20: a feedback state smaller is zero
+// The Doppler ratio's bounds, either way: past them a source near the speed
+// of sound would squeal or stop (ae3d.audio's).
+const DOPPLER_LOW = 0.5
+const DOPPLER_HIGH = 2.0
+// The air: within AIR_NEAR metres nothing is taken; past it the cutoff
+// falls as AIR_METRES / (AIR_METRES + d - AIR_NEAR) of 20 kHz.
+const AIR_NEAR = 5.0
+const AIR_METRES = 40.0
+
+// ── Smoothing ─────────────────────────────────────────────────────────
+
+// A parameter moving to where it is set over about `seconds` (a one-pole:
+// 63% of the way in `seconds`, 99% in 4.6 times it), so a level or a
+// cutoff changed once a frame glides rather than stepping.
+struct DspSmooth {
+    value: float
+    target: float
+    coef: float
+}
+
+smooth_coef(seconds: float, rate: int) -> float {
+    if seconds <= 0.0 || rate < 1 { return 1.0 }
+    return 1.0 - exp(0.0 - 1.0 / (seconds * rate as float))
+}
+
+smooth_new(value: float, seconds: float, rate: int) -> *DspSmooth {
+    s = heap.new(DspSmooth)
+    smooth_init(s, value, seconds, rate)
+    return s
+}
+
+smooth_init(s: *DspSmooth, value: float, seconds: float, rate: int) {
+    s.value = value
+    s.target = value
+    s.coef = smooth_coef(seconds, rate)
+}
+
+smooth_set(s: *DspSmooth, target: float) { s.target = target }
+smooth_snap(s: *DspSmooth, value: float) {
+    s.value = value
+    s.target = value
+}
+
+smooth_step(s: *DspSmooth) -> float {
+    s.value = s.value + (s.target - s.value) * s.coef
+    return s.value
+}
+
+// Whether it has arrived, to a part in a million of the larger.
+smooth_settled(s: *DspSmooth) -> bool {
+    d = fabs(s.target - s.value)
+    m = fabs(s.target)
+    if m < 1.0 { m = 1.0 }
+    if d <= m * 0.000001 {
+        s.value = s.target
+        return true
+    }
+    return false
+}
+
+// ── Oscillators ───────────────────────────────────────────────────────
+
+struct DspOsc {
+    wave: int
+    phase: float                     // 0 to 1
+    width: float                     // a pulse's share high, 0.5 a square
+}
+
+osc_new(wave: int) -> *DspOsc {
+    o = heap.new(DspOsc)
+    o.wave = wave
+    o.width = 0.5
+    return o
+}
+
+osc_reset(o: *DspOsc, phase: float) { o.phase = phase - floor(phase) }
+
+osc_set_width(o: *DspOsc, width: float) { o.width = core.clampf(width, 0.01, 0.99) }
+
+// The correction at a step of height 2 at phase 0 (polyBLEP): `t` the phase
+// and `dt` the phase a sample advances.
+poly_blep(t: float, dt: float) -> float {
+    if dt <= 0.0 { return 0.0 }
+    if t < dt {
+        u = t / dt
+        return u + u - u * u - 1.0
+    }
+    if t > 1.0 - dt {
+        u = (t - 1.0) / dt
+        return u * u + u + u + 1.0
+    }
+    return 0.0
+}
+
+// One sample, then the phase moved on by `inc` (the frequency over the rate).
+osc_step(o: *DspOsc, inc: float) -> float {
+    t = o.phase
+    dt = fabs(inc)
+    y = 0.0
+    if o.wave == SINE {
+        y = sin(TAU * t)
+    } else if o.wave == SAW {
+        y = 2.0 * t - 1.0 - poly_blep(t, dt)
+    } else if o.wave == SQUARE {
+        w = o.width
+        if t < w { y = 1.0 } else { y = 0.0 - 1.0 }
+        y = y + poly_blep(t, dt)
+        t2 = t - w
+        if t2 < 0.0 { t2 = t2 + 1.0 }
+        y = y - poly_blep(t2, dt)
+        // A pulse narrower than a square sits off zero: brought back.
+        y = y - (2.0 * w - 1.0)
+    } else if o.wave == TRIANGLE {
+        if t < 0.5 { y = 4.0 * t - 1.0 } else { y = 3.0 - 4.0 * t }
+    }
+    t = t + inc
+    if t >= 1.0 { t = t - floor(t) }
+    if t < 0.0 { t = t - floor(t) }
+    o.phase = t
+    return y
+}
+
+// ── Noise ────────────────────────────────────────────────────────────────
+
+struct DspNoise {
+    seed: long
+    kind: int
+    b0: float                        // pink's filter, brown's integrator
+    b1: float
+    b2: float
+    b3: float
+    b4: float
+    b5: float
+    b6: float
+    leak: float
+}
+
+noise_new(kind: int, seed: long, rate: int) -> *DspNoise {
+    n = heap.new(DspNoise)
+    n.kind = kind
+    n.seed = seed
+    r = rate
+    if r < 1 { r = 48000 }
+    n.leak = 1.0 - TAU * BROWN_CORNER / r as float
+    return n
+}
+
+noise_seed(n: *DspNoise, seed: long) {
+    n.seed = seed
+    n.b0 = 0.0
+    n.b1 = 0.0
+    n.b2 = 0.0
+    n.b3 = 0.0
+    n.b4 = 0.0
+    n.b5 = 0.0
+    n.b6 = 0.0
+}
+
+// A draw from -1 to 1: a 64-bit linear congruential stream, its top 31 bits
+// (ae3d.worldsound's, to the bit).
+white(n: *DspNoise) -> float {
+    n.seed = n.seed * (6364136223846793005 as long) + (1442695040888963407 as long)
+    bits = (n.seed >> 33) & (2147483647 as long)
+    return (bits as float) / 1073741824.0 - 1.0
+}
+
+// Paul Kellet's refined pink filter (music-dsp, 1999), its level about
+// white's.
+pink(n: *DspNoise) -> float {
+    w = white(n)
+    n.b0 = 0.99886 * n.b0 + w * 0.0555179
+    n.b1 = 0.99332 * n.b1 + w * 0.0750759
+    n.b2 = 0.96900 * n.b2 + w * 0.1538520
+    n.b3 = 0.86650 * n.b3 + w * 0.3104856
+    n.b4 = 0.55000 * n.b4 + w * 0.5329522
+    n.b5 = 0.0 - 0.7616 * n.b5 - w * 0.0168980
+    y = n.b0 + n.b1 + n.b2 + n.b3 + n.b4 + n.b5 + n.b6 + w * 0.5362
+    n.b6 = w * 0.115926
+    return y * 0.2
+}
+
+// White through a leaky integrator, its corner at BROWN_CORNER.
+brown(n: *DspNoise) -> float {
+    w = white(n)
+    n.b0 = n.b0 * n.leak + w * 0.02
+    return n.b0
+}
+
+noise_step(n: *DspNoise) -> float {
+    if n.kind == PINK { return pink(n) }
+    if n.kind == BROWN { return brown(n) }
+    return white(n)
+}
+
+// ── Filters ───────────────────────────────────────────────────────────
+
+struct DspOnePole {
+    y: float
+    a: float
+}
+
+// The coefficient of a one-pole low-pass with its corner at `hz`.
+onepole_coef(hz: float, rate: int) -> float {
+    if rate < 1 { return 1.0 }
+    a = 1.0 - exp(0.0 - TAU * hz / rate as float)
+    return core.clampf(a, 0.0, 1.0)
+}
+
+onepole_new(hz: float, rate: int) -> *DspOnePole {
+    p = heap.new(DspOnePole)
+    p.a = onepole_coef(hz, rate)
+    return p
+}
+
+onepole_set(p: *DspOnePole, hz: float, rate: int) { p.a = onepole_coef(hz, rate) }
+onepole_set_coef(p: *DspOnePole, a: float) { p.a = a }
+onepole_reset(p: *DspOnePole) { p.y = 0.0 }
+
+onepole_lowpass(p: *DspOnePole, x: float) -> float {
+    p.y = p.y + (x - p.y) * p.a
+    return p.y
+}
+
+onepole_highpass(p: *DspOnePole, x: float) -> float {
+    p.y = p.y + (x - p.y) * p.a
+    return x - p.y
+}
+
+struct DspBiquad {
+    kind: int
+    hz: float
+    q: float
+    db: float
+    rate: int
+    b0: float
+    b1: float
+    b2: float
+    a1: float
+    a2: float
+    z1: float
+    z2: float
+}
+
+biquad_new(kind: int, hz: float, q: float, db: float, rate: int) -> *DspBiquad {
+    f = heap.new(DspBiquad)
+    f.kind = kind
+    f.rate = rate
+    biquad_set(f, hz, q, db)
+    return f
+}
+
+// The coefficients for a corner (or centre) `hz`, a Q and, for a peak or a
+// shelf, a gain in dB: the Audio EQ Cookbook's, over a0.
+biquad_set(f: *DspBiquad, hz: float, q: float, db: float) {
+    f.hz = hz
+    f.q = q
+    f.db = db
+    nyquist = f.rate as float * 0.5
+    fc = core.clampf(hz, 1.0, nyquist * 0.98)
+    qq = q
+    if qq < 0.01 { qq = 0.01 }
+    w0 = TAU * fc / f.rate as float
+    cw = cos(w0)
+    sw = sin(w0)
+    alpha = sw / (2.0 * qq)
+    a = pow(10.0, db / 40.0)
+    b0 = 1.0
+    b1 = 0.0
+    b2 = 0.0
+    a0 = 1.0
+    a1 = 0.0
+    a2 = 0.0
+    k = f.kind
+    if k == LOWPASS {
+        b0 = (1.0 - cw) * 0.5
+        b1 = 1.0 - cw
+        b2 = b0
+        a0 = 1.0 + alpha
+        a1 = 0.0 - 2.0 * cw
+        a2 = 1.0 - alpha
+    } else if k == HIGHPASS {
+        b0 = (1.0 + cw) * 0.5
+        b1 = 0.0 - (1.0 + cw)
+        b2 = b0
+        a0 = 1.0 + alpha
+        a1 = 0.0 - 2.0 * cw
+        a2 = 1.0 - alpha
+    } else if k == BANDPASS {
+        b0 = alpha
+        b1 = 0.0
+        b2 = 0.0 - alpha
+        a0 = 1.0 + alpha
+        a1 = 0.0 - 2.0 * cw
+        a2 = 1.0 - alpha
+    } else if k == NOTCH {
+        b0 = 1.0
+        b1 = 0.0 - 2.0 * cw
+        b2 = 1.0
+        a0 = 1.0 + alpha
+        a1 = 0.0 - 2.0 * cw
+        a2 = 1.0 - alpha
+    } else if k == PEAK {
+        b0 = 1.0 + alpha * a
+        b1 = 0.0 - 2.0 * cw
+        b2 = 1.0 - alpha * a
+        a0 = 1.0 + alpha / a
+        a1 = 0.0 - 2.0 * cw
+        a2 = 1.0 - alpha / a
+    } else if k == LOWSHELF {
+        r = 2.0 * sqrt(a) * alpha
+        b0 = a * ((a + 1.0) - (a - 1.0) * cw + r)
+        b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cw)
+        b2 = a * ((a + 1.0) - (a - 1.0) * cw - r)
+        a0 = (a + 1.0) + (a - 1.0) * cw + r
+        a1 = 0.0 - 2.0 * ((a - 1.0) + (a + 1.0) * cw)
+        a2 = (a + 1.0) + (a - 1.0) * cw - r
+    } else if k == HIGHSHELF {
+        r = 2.0 * sqrt(a) * alpha
+        b0 = a * ((a + 1.0) + (a - 1.0) * cw + r)
+        b1 = 0.0 - 2.0 * a * ((a - 1.0) + (a + 1.0) * cw)
+        b2 = a * ((a + 1.0) + (a - 1.0) * cw - r)
+        a0 = (a + 1.0) - (a - 1.0) * cw + r
+        a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw)
+        a2 = (a + 1.0) - (a - 1.0) * cw - r
+    } else if k == ALLPASS {
+        b0 = 1.0 - alpha
+        b1 = 0.0 - 2.0 * cw
+        b2 = 1.0 + alpha
+        a0 = 1.0 + alpha
+        a1 = 0.0 - 2.0 * cw
+        a2 = 1.0 - alpha
+    }
+    f.b0 = b0 / a0
+    f.b1 = b1 / a0
+    f.b2 = b2 / a0
+    f.a1 = a1 / a0
+    f.a2 = a2 / a0
+}
+
+biquad_reset(f: *DspBiquad) {
+    f.z1 = 0.0
+    f.z2 = 0.0
+}
+
+// Transposed direct form II.
+biquad_step(f: *DspBiquad, x: float) -> float {
+    y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    if fabs(f.z1) < FLUSH { f.z1 = 0.0 }
+    if fabs(f.z2) < FLUSH { f.z2 = 0.0 }
+    return y
+}
+
+// |H| at `hz` from the filter's coefficients: (b0 + b1 z^-1 + b2 z^-2) /
+// (1 + a1 z^-1 + a2 z^-2) at z = e^(j w).
+biquad_response(f: *DspBiquad, hz: float) -> float {
+    return biquad_response_of(f.b0, f.b1, f.b2, f.a1, f.a2, hz, f.rate)
+}
+
+biquad_response_of(b0: float, b1: float, b2: float, a1: float, a2: float, hz: float, rate: int) -> float {
+    w = TAU * hz / rate as float
+    c1 = cos(w)
+    s1 = sin(w)
+    c2 = cos(2.0 * w)
+    s2 = sin(2.0 * w)
+    nr = b0 + b1 * c1 + b2 * c2
+    ni = 0.0 - b1 * s1 - b2 * s2
+    dr = 1.0 + a1 * c1 + a2 * c2
+    di = 0.0 - a1 * s1 - a2 * s2
+    den = dr * dr + di * di
+    if den <= 0.0 { return 0.0 }
+    return sqrt((nr * nr + ni * ni) / den)
+}
+
+// ── Envelopes and modulators ──────────────────────────────────────────
+
+// Attack, decay and release in seconds, sustain a level 0 to 1; straight
+// segments, each counted in samples so it ends on the sample it should
+// (seconds times the rate, rounded). The attack climbs from wherever the
+// level is at the gate at the attack's slope; the release falls from
+// wherever it is to zero in the release's time.
+struct DspAdsr {
+    attack: float
+    decay: float
+    sustain: float
+    release: float
+    rate: int
+    stage: int
+    level: float
+    step: float                      // the level a sample moves in this stage
+    left: int                        // samples left in this stage
+}
+
+adsr_new(attack: float, decay: float, sustain: float, release: float, rate: int) -> *DspAdsr {
+    e = heap.new(DspAdsr)
+    e.rate = rate
+    adsr_set(e, attack, decay, sustain, release)
+    return e
+}
+
+adsr_set(e: *DspAdsr, attack: float, decay: float, sustain: float, release: float) {
+    e.attack = attack
+    e.decay = decay
+    e.sustain = core.clampf(sustain, 0.0, 1.0)
+    e.release = release
+}
+
+samples_of(e: *DspAdsr, seconds: float) -> int {
+    n = (seconds * e.rate as float + 0.5) as int
+    if n < 1 { return 1 }
+    return n
+}
+
+adsr_on(e: *DspAdsr) {
+    e.stage = ATTACK
+    whole = samples_of(e, e.attack)
+    e.step = 1.0 / whole as float
+    e.left = ((1.0 - e.level) * whole as float + 0.999999) as int
+    if e.left < 1 { e.left = 1 }
+}
+
+adsr_off(e: *DspAdsr) {
+    if e.stage == IDLE { return }
+    e.stage = RELEASE
+    e.left = samples_of(e, e.release)
+    e.step = e.level / e.left as float
+}
+
+adsr_step(e: *DspAdsr) -> float {
+    s = e.stage
+    if s == ATTACK {
+        e.level = e.level + e.step
+        e.left = e.left - 1
+        if e.left <= 0 || e.level >= 1.0 {
+            e.level = 1.0
+            e.stage = DECAY
+            e.left = samples_of(e, e.decay)
+            e.step = (1.0 - e.sustain) / e.left as float
+        }
+    } else if s == DECAY {
+        e.level = e.level - e.step
+        e.left = e.left - 1
+        if e.left <= 0 || e.level <= e.sustain {
+            e.level = e.sustain
+            e.stage = SUSTAIN
+        }
+    } else if s == SUSTAIN {
+        e.level = e.sustain
+    } else if s == RELEASE {
+        e.level = e.level - e.step
+        e.left = e.left - 1
+        if e.left <= 0 || e.level <= 0.0 {
+            e.level = 0.0
+            e.stage = IDLE
+        }
+    }
+    return e.level
+}
+
+adsr_level(e: *DspAdsr) -> float { return e.level }
+adsr_stage(e: *DspAdsr) -> int { return e.stage }
+adsr_idle(e: *DspAdsr) -> bool { return e.stage == IDLE }
+
+// A low-frequency oscillator, -1 to 1.
+struct DspLfo {
+    wave: int
+    phase: float
+    inc: float
+    held: float
+    noise: ptr                       // *DspNoise, for sample-and-hold
+}
+
+lfo_new(wave: int, hz: float, rate: int, seed: long) -> *DspLfo {
+    l = heap.new(DspLfo)
+    l.wave = wave
+    lfo_set_rate(l, hz, rate)
+    l.noise = noise_new(WHITE, seed, rate) as ptr
+    l.held = white(l.noise as *DspNoise)
+    return l
+}
+
+lfo_set_rate(l: *DspLfo, hz: float, rate: int) {
+    if rate > 0 { l.inc = hz / rate as float }
+}
+
+lfo_step(l: *DspLfo) -> float {
+    t = l.phase
+    y = 0.0
+    w = l.wave
+    if w == SINE {
+        y = sin(TAU * t)
+    } else if w == TRIANGLE {
+        if t < 0.25 { y = 4.0 * t } else if t < 0.75 { y = 2.0 - 4.0 * t } else { y = 4.0 * t - 4.0 }
+    } else if w == SQUARE {
+        if t < 0.5 { y = 1.0 } else { y = 0.0 - 1.0 }
+    } else if w == SAW {
+        y = 2.0 * t - 1.0
+    } else {
+        y = l.held
+    }
+    t = t + l.inc
+    if t >= 1.0 {
+        t = t - floor(t)
+        if w == S_HOLD { l.held = white(l.noise as *DspNoise) }
+    }
+    l.phase = t
+    return y
+}
+
+// A value from `from` to `to` over `seconds`, straight or exponential (equal
+// ratios in equal times: a pitch sweep heard as even), then held.
+struct DspRamp {
+    from: float
+    to: float
+    curve: int
+    left: int
+    total: int
+    value: float
+    done: bool
+}
+
+ramp_new(from: float, to: float, seconds: float, curve: int, rate: int) -> *DspRamp {
+    r = heap.new(DspRamp)
+    r.from = from
+    r.to = to
+    r.curve = curve
+    r.total = (seconds * rate as float) as int
+    if r.total < 1 { r.total = 1 }
+    r.value = from
+    r.done = true
+    return r
+}
+
+ramp_start(r: *DspRamp) {
+    r.left = r.total
+    r.value = r.from
+    r.done = false
+}
+
+ramp_step(r: *DspRamp) -> float {
+    if r.done { return r.value }
+    k = 1.0 - (r.left as float) / (r.total as float)
+    if r.curve == EXPONENTIAL && r.from > 0.0 && r.to > 0.0 {
+        r.value = r.from * pow(r.to / r.from, k)
+    } else {
+        r.value = r.from + (r.to - r.from) * k
+    }
+    r.left = r.left - 1
+    if r.left < 0 {
+        r.done = true
+        r.value = r.to
+    }
+    return r.value
+}
+
+ramp_done(r: *DspRamp) -> bool { return r.done }
+
+// ── Delay ────────────────────────────────────────────────────────────────
+
+struct DspDelay {
+    buf: ptr                         // float[size]
+    size: int
+    at: int
+    rate: int
+    time: DspSmooth                     // seconds, glided
+    feedback: float
+    mix: float                       // the echoes' share out, 0 dry to 1 wet
+    damp: ptr                        // *DspOnePole in the feedback path
+}
+
+// A delay of up to `most` seconds.
+delay_new(most: float, rate: int) -> *DspDelay {
+    d = heap.new(DspDelay)
+    d.rate = rate
+    d.size = (most * rate as float) as int + 4
+    d.buf = calloc(d.size, 8)
+    d.time = DspSmooth { value: 0.25, target: 0.25, coef: smooth_coef(0.05, rate) }
+    d.feedback = 0.35
+    d.mix = 0.3
+    d.damp = onepole_new(6000.0, rate) as ptr
+    return d
+}
+
+delay_free(d: *DspDelay) {
+    if d == null { return }
+    free(d.buf)
+    free(d.damp)
+    free(d as ptr)
+}
+
+delay_clear(d: *DspDelay) {
+    i = 0
+    b = d.buf as float[]
+    while i < d.size {
+        b[i] = 0.0
+        i = i + 1
+    }
+    onepole_reset(d.damp as *DspOnePole)
+}
+
+// `seconds` between echoes (glided), each `feedback` of the last, through a
+// low-pass at `damp_hz` (none at half the rate or over); `mix` of them out.
+delay_set(d: *DspDelay, seconds: float, feedback: float, mix: float, damp_hz: float) {
+    most = (d.size - 3) as float / d.rate as float
+    d.time.target = core.clampf(seconds, 1.0 / d.rate as float, most)
+    d.feedback = core.clampf(feedback, 0.0, 0.98)
+    d.mix = core.clampf(mix, 0.0, 1.0)
+    // At half the rate or over: no damping, each echo the last's share.
+    if damp_hz >= d.rate as float * 0.5 {
+        onepole_set_coef(d.damp as *DspOnePole, 1.0)
+    } else {
+        onepole_set(d.damp as *DspOnePole, damp_hz, d.rate)
+    }
+}
+
+delay_step(d: *DspDelay, x: float) -> float {
+    d.time.value = d.time.value + (d.time.target - d.time.value) * d.time.coef
+    back = d.time.value * d.rate as float
+    whole = floor(back)
+    frac = back - whole
+    b = d.buf as float[]
+    i = d.at - whole as int
+    if i < 0 { i = i + d.size }
+    j = i - 1
+    if j < 0 { j = j + d.size }
+    echo = b[i] + (b[j] - b[i]) * frac
+    fed = onepole_lowpass(d.damp as *DspOnePole, echo) * d.feedback
+    v = x + fed
+    if fabs(v) < FLUSH { v = 0.0 }
+    b[d.at] = v
+    d.at = d.at + 1
+    if d.at >= d.size { d.at = 0 }
+    return x * (1.0 - d.mix) + echo * d.mix
+}
+
+// ── Reverb ───────────────────────────────────────────────────────────────
+
+const COMBS = 8
+const ALLPASSES = 4
+const SPREAD = 23
+
+struct DspReverb {
+    rate: int
+    bufs: ptr                        // ptr[(COMBS + ALLPASSES) * 2]: float[] each
+    sizes: ptr                       // int[(COMBS + ALLPASSES) * 2] as float[]
+    at: ptr                          // as float[]
+    store: ptr                       // float[COMBS * 2]: each comb's low-pass
+    room: float
+    damp: float
+    wet: float
+    dry: float
+    width: float
+    feedback: float
+    damp1: float
+    damp2: float
+    wet1: float
+    wet2: float
+    out_l: float
+    out_r: float
+}
+
+reverb_new(rate: int) -> *DspReverb {
+    r = heap.new(DspReverb)
+    r.rate = rate
+    total = (COMBS + ALLPASSES) * 2
+    r.bufs = calloc(total, 8)
+    r.sizes = calloc(total, 8)
+    r.at = calloc(total, 8)
+    r.store = calloc(COMBS * 2, 8)
+    scale = rate as float / 44100.0
+    k = 0
+    while k < total {
+        side = k / (COMBS + ALLPASSES)
+        unit = k - side * (COMBS + ALLPASSES)
+        tuning = 0
+        if unit < COMBS { tuning = comb_tuning(unit) } else { tuning = allpass_tuning(unit - COMBS) }
+        n = ((tuning + side * SPREAD) as float * scale) as int
+        if n < 1 { n = 1 }
+        (r.sizes as float[])[k] = n as float
+        (r.bufs as ptr[])[k] = calloc(n, 8)
+        k = k + 1
+    }
+    reverb_set(r, 0.5, 0.5, 0.33, 1.0, 1.0)
+    return r
+}
+
+comb_tuning(i: int) -> int {
+    if i == 0 { return 1116 }
+    if i == 1 { return 1188 }
+    if i == 2 { return 1277 }
+    if i == 3 { return 1356 }
+    if i == 4 { return 1422 }
+    if i == 5 { return 1491 }
+    if i == 6 { return 1557 }
+    return 1617
+}
+
+allpass_tuning(i: int) -> int {
+    if i == 0 { return 556 }
+    if i == 1 { return 441 }
+    if i == 2 { return 341 }
+    return 225
+}
+
+reverb_free(r: *DspReverb) {
+    if r == null { return }
+    k = 0
+    while k < (COMBS + ALLPASSES) * 2 {
+        free((r.bufs as ptr[])[k])
+        k = k + 1
+    }
+    free(r.bufs)
+    free(r.sizes)
+    free(r.at)
+    free(r.store)
+    free(r as ptr)
+}
+
+reverb_clear(r: *DspReverb) {
+    k = 0
+    while k < (COMBS + ALLPASSES) * 2 {
+        b = (r.bufs as ptr[])[k] as float[]
+        n = (r.sizes as float[])[k] as int
+        i = 0
+        while i < n {
+            b[i] = 0.0
+            i = i + 1
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < COMBS * 2 {
+        (r.store as float[])[k] = 0.0
+        k = k + 1
+    }
+}
+
+// Freeverb's controls: `room` 0 to 1 (how long the tail), `damp` 0 to 1
+// (how fast its highs die), `wet` and `dry` levels, `width` 0 (mono) to 1.
+reverb_set(r: *DspReverb, room: float, damp: float, wet: float, dry: float, width: float) {
+    r.room = core.clampf(room, 0.0, 1.0)
+    r.damp = core.clampf(damp, 0.0, 1.0)
+    r.wet = wet
+    r.dry = dry
+    r.width = core.clampf(width, 0.0, 1.0)
+    r.feedback = r.room * 0.28 + 0.7
+    r.damp1 = r.damp * 0.4
+    r.damp2 = 1.0 - r.damp1
+    w = r.wet * 3.0
+    r.wet1 = w * (r.width * 0.5 + 0.5)
+    r.wet2 = w * ((1.0 - r.width) * 0.5)
+}
+
+// One stereo frame in; the frame out is read with reverb_out_left/right.
+reverb_step(r: *DspReverb, left: float, right: float) {
+    input = (left + right) * 0.015
+    sizes = r.sizes as float[]
+    at = r.at as float[]
+    bufs = r.bufs as ptr[]
+    store = r.store as float[]
+    side = 0
+    while side < 2 {
+        acc = 0.0
+        base = side * (COMBS + ALLPASSES)
+        c = 0
+        while c < COMBS {
+            k = base + c
+            b = bufs[k] as float[]
+            i = at[k] as int
+            y = b[i]
+            s = y * r.damp2 + store[side * COMBS + c] * r.damp1
+            if fabs(s) < FLUSH { s = 0.0 }
+            store[side * COMBS + c] = s
+            b[i] = input + s * r.feedback
+            i = i + 1
+            if i >= sizes[k] as int { i = 0 }
+            at[k] = i as float
+            acc = acc + y
+            c = c + 1
+        }
+        a = 0
+        while a < ALLPASSES {
+            k = base + COMBS + a
+            b = bufs[k] as float[]
+            i = at[k] as int
+            held = b[i]
+            out = held - acc
+            v = acc + held * 0.5
+            if fabs(v) < FLUSH { v = 0.0 }
+            b[i] = v
+            i = i + 1
+            if i >= sizes[k] as int { i = 0 }
+            at[k] = i as float
+            acc = out
+            a = a + 1
+        }
+        if side == 0 { r.out_l = acc } else { r.out_r = acc }
+        side = side + 1
+    }
+    wl = r.out_l
+    wr = r.out_r
+    r.out_l = wl * r.wet1 + wr * r.wet2 + left * r.dry
+    r.out_r = wr * r.wet1 + wl * r.wet2 + right * r.dry
+}
+
+reverb_out_left(r: *DspReverb) -> float { return r.out_l }
+reverb_out_right(r: *DspReverb) -> float { return r.out_r }
+
+// ── Dynamics ──────────────────────────────────────────────────────────
+
+struct DspComp {
+    threshold: float                 // dB
+    ratio: float
+    knee: float                      // dB, the soft knee's width
+    makeup: float                    // dB
+    att: float                       // the follower's coefficients
+    rel: float
+    env: float                       // the peak followed, linear
+    reduction: float                 // dB taken off at the last sample (<= 0)
+    rate: int
+}
+
+comp_new(threshold: float, ratio: float, attack: float, release: float, knee: float, makeup: float, rate: int) -> *DspComp {
+    c = heap.new(DspComp)
+    c.rate = rate
+    comp_set(c, threshold, ratio, attack, release, knee, makeup)
+    return c
+}
+
+// No sample out above `ceiling` dB, its gain let back over `release` s.
+limiter_new(ceiling: float, release: float, rate: int) -> *DspComp {
+    return comp_new(ceiling, 0.0, 0.0, release, 0.0, 0.0, rate)
+}
+
+follower(seconds: float, rate: int) -> float {
+    if seconds <= 0.0 || rate < 1 { return 0.0 }
+    return exp(0.0 - 1.0 / (seconds * rate as float))
+}
+
+// A ratio of 0 is infinite: a limiter.
+comp_set(c: *DspComp, threshold: float, ratio: float, attack: float, release: float, knee: float, makeup: float) {
+    c.threshold = threshold
+    c.ratio = ratio
+    c.knee = knee
+    if c.knee < 0.0 { c.knee = 0.0 }
+    c.makeup = makeup
+    c.att = follower(attack, c.rate)
+    c.rel = follower(release, c.rate)
+}
+
+// The level out for a level in, both dB: the static curve.
+comp_static_db(c: *DspComp, x: float) -> float {
+    slope = 0.0
+    if c.ratio > 0.0 { slope = 1.0 / c.ratio }
+    over = x - c.threshold
+    w = c.knee
+    if w > 0.0 && 2.0 * fabs(over) <= w {
+        u = over + w * 0.5
+        return x + (slope - 1.0) * u * u / (2.0 * w)
+    }
+    if over <= 0.0 { return x }
+    return c.threshold + over * slope
+}
+
+db_of(x: float) -> float {
+    if x < 0.000000001 { return 0.0 - 180.0 }
+    return 20.0 * log10(x)
+}
+
+gain_of(db: float) -> float { return pow(10.0, db / 20.0) }
+
+// The gain to multiply this sample by, from `level` (the larger of a
+// stereo pair's magnitudes, or one sample's).
+comp_step_gain(c: *DspComp, level: float) -> float {
+    x = fabs(level)
+    if x > c.env {
+        c.env = c.att * c.env + (1.0 - c.att) * x
+    } else {
+        c.env = c.rel * c.env + (1.0 - c.rel) * x
+    }
+    if c.env < FLUSH { c.env = 0.0 }
+    xd = db_of(c.env)
+    if xd < c.threshold - c.knee * 0.5 {
+        c.reduction = 0.0
+        if c.makeup == 0.0 { return 1.0 }
+        return gain_of(c.makeup)
+    }
+    c.reduction = comp_static_db(c, xd) - xd
+    return gain_of(c.reduction + c.makeup)
+}
+
+comp_gain_db(c: *DspComp) -> float { return c.reduction + c.makeup }
+comp_reduction_db(c: *DspComp) -> float { return c.reduction }
+
+// ── Waveshaper ────────────────────────────────────────────────────────
+
+struct DspShaper {
+    kind: int
+    drive: float
+    mix: float
+    norm: float
+}
+
+shaper_new(kind: int, drive: float, mix: float) -> *DspShaper {
+    s = heap.new(DspShaper)
+    s.kind = kind
+    s.drive = drive
+    if s.drive < 0.01 { s.drive = 0.01 }
+    s.mix = core.clampf(mix, 0.0, 1.0)
+    s.norm = 1.0 / tanh(s.drive)
+    return s
+}
+
+// The curve alone: `x` driven by `drive`.
+shape(kind: int, x: float, drive: float, norm: float) -> float {
+    v = x * drive
+    if kind == HARD { return core.clampf(v, 0.0 - 1.0, 1.0) }
+    if kind == FOLD {
+        // Folded back at 1 and -1, as often as it takes.
+        t = (v + 1.0) * 0.25
+        t = t - floor(t)
+        if t < 0.5 { return 4.0 * t - 1.0 }
+        return 3.0 - 4.0 * t
+    }
+    return tanh(v) * norm
+}
+
+shaper_step(s: *DspShaper, x: float) -> float {
+    y = shape(s.kind, x, s.drive, s.norm)
+    return x + (y - x) * s.mix
+}
+
+// ── Pan and the world ─────────────────────────────────────────────────
+
+// Equal power: -1 all left, 1 all right, each side cos(pi/4) at 0.
+pan_left(p: float) -> float { return cos((core.clampf(p, 0.0 - 1.0, 1.0) + 1.0) * PI * 0.25) }
+pan_right(p: float) -> float { return sin((core.clampf(p, 0.0 - 1.0, 1.0) + 1.0) * PI * 0.25) }
+
+// Full within `min_distance`, then min / d, held at its value at
+// `max_distance` beyond it: the physical falloff (Unity's logarithmic
+// rolloff), ae3d.audio's.
+distance_gain(d: float, min_distance: float, max_distance: float) -> float {
+    reach = d
+    if reach < min_distance { reach = min_distance }
+    if reach > max_distance { reach = max_distance }
+    return min_distance / reach
+}
+
+// The pan of a sound `offset` from the listener (`d` its length, > 0)
+// across the listener's `right`: hard left at 90 degrees to the left,
+// centred ahead and behind.
+spatial_pan(offset: Vec3, d: float, right: Vec3) -> float {
+    towards = core.v3_mul(offset, 1.0 / d)
+    p = core.v3_dot(towards, core.v3_normalize(right))
+    if p > 1.0 { p = 1.0 }
+    if p < 0.0 - 1.0 { p = 0.0 - 1.0 }
+    return p
+}
+
+// The pitch ratio of a source heard moving: `vl` and `vs` the listener's
+// and the source's velocities along the line from the source to the
+// listener, `c` the speed of sound, `amount` 0 (none) to 1 (physical):
+// f' / f = (c - vl) / (c - vs), held within DOPPLER_LOW and DOPPLER_HIGH.
+doppler_ratio(vl: float, vs: float, c: float, amount: float) -> float {
+    denominator = c - vs
+    if denominator < 1.0 { denominator = 1.0 }
+    physical = (c - vl) / denominator
+    shift = 1.0 + (physical - 1.0) * amount
+    if shift < DOPPLER_LOW { shift = DOPPLER_LOW }
+    if shift > DOPPLER_HIGH { shift = DOPPLER_HIGH }
+    return shift
+}
+
+// The corner of a low-pass standing for the air over `d` metres: none
+// within AIR_NEAR, then 20 kHz falling as AIR_METRES / (AIR_METRES + d -
+// AIR_NEAR) -- 10 kHz at 45 m, 4 kHz at 165 m -- `amount` 0 (none) to 1.
+// A game's ear, not ISO 9613's air: the highs a far sound loses, enough to
+// hear it as far.
+air_cutoff(d: float, amount: float) -> float {
+    past = d - AIR_NEAR
+    if past <= 0.0 || amount <= 0.0 { return 20000.0 }
+    k = AIR_METRES / (AIR_METRES + past * amount)
+    return 20000.0 * k
+}
+
+// ── Measures ──────────────────────────────────────────────────────────
+
+undenormal(x: float) -> float {
+    if fabs(x) < FLUSH { return 0.0 }
+    return x
+}
+
+// The amplitude of the component at `hz` in `n` samples of float[] from
+// `at` (Goertzel's recurrence, no window): a sine of amplitude A at a
+// frequency a whole number of cycles fits reads A.
+goertzel(x: ptr, at: int, n: int, hz: float, rate: int) -> float {
+    v = x as float[]
+    w = TAU * hz / rate as float
+    c = 2.0 * cos(w)
+    s1 = 0.0
+    s2 = 0.0
+    i = 0
+    while i < n {
+        s0 = v[at + i] + c * s1 - s2
+        s2 = s1
+        s1 = s0
+        i = i + 1
+    }
+    power = s1 * s1 + s2 * s2 - c * s1 * s2
+    if power < 0.0 { power = 0.0 }
+    return 2.0 * sqrt(power) / n as float
+}
+
+goertzel_f32(x: ptr, at: int, n: int, hz: float, rate: int, stride: int) -> float {
+    v = x as f32[]
+    w = TAU * hz / rate as float
+    c = 2.0 * cos(w)
+    s1 = 0.0
+    s2 = 0.0
+    i = 0
+    while i < n {
+        s0 = (v[(at + i) * stride] as float) + c * s1 - s2
+        s2 = s1
+        s1 = s0
+        i = i + 1
+    }
+    power = s1 * s1 + s2 * s2 - c * s1 * s2
+    if power < 0.0 { power = 0.0 }
+    return 2.0 * sqrt(power) / n as float
+}
+
+rms(x: ptr, at: int, n: int) -> float {
+    if n < 1 { return 0.0 }
+    v = x as float[]
+    e = 0.0
+    i = 0
+    while i < n {
+        e = e + v[at + i] * v[at + i]
+        i = i + 1
+    }
+    return sqrt(e / n as float)
+}
+
+// Over every `stride`th f32 from `at` (a channel of interleaved frames).
+rms_f32(x: ptr, at: int, n: int, stride: int) -> float {
+    if n < 1 { return 0.0 }
+    v = x as f32[]
+    e = 0.0
+    i = 0
+    while i < n {
+        s = v[(at + i) * stride] as float
+        e = e + s * s
+        i = i + 1
+    }
+    return sqrt(e / n as float)
+}
+
+peak_f32(x: ptr, at: int, n: int, stride: int) -> float {
+    v = x as f32[]
+    most = 0.0
+    i = 0
+    while i < n {
+        s = fabs(v[(at + i) * stride] as float)
+        if s > most { most = s }
+        i = i + 1
+    }
+    return most
+}
+
+// Rising zero crossings: a periodic sound's cycles.
+zero_crossings_f32(x: ptr, at: int, n: int, stride: int) -> int {
+    v = x as f32[]
+    count = 0
+    i = 1
+    while i < n {
+        a = v[(at + i - 1) * stride] as float
+        b = v[(at + i) * stride] as float
+        if a < 0.0 && b >= 0.0 { count = count + 1 }
+        i = i + 1
+    }
+    return count
+}
+
+// Samples that are not finite or are denormal (non-zero under 1e-30).
+count_bad_f32(x: ptr, n: int) -> int {
+    v = x as f32[]
+    bad = 0
+    i = 0
+    while i < n {
+        s = v[i] as float
+        if s != s { bad = bad + 1 }
+        else if s > 1.0e30 || s < 0.0 - 1.0e30 { bad = bad + 1 }
+        else if s != 0.0 && fabs(s) < 1.0e-30 { bad = bad + 1 }
+        i = i + 1
+    }
+    return bad
+}
+
+// An in-place radix-2 FFT of `n` (a power of two) complex values, re and im
+// float[]s.
+fft(re: ptr, im: ptr, n: int) {
+    xr = re as float[]
+    xi = im as float[]
+    j = 0
+    i = 1
+    while i < n {
+        bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            t = xr[i]
+            xr[i] = xr[j]
+            xr[j] = t
+            t = xi[i]
+            xi[i] = xi[j]
+            xi[j] = t
+        }
+        i = i + 1
+    }
+    len = 2
+    while len <= n {
+        ang = 0.0 - TAU / len as float
+        wr = cos(ang)
+        wi = sin(ang)
+        s = 0
+        while s < n {
+            cr = 1.0
+            ci = 0.0
+            k = 0
+            half = len / 2
+            while k < half {
+                a = s + k
+                b = a + half
+                tr = xr[b] * cr - xi[b] * ci
+                ti = xr[b] * ci + xi[b] * cr
+                xr[b] = xr[a] - tr
+                xi[b] = xi[a] - ti
+                xr[a] = xr[a] + tr
+                xi[a] = xi[a] + ti
+                nr = cr * wr - ci * wi
+                ci = cr * wi + ci * wr
+                cr = nr
+                k = k + 1
+            }
+            s = s + len
+        }
+        len = len * 2
+    }
+}
+
+// The mean power per FFT bin from `lo` to `hi` Hz of `frames` f32 samples,
+// averaged over Hann-windowed segments of `n` (a power of two) -- Welch's
+// method -- for a spectrum's slope.
+band_power(x: ptr, frames: int, rate: int, n: int, lo: float, hi: float) -> float {
+    re = calloc(n, 8)
+    im = calloc(n, 8)
+    xr = re as float[]
+    xi = im as float[]
+    v = x as f32[]
+    total = 0.0
+    count = 0
+    at = 0
+    while at + n <= frames {
+        i = 0
+        while i < n {
+            w = 0.5 - 0.5 * cos(TAU * i as float / n as float)
+            xr[i] = (v[at + i] as float) * w
+            xi[i] = 0.0
+            i = i + 1
+        }
+        fft(re, im, n)
+        k = (lo * n as float / rate as float) as int
+        last = (hi * n as float / rate as float) as int
+        if k < 1 { k = 1 }
+        while k <= last && k < n / 2 {
+            total = total + xr[k] * xr[k] + xi[k] * xi[k]
+            count = count + 1
+            k = k + 1
+        }
+        at = at + n
+    }
+    free(re)
+    free(im)
+    if count == 0 { return 0.0 }
+    return total / count as float
+}
