@@ -257,6 +257,35 @@ in_pool() {
 
 build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     target="$(basename "$1" .ae)"
+    # Against the engine built once as a library (engine_library), where the
+    # suite can be: a second or so, where build.sh compiles the engine into
+    # it again. A suite that cannot be falls back to build.sh below, the
+    # library's attempt left in its .lib.log. What keeps a suite off it:
+    #   aephysics.* or contrib.* of its own: the library carries a copy of
+    #     each, and the suite would compile in another, two sets of state
+    #     with one handed the other's bodies or loader (the vehicle suites
+    #     died in the library's vehicle_step on the suite's aephysics world);
+    #   `// ci: optimised`: a suite timed against a budget, built as the
+    #     engine ships, its calls into the engine inlined;
+    #   a script it loads, which links the engine library build.sh makes.
+    # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
+    # built while the suites that cannot use it are, which go first: a suite
+    # that can waits here for it, and builds from source if it did not build.
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1"; then
+        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
+    fi
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1" &&
+       [ "$(cut -d' ' -f1 "$AE3D_CI_LIB_DIR/state")" = built ]; then
+        lib_out="$PWD/build/$target"
+        lib_started=$SECONDS
+        if (cd "$AE3D_CI_LIB_DIR/consumer" && ae build --lib "$AE3D_CI_LIB_DIR" "$1" -o "$lib_out") \
+               >"$BUILD_DIR/$target.lib.log" 2>&1; then
+            cp "$BUILD_DIR/$target.lib.log" "$BUILD_DIR/$target.log"
+            echo "built: build/$target against libae3d ($((SECONDS - lib_started)) s)" >>"$BUILD_DIR/$target.log"
+            echo 0 >"$BUILD_DIR/$target.status"
+            return 0
+        fi
+    fi
     # A suite that times its own code against a budget, or an example whose
     # start-up builds its world on the CPU, says so and is built as the
     # engine ships; the rest take SUITE_CFLAGS (see the suites).
@@ -283,6 +312,7 @@ build_together() {   # build_together <source> [<source>...]
 build_costs() {
     cat "$BUILD_DIR"/*.log 2>/dev/null | awk -v wall="$1" -v jobs="$JOBS" '
         /^aetherc: from the cache$/ { cached++ }
+        /^built: .* against libae3d \([0-9]+ s\)$/ { lib++; libsecs += $(NF-1) }
         /^built: .*\(aetherc [0-9]+ s, cc [0-9]+ s, link [0-9]+ s\)$/ {
             n++; a += $(NF-7); c += $(NF-4); l += $(NF-1)
             name = $2; sub(/.*\//, "", name)
@@ -291,6 +321,7 @@ build_costs() {
         }
         END {
             if (n) printf "        built %d in %d s, %d at a time: aetherc %d s (%d from its cache), cc %d s, link %d s in all\n", n, wall, jobs, a, cached, c, l
+            if (lib) printf "        and %d against libae3d, %d s in all\n", lib, libsecs
         }' 2>"$BUILD_DIR/costs"
     if [ -s "$BUILD_DIR/costs" ]; then
         printf '        slowest:'
@@ -771,8 +802,98 @@ run_suite() {   # run_suite <name> <backends>
     fi
 }
 
+# The engine once, as one library its suites link (Aether 0.981's package
+# libraries, whose structs are named by module so two of a name can share
+# one), where build.sh compiles it into every suite again: about 92 of its
+# 160 modules a suite, 14 to 32 s each on macOS, against a second or so
+# linking. The library builds in about a minute. On Linux and macOS; the
+# Windows leg builds every suite from source as before, and so does a run
+# with AE3D_CI_LIB=0. A library that will not build is said, and the suites
+# build from source: slower, not wrong.
+#
+# What the library cannot carry yet -- a function that returns a tuple or
+# takes a slice or a distinct type -- is left out of what a suite sees, so a
+# suite that calls one does not build against it and falls back (build_one).
+# The consumer directory has the tests and examples a suite imports by path
+# but not src/, which would otherwise come first and compile the engine in.
+#
+# It builds in the background, beside the suites that cannot use it (build_one
+# takes those first): one aetherc and one cc over the whole engine, 297 s on a
+# four-core Linux runner, where the cores built nothing else while it did.
+# `state` in its directory says how it went once it has: `built <s> <left
+# out>` or `failed <s>`.
+AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open'
+engine_library_start() {
+    AE3D_CI_LIB_DIR=""
+    [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0
+    case "$(uname -s)" in
+        Linux)  lib_ext=so ;;
+        Darwin) lib_ext=dylib ;;
+        *)      return 0 ;;
+    esac
+    AE3D_CI_LIB_DIR="${TMPDIR:-/tmp}/ae3d_lib"
+    rm -rf "$AE3D_CI_LIB_DIR"
+    mkdir -p "$AE3D_CI_LIB_DIR/consumer"
+    engine_library "$AE3D_CI_LIB_DIR" "$lib_ext" &
+    lib_pid=$!
+}
+
+engine_library_said() {   # after the suites' builds: how the library went
+    [ -n "${AE3D_CI_LIB_DIR:-}" ] || return 0
+    wait "$lib_pid" 2>/dev/null || true
+    read -r lib_how lib_secs lib_left <"$AE3D_CI_LIB_DIR/state"
+    if [ "$lib_how" = built ]; then
+        echo "        libae3d built in $lib_secs s beside them, $lib_left of its functions left out of it"
+    else
+        echo "        libae3d did not build ($lib_secs s); every suite built from source:"
+        grep -E "^error|error:" "$AE3D_CI_LIB_DIR/build.log" | head -5 | sed 's/^/          /'
+    fi
+}
+
+engine_library() {   # engine_library <dir> <ext>
+    lib_dir="$1"
+    lib_started=$SECONDS
+    if ! ae build --emit=lib --package ae3d --shared-runtime --with=fs,net,os,extern --lib src \
+            -o "$lib_dir/libae3d.$2" >"$lib_dir/build.log" 2>&1; then
+        echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
+        mv "$lib_dir/state.part" "$lib_dir/state"
+        return 0
+    fi
+    ln -s "$ROOT/tests" "$lib_dir/consumer/tests"
+    ln -s "$ROOT/examples" "$lib_dir/consumer/examples"
+    # -O0 as build.sh compiles a suite's own C (SUITE_CFLAGS); the engine in
+    # the library is optimised. At ae build's -O2, GCC's range analysis read
+    # test_engine_voice's sample buffers as possibly 2^64 bytes long
+    # (-Walloc-size-larger-than), and a warning fails a suite here.
+    cat >"$lib_dir/consumer/aether.toml" <<EOF
+[package]
+name = "ae3d-suites"
+
+[dependencies]
+"github.com/aether-lang-dev/aephysics" = "0.1.0"
+
+[patch]
+"github.com/aether-lang-dev/aephysics" = "$ROOT/deps/aephysics"
+
+[build]
+cflags = "-ffp-contract=off -O0"
+EOF
+    echo "built $((SECONDS - lib_started)) $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log")" \
+        >"$lib_dir/state.part"
+    mv "$lib_dir/state.part" "$lib_dir/state"
+}
+
 step "test suites"
 SUITES="$(suite_sources)"
+engine_library_start
+export AE3D_CI_LIB_DIR AE3D_CI_LIB_OFF
+# Built in this order: the suites the library cannot take first, while it
+# builds, then the ones it can. Run in SUITES' order as before.
+SUITES_BUILT="$SUITES"
+if [ -n "$AE3D_CI_LIB_DIR" ]; then
+    SUITES_BUILT="$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" && echo "$s"; done)
+$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" || echo "$s"; done)"
+fi
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
     drawn="$(AE3D_CI_GPU=1 suite_sources | wc -l)"
     drawn=$((drawn - $(printf '%s\n' $SUITES | wc -l)))
@@ -783,8 +904,9 @@ fi
 # time but for the few marked `// ci: optimised` (#511). test_motion's
 # compiles in 4 s for 16, and runs in the same 5.4 s.
 export SUITE_CFLAGS=-O0
-build_together $SUITES
-unset SUITE_CFLAGS
+build_together $SUITES_BUILT
+engine_library_said
+unset SUITE_CFLAGS AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/runs"
 runs_started=$SECONDS
 for suite in $SUITES; do
