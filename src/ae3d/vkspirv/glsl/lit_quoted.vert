@@ -79,6 +79,29 @@ struct Skin {
     int base;
     int prev_base;
 };
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    vec3 shadow_direction;
+    float cloud_cover;
+    vec3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    int sun_rays;
+    vec4 wind;
+    vec4 wind_clock;
+    vec4 wind_drift;
+    vec4 cloud_shadow;
+    vec4 cloud_drift;
+};
 struct DrawMaterial {
     vec3 diffuse;
     vec3 specular;
@@ -122,29 +145,6 @@ struct DrawMaterial {
     vec4 parallax_steps;
     vec4 diffuse_transmission;
     float porosity;
-};
-struct WorldState {
-    WorldLight lights[16];
-    int light_count;
-    vec3 shadow_direction;
-    float cloud_cover;
-    vec3 cloud_sun;
-    float time;
-    float wetness;
-    float normal_strength;
-    float occlusion_strength;
-    int gi_off;
-    int rays;
-    float sun_angle;
-    float ray_occlusion;
-    float ray_occlusion_strength;
-    float ray_lamp_radius;
-    int sun_rays;
-    vec4 wind;
-    vec4 wind_clock;
-    vec4 wind_drift;
-    vec4 cloud_shadow;
-    vec4 cloud_drift;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
@@ -200,6 +200,20 @@ struct Blade {
     vec3 tint;
 };
 
+struct HookVertex {
+    vec3 position;
+    vec3 normal;
+    vec2 uv;
+    vec3 colour;
+    vec4 paint;
+    vec3 local;
+    vec3 origin;
+    vec4 extras;
+    vec3 eye;
+    float time;
+    vec4 wind;
+};
+
 float ae3d_shaders_lit_clip_joint_on(float joint) {
     int j = int((joint + 0.5));
     int w = j >> 5;
@@ -230,6 +244,21 @@ mat4 ae3d_shaders_lit_prev_bone(float joint) {
 
 mat4 ae3d_shaders_lit_skin_prev_of() {
     return ((((inWeights.x * ae3d_shaders_lit_prev_bone(inJoints.x)) + (inWeights.y * ae3d_shaders_lit_prev_bone(inJoints.y))) + (inWeights.z * ae3d_shaders_lit_prev_bone(inJoints.z))) + (inWeights.w * ae3d_shaders_lit_prev_bone(inJoints.w)));
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+    if (draw.instanced != 0 && draw.points != 0) {
+        return instanceExtras;
+    }
+    float opacity = 1.0;
+    if (draw.instanced != 0 && draw.instance_colour > 1) {
+        opacity = instanceExtras.w;
+    }
+    return vec4(tint, opacity);
+}
+
+HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
+    return v;
 }
 
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
@@ -487,18 +516,37 @@ void main() {
     vec4 clip_now = clip_now0;
     vec4 clip_prev0 = ((eye.prev_view_projection * prev_model_matrix) * posed_prev);
     vec4 clip_prev = clip_prev0;
+    vec3 normal0 = normalize((mat3(model_matrix) * posed_normal));
+    vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec3 tint = tint0;
+    vec4 paint = vec4(1.0);
+    if (draw.vertex_colour != 0) {
+        paint = inColour;
+        tint = tint0 * inColour.xyz;
+    }
+    vec3 was0 = (prev_model_matrix * posed_prev).xyz;
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normal0, tex_coord, tint, paint, posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind));
+    HookVertex hooked_was = ae3d_shaders_lit_vertex_hook(HookVertex(was0, normal0, tex_coord, tint, paint, posed_prev.xyz, prev_model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.y, world.wind));
+    vec3 hook_shift = hooked.position - frag_pos0;
+    vec3 stood = frag_pos0;
+    vec3 stood_was = was0;
+    if (dot(hook_shift, hook_shift) > 0.0) {
+        stood = hooked.position;
+        stood_was = hooked_was.position;
+        frag_pos = stood;
+        clip_now = (eye.view_projection * vec4(stood, 1.0));
+        clip_prev = (eye.prev_view_projection * vec4(stood_was, 1.0));
+    }
+    tex_coord = hooked.uv;
     if (draw.sway_mode != 0) {
-        frag_pos = frag_pos0 + ae3d_shaders_lit_wind_sway(frag_pos0, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.x, world.wind_drift.xy);
+        frag_pos = stood + ae3d_shaders_lit_wind_sway(stood, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.x, world.wind_drift.xy);
         clip_now = (eye.view_projection * vec4(frag_pos, 1.0));
-        vec3 was = (prev_model_matrix * posed_prev).xyz;
-        vec3 was_swayed = was + ae3d_shaders_lit_wind_sway(was, prev_model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.y, vec2(world.wind_drift.z, world.wind_drift.w));
+        vec3 was_swayed = stood_was + ae3d_shaders_lit_wind_sway(stood_was, prev_model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_clock.y, vec2(world.wind_drift.z, world.wind_drift.w));
         clip_prev = (eye.prev_view_projection * vec4(was_swayed, 1.0));
     }
-    vec3 normal_out = normalize((mat3(model_matrix) * posed_normal));
-    vec3 instance_colour = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
-    if (draw.vertex_colour != 0) {
-        instance_colour = instance_colour * inColour.xyz;
-    }
+    vec3 normal_out = hooked.normal;
+    vec3 instance_colour = hooked.colour;
     vec4 light_space = (draw.light_space * vec4(frag_pos, 1.0));
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade();

@@ -40,8 +40,10 @@ import std.mem
 import ae3d.blob
 import ae3d.gpu
 import ae3d.gpu (GpuShader)
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
 
-exports (QuoteGen, begin, add, add_pair, add_kernel, finish, NativeGen, native_begin, native_add, native_add_pair, native_finish)
+exports (QuoteGen, begin, add, add_pair, add_kernel, add_lit, finish, NativeGen, native_begin, native_add, native_add_pair, native_finish)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
@@ -54,6 +56,7 @@ struct QuoteGen {
     names: ptr          // *strbuilder: the shaders' names, for the exports
     count: int          // how many
     failed: int         // the shaders that would not compile
+    lit: int            // lit shaders added (add_lit): the module imports ae3d.lithooks
 }
 
 // A module to be written at `path` (an Aether source file), its first
@@ -83,7 +86,7 @@ begin(path: string, about: string) -> *QuoteGen {
     // ae3d.gpu whole as well as the one name: a module reached only by
     // selective imports had its own imports left out before Aether 0.946.0,
     // and ae3d.gpu's std.string with them
-    strbuilder.append(g.body, "import ae3d.gpu\nimport ae3d.gpu (QuotedSpirv, QuotedKernel)\n\nEXPORTS_HERE\n\n")
+    strbuilder.append(g.body, "import ae3d.gpu\nimport ae3d.gpu (QuotedSpirv, QuotedKernel)LIT_IMPORTS_HERE\n\nEXPORTS_HERE\n\n")
     strbuilder.append(g.body, "extern malloc(size: long) -> ptr\nextern memcpy(dst: ptr, src: ptr, n: long) -> ptr\n")
     return g
 }
@@ -108,10 +111,21 @@ write_text(path: string, text: string) -> bool {
 // The SPIR-V of `stage`'s GLSL `text` (vert or frag), its byte count in
 // size_out[0]; null, said, when glslang would not compile it.
 compiled(g: *QuoteGen, name: string, stage: string, text: string, size_out: int[]) -> ptr {
+    return compiled_for(g, name, stage, text, size_out, "")
+}
+
+// The same for the Vulkan `env` given glslang's --target-env (vulkan1.2 for
+// a shader that traces rays, which needs SPIR-V 1.4); "" for the 1.0 every
+// device takes.
+fn compiled_for(g: *QuoteGen, name: string, stage: string, text: string, size_out: int[], env: string) -> ptr {
     src = "${g.work}/${name}.${stage}"
     spv = "${g.work}/${name}.${stage}.spv"
     if !write_text(src, text) { return null }
     argv = list.new()
+    if env != "" {
+        list.add(argv, "--target-env")
+        list.add(argv, env)
+    }
     list.add(argv, "-V")
     list.add(argv, src)
     list.add(argv, "-o")
@@ -231,6 +245,117 @@ add_kernel(g: *QuoteGen, name: string, s: *GpuShader) {
     gpu.shader_free(s)
 }
 
+// A program's hooks in the scene's lit shaders (ae3d.lithooks, which it
+// frees, and docs/lit-hooks.md) into the module as `<name>()`, a
+// *LitSpirv: the SPIR-V of each lit stage the hooks change (the lit, depth
+// and pick vertex shaders for a vertex hook, the lit pixel shader and its
+// ray-query form for a surface hook), and lithooks.hash, which the engine
+// holds the hooks it is given to.
+add_lit(g: *QuoteGen, name: string, h: *LitHooks) {
+    if g == null || h == null { return }
+    if lithooks.hooks_error(h) != "" {
+        println("quotegen: ${name}: ${lithooks.hooks_error(h)}")
+        g.failed = g.failed + 1
+        lithooks.hooks_free(h)
+        return
+    }
+    sizes = calloc(lithooks.STAGES, 4) as int[]
+    stages = calloc(lithooks.STAGES, 8) as ptr[]
+    size = calloc(1, 4) as int[]
+    ok = true
+    any = false
+    stage = 0
+    while stage < lithooks.STAGES && ok {
+        if lithooks.stage_wanted(h, stage) {
+            any = true
+            s = lithooks.stage_shader(h, stage)
+            text = ""
+            ext = "frag"
+            if s != null && lithooks.stage_is_vertex(stage) {
+                text = gpu.emit_vertex_glsl(s, gpu.VULKAN, "", "")
+                ext = "vert"
+            } else if s != null {
+                text = gpu.emit_glsl(s, gpu.VULKAN)
+            }
+            if text == "" {
+                println("quotegen: ${name}: ${lithooks.stage_name(stage)}: ${gpu.last_error()}")
+                ok = false
+            } else {
+                env = ""
+                if stage == lithooks.LIT_RQ_PIXEL { env = "vulkan1.2" }
+                data = compiled_for(g, "${name}_${lithooks.stage_name(stage)}", ext, text, size, env)
+                if data == null {
+                    ok = false
+                } else {
+                    stages[stage] = data
+                    sizes[stage] = size[0]
+                }
+            }
+            if s != null { gpu.shader_free(s) }
+        }
+        stage = stage + 1
+    }
+    if !any {
+        println("quotegen: ${name}: neither a vertex hook nor a surface hook")
+        ok = false
+    }
+    hash = lithooks.hash(h)
+    if ok && hash == 0 {
+        println("quotegen: ${name}: ${lithooks.hooks_error(h)}")
+        ok = false
+    }
+    if !ok {
+        g.failed = g.failed + 1
+    } else {
+        b = g.body
+        strbuilder.append(b, "\nvar g_${name}: ptr = null\n\n")
+        strbuilder.append(b, "// ${lithooks.hooks_name(h)}'s hooks in the lit shaders:")
+        stage = 0
+        while stage < lithooks.STAGES {
+            if stages[stage] != null {
+                ext = "frag"
+                if lithooks.stage_is_vertex(stage) { ext = "vert" }
+                strbuilder.append(b, " ${lithooks.stage_name(stage)}.${ext} ${sizes[stage]} bytes")
+            }
+            stage = stage + 1
+        }
+        strbuilder.append(b, ".\n")
+        strbuilder.append(b, "${name}() -> *LitSpirv {\n    if g_${name} != null { return g_${name} as *LitSpirv }\n")
+        strbuilder.append(b, "    q = malloc(sizeof(LitSpirv) as long) as *LitSpirv\n")
+        strbuilder.append(b, "    q.words = calloc(${lithooks.STAGES}, 8)\n    q.bytes = calloc(${lithooks.STAGES}, 4)\n")
+        stage = 0
+        while stage < lithooks.STAGES {
+            if stages[stage] != null {
+                strbuilder.append(b, "    s${stage} = [\n")
+                words(b, stages[stage], sizes[stage])
+                strbuilder.append(b, "    ]\n")
+                strbuilder.append(b, "    w${stage} = malloc(${sizes[stage]} as long)\n    _c${stage} = memcpy(w${stage}, s${stage}, ${sizes[stage]} as long)\n")
+                strbuilder.append(b, "    (q.words as ptr[])[${stage}] = w${stage}\n    (q.bytes as int[])[${stage}] = ${sizes[stage]}\n")
+            }
+            stage = stage + 1
+        }
+        if hash < 0 - 9223372036854775807 {
+            strbuilder.append(b, "    q.hash = -9223372036854775807 - 1\n")
+        } else {
+            strbuilder.append(b, "    q.hash = ${hash}\n")
+        }
+        strbuilder.append(b, "    g_${name} = q as ptr\n    return q\n}\n")
+        if g.count > 0 { strbuilder.append(g.names, ", ") }
+        strbuilder.append(g.names, name)
+        g.count = g.count + 1
+        g.lit = g.lit + 1
+    }
+    stage = 0
+    while stage < lithooks.STAGES {
+        if stages[stage] != null { blob.free_bytes(stages[stage]) }
+        stage = stage + 1
+    }
+    free(sizes as ptr)
+    free(stages as ptr)
+    free(size as ptr)
+    lithooks.hooks_free(h)
+}
+
 // The two stages' GLSL compiled, and the module's function for them written.
 fn written(g: *QuoteGen, name: string, about: string, vert_text: string, frag_text: string, hash: long) {
     vsize = calloc(1, 4) as int[]
@@ -274,6 +399,11 @@ finish(g: *QuoteGen) -> int {
         return 1
     }
     text = string.replace_all(strbuilder.finish(g.body), "EXPORTS_HERE", "exports (${strbuilder.finish(g.names)})")
+    lit_imports = ""
+    if g.lit > 0 {
+        lit_imports = "\nimport ae3d.lithooks\nimport ae3d.lithooks (LitSpirv)\n\nextern calloc(count: int, size: int) -> ptr"
+    }
+    text = string.replace_all(text, "LIT_IMPORTS_HERE", lit_imports)
     if !write_text(g.path, text) { return 1 }
     println("quotegen: ${g.path}: ${g.count} pass(es)")
     return 0

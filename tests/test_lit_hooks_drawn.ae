@@ -1,0 +1,367 @@
+// A model drawn with a program's own hooks in the lit shaders
+// (core.model_set_lit_hooks, docs/lit-hooks.md), on OpenGL and on Vulkan,
+// with tests/lib/wheathooks's hooks and their SPIR-V
+// (tests/lib/wheathooks_spirv, tools/lit_hooks_test_spirv.ae).
+//
+// Three stalks (a cube's instances, 0.3 by 2 by 0.3) on a ground, a sphere
+// beside them, under a low sun, 160 by 120:
+//   - the hooks with their values at nothing (no pusher, no bend, no sheen)
+//     draw the frame drawn with no hooks, to the channel;
+//   - the surface hook's sheen, a red tint times its texture, makes the
+//     stalks redder and nothing else;
+//   - a pusher bends them away: the pick finds the ground where the middle
+//     stalk stood and the stalks where it went, and the frame moves where
+//     they are drawn;
+//   - their shadow moves with them: the stalks faded from the camera's view
+//     (core.model_set_fade) and still casting, the frame with the pusher is
+//     not the frame without it, and with the values at nothing it is the
+//     unhooked one's;
+//   - the sphere, which has no hooks, is the same in every frame;
+//   - SPIR-V made for other hooks is refused when it is set, and the model
+//     drawn as it was.
+//
+// OpenGL needs no SPIR-V; a frame without an OpenGL context or a Vulkan
+// device skips that backend and says so.
+
+import std.mem
+import ae3d.core
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.vkdevice
+import ae3d.offscreen
+import ae3d.loader
+import ae3d.picture
+import ae3d.platform
+import ae3d.png
+import std.os
+import ae3d.gpu
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks, LitSpirv)
+import ae3d.shaderlib (vec3, vec4, splat3, Texture)
+import tests.lib.wheathooks
+import tests.lib.wheathooks (Pushers)
+import tests.lib.wheathooks_spirv
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern exit(code: int)
+
+const WIDTH = 160
+const HEIGHT = 120
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// The shots so far, and the backend's name, for AE3D_SHOTS.
+var g_shots = 0
+var g_label = ""
+// OpenGL's offscreen target, null on Vulkan.
+var g_target: ptr = null
+
+shot(b: *Backend, cam: *Camera, sun: *Light) -> ptr {
+    i = 0
+    while i < 3 {
+        core.backend_render(b, cam, sun)
+        i = i + 1
+    }
+    // OpenGL's own read of its target, not the pipelined one a frame or
+    // more behind (backend_frame_pixels).
+    px = null as ptr
+    if g_target != null {
+        px = offscreen.target_pixels(g_target)
+    } else {
+        px = core.backend_frame_pixels(b)
+    }
+    out = calloc(WIDTH * HEIGHT, 4)
+    if px != null { _c = memcpy(out, px, (WIDTH * HEIGHT * 4) as long) }
+    // AE3D_SHOTS=dir: each shot written there, for a look.
+    dir = os.getenv("AE3D_SHOTS")
+    if dir != null && dir != "" {
+        g_shots = g_shots + 1
+        _w = png.write("${dir}/${g_label}_${g_shots}.png", out, WIDTH, HEIGHT)
+    }
+    return out
+}
+
+// How many channels of two frames differ by more than `by`, over the
+// columns x0 to x1.
+differing(a: ptr, b: ptr, x0: int, x1: int, by: int) -> int {
+    n = 0
+    y = 0
+    while y < HEIGHT {
+        x = x0
+        while x < x1 {
+            c = 0
+            while c < 3 {
+                at = (y * WIDTH + x) * 4 + c
+                d = mem.get_byte(a, at) - mem.get_byte(b, at)
+                if d > by || d < 0 - by { n = n + 1 }
+                c = c + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+// A channel's sum over the columns x0 to x1.
+channel_sum(a: ptr, channel: int, x0: int, x1: int) -> int {
+    n = 0
+    y = 0
+    while y < HEIGHT {
+        x = x0
+        while x < x1 {
+            n = n + mem.get_byte(a, (y * WIDTH + x) * 4 + channel)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+// The frame's pixel a point of the world is drawn at, top row first.
+var g_px = 0
+var g_py = 0
+project(cam: *Camera, p: Vec3) {
+    vp = core.camera_view_projection(cam)
+    c = core.mat4_mul_v4(vp, core.vec4(p.x, p.y, p.z, 1.0))
+    g_px = ((c.x / c.w * 0.5 + 0.5) * WIDTH) as int
+    g_py = ((0.5 - c.y / c.w * 0.5) * HEIGHT) as int
+}
+
+// The model at a point of the world, by the pick: its id, 0 for none.
+picked(b: *Backend, cam: *Camera, sun: *Light, p: Vec3) -> int {
+    project(cam, p)
+    hit = core.backend_pick(b, cam, sun, g_px, g_py, WIDTH, HEIGHT)
+    if !hit.hit { return 0 }
+    return hit.model_id
+}
+
+square(size: float, cells: int) -> ptr {
+    mesh = core.mesh_create()
+    row = 0
+    while row <= cells {
+        col = 0
+        while col <= cells {
+            x = (col as float) / (cells as float) * size - size * 0.5
+            z = (row as float) / (cells as float) * size - size * 0.5
+            core.mesh_push_vertex(mesh, core.vec3(x, 0.0, z), (col as float) / (cells as float),
+                                  (row as float) / (cells as float), core.vec3(0.0, 1.0, 0.0))
+            col = col + 1
+        }
+        row = row + 1
+    }
+    row = 0
+    while row < cells {
+        col = 0
+        while col < cells {
+            a = row * (cells + 1) + col
+            core.mesh_push_triangle(mesh, a, a + cells + 1, a + 1)
+            core.mesh_push_triangle(mesh, a + 1, a + cells + 1, a + cells + 2)
+            col = col + 1
+        }
+        row = row + 1
+    }
+    return mesh
+}
+
+// Every check on one backend, `b` started; `spirv` the hooks' SPIR-V
+// (null on OpenGL), `vulkan_on` whether it is Vulkan.
+run(label: string, b: *Backend, spirv: *LitSpirv, vulkan_on: bool) {
+    println("${label}:")
+    g_label = label
+    g_shots = 0
+    core.backend_set_clear_color(b, 0.0, 0.0, 0.0)
+    ground = core.model_new()
+    core.model_set_mesh(ground, square(12.0, 12))
+    core.model_matte(ground, 0.6, 0.6, 0.6)
+    core.backend_add_model(b, ground)
+
+    ball = loader.sphere(0.6, 16, 12)
+    core.model_set_position(ball, -2.5, 0.6, 0.0)
+    core.model_matte(ball, 0.3, 0.5, 0.8)
+    core.backend_add_model(b, ball)
+
+    stalks = loader.cube(1.0)
+    core.model_matte(stalks, 0.7, 0.7, 0.5)
+    _i = core.model_enable_instancing(stalks, 3)
+    k = 0
+    while k < 3 {
+        core.model_set_instance_transform(stalks, k, core.vec3(0.5 + k * 1.0, 1.0, 0.0), core.vec3(0.3, 2.0, 0.3), core.quat_ident())
+        k = k + 1
+    }
+    core.backend_add_model(b, stalks)
+
+    // A white texture for the sheen's straw.
+    white = calloc(16, 4)
+    mem.set(white, 255, 64)
+    _r = picture.register_rgba("lit_hooks_drawn#straw", white, 2, 2)
+    free(white)
+    straw = core.backend_load_texture(b, "lit_hooks_drawn#straw")
+
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 2.2, 7.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.8, 0.0))
+    sun = core.light_directional(core.vec3(0.0 - 0.6, 1.0, 0.35), core.vec3(1.0, 1.0, 1.0), 2.5)
+    core.backend_set_shadows(b, true)
+
+    ball_x0 = 0
+    ball_x1 = 0
+    project(cam, core.vec3(-3.2, 0.6, 0.0))
+    ball_x0 = g_px
+    project(cam, core.vec3(-1.8, 0.6, 0.0))
+    ball_x1 = g_px
+
+    plain = shot(b, cam, sun)
+    plain_pick = picked(b, cam, sun, core.vec3(1.5, 1.0, 0.0))
+    check("${label}: unhooked, the middle stalk is picked where it stands", plain_pick == stalks.id)
+
+    // The hooks, their values at nothing.
+    h = wheathooks.wheat(Pushers { count: 0 }, 0.0, splat3(0.0), 0.0, Texture { image: null })
+    check("${label}: the hooks are made", lithooks.hooks_error(h) == "")
+    vh = lithooks.vertex_of(h)
+    sh = lithooks.surface_of(h)
+    pushers = gpu.capture_struct(vh, "push", "Pushers") as *Pushers
+    if vulkan_on {
+        stale = LitSpirv { words: spirv.words, bytes: spirv.bytes, hash: spirv.hash + 1 }
+        check("${label}: SPIR-V made for other hooks is refused", !core.model_set_lit_hooks(stalks, h, &stale))
+        check("${label}: and the model has none", !core.model_has_lit_hooks(stalks))
+    }
+    check("${label}: the hooks are set", core.model_set_lit_hooks(stalks, h, spirv))
+    _t = core.model_set_lit_hook_texture(stalks, lithooks.SURFACE_HOOK, 0, straw)
+    neutral = shot(b, cam, sun)
+    same = differing(plain, neutral, 0, WIDTH, 0)
+    check("${label}: the hooks at nothing draw the unhooked frame (${same} channels differ)", same == 0)
+
+    // The sheen: red times the straw.
+    _s = gpu.set_vec3(sh, "tint", 1.0, 0.0, 0.0)
+    _f = gpu.set_float(sh, "sheen", 0.6)
+    sheen = shot(b, cam, sun)
+    project(cam, core.vec3(0.2, 1.0, 0.0))
+    x0 = g_px
+    project(cam, core.vec3(2.8, 1.0, 0.0))
+    x1 = g_px
+    red0 = channel_sum(neutral, 0, x0, x1)
+    red1 = channel_sum(sheen, 0, x0, x1)
+    green0 = channel_sum(neutral, 1, x0, x1)
+    green1 = channel_sum(sheen, 1, x0, x1)
+    println("  ${label}: red over the stalks ${red0} -> ${red1}, green ${green0} -> ${green1}")
+    check("${label}: the surface hook's sheen makes the stalks redder", red1 > red0 + 2000)
+    check("${label}: and no greener", green1 <= green0 + 50)
+    _s2 = gpu.set_float(sh, "sheen", 0.0)
+
+    // A pusher at x 2.1 bends them: the middle one 0.8 m to -x and 0.4 m down.
+    pushers.count = 1
+    pushers.strength = 1.0
+    pushers.at[0] = vec4(vec3(2.1, 0.0, 0.0), 3.0)
+    _b = gpu.set_float(vh, "bend", 1.0)
+    pushed = shot(b, cam, sun)
+    moved = differing(neutral, pushed, 0, WIDTH, 8)
+    check("${label}: the pusher moves the stalks (${moved} channels differ)", moved > 600)
+    gone = picked(b, cam, sun, core.vec3(1.5, 1.0, 0.0))
+    went = picked(b, cam, sun, core.vec3(0.7, 0.8, 0.0))
+    println("  ${label}: picked where it stood ${gone}, where it went ${went} (stalks ${stalks.id}, ground ${ground.id})")
+    check("${label}: the pick finds no stalk where it stood", gone != stalks.id)
+    check("${label}: and the stalks where it went", went == stalks.id)
+    check("${label}: the sphere, unhooked, is drawn as it was",
+          differing(plain, pushed, ball_x0, ball_x1, 0) == 0 && differing(plain, sheen, ball_x0, ball_x1, 0) == 0)
+
+    // Their shadow alone: the stalks faded from the camera's view.
+    core.model_set_fade(stalks, 1.0)
+    shadow_pushed = shot(b, cam, sun)
+    pushers.count = 0
+    _b0 = gpu.set_float(vh, "bend", 0.0)
+    shadow_still = shot(b, cam, sun)
+    _n = core.model_set_lit_hooks(stalks, null, null)
+    shadow_plain = shot(b, cam, sun)
+    shadow_moved = differing(shadow_still, shadow_pushed, 0, WIDTH, 8)
+    shadow_same = differing(shadow_still, shadow_plain, 0, WIDTH, 0)
+    check("${label}: the shadow moves with the pusher (${shadow_moved} channels differ)", shadow_moved > 200)
+    check("${label}: and at nothing is the unhooked one's (${shadow_same} differ)", shadow_same == 0)
+    core.model_set_fade(stalks, 0.0)
+
+    // Taken away, the model is drawn as it was.
+    after = shot(b, cam, sun)
+    check("${label}: with the hooks taken away the frame is the unhooked one", differing(plain, after, 0, WIDTH, 0) == 0)
+
+    free(plain)
+    free(neutral)
+    free(sheen)
+    free(pushed)
+    free(shadow_pushed)
+    free(shadow_still)
+    free(shadow_plain)
+    free(after)
+    core.backend_remove_model(b, stalks)
+    core.backend_remove_model(b, ball)
+    core.backend_remove_model(b, ground)
+    core.model_free(stalks)
+    core.model_free(ball)
+    core.model_free(ground)
+    lithooks.hooks_free(h)
+    core.camera_free(cam)
+    core.light_free(sun)
+}
+
+main() {
+    println("lit hooks drawn: a program's own hooks in the lit shaders, on each backend")
+    if platform.backend_on(platform.API_GL) {
+        context = offscreen.context_create(WIDTH, HEIGHT)
+        if context == null {
+            println("  opengl: SKIP no OpenGL context")
+        } else {
+            renderer = gl.renderer_new()
+            pass = gl.backend(renderer)
+            if core.backend_init(&pass, context, WIDTH, HEIGHT) {
+                target = offscreen.target_create(WIDTH, HEIGHT)
+                gl.renderer_set_target(renderer, target)
+                gl.renderer_set_msaa(renderer, false)
+                g_target = target
+                run("gl", &pass, null, false)
+                g_target = null
+                core.backend_cleanup(&pass)
+                offscreen.target_destroy(target)
+            } else {
+                println("  opengl: SKIP the OpenGL backend would not start")
+            }
+            offscreen.context_destroy(context)
+            gl.renderer_free(renderer)
+        }
+    } else {
+        println("  opengl: SKIP OpenGL is off here (AE3D_BACKENDS)")
+    }
+    if platform.backend_on(platform.API_VULKAN) && vulkan.available() {
+        vulkan.set_samples(1)
+        r = vulkan.renderer_new()
+        pass = vulkan.backend(r)
+        if core.backend_init(&pass, null, WIDTH, HEIGHT) {
+            // Where the device traces rays the lit pass's pixel shader is
+            // its ray-query form, and so is the hooked one.
+            if vkdevice.ray_query() { println("  vulkan: the device has ray queries: the hooked lit_rq stage is drawn") }
+            run("vulkan", &pass, wheathooks_spirv.wheat(), true)
+            core.backend_cleanup(&pass)
+        } else {
+            println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(r)
+    } else {
+        println("  vulkan: SKIP no Vulkan here")
+    }
+    if g_failures > 0 {
+        println("lit_hooks_drawn: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+    println("lit_hooks_drawn: all checks passed (${g_checks})")
+}

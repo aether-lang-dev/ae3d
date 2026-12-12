@@ -32,6 +32,7 @@ at the root is the front page; this is the map.
 | [Scripting](scripting.md) | A game's scripts: from an empty folder (`tools/new_game`) to a moving, tunable object; a struct's derived schema as its fields, the phases, collisions and triggers, building, the layout check, hot reload |
 | [A program's canvas](canvas.md) | A program's own meshes drawn by its own `quote` shader pairs into a picture with depth, on Vulkan and OpenGL, or on the CPU over every core with the same pair as native code |
 | [Shaders in Aether](screen-pass.md) | A program's own `quote` shaders: a full-screen pass over every frame, sprites drawn by its shaders, the same shader run natively on the CPU |
+| [Hooks in the lit shaders](lit-hooks.md) | A program's own vertex and surface hooks, written with `quote`, in the scene's lit, shadow and pick shaders: a field of wheat bent by the wind and by what walks through it, coloured by its ripeness, on Vulkan and OpenGL |
 | [Kernels](compute.md) | Work for the GPU from one `quote`: kernels over float and int buffers chained on Vulkan compute, the same kernel native on the CPU, and how close the two are |
 | [Writing Aether in this engine](writing-aether.md) | The conventions and the language's edges the engine is written around |
 | [The black hole](black-hole.md) | A worked example: Kerr geodesics per pixel, and what checking them taught the engine |
