@@ -267,7 +267,11 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     died in the library's vehicle_step on the suite's aephysics world);
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined;
-    #   a script it loads, which links the engine library build.sh makes.
+    #   a script it loads, which links the engine library build.sh makes;
+    #   ae3d.hudvg: its `draw` is a builder `with frame_new`, and the
+    #     declarations a library hands its programs drop the factory, so
+    #     the block began on a config map and hudvg.panel took the map for
+    #     its parent node (died in list_add_raw; Aether 0.983 and 0.984).
     # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
     # built while the suites that cannot use it are, which go first: a suite
     # that can waits here for it, and builds from source if it did not build.
@@ -822,7 +826,7 @@ run_suite() {   # run_suite <name> <backends>
 # four-core Linux runner, where the cores built nothing else while it did.
 # `state` in its directory says how it went once it has: `built <s> <left
 # out>` or `failed <s>`.
-AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open'
+AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^import ae3d\.hudvg|^// ci: optimised|build/scripts|script_open'
 engine_library_start() {
     AE3D_CI_LIB_DIR=""
     [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0

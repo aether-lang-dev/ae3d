@@ -266,3 +266,10 @@ after, and the shader's arithmetic for it is what it was.
 - A stroke centred on the edge rather than inside it.
 - Metal: the overlay is drawn on Vulkan and OpenGL; MoltenVK draws
   Vulkan's on macOS.
+- The block form in a program built against the engine as a library
+  (`ae build --lib`, as `ci.sh` builds most suites). `hudvg.draw` is a
+  builder `with frame_new`, and the declarations a library gives the
+  programs built on it leave the factory out (Aether 0.983 and 0.984), so
+  the block would start on a config map rather than the tree. A program
+  that imports `ae3d.hudvg` is built from source, as `build.sh` builds
+  every program; `ci.sh` keeps such suites off the library.
