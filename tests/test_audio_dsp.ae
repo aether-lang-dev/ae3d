@@ -1,0 +1,1096 @@
+// Sound made and shaped (docs/audio-dsp.md), held to numbers offline: no
+// device, every sample rendered into a buffer and measured.
+//
+//   - oscillators: each wave's frequency by its rising zero crossings and
+//     its fundamental's amplitude by Goertzel against the Fourier series'
+//     (sine 1, saw 2/pi, square 4/pi, triangle 8/pi^2); a pulse sits on zero;
+//   - filters: every biquad kind and the one-pole driven by sines, the
+//     steady level measured against |H| worked from the coefficients, and
+//     the design points the cookbook promises (-3 dB at a Butterworth
+//     corner, a peak's and a shelf's gain, a notch's null, an all-pass flat);
+//   - ADSR: the attack, decay and release end on the sample they should, a
+//     retrigger climbs from where the level was;
+//   - noise: white flat, pink -3 dB and brown -6 dB an octave (Welch's
+//     method, octave bands 250 Hz to 8 kHz); white is ae3d.worldsound's old
+//     stream to the bit;
+//   - delay: echoes on the sample, each `feedback` of the last;
+//   - reverb: its tail dies, a bigger room's slower, and dies to zero (no
+//     denormals) in silence;
+//   - dynamics: a compressor's gain reduction on a steady sine against its
+//     static curve, the soft knee's middle, a limiter's ceiling never passed;
+//   - the world: distance gain min / d, equal-power pan, Doppler pitch by
+//     the zero crossings of a passing voice, the air's low-pass;
+//   - the mixer: the builder and plain calls the same, buses and their
+//     effects, live parameters gliding (no step), a trigger's gate closing
+//     to the sample, the revs moving the pitch, the same calls the same
+//     samples, nothing NaN or denormal under abuse;
+//   - the device: a mixer fed through ae3d.audio to a headless mix;
+//   - the cost: voices per millisecond of a block.
+import std.fs
+import std.audio as mix
+import ae3d.core
+import ae3d.dsp
+import ae3d.synth
+import ae3d.platform
+import ae3d.engine
+import ae3d.audio as sound
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern fflush(stream: ptr) -> int
+extern exit(code: int)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fabs(x: float) -> float
+extern log10(x: float) -> float
+extern sqrt(x: float) -> float
+extern memcmp(a: ptr, b: ptr, n: int) -> int
+
+const RATE = 48000
+const WAV = "build/test_audio_dsp.wav"
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, condition: bool) {
+    g_checks = g_checks + 1
+    if condition {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+    fflush(null)
+}
+
+near(a: float, b: float, tolerance: float) -> bool {
+    d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    return d <= tolerance
+}
+
+db(x: float) -> float { return dsp.db_of(x) }
+
+// ── Oscillators ───────────────────────────────────────────────────────
+
+osc_case(wave: int, name: string, fundamental: float) {
+    o = dsp.osc_new(wave)
+    n = RATE
+    buf = calloc(n, 4)
+    x = buf as f32[]
+    hz = 440.0
+    i = 0
+    while i < n {
+        x[i] = dsp.osc_step(o, hz / RATE as float) as f32
+        i = i + 1
+    }
+    crossings = dsp.zero_crossings_f32(buf, 0, n, 1)
+    a = dsp.goertzel_f32(buf, 0, n, hz, RATE, 1)
+    println("  ${name}: ${crossings} rising crossings in a second at 440 Hz, fundamental ${a} (series ${fundamental})")
+    check("${name} at 440 Hz crosses zero 440 times a second", crossings >= 439 && crossings <= 441)
+    check("${name}'s fundamental is its Fourier series' within 1%", near(a, fundamental, fundamental * 0.01))
+    free(buf)
+    free(o as ptr)
+}
+
+oscillators() {
+    println("oscillators")
+    osc_case(dsp.SINE, "sine", 1.0)
+    osc_case(dsp.SAW, "saw", 2.0 / dsp.PI)
+    osc_case(dsp.SQUARE, "square", 4.0 / dsp.PI)
+    osc_case(dsp.TRIANGLE, "triangle", 8.0 / (dsp.PI * dsp.PI))
+    // A pulse a quarter high: its mean brought to zero.
+    o = dsp.osc_new(dsp.SQUARE)
+    dsp.osc_set_width(o, 0.25)
+    sum = 0.0
+    i = 0
+    while i < RATE {
+        sum = sum + dsp.osc_step(o, 100.0 / RATE as float)
+        i = i + 1
+    }
+    println("  a 25% pulse's mean over a second: ${sum / RATE as float}")
+    check("a pulse a quarter high sits on zero", near(sum / RATE as float, 0.0, 0.001))
+    free(o as ptr)
+    // The saw's band-limiting: its 10th harmonic, at 25 kHz, folds back to
+    // 23 kHz; polyBLEP's is quieter there than a naive saw's.
+    blep = alias_level(true)
+    naive = alias_level(false)
+    println("  a 2.5 kHz saw's harmonic 10 folded to 23 kHz: ${db(blep)} dB polyBLEP, ${db(naive)} dB naive")
+    check("polyBLEP's saw folds less back than a naive one", blep < naive * 0.5)
+}
+
+// The level of a 2.5 kHz saw's 10th harmonic (25 kHz) folded back to 23 kHz.
+alias_level(blep: bool) -> float {
+    n = RATE
+    buf = calloc(n, 4)
+    x = buf as f32[]
+    o = dsp.osc_new(dsp.SAW)
+    phase = 0.0
+    i = 0
+    while i < n {
+        if blep {
+            x[i] = dsp.osc_step(o, 2500.0 / RATE as float) as f32
+        } else {
+            x[i] = (2.0 * phase - 1.0) as f32
+            phase = phase + 2500.0 / RATE as float
+            if phase >= 1.0 { phase = phase - 1.0 }
+        }
+        i = i + 1
+    }
+    a = dsp.goertzel_f32(buf, 0, n, 23000.0, RATE, 1)
+    free(buf)
+    free(o as ptr)
+    return a
+}
+
+// ── Filters ───────────────────────────────────────────────────────────
+
+// The steady level a biquad passes a sine at `hz` with: a quarter second
+// to settle, then half a second's amplitude by Goertzel.
+measured_gain(f: *DspBiquad, hz: float) -> float {
+    dsp.biquad_reset(f)
+    settle = RATE / 4
+    n = RATE / 2
+    buf = calloc(n, 8)
+    x = buf as float[]
+    i = 0
+    while i < settle + n {
+        y = dsp.biquad_step(f, sin(dsp.TAU * hz * (i as float) / RATE as float))
+        if i >= settle { x[i - settle] = y }
+        i = i + 1
+    }
+    a = dsp.goertzel(buf, 0, n, hz, RATE)
+    free(buf)
+    return a
+}
+
+filter_case(kind: int, name: string, hz: float, q: float, gain_db: float) {
+    f = dsp.biquad_new(kind, hz, q, gain_db, RATE)
+    worst = 0.0
+    probes = 0
+    while probes < 4 {
+        probe = 125.0
+        if probes == 1 { probe = 1000.0 }
+        if probes == 2 { probe = 2000.0 }
+        if probes == 3 { probe = 8000.0 }
+        m = measured_gain(f, probe)
+        h = dsp.biquad_response(f, probe)
+        apart = fabs(db(m) - db(h))
+        // A null measured against a null: both far down is a match.
+        if db(h) < 0.0 - 60.0 && db(m) < 0.0 - 50.0 { apart = 0.0 }
+        if apart > worst { worst = apart }
+        probes = probes + 1
+    }
+    println("  ${name} ${hz} Hz Q ${q}: measured against |H| from its coefficients, ${worst} dB apart at worst")
+    check("${name}: measured at 125 Hz, 1, 2 and 8 kHz as |H(e^jw)| says, within 0.05 dB", worst < 0.05)
+    free(f as ptr)
+}
+
+filters() {
+    println("filters")
+    filter_case(dsp.LOWPASS, "low-pass", 1000.0, 0.7071, 0.0)
+    filter_case(dsp.HIGHPASS, "high-pass", 1000.0, 0.7071, 0.0)
+    filter_case(dsp.BANDPASS, "band-pass", 2000.0, 2.0, 0.0)
+    filter_case(dsp.NOTCH, "notch", 1000.0, 2.0, 0.0)
+    filter_case(dsp.PEAK, "peak", 2000.0, 1.0, 6.0)
+    filter_case(dsp.LOWSHELF, "low shelf", 300.0, 0.7071, 0.0 - 9.0)
+    filter_case(dsp.HIGHSHELF, "high shelf", 4000.0, 0.7071, 6.0)
+    filter_case(dsp.ALLPASS, "all-pass", 1000.0, 0.7071, 0.0)
+
+    // The cookbook's design points.
+    lp = dsp.biquad_new(dsp.LOWPASS, 1000.0, 0.70710678, 0.0, RATE)
+    hp = dsp.biquad_new(dsp.HIGHPASS, 1000.0, 0.70710678, 0.0, RATE)
+    bp = dsp.biquad_new(dsp.BANDPASS, 2000.0, 2.0, 0.0, RATE)
+    nt = dsp.biquad_new(dsp.NOTCH, 1000.0, 2.0, 0.0, RATE)
+    pk = dsp.biquad_new(dsp.PEAK, 2000.0, 1.0, 6.0, RATE)
+    ls = dsp.biquad_new(dsp.LOWSHELF, 300.0, 0.7071, 0.0 - 9.0, RATE)
+    hs = dsp.biquad_new(dsp.HIGHSHELF, 4000.0, 0.7071, 6.0, RATE)
+    ap = dsp.biquad_new(dsp.ALLPASS, 1000.0, 0.7071, 0.0, RATE)
+    lp_fc = db(measured_gain(lp, 1000.0))
+    hp_fc = db(measured_gain(hp, 1000.0))
+    lp_low = db(measured_gain(lp, 50.0))
+    lp_oct = db(measured_gain(lp, 4000.0))
+    bp_f0 = db(measured_gain(bp, 2000.0))
+    nt_f0 = db(measured_gain(nt, 1000.0))
+    pk_f0 = db(measured_gain(pk, 2000.0))
+    ls_dc = db(measured_gain(ls, 20.0))
+    hs_top = db(measured_gain(hs, 20000.0))
+    ap_any = db(measured_gain(ap, 3000.0))
+    println("  low-pass at its corner ${lp_fc} dB, at 50 Hz ${lp_low} dB, two octaves up ${lp_oct} dB; high-pass at its corner ${hp_fc} dB")
+    println("  band-pass at its centre ${bp_f0} dB; notch ${nt_f0} dB; peak +6 ${pk_f0} dB; low shelf -9 at 20 Hz ${ls_dc} dB; high shelf +6 at 20 kHz ${hs_top} dB; all-pass ${ap_any} dB")
+    check("a Butterworth low- and high-pass are 3.01 dB down at their corner", near(lp_fc, 0.0 - 3.0103, 0.02) && near(hp_fc, 0.0 - 3.0103, 0.02))
+    check("a low-pass passes well under its corner and falls about 24 dB two octaves over", near(lp_low, 0.0, 0.01) && lp_oct < 0.0 - 23.0 && lp_oct > 0.0 - 25.0)
+    check("a band-pass passes its centre at 0 dB", near(bp_f0, 0.0, 0.02))
+    check("a notch takes its centre out (60 dB at least)", nt_f0 < 0.0 - 60.0)
+    check("a peak and the shelves reach their gain", near(pk_f0, 6.0, 0.02) && near(ls_dc, 0.0 - 9.0, 0.05) && near(hs_top, 6.0, 0.05))
+    check("an all-pass passes everything at 0 dB", near(ap_any, 0.0, 0.01))
+
+    // The one-pole: |H| = a / |1 - (1 - a) e^-jw|.
+    worst = 0.0
+    k = 0
+    while k < 3 {
+        hz = 200.0
+        if k == 1 { hz = 1000.0 }
+        if k == 2 { hz = 6000.0 }
+        p = dsp.onepole_new(1000.0, RATE)
+        a = p.a
+        settle = RATE / 4
+        n = RATE / 2
+        buf = calloc(n, 8)
+        x = buf as float[]
+        i = 0
+        while i < settle + n {
+            y = dsp.onepole_lowpass(p, sin(dsp.TAU * hz * (i as float) / RATE as float))
+            if i >= settle { x[i - settle] = y }
+            i = i + 1
+        }
+        m = dsp.goertzel(buf, 0, n, hz, RATE)
+        w = dsp.TAU * hz / RATE as float
+        re = 1.0 - (1.0 - a) * cos(w)
+        im = (1.0 - a) * sin(w)
+        h = a / sqrt(re * re + im * im)
+        apart = fabs(db(m) - db(h))
+        if apart > worst { worst = apart }
+        free(buf)
+        free(p as ptr)
+        k = k + 1
+    }
+    println("  one-pole low-pass at 1 kHz: measured against a / |1 - (1 - a) e^-jw|, ${worst} dB apart at worst")
+    check("the one-pole low-pass is its formula within 0.02 dB", worst < 0.02)
+    free(lp as ptr)
+    free(hp as ptr)
+    free(bp as ptr)
+    free(nt as ptr)
+    free(pk as ptr)
+    free(ls as ptr)
+    free(hs as ptr)
+    free(ap as ptr)
+}
+
+// ── ADSR ──────────────────────────────────────────────────────────────
+
+envelopes() {
+    println("envelopes")
+    e = dsp.adsr_new(0.01, 0.1, 0.6, 0.2, RATE)
+    dsp.adsr_on(e)
+    top = 0 - 1
+    held = 0 - 1
+    i = 1
+    while i <= RATE / 2 {
+        v = dsp.adsr_step(e)
+        if top < 0 && v >= 1.0 { top = i }
+        if held < 0 && dsp.adsr_stage(e) == dsp.SUSTAIN { held = i }
+        i = i + 1
+    }
+    sustained = dsp.adsr_level(e)
+    dsp.adsr_off(e)
+    gone = 0 - 1
+    half = 0.0
+    i = 1
+    while i <= RATE {
+        v = dsp.adsr_step(e)
+        if i == RATE / 10 { half = v }
+        if gone < 0 && dsp.adsr_idle(e) { gone = i }
+        i = i + 1
+    }
+    println("  attack 10 ms: full at sample ${top} (480); decay 100 ms: sustain from ${held} (5280), at ${sustained}; release 200 ms: half at 100 ms ${half}, silent at ${gone} (9600)")
+    check("the attack reaches full on its last sample", top == 480)
+    check("the decay reaches the sustain level 100 ms later, and holds it", held >= 5279 && held <= 5281 && near(sustained, 0.6, 0.0000001))
+    check("the release falls straight to silence in 200 ms", gone >= 9599 && gone <= 9601 && near(half, 0.3, 0.001))
+    // A retrigger mid-release climbs from where it is: no click.
+    dsp.adsr_on(e)
+    i = 0
+    while i < RATE / 50 {
+        _x = dsp.adsr_step(e)
+        i = i + 1
+    }
+    dsp.adsr_off(e)
+    i = 0
+    while i < RATE / 20 {
+        _x = dsp.adsr_step(e)
+        i = i + 1
+    }
+    before = dsp.adsr_level(e)
+    dsp.adsr_on(e)
+    after = dsp.adsr_step(e)
+    println("  retriggered at ${before}: the next sample ${after}")
+    check("a retrigger climbs from where the level is", after > before && after - before < 0.01)
+    free(e as ptr)
+
+    // The modulators: an LFO's period, a ramp's end.
+    l = dsp.lfo_new(dsp.SINE, 5.0, RATE, 1 as long)
+    lbuf = calloc(RATE, 4)
+    lx = lbuf as f32[]
+    i = 0
+    while i < RATE {
+        lx[i] = dsp.lfo_step(l) as f32
+        i = i + 1
+    }
+    lc = dsp.zero_crossings_f32(lbuf, 0, RATE, 1)
+    free(lbuf)
+    r = dsp.ramp_new(100.0, 400.0, 0.1, dsp.EXPONENTIAL, RATE)
+    dsp.ramp_start(r)
+    mid = 0.0
+    i = 1
+    while i <= RATE / 5 {
+        v = dsp.ramp_step(r)
+        if i == RATE / 20 + 1 { mid = v }
+        i = i + 1
+    }
+    println("  a 5 Hz LFO crosses ${lc} times a second; an exponential ramp 100 to 400 over 100 ms is ${mid} halfway, ${dsp.ramp_step(r)} after")
+    check("an LFO at 5 Hz goes round five times a second", lc >= 4 && lc <= 5)
+    check("an exponential ramp is at the geometric mean halfway and holds its end", near(mid, 200.0, 0.5) && dsp.ramp_step(r) == 400.0)
+    free(l.noise)
+    free(l as ptr)
+    free(r as ptr)
+}
+
+// ── Noise ─────────────────────────────────────────────────────────────
+
+// The slope in dB an octave of a noise's power per bin, by least squares
+// over six octave bands from 250 Hz to 8 kHz.
+slope_of(kind: int) -> float {
+    frames = 1 << 19
+    buf = calloc(frames, 4)
+    x = buf as f32[]
+    n = dsp.noise_new(kind, 99 as long, RATE)
+    i = 0
+    while i < frames {
+        x[i] = dsp.noise_step(n) as f32
+        i = i + 1
+    }
+    sx = 0.0
+    sy = 0.0
+    sxx = 0.0
+    sxy = 0.0
+    k = 0
+    while k < 6 {
+        centre = 250.0 * (1 << k) as float
+        p = dsp.band_power(buf, frames, RATE, 4096, centre * 0.7071, centre * 1.4142)
+        y = 10.0 * log10(p)
+        xk = k as float
+        sx = sx + xk
+        sy = sy + y
+        sxx = sxx + xk * xk
+        sxy = sxy + xk * y
+        k = k + 1
+    }
+    free(buf)
+    free(n as ptr)
+    return (6.0 * sxy - sx * sy) / (6.0 * sxx - sx * sx)
+}
+
+noises() {
+    println("noise")
+    w = slope_of(dsp.WHITE)
+    p = slope_of(dsp.PINK)
+    b = slope_of(dsp.BROWN)
+    println("  slopes over 250 Hz to 8 kHz: white ${w}, pink ${p}, brown ${b} dB an octave")
+    check("white noise is flat (0 dB an octave within 0.3)", near(w, 0.0, 0.3))
+    check("pink noise falls 3 dB an octave (within 0.3)", near(p, 0.0 - 3.01, 0.3))
+    check("brown noise falls 6 dB an octave (within 0.3)", near(b, 0.0 - 6.02, 0.3))
+
+    // White is ae3d.worldsound's own stream, moved: the same draws.
+    seed = 11 as long
+    n = dsp.noise_new(dsp.WHITE, 11 as long, RATE)
+    same = true
+    i = 0
+    while i < 100000 {
+        seed = seed * (6364136223846793005 as long) + (1442695040888963407 as long)
+        bits = (seed >> 33) & (2147483647 as long)
+        want = (bits as float) / 1073741824.0 - 1.0
+        if dsp.white(n) != want { same = false }
+        i = i + 1
+    }
+    check("white noise is ae3d.worldsound's stream to the bit", same)
+    free(n as ptr)
+
+    // Levels: none runs away.
+    k = 0
+    worst = 0.0
+    while k < 3 {
+        kind = dsp.WHITE + k
+        z = dsp.noise_new(kind, 5 as long, RATE)
+        i = 0
+        while i < RATE * 20 {
+            v = fabs(dsp.noise_step(z))
+            if v > worst { worst = v }
+            i = i + 1
+        }
+        free(z as ptr)
+        k = k + 1
+    }
+    println("  the largest of twenty seconds of each: ${worst}")
+    check("no noise wanders past 2 over twenty seconds", worst < 2.0)
+}
+
+// ── Delay and reverb ──────────────────────────────────────────────────
+
+effects() {
+    println("delay and reverb")
+    d = dsp.delay_new(1.0, RATE)
+    dsp.delay_set(d, 0.25, 0.5, 1.0, 24000.0)
+    d.time.value = d.time.target
+    n = RATE
+    first = 0 - 1
+    second = 0 - 1
+    e1 = 0.0
+    e2 = 0.0
+    i = 0
+    while i < n {
+        x = 0.0
+        if i == 0 { x = 1.0 }
+        y = dsp.delay_step(d, x)
+        if i >= 6000 && i < 18000 {
+            e1 = e1 + y * y
+            if first < 0 && fabs(y) > 0.3 { first = i }
+        }
+        if i >= 18000 && i < 30000 {
+            e2 = e2 + y * y
+            if second < 0 && fabs(y) > 0.15 { second = i }
+        }
+        i = i + 1
+    }
+    ratio = sqrt(e2 / e1)
+    println("  a 250 ms delay: first echo at sample ${first} (12000), second at ${second} (24000), the second ${ratio} of the first (feedback 0.5)")
+    check("echoes land on the sample, 250 ms apart", first == 12000 && second == 24000)
+    check("each echo is the feedback's share of the last", near(ratio, 0.5, 0.02))
+    dsp.delay_free(d)
+
+    small = tail_decay(0.3)
+    big = tail_decay(0.9)
+    println("  Freeverb tail from 0.1 s to 1.1 s: room 0.3 falls ${small} dB, room 0.9 falls ${big} dB")
+    check("a reverb's tail dies away", small > 20.0)
+    check("a bigger room's tail dies slower", big < small * 0.6 && big > 3.0)
+
+    // Silence after an impulse: the tail reaches exact zeros, no denormals.
+    r = dsp.reverb_new(RATE)
+    dsp.reverb_set(r, 0.5, 0.5, 0.3, 0.0, 1.0)
+    out = calloc(RATE * 2, 4)
+    o = out as f32[]
+    bad = 0
+    started = platform.time()
+    s = 0
+    while s < 60 {
+        i = 0
+        while i < RATE {
+            x = 0.0
+            if s == 0 && i == 0 { x = 1.0 }
+            dsp.reverb_step(r, x, x)
+            o[i * 2] = dsp.reverb_out_left(r) as f32
+            o[i * 2 + 1] = dsp.reverb_out_right(r) as f32
+            i = i + 1
+        }
+        bad = bad + dsp.count_bad_f32(out, RATE * 2)
+        s = s + 1
+    }
+    last = dsp.peak_f32(out, 0, RATE * 2, 1)
+    took = platform.time() - started
+    println("  a minute of silence after an impulse: ${bad} samples NaN or denormal, the last second's peak ${last}, ${took} s to make")
+    check("a reverb's tail in silence ends in zeros, never denormal", bad == 0 && last == 0.0)
+    free(out)
+    dsp.reverb_free(r)
+}
+
+// How many dB a reverb's impulse tail falls from 0.1 s to 1.1 s (rms over
+// 50 ms).
+tail_decay(room: float) -> float {
+    r = dsp.reverb_new(RATE)
+    dsp.reverb_set(r, room, 0.3, 1.0, 0.0, 1.0)
+    n = RATE * 2
+    buf = calloc(n, 8)
+    x = buf as float[]
+    i = 0
+    while i < n {
+        v = 0.0
+        if i == 0 { v = 1.0 }
+        dsp.reverb_step(r, v, v)
+        x[i] = dsp.reverb_out_left(r)
+        i = i + 1
+    }
+    early = dsp.rms(buf, RATE / 10, RATE / 20)
+    late = dsp.rms(buf, RATE + RATE / 10, RATE / 20)
+    free(buf)
+    dsp.reverb_free(r)
+    return db(early) - db(late)
+}
+
+// ── Dynamics ──────────────────────────────────────────────────────────
+
+// The peak of the last tenth of a second of a 1 kHz sine at `amplitude`
+// through a compressor.
+compressed_peak(c: *DspComp, amplitude: float) -> float {
+    most = 0.0
+    i = 0
+    while i < RATE {
+        x = amplitude * sin(dsp.TAU * 1000.0 * (i as float) / RATE as float)
+        y = x * dsp.comp_step_gain(c, x)
+        if i >= RATE - RATE / 10 && fabs(y) > most { most = fabs(y) }
+        i = i + 1
+    }
+    return most
+}
+
+dynamics() {
+    println("dynamics")
+    c = dsp.comp_new(0.0 - 20.0, 4.0, 0.001, 0.1, 0.0, 0.0, RATE)
+    loud = compressed_peak(c, 0.5)
+    want = dsp.gain_of(0.0 - 20.0 + (db(0.5) + 20.0) / 4.0)
+    c2 = dsp.comp_new(0.0 - 20.0, 4.0, 0.001, 0.1, 0.0, 0.0, RATE)
+    quiet = compressed_peak(c2, 0.05)
+    println("  threshold -20 dB, 4:1: a sine at -6 dB comes out at ${db(loud)} dB (the curve says ${db(want)}); one at -26 dB at ${db(quiet)} dB")
+    check("over the threshold the level rises a quarter as fast (within 0.3 dB)", near(db(loud), db(want), 0.3))
+    check("under the threshold nothing is taken", near(quiet, 0.05, 0.0005))
+    k = dsp.comp_new(0.0 - 20.0, 4.0, 0.001, 0.1, 6.0, 0.0, RATE)
+    middle = dsp.comp_static_db(k, 0.0 - 20.0)
+    below = dsp.comp_static_db(k, 0.0 - 23.0)
+    above = dsp.comp_static_db(k, 0.0 - 17.0)
+    println("  a 6 dB soft knee: -23 -> ${below}, -20 -> ${middle} (-20.5625), -17 -> ${above} (-19.25)")
+    check("the soft knee's ends meet the straight lines and its middle is the quadratic's", near(below, 0.0 - 23.0, 0.000001) && near(middle, 0.0 - 20.5625, 0.000001) && near(above, 0.0 - 19.25, 0.000001))
+
+    // A limiter at -1 dB on noise 12 dB over full scale.
+    lim = dsp.limiter_new(0.0 - 1.0, 0.05, RATE)
+    n = dsp.noise_new(dsp.WHITE, 3 as long, RATE)
+    ceiling = dsp.gain_of(0.0 - 1.0)
+    most = 0.0
+    i = 0
+    while i < RATE {
+        x = dsp.white(n) * 4.0
+        y = x * dsp.comp_step_gain(lim, x)
+        if fabs(y) > most { most = fabs(y) }
+        i = i + 1
+    }
+    println("  a limiter at -1 dB on noise peaking at +12 dB: ${db(most)} dB at most")
+    check("no sample leaves a limiter above its ceiling", most <= ceiling + 0.000000001)
+    free(lim as ptr)
+    free(n as ptr)
+    free(c as ptr)
+    free(c2 as ptr)
+    free(k as ptr)
+
+    // The waveshaper: tanh normalised, a hard clip, a fold.
+    s1 = dsp.shape(dsp.SOFT, 1.0, 4.0, 1.0 / 0.999329299739067)
+    s2 = dsp.shape(dsp.HARD, 0.5, 4.0, 1.0)
+    s3 = dsp.shape(dsp.FOLD, 0.4, 3.0, 1.0)
+    println("  soft at full scale ${s1}; hard 0.5 x4 ${s2}; fold 0.4 x3 ${s3} (0.8)")
+    check("the shapes: a soft clip reaches 1 at full scale, a hard one clips, a fold folds", near(s1, 1.0, 0.000001) && s2 == 1.0 && near(s3, 0.8, 0.000001))
+}
+
+// ── The world ─────────────────────────────────────────────────────────
+
+// A mixer whose listener is at the origin, its right +x.
+world_mixer() -> *SynthMixer {
+    m = synth.mixer(RATE)
+    synth.listener(m, core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 0.0, 0.0))
+    return m
+}
+
+world() {
+    println("the world")
+    // The laws alone.
+    check("distance gain: full within min, min / d past it, held past max", dsp.distance_gain(1.0, 2.0, 40.0) == 1.0 && dsp.distance_gain(4.0, 2.0, 40.0) == 0.5 && dsp.distance_gain(8.0, 2.0, 40.0) == 0.25 && dsp.distance_gain(400.0, 2.0, 40.0) == 0.05)
+    check("equal-power pan: cos(pi/4) each side centred, all of one side at the end", near(dsp.pan_left(0.0), 0.70710678, 0.000001) && near(dsp.pan_right(0.0), 0.70710678, 0.000001) && near(dsp.pan_right(1.0), 1.0, 0.000001) && near(dsp.pan_left(1.0), 0.0, 0.000001))
+    check("the Doppler ratio is (c - vl) / (c - vs), bounded", near(dsp.doppler_ratio(0.0, 30.0, 343.0, 1.0), 343.0 / 313.0, 0.0000001) && dsp.doppler_ratio(0.0, 340.0, 343.0, 1.0) == dsp.DOPPLER_HIGH)
+
+    // A tone at 4 m to the right of the listener, distances 2 to 40.
+    m = world_mixer()
+    v = synth.voice(m, "fx") {
+        sine(1000.0)
+        at(4.0, 0.0, 0.0)
+        distances(2.0, 40.0)
+    }
+    out = calloc(RATE * 2, 4)
+    synth.render(m, out, RATE / 4)
+    l = dsp.peak_f32(out, RATE / 8, RATE / 8, 2)
+    lr = dsp.peak_f32(out + 4, RATE / 8, RATE / 8, 2)
+    println("  a tone 4 m to the right (min 2 m): gain ${synth.voice_gain(v)}, pan ${synth.voice_pan(v)}; left peak ${l}, right ${lr}")
+    check("4 m away at min 2 m the gain is half and it is all right", near(synth.voice_gain(v), 0.5, 0.000001) && near(synth.voice_pan(v), 1.0, 0.000001) && l < 0.0001 && near(lr, 0.5, 0.002))
+    // Ahead at 8 m: a quarter, centred.
+    synth.place(v, 0.0, 0.0, 0.0 - 8.0)
+    synth.render(m, out, RATE / 2)
+    l = dsp.peak_f32(out, RATE / 4, RATE / 4, 2)
+    lr = dsp.peak_f32(out + 4, RATE / 4, RATE / 4, 2)
+    println("  moved 8 m ahead: gain ${synth.voice_gain(v)}, pan ${synth.voice_pan(v)}; left ${l}, right ${lr} (${0.25 * 0.70710678} each)")
+    check("8 m ahead the gain is a quarter, centred at equal power", near(synth.voice_gain(v), 0.25, 0.0001) && near(l, 0.25 * 0.70710678, 0.002) && near(lr, 0.25 * 0.70710678, 0.002))
+    free(out)
+    synth.mixer_free(m)
+
+    // A 1 kHz voice coming at 30 m/s and then going away, placed 60 times a
+    // second: heard 343 / 313 high and then 343 / 373 low.
+    m = world_mixer()
+    car = synth.voice(m, "fx") {
+        sine(1000.0)
+        at(0.0, 0.0, 0.0 - 100.0)
+        distances(1.0, 1000.0)
+        doppler(1.0)
+    }
+    frame = RATE / 60
+    out = calloc(RATE * 2, 4)
+    z = 0.0 - 100.0
+    coming = 0.0
+    going = 0.0
+    k = 0
+    while k < 360 {
+        z = z + 30.0 / 60.0
+        synth.place(car, 3.0, 0.0, z)
+        synth.render(m, out + (k % 60) * frame * 8, frame)
+        if k == 59 {
+            coming = measure_hz(out, frame * 20, frame * 40)
+        }
+        if k == 359 { going = measure_hz(out, frame * 20, frame * 40) }
+        k = k + 1
+    }
+    println("  a voice passing at 30 m/s: ${coming} Hz coming (${1000.0 * 343.0 / 313.0}), ${going} Hz going (${1000.0 * 343.0 / 373.0})")
+    check("a voice coming is heard (c / (c - v)) high and going low, within 0.5 Hz", near(coming, 1000.0 * 343.0 / 313.0, 0.5) && near(going, 1000.0 * 343.0 / 373.0, 0.5))
+    free(out)
+    synth.mixer_free(m)
+
+    // The air: a 6 kHz tone at 300 m against at 5 m, the distance taken out.
+    near_level = air_level(5.0)
+    far_level = air_level(300.0)
+    cutoff = dsp.air_cutoff(300.0, 1.0)
+    println("  6 kHz through the air: ${db(far_level / near_level)} dB at 300 m against 5 m (the air's corner ${cutoff} Hz)")
+    check("the air takes a far voice's highs", far_level < near_level * 0.5 && dsp.air_cutoff(4.0, 1.0) == 20000.0)
+}
+
+// A sine's frequency from the rising zero crossings of `frames` of the left
+// side, the fraction from the first and last crossing's places.
+measure_hz(out: ptr, at: int, frames: int) -> float {
+    x = out as f32[]
+    first = 0.0 - 1.0
+    last = 0.0
+    count = 0
+    i = at + 1
+    while i < at + frames {
+        a = x[(i - 1) * 2] as float
+        b = x[i * 2] as float
+        if a < 0.0 && b >= 0.0 {
+            t = (i - 1) as float + a / (a - b)
+            if first < 0.0 { first = t } else { count = count + 1 }
+            last = t
+        }
+        i = i + 1
+    }
+    if count < 1 { return 0.0 }
+    return (count as float) * RATE as float / (last - first)
+}
+
+// A 6 kHz tone's level at `d` metres with the air, over its distance gain.
+air_level(d: float) -> float {
+    m = world_mixer()
+    v = synth.voice(m, "fx") {
+        sine(6000.0)
+        distances(1.0, 1000.0)
+        air(1.0)
+    }
+    synth.place(v, 0.0, 0.0, 0.0 - d)
+    out = calloc(RATE * 2, 4)
+    synth.render(m, out, RATE / 2)
+    level = dsp.rms_f32(out, RATE / 4, RATE / 4, 2) / dsp.distance_gain(d, 1.0, 1000.0)
+    free(out)
+    synth.mixer_free(m)
+    return level
+}
+
+// ── The mixer ─────────────────────────────────────────────────────────
+
+// A scene: wind, an engine, a blip, a bed, over three buses.
+scene(seed_shift: int) -> *SynthMixer {
+    m = synth.mixer(RATE) {
+        bus("ambience") {
+            reverb(0.8, 0.4, 0.25)
+        }
+        bus("effects") {
+            delay(0.18, 0.35, 0.2)
+            compressor(0.0 - 18.0, 3.0)
+        }
+        master() {
+            limiter(0.0 - 1.0)
+        }
+    }
+    _wind = synth.voice(m, "ambience") {
+        seed(7 + seed_shift)
+        pink(0.8)
+        bandpass(400.0, 0.9)
+        tag("gust")
+        lfo(0.2, 1.2, dsp.S_HOLD)
+        gain(0.6)
+    }
+    _engine = synth.voice(m, "effects") {
+        saw(55.0)
+        saw(55.3, 0.8)
+        square(110.0, 0.3, 0.3)
+        lowpass(700.0, 1.5)
+        tag("tone")
+        drive(2.5, 0.6)
+        gain(0.3)
+        at(4.0, 0.0, 0.0 - 6.0)
+        distances(2.0, 60.0)
+        doppler(1.0)
+        air(1.0)
+    }
+    _blip = synth.voice(m, "effects") {
+        sine(880.0)
+        sweep(1.5, 0.06)
+        adsr(0.002, 0.05, 0.0, 0.04)
+        gain(0.4)
+    }
+    _bed = synth.voice(m, "ambience") {
+        seed(11 + seed_shift)
+        brown(1.0)
+        lowpass(250.0)
+        triangle(110.0, 0.05)
+        lfo(0.1, 0.02)
+        gain(0.3)
+    }
+    return m
+}
+
+// The scene played `seconds`, the engine revving and the blip triggered.
+play_scene(m: *SynthMixer, out: ptr, seconds: int) {
+    engine = nth_voice(m, 1)
+    blip = nth_voice(m, 2)
+    frame = RATE / 60
+    frames = seconds * 60
+    k = 0
+    while k < frames {
+        t = (k as float) / 60.0
+        rpm = 900.0 + 3000.0 * (0.5 + 0.5 * sin(t * 1.3))
+        synth.set_pitch(engine, rpm / 900.0)
+        synth.set(engine, "tone", 400.0 + rpm * 0.4)
+        if k % 20 == 0 { synth.trigger(blip, 0.03) }
+        synth.place(engine, 4.0 * cos(t), 0.0, 0.0 - 6.0 + 3.0 * sin(t))
+        synth.render(m, out + k * frame * 8, frame)
+        k = k + 1
+    }
+}
+
+nth_voice(m: *SynthMixer, i: int) -> *SynthVoice { return synth.voice_at(m, i) }
+
+mixer_checks() {
+    println("the mixer")
+    // The builder and plain calls give the same voice.
+    a = synth.mixer(RATE)
+    va = synth.voice(a, "x") {
+        saw(110.0)
+        lowpass(800.0, 0.9)
+        adsr(0.01, 0.1, 0.6, 0.3)
+        gain(0.5)
+    }
+    b = synth.mixer(RATE)
+    vb = synth.voice(b, "x")
+    synth.saw(vb, 110.0)
+    synth.lowpass(vb, 800.0, 0.9)
+    synth.adsr(vb, 0.01, 0.1, 0.6, 0.3)
+    synth.gain(vb, 0.5)
+    synth.note_on(va)
+    synth.note_on(vb)
+    oa = calloc(RATE * 2, 4)
+    ob = calloc(RATE * 2, 4)
+    synth.render(a, oa, RATE / 2)
+    synth.render(b, ob, RATE / 2)
+    check("a voice built in a block and by plain calls plays the same samples", memcmp(oa, ob, RATE * 4) == 0 && dsp.peak_f32(oa, 0, RATE, 1) > 0.1)
+    synth.mixer_free(a)
+    synth.mixer_free(b)
+
+    // An enveloped voice is silent until its gate; a trigger closes it to
+    // the sample: noise through an instant envelope is the gate itself.
+    m = synth.mixer(RATE)
+    g = synth.voice(m, "") {
+        white(1.0)
+        adsr(0.0, 0.0, 1.0, 0.0)
+    }
+    synth.render(m, oa, RATE / 10)
+    silent = dsp.peak_f32(oa, 0, RATE / 10, 2)
+    synth.trigger(g, 0.05)
+    synth.render(m, oa, RATE / 10)
+    x = oa as f32[]
+    on = 0
+    i = 0
+    while i < RATE / 10 {
+        if x[i * 2] != 0.0 as f32 { on = on + 1 }
+        i = i + 1
+    }
+    println("  before its gate ${silent}; triggered for 50 ms: ${on} samples sound (2400)")
+    check("an enveloped voice is silent until its gate", silent == 0.0)
+    check("a trigger's gate closes on the sample", on == 2400)
+    synth.mixer_free(m)
+
+    // A level set from 0 to 1 at once glides: no sample steps.
+    m = synth.mixer(RATE)
+    s = synth.voice(m, "") {
+        sine(50.0)
+    }
+    synth.set_level(s, 0.0)
+    synth.render(m, oa, RATE / 4)
+    synth.set_level(s, 1.0)
+    synth.render(m, oa, RATE / 4)
+    step = 0.0
+    i = 1
+    while i < RATE / 4 {
+        dlt = fabs((x[i * 2] - x[(i - 1) * 2]) as float)
+        if dlt > step { step = dlt }
+        i = i + 1
+    }
+    at30 = dsp.peak_f32(oa, RATE / 40, RATE / 50, 2) / 0.70710678
+    println("  a level set 0 to 1 at once: the largest step between samples ${step} (a 50 Hz sine's own ${dsp.TAU * 50.0 / RATE as float * 0.7071}), ${at30} of the way by 25 to 45 ms")
+    check("a level set at once glides with no step (zipper) bigger than the tone's own", step < 0.0075)
+    check("and arrives within a few glide times", at30 > 0.55 && at30 < 0.9)
+    synth.mixer_free(m)
+
+    // The revs: set_pitch doubles every oscillator's frequency, glided.
+    m = synth.mixer(RATE)
+    e = synth.voice(m, "") {
+        sine(200.0)
+    }
+    synth.render(m, oa, RATE / 2)
+    low = measure_hz(oa, RATE / 4, RATE / 4)
+    synth.set_pitch(e, 2.0)
+    synth.render(m, oa, RATE / 2)
+    high = measure_hz(oa, RATE / 4, RATE / 4)
+    synth.set(e, "nothing", 3.0)
+    println("  set_pitch 1 to 2: ${low} Hz then ${high} Hz")
+    check("set_pitch moves every oscillator (the revs)", near(low, 200.0, 0.05) && near(high, 400.0, 0.05))
+    synth.mixer_free(m)
+
+    // set() on a tagged filter's cutoff moves it.
+    m = synth.mixer(RATE)
+    f = synth.voice(m, "") {
+        sine(2000.0)
+        lowpass(200.0, 0.7071)
+        tag("cut")
+    }
+    synth.render(m, oa, RATE / 2)
+    shut = dsp.rms_f32(oa, RATE / 4, RATE / 4, 2)
+    synth.set(f, "cut", 20000.0)
+    synth.render(m, oa, RATE / 2)
+    open = dsp.rms_f32(oa, RATE / 4, RATE / 4, 2)
+    println("  a 2 kHz tone through a low-pass tagged \"cut\": ${db(shut / (0.7071 * 0.7071))} dB at 200 Hz, ${db(open / (0.7071 * 0.7071))} dB set to 20 kHz")
+    check("set() glides a tagged filter's cutoff", shut < 0.02 && open > 0.45)
+    synth.mixer_free(m)
+
+    // A bus's tagged effect moved live: the master muffled (indoors).
+    m = synth.mixer(RATE) {
+        master() {
+            lowpass(20000.0)
+            tag("muffle")
+        }
+    }
+    _t = synth.voice(m, "") {
+        sine(3000.0, 0.5)
+    }
+    synth.render(m, oa, RATE / 2)
+    clear = dsp.rms_f32(oa, RATE / 4, RATE / 4, 2)
+    found = synth.set_effect(m, "master", "muffle", 300.0)
+    synth.render(m, oa, RATE / 2)
+    muffled = dsp.rms_f32(oa, RATE / 4, RATE / 4, 2)
+    println("  a 3 kHz tone through the master's low-pass tagged \"muffle\": ${db(clear / (0.5 * 0.70710678 * 0.70710678))} dB open, ${db(muffled / (0.5 * 0.70710678 * 0.70710678))} dB set to 300 Hz")
+    check("set_effect() moves a bus's tagged filter", found && near(db(clear / (0.5 * 0.5)), 0.0, 0.1) && db(muffled / clear) < 0.0 - 30.0 && !synth.set_effect(m, "master", "none", 1.0))
+    synth.mixer_free(m)
+
+    // The scene, twice: the same samples. Another seed: other samples.
+    seconds = 4
+    one = calloc(RATE * seconds * 2, 4)
+    two = calloc(RATE * seconds * 2, 4)
+    three = calloc(RATE * seconds * 2, 4)
+    m1 = scene(0)
+    m2 = scene(0)
+    m3 = scene(1)
+    play_scene(m1, one, seconds)
+    play_scene(m2, two, seconds)
+    play_scene(m3, three, seconds)
+    bytes = RATE * seconds * 8
+    check("the same scene and calls give the same samples, to the bit", memcmp(one, two, bytes) == 0)
+    check("another seed gives other wind", memcmp(one, three, bytes) != 0)
+    bad = dsp.count_bad_f32(one, RATE * seconds * 2)
+    pk = dsp.peak_f32(one, 0, RATE * seconds * 2, 1)
+    println("  the scene: ${seconds} s, peak ${pk} (limited at ${dsp.gain_of(0.0 - 1.0)}), ${bad} samples NaN or denormal")
+    check("the scene is under its limiter's ceiling and all finite", bad == 0 && pk <= dsp.gain_of(0.0 - 1.0) + 0.00001 && pk > 0.05)
+    // The ambience bus's reverb rings on after the wind stops.
+    wind = nth_voice(m1, 0)
+    bed = nth_voice(m1, 3)
+    engine = nth_voice(m1, 1)
+    synth.stop(wind)
+    synth.stop(bed)
+    synth.stop(engine)
+    synth.render(m1, one, RATE / 2)
+    ring = dsp.rms_f32(one, RATE / 10, RATE / 10, 2)
+    println("  wind, bed and engine stopped: the reverb and the echoes ring ${db(ring)} dB 100 ms on; sounding ${synth.sounding(wind)}")
+    check("stop() fades a voice out and the buses' effects ring on", !synth.sounding(wind) && ring > 0.0001)
+    if core.env_int("AE3D_DSP_WAV", 0) == 1 {
+        err = synth.write_wav(WAV, two, RATE * seconds, 2, RATE)
+        println("  wrote ${WAV} ${err}")
+    }
+    free(one)
+    free(two)
+    free(three)
+    synth.mixer_free(m1)
+    synth.mixer_free(m2)
+    synth.mixer_free(m3)
+
+    // Abuse: filters swept past both ends with high Q, the feedback near
+    // one, the drive high, for ten seconds: nothing NaN, denormal or loose.
+    m = synth.mixer(RATE) {
+        bus("wild") {
+            delay(0.05, 0.98, 0.5)
+            reverb(1.0, 0.0, 1.0)
+            limiter(0.0 - 0.5)
+        }
+    }
+    wv = synth.voice(m, "wild") {
+        white(1.0)
+        saw(30.0)
+        bandpass(2000.0, 40.0)
+        tag("bp")
+        lfo(3.0, 6.0)
+        highpass(10.0, 20.0)
+        tag("hp")
+        drive(50.0)
+        lowpass1(10.0)
+        lfo(1.0, 10.0)
+    }
+    buf = calloc(RATE * 2, 4)
+    bad = 0
+    k = 0
+    while k < 10 {
+        synth.set(wv, "bp", 0.0 - 50.0 + (k * 3000) as float)
+        synth.set(wv, "hp", 30000.0 * (k % 2) as float)
+        synth.set_q(wv, "hp", 0.0)
+        synth.render(m, buf, RATE)
+        bad = bad + dsp.count_bad_f32(buf, RATE * 2)
+        k = k + 1
+    }
+    pk = dsp.peak_f32(buf, 0, RATE * 2, 1)
+    synth.stop(wv)
+    k = 0
+    while k < 40 {
+        synth.render(m, buf, RATE)
+        bad = bad + dsp.count_bad_f32(buf, RATE * 2)
+        k = k + 1
+    }
+    println("  ten seconds of abuse and forty of its tail: ${bad} samples NaN or denormal, the abuse's peak ${pk}")
+    check("parameters past their ends make nothing NaN or denormal", bad == 0 && pk <= dsp.gain_of(0.0 - 0.5) + 0.00001)
+    free(buf)
+    free(oa)
+    free(ob)
+    synth.mixer_free(m)
+}
+
+// ── The device ────────────────────────────────────────────────────────
+
+device() {
+    println("the device")
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, 1.0 / 60.0)
+    a = sound.attach_headless(e, RATE)
+    if !sound.headless(a) {
+        println("  SKIP the mix could not be opened headless")
+        engine.engine_free(e)
+        return
+    }
+    m = synth.mixer(RATE)
+    _v = synth.voice(m, "") {
+        sine(500.0, 0.5)
+    }
+    p = synth.play(e, m)
+    queued_first = synth.player_queued(p)
+    k = 0
+    most = 0.0
+    while k < 60 {
+        engine.engine_update(e, 1.0 / 60.0)
+        mix.render(RATE / 60)
+        pk = mix.rendered_peak(0)
+        if pk > most { most = pk }
+        k = k + 1
+    }
+    println("  a 500 Hz tone at 0.5 fed for a second: ${queued_first} frames queued at the start, ${synth.player_queued(p)} at the end, peak ${most} (${0.5 * 0.70710678} centred), ${synth.player_underruns(p)} frames run dry")
+    check("a mixer fed through ae3d.audio plays on the device, centred at equal power", synth.player_stream(p) && near(most, 0.5 * 0.70710678, 0.005))
+    check("the feed keeps the device's queue from running dry", synth.player_underruns(p) == (0 as long) && synth.player_queued(p) > 0)
+    engine.engine_free(e)
+    synth.mixer_free(m)
+}
+
+// ── The cost ──────────────────────────────────────────────────────────
+
+cost() {
+    println("the cost")
+    m = synth.mixer(RATE) {
+        bus("v") { compressor(0.0 - 12.0, 2.0) }
+        bus("room") { reverb(0.6, 0.4, 0.2) }
+    }
+    voices = 64
+    k = 0
+    while k < voices {
+        v = synth.voice(m, "v") {
+            saw(55.0 + k as float)
+            saw(55.5 + k as float, 0.7)
+            pink(0.1)
+            lowpass(800.0, 1.2)
+            lfo(0.3, 1.0)
+            adsr(0.01, 0.2, 0.7, 0.3)
+            gain(0.02)
+            at(k as float - 32.0, 0.0, 0.0 - 10.0)
+            distances(2.0, 80.0)
+            air(1.0)
+        }
+        synth.note_on(v)
+        k = k + 1
+    }
+    out = calloc(RATE * 2, 4)
+    synth.render(m, out, synth.BLOCK)
+    started = platform.time()
+    synth.render(m, out, RATE)
+    took = platform.time() - started
+    blocks = (RATE / synth.BLOCK) as float
+    per_voice = took * 1000.0 / blocks / voices as float
+    per_ms = 1.0 / per_voice
+    println("  ${voices} voices (two saws, pink noise, a swept biquad, ADSR, placed with air) and two buses: a second made in ${took * 1000.0} ms")
+    println("  ${per_voice * 1000.0} us a voice a ${synth.BLOCK}-frame block (${synth.BLOCK as float * 1000.0 / RATE as float} ms of sound): ${per_ms} voices in a millisecond of a block")
+    // Loose: a suite built from source compiles its own C unoptimised (about
+    // three times slower); the number above is the one to read.
+    check("64 voices and a reverb make a second of sound in under three seconds", took < 3.0)
+
+    // The reverb alone, and a bare oscillator, for the doc's table.
+    r = dsp.reverb_new(RATE)
+    started = platform.time()
+    i = 0
+    while i < RATE {
+        dsp.reverb_step(r, 0.1, 0.1)
+        i = i + 1
+    }
+    rv = platform.time() - started
+    o = dsp.osc_new(dsp.SAW)
+    acc = 0.0
+    started = platform.time()
+    i = 0
+    while i < RATE {
+        acc = acc + dsp.osc_step(o, 0.001)
+        i = i + 1
+    }
+    os = platform.time() - started
+    println("  a second of Freeverb (stereo) ${rv * 1000.0} ms; of a saw ${os * 1000.0} ms (${acc})")
+    dsp.reverb_free(r)
+    free(o as ptr)
+    free(out)
+    synth.mixer_free(m)
+}
+
+main() {
+    println("audio_dsp: sound made and shaped, held to numbers offline")
+    oscillators()
+    filters()
+    envelopes()
+    noises()
+    effects()
+    dynamics()
+    world()
+    mixer_checks()
+    device()
+    cost()
+    if g_failures == 0 {
+        println("audio_dsp: all checks passed (${g_checks})")
+    } else {
+        println("audio_dsp: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+}

@@ -153,7 +153,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
     test_net_sight test_net_udp test_net_anim test_fdlibm test_players test_agent test_agent_net
     test_jobs test_assets test_obj_cache test_image_decode test_gltf
     test_loader test_scene_io test_font test_determinism test_gmath
-    test_script"
+    test_script test_audio_dsp"
 # The suites that draw: each needs a window, a GL context or a Vulkan device,
 # and says SKIP where there is none. The macOS and Windows runners have none
 # (run 36919172954: these 61 skipped on macOS), so there each was built --
