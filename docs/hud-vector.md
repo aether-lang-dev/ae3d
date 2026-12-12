@@ -188,7 +188,9 @@ over it, the next shape -- and let go.
 Every shape also takes `translate`, `rotate`, `scale` and `opacity`, about
 its own middle. A shape's children are placed from its top-left (a panel,
 an image) or its middle (a circle, a ring, a pie), move, turn and fade
-with it, and are cut to it after `clip()`. A panel is white with square
+with it, and are cut to it after `clip()`: to the inside of its stroke,
+so a list scrolling in a bordered panel passes under the border rather
+than over it (a rectangle: a rounded corner does not cut them). A panel is white with square
 corners until its block says otherwise, and one given only a stroke has no
 fill. Inside a block, a program's own names come first: a local called
 `fill` or `scale` hides the shape's modifier of that name (the compiler
@@ -239,9 +241,11 @@ ADL GT2; 2026-12-12):
 | "UP" under a quarter turn | 212 pixels inked turned (214 on Vulkan), none where it would lie unturned |
 | A concave L filled | its arms white, its notch the frame, its edge within a pixel |
 | A ring icon (two circles, the inner wound the other way) from SVG path data | its hole the frame; its outer edge blended over 2 pixels or fewer at 96 px and at 24, at the radius its path gives |
+| Text scrolled partly above a clip, under scale 1.6 and 1 | 0 pixels of it outside the clip (1070 and 450 inside) |
+| The same in a panel with a 2-unit border and `clip()` | 0 pixels on or past the border (1020 and 442 inside); 267 and 131 before the clip was inset |
 | The same HUD by `ae3d.hudvg` and by the plain calls | 0 bytes apart, on each renderer |
 | The overlay's rectangles, as they were | white to their edges, blended half over the frame |
-| Vulkan against OpenGL, six frames | 129 channels of 1.7 million differ by more than 16 of 255 |
+| Vulkan against OpenGL, seven frames | 445 channels of 2 million differ by more than 16 of 255 |
 | Draws | one, whatever is asked for |
 
 The existing suites hold the overlay's text, rectangles, clips, images
