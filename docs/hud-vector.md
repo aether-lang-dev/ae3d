@@ -57,8 +57,8 @@ order they are written and still cost one draw.
 The overlay's shader is GLSL text rather than a `quote` tree (the canvas
 and the screen pass are quoted; [screen-pass.md](screen-pass.md)), and the
 shapes extend it where it is: `tools/generate_shaders.ae` compiles it for
-Vulkan as before. Rewriting the overlay as a quote would have moved every
-existing overlay pixel for no gain to the shapes.
+Vulkan as before. Rewriting the overlay as a quote was left alone: it
+would put every existing overlay pixel at risk for no gain to the shapes.
 
 `ae3d.cpucanvas` and `ae3d.vkcanvas` draw a program's meshes into a
 picture with depth; a HUD is not that, and they are not used.
@@ -80,6 +80,14 @@ rectangle, an image). It is 26 now (`hud.VERTEX_FLOATS`, 104 bytes):
 | 17-20 | the stroke's colour, or a radial gradient's outer one |
 | 21-24 | the clip the fragment shader cuts to (unbounded unless the quad is turned) |
 | 25 | the feather |
+
+**What the wider vertex costs.** A quad that is not a shape copies the
+same 17 floats after its nine (zeros, an unbounded clip, no feather) in one
+`memcpy`. `test_overlay`'s HUD of 60 labels and 20 bars (800 quads) takes
+0.07-0.24 ms of CPU to lay out against 0.05-0.10 before (six runs each,
+interleaved, on the machine below with other builds running: about twice
+as long), and its vertices are 499 KB a frame where they were 173 KB, sent
+to the GPU once a frame.
 
 **A shape is one quad and a distance.** The quad is the shape's box grown
 by a pixel (and its feather), in the shape's own frame; the fragment
