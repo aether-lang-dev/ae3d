@@ -292,6 +292,10 @@ program sets one (`engine_set_ui_scale`, or `AE3D_UI_SCALE`).
   shows is cut in proportion. Quads are upright, so the cut is exact,
   nothing is drawn past the panel, and the overlay is still one draw with
   no scissor state.
+- **Shapes.** Rounded panels with borders and gradients, arcs and rings,
+  circles, lines, paths and icons, a transform, and the trailing-block
+  form `hudvg.draw(o) { panel(...) { radius(8.0) fill(c) } }`:
+  [hud-vector.md](hud-vector.md).
 - **Images.** `hud.image_load(o, path)` puts a picture (PNG, JPEG, TGA,
   BMP, or a name given pixels by `picture.register_rgba`) on the overlay's
   1024 x 1024 RGBA image page, once per path, with its edge texels

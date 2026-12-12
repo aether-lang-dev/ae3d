@@ -26,6 +26,7 @@ at the root is the front page; this is the map.
 | [Streaming a world](streaming.md) | `ae3d.worldbake` and `ae3d.stream` (#917): a world cut into cells and their far stand-ins, the cells loaded on workers around the camera and the players and let go behind them, a cell's states, its budget, what it holds, and the `stream.cells` op |
 | [The editor](editor.md) | The scene editor: panels, controls, undo, scene files, how the viewport is drawn |
 | [The game UI layer](ui.md) | Text and screen-space UI for a game: the TrueType reader, the distance-field glyph atlas, layout, and what they are held to |
+| [Shapes for HUDs and menus](hud-vector.md) | Rounded panels, strokes, gradients, arcs and rings, lines, paths and icons in the overlay, antialiased by distance in the fragment shader at any size and turn; clips, a transform, and the trailing-block form `ae3d.hudvg`, on Vulkan and OpenGL |
 | [Performance](performance.md) | How a frame is measured, and where the frames are on the machine the numbers were taken on |
 | [Testing and verification](testing.md) | The suites, the benchmarks, the critique, the frame budget, and how a scene is verified by number rather than by eye |
 | [Saving and loading](persistence.md) | `ae3d.persist`: save slots with pictures, saved off the frame; a system's own state (the bodies' motion); checkpoints and roll back; versions and migrations; what each costs |
