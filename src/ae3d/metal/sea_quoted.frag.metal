@@ -207,8 +207,12 @@ struct WorldState {
     float4 wind_drift;
     float4 cloud_shadow;
     float4 cloud_drift;
+    float4 pushers[32];
+    float4 pusher_motion[32];
+    int pusher_count;
+    char ae_pad2[12];
 };
-static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
+static_assert(sizeof(WorldState) == 2496, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
@@ -230,6 +234,9 @@ static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wi
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, pushers) == 1456, "WorldState.pushers: std140");
+static_assert(__builtin_offsetof(WorldState, pusher_motion) == 1968, "WorldState.pusher_motion: std140");
+static_assert(__builtin_offsetof(WorldState, pusher_count) == 2480, "WorldState.pusher_count: std140");
 
 struct Grid {
     float4 dims;
@@ -296,7 +303,7 @@ static_assert(__builtin_offsetof(CameraBlock, grid) == 592, "CameraBlock.grid: s
 struct WorldBlock {
     WorldState world;
 };
-static_assert(sizeof(WorldBlock) == 1456, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 2496, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
 
 struct ClusterLamp {

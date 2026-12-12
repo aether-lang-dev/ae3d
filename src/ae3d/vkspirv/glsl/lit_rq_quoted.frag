@@ -182,6 +182,9 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 pushers[32];
+    vec4 pusher_motion[32];
+    int pusher_count;
 };
 struct Grid {
     vec4 dims;

@@ -101,6 +101,9 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 pushers[32];
+    vec4 pusher_motion[32];
+    int pusher_count;
 };
 struct DrawMaterial {
     vec3 diffuse;
@@ -245,6 +248,58 @@ vec4 ae3d_shaders_lit_hook_data() {
 
 HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
     return v;
+}
+
+vec2 ae3d_shaders_lit_pushed_lean(vec3 foot, int then) {
+    vec2 lean = vec2(0.0, 0.0);
+    float most = 0.0;
+    int i = 0;
+    while (i < 32) {
+        if (i >= world.pusher_count) {
+            break;
+        }
+        vec4 a = world.pushers[i];
+        vec4 m = world.pusher_motion[i];
+        float cx = a.x;
+        float cz = a.z;
+        float strength = m.x;
+        if (then != 0) {
+            cx = m.z;
+            cz = m.w;
+            strength = m.y;
+        }
+        vec2 d = vec2(foot.x - cx, foot.z - cz);
+        float r = length(d);
+        float reach = max(a.w, 0.01);
+        float gap = abs(foot.y - a.y);
+        if (r < reach && strength > 0.0 && gap < reach * 2.0) {
+            float f = 1.0 - r / reach;
+            float push = f * f * strength * clamp(2.0 - gap / reach, 0.0, 1.0);
+            lean = lean + d * (push / max(r, 0.0001));
+            most = max(most, push);
+        }
+        i = i + 1;
+    }
+    float size = length(lean);
+    if (size > most && size > 0.0) {
+        lean = lean * (most / size);
+    }
+    return lean;
+}
+
+vec3 ae3d_shaders_lit_pushed_bend(vec3 p, vec3 foot, float height, vec2 lean) {
+    float size = length(lean);
+    if (size <= 0.0) {
+        return vec3(0.0);
+    }
+    float reach = max(height, 0.01);
+    float rise = max(p.y - foot.y, 0.0);
+    float h = min(rise / reach, 1.5);
+    float angle = min(size, 1.0) * 1.3;
+    vec2 way = lean / size;
+    float over = reach * h * h * sin(angle);
+    float drop = rise * h * (1.0 - cos(angle));
+    return vec3(way.x * over, 0.0 - drop, way.y * over);
 }
 
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
@@ -481,6 +536,12 @@ void main() {
         stood = hooked.position;
         placed_at = (draw.light_space * vec4(stood, 1.0));
     }
+    if (draw.sway.z > 0.0 && world.pusher_count > 0) {
+        vec3 foot = model_matrix[3].xyz;
+        vec2 lean = ae3d_shaders_lit_pushed_lean(vec3(stood.x, foot.y, stood.z), 0);
+        stood = stood + ae3d_shaders_lit_pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z);
+        placed_at = (draw.light_space * vec4(stood, 1.0));
+    }
     if (draw.sway_mode != 0) {
         vec3 world_pos = stood + ae3d_shaders_lit_wind_sway(stood, model_matrix[3].xyz, draw.sway_mode, draw.sway, material.cutout, world.wind_drift.xy);
         placed_at = (draw.light_space * vec4(world_pos, 1.0));
@@ -488,7 +549,11 @@ void main() {
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade(vec3(1.0));
         vec4 bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0);
-        vec3 blade_at = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_drift.xy);
+        vec3 blade_now = blade.at;
+        if (draw.sway.z > 0.0 && world.pusher_count > 0) {
+            blade_now = blade.at + ae3d_shaders_lit_pushed_bend(blade.at, blade.root, blade.height, ae3d_shaders_lit_pushed_lean(blade.root, 0) * draw.sway.z);
+        }
+        vec3 blade_at = blade_now + ae3d_shaders_lit_wind_sway(blade_now, blade.root, 2, bend, 0.0, world.wind_drift.xy);
         placed_at = (draw.light_space * vec4(blade_at, 1.0));
     }
     gl_Position = placed_at;

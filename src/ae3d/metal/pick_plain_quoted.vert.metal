@@ -191,8 +191,12 @@ struct WorldState {
     float4 wind_drift;
     float4 cloud_shadow;
     float4 cloud_drift;
+    float4 pushers[32];
+    float4 pusher_motion[32];
+    int pusher_count;
+    char ae_pad2[12];
 };
-static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
+static_assert(sizeof(WorldState) == 2496, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
@@ -214,6 +218,9 @@ static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wi
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, pushers) == 1456, "WorldState.pushers: std140");
+static_assert(__builtin_offsetof(WorldState, pusher_motion) == 1968, "WorldState.pusher_motion: std140");
+static_assert(__builtin_offsetof(WorldState, pusher_count) == 2480, "WorldState.pusher_count: std140");
 
 struct DrawMaterial {
     packed_float3 diffuse;
@@ -330,7 +337,7 @@ static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std14
 struct WorldBlock {
     WorldState world;
 };
-static_assert(sizeof(WorldBlock) == 1456, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 2496, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
 
 struct ae_pick_plain_vertex_in {
@@ -414,6 +421,58 @@ static float4 ae3d_shaders_lit_hook_data(float4 instanceData, constant Draw& dra
 
 static HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
     return v;
+}
+
+static float2 ae3d_shaders_lit_pushed_lean(float3 foot, int then, constant WorldState& world) {
+    float2 lean = float2(0.0, 0.0);
+    float most = 0.0;
+    int i = 0;
+    while (i < 32) {
+        if (i >= world.pusher_count) {
+            break;
+        }
+        float4 a = world.pushers[i];
+        float4 m = world.pusher_motion[i];
+        float cx = a.x;
+        float cz = a.z;
+        float strength = m.x;
+        if (then != 0) {
+            cx = m.z;
+            cz = m.w;
+            strength = m.y;
+        }
+        float2 d = float2(foot.x - cx, foot.z - cz);
+        float r = length(d);
+        float reach = max(a.w, 0.01);
+        float gap = abs(foot.y - a.y);
+        if (r < reach && strength > 0.0 && gap < reach * 2.0) {
+            float f = 1.0 - r / reach;
+            float push = f * f * strength * clamp(2.0 - gap / reach, 0.0, 1.0);
+            lean = lean + d * (push / max(r, 0.0001));
+            most = max(most, push);
+        }
+        i = i + 1;
+    }
+    float size = length(lean);
+    if (size > most && size > 0.0) {
+        lean = lean * (most / size);
+    }
+    return lean;
+}
+
+static float3 ae3d_shaders_lit_pushed_bend(float3 p, float3 foot, float2 lean, constant Draw& draw) {
+    float size = length(lean);
+    if (size <= 0.0) {
+        return float3(0.0);
+    }
+    float reach = max(draw.sway.w, 0.01);
+    float rise = max(p.y - foot.y, 0.0);
+    float h = min(rise / reach, 1.5);
+    float angle = min(size, 1.0) * 1.3;
+    float2 way = lean / size;
+    float over = reach * h * h * sin(angle);
+    float drop = rise * h * (1.0 - cos(angle));
+    return float3(way.x * over, 0.0 - drop, way.y * over);
 }
 
 static float ae3d_shaders_lit_cloud_hash(float3 p) {
@@ -534,6 +593,13 @@ vertex ae_pick_plain_vertex_out ae_pick_plain_vertex_vertex(
     float3 stood = frag_pos0;
     if (dot(hook_shift, hook_shift) > 0.0) {
         stood = hooked.position;
+        frag_pos = stood;
+        clip_now = (eye.view_projection * float4(stood, 1.0));
+    }
+    if (draw.sway.z > 0.0 && world.pusher_count > 0) {
+        float3 foot = model_matrix[3].xyz;
+        float2 lean = ae3d_shaders_lit_pushed_lean(float3(stood.x, foot.y, stood.z), 0, world);
+        stood = stood + ae3d_shaders_lit_pushed_bend(stood, foot, lean * draw.sway.z, draw);
         frag_pos = stood;
         clip_now = (eye.view_projection * float4(stood, 1.0));
     }
