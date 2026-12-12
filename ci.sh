@@ -268,8 +268,14 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined;
     #   a script it loads, which links the engine library build.sh makes.
-    if [ -n "${AE3D_CI_LIB_DIR:-}" ] &&
-       ! grep -qE '^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open' "$1"; then
+    # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
+    # built while the suites that cannot use it are, which go first: a suite
+    # that can waits here for it, and builds from source if it did not build.
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1"; then
+        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
+    fi
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1" &&
+       [ "$(cut -d' ' -f1 "$AE3D_CI_LIB_DIR/state")" = built ]; then
         lib_out="$PWD/build/$target"
         lib_started=$SECONDS
         if (cd "$AE3D_CI_LIB_DIR/consumer" && ae build --lib "$AE3D_CI_LIB_DIR" "$1" -o "$lib_out") \
@@ -810,7 +816,14 @@ run_suite() {   # run_suite <name> <backends>
 # suite that calls one does not build against it and falls back (build_one).
 # The consumer directory has the tests and examples a suite imports by path
 # but not src/, which would otherwise come first and compile the engine in.
-engine_library() {
+#
+# It builds in the background, beside the suites that cannot use it (build_one
+# takes those first): one aetherc and one cc over the whole engine, 297 s on a
+# four-core Linux runner, where the cores built nothing else while it did.
+# `state` in its directory says how it went once it has: `built <s> <left
+# out>` or `failed <s>`.
+AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open'
+engine_library_start() {
     AE3D_CI_LIB_DIR=""
     [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0
     case "$(uname -s)" in
@@ -818,14 +831,32 @@ engine_library() {
         Darwin) lib_ext=dylib ;;
         *)      return 0 ;;
     esac
-    lib_dir="${TMPDIR:-/tmp}/ae3d_lib"
-    rm -rf "$lib_dir"
-    mkdir -p "$lib_dir/consumer"
+    AE3D_CI_LIB_DIR="${TMPDIR:-/tmp}/ae3d_lib"
+    rm -rf "$AE3D_CI_LIB_DIR"
+    mkdir -p "$AE3D_CI_LIB_DIR/consumer"
+    engine_library "$AE3D_CI_LIB_DIR" "$lib_ext" &
+    lib_pid=$!
+}
+
+engine_library_said() {   # after the suites' builds: how the library went
+    [ -n "${AE3D_CI_LIB_DIR:-}" ] || return 0
+    wait "$lib_pid" 2>/dev/null || true
+    read -r lib_how lib_secs lib_left <"$AE3D_CI_LIB_DIR/state"
+    if [ "$lib_how" = built ]; then
+        echo "        libae3d built in $lib_secs s beside them, $lib_left of its functions left out of it"
+    else
+        echo "        libae3d did not build ($lib_secs s); every suite built from source:"
+        grep -E "^error|error:" "$AE3D_CI_LIB_DIR/build.log" | head -5 | sed 's/^/          /'
+    fi
+}
+
+engine_library() {   # engine_library <dir> <ext>
+    lib_dir="$1"
     lib_started=$SECONDS
     if ! ae build --emit=lib --package ae3d --shared-runtime --with=fs,net,os,extern --lib src \
-            -o "$lib_dir/libae3d.$lib_ext" >"$lib_dir/build.log" 2>&1; then
-        echo "        libae3d did not build; every suite builds from source:"
-        grep -E "^error|error:" "$lib_dir/build.log" | head -5 | sed 's/^/          /'
+            -o "$lib_dir/libae3d.$2" >"$lib_dir/build.log" 2>&1; then
+        echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
+        mv "$lib_dir/state.part" "$lib_dir/state"
         return 0
     fi
     ln -s "$ROOT/tests" "$lib_dir/consumer/tests"
@@ -847,14 +878,22 @@ name = "ae3d-suites"
 [build]
 cflags = "-ffp-contract=off -O0"
 EOF
-    AE3D_CI_LIB_DIR="$lib_dir"
-    echo "        libae3d built in $((SECONDS - lib_started)) s, $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log") of its functions left out of it"
+    echo "built $((SECONDS - lib_started)) $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log")" \
+        >"$lib_dir/state.part"
+    mv "$lib_dir/state.part" "$lib_dir/state"
 }
 
 step "test suites"
 SUITES="$(suite_sources)"
-engine_library
-export AE3D_CI_LIB_DIR
+engine_library_start
+export AE3D_CI_LIB_DIR AE3D_CI_LIB_OFF
+# Built in this order: the suites the library cannot take first, while it
+# builds, then the ones it can. Run in SUITES' order as before.
+SUITES_BUILT="$SUITES"
+if [ -n "$AE3D_CI_LIB_DIR" ]; then
+    SUITES_BUILT="$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" && echo "$s"; done)
+$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" || echo "$s"; done)"
+fi
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
     drawn="$(AE3D_CI_GPU=1 suite_sources | wc -l)"
     drawn=$((drawn - $(printf '%s\n' $SUITES | wc -l)))
@@ -865,7 +904,8 @@ fi
 # time but for the few marked `// ci: optimised` (#511). test_motion's
 # compiles in 4 s for 16, and runs in the same 5.4 s.
 export SUITE_CFLAGS=-O0
-build_together $SUITES
+build_together $SUITES_BUILT
+engine_library_said
 unset SUITE_CFLAGS AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/runs"
 runs_started=$SECONDS
