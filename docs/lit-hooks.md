@@ -10,7 +10,10 @@ for: each clump bent away from whatever walks through it, its ripeness,
 growth and whether it is cut read from its instance's own data
 ([below](#each-instances-own-data)), its heads given a sheen on the crests of the
 gusts, and the rest of its lighting, shadows, fog and pick the scene's.
-`examples/wheat_field.ae` is that field ([below](#the-example)).
+`examples/wheat_field.ae` is that field ([below](#the-example)). A hook
+that captures a `lithooks.WorldPushers` is handed the world's pushers by the
+engine, as the wheat's are ([pushers.md](pushers.md#in-a-programs-own-hooks));
+the one below carries pushers of its own instead, to show a captured struct.
 
 ```aether
 wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *LitHooks {
@@ -390,9 +393,12 @@ What a hook does not reach:
 one instanced model, drawn with `examples/lib/wheat`'s hooks after the
 farm game's crops shader: the vertex hook bends each clump from its foot
 by the square of its height -- a lean down the wind, a sway of its own, a
-gust's crest rolling across the field -- and away from up to twelve
-pushers (a ball rolling through the wheat and a hare running rings), the
-wind, the time and the pushers captured and set every frame. Each clump's
+gust's crest rolling across the field -- and away from the world's
+pushers ([pushers.md](pushers.md): a ball rolling through the wheat and a
+hare running rings, each a pusher following its model, the stalks they
+cross standing again behind them), read from the `lithooks.WorldPushers`
+it captures through `pushed_lean_at`; the wind and the time captured and
+set every frame. Each clump's
 ripeness, growth (a patch sown late stands short) and whether it is cut
 are its instance's data, set in a `lithooks.per_instance` block; the ball
 cuts what it rolls over, the program setting those clumps' data as it
