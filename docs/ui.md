@@ -379,6 +379,14 @@ the same, so a menu written for the game works unchanged in its viewport.
   until it fits the screen less 12 points: its panel and widgets together,
   their text with them. Its last button is shown and is pressed where it
   shows. A menu that fits, however tight, is drawn as it was placed.
+- **Scrolling** ([menu-scroll.md](menu-scroll.md)). A list of rows in a
+  box of its own (`scroll_list`: an inventory, a save list, a quest log)
+  or a panel whose widgets run past it (`scroll_panel`: a settings page)
+  scrolls inside its clip by the wheel, by a drag with momentum and a
+  spring back from past its ends, by its scrollbar's thumb, and by the
+  keys and pad, which keep the selection in view. Rows may each have their
+  own height; only those in view are laid out and drawn. The engine steps
+  it each frame with `menu.advance`.
 
 `examples/game_hud.ae` opens a pause menu with Escape or Start.
 `tests/test_menu.ae` drives a menu with injected cursor, key, pad and text

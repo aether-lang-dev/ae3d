@@ -1,0 +1,581 @@
+// ae3d.wakes -- what moves through water stirs it (docs/wakes.md): a boat,
+// a swimmer, a duck, a wading heron, a ball thrown in. Opt-in per body of
+// water, over the ripples it already draws (ae3d.ripples), read from the
+// world's pushers (docs/pushers.md) so the one pusher that parts the reeds
+// round a walker stirs the pond when it wades in.
+//
+//   waves = ripples.ripples_new(256, 64.0, 0.0, 0.0)
+//   water.simulation_set_ripples(sea, waves)
+//   pond = wakes.wakes(waves) {
+//       wake_strength(1.0)
+//       wake_fade(4.0)
+//   }
+//   boat_push = core.pusher(0.0, 0.0, 0.0) {
+//       pusher_reach(1.2)
+//       pusher_strength(0.0)                 // bends nothing; stirs the water
+//       pusher_follow(boat, 0.0)
+//   }
+//   // water.simulation_update(sea, delta) stirs them each frame
+//
+// Two parts, each cheap and each the same for the same steps:
+//
+//   - Rings. Where a source touches the water it pushes a dip into the
+//     ripples' field as it moves (the further, the deeper), as it bobs (the
+//     sinking, not the rising), and a splash where it drops in from above
+//     (the faster, the bigger): the damped wave equation spreads each as a
+//     ring and lets it die. What the ripples did already for a floating
+//     body (ae3d.buoyancy), now for anything.
+//   - The Kelvin wake. A body moving through deep water leaves a V whose
+//     arms open at 19.47 degrees either side of its track whatever its
+//     speed (Kelvin, 1887): dispersion, which the ripples' non-dispersive
+//     field cannot do (its V is the Mach cone, asin(c / v), none at all
+//     under the ripple speed). So the wake's pattern is drawn instead of
+//     solved: each source keeps a trail of where it went, and every frame
+//     the pattern is laid behind it along that trail -- the two arms, and
+//     the transverse waves across between them -- as a field over the
+//     waves (ripples_overlay), the crests Kelvin's wavelength 2 pi v^2 / g
+//     apart at the speed the source had there. It follows the track round
+//     a turn, fades over `wake_fade` seconds behind a source that stops or
+//     goes, and is gone past `wake_length` metres.
+//
+// A source touches the water when it is no more than its reach over the
+// level and no more than `wake_depth` metres under it, fully at the level
+// and less the further either way: a walker on the bank stirs nothing, a
+// fish deep down nothing, a heron wading at its feet's pusher does.
+import std.heap
+import ae3d.core
+import ae3d.ripples
+
+exports (
+    Wakes, KELVIN_ANGLE, TRAIL_POINTS, GRAVITY,
+    wakes, wakes_new, wakes_free, wake_strength, wake_kelvin, wake_rings, wake_fade, wake_length, wake_depth,
+    wake_pushers, wakes_stir, wakes_splash, wakes_ripples, wakes_touching, wakes_trail_points, wakes_level,
+    wakes_wavelength
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern exp(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+
+// asin(1 / 3): the half-angle of a Kelvin wake, in radians (19.47 degrees).
+const KELVIN_ANGLE = 0.33983690945412193
+// The trail points each source keeps, the oldest dropped first.
+const TRAIL_POINTS = 96
+const GRAVITY = 9.81
+const PI = 3.141592653589793
+// Floats a trail point: x, z, path metres when laid, age, speed, reach,
+// heading x, heading z.
+const POINT_FLOATS = 8
+// How deep a dip a source pushes into the ripples for each metre it moves
+// through the water, and for each metre it sinks; how deep a splash for
+// each metre a second it drops in at, a metre of its reach.
+const STIR = 0.05
+const BOB = 0.25
+const SPLASH = 0.02
+// The Kelvin pattern's crest height at a speed of 3 m/s and a reach of a
+// metre, its arms' over its transverse waves'.
+const CREST = 0.1
+const TRANSVERSE = 0.45
+
+// One pusher's slot followed through the stirs.
+struct Track {
+    on: bool                // a live pusher was in the slot at the last stir
+    x: float                // where it was then
+    y: float
+    z: float
+    touch: float            // how much it touched the water then (0 to 1)
+    travelled: float        // metres it has gone through the water
+    speed: float            // its speed across, smoothed
+    hx: float               // its heading, smoothed
+    hz: float
+    first: int              // the ring of trail points: the oldest's index
+    count: int
+    trail: ptr              // float[TRAIL_POINTS * POINT_FLOATS]
+}
+
+struct Wakes {
+    ripples: ptr            // the *Ripples it stirs
+    level: float            // the water's level (water.simulation_update's)
+    strength: float
+    kelvin: float
+    rings: float
+    fade: float
+    length: float
+    depth: float
+    pushers: bool
+    tracks: ptr             // Track[core.PUSHER_SLOTS]
+    touching: int           // sources touching the water at the last stir
+}
+
+fn clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+fn track_at(wk: *Wakes, k: int) -> *Track { return (wk.tracks + k * sizeof(Track)) as *Track }
+
+// Wakes on `waves`, stirred by the world's pushers: every setting at its
+// default, the block after it setting the rest (wake_strength, wake_kelvin,
+// wake_rings, wake_fade, wake_length, wake_depth, wake_pushers):
+//
+//     pond = wakes.wakes(waves) {
+//         wake_fade(4.0)
+//     }
+//
+// The ripples carry it (water.simulation_update stirs it before it steps
+// them); one wakes a field, the last made the one stirred.
+wakes(waves: *Ripples) -> *Wakes {
+    return wakes_new(waves)
+}
+
+wakes_new(waves: *Ripples) -> *Wakes {
+    wk = heap.new(Wakes)
+    wk.ripples = waves as ptr
+    wk.level = 0.0
+    wk.strength = 1.0
+    wk.kelvin = 1.0
+    wk.rings = 1.0
+    wk.fade = 4.0
+    wk.length = 24.0
+    wk.depth = 1.0
+    wk.pushers = true
+    wk.touching = 0
+    wk.tracks = calloc(core.PUSHER_SLOTS, sizeof(Track))
+    k = 0
+    while k < core.PUSHER_SLOTS {
+        t = track_at(wk, k)
+        t.trail = calloc(TRAIL_POINTS * POINT_FLOATS, 8)
+        k = k + 1
+    }
+    if waves != null { waves.wakes = wk as ptr }
+    return wk
+}
+
+// The wakes gone, their ripples no longer stirred (the waves they made
+// die down as before), the overlay cleared.
+wakes_free(wk: *Wakes) {
+    if wk == null { return }
+    r = wk.ripples as *Ripples
+    if r != null {
+        if r.wakes == (wk as ptr) { r.wakes = null }
+        clear_overlay(r)
+    }
+    k = 0
+    while k < core.PUSHER_SLOTS {
+        free(track_at(wk, k).trail)
+        k = k + 1
+    }
+    free(wk.tracks)
+    heap.free(wk)
+}
+
+// ── Settings: in the block, or called with the wakes first ──────────────
+
+// How big every wake is, 1 as made, 0 none, up to 4.
+wake_strength(_ctx: ptr, strength: float) {
+    wk = _ctx as *Wakes
+    if wk == null { return }
+    wk.strength = strength
+    if wk.strength < 0.0 { wk.strength = 0.0 }
+    if wk.strength > 4.0 { wk.strength = 4.0 }
+}
+// The Kelvin pattern's share, 1 as made, 0 for rings alone.
+wake_kelvin(_ctx: ptr, share: float) {
+    wk = _ctx as *Wakes
+    if wk == null { return }
+    wk.kelvin = share
+    if wk.kelvin < 0.0 { wk.kelvin = 0.0 }
+}
+// The rings' share (what moving, bobbing and dropping in push into the
+// ripples), 1 as made, 0 for the pattern alone.
+wake_rings(_ctx: ptr, share: float) {
+    wk = _ctx as *Wakes
+    if wk == null { return }
+    wk.rings = share
+    if wk.rings < 0.0 { wk.rings = 0.0 }
+}
+// The seconds a wake takes to die away behind a source (4 when not set).
+wake_fade(_ctx: ptr, seconds: float) {
+    wk = _ctx as *Wakes
+    if wk == null { return }
+    wk.fade = seconds
+    if wk.fade < 0.1 { wk.fade = 0.1 }
+}
+// The metres a V trails behind its source (24 when not set).
+wake_length(_ctx: ptr, metres: float) {
+    wk = _ctx as *Wakes
+    if wk == null { return }
+    wk.length = metres
+    if wk.length < 1.0 { wk.length = 1.0 }
+}
+// How far under the level a source still stirs it (1 m when not set).
+wake_depth(_ctx: ptr, metres: float) {
+    wk = _ctx as *Wakes
+    if wk == null { return }
+    wk.depth = metres
+    if wk.depth < 0.01 { wk.depth = 0.01 }
+}
+// Whether the world's pushers stir it (they do when not set).
+wake_pushers(_ctx: ptr, on: bool) {
+    wk = _ctx as *Wakes
+    if wk != null { wk.pushers = on }
+}
+
+wakes_ripples(wk: *Wakes) -> *Ripples { return wk.ripples as *Ripples }
+// The sources that touched the water at the last stir.
+wakes_touching(wk: *Wakes) -> int { return wk.touching }
+// The level it was last stirred at.
+wakes_level(wk: *Wakes) -> float { return wk.level }
+
+// The trail points every source keeps between them now.
+wakes_trail_points(wk: *Wakes) -> int {
+    n = 0
+    k = 0
+    while k < core.PUSHER_SLOTS {
+        n = n + track_at(wk, k).count
+        k = k + 1
+    }
+    return n
+}
+
+// Kelvin's wavelength for a source at `speed` m/s: 2 pi v^2 / g, the
+// transverse waves' crest to crest.
+wakes_wavelength(speed: float) -> float {
+    return 2.0 * PI * speed * speed / GRAVITY
+}
+
+// A splash at (x, z): something `radius` metres across dropping in at
+// `speed` m/s. Rings spread from it.
+wakes_splash(wk: *Wakes, x: float, z: float, radius: float, speed: float) {
+    if wk == null || wk.ripples == null { return }
+    s = speed
+    if s < 0.0 { s = 0.0 - s }
+    if s > 12.0 { s = 12.0 }
+    r = radius
+    if r < 0.05 { r = 0.05 }
+    depth = SPLASH * s * r * wk.rings * wk.strength
+    if depth > 0.0 { ripples.ripples_disturb(wk.ripples as *Ripples, x, z, r, depth) }
+}
+
+// ── The stir: once a frame, before the ripples step ─────────────────────
+
+// How much a source at height `y`, reaching `reach`, touches water at
+// `level`.
+fn touch_of(wk: *Wakes, y: float, reach: float) -> float {
+    above = y - wk.level
+    if above >= 0.0 { return clamp01(1.0 - above / reach) }
+    return clamp01(1.0 - (0.0 - above) / wk.depth)
+}
+
+fn trail_point(t: *Track, i: int) -> int {
+    return ((t.first + i) % TRAIL_POINTS) * POINT_FLOATS
+}
+
+fn trail_push(t: *Track, x: float, z: float, reach: float) {
+    if t.count >= TRAIL_POINTS {
+        t.first = (t.first + 1) % TRAIL_POINTS
+        t.count = t.count - 1
+    }
+    at = trail_point(t, t.count)
+    p = t.trail as float[]
+    p[at] = x
+    p[at + 1] = z
+    p[at + 2] = t.travelled
+    p[at + 3] = 0.0
+    p[at + 4] = t.speed
+    p[at + 5] = reach
+    p[at + 6] = t.hx
+    p[at + 7] = t.hz
+    t.count = t.count + 1
+}
+
+// The trail aged `seconds`, what has faded or fallen too far behind gone
+// from its old end.
+fn trail_age(wk: *Wakes, t: *Track, seconds: float) {
+    p = t.trail as float[]
+    i = 0
+    while i < t.count {
+        at = trail_point(t, i)
+        p[at + 3] = p[at + 3] + seconds
+        i = i + 1
+    }
+    while t.count > 0 {
+        at = trail_point(t, 0)
+        if p[at + 3] < wk.fade && t.travelled - p[at + 2] < wk.length { break }
+        t.first = (t.first + 1) % TRAIL_POINTS
+        t.count = t.count - 1
+    }
+}
+
+fn track_start(t: *Track, p: *Pusher) {
+    t.on = true
+    t.x = p.x
+    t.y = p.y
+    t.z = p.z
+    t.travelled = 0.0
+    t.speed = 0.0
+    t.hx = 1.0
+    t.hz = 0.0
+    t.first = 0
+    t.count = 0
+    t.touch = 0.0
+}
+
+// The wakes `seconds` on at the water's `level`: each pusher's track
+// followed, the rings pushed into the ripples, the trails aged and the
+// Kelvin pattern laid again over the waves. water.simulation_update calls
+// it before it steps the ripples; a program stepping ripples of its own
+// calls it itself.
+wakes_stir(wk: *Wakes, level: float, seconds: float) {
+    if wk == null || wk.ripples == null { return }
+    wk.level = level
+    r = wk.ripples as *Ripples
+    cell = ripples.ripples_extent(r) / (ripples.ripples_cells(r) as float)
+    wk.touching = 0
+    k = 0
+    while k < core.PUSHER_SLOTS {
+        t = track_at(wk, k)
+        p = null as *Pusher
+        if wk.pushers { p = core.pusher_in_slot(k) }
+        if p == null {
+            t.on = false
+        } else if !t.on {
+            track_start(t, p)
+            t.touch = touch_of(wk, p.y, p.reach)
+        } else if seconds > 0.0 {
+            follow(wk, t, p, seconds, cell)
+        }
+        if seconds > 0.0 { trail_age(wk, t, seconds) }
+        k = k + 1
+    }
+    lay(wk, r, cell)
+}
+
+// One pusher a stir on: its rings, its speed and heading, its trail.
+fn follow(wk: *Wakes, t: *Track, p: *Pusher, seconds: float, cell: float) {
+    dx = p.x - t.x
+    dz = p.z - t.z
+    dy = p.y - t.y
+    moved = sqrt(dx * dx + dz * dz)
+    reach = p.reach
+    // A jump no body makes in a frame: a slot given to another pusher, or
+    // one moved somewhere new. Followed afresh from there.
+    if moved > 40.0 * seconds + 4.0 * reach {
+        track_start(t, p)
+        t.touch = touch_of(wk, p.y, reach)
+        return
+    }
+    touch = touch_of(wk, p.y, reach)
+    was = t.touch
+    if touch > 0.0 {
+        wk.touching = wk.touching + 1
+        speed = moved / seconds
+        ease = seconds * 4.0
+        if ease > 1.0 { ease = 1.0 }
+        t.speed = t.speed + (speed - t.speed) * ease
+        if moved > 0.000001 {
+            t.hx = t.hx + (dx / moved - t.hx) * ease
+            t.hz = t.hz + (dz / moved - t.hz) * ease
+            h = sqrt(t.hx * t.hx + t.hz * t.hz)
+            if h > 0.000001 {
+                t.hx = t.hx / h
+                t.hz = t.hz / h
+            }
+        }
+        r = wk.ripples as *Ripples
+        push = wk.rings * wk.strength * touch
+        if push > 0.0 {
+            // Its sweep, a dip at most half its reach apart along the way.
+            if moved > 0.0 {
+                gap = reach * 0.5
+                if gap < cell { gap = cell }
+                stamps = (moved / gap) as int + 1
+                along = moved / (stamps as float)
+                deep = STIR * along * push
+                s = 1
+                while s <= stamps {
+                    f = (s as float) / (stamps as float)
+                    ripples.ripples_disturb(r, t.x + dx * f, t.z + dz * f, reach, deep)
+                    s = s + 1
+                }
+            }
+            // Its sinking, as it bobs.
+            if dy < 0.0 && was > 0.0 { ripples.ripples_disturb(r, p.x, p.z, reach, BOB * (0.0 - dy) * push) }
+        }
+        // In from above: a splash, the faster the bigger.
+        if was <= 0.0 && dy < 0.0 { wakes_splash(wk, p.x, p.z, reach, (0.0 - dy) / seconds) }
+        t.travelled = t.travelled + moved
+        spacing = reach * 0.35
+        if spacing < cell * 1.5 { spacing = cell * 1.5 }
+        last = t.travelled - spacing - 1.0
+        if t.count > 0 { last = (t.trail as float[])[trail_point(t, t.count - 1) + 2] }
+        if t.travelled - last >= spacing { trail_push(t, p.x, p.z, reach) }
+    }
+    t.x = p.x
+    t.y = p.y
+    t.z = p.z
+    t.touch = touch
+}
+
+fn clear_overlay(r: *Ripples) {
+    if r.over == null { return }
+    o = r.over as float[]
+    i = 0
+    n = ripples.ripples_cells(r)
+    while i < n * n {
+        o[i] = 0.0
+        i = i + 1
+    }
+}
+
+// The Kelvin pattern of every trail, laid again over the waves.
+fn lay(wk: *Wakes, r: *Ripples, cell: float) {
+    any = false
+    k = 0
+    while k < core.PUSHER_SLOTS {
+        if track_at(wk, k).count > 1 { any = true }
+        k = k + 1
+    }
+    if !any && r.over == null { return }
+    _o = ripples.ripples_overlay(r)
+    clear_overlay(r)
+    if wk.kelvin <= 0.0 || wk.strength <= 0.0 { return }
+    k = 0
+    while k < core.PUSHER_SLOTS {
+        t = track_at(wk, k)
+        if t.count > 1 { lay_trail(wk, r, t, cell) }
+        k = k + 1
+    }
+}
+
+// One trail's pattern: at each of its points, the two arms' crests where
+// the V's edges are that far behind, and the transverse crests across
+// between them, each a short smooth patch whose crests are laid by the
+// cell's own distance behind the source, so the patches of neighbouring
+// points agree where they overlap and sum to one wave train.
+fn lay_trail(wk: *Wakes, r: *Ripples, t: *Track, cell: float) {
+    p = t.trail as float[]
+    spread = tan(KELVIN_ANGLE)
+    i = 0
+    while i < t.count {
+        at = trail_point(t, i)
+        px = p[at]
+        pz = p[at + 1]
+        behind = t.travelled - p[at + 2]
+        age = p[at + 3]
+        speed = p[at + 4]
+        reach = p[at + 5]
+        hx = p[at + 6]
+        hz = p[at + 7]
+        // The spacing to the next point newer, what this one's patch
+        // stands for along the track.
+        gap = reach * 0.35
+        if gap < cell * 1.5 { gap = cell * 1.5 }
+        if i + 1 < t.count {
+            nx = p[trail_point(t, i + 1)]
+            nz = p[trail_point(t, i + 1) + 1]
+            gap = sqrt((nx - px) * (nx - px) + (nz - pz) * (nz - pz))
+        }
+        life = 1.0 - age / wk.fade
+        if life > 0.0 && behind > 0.0 && speed > 0.05 && gap > 0.0 {
+            // The crest: grows in over its source's reach, thins as it
+            // spreads, fades with age and toward the V's end.
+            grow = clamp01(behind / (reach * 1.5))
+            far = 1.0 - behind / wk.length
+            if far < 0.0 { far = 0.0 }
+            size = reach
+            if size > 2.0 { size = 2.0 }
+            pace = speed / 3.0
+            if pace > 2.0 { pace = 2.0 }
+            amp = CREST * wk.strength * wk.kelvin * size * pace * grow * far * life * life /
+                  sqrt(1.0 + behind / (reach * 2.0))
+            wavelength = wakes_wavelength(speed)
+            if wavelength < cell * 4.0 { wavelength = cell * 4.0 }
+            if wavelength > wk.length * 0.5 { wavelength = wk.length * 0.5 }
+            // The arms' crests: the short oblique feathers along a V's
+            // edge, a third of the transverse waves' length (no shorter
+            // than four cells), which is what reads as a wake from above.
+            feathers = wavelength / 3.0
+            if feathers < cell * 4.0 { feathers = cell * 4.0 }
+            // Across the track, its right.
+            nx = 0.0 - hz
+            nz = hx
+            half = behind * spread
+            // The arms, each a patch along the V's edge.
+            width = reach * 0.4
+            if width < cell * 1.2 { width = cell * 1.2 }
+            width = width + behind * 0.03
+            side = 0 - 1
+            while side <= 1 {
+                sf = side as float
+                cx = px + nx * half * sf
+                cz = pz + nz * half * sf
+                // The arm's direction away from the source.
+                ax = 0.0 - hx + nx * spread * sf
+                az = 0.0 - hz + nz * spread * sf
+                al = sqrt(ax * ax + az * az)
+                ax = ax / al
+                az = az / al
+                patch(r, cell, cx, cz, ax, az, gap * al * 0.6, width, amp, behind, hx, hz, feathers)
+                side = side + 2
+            }
+            // The transverse waves, across the V between its arms.
+            if half > width {
+                patch(r, cell, px, pz, hx, hz, gap * 0.6, half * 0.55, amp * TRANSVERSE, behind, hx, hz, wavelength)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// A patch of crests added to the overlay: a Gaussian `along` metres along
+// (ux, uz) and `across` metres across it, centred on (cx, cz), standing for
+// a stretch of track `along` / 0.6 long so its neighbours' sum to one; its
+// crests `wavelength` apart in the distance behind the source, which is
+// `behind` at the centre and grows against the heading (hx, hz).
+fn patch(r: *Ripples, cell: float, cx: float, cz: float, ux: float, uz: float, along: float, across: float,
+         amp: float, behind: float, hx: float, hz: float, wavelength: float) {
+    if along <= 0.0 || across <= 0.0 { return }
+    n = ripples.ripples_cells(r)
+    x0 = ripples.ripples_origin_x(r)
+    z0 = ripples.ripples_origin_z(r)
+    o = ripples.ripples_overlay(r) as float[]
+    reach = along * 3.0
+    if across * 3.0 > reach { reach = across * 3.0 }
+    i0 = floor((cx - reach - x0) / cell) as int
+    i1 = floor((cx + reach - x0) / cell) as int + 1
+    j0 = floor((cz - reach - z0) / cell) as int
+    j1 = floor((cz + reach - z0) / cell) as int + 1
+    if i0 < 0 { i0 = 0 }
+    if j0 < 0 { j0 = 0 }
+    if i1 > n - 1 { i1 = n - 1 }
+    if j1 > n - 1 { j1 = n - 1 }
+    // The weight that makes the overlapping patches, `along` / 0.6 apart,
+    // sum to `amp` along the line they lie on.
+    weight = amp / (0.6 * sqrt(2.0 * PI))
+    k = 2.0 * PI / wavelength
+    j = j0
+    while j <= j1 {
+        z = z0 + (j as float) * cell
+        i = i0
+        while i <= i1 {
+            x = x0 + (i as float) * cell
+            ox = x - cx
+            oz = z - cz
+            a = (ox * ux + oz * uz) / along
+            c = (ox * (0.0 - uz) + oz * ux) / across
+            q = a * a + c * c
+            if q < 9.0 {
+                d = behind - (ox * hx + oz * hz)
+                o[j * n + i] = o[j * n + i] + weight * exp(0.0 - 0.5 * q) * cos(k * d)
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+}

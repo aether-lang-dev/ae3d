@@ -13,6 +13,10 @@ it. The world's **pushers** are one list, as the wind is one field
 - a program's own lit hooks ([lit-hooks.md](lit-hooks.md)) are handed them,
   and bend by them as they like.
 
+A pusher touching a body of water that has wakes stirs it as well
+([wakes.md](wakes.md)): a pusher of strength 0 bends nothing and only
+stirs.
+
 Nothing is bent unless a program adds a pusher: with none, and with no model
 marked, every frame is drawn as it was.
 

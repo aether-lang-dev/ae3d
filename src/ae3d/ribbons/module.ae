@@ -1,0 +1,802 @@
+// ae3d.ribbons -- paths and tracks laid on the ground (docs/ribbons.md): a
+// footpath worn through a meadow, a farm lane, tyre tracks, the trail a
+// sledge or a herd leaves, a ploughed furrow. A ribbon is a line of points
+// on the ground, authored or grown live behind something that moves, made
+// into a strip of triangles that follows the ground's height a little over
+// it, `width` metres across, coloured or textured, its edges feathered
+// soft, its uvs running along its length, fading where it is old.
+//
+//   path = ribbons.ribbon(1.4) {
+//       ribbon_ground(hills, null)            // a function of (x, z)
+//       ribbon_colour(0.42, 0.33, 0.22)
+//       ribbon_point(0.0, 0.0)
+//       ribbon_point(12.0, 4.0)
+//       ribbon_point(20.0, 15.0)
+//   }
+//   core.backend_add_model(b, ribbons.ribbon_model(path))
+//
+//   trail = ribbons.ribbon(0.5) {
+//       ribbon_ground(hills, null)
+//       ribbon_follow(sledge)                 // grown behind it
+//       ribbon_fade(12.0)                     // seconds a stretch takes to go
+//       ribbon_tracks(1.1)                    // two runners, 1.1 m apart
+//   }
+//   ribbons.ribbons_advance(delta)            // every ribbon, once a frame
+//
+// Geometry, not decals: a decal (ae3d.decals) is drawn on Vulkan alone, and
+// a ribbon is wanted on both. Its triangles are laid along the line every
+// `ribbon_step` metres at most and across it at five points, each stood on
+// the ground there and lifted `ribbon_lift` metres (3 cm when not set) so it
+// neither floats over a dip nor cuts into a rise, nor fights the ground for
+// depth; its normals are the ground's. It is drawn alpha-blended after the
+// opaque surfaces, casts no shadow and takes the ground's light.
+//
+// Soft edges and fading are its texture's. A ribbon's picture is made for
+// it (registered with ae3d.picture under its own name): FADE_LEVELS copies
+// of the colour across its width side by side, each with its edges
+// feathered to nothing over `ribbon_feather` of its half-width, the first
+// at 1 / FADE_LEVELS opacity and the last whole. Each stretch of the ribbon
+// between two of its cross-sections takes the copy of its opacity -- its
+// age's fade, its ends' -- so an old stretch is fainter than a new one,
+// FADE_LEVELS steps from whole to gone, with no shader of its own and alike
+// on Vulkan and OpenGL. A program's texture is laid along the ribbon every
+// `ribbon_tile` metres, its alpha kept.
+import std.heap
+import std.list
+import std.string
+import ae3d.core
+import ae3d.picture
+import ae3d.scatter
+
+exports (
+    Ribbon, FADE_LEVELS, ACROSS, LEVEL_TEXELS,
+    ribbon, ribbon_new, ribbon_free, ribbon_point, ribbon_extend, ribbon_clear, ribbon_width, ribbon_lift,
+    ribbon_colour, ribbon_texture, ribbon_feather, ribbon_tile, ribbon_fade, ribbon_follow, ribbon_spacing,
+    ribbon_tracks, ribbon_ends, ribbon_step, ribbon_opacity, ribbon_most, ribbon_ground, ribbon_ground_flat,
+    ribbon_ground_from, ribbon_model, ribbon_advance, ribbons_advance, ribbon_points, ribbon_length,
+    ribbon_point_x, ribbon_point_z, ribbon_point_age, ribbon_ground_height, ribbon_level_of_u, ribbon_builds,
+    ribbon_texture_name
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern realloc(p: ptr, size: long) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+
+// The opacities a ribbon's stretches are drawn at: whole down to one in
+// FADE_LEVELS.
+const FADE_LEVELS = 16
+// The cross-section's points: two edges, the middle and between.
+const ACROSS = 5
+// Texels across each copy of the colour in a ribbon's picture.
+const LEVEL_TEXELS = 32
+
+const GROUND_FLAT = 0
+const GROUND_FN = 1
+const GROUND_MODELS = 2
+
+// Floats a point: x, z, the clock when it was laid.
+const POINT_FLOATS = 3
+
+struct Ribbon {
+    width: float
+    lift: float
+    red: float
+    green: float
+    blue: float
+    opacity: float
+    texture: string          // a program's picture's path, or ""
+    feather: float           // the share of the half-width its edges soften over
+    tile: float              // metres along a texture's repeat
+    fade: float              // seconds a stretch takes to fade; 0 never
+    spacing: float           // metres between the points a follower lays
+    gap: float               // two tracks this far apart, centre to centre; 0 one
+    ends: float              // metres its ends fade in over
+    step: float              // metres between cross-sections at most
+    most: int                // points kept; the oldest go first
+    // The ground.
+    ground_kind: int
+    ground_y: float
+    height: fn(ptr, float, float) -> float
+    height_context: ptr
+    ground: ptr              // a *Ground ground_from made, its own
+    // The line.
+    points: ptr              // float[cap * POINT_FLOATS]
+    count: int
+    cap: int
+    clock: float
+    follow: ptr              // a *Model it grows behind, or null
+    // What it is drawn as.
+    model: ptr
+    texture_name: string
+    texture_made: string     // the settings the picture was made for
+    dirty: bool
+    drawn_levels: int        // a sum over its stretches' levels when last built
+    builds: int
+}
+
+var g_ribbons: ptr = null
+var g_made = 0
+
+fn all_ribbons() -> ptr {
+    if g_ribbons == null { g_ribbons = list.new() }
+    return g_ribbons
+}
+
+// A ribbon `width` metres across, on flat ground at 0 until told otherwise,
+// with no points; the block after it sets the rest:
+//
+//     path = ribbons.ribbon(1.4) {
+//         ribbon_ground(hills, null)
+//         ribbon_point(0.0, 0.0)
+//         ribbon_point(12.0, 4.0)
+//     }
+ribbon(width: float) -> *Ribbon {
+    return ribbon_new(width)
+}
+
+ribbon_new(width: float) -> *Ribbon {
+    r = heap.new(Ribbon)
+    r.width = 0.05
+    if width > 0.05 { r.width = width }
+    r.lift = 0.03
+    r.red = 0.45
+    r.green = 0.36
+    r.blue = 0.25
+    r.opacity = 1.0
+    r.texture = ""
+    r.feather = 0.35
+    r.tile = 2.0
+    r.fade = 0.0
+    r.spacing = 0.4
+    r.gap = 0.0
+    r.ends = 0.0
+    r.step = 0.5
+    r.most = 1024
+    r.ground_kind = GROUND_FLAT
+    r.ground_y = 0.0
+    r.height_context = null
+    r.ground = null
+    r.cap = 16
+    r.points = calloc(r.cap * POINT_FLOATS, 8)
+    r.count = 0
+    r.clock = 0.0
+    r.follow = null
+    r.model = null
+    g_made = g_made + 1
+    r.texture_name = string.copy("ae3d://ribbons/${g_made}")
+    r.texture_made = ""
+    r.dirty = true
+    r.drawn_levels = 0 - 1
+    r.builds = 0
+    list.add_raw(all_ribbons(), r as ptr)
+    return r
+}
+
+// The ribbon gone, and its model with it: take the model out of the
+// backend first.
+ribbon_free(r: *Ribbon) {
+    if r == null { return }
+    all = all_ribbons()
+    k = 0
+    while k < list.size(all) {
+        if list.get_raw(all, k) == (r as ptr) {
+            list.remove(all, k)
+            break
+        }
+        k = k + 1
+    }
+    if r.model != null { core.model_free(r.model as *Model) }
+    if r.ground != null { scatter.ground_free(r.ground as *Ground) }
+    picture.unregister(r.texture_name)
+    free(r.points)
+    heap.free(r)
+}
+
+// ── Settings: in the block, or called with the ribbon first ────────────
+
+// Metres across (each track's, with ribbon_tracks).
+ribbon_width(_ctx: ptr, metres: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.width = 0.05
+    if metres > 0.05 { r.width = metres }
+    r.dirty = true
+}
+// Metres over the ground (0.03 when not set).
+ribbon_lift(_ctx: ptr, metres: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.lift = metres
+    r.dirty = true
+}
+// Its colour, multiplying its texture's (a worn-earth brown when not set).
+ribbon_colour(_ctx: ptr, red: float, green: float, blue: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.red = red
+    r.green = green
+    r.blue = blue
+    if r.model != null { core.model_matte(r.model as *Model, red, green, blue) }
+}
+// How opaque it is where whole, 0 to 1 (1 when not set).
+ribbon_opacity(_ctx: ptr, share: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.opacity = clamp01(share)
+    if r.model != null { core.model_set_alpha(r.model as *Model, r.opacity) }
+}
+// A picture laid along it: its width across the ribbon, a repeat every
+// ribbon_tile metres along. Its alpha is kept, feathered at the edges.
+ribbon_texture(_ctx: ptr, path: string) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.texture = string.copy(path)
+}
+// The share of its half-width its edges soften over, 0 (hard) to 1 (soft
+// to the middle); 0.35 when not set.
+ribbon_feather(_ctx: ptr, share: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.feather = clamp01(share)
+}
+// Metres along each repeat of its texture (2 when not set).
+ribbon_tile(_ctx: ptr, metres: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.tile = 0.01
+    if metres > 0.01 { r.tile = metres }
+    r.dirty = true
+}
+// The seconds a stretch takes to fade from whole to gone once laid; 0, the
+// default, for a ribbon that stays.
+ribbon_fade(_ctx: ptr, seconds: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.fade = 0.0
+    if seconds > 0.0 { r.fade = seconds }
+    r.dirty = true
+}
+// Grown behind the model `m` as it moves (ribbons_advance): a point laid
+// each ribbon_spacing metres it goes, the newest end kept under it. Null
+// stops.
+ribbon_follow(_ctx: ptr, m: *Model) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.follow = m as ptr
+}
+// Metres between the points a follower lays (0.4 when not set).
+ribbon_spacing(_ctx: ptr, metres: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.spacing = 0.02
+    if metres > 0.02 { r.spacing = metres }
+}
+// Two tracks, `gap` metres apart centre to centre, each ribbon_width
+// across: a cart's wheels, a sledge's runners. 0 for one.
+ribbon_tracks(_ctx: ptr, gap: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.gap = 0.0
+    if gap > 0.0 { r.gap = gap }
+    r.dirty = true
+}
+// Metres its two ends fade in over (0 when not set: cut square).
+ribbon_ends(_ctx: ptr, metres: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.ends = 0.0
+    if metres > 0.0 { r.ends = metres }
+    r.dirty = true
+}
+// Metres between its cross-sections at most, along it (0.5 when not set):
+// shorter follows bumpier ground.
+ribbon_step(_ctx: ptr, metres: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.step = 0.05
+    if metres > 0.05 { r.step = metres }
+    r.dirty = true
+}
+// The points it keeps, the oldest going first past them (1024 when not
+// set).
+ribbon_most(_ctx: ptr, count: int) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.most = 2
+    if count > 2 { r.most = count }
+}
+// The ground: a function of (x, z) handed `context`, as ae3d.creatures and
+// ae3d.grass take one.
+ribbon_ground(_ctx: ptr, height: fn(ptr, float, float) -> float, context: @keep ptr) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.height = height
+    r.height_context = context
+    r.ground_kind = GROUND_FN
+    r.dirty = true
+}
+// The ground flat at `y`.
+ribbon_ground_flat(_ctx: ptr, y: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    r.ground_y = y
+    r.ground_kind = GROUND_FLAT
+    r.dirty = true
+}
+// The ground the models make (a list of *Model), sampled every `cell`
+// metres by ae3d.scatter's height field; off it, flat at ribbon_ground_flat's.
+ribbon_ground_from(_ctx: ptr, models: ptr, cell: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    g = scatter.ground_new(models, cell)
+    if g == null { return }
+    if r.ground != null { scatter.ground_free(r.ground as *Ground) }
+    r.ground = g as ptr
+    r.ground_kind = GROUND_MODELS
+    r.dirty = true
+}
+
+// A point at (x, z) at the end of its line, laid now.
+ribbon_point(_ctx: ptr, x: float, z: float) {
+    r = _ctx as *Ribbon
+    if r == null { return }
+    add_point(r, x, z)
+}
+
+// The same, called with the ribbon: what a program growing one by hand
+// calls (ribbon_follow does it for a model).
+ribbon_extend(r: *Ribbon, x: float, z: float) {
+    if r == null { return }
+    add_point(r, x, z)
+}
+
+// Every point gone.
+ribbon_clear(r: *Ribbon) {
+    if r == null { return }
+    r.count = 0
+    r.dirty = true
+}
+
+// ── What it is ─────────────────────────────────────────────────────────
+
+ribbon_points(r: *Ribbon) -> int { return r.count }
+ribbon_point_x(r: *Ribbon, i: int) -> float { return (r.points as float[])[i * POINT_FLOATS] }
+ribbon_point_z(r: *Ribbon, i: int) -> float { return (r.points as float[])[i * POINT_FLOATS + 1] }
+// Seconds since point `i` was laid.
+ribbon_point_age(r: *Ribbon, i: int) -> float { return r.clock - (r.points as float[])[i * POINT_FLOATS + 2] }
+// How many times its geometry has been made.
+ribbon_builds(r: *Ribbon) -> int { return r.builds }
+ribbon_texture_name(r: *Ribbon) -> string { return r.texture_name }
+
+// Metres along its line, end to end.
+ribbon_length(r: *Ribbon) -> float {
+    p = r.points as float[]
+    total = 0.0
+    i = 1
+    while i < r.count {
+        dx = p[i * POINT_FLOATS] - p[(i - 1) * POINT_FLOATS]
+        dz = p[i * POINT_FLOATS + 1] - p[(i - 1) * POINT_FLOATS + 1]
+        total = total + sqrt(dx * dx + dz * dz)
+        i = i + 1
+    }
+    return total
+}
+
+// The ground's height under (x, z), as the ribbon stands on it.
+ribbon_ground_height(r: *Ribbon, x: float, z: float) -> float {
+    if r.ground_kind == GROUND_FN { return r.height(r.height_context, x, z) }
+    if r.ground_kind == GROUND_MODELS && scatter.ground_covers(r.ground as *Ground, x, z) {
+        return scatter.ground_height(r.ground as *Ground, x, z)
+    }
+    return r.ground_y
+}
+
+// The opacity a vertex at texture coordinate `u` is drawn at, its edges'
+// feather aside: (level + 1) / FADE_LEVELS of whole.
+ribbon_level_of_u(u: float) -> float {
+    k = floor(u * (FADE_LEVELS as float)) as int
+    if k < 0 { k = 0 }
+    if k > FADE_LEVELS - 1 { k = FADE_LEVELS - 1 }
+    return ((k + 1) as float) / (FADE_LEVELS as float)
+}
+
+// The model it is drawn as, made the first time it is asked for: add it to
+// a backend, or to the engine, as any model.
+ribbon_model(r: *Ribbon) -> *Model {
+    if r.model == null {
+        m = core.model_new()
+        core.model_matte(m, r.red, r.green, r.blue)
+        core.model_set_blend(m, core.BLEND_ALPHA)
+        core.model_set_casts_shadow(m, false)
+        core.model_set_alpha(m, r.opacity)
+        r.model = m as ptr
+        r.dirty = true
+    }
+    refresh(r)
+    return r.model as *Model
+}
+
+// ── Growing and fading ─────────────────────────────────────────────────
+
+// Every ribbon `seconds` on: each one following a model grown behind it,
+// its clock moved and what has faded let go, and its geometry made again
+// where it changed. Once a frame, from the game's update.
+ribbons_advance(seconds: float) {
+    all = all_ribbons()
+    k = 0
+    while k < list.size(all) {
+        ribbon_advance(list.get_raw(all, k) as *Ribbon, seconds)
+        k = k + 1
+    }
+}
+
+ribbon_advance(r: *Ribbon, seconds: float) {
+    if r == null { return }
+    if seconds > 0.0 { r.clock = r.clock + seconds }
+    if r.follow != null {
+        at = core.model_world_position(r.follow as *Model)
+        grow(r, at.x, at.z)
+    }
+    // The faded let go from the old end, one kept while the next is not
+    // yet gone, so the faint end does not jump.
+    if r.fade > 0.0 {
+        p = r.points as float[]
+        gone = 0
+        while gone + 1 < r.count && r.clock - p[(gone + 1) * POINT_FLOATS + 2] >= r.fade { gone = gone + 1 }
+        if gone > 0 { drop_oldest(r, gone) }
+    }
+    if r.model != null { refresh(r) }
+}
+
+fn clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+fn add_point(r: *Ribbon, x: float, z: float) {
+    if r.count >= r.most { drop_oldest(r, r.count - r.most + 1) }
+    if r.count >= r.cap {
+        r.cap = r.cap * 2
+        r.points = realloc(r.points, (r.cap * POINT_FLOATS * 8) as long)
+    }
+    p = r.points as float[]
+    p[r.count * POINT_FLOATS] = x
+    p[r.count * POINT_FLOATS + 1] = z
+    p[r.count * POINT_FLOATS + 2] = r.clock
+    r.count = r.count + 1
+    r.dirty = true
+}
+
+fn drop_oldest(r: *Ribbon, n: int) {
+    if n <= 0 { return }
+    if n >= r.count {
+        r.count = 0
+        r.dirty = true
+        return
+    }
+    p = r.points as float[]
+    i = 0
+    while i < (r.count - n) * POINT_FLOATS {
+        p[i] = p[i + n * POINT_FLOATS]
+        i = i + 1
+    }
+    r.count = r.count - n
+    r.dirty = true
+}
+
+// A follower at (x, z): the newest point kept under it, a new one laid
+// each `spacing` it goes from the one before.
+fn grow(r: *Ribbon, x: float, z: float) {
+    p = r.points as float[]
+    if r.count < 2 {
+        if r.count == 0 {
+            add_point(r, x, z)
+            return
+        }
+        dx = x - p[0]
+        dz = z - p[1]
+        if dx * dx + dz * dz > 0.000001 { add_point(r, x, z) }
+        return
+    }
+    last = (r.count - 1) * POINT_FLOATS
+    before = (r.count - 2) * POINT_FLOATS
+    dx = x - p[before]
+    dz = z - p[before + 1]
+    if dx * dx + dz * dz >= r.spacing * r.spacing {
+        // The newest point left where the follower is now, and a new one
+        // to follow it on from there.
+        p[last] = x
+        p[last + 1] = z
+        p[last + 2] = r.clock
+        add_point(r, x, z)
+        return
+    }
+    if p[last] != x || p[last + 1] != z {
+        p[last] = x
+        p[last + 1] = z
+        p[last + 2] = r.clock
+        r.dirty = true
+    }
+}
+
+// ── The geometry ───────────────────────────────────────────────────────
+
+// The opacity at path distance `s` of `total`, laid at `born`: its age's
+// fade and its ends'.
+fn opacity_at(r: *Ribbon, s: float, total: float, born: float) -> float {
+    a = 1.0
+    if r.fade > 0.0 { a = clamp01(1.0 - (r.clock - born) / r.fade) }
+    if r.ends > 0.0 {
+        a = a * clamp01(s / r.ends) * clamp01((total - s) / r.ends)
+    }
+    return a
+}
+
+fn level_of(a: float) -> int {
+    return (a * (FADE_LEVELS as float) + 0.5) as int - 1
+}
+
+// The sum of the levels its stretches would be drawn at now, to tell
+// whether a fade has moved any of them.
+fn levels_now(r: *Ribbon) -> int {
+    if r.fade <= 0.0 { return 0 }
+    p = r.points as float[]
+    total = ribbon_length(r)
+    sum = 0
+    s = 0.0
+    i = 0
+    while i < r.count {
+        if i > 0 {
+            dx = p[i * POINT_FLOATS] - p[(i - 1) * POINT_FLOATS]
+            dz = p[i * POINT_FLOATS + 1] - p[(i - 1) * POINT_FLOATS + 1]
+            s = s + sqrt(dx * dx + dz * dz)
+        }
+        sum = sum + (level_of(opacity_at(r, s, total, p[i * POINT_FLOATS + 2])) + 1) * (i % 7 + 1)
+        i = i + 1
+    }
+    return sum
+}
+
+fn refresh(r: *Ribbon) {
+    make_texture(r)
+    levels = levels_now(r)
+    if !r.dirty && levels == r.drawn_levels { return }
+    build(r)
+    r.drawn_levels = levels
+    r.dirty = false
+}
+
+// Its picture: FADE_LEVELS copies of the colour side by side, each
+// LEVEL_TEXELS across, feathered at both edges and at its level's opacity;
+// a program's texture's rows down it, or four of white.
+fn make_texture(r: *Ribbon) {
+    made = "${r.texture}|${r.feather}"
+    if string.equals(made, r.texture_made) == 1 { return }
+    // Made again under a name of its own: a renderer keeps a picture it
+    // has read by its name.
+    if r.texture_made != "" {
+        picture.unregister(r.texture_name)
+        g_made = g_made + 1
+        r.texture_name = string.copy("ae3d://ribbons/${g_made}")
+    }
+    source = null as ptr
+    rows = 4
+    if r.texture != "" {
+        source = picture.load(r.texture)
+        if source != null {
+            rows = picture.height(source)
+            if rows > 256 { rows = 256 }
+            if rows < 1 { rows = 1 }
+            _ok = picture.resample(source, LEVEL_TEXELS, rows)
+        }
+    }
+    w = LEVEL_TEXELS * FADE_LEVELS
+    pixels = calloc(w * rows, 4)
+    out = pixels as byte[]
+    y = 0
+    while y < rows {
+        x = 0
+        while x < LEVEL_TEXELS {
+            // Across: 0 at either edge's texel, whole inside the feather.
+            u = ((x as float) + 0.5) / (LEVEL_TEXELS as float)
+            edge = u
+            if 1.0 - u < edge { edge = 1.0 - u }
+            soft = 1.0
+            reach = r.feather * 0.5
+            if reach > 0.0 {
+                t = clamp01((edge - 0.5 / (LEVEL_TEXELS as float)) / reach)
+                soft = t * t * (3.0 - 2.0 * t)
+            }
+            cr = 255
+            cg = 255
+            cb = 255
+            ca = 255
+            if source != null {
+                at = (y * LEVEL_TEXELS + x) * 4
+                src = picture.pixels(source) as byte[]
+                cr = src[at] as int
+                cg = src[at + 1] as int
+                cb = src[at + 2] as int
+                ca = src[at + 3] as int
+            }
+            k = 0
+            while k < FADE_LEVELS {
+                level = ((k + 1) as float) / (FADE_LEVELS as float)
+                a = ((ca as float) * soft * level + 0.5) as int
+                o = (y * w + k * LEVEL_TEXELS + x) * 4
+                out[o] = cr
+                out[o + 1] = cg
+                out[o + 2] = cb
+                out[o + 3] = a
+                k = k + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(r.texture_name, pixels, w, rows)
+    free(pixels)
+    if source != null { picture.dispose(source) }
+    r.texture_made = made
+    if r.model != null { core.model_set_texture(r.model as *Model, r.texture_name) }
+}
+
+// Its cross-sections: every point, and between two more than `step`
+// apart, as many as keep them `step` apart; each one's place, distance
+// along, the clock it was laid at and its heading.
+struct Section {
+    x: float
+    z: float
+    s: float
+    born: float
+    hx: float
+    hz: float
+}
+
+fn build(r: *Ribbon) {
+    m = r.model as *Model
+    mesh = core.mesh_create()
+    r.builds = r.builds + 1
+    if r.count >= 2 {
+        sections = sections_of(r)
+        n = list.size(sections)
+        total = ribbon_length(r)
+        lanes = 1
+        if r.gap > 0.0 { lanes = 2 }
+        lane = 0
+        while lane < lanes {
+            offset = 0.0
+            if lanes == 2 { offset = r.gap * ((lane as float) - 0.5) }
+            i = 0
+            while i + 1 < n {
+                a = list.get_raw(sections, i) as *Section
+                b = list.get_raw(sections, i + 1) as *Section
+                alpha = (opacity_at(r, a.s, total, a.born) + opacity_at(r, b.s, total, b.born)) * 0.5
+                level = level_of(alpha)
+                if level >= 0 { stretch(r, mesh, a, b, offset, level) }
+                i = i + 1
+            }
+            lane = lane + 1
+        }
+        k = 0
+        while k < n {
+            heap.free(list.get_raw(sections, k) as *Section)
+            k = k + 1
+        }
+        list.free(sections)
+    }
+    core.model_set_mesh(m, mesh)
+    core.model_geometry_changed(m)
+    core.model_set_texture(m, r.texture_name)
+}
+
+fn section(x: float, z: float, s: float, born: float) -> *Section {
+    c = heap.new(Section)
+    c.x = x
+    c.z = z
+    c.s = s
+    c.born = born
+    c.hx = 1.0
+    c.hz = 0.0
+    return c
+}
+
+fn sections_of(r: *Ribbon) -> ptr {
+    out = list.new()
+    p = r.points as float[]
+    s = 0.0
+    list.add_raw(out, section(p[0], p[1], 0.0, p[2]) as ptr)
+    i = 1
+    while i < r.count {
+        x0 = p[(i - 1) * POINT_FLOATS]
+        z0 = p[(i - 1) * POINT_FLOATS + 1]
+        t0 = p[(i - 1) * POINT_FLOATS + 2]
+        x1 = p[i * POINT_FLOATS]
+        z1 = p[i * POINT_FLOATS + 1]
+        t1 = p[i * POINT_FLOATS + 2]
+        dx = x1 - x0
+        dz = z1 - z0
+        d = sqrt(dx * dx + dz * dz)
+        if d > 0.0001 {
+            pieces = (d / r.step) as int + 1
+            k = 1
+            while k <= pieces {
+                f = (k as float) / (pieces as float)
+                list.add_raw(out, section(x0 + dx * f, z0 + dz * f, s + d * f, t0 + (t1 - t0) * f) as ptr)
+                k = k + 1
+            }
+            s = s + d
+        }
+        i = i + 1
+    }
+    // Each heading the mean of the stretches either side of it, so the
+    // ribbon bends at a corner instead of breaking.
+    n = list.size(out)
+    k = 0
+    while k < n {
+        c = list.get_raw(out, k) as *Section
+        lo = k - 1
+        if lo < 0 { lo = 0 }
+        hi = k + 1
+        if hi > n - 1 { hi = n - 1 }
+        a = list.get_raw(out, lo) as *Section
+        b = list.get_raw(out, hi) as *Section
+        hx = b.x - a.x
+        hz = b.z - a.z
+        h = sqrt(hx * hx + hz * hz)
+        if h > 0.000001 {
+            c.hx = hx / h
+            c.hz = hz / h
+        }
+        k = k + 1
+    }
+    return out
+}
+
+// The ground's normal under (x, z).
+fn ground_normal(r: *Ribbon, x: float, z: float) -> Vec3 {
+    e = 0.1
+    gx = (ribbon_ground_height(r, x + e, z) - ribbon_ground_height(r, x - e, z)) / (2.0 * e)
+    gz = (ribbon_ground_height(r, x, z + e) - ribbon_ground_height(r, x, z - e)) / (2.0 * e)
+    return core.v3_normalize(core.vec3(0.0 - gx, 1.0, 0.0 - gz))
+}
+
+// One stretch of one track between two cross-sections: ACROSS vertices at
+// each end, its own so its level's copy of the picture is its alone.
+fn stretch(r: *Ribbon, mesh: ptr, a: *Section, b: *Section, offset: float, level: int) {
+    first = core.mesh_vertex_count(mesh)
+    e = 0
+    while e < 2 {
+        c = a
+        if e == 1 { c = b }
+        // Its right, across the heading.
+        nx = 0.0 - c.hz
+        nz = c.hx
+        v = c.s / r.tile
+        j = 0
+        while j < ACROSS {
+            u = (j as float) / ((ACROSS - 1) as float)
+            across = offset + (u - 0.5) * r.width
+            x = c.x + nx * across
+            z = c.z + nz * across
+            y = ribbon_ground_height(r, x, z) + r.lift
+            tex_u = ((level as float) + u) / (FADE_LEVELS as float)
+            _v = core.mesh_push_vertex(mesh, core.vec3(x, y, z), tex_u, v, ground_normal(r, x, z))
+            j = j + 1
+        }
+        e = e + 1
+    }
+    j = 0
+    while j + 1 < ACROSS {
+        a0 = first + j
+        a1 = first + j + 1
+        b0 = first + ACROSS + j
+        b1 = first + ACROSS + j + 1
+        core.mesh_push_triangle(mesh, a0, a1, b1)
+        core.mesh_push_triangle(mesh, a0, b1, b0)
+        j = j + 1
+    }
+}
