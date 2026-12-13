@@ -359,7 +359,8 @@ their SPIR-V on the model, both the program's and kept as long as it draws
 with them; several models may share one `LitHooks`, each draw reading the
 captures as they are then. SPIR-V whose hash is not `lithooks.hash(h)` is
 refused when it is set, the model drawn as it was, and said, naming the
-hooks and saying to run the generator again (core does not import the
+hooks and both hashes (`ae3d: lit hooks wheat are stale: ...`) and saying
+to run the generator again (core does not import the
 shaders: `lithooks.hooks` gives it the check). `spirv` may be null on
 OpenGL. A hooked model is never merged into another's draw, and counts as
 moving for the lamps' static shadow layers.
@@ -477,7 +478,9 @@ finding no stalk where the middle one stood and the stalks where it went;
 their shadow alone (the stalks faded from the camera's view) moves with the
 pusher and is the unhooked one's with it at nothing; the sphere is the same
 in every frame; SPIR-V made for other hooks is refused and the model drawn
-as it was; and with the hooks taken away the frame is the unhooked one.
+as it was (the test makes it as the hooks' own with the hash plus one, so
+the "are stale" message it prints, its two hashes one apart, is expected
+on every platform: it says so on the line before); and with the hooks taken away the frame is the unhooked one.
 Each instance's own data moves and tints that instance alone: the middle
 stalk lifted by its data (the pick finding it above where it stood, the
 stalk beside it unchanged to the channel), the last reddened through

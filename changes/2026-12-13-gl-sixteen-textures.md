@@ -19,3 +19,10 @@
   test_lit_hooks holds every lit stage's OpenGL GLSL, hooked and not, to
   16 (the lit pixel shader 14, hooked 15); test_lit_hooks_drawn holds the
   driver's counts on OpenGL to the same.
+- **The "are stale" message** test_lit_hooks_drawn prints on Vulkan, two
+  hashes one apart, is its own check of SPIR-V made for other hooks (the
+  hooks' hash plus one), on every platform; it now says so on the line
+  before. The hooks' hash has no float in it: aetherc hashes a literal's
+  text. test_quoted_hashes pins the hashes of quotes of 0.1, 0.10, 1e-7,
+  1/3, -0.0, 3.4e38, a denormal and 2^31-1, so a platform whose compiler
+  hashed one apart would fail there.
