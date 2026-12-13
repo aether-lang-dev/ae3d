@@ -174,6 +174,13 @@ height changes.
 | `rows_laid`, `first_laid` | what the last draw laid out |
 | `advance(stack, seconds)`, `scroll_step(s, seconds)` | time |
 
+The calls that return several values (`viewport_rect`, `row_rect`,
+`thumb`, `thumb_rect`, like `widget_rect`) are not part of the engine
+built as a shared library (`--emit=lib` leaves tuples out of its ABI).
+A program built against that library uses everything else, including the
+block. `tests/test_menu_scroll.ae` uses them, so CI builds it from source,
+as it builds `tests/test_menu.ae`.
+
 The block's settings resolve the way every trailing block's do: a name the
 program defines itself (a local `rows`, say) shadows `menu.rows` inside the
 block. If that happens, rename the local or write `menu.rows(...)`.
