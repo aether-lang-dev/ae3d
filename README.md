@@ -49,6 +49,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - Ray-traced shadows and ambient occlusion through Vulkan ray queries, screen-space reflections, SSAO.
 - MSAA, TAA, DLSS and a spatial upscaler; HDR with bloom and ACES; depth of field; environment maps from HDR and EXR files.
 - A sky by the hour with volumetric clouds, weather (rain, snow, dust, storm), and a Gerstner sea with caustics.
+- A day's colours from keyed hours: the sun, the sky's tint, the fog, an ambient fill and a colour grade eased round the day, with presets ([sky palette](docs/sky-palette.md)); and what a first-person view holds, drawn in front of the world on its own lens with sway, bob and recoil ([view-model](docs/viewmodel.md)).
 - Shaders written in Aether with `quote`, ae3d's own and a program's: a full-screen pass of the program's drawn over every frame, and its own shaders drawn as sprites in rectangles of it, on Vulkan and OpenGL ([screen pass](docs/screen-pass.md)); and its own meshes drawn by its own shader pairs into a canvas with depth, on the GPU or on the CPU over every core with the same pair as native code ([canvas](docs/canvas.md)).
 - Kernels: compute written as `quote`s, run on the GPU through Vulkan compute, chained a run at a time, and the same source compiled natively for the CPU, held to the GPU within a few units in the last place ([kernels](docs/compute.md)).
 
@@ -257,6 +258,8 @@ docs/         the documentation, docs/images/ its pictures
 [Creatures](docs/creatures.md) ·
 [Wakes](docs/wakes.md) ·
 [Ribbons](docs/ribbons.md) ·
+[View-model](docs/viewmodel.md) ·
+[Sky palette](docs/sky-palette.md) ·
 [Networking](docs/networking.md) ·
 [Pipeline](docs/pipeline.md) ·
 [Streaming](docs/streaming.md) ·
