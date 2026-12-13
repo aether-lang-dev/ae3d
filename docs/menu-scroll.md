@@ -109,6 +109,24 @@ from 0 to `scroll_max` = content - view.
   the list under the cursor, or over the panel when the cursor is in it but
   not over a list. A second notch during a glide adds on from where the
   first was heading.
+- **A trackpad.** Precise scrolling -- a trackpad, a Magic Mouse, a wheel
+  that spins free -- moves `precise_step` points a unit (10 by default) and
+  follows at once, without gliding; the system's momentum after a flick
+  arrives as more of it. GLFW's Cocoa backend gives a trackpad's travel
+  times 0.1, so ten pixels of finger travel is a unit, and 10 points a
+  unit is about a point a point -- as macOS's own lists move. At 48 points
+  a unit, a trackpad scrolled about five times too fast. The platform sorts
+  each GLFW event as it comes (`platform.scroll_is_precise`): a whole number
+  of notches (1, -1, 2) is a wheel's, and anything with a fraction, or
+  under one, is precise. A frame with both moves by each at its own rate.
+  The constants are `menu.SCROLL_WHEEL` and `menu.SCROLL_PRECISE` in
+  `src/ae3d/menu/module.ae`, and nobody has yet felt the 10 on every
+  trackpad: tune it there, or per list with `precise_step`. A Windows mouse
+  with a high-resolution wheel gives fractions of a notch too, and is read
+  as precise.
+- **Sideways.** The platform keeps the sideways scroll as well
+  (`platform.scroll_delta_x`, `input.scroll_x`, `input.raw_scroll_x`); a
+  list scrolls down and up only, and leaves it to the game.
 - **A drag.** The content follows the cursor exactly, once the press has
   moved 6 points (before that it is still a click). Past an end it goes on
   a rubber band: `over * r / (over + r)` with `r` a quarter of the view, so
@@ -166,7 +184,7 @@ height changes.
 | `scroll_list(m, anchor, x, y, w, h) -> *Scroll` | a list, one widget of `m` |
 | `scroll_panel(m) -> *Scroll` | `m`'s panel scrolls its widgets |
 | `list_widget(list)`, `list_scroll(m, id)`, `panel_scroll(m)` | between a list and its widget |
-| `rows`, `row`, `row_height`, `gap`, `draw_rows`, `scrollbar`, `friction`, `bounce`, `spring`, `smooth`, `wheel_step`, `start_row` | its settings, in the block or as plain calls |
+| `rows`, `row`, `row_height`, `gap`, `draw_rows`, `scrollbar`, `friction`, `bounce`, `spring`, `smooth`, `wheel_step`, `precise_step`, `start_row` | its settings, in the block or as plain calls |
 | `selected`, `set_selected`, `picked`, `row_count`, `set_row_count`, `row_top`, `row_size`, `row_label` | the rows |
 | `scroll_offset`, `scroll_max`, `scroll_view`, `scroll_content`, `scroll_velocity`, `scrolling`, `scroll_held` | where it is and how it moves |
 | `scroll_to(s, points, animate)`, `scroll_by(s, points, animate)`, `scroll_into_view(list, row)` | sending it somewhere |
@@ -190,8 +208,10 @@ program defines itself (a local `rows`, say) shadows `menu.rows` inside the
 block. If that happens, rename the local or write `menu.rows(...)`.
 
 `ae3d.input` gives the menu the wheel through the block that a menu puts on
-the game's input (`input.raw_scroll`), the same way it gives keys through
-`raw_key`. `ae3d.platform` names Page Up, Page Down, Home and End.
+the game's input (`input.raw_scroll`, and of it `input.raw_scroll_precise`
+the precise share), the same way it gives keys through `raw_key`. A test
+injects a wheel's notches with `input.inject_scroll` and a trackpad's
+units with `input.inject_scroll_precise`. `ae3d.platform` names Page Up, Page Down, Home and End.
 
 ## Example and tests
 
@@ -207,6 +227,7 @@ cursor, key and pad events, at 60 steps a second, at UI scales 1 and 2:
 |---|---|
 | 100 rows of 20 in a view of 160 | content 2000, scrolls 0 to 1840; a notch 48; 5 notches up stop at 0, 100 down at 1840 |
 | A smooth notch | `48 - 48 e^(-14/60)` after a step, by the formula; two notches settle on 96 exactly |
+| A trackpad swipe of 70 pixels (ten events, GLFW's 0.1 a pixel) | every event read as precise; 70 points at once, no glide (not 336); an event a frame, the list where the fingers are each frame; notches -1, -1, -2 read as a wheel's and glide to 192; a notch and half a unit in one frame 53; `precise_step(20)` 30 for 15 pixels; sideways read, blocked from the game, moves no list |
 | A drag of 60 points over 6 frames | moves 60; let go, about 530 points a second; a step moves `v t` and slows by `e^(-2.5 t)` exactly; stops; the same run again is the same to the bit |
 | A tap on a flung list | stops it, picks nothing |
 | Pulled 100 points past the top | under 40; springs back to exactly 0, never past it |
