@@ -72,6 +72,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - Walk cycles baked into pose banks, every instance posed on the GPU from its own phase, in three tiers by distance down to lit impostors, sorted and drawn indirect on the device.
 - Half a million animated zombies at 79 fps, steered by a flow field over the ground.
 - Creatures ([docs](docs/creatures.md)): flocks of birds, herds and schools steered by Reynolds' behaviours and animated without a skeleton (wings that flap and bank, heads that graze, legs that swing), a few instanced draws for hundreds, three thousand stepped in 4 to 6.5 ms on a Chromebook core, the same from a seed.
+- Wakes ([docs](docs/wakes.md)) and ribbons ([docs](docs/ribbons.md)): boats, ducks and splashes stirring a pond's ripples, with a Kelvin V that follows the track; footpaths and fading wheel tracks laid on the ground.
 
 **Sound** ([docs](docs/audio.md))
 - Sources placed in 3D with distance, Doppler and equal-power panning, on buses that duck one another; rain, wind, thunder and contacts heard from the systems that make them.
@@ -254,6 +255,8 @@ docs/         the documentation, docs/images/ its pictures
 [Physics](docs/physics.md) ·
 [Crowds](docs/crowds.md) ·
 [Creatures](docs/creatures.md) ·
+[Wakes](docs/wakes.md) ·
+[Ribbons](docs/ribbons.md) ·
 [Networking](docs/networking.md) ·
 [Pipeline](docs/pipeline.md) ·
 [Streaming](docs/streaming.md) ·
