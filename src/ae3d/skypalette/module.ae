@@ -1,0 +1,687 @@
+// ae3d.skypalette -- the colours of a day (docs/sky-palette.md): keys at
+// hours of the day, each the look of that hour -- the sun's colour and
+// strength, the sky's tint, the fog's colour and reach, a fill of ambient
+// light, a colour grade -- and every hour between them eased from key to
+// key.
+//
+//     day = skypalette.palette() {
+//         key(6.0) {                          // dawn
+//             sun(1.0, 0.62, 0.42, 0.9)       // colour, strength (1: the hour's own)
+//             tint(0.95, 0.55, 0.60, 0.30)    // the sky pulled 30% toward pink
+//             fog(0.85, 0.62, 0.58)
+//             look(1.05, 0.95, 0.92, 1.1, 1.0) // a grade: tint, saturation, contrast
+//         }
+//         key(12.0) { sun(1.0, 0.98, 0.94, 1.0) }
+//         key(18.5) { sun(1.0, 0.50, 0.25, 1.2)  tint(1.0, 0.5, 0.25, 0.35) }
+//         key(23.0) { sun(0.5, 0.6, 1.0, 1.0)  ambient(0.2, 0.25, 0.5, 0.004) }
+//         clock(6.0, 0.05)                    // from six, an hour every 20 s
+//     }
+//     skypalette.palette_attach(day, e)       // the engine's frames move it
+//     skypalette.palette_apply(day, e, 17.25) // or an hour of the program's own
+//
+// What it builds on, and does not do again:
+//   - the hour's sun, sky and light are the engine's
+//     (engine_set_time_of_day, ae3d.sky): the sun's way across the sky, the
+//     procedural sky drawn from it, the moon as the key light at night, the
+//     fog taking the horizon's colour. The palette sets the hour, then
+//     colours what the hour made. Whatever a key leaves out is the hour's
+//     own: a palette of one key that sets only a grade is the engine's day,
+//     graded;
+//   - the sky's tint is the overcast (engine_set_sky_overcast): the sky,
+//     painted or by the hour, pulled toward a colour at its own brightness;
+//     the scene's sky light is captured from that sky, so the light from
+//     the sky takes the tint with it. A weather (ae3d.weather) sets the
+//     overcast too: a palette with tints over a storm wins each frame, so
+//     a palette meant to run under weather leaves the tint out;
+//   - the grade is the frame's (engine_set_grade, ae3d.grade): two grades
+//     blended, which is what the engine's grade was made for ("a day's
+//     light from dawn's grade to noon's"). A key's grade is a file's or a
+//     program's (grade_with) or a look made from numbers (look,
+//     grade.toned); a key with none is graded by the neutral grade, so a
+//     graded dusk fades to an ungraded noon;
+//   - the fog is the engine's (engine_set_fog); a key's fog_range turns it
+//     on, and a palette that never sets one leaves the reach as it is;
+//   - the ambient fill is a light of the palette's own: shadowless, from
+//     straight overhead, its colour and strength the keys'. The scene's
+//     ambient proper is its sky light, which the tint reaches; the fill is
+//     for what the sky gives too little of -- a moonlit night's blue.
+// The clock is the palette's own: an hour and how many hours go by a
+// second of the engine's frames (0 stands still). A program with a game
+// clock of its own gives the hour itself (palette_apply) and leaves the
+// palette's at 0.
+//
+// Between two keys each colour and strength is eased along a Catmull-Rom
+// curve through the keys about them, round the day (the last key goes on
+// to the first), so the day has no corners at its keys; a tint and an
+// ambient are eased premultiplied, so a tint fading out keeps its colour
+// to the end. Linear between keys with palette_set_smooth(p, false). The
+// grade is blended straight from one key's to the next's.
+import std.heap
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.grade
+import ae3d.sky
+
+exports (
+    Palette, Key, Moment, palette, palette_attach, palette_free, palette_apply, palette_at, palette_step,
+    key, sun, tint, fog, fog_range, ambient, look, grade_with, clock, smooth,
+    palette_set_smooth, palette_set_clock, palette_hours, palette_rate, palette_key_count, palette_key_hour,
+    palette_fill, palette_grade_count,
+    preset_clear, preset_golden, preset_storybook, preset_named,
+    CHANNELS, GRADE_SIZE
+)
+
+extern fmod(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// A key's numbers: the sun's colour and strength; the tint, premultiplied
+// by its amount, and the amount; the fog's colour; its start and end; the
+// ambient, its colour times its strength.
+const SUN = 0          // 0..2 colour, 3 strength
+const TINT = 4         // 4..6 colour x amount, 7 amount
+const FOG = 8          // 8..10 colour
+const RANGE = 11       // 11 start, 12 end
+const AMBIENT = 13     // 13..15 colour x strength
+const CHANNELS = 16
+// The parts a key may set, bits.
+const HAS_SUN = 1
+const HAS_TINT = 2
+const HAS_FOG = 4
+const HAS_RANGE = 8
+const HAS_AMBIENT = 16
+// The steps a side of a look's grade.
+const GRADE_SIZE = 16
+
+struct Key {
+    hour: float
+    values: ptr                    // float[CHANNELS]
+    has: int
+    // Its grade: an engine's handle (grade_with), or a look made into one
+    // the first time the palette is applied to an engine.
+    grade: int
+    made: bool                     // its grade made from its look, the palette's to free
+    has_look: bool
+    look_tint: Vec3
+    look_saturation: float
+    look_contrast: float
+}
+
+// The palette at an hour: what is applied.
+struct Moment {
+    hours: float
+    sun_color: Vec3
+    sun_strength: float            // a share of the hour's own sun (sky.sun_intensity)
+    tint_color: Vec3
+    tint: float                    // how far the sky is pulled toward tint_color
+    fog_color: Vec3
+    fog_start: float
+    fog_end: float
+    ambient_color: Vec3            // its colour times its strength
+    grade_a: int
+    grade_b: int
+    grade_t: float
+}
+
+struct Palette {
+    keys: ptr                      // *Key, by hour
+    smooth: bool
+    hours: float
+    rate: float                    // hours a second
+    engine: ptr
+    fill: *Light
+    fill_added: bool
+    neutral: int                   // the neutral grade's handle on the engine, 0 none yet
+    fog_start: float               // the scene's own fog reach, taken when first applied
+    fog_end: float
+    fog_taken: bool
+    last: Moment
+}
+
+// --- making one ----------------------------------------------------------------------
+
+palette() -> *Palette {
+    p = heap.new(Palette)
+    p.keys = list.new()
+    p.smooth = true
+    p.hours = 12.0
+    p.rate = 0.0
+    return p
+}
+
+// A key at `hour` (0 to 24; one already there is that key), its parts set
+// in its block.
+key(_ctx: ptr, hour: float) -> *Key {
+    p = _ctx as *Palette
+    h = wrap(hour)
+    i = 0
+    while i < list.size(p.keys) {
+        old = list.get_raw(p.keys, i) as *Key
+        if old.hour == h { return old }
+        i = i + 1
+    }
+    k = heap.new(Key)
+    k.hour = h
+    k.values = calloc(CHANNELS, 8)
+    k.look_tint = core.vec3(1.0, 1.0, 1.0)
+    k.look_saturation = 1.0
+    k.look_contrast = 1.0
+    // Kept in order of the hour: moved down past the later keys.
+    list.add_raw(p.keys, k as ptr)
+    at = list.size(p.keys) - 1
+    while at > 0 && (list.get_raw(p.keys, at - 1) as *Key).hour > h {
+        list.set(p.keys, at, list.get_raw(p.keys, at - 1))
+        list.set(p.keys, at - 1, k as ptr)
+        at = at - 1
+    }
+    return k
+}
+
+// ── A key's parts: in its block, or called with the key first ───────────
+
+// The sun's colour (the moon's, at night: the key light whichever it is)
+// and its strength, a share of the hour's own (1 as the engine has it).
+sun(_ctx: ptr, r: float, g: float, b: float, strength: float) {
+    k = _ctx as *Key
+    put3(k, SUN, r, g, b)
+    put(k, SUN + 3, nonneg(strength))
+    k.has = k.has | HAS_SUN
+}
+
+// The sky pulled `amount` (0 to 1) of the way toward (r, g, b) at its own
+// brightness.
+tint(_ctx: ptr, r: float, g: float, b: float, amount: float) {
+    k = _ctx as *Key
+    a = core.clampf(amount, 0.0, 1.0)
+    put3(k, TINT, r * a, g * a, b * a)
+    put(k, TINT + 3, a)
+    k.has = k.has | HAS_TINT
+}
+
+// The fog's colour (as it shows, 0 to 1).
+fog(_ctx: ptr, r: float, g: float, b: float) {
+    k = _ctx as *Key
+    put3(k, FOG, r, g, b)
+    k.has = k.has | HAS_FOG
+}
+
+// Where the fog starts and where it is whole, metres: turns it on.
+fog_range(_ctx: ptr, start: float, end: float) {
+    k = _ctx as *Key
+    put(k, RANGE, nonneg(start))
+    e = end
+    if e <= start { e = start + 1.0 }
+    put(k, RANGE + 1, e)
+    k.has = k.has | HAS_RANGE
+}
+
+// The ambient fill: its colour and its strength, a share of a clear noon
+// sun's light (0.01 a dim fill, 0.05 a bright one).
+ambient(_ctx: ptr, r: float, g: float, b: float, strength: float) {
+    k = _ctx as *Key
+    s = nonneg(strength)
+    put3(k, AMBIENT, nonneg(r) * s, nonneg(g) * s, nonneg(b) * s)
+    k.has = k.has | HAS_AMBIENT
+}
+
+// A grade made from numbers (grade.toned): the frame multiplied by
+// (r, g, b), its saturation and its contrast (1 each, none).
+look(_ctx: ptr, r: float, g: float, b: float, saturation: float, contrast: float) {
+    k = _ctx as *Key
+    k.has_look = true
+    k.look_tint = core.vec3(r, g, b)
+    k.look_saturation = saturation
+    k.look_contrast = contrast
+    k.grade = 0
+    k.made = false
+}
+
+// A grade the engine holds (engine_load_grade, engine_add_grade): its handle.
+grade_with(_ctx: ptr, handle: int) {
+    k = _ctx as *Key
+    k.has_look = false
+    k.made = false
+    k.grade = handle
+}
+
+// ── The palette's settings: in its block, or called with it first ───────
+
+// The palette's clock: at `hours`, `hours_per_second` of the day going by a
+// second of the engine's frames (0 stands still; 0.1 a day in four
+// minutes).
+clock(_ctx: ptr, hours: float, hours_per_second: float) {
+    palette_set_clock(_ctx as *Palette, hours, hours_per_second)
+}
+
+// Eased along a curve through the keys (true, as made) or straight from
+// key to key.
+smooth(_ctx: ptr, on: bool) {
+    (_ctx as *Palette).smooth = on
+}
+
+palette_set_smooth(p: *Palette, on: bool) { p.smooth = on }
+
+palette_set_clock(p: *Palette, hours: float, hours_per_second: float) {
+    p.hours = wrap(hours)
+    p.rate = hours_per_second
+}
+
+palette_hours(p: *Palette) -> float { return p.hours }
+palette_rate(p: *Palette) -> float { return p.rate }
+palette_key_count(p: *Palette) -> int { return list.size(p.keys) }
+palette_key_hour(p: *Palette, index: int) -> float {
+    if index < 0 || index >= list.size(p.keys) { return 0.0 - 1.0 }
+    return (list.get_raw(p.keys, index) as *Key).hour
+}
+// The palette's ambient fill light, null until it has been applied with one.
+palette_fill(p: *Palette) -> *Light { return p.fill }
+// The grades it made from its looks (and the neutral one) on its engine.
+palette_grade_count(p: *Palette) -> int {
+    n = 0
+    i = 0
+    while i < list.size(p.keys) {
+        if (list.get_raw(p.keys, i) as *Key).made { n = n + 1 }
+        i = i + 1
+    }
+    if p.neutral != 0 { n = n + 1 }
+    return n
+}
+
+palette_free(p: *Palette) {
+    if p == null { return }
+    e = p.engine as *Engine
+    if e != null {
+        if p.fill_added { engine.engine_remove_light(e, p.fill) }
+        i = 0
+        while i < list.size(p.keys) {
+            k = list.get_raw(p.keys, i) as *Key
+            if k.made { engine.engine_free_grade(e, k.grade) }
+            i = i + 1
+        }
+        if p.neutral != 0 { engine.engine_free_grade(e, p.neutral) }
+    }
+    if p.fill != null { core.light_free(p.fill) }
+    i = 0
+    while i < list.size(p.keys) {
+        k = list.get_raw(p.keys, i) as *Key
+        free(k.values)
+        heap.free(k)
+        i = i + 1
+    }
+    list.free(p.keys)
+    heap.free(p)
+}
+
+// --- the hour's look -------------------------------------------------------------------
+
+// The palette at `hours`: each part eased between the keys about the hour,
+// a key that leaves a part out taking the hour's own for it (the sky's sun
+// colour, a strength of 1, no tint, the horizon's fog, no ambient) and a
+// fog's reach the scene's own.
+palette_at(p: *Palette, hours: float) -> Moment {
+    h = wrap(hours)
+    n = list.size(p.keys)
+    out = Moment { hours: h, sun_color: sky.sun_color(h), sun_strength: 1.0, tint_color: core.vec3(1.0, 1.0, 1.0),
+                   tint: 0.0, fog_color: sky.horizon_color(h), fog_start: p.fog_start, fog_end: p.fog_end,
+                   ambient_color: core.vec3(0.0, 0.0, 0.0), grade_a: 0, grade_b: 0, grade_t: 0.0 }
+    if n == 0 { return out }
+    // The key at or before the hour, round the day, and how far on from it.
+    i = n - 1
+    j = 0
+    while j < n {
+        if (list.get_raw(p.keys, j) as *Key).hour <= h { i = j }
+        j = j + 1
+    }
+    k1 = list.get_raw(p.keys, i) as *Key
+    k2 = list.get_raw(p.keys, (i + 1) % n) as *Key
+    k0 = list.get_raw(p.keys, (i + n - 1) % n) as *Key
+    k3 = list.get_raw(p.keys, (i + 2) % n) as *Key
+    span = wrap(k2.hour - k1.hour)
+    if n == 1 || span <= 0.0 { span = 24.0 }
+    t = wrap(h - k1.hour) / span
+    if n == 1 { t = 0.0 }
+
+    channels = calloc_floats(CHANNELS)
+    c = 0
+    while c < CHANNELS {
+        part = part_of(c)
+        if any_has(p, part) {
+            v0 = value(p, k0, c)
+            v1 = value(p, k1, c)
+            v2 = value(p, k2, c)
+            v3 = value(p, k3, c)
+            v = v1 + (v2 - v1) * t
+            if p.smooth { v = catmull(v0, v1, v2, v3, t) }
+            if v < 0.0 { v = 0.0 }
+            (channels as float[])[c] = v
+        }
+        c = c + 1
+    }
+    f = channels as float[]
+    if any_has(p, HAS_SUN) {
+        out.sun_color = core.vec3(f[SUN], f[SUN + 1], f[SUN + 2])
+        out.sun_strength = f[SUN + 3]
+    }
+    if any_has(p, HAS_TINT) {
+        a = core.clampf(f[TINT + 3], 0.0, 1.0)
+        out.tint = a
+        if a > 0.000001 { out.tint_color = core.vec3(f[TINT] / a, f[TINT + 1] / a, f[TINT + 2] / a) }
+    }
+    if any_has(p, HAS_FOG) { out.fog_color = core.vec3(f[FOG], f[FOG + 1], f[FOG + 2]) }
+    if any_has(p, HAS_RANGE) {
+        out.fog_start = f[RANGE]
+        out.fog_end = f[RANGE + 1]
+        if out.fog_end <= out.fog_start { out.fog_end = out.fog_start + 1.0 }
+    }
+    if any_has(p, HAS_AMBIENT) { out.ambient_color = core.vec3(f[AMBIENT], f[AMBIENT + 1], f[AMBIENT + 2]) }
+    free(channels)
+
+    if any_graded(p) {
+        out.grade_a = key_grade(p, k1)
+        out.grade_b = key_grade(p, k2)
+        out.grade_t = t
+        if out.grade_a == out.grade_b || t == 0.0 {
+            out.grade_b = 0
+            out.grade_t = 0.0
+        }
+    }
+    return out
+}
+
+// The part (HAS_*) channel `c` belongs to.
+part_of(c: int) -> int {
+    if c < TINT { return HAS_SUN }
+    if c < FOG { return HAS_TINT }
+    if c < RANGE { return HAS_FOG }
+    if c < AMBIENT { return HAS_RANGE }
+    return HAS_AMBIENT
+}
+
+any_has(p: *Palette, part: int) -> bool {
+    i = 0
+    while i < list.size(p.keys) {
+        if ((list.get_raw(p.keys, i) as *Key).has & part) != 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+any_graded(p: *Palette) -> bool {
+    i = 0
+    while i < list.size(p.keys) {
+        k = list.get_raw(p.keys, i) as *Key
+        if k.grade != 0 || k.has_look { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// A key's grade on the engine: its own, else the neutral grade (0 before
+// the palette has been applied to an engine that made them).
+key_grade(p: *Palette, k: *Key) -> int {
+    if k.grade != 0 { return k.grade }
+    return p.neutral
+}
+
+// Channel `c` of key `k`: its own where it set the part, else the hour's.
+value(p: *Palette, k: *Key, c: int) -> float {
+    part = part_of(c)
+    if (k.has & part) != 0 { return (k.values as float[])[c] }
+    h = k.hour
+    if part == HAS_SUN {
+        if c == SUN + 3 { return 1.0 }
+        return pick(sky.sun_color(h), c - SUN)
+    }
+    if part == HAS_FOG { return pick(sky.horizon_color(h), c - FOG) }
+    if part == HAS_RANGE {
+        if c == RANGE { return p.fog_start }
+        return p.fog_end
+    }
+    return 0.0
+}
+
+pick(v: Vec3, i: int) -> float {
+    if i == 0 { return v.x }
+    if i == 1 { return v.y }
+    return v.z
+}
+
+// The uniform Catmull-Rom curve through p1 at t 0 and p2 at 1.
+catmull(p0: float, p1: float, p2: float, p3: float, t: float) -> float {
+    t2 = t * t
+    t3 = t2 * t
+    return 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                  (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+}
+
+// --- on an engine --------------------------------------------------------------------
+
+// The palette at `hours` on the engine `e`: the hour set
+// (engine_set_time_of_day), then its sun, tint, fog, ambient and grade.
+palette_apply(p: *Palette, e: *Engine, hours: float) {
+    if p == null || e == null { return }
+    p.hours = wrap(hours)
+    if !p.fog_taken {
+        f = engine.engine_fog(e)
+        p.fog_start = f.start
+        p.fog_end = f.end
+        p.fog_taken = true
+    }
+    make_grades(p, e)
+    engine.engine_set_time_of_day(e, p.hours)
+    m = palette_at(p, p.hours)
+    p.last = m
+    light = engine.engine_light(e)
+    if light != null {
+        light.color = m.sun_color
+        light.intensity = sky.sun_intensity(p.hours) * m.sun_strength
+    }
+    if any_has(p, HAS_FOG) || any_has(p, HAS_RANGE) {
+        f = engine.engine_fog(e)
+        f.color = m.fog_color
+        if any_has(p, HAS_RANGE) {
+            f.start = m.fog_start
+            f.end = m.fog_end
+            f.enabled = true
+            if f.intensity <= 0.0 { f.intensity = 1.0 }
+        }
+        engine.engine_set_fog(e, f)
+    }
+    if any_has(p, HAS_TINT) { engine.engine_set_sky_overcast(e, m.tint, m.tint_color) }
+    if any_has(p, HAS_AMBIENT) { set_fill(p, e, m.ambient_color) }
+    if any_graded(p) { engine.engine_set_grade(e, m.grade_a, m.grade_b, m.grade_t) }
+}
+
+// The looks made into grades on the engine, and the neutral grade the keys
+// without one are graded by, once.
+make_grades(p: *Palette, e: *Engine) {
+    if !any_graded(p) { return }
+    if p.engine != null && p.engine != e as ptr { return }
+    p.engine = e as ptr
+    i = 0
+    while i < list.size(p.keys) {
+        k = list.get_raw(p.keys, i) as *Key
+        if k.has_look && k.grade == 0 {
+            k.grade = engine.engine_add_grade(e, grade.toned(GRADE_SIZE, k.look_tint, k.look_saturation, k.look_contrast))
+            k.made = k.grade != 0
+        }
+        i = i + 1
+    }
+    if p.neutral == 0 {
+        missing = false
+        i = 0
+        while i < list.size(p.keys) {
+            if (list.get_raw(p.keys, i) as *Key).grade == 0 { missing = true }
+            i = i + 1
+        }
+        if missing { p.neutral = engine.engine_add_grade(e, grade.neutral(GRADE_SIZE)) }
+    }
+}
+
+// The fill light at `colour` (its colour times its strength, a share of a
+// clear noon sun's): made and added the first time.
+set_fill(p: *Palette, e: *Engine, colour: Vec3) {
+    if p.fill == null {
+        p.fill = core.light_directional(core.vec3(0.0, 1.0, 0.0), core.vec3(1.0, 1.0, 1.0), 0.0)
+        core.light_set_name(p.fill, "palette ambient")
+        core.light_set_shadows(p.fill, false)
+    }
+    if !p.fill_added && e.backend_state != null {
+        engine.engine_add_light(e, p.fill)
+        p.fill_added = true
+        p.engine = e as ptr
+    }
+    most = colour.x
+    if colour.y > most { most = colour.y }
+    if colour.z > most { most = colour.z }
+    if most <= 0.0 {
+        p.fill.intensity = 0.0
+        return
+    }
+    p.fill.color = core.vec3(colour.x / most, colour.y / most, colour.z / most)
+    p.fill.intensity = most * core.sun_light(1.0, core.SKY_TURBIDITY)
+}
+
+// The palette moved on by its clock, `delta` seconds, and applied.
+palette_step(p: *Palette, e: *Engine, delta: float) {
+    palette_apply(p, e, p.hours + p.rate * delta)
+}
+
+// The palette run by the engine `e`: applied every frame, its clock moved
+// by the frame's seconds.
+palette_attach(p: *Palette, e: *Engine) {
+    if p == null || e == null { return }
+    p.engine = e as ptr
+    b = engine.behaviour_new("sky palette", p as ptr)
+    b.update = stepped as fn(ptr, *Engine, float)
+    engine.engine_add_behaviour(e, b)
+    palette_apply(p, e, p.hours)
+}
+
+stepped(state: ptr, e: *Engine, delta: float) {
+    palette_step(state as *Palette, e, delta)
+}
+
+// --- presets -------------------------------------------------------------------------
+
+// A clear temperate day, as the engine draws it, graded: a cool dawn, a
+// plain noon, a warm dusk and a blue, moonlit night.
+preset_clear() -> *Palette {
+    return palette() {
+        key(5.5) {
+            tint(0.80, 0.70, 0.85, 0.15)
+            look(0.96, 0.98, 1.06, 0.95, 1.0)
+        }
+        key(12.0) { look(1.0, 1.0, 1.0, 1.05, 1.03) }
+        key(18.5) {
+            tint(1.0, 0.62, 0.38, 0.12)
+            look(1.06, 0.99, 0.92, 1.08, 1.02)
+        }
+        key(23.0) {
+            sun(0.55, 0.65, 1.0, 1.0)
+            ambient(0.30, 0.38, 0.70, 0.003)
+            look(0.90, 0.96, 1.10, 0.80, 1.0)
+        }
+    }
+}
+
+// Long golden hours: warm light from early morning to late evening, a
+// hazy amber fog, an ochre night.
+preset_golden() -> *Palette {
+    return palette() {
+        key(6.0) {
+            sun(1.0, 0.66, 0.38, 1.1)
+            tint(1.0, 0.70, 0.45, 0.30)
+            fog(0.95, 0.72, 0.50)
+            look(1.08, 1.0, 0.88, 1.1, 1.0)
+        }
+        key(13.0) {
+            sun(1.0, 0.92, 0.78, 1.0)
+            tint(1.0, 0.92, 0.75, 0.10)
+            fog(0.90, 0.84, 0.72)
+            look(1.04, 1.0, 0.94, 1.05, 1.02)
+        }
+        key(18.0) {
+            sun(1.0, 0.55, 0.25, 1.25)
+            tint(1.0, 0.55, 0.28, 0.35)
+            fog(0.98, 0.62, 0.38)
+            look(1.12, 0.98, 0.84, 1.15, 1.04)
+        }
+        key(23.5) {
+            sun(0.75, 0.62, 0.55, 1.0)
+            tint(0.35, 0.25, 0.20, 0.30)
+            fog(0.20, 0.15, 0.12)
+            ambient(0.55, 0.40, 0.30, 0.003)
+            look(1.0, 0.92, 0.85, 0.85, 1.0)
+        }
+    }
+}
+
+// A picture book's day: a pink dawn, a saturated noon, a violet dusk and a
+// teal night, the fog in each key's colour.
+preset_storybook() -> *Palette {
+    return palette() {
+        key(6.0) {
+            sun(1.0, 0.70, 0.75, 1.0)
+            tint(1.0, 0.60, 0.75, 0.35)
+            fog(0.95, 0.72, 0.80)
+            ambient(0.9, 0.6, 0.8, 0.01)
+            look(1.04, 0.96, 1.0, 1.25, 1.05)
+        }
+        key(12.5) {
+            sun(1.0, 0.97, 0.90, 1.0)
+            tint(0.55, 0.80, 1.0, 0.20)
+            fog(0.72, 0.86, 1.0)
+            look(1.0, 1.0, 1.0, 1.35, 1.08)
+        }
+        key(18.5) {
+            sun(1.0, 0.45, 0.55, 1.2)
+            tint(0.75, 0.40, 0.90, 0.40)
+            fog(0.70, 0.45, 0.80)
+            ambient(0.7, 0.4, 0.9, 0.01)
+            look(1.04, 0.92, 1.06, 1.3, 1.06)
+        }
+        key(0.0) {
+            sun(0.40, 0.90, 0.85, 1.4)
+            tint(0.10, 0.45, 0.50, 0.45)
+            fog(0.08, 0.25, 0.28)
+            ambient(0.25, 0.80, 0.75, 0.006)
+            look(0.90, 1.04, 1.04, 1.1, 1.0)
+        }
+    }
+}
+
+// A preset by name: "clear", "golden" or "storybook"; null for another.
+preset_named(name: string) -> *Palette {
+    if string.equals(name, "clear") == 1 { return preset_clear() }
+    if string.equals(name, "golden") == 1 { return preset_golden() }
+    if string.equals(name, "storybook") == 1 { return preset_storybook() }
+    return null
+}
+
+// --- small things ----------------------------------------------------------------------
+
+put(k: *Key, c: int, v: float) { (k.values as float[])[c] = v }
+
+put3(k: *Key, c: int, r: float, g: float, b: float) {
+    put(k, c, nonneg(r))
+    put(k, c + 1, nonneg(g))
+    put(k, c + 2, nonneg(b))
+}
+
+nonneg(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    return v
+}
+
+calloc_floats(n: int) -> ptr { return calloc(n, 8) }
+
+wrap(hours: float) -> float {
+    h = fmod(hours, 24.0)
+    if h < 0.0 { h = h + 24.0 }
+    if h >= 24.0 { h = 0.0 }
+    return h
+}
