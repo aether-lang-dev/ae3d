@@ -171,15 +171,19 @@ height changes.
 | `scroll_offset`, `scroll_max`, `scroll_view`, `scroll_content`, `scroll_velocity`, `scrolling`, `scroll_held` | where it is and how it moves |
 | `scroll_to(s, points, animate)`, `scroll_by(s, points, animate)`, `scroll_into_view(list, row)` | sending it somewhere |
 | `viewport_rect(o, s)`, `row_rect(o, list, row)`, `row_under(o, list, x, y)`, `thumb(s)`, `thumb_rect(o, s)` | where things are, in pixels (`thumb` in points) |
+| `viewport_x` .. `viewport_h`, `row_x` .. `row_h`, `thumb_top`, `thumb_length`, `thumb_x` .. `thumb_h` | the same, one value a call (for a program built against libae3d) |
 | `rows_laid`, `first_laid` | what the last draw laid out |
 | `advance(stack, seconds)`, `scroll_step(s, seconds)` | time |
 
 The calls that return several values (`viewport_rect`, `row_rect`,
-`thumb`, `thumb_rect`, like `widget_rect`) are not part of the engine
-built as a shared library (`--emit=lib` leaves tuples out of its ABI).
-A program built against that library uses everything else, including the
-block. `tests/test_menu_scroll.ae` uses them, so CI builds it from source,
-as it builds `tests/test_menu.ae`.
+`thumb`, `thumb_rect`, like `widget_rect` and `panel_rect`) are not part
+of the engine built as a shared library (`--emit=lib` leaves tuples out of
+its ABI), so each has a call per value that is: `viewport_x`, `viewport_y`,
+`viewport_w`, `viewport_h`; `row_x(o, list, row)` .. `row_h`; `thumb_top`
+and `thumb_length` (points); `thumb_x` .. `thumb_h`; `widget_x(o, m, id)`
+.. `widget_h`; `panel_x(o, m)` .. `panel_h`. `tests/test_menu.ae` and
+`tests/test_menu_scroll.ae` use those, and CI builds both against the
+library.
 
 The block's settings resolve the way every trailing block's do: a name the
 program defines itself (a local `rows`, say) shadows `menu.rows` inside the
