@@ -168,7 +168,7 @@ GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view t
     test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
-    test_hud_layout test_hud_vector test_menu_scroll test_impostor test_instance_colours test_instance_positions test_interpolation
+    test_hud_layout test_hud_vector test_menu_scroll test_framebuffer_scale test_impostor test_instance_colours test_instance_positions test_interpolation
     test_instance_streams test_instances test_lamp_clusters
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_physics
