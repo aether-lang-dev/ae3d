@@ -132,8 +132,8 @@ game that wants those bakes the face and draws its headings in it.
   and the paragraph.
 - Nothing changes for a program that does not ask: the default font is
   baked as before, `text`, `text_box`, `text_outlined` and the world text
-  draw as before (0 pixels changed in the suites that draw them, on both
-  renderers).
+  draw as before (`examples/game_hud.ae` and `examples/world_labels.ae`
+  draw 0 pixels differently from before, on both renderers).
 
 ## What it does not do
 
