@@ -435,13 +435,15 @@ struct Weather {
     char ae_pad0[4];
     packed_float3 fog_radiance;
     float fog_intensity;
+    float4 fog_height;
 };
-static_assert(sizeof(Weather) == 32, "Weather: std140");
+static_assert(sizeof(Weather) == 48, "Weather: std140");
 static_assert(__builtin_offsetof(Weather, fog) == 0, "Weather.fog: std140");
 static_assert(__builtin_offsetof(Weather, fog_start) == 4, "Weather.fog_start: std140");
 static_assert(__builtin_offsetof(Weather, fog_end) == 8, "Weather.fog_end: std140");
 static_assert(__builtin_offsetof(Weather, fog_radiance) == 16, "Weather.fog_radiance: std140");
 static_assert(__builtin_offsetof(Weather, fog_intensity) == 28, "Weather.fog_intensity: std140");
+static_assert(__builtin_offsetof(Weather, fog_height) == 32, "Weather.fog_height: std140");
 
 struct Damage {
     int on;
@@ -504,7 +506,7 @@ struct WorldBlock {
     WorldState world;
     Weather weather;
 };
-static_assert(sizeof(WorldBlock) == 1488, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 1504, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
 static_assert(__builtin_offsetof(WorldBlock, weather) == 1456, "WorldBlock.weather: std140");
 
@@ -956,6 +958,19 @@ static float2 ae3d_shaders_lit_oct_encode(float3 d_in) {
 
 static float2 ae3d_shaders_lit_oct_uv(float3 d, float size) {
     return ((ae3d_shaders_lit_oct_encode(d) * 0.5 + float2(0.5)) * (size - 2.0) + float2(1.0)) / size;
+}
+
+static float ae3d_shaders_lit_fog_height_share(constant Weather& weather, constant Eye& eye, float3 FragPos) {
+    float falloff = weather.fog_height.y;
+    float h0 = max(eye.position.y - weather.fog_height.x, 0.0);
+    float h1 = max(FragPos.y - weather.fog_height.x, 0.0);
+    float d0 = exp(0.0 - falloff * h0);
+    float rise = (h1 - h0) * falloff;
+    float mean = d0;
+    if (abs(rise) > 0.0001) {
+        mean = (d0 - exp(0.0 - falloff * h1)) / rise;
+    }
+    return weather.fog_height.z + (1.0 - weather.fog_height.z) * mean;
 }
 
 static float ae3d_shaders_lit_height_at(int layered, float4 w, float2 uv, float2 dx, float2 dy, texture2d<float> surface_map, sampler ae_smp_surface_map, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps, constant DrawMaterial& material) {
@@ -2190,7 +2205,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         float3 blade_sky = world.gi_off != 0 ? float3(0.0) : sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(normalize(blade_n + float3(0.0, 1.0, 0.0)), 16.0)).rgb;
         float3 blade_colour = blade_albedo / 3.14159265 * (blade_lo + blade_sky) * material.exposure;
         if (weather.fog != 0) {
-            float blade_haze = smoothstep(weather.fog_start, weather.fog_end, length(FragPos - eye.position)) * weather.fog_intensity;
+            float blade_reach = length(FragPos - eye.position);
+            if (weather.fog_height.y > 0.0) {
+                blade_reach = blade_reach * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
+            }
+            float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
             blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
         }
         ae_out.out_colour = float4(blade_colour, 1.0);
@@ -2539,7 +2558,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     colour4 = colour4 + own_light;
     float3 colour = colour4;
     if (weather.fog != 0) {
-        float haze = smoothstep(weather.fog_start, weather.fog_end, distance_to_camera) * weather.fog_intensity;
+        float fog_reach = distance_to_camera;
+        if (weather.fog_height.y > 0.0) {
+            fog_reach = distance_to_camera * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
+        }
+        float haze = smoothstep(weather.fog_start, weather.fog_end, fog_reach) * weather.fog_intensity;
         colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
     }
     float final0 = own_alpha * material.alpha;
