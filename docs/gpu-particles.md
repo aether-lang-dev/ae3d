@@ -193,30 +193,49 @@ buffers, not textures), is not done.
 
 ## What it costs
 
-`tests/test_gpu_particles.ae` times one step of an emitter with
-turbulence, gravity and the colour curve at a count, unsorted and sorted,
-on the device and natively (a run of ten steps, each waited for; on the
-device the step, the sort and the points are one submission). This machine
-(an Intel Alder Lake Chromebook under Crostini, shared with three other
-agents' builds at a load of about 15, so each is the best of what it got),
-milliseconds a step:
+`tests/test_gpu_particles.ae` with `AE3D_PARTICLE_COST=1` times one step
+of an emitter with turbulence, gravity and the colour curve at a count,
+unsorted and sorted, on the device and natively (a run of steps, each
+waited for; on the device the step, the sort and the points are one
+submission), and then whole frames of a renderer drawing that many, every
+particle alive, stepped once a frame (320 x 180, the step recorded into the
+frame on Vulkan, the renderer waited for at the end). This machine (an Intel
+Alder Lake Chromebook under Crostini, shared with three other agents' builds
+at a load of about 15, so the numbers are noisy), milliseconds:
+
+A step on its own:
 
 | Particles | CPU | CPU sorted | lavapipe | lavapipe sorted | Venus | Venus sorted |
 |---|---|---|---|---|---|---|
-| 10,000 | 7.6 | 7.0 | 16 | 127 | 13 | 7.3 |
-| 50,000 | 17 | 25 | 54 | 400 | 3.8 | 7.6 |
-| 100,000 | 27 | 52 | 88 | 1380 | 3.7 | 9.9 |
-| 250,000 | 68 | 105 | 231 | 1926 | 8.0 | 35 |
+| 10,000 | 7.2 | 6.9 | 7.4 | 90 | 11.6 | 15.5 |
+| 50,000 | 15 | 52 | 48 | 233 | 10.1 | 23.5 |
+| 100,000 | 65 | 146 | 52 | 477 | 4.3 | 31 |
+| 250,000 | 106 | 276 | 194 | 2083 | 6.6 | 25 |
 
-The device's times are a run each, submitted and waited for, so they carry
-a round trip through virtio-gpu (most of Venus's 3.7 ms at 100,000); in a
-frame the step is recorded with the draws and the frame waits for nothing.
-lavapipe is the CPU emulating a GPU on one thread (LP_NUM_THREADS=0, as the
-suites run it), slower than the native kernels over every core on the
-same machine, and its sort (136 dispatches at 100,000, a bitonic sort's
-log^2 passes) is where it suffers most: sort only what needs it (alpha
-blending), and on lavapipe keep sorted emitters small. The CPU's times are
-the native kernels over the job pool, what OpenGL pays.
+A whole frame, added and sorted-alpha particles:
 
-`examples/gpu_particles.ae` (138,000 slots over six emitters), drawn hidden
-at 960 x 540 (see the report in the commit for frame times on each).
+| Particles | OpenGL (CPU kernels) | OpenGL sorted | lavapipe | lavapipe sorted | Venus | Venus sorted |
+|---|---|---|---|---|---|---|
+| 0 | 3.2 | 3.2 | 6.9 | 8.5 | 4.1 | 4.9 |
+| 10,000 | 13 | 18 | 92 | 214 | 4.9 | 67 (a stall: noise) |
+| 50,000 | 24 | 45 | 1553 | 1580 | 6.7 | 37 |
+| 100,000 | 54 | 70 | 1817 | 3375 | 12.8 | 11.1 |
+| 250,000 | 114 | 355 | 7346 | 7741 | 13.9 | 28 |
+
+On Venus a quarter of a million particles costs about 10 ms a frame over
+an empty one; on OpenGL the native kernels over the job pool, what that
+path pays, about 0.4 ms per thousand. The CPU's columns are the same
+native kernels, so what OpenGL's frames cost is mostly them. lavapipe is the CPU emulating a GPU
+on one thread (`LP_NUM_THREADS=0`, as the suites run it): its frames are
+the rasterising of a quarter of a million blended quads, and its sort (136
+dispatches at 100,000, a bitonic sort's log^2 passes) is where its steps
+suffer most. Sort only what needs it (alpha blending). The device's step
+times are a run each, submitted and waited for, so they carry a round trip
+through virtio-gpu; in a frame the step is recorded with the draws and the
+frame waits for nothing.
+
+`examples/gpu_particles.ae` at 140,000 slots (`AE3D_PARTICLES=100`): 10 frames at 960 x 540 with
+4x MSAA in 169 s on lavapipe (one thread) and in 12 s on OpenGL (virgl,
+native kernels), wall clock including start-up. (Venus has no swapchain
+here, so the example's window cannot run on it; the suite's offscreen
+frames above are Venus's.)
