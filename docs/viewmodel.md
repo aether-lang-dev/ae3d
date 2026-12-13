@@ -139,6 +139,8 @@ swaying, bobbing, landing, kicking, posed, trailing and cut; and drawn on
 both renderers: a block held behind a wall drawn over it whole, a 30-degree
 lens drawing it 4.6 times as big, a block 6 cm before the eye cut away by
 the camera's near plane and drawn whole by the lens's, lit by the sun, a
-skinned arm bent and carried, and the two renderers drawing the same
-block. `examples/first_person.ae` is a lantern and a hand in a dusk
+skinned arm bent and carried (counted by the pixels it changes: Vulkan
+shades the suite's hand-made skinned tube black, in the foreground or out
+of it, where OpenGL shades it red; not yet looked into), and the two
+renderers drawing the same block. `examples/first_person.ae` is a lantern and a hand in a dusk
 village, walked with the keys.
