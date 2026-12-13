@@ -67,6 +67,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - [aephysics](https://github.com/aether-lang-dev/aephysics), a rigid body engine on Box3D's design written in Aether: hulls, meshes, every joint, ragdolls that wear a skinned figure, vehicles, continuous collision, and a parallel step identical to the bit at any thread count.
 - Racing tyres that heat as two bodies, a tread over a carcass that stores the heat of its flexing (West and Limebeer 2022), so a hard stop or a fast corner shows in the tread while the carcass barely moves.
 - A character controller over kerbs, stairs and slopes: 10,000 random moves through the street end no deeper than the solver's 5 mm slop.
+- Height fields ([docs](docs/heightfields.md)): terrain as one collider from a grid of heights or a function, a sixteenth of a triangle mesh's memory, drawn from the same heights; overlap queries ([docs](docs/overlap.md)): spheres, boxes, capsules and view cones against the world or models, exact, nearest first, allocation-free; and the player's actions with their HUD prompts ([docs](docs/actions.md)).
 - Racing cars on Pacejka tyres that heat and wear, with a drivetrain, aero and a tyre spring in the ride: a wheel hops at 23.345 Hz where its springs and mass give 23.337, and over a measured class A road the chassis shakes within 6% of a pitch-plane car's model ([racing cars](docs/physics.md#racing-cars)).
 
 **Crowds and navigation** ([docs](docs/crowds.md))
@@ -257,6 +258,9 @@ docs/         the documentation, docs/images/ its pictures
 [Rendering](docs/rendering.md) ·
 [Motion](docs/motion/README.md) ·
 [Physics](docs/physics.md) ·
+[Height fields](docs/heightfields.md) ·
+[Overlap queries](docs/overlap.md) ·
+[Actions](docs/actions.md) ·
 [Crowds](docs/crowds.md) ·
 [Creatures](docs/creatures.md) ·
 [GPU particles](docs/gpu-particles.md) ·

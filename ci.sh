@@ -153,7 +153,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
     test_net_sight test_net_udp test_net_anim test_fdlibm test_players test_agent test_agent_net
     test_jobs test_assets test_obj_cache test_image_decode test_gltf
     test_loader test_scene_io test_font test_determinism test_gmath
-    test_script test_audio_dsp"
+    test_script test_audio_dsp test_heightfield test_overlap test_usable_actions"
 # The suites that draw: each needs a window, a GL context or a Vulkan device,
 # and says SKIP where there is none. The macOS and Windows runners have none
 # (run 36919172954: these 61 skipped on macOS), so there each was built --
@@ -164,7 +164,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
-    test_creatures test_wakes test_ribbons test_time test_viewmodel test_sky_palette test_crowd_ecs test_crowd_render test_crowd_render_scale
+    test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_crowd_ecs test_crowd_render test_crowd_render_scale
     test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
