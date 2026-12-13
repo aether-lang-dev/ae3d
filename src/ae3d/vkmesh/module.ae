@@ -37,7 +37,7 @@ exports (
     mesh_upload, mesh_upload_as, mesh_upload_shared, mesh_free, mesh_shared, blas_address, uploads, shares, live, slots,
     in_range, drawable, vertex_buffer, index_buffer, index_count, vertex_count, skin_buffer, skinned, jointed, points,
     vertex_address, index_address, STRIDE,
-    upload_instances, update_instances, borrow_points, borrowed, clear, frame_begun, retired, ring_size, data_offset, zeros, copies
+    upload_instances, update_instances, update_instance_ranges, instance_bytes, borrow_points, borrowed, clear, frame_begun, retired, ring_size, data_offset, zeros, copies
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -89,6 +89,7 @@ var g_stage_used = 0
 var g_stage_serial = 0
 
 var g_uploads = 0
+var g_instance_bytes: long = 0        // instance stream bytes written (instance_bytes)
 var g_shares = 0
 
 // Meshes whose buffers were made, and uploads answered by a mesh already
@@ -501,12 +502,22 @@ struct VKMeshSlot {
     // none.
     data_at: int
     copies: int                      // the instances it was last packed with
+    // Which of the ring is bound (-1 before the first), and for each of the
+    // ring what changed since it was last written (docs/instance-uploads.md):
+    // int[FRAMES * PENDING_WORDS], a count of [lo, hi) places then the
+    // places, the count -1 for the whole stream.
+    ring_at: int
+    pending: ptr
     // A stream whose buffer is another module's (borrow_points): drawn from
     // as it is, never freed here.
     borrowed: bool
 }
 
 const FRAMES = 2
+// The ranges a ring buffer keeps of what changed since it was written; more
+// and it is written whole.
+const PENDING = 128
+const PENDING_WORDS = 1 + PENDING * 2
 
 // --- buffers no frame will draw from again ---------------------------------------------------------------------
 //
@@ -939,6 +950,7 @@ upload_instances(instances: ptr) -> int {
         }
         pack_into(packed, instances, count)
         made = vkhost.upload(packed, bytes, instance_usage())
+        g_instance_bytes = g_instance_bytes + (bytes as long)
         free(packed)
     }
     if made.buffer == null { return 0 }
@@ -1003,7 +1015,64 @@ ensure_ring(s: *VKMeshSlot, bytes: int) -> bool {
     free(cell)
     s.ring_size = size
     s.streaming = true
+    s.ring_at = 0 - 1
+    if s.pending != null { free(s.pending) }
+    s.pending = calloc(FRAMES * PENDING_WORDS, 4)
+    pending_all(s)
     return true
+}
+
+// Every buffer of the ring behind the whole stream.
+pending_all(s: *VKMeshSlot) {
+    k = 0
+    while k < FRAMES {
+        (s.pending as int[])[k * PENDING_WORDS] = 0 - 1
+        k = k + 1
+    }
+}
+
+// The ring's buffer to write next: the one bound longest ago, never the one
+// bound now. With FRAMES buffers taken in turn, the one written was last
+// drawn FRAMES frames back, whose fence the frame has waited on; writing
+// the frame slot's own buffer wrote under a frame in flight still drawing
+// it when the stream had stood still a frame.
+ring_target(s: *VKMeshSlot) -> int {
+    if s.ring_at < 0 { return 0 }
+    return (s.ring_at + 1) % FRAMES
+}
+
+// Buffer `k` of the ring written whole; the others behind by the whole stream.
+written_whole(s: *VKMeshSlot, k: int) {
+    pending_all(s)
+    (s.pending as int[])[k * PENDING_WORDS] = 0
+    s.ring_at = k
+}
+
+// [lo, hi) places added to what buffer `k` is behind by, merged with a range
+// it touches or comes near; the whole stream when they do not fit.
+pending_add(s: *VKMeshSlot, k: int, lo: int, hi: int) {
+    w = s.pending as int[]
+    at = k * PENDING_WORDS
+    n = w[at]
+    if n < 0 { return }
+    i = 0
+    while i < n {
+        a = w[at + 1 + i * 2]
+        b = w[at + 2 + i * 2]
+        if lo <= b + 8 && hi >= a - 8 {
+            if lo < a { w[at + 1 + i * 2] = lo }
+            if hi > b { w[at + 2 + i * 2] = hi }
+            return
+        }
+        i = i + 1
+    }
+    if n >= PENDING {
+        w[at] = 0 - 1
+        return
+    }
+    w[at + 1 + n * 2] = lo
+    w[at + 2 + n * 2] = hi
+    w[at] = n + 1
 }
 
 // An instance stream that has moved or changed colour since it was
@@ -1051,17 +1120,114 @@ update_instances(handle: int, instances: ptr, frame: int) -> bool {
         if points_data == null { return false }
         bytes = count * geometry.POINT_FLOATS * 4
         if !ensure_ring(s, bytes) { return false }
-        memcpy((s.ring_mapped as ptr[])[frame], points_data, bytes as long)
-        s.vertex_buffer = (s.ring as ptr[])[frame]
+        t = ring_target(s)
+        memcpy((s.ring_mapped as ptr[])[t], points_data, bytes as long)
+        s.vertex_buffer = (s.ring as ptr[])[t]
+        written_whole(s, t)
+        g_instance_bytes = g_instance_bytes + (bytes as long)
         s.points = true
         s.data_at = 0 - 1
         s.copies = count
         return true
     }
-    if !ensure_ring(s, packed_bytes(instances, count)) { return false }
-    pack_into((s.ring_mapped as ptr[])[frame], instances, count)
-    s.vertex_buffer = (s.ring as ptr[])[frame]
+    packed = packed_bytes(instances, count)
+    if !ensure_ring(s, packed) { return false }
+    t = ring_target(s)
+    pack_into((s.ring_mapped as ptr[])[t], instances, count)
+    s.vertex_buffer = (s.ring as ptr[])[t]
+    written_whole(s, t)
+    g_instance_bytes = g_instance_bytes + (packed as long)
+    s.points = false
     s.data_at = data_at_of(instances, count)
     s.copies = count
     return true
 }
+
+// Only the copies in the ranges `ranges` ([lo, hi) pairs, int[2 * n], in
+// the stream's own numbering) changed since the last update: the ring's
+// next buffer brought up to date by what it is behind by -- these and
+// whatever changed since it was last written -- and bound. The stream must
+// be the one last sent: the same count, kind and data; false, writing
+// nothing, when it is not, or there is no ring yet, and the caller sends
+// it whole. A stream in clusters is written at each copy's place.
+update_instance_ranges(handle: int, instances: ptr, ranges: ptr, n: int) -> bool {
+    count = geometry.inst_count(instances)
+    if !started() || !in_range(handle) || count <= 0 || ranges == null || n <= 0 { return false }
+    s = slot_at(handle)
+    if !s.in_use || !s.streaming || s.borrowed || s.copies != count || s.pending == null { return false }
+    is_points = geometry.inst_is_points(instances) == 1
+    if is_points != s.points { return false }
+    if !is_points && data_at_of(instances, count) != s.data_at { return false }
+    clusters = geometry.inst_clusters(instances)
+    places = null as ptr
+    if clusters != null && clusters.count == count { places = clusters.places }
+    r = ranges as int[]
+    k = 0
+    while k < FRAMES {
+        i = 0
+        while i < n {
+            lo = r[i * 2]
+            hi = r[i * 2 + 1]
+            if lo < 0 { lo = 0 }
+            if hi > count { hi = count }
+            if places == null {
+                if lo < hi { pending_add(s, k, lo, hi) }
+            } else {
+                c = lo
+                while c < hi {
+                    p = (places as int[])[c]
+                    pending_add(s, k, p, p + 1)
+                    c = c + 1
+                }
+            }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    t = ring_target(s)
+    w = s.pending as int[]
+    at = t * PENDING_WORDS
+    mapped = (s.ring_mapped as ptr[])[t]
+    if w[at] < 0 {
+        // Behind by more than its ranges hold: written whole.
+        if is_points {
+            bytes = count * geometry.POINT_FLOATS * 4
+            memcpy(mapped, geometry.inst_point_data(instances), bytes as long)
+            g_instance_bytes = g_instance_bytes + (bytes as long)
+        } else {
+            pack_into(mapped, instances, count)
+            g_instance_bytes = g_instance_bytes + (packed_bytes(instances, count) as long)
+        }
+    } else {
+        job = InstancePack { packed: mapped, matrices: geometry.inst_matrix_data(instances),
+                             colours: geometry.inst_color_data(instances), phases: null, alphas: null,
+                             has_colours: geometry.inst_has_colors(instances) == 1, order: null,
+                             data: geometry.inst_data(instances), data_out: mapped + count * 80 }
+        if places != null { job.order = clusters.order }
+        if geometry.inst_has_phases(instances) == 1 { job.phases = geometry.inst_phase_data(instances) }
+        if geometry.inst_has_alphas(instances) == 1 { job.alphas = geometry.inst_alpha_data(instances) }
+        stride = 80
+        if job.data != null { stride = 96 }
+        if is_points { stride = geometry.POINT_FLOATS * 4 }
+        i = 0
+        while i < w[at] {
+            lo = w[at + 1 + i * 2]
+            hi = w[at + 2 + i * 2]
+            if is_points {
+                memcpy(mapped + lo * stride, geometry.inst_point_data(instances) + lo * stride, ((hi - lo) * stride) as long)
+            } else {
+                pack_block(lo, hi, 0, (&job) as ptr)
+            }
+            g_instance_bytes = g_instance_bytes + (((hi - lo) * stride) as long)
+            i = i + 1
+        }
+    }
+    w[at] = 0
+    s.ring_at = t
+    s.vertex_buffer = (s.ring as ptr[])[t]
+    return true
+}
+
+// The bytes of instance streams written for the device since the process
+// started: whole streams and ranges alike.
+instance_bytes() -> long { return g_instance_bytes }

@@ -86,7 +86,7 @@ exports (
     material_set_texture_path, material_set_normal_path, material_set_emissive, material_set_emissive_path, model_set_emissive, model_set_emissive_map, material_set_roughness_path, material_set_occlusion_path, model_set_roughness_map, model_set_occlusion_map, material_set_clearcoat, model_set_clearcoat, material_set_diffuse_transmission, model_set_diffuse_transmission, material_set_porosity, model_set_porosity, material_set_layer, material_set_layer_blend, model_set_layer, model_set_layer_blend, material_layer_path, material_layer_normal_path, material_layer_scale, material_layer_roughness, material_set_normal_strength, material_set_tile_breakup, material_set_variation, material_set_detail, material_set_triplanar, material_set_name, light_set_name, camera_set_name, text, material_set_height_path, material_set_parallax, material_set_parallax_shadow,
     preload_images, take_preloaded_image, release_preloaded_images, material_image_paths,
     offer_preloaded_image, drop_preloaded_image,
-    instances_clusterable, instances_cluster, instance_runs, instance_runs_by, RUN_LIMIT, pick_copy_of_place,
+    instances_clusterable, instances_cluster, model_instances_changed, set_ranged_instance_uploads, ranged_instance_uploads, instance_upload_bytes, instance_upload_reset, instance_upload_add, instance_dirty_whole, instance_dirty_moved, instance_dirty_count, instance_dirty_lo, instance_dirty_hi, instance_dirty_clear, INSTANCE_RANGES, instance_runs, instance_runs_by, RUN_LIMIT, pick_copy_of_place,
     instance_runs_of, run_first, run_count,
     InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated,
     model_add_instance_lod_model, model_hide_instances_past, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
@@ -806,6 +806,16 @@ struct Model {
     instances_changed: int
     instance_colors_updated: bool
     instance_phases_updated: bool
+    // What changed of the instance stream since a renderer last sent it
+    // (docs/instance-uploads.md): the copies' ranges, [lo, hi) pairs in an
+    // int[2 * INSTANCE_RANGES]; whether the stream changed whole (a count,
+    // an order, every copy at once, or more ranges than fit), and whether a
+    // copy moved (its cluster's sphere is no longer its own).
+    instance_ranges: ptr
+    instance_range_count: int
+    instance_whole: bool
+    instance_moved: bool
+    instance_joins: int    instances_sent: int            // the copies a renderer last sent whole (OpenGL's buffers' count)
     visible: bool
     casts_shadow: bool
     // Whether a renderer holds its materials (Material.renderer_users): from
@@ -3002,6 +3012,7 @@ model_free(m: *Model) {
 
     mesh_let_go(m)
     if m.instances != null { geometry.inst_destroy(m.instances) }
+    if m.instance_ranges != null { free(m.instance_ranges) }
     if m.shadow_mesh != null { geometry.mesh_destroy(m.shadow_mesh) }
     if m.dents != null { free(m.dents) }
     if m.shadow_dents != null { free(m.shadow_dents) }
@@ -3250,7 +3261,7 @@ model_disable_instancing(m: *Model) {
     if m.instances != null { geometry.inst_destroy(m.instances) }
     m.instances = null
     m.is_instanced = false
-    m.instances_updated = true
+    model_instances_changed(m)
     m.instance_colors_updated = true
     model_recalculate_bounds(m)
 }
@@ -4471,6 +4482,119 @@ model_uniform(m: *Model, index: int) -> *Uniform {
     return list.get_raw(m.uniforms, index) as *Uniform
 }
 
+// --- which copies changed (docs/instance-uploads.md) --------------------------------------
+//
+// A setter of one copy marks it; a renderer sends only the marked ranges
+// of the stream (merged where they are near), where it used to send the
+// whole stream for one changed copy: a field of a hundred thousand crops
+// with one cut; past INSTANCE_RANGES ranges the two nearest are joined. A
+// setter of every copy, a new count or a new order marks the stream whole, and it is sent whole as before.
+
+const INSTANCE_RANGES = 64
+// Joins past the ranges' room before the stream is taken as changed whole:
+// scattered marks by the thousand cost less sent whole than joined.
+const INSTANCE_JOINS = 64
+// Copies closer than this to a range are taken into it: one write of a few
+// copies too many is cheaper than another write.
+const INSTANCE_RANGE_GAP = 32
+
+var g_ranged_uploads = true
+var g_instance_bytes: long = 0
+
+// Whether the renderers send changed ranges (true, the default) or every
+// changed stream whole, as before: for a test that holds one to the other.
+set_ranged_instance_uploads(on: bool) { g_ranged_uploads = on }
+ranged_instance_uploads() -> bool { return g_ranged_uploads }
+
+// The bytes of instance streams sent to the device since the process
+// started (or the last reset), by both renderers: what a ranged upload saves.
+instance_upload_bytes() -> long { return g_instance_bytes }
+instance_upload_reset() { g_instance_bytes = 0 as long }
+instance_upload_add(bytes: int) { g_instance_bytes = g_instance_bytes + (bytes as long) }
+
+// The stream changed whole: sent whole at the next frame. For a program
+// that writes the stream itself (geometry.inst_*) rather than through the
+// setters, in place of setting instances_updated.
+model_instances_changed(m: *Model) {
+    if m == null { return }
+    m.instances_updated = true
+    m.instance_whole = true
+}
+
+// Copy `index` changed; `moved` when its place or size did.
+mark_instance(m: *Model, index: int, moved: bool) {
+    m.instances_updated = true
+    if moved { m.instance_moved = true }
+    if m.instance_whole { return }
+    if index < 0 { m.instance_whole = true ; return }
+    if m.instance_ranges == null { m.instance_ranges = calloc(INSTANCE_RANGES * 2, 4) }
+    r = m.instance_ranges as int[]
+    k = 0
+    while k < m.instance_range_count {
+        lo = r[k * 2]
+        hi = r[k * 2 + 1]
+        if index >= lo - INSTANCE_RANGE_GAP && index < hi + INSTANCE_RANGE_GAP {
+            if index < lo { r[k * 2] = index }
+            if index >= hi { r[k * 2 + 1] = index + 1 }
+            return
+        }
+        k = k + 1
+    }
+    if m.instance_range_count < INSTANCE_RANGES {
+        r[m.instance_range_count * 2] = index
+        r[m.instance_range_count * 2 + 1] = index + 1
+        m.instance_range_count = m.instance_range_count + 1
+        return
+    }
+    // No room: the two ranges whose join takes in the fewest copies that
+    // did not change are joined, and the new one takes the place freed.
+    m.instance_joins = m.instance_joins + 1
+    if m.instance_joins > INSTANCE_JOINS {
+        m.instance_whole = true
+        return
+    }
+    n = m.instance_range_count
+    best_a = 0
+    best_b = 1
+    best = 0 - 1
+    i = 0
+    while i < n {
+        j = i + 1
+        while j < n {
+            lo = r[i * 2]
+            if r[j * 2] < lo { lo = r[j * 2] }
+            hi = r[i * 2 + 1]
+            if r[j * 2 + 1] > hi { hi = r[j * 2 + 1] }
+            waste = (hi - lo) - (r[i * 2 + 1] - r[i * 2]) - (r[j * 2 + 1] - r[j * 2])
+            if best < 0 || waste < best {
+                best = waste
+                best_a = i
+                best_b = j
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if r[best_b * 2] < r[best_a * 2] { r[best_a * 2] = r[best_b * 2] }
+    if r[best_b * 2 + 1] > r[best_a * 2 + 1] { r[best_a * 2 + 1] = r[best_b * 2 + 1] }
+    r[best_b * 2] = index
+    r[best_b * 2 + 1] = index + 1
+}
+
+// For a renderer: the ranges marked since instance_dirty_clear, and
+// whether the stream changed whole or a copy moved.
+instance_dirty_whole(m: *Model) -> bool { return m.instance_whole || m.instance_range_count == 0 }
+instance_dirty_moved(m: *Model) -> bool { return m.instance_moved }
+instance_dirty_count(m: *Model) -> int { return m.instance_range_count }
+instance_dirty_lo(m: *Model, k: int) -> int { return (m.instance_ranges as int[])[k * 2] }
+instance_dirty_hi(m: *Model, k: int) -> int { return (m.instance_ranges as int[])[k * 2 + 1] }
+instance_dirty_clear(m: *Model) {
+    m.instance_range_count = 0
+    m.instance_whole = false
+    m.instance_moved = false
+    m.instance_joins = 0
+}
+
 model_enable_instancing(m: *Model, count: int) -> bool {
     if m.instances == null {
         m.instances = geometry.inst_create()
@@ -4478,7 +4602,7 @@ model_enable_instancing(m: *Model, count: int) -> bool {
     }
     if geometry.inst_resize(m.instances, count) != 1 { return false }
     m.is_instanced = true
-    m.instances_updated = true
+    model_instances_changed(m)
     // Resizing adds or drops colours as well as matrices, and a backend that
     // sends the two buffers separately needs telling about both.
     m.instance_colors_updated = true
@@ -4491,7 +4615,7 @@ model_set_instance_position(m: *Model, index: int, position: Vec3) {
                       position.x, position.y, position.z,
                       m.scale.x, m.scale.y, m.scale.z,
                       m.rotation.x, m.rotation.y, m.rotation.z, m.rotation.w)
-    m.instances_updated = true
+    mark_instance(m, index, true)
 }
 
 // Instance `index` placed, scaled and turned by its own transform rather
@@ -4500,7 +4624,7 @@ model_set_instance_transform(m: *Model, index: int, position: Vec3, scale: Vec3,
     if m.instances == null { return }
     geometry.inst_set_trs(m.instances, index, position.x, position.y, position.z, scale.x, scale.y, scale.z,
                           rotation.x, rotation.y, rotation.z, rotation.w)
-    m.instances_updated = true
+    mark_instance(m, index, true)
 }
 
 // Enabling the per-instance colour buffer is a one-off allocation, so it is not
@@ -4508,6 +4632,8 @@ model_set_instance_transform(m: *Model, index: int, position: Vec3, scale: Vec3,
 // instance and turns filling a voxel world into quadratic work.
 model_enable_instance_colors(m: *Model) -> bool {
     if m.instances == null { return false }
+    // The next send is the stream's whole: its colours are new to it.
+    m.instance_whole = true
     return geometry.inst_enable_colors(m.instances, geometry.inst_count(m.instances)) == 1
 }
 
@@ -4520,7 +4646,7 @@ model_enable_instance_colors(m: *Model) -> bool {
 model_enable_point_instancing(m: *Model) -> bool {
     if m.instances == null { return false }
     if geometry.inst_enable_points(m.instances) != 1 { return false }
-    m.instances_updated = true
+    model_instances_changed(m)
     return true
 }
 
@@ -4533,7 +4659,7 @@ model_instance_points(m: *Model) -> bool {
 model_set_instance_scales(m: *Model, scales: ptr, count: int) {
     if m.instances == null { return }
     geometry.inst_set_point_scales(m.instances, scales, count)
-    m.instances_updated = true
+    model_instances_changed(m)
 }
 
 // A point instance's alpha, its life gone (0..1) and its turn (#728); a mesh
@@ -4541,7 +4667,7 @@ model_set_instance_scales(m: *Model, scales: ptr, count: int) {
 model_set_instance_extras(m: *Model, index: int, alpha: float, life: float, spin: float) {
     if m.instances == null { return }
     geometry.inst_set_point_extras(m.instances, index, alpha, life, spin)
-    m.instances_updated = true
+    mark_instance(m, index, true)
 }
 
 // A mesh instance's opacity, 0 to 1 (#1390): each instance of an
@@ -4552,8 +4678,10 @@ model_set_instance_extras(m: *Model, index: int, alpha: float, life: float, spin
 // point cloud's (model_set_instance_extras). False when refused.
 model_set_instance_alpha(m: *Model, index: int, alpha: float) -> bool {
     if m.instances == null { return false }
+    had = geometry.inst_has_alphas(m.instances) == 1
     if geometry.inst_set_alpha(m.instances, index, alpha) == 0 { return false }
-    m.instances_updated = true
+    // The first opacity turns every copy's on: the stream changes whole.
+    if had { mark_instance(m, index, false) } else { model_instances_changed(m) }
     return true
 }
 
@@ -4573,8 +4701,9 @@ model_instance_has_alphas(m: *Model) -> bool {
 // own four, model_set_instance_extras) or a crowd's figures (phases).
 model_set_instance_data(m: *Model, index: int, x: float, y: float, z: float, w: float) -> bool {
     if m.instances == null { return false }
+    had = geometry.inst_has_data(m.instances) == 1
     if geometry.inst_set_data(m.instances, index, x, y, z, w) == 0 { return false }
-    m.instances_updated = true
+    if had { mark_instance(m, index, false) } else { model_instances_changed(m) }
     return true
 }
 
@@ -4583,7 +4712,7 @@ model_set_instance_data(m: *Model, index: int, x: float, y: float, z: float, w: 
 model_set_instance_datas(m: *Model, values: ptr, count: int) -> bool {
     if m.instances == null { return false }
     if geometry.inst_set_datas(m.instances, values, count) == 0 { return false }
-    m.instances_updated = true
+    model_instances_changed(m)
     return true
 }
 
@@ -4592,7 +4721,7 @@ model_set_instance_datas(m: *Model, values: ptr, count: int) -> bool {
 model_enable_instance_data(m: *Model) -> bool {
     if m.instances == null { return false }
     if geometry.inst_enable_data(m.instances) == 0 { return false }
-    m.instances_updated = true
+    model_instances_changed(m)
     return true
 }
 
@@ -4613,15 +4742,15 @@ model_instance_data(m: *Model, index: int, k: int) -> float {
 model_set_instance_stretch(m: *Model, index: int, along: float) {
     if m.instances == null { return }
     geometry.inst_set_point_stretch(m.instances, index, along)
-    m.instances_updated = true
+    mark_instance(m, index, true)
 }
 
 model_set_instance_color(m: *Model, index: int, r: float, g: float, b: float) {
     if m.instances == null { return }
+    had = geometry.inst_has_colors(m.instances) == 1 || geometry.inst_is_points(m.instances) == 1
     geometry.inst_set_color(m.instances, index, r, g, b)
     m.instance_colors_updated = true
-    // A point's colour is in the point stream, sent whole when it changed.
-    if geometry.inst_is_points(m.instances) == 1 { m.instances_updated = true }
+    if had { mark_instance(m, index, false) } else { model_instances_changed(m) }
 }
 
 // Turn this instanced model into an animated crowd: every instance is skinned
@@ -4643,6 +4772,7 @@ model_pose_bank(m: *Model) -> ptr { return m.pose_bank }
 // the model's current instance count.
 model_enable_instance_phases(m: *Model) -> bool {
     if m.instances == null { return false }
+    m.instance_whole = true
     return geometry.inst_enable_phases(m.instances, geometry.inst_count(m.instances)) == 1
 }
 
@@ -4650,6 +4780,7 @@ model_set_instance_phase(m: *Model, index: int, phase: float) {
     if m.instances == null { return }
     geometry.inst_set_phase(m.instances, index, phase)
     m.instance_phases_updated = true
+    mark_instance(m, index, false)
 }
 
 // Bulk upload of every instance's phase from a packed float array -- one call a
@@ -4659,6 +4790,7 @@ model_set_instance_phases(m: *Model, phases: ptr, count: int) {
     if m.instances == null { return }
     geometry.inst_set_phases(m.instances, phases, count)
     m.instance_phases_updated = true
+    m.instance_whole = true
     if geometry.inst_is_points(m.instances) == 1 { m.instances_updated = true }
 }
 
@@ -4676,7 +4808,7 @@ model_set_instance_positions(m: *Model, xyz: ptr, count: int) {
     geometry.inst_set_positions(m.instances, xyz, count,
                             m.scale.x, m.scale.y, m.scale.z,
                             m.rotation.x, m.rotation.y, m.rotation.z, m.rotation.w)
-    m.instances_updated = true
+    model_instances_changed(m)
     model_recalculate_bounds(m)
 }
 
@@ -4686,7 +4818,7 @@ model_set_instance_positions_yaw(m: *Model, xyz: ptr, yaw: ptr, count: int) {
     if m.instances == null { return }
     geometry.inst_set_positions_yaw(m.instances, xyz, yaw, count,
                                 m.scale.x, m.scale.y, m.scale.z)
-    m.instances_updated = true
+    model_instances_changed(m)
     model_recalculate_bounds(m)
 }
 
@@ -4694,6 +4826,7 @@ model_set_instance_colors(m: *Model, rgb: ptr, count: int) {
     if m.instances == null { return }
     geometry.inst_set_colors(m.instances, rgb, count)
     m.instance_colors_updated = true
+    m.instance_whole = true
     // A point's colour rides in the one stream with its position, so the
     // stream is what goes back to the device.
     if geometry.inst_is_points(m.instances) == 1 { m.instances_updated = true }
@@ -4711,7 +4844,7 @@ model_instance_count(m: *Model) -> int {
 model_set_instance_draw_count(m: *Model, count: int) {
     if m.instances == null { return }
     geometry.inst_set_count(m.instances, count)
-    m.instances_updated = true
+    model_instances_changed(m)
 }
 
 // CRITICAL: removing an instance shifts every colour after it down one, the
@@ -4721,7 +4854,7 @@ model_set_instance_draw_count(m: *Model, count: int) {
 model_remove_instance(m: *Model, index: int) {
     if m.instances == null { return }
     geometry.inst_remove(m.instances, index)
-    m.instances_updated = true
+    model_instances_changed(m)
     m.instance_colors_updated = true
 }
 

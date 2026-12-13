@@ -1,0 +1,71 @@
+# Instance uploads: the copies changed, not the stream
+
+An instanced model -- a field of crops, a street's props, a flock -- is one
+stream of copies sent to the device. Before this, changing one copy (a crop
+cut, a prop destroyed, a colour or a datum of the program's own changed) sent
+the whole stream again: 4096 copies, 320 KB on Vulkan, for one crop; and a
+still stream cut into clusters (#19) was taken out of its clusters to do it.
+
+Now each per-copy setter marks the copy, and the renderers send only the
+marked ranges:
+
+| Setter | Marks |
+|---|---|
+| `model_set_instance_position`, `model_set_instance_transform`, `model_set_instance_extras`, `model_set_instance_stretch` | the copy, moved |
+| `model_set_instance_color`, `model_set_instance_data`, `model_set_instance_alpha`, `model_set_instance_phase` | the copy |
+| `model_set_instance_positions(_yaw)`, `_colors`, `_datas`, `_phases`, `_scales`, `_draw_count`, `model_remove_instance`, `model_enable_*` | the stream, whole |
+| the first colour, datum or opacity of a stream (it turns them on for every copy) | the stream, whole |
+
+Marks within 32 copies of a range join it; up to 64 ranges are kept, and past
+that the two nearest are joined -- up to 64 joins, after which the stream goes
+whole (scattered marks by the thousand cost less sent whole than joined). A program that writes a stream itself
+through `geometry.inst_*` calls `core.model_instances_changed(m)` (the
+engine's own modules that did so -- cells, particles, scatter, creatures, the
+scene loader -- now do).
+
+## On each renderer
+
+**Vulkan** (`vkmesh.update_instance_ranges`). A changing stream lives in a
+ring of host-visible buffers, one written per update. Each buffer of the ring
+keeps the ranges it is behind by -- up to 128, merged when within 8 places --
+and an update adds its ranges to every buffer and writes the next buffer's
+own: the records (80 bytes a copy, 96 with data, packed as a whole send packs
+them) for those places only. A buffer behind by more than it can hold, or
+newly made, is written whole.
+
+The buffer written is the one bound longest ago, never the bound one. It used
+to be the frame slot's, which, when a stream stood still for a frame and then
+changed, was the buffer the frame before was still drawing from: a write under
+a frame in flight. Taking the ring in turn, the buffer written was last drawn
+`FRAMES` frames back, a frame whose fence the frame has already waited on --
+the hazard that was fixed in vkgrass and vkcrowd, here for the ring of every
+instance stream, whole sends included.
+
+**OpenGL** (`send_ranges`). `glBufferSubData` of each stream's bytes for the
+ranges: the matrices (or a point's 48 bytes), the colours, the data, a
+crowd's phases. The driver orders the writes after the draws that read them.
+
+**Clusters.** A still stream is sent in its clusters' order. A ranged change
+that moves no copy is written at each copy's place in that order and the
+clusters are kept; a moved copy leaves its cluster's sphere, so a move in a
+clustered stream sends the stream whole in its own order, as before, until it
+is still again. A stream that moves every frame is not clustered, and its
+moves go as ranges.
+
+The first change after a stream was sent whole goes whole into the ring's
+other buffer on Vulkan (it is behind by everything); from then on each change
+is its ranges and the ranges of the change before.
+
+## Measured
+
+`core.instance_upload_bytes()` counts the bytes of instance streams both
+renderers send (`instance_upload_reset` zeroes it);
+`core.set_ranged_instance_uploads(false)` sends every changed stream whole, as
+before, which is what the test holds the ranged sends to.
+
+`tests/test_instance_uploads.ae` on a field of 4096 cubes, clustered: every
+frame after a ranged send -- ten copies recoloured, forty more, a copy moved,
+one scaled to nothing, data turned on, one copy's data, forty ranges merged, a
+new draw count -- is the frame a whole send draws, 0 channels different, on
+OpenGL and on Vulkan; ten copies send a few kilobytes where the stream is
+hundreds, and forty send more than ten.
