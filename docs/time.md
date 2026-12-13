@@ -121,7 +121,9 @@ the engine has a dozen functions called `hold`.
 ## Measured (`tests/test_time.ae`)
 
 The clock alone, through `engine_simulate` with no window, and through the
-loop at a 64 Hz tick on OpenGL and on Vulkan (lavapipe):
+loop at a 64 Hz tick on OpenGL and on Vulkan (lavapipe), each of the loop's
+runs a process of its own (the test starts itself again: virgl makes one GL
+window a process). 97 checks, built from source and against `libae3d`:
 
 - at 1, seven frames of odd lengths give the game the same seconds to the
   bit; 0.25, 2, a negative scale (0), one past `MAX_SCALE`;
