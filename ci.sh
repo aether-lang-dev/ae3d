@@ -133,7 +133,7 @@ apps_part() {
 }
 # The suites the first shard's steps run again: the validation layer's, the
 # probes', and the determinism trail's.
-ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_damage test_backend_parity test_gi
+ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
     test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view"
 in_tier() {   # in_tier <tier>...: whether this run covers any of them
     [ "$TIER" = all ] && return 0
@@ -168,7 +168,7 @@ GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view t
     test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
-    test_hud_layout test_hud_vector test_impostor test_instance_colours test_instance_positions test_interpolation
+    test_hud_layout test_hud_vector test_menu_scroll test_impostor test_instance_colours test_instance_positions test_interpolation
     test_instance_streams test_instances test_lamp_clusters
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_physics
@@ -1000,7 +1000,7 @@ step "Vulkan under the validation layer, synchronization included"
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_hud_vector test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
+for name in test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
     reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"

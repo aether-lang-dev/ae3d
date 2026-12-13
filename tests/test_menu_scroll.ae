@@ -1,0 +1,1057 @@
+// Menus that scroll (docs/menu-scroll.md): a list of rows in its own box
+// and a panel whose widgets run past it, driven by injected wheel, cursor,
+// key and pad events, time stepped explicitly at 60 a second, at a UI scale
+// of 1 and of 2:
+//
+//   - the ends: the wheel, scroll_to and a drag stop at the top and at the
+//     content's bottom less the view; a smooth scroll glides there by the
+//     formula and settles on it exactly;
+//   - a fling: let go of, a drag carries on at the speed it was let go at,
+//     slowing by e^(-friction t) each step, and stops; the same steps give
+//     the same scroll to the bit;
+//   - past an end: a drag reaches past it on a rubber band, less than it
+//     moved and never more than a quarter of the view, and springs back to
+//     the end without passing it; a list that clamps never leaves its ends;
+//   - the keys and the pad: up and down move the selection and scroll it
+//     into view, the least way; Page Down, Home, End and the bumpers; up at
+//     the first row and down at the last move the focus on; Enter picks;
+//   - the scrollbar: the thumb as long as the share in view (never under
+//     its least), at the bottom at the end; dragged, the scroll follows it;
+//     a press on the track pages; neither selects a row;
+//   - rows of their own heights, and gaps: where each starts, the content's
+//     height, the row under a pixel;
+//   - a hundred thousand rows: as few laid out and drawn as ten;
+//   - a panel that scrolls its widgets: the focus brings each into view,
+//     the wheel and a drag move them, a drag clicks nothing, and a click
+//     lands where the widget is drawn;
+//   - drawn, on both renderers: the rows where row_rect says, cut at the
+//     list's edges with nothing outside it, the thumb where thumb_rect
+//     says, a list in a scrolled panel cut to both; Vulkan as OpenGL.
+//
+// With AE3D_MENU_SCROLL_PNG set to a directory, the frames are written there.
+
+import std.mem
+import std.string
+import ae3d.core
+import ae3d.fdlibm
+import ae3d.platform
+import ae3d.input
+import ae3d.hud
+import ae3d.menu
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+import ae3d.png
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern fflush(stream: ptr) -> int
+extern exit(code: int)
+extern getenv(name: string) -> string
+
+const DT = 0.016666666666666666
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, condition: bool) {
+    g_checks = g_checks + 1
+    if condition {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+    fflush(null)
+}
+
+abs_of(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+near(a: float, b: float, within: float) -> bool { return abs_of(a - b) <= within }
+
+struct Scene {
+    inp: ptr                 // *Input
+    o: ptr                   // *Hud
+    stack: ptr               // *MenuStack
+    width: int
+    height: int
+    scale: float
+}
+
+// One frame: the input polled, the menus given it, a 60th of a second on.
+frame(sc: *Scene) {
+    input.poll(sc.inp as *Input)
+    menu.process(sc.stack as *MenuStack, sc.inp as *Input, sc.o as *Hud)
+    menu.advance(sc.stack as *MenuStack, DT)
+}
+
+frames(sc: *Scene, n: int) {
+    k = 0
+    while k < n {
+        frame(sc)
+        k = k + 1
+    }
+}
+
+tap(sc: *Scene, key: int) {
+    input.inject_key(sc.inp as *Input, key, true)
+    frame(sc)
+    input.inject_key(sc.inp as *Input, key, false)
+    frame(sc)
+}
+
+taps(sc: *Scene, key: int, n: int) {
+    k = 0
+    while k < n {
+        tap(sc, key)
+        k = k + 1
+    }
+}
+
+pad(sc: *Scene, button: int) {
+    input.inject_button(sc.inp as *Input, button, true)
+    frame(sc)
+    input.inject_button(sc.inp as *Input, button, false)
+    frame(sc)
+}
+
+wheel(sc: *Scene, x: float, y: float, notches: float) {
+    input.inject_cursor(sc.inp as *Input, x, y)
+    input.inject_scroll(sc.inp as *Input, notches)
+    frame(sc)
+}
+
+click(sc: *Scene, x: float, y: float) {
+    input.inject_cursor(sc.inp as *Input, x, y)
+    input.inject_mouse(sc.inp as *Input, platform.MOUSE_LEFT, true)
+    frame(sc)
+    input.inject_mouse(sc.inp as *Input, platform.MOUSE_LEFT, false)
+    frame(sc)
+}
+
+// Pressed at x, y0 and moved to y1 over `steps` frames, still down.
+drag(sc: *Scene, x: float, y0: float, y1: float, steps: int) {
+    inp = sc.inp as *Input
+    input.inject_cursor(inp, x, y0)
+    input.inject_mouse(inp, platform.MOUSE_LEFT, true)
+    frame(sc)
+    k = 1
+    while k <= steps {
+        input.inject_cursor(inp, x, y0 + (y1 - y0) * (k as float) / (steps as float))
+        frame(sc)
+        k = k + 1
+    }
+}
+
+let_go(sc: *Scene) {
+    input.inject_mouse(sc.inp as *Input, platform.MOUSE_LEFT, false)
+    frame(sc)
+}
+
+// The point dx, dy points from the screen's centre, in pixels.
+at_x(sc: *Scene, dx: float) -> float { return (sc.width as float) * 0.5 + dx * sc.scale }
+at_y(sc: *Scene, dy: float) -> float { return (sc.height as float) * 0.5 + dy * sc.scale }
+
+// An inventory: a panel, a button over a list of `count` rows 20 points
+// tall in a box 200 x 160 at the centre, a button under it.
+const LIST_W = 200.0
+const LIST_H = 160.0
+const ROW = 20.0
+
+struct Bag {
+    m: ptr                   // *Menu
+    list: ptr                // *Scroll
+    above: int
+    below: int
+}
+
+bag_new(count: int, glide: float, springs: bool) -> Bag {
+    m = menu.menu_new("bag")
+    menu.set_panel(m, hud.CENTRE, 0.0, 0.0, 240.0, 240.0)
+    above = menu.button(m, "Sort", hud.CENTRE, 0.0, 0.0 - 100.0, 200.0, 24.0)
+    l = menu.scroll_list(m, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        rows(count, ROW)
+        scrollbar(6.0)
+        smooth(glide)
+        bounce(springs)
+    }
+    below = menu.button(m, "Close", hud.CENTRE, 0.0, 100.0, 200.0, 24.0)
+    return Bag { m: m as ptr, list: l as ptr, above: above, below: below }
+}
+
+var g_stack: ptr = null
+
+scene_new(width: int, height: int, scale: float) -> Scene {
+    inp = input.input_new(null)
+    o = hud.hud_new()
+    hud.set_screen(o, width, height, scale)
+    stack = menu.stack_new()
+    g_stack = stack as ptr
+    return Scene { inp: inp as ptr, o: o as ptr, stack: stack as ptr, width: width, height: height, scale: scale }
+}
+
+scene_free(sc: *Scene) {
+    menu.stack_free(sc.stack as *MenuStack)
+    hud.hud_free(sc.o as *Hud)
+    input.input_free(sc.inp as *Input)
+}
+
+// Opened on its own, nothing held.
+open(sc: *Scene, b: Bag) {
+    s = sc.stack as *MenuStack
+    while menu.depth(s) > 0 { menu.pop(s) }
+    input.inject_clear(sc.inp as *Input)
+    menu.push(s, b.m as *Menu)
+    frame(sc)
+}
+
+// Off the stack, if it is on it, and freed.
+bag_free(b: Bag) {
+    s = g_stack as *MenuStack
+    while menu.depth(s) > 0 { menu.pop(s) }
+    menu.menu_free(b.m as *Menu)
+}
+
+// --- the ends, the wheel, gliding ---
+
+ends_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    b = bag_new(100, 0.0, true)
+    l = b.list as *Scroll
+    open(sc, b)
+    check("${label}: 100 rows of 20 in a view of 160: content 2000, scrolls 1840 (${menu.scroll_content(l)}, ${menu.scroll_max(l)})",
+          menu.scroll_content(l) == 2000.0 && menu.scroll_max(l) == 1840.0)
+    cx = at_x(sc, 0.0)
+    cy = at_y(sc, 0.0)
+    wheel(sc, cx, cy, 0.0 - 1.0)
+    one = menu.scroll_offset(l)
+    wheel(sc, cx, cy, 5.0)
+    back = menu.scroll_offset(l)
+    check("${label}: a notch down the wheel is 48 points; five up stop at the top (${one}, ${back})", one == 48.0 && back == 0.0)
+    wheel(sc, cx, cy, 0.0 - 100.0)
+    check("${label}: a hundred notches down stop at the bottom (${menu.scroll_offset(l)})", menu.scroll_offset(l) == 1840.0)
+    menu.scroll_to(l, 0.0 - 50.0, false)
+    low = menu.scroll_offset(l)
+    menu.scroll_to(l, 99999.0, false)
+    check("${label}: scroll_to stops at the ends (${low}, ${menu.scroll_offset(l)})", low == 0.0 && menu.scroll_offset(l) == 1840.0)
+    // The wheel over the panel but not the list moves nothing: the panel
+    // does not scroll.
+    menu.scroll_to(l, 100.0, false)
+    wheel(sc, cx, at_y(sc, 0.0 - 100.0), 0.0 - 1.0)
+    check("${label}: the wheel over a button beside the list leaves it (${menu.scroll_offset(l)})", menu.scroll_offset(l) == 100.0)
+    bag_free(b)
+
+    // Smooth: one notch glides 48 points, the way left shrinking by
+    // e^(-14 t) each step, and settles on it.
+    g = bag_new(100, 14.0, true)
+    gl_ = g.list as *Scroll
+    open(sc, g)
+    wheel(sc, cx, cy, 0.0 - 1.0)
+    first = menu.scroll_offset(gl_)
+    expected = 48.0 - 48.0 * fdlibm.exp(0.0 - 14.0 * DT)
+    frame(sc)
+    second = menu.scroll_offset(gl_)
+    expected2 = 48.0 - (48.0 - expected) * fdlibm.exp(0.0 - 14.0 * DT)
+    check("${label}: a smooth notch glides by the formula (${first} then ${second}, ${expected} then ${expected2})",
+          near(first, expected, 0.000001) && near(second, expected2, 0.000001))
+    // Two notches in a row add up: the second from where the first was going.
+    wheel(sc, cx, cy, 0.0 - 1.0)
+    frames(sc, 60)
+    check("${label}: a second notch mid-glide goes on from the first's end and settles on 96 exactly (${menu.scroll_offset(gl_)})",
+          menu.scroll_offset(gl_) == 96.0 && !menu.scrolling(gl_))
+    bag_free(g)
+}
+
+// --- a fling ---
+
+fling_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    b = bag_new(100, 14.0, true)
+    l = b.list as *Scroll
+    open(sc, b)
+    cx = at_x(sc, 0.0)
+    // Up 60 points over 6 frames: 600 points a second.
+    drag(sc, cx, at_y(sc, 60.0), at_y(sc, 0.0), 6)
+    held = menu.scroll_offset(l)
+    check("${label}: a drag moves the list one for one (${held} for 60)", near(held, 60.0, 0.000001))
+    let_go(sc)
+    after = menu.scroll_offset(l)
+    v0 = menu.scroll_velocity(l)
+    check("${label}: let go of, it goes on at about the speed it was dragged (${v0} points a second for 600)",
+          v0 > 450.0 && v0 < 620.0 && after > held)
+    menu.scroll_step(l, DT)
+    v1 = menu.scroll_velocity(l)
+    moved = menu.scroll_offset(l) - after
+    slowed = v0 * fdlibm.exp(0.0 - 2.5 * DT)
+    check("${label}: a step moves it its speed and slows it by e^(-2.5 t) (${v1} for ${slowed})",
+          near(moved, v0 * DT, 0.000001) && near(v1, slowed, 0.000001))
+    frames(sc, 240)
+    stopped = menu.scroll_offset(l)
+    // At most what the steps add up to unstopped: v0 t (1 + e^(-2.5 t) + ...).
+    coast = v0 * DT / (1.0 - fdlibm.exp(0.0 - 2.5 * DT))
+    check("${label}: and it stops (${stopped}, speed ${menu.scroll_velocity(l)}), short of the ${coast} it would coast never stopping",
+          menu.scroll_velocity(l) == 0.0 && !menu.scrolling(l) && stopped > after + coast - 20.0 && stopped < after + coast)
+    // The same steps again, to the bit.
+    b2 = bag_new(100, 14.0, true)
+    l2 = b2.list as *Scroll
+    open(sc, b2)
+    drag(sc, cx, at_y(sc, 60.0), at_y(sc, 0.0), 6)
+    let_go(sc)
+    menu.scroll_step(l2, DT)
+    frames(sc, 240)
+    check("${label}: the same drag and steps give the same scroll to the bit (${menu.scroll_offset(l2)})",
+          menu.scroll_offset(l2) == stopped)
+    // A press on a flung list catches it, and clicks no row.
+    open(sc, b2)
+    menu.scroll_to(l2, 0.0, false)
+    drag(sc, cx, at_y(sc, 60.0), at_y(sc, 0.0), 3)
+    let_go(sc)
+    frames(sc, 2)
+    moving = menu.scroll_velocity(l2)
+    click(sc, cx, at_y(sc, 0.0))
+    check("${label}: a tap on a flung list stops it (from ${moving}) and picks no row (${menu.picked(l2)}, selected ${menu.selected(l2)})",
+          moving > 60.0 && menu.scroll_velocity(l2) == 0.0 && menu.selected(l2) < 0)
+    // A drag clicks no row; a click does.
+    drag(sc, cx, at_y(sc, 0.0), at_y(sc, 0.0 - 30.0), 3)
+    let_go(sc)
+    dragged_pick = menu.selected(l2)
+    frames(sc, 120)
+    want = menu.row_under(sc.o as *Hud, l2, cx, at_y(sc, 10.0))
+    click(sc, cx, at_y(sc, 10.0))
+    check("${label}: a drag picks no row (${dragged_pick}); a click picks the row under it (${menu.picked(l2)} for ${want})",
+          dragged_pick < 0 && want >= 0 && menu.selected(l2) == want && menu.picked(l2) == want)
+    bag_free(b)
+    bag_free(b2)
+}
+
+// The click's frame: picked and activated read in the frame of the release.
+click_pick_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    b = bag_new(30, 0.0, true)
+    l = b.list as *Scroll
+    m = b.m as *Menu
+    open(sc, b)
+    inp = sc.inp as *Input
+    x, y, _w, h = menu.row_rect(sc.o as *Hud, l, 3)
+    input.inject_cursor(inp, x + 20.0, y + h * 0.5)
+    input.inject_mouse(inp, platform.MOUSE_LEFT, true)
+    frame(sc)
+    pressed = menu.picked(l)
+    input.inject_mouse(inp, platform.MOUSE_LEFT, false)
+    frame(sc)
+    check("${label}: a click on row 3 picks it on its release (${pressed}, then ${menu.picked(l)}), selects it, activates the list and changes it",
+          pressed < 0 && menu.picked(l) == 3 && menu.selected(l) == 3 && menu.activated(m, menu.list_widget(l)) &&
+          menu.changed(m, menu.list_widget(l)) && menu.focus(m) == menu.list_widget(l))
+    frame(sc)
+    check("${label}: and the next frame it is over", menu.picked(l) < 0 && !menu.activated(m, menu.list_widget(l)))
+    tap(sc, platform.KEY_DOWN)
+    input.inject_key(inp, platform.KEY_ENTER, true)
+    frame(sc)
+    entered = menu.picked(l)
+    input.inject_key(inp, platform.KEY_ENTER, false)
+    frame(sc)
+    check("${label}: Enter on the focused list picks the selected row (${entered})", entered == 4)
+    bag_free(b)
+}
+
+// --- past an end ---
+
+overscroll_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    b = bag_new(100, 14.0, true)
+    l = b.list as *Scroll
+    open(sc, b)
+    cx = at_x(sc, 0.0)
+    // Pulled down 100 points at the top.
+    drag(sc, cx, at_y(sc, 0.0 - 50.0), at_y(sc, 50.0), 5)
+    pulled = menu.scroll_offset(l)
+    check("${label}: pulled 100 points past the top it goes less, under a quarter of the view (${pulled})",
+          pulled < 0.0 && pulled > 0.0 - 40.0)
+    let_go(sc)
+    least = menu.scroll_offset(l)
+    passed = false
+    rising = true
+    last = least
+    k = 0
+    while k < 120 {
+        frame(sc)
+        o = menu.scroll_offset(l)
+        if o > 0.0 { passed = true }
+        if menu.scroll_velocity(l) == 0.0 && o < last { rising = false }
+        if o < least { least = o }
+        last = o
+        k = k + 1
+    }
+    check("${label}: let go, it springs back to the top exactly, never past it, never further out than a quarter view (${menu.scroll_offset(l)}, furthest ${least})",
+          menu.scroll_offset(l) == 0.0 && !passed && rising && least >= 0.0 - 40.0 && !menu.scrolling(l))
+    // Flung hard at the bottom: past it, and back to it.
+    menu.scroll_to(l, 1700.0, false)
+    drag(sc, cx, at_y(sc, 60.0), at_y(sc, 0.0 - 20.0), 2)
+    let_go(sc)
+    most = 0.0
+    k = 0
+    while k < 180 {
+        frame(sc)
+        if menu.scroll_offset(l) > most { most = menu.scroll_offset(l) }
+        k = k + 1
+    }
+    check("${label}: flung past the bottom it goes past (to ${most}), at most a quarter view, and comes back to 1840 (${menu.scroll_offset(l)})",
+          most > 1840.0 && most <= 1880.0 && menu.scroll_offset(l) == 1840.0)
+    bag_free(b)
+
+    // One that clamps: never past its ends.
+    c = bag_new(100, 14.0, false)
+    lc = c.list as *Scroll
+    open(sc, c)
+    drag(sc, cx, at_y(sc, 0.0 - 50.0), at_y(sc, 50.0), 5)
+    pulled_c = menu.scroll_offset(lc)
+    let_go(sc)
+    menu.scroll_to(lc, 1700.0, false)
+    drag(sc, cx, at_y(sc, 60.0), at_y(sc, 0.0 - 20.0), 2)
+    let_go(sc)
+    most_c = 0.0
+    k = 0
+    while k < 120 {
+        frame(sc)
+        if menu.scroll_offset(lc) > most_c { most_c = menu.scroll_offset(lc) }
+        k = k + 1
+    }
+    check("${label}: a list that clamps stays at its ends (pulled ${pulled_c}, flung ${most_c})",
+          pulled_c == 0.0 && most_c == 1840.0 && menu.scroll_offset(lc) == 1840.0)
+    bag_free(c)
+}
+
+// --- keys and pad ---
+
+key_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    b = bag_new(100, 0.0, true)
+    l = b.list as *Scroll
+    m = b.m as *Menu
+    open(sc, b)
+    menu.set_focus(m, menu.list_widget(l))
+    taps(sc, platform.KEY_DOWN, 20)
+    check("${label}: twenty Downs select row 19 and scroll it to the bottom of the view, the least way (${menu.selected(l)}, ${menu.scroll_offset(l)})",
+          menu.selected(l) == 19 && menu.scroll_offset(l) == 240.0)
+    _vx, vy, _vw, vh = menu.viewport_rect(sc.o as *Hud, l)
+    _rx, ry, _rw, rh = menu.row_rect(sc.o as *Hud, l, 19)
+    check("${label}: and row 19 is drawn inside the list's box (${ry} + ${rh} in ${vy} + ${vh})", ry >= vy - 0.001 && ry + rh <= vy + vh + 0.001)
+    taps(sc, platform.KEY_UP, 10)
+    check("${label}: ten Ups select row 9 and scroll it to the top (${menu.selected(l)}, ${menu.scroll_offset(l)})",
+          menu.selected(l) == 9 && menu.scroll_offset(l) == 180.0)
+    tap(sc, platform.KEY_END)
+    end_at = menu.scroll_offset(l)
+    end_row = menu.selected(l)
+    tap(sc, platform.KEY_HOME)
+    check("${label}: End selects the last row at the bottom (${end_row}, ${end_at}); Home the first at the top",
+          end_row == 99 && end_at == 1840.0 && menu.selected(l) == 0 && menu.scroll_offset(l) == 0.0)
+    tap(sc, platform.KEY_PAGE_DOWN)
+    page = menu.selected(l)
+    tap(sc, platform.KEY_PAGE_DOWN)
+    check("${label}: Page Down moves 144 points of rows: to row 7, then 14 (${page}, ${menu.selected(l)}), scrolled to (${menu.scroll_offset(l)})",
+          page == 7 && menu.selected(l) == 14 && menu.scroll_offset(l) == 140.0)
+    pad(sc, input.PAD_LEFT_BUMPER)
+    lb = menu.selected(l)
+    pad(sc, input.PAD_DOWN)
+    pad(sc, input.PAD_DOWN)
+    check("${label}: the left bumper pages back (${lb}); the d-pad steps (${menu.selected(l)})", lb == 6 && menu.selected(l) == 8)
+    tap(sc, platform.KEY_HOME)
+    tap(sc, platform.KEY_UP)
+    up_out = menu.focus(m)
+    menu.set_focus(m, menu.list_widget(l))
+    tap(sc, platform.KEY_END)
+    tap(sc, platform.KEY_DOWN)
+    check("${label}: Up at the first row moves the focus to the widget over it (${up_out}); Down at the last to the one under it (${menu.focus(m)})",
+          up_out == b.above && menu.focus(m) == b.below)
+    tap(sc, platform.KEY_UP)
+    check("${label}: Up from under it goes back into the list, its selection kept (${menu.focus(m)}, ${menu.selected(l)})",
+          menu.focus(m) == menu.list_widget(l) && menu.selected(l) == 99)
+    bag_free(b)
+
+    // Coming in from above with nothing selected selects the first row;
+    // smooth, the selection glides into view and settles.
+    g = bag_new(100, 14.0, true)
+    gl_ = g.list as *Scroll
+    mg = g.m as *Menu
+    open(sc, g)
+    menu.set_focus(mg, g.above)
+    tap(sc, platform.KEY_DOWN)
+    entered = menu.selected(gl_)
+    taps(sc, platform.KEY_DOWN, 12)
+    mid = menu.scroll_offset(gl_)
+    frames(sc, 60)
+    check("${label}: the list entered by Down selects row 0 (${entered}); twelve more glide row 12 into view and settle (${mid}, then ${menu.scroll_offset(gl_)})",
+          entered == 0 && menu.selected(gl_) == 12 && mid > 0.0 && menu.scroll_offset(gl_) == 100.0)
+    bag_free(g)
+}
+
+// --- the scrollbar ---
+
+bar_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    o = sc.o as *Hud
+    // Ten rows of 20 in 160: the thumb is 160 * 160 / 200 = 128 long.
+    b = bag_new(10, 0.0, true)
+    l = b.list as *Scroll
+    open(sc, b)
+    top, length = menu.thumb(l)
+    _tx, ty, _tw, th = menu.thumb_rect(o, l)
+    _vx, vy, _vw, vh = menu.viewport_rect(o, l)
+    check("${label}: the thumb is as long as the share in view: 128 of 160, at the top (${length}, ${top}; ${th} pixels)",
+          length == 128.0 && top == 0.0 && near(th, 128.0 * sc.scale, 0.001) && near(ty, vy, 0.001))
+    menu.scroll_to(l, 40.0, false)
+    tx, ty2, tw, th2 = menu.thumb_rect(o, l)
+    check("${label}: at the end it is at the bottom (${ty2 + th2} for ${vy + vh})", near(ty2 + th2, vy + vh, 0.001))
+    // Dragged up half its run, the list goes to half way.
+    menu.scroll_to(l, 40.0, false)
+    gx = tx + tw * 0.5
+    drag(sc, gx, ty2 + th2 * 0.5, ty2 + th2 * 0.5 - 16.0 * sc.scale, 4)
+    half = menu.scroll_offset(l)
+    let_go(sc)
+    check("${label}: the thumb dragged half its run moves the list half its (${half}), and selects no row (${menu.selected(l)})",
+          near(half, 20.0, 0.0001) && menu.selected(l) < 0)
+    bag_free(b)
+
+    // A long list: the thumb at its least, and a press under it pages.
+    c = bag_new(100, 0.0, true)
+    lc = c.list as *Scroll
+    open(sc, c)
+    _t2, least = menu.thumb(lc)
+    cx2, cy2, cw2, ch2 = menu.thumb_rect(o, lc)
+    click(sc, cx2 + cw2 * 0.5, cy2 + ch2 + 40.0 * sc.scale)
+    paged = menu.scroll_offset(lc)
+    click(sc, cx2 + cw2 * 0.5, at_y(sc, 0.0 - LIST_H * 0.5 + 2.0))
+    check("${label}: a long list's thumb is its least, 20 (${least}); a press on the track under it pages 144 (${paged}), over it back (${menu.scroll_offset(lc)}), no row selected",
+          least == 20.0 && paged == 144.0 && menu.scroll_offset(lc) == 0.0 && menu.selected(lc) < 0)
+    // Dragged to the bottom of the track, the list is at its end.
+    cx3, cy3, cw3, _ch3 = menu.thumb_rect(o, lc)
+    drag(sc, cx3 + cw3 * 0.5, cy3 + 4.0, cy3 + 4.0 + 400.0 * sc.scale, 3)
+    let_go(sc)
+    check("${label}: the thumb dragged past the track's end puts the list at its end (${menu.scroll_offset(lc)})", menu.scroll_offset(lc) == 1840.0)
+    // A list that all fits has no bar.
+    fits = bag_new(5, 0.0, true)
+    _a, _b2, _c, nothing = menu.thumb_rect(o, fits.list as *Scroll)
+    check("${label}: a list that fits has no thumb (${nothing})", nothing == 0.0)
+    bag_free(fits)
+    bag_free(c)
+}
+
+// --- rows of their own heights ---
+
+variable_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    o = sc.o as *Hud
+    m = menu.menu_new("quests")
+    l = menu.scroll_list(m, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        rows(50, 20.0)
+        row_height(10, 60.0)
+        gap(2.0)
+        smooth(0.0)
+    }
+    menu.push(sc.stack as *MenuStack, m)
+    frame(sc)
+    check("${label}: rows of 20 and one of 60, gaps of 2: row 11 starts at 282, the content is 1138 (${menu.row_top(l, 11)}, ${menu.scroll_content(l)})",
+          menu.row_top(l, 11) == 282.0 && menu.scroll_content(l) == 1138.0 && menu.row_size(l, 10) == 60.0)
+    menu.scroll_to(l, 200.0, false)
+    _x, vy, _w, _h = menu.viewport_rect(o, l)
+    // 220 + 50 down is row 10's lower part; 220 + 61 is the gap under it.
+    in_tall = menu.row_under(o, l, at_x(sc, 0.0), vy + (220.0 + 50.0 - 200.0) * sc.scale)
+    in_gap = menu.row_under(o, l, at_x(sc, 0.0), vy + (220.0 + 61.0 - 200.0) * sc.scale)
+    check("${label}: the row under a pixel: the tall row low down (${in_tall}), none in a gap (${in_gap})", in_tall == 10 && in_gap < 0)
+    menu.scroll_to(l, 0.0, false)
+    menu.set_focus(m, menu.list_widget(l))
+    taps(sc, platform.KEY_DOWN, 11)
+    check("${label}: Down to the tall row brings all 60 of it into view (${menu.selected(l)}, ${menu.scroll_offset(l)} for 120)",
+          menu.selected(l) == 10 && menu.scroll_offset(l) == 120.0)
+    // Rows with words, some taller, added in the block one by one.
+    q = menu.menu_new("log")
+    ql = menu.scroll_list(q, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        row("The harbour")
+        row("Chapter two", 40.0)
+        row("The lighthouse")
+    }
+    words = menu.row_label(ql, 1)
+    check("${label}: rows added by their words: three, the second 40 tall, the third at 68 (${menu.row_count(ql)}, ${menu.row_size(ql, 1)}, ${menu.row_top(ql, 2)}, ${words})",
+          menu.row_count(ql) == 3 && menu.row_size(ql, 1) == 40.0 && menu.row_top(ql, 2) == 68.0 && words == "Chapter two")
+    menu.set_row_count(l, 60)
+    check("${label}: rows added to a list of its own heights are the list's (${menu.row_size(l, 55)}, content ${menu.scroll_content(l)})",
+          menu.row_size(l, 55) == 20.0 && menu.scroll_content(l) == 1138.0 + 220.0)
+    menu.pop(sc.stack as *MenuStack)
+    menu.menu_free(m)
+    menu.menu_free(q)
+}
+
+// --- a hundred thousand rows ---
+
+var g_painted = 0
+
+paint(context: ptr, o: *Hud, index: int, x: float, y: float, w: float, h: float, state: int) {
+    g_painted = g_painted + 1
+    colour = hud.rgba(0.0, 1.0, 0.0, 1.0)
+    if index % 2 == 1 { colour = hud.rgba(0.0, 0.0, 1.0, 1.0) }
+    if (state & menu.ROW_SELECTED) != 0 { colour = hud.rgba(1.0, 0.0, 1.0, 1.0) }
+    hud.rect(o, x, y, w, h, colour)
+}
+
+many_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    o = sc.o as *Hud
+    small = menu.menu_new("small")
+    sl = menu.scroll_list(small, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        rows(20, ROW)
+        draw_rows(paint, null)
+    }
+    big = menu.menu_new("big")
+    bl = menu.scroll_list(big, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        rows(100000, ROW)
+        draw_rows(paint, null)
+    }
+    stack = sc.stack as *MenuStack
+    menu.scroll_to(sl, 30.0, false)
+    menu.scroll_to(bl, 30.0, false)
+    menu.push(stack, small)
+    hud.clear(o)
+    g_painted = 0
+    menu.draw(stack, o)
+    small_quads = hud.quad_count(o)
+    small_painted = g_painted
+    menu.pop(stack)
+    menu.push(stack, big)
+    hud.clear(o)
+    g_painted = 0
+    menu.draw(stack, o)
+    big_painted = g_painted
+    check("${label}: a hundred thousand rows lay out and draw what twenty do: ${menu.rows_laid(bl)} rows, ${big_painted} painted, ${hud.quad_count(o)} quads (${small_painted}, ${small_quads})",
+          menu.rows_laid(bl) == 9 && big_painted == 9 && small_painted == 9 && menu.first_laid(bl) == 1 && hud.quad_count(o) <= small_quads + 2)
+    // Far down, the same few.
+    menu.scroll_to(bl, 1234567.0, false)
+    hud.clear(o)
+    g_painted = 0
+    menu.draw(stack, o)
+    check("${label}: far down, row ${menu.first_laid(bl)} first, ${g_painted} painted", menu.first_laid(bl) == 61728 && g_painted == 9)
+    // Of their own heights too: one in ten 40 tall.
+    k = 0
+    while k < 100000 {
+        menu.row_height(bl, k, 40.0)
+        k = k + 10
+    }
+    menu.scroll_to(bl, 1000000.0, false)
+    hud.clear(o)
+    g_painted = 0
+    menu.draw(stack, o)
+    first = menu.first_laid(bl)
+    ft = menu.row_top(bl, first)
+    check("${label}: of their own heights, far down: the first row laid is the one at the top of the view (${first}, from ${ft}), ${g_painted} painted",
+          ft <= 1000000.0 && ft + menu.row_size(bl, first) > 1000000.0 && g_painted >= 6 && g_painted <= 9)
+    menu.pop(stack)
+    hud.clear(o)
+    menu.menu_free(small)
+    menu.menu_free(big)
+}
+
+// --- a panel that scrolls ---
+
+// Ten toggles, 32 tall every 40 from 20 under its top, in a panel 120
+// tall: a settings page.
+settings_new() -> *Menu {
+    m = menu.menu_new("settings")
+    menu.set_panel(m, hud.CENTRE, 0.0, 0.0, 220.0, 120.0)
+    k = 0
+    while k < 10 {
+        menu.toggle(m, "Option ${k}", hud.CENTRE, 0.0, 0.0 - 24.0 + (k as float) * 40.0, 180.0, 32.0, false)
+        k = k + 1
+    }
+    menu.scroll_panel(m) {
+        smooth(0.0)
+        scrollbar(6.0)
+    }
+    return m
+}
+
+panel_checks(sc: *Scene) {
+    label = "x${sc.scale}"
+    o = sc.o as *Hud
+    stack = sc.stack as *MenuStack
+    while menu.depth(stack) > 0 { menu.pop(stack) }
+    m = settings_new()
+    ps = menu.panel_scroll(m)
+    menu.push(stack, m)
+    frame(sc)
+    // The widgets run from 20 to 412 under the panel's top: 432 with as
+    // much room under as over.
+    check("${label}: a settings page of ten toggles in a panel 120 tall holds 432 points (${menu.scroll_content(ps)}, scrolls ${menu.scroll_max(ps)})",
+          menu.scroll_content(ps) == 432.0 && menu.scroll_max(ps) == 312.0)
+    _px, py, _pw, ph = menu.viewport_rect(o, ps)
+    inside = true
+    k = 0
+    while k < 10 {
+        menu.set_focus(m, k)
+        tap(sc, platform.KEY_TAB)
+        f = menu.focus(m)
+        _x, y, _w, h = menu.widget_rect(o, m, f)
+        if y < py - 0.001 || y + h > py + ph + 0.001 { inside = false }
+        k = k + 1
+    }
+    menu.set_focus(m, 8)
+    tap(sc, platform.KEY_DOWN)
+    _x9, y9, _w9, h9 = menu.widget_rect(o, m, 9)
+    check("${label}: each widget the focus moves to is scrolled wholly into the panel; Down to the last puts it 8 points over the bottom (${inside}, ${menu.scroll_offset(ps)})",
+          inside && menu.focus(m) == 9 && menu.scroll_offset(ps) == 300.0 && near(y9 + h9, py + ph - 8.0 * sc.scale, 0.001))
+    tap(sc, platform.KEY_HOME)
+    home = menu.scroll_offset(ps)
+    tap(sc, platform.KEY_PAGE_DOWN)
+    check("${label}: Home scrolls the page to its top (${home}), Page Down a page on (${menu.scroll_offset(ps)})",
+          home == 0.0 && menu.scroll_offset(ps) == 108.0)
+    menu.scroll_to(ps, 0.0, false)
+    wheel(sc, at_x(sc, 0.0), at_y(sc, 0.0), 0.0 - 2.0)
+    check("${label}: the wheel over the panel scrolls it (${menu.scroll_offset(ps)})", menu.scroll_offset(ps) == 96.0)
+    // A click lands where the widget is drawn, scrolled.
+    target = 4
+    tx, ty, tw, th = menu.widget_rect(o, m, target)
+    click(sc, tx + tw * 0.5, ty + th * 0.5)
+    check("${label}: a click on a scrolled widget is that widget's (${menu.activated(m, target)}, on ${menu.on(m, target)})",
+          menu.on(m, target) && menu.changed(m, target))
+    // A drag starting on a toggle scrolls and flips nothing.
+    before = menu.scroll_offset(ps)
+    tx2, ty2, tw2, th2 = menu.widget_rect(o, m, 3)
+    drag(sc, tx2 + tw2 * 0.5, ty2 + th2 * 0.5, ty2 + th2 * 0.5 - 40.0 * sc.scale, 4)
+    let_go(sc)
+    frames(sc, 120)
+    check("${label}: a drag from a toggle scrolls the page (${before} to ${menu.scroll_offset(ps)}) and flips nothing (${menu.on(m, 3)})",
+          menu.scroll_offset(ps) > before + 39.0 && !menu.on(m, 3))
+    // Nothing is hit outside the panel, though widgets run past it.
+    menu.scroll_to(ps, 0.0, false)
+    _bx2, by2, _bw2, _bh2 = menu.widget_rect(o, m, 9)
+    click(sc, at_x(sc, 0.0), by2 + 4.0)
+    check("${label}: a widget scrolled out of the panel is not clicked where it would be (${menu.on(m, 9)})", !menu.on(m, 9))
+    menu.pop(stack)
+    menu.menu_free(m)
+}
+
+run_logic(width: int, height: int, scale: float) {
+    println("menu_scroll: ${width} x ${height} at ${scale}")
+    sc = scene_new(width, height, scale)
+    ends_checks(&sc)
+    fling_checks(&sc)
+    click_pick_checks(&sc)
+    overscroll_checks(&sc)
+    key_checks(&sc)
+    bar_checks(&sc)
+    variable_checks(&sc)
+    many_checks(&sc)
+    panel_checks(&sc)
+    while menu.depth(sc.stack as *MenuStack) > 0 { menu.pop(sc.stack as *MenuStack) }
+    scene_free(&sc)
+}
+
+// --- drawn ---
+
+const DRAW_W = 320
+const DRAW_H = 240
+const GROUND = 0.05
+
+channel(pixels: ptr, x: int, y: int, c: int) -> int {
+    if x < 0 || y < 0 || x >= DRAW_W || y >= DRAW_H { return 0 }
+    return mem.get_uint8(pixels, (y * DRAW_W + x) * 4 + c)
+}
+
+// The painted rows' colours: green, blue, magenta.
+painted(pixels: ptr, x: int, y: int) -> bool {
+    r = channel(pixels, x, y, 0)
+    g = channel(pixels, x, y, 1)
+    b = channel(pixels, x, y, 2)
+    return (g > 200 && r < 60 && b < 60) || (b > 200 && r < 60 && g < 60) || (r > 200 && b > 200 && g < 60)
+}
+
+green(pixels: ptr, x: int, y: int) -> bool {
+    return channel(pixels, x, y, 1) > 200 && channel(pixels, x, y, 0) < 60 && channel(pixels, x, y, 2) < 60
+}
+
+blue(pixels: ptr, x: int, y: int) -> bool {
+    return channel(pixels, x, y, 2) > 200 && channel(pixels, x, y, 0) < 60 && channel(pixels, x, y, 1) < 60
+}
+
+// Painted pixels outside x0 y0 x1 y1 (by their centres).
+painted_outside(pixels: ptr, x0: float, y0: float, x1: float, y1: float) -> int {
+    n = 0
+    y = 0
+    while y < DRAW_H {
+        x = 0
+        while x < DRAW_W {
+            cx = (x as float) + 0.5
+            cy = (y as float) + 0.5
+            if (cx < x0 || cx > x1 || cy < y0 || cy > y1) && painted(pixels, x, y) { n = n + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+painted_inside(pixels: ptr, x0: float, y0: float, x1: float, y1: float) -> int {
+    n = 0
+    y = 0
+    while y < DRAW_H {
+        x = 0
+        while x < DRAW_W {
+            cx = (x as float) + 0.5
+            cy = (y as float) + 0.5
+            if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 && painted(pixels, x, y) { n = n + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+png_out(name: string, pixels: ptr) {
+    dir = getenv("AE3D_MENU_SCROLL_PNG")
+    if dir == null { return }
+    if string.length(dir) == 0 { return }
+    png.write("${dir}/menu_scroll_${name}.png", pixels, DRAW_W, DRAW_H)
+}
+
+render(backend: *Backend, cam: *Camera, light: *Light) -> ptr {
+    core.backend_render(backend, cam, light)
+    core.backend_frame_pixels(backend)
+    pixels = core.backend_frame_pixels(backend)
+    if pixels == null { return null }
+    copy = calloc(DRAW_W * DRAW_H, 4)
+    mem.copy(copy, pixels, (DRAW_W * DRAW_H * 4) as long)
+    return copy
+}
+
+var g_opengl_frames: ptr = null
+
+// The channels of frame `k` of two runs more than 16 apart.
+differing(a: ptr, b: ptr, k: int) -> int {
+    fa = (a as ptr[])[k]
+    fb = (b as ptr[])[k]
+    n = 0
+    i = 0
+    while i < DRAW_W * DRAW_H * 4 {
+        if i % 4 != 3 && abs_of((mem.get_uint8(fa, i) - mem.get_uint8(fb, i)) as float) > 16.0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+drawn_checks(backend: *Backend, name: string) {
+    core.backend_set_clear_color(backend, GROUND, GROUND, GROUND)
+    o = hud.hud_new()
+    hud.set_screen(o, DRAW_W, DRAW_H, 1.0)
+    core.backend_set_overlay(backend, o as ptr)
+    cam = core.camera_new(DRAW_W, DRAW_H)
+    light = core.light_sun(core.vec3(0.2, 1.0, 0.4))
+    stack = menu.stack_new()
+    shots = calloc(3, 8)
+    f = shots as ptr[]
+
+    // Frame 0: a list of painted rows scrolled 30 points, rows cut at its
+    // top and bottom; row 4 selected.
+    m = menu.menu_new("drawn")
+    menu.set_panel(m, hud.CENTRE, 0.0, 0.0, 260.0, 220.0)
+    l = menu.scroll_list(m, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        rows(40, 23.0)
+        draw_rows(paint, null)
+        scrollbar(6.0)
+        start_row(4)
+    }
+    menu.scroll_to(l, 30.0, false)
+    menu.push(stack, m)
+    menu.draw(stack, o)
+    f[0] = render(backend, cam, light)
+    hud.clear(o)
+    // Frame 1: a settings page scrolled 70 points, with the default rows'
+    // list inside it, cut by the panel's top.
+    p = menu.menu_new("page")
+    menu.set_panel(p, hud.CENTRE, 0.0, 0.0, 240.0, 140.0)
+    menu.button(p, "Above", hud.CENTRE, 0.0, 0.0 - 50.0, 200.0, 28.0)
+    inner = menu.scroll_list(p, hud.CENTRE, 0.0, 30.0, 200.0, 120.0) {
+        rows(30, 24.0)
+        draw_rows(paint, null)
+    }
+    menu.button(p, "Below", hud.CENTRE, 0.0, 120.0, 200.0, 28.0)
+    page = menu.scroll_panel(p) { smooth(0.0) }
+    menu.pop(stack)
+    menu.push(stack, p)
+    menu.scroll_to(page, 70.0, false)
+    menu.scroll_to(inner, 50.0, false)
+    menu.draw(stack, o)
+    f[1] = render(backend, cam, light)
+    hud.clear(o)
+    // Frame 2: the default rows with words, focused, a row selected.
+    q = menu.menu_new("log")
+    menu.set_panel(q, hud.CENTRE, 0.0, 0.0, 260.0, 220.0)
+    ql = menu.scroll_list(q, hud.CENTRE, 0.0, 0.0, LIST_W, LIST_H) {
+        row("The harbour")
+        row("Chapter two: the lighthouse keeper's log", 44.0)
+        row("The lighthouse")
+        row("The cliffs")
+        row("The cove")
+        row("The wreck")
+        row("The tide")
+        gap(2.0)
+        scrollbar(6.0)
+    }
+    menu.pop(stack)
+    menu.push(stack, q)
+    menu.set_focus(q, menu.list_widget(ql))
+    menu.set_selected(ql, 2)
+    menu.scroll_to(ql, 15.0, false)
+    menu.draw(stack, o)
+    f[2] = render(backend, cam, light)
+    hud.clear(o)
+    menu.pop(stack)
+
+    if f[0] == null || f[1] == null || f[2] == null {
+        println("menu_scroll: SKIP ${name} gave no pixels")
+    } else {
+        png_out("${name}_list", f[0])
+        png_out("${name}_panel", f[1])
+        png_out("${name}_words", f[2])
+        vx, vy, vw, vh = menu.viewport_rect(o, l)
+        tx, ty, tw, th = menu.thumb_rect(o, l)
+        out0 = painted_outside(f[0], vx, vy, vx + vw, vy + vh)
+        in0 = painted_inside(f[0], vx, vy, vx + vw, vy + vh)
+        check("${name}: a scrolled list's rows show only inside its box (${in0} pixels in, ${out0} out)", in0 > 20000 && out0 == 0)
+        // Row 1 (23 to 46, blue) is cut by the top at 30: its last 16
+        // points show, from the box's top; row 8 (green, 184 to 207) by the
+        // bottom at 190.
+        top_row = blue(f[0], (vx + 20.0) as int, (vy + 1.0) as int)
+        bottom_row = green(f[0], (vx + 20.0) as int, (vy + vh - 2.0) as int)
+        check("${name}: the rows cut at the top and bottom are drawn to the box's edges (${top_row}, ${bottom_row})", top_row && bottom_row)
+        wrong = 0
+        k = 1
+        while k <= 8 {
+            rx, ry, rw, rh = menu.row_rect(o, l, k)
+            my = (ry + rh * 0.5) as int
+            if my > (vy as int) + 1 && my < ((vy + vh) as int) - 1 {
+                mx = (rx + rw * 0.5) as int
+                ok = green(f[0], mx, my)
+                if k % 2 == 1 { ok = blue(f[0], mx, my) }
+                if k == 4 { ok = channel(f[0], mx, my, 0) > 200 && channel(f[0], mx, my, 2) > 200 }
+                if !ok { wrong = wrong + 1 }
+            }
+            k = k + 1
+        }
+        check("${name}: each row in view is drawn where row_rect says, the selected one as selected (${wrong} wrong)", wrong == 0)
+        thumb_lit = channel(f[0], (tx + tw * 0.5) as int, (ty + th * 0.5) as int, 1)
+        track = channel(f[0], (tx + tw * 0.5) as int, (vy + vh - 3.0) as int, 1)
+        rows_beside = painted(f[0], (tx + tw * 0.5) as int, (ty + th * 0.5) as int)
+        check("${name}: the thumb is drawn where thumb_rect says, lighter than its track, over no row (${thumb_lit} over ${track})",
+              thumb_lit > track + 40 && !rows_beside)
+        // Frame 1: the inner list cut to the panel and to itself.
+        _px, py, _pw, ph = menu.viewport_rect(o, page)
+        ix, iy, iw, ih = menu.viewport_rect(o, inner)
+        cx0 = ix
+        cy0 = iy
+        if py > cy0 { cy0 = py }
+        cy1 = iy + ih
+        if py + ph < cy1 { cy1 = py + ph }
+        out1 = painted_outside(f[1], cx0, cy0, ix + iw, cy1)
+        in1 = painted_inside(f[1], cx0, cy0, ix + iw, cy1)
+        check("${name}: a list in a scrolled panel shows only where both are (${in1} pixels in, ${out1} out; its top ${iy} under the panel's ${py})",
+              in1 > 5000 && out1 == 0 && iy < py)
+        // Frame 2: the words' rows inside the list; a row's face at its
+        // middle, the selected one marked by the accent at its left.
+        qx, qy, qw, _qh = menu.viewport_rect(o, ql)
+        sx, sy, _sw, sh = menu.row_rect(o, ql, 2)
+        marked = channel(f[2], (sx + 1.5) as int, (sy + sh * 0.5) as int, 0) > 200
+        face = channel(f[2], (sx + 40.0) as int, (sy + sh * 0.5) as int, 0)
+        check("${name}: the default rows: the selected marked at its left in the accent, its face drawn (${marked}, ${face})", marked && face > 20)
+        // Nothing but the panel and veil outside the list's box in a band
+        // over and under it: the words do not leak.
+        leak = 0
+        y = (qy - 12.0) as int
+        while y < (qy - 3.0) as int {
+            x = (qx as int) + 2
+            while x < (qx + qw) as int - 2 {
+                if channel(f[2], x, y, 0) > 120 { leak = leak + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        check("${name}: no row's face or words drawn over the list's top (${leak} pixels)", leak == 0)
+        if g_opengl_frames == null {
+            g_opengl_frames = shots
+        } else {
+            // The shapes to a tenth of a percent of the channels; the frame
+            // of words to one percent, as each renderer smooths text's edges
+            // its own way.
+            shapes = differing(g_opengl_frames, shots, 0) + differing(g_opengl_frames, shots, 1)
+            words = differing(g_opengl_frames, shots, 2)
+            check("${name}: drawn as OpenGL draws it (${shapes} channels of the two frames of shapes, ${words} of the words', differ by more than 16)",
+                  shapes < DRAW_W * DRAW_H * 3 * 2 / 1000 && words < DRAW_W * DRAW_H * 3 / 100)
+            k = 0
+            while k < 3 {
+                free(f[k])
+                k = k + 1
+            }
+            free(shots)
+        }
+    }
+    menu.menu_free(m)
+    menu.menu_free(p)
+    menu.menu_free(q)
+    menu.stack_free(stack)
+    core.backend_set_overlay(backend, null)
+    hud.hud_free(o)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+main() {
+    println("menu_scroll: lists and panels that scroll (docs/menu-scroll.md)")
+    run_logic(320, 240, 1.0)
+    run_logic(640, 480, 2.0)
+
+    context = offscreen.context_create(DRAW_W, DRAW_H)
+    if context == null {
+        println("menu_scroll: no OpenGL context; not drawn on OpenGL")
+    } else {
+        renderer = gl.renderer_new()
+        pass = gl.backend(renderer)
+        if core.backend_init(&pass, context, DRAW_W, DRAW_H) {
+            target = offscreen.target_create(DRAW_W, DRAW_H)
+            gl.renderer_set_target(renderer, target)
+            drawn_checks(&pass, "opengl")
+            core.backend_cleanup(&pass)
+            offscreen.target_destroy(target)
+        } else {
+            println("menu_scroll: SKIP the OpenGL backend would not initialise")
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    }
+    if vulkan.available() {
+        vk_renderer = vulkan.renderer_new()
+        vk_pass = vulkan.backend(vk_renderer)
+        if core.backend_init(&vk_pass, null, DRAW_W, DRAW_H) {
+            drawn_checks(&vk_pass, "vulkan")
+            core.backend_cleanup(&vk_pass)
+        } else {
+            println("menu_scroll: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(vk_renderer)
+    } else {
+        println("menu_scroll: no Vulkan driver (${vulkan.last_error()}), drawn on OpenGL only")
+    }
+    if g_opengl_frames != null {
+        k = 0
+        while k < 3 {
+            free((g_opengl_frames as ptr[])[k])
+            k = k + 1
+        }
+        free(g_opengl_frames)
+    }
+    if g_failures == 0 {
+        println("menu_scroll: all checks passed (${g_checks})")
+    } else {
+        println("menu_scroll: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+}
