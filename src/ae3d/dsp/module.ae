@@ -46,6 +46,10 @@
 //     release, and a gain computer with a soft knee (Giannoulis, Massberg and
 //     Reiss, JAES 2012); a limiter is one with an infinite ratio and an
 //     instant attack, so no sample leaves above its ceiling;
+//   - FM: up to four sine operators, phase-modulating one another by one of
+//     five algorithms (Chowning, JAES 1973; the DX7's operators), each with
+//     a ratio, an index or level, an envelope and feedback; and J_n, the
+//     Bessel function a sine-on-sine pair's sidebands follow;
 //   - a waveshaper: tanh soft clip normalised to its drive, a hard clip and a
 //     fold-back;
 //   - pan: equal power (left cos, right sin of (p + 1) pi / 4), the law
@@ -76,6 +80,9 @@ exports (
     // envelopes and modulators
     adsr_new, adsr_set, adsr_on, adsr_off, adsr_step, adsr_level, adsr_stage, adsr_idle,
     lfo_new, lfo_step, lfo_set_rate, ramp_new, ramp_start, ramp_step, ramp_done,
+    // FM
+    DspFm, DspFmOp, fm_new, fm_free, fm_op, fm_op_at, fm_set_glide, fm_set_algorithm, fm_set_ratio, fm_set_amount,
+    fm_amount, fm_set_feedback, fm_env, fm_on, fm_off, fm_enveloped, fm_active, fm_step, bessel_j,
     // effects
     delay_new, delay_free, delay_set, delay_step, delay_clear,
     reverb_new, reverb_free, reverb_set, reverb_step, reverb_clear, reverb_out_left, reverb_out_right,
@@ -89,6 +96,7 @@ exports (
     // constants
     SINE, SAW, SQUARE, TRIANGLE, WHITE, PINK, BROWN,
     LOWPASS, HIGHPASS, BANDPASS, NOTCH, PEAK, LOWSHELF, HIGHSHELF, ALLPASS,
+    FM_OPS, FM_STACK, FM_PAIRS, FM_FAN, FM_SPLIT, FM_ADDITIVE,
     S_HOLD, LINEAR, EXPONENTIAL, SOFT, HARD, FOLD,
     IDLE, ATTACK, DECAY, SUSTAIN, RELEASE,
     PI, TAU, BROWN_CORNER, FLUSH, DOPPLER_LOW, DOPPLER_HIGH, AIR_NEAR, AIR_METRES
@@ -702,6 +710,346 @@ ramp_step(r: *DspRamp) -> float {
 }
 
 ramp_done(r: *DspRamp) -> bool { return r.done }
+
+// ── FM synthesis ──────────────────────────────────────────────────────
+
+// Frequency modulation as Chowning described it (JAES 1973) and Yamaha's
+// DX7 built it: phase modulation, sine operators each a phase accumulator,
+// one operator's output added to another's phase. A carrier at fc whose
+// phase a sine at fm moves by I sin(2 pi fm t) sounds at fc + n fm for every
+// whole n, each at J_n(I) (bessel_j): an index of 0 a sine, the sidebands
+// spreading as it grows, the bright bell, brass, bass and clang a handful of
+// sines make that a filter would need a rich wave and many stages for.
+//
+// Up to FM_OPS operators, numbered in the order they are added, 0 first;
+// the algorithm says which modulate which and which are heard (the
+// carriers), a modulator always written after what it modulates:
+//
+//   FM_STACK     each into the one before: 3 -> 2 -> 1 -> 0, 0 heard
+//   FM_PAIRS     1 -> 0 and 3 -> 2, 0 and 2 heard
+//   FM_FAN       1, 2 and 3 each into 0, 0 heard
+//   FM_SPLIT     the last into every other, those heard (one modulator,
+//                several carriers: an organ's chorus, a detuned pad)
+//   FM_ADDITIVE  none modulated, every one heard (a drawbar organ)
+//
+// An operator's frequency is the note's times its ratio plus its detune in
+// hertz (a ratio of 0 and a detune is a fixed pitch: a bell's clang that
+// does not follow the note). Its `amount` is a modulator's index -- the
+// peak phase deviation in radians it gives what it modulates -- or a
+// carrier's level; either glides when set, and either is shaped by the
+// operator's envelope when it has one (an index envelope: a pluck's
+// brightness dying faster than its sound). One operator's feedback adds
+// its own last output to its phase, `feedback` radians at the full: a sine
+// toward a saw as it grows. The output fed back is the mean of the last
+// two, as the DX7 does, so a large feedback does not hunt between two
+// values at half the rate.
+//
+// Each operator reads its sine from a table of FM_TABLE points a turn,
+// linear between (within 8e-8 of libm's sin): a four-operator voice costs
+// four reads and their multiply-adds a sample.
+const FM_OPS = 4
+const FM_STACK = 0
+const FM_PAIRS = 1
+const FM_FAN = 2
+const FM_SPLIT = 3
+const FM_ADDITIVE = 4
+const FM_TABLE = 8192                // points of a turn in the operators' sine table
+const INV_TAU = 0.15915494309189535
+var g_fm_table: ptr = null
+
+struct DspFmOp {
+    ratio: float
+    detune: float                    // Hz
+    amount: DspSmooth                // a modulator's index (radians), a carrier's level
+    feedback: float                  // radians at the full, 0 none
+    phase: float                     // 0 to 1
+    out: float                       // this sample's sine, before its amount
+    prev: float                      // the last two outputs, for feedback
+    prev2: float
+    env: ptr                         // *DspAdsr, null none
+    mods: int                        // a bit for each operator modulating this one
+    carrier: bool
+}
+
+struct DspFm {
+    ops: ptr                         // ptr[FM_OPS] of *DspFmOp
+    count: int
+    algorithm: int
+    rate: int
+    glide: float
+}
+
+fm_new(algorithm: int, rate: int) -> *DspFm {
+    f = heap.new(DspFm)
+    f.ops = calloc(FM_OPS, 8)
+    f.algorithm = algorithm
+    f.rate = rate
+    if f.rate < 1 { f.rate = 48000 }
+    f.glide = 0.03
+    return f
+}
+
+fm_free(f: *DspFm) {
+    if f == null { return }
+    i = 0
+    while i < f.count {
+        o = (f.ops as ptr[])[i] as *DspFmOp
+        if o.env != null { free(o.env) }
+        free(o as ptr)
+        i = i + 1
+    }
+    free(f.ops)
+    free(f as ptr)
+}
+
+fm_op_at(f: *DspFm, i: int) -> *DspFmOp {
+    if f == null || i < 0 || i >= f.count { return null }
+    return (f.ops as ptr[])[i] as *DspFmOp
+}
+
+// How long an operator's amount takes to reach what fm_set_amount asks
+// (the operators added after it).
+fm_set_glide(f: *DspFm, seconds: float) { f.glide = seconds }
+
+// An operator added: its index, -1 when there are FM_OPS already.
+fm_op(f: *DspFm, ratio: float, amount: float, detune: float) -> int {
+    if f.count >= FM_OPS { return 0 - 1 }
+    o = heap.new(DspFmOp)
+    o.ratio = ratio
+    o.detune = detune
+    smooth_init(&o.amount, amount, f.glide, f.rate)
+    (f.ops as ptr[])[f.count] = o as ptr
+    f.count = f.count + 1
+    fm_route(f)
+    return f.count - 1
+}
+
+fm_set_algorithm(f: *DspFm, algorithm: int) {
+    f.algorithm = algorithm
+    fm_route(f)
+}
+
+// Who modulates whom and who is heard, from the algorithm and how many
+// operators there are.
+fm_route(f: *DspFm) {
+    n = f.count
+    i = 0
+    while i < n {
+        o = (f.ops as ptr[])[i] as *DspFmOp
+        o.mods = 0
+        o.carrier = false
+        a = f.algorithm
+        if a == FM_STACK {
+            if i + 1 < n { o.mods = 1 << (i + 1) }
+            o.carrier = i == 0
+        } else if a == FM_PAIRS {
+            if i % 2 == 0 && i + 1 < n { o.mods = 1 << (i + 1) }
+            o.carrier = i % 2 == 0
+        } else if a == FM_FAN {
+            if i == 0 {
+                k = 1
+                while k < n {
+                    o.mods = o.mods | (1 << k)
+                    k = k + 1
+                }
+            }
+            o.carrier = i == 0
+        } else if a == FM_SPLIT {
+            if n == 1 {
+                o.carrier = true
+            } else if i < n - 1 {
+                o.mods = 1 << (n - 1)
+                o.carrier = true
+            }
+        } else {
+            o.carrier = true
+        }
+        i = i + 1
+    }
+}
+
+fm_set_ratio(f: *DspFm, i: int, ratio: float, detune: float) {
+    o = fm_op_at(f, i)
+    if o == null { return }
+    o.ratio = ratio
+    o.detune = detune
+}
+
+// An operator's index or level, glided there.
+fm_set_amount(f: *DspFm, i: int, amount: float) {
+    o = fm_op_at(f, i)
+    if o == null { return }
+    smooth_set(&o.amount, amount)
+}
+
+fm_amount(f: *DspFm, i: int) -> float {
+    o = fm_op_at(f, i)
+    if o == null { return 0.0 }
+    return o.amount.target
+}
+
+fm_set_feedback(f: *DspFm, i: int, radians: float) {
+    o = fm_op_at(f, i)
+    if o == null { return }
+    o.feedback = radians
+}
+
+// An envelope on an operator's amount; it waits for fm_on.
+fm_env(f: *DspFm, i: int, attack: float, decay: float, sustain: float, release: float) {
+    o = fm_op_at(f, i)
+    if o == null { return }
+    if o.env == null {
+        o.env = adsr_new(attack, decay, sustain, release, f.rate) as ptr
+    } else {
+        adsr_set(o.env as *DspAdsr, attack, decay, sustain, release)
+    }
+}
+
+// The gate opened: every operator's envelope attacks. `restart` puts every
+// phase back to 0, so a note starts the same each time.
+fm_on(f: *DspFm, restart: bool) {
+    i = 0
+    while i < f.count {
+        o = (f.ops as ptr[])[i] as *DspFmOp
+        if o.env != null { adsr_on(o.env as *DspAdsr) }
+        if restart {
+            o.phase = 0.0
+            o.prev = 0.0
+            o.prev2 = 0.0
+        }
+        i = i + 1
+    }
+}
+
+fm_off(f: *DspFm) {
+    i = 0
+    while i < f.count {
+        o = (f.ops as ptr[])[i] as *DspFmOp
+        if o.env != null { adsr_off(o.env as *DspAdsr) }
+        i = i + 1
+    }
+}
+
+// Whether any operator has an envelope.
+fm_enveloped(f: *DspFm) -> bool {
+    i = 0
+    while i < f.count {
+        if ((f.ops as ptr[])[i] as *DspFmOp).env != null { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Whether the operators still sound: a carrier's envelope not yet ended,
+// or, where no carrier has one, any envelope.
+fm_active(f: *DspFm) -> bool {
+    carriers = false
+    any = false
+    i = 0
+    while i < f.count {
+        o = (f.ops as ptr[])[i] as *DspFmOp
+        if o.env != null {
+            live = !adsr_idle(o.env as *DspAdsr)
+            if o.carrier {
+                carriers = true
+                if live { return true }
+            }
+            if live { any = true }
+        }
+        i = i + 1
+    }
+    if carriers { return false }
+    return any
+}
+
+// One sample, the note at `inc` (its frequency over the rate): the
+// operators from the last to the first, each its sine of its phase plus
+// what modulates it, the carriers summed at their levels.
+fm_step(f: *DspFm, inc: float) -> float {
+    ops = f.ops as ptr[]
+    rate = f.rate as float
+    out = 0.0
+    i = f.count - 1
+    while i >= 0 {
+        o = ops[i] as *DspFmOp
+        m = 0.0
+        if o.mods != 0 {
+            k = i + 1
+            while k < f.count {
+                if ((o.mods >> k) & 1) != 0 { m = m + (ops[k] as *DspFmOp).out }
+                k = k + 1
+            }
+        }
+        if o.feedback != 0.0 { m = m + o.feedback * 0.5 * (o.prev + o.prev2) }
+        y = fm_sine(o.phase + m * INV_TAU)
+        o.prev2 = o.prev
+        o.prev = y
+        a = smooth_step(&o.amount)
+        if o.env != null { a = a * adsr_step(o.env as *DspAdsr) }
+        // What a modulator hands on is its sine at its index; a carrier's
+        // its sine at its level.
+        o.out = y * a
+        if o.carrier { out = out + o.out }
+        t = o.phase + inc * o.ratio + o.detune / rate
+        if t >= 1.0 || t < 0.0 { t = t - floor(t) }
+        o.phase = t
+        i = i - 1
+    }
+    return out
+}
+
+// A sine of `cycles` (a turn is 1) from FM_TABLE points of a turn, linear
+// between them: within 8e-8 of libm's, at a fraction of its cost -- each
+// operator takes one a sample.
+fm_sine(cycles: float) -> float {
+    if g_fm_table == null { fm_table_make() }
+    t = cycles - floor(cycles)
+    x = t * (FM_TABLE as float)
+    i = x as int
+    if i >= FM_TABLE { i = FM_TABLE - 1 }
+    tab = g_fm_table as float[]
+    a = tab[i]
+    return a + (tab[i + 1] - a) * (x - (i as float))
+}
+
+fm_table_make() {
+    g_fm_table = calloc(FM_TABLE + 1, 8)
+    tab = g_fm_table as float[]
+    i = 0
+    while i <= FM_TABLE {
+        tab[i] = sin(TAU * (i as float) / (FM_TABLE as float))
+        i = i + 1
+    }
+    tab[FM_TABLE] = tab[0]
+}
+
+// J_n(x), the Bessel function of the first kind: the level of an FM pair's
+// nth sideband at index x. Its power series, summed while the terms count
+// (good to 1e-12 for x up to about 20).
+bessel_j(n: int, x: float) -> float {
+    if n < 0 {
+        j = bessel_j(0 - n, x)
+        if (0 - n) % 2 == 1 { return 0.0 - j }
+        return j
+    }
+    half = x * 0.5
+    term = 1.0
+    k = 1
+    while k <= n {
+        term = term * half / k as float
+        k = k + 1
+    }
+    sum = term
+    q = half * half
+    k = 1
+    while k < 200 {
+        term = 0.0 - term * q / ((k * (k + n)) as float)
+        sum = sum + term
+        if fabs(term) < 0.0000000000000001 * (fabs(sum) + 0.0000000001) && k > (x as int) { k = 200 }
+        k = k + 1
+    }
+    return sum
+}
 
 // ── Delay ────────────────────────────────────────────────────────────────
 
