@@ -42,6 +42,8 @@ import ae3d.hud
 import ae3d.hud (HudMark)
 import ae3d.menu
 import ae3d.viewpoint
+import ae3d.vkdevice
+import ae3d.vkhost
 import std.os
 import std.fs
 
@@ -65,6 +67,10 @@ exports (
     engine_add_model, engine_remove_model, engine_set_light, engine_light,
     engine_add_light, engine_remove_light,
     engine_camera, engine_window, engine_renderer_failed, engine_backend_name,
+    Quality, QUALITY_LOW, QUALITY_MEDIUM, QUALITY_HIGH, QUALITY_ULTRA, QUALITY_AUTO, QUALITY_CUSTOM,
+    quality, engine_quality_preset, engine_quality_level, quality_level_name, quality_for_device, engine_quality_device,
+    quality_msaa, quality_render_scale, quality_shadows, quality_shadow_resolution, quality_lamp_shadows, quality_anisotropy,
+    quality_ssao, quality_bloom, quality_volumetric_fog, quality_ssr, quality_gi, engine_msaa, engine_shadow_resolution,
     engine_set_size, engine_set_title, engine_set_msaa, engine_set_present, engine_set_frame_pacing, engine_frame_pacing, engine_frame_paced, engine_set_window_mode, engine_set_decorated, engine_set_post,
     engine_set_render_scale, engine_render_scale, engine_set_screen_pass, engine_set_screen_pass_rect, engine_set_screen_pass_stage, engine_screen_pass_stage, AFTER_TONEMAP, BEFORE_TONEMAP, engine_screen_draw, engine_screen_draws_clear, engine_set_screen_clip,
     engine_canvas_new, engine_canvas_free, engine_canvas_begin, engine_canvas_draw, engine_canvas_show, engine_canvas_lens,
@@ -245,6 +251,10 @@ struct Engine {
     // The menus over the frame (#484): handled before the updates, drawn
     // over the HUD after them.
     menus: ptr
+    // The quality preset (engine.quality, docs/quality.md): null until one
+    // is chosen, when every setting stands as it was made.
+    quality: ptr
+    quality_upscaled: bool         // the preset turned the spatial upscaler on for its render scale
 
     width: int
     height: int
@@ -1608,6 +1618,10 @@ size_from_env(e: *Engine) {
     height = core.env_int("AE3D_HEIGHT", 0)
     if width > 0 { e.width = width }
     if height > 0 { e.height = height }
+    // AE3D_QUALITY=low|medium|high|ultra|auto: the quality preset
+    // (engine.quality) for any program, over what it chose; AE3D_MSAA and
+    // the rest below stand over it.
+    quality_from_env(e)
     // AE3D_MSAA=n sets the multisampling (0 for none); DLSS wants none,
     // since a resolved sample has no sub-pixel detail left to reconstruct
     // from, and is the antialiasing itself.
@@ -1857,6 +1871,12 @@ engine_free(e: *Engine) {
         list.free(e.behaviours)
         e.behaviours = null
     }
+    // The lamps' shadow limit is the process's: a preset's let go with it.
+    if e.quality != null {
+        lampshadows.set_limit(lampshadows.SLOTS)
+        heap.free(e.quality as *Quality)
+        e.quality = null
+    }
     if e.borrowed {
         heap.free(e)
         return
@@ -1894,6 +1914,323 @@ engine_set_title(e: *Engine, title: string) {
 }
 
 engine_set_msaa(e: *Engine, samples: int) { e.msaa = samples }
+// The samples a pixel asked for (taken when the window is made).
+engine_msaa(e: *Engine) -> int { return e.msaa }
+// The sun's shadow maps' size asked for (taken when the engine starts).
+engine_shadow_resolution(e: *Engine) -> int { return e.shadow_resolution }
+
+// --- the quality preset (docs/quality.md) -----------------------------------------------------
+//
+// One call for a game's graphics quality menu: each level a set of the
+// engine's own settings, every one of them overridable after, in the block
+// or by its own setter:
+//
+//     q = engine.quality(e, engine.QUALITY_MEDIUM) {
+//         quality_shadow_resolution(2048)       // this game's shadows matter
+//     }
+//
+// HIGH is what a new engine is made with, setting for setting, so a game
+// that chooses HIGH draws what it drew before. The look's own choices --
+// whether the scene has occlusion, bloom, volumetric fog, reflections,
+// the probes' light -- stay the scene's: a level allows them or holds them
+// off, and allowing them again gives back what the scene asked for.
+// MSAA and the shadow maps' size are taken when the engine starts; the
+// rest is live.
+
+const QUALITY_LOW = 0
+const QUALITY_MEDIUM = 1
+const QUALITY_HIGH = 2
+const QUALITY_ULTRA = 3
+// Chosen from the device once the backend is up (quality_for_device).
+const QUALITY_AUTO = 4
+// A level with a setting overridden.
+const QUALITY_CUSTOM = 5
+
+struct Quality {
+    engine: ptr
+    level: int                 // QUALITY_*: the level chosen, CUSTOM once one of its settings is overridden
+    asked: int                 // the level asked for (AUTO until the device is known)
+    msaa: int                  // samples a pixel: 0, 2, 4, 8
+    render_scale: float        // the scene's share of the frame's size, upscaled by the spatial upscaler under 1
+    shadows: bool              // the sun's shadows
+    shadow_resolution: int     // each cascade's texels a side
+    lamp_shadows: int          // lamps casting their own shadow, the nearest first
+    anisotropy: float          // texels a slanted texture filters across
+    ssao: bool                 // the scene's occlusion allowed
+    bloom: bool                // the scene's bloom allowed
+    volumetric_fog: bool       // the scene's volumetric fog allowed
+    ssr: bool                  // the scene's screen-space reflections allowed
+    gi: int                    // the most global illumination allowed: core.GI_AUTO (all the scene asks), GI_SKY or GI_OFF
+}
+
+quality_level_name(level: int) -> string {
+    if level == QUALITY_LOW { return "low" }
+    if level == QUALITY_MEDIUM { return "medium" }
+    if level == QUALITY_HIGH { return "high" }
+    if level == QUALITY_ULTRA { return "ultra" }
+    if level == QUALITY_AUTO { return "auto" }
+    return "custom"
+}
+
+// The level for a device: a software rasterizer, or one with under 1.5 GB
+// of its own memory, LOW; an integrated or virtual GPU, or one not known,
+// MEDIUM; a discrete GPU HIGH. Never ULTRA: that is a player's choice.
+// `kind` is vkdevice's KIND_*, `megabytes` its largest device-local heap
+// (0 when not known).
+quality_for_device(software: bool, kind: int, megabytes: int) -> int {
+    if software || kind == vkdevice.KIND_CPU { return QUALITY_LOW }
+    if megabytes > 0 && megabytes < 1536 { return QUALITY_LOW }
+    if kind == vkdevice.KIND_DISCRETE { return QUALITY_HIGH }
+    return QUALITY_MEDIUM
+}
+
+// This engine's device's level (quality_for_device): Vulkan by the
+// device's kind and memory, OpenGL by its renderer's name (llvmpipe,
+// softpipe, SwiftShader are software; anything else is taken as MEDIUM,
+// GL telling nothing of a GPU's kind). -1 before the backend is up.
+engine_quality_device(e: *Engine) -> int {
+    if e == null || e.backend_state == null || !e.running { return 0 - 1 }
+    if e.api == platform.API_VULKAN {
+        return quality_for_device(vkdevice.software(), vkdevice.kind(), vkhost.device_local_megabytes())
+    }
+    name = string.to_lower(gl.device_name())
+    software = string.contains(name, "llvmpipe") == 1 || string.contains(name, "softpipe") == 1 ||
+               string.contains(name, "swiftshader") == 1 || string.contains(name, "software") == 1
+    return quality_for_device(software, vkdevice.KIND_OTHER, 0)
+}
+
+// The settings of a level.
+quality_fill(q: *Quality, level: int) {
+    q.level = level
+    q.shadows = true
+    q.ssao = true
+    q.bloom = true
+    q.volumetric_fog = true
+    q.ssr = true
+    q.gi = core.GI_AUTO
+    q.render_scale = 1.0
+    if level == QUALITY_LOW {
+        q.msaa = 0
+        q.render_scale = 0.75
+        q.shadow_resolution = 1024
+        q.lamp_shadows = 2
+        q.anisotropy = 2.0
+        q.ssao = false
+        q.bloom = false
+        q.volumetric_fog = false
+        q.ssr = false
+        q.gi = core.GI_SKY
+    } else if level == QUALITY_MEDIUM {
+        q.msaa = 2
+        q.shadow_resolution = 1024
+        q.lamp_shadows = 4
+        q.anisotropy = 8.0
+        q.ssao = false
+        q.ssr = false
+        q.gi = core.GI_SKY
+    } else if level == QUALITY_ULTRA {
+        q.msaa = 8
+        q.shadow_resolution = 4096
+        q.lamp_shadows = lampshadows.SLOTS
+        q.anisotropy = 16.0
+    } else {
+        // HIGH: a new engine's own settings, each of them.
+        q.msaa = 4
+        q.shadow_resolution = 2048
+        q.lamp_shadows = lampshadows.SLOTS
+        q.anisotropy = 16.0
+    }
+}
+
+// The engine at a quality level, every setting of it applied now (those
+// taken at the start, at the start); the preset, whose settings the block
+// after it overrides (quality_msaa and the rest). QUALITY_AUTO chooses by
+// the device once the backend is up (engine_quality_device); MSAA and the
+// shadow maps' size chosen then are the next start's.
+quality(e: *Engine, level: int) -> *Quality {
+    q = e.quality as *Quality
+    if q == null {
+        q = heap.new(Quality)
+        q.engine = e as ptr
+        e.quality = q as ptr
+    }
+    q.asked = level
+    resolved = level
+    if level == QUALITY_AUTO {
+        resolved = engine_quality_device(e)
+        // Not known yet: HIGH's settings until the backend says.
+        if resolved < 0 { resolved = QUALITY_HIGH }
+    }
+    if resolved < QUALITY_LOW || resolved > QUALITY_ULTRA { resolved = QUALITY_HIGH }
+    quality_fill(q, resolved)
+    quality_apply(e, q)
+    return q
+}
+
+// The preset in force, null when none was chosen.
+engine_quality_preset(e: *Engine) -> *Quality { return e.quality as *Quality }
+
+// The level in force: QUALITY_HIGH for an engine none was chosen for (its
+// settings are HIGH's), QUALITY_CUSTOM once a setting of a level was
+// overridden.
+engine_quality_level(e: *Engine) -> int {
+    q = e.quality as *Quality
+    if q == null { return QUALITY_HIGH }
+    return q.level
+}
+
+quality_from_env(e: *Engine) {
+    named = core.text(os.getenv("AE3D_QUALITY"))
+    if named == "" { return }
+    level = 0 - 1
+    k = QUALITY_LOW
+    while k <= QUALITY_AUTO {
+        if named == quality_level_name(k) { level = k }
+        k = k + 1
+    }
+    if level < 0 {
+        println("ae3d: AE3D_QUALITY=${named} is none of low, medium, high, ultra, auto")
+        return
+    }
+    quality(e, level)
+}
+
+// AUTO, asked before the backend was up, chosen now that it is.
+quality_started(e: *Engine) {
+    q = e.quality as *Quality
+    if q == null || q.asked != QUALITY_AUTO { return }
+    level = engine_quality_device(e)
+    if level < 0 { return }
+    quality_fill(q, level)
+    quality_apply(e, q)
+    println("ae3d: quality ${quality_level_name(level)} for this device")
+}
+
+quality_apply(e: *Engine, q: *Quality) {
+    e.msaa = q.msaa
+    e.shadow_resolution = q.shadow_resolution
+    lampshadows.set_limit(q.lamp_shadows)
+    engine_set_render_scale(e, q.render_scale)
+    if q.render_scale < 1.0 {
+        engine_set_upscaler(e, UPSCALER_SPATIAL, e.upscale_sharpness)
+    } else if e.upscaler == UPSCALER_SPATIAL && e.quality_upscaled {
+        engine_set_upscaler(e, UPSCALER_BILINEAR, e.upscale_sharpness)
+    }
+    e.quality_upscaled = q.render_scale < 1.0
+    engine_set_shadows(e, q.shadows)
+    engine_set_anisotropy(e, q.anisotropy)
+    quality_gates(e)
+}
+
+// The scene's own choices put through the gates again.
+quality_gates(e: *Engine) {
+    if !e.running { return }
+    apply_ssao(e)
+    engine_set_post(e, e.post_fxaa, e.post_bloom, e.post_threshold, e.post_intensity)
+    apply_volumetric_fog(e)
+    apply_ssr(e)
+    engine_set_gi(e, e.gi)
+}
+
+// Whether the preset allows a scene's effect: 0 occlusion, 1 bloom, 2
+// volumetric fog, 3 reflections. Everything, with no preset.
+quality_allows(e: *Engine, effect: int) -> bool {
+    q = e.quality as *Quality
+    if q == null { return true }
+    if effect == 0 { return q.ssao }
+    if effect == 1 { return q.bloom }
+    if effect == 2 { return q.volumetric_fog }
+    return q.ssr
+}
+
+// The global illumination the scene asked for, under the preset's most.
+quality_gi_capped(e: *Engine, mode: int) -> int {
+    q = e.quality as *Quality
+    if q == null || q.gi == core.GI_AUTO { return mode }
+    if q.gi == core.GI_OFF { return core.GI_OFF }
+    // GI_SKY at most: the probes' light, or the most the device does, is the sky's.
+    if mode == core.GI_RT || mode == core.GI_AUTO { return core.GI_SKY }
+    return mode
+}
+
+overridden(q: *Quality) -> *Engine {
+    q.level = QUALITY_CUSTOM
+    return q.engine as *Engine
+}
+
+// A level's settings overridden, in the block or with the preset first.
+quality_msaa(_ctx: ptr, samples: int) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.msaa = samples
+    e = overridden(q)
+    e.msaa = samples
+}
+quality_render_scale(_ctx: ptr, scale: float) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.render_scale = scale
+    e = overridden(q)
+    quality_apply(e, q)
+}
+quality_shadows(_ctx: ptr, on: bool) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.shadows = on
+    engine_set_shadows(overridden(q), on)
+}
+quality_shadow_resolution(_ctx: ptr, texels: int) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.shadow_resolution = texels
+    e = overridden(q)
+    e.shadow_resolution = texels
+}
+quality_lamp_shadows(_ctx: ptr, lamps: int) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.lamp_shadows = lamps
+    overridden(q)
+    lampshadows.set_limit(lamps)
+}
+quality_anisotropy(_ctx: ptr, texels: float) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.anisotropy = texels
+    engine_set_anisotropy(overridden(q), texels)
+}
+quality_ssao(_ctx: ptr, allowed: bool) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.ssao = allowed
+    quality_gates(overridden(q))
+}
+quality_bloom(_ctx: ptr, allowed: bool) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.bloom = allowed
+    quality_gates(overridden(q))
+}
+quality_volumetric_fog(_ctx: ptr, allowed: bool) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.volumetric_fog = allowed
+    quality_gates(overridden(q))
+}
+quality_ssr(_ctx: ptr, allowed: bool) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.ssr = allowed
+    quality_gates(overridden(q))
+}
+// The most global illumination allowed: core.GI_AUTO (whatever the scene
+// asks), GI_SKY or GI_OFF.
+quality_gi(_ctx: ptr, most: int) {
+    q = _ctx as *Quality
+    if q == null { return }
+    q.gi = most
+    quality_gates(overridden(q))
+}
 
 // How the window takes the screen (#1277), a game's display setting:
 // platform.WINDOW_WINDOWED, WINDOW_BORDERLESS (the monitor at the desktop's
@@ -1954,7 +2291,7 @@ engine_set_post(e: *Engine, fxaa: bool, bloom: bool, threshold: float, intensity
     fx = 0
     if fxaa { fx = 1 }
     bl = 0
-    if bloom { bl = 1 }
+    if bloom && quality_allows(e, 1) { bl = 1 }
     e.backend_set_post(e.backend_state, fx, bl, threshold, intensity)
 }
 // Shadows are a property of the scene rather than of the moment a program
@@ -2444,7 +2781,9 @@ engine_volumetric_fog(e: *Engine) -> bool { return e.fog_density > 0.0 }
 
 apply_volumetric_fog(e: *Engine) {
     if e.api == platform.API_VULKAN && e.backend_state != null {
-        vulkan.renderer_set_volumetric_fog(e.backend_state as *VKRenderer, e.fog_density, e.fog_falloff, e.fog_base,
+        density = e.fog_density
+        if !quality_allows(e, 2) { density = 0.0 }
+        vulkan.renderer_set_volumetric_fog(e.backend_state as *VKRenderer, density, e.fog_falloff, e.fog_base,
                                            e.fog_reach, e.fog_anisotropy, e.fog_albedo)
     }
 }
@@ -2977,10 +3316,11 @@ engine_ray_shadows(e: *Engine) -> bool { return e.ray_shadows && engine_ray_quer
 engine_set_gi(e: *Engine, mode: int) {
     e.gi = mode
     if e.backend_state == null { return }
+    drawn = quality_gi_capped(e, mode)
     if e.api == platform.API_VULKAN {
-        vulkan.renderer_set_gi(e.backend_state as *VKRenderer, mode)
+        vulkan.renderer_set_gi(e.backend_state as *VKRenderer, drawn)
     } else {
-        gl.renderer_set_gi(e.gl_renderer as *GLRenderer, mode)
+        gl.renderer_set_gi(e.gl_renderer as *GLRenderer, drawn)
     }
 }
 
@@ -3158,10 +3498,10 @@ engine_set_ssr(e: *Engine, on: bool, road_height: float, strength: float) {
 apply_ssr(e: *Engine) {
     if e.api == platform.API_VULKAN && e.backend_state != null {
         vulkan.renderer_set_ssr_params(e.backend_state as *VKRenderer, e.ssr_road_height, e.ssr_strength)
-        vulkan.renderer_set_ssr(e.backend_state as *VKRenderer, e.ssr_on)
+        vulkan.renderer_set_ssr(e.backend_state as *VKRenderer, e.ssr_on && quality_allows(e, 3))
     } else if e.gl_renderer != null {
         gl.renderer_set_ssr_params(e.gl_renderer as *GLRenderer, e.ssr_road_height, e.ssr_strength)
-        gl.renderer_set_ssr(e.gl_renderer as *GLRenderer, e.ssr_on)
+        gl.renderer_set_ssr(e.gl_renderer as *GLRenderer, e.ssr_on && quality_allows(e, 3))
     }
 }
 
@@ -3280,10 +3620,11 @@ apply_anisotropy(e: *Engine) {
 
 apply_ssao(e: *Engine) {
     if e.backend_state == null { return }
+    on = e.ssao_on && quality_allows(e, 0)
     if e.api == platform.API_VULKAN {
-        vulkan.renderer_set_ssao(e.backend_state as *VKRenderer, e.ssao_on, e.ssao_radius, e.ssao_intensity)
+        vulkan.renderer_set_ssao(e.backend_state as *VKRenderer, on, e.ssao_radius, e.ssao_intensity)
     } else {
-        gl.renderer_set_ssao(e.gl_renderer as *GLRenderer, e.ssao_on, e.ssao_radius, e.ssao_intensity)
+        gl.renderer_set_ssao(e.gl_renderer as *GLRenderer, on, e.ssao_radius, e.ssao_intensity)
     }
 }
 
@@ -4379,6 +4720,7 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
     start_times_mark(e, "the models taken up, but for their meshes and textures")
     // The rain set before the backend was up, which it used to drop.
     if e.wetness > 0.0 { engine_set_wetness(e, e.wetness) }
+    quality_started(e)
     apply_ssao(e)
     apply_screen_pass(e)
     apply_anisotropy(e)
