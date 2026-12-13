@@ -112,7 +112,11 @@ falling blip.
 A voice with an `adsr` is silent until `note_on` (released by `note_off`)
 or `trigger(v, hold)`, which closes the gate `hold` seconds later to the
 sample. One without plays from its making until `stop(v)` fades it out
-(`start(v)` brings it back). A voice that is not sounding costs nothing.
+(`start(v)` brings it back): that is meant -- a voice without an envelope is
+an ambience, an engine or a bed, which a game wants running from the start
+-- and a voice that should wait says `held()` in its builder (or
+`synth.held(v)`): it is silent, and costs nothing, until `start(v)` fades it
+in over 10 ms. A voice that is not sounding costs nothing.
 
 ### In the world
 
@@ -280,7 +284,8 @@ after every frame's updates by what the frame took, with the longest frame
 of late 1.5 times over and 20 ms besides kept queued -- the car's engine
 voice's scheme -- so the device does not run dry between frames. The
 listener is the camera (`player_follow(p, false)` to place it yourself).
-With no device it runs on silently.
+With no device it runs on silently. It has been heard so on macOS through CoreAudio (`examples/audio_dsp.ae`,
+played live), besides the offline renders the tests hold to numbers.
 
 `std.audio` is a pushed queue, not a callback: there is no audio thread
 running Aether, so a mixer is rendered on the game's thread in the late
@@ -294,7 +299,7 @@ push copies the block into a string for `std.audio`; that is `ae3d.audio`'s
 | Unit | What, and from where |
 | --- | --- |
 | `DspOsc` | phase accumulator; sine from libm; saw and pulse band-limited by polyBLEP (Valimaki and Huovilainen, 2007): a 2.5 kHz saw's 10th harmonic folds back 9 dB quieter than a naive one's; triangle from the phase |
-| `DspNoise` | white from a 64-bit LCG (`ae3d.worldsound`'s, moved here to the bit); pink by Paul Kellet's refined filter; brown by a leaky integrator, its corner at 5 Hz |
+| `DspNoise` | white from a 64-bit LCG (`ae3d.worldsound`'s, moved here to the bit); pink by Paul Kellet's refined filter; brown by a leaky integrator, its corner at 5 Hz; both through a DC blocker at 5 Hz, so they do not wander off zero over seconds |
 | `DspOnePole` | `y += a (x - y)`, its high-pass `x - y` |
 | `DspBiquad` | Robert Bristow-Johnson's Audio EQ Cookbook: low-, high-, band-pass, notch, peaking, low and high shelf, all-pass, in transposed direct form II; `biquad_response` is |H| at any frequency from the coefficients |
 | `DspFm` | up to four sine operators phase-modulating one another by one of five algorithms, each with a ratio, an index or level, an envelope and feedback (the DX7's mean of two); `bessel_j` the J_n their sidebands follow |
