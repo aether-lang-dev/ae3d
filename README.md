@@ -269,6 +269,9 @@ docs/         the documentation, docs/images/ its pictures
 [The game's clock](docs/time.md) ·
 [Taps shorter than a frame](docs/input-latching.md) ·
 [Settings](docs/settings.md) ·
+[Graphics quality](docs/quality.md) ·
+[Instance uploads](docs/instance-uploads.md) ·
+[Fog height](docs/fog-height.md) ·
 [View-model](docs/viewmodel.md) ·
 [Sky palette](docs/sky-palette.md) ·
 [Networking](docs/networking.md) ·
