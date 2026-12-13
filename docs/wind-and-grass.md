@@ -149,6 +149,10 @@ grass.grass_field_free(e, f)
 - **Shadows.** All three levels receive them; only the nearest casts (a
   blade's shadow further off is under a pixel). Every level goes through the
   depth prepass, so the blades a pixel has many of are lit once there.
+- **Pushers.** The blades bend aside from the world's pushers -- a walker,
+  a car, a blast -- each from its root, and stand again behind them over a
+  recovery ([pushers.md](pushers.md)); `grass_field_set_pushable(f,
+  response)` scales it (1 as made, 0 not at all).
 - **Shading.** A blade is lit by what a blade needs and no more: its tint
   over the ground's colour, every light wrapped round it and let through it
   where it stands against the light (no specular), the key light's shadow

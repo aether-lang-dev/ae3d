@@ -43,6 +43,8 @@ import ae3d.shaders.sea
 import ae3d.shaders.frame
 import ae3d.shaders.throng
 import ae3d.shaders.lit
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, TextureArray, Floats, Vec4s, zero_mat4, splat4)
 import ae3d.skylight
 import ae3d.skin
@@ -828,7 +830,7 @@ gl_uniform_location(program: int, name: string) -> int {
 // (viewPos, lights[2].color, shadowMap), and gl_uniform_location finds each
 // by the name the quoted shader gives it (eye.position,
 // world.lights[2].colour, shadow_map; lit.gl_name).
-const LIT_PROGRAMS = 8
+const LIT_PROGRAMS = 64
 var g_lit_programs: ptr = null
 
 lit_program(program: int) {
@@ -1450,6 +1452,9 @@ gl_set_default_instance_color() {
     glapi.glVertexAttrib3f(7, 1.0 as f32, 1.0 as f32, 1.0 as f32)
     // No second UV set (#544): (-1, -1), and the shader takes the first.
     glapi.glVertexAttrib2f(12, (0.0 - 1.0) as f32, (0.0 - 1.0) as f32)
+    // No data of the program's own (model_set_instance_data): zeros, as
+    // Vulkan's hooked draws read for a stream with none.
+    glapi.glVertexAttrib4f(11, 0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32)
 }
 
 gl_update_instances(inst: ptr, matrix_vbo: int, capacity_bytes: int) -> int {
@@ -1520,6 +1525,7 @@ sync_instances(r: *GLRenderer, m: *Model) {
         geometry.inst_unclustered(m.instances)
         m.instances_changed = r.frames
         m.instance_vbo_capacity = gl_update_instances(m.instances, m.instance_vbo, m.instance_vbo_capacity)
+        sync_data(m)
         m.instances_updated = false
         if m.instance_color_vbo != 0 { m.instance_colors_updated = true }
         if m.instance_phase_vbo != 0 { m.instance_phases_updated = true }
@@ -1532,6 +1538,60 @@ sync_instances(r: *GLRenderer, m: *Model) {
         gl_update_instance_phases(m.instances, m.instance_phase_vbo)
         m.instance_phases_updated = false
     }
+}
+
+// The instances' four numbers of the program's own (model_set_instance_data,
+// HookVertex.data) at attribute 11, from a buffer of their own: made the
+// first time the stream has data and pointed at in each of the model's
+// vertex arrays, and sent whole with the stream after. A stream with none
+// leaves 11 off (the lit shaders read nothing there for it); a crowd's
+// streams carry their phases there and have none.
+const DATA_BYTES = 16
+const VERTEX_ARRAY_BINDING = 0x85B5
+
+// The data's attribute from place `first` of its buffer, in the bound
+// vertex array; nothing for a model with no data.
+data_attrib(m: *Model, first: int) {
+    if m.instance_data_vbo == 0 { return }
+    glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_data_vbo as uint32)
+    attrib_per_instance(11, 4, DATA_BYTES, first * DATA_BYTES)
+}
+
+// The data on the device as the stream has it now, in its own order.
+sync_data(m: *Model) {
+    if m.instances == null || geometry.inst_is_points(m.instances) != 0 || geometry.inst_has_phases(m.instances) != 0 { return }
+    data = geometry.inst_data(m.instances)
+    count = geometry.inst_count(m.instances)
+    if data == null || count <= 0 { return }
+    made = m.instance_data_vbo == 0
+    if made { m.instance_data_vbo = gl_buffer_create() }
+    buffer_data(glapi.ARRAY_BUFFER, m.instance_data_vbo, count * DATA_BYTES, data, glapi.DYNAMIC_DRAW)
+    if !made { return }
+    // The attribute is each vertex array's: the model's own, its shadow
+    // mesh's and its coarser levels', the one bound put back after.
+    cell = calloc(1, 4)
+    glapi.glGetIntegerv(VERTEX_ARRAY_BINDING as uint32, cell)
+    was = (cell as int[])[0]
+    free(cell)
+    if m.vao != 0 {
+        gl_vao_bind(m.vao)
+        data_attrib(m, 0)
+    }
+    if m.shadow_vao != 0 {
+        gl_vao_bind(m.shadow_vao)
+        data_attrib(m, 0)
+    }
+    levels = core.model_instance_lod_count(m)
+    level = 1
+    while level <= levels {
+        lm = core.instance_lod_model(m, level)
+        if lm != null && lm.vao != 0 {
+            gl_vao_bind(lm.vao)
+            data_attrib(m, 0)
+        }
+        level = level + 1
+    }
+    gl_vao_bind(was)
 }
 
 // A clustered stream's matrices and colours, in its clusters' order, into
@@ -1549,6 +1609,13 @@ send_clustered(m: *Model) {
         glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_color_vbo as uint32)
         glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, 0, (count * COLOR_BYTES) as long, colours)
         free(colours)
+    }
+    if m.instance_data_vbo != 0 && geometry.inst_data(m.instances) != null {
+        data = calloc(count * 4, 4)
+        geometry.inst_gather(m.instances, 2, data)
+        glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_data_vbo as uint32)
+        glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, 0, (count * DATA_BYTES) as long, data)
+        free(data)
     }
 }
 
@@ -1676,6 +1743,7 @@ point_copies(m: *Model, first: int) {
         glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_color_vbo as uint32)
         attrib_per_instance(7, 3, COLOR_BYTES, first * COLOR_BYTES)
     }
+    data_attrib(m, first)
 }
 
 gl_draw_elements(count: int, byte_offset: int) {
@@ -2332,6 +2400,9 @@ struct GLRenderer {
 
     default_program: int
     crowd_program: int
+    // The programs of each program's own lit hooks a model drew with
+    // (*GLHookPrograms, ae3d.lithooks), made the first time one did.
+    hook_programs: ptr
     fxaa_program: int
     screen_shader: ptr     // a program's own screen pass (renderer_set_screen_pass): the program's tree
     screen_program: int    // its program, compiled from the tree's GLSL
@@ -3448,11 +3519,145 @@ renderer_pick_read(r: *GLRenderer, k: int, out: ptr) -> bool {
     return true
 }
 
+// ── A program's own lit hooks (ae3d.lithooks, docs/lit-hooks.md) ──────
+
+// The units a model's hook textures are bound on: past every unit the
+// scene's programs sample (the morph's, 31, the last), the vertex hook's
+// seven from HOOK_UNIT and the surface hook's from HOOK_UNIT + 8.
+const HOOK_UNIT = 32
+
+// The programs of one program's lit hooks: the scene's lit program, its
+// casters' (the shadow maps) and its pick's, each with the hooks in, made
+// from the hooks' trees the first time a model with them is drawn. 0 for
+// a program that would not make: the model then draws through the scene's.
+struct GLHookPrograms {
+    hooks: ptr        // *LitHooks, the program's
+    lit: int
+    shadow: int
+    pick: int
+}
+
+// The programs for a model's hooks, made the first time; null for a model
+// with none, or hooks whose lit program would not make (said once, when
+// tried: the model then draws as the scene's).
+hook_programs_of(r: *GLRenderer, m: *Model) -> *GLHookPrograms {
+    if m == null || m.lit_hooks == null { return null }
+    if r.hook_programs == null { r.hook_programs = list.new() }
+    i = 0
+    while i < list.size(r.hook_programs) {
+        e = list.get_raw(r.hook_programs, i) as *GLHookPrograms
+        if e.hooks == m.lit_hooks {
+            if e.lit == 0 { return null }
+            return e
+        }
+        i = i + 1
+    }
+    h = m.lit_hooks as *LitHooks
+    e = heap.new(GLHookPrograms)
+    e.hooks = m.lit_hooks
+    name = lithooks.hooks_name(h)
+    e.lit = hooked_program(h, lithooks.LIT_VERTEX, lithooks.LIT_PIXEL, "lit hooks ${name}")
+    e.shadow = 0
+    e.pick = 0
+    if lithooks.vertex_of(h) != null {
+        e.shadow = hooked_program(h, lithooks.LIT_DEPTH_VERTEX, 0 - 1, "lit hooks ${name} depth")
+        e.pick = hooked_program(h, lithooks.PICK_VERTEX, 0 - 2, "lit hooks ${name} pick")
+    }
+    list.add_raw(r.hook_programs, e as ptr)
+    if e.lit == 0 {
+        println("ae3d: ${name}: the lit hooks would not make an OpenGL program; the models with them are drawn without")
+        return null
+    }
+    return e
+}
+
+// One program from the stage `vertex` with the hooks in and its pixel
+// shader: the lit pass's with them in (`pixel` a stage), or the scene's
+// depth pixel shader (-1) or pick pixel shader (-2). 0, said, when it
+// would not make.
+hooked_program(h: *LitHooks, vertex: int, pixel: int, label: string) -> int {
+    vs = lithooks.stage_shader(h, vertex)
+    if vs == null { vs = lithooks.scene_stage(vertex) }
+    ps = null as *GpuShader
+    if pixel >= 0 {
+        ps = lithooks.stage_shader(h, pixel)
+        if ps == null { ps = lit_pixel_blank() }
+    } else if pixel == 0 - 1 {
+        ps = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 }, lit.DrawMaterial { alpha: 0.0 }, Texture { image: null })
+    } else {
+        ps = lit.pick_pixel(lit.Draw { lift: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, lit.Cut { on: 0 },
+                            lit.Wounds { count: 0 }, frame.Eye { far: 0.0 }, Texture { image: null })
+    }
+    if vs == null || ps == null {
+        println("ae3d: ${label}: ${lithooks.hooks_error(h)}")
+        if vs != null { gpu.shader_free(vs) }
+        if ps != null { gpu.shader_free(ps) }
+        return 0
+    }
+    program = 0
+    if !gpu.linked(ps) && !gpu.link(vs, ps) {
+        println("ae3d: ${label} program failed: ${gpu.last_error()}")
+    } else {
+        program = compile_program(gpu.emit_vertex_glsl(vs, gpu.GL, "", ""), gpu.emit_glsl(ps, gpu.GL), label)
+    }
+    gpu.shader_free(vs)
+    gpu.shader_free(ps)
+    if program != 0 { lit_program(program) }
+    return program
+}
+
+// The hooks' values and textures on `program` for model `m`'s draw: each
+// hook's captures as their cells hold them now, by the helper's prefix
+// (gpu.hook_prefix), and the model's textures for its samplers
+// (core.model_set_lit_hook_texture; the default texture where none is
+// given) on units of their own.
+hook_values(r: *GLRenderer, program: int, m: *Model) {
+    h = m.lit_hooks as *LitHooks
+    if h == null { return }
+    vs = lithooks.vertex_of(h)
+    if vs != null { hook_values_of(r, program, m, vs, lithooks.VERTEX_HOOK, HOOK_UNIT) }
+    ps = lithooks.surface_of(h)
+    if ps != null { hook_values_of(r, program, m, ps, lithooks.SURFACE_HOOK, HOOK_UNIT + core.LIT_HOOK_SURFACE_TEXTURES) }
+    glapi.glActiveTexture(glapi.TEXTURE0 as uint32)
+}
+
+hook_values_of(r: *GLRenderer, program: int, m: *Model, s: *GpuShader, helper: string, unit: int) {
+    prefix = gpu.hook_prefix(helper)
+    size = gpu.params_size(s)
+    block = calloc(1, size + 16)
+    lithooks.fill_pushers(s)
+    gpu.params_write(s, block)
+    quoted_values_of(program, s, block, prefix)
+    free(block)
+    k = 0
+    while k < gpu.samplers_count(s) && k < lithooks.MAX_TEXTURES {
+        loc = gl_uniform_location(program, "${prefix}${gpu.samplers_name(s, k)}")
+        if loc >= 0 {
+            tex = core.model_lit_hook_texture(m, helper, k)
+            if tex == 0 { tex = r.default_texture }
+            gl_texture_bind(unit + k, tex)
+            gl_uniform_int(loc, unit + k)
+        }
+        k = k + 1
+    }
+}
+
+// The hooked pick programs have not had this frame's uniforms.
+forget_hook_pick_stamps(r: *GLRenderer) {
+    if r.hook_programs == null { return }
+    i = 0
+    while i < list.size(r.hook_programs) {
+        e = list.get_raw(r.hook_programs, i) as *GLHookPrograms
+        if e.pick != 0 { slots_for(r, e.pick).frame_stamp = 0 - 1 }
+        i = i + 1
+    }
+}
+
 // The pick pass's program: lit's pick vertex and pixel shaders written as
 // OpenGL's GLSL, as the scene's are; 0 when it would not compile.
 pick_program_of(r: *GLRenderer) -> int {
     if r.pick_program != 0 { return r.pick_program }
-    pv = lit.pick_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 })
+    pv = lit.pick_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, frame.Presses { count: 0 })
     pp = lit.pick_pixel(lit.Draw { lift: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, lit.Cut { on: 0 },
                         lit.Wounds { count: 0 }, frame.Eye { far: 0.0 }, Texture { image: null })
     if !gpu.link(pv, pp) {
@@ -3621,6 +3826,7 @@ render_pick_pass(r: *GLRenderer, view_projection: *Mat4, light: *Light, cam: *Ca
     // The programs have not had this frame's uniforms.
     slots_for(r, program).frame_stamp = 0 - 1
     if crowd_program != 0 { slots_for(r, crowd_program).frame_stamp = 0 - 1 }
+    forget_hook_pick_stamps(r)
 
     count = list.size(r.models)
     pass = 0
@@ -3683,6 +3889,11 @@ render_pick_model(r: *GLRenderer, m: *Model, view_projection: *Mat4, light: *Lig
     }
     if core.shader_valid(&m.shader) && m.shader.kind == core.SHADER_WATER { return }
     if m.is_instanced && core.model_instance_points(m) { return }
+    hooked = null as *GLHookPrograms
+    if !is_crowd {
+        hooked = hook_programs_of(r, m)
+        if hooked != null && hooked.pick != 0 { program = hooked.pick }
+    }
 
     core.model_sync_transform(m)
     if m.skeleton != null && !is_crowd { skin.skeleton_fit(m.skeleton as *Skeleton, m) }
@@ -3705,6 +3916,7 @@ render_pick_model(r: *GLRenderer, m: *Model, view_projection: *Mat4, light: *Lig
     send_wounds(slots.wound_count, slots.wound_data, slots.wound_layers, slots.wound_core, m)
     gl_uniform_int(slots.pick_id, m.id)
     if is_crowd { pick_crowd_values(r, m, view_projection, cam) }
+    if program != scene_program && !is_crowd { hook_values(r, program, m) }
     gl_vao_bind(m.vao)
     r.prepassed_draw = !transparent_pass && m.prepass_stamp == r.frame_stamp
 
@@ -4568,7 +4780,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
 
     // The scene's shaders are ae3d.shaders.lit's quoted ones, written as
     // OpenGL's GLSL from the trees the Vulkan backend's SPIR-V was made from.
-    lv = lit.lit_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, Texture { image: null })
+    lv = lit.lit_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, frame.Presses { count: 0 }, Texture { image: null })
     lp = lit_pixel_blank()
     if !gpu.link(lv, lp) {
         println("ae3d: default program failed: ${gpu.last_error()}")
@@ -4593,7 +4805,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
     lit_program(r.crowd_program)
     slots_for(r, r.crowd_program)
 
-    dv = lit.lit_depth_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, Texture { image: null })
+    dv = lit.lit_depth_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, frame.Presses { count: 0 }, Texture { image: null })
     dp = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 }, lit.DrawMaterial { alpha: 0.0 }, Texture { image: null })
     if !gpu.link(dv, dp) {
         println("ae3d: depth program failed: ${gpu.last_error()}")
@@ -4978,6 +5190,7 @@ renderer_add_model(r: *GLRenderer, m: *Model) {
             gl_setup_instance_phase(m.instances, m.instance_phase_vbo)
             m.instance_phases_updated = false
         }
+        sync_data(m)
     }
 
     gl_vao_bind(0)
@@ -5072,6 +5285,7 @@ extra_mesh_vao(m: *Model, mesh: ptr, vbo: int, ebo: int) -> int {
                 glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_phase_vbo as uint32)
                 attrib_per_instance(11, 1, 4, 0)
             }
+            data_attrib(m, 0)
         }
     }
     gl_vao_bind(0)
@@ -5298,6 +5512,10 @@ renderer_remove_model(r: *GLRenderer, m: *Model) {
     if m.instance_phase_vbo != 0 {
         gl_buffer_delete(m.instance_phase_vbo)
         m.instance_phase_vbo = 0
+    }
+    if m.instance_data_vbo != 0 {
+        gl_buffer_delete(m.instance_data_vbo)
+        m.instance_data_vbo = 0
     }
     if m.depth_proxy_vao != 0 { gl_vao_delete(m.depth_proxy_vao) ; m.depth_proxy_vao = 0 }
     free_extra_meshes(r, m)
@@ -5793,8 +6011,11 @@ crowd_sphere(m: *Model) -> Vec4 {
 // lamp in reach every frame.
 moves_itself(r: *GLRenderer, m: *Model) -> bool {
     if m.skeleton != null { return true }
-    // A model in the wind moves every frame it blows (#1142).
-    if core.model_sways(m) { return true }
+    // A model in the wind moves every frame it blows (#1142), and one the
+    // pushers bend any frame they come near it (docs/pushers.md).
+    if core.model_bends(m) { return true }
+    // A vertex hook may move it by its captures any frame (docs/lit-hooks.md).
+    if core.model_has_lit_hooks(m) { return true }
     return m.is_instanced && (m.instances_updated || m.instances_changed == r.frames)
 }
 
@@ -5804,34 +6025,64 @@ const LAYER_ALL = 0
 const LAYER_STATIC = 1
 const LAYER_MOVING = 2
 
+// Where a casters' program (the scene's, or one with a program's own
+// vertex hook in, GLHookPrograms) reads what a caster's draw sets.
+struct CasterSlots {
+    program: int
+    model: int
+    instanced: int
+    points: int
+    billboard: int
+    skinned: int
+    skin: SkinSlots
+    clip: ClipSlots
+    wound_count: int
+    wound_data: int
+    wound_layers: int
+    wound_core: int
+    cutout: int
+    sway: int
+    sway_params: int
+    meadow: MeadowSlots
+}
+
+// The casters' program `program` in use for a tile drawn with `space` as
+// the light's matrix: what is the tile's sent, and where each caster's
+// values go.
+caster_slots(r: *GLRenderer, program: int, cam: *Camera, space: *Mat4) -> CasterSlots {
+    use_program(r, program)
+    gl_uniform_vec3(gl_uniform_location(program, "viewPos"), cam.position.x, cam.position.y, cam.position.z)
+    send_wind(gl_uniform_location(program, "windField"), gl_uniform_location(program, "windClock"),
+              gl_uniform_location(program, "windDrift"))
+    send_pushers(program)
+    gl_uniform_int(gl_uniform_location(program, "textureSampler"), 0)
+    gl_uniform_mat4(gl_uniform_location(program, "lightSpaceMatrix"), space)
+    return CasterSlots {
+        program: program,
+        model: gl_uniform_location(program, "model"),
+        instanced: gl_uniform_location(program, "isInstanced"),
+        points: gl_uniform_location(program, "instancePoints"),
+        billboard: gl_uniform_location(program, "instanceBillboard"),
+        skinned: gl_uniform_location(program, "isSkinned"),
+        skin: skin_slots_of(program),
+        clip: clip_slots_of(program),
+        wound_count: gl_uniform_location(program, "woundCount"),
+        wound_data: gl_uniform_location(program, "woundData"),
+        wound_layers: gl_uniform_location(program, "woundLayers"),
+        wound_core: gl_uniform_location(program, "woundCore"),
+        cutout: gl_uniform_location(program, "materialCutout"),
+        sway: gl_uniform_location(program, "swayMode"),
+        sway_params: gl_uniform_location(program, "swayParams"),
+        meadow: meadow_slots_of(program)
+    }
+}
+
 // Every gathered caster of `layer` that reaches the tile (reaches_tile),
 // drawn with `space` as the light's matrix, and the crowds but in a static
 // layer.
 draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: int, layer: int) {
     identity = core.mat4_ident()
-    use_program(r, r.shadow_program)
-    space_slot = gl_uniform_location(r.shadow_program, "lightSpaceMatrix")
-    model_slot = gl_uniform_location(r.shadow_program, "model")
-    instanced_slot = gl_uniform_location(r.shadow_program, "isInstanced")
-    points_slot = gl_uniform_location(r.shadow_program, "instancePoints")
-    billboard_slot = gl_uniform_location(r.shadow_program, "instanceBillboard")
-    view_pos_slot = gl_uniform_location(r.shadow_program, "viewPos")
-    gl_uniform_vec3(view_pos_slot, cam.position.x, cam.position.y, cam.position.z)
-    skinned_slot = gl_uniform_location(r.shadow_program, "isSkinned")
-    skin_slots = skin_slots_of(r.shadow_program)
-    clip_slots = clip_slots_of(r.shadow_program)
-    wound_count_slot = gl_uniform_location(r.shadow_program, "woundCount")
-    wound_data_slot = gl_uniform_location(r.shadow_program, "woundData")
-    wound_layers_slot = gl_uniform_location(r.shadow_program, "woundLayers")
-    wound_core_slot = gl_uniform_location(r.shadow_program, "woundCore")
-    cutout_slot = gl_uniform_location(r.shadow_program, "materialCutout")
-    sway_slot = gl_uniform_location(r.shadow_program, "swayMode")
-    sway_params_slot = gl_uniform_location(r.shadow_program, "swayParams")
-    meadow_slots = meadow_slots_of(r.shadow_program)
-    send_wind(gl_uniform_location(r.shadow_program, "windField"), gl_uniform_location(r.shadow_program, "windClock"),
-              gl_uniform_location(r.shadow_program, "windDrift"))
-    gl_uniform_int(gl_uniform_location(r.shadow_program, "textureSampler"), 0)
-    gl_uniform_mat4(space_slot, space)
+    cs = caster_slots(r, r.shadow_program, cam, space)
 
     i = 0
     while i < list.size(r.shadow_singles) {
@@ -5846,16 +6097,24 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
         // or since the model was added with none -- was drawn from a
         // buffer that did not hold it yet.
         if m.is_instanced && core.model_instance_count(m) <= 0 { continue }
+        // A model with its own vertex hook casts through the casters'
+        // program with it in (model_set_lit_hooks); the rest through the
+        // scene's.
+        want = r.shadow_program
+        hooked = hook_programs_of(r, m)
+        if hooked != null && hooked.shadow != 0 { want = hooked.shadow }
+        if want != cs.program { cs = caster_slots(r, want, cam, space) }
+        if hooked != null && want == hooked.shadow { hook_values(r, want, m) }
         instanced = 0
         if m.is_instanced {
             instanced = 1
             sync_instances(r, m)
         }
-        gl_uniform_int(instanced_slot, instanced)
+        gl_uniform_int(cs.instanced, instanced)
         points = 0
         if instanced == 1 && geometry.inst_is_points(m.instances) == 1 { points = 1 }
-        gl_uniform_int(points_slot, points)
-        gl_uniform_int(billboard_slot, points * m.billboard)
+        gl_uniform_int(cs.points, points)
+        gl_uniform_int(cs.billboard, points * m.billboard)
         // The same rule as set_model_matrix: an instanced model's
         // transform is already in every instance, so the model matrix
         // goes as the identity or the scale and the rotation are
@@ -5864,20 +6123,35 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
         // A point stream has the model's frame here instead.
         if points == 1 {
             placed = point_frame(m)
-            gl_uniform_mat4(model_slot, &placed)
+            gl_uniform_mat4(cs.model, &placed)
         } else if instanced == 1 {
-            gl_uniform_mat4(model_slot, &identity)
+            gl_uniform_mat4(cs.model, &identity)
         } else {
-            gl_uniform_mat4(model_slot, &m.model_matrix)
+            gl_uniform_mat4(cs.model, &m.model_matrix)
         }
-        pose_depth(r, skinned_slot, skin_slots, m)
-        send_clip(clip_slots, m)
-        send_wounds(wound_count_slot, wound_data_slot, wound_layers_slot, wound_core_slot, m)
-        send_sway(sway_slot, sway_params_slot, m)
-        send_meadow(meadow_slots, m)
+        pose_depth(r, cs.skinned, cs.skin, m)
+        send_clip(cs.clip, m)
+        send_wounds(cs.wound_count, cs.wound_data, cs.wound_layers, cs.wound_core, m)
+        send_sway(cs.sway, cs.sway_params, m)
+        send_meadow(cs.meadow, m)
         gl_vao_bind(depth_vao(m))
-        cast_depth(r, m, instanced, mode, a, b, cutout_slot)
+        cast_depth(r, m, instanced, mode, a, b, cs.cutout)
     }
+    if cs.program != r.shadow_program { cs = caster_slots(r, r.shadow_program, cam, space) }
+    model_slot = cs.model
+    instanced_slot = cs.instanced
+    points_slot = cs.points
+    skinned_slot = cs.skinned
+    skin_slots = cs.skin
+    clip_slots = cs.clip
+    wound_count_slot = cs.wound_count
+    wound_data_slot = cs.wound_data
+    wound_layers_slot = cs.wound_layers
+    wound_core_slot = cs.wound_core
+    cutout_slot = cs.cutout
+    sway_slot = cs.sway
+    sway_params_slot = cs.sway_params
+    meadow_slots = cs.meadow
 
     i = 0
     while layer != LAYER_MOVING && i < r.shadow_batch_count {
@@ -6585,11 +6859,17 @@ overlay_ready(r: *GLRenderer) -> bool {
     r.overlay_vbo = gl_buffer_create()
     gl_vao_bind(r.overlay_vao)
     glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, r.overlay_vbo as uint32)
-    // Pixel, atlas place, colour, threshold: hud.VERTEX_FLOATS floats.
+    // Pixel, atlas place, colour, threshold, then a shape's measures, its
+    // second colour, the clip and the feather: hud.VERTEX_FLOATS floats.
     attrib(0, 2, hud.VERTEX_BYTES, 0)
     attrib(1, 2, hud.VERTEX_BYTES, 8)
     attrib(2, 4, hud.VERTEX_BYTES, 16)
     attrib(3, 1, hud.VERTEX_BYTES, 32)
+    attrib(4, 4, hud.VERTEX_BYTES, 36)
+    attrib(5, 4, hud.VERTEX_BYTES, 52)
+    attrib(6, 4, hud.VERTEX_BYTES, 68)
+    attrib(7, 4, hud.VERTEX_BYTES, 84)
+    attrib(8, 1, hud.VERTEX_BYTES, 100)
     gl_vao_bind(0)
     return true
 }
@@ -7850,6 +8130,8 @@ batchable(r: *GLRenderer, m: *Model) -> bool {
     if core.model_group_count(m) > 0 { return false }
     if core.model_uniform_count(m) > 0 { return false }
     if core.shader_valid(&m.shader) { return false }
+    // Hooked lit shaders are the model's own (model_set_lit_hooks).
+    if core.model_has_lit_hooks(m) { return false }
     return core.surface_blend(m, m.material) == core.BLEND_OPAQUE
 }
 
@@ -8246,6 +8528,7 @@ prepass_start(r: *GLRenderer, view_projection: *Mat4, at: *PrepassSlots) {
     gl_uniform_int(gl_uniform_location(program, "textureSampler"), 0)
     send_wind(gl_uniform_location(program, "windField"), gl_uniform_location(program, "windClock"),
               gl_uniform_location(program, "windDrift"))
+    send_pushers(program)
     at.model = gl_uniform_location(program, "model")
     at.instanced = gl_uniform_location(program, "isInstanced")
     at.cutout = gl_uniform_location(program, "materialCutout")
@@ -8397,6 +8680,9 @@ prepass_draw(r: *GLRenderer, m: *Model, instanced: int, indices: int, byte_offse
 // drawn through the scene's own program, and nothing about it that the
 // casters' program would draw otherwise than its lit draw.
 cutout_prepassable(r: *GLRenderer, m: *Model) -> bool {
+    // A hooked model's depth is its hooked program's: it writes its own in
+    // its lit draw, as before the prepass.
+    if core.model_has_lit_hooks(m) { return false }
     if m != null && m.visible && m.vao != 0 && m.meadow != null { return (m.meadow as *Meadow).prepass }
     if m == null || !m.visible || m.vao == 0 || !cut_anywhere(m) { return false }
     if !model_in_pass(m, false) { return false }
@@ -8613,6 +8899,13 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
         }
         if m.shader.program != 0 { program = m.shader.program }
     }
+    // A program's own lit hooks (model_set_lit_hooks): the scene's program
+    // with them in, where the model draws through the scene's.
+    hooked = null as *GLHookPrograms
+    if program == r.default_program {
+        hooked = hook_programs_of(r, m)
+        if hooked != null { program = hooked.lit }
+    }
 
     slots = slots_for(r, program)
     use_program(r, program)
@@ -8621,6 +8914,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
         if is_crowd { crowd_eye(r, view_projection, cam) }
         slots.frame_stamp = r.frame_stamp
     }
+    if hooked != null { hook_values(r, program, m) }
     bind_shadow_map(r, slots)
     bind_scene_depth(r, slots, cam)
     set_model_matrix(slots, m)
@@ -8762,6 +9056,7 @@ set_frame_uniforms(r: *GLRenderer, slots: *ProgramSlots, view_projection: *Mat4,
     gl_uniform_float(slots.view_distance, core.camera_far(cam))
     gl_uniform_float(slots.caustics_time, r.scene_time)
     send_wind(slots.wind_field, slots.wind_clock, slots.wind_drift)
+    send_pushers(slots.program)
     // The ground-scale cloud shadows the wind carries (#1127).
     gl_uniform_vec4(slots.cloud_shadow, core.cloud_shadow_scale(), core.cloud_shadow_cover(), core.cloud_shadow_softness(),
                     core.cloud_shadow_strength())
@@ -9076,12 +9371,34 @@ set_model_matrix(slots: *ProgramSlots, m: *Model) {
 // program keeps a uniform's value for the next draw, so every draw sends
 // its own, none for a model that stands still (or `m` null).
 send_sway(mode_slot: int, params_slot: int, m: *Model) {
+    // A pushable model (docs/pushers.md) sends its params whether it sways
+    // or not; one that is neither leaves them, and the push, at nothing.
+    if m != null && m.push_response > 0.0 {
+        gl_uniform_int(mode_slot, m.sway_mode)
+        gl_uniform_vec4(params_slot, m.sway_stiffness, m.sway_height, m.push_response, m.push_height)
+        return
+    }
     if m == null || m.sway_mode == core.SWAY_NONE {
         gl_uniform_int(mode_slot, core.SWAY_NONE)
+        gl_uniform_vec4(params_slot, 0.0, 0.0, 0.0, 0.0)
         return
     }
     gl_uniform_int(mode_slot, m.sway_mode)
     gl_uniform_vec4(params_slot, m.sway_stiffness, m.sway_height, 0.0, 0.0)
+}
+
+// The pushers' presses this frame (docs/pushers.md) into the program
+// `program`: once a frame for each program that draws what they bend, as
+// the wind is.
+send_pushers(program: int) {
+    if program == 0 { return }
+    presses = core.pushers_drawn()
+    gl_uniform_int(gl_uniform_location(program, "pusherCount"), presses)
+    if presses <= 0 { return }
+    at = gl_uniform_location(program, "pushers")
+    if at >= 0 { glapi.glUniform4fv(at, presses, core.pushers_at()) }
+    motion = gl_uniform_location(program, "pusherMotion")
+    if motion >= 0 { glapi.glUniform4fv(motion, presses, core.pushers_motion()) }
 }
 
 // The wind's field (#1142) into the program whose uniforms these are: once
@@ -10804,11 +11121,22 @@ quoted_uniforms(program: int, s: *GpuShader) {
 // The same from `block`, the shader's captures as gpu.params_write wrote
 // them (a program's queued draw's, as they were when it was queued).
 quoted_uniforms_of(program: int, s: *GpuShader, block: ptr) {
+    quoted_values_of(program, s, block, "")
+    k = 0
+    while k < gpu.samplers_count(s) {
+        gl_uniform_int(gl_uniform_location(program, gpu.samplers_name(s, k)), k)
+        k = k + 1
+    }
+}
+
+// The values alone, each uniform named `prefix` then the capture's name: a
+// hook's in a lit program (hook_values).
+quoted_values_of(program: int, s: *GpuShader, block: ptr, prefix: string) {
     // A value at a time: a captured struct's members each by its own name
     // (haze.column[2]).
     k = 0
     while k < gpu.uniforms_count(s) {
-        loc = gl_uniform_location(program, gpu.uniforms_name(s, k))
+        loc = gl_uniform_location(program, "${prefix}${gpu.uniforms_name(s, k)}")
         t = gpu.uniforms_type(s, k)
         at = block + gpu.uniforms_offset(s, k)
         f = at as f32[]
@@ -10825,11 +11153,6 @@ quoted_uniforms_of(program: int, s: *GpuShader, block: ptr) {
         } else {
             gl_uniform_int(loc, (at as int[])[0])
         }
-        k = k + 1
-    }
-    k = 0
-    while k < gpu.samplers_count(s) {
-        gl_uniform_int(gl_uniform_location(program, gpu.samplers_name(s, k)), k)
         k = k + 1
     }
 }
@@ -10941,6 +11264,10 @@ renderer_cleanup(r: *GLRenderer) {
             if m.instance_phase_vbo != 0 {
                 gl_buffer_delete(m.instance_phase_vbo)
                 m.instance_phase_vbo = 0
+            }
+            if m.instance_data_vbo != 0 {
+                gl_buffer_delete(m.instance_data_vbo)
+                m.instance_data_vbo = 0
             }
             if m.depth_proxy_vao != 0 { gl_vao_delete(m.depth_proxy_vao) ; m.depth_proxy_vao = 0 }
             gl_morph_release(m)

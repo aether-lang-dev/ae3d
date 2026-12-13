@@ -37,7 +37,7 @@ exports (
     mesh_upload, mesh_upload_as, mesh_upload_shared, mesh_free, mesh_shared, blas_address, uploads, shares, live, slots,
     in_range, drawable, vertex_buffer, index_buffer, index_count, vertex_count, skin_buffer, skinned, jointed, points,
     vertex_address, index_address, STRIDE,
-    upload_instances, update_instances, clear, frame_begun, retired, ring_size
+    upload_instances, update_instances, clear, frame_begun, retired, ring_size, data_offset, zeros, copies
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -495,6 +495,12 @@ struct VKMeshSlot {
     ring_size: int
     streaming: bool
     points: bool
+    // An instance stream with data of the program's own
+    // (geometry.inst_data): its byte offset in the buffer, after the
+    // records, which a hooked pipeline's binding 3 reads (vkpipes); -1 for
+    // none.
+    data_at: int
+    copies: int                      // the instances it was last packed with
 }
 
 const FRAMES = 2
@@ -761,6 +767,10 @@ clear() {
     if g_slots != null { free(g_slots) }
     g_slots = null
     g_slot_capacity = 0
+    retire(g_zeros, g_zeros_memory, false)
+    g_zeros = null
+    g_zeros_memory = null
+    g_zeros_count = 0
     destroy_retired(true)
     forget(true)
 }
@@ -778,6 +788,8 @@ struct InstancePack {
     alphas: ptr                    // f32[]: each instance's opacity, or null (#1390)
     has_colours: bool
     order: ptr                     // int[]: the copy at each place, or null for the stream's own order
+    data: ptr                      // f32[]: each instance's four numbers, or null
+    data_out: ptr                  // where they go, four floats a place, after the records
 }
 
 pack_block(begin: int, end: int, worker: int, context: ptr) {
@@ -810,22 +822,83 @@ pack_block(begin: int, end: int, worker: int, context: ptr) {
         } else if job.alphas != null {
             out[o + 19] = al[src]
         }
+        if job.data != null { memcpy(job.data_out + i * 16, job.data + src * 16, 16 as long) }
         i = i + 1
     }
 }
 
 // Eighty bytes an instance into `packed`: forty megabytes a frame for half
-// a million figures, which is a memory copy worth every core.
+// a million figures, which is a memory copy worth every core. A stream with
+// data of the program's own has it after the records, sixteen bytes an
+// instance in the same order (packed_bytes).
 pack_into(packed: @keep ptr, instances: ptr, count: int) {
     job = InstancePack { packed: packed, matrices: geometry.inst_matrix_data(instances),
                          colours: geometry.inst_color_data(instances), phases: null, alphas: null,
-                         has_colours: geometry.inst_has_colors(instances) == 1, order: null }
+                         has_colours: geometry.inst_has_colors(instances) == 1, order: null,
+                         data: geometry.inst_data(instances), data_out: packed + count * 80 }
     // A still stream in clusters is sent in their order (geometry.inst_cluster).
     clusters = geometry.inst_clusters(instances)
     if clusters != null && clusters.count == count { job.order = clusters.order }
     if geometry.inst_has_phases(instances) == 1 { job.phases = geometry.inst_phase_data(instances) }
     if geometry.inst_has_alphas(instances) == 1 { job.alphas = geometry.inst_alpha_data(instances) }
     jobs.parallel_for(pack_block, count, 8192, (&job) as ptr)
+}
+
+// The bytes a stream of `count` packs into: its records, and its data after
+// them where it has any.
+packed_bytes(instances: ptr, count: int) -> int {
+    if geometry.inst_data(instances) != null { return count * 96 }
+    return count * 80
+}
+
+// Where a stream's data starts in its buffer, -1 for a stream with none.
+data_offset(handle: int) -> int {
+    if !in_range(handle) { return 0 - 1 }
+    return slot_at(handle).data_at
+}
+
+// How many instances a stream was last packed with.
+copies(handle: int) -> int {
+    if !in_range(handle) { return 0 }
+    return slot_at(handle).copies
+}
+
+fn data_at_of(instances: ptr, count: int) -> int {
+    if geometry.inst_data(instances) != null { return count * 80 }
+    return 0 - 1
+}
+
+// A buffer of zeros of at least `count` instances' data (sixteen bytes
+// each, at least one): what a hooked draw of a stream with no data, or of
+// no stream, reads at binding 3. Grown as needed, the old one retired.
+var g_zeros: ptr = null
+var g_zeros_memory: ptr = null
+var g_zeros_count = 0
+
+zeros(count: int) -> ptr {
+    want = count
+    if want < 1 { want = 1 }
+    if g_zeros != null && g_zeros_count >= want { return g_zeros }
+    if g_zeros_count * 2 > want { want = g_zeros_count * 2 }
+    if want < 256 { want = 256 }
+    host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+    made = vkhost.buffer_of(want * 16, vk.BUFFER_USAGE_VERTEX_BUFFER_BIT, host)
+    if made.buffer == null { return g_zeros }
+    cell = calloc(1, 8)
+    if vk.vkMapMemory(vkhost.device(), made.memory, 0, want * 16, 0, cell) != vk.SUCCESS {
+        free(cell)
+        retire(made.buffer, made.memory, false)
+        return g_zeros
+    }
+    mapped = (cell as ptr[])[0]
+    free(cell)
+    memset(mapped, 0, (want * 16) as long)
+    vk.vkUnmapMemory(vkhost.device(), made.memory)
+    retire(g_zeros, g_zeros_memory, false)
+    g_zeros = made.buffer
+    g_zeros_memory = made.memory
+    g_zeros_count = want
+    return g_zeros
 }
 
 // An instance stream on the device, its first upload: a device-local
@@ -847,13 +920,14 @@ upload_instances(instances: ptr) -> int {
     if is_points {
         made = vkhost.upload(data, count * geometry.POINT_FLOATS * 4, vk.BUFFER_USAGE_VERTEX_BUFFER_BIT)
     } else {
-        packed = calloc(count * 20, 4)
+        bytes = packed_bytes(instances, count)
+        packed = calloc(bytes, 1)
         if packed == null {
             vkdevice.fail("out of memory")
             return 0
         }
         pack_into(packed, instances, count)
-        made = vkhost.upload(packed, count * 80, instance_usage())
+        made = vkhost.upload(packed, bytes, instance_usage())
         free(packed)
     }
     if made.buffer == null { return 0 }
@@ -863,6 +937,9 @@ upload_instances(instances: ptr) -> int {
     s.points = is_points
     s.index_count = 0
     s.in_use = true
+    s.data_at = 0 - 1
+    s.copies = count
+    if !is_points { s.data_at = data_at_of(instances, count) }
     return handle
 }
 
@@ -939,10 +1016,14 @@ update_instances(handle: int, instances: ptr, frame: int) -> bool {
         memcpy((s.ring_mapped as ptr[])[frame], points_data, bytes as long)
         s.vertex_buffer = (s.ring as ptr[])[frame]
         s.points = true
+        s.data_at = 0 - 1
+        s.copies = count
         return true
     }
-    if !ensure_ring(s, count * 80) { return false }
+    if !ensure_ring(s, packed_bytes(instances, count)) { return false }
     pack_into((s.ring_mapped as ptr[])[frame], instances, count)
     s.vertex_buffer = (s.ring as ptr[])[frame]
+    s.data_at = data_at_of(instances, count)
+    s.copies = count
     return true
 }

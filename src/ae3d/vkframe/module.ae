@@ -69,18 +69,20 @@ import ae3d.shaders.sea (Water)
 import ae3d.shaders.lettering
 import ae3d.worldtext
 import ae3d.worldtext (WorldText, WorldRun)
-import ae3d.shaders.frame (Eye, KeyLight, Weather, Shadow, ShadowCascades, Grid, Probes, WorldState)
+import ae3d.shaders.frame (Eye, KeyLight, Weather, Shadow, ShadowCascades, Grid, Probes, WorldState, Presses)
 import ae3d.shaders.lit
 import ae3d.shaders.lit (Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin)
 import ae3d.shaders.throng
 import ae3d.shaders.throng (Throng)
 import ae3d.vkquote (VertexRing)
+import ae3d.vkhooks
+import ae3d.vkhooks (HookPipes)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, TextureArray, Floats, Vec4s, zero_mat4, splat4, AccelerationStructure)
 import std.io
 import ae3d.profiler
 import std.string
 
-exports (picture_update, 
+exports (picture_update, set_lit_hooks, clear_lit_hooks, frame_serial_now,
     set_first_instance,
     STAGE_MEASURE, STAGE_DRAW, STAGE_READ, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
@@ -1294,6 +1296,8 @@ shutdown() {
     g_identity_memory = null
     g_empty_skin_buffer = null
     g_empty_skin_memory = null
+    vkhooks.shutdown()
+    clear_lit_hooks()
     vkpipes.destroy()
     vkquote.pass_free(g_fxaa_pass as *QuotedPass)
     g_fxaa_pass = null
@@ -1851,10 +1855,67 @@ bind_set(set: @keep ptr, offset: int) {
                                vkdesc.scene_sets(g_frame, set), 1, g_dynamic)
 }
 
+// A program's lit hooks for the draws that follow (ae3d.vkhooks): their
+// pipelines, and the model's set 3 for this frame, until cleared. A draw
+// takes the hooked pipeline that stands for the one it chose, and binds the
+// set after the scene's three; one with none (a crowd's) is drawn as it was.
+var g_hook_pipes: ptr = null
+var g_hook_set: ptr = null
+
+set_lit_hooks(pipes: @keep ptr, set: @keep ptr) {
+    g_hook_pipes = pipes
+    g_hook_set = set
+}
+
+clear_lit_hooks() {
+    g_hook_pipes = null
+    g_hook_set = null
+}
+
+// The frame being recorded's serial, which a model's hook sets are
+// written for once.
+frame_serial_now() -> long { return g_frame_serial }
+
+fn with_hooks(pipeline: @keep ptr) -> ptr {
+    if g_hook_pipes == null || pipeline == null { return pipeline }
+    made = vkhooks.hooked(g_hook_pipes as *HookPipes, pipeline)
+    if made != null { return made }
+    return pipeline
+}
+
+// Set 3, after the draw's sets, for a draw through a hooked pipeline.
+fn bind_hook_set(pipeline: ptr) {
+    if g_hook_pipes == null || g_hook_set == null { return }
+    p = g_hook_pipes as *HookPipes
+    if !vkhooks.is_hooked(p, pipeline) { return }
+    (g_set_cell as ptr[])[0] = g_hook_set
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkhooks.layout_of(p), vkdesc.SCENE_SETS, 1,
+                               g_set_cell, 0, null)
+}
+
 bind_vertices(binding: int, buffer: @keep ptr) {
+    bind_vertices_at(binding, buffer, 0)
+}
+
+bind_vertices_at(binding: int, buffer: @keep ptr, offset: int) {
     (g_buffers as ptr[])[0] = buffer
-    (g_offsets as long[])[0] = 0
+    (g_offsets as long[])[0] = offset as long
     vk.vkCmdBindVertexBuffers(commands_now(), binding, 1, g_buffers, g_offsets)
+}
+
+// A draw through a hooked pipeline reads the instances' data of the
+// program's own at binding 3 (vkpipes.DATA_BINDING): the stream's, after
+// its records, or zeros for `reach` instances where it has none (or there
+// is no stream: one identity).
+fn bind_hook_data(pipeline: ptr, instances: int, reach: int) {
+    if g_hook_pipes == null || !vkhooks.is_hooked(g_hook_pipes as *HookPipes, pipeline) { return }
+    if vkmesh.in_range(instances) && vkmesh.drawable(instances) && vkmesh.data_offset(instances) >= 0 {
+        bind_vertices_at(vkpipes.DATA_BINDING, vkmesh.vertex_buffer(instances), vkmesh.data_offset(instances))
+        return
+    }
+    most = reach
+    if vkmesh.in_range(instances) && vkmesh.drawable(instances) && vkmesh.copies(instances) > most { most = vkmesh.copies(instances) }
+    bind_vertices_at(vkpipes.DATA_BINDING, vkmesh.zeros(most), 0)
 }
 
 identity_buffer() -> ptr { return g_identity_buffer }
@@ -1907,11 +1968,13 @@ draw_pipeline_range(pipeline: @keep ptr, handle: int, texture: int, instances: i
     if offset < 0 { return }
     set = set_now(tex)
     if set == null { return }
-    bind_pipeline(pipeline)
+    drawn = with_hooks(pipeline)
+    bind_pipeline(drawn)
     // The set is bound every draw because its dynamic offset moves every
     // draw; what is counted is the material behind it changing.
     if material_moved(tex) { g_set_binds = g_set_binds + 1 }
     bind_set(set, offset)
+    bind_hook_set(drawn)
     if !crowd_bound(pipeline) { return }
     bind_vertices(0, vkmesh.vertex_buffer(handle))
     count = instance_count
@@ -1927,6 +1990,7 @@ draw_pipeline_range(pipeline: @keep ptr, handle: int, texture: int, instances: i
     // A run of a clustered stream starts at its first place (set_first_instance).
     from = 0
     if count == instance_count && instance_count > 0 { from = g_first_instance }
+    bind_hook_data(drawn, instances, from + count)
     vk.vkCmdDrawIndexed(commands_now(), indices, count, first, 0, from)
     if !g_prepass_on { g_draw_calls = g_draw_calls + 1 }
 }
@@ -2395,13 +2459,18 @@ draw_indirect(handle: int, texture: int, instances: @keep ptr, draws: ptr, offse
     if at < 0 { return }
     set = set_now(tex)
     if set == null { return }
-    bind_pipeline(pipeline)
+    drawn = with_hooks(pipeline)
+    bind_pipeline(drawn)
     bind_set(set, at)
+    bind_hook_set(drawn)
     if !crowd_bound(pipeline) { return }
     bind_vertices(0, vkmesh.vertex_buffer(handle))
     bind_vertices(1, instances)
     skin = vkmesh.skin_buffer(handle)
     if skin != null { bind_vertices(2, skin) } else { bind_vertices(2, empty_skin_buffer()) }
+    // A tier's figures are on the device, by a count it holds: none of them
+    // has data (a crowd's pipelines are not hooked in any case).
+    bind_hook_data(drawn, 0, 65536)
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     vk.vkCmdDrawIndexedIndirect(commands_now(), draws, offset, 1, 20)
     if !g_prepass_on { g_draw_calls = g_draw_calls + 1 }
@@ -2425,9 +2494,11 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
     if set == null { return }
     cut_pipeline = pipeline_for(handle, false)
     if cut_pipeline == null { return }
-    bind_pipeline(cut_pipeline)
+    drawn = with_hooks(cut_pipeline)
+    bind_pipeline(drawn)
     if material_moved(tex) { g_set_binds = g_set_binds + 1 }
     bind_set(set, offset)
+    bind_hook_set(drawn)
     if !crowd_bound(cut_pipeline) { return }
     bind_vertices(0, vkmesh.vertex_buffer(handle))
     if vkmesh.in_range(instances) && vkmesh.drawable(instances) {
@@ -2437,6 +2508,7 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
     }
     skin = vkmesh.skin_buffer(handle)
     if skin != null { bind_vertices(2, skin) } else { bind_vertices(2, empty_skin_buffer()) }
+    bind_hook_data(drawn, instances, 1)
     vk.vkCmdBindIndexBuffer(commands_now(), indices, 0, vk.INDEX_TYPE_UINT32)
     most = vkdevice.max_draw_indirect()
     done = 0
@@ -5190,7 +5262,7 @@ run_dlss(source: int) -> int {
 // the one they were made from (vkquote.fresh). Their values are set through
 // the scene's blocks, not their cells, so the trees are dropped after.
 lit_fresh() {
-    vs = lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
+    vs = lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
     vkquote.fresh(vs, vkspirv.LIT_QUOTED_VERTEX_HASH)
     gpu.shader_free(vs)
     ps = lit.lit_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Surface { shadows: 0 }, Cut { on: 0 },
@@ -5215,26 +5287,26 @@ lit_fresh() {
                          TextureArray { image: null }, Vec4s { data: null })
     vkquote.fresh(rq, vkspirv.LIT_RQ_QUOTED_HASH)
     gpu.shader_free(rq)
-    pv = lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
+    pv = lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
     vkquote.fresh(pv, vkspirv.LIT_PLAIN_QUOTED_HASH)
     gpu.shader_free(pv)
-    dv = lit.lit_depth_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
+    dv = lit.lit_depth_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
     vkquote.fresh(dv, vkspirv.LIT_DEPTH_QUOTED_VERTEX_HASH)
     gpu.shader_free(dv)
     dp = lit.lit_depth_pixel(Cut { on: 0 }, Wounds { count: 0 }, DrawMaterial { alpha: 0.0 }, Texture { image: null })
     vkquote.fresh(dp, vkspirv.LIT_DEPTH_QUOTED_HASH)
     gpu.shader_free(dp)
-    dpv = lit.lit_depth_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Texture { image: null })
+    dpv = lit.lit_depth_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
     vkquote.fresh(dpv, vkspirv.LIT_DEPTH_PLAIN_QUOTED_HASH)
     gpu.shader_free(dpv)
-    kv = lit.pick_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 })
+    kv = lit.pick_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 })
     vkquote.fresh(kv, vkspirv.PICK_QUOTED_VERTEX_HASH)
     gpu.shader_free(kv)
     kp = lit.pick_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Cut { on: 0 }, Wounds { count: 0 }, Eye { far: 0.0 },
                         Texture { image: null })
     vkquote.fresh(kp, vkspirv.PICK_QUOTED_HASH)
     gpu.shader_free(kp)
-    kpv = lit.pick_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 })
+    kpv = lit.pick_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 })
     vkquote.fresh(kpv, vkspirv.PICK_PLAIN_QUOTED_HASH)
     gpu.shader_free(kpv)
 }

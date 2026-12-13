@@ -133,7 +133,7 @@ apps_part() {
 }
 # The suites the first shard's steps run again: the validation layer's, the
 # probes', and the determinism trail's.
-ONCE_SUITES="test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi
+ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
     test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view"
 in_tier() {   # in_tier <tier>...: whether this run covers any of them
     [ "$TIER" = all ] && return 0
@@ -153,7 +153,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
     test_net_sight test_net_udp test_net_anim test_fdlibm test_players test_agent test_agent_net
     test_jobs test_assets test_obj_cache test_image_decode test_gltf
     test_loader test_scene_io test_font test_determinism test_gmath
-    test_script"
+    test_script test_audio_dsp"
 # The suites that draw: each needs a window, a GL context or a Vulkan device,
 # and says SKIP where there is none. The macOS and Windows runners have none
 # (run 36919172954: these 61 skipped on macOS), so there each was built --
@@ -164,11 +164,11 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
-    test_crowd_ecs test_crowd_render test_crowd_render_scale
+    test_creatures test_wakes test_ribbons test_crowd_ecs test_crowd_render test_crowd_render_scale
     test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
-    test_hud_layout test_impostor test_instance_colours test_instance_positions test_interpolation
+    test_hud_layout test_hud_vector test_menu_scroll test_impostor test_instance_colours test_instance_positions test_interpolation
     test_instance_streams test_instances test_lamp_clusters
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_physics
@@ -257,6 +257,39 @@ in_pool() {
 
 build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     target="$(basename "$1" .ae)"
+    # Against the engine built once as a library (engine_library), where the
+    # suite can be: a second or so, where build.sh compiles the engine into
+    # it again. A suite that cannot be falls back to build.sh below, the
+    # library's attempt left in its .lib.log. What keeps a suite off it:
+    #   aephysics.* or contrib.* of its own: the library carries a copy of
+    #     each, and the suite would compile in another, two sets of state
+    #     with one handed the other's bodies or loader (the vehicle suites
+    #     died in the library's vehicle_step on the suite's aephysics world);
+    #   `// ci: optimised`: a suite timed against a budget, built as the
+    #     engine ships, its calls into the engine inlined;
+    #   a script it loads, which links the engine library build.sh makes;
+    #   ae3d.hudvg: its `draw` is a builder `with frame_new`, and the
+    #     declarations a library hands its programs drop the factory, so
+    #     the block began on a config map and hudvg.panel took the map for
+    #     its parent node (died in list_add_raw; Aether 0.983 and 0.984).
+    # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
+    # built while the suites that cannot use it are, which go first: a suite
+    # that can waits here for it, and builds from source if it did not build.
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1"; then
+        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
+    fi
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1" &&
+       [ "$(cut -d' ' -f1 "$AE3D_CI_LIB_DIR/state")" = built ]; then
+        lib_out="$PWD/build/$target"
+        lib_started=$SECONDS
+        if (cd "$AE3D_CI_LIB_DIR/consumer" && ae build --lib "$AE3D_CI_LIB_DIR" "$1" -o "$lib_out") \
+               >"$BUILD_DIR/$target.lib.log" 2>&1; then
+            cp "$BUILD_DIR/$target.lib.log" "$BUILD_DIR/$target.log"
+            echo "built: build/$target against libae3d ($((SECONDS - lib_started)) s)" >>"$BUILD_DIR/$target.log"
+            echo 0 >"$BUILD_DIR/$target.status"
+            return 0
+        fi
+    fi
     # A suite that times its own code against a budget, or an example whose
     # start-up builds its world on the CPU, says so and is built as the
     # engine ships; the rest take SUITE_CFLAGS (see the suites).
@@ -283,6 +316,7 @@ build_together() {   # build_together <source> [<source>...]
 build_costs() {
     cat "$BUILD_DIR"/*.log 2>/dev/null | awk -v wall="$1" -v jobs="$JOBS" '
         /^aetherc: from the cache$/ { cached++ }
+        /^built: .* against libae3d \([0-9]+ s\)$/ { lib++; libsecs += $(NF-1) }
         /^built: .*\(aetherc [0-9]+ s, cc [0-9]+ s, link [0-9]+ s\)$/ {
             n++; a += $(NF-7); c += $(NF-4); l += $(NF-1)
             name = $2; sub(/.*\//, "", name)
@@ -291,6 +325,7 @@ build_costs() {
         }
         END {
             if (n) printf "        built %d in %d s, %d at a time: aetherc %d s (%d from its cache), cc %d s, link %d s in all\n", n, wall, jobs, a, cached, c, l
+            if (lib) printf "        and %d against libae3d, %d s in all\n", lib, libsecs
         }' 2>"$BUILD_DIR/costs"
     if [ -s "$BUILD_DIR/costs" ]; then
         printf '        slowest:'
@@ -771,8 +806,139 @@ run_suite() {   # run_suite <name> <backends>
     fi
 }
 
+# The engine once, as one library its suites link (Aether 0.981's package
+# libraries, whose structs are named by module so two of a name can share
+# one), where build.sh compiles it into every suite again: about 92 of its
+# 160 modules a suite, 14 to 32 s each on macOS, against a second or so
+# linking. The library builds in about a minute. On Linux and macOS; the
+# Windows leg builds every suite from source as before, and so does a run
+# with AE3D_CI_LIB=0. A library that will not build is said, and the suites
+# build from source: slower, not wrong.
+#
+# What the library cannot carry yet -- a function that returns a tuple or
+# takes a slice or a distinct type -- is left out of what a suite sees, so a
+# suite that calls one does not build against it and falls back (build_one).
+# The consumer directory has the tests and examples a suite imports by path
+# but not src/, which would otherwise come first and compile the engine in.
+#
+# It builds in the background, beside the suites that cannot use it (build_one
+# takes those first): one aetherc and one cc over the whole engine, 297 s on a
+# four-core Linux runner, where the cores built nothing else while it did.
+# `state` in its directory says how it went once it has: `built <s> <left
+# out>` or `failed <s>`.
+AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^import ae3d\.hudvg|^// ci: optimised|build/scripts|script_open'
+engine_library_start() {
+    AE3D_CI_LIB_DIR=""
+    [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0
+    case "$(uname -s)" in
+        Linux)  lib_ext=so ;;
+        Darwin) lib_ext=dylib ;;
+        *)      return 0 ;;
+    esac
+    AE3D_CI_LIB_DIR="${TMPDIR:-/tmp}/ae3d_lib"
+    rm -rf "$AE3D_CI_LIB_DIR"
+    mkdir -p "$AE3D_CI_LIB_DIR/consumer"
+    engine_library "$AE3D_CI_LIB_DIR" "$lib_ext" &
+    lib_pid=$!
+}
+
+engine_library_said() {   # after the suites' builds: how the library went
+    [ -n "${AE3D_CI_LIB_DIR:-}" ] || return 0
+    wait "$lib_pid" 2>/dev/null || true
+    read -r lib_how lib_secs lib_left lib_from <"$AE3D_CI_LIB_DIR/state"
+    if [ "$lib_how" = built ] && [ "$lib_from" = cached ]; then
+        echo "        libae3d from the compile cache (nothing it is built from changed), $lib_left of its functions left out of it"
+    elif [ "$lib_how" = built ]; then
+        echo "        libae3d built in $lib_secs s beside them, $lib_left of its functions left out of it"
+    else
+        echo "        libae3d did not build ($lib_secs s); every suite built from source:"
+        grep -E "^error|error:" "$AE3D_CI_LIB_DIR/build.log" | head -5 | sed 's/^/          /'
+    fi
+}
+
+# The library from the last run, while nothing it is built from has changed:
+# kept under AE3D_AETHERC_CACHE (the workflow restores and saves that
+# directory with the compile cache), with a stamp that hashes every file
+# under src/ and deps/aephysics, path and content, the ae and aetherc it was
+# built by, and how. Built anew on every shard of every run, it was the
+# longest thing in a warm linux-3's build step: 361 s, where the 48 suites
+# that stayed on build.sh took 424 s from their own cache. A run whose change
+# touches the engine builds it once again, and stores it for the next.
+LIB_BUILD_ARGS="--emit=lib --package ae3d --shared-runtime --with=fs,net,os,extern --lib src"
+engine_library_stamp() {
+    if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
+    {
+        $lib_sum "$(command -v ae)" "$(command -v aetherc)" | cut -d' ' -f1
+        echo "$LIB_BUILD_ARGS"
+        find src deps/aephysics -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
+            tr '\n' '\0' | xargs -0 $lib_sum
+    } | $lib_sum | cut -d' ' -f1
+}
+
+engine_library() {   # engine_library <dir> <ext>
+    lib_dir="$1"
+    lib_file="libae3d.$2"
+    lib_started=$SECONDS
+    lib_cache=""
+    lib_from=built
+    if [ -n "${AE3D_AETHERC_CACHE:-}" ]; then
+        lib_cache="$AE3D_AETHERC_CACHE/libae3d"
+        lib_stamp="$(engine_library_stamp)"
+        if [ -f "$lib_cache/$lib_file" ] && [ -f "$lib_cache/stamp" ] &&
+           [ "$(cat "$lib_cache/stamp")" = "$lib_stamp" ] &&
+           cp "$lib_cache/$lib_file" "$lib_dir/$lib_file" &&
+           cp "$lib_cache/build.log" "$lib_dir/build.log"; then
+            lib_from=cached
+        fi
+    fi
+    if [ "$lib_from" = built ]; then
+        if ! ae build $LIB_BUILD_ARGS -o "$lib_dir/$lib_file" >"$lib_dir/build.log" 2>&1; then
+            echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
+            mv "$lib_dir/state.part" "$lib_dir/state"
+            return 0
+        fi
+        if [ -n "$lib_cache" ]; then
+            rm -rf "$lib_cache"
+            mkdir -p "$lib_cache"
+            cp "$lib_dir/$lib_file" "$lib_dir/build.log" "$lib_cache/" &&
+                printf '%s' "$lib_stamp" >"$lib_cache/stamp"
+        fi
+    fi
+    ln -s "$ROOT/tests" "$lib_dir/consumer/tests"
+    ln -s "$ROOT/examples" "$lib_dir/consumer/examples"
+    # -O0 as build.sh compiles a suite's own C (SUITE_CFLAGS); the engine in
+    # the library is optimised. At ae build's -O2, GCC's range analysis read
+    # test_engine_voice's sample buffers as possibly 2^64 bytes long
+    # (-Walloc-size-larger-than), and a warning fails a suite here.
+    cat >"$lib_dir/consumer/aether.toml" <<EOF
+[package]
+name = "ae3d-suites"
+
+[dependencies]
+"github.com/aether-lang-dev/aephysics" = "0.1.0"
+
+[patch]
+"github.com/aether-lang-dev/aephysics" = "$ROOT/deps/aephysics"
+
+[build]
+cflags = "-ffp-contract=off -O0"
+EOF
+    echo "built $((SECONDS - lib_started)) $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log") $lib_from" \
+        >"$lib_dir/state.part"
+    mv "$lib_dir/state.part" "$lib_dir/state"
+}
+
 step "test suites"
 SUITES="$(suite_sources)"
+engine_library_start
+export AE3D_CI_LIB_DIR AE3D_CI_LIB_OFF
+# Built in this order: the suites the library cannot take first, while it
+# builds, then the ones it can. Run in SUITES' order as before.
+SUITES_BUILT="$SUITES"
+if [ -n "$AE3D_CI_LIB_DIR" ]; then
+    SUITES_BUILT="$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" && echo "$s"; done)
+$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" || echo "$s"; done)"
+fi
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
     drawn="$(AE3D_CI_GPU=1 suite_sources | wc -l)"
     drawn=$((drawn - $(printf '%s\n' $SUITES | wc -l)))
@@ -783,8 +949,9 @@ fi
 # time but for the few marked `// ci: optimised` (#511). test_motion's
 # compiles in 4 s for 16, and runs in the same 5.4 s.
 export SUITE_CFLAGS=-O0
-build_together $SUITES
-unset SUITE_CFLAGS
+build_together $SUITES_BUILT
+engine_library_said
+unset SUITE_CFLAGS AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/runs"
 runs_started=$SECONDS
 for suite in $SUITES; do
@@ -833,7 +1000,7 @@ step "Vulkan under the validation layer, synchronization included"
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
+for name in test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
     reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"

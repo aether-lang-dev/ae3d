@@ -2,7 +2,10 @@
 
 `ae3d.audio` puts sound in the world (#415): sources on game objects, a
 listener on the camera, four buses, over `std.audio`'s mixer (miniaudio,
-vendored in Aether's standard library).
+vendored in Aether's standard library). Sound made as it is heard --
+oscillators, filters, envelopes, effects -- is `ae3d.synth`'s
+([audio-dsp.md](audio-dsp.md)), fed to the device through a stream source
+here.
 
 ```aether
 audio.attach(e)                                    // once, beside physics.attach

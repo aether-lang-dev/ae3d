@@ -1,0 +1,521 @@
+// ae3d.steer -- the arithmetic of steering (docs/creatures.md): Craig
+// Reynolds' behaviours ("Steering Behaviors For Autonomous Characters",
+// GDC 1999) as plain functions of a place and a velocity, a neighbour grid
+// over a spatial hash, and a seeded random stream, for ae3d.creatures and
+// for any game that wants one behaviour without a flock.
+//
+//     f = steer.seek(p, v, target, 4.0)                   // toward a point at full speed
+//     f = steer.arrive(p, v, target, 4.0, 3.0)            // slowing over the last 3 m, stopping on it
+//     f = steer.flee(p, v, threat, 4.0, 8.0)              // away, the harder the nearer, nothing past 8 m
+//     f = steer.pursue(p, v, them, their_v, 4.0, 2.0)     // where they will be, looked ahead at most 2 s
+//     v = steer.truncate(v_plus_f_dt, 4.0)
+//
+// Every behaviour returns a steering force -- the velocity it wants less the
+// velocity there is -- so a mover sums the ones it weighs, truncates the sum
+// to its strength and adds it over the step, as Reynolds' vehicle does.
+// Nothing here keeps state or reads a clock: the same arguments give the
+// same force to the bit, on every machine (the trigonometry is fdlibm's).
+//
+// The grid (grid_new, grid_build, grid_near): the places of a crowd binned
+// by a counting sort into cells of the ground plane (x, z), the cells
+// hashed into a power-of-two table so a crowd can range anywhere, packed
+// cell by cell as ae3d.horde packs its own (a CSR layout), and asked for
+// everything within a distance of a point -- in three dimensions, the
+// height read from the packed places -- in a fixed order: the cells row by
+// row, each cell's in the order they were given. Two cells that hash to the
+// same bucket are walked once. ae3d.horde's grid is the one to push half a
+// million walkers apart; this one answers "who is near" for sums the horde
+// does not make (their mean heading, their middle) and keeps every
+// neighbour, not a cell's first few.
+import std.heap
+import ae3d.core
+import ae3d.fdlibm
+
+exports (
+    SteerGrid, SteerRng, ARRIVE_TIME,
+    rng_new, rng_seed, rng_next, rng_float, rng_range, rng_signed,
+    truncate, clamp_speed, seek, flee, arrive, pursue, evade, wander_force,
+    separation, alignment, cohesion, boundary, avoid_sphere, altitude,
+    yaw_of, pitch_of, turn_toward, wrap_angle,
+    grid_new, grid_free, grid_build, grid_near, grid_count, grid_cell, grid_buckets
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+
+const PI = 3.14159265358979324
+const TAU = 6.28318530717958648
+const EPSILON = 0.000000001
+const ARRIVE_TIME = 0.25           // seconds arrive asks its change over
+
+// --- a seeded stream ----------------------------------------------------------------------------
+
+// A 64-bit linear congruential stream (Knuth's MMIX constants), its top 31
+// bits a draw: the same seed, the same draws on every machine.
+struct SteerRng {
+    state: long
+}
+
+rng_new(seed: long) -> *SteerRng {
+    r = heap.new(SteerRng)
+    rng_seed(r, seed)
+    return r
+}
+
+rng_seed(r: *SteerRng, seed: long) {
+    r.state = seed * (6364136223846793005 as long) + (1442695040888963407 as long)
+    _n = rng_next(r)
+}
+
+rng_next(r: *SteerRng) -> int {
+    r.state = r.state * (6364136223846793005 as long) + (1442695040888963407 as long)
+    return ((r.state >> (33 as long)) & (2147483647 as long)) as int
+}
+
+// A draw in [0, 1).
+rng_float(r: *SteerRng) -> float { return (rng_next(r) as float) / 2147483648.0 }
+// A draw in [lo, hi).
+rng_range(r: *SteerRng, lo: float, hi: float) -> float { return lo + (hi - lo) * rng_float(r) }
+// A draw in [-1, 1).
+rng_signed(r: *SteerRng) -> float { return rng_float(r) * 2.0 - 1.0 }
+
+// --- small things ---------------------------------------------------------------------------------
+
+// `v` no longer than `most`.
+truncate(v: Vec3, most: float) -> Vec3 {
+    l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if l2 <= most * most { return v }
+    if most <= 0.0 { return core.vec3(0.0, 0.0, 0.0) }
+    s = most / sqrt(l2)
+    return core.vec3(v.x * s, v.y * s, v.z * s)
+}
+
+// `v` held between `least` and `most` metres a second; a velocity of
+// nothing raised to `least` along `facing` (a unit way, the one it faces).
+clamp_speed(v: Vec3, least: float, most: float, facing: Vec3) -> Vec3 {
+    l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if l2 > most * most && l2 > EPSILON {
+        s = most / sqrt(l2)
+        return core.vec3(v.x * s, v.y * s, v.z * s)
+    }
+    if least > 0.0 && l2 < least * least {
+        if l2 < EPSILON { return core.vec3(facing.x * least, facing.y * least, facing.z * least) }
+        s = least / sqrt(l2)
+        return core.vec3(v.x * s, v.y * s, v.z * s)
+    }
+    return v
+}
+
+// The unit way of `v`, or nothing.
+unit(v: Vec3) -> Vec3 {
+    l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if l2 < EPSILON { return core.vec3(0.0, 0.0, 0.0) }
+    s = 1.0 / sqrt(l2)
+    return core.vec3(v.x * s, v.y * s, v.z * s)
+}
+
+// The heading of a way on the ground, radians about +Y from +Z (glTF's
+// forward): +Z is 0, +X is a quarter turn.
+yaw_of(v: Vec3) -> float { return fdlibm.atan2(v.x, v.z) }
+
+// How far a way climbs, radians: positive up.
+pitch_of(v: Vec3) -> float {
+    h = sqrt(v.x * v.x + v.z * v.z)
+    return fdlibm.atan2(v.y, h)
+}
+
+// An angle brought into [-pi, pi].
+wrap_angle(a: float) -> float {
+    d = a
+    if d > PI || d < 0.0 - PI {
+        d = d - TAU * floor((d + PI) / TAU)
+    }
+    return d
+}
+
+// `from` turned toward `to` by at most `most` radians, the short way round.
+turn_toward(from: float, to: float, most: float) -> float {
+    d = wrap_angle(to - from)
+    if d > most { d = most }
+    if d < 0.0 - most { d = 0.0 - most }
+    return wrap_angle(from + d)
+}
+
+// --- the behaviours ---------------------------------------------------------------------------------
+
+// Toward `target` at full speed.
+seek(p: Vec3, v: Vec3, target: Vec3, max_speed: float) -> Vec3 {
+    want = unit(core.v3_sub(target, p))
+    return core.vec3(want.x * max_speed - v.x, want.y * max_speed - v.y, want.z * max_speed - v.z)
+}
+
+// Away from `threat` at full speed when nearer than `radius`, the force
+// scaled by how near (1 on it, 0 at the radius); nothing past it. A radius
+// of 0 or less: away from it wherever it is, at full force.
+flee(p: Vec3, v: Vec3, threat: Vec3, max_speed: float, radius: float) -> Vec3 {
+    away = core.v3_sub(p, threat)
+    d2 = core.v3_len_sq(away)
+    urgency = 1.0
+    if radius > 0.0 {
+        if d2 >= radius * radius { return core.vec3(0.0, 0.0, 0.0) }
+        urgency = 1.0 - sqrt(d2) / radius
+    }
+    want = unit(away)
+    if d2 < EPSILON { want = unit(v) }
+    return core.vec3((want.x * max_speed - v.x) * urgency, (want.y * max_speed - v.y) * urgency,
+                     (want.z * max_speed - v.z) * urgency)
+}
+
+// Toward `target`, slowing in proportion over the last `slow_radius`
+// metres, so it comes to rest on it rather than circling it. The change
+// is asked for over ARRIVE_TIME, not a second as the others ask theirs
+// (Millington's time to target): asked over a second, a mover slowing in
+// proportion is a spring too soft for its damping, and sails past its
+// mark and back (a walker at 1.4 m/s over 3 m went 0.21 m past); over a
+// quarter of one it settles on it without passing it.
+arrive(p: Vec3, v: Vec3, target: Vec3, max_speed: float, slow_radius: float) -> Vec3 {
+    to = core.v3_sub(target, p)
+    d = core.v3_len(to)
+    k = 1.0 / ARRIVE_TIME
+    if d < 0.0001 { return core.vec3((0.0 - v.x) * k, (0.0 - v.y) * k, (0.0 - v.z) * k) }
+    speed = max_speed
+    if slow_radius > 0.0 && d < slow_radius { speed = max_speed * d / slow_radius }
+    s = speed / d
+    return core.vec3((to.x * s - v.x) * k, (to.y * s - v.y) * k, (to.z * s - v.z) * k)
+}
+
+// Toward where a mover at `q` going `qv` will be: looked ahead the time it
+// takes to cover the distance at `max_speed`, at most `most_ahead` seconds.
+pursue(p: Vec3, v: Vec3, q: Vec3, qv: Vec3, max_speed: float, most_ahead: float) -> Vec3 {
+    return seek(p, v, predicted(p, q, qv, max_speed, most_ahead), max_speed)
+}
+
+// Away from where a mover at `q` going `qv` will be, inside `radius` of it
+// now (flee's urgency); nothing past it.
+evade(p: Vec3, v: Vec3, q: Vec3, qv: Vec3, max_speed: float, most_ahead: float, radius: float) -> Vec3 {
+    if radius > 0.0 && core.v3_len_sq(core.v3_sub(p, q)) >= radius * radius { return core.vec3(0.0, 0.0, 0.0) }
+    ahead = predicted(p, q, qv, max_speed, most_ahead)
+    f = flee(p, v, ahead, max_speed, 0.0)
+    if radius <= 0.0 { return f }
+    urgency = 1.0 - core.v3_len(core.v3_sub(p, q)) / radius
+    return core.v3_mul(f, urgency)
+}
+
+predicted(p: Vec3, q: Vec3, qv: Vec3, max_speed: float, most_ahead: float) -> Vec3 {
+    d = core.v3_len(core.v3_sub(q, p))
+    t = most_ahead
+    if max_speed > 0.0 && d / max_speed < t { t = d / max_speed }
+    if t < 0.0 { t = 0.0 }
+    return core.vec3(q.x + qv.x * t, q.y + qv.y * t, q.z + qv.z * t)
+}
+
+// Reynolds' wander: a point on a circle `radius` across, `distance` ahead
+// of the way it goes (`facing`, a unit way), at `angle` round it on the
+// ground and `lift` radians above it; the circle's point sought at full
+// speed. The caller moves the angles a little each step, so the way drifts.
+wander_force(p: Vec3, v: Vec3, facing: Vec3, angle: float, lift: float, distance: float, radius: float,
+             max_speed: float) -> Vec3 {
+    cl = fdlibm.cos(lift)
+    ox = fdlibm.sin(angle) * cl * radius
+    oy = fdlibm.sin(lift) * radius
+    oz = fdlibm.cos(angle) * cl * radius
+    target = core.vec3(p.x + facing.x * distance + ox, p.y + facing.y * distance + oy, p.z + facing.z * distance + oz)
+    return seek(p, v, target, max_speed)
+}
+
+// Apart from the neighbours: `push` is the sum over them of the unit way
+// from each to this one times (r - d) / r -- 1 touching, 0 at the radius --
+// so the force is full speed away when crowded and fades as they spread.
+separation(v: Vec3, push: Vec3, max_speed: float) -> Vec3 {
+    l = core.v3_len(push)
+    if l < EPSILON { return core.vec3(0.0, 0.0, 0.0) }
+    k = l
+    if k > 1.0 { k = 1.0 }
+    s = max_speed / l
+    return core.vec3((push.x * s - v.x) * k, (push.y * s - v.y) * k, (push.z * s - v.z) * k)
+}
+
+// Along with them: their mean velocity (`sum` over `count`), matched.
+alignment(v: Vec3, sum: Vec3, count: int) -> Vec3 {
+    if count <= 0 { return core.vec3(0.0, 0.0, 0.0) }
+    inv = 1.0 / (count as float)
+    return core.vec3(sum.x * inv - v.x, sum.y * inv - v.y, sum.z * inv - v.z)
+}
+
+// Toward their middle (`sum` of their places over `count`), sought.
+cohesion(p: Vec3, v: Vec3, sum: Vec3, count: int, max_speed: float) -> Vec3 {
+    if count <= 0 { return core.vec3(0.0, 0.0, 0.0) }
+    inv = 1.0 / (count as float)
+    return seek(p, v, core.vec3(sum.x * inv, sum.y * inv, sum.z * inv), max_speed)
+}
+
+// Back inside the box [lo, hi]: within `margin` of a side, a way in from
+// it, the deeper the stronger, sought at full speed; past it, all the way
+// in. Nothing in the middle. An axis whose lo is above its hi is free.
+boundary(p: Vec3, v: Vec3, lo: Vec3, hi: Vec3, margin: float, max_speed: float) -> Vec3 {
+    m = margin
+    if m < 0.001 { m = 0.001 }
+    dx = side_push(p.x, lo.x, hi.x, m)
+    dy = side_push(p.y, lo.y, hi.y, m)
+    dz = side_push(p.z, lo.z, hi.z, m)
+    l = sqrt(dx * dx + dy * dy + dz * dz)
+    if l < EPSILON { return core.vec3(0.0, 0.0, 0.0) }
+    k = l
+    if k > 1.0 { k = 1.0 }
+    s = max_speed / l
+    return core.vec3((dx * s - v.x) * k, (dy * s - v.y) * k, (dz * s - v.z) * k)
+}
+
+side_push(x: float, lo: float, hi: float, m: float) -> float {
+    if lo > hi { return 0.0 }
+    if x < lo + m { return (lo + m - x) / m }
+    if x > hi - m { return 0.0 - (x - (hi - m)) / m }
+    return 0.0
+}
+
+// Round a sphere (or, on the ground, a post: give it y = p.y): looking
+// `ahead` metres along the way it goes, if the line passes nearer the
+// centre than `clear` (the sphere's radius and its own), a push across the
+// line away from the centre at full speed, the nearer the obstacle the
+// harder; inside the clearance already, straight out. Nothing behind it,
+// beyond the look or clear of it.
+avoid_sphere(p: Vec3, v: Vec3, centre: Vec3, clear: float, ahead: float, max_speed: float) -> Vec3 {
+    to = core.v3_sub(centre, p)
+    d2 = core.v3_len_sq(to)
+    if d2 < clear * clear {
+        out = unit(core.v3_neg(to))
+        if d2 < EPSILON { out = core.vec3(1.0, 0.0, 0.0) }
+        k = 1.0 - sqrt(d2) / clear
+        return core.vec3(out.x * max_speed * (1.0 + k), out.y * max_speed * (1.0 + k), out.z * max_speed * (1.0 + k))
+    }
+    f = unit(v)
+    if core.v3_len_sq(f) < 0.5 || ahead <= 0.0 { return core.vec3(0.0, 0.0, 0.0) }
+    t = core.v3_dot(to, f)
+    if t <= 0.0 || t > ahead + clear { return core.vec3(0.0, 0.0, 0.0) }
+    lateral = core.vec3(to.x - f.x * t, to.y - f.y * t, to.z - f.z * t)
+    ld = core.v3_len(lateral)
+    if ld >= clear { return core.vec3(0.0, 0.0, 0.0) }
+    // Straight at it: aside to its right on the ground (the way turned a
+    // quarter clockwise seen from above).
+    away = core.v3_neg(lateral)
+    if ld < 0.0001 { away = core.vec3(0.0 - f.z, 0.0, f.x) }
+    away = unit(away)
+    k = (1.0 - t / (ahead + clear)) * (1.0 - ld / clear) * 2.0
+    if k > 1.0 { k = 1.0 }
+    return core.vec3(away.x * max_speed * k, away.y * max_speed * k, away.z * max_speed * k)
+}
+
+// Held between `low` and `high` metres over the ground at `ground`: below
+// the band a climb, above it a descent, each the deeper the stronger, up
+// to full speed a band's width out; a force on y alone, nothing inside it.
+altitude(p: Vec3, v: Vec3, ground: float, low: float, high: float, max_speed: float) -> Vec3 {
+    h = p.y - ground
+    band = high - low
+    if band < 0.5 { band = 0.5 }
+    if h < low {
+        k = (low - h) / band
+        if k > 1.0 { k = 1.0 }
+        want = max_speed * k
+        if v.y >= want { return core.vec3(0.0, 0.0, 0.0) }
+        return core.vec3(0.0, want - v.y, 0.0)
+    }
+    if h > high {
+        k = (h - high) / band
+        if k > 1.0 { k = 1.0 }
+        want = 0.0 - max_speed * k
+        if v.y <= want { return core.vec3(0.0, 0.0, 0.0) }
+        return core.vec3(0.0, want - v.y, 0.0)
+    }
+    return core.vec3(0.0, 0.0, 0.0)
+}
+
+// --- the neighbour grid -------------------------------------------------------------------------------
+
+struct SteerGrid {
+    cell: float                    // metres a cell, on x and z
+    inv: float
+    buckets: int                   // the hash table's size, a power of two
+    start: ptr                     // int[buckets + 1]: each bucket's first packed entry (CSR)
+    cursor: ptr                    // int[buckets]: the scatter's write cursor
+    who: ptr                       // int[cap]: the packed entries' indices into the places given
+    px: ptr                        // float[cap]: the packed places, bucket-major
+    py: ptr
+    pz: ptr
+    seen: ptr                      // int[seen_cap]: the buckets a query has walked
+    seen_cap: int
+    cap: int
+    count: int
+}
+
+grid_new() -> *SteerGrid {
+    g = heap.new(SteerGrid)
+    g.cell = 1.0
+    g.inv = 1.0
+    g.buckets = 0
+    g.cap = 0
+    g.count = 0
+    g.seen_cap = 0
+    return g
+}
+
+grid_free(g: *SteerGrid) {
+    if g == null { return }
+    if g.start != null { free(g.start) }
+    if g.cursor != null { free(g.cursor) }
+    free_packed(g)
+    if g.seen != null { free(g.seen) }
+    heap.free(g)
+}
+
+free_packed(g: *SteerGrid) {
+    if g.who != null { free(g.who) }
+    if g.px != null { free(g.px) }
+    if g.py != null { free(g.py) }
+    if g.pz != null { free(g.pz) }
+    g.who = null
+    g.px = null
+    g.py = null
+    g.pz = null
+}
+
+grid_count(g: *SteerGrid) -> int { return g.count }
+grid_cell(g: *SteerGrid) -> float { return g.cell }
+grid_buckets(g: *SteerGrid) -> int { return g.buckets }
+
+// The bucket of cell (cx, cz): two large primes' mix, masked.
+bucket_of(g: *SteerGrid, cx: int, cz: int) -> int {
+    return ((cx * 73856093) ^ (cz * 19349663)) & (g.buckets - 1)
+}
+
+cell_index(g: *SteerGrid, v: float) -> int { return floor(v * g.inv) as int }
+
+// The grid rebuilt over `n` places (`pos`, float[3 n]) in cells of `cell`
+// metres: a pass to count, a prefix sum, a pass to scatter. The table is
+// the next power of two at or past twice `n`, so a bucket holds a cell or
+// two on average however far the crowd has spread.
+grid_build(g: *SteerGrid, pos: ptr, n: int, cell: float) {
+    if g == null { return }
+    g.count = 0
+    if pos == null || n <= 0 { return }
+    g.cell = cell
+    if g.cell < 0.01 { g.cell = 0.01 }
+    g.inv = 1.0 / g.cell
+    want = 16
+    while want < n * 2 { want = want * 2 }
+    if want != g.buckets {
+        if g.start != null { free(g.start) }
+        if g.cursor != null { free(g.cursor) }
+        g.start = calloc(want + 1, 4)
+        g.cursor = calloc(want, 4)
+        g.buckets = want
+    }
+    if n > g.cap {
+        free_packed(g)
+        g.who = calloc(n, 4)
+        g.px = calloc(n, 8)
+        g.py = calloc(n, 8)
+        g.pz = calloc(n, 8)
+        g.cap = n
+    }
+    p = pos as float[]
+    start = g.start as int[]
+    cursor = g.cursor as int[]
+    who = g.who as int[]
+    px = g.px as float[]
+    py = g.py as float[]
+    pz = g.pz as float[]
+    b = 0
+    while b <= g.buckets {
+        start[b] = 0
+        b = b + 1
+    }
+    i = 0
+    while i < n {
+        k = bucket_of(g, cell_index(g, p[i * 3]), cell_index(g, p[i * 3 + 2])) + 1
+        start[k] = start[k] + 1
+        i = i + 1
+    }
+    b = 0
+    while b < g.buckets {
+        start[b + 1] = start[b + 1] + start[b]
+        cursor[b] = start[b]
+        b = b + 1
+    }
+    i = 0
+    while i < n {
+        k = bucket_of(g, cell_index(g, p[i * 3]), cell_index(g, p[i * 3 + 2]))
+        s = cursor[k]
+        cursor[k] = s + 1
+        who[s] = i
+        px[s] = p[i * 3]
+        py[s] = p[i * 3 + 1]
+        pz[s] = p[i * 3 + 2]
+        i = i + 1
+    }
+    g.count = n
+}
+
+// Everything within `radius` of (x, y, z), into `out` (int[most]): their
+// indices into the places the grid was built from, at most `most`, in the
+// grid's fixed order -- the cells from the lowest z row up, each row from
+// the lowest x, each cell's in the order given; a bucket two cells share
+// walked once. `skip` is left out (the asker's own index; -1 for none).
+// How many were written.
+grid_near(g: *SteerGrid, x: float, y: float, z: float, radius: float, skip: int, out: ptr, most: int) -> int {
+    if g == null || g.count <= 0 || out == null || most <= 0 { return 0 }
+    r2 = radius * radius
+    cx0 = cell_index(g, x - radius)
+    cx1 = cell_index(g, x + radius)
+    cz0 = cell_index(g, z - radius)
+    cz1 = cell_index(g, z + radius)
+    cells = (cx1 - cx0 + 1) * (cz1 - cz0 + 1)
+    if cells > g.seen_cap {
+        if g.seen != null { free(g.seen) }
+        g.seen_cap = cells + 16
+        g.seen = calloc(g.seen_cap, 4)
+    }
+    seen = g.seen as int[]
+    seen_n = 0
+    start = g.start as int[]
+    who = g.who as int[]
+    px = g.px as float[]
+    py = g.py as float[]
+    pz = g.pz as float[]
+    res = out as int[]
+    found = 0
+    cz = cz0
+    while cz <= cz1 {
+        cx = cx0
+        while cx <= cx1 {
+            b = bucket_of(g, cx, cz)
+            walked = false
+            k = 0
+            while k < seen_n {
+                if seen[k] == b { walked = true; break }
+                k = k + 1
+            }
+            if !walked {
+                seen[seen_n] = b
+                seen_n = seen_n + 1
+                s = start[b]
+                e = start[b + 1]
+                while s < e {
+                    dx = px[s] - x
+                    dy = py[s] - y
+                    dz = pz[s] - z
+                    if dx * dx + dy * dy + dz * dz <= r2 && who[s] != skip {
+                        res[found] = who[s]
+                        found = found + 1
+                        if found >= most { return found }
+                    }
+                    s = s + 1
+                }
+            }
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+    return found
+}

@@ -1,0 +1,689 @@
+// The overlay's shapes (docs/hud-vector.md), on both renderers, held to
+// numbers read back from the frame:
+//
+//   - a circle's edge is antialiased: each pixel within a pixel of the
+//     circle is the frame and the white mixed by how much of the pixel the
+//     circle covers, as its distance from the centre says, and the pixels
+//     inside and out are white and the frame;
+//   - a rounded box is white inside, the frame in its corners past the
+//     rounding, and a box on a half pixel is half over the frame there;
+//   - a stroke sits inside the edge in its colour, the fill inside it;
+//   - an arc covers the turns it was asked for and not the rest, and its
+//     round ends reach past them by half its thickness, its butt ends not;
+//   - a line is drawn along itself and not beside it;
+//   - a panel's clip cuts every shape to it, a turned one too (cut in the
+//     fragment shader), and the transform turns and scales what is drawn;
+//   - a concave polygon is filled and its notch is not; an icon baked from
+//     SVG path data keeps its hole, and is as sharp at 96 px as at 24;
+//   - what the trailing-block form (ae3d.hudvg) draws is what the plain
+//     calls draw, to the bit;
+//   - the overlay's text and rectangles draw as they did.
+//
+// Then Vulkan's frames are held to OpenGL's. With AE3D_HUD_VECTOR_PNG set
+// to a directory, each frame is written there as a picture.
+
+import std.mem
+import std.string
+import ae3d.core
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.png
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern fflush(stream: ptr) -> int
+extern exit(code: int)
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern getenv(name: string) -> string
+
+const WIDTH = 400
+const HEIGHT = 240
+const FRAMES = 6
+const GROUND = 0.08
+const TURN = 6.283185307179586
+
+var g_checks = 0
+var g_failures = 0
+var g_opengl: ptr = null
+
+check(name: string, condition: bool) {
+    g_checks = g_checks + 1
+    if condition {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+    fflush(null)
+}
+
+channel(pixels: ptr, x: int, y: int, c: int) -> int {
+    if x < 0 || y < 0 || x >= WIDTH || y >= HEIGHT { return 0 }
+    return mem.get_uint8(pixels, (y * WIDTH + x) * 4 + c)
+}
+
+luma(pixels: ptr, x: int, y: int) -> int {
+    return (299 * channel(pixels, x, y, 0) + 587 * channel(pixels, x, y, 1) + 114 * channel(pixels, x, y, 2)) / 1000
+}
+
+abs_int(v: int) -> int {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+white(pixels: ptr, x: int, y: int) -> bool { return luma(pixels, x, y) > 250 }
+
+// Not the frame's own colour.
+inked(pixels: ptr, x: int, y: int, ground: int) -> bool { return abs_int(luma(pixels, x, y) - ground) > 12 }
+
+render(backend: *Backend, cam: *Camera, light: *Light) -> ptr {
+    core.backend_render(backend, cam, light)
+    core.backend_frame_pixels(backend)
+    pixels = core.backend_frame_pixels(backend)
+    if pixels == null { return null }
+    copy = calloc(WIDTH * HEIGHT, 4)
+    mem.copy(copy, pixels, (WIDTH * HEIGHT * 4) as long)
+    return copy
+}
+
+const WHITE_R = 1.0
+
+// --- frame 0: edges, boxes, strokes, arcs, lines ---
+
+const CIRCLE_X = 60.0
+const CIRCLE_Y = 60.0
+const CIRCLE_R = 30.0
+
+shapes_frame(o: *Hud) {
+    w = hud.rgba(1.0, 1.0, 1.0, 1.0)
+    hud.circle(o, CIRCLE_X, CIRCLE_Y, CIRCLE_R, hud.style(w))
+    // A rounded box, and a box whose left edge is on a half pixel.
+    hud.round_rect(o, 120.0, 20.0, 100.0, 60.0, 16.0, w)
+    hud.box(o, 240.5, 20.0, 40.0, 40.0, hud.style(w))
+    // Blue inside a red stroke 4 wide.
+    hud.box(o, 300.0, 20.0, 80.0, 60.0, hud.stroked(hud.rounded(hud.style(hud.rgba(0.0, 0.0, 1.0, 1.0)), 8.0), 4.0,
+                                                  hud.rgba(1.0, 0.0, 0.0, 1.0)))
+    // A quarter arc from twelve to three o'clock, butt ends; the same with
+    // round ends from six to nine.
+    hud.arc(o, 80.0, 170.0, 40.0, 10.0, 0.0, 0.25, hud.CAP_BUTT, hud.style(w))
+    hud.arc(o, 80.0, 170.0, 40.0, 10.0, 0.5, 0.75, hud.CAP_ROUND, hud.style(w))
+    // A line down and right, 6 across.
+    hud.line(o, 160.0, 120.0, 260.0, 200.0, 6.0, hud.CAP_ROUND, w)
+    // A pie from twelve to six: the right half of the disc.
+    hud.pie(o, 330.0, 170.0, 40.0, 0.0, 0.5, hud.style(w))
+}
+
+// The circle's coverage of pixel (x, y): what the antialiasing should give,
+// worked out from its centre and radius here, by sampling the pixel 8 x 8.
+covered(x: int, y: int) -> float {
+    inside = 0
+    j = 0
+    while j < 8 {
+        i = 0
+        while i < 8 {
+            px = (x as float) + ((i as float) + 0.5) / 8.0
+            py = (y as float) + ((j as float) + 0.5) / 8.0
+            dx = px - CIRCLE_X
+            dy = py - CIRCLE_Y
+            if dx * dx + dy * dy <= CIRCLE_R * CIRCLE_R { inside = inside + 1 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return (inside as float) / 64.0
+}
+
+shapes_checks(name: string, pixels: ptr, ground: int) {
+    // The circle's edge, pixel by pixel.
+    worst = 0
+    partial = 0
+    wrong_inside = 0
+    y = (CIRCLE_Y - CIRCLE_R) as int - 2
+    while y <= (CIRCLE_Y + CIRCLE_R) as int + 2 {
+        x = (CIRCLE_X - CIRCLE_R) as int - 2
+        while x <= (CIRCLE_X + CIRCLE_R) as int + 2 {
+            c = covered(x, y)
+            want = (ground as float) + c * (255.0 - (ground as float))
+            got = luma(pixels, x, y)
+            off = abs_int(got - (want + 0.5) as int)
+            if c > 0.0 && c < 1.0 {
+                partial = partial + 1
+                if off > worst { worst = off }
+            } else if off > 3 {
+                wrong_inside = wrong_inside + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    println("  ${name}: the circle's ${partial} edge pixels within ${worst} of 255 of their coverage; ${wrong_inside} wholly in or out pixels not white or the frame")
+    check("${name}: a circle's edge is blended by how much of each pixel it covers (within 40 of 255)", worst <= 40 && partial > 100)
+    check("${name}: a circle is white inside and the frame outside", wrong_inside == 0)
+
+    // The rounded box: white in the middle and along its straight edges,
+    // the frame in its corner past the rounding.
+    check("${name}: a rounded box is white inside, to its straight edges",
+          white(pixels, 170, 50) && white(pixels, 121, 50) && white(pixels, 170, 21) && white(pixels, 218, 50))
+    corner = luma(pixels, 121, 21)
+    check("${name}: a rounded box's corner past its radius is the frame (${corner})", abs_int(corner - ground) <= 3)
+    half = luma(pixels, 240, 40)
+    halfway = (255 + ground) / 2
+    println("  ${name}: a box's edge on a half pixel: ${half} (halfway ${halfway}); the pixel inside ${luma(pixels, 241, 40)}")
+    check("${name}: a box's edge on a half pixel is half over the frame", abs_int(half - halfway) <= 16 && white(pixels, 241, 40))
+
+    // The stroke: red within its 4 pixels of the edge, blue inside.
+    red_edge = channel(pixels, 301, 50, 0) > 240 && channel(pixels, 301, 50, 2) < 15 &&
+               channel(pixels, 302, 50, 0) > 240 && channel(pixels, 340, 22, 0) > 240
+    blue_in = channel(pixels, 306, 50, 2) > 240 && channel(pixels, 306, 50, 0) < 15 && channel(pixels, 340, 50, 2) > 240
+    check("${name}: a stroke is inside the edge in its colour, the fill inside it", red_edge && blue_in)
+
+    // The arcs: at their middles on the ring, and not at the turns they
+    // do not span.
+    on = 0
+    arc_at = 0
+    while arc_at < 9 {
+        t = 0.025 + 0.025 * (arc_at as float)
+        if white(pixels, (80.0 + 40.0 * sin(t * TURN)) as int, (170.0 - 40.0 * cos(t * TURN)) as int) { on = on + 1 }
+        arc_at = arc_at + 1
+    }
+    off_arc = inked(pixels, (80.0 + 40.0 * sin(0.375 * TURN)) as int, (170.0 - 40.0 * cos(0.375 * TURN)) as int, ground) ||
+              inked(pixels, (80.0 + 40.0 * sin(0.875 * TURN)) as int, (170.0 - 40.0 * cos(0.875 * TURN)) as int, ground)
+    check("${name}: an arc covers the turns asked for (${on} of 9) and not the others", on == 9 && !off_arc)
+    // Butt ends: 3 px back past twelve o'clock along the ring, nothing; round
+    // ends: 3 px past six o'clock (x - 3 at the bottom), ink.
+    butt_past = inked(pixels, 77, 130, ground)
+    round_past = inked(pixels, 77, 210, ground) && inked(pixels, 83 - 6, 210, ground)
+    check("${name}: round ends reach past the arc's ends and butt ends do not", !butt_past && round_past)
+
+    // The line: white along it, the frame 8 px off it.
+    along = white(pixels, 210, 160) && white(pixels, 170, 128) && white(pixels, 250, 192)
+    beside = inked(pixels, 215, 153, ground) || inked(pixels, 205, 167, ground)
+    // (210,160) moved 8 px across the line, whose way is (0.78, 0.62): (215, 153.8) and (205, 166.2)
+    check("${name}: a line is drawn along itself and not 8 px beside it", along && !beside)
+
+    // The pie: its right half white, its left half the frame.
+    check("${name}: a pie from twelve to six is the disc's right half", white(pixels, 350, 170) && !inked(pixels, 310, 170, ground))
+}
+
+// --- frame 1: clips and the transform ---
+
+clip_frame(o: *Hud) {
+    w = hud.rgba(1.0, 1.0, 1.0, 1.0)
+    // A circle much larger than its panel.
+    hud.push_clip(o, 20.0, 20.0, 80.0, 60.0)
+    hud.circle(o, 60.0, 50.0, 70.0, hud.style(w))
+    hud.pop_clip(o)
+    // A box turned an eighth of a turn about its middle, in a panel that
+    // cuts off its right half.
+    hud.push_clip(o, 120.0, 10.0, 70.0, 140.0)
+    hud.save(o)
+    hud.translate(o, 190.0, 80.0)
+    hud.rotate(o, 0.125)
+    hud.box(o, 0.0 - 40.0, 0.0 - 40.0, 80.0, 80.0, hud.style(w))
+    hud.restore(o)
+    hud.pop_clip(o)
+    // A circle of radius 10 at the origin, moved to (320, 70) and scaled 3.
+    hud.save(o)
+    hud.translate(o, 320.0, 70.0)
+    hud.scale_by(o, 3.0, 3.0)
+    hud.circle(o, 0.0, 0.0, 10.0, hud.style(w))
+    hud.restore(o)
+    // And text under a turn: ink somewhere, nothing where it was unturned.
+    hud.save(o)
+    hud.translate(o, 60.0, 200.0)
+    hud.rotate(o, 0.0 - 0.25)
+    hud.text(o, 0.0, 0.0, 24.0, "UP", w)
+    hud.restore(o)
+}
+
+clip_checks(name: string, pixels: ptr, ground: int) {
+    outside = 0
+    inside = 0
+    y = 0
+    while y < 100 {
+        x = 0
+        while x < 115 {
+            in_clip = x >= 20 && x < 100 && y >= 20 && y < 80
+            if in_clip && white(pixels, x, y) { inside = inside + 1 }
+            if !in_clip && inked(pixels, x, y, ground) { outside = outside + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    println("  ${name}: a clipped circle: ${inside} of 4800 pixels white inside the clip, ${outside} inked outside")
+    check("${name}: a panel's clip cuts a circle to it exactly", inside == 4800 && outside == 0)
+
+    // The turned box: a diamond round (190, 80) of half-diagonal 56.6, cut
+    // at x = 190.
+    tip = white(pixels, 140, 80) && white(pixels, 189, 30) && white(pixels, 189, 128)
+    unturned_corner = inked(pixels, 154, 44, ground)
+    past_clip = 0
+    y = 10
+    while y < 150 {
+        x = 190
+        while x < 250 {
+            if inked(pixels, x, y, ground) { past_clip = past_clip + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    check("${name}: a turned box is a diamond (its tips drawn, its unturned corner not)", tip && !unturned_corner)
+    check("${name}: a turned box is cut to its panel in the fragment shader (${past_clip} pixels past it)", past_clip == 0)
+
+    scaled = white(pixels, 320 + 28, 70) && white(pixels, 320, 70 - 28) && !inked(pixels, 320 + 32, 70, ground)
+    check("${name}: a circle of 10 scaled 3 has a radius of 30", scaled)
+
+    // "UP" turned a quarter anticlockwise runs up from (60, 200): its ink
+    // is above and right of there, none to its right where it would be
+    // unturned.
+    turned_ink = 0
+    unturned = 0
+    y = 150
+    while y < 200 {
+        x = 60
+        while x < 90 {
+            if inked(pixels, x, y, ground) { turned_ink = turned_ink + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    y = 202
+    while y < 225 {
+        x = 62
+        while x < 110 {
+            if inked(pixels, x, y, ground) { unturned = unturned + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    check("${name}: text turns with the transform (${turned_ink} inked turned, ${unturned} where it lay unturned)",
+          turned_ink > 100 && unturned == 0)
+}
+
+// --- frame 2: paths and icons ---
+
+var g_ring_icon = 0 - 1
+
+paths_frame(o: *Hud) {
+    w = hud.rgba(1.0, 1.0, 1.0, 1.0)
+    // An L: concave, its notch the top right.
+    pts = calloc(12, 8)
+    k = pts as float[]
+    k[0] = 20.0
+    k[1] = 20.0
+    k[2] = 50.0
+    k[3] = 20.0
+    k[4] = 50.0
+    k[5] = 70.0
+    k[6] = 100.0
+    k[7] = 70.0
+    k[8] = 100.0
+    k[9] = 100.0
+    k[10] = 20.0
+    k[11] = 100.0
+    hud.polygon(o, pts, 6, w)
+    free(pts)
+    // A ring as an icon: an outer circle and an inner one wound the other
+    // way, in a 24-unit box, at 24 px and at 96, on a half pixel across, so
+    // the edges each side fall in the middle of a pixel.
+    g_ring_icon = hud.icon_from_svg(o, "test-ring", "M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20zM12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10z",
+                                    0.0, 0.0, 24.0, 24.0)
+    hud.icon(o, g_ring_icon, 130.5, 20.0, 24.0, w)
+    hud.icon(o, g_ring_icon, 170.5, 20.0, 96.0, w)
+    // A stroked path: a V.
+    p = hud.path_new()
+    hud.move_to(p, 290.0, 30.0)
+    hud.line_to(p, 320.0, 100.0)
+    hud.line_to(p, 350.0, 30.0)
+    hud.path_stroke(o, p, 4.0, w)
+    hud.path_free(p)
+}
+
+paths_checks(name: string, pixels: ptr, ground: int) {
+    check("${name}: a concave polygon is filled in its arms and not in its notch",
+          white(pixels, 30, 50) && white(pixels, 80, 85) && white(pixels, 30, 90) && !inked(pixels, 80, 40, ground))
+    // Its straight edges' rows: the pixel each side of x = 20 is the frame
+    // and white, the edge blended across one pixel.
+    check("${name}: a polygon's edge falls within a pixel", !inked(pixels, 18, 50, ground) && white(pixels, 21, 50))
+
+    // The ring icon at 96: the outer circle's radius is 40 px (10 of 24),
+    // the hole's 20.
+    cx = 170 + 48
+    cy = 20 + 48
+    check("${name}: an icon keeps its hole (the middle the frame, the band white)",
+          !inked(pixels, cx, cy, ground) && white(pixels, cx + 30, cy) && white(pixels, cx, cy - 30) && !inked(pixels, cx + 44, cy, ground))
+    // Sharpness: along the row through the middle, how many pixels are
+    // neither the frame nor white across the band's outer edge (x from 34 to
+    // 46 from the middle) -- an edge blended over about one pixel at any size.
+    soft = 0
+    x = cx + 34
+    while x <= cx + 46 {
+        l = luma(pixels, x, cy)
+        if l > ground + 12 && l < 243 { soft = soft + 1 }
+        x = x + 1
+    }
+    soft_small = 0
+    x = 130 + 12 + 8
+    while x <= 130 + 24 {
+        l = luma(pixels, x, 20 + 12)
+        if l > ground + 12 && l < 243 { soft_small = soft_small + 1 }
+        x = x + 1
+    }
+    println("  ${name}: the icon's outer edge: ${soft} pixels between the frame and white at 96 px, ${soft_small} at 24")
+    // And where it should be: the outer circle's radius 40 px at 96.
+    placed = white(pixels, cx + 38, cy) && !inked(pixels, cx + 42, cy, ground)
+    check("${name}: an icon's edge is blended over 1 or 2 pixels at 96 px as at 24, and is where its path puts it",
+          soft >= 1 && soft <= 2 && soft_small >= 1 && soft_small <= 2 && placed)
+    check("${name}: a stroked path is drawn along its lines",
+          white(pixels, 305, 65) && white(pixels, 335, 65) && !inked(pixels, 320, 60, ground))
+}
+
+// --- frame 3 and 4: the same HUD by plain calls and by the trailing-block form ---
+
+const AMBER_R = 1.0
+
+plain_frame(o: *Hud) {
+    amber = hud.rgba(1.0, 0.7, 0.2, 1.0)
+    panel = hud.rgba(0.05, 0.07, 0.1, 0.85)
+    edge = hud.rgba(0.5, 0.7, 0.9, 1.0)
+    shadow = hud.feathered(hud.style(hud.rgba(0.0, 0.0, 0.0, 0.5)), 6.0)
+    shadow.radii = core.vec4(10.0, 10.0, 10.0, 10.0)
+    hud.box(o, 24.0, 26.0, 200.0, 120.0, shadow)
+    hud.box(o, 20.0, 20.0, 200.0, 120.0, hud.stroked(hud.rounded(hud.style(panel), 10.0), 2.0, edge))
+    hud.push_clip(o, 20.0, 20.0, 200.0, 120.0)
+    hud.save(o)
+    hud.translate(o, 20.0, 20.0)
+    hud.arc(o, 100.0, 60.0, 40.0, 8.0, 0.0, 1.0, hud.CAP_BUTT, hud.style(hud.rgba(1.0, 1.0, 1.0, 0.15)))
+    hud.arc(o, 100.0, 60.0, 40.0, 8.0, 0.0 - 0.375, 0.1, hud.CAP_ROUND, hud.style(amber))
+    hud.save(o)
+    hud.translate(o, 100.0, 60.0)
+    hud.rotate(o, 0.1)
+    hud.line(o, 0.0, 0.0, 0.0, 0.0 - 30.0, 3.0, hud.CAP_ROUND, amber)
+    hud.restore(o)
+    hud.circle(o, 100.0, 60.0, 5.0, hud.style(edge))
+    hud.restore(o)
+    hud.pop_clip(o)
+    hud.box(o, 260.0, 30.0, 110.0, 30.0, hud.linear_gradient(hud.rounded(hud.style(amber), 6.0), hud.rgba(0.6, 0.1, 0.1, 1.0), 0.25))
+    hud.circle(o, 315.0, 130.0, 40.0, hud.radial_gradient(hud.style(hud.rgba(1.0, 1.0, 1.0, 1.0)), hud.rgba(0.2, 0.4, 0.9, 0.0)))
+}
+
+dsl_frame(o: *Hud) {
+    amber = hud.rgba(1.0, 0.7, 0.2, 1.0)
+    edge = hud.rgba(0.5, 0.7, 0.9, 1.0)
+    hudvg.draw(o) {
+        panel(20.0, 20.0, 200.0, 120.0) {
+            radius(10.0)
+            fill(hud.rgba(0.05, 0.07, 0.1, 0.85))
+            stroke(2.0, edge)
+            shadow(4.0, 6.0, 6.0, hud.rgba(0.0, 0.0, 0.0, 0.5))
+            clip()
+            ring(100.0, 60.0, 40.0) { thickness(8.0) colour(hud.rgba(1.0, 1.0, 1.0, 0.15)) }
+            ring(100.0, 60.0, 40.0) { thickness(8.0) from(0.0 - 0.375) to(0.1) round_caps() colour(amber) }
+            group() {
+                translate(100.0, 60.0)
+                rotate(0.1)
+                line(0.0, 0.0, 0.0, 0.0 - 30.0) { thickness(3.0) round_caps() colour(amber) }
+            }
+            circle(100.0, 60.0, 5.0) { fill(edge) }
+        }
+        panel(260.0, 30.0, 110.0, 30.0) { radius(6.0) fill(amber) gradient(hud.rgba(0.6, 0.1, 0.1, 1.0), 0.25) }
+        circle(315.0, 130.0, 40.0) { radial(hud.rgba(0.2, 0.4, 0.9, 0.0)) }
+    }
+}
+
+// --- frame 6: text scrolled partly out of a clipped panel ---
+//
+// A list's rows scroll up through a panel and the one above is cut at its
+// top: none of its text may show outside the clip, at a UI scale of 1.6 (a
+// scale in the transform, as a HUD laid out in points has) and of 1; and a
+// panel with a border and clip() cuts its children inside the border, so
+// what scrolls under the border goes under it.
+
+scrolled_frame(o: *Hud) {
+    green = hud.rgba(0.0, 1.0, 0.0, 1.0)
+    // Through push_clip, scaled 1.6: the clip is (32, 32)-(192, 96) in pixels.
+    hud.save(o)
+    hud.scale_by(o, 1.6, 1.6)
+    hud.push_clip(o, 20.0, 20.0, 100.0, 40.0)
+    hud.text(o, 24.0, 20.0 - 14.0, 20.0, "Quest step 2", green)
+    hud.text(o, 24.0, 20.0 + 26.0, 20.0, "Quest step 3", green)
+    hud.pop_clip(o)
+    hud.restore(o)
+    // The same unscaled: (20, 140)-(120, 180).
+    hud.push_clip(o, 20.0, 140.0, 100.0, 40.0)
+    hud.text(o, 24.0, 140.0 - 14.0, 20.0, "Quest step 2", green)
+    hud.text(o, 24.0, 140.0 + 26.0, 20.0, "Quest step 3", green)
+    hud.pop_clip(o)
+    // A bordered panel that clips, scaled 1.6 and not: its inside is
+    // (227.2, 35.2)-(380.8, 92.8) and (242, 142)-(338, 178).
+    hudvg.draw(o) {
+        group() {
+            scale(1.6, 1.6)
+            panel(140.0, 20.0, 100.0, 40.0) {
+                fill(hud.rgba(0.05, 0.05, 0.08, 1.0))
+                stroke(2.0, hud.rgba(1.0, 0.0, 0.0, 1.0))
+                clip()
+                text(6.0, 0.0 - 10.0, 20.0, "Quest step 2") { colour(green) }
+                text(6.0, 26.0, 20.0, "Quest step 3") { colour(green) }
+            }
+        }
+        panel(240.0, 140.0, 100.0, 40.0) {
+            fill(hud.rgba(0.05, 0.05, 0.08, 1.0))
+            stroke(2.0, hud.rgba(1.0, 0.0, 0.0, 1.0))
+            clip()
+            text(6.0, 0.0 - 10.0, 20.0, "Quest step 2") { colour(green) }
+            text(6.0, 26.0, 20.0, "Quest step 3") { colour(green) }
+        }
+    }
+}
+
+// The text's pixels (green) in a region, and how many of them have their
+// centres outside the clip x0 y0 x1 y1.
+text_outside(pixels: ptr, rx0: int, ry0: int, rx1: int, ry1: int, x0: float, y0: float, x1: float, y1: float) -> (int, int) {
+    inside = 0
+    outside = 0
+    y = ry0
+    while y < ry1 {
+        x = rx0
+        while x < rx1 {
+            if channel(pixels, x, y, 1) > 100 && channel(pixels, x, y, 0) < 100 {
+                cx = (x as float) + 0.5
+                cy = (y as float) + 0.5
+                if cx < x0 || cx >= x1 || cy < y0 || cy >= y1 { outside = outside + 1 } else { inside = inside + 1 }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return inside, outside
+}
+
+scrolled_checks(name: string, pixels: ptr) {
+    a_in, a_out = text_outside(pixels, 0, 0, 220, 120, 32.0, 32.0, 192.0, 96.0)
+    b_in, b_out = text_outside(pixels, 0, 120, 220, 200, 20.0, 140.0, 120.0, 180.0)
+    println("  ${name}: text scrolled out of a clip: at scale 1.6 ${a_in} pixels inside, ${a_out} outside; at 1 ${b_in} inside, ${b_out} outside")
+    check("${name}: text scrolled partly out of a clip shows nothing outside it, at scale 1.6 and 1",
+          a_in > 100 && a_out == 0 && b_in > 100 && b_out == 0)
+    c_in, c_out = text_outside(pixels, 220, 0, 400, 120, 227.2, 35.2, 380.8, 92.8)
+    d_in, d_out = text_outside(pixels, 220, 120, 400, 200, 242.0, 142.0, 338.0, 178.0)
+    println("  ${name}: text scrolled under a bordered panel's edge: at scale 1.6 ${c_in} pixels inside its border, ${c_out} on or past it; at 1 ${d_in}, ${d_out}")
+    check("${name}: a bordered panel that clips cuts its text inside its border, at scale 1.6 and 1",
+          c_in > 100 && c_out == 0 && d_in > 100 && d_out == 0)
+}
+
+// --- the overlay as it was ---
+
+old_frame(o: *Hud) {
+    hud.rect(o, 20.0, 20.0, 60.0, 30.0, hud.rgba(1.0, 1.0, 1.0, 1.0))
+    hud.rect(o, 60.0, 40.0, 60.0, 30.0, hud.rgba(1.0, 0.0, 0.0, 0.5))
+    hud.rect_outline(o, 140.0, 20.0, 60.0, 40.0, 3.0, hud.rgba(0.0, 1.0, 0.0, 1.0))
+    hud.text(o, 20.0, 100.0, 40.0, "HELLO", hud.rgba(1.0, 1.0, 1.0, 1.0))
+}
+
+old_checks(name: string, pixels: ptr, ground: int) {
+    whole = 0
+    y = 20
+    while y < 40 {
+        x = 20
+        while x < 60 {
+            if white(pixels, x, y) { whole = whole + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ground_red = channel(pixels, 390, 230, 0)
+    blend = channel(pixels, 100, 60, 0)
+    check("${name}: a rectangle is still white to its edges and its neighbour blended half over the frame",
+          whole == 800 && !inked(pixels, 19, 30, ground) && !inked(pixels, 40, 19, ground) && abs_int(blend - (255 + ground_red) / 2) <= 1)
+}
+
+png_out(name: string, pixels: ptr) {
+    dir = getenv("AE3D_HUD_VECTOR_PNG")
+    if dir == null { return }
+    if string.length(dir) == 0 { return }
+    png.write("${dir}/hud_vector_${name}.png", pixels, WIDTH, HEIGHT)
+}
+
+
+run_backend(backend: *Backend, name: string) {
+    core.backend_set_clear_color(backend, GROUND, GROUND, GROUND)
+    o = hud.hud_new()
+    core.backend_set_overlay(backend, o as ptr)
+    hud.set_screen(o, WIDTH, HEIGHT, 1.0)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    light = core.light_sun(core.vec3(0.2, 1.0, 0.4))
+    bare = render(backend, cam, light)
+    if bare == null {
+        println("hud_vector: SKIP ${name} gave no pixels")
+    } else {
+        ground = luma(bare, 0, 0)
+        frames = calloc(FRAMES + 1, 8)
+        f = frames as ptr[]
+        shapes_frame(o)
+        f[0] = render(backend, cam, light)
+        hud.clear(o)
+        clip_frame(o)
+        f[1] = render(backend, cam, light)
+        hud.clear(o)
+        paths_frame(o)
+        f[2] = render(backend, cam, light)
+        hud.clear(o)
+        plain_frame(o)
+        f[3] = render(backend, cam, light)
+        hud.clear(o)
+        dsl_frame(o)
+        f[4] = render(backend, cam, light)
+        hud.clear(o)
+        old_frame(o)
+        f[5] = render(backend, cam, light)
+        hud.clear(o)
+        scrolled_frame(o)
+        f[6] = render(backend, cam, light)
+        hud.clear(o)
+        png_out("${name}_shapes", f[0])
+        png_out("${name}_clips", f[1])
+        png_out("${name}_paths", f[2])
+        png_out("${name}_plain", f[3])
+        png_out("${name}_dsl", f[4])
+        shapes_checks(name, f[0], ground)
+        clip_checks(name, f[1], ground)
+        paths_checks(name, f[2], ground)
+        apart = 0
+        i = 0
+        while i < WIDTH * HEIGHT * 4 {
+            if mem.get_uint8(f[3], i) != mem.get_uint8(f[4], i) { apart = apart + 1 }
+            i = i + 1
+        }
+        check("${name}: the trailing-block form draws what the plain calls draw, to the bit (${apart} bytes apart)", apart == 0)
+        old_checks(name, f[5], ground)
+        png_out("${name}_scrolled", f[6])
+        scrolled_checks(name, f[6])
+        if g_opengl == null {
+            g_opengl = frames
+        } else {
+            same(name, g_opengl, frames)
+            k = 0
+            while k <= FRAMES {
+                free(f[k])
+                k = k + 1
+            }
+            free(frames)
+        }
+        free(bare)
+    }
+    core.backend_set_overlay(backend, null)
+    hud.hud_free(o)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+same(name: string, opengl: ptr, vulkan: ptr) {
+    differing = 0
+    f = 0
+    while f <= FRAMES {
+        a = (opengl as ptr[])[f]
+        b = (vulkan as ptr[])[f]
+        i = 0
+        while i < WIDTH * HEIGHT * 4 {
+            if i % 4 != 3 && abs_int(mem.get_uint8(a, i) - mem.get_uint8(b, i)) > 16 { differing = differing + 1 }
+            i = i + 1
+        }
+        f = f + 1
+    }
+    println("  ${name}: against opengl, ${differing} channels of the seven frames differ by more than 16 of 255")
+    check("${name}: vulkan draws the shapes as opengl does", differing < WIDTH * HEIGHT * 3 * (FRAMES + 1) / 1000)
+}
+
+main() {
+    println("hud_vector: shapes over the frame (docs/hud-vector.md)")
+    context = offscreen.context_create(WIDTH, HEIGHT)
+    if context == null {
+        println("hud_vector: no OpenGL context, the OpenGL checks not run")
+    } else {
+        renderer = gl.renderer_new()
+        pass = gl.backend(renderer)
+        if core.backend_init(&pass, context, WIDTH, HEIGHT) {
+            target = offscreen.target_create(WIDTH, HEIGHT)
+            gl.renderer_set_target(renderer, target)
+            run_backend(&pass, "opengl")
+            core.backend_cleanup(&pass)
+            offscreen.target_destroy(target)
+        } else {
+            println("hud_vector: SKIP the OpenGL backend would not initialise")
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    }
+    if !vulkan.available() {
+        println("hud_vector: no Vulkan driver (${vulkan.last_error()}), checked OpenGL only")
+    } else {
+        vk_renderer = vulkan.renderer_new()
+        vk_pass = vulkan.backend(vk_renderer)
+        if !core.backend_init(&vk_pass, null, WIDTH, HEIGHT) {
+            println("hud_vector: SKIP Vulkan would not start (${vulkan.last_error()})")
+        } else {
+            run_backend(&vk_pass, "vulkan")
+            core.backend_cleanup(&vk_pass)
+        }
+        vulkan.renderer_free(vk_renderer)
+    }
+    if g_opengl != null {
+        k = 0
+        while k <= FRAMES {
+            free((g_opengl as ptr[])[k])
+            k = k + 1
+        }
+        free(g_opengl)
+    }
+    if g_failures == 0 {
+        println("hud_vector: all checks passed (${g_checks})")
+    } else {
+        println("hud_vector: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+}

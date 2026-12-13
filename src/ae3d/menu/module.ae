@@ -32,10 +32,29 @@
 // pop a menu that may be closed. A focused text field takes the typed text
 // (ae3d.input's code points, as UTF-8), Backspace takes off the last
 // character, and Enter activates it.
+//
+// Scrolling (docs/menu-scroll.md): a list of rows in a box of its own
+// (`scroll_list`) or a panel whose widgets run past it (`scroll_panel`)
+// scrolls inside its clip -- by the wheel, by a drag that carries on with
+// momentum and springs back from past its ends, by its scrollbar's thumb,
+// and to keep the row or widget the keys and pad select in view, gliding
+// there. Only the rows in view are laid out and drawn, so a list of a
+// hundred thousand costs what one of ten does. Time moves it only through
+// `advance(stack, seconds)`, which the engine calls each frame after
+// `process`.
+//
+//   bag = menu.scroll_list(m, hud.CENTRE, 0.0, 0.0, 260.0, 300.0) {
+//       rows(500, 28.0)
+//       row_height(0, 48.0)
+//       scrollbar(6.0)
+//   }
+//   ...
+//   if menu.picked(bag) >= 0 { use(menu.selected(bag)) }
 import std.heap
 import std.list
 import std.string
 import ae3d.core
+import ae3d.fdlibm
 import ae3d.platform
 import ae3d.input
 import ae3d.hud
@@ -47,7 +66,13 @@ exports (
     set_label, label_of, set_value_text, value_text, choice_index, choice_name, choice_count,
     widget_rect,
     stack_new, stack_free, push, pop, top, depth, is_open, popped, process, draw,
-    BUTTON, TOGGLE, SLIDER, FIELD, LABEL, CHOICE, FIELD_BYTES
+    BUTTON, TOGGLE, SLIDER, FIELD, LABEL, CHOICE, LIST, FIELD_BYTES,
+    Scroll, scroll_list, scroll_panel, panel_scroll, list_scroll, list_widget, advance, scroll_step,
+    rows, row, row_height, gap, draw_rows, scrollbar, friction, bounce, spring, smooth, wheel_step, start_row,
+    selected, set_selected, picked, row_count, set_row_count, row_top, row_size, row_label,
+    scroll_offset, scroll_max, scroll_velocity, scroll_view, scroll_content, scroll_to, scroll_by, scroll_into_view,
+    scrolling, scroll_held, row_rect, row_under, rows_laid, first_laid, thumb, thumb_rect, viewport_rect,
+    ROW_SELECTED, ROW_HOVERED, ROW_PRESSED, ROW_FOCUSED
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -62,12 +87,14 @@ const FIELD = 3
 const LABEL = 4
 // One of a set of named options, stepped through left and right (#568).
 const CHOICE = 5
+// A list of rows that scrolls in its box (scroll_list).
+const LIST = 6
 
 // A text field holds this many bytes of UTF-8.
 const FIELD_BYTES = 256
 
 // The keys and pad buttons whose edges the stack watches.
-const WATCHED = 13
+const WATCHED = 19
 const W_TAB = 0
 const W_ENTER = 1
 const W_SPACE = 2
@@ -81,6 +108,12 @@ const W_PAD_A = 9
 const W_PAD_B = 10
 const W_PAD_UP = 11
 const W_PAD_DOWN = 12
+const W_PAGE_UP = 13
+const W_PAGE_DOWN = 14
+const W_HOME = 15
+const W_END = 16
+const W_PAD_LB = 17
+const W_PAD_RB = 18
 
 struct Widget {
     kind: int
@@ -105,6 +138,7 @@ struct Widget {
     option_count: int
     activated: bool          // this frame
     changed: bool            // this frame
+    scroll: ptr              // a list's *Scroll
 }
 
 // The room a menu keeps from the screen's edge when it is made smaller to
@@ -127,6 +161,8 @@ struct Menu {
     panel_h: float
     theme: Theme             // its own, when own_theme (set_menu_theme)
     own_theme: bool
+    scrolls: ptr             // list of *Scroll, its lists' and its panel's; null for none
+    panel_scroll: ptr        // *Scroll of its panel (scroll_panel), or null
 }
 
 struct MenuStack {
@@ -216,6 +252,14 @@ menu_free(m: *Menu) {
         i = i + 1
     }
     list.free(m.widgets)
+    if m.scrolls != null {
+        i = 0
+        while i < list.size(m.scrolls) {
+            scroll_free(list.get_raw(m.scrolls, i) as *Scroll)
+            i = i + 1
+        }
+        list.free(m.scrolls)
+    }
     heap.free(m)
 }
 
@@ -515,6 +559,8 @@ widget_rect(o: *Hud, m: *Menu, id: int) -> (float, float, float, float) {
     w = widget(m, id)
     if w == null { return 0.0, 0.0, 0.0, 0.0 }
     x, y, rw, rh = placed_widget(o, w)
+    // Under a panel that scrolls, the widgets move up through it.
+    if m.panel_scroll != null { y = y - hud.px(o, (m.panel_scroll as *Scroll).offset) }
     return fitted(o, m, x, y, rw, rh)
 }
 
@@ -580,6 +626,8 @@ extent(o: *Hud, m: *Menu) -> (float, float, float, float) {
         x1 = px + pw
         y1 = py + ph
         any = true
+        // A panel that scrolls holds its widgets however far they run.
+        if m.panel_scroll != null { return x0, y0, x1, y1 }
     }
     i = 0
     while i < list.size(m.widgets) {
@@ -619,6 +667,18 @@ push(s: *MenuStack, m: *Menu) {
     if s == null || m == null { return }
     m.armed = 0 - 1
     m.dragging = 0 - 1
+    if m.scrolls != null {
+        // Nor a drag or a thumb still held from before.
+        i = 0
+        while i < list.size(m.scrolls) {
+            sc = list.get_raw(m.scrolls, i) as *Scroll
+            sc.held = false
+            sc.dragging = false
+            sc.thumb_held = false
+            sc.press_row = 0 - 1
+            i = i + 1
+        }
+    }
     list.add_raw(s.menus, m as ptr)
 }
 
@@ -665,6 +725,12 @@ watched_down(inp: *Input, k: int) -> bool {
     if k == W_PAD_B { return input.raw_button(inp, input.PAD_B) }
     if k == W_PAD_UP { return input.raw_button(inp, input.PAD_UP) }
     if k == W_PAD_DOWN { return input.raw_button(inp, input.PAD_DOWN) }
+    if k == W_PAGE_UP { return input.raw_key(inp, platform.KEY_PAGE_UP) }
+    if k == W_PAGE_DOWN { return input.raw_key(inp, platform.KEY_PAGE_DOWN) }
+    if k == W_HOME { return input.raw_key(inp, platform.KEY_HOME) }
+    if k == W_END { return input.raw_key(inp, platform.KEY_END) }
+    if k == W_PAD_LB { return input.raw_button(inp, input.PAD_LEFT_BUMPER) }
+    if k == W_PAD_RB { return input.raw_button(inp, input.PAD_RIGHT_BUMPER) }
     return false
 }
 
@@ -713,6 +779,8 @@ activate(w: *Widget) {
         w.changed = true
     }
     if w.kind == CHOICE { step_choice(w, 1) }
+    // A list's selected row is the one activated.
+    if w.kind == LIST && w.scroll != null { (w.scroll as *Scroll).picked = (w.scroll as *Scroll).selected }
 }
 
 slide_to(o: *Hud, m: *Menu, id: int, px: float) {
@@ -786,6 +854,7 @@ process(s: *MenuStack, inp: *Input, o: *Hud) {
             wd.changed = false
             i = i + 1
         }
+        if mm.scrolls != null { scrolls_new_frame(mm) }
         k = k + 1
     }
     was = s.was as int[]
@@ -801,9 +870,19 @@ process(s: *MenuStack, inp: *Input, o: *Hud) {
         px = input.mouse_frame_x(inp)
         py = input.mouse_frame_y(inp)
         m.hover = hit(o, m, px, py)
+        scrolls = m.scrolls != null
+        focus_was = m.focus
+        pressed_now = mouse && !s.mouse_was
+        took = false
+        if scrolls {
+            scrolls_layout(o, m)
+            scrolls_hover(o, m, px, py)
+            // A press on a scrollbar is the bar's, not a widget's.
+            if pressed_now { took = bars_press(o, m, px, py) }
+        }
         // The cursor: a press arms the widget under it and focuses it; a
         // release on the same one clicks it; a press on a slider drags it.
-        if mouse && !s.mouse_was {
+        if mouse && !s.mouse_was && !took {
             m.armed = m.hover
             if m.hover >= 0 {
                 m.focus = m.hover
@@ -812,25 +891,56 @@ process(s: *MenuStack, inp: *Input, o: *Hud) {
                     slide_to(o, m, m.hover, px)
                 }
             }
+            // Anywhere else in a list or a scrolling panel it may be a drag.
+            if scrolls && m.dragging < 0 { content_press(o, m, px, py) }
         }
         if mouse && m.dragging >= 0 { slide_to(o, m, m.dragging, px) }
+        if scrolls && mouse { scrolls_drag(o, m, px, py) }
         if !mouse && s.mouse_was {
-            if m.armed >= 0 && m.armed == m.hover && widget(m, m.armed).kind != SLIDER && widget(m, m.armed).kind != FIELD {
+            if scrolls { scrolls_release(m) }
+            if m.armed >= 0 && m.armed == m.hover && widget(m, m.armed).kind != SLIDER && widget(m, m.armed).kind != FIELD &&
+               widget(m, m.armed).kind != LIST {
                 activate(widget(m, m.armed))
             }
             m.armed = 0 - 1
             m.dragging = 0 - 1
         }
+        if scrolls { scrolls_wheel(o, m, px, py, input.raw_scroll(inp)) }
         shift = input.raw_key(inp, platform.KEY_LEFT_SHIFT) || input.raw_key(inp, platform.KEY_RIGHT_SHIFT)
+        down_edge = (down[W_DOWN] == 1 && was[W_DOWN] == 0) || (down[W_PAD_DOWN] == 1 && was[W_PAD_DOWN] == 0)
+        up_edge = (down[W_UP] == 1 && was[W_UP] == 0) || (down[W_PAD_UP] == 1 && was[W_PAD_UP] == 0)
+        if scrolls {
+            // A focused list takes up and down while it has rows that way,
+            // and the page keys; a scrolling panel the page keys.
+            page = 0
+            if (down[W_PAGE_DOWN] == 1 && was[W_PAGE_DOWN] == 0) || (down[W_PAD_RB] == 1 && was[W_PAD_RB] == 0) { page = 1 }
+            if (down[W_PAGE_UP] == 1 && was[W_PAGE_UP] == 0) || (down[W_PAD_LB] == 1 && was[W_PAD_LB] == 0) { page = 0 - 1 }
+            jump = 0
+            if down[W_HOME] == 1 && was[W_HOME] == 0 { jump = 0 - 1 }
+            if down[W_END] == 1 && was[W_END] == 0 { jump = 1 }
+            fl = widget(m, m.focus)
+            if fl != null && fl.kind == LIST {
+                sl = fl.scroll as *Scroll
+                if down_edge && list_move(sl, 1) { down_edge = false }
+                if up_edge && list_move(sl, 0 - 1) { up_edge = false }
+                if page != 0 { list_page(sl, page) }
+                if jump != 0 { list_end(sl, jump) }
+            } else if m.panel_scroll != null && (fl == null || fl.kind != FIELD) {
+                ps = m.panel_scroll as *Scroll
+                if page != 0 { scroll_to(ps, glide_base(ps) + (page as float) * ps.view * PAGE_SHARE, true) }
+                if jump != 0 { scroll_to(ps, ((jump + 1) / 2) as float * scroll_max(ps), true) }
+            }
+        }
         if down[W_TAB] == 1 && was[W_TAB] == 0 {
             if shift { m.focus = next_focus(m, m.focus, 0 - 1) } else { m.focus = next_focus(m, m.focus, 1) }
         }
-        if (down[W_DOWN] == 1 && was[W_DOWN] == 0) || (down[W_PAD_DOWN] == 1 && was[W_PAD_DOWN] == 0) {
+        if down_edge {
             m.focus = next_focus(m, m.focus, 1)
         }
-        if (down[W_UP] == 1 && was[W_UP] == 0) || (down[W_PAD_UP] == 1 && was[W_PAD_UP] == 0) {
+        if up_edge {
             m.focus = next_focus(m, m.focus, 0 - 1)
         }
+        if scrolls && m.focus != focus_was { focus_moved(o, m, !pressed_now) }
         f = widget(m, m.focus)
         if f != null {
             left = down[W_LEFT] == 1 && was[W_LEFT] == 0
@@ -903,10 +1013,14 @@ draw_menu(o: *Hud, m: *Menu, on_top: bool, t: Theme) {
         hud.rect_outline(o, x, y, w, h, hud.px(o, 1.0), t.panel_line)
         clipped = hud.push_clip(o, x, y, w, h)
     }
-    i = 0
-    while i < list.size(m.widgets) {
-        draw_widget(o, m, i, on_top, t)
-        i = i + 1
+    if m.panel_scroll != null {
+        draw_scrolled_panel(o, m, on_top, t)
+    } else {
+        i = 0
+        while i < list.size(m.widgets) {
+            draw_widget(o, m, i, on_top, t)
+            i = i + 1
+        }
     }
     if clipped { hud.pop_clip(o) }
 }
@@ -963,6 +1077,8 @@ draw_widget(o: *Hud, m: *Menu, id: int, on_top: bool, t: Theme) {
             knob = hud.px(o, 6.0)
             hud.rect(o, x + w * along - knob * 0.5, y + h - strip, knob, strip, white)
         }
+    } else if wd.kind == LIST {
+        draw_list(o, m, id, x, y, w, h, on_top, t)
     } else if wd.kind == FIELD {
         hud.rect(o, x, y, w, h, t.field)
         hud.rect_outline(o, x, y, w, h, hud.px(o, 1.0), dim)
@@ -983,5 +1099,1078 @@ draw_widget(o: *Hud, m: *Menu, id: int, on_top: bool, t: Theme) {
     if on_top && m.focus == id {
         ring = hud.px(o, 2.0)
         hud.rect_outline(o, x - ring, y - ring, w + ring * 2.0, h + ring * 2.0, ring, accent)
+    }
+}
+
+// --- scrolling (docs/menu-scroll.md) ---------------------------------------------------------
+//
+// A Scroll is one thing that scrolls: a list's rows in the list's box, or a
+// panel's widgets in the panel. Everything it keeps is in points, as the
+// menu is laid out, and turned to pixels where it is drawn and hit, so it
+// scrolls the same at any UI scale and when its menu is made smaller to
+// fit. Where it is (`offset`, points scrolled from the top) moves:
+//
+//   - held: under the cursor, one for one, and past either end by less and
+//     less (a rubber band) when it bounces, not at all when it clamps;
+//   - let go of: on at the speed it was dragged, slowing by `friction` a
+//     second (v * e^(-friction t)), stopping under STOP_SPEED points a second;
+//     past an end it stops fast (OVER_DRAG) and goes back with `spring`
+//     a second, (o - end) * e^(-spring t), to the end;
+//   - gliding: to a point the wheel, the page keys, the selection or
+//     scroll_to asked for, the way left shrinking by e^(-smooth t); a smooth
+//     of 0 jumps there.
+//
+// Only `advance` / `scroll_step` move it in time, with the seconds they are
+// given, so the same steps give the same scroll to the bit.
+
+// A row's state, as a list's row drawer is told it: bits.
+const ROW_SELECTED = 1
+const ROW_HOVERED = 2
+const ROW_PRESSED = 4
+const ROW_FOCUSED = 8
+
+const SCROLL_FRICTION = 2.5        // a second
+const SCROLL_SPRING = 12.0          // a second
+const SCROLL_SMOOTH = 14.0          // a second
+const SCROLL_WHEEL = 48.0           // points a notch
+const SCROLL_BAR = 6.0              // points wide
+const SCROLL_ROW = 28.0             // points tall
+const MIN_THUMB = 20.0              // points
+const BAR_HIT = 12.0                // the width the bar is hit across, at least
+const BAR_ROOM = 2.0                // between the bar and the box's right edge
+const DRAG_SLOP = 6.0               // points a press moves before it is a drag
+const STOP_SPEED = 8.0              // points a second
+const OVER_DRAG = 24.0              // a second, moving out past an end
+const RUBBER = 0.25                 // of the view: how far past an end a drag reaches, at most
+const SETTLE = 0.25                 // points: near enough to stop at
+const CATCH_SPEED = 60.0            // points a second: a press that stops a scroll this fast is no click
+const PAGE_SHARE = 0.9              // of the view, a page
+const FOCUS_ROOM = 8.0              // points kept round a widget scrolled into view
+
+// One row's words, for a list that draws its own rows.
+struct RowLabel {
+    text: string
+}
+
+struct Scroll {
+    menu: ptr                // *Menu
+    id: int                  // its LIST widget, -1 for the menu's panel
+    offset: float            // points scrolled from the top
+    velocity: float          // points a second
+    target: float            // where a glide goes
+    gliding: bool
+    held: bool               // pressed on its content
+    dragging: bool           // and moved past the slop
+    press_y: float           // pixels
+    press_raw: float         // where it was, its rubber band undone
+    last_offset: float       // at the last step while dragged
+    thumb_held: bool
+    thumb_grab: float        // pixels from the thumb's top to the cursor
+    // Its settings.
+    friction: float
+    bounce: bool
+    spring: float
+    smooth: float
+    wheel: float
+    bar: float
+    // Its view and what it holds, points, as last measured; a panel's is
+    // measured on the overlay, and where scroll_to sent it before it was
+    // waits for that (-1 for nothing waiting).
+    view: float
+    content: float
+    measured: bool
+    waiting: float
+    // A list's rows.
+    count: int
+    row_h: float
+    row_gap: float
+    heights: ptr             // float[cap], each row's, or null while they are all row_h
+    tops: ptr                // float[cap + 1], where each starts
+    cap: int
+    tops_stale: bool
+    labels: ptr              // list of *RowLabel, or null
+    drawer: fn(ptr, *Hud, int, float, float, float, float, int)
+    drawer_context: ptr
+    selected: int
+    hover_row: int
+    press_row: int
+    picked: int              // the row activated this frame, -1
+    first: int               // the rows laid out at the last draw
+    laid: int
+}
+
+fabs(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+scroll_new(m: *Menu, id: int) -> *Scroll {
+    sc = heap.new(Scroll)
+    sc.menu = m as ptr
+    sc.id = id
+    sc.friction = SCROLL_FRICTION
+    sc.bounce = true
+    sc.spring = SCROLL_SPRING
+    sc.smooth = SCROLL_SMOOTH
+    sc.wheel = SCROLL_WHEEL
+    sc.bar = SCROLL_BAR
+    sc.row_h = SCROLL_ROW
+    sc.selected = 0 - 1
+    sc.hover_row = 0 - 1
+    sc.press_row = 0 - 1
+    sc.picked = 0 - 1
+    sc.waiting = 0.0 - 1.0
+    sc.measured = id >= 0
+    if m.scrolls == null { m.scrolls = list.new() }
+    list.add_raw(m.scrolls, sc as ptr)
+    return sc
+}
+
+scroll_free(sc: *Scroll) {
+    if sc.heights != null { free(sc.heights) }
+    if sc.tops != null { free(sc.tops) }
+    if sc.labels != null {
+        i = 0
+        while i < list.size(sc.labels) {
+            heap.free(list.get_raw(sc.labels, i) as *RowLabel)
+            i = i + 1
+        }
+        list.free(sc.labels)
+    }
+    heap.free(sc)
+}
+
+// A list of rows in a box laid out as a widget is, scrolling inside it: an
+// inventory, a save-game list, a quest log. Its rows are set in the
+// trailing block (rows, row, row_height, draw_rows ...) or by the same
+// calls on what it gives back. It is one widget of the menu, focused and
+// hovered as the others are: activated, with picked(list) the row, when a
+// row is clicked or Enter / A is pressed on the selected one; changed when
+// the selection moves.
+scroll_list(m: *Menu, anchor: int, x: float, y: float, w: float, h: float) -> *Scroll {
+    wd = add(m, LIST, "", anchor, x, y, w, h)
+    sc = scroll_new(m, list.size(m.widgets) - 1)
+    wd.scroll = sc as ptr
+    sc.view = h
+    return sc
+}
+
+// The menu's panel scrolling its widgets: a settings page longer than its
+// panel. Widgets are placed as they would be on a panel tall enough for
+// them all; what is past the panel's bottom scrolls up into it. The focus
+// moved by the keys or pad scrolls the widget it lands on into view. The
+// menu needs a panel (set_panel), before or after.
+scroll_panel(m: *Menu) -> *Scroll {
+    if m.panel_scroll != null { return m.panel_scroll as *Scroll }
+    sc = scroll_new(m, 0 - 1)
+    sc.view = m.panel_h
+    m.panel_scroll = sc as ptr
+    return sc
+}
+
+// A menu's panel's Scroll, or null.
+panel_scroll(m: *Menu) -> *Scroll {
+    if m == null { return null }
+    return m.panel_scroll as *Scroll
+}
+
+// A list widget's Scroll, or null.
+list_scroll(m: *Menu, id: int) -> *Scroll {
+    w = widget(m, id)
+    if w == null { return null }
+    return w.scroll as *Scroll
+}
+
+// The list's widget, for set_focus, activated, changed.
+list_widget(sc: *Scroll) -> int {
+    if sc == null { return 0 - 1 }
+    return sc.id
+}
+
+// --- the block's settings (each also a plain call on a Scroll) ---
+
+// `count` rows, each `height` points tall (variable ones set by row_height).
+rows(_ctx: ptr, count: int, height: float = 28.0) {
+    sc = _ctx as *Scroll
+    if sc == null { return }
+    sc.row_h = height
+    set_row_count(sc, count)
+}
+
+// One more row, saying `text`; `height` points tall, or the list's rows'
+// height when 0.
+row(_ctx: ptr, text: string, height: float = 0.0) {
+    sc = _ctx as *Scroll
+    if sc == null { return }
+    if sc.labels == null { sc.labels = list.new() }
+    while list.size(sc.labels) < sc.count {
+        list.add_raw(sc.labels, heap.new(RowLabel) as ptr)
+    }
+    r = heap.new(RowLabel)
+    r.text = string.copy(text)
+    list.add_raw(sc.labels, r as ptr)
+    set_row_count(sc, sc.count + 1)
+    if height > 0.0 { row_height(_ctx, sc.count - 1, height) }
+}
+
+// One row `height` points tall; the others keep theirs.
+row_height(_ctx: ptr, index: int, height: float) {
+    sc = _ctx as *Scroll
+    if sc == null || index < 0 || index >= sc.count { return }
+    if sc.heights == null {
+        if height == sc.row_h { return }
+        grow_rows(sc, sc.count, true)
+    }
+    (sc.heights as float[])[index] = height
+    sc.tops_stale = true
+}
+
+// Points between one row and the next.
+gap(_ctx: ptr, points: float) {
+    sc = _ctx as *Scroll
+    if sc == null { return }
+    sc.row_gap = points
+    sc.tops_stale = true
+}
+
+// Each row in view drawn by `drawer(context, overlay, row, x, y, w, h,
+// state)` -- pixels, clipped to the list, state the ROW_ bits -- in place
+// of the list's own face and words: a slot's icon and count, a save's
+// picture.
+draw_rows(_ctx: ptr, drawer: fn(ptr, *Hud, int, float, float, float, float, int), context: @keep ptr) {
+    sc = _ctx as *Scroll
+    if sc == null { return }
+    sc.drawer = drawer
+    sc.drawer_context = context
+}
+
+// A scrollbar `width` points wide down the right of the box, its thumb as
+// long as the share of the content in view; 0 for none.
+scrollbar(_ctx: ptr, width: float) {
+    sc = _ctx as *Scroll
+    if sc != null { sc.bar = width }
+}
+
+// How fast a flung scroll slows: a second.
+friction(_ctx: ptr, per_second: float) {
+    sc = _ctx as *Scroll
+    if sc != null { sc.friction = per_second }
+}
+
+// Whether it runs past its ends and springs back (true), or stops at them.
+bounce(_ctx: ptr, on: bool) {
+    sc = _ctx as *Scroll
+    if sc != null { sc.bounce = on }
+}
+
+// How fast it goes back from past an end: a second.
+spring(_ctx: ptr, per_second: float) {
+    sc = _ctx as *Scroll
+    if sc != null { sc.spring = per_second }
+}
+
+// How fast it glides where the wheel, a key or scroll_to sends it: a
+// second; 0 jumps.
+smooth(_ctx: ptr, per_second: float) {
+    sc = _ctx as *Scroll
+    if sc != null { sc.smooth = per_second }
+}
+
+// Points a notch of the wheel moves it.
+wheel_step(_ctx: ptr, points: float) {
+    sc = _ctx as *Scroll
+    if sc != null { sc.wheel = points }
+}
+
+// The row selected to start with, scrolled to.
+start_row(_ctx: ptr, index: int) {
+    sc = _ctx as *Scroll
+    if sc == null { return }
+    set_selected(sc, index)
+    sc.offset = sc.target
+    sc.gliding = false
+}
+
+// --- rows ---
+
+// Room for `need` rows' heights, the new ones the list's rows' height;
+// `create` makes the arrays when there are none.
+grow_rows(sc: *Scroll, need: int, create: bool) {
+    if sc.heights == null && !create { return }
+    if sc.heights != null && need <= sc.cap { return }
+    cap = sc.cap * 2
+    if cap < need { cap = need }
+    if cap < 16 { cap = 16 }
+    heights = calloc(cap, 8)
+    k = 0
+    while k < cap {
+        if sc.heights != null && k < sc.cap {
+            (heights as float[])[k] = (sc.heights as float[])[k]
+        } else {
+            (heights as float[])[k] = sc.row_h
+        }
+        k = k + 1
+    }
+    if sc.heights != null { free(sc.heights) }
+    if sc.tops != null { free(sc.tops) }
+    sc.heights = heights
+    sc.tops = calloc(cap + 1, 8)
+    sc.cap = cap
+    sc.tops_stale = true
+}
+
+set_row_count(sc: *Scroll, count: int) {
+    if sc == null { return }
+    n = count
+    if n < 0 { n = 0 }
+    if sc.heights != null {
+        grow_rows(sc, n, false)
+        // The rows coming back or new are the list's height again.
+        k = sc.count
+        while k < n {
+            (sc.heights as float[])[k] = sc.row_h
+            k = k + 1
+        }
+    }
+    sc.count = n
+    sc.tops_stale = true
+    if sc.selected >= n { sc.selected = n - 1 }
+    measure_list(sc)
+}
+
+row_count(sc: *Scroll) -> int {
+    if sc == null { return 0 }
+    return sc.count
+}
+
+tops_fresh(sc: *Scroll) {
+    if sc.heights == null || !sc.tops_stale { return }
+    t = sc.tops as float[]
+    hs = sc.heights as float[]
+    t[0] = 0.0
+    k = 0
+    while k < sc.count {
+        t[k + 1] = t[k] + hs[k] + sc.row_gap
+        k = k + 1
+    }
+    sc.tops_stale = false
+}
+
+// Where a row starts and how tall it is, points from the list's top.
+row_top(sc: *Scroll, index: int) -> float {
+    if sc == null { return 0.0 }
+    if sc.heights == null { return (index as float) * (sc.row_h + sc.row_gap) }
+    tops_fresh(sc)
+    i = index
+    if i < 0 { i = 0 }
+    if i > sc.count { i = sc.count }
+    return (sc.tops as float[])[i]
+}
+
+row_size(sc: *Scroll, index: int) -> float {
+    if sc == null || index < 0 || index >= sc.count { return 0.0 }
+    if sc.heights == null { return sc.row_h }
+    return (sc.heights as float[])[index]
+}
+
+// A row's words (row), the caller's to free.
+row_label(sc: *Scroll, index: int) -> string {
+    if sc == null || sc.labels == null || index < 0 || index >= list.size(sc.labels) { return string.copy("") }
+    r = list.get_raw(sc.labels, index) as *RowLabel
+    if r.text == null { return string.copy("") }
+    return string.copy(r.text)
+}
+
+rows_content(sc: *Scroll) -> float {
+    if sc.count == 0 { return 0.0 }
+    return row_top(sc, sc.count - 1) + row_size(sc, sc.count - 1)
+}
+
+// The row at `points` down the content: the last that starts at or above
+// it, so a row and the gap under it; 0 above the first.
+row_from(sc: *Scroll, points: float) -> int {
+    if sc.count == 0 || points <= 0.0 { return 0 }
+    if sc.heights == null {
+        pitch = sc.row_h + sc.row_gap
+        if pitch <= 0.0 { return 0 }
+        r = (points / pitch) as int
+        if r >= sc.count { r = sc.count - 1 }
+        return r
+    }
+    tops_fresh(sc)
+    t = sc.tops as float[]
+    lo = 0
+    hi = sc.count - 1
+    while lo < hi {
+        mid = (lo + hi + 1) / 2
+        if t[mid] <= points { lo = mid } else { hi = mid - 1 }
+    }
+    return lo
+}
+
+// The row covering `points` down the content, -1 for a gap or none.
+row_at(sc: *Scroll, points: float) -> int {
+    if sc.count == 0 || points < 0.0 { return 0 - 1 }
+    r = row_from(sc, points)
+    if points >= row_top(sc, r) + row_size(sc, r) { return 0 - 1 }
+    return r
+}
+
+measure_list(sc: *Scroll) {
+    if sc.id < 0 { return }
+    w = widget(sc.menu as *Menu, sc.id)
+    if w == null { return }
+    sc.view = w.h
+    sc.content = rows_content(sc)
+}
+
+// --- the motion ---
+
+scroll_max(sc: *Scroll) -> float {
+    if sc == null || sc.content <= sc.view { return 0.0 }
+    return sc.content - sc.view
+}
+
+scroll_offset(sc: *Scroll) -> float {
+    if sc == null { return 0.0 }
+    return sc.offset
+}
+
+scroll_velocity(sc: *Scroll) -> float {
+    if sc == null { return 0.0 }
+    return sc.velocity
+}
+
+scroll_view(sc: *Scroll) -> float {
+    if sc == null { return 0.0 }
+    return sc.view
+}
+
+scroll_content(sc: *Scroll) -> float {
+    if sc == null { return 0.0 }
+    return sc.content
+}
+
+scroll_held(sc: *Scroll) -> bool {
+    if sc == null { return false }
+    return sc.held || sc.thumb_held
+}
+
+// Whether it moves without being held: flung, gliding or going back from
+// past an end.
+scrolling(sc: *Scroll) -> bool {
+    if sc == null { return false }
+    return sc.gliding || sc.velocity != 0.0 || sc.offset < 0.0 || sc.offset > scroll_max(sc)
+}
+
+clamp_offset(sc: *Scroll, v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    limit = scroll_max(sc)
+    if v > limit { return limit }
+    return v
+}
+
+// Where a glide asked for now starts from: where the last one was going.
+glide_base(sc: *Scroll) -> float {
+    if sc.gliding { return sc.target }
+    return clamp_offset(sc, sc.offset)
+}
+
+// To `points` from the top, within its ends: gliding there when `animate`
+// and it is smooth, there at once otherwise. Any fling stops.
+scroll_to(sc: *Scroll, points: float, animate: bool) {
+    if sc == null { return }
+    if !sc.measured {
+        // A panel not yet laid out: there when it is.
+        sc.waiting = points
+        if sc.waiting < 0.0 { sc.waiting = 0.0 }
+        return
+    }
+    v = clamp_offset(sc, points)
+    sc.velocity = 0.0
+    if animate && sc.smooth > 0.0 {
+        sc.target = v
+        sc.gliding = v != sc.offset
+    } else {
+        sc.offset = v
+        sc.target = v
+        sc.gliding = false
+    }
+}
+
+scroll_by(sc: *Scroll, points: float, animate: bool) {
+    if sc == null { return }
+    scroll_to(sc, glide_base(sc) + points, animate)
+}
+
+// The span from `a` to `b` points down the content brought into view, the
+// least way, gliding when it is smooth; its top when it is taller than the
+// view.
+show_span(sc: *Scroll, a: float, b: float) {
+    at = glide_base(sc)
+    if a < at {
+        scroll_to(sc, a, true)
+    } else if b > at + sc.view {
+        if b - a > sc.view { scroll_to(sc, a, true) } else { scroll_to(sc, b - sc.view, true) }
+    }
+}
+
+// A row brought into view.
+scroll_into_view(sc: *Scroll, index: int) {
+    if sc == null || index < 0 || index >= sc.count { return }
+    measure_list(sc)
+    show_span(sc, row_top(sc, index), row_top(sc, index) + row_size(sc, index))
+}
+
+// How far past an end a drag `over` points past it shows: less and less,
+// never more than RUBBER of the view.
+rubber(sc: *Scroll, over: float) -> float {
+    r = sc.view * RUBBER
+    if r <= 0.0 { return 0.0 }
+    return over * r / (over + r)
+}
+
+unrubber(sc: *Scroll, shown: float) -> float {
+    r = sc.view * RUBBER
+    if shown >= r * 0.999 { return shown * 1000.0 }
+    return shown * r / (r - shown)
+}
+
+// Where a drag at `raw` points puts it: past an end on a rubber band, or
+// at the end when it clamps.
+banded(sc: *Scroll, raw: float) -> float {
+    limit = scroll_max(sc)
+    if raw < 0.0 {
+        if !sc.bounce { return 0.0 }
+        return 0.0 - rubber(sc, 0.0 - raw)
+    }
+    if raw > limit {
+        if !sc.bounce { return limit }
+        return limit + rubber(sc, raw - limit)
+    }
+    return raw
+}
+
+raw_of(sc: *Scroll, shown: float) -> float {
+    limit = scroll_max(sc)
+    if shown < 0.0 { return 0.0 - unrubber(sc, 0.0 - shown) }
+    if shown > limit { return limit + unrubber(sc, shown - limit) }
+    return shown
+}
+
+// One step of `seconds` of the scroll's motion.
+scroll_step(sc: *Scroll, seconds: float) {
+    if sc == null || seconds <= 0.0 { return }
+    if sc.thumb_held || (sc.held && !sc.dragging) {
+        sc.velocity = 0.0
+        sc.last_offset = sc.offset
+        return
+    }
+    if sc.held {
+        // How fast it is dragged: each step's speed, the last ones counting
+        // most, so a fling carries the speed it was let go at.
+        now = (sc.offset - sc.last_offset) / seconds
+        keep = fdlibm.exp(0.0 - seconds / 0.04)
+        sc.velocity = sc.velocity * keep + now * (1.0 - keep)
+        sc.last_offset = sc.offset
+        return
+    }
+    limit = scroll_max(sc)
+    if sc.gliding {
+        sc.offset = sc.target + (sc.offset - sc.target) * fdlibm.exp(0.0 - sc.smooth * seconds)
+        if fabs(sc.offset - sc.target) < SETTLE {
+            sc.offset = sc.target
+            sc.gliding = false
+        }
+        return
+    }
+    if sc.velocity != 0.0 {
+        sc.offset = sc.offset + sc.velocity * seconds
+        outward = (sc.offset < 0.0 && sc.velocity < 0.0) || (sc.offset > limit && sc.velocity > 0.0)
+        if outward && !sc.bounce {
+            sc.offset = clamp_offset(sc, sc.offset)
+            sc.velocity = 0.0
+        } else if outward {
+            sc.velocity = sc.velocity * fdlibm.exp(0.0 - OVER_DRAG * seconds)
+            // Never further than a drag could take it.
+            if sc.offset < 0.0 - sc.view * RUBBER { sc.offset = 0.0 - sc.view * RUBBER }
+            if sc.offset > limit + sc.view * RUBBER { sc.offset = limit + sc.view * RUBBER }
+        } else if sc.offset < 0.0 || sc.offset > limit {
+            // Coming back in under its own speed: the spring takes it.
+            sc.velocity = 0.0
+        } else {
+            sc.velocity = sc.velocity * fdlibm.exp(0.0 - sc.friction * seconds)
+        }
+        if fabs(sc.velocity) < STOP_SPEED { sc.velocity = 0.0 }
+    }
+    if sc.velocity == 0.0 && (sc.offset < 0.0 || sc.offset > limit) {
+        if !sc.bounce {
+            sc.offset = clamp_offset(sc, sc.offset)
+        } else {
+            edge = 0.0
+            if sc.offset > limit { edge = limit }
+            sc.offset = edge + (sc.offset - edge) * fdlibm.exp(0.0 - sc.spring * seconds)
+            if fabs(sc.offset - edge) < SETTLE { sc.offset = edge }
+        }
+    }
+    sc.target = clamp_offset(sc, sc.offset)
+}
+
+// Every scroll of every menu on the stack moved on by `seconds`: the
+// engine's, after process, each frame; a program driving its own stack
+// calls it as often.
+advance(s: *MenuStack, seconds: float) {
+    if s == null { return }
+    k = 0
+    while k < list.size(s.menus) {
+        m = list.get_raw(s.menus, k) as *Menu
+        if m.scrolls != null {
+            i = 0
+            while i < list.size(m.scrolls) {
+                scroll_step(list.get_raw(m.scrolls, i) as *Scroll, seconds)
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+// --- the selection ---
+
+selected(sc: *Scroll) -> int {
+    if sc == null { return 0 - 1 }
+    return sc.selected
+}
+
+// The row activated this frame -- clicked, or Enter / A on it -- or -1.
+picked(sc: *Scroll) -> int {
+    if sc == null { return 0 - 1 }
+    return sc.picked
+}
+
+// A row selected (-1 for none) and scrolled into view.
+set_selected(sc: *Scroll, index: int) {
+    if sc == null { return }
+    i = index
+    if i >= sc.count { i = sc.count - 1 }
+    if i < 0 { i = 0 - 1 }
+    if i != sc.selected {
+        sc.selected = i
+        w = widget(sc.menu as *Menu, sc.id)
+        if w != null { w.changed = true }
+    }
+    if i >= 0 { scroll_into_view(sc, i) }
+}
+
+// Up or down a row from the selected; false when there is none that way,
+// so the menu's focus moves on.
+list_move(sc: *Scroll, direction: int) -> bool {
+    if sc.count == 0 { return false }
+    if sc.selected < 0 {
+        set_selected(sc, 0)
+        return true
+    }
+    to = sc.selected + direction
+    if to < 0 || to >= sc.count { return false }
+    set_selected(sc, to)
+    return true
+}
+
+// A view's height of rows on, or back.
+list_page(sc: *Scroll, direction: int) {
+    if sc.count == 0 { return }
+    from = sc.selected
+    if from < 0 { from = 0 }
+    measure_list(sc)
+    at = row_top(sc, from) + (direction as float) * sc.view * PAGE_SHARE
+    to = row_from(sc, at)
+    if at < 0.0 { to = 0 }
+    if to == from { to = from + direction }
+    set_selected(sc, to)
+}
+
+list_end(sc: *Scroll, direction: int) {
+    if sc.count == 0 { return }
+    if direction < 0 { set_selected(sc, 0) } else { set_selected(sc, sc.count - 1) }
+}
+
+// The rows laid out and drawn at the last draw: how many, and the first
+// (-1 for none). However many rows a list has, only those in view are.
+rows_laid(sc: *Scroll) -> int {
+    if sc == null { return 0 }
+    return sc.laid
+}
+
+first_laid(sc: *Scroll) -> int {
+    if sc == null { return 0 - 1 }
+    return sc.first
+}
+
+// --- where it is on the screen ---
+
+// The box it scrolls in, pixels.
+viewport_rect(o: *Hud, sc: *Scroll) -> (float, float, float, float) {
+    if sc == null { return 0.0, 0.0, 0.0, 0.0 }
+    m = sc.menu as *Menu
+    if sc.id < 0 { return panel_rect(o, m) }
+    return widget_rect(o, m, sc.id)
+}
+
+// Pixels a point, as it is drawn.
+scroll_unit(o: *Hud, sc: *Scroll) -> float {
+    m = sc.menu as *Menu
+    if sc.id < 0 {
+        _x, _y, _w, h = panel_rect(o, m)
+        if m.panel_h <= 0.0 { return hud.px(o, 1.0) }
+        return h / m.panel_h
+    }
+    w = widget(m, sc.id)
+    _x, _y, _w, h = widget_rect(o, m, sc.id)
+    if w.h <= 0.0 { return hud.px(o, 1.0) }
+    return h / w.h
+}
+
+// A row's box, pixels: where it is drawn, in view or not.
+row_rect(o: *Hud, sc: *Scroll, index: int) -> (float, float, float, float) {
+    if sc == null || sc.id < 0 || index < 0 || index >= sc.count { return 0.0, 0.0, 0.0, 0.0 }
+    x, y, w, _h = viewport_rect(o, sc)
+    k = scroll_unit(o, sc)
+    return x, y + (row_top(sc, index) - sc.offset) * k, w - bar_room(sc) * k, row_size(sc, index) * k
+}
+
+// The row under a pixel, -1 for none (a gap, the scrollbar, outside).
+row_under(o: *Hud, sc: *Scroll, px: float, py: float) -> int {
+    if sc == null || sc.id < 0 { return 0 - 1 }
+    x, y, w, h = viewport_rect(o, sc)
+    if px < x || py < y || px >= x + w || py >= y + h { return 0 - 1 }
+    if on_bar(o, sc, px) { return 0 - 1 }
+    k = scroll_unit(o, sc)
+    return row_at(sc, sc.offset + (py - y) / k)
+}
+
+bar_shown(sc: *Scroll) -> bool { return sc.bar > 0.0 && sc.content > sc.view + SETTLE }
+
+// The width the rows give up to the bar, points.
+bar_room(sc: *Scroll) -> float {
+    if sc.id < 0 || !bar_shown(sc) { return 0.0 }
+    return sc.bar + BAR_ROOM * 2.0
+}
+
+// The thumb: its top down the view and its length, points.
+thumb(sc: *Scroll) -> (float, float) {
+    if sc == null || sc.content <= sc.view || sc.content <= 0.0 { return 0.0, 0.0 }
+    length = sc.view * sc.view / sc.content
+    if length < MIN_THUMB { length = MIN_THUMB }
+    if length > sc.view { length = sc.view }
+    limit = scroll_max(sc)
+    along = clamp_offset(sc, sc.offset) / limit
+    return along * (sc.view - length), length
+}
+
+// The thumb's box, pixels; nothing when there is no bar.
+thumb_rect(o: *Hud, sc: *Scroll) -> (float, float, float, float) {
+    if sc == null || !bar_shown(sc) { return 0.0, 0.0, 0.0, 0.0 }
+    x, y, w, _h = viewport_rect(o, sc)
+    k = scroll_unit(o, sc)
+    down, length = thumb(sc)
+    return x + w - (sc.bar + BAR_ROOM) * k, y + down * k, sc.bar * k, length * k
+}
+
+// Whether a pixel's x is on the bar's strip.
+on_bar(o: *Hud, sc: *Scroll, px: float) -> bool {
+    if !bar_shown(sc) { return false }
+    x, _y, w, _h = viewport_rect(o, sc)
+    k = scroll_unit(o, sc)
+    wide = sc.bar
+    if wide < BAR_HIT { wide = BAR_HIT }
+    return px >= x + w - (wide + BAR_ROOM) * k && px < x + w
+}
+
+// --- the frame's input ---
+
+scrolls_new_frame(m: *Menu) {
+    i = 0
+    while i < list.size(m.scrolls) {
+        sc = list.get_raw(m.scrolls, i) as *Scroll
+        sc.picked = 0 - 1
+        i = i + 1
+    }
+}
+
+// A scrolling panel's view and content measured, its widgets' bottom and
+// as much room under it as there is over the first.
+panel_measure(o: *Hud, m: *Menu) {
+    sc = m.panel_scroll as *Scroll
+    sc.view = m.panel_h
+    unit = hud.px(o, 1.0)
+    if unit <= 0.0 { return }
+    _px, py, _pw, _ph = placed_panel(o, m)
+    first = true
+    lo = 0.0
+    hi = 0.0
+    i = 0
+    while i < list.size(m.widgets) {
+        _wx, wy, _ww, wh = placed_widget(o, widget(m, i))
+        if first || wy < lo { lo = wy }
+        if first || wy + wh > hi { hi = wy + wh }
+        first = false
+        i = i + 1
+    }
+    room = lo - py
+    if room < 0.0 { room = 0.0 }
+    sc.content = (hi - py + room) / unit
+    if first { sc.content = 0.0 }
+    if !sc.measured {
+        sc.measured = true
+        if sc.waiting >= 0.0 { scroll_to(sc, sc.waiting, false) }
+        sc.waiting = 0.0 - 1.0
+    }
+}
+
+scrolls_layout(o: *Hud, m: *Menu) {
+    if m.panel_scroll != null && m.has_panel { panel_measure(o, m) }
+    i = 0
+    while i < list.size(m.scrolls) {
+        sc = list.get_raw(m.scrolls, i) as *Scroll
+        if sc.id >= 0 { measure_list(sc) }
+        i = i + 1
+    }
+}
+
+// The list under the cursor, or the panel's when the cursor is in it, or null.
+scroll_under(o: *Hud, m: *Menu, px: float, py: float) -> *Scroll {
+    w = widget(m, m.hover)
+    if w != null && w.kind == LIST { return w.scroll as *Scroll }
+    if m.panel_scroll != null && m.has_panel {
+        x, y, pw, ph = panel_rect(o, m)
+        if px >= x && py >= y && px < x + pw && py < y + ph { return m.panel_scroll as *Scroll }
+    }
+    return null
+}
+
+scrolls_hover(o: *Hud, m: *Menu, px: float, py: float) {
+    i = 0
+    while i < list.size(m.scrolls) {
+        sc = list.get_raw(m.scrolls, i) as *Scroll
+        sc.hover_row = 0 - 1
+        if sc.id >= 0 && sc.id == m.hover { sc.hover_row = row_under(o, sc, px, py) }
+        i = i + 1
+    }
+}
+
+// A press on a scrollbar: on the thumb it takes the thumb, above or below
+// it a page that way. True when it was on one.
+bars_press(o: *Hud, m: *Menu, px: float, py: float) -> bool {
+    sc = scroll_under(o, m, px, py)
+    if sc == null || !on_bar(o, sc, px) { return false }
+    _x, ty, _w, th = thumb_rect(o, sc)
+    sc.velocity = 0.0
+    if py >= ty && py < ty + th {
+        sc.thumb_held = true
+        sc.thumb_grab = py - ty
+        sc.gliding = false
+        sc.offset = clamp_offset(sc, sc.offset)
+    } else if py < ty {
+        scroll_by(sc, 0.0 - sc.view * PAGE_SHARE, true)
+    } else {
+        scroll_by(sc, sc.view * PAGE_SHARE, true)
+    }
+    m.armed = 0 - 1
+    if sc.id >= 0 { m.focus = sc.id }
+    return true
+}
+
+// A press on a list's rows or a scrolling panel: held, a drag if it moves.
+// It catches a fling; a press that stops one fast clicks nothing.
+content_press(o: *Hud, m: *Menu, px: float, py: float) {
+    sc = scroll_under(o, m, px, py)
+    if sc == null { return }
+    caught = fabs(sc.velocity) > CATCH_SPEED || sc.gliding
+    sc.held = true
+    sc.dragging = false
+    sc.press_y = py
+    sc.press_raw = raw_of(sc, sc.offset)
+    sc.last_offset = sc.offset
+    sc.velocity = 0.0
+    sc.gliding = false
+    sc.press_row = sc.hover_row
+    if caught {
+        sc.press_row = 0 - 1
+        m.armed = 0 - 1
+    }
+}
+
+scrolls_drag(o: *Hud, m: *Menu, px: float, py: float) {
+    i = 0
+    while i < list.size(m.scrolls) {
+        sc = list.get_raw(m.scrolls, i) as *Scroll
+        if sc.thumb_held {
+            _x, vy, _w, _h = viewport_rect(o, sc)
+            k = scroll_unit(o, sc)
+            _t, length = thumb(sc)
+            run = (sc.view - length) * k
+            if run > 0.0 {
+                along = (py - sc.thumb_grab - vy) / run
+                if along < 0.0 { along = 0.0 }
+                if along > 1.0 { along = 1.0 }
+                sc.offset = along * scroll_max(sc)
+                sc.target = sc.offset
+            }
+        } else if sc.held {
+            k = scroll_unit(o, sc)
+            dy = (py - sc.press_y) / k
+            if !sc.dragging && fabs(dy) > DRAG_SLOP {
+                // A drag, not a click: nothing under it is pressed now.
+                sc.dragging = true
+                sc.press_row = 0 - 1
+                m.armed = 0 - 1
+            }
+            if sc.dragging { sc.offset = banded(sc, sc.press_raw - dy) }
+        }
+        i = i + 1
+    }
+}
+
+// The button up: a press that did not drag picks the row it went down and
+// came up on; a drag goes on at its speed.
+scrolls_release(m: *Menu) {
+    i = 0
+    while i < list.size(m.scrolls) {
+        sc = list.get_raw(m.scrolls, i) as *Scroll
+        if sc.held && !sc.dragging && sc.id >= 0 && sc.press_row >= 0 && sc.press_row == sc.hover_row {
+            set_selected(sc, sc.press_row)
+            sc.picked = sc.press_row
+            w = widget(m, sc.id)
+            if w != null { w.activated = true }
+        }
+        if sc.held && !sc.dragging { sc.velocity = 0.0 }
+        sc.held = false
+        sc.dragging = false
+        sc.thumb_held = false
+        sc.press_row = 0 - 1
+        i = i + 1
+    }
+}
+
+scrolls_wheel(o: *Hud, m: *Menu, px: float, py: float, notches: float) {
+    if notches == 0.0 { return }
+    sc = scroll_under(o, m, px, py)
+    if sc == null || sc.held || sc.thumb_held { return }
+    // Up the wheel (positive) is up the content.
+    scroll_by(sc, 0.0 - notches * sc.wheel, true)
+}
+
+// The focus moved by the keys or pad: a list it lands on selects a row,
+// and a scrolling panel brings the widget into view.
+focus_moved(o: *Hud, m: *Menu, keyed: bool) {
+    w = widget(m, m.focus)
+    if w == null { return }
+    if keyed && w.kind == LIST {
+        sc = w.scroll as *Scroll
+        if sc.selected < 0 && sc.count > 0 { set_selected(sc, 0) }
+    }
+    // Only for the keys and pad: a widget clicked where it shows stays put
+    // under the cursor until the button comes up on it.
+    if keyed && m.panel_scroll != null && m.has_panel {
+        ps = m.panel_scroll as *Scroll
+        unit = hud.px(o, 1.0)
+        if unit <= 0.0 { return }
+        _px, py, _pw, _ph = placed_panel(o, m)
+        _wx, wy, _ww, _wh = placed_widget(o, w)
+        down = (wy - py) / unit
+        show_span(ps, down - FOCUS_ROOM, down + w.h + FOCUS_ROOM)
+    }
+}
+
+// --- drawing ---
+
+// A scrolling panel's widgets, those that reach into it, and its bar.
+draw_scrolled_panel(o: *Hud, m: *Menu, on_top: bool, t: Theme) {
+    ps = m.panel_scroll as *Scroll
+    if m.has_panel { panel_measure(o, m) }
+    x, y, w, h = panel_rect(o, m)
+    i = 0
+    while i < list.size(m.widgets) {
+        wx, wy, ww, wh = widget_rect(o, m, i)
+        // Room for its focus ring.
+        ring = hud.px(o, 3.0)
+        if !m.has_panel || (wy + wh + ring > y && wy - ring < y + h && wx + ww + ring > x && wx - ring < x + w) {
+            draw_widget(o, m, i, on_top, t)
+        }
+        i = i + 1
+    }
+    if m.has_panel { draw_bar(o, ps, t) }
+}
+
+draw_bar(o: *Hud, sc: *Scroll, t: Theme) {
+    if !bar_shown(sc) { return }
+    x, y, w, h = viewport_rect(o, sc)
+    k = scroll_unit(o, sc)
+    bx = x + w - (sc.bar + BAR_ROOM) * k
+    bw = sc.bar * k
+    hud.round_rect(o, bx, y + BAR_ROOM * k, bw, h - BAR_ROOM * 2.0 * k, bw * 0.5, t.face_down)
+    tx, ty, tw, th = thumb_rect(o, sc)
+    colour = t.text_dim
+    if sc.thumb_held { colour = t.accent }
+    hud.round_rect(o, tx, ty, tw, th, tw * 0.5, colour)
+}
+
+// A list: its ground, the rows in view and nothing else, cut to its box,
+// and its bar.
+draw_list(o: *Hud, m: *Menu, id: int, x: float, y: float, w: float, h: float, on_top: bool, t: Theme) {
+    wd = widget(m, id)
+    sc = wd.scroll as *Scroll
+    measure_list(sc)
+    hud.rect(o, x, y, w, h, t.field)
+    clipped = hud.push_clip(o, x, y, w, h)
+    k = 1.0
+    if wd.h > 0.0 { k = h / wd.h }
+    rw = w - bar_room(sc) * k
+    sc.laid = 0
+    sc.first = 0 - 1
+    if sc.count > 0 {
+        i = row_from(sc, sc.offset)
+        while i < sc.count {
+            down = row_top(sc, i) - sc.offset
+            if down >= sc.view { break }
+            if down + row_size(sc, i) > 0.0 {
+                if sc.first < 0 { sc.first = i }
+                draw_row(o, m, sc, i, x, y + down * k, rw, row_size(sc, i) * k, k, on_top, t)
+                sc.laid = sc.laid + 1
+            }
+            i = i + 1
+        }
+    }
+    if clipped { hud.pop_clip(o) }
+    draw_bar(o, sc, t)
+}
+
+draw_row(o: *Hud, m: *Menu, sc: *Scroll, i: int, x: float, y: float, w: float, h: float, k: float, on_top: bool, t: Theme) {
+    state = 0
+    if sc.selected == i { state = state + ROW_SELECTED }
+    if on_top && m.hover == sc.id && sc.hover_row == i { state = state + ROW_HOVERED }
+    if on_top && sc.held && sc.press_row == i { state = state + ROW_PRESSED }
+    if on_top && m.focus == sc.id { state = state + ROW_FOCUSED }
+    if sc.drawer != null {
+        sc.drawer(sc.drawer_context, o, i, x, y, w, h, state)
+        return
+    }
+    face = t.face
+    if (state & ROW_HOVERED) != 0 { face = t.face_hover }
+    if (state & ROW_PRESSED) != 0 { face = t.face_down }
+    hud.rect(o, x, y, w, h, face)
+    if (state & ROW_SELECTED) != 0 { hud.rect(o, x, y, 4.0 * k, h, t.accent) }
+    if sc.labels != null && i < list.size(sc.labels) {
+        r = list.get_raw(sc.labels, i) as *RowLabel
+        if r.text != null {
+            // One line, sized by the list's rows and cut to its own row.
+            line = h
+            if line > sc.row_h * k { line = sc.row_h * k }
+            size = line * 0.5
+            pad = 10.0 * k
+            clipped = hud.push_clip(o, x + pad, y, w - pad * 2.0, h)
+            hud.text(o, x + pad, y + (h - size) * 0.5 - size * 0.1, size, r.text, t.text)
+            if clipped { hud.pop_clip(o) }
+        }
     }
 }
