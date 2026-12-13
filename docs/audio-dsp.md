@@ -77,7 +77,8 @@ block form: a function of your own program with a builder's name (`drive`,
 so name your own differently.
 
 `examples/audio_dsp.ae` is the scene above, a kart going round a track, a
-walker crossing from grass to gravel, the wind, the blips and an FM bell, with a HUD of
+walker crossing from grass to gravel, the wind and the blips (and an FM
+bell over them with `AE3D_DSP_BELL=1`), with a HUD of
 what each voice is doing, on Vulkan or OpenGL; `AE3D_DSP_WAV=out.wav` writes
 eight seconds of it offline first, no device needed.
 
