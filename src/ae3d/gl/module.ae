@@ -61,6 +61,8 @@ import ae3d.glyphs
 
 exports (
     GLRenderer, ProgramSlots, TextureEntry, Skybox,
+    GL41_TEXTURES, program_samplers, fragment_samplers_of, vertex_samplers_of, most_stage_samplers, most_samplers_label,
+    programs_counted, max_fragment_textures,
     skybox_create, skybox_free,
     renderer_new, renderer_free, renderer_serial, backend, gl_version,
     renderer_add_light, renderer_remove_light, renderer_light_count, renderer_light, renderer_model_count, renderer_model,
@@ -3582,6 +3584,7 @@ hooked_program(h: *LitHooks, vertex: int, pixel: int, label: string) -> int {
     if pixel >= 0 {
         ps = lithooks.stage_shader(h, pixel)
         if ps == null { ps = lit_pixel_blank() }
+        if ps != null { lit.gl_share_textures(ps) }
     } else if pixel == 0 - 1 {
         ps = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 }, lit.DrawMaterial { alpha: 0.0 }, Texture { image: null })
     } else {
@@ -4013,9 +4016,179 @@ compile_program(vertex_source: string, fragment_source: string, label: string) -
     program = gl_program_create(vertex_source, fragment_source)
     if program == 0 {
         println("ae3d: ${label} program failed: ${gl_program_log()}")
+    } else {
+        count_samplers(program, vertex_source, fragment_source, label)
     }
     return program
 }
+
+// ── The textures a program samples ─────────────────────────────────────
+//
+// OpenGL 4.1 guarantees a stage 16 textures (MAX_TEXTURE_IMAGE_UNITS), and
+// macOS gives no more: a program whose fragment shader samples a 17th does
+// not link there, where Mesa's drivers take 32. Each program made is
+// counted as it links -- the samplers the driver kept, each by the stage
+// that declares it -- and one past 16 is said, so a run where it linked
+// all the same still shows what macOS would refuse; the counts are kept
+// by the program's label for the tests (fragment_samplers_of).
+
+// The textures a stage of OpenGL 4.1 may sample on every driver.
+const GL41_TEXTURES = 16
+
+struct SamplerCount {
+    label: string
+    fragment: int
+    vertex: int
+}
+
+var g_sampler_counts: ptr = null   // list of *SamplerCount, by label, the last made of each
+
+// Whether `source` declares a uniform sampler named `name`.
+fn declares_sampler(source: string, name: string) -> bool {
+    key = " ${name};"
+    at = string.index_of(source, key)
+    while at >= 0 {
+        start = at
+        while start > 0 && string.char_at(source, start - 1) != 10 { start = start - 1 }
+        line = string.substring(source, start, at)
+        if string.starts_with(line, "uniform ") == 1 && string.contains(line, "sampler") == 1 { return true }
+        at = string.index_of_from(source, key, at + 1)
+    }
+    return false
+}
+
+// GL's sampler types: the 1D to cube ones and their shadows and
+// rectangles, the arrays, buffers and integer ones, the multisampled and
+// the cube arrays.
+fn is_sampler_type(t: int) -> bool {
+    if t >= 35677 && t <= 35684 { return true }    // SAMPLER_1D .. SAMPLER_2D_RECT_SHADOW
+    if t >= 36288 && t <= 36293 { return true }    // SAMPLER_1D_ARRAY .. SAMPLER_CUBE_SHADOW
+    if t >= 36297 && t <= 36312 { return true }    // INT_SAMPLER_1D .. UNSIGNED_INT_SAMPLER_BUFFER
+    if t >= 37128 && t <= 37133 { return true }    // SAMPLER_2D_MULTISAMPLE .. its arrays
+    return t >= 36876 && t <= 36879                // SAMPLER_CUBE_MAP_ARRAY ..
+}
+
+// The textures the linked `program` samples that `source`, one of its
+// stages, declares: its active sampler uniforms (an array's each), as the
+// driver kept them.
+program_samplers(program: int, source: string) -> int {
+    if program == 0 { return 0 }
+    uniforms = object_integer(program, glapi.ACTIVE_UNIFORMS, false)
+    length_cell = calloc(1, 4)
+    size_cell = calloc(1, 4)
+    type_cell = calloc(1, 4)
+    name = calloc(1, 256)
+    count = 0
+    k = 0
+    while k < uniforms {
+        glapi.glGetActiveUniform(program as uint32, k as uint32, 255, length_cell, size_cell, type_cell, name)
+        length = (length_cell as int[])[0]
+        size = (size_cell as int[])[0]
+        kind = (type_cell as int[])[0]
+        if is_sampler_type(kind) && length > 0 {
+            n = bytes.string_from_ptr(name, length)
+            bracket = string.index_of(n, "[")
+            if bracket > 0 { n = string.substring(n, 0, bracket) }
+            if declares_sampler(source, n) { count = count + size }
+        }
+        k = k + 1
+    }
+    free(name)
+    free(length_cell)
+    free(size_cell)
+    free(type_cell)
+    return count
+}
+
+fn count_samplers(program: int, vertex_source: string, fragment_source: string, label: string) {
+    fragment = program_samplers(program, fragment_source)
+    vertex = program_samplers(program, vertex_source)
+    if g_sampler_counts == null { g_sampler_counts = list.new() }
+    c = null as *SamplerCount
+    k = 0
+    while k < list.size(g_sampler_counts) && c == null {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.label == label { c = e }
+        k = k + 1
+    }
+    if c == null {
+        c = heap.new(SamplerCount)
+        c.label = label
+        list.add_raw(g_sampler_counts, c as ptr)
+    }
+    c.fragment = fragment
+    c.vertex = vertex
+    if fragment > GL41_TEXTURES || vertex > GL41_TEXTURES {
+        println("ae3d: ${label} program samples ${fragment} textures in its fragment shader and ${vertex} in its vertex shader, past OpenGL 4.1's ${GL41_TEXTURES} a stage: it does not link on macOS")
+    }
+}
+
+// How many textures the fragment shader of the last program made with the
+// label `label` samples, as its driver kept them (program_samplers); -1 for
+// none made.
+fragment_samplers_of(label: string) -> int {
+    c = sampler_count_of(label)
+    if c == null { return 0 - 1 }
+    return c.fragment
+}
+
+// And its vertex shader.
+vertex_samplers_of(label: string) -> int {
+    c = sampler_count_of(label)
+    if c == null { return 0 - 1 }
+    return c.vertex
+}
+
+// The most textures any program's stage made so far samples, and how
+// many programs were counted.
+most_stage_samplers() -> int {
+    most = 0
+    if g_sampler_counts == null { return 0 }
+    k = 0
+    while k < list.size(g_sampler_counts) {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.fragment > most { most = e.fragment }
+        if e.vertex > most { most = e.vertex }
+        k = k + 1
+    }
+    return most
+}
+
+// The label of the program whose stage samples the most (most_stage_samplers).
+most_samplers_label() -> string {
+    most = 0 - 1
+    label = ""
+    if g_sampler_counts == null { return label }
+    k = 0
+    while k < list.size(g_sampler_counts) {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.fragment > most || e.vertex > most {
+            if e.fragment > e.vertex { most = e.fragment } else { most = e.vertex }
+            label = e.label
+        }
+        k = k + 1
+    }
+    return label
+}
+
+programs_counted() -> int {
+    if g_sampler_counts == null { return 0 }
+    return list.size(g_sampler_counts)
+}
+
+fn sampler_count_of(label: string) -> *SamplerCount {
+    if g_sampler_counts == null { return null }
+    k = 0
+    while k < list.size(g_sampler_counts) {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.label == label { return e }
+        k = k + 1
+    }
+    return null
+}
+
+// The textures this context lets a fragment shader sample (16 on macOS).
+max_fragment_textures() -> int { return gl_integer(glapi.MAX_TEXTURE_IMAGE_UNITS, 0, 1) }
 
 slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     count = list.size(r.programs)
@@ -4782,6 +4955,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
     // OpenGL's GLSL from the trees the Vulkan backend's SPIR-V was made from.
     lv = lit.lit_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, frame.Presses { count: 0 }, Texture { image: null })
     lp = lit_pixel_blank()
+    lit.gl_share_textures(lp)
     if !gpu.link(lv, lp) {
         println("ae3d: default program failed: ${gpu.last_error()}")
         return 0

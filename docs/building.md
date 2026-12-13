@@ -69,6 +69,26 @@ stops and lists what there is; it never takes another device in its place,
 nor falls back to OpenGL. A swapchain or a present that fails names the
 device, its kind and the window system with the VkResult.
 
+Where the only device that can present to the window is a CPU rasterizer
+and a GPU beside it cannot -- RADV or ANV under an X server without DRI3,
+which Mesa reports as `vulkan: No DRI3 support detected - required for
+presentation` -- the engine does not take lavapipe (every frame on the
+CPU, a whole core and seconds a frame, with nothing said): Vulkan is
+refused, naming the GPU, and `ae3d.engine` draws through OpenGL in a new
+window, as it does wherever Vulkan will not start for a window
+(`ae3d: Vulkan would not draw to the window (...); drawing through
+OpenGL`). `AE3D_VK_DEVICE=llvmpipe` takes the CPU device all the same, and
+`AE3D_API=vulkan` holds the run to Vulkan: then a Vulkan that will not
+start ends it, saying why.
+
+Once running, a window whose frames cannot be shown any more -- its
+surface or device lost, or two seconds of frames in a row that could not be
+begun or presented (a swapchain that will not be made at the window's
+size, an acquire or present failing; a minimised window is not counted) --
+ends the run with `ae3d: the Vulkan frames cannot be shown any more
+(...); the run ends` (`vulkan.frames_lost()`), where it used to go on
+asking for frames that never came, at a whole core, for ever.
+
 ## Building a program
 
 With the toolchain alone, from the repository root:

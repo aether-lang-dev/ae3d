@@ -291,6 +291,39 @@ sampler `surface_hook_straw` (`surface_hook_` + `gpu.samplers_name(hook,
 k)`). A captured struct's type is declared by its own name, so it is not
 one of the lit shader's (`Draw`, `Eye`, `HookVertex` and the rest).
 
+### OpenGL's textures: 16 a stage on macOS
+
+OpenGL 4.1 guarantees a shader stage 16 textures
+(`GL_MAX_TEXTURE_IMAGE_UNITS`), and macOS's OpenGL gives no more; a
+program sampling a 17th does not link there (Mesa's drivers take 32, so
+Linux alone would never show it). The lit pixel shader declares 16, so the
+wheat's one texture made 17 and its hooked program did not link on an
+Apple M-series Mac, the models with the hooks drawn without them.
+
+The OpenGL backend draws no surface map, ground layers or decals (their
+switches are never on there), so it reads the two of those textures it
+would otherwise sample through one of their type: the surface map through
+the colour's texture, which its sampler, never set, read already, and the
+decals' pictures through the layers' array, which no one binds
+(`lit.gl_share_textures`, over `gpu.gl_share_texture(s, capture, onto)`:
+on OpenGL the GLSL `#define`s the one as the other and declares no sampler
+for it; the Vulkan GLSL, the SPIR-V and the tree's hash are as they were,
+and so is every frame). That leaves the lit program 14 of the 16, the
+wheat's hooked one 15, and so **a surface hook can sample two textures on
+every OpenGL, seven on Vulkan**; a vertex hook all its seven on both (the
+lit vertex shader's grass field and skin rows take two of its stage's 16). A
+program past that fails to link on macOS with the driver's message, and is
+drawn without its hooks.
+
+So that a Linux run shows what macOS would refuse, the OpenGL backend
+counts what every program it makes samples as it links -- the active
+sampler uniforms the driver kept (`glGetActiveUniform`), each by the
+stage that declares it -- says any stage past 16, and keeps the counts by
+the program's label: `gl.fragment_samplers_of(label)`,
+`gl.vertex_samplers_of(label)`, `gl.most_stage_samplers()` and
+`gl.most_samplers_label()`, with `gl.max_fragment_textures()` the
+context's own limit.
+
 ## What quotegen writes
 
 A generator beside the program writes the hooked shaders' SPIR-V, as for a
@@ -326,7 +359,8 @@ their SPIR-V on the model, both the program's and kept as long as it draws
 with them; several models may share one `LitHooks`, each draw reading the
 captures as they are then. SPIR-V whose hash is not `lithooks.hash(h)` is
 refused when it is set, the model drawn as it was, and said, naming the
-hooks and saying to run the generator again (core does not import the
+hooks and both hashes (`ae3d: lit hooks wheat are stale: ...`) and saying
+to run the generator again (core does not import the
 shaders: `lithooks.hooks` gives it the check). `spirv` may be null on
 OpenGL. A hooked model is never merged into another's draw, and counts as
 moving for the lamps' static shadow layers.
@@ -426,8 +460,13 @@ above, the hash (the same for other values, another for another hook), the
 refusals, and on the CPU the vertex hook moving four points where the same
 arithmetic in plain Aether puts them (to 1e-5), an instance's data lifting
 one, and the lit pixel shader
-with the surface hook being the one without it plus the hook's light; and
-`add_lit` writing the module with `lithooks.hash`'s hash.
+with the surface hook being the one without it plus the hook's light;
+OpenGL's textures a stage, each stage hooked and not held to 16 (the lit
+pixel shader 14 once it shares two, the hooked 15) and its Vulkan GLSL
+unchanged by the sharing; and `add_lit` writing the module with
+`lithooks.hash`'s hash. On OpenGL, `tests/test_lit_hooks_drawn.ae` checks
+the driver's own counts: the lit program at most 14, the wheat's at most
+15, and no program made past 16.
 
 `tests/test_lit_hooks_drawn.ae` draws the same hooks on OpenGL and on
 Vulkan (their SPIR-V `tests/lib/wheathooks_spirv`, written by
@@ -439,7 +478,9 @@ finding no stalk where the middle one stood and the stalks where it went;
 their shadow alone (the stalks faded from the camera's view) moves with the
 pusher and is the unhooked one's with it at nothing; the sphere is the same
 in every frame; SPIR-V made for other hooks is refused and the model drawn
-as it was; and with the hooks taken away the frame is the unhooked one.
+as it was (the test makes it as the hooks' own with the hash plus one, so
+the "are stale" message it prints, its two hashes one apart, is expected
+on every platform: it says so on the line before); and with the hooks taken away the frame is the unhooked one.
 Each instance's own data moves and tints that instance alone: the middle
 stalk lifted by its data (the pick finding it above where it stood, the
 stalk beside it unchanged to the channel), the last reddened through

@@ -134,7 +134,7 @@ apps_part() {
 # The suites the first shard's steps run again: the validation layer's, the
 # probes', and the determinism trail's.
 ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
-    test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view"
+    test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view test_pushers"
 in_tier() {   # in_tier <tier>...: whether this run covers any of them
     [ "$TIER" = all ] && return 0
     for wanted in "$@"; do
@@ -1016,7 +1016,7 @@ esac
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
+for name in test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window test_pushers; do
     reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"
