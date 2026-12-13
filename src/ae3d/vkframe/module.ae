@@ -82,7 +82,7 @@ import std.io
 import ae3d.profiler
 import std.string
 
-exports (picture_update, set_lit_hooks, clear_lit_hooks, frame_serial_now,
+exports (frames_lost, picture_update, set_lit_hooks, clear_lit_hooks, frame_serial_now,
     set_first_instance,
     STAGE_MEASURE, STAGE_DRAW, STAGE_READ, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
@@ -194,6 +194,15 @@ var g_in_flight: ptr = null        // VkFence[FRAMES]
 var g_frame = 0
 var g_image_index = 0
 var g_needs_resize = false
+// Frames in a row that could not be begun or shown for a reason that does
+// not pass (a swapchain that would not be made at a size the window has,
+// an acquire or present that failed), and whether the window's frames are
+// lost for good: a surface or device lost, or FRAMES_LOST_AFTER such frames.
+// The engine's loop ends the run then (frames_lost), where it went on
+// asking for frames that never came, at a whole core, for ever.
+var g_failed_frames = 0
+var g_frames_lost = false
+const FRAMES_LOST_AFTER = 120
 var g_pending_width = 0
 var g_pending_height = 0
 
@@ -1199,6 +1208,8 @@ start(width: int, height: int) -> bool {
     }
     vkdevice.fail("")
     g_ready = true
+    g_failed_frames = 0
+    g_frames_lost = false
     return true
 }
 
@@ -1645,6 +1656,20 @@ present_semaphore(index: int) -> bool {
     return ok
 }
 
+// A frame that could not be begun or shown (`res` the VkResult that said
+// so, 0 for none): lost for good at once for a surface or device lost,
+// else after FRAMES_LOST_AFTER in a row.
+fn frame_failed(res: int) {
+    g_failed_frames = g_failed_frames + 1
+    if res == vk.ERROR_SURFACE_LOST_KHR || res == vk.ERROR_DEVICE_LOST || g_failed_frames >= FRAMES_LOST_AFTER {
+        g_frames_lost = true
+    }
+}
+
+// Whether the window's frames are lost for good (frame_failed): the run
+// cannot show another, and the engine ends it, saying why (last_error).
+frames_lost() -> bool { return g_frames_lost }
+
 // A frame begun: the uploads flushed, a pending resize done, the slot's
 // fence waited on and its stamps and the hooks' results collected, the
 // next image acquired (a swapchain out of date is remade and the frame
@@ -1656,10 +1681,18 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     d = vkdevice.device()
     // A view's frame is not the window's: the resize waits for the frame it is.
     if g_needs_resize && !g_view_frame {
-        if !rebuild(g_pending_width, g_pending_height) { return false }
+        if !rebuild(g_pending_width, g_pending_height) {
+            // A minimised window (no size) waits for its size; any other
+            // swapchain that will not be made is a frame lost.
+            if g_pending_width > 0 && g_pending_height > 0 { frame_failed(0) }
+            return false
+        }
     }
     fence = g_in_flight + g_frame * 8
-    if !wait_fence(g_frame, "begin of the frame") { return false }
+    if !wait_fence(g_frame, "begin of the frame") {
+        frame_failed(0)
+        return false
+    }
     // That fence was the frame FRAMES before this one's: what was let go of
     // before then is drawn by no frame now, and the staging the slot's
     // in-frame texture updates used the last time it came round is free.
@@ -1673,16 +1706,20 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     } else {
         res = vk.vkAcquireNextImageKHR(d, vktargets.swapchain(), 0 - 1, (g_image_available as ptr[])[g_frame], null, g_cell)
         if res == vk.ERROR_OUT_OF_DATE_KHR {
-            rebuild(vktargets.width(), vktargets.height())
+            if !rebuild(vktargets.width(), vktargets.height()) && vktargets.width() > 0 && vktargets.height() > 0 {
+                frame_failed(0)
+            }
             return false
         }
         if res != vk.SUCCESS && res != vk.SUBOPTIMAL_KHR {
             vkdevice.fail("vkAcquireNextImageKHR failed (VkResult ${res})")
+            frame_failed(res)
             return false
         }
         g_image_index = (g_cell as uint32[])[0] as int
         if !present_semaphore(g_image_index) { return false }
     }
+    g_failed_frames = 0
     vk.vkResetFences(d, 1, fence)
     (g_begun as int[])[g_frame] = (g_begun as int[])[g_frame] + 1
     commands = commands_now()
@@ -5006,6 +5043,7 @@ frame_end() -> bool {
     } else if res != vk.SUCCESS {
         vkhost.set_recording(false)
         vkdevice.fail("vkQueuePresentKHR failed (VkResult ${res}) on ${vkdevice.describe()}")
+        frame_failed(res)
         return false
     }
     g_frame = (g_frame + 1) % FRAMES
