@@ -93,6 +93,8 @@ vkcompute.run_wait()                   // one wait, at the end
 | `dispatch(s, spirv, from, to) -> bool` | The kernel `s` for indices `from` to `to - 1`, after the dispatches before it in the run. Its params are copied as they are now. Refused, with `last_error()` naming the kernel, when its SPIR-V was made from another tree (run the generator again), or when a buffer it captures is not one of `buffer`'s or `ints`'s. |
 | `run_wait()` | Gives the run to the device's queue and waits for it once. What the kernels wrote is in the buffers when it returns. |
 | `last_error() -> string` | Why the last call failed. |
+| `record_begin(commands, slot) -> bool`, `record_end()` | Dispatches recorded into a frame's command buffer (`commands`, on frame slot `slot`) instead of a run of their own: the frame gives them to the queue with its draws and waits for none of them. Outside any render pass; the first waits for what earlier frames read as vertices, and `record_end` makes what they wrote the vertex stage's and the host's. A module records them from a frame's begin hook (`vkframe.add_begin_hook`), as `ae3d.particles` does ([gpu-particles.md](gpu-particles.md)). |
+| `device_buffer(f) -> ptr` | The VkBuffer behind one of `buffer()`'s, which is a vertex stream as well as storage: what a kernel writes may be drawn from as it is. |
 
 How it runs:
 
@@ -100,8 +102,10 @@ How it runs:
   order given, with a barrier between each, so a kernel reads what the one
   before it wrote: a layer forward, the next layer forward, the loss, the
   error back, the update, in one run and one wait.
-- **Up to 64 dispatches a run.** The 65th is refused; begin another run
-  after `run_wait`.
+- **Up to 1024 dispatches a run** (or a frame's recording). The 1025th is
+  refused; begin another run after `run_wait`. Their params go in one
+  arena of 256 KB, a run's or a frame slot's, each at the device's uniform
+  alignment.
 - **A pipeline a kernel**, made the first time it is dispatched and kept
   until `close`.
 - **The compute shader** has 64 threads a workgroup (`gpu.KERNEL_GROUP`), a

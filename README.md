@@ -73,6 +73,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - Walk cycles baked into pose banks, every instance posed on the GPU from its own phase, in three tiers by distance down to lit impostors, sorted and drawn indirect on the device.
 - Half a million animated zombies at 79 fps, steered by a flow field over the ground.
 - Creatures ([docs](docs/creatures.md)): flocks of birds, herds and schools steered by Reynolds' behaviours and animated without a skeleton (wings that flap and bank, heads that graze, legs that swing), a few instanced draws for hundreds, three thousand stepped in 4 to 6.5 ms on a Chromebook core, the same from a seed.
+- Particles on the GPU ([docs](docs/gpu-particles.md)): the engine's emitters with `gpu(true)`, hundreds of thousands born, moved and drawn by kernels on the Vulkan device each frame, and the same kernels natively on the CPU under OpenGL: shapes, curl-noise turbulence, the world's wind and pushers, attractors, bounces, curves and a far-first sort, the same particles from a seed on both.
 - Wakes ([docs](docs/wakes.md)) and ribbons ([docs](docs/ribbons.md)): boats, ducks and splashes stirring a pond's ripples, with a Kelvin V that follows the track; footpaths and fading wheel tracks laid on the ground.
 - The game's clock ([docs](docs/time.md)): pause, slow motion and fast forward, bullet time eased in and out, a single fixed step while paused; the world on the game's seconds, the input, menus, sound and a photo-mode camera on the real ones, the frames to the pixel what they were at full speed.
 
@@ -257,6 +258,7 @@ docs/         the documentation, docs/images/ its pictures
 [Physics](docs/physics.md) ·
 [Crowds](docs/crowds.md) ·
 [Creatures](docs/creatures.md) ·
+[GPU particles](docs/gpu-particles.md) ·
 [Wakes](docs/wakes.md) ·
 [Ribbons](docs/ribbons.md) ·
 [The game's clock](docs/time.md) ·

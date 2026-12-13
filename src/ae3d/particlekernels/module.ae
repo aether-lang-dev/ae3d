@@ -1,0 +1,548 @@
+// ae3d.particlekernels -- the particles' kernels (docs/gpu-particles.md):
+// an emitter's particles born, moved and drawn by quotes run once for each
+// particle's slot, on the GPU through Vulkan compute (their SPIR-V
+// ae3d.particlekernels_spirv) and natively on the CPU where there is no
+// device (ae3d.particlekernels_native, the same quotes written out as
+// Aether). Both are made by tools/particle_kernels_gen.ae: run it after
+// this changes.
+//
+// An emitter is a ring of `cap` slots. Every particle has a number, its
+// place in the order the emitter made them; particle n is born into slot
+// n % cap, over whatever was there (the oldest). A step's births are the
+// numbers seq0 to seq0 + born - 1, so a slot needs no word from any other to
+// know whether it is born into: no counter, no atomics, the same on every
+// thread count and on the CPU. A particle's chances -- where on its shape,
+// which way, how fast, how long it lives -- are a hash of its number and the
+// emitter's seed: the same particle every run, on the GPU and natively.
+//
+//   step:  each slot's particle born or aged, pushed by gravity, the air
+//          (drag toward the wind, its gusts), curl-noise turbulence, the
+//          attractors and pushers, and landed on the ground (died, bounced
+//          or stopped) -- into the state, STATE floats a slot.
+//   keys:  each slot's distance from the eye, for the sort (dead ones last).
+//   sort:  one pass of a bitonic sort of the keys, far first.
+//   emit:  each slot's point for the renderers, geometry's POINT_FLOATS:
+//          where, its size for its age, its colour and alpha for its age,
+//          its life share (what a flipbook plays by), its turn and its
+//          stretch along its flight as the eye sees it; in the sort's
+//          order where there is one.
+
+import std.quote
+import ae3d.gpu (GpuShader, kernel)
+import ae3d.shaderlib (Floats, floats_at_i, floats_set, float_of, int_of, uint_of_int, float_of_uint, vec2, vec3, vec4,
+                       dot, cross, normalize, length_v3, sqrt, sin, cos, pow, atan2, floor, floor_v3, splat3, min, max, clamp,
+                       min_int, max_int)
+import ae3d.shaders.lit (cloud_noise2)
+
+exports (step, keys, sort, emit, pk_curl, pk_rand, STATE, RECORD, KEYS, SIZE_KEYS, CURVES, FORCES, FORCE_FLOATS, MESH_FLOATS, PATH_FLOATS,
+         SHAPE_POINT, SHAPE_SPHERE, SHAPE_BOX, SHAPE_DISC, SHAPE_MESH, SHAPE_PATH,
+         LAND_DIE, LAND_BOUNCE, LAND_STOP, FORCE_ATTRACT, FORCE_SWIRL)
+
+// A slot's state: where (0..2), its age (3), its velocity (4..6), its life
+// (7, 0 for none: never born or dead), its turn (8), how fast it turns (9),
+// its own share of the emitter's size (10), and how many times it bounced (11).
+const STATE = 12
+// A point as the renderers draw one (geometry.POINT_FLOATS).
+const RECORD = 12
+// The curves: colour and alpha keys, five floats each (the life share, red,
+// green, blue, alpha), then size keys, two each (the share, the size).
+const KEYS = 8
+const SIZE_KEYS = 8
+const CURVES = 56
+// The forces: up to FORCES, FORCE_FLOATS each -- where (0..2), its reach
+// (3), its strength (4), its kind (5) -- the program's attractors first,
+// then the world's pushers.
+const FORCES = 48
+const FORCE_FLOATS = 8
+const FORCE_ATTRACT = 0              // toward it (away, strength below 0)
+const FORCE_SWIRL = 1                // round its upright axis
+// A mesh surface's triangles: the running sum of their areas, then the
+// corners -- ten floats a triangle. A path's points: the running length to
+// it, then where it is -- four floats a point.
+const MESH_FLOATS = 10
+const PATH_FLOATS = 4
+const SHAPE_POINT = 0
+const SHAPE_SPHERE = 1
+const SHAPE_BOX = 2
+const SHAPE_DISC = 3
+const SHAPE_MESH = 4
+const SHAPE_PATH = 5
+const LAND_DIE = 0
+const LAND_BOUNCE = 1
+const LAND_STOP = 2
+
+// --- the helpers ----------------------------------------------------------------------------------------
+
+// A particle's `k`th chance, 0 to 1, from its number and the emitter's seed:
+// a hash of whole words (the clouds' hash, ae3d.shaders.lit), its top 24
+// bits made a float exactly, so the GPU and the CPU have the same one.
+@quotable
+pk_rand(seq: int, seed: int, k: int) -> float {
+    uint32 h = uint_of_int(seq) * 0x5F356495
+    uint32 s = uint_of_int(seed) * uint_of_int(-482951495)
+    uint32 c = uint_of_int(k) * uint_of_int(-1496170881)
+    uint32 n = (h ^ s ^ c) * 0x5F356495
+    n = n ^ (n >> 16)
+    n = n * 0x7FEB352D
+    n = n ^ (n >> 15)
+    n = n * uint_of_int(-2073254261)
+    n = n ^ (n >> 16)
+    return float_of_uint(n >> 8) * (1.0 / 16777216.0)
+}
+
+// The value of the turbulence's lattice at a corner, -1 to 1, for its
+// field `w`.
+@quotable
+pk_corner(x: float, y: float, z: float, w: int) -> float {
+    uint32 vx = uint_of_int(int_of(x)) * 0x5F356495
+    uint32 vy = uint_of_int(int_of(y)) * uint_of_int(-482951495)
+    uint32 vz = uint_of_int(int_of(z)) * uint_of_int(-1496170881)
+    uint32 vw = uint_of_int(w) * 0x27D4EB2F
+    uint32 n = (vx ^ vy ^ vz ^ vw) * 0x5F356495
+    n = n ^ (n >> 16)
+    n = n * 0x7FEB352D
+    n = n ^ (n >> 15)
+    n = n * uint_of_int(-2073254261)
+    n = n ^ (n >> 16)
+    return float_of_uint(n >> 8) * (2.0 / 16777216.0) - 1.0
+}
+
+// Value noise at `p` and how it changes along x, y and z (w x, then the
+// gradient in y, z and w), smooth between the lattice's corners.
+@quotable
+pk_noise(p: vec3, w: int) -> vec4 {
+    i = floor_v3(p)
+    f = p - i
+    u = f * f * (splat3(3.0) - f * 2.0)
+    du = f * (splat3(1.0) - f) * 6.0
+    a = pk_corner(i.x, i.y, i.z, w)
+    b = pk_corner(i.x + 1.0, i.y, i.z, w)
+    c = pk_corner(i.x, i.y + 1.0, i.z, w)
+    d = pk_corner(i.x + 1.0, i.y + 1.0, i.z, w)
+    e = pk_corner(i.x, i.y, i.z + 1.0, w)
+    g = pk_corner(i.x + 1.0, i.y, i.z + 1.0, w)
+    h = pk_corner(i.x, i.y + 1.0, i.z + 1.0, w)
+    j = pk_corner(i.x + 1.0, i.y + 1.0, i.z + 1.0, w)
+    k1 = b - a
+    k2 = c - a
+    k3 = e - a
+    k4 = a - b - c + d
+    k5 = a - c - e + h
+    k6 = a - b - e + g
+    k7 = 0.0 - a + b + c - d + e - g - h + j
+    value = a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z
+    gx = du.x * (k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z)
+    gy = du.y * (k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x)
+    gz = du.z * (k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y)
+    return vec4(vec3(value, gx, gy), gz)
+}
+
+// The curl of three noise fields at `p`: a flow with no sources or sinks,
+// so what it carries swirls and never bunches up.
+@quotable
+pk_curl(p: vec3) -> vec3 {
+    a = pk_noise(p, 0)
+    b = pk_noise(p + vec3(31.4, 17.3, 5.9), 1)
+    c = pk_noise(p + vec3(11.7, 43.1, 29.3), 2)
+    // a.yzw, b.yzw, c.yzw: each field's gradient
+    return vec3(c.z - b.w, a.w - c.y, b.y - a.z)
+}
+
+// A way within the cone of half angle `spread` (its 1 - cos) about the unit
+// `axis`, from two chances: uniform over the cone's cap.
+@quotable
+pk_cone(axis: vec3, spread: float, r1: float, r2: float) -> vec3 {
+    cosine = 1.0 - r1 * spread
+    sine = sqrt(max(0.0, 1.0 - cosine * cosine))
+    turn = r2 * 6.283185307179586
+    helper = vec3(1.0, 0.0, 0.0)
+    if axis.x * axis.x > 0.81 {
+        helper = vec3(0.0, 1.0, 0.0)
+    }
+    u = normalize(cross(axis, helper))
+    w = cross(axis, u)
+    return axis * cosine + u * (sine * cos(turn)) + w * (sine * sin(turn))
+}
+
+// --- step -----------------------------------------------------------------------------------------------
+
+// Each slot's particle for a step of `dt` seconds: born into, where one of
+// the step's `born` new particles (numbered from `seq0`, the first in slot
+// `first`) falls in it, and then -- born or not -- aged, moved and landed.
+// `bursts` of the born came all at once at the step's start; the rest are
+// spread along their first step, as a stream is.
+step(state: Floats, shape: Floats, forces: Floats,
+     cap: int, first: int, born: int, bursts: int, seq0: int, seed: int, dt: float,
+     kind: int, origin: vec3, extent: vec3, hollow: int, shape_count: int, outward: int,
+     axis: vec3, spread: float, speed_low: float, speed_high: float, life_low: float, life_high: float,
+     spin_low: float, spin_high: float, size_vary: float,
+     gravity: vec3, drag: float, wind: vec3, gusts: float, drift: vec2,
+     turbulence: float, swirl_scale: float, swirl_flow: vec3, force_count: int,
+     ground: int, ground_y: float, land: int, bounce: float, friction: float) -> *GpuShader {
+    return kernel("particles_step") quote | i: int | {
+        at = i * 12
+        k = i - first
+        if k < 0 {
+            k = k + cap
+        }
+        age = floats_at_i(state, at + 3)
+        life = floats_at_i(state, at + 7)
+        p = vec3(floats_at_i(state, at), floats_at_i(state, at + 1), floats_at_i(state, at + 2))
+        v = vec3(floats_at_i(state, at + 4), floats_at_i(state, at + 5), floats_at_i(state, at + 6))
+        angle = floats_at_i(state, at + 8)
+        turning = floats_at_i(state, at + 9)
+        share = floats_at_i(state, at + 10)
+        bounces = floats_at_i(state, at + 11)
+        if k < born {
+            n = seq0 + k
+            // where on the shape, and the shape's way out there
+            p = origin
+            normal = axis
+            if kind == 1 {
+                z = pk_rand(n, seed, 0) * 2.0 - 1.0
+                a = pk_rand(n, seed, 1) * 6.283185307179586
+                rim = sqrt(max(0.0, 1.0 - z * z))
+                normal = vec3(rim * cos(a), z, rim * sin(a))
+                r = extent.x
+                if hollow == 0 {
+                    r = extent.x * pow(pk_rand(n, seed, 2), 0.3333333333333333)
+                }
+                p = origin + normal * r
+            } else if kind == 2 {
+                p = origin + vec3((pk_rand(n, seed, 0) * 2.0 - 1.0) * extent.x, (pk_rand(n, seed, 1) * 2.0 - 1.0) * extent.y,
+                                  (pk_rand(n, seed, 2) * 2.0 - 1.0) * extent.z)
+            } else if kind == 3 {
+                r = extent.x * sqrt(pk_rand(n, seed, 0))
+                a = pk_rand(n, seed, 1) * 6.283185307179586
+                p = origin + vec3(r * cos(a), 0.0, r * sin(a))
+            } else if kind == 4 {
+                // a triangle by its area, found by halving its running sum
+                target = pk_rand(n, seed, 0) * floats_at_i(shape, (shape_count - 1) * 10)
+                lo = 0
+                hi = shape_count - 1
+                guard = 0
+                while guard < 32 {
+                    if lo >= hi {
+                        break
+                    }
+                    mid = (lo + hi) / 2
+                    if floats_at_i(shape, mid * 10) < target {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                    guard = guard + 1
+                }
+                t = lo * 10
+                c0 = vec3(floats_at_i(shape, t + 1), floats_at_i(shape, t + 2), floats_at_i(shape, t + 3))
+                c1 = vec3(floats_at_i(shape, t + 4), floats_at_i(shape, t + 5), floats_at_i(shape, t + 6))
+                c2 = vec3(floats_at_i(shape, t + 7), floats_at_i(shape, t + 8), floats_at_i(shape, t + 9))
+                s1 = sqrt(pk_rand(n, seed, 1))
+                s2 = pk_rand(n, seed, 2)
+                p = origin + c0 * (1.0 - s1) + c1 * (s1 * (1.0 - s2)) + c2 * (s1 * s2)
+                normal = normalize(cross(c1 - c0, c2 - c0))
+            } else if kind == 5 {
+                // a place along the path by its length, a ball of extent.x about it
+                target = pk_rand(n, seed, 0) * floats_at_i(shape, (shape_count - 1) * 4)
+                lo = 1
+                hi = shape_count - 1
+                guard = 0
+                while guard < 32 {
+                    if lo >= hi {
+                        break
+                    }
+                    mid = (lo + hi) / 2
+                    if floats_at_i(shape, mid * 4) < target {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                    guard = guard + 1
+                }
+                l0 = floats_at_i(shape, (lo - 1) * 4)
+                l1 = floats_at_i(shape, lo * 4)
+                q0 = vec3(floats_at_i(shape, (lo - 1) * 4 + 1), floats_at_i(shape, (lo - 1) * 4 + 2), floats_at_i(shape, (lo - 1) * 4 + 3))
+                q1 = vec3(floats_at_i(shape, lo * 4 + 1), floats_at_i(shape, lo * 4 + 2), floats_at_i(shape, lo * 4 + 3))
+                f = 0.0
+                if l1 > l0 {
+                    f = clamp((target - l0) / (l1 - l0), 0.0, 1.0)
+                }
+                z = pk_rand(n, seed, 1) * 2.0 - 1.0
+                a = pk_rand(n, seed, 2) * 6.283185307179586
+                rim = sqrt(max(0.0, 1.0 - z * z))
+                normal = vec3(rim * cos(a), z, rim * sin(a))
+                p = origin + q0 + (q1 - q0) * f + normal * (extent.x * pow(pk_rand(n, seed, 8), 0.3333333333333333))
+            }
+            way = axis
+            if outward == 1 {
+                way = normal
+            }
+            dir = pk_cone(way, spread, pk_rand(n, seed, 3), pk_rand(n, seed, 4))
+            v = dir * (speed_low + (speed_high - speed_low) * pk_rand(n, seed, 5))
+            life = life_low + (life_high - life_low) * pk_rand(n, seed, 6)
+            if life <= 0.0 {
+                life = 0.000001
+            }
+            age = 0.0
+            angle = 0.0
+            turning = 0.0
+            if spin_low != 0.0 || spin_high != 0.0 {
+                angle = pk_rand(n, seed, 9) * 6.283185307179586
+                turning = spin_low + (spin_high - spin_low) * pk_rand(n, seed, 10)
+            }
+            share = 1.0 + size_vary * (pk_rand(n, seed, 7) * 2.0 - 1.0)
+            bounces = 0.0
+            // a stream's particle placed along its first step, as if born
+            // part way through it
+            if k >= bursts {
+                p = p + v * (dt * float_of(k - bursts) / float_of(max_int(born - bursts, 1)))
+            }
+        }
+        if life > 0.0 {
+            age = age + dt
+            angle = angle + turning * dt
+            if age >= life {
+                life = 0.0
+            } else {
+                acc = gravity
+                if turbulence > 0.0 {
+                    acc = acc + pk_curl(p * swirl_scale + swirl_flow) * turbulence
+                }
+                fi = 0
+                while fi < 48 {
+                    if fi >= force_count {
+                        break
+                    }
+                    fa = fi * 8
+                    fc = vec3(floats_at_i(forces, fa), floats_at_i(forces, fa + 1), floats_at_i(forces, fa + 2))
+                    reach = floats_at_i(forces, fa + 3)
+                    strength = floats_at_i(forces, fa + 4)
+                    fk = floats_at_i(forces, fa + 5)
+                    off = fc - p
+                    dist = length_v3(off)
+                    if dist < reach && dist > 0.0001 {
+                        fall = 1.0 - dist / reach
+                        if fk < 0.5 {
+                            acc = acc + off * (strength * fall * fall / dist)
+                        } else {
+                            around = vec3(off.z, 0.0, 0.0 - off.x)
+                            flat = length_v3(around)
+                            if flat > 0.0001 {
+                                acc = acc + around * (strength * fall / flat)
+                            }
+                        }
+                    }
+                    fi = fi + 1
+                }
+                // the air the particle is in: still, or the wind and its gusts
+                air = wind
+                if gusts > 0.0 {
+                    gust = cloud_noise2((vec2(p.x, p.z) - drift) * (1.0 / 16.0), 6144.0, 91.0)
+                    air = wind * (1.0 - gusts + gusts * 2.0 * gust)
+                }
+                keep = max(0.0, 1.0 - drag * dt)
+                // moved by the mean of the step's velocities, as ae3d.particles' own
+                nv = (v + acc * dt - air) * keep + air
+                to = p + (v + nv) * (0.5 * dt)
+                v = nv
+                if ground == 1 && to.y <= ground_y && p.y > ground_y {
+                    if land == 0 {
+                        life = 0.0
+                    } else if land == 1 {
+                        to = vec3(to.x, ground_y + (ground_y - to.y) * bounce, to.z)
+                        v = vec3(v.x * (1.0 - friction), 0.0 - v.y * bounce, v.z * (1.0 - friction))
+                        bounces = bounces + 1.0
+                    } else {
+                        to = vec3(to.x, ground_y, to.z)
+                        v = vec3(0.0, 0.0, 0.0)
+                    }
+                } else if ground == 1 && to.y < ground_y {
+                    // resting on the ground, or come up through it: held on it
+                    to = vec3(to.x, ground_y, to.z)
+                    if v.y < 0.0 {
+                        v = vec3(v.x * (1.0 - friction * dt * 8.0), 0.0, v.z * (1.0 - friction * dt * 8.0))
+                    }
+                }
+                p = to
+            }
+        }
+        floats_set(state, at, p.x)
+        floats_set(state, at + 1, p.y)
+        floats_set(state, at + 2, p.z)
+        floats_set(state, at + 3, age)
+        floats_set(state, at + 4, v.x)
+        floats_set(state, at + 5, v.y)
+        floats_set(state, at + 6, v.z)
+        floats_set(state, at + 7, life)
+        floats_set(state, at + 8, angle)
+        floats_set(state, at + 9, turning)
+        floats_set(state, at + 10, share)
+        floats_set(state, at + 11, bounces)
+    }
+}
+
+// --- sort -----------------------------------------------------------------------------------------------
+
+// Each of `span` keys (a power of two at least `cap`): a living slot's
+// squared distance from the eye, and its slot; -1 for a dead one, -2 past
+// the slots, so the sort puts them after every living one.
+keys(state: Floats, order: Floats, cap: int, eye: vec3) -> *GpuShader {
+    return kernel("particles_keys") quote | i: int | {
+        key = 0.0 - 2.0
+        if i < cap {
+            key = 0.0 - 1.0
+            at = i * 12
+            if floats_at_i(state, at + 7) > 0.0 {
+                d = vec3(floats_at_i(state, at), floats_at_i(state, at + 1), floats_at_i(state, at + 2)) - eye
+                key = dot(d, d)
+            }
+        }
+        floats_set(order, i * 2, key)
+        floats_set(order, i * 2 + 1, float_of(i))
+    }
+}
+
+// One pass of a bitonic sort of the keys, the farthest first: each index
+// with its partner `width` away, in runs of `run`. The lower of the two
+// does the swap, so no two threads write one key.
+sort(order: Floats, width: int, run: int) -> *GpuShader {
+    return kernel("particles_sort") quote | i: int | {
+        l = i ^ width
+        if l > i {
+            a = floats_at_i(order, i * 2)
+            b = floats_at_i(order, l * 2)
+            far_first = (i & run) == 0
+            swap = false
+            if far_first && a < b {
+                swap = true
+            }
+            if !far_first && a > b {
+                swap = true
+            }
+            if swap {
+                ai = floats_at_i(order, i * 2 + 1)
+                bi = floats_at_i(order, l * 2 + 1)
+                floats_set(order, i * 2, b)
+                floats_set(order, i * 2 + 1, bi)
+                floats_set(order, l * 2, a)
+                floats_set(order, l * 2 + 1, ai)
+            }
+        }
+    }
+}
+
+// --- emit -----------------------------------------------------------------------------------------------
+
+// The point drawn `i`th: slot i's particle, or the sort's ith where
+// `sorted`, as the renderers draw a point -- where, its size, its colour,
+// a phase of 0, its alpha, its life share, its turn, and its stretch.
+emit(points: Floats, state: Floats, order: Floats, curves: Floats,
+     sorted: int, colour_keys: int, size_keys: int, colour: vec3, size_start: float, size_end: float,
+     stretch: float, eye: vec3) -> *GpuShader {
+    return kernel("particles_emit") quote | i: int | {
+        slot = i
+        if sorted == 1 {
+            slot = int_of(floats_at_i(order, i * 2 + 1) + 0.5)
+        }
+        at = slot * 12
+        out = i * 12
+        life = floats_at_i(state, at + 7)
+        p = vec3(floats_at_i(state, at), floats_at_i(state, at + 1), floats_at_i(state, at + 2))
+        if life <= 0.0 {
+            floats_set(points, out, p.x)
+            floats_set(points, out + 1, p.y)
+            floats_set(points, out + 2, p.z)
+            floats_set(points, out + 3, 0.0)
+            floats_set(points, out + 4, 0.0)
+            floats_set(points, out + 5, 0.0)
+            floats_set(points, out + 6, 0.0)
+            floats_set(points, out + 7, 0.0)
+            floats_set(points, out + 8, 0.0)
+            floats_set(points, out + 9, 1.0)
+            floats_set(points, out + 10, 0.0)
+            floats_set(points, out + 11, 0.0)
+            return
+        }
+        t = clamp(floats_at_i(state, at + 3) / life, 0.0, 1.0)
+        // the size for its age: its keys, or from its start to its end
+        size = size_start + (size_end - size_start) * t
+        if size_keys > 0 {
+            hi = 0
+            guard = 0
+            while guard < 8 {
+                if hi >= size_keys {
+                    break
+                }
+                if floats_at_i(curves, 40 + hi * 2) >= t {
+                    break
+                }
+                hi = hi + 1
+                guard = guard + 1
+            }
+            lo = max_int(hi - 1, 0)
+            hi = min_int(hi, size_keys - 1)
+            ta = floats_at_i(curves, 40 + lo * 2)
+            tb = floats_at_i(curves, 40 + hi * 2)
+            f = 0.0
+            if tb > ta {
+                f = (t - ta) / (tb - ta)
+            }
+            size = floats_at_i(curves, 40 + lo * 2 + 1) + (floats_at_i(curves, 40 + hi * 2 + 1) - floats_at_i(curves, 40 + lo * 2 + 1)) * f
+        }
+        size = size * floats_at_i(state, at + 10)
+        c = colour
+        alpha = 1.0
+        if colour_keys > 0 {
+            hi = 0
+            guard = 0
+            while guard < 8 {
+                if hi >= colour_keys {
+                    break
+                }
+                if floats_at_i(curves, hi * 5) >= t {
+                    break
+                }
+                hi = hi + 1
+                guard = guard + 1
+            }
+            lo = max_int(hi - 1, 0)
+            hi = min_int(hi, colour_keys - 1)
+            ta = floats_at_i(curves, lo * 5)
+            tb = floats_at_i(curves, hi * 5)
+            f = 0.0
+            if tb > ta {
+                f = (t - ta) / (tb - ta)
+            }
+            ca = vec3(floats_at_i(curves, lo * 5 + 1), floats_at_i(curves, lo * 5 + 2), floats_at_i(curves, lo * 5 + 3))
+            cb = vec3(floats_at_i(curves, hi * 5 + 1), floats_at_i(curves, hi * 5 + 2), floats_at_i(curves, hi * 5 + 3))
+            c = ca + (cb - ca) * f
+            alpha = floats_at_i(curves, lo * 5 + 4) + (floats_at_i(curves, hi * 5 + 4) - floats_at_i(curves, lo * 5 + 4)) * f
+        }
+        turn = floats_at_i(state, at + 8)
+        along = 0.0
+        if stretch > 0.0 {
+            // its flight as the eye sees it, in the quad's own frame as the
+            // full billboard builds it
+            v = vec3(floats_at_i(state, at + 4), floats_at_i(state, at + 5), floats_at_i(state, at + 6))
+            forward = normalize(eye - p)
+            right = normalize(cross(vec3(0.0, 1.0, 0.0), forward))
+            up = cross(forward, right)
+            vx = dot(v, right)
+            vy = dot(v, up)
+            turn = atan2(vy, vx)
+            along = 1.0 + sqrt(vx * vx + vy * vy) * stretch / max(size, 0.0001)
+        }
+        floats_set(points, out, p.x)
+        floats_set(points, out + 1, p.y)
+        floats_set(points, out + 2, p.z)
+        floats_set(points, out + 3, size)
+        floats_set(points, out + 4, c.x)
+        floats_set(points, out + 5, c.y)
+        floats_set(points, out + 6, c.z)
+        floats_set(points, out + 7, 0.0)
+        floats_set(points, out + 8, alpha)
+        floats_set(points, out + 9, t)
+        floats_set(points, out + 10, turn)
+        floats_set(points, out + 11, along)
+    }
+}
