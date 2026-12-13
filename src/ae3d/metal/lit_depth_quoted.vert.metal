@@ -215,6 +215,17 @@ static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wi
 static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
 
+struct Presses {
+    float4 at[32];
+    float4 motion[32];
+    int count;
+    char ae_pad0[12];
+};
+static_assert(sizeof(Presses) == 1040, "Presses: std140");
+static_assert(__builtin_offsetof(Presses, at) == 0, "Presses.at: std140");
+static_assert(__builtin_offsetof(Presses, motion) == 512, "Presses.motion: std140");
+static_assert(__builtin_offsetof(Presses, count) == 1024, "Presses.count: std140");
+
 struct DrawMaterial {
     packed_float3 diffuse;
     char ae_pad0[4];
@@ -329,9 +340,12 @@ static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std14
 
 struct WorldBlock {
     WorldState world;
+    char ae_pad0[32];
+    Presses presses;
 };
-static_assert(sizeof(WorldBlock) == 1456, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 2528, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
+static_assert(__builtin_offsetof(WorldBlock, presses) == 1488, "WorldBlock.presses: std140");
 
 struct ae_lit_depth_vertex_in {
     float3 inPosition [[attribute(0)]];
@@ -346,6 +360,7 @@ struct ae_lit_depth_vertex_in {
     float4 inWeights [[attribute(9)]];
     float4 instanceExtras [[attribute(13)]];
     float4 inColour [[attribute(14)]];
+    float4 instanceData [[attribute(11)]];
 };
 
 struct ae_lit_depth_vertex_out {
@@ -376,6 +391,7 @@ struct HookVertex {
     float3 eye;
     float time;
     float4 wind;
+    float4 data;
 };
 
 static float ae3d_shaders_lit_clip_joint_on(float joint, constant Cut& cut) {
@@ -412,8 +428,67 @@ static float4 ae3d_shaders_lit_hook_extras(float3 tint, float4 instanceExtras, c
     return float4(tint, opacity);
 }
 
+static float4 ae3d_shaders_lit_hook_data(float4 instanceData, constant Draw& draw) {
+    if (draw.instanced != 0 && draw.points == 0) {
+        return instanceData;
+    }
+    return float4(0.0);
+}
+
 static HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
     return v;
+}
+
+static float2 ae3d_shaders_lit_pushed_lean(float3 foot, int then, constant Presses& presses) {
+    float2 lean = float2(0.0, 0.0);
+    float most = 0.0;
+    int i = 0;
+    while (i < 32) {
+        if (i >= presses.count) {
+            break;
+        }
+        float4 a = presses.at[i];
+        float4 m = presses.motion[i];
+        float cx = a.x;
+        float cz = a.z;
+        float strength = m.x;
+        if (then != 0) {
+            cx = m.z;
+            cz = m.w;
+            strength = m.y;
+        }
+        float2 d = float2(foot.x - cx, foot.z - cz);
+        float r = length(d);
+        float reach = max(a.w, 0.01);
+        float gap = abs(foot.y - a.y);
+        if (r < reach && strength > 0.0 && gap < reach * 2.0) {
+            float f = 1.0 - r / reach;
+            float push = f * f * strength * clamp(2.0 - gap / reach, 0.0, 1.0);
+            lean = lean + d * (push / max(r, 0.0001));
+            most = max(most, push);
+        }
+        i = i + 1;
+    }
+    float size = length(lean);
+    if (size > most && size > 0.0) {
+        lean = lean * (most / size);
+    }
+    return lean;
+}
+
+static float3 ae3d_shaders_lit_pushed_bend(float3 p, float3 foot, float height, float2 lean) {
+    float size = length(lean);
+    if (size <= 0.0) {
+        return float3(0.0);
+    }
+    float reach = max(height, 0.01);
+    float rise = max(p.y - foot.y, 0.0);
+    float h = min(rise / reach, 1.5);
+    float angle = min(size, 1.0) * 1.3;
+    float2 way = lean / size;
+    float over = reach * h * h * sin(angle);
+    float drop = rise * h * (1.0 - cos(angle));
+    return float3(way.x * over, 0.0 - drop, way.y * over);
 }
 
 static float ae3d_shaders_lit_cloud_hash(float3 p) {
@@ -617,12 +692,14 @@ vertex ae_lit_depth_vertex_out ae_lit_depth_vertex_vertex(
     float4 inWeights = ae_in.inWeights;
     float4 instanceExtras = ae_in.instanceExtras;
     float4 inColour = ae_in.inColour;
+    float4 instanceData = ae_in.instanceData;
     constant Draw& draw = ae_set0.draw;
     constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
     constant Skin& skin = ae_set0.skin;
     constant Eye& eye = ae_set1.eye;
     constant WorldState& world = ae_set2.world;
+    constant Presses& presses = ae_set2.presses;
     float clip_limb = ae3d_shaders_lit_clip_limb_of(inJoints, inWeights, draw, cut);
     float4x4 model_matrix0 = draw.instanced != 0 ? (draw.model * instanceModel) : draw.model;
     float4x4 model_matrix = model_matrix0;
@@ -658,17 +735,24 @@ vertex ae_lit_depth_vertex_out ae_lit_depth_vertex_vertex(
     float3 world_pos0 = (model_matrix * posed).xyz;
     float3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
     float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
+    float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;
     float4 paint = float4(1.0);
     if (draw.vertex_colour != 0) {
         paint = inColour;
         tint = tint0 * inColour.xyz;
     }
-    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex{world_pos0, normalize((ae_mat3(model_matrix) * posed_normal)), inTexCoord, tint, paint, posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind});
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex{world_pos0, normalize((ae_mat3(model_matrix) * posed_normal)), inTexCoord, tint, paint, posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0});
     float3 hook_shift = hooked.position - world_pos0;
     float3 stood = world_pos0;
     if (dot(hook_shift, hook_shift) > 0.0) {
         stood = hooked.position;
+        placed_at = (draw.light_space * float4(stood, 1.0));
+    }
+    if (draw.sway.z > 0.0 && presses.count > 0) {
+        float3 foot = model_matrix[3].xyz;
+        float2 lean = ae3d_shaders_lit_pushed_lean(float3(stood.x, foot.y, stood.z), 0, presses);
+        stood = stood + ae3d_shaders_lit_pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z);
         placed_at = (draw.light_space * float4(stood, 1.0));
     }
     if (draw.sway_mode != 0) {
@@ -678,7 +762,11 @@ vertex ae_lit_depth_vertex_out ae_lit_depth_vertex_vertex(
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade(float3(1.0), inPosition, instanceModel, draw, eye, field_map, ae_smp_field_map);
         float4 bend = float4(float3(draw.meadow_blade.z, blade.height, 0.0), 0.0);
-        float3 blade_at = blade.at + ae3d_shaders_lit_wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind_drift.xy, world);
+        float3 blade_now = blade.at;
+        if (draw.sway.z > 0.0 && presses.count > 0) {
+            blade_now = blade.at + ae3d_shaders_lit_pushed_bend(blade.at, blade.root, blade.height, ae3d_shaders_lit_pushed_lean(blade.root, 0, presses) * draw.sway.z);
+        }
+        float3 blade_at = blade_now + ae3d_shaders_lit_wind_sway(blade_now, blade.root, 2, bend, 0.0, world.wind_drift.xy, world);
         placed_at = (draw.light_space * float4(blade_at, 1.0));
     }
     ae_out.ae_position = placed_at;

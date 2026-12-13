@@ -102,6 +102,11 @@ struct WorldState {
     vec4 cloud_shadow;
     vec4 cloud_drift;
 };
+struct Presses {
+    vec4 at[32];
+    vec4 motion[32];
+    int count;
+};
 struct DrawMaterial {
     vec3 diffuse;
     vec3 specular;
@@ -152,6 +157,7 @@ uniform Cut cut;
 uniform Skin skin;
 uniform Eye eye;
 uniform WorldState world;
+uniform Presses presses;
 uniform sampler2D skin_rows;
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inTexCoord;
@@ -159,6 +165,7 @@ layout(location = 2) in vec3 inNormal;
 layout(location = 3) in mat4 instanceModel;
 layout(location = 7) in vec3 instanceColor;
 layout(location = 13) in vec4 instanceExtras;
+layout(location = 11) in vec4 instanceData;
 
 out vec2 fragTexCoord;
 out vec3 Normal;
@@ -179,6 +186,7 @@ struct HookVertex {
     vec3 eye;
     float time;
     vec4 wind;
+    vec4 data;
 };
 
 float ae3d_shaders_lit_clip_joint_on(float joint) {
@@ -215,8 +223,67 @@ vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
     return vec4(tint, opacity);
 }
 
+vec4 ae3d_shaders_lit_hook_data() {
+    if (draw.instanced != 0 && draw.points == 0) {
+        return instanceData;
+    }
+    return vec4(0.0);
+}
+
 HookVertex ae3d_shaders_lit_vertex_hook(HookVertex v) {
     return v;
+}
+
+vec2 ae3d_shaders_lit_pushed_lean(vec3 foot, int then) {
+    vec2 lean = vec2(0.0, 0.0);
+    float most = 0.0;
+    int i = 0;
+    while (i < 32) {
+        if (i >= presses.count) {
+            break;
+        }
+        vec4 a = presses.at[i];
+        vec4 m = presses.motion[i];
+        float cx = a.x;
+        float cz = a.z;
+        float strength = m.x;
+        if (then != 0) {
+            cx = m.z;
+            cz = m.w;
+            strength = m.y;
+        }
+        vec2 d = vec2(foot.x - cx, foot.z - cz);
+        float r = length(d);
+        float reach = max(a.w, 0.01);
+        float gap = abs(foot.y - a.y);
+        if (r < reach && strength > 0.0 && gap < reach * 2.0) {
+            float f = 1.0 - r / reach;
+            float push = f * f * strength * clamp(2.0 - gap / reach, 0.0, 1.0);
+            lean = lean + d * (push / max(r, 0.0001));
+            most = max(most, push);
+        }
+        i = i + 1;
+    }
+    float size = length(lean);
+    if (size > most && size > 0.0) {
+        lean = lean * (most / size);
+    }
+    return lean;
+}
+
+vec3 ae3d_shaders_lit_pushed_bend(vec3 p, vec3 foot, vec2 lean) {
+    float size = length(lean);
+    if (size <= 0.0) {
+        return vec3(0.0);
+    }
+    float reach = max(draw.sway.w, 0.01);
+    float rise = max(p.y - foot.y, 0.0);
+    float h = min(rise / reach, 1.5);
+    float angle = min(size, 1.0) * 1.3;
+    vec2 way = lean / size;
+    float over = reach * h * h * sin(angle);
+    float drop = rise * h * (1.0 - cos(angle));
+    return vec3(way.x * over, 0.0 - drop, way.y * over);
 }
 
 float ae3d_shaders_lit_cloud_hash(vec3 p) {
@@ -310,12 +377,20 @@ void main() {
     vec4 clip_now = clip_now0;
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
     vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
-    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind));
+    HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0));
     vec3 hook_shift = hooked.position - frag_pos0;
     vec3 stood = frag_pos0;
     if (dot(hook_shift, hook_shift) > 0.0) {
         stood = hooked.position;
+        frag_pos = stood;
+        clip_now = (eye.view_projection * vec4(stood, 1.0));
+    }
+    if (draw.sway.z > 0.0 && presses.count > 0) {
+        vec3 foot = model_matrix[3].xyz;
+        vec2 lean = ae3d_shaders_lit_pushed_lean(vec3(stood.x, foot.y, stood.z), 0);
+        stood = stood + ae3d_shaders_lit_pushed_bend(stood, foot, lean * draw.sway.z);
         frag_pos = stood;
         clip_now = (eye.view_projection * vec4(stood, 1.0));
     }

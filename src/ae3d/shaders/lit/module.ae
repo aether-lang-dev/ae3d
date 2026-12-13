@@ -49,7 +49,7 @@ import std.string
 import ae3d.gpu
 import ae3d.gpu (GpuShader, GpuLayout, vertex)
 import ae3d.shaders.frame
-import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, WorldLight, WorldState, Weather)
+import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, WorldLight, WorldState, Weather, Presses)
 import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
                        abs, sign, clamp, smoothstep, mix, fract, floor, min_v3, max_v3, clamp_v3, mix_v3, mix_v4,
                        length_v2, length_v3, mul, normalize, normalize_v2, cross, distance, sqrt, sin, cos, tan, exp, pow,
@@ -69,7 +69,7 @@ exports (
     LitDepthVertex, LitDepthPlainVertex, LitDepthVaryings, PickVertex, PickPlainVertex, PickVaryings,
     HookVertex, HookSurface, vertex_hook, surface_hook,
     draw_layout, draw_count, draw_uniform, draw_capture, draw_field, draw_type, place, gl_name,
-    Blade, meadow_blade, lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash, wind_push, wind_sway, ground_cloud_shadow,
+    Blade, meadow_blade, lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash, wind_push, wind_sway, pushed_lean, pushed_lean_at, pushed_bend, ground_cloud_shadow,
     // The scene's shadows, light grid and clouds, as the water reads them too (ae3d.shaders.sea).
     ClusterLamp, cluster_of, clustered_light, shadow_factor, lamp_shadow, kelvin_to_rgb, cloud_shadow
 )
@@ -103,7 +103,10 @@ struct Draw {
     vertex_colour: int
     // How the model sways in the wind (#1142, wind_sway): 0 not at all, 1 a
     // tree, 2 grass, 3 cloth; sway.x its stiffness, sway.y the height its
-    // bending is measured against, in metres.
+    // bending is measured against, in metres; and how the pushers bend it
+    // (pushed_lean, docs/pushers.md): sway.z how much (0 not at all, 1 as
+    // a plant does; a grass field's 1 unless its program says), sway.w the
+    // height that bending is measured against.
     sway_mode: int
     sway: vec4
     // A grass field's draw (#1141, meadow_blade): on, and the field -- its
@@ -681,6 +684,9 @@ struct LitVaryings {
     // The ground's layer weights (#1114), the first layer's whole for a
     // vertex with none.
     Splat: vec4
+    // What the vertex hook hands the surface hook (HookVertex.data, the
+    // instance's data of the program's own as given), HookSurface.data.
+    HookData: vec4
 }
 
 // The surface's light at location 0 and its motion at 1.
@@ -1457,6 +1463,94 @@ wind_sway(p: vec3, origin: vec3, mode: int, sway: vec4, cutout: float, wind: vec
     ripple = 0.07 * reach * w * (0.3 + push) *
              sin(away * (6.2831853 / max(reach * 0.6, 0.05)) - t * (6.283185307179586 * 1638.0 / 1024.0) + phase)
     return vec3(dir.x * stream + across.x * ripple, ripple * 0.3, dir.y * stream + across.y * ripple)
+}
+
+// ── The pushers (docs/pushers.md) ──────────────────────────────────────
+//
+// What moves through the plants bends them aside: the world's presses
+// (WorldState.pushers, core.pushers_advance), each a place and a reach
+// (x, y, z, reach) and its strength now and last frame with where it was
+// last frame (strength, last strength, last x, last z). A plant is bent
+// by them in every pass that draws it, as the wind bends it, so its shadow,
+// its depth and its pick are where it is seen; last frame's bend, from last
+// frame's presses, is its motion vector.
+
+// The lean the first `count` presses give a plant at `foot`: away from
+// each across the ground, the more the nearer -- (1 - r / reach)^2 of its
+// strength -- none past its reach, and less the further it is above or
+// below the press (none past twice its reach). The way is the presses'
+// sum; how far, the strongest one's, so a press and the marks it left
+// behind it lean a plant no further than it alone would. `then` 1 for last
+// frame's. A strength of 1 lays a plant over at the press's middle.
+@quotable
+pushed_lean(foot: vec3, count: int, at: vec4[32], motion: vec4[32], then: int) -> vec2 {
+    lean = vec2(0.0, 0.0)
+    most = 0.0
+    i = 0
+    while i < 32 {
+        if i >= count {
+            break
+        }
+        a = at[i]
+        m = motion[i]
+        cx = a.x
+        cz = a.z
+        strength = m.x
+        if then != 0 {
+            cx = m.z
+            cz = m.w
+            strength = m.y
+        }
+        d = vec2(foot.x - cx, foot.z - cz)
+        r = length_v2(d)
+        reach = max(a.w, 0.01)
+        gap = abs(foot.y - a.y)
+        if r < reach && strength > 0.0 && gap < reach * 2.0 {
+            f = 1.0 - r / reach
+            push = f * f * strength * clamp(2.0 - gap / reach, 0.0, 1.0)
+            lean = lean + d * (push / max(r, 0.0001))
+            most = max(most, push)
+        }
+        i = i + 1
+    }
+    size = length_v2(lean)
+    if size > most && size > 0.0 {
+        lean = lean * (most / size)
+    }
+    return lean
+}
+
+// pushed_lean for a program's hook, which is run for this frame and for
+// the last with `time` the wind's clock then: `clock` the clock this frame
+// and last (lithooks.Pushers' clock), which says which it is.
+@quotable
+pushed_lean_at(foot: vec3, time: float, clock: vec2, count: int, at: vec4[32], motion: vec4[32]) -> vec2 {
+    then = 0
+    if time != clock.x && time == clock.y {
+        then = 1
+    }
+    return pushed_lean(foot, count, at, motion, then)
+}
+
+// How far the vertex at `p` of a plant standing at `foot`, `height` metres
+// tall, moves under the lean `lean` (pushed_lean's): bent from its foot,
+// its top furthest (the square of how far up it is), over by up to 75
+// degrees at a lean of 1, and down as it goes over, so a blade laid flat is
+// not longer than it stood.
+@quotable
+pushed_bend(p: vec3, foot: vec3, height: float, lean: vec2) -> vec3 {
+    size = length_v2(lean)
+    if size <= 0.0 {
+        return splat3(0.0)
+    }
+    reach = max(height, 0.01)
+    rise = max(p.y - foot.y, 0.0)
+    h = min(rise / reach, 1.5)
+    angle = min(size, 1.0) * 1.3
+    way = lean / size
+    over = reach * h * h * sin(angle)
+    drop = rise * h * (1.0 - cos(angle))
+    return vec3(way.x * over, 0.0 - drop, way.y * over)
 }
 
 // ── Grass (#1141) ──────────────────────────────────────────────────────
@@ -2808,7 +2902,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         // Not a section's cap, which is the cut's.
         own = surface_hook(HookSurface { albedo: albedo6, normal: norm, rough: rough, metal: metal, emissive: splat3(0.0),
                                          alpha: tex_colour.w, position: f.FragPos, uv: uv, colour: f.InstanceColor,
-                                         eye: eye.position, time: world.wind_clock.x })
+                                         eye: eye.position, time: world.wind_clock.x, data: f.HookData })
         own_alpha = tex_colour.w
         own_light = splat3(0.0)
         if inside == 0 {
@@ -3356,7 +3450,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // Not a section's cap, which is the cut's.
         own = surface_hook(HookSurface { albedo: albedo6, normal: norm, rough: rough, metal: metal, emissive: splat3(0.0),
                                          alpha: tex_colour.w, position: f.FragPos, uv: uv, colour: f.InstanceColor,
-                                         eye: eye.position, time: world.wind_clock.x })
+                                         eye: eye.position, time: world.wind_clock.x, data: f.HookData })
         own_alpha = tex_colour.w
         own_light = splat3(0.0)
         if inside == 0 {
@@ -4160,6 +4254,7 @@ struct HookVertex {
     eye: vec3
     time: float
     wind: vec4
+    data: vec4
 }
 
 // A surface as a hook has it, about to be lit: its albedo (the material's
@@ -4179,6 +4274,7 @@ struct HookSurface {
     colour: vec3
     eye: vec3
     time: float
+    data: vec4
 }
 
 // The scene's own: the vertex and the surface as they are.
@@ -4205,6 +4301,17 @@ hook_extras(extras: vec4, tint: vec3, instanced: int, points: int, instance_colo
     return vec4(tint, opacity)
 }
 
+// The instance's four numbers of the program's own (HookVertex.data,
+// core.model_set_instance_data), the same on every backend: its stream's,
+// zero for a stream with none, a model with no instances or a point cloud.
+@quotable
+hook_data(data: vec4, instanced: int, points: int) -> vec4 {
+    if instanced != 0 && points == 0 {
+        return data
+    }
+    return splat4(0.0)
+}
+
 @quotable
 surface_hook(s: HookSurface) -> HookSurface { return s }
 
@@ -4225,6 +4332,7 @@ struct LitVertex {
     weights: vec4
     mask_uv: vec2
     instance_extras: vec4
+    instance_data: vec4
     vertex_colour: vec4
     splat: vec4
 }
@@ -4238,6 +4346,7 @@ struct LitPlainVertex {
     instance_color: vec3
     occlusion: float
     instance_extras: vec4
+    instance_data: vec4
 }
 
 // This frame's palette, bone `joint`: its matrix, four columns from the
@@ -4301,7 +4410,7 @@ skin_prev_of(joints: vec4, weights: vec4, rows: Vec4s, base: int) -> mat4 {
 }
 
 // A model's vertex: VERTEX_DEFAULT's main, in its order.
-lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState,
+lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState, presses: Presses,
            field_map: Texture) -> *GpuShader {
     // The skin rows the palettes are read from, bound where place() puts
     // them (binding 10 of the draw's set); none on the CPU.
@@ -4385,6 +4494,7 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
         normal0 = normalize(mul_m3(model_matrix, posed_normal))
         tint0 = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         hook_extras0 = hook_extras(v.instance_extras, tint0, draw.instanced, draw.points, draw.instance_colour)
+        hook_data0 = hook_data(v.instance_data, draw.instanced, draw.points)
         tint = tint0
         // The mesh's own colours (#1126), from its second stream.
         paint = splat4(1.0)
@@ -4397,11 +4507,11 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
         hooked = vertex_hook(HookVertex { position: frag_pos0, normal: normal0, uv: tex_coord, colour: tint,
                                           paint: paint, local: xyz(posed), origin: xyz(m4_col(model_matrix, 3)),
                                           extras: hook_extras0, eye: eye.position, time: world.wind_clock.x,
-                                          wind: world.wind })
+                                          wind: world.wind, data: hook_data0 })
         hooked_was = vertex_hook(HookVertex { position: was0, normal: normal0, uv: tex_coord, colour: tint,
                                               paint: paint, local: xyz(posed_prev),
                                               origin: xyz(m4_col(prev_model_matrix, 3)), extras: hook_extras0,
-                                              eye: eye.position, time: world.wind_clock.y, wind: world.wind })
+                                              eye: eye.position, time: world.wind_clock.y, wind: world.wind, data: hook_data0 })
         hook_shift = hooked.position - frag_pos0
         stood = frag_pos0
         stood_was = was0
@@ -4413,6 +4523,20 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
             clip_prev = mul(eye.prev_view_projection, vec4(stood_was, 1.0))
         }
         tex_coord = hooked.uv
+        // The pushers (pushed_lean): a model the program made pushable
+        // (core.model_set_pushable) bent away from them as a plant is, from
+        // its origin up, now and by last frame's presses.
+        if draw.sway.z > 0.0 && presses.count > 0 {
+            foot = xyz(m4_col(model_matrix, 3))
+            foot_was = xyz(m4_col(prev_model_matrix, 3))
+            lean = pushed_lean(vec3(stood.x, foot.y, stood.z), presses.count, presses.at, presses.motion, 0)
+            lean_was = pushed_lean(vec3(stood_was.x, foot_was.y, stood_was.z), presses.count, presses.at, presses.motion, 1)
+            stood = stood + pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z)
+            stood_was = stood_was + pushed_bend(stood_was, foot_was, draw.sway.w, lean_was * draw.sway.z)
+            frag_pos = stood
+            clip_now = mul(eye.view_projection, vec4(stood, 1.0))
+            clip_prev = mul(eye.prev_view_projection, vec4(stood_was, 1.0))
+        }
         // The wind (wind_sway): where it is now, and where it was last frame
         // by last frame's clock, for the motion vector.
         if draw.sway_mode != 0 {
@@ -4433,10 +4557,20 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
                                  draw.meadow_blade, draw.meadow_lod, draw.meadow_fade, draw.meadow_root, draw.meadow_tip,
                                  eye.position, field_map)
             bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0)
-            frag_pos = blade.at + wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
-                                            xy(world.wind_drift))
-            was_at = blade.at + wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.y,
-                                          vec2(world.wind_drift.z, world.wind_drift.w))
+            // Bent by the pushers (pushed_lean) at its root, now and by last
+            // frame's presses, then swayed.
+            blade_now = blade.at
+            blade_was = blade.at
+            if draw.sway.z > 0.0 && presses.count > 0 {
+                blade_now = blade.at + pushed_bend(blade.at, blade.root, blade.height,
+                                                   pushed_lean(blade.root, presses.count, presses.at, presses.motion, 0) * draw.sway.z)
+                blade_was = blade.at + pushed_bend(blade.at, blade.root, blade.height,
+                                                   pushed_lean(blade.root, presses.count, presses.at, presses.motion, 1) * draw.sway.z)
+            }
+            frag_pos = blade_now + wind_sway(blade_now, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
+                                             xy(world.wind_drift))
+            was_at = blade_was + wind_sway(blade_was, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.y,
+                                           vec2(world.wind_drift.z, world.wind_drift.w))
             clip_now = mul(eye.view_projection, vec4(frag_pos, 1.0))
             clip_prev = mul(eye.prev_view_projection, vec4(was_at, 1.0))
             normal_out = blade.normal
@@ -4447,7 +4581,8 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
         return LitVaryings { position: clip_now, fragTexCoord: tex_coord, Normal: normal_out, FragPos: frag_pos,
                              InstanceColor: instance_colour, FragPosLightSpace: light_space, Occlusion: v.occlusion,
                              ClipNow: clip_now, ClipPrev: clip_prev, BindPos: v.position, ClipLimb: clip_limb,
-                             MaskUV: mask_uv, ParticleAlpha: particle_alpha, FlipNext: flip_next, Splat: v.splat }
+                             MaskUV: mask_uv, ParticleAlpha: particle_alpha, FlipNext: flip_next, Splat: v.splat,
+                             HookData: hooked.data }
     }
     place(s)
     vertex_hand_on(s)
@@ -4457,7 +4592,7 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
 
 // The same for the plain pipelines (VERTEX_DEFAULT with AE3D_UNSKINNED):
 // no skin stream, its joints and weights none and its mask's uv (-1, -1).
-lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState,
+lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState, presses: Presses,
                  field_map: Texture) -> *GpuShader {
     skin_rows = vec4s_of(null, 0)
     s = vertex("lit_plain_vertex") quote | v: LitPlainVertex | {
@@ -4541,17 +4676,18 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
         normal0 = normalize(mul_m3(model_matrix, posed_normal))
         tint0 = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         hook_extras0 = hook_extras(v.instance_extras, tint0, draw.instanced, draw.points, draw.instance_colour)
+        hook_data0 = hook_data(v.instance_data, draw.instanced, draw.points)
         tint = tint0
         // The program's vertex hook (vertex_hook), now and last frame.
         was0 = xyz(mul(prev_model_matrix, posed_prev))
         hooked = vertex_hook(HookVertex { position: frag_pos0, normal: normal0, uv: tex_coord, colour: tint,
                                           paint: splat4(1.0), local: xyz(posed), origin: xyz(m4_col(model_matrix, 3)),
                                           extras: hook_extras0, eye: eye.position, time: world.wind_clock.x,
-                                          wind: world.wind })
+                                          wind: world.wind, data: hook_data0 })
         hooked_was = vertex_hook(HookVertex { position: was0, normal: normal0, uv: tex_coord, colour: tint,
                                               paint: splat4(1.0), local: xyz(posed_prev),
                                               origin: xyz(m4_col(prev_model_matrix, 3)), extras: hook_extras0,
-                                              eye: eye.position, time: world.wind_clock.y, wind: world.wind })
+                                              eye: eye.position, time: world.wind_clock.y, wind: world.wind, data: hook_data0 })
         hook_shift = hooked.position - frag_pos0
         stood = frag_pos0
         stood_was = was0
@@ -4563,6 +4699,20 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
             clip_prev = mul(eye.prev_view_projection, vec4(stood_was, 1.0))
         }
         tex_coord = hooked.uv
+        // The pushers (pushed_lean): a model the program made pushable
+        // (core.model_set_pushable) bent away from them as a plant is, from
+        // its origin up, now and by last frame's presses.
+        if draw.sway.z > 0.0 && presses.count > 0 {
+            foot = xyz(m4_col(model_matrix, 3))
+            foot_was = xyz(m4_col(prev_model_matrix, 3))
+            lean = pushed_lean(vec3(stood.x, foot.y, stood.z), presses.count, presses.at, presses.motion, 0)
+            lean_was = pushed_lean(vec3(stood_was.x, foot_was.y, stood_was.z), presses.count, presses.at, presses.motion, 1)
+            stood = stood + pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z)
+            stood_was = stood_was + pushed_bend(stood_was, foot_was, draw.sway.w, lean_was * draw.sway.z)
+            frag_pos = stood
+            clip_now = mul(eye.view_projection, vec4(stood, 1.0))
+            clip_prev = mul(eye.prev_view_projection, vec4(stood_was, 1.0))
+        }
         // The wind (wind_sway): where it is now, and where it was last frame
         // by last frame's clock, for the motion vector.
         if draw.sway_mode != 0 {
@@ -4583,10 +4733,20 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
                                  draw.meadow_blade, draw.meadow_lod, draw.meadow_fade, draw.meadow_root, draw.meadow_tip,
                                  eye.position, field_map)
             bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0)
-            frag_pos = blade.at + wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
-                                            xy(world.wind_drift))
-            was_at = blade.at + wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.y,
-                                          vec2(world.wind_drift.z, world.wind_drift.w))
+            // Bent by the pushers (pushed_lean) at its root, now and by last
+            // frame's presses, then swayed.
+            blade_now = blade.at
+            blade_was = blade.at
+            if draw.sway.z > 0.0 && presses.count > 0 {
+                blade_now = blade.at + pushed_bend(blade.at, blade.root, blade.height,
+                                                   pushed_lean(blade.root, presses.count, presses.at, presses.motion, 0) * draw.sway.z)
+                blade_was = blade.at + pushed_bend(blade.at, blade.root, blade.height,
+                                                   pushed_lean(blade.root, presses.count, presses.at, presses.motion, 1) * draw.sway.z)
+            }
+            frag_pos = blade_now + wind_sway(blade_now, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
+                                             xy(world.wind_drift))
+            was_at = blade_was + wind_sway(blade_was, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.y,
+                                           vec2(world.wind_drift.z, world.wind_drift.w))
             clip_now = mul(eye.view_projection, vec4(frag_pos, 1.0))
             clip_prev = mul(eye.prev_view_projection, vec4(was_at, 1.0))
             normal_out = blade.normal
@@ -4598,7 +4758,7 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
                              InstanceColor: instance_colour, FragPosLightSpace: light_space, Occlusion: v.occlusion,
                              ClipNow: clip_now, ClipPrev: clip_prev, BindPos: v.position, ClipLimb: clip_limb,
                              MaskUV: mask_uv, ParticleAlpha: particle_alpha, FlipNext: flip_next,
-                             Splat: vec4(vec3(1.0, 0.0, 0.0), 0.0) }
+                             Splat: vec4(vec3(1.0, 0.0, 0.0), 0.0), HookData: hooked.data }
     }
     place(s)
     vertex_hand_on(s)
@@ -4628,6 +4788,7 @@ struct LitDepthVertex {
     joints: vec4
     weights: vec4
     instance_extras: vec4
+    instance_data: vec4
     vertex_colour: vec4
 }
 
@@ -4638,6 +4799,7 @@ struct LitDepthPlainVertex {
     instance_model: mat4
     instance_color: vec3
     instance_extras: vec4
+    instance_data: vec4
 }
 
 // What the depth pixel shader reads: the bind position the cut is made in,
@@ -4650,7 +4812,7 @@ struct LitDepthVaryings {
     fragTexCoord: vec2
 }
 
-lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState,
+lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState, presses: Presses,
                  field_map: Texture) -> *GpuShader {
     skin_rows = vec4s_of(null, 0)
     s = vertex("lit_depth_vertex") quote | v: LitDepthVertex | {
@@ -4693,6 +4855,7 @@ lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
         world_pos0 = xyz(mul(model_matrix, posed))
         tint0 = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         hook_extras0 = hook_extras(v.instance_extras, tint0, draw.instanced, draw.points, draw.instance_colour)
+        hook_data0 = hook_data(v.instance_data, draw.instanced, draw.points)
         tint = tint0
         paint = splat4(1.0)
         if draw.vertex_colour != 0 {
@@ -4702,11 +4865,18 @@ lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
         hooked = vertex_hook(HookVertex { position: world_pos0, normal: normalize(mul_m3(model_matrix, posed_normal)),
                                           uv: v.uv, colour: tint, paint: paint, local: xyz(posed),
                                           origin: xyz(m4_col(model_matrix, 3)), extras: hook_extras0,
-                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind })
+                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind, data: hook_data0 })
         hook_shift = hooked.position - world_pos0
         stood = world_pos0
         if dot(hook_shift, hook_shift) > 0.0 {
             stood = hooked.position
+            placed_at = mul(draw.light_space, vec4(stood, 1.0))
+        }
+        // The pushers, as the lit pass bends the surface (pushed_lean).
+        if draw.sway.z > 0.0 && presses.count > 0 {
+            foot = xyz(m4_col(model_matrix, 3))
+            lean = pushed_lean(vec3(stood.x, foot.y, stood.z), presses.count, presses.at, presses.motion, 0)
+            stood = stood + pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z)
             placed_at = mul(draw.light_space, vec4(stood, 1.0))
         }
         // The wind, as the lit pass sways the surface (wind_sway): its shadow
@@ -4722,8 +4892,13 @@ lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
                                  draw.meadow_blade, draw.meadow_lod, draw.meadow_fade, draw.meadow_root, draw.meadow_tip,
                                  eye.position, field_map)
             bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0)
-            blade_at = blade.at + wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
-                                            xy(world.wind_drift))
+            blade_now = blade.at
+            if draw.sway.z > 0.0 && presses.count > 0 {
+                blade_now = blade.at + pushed_bend(blade.at, blade.root, blade.height,
+                                                   pushed_lean(blade.root, presses.count, presses.at, presses.motion, 0) * draw.sway.z)
+            }
+            blade_at = blade_now + wind_sway(blade_now, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
+                                             xy(world.wind_drift))
             placed_at = mul(draw.light_space, vec4(blade_at, 1.0))
         }
         return LitDepthVaryings { position: placed_at, BindPos: v.position, ClipLimb: clip_limb, fragTexCoord: v.uv }
@@ -4734,7 +4909,7 @@ lit_depth_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
     return s
 }
 
-lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState,
+lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState, presses: Presses,
                        field_map: Texture) -> *GpuShader {
     skin_rows = vec4s_of(null, 0)
     s = vertex("lit_depth_plain_vertex") quote | v: LitDepthPlainVertex | {
@@ -4779,15 +4954,23 @@ lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: Dra
         world_pos0 = xyz(mul(model_matrix, posed))
         tint0 = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         hook_extras0 = hook_extras(v.instance_extras, tint0, draw.instanced, draw.points, draw.instance_colour)
+        hook_data0 = hook_data(v.instance_data, draw.instanced, draw.points)
         tint = tint0
         hooked = vertex_hook(HookVertex { position: world_pos0, normal: normalize(mul_m3(model_matrix, posed_normal)),
                                           uv: v.uv, colour: tint, paint: splat4(1.0), local: xyz(posed),
                                           origin: xyz(m4_col(model_matrix, 3)), extras: hook_extras0,
-                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind })
+                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind, data: hook_data0 })
         hook_shift = hooked.position - world_pos0
         stood = world_pos0
         if dot(hook_shift, hook_shift) > 0.0 {
             stood = hooked.position
+            placed_at = mul(draw.light_space, vec4(stood, 1.0))
+        }
+        // The pushers, as the lit pass bends the surface (pushed_lean).
+        if draw.sway.z > 0.0 && presses.count > 0 {
+            foot = xyz(m4_col(model_matrix, 3))
+            lean = pushed_lean(vec3(stood.x, foot.y, stood.z), presses.count, presses.at, presses.motion, 0)
+            stood = stood + pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z)
             placed_at = mul(draw.light_space, vec4(stood, 1.0))
         }
         // The wind, as the lit pass sways the surface (wind_sway): its shadow
@@ -4803,8 +4986,13 @@ lit_depth_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: Dra
                                  draw.meadow_blade, draw.meadow_lod, draw.meadow_fade, draw.meadow_root, draw.meadow_tip,
                                  eye.position, field_map)
             bend = vec4(vec3(draw.meadow_blade.z, blade.height, 0.0), 0.0)
-            blade_at = blade.at + wind_sway(blade.at, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
-                                            xy(world.wind_drift))
+            blade_now = blade.at
+            if draw.sway.z > 0.0 && presses.count > 0 {
+                blade_now = blade.at + pushed_bend(blade.at, blade.root, blade.height,
+                                                   pushed_lean(blade.root, presses.count, presses.at, presses.motion, 0) * draw.sway.z)
+            }
+            blade_at = blade_now + wind_sway(blade_now, blade.root, 2, bend, 0.0, world.wind, world.wind_clock.x,
+                                             xy(world.wind_drift))
             placed_at = mul(draw.light_space, vec4(blade_at, 1.0))
         }
         return LitDepthVaryings { position: placed_at, BindPos: v.position, ClipLimb: clip_limb, fragTexCoord: v.uv }
@@ -4864,6 +5052,7 @@ struct PickVertex {
     joints: vec4
     weights: vec4
     instance_extras: vec4
+    instance_data: vec4
     vertex_colour: vec4
 }
 
@@ -4874,6 +5063,7 @@ struct PickPlainVertex {
     instance_model: mat4
     instance_color: vec3
     instance_extras: vec4
+    instance_data: vec4
 }
 
 // What the pick pixel shader reads: the surface's place and uv for its
@@ -4888,7 +5078,7 @@ struct PickVaryings {
     Instance: float
 }
 
-pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
+pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState, presses: Presses) -> *GpuShader {
     skin_rows = vec4s_of(null, 0)
     s = vertex("pick_vertex") quote | v: PickVertex | {
         clip_limb = clip_limb_of(v.joints, v.weights, draw.skinned, cut.joints0, cut.joints1, cut.joints2, cut.joints3,
@@ -4909,6 +5099,7 @@ pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, 
         // The program's vertex hook, as the lit pass runs it (vertex_hook).
         tint0 = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         hook_extras0 = hook_extras(v.instance_extras, tint0, draw.instanced, draw.points, draw.instance_colour)
+        hook_data0 = hook_data(v.instance_data, draw.instanced, draw.points)
         tint = tint0
         paint = splat4(1.0)
         if draw.vertex_colour != 0 {
@@ -4918,11 +5109,19 @@ pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, 
         hooked = vertex_hook(HookVertex { position: frag_pos0, normal: normalize(mul_m3(model_matrix, posed_normal)),
                                           uv: v.uv, colour: tint, paint: paint, local: xyz(posed),
                                           origin: xyz(m4_col(model_matrix, 3)), extras: hook_extras0,
-                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind })
+                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind, data: hook_data0 })
         hook_shift = hooked.position - frag_pos0
         stood = frag_pos0
         if dot(hook_shift, hook_shift) > 0.0 {
             stood = hooked.position
+            frag_pos = stood
+            clip_now = mul(eye.view_projection, vec4(stood, 1.0))
+        }
+        // The pushers, as the lit pass bends it (pushed_lean).
+        if draw.sway.z > 0.0 && presses.count > 0 {
+            foot = xyz(m4_col(model_matrix, 3))
+            lean = pushed_lean(vec3(stood.x, foot.y, stood.z), presses.count, presses.at, presses.motion, 0)
+            stood = stood + pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z)
             frag_pos = stood
             clip_now = mul(eye.view_projection, vec4(stood, 1.0))
         }
@@ -4943,7 +5142,7 @@ pick_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, 
 }
 
 // The plain pipelines' (no skin stream): its joints and weights none.
-pick_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState) -> *GpuShader {
+pick_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, world: WorldState, presses: Presses) -> *GpuShader {
     skin_rows = vec4s_of(null, 0)
     s = vertex("pick_plain_vertex") quote | v: PickPlainVertex | {
         clip_limb = clip_limb_of(splat4(0.0), splat4(0.0), draw.skinned, cut.joints0, cut.joints1, cut.joints2,
@@ -4966,15 +5165,24 @@ pick_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMate
         // The program's vertex hook, as the lit pass runs it (vertex_hook).
         tint0 = if (draw.instanced != 0 && draw.instance_colour != 0) { v.instance_color } else { vec3(1.0, 1.0, 1.0) }
         hook_extras0 = hook_extras(v.instance_extras, tint0, draw.instanced, draw.points, draw.instance_colour)
+        hook_data0 = hook_data(v.instance_data, draw.instanced, draw.points)
         tint = tint0
         hooked = vertex_hook(HookVertex { position: frag_pos0, normal: normalize(mul_m3(model_matrix, posed_normal)),
                                           uv: v.uv, colour: tint, paint: splat4(1.0), local: xyz(posed),
                                           origin: xyz(m4_col(model_matrix, 3)), extras: hook_extras0,
-                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind })
+                                          eye: eye.position, time: world.wind_clock.x, wind: world.wind, data: hook_data0 })
         hook_shift = hooked.position - frag_pos0
         stood = frag_pos0
         if dot(hook_shift, hook_shift) > 0.0 {
             stood = hooked.position
+            frag_pos = stood
+            clip_now = mul(eye.view_projection, vec4(stood, 1.0))
+        }
+        // The pushers, as the lit pass bends it (pushed_lean).
+        if draw.sway.z > 0.0 && presses.count > 0 {
+            foot = xyz(m4_col(model_matrix, 3))
+            lean = pushed_lean(vec3(stood.x, foot.y, stood.z), presses.count, presses.at, presses.motion, 0)
+            stood = stood + pushed_bend(stood, foot, draw.sway.w, lean * draw.sway.z)
             frag_pos = stood
             clip_now = mul(eye.view_projection, vec4(stood, 1.0))
         }

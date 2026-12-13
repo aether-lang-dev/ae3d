@@ -71,9 +71,11 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 **Crowds and navigation** ([docs](docs/crowds.md))
 - Walk cycles baked into pose banks, every instance posed on the GPU from its own phase, in three tiers by distance down to lit impostors, sorted and drawn indirect on the device.
 - Half a million animated zombies at 79 fps, steered by a flow field over the ground.
+- Creatures ([docs](docs/creatures.md)): flocks of birds, herds and schools steered by Reynolds' behaviours and animated without a skeleton (wings that flap and bank, heads that graze, legs that swing), a few instanced draws for hundreds, three thousand stepped in 4 to 6.5 ms on a Chromebook core, the same from a seed.
 
 **Sound** ([docs](docs/audio.md))
 - Sources placed in 3D with distance, Doppler and equal-power panning, on buses that duck one another; rain, wind, thunder and contacts heard from the systems that make them.
+- Sound made as it is heard ([docs](docs/audio-dsp.md)): oscillators, noise, biquads, envelopes and modulators, voices on buses with delay, Freeverb, a compressor and a limiter, placed in the world with Doppler and air, every parameter gliding as the game sets it; wind, an engine on its revs, footsteps by the ground and blips with no samples, the same samples from the same calls, 64 heavy voices in about 3 ms a frame.
 - Cars that sound like their own recorded engines at any revs: the recording read on where the revs are, joined without a seam and never looping, its pitch within 1% of the revs asked.
 
 ![A spectrogram of the engine voice as the revs climb from 5000 to 11000 rpm: bright harmonic lines rising together, each on the dashed line the revs asked put it](docs/images/engine-voice.png)
@@ -251,6 +253,7 @@ docs/         the documentation, docs/images/ its pictures
 [Motion](docs/motion/README.md) ·
 [Physics](docs/physics.md) ·
 [Crowds](docs/crowds.md) ·
+[Creatures](docs/creatures.md) ·
 [Networking](docs/networking.md) ·
 [Pipeline](docs/pipeline.md) ·
 [Streaming](docs/streaming.md) ·
@@ -258,6 +261,7 @@ docs/         the documentation, docs/images/ its pictures
 [Scenes in code](docs/scenes-in-code.md) ·
 [Agent channel](docs/agent.md) ·
 [Audio](docs/audio.md) ·
+[Sound made](docs/audio-dsp.md) ·
 [Editor](docs/editor.md) ·
 [Game UI](docs/ui.md) ·
 [Performance](docs/performance.md) ·

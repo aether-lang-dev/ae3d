@@ -6,10 +6,14 @@ surface hook that changes what the lit pass is about to light. Both are
 written in Aether with `quote`, as a screen pass is
 ([screen-pass.md](screen-pass.md)), and may capture values and textures of
 their own. A field of wheat drawn as instances is the case they were made
-for: each clump bent away from whatever walks through it, its ripeness
-read from its instance, its heads given a sheen on the crests of the
+for: each clump bent away from whatever walks through it, its ripeness,
+growth and whether it is cut read from its instance's own data
+([below](#each-instances-own-data)), its heads given a sheen on the crests of the
 gusts, and the rest of its lighting, shadows, fog and pick the scene's.
-`examples/wheat_field.ae` is that field ([below](#the-example)).
+`examples/wheat_field.ae` is that field ([below](#the-example)). A hook
+that captures a `lithooks.WorldPushers` is handed the world's pushers by the
+engine, as the wheat's are ([pushers.md](pushers.md#in-a-programs-own-hooks));
+the one below carries pushers of its own instead, to show a captured struct.
 
 ```aether
 wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *LitHooks {
@@ -22,19 +26,20 @@ wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *
                 shift = shift + pushed(v.position, push.at[i], push.strength)   // a @quotable helper
                 i = i + 1
             }
-            standing = v.extras.x                                               // 0 for a cut stalk
-            return HookVertex { position: v.position + shift * (bend * standing), normal: v.normal, uv: v.uv,
+            standing = 1.0 - v.data.x                                           // the instance's own: 1 for a cut stalk
+            lift = vec3(0.0, v.data.y, 0.0)
+            return HookVertex { position: v.position + shift * (bend * standing) + lift, normal: v.normal, uv: v.uv,
                                 colour: v.colour, paint: v.paint, local: v.local, origin: v.origin,
-                                extras: v.extras, eye: v.eye, time: v.time, wind: v.wind }
+                                extras: v.extras, eye: v.eye, time: v.time, wind: v.wind, data: v.data }
         }
         field("push", "at", offsetof(Pushers, at))
         field("push", "count", offsetof(Pushers, count))
         field("push", "strength", offsetof(Pushers, strength))
         surface() quote | s: HookSurface | {
-            glow = tint * rgb(texture(straw, s.uv)) * sheen
+            glow = tint * rgb(texture(straw, s.uv)) * sheen + vec3(s.data.z, 0.0, 0.0)  // a red of the instance's own
             return HookSurface { albedo: s.albedo, normal: s.normal, rough: s.rough, metal: s.metal,
                                  emissive: s.emissive + glow, alpha: s.alpha, position: s.position, uv: s.uv,
-                                 colour: s.colour, eye: s.eye, time: s.time }
+                                 colour: s.colour, eye: s.eye, time: s.time, data: s.data }
         }
     }
 }
@@ -79,10 +84,11 @@ every field of a struct literal is set, as GLSL's constructors need.
 | `paint` | the mesh's own colour (ones where it has none) | no |
 | `local` | the mesh's vertex, posed | no |
 | `origin` | where the model or the instance stands | no |
-| `extras` | the instance's own numbers (`lit.hook_extras`): a point's alpha, life, turn and stretch; for a mesh, its instance's colour (white where it has none: a model with no instance colours, or no instances) and its opacity (1 where none), alike on OpenGL and Vulkan. A program carries three numbers of its own an instance in its instance colour, the hook giving the vertex the colour it is to have | no |
+| `extras` | the instance's engine numbers (`lit.hook_extras`): a point's alpha, life, turn and stretch; for a mesh, its instance's colour (white where it has none: a model with no instance colours, or no instances) and its opacity (1 where none), alike on OpenGL and Vulkan | no |
 | `eye` | the camera | no |
 | `time` | the wind's clock, in seconds | no |
 | `wind` | the wind: its direction's x and z, its strength, its gusts | no |
+| `data` | the instance's own four numbers, the program's (`core.model_set_instance_data`, [below](#each-instances-own-data)); zero for an instance with none, a model with no instances, or a point | yes: in the lit pass, to the surface hook as `HookSurface.data` |
 
 The vertex hook runs in the lit pass, in the depth pass (the shadow's
 casters and the depth prepass) and in the pick, so a model's shadow and its
@@ -107,6 +113,7 @@ for a cutout, not the hook's.
 | `colour` | its tint | no |
 | `eye` | the camera | no |
 | `time` | the wind's clock | no |
+| `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | no |
 
 A section's cap (a cut model's inside) is not hooked.
 
@@ -121,6 +128,85 @@ What it captures:
 
 Not a `Floats` or `Ints` buffer, and not an array of structs: `set_hook`
 refuses them, saying which.
+
+## Each instance's own data
+
+A mesh instance carries four numbers of the program's own, which the
+engine never reads and the hooks read as `HookVertex.data`: what a farm's
+crops carry as instance attributes, a clump's ripeness, growth and
+whether it is cut. In the builder:
+
+```aether,fragment
+lithooks.per_instance(field) {
+    k = 0
+    while k < count {
+        instance_data(k, ripeness(k), growth(k), 0.0, 0.0)
+        k = k + 1
+    }
+}
+```
+
+`instance_data(k, x, y, z, w)` is named in `lithooks.attach`'s block as
+well. The same with plain calls:
+
+| Call | What it does |
+|---|---|
+| `core.model_set_instance_data(m, k, x, y, z, w) -> bool` | Instance `k`'s four. The first one turns the stream's data on (every instance zero), a one-off. |
+| `core.model_set_instance_datas(m, values, count) -> bool` | The first `count` instances' at once, four `f32`s each: a field that ripens every frame, in one call. |
+| `core.model_enable_instance_data(m) -> bool` | The data on, every instance's zero. |
+| `core.model_instance_has_data(m)`, `core.model_instance_data(m, k, i)` | Whether it has any; instance `k`'s `i`th (0 to 3). |
+
+Each refuses (false) a model with no instances, an index past them, a
+point cloud (its points carry their own four, `extras`) and a crowd's
+figures (their phases ride where the data would). Setting data sends the
+instance stream again, as setting a colour does; a stream that then stands
+still two frames is cut into clusters with its data in their order, as its
+matrices are. A model with data and no hooks is drawn as it was: only a
+hooked draw reads it.
+
+Why four, and not more: the farm game's crops carry five numbers an
+instance besides their place, turn and size (`src/crops/chunks.js`: a
+phase and a tint, fixed random numbers a hook can make from `origin` as
+the example's `clump_hash` does; and a cut, a growth and a golden, set
+when the player harvests, at a night's growth and by a skill, never every
+frame), its fallen sheaves two (gold and kind); its flying chaff thirteen,
+a particle's ballistics, which are the particle system's and not a lit
+hook's. Four take the crops' three that change with one to spare. And the
+lit pipelines' vertex input has room for one more `vec4` and no more:
+Vulkan and OpenGL promise sixteen attribute locations, a skinned lit
+pipeline names all sixteen, and location 11 -- a crowd's phase, which no
+lit shader reads -- is the one a hooked pipeline can give over. A second
+would be location 16, past the sixteen a device need offer
+(`maxVertexInputAttributes`, `GL_MAX_VERTEX_ATTRIBS`).
+
+Where it is, a backend at a time:
+
+- **Vulkan.** A hooked pipeline (one `ae3d.vkhooks` builds again from the
+  scene's, `vkpipes.kept_build`) describes location 11 as a `vec4` from a
+  binding of its own, 3 (`vkpipes.DATA_BINDING`), sixteen bytes an
+  instance, where the scene's own pipelines describe the crowd's phase
+  there as before: the pipelines an unhooked model draws with are the ones
+  it always drew with. The data is packed into the instance stream's
+  buffer after its eighty-byte records (`vkmesh`: `count * 80` on, in the
+  records' order, clusters and all), so the device-local upload and the
+  ring a moving stream is written into carry it with no buffer of their
+  own; a hooked draw binds binding 3 there, or to a buffer of zeros where
+  the stream has none (or for a draw of no instances). Runs of a clustered
+  stream, the cluster cut's indirect draws and the shadow, prepass and
+  pick draws read it by the same instance index as the records.
+- **OpenGL.** A buffer of the model's own at attribute 11, four floats an
+  instance with a divisor of one, made the first time the stream has data
+  and pointed at in each of the model's vertex arrays (its own, its
+  shadow mesh's and its coarser levels'), sent with the stream and in its
+  clusters' order, its runs pointing it at their first place as they do
+  the matrices. Where there is none, 11's generic value is zeros.
+- **Metal (MoltenVK).** The vertex stages are SPIR-V there; the lit pixel
+  shader's MSL reads `HookData` at location 14 as the SPIR-V vertex
+  stages write it.
+
+`HookSurface.data` is a fifteenth varying (location 14) of the lit pass,
+written by the lit vertex shaders and the crowd's (zeros): the one cost an
+unhooked draw pays for it, four floats interpolated a pixel.
 
 ## The API
 
@@ -140,6 +226,7 @@ refuses them, saying which.
 | `core.model_set_lit_hooks(m, h, spirv) -> bool` | The same without the block; false, said, when `spirv` was made for other hooks. Null `h` takes them away. |
 | `core.model_set_lit_hook_texture(m, hook, k, texture)` | The texture handle the hook `hook` (`VERTEX_HOOK`, `SURFACE_HOOK`) samples as its `k`th. |
 | `core.model_has_lit_hooks(m)` | Whether the model is drawn with hooks. |
+| `lithooks.per_instance(m) { instance_data(k, x, y, z, w) }` | Each instance's own data ([above](#each-instances-own-data)); `instance_data` is named in `attach`'s block too. |
 
 The stages, as `ae3d.vkspirv` names the scene's own: `LIT_VERTEX`
 (`lit_quoted.vert`), `LIT_PLAIN_VERTEX`, `LIT_DEPTH_VERTEX`,
@@ -295,9 +382,10 @@ What a hook does not reach:
   a hook that sways by a time of its own capture is given the same value
   both times, so what it moves has no motion vector of its own (TAA and
   motion blur see it still). Swaying by `v.time` has one.
-- **Three numbers of a mesh instance's own.** A mesh instance's stream has
-  its matrix and its colour and nothing more; a program's numbers ride in
-  its colour (`extras` above), or in a point stream's own four.
+- **More than four numbers of a mesh instance's own**, or any for a
+  point or a crowd's figure ([above](#each-instances-own-data)). A program
+  with more carries the rest in the instance's colour (`extras`), or makes
+  them in the hook from where the instance stands (`origin`).
 
 ## The example
 
@@ -305,14 +393,22 @@ What a hook does not reach:
 one instanced model, drawn with `examples/lib/wheat`'s hooks after the
 farm game's crops shader: the vertex hook bends each clump from its foot
 by the square of its height -- a lean down the wind, a sway of its own, a
-gust's crest rolling across the field -- and away from up to twelve
-pushers (a ball rolling through the wheat and a hare running rings), the
-wind, the time and the pushers captured and set every frame; it hands the
-surface hook, through the colour it writes, the clump's ripeness (its
-instance colour's red), how far up the stalk the vertex is and how far
-inside a crest it stands; the surface hook colours the wheat green to
-gold by ripeness, darker at the foot, streaked by a texture of its own,
-and lays a pale sheen on the heads in a crest. Its SPIR-V is
+gust's crest rolling across the field -- and away from the world's
+pushers ([pushers.md](pushers.md): a ball rolling through the wheat and a
+hare running rings, each a pusher following its model, the stalks they
+cross standing again behind them), read from the `lithooks.WorldPushers`
+it captures through `pushed_lean_at`; the wind and the time captured and
+set every frame. Each clump's
+ripeness, growth (a patch sown late stands short) and whether it is cut
+are its instance's data, set in a `lithooks.per_instance` block; the ball
+cuts what it rolls over, the program setting those clumps' data as it
+goes, and the vertex hook draws a cut clump as stubble a sixth of its
+height. The vertex hook hands the surface hook, through the data it
+writes back, the clump's ripeness, how far up the stalk the vertex is, how
+far inside a crest it stands and whether it is cut; the surface hook
+colours the wheat green to gold by ripeness, darker at the foot, streaked
+by a texture of its own, a cut clump straw-pale, and lays a pale sheen on
+the heads in a crest. Its SPIR-V is
 `examples/lib/wheat_spirv`, written by `tools/wheat_field_spirv.ae`:
 
 ```bash
@@ -328,7 +424,8 @@ Vulkan GLSL through glslang and spirv-val and its OpenGL GLSL through
 glslang (the ray-query stage is Vulkan's alone), the bindings and names
 above, the hash (the same for other values, another for another hook), the
 refusals, and on the CPU the vertex hook moving four points where the same
-arithmetic in plain Aether puts them (to 1e-5) and the lit pixel shader
+arithmetic in plain Aether puts them (to 1e-5), an instance's data lifting
+one, and the lit pixel shader
 with the surface hook being the one without it plus the hook's light; and
 `add_lit` writing the module with `lithooks.hash`'s hash.
 
@@ -343,3 +440,13 @@ their shadow alone (the stalks faded from the camera's view) moves with the
 pusher and is the unhooked one's with it at nothing; the sphere is the same
 in every frame; SPIR-V made for other hooks is refused and the model drawn
 as it was; and with the hooks taken away the frame is the unhooked one.
+Each instance's own data moves and tints that instance alone: the middle
+stalk lifted by its data (the pick finding it above where it stood, the
+stalk beside it unchanged to the channel), the last reddened through
+`HookSurface.data` (nothing left of it changing); data set back to zeros by
+the bulk setter is the frame with none, to the channel, and data on every
+stalk with the hooks taken away is the unhooked frame. A field of 64 small
+cubes, each lifted by its own data through the hook and drawn still long
+enough to be cut into clusters, is the field placed that high by its
+matrices (6 channels of 57,600 differ by more than 8 on OpenGL, none on
+Vulkan) and not the field unlifted (some 11,700).

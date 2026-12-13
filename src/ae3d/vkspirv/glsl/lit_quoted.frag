@@ -326,6 +326,7 @@ struct HookSurface {
     vec3 colour;
     vec3 eye;
     float time;
+    vec4 data;
 };
 
 layout(location = 0) in vec2 fragTexCoord;
@@ -341,6 +342,7 @@ layout(location = 10) in vec2 MaskUV;
 layout(location = 11) in float ParticleAlpha;
 layout(location = 12) in vec3 FlipNext;
 layout(location = 13) in vec4 Splat;
+layout(location = 14) in vec4 HookData;
 
 float ae3d_shaders_lit_clip_hash(vec3 p_in) {
     vec3 p0 = fract(p_in * 0.3183099 + vec3(0.71, 0.113, 0.419));
@@ -1749,7 +1751,7 @@ void main() {
         coat = 0.0;
         normal_variance = 0.0;
     }
-    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface(albedo6, norm, rough, metal, vec3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x));
+    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface(albedo6, norm, rough, metal, vec3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData));
     float own_alpha = tex_colour.w;
     vec3 own_light = vec3(0.0);
     if (inside == 0) {

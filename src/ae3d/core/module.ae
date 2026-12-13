@@ -62,7 +62,11 @@ exports (
     env_int, env_float, resource_path, material_new, material_default, material_clone, material_equals, material_free,
     model_new, model_free, Meadow, MeadowMap,
     SWAY_NONE, SWAY_TREE, SWAY_GRASS, SWAY_CLOTH, model_set_sway, model_sway_mode, model_sway_stiffness, model_sway_height,
-    model_sways, model_sway_equals, wind_set, wind_direction_x, wind_direction_z, wind_strength, wind_gustiness,
+    model_sways, model_sway_equals, model_set_pushable, model_push_response, model_push_height, model_pushed, model_bends,
+    Pusher, PushMark, MAX_PUSHERS, PUSHER_SLOTS, PUSHER_MARKS, pusher, pusher_add, pusher_move, pusher_set, pusher_reach,
+    pusher_strength, pusher_recover, pusher_follow, pusher_remove, pusher_live, pusher_x, pusher_y, pusher_z, pushers_clear,
+    pushers_advance, pushers_drawn, pushers_at, pushers_motion, pushers_pressing, pushers_marks,
+    wind_set, wind_direction_x, wind_direction_z, wind_strength, wind_gustiness,
     wind_advance, wind_set_clock, wind_clock, wind_clock_previous, wind_drift_x, wind_drift_z, wind_drift_previous_x,
     wind_drift_previous_z, wind_blowing, WIND_PERIOD, GUST_PERIOD, cloud_shadows_set, cloud_shadow_scale,
     cloud_shadow_cover, cloud_shadow_softness, cloud_shadow_strength, cloud_drift_x, cloud_drift_z,
@@ -97,6 +101,7 @@ exports (
     model_enable_instancing, model_set_instance_position, model_set_instance_transform, model_set_instance_color,
     model_enable_instance_colors, model_set_instance_positions, model_set_instance_positions_yaw, model_set_instance_colors,
     model_enable_point_instancing, model_instance_points, model_set_instance_scales, model_set_instance_extras, model_set_instance_stretch,
+    model_set_instance_data, model_set_instance_datas, model_enable_instance_data, model_instance_has_data, model_instance_data,
     model_set_instance_alpha, model_instance_has_alphas,
     model_set_pose_bank, model_pose_bank, model_enable_instance_phases, model_set_instance_phase,
     model_set_instance_phases,
@@ -823,6 +828,10 @@ struct Model {
     sway_mode: int
     sway_stiffness: float
     sway_height: float
+    // How much the pushers bend it (model_set_pushable, docs/pushers.md):
+    // 0 not at all; and the height in metres that bending is measured against.
+    push_response: float
+    push_height: float
     // An impostor: the model's instances drawn as upright quads turned to
     // the camera, each showing a cell of its texture -- an atlas of
     // impostor_cols views around a figure by impostor_rows frames of its
@@ -972,6 +981,9 @@ struct Model {
     lit_spirv: ptr
     lit_hook_textures: ptr
     lit_hook_draw: ptr
+    // OpenGL's buffer of the instances' data (model_set_instance_data), at
+    // attribute 11; 0 until the stream has data.
+    instance_data_vbo: int
 }
 
 struct Light {
@@ -2334,6 +2346,379 @@ wind_drift_z() -> float { return g_wind_drift_z }
 wind_drift_previous_x() -> float { return g_wind_drift_prev_x }
 wind_drift_previous_z() -> float { return g_wind_drift_prev_z }
 
+// ── Pushers (docs/pushers.md) ──────────────────────────────────────────
+//
+// What moves through the plants and bends them aside: a walker, a car, a
+// rolling ball, a blast. Each is a place, a reach (metres) and a strength
+// (the lean it gives a plant at its very middle: 1 lays it over, 0.3 a
+// brush), and how many seconds what it bent takes to stand again. The
+// world's pushers are one list, as the wind is one field: the engine's grass
+// (ae3d.shaders.lit's meadow_blade) bends away from them in every pass,
+// a model the program marks pushable (model_set_pushable) does, and a
+// program's own lit hooks read them (lithooks.Pushers, pushed_lean).
+//
+// What the shaders read is at most MAX_PUSHERS presses a frame, each the
+// place and reach of one (x, y, z, reach) and its strength this frame and
+// last with where it was last frame (strength, last strength, last x, last
+// z), so a bend has its motion vector. A live pusher is a press at full
+// strength. As it moves it leaves marks behind it, one each time it has gone
+// MARK_SPACING of its reach from the last: a mark is a press where it was,
+// its strength falling to nothing over the pusher's recovery, (1 - t)^2 of
+// it at t of the way, so the plants it crossed spring back behind it
+// rather than snapping up; one removed leaves a last mark where it stood.
+// The live pushers go into the list first, in the order they were added,
+// then the marks, the newest first, as many as there is room for.
+
+const MAX_PUSHERS = 32
+const PUSHER_SLOTS = 64
+const PUSHER_MARKS = 128
+const MARK_SPACING = 0.6
+
+struct Pusher {
+    live: bool
+    x: float
+    y: float
+    z: float
+    reach: float
+    strength: float
+    recover: float
+    // A model it stands on every frame (pusher_follow), `lift` metres above
+    // the model's origin; null for none.
+    follow: ptr
+    lift: float
+    // Where its last mark was dropped, and where it was last frame.
+    mark_x: float
+    mark_z: float
+    was_x: float
+    was_z: float
+    // Where it was drawn last (pushers_advance), and whether it has been.
+    drawn_x: float
+    drawn_z: float
+    shown: bool
+}
+
+struct PushMark {
+    x: float
+    y: float
+    z: float
+    reach: float
+    strength: float
+    recover: float
+    age: float
+    was_age: float
+}
+
+var g_pushers: ptr = null          // Pusher[PUSHER_SLOTS]
+var g_marks: ptr = null            // PushMark[PUSHER_MARKS]
+var g_mark_count = 0
+// What the shaders read this frame: f32[MAX_PUSHERS * 4] each.
+var g_push_at: ptr = null
+var g_push_motion: ptr = null
+var g_push_count = 0
+var g_push_said = false
+
+fn pushers_ready() {
+    if g_pushers != null { return }
+    g_pushers = calloc(PUSHER_SLOTS, sizeof(Pusher))
+    g_marks = calloc(PUSHER_MARKS, sizeof(PushMark))
+    g_push_at = calloc(MAX_PUSHERS * 4, 4)
+    g_push_motion = calloc(MAX_PUSHERS * 4, 4)
+}
+
+fn pusher_slot(k: int) -> *Pusher { return (g_pushers + k * sizeof(Pusher)) as *Pusher }
+fn push_mark(k: int) -> *PushMark { return (g_marks + k * sizeof(PushMark)) as *PushMark }
+
+// A pusher at (x, y, z), reaching `reach` metres with `strength`, what it
+// bends standing again over a second and a half; the block after it sets
+// the rest (pusher_reach, pusher_strength, pusher_recover, pusher_follow):
+//
+//     hero_push = core.pusher(0.0, 0.0, 0.0) {
+//         pusher_reach(0.9)
+//         pusher_follow(hero, 0.0)
+//     }
+//
+// Null, said once, when PUSHER_SLOTS are live.
+pusher(x: float, y: float, z: float) -> *Pusher {
+    return pusher_add(x, y, z, 1.0, 1.0)
+}
+
+pusher_add(x: float, y: float, z: float, reach: float, strength: float) -> *Pusher {
+    pushers_ready()
+    k = 0
+    while k < PUSHER_SLOTS {
+        p = pusher_slot(k)
+        if !p.live {
+            p.live = true
+            p.x = x
+            p.y = y
+            p.z = z
+            p.reach = 0.01
+            if reach > 0.01 { p.reach = reach }
+            p.strength = clampf(strength, 0.0, 4.0)
+            p.recover = 1.5
+            p.follow = null
+            p.lift = 0.0
+            p.mark_x = x
+            p.mark_z = z
+            p.was_x = x
+            p.was_z = z
+            p.shown = false
+            return p
+        }
+        k = k + 1
+    }
+    if !g_push_said {
+        g_push_said = true
+        println("ae3d: ${PUSHER_SLOTS} pushers are live; another was not added")
+    }
+    return null
+}
+
+// The pusher moved to (x, y, z): it is drawn there from the next frame.
+pusher_move(p: *Pusher, x: float, y: float, z: float) {
+    if p == null || !p.live { return }
+    p.x = x
+    p.y = y
+    p.z = z
+}
+
+pusher_set(p: *Pusher, reach: float, strength: float) {
+    if p == null { return }
+    p.reach = 0.01
+    if reach > 0.01 { p.reach = reach }
+    p.strength = clampf(strength, 0.0, 4.0)
+}
+
+// The settings of the pusher the block is for (pusher's block), or of `p`.
+pusher_reach(_ctx: ptr, reach: float) {
+    p = _ctx as *Pusher
+    if p == null { return }
+    p.reach = 0.01
+    if reach > 0.01 { p.reach = reach }
+}
+pusher_strength(_ctx: ptr, strength: float) {
+    p = _ctx as *Pusher
+    if p == null { return }
+    p.strength = clampf(strength, 0.0, 4.0)
+}
+// The seconds what it bent takes to stand again once it has gone: 0 at
+// once (no marks), 1.5 when not set.
+pusher_recover(_ctx: ptr, seconds: float) {
+    p = _ctx as *Pusher
+    if p == null { return }
+    p.recover = 0.0
+    if seconds > 0.0 { p.recover = seconds }
+}
+// Stood every frame where the model `m` is (its world position, as drawn),
+// `lift` metres above it; null stops following, the pusher left where it is.
+pusher_follow(_ctx: ptr, m: *Model, lift: float) {
+    p = _ctx as *Pusher
+    if p == null || !p.live { return }
+    p.follow = m as ptr
+    p.lift = lift
+    if m != null {
+        at = model_world_position(m)
+        p.x = at.x
+        p.y = at.y + lift
+        p.z = at.z
+        p.mark_x = p.x
+        p.mark_z = p.z
+        p.was_x = p.x
+        p.was_z = p.z
+    }
+}
+
+// The pusher gone: what it bent stands again over its recovery, from a
+// last mark where it was. Its record is reused by a later pusher.
+pusher_remove(p: *Pusher) {
+    if p == null || !p.live { return }
+    drop_mark(p)
+    p.live = false
+    p.follow = null
+}
+
+pusher_live(p: *Pusher) -> bool { return p != null && p.live }
+pusher_x(p: *Pusher) -> float { return p.x }
+pusher_y(p: *Pusher) -> float { return p.y }
+pusher_z(p: *Pusher) -> float { return p.z }
+
+// Every pusher and mark gone at once, nothing left bent: a scene ended.
+pushers_clear() {
+    pushers_ready()
+    k = 0
+    while k < PUSHER_SLOTS {
+        p = pusher_slot(k)
+        p.live = false
+        p.follow = null
+        k = k + 1
+    }
+    g_mark_count = 0
+    g_push_count = 0
+}
+
+// A model freed: a pusher following it stays where it last stood.
+fn pushers_forget(m: *Model) {
+    if g_pushers == null { return }
+    k = 0
+    while k < PUSHER_SLOTS {
+        p = pusher_slot(k)
+        if p.follow == (m as ptr) { p.follow = null }
+        k = k + 1
+    }
+}
+
+fn drop_mark(p: *Pusher) {
+    if p.recover <= 0.0 || p.strength <= 0.0 { return }
+    // Full: the oldest mark (the weakest) gives way.
+    if g_mark_count >= PUSHER_MARKS {
+        oldest = 0
+        k = 1
+        while k < g_mark_count {
+            if push_mark(k).age / push_mark(k).recover > push_mark(oldest).age / push_mark(oldest).recover { oldest = k }
+            k = k + 1
+        }
+        memcpy(push_mark(oldest) as ptr, push_mark(g_mark_count - 1) as ptr, sizeof(PushMark) as long)
+        g_mark_count = g_mark_count - 1
+    }
+    mk = push_mark(g_mark_count)
+    mk.x = p.x
+    mk.y = p.y
+    mk.z = p.z
+    mk.reach = p.reach
+    mk.strength = p.strength
+    mk.recover = p.recover
+    mk.age = 0.0
+    mk.was_age = 0.0
+    g_mark_count = g_mark_count + 1
+    p.mark_x = p.x
+    p.mark_z = p.z
+}
+
+fn mark_strength(mk: *PushMark, age: float) -> float {
+    t = age / mk.recover
+    if t >= 1.0 { return 0.0 }
+    return mk.strength * (1.0 - t) * (1.0 - t)
+}
+
+fn push_entry(k: int, x: float, y: float, z: float, reach: float, strength: float, was_strength: float,
+              was_x: float, was_z: float) {
+    at = g_push_at as f32[]
+    mo = g_push_motion as f32[]
+    at[k * 4] = x as f32
+    at[k * 4 + 1] = y as f32
+    at[k * 4 + 2] = z as f32
+    at[k * 4 + 3] = reach as f32
+    mo[k * 4] = strength as f32
+    mo[k * 4 + 1] = was_strength as f32
+    mo[k * 4 + 2] = was_x as f32
+    mo[k * 4 + 3] = was_z as f32
+}
+
+// The pushers' frame, once before it is drawn: each one following a model
+// stood where it is drawn, the marks aged by `seconds` (0 for a held
+// frame) and new ones dropped, and the list the shaders read made.
+pushers_advance(seconds: float) {
+    if g_pushers == null { return }
+    // The marks aged; those that have stood up again gone.
+    k = 0
+    while k < g_mark_count {
+        mk = push_mark(k)
+        mk.was_age = mk.age
+        if seconds > 0.0 { mk.age = mk.age + seconds }
+        if mk.was_age >= mk.recover {
+            memcpy(mk as ptr, push_mark(g_mark_count - 1) as ptr, sizeof(PushMark) as long)
+            g_mark_count = g_mark_count - 1
+        } else {
+            k = k + 1
+        }
+    }
+    n = 0
+    k = 0
+    while k < PUSHER_SLOTS {
+        p = pusher_slot(k)
+        if p.live {
+            if p.shown {
+                p.was_x = p.drawn_x
+                p.was_z = p.drawn_z
+            }
+            if p.follow != null {
+                at = model_world_position(p.follow as *Model)
+                p.x = at.x
+                p.y = at.y + p.lift
+                p.z = at.z
+            }
+            if !p.shown {
+                p.was_x = p.x
+                p.was_z = p.z
+                p.mark_x = p.x
+                p.mark_z = p.z
+                p.shown = true
+            }
+            p.drawn_x = p.x
+            p.drawn_z = p.z
+            dx = p.x - p.mark_x
+            dz = p.z - p.mark_z
+            gap = p.reach * MARK_SPACING
+            if dx * dx + dz * dz >= gap * gap { drop_mark(p) }
+            if n < MAX_PUSHERS && p.strength > 0.0 {
+                push_entry(n, p.x, p.y, p.z, p.reach, p.strength, p.strength, p.was_x, p.was_z)
+                n = n + 1
+            }
+        }
+        k = k + 1
+    }
+    // The marks, the newest (the strongest) first, into what room is left.
+    taken = 0
+    while n < MAX_PUSHERS && taken < g_mark_count {
+        best = 0 - 1
+        best_age = 0.0
+        k = 0
+        while k < g_mark_count {
+            mk = push_mark(k)
+            if mk.age >= 0.0 && (best < 0 || mk.age / mk.recover < best_age) {
+                best = k
+                best_age = mk.age / mk.recover
+            }
+            k = k + 1
+        }
+        if best < 0 { break }
+        mk = push_mark(best)
+        now = mark_strength(mk, mk.age)
+        was = mark_strength(mk, mk.was_age)
+        if now > 0.0 || was > 0.0 {
+            push_entry(n, mk.x, mk.y, mk.z, mk.reach, now, was, mk.x, mk.z)
+            n = n + 1
+        }
+        // Taken this frame: its age marked below zero until the loop ends.
+        mk.age = 0.0 - 1.0 - mk.age
+        taken = taken + 1
+    }
+    k = 0
+    while k < g_mark_count {
+        mk = push_mark(k)
+        if mk.age < 0.0 { mk.age = 0.0 - 1.0 - mk.age }
+        k = k + 1
+    }
+    g_push_count = n
+}
+
+// What the shaders read this frame: how many presses, and each one's
+// (x, y, z, reach) and (strength, last strength, last x, last z), four
+// f32s a press, MAX_PUSHERS of them.
+pushers_drawn() -> int { return g_push_count }
+pushers_at() -> ptr {
+    pushers_ready()
+    return g_push_at
+}
+pushers_motion() -> ptr {
+    pushers_ready()
+    return g_push_motion
+}
+// Whether anything is bent by a pusher this frame.
+pushers_pressing() -> bool { return g_push_count > 0 }
+// Marks still fading.
+pushers_marks() -> int { return g_mark_count }
+
 fn wrap(value: float, period: float) -> float {
     w = value - period * floor_of(value / period)
     if w >= period { w = w - period }
@@ -2585,6 +2970,7 @@ model_new() -> *Model {
 
 model_free(m: *Model) {
     if m == null { return }
+    pushers_forget(m)
     if m.parent != null { forget_parent(m) }
     if m.children > 0 { let_children_go(m) }
     forget_released(m)
@@ -3424,6 +3810,8 @@ model_clone(src: *Model) -> *Model {
     copy.sway_mode = src.sway_mode
     copy.sway_stiffness = src.sway_stiffness
     copy.sway_height = src.sway_height
+    copy.push_response = src.push_response
+    copy.push_height = src.push_height
     copy.fade = src.fade
     copy.section_on = src.section_on
     copy.section_plane = src.section_plane
@@ -4148,6 +4536,53 @@ model_set_instance_alpha(m: *Model, index: int, alpha: float) -> bool {
 model_instance_has_alphas(m: *Model) -> bool {
     if m.instances == null { return false }
     return geometry.inst_has_alphas(m.instances) == 1 && geometry.inst_has_phases(m.instances) == 0
+}
+
+// A mesh instance's four numbers of the program's own (HookVertex.data in
+// its lit hooks, docs/lit-hooks.md): what its hooks move, bend or colour it
+// by -- a crop's ripeness, whether it is cut, how far it has grown, a seed.
+// The engine draws nothing by them; a model with no hooks is drawn as it
+// was. Zero until set; the first set turns the stream's data on, a one-off.
+// Sent with the instance stream, as a colour is. False when refused: no
+// instances, an index past them, a point cloud (whose points carry their
+// own four, model_set_instance_extras) or a crowd's figures (phases).
+model_set_instance_data(m: *Model, index: int, x: float, y: float, z: float, w: float) -> bool {
+    if m.instances == null { return false }
+    if geometry.inst_set_data(m.instances, index, x, y, z, w) == 0 { return false }
+    m.instances_updated = true
+    return true
+}
+
+// The first `count` instances' numbers at once from `values`, four floats
+// (f32) each: a field that ripens every frame, one call.
+model_set_instance_datas(m: *Model, values: ptr, count: int) -> bool {
+    if m.instances == null { return false }
+    if geometry.inst_set_datas(m.instances, values, count) == 0 { return false }
+    m.instances_updated = true
+    return true
+}
+
+// The stream's data turned on, every instance's at zero, without setting
+// one: false where model_set_instance_data would refuse.
+model_enable_instance_data(m: *Model) -> bool {
+    if m.instances == null { return false }
+    if geometry.inst_enable_data(m.instances) == 0 { return false }
+    m.instances_updated = true
+    return true
+}
+
+// Whether a model's instances carry data of the program's own.
+model_instance_has_data(m: *Model) -> bool {
+    if m.instances == null { return false }
+    return geometry.inst_has_data(m.instances) == 1
+}
+
+// Instance `index`'s number `k` (0 to 3), 0 where it has none.
+model_instance_data(m: *Model, index: int, k: int) -> float {
+    if m.instances == null || k < 0 || k > 3 { return 0.0 }
+    d = geometry.inst_data(m.instances)
+    if d == null || index < 0 || index >= geometry.inst_count(m.instances) { return 0.0 }
+    return (d as f32[])[index * 4 + k] as float
 }
 
 model_set_instance_stretch(m: *Model, index: int, along: float) {
@@ -5165,8 +5600,30 @@ model_sway_height(m: *Model) -> float { return m.sway_height }
 // Whether the model moves in the wind this frame.
 model_sways(m: *Model) -> bool { return m != null && m.sway_mode != SWAY_NONE && g_wind_strength > 0.0 }
 
+// The model bent by the pushers as a plant is (docs/pushers.md): `response`
+// how much (0 not at all, 1 as the grass is; more for a whippy plant, less
+// for a stiff one), `height` the height in metres above each copy's origin
+// its bending is measured against (a bush's, a stalk's). Each vertex is
+// leaned by the presses where it stands, from its copy's origin up, in
+// every pass that draws it, before the wind sways it. Off unless set.
+model_set_pushable(m: *Model, response: float, height: float) {
+    if m == null { return }
+    m.push_response = response
+    if m.push_response < 0.0 { m.push_response = 0.0 }
+    m.push_height = height
+    if m.push_height < 0.01 { m.push_height = 0.01 }
+}
+model_push_response(m: *Model) -> float { return m.push_response }
+model_push_height(m: *Model) -> float { return m.push_height }
+// Whether the pushers may bend it: any frame a press comes near it, so a
+// lamp's face never keeps it in a static layer.
+model_pushed(m: *Model) -> bool { return m != null && m.push_response > 0.0 }
+// Whether its vertices move this frame, by the wind or by the pushers.
+model_bends(m: *Model) -> bool { return model_sways(m) || model_pushed(m) }
+
 // Whether two models sway alike: what merges them into one draw.
 model_sway_equals(a: *Model, b: *Model) -> bool {
+    if a.push_response != b.push_response || a.push_height != b.push_height { return false }
     if a.sway_mode != b.sway_mode { return false }
     if a.sway_mode == SWAY_NONE { return true }
     return a.sway_stiffness == b.sway_stiffness && a.sway_height == b.sway_height

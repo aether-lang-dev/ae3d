@@ -1,0 +1,604 @@
+// ae3d.hudvg -- a HUD's and a menu's shapes written as the shape they are
+// (docs/hud-vector.md): nesting is what is drawn over what and inside
+// what, and how each is drawn is written in its block.
+//
+//     hudvg.draw(o) {
+//         panel(20.0, 20.0, 260.0, 120.0) {
+//             radius(10.0)
+//             fill(hud.rgba(0.05, 0.07, 0.1, 0.8))
+//             stroke(1.5, hud.rgba(0.6, 0.8, 1.0, 0.9))
+//             clip()
+//             text(16.0, 12.0, 22.0, "Speed")
+//             ring(200.0, 60.0, 36.0) { thickness(8.0) from(0.0) to(0.62) round_caps() colour(amber) }
+//         }
+//         line(10.0, 10.0, 90.0, 40.0) { thickness(3.0) round_caps() }
+//         group() { translate(400.0, 300.0) rotate(minutes / 60.0) line(0.0, 0.0, 0.0, -80.0) { thickness(4.0) } }
+//     }
+//
+// `draw` is a builder (configure first, then act): the block runs first and
+// records what it asks for as a tree, each shape a node its block fills in
+// (its fill, its stroke, its corners, its children), and `draw` then puts
+// the tree into the overlay `o` in the order it was written -- a shape, then
+// its children over it, then the next. A shape's children are placed from
+// its top-left (a panel) or its middle (a circle, a ring, a pie), turned
+// and scaled with it, and cut to it after `clip()`. A group moves, turns
+// and scales what is in it, about its own origin; a shape's own
+// translate, rotate and scale act about its middle.
+//
+// Everything here is ae3d.hud's shapes underneath (hud.box, hud.arc,
+// hud.line, hud.path_fill, hud.icon ...), which a program can call as they
+// are. Coordinates are the overlay's: pixels, y down; turns run clockwise
+// from twelve o'clock.
+
+import std.list
+import std.heap
+import std.string
+import ae3d.core
+import ae3d.hud
+
+exports (
+    HudVgNode, draw, frame_new, frame_free,
+    panel, circle, ring, pie, line, polyline, polygon, path, text, icon, image, group, clip_rect,
+    radius, corners, fill, colour, stroke, gradient, radial, feather, shadow, clip, thickness,
+    from, to, round_caps, square_caps, point, svg, closed, outline, centre, right,
+    translate, rotate, scale, opacity
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern realloc(p: ptr, size: long) -> ptr
+extern free(p: ptr)
+
+const VG_ROOT = 0
+const VG_GROUP = 1
+const VG_PANEL = 2
+const VG_CIRCLE = 3
+const VG_ARC = 4
+const VG_LINE = 5
+const VG_POLYLINE = 6
+const VG_POLYGON = 7
+const VG_PATH = 8
+const VG_TEXT = 9
+const VG_ICON = 10
+const VG_IMAGE = 11
+
+// One thing asked for, and what its block said.
+struct HudVgNode {
+    kind: int
+    x: float
+    y: float
+    w: float              // a panel's width, a circle's radius, a text's size, an icon's size
+    h: float
+    x2: float             // a line's other end
+    y2: float
+    style: ShapeStyle
+    filled: bool          // fill(), colour() or a gradient was given
+    stroke_given: bool
+    thickness: float
+    from: float
+    to: float
+    cap: int
+    // A soft copy of it under it, offset.
+    shadowed: bool
+    shadow_dx: float
+    shadow_dy: float
+    shadow_blur: float
+    shadow_colour: Vec4
+    clipped: bool         // its children cut to it
+    // Its own transform: moved, then turned and scaled about its middle
+    // (a group's about its origin).
+    moved: bool
+    tx: float
+    ty: float
+    turn: float
+    sx: float
+    sy: float
+    alpha: float          // what its colours' alphas are multiplied by
+    points: ptr           // float[capacity * 2], a polyline's or polygon's
+    count: int
+    capacity: int
+    is_closed: bool
+    words: string         // a text's, or a path's SVG data
+    outline_px: float
+    outline_colour: Vec4
+    align: int            // 0 left, 1 centred both ways, 2 right
+    id: int               // an icon's or an image's
+    children: ptr         // list of *HudVgNode
+}
+
+node_new(kind: int) -> *HudVgNode {
+    n = heap.new(HudVgNode)
+    n.kind = kind
+    n.style = hud.style(hud.rgba(1.0, 1.0, 1.0, 1.0))
+    n.cap = hud.CAP_BUTT
+    n.to = 1.0
+    n.thickness = 2.0
+    n.sx = 1.0
+    n.sy = 1.0
+    n.alpha = 1.0
+    n.children = list.new()
+    n.words = ""
+    return n
+}
+
+node_free(n: *HudVgNode) {
+    if n == null { return }
+    i = 0
+    while i < list.size(n.children) {
+        node_free(list.get_raw(n.children, i) as *HudVgNode)
+        i = i + 1
+    }
+    list.free(n.children)
+    if n.points != null { free(n.points) }
+    heap.free(n)
+}
+
+// The tree a draw's block fills: its root. The builder's factory.
+frame_new() -> ptr { return node_new(VG_ROOT) as ptr }
+
+// The tree let go without being drawn (a block left early).
+frame_free(p: ptr) { node_free(p as *HudVgNode) }
+
+// A node of `kind` added to the node whose block it is written in.
+add(_ctx: ptr, kind: int) -> *HudVgNode {
+    n = node_new(kind)
+    parent = _ctx as *HudVgNode
+    if parent != null { list.add_raw(parent.children, n as ptr) }
+    return n
+}
+
+// --- what can be drawn ---
+
+// A box, its top-left at x, y: a panel, a button, a bar, a slot. White,
+// square-cornered, until its block says otherwise.
+panel(_ctx: ptr, x: float, y: float, w: float, h: float) -> *HudVgNode {
+    n = add(_ctx, VG_PANEL)
+    n.x = x
+    n.y = y
+    n.w = w
+    n.h = h
+    return n
+}
+
+circle(_ctx: ptr, cx: float, cy: float, r: float) -> *HudVgNode {
+    n = add(_ctx, VG_CIRCLE)
+    n.x = cx
+    n.y = cy
+    n.w = r
+    return n
+}
+
+// An arc of a ring of radius r round cx, cy: the whole ring until its block
+// gives from() and to(); thickness(2) until it gives one.
+ring(_ctx: ptr, cx: float, cy: float, r: float) -> *HudVgNode {
+    n = add(_ctx, VG_ARC)
+    n.x = cx
+    n.y = cy
+    n.w = r
+    n.from = 0.0
+    n.to = 1.0
+    return n
+}
+
+// A slice of the disc of radius r, from() to() turns.
+pie(_ctx: ptr, cx: float, cy: float, r: float) -> *HudVgNode {
+    n = add(_ctx, VG_ARC)
+    n.x = cx
+    n.y = cy
+    n.w = r
+    n.h = 1.0                 // a pie: the ring at half the radius, the radius across
+    return n
+}
+
+line(_ctx: ptr, x0: float, y0: float, x1: float, y1: float) -> *HudVgNode {
+    n = add(_ctx, VG_LINE)
+    n.x = x0
+    n.y = y0
+    n.x2 = x1
+    n.y2 = y1
+    return n
+}
+
+// Points joined by lines (point() in its block), closed after closed().
+polyline(_ctx: ptr) -> *HudVgNode { return add(_ctx, VG_POLYLINE) }
+
+// The polygon of the points its block gives, filled.
+polygon(_ctx: ptr) -> *HudVgNode { return add(_ctx, VG_POLYGON) }
+
+// A path from SVG path data, filled after fill() and stroked after
+// stroke(); svg() in its block may add more.
+path(_ctx: ptr, d: string) -> *HudVgNode {
+    n = add(_ctx, VG_PATH)
+    n.words = string.copy(d)
+    n.filled = false
+    return n
+}
+
+// Text, its first line's top-left at x, y (its middle after centre(), its
+// right end after right()), `size` pixels to the em.
+text(_ctx: ptr, x: float, y: float, size: float, s: string) -> *HudVgNode {
+    n = add(_ctx, VG_TEXT)
+    n.x = x
+    n.y = y
+    n.w = size
+    n.words = string.copy(s)
+    return n
+}
+
+// Icon `id` (hud.icon_from_svg) `size` square, its top-left at x, y.
+icon(_ctx: ptr, id: int, x: float, y: float, size: float) -> *HudVgNode {
+    n = add(_ctx, VG_ICON)
+    n.id = id
+    n.x = x
+    n.y = y
+    n.w = size
+    return n
+}
+
+// Image `id` (hud.image_load) into a rectangle; colour() tints it.
+image(_ctx: ptr, id: int, x: float, y: float, w: float, h: float) -> *HudVgNode {
+    n = add(_ctx, VG_IMAGE)
+    n.id = id
+    n.x = x
+    n.y = y
+    n.w = w
+    n.h = h
+    return n
+}
+
+// What is in its block, moved, turned and scaled together.
+group(_ctx: ptr) -> *HudVgNode { return add(_ctx, VG_GROUP) }
+
+// What is in its block cut to a rectangle: a scrolling list's window.
+clip_rect(_ctx: ptr, x: float, y: float, w: float, h: float) -> *HudVgNode {
+    n = add(_ctx, VG_GROUP)
+    n.x = x
+    n.y = y
+    n.w = w
+    n.h = h
+    n.clipped = true
+    return n
+}
+
+// --- what a block says ---
+
+// Every corner rounded by r.
+radius(_ctx: ptr, r: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.radii = core.vec4(r, r, r, r)
+}
+
+// Each corner its own: top-left, top-right, bottom-right, bottom-left.
+corners(_ctx: ptr, top_left: float, top_right: float, bottom_right: float, bottom_left: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.radii = core.vec4(top_left, top_right, bottom_right, bottom_left)
+}
+
+fill(_ctx: ptr, c: Vec4) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.fill = c
+    n.filled = true
+}
+
+// The colour a ring, a line, a text or an icon is drawn in: its fill.
+colour(_ctx: ptr, c: Vec4) { fill(_ctx, c) }
+
+// A border `width` inside the edge (a line's or a text's outline is
+// outline()).
+stroke(_ctx: ptr, stroke_width: float, c: Vec4) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.stroke_width = stroke_width
+    n.style.stroke = c
+    n.stroke_given = true
+}
+
+// The fill running from its colour to `to` along `turn` (0.5 top to
+// bottom, 0.25 left to right).
+gradient(_ctx: ptr, to: Vec4, turn: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.gradient = hud.GRADIENT_LINEAR
+    n.style.fill_to = to
+    n.style.gradient_turn = turn
+}
+
+// The fill running from its colour at the middle to `to` at the edge.
+radial(_ctx: ptr, to: Vec4) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.gradient = hud.GRADIENT_RADIAL
+    n.style.fill_to = to
+}
+
+// Its edge fading over `f` pixels: a glow, a soft spot.
+feather(_ctx: ptr, f: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.style.feather = f
+}
+
+// A soft copy under it in `c`, `dx`, `dy` away and `blur` soft: a panel's
+// drop shadow.
+shadow(_ctx: ptr, dx: float, dy: float, blur: float, c: Vec4) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.shadowed = true
+    n.shadow_dx = dx
+    n.shadow_dy = dy
+    n.shadow_blur = blur
+    n.shadow_colour = c
+}
+
+// Its children cut to its box, inside its stroke (a rectangle: a rounded
+// corner does not cut them).
+clip(_ctx: ptr) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.clipped = true
+}
+
+// A ring's, a line's or a polyline's width across.
+thickness(_ctx: ptr, t: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.thickness = t
+}
+
+// Where an arc starts and ends, in turns clockwise from twelve o'clock.
+from(_ctx: ptr, turns: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.from = turns
+}
+
+to(_ctx: ptr, turns: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.to = turns
+}
+
+round_caps(_ctx: ptr) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.cap = hud.CAP_ROUND
+}
+
+square_caps(_ctx: ptr) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.cap = hud.CAP_SQUARE
+}
+
+// A polyline's or a polygon's next point.
+point(_ctx: ptr, x: float, y: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    if n.count == n.capacity {
+        room = n.capacity * 2
+        if room < 8 { room = 8 }
+        n.points = realloc(n.points, ((room * 2 * 8) as long))
+        n.capacity = room
+    }
+    k = n.points as float[]
+    k[n.count * 2] = x
+    k[n.count * 2 + 1] = y
+    n.count = n.count + 1
+}
+
+// More SVG path data for a path.
+svg(_ctx: ptr, d: string) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.words = string.concat(n.words, d)
+}
+
+// A polyline joined back to its first point.
+closed(_ctx: ptr) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.is_closed = true
+}
+
+// A text's outline, `px` wide, in `c`.
+outline(_ctx: ptr, px: float, c: Vec4) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.outline_px = px
+    n.outline_colour = c
+}
+
+// A text's middle at its x, y.
+centre(_ctx: ptr) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.align = 1
+}
+
+// A text's right end at its x.
+right(_ctx: ptr) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.align = 2
+}
+
+translate(_ctx: ptr, x: float, y: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.moved = true
+    n.tx = n.tx + x
+    n.ty = n.ty + y
+}
+
+// Turned by `turns` clockwise.
+rotate(_ctx: ptr, turns: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.moved = true
+    n.turn = n.turn + turns
+}
+
+scale(_ctx: ptr, sx: float, sy: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.moved = true
+    n.sx = n.sx * sx
+    n.sy = n.sy * sy
+}
+
+// Its colours' alphas, and its children's, multiplied by `a`.
+opacity(_ctx: ptr, a: float) {
+    n = _ctx as *HudVgNode
+    if n == null { return }
+    n.alpha = n.alpha * a
+}
+
+// --- drawing the tree ---
+
+faded(c: Vec4, a: float) -> Vec4 { return core.vec4(c.x, c.y, c.z, c.w * a) }
+
+// The node's style, its alphas multiplied by `a`, and its fill gone when
+// only a stroke was asked for.
+style_of(n: *HudVgNode, a: float) -> ShapeStyle {
+    st = n.style
+    if !n.filled && n.stroke_given && st.gradient == hud.GRADIENT_NONE {
+        st.fill = core.vec4(st.fill.x, st.fill.y, st.fill.z, 0.0)
+    }
+    st.fill = faded(st.fill, a)
+    st.fill_to = faded(st.fill_to, a)
+    st.stroke = faded(st.stroke, a)
+    return st
+}
+
+// Where a node's middle is, which its own turn and scale are about.
+middle_of(n: *HudVgNode) -> (float, float) {
+    if n.kind == VG_PANEL || n.kind == VG_IMAGE { return n.x + n.w * 0.5, n.y + n.h * 0.5 }
+    if n.kind == VG_ICON { return n.x + n.w * 0.5, n.y + n.w * 0.5 }
+    if n.kind == VG_LINE { return (n.x + n.x2) * 0.5, (n.y + n.y2) * 0.5 }
+    return n.x, n.y
+}
+
+draw_node(o: *Hud, n: *HudVgNode, alpha_in: float) {
+    a = alpha_in * n.alpha
+    saved = false
+    if n.moved {
+        saved = hud.save(o)
+        if n.kind == VG_GROUP || n.kind == VG_ROOT {
+            hud.translate(o, n.tx, n.ty)
+            hud.rotate(o, n.turn)
+            hud.scale_by(o, n.sx, n.sy)
+        } else {
+            mx, my = middle_of(n)
+            hud.translate(o, mx + n.tx, my + n.ty)
+            hud.rotate(o, n.turn)
+            hud.scale_by(o, n.sx, n.sy)
+            hud.translate(o, 0.0 - mx, 0.0 - my)
+        }
+    }
+    st = style_of(n, a)
+    if n.kind == VG_PANEL {
+        if n.shadowed {
+            sh = hud.feathered(hud.style(faded(n.shadow_colour, a)), n.shadow_blur)
+            sh.radii = st.radii
+            hud.box(o, n.x + n.shadow_dx, n.y + n.shadow_dy, n.w, n.h, sh)
+        }
+        hud.box(o, n.x, n.y, n.w, n.h, st)
+    } else if n.kind == VG_CIRCLE {
+        if n.shadowed {
+            hud.circle(o, n.x + n.shadow_dx, n.y + n.shadow_dy, n.w,
+                       hud.feathered(hud.style(faded(n.shadow_colour, a)), n.shadow_blur))
+        }
+        hud.circle(o, n.x, n.y, n.w, st)
+    } else if n.kind == VG_ARC {
+        if n.h > 0.5 {
+            hud.pie(o, n.x, n.y, n.w, n.from, n.to, st)
+        } else {
+            hud.arc(o, n.x, n.y, n.w, n.thickness, n.from, n.to, n.cap, st)
+        }
+    } else if n.kind == VG_LINE {
+        hud.line(o, n.x, n.y, n.x2, n.y2, n.thickness, n.cap, st.fill)
+    } else if n.kind == VG_POLYLINE {
+        hud.polyline(o, n.points, n.count, n.thickness, st.fill, n.is_closed)
+    } else if n.kind == VG_POLYGON {
+        hud.polygon(o, n.points, n.count, st.fill)
+        if n.stroke_given && n.count > 1 { hud.polyline(o, n.points, n.count, st.stroke_width, st.stroke, true) }
+    } else if n.kind == VG_PATH {
+        p = hud.path_new()
+        hud.path_svg(p, n.words)
+        if n.filled { hud.path_fill(o, p, st.fill) }
+        if n.stroke_given { hud.path_stroke(o, p, st.stroke_width, st.stroke) }
+        if !n.filled && !n.stroke_given { hud.path_fill(o, p, st.fill) }
+        hud.path_free(p)
+    } else if n.kind == VG_TEXT {
+        x = n.x
+        y = n.y
+        if n.align != 0 {
+            tw, th = hud.measure(o, n.words, n.w)
+            if n.align == 1 {
+                x = x - tw * 0.5
+                y = y - th * 0.5
+            } else {
+                x = x - tw
+            }
+        }
+        if n.outline_px > 0.0 {
+            hud.text_outlined(o, x, y, n.w, n.words, st.fill, faded(n.outline_colour, a), n.outline_px)
+        } else {
+            hud.text(o, x, y, n.w, n.words, st.fill)
+        }
+    } else if n.kind == VG_ICON {
+        hud.icon(o, n.id, n.x, n.y, n.w, st.fill)
+    } else if n.kind == VG_IMAGE {
+        hud.image(o, n.id, n.x, n.y, n.w, n.h, st.fill)
+    }
+    // The children: placed from a panel's top-left or a round shape's
+    // middle, cut to it after clip().
+    if list.size(n.children) > 0 {
+        ox = 0.0
+        oy = 0.0
+        if n.kind == VG_PANEL || n.kind == VG_CIRCLE || n.kind == VG_ARC || n.kind == VG_IMAGE {
+            ox = n.x
+            oy = n.y
+        }
+        // Cut to the inside of its stroke: what scrolls under a panel's
+        // border goes under it, not over it.
+        clipping = false
+        if n.clipped {
+            inset = 0.0
+            if n.stroke_given && (n.kind == VG_PANEL || n.kind == VG_CIRCLE) && n.style.stroke_width > 0.0 {
+                inset = n.style.stroke_width
+            }
+            if n.kind == VG_CIRCLE || n.kind == VG_ARC {
+                r = n.w - inset
+                clipping = hud.push_clip(o, n.x - r, n.y - r, r * 2.0, r * 2.0)
+            } else if n.kind == VG_PANEL || n.kind == VG_GROUP || n.kind == VG_IMAGE {
+                clipping = hud.push_clip(o, n.x + inset, n.y + inset, n.w - 2.0 * inset, n.h - 2.0 * inset)
+            }
+        }
+        moved_children = ox != 0.0 || oy != 0.0
+        kept = false
+        if moved_children {
+            kept = hud.save(o)
+            hud.translate(o, ox, oy)
+        }
+        i = 0
+        while i < list.size(n.children) {
+            draw_node(o, list.get_raw(n.children, i) as *HudVgNode, a)
+            i = i + 1
+        }
+        if kept { hud.restore(o) }
+        if clipping { hud.pop_clip(o) }
+    }
+    if saved { hud.restore(o) }
+}
+
+// The block's shapes put into the overlay `o`, in the order written, and
+// the tree let go: what a frame's HUD says, said each frame.
+builder draw(o: *Hud) with frame_new {
+    root = _builder as *HudVgNode
+    if root == null { return }
+    if o != null { draw_node(o, root, 1.0) }
+    node_free(root)
+}

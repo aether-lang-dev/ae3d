@@ -1,0 +1,1617 @@
+// ae3d.synth -- sound made as it is heard (docs/audio-dsp.md): voices of
+// oscillators and noise through filters and envelopes, buses with effects,
+// a mixer, and the voices placed in the world, over ae3d.dsp's units. Wind
+// that gusts, footsteps that differ by the ground, an engine that follows
+// its revs, a menu's blips and a field's evening -- none of them a sample
+// for each way they may sound.
+//
+//     m = synth.mixer(48000) {
+//         bus("ambience") { reverb(0.7, 0.4, 0.3) }
+//         bus("effects") { compressor(-18.0, 4.0) }
+//         master() { limiter(-1.0) }
+//     }
+//     wind = synth.voice(m, "ambience") {
+//         pink(0.6)
+//         bandpass(500.0, 0.8)  tag("gust")  lfo(0.15, 1.0)
+//         gain(0.5)
+//     }
+//     engine = synth.voice(m, "effects") {
+//         saw(55.0)  saw(55.4, 0.7)  square(110.0, 0.3)
+//         lowpass(900.0, 1.2)  tag("tone")
+//         drive(2.0, 0.5)
+//         at(0.0, 0.0, -8.0)  distances(2.0, 80.0)  doppler(1.0)  air(1.0)
+//     }
+//     blip = synth.voice(m, "effects") {
+//         sine(880.0)  sweep(1.5, 0.06)
+//         adsr(0.002, 0.08, 0.0, 0.05)
+//         gain(0.4)
+//     }
+//
+//     synth.set_pitch(engine, rpm / 1000.0)    // every oscillator, glided
+//     synth.set(engine, "tone", 400.0 + rpm * 0.5)
+//     synth.trigger(blip, 0.05)
+//     synth.place(engine, x, y, z)
+//     synth.listener(m, camera_position, camera_right)
+//     synth.render(m, out, frames)             // interleaved stereo f32, offline
+//     p = synth.play(e, m)                     // or fed to the device each frame
+//
+// A voice is a chain run in the order it is written. A source -- an
+// oscillator or a noise -- adds into the signal; a filter filters what is
+// there; an envelope, a gain or a shaper acts on it. lfo() and sweep()
+// move the stage written before them: an oscillator's pitch or a filter's
+// cutoff in octaves, a noise's level or a gain by a share. tag() names the
+// stage before it for set(). A voice with an envelope is silent until
+// note_on or trigger; one without plays from its making until stop.
+//
+// Every parameter set from the game glides: a stage's over `glide` seconds
+// (sample by sample, a one-pole), a voice's level, pitch and pan, a bus's
+// volume, and a voice's place in the world block by block, each block
+// ramped straight from where the last ended. So a parameter set once a
+// frame does not step (zipper noise), and a voice dragged across the stage
+// does not click.
+//
+// The world: a voice given at() is placed against the listener by the laws
+// ae3d.audio places its sources by (ae3d.dsp's distance_gain, spatial_pan
+// and doppler_ratio, the same arithmetic), and through a low-pass for the
+// air between (air_cutoff). Its velocity is its movement between place()
+// calls over the samples rendered between them.
+//
+// Nothing is allocated once a mixer and its voices are made: render() works
+// in blocks of BLOCK frames through buffers each voice and bus holds. The
+// same calls give the same samples, so a test holds a mix to numbers with
+// no device, and write_wav() writes one to listen to.
+import std.heap
+import std.list
+import std.string
+import std.fs
+import ae3d.core
+import ae3d.dsp
+import ae3d.platform
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.audio
+
+exports (
+    SynthMixer, SynthBus, SynthVoice, SynthPlayer,
+    // making
+    mixer, mixer_free, bus, master, voice, voice_free, bus_of, voice_count, voice_at,
+    // a voice's stages
+    osc, sine, saw, square, triangle, noise, white, pink, brown,
+    lowpass, highpass, bandpass, notch, peak, lowshelf, highshelf, lowpass1, highpass1,
+    adsr, gain, drive, clip, fold, lfo, sweep, tag, glide, seed,
+    // a voice in the world
+    at, distances, doppler, air, pan, level,
+    // a bus's effects
+    delay, reverb, compressor, limiter,
+    // live
+    set, set_q, set_db, stage_of, set_pitch, set_level, set_pan, note_on, note_off, trigger, start, stop,
+    sounding, place, set_velocity, listener, set_effect, set_bus_volume, bus_volume, voice_gain, voice_pan, voice_pitch,
+    // rendering
+    render, render_mono, frames_rendered, write_wav,
+    // the device
+    play, player_free, player_follow, player_stream, player_source, player_queued, player_underruns, player_seconds,
+    BLOCK, MAX_STAGES, MAX_EFFECTS, SPEED_OF_SOUND, GLIDE, FADE
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern exp(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern fabs(x: float) -> float
+extern sqrt(x: float) -> float
+
+const BLOCK = 256                    // frames worked at once
+const MAX_STAGES = 24
+const MAX_EFFECTS = 12
+const SPEED_OF_SOUND = 343.0
+const GLIDE = 0.03                   // s: a set parameter's glide unless glide() says
+const FADE = 0.01                    // s: start and stop fade in and out over this
+const RETUNE = 16                    // samples between a moving filter's coefficients worked out afresh
+const LN2 = 0.6931471805599453
+
+// What a builder's context is: the first word of each.
+const CTX_MIXER = 1
+const CTX_BUS = 2
+const CTX_VOICE = 3
+
+// A voice's stages.
+const ST_OSC = 1
+const ST_NOISE = 2
+const ST_BIQUAD = 3
+const ST_LOW1 = 4
+const ST_HIGH1 = 5
+const ST_ADSR = 6
+const ST_GAIN = 7
+const ST_SHAPER = 8
+
+// A stage's modulator.
+const MOD_NONE = 0
+const MOD_LFO = 1
+const MOD_SWEEP = 2
+
+// A bus's effects.
+const FX_GAIN = 1
+const FX_BIQUAD = 2
+const FX_DELAY = 3
+const FX_REVERB = 4
+const FX_COMP = 5
+const FX_SHAPER = 6
+const FX_PAN = 7
+
+// A value moved once a block, each block's samples ramped straight from
+// where the last ended: a voice's level, pitch and pan and a bus's volume.
+struct SynthGlider {
+    from: float                      // where the block starts
+    value: float                     // where it ends
+    target: float
+    coef: float                      // a block's share of the way
+}
+
+struct SynthStage {
+    kind: int
+    mode: int
+    unit: ptr
+    p0: DspSmooth                   // a frequency, a cutoff, a gain or a drive
+    p1: DspSmooth                   // a level, a Q or a mix
+    p2: DspSmooth                   // a peak's or a shelf's dB
+    pitched: bool                    // p0 a frequency: an oscillator's, moved by the voice's pitch
+    octaves: bool                    // a modulator moves p0 in octaves (else by a share)
+    mod: int
+    lfo: ptr                         // *DspLfo
+    ramp: ptr                        // *DspRamp
+    depth: float
+    tag: string
+    named: bool                      // tag is its own copy
+    tick: int
+}
+
+struct SynthVoice {
+    kind: int                        // CTX_VOICE
+    mixer: ptr
+    bus: ptr
+    stages: ptr                      // ptr[MAX_STAGES] of *SynthStage
+    count: int
+    rate: int
+    glide: float
+    seed: long
+    work: ptr                        // float[BLOCK]
+    pitch_buf: ptr                   // float[BLOCK]: the voice's pitch through the block
+    pitch: SynthGlider
+    level: SynthGlider
+    pan: SynthGlider
+    fade: SynthGlider                     // 0 stopped, 1 playing
+    enveloped: bool                  // has an ADSR: silent until a gate
+    gate: bool
+    hold_left: int                   // samples to a trigger's note_off, -1 none
+    on: bool
+    // The world.
+    spatial: bool
+    pos: Vec3
+    vel: Vec3
+    placed_at: long                  // the mixer's frame count at the last place()
+    placed: bool
+    min_distance: float
+    max_distance: float
+    doppler_amount: float
+    air_amount: float
+    air: ptr                         // *DspOnePole
+    air_hz: float
+    world_gain: SynthGlider
+    world_pan: SynthGlider
+    doppler_ratio: SynthGlider
+    rendered: bool                   // a block made: the world glides from here, not snaps
+    // What the last block applied, for a test or a meter.
+    applied_gain: float
+    applied_pan: float
+}
+
+struct SynthEffect {
+    kind: int
+    a: ptr                           // the left unit, or the one unit
+    b: ptr                           // the right unit
+    value: DspSmooth                 // what set_effect moves: a gain, a cutoff, a wet level, a mix
+    tag: string
+    named: bool
+    tick: int
+}
+
+struct SynthBus {
+    kind: int                        // CTX_BUS
+    mixer: ptr
+    name: string
+    voices: ptr                      // list of *SynthVoice
+    effects: ptr                     // ptr[MAX_EFFECTS] of *SynthEffect
+    count: int
+    volume: SynthGlider
+    l: ptr                           // float[BLOCK]
+    r: ptr
+}
+
+struct SynthMixer {
+    kind: int                        // CTX_MIXER
+    rate: int
+    buses: ptr                       // list of *SynthBus, the master not among them
+    master: ptr                      // *SynthBus
+    voices: ptr                      // list of *SynthVoice
+    frames: long                     // rendered since made
+    ear: Vec3                        // the listener
+    ear_right: Vec3
+    ear_vel: Vec3
+    ear_placed_at: long
+    ear_placed: bool
+}
+
+// ── Gliders ───────────────────────────────────────────────────────────
+
+glider_init(g: *SynthGlider, value: float, seconds: float, rate: int) {
+    g.from = value
+    g.value = value
+    g.target = value
+    // A block's share of the way, as a one-pole of `seconds` run BLOCK samples.
+    if seconds <= 0.0 {
+        g.coef = 1.0
+    } else {
+        g.coef = 1.0 - exp(0.0 - (BLOCK as float) / (seconds * rate as float))
+    }
+}
+
+// The next block's end; `n` frames of BLOCK.
+glider_advance(g: *SynthGlider, n: int) {
+    g.from = g.value
+    c = g.coef
+    if n < BLOCK { c = 1.0 - pow(1.0 - g.coef, (n as float) / (BLOCK as float)) }
+    g.value = g.value + (g.target - g.value) * c
+    if fabs(g.target - g.value) < 0.0000001 { g.value = g.target }
+}
+
+glider_at(g: *SynthGlider, i: int, n: int) -> float {
+    return g.from + (g.value - g.from) * ((i + 1) as float) / (n as float)
+}
+
+// ── Making ────────────────────────────────────────────────────────────
+
+// A mixer at `rate` frames a second, with its master bus; the block after
+// it makes the buses.
+mixer(rate: int) -> *SynthMixer {
+    m = heap.new(SynthMixer)
+    m.kind = CTX_MIXER
+    m.rate = rate
+    if m.rate < 1 { m.rate = 48000 }
+    m.buses = list.new()
+    m.voices = list.new()
+    m.master = bus_new(m, "master") as ptr
+    m.ear_right = core.vec3(1.0, 0.0, 0.0)
+    return m
+}
+
+bus_new(m: *SynthMixer, name: string) -> *SynthBus {
+    b = heap.new(SynthBus)
+    b.kind = CTX_BUS
+    b.mixer = m as ptr
+    b.name = string.copy(name)
+    b.voices = list.new()
+    b.effects = calloc(MAX_EFFECTS, 8)
+    b.l = calloc(BLOCK, 8)
+    b.r = calloc(BLOCK, 8)
+    glider_init(&b.volume, 1.0, GLIDE, m.rate)
+    return b
+}
+
+mixer_of(ctx: @into ptr) -> *SynthMixer {
+    if ctx == null { return null }
+    k = (ctx as int[])[0]
+    if k == CTX_MIXER { return ctx as *SynthMixer }
+    if k == CTX_BUS { return (ctx as *SynthBus).mixer as *SynthMixer }
+    if k == CTX_VOICE { return (ctx as *SynthVoice).mixer as *SynthMixer }
+    return null
+}
+
+// The bus named `name` on a mixer, made if there is none; "master" its
+// master. The block after it gives the bus its effects.
+bus(_ctx: ptr, name: string) -> *SynthBus {
+    m = mixer_of(_ctx)
+    if m == null { return null }
+    if name == "master" || name == "" { return m.master as *SynthBus }
+    found = bus_of(m, name)
+    if found != null { return found }
+    b = bus_new(m, name)
+    list.add_raw(m.buses, b as ptr)
+    return b
+}
+
+// The master bus: every bus sums into it, its effects last.
+master(_ctx: ptr) -> *SynthBus {
+    m = mixer_of(_ctx)
+    if m == null { return null }
+    return m.master as *SynthBus
+}
+
+bus_of(m: *SynthMixer, name: string) -> *SynthBus {
+    if m == null { return null }
+    if name == "master" { return m.master as *SynthBus }
+    i = 0
+    while i < list.size(m.buses) {
+        b = list.get_raw(m.buses, i) as *SynthBus
+        if b.name == name { return b }
+        i = i + 1
+    }
+    return null
+}
+
+// A voice on the bus `bus_name` of a mixer (made if there is none, the
+// master for ""), or on the bus it is made inside. The block after it
+// gives its stages.
+voice(_ctx: @keep ptr, bus_name: string = "") -> *SynthVoice {
+    if _ctx == null { return null }
+    b = bus_ctx(_ctx)
+    if b == null || bus_name != "" { b = bus(_ctx, bus_name) }
+    if b == null { return null }
+    m = b.mixer as *SynthMixer
+    v = heap.new(SynthVoice)
+    v.kind = CTX_VOICE
+    v.mixer = m as ptr
+    v.bus = b as ptr
+    v.rate = m.rate
+    v.glide = GLIDE
+    v.seed = (list.size(m.voices) + 1) as long
+    v.stages = calloc(MAX_STAGES, 8)
+    v.work = calloc(BLOCK, 8)
+    v.pitch_buf = calloc(BLOCK, 8)
+    glider_init(&v.pitch, 1.0, GLIDE, m.rate)
+    glider_init(&v.level, 1.0, GLIDE, m.rate)
+    glider_init(&v.pan, 0.0, GLIDE, m.rate)
+    glider_init(&v.fade, 1.0, FADE, m.rate)
+    glider_init(&v.world_gain, 1.0, GLIDE, m.rate)
+    glider_init(&v.world_pan, 0.0, GLIDE, m.rate)
+    glider_init(&v.doppler_ratio, 1.0, GLIDE, m.rate)
+    v.on = true
+    v.hold_left = 0 - 1
+    v.min_distance = 1.0
+    v.max_distance = 100.0
+    v.air = dsp.onepole_new(20000.0, m.rate) as ptr
+    v.air_hz = 20000.0
+    v.applied_gain = 1.0
+    list.add_raw(b.voices, v as ptr)
+    list.add_raw(m.voices, v as ptr)
+    return v
+}
+
+voice_count(m: *SynthMixer) -> int { return list.size(m.voices) }
+
+// The `i`th voice made on a mixer (those freed taken out).
+voice_at(m: *SynthMixer, i: int) -> *SynthVoice {
+    if m == null || i < 0 || i >= list.size(m.voices) { return null }
+    return list.get_raw(m.voices, i) as *SynthVoice
+}
+
+stage_free(s: *SynthStage) {
+    if s.lfo != null {
+        free((s.lfo as *DspLfo).noise)
+        free(s.lfo)
+    }
+    if s.ramp != null { free(s.ramp) }
+    if s.unit != null { free(s.unit) }
+    if s.named { string.free(s.tag) }
+    free(s as ptr)
+}
+
+voice_release(v: *SynthVoice) {
+    k = 0
+    while k < v.count {
+        stage_free((v.stages as ptr[])[k] as *SynthStage)
+        k = k + 1
+    }
+    free(v.stages)
+    free(v.work)
+    free(v.pitch_buf)
+    free(v.air)
+    free(v as ptr)
+}
+
+// A voice taken out of its mixer and freed.
+voice_free(v: *SynthVoice) {
+    if v == null { return }
+    m = v.mixer as *SynthMixer
+    b = v.bus as *SynthBus
+    list_drop(b.voices, v as ptr)
+    list_drop(m.voices, v as ptr)
+    voice_release(v)
+}
+
+list_drop(l: ptr, p: ptr) {
+    i = 0
+    while i < list.size(l) {
+        if list.get_raw(l, i) == p {
+            list.remove(l, i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+effect_free(f: *SynthEffect) {
+    if f.named { string.free(f.tag) }
+    if f.kind == FX_DELAY {
+        dsp.delay_free(f.a as *DspDelay)
+        dsp.delay_free(f.b as *DspDelay)
+    } else if f.kind == FX_REVERB {
+        dsp.reverb_free(f.a as *DspReverb)
+    } else {
+        if f.a != null { free(f.a) }
+        if f.b != null { free(f.b) }
+    }
+    free(f as ptr)
+}
+
+bus_release(b: *SynthBus) {
+    k = 0
+    while k < b.count {
+        effect_free((b.effects as ptr[])[k] as *SynthEffect)
+        k = k + 1
+    }
+    free(b.effects)
+    string.free(b.name)
+    free(b.l)
+    free(b.r)
+    list.free(b.voices)
+    free(b as ptr)
+}
+
+// The mixer, its buses and every voice on it, freed.
+mixer_free(m: *SynthMixer) {
+    if m == null { return }
+    i = 0
+    while i < list.size(m.voices) {
+        voice_release(list.get_raw(m.voices, i) as *SynthVoice)
+        i = i + 1
+    }
+    list.free(m.voices)
+    i = 0
+    while i < list.size(m.buses) {
+        bus_release(list.get_raw(m.buses, i) as *SynthBus)
+        i = i + 1
+    }
+    list.free(m.buses)
+    bus_release(m.master as *SynthBus)
+    free(m as ptr)
+}
+
+// ── A voice's stages (its builder) ────────────────────────────────────
+
+voice_ctx(ctx: @into ptr) -> *SynthVoice {
+    if ctx == null { return null }
+    if (ctx as int[])[0] != CTX_VOICE { return null }
+    return ctx as *SynthVoice
+}
+
+bus_ctx(ctx: @into ptr) -> *SynthBus {
+    if ctx == null { return null }
+    if (ctx as int[])[0] != CTX_BUS { return null }
+    return ctx as *SynthBus
+}
+
+add_stage(v: *SynthVoice, kind: int, mode: int, p0: float, p1: float, p2: float) -> *SynthStage {
+    if v.count >= MAX_STAGES {
+        println("ae3d: synth: a voice holds at most ${MAX_STAGES} stages")
+        return null
+    }
+    s = heap.new(SynthStage)
+    s.kind = kind
+    s.mode = mode
+    dsp.smooth_init(&s.p0, p0, v.glide, v.rate)
+    dsp.smooth_init(&s.p1, p1, v.glide, v.rate)
+    dsp.smooth_init(&s.p2, p2, v.glide, v.rate)
+    s.tag = ""
+    (v.stages as ptr[])[v.count] = s as ptr
+    v.count = v.count + 1
+    return s
+}
+
+last_stage(v: *SynthVoice) -> *SynthStage {
+    if v == null || v.count < 1 { return null }
+    return (v.stages as ptr[])[v.count - 1] as *SynthStage
+}
+
+// An oscillator: `wave` dsp.SINE, SAW, SQUARE or TRIANGLE at `hz`, at
+// `level`; a square's `width` its share high.
+osc(_ctx: ptr, wave: int, hz: float, level: float = 1.0, width: float = 0.5) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    s = add_stage(v, ST_OSC, wave, hz, level, 0.0)
+    if s == null { return }
+    o = dsp.osc_new(wave)
+    dsp.osc_set_width(o, width)
+    s.unit = o as ptr
+    s.pitched = true
+    s.octaves = true
+}
+
+sine(_ctx: ptr, hz: float, level: float = 1.0) { osc(_ctx, dsp.SINE, hz, level, 0.5) }
+saw(_ctx: ptr, hz: float, level: float = 1.0) { osc(_ctx, dsp.SAW, hz, level, 0.5) }
+square(_ctx: ptr, hz: float, level: float = 1.0, width: float = 0.5) { osc(_ctx, dsp.SQUARE, hz, level, width) }
+triangle(_ctx: ptr, hz: float, level: float = 1.0) { osc(_ctx, dsp.TRIANGLE, hz, level, 0.5) }
+
+// Noise, `kind` dsp.WHITE, PINK or BROWN, at `level`; seeded by the voice.
+noise(_ctx: ptr, kind: int, level: float = 1.0) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    s = add_stage(v, ST_NOISE, kind, 1.0, level, 0.0)
+    if s == null { return }
+    s.unit = dsp.noise_new(kind, v.seed * (7919 as long) + (v.count as long), v.rate) as ptr
+}
+
+white(_ctx: ptr, level: float = 1.0) { noise(_ctx, dsp.WHITE, level) }
+pink(_ctx: ptr, level: float = 1.0) { noise(_ctx, dsp.PINK, level) }
+brown(_ctx: ptr, level: float = 1.0) { noise(_ctx, dsp.BROWN, level) }
+
+biquad_stage(_ctx: ptr, kind: int, hz: float, q: float, db: float) {
+    v = voice_ctx(_ctx)
+    if v != null {
+        s = add_stage(v, ST_BIQUAD, kind, hz, q, db)
+        if s == null { return }
+        s.unit = dsp.biquad_new(kind, hz, q, db, v.rate) as ptr
+        s.octaves = true
+        return
+    }
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    m = b.mixer as *SynthMixer
+    f = add_effect(b, FX_BIQUAD, hz)
+    if f == null { return }
+    f.a = dsp.biquad_new(kind, hz, q, db, m.rate) as ptr
+    f.b = dsp.biquad_new(kind, hz, q, db, m.rate) as ptr
+}
+
+// The Audio EQ Cookbook's biquads, on a voice or on a bus.
+lowpass(_ctx: ptr, hz: float, q: float = 0.7071) { biquad_stage(_ctx, dsp.LOWPASS, hz, q, 0.0) }
+highpass(_ctx: ptr, hz: float, q: float = 0.7071) { biquad_stage(_ctx, dsp.HIGHPASS, hz, q, 0.0) }
+bandpass(_ctx: ptr, hz: float, q: float = 1.0) { biquad_stage(_ctx, dsp.BANDPASS, hz, q, 0.0) }
+notch(_ctx: ptr, hz: float, q: float = 1.0) { biquad_stage(_ctx, dsp.NOTCH, hz, q, 0.0) }
+peak(_ctx: ptr, hz: float, q: float, db: float) { biquad_stage(_ctx, dsp.PEAK, hz, q, db) }
+lowshelf(_ctx: ptr, hz: float, db: float, q: float = 0.7071) { biquad_stage(_ctx, dsp.LOWSHELF, hz, q, db) }
+highshelf(_ctx: ptr, hz: float, db: float, q: float = 0.7071) { biquad_stage(_ctx, dsp.HIGHSHELF, hz, q, db) }
+
+// A one-pole low- or high-pass (6 dB an octave): cheap, gentle.
+lowpass1(_ctx: ptr, hz: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    s = add_stage(v, ST_LOW1, 0, hz, 0.0, 0.0)
+    if s == null { return }
+    s.unit = dsp.onepole_new(hz, v.rate) as ptr
+    s.octaves = true
+}
+
+highpass1(_ctx: ptr, hz: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    s = add_stage(v, ST_HIGH1, 0, hz, 0.0, 0.0)
+    if s == null { return }
+    s.unit = dsp.onepole_new(hz, v.rate) as ptr
+    s.octaves = true
+}
+
+// The signal so far shaped by an envelope; the voice is silent until a
+// gate (note_on, trigger).
+adsr(_ctx: ptr, attack: float, decay: float, sustain: float, release: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    s = add_stage(v, ST_ADSR, 0, 0.0, 0.0, 0.0)
+    if s == null { return }
+    s.unit = dsp.adsr_new(attack, decay, sustain, release, v.rate) as ptr
+    v.enveloped = true
+}
+
+// On a voice the signal so far times `g`, set live by tag; on a bus an
+// effect in its chain.
+gain(_ctx: ptr, g: float) {
+    v = voice_ctx(_ctx)
+    if v != null {
+        _s = add_stage(v, ST_GAIN, 0, g, 0.0, 0.0)
+        return
+    }
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    _f = add_effect(b, FX_GAIN, g)
+}
+
+shaper_stage(_ctx: ptr, kind: int, amount: float, mix: float) {
+    v = voice_ctx(_ctx)
+    if v != null {
+        s = add_stage(v, ST_SHAPER, kind, amount, mix, 0.0)
+        if s == null { return }
+        s.unit = dsp.shaper_new(kind, amount, mix) as ptr
+        return
+    }
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    f = add_effect(b, FX_SHAPER, 0.0)
+    if f == null { return }
+    f.a = dsp.shaper_new(kind, amount, mix) as ptr
+}
+
+// Distortion: tanh driven `amount` times (normalised), a hard clip, a
+// fold-back; `mix` of it with the clean.
+drive(_ctx: ptr, amount: float, mix: float = 1.0) { shaper_stage(_ctx, dsp.SOFT, amount, mix) }
+clip(_ctx: ptr, amount: float, mix: float = 1.0) { shaper_stage(_ctx, dsp.HARD, amount, mix) }
+fold(_ctx: ptr, amount: float, mix: float = 1.0) { shaper_stage(_ctx, dsp.FOLD, amount, mix) }
+
+// The stage before moved by a low-frequency oscillator at `hz`: a pitch or
+// a cutoff `depth` octaves either way, a level or a gain by `depth` of it.
+lfo(_ctx: ptr, hz: float, depth: float, wave: int = 0) {
+    v = voice_ctx(_ctx)
+    s = last_stage(v)
+    if s == null { return }
+    s.mod = MOD_LFO
+    s.depth = depth
+    s.lfo = dsp.lfo_new(wave, hz, v.rate, v.seed * (104729 as long) + (v.count as long)) as ptr
+}
+
+// The stage before moved from itself to `ratio` times itself over `seconds`
+// from each gate (exponentially): a blip's chirp, a kick's drop.
+sweep(_ctx: ptr, ratio: float, seconds: float) {
+    v = voice_ctx(_ctx)
+    s = last_stage(v)
+    if s == null { return }
+    s.mod = MOD_SWEEP
+    s.ramp = dsp.ramp_new(1.0, ratio, seconds, dsp.EXPONENTIAL, v.rate) as ptr
+    if !v.enveloped { dsp.ramp_start(s.ramp as *DspRamp) }
+}
+
+// A name for the stage before, for set(); on a bus, for the effect before,
+// for set_effect().
+tag(_ctx: ptr, name: string) {
+    b = bus_ctx(_ctx)
+    if b != null {
+        if b.count < 1 { return }
+        f = (b.effects as ptr[])[b.count - 1] as *SynthEffect
+        if f.named { string.free(f.tag) }
+        f.tag = string.copy(name)
+        f.named = true
+        return
+    }
+    s = last_stage(voice_ctx(_ctx))
+    if s == null { return }
+    if s.named { string.free(s.tag) }
+    s.tag = string.copy(name)
+    s.named = true
+}
+
+// How long the stages written after this take to reach what set() asks.
+glide(_ctx: ptr, seconds: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.glide = seconds
+}
+
+// The voice's noise seed (the stages written after it).
+seed(_ctx: ptr, n: int) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.seed = n as long
+}
+
+// ── A voice in the world ──────────────────────────────────────────────
+
+// Placed at (x, y, z) against the listener, from now on.
+at(_ctx: ptr, x: float, y: float, z: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.spatial = true
+    v.pos = core.vec3(x, y, z)
+    m = v.mixer as *SynthMixer
+    v.placed_at = m.frames
+    v.placed = true
+    world_targets(v, m)
+    snap_world(v)
+}
+
+// A voice's world worked out afresh and taken at once, before its first
+// block: what its builder says is where it starts, not where it glides to.
+settle_world(v: *SynthVoice) {
+    if !v.spatial || v.rendered { return }
+    world_targets(v, v.mixer as *SynthMixer)
+    snap_world(v)
+}
+
+// Full within `min_distance`, then min / d, held past `max_distance`.
+distances(_ctx: ptr, min_distance: float, max_distance: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.min_distance = min_distance
+    if v.min_distance < 0.001 { v.min_distance = 0.001 }
+    v.max_distance = max_distance
+    if v.max_distance < v.min_distance { v.max_distance = v.min_distance }
+    settle_world(v)
+}
+
+// How much of the Doppler shift is heard, 0 to 1 (none until set).
+doppler(_ctx: ptr, amount: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.doppler_amount = core.clampf(amount, 0.0, 1.0)
+    settle_world(v)
+}
+
+// How much the air dulls a far voice, 0 to 1 (none until set).
+air(_ctx: ptr, amount: float) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.air_amount = amount
+    if v.air_amount < 0.0 { v.air_amount = 0.0 }
+    settle_world(v)
+}
+
+// Equal-power pan, -1 left to 1 right, on top of where it is in the world;
+// on a bus, a balance.
+pan(_ctx: ptr, p: float) {
+    v = voice_ctx(_ctx)
+    if v != null {
+        set_pan(v, p)
+        return
+    }
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    _f = add_effect(b, FX_PAN, core.clampf(p, 0.0 - 1.0, 1.0))
+}
+
+// The voice's level (glided), or a bus's volume.
+level(_ctx: ptr, g: float) {
+    v = voice_ctx(_ctx)
+    if v != null {
+        set_level(v, g)
+        return
+    }
+    b = bus_ctx(_ctx)
+    if b != null { b.volume.target = g }
+}
+
+// ── A bus's effects (its builder) ─────────────────────────────────────
+
+add_effect(b: *SynthBus, kind: int, value: float) -> *SynthEffect {
+    if b.count >= MAX_EFFECTS {
+        println("ae3d: synth: a bus holds at most ${MAX_EFFECTS} effects")
+        return null
+    }
+    m = b.mixer as *SynthMixer
+    f = heap.new(SynthEffect)
+    f.kind = kind
+    f.tag = ""
+    dsp.smooth_init(&f.value, value, GLIDE, m.rate)
+    (b.effects as ptr[])[b.count] = f as ptr
+    b.count = b.count + 1
+    return f
+}
+
+// Echoes `seconds` apart, each `feedback` of the last and duller (through a
+// low-pass at `damp_hz`), `mix` of them out.
+delay(_ctx: ptr, seconds: float, feedback: float = 0.4, mix: float = 0.3, damp_hz: float = 5000.0) {
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    m = b.mixer as *SynthMixer
+    f = add_effect(b, FX_DELAY, mix)
+    if f == null { return }
+    most = seconds * 1.5 + 0.1
+    if most < 2.0 { most = 2.0 }
+    dl = dsp.delay_new(most, m.rate)
+    dr = dsp.delay_new(most, m.rate)
+    dsp.delay_set(dl, seconds, feedback, mix, damp_hz)
+    dsp.delay_set(dr, seconds, feedback, mix, damp_hz)
+    dl.time.value = dl.time.target
+    dr.time.value = dr.time.target
+    f.a = dl as ptr
+    f.b = dr as ptr
+}
+
+// Freeverb: `room` 0 to 1 its size, `damp` 0 to 1 how fast its highs go,
+// `wet` and `dry` levels, `width` its stereo.
+reverb(_ctx: ptr, room: float, damp: float = 0.5, wet: float = 0.3, dry: float = 1.0, width: float = 1.0) {
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    m = b.mixer as *SynthMixer
+    f = add_effect(b, FX_REVERB, wet)
+    if f == null { return }
+    r = dsp.reverb_new(m.rate)
+    dsp.reverb_set(r, room, damp, wet, dry, width)
+    f.a = r as ptr
+}
+
+// Over `threshold` dB a level rises 1 / `ratio` as fast; the two sides read
+// together. `knee` dB soft, `makeup` dB after.
+compressor(_ctx: ptr, threshold: float, ratio: float, attack: float = 0.005, release: float = 0.15, knee: float = 6.0, makeup: float = 0.0) {
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    m = b.mixer as *SynthMixer
+    f = add_effect(b, FX_COMP, 0.0)
+    if f == null { return }
+    f.a = dsp.comp_new(threshold, ratio, attack, release, knee, makeup, m.rate) as ptr
+}
+
+// No sample out of the bus above `ceiling` dB.
+limiter(_ctx: ptr, ceiling: float = 0.0 - 1.0, release: float = 0.1) {
+    b = bus_ctx(_ctx)
+    if b == null { return }
+    m = b.mixer as *SynthMixer
+    f = add_effect(b, FX_COMP, 0.0)
+    if f == null { return }
+    f.a = dsp.limiter_new(ceiling, release, m.rate) as ptr
+}
+
+// ── Live ──────────────────────────────────────────────────────────────
+
+// The stage tagged `name`, -1 none.
+stage_of(v: *SynthVoice, name: string) -> int {
+    if v == null { return 0 - 1 }
+    k = 0
+    while k < v.count {
+        s = (v.stages as ptr[])[k] as *SynthStage
+        if s.named && s.tag == name { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+tagged(v: *SynthVoice, name: string) -> *SynthStage {
+    k = stage_of(v, name)
+    if k < 0 { return null }
+    return (v.stages as ptr[])[k] as *SynthStage
+}
+
+// The tagged stage's first value -- an oscillator's or a filter's
+// frequency, a gain, a drive -- glided to `value`.
+set(v: *SynthVoice, name: string, value: float) {
+    s = tagged(v, name)
+    if s == null { return }
+    dsp.smooth_set(&s.p0, value)
+}
+
+// The tagged stage's second value: a filter's Q, an oscillator's or a
+// noise's level, a shaper's mix.
+set_q(v: *SynthVoice, name: string, value: float) {
+    s = tagged(v, name)
+    if s == null { return }
+    dsp.smooth_set(&s.p1, value)
+}
+
+// A peak's or a shelf's gain, dB.
+set_db(v: *SynthVoice, name: string, value: float) {
+    s = tagged(v, name)
+    if s == null { return }
+    dsp.smooth_set(&s.p2, value)
+}
+
+// Every oscillator's frequency times `ratio`, glided: an engine's revs.
+set_pitch(v: *SynthVoice, ratio: float) {
+    if v == null { return }
+    v.pitch.target = ratio
+}
+
+set_level(v: *SynthVoice, g: float) {
+    if v == null { return }
+    v.level.target = g
+}
+
+set_pan(v: *SynthVoice, p: float) {
+    if v == null { return }
+    v.pan.target = core.clampf(p, 0.0 - 1.0, 1.0)
+}
+
+// The gate opened: every envelope attacks, every sweep starts.
+note_on(v: *SynthVoice) {
+    if v == null { return }
+    v.gate = true
+    v.hold_left = 0 - 1
+    v.on = true
+    v.fade.target = 1.0
+    k = 0
+    while k < v.count {
+        s = (v.stages as ptr[])[k] as *SynthStage
+        if s.kind == ST_ADSR { dsp.adsr_on(s.unit as *DspAdsr) }
+        if s.mod == MOD_SWEEP { dsp.ramp_start(s.ramp as *DspRamp) }
+        k = k + 1
+    }
+}
+
+// The gate closed: every envelope releases.
+note_off(v: *SynthVoice) {
+    if v == null { return }
+    v.gate = false
+    v.hold_left = 0 - 1
+    k = 0
+    while k < v.count {
+        s = (v.stages as ptr[])[k] as *SynthStage
+        if s.kind == ST_ADSR { dsp.adsr_off(s.unit as *DspAdsr) }
+        k = k + 1
+    }
+}
+
+// The gate opened for `hold` seconds, then closed, to the sample.
+trigger(v: *SynthVoice, hold: float) {
+    if v == null { return }
+    note_on(v)
+    v.hold_left = (hold * v.rate as float) as int
+    if v.hold_left < 0 { v.hold_left = 0 }
+}
+
+// A voice without an envelope faded in (FADE) or out and stopped.
+start(v: *SynthVoice) {
+    if v == null { return }
+    v.on = true
+    v.fade.target = 1.0
+}
+
+stop(v: *SynthVoice) {
+    if v == null { return }
+    v.fade.target = 0.0
+}
+
+// Whether a voice makes anything: started and not faded out, and an
+// enveloped one's gate open or its release not over.
+sounding(v: *SynthVoice) -> bool {
+    if v == null || !v.on { return false }
+    if v.fade.value <= 0.0 && v.fade.target <= 0.0 { return false }
+    if !v.enveloped { return true }
+    if v.gate { return true }
+    k = 0
+    while k < v.count {
+        s = (v.stages as ptr[])[k] as *SynthStage
+        if s.kind == ST_ADSR && !dsp.adsr_idle(s.unit as *DspAdsr) { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// Moved to (x, y, z); its velocity the move over the frames rendered since
+// the last place() (unchanged when none were).
+place(v: *SynthVoice, x: float, y: float, z: float) {
+    if v == null { return }
+    m = v.mixer as *SynthMixer
+    p = core.vec3(x, y, z)
+    if !v.spatial || !v.placed {
+        at(v as ptr, x, y, z)
+        return
+    }
+    elapsed = m.frames - v.placed_at
+    if elapsed > (0 as long) {
+        seconds = (elapsed as float) / m.rate as float
+        v.vel = core.v3_mul(core.v3_sub(p, v.pos), 1.0 / seconds)
+        v.placed_at = m.frames
+    }
+    v.pos = p
+}
+
+set_velocity(v: *SynthVoice, x: float, y: float, z: float) {
+    if v == null { return }
+    v.vel = core.vec3(x, y, z)
+}
+
+// The listener: where it is and its right (the camera's); its velocity as
+// a voice's.
+listener(m: *SynthMixer, position: Vec3, right: Vec3) {
+    if m == null { return }
+    if m.ear_placed {
+        elapsed = m.frames - m.ear_placed_at
+        if elapsed > (0 as long) {
+            seconds = (elapsed as float) / m.rate as float
+            m.ear_vel = core.v3_mul(core.v3_sub(position, m.ear), 1.0 / seconds)
+            m.ear_placed_at = m.frames
+        }
+    } else {
+        m.ear_placed_at = m.frames
+        m.ear_placed = true
+    }
+    m.ear = position
+    m.ear_right = right
+}
+
+// The effect tagged `name` on the bus `bus_name` moved to `value`, glided:
+// a filter's cutoff (a muffle indoors), a gain, a reverb's wet level, a
+// delay's mix. False where there is no such effect.
+set_effect(m: *SynthMixer, bus_name: string, name: string, value: float) -> bool {
+    b = bus_of(m, bus_name)
+    if b == null { return false }
+    k = 0
+    while k < b.count {
+        f = (b.effects as ptr[])[k] as *SynthEffect
+        if f.named && f.tag == name {
+            dsp.smooth_set(&f.value, value)
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+set_bus_volume(m: *SynthMixer, name: string, v: float) {
+    b = bus_of(m, name)
+    if b != null { b.volume.target = v }
+}
+
+bus_volume(m: *SynthMixer, name: string) -> float {
+    b = bus_of(m, name)
+    if b == null { return 0.0 }
+    return b.volume.target
+}
+
+// What the last block applied: the gain (level, fade and distance), the pan
+// (its own and the world's) and the pitch (asked and Doppler).
+voice_gain(v: *SynthVoice) -> float { return v.applied_gain }
+voice_pan(v: *SynthVoice) -> float { return v.applied_pan }
+voice_pitch(v: *SynthVoice) -> float { return v.pitch.value * v.doppler_ratio.value }
+
+frames_rendered(m: *SynthMixer) -> long { return m.frames }
+
+// ── Rendering ─────────────────────────────────────────────────────────
+
+// The world's gain, pan, Doppler and air for a voice, as targets.
+world_targets(v: *SynthVoice, m: *SynthMixer) {
+    if !v.spatial { return }
+    offset = core.v3_sub(v.pos, m.ear)
+    d = core.v3_len(offset)
+    v.world_gain.target = dsp.distance_gain(d, v.min_distance, v.max_distance)
+    if d > 0.000001 {
+        v.world_pan.target = dsp.spatial_pan(offset, d, m.ear_right)
+        // u: from the source to the listener.
+        u = core.v3_mul(offset, (0.0 - 1.0) / d)
+        vl = core.v3_dot(m.ear_vel, u)
+        vs = core.v3_dot(v.vel, u)
+        v.doppler_ratio.target = dsp.doppler_ratio(vl, vs, SPEED_OF_SOUND, v.doppler_amount)
+    } else {
+        v.world_pan.target = 0.0
+        v.doppler_ratio.target = 1.0
+    }
+    hz = dsp.air_cutoff(d, v.air_amount)
+    if hz < 20000.0 || v.air_hz < 20000.0 {
+        v.air_hz = hz
+        dsp.onepole_set(v.air as *DspOnePole, hz, v.rate)
+    }
+}
+
+snap_world(v: *SynthVoice) {
+    v.world_gain.value = v.world_gain.target
+    v.world_gain.from = v.world_gain.target
+    v.world_pan.value = v.world_pan.target
+    v.world_pan.from = v.world_pan.target
+    v.doppler_ratio.value = v.doppler_ratio.target
+    v.doppler_ratio.from = v.doppler_ratio.target
+}
+
+// The modulator's factor on a stage's first value this sample.
+mod_step(s: *SynthStage) -> float {
+    if s.mod == MOD_LFO {
+        y = dsp.lfo_step(s.lfo as *DspLfo) * s.depth
+        if s.octaves { return exp(y * LN2) }
+        return 1.0 + y
+    }
+    if s.mod == MOD_SWEEP { return dsp.ramp_step(s.ramp as *DspRamp) }
+    return 1.0
+}
+
+// Samples `from` to `from + n` of the voice's chain into its work buffer.
+run_stages(v: *SynthVoice, from: int, n: int) {
+    w = v.work as float[]
+    pb = v.pitch_buf as float[]
+    rate = v.rate as float
+    stages = v.stages as ptr[]
+    k = 0
+    while k < v.count {
+        s = stages[k] as *SynthStage
+        kind = s.kind
+        i = from
+        last = from + n
+        if kind == ST_OSC {
+            o = s.unit as *DspOsc
+            while i < last {
+                hz = dsp.smooth_step(&s.p0)
+                lv = dsp.smooth_step(&s.p1)
+                if s.mod != MOD_NONE { hz = hz * mod_step(s) }
+                w[i] = w[i] + dsp.osc_step(o, hz * pb[i] / rate) * lv
+                i = i + 1
+            }
+        } else if kind == ST_NOISE {
+            nz = s.unit as *DspNoise
+            while i < last {
+                lv = dsp.smooth_step(&s.p1)
+                if s.mod != MOD_NONE { lv = lv * mod_step(s) }
+                w[i] = w[i] + dsp.noise_step(nz) * lv
+                i = i + 1
+            }
+        } else if kind == ST_BIQUAD {
+            f = s.unit as *DspBiquad
+            moving = s.mod != MOD_NONE || !dsp.smooth_settled(&s.p0) || !dsp.smooth_settled(&s.p1) || !dsp.smooth_settled(&s.p2)
+            if !moving && (f.hz != s.p0.value || f.q != s.p1.value || f.db != s.p2.value) {
+                dsp.biquad_set(f, s.p0.value, s.p1.value, s.p2.value)
+            }
+            while i < last {
+                if moving {
+                    hz = dsp.smooth_step(&s.p0)
+                    q = dsp.smooth_step(&s.p1)
+                    db = dsp.smooth_step(&s.p2)
+                    if s.mod != MOD_NONE { hz = hz * mod_step(s) }
+                    if s.tick <= 0 {
+                        dsp.biquad_set(f, hz, q, db)
+                        s.tick = RETUNE
+                    }
+                    s.tick = s.tick - 1
+                }
+                w[i] = dsp.biquad_step(f, w[i])
+                i = i + 1
+            }
+        } else if kind == ST_LOW1 || kind == ST_HIGH1 {
+            p = s.unit as *DspOnePole
+            moving = s.mod != MOD_NONE || !dsp.smooth_settled(&s.p0)
+            if !moving { dsp.onepole_set(p, s.p0.value, v.rate) }
+            while i < last {
+                if moving {
+                    hz = dsp.smooth_step(&s.p0)
+                    if s.mod != MOD_NONE { hz = hz * mod_step(s) }
+                    if s.tick <= 0 {
+                        dsp.onepole_set(p, hz, v.rate)
+                        s.tick = RETUNE
+                    }
+                    s.tick = s.tick - 1
+                }
+                if kind == ST_LOW1 { w[i] = dsp.onepole_lowpass(p, w[i]) } else { w[i] = dsp.onepole_highpass(p, w[i]) }
+                i = i + 1
+            }
+        } else if kind == ST_ADSR {
+            e = s.unit as *DspAdsr
+            while i < last {
+                w[i] = w[i] * dsp.adsr_step(e)
+                i = i + 1
+            }
+        } else if kind == ST_GAIN {
+            while i < last {
+                g = dsp.smooth_step(&s.p0)
+                if s.mod != MOD_NONE { g = g * mod_step(s) }
+                w[i] = w[i] * g
+                i = i + 1
+            }
+        } else if kind == ST_SHAPER {
+            sh = s.unit as *DspShaper
+            while i < last {
+                w[i] = dsp.shaper_step(sh, w[i])
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+// The voice's block of `n`, mono, into its work buffer: the gate closed
+// where a trigger's hold ends, to the sample.
+voice_block(v: *SynthVoice, m: *SynthMixer, n: int) {
+    v.rendered = true
+    w = v.work as float[]
+    i = 0
+    while i < n {
+        w[i] = 0.0
+        i = i + 1
+    }
+    world_targets(v, m)
+    glider_advance(&v.pitch, n)
+    glider_advance(&v.doppler_ratio, n)
+    pb = v.pitch_buf as float[]
+    i = 0
+    while i < n {
+        pb[i] = glider_at(&v.pitch, i, n) * glider_at(&v.doppler_ratio, i, n)
+        i = i + 1
+    }
+    if v.hold_left >= 0 && v.hold_left < n {
+        cut = v.hold_left
+        if cut > 0 { run_stages(v, 0, cut) }
+        note_off(v)
+        run_stages(v, cut, n - cut)
+    } else {
+        if v.hold_left >= 0 { v.hold_left = v.hold_left - n }
+        run_stages(v, 0, n)
+    }
+    if v.spatial && v.air_hz < 20000.0 {
+        p = v.air as *DspOnePole
+        i = 0
+        while i < n {
+            w[i] = dsp.onepole_lowpass(p, w[i])
+            i = i + 1
+        }
+    }
+}
+
+// The voice's work buffer into its bus, at its level and pan.
+voice_into(v: *SynthVoice, b: *SynthBus, n: int) {
+    glider_advance(&v.level, n)
+    glider_advance(&v.fade, n)
+    glider_advance(&v.pan, n)
+    glider_advance(&v.world_gain, n)
+    glider_advance(&v.world_pan, n)
+    g0 = v.level.from * v.fade.from * v.world_gain.from
+    g1 = v.level.value * v.fade.value * v.world_gain.value
+    p0 = core.clampf(v.pan.from + v.world_pan.from, 0.0 - 1.0, 1.0)
+    p1 = core.clampf(v.pan.value + v.world_pan.value, 0.0 - 1.0, 1.0)
+    l0 = g0 * dsp.pan_left(p0)
+    r0 = g0 * dsp.pan_right(p0)
+    l1 = g1 * dsp.pan_left(p1)
+    r1 = g1 * dsp.pan_right(p1)
+    w = v.work as float[]
+    bl = b.l as float[]
+    br = b.r as float[]
+    inv = 1.0 / n as float
+    i = 0
+    while i < n {
+        t = (i + 1) as float * inv
+        x = w[i]
+        bl[i] = bl[i] + x * (l0 + (l1 - l0) * t)
+        br[i] = br[i] + x * (r0 + (r1 - r0) * t)
+        i = i + 1
+    }
+    v.applied_gain = g1
+    v.applied_pan = p1
+    if v.fade.value <= 0.0 && v.fade.target <= 0.0 { v.on = false }
+}
+
+// A bus's effects in order, then its volume, over its block.
+bus_effects(b: *SynthBus, n: int) {
+    l = b.l as float[]
+    r = b.r as float[]
+    k = 0
+    while k < b.count {
+        f = (b.effects as ptr[])[k] as *SynthEffect
+        kind = f.kind
+        i = 0
+        if kind == FX_GAIN {
+            while i < n {
+                g = dsp.smooth_step(&f.value)
+                l[i] = l[i] * g
+                r[i] = r[i] * g
+                i = i + 1
+            }
+        } else if kind == FX_PAN {
+            p = f.value.value
+            gl = 1.0
+            gr = 1.0
+            if p > 0.0 { gl = 1.0 - p }
+            if p < 0.0 { gr = 1.0 + p }
+            while i < n {
+                l[i] = l[i] * gl
+                r[i] = r[i] * gr
+                i = i + 1
+            }
+        } else if kind == FX_BIQUAD {
+            fl = f.a as *DspBiquad
+            fr = f.b as *DspBiquad
+            moving = !dsp.smooth_settled(&f.value)
+            if !moving && fl.hz != f.value.value {
+                dsp.biquad_set(fl, f.value.value, fl.q, fl.db)
+                dsp.biquad_set(fr, f.value.value, fr.q, fr.db)
+            }
+            while i < n {
+                if moving {
+                    hz = dsp.smooth_step(&f.value)
+                    if f.tick <= 0 {
+                        dsp.biquad_set(fl, hz, fl.q, fl.db)
+                        dsp.biquad_set(fr, hz, fr.q, fr.db)
+                        f.tick = RETUNE
+                    }
+                    f.tick = f.tick - 1
+                }
+                l[i] = dsp.biquad_step(fl, l[i])
+                r[i] = dsp.biquad_step(fr, r[i])
+                i = i + 1
+            }
+        } else if kind == FX_DELAY {
+            dl = f.a as *DspDelay
+            dr = f.b as *DspDelay
+            if !dsp.smooth_settled(&f.value) {
+                j = 0
+                while j < n {
+                    _v = dsp.smooth_step(&f.value)
+                    j = j + 1
+                }
+                dl.mix = core.clampf(f.value.value, 0.0, 1.0)
+                dr.mix = dl.mix
+            }
+            while i < n {
+                l[i] = dsp.delay_step(dl, l[i])
+                r[i] = dsp.delay_step(dr, r[i])
+                i = i + 1
+            }
+        } else if kind == FX_REVERB {
+            rv = f.a as *DspReverb
+            if !dsp.smooth_settled(&f.value) {
+                j = 0
+                while j < n {
+                    _v = dsp.smooth_step(&f.value)
+                    j = j + 1
+                }
+                dsp.reverb_set(rv, rv.room, rv.damp, f.value.value, rv.dry, rv.width)
+            }
+            while i < n {
+                dsp.reverb_step(rv, l[i], r[i])
+                l[i] = dsp.reverb_out_left(rv)
+                r[i] = dsp.reverb_out_right(rv)
+                i = i + 1
+            }
+        } else if kind == FX_COMP {
+            c = f.a as *DspComp
+            while i < n {
+                a = fabs(l[i])
+                bb = fabs(r[i])
+                if bb > a { a = bb }
+                g = dsp.comp_step_gain(c, a)
+                l[i] = l[i] * g
+                r[i] = r[i] * g
+                i = i + 1
+            }
+        } else if kind == FX_SHAPER {
+            sh = f.a as *DspShaper
+            while i < n {
+                l[i] = dsp.shaper_step(sh, l[i])
+                r[i] = dsp.shaper_step(sh, r[i])
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    glider_advance(&b.volume, n)
+    v0 = b.volume.from
+    v1 = b.volume.value
+    if v0 != 1.0 || v1 != 1.0 {
+        inv = 1.0 / n as float
+        i = 0
+        while i < n {
+            g = v0 + (v1 - v0) * (i + 1) as float * inv
+            l[i] = l[i] * g
+            r[i] = r[i] * g
+            i = i + 1
+        }
+    }
+}
+
+clear_bus(b: *SynthBus, n: int) {
+    l = b.l as float[]
+    r = b.r as float[]
+    i = 0
+    while i < n {
+        l[i] = 0.0
+        r[i] = 0.0
+        i = i + 1
+    }
+}
+
+// One block of at most BLOCK frames into the master's buffers.
+mix_block(m: *SynthMixer, n: int) {
+    mb = m.master as *SynthBus
+    clear_bus(mb, n)
+    i = 0
+    while i < list.size(m.buses) {
+        clear_bus(list.get_raw(m.buses, i) as *SynthBus, n)
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(m.voices) {
+        v = list.get_raw(m.voices, i) as *SynthVoice
+        if sounding(v) {
+            voice_block(v, m, n)
+            voice_into(v, v.bus as *SynthBus, n)
+        }
+        i = i + 1
+    }
+    ml = mb.l as float[]
+    mr = mb.r as float[]
+    i = 0
+    while i < list.size(m.buses) {
+        b = list.get_raw(m.buses, i) as *SynthBus
+        bus_effects(b, n)
+        l = b.l as float[]
+        r = b.r as float[]
+        j = 0
+        while j < n {
+            ml[j] = ml[j] + l[j]
+            mr[j] = mr[j] + r[j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    bus_effects(mb, n)
+    m.frames = m.frames + (n as long)
+}
+
+// `frames` of the mix into `out`: interleaved stereo f32 (2 frames floats).
+render(m: *SynthMixer, out: ptr, frames: int) {
+    o = out as f32[]
+    done = 0
+    while done < frames {
+        n = frames - done
+        if n > BLOCK { n = BLOCK }
+        mix_block(m, n)
+        mb = m.master as *SynthBus
+        l = mb.l as float[]
+        r = mb.r as float[]
+        i = 0
+        while i < n {
+            o[(done + i) * 2] = l[i] as f32
+            o[(done + i) * 2 + 1] = r[i] as f32
+            i = i + 1
+        }
+        done = done + n
+    }
+}
+
+// `frames` of the mix into `out`, one channel (the two sides' mean).
+render_mono(m: *SynthMixer, out: ptr, frames: int) {
+    o = out as f32[]
+    done = 0
+    while done < frames {
+        n = frames - done
+        if n > BLOCK { n = BLOCK }
+        mix_block(m, n)
+        mb = m.master as *SynthBus
+        l = mb.l as float[]
+        r = mb.r as float[]
+        i = 0
+        while i < n {
+            o[done + i] = ((l[i] + r[i]) * 0.5) as f32
+            i = i + 1
+        }
+        done = done + n
+    }
+}
+
+// `frames` of interleaved f32 in `channels` as a 16-bit PCM WAV file: ""
+// or what went wrong.
+write_wav(path: string, samples: ptr, frames: int, channels: int, rate: int) -> string {
+    count = frames * channels
+    total = 44 + count * 2
+    data = calloc(total, 1)
+    b = data as byte[]
+    put_text(b, 0, "RIFF")
+    put32(b, 4, total - 8)
+    put_text(b, 8, "WAVE")
+    put_text(b, 12, "fmt ")
+    put32(b, 16, 16)
+    put16(b, 20, 1)
+    put16(b, 22, channels)
+    put32(b, 24, rate)
+    put32(b, 28, rate * channels * 2)
+    put16(b, 32, channels * 2)
+    put16(b, 34, 16)
+    put_text(b, 36, "data")
+    put32(b, 40, count * 2)
+    x = samples as f32[]
+    i = 0
+    while i < count {
+        v = core.clampf(x[i] as float, 0.0 - 1.0, 1.0)
+        s = (v * 32767.0) as int
+        if s < 0 { s = s + 65536 }
+        put16(b, 44 + i * 2, s)
+        i = i + 1
+    }
+    err = fs.write_binary(path, b[0..total])
+    free(data)
+    return err
+}
+
+put_text(b: byte[], at: int, s: string) {
+    i = 0
+    while i < 4 {
+        b[at + i] = string.char_at(s, i)
+        i = i + 1
+    }
+}
+
+put16(b: byte[], at: int, v: int) {
+    b[at] = v & 255
+    b[at + 1] = (v / 256) & 255
+}
+
+put32(b: byte[], at: int, v: int) {
+    b[at] = v & 255
+    b[at + 1] = (v / 256) & 255
+    b[at + 2] = (v / 65536) & 255
+    b[at + 3] = (v / 16777216) & 255
+}
+
+// ── The device ────────────────────────────────────────────────────────
+
+const FEED_CHUNK = 256               // frames made and pushed at once
+const FEED_AHEAD = 0.06              // s queued at the least
+const FEED_FRAMES = 1.5              // and the longest frame of late this many times over
+const FEED_MARGIN = 0.02             // and this besides
+
+// A mixer fed to the sound device through ae3d.audio: a stereo stream
+// source on an object of its own, on `bus` (audio.EFFECTS unless said),
+// topped up after every frame's updates with as much as the frame took, so
+// the device never runs dry before the next (car's engine voice's scheme),
+// the listener the engine's camera unless player_follow says not.
+struct SynthPlayer {
+    engine: ptr
+    mixer: ptr
+    holder: ptr                      // *GameObject
+    source: ptr                      // *AudioSource, null with no device
+    chunk: ptr                       // f32[FEED_CHUNK * 2]
+    owed: float                      // frames the frames so far have asked for
+    seconds: float                   // what the last feed's making took
+    follow: bool                     // the listener the engine's camera
+    behaviour: ptr
+}
+
+play(e: *Engine, m: *SynthMixer, bus: int = 1) -> *SynthPlayer {
+    if audio.of(e) == null { audio.attach(e) }
+    p = heap.new(SynthPlayer)
+    p.engine = e as ptr
+    p.mixer = m as ptr
+    p.follow = true
+    holder = engine.object(e, "synth", null)
+    p.holder = holder as ptr
+    src = audio.source_stream_stereo(holder, m.rate, m.rate / 2, bus)
+    audio.play(src)
+    p.source = src as ptr
+    p.chunk = calloc(FEED_CHUNK * 2, 4)
+    b = engine.behaviour_new("synth", p as ptr)
+    b.late_update = on_frame
+    engine.engine_add_behaviour(e, b)
+    p.behaviour = b as ptr
+    engine.engine_on_free(e, player_released, p as ptr)
+    feed(p, 0.0)
+    return p
+}
+
+player_released(state: ptr) {
+    p = state as *SynthPlayer
+    free(p.chunk)
+    p.chunk = null
+    free(state)
+}
+
+// The player's own: nothing to do before the engine lets it go.
+player_free(p: *SynthPlayer) { }
+
+// Whether the listener is the engine's camera, placed every frame (it is
+// unless turned off; off, the game places it with listener()).
+player_follow(p: *SynthPlayer, on: bool) { if p != null { p.follow = on } }
+
+player_source(p: *SynthPlayer) -> *AudioSource { return p.source as *AudioSource }
+player_stream(p: *SynthPlayer) -> bool { return p != null && p.source != null }
+player_queued(p: *SynthPlayer) -> int { return audio.stream_queued(p.source as *AudioSource) }
+player_underruns(p: *SynthPlayer) -> long { return audio.stream_underruns(p.source as *AudioSource) }
+player_seconds(p: *SynthPlayer) -> float { return p.seconds }
+
+on_frame(state: ptr, e: *Engine, delta: float) { feed(state as *SynthPlayer, delta) }
+
+// The frame's worth made and pushed, the queue kept over its cushion. With
+// no device, the mixer runs on at the frame's pace and nothing is pushed.
+feed(p: *SynthPlayer, dt: float) {
+    if p.chunk == null { return }
+    started = platform.time()
+    m = p.mixer as *SynthMixer
+    if p.follow {
+        cam = engine.engine_camera(p.engine as *Engine)
+        if cam != null { listener(m, cam.position, cam.right) }
+    }
+    rate = m.rate as float
+    s = p.source as *AudioSource
+    p.owed = p.owed + dt * rate
+    queued = 0.0
+    most = rate * 0.5 - FEED_CHUNK as float
+    if s != null {
+        a = audio.of(p.engine as *Engine)
+        keep = FEED_AHEAD
+        frame = audio.frame_seconds(a)
+        if frame * FEED_FRAMES + FEED_MARGIN > keep { keep = frame * FEED_FRAMES + FEED_MARGIN }
+        cushion = keep * rate
+        if cushion > most { cushion = most }
+        queued = audio.stream_queued(s) as float
+        if queued + p.owed < cushion { p.owed = cushion - queued }
+    }
+    if queued + p.owed > most { p.owed = most - queued }
+    if p.owed < 0.0 { p.owed = 0.0 }
+    chunks = (p.owed / FEED_CHUNK as float) as int
+    k = 0
+    while k < chunks {
+        render(m, p.chunk, FEED_CHUNK)
+        p.owed = p.owed - FEED_CHUNK as float
+        if s != null {
+            if audio.stream_push(s, p.chunk, FEED_CHUNK) < FEED_CHUNK { k = chunks }
+        }
+        k = k + 1
+    }
+    p.seconds = platform.time() - started
+}

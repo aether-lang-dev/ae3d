@@ -133,7 +133,7 @@ apps_part() {
 }
 # The suites the first shard's steps run again: the validation layer's, the
 # probes', and the determinism trail's.
-ONCE_SUITES="test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi
+ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_damage test_backend_parity test_gi
     test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view"
 in_tier() {   # in_tier <tier>...: whether this run covers any of them
     [ "$TIER" = all ] && return 0
@@ -153,7 +153,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
     test_net_sight test_net_udp test_net_anim test_fdlibm test_players test_agent test_agent_net
     test_jobs test_assets test_obj_cache test_image_decode test_gltf
     test_loader test_scene_io test_font test_determinism test_gmath
-    test_script"
+    test_script test_audio_dsp"
 # The suites that draw: each needs a window, a GL context or a Vulkan device,
 # and says SKIP where there is none. The macOS and Windows runners have none
 # (run 36919172954: these 61 skipped on macOS), so there each was built --
@@ -164,11 +164,11 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
-    test_crowd_ecs test_crowd_render test_crowd_render_scale
+    test_creatures test_crowd_ecs test_crowd_render test_crowd_render_scale
     test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
-    test_hud_layout test_impostor test_instance_colours test_instance_positions test_interpolation
+    test_hud_layout test_hud_vector test_impostor test_instance_colours test_instance_positions test_interpolation
     test_instance_streams test_instances test_lamp_clusters
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_physics
@@ -267,7 +267,11 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     died in the library's vehicle_step on the suite's aephysics world);
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined;
-    #   a script it loads, which links the engine library build.sh makes.
+    #   a script it loads, which links the engine library build.sh makes;
+    #   ae3d.hudvg: its `draw` is a builder `with frame_new`, and the
+    #     declarations a library hands its programs drop the factory, so
+    #     the block began on a config map and hudvg.panel took the map for
+    #     its parent node (died in list_add_raw; Aether 0.983 and 0.984).
     # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
     # built while the suites that cannot use it are, which go first: a suite
     # that can waits here for it, and builds from source if it did not build.
@@ -822,7 +826,7 @@ run_suite() {   # run_suite <name> <backends>
 # four-core Linux runner, where the cores built nothing else while it did.
 # `state` in its directory says how it went once it has: `built <s> <left
 # out>` or `failed <s>`.
-AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open'
+AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^import ae3d\.hudvg|^// ci: optimised|build/scripts|script_open'
 engine_library_start() {
     AE3D_CI_LIB_DIR=""
     [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0
@@ -996,7 +1000,7 @@ step "Vulkan under the validation layer, synchronization included"
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
+for name in test_fog test_overlay test_hud_layout test_hud_vector test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window; do
     reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"
