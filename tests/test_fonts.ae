@@ -1,0 +1,591 @@
+// Fonts past Latin-1 and rich text (docs/fonts.md), held to numbers and
+// drawn on both renderers:
+//
+//   - character sets: a spec of Latin-1 alone bakes the plain atlas to the
+//     texel and the glyph; Latin Extended, Cyrillic, Greek and the UI's
+//     punctuation add exactly the glyphs PT Sans has of them (counted
+//     separately, with fontTools over the file: 108, 210, 4 and 53), and a
+//     Polish, Turkish, Russian and typographic line each lose their missing
+//     boxes;
+//   - fallback faces: a test font of 2048 units to the em (made by
+//     tests/fixtures/fonts/make_fallback_font.py) gives alpha and U+4E2D,
+//     which PT Sans has not, and not 'A' or Omega, which it has; the
+//     fallback's advance scaled to the face's em, its field the shape it
+//     draws (a triangle, a cross), no kerning across faces; the cache keyed
+//     by the spec;
+//   - rich text: tags take no room, bold is wider by its growth a glyph,
+//     italic is not, a tag it does not know is text; colours, a bold's
+//     lowered threshold, an italic's slant and an icon reach the vertices;
+//     a box wraps at spaces and between CJK characters, its lines
+//     `spacing` apart; a paragraph's pieces follow one another; the
+//     builder and plain calls give the same atlas and vertices; a font that
+//     cannot be read keeps the one in use;
+//   - drawn, on OpenGL and Vulkan: a bold word inks more than its regular,
+//     an italic leans right, coloured spans are their colours, a Cyrillic
+//     line and a fallback's cross are drawn, a box inks nothing past its
+//     width; and Vulkan's frame against OpenGL's.
+
+import std.mem
+import std.string
+import ae3d.core
+import ae3d.platform
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+import ae3d.hud
+import ae3d.glyphs
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern fflush(stream: ptr) -> int
+extern memcmp(a: ptr, b: ptr, n: long) -> int
+extern exit(code: int)
+
+const PT = "resources/fonts/PT_Sans-Web-Regular.ttf"
+const FALLBACK = "tests/fixtures/fonts/fallback_test.ttf"
+const WIDTH = 480
+const HEIGHT = 320
+const GROUND = 0.08
+
+var g_checks = 0
+var g_failures = 0
+var g_opengl: ptr = null
+
+check(name: string, condition: bool) {
+    g_checks = g_checks + 1
+    if condition {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+    fflush(null)
+}
+
+near(a: float, b: float, tolerance: float) -> bool {
+    d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    return d <= tolerance
+}
+
+abs_int(v: int) -> int {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+// A text's width and height laid out by an atlas (glyphs.layout: the
+// tuple-returning measure is not in the shared library's interface).
+text_w(a: *GlyphAtlas, s: string, size: float) -> float {
+    q = glyphs.layout(a, s, size)
+    w = q.width
+    glyphs.quads_free(q)
+    return w
+}
+
+text_h(a: *GlyphAtlas, s: string, size: float) -> float {
+    q = glyphs.layout(a, s, size)
+    h = q.height
+    glyphs.quads_free(q)
+    return h
+}
+
+// ── Character sets ─────────────────────────────────────────────────────
+
+same_atlas(a: *GlyphAtlas, b: *GlyphAtlas) -> bool {
+    if a == null || b == null || a.width != b.width || a.height != b.height || a.count != b.count ||
+       a.kern_count != b.kern_count {
+        return false
+    }
+    if memcmp(a.pixels, b.pixels, (a.width * a.height) as long) != 0 { return false }
+    ga = a.glyphs as AtlasGlyph[]
+    gb = b.glyphs as AtlasGlyph[]
+    i = 0
+    while i < a.count {
+        if ga[i].codepoint != gb[i].codepoint || ga[i].glyph != gb[i].glyph || ga[i].advance != gb[i].advance ||
+           ga[i].atlas_x != gb[i].atlas_x || ga[i].atlas_y != gb[i].atlas_y || ga[i].atlas_w != gb[i].atlas_w ||
+           ga[i].bearing_x != gb[i].bearing_x || ga[i].bearing_y != gb[i].bearing_y {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+sets_checks() {
+    println("character sets")
+    face = glyphs.load(PT)
+    if face == null {
+        check("PT Sans loads (${glyphs.last_error()})", false)
+        return
+    }
+    plain = glyphs.bake_uncached(face, glyphs.DEFAULT_SIZE, 6.0)
+    spec = glyphs.spec_new()
+    latin = glyphs.bake_spec_uncached(face, glyphs.DEFAULT_SIZE, 6.0, spec)
+    check("a spec of Latin-1 alone bakes the plain atlas, to the texel and the glyph", same_atlas(plain, latin))
+    println("  Latin-1: ${plain.count} slots (the missing glyph and 191 characters), ${plain.width} x ${plain.height}")
+    check("the plain atlas holds 191 characters and the missing glyph", plain.count == 192)
+
+    sets = [glyphs.SET_LATIN_EXT, glyphs.SET_CYRILLIC, glyphs.SET_GREEK, glyphs.SET_PUNCTUATION]
+    names = ["Latin Extended", "Cyrillic", "Greek", "punctuation"]
+    expect = [108, 210, 4, 53]
+    k = 0
+    while k < 4 {
+        g = glyphs.spec_new()
+        glyphs.spec_sets(g, sets[k])
+        a = glyphs.bake_spec_uncached(face, glyphs.DEFAULT_SIZE, 6.0, g)
+        println("  + ${names[k]}: ${a.count - plain.count} glyphs, the atlas ${a.width} x ${a.height}")
+        check("${names[k]} adds the ${expect[k]} glyphs PT Sans has of it", a.count - plain.count == expect[k] && a.broken == 0)
+        glyphs.atlas_free(a)
+        glyphs.spec_free(g)
+        k = k + 1
+    }
+    all = glyphs.spec_new()
+    glyphs.spec_sets(all, glyphs.SET_ALL)
+    every = glyphs.bake_spec_uncached(face, glyphs.DEFAULT_SIZE, 6.0, all)
+    lines = ["Łódź, Kraków, İstanbul, Şişli, Ţară, Győr", "Привет, мир! Съешь же ещё этих мягких булок",
+             "“Quoted” — and so on… • 5 € ™ ‘single’ – ½", "Ω π µ"]
+    k = 0
+    while k < 4 {
+        before = glyphs.missing(plain, lines[k])
+        after = glyphs.missing(every, lines[k])
+        println("  \"${lines[k]}\": ${before} missing from Latin-1's atlas, ${after} from every set's")
+        check("every set draws \"${lines[k]}\" whole", after == 0 && before > 0)
+        k = k + 1
+    }
+    check("a newline is not missing; a character no set holds is (U+0E01)", glyphs.missing(every, "a\nb") == 0 &&
+          glyphs.missing(every, "ก") == 1)
+    // The kerning of the face's own pairs is the plain atlas's.
+    kv_plain = glyphs.atlas_kerning(plain, glyphs.slot_of(plain, 65), glyphs.slot_of(plain, 86))
+    kv_every = glyphs.atlas_kerning(every, glyphs.slot_of(every, 65), glyphs.slot_of(every, 86))
+    w_plain = text_w(plain, "AVATAR Wave", 32.0)
+    w_every = text_w(every, "AVATAR Wave", 32.0)
+    println("  'AV' kerned ${kv_plain} units in Latin-1's atlas, ${kv_every} in every set's; \"AVATAR Wave\" ${w_plain} and ${w_every} px")
+    check("the face's kerning and measures are the plain atlas's", kv_plain == kv_every && kv_plain != 0 && w_plain == w_every)
+    glyphs.atlas_free(every)
+    glyphs.spec_free(all)
+    glyphs.atlas_free(plain)
+    glyphs.atlas_free(latin)
+    glyphs.spec_free(spec)
+    glyphs.typeface_free(face)
+}
+
+// The field's value at a point of a glyph, given in its face's units
+// (`scale` atlas pixels to a unit), 0 to 1.
+field_at(a: *GlyphAtlas, codepoint: int, ux: float, uy: float, scale: float) -> float {
+    gs = a.glyphs as AtlasGlyph[]
+    s = glyphs.slot_of(a, codepoint)
+    x = gs[s].atlas_x + ((ux * scale) as int) - gs[s].bearing_x
+    y = gs[s].atlas_y + gs[s].bearing_y - ((uy * scale) as int)
+    return (mem.get_uint8(a.pixels, y * a.width + x) as float) / 255.0
+}
+
+fallback_checks() {
+    println("fallback faces")
+    face = glyphs.load(PT)
+    fb = glyphs.load(FALLBACK)
+    if face == null || fb == null {
+        check("the fonts load (${glyphs.last_error()})", false)
+        return
+    }
+    check("the test font has 2048 units to the em", fb.units_per_em == 2048)
+    spec = glyphs.spec_new()
+    glyphs.spec_sets(spec, glyphs.SET_GREEK)
+    check("a range and a fallback are taken", glyphs.spec_range(spec, 19968, 20015) && glyphs.spec_fallback(spec, fb))
+    a = glyphs.bake_spec_uncached(face, glyphs.DEFAULT_SIZE, 6.0, spec)
+    check("alpha, Omega, U+4E2D and A are all held", glyphs.covers(a, 945) && glyphs.covers(a, 937) &&
+          glyphs.covers(a, 20013) && glyphs.covers(a, 65))
+    check("alpha and U+4E2D from the fallback; A and Omega, which PT Sans has, from it",
+          glyphs.from_fallback(a, 945) && glyphs.from_fallback(a, 20013) && !glyphs.from_fallback(a, 65) &&
+          !glyphs.from_fallback(a, 937))
+    check("two glyphs from the fallback", glyphs.atlas_face_count(a, 1) == 2)
+    check("\"Ωα中A\" whole; beta, in neither, missing", glyphs.missing(a, "Ωα中A") == 0 && glyphs.missing(a, "β") == 1)
+    // 1200 units of 2048 are 586 of PT Sans's 1000.
+    w = text_w(a, "α", 64.0)
+    println("  alpha's advance at 64 px: ${w} (1200 / 2048 of the em: ${1200.0 * 64.0 / 2048.0})")
+    check("a fallback's advance is scaled to the face's em", near(w, 586.0 * 64.0 / 1000.0, 0.0001))
+    gs = a.glyphs as AtlasGlyph[]
+    sa = glyphs.slot_of(a, 945)
+    println("  alpha's field: ${gs[sa].atlas_w} x ${gs[sa].atlas_h} texels, its box ${gs[sa].x_min}..${gs[sa].x_max} of the face's units")
+    check("its box in the face's units (88 to 1112 of 2048: 43 to 543 of 1000)", gs[sa].x_min == 43 && gs[sa].x_max == 543 &&
+          gs[sa].y_max == 500)
+    unit = 64.0 / 2048.0
+    // The triangle: inside near its foot's middle, outside at its top corners.
+    tri_in = field_at(a, 945, 600.0, 200.0, unit)
+    tri_out = field_at(a, 945, 150.0, 950.0, unit)
+    // The cross: inside at its middle and arms, outside in its corners.
+    cross_in = field_at(a, 20013, 600.0, 512.0, unit)
+    arm = field_at(a, 20013, 200.0, 512.0, unit)
+    corner = field_at(a, 20013, 200.0, 150.0, unit)
+    println("  the triangle's field ${tri_in} inside, ${tri_out} beside its top; the cross's ${cross_in} at its middle, ${arm} on an arm, ${corner} in a corner")
+    check("a fallback's field is its shape: the triangle's inside in, its corner out", tri_in > 0.6 && tri_out < 0.4)
+    check("and the cross's middle and arm in, its corner out", cross_in > 0.6 && arm > 0.6 && corner < 0.4)
+    check("no kerning across faces", glyphs.atlas_kerning(a, glyphs.slot_of(a, 945), glyphs.slot_of(a, 65)) == 0 &&
+          glyphs.atlas_kerning(a, glyphs.slot_of(a, 65), glyphs.slot_of(a, 945)) == 0)
+
+    // The cache: a spec's bake keyed by its sets, ranges and fallbacks.
+    hits = glyphs.cache_hits()
+    one = glyphs.bake_spec(face, glyphs.DEFAULT_SIZE, 6.0, spec)
+    two = glyphs.bake_spec(face, glyphs.DEFAULT_SIZE, 6.0, spec)
+    other = glyphs.spec_new()
+    glyphs.spec_sets(other, glyphs.SET_GREEK | glyphs.SET_CYRILLIC)
+    three = glyphs.bake_spec(face, glyphs.DEFAULT_SIZE, 6.0, other)
+    if glyphs.cache_directory() != "" {
+        println("  the cache: ${glyphs.cache_hits() - hits} hits of three bakes")
+        check("the cache gives a spec's bake back whole", same_atlas(one, two) && same_atlas(one, a) && glyphs.from_fallback(two, 945))
+        check("and another spec's is its own (${three.count} slots, no alpha)", three.count == 406 && !glyphs.covers(three, 945))
+    } else {
+        println("  no font cache here: its checks skipped")
+    }
+    glyphs.atlas_free(one)
+    glyphs.atlas_free(two)
+    glyphs.atlas_free(three)
+    glyphs.spec_free(other)
+    glyphs.atlas_free(a)
+    glyphs.spec_free(spec)
+    glyphs.typeface_free(fb)
+    glyphs.typeface_free(face)
+}
+
+// ── Rich text ─────────────────────────────────────────────────────────
+
+const COIN = "M 12 2 A 10 10 0 1 0 12 22 A 10 10 0 1 0 12 2 Z"
+
+vertex_at(o: *Hud, v: int, k: int) -> float {
+    return ((hud.vertex_data(o) as f32[])[v * hud.VERTEX_FLOATS + k]) as float
+}
+
+rich_checks() {
+    println("rich text")
+    o = hud.hud_new()
+    hud.set_screen(o, WIDTH, HEIGHT, 1.0)
+    white = hud.rgba(1.0, 1.0, 1.0, 1.0)
+    size = 32.0
+    _warm = hud.rich_width(o, "x", size)
+    at = hud.atlas(o)
+    plain_w = text_w(at, "Hello", size)
+    plain_h = text_h(at, "Hello", size)
+    check("tags take no room", hud.rich_width(o, "<color=#ff0000>Hel</color>lo", size) == plain_w &&
+          hud.rich_width(o, "<i>Hello</i>", size) == plain_w)
+    bold_w = hud.rich_width(o, "<b>Hello</b>", size)
+    println("  \"Hello\" at 32 px: ${plain_w}; bold ${bold_w} (+ 5 x 2 x ${hud.BOLD_GROW} em = ${10.0 * hud.BOLD_GROW * size})")
+    check("bold is wider by twice its growth a glyph", near(bold_w - plain_w, 10.0 * hud.BOLD_GROW * size, 0.001))
+    lit_w = text_w(at, "<foo> a < b", size)
+    check("a tag it does not know, and a lone <, are text", hud.rich_width(o, "<foo> a < b", size) == lit_w)
+    two_w = text_w(at, "AV", size)
+    check("kerning holds across a tag", hud.rich_width(o, "A<b></b>V", size) == two_w &&
+          hud.rich_width(o, "<color=#00ff00>A</color>V", size) == two_w)
+    check("a newline starts a line", near(hud.rich_height(o, "a\nb\nc", size, 0.0), plain_h * 3.0, 0.001))
+
+    // Wrapping: "one two three four five" in the width of "one two three".
+    narrow = text_w(at, "one two three", size)
+    h1 = hud.rich_height(o, "one two three four five", size, narrow + 1.0, 1.0)
+    h15 = hud.rich_height(o, "one two three four five", size, narrow + 1.0, 1.5)
+    println("  wrapped to \"one two three\": ${h1} px tall (a line ${plain_h}); spaced 1.5: ${h15}")
+    check("a box wraps at its spaces: two lines", near(h1, plain_h * 2.0, 0.001))
+    check("lines `spacing` line heights apart", near(h15, plain_h * 2.5, 0.001))
+    check("a word wider than the box has a line to itself", near(hud.rich_height(o, "a extraordinarily b", size, 40.0, 1.0), plain_h * 3.0, 0.001))
+
+    // The vertices: a red span then the text's own colour.
+    hud.clear(o)
+    _w = hud.rich(o, 10.0, 10.0, size, "<color=#ff0000>R</color>G", white)
+    check("two glyphs, two quads", hud.vertex_count(o) == 12)
+    check("a <color> span's vertices its colour, the rest the text's",
+          vertex_at(o, 0, 4) == 1.0 && vertex_at(o, 0, 5) == 0.0 && vertex_at(o, 6, 4) == 1.0 && vertex_at(o, 6, 5) == 1.0)
+    check("#rrggbbaa sets its alpha", hud.rich_width(o, "x", size) > 0.0 && near(alpha_of(o, "<color=#ffffff80>x</color>"), 128.0 / 255.0, 0.000001))
+    hud.clear(o)
+    _wb = hud.rich(o, 10.0, 10.0, size, "<b>l</b>l", white)
+    println("  a bold glyph's threshold ${vertex_at(o, 0, 8)}, a regular's ${vertex_at(o, 6, 8)}")
+    check("a bold glyph is drawn at a lowered threshold (grown)", vertex_at(o, 0, 8) < 0.5 && vertex_at(o, 6, 8) == 0.5)
+    hud.clear(o)
+    _wi = hud.rich(o, 10.0, 10.0, size, "<i>l</i>", white)
+    // Its corners: top-left, top-right, bottom-right; top-left again ...
+    top_x = vertex_at(o, 0, 0)
+    top_y = vertex_at(o, 0, 1)
+    bottom_x = vertex_at(o, 5, 0)
+    bottom_y = vertex_at(o, 5, 1)
+    println("  an italic l's left edge: x ${top_x} at its top, ${bottom_x} at its bottom, ${bottom_y - top_y} px apart")
+    check("an italic glyph slants right by ITALIC_SLANT", near(top_x - bottom_x, hud.ITALIC_SLANT * (bottom_y - top_y), 0.01))
+    // An icon in the run: an em square on the image page.
+    coin = hud.icon_from_svg(o, "coin", COIN, 0.0, 0.0, 24.0, 24.0)
+    hud.clear(o)
+    _wc = hud.rich(o, 10.0, 10.0, size, "a<icon=coin>b", white)
+    check("an icon in the text is a quad of its own (${coin})", coin >= 0 && hud.vertex_count(o) == 18 && vertex_at(o, 6, 8) == 0.0 - 4.0)
+    check("and takes an em and its gaps", near(hud.rich_width(o, "<icon=coin>", size), size * 1.16, 0.0001))
+    check("an icon it does not know is not drawn", hud.rich_width(o, "<icon=nothing>", size) == 0.0)
+
+    // A paragraph: its pieces one below the other; the block and plain calls the same.
+    hud.clear(o)
+    p = hud.paragraph(o, 20.0, 20.0, 300.0, 20.0) {
+        align(hud.ALIGN_CENTRE)
+        spacing(1.2)
+        ink(hud.rgba(0.9, 0.8, 0.6, 1.0))
+        shadowed(hud.rgba(0.0, 0.0, 0.0, 0.5), 2.0)
+        say("<b>The ferryman</b> waits by the <color=#7fd3ff>river</color>.")
+        gap(0.5)
+        say("<i>Bring him three coins.</i> <icon=coin>")
+    }
+    block_count = hud.vertex_count(o)
+    block = calloc(block_count * hud.VERTEX_FLOATS, 4)
+    mem.copy(block, hud.vertex_data(o), (block_count * hud.VERTEX_BYTES) as long)
+    block_h = hud.paragraph_height(p)
+    hud.clear(o)
+    q = hud.paragraph(o, 20.0, 20.0, 300.0, 20.0)
+    hud.align(q, hud.ALIGN_CENTRE)
+    hud.spacing(q, 1.2)
+    hud.ink(q, hud.rgba(0.9, 0.8, 0.6, 1.0))
+    hud.shadowed(q, hud.rgba(0.0, 0.0, 0.0, 0.5), 2.0)
+    hud.say(q, "<b>The ferryman</b> waits by the <color=#7fd3ff>river</color>.")
+    hud.gap(q, 0.5)
+    hud.say(q, "<i>Bring him three coins.</i> <icon=coin>")
+    line20 = text_h(hud.atlas(o), "A", 20.0)
+    println("  a paragraph of two pieces: ${block_h} px down (a line ${line20}), ${block_count / 6} quads")
+    check("a paragraph built in a block and by plain calls draws the same", block_count == hud.vertex_count(o) &&
+          memcmp(block, hud.vertex_data(o), (block_count * hud.VERTEX_BYTES) as long) == 0)
+    check("its pieces follow one another: a line, a gap of half, a line, each 1.2 apart", near(block_h, line20 * (1.2 + 0.5 + 1.2), 0.001))
+    check("its shadow drawn under each glyph", block_count > 2 * 6 * 40)
+    free(block)
+    hud.hud_free(o)
+
+    // Fonts: the block and plain calls the same atlas; a missing font keeps the one in use.
+    a = hud.hud_new()
+    _fa = hud.font(a, PT) {
+        charset(glyphs.SET_CYRILLIC | glyphs.SET_PUNCTUATION | glyphs.SET_GREEK)
+        codepoints(20013, 20013)
+        fallback(FALLBACK)
+    }
+    b = hud.hud_new()
+    fb = hud.font(b, PT)
+    hud.charset(fb, glyphs.SET_CYRILLIC | glyphs.SET_PUNCTUATION | glyphs.SET_GREEK)
+    hud.codepoints(fb, 20013, 20013)
+    hud.fallback(fb, FALLBACK)
+    missing_a = hud.font_missing(a, "Привет — 中 α")
+    missing_b = hud.font_missing(b, "Привет — 中 α")
+    check("a font asked for is baked when text first needs it, whole (${missing_a}, ${missing_b} missing)", missing_a == 0 && missing_b == 0)
+    check("a font built in a block and by plain calls is the same atlas", same_atlas(hud.atlas(a), hud.atlas(b)))
+    serial = hud.atlas_serial(a)
+    _fc = hud.font(a, "resources/fonts/no-such-font.ttf")
+    check("a font that cannot be read keeps the one in use", hud.font_missing(a, "Привет") == 0 && hud.atlas_serial(a) == serial)
+    d = hud.hud_new()
+    check("the default font misses Cyrillic", hud.font_missing(d, "Привет") == 6)
+    hud.hud_free(a)
+    hud.hud_free(b)
+    hud.hud_free(d)
+}
+
+alpha_of(o: *Hud, s: string) -> float {
+    hud.clear(o)
+    _w = hud.rich(o, 0.0, 0.0, 20.0, s, hud.rgba(1.0, 1.0, 1.0, 1.0))
+    return vertex_at(o, 0, 7)
+}
+
+// ── Drawn ─────────────────────────────────────────────────────────────
+
+channel(pixels: ptr, x: int, y: int, c: int) -> int {
+    if x < 0 || y < 0 || x >= WIDTH || y >= HEIGHT { return 0 }
+    return mem.get_uint8(pixels, (y * WIDTH + x) * 4 + c)
+}
+
+luma(pixels: ptr, x: int, y: int) -> int {
+    return (299 * channel(pixels, x, y, 0) + 587 * channel(pixels, x, y, 1) + 114 * channel(pixels, x, y, 2)) / 1000
+}
+
+// Inked pixels in a box, and the sum of their x (for a centroid).
+ink_in(pixels: ptr, x0: int, y0: int, x1: int, y1: int, ground: int) -> int {
+    n = 0
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            if luma(pixels, x, y) - ground > 40 { n = n + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return n
+}
+
+ink_mean_x(pixels: ptr, x0: int, y0: int, x1: int, y1: int, ground: int) -> float {
+    n = 0
+    sum = 0
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            if luma(pixels, x, y) - ground > 40 {
+                n = n + 1
+                sum = sum + x
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    if n == 0 { return 0.0 }
+    return (sum as float) / (n as float)
+}
+
+// The channel `c`'s share of the ink in a box: its mean over the inked
+// pixels' luma.
+channel_mean(pixels: ptr, x0: int, y0: int, x1: int, y1: int, ground: int, c: int) -> float {
+    n = 0
+    sum = 0
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            if luma(pixels, x, y) - ground > 30 {
+                n = n + 1
+                sum = sum + channel(pixels, x, y, c)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    if n == 0 { return 0.0 }
+    return (sum as float) / (n as float)
+}
+
+// The frame: rows of what is checked.
+draw_frame(o: *Hud) {
+    white = hud.rgba(1.0, 1.0, 1.0, 1.0)
+    _a = hud.rich(o, 10.0, 10.0, 40.0, "Bold", white)
+    _b = hud.rich(o, 250.0, 10.0, 40.0, "<b>Bold</b>", white)
+    _c = hud.rich(o, 10.0, 70.0, 40.0, "llll", white)
+    _d = hud.rich(o, 250.0, 70.0, 40.0, "<i>llll</i>", white)
+    _e = hud.rich(o, 10.0, 130.0, 36.0, "<color=#ff2020>RED</color> <color=#20ff20>GREEN</color>", white)
+    _f = hud.rich(o, 10.0, 190.0, 30.0, "Привет", white)
+    _g = hud.rich(o, 250.0, 180.0, 64.0, "中", white)
+    _h = hud.rich_box(o, 10.0, 240.0, 200.0, 18.0, "Wrapped <b>rich</b> text in a box two hundred pixels wide.", white, hud.ALIGN_LEFT, 1.0)
+}
+
+drawn(backend: *Backend, label: string) -> ptr {
+    core.backend_set_clear_color(backend, GROUND, GROUND, GROUND)
+    o = hud.hud_new()
+    hud.set_screen(o, WIDTH, HEIGHT, 1.0)
+    _f = hud.font(o, PT) {
+        charset(glyphs.SET_CYRILLIC)
+        codepoints(20013, 20013)
+        fallback(FALLBACK)
+    }
+    core.backend_set_overlay(backend, o as ptr)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    light = core.light_sun(core.vec3(0.2, 1.0, 0.4))
+    core.backend_render(backend, cam, light)
+    core.backend_frame_pixels(backend)
+    ground = luma(core.backend_frame_pixels(backend), 0, 0)
+    draw_frame(o)
+    core.backend_render(backend, cam, light)
+    core.backend_frame_pixels(backend)
+    px = core.backend_frame_pixels(backend)
+    frame = calloc(WIDTH * HEIGHT, 4)
+    if px != null { mem.copy(frame, px, (WIDTH * HEIGHT * 4) as long) }
+    println("${label}:")
+    regular = ink_in(frame, 10, 10, 240, 60, ground)
+    bold = ink_in(frame, 250, 10, 470, 60, ground)
+    println("  \"Bold\" inks ${regular} pixels, bold ${bold}")
+    check("${label}: a bold word inks more than its regular (${bold} against ${regular})", regular > 200 && bold > regular * 23 / 20)
+    // The italic's ink leans: its top half's middle right of its bottom half's.
+    up_r = ink_mean_x(frame, 10, 70, 240, 92, ground)
+    down_r = ink_mean_x(frame, 10, 92, 240, 112, ground)
+    up_i = ink_mean_x(frame, 250, 70, 470, 92, ground)
+    down_i = ink_mean_x(frame, 250, 92, 470, 112, ground)
+    println("  the l's ink: upright ${up_r - down_r} px right at the top, italic ${up_i - down_i}")
+    lean = (up_i - down_i) - (up_r - down_r)
+    check("${label}: an italic leans right (its top's ink ${lean} px further right of its foot's than the upright's)", lean > 2.5)
+    red_w = hud.rich_width(o, "RED", 36.0)
+    red_r = channel_mean(frame, 10, 130, 10 + (red_w as int), 175, ground, 0)
+    red_g = channel_mean(frame, 10, 130, 10 + (red_w as int), 175, ground, 1)
+    green_x = 10 + (hud.rich_width(o, "RED ", 36.0) as int)
+    green_r = channel_mean(frame, green_x, 130, green_x + 120, 175, ground, 0)
+    green_g = channel_mean(frame, green_x, 130, green_x + 120, 175, ground, 1)
+    println("  RED's ink r ${red_r} g ${red_g}; GREEN's r ${green_r} g ${green_g}")
+    check("${label}: coloured spans drawn in their colours", red_r > red_g + 80.0 && green_g > green_r + 80.0)
+    cyr = ink_in(frame, 10, 190, 240, 235, ground)
+    check("${label}: a Cyrillic line is drawn (${cyr} pixels)", cyr > 300 && hud.font_missing(o, "Привет") == 0)
+    // The cross: 64 px to the em, its box 88..1112 of 2048 across and
+    // 0..1024 up; the line's baseline at the face's ascender.
+    scale = 64.0 / 1000.0
+    base = 180.0 + 1018.0 * scale
+    unit = 64.0 / 2048.0
+    cx = 250 + ((600.0 * unit) as int)
+    cy = (base - 512.0 * unit) as int
+    corner_x = 250 + ((200.0 * unit) as int)
+    corner_y = (base - 150.0 * unit) as int
+    middle = luma(frame, cx, cy) - ground
+    corner = luma(frame, corner_x, corner_y) - ground
+    println("  the fallback's cross: its middle ${middle} over the ground, its corner ${corner}")
+    check("${label}: a fallback face's glyph is drawn as its shape (the cross's middle inked, its corner not)", middle > 150 && corner < 20)
+    past = ink_in(frame, 212, 250, WIDTH, HEIGHT, ground)
+    rows = ink_in(frame, 10, 240 + 22, 210, 240 + 40, ground)
+    println("  the box: ${past} pixels inked past its width, ${rows} on its second line")
+    check("${label}: a rich box inks nothing past its width, and wraps", past == 0 && rows > 50)
+    core.backend_set_overlay(backend, null)
+    hud.hud_free(o)
+    core.camera_free(cam)
+    core.light_free(light)
+    return frame
+}
+
+abs_float(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+same(opengl: ptr, vk: ptr) {
+    differing = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if i % 4 != 3 {
+            if abs_int(mem.get_uint8(opengl, i) - mem.get_uint8(vk, i)) > 16 { differing = differing + 1 }
+        }
+        i = i + 1
+    }
+    println("  vulkan against opengl: ${differing} channels differ by more than 16 of 255")
+    check("vulkan draws the rich text as opengl does", differing < WIDTH * HEIGHT * 3 / 200)
+}
+
+main() {
+    println("fonts: character sets, fallback faces and rich text (docs/fonts.md)")
+    sets_checks()
+    fallback_checks()
+    rich_checks()
+    if platform.backend_on(platform.API_GL) {
+        context = offscreen.context_create(WIDTH, HEIGHT)
+        if context == null {
+            println("  opengl: SKIP no OpenGL context")
+        } else {
+            renderer = gl.renderer_new()
+            pass = gl.backend(renderer)
+            if core.backend_init(&pass, context, WIDTH, HEIGHT) {
+                target = offscreen.target_create(WIDTH, HEIGHT)
+                gl.renderer_set_target(renderer, target)
+                g_opengl = drawn(&pass, "opengl")
+                core.backend_cleanup(&pass)
+                offscreen.target_destroy(target)
+            } else {
+                println("  opengl: SKIP the OpenGL backend would not start")
+            }
+            offscreen.context_destroy(context)
+            gl.renderer_free(renderer)
+        }
+    }
+    if platform.backend_on(platform.API_VULKAN) && vulkan.available() {
+        vr = vulkan.renderer_new()
+        vpass = vulkan.backend(vr)
+        if core.backend_init(&vpass, null, WIDTH, HEIGHT) {
+            frame = drawn(&vpass, "vulkan")
+            if g_opengl != null { same(g_opengl, frame) }
+            free(frame)
+            core.backend_cleanup(&vpass)
+        } else {
+            println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(vr)
+    } else {
+        println("  vulkan: SKIP no Vulkan here")
+    }
+    if g_failures > 0 {
+        println("fonts: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+    println("fonts: all checks passed (${g_checks})")
+}

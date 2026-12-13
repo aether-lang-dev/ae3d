@@ -90,6 +90,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - A scene editor in the Unity mould: objects as their components, gizmos, terrain sculpting, Simulate, and Play as a host with clients ([editor](docs/editor.md)).
 - A Blender pipeline whose builds are critiqued (texel density, planted feet, lit windows) and held to a frame budget ([pipeline](docs/pipeline.md)).
 - glTF 2.0 with skins, animations, data URIs and sparse accessors; OBJ; OpenEXR; distance-field text for game UI ([UI](docs/ui.md)).
+- Text beyond Latin-1 ([fonts](docs/fonts.md)): Latin Extended, Greek, Cyrillic and a UI's punctuation in the atlas, fallback faces for what a face has not, and rich text -- bold, italic, colours and icons inline, wrapped into paragraphs.
 
 ## Quick start
 
@@ -267,6 +268,7 @@ docs/         the documentation, docs/images/ its pictures
 [Sound made](docs/audio-dsp.md) ·
 [Editor](docs/editor.md) ·
 [Game UI](docs/ui.md) ·
+[Fonts](docs/fonts.md) ·
 [Performance](docs/performance.md) ·
 [Testing](docs/testing.md) ·
 [Writing Aether](docs/writing-aether.md) ·

@@ -48,6 +48,11 @@
 // nothing reaches past the panel and the renderers still draw it all in
 // one call. Images are packed into one RGBA page (`image_load`), drawn
 // from the overlay's second texture.
+//
+// Fonts and rich text (docs/fonts.md): font() asks for a face with more
+// character sets, codepoint ranges and fallback faces, baked when text next
+// needs it; rich(), rich_box() and paragraph() draw <b>, <i>, <color> and
+// <icon> markup from the same atlas and quads.
 
 import std.heap
 import std.list
@@ -69,6 +74,10 @@ exports (
     world, world_text, world_text_upright, world_text_fixed, world_text_depth, world_text_pixels,
     world_text_outline, world_text_shadow,
     VERTEX_FLOATS, VERTEX_BYTES, DEFAULT_FONT, FONT_SPREAD,
+    // Fonts and rich text (docs/fonts.md).
+    HudFont, HudParagraph, font, charset, codepoints, fallback, font_missing,
+    rich, rich_box, rich_width, rich_height, paragraph, align, spacing, ink, outlined, shadowed, say, gap, paragraph_height,
+    BOLD_GROW, ITALIC_SLANT,
     // Shapes (docs/hud-vector.md).
     ShapeStyle, HudPath, style, stroked, rounded, feathered, linear_gradient, radial_gradient,
     box, round_rect, circle, arc, ring, pie, line, polyline, polygon,
@@ -240,6 +249,11 @@ struct Hud {
     // not cut in the fragment shader: zeros, the unbounded clip and no
     // feather, copied in one go.
     plain_tail: ptr              // f32[VERTEX_FLOATS - 9]
+    // Fonts and rich text (docs/fonts.md): the font asked for and not yet
+    // baked, the last rich text's widest line, and this frame's paragraphs.
+    pending: ptr                 // *HudFont
+    rich_width: float
+    paragraphs: ptr              // list of *HudParagraph, freed at the frame's clear
 }
 
 hud_new() -> *Hud {
@@ -265,6 +279,8 @@ hud_new() -> *Hud {
 hud_free(o: *Hud) {
     if o == null { return }
     if o.atlas != null { glyphs.atlas_free(o.atlas as *GlyphAtlas) }
+    if o.pending != null { font_drop(o.pending as *HudFont) }
+    paragraphs_free(o)
     if o.vertices != null { free(o.vertices) }
     if o.clips != null { free(o.clips) }
     if o.transforms != null { free(o.transforms) }
@@ -338,6 +354,18 @@ clear(o: *Hud) {
     o.transform_count = 0
     reset_transform(o)
     worldtext.clear(o.world as *WorldText)
+    paragraphs_free(o)
+}
+
+paragraphs_free(o: *Hud) {
+    if o.paragraphs == null { return }
+    i = 0
+    while i < list.size(o.paragraphs) {
+        heap.free(list.get_raw(o.paragraphs, i) as *HudParagraph)
+        i = i + 1
+    }
+    list.free(o.paragraphs)
+    o.paragraphs = null
 }
 
 // A colour, 0..1 a channel, as the display shows it.
@@ -462,6 +490,12 @@ world_text_shadow(o: *Hud, colour: Vec4, offset: float) {
 // from one line, not one a frame.
 font_ready(o: *Hud) -> bool {
     if o == null { return false }
+    if o.pending != null {
+        f = o.pending as *HudFont
+        o.pending = null
+        _baked = font_bake(o, f)
+        font_drop(f)
+    }
     if o.atlas != null { return true }
     if o.font_tried { return false }
     o.font_tried = true
@@ -2290,4 +2324,695 @@ icon(o: *Hud, id: int, x: float, y: float, size: float, colour: Vec4) {
     margin = size * ICON_SPREAD / ((ICON_CELL as float) - 2.0 * ICON_SPREAD)
     quad(o, x - margin, y - margin, x + size + margin, y + size + margin, (im.x as float) / page, (im.y as float) / page,
          ((im.x + im.width) as float) / page, ((im.y + im.height) as float) / page, colour, ICON)
+}
+
+// --- fonts and rich text (docs/fonts.md) ------------------------------------------------------
+
+// A font asked for by font(): baked the next time text is drawn, so the
+// block after it can say what it holds first.
+struct HudFont {
+    kind: int                    // FONT_KIND: what a builder's setter checks it is handed
+    hud: ptr
+    path: string
+    spec: ptr                    // *GlyphSpec
+    fallbacks: ptr               // list of the fallback faces' paths
+}
+
+// A fallback face's path (heap.free takes it with it, as an image's name).
+struct HudFallback {
+    path: string
+}
+
+const FONT_KIND = 1179602516     // "TNOF"
+const PARAGRAPH_KIND = 1346458192 // "PARP"
+
+// The font text is drawn in from the next text on: `path`'s face, and what
+// the block after it adds -- character sets past Latin-1, ranges of
+// codepoints, fallback faces for what the face has not -- baked into one
+// atlas when text next asks for it. A font that cannot be read leaves the
+// one in use, with a line saying why.
+//
+//     hud.font(o, "resources/fonts/PT_Sans-Web-Regular.ttf") {
+//         charset(glyphs.SET_CYRILLIC | glyphs.SET_PUNCTUATION)
+//         codepoints(0x4E00, 0x4E2F)
+//         fallback("fonts/NotoSansCJK-Regular.ttf")
+//     }
+font(o: *Hud, path: string) -> *HudFont {
+    if o == null { return null }
+    if o.pending != null { font_drop(o.pending as *HudFont) }
+    f = heap.new(HudFont)
+    f.kind = FONT_KIND
+    f.hud = o as ptr
+    f.path = string.copy(path)
+    f.spec = glyphs.spec_new() as ptr
+    f.fallbacks = list.new()
+    o.pending = f as ptr
+    return f
+}
+
+font_drop(f: *HudFont) {
+    string.free(f.path)
+    glyphs.spec_free(f.spec as *GlyphSpec)
+    i = 0
+    while i < list.size(f.fallbacks) {
+        heap.free(list.get_raw(f.fallbacks, i) as *HudFallback)
+        i = i + 1
+    }
+    list.free(f.fallbacks)
+    heap.free(f)
+}
+
+font_ctx(ctx: @into ptr) -> *HudFont {
+    if ctx == null { return null }
+    if (ctx as int[])[0] != FONT_KIND { return null }
+    return ctx as *HudFont
+}
+
+// The character sets (glyphs.SET_*) the font holds past Latin-1.
+charset(_ctx: ptr, sets: int) {
+    f = font_ctx(_ctx)
+    if f == null { return }
+    g = f.spec as *GlyphSpec
+    glyphs.spec_sets(g, g.sets | sets)
+}
+
+// The codepoints `first` to `last` too (those its faces have): a game's own
+// few hundred CJK characters, a block of symbols.
+codepoints(_ctx: ptr, first: int, last: int) {
+    f = font_ctx(_ctx)
+    if f == null { return }
+    _ok = glyphs.spec_range(f.spec as *GlyphSpec, first, last)
+}
+
+// A face a character the font has not is drawn from, after those before.
+fallback(_ctx: ptr, path: string) {
+    f = font_ctx(_ctx)
+    if f == null || list.size(f.fallbacks) >= glyphs.MAX_FALLBACKS { return }
+    fb = heap.new(HudFallback)
+    fb.path = string.copy(path)
+    list.add_raw(f.fallbacks, fb as ptr)
+}
+
+// The asked-for font baked into the atlas text is drawn from: false (and
+// the font in use kept) when its face cannot be read. A fallback that
+// cannot be read is left out, with a line.
+font_bake(o: *Hud, f: *HudFont) -> bool {
+    face = glyphs.load(f.path)
+    if face == null {
+        println("ae3d: overlay: no font (${f.path}: ${glyphs.last_error()}); the font in use is kept")
+        return false
+    }
+    g = f.spec as *GlyphSpec
+    faces = list.new()
+    i = 0
+    while i < list.size(f.fallbacks) {
+        path = (list.get_raw(f.fallbacks, i) as *HudFallback).path
+        fb = glyphs.load(path)
+        if fb == null {
+            println("ae3d: overlay: no fallback font (${path}: ${glyphs.last_error()})")
+        } else {
+            list.add_raw(faces, fb as ptr)
+            _ok = glyphs.spec_fallback(g, fb)
+        }
+        i = i + 1
+    }
+    baked = glyphs.bake_spec(face, glyphs.DEFAULT_SIZE, FONT_SPREAD, g)
+    glyphs.typeface_free(face)
+    i = 0
+    while i < list.size(faces) {
+        glyphs.typeface_free(list.get_raw(faces, i) as *Typeface)
+        i = i + 1
+    }
+    list.free(faces)
+    if baked == null { return false }
+    if o.atlas != null { glyphs.atlas_free(o.atlas as *GlyphAtlas) }
+    o.atlas = baked as ptr
+    o.font_tried = true
+    o.serial = o.serial + 1
+    return true
+}
+
+// How many characters of `s` the font in use has no glyph for: 0 when it
+// draws the text whole (a translation's check).
+font_missing(o: *Hud, s: string) -> int {
+    if o == null || !font_ready(o) { return 0 }
+    return glyphs.missing(o.atlas as *GlyphAtlas, s)
+}
+
+// Rich text: markup in the text, a run's look changed where it says.
+//
+//   <b>bold</b>  <i>italic</i>  <color=#ffcc00>gold</color> (#rrggbb or
+//   #rrggbbaa)  <icon=name> an icon (an icon_from_svg's or image_load's
+//   name) an em square, in the run's colour
+//
+// A tag closes the last of its kind; a `<` that begins no tag is a
+// character. Bold is the glyph grown by its field (BOLD_GROW of the em
+// each side) and set wider by twice that, as a font's emboldening does;
+// italic the glyph slanted by ITALIC_SLANT about its baseline. Neither is
+// a font's own bold or italic face: a game with those calls font() with
+// them, or draws a heading in its own size.
+const BOLD_GROW = 0.021
+const ITALIC_SLANT = 0.2
+const MAX_COLOURS = 16
+const ICON_GAP = 0.08                // an icon's space either side, ems
+
+// A run's style: bold 1, italic 2, its colour's index (MAX_COLOURS for the
+// text's own) times 4.
+const STYLE_BOLD = 1
+const STYLE_ITALIC = 2
+
+// Rich text parsed into items: a codepoint (or an icon, -1 - its id) and
+// its style each; the colours its tags named.
+struct RichItems {
+    code: ptr                    // int[]
+    style: ptr                   // int[]
+    count: int
+    colours: ptr                 // Vec4[MAX_COLOURS]
+    colour_count: int
+}
+
+hex_digit(c: int) -> int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return 0 - 1
+}
+
+// `#rrggbb` or `#rrggbbaa` at s[from, to) as a colour, or alpha -1 when it
+// is not one.
+hex_colour(s: string, from: int, to: int) -> Vec4 {
+    n = to - from
+    if (n != 7 && n != 9) || string.char_at(s, from) != 35 { return core.vec4(0.0, 0.0, 0.0, 0.0 - 1.0) }
+    v = core.vec4(0.0, 0.0, 0.0, 1.0)
+    k = 0
+    while k < (n - 1) / 2 {
+        hi = hex_digit(string.char_at(s, from + 1 + k * 2))
+        lo = hex_digit(string.char_at(s, from + 2 + k * 2))
+        if hi < 0 || lo < 0 { return core.vec4(0.0, 0.0, 0.0, 0.0 - 1.0) }
+        x = ((hi * 16 + lo) as float) / 255.0
+        if k == 0 { v.x = x }
+        if k == 1 { v.y = x }
+        if k == 2 { v.z = x }
+        if k == 3 { v.w = x }
+        k = k + 1
+    }
+    return v
+}
+
+// Whether s[at, ...) begins with `word`.
+starts_with_at(s: string, length: int, at: int, word: string) -> bool {
+    n = string.length(word)
+    if at + n > length { return false }
+    k = 0
+    while k < n {
+        if string.char_at(s, at + k) != string.char_at(word, k) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+rich_parse(o: *Hud, s: string) -> *RichItems {
+    length = string.length(s)
+    r = heap.new(RichItems)
+    r.code = calloc(length + 1, 4)
+    r.style = calloc(length + 1, 4)
+    r.colours = calloc(MAX_COLOURS, sizeof(Vec4))
+    colours = r.colours as Vec4[]
+    bold = 0
+    italic = 0
+    // The colours open, innermost last: indices into colours.
+    stack = calloc(MAX_COLOURS + 1, 4)
+    stacked = stack as int[]
+    depth = 0
+    code = r.code as int[]
+    style = r.style as int[]
+    i = 0
+    while i < length {
+        ch = string.char_at(s, i) & 255
+        if ch == 60 {
+            close = i + 1
+            while close < length && string.char_at(s, close) != 62 && close - i < 64 { close = close + 1 }
+            if close < length && string.char_at(s, close) == 62 {
+                tagged = true
+                if starts_with_at(s, length, i, "<b>") {
+                    bold = bold + 1
+                } else if starts_with_at(s, length, i, "</b>") {
+                    if bold > 0 { bold = bold - 1 }
+                } else if starts_with_at(s, length, i, "<i>") {
+                    italic = italic + 1
+                } else if starts_with_at(s, length, i, "</i>") {
+                    if italic > 0 { italic = italic - 1 }
+                } else if starts_with_at(s, length, i, "<color=") {
+                    c = hex_colour(s, i + 7, close)
+                    if c.w < 0.0 || r.colour_count >= MAX_COLOURS || depth >= MAX_COLOURS {
+                        tagged = c.w >= 0.0
+                    } else {
+                        colours[r.colour_count] = c
+                        stacked[depth] = r.colour_count
+                        depth = depth + 1
+                        r.colour_count = r.colour_count + 1
+                    }
+                } else if starts_with_at(s, length, i, "</color>") {
+                    if depth > 0 { depth = depth - 1 }
+                } else if starts_with_at(s, length, i, "<icon=") {
+                    name = string.substring(s, i + 6, close)
+                    id = image_find(o, name)
+                    string.free(name)
+                    if id >= 0 {
+                        code[r.count] = 0 - 1 - id
+                        style[r.count] = rich_style(bold, italic, depth, stacked)
+                        r.count = r.count + 1
+                    }
+                } else {
+                    tagged = false
+                }
+                if tagged {
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        cp, next = glyphs_decode(s, length, i)
+        i = next
+        code[r.count] = cp
+        style[r.count] = rich_style(bold, italic, depth, stacked)
+        r.count = r.count + 1
+    }
+    free(stack)
+    return r
+}
+
+rich_style(bold: int, italic: int, depth: int, stacked: int[]) -> int {
+    st = 0
+    if bold > 0 { st = st | STYLE_BOLD }
+    if italic > 0 { st = st | STYLE_ITALIC }
+    colour = MAX_COLOURS
+    if depth > 0 { colour = stacked[depth - 1] }
+    return st + colour * 4
+}
+
+// The codepoint at byte i of UTF-8 text and the byte after it, as the
+// glyphs' layout reads it.
+glyphs_decode(s: string, length: int, i: int) -> (int, int) {
+    b0 = string.char_at(s, i) & 255
+    if b0 < 128 { return b0, i + 1 }
+    need = 0
+    c = 0
+    if b0 >= 194 && b0 < 224 { need = 1; c = b0 & 31 }
+    if b0 >= 224 && b0 < 240 { need = 2; c = b0 & 15 }
+    if b0 >= 240 && b0 < 245 { need = 3; c = b0 & 7 }
+    if need == 0 { return 65533, i + 1 }
+    k = 1
+    while k <= need {
+        if i + k >= length { return 65533, i + 1 }
+        b = string.char_at(s, i + k) & 255
+        if b < 128 || b >= 192 { return 65533, i + 1 }
+        c = c * 64 + (b & 63)
+        k = k + 1
+    }
+    return c, i + need + 1
+}
+
+rich_free(r: *RichItems) {
+    free(r.code)
+    free(r.style)
+    free(r.colours)
+    heap.free(r)
+}
+
+// Whether a line may break before item k: after a space, or between two
+// CJK ideographs or kana (which are not spaced).
+breakable(code: int[], k: int) -> bool {
+    if k <= 0 { return false }
+    if code[k - 1] == 32 { return true }
+    return cjk(code[k - 1]) || cjk(code[k])
+}
+
+cjk(c: int) -> bool { return (c >= 12288 && c <= 40959) || (c >= 63744 && c <= 64255) || (c >= 65280 && c <= 65519) }
+
+// Item k's advance at size_px after item `previous` (its kerning), in
+// pixels: a glyph's advance, wider when bold; an icon's em and its gaps.
+item_advance(a: *GlyphAtlas, r: *RichItems, k: int, previous: int, size_px: float) -> float {
+    code = r.code as int[]
+    style = r.style as int[]
+    c = code[k]
+    if c < 0 { return size_px * (1.0 + 2.0 * ICON_GAP) }
+    scale = size_px / (a.units_per_em as float)
+    gs = a.glyphs as AtlasGlyph[]
+    slot = glyphs.slot_of(a, c)
+    w = (gs[slot].advance as float) * scale
+    if previous >= 0 && code[previous] >= 0 {
+        w = w + (glyphs.atlas_kerning(a, glyphs.slot_of(a, code[previous]), slot) as float) * scale
+    }
+    if (style[k] & STYLE_BOLD) != 0 { w = w + 2.0 * BOLD_GROW * size_px }
+    return w
+}
+
+// The lines of rich text in `width` (0 or less: no wrapping, only its
+// newlines): into `starts` (the item each begins at, count + 1 entries,
+// the last the end) and `widths` (each one's width, its trailing spaces
+// not counted); how many.
+rich_lines(a: *GlyphAtlas, r: *RichItems, size_px: float, width: float, starts: int[], widths: float[]) -> int {
+    code = r.code as int[]
+    lines = 0
+    start = 0
+    k = 0
+    while start <= r.count {
+        // One line from `start`: as far as fits, broken at the last
+        // opportunity; a newline ends it.
+        pen = 0.0
+        last_break = 0 - 1
+        over = false                 // a word wider than the box: broken after it
+        k = start
+        stop = r.count
+        next_start = r.count + 1
+        while k < r.count {
+            if code[k] == 10 {
+                stop = k
+                next_start = k + 1
+                break
+            }
+            prev = 0 - 1
+            if k > start { prev = k - 1 }
+            w = item_advance(a, r, k, prev, size_px)
+            if over && breakable(code, k) {
+                stop = k
+                next_start = k
+                break
+            }
+            if breakable(code, k) && k > start { last_break = k }
+            if width > 0.0 && pen + w > width && k > start && code[k] != 32 && !over {
+                if last_break > start {
+                    stop = last_break
+                    next_start = last_break
+                    break
+                }
+                // Nowhere to break before it: the word has the line to
+                // itself, past the box, as text_box gives it.
+                over = true
+            }
+            pen = pen + w
+            k = k + 1
+        }
+        // Spaces at a wrapped line's start are not drawn.
+        starts[lines] = start
+        widths[lines] = line_width(a, r, start, stop, size_px)
+        lines = lines + 1
+        starts[lines] = stop
+        if next_start > r.count { break }
+        start = next_start
+        if width > 0.0 && stop == next_start {
+            while start < r.count && code[start] == 32 { start = start + 1 }
+        }
+    }
+    return lines
+}
+
+// Items [from, to)'s width, trailing spaces not counted.
+line_width(a: *GlyphAtlas, r: *RichItems, from: int, to: int, size_px: float) -> float {
+    code = r.code as int[]
+    end = to
+    while end > from && code[end - 1] == 32 { end = end - 1 }
+    w = 0.0
+    k = from
+    while k < end {
+        prev = 0 - 1
+        if k > from { prev = k - 1 }
+        w = w + item_advance(a, r, k, prev, size_px)
+        k = k + 1
+    }
+    return w
+}
+
+// One glyph or icon of rich text at the pen (its line's top at `top`), in
+// the pass `pass`: 0 its shadow, 1 its outline, 2 itself.
+rich_item(o: *Hud, a: *GlyphAtlas, r: *RichItems, k: int, pen: float, top: float, size_px: float, colour: Vec4,
+          pass: int, shade: Vec4, grow_px: float, offset_px: float) {
+    code = r.code as int[]
+    style = r.style as int[]
+    st = style[k]
+    c = code[k]
+    ink = colour
+    if st / 4 < MAX_COLOURS { ink = (r.colours as Vec4[])[st / 4] }
+    if pass < 2 { ink = core.vec4(shade.x, shade.y, shade.z, shade.w * ink.w) }
+    dx = 0.0
+    if pass == 0 { dx = offset_px }
+    scale = size_px / (a.units_per_em as float)
+    baseline = top + (a.ascender as float) * scale
+    if c < 0 {
+        if pass == 1 { return }
+        em = size_px
+        icon(o, 0 - 1 - c, pen + dx + ICON_GAP * em, baseline - em * 0.8 + dx, em, ink)
+        return
+    }
+    gs = a.glyphs as AtlasGlyph[]
+    slot = glyphs.slot_of(a, c)
+    if gs[slot].atlas_w <= 0 { return }
+    texel = size_px / a.size_px
+    grow = 0.0
+    if (st & STYLE_BOLD) != 0 { grow = BOLD_GROW * size_px }
+    if pass == 1 { grow = grow + grow_px }
+    edge = 0.5
+    if grow > 0.0 { edge = grown_edge(o, size_px, grow) }
+    if (st & STYLE_BOLD) != 0 { pen = pen + BOLD_GROW * size_px }
+    x0 = pen + dx + (gs[slot].bearing_x as float) * texel
+    y0 = top + dx + (a.ascender as float) * scale - (gs[slot].bearing_y as float) * texel
+    x1 = x0 + (gs[slot].atlas_w as float) * texel
+    y1 = y0 + (gs[slot].atlas_h as float) * texel
+    u0 = (gs[slot].atlas_x as float) / (a.width as float)
+    v0 = (gs[slot].atlas_y as float) / (a.height as float)
+    u1 = ((gs[slot].atlas_x + gs[slot].atlas_w) as float) / (a.width as float)
+    v1 = ((gs[slot].atlas_y + gs[slot].atlas_h) as float) / (a.height as float)
+    if (st & STYLE_ITALIC) != 0 {
+        b = baseline + dx
+        s0 = (b - y0) * ITALIC_SLANT
+        s1 = (b - y1) * ITALIC_SLANT
+        corners(o, x0 + s0, y0, x1 + s0, y0, x1 + s1, y1, x0 + s1, y1, u0, v0, u1, v0, u1, v1, u0, v1, ink, edge)
+    } else {
+        quad(o, x0, y0, x1, y1, u0, v0, u1, v1, ink, edge)
+    }
+}
+
+// Rich text laid out and, with `draw`, drawn: its lines in `width` (0 or
+// less, only its newlines), each aligned there, `spacing` times the font's
+// line height apart, its shadow and outline under it when their colours'
+// alpha is above 0. The height it took; its widest line into o.rich_width.
+rich_run(o: *Hud, x: float, y: float, width: float, size_px: float, s: string, colour: Vec4, align: int,
+         spacing: float, draw: bool, outline: Vec4, outline_px: float, shadow: Vec4, shadow_px: float) -> float {
+    a = o.atlas as *GlyphAtlas
+    r = rich_parse(o, s)
+    starts_block = calloc(r.count + 2, 4)
+    widths_block = calloc(r.count + 2, 8)
+    starts = starts_block as int[]
+    widths = widths_block as float[]
+    lines = rich_lines(a, r, size_px, width, starts, widths)
+    scale = size_px / (a.units_per_em as float)
+    line_h = ((a.ascender - a.descender + a.line_gap) as float) * scale
+    step = line_h * spacing
+    widest = 0.0
+    l = 0
+    while l < lines {
+        if widths[l] > widest { widest = widths[l] }
+        l = l + 1
+    }
+    o.rich_width = widest
+    if draw {
+        box = width
+        if box <= 0.0 { box = widest }
+        pass = 0
+        while pass < 3 {
+            wanted = pass == 2 || (pass == 0 && shadow.w > 0.0 && shadow_px != 0.0) ||
+                     (pass == 1 && outline.w > 0.0 && outline_px > 0.0)
+            if wanted {
+                shade = shadow
+                if pass == 1 { shade = outline }
+                l = 0
+                while l < lines {
+                    pen = x
+                    if align == ALIGN_CENTRE { pen = x + floor((box - widths[l]) * 0.5 + 0.5) }
+                    if align == ALIGN_RIGHT { pen = x + box - widths[l] }
+                    top = y + step * (l as float)
+                    k = starts[l]
+                    while k < starts[l + 1] {
+                        code = r.code as int[]
+                        if code[k] != 10 {
+                            prev = 0 - 1
+                            if k > starts[l] { prev = k - 1 }
+                            adv = item_advance(a, r, k, prev, size_px)
+                            kern = 0.0
+                            if prev >= 0 && code[k] >= 0 && code[prev] >= 0 {
+                                kern = (glyphs.atlas_kerning(a, glyphs.slot_of(a, code[prev]), glyphs.slot_of(a, code[k])) as float) * scale
+                            }
+                            if code[k] != 32 {
+                                rich_item(o, a, r, k, pen + kern, top, size_px, colour, pass, shade, outline_px, shadow_px)
+                            }
+                            pen = pen + adv
+                        }
+                        k = k + 1
+                    }
+                    l = l + 1
+                }
+            }
+            pass = pass + 1
+        }
+    }
+    free(starts_block)
+    free(widths_block)
+    rich_free(r)
+    if lines < 1 { return 0.0 }
+    return line_h + step * ((lines - 1) as float)
+}
+
+// Rich text, its first line's top-left at x, y, `size_px` to the em, broken
+// only at its newlines: its widest line's width.
+rich(o: *Hud, x: float, y: float, size_px: float, s: string, colour: Vec4) -> float {
+    if o == null || size_px <= 0.0 || !font_ready(o) { return 0.0 }
+    clear_c = core.vec4(0.0, 0.0, 0.0, 0.0)
+    _h = rich_run(o, x, y, 0.0, size_px, s, colour, ALIGN_LEFT, 1.0, true, clear_c, 0.0, clear_c, 0.0)
+    return o.rich_width
+}
+
+// Rich text wrapped to `width` at its spaces (and between CJK characters),
+// each line aligned (ALIGN_*), `spacing` times the font's line height
+// apart: the height it took.
+rich_box(o: *Hud, x: float, y: float, width: float, size_px: float, s: string, colour: Vec4, align: int,
+         spacing: float = 1.0) -> float {
+    if o == null || size_px <= 0.0 || width <= 0.0 || !font_ready(o) { return 0.0 }
+    clear_c = core.vec4(0.0, 0.0, 0.0, 0.0)
+    return rich_run(o, x, y, width, size_px, s, colour, align, spacing, true, clear_c, 0.0, clear_c, 0.0)
+}
+
+// How wide rich text's widest line is at `size_px` (unwrapped).
+rich_width(o: *Hud, s: string, size_px: float) -> float {
+    if o == null || size_px <= 0.0 || !font_ready(o) { return 0.0 }
+    clear_c = core.vec4(0.0, 0.0, 0.0, 0.0)
+    _h = rich_run(o, 0.0, 0.0, 0.0, size_px, s, core.vec4(1.0, 1.0, 1.0, 1.0), ALIGN_LEFT, 1.0, false, clear_c, 0.0, clear_c, 0.0)
+    return o.rich_width
+}
+
+// How tall rich text is wrapped to `width` (0: unwrapped) at `size_px`,
+// lines `spacing` apart.
+rich_height(o: *Hud, s: string, size_px: float, width: float, spacing: float = 1.0) -> float {
+    if o == null || size_px <= 0.0 || !font_ready(o) { return 0.0 }
+    clear_c = core.vec4(0.0, 0.0, 0.0, 0.0)
+    return rich_run(o, 0.0, 0.0, width, size_px, s, core.vec4(1.0, 1.0, 1.0, 1.0), ALIGN_LEFT, spacing, false, clear_c, 0.0, clear_c, 0.0)
+}
+
+// A paragraph: rich text said into a box one piece after another, each
+// below the last, in the look the block gives it.
+//
+//     hud.paragraph(o, 40.0, 40.0, 420.0, 22.0) {
+//         align(hud.ALIGN_LEFT)
+//         spacing(1.25)
+//         ink(hud.rgba(0.95, 0.92, 0.85, 1.0))
+//         shadowed(hud.rgba(0.0, 0.0, 0.0, 0.6), 2.0)
+//         say("<b>The ferryman</b> waits by the <color=#7fd3ff>river</color>.")
+//         gap(0.5)
+//         say("<i>Bring him three coins.</i> <icon=coin>")
+//     }
+struct HudParagraph {
+    kind: int                    // PARAGRAPH_KIND
+    hud: ptr
+    x: float
+    y: float                     // where the next say() begins
+    width: float
+    size: float
+    align: int
+    spacing: float
+    colour: Vec4
+    outline: Vec4
+    outline_px: float
+    shadow: Vec4
+    shadow_px: float
+    top: float
+}
+
+// A paragraph's box at x, y, `width` wide, its text `size_px` to the em:
+// white, left-aligned, lines a line height apart until the block says.
+paragraph(o: *Hud, x: float, y: float, width: float, size_px: float) -> *HudParagraph {
+    if o == null { return null }
+    p = heap.new(HudParagraph)
+    p.kind = PARAGRAPH_KIND
+    p.hud = o as ptr
+    p.x = x
+    p.y = y
+    p.top = y
+    p.width = width
+    p.size = size_px
+    p.align = ALIGN_LEFT
+    p.spacing = 1.0
+    p.colour = core.vec4(1.0, 1.0, 1.0, 1.0)
+    if o.paragraphs == null { o.paragraphs = list.new() }
+    list.add_raw(o.paragraphs, p as ptr)
+    return p
+}
+
+paragraph_ctx(ctx: @into ptr) -> *HudParagraph {
+    if ctx == null { return null }
+    if (ctx as int[])[0] != PARAGRAPH_KIND { return null }
+    return ctx as *HudParagraph
+}
+
+// How its lines sit in its width: ALIGN_LEFT, ALIGN_CENTRE, ALIGN_RIGHT.
+align(_ctx: ptr, how: int) {
+    p = paragraph_ctx(_ctx)
+    if p != null { p.align = how }
+}
+
+// Its lines this many line heights apart.
+spacing(_ctx: ptr, lines: float) {
+    p = paragraph_ctx(_ctx)
+    if p != null { p.spacing = lines }
+}
+
+// The colour of what it says from now on (a <color> tag's run its own).
+ink(_ctx: ptr, colour: Vec4) {
+    p = paragraph_ctx(_ctx)
+    if p != null { p.colour = colour }
+}
+
+// An outline `px` wide round what it says from now on; 0 for none.
+outlined(_ctx: ptr, colour: Vec4, px: float) {
+    p = paragraph_ctx(_ctx)
+    if p == null { return }
+    p.outline = colour
+    p.outline_px = px
+}
+
+// A shadow `px` down and right of what it says from now on; 0 for none.
+shadowed(_ctx: ptr, colour: Vec4, px: float) {
+    p = paragraph_ctx(_ctx)
+    if p == null { return }
+    p.shadow = colour
+    p.shadow_px = px
+}
+
+// Rich text said into the paragraph below what it said before.
+say(_ctx: ptr, s: string) {
+    p = paragraph_ctx(_ctx)
+    if p == null { return }
+    o = p.hud as *Hud
+    if p.size <= 0.0 || !font_ready(o) { return }
+    h = rich_run(o, p.x, p.y, p.width, p.size, s, p.colour, p.align, p.spacing, true, p.outline, p.outline_px,
+                 p.shadow, p.shadow_px)
+    a = o.atlas as *GlyphAtlas
+    scale = p.size / (a.units_per_em as float)
+    line_h = ((a.ascender - a.descender + a.line_gap) as float) * scale
+    p.y = p.y + h + line_h * (p.spacing - 1.0)
+}
+
+// A gap of `lines` line heights before what it says next.
+gap(_ctx: ptr, lines: float) {
+    p = paragraph_ctx(_ctx)
+    if p == null { return }
+    o = p.hud as *Hud
+    if !font_ready(o) { return }
+    a = o.atlas as *GlyphAtlas
+    p.y = p.y + lines * p.size * ((a.ascender - a.descender + a.line_gap) as float) / (a.units_per_em as float)
+}
+
+// How far down the paragraph has said, from its top.
+paragraph_height(p: *HudParagraph) -> float {
+    if p == null { return 0.0 }
+    return p.y - p.top
 }
