@@ -1,0 +1,1114 @@
+// Particles on the kernels' path (docs/gpu-particles.md): an emitter's
+// particles born, moved and drawn by ae3d.particlekernels, held to numbers
+// natively on the CPU, then on the Vulkan device against the CPU's run of
+// the same kernels, then drawn by both renderers.
+//
+//   - births: a rate's count is exact, a burst past the ring keeps the
+//     newest, a lifetime takes them, every particle numbered once;
+//   - motion: a throw is where v t - g t^2 / 2 says, drag lowers it, the
+//     cone holds every way out;
+//   - shapes: a ball, its skin, a box, a disc, a mesh's surface, a path,
+//     and thrown outward from them;
+//   - forces: the curl noise has no divergence and moves them; the wind and
+//     its drag carry them downwind; an attractor gathers them, a swirl turns
+//     them, the world's pushers push them away;
+//   - the ground: they die on it, bounce off it or stop on it;
+//   - the look: the colour and size curves in the points drawn, a stretched
+//     spark, the far-first sort;
+//   - the same seed the same particles, to the bit; another seed others;
+//     the CPU's emitter and the kernels' alike in count and in flight;
+//   - the device: the same kernels on Vulkan within a float's rounding of
+//     the CPU's run, a frame's recording and a run's alike, and their cost
+//     against the particles' count;
+//   - drawn: the particles where their points say, on OpenGL and Vulkan,
+//     added and blended, and the two renderers' frames alike.
+
+import std.os
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.platform
+import ae3d.particles
+import ae3d.particlekernels
+import ae3d.particlekernels_spirv
+import ae3d.particlekernels_native
+import ae3d.gpu
+import ae3d.geometry
+import ae3d.loader
+import ae3d.vulkan
+import ae3d.vkcompute
+import ae3d.gl
+import ae3d.offscreen
+import ae3d.png
+import ae3d.shaderlib (vec2, vec3, Floats, floats_of)
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern sqrt(x: float) -> float
+extern acos(x: float) -> float
+
+const STEP = 0.016666666666666666
+const WIDTH = 320
+const HEIGHT = 180
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+abs_of(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+now_ms() -> float { return platform.time() * 1000.0 }
+
+world() -> *Engine {
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, STEP)
+    return e
+}
+
+// An emitter on the kernels' path, run where `on_gpu` says (0 the CPU, 1
+// the device), still unless set otherwise.
+kemitter(e: *Engine, capacity: int, on_gpu: int) -> *Emitter {
+    em = particles.emitter(e, capacity) {
+        gpu(true)
+        device(on_gpu)
+        gravity(0.0, 0.0, 0.0)
+        speed(0.0, 0.0)
+        life(100.0, 100.0)
+        rate(0.0)
+    }
+    return em
+}
+
+run(e: *Engine, steps: int) {
+    k = 0
+    while k < steps {
+        engine.engine_update(e, STEP)
+        k = k + 1
+    }
+}
+
+alive_slots(em: *Emitter) -> int { return particles.alive(em) }
+
+// --- births ---------------------------------------------------------------------------------------------------
+
+births() {
+    println("births:")
+    e = world()
+    em = kemitter(e, 1024, 0)
+    particles.rate(em, 100.0)
+    particles.life(em, 2.0, 2.0)
+    run(e, 60)
+    check("100 a second for a second is 100 alive (${particles.alive(em)}) and 100 born (${particles.spawned(em)})",
+          particles.alive(em) == 100 && particles.spawned(em) == 100)
+    check("each born once: slots 0 to 99 living, 100 on never born (${particles.slot_alive(em, 99)}, ${particles.slot_alive(em, 100)})",
+          particles.slot_alive(em, 0) && particles.slot_alive(em, 99) && !particles.slot_alive(em, 100))
+    run(e, 120)
+    // two seconds of life at 100 a second: 200, give or take the one at the edge
+    n = particles.alive(em)
+    check("at three seconds the first second's are gone: ${n} alive of ${particles.spawned(em)}", n >= 199 && n <= 201 && particles.spawned(em) == 300)
+    particles.emitter_free(em)
+
+    b = kemitter(e, 256, 0)
+    particles.burst(b, 300)
+    run(e, 1)
+    check("a burst of 300 into 256 slots keeps 256 (${particles.alive(b)}), the newest", particles.alive(b) == 256 && particles.spawned(b) == 256)
+    particles.burst(b, 10)
+    run(e, 1)
+    check("ten more take the ten oldest's slots: still 256 (${particles.alive(b)}), 266 born", particles.alive(b) == 256 && particles.spawned(b) == 266)
+    // the first burst's first 44 were never born, so its 256 took slots 44
+    // on round to 43; the ten more slots 44 to 53
+    check("and they are born at age 0, aged a step (${particles.slot_age(b, 50)} in slot 50, ${particles.slot_age(b, 5)} in the older slot 5)",
+          abs_of(particles.slot_age(b, 50) - STEP) < 0.0001 && abs_of(particles.slot_age(b, 5) - 2.0 * STEP) < 0.0001)
+    particles.emitter_free(b)
+    engine.engine_free(e)
+}
+
+// --- motion ---------------------------------------------------------------------------------------------------
+
+throw_top(drag: float) -> float {
+    e = world()
+    em = kemitter(e, 4, 0)
+    particles.gravity(em, 0.0, 0.0 - 9.81, 0.0)
+    particles.speed(em, 6.0, 6.0)
+    particles.direction(em, 0.0, 1.0, 0.0, 0.0)
+    particles.drag(em, drag)
+    particles.burst(em, 1)
+    top = 0.0
+    k = 0
+    while k < 120 {
+        engine.engine_update(e, STEP)
+        y = particles.particle_position(em, 0).y
+        if y > top { top = y }
+        k = k + 1
+    }
+    particles.emitter_free(em)
+    engine.engine_free(e)
+    return top
+}
+
+motion() {
+    println("motion:")
+    e = world()
+    em = kemitter(e, 4, 0)
+    particles.gravity(em, 0.0, 0.0 - 9.81, 0.0)
+    particles.speed(em, 6.0, 6.0)
+    particles.direction(em, 0.0, 1.0, 0.0, 0.0)
+    particles.burst(em, 1)
+    run(e, 30)
+    t = 30.0 * STEP
+    want = 6.0 * t - 0.5 * 9.81 * t * t
+    got = particles.particle_position(em, 0).y
+    check("thrown up at 6 m/s, after half a second it is at ${got} (v t - g t^2 / 2 is ${want})", abs_of(got - want) < 0.001)
+    v = particles.particle_velocity(em, 0).y
+    check("and falling at ${v} (v - g t is ${6.0 - 9.81 * t})", abs_of(v - (6.0 - 9.81 * t)) < 0.001)
+    particles.emitter_free(em)
+    engine.engine_free(e)
+    still = throw_top(0.0)
+    slowed = throw_top(1.0)
+    check("its top is v^2 / 2g (${still} against ${36.0 / 19.62}), and drag lowers it (${slowed})",
+          abs_of(still - 36.0 / 19.62) < 0.05 && slowed < still - 0.2)
+
+    e2 = world()
+    c = kemitter(e2, 2000, 0)
+    particles.direction(c, 1.0, 1.0, 0.0, 20.0)
+    particles.speed(c, 1.0, 3.0)
+    particles.burst(c, 2000)
+    run(e2, 1)
+    axis = core.v3_normalize(core.vec3(1.0, 1.0, 0.0))
+    worst = 0.0
+    slowest = 100.0
+    fastest = 0.0
+    i = 0
+    while i < 2000 {
+        vel = particles.particle_velocity(c, i)
+        s = core.v3_len(vel)
+        if s < slowest { slowest = s }
+        if s > fastest { fastest = s }
+        a = acos(core.v3_dot(vel, axis) / s) * 180.0 / 3.14159265358979
+        if a > worst { worst = a }
+        i = i + 1
+    }
+    check("2000 thrown into a cone of 20 degrees: the widest ${worst} degrees off its axis", worst <= 20.01 && worst > 18.0)
+    check("at 1 to 3 m/s: ${slowest} to ${fastest}", slowest >= 0.999 && fastest <= 3.001 && slowest < 1.1 && fastest > 2.9)
+    particles.emitter_free(c)
+    engine.engine_free(e2)
+}
+
+// --- shapes ---------------------------------------------------------------------------------------------------
+
+shapes() {
+    println("shapes:")
+    e = world()
+    n = 1000
+    // a ball, solid and hollow
+    ball = kemitter(e, n, 0)
+    particles.position(ball, 1.0, 2.0, 3.0)
+    particles.sphere(ball, 2.0, false)
+    particles.outward(ball, true)
+    particles.direction(ball, 0.0, 1.0, 0.0, 0.0)
+    particles.speed(ball, 1.0, 1.0)
+    particles.burst(ball, n)
+    // its first step moves them 1/60 m: measured from where they were born
+    run(e, 1)
+    centre = core.vec3(1.0, 2.0, 3.0)
+    far = 0.0
+    inner = 0
+    off_ray = 0.0
+    i = 0
+    while i < n {
+        p = particles.particle_position(ball, i)
+        v = particles.particle_velocity(ball, i)
+        born = core.v3_sub(core.v3_sub(p, core.v3_mul(v, STEP)), centre)
+        r = core.v3_len(born)
+        if r > far { far = r }
+        if r < 1.0 { inner = inner + 1 }
+        if r > 0.05 {
+            d = 1.0 - core.v3_dot(core.v3_normalize(born), core.v3_normalize(v))
+            if d > off_ray { off_ray = d }
+        }
+        i = i + 1
+    }
+    // a ball's volume within half its radius is an eighth of it
+    check("in a ball of 2 m: none past it (${far}), an eighth within 1 m (${inner} of ${n})", far <= 2.0001 && inner > 90 && inner < 160)
+    check("thrown outward, each along its own ray from the middle (worst 1 - cos ${off_ray})", off_ray < 0.0001)
+    particles.emitter_free(ball)
+
+    skin = kemitter(e, n, 0)
+    particles.sphere(skin, 1.5, true)
+    particles.burst(skin, n)
+    run(e, 1)
+    worst = 0.0
+    i = 0
+    while i < n {
+        r = core.v3_len(particles.particle_position(skin, i))
+        if abs_of(r - 1.5) > worst { worst = abs_of(r - 1.5) }
+        i = i + 1
+    }
+    check("on a ball's skin of 1.5 m: every one within ${worst} of it", worst < 0.0001)
+    particles.emitter_free(skin)
+
+    b = kemitter(e, n, 0)
+    particles.box(b, 1.0, 0.5, 2.0)
+    particles.burst(b, n)
+    run(e, 1)
+    ok = true
+    lo = core.vec3(9.0, 9.0, 9.0)
+    hi = core.vec3(0.0 - 9.0, 0.0 - 9.0, 0.0 - 9.0)
+    i = 0
+    while i < n {
+        p = particles.particle_position(b, i)
+        if abs_of(p.x) > 1.0 || abs_of(p.y) > 0.5 || abs_of(p.z) > 2.0 { ok = false }
+        lo = core.vec3(min_f(lo.x, p.x), min_f(lo.y, p.y), min_f(lo.z, p.z))
+        hi = core.vec3(max_f(hi.x, p.x), max_f(hi.y, p.y), max_f(hi.z, p.z))
+        i = i + 1
+    }
+    check("in a box of 2 x 1 x 4 m, and across it: x ${lo.x} to ${hi.x}, z ${lo.z} to ${hi.z}",
+          ok && lo.x < 0.0 - 0.9 && hi.x > 0.9 && lo.z < 0.0 - 1.8 && hi.z > 1.8 && lo.y < 0.0 - 0.4 && hi.y > 0.4)
+    particles.emitter_free(b)
+
+    dsc = kemitter(e, n, 0)
+    particles.disc(dsc, 3.0)
+    particles.burst(dsc, n)
+    run(e, 1)
+    ok = true
+    widest = 0.0
+    i = 0
+    while i < n {
+        p = particles.particle_position(dsc, i)
+        r = sqrt(p.x * p.x + p.z * p.z)
+        if r > widest { widest = r }
+        if abs_of(p.y) > 0.000001 || r > 3.0001 { ok = false }
+        i = i + 1
+    }
+    check("on a level disc of 3 m, out to its rim (${widest})", ok && widest > 2.9)
+    particles.emitter_free(dsc)
+
+    // a unit cube's surface, moved to (5, 0, 0) and doubled
+    cube = loader.cube(1.0)
+    core.model_set_position(cube, 5.0, 0.0, 0.0)
+    core.model_set_scale(cube, 2.0, 2.0, 2.0)
+    s = kemitter(e, n, 0)
+    took = particles.mesh_surface(s, cube)
+    particles.burst(s, n)
+    run(e, 1)
+    worst = 0.0
+    faces = calloc(6, 8)
+    i = 0
+    while i < n {
+        p = particles.particle_position(s, i)
+        // on a face: one coordinate at the cube's half width, the others within it
+        q = core.vec3(abs_of(p.x - 5.0), abs_of(p.y), abs_of(p.z))
+        m = max_f(q.x, max_f(q.y, q.z))
+        if abs_of(m - 1.0) > worst { worst = abs_of(m - 1.0) }
+        face = 0
+        if q.y >= q.x && q.y >= q.z { face = 2 }
+        if q.z >= q.x && q.z >= q.y { face = 4 }
+        if face == 0 && p.x < 5.0 { face = 1 }
+        if face == 2 && p.y < 0.0 { face = 3 }
+        if face == 4 && p.z < 0.0 { face = 5 }
+        (faces as int[])[face] = (faces as int[])[face] + 1
+        i = i + 1
+    }
+    fewest = n
+    k = 0
+    while k < 6 {
+        if (faces as int[])[k] < fewest { fewest = (faces as int[])[k] }
+        k = k + 1
+    }
+    check("on a cube's surface as it stands (${took}): every one on a face (worst ${worst}), every face had some (fewest ${fewest})",
+          took && worst < 0.0001 && fewest > 100)
+    free(faces)
+    particles.emitter_free(s)
+
+    pth = kemitter(e, n, 0)
+    particles.path_point(pth, 0.0, 0.0, 0.0)
+    particles.path_point(pth, 4.0, 0.0, 0.0)
+    particles.path_point(pth, 4.0, 0.0, 4.0)
+    particles.path_radius(pth, 0.2)
+    particles.burst(pth, n)
+    run(e, 1)
+    worst = 0.0
+    first_leg = 0
+    i = 0
+    while i < n {
+        p = particles.particle_position(pth, i)
+        // distance to the nearer leg
+        da = sqrt(p.y * p.y + p.z * p.z + max_f(0.0, max_f(0.0 - p.x, p.x - 4.0)) * max_f(0.0, max_f(0.0 - p.x, p.x - 4.0)))
+        db = sqrt(p.y * p.y + (p.x - 4.0) * (p.x - 4.0) + max_f(0.0, max_f(0.0 - p.z, p.z - 4.0)) * max_f(0.0, max_f(0.0 - p.z, p.z - 4.0)))
+        dd = min_f(da, db)
+        if dd > worst { worst = dd }
+        if da < db { first_leg = first_leg + 1 }
+        i = i + 1
+    }
+    check("along a path of two 4 m legs: within its 0.2 m of it (worst ${worst}), half on each (${first_leg} on the first)",
+          worst <= 0.2001 && first_leg > 420 && first_leg < 580)
+    particles.emitter_free(pth)
+    engine.engine_free(e)
+}
+
+// --- forces ---------------------------------------------------------------------------------------------------
+
+// The curl noise's divergence at `p` by central differences, against the
+// size of its field there.
+curl_divergence(p: Vec3) -> float {
+    h = 0.001
+    dx = particlekernels.pk_curl(vec3(p.x + h, p.y, p.z)).x - particlekernels.pk_curl(vec3(p.x - h, p.y, p.z)).x
+    dy = particlekernels.pk_curl(vec3(p.x, p.y + h, p.z)).y - particlekernels.pk_curl(vec3(p.x, p.y - h, p.z)).y
+    dz = particlekernels.pk_curl(vec3(p.x, p.y, p.z + h)).z - particlekernels.pk_curl(vec3(p.x, p.y, p.z - h)).z
+    return (dx + dy + dz) / (2.0 * h)
+}
+
+forces() {
+    println("forces:")
+    worst = 0.0
+    biggest = 0.0
+    i = 0
+    while i < 40 {
+        p = core.vec3((i as float) * 0.37 + 0.11, (i as float) * 0.23 - 3.0, (i as float) * 0.71 + 1.3)
+        d = abs_of(curl_divergence(p))
+        if d > worst { worst = d }
+        c = particlekernels.pk_curl(vec3(p.x, p.y, p.z))
+        l = sqrt(c.x * c.x + c.y * c.y + c.z * c.z)
+        if l > biggest { biggest = l }
+        i = i + 1
+    }
+    check("the turbulence's curl has no divergence: at most ${worst} where it is up to ${biggest} strong", worst < biggest * 0.01 && biggest > 0.5)
+
+    e = world()
+    calm = kemitter(e, 500, 0)
+    stirred = kemitter(e, 500, 0)
+    particles.box(calm, 2.0, 2.0, 2.0)
+    particles.box(stirred, 2.0, 2.0, 2.0)
+    particles.turbulence(stirred, 4.0, 0.7)
+    particles.burst(calm, 500)
+    particles.burst(stirred, 500)
+    run(e, 60)
+    moved = 0.0
+    i = 0
+    while i < 500 {
+        moved = moved + core.v3_len(core.v3_sub(particles.particle_position(stirred, i), particles.particle_position(calm, i)))
+        i = i + 1
+    }
+    moved = moved / 500.0
+    check("a second of turbulence moves each from where it would stand: ${moved} m on average", moved > 0.3 && moved < 4.0)
+    particles.emitter_free(calm)
+    particles.emitter_free(stirred)
+
+    // the wind: 6 m/s toward +x, steady; drag 3 carries them up to it
+    core.wind_set(1.0, 0.0, 6.0, 0.0)
+    core.wind_set_clock(0.0)
+    blown = kemitter(e, 200, 0)
+    particles.wind(blown, 1.0)
+    particles.drag(blown, 3.0)
+    particles.burst(blown, 200)
+    run(e, 120)
+    vx = 0.0
+    vz = 0.0
+    i = 0
+    while i < 200 {
+        vx = vx + particles.particle_velocity(blown, i).x / 200.0
+        vz = vz + abs_of(particles.particle_velocity(blown, i).z) / 200.0
+        i = i + 1
+    }
+    check("the world's wind of 6 m/s carries them downwind at ${vx} m/s, none across it (${vz})", vx > 5.9 && vx < 6.01 && vz < 0.0001)
+    particles.emitter_free(blown)
+    core.wind_set(1.0, 0.0, 6.0, 1.0)
+    gusty = kemitter(e, 400, 0)
+    particles.wind(gusty, 1.0)
+    particles.drag(gusty, 3.0)
+    particles.box(gusty, 40.0, 0.0, 40.0)
+    particles.burst(gusty, 400)
+    run(e, 120)
+    lo = 100.0
+    hi = 0.0
+    i = 0
+    while i < 400 {
+        x = particles.particle_velocity(gusty, i).x
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+        i = i + 1
+    }
+    check("its gusts blow some harder than others: ${lo} to ${hi} m/s", hi - lo > 2.0 && lo >= 0.0 && hi <= 12.01)
+    particles.emitter_free(gusty)
+    core.wind_set(1.0, 0.0, 0.0, 0.0)
+
+    pulled = kemitter(e, 400, 0)
+    loose = kemitter(e, 400, 0)
+    particles.sphere(pulled, 3.0, false)
+    particles.sphere(loose, 3.0, false)
+    particles.attractor(pulled, 0.0, 0.0, 0.0, 5.0, 20.0)
+    particles.drag(pulled, 1.0)
+    particles.drag(loose, 1.0)
+    particles.burst(pulled, 400)
+    particles.burst(loose, 400)
+    run(e, 60)
+    near = 0.0
+    spread = 0.0
+    i = 0
+    while i < 400 {
+        near = near + core.v3_len(particles.particle_position(pulled, i)) / 400.0
+        spread = spread + core.v3_len(particles.particle_position(loose, i)) / 400.0
+        i = i + 1
+    }
+    check("an attractor gathers them in: ${near} m from it on average, ${spread} without", near < spread * 0.6)
+    particles.emitter_free(pulled)
+    particles.emitter_free(loose)
+
+    turned = kemitter(e, 400, 0)
+    particles.disc(turned, 2.0)
+    particles.swirl(turned, 0.0, 0.0, 0.0, 4.0, 5.0)
+    particles.burst(turned, 400)
+    run(e, 30)
+    spin = 0.0
+    i = 0
+    while i < 400 {
+        p = particles.particle_position(turned, i)
+        v = particles.particle_velocity(turned, i)
+        spin = spin + (p.x * v.z - p.z * v.x) / 400.0
+        i = i + 1
+    }
+    check("a swirl turns them all one way round it (mean angular momentum ${spin})", spin > 0.5)
+    particles.emitter_free(turned)
+
+    pushed = kemitter(e, 400, 0)
+    particles.disc(pushed, 1.5)
+    particles.pushers(pushed, 30.0)
+    particles.drag(pushed, 1.0)
+    pusher = core.pusher(0.0, 0.0, 0.0) {
+        pusher_reach(3.0)
+        pusher_strength(1.0)
+        pusher_recover(0.0)
+    }
+    core.pushers_advance(STEP)
+    particles.burst(pushed, 400)
+    run(e, 30)
+    out = 0.0
+    i = 0
+    while i < 400 {
+        p = particles.particle_position(pushed, i)
+        out = out + sqrt(p.x * p.x + p.z * p.z) / 400.0
+        i = i + 1
+    }
+    // a disc of 1.5 m is 1.0 m from its middle on average
+    check("the world's pusher pushes them away from it: ${out} m on average, from 1.0", out > 1.4)
+    core.pusher_remove(pusher)
+    core.pushers_clear()
+    particles.emitter_free(pushed)
+    engine.engine_free(e)
+}
+
+// --- the ground -----------------------------------------------------------------------------------------------
+
+ground() {
+    println("the ground:")
+    e = world()
+    modes = 0
+    while modes < 3 {
+        em = kemitter(e, 300, 0)
+        particles.gravity(em, 0.0, 0.0 - 9.81, 0.0)
+        particles.position(em, 0.0, 2.0, 0.0)
+        particles.box(em, 1.0, 0.5, 1.0)
+        particles.speed(em, 0.0, 2.0)
+        particles.direction(em, 0.0, 1.0, 0.0, 60.0)
+        particles.ground(em, 0.0)
+        particles.land(em, modes, 0.6, 0.2)
+        particles.burst(em, 300)
+        lowest = 100.0
+        k = 0
+        while k < 150 {
+            engine.engine_update(e, STEP)
+            i = 0
+            while i < 300 {
+                if particles.slot_alive(em, i) {
+                    y = particles.particle_position(em, i).y
+                    if y < lowest { lowest = y }
+                }
+                i = i + 1
+            }
+            k = k + 1
+        }
+        living = particles.alive(em)
+        bounced = 0
+        resting = 0
+        i = 0
+        while i < 300 {
+            if particles.slot_bounces(em, i) > 0 { bounced = bounced + 1 }
+            if particles.slot_alive(em, i) && particles.particle_position(em, i).y < 0.0001 &&
+               core.v3_len(particles.particle_velocity(em, i)) < 0.0001 {
+                resting = resting + 1
+            }
+            i = i + 1
+        }
+        if modes == particles.LAND_DIE {
+            check("dying on the ground: after 2.5 s none is left (${living}), none went under it (lowest ${lowest})", living == 0 && lowest >= 0.0)
+        } else if modes == particles.LAND_BOUNCE {
+            check("bouncing: all live on (${living}), every one bounced (${bounced}), none under it (${lowest})",
+                  living == 300 && bounced == 300 && lowest >= 0.0)
+        } else {
+            check("stopping: all live on (${living}), lying still on it (${resting})", living == 300 && resting == 300 && lowest >= 0.0)
+        }
+        particles.emitter_free(em)
+        modes = modes + 1
+    }
+    engine.engine_free(e)
+}
+
+// --- the look -------------------------------------------------------------------------------------------------
+
+point_at(em: *Emitter, i: int, k: int) -> float {
+    return (particles.kernel_points(em) as f32[])[i * particlekernels.RECORD + k] as float
+}
+
+look() {
+    println("the look:")
+    e = world()
+    em = kemitter(e, 64, 0)
+    particles.life(em, 2.0, 2.0)
+    particles.colour_over_life(em, 0.0, 1.0, 1.0, 0.0, 1.0)
+    particles.colour_over_life(em, 0.5, 1.0, 0.0, 0.0, 0.5)
+    particles.colour_over_life(em, 1.0, 0.0, 0.0, 0.0, 0.0)
+    particles.size_over_life(em, 0.0, 0.1)
+    particles.size_over_life(em, 0.25, 0.5)
+    particles.size_over_life(em, 1.0, 0.0)
+    particles.burst(em, 1)
+    run(e, 30)
+    // a quarter of its life through: half way from yellow to red, alpha 0.75,
+    // at its widest
+    t = point_at(em, 0, 9)
+    check("a quarter through its life (${t}): its size the key's 0.5 (${point_at(em, 0, 3)})",
+          abs_of(t - 0.25) < 0.0001 && abs_of(point_at(em, 0, 3) - 0.5) < 0.0001)
+    check("its colour half way from the first key to the second (${point_at(em, 0, 4)}, ${point_at(em, 0, 5)}, ${point_at(em, 0, 6)}), alpha ${point_at(em, 0, 8)}",
+          abs_of(point_at(em, 0, 4) - 1.0) < 0.0001 && abs_of(point_at(em, 0, 5) - 0.5) < 0.0001 && abs_of(point_at(em, 0, 6)) < 0.0001 &&
+          abs_of(point_at(em, 0, 8) - 0.75) < 0.0001)
+    run(e, 60)
+    check("three quarters through: size ${point_at(em, 0, 3)} (1/3 of 0.5), alpha ${point_at(em, 0, 8)}",
+          abs_of(point_at(em, 0, 3) - 0.5 / 3.0) < 0.0001 && abs_of(point_at(em, 0, 8) - 0.25) < 0.0001)
+    check("a slot never born into is drawn at nothing (size ${point_at(em, 5, 3)}, alpha ${point_at(em, 5, 8)})",
+          point_at(em, 5, 3) == 0.0 && point_at(em, 5, 8) == 0.0)
+    particles.emitter_free(em)
+
+    s = kemitter(e, 8, 0)
+    particles.eye(s, 0.0, 0.0, 10.0)
+    particles.stretch(s, 0.05)
+    particles.size(s, 0.1, 0.1)
+    particles.speed(s, 10.0, 10.0)
+    particles.direction(s, 1.0, 0.0, 0.0, 0.0)
+    particles.burst(s, 1)
+    run(e, 1)
+    // 10 m/s across the view for 0.05 s is half a metre over 0.1: 6 times as
+    // long (a little less, 17 cm off the eye's line after its step)
+    check("a spark across the view at 10 m/s is drawn 6 times as long as wide (${point_at(s, 0, 11)}), turned along its flight (${point_at(s, 0, 10)})",
+          abs_of(point_at(s, 0, 11) - 6.0) < 0.005 && abs_of(point_at(s, 0, 10)) < 0.001)
+    particles.emitter_free(s)
+
+    o = kemitter(e, 500, 0)
+    particles.sorted(o, true)
+    particles.eye(o, 0.0, 0.0, 0.0)
+    particles.box(o, 5.0, 5.0, 5.0)
+    particles.burst(o, 400)
+    run(e, 1)
+    ok = true
+    last = 1000000.0
+    i = 0
+    while i < 400 {
+        p = core.vec3(point_at(o, i, 0), point_at(o, i, 1), point_at(o, i, 2))
+        d = core.v3_dot(p, p)
+        if d > last + 0.000001 || point_at(o, i, 3) <= 0.0 { ok = false }
+        last = d
+        i = i + 1
+    }
+    check("sorted, the 400 living are drawn far first, then the 100 empty slots (${point_at(o, 400, 3)})", ok && point_at(o, 400, 3) == 0.0)
+    particles.emitter_free(o)
+    engine.engine_free(e)
+}
+
+// --- the same, and the CPU's emitter --------------------------------------------------------------------------
+
+print_of(seed: int, on_gpu: int) -> float {
+    e = world()
+    em = kemitter(e, 2048, on_gpu)
+    particles.seed(em, seed)
+    particles.rate(em, 900.0)
+    particles.life(em, 0.5, 1.5)
+    particles.speed(em, 1.0, 4.0)
+    particles.direction(em, 0.3, 1.0, 0.0, 35.0)
+    particles.gravity(em, 0.0, 0.0 - 9.81, 0.0)
+    particles.turbulence(em, 2.0, 0.6)
+    particles.drag(em, 0.5)
+    particles.ground(em, 0.0 - 0.5)
+    particles.land(em, particles.LAND_BOUNCE, 0.5, 0.1)
+    run(e, 90)
+    sum = 0.0
+    s = particles.kernel_state(em) as f32[]
+    i = 0
+    while i < 2048 * particlekernels.STATE {
+        sum = sum + (s[i] as float) * ((i % 7) as float + 1.0)
+        i = i + 1
+    }
+    particles.emitter_free(em)
+    engine.engine_free(e)
+    return sum
+}
+
+same() {
+    println("the same:")
+    a = print_of(7, 0)
+    b = print_of(7, 0)
+    c = print_of(8, 0)
+    check("the same seed, the same particles to the bit (${a}, ${b}); another seed others (${c})", a == b && a != c)
+
+    // The CPU's emitter and the kernels' from one description: as many
+    // alive, step by step, and flying alike.
+    e = world()
+    cpu = particles.emitter(e, 4096) {
+        rate(300.0)
+        life(1.01, 1.01)
+        speed(3.0, 5.0)
+        direction(0.0, 1.0, 0.0, 10.0)
+    }
+    ker = particles.emitter(e, 4096) {
+        gpu(true)
+        device(0)
+        rate(300.0)
+        life(1.01, 1.01)
+        speed(3.0, 5.0)
+        direction(0.0, 1.0, 0.0, 10.0)
+    }
+    worst = 0
+    k = 0
+    while k < 150 {
+        engine.engine_update(e, STEP)
+        d = particles.alive(cpu) - particles.alive(ker)
+        if d < 0 { d = 0 - d }
+        if d > worst { worst = d }
+        k = k + 1
+    }
+    ycpu = 0.0
+    i = 0
+    while i < particles.alive(cpu) {
+        ycpu = ycpu + particles.particle_position(cpu, i).y / (particles.alive(cpu) as float)
+        i = i + 1
+    }
+    yker = 0.0
+    i = 0
+    while i < 4096 {
+        if particles.slot_alive(ker, i) { yker = yker + particles.particle_position(ker, i).y / (particles.alive(ker) as float) }
+        i = i + 1
+    }
+    check("the CPU's emitter and the kernels' from one description: as many alive every step (worst ${worst} apart), ${particles.alive(ker)}",
+          worst == 0 && particles.alive(ker) >= 300 && particles.alive(ker) <= 305)
+    check("and as high on average: ${ycpu} and ${yker} m", abs_of(ycpu - yker) < 0.1)
+    particles.emitter_free(cpu)
+    particles.emitter_free(ker)
+    engine.engine_free(e)
+}
+
+// --- the device -----------------------------------------------------------------------------------------------
+
+// Two emitters of one description, one on the CPU and one on the device:
+// stepped alike, their state slot by slot.
+twins(seed: int) {
+    e = world()
+    em = particles.emitter(e, 4096) {
+        gpu(true)
+        device(0)
+    }
+    ed = particles.emitter(e, 4096) {
+        gpu(true)
+        device(1)
+    }
+    k = 0
+    while k < 2 {
+        x = em
+        if k == 1 { x = ed }
+        particles.seed(x, seed)
+        particles.rate(x, 2000.0)
+        particles.life(x, 0.5, 1.8)
+        particles.speed(x, 2.0, 6.0)
+        particles.direction(x, 0.2, 1.0, 0.1, 40.0)
+        particles.gravity(x, 0.0, 0.0 - 9.81, 0.0)
+        particles.sphere(x, 0.5, false)
+        particles.turbulence(x, 3.0, 0.8)
+        particles.attractor(x, 2.0, 1.0, 0.0, 3.0, 4.0)
+        particles.swirl(x, 0.0, 0.0, 0.0, 2.0, 3.0)
+        particles.drag(x, 0.4)
+        particles.ground(x, 0.0 - 0.2)
+        particles.land(x, particles.LAND_BOUNCE, 0.5, 0.2)
+        particles.colour_over_life(x, 0.0, 1.0, 0.8, 0.3, 1.0)
+        particles.colour_over_life(x, 1.0, 0.3, 0.0, 0.0, 0.0)
+        particles.size_over_life(x, 0.0, 0.05)
+        particles.size_over_life(x, 1.0, 0.2)
+        particles.stretch(x, 0.02)
+        particles.eye(x, 3.0, 2.0, 8.0)
+        particles.sorted(x, true)
+        k = k + 1
+    }
+    // a second, one step at a time each pair: the device's each a run
+    run(e, 60)
+    check("on the device (${particles.on_device(ed)}; ${particles.kernel_error()}), the CPU's twin not (${particles.on_device(em)})",
+          particles.on_device(ed) && !particles.on_device(em))
+    sc = particles.kernel_state(em) as f32[]
+    sd = particles.kernel_state(ed) as f32[]
+    worst_p = 0.0
+    worst_v = 0.0
+    differ = 0
+    i = 0
+    while i < 4096 {
+        at = i * particlekernels.STATE
+        if ((sc[at + 7] as float) > 0.0) != ((sd[at + 7] as float) > 0.0) { differ = differ + 1 }
+        if (sc[at + 7] as float) > 0.0 {
+            dp = abs_of((sc[at] as float) - (sd[at] as float)) + abs_of((sc[at + 1] as float) - (sd[at + 1] as float)) +
+                 abs_of((sc[at + 2] as float) - (sd[at + 2] as float))
+            dv = abs_of((sc[at + 4] as float) - (sd[at + 4] as float)) + abs_of((sc[at + 5] as float) - (sd[at + 5] as float)) +
+                 abs_of((sc[at + 6] as float) - (sd[at + 6] as float))
+            if dp > worst_p { worst_p = dp }
+            if dv > worst_v { worst_v = dv }
+        }
+        i = i + 1
+    }
+    alive_c = particles.alive(em)
+    alive_d = particles.alive(ed)
+    check("a second of 2000 a second, every force on: as many alive (${alive_c} on the CPU, ${alive_d} on the device), the same slots (${differ} differ)",
+          alive_c == alive_d && differ == 0 && alive_c > 1500)
+    check("each where the CPU has it to ${worst_p} m, moving as it does to ${worst_v} m/s", worst_p < 0.002 && worst_v < 0.01)
+    pc = particles.kernel_points(em) as f32[]
+    pd = particles.kernel_points(ed) as f32[]
+    order_differs = 0
+    worst_look = 0.0
+    i = 0
+    while i < alive_c {
+        at = i * particlekernels.RECORD
+        if abs_of((pc[at] as float) - (pd[at] as float)) > 0.002 { order_differs = order_differs + 1 }
+        j = 3
+        while j < 12 {
+            if j != 10 {
+                d = abs_of((pc[at + j] as float) - (pd[at + j] as float))
+                if d > worst_look { worst_look = d }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    // Two particles as far from the eye to a float's rounding may be drawn
+    // either way round: the order is held to a hundredth.
+    check("drawn in the same far-first order (${order_differs} of ${alive_c} not), each its size, colour, alpha, age and stretch to ${worst_look}",
+          order_differs <= alive_c / 100 && worst_look < 0.01)
+    particles.emitter_free(em)
+    particles.emitter_free(ed)
+    engine.engine_free(e)
+}
+
+hashes() {
+    f = floats_of(null, 0)
+    o = vec3(0.0, 0.0, 0.0)
+    s = particlekernels.step(f, f, f, 1, 0, 0, 0, 0, 1, 0.0, 0, o, o, 0, 0, 0, o, 0.0, 0.0, 0.0, 0.0, 0.0,
+                             0.0, 0.0, 0.0, o, 0.0, o, 0.0, vec2(0.0, 0.0), 0.0, 0.0, o, 0, 0, 0.0, 0, 0.0, 0.0)
+    ok_spirv = particlekernels_spirv.step().hash == gpu.shader_hash(s)
+    ok_native = particlekernels_native.step_hash() == gpu.shader_hash(s)
+    check("the kernels' SPIR-V and native code are of their trees as they are now (${ok_spirv}, ${ok_native}): run tools/particle_kernels_gen.ae if not",
+          ok_spirv && ok_native)
+    gpu.shader_free(s)
+}
+
+min_f(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+max_f(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// The cost of a step by count, on the device and natively: each a run of
+// `steps` steps, timed whole.
+cost() {
+    println("cost (a step of an emitter with turbulence, unsorted and sorted):")
+    counts = calloc(4, 8) as int[]
+    counts[0] = 10000
+    counts[1] = 50000
+    counts[2] = 100000
+    counts[3] = 250000
+    c = 0
+    while c < 4 {
+        n = counts[c]
+        line = "  ${n} particles:"
+        on = 0
+        while on < 2 {
+            sorted_on = 0
+            while sorted_on < 2 {
+                e = world()
+                em = kemitter(e, n, on)
+                particles.rate(em, (n as float) * 0.5)
+                particles.life(em, 2.0, 2.0)
+                particles.speed(em, 1.0, 3.0)
+                particles.box(em, 5.0, 5.0, 5.0)
+                particles.turbulence(em, 2.0, 0.5)
+                particles.gravity(em, 0.0, 0.0 - 2.0, 0.0)
+                particles.colour_over_life(em, 0.0, 1.0, 1.0, 1.0, 1.0)
+                particles.colour_over_life(em, 1.0, 1.0, 0.0, 0.0, 0.0)
+                particles.sorted(em, sorted_on == 1)
+                // every slot full, then a step to settle
+                particles.burst(em, n)
+                run(e, 2)
+                particles.kernel_wait(em)
+                t0 = now_ms()
+                steps = 10
+                if on == 0 && n >= 100000 { steps = 3 }
+                k = 0
+                while k < steps {
+                    engine.engine_update(e, STEP)
+                    particles.kernel_wait(em)
+                    k = k + 1
+                }
+                ms = (now_ms() - t0) / (steps as float)
+                where = "cpu"
+                if on == 1 { where = "device" }
+                if sorted_on == 1 { where = "${where} sorted" }
+                line = "${line} ${where} ${ms} ms"
+                particles.emitter_free(em)
+                engine.engine_free(e)
+                sorted_on = sorted_on + 1
+            }
+            on = on + 1
+        }
+        println(line)
+        c = c + 1
+    }
+}
+
+// --- drawn ----------------------------------------------------------------------------------------------------
+
+var g_target: ptr = null
+var g_label = ""
+
+shot(b: *Backend, cam: *Camera, sun: *Light, name: string) -> ptr {
+    i = 0
+    while i < 2 {
+        core.backend_render(b, cam, sun)
+        i = i + 1
+    }
+    px = null as ptr
+    if g_target != null {
+        px = offscreen.target_pixels(g_target)
+    } else {
+        px = core.backend_frame_pixels(b)
+    }
+    out = calloc(WIDTH * HEIGHT, 4)
+    if px != null { _c = memcpy(out, px, (WIDTH * HEIGHT * 4) as long) }
+    dir = os.getenv("AE3D_SHOTS")
+    if dir != null && dir != "" {
+        _w = png.write("${dir}/gpu_particles_${g_label}_${name}.png", out, WIDTH, HEIGHT)
+    }
+    return out
+}
+
+brightness(px: ptr, x: int, y: int) -> float {
+    if x < 0 || y < 0 || x >= WIDTH || y >= HEIGHT { return 0.0 }
+    at = (y * WIDTH + x) * 4
+    return ((mem.get_byte(px, at) + mem.get_byte(px, at + 1) + mem.get_byte(px, at + 2)) as float) / 3.0
+}
+
+// How many of the living particles' middles are drawn brighter than the
+// black behind them by `over`.
+drawn_middles(em: *Emitter, cam: *Camera, px: ptr, over: float) -> int {
+    pts = particles.kernel_points(em) as f32[]
+    n = 0
+    i = 0
+    while i < 4096 {
+        if (pts[i * particlekernels.RECORD + 3] as float) > 0.0 {
+            p = core.vec3(pts[i * 12] as float, pts[i * 12 + 1] as float, pts[i * 12 + 2] as float)
+            s = core.camera_world_to_screen(cam, p, WIDTH, HEIGHT)
+            if brightness(px, s.x as int, s.y as int) > over { n = n + 1 }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+lit_pixels(px: ptr) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        if brightness(px, i % WIDTH, i / WIDTH) > 20.0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// A frame of 60 still sparks along a path and a sorted cloud of smoke; its pixels.
+scene_shot(b: *Backend, cam: *Camera, sun: *Light, name: string, out_em: ptr) -> ptr {
+    e = world()
+    sparks = particles.emitter(e, 4096) {
+        gpu(true)
+        seed(11)
+        life(100.0, 100.0)
+        speed(0.0, 0.0)
+        gravity(0.0, 0.0, 0.0)
+        size(0.12, 0.12)
+        colour(1.0, 0.7, 0.2)
+        blend(core.BLEND_ADD)
+        glow(3.0)
+        path_point(0.0 - 3.0, 0.5, 0.0)
+        path_point(3.0, 2.5, 0.0)
+    }
+    particles.burst(sparks, 60)
+    smoke = particles.emitter(e, 4096) {
+        gpu(true)
+        seed(12)
+        life(100.0, 100.0)
+        speed(0.0, 0.0)
+        gravity(0.0, 0.0, 0.0)
+        size(0.6, 0.6)
+        colour(0.5, 0.6, 0.9)
+        colour_over_life(0.0, 0.5, 0.6, 0.9, 0.6)
+        blend(core.BLEND_ALPHA)
+        sorted(true)
+        sphere(1.0, false)
+        position(0.0, 1.0, 0.0 - 3.0)
+    }
+    particles.burst(smoke, 40)
+    particles.eye(sparks, 0.0, 1.5, 8.0)
+    particles.eye(smoke, 0.0, 1.5, 8.0)
+    particles.emitter_step(sparks, STEP)
+    particles.emitter_step(smoke, STEP)
+    core.backend_add_model(b, particles.emitter_model(sparks))
+    core.backend_add_model(b, particles.emitter_model(smoke))
+    px = shot(b, cam, sun, name)
+    (out_em as ptr[])[0] = sparks as ptr
+    (out_em as ptr[])[1] = smoke as ptr
+    (out_em as ptr[])[2] = e as ptr
+    return px
+}
+
+drop_scene(b: *Backend, ems: ptr) {
+    sparks = (ems as ptr[])[0] as *Emitter
+    smoke = (ems as ptr[])[1] as *Emitter
+    core.backend_remove_model(b, particles.emitter_model(sparks))
+    core.backend_remove_model(b, particles.emitter_model(smoke))
+    particles.emitter_free(sparks)
+    particles.emitter_free(smoke)
+    engine.engine_free((ems as ptr[])[2] as *Engine)
+}
+
+var g_gl_frame: ptr = null
+
+drawn_checks(b: *Backend, label: string) {
+    println("${label}:")
+    g_label = label
+    core.backend_set_clear_color(b, 0.0, 0.0, 0.0)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_far(cam, 100.0)
+    core.camera_set_position(cam, core.vec3(0.0, 1.5, 8.0))
+    core.camera_look_at(cam, core.vec3(0.0, 1.5, 0.0))
+    sun = core.light_sun(core.vec3(0.3, 1.0, 0.4))
+    ems = calloc(3, 8)
+    px = scene_shot(b, cam, sun, "scene", ems)
+    sparks = (ems as ptr[])[0] as *Emitter
+    smoke = (ems as ptr[])[1] as *Emitter
+    want_device = label == "vulkan"
+    check("its kernels on ${label}'s path: the device ${particles.on_device(sparks)} (${particles.kernel_error()})",
+          particles.on_device(sparks) == want_device && particles.on_device(smoke) == want_device)
+    middles = drawn_middles(sparks, cam, px, 60.0)
+    check("every spark drawn where its point is: ${middles} of 60 bright", middles >= 58)
+    cloud = drawn_middles(smoke, cam, px, 15.0)
+    check("and the smoke's puffs: ${cloud} of 40 over the black", cloud >= 38)
+    lit = lit_pixels(px)
+    check("and only there: ${lit} pixels lit", lit > 800 && lit < WIDTH * HEIGHT / 3)
+    if label == "opengl" {
+        g_gl_frame = px
+    } else {
+        if g_gl_frame != null {
+            sum = 0.0
+            i = 0
+            while i < WIDTH * HEIGHT {
+                sum = sum + abs_of(brightness(px, i % WIDTH, i / WIDTH) - brightness(g_gl_frame, i % WIDTH, i / WIDTH))
+                i = i + 1
+            }
+            mean = sum / ((WIDTH * HEIGHT) as float)
+            check("Vulkan's frame, from the device's points, is OpenGL's from the CPU's: ${mean} levels apart on average", mean < 1.5)
+        }
+        free(px)
+    }
+    drop_scene(b, ems)
+    free(ems)
+    core.light_free(sun)
+}
+
+main() {
+    println("gpu particles: the kernels' path")
+    births()
+    motion()
+    shapes()
+    forces()
+    ground()
+    look()
+    same()
+    hashes()
+    if platform.backend_on(platform.API_VULKAN) && vkcompute.open() {
+        println("the device:")
+        twins(5)
+        if os.getenv("AE3D_PARTICLE_COST") != "0" { cost() }
+        vkcompute.close()
+    } else {
+        println("  the device: SKIP no Vulkan here (${vkcompute.last_error()})")
+    }
+    if platform.backend_on(platform.API_GL) {
+        context = offscreen.context_create(WIDTH, HEIGHT)
+        if context == null {
+            println("  opengl: SKIP no OpenGL context")
+        } else {
+            renderer = gl.renderer_new()
+            pass = gl.backend(renderer)
+            if core.backend_init(&pass, context, WIDTH, HEIGHT) {
+                target = offscreen.target_create(WIDTH, HEIGHT)
+                gl.renderer_set_target(renderer, target)
+                gl.renderer_set_msaa(renderer, false)
+                g_target = target
+                drawn_checks(&pass, "opengl")
+                g_target = null
+                core.backend_cleanup(&pass)
+                offscreen.target_destroy(target)
+            } else {
+                println("  opengl: SKIP the OpenGL backend would not start")
+            }
+            offscreen.context_destroy(context)
+            gl.renderer_free(renderer)
+        }
+    } else {
+        println("  opengl: SKIP OpenGL is off here (AE3D_BACKENDS)")
+    }
+    if platform.backend_on(platform.API_VULKAN) && vulkan.available() {
+        vulkan.set_samples(1)
+        vr = vulkan.renderer_new()
+        vpass = vulkan.backend(vr)
+        if core.backend_init(&vpass, null, WIDTH, HEIGHT) {
+            drawn_checks(&vpass, "vulkan")
+            core.backend_cleanup(&vpass)
+        } else {
+            println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(vr)
+    } else {
+        println("  vulkan: SKIP no Vulkan here")
+    }
+    if g_failures > 0 {
+        println("gpu particles: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+    println("gpu particles: all checks passed (${g_checks})")
+}
