@@ -109,21 +109,18 @@ from 0 to `scroll_max` = content - view.
   the list under the cursor, or over the panel when the cursor is in it but
   not over a list. A second notch during a glide adds on from where the
   first was heading.
-- **A trackpad.** Precise scrolling -- a trackpad, a Magic Mouse, a wheel
-  that spins free -- moves `precise_step` points a unit (10 by default) and
-  follows at once, without gliding; the system's momentum after a flick
-  arrives as more of it. GLFW's Cocoa backend gives a trackpad's travel
-  times 0.1, so ten pixels of finger travel is a unit, and 10 points a
-  unit is about a point a point -- as macOS's own lists move. At 48 points
-  a unit, a trackpad scrolled about five times too fast. The platform sorts
-  each GLFW event as it comes (`platform.scroll_is_precise`): a whole number
-  of notches (1, -1, 2) is a wheel's, and anything with a fraction, or
-  under one, is precise. A frame with both moves by each at its own rate.
-  The constants are `menu.SCROLL_WHEEL` and `menu.SCROLL_PRECISE` in
-  `src/ae3d/menu/module.ae`, and nobody has yet felt the 10 on every
-  trackpad: tune it there, or per list with `precise_step`. A Windows mouse
-  with a high-resolution wheel gives fractions of a notch too, and is read
-  as precise.
+- **A trackpad.** The platform sorts each GLFW scroll event as it comes
+  (`platform.scroll_is_precise`): a whole number of notches (1, -1, 2) is
+  a wheel's; anything with a fraction, or under one, is precise scrolling
+  -- a trackpad, a Magic Mouse, a wheel that spins free. A list moves
+  `wheel_precise_step` points a precise unit (`menu.SCROLL_PRECISE`), 48 as
+  a notch unless set, so by default a trackpad scrolls exactly as before.
+  That default is untuned: tried by hand on a Mac and felt fine at it.
+  GLFW's Cocoa backend gives a trackpad's travel times 0.1, so 10 would be
+  a point a point of finger travel, if a game wants that. A frame with both
+  moves by each at its own rate, and glides. A Windows mouse with a
+  high-resolution wheel gives fractions of a notch too, and is read as
+  precise.
 - **Sideways.** The platform keeps the sideways scroll as well
   (`platform.scroll_delta_x`, `input.scroll_x`, `input.raw_scroll_x`); a
   list scrolls down and up only, and leaves it to the game.
@@ -184,7 +181,7 @@ height changes.
 | `scroll_list(m, anchor, x, y, w, h) -> *Scroll` | a list, one widget of `m` |
 | `scroll_panel(m) -> *Scroll` | `m`'s panel scrolls its widgets |
 | `list_widget(list)`, `list_scroll(m, id)`, `panel_scroll(m)` | between a list and its widget |
-| `rows`, `row`, `row_height`, `gap`, `draw_rows`, `scrollbar`, `friction`, `bounce`, `spring`, `smooth`, `wheel_step`, `precise_step`, `start_row` | its settings, in the block or as plain calls |
+| `rows`, `row`, `row_height`, `gap`, `draw_rows`, `scrollbar`, `friction`, `bounce`, `spring`, `smooth`, `wheel_step`, `wheel_precise_step`, `start_row` | its settings, in the block or as plain calls |
 | `selected`, `set_selected`, `picked`, `row_count`, `set_row_count`, `row_top`, `row_size`, `row_label` | the rows |
 | `scroll_offset`, `scroll_max`, `scroll_view`, `scroll_content`, `scroll_velocity`, `scrolling`, `scroll_held` | where it is and how it moves |
 | `scroll_to(s, points, animate)`, `scroll_by(s, points, animate)`, `scroll_into_view(list, row)` | sending it somewhere |
@@ -227,7 +224,7 @@ cursor, key and pad events, at 60 steps a second, at UI scales 1 and 2:
 |---|---|
 | 100 rows of 20 in a view of 160 | content 2000, scrolls 0 to 1840; a notch 48; 5 notches up stop at 0, 100 down at 1840 |
 | A smooth notch | `48 - 48 e^(-14/60)` after a step, by the formula; two notches settle on 96 exactly |
-| A trackpad swipe of 70 pixels (ten events, GLFW's 0.1 a pixel) | every event read as precise; 70 points at once, no glide (not 336); an event a frame, the list where the fingers are each frame; notches -1, -1, -2 read as a wheel's and glide to 192; a notch and half a unit in one frame 53; `precise_step(20)` 30 for 15 pixels; sideways read, blocked from the game, moves no list |
+| A trackpad swipe of 70 pixels (ten events, GLFW's 0.1 a pixel) | every event read as precise; by default 336 points, as seven notches; notches -1, -1, -2 read as a wheel's and glide to 192; with `wheel_precise_step(10)` the swipe is 70, a notch and half a unit in one frame 53; sideways read, blocked from the game, moves no list |
 | A drag of 60 points over 6 frames | moves 60; let go, about 530 points a second; a step moves `v t` and slows by `e^(-2.5 t)` exactly; stops; the same run again is the same to the bit |
 | A tap on a flung list | stops it, picks nothing |
 | Pulled 100 points past the top | under 40; springs back to exactly 0, never past it |
