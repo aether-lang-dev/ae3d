@@ -267,6 +267,7 @@ docs/         the documentation, docs/images/ its pictures
 [Wakes](docs/wakes.md) ·
 [Ribbons](docs/ribbons.md) ·
 [The game's clock](docs/time.md) ·
+[Taps shorter than a frame](docs/input-latching.md) ·
 [View-model](docs/viewmodel.md) ·
 [Sky palette](docs/sky-palette.md) ·
 [Networking](docs/networking.md) ·

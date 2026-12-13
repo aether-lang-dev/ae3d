@@ -23,6 +23,15 @@
 // channel (`input.set`), a replay. An injected key is down until it is
 // released, on top of whatever the keyboard says.
 //
+// A tap shorter than a frame still counts (docs/input-latching.md): the
+// window counts every press and release between two polls, and a key that
+// went down since the last poll reads down at this one even if it is up
+// again -- pressed this frame, released the next, as if held a frame. A
+// second tap in the same frame is counted (`press_count`), and a held key
+// let go and pressed again inside one frame is released and pressed then.
+// The menus' raw reads are latched the same way, so a click shorter than a
+// frame clicks. A gamepad is polled, not called back, and is read as it is.
+//
 // Typed text (#484) is the characters the system made of the keys -- a
 // shifted letter, a layout's own, an accent -- as code points, this frame's
 // (`typed_count`, `typed_char`), what a text field takes; `inject_text`
@@ -44,8 +53,9 @@ exports (
     PAD_LEFT_X, PAD_LEFT_Y, PAD_RIGHT_X, PAD_RIGHT_Y, PAD_LEFT_TRIGGER, PAD_RIGHT_TRIGGER, from_glfw,
     MOUSE_X, MOUSE_Y,
     input_new, input_free, input_set_window, input_set_deadzone,
-    bind_key, bind_mouse, bind_button, bind_axis, bind_pad_axis, bind_mouse_axis, unbind,
-    poll, poll_frame, set_driver, held, pressed, released, axis, mouse_x, mouse_y, mouse_dx, mouse_dy, scroll, scroll_x, scroll_precise, mouse_frame_x, mouse_frame_y,
+    bind_key, unbind_key, KEY_LIMIT, bind_mouse, bind_button, bind_axis, bind_pad_axis, bind_mouse_axis, unbind,
+    poll, poll_frame, set_driver, held, pressed, released, press_count, axis,
+    raw_key_presses, raw_mouse_presses, mouse_x, mouse_y, mouse_dx, mouse_dy, scroll, scroll_x, scroll_precise, mouse_frame_x, mouse_frame_y,
     gamepad_present, action_count, action_at, action_named,
     inject_key, inject_mouse, inject_button, inject_pad_axis, inject_cursor, inject_scroll, inject_scroll_precise, inject_scroll_x, inject_clear,
     inject_text, typed_count, typed_char, raw_typed_count, raw_typed_char,
@@ -54,6 +64,8 @@ exports (
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(dst: ptr, value: int, n: long) -> ptr
 
 // GLFW's gamepad buttons and axes, by their names.
 const PAD_A = 0
@@ -109,6 +121,10 @@ struct Action {
     down: bool
     was_down: bool
     value: float
+    // Its keys' and mouse buttons' presses and releases in the frame polled,
+    // taps between two polls among them.
+    presses: int
+    releases: int
 }
 
 struct Input {
@@ -155,13 +171,24 @@ struct Input {
     // so what it injects is this frame's, not the next one's.
     driver: fn(ptr, *Input, float)
     driver_context: ptr
+    // Presses and releases of the keys and mouse buttons, injected since the
+    // last poll (int[EDGE_CODES] each), and the injected ones of the frame
+    // polled: an injected key put down and up again before a poll is a tap.
+    pending_presses: ptr
+    pending_releases: ptr
+    frame_presses: ptr
+    frame_releases: ptr
 }
 
 const TYPED_MAX = 64
 
 const KEY_CODES = 512
+// Key codes run from 0 to below this (GLFW's go to 348).
+const KEY_LIMIT = KEY_CODES
 const MOUSE_CODES = 8
 const SLOTS = 8
+// Keys, then the mouse's buttons, as the platform counts their edges.
+const EDGE_CODES = KEY_CODES + MOUSE_CODES
 
 input_new(window: @keep ptr) -> *Input {
     i = heap.new(Input)
@@ -177,6 +204,10 @@ input_new(window: @keep ptr) -> *Input {
     i.injected_axis_set = calloc(PAD_AXES, 4)
     i.typed = calloc(TYPED_MAX, 4)
     i.pending_typed = calloc(TYPED_MAX, 4)
+    i.pending_presses = calloc(EDGE_CODES, 4)
+    i.pending_releases = calloc(EDGE_CODES, 4)
+    i.frame_presses = calloc(EDGE_CODES, 4)
+    i.frame_releases = calloc(EDGE_CODES, 4)
     return i
 }
 
@@ -196,6 +227,10 @@ input_free(i: *Input) {
     free(i.injected_axis_set)
     free(i.typed)
     free(i.pending_typed)
+    free(i.pending_presses)
+    free(i.pending_releases)
+    free(i.frame_presses)
+    free(i.frame_releases)
     heap.free(i)
 }
 
@@ -270,6 +305,31 @@ bind_key(i: *Input, name: string, key: int) {
     a.key_count = add_code(a.keys, a.key_count, key)
 }
 
+// One key taken off the action, its other bindings kept: a rebinding.
+unbind_key(i: *Input, name: string, key: int) {
+    a = action_named(i, name)
+    if a == null { return }
+    a.key_count = drop_code(a.keys, a.key_count, key)
+}
+
+drop_code(codes: ptr, count: int, code: int) -> int {
+    slots = codes as int[]
+    k = 0
+    while k < count {
+        if slots[k] == code {
+            j = k
+            while j + 1 < count {
+                slots[j] = slots[j + 1]
+                j = j + 1
+            }
+            slots[count - 1] = 0
+            return count - 1
+        }
+        k = k + 1
+    }
+    return count
+}
+
 bind_mouse(i: *Input, name: string, button: int) {
     a = action_for(i, name)
     a.mouse_count = add_code(a.mouse_buttons, a.mouse_count, button)
@@ -319,12 +379,15 @@ unbind(i: *Input, name: string) {
 
 gamepad_present(i: *Input) -> bool { return platform.gamepad_present(i.gamepad) }
 
-// What the platform and the injections say about one code.
+// What the platform and the injections say about one code: down now, or
+// pressed since the last poll and let go again (a tap shorter than a frame,
+// latched for the frame).
 key_is_down(i: *Input, key: int) -> bool {
     if key >= 0 && key < KEY_CODES {
         keys = i.injected_keys as int[]
         if keys[key] == 1 { return true }
     }
+    if key_presses(i, key) > 0 { return true }
     if i.window == null { return false }
     return platform.key_down(i.window, key)
 }
@@ -334,8 +397,44 @@ mouse_is_down(i: *Input, button: int) -> bool {
         buttons = i.injected_mouse as int[]
         if buttons[button] == 1 { return true }
     }
+    if mouse_presses(i, button) > 0 { return true }
     if i.window == null { return false }
     return platform.mouse_down(i.window, button)
+}
+
+// A key's presses and releases in the frame polled: the window's and the
+// injected.
+key_presses(i: *Input, key: int) -> int {
+    if key < 0 || key >= KEY_CODES { return 0 }
+    return (i.frame_presses as int[])[key] + platform.key_presses(i.window, key)
+}
+key_releases(i: *Input, key: int) -> int {
+    if key < 0 || key >= KEY_CODES { return 0 }
+    return (i.frame_releases as int[])[key] + platform.key_releases(i.window, key)
+}
+mouse_presses(i: *Input, button: int) -> int {
+    if button < 0 || button >= MOUSE_CODES { return 0 }
+    return (i.frame_presses as int[])[KEY_CODES + button] + platform.mouse_presses(i.window, button)
+}
+mouse_releases(i: *Input, button: int) -> int {
+    if button < 0 || button >= MOUSE_CODES { return 0 }
+    return (i.frame_releases as int[])[KEY_CODES + button] + platform.mouse_releases(i.window, button)
+}
+
+// The edges of `codes` (keys, kind 0, or mouse buttons, kind 1) added up:
+// presses, or releases when `ups`.
+edges_of(i: *Input, codes: ptr, count: int, kind: int, ups: bool) -> int {
+    slots = codes as int[]
+    total = 0
+    k = 0
+    while k < count {
+        if kind == 0 && !ups { total = total + key_presses(i, slots[k]) }
+        if kind == 0 && ups { total = total + key_releases(i, slots[k]) }
+        if kind == 1 && !ups { total = total + mouse_presses(i, slots[k]) }
+        if kind == 1 && ups { total = total + mouse_releases(i, slots[k]) }
+        k = k + 1
+    }
+    return total
 }
 
 button_is_down(i: *Input, button: int) -> bool {
@@ -435,6 +534,13 @@ poll(i: *Input) {
         k = k + 1
     }
     i.pending_typed_n = 0
+    // The presses and releases since the last poll become this frame's: the
+    // window's, and the injected.
+    if i.window != null { platform.edges_take(i.window) }
+    memcpy(i.frame_presses, i.pending_presses, (EDGE_CODES * 4) as long)
+    memcpy(i.frame_releases, i.pending_releases, (EDGE_CODES * 4) as long)
+    memset(i.pending_presses, 0, (EDGE_CODES * 4) as long)
+    memset(i.pending_releases, 0, (EDGE_CODES * 4) as long)
     if i.first {
         i.last_mx = i.mx
         i.last_my = i.my
@@ -468,6 +574,8 @@ poll(i: *Input) {
         }
         a.value = value
         a.down = positive || (a.pad_axis != NONE && value > 0.5)
+        a.presses = edges_of(i, a.keys, a.key_count, 0, false) + edges_of(i, a.mouse_buttons, a.mouse_count, 1, false)
+        a.releases = edges_of(i, a.keys, a.key_count, 0, true) + edges_of(i, a.mouse_buttons, a.mouse_count, 1, true)
         k = k + 1
     }
 }
@@ -481,16 +589,38 @@ held(i: *Input, name: string) -> bool {
     return a.down
 }
 
+// Went down this frame: down now and not at the last poll, or -- held
+// then -- let go and pressed again between the two.
 pressed(i: *Input, name: string) -> bool {
     a = action_named(i, name)
     if a == null || i.is_blocked { return false }
-    return a.down && !a.was_down
+    return action_pressed(a)
 }
 
+action_pressed(a: *Action) -> bool {
+    if a.down && !a.was_down { return true }
+    return a.down && a.was_down && a.presses > 0 && a.releases > 0
+}
+
+// Went up this frame: up now and down at the last poll, or let go and
+// pressed again between the two. A tap inside one frame is pressed that
+// frame and released the next.
 released(i: *Input, name: string) -> bool {
     a = action_named(i, name)
     if a == null || i.is_blocked { return false }
-    return !a.down && a.was_down
+    if !a.down && a.was_down { return true }
+    return a.down && a.was_down && a.presses > 0 && a.releases > 0
+}
+
+// How many times the action went down this frame: 2 for a double tap
+// inside one frame, 1 for an ordinary press (a gamepad's included), 0 for
+// none.
+press_count(i: *Input, name: string) -> int {
+    a = action_named(i, name)
+    if a == null || i.is_blocked { return 0 }
+    if a.presses > 0 { return a.presses }
+    if action_pressed(a) { return 1 }
+    return 0
 }
 
 axis(i: *Input, name: string) -> float {
@@ -548,6 +678,10 @@ raw_typed_char(i: *Input, k: int) -> int {
 
 raw_key(i: *Input, key: int) -> bool { return key_is_down(i, key) }
 raw_mouse(i: *Input, button: int) -> bool { return mouse_is_down(i, button) }
+// A key's or a mouse button's presses in the frame polled, under the block:
+// a double click inside one frame is 2.
+raw_key_presses(i: *Input, key: int) -> int { return key_presses(i, key) }
+raw_mouse_presses(i: *Input, button: int) -> int { return mouse_presses(i, button) }
 raw_button(i: *Input, button: int) -> bool { return button_is_down(i, button) }
 // The wheel's notches this frame, under the block: what a menu's lists
 // scroll by (docs/menu-scroll.md).
@@ -605,20 +739,30 @@ frame_scale(i: *Input, across: bool) -> float {
 
 // Injection: what a test, a replay or an agent presses. Held until
 // released; read at the next poll like a real key.
+// A change counts as a press or a release at the next poll, as the
+// window's do: down and up again before it is a tap.
 inject_key(i: *Input, key: int, down: bool) {
     if key < 0 || key >= KEY_CODES { return }
-    flag = 0
-    if down { flag = 1 }
-    keys = i.injected_keys as int[]
-    keys[key] = flag
+    inject_level(i, i.injected_keys, key, key, down)
 }
 
 inject_mouse(i: *Input, button: int, down: bool) {
     if button < 0 || button >= MOUSE_CODES { return }
+    inject_level(i, i.injected_mouse, button, KEY_CODES + button, down)
+}
+
+inject_level(i: *Input, levels: ptr, index: int, code: int, down: bool) {
     flag = 0
     if down { flag = 1 }
-    buttons = i.injected_mouse as int[]
-    buttons[button] = flag
+    cells = levels as int[]
+    if cells[index] != flag {
+        if down {
+            (i.pending_presses as int[])[code] = (i.pending_presses as int[])[code] + 1
+        } else {
+            (i.pending_releases as int[])[code] = (i.pending_releases as int[])[code] + 1
+        }
+    }
+    cells[index] = flag
 }
 
 inject_button(i: *Input, button: int, down: bool) {
@@ -676,6 +820,8 @@ inject_clear(i: *Input) {
     i.scroll_pending_x = 0.0
     i.scroll_pending_precise = 0.0
     i.pending_typed_n = 0
+    memset(i.pending_presses, 0, (EDGE_CODES * 4) as long)
+    memset(i.pending_releases, 0, (EDGE_CODES * 4) as long)
     keys = i.injected_keys as int[]
     k = 0
     while k < KEY_CODES { keys[k] = 0 ; k = k + 1 }
