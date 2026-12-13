@@ -1,0 +1,583 @@
+// ae3d.viewmodel -- what a first-person view holds (docs/viewmodel.md): the
+// hands, a tool, a weapon, a lantern or a fishing rod, drawn in front of the
+// world on its own lens and carried by the camera with the motion of a
+// body behind it.
+//
+//     vm = viewmodel.viewmodel(e) {
+//         lens(70.0, 0.02)                   // its own field of view and near plane
+//         hold(lantern)                      // models placed in the eye's frame:
+//         hold(hand)                         //   x right, y up, -z ahead
+//         sway(1.0, 6.0)                     // lags a turn, at most 6 degrees
+//         bob(0.012, 0.75)                   // 12 mm a step, 75 cm strides
+//         dip(0.02)                          // a landing pushes it down
+//         pose("hip", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+//         pose("raised", 0.0, 0.06, 0.05, 10.0, 0.0, 0.0)
+//     }
+//     viewmodel.viewmodel_go(vm, "raised", 0.25)   // eased there over a quarter second
+//     viewmodel.viewmodel_kick(vm, 0.03, 4.0)      // a recoil: 3 cm back, 4 degrees up
+//
+// What it is made of:
+//   - the foreground (core.model_set_foreground): every model held is drawn
+//     in the front of the depth range, on the camera's foreground lens
+//     (core.camera_set_foreground_lens), on both renderers, so it never
+//     goes into a wall the eye stands against and keeps its shape whatever
+//     the world's field of view; lit by the scene's lights and shadowed by
+//     what stands between them and where it is;
+//   - a rig: a model nobody draws, put each frame at the eye and turned as
+//     the camera is, the held models its children (core.model_set_parent).
+//     A skinned figure's arms are held by holding its root (the joints
+//     follow it) and its mesh; its clips play as any figure's do
+//     (ae3d.anim, ae3d.animator), the rig carrying the whole;
+//   - the motion, all of it offsets of the rig in the eye's frame, from what
+//     the camera did since the frame before and nothing else, so whatever
+//     moves the camera -- the fly camera, a character, a path -- moves it:
+//       sway   the rig's turn lags the camera's, as a held weight lags the
+//              hand turning it: followed at `follow` per second (a steady
+//              turn of w radians a second lags w / follow, at any frame
+//              rate), at most `most` degrees behind, `amount` of it kept;
+//       bob    the eye's speed over the ground walks it: down once a step,
+//              across once a stride, faded in by the speed up to a walk;
+//       drift  the eye's motion leaves it behind a little, eased;
+//       dip    a landing -- the eye falling, then stopped -- pushes it down
+//              on a spring, by the speed it landed at;
+//       kick   a recoil, on a stiffer spring (viewmodel_kick);
+//     the springs stepped exactly, so a frame rate changes none of it;
+//       poses  named places for it, eased between (viewmodel_go): at the
+//              hip, raised to the eye, lowered to run.
+//
+// The rig is placed in the pose phase, after every update has moved the
+// camera, so it is where the camera is on the frame it is drawn
+// (viewmodel_place does the same by hand, for a program that runs its own
+// loop or a test).
+import std.heap
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+
+exports (
+    ViewModel, viewmodel, viewmodel_new, viewmodel_attach, viewmodel_free, viewmodel_place,
+    hold, lens, sway, follow, bob, drift, dip, pose,
+    viewmodel_go, viewmodel_pose_now, viewmodel_kick, viewmodel_land, viewmodel_set_visible,
+    viewmodel_rig, viewmodel_held, viewmodel_sway_degrees, viewmodel_bob_offset, viewmodel_dip_offset,
+    viewmodel_offset, viewmodel_reset,
+    SWAY_FOLLOW, SWAY_MOST, BOB_STRIDE, BOB_FULL, DIP_MOST, LANDING_FALL
+)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+extern sqrt(x: float) -> float
+extern acos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const PI = 3.14159265358979
+
+// How fast the sway catches up with a turn, per second, and the most it
+// lags, degrees: a turn at 90 degrees a second lags 9 behind, held to 6.
+const SWAY_FOLLOW = 10.0
+const SWAY_MOST = 6.0
+// A walk's stride, metres a step, and the ground speed the bob is whole
+// at, metres a second.
+const BOB_STRIDE = 0.75
+const BOB_FULL = 1.6
+// The most a landing pushes it down, metres; and the speed a fall must
+// reach, metres a second, before stopping reads as a landing (a stair is
+// not one).
+const DIP_MOST = 0.08
+const LANDING_FALL = 2.0
+// A move of the eye this far in a frame is a cut, not a motion: nothing
+// sways, bobs or lands from it.
+const CUT = 3.0
+// The springs: the landing's (12 rad/s, a little under critical, so it
+// settles with a hint of a bounce) and the recoil's (28 rad/s: back in
+// about a fifth of a second).
+const DIP_RATE = 12.0
+const DIP_DAMPING = 0.7
+const KICK_RATE = 28.0
+const KICK_DAMPING = 0.8
+
+// A damped spring's place and speed, stepped exactly (spring_step).
+struct Spring {
+    x: float
+    v: float
+}
+
+struct Pose {
+    name: string
+    position: Vec3
+    turn: Vec3                     // pitch, yaw, roll, radians
+}
+
+struct ViewModel {
+    engine: ptr
+    rig: *Model
+    held: ptr                      // the models held (*Model)
+    poses: ptr                     // *Pose
+    visible: bool
+    fov: float
+    near: float
+
+    sway_amount: float
+    sway_follow: float
+    sway_most: float               // radians
+    bob_amount: float
+    bob_stride: float
+    drift_amount: float            // seconds of the eye's speed it trails by
+    drift_most: float
+    dip_amount: float              // seconds: metres down per m/s landed
+
+    // What the camera was.
+    seen: bool
+    last_eye: Vec3
+    last_turn: Quat                // the camera's turn the frame before
+    behind: Quat                   // how far the followed turn is behind it, in the eye's frame
+    fall: float                    // the eye's vertical speed last frame
+    // The motion's state.
+    bob_phase: float
+    bob_weight: float
+    trail: Vec3                    // the eye's eased velocity in its frame
+    dip: Spring                    // metres down
+    kick: Spring                   // the recoil's push back toward the eye, metres
+    kick_turn: Spring              // and its turn up, radians
+    // The pose: from `from` toward `to`, `t` of the way, over `seconds`.
+    from_pos: Vec3
+    from_turn: Vec3
+    to_pos: Vec3
+    to_turn: Vec3
+    pose_t: float
+    pose_seconds: float
+    pose_name: string
+    // The offsets last placed, for a program to read.
+    offset: Vec3
+    sway_turn: Quat
+}
+
+// --- making one ----------------------------------------------------------------------
+
+// A view-model of its own, not attached to an engine: placed by
+// viewmodel_place.
+viewmodel_new() -> *ViewModel {
+    v = heap.new(ViewModel)
+    v.rig = core.model_new()
+    core.model_set_name(v.rig, "viewmodel")
+    v.rig.visible = false
+    v.held = list.new()
+    v.poses = list.new()
+    v.visible = true
+    v.sway_amount = 1.0
+    v.sway_follow = SWAY_FOLLOW
+    v.sway_most = SWAY_MOST * PI / 180.0
+    v.bob_amount = 0.012
+    v.bob_stride = BOB_STRIDE
+    v.drift_amount = 0.02
+    v.drift_most = 0.04
+    v.dip_amount = 0.02
+    v.last_turn = core.quat_ident()
+    v.behind = core.quat_ident()
+    v.sway_turn = core.quat_ident()
+    v.pose_t = 1.0
+    v.pose_seconds = 0.0
+    v.pose_name = ""
+    return v
+}
+
+// A view-model attached to the engine `e`: placed at its camera every
+// frame, its held models added to the engine (engine_add_model) as they
+// are held. The trailing block's setters fill it.
+viewmodel(e: *Engine) -> *ViewModel {
+    v = viewmodel_new()
+    viewmodel_attach(v, e)
+    return v
+}
+
+viewmodel_attach(v: *ViewModel, e: *Engine) {
+    if v == null || e == null || v.engine != null { return }
+    v.engine = e as ptr
+    b = engine.behaviour_new("viewmodel", v as ptr)
+    b.pose = placed_by_engine as fn(ptr, *Engine)
+    engine.engine_add_behaviour(e, b)
+    core.camera_set_foreground_lens(engine.engine_camera(e), v.fov, v.near)
+    i = 0
+    while i < list.size(v.held) {
+        engine.engine_add_model(e, list.get_raw(v.held, i) as *Model)
+        i = i + 1
+    }
+}
+
+placed_by_engine(state: ptr, e: *Engine) {
+    v = state as *ViewModel
+    viewmodel_place(v, engine.engine_camera(e), engine.engine_delta_time(e))
+}
+
+// The view-model let go: its held models taken off the rig and out of the
+// foreground (the program's still, to free), its rig freed. Attached, it is
+// taken out of the engine's behaviours with it (engine_remove_behaviour)
+// by the caller first.
+viewmodel_free(v: *ViewModel) {
+    if v == null { return }
+    i = 0
+    while i < list.size(v.held) {
+        m = list.get_raw(v.held, i) as *Model
+        if core.model_parent(m) == v.rig { core.model_set_parent(m, null) }
+        core.model_set_foreground(m, false)
+        i = i + 1
+    }
+    list.free(v.held)
+    i = 0
+    while i < list.size(v.poses) {
+        heap.free(list.get_raw(v.poses, i))
+        i = i + 1
+    }
+    list.free(v.poses)
+    core.model_free(v.rig)
+    heap.free(v)
+}
+
+// ── Settings: in the block, or called with the view-model first ──────────
+
+// A model held: drawn in the foreground, and put on the rig unless it hangs
+// off another model already (a part of something held: a hand on the
+// arm), its position and turn its own in the eye's frame -- x right, y up,
+// -z ahead, metres. A skinned mesh is carried by its joints and is not put
+// on the rig: hold its root joint (which is) and it. Added to the engine
+// where the view-model has one.
+hold(_ctx: ptr, m: *Model) {
+    v = _ctx as *ViewModel
+    if v == null || m == null { return }
+    core.model_set_foreground(m, true)
+    // A skinned mesh is where its joints put it: its root joint is held.
+    if core.model_parent(m) == null && m.skeleton == null { core.model_set_parent(m, v.rig) }
+    m.visible = v.visible && m.visible
+    list.add_raw(v.held, m as ptr)
+    if v.engine != null { engine.engine_add_model(v.engine as *Engine, m) }
+}
+
+// Its own lens: `fov_degrees` the vertical field of view it is drawn at and
+// `near` its near plane in metres, 0 either for the camera's.
+lens(_ctx: ptr, fov_degrees: float, near: float) {
+    v = _ctx as *ViewModel
+    v.fov = fov_degrees
+    v.near = near
+    if v.engine != null { core.camera_set_foreground_lens(engine.engine_camera(v.engine as *Engine), fov_degrees, near) }
+}
+
+// How much of the turn's lag it keeps (0 none, 1 all) and the most it lags,
+// degrees.
+sway(_ctx: ptr, amount: float, most_degrees: float) {
+    v = _ctx as *ViewModel
+    v.sway_amount = clampf(amount, 0.0, 2.0)
+    v.sway_most = clampf(most_degrees, 0.0, 90.0) * PI / 180.0
+}
+
+// How fast the sway catches up, per second (SWAY_FOLLOW): a turn of w
+// radians a second lags w / follow.
+follow(_ctx: ptr, per_second: float) {
+    v = _ctx as *ViewModel
+    if per_second > 0.0 { v.sway_follow = per_second }
+}
+
+// The bob: `metres` down at each step at a walk and more, half that across;
+// `stride` metres a step.
+bob(_ctx: ptr, metres: float, stride: float) {
+    v = _ctx as *ViewModel
+    v.bob_amount = clampf(metres, 0.0, 0.2)
+    if stride > 0.0 { v.bob_stride = stride }
+}
+
+// The drift: it trails the eye's motion by `seconds` of it, at most `most`
+// metres.
+drift(_ctx: ptr, seconds: float, most: float) {
+    v = _ctx as *ViewModel
+    v.drift_amount = clampf(seconds, 0.0, 1.0)
+    v.drift_most = clampf(most, 0.0, 0.5)
+}
+
+// The landing: pushed down about `seconds` times the speed landed at
+// (0.02: 8 cm from a 4 m/s landing), at most DIP_MOST.
+dip(_ctx: ptr, seconds: float) {
+    v = _ctx as *ViewModel
+    v.dip_amount = clampf(seconds, 0.0, 0.2)
+}
+
+// A named place for it: the rig moved (x, y, z) metres in the eye's frame
+// and turned `pitch`, `yaw` and `roll` degrees. The first pose named is
+// where it starts.
+pose(_ctx: ptr, name: string, x: float, y: float, z: float, pitch: float, yaw: float, roll: float) {
+    v = _ctx as *ViewModel
+    p = pose_named(v, name)
+    if p == null {
+        p = heap.new(Pose)
+        p.name = string.copy(name)
+        list.add_raw(v.poses, p as ptr)
+    }
+    p.position = core.vec3(x, y, z)
+    k = PI / 180.0
+    p.turn = core.vec3(pitch * k, yaw * k, roll * k)
+    if list.size(v.poses) == 1 {
+        v.from_pos = p.position
+        v.from_turn = p.turn
+        v.to_pos = p.position
+        v.to_turn = p.turn
+        v.pose_t = 1.0
+        v.pose_name = p.name
+    }
+}
+
+pose_named(v: *ViewModel, name: string) -> *Pose {
+    i = 0
+    while i < list.size(v.poses) {
+        p = list.get_raw(v.poses, i) as *Pose
+        if string.equals(p.name, name) == 1 { return p }
+        i = i + 1
+    }
+    return null
+}
+
+// ── While it runs ──────────────────────────────────────────────────────
+
+// Eased to the pose `name` over `seconds` (0 at once), from wherever it is.
+// False for a pose not named.
+viewmodel_go(v: *ViewModel, name: string, seconds: float) -> bool {
+    p = pose_named(v, name)
+    if p == null { return false }
+    s = smooth(v.pose_t)
+    v.from_pos = core.v3_lerp(v.from_pos, v.to_pos, s)
+    v.from_turn = core.v3_lerp(v.from_turn, v.to_turn, s)
+    v.to_pos = p.position
+    v.to_turn = p.turn
+    v.pose_name = p.name
+    v.pose_seconds = seconds
+    v.pose_t = 0.0
+    if seconds <= 0.0 { v.pose_t = 1.0 }
+    return true
+}
+
+// The pose it is going to, or at.
+viewmodel_pose_now(v: *ViewModel) -> string { return v.pose_name }
+
+// A recoil: pushed `back` metres toward the eye and turned `up_degrees` up,
+// on a stiff spring that has it back in about a fifth of a second.
+viewmodel_kick(v: *ViewModel, back: float, up_degrees: float) {
+    push = 1.0 / peak_of(KICK_RATE, KICK_DAMPING)
+    v.kick.v = v.kick.v + back * push
+    v.kick_turn.v = v.kick_turn.v + up_degrees * PI / 180.0 * push
+}
+
+// A landing at `speed` metres a second, as the eye stopping a fall gives
+// one: for a program that knows better (a character's controller).
+viewmodel_land(v: *ViewModel, speed: float) {
+    if speed <= 0.0 { return }
+    depth = clampf(v.dip_amount * speed, 0.0, DIP_MOST)
+    v.dip.v = v.dip.v + depth / peak_of(DIP_RATE, DIP_DAMPING)
+}
+
+// Every held model shown or hidden (a weapon put away).
+viewmodel_set_visible(v: *ViewModel, on: bool) {
+    v.visible = on
+    i = 0
+    while i < list.size(v.held) {
+        (list.get_raw(v.held, i) as *Model).visible = on
+        i = i + 1
+    }
+}
+
+viewmodel_rig(v: *ViewModel) -> *Model { return v.rig }
+viewmodel_held(v: *ViewModel) -> int { return list.size(v.held) }
+
+// The motion as last placed: the sway's lag in degrees, the bob's and the
+// dip's offsets and the whole offset of the rig in the eye's frame, metres.
+viewmodel_sway_degrees(v: *ViewModel) -> float { return angle_of(v.sway_turn) * 180.0 / PI }
+
+viewmodel_bob_offset(v: *ViewModel) -> Vec3 { return bob_now(v) }
+viewmodel_dip_offset(v: *ViewModel) -> float { return v.dip.x }
+viewmodel_offset(v: *ViewModel) -> Vec3 { return v.offset }
+
+// The motion stopped where it is: no sway, bob, dip, kick or drift; the
+// pose kept. For a cut of the camera the program makes on purpose.
+viewmodel_reset(v: *ViewModel) {
+    v.seen = false
+    v.bob_weight = 0.0
+    v.bob_phase = 0.0
+    v.trail = core.vec3(0.0, 0.0, 0.0)
+    v.dip = Spring { x: 0.0, v: 0.0 }
+    v.kick = Spring { x: 0.0, v: 0.0 }
+    v.kick_turn = Spring { x: 0.0, v: 0.0 }
+}
+
+// --- placing it ----------------------------------------------------------------------
+
+// The camera's turn, as the view is built (core.camera_view): its columns
+// right, up and back.
+camera_turn(cam: *Camera) -> Quat {
+    f = core.v3_normalize(cam.front)
+    r = core.v3_normalize(core.v3_cross(f, core.v3_normalize(cam.up)))
+    u = core.v3_cross(r, f)
+    return core.quat_from_axes(r, u, core.vec3(0.0 - f.x, 0.0 - f.y, 0.0 - f.z))
+}
+
+// The rig put at the camera `cam`, `delta` seconds after the last time:
+// the motion stepped from what the camera did since, then the rig placed.
+// The first time (or after a cut) there is no motion.
+viewmodel_place(v: *ViewModel, cam: *Camera, delta: float) {
+    if v == null || cam == null { return }
+    eye = cam.position
+    turn = camera_turn(cam)
+    dt = delta
+    if dt < 0.0 { dt = 0.0 }
+    if dt > 0.1 { dt = 0.1 }
+    moved = core.v3_sub(eye, v.last_eye)
+    if v.seen && core.v3_len(moved) > CUT { v.seen = false }
+    if !v.seen {
+        v.seen = true
+        v.last_turn = turn
+        v.behind = core.quat_ident()
+        v.last_eye = eye
+        v.fall = 0.0
+        v.trail = core.vec3(0.0, 0.0, 0.0)
+        moved = core.vec3(0.0, 0.0, 0.0)
+    }
+    if dt > 0.0 {
+        step_sway(v, turn, dt)
+        step_walk(v, turn, moved, dt)
+        step_springs(v, dt)
+        if v.pose_t < 1.0 {
+            if v.pose_seconds <= 0.0 {
+                v.pose_t = 1.0
+            } else {
+                v.pose_t = clampf(v.pose_t + dt / v.pose_seconds, 0.0, 1.0)
+            }
+        }
+    }
+    v.last_eye = eye
+    v.last_turn = turn
+
+    // The sway: `amount` of the lag between the camera's turn and the turn
+    // followed, in the eye's frame.
+    v.sway_turn = core.quat_slerp(core.quat_ident(), v.behind, v.sway_amount)
+
+    s = smooth(v.pose_t)
+    pose_pos = core.v3_lerp(v.from_pos, v.to_pos, s)
+    pose_turn = core.v3_lerp(v.from_turn, v.to_turn, s)
+    kick_turn = core.quat_rotate(v.kick_turn.x, core.vec3(1.0, 0.0, 0.0))
+    local_turn = core.quat_mul(core.quat_mul(v.sway_turn, core.quat_from_euler(pose_turn.x, pose_turn.y, pose_turn.z)), kick_turn)
+
+    // The pose swings about the eye with the sway; the walk's offsets are
+    // the eye's frame's own.
+    swung = core.quat_apply(v.sway_turn, pose_pos)
+    trail = core.v3_mul(v.trail, 0.0 - v.drift_amount)
+    trail = clamp_len(trail, v.drift_most)
+    offset = core.v3_add(core.v3_add(core.v3_add(swung, bob_now(v)), trail),
+                         core.vec3(0.0, 0.0 - v.dip.x, v.kick.x))
+    v.offset = offset
+    at = core.v3_add(eye, core.quat_apply(turn, offset))
+    core.model_set_position(v.rig, at.x, at.y, at.z)
+    core.model_set_rotation(v.rig, core.quat_normalize(core.quat_mul(turn, local_turn)))
+    core.model_sync_transform(v.rig)
+}
+
+// The followed turn eased toward the camera's, at most the most behind:
+// lag' = turn rate - follow * lag, stepped exactly for a turn at a steady
+// rate through the frame, so a steady turn of w lags w / follow at any
+// frame rate. The frame's turn in the eye's frame is what the lag gains;
+// the lag fades by e^(-follow dt).
+step_sway(v: *ViewModel, turn: Quat, dt: float) {
+    fade = exp(0.0 - v.sway_follow * dt)
+    gain = (1.0 - fade) / (v.sway_follow * dt)
+    turned = shortest(core.quat_mul(core.quat_conjugate(turn), v.last_turn))
+    v.behind = shortest(core.quat_normalize(core.quat_mul(core.quat_slerp(core.quat_ident(), turned, gain),
+                                                          core.quat_slerp(core.quat_ident(), v.behind, fade))))
+    angle = angle_of(v.behind)
+    if angle > v.sway_most && angle > 0.0 {
+        // Held at the most behind.
+        v.behind = core.quat_slerp(core.quat_ident(), v.behind, v.sway_most / angle)
+    }
+}
+
+// The same turn with w not negative: the short way round.
+shortest(q: Quat) -> Quat {
+    if q.w >= 0.0 { return q }
+    return core.quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, 0.0 - q.w)
+}
+
+angle_of(q: Quat) -> float {
+    w = q.w
+    if w < 0.0 { w = 0.0 - w }
+    if w > 1.0 { w = 1.0 }
+    return 2.0 * acos(w)
+}
+
+// The bob from the eye's speed over the ground, the drift from its motion,
+// the landing from its fall.
+step_walk(v: *ViewModel, turn: Quat, moved: Vec3, dt: float) {
+    ground = sqrt(moved.x * moved.x + moved.z * moved.z) / dt
+    want = clampf(ground / BOB_FULL, 0.0, 1.0)
+    v.bob_weight = v.bob_weight + (want - v.bob_weight) * (1.0 - exp(0.0 - 6.0 * dt))
+    // Half a turn of the phase a step: down once a step, across once a stride.
+    v.bob_phase = v.bob_phase + PI * ground * dt / v.bob_stride
+    if v.bob_phase > 2.0 * PI * 64.0 { v.bob_phase = v.bob_phase - 2.0 * PI * 64.0 }
+
+    velocity = core.v3_mul(moved, 1.0 / dt)
+    local = core.quat_apply(core.quat_conjugate(turn), velocity)
+    v.trail = core.v3_lerp(v.trail, local, 1.0 - exp(0.0 - 8.0 * dt))
+
+    falling = moved.y / dt
+    if v.fall < 0.0 - LANDING_FALL && falling > v.fall * 0.3 {
+        viewmodel_land(v, 0.0 - v.fall)
+    }
+    v.fall = falling
+}
+
+// The dip and the kick, each a damped spring back to rest.
+step_springs(v: *ViewModel, dt: float) {
+    spring_step(&v.dip, DIP_RATE, DIP_DAMPING, dt)
+    spring_step(&v.kick, KICK_RATE, KICK_DAMPING, dt)
+    spring_step(&v.kick_turn, KICK_RATE, KICK_DAMPING, dt)
+}
+
+// A spring of `rate` rad/s and `damping` under 1 stepped `dt` seconds back
+// toward rest, exactly: the same motion whatever the frame rate.
+spring_step(s: *Spring, rate: float, damping: float, dt: float) {
+    a = damping * rate
+    wd = rate * sqrt(1.0 - damping * damping)
+    fade = exp(0.0 - a * dt)
+    c = cos(wd * dt)
+    sn = sin(wd * dt)
+    x0 = s.x
+    v0 = s.v
+    s.x = fade * (x0 * c + (v0 + a * x0) / wd * sn)
+    s.v = fade * (v0 * c - (a * v0 + rate * rate * x0) / wd * sn)
+}
+
+// How far a spring at rest goes when struck to a speed of 1: what a push
+// is divided by for its peak to be the push.
+peak_of(rate: float, damping: float) -> float {
+    a = damping * rate
+    wd = rate * sqrt(1.0 - damping * damping)
+    t = atan2(wd, a) / wd
+    return exp(0.0 - a * t) * sin(wd * t) / wd
+}
+
+bob_now(v: *ViewModel) -> Vec3 {
+    a = v.bob_amount * v.bob_weight
+    s = sin(v.bob_phase)
+    return core.vec3(0.5 * a * s, 0.0 - a * s * s, 0.0)
+}
+
+clamp_len(p: Vec3, most: float) -> Vec3 {
+    l = core.v3_len(p)
+    if l <= most || l <= 0.0 { return p }
+    return core.v3_mul(p, most / l)
+}
+
+clampf(x: float, lo: float, hi: float) -> float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+smooth(t: float) -> float {
+    x = clampf(t, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+}
