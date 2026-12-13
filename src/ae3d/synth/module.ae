@@ -27,6 +27,14 @@
 //         gain(0.4)
 //     }
 //
+//     bell = synth.voice(m, "effects") {
+//         fm(880.0) {                          // FM: sine operators, DX-style
+//             op(1.0, 0.5)                     // the carrier, at 0.5
+//             op(3.5, 4.0) { env(0.0, 0.6, 0.1, 0.3) }   // its index dying away
+//         }
+//         adsr(0.002, 1.5, 0.0, 0.5)
+//     }
+//
 //     synth.set_pitch(engine, rpm / 1000.0)    // every oscillator, glided
 //     synth.set(engine, "tone", 400.0 + rpm * 0.5)
 //     synth.trigger(blip, 0.05)
@@ -41,7 +49,9 @@
 // move the stage written before them: an oscillator's pitch or a filter's
 // cutoff in octaves, a noise's level or a gain by a share. tag() names the
 // stage before it for set(). A voice with an envelope is silent until
-// note_on or trigger; one without plays from its making until stop.
+// note_on or trigger; one without plays from its making until stop -- an
+// ambience, an engine, a bed, which a game wants running -- unless its
+// builder says held(), when it is silent until start().
 //
 // Every parameter set from the game glides: a stage's over `glide` seconds
 // (sample by sample, a one-pole), a voice's level, pitch and pan, a bus's
@@ -77,8 +87,9 @@ exports (
     mixer, mixer_free, bus, master, voice, voice_free, bus_of, voice_count, voice_at,
     // a voice's stages
     osc, sine, saw, square, triangle, noise, white, pink, brown,
+    SynthFm, SynthOp, fm, algorithm, op, env, feedback, detune, retrigger, set_index,
     lowpass, highpass, bandpass, notch, peak, lowshelf, highshelf, lowpass1, highpass1,
-    adsr, gain, drive, clip, fold, lfo, sweep, tag, glide, seed,
+    adsr, gain, drive, clip, fold, lfo, sweep, tag, glide, seed, held,
     // a voice in the world
     at, distances, doppler, air, pan, level,
     // a bus's effects
@@ -113,6 +124,8 @@ const LN2 = 0.6931471805599453
 const CTX_MIXER = 1
 const CTX_BUS = 2
 const CTX_VOICE = 3
+const CTX_FM = 4
+const CTX_OP = 5
 
 // A voice's stages.
 const ST_OSC = 1
@@ -123,6 +136,7 @@ const ST_HIGH1 = 5
 const ST_ADSR = 6
 const ST_GAIN = 7
 const ST_SHAPER = 8
+const ST_FM = 9
 
 // A stage's modulator.
 const MOD_NONE = 0
@@ -390,7 +404,11 @@ stage_free(s: *SynthStage) {
         free(s.lfo)
     }
     if s.ramp != null { free(s.ramp) }
-    if s.unit != null { free(s.unit) }
+    if s.kind == ST_FM {
+        fm_release(s.unit as *SynthFm)
+    } else if s.unit != null {
+        free(s.unit)
+    }
     if s.named { string.free(s.tag) }
     free(s as ptr)
 }
@@ -670,6 +688,8 @@ tag(_ctx: ptr, name: string) {
         return
     }
     s = last_stage(voice_ctx(_ctx))
+    fc = fm_ctx(_ctx)
+    if fc != null { s = fc.stage as *SynthStage }
     if s == null { return }
     if s.named { string.free(s.tag) }
     s.tag = string.copy(name)
@@ -683,11 +703,178 @@ glide(_ctx: ptr, seconds: float) {
     v.glide = seconds
 }
 
+// The voice made stopped: silent, costing nothing, until start() fades it
+// in. (A voice without an envelope otherwise plays from its making.)
+held(_ctx: ptr) {
+    v = voice_ctx(_ctx)
+    if v == null { return }
+    v.on = false
+    v.fade.from = 0.0
+    v.fade.value = 0.0
+    v.fade.target = 0.0
+}
+
 // The voice's noise seed (the stages written after it).
 seed(_ctx: ptr, n: int) {
     v = voice_ctx(_ctx)
     if v == null { return }
     v.seed = n as long
+}
+
+// ── FM (its builder) ──────────────────────────────────────────────────
+
+// An FM source on a voice: what fm() makes and its block's context. Its
+// operators are ae3d.dsp's (DspFm); the stage it is holds the note's
+// frequency (pitched, so set_pitch, lfo and sweep move it) and its level.
+struct SynthFm {
+    kind: int                        // CTX_FM
+    voice: ptr
+    unit: ptr                        // *DspFm
+    restart: bool                    // phases back to 0 at each gate
+    ops: ptr                         // ptr[dsp.FM_OPS] of *SynthOp
+    stage: ptr                       // *SynthStage
+}
+
+// One operator, and its block's context.
+struct SynthOp {
+    kind: int                        // CTX_OP
+    fm: ptr                          // *SynthFm
+    index: int
+}
+
+fm_ctx(ctx: @into ptr) -> *SynthFm {
+    if ctx == null { return null }
+    k = (ctx as int[])[0]
+    if k == CTX_FM { return ctx as *SynthFm }
+    if k == CTX_OP { return (ctx as *SynthOp).fm as *SynthFm }
+    return null
+}
+
+op_ctx(ctx: @into ptr) -> *SynthOp {
+    if ctx == null { return null }
+    if (ctx as int[])[0] != CTX_OP { return null }
+    return ctx as *SynthOp
+}
+
+fm_release(f: *SynthFm) {
+    u = f.unit as *DspFm
+    k = 0
+    while k < u.count {
+        free((f.ops as ptr[])[k])
+        k = k + 1
+    }
+    free(f.ops)
+    dsp.fm_free(u)
+    free(f as ptr)
+}
+
+// An FM source at `hz` (times the voice's pitch): the block after it gives
+// its operators, the first written the first carrier, and its algorithm
+// (dsp.FM_STACK unless algorithm() says). Its level is 1, set_q's to move.
+//
+//     bell = synth.voice(m, "ui") {
+//         fm(440.0) {
+//             op(1.0)                          // the carrier
+//             op(3.5, 4.0) { env(0.0, 1.2, 0.0, 0.4) }   // its index dies away
+//         }
+//         adsr(0.002, 1.5, 0.0, 0.5)
+//     }
+fm(_ctx: @keep ptr, hz: float) -> *SynthFm {
+    v = voice_ctx(_ctx)
+    if v == null { return null }
+    s = add_stage(v, ST_FM, dsp.FM_STACK, hz, 1.0, 0.0)
+    if s == null { return null }
+    f = heap.new(SynthFm)
+    f.kind = CTX_FM
+    f.voice = v as ptr
+    f.unit = dsp.fm_new(dsp.FM_STACK, v.rate) as ptr
+    dsp.fm_set_glide(f.unit as *DspFm, v.glide)
+    f.ops = calloc(dsp.FM_OPS, 8)
+    f.restart = true
+    f.stage = s as ptr
+    s.unit = f as ptr
+    s.pitched = true
+    s.octaves = true
+    return f
+}
+
+// The FM source's algorithm: dsp.FM_STACK, FM_PAIRS, FM_FAN, FM_SPLIT or
+// FM_ADDITIVE.
+algorithm(_ctx: ptr, which: int) {
+    f = fm_ctx(_ctx)
+    if f == null { return }
+    dsp.fm_set_algorithm(f.unit as *DspFm, which)
+}
+
+// An operator at `ratio` times the note, `amount` its index in radians if
+// it modulates, its level if it is heard. The block after it gives its
+// envelope, feedback and detune (an operator with a block names its
+// amount: `op(2.0, 3.0) { env(...) }`).
+op(_ctx: @keep ptr, ratio: float, amount: float = 1.0) -> *SynthOp {
+    f = fm_ctx(_ctx)
+    if f == null { return null }
+    u = f.unit as *DspFm
+    i = dsp.fm_op(u, ratio, amount, 0.0)
+    if i < 0 {
+        println("ae3d: synth: an FM source holds at most ${dsp.FM_OPS} operators")
+        return null
+    }
+    o = heap.new(SynthOp)
+    o.kind = CTX_OP
+    o.fm = f as ptr
+    o.index = i
+    (f.ops as ptr[])[i] = o as ptr
+    return o
+}
+
+// The operator's amount (an index envelope on a modulator, a level's on a
+// carrier) shaped by an envelope from each gate. An operator's envelope
+// makes the voice wait for a gate, as adsr does.
+env(_ctx: ptr, attack: float, decay: float, sustain: float, release: float) {
+    o = op_ctx(_ctx)
+    if o == null { return }
+    f = o.fm as *SynthFm
+    dsp.fm_env(f.unit as *DspFm, o.index, attack, decay, sustain, release)
+    (f.voice as *SynthVoice).enveloped = true
+}
+
+// The operator's own last output added to its phase, `radians` at the
+// full: a sine toward a saw. Inside an operator's block, that operator; in
+// the FM source's, the last operator written.
+feedback(_ctx: ptr, radians: float) {
+    f = fm_ctx(_ctx)
+    if f == null { return }
+    i = 0 - 1
+    o = op_ctx(_ctx)
+    if o != null { i = o.index } else { i = (f.unit as *DspFm).count - 1 }
+    dsp.fm_set_feedback(f.unit as *DspFm, i, radians)
+}
+
+// The operator `hz` hertz off its ratio's frequency: a slow beat against
+// another, or with a ratio of 0 a fixed pitch (a bell's clang that does not
+// follow the note).
+detune(_ctx: ptr, hz: float) {
+    o = op_ctx(_ctx)
+    if o == null { return }
+    u = (o.fm as *SynthFm).unit as *DspFm
+    fo = dsp.fm_op_at(u, o.index)
+    dsp.fm_set_ratio(u, o.index, fo.ratio, hz)
+}
+
+// Whether each gate starts every operator's phase at 0 (it does unless
+// turned off): the same note the same each time, rather than free-running.
+retrigger(_ctx: ptr, on: bool) {
+    f = fm_ctx(_ctx)
+    if f == null { return }
+    f.restart = on
+}
+
+// The tagged FM source's operator `index` (0 the first written) moved to
+// `amount`, glided: its index, or its level if it is heard.
+set_index(v: *SynthVoice, name: string, index: int, amount: float) {
+    s = tagged(v, name)
+    if s == null || s.kind != ST_FM { return }
+    dsp.fm_set_amount((s.unit as *SynthFm).unit as *DspFm, index, amount)
 }
 
 // ── A voice in the world ──────────────────────────────────────────────
@@ -907,6 +1094,10 @@ note_on(v: *SynthVoice) {
         s = (v.stages as ptr[])[k] as *SynthStage
         if s.kind == ST_ADSR { dsp.adsr_on(s.unit as *DspAdsr) }
         if s.mod == MOD_SWEEP { dsp.ramp_start(s.ramp as *DspRamp) }
+        if s.kind == ST_FM {
+            sf = s.unit as *SynthFm
+            dsp.fm_on(sf.unit as *DspFm, sf.restart)
+        }
         k = k + 1
     }
 }
@@ -920,6 +1111,7 @@ note_off(v: *SynthVoice) {
     while k < v.count {
         s = (v.stages as ptr[])[k] as *SynthStage
         if s.kind == ST_ADSR { dsp.adsr_off(s.unit as *DspAdsr) }
+        if s.kind == ST_FM { dsp.fm_off((s.unit as *SynthFm).unit as *DspFm) }
         k = k + 1
     }
 }
@@ -955,6 +1147,7 @@ sounding(v: *SynthVoice) -> bool {
     while k < v.count {
         s = (v.stages as ptr[])[k] as *SynthStage
         if s.kind == ST_ADSR && !dsp.adsr_idle(s.unit as *DspAdsr) { return true }
+        if s.kind == ST_FM && dsp.fm_active((s.unit as *SynthFm).unit as *DspFm) { return true }
         k = k + 1
     }
     return false
@@ -1105,6 +1298,15 @@ run_stages(v: *SynthVoice, from: int, n: int) {
                 lv = dsp.smooth_step(&s.p1)
                 if s.mod != MOD_NONE { hz = hz * mod_step(s) }
                 w[i] = w[i] + dsp.osc_step(o, hz * pb[i] / rate) * lv
+                i = i + 1
+            }
+        } else if kind == ST_FM {
+            fmu = (s.unit as *SynthFm).unit as *DspFm
+            while i < last {
+                hz = dsp.smooth_step(&s.p0)
+                lv = dsp.smooth_step(&s.p1)
+                if s.mod != MOD_NONE { hz = hz * mod_step(s) }
+                w[i] = w[i] + dsp.fm_step(fmu, hz * pb[i] / rate) * lv
                 i = i + 1
             }
         } else if kind == ST_NOISE {
