@@ -14,6 +14,8 @@ import ae3d.jobs
 import ae3d.profiler
 import ae3d.pacing
 import ae3d.pacing (Pacer)
+import ae3d.gametime
+import ae3d.gametime (GameClock)
 import ae3d.platform
 import ae3d.gl
 import ae3d.vulkan
@@ -55,7 +57,7 @@ const CONSOLE_LINES = 4096
 
 exports (
     Engine, Behaviour, FIXED_SCRIPTS, FIXED_ANIMATION, FIXED_PHYSICS, FIXED_POSE,
-    behaviour_new, engine_add_behaviour, engine_remove_behaviour, engine_behaviour_count, engine_behaviour,
+    behaviour_new, behaviour_real_time, behaviour_is_real_time, engine_add_behaviour, engine_remove_behaviour, engine_behaviour_count, engine_behaviour,
     engine_add_scene, engine_remove_scene,
     object, script, destroy, running, of, engine_scene, engine_scene_root, engine_view, engine_apply_view, environment_kind, rendering_kind, engine_defaults, engine_defaults_free, engine_input, engine_hud, engine_menus, engine_set_interpolation, engine_step_fraction, engine_show_overlay, engine_set_ui_scale, engine_ui_scale,
     engine_new, engine_new_with, engine_over, engine_update, engine_simulate, engine_free, engine_run, engine_run_at, engine_start, engine_loop, engine_shutdown, engine_jobs,
@@ -75,7 +77,7 @@ exports (
     engine_frame, engine_frame_bounds, engine_frame_points,
     engine_set_skybox, engine_set_sky, engine_sky_path, engine_set_clear_color, engine_draw_calls, engine_set_clouds, engine_clouds, engine_cloud_wind, engine_set_wind, engine_set_cloud_shadows, engine_wind_strength, engine_wind_gustiness, engine_wind_direction, engine_set_sky_overcast, engine_sky_overcast, engine_sky_overcast_color, engine_set_ssao, engine_set_anisotropy, engine_anisotropy, engine_set_shadow_resolution, engine_set_ground_bounce, engine_haze_slot, engine_set_haze, engine_free_haze, HAZE_SLOTS, engine_set_capture_channel, engine_set_wetness, engine_wetness, engine_set_taa, engine_taa, engine_set_dlss, engine_dlss, engine_ray_query, engine_set_ray_shadows, engine_ray_shadows, engine_set_gi, engine_gi, engine_set_sun_size, engine_sun_size, engine_set_ray_occlusion, engine_ray_occlusion, engine_set_lamp_size, engine_set_ray_budget, engine_ray_figures, engine_set_ray_skinned, engine_ray_skinned, engine_map_drawn, engine_ray_reach, engine_set_eye_adaptation, engine_eye_adaptation, engine_set_exposure, engine_exposure, engine_frame_exposure, engine_set_ssr, engine_load_texture,
     engine_set_time_of_day, engine_time_of_day,
-    engine_delta_time, engine_frame_count, engine_fps, engine_set_frame_limit,
+    engine_delta_time, engine_real_delta_time, engine_clock, engine_frame_count, engine_fps, engine_set_frame_limit,
     engine_render_ms, engine_render_frames,
     engine_set_debug, engine_set_frustum_culling, engine_set_face_culling,
     engine_add_animation, engine_animations,
@@ -160,6 +162,10 @@ struct Behaviour {
     started: bool
     enabled: bool
     fixed_group: int               // FIXED_SCRIPTS, FIXED_ANIMATION, FIXED_PHYSICS or FIXED_POSE
+    // Its update and late update take the frame's real seconds rather than
+    // the game's (behaviour_real_time): a sound mixer, a camera flown while
+    // the game is paused, a menu's own animation.
+    real_time: bool
     // AE3D_PERF=1: its own seconds in each phase over the frames counted
     // (say_perf sums them by name).
     perf_fixed: float
@@ -393,6 +399,10 @@ struct Engine {
     fixed_step: float
     fixed_accumulator: float
     delta_time: float
+    // The game's clock (ae3d.gametime, engine_clock): the frame's real
+    // seconds in, the game's out; and the real ones of the last frame.
+    game_clock: ptr
+    real_delta: float
     // What the frames drawn so far cost to submit, and how many there were.
     // The GPU is not waited on, so this is the CPU's half: the scene walk, the
     // culling, the uniforms and the draw calls, which is the half a scene
@@ -516,7 +526,20 @@ behaviour_new(name: string, state: @keep ptr) -> *Behaviour {
     b.started = false
     b.enabled = true
     b.fixed_group = FIXED_SCRIPTS
+    b.real_time = false
     return b
+}
+
+// Whether `b`'s update and late update take the frame's real seconds
+// rather than the game's: on, a pause or a slow motion (engine_clock) does
+// not slow it. Its fixed update still runs on the game's fixed steps.
+behaviour_real_time(b: *Behaviour, on: bool) {
+    if b != null { b.real_time = on }
+}
+
+behaviour_is_real_time(b: *Behaviour) -> bool {
+    if b == null { return false }
+    return b.real_time
 }
 
 engine_add_behaviour(e: *Engine, b: *Behaviour) {
@@ -1129,13 +1152,15 @@ run_fixed_updates(e: *Engine, step: float) {
     }
 }
 
-run_updates(e: *Engine, delta: float) {
+run_updates(e: *Engine, game: float, real: float) {
     run_starts(e)
     count = list.size(e.behaviours)
     i = 0
     while i < count {
         b = list.get_raw(e.behaviours, i) as *Behaviour
         if b != null && b.enabled && b.update != null {
+            delta = game
+            if b.real_time { delta = real }
             if e.perf_on {
                 began = platform.time()
                 b.update(b.state, e, delta)
@@ -1266,12 +1291,14 @@ reset_behaviours_perf(e: *Engine) {
     }
 }
 
-run_late_updates(e: *Engine, delta: float) {
+run_late_updates(e: *Engine, game: float, real: float) {
     count = list.size(e.behaviours)
     i = 0
     while i < count {
         b = list.get_raw(e.behaviours, i) as *Behaviour
-        if b != null && b.enabled && b.started && b.late_update != null { b.late_update(b.state, e, delta) }
+        if b != null && b.enabled && b.started && b.late_update != null {
+            if b.real_time { b.late_update(b.state, e, real) } else { b.late_update(b.state, e, game) }
+        }
         i = i + 1
     }
 }
@@ -1501,6 +1528,9 @@ engine_update(e: *Engine, delta: float) {
     overlay_screen(e)
     menu.process(e.menus as *MenuStack, e.input as *Input, e.overlay as *Hud)
     menu.advance(e.menus as *MenuStack, delta)
+    // The owner's seconds are real; the game's clock gives the world its own.
+    real = delta
+    delta = game_seconds_for(e, real)
     e.delta_time = delta
     frame_motion_blur(e)
     core.wind_advance(delta)
@@ -1509,7 +1539,7 @@ engine_update(e: *Engine, delta: float) {
         e.fixed_accumulator = e.fixed_accumulator - e.fixed_step
         run_fixed_updates(e, e.fixed_step)
     }
-    run_updates(e, delta)
+    run_updates(e, delta, real)
     // The pose phase and the late updates too, as the loop runs them: the
     // owner draws after this returns, so late is the end of the frame. A
     // system that places things after the updates -- the sound against its
@@ -1517,7 +1547,7 @@ engine_update(e: *Engine, delta: float) {
     // Its steps are not recorded for drawing between: posed where they left things.
     core.interp_set_frame(0.0 - 1.0)
     run_poses(e)
-    run_late_updates(e, delta)
+    run_late_updates(e, delta, real)
     // The pushers where what they follow ended the frame (docs/pushers.md).
     core.pushers_advance(delta)
     menu.draw(e.menus as *MenuStack, e.overlay as *Hud)
@@ -1731,6 +1761,10 @@ engine_free(e: *Engine) {
     if e.pacer != null {
         pacing.pacer_free(e.pacer as *Pacer)
         e.pacer = null
+    }
+    if e.game_clock != null {
+        gametime.clock_free(e.game_clock as *GameClock)
+        e.game_clock = null
     }
     // The systems that were not freed first, while the scene they act on
     // still stands. Each takes its hook back as it goes.
@@ -3729,7 +3763,33 @@ engine_renderer_failed(e: *Engine) -> bool { return e.renderer_failed }
 engine_backend_name(e: *Engine) -> string { return e.backend_name }
 engine_gl_renderer(e: *Engine) -> *GLRenderer { return e.gl_renderer as *GLRenderer }
 engine_vk_renderer(e: *Engine) -> *VKRenderer { return e.backend_state as *VKRenderer }
+// The frame's seconds for the game: the real ones through the game's clock
+// (engine_clock), so none while it is paused and a quarter of them at a
+// quarter speed. Every update is handed these unless real time.
 engine_delta_time(e: *Engine) -> float { return e.delta_time }
+// The frame's real seconds, as the loop took them (paced, clamped, ticked),
+// whatever the game's clock did: for a menu, a camera, a sound.
+engine_real_delta_time(e: *Engine) -> float { return e.real_delta }
+
+// The engine's game clock: pause, slow motion, fast forward, a step at a
+// time (ae3d.gametime, docs/time.md). Made with the engine.
+engine_clock(e: *Engine) -> *GameClock {
+    if e == null { return null }
+    if e.game_clock == null { e.game_clock = gametime.clock_new() as ptr }
+    return e.game_clock as *GameClock
+}
+
+// A frame of `real` seconds through the game's clock: the game's seconds
+// for it. The renderers' scene clock (the shaders' time) is held back by
+// whatever the game did not take, so a paused game's water and embers
+// stand still with it; at a scale of 1 nothing is held back, and it is the
+// clock it always was.
+game_seconds_for(e: *Engine, real: float) -> float {
+    e.real_delta = real
+    game = gametime.clock_frame(engine_clock(e), real, e.fixed_step)
+    if game != real && e.tick <= 0.0 { platform.scene_clock_lag(real - game) }
+    return game
+}
 engine_frame_count(e: *Engine) -> int { return e.frame_count }
 // Frames a second, over the last half second; before a half second has
 // passed, over the run so far, so a short bounded run reports its rate and
@@ -4873,7 +4933,7 @@ engine_shutdown(e: *Engine) {
 // then the clips and the updates, then the pose phase at the frame's share
 // of the next step. `held`: the frame frozen (an agent's pause), its clips
 // re-applied and its pose solved, nothing advanced.
-simulate_frame(e: *Engine, delta: float, held: bool) {
+simulate_frame(e: *Engine, delta: float, held: bool, real: float) {
     // The accumulator was drained a step at a time and nothing was called
     // in between, so the fixed step was a number the engine subtracted from
     // itself: a program that set one and waited for it waited forever, and
@@ -4902,7 +4962,7 @@ simulate_frame(e: *Engine, delta: float, held: bool) {
         // playheads too, or an agent that paused to look at a pose would
         // find a different one each time it asked.
         anim.registry_advance(e.animations as *Registry, delta)
-        run_updates(e, delta)
+        run_updates(e, delta, real)
     } else {
         // Frozen, not skipped. on_pose writes to the same local transforms
         // the clips do, so a held frame that did not re-apply them would
@@ -4929,9 +4989,12 @@ simulate_frame(e: *Engine, delta: float, held: bool) {
 // that draws without interpolation steps through engine_update.
 engine_simulate(e: *Engine, delta: float) {
     compact_behaviours(e)
+    // `delta` is the frame's real seconds; the game's clock gives its own.
+    real = delta
+    delta = game_seconds_for(e, real)
     e.delta_time = delta
     simulated = profiler.now()
-    simulate_frame(e, delta, false)
+    simulate_frame(e, delta, false, real)
     if profiler.on() { profiler.add(simulation_section(), simulated) }
     e.frame_count = e.frame_count + 1
     profiler.frame_end()
@@ -4992,6 +5055,13 @@ engine_loop(e: *Engine) {
         held = false
         if e.agent_on { held = agent.is_paused(e.agent_ctx as *Context) }
         if held { delta = 0.0 }
+        // `real` the frame's seconds as the wall (or the tick) gave them, for
+        // what keeps real time -- the input, the menus, the flown camera, the
+        // eye, the real-time behaviours; `delta` the game's (engine_clock),
+        // for the world. A held frame takes none of either, and owes the
+        // game's clock no frame: a step asked for waits for the hold to end.
+        real = delta
+        if !held { delta = game_seconds_for(e, real) } else { e.real_delta = 0.0 }
         e.delta_time = delta
         // The wind's clock is the world's: held, paused or ticked as it is.
         core.wind_advance(delta)
@@ -5000,7 +5070,7 @@ engine_loop(e: *Engine) {
             platform.set_scene_clock(e.clock)
         }
 
-        e.fps_window = e.fps_window + delta
+        e.fps_window = e.fps_window + real
         e.fps_frames = e.fps_frames + 1
         if e.fps_window >= 0.5 {
             e.fps = (e.fps_frames * 1.0) / e.fps_window
@@ -5024,7 +5094,7 @@ engine_loop(e: *Engine) {
         // The input first, so every script in the frame reads the same
         // state and an edge (pressed, released) is between two frames; a
         // driver's injections at the poll, with this frame's seconds (#630).
-        input.poll_frame(e.input as *Input, delta)
+        input.poll_frame(e.input as *Input, real)
         // The HUD the last frame showed let go, and what a late update drew
         // after it kept, for this frame's scripts to draw over. A held frame
         // (frame.pause) runs no update to draw it again, so it keeps what its
@@ -5034,17 +5104,18 @@ engine_loop(e: *Engine) {
         if held { hud.back_to(e.overlay as *Hud, e.scripts_mark) } else { hud.drop_before(e.overlay as *Hud, e.rendered_mark) }
         overlay_screen(e)
         menu.process(e.menus as *MenuStack, e.input as *Input, e.overlay as *Hud)
-        // The menus' lists scrolled on by the frame's seconds.
-        menu.advance(e.menus as *MenuStack, delta)
+        // The menus' lists scrolled on by the frame's real seconds: a pause
+        // menu scrolls while the game stands still.
+        menu.advance(e.menus as *MenuStack, real)
         if e.camera_input {
-            if e.wander != null { wander_steer(e, cam, delta) }
-            fly_camera(e, cam, delta)
+            if e.wander != null { wander_steer(e, cam, real) }
+            fly_camera(e, cam, real)
             if e.wander != null { wander_measure(e, cam) }
         }
 
         update_started = platform.time()
         simulated = profiler.now()
-        simulate_frame(e, delta, held)
+        simulate_frame(e, delta, held, real)
         if profiler.on() { profiler.add(simulation_section(), simulated) }
         e.update_seconds = platform.time() - update_started
         // The scene file of the first frame: every script has started and
@@ -5089,9 +5160,9 @@ engine_loop(e: *Engine) {
         e.rendered_mark = hud.mark(e.overlay as *Hud)
         e.render_seconds = e.render_seconds + (platform.time() - render_started)
         e.render_frames = e.render_frames + 1
-        adapt_eye(e, delta)
+        adapt_eye(e, real)
 
-        run_late_updates(e, delta)
+        run_late_updates(e, delta, real)
 
         // Before the swap, because after it the back buffer holds nothing this
         // frame put there.

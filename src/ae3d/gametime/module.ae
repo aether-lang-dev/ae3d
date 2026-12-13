@@ -1,0 +1,364 @@
+// ae3d.gametime -- the game's clock beside the wall's: pause, slow motion,
+// fast forward, a single step while paused, and eased ramps between scales
+// (bullet time). docs/time.md.
+//
+// The engine keeps one (engine.engine_clock) and runs every frame through
+// it: the frame's real seconds -- the loop's clock, paced, clamped and
+// ticked as before (ae3d.pacing, AE3D_TICK) -- come out as the game's. The
+// fixed steps, the clips, the behaviours' updates, the wind, the pushers and
+// the renderers' scene clock (the shaders' time) take the game's seconds;
+// the input, the menus, the fly camera, the eye's adaptation and any
+// behaviour marked real time (engine.behaviour_real_time: the audio mixer,
+// the synth's feed, the orbit camera) take the real ones. At a scale of 1,
+// not paused, the game's seconds are the real ones to the bit.
+//
+//   c = engine.engine_clock(e)
+//   gametime.set_paused(c, true)              // the pause menu opened
+//   gametime.step(c)                          // one fixed step, then held again
+//   gametime.scale_to(c, 0.25, 0.3)           // eased down to a quarter in 0.3 s
+//
+//   gametime.slow_motion(c, 0.2) {            // a burst of bullet time
+//       ease_in(0.15)                         // real seconds down to 0.2
+//       hold_for(1.5)                         // real seconds at it
+//       ease_out(0.4)                         // real seconds back
+//   }
+//
+// Ramps, holds and bursts are counted in real seconds, so one into a scale
+// of 0 still ends; a pause freezes them where they are.
+
+import std.heap
+
+exports (
+    GameClock, clock_new, clock_free, clock_frame, clock_reset,
+    set_scale, scale_to, scale, target_scale, ramping, set_paused, pause, resume, toggle_pause, paused,
+    step, steps_owed, game_seconds, real_seconds, game_delta, real_delta, frames,
+    slow_motion, ease_in, hold_for, ease_out, return_to, easing, burst_phase,
+    EASE_LINEAR, EASE_SMOOTH, MAX_SCALE,
+    BURST_NONE, BURST_WAITING, BURST_IN, BURST_HOLD, BURST_OUT
+)
+
+// How a ramp goes from one scale to the next: evenly, or eased in and out
+// (smoothstep, the default: bullet time slides into and out of itself).
+const EASE_LINEAR = 0
+const EASE_SMOOTH = 1
+
+// The fastest the game's clock runs: sixteen times the wall's. A frame of
+// a quarter second (the loop's longest) at it is four seconds of steps.
+const MAX_SCALE = 16.0
+
+// Where a slow_motion burst is.
+const BURST_NONE = 0
+const BURST_WAITING = 1     // made; starts on the clock's next frame
+const BURST_IN = 2
+const BURST_HOLD = 3
+const BURST_OUT = 4
+
+struct GameClock {
+    scale: float            // the game's seconds a real one, now
+    paused: bool
+    steps: int              // fixed steps owed while paused (step)
+    // A ramp from ramp_from to ramp_to over ramp_seconds real seconds.
+    ramping: bool
+    ramp_from: float
+    ramp_to: float
+    ramp_seconds: float
+    ramp_elapsed: float
+    ease: int
+    // A burst (slow_motion): down to burst_scale over burst_in, held
+    // burst_hold, back to burst_back over burst_out; real seconds.
+    burst: int
+    burst_scale: float
+    burst_in: float
+    burst_hold: float
+    burst_out: float
+    burst_back: float
+    burst_left: float       // the hold's seconds left
+    burst_ease: int
+    // What the frames so far came to.
+    game_total: float
+    real_total: float
+    game_last: float
+    real_last: float
+    frame_count: int
+}
+
+clock_new() -> *GameClock {
+    c = heap.new(GameClock)
+    clock_reset(c)
+    return c
+}
+
+clock_free(c: *GameClock) {
+    if c != null { heap.free(c) }
+}
+
+// Back to a new clock's: running, at 1, no ramp, no burst, nothing counted.
+clock_reset(c: *GameClock) {
+    if c == null { return }
+    c.scale = 1.0
+    c.paused = false
+    c.steps = 0
+    c.ramping = false
+    c.ramp_from = 1.0
+    c.ramp_to = 1.0
+    c.ramp_seconds = 0.0
+    c.ramp_elapsed = 0.0
+    c.ease = EASE_SMOOTH
+    c.burst = BURST_NONE
+    c.burst_scale = 1.0
+    c.burst_in = 0.0
+    c.burst_hold = 0.0
+    c.burst_out = 0.0
+    c.burst_back = 1.0
+    c.burst_left = 0.0
+    c.burst_ease = EASE_SMOOTH
+    c.game_total = 0.0
+    c.real_total = 0.0
+    c.game_last = 0.0
+    c.real_last = 0.0
+    c.frame_count = 0
+}
+
+clamp_scale(s: float) -> float {
+    if s < 0.0 { return 0.0 }
+    if s > MAX_SCALE { return MAX_SCALE }
+    return s
+}
+
+eased(kind: int, t: float) -> float {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    if kind == EASE_LINEAR { return t }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// --- the scale ---
+
+// The game's seconds a real second from now on, at once: 0 stands the game
+// still (as a pause does, but a pause keeps the scale to go back to), 0.25 a
+// quarter speed, 2 double. A ramp or a burst under way stops where it is.
+set_scale(c: *GameClock, s: float) {
+    if c == null { return }
+    c.ramping = false
+    c.burst = BURST_NONE
+    c.scale = clamp_scale(s)
+}
+
+// Eased from the scale now to `target` over `seconds` real seconds (0: at
+// once). A burst under way gives way to it.
+scale_to(c: *GameClock, target: float, seconds: float) {
+    if c == null { return }
+    c.burst = BURST_NONE
+    start_ramp(c, clamp_scale(target), seconds, c.ease)
+}
+
+start_ramp(c: *GameClock, target: float, seconds: float, kind: int) {
+    if seconds <= 0.0 {
+        c.ramping = false
+        c.scale = target
+        return
+    }
+    c.ramping = true
+    c.ramp_from = c.scale
+    c.ramp_to = target
+    c.ramp_seconds = seconds
+    c.ramp_elapsed = 0.0
+    c.ease = kind
+}
+
+// The scale this frame.
+scale(c: *GameClock) -> float {
+    if c == null { return 1.0 }
+    return c.scale
+}
+
+// Where the scale is going: the ramp's end, the burst's floor on its way
+// down and its way back after, or the scale now.
+target_scale(c: *GameClock) -> float {
+    if c == null { return 1.0 }
+    if c.burst == BURST_WAITING || c.burst == BURST_IN || c.burst == BURST_HOLD { return c.burst_scale }
+    if c.burst == BURST_OUT { return c.burst_back }
+    if c.ramping { return c.ramp_to }
+    return c.scale
+}
+
+ramping(c: *GameClock) -> bool {
+    if c == null { return false }
+    return c.ramping || c.burst != BURST_NONE
+}
+
+// --- pausing and stepping ---
+
+set_paused(c: *GameClock, on: bool) {
+    if c == null { return }
+    c.paused = on
+    if !on { c.steps = 0 }
+}
+
+pause(c: *GameClock) { set_paused(c, true) }
+resume(c: *GameClock) { set_paused(c, false) }
+toggle_pause(c: *GameClock) { if c != null { set_paused(c, !c.paused) } }
+
+paused(c: *GameClock) -> bool {
+    if c == null { return false }
+    return c.paused
+}
+
+// `count` single steps: paused (it pauses a running clock), each of the
+// next `count` frames advances the game by exactly one fixed step and no
+// more, whatever the frame's real seconds; then it is held again. For
+// looking at a simulation a step at a time.
+step(c: *GameClock, count: int = 1) {
+    if c == null || count <= 0 { return }
+    c.paused = true
+    c.steps = c.steps + count
+}
+
+steps_owed(c: *GameClock) -> int {
+    if c == null { return 0 }
+    return c.steps
+}
+
+// --- what the frames came to ---
+
+// The game's seconds since the clock started (or was reset).
+game_seconds(c: *GameClock) -> float { return c.game_total }
+// The real seconds the frames took, ticked or paced as the loop took them.
+real_seconds(c: *GameClock) -> float { return c.real_total }
+// The last frame's game seconds and real ones.
+game_delta(c: *GameClock) -> float { return c.game_last }
+real_delta(c: *GameClock) -> float { return c.real_last }
+frames(c: *GameClock) -> int { return c.frame_count }
+
+// --- a frame ---
+
+// A frame of `real` seconds: the ramp or burst moved on by them (unless
+// paused), and the game's seconds for the frame given back. Paused, none --
+// or exactly `fixed_step`, once for each step owed. At a scale of 1 the
+// real seconds themselves, to the bit.
+clock_frame(c: *GameClock, real: float, fixed_step: float) -> float {
+    if c == null { return real }
+    c.real_last = real
+    c.real_total = c.real_total + real
+    c.frame_count = c.frame_count + 1
+    game = 0.0
+    if c.paused {
+        if c.steps > 0 {
+            c.steps = c.steps - 1
+            game = fixed_step
+        }
+    } else {
+        if c.burst != BURST_NONE || c.ramping { move_on(c, real) }
+        if c.scale == 1.0 {
+            game = real
+        } else {
+            game = real * c.scale
+        }
+    }
+    c.game_last = game
+    c.game_total = c.game_total + game
+    return game
+}
+
+// The ramp and the burst moved on by `real` seconds; the scale they give.
+move_on(c: *GameClock, real: float) {
+    left = real
+    // A burst's phases, each taking what it needs of the frame's seconds.
+    if c.burst == BURST_WAITING {
+        c.burst = BURST_IN
+        start_ramp(c, c.burst_scale, c.burst_in, c.burst_ease)
+        if !c.ramping { begin_hold(c) }
+    }
+    if c.ramping {
+        c.ramp_elapsed = c.ramp_elapsed + left
+        left = 0.0
+        if c.ramp_elapsed >= c.ramp_seconds {
+            left = c.ramp_elapsed - c.ramp_seconds
+            c.ramping = false
+            c.scale = c.ramp_to
+            if c.burst == BURST_IN { begin_hold(c) } else if c.burst == BURST_OUT { c.burst = BURST_NONE }
+        } else {
+            c.scale = c.ramp_from + (c.ramp_to - c.ramp_from) * eased(c.ease, c.ramp_elapsed / c.ramp_seconds)
+        }
+    }
+    if c.burst == BURST_HOLD {
+        c.burst_left = c.burst_left - left
+        if c.burst_left <= 0.0 {
+            over = 0.0 - c.burst_left
+            c.burst = BURST_OUT
+            start_ramp(c, c.burst_back, c.burst_out, c.burst_ease)
+            if c.ramping {
+                c.ramp_elapsed = over
+                if c.ramp_elapsed >= c.ramp_seconds {
+                    c.ramping = false
+                    c.scale = c.ramp_to
+                    c.burst = BURST_NONE
+                } else {
+                    c.scale = c.ramp_from + (c.ramp_to - c.ramp_from) * eased(c.ease, c.ramp_elapsed / c.ramp_seconds)
+                }
+            } else {
+                c.burst = BURST_NONE
+            }
+        }
+    }
+}
+
+begin_hold(c: *GameClock) {
+    c.burst = BURST_HOLD
+    c.burst_left = c.burst_hold
+}
+
+// --- a burst of slow motion (or fast: a scale over 1) ---
+
+// Down to `low` and back: eased to it over ease_in's real seconds (0.1
+// unless set), held there hold_for's (1.0), eased back to return_to's scale (the
+// scale the clock is heading for now) over ease_out's (0.3). Set in the
+// trailing block or by the same calls on what it gives back; it starts on
+// the clock's next frame. A set_scale or scale_to ends it.
+slow_motion(c: *GameClock, low: float) -> *GameClock {
+    if c == null { return null }
+    c.burst_back = target_scale(c)
+    c.ramping = false
+    c.burst = BURST_WAITING
+    c.burst_scale = clamp_scale(low)
+    c.burst_in = 0.1
+    c.burst_hold = 1.0
+    c.burst_out = 0.3
+    c.burst_ease = EASE_SMOOTH
+    return c
+}
+
+ease_in(_ctx: ptr, seconds: float) {
+    c = _ctx as *GameClock
+    if c != null { c.burst_in = seconds }
+}
+
+hold_for(_ctx: ptr, seconds: float) {
+    c = _ctx as *GameClock
+    if c != null { c.burst_hold = seconds }
+}
+
+ease_out(_ctx: ptr, seconds: float) {
+    c = _ctx as *GameClock
+    if c != null { c.burst_out = seconds }
+}
+
+// The scale it eases back to.
+return_to(_ctx: ptr, s: float) {
+    c = _ctx as *GameClock
+    if c != null { c.burst_back = clamp_scale(s) }
+}
+
+// EASE_SMOOTH or EASE_LINEAR, for the burst and for scale_to's after it.
+easing(_ctx: ptr, kind: int) {
+    c = _ctx as *GameClock
+    if c != null {
+        c.burst_ease = kind
+        c.ease = kind
+    }
+}
+
+burst_phase(c: *GameClock) -> int {
+    if c == null { return BURST_NONE }
+    return c.burst
+}
