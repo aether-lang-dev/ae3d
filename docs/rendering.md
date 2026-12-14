@@ -1254,6 +1254,31 @@ frame's exposure is steered from it, the way an eye adapts:
   before the tone curve; the resolve and the temporal pass weigh brightness
   by it too.
 
+What the meter weighs is the whole frame alike unless told otherwise, the
+way a camera's average meter reads (#1482). A sunlit garage floor filling a
+car's orbit view sets the exposure then, and the car in the shade at the
+middle sits three or four stops under. `engine_set_eye_metering(e, mode,
+x, y, radius)` weighs the frame about (x, y), across and down it from its
+top left in 0..1, with `radius` in frame heights:
+
+| mode | weight | for |
+|---|---|---|
+| `exposure.METER_AVERAGE` | the whole frame alike (the default) | a street, a square |
+| `exposure.METER_CENTER` | a bell, 0.61 at `radius`, 0.14 at twice it | an orbit or chase camera keeping its subject in the middle |
+| `exposure.METER_SPOT` | a disc of `radius` | a subject whose place on the screen is known |
+
+The mean and the near-white share are both of the weighted frame, so a
+bright surround neither darkens the subject through the mean nor through
+its white. The controller still takes the frame only part of the way to
+the key (0.3); `engine_set_eye_strength(e, 1.0)` puts what the meter reads
+at the key, as a camera's spot meter puts its subject at mid-grey. A frame
+of floor at 0.9 round a car at 0.02, by numbers: the average reads 0.84
+with 93% near white, the spot on the car 0.02 with none, the
+centre-weighted meter (radius 0.1) 0.14 with 13%. On Vulkan, a white plane
+under a strong sun with a box in the middle settles at 0.25 on the average
+meter; on a spot over the box at full strength the box settles at the key
+(0.121) and the frame at 0.73. Vulkan; OpenGL meters the whole frame.
+
 A scene lit by physical light needs an exposure as a camera does: a night
 street under its lamps is stops darker than a noon square.
 `engine_set_exposure(e, stops)` (the Rendering component's `exposure`,

@@ -193,19 +193,21 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 *" $name "*) first_shard || continue ;;
                 *)
                     # The suites' first shard has the steps that run once as
-                    # well -- the validation layer's and the probes' reruns,
-                    # the benchmarks. With one suite in seven besides it was
-                    # the tier's longest runner (10 to 11 minutes against 5
-                    # to 8), and with none its shortest (6 against 7 to 10,
-                    # 9 suites built in 21 s against 56 in 200): it takes one
-                    # turn in a cycle where every other shard takes four. A
-                    # tier without those steps (the leaks', whose first shard
-                    # ran 5 minutes to the second's 10 on a third of the
-                    # suites) goes round them all.
+                    # well -- the type-check, the validation layer's and the
+                    # probes' reruns, the benchmarks -- and takes no turn of
+                    # the rest. With one suite in seven besides it was the
+                    # tier's longest runner (10 to 11 minutes against 5 to
+                    # 8); with one turn in a cycle where every other shard
+                    # took four it was still: 51.5 minutes of its step's 54
+                    # on main (run 49212783351) against 31 to 35 for the
+                    # others, and a runner 1.3 times slower was cut off at 54
+                    # in its benchmarks (#1483's run 49231047668; test_agent
+                    # alone, one of its turns, 9 to 12 minutes). A tier
+                    # without those steps (the leaks', whose first shard ran
+                    # 5 minutes to the second's 10 on a third of the suites)
+                    # goes round them all.
                     if in_tier suites && [ "$TIER" != all ]; then
-                        slot=$((turn % (4 * (SHARD_COUNT - 1) + 1)))
-                        mine=0
-                        [ "$slot" -gt 0 ] && mine=$(((slot - 1) % (SHARD_COUNT - 1) + 1))
+                        mine=$((turn % (SHARD_COUNT - 1) + 1))
                     else
                         mine=$((turn % SHARD_COUNT))
                     fi

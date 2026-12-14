@@ -10,6 +10,14 @@
 // an eye squints at. With the adaptation on, the renderer's meter has to
 // report it, and the frame's exposure has to have come down below one within
 // a second of frames, on OpenGL and on Vulkan where there is a device.
+//
+// The meter (#1482): a frame whose subject sits dark in the middle of a
+// sunlit surround reads as the surround on the average meter and as the
+// subject on the centre-weighted and spot meters, by numbers; and on Vulkan
+// the white plane with a dark box in the middle of the view, metered on a
+// spot over the box at full strength, settles with the box at the key, the
+// exposure well over the one the average gave the white frame; and the
+// meter does not carry one engine's frame into the next.
 
 import ae3d.core
 import ae3d.engine
@@ -17,6 +25,8 @@ import ae3d.exposure
 import ae3d.loader
 import ae3d.platform
 extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
 
 var g_checks = 0
 var g_failures = 0
@@ -116,8 +126,69 @@ test_controller() {
     exposure.adaptation_free(a)
 }
 
+// A 64 by 36 frame as shown: a near-white floor (0.9) round a dark car
+// (0.02) in a disc of a fifth of the frame's height about its middle.
+garage_frame() -> ptr {
+    w = 64
+    h = 36
+    lumas = calloc(w * h, 8)
+    l = lumas as float[]
+    aspect = (w as float) / (h as float)
+    j = 0
+    while j < h {
+        i = 0
+        while i < w {
+            dx = (((i as float) + 0.5) / (w as float) - 0.5) * aspect
+            dy = ((j as float) + 0.5) / (h as float) - 0.5
+            l[j * w + i] = 0.9
+            if dx * dx + dy * dy < 0.2 * 0.2 { l[j * w + i] = 0.02 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return lumas
+}
+
+test_meter() {
+    lumas = garage_frame()
+    out = calloc(2, 8)
+    o = out as float[]
+    exposure.meter_measure(lumas, 64, 36, exposure.METER_AVERAGE, 0.5, 0.5, 0.25, 0.8, out)
+    check("the average meter reads the floor (mean ${o[0]}, white ${o[1]})", o[0] > 0.8 && o[1] > 0.9)
+    exposure.meter_measure(lumas, 64, 36, exposure.METER_SPOT, 0.5, 0.5, 0.15, 0.8, out)
+    check("a spot on the car reads the car alone (mean ${o[0]}, white ${o[1]})", o[0] > 0.0199 && o[0] < 0.0201 && o[1] == 0.0)
+    exposure.meter_measure(lumas, 64, 36, exposure.METER_CENTER, 0.5, 0.5, 0.1, 0.8, out)
+    check("the centre-weighted meter reads mostly the car (mean ${o[0]}, white ${o[1]})", o[0] < 0.25 && o[1] < 0.3)
+    exposure.meter_measure(lumas, 64, 36, exposure.METER_SPOT, 0.1, 0.1, 0.05, 0.8, out)
+    check("a spot on the floor reads the floor (mean ${o[0]})", o[0] > 0.8999 && o[0] < 0.9001)
+    exposure.meter_measure(lumas, 64, 36, exposure.METER_SPOT, 3.0, 3.0, 0.01, 0.8, out)
+    check("a spot off the frame reads it all alike (mean ${o[0]})", o[0] > 0.8)
+    check("the centre weight falls to 0.61 at its radius", exposure.meter_weight(exposure.METER_CENTER, 0.5, 0.6, 0.5, 0.5, 0.1, 1.0) > 0.6064 && exposure.meter_weight(exposure.METER_CENTER, 0.5, 0.6, 0.5, 0.5, 0.1, 1.0) < 0.6066)
+
+    // Settled on the spot at full strength the car comes up to the key,
+    // stops brighter; on the average it goes down, the car with it.
+    a = exposure.adaptation_new()
+    exposure.adaptation_set_strength(a, 1.0)
+    check("the strength is set", exposure.adaptation_strength(a) == 1.0)
+    e = 1.0
+    i = 0
+    while i < 600 {
+        e = exposure.adaptation_step(a, 0.02 * e, 0.0, 1.0 / 60.0)
+        i = i + 1
+    }
+    check("metered on the car at full strength it is brought up (${e})", e > 2.8)
+    exposure.adaptation_free(a)
+    free(out)
+    free(lumas)
+}
+
 var g_exposure = 1.0
 var g_ground: ptr = null        // the plane, freed after the engine that drew it
+var g_box: ptr = null           // a black box in the middle of the view, when metering it
+var g_with_box = false
+var g_mean = 0.0                // what the meter read at the same frame
+var g_first_white = 0.0         // its near-white share at the first frame read
+var g_average_exposure = 0.0    // the white frame's exposure on the average meter
 
 // The scene once the renderer is up: a white plane filling the view.
 place(state: ptr, e: *Engine) {
@@ -126,6 +197,12 @@ place(state: ptr, e: *Engine) {
     core.model_matte(ground, 1.0, 1.0, 1.0)
     engine.engine_add_model(e, ground)
     g_ground = ground as ptr
+    if g_with_box {
+        box = loader.cube(12.0)
+        core.model_matte(box, 0.0, 0.0, 0.0)
+        engine.engine_add_model(e, box)
+        g_box = box as ptr
+    }
     cam = engine.engine_camera(e)
     core.camera_set_position(cam, core.vec3(0.0, 30.0, 40.0))
     core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
@@ -136,13 +213,19 @@ place(state: ptr, e: *Engine) {
 release_ground() {
     if g_ground != null { core.model_free(g_ground as *Model) }
     g_ground = null
+    if g_box != null { core.model_free(g_box as *Model) }
+    g_box = null
 }
 
 watch(state: ptr, e: *Engine, delta: float) {
-    if engine.engine_frame_count(e) == 70 { g_exposure = engine.engine_frame_exposure(e) }
+    if engine.engine_frame_count(e) == 70 {
+        g_exposure = engine.engine_frame_exposure(e)
+        g_mean = (e.eye_measure as float[])[0]
+    }
+    if engine.engine_frame_count(e) == 1 { g_first_white = (e.eye_measure as float[])[1] }
 }
 
-test_engine(api: int, name: string) {
+test_engine(api: int, name: string, spot: bool) {
     e = engine.engine_new_with(api)
     engine.engine_set_size(e, 320, 180)
     engine.engine_set_title(e, "ae3d exposure test")
@@ -160,6 +243,12 @@ test_engine(api: int, name: string) {
     engine.engine_set_clear_color(e, 1.0, 1.0, 1.0)
     engine.engine_set_eye_adaptation(e, true)
     check("${name}: the adaptation is on", engine.engine_eye_adaptation(e))
+    g_with_box = spot
+    if spot {
+        engine.engine_set_eye_metering(e, exposure.METER_SPOT, 0.5, 0.5, 0.05)
+        engine.engine_set_eye_strength(e, 1.0)
+        check("${name}: metering a spot", engine.engine_eye_metering(e) == exposure.METER_SPOT)
+    }
     program = engine.behaviour_new("exposure test", null)
     program.start = place
     program.late_update = watch
@@ -172,7 +261,14 @@ test_engine(api: int, name: string) {
         release_ground()
         return
     }
-    check("${name}: a white frame under a strong sun comes down (${g_exposure})", g_exposure < 0.95)
+    if spot {
+        check("${name}: the meter does not start from the engine before's white frame (${g_first_white})", g_first_white < 0.5)
+        check("${name}: metered on the box, the box settles at the key (${g_mean})", g_mean > 0.1 && g_mean < 0.14)
+        check("${name}: well over the white frame's exposure on the average meter (${g_exposure} against ${g_average_exposure})", g_exposure > g_average_exposure * 2.0)
+    } else {
+        check("${name}: a white frame under a strong sun comes down (${g_exposure})", g_exposure < 0.95)
+        g_average_exposure = g_exposure
+    }
     core.light_free(light)
     engine.engine_free(e)
     release_ground()
@@ -181,8 +277,10 @@ test_engine(api: int, name: string) {
 main() {
     println("exposure: the controller and the engine")
     test_controller()
-    if platform.backend_on(platform.API_GL) { test_engine(platform.API_GL, "opengl") }
-    test_engine(platform.API_VULKAN, "vulkan")
+    test_meter()
+    if platform.backend_on(platform.API_GL) { test_engine(platform.API_GL, "opengl", false) }
+    test_engine(platform.API_VULKAN, "vulkan", false)
+    test_engine(platform.API_VULKAN, "vulkan spot", true)
     if g_failures == 0 {
         println("exposure: all checks passed (${g_checks})")
     } else {
