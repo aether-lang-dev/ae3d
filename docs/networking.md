@@ -11,7 +11,12 @@ session = net.host_udp("0.0.0.0", 7777)          // or net.join_udp("192.168.1.2
 car = engine.object(e, "Car", body)
 net.networked(session, car)                       // the host sends it; a client draws it
 net.attach(e, session)                            // stepped by the engine every frame
+...
+net.detach(e, session)                            // leaving it: the engine steps it no more
+net.net_free(session)                             // detaches it too, if still attached
 ```
+
+A session is attached to one engine at a time. `net.detach` takes it out, so a game going back to its title from a hosted or joined session detaches it, then frees it. `net_free` also detaches a session still attached, and an engine freed first lets go of the session it was stepping (`net.attached` says whether one is attached, #1461).
 
 Both sides build the same scene and mark the same objects networked in the same order. That order is the net id, which is how a snapshot's object is found on the client. The host's scripts move the objects; a client runs none on them. A program switches transport with the one call: `host_udp`, `host_tcp` or `host_loopback`, and the `join_` of each.
 
