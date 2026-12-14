@@ -1,0 +1,138 @@
+# Settings: a game's options in a file of their own
+
+`ae3d.settings` keeps what a player chooses in an options menu -- the volume of
+each bus, the key bindings, the mouse's sensitivity, the graphics quality, the
+language -- typed, with defaults, in a file in the player's own configuration
+directory, read forgivingly and written atomically, telling the game of every
+change.
+
+```aether
+import ae3d.settings
+
+options = settings.store("mygame") {
+    version(2)
+    number("audio.master", 0.8)
+    range("audio.master", 0.0, 1.0)
+    number("input.mouse_sensitivity", 1.0)
+    integer("video.quality", engine.QUALITY_HIGH)
+    integer("video.msaa", 4)
+    flag("video.vsync", true)
+    text("language", "en")
+    key("input.jump", platform.KEY_SPACE)
+    rename("sound.volume", "audio.master")       // its name in version 1
+    migration(2, from_one, null)                 // run on a file older than 2
+}
+settings.load(options)                           // the file over the defaults
+
+volume = settings.get_number(options, "audio.master")
+settings.set_integer(options, "video.msaa", 8)   // told to the watchers
+settings.save(options)
+```
+
+The setters in the block are ordinary calls with the store first, so each also
+works as `settings.number(options, "audio.master", 0.8)`. (Aether reserves
+`float`, `int` and `bool`, so the kinds are `number`, `integer`, `flag`,
+`text` and `key`.)
+
+## The kinds
+
+| Declared with | Read with | Set with | In the file |
+|---|---|---|---|
+| `number(name, default)` | `get_number` | `set_number` | a JSON number |
+| `integer(name, default)` | `get_integer` (`get_number` too) | `set_integer` | a whole JSON number |
+| `flag(name, default)` | `get_flag` | `set_flag` | `true` or `false` |
+| `text(name, default)` | `get_text` | `set_text` | a string |
+| `key(name, default)` | `get_key` | `set_key` | the key's name, `"SPACE"`, `"W"`, `"F1"`, `"LEFT_SHIFT"` (a code with no name as its number) |
+
+`range(name, low, high)` bounds a number or an integer: a value outside it is
+refused by `set_*` and defaulted when read from the file. A `set_*` of an
+unknown name, of the wrong kind or out of range returns false and changes
+nothing. `reset(name)` and `reset_all` go back to the defaults; `is_default`,
+`has`, `kind_of`, `count` and `name_at` let a menu list them.
+
+## Where the file is
+
+`path(options)` is `<dir>/settings.json`, the directory being
+
+| Platform | Directory |
+|---|---|
+| Linux, the BSDs | `$XDG_CONFIG_HOME/<app>`, or `~/.config/<app>` |
+| macOS | `~/Library/Application Support/<app>` |
+| Windows | `%APPDATA%\<app>` (the profile's `AppData\Roaming` without it) |
+
+`dir(path)` puts it anywhere else (a portable install's own folder, a test's
+temporary directory) and `file_name(name)` names it. `config_dir(app)` is the
+platform's directory, `dir_for(os, app, home, xdg, appdata)` the same rule
+with its inputs given, which is how the test checks every platform on one.
+`save` makes the directory when it is not there.
+
+## Forgiving reading
+
+A player edits the file, a disk fills mid-write, an older or newer version of
+the game wrote it. None of that is an error; each is a warning
+(`warning_count`, `last_warning`, and a line on the console) and the game
+starts:
+
+- **No file**: the defaults, no warning (`found` is false: a first run).
+- **Not JSON, or not an object**: the file is moved aside to
+  `settings.json.bad`, so a save does not destroy what the player may want
+  back, and the defaults are used.
+- **A value of the wrong kind or out of range**: that setting's default; the
+  good values beside it are read.
+- **A name no setting has**: counted (`unknown_count`) and dropped at the next
+  save.
+- **An older version**: each `rename(old, new)` reads a setting under its old
+  name when the file has nothing under the new; then every `migration(to,
+  step, context)` with `to` after the file's version runs, oldest first. A
+  step reads the old file with `old_number`, `old_integer`, `old_flag`,
+  `old_text`, `old_has` and sets what it means now with `set_*`.
+- **A newer version**: what this version knows is read, with a warning.
+
+A save writes every setting and the store's version to `settings.json.tmp` and
+renames it over the file: a crash mid-save leaves the file there was.
+
+## Changes
+
+```aether
+settings.watch(options, applied, game)      // applied(context, store, name)
+```
+
+A watcher is told the setting's name after each change: a `set_*` that changed
+the value, a `reset`, and a `load`, which tells each setting it changed once the
+whole file is in. A game applies its options there -- the quality preset, the
+buses' volumes, the bindings -- and an options menu that only writes the store
+needs nothing else. `unwatch` with the number `watch` answered.
+
+## Keys and actions
+
+```aether
+settings.bind_keys(options, engine.engine_input(e), "input.")
+```
+
+binds every key setting named `input.<action>` to that action of `ae3d.input`,
+in place of the key it bound before (`input.unbind_key`): a rebinding saved in
+the options menu is the game's controls at the next start, and immediately if
+called from a watcher. An action's other bindings -- a pad button, a second key
+-- are kept. `key_name` and `key_from_name` turn codes into the names the file
+writes and back.
+
+## What it is not
+
+`ae3d.persist` is the save games: a scene's state in a slot, many of them,
+written as the game is played. Settings are the player's, one file, the same
+across every save, and read before the first frame. Nothing in ae3d kept
+options before this: the engine's own settings (`engine_set_*`) are what a
+scene asks for, and `std.config` is a process's read-only key-value store.
+
+## Checked
+
+`tests/test_settings.ae` (73 checks, headless, in a temporary directory): the
+directory on each platform; defaults with no file; setting, refusals, watchers
+in order; a save read back by a fresh store; a first get loading; resets; a
+damaged file value by value; a file that is not JSON set aside; an empty file,
+an array, no settings; an old file renamed and migrated, once, then saved at the
+new version; a newer file; keys by name both ways; keys bound to actions and
+rebound with the pad's binding kept; a directory that cannot be made.
+
+`examples/options_menu.ae` keeps a quality, three volumes, a sensitivity and a
+key in a menu, applied through a watcher and saved as the menu closes.

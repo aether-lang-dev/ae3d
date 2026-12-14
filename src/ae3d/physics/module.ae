@@ -29,6 +29,7 @@ import aephysics.hull
 import aephysics.manifold
 import aephysics.distance
 import aephysics.mesh
+import aephysics.height_field
 import aephysics.material
 import aephysics.shape
 import aephysics.dynamics
@@ -51,6 +52,7 @@ import ae3d.viewpoint
 import ae3d.persist
 import ae3d.component
 import ae3d.agent
+import ae3d.overlap
 import std.strarr
 import std.json
 
@@ -65,6 +67,10 @@ exports (
     rigidbody_point_velocity, rigidbody_angular_velocity, rigidbody_set_angular_velocity, ball_joint, joint_free, joint_valid, broken_joints, broken_joint, hull_of_mesh_placed, hull_volume, shape_overlaps_body, shape_deep_in, rigidbody_mass, rigidbody_set_mass_data, rigidbody_mass_set, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_collider, sphere_collider, capsule_collider, cylinder_collider, mesh_collider, hull_collider,
     hull_of_mesh, mesh_of_mesh, convex_collider_of_model, mesh_collider_of_model,
+    Heightfield, heightfield, heightfield_new, heightfield_free, heightfield_collider, field_heights, field_from_function, field_origin, field_friction, field_restitution, field_height_range,
+    heightfield_height, heightfield_normal, heightfield_covers, heightfield_at, heightfield_columns, heightfield_rows, heightfield_cell, heightfield_shape, heightfield_object, heightfield_bytes, heightfield_builds,
+    heightfield_mesh, heightfield_draw,
+    overlap_volume, sight_clear,
     vehicle, vehicle_free, vehicle_drive, vehicle_speed, vehicle_chassis, vehicle_wheel,
     ragdoll, ragdoll_free, ragdoll_destroy, ragdoll_bone, ragdoll_set_order_keys, ragdoll_human,ragdoll_set_velocity, ragdoll_still, ragdoll_kick,
     ragdoll_stand, ragdoll_release, ragdoll_stands, ragdoll_keep_animation, ragdoll_set_object, ragdoll_is_standing, ragdoll_turn, ragdoll_of_shape, hit_event_count, hit_event,
@@ -183,6 +189,7 @@ struct Physics {
     meets: ptr
     ignored: ptr
     placed: ptr
+    fields: ptr                    // list of *Heightfield made here (heightfield)
 }
 
 // Two objects that do not collide with each other (ignore_collision): a
@@ -235,6 +242,7 @@ struct Collider {
     shape: ShapeId
     hull: ptr                      // *HullData, or null
     mesh: ptr                      // *MeshData, or null
+    field: ptr                     // *HeightFieldData, or null: the collider's alone
     trigger: bool                  // a sensor: it overlaps and is told, it does not collide
 }
 
@@ -454,6 +462,7 @@ attach(e: *Engine) -> *Physics {
     }
     p.ignored = list.new()
     p.placed = list.new()
+    p.fields = list.new()
     p.sub_steps = 4
     // AE3D_ANKLES=1: every ragdoll made here with feet of its own
     // (physics_set_ankles), as the muscles were tuned on; read once, here.
@@ -773,16 +782,14 @@ physics_free(p: *Physics) {
         heap.free(hook)
     }
     list.free(p.hooks)
-    while list.size(p.ignored) > 0 {
-        heap.free(list.get_raw(p.ignored, 0))
-        list.remove(p.ignored, 0)
+    // The height fields' own heights; their shapes go with their bodies below.
+    while list.size(p.fields) > 0 {
+        hf = list.get_raw(p.fields, 0) as *Heightfield
+        list.remove(p.fields, 0)
+        free(hf.heights)
+        heap.free(hf)
     }
-    list.free(p.ignored)
-    while list.size(p.placed) > 0 {
-        heap.free(list.get_raw(p.placed, 0))
-        list.remove(p.placed, 0)
-    }
-    list.free(p.placed)
+    list.free(p.fields)
     free(p.meets)
     // Every body off its object, the last first: the component's destroy
     // hook releases the body, its shapes' hulls and meshes and its record.
@@ -796,6 +803,19 @@ physics_free(p: *Physics) {
             release_rigidbody(rb)
         }
     }
+    // The pairs and the layers kept for objects after the bodies: releasing a
+    // body forgets its pairs (forget_object), which read the list freed
+    // before them here until now.
+    while list.size(p.ignored) > 0 {
+        heap.free(list.get_raw(p.ignored, 0))
+        list.remove(p.ignored, 0)
+    }
+    list.free(p.ignored)
+    while list.size(p.placed) > 0 {
+        heap.free(list.get_raw(p.placed, 0))
+        list.remove(p.placed, 0)
+    }
+    list.free(p.placed)
     count = list.size(p.ragdolls)
     i = 0
     while i < count {
@@ -949,6 +969,8 @@ release_rigidbody(rb: *Rigidbody) {
 release_source(p: *Physics, col: *Collider) {
     if col.hull != null && !held(p, col.hull, true) { hull.destroy_hull(col.hull as *HullData) }
     if col.mesh != null && !held(p, col.mesh, false) { mesh.destroy_mesh(col.mesh as *MeshData) }
+    if col.field != null { height_field.destroy_height_field(col.field as *HeightFieldData) }
+    col.field = null
 }
 
 held(p: *Physics, source: ptr, is_hull: bool) -> bool {
@@ -1017,6 +1039,7 @@ keep_collider(rb: *Rigidbody, shape: ShapeId, h: @keep ptr, md: @keep ptr) -> Sh
     col.shape = shape
     col.hull = h
     col.mesh = md
+    col.field = null
     if dynamics.shape_is_valid(shape) && dynamics.shape_is_sensor(shape) {
         col.trigger = true
         p = rb.physics as *Physics
@@ -12585,4 +12608,633 @@ ray_json(p: *Physics, request: ptr) -> ptr {
         json.object_set_raw(out, "body", owner_json(p, body))
     }
     return out
+}
+
+// --- height fields ---------------------------------------------------------------------------------------------
+//
+// Terrain as a grid of heights (#physics-queries): aephysics's height field,
+// one shape for the whole ground, not a triangle mesh of it. Bodies rest on
+// it, wheels and characters cross it and rays and overlaps meet it as they
+// do any collider; its memory is two bytes a grid point and three a cell,
+// against a mesh's vertices, triangles and tree (heightfield_bytes).
+//
+//     ground = engine.object(e, "Ground", null)
+//     hills = physics.heightfield(ground, 129, 129, 0.5) {
+//         field_from_function(rolling, null)    // height at (x, z) metres in the object's frame
+//         field_origin(core.vec3(-32.0, 0.0, -32.0))
+//         field_friction(0.8)
+//     }
+//     physics.heightfield_draw(hills)           // the same heights drawn
+//
+// Grid point (column, row) stands at (column * cell, height, row * cell) in
+// the object's frame, x along the columns and z along the rows; a cell is
+// two triangles split from (column + 1, row) to (column, row + 1), as
+// aephysics splits them, and heightfield_mesh splits them the same, so what
+// is drawn is what is collided with. The heights are quantised to 16 bits
+// over their range (or field_height_range's, which neighbouring fields share
+// so their edges meet); the field keeps the quantised heights, so
+// heightfield_height and the drawn mesh give the collided surface exactly.
+
+struct Heightfield {
+    physics: ptr                   // *Physics
+    object: ptr                    // *GameObject
+    columns: int                   // grid points along x
+    rows: int                      // grid points along z
+    cell: float                    // metres between grid points
+    heights: ptr                   // float[columns * rows], index row * columns + column, as collided
+    material: SurfaceMaterial
+    shape: ShapeId
+    low: float                     // the quantisation range, when field_height_range gave one
+    high: float
+    ranged: bool
+    bytes: int                     // the field's block
+    builds: int                    // how many times the shape was made
+}
+
+// A height field on object `o` (a static body made for it if it has none),
+// `columns` by `rows` grid points `cell` metres apart, flat at the object's
+// height until heights are given; the block after it sets the rest
+// (field_heights, field_from_function, field_origin, field_friction,
+// field_restitution, field_height_range). Null when the engine has no
+// physics or the grid is under 2 by 2.
+heightfield(o: *GameObject, columns: int, rows: int, cell: float) -> *Heightfield {
+    return heightfield_new(o, columns, rows, cell)
+}
+
+heightfield_new(o: *GameObject, columns: int, rows: int, cell: float) -> *Heightfield {
+    if o == null || columns < 2 || rows < 2 || cell <= 0.0 { return null }
+    p = of(engine.of(o))
+    if p == null { return null }
+    hf = heap.new(Heightfield)
+    hf.physics = p as ptr
+    hf.object = o as ptr
+    hf.columns = columns
+    hf.rows = rows
+    hf.cell = cell
+    hf.heights = calloc(columns * rows, 8)
+    hf.material = material(0.6, 0.0)
+    hf.shape = dynamics.null_shape_id()
+    list.add_raw(p.fields, hf as ptr)
+    field_build(hf)
+    return hf
+}
+
+// The field's shape off its object and its heights freed.
+heightfield_free(hf: *Heightfield) {
+    if hf == null { return }
+    p = hf.physics as *Physics
+    if dynamics.shape_is_valid(hf.shape) { collider_remove(hf.object as *GameObject, hf.shape) }
+    i = 0
+    while i < list.size(p.fields) {
+        if list.get_raw(p.fields, i) == hf as ptr { list.remove(p.fields, i); break }
+        i = i + 1
+    }
+    free(hf.heights)
+    heap.free(hf)
+}
+
+// A height field made by hand (aephysics.height_field.create_height_field)
+// as a collider on `o`: the field is the collider's from here, freed with
+// it. heightfield is the way to make one; this is the seam under it.
+heightfield_collider(o: *GameObject, field: @keep *HeightFieldData, m: SurfaceMaterial) -> ShapeId {
+    rb = body_for_collider(o)
+    if rb == null || field == null { return dynamics.null_shape_id() }
+    sdef = collider_def(rb, m, dynamics.default_shape_def().density, false)
+    note_collider(rb, COLLIDER_MESH, m, 0.0)
+    made = keep_collider(rb, dynamics.create_height_field_shape(rb.body_id, &sdef, field), null, null)
+    if !dynamics.shape_is_valid(made) {
+        height_field.destroy_height_field(field)
+        return made
+    }
+    col = list.get_raw(rb.colliders, list.size(rb.colliders) - 1) as *Collider
+    col.field = field as ptr
+    return made
+}
+
+// The field made again from its heights: the shape it had off its body, the
+// new one on, the heights read back as they were quantised.
+field_build(hf: *Heightfield) {
+    o = hf.object as *GameObject
+    if dynamics.shape_is_valid(hf.shape) { collider_remove(o, hf.shape) }
+    hf.shape = dynamics.null_shape_id()
+    n = hf.columns * hf.rows
+    h = hf.heights as float[]
+    low = h[0]
+    high = h[0]
+    i = 1
+    while i < n {
+        if h[i] < low { low = h[i] }
+        if h[i] > high { high = h[i] }
+        i = i + 1
+    }
+    if hf.ranged {
+        low = hf.low
+        high = hf.high
+    }
+    def = height_field.height_field_def()
+    def.heights = hf.heights
+    def.scale = math.vec3(hf.cell, 1.0, hf.cell)
+    def.count_x = hf.columns
+    def.count_z = hf.rows
+    def.global_minimum_height = low
+    def.global_maximum_height = high
+    field = height_field.create_height_field(&def)
+    if field == null { return }
+    hf.bytes = field.byte_count
+    // What the field holds, as the field holds it.
+    i = 0
+    while i < n {
+        h[i] = height_field.height_field_height(field, i)
+        i = i + 1
+    }
+    hf.shape = heightfield_collider(o, field, hf.material)
+    hf.builds = hf.builds + 1
+}
+
+// ── Settings: in the block, or called with the field first ──────────────
+
+// The heights, `values` a float[columns * rows], index row * columns +
+// column, in metres up the object's frame. The field made again.
+field_heights(_ctx: ptr, values: ptr) {
+    hf = _ctx as *Heightfield
+    if hf == null || values == null { return }
+    from = values as float[]
+    to = hf.heights as float[]
+    i = 0
+    while i < hf.columns * hf.rows {
+        to[i] = from[i]
+        i = i + 1
+    }
+    field_build(hf)
+}
+
+// The heights from a function of (x, z) in metres in the object's frame,
+// handed `context`: sampled at every grid point. The field made again.
+field_from_function(_ctx: ptr, height: fn(float, float, ptr) -> float, context: ptr) {
+    hf = _ctx as *Heightfield
+    if hf == null || height == null { return }
+    to = hf.heights as float[]
+    row = 0
+    while row < hf.rows {
+        column = 0
+        while column < hf.columns {
+            to[row * hf.columns + column] = height((column as float) * hf.cell, (row as float) * hf.cell, context)
+            column = column + 1
+        }
+        row = row + 1
+    }
+    field_build(hf)
+}
+
+// Grid point (0, 0) at `at`: the object, and its body, placed there.
+field_origin(_ctx: ptr, at: Vec3) {
+    hf = _ctx as *Heightfield
+    if hf == null { return }
+    o = hf.object as *GameObject
+    behaviour.object_set_position(o, at)
+    rb = rigidbody_of(o)
+    if rb != null { rigidbody_place(rb, behaviour.object_world_position(o), behaviour.object_world_rotation(o)) }
+}
+
+field_friction(_ctx: ptr, friction: float) {
+    hf = _ctx as *Heightfield
+    if hf == null { return }
+    hf.material.friction = friction
+    if dynamics.shape_is_valid(hf.shape) { dynamics.shape_set_friction(hf.shape, friction) }
+}
+
+field_restitution(_ctx: ptr, restitution: float) {
+    hf = _ctx as *Heightfield
+    if hf == null { return }
+    hf.material.restitution = restitution
+    if dynamics.shape_is_valid(hf.shape) { dynamics.shape_set_restitution(hf.shape, restitution) }
+}
+
+// The range the heights are quantised over, `low` to `high` metres: fields
+// side by side given one range quantise alike, so their shared edges meet
+// exactly. Heights outside it are held to it. The field made again.
+field_height_range(_ctx: ptr, low: float, high: float) {
+    hf = _ctx as *Heightfield
+    if hf == null || high < low { return }
+    hf.low = low
+    hf.high = high
+    hf.ranged = true
+    field_build(hf)
+}
+
+// ── Reading it ──────────────────────────────────────────────────────────
+
+heightfield_columns(hf: *Heightfield) -> int { return hf.columns }
+heightfield_rows(hf: *Heightfield) -> int { return hf.rows }
+heightfield_cell(hf: *Heightfield) -> float { return hf.cell }
+heightfield_shape(hf: *Heightfield) -> ShapeId { return hf.shape }
+heightfield_object(hf: *Heightfield) -> *GameObject { return hf.object as *GameObject }
+// The bytes the physics holds for the field.
+heightfield_bytes(hf: *Heightfield) -> int { return hf.bytes }
+// How many times its shape has been made (once, and again for each change).
+heightfield_builds(hf: *Heightfield) -> int { return hf.builds }
+
+// Grid point (column, row)'s height in the object's frame, as collided.
+heightfield_at(hf: *Heightfield, column: int, row: int) -> float {
+    if hf == null || column < 0 || row < 0 || column >= hf.columns || row >= hf.rows { return 0.0 }
+    return (hf.heights as float[])[row * hf.columns + column]
+}
+
+// A world point in the field's frame.
+field_local(hf: *Heightfield, at: Vec3) -> Vec3 {
+    o = hf.object as *GameObject
+    return core.quat_apply(core.quat_conjugate(behaviour.object_world_rotation(o)), core.v3_sub(at, behaviour.object_world_position(o)))
+}
+
+// Whether the world's (x, z) is over the field.
+heightfield_covers(hf: *Heightfield, x: float, z: float) -> bool {
+    if hf == null { return false }
+    local = field_local(hf, core.vec3(x, 0.0, z))
+    u = local.x / hf.cell
+    v = local.z / hf.cell
+    return u >= 0.0 && v >= 0.0 && u <= ((hf.columns - 1) as float) && v <= ((hf.rows - 1) as float)
+}
+
+// The surface's height in the field's frame at (u, v) grid units, on the
+// cell's triangle that holds it; held to the grid's edge outside it.
+local_height(hf: *Heightfield, u_in: float, v_in: float) -> float {
+    u = core.clampf(u_in, 0.0, ((hf.columns - 1) as float))
+    v = core.clampf(v_in, 0.0, ((hf.rows - 1) as float))
+    column = u as int
+    row = v as int
+    if column > hf.columns - 2 { column = hf.columns - 2 }
+    if row > hf.rows - 2 { row = hf.rows - 2 }
+    fx = u - (column as float)
+    fz = v - (row as float)
+    h = hf.heights as float[]
+    h00 = h[row * hf.columns + column]
+    h10 = h[row * hf.columns + column + 1]
+    h01 = h[(row + 1) * hf.columns + column]
+    h11 = h[(row + 1) * hf.columns + column + 1]
+    // The cell's diagonal runs from (column + 1, row) to (column, row + 1).
+    if fx + fz <= 1.0 { return h00 + fx * (h10 - h00) + fz * (h01 - h00) }
+    return h11 + (1.0 - fx) * (h01 - h11) + (1.0 - fz) * (h10 - h11)
+}
+
+// The surface's world height at the world's (x, z) -- for an unturned
+// field, or one turned about the up -- as collided: on the triangle under
+// it. Held to the field's edge outside it (heightfield_covers says).
+heightfield_height(hf: *Heightfield, x: float, z: float) -> float {
+    if hf == null { return 0.0 }
+    local = field_local(hf, core.vec3(x, 0.0, z))
+    return local_height(hf, local.x / hf.cell, local.z / hf.cell) + behaviour.object_world_position(hf.object as *GameObject).y
+}
+
+// The surface's world normal at the world's (x, z): its triangle's.
+heightfield_normal(hf: *Heightfield, x: float, z: float) -> Vec3 {
+    if hf == null { return core.vec3(0.0, 1.0, 0.0) }
+    local = field_local(hf, core.vec3(x, 0.0, z))
+    u = core.clampf(local.x / hf.cell, 0.0, ((hf.columns - 1) as float))
+    v = core.clampf(local.z / hf.cell, 0.0, ((hf.rows - 1) as float))
+    column = u as int
+    row = v as int
+    if column > hf.columns - 2 { column = hf.columns - 2 }
+    if row > hf.rows - 2 { row = hf.rows - 2 }
+    fx = u - (column as float)
+    fz = v - (row as float)
+    h = hf.heights as float[]
+    h00 = h[row * hf.columns + column]
+    h10 = h[row * hf.columns + column + 1]
+    h01 = h[(row + 1) * hf.columns + column]
+    h11 = h[(row + 1) * hf.columns + column + 1]
+    dx = h10 - h00
+    dz = h01 - h00
+    if fx + fz > 1.0 {
+        dx = h11 - h01
+        dz = h11 - h10
+    }
+    n = core.v3_normalize(core.vec3(0.0 - dx, hf.cell, 0.0 - dz))
+    return core.quat_apply(behaviour.object_world_rotation(hf.object as *GameObject), n)
+}
+
+// A mesh of the field as collided, in the object's frame: a vertex a grid
+// point (uv 0 to 1 across the field, its normal the grid's slope there),
+// each cell's two triangles split as the field splits them. The caller's,
+// or a model's once handed to one.
+heightfield_mesh(hf: *Heightfield) -> ptr {
+    if hf == null { return null }
+    mesh = core.mesh_create()
+    core.mesh_reserve(mesh, hf.columns * hf.rows, (hf.columns - 1) * (hf.rows - 1) * 6)
+    h = hf.heights as float[]
+    row = 0
+    while row < hf.rows {
+        column = 0
+        while column < hf.columns {
+            c0 = column - 1
+            c1 = column + 1
+            r0 = row - 1
+            r1 = row + 1
+            if c0 < 0 { c0 = 0 }
+            if r0 < 0 { r0 = 0 }
+            if c1 > hf.columns - 1 { c1 = hf.columns - 1 }
+            if r1 > hf.rows - 1 { r1 = hf.rows - 1 }
+            slope_x = (h[row * hf.columns + c1] - h[row * hf.columns + c0]) / (((c1 - c0) as float) * hf.cell)
+            slope_z = (h[r1 * hf.columns + column] - h[r0 * hf.columns + column]) / (((r1 - r0) as float) * hf.cell)
+            core.mesh_push_vertex(mesh, core.vec3((column as float) * hf.cell, h[row * hf.columns + column], (row as float) * hf.cell),
+                                  (column as float) / ((hf.columns - 1) as float), (row as float) / ((hf.rows - 1) as float),
+                                  core.v3_normalize(core.vec3(0.0 - slope_x, 1.0, 0.0 - slope_z)))
+            column = column + 1
+        }
+        row = row + 1
+    }
+    row = 0
+    while row < hf.rows - 1 {
+        column = 0
+        while column < hf.columns - 1 {
+            i00 = row * hf.columns + column
+            i10 = i00 + 1
+            i01 = i00 + hf.columns
+            i11 = i01 + 1
+            core.mesh_push_triangle(mesh, i00, i01, i10)
+            core.mesh_push_triangle(mesh, i11, i10, i01)
+            column = column + 1
+        }
+        row = row + 1
+    }
+    return mesh
+}
+
+// The field drawn: its object's model given heightfield_mesh (the object's
+// own model, or one made for it, put in the renderer). The model.
+heightfield_draw(hf: *Heightfield) -> *Model {
+    if hf == null { return null }
+    o = hf.object as *GameObject
+    e = engine.of(o)
+    m = behaviour.object_transform(o)
+    engine.engine_remove_model(e, m)
+    core.model_set_mesh(m, heightfield_mesh(hf))
+    engine.engine_add_model(e, m)
+    return m
+}
+
+// --- overlap queries -------------------------------------------------------------------------------------------
+//
+// What a volume -- a sphere, a box, a capsule, a cone (ae3d.overlap) --
+// touches in the world, nearest first, into an Overlaps made once:
+//
+//     hits = overlap.overlaps(32) { overlap_exclude(me) }
+//     n = physics.overlap_volume(p, hits, overlap.sphere(at, 2.0))
+//
+// Each collider is tested against the volume's exact shape (aephysics's
+// GJK; a cone as its inscribed polytope, overlap.cone_points), past the
+// layers the Overlaps' mask leaves out, its excluded objects, and the static
+// world or the moving bodies when it says so. Triggers are not hit. A hit
+// names the object whose Rigidbody was met, or the ragdoll and bone; its
+// distance is from the volume's reference (a sphere's or a box's centre, a
+// capsule's segment, a cone's apex) to the collider's nearest point.
+
+struct OverlapProbe {
+    physics: ptr                   // *Physics
+    hits: ptr                      // *Overlaps
+    volume: Volume
+    count: int                     // the volume's points, in the Overlaps' scratch
+    radius: float
+}
+
+// The colliders the volume touches, into `h` (its hits cleared first). How
+// many were kept.
+overlap_volume(p: *Physics, h: *Overlaps, v: Volume) -> int {
+    if h == null { return 0 }
+    overlap.begin(h)
+    if p == null { return 0 }
+    pts = overlap.scratch_points(h) as Vec3[]
+    count = 1
+    radius = 0.0
+    pts[0] = core.vec3(0.0, 0.0, 0.0)
+    if v.kind == overlap.SPHERE {
+        radius = v.radius
+    } else if v.kind == overlap.CAPSULE {
+        pts[1] = core.v3_sub(v.b, v.a)
+        count = 2
+        radius = v.radius
+    } else if v.kind == overlap.BOX {
+        k = 0
+        while k < 8 {
+            sx = 1.0
+            sy = 1.0
+            sz = 1.0
+            if (k & 1) != 0 { sx = 0.0 - 1.0 }
+            if (k & 2) != 0 { sy = 0.0 - 1.0 }
+            if (k & 4) != 0 { sz = 0.0 - 1.0 }
+            pts[k] = core.quat_apply(v.rotation, core.vec3(sx * v.half.x, sy * v.half.y, sz * v.half.z))
+            k = k + 1
+        }
+        count = 8
+    } else {
+        count = overlap.cone_points(v, pts as ptr)
+    }
+    probe = OverlapProbe { physics: p as ptr, hits: h as ptr, volume: v, count: count, radius: radius }
+    physics_world.overlap_shape(p.world_id, v.a, distance.shape_proxy(pts as ptr, count, radius), query_filter(overlap.mask_of(h)),
+                                overlap_visitor, (&probe) as ptr)
+    return overlap.hit_count(h)
+}
+
+overlap_visitor(shape_id: ShapeId, context: ptr) -> bool {
+    probe = context as *OverlapProbe
+    p = probe.physics as *Physics
+    h = probe.hits as *Overlaps
+    if dynamics.shape_is_sensor(shape_id) { return true }
+    body = dynamics.shape_get_body(shape_id)
+    still = dynamics.body_get_type(body) == dynamics.BODY_STATIC
+    if still && !overlap.wants_static(h) { return true }
+    if !still && !overlap.wants_moving(h) { return true }
+    data = dynamics.body_get_user_data(body)
+    object = null as ptr
+    ragdoll = null as ptr
+    if data != null {
+        n = list.size(p.rigidbodies)
+        i = 0
+        while i < n && object == null {
+            if list.get_raw(p.rigidbodies, i) == data { object = (data as *Rigidbody).object }
+            i = i + 1
+        }
+        n = list.size(p.ragdolls)
+        i = 0
+        while i < n && object == null && ragdoll == null {
+            if list.get_raw(p.ragdolls, i) == data { ragdoll = data }
+            i = i + 1
+        }
+    }
+    if object != null && overlap.excluded(h, object) { return true }
+    if ragdoll != null && overlap.excluded(h, (ragdoll as *Ragdoll).object) { return true }
+    t = dynamics.body_get_transform(body)
+    if !volume_meets(probe.volume, shape_id, t, probe.count, probe.radius, overlap.scratch_points(h)) { return true }
+    hit = overlap.hit_new(0.0, probe.volume.a)
+    nearest_to_volume(probe.volume, shape_id, t, overlap.scratch_points(h), &hit)
+    hit.object = object
+    hit.ragdoll = ragdoll
+    if ragdoll != null {
+        hit.object = (ragdoll as *Ragdoll).object
+        hit.bone = ragdoll_bone_of_body(ragdoll as *Ragdoll, body)
+    }
+    hit.is_static = still
+    hit.key0 = body.index1 as long
+    hit.key1 = shape_id.index1 as long
+    overlap.offer(h, hit)
+    return true
+}
+
+// The scratch past the query's own points (overlap.SCRATCH_POINTS in all):
+// those points in a shape's frame, the reference's (2) and a triangle's (3).
+const LOCAL_AT = 128
+const REF_AT = 250
+const TRIANGLE_AT = 252
+
+struct NearestProbe {
+    ref: ShapeProxy
+    triangle: ptr                  // Vec3[3]
+    best: float
+    point: Vec3                    // in the shape's frame
+}
+
+// A triangle of a mesh or a field, in the shape's frame, against the probe's
+// proxy.
+nearest_triangle_visitor(a: Vec3, b: Vec3, c: Vec3, index: int, context: ptr) -> bool {
+    np = context as *NearestProbe
+    tri = np.triangle as Vec3[]
+    tri[0] = a
+    tri[1] = b
+    tri[2] = c
+    input = DistanceInput { proxy_a: distance.shape_proxy(np.triangle, 3, 0.0), proxy_b: np.ref, transform: math.transform_identity(), use_radii: true }
+    cache = distance.empty_cache()
+    out = distance.shape_distance(&input, &cache, null, 0)
+    if out.distance < np.best {
+        np.best = out.distance
+        np.point = out.point_a
+        if out.distance == 0.0 { np.point = out.point_b }
+    }
+    return np.best > 0.0
+}
+
+// How far shape `shape_id` (on a body at `t`) is from `proxy` (given in the
+// shape's frame), and its point nearest it, in the shape's frame: against
+// its own proxy, or the triangles of a mesh or a field within the volume's
+// bounds. `known` false for a shape this cannot measure (a cylinder's proxy
+// is a polygon; a compound's children).
+struct Nearest {
+    known: bool
+    gap: float
+    point: Vec3
+}
+
+shape_nearest(v: Volume, shape_id: ShapeId, t: Transform, proxy: ShapeProxy, scratch: @keep ptr) -> Nearest {
+    found = Nearest { known: false, gap: 0.0, point: math.vec3_zero() }
+    kind = dynamics.shape_get_type(shape_id)
+    if kind == shape.SHAPE_MESH || kind == shape.SHAPE_HEIGHT_FIELD {
+        // The triangles within the volume's bounds, in the shape's frame.
+        lower = overlap.volume_bounds_lower(v)
+        upper = overlap.volume_bounds_upper(v)
+        lo = math.inv_transform_point(t, lower)
+        hi = lo
+        k = 1
+        while k < 8 {
+            x = lower.x
+            y = lower.y
+            z = lower.z
+            if (k & 1) != 0 { x = upper.x }
+            if (k & 2) != 0 { y = upper.y }
+            if (k & 4) != 0 { z = upper.z }
+            q = math.inv_transform_point(t, core.vec3(x, y, z))
+            lo = math.min_vec3(lo, q)
+            hi = math.max_vec3(hi, q)
+            k = k + 1
+        }
+        np = NearestProbe { ref: proxy, triangle: scratch + TRIANGLE_AT * sizeof(Vec3), best: math.MAX_FLOAT, point: math.vec3_zero() }
+        if kind == shape.SHAPE_MESH {
+            mesh.query_mesh(dynamics.shape_get_mesh(shape_id), AABB { lower: lo, upper: hi }, nearest_triangle_visitor, (&np) as ptr)
+        } else {
+            height_field.query_height_field(dynamics.shape_get_height_field(shape_id), AABB { lower: lo, upper: hi }, nearest_triangle_visitor, (&np) as ptr)
+        }
+        if np.best < math.MAX_FLOAT {
+            found.known = true
+            found.gap = np.best
+            found.point = np.point
+        }
+        return found
+    }
+    if kind != shape.SHAPE_SPHERE && kind != shape.SHAPE_CAPSULE && kind != shape.SHAPE_HULL { return found }
+    ws = dynamics.get_shape_full_id(dynamics.world_at(shape_id.world0), shape_id)
+    own = shape.make_shape_proxy(&ws.geometry)
+    if own.count == 0 { return found }
+    input = DistanceInput { proxy_a: own, proxy_b: proxy, transform: math.transform_identity(), use_radii: true }
+    cache = distance.empty_cache()
+    out = distance.shape_distance(&input, &cache, null, 0)
+    found.known = true
+    found.gap = out.distance
+    found.point = out.point_a
+    if out.distance == 0.0 { found.point = out.point_b }
+    return found
+}
+
+// aephysics's overlap counts shapes within half a millimetre as touching
+// (sphere.OVERLAP_SLOP); a hit is kept only when the shape and the volume
+// truly meet, to this.
+const OVERLAP_EXACT = 0.000000001
+
+// Whether the shape truly meets the volume (its points, `count` of them
+// with `radius`, relative to the volume's first point, in the scratch's
+// head), measured in the shape's frame.
+volume_meets(v: Volume, shape_id: ShapeId, t: Transform, count: int, radius: float, scratch: @keep ptr) -> bool {
+    given = scratch as Vec3[]
+    local = (scratch + LOCAL_AT * sizeof(Vec3)) as Vec3[]
+    k = 0
+    while k < count {
+        local[k] = math.inv_transform_point(t, core.v3_add(v.a, given[k]))
+        k = k + 1
+    }
+    found = shape_nearest(v, shape_id, t, distance.shape_proxy(scratch + LOCAL_AT * sizeof(Vec3), count, radius), scratch)
+    if !found.known { return true }
+    return found.gap <= OVERLAP_EXACT
+}
+
+// How far the shape is from the volume's reference (a point, a capsule's
+// segment), and its point nearest it, into `hit`.
+nearest_to_volume(v: Volume, shape_id: ShapeId, t: Transform, scratch: @keep ptr, hit: *OverlapHit) {
+    refs = (scratch + REF_AT * sizeof(Vec3)) as Vec3[]
+    refs[0] = math.inv_transform_point(t, v.a)
+    count = 1
+    if v.kind == overlap.CAPSULE {
+        refs[1] = math.inv_transform_point(t, v.b)
+        count = 2
+    }
+    found = shape_nearest(v, shape_id, t, distance.shape_proxy(scratch + REF_AT * sizeof(Vec3), count, 0.0), scratch)
+    if !found.known { return }
+    hit.distance = found.gap
+    hit.point = math.transform_point(t, found.point)
+}
+
+// Whether an eye at `from` sees the point `to` on `target` (a *GameObject,
+// or null): a ray between them meets nothing before it but the target's
+// own colliders, within 2 cm of the point. `context` is the *Physics. The
+// shape of usable.sight's check: usable.sight(u, physics.sight_clear, p).
+sight_clear(from: Vec3, to: Vec3, target: ptr, context: ptr) -> bool {
+    p = context as *Physics
+    if p == null { return true }
+    way = core.v3_sub(to, from)
+    length = core.v3_len(way)
+    if length < 0.02 { return true }
+    probe = SightProbe { physics: p as ptr, target: target, blocked: false, before: (length - 0.02) / length }
+    physics_world.cast_ray(p.world_id, from, way, query_filter(ALL_LAYERS), sight_visitor, (&probe) as ptr)
+    return !probe.blocked
+}
+
+struct SightProbe {
+    physics: ptr                   // *Physics
+    target: ptr                    // *GameObject seen through to
+    blocked: bool
+    before: float                  // the fraction a blocker is met before
+}
+
+sight_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float, material: long, triangle: int, child: int, context: ptr) -> float {
+    probe = context as *SightProbe
+    if dynamics.shape_is_sensor(shape_id) { return 0.0 - 1.0 }
+    if fraction >= probe.before { return 0.0 - 1.0 }
+    if probe.target != null && owned_by(probe.physics as *Physics, dynamics.body_get_user_data(dynamics.shape_get_body(shape_id)), probe.target) { return 0.0 - 1.0 }
+    probe.blocked = true
+    return 0.0
 }

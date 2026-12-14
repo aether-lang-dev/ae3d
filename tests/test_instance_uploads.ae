@@ -1,0 +1,300 @@
+// A few copies of an instanced model changed send only those copies
+// (docs/instance-uploads.md): the setters mark ranges, merged where near; a
+// whole-stream change, a first colour or datum, or more ranges than fit,
+// sends the stream whole as before. Drawn on OpenGL and Vulkan, every frame
+// after a ranged send is the frame a whole send draws, to the pixel, in the
+// stream's own order and in its clusters' (a copy recoloured, given data,
+// moved, scaled to nothing); the bytes sent are counted and go with the
+// copies changed, not the stream.
+import std.mem
+import ae3d.core
+import ae3d.platform
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+import ae3d.loader
+import ae3d.geometry
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern exit(code: int)
+
+const WIDTH = 192
+const HEIGHT = 144
+const SIDE = 64              // copies a side: 4096 in all
+const COPIES = SIDE * SIDE
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+field() -> *Model {
+    m = loader.cube(1.0)
+    core.model_matte(m, 0.8, 0.8, 0.8)
+    core.model_enable_instancing(m, COPIES)
+    core.model_enable_instance_colors(m)
+    i = 0
+    while i < COPIES {
+        x = ((i % SIDE) as float) * 2.0 - (SIDE as float)
+        z = 0.0 - ((i / SIDE) as float) * 2.0
+        core.model_set_instance_position(m, i, core.vec3(x, 0.5, z))
+        core.model_set_instance_color(m, i, 0.3 + 0.5 * (((i * 7) % 11) as float) / 11.0, 0.6, 0.4)
+        i = i + 1
+    }
+    return m
+}
+
+// --- the marks, headless --------------------------------------------------------------------
+
+mark_checks() {
+    m = field()
+    core.instance_dirty_clear(m)
+    check("a cleared stream has nothing marked", core.instance_dirty_count(m) == 0)
+    core.model_set_instance_color(m, 100, 1.0, 0.0, 0.0)
+    check("one copy's colour: one range [100, 101)", core.instance_dirty_count(m) == 1 && core.instance_dirty_lo(m, 0) == 100 &&
+          core.instance_dirty_hi(m, 0) == 101 && !core.instance_dirty_whole(m) && !core.instance_dirty_moved(m))
+    core.model_set_instance_color(m, 110, 1.0, 0.0, 0.0)
+    check("a copy near it widens the range", core.instance_dirty_count(m) == 1 && core.instance_dirty_hi(m, 0) == 111)
+    core.model_set_instance_data(m, 3000, 1.0, 0.0, 0.0, 0.0)
+    check("the first datum turns data on: the stream whole", core.instance_dirty_whole(m))
+    core.instance_dirty_clear(m)
+    core.model_set_instance_data(m, 3000, 0.5, 0.0, 0.0, 0.0)
+    core.model_set_instance_data(m, 50, 0.5, 0.0, 0.0, 0.0)
+    check("data then: two ranges far apart", core.instance_dirty_count(m) == 2 && !core.instance_dirty_whole(m))
+    core.model_set_instance_position(m, 51, core.vec3(0.0, 9.0, 0.0))
+    check("a move marks it moved, in the range beside it", core.instance_dirty_moved(m) && core.instance_dirty_count(m) == 2)
+    core.instance_dirty_clear(m)
+    k = 0
+    while k < core.INSTANCE_RANGES + 4 {
+        core.model_set_instance_color(m, k * 60, 0.0, 1.0, 0.0)
+        k = k + 1
+    }
+    covered = 0
+    j = 0
+    while j < core.instance_dirty_count(m) {
+        covered = covered + core.instance_dirty_hi(m, j) - core.instance_dirty_lo(m, j)
+        j = j + 1
+    }
+    check("more marks than ranges: the nearest joined, ${covered} copies covered for ${core.INSTANCE_RANGES + 4} marks",
+          core.instance_dirty_count(m) == core.INSTANCE_RANGES && covered < 4 * 200 && !core.instance_dirty_whole(m))
+    core.instance_dirty_clear(m)
+    k = 0
+    while k < 4000 {
+        core.model_set_instance_color(m, (k * 7919) % COPIES, 0.0, 1.0, 0.0)
+        k = k + 1
+    }
+    spread = 0
+    j = 0
+    while j < core.instance_dirty_count(m) {
+        spread = spread + core.instance_dirty_hi(m, j) - core.instance_dirty_lo(m, j)
+        j = j + 1
+    }
+    check("thousands of scattered marks: the stream whole, or ranges over most of it (${spread} copies)",
+          core.instance_dirty_whole(m) || spread > COPIES / 2)
+    core.instance_dirty_clear(m)
+    core.model_set_instance_draw_count(m, COPIES - 1)
+    check("a new draw count is the stream whole", core.instance_dirty_whole(m))
+    core.instance_dirty_clear(m)
+    core.model_instances_changed(m)
+    check("and so is model_instances_changed", core.instance_dirty_whole(m) && m.instances_updated)
+    core.model_free(m)
+}
+
+// --- drawn ---------------------------------------------------------------------------------
+
+frame(b: *Backend, cam: *Camera, light: *Light) -> ptr {
+    core.backend_render(b, cam, light)
+    core.backend_render(b, cam, light)
+    core.backend_render(b, cam, light)
+    // OpenGL's readback answers the read before this one: read twice.
+    core.backend_frame_pixels(b)
+    out = calloc(WIDTH * HEIGHT, 4)
+    memcpy(out, core.backend_frame_pixels(b), (WIDTH * HEIGHT * 4) as long)
+    return out
+}
+
+differing(a: ptr, b: ptr) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if mem.get_byte(a, i) != mem.get_byte(b, i) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// `n` copies, spread over the field (`salt` picks which), recoloured.
+recolour(m: *Model, n: int, salt: int, r: float, g: float, bl: float) {
+    k = 0
+    while k < n {
+        core.model_set_instance_color(m, (k * 397 + salt * 131 + 5) % COPIES, r, g, bl)
+        k = k + 1
+    }
+}
+
+// The frame after a change sent as ranges, then the same stream sent whole
+// with ranged sends off: the two must be the same frame. Answers the bytes
+// the ranged send took.
+var g_steps = 0
+
+ranged_against_whole(b: *Backend, cam: *Camera, light: *Light, m: *Model, name: string, what: string) -> long {
+    core.set_ranged_instance_uploads(true)
+    from = core.instance_upload_bytes()
+    core.backend_render(b, cam, light)
+    sent = core.instance_upload_bytes() - from
+    ranged = frame(b, cam, light)
+    core.set_ranged_instance_uploads(false)
+    core.model_instances_changed(m)
+    whole = frame(b, cam, light)
+    core.set_ranged_instance_uploads(true)
+    d = differing(ranged, whole)
+    check("${name}: ${what}: sent as ranges, the frame sent whole draws (${d} channels differ, ${sent} bytes)", d == 0)
+    free(ranged)
+    free(whole)
+    // Still again, and clustered, before the next change.
+    frame(b, cam, light)
+    g_steps = g_steps + 1
+    return sent
+}
+
+drawn_checks(b: *Backend, name: string) {
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_fov(cam, 60.0)
+    core.camera_set_far(cam, 1000.0)
+    core.camera_set_position(cam, core.vec3(0.0, 40.0, 30.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0 - 50.0))
+    light = core.light_sun(core.vec3(0.3, 1.0, 0.4))
+    m = field()
+    core.backend_add_model(b, m)
+    core.backend_set_clear_color(b, 0.1, 0.1, 0.1)
+    // Still: clustered and sent once in their order.
+    first = frame(b, cam, light)
+    free(first)
+    clustered = geometry.inst_clusters(m.instances) != null
+    check("${name}: the still field is in clusters", clustered)
+    whole_bytes = core.instance_upload_bytes()
+    core.instance_upload_reset()
+    core.set_ranged_instance_uploads(false)
+    core.model_instances_changed(m)
+    core.backend_render(b, cam, light)
+    whole_bytes = core.instance_upload_bytes()
+    core.set_ranged_instance_uploads(true)
+    frame(b, cam, light)
+
+    // The bytes, in a steady run of changes with no whole send between:
+    // the first change after a whole send writes the ring's other buffer
+    // whole on Vulkan (it is behind by everything); from then on ranges.
+    recolour(m, 10, 0, 1.0, 0.1, 0.1)
+    core.backend_render(b, cam, light)
+    first_change = core.instance_upload_bytes()
+    core.instance_upload_reset()
+    recolour(m, 10, 1, 0.1, 0.1, 1.0)
+    core.backend_render(b, cam, light)
+    ten = core.instance_upload_bytes()
+    core.instance_upload_reset()
+    recolour(m, 40, 2, 0.1, 1.0, 0.1)
+    core.backend_render(b, cam, light)
+    forty = core.instance_upload_bytes()
+    check("${name}: a whole send is ${whole_bytes} bytes; ten copies sent ${ten}, forty ${forty}", ten > 0 && ten * 20 < whole_bytes)
+    check("${name}: forty copies cost more than ten and far less than the stream", forty > ten && forty * 5 < whole_bytes)
+    check("${name}: still in clusters, none of them moved", geometry.inst_clusters(m.instances) != null)
+
+    // The frames: each change sent as ranges against the same sent whole.
+    recolour(m, 10, 3, 1.0, 0.1, 0.1)
+    ranged_against_whole(b, cam, light, m, name, "ten copies recoloured")
+    recolour(m, 40, 4, 0.1, 1.0, 0.1)
+    ranged_against_whole(b, cam, light, m, name, "forty copies")
+    // Moves: one copy raised, and one scaled to nothing (a prop destroyed).
+    core.model_set_instance_position(m, 2048, core.vec3(0.0, 6.0, 0.0 - 64.0))
+    ranged_against_whole(b, cam, light, m, name, "a copy moved")
+    core.model_set_instance_transform(m, 1000, core.vec3(0.0, 0.5, 0.0 - 30.0), core.vec3(0.0, 0.0, 0.0), core.quat_ident())
+    ranged_against_whole(b, cam, light, m, name, "a copy scaled to nothing")
+    // A move in clusters is the stream whole, in its own order; moving
+    // every frame it stays so, and its moves go as ranges once the ring has
+    // caught up.
+    core.model_set_instance_position(m, 7, core.vec3(3.0, 3.0, 0.0 - 3.0))
+    core.backend_render(b, cam, light)
+    core.model_set_instance_position(m, 8, core.vec3(4.0, 3.0, 0.0 - 3.0))
+    core.backend_render(b, cam, light)
+    core.instance_upload_reset()
+    core.model_set_instance_position(m, 9, core.vec3(5.0, 3.0, 0.0 - 3.0))
+    core.backend_render(b, cam, light)
+    one_move = core.instance_upload_bytes()
+    check("${name}: a copy moved in a moving stream sends a few copies' bytes (${one_move})", one_move > 0 && one_move * 50 < whole_bytes)
+    // Data of the program's own.
+    core.model_set_instance_data(m, 5, 1.0, 0.0, 0.0, 0.0)
+    ranged_against_whole(b, cam, light, m, name, "data turned on")
+    core.model_set_instance_data(m, 4000, 0.5, 0.5, 0.0, 0.0)
+    ranged_against_whole(b, cam, light, m, name, "one copy's data")
+    // Many ranges: one that holds them.
+    k = 0
+    while k < 100 {
+        core.model_set_instance_color(m, k * 40, 1.0, 1.0, 0.0)
+        k = k + 1
+    }
+    ranged_against_whole(b, cam, light, m, name, "a hundred marks, ranges joined")
+    // A new count is whole.
+    core.model_set_instance_draw_count(m, COPIES - 100)
+    ranged_against_whole(b, cam, light, m, name, "a new draw count")
+    println("  ${name}: whole ${whole_bytes} bytes, ten ${ten}, forty ${forty}, first after a whole send ${first_change}, a move in a moving stream ${one_move}")
+
+    core.backend_remove_model(b, m)
+    core.model_free(m)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+main() {
+    println("instance uploads: the copies changed, not the stream")
+    mark_checks()
+
+    context = offscreen.context_create(WIDTH, HEIGHT)
+    if context != null {
+        renderer = gl.renderer_new()
+        gl_pass = gl.backend(renderer)
+        if core.backend_init(&gl_pass, context, WIDTH, HEIGHT) {
+            target = offscreen.target_create(WIDTH, HEIGHT)
+            gl.renderer_set_target(renderer, target)
+            gl.renderer_set_msaa(renderer, false)
+            drawn_checks(&gl_pass, "opengl")
+            core.backend_cleanup(&gl_pass)
+            offscreen.target_destroy(target)
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    } else {
+        println("  opengl: SKIP no OpenGL context")
+    }
+    if vulkan.available() {
+        vulkan.set_samples(1)
+        vr = vulkan.renderer_new()
+        vpass = vulkan.backend(vr)
+        if core.backend_init(&vpass, null, WIDTH, HEIGHT) {
+            drawn_checks(&vpass, "vulkan")
+            core.backend_cleanup(&vpass)
+        } else {
+            println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(vr)
+    } else {
+        println("  vulkan: SKIP no Vulkan driver (${vulkan.last_error()})")
+    }
+
+    core.set_ranged_instance_uploads(true)
+    if g_failures == 0 {
+        println("instance uploads: all checks passed (${g_checks})")
+    } else {
+        println("instance uploads: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+}

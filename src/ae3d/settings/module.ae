@@ -1,0 +1,920 @@
+// ae3d.settings -- a game's options, typed, with their defaults, kept in a
+// file in the player's own configuration directory (docs/settings.md).
+//
+//     options = settings.store("mygame") {
+//         version(2)
+//         number("audio.master", 0.8)
+//         range("audio.master", 0.0, 1.0)
+//         number("input.mouse_sensitivity", 1.0)
+//         integer("video.msaa", 4)
+//         flag("video.vsync", true)
+//         text("language", "en")
+//         key("input.jump", platform.KEY_SPACE)
+//         rename("sound.volume", "audio.master")
+//     }
+//     settings.load(options)                       // the file, if there is one
+//     volume = settings.get_number(options, "audio.master")
+//     settings.set_integer(options, "video.msaa", 8)
+//     settings.save(options)
+//
+// Where the file is: $XDG_CONFIG_HOME/<app>/settings.json (or
+// ~/.config/<app>) on Linux and the other Unixes, ~/Library/Application
+// Support/<app>/settings.json on macOS, %APPDATA%\<app>\settings.json on
+// Windows; `dir` puts it elsewhere (a test's temporary directory, a
+// portable install's own folder).
+//
+// The file is JSON a player can edit: the store's version and every
+// setting by name, a key by its name ("SPACE", "W", "F1"). Reading it is
+// forgiving: a file that is not JSON is set aside as settings.json.bad and
+// the defaults used; a value of the wrong type or outside its range is
+// that setting's default; each with a warning (`warning_count`,
+// `last_warning`), none of them an error. A file from an earlier version
+// is read through the renames, then each migration registered for a
+// version after the file's, oldest first; one from a later version is read
+// for what this version knows. Written atomically: a crash mid-save leaves
+// the file it had.
+//
+// A change -- set_*, a reset, a load that changed a value -- is told to
+// every watcher (`watch`) with the setting's name, after the value is in.
+// ae3d.persist is the save games, a different thing: a scene's state in a
+// slot. These are the player's options, the same across every save.
+import std.list
+import std.heap
+import std.string
+import std.json
+import std.fs
+import std.os
+import ae3d.platform
+import ae3d.input
+
+exports (
+    Store, Setting,
+    NUMBER, INTEGER, FLAG, TEXT, KEY,
+    store, store_new, store_free,
+    version, number, integer, flag, text, key, range, rename, migration, dir, file_name,
+    load, save, path, config_dir, dir_for, loaded, found,
+    get_number, get_integer, get_flag, get_text, get_key,
+    set_number, set_integer, set_flag, set_text, set_key,
+    has, kind_of, is_default, reset, reset_all, count, name_at,
+    watch, unwatch,
+    old_number, old_integer, old_flag, old_text, old_has, file_version, store_version,
+    warning_count, last_warning, unknown_count,
+    key_name, key_from_name, bind_keys
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// What a setting holds.
+const NUMBER = 1
+const INTEGER = 2
+const FLAG = 3
+const TEXT = 4
+const KEY = 5
+
+struct Setting {
+    name: string
+    kind: int
+    number: float
+    whole: int          // an integer's, a flag's (0 or 1), a key's code
+    words: string
+    default_number: float
+    default_whole: int
+    default_words: string
+    has_range: bool
+    low: float
+    high: float
+    bound_key: int      // the key bind_keys last bound, -1 for none
+    before: string      // its value before a load
+}
+
+struct Rename {
+    old: string
+    new: string
+}
+
+struct Migration {
+    to: int             // run on a file older than this version
+    step: fn(ptr, *Store)
+    context: ptr
+}
+
+struct Watcher {
+    id: int
+    told: fn(ptr, *Store, string)
+    context: ptr
+}
+
+struct Store {
+    app: string
+    dir: string         // "" for the platform's own
+    file: string
+    version: int
+    settings: ptr       // list of *Setting
+    renames: ptr        // list of *Rename
+    migrations: ptr     // list of *Migration
+    watchers: ptr       // list of *Watcher
+    next_watch: int
+    is_loaded: bool
+    was_found: bool
+    file_version: int
+    warnings: int
+    warning: string
+    unknown: int
+    reading: ptr        // the document a load is reading, for old_*: null outside one
+    loading: bool       // set_* during a load tells nobody until it is done
+}
+
+// A store for the app named, every setting in the block after it:
+//
+//     options = settings.store("mygame") { number("audio.master", 0.8) }
+//
+// Nothing is read until `load` (or the first get after the block).
+store(app: string) -> *Store {
+    return store_new(app)
+}
+
+store_new(app: string) -> *Store {
+    s = heap.new(Store)
+    s.app = string.copy(app)
+    s.dir = ""
+    s.file = "settings.json"
+    s.version = 1
+    s.settings = list.new()
+    s.renames = list.new()
+    s.migrations = list.new()
+    s.watchers = list.new()
+    s.next_watch = 1
+    s.warning = ""
+    return s
+}
+
+store_free(s: *Store) {
+    if s == null { return }
+    k = 0
+    while k < list.size(s.settings) {
+        heap.free(list.get_raw(s.settings, k) as *Setting)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.renames) {
+        heap.free(list.get_raw(s.renames, k) as *Rename)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.migrations) {
+        heap.free(list.get_raw(s.migrations, k) as *Migration)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.watchers) {
+        heap.free(list.get_raw(s.watchers, k) as *Watcher)
+        k = k + 1
+    }
+    list.free(s.settings)
+    list.free(s.renames)
+    list.free(s.migrations)
+    list.free(s.watchers)
+    heap.free(s)
+}
+
+// --- declaring, in the block or with the store first ---------------------------------------
+
+// The store's version: what its file is written with, and what decides
+// which migrations an older file is read through. 1 when not set.
+version(_ctx: ptr, v: int) {
+    s = _ctx as *Store
+    if s == null { return }
+    s.version = v
+}
+
+declare(s: *Store, name: string, kind: int) -> *Setting {
+    t = find(s, name)
+    if t == null {
+        t = heap.new(Setting)
+        t.name = string.copy(name)
+        t.bound_key = 0 - 1
+        list.add_raw(s.settings, t)
+    }
+    t.kind = kind
+    return t
+}
+
+// A number (a volume, a sensitivity, a field of view).
+number(_ctx: ptr, name: string, default_value: float) {
+    s = _ctx as *Store
+    if s == null { return }
+    t = declare(s, name, NUMBER)
+    t.default_number = default_value
+    t.number = default_value
+}
+
+// A whole number (the samples of MSAA, a quality level).
+integer(_ctx: ptr, name: string, default_value: int) {
+    s = _ctx as *Store
+    if s == null { return }
+    t = declare(s, name, INTEGER)
+    t.default_whole = default_value
+    t.whole = default_value
+    t.default_number = default_value as float
+}
+
+// On or off.
+flag(_ctx: ptr, name: string, default_value: bool) {
+    s = _ctx as *Store
+    if s == null { return }
+    t = declare(s, name, FLAG)
+    v = 0
+    if default_value { v = 1 }
+    t.default_whole = v
+    t.whole = v
+}
+
+// Words (a language, a device's name).
+text(_ctx: ptr, name: string, default_value: string) {
+    s = _ctx as *Store
+    if s == null { return }
+    t = declare(s, name, TEXT)
+    t.default_words = string.copy(default_value)
+    t.words = string.copy(default_value)
+}
+
+// A key on the keyboard (platform.KEY_*), written by its name.
+key(_ctx: ptr, name: string, default_key: int) {
+    s = _ctx as *Store
+    if s == null { return }
+    t = declare(s, name, KEY)
+    t.default_whole = default_key
+    t.whole = default_key
+}
+
+// A number's or an integer's allowed values, `low` to `high`: one outside
+// them, set or read from the file, is refused or defaulted.
+range(_ctx: ptr, name: string, low: float, high: float) {
+    s = _ctx as *Store
+    if s == null { return }
+    t = find(s, name)
+    if t == null { return }
+    t.has_range = true
+    t.low = low
+    t.high = high
+}
+
+// A setting the file may still have under an older name: read from `old`
+// when the file has nothing under `new`.
+rename(_ctx: ptr, old: string, new: string) {
+    s = _ctx as *Store
+    if s == null { return }
+    r = heap.new(Rename)
+    r.old = string.copy(old)
+    r.new = string.copy(new)
+    list.add_raw(s.renames, r)
+}
+
+// A step from an older file: `step(context, store)` runs when a file older
+// than version `to` is loaded, after its values are read, in the order of
+// the versions. It reads the old file with old_number and the rest, and
+// sets what it means now with set_*.
+migration(_ctx: ptr, to: int, step: fn(ptr, *Store), context: @keep ptr) {
+    s = _ctx as *Store
+    if s == null { return }
+    m = heap.new(Migration)
+    m.to = to
+    m.step = step
+    m.context = context
+    list.add_raw(s.migrations, m)
+}
+
+// The directory the file is kept in, in place of the platform's own.
+dir(_ctx: ptr, directory: string) {
+    s = _ctx as *Store
+    if s == null { return }
+    s.dir = string.copy(directory)
+}
+
+// The file's name in it, settings.json when not set.
+file_name(_ctx: ptr, name: string) {
+    s = _ctx as *Store
+    if s == null { return }
+    s.file = string.copy(name)
+}
+
+// --- where the file is ----------------------------------------------------------------------
+
+// The configuration directory for `app` on the platform `os_name`
+// (os.platform's names), from the environment given: the rule `path`
+// follows, given its inputs so a test can ask about every platform.
+dir_for(os_name: string, app: string, home: string, xdg: string, appdata: string) -> string {
+    if os_name == "windows" {
+        if appdata != "" { return "${appdata}\\${app}" }
+        if home != "" { return "${home}\\AppData\\Roaming\\${app}" }
+        return app
+    }
+    if os_name == "darwin" {
+        if home != "" { return "${home}/Library/Application Support/${app}" }
+        return app
+    }
+    if xdg != "" { return "${xdg}/${app}" }
+    if home != "" { return "${home}/.config/${app}" }
+    return app
+}
+
+env_of(name: string) -> string {
+    v = os.getenv(name)
+    if v == null { return "" }
+    return v
+}
+
+// This platform's configuration directory for `app`.
+config_dir(app: string) -> string {
+    os_name = os.platform()
+    home = env_of("HOME")
+    if os_name == "windows" && home == "" { home = env_of("USERPROFILE") }
+    return dir_for(os_name, app, home, env_of("XDG_CONFIG_HOME"), env_of("APPDATA"))
+}
+
+directory_of(s: *Store) -> string {
+    if s.dir != "" { return s.dir }
+    return config_dir(s.app)
+}
+
+// The file the store reads and writes.
+path(s: *Store) -> string {
+    d = directory_of(s)
+    if os.platform() == "windows" && s.dir == "" { return "${d}\\${s.file}" }
+    return "${d}/${s.file}"
+}
+
+// --- reading the file -----------------------------------------------------------------------
+
+warn(s: *Store, why: string) {
+    s.warnings = s.warnings + 1
+    s.warning = string.copy(why)
+    println("ae3d.settings: ${why}")
+}
+
+// Whether a load has run (by asking or by a first get).
+loaded(s: *Store) -> bool { return s.is_loaded }
+// Whether the last load found a file; false for a first run.
+found(s: *Store) -> bool { return s.was_found }
+// The version the last file read was written with, 0 for none.
+file_version(s: *Store) -> int { return s.file_version }
+store_version(s: *Store) -> int { return s.version }
+warning_count(s: *Store) -> int { return s.warnings }
+last_warning(s: *Store) -> string { return s.warning }
+// Names in the last file read that no setting has.
+unknown_count(s: *Store) -> int { return s.unknown }
+
+ensure_loaded(s: *Store) {
+    if !s.is_loaded { load(s) }
+}
+
+// The file read over the defaults: every setting it has a good value for
+// takes it, every other its default. True when a file was read. A change
+// is told to the watchers once the whole file is in.
+load(s: *Store) -> bool {
+    s.is_loaded = true
+    s.was_found = false
+    s.file_version = 0
+    s.unknown = 0
+    snapshot(s)
+    // Every setting from its default, then the file over it.
+    k = 0
+    while k < list.size(s.settings) {
+        to_default(list.get_raw(s.settings, k) as *Setting)
+        k = k + 1
+    }
+    p = path(s)
+    if fs.exists(p) == 0 {
+        tell_changes(s)
+        return false
+    }
+    content, err = fs.read(p)
+    if err != "" {
+        warn(s, "${p} could not be read (${err}); the defaults are used")
+        tell_changes(s)
+        return false
+    }
+    root = json.parse_raw(content)
+    if root == null || json.json_type(root) != json.JSON_OBJECT {
+        if root != null { json.free(root) }
+        set_aside(s, p)
+        tell_changes(s)
+        return false
+    }
+    s.was_found = true
+    v = json.object_get_raw(root, "version")
+    if v != null && json.json_type(v) == json.JSON_NUMBER { s.file_version = json.get_int(v) }
+    if s.file_version > s.version {
+        warn(s, "${p} is from version ${s.file_version}, newer than ${s.version}; what this version knows is read")
+    }
+    values = json.object_get_raw(root, "settings")
+    if values == null || json.json_type(values) != json.JSON_OBJECT {
+        warn(s, "${p} has no settings; the defaults are used")
+        json.free(root)
+        tell_changes(s)
+        return true
+    }
+    s.loading = true
+    k = 0
+    while k < list.size(s.settings) {
+        t = list.get_raw(s.settings, k) as *Setting
+        cell = json.object_get_raw(values, t.name)
+        if cell == null { cell = renamed(s, values, t.name) }
+        if cell != null { read_cell(s, t, cell) }
+        k = k + 1
+    }
+    // What no setting has, and no rename leads from.
+    n = json.object_size(values)
+    k = 0
+    while k < n {
+        name = json.json_object_key_at(values, k)
+        if find(s, name) == null && !renamed_from(s, name) { s.unknown = s.unknown + 1 }
+        k = k + 1
+    }
+    // An older file through the steps since.
+    s.reading = values
+    migrate(s)
+    s.reading = null
+    s.loading = false
+    json.free(root)
+    tell_changes(s)
+    return true
+}
+
+// The migrations for the versions after the file's, oldest first (in the
+// order registered where two name one version).
+migrate(s: *Store) {
+    n = list.size(s.migrations)
+    if n == 0 { return }
+    done = calloc(n, 4) as int[]
+    ran = 0
+    while ran < n {
+        best = 0 - 1
+        k = 0
+        while k < n {
+            if done[k] == 0 {
+                if best < 0 || (list.get_raw(s.migrations, k) as *Migration).to < (list.get_raw(s.migrations, best) as *Migration).to { best = k }
+            }
+            k = k + 1
+        }
+        done[best] = 1
+        ran = ran + 1
+        m = list.get_raw(s.migrations, best) as *Migration
+        if s.file_version < m.to { m.step(m.context, s) }
+    }
+    free(done as ptr)
+}
+
+// A file that is not JSON moved aside, so a save does not write over what
+// a player may want back.
+set_aside(s: *Store, p: string) {
+    aside = "${p}.bad"
+    if fs.exists(aside) != 0 { fs.delete(aside) }
+    err = fs.rename(p, aside)
+    if err == "" {
+        warn(s, "${p} is not a settings file; set aside as ${aside} and the defaults used")
+    } else {
+        warn(s, "${p} is not a settings file; the defaults are used")
+    }
+}
+
+renamed(s: *Store, values: ptr, name: string) -> ptr {
+    k = 0
+    while k < list.size(s.renames) {
+        r = list.get_raw(s.renames, k) as *Rename
+        if r.new == name {
+            cell = json.object_get_raw(values, r.old)
+            if cell != null { return cell }
+        }
+        k = k + 1
+    }
+    return null
+}
+
+renamed_from(s: *Store, name: string) -> bool {
+    k = 0
+    while k < list.size(s.renames) {
+        if (list.get_raw(s.renames, k) as *Rename).old == name { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// One value from the file into its setting, or the default kept with a
+// warning.
+read_cell(s: *Store, t: *Setting, cell: ptr) {
+    kind = json.json_type(cell)
+    if t.kind == NUMBER {
+        if kind != json.JSON_NUMBER { bad(s, t, "is not a number") ; return }
+        v = json.get_number(cell)
+        if !in_range(t, v) { bad(s, t, "is outside ${t.low} to ${t.high}") ; return }
+        t.number = v
+        return
+    }
+    if t.kind == INTEGER {
+        if kind != json.JSON_NUMBER { bad(s, t, "is not a whole number") ; return }
+        v = json.get_number(cell)
+        if v != ((v as int) as float) { bad(s, t, "is not a whole number") ; return }
+        if !in_range(t, v) { bad(s, t, "is outside ${t.low} to ${t.high}") ; return }
+        t.whole = v as int
+        return
+    }
+    if t.kind == FLAG {
+        if kind != json.JSON_BOOL { bad(s, t, "is not true or false") ; return }
+        t.whole = json.get_bool(cell)
+        return
+    }
+    if t.kind == TEXT {
+        if kind != json.JSON_STRING { bad(s, t, "is not text") ; return }
+        t.words = string.copy(json.json_get_string_raw(cell))
+        return
+    }
+    if t.kind == KEY {
+        code = 0 - 1
+        if kind == json.JSON_STRING { code = key_from_name(json.json_get_string_raw(cell)) }
+        if kind == json.JSON_NUMBER { code = json.get_int(cell) }
+        if code < 0 || code >= input.KEY_LIMIT { bad(s, t, "is not a key") ; return }
+        t.whole = code
+    }
+}
+
+bad(s: *Store, t: *Setting, why: string) {
+    warn(s, "${t.name} in ${path(s)} ${why}; its default is used")
+}
+
+in_range(t: *Setting, v: float) -> bool {
+    if !t.has_range { return true }
+    return v >= t.low && v <= t.high
+}
+
+to_default(t: *Setting) {
+    t.number = t.default_number
+    t.whole = t.default_whole
+    if t.kind == TEXT { t.words = string.copy(t.default_words) }
+}
+
+// What each setting was before a load, to tell the watchers what it
+// changed.
+snapshot(s: *Store) {
+    k = 0
+    while k < list.size(s.settings) {
+        t = list.get_raw(s.settings, k) as *Setting
+        t.before = value_words(t)
+        k = k + 1
+    }
+}
+
+value_words(t: *Setting) -> string {
+    if t.kind == NUMBER { return "${t.number}" }
+    if t.kind == TEXT { return string.copy(t.words) }
+    return "${t.whole}"
+}
+
+tell_changes(s: *Store) {
+    k = 0
+    while k < list.size(s.settings) {
+        t = list.get_raw(s.settings, k) as *Setting
+        if t.before != value_words(t) { tell(s, t.name) }
+        k = k + 1
+    }
+}
+
+// --- writing it -----------------------------------------------------------------------------
+
+// Every setting written, its directory made if it was not there; atomic.
+// False, with a warning, when it could not be.
+save(s: *Store) -> bool {
+    ensure_loaded(s)
+    d = directory_of(s)
+    if fs.mkdir_p(d) != "" {
+        warn(s, "${d} could not be made; the settings are not saved")
+        return false
+    }
+    root = json.obj()
+    json.json_object_set_raw(root, "version", json.from_int(s.version as long))
+    values = json.obj()
+    k = 0
+    while k < list.size(s.settings) {
+        t = list.get_raw(s.settings, k) as *Setting
+        json.json_object_set_raw(values, t.name, cell_of(t))
+        k = k + 1
+    }
+    json.json_object_set_raw(root, "settings", values)
+    flat = json.json_stringify_raw(root)
+    json.free(root)
+    pretty, perr = json.pretty(flat, 2)
+    body = pretty
+    if perr != "" { body = flat }
+    p = path(s)
+    temporary = "${p}.tmp"
+    err = fs.write(temporary, "${body}\n")
+    if err == "" { err = fs.rename(temporary, p) }
+    if err != "" {
+        warn(s, "${p} could not be written (${err})")
+        return false
+    }
+    return true
+}
+
+cell_of(t: *Setting) -> ptr {
+    if t.kind == NUMBER { return json.num(t.number) }
+    if t.kind == INTEGER { return json.from_int(t.whole as long) }
+    if t.kind == FLAG { return json.boolean(t.whole) }
+    if t.kind == TEXT { return json.str(t.words) }
+    named = key_name(t.whole)
+    if named != "" { return json.str(named) }
+    return json.from_int(t.whole as long)
+}
+
+// --- reading and setting --------------------------------------------------------------------
+
+find(s: *Store, name: string) -> *Setting {
+    k = 0
+    while k < list.size(s.settings) {
+        t = list.get_raw(s.settings, k) as *Setting
+        if t.name == name { return t }
+        k = k + 1
+    }
+    return null
+}
+
+of_kind(s: *Store, name: string, kind: int) -> *Setting {
+    if s == null { return null }
+    ensure_loaded(s)
+    t = find(s, name)
+    if t == null || t.kind != kind { return null }
+    return t
+}
+
+has(s: *Store, name: string) -> bool { return find(s, name) != null }
+
+// NUMBER, INTEGER, FLAG, TEXT or KEY; 0 for no such setting.
+kind_of(s: *Store, name: string) -> int {
+    t = find(s, name)
+    if t == null { return 0 }
+    return t.kind
+}
+
+count(s: *Store) -> int { return list.size(s.settings) }
+
+name_at(s: *Store, index: int) -> string {
+    if index < 0 || index >= list.size(s.settings) { return "" }
+    return (list.get_raw(s.settings, index) as *Setting).name
+}
+
+// The values, each its default where it is unset, of the wrong kind or
+// unknown (0, false, "" for an unknown name).
+get_number(s: *Store, name: string) -> float {
+    t = of_kind(s, name, NUMBER)
+    if t != null { return t.number }
+    t = of_kind(s, name, INTEGER)
+    if t != null { return t.whole as float }
+    return 0.0
+}
+
+get_integer(s: *Store, name: string) -> int {
+    t = of_kind(s, name, INTEGER)
+    if t == null { return 0 }
+    return t.whole
+}
+
+get_flag(s: *Store, name: string) -> bool {
+    t = of_kind(s, name, FLAG)
+    if t == null { return false }
+    return t.whole != 0
+}
+
+get_text(s: *Store, name: string) -> string {
+    t = of_kind(s, name, TEXT)
+    if t == null { return "" }
+    return t.words
+}
+
+get_key(s: *Store, name: string) -> int {
+    t = of_kind(s, name, KEY)
+    if t == null { return 0 - 1 }
+    return t.whole
+}
+
+// Setting a value: false, and nothing changed, for an unknown name, the
+// wrong kind or a value outside the range. A change is told to the
+// watchers.
+set_number(s: *Store, name: string, value: float) -> bool {
+    t = of_kind(s, name, NUMBER)
+    if t == null || !in_range(t, value) { return false }
+    if t.number != value {
+        t.number = value
+        tell(s, name)
+    }
+    return true
+}
+
+set_integer(s: *Store, name: string, value: int) -> bool {
+    t = of_kind(s, name, INTEGER)
+    if t == null || !in_range(t, value as float) { return false }
+    if t.whole != value {
+        t.whole = value
+        tell(s, name)
+    }
+    return true
+}
+
+set_flag(s: *Store, name: string, value: bool) -> bool {
+    t = of_kind(s, name, FLAG)
+    if t == null { return false }
+    v = 0
+    if value { v = 1 }
+    if t.whole != v {
+        t.whole = v
+        tell(s, name)
+    }
+    return true
+}
+
+set_text(s: *Store, name: string, value: string) -> bool {
+    t = of_kind(s, name, TEXT)
+    if t == null { return false }
+    if t.words != value {
+        t.words = string.copy(value)
+        tell(s, name)
+    }
+    return true
+}
+
+set_key(s: *Store, name: string, code: int) -> bool {
+    t = of_kind(s, name, KEY)
+    if t == null || code < 0 || code >= input.KEY_LIMIT { return false }
+    if t.whole != code {
+        t.whole = code
+        tell(s, name)
+    }
+    return true
+}
+
+// Whether a setting is at its default.
+is_default(s: *Store, name: string) -> bool {
+    t = find(s, name)
+    if t == null { return true }
+    ensure_loaded(s)
+    if t.kind == NUMBER { return t.number == t.default_number }
+    if t.kind == TEXT { return t.words == t.default_words }
+    return t.whole == t.default_whole
+}
+
+// A setting back to its default, told as any change.
+reset(s: *Store, name: string) {
+    t = find(s, name)
+    if t == null { return }
+    ensure_loaded(s)
+    was = value_words(t)
+    to_default(t)
+    if was != value_words(t) { tell(s, name) }
+}
+
+// Every setting back to its default.
+reset_all(s: *Store) {
+    k = 0
+    while k < list.size(s.settings) {
+        reset(s, (list.get_raw(s.settings, k) as *Setting).name)
+        k = k + 1
+    }
+}
+
+// --- changes --------------------------------------------------------------------------------
+
+// `told(context, store, name)` after each change, until unwatch with the
+// number this answers.
+watch(s: *Store, told: fn(ptr, *Store, string), context: @keep ptr) -> int {
+    w = heap.new(Watcher)
+    w.id = s.next_watch
+    s.next_watch = s.next_watch + 1
+    w.told = told
+    w.context = context
+    list.add_raw(s.watchers, w)
+    return w.id
+}
+
+unwatch(s: *Store, id: int) {
+    k = 0
+    while k < list.size(s.watchers) {
+        w = list.get_raw(s.watchers, k) as *Watcher
+        if w.id == id {
+            list.remove(s.watchers, k)
+            heap.free(w)
+            return
+        }
+        k = k + 1
+    }
+}
+
+tell(s: *Store, name: string) {
+    // A load tells its changes once it is done, not as it reads them.
+    if s.loading { return }
+    k = 0
+    while k < list.size(s.watchers) {
+        w = list.get_raw(s.watchers, k) as *Watcher
+        w.told(w.context, s, name)
+        k = k + 1
+    }
+}
+
+// --- the old file, for a migration ----------------------------------------------------------
+
+old_cell(s: *Store, name: string) -> ptr {
+    if s.reading == null { return null }
+    return json.object_get_raw(s.reading, name)
+}
+
+// Whether the file being migrated has `name`.
+old_has(s: *Store, name: string) -> bool { return old_cell(s, name) != null }
+
+old_number(s: *Store, name: string, otherwise: float) -> float {
+    c = old_cell(s, name)
+    if c == null || json.json_type(c) != json.JSON_NUMBER { return otherwise }
+    return json.get_number(c)
+}
+
+old_integer(s: *Store, name: string, otherwise: int) -> int {
+    c = old_cell(s, name)
+    if c == null || json.json_type(c) != json.JSON_NUMBER { return otherwise }
+    return json.get_int(c)
+}
+
+old_flag(s: *Store, name: string, otherwise: bool) -> bool {
+    c = old_cell(s, name)
+    if c == null || json.json_type(c) != json.JSON_BOOL { return otherwise }
+    return json.get_bool(c) != 0
+}
+
+old_text(s: *Store, name: string, otherwise: string) -> string {
+    c = old_cell(s, name)
+    if c == null || json.json_type(c) != json.JSON_STRING { return otherwise }
+    return string.copy(json.json_get_string_raw(c))
+}
+
+// --- keys -----------------------------------------------------------------------------------
+
+// A key's name as the file writes it: "A" to "Z", "0" to "9", "SPACE",
+// "F1", "LEFT_SHIFT"; "" for a code with no name here (written as its
+// number).
+key_name(code: int) -> string {
+    if code >= platform.KEY_A && code <= platform.KEY_Z { return string.from_char(code) }
+    if code >= platform.KEY_0 && code <= platform.KEY_9 { return string.from_char(code) }
+    if code == platform.KEY_SPACE { return "SPACE" }
+    if code == platform.KEY_ESCAPE { return "ESCAPE" }
+    if code == platform.KEY_ENTER { return "ENTER" }
+    if code == platform.KEY_TAB { return "TAB" }
+    if code == platform.KEY_BACKSPACE { return "BACKSPACE" }
+    if code == platform.KEY_RIGHT { return "RIGHT" }
+    if code == platform.KEY_LEFT { return "LEFT" }
+    if code == platform.KEY_DOWN { return "DOWN" }
+    if code == platform.KEY_UP { return "UP" }
+    if code == platform.KEY_PAGE_UP { return "PAGE_UP" }
+    if code == platform.KEY_PAGE_DOWN { return "PAGE_DOWN" }
+    if code == platform.KEY_HOME { return "HOME" }
+    if code == platform.KEY_END { return "END" }
+    if code >= platform.KEY_F1 && code <= platform.KEY_F1 + 24 { return "F${code - platform.KEY_F1 + 1}" }
+    if code == platform.KEY_LEFT_SHIFT { return "LEFT_SHIFT" }
+    if code == platform.KEY_LEFT_CONTROL { return "LEFT_CONTROL" }
+    if code == platform.KEY_LEFT_ALT { return "LEFT_ALT" }
+    if code == platform.KEY_RIGHT_SHIFT { return "RIGHT_SHIFT" }
+    if code == platform.KEY_RIGHT_CONTROL { return "RIGHT_CONTROL" }
+    return ""
+}
+
+// The code of a key named as key_name names it, any case; -1 for none.
+key_from_name(name: string) -> int {
+    upper = string.to_upper(name)
+    if string.length(upper) == 1 {
+        c = string.char_at(upper, 0)
+        if (c >= platform.KEY_A && c <= platform.KEY_Z) || (c >= platform.KEY_0 && c <= platform.KEY_9) { return c }
+    }
+    code = 0
+    while code < input.KEY_LIMIT {
+        named = key_name(code)
+        if named != "" && named == upper { return code }
+        code = code + 1
+    }
+    return 0 - 1
+}
+
+// Every key setting whose name starts with `prefix` bound to the action
+// named by the rest ("input.jump" with prefix "input." is "jump"), in place
+// of the key it bound before: a rebinding in the options menu, saved, is
+// the game's controls. The action's other bindings -- a pad button, a
+// second key -- are kept.
+bind_keys(s: *Store, inp: *Input, prefix: string) {
+    ensure_loaded(s)
+    k = 0
+    while k < list.size(s.settings) {
+        t = list.get_raw(s.settings, k) as *Setting
+        if t.kind == KEY && string.starts_with(t.name, prefix) == 1 {
+            action = string.substring(t.name, string.length(prefix), string.length(t.name))
+            if t.bound_key >= 0 && t.bound_key != t.whole { input.unbind_key(inp, action, t.bound_key) }
+            input.bind_key(inp, action, t.whole)
+            t.bound_key = t.whole
+        }
+        k = k + 1
+    }
+}

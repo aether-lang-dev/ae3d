@@ -165,7 +165,7 @@ layout(std140, set = 1, binding = 0) uniform CameraBlock {
 };
 layout(std140, set = 2, binding = 0) uniform WorldBlock {
     WorldState world;
-    vec4 weather_unread[2];
+    vec4 weather_unread[3];
     Presses presses;
 };
 layout(set = 0, binding = 4) uniform sampler2D field_map;

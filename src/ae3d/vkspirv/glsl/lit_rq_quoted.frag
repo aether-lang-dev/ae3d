@@ -199,6 +199,7 @@ struct Weather {
     float fog_end;
     vec3 fog_radiance;
     float fog_intensity;
+    vec4 fog_height;
 };
 struct Damage {
     int on;
@@ -701,6 +702,19 @@ vec2 ae3d_shaders_lit_oct_encode(vec3 d_in) {
 
 vec2 ae3d_shaders_lit_oct_uv(vec3 d, float size) {
     return ((ae3d_shaders_lit_oct_encode(d) * 0.5 + vec2(0.5)) * (size - 2.0) + vec2(1.0)) / size;
+}
+
+float ae3d_shaders_lit_fog_height_share() {
+    float falloff = weather.fog_height.y;
+    float h0 = max(eye.position.y - weather.fog_height.x, 0.0);
+    float h1 = max(FragPos.y - weather.fog_height.x, 0.0);
+    float d0 = exp(0.0 - falloff * h0);
+    float rise = (h1 - h0) * falloff;
+    float mean = d0;
+    if (abs(rise) > 0.0001) {
+        mean = (d0 - exp(0.0 - falloff * h1)) / rise;
+    }
+    return weather.fog_height.z + (1.0 - weather.fog_height.z) * mean;
 }
 
 float ae3d_shaders_lit_height_at(int layered, vec4 w, vec2 uv, vec2 dx, vec2 dy) {
@@ -1949,7 +1963,11 @@ void main() {
         vec3 blade_sky = world.gi_off != 0 ? vec3(0.0) : texture(sky_irradiance, ae3d_shaders_lit_oct_uv(normalize(blade_n + vec3(0.0, 1.0, 0.0)), 16.0)).rgb;
         vec3 blade_colour = blade_albedo / 3.14159265 * (blade_lo + blade_sky) * material.exposure;
         if (weather.fog != 0) {
-            float blade_haze = smoothstep(weather.fog_start, weather.fog_end, length(FragPos - eye.position)) * weather.fog_intensity;
+            float blade_reach = length(FragPos - eye.position);
+            if (weather.fog_height.y > 0.0) {
+                blade_reach = blade_reach * ae3d_shaders_lit_fog_height_share();
+            }
+            float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
             blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
         }
         out_colour = vec4(blade_colour, 1.0);
@@ -2298,7 +2316,11 @@ void main() {
     colour4 = colour4 + own_light;
     vec3 colour = colour4;
     if (weather.fog != 0) {
-        float haze = smoothstep(weather.fog_start, weather.fog_end, distance_to_camera) * weather.fog_intensity;
+        float fog_reach = distance_to_camera;
+        if (weather.fog_height.y > 0.0) {
+            fog_reach = distance_to_camera * ae3d_shaders_lit_fog_height_share();
+        }
+        float haze = smoothstep(weather.fog_start, weather.fog_end, fog_reach) * weather.fog_intensity;
         colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
     }
     float final0 = own_alpha * material.alpha;

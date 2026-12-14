@@ -259,26 +259,28 @@ struct Weather {
     char ae_pad0[4];
     packed_float3 fog_radiance;
     float fog_intensity;
+    float4 fog_height;
     float overcast;
     char ae_pad1[12];
     packed_float3 overcast_colour;
     char ae_pad2[4];
 };
-static_assert(sizeof(Weather) == 64, "Weather: std140");
+static_assert(sizeof(Weather) == 80, "Weather: std140");
 static_assert(__builtin_offsetof(Weather, fog) == 0, "Weather.fog: std140");
 static_assert(__builtin_offsetof(Weather, fog_start) == 4, "Weather.fog_start: std140");
 static_assert(__builtin_offsetof(Weather, fog_end) == 8, "Weather.fog_end: std140");
 static_assert(__builtin_offsetof(Weather, fog_radiance) == 16, "Weather.fog_radiance: std140");
 static_assert(__builtin_offsetof(Weather, fog_intensity) == 28, "Weather.fog_intensity: std140");
-static_assert(__builtin_offsetof(Weather, overcast) == 32, "Weather.overcast: std140");
-static_assert(__builtin_offsetof(Weather, overcast_colour) == 48, "Weather.overcast_colour: std140");
+static_assert(__builtin_offsetof(Weather, fog_height) == 32, "Weather.fog_height: std140");
+static_assert(__builtin_offsetof(Weather, overcast) == 48, "Weather.overcast: std140");
+static_assert(__builtin_offsetof(Weather, overcast_colour) == 64, "Weather.overcast_colour: std140");
 
 struct ae_Params {
     KeyLight key;
     Water water;
     Weather climate;
 };
-static_assert(sizeof(ae_Params) == 624, "ae_Params: std140");
+static_assert(sizeof(ae_Params) == 640, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, key) == 0, "ae_Params.key: std140");
 static_assert(__builtin_offsetof(ae_Params, water) == 48, "ae_Params.water: std140");
 static_assert(__builtin_offsetof(ae_Params, climate) == 560, "ae_Params.climate: std140");
@@ -666,6 +668,19 @@ static float ae3d_shaders_sea_sea_caustics(float3 world_pos, constant Water& wat
     return combined * water.caustics_intensity * attenuation;
 }
 
+static float ae3d_shaders_lit_fog_height_share(constant Weather& climate, constant Eye& eye, float3 world_pos) {
+    float falloff = climate.fog_height.y;
+    float h0 = max(eye.position.y - climate.fog_height.x, 0.0);
+    float h1 = max(world_pos.y - climate.fog_height.x, 0.0);
+    float d0 = exp(0.0 - falloff * h0);
+    float rise = (h1 - h0) * falloff;
+    float mean = d0;
+    if (abs(rise) > 0.0001) {
+        mean = (d0 - exp(0.0 - falloff * h1)) / rise;
+    }
+    return climate.fog_height.z + (1.0 - climate.fog_height.z) * mean;
+}
+
 static float2 ae3d_shaders_skydome_velocity(float4 now, float4 prev, float2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return float2(0.0);
@@ -903,7 +918,11 @@ fragment ae_sea_frag_out ae_sea_fragment(
     float caustic = ae3d_shaders_sea_sea_caustics(world_pos, water, eye);
     lit = lit + sun * (caustic * 0.1 * cover);
     if (climate.fog != 0) {
-        float haze = smoothstep(climate.fog_start, climate.fog_end, distance_from_camera) * climate.fog_intensity;
+        float fog_reach = distance_from_camera;
+        if (climate.fog_height.y > 0.0) {
+            fog_reach = distance_from_camera * ae3d_shaders_lit_fog_height_share(climate, eye, world_pos);
+        }
+        float haze = smoothstep(climate.fog_start, climate.fog_end, fog_reach) * climate.fog_intensity;
         lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
     }
     if (eye.depth_on == 1 && below < 999.0) {

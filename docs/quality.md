@@ -1,0 +1,89 @@
+# One call for the graphics quality
+
+A game's options menu has a "Quality: Low / Medium / High / Ultra" row. The
+engine already had every knob such a row turns -- `engine_set_msaa`,
+`engine_set_render_scale`, `engine_set_shadows`, `engine_set_shadow_resolution`,
+`engine_set_lamp_shadow_limit`, `engine_set_anisotropy`, `engine_set_ssao`,
+`engine_set_post` (bloom), `engine_set_volumetric_fog`, `engine_set_ssr`,
+`engine_set_gi`, `engine_set_upscaler` -- and `engine.quality` sets them all
+from one level, each overridable, all readable back.
+
+```aether
+q = engine.quality(e, engine.QUALITY_MEDIUM) {
+    quality_shadow_resolution(2048)          // this game's shadows matter
+    quality_bloom(true)
+}
+engine.quality(e, engine.QUALITY_AUTO)       // chosen from the device
+level = engine.engine_quality_level(e)        // QUALITY_CUSTOM after an override
+```
+
+Every setter in the block is also a plain call with the preset first
+(`engine.quality_msaa(q, 2)`), and an `engine_set_*` call after the preset
+stands as it always did. `AE3D_QUALITY=low|medium|high|ultra|auto` chooses a
+level for any program, under `AE3D_MSAA` and the other overrides.
+
+## The levels
+
+| | LOW | MEDIUM | HIGH | ULTRA |
+|---|---|---|---|---|
+| MSAA samples | 0 | 2 | 4 | 8 |
+| Render scale | 0.75, spatial upscaler | 1 | 1 | 1 |
+| Sun's shadows | on | on | on | on |
+| Shadow cascade size (texels) | 1024 | 1024 | 2048 | 4096 |
+| Lamps casting shadows | 2 | 4 | 10 | 10 |
+| Anisotropy | 2 | 8 | 16 | 16 |
+| Scene's occlusion (SSAO) | held off | held off | allowed | allowed |
+| Scene's bloom | held off | allowed | allowed | allowed |
+| Scene's volumetric fog | held off | allowed | allowed | allowed |
+| Scene's screen-space reflections | held off | held off | allowed | allowed |
+| Global illumination, at most | the sky's | the sky's | as asked | as asked |
+
+**HIGH is a new engine.** Its numbers are `engine_new`'s, setting for
+setting, so a game that chooses HIGH draws what it drew before: a frame at
+HIGH is the frame with no preset, to the pixel, on both renderers
+(`tests/test_quality.ae`). An engine with no preset reads back HIGH.
+
+**The look stays the scene's.** Occlusion, bloom, volumetric fog, reflections
+and the probes' light are what a scene chooses for how it looks, not only what
+it costs; a level *allows* them or holds them off, and allowing them again
+gives back exactly what the scene asked for. `engine_ssao`, `engine_bloom` and
+`engine_volumetric_fog` read what the scene asked; `engine_gi` reads what is in
+force. A level never turns an effect on that the scene did not ask for.
+
+MSAA and the shadow maps' size are made when the engine starts (a menu says
+"applies on restart"); the rest change at the next frame.
+
+## Auto
+
+`QUALITY_AUTO` chooses from the device once the backend is up
+(`engine_quality_device`, by `quality_for_device(software, kind, megabytes)`):
+
+- a software rasterizer (lavapipe, llvmpipe, SwiftShader), or a GPU with less
+  than 1.5 GB of its own memory: LOW;
+- an integrated or virtual GPU, or one OpenGL cannot tell (GL names no kind):
+  MEDIUM;
+- a discrete GPU: HIGH. ULTRA is never chosen for the player.
+
+The device's kind is Vulkan's (`vkdevice.kind`), its memory the largest
+device-local heap (`vkhost.device_local_megabytes`); under OpenGL the renderer's
+name says only whether it is software. Asked before the run, AUTO uses HIGH's
+settings until the device is known, then the chosen level's live settings;
+its MSAA and shadow size are the next start's (a game saves the level it was
+given, `docs/settings.md`).
+
+## What it does not set
+
+Only what the engine has. There is no engine-wide LOD bias, grass or particle
+density or view distance: those are each system's own (a grass field's
+`grass_field_set_lod_pixels`, an emitter's rate, the camera's far plane), and a
+game sets them beside the preset. The sun's cascade count is fixed at four.
+
+## Checked
+
+`tests/test_quality.ae`: each level's settings as the table says, read back;
+overrides in the block and as calls; the scene's choices reading back as asked;
+AUTO before the device; the device rule. Drawn on OpenGL and Vulkan: HIGH the
+frame with no preset (0 px), LOW different and back at HIGH the same frame
+again, the scene's bloom, occlusion and volumetric fog held off to the frame
+without them and given back to the frame with them, the global illumination
+capped, and a software device choosing LOW.
