@@ -74,6 +74,29 @@ settings until the device is known, then the chosen level's live settings;
 its MSAA is the next start's (a game saves the level it was
 given, `docs/settings.md`).
 
+## The display rows
+
+A settings menu's display rows sit beside the preset, each applied live:
+
+```aether
+n = platform.monitor_mode_count()                 // the primary monitor's modes (#1460)
+w, h, hz = platform.monitor_mode(k)               // one: a size and a refresh
+engine.engine_set_window_mode(e, platform.WINDOW_EXCLUSIVE)   // or WINDOWED, BORDERLESS (#1277)
+engine.engine_set_window_size(e, w, h)            // the window, or the exclusive mode
+engine.engine_set_refresh(e, hz)                  // an exclusive mode's hertz, 0 the desktop's
+engine.engine_set_present(e, 0)                   // vsync: 0 FIFO, 1 mailbox, 2 immediate (#1274)
+engine.engine_set_frame_cap(e, 60)                // frames a second at most, 0 none (#1459)
+```
+
+The modes are GLFW's, kept to the desktop's colour depth, smallest first. In
+a window, `engine_set_window_size` resizes it and the frame follows at the
+next frame; held exclusively, the display takes that mode at
+`engine_set_refresh`'s hertz; borderless, the size waits for the window's
+return. `tests/test_display_modes.ae` lists the modes (148 on the machine it
+was written on, the desktop's 1920x1080 at 144 Hz among them) and resizes a
+running window from 320x240 to 400x300, its framebuffer with it. It does not
+change the display's mode: a test does not take the desktop's screen.
+
 ## What it does not set
 
 Only what the engine has. There is no engine-wide LOD bias, grass or particle
