@@ -78,7 +78,7 @@ exports (
     request_capture, capture_ready, capture_pixels, capture_width, capture_height, snapshot,
     renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_reflection_probe_add, renderer_reflection_probe_place,
     renderer_reflection_probe_remove, renderer_reflection_probe_recapture, renderer_reflection_probes,
-    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_view_texture, renderer_view_shadow_atlases,
+    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_shadow_atlases,
     renderer_view_width, renderer_view_height, renderer_view_set_exposure, renderer_view_pixels, renderer_view_blit,
     live_shadow_targets, renderer_add_model, renderer_remove_model, renderer_set_overlay
 )
@@ -290,6 +290,10 @@ struct VKRenderer {
     // The render layers the frame's camera leaves out (core's
     // camera_set_hidden_layers), set as the frame starts.
     hidden_layers: int
+    // A reflection probe's face being drawn (draw_faces): a capture, drawn
+    // cheap (probe_skips), its eye where the probe sees from.
+    probing: bool
+    probe_eye: Vec3
     view_targets: ptr
     view_kept: ptr
     // The HUD's glyph atlas as a texture of the device's, for the world text
@@ -1280,7 +1284,7 @@ cut_clusters(r: *VKRenderer, cam: *Camera) {
             }
             in_view = core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius)
             if instances > 0 && (!m.is_instanced || stream != null) && (m.is_instanced || in_view) &&
-               !core.model_hidden_by(m, r.hidden_layers) {
+               !core.model_hidden_by(m, r.hidden_layers) && !probe_skips(r, m) {
                 matrix_floats(&m.model_matrix, r.cut_matrix)
                 m.cluster_draw = vkclusterlod.queue(m.cluster_graph, r.cut_matrix, stream, instances)
                 if m.cluster_draw >= 0 { queued = queued + 1 }
@@ -1379,6 +1383,9 @@ renderer_sun_size(r: *VKRenderer) -> float {
 
 // The real sun's angular radius, radians: 0.2666 degrees, its mean 0.533
 // across (31.99 arcminutes).
+// A model's bounding radius over its distance under which a probe's face
+// leaves it out (probe_skips): two texels across at a 128 face's middle.
+const PROBE_SMALL = 0.0156
 const SUN_RADIUS = 0.004653
 
 // The sun's disc in the sky, radians from its middle to its edge (#1395):
@@ -1601,7 +1608,9 @@ build_ray_scene(r: *VKRenderer) {
     // The cut-outs' table is bound wherever the scene's pipelines trace,
     // whether or not this frame does: an empty one when it does not.
     vkcuts.begin()
-    if !vkrays.traced() {
+    // A probe's face traces nothing (probe_skips): the structure the
+    // window's frame builds is the scene's.
+    if !vkrays.traced() || r.probing {
         vkrays.empty()
         _e = vkcuts.upload()
         return
@@ -5134,6 +5143,12 @@ renderer_reflection_probe_set_refresh(r: *VKRenderer, id: int, faces: int) {
     vkprobes.set_refresh(id, faces)
 }
 
+// Probe `id`'s faces drawn with the scene's shadow maps (off by default).
+renderer_reflection_probe_set_shadows(r: *VKRenderer, id: int, on: bool) {
+    if !r.initialized { return }
+    vkprobes.set_shadows(id, on)
+}
+
 // The render layers probe `id`'s faces leave out, a bit a layer
 // (core.model_set_render_layer): the car its probe rides with.
 renderer_reflection_probe_set_hidden_layers(r: *VKRenderer, id: int, mask: int) {
@@ -5241,10 +5256,15 @@ fn face_view(r: *VKRenderer, id: int, own: bool, f: int) -> int {
     return (r.probe_faces as int[])[f]
 }
 
-// `count` of probe `id`'s faces from `first`, round the six.
+// `count` of probe `id`'s faces from `first`, round the six. Drawn as a
+// capture (probe_skips), without shadows unless the probe asks for them.
 fn draw_faces(r: *VKRenderer, cam: *Camera, light: *Light, id: int, own: bool, first: int, count: int) {
     cam.position = vkprobes.pending_at(id)
     cam.hidden_layers = vkprobes.hidden_layers_of(id)
+    shadows = vkframe.shadows()
+    vkframe.set_shadows(shadows && vkprobes.shadows_of(id))
+    r.probing = true
+    r.probe_eye = cam.position
     n = 0
     while n < count {
         f = (first + n) % vkprobes.FACES
@@ -5254,6 +5274,24 @@ fn draw_faces(r: *VKRenderer, cam: *Camera, light: *Light, id: int, own: bool, f
         renderer_view_render(r, face_view(r, id, own, f), cam, light)
         n = n + 1
     }
+    r.probing = false
+    vkframe.set_shadows(shadows)
+}
+
+// What a probe's face leaves out, as a realtime capture does (Unreal's
+// scene capture show flags, HDRP's probe frame settings, Unity's culling of
+// small objects in a probe's view): a model under PROBE_SMALL of the face's
+// eye across, two of its 128 texels or less at the middle of a 90 degree
+// face, which the blurred levels a reflection reads lose; and the grass,
+// whose blades are under a texel. With the rays and (unless the probe asks)
+// the shadows off, a face cost 2.3 ms in Paddock's race with everything
+// drawn, the window's own frame at 1080p near enough.
+fn probe_skips(r: *VKRenderer, m: *Model) -> bool {
+    if !r.probing { return false }
+    if device_grass(m) || m.meadow != null { return true }
+    if m.is_instanced || m.device_crowd != null { return false }
+    away = core.v3_len(core.v3_sub(m.bounding_center, r.probe_eye))
+    return m.bounding_radius < PROBE_SMALL * away
 }
 
 // The faces drawn before this frame laid into their probes' maps, in it:
@@ -5637,6 +5675,13 @@ renderer_prepass(r: *VKRenderer) -> bool {
 
 renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     if !r.initialized { return }
+    // A reflection probe waiting: the scene drawn from it six times before
+    // this frame, laid into its maps in it. First, before the frame's own
+    // state is set: each face is a frame of its own through here, and drawn
+    // after it, the faces left their hidden layers and their eye for the
+    // window's frame, which hid the probe's car from the screen too
+    // (Paddock, #1322).
+    if !r.viewing { draw_probe_faces(r, light) }
     r.frames = r.frames + 1
     r.hidden_layers = cam.hidden_layers
     g_lod_x = cam.position.x
@@ -5647,9 +5692,6 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     r.scene_time = platform.scene_time() - r.scene_start
 
     active_light = key_light(r, light)
-    // A reflection probe waiting: the scene drawn from it six times before
-    // this frame, laid into its maps in it.
-    if !r.viewing { draw_probe_faces(r, light) }
 
     declare_scene_depth(r)
     // The clear colour is given as it shows; the scene it clears is light.
@@ -5664,10 +5706,10 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // every crowd unsorted.
     vkrays.begin()
     // Shadows switched off cast none by ray either, as by map.
-    vkrays.set_frame_shadows(vkframe.shadows())
+    vkrays.set_frame_shadows(vkframe.shadows() && !r.probing)
     // The sky's occlusion by ray is not a shadow: it traces with the
     // scene's shadows off, as the screen-space pass it replaces draws.
-    vkrays.set_frame_occlusion(r.ray_occlusion && vkframe.ssao())
+    vkrays.set_frame_occlusion(r.ray_occlusion && vkframe.ssao() && !r.probing)
     vkddgi.begin()
     vkcrowd.frame_start()
     vkgrass.frame_start()
@@ -5711,7 +5753,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // pass waited a millisecond for it on an M1, with nothing to overlap.
     cut_clusters(r, cam)
     vkframe.mark_sorted()
-    place_grass(r, cam)
+    if !r.probing { place_grass(r, cam) }
     vkframe.mark_grass_placed()
     build_ray_scene(r)
     vkframe.mark_rays_built()
@@ -5971,7 +6013,7 @@ draw_opaque(r: *VKRenderer) {
         m = list.get_raw(r.models, i) as *Model
         if batchable(m) {
             core.model_sync_transform(m)
-            if core.model_hidden_by(m, r.hidden_layers) || (core.frustum_culling() &&
+            if core.model_hidden_by(m, r.hidden_layers) || probe_skips(r, m) || (core.frustum_culling() &&
                !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius)) {
                 i = i + 1
                 continue
@@ -6241,7 +6283,7 @@ draw_model_now(r: *VKRenderer, m: *Model, transparent_pass: bool) {
         return
     }
     // A layer the camera hides (a car's own reflection probe its car).
-    if core.model_hidden_by(m, r.hidden_layers) { return }
+    if core.model_hidden_by(m, r.hidden_layers) || probe_skips(r, m) { return }
 
     instances = 0
     if m.is_instanced { instances = core.model_instance_count(m) }
