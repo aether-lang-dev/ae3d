@@ -50,8 +50,11 @@ gives back exactly what the scene asked for. `engine_ssao`, `engine_bloom` and
 `engine_volumetric_fog` read what the scene asked; `engine_gi` reads what is in
 force. A level never turns an effect on that the scene did not ask for.
 
-MSAA and the shadow maps' size are made when the engine starts (a menu says
-"applies on restart"); the rest change at the next frame.
+MSAA is made when the engine starts (a menu says "applies on restart"); the
+rest change at the next frame. The shadow maps' size among them (#1463): on
+Vulkan the frame after it is set makes the sun's cascades' atlas again at the
+new size before its shadow pass, the old one let go as the new one is made
+(`tests/test_shadow_resolution.ae`). OpenGL still takes it at the next start.
 
 ## Auto
 
@@ -68,7 +71,7 @@ The device's kind is Vulkan's (`vkdevice.kind`), its memory the largest
 device-local heap (`vkhost.device_local_megabytes`); under OpenGL the renderer's
 name says only whether it is software. Asked before the run, AUTO uses HIGH's
 settings until the device is known, then the chosen level's live settings;
-its MSAA and shadow size are the next start's (a game saves the level it was
+its MSAA is the next start's (a game saves the level it was
 given, `docs/settings.md`).
 
 ## What it does not set
