@@ -903,6 +903,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
         }
     }
     float clear = 1.0 - exp(-below / max(water.depth_fade, 0.01));
+    float below_px = abs(dfdx(below)) + abs(dfdy(below));
     float opacity = water.opacity;
     if (opacity <= 0.01) {
         opacity = 0.85;
@@ -925,10 +926,11 @@ fragment ae_sea_frag_out ae_sea_fragment(
         float haze = smoothstep(climate.fog_start, climate.fog_end, fog_reach) * climate.fog_intensity;
         lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
     }
-    if (eye.depth_on == 1 && below < 999.0) {
-        float wash = 1.0 - smoothstep(0.0, max(water.shore_foam, 0.01), below);
+    if (eye.depth_on == 1 && below < 999.0 && water.shore_foam > 0.0) {
+        float wash = 1.0 - smoothstep(0.0, water.shore_foam, below);
         float lace = 0.5 + 0.5 * ae3d_shaders_sea_sea_noise(p * ripple_freq * 0.8 + float2(ripple_time * 0.3));
-        float shore_foam = clamp(wash * wash * lace * 0.9, 0.0, 1.0);
+        float band = water.shore_foam / max(below_px, 0.00001);
+        float shore_foam = clamp(wash * wash * lace * 0.9, 0.0, 1.0) * clamp(band * 0.5, 0.0, 1.0);
         float3 shore_lit = float3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
         lit = mix(lit, shore_lit, shore_foam);
         cover = mix(cover, 1.0, shore_foam);
