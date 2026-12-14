@@ -59,6 +59,8 @@ What `retarget.retarget` does, in order:
 
 The take that comes out is the target's own: its contacts, speed and heading found on it as for a take read from its own file.
 
+**Arms kept off the body** (`ae3d.arms`, after the take). A capture's actor is rarely built like the figure, and a slimmer actor's arm swing puts the figure's forearm into its own thigh. Each step the layer reads each forearm against both thighs' flesh (fitted off the skin at rest). It turns the upper arm out at the shoulder as far as it is in, plus `CLEAR_GAP` (5 mm), and for a thigh closing on it, as far as the thigh will be in `CLEAR_LEAD` (0.05 s) on at the speed it is closing (#1370). The turn comes on at `CLEAR_RATE` (4 rad/s) and lets back at `CLEAR_BACK` (1 rad/s). A thigh bent up in a crouch, a kneel or lying prone takes no clearance, since a hand resting on it is the pose's own. Plaza seed 2 over 60 s: no forearm more than 1.5 mm into a thigh.
+
 What it is held to, `test_anim_pipeline` on 2026-11-19 at `bea4c991` (100STYLE onto the UE5 mannequin):
 
 | | measured | held to |
