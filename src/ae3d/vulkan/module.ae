@@ -21,6 +21,7 @@ import ae3d.rendering
 import ae3d.vkscene
 import ae3d.gpu (GpuShader, QuotedSpirv)
 import ae3d.vksky
+import ae3d.vkprobes
 import ae3d.envimage
 import ae3d.skin
 import ae3d.vkmeter
@@ -75,7 +76,9 @@ exports (
     skybox_create, skybox_free,
     offscreen_pixels, offscreen_width, offscreen_height,
     request_capture, capture_ready, capture_pixels, capture_width, capture_height, snapshot,
-    renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_view_texture, renderer_view_shadow_atlases,
+    renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_reflection_probe_add, renderer_reflection_probe_place,
+    renderer_reflection_probe_remove, renderer_reflection_probe_recapture, renderer_reflection_probes, renderer_reflection_probe_face, renderer_reflection_level_mean,
+    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_shadow_atlases,
     renderer_view_width, renderer_view_height, renderer_view_set_exposure, renderer_view_pixels, renderer_view_blit,
     live_shadow_targets, renderer_add_model, renderer_remove_model, renderer_set_overlay
 )
@@ -279,6 +282,18 @@ struct VKRenderer {
     // values while it is.
     views: ptr
     viewing: bool
+    // The reflection probes' six faces (#1322): views made the first time a
+    // probe is captured (int[vkprobes.FACES], 0 before), and the probe whose
+    // faces were drawn before this frame and are laid into its maps in it.
+    probe_faces: ptr
+    probe_laying: int
+    // The render layers the frame's camera leaves out (core's
+    // camera_set_hidden_layers), set as the frame starts.
+    hidden_layers: int
+    // A reflection probe's face being drawn (draw_faces): a capture, drawn
+    // cheap (probe_skips), its eye where the probe sees from.
+    probing: bool
+    probe_eye: Vec3
     view_targets: ptr
     view_kept: ptr
     // The HUD's glyph atlas as a texture of the device's, for the world text
@@ -690,6 +705,11 @@ renderer_init(r: *VKRenderer, window: ptr, width: int, height: int) -> int {
     if !vkcrowd.start() || !vkgrass.start() || !vksky.start() {
         println("ae3d: Vulkan init failed (${vkdevice.last_error()})")
         return 0
+    }
+    // Without its maps a scene reflects the sky alone, as before #1322.
+    if !vkprobes.start() {
+        println("ae3d: reflection probes off (${vkdevice.last_error()})")
+        vkprobes.stop()
     }
     // What the sky is captured with when the scene has no clouds yet: a
     // texture is made outside any frame.
@@ -1263,7 +1283,8 @@ cut_clusters(r: *VKRenderer, cam: *Camera) {
                 if instances > 0 && m.instance_vbo != 0 { stream = vkmesh.vertex_buffer(m.instance_vbo) }
             }
             in_view = core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius)
-            if instances > 0 && (!m.is_instanced || stream != null) && (m.is_instanced || in_view) {
+            if instances > 0 && (!m.is_instanced || stream != null) && (m.is_instanced || in_view) &&
+               !core.model_hidden_by(m, r.hidden_layers) && !probe_skips(r, m) {
                 matrix_floats(&m.model_matrix, r.cut_matrix)
                 m.cluster_draw = vkclusterlod.queue(m.cluster_graph, r.cut_matrix, stream, instances)
                 if m.cluster_draw >= 0 { queued = queued + 1 }
@@ -1362,6 +1383,9 @@ renderer_sun_size(r: *VKRenderer) -> float {
 
 // The real sun's angular radius, radians: 0.2666 degrees, its mean 0.533
 // across (31.99 arcminutes).
+// A model's bounding radius over its distance under which a probe's face
+// leaves it out (probe_skips): four texels across at a 128 face's middle.
+const PROBE_SMALL = 0.031
 const SUN_RADIUS = 0.004653
 
 // The sun's disc in the sky, radians from its middle to its edge (#1395):
@@ -1584,7 +1608,9 @@ build_ray_scene(r: *VKRenderer) {
     // The cut-outs' table is bound wherever the scene's pipelines trace,
     // whether or not this frame does: an empty one when it does not.
     vkcuts.begin()
-    if !vkrays.traced() {
+    // A probe's face traces nothing (probe_skips): the structure the
+    // window's frame builds is the scene's.
+    if !vkrays.traced() || r.probing {
         vkrays.empty()
         _e = vkcuts.upload()
         return
@@ -5084,6 +5110,253 @@ fn swap_kept(r: *VKRenderer, k: *ViewKept) {
     k.shadow_space = x
 }
 
+// --- reflection probes (#1322) ---------------------------------------------------------------------------------
+//
+// A box of the scene whose surfaces reflect what is seen from a point in it
+// (ae3d.vkprobes): the scene drawn from that point when the probe is placed
+// and when recapture asks, not every frame.
+
+// A probe seen from `at`, its surfaces those inside the box from `low` to
+// `high`, weighed in over the last `blend` metres inside it; captured over
+// the next frame. Its id, or 0 when eight are placed already or the probes
+// are off.
+renderer_reflection_probe_add(r: *VKRenderer, at: Vec3, low: Vec3, high: Vec3, blend: float) -> int {
+    if !r.initialized { return 0 }
+    return vkprobes.add(at, low, high, blend)
+}
+
+// A placed probe moved or its box changed, captured again.
+renderer_reflection_probe_place(r: *VKRenderer, id: int, at: Vec3, low: Vec3, high: Vec3, blend: float) {
+    if !r.initialized { return }
+    vkprobes.place(id, at, low, high, blend)
+}
+
+renderer_reflection_probe_remove(r: *VKRenderer, id: int) {
+    if !r.initialized { return }
+    free_own_faces(r, id)
+    vkprobes.remove(id)
+}
+
+// Probe `id` refreshed continuously, `faces` of its six a frame round robin
+// (1 to 6; each a scene drawn at 128 texels), with views of its own; 0
+// back to on demand. What a probe carried with a moving car is.
+renderer_reflection_probe_set_refresh(r: *VKRenderer, id: int, faces: int) {
+    if !r.initialized { return }
+    if faces <= 0 { free_own_faces(r, id) }
+    vkprobes.set_refresh(id, faces)
+}
+
+// Probe `id`'s faces drawn with the scene's shadow maps (off by default).
+renderer_reflection_probe_set_shadows(r: *VKRenderer, id: int, on: bool) {
+    if !r.initialized { return }
+    vkprobes.set_shadows(id, on)
+}
+
+// The render layers probe `id`'s faces leave out, a bit a layer
+// (core.model_set_render_layer): the car its probe rides with.
+renderer_reflection_probe_set_hidden_layers(r: *VKRenderer, id: int, mask: int) {
+    if !r.initialized { return }
+    vkprobes.set_hidden_layers(id, mask)
+}
+
+// The scene captured again from a probe, after what it sees changed.
+renderer_reflection_probe_recapture(r: *VKRenderer, id: int) {
+    if !r.initialized { return }
+    vkprobes.recapture(id)
+}
+
+// How many probes are placed and captured.
+renderer_reflection_probes(r: *VKRenderer) -> int {
+    if !r.initialized { return 0 }
+    return vkprobes.count()
+}
+
+// Face `f` (0 to 5, as vkprobes.face_front orders them) of the views an
+// on-demand capture draws into: a view handle, its pixels read as any
+// view's (renderer_view_pixels), 0 before the first capture. What a probe
+// saw, to look at.
+// The mean light of a level of the reflection maps' layer `layer`, or of
+// the probes' capture: vkprobes.level_mean, for a test.
+renderer_reflection_level_mean(r: *VKRenderer, capture: bool, layer: int, level: int) -> (float, float, float) {
+    if !r.initialized { return 0.0, 0.0, 0.0 }
+    return vkprobes.level_mean(capture, layer, level)
+}
+
+renderer_reflection_probe_face(r: *VKRenderer, f: int) -> int {
+    if !r.initialized || r.probe_faces == null || f < 0 || f >= vkprobes.FACES { return 0 }
+    return (r.probe_faces as int[])[f]
+}
+
+// The probe waiting, drawn from its point into the six shared face views
+// (made the first time), and every refreshed probe's faces of this frame
+// into its own: 90 degrees each, square, the probe's hidden layers left
+// out, their light kept before the screen's passes (vktargets.post_texture);
+// laid into the maps by lay_probes in the frame after.
+fn draw_probe_faces(r: *VKRenderer, light: *Light) {
+    cam = core.camera_new(vkprobes.FACE_SIZE, vkprobes.FACE_SIZE)
+    core.camera_set_fov(cam, 90.0)
+    core.camera_set_near(cam, 0.05)
+    id = vkprobes.pending()
+    if id != 0 {
+        if shared_faces(r) {
+            draw_faces(r, cam, light, id, false, 0, vkprobes.FACES)
+            r.probe_laying = id
+        } else {
+            // Never tried again: the probe stays uncaptured and the sky
+            // stands in for it.
+            vkprobes.remove(id)
+        }
+    }
+    k = 1
+    while k <= vkprobes.PROBES {
+        if vkprobes.refresh_of(k) > 0 {
+            if own_faces(r, k) {
+                first, count = vkprobes.turn_faces(k)
+                draw_faces(r, cam, light, k, true, first, count)
+            } else {
+                renderer_reflection_probe_remove(r, k)
+            }
+        }
+        k = k + 1
+    }
+    core.camera_free(cam)
+}
+
+// The six views on-demand captures share, made the first time: false when
+// the device would not make them.
+fn shared_faces(r: *VKRenderer) -> bool {
+    if r.probe_faces != null { return true }
+    faces = calloc(vkprobes.FACES, 4)
+    f = 0
+    while f < vkprobes.FACES {
+        handle = renderer_view_new(r, vkprobes.FACE_SIZE, vkprobes.FACE_SIZE)
+        if handle == 0 {
+            k = 0
+            while k < f {
+                renderer_view_free(r, (faces as int[])[k])
+                k = k + 1
+            }
+            free(faces)
+            return false
+        }
+        (faces as int[])[f] = handle
+        f = f + 1
+    }
+    r.probe_faces = faces
+    return true
+}
+
+// A refreshed probe's own six views, made the first time.
+fn own_faces(r: *VKRenderer, id: int) -> bool {
+    f = 0
+    while f < vkprobes.FACES {
+        if vkprobes.own_face(id, f) == 0 {
+            handle = renderer_view_new(r, vkprobes.FACE_SIZE, vkprobes.FACE_SIZE)
+            if handle == 0 { return false }
+            vkprobes.set_own_face(id, f, handle)
+        }
+        f = f + 1
+    }
+    return true
+}
+
+fn free_own_faces(r: *VKRenderer, id: int) {
+    f = 0
+    while f < vkprobes.FACES {
+        handle = vkprobes.own_face(id, f)
+        if handle != 0 { renderer_view_free(r, handle) }
+        vkprobes.set_own_face(id, f, 0)
+        f = f + 1
+    }
+}
+
+fn face_view(r: *VKRenderer, id: int, own: bool, f: int) -> int {
+    if own { return vkprobes.own_face(id, f) }
+    return (r.probe_faces as int[])[f]
+}
+
+// `count` of probe `id`'s faces from `first`, round the six. Drawn as a
+// capture (probe_skips), without shadows unless the probe asks for them.
+fn draw_faces(r: *VKRenderer, cam: *Camera, light: *Light, id: int, own: bool, first: int, count: int) {
+    cam.position = vkprobes.pending_at(id)
+    cam.hidden_layers = vkprobes.hidden_layers_of(id)
+    shadows = vkframe.shadows()
+    vkframe.set_shadows(shadows && vkprobes.shadows_of(id))
+    r.probing = true
+    r.probe_eye = cam.position
+    vkframe.set_light_only(true)
+    n = 0
+    while n < count {
+        f = (first + n) % vkprobes.FACES
+        cam.front = vkprobes.face_front(f)
+        cam.up = vkprobes.face_up(f)
+        cam.right = vkprobes.face_right(f)
+        renderer_view_render(r, face_view(r, id, own, f), cam, light)
+        n = n + 1
+    }
+    r.probing = false
+    vkframe.set_light_only(false)
+    vkframe.set_shadows(shadows)
+}
+
+// What a probe's face leaves out, as a realtime capture does (Unreal's
+// scene capture show flags, HDRP's probe frame settings, Unity's culling of
+// small objects in a probe's view): a model under PROBE_SMALL of the face's
+// eye across, four of its 128 texels or less at the middle of a 90 degree
+// face, which the blurred levels a reflection reads lose; the grass, whose
+// blades are under a texel; and the figures (skinned, and the device's
+// crowds), which move through a reflection faster than its faces turn. The
+// frame is drawn for its light alone (vkframe.set_light_only): no screen
+// effects and no depth split for them. With everything drawn a face cost
+// Paddock's race 2.3 ms, the window's own frame at 1080p near enough; with
+// the grass and rays left out, 2.15 ms, 1.9 of it the opaque draws.
+fn probe_skips(r: *VKRenderer, m: *Model) -> bool {
+    if !r.probing { return false }
+    if device_grass(m) || m.meadow != null || m.device_crowd != null || m.skeleton != null || m.pose_bank != null { return true }
+    if m.is_instanced { return false }
+    away = core.v3_len(core.v3_sub(m.bounding_center, r.probe_eye))
+    return m.bounding_radius < PROBE_SMALL * away
+}
+
+// The faces drawn before this frame laid into their probes' maps, in it:
+// the on-demand capture's, and every refreshed probe's six (those not
+// drawn this frame as they were last).
+fn lay_probes(r: *VKRenderer) {
+    vkprobes.lays_begin()
+    faces = calloc(vkprobes.FACES, 4)
+    if r.probe_laying != 0 {
+        lay_from(r, r.probe_laying, false, faces)
+        r.probe_laying = 0
+    }
+    k = 1
+    while k <= vkprobes.PROBES {
+        if vkprobes.refresh_of(k) > 0 && vkprobes.own_face(k, 0) != 0 { lay_from(r, k, true, faces) }
+        k = k + 1
+    }
+    free(faces)
+}
+
+fn lay_from(r: *VKRenderer, id: int, own: bool, faces: ptr) {
+    f = 0
+    while f < vkprobes.FACES {
+        (faces as int[])[f] = view_light(r, face_view(r, id, own, f))
+        f = f + 1
+    }
+    vkprobes.lay(id, faces)
+}
+
+// A view's light as its scene pass left it, before its screen's passes and
+// the tonemap: its texture handle, 0 for a view that is not.
+fn view_light(r: *VKRenderer, handle: int) -> int {
+    v = view_of(r, handle)
+    if v == null { return 0 }
+    vktargets.view_save(r.view_targets)
+    vktargets.view_load(v.targets)
+    light = vktargets.post_texture()
+    vktargets.view_load(r.view_targets)
+    return light
+}
+
 fn view_of(r: *VKRenderer, handle: int) -> *VKView {
     if r == null || r.views == null || handle < 1 || handle > list.size(r.views) { return null }
     return list.get_raw(r.views, handle - 1) as *VKView
@@ -5426,7 +5699,15 @@ renderer_prepass(r: *VKRenderer) -> bool {
 
 renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     if !r.initialized { return }
+    // A reflection probe waiting: the scene drawn from it six times before
+    // this frame, laid into its maps in it. First, before the frame's own
+    // state is set: each face is a frame of its own through here, and drawn
+    // after it, the faces left their hidden layers and their eye for the
+    // window's frame, which hid the probe's car from the screen too
+    // (Paddock, #1322).
+    if !r.viewing { draw_probe_faces(r, light) }
     r.frames = r.frames + 1
+    r.hidden_layers = cam.hidden_layers
     g_lod_x = cam.position.x
     g_lod_y = cam.position.y
     g_lod_z = cam.position.z
@@ -5449,10 +5730,10 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // every crowd unsorted.
     vkrays.begin()
     // Shadows switched off cast none by ray either, as by map.
-    vkrays.set_frame_shadows(vkframe.shadows())
+    vkrays.set_frame_shadows(vkframe.shadows() && !r.probing)
     // The sky's occlusion by ray is not a shadow: it traces with the
     // scene's shadows off, as the screen-space pass it replaces draws.
-    vkrays.set_frame_occlusion(r.ray_occlusion && vkframe.ssao())
+    vkrays.set_frame_occlusion(r.ray_occlusion && vkframe.ssao() && !r.probing)
     vkddgi.begin()
     vkcrowd.frame_start()
     vkgrass.frame_start()
@@ -5496,7 +5777,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // pass waited a millisecond for it on an M1, with nothing to overlap.
     cut_clusters(r, cam)
     vkframe.mark_sorted()
-    place_grass(r, cam)
+    if !r.probing { place_grass(r, cam) }
     vkframe.mark_grass_placed()
     build_ray_scene(r)
     vkframe.mark_rays_built()
@@ -5589,6 +5870,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         i = i + 1
     }
     capture_sky(r)
+    if !r.viewing { lay_probes(r) }
     render_clouds(r, cam)
     // The screen's occlusion from the last frame's depth, which every lit
     // program's block says it has or not.
@@ -5608,6 +5890,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         vkdesc.set_int(vkscene.OFF_OCCLUSIONHISTORY, history)
         vkdesc.set_int(vkscene.OFF_GIOFF, gi_off)
         probe_uniforms()
+        vkprobes.uniforms()
         k = k + 1
     }
     // The frame's values are all in: the camera's and the world's blocks of
@@ -5754,8 +6037,8 @@ draw_opaque(r: *VKRenderer) {
         m = list.get_raw(r.models, i) as *Model
         if batchable(m) {
             core.model_sync_transform(m)
-            if core.frustum_culling() &&
-               !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
+            if core.model_hidden_by(m, r.hidden_layers) || probe_skips(r, m) || (core.frustum_culling() &&
+               !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius)) {
                 i = i + 1
                 continue
             }
@@ -6023,6 +6306,8 @@ draw_model_now(r: *VKRenderer, m: *Model, transparent_pass: bool) {
        !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
         return
     }
+    // A layer the camera hides (a car's own reflection probe its car).
+    if core.model_hidden_by(m, r.hidden_layers) || probe_skips(r, m) { return }
 
     instances = 0
     if m.is_instanced { instances = core.model_instance_count(m) }
@@ -6408,6 +6693,10 @@ renderer_cleanup(r: *VKRenderer) {
     }
     list.clear(r.models)
     vkddgi.stop()
+    vkprobes.stop()
+    if r.probe_faces != null { free(r.probe_faces) }
+    r.probe_faces = null
+    r.probe_laying = 0
     vksky.stop()
     vkcrowd.stop()
     vkgrass.stop()

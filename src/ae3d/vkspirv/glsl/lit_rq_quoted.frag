@@ -213,6 +213,12 @@ struct Probes {
     vec4 spacing;
     vec4 atlas;
 };
+struct Reflections {
+    int count;
+    vec4 at[8];
+    vec4 low[8];
+    vec4 high[8];
+};
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
     DrawMaterial material;
@@ -226,6 +232,7 @@ layout(std140, set = 1, binding = 0) uniform CameraBlock {
     ShadowCascades cascades;
     Grid grid;
     Probes probes;
+    Reflections reflections;
 };
 layout(std140, set = 2, binding = 0) uniform WorldBlock {
     WorldState world;
@@ -246,6 +253,7 @@ layout(set = 2, binding = 1) uniform sampler2D sky_light;
 layout(set = 2, binding = 2) uniform sampler2D brdf_lut;
 layout(set = 1, binding = 6) uniform sampler2D ddgi_irradiance;
 layout(set = 1, binding = 7) uniform sampler2D ddgi_distance;
+layout(set = 2, binding = 6) uniform sampler2DArray reflection_maps;
 layout(set = 0, binding = 11) uniform sampler2D emissive_map;
 layout(std430, set = 1, binding = 2) readonly buffer cluster_lights_buffer { vec4 cluster_lights[]; };
 layout(std430, set = 1, binding = 3) readonly buffer cluster_words_buffer { float cluster_words[]; };
@@ -1529,6 +1537,46 @@ vec3 ae3d_shaders_lit_sky_reflection(vec3 r, float rough) {
     return textureLod(sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level).rgb;
 }
 
+float ae3d_shaders_lit_sign_or_one(float x) {
+    if (x < 0.0) {
+        return 0.0 - 1.0;
+    }
+    return 1.0;
+}
+
+vec4 ae3d_shaders_lit_probes_reflection(vec3 r, float rough) {
+    float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
+    vec3 found = vec3(0.0);
+    float left = 1.0;
+    for (int k = 0; k < 8; k += 1) {
+        if (k < reflections.count && left > 0.001) {
+            vec3 lo = reflections.low[k].xyz;
+            vec3 hi = reflections.high[k].xyz;
+            float inside = min(min(min(FragPos.x - lo.x, hi.x - FragPos.x), min(FragPos.y - lo.y, hi.y - FragPos.y)), min(FragPos.z - lo.z, hi.z - FragPos.z));
+            if (inside > 0.0) {
+                float w = clamp(inside / max(reflections.at[k].w, 0.0001), 0.0, 1.0);
+                vec3 safe = vec3(ae3d_shaders_lit_sign_or_one(r.x) * max(abs(r.x), 0.00001), ae3d_shaders_lit_sign_or_one(r.y) * max(abs(r.y), 0.00001), ae3d_shaders_lit_sign_or_one(r.z) * max(abs(r.z), 0.00001));
+                vec3 far = max((hi - FragPos) / safe, (lo - FragPos) / safe);
+                float reach = min(min(far.x, far.y), far.z);
+                vec3 d = normalize(FragPos + r * reach - reflections.at[k].xyz);
+                vec3 c = textureLod(reflection_maps, vec3(ae3d_shaders_lit_oct_uv(d, 256.0), reflections.low[k].w), level).rgb;
+                found = found + c * (w * left);
+                left = left * (1.0 - w);
+            }
+        }
+    }
+    return vec4(found, left);
+}
+
+vec3 ae3d_shaders_lit_scene_reflection(vec3 r, float rough) {
+    vec3 sky = ae3d_shaders_lit_sky_reflection(r, rough);
+    if (reflections.count <= 0) {
+        return sky;
+    }
+    vec4 probed = ae3d_shaders_lit_probes_reflection(r, rough);
+    return probed.xyz + sky * probed.w;
+}
+
 vec3 ae3d_shaders_lit_coat_sky(vec3 base, vec3 v, vec3 coat_n, float coat, float coat_rough) {
     if (coat <= 0.0 || world.gi_off != 0) {
         return base;
@@ -1539,7 +1587,7 @@ vec3 ae3d_shaders_lit_coat_sky(vec3 base, vec3 v, vec3 coat_n, float coat, float
         return covered;
     }
     vec2 ab = texture(brdf_lut, vec2(nv, coat_rough)).xy;
-    return covered + ae3d_shaders_lit_sky_reflection(reflect(-v, coat_n), coat_rough) * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
+    return covered + ae3d_shaders_lit_scene_reflection(reflect(-v, coat_n), coat_rough) * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
 }
 
 vec3 ae3d_shaders_lit_sky_irradiance(vec3 n) {
@@ -1688,6 +1736,35 @@ float ae3d_shaders_lit_luminance(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
+vec3 ae3d_shaders_lit_sky_seen_reflection(vec3 r, float rough, float ndotv, vec3 around, vec3 open_r, vec3 over, vec3 open_up) {
+    float seen_r = ae3d_shaders_lit_luminance(around) / max(ae3d_shaders_lit_luminance(open_r), 0.0001);
+    float seen_up = ae3d_shaders_lit_luminance(over) / max(ae3d_shaders_lit_luminance(open_up), 0.0001);
+    float seen = clamp(max(seen_r, seen_up), 0.0, 1.0);
+    float kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0);
+    vec3 sky = ae3d_shaders_lit_sky_reflection(r, rough);
+    if (reflections.count <= 0) {
+        return mix(around / 3.14159265, sky, kept);
+    }
+    vec4 probed = ae3d_shaders_lit_probes_reflection(r, rough);
+    return probed.xyz + mix(around / 3.14159265, sky, kept) * probed.w;
+}
+
+vec3 ae3d_shaders_lit_coat_sky_probed(vec3 base, vec3 v, vec3 coat_n, float coat, float coat_rough) {
+    if (probes.on == 0 || coat <= 0.0 || world.gi_off != 0 || shading.ibl == 0) {
+        return ae3d_shaders_lit_coat_sky(base, v, coat_n, coat, coat_rough);
+    }
+    float nv = clamp(dot(coat_n, v), 0.001, 1.0);
+    vec3 covered = base * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(nv));
+    vec2 ab = texture(brdf_lut, vec2(nv, coat_rough)).xy;
+    vec3 r = reflect(-v, coat_n);
+    vec3 open_n = ae3d_shaders_lit_sky_irradiance(coat_n);
+    vec3 open_r = ae3d_shaders_lit_sky_irradiance(r);
+    vec3 open_up = ae3d_shaders_lit_sky_irradiance(vec3(0.0, 1.0, 0.0));
+    Probed found = ae3d_shaders_lit_ddgi_irradiance(coat_n, v, r, open_n, open_r, open_up);
+    vec3 reflected = ae3d_shaders_lit_sky_seen_reflection(r, coat_rough, nv, found.reflected, open_r, found.overhead, open_up);
+    return covered + reflected * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
+}
+
 vec3 ae3d_shaders_lit_sky_lit_probed(vec3 n, vec3 v, vec3 albedo, vec3 f0, float rough, float metal, float ndotv) {
     if (world.gi_off != 0) {
         return vec3(0.0);
@@ -1719,11 +1796,7 @@ vec3 ae3d_shaders_lit_sky_lit_probed(vec3 n, vec3 v, vec3 albedo, vec3 f0, float
         return diffuse;
     }
     vec2 ab = texture(brdf_lut, vec2(ndotv, rough)).xy;
-    float seen_r = ae3d_shaders_lit_luminance(around) / max(ae3d_shaders_lit_luminance(open_r), 0.0001);
-    float seen_up = ae3d_shaders_lit_luminance(over) / max(ae3d_shaders_lit_luminance(open_up), 0.0001);
-    float seen = clamp(max(seen_r, seen_up), 0.0, 1.0);
-    float kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0);
-    vec3 reflected = mix(around / 3.14159265, ae3d_shaders_lit_sky_reflection(r, rough), kept);
+    vec3 reflected = ae3d_shaders_lit_sky_seen_reflection(r, rough, ndotv, around, open_r, over, open_up);
     vec3 specular = reflected * (f0 * ab.x + vec3(ab.y));
     return diffuse + specular * shading.ibl_intensity;
 }
@@ -2209,7 +2282,7 @@ void main() {
     if (traced && world.ray_occlusion > 0.0) {
         shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor();
     }
-    vec3 colour0 = ae3d_shaders_lit_coat_sky(ae3d_shaders_lit_sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
+    vec3 colour0 = ae3d_shaders_lit_coat_sky_probed(ae3d_shaders_lit_sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     vec3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
     vec3 colour3 = colour2 * material.exposure;

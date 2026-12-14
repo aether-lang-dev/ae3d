@@ -51,7 +51,7 @@ import os
 import re
 import sys
 
-EXPORTER_VERSION = 3
+EXPORTER_VERSION = 4
 
 # What the vertex shader's bone array holds; ae3d.skin says the same number.
 MAX_BONES = 48
@@ -891,7 +891,8 @@ def principled_surface(material):
                "roughness": 0.5, "texture": None, "normal": None,
                "emission": (0.0, 0.0, 0.0), "emission_image": None,
                "cutout": None, "double_sided": False, "blend": False,
-               "coat": 0.0, "coat_roughness": 0.03}
+               "coat": 0.0, "coat_roughness": 0.03,
+               "roughness_image": None, "metallic_image": None}
     if not material:
         return surface
     # Backface culling off draws both faces in Blender (glTF's exporter
@@ -923,6 +924,10 @@ def principled_surface(material):
             socket = node.inputs.get(name)
             if socket is not None:
                 surface[key] = float(socket.default_value)
+                # An image on it (#1476): roughness that varies over the
+                # surface, a paint's few percent of noise that breaks its
+                # highlights up. Written packed (rough_metal_map).
+                surface[key + "_image"] = linked_image(socket)
         # Its clear coat (#1387): Coat Weight and Coat Roughness (Blender
         # 4.0 on; Clearcoat and Clearcoat Roughness before), written as the
         # PBR .mtl extension's Pc and Pcr, as Blender's own OBJ exporter
@@ -1019,6 +1024,21 @@ def write_mtl(material, path, out_directory, open_mesh=True):
     # `norm` is what OBJ grew for a tangent-space normal map. map_Bump is a
     # height map and means something else, however often the two are confused.
     written_normal = None
+    # Roughness or metallic from an image (#1476), packed as glTF's
+    # metallicRoughnessTexture is (G roughness, B metallic, R and A 1) into
+    # one picture the engine reads as the material's roughness map
+    # (core.material_set_roughness_path). The scalar factor its image
+    # stands in for is 1, as glTF multiplies the two and Blender, with the
+    # input linked, ignores the scalar.
+    if surface["roughness_image"] is not None or surface["metallic_image"] is not None:
+        packed = packed_rough_metal(material.name, surface, out_directory)
+        if packed:
+            lines.append("rough_metal_map %s" % packed)
+            if surface["roughness_image"] is not None:
+                lines = [("Pr 1.000000" if l.startswith("Pr ") else l) for l in lines]
+            if surface["metallic_image"] is not None:
+                lines = [("Pm 1.000000" if l.startswith("Pm ") else l) for l in lines]
+
     if surface["normal"] is not None:
         written_normal = export_image(surface["normal"], out_directory)
         if written_normal:
@@ -1036,6 +1056,57 @@ def write_mtl(material, path, out_directory, open_mesh=True):
     with open(path, "w", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
     return written_texture, written_normal
+
+
+def image_channel(image, size):
+    """The image's first channel at `size` (w, h), as floats 0 to 1, row by
+    row from the bottom as Blender holds them: a grey map's value."""
+    import numpy
+    copy = image.copy()
+    try:
+        if tuple(copy.size) != tuple(size):
+            copy.scale(size[0], size[1])
+        texels = numpy.empty(size[0] * size[1] * 4, dtype=numpy.float32)
+        copy.pixels.foreach_get(texels)
+        return texels[0::4].copy()
+    finally:
+        bpy.data.images.remove(copy)
+
+
+def packed_rough_metal(name, surface, out_directory):
+    """The roughness and metallic images packed as glTF's
+    metallicRoughnessTexture (#1476): R 1, G roughness, B metallic, A 1
+    (the clear coat whole), at the larger image's size, written as a PNG
+    beside the material. A channel with no image takes 1, which the
+    factor (Pr, Pm) then scales. Its file name, or None when Blender could
+    not write it."""
+    import numpy
+    rough = surface["roughness_image"]
+    metal = surface["metallic_image"]
+    sizes = [tuple(i.size) for i in (rough, metal) if i is not None]
+    size = max(sizes, key=lambda s: s[0] * s[1])
+    if size[0] < 1 or size[1] < 1:
+        return None
+    count = size[0] * size[1]
+    texels = numpy.ones(count * 4, dtype=numpy.float32)
+    if rough is not None:
+        texels[1::4] = image_channel(rough, size)
+    if metal is not None:
+        texels[2::4] = image_channel(metal, size)
+    file_name = "%s_rough_metal.png" % re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    destination = os.path.join(out_directory, file_name)
+    packed = bpy.data.images.new(file_name, size[0], size[1], alpha=True)
+    try:
+        packed.colorspace_settings.name = "Non-Color"
+        packed.pixels.foreach_set(texels)
+        packed.filepath_raw = destination
+        packed.file_format = "PNG"
+        packed.save()
+    except RuntimeError:
+        return None
+    finally:
+        bpy.data.images.remove(packed)
+    return file_name
 
 
 def export_image(image, out_directory):
