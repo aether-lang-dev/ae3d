@@ -45,6 +45,13 @@ does.
 A source that is not spatial (music, a voice in the player's head) plays
 centred at its own volume.
 
+A source sounds from its object's origin, or from a point on the object
+given to `set_offset` (metres in the object's frame, turned with it), so one
+object carries several sources where they are: a car's exhaust outlets, its
+intake, each tyre. `source_position` is where it is heard from in the world.
+As Unreal's components on a vehicle's sockets and Wwise's multi-position
+emitters.
+
 A source's gain is ramped through the frame to the frame's new value,
 never set in a step. Set once a frame, a moving source's gain went up and
 down in steps the frame apart. At 20 frames a second that is a level moving
@@ -290,6 +297,30 @@ recording; 40 ms for Paddock's 12 s one), so twenty cars cost one analysis.
 The recording outlives its voices. A shared bank plays its source's loops
 with places of its own; a bank shared from takes no more loops. `car.sound`
 makes its engine, squeal and wind loops once for every car.
+
+### Each bank from its own pipe (#1477)
+
+An engine whose banks each have their own exhaust is heard from each
+outlet: a recording (or a bank) per outlet, each on its own stream at its
+point on the car, all made at the car's revs and load. Summed to one stream,
+a cross-plane V8's banks fill in each other's uneven beat: its burble is 0.53
+of one bank's sound and 0.00003 of the two summed, a flat-plane V8's figure
+(Paddock, from paddock.exhaust's banks listened to one at a time).
+
+```aether
+car.sound_recorded(c, 8, left_bank, null, 44100)           // the first outlet
+car.sound_outlet_place(c, 0, core.vec3(0.0 - 0.45, 0.25, 0.0 - 2.1))
+car.sound_outlet(c, right_bank, null, core.vec3(0.45, 0.25, 0.0 - 2.1))
+// car.sound_outlet_bank(c, b, local) for a bank of dyno loops
+```
+
+Up to `car.OUTLETS` (4). The engine's level is the outlets' together,
+summed as unrelated sounds (their powers): two outlets of the same voice
+are each 1/sqrt(2) of one, so a car is as loud from two pipes as from one.
+Behind the car at 6 m, pipes 0.9 m apart pan to -0.11 and 0.11, and neither
+stream runs dry (`tests/test_engine_voice`). `sound_recorded` or
+`sound_bank` again keeps the first outlet's stream and takes the others
+away; `car_free` takes every outlet's.
 
 ### Levels
 

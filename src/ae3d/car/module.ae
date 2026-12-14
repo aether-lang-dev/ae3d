@@ -119,6 +119,7 @@ import ae3d.enginevoice
 import ae3d.enginevoice (Voice, Bank)
 
 exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, set_wheel_still_spin, wheel_still_spin, set_wheel_strength, wheel_strength, on_wheel_off, wheels_torn, tear_wheel, wheel_link_load, WHEEL_MASS, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
+         sound_outlet, sound_outlet_bank, sound_outlet_place, sound_outlets, outlet_sound_of, OUTLETS,
          sound_bank, sound_event, engine_events, sound_levels, squeal_heard, wind_heard, SHIFT, LIMITER, BACKFIRE,
          feel, set_zone, ZONE_ENGINE, ZONE_RADIATOR, ZONE_FRONT_WING, ZONE_REAR_WING,
          BEND_ENERGY, BEND_PER_J, BEND_MOST, STRUT_PER_J, STRUT_MOST, WHEEL_REACH,
@@ -178,6 +179,7 @@ const VOICE_FRAMES = 1.5             // and the longest frame of late this many 
 const VOICE_MARGIN = 0.02            // s, besides
 const VOICE_CHUNK = 256              // samples a recorded voice is made in
 const LOAD_SECONDS = 0.08            // s the voice takes to go from off load to on (and back)
+const OUTLETS = 4                    // exhaust outlets a recorded engine is heard from, at the most (sound_outlet)
 const OFF_LEVEL = 0.5                // the on-load voice's level off load, when no off-load voice is given
 const ENGINE_FULL = 0.78             // the made engine's volume at full load (0.28 + 0.5)
 const AIR_REF = 83.3                 // m/s (300 km/h) the wind's level is set at
@@ -232,6 +234,24 @@ struct OffListener {
     state: ptr
 }
 
+// One point a recorded engine is heard from (#1477): an exhaust outlet, an
+// intake, each with its own stream on the car and its own voices (a bank's
+// tailpipe heard as itself), made at the car's revs and load. The voices
+// stay the caller's.
+struct Outlet {
+    source: ptr                      // *AudioSource, a stream at `local` on the car
+    on: ptr                          // *Voice on load, or null with a bank
+    off: ptr                         // *Voice off load, or null
+    bank: ptr                        // *Bank, the dyno loops, or null
+    level: float                     // its voice's (or bank's) own level (rms)
+    load_heard: float                // the load as heard (eased)
+    owed: float                      // samples the steps so far have asked and not yet made
+    rpm: float                       // the revs its last sample was made at (0: none yet)
+    made: ptr                        // float[VOICE_CHUNK]
+    made_off: ptr                    // float[VOICE_CHUNK]
+    out: ptr                         // f32[VOICE_CHUNK]
+}
+
 struct Car {
     physics: ptr                     // *Physics
     object: ptr                      // *GameObject, the chassis
@@ -270,19 +290,11 @@ struct Car {
     hit_hook: ptr                    // *Component, or null
     offs_heard: ptr                  // list of *OffListener, or null
     torn: int
-    // A recorded engine (sound_recorded): the voices on and off load, the
-    // rate they are heard at, the load as heard (eased), the samples made
-    // and the f32 ones pushed.
-    voice_on: ptr                    // *Voice
-    voice_off: ptr                   // *Voice, or null
+    // A recorded engine (sound_recorded, sound_bank): its outlets, the
+    // first the engine_sound, and the rate they are heard at.
+    outlets: ptr                     // *Outlet[OUTLETS]
+    outlet_count: int
     voice_rate: int
-    load_heard: float
-    voice_owed: float                // samples of the voice the steps so far have asked and not yet made
-    voice_rpm: float                 // the revs the last sample made was made at (0: none yet)
-    voice_made: ptr                  // float[VOICE_CHUNK]
-    voice_made_off: ptr              // float[VOICE_CHUNK]
-    voice_out: ptr                   // f32[VOICE_CHUNK]
-    bank: ptr                        // *Bank, the dyno loops (sound_bank), or null
     // Engine events: each one's count and sound (an *AudioSource or null),
     // and what they are read from, as the last step left it.
     event_counts: ptr                // int[EVENTS]
@@ -1039,32 +1051,19 @@ sound(c: *Car, cylinders: int) -> bool {
 
 // The car heard as `sound` hears it, but its engine from recordings
 // (ae3d.enginevoice, #1262): `on` the engine pulling, `off` (or null) the
-// engine on the overrun, both at `rate`. The voices stay the caller's.
-// False without ae3d.audio, or with no voice on load.
+// engine on the overrun, both at `rate`, heard from the chassis's origin.
+// The voices stay the caller's. False without ae3d.audio, or with no voice
+// on load. Called again, the first outlet's voices are swapped on its
+// stream and any further outlets (sound_outlet) are taken away.
 sound_recorded(c: *Car, cylinders: int, on: *Voice, off: *Voice, rate: int) -> bool {
     if on == null || rate < 1000 { return false }
-    o = c.object as *GameObject
-    if audio.of(engine.of(o)) == null { return false }
-    if c.engine_sound == null {
-        if !sound(c, cylinders) { return false }
-    }
-    // The made engine gives way to the recorded one.
-    audio.remove(c.engine_sound as *AudioSource)
-    s = audio.source_stream(o, rate, rate / 2, audio.EFFECTS)
-    audio.set_distances(s, 3.0, 200.0)
-    audio.play(s)
-    c.engine_sound = s as ptr
-    c.voice_on = on as ptr
-    c.voice_off = off as ptr
-    c.bank = null
-    scale_to(c, enginevoice.voice_level(on))
-    c.voice_rate = rate
-    c.load_heard = (c.car as *Vehicle).throttle
-    if c.voice_made == null {
-        c.voice_made = calloc(VOICE_CHUNK, 8)
-        c.voice_made_off = calloc(VOICE_CHUNK, 8)
-        c.voice_out = calloc(VOICE_CHUNK, 4)
-    }
+    if !first_outlet(c, cylinders, rate) { return false }
+    t = outlet_at(c, 0)
+    t.on = on as ptr
+    t.off = off as ptr
+    t.bank = null
+    t.level = enginevoice.voice_level(on)
+    rescale(c)
     sound_step(c)
     return true
 }
@@ -1072,34 +1071,153 @@ sound_recorded(c: *Car, cylinders: int, on: *Voice, off: *Voice, rate: int) -> b
 // The car heard as `sound` hears it, but its engine from a bank of dyno
 // loops (ae3d.enginevoice's Bank: loops tagged with their revs, on load and
 // off) at `rate`. The bank stays the caller's. False without ae3d.audio or
-// with no loop on load.
+// with no loop on load. As sound_recorded, the first outlet's.
 sound_bank(c: *Car, cylinders: int, bank: *Bank, rate: int) -> bool {
     if bank == null || !enginevoice.bank_has(bank, true) || rate < 1000 { return false }
+    if !first_outlet(c, cylinders, rate) { return false }
+    t = outlet_at(c, 0)
+    t.on = null
+    t.off = null
+    t.bank = bank as ptr
+    t.level = enginevoice.bank_level(bank)
+    rescale(c)
+    sound_step(c)
+    return true
+}
+
+// A further outlet of a recorded engine (#1477), after sound_recorded or
+// sound_bank: `on` and `off` (or null) heard from `local`, metres in the
+// chassis's frame (a bank's tailpipe), on its own stream, at the car's revs
+// and load. An engine whose banks each have their own exhaust is heard as
+// it is built: each bank's sound (paddock.exhaust's, one bank listened to)
+// from its own pipe, the burble each bank's uneven firing makes kept, where
+// summed to one stream the banks' beats fill each other in (a cross-plane
+// V8's burble 0.53 of its sound at one bank, 0.00003 summed, Paddock). As
+// Unreal's vehicle audio puts a component on each exhaust socket. The
+// engine's level is the outlets' together (summed as unrelated sounds),
+// brought to the made engine's as one voice's is. Its index (the first is
+// 0), or -1: no recorded engine yet, OUTLETS already, or no voice on load.
+sound_outlet(c: *Car, on: *Voice, off: *Voice, local: Vec3) -> int {
+    if on == null { return 0 - 1 }
+    k = more_outlet(c, local)
+    if k < 0 { return k }
+    t = outlet_at(c, k)
+    t.on = on as ptr
+    t.off = off as ptr
+    t.level = enginevoice.voice_level(on)
+    rescale(c)
+    return k
+}
+
+// As sound_outlet, the outlet's sound from a bank of dyno loops.
+sound_outlet_bank(c: *Car, bank: *Bank, local: Vec3) -> int {
+    if bank == null || !enginevoice.bank_has(bank, true) { return 0 - 1 }
+    k = more_outlet(c, local)
+    if k < 0 { return k }
+    t = outlet_at(c, k)
+    t.bank = bank as ptr
+    t.level = enginevoice.bank_level(bank)
+    rescale(c)
+    return k
+}
+
+// Outlet `k` moved to `local` on the chassis (the first, from the origin
+// sound_recorded leaves it at, to its own pipe).
+sound_outlet_place(c: *Car, k: int, local: Vec3) {
+    if k < 0 || k >= c.outlet_count { return }
+    audio.set_offset(outlet_at(c, k).source as *AudioSource, local)
+}
+
+// The recorded engine's outlets (0 for none: the made engine, or no sound).
+sound_outlets(c: *Car) -> int { return c.outlet_count }
+
+// Outlet `k`'s source (the first is engine_sound_of's), or null.
+outlet_sound_of(c: *Car, k: int) -> *AudioSource {
+    if k < 0 || k >= c.outlet_count { return null }
+    return outlet_at(c, k).source as *AudioSource
+}
+
+outlet_at(c: *Car, k: int) -> *Outlet { return (c.outlets as ptr[])[k] as *Outlet }
+
+// The first outlet ready at `rate`: made with its stream in place of the
+// made engine's loop, or kept (its stream with it) with the others taken
+// away. False without ae3d.audio.
+first_outlet(c: *Car, cylinders: int, rate: int) -> bool {
     o = c.object as *GameObject
     if audio.of(engine.of(o)) == null { return false }
     if c.engine_sound == null {
         if !sound(c, cylinders) { return false }
     }
-    if c.voice_on == null {
+    while c.outlet_count > 1 { drop_outlet(c) }
+    if c.outlet_count == 0 {
+        // The made engine gives way to the recorded one.
         audio.remove(c.engine_sound as *AudioSource)
-        s = audio.source_stream(o, rate, rate / 2, audio.EFFECTS)
-        audio.set_distances(s, 3.0, 200.0)
-        audio.play(s)
-        c.engine_sound = s as ptr
+        c.voice_rate = rate
+        if c.outlets == null { c.outlets = calloc(OUTLETS, 8) }
+        c.outlet_count = 1
+        (c.outlets as ptr[])[0] = outlet_new(c, core.vec3(0.0, 0.0, 0.0)) as ptr
+        c.engine_sound = outlet_at(c, 0).source
+    } else if rate != c.voice_rate {
+        // A new rate: a new stream at it, where the first was.
+        t = outlet_at(c, 0)
+        local = audio.offset(t.source as *AudioSource)
+        audio.remove(t.source as *AudioSource)
+        c.voice_rate = rate
+        t.source = outlet_stream(c, local) as ptr
+        t.owed = 0.0
+        c.engine_sound = t.source
     }
-    c.bank = bank as ptr
-    c.voice_on = null
-    scale_to(c, enginevoice.bank_level(bank))
-    c.voice_off = null
-    c.voice_rate = rate
-    c.load_heard = (c.car as *Vehicle).throttle
-    if c.voice_made == null {
-        c.voice_made = calloc(VOICE_CHUNK, 8)
-        c.voice_made_off = calloc(VOICE_CHUNK, 8)
-        c.voice_out = calloc(VOICE_CHUNK, 4)
-    }
-    sound_step(c)
     return true
+}
+
+// A further outlet at `local`: its index, or -1.
+more_outlet(c: *Car, local: Vec3) -> int {
+    if c.outlet_count < 1 || c.outlet_count >= OUTLETS { return 0 - 1 }
+    k = c.outlet_count
+    t = outlet_new(c, local)
+    // Started where the first is, so the outlets keep together.
+    first = outlet_at(c, 0)
+    t.rpm = first.rpm
+    t.load_heard = first.load_heard
+    (c.outlets as ptr[])[k] = t as ptr
+    c.outlet_count = k + 1
+    return k
+}
+
+outlet_stream(c: *Car, local: Vec3) -> *AudioSource {
+    s = audio.source_stream(c.object as *GameObject, c.voice_rate, c.voice_rate / 2, audio.EFFECTS)
+    audio.set_distances(s, 3.0, 200.0)
+    audio.set_offset(s, local)
+    audio.play(s)
+    return s
+}
+
+outlet_new(c: *Car, local: Vec3) -> *Outlet {
+    t = heap.new(Outlet)
+    t.source = outlet_stream(c, local) as ptr
+    t.load_heard = (c.car as *Vehicle).throttle
+    t.made = calloc(VOICE_CHUNK, 8)
+    t.made_off = calloc(VOICE_CHUNK, 8)
+    t.out = calloc(VOICE_CHUNK, 4)
+    return t
+}
+
+// The last outlet taken away, its stream with it.
+drop_outlet(c: *Car) {
+    k = c.outlet_count - 1
+    t = outlet_at(c, k)
+    if t.source != null { audio.remove(t.source as *AudioSource) }
+    outlet_free(t)
+    (c.outlets as ptr[])[k] = null
+    c.outlet_count = k
+    if k == 0 { c.engine_sound = null }
+}
+
+outlet_free(t: *Outlet) {
+    free(t.made)
+    free(t.made_off)
+    free(t.out)
+    free(t as ptr)
 }
 
 // The engine's, the squeal's and the wind's levels, each 1 as made: a
@@ -1180,10 +1298,16 @@ event(c: *Car, which: int) {
 engine_sound_of(c: *Car) -> *AudioSource { return c.engine_sound as *AudioSource }
 
 // The revs the recorded engine's last sample was made at (0 before any).
-voice_revs(c: *Car) -> float { return c.voice_rpm }
+voice_revs(c: *Car) -> float {
+    if c.outlet_count < 1 { return 0.0 }
+    return outlet_at(c, 0).rpm
+}
 
 // The load the recorded engine is heard at now, 0 (off) to 1 (on).
-sound_load(c: *Car) -> float { return c.load_heard }
+sound_load(c: *Car) -> float {
+    if c.outlet_count < 1 { return 0.0 }
+    return outlet_at(c, 0).load_heard
+}
 
 // The recorded engine made as the game's time goes (#1325): each step `dt`
 // long asks its own `dt` of the voice, made at revs going from the last
@@ -1197,8 +1321,9 @@ sound_load(c: *Car) -> float { return c.load_heard }
 // all of a frame's voice was made at its first step's revs: the pitch went
 // in stairs 20 times a second, and the queue ran dry as each frame ended,
 // rough 0.298 against 0.196 at 60 frames a second (Paddock, #1325).
-voice_feed(c: *Car, rpm: float, throttle: float, dt: float) {
-    s = c.engine_sound as *AudioSource
+// Each outlet fed on its own queue, at the same revs and load.
+voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
+    s = t.source as *AudioSource
     rate = c.voice_rate as float
     frame = audio.frame_seconds(audio.of(engine.of(c.object as *GameObject)))
     keep = VOICE_AHEAD
@@ -1208,38 +1333,38 @@ voice_feed(c: *Car, rpm: float, throttle: float, dt: float) {
     cushion = keep * rate
     if cushion > most { cushion = most }
     queued = audio.stream_queued(s) as float
-    c.voice_owed = c.voice_owed + dt * rate
+    t.owed = t.owed + dt * rate
     // Topped up where it runs under its cushion (the start, a stall), and
     // made no further past it than a frame's worth.
-    if queued + c.voice_owed < cushion { c.voice_owed = cushion - queued }
-    if queued + c.voice_owed > most { c.voice_owed = most - queued }
-    if c.voice_owed < 0.0 { c.voice_owed = 0.0 }
-    chunks = (c.voice_owed / VOICE_CHUNK as float) as int
-    if c.voice_rpm <= 0.0 { c.voice_rpm = rpm }
-    from_rpm = c.voice_rpm
+    if queued + t.owed < cushion { t.owed = cushion - queued }
+    if queued + t.owed > most { t.owed = most - queued }
+    if t.owed < 0.0 { t.owed = 0.0 }
+    chunks = (t.owed / VOICE_CHUNK as float) as int
+    if t.rpm <= 0.0 { t.rpm = rpm }
+    from_rpm = t.rpm
     rounds = 0
     while rounds < chunks {
         off = null
         rpm_now = from_rpm + (rpm - from_rpm) * ((rounds + 1) as float) / (chunks as float)
-        if c.bank != null {
-            b = c.bank as *Bank
-            enginevoice.bank_render(b, rpm_now, true, c.voice_made, VOICE_CHUNK)
+        if t.bank != null {
+            b = t.bank as *Bank
+            enginevoice.bank_render(b, rpm_now, true, t.made, VOICE_CHUNK)
             if enginevoice.bank_has(b, false) {
-                enginevoice.bank_render(b, rpm_now, false, c.voice_made_off, VOICE_CHUNK)
-                off = c.voice_made_off
+                enginevoice.bank_render(b, rpm_now, false, t.made_off, VOICE_CHUNK)
+                off = t.made_off
             }
         } else {
-            enginevoice.voice_render(c.voice_on as *Voice, rpm_now, c.voice_made, VOICE_CHUNK)
-            if c.voice_off != null {
-                enginevoice.voice_render(c.voice_off as *Voice, rpm_now, c.voice_made_off, VOICE_CHUNK)
-                off = c.voice_made_off
+            enginevoice.voice_render(t.on as *Voice, rpm_now, t.made, VOICE_CHUNK)
+            if t.off != null {
+                enginevoice.voice_render(t.off as *Voice, rpm_now, t.made_off, VOICE_CHUNK)
+                off = t.made_off
             }
         }
         ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
-        c.load_heard = enginevoice.load_mix(c.voice_made, off, c.voice_out, VOICE_CHUNK, c.load_heard, throttle, ease, OFF_LEVEL)
-        c.voice_rpm = rpm_now
-        c.voice_owed = c.voice_owed - VOICE_CHUNK as float
-        if audio.stream_push(s, c.voice_out, VOICE_CHUNK) < VOICE_CHUNK { rounds = chunks }
+        t.load_heard = enginevoice.load_mix(t.made, off, t.out, VOICE_CHUNK, t.load_heard, throttle, ease, OFF_LEVEL)
+        t.rpm = rpm_now
+        t.owed = t.owed - VOICE_CHUNK as float
+        if audio.stream_push(s, t.out, VOICE_CHUNK) < VOICE_CHUNK { rounds = chunks }
         rounds = rounds + 1
     }
 }
@@ -1260,10 +1385,19 @@ rms_of(samples: ptr, frames: int) -> float {
 
 // A recorded engine's volume: its level brought to the made engine's at
 // full load, so a recording's own level (whatever it was recorded and cut
-// at) does not set the car's balance against its tyres and wind.
-scale_to(c: *Car, level: float) {
+// at) does not set the car's balance against its tyres and wind. Its
+// outlets' levels together, as unrelated sounds sum (their powers), so an
+// engine heard from two pipes is as loud as from one.
+rescale(c: *Car) {
+    power = 0.0
+    k = 0
+    while k < c.outlet_count {
+        level = outlet_at(c, k).level
+        power = power + level * level
+        k = k + 1
+    }
     c.voice_scale = 1.0
-    if level > 0.0 && c.engine_rms > 0.0 { c.voice_scale = c.engine_rms / level }
+    if power > 0.0 && c.engine_rms > 0.0 { c.voice_scale = c.engine_rms / sqrt(power) }
 }
 
 // The engine's, the squeal's and the wind's loops, made the first time a
@@ -1298,9 +1432,14 @@ sound_step(c: *Car, dt: float = 0.0) {
     // The drive cut is heard off load: while a gear changes, and while the
     // limiter cuts the fuel.
     if v.shift_left > 0.0 || c.cut_was { load = 0.0 }
-    if c.voice_on != null || c.bank != null {
-        voice_feed(c, vehicle.rpm(v), load, dt)
-        audio.set_volume(engine_s, c.engine_gain * c.voice_scale)
+    if c.outlet_count > 0 {
+        k = 0
+        while k < c.outlet_count {
+            t = outlet_at(c, k)
+            voice_feed(c, t, vehicle.rpm(v), load, dt)
+            audio.set_volume(t.source as *AudioSource, c.engine_gain * c.voice_scale)
+            k = k + 1
+        }
     } else {
         // The loop's firing order sits at the base, its half orders below it.
         audio.set_pitch(engine_s, firing / ENGINE_BASE)
@@ -1481,10 +1620,12 @@ released(state: ptr) {
         free(c.spray)
     }
     if c.engine_sound != null {
-        audio.remove(c.engine_sound as *AudioSource)
         audio.remove(c.squeal as *AudioSource)
         audio.remove(c.wind as *AudioSource)
+        if c.outlet_count == 0 { audio.remove(c.engine_sound as *AudioSource) }
     }
+    while c.outlet_count > 0 { drop_outlet(c) }
+    if c.outlets != null { free(c.outlets) }
     if c.crumple != null && crumple.of(c.object as *GameObject) == c.crumple as *Crumple {
         crumple.off_crush(c.crumple as *Crumple, state)
     }
@@ -1493,11 +1634,6 @@ released(state: ptr) {
         free(c.reaches)
     }
     if c.event_counts != null { free(c.event_counts) }
-    if c.voice_made != null {
-        free(c.voice_made)
-        free(c.voice_made_off)
-        free(c.voice_out)
-    }
     if c.mark_from != null { free(c.mark_from) }
     if c.marking != null { free(c.marking) }
     if c.mark_share != null { free(c.mark_share) }
