@@ -109,6 +109,21 @@ from 0 to `scroll_max` = content - view.
   the list under the cursor, or over the panel when the cursor is in it but
   not over a list. A second notch during a glide adds on from where the
   first was heading.
+- **A trackpad.** The platform sorts each GLFW scroll event as it comes
+  (`platform.scroll_is_precise`): a whole number of notches (1, -1, 2) is
+  a wheel's; anything with a fraction, or under one, is precise scrolling
+  -- a trackpad, a Magic Mouse, a wheel that spins free. A list moves
+  `wheel_precise_step` points a precise unit (`menu.SCROLL_PRECISE`), 48 as
+  a notch unless set, so by default a trackpad scrolls exactly as before.
+  That default is untuned: tried by hand on a Mac and felt fine at it.
+  GLFW's Cocoa backend gives a trackpad's travel times 0.1, so 10 would be
+  a point a point of finger travel, if a game wants that. A frame with both
+  moves by each at its own rate, and glides. A Windows mouse with a
+  high-resolution wheel gives fractions of a notch too, and is read as
+  precise.
+- **Sideways.** The platform keeps the sideways scroll as well
+  (`platform.scroll_delta_x`, `input.scroll_x`, `input.raw_scroll_x`); a
+  list scrolls down and up only, and leaves it to the game.
 - **A drag.** The content follows the cursor exactly, once the press has
   moved 6 points (before that it is still a click). Past an end it goes on
   a rubber band: `over * r / (over + r)` with `r` a quarter of the view, so
@@ -166,28 +181,34 @@ height changes.
 | `scroll_list(m, anchor, x, y, w, h) -> *Scroll` | a list, one widget of `m` |
 | `scroll_panel(m) -> *Scroll` | `m`'s panel scrolls its widgets |
 | `list_widget(list)`, `list_scroll(m, id)`, `panel_scroll(m)` | between a list and its widget |
-| `rows`, `row`, `row_height`, `gap`, `draw_rows`, `scrollbar`, `friction`, `bounce`, `spring`, `smooth`, `wheel_step`, `start_row` | its settings, in the block or as plain calls |
+| `rows`, `row`, `row_height`, `gap`, `draw_rows`, `scrollbar`, `friction`, `bounce`, `spring`, `smooth`, `wheel_step`, `wheel_precise_step`, `start_row` | its settings, in the block or as plain calls |
 | `selected`, `set_selected`, `picked`, `row_count`, `set_row_count`, `row_top`, `row_size`, `row_label` | the rows |
 | `scroll_offset`, `scroll_max`, `scroll_view`, `scroll_content`, `scroll_velocity`, `scrolling`, `scroll_held` | where it is and how it moves |
 | `scroll_to(s, points, animate)`, `scroll_by(s, points, animate)`, `scroll_into_view(list, row)` | sending it somewhere |
 | `viewport_rect(o, s)`, `row_rect(o, list, row)`, `row_under(o, list, x, y)`, `thumb(s)`, `thumb_rect(o, s)` | where things are, in pixels (`thumb` in points) |
+| `viewport_x` .. `viewport_h`, `row_x` .. `row_h`, `thumb_top`, `thumb_length`, `thumb_x` .. `thumb_h` | the same, one value a call (for a program built against libae3d) |
 | `rows_laid`, `first_laid` | what the last draw laid out |
 | `advance(stack, seconds)`, `scroll_step(s, seconds)` | time |
 
 The calls that return several values (`viewport_rect`, `row_rect`,
-`thumb`, `thumb_rect`, like `widget_rect`) are not part of the engine
-built as a shared library (`--emit=lib` leaves tuples out of its ABI).
-A program built against that library uses everything else, including the
-block. `tests/test_menu_scroll.ae` uses them, so CI builds it from source,
-as it builds `tests/test_menu.ae`.
+`thumb`, `thumb_rect`, like `widget_rect` and `panel_rect`) are not part
+of the engine built as a shared library (`--emit=lib` leaves tuples out of
+its ABI), so each has a call per value that is: `viewport_x`, `viewport_y`,
+`viewport_w`, `viewport_h`; `row_x(o, list, row)` .. `row_h`; `thumb_top`
+and `thumb_length` (points); `thumb_x` .. `thumb_h`; `widget_x(o, m, id)`
+.. `widget_h`; `panel_x(o, m)` .. `panel_h`. `tests/test_menu.ae` and
+`tests/test_menu_scroll.ae` use those, and CI builds both against the
+library.
 
 The block's settings resolve the way every trailing block's do: a name the
 program defines itself (a local `rows`, say) shadows `menu.rows` inside the
 block. If that happens, rename the local or write `menu.rows(...)`.
 
 `ae3d.input` gives the menu the wheel through the block that a menu puts on
-the game's input (`input.raw_scroll`), the same way it gives keys through
-`raw_key`. `ae3d.platform` names Page Up, Page Down, Home and End.
+the game's input (`input.raw_scroll`, and of it `input.raw_scroll_precise`
+the precise share), the same way it gives keys through `raw_key`. A test
+injects a wheel's notches with `input.inject_scroll` and a trackpad's
+units with `input.inject_scroll_precise`. `ae3d.platform` names Page Up, Page Down, Home and End.
 
 ## Example and tests
 
@@ -203,6 +224,7 @@ cursor, key and pad events, at 60 steps a second, at UI scales 1 and 2:
 |---|---|
 | 100 rows of 20 in a view of 160 | content 2000, scrolls 0 to 1840; a notch 48; 5 notches up stop at 0, 100 down at 1840 |
 | A smooth notch | `48 - 48 e^(-14/60)` after a step, by the formula; two notches settle on 96 exactly |
+| A trackpad swipe of 70 pixels (ten events, GLFW's 0.1 a pixel) | every event read as precise; by default 336 points, as seven notches; notches -1, -1, -2 read as a wheel's and glide to 192; with `wheel_precise_step(10)` the swipe is 70, a notch and half a unit in one frame 53; sideways read, blocked from the game, moves no list |
 | A drag of 60 points over 6 frames | moves 60; let go, about 530 points a second; a step moves `v t` and slows by `e^(-2.5 t)` exactly; stops; the same run again is the same to the bit |
 | A tap on a flung list | stops it, picks nothing |
 | Pulled 100 points past the top | under 40; springs back to exactly 0, never past it |

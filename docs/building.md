@@ -69,6 +69,26 @@ stops and lists what there is; it never takes another device in its place,
 nor falls back to OpenGL. A swapchain or a present that fails names the
 device, its kind and the window system with the VkResult.
 
+Where the only device that can present to the window is a CPU rasterizer
+and a GPU beside it cannot -- RADV or ANV under an X server without DRI3,
+which Mesa reports as `vulkan: No DRI3 support detected - required for
+presentation` -- the engine does not take lavapipe (every frame on the
+CPU, a whole core and seconds a frame, with nothing said): Vulkan is
+refused, naming the GPU, and `ae3d.engine` draws through OpenGL in a new
+window, as it does wherever Vulkan will not start for a window
+(`ae3d: Vulkan would not draw to the window (...); drawing through
+OpenGL`). `AE3D_VK_DEVICE=llvmpipe` takes the CPU device all the same, and
+`AE3D_API=vulkan` holds the run to Vulkan: then a Vulkan that will not
+start ends it, saying why.
+
+Once running, a window whose frames cannot be shown any more -- its
+surface or device lost, or two seconds of frames in a row that could not be
+begun or presented (a swapchain that will not be made at the window's
+size, an acquire or present failing; a minimised window is not counted) --
+ends the run with `ae3d: the Vulkan frames cannot be shown any more
+(...); the run ends` (`vulkan.frames_lost()`), where it used to go on
+asking for frames that never came, at a whole core, for ever.
+
 ## Building a program
 
 With the toolchain alone, from the repository root:
@@ -240,6 +260,7 @@ to read them.
 | `AE3D_FRAMES=n` | stop after `n` frames, so any example is a smoke test |
 | `AE3D_HIDDEN=1` | no window on screen; rendering still happens, at the size asked: a hidden window is drawn at its points, not a Retina display's pixels |
 | `AE3D_PIXEL_SCALE=1` | a shown window drawn at its points too, half the pixels a side on a display that scales |
+| `AE3D_FRAMEBUFFER_SCALE=2` | with `AE3D_HIDDEN=1`: the hidden window acts as one on a display of twice the density (a Retina Mac's) -- made twice its points' size in pixels, content scale 2, its size and cursor in points -- so the engine's sizes, the overlay's and menus' points and the input's frame coordinates take a real HiDPI window's path with no such display; 3 and 4 too. The way to test Retina without one (`tests/test_framebuffer_scale.ae`); read once, when GLFW starts |
 | `AE3D_WIDTH`, `AE3D_HEIGHT` | the window's size; a window larger than the desktop's work area is clamped to it by the system, hidden or not (`AE3D_WINDOW` for the monitor's whole size) |
 | `AE3D_WINDOW=windowed|borderless|exclusive` | how the window takes the screen: its own size (default); covering the monitor at the desktop's mode (`engine_set_window_mode`, #1277); or the monitor changed to `AE3D_WIDTH` by `AE3D_HEIGHT` |
 | `AE3D_PRESENT=fifo|mailbox|immediate` | how a frame reaches the display: FIFO waits for its refresh (vsync, the default, and the wait is inside a frame's time); mailbox and immediate do not, for measuring a frame's own cost (`engine_set_present`, #1274). AE3D_PERF's and AE3D_PROFILE's lines name the one in force |

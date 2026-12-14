@@ -1,0 +1,897 @@
+// The game's clock (ae3d.gametime, engine.engine_clock; docs/time.md):
+// pause, slow motion, fast forward, a step at a time, eased ramps.
+//
+// The clock alone: at a scale of 1 the game's seconds are the real ones to
+// the bit; a scale multiplies them, clamped to 0 .. MAX_SCALE; a pause gives
+// none and keeps the scale to go back to; a step gives exactly one fixed
+// step, once, and pauses a running clock; resume forgets the steps owed; a
+// ramp is smoothstep (or linear) over real seconds, stands still while
+// paused, and ends even into a scale of 0; a burst (slow_motion and its
+// block) goes in, holds and comes back at the real seconds it was given, its
+// game seconds the ramps' areas; the same frames give the same clock to the
+// bit.
+//
+// Through the engine's frame with no window (engine_simulate): game
+// behaviours get the game's seconds, behaviour_real_time ones the real
+// ones; slowed, the fixed steps come every other frame; paused, none, and
+// the frame's share of a step stands; a step is one fixed step; the shaders'
+// clock (platform.scene_time) is held back by what the game did not take.
+//
+// Through the engine's loop at a fixed tick, on each renderer there is: a
+// paused game's wind, shader clock, flock and fixed steps stand still while
+// a real-time behaviour and a menu's list scroll on; and the frame drawn at
+// a game time is the same, to the pixel, at full speed, at half speed for
+// twice the frames, and with a pause and a single step on the way.
+
+import std.mem
+import std.os
+import tests.lib.selfrun
+import ae3d.core
+import ae3d.platform
+import ae3d.engine
+import ae3d.gametime
+import ae3d.gametime (GameClock)
+import ae3d.loader
+import ae3d.vulkan
+import ae3d.creatures
+import ae3d.creatures (Flock)
+import ae3d.menu
+import ae3d.menu (Menu, Scroll)
+import ae3d.hud
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(to: ptr, from: ptr, bytes: int) -> ptr
+extern exit(code: int)
+extern fopen(path: string, mode: string) -> ptr
+extern fclose(f: ptr) -> int
+extern fread(buffer: ptr, size: long, count: long, f: ptr) -> long
+extern fwrite(buffer: ptr, size: long, count: long, f: ptr) -> long
+
+const TICK = 0.015625          // 1/64 s: every sum of ticks and half ticks is exact
+const VIEW_W = 160
+const VIEW_H = 120
+const MAX_FRAMES = 40
+const SHOTS = 6
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+near(a: float, b: float, within: float) -> bool { return absf(a - b) <= within }
+
+// ── The clock alone ────────────────────────────────────────────────────
+
+clock_alone() {
+    println("the clock alone:")
+    c = gametime.clock_new()
+    check("a new clock runs at 1, not paused, no ramp", gametime.scale(c) == 1.0 && !gametime.paused(c) && !gametime.ramping(c))
+    odd = [0.016667, 0.0071, 0.000000001, 0.25, 0.0333333333333, 1.0 / 144.0, 0.1]
+    same = true
+    total = 0.0
+    i = 0
+    while i < 7 {
+        g = gametime.clock_frame(c, odd[i], 1.0 / 60.0)
+        if g != odd[i] { same = false }
+        total = total + odd[i]
+        i = i + 1
+    }
+    check("at a scale of 1 the game's seconds are the real ones to the bit, frame by frame", same)
+    check("and their sum is the real seconds' sum, to the bit (${gametime.game_seconds(c)})",
+          gametime.game_seconds(c) == total && gametime.real_seconds(c) == total && gametime.frames(c) == 7)
+
+    gametime.clock_reset(c)
+    gametime.set_scale(c, 0.25)
+    g = gametime.clock_frame(c, 0.1, 1.0 / 60.0)
+    check("at 0.25 a frame of 0.1 s is 0.025 s of game (${g})", g == 0.1 * 0.25)
+    check("and the clock says so: game_delta 0.025, real_delta 0.1", gametime.game_delta(c) == 0.1 * 0.25 && gametime.real_delta(c) == 0.1)
+    gametime.set_scale(c, 2.0)
+    g = gametime.clock_frame(c, 0.1, 1.0 / 60.0)
+    check("fast forward: at 2 a frame of 0.1 s is 0.2 s of game", g == 0.2)
+    gametime.set_scale(c, 0.0 - 3.0)
+    check("a negative scale is 0", gametime.scale(c) == 0.0)
+    g = gametime.clock_frame(c, 0.1, 1.0 / 60.0)
+    check("and at 0 a frame gives no game time", g == 0.0)
+    gametime.set_scale(c, 1000.0)
+    check("a scale past MAX_SCALE is MAX_SCALE (${gametime.scale(c)})", gametime.scale(c) == gametime.MAX_SCALE)
+
+    // Pausing.
+    gametime.clock_reset(c)
+    gametime.set_scale(c, 0.5)
+    gametime.pause(c)
+    before = gametime.game_seconds(c)
+    i = 0
+    zero = true
+    while i < 10 {
+        if gametime.clock_frame(c, 0.02, 1.0 / 60.0) != 0.0 { zero = false }
+        i = i + 1
+    }
+    check("paused, ten frames give no game time", zero && gametime.game_seconds(c) == before)
+    check("while the real seconds go on (${gametime.real_seconds(c)})", near(gametime.real_seconds(c), 0.2, 0.000000001))
+    check("and the scale is kept to go back to", gametime.scale(c) == 0.5 && gametime.paused(c))
+    gametime.resume(c)
+    check("resumed, at that scale again", gametime.clock_frame(c, 0.02, 1.0 / 60.0) == 0.01 && !gametime.paused(c))
+    gametime.toggle_pause(c)
+    check("toggle_pause pauses a running clock", gametime.paused(c))
+    gametime.toggle_pause(c)
+    check("and runs a paused one", !gametime.paused(c))
+
+    // Stepping.
+    gametime.clock_reset(c)
+    gametime.pause(c)
+    gametime.step(c)
+    step = 1.0 / 60.0
+    a = gametime.clock_frame(c, 0.0071, step)
+    b = gametime.clock_frame(c, 0.0071, step)
+    check("a step while paused is exactly one fixed step, whatever the frame's length (${a})", a == step)
+    check("once: the frame after gives none, and it is paused still", b == 0.0 && gametime.paused(c))
+    gametime.step(c, 3)
+    check("three steps owed", gametime.steps_owed(c) == 3)
+    k = 0
+    ok = true
+    while k < 3 {
+        if gametime.clock_frame(c, 0.25, step) != step { ok = false }
+        k = k + 1
+    }
+    check("are three frames of one fixed step each, even frames of 0.25 s", ok && gametime.clock_frame(c, 0.25, step) == 0.0)
+    gametime.clock_reset(c)
+    gametime.step(c)
+    check("a step on a running clock pauses it", gametime.paused(c) && gametime.steps_owed(c) == 1)
+    gametime.step(c, 2)
+    gametime.resume(c)
+    check("resume forgets the steps owed", gametime.steps_owed(c) == 0)
+    gametime.step(c, 0)
+    check("a step of none does nothing", !gametime.paused(c))
+
+    // Ramps.
+    gametime.clock_reset(c)
+    gametime.scale_to(c, 0.25, 0.5)
+    check("scale_to ramps: not there yet, heading there", gametime.ramping(c) && gametime.target_scale(c) == 0.25 && gametime.scale(c) == 1.0)
+    falling = true
+    last = 1.0
+    mid = 0.0
+    k = 0
+    while k < 32 {
+        gametime.clock_frame(c, TICK, step)
+        s = gametime.scale(c)
+        if s > last { falling = false }
+        last = s
+        if k == 15 { mid = s }
+        k = k + 1
+    }
+    check("it falls every frame and never rises", falling)
+    check("half way through (0.25 s of 0.5) smoothstep is half way: 0.625 (${mid})", mid == 0.625)
+    check("and at 0.5 s it is there, the ramp over", gametime.scale(c) == 0.25 && !gametime.ramping(c))
+    gametime.clock_reset(c)
+    gametime.easing(c, gametime.EASE_LINEAR)
+    gametime.scale_to(c, 0.0, 1.0)
+    k = 0
+    while k < 16 {
+        gametime.clock_frame(c, TICK, step)
+        k = k + 1
+    }
+    check("a linear ramp a quarter of the way is a quarter down (${gametime.scale(c)})", gametime.scale(c) == 0.75)
+    gametime.pause(c)
+    k = 0
+    while k < 30 {
+        gametime.clock_frame(c, TICK, step)
+        k = k + 1
+    }
+    check("a pause holds a ramp where it is", gametime.scale(c) == 0.75 && gametime.ramping(c))
+    gametime.resume(c)
+    k = 0
+    while k < 60 {
+        gametime.clock_frame(c, TICK, step)
+        k = k + 1
+    }
+    check("a ramp into a scale of 0 ends, on real seconds", gametime.scale(c) == 0.0 && !gametime.ramping(c))
+    gametime.scale_to(c, 2.0, 0.0)
+    check("a ramp of no seconds is at once", gametime.scale(c) == 2.0 && !gametime.ramping(c))
+    gametime.set_scale(c, 1.0)
+    gametime.scale_to(c, 0.5, 1.0)
+    gametime.clock_frame(c, TICK, step)
+    gametime.set_scale(c, 1.0)
+    check("set_scale stops a ramp under way", !gametime.ramping(c) && gametime.scale(c) == 1.0)
+
+    // A burst of bullet time, from the block.
+    gametime.clock_reset(c)
+    burst = gametime.slow_motion(c, 0.2) {
+        ease_in(0.125)
+        hold_for(0.5)
+        ease_out(0.25)
+    }
+    check("slow_motion gives back its clock, waiting for the next frame", burst == c && gametime.burst_phase(c) == gametime.BURST_WAITING &&
+          gametime.target_scale(c) == 0.2 && gametime.scale(c) == 1.0)
+    phases = calloc(80, 8) as int[]
+    scales = calloc(80, 8) as float[]
+    game_in = 0.0
+    game_hold = 0.0
+    game_out = 0.0
+    k = 0
+    while k < 80 {
+        g = gametime.clock_frame(c, TICK, step)
+        phases[k] = gametime.burst_phase(c)
+        scales[k] = gametime.scale(c)
+        if k < 8 { game_in = game_in + g } else if k < 40 { game_hold = game_hold + g } else if k < 56 { game_out = game_out + g }
+        k = k + 1
+    }
+    // 0.125 s in is 8 ticks; 0.5 s held, 32; 0.25 s out, 16.
+    check("it eases in for 0.125 s of real time (8 ticks)", phases[0] == gametime.BURST_IN && phases[6] == gametime.BURST_IN && phases[7] == gametime.BURST_HOLD)
+    check("holds at 0.2 for 0.5 s", scales[7] == 0.2 && scales[38] == 0.2 && phases[38] == gametime.BURST_HOLD && phases[39] == gametime.BURST_OUT)
+    check("eases back for 0.25 s, to the scale it was heading for", phases[54] == gametime.BURST_OUT && phases[55] == gametime.BURST_NONE &&
+          scales[55] == 1.0 && scales[79] == 1.0)
+    // The game seconds of a smoothstep ramp from a to b over T are (a + b) / 2 T,
+    // less the frames' sampling: each frame takes the scale at its end.
+    check("the game's seconds going in are the ramp's: about 0.6 of 0.125 s (${game_in})", near(game_in, 0.6 * 0.125, 0.007))
+    check("held, exactly 0.2 of 0.5 s (${game_hold})", near(game_hold, 0.1, 0.0000001))
+    check("coming back about 0.6 of 0.25 s (${game_out})", near(game_out, 0.6 * 0.25, 0.007))
+    rising = true
+    k = 40
+    while k < 55 {
+        if scales[k + 1] < scales[k] { rising = false }
+        k = k + 1
+    }
+    check("and the scale never falls coming back", rising)
+    free(phases as ptr)
+    free(scales as ptr)
+
+    gametime.clock_reset(c)
+    gametime.slow_motion(c, 0.1)
+    gametime.clock_frame(c, TICK, step)
+    gametime.scale_to(c, 3.0, 0.0)
+    check("scale_to ends a burst under way", gametime.burst_phase(c) == gametime.BURST_NONE && gametime.scale(c) == 3.0)
+    gametime.clock_reset(c)
+    gametime.set_scale(c, 0.5)
+    q = gametime.slow_motion(c, 0.0)
+    gametime.return_to(q as ptr, 2.0)
+    gametime.ease_in(q as ptr, 0.0)
+    gametime.hold_for(q as ptr, 0.0)
+    gametime.ease_out(q as ptr, 0.0)
+    gametime.clock_frame(c, TICK, step)
+    check("the block's setters as plain calls: a burst of no seconds ends at return_to's scale (${gametime.scale(c)})",
+          gametime.scale(c) == 2.0 && gametime.burst_phase(c) == gametime.BURST_NONE)
+
+    // The same frames, the same clock.
+    x = gametime.clock_new()
+    y = gametime.clock_new()
+    k = 0
+    while k < 300 {
+        real = 0.004 + ((k * 7919) % 97) as float * 0.0003
+        if k == 20 {
+            gametime.slow_motion(x, 0.3)
+            gametime.slow_motion(y, 0.3)
+        }
+        if k == 90 {
+            gametime.pause(x)
+            gametime.pause(y)
+        }
+        if k == 100 {
+            gametime.step(x, 2)
+            gametime.step(y, 2)
+        }
+        if k == 120 {
+            gametime.resume(x)
+            gametime.resume(y)
+        }
+        if k == 150 {
+            gametime.scale_to(x, 1.7, 0.4)
+            gametime.scale_to(y, 1.7, 0.4)
+        }
+        gametime.clock_frame(x, real, step)
+        gametime.clock_frame(y, real, step)
+        k = k + 1
+    }
+    check("two clocks given the same frames and calls agree to the bit (${gametime.game_seconds(x)} s of game in ${gametime.real_seconds(x)})",
+          gametime.game_seconds(x) == gametime.game_seconds(y) && gametime.scale(x) == gametime.scale(y) &&
+          gametime.game_seconds(x) != gametime.real_seconds(x))
+    gametime.clock_free(x)
+    gametime.clock_free(y)
+    gametime.clock_free(c)
+}
+
+// ── Through the engine's frame, no window ─────────────────────────────
+
+struct Counts {
+    game_sum: float
+    real_sum: float
+    late_game: float
+    late_real: float
+    fixed: int
+}
+
+game_update(state: ptr, e: *Engine, delta: float) {
+    n = state as *Counts
+    n.game_sum = n.game_sum + delta
+}
+
+game_late(state: ptr, e: *Engine, delta: float) {
+    n = state as *Counts
+    n.late_game = n.late_game + delta
+}
+
+game_fixed(state: ptr, e: *Engine, step: float) {
+    n = state as *Counts
+    n.fixed = n.fixed + 1
+}
+
+real_update(state: ptr, e: *Engine, delta: float) {
+    n = state as *Counts
+    n.real_sum = n.real_sum + delta
+}
+
+real_late(state: ptr, e: *Engine, delta: float) {
+    n = state as *Counts
+    n.late_real = n.late_real + delta
+}
+
+engine_frames() {
+    println("through the engine's frame:")
+    // On the wall's clock: the scene clock is held back by what the game
+    // does not take. (Before any engine on a fixed tick fixes it.)
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, TICK)
+    n = Counts { game_sum: 0.0, real_sum: 0.0, late_game: 0.0, late_real: 0.0, fixed: 0 }
+    gb = engine.behaviour_new("game", (&n) as ptr)
+    gb.update = game_update
+    gb.late_update = game_late
+    gb.fixed_update = game_fixed
+    engine.engine_add_behaviour(e, gb)
+    rb = engine.behaviour_new("real", (&n) as ptr)
+    rb.update = real_update
+    rb.late_update = real_late
+    engine.behaviour_real_time(rb, true)
+    engine.engine_add_behaviour(e, rb)
+    check("behaviour_real_time marks a behaviour, and a new one is not", engine.behaviour_is_real_time(rb) && !engine.behaviour_is_real_time(gb))
+    c = engine.engine_clock(e)
+    check("an engine has its clock, the same one each time asked", c != null && engine.engine_clock(e) == c)
+
+    k = 0
+    while k < 8 {
+        engine.engine_simulate(e, TICK)
+        k = k + 1
+    }
+    check("at 1: eight frames, eight fixed steps, the game's seconds the real ones",
+          n.fixed == 8 && n.game_sum == 8.0 * TICK && n.real_sum == 8.0 * TICK && engine.engine_delta_time(e) == TICK &&
+          engine.engine_real_delta_time(e) == TICK)
+
+    gametime.set_scale(c, 0.5)
+    n.fixed = 0
+    n.game_sum = 0.0
+    n.real_sum = 0.0
+    k = 0
+    while k < 8 {
+        engine.engine_simulate(e, TICK)
+        k = k + 1
+    }
+    check("at 0.5: eight frames take four fixed steps (${n.fixed})", n.fixed == 4)
+    check("game behaviours get half the seconds (${n.game_sum}), real-time ones all of them (${n.real_sum})",
+          n.game_sum == 4.0 * TICK && n.real_sum == 8.0 * TICK)
+    check("engine_delta_time is the game's, engine_real_delta_time the real", engine.engine_delta_time(e) == TICK * 0.5 &&
+          engine.engine_real_delta_time(e) == TICK)
+
+    // Paused: half a step in the accumulator stands.
+    engine.engine_simulate(e, TICK * 0.5)
+    share = engine.engine_step_fraction(e)
+    gametime.pause(c)
+    n.fixed = 0
+    n.game_sum = 0.0
+    n.real_sum = 0.0
+    n.late_game = 0.0
+    n.late_real = 0.0
+    lag_before = platform.time() - platform.scene_time()
+    k = 0
+    while k < 10 {
+        engine.engine_simulate(e, 0.03125)
+        k = k + 1
+    }
+    lag_after = platform.time() - platform.scene_time()
+    check("paused: no fixed steps, and the updates run with no game seconds", n.fixed == 0 && n.game_sum == 0.0)
+    check("while a real-time behaviour's update gets the real ones (${n.real_sum})", n.real_sum == 0.3125)
+    check("the frame's share of the next step stands (${share})", engine.engine_step_fraction(e) == share && share > 0.0)
+    check("the shaders' clock is held back by the paused seconds (${lag_after - lag_before} of 0.3125)",
+          near(lag_after - lag_before, 0.3125, 0.000001))
+
+    gametime.step(c)
+    engine.engine_simulate(e, 0.03125)
+    check("a step: exactly one fixed step, and the game's seconds are it (${engine.engine_delta_time(e)})",
+          n.fixed == 1 && engine.engine_delta_time(e) == TICK && n.game_sum == TICK)
+    check("the share stands through it", engine.engine_step_fraction(e) == share)
+    engine.engine_simulate(e, 0.03125)
+    check("and the frame after it none", n.fixed == 1 && engine.engine_delta_time(e) == 0.0)
+    gametime.step(c, 3)
+    k = 0
+    while k < 3 {
+        engine.engine_simulate(e, 0.2)
+        k = k + 1
+    }
+    check("three steps, three fixed steps, however long the frames", n.fixed == 4)
+    gametime.resume(c)
+    gametime.set_scale(c, 1.0)
+    lag_before = platform.time() - platform.scene_time()
+    engine.engine_simulate(e, TICK)
+    lag_after = platform.time() - platform.scene_time()
+    check("at 1 again the shaders' clock is held back no further (${lag_after - lag_before})", near(lag_after, lag_before, 0.000001))
+    engine.engine_free(e)
+}
+
+// ── Through the loop, drawn ────────────────────────────────────────────
+
+struct Run {
+    scale: float
+    frames: int
+    pause_at: int          // the update that pauses (-1 none)
+    resume_at: int
+    step_at: int           // the update that asks for a step (-1 none)
+    shots: int[]           // frames whose view is kept (-1 none)
+    kept: ptr[]            // and the views' pixels
+    // What each frame said.
+    wind: float[]
+    scene: float[]
+    flock_x: float[]
+    fixed: int[]
+    game: float[]
+    real: float[]
+    late_game: float[]
+    late_real: float[]
+    offset: float[]
+    fixed_count: int
+    real_sum: float
+    ball: ptr
+    tree: ptr
+    flock: ptr
+    view: int
+    cam: ptr
+    menu: ptr
+    list: ptr
+    t: float
+}
+
+var g_run: ptr = null
+
+loop_fixed(state: ptr, e: *Engine, step: float) {
+    r = state as *Run
+    r.fixed_count = r.fixed_count + 1
+}
+
+loop_update(state: ptr, e: *Engine, delta: float) {
+    r = state as *Run
+    f = engine.engine_frame_count(e)
+    c = engine.engine_clock(e)
+    // The game: a ball moved by its seconds, the flock advanced by them.
+    r.t = r.t + delta
+    ball = r.ball as *Model
+    core.model_set_position(ball, core.sin_of(r.t * 3.0) * 2.0, 1.0, 0.0)
+    core.model_update_matrix(ball)
+    creatures.advance(delta)
+    if f < MAX_FRAMES {
+        r.wind[f] = core.wind_clock()
+        r.scene[f] = platform.scene_time()
+        r.flock_x[f] = creatures.position(r.flock as *Flock, 0).x
+        r.fixed[f] = r.fixed_count
+        r.game[f] = delta
+        r.offset[f] = menu.scroll_offset(r.list as *Scroll)
+    }
+    if f == r.pause_at {
+        gametime.pause(c)
+        // The menu's list sent down while the game stands still.
+        menu.scroll_to(r.list as *Scroll, 300.0, true)
+    }
+    if f == r.step_at { gametime.step(c) }
+    if f == r.resume_at { gametime.resume(c) }
+    k = 0
+    while k < SHOTS {
+        if r.shots[k] == f { engine.engine_view_render(e, r.view, r.cam as *Camera) }
+        k = k + 1
+    }
+}
+
+loop_real(state: ptr, e: *Engine, delta: float) {
+    r = state as *Run
+    f = engine.engine_frame_count(e)
+    r.real_sum = r.real_sum + delta
+    if f < MAX_FRAMES { r.real[f] = delta }
+}
+
+loop_real_late(state: ptr, e: *Engine, delta: float) {
+    r = state as *Run
+    f = engine.engine_frame_count(e)
+    if f < MAX_FRAMES { r.late_real[f] = delta }
+}
+
+loop_late(state: ptr, e: *Engine, delta: float) {
+    r = state as *Run
+    f = engine.engine_frame_count(e)
+    if f < MAX_FRAMES { r.late_game[f] = delta }
+    k = 0
+    while k < SHOTS {
+        if r.shots[k] == f {
+            px = engine.engine_view_pixels(e, r.view)
+            if px != null {
+                copy = calloc(VIEW_W * VIEW_H, 4)
+                memcpy(copy, px, VIEW_W * VIEW_H * 4)
+                r.kept[k] = copy
+            }
+        }
+        k = k + 1
+    }
+}
+
+run_new(scale: float, frames: int) -> *Run {
+    r = calloc(1, sizeof(Run)) as *Run
+    r.scale = scale
+    r.frames = frames
+    r.pause_at = 0 - 1
+    r.resume_at = 0 - 1
+    r.step_at = 0 - 1
+    r.shots = calloc(SHOTS, 8) as int[]
+    k = 0
+    while k < SHOTS {
+        r.shots[k] = 0 - 1
+        k = k + 1
+    }
+    r.kept = calloc(SHOTS, 8) as ptr[]
+    r.wind = calloc(MAX_FRAMES, 8) as float[]
+    r.scene = calloc(MAX_FRAMES, 8) as float[]
+    r.flock_x = calloc(MAX_FRAMES, 8) as float[]
+    r.fixed = calloc(MAX_FRAMES, 8) as int[]
+    r.game = calloc(MAX_FRAMES, 8) as float[]
+    r.real = calloc(MAX_FRAMES, 8) as float[]
+    r.late_game = calloc(MAX_FRAMES, 8) as float[]
+    r.late_real = calloc(MAX_FRAMES, 8) as float[]
+    r.offset = calloc(MAX_FRAMES, 8) as float[]
+    return r
+}
+
+run_free(r: *Run) {
+    k = 0
+    while k < SHOTS {
+        if r.kept[k] != null { free(r.kept[k]) }
+        k = k + 1
+    }
+    free(r.shots as ptr)
+    free(r.kept as ptr)
+    free(r.wind as ptr)
+    free(r.scene as ptr)
+    free(r.flock_x as ptr)
+    free(r.fixed as ptr)
+    free(r.game as ptr)
+    free(r.real as ptr)
+    free(r.late_game as ptr)
+    free(r.late_real as ptr)
+    free(r.offset as ptr)
+    free(r as ptr)
+}
+
+// Runs `r` through the loop on `api`; false when there is no window.
+run_loop(api: int, r: *Run) -> bool {
+    os.setenv("AE3D_TICK", "64")
+    os.setenv("AE3D_WIDTH", "")
+    os.setenv("AE3D_HEIGHT", "")
+    os.setenv("AE3D_FRAMES", "")
+    e = engine.engine_new_with(api)
+    engine.engine_set_size(e, 320, 240)
+    engine.engine_set_title(e, "ae3d time test")
+    engine.engine_set_frame_limit(e, r.frames)
+    engine.engine_set_camera_input(e, false)
+    engine.engine_set_fixed_step(e, TICK)
+    engine.engine_set_shadows(e, false)
+    engine.engine_set_taa(e, false)
+    engine.engine_set_eye_adaptation(e, false)
+    engine.engine_set_clear_color(e, 0.1, 0.12, 0.15)
+    engine.engine_set_wind(e, 1.0, 0.0, 4.0, 0.5)
+    light = core.light_directional(core.vec3(0.3, 0.8, 0.5), core.vec3(1.0, 1.0, 1.0), 1.0)
+    engine.engine_set_light(e, light)
+    gametime.set_scale(engine.engine_clock(e), r.scale)
+
+    ball = loader.sphere(0.5, 16, 12)
+    core.model_set_diffuse(ball, 0.9, 0.2, 0.1)
+    engine.engine_add_model(e, ball)
+    r.ball = ball as ptr
+    tree = loader.cube(1.0)
+    core.model_set_scale(tree, 0.3, 4.0, 0.3)
+    core.model_set_position(tree, 1.5, 2.0, 0.0 - 1.0)
+    core.model_update_matrix(tree)
+    core.model_set_diffuse(tree, 0.2, 0.7, 0.2)
+    core.model_set_sway(tree, core.SWAY_TREE, 0.3, 4.0)
+    engine.engine_add_model(e, tree)
+    r.tree = tree as ptr
+    bird = loader.cube(0.2)
+    birds = creatures.flock(bird, 20) {
+        seed(5)
+        around(0.0, 8.0, 0.0 - 10.0, 4.0)
+        bounds(0.0 - 20.0, 0.0, 0.0 - 30.0, 20.0, 20.0, 10.0)
+    }
+    r.flock = birds as ptr
+
+    r.view = 0
+    view_cam = core.camera_new(VIEW_W, VIEW_H)
+    core.camera_set_aspect(view_cam, (VIEW_W * 1.0) / (VIEW_H * 1.0))
+    core.camera_set_position(view_cam, core.vec3(0.0, 2.0, 8.0))
+    core.camera_look_at(view_cam, core.vec3(0.0, 1.5, 0.0))
+    r.cam = view_cam as ptr
+
+    m = menu.menu_new("bag")
+    bag = menu.scroll_list(m, hud.TOP_LEFT, 10.0, 10.0, 120.0, 80.0) {
+        rows(40, 20.0)
+    }
+    r.list = bag as ptr
+    menu.push(engine.engine_menus(e), m)
+    r.menu = m as ptr
+
+    b = engine.behaviour_new("time test", r as ptr)
+    b.update = loop_update
+    b.fixed_update = loop_fixed
+    b.late_update = loop_late
+    engine.engine_add_behaviour(e, b)
+    rb = engine.behaviour_new("time test real", r as ptr)
+    rb.update = loop_real
+    rb.late_update = loop_real_late
+    engine.behaviour_real_time(rb, true)
+    engine.engine_add_behaviour(e, rb)
+    // The view is made once the renderer is: in the first update.
+    vb = engine.behaviour_new("time test view", r as ptr)
+    vb.start = make_view
+    engine.engine_add_behaviour(e, vb)
+
+    ran = engine.engine_run(e)
+    menu.pop(engine.engine_menus(e))
+    creatures.flock_free(r.flock as *Flock)
+    engine.engine_free(e)
+    menu.menu_free(m)
+    core.light_free(light)
+    core.model_free(ball)
+    core.model_free(tree)
+    core.model_free(bird)
+    core.camera_free(view_cam)
+    os.setenv("AE3D_TICK", "")
+    return ran
+}
+
+make_view(state: ptr, e: *Engine) {
+    r = state as *Run
+    r.view = engine.engine_view_new(e, VIEW_W, VIEW_H)
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(0.0, 2.0, 8.0))
+    core.camera_look_at(cam, core.vec3(0.0, 1.5, 0.0))
+}
+
+// Pixels of two kept views that differ, -1 if either is missing.
+differing(a: ptr, b: ptr) -> int {
+    if a == null || b == null { return 0 - 1 }
+    n = 0
+    i = 0
+    while i < VIEW_W * VIEW_H {
+        if mem.get_uint32(a, i * 4) != mem.get_uint32(b, i * 4) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// The three runs. A: full speed, 17 frames: views at frame 5 (6 ticks of
+// game), 6 (7) and 16 (17). B: half speed, twice the frames: frame 13 is 7
+// ticks, frame 33 is 17. C: paused by frame 5's update, so frames 6 .. 13
+// stand, but frame 9's step makes frame 10 one tick; running again from
+// frame 14: frame 10 is 7 ticks and frame 23 is 17.
+run_named(which: string) -> *Run {
+    if which == "b" {
+        b = run_new(0.5, 34)
+        b.shots[0] = 13
+        b.shots[1] = 33
+        return b
+    }
+    if which == "c" {
+        c = run_new(1.0, 24)
+        c.pause_at = 5
+        c.step_at = 9
+        c.resume_at = 13
+        c.shots[0] = 10
+        c.shots[1] = 23
+        c.shots[2] = 7
+        c.shots[3] = 9
+        return c
+    }
+    a = run_new(1.0, 17)
+    a.shots[0] = 6
+    a.shots[1] = 16
+    a.shots[2] = 5
+    return a
+}
+
+// What a run said, to a file and back: each run is a process of its own
+// (this program again, AE3D_TIME_RUN set), since on some GL stacks a
+// process makes one GL window and no second (virgl: no GLXFBConfig).
+const VIEW_BYTES = VIEW_W * VIEW_H * 4
+
+run_arrays(r: *Run) -> ptr[] {
+    a = calloc(9, 8) as ptr[]
+    a[0] = r.wind as ptr
+    a[1] = r.scene as ptr
+    a[2] = r.flock_x as ptr
+    a[3] = r.fixed as ptr
+    a[4] = r.game as ptr
+    a[5] = r.real as ptr
+    a[6] = r.late_game as ptr
+    a[7] = r.late_real as ptr
+    a[8] = r.offset as ptr
+    return a
+}
+
+run_save(r: *Run, ran: bool, path: string) {
+    f = fopen(path, "wb")
+    if f == null { return }
+    head = calloc(3, 8) as float[]
+    if ran { head[0] = 1.0 }
+    head[1] = r.fixed_count as float
+    head[2] = r.real_sum
+    fwrite(head as ptr, 8 as long, 3 as long, f)
+    free(head as ptr)
+    arrays = run_arrays(r)
+    k = 0
+    while k < 9 {
+        fwrite(arrays[k], 8 as long, MAX_FRAMES as long, f)
+        k = k + 1
+    }
+    free(arrays as ptr)
+    blank = calloc(VIEW_W * VIEW_H, 4)
+    k = 0
+    while k < SHOTS {
+        if r.kept[k] != null { fwrite(r.kept[k], 1 as long, VIEW_BYTES as long, f) } else { fwrite(blank, 1 as long, VIEW_BYTES as long, f) }
+        k = k + 1
+    }
+    free(blank)
+    fclose(f)
+}
+
+// The run read back; whether it ran.
+run_load(r: *Run, path: string) -> bool {
+    f = fopen(path, "rb")
+    if f == null { return false }
+    head = calloc(3, 8) as float[]
+    fread(head as ptr, 8 as long, 3 as long, f)
+    ran = head[0] == 1.0
+    r.fixed_count = head[1] as int
+    r.real_sum = head[2]
+    free(head as ptr)
+    arrays = run_arrays(r)
+    k = 0
+    while k < 9 {
+        fread(arrays[k], 8 as long, MAX_FRAMES as long, f)
+        k = k + 1
+    }
+    free(arrays as ptr)
+    k = 0
+    while k < SHOTS {
+        if r.shots[k] >= 0 {
+            r.kept[k] = calloc(VIEW_W * VIEW_H, 4)
+            fread(r.kept[k], 1 as long, VIEW_BYTES as long, f)
+        } else {
+            skip = calloc(VIEW_W * VIEW_H, 4)
+            fread(skip, 1 as long, VIEW_BYTES as long, f)
+            free(skip)
+        }
+        k = k + 1
+    }
+    fclose(f)
+    return ran
+}
+
+// A run in a process of its own, read back.
+run_apart(api: int, which: string) -> *Run {
+    r = run_named(which)
+    out = "${selfrun.temp_dir()}/ae3d_test_time_${which}.bin"
+    os.setenv("AE3D_TIME_RUN", which)
+    os.setenv("AE3D_TIME_API", "${api}")
+    os.setenv("AE3D_TIME_OUT", out)
+    selfrun.run_self()
+    os.setenv("AE3D_TIME_RUN", "")
+    if !run_load(r, out) { r.frames = 0 - 1 }
+    return r
+}
+
+// The child's part: one run, saved.
+child(which: string) {
+    api = platform.API_VULKAN
+    if os.getenv("AE3D_TIME_API") == "${platform.API_GL}" { api = platform.API_GL }
+    r = run_named(which)
+    ran = run_loop(api, r)
+    run_save(r, ran, os.getenv("AE3D_TIME_OUT"))
+    exit(0)
+}
+
+drawn(api: int, name: string) {
+    println("${name}, through the loop at 64 Hz:")
+    if !selfrun.can_run_self() {
+        println("  ${name}: SKIP this platform gave no path to run this program again, and each loop run needs a process of its own")
+        return
+    }
+    a = run_apart(api, "a")
+    if a.frames < 0 {
+        println("  ${name}: SKIP no window available")
+        run_free(a)
+        return
+    }
+    b = run_apart(api, "b")
+    c = run_apart(api, "c")
+    check("${name}: each run drew (${a.frames}, ${b.frames}, ${c.frames} frames)", b.frames > 0 && c.frames > 0)
+
+    check("${name}: at full speed the game took a tick a frame, every frame a fixed step", a.game[3] == TICK && a.fixed[16] == 17 && a.fixed_count == 17)
+    check("${name}: at half speed half a tick a frame (${b.game[3]}), a fixed step every other frame (${b.fixed[33]} by frame 33)",
+          b.game[3] == TICK * 0.5 && b.fixed[33] == 17 && b.fixed_count == 17)
+    check("${name}: a real-time behaviour took a whole tick every frame at half speed (${b.real_sum} over 34)", b.real_sum == 34.0 * TICK)
+
+    // C, paused.
+    still_wind = c.wind[6] == c.wind[9] && c.wind[11] == c.wind[13] && c.wind[4] != c.wind[5]
+    check("${name}: paused, the wind's clock stands (${c.wind[6]} .. ${c.wind[9]})", still_wind)
+    check("${name}: paused, the shaders' clock stands (${c.scene[6]} .. ${c.scene[9]})", c.scene[6] == c.scene[9] && c.scene[11] == c.scene[13] &&
+          c.scene[4] != c.scene[5])
+    check("${name}: paused, the flock stands (${c.flock_x[6]} .. ${c.flock_x[9]})", c.flock_x[6] == c.flock_x[9] && c.flock_x[11] == c.flock_x[13] &&
+          c.flock_x[4] != c.flock_x[5])
+    check("${name}: paused, no fixed steps but the step's one (${c.fixed[6]}, ${c.fixed[9]}, ${c.fixed[10]}, ${c.fixed[13]})",
+          c.fixed[6] == 6 && c.fixed[9] == 6 && c.fixed[10] == 7 && c.fixed[13] == 7)
+    check("${name}: the step's frame took exactly a fixed step of game, the frames round it none",
+          c.game[10] == TICK && c.game[9] == 0.0 && c.game[11] == 0.0)
+    check("${name}: the wind moved by exactly the step (${c.wind[10] - c.wind[9]})", c.wind[10] - c.wind[9] == TICK)
+    real_on = true
+    k = 6
+    while k < 14 {
+        if c.real[k] != TICK || c.late_real[k] != TICK { real_on = false }
+        k = k + 1
+    }
+    check("${name}: a real-time behaviour kept its tick every paused frame, in its update and its late update", real_on)
+    check("${name}: while a game one's late update got none, and the step's frame a step",
+          c.late_game[7] == 0.0 && c.late_game[10] == TICK && c.late_game[12] == 0.0 && c.late_game[3] == TICK)
+    check("${name}: a menu's list scrolled on while the game stood still (${c.offset[6]} .. ${c.offset[13]})",
+          c.offset[6] > 0.0 && c.offset[13] > c.offset[6] && c.offset[9] > c.offset[7])
+    check("${name}: after the pause the game went on, a tick a frame", c.game[14] == TICK && c.game[20] == TICK && c.fixed[23] == 17)
+
+    // Drawn.
+    same_paused = differing(c.kept[2], c.kept[3])
+    check("${name}: two frames drawn while paused are the same to the pixel (${same_paused} differ)", same_paused == 0)
+    moving = differing(a.kept[2], a.kept[0])
+    check("${name}: two frames a tick apart at full speed are not (${moving} differ)", moving > 50)
+    ab = differing(a.kept[1], b.kept[1])
+    check("${name}: 17 ticks of game, at full speed and at half speed over twice the frames: the same frame (${ab} px differ)", ab == 0)
+    ab7 = differing(a.kept[0], b.kept[0])
+    check("${name}: and at 7 ticks (${ab7} px differ)", ab7 == 0)
+    ac = differing(a.kept[1], c.kept[1])
+    check("${name}: and with a pause and a step on the way (${ac} px differ)", ac == 0)
+    step7 = differing(a.kept[0], c.kept[0])
+    check("${name}: the frame a step drew is the frame its game time draws at full speed (${step7} px differ)", step7 == 0)
+    run_free(a)
+    run_free(b)
+    run_free(c)
+}
+
+main() {
+    which = os.getenv("AE3D_TIME_RUN")
+    if which != "" { child(which) }
+    println("time: the game's clock (docs/time.md)")
+    clock_alone()
+    engine_frames()
+    if platform.backend_on(platform.API_GL) { drawn(platform.API_GL, "opengl") } else { println("  opengl: SKIP no OpenGL") }
+    if vulkan.available() {
+        drawn(platform.API_VULKAN, "vulkan")
+    } else {
+        println("  vulkan: SKIP no Vulkan driver (${vulkan.last_error()})")
+    }
+    if g_failures == 0 {
+        println("time: all checks passed (${g_checks})")
+        return
+    }
+    println("time: ${g_failures} of ${g_checks} checks failed")
+    exit(1)
+}

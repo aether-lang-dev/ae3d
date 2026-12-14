@@ -39,7 +39,8 @@ import ae3d.gpu
 import ae3d.gpu (GpuShader, QuotedKernel)
 import ae3d.shaderlib (Floats, floats_of, Ints, ints_of)
 
-exports (open, close, opened, buffer, ints, buffer_free, ints_free, run_begin, dispatch, run_wait, last_error)
+exports (open, close, opened, buffer, ints, buffer_free, ints_free, run_begin, dispatch, run_wait, last_error,
+         device_buffer, record_begin, record_end, recording, SLOTS)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
@@ -62,6 +63,20 @@ var g_pool: ptr = null      // its descriptor sets' pool
 var g_kept: ptr = null      // list of *HostBuffer: its params blocks, freed at run_wait
 var g_count = 0             // dispatches in the run, for the barriers between
 var g_error = ""
+
+// Recording into a frame's commands (record_begin): a slot's descriptor
+// pool and its params' arena, each slot's kept until the frame SLOTS after
+// it, which waits for the slot's fence before it records again.
+const SLOTS = 2
+const ARENA = 262144                 // the params a slot (or a run) holds, in bytes
+const RUN_DISPATCHES = 1024          // the most dispatches a run or a frame holds
+var g_frame_mode = false
+var g_slot = 0
+var g_slot_pools: ptr = null         // VkDescriptorPool[SLOTS]
+var g_slot_arenas: ptr = null        // *HostBuffer[SLOTS]
+var g_arena_at = 0                   // the next free byte of the arena
+var g_arena: ptr = null              // *HostBuffer: the arena params go in now, the slot's or the run's
+var g_run_arena: ptr = null          // *HostBuffer: a run's, made once
 
 last_error() -> string { return g_error }
 
@@ -111,6 +126,24 @@ close() {
         list.free(g_buffers)
         g_buffers = null
     }
+    if g_run_arena != null {
+        vkhost.host_buffer_free(g_run_arena as *HostBuffer)
+        g_run_arena = null
+    }
+    if g_slot_pools != null {
+        k = 0
+        while k < SLOTS {
+            pool = (g_slot_pools as ptr[])[k]
+            if pool != null && d != null { vk.vkDestroyDescriptorPool(d, pool, null) }
+            arena = (g_slot_arenas as ptr[])[k]
+            if arena != null { vkhost.host_buffer_free(arena as *HostBuffer) }
+            k = k + 1
+        }
+        free(g_slot_pools)
+        free(g_slot_arenas)
+        g_slot_pools = null
+        g_slot_arenas = null
+    }
     if g_pipes != null {
         k = 0
         while k < list.size(g_pipes) {
@@ -140,7 +173,9 @@ buffer(count: int) -> Floats {
     if !opened() && !open() { return floats_of(null, 0) }
     bytes = count * 4
     if bytes < 4 { bytes = 4 }
-    b = vkhost.mapped_buffer(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    // A vertex stream too: what a kernel writes may be drawn straight from
+    // it (ae3d.particles' points).
+    b = vkhost.mapped_buffer(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_VERTEX_BUFFER_BIT)
     if b == null {
         g_error = "a buffer of ${count} floats could not be made"
         return floats_of(null, 0)
@@ -188,6 +223,15 @@ fn host_of(data: ptr) -> *HostBuffer {
         k = k + 1
     }
     return null
+}
+
+// The device's buffer behind `f` (a VkBuffer), one of buffer()'s or
+// ints()'s; null for any other. A stream a kernel writes, drawn from as it is.
+device_buffer(f: Floats) -> ptr {
+    if g_buffers == null || f.data == null { return null }
+    h = host_of(f.data)
+    if h == null { return null }
+    return h.buffer
 }
 
 // The pipeline of `spirv`: binding 0 its params (a uniform block), 1 on its
@@ -294,9 +338,9 @@ fn pipeline_of(spirv: *QuotedKernel, buffers: int) -> *Pipeline {
 // open or a run is begun already.
 run_begin() -> bool {
     if !opened() { return failed("vkcompute.open() first") }
-    if g_commands != null { return failed("a run is begun already: run_wait() first") }
+    if g_commands != null { return failed("a run is begun already: run_wait() (or record_end()) first") }
     d = vkdevice.device()
-    sets = 64
+    sets = RUN_DISPATCHES
     sizes = calloc(2, sizeof(VkDescriptorPoolSize))
     s0 = sizes as *VkDescriptorPoolSize
     s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
@@ -326,7 +370,107 @@ run_begin() -> bool {
     }
     g_kept = list.new()
     g_count = 0
+    if g_run_arena == null { g_run_arena = vkhost.mapped_buffer(ARENA, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT) as ptr }
+    g_arena = g_run_arena
+    g_arena_at = 0
     return true
+}
+
+fn slot_pool() -> ptr {
+    d = vkdevice.device()
+    sets = RUN_DISPATCHES
+    sizes = calloc(2, sizeof(VkDescriptorPoolSize))
+    s0 = sizes as *VkDescriptorPoolSize
+    s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
+    s0.descriptorCount = sets
+    s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+    s1.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+    s1.descriptorCount = sets * 16
+    pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
+    pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    pool.maxSets = sets
+    pool.poolSizeCount = 2
+    pool.pPoolSizes = sizes
+    out = cell()
+    r = vk.vkCreateDescriptorPool(d, pool as ptr, null, out)
+    made = taken(out)
+    free(pool as ptr)
+    free(sizes)
+    if r != vk.SUCCESS { return null }
+    return made
+}
+
+// Dispatches recorded into `commands`, a frame's command buffer on frame
+// slot `slot` (0 or 1), from now until record_end, rather than into a run
+// of their own: the frame gives them to the queue with its draws, in their
+// order, and waits for none of them. Outside any render pass. Their params
+// and sets are the slot's, used again when the slot comes round, after its
+// fence: a frame waits for that before it records. The first dispatch
+// waits for what the frames before read as vertices; record_end makes what
+// they wrote the vertex stage's, and the host's. False, with last_error,
+// when no device is open, a run is begun, or the slot's pool could not be
+// made.
+record_begin(commands: @keep ptr, slot: int) -> bool {
+    if !opened() { return failed("vkcompute.open() first") }
+    if g_commands != null { return failed("a run is begun already: run_wait() or record_end() first") }
+    if slot < 0 || slot >= SLOTS { return failed("no frame slot ${slot}") }
+    d = vkdevice.device()
+    if g_slot_pools == null {
+        g_slot_pools = calloc(SLOTS, 8)
+        g_slot_arenas = calloc(SLOTS, 8)
+    }
+    pool = (g_slot_pools as ptr[])[slot]
+    if pool == null {
+        pool = slot_pool()
+        if pool == null { return failed("vkCreateDescriptorPool failed for frame slot ${slot}") }
+        (g_slot_pools as ptr[])[slot] = pool
+    } else {
+        vk.vkResetDescriptorPool(d, pool, 0)
+    }
+    if (g_slot_arenas as ptr[])[slot] == null {
+        arena = vkhost.mapped_buffer(ARENA, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        if arena == null { return failed("no params arena for frame slot ${slot}") }
+        (g_slot_arenas as ptr[])[slot] = arena as ptr
+    }
+    g_commands = commands
+    g_pool = pool
+    g_frame_mode = true
+    g_slot = slot
+    g_arena = (g_slot_arenas as ptr[])[slot]
+    g_arena_at = 0
+    g_count = 0
+    // What the frames before drew from these buffers read before any of
+    // this writes them.
+    b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    b.srcAccessMask = vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.ACCESS_HOST_WRITE_BIT
+    b.dstAccessMask = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT | vk.PIPELINE_STAGE_HOST_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 1, b as ptr, 0, null, 0, null)
+    free(b as ptr)
+    return true
+}
+
+// Whether dispatches are being recorded into a frame (record_begin).
+recording() -> bool { return g_frame_mode }
+
+// The frame's recording ended: what its dispatches wrote is the vertex
+// stage's (a stream drawn from it) and the host's (read back after the
+// frame's fence).
+record_end() {
+    if !g_frame_mode { return }
+    b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    b.srcAccessMask = vk.ACCESS_SHADER_WRITE_BIT
+    b.dstAccessMask = vk.ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_HOST_READ_BIT
+    vk.vkCmdPipelineBarrier(g_commands, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            vk.PIPELINE_STAGE_VERTEX_INPUT_BIT | vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            vk.PIPELINE_STAGE_HOST_BIT, 0, 1, b as ptr, 0, null, 0, null)
+    free(b as ptr)
+    g_commands = null
+    g_pool = null
+    g_frame_mode = false
+    g_arena = null
 }
 
 fn buffer_write(w: *VkWriteDescriptorSet, set: @keep ptr, binding: int, info: *VkDescriptorBufferInfo, kind: int) {
@@ -368,16 +512,35 @@ dispatch(s: *GpuShader, spirv: *QuotedKernel, from: int, to: int) -> bool {
         return false
     }
     d = vkdevice.device()
-    // its params, a block of their own, kept until the run is waited for
+    // its params, a block of their own, kept until the run is waited for;
+    // in a frame, a piece of the slot's arena
     size = gpu.params_size(s)
     if size < 16 { size = 16 }
-    params = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
-    if params == null {
-        free(hosts)
-        return failed("${gpu.shader_name(s)}: no buffer for its params")
+    params_buffer = null as ptr
+    params_offset = 0
+    if g_arena != null {
+        arena = g_arena as *HostBuffer
+        align = vkdevice.uniform_alignment()
+        if align < 16 { align = 256 }
+        at = ((g_arena_at + align - 1) / align) * align
+        if at + size > ARENA {
+            free(hosts)
+            return failed("${gpu.shader_name(s)}: the frame's params are full (${ARENA} bytes)")
+        }
+        gpu.params_write(s, arena.mapped + at)
+        g_arena_at = at + size
+        params_buffer = arena.buffer
+        params_offset = at
+    } else {
+        params = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        if params == null {
+            free(hosts)
+            return failed("${gpu.shader_name(s)}: no buffer for its params")
+        }
+        gpu.params_write(s, params.mapped)
+        list.add(g_kept, params as ptr)
+        params_buffer = params.buffer
     }
-    gpu.params_write(s, params.mapped)
-    list.add(g_kept, params as ptr)
     alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     alloc.descriptorPool = g_pool
@@ -392,7 +555,7 @@ dispatch(s: *GpuShader, spirv: *QuotedKernel, from: int, to: int) -> bool {
     if r != vk.SUCCESS {
         free(sets)
         free(hosts)
-        return failed("${gpu.shader_name(s)}: vkAllocateDescriptorSets failed (${r}): more than 64 dispatches in a run")
+        return failed("${gpu.shader_name(s)}: vkAllocateDescriptorSets failed (${r}): more than ${RUN_DISPATCHES} dispatches in a run or a frame, or more buffers than the pool holds")
     }
     set = (sets as ptr[])[0]
     infos = calloc(nb + 1, sizeof(VkDescriptorBufferInfo))
@@ -402,7 +565,8 @@ dispatch(s: *GpuShader, spirv: *QuotedKernel, from: int, to: int) -> bool {
         info = (infos + i * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
         w = (writes + i * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
         if i == 0 {
-            info.buffer = params.buffer
+            info.buffer = params_buffer
+            info.offset = params_offset
             info.range = size
             buffer_write(w, set, 0, info, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER)
         } else {
@@ -443,7 +607,7 @@ dispatch(s: *GpuShader, spirv: *QuotedKernel, from: int, to: int) -> bool {
 // The run given to the device and waited for, once: what its kernels wrote
 // is in their buffers after it.
 run_wait() {
-    if g_commands == null { return }
+    if g_commands == null || g_frame_mode { return }
     // the kernels' writes made the host's
     b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
     b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
@@ -453,6 +617,7 @@ run_wait() {
     free(b as ptr)
     vkhost.once_end(g_commands)
     g_commands = null
+    g_arena = null
     d = vkdevice.device()
     vk.vkDestroyDescriptorPool(d, g_pool, null)
     g_pool = null

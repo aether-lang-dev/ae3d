@@ -98,7 +98,8 @@ A glyph's metrics (`AtlasGlyph`) are in em units as the font gives them
 them (the rectangle, its left edge right of the pen and its top above the
 baseline, the advance). The font's kerning between the atlas's glyphs
 comes with it, 2,645 pairs, so an atlas lays text out without the font.
-A codepoint the atlas lacks draws as the missing glyph.
+A codepoint the atlas lacks draws as the missing glyph. More character sets, codepoint ranges and fallback faces are
+[docs/fonts.md](fonts.md)'s.
 
 ### Layout
 

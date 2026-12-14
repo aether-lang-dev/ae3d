@@ -77,7 +77,8 @@ block form: a function of your own program with a builder's name (`drive`,
 so name your own differently.
 
 `examples/audio_dsp.ae` is the scene above, a kart going round a track, a
-walker crossing from grass to gravel, the wind and the blips, with a HUD of
+walker crossing from grass to gravel, the wind and the blips (and an FM
+bell over them with `AE3D_DSP_BELL=1`), with a HUD of
 what each voice is doing, on Vulkan or OpenGL; `AE3D_DSP_WAV=out.wav` writes
 eight seconds of it offline first, no device needed.
 
@@ -91,6 +92,7 @@ A voice is a chain run in the order it is written:
 | --- | --- | --- |
 | oscillator | `sine(hz, level)`, `saw`, `triangle`, `square(hz, level, width)`, `osc(wave, hz, level, width)` | adds a wave into the signal, its frequency times the voice's pitch |
 | noise | `white(level)`, `pink`, `brown`, `noise(kind, level)` | adds noise, seeded by the voice (`seed(n)`) |
+| FM | `fm(hz) { op(ratio, amount) ... }` | adds two to four sine operators modulating one another (below) |
 | biquad | `lowpass(hz, q)`, `highpass`, `bandpass`, `notch`, `peak(hz, q, db)`, `lowshelf(hz, db, q)`, `highshelf` | filters what is there |
 | one-pole | `lowpass1(hz)`, `highpass1(hz)` | a gentle 6 dB an octave |
 | envelope | `adsr(a, d, s, r)` | the signal so far times the envelope; the voice is silent until a gate |
@@ -111,7 +113,11 @@ falling blip.
 A voice with an `adsr` is silent until `note_on` (released by `note_off`)
 or `trigger(v, hold)`, which closes the gate `hold` seconds later to the
 sample. One without plays from its making until `stop(v)` fades it out
-(`start(v)` brings it back). A voice that is not sounding costs nothing.
+(`start(v)` brings it back): that is meant -- a voice without an envelope is
+an ambience, an engine or a bed, which a game wants running from the start
+-- and a voice that should wait says `held()` in its builder (or
+`synth.held(v)`): it is silent, and costs nothing, until `start(v)` fades it
+in over 10 ms. A voice that is not sounding costs nothing.
 
 ### In the world
 
@@ -159,6 +165,93 @@ a source's level, a shaper's mix); `set_db` a peak's or shelf's gain.
 `set_effect(m, bus, tag, value)` moves a bus's tagged effect: a filter's
 cutoff, a gain, a reverb's wet level, a delay's mix.
 
+## FM: a few sines, many sounds
+
+Frequency modulation as John Chowning described it (JAES 1973) and Yamaha's
+DX7 built it: sine operators, each a phase accumulator, one's output added
+to another's phase. A bell, an electric piano, brass, a slap bass, a clang
+or a laser come from two to four sines, where subtractive synthesis would
+want a rich wave and a run of filters -- and a game wants many of them
+varied, which a few numbers are.
+
+```aether,fragment
+bell = synth.voice(m, "ui") {
+    fm(880.0) {
+        op(1.0, 0.5)                          // the carrier, heard at 0.5
+        op(3.5, 4.0) {                        // its modulator: 3.5 times the note, index 4
+            env(0.0, 0.6, 0.1, 0.3)           // the index dies away: bright, then mellow
+            feedback(0.3)
+        }
+    }
+    tag("bell")
+    adsr(0.002, 1.5, 0.0, 0.5)
+}
+
+epiano = synth.voice(m, "ui") {
+    fm(220.0) {
+        algorithm(dsp.FM_PAIRS)               // 1 -> 0 and 3 -> 2: two carriers
+        op(1.0, 0.4)
+        op(1.0, 1.8) { env(0.0, 0.9, 0.2, 0.3) }
+        op(1.0, 0.25) { detune(1.5) }         // a slow beat against the first
+        op(14.0, 0.6) { env(0.0, 0.08, 0.0, 0.05) }   // the tine's knock
+    }
+    adsr(0.002, 2.0, 0.0, 0.4)
+}
+
+synth.set_index(bell, "bell", 1, 6.0)         // brighter, glided
+synth.trigger(bell, 0.05)
+```
+
+As everywhere, every call is a plain function too: `synth.fm(v, 880.0)`
+returns the source, `synth.op(f, 3.5, 4.0)` an operator, and
+`synth.env(o, ...)`, `synth.feedback(o, 0.3)`, `synth.detune(o, 1.5)`,
+`synth.algorithm(f, dsp.FM_PAIRS)` set them. An operator given a block
+names its amount (`op(2.0, 3.0) { ... }`): a trailing block takes the place
+of the next argument left out.
+
+| Call | What it does |
+| --- | --- |
+| `fm(hz)` | an FM source, a source like an oscillator (it adds), its frequency times the voice's pitch; `lfo`, `sweep` and `tag` after it move and name it, `set` its frequency, `set_q` its level |
+| `op(ratio, amount)` | an operator at `ratio` times the note; `amount` a modulator's index (the peak phase deviation, radians) or a carrier's level; at most four |
+| `algorithm(which)` | who modulates whom, below |
+| `env(a, d, s, r)` | the operator's amount through an ADSR from each gate: an index envelope on a modulator; an operator's envelope makes the voice wait for a gate, as `adsr` does |
+| `feedback(radians)` | the operator's own last output added to its phase: a sine toward a saw (in the source's block: the last operator) |
+| `detune(hz)` | hertz off its ratio's frequency; a ratio of 0 and a detune is a fixed pitch |
+| `retrigger(on)` | whether each gate starts every phase at 0 (it does: each note the same) |
+| `set_index(v, tag, op, amount)` | an operator's amount moved live, glided like every set |
+
+The algorithms number the operators in the order they are written, 0 first,
+a modulator always after what it modulates:
+
+| | | heard |
+| --- | --- | --- |
+| `dsp.FM_STACK` | 3 -> 2 -> 1 -> 0 | 0 |
+| `dsp.FM_PAIRS` | 1 -> 0, 3 -> 2 | 0 and 2 |
+| `dsp.FM_FAN` | 1, 2 and 3 each into 0 | 0 |
+| `dsp.FM_SPLIT` | the last into every other | all but the last |
+| `dsp.FM_ADDITIVE` | none | all |
+
+What it sounds like follows from Bessel's functions: a sine carrier at fc
+whose phase a sine at fm moves by I sin(2 pi fm t) is sum over n of
+J_n(I) sin(2 pi (fc + n fm) t) -- partials at fc plus and minus every
+multiple of the modulator, the nth at J_n(I) (`dsp.bessel_j(n, I)`). An index
+of 0 is the carrier alone; as it grows the energy spreads outward (at 2.405
+the carrier itself is gone, J_0's first zero). A whole-number ratio gives a
+harmonic sound, the note's harmonics; 3.5 a bell's inharmonic one; a low
+ratio's sidebands fold through 0 Hz. Feedback feeds back the mean of the
+operator's last two outputs, as the DX7 does, so a large amount settles to
+the note's period rather than hunting between two values at half the rate.
+
+`ae3d.dsp`'s `DspFm` is the unit alone (`fm_new`, `fm_op`, `fm_step`), for a
+game that wants one without a mixer. Each operator reads its sine from a
+table of 8192 points a turn, linear between them (within 8e-8 of libm's,
+well under what the Bessel checks hold it to). A four-operator voice with
+two envelopes and feedback costs about one and a half times the heavy
+subtractive voice of the table below: 70 us a 256-frame block against 48 in
+the same run of `tests/test_audio_dsp.ae`, on this machine under other
+builds' load (64 of them a second in 0.84 s there).
+
+
 ## Buses and effects
 
 `bus(name) { ... }` in a mixer's block (or `synth.bus(m, name)`) makes a
@@ -192,7 +285,8 @@ after every frame's updates by what the frame took, with the longest frame
 of late 1.5 times over and 20 ms besides kept queued -- the car's engine
 voice's scheme -- so the device does not run dry between frames. The
 listener is the camera (`player_follow(p, false)` to place it yourself).
-With no device it runs on silently.
+With no device it runs on silently. It has been heard so on macOS through CoreAudio (`examples/audio_dsp.ae`,
+played live), besides the offline renders the tests hold to numbers.
 
 `std.audio` is a pushed queue, not a callback: there is no audio thread
 running Aether, so a mixer is rendered on the game's thread in the late
@@ -206,9 +300,10 @@ push copies the block into a string for `std.audio`; that is `ae3d.audio`'s
 | Unit | What, and from where |
 | --- | --- |
 | `DspOsc` | phase accumulator; sine from libm; saw and pulse band-limited by polyBLEP (Valimaki and Huovilainen, 2007): a 2.5 kHz saw's 10th harmonic folds back 9 dB quieter than a naive one's; triangle from the phase |
-| `DspNoise` | white from a 64-bit LCG (`ae3d.worldsound`'s, moved here to the bit); pink by Paul Kellet's refined filter; brown by a leaky integrator, its corner at 5 Hz |
+| `DspNoise` | white from a 64-bit LCG (`ae3d.worldsound`'s, moved here to the bit); pink by Paul Kellet's refined filter; brown by a leaky integrator, its corner at 5 Hz; both through a DC blocker at 5 Hz, so they do not wander off zero over seconds |
 | `DspOnePole` | `y += a (x - y)`, its high-pass `x - y` |
 | `DspBiquad` | Robert Bristow-Johnson's Audio EQ Cookbook: low-, high-, band-pass, notch, peaking, low and high shelf, all-pass, in transposed direct form II; `biquad_response` is |H| at any frequency from the coefficients |
+| `DspFm` | up to four sine operators phase-modulating one another by one of five algorithms, each with a ratio, an index or level, an envelope and feedback (the DX7's mean of two); `bessel_j` the J_n their sidebands follow |
 | `DspAdsr` | straight segments counted in samples, so each ends on the sample it should; a retrigger climbs from where the level is |
 | `DspLfo`, `DspRamp` | sine, triangle, square, saw, sample-and-hold; a linear or exponential ramp |
 | `DspSmooth` | the one-pole a parameter glides through |
@@ -304,6 +399,13 @@ little more than its multiply-adds.
   seed others; ten seconds of abuse (Q of 40, cutoffs past both ends,
   feedback at 0.98, a drive of 50) and forty of its tail with nothing NaN or
   denormal;
+- FM: a sine on a sine's sidebands at fc +- n fm against |J_n(I)| for n to
+  3 either side and six indices (within 1e-6); two modulators into one
+  carrier, two pairs, a split and a stack against their Bessel products;
+  feedback to 1.5 settling to the note's period with nothing at half the
+  rate, and to 4 bounded; a bell's index envelope bright at the strike and
+  mellow later; the block and plain calls the same, the same calls the same
+  samples, a retriggered note the same; `set_index` gliding; the cost;
 - a mixer fed through `ae3d.audio` to a headless mix, centred at equal
   power, its queue never running dry;
 - the cost above.

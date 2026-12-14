@@ -49,6 +49,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - Ray-traced shadows and ambient occlusion through Vulkan ray queries, screen-space reflections, SSAO.
 - MSAA, TAA, DLSS and a spatial upscaler; HDR with bloom and ACES; depth of field; environment maps from HDR and EXR files.
 - A sky by the hour with volumetric clouds, weather (rain, snow, dust, storm), and a Gerstner sea with caustics.
+- A day's colours from keyed hours: the sun, the sky's tint, the fog, an ambient fill and a colour grade eased round the day, with presets ([sky palette](docs/sky-palette.md)); and what a first-person view holds, drawn in front of the world on its own lens with sway, bob and recoil ([view-model](docs/viewmodel.md)).
 - Shaders written in Aether with `quote`, ae3d's own and a program's: a full-screen pass of the program's drawn over every frame, and its own shaders drawn as sprites in rectangles of it, on Vulkan and OpenGL ([screen pass](docs/screen-pass.md)); and its own meshes drawn by its own shader pairs into a canvas with depth, on the GPU or on the CPU over every core with the same pair as native code ([canvas](docs/canvas.md)).
 - Kernels: compute written as `quote`s, run on the GPU through Vulkan compute, chained a run at a time, and the same source compiled natively for the CPU, held to the GPU within a few units in the last place ([kernels](docs/compute.md)).
 
@@ -72,7 +73,9 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - Walk cycles baked into pose banks, every instance posed on the GPU from its own phase, in three tiers by distance down to lit impostors, sorted and drawn indirect on the device.
 - Half a million animated zombies at 79 fps, steered by a flow field over the ground.
 - Creatures ([docs](docs/creatures.md)): flocks of birds, herds and schools steered by Reynolds' behaviours and animated without a skeleton (wings that flap and bank, heads that graze, legs that swing), a few instanced draws for hundreds, three thousand stepped in 4 to 6.5 ms on a Chromebook core, the same from a seed.
+- Particles on the GPU ([docs](docs/gpu-particles.md)): the engine's emitters with `gpu(true)`, hundreds of thousands born, moved and drawn by kernels on the Vulkan device each frame, and the same kernels natively on the CPU under OpenGL: shapes, curl-noise turbulence, the world's wind and pushers, attractors, bounces, curves and a far-first sort, the same particles from a seed on both.
 - Wakes ([docs](docs/wakes.md)) and ribbons ([docs](docs/ribbons.md)): boats, ducks and splashes stirring a pond's ripples, with a Kelvin V that follows the track; footpaths and fading wheel tracks laid on the ground.
+- The game's clock ([docs](docs/time.md)): pause, slow motion and fast forward, bullet time eased in and out, a single fixed step while paused; the world on the game's seconds, the input, menus, sound and a photo-mode camera on the real ones, the frames to the pixel what they were at full speed.
 
 **Sound** ([docs](docs/audio.md))
 - Sources placed in 3D with distance, Doppler and equal-power panning, on buses that duck one another; rain, wind, thunder and contacts heard from the systems that make them.
@@ -90,6 +93,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - A scene editor in the Unity mould: objects as their components, gizmos, terrain sculpting, Simulate, and Play as a host with clients ([editor](docs/editor.md)).
 - A Blender pipeline whose builds are critiqued (texel density, planted feet, lit windows) and held to a frame budget ([pipeline](docs/pipeline.md)).
 - glTF 2.0 with skins, animations, data URIs and sparse accessors; OBJ; OpenEXR; distance-field text for game UI ([UI](docs/ui.md)).
+- Text beyond Latin-1 ([fonts](docs/fonts.md)): Latin Extended, Greek, Cyrillic and a UI's punctuation in the atlas, fallback faces for what a face has not, and rich text -- bold, italic, colours and icons inline, wrapped into paragraphs.
 
 ## Quick start
 
@@ -255,8 +259,12 @@ docs/         the documentation, docs/images/ its pictures
 [Physics](docs/physics.md) ·
 [Crowds](docs/crowds.md) ·
 [Creatures](docs/creatures.md) ·
+[GPU particles](docs/gpu-particles.md) ·
 [Wakes](docs/wakes.md) ·
 [Ribbons](docs/ribbons.md) ·
+[The game's clock](docs/time.md) ·
+[View-model](docs/viewmodel.md) ·
+[Sky palette](docs/sky-palette.md) ·
 [Networking](docs/networking.md) ·
 [Pipeline](docs/pipeline.md) ·
 [Streaming](docs/streaming.md) ·
@@ -267,6 +275,7 @@ docs/         the documentation, docs/images/ its pictures
 [Sound made](docs/audio-dsp.md) ·
 [Editor](docs/editor.md) ·
 [Game UI](docs/ui.md) ·
+[Fonts](docs/fonts.md) ·
 [Performance](docs/performance.md) ·
 [Testing](docs/testing.md) ·
 [Writing Aether](docs/writing-aether.md) ·

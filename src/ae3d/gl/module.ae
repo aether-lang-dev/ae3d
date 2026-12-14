@@ -61,6 +61,8 @@ import ae3d.glyphs
 
 exports (
     GLRenderer, ProgramSlots, TextureEntry, Skybox,
+    GL41_TEXTURES, program_samplers, fragment_samplers_of, vertex_samplers_of, most_stage_samplers, most_samplers_label,
+    programs_counted, max_fragment_textures,
     skybox_create, skybox_free,
     renderer_new, renderer_free, renderer_serial, backend, gl_version,
     renderer_add_light, renderer_remove_light, renderer_light_count, renderer_light, renderer_model_count, renderer_model,
@@ -3582,6 +3584,7 @@ hooked_program(h: *LitHooks, vertex: int, pixel: int, label: string) -> int {
     if pixel >= 0 {
         ps = lithooks.stage_shader(h, pixel)
         if ps == null { ps = lit_pixel_blank() }
+        if ps != null { lit.gl_share_textures(ps) }
     } else if pixel == 0 - 1 {
         ps = lit.lit_depth_pixel(lit.Cut { on: 0 }, lit.Wounds { count: 0 }, lit.DrawMaterial { alpha: 0.0 }, Texture { image: null })
     } else {
@@ -4013,9 +4016,179 @@ compile_program(vertex_source: string, fragment_source: string, label: string) -
     program = gl_program_create(vertex_source, fragment_source)
     if program == 0 {
         println("ae3d: ${label} program failed: ${gl_program_log()}")
+    } else {
+        count_samplers(program, vertex_source, fragment_source, label)
     }
     return program
 }
+
+// ── The textures a program samples ─────────────────────────────────────
+//
+// OpenGL 4.1 guarantees a stage 16 textures (MAX_TEXTURE_IMAGE_UNITS), and
+// macOS gives no more: a program whose fragment shader samples a 17th does
+// not link there, where Mesa's drivers take 32. Each program made is
+// counted as it links -- the samplers the driver kept, each by the stage
+// that declares it -- and one past 16 is said, so a run where it linked
+// all the same still shows what macOS would refuse; the counts are kept
+// by the program's label for the tests (fragment_samplers_of).
+
+// The textures a stage of OpenGL 4.1 may sample on every driver.
+const GL41_TEXTURES = 16
+
+struct SamplerCount {
+    label: string
+    fragment: int
+    vertex: int
+}
+
+var g_sampler_counts: ptr = null   // list of *SamplerCount, by label, the last made of each
+
+// Whether `source` declares a uniform sampler named `name`.
+fn declares_sampler(source: string, name: string) -> bool {
+    key = " ${name};"
+    at = string.index_of(source, key)
+    while at >= 0 {
+        start = at
+        while start > 0 && string.char_at(source, start - 1) != 10 { start = start - 1 }
+        line = string.substring(source, start, at)
+        if string.starts_with(line, "uniform ") == 1 && string.contains(line, "sampler") == 1 { return true }
+        at = string.index_of_from(source, key, at + 1)
+    }
+    return false
+}
+
+// GL's sampler types: the 1D to cube ones and their shadows and
+// rectangles, the arrays, buffers and integer ones, the multisampled and
+// the cube arrays.
+fn is_sampler_type(t: int) -> bool {
+    if t >= 35677 && t <= 35684 { return true }    // SAMPLER_1D .. SAMPLER_2D_RECT_SHADOW
+    if t >= 36288 && t <= 36293 { return true }    // SAMPLER_1D_ARRAY .. SAMPLER_CUBE_SHADOW
+    if t >= 36297 && t <= 36312 { return true }    // INT_SAMPLER_1D .. UNSIGNED_INT_SAMPLER_BUFFER
+    if t >= 37128 && t <= 37133 { return true }    // SAMPLER_2D_MULTISAMPLE .. its arrays
+    return t >= 36876 && t <= 36879                // SAMPLER_CUBE_MAP_ARRAY ..
+}
+
+// The textures the linked `program` samples that `source`, one of its
+// stages, declares: its active sampler uniforms (an array's each), as the
+// driver kept them.
+program_samplers(program: int, source: string) -> int {
+    if program == 0 { return 0 }
+    uniforms = object_integer(program, glapi.ACTIVE_UNIFORMS, false)
+    length_cell = calloc(1, 4)
+    size_cell = calloc(1, 4)
+    type_cell = calloc(1, 4)
+    name = calloc(1, 256)
+    count = 0
+    k = 0
+    while k < uniforms {
+        glapi.glGetActiveUniform(program as uint32, k as uint32, 255, length_cell, size_cell, type_cell, name)
+        length = (length_cell as int[])[0]
+        size = (size_cell as int[])[0]
+        kind = (type_cell as int[])[0]
+        if is_sampler_type(kind) && length > 0 {
+            n = bytes.string_from_ptr(name, length)
+            bracket = string.index_of(n, "[")
+            if bracket > 0 { n = string.substring(n, 0, bracket) }
+            if declares_sampler(source, n) { count = count + size }
+        }
+        k = k + 1
+    }
+    free(name)
+    free(length_cell)
+    free(size_cell)
+    free(type_cell)
+    return count
+}
+
+fn count_samplers(program: int, vertex_source: string, fragment_source: string, label: string) {
+    fragment = program_samplers(program, fragment_source)
+    vertex = program_samplers(program, vertex_source)
+    if g_sampler_counts == null { g_sampler_counts = list.new() }
+    c = null as *SamplerCount
+    k = 0
+    while k < list.size(g_sampler_counts) && c == null {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.label == label { c = e }
+        k = k + 1
+    }
+    if c == null {
+        c = heap.new(SamplerCount)
+        c.label = label
+        list.add_raw(g_sampler_counts, c as ptr)
+    }
+    c.fragment = fragment
+    c.vertex = vertex
+    if fragment > GL41_TEXTURES || vertex > GL41_TEXTURES {
+        println("ae3d: ${label} program samples ${fragment} textures in its fragment shader and ${vertex} in its vertex shader, past OpenGL 4.1's ${GL41_TEXTURES} a stage: it does not link on macOS")
+    }
+}
+
+// How many textures the fragment shader of the last program made with the
+// label `label` samples, as its driver kept them (program_samplers); -1 for
+// none made.
+fragment_samplers_of(label: string) -> int {
+    c = sampler_count_of(label)
+    if c == null { return 0 - 1 }
+    return c.fragment
+}
+
+// And its vertex shader.
+vertex_samplers_of(label: string) -> int {
+    c = sampler_count_of(label)
+    if c == null { return 0 - 1 }
+    return c.vertex
+}
+
+// The most textures any program's stage made so far samples, and how
+// many programs were counted.
+most_stage_samplers() -> int {
+    most = 0
+    if g_sampler_counts == null { return 0 }
+    k = 0
+    while k < list.size(g_sampler_counts) {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.fragment > most { most = e.fragment }
+        if e.vertex > most { most = e.vertex }
+        k = k + 1
+    }
+    return most
+}
+
+// The label of the program whose stage samples the most (most_stage_samplers).
+most_samplers_label() -> string {
+    most = 0 - 1
+    label = ""
+    if g_sampler_counts == null { return label }
+    k = 0
+    while k < list.size(g_sampler_counts) {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.fragment > most || e.vertex > most {
+            if e.fragment > e.vertex { most = e.fragment } else { most = e.vertex }
+            label = e.label
+        }
+        k = k + 1
+    }
+    return label
+}
+
+programs_counted() -> int {
+    if g_sampler_counts == null { return 0 }
+    return list.size(g_sampler_counts)
+}
+
+fn sampler_count_of(label: string) -> *SamplerCount {
+    if g_sampler_counts == null { return null }
+    k = 0
+    while k < list.size(g_sampler_counts) {
+        e = list.get_raw(g_sampler_counts, k) as *SamplerCount
+        if e.label == label { return e }
+        k = k + 1
+    }
+    return null
+}
+
+// The textures this context lets a fragment shader sample (16 on macOS).
+max_fragment_textures() -> int { return gl_integer(glapi.MAX_TEXTURE_IMAGE_UNITS, 0, 1) }
 
 slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     count = list.size(r.programs)
@@ -4782,6 +4955,7 @@ renderer_init(r: *GLRenderer, window: ptr, width: int, height: int) -> int {
     // OpenGL's GLSL from the trees the Vulkan backend's SPIR-V was made from.
     lv = lit.lit_vertex(lit.Draw { lift: 0.0 }, lit.Cut { on: 0 }, lit.Skin {}, frame.Eye { far: 0.0 }, lit.DrawMaterial { alpha: 0.0 }, frame.WorldState { light_count: 0 }, frame.Presses { count: 0 }, Texture { image: null })
     lp = lit_pixel_blank()
+    lit.gl_share_textures(lp)
     if !gpu.link(lv, lp) {
         println("ae3d: default program failed: ${gpu.last_error()}")
         return 0
@@ -7830,15 +8004,75 @@ sea_values(r: *GLRenderer, m: *Model, view_projection: *Mat4, light: *Light, cam
     sea_values_into(r, ps, "water", "view", "key", "climate", m, view_projection, light, cam)
     program = r.sea_program
     quoted_uniforms(program, vs)
-    quoted_uniforms(program, ps)
+    sea_own_uniforms(program, ps)
+    sea_eye(r, program, cam)
     gl_uniform_int(gl_uniform_location(program, "sky_image"), 0)
     gl_uniform_int(gl_uniform_location(program, "scene_depth"), 4)
     gl_uniform_int(gl_uniform_location(program, "ripple_mask"), DAMAGE_UNIT)
     gl_uniform_int(gl_uniform_location(program, "sky_light_map"), SKY_LIGHT_UNIT)
     gl_uniform_int(gl_uniform_location(program, "sky_irradiance"), SKY_LIGHT_UNIT + 2)
-    if r.scene_depth != 0 { gl_texture_bind(4, r.scene_depth) }
+    // The ripples' mask first: uploading it (damage_upload) binds the mask
+    // on whichever unit is active and then unbinds it there, and with the
+    // scene's depth just bound on 4 that left unit 4 empty -- the depth read
+    // as 0 everywhere, every pixel of a rippled sea a shore.
     damage_bind(r, m)
+    if r.scene_depth != 0 { gl_texture_bind(4, r.scene_depth) }
     glapi.glActiveTexture(glapi.TEXTURE0 as uint32)
+}
+
+// The frame's eye the sea's pixel shader reads, by the names its program
+// gives them: where the eye is, its far plane, the jitter, the screen, and
+// the scene's depth with what turns a stored depth back into the world (the
+// shore). What sea_values_into gave a capture of the pixel shader's that is
+// not its own; the program's slots name none of these but the eye's place.
+sea_eye(r: *GLRenderer, program: int, cam: *Camera) {
+    gl_uniform_vec3(gl_uniform_location(program, "eye.position"), cam.position.x, cam.position.y, cam.position.z)
+    gl_uniform_float(gl_uniform_location(program, "eye.far"), core.camera_far(cam))
+    gl_uniform_vec2(gl_uniform_location(program, "eye.jitter"), r.jitter_x, r.jitter_y)
+    gl_uniform_vec2(gl_uniform_location(program, "eye.screen_size"), gl_viewport_width() * 1.0, gl_viewport_height() * 1.0)
+    has = 0
+    if r.scene_depth != 0 { has = 1 }
+    gl_uniform_int(gl_uniform_location(program, "eye.depth_on"), has)
+    inverse = core.mat4_inverse(core.camera_view_projection(cam))
+    gl_uniform_mat4(gl_uniform_location(program, "eye.inv_view_projection"), &inverse)
+}
+
+// The pixel shader's own values (its block's: the water, the key light,
+// the weather), and none of the frame's: the eye, the
+// cascades, the light grid and the world it reads as the scene's shaders
+// do, which set_frame_uniforms gave the program by their scene names. Those
+// leaves are not in its own block, so writing them from it (as
+// quoted_uniforms does every leaf) put other fields' words in them -- the
+// eye at the wave table's, the view's far plane at 0 -- and the sea lit for
+// an eye at the world's middle, its far ripples as near ones (the glint
+// Vulkan, which reads them from the frame's sets, never drew).
+sea_own_uniforms(program: int, s: *GpuShader) {
+    block = calloc(1, gpu.params_size(s) + 16)
+    gpu.params_write(s, block)
+    k = 0
+    while k < gpu.uniforms_count(s) {
+        if gpu.uniforms_set(s, k) == 0 {
+            loc = gl_uniform_location(program, gpu.uniforms_name(s, k))
+            t = gpu.uniforms_type(s, k)
+            at = block + gpu.uniforms_offset(s, k)
+            f = at as f32[]
+            if t == "float" {
+                gl_uniform_float(loc, f[0] as float)
+            } else if t == "vec2" {
+                gl_uniform_vec2(loc, f[0] as float, f[1] as float)
+            } else if t == "vec3" {
+                gl_uniform_vec3(loc, f[0] as float, f[1] as float, f[2] as float)
+            } else if t == "vec4" {
+                gl_uniform_vec4(loc, f[0] as float, f[1] as float, f[2] as float, f[3] as float)
+            } else if t == "mat4" {
+                gl_uniform_mat4v(loc, 1, at)
+            } else {
+                gl_uniform_int(loc, (at as int[])[0])
+            }
+        }
+        k = k + 1
+    }
+    free(block)
 }
 
 free_sky_light(r: *GLRenderer) {
@@ -7929,8 +8163,14 @@ renderer_frame_pixels(r: *GLRenderer) -> ptr {
     return offscreen.target_pixels_pipelined(r.target)
 }
 
+// The camera's foreground matrix this frame (core.camera_foreground): what
+// a foreground model's matrix is taken through (set_model_matrix).
+var g_foreground: Mat4 = Mat4 { m0: 1.0, m1: 0.0, m2: 0.0, m3: 0.0, m4: 0.0, m5: 1.0, m6: 0.0, m7: 0.0,
+                                m8: 0.0, m9: 0.0, m10: 1.0, m11: 0.0, m12: 0.0, m13: 0.0, m14: 0.0, m15: 1.0 }
+
 renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
     if !r.initialized { return }
+    g_foreground = core.camera_foreground(cam)
     // The host's framebuffer, as the frame comes in (gl_fbo_bind). A view
     // drawn inside a frame keeps the frame's; a target of the renderer's own
     // is its output, and there 0 stays 0.
@@ -8118,6 +8358,8 @@ renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
 batchable(r: *GLRenderer, m: *Model) -> bool {
     if !core.draw_merging() { return false }
     if m == null || !m.visible || !m.shares_geometry || m.vao == 0 { return false }
+    // The foreground is drawn through its own matrix and depth.
+    if m.foreground { return false }
     // An instanced model is its instances, however many: with none it draws
     // nothing, not its mesh once where it stands.
     if m.is_instanced { return false }
@@ -8685,6 +8927,7 @@ cutout_prepassable(r: *GLRenderer, m: *Model) -> bool {
     if core.model_has_lit_hooks(m) { return false }
     if m != null && m.visible && m.vao != 0 && m.meadow != null { return (m.meadow as *Meadow).prepass }
     if m == null || !m.visible || m.vao == 0 || !cut_anywhere(m) { return false }
+    if m.foreground { return false }
     if !model_in_pass(m, false) { return false }
     if m.skeleton != null || core.model_pose_bank(m) != null || core.shader_valid(&m.shader) { return false }
     if core.model_cut(m) || m.wound_count > 0 || m.damage != null { return false }
@@ -8861,6 +9104,19 @@ bind_scene_depth(r: *GLRenderer, slots: *ProgramSlots, cam: *Camera) {
 render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
              light: *Light, cam: *Camera, transparent_pass: bool) {
     if m == null || !m.visible { return }
+    if !m.foreground {
+        render_model_now(r, m, view_projection, light, cam, transparent_pass)
+        return
+    }
+    // The foreground in the front of the depth range (core.FOREGROUND_DEPTH),
+    // the world behind it.
+    glapi.glDepthRange(0.0, core.FOREGROUND_DEPTH)
+    render_model_now(r, m, view_projection, light, cam, transparent_pass)
+    glapi.glDepthRange(0.0, 1.0)
+}
+
+render_model_now(r: *GLRenderer, m: *Model, view_projection: *Mat4,
+                 light: *Light, cam: *Camera, transparent_pass: bool) {
     if !model_in_pass(m, transparent_pass) { return }
 
     core.model_sync_transform(m)
@@ -8874,7 +9130,7 @@ render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
     // The instances cull themselves: the crowd bucket drops the fogged-out ones
     // and the GPU clips the rest.
     spread = m.is_instanced && core.model_instance_count(m) > 0
-    if core.frustum_culling() && !spread &&
+    if core.frustum_culling() && !spread && !m.foreground &&
        !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
         return
     }
@@ -9360,6 +9616,8 @@ set_model_matrix(slots: *ProgramSlots, m: *Model) {
             sent = core.mat4_ident()
         }
     }
+    // The foreground through its lens (core.camera_foreground).
+    if m.foreground { sent = core.mat4_mul(g_foreground, sent) }
     gl_uniform_mat4(slots.model, &sent)
     // And last frame's, for the motion vectors.
     previous = core.model_prev_matrix(m, sent)

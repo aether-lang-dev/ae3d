@@ -82,9 +82,9 @@ import std.io
 import ae3d.profiler
 import std.string
 
-exports (picture_update, set_lit_hooks, clear_lit_hooks, frame_serial_now,
+exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
     set_first_instance,
-    STAGE_MEASURE, STAGE_DRAW, STAGE_READ, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
+    STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
     VIEW_FRAME_CELLS, view_frame_new, view_frame_in, view_frame_out, view_frame_on, view_blit,
     start, shutdown, ready, resize, set_present, present_name_now, frame_begin, frame_end, flush_uploads,
@@ -194,6 +194,15 @@ var g_in_flight: ptr = null        // VkFence[FRAMES]
 var g_frame = 0
 var g_image_index = 0
 var g_needs_resize = false
+// Frames in a row that could not be begun or shown for a reason that does
+// not pass (a swapchain that would not be made at a size the window has,
+// an acquire or present that failed), and whether the window's frames are
+// lost for good: a surface or device lost, or FRAMES_LOST_AFTER such frames.
+// The engine's loop ends the run then (frames_lost), where it went on
+// asking for frames that never came, at a whole core, for ever.
+var g_failed_frames = 0
+var g_frames_lost = false
+const FRAMES_LOST_AFTER = 120
 var g_pending_width = 0
 var g_pending_height = 0
 
@@ -625,6 +634,36 @@ add_hooks(stage: int, record: @keep ptr, collect: @keep ptr, release_fn: @keep p
     h.context = context
     h.stage = stage
     return true
+}
+
+// A module's work recorded at the start of every frame, before any pass
+// opens -- compute whose results the frame draws (ae3d.particles' kernels):
+// `record`, a C-callable function, given `context` and the frame's command
+// buffer (fn(ptr, ptr)). In the order added; false when there is no room.
+// Kept across starts, as add_hooks' are.
+const MAX_BEGIN_HOOKS = 8
+var g_begin_hooks: ptr = null      // (record, context)[MAX_BEGIN_HOOKS]
+var g_begin_hook_count = 0
+
+add_begin_hook(record: @keep ptr, context: @keep ptr) -> bool {
+    if g_begin_hooks == null { g_begin_hooks = calloc(MAX_BEGIN_HOOKS * 2, 8) }
+    if g_begin_hook_count >= MAX_BEGIN_HOOKS { return false }
+    (g_begin_hooks as ptr[])[g_begin_hook_count * 2] = record
+    (g_begin_hooks as ptr[])[g_begin_hook_count * 2 + 1] = context
+    g_begin_hook_count = g_begin_hook_count + 1
+    return true
+}
+
+run_begin_hooks(commands: ptr) {
+    i = 0
+    while i < g_begin_hook_count {
+        f = (g_begin_hooks as ptr[])[i * 2]
+        if f != null {
+            call = f as fn(ptr, ptr)
+            call((g_begin_hooks as ptr[])[i * 2 + 1], commands)
+        }
+        i = i + 1
+    }
 }
 
 // Each hook's `which` (0 record, 1 collect, 2 release), in order.
@@ -1199,6 +1238,8 @@ start(width: int, height: int) -> bool {
     }
     vkdevice.fail("")
     g_ready = true
+    g_failed_frames = 0
+    g_frames_lost = false
     return true
 }
 
@@ -1536,8 +1577,8 @@ viewport(w: int, h: int) {
     v.y = 0.0
     v.width = w as f32
     v.height = h as f32
-    v.minDepth = 0.0
-    v.maxDepth = 1.0
+    v.minDepth = g_depth_near as f32
+    v.maxDepth = g_depth_far as f32
     vk.vkCmdSetViewport(commands_now(), 0, 1, g_viewport)
     s = g_scissor as *VkRect2D
     s.offset.x = 0
@@ -1547,6 +1588,25 @@ viewport(w: int, h: int) {
     vk.vkCmdSetScissor(commands_now(), 0, 1, g_scissor)
 }
 
+// The share of the depth range the draws after this land in, from `near`
+// to `far` (0 and 1 the whole): the frame's viewport kept, its depth bounds
+// moved. The foreground (core.model_set_foreground) is drawn in the front
+// of it and set back to the whole after.
+// A pass opened by the draw (open_scene_pass) takes them too.
+var g_depth_near = 0.0
+var g_depth_far = 1.0
+
+set_depth_range(near: float, far: float) {
+    g_depth_near = near
+    g_depth_far = far
+    if !vkhost.pass_open() { return }
+    v = g_viewport as *VkViewport
+    if v.minDepth == near as f32 && v.maxDepth == far as f32 { return }
+    v.minDepth = near as f32
+    v.maxDepth = far as f32
+    vk.vkCmdSetViewport(commands_now(), 0, 1, g_viewport)
+}
+
 // A tile of what the pass draws into: `w` by `h` from (x, y).
 viewport_at(x: int, y: int, w: int, h: int) {
     v = g_viewport as *VkViewport
@@ -1554,8 +1614,8 @@ viewport_at(x: int, y: int, w: int, h: int) {
     v.y = y as f32
     v.width = w as f32
     v.height = h as f32
-    v.minDepth = 0.0
-    v.maxDepth = 1.0
+    v.minDepth = g_depth_near as f32
+    v.maxDepth = g_depth_far as f32
     vk.vkCmdSetViewport(commands_now(), 0, 1, g_viewport)
     s = g_scissor as *VkRect2D
     s.offset.x = x
@@ -1645,6 +1705,20 @@ present_semaphore(index: int) -> bool {
     return ok
 }
 
+// A frame that could not be begun or shown (`res` the VkResult that said
+// so, 0 for none): lost for good at once for a surface or device lost,
+// else after FRAMES_LOST_AFTER in a row.
+fn frame_failed(res: int) {
+    g_failed_frames = g_failed_frames + 1
+    if res == vk.ERROR_SURFACE_LOST_KHR || res == vk.ERROR_DEVICE_LOST || g_failed_frames >= FRAMES_LOST_AFTER {
+        g_frames_lost = true
+    }
+}
+
+// Whether the window's frames are lost for good (frame_failed): the run
+// cannot show another, and the engine ends it, saying why (last_error).
+frames_lost() -> bool { return g_frames_lost }
+
 // A frame begun: the uploads flushed, a pending resize done, the slot's
 // fence waited on and its stamps and the hooks' results collected, the
 // next image acquired (a swapchain out of date is remade and the frame
@@ -1656,10 +1730,18 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     d = vkdevice.device()
     // A view's frame is not the window's: the resize waits for the frame it is.
     if g_needs_resize && !g_view_frame {
-        if !rebuild(g_pending_width, g_pending_height) { return false }
+        if !rebuild(g_pending_width, g_pending_height) {
+            // A minimised window (no size) waits for its size; any other
+            // swapchain that will not be made is a frame lost.
+            if g_pending_width > 0 && g_pending_height > 0 { frame_failed(0) }
+            return false
+        }
     }
     fence = g_in_flight + g_frame * 8
-    if !wait_fence(g_frame, "begin of the frame") { return false }
+    if !wait_fence(g_frame, "begin of the frame") {
+        frame_failed(0)
+        return false
+    }
     // That fence was the frame FRAMES before this one's: what was let go of
     // before then is drawn by no frame now, and the staging the slot's
     // in-frame texture updates used the last time it came round is free.
@@ -1673,16 +1755,20 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     } else {
         res = vk.vkAcquireNextImageKHR(d, vktargets.swapchain(), 0 - 1, (g_image_available as ptr[])[g_frame], null, g_cell)
         if res == vk.ERROR_OUT_OF_DATE_KHR {
-            rebuild(vktargets.width(), vktargets.height())
+            if !rebuild(vktargets.width(), vktargets.height()) && vktargets.width() > 0 && vktargets.height() > 0 {
+                frame_failed(0)
+            }
             return false
         }
         if res != vk.SUCCESS && res != vk.SUBOPTIMAL_KHR {
             vkdevice.fail("vkAcquireNextImageKHR failed (VkResult ${res})")
+            frame_failed(res)
             return false
         }
         g_image_index = (g_cell as uint32[])[0] as int
         if !present_semaphore(g_image_index) { return false }
     }
+    g_failed_frames = 0
     vk.vkResetFences(d, 1, fence)
     (g_begun as int[])[g_frame] = (g_begun as int[])[g_frame] + 1
     commands = commands_now()
@@ -1753,6 +1839,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
         upload_pictures()
         draw_canvases()
     }
+    run_begin_hooks(commands)
     vkhost.set_recording(true)
     return true
 }
@@ -5006,6 +5093,7 @@ frame_end() -> bool {
     } else if res != vk.SUCCESS {
         vkhost.set_recording(false)
         vkdevice.fail("vkQueuePresentKHR failed (VkResult ${res}) on ${vkdevice.describe()}")
+        frame_failed(res)
         return false
     }
     g_frame = (g_frame + 1) % FRAMES

@@ -21,12 +21,27 @@
 // step: a thousand particles at 60 Hz are sixty thousand rays a second.
 
 import std.heap
+import std.list
+import contrib.vulkan.vk
 import ae3d.core
 import ae3d.engine
 import ae3d.png
 import ae3d.picture
 import ae3d.physics
 import ae3d.flames
+import ae3d.geometry
+import ae3d.jobs
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.shaderlib (Floats, floats_of, vec2, vec3)
+import ae3d.vkdevice
+import ae3d.vkcompute
+import ae3d.vkframe
+import ae3d.ribbons
+import ae3d.ribbons (Ribbon)
+import ae3d.particlekernels
+import ae3d.particlekernels_spirv
+import ae3d.particlekernels_native
 
 exports (
     Emitter, emitter, emitter_free, emitter_step, burst,
@@ -35,7 +50,12 @@ exports (
     set_blend, set_texture, add_color_key, clear_color_keys, set_spin, set_glow, set_fire, set_heat, set_smoke,
     set_stretch, set_area, set_soft, set_light, emitter_light, set_haze, KEYS,
     FLAMES, SMOKE,
-    alive, landed, spawned, particle_position, particle_velocity, emitter_model
+    alive, landed, spawned, particle_position, particle_velocity, emitter_model,
+    gpu, device, position, direction, rate, life, speed, gravity, drag, size, colour, seed, spin, stretch, blend, glow, soft,
+    texture, ground, colour_over_life, size_over_life, clear_size_keys, size_vary, turbulence, turbulence_speed, wind, pushers,
+    attractor, swirl, move_force, clear_forces, land, sorted, eye, point_shape, sphere, box, disc, outward, mesh_surface,
+    path_point, path_radius, clear_path, along_ribbon, kernel_on, on_device, kernel_error, kernel_wait, kernel_state,
+    kernel_points, kernel_steps, slot_alive, slot_age, slot_life, slot_bounces, LAND_DIE, LAND_BOUNCE, LAND_STOP
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -46,8 +66,14 @@ extern cos(x: float) -> float
 extern atan2(y: float, x: float) -> float
 extern log(x: float) -> float
 extern pow(x: float, y: float) -> float
+// The kernels' frame hook, by its C name, for its address.
+extern ae3d_particles_begin(context: ptr, commands: ptr)
 
 const DISC = 32                      // the soft disc's texels a side
+// What a particle does where it meets the ground on the kernels' path (land).
+const LAND_DIE = 0
+const LAND_BOUNCE = 1
+const LAND_STOP = 2
 const PI = 3.14159265358979323846
 
 struct Emitter {
@@ -112,6 +138,9 @@ struct Emitter {
     haze_radius: float
     haze_height: float
     haze_strength: float
+    // The kernels' path (gpu(true), docs/gpu-particles.md): a *KernelPart,
+    // null until any of its settings is.
+    kernel: ptr
 }
 
 // The most colour keys an emitter holds.
@@ -192,6 +221,7 @@ emitter_free(em: *Emitter) {
         core.light_free(em.light as *Light)
     }
     if em.haze_slot >= 0 { engine.engine_free_haze(e, em.haze_slot) }
+    kernel_free(em)
     free(em.xyz)
     free(em.velocity)
     free(em.age)
@@ -267,18 +297,25 @@ on_land(em: *Emitter, listener: fn(ptr, Vec3, Vec3), context: @keep ptr) {
 
 // --- what a game reads ----------------------------------------------------------------------------------------
 
-alive(em: *Emitter) -> int { return em.count }
+alive(em: *Emitter) -> int {
+    if kernel_on(em) { return kernel_alive(em) }
+    return em.count
+}
 landed(em: *Emitter) -> int { return em.landed_count }
 spawned(em: *Emitter) -> int { return em.spawned_count }
 emitter_model(em: *Emitter) -> *Model { return em.model as *Model }
 
+// On the kernels' path, `index` is a slot (0 to the capacity), and a slot
+// never born into or whose particle is dead says where it was last.
 particle_position(em: *Emitter, index: int) -> Vec3 {
+    if kernel_on(em) { return kernel_slot(em, index, 0) }
     if index < 0 || index >= em.count { return core.vec3(0.0, 0.0, 0.0) }
     x = em.xyz as float[]
     return core.vec3(x[index * 3], x[index * 3 + 1], x[index * 3 + 2])
 }
 
 particle_velocity(em: *Emitter, index: int) -> Vec3 {
+    if kernel_on(em) { return kernel_slot(em, index, 4) }
     if index < 0 || index >= em.count { return core.vec3(0.0, 0.0, 0.0) }
     v = em.velocity as float[]
     return core.vec3(v[index * 3], v[index * 3 + 1], v[index * 3 + 2])
@@ -288,6 +325,11 @@ particle_velocity(em: *Emitter, index: int) -> Vec3 {
 
 // `n` particles at once, as many as there is room for: a spray at a hit.
 burst(em: *Emitter, n: int) {
+    if kernel_on(em) {
+        // born at the next step's start
+        if n > 0 { kpart(em).bursts = kpart(em).bursts + n }
+        return
+    }
     k = 0
     while k < n && em.count < em.capacity {
         emit_one(em)
@@ -299,6 +341,10 @@ burst(em: *Emitter, n: int) {
 // One step: the rate's particles born, every particle aged, moved and
 // landed, the dead taken out, and the rest uploaded.
 emitter_step(em: *Emitter, step: float) {
+    if kernel_on(em) {
+        kernel_step(em, step)
+        return
+    }
     if step <= 0.0 { return }
     em.clock = em.clock + step
     if em.light != null { flicker(em) }
@@ -782,4 +828,1062 @@ quad() -> *Model {
     core.model_update_matrix(m)
     core.model_recalculate_bounds(m)
     return m
+}
+
+// --- the kernels' path (docs/gpu-particles.md) -----------------------------------------------------------------
+//
+// gpu(true) hands an emitter to ae3d.particlekernels: its particles are a
+// ring of `capacity` slots, each born into, moved and drawn by a kernel run
+// once for every slot. Under the Vulkan renderer the kernels run on the
+// device at the start of each frame, into a point stream the frame draws
+// as it is (core's Model.device_points); anywhere else -- OpenGL, no window,
+// no device -- the same kernels run natively on the CPU (their Aether
+// form, ae3d.particlekernels_native) into the model's own points, which
+// the renderer sends as it sends any. The same seed makes the same
+// particles on both, to a float's rounding.
+//
+// What it adds to an emitter: shapes to be born on (a ball, a box, a disc,
+// a mesh's surface, a path or a ribbon), the world's wind and its gusts,
+// curl-noise turbulence, attractors, swirls and the world's pushers, a ground
+// to bounce on or stop on, a size curve, a share of size each particle has
+// of its own, and a sort, far first, for alpha-blended particles. What it
+// does not do: land on the physics' static world, or say where each lands
+// (on_land): those are the CPU's emitter's.
+
+const MAX_PENDING = 16
+const PENDING_FLOATS = 16
+const ATTRACTORS = 16
+
+struct KernelPart {
+    on: bool
+    want: int                        // -1 the renderer decides; 0 the CPU; 1 the device
+    device: int                      // -1 not yet chosen; 0 natively; 1 on the device
+    ready: bool
+    state: ptr                       // f32[capacity * STATE]
+    points: ptr                      // f32[capacity * RECORD]
+    shape: ptr                       // f32[shape_floats]
+    shape_floats: int
+    forces: ptr                      // f32[FORCES * FORCE_FLOATS]
+    curves: ptr                      // f32[CURVES]
+    order: ptr                       // f32[span * 2], or 2 where unsorted
+    span: int
+    step_k: ptr                      // *GpuShader
+    keys_k: ptr
+    sort_k: ptr
+    emit_k: ptr
+    seq: int                         // particles numbered so far
+    bursts: int                      // burst()'s, born at the next step
+    kind: int
+    extent: Vec3
+    hollow: int
+    outward: int
+    shape_host: ptr                  // float[], the shape as set
+    shape_host_floats: int
+    shape_count: int
+    attractors: ptr                  // float[ATTRACTORS * FORCE_FLOATS]
+    attractor_count: int
+    pushers: float                   // m/s^2 a unit of a pusher's strength pushes; 0 for none
+    turbulence: float
+    swirl_scale: float
+    swirl_speed: float
+    wind_share: float
+    land: int
+    bounce: float
+    friction: float
+    size_vary: float
+    size_keys: ptr                   // float[SIZE_KEYS * 2]
+    size_key_count: int
+    sorted: bool
+    eye: Vec3
+    eye_set: bool
+    pending: ptr                     // float[MAX_PENDING * PENDING_FLOATS]
+    pending_count: int
+    listed: bool
+    force_count: int
+    steps: int                       // kernel steps run (or recorded)
+}
+
+var g_device_emitters: ptr = null    // list of *Emitter on the device
+var g_hooked = false
+var g_kernel_error = ""
+
+kpart(em: *Emitter) -> *KernelPart {
+    if em.kernel == null {
+        k = heap.new(KernelPart)
+        k.want = 0 - 1
+        k.device = 0 - 1
+        k.extent = core.vec3(0.5, 0.5, 0.5)
+        k.swirl_scale = 0.5
+        k.swirl_speed = 0.5
+        k.land = particlekernels.LAND_DIE
+        k.bounce = 0.5
+        k.friction = 0.1
+        k.pushers = 0.0
+        k.attractors = calloc(ATTRACTORS * particlekernels.FORCE_FLOATS, 8)
+        k.size_keys = calloc(particlekernels.SIZE_KEYS * 2, 8)
+        k.pending = calloc(MAX_PENDING * PENDING_FLOATS, 8)
+        em.kernel = k as ptr
+    }
+    return em.kernel as *KernelPart
+}
+
+// Whether the emitter is on the kernels' path (gpu(true)).
+kernel_on(em: *Emitter) -> bool { return em.kernel != null && (em.kernel as *KernelPart).on }
+
+// Whether its kernels run on the Vulkan device (true) or natively on the
+// CPU; decided at its first step.
+on_device(em: *Emitter) -> bool { return kernel_on(em) && (em.kernel as *KernelPart).device == 1 }
+
+// The last reason a kernel could not be run, "" for none.
+kernel_error() -> string { return g_kernel_error }
+
+// --- the builder's setters ------------------------------------------------------------------------------------
+//
+//     sparks = particles.emitter(e, 20000) {
+//         gpu(true)
+//         rate(4000.0)
+//         life(0.6, 1.4)
+//         speed(4.0, 9.0)
+//         gravity(0.0, 0.0 - 9.81, 0.0)
+//         turbulence(3.0, 0.8)
+//         colour_over_life(0.0, 1.0, 0.9, 0.5, 1.0)
+//         colour_over_life(1.0, 0.8, 0.1, 0.0, 0.0)
+//         size_over_life(0.0, 0.05)
+//         size_over_life(1.0, 0.01)
+//     }
+//
+// Each also a plain call on an emitter: particles.rate(sparks, 100.0).
+
+// On the kernels' path (true) or the CPU's emitter (false, the default).
+gpu(_ctx: ptr, on: bool) {
+    em = _ctx as *Emitter
+    if em == null { return }
+    k = kpart(em)
+    if k.on == on { return }
+    k.on = on
+    m = em.model as *Model
+    if !on {
+        kernel_release(em)
+        core.model_set_instance_draw_count(m, em.count)
+    }
+}
+
+// Where the kernels run: 1 the device, 0 natively on the CPU, -1 (the
+// default) the device under the Vulkan renderer and the CPU otherwise. Set
+// before its first step.
+device(_ctx: ptr, mode: int) {
+    em = _ctx as *Emitter
+    if em == null { return }
+    kpart(em).want = mode
+}
+
+position(_ctx: ptr, x: float, y: float, z: float) { set_position(_ctx as *Emitter, core.vec3(x, y, z)) }
+// The way particles leave and the half angle, in degrees, of the cone about it.
+direction(_ctx: ptr, x: float, y: float, z: float, cone_degrees: float) {
+    set_direction(_ctx as *Emitter, core.vec3(x, y, z), cone_degrees * PI / 180.0)
+}
+rate(_ctx: ptr, per_second: float) { set_rate(_ctx as *Emitter, per_second) }
+life(_ctx: ptr, low: float, high: float) { set_lifetime(_ctx as *Emitter, low, high) }
+speed(_ctx: ptr, low: float, high: float) { set_speed(_ctx as *Emitter, low, high) }
+gravity(_ctx: ptr, x: float, y: float, z: float) { set_gravity(_ctx as *Emitter, core.vec3(x, y, z)) }
+drag(_ctx: ptr, per_second: float) { set_drag(_ctx as *Emitter, per_second) }
+size(_ctx: ptr, start: float, end: float) { set_size(_ctx as *Emitter, start, end) }
+colour(_ctx: ptr, r: float, g: float, b: float) { set_color(_ctx as *Emitter, r, g, b) }
+seed(_ctx: ptr, value: int) { set_seed(_ctx as *Emitter, value as long) }
+spin(_ctx: ptr, low: float, high: float) { set_spin(_ctx as *Emitter, low, high) }
+stretch(_ctx: ptr, seconds: float) { set_stretch(_ctx as *Emitter, seconds) }
+blend(_ctx: ptr, mode: int) { set_blend(_ctx as *Emitter, mode) }
+glow(_ctx: ptr, brightness: float) { set_glow(_ctx as *Emitter, brightness) }
+soft(_ctx: ptr, metres: float) { set_soft(_ctx as *Emitter, metres) }
+texture(_ctx: ptr, path: string, columns: int, rows: int) { set_texture(_ctx as *Emitter, path, columns, rows) }
+ground(_ctx: ptr, y: float) { set_ground(_ctx as *Emitter, y) }
+// A colour and alpha at share `t` of a life (add_color_key).
+colour_over_life(_ctx: ptr, t: float, r: float, g: float, b: float, a: float) { add_color_key(_ctx as *Emitter, t, r, g, b, a) }
+
+// A size, metres across, at share `t` of a life, kept in order of `t`;
+// between keys, as it ages. With none, set_size's start and end. Kernels'
+// path. False past SIZE_KEYS.
+size_over_life(_ctx: ptr, t: float, metres: float) -> bool {
+    em = _ctx as *Emitter
+    if em == null { return false }
+    k = kpart(em)
+    if k.size_key_count >= particlekernels.SIZE_KEYS { return false }
+    keys = k.size_keys as float[]
+    at = k.size_key_count
+    while at > 0 && keys[(at - 1) * 2] > t {
+        keys[at * 2] = keys[(at - 1) * 2]
+        keys[at * 2 + 1] = keys[(at - 1) * 2 + 1]
+        at = at - 1
+    }
+    keys[at * 2] = t
+    keys[at * 2 + 1] = metres
+    k.size_key_count = k.size_key_count + 1
+    return true
+}
+
+clear_size_keys(em: *Emitter) { kpart(em).size_key_count = 0 }
+
+// Each particle its own size, up to `share` larger or smaller than the
+// emitter's (0, the default, all alike). Kernels' path.
+size_vary(_ctx: ptr, share: float) { kpart(_ctx as *Emitter).size_vary = share }
+
+// Curl-noise turbulence: a swirling flow of `strength` m/s^2, its eddies
+// about 1/`scale` metres across, changing as it drifts through them at the
+// speed turbulence_speed sets (0.5 m/s when not set). Kernels' path.
+turbulence(_ctx: ptr, strength: float, scale: float) {
+    k = kpart(_ctx as *Emitter)
+    k.turbulence = strength
+    if scale > 0.0 { k.swirl_scale = scale }
+}
+turbulence_speed(_ctx: ptr, metres_per_second: float) { kpart(_ctx as *Emitter).swirl_speed = metres_per_second }
+
+// Carried by the world's wind (engine_set_wind) and its gusts, `share` of
+// its speed (1 all of it, 0 none, the default): the particles' drag is what
+// carries them, so a particle with no drag feels none. Kernels' path.
+wind(_ctx: ptr, share: float) { kpart(_ctx as *Emitter).wind_share = share }
+
+// Pushed away by the world's pushers (docs/pushers.md), `strength` m/s^2
+// at a pusher's middle for each unit of its strength, falling to none at
+// its reach (0, the default, for none). Kernels' path.
+pushers(_ctx: ptr, strength: float) { kpart(_ctx as *Emitter).pushers = strength }
+
+// An attractor at (x, y, z): particles within `reach` metres pulled toward
+// it at up to `strength` m/s^2 at its middle, falling to none at its reach
+// (away from it where the strength is below 0). False past 16 of
+// attractors and swirls. Kernels' path.
+attractor(_ctx: ptr, x: float, y: float, z: float, reach: float, strength: float) -> bool {
+    return add_force(_ctx as *Emitter, x, y, z, reach, strength, particlekernels.FORCE_ATTRACT)
+}
+
+// A swirl: particles within `reach` metres of the upright line through
+// (x, y, z) pushed round it at up to `strength` m/s^2 (the other way below
+// 0). Kernels' path.
+swirl(_ctx: ptr, x: float, y: float, z: float, reach: float, strength: float) -> bool {
+    return add_force(_ctx as *Emitter, x, y, z, reach, strength, particlekernels.FORCE_SWIRL)
+}
+
+add_force(em: *Emitter, x: float, y: float, z: float, reach: float, strength: float, kind: int) -> bool {
+    if em == null { return false }
+    k = kpart(em)
+    if k.attractor_count >= ATTRACTORS { return false }
+    a = k.attractors as float[]
+    at = k.attractor_count * particlekernels.FORCE_FLOATS
+    a[at] = x
+    a[at + 1] = y
+    a[at + 2] = z
+    a[at + 3] = reach
+    a[at + 4] = strength
+    a[at + 5] = kind as float
+    k.attractor_count = k.attractor_count + 1
+    return true
+}
+
+// Attractor or swirl `index` moved to (x, y, z): one that follows a thing.
+move_force(em: *Emitter, index: int, x: float, y: float, z: float) {
+    k = kpart(em)
+    if index < 0 || index >= k.attractor_count { return }
+    a = k.attractors as float[]
+    a[index * particlekernels.FORCE_FLOATS] = x
+    a[index * particlekernels.FORCE_FLOATS + 1] = y
+    a[index * particlekernels.FORCE_FLOATS + 2] = z
+}
+
+clear_forces(em: *Emitter) { kpart(em).attractor_count = 0 }
+
+// What a particle does where it meets the ground (set_ground): LAND_DIE
+// (gone, the default), LAND_BOUNCE (up again at `bounce` of its speed, its
+// speed along the ground less `friction` of it) or LAND_STOP (lies where
+// it fell until its life is over). Kernels' path.
+land(_ctx: ptr, mode: int, bounce: float, friction: float) {
+    k = kpart(_ctx as *Emitter)
+    k.land = mode
+    k.bounce = bounce
+    k.friction = friction
+}
+
+// Drawn far first, each frame, for alpha blending: every particle in order
+// of its distance from the eye. Off (the default) they are drawn in their
+// slots' order, which added particles need not care about. Kernels' path.
+sorted(_ctx: ptr, on: bool) {
+    em = _ctx as *Emitter
+    k = kpart(em)
+    if k.sorted == on { return }
+    k.sorted = on
+    if k.ready { rebuild(em) }
+}
+
+// The eye particles are stretched and sorted by where the engine has no
+// camera (a test, a renderer driven by hand); the engine's camera wins
+// where it has one.
+eye(_ctx: ptr, x: float, y: float, z: float) {
+    k = kpart(_ctx as *Emitter)
+    k.eye = core.vec3(x, y, z)
+    k.eye_set = true
+}
+
+// --- shapes: where particles are born ----------------------------------------------------------------------------
+
+// Born at the position (the default).
+point_shape(_ctx: ptr) { kpart(_ctx as *Emitter).kind = particlekernels.SHAPE_POINT }
+
+// In a ball of `radius` about the position, or on its skin where `hollow`;
+// with outward(true) thrown out from its middle.
+sphere(_ctx: ptr, radius: float, hollow: bool) {
+    k = kpart(_ctx as *Emitter)
+    k.kind = particlekernels.SHAPE_SPHERE
+    k.extent = core.vec3(radius, radius, radius)
+    k.hollow = 0
+    if hollow { k.hollow = 1 }
+}
+
+// In a box of half extents (x, y, z) about the position.
+box(_ctx: ptr, x: float, y: float, z: float) {
+    k = kpart(_ctx as *Emitter)
+    k.kind = particlekernels.SHAPE_BOX
+    k.extent = core.vec3(x, y, z)
+}
+
+// On a level disc of `radius` about the position (set_area's, on the kernels' path).
+disc(_ctx: ptr, radius: float) {
+    k = kpart(_ctx as *Emitter)
+    k.kind = particlekernels.SHAPE_DISC
+    k.extent = core.vec3(radius, radius, radius)
+}
+
+// Thrown along the shape's normal where it is born (a ball's from its
+// middle, a mesh's off its face), in the cone about it; or (false, the
+// default) along the emitter's direction.
+outward(_ctx: ptr, on: bool) {
+    k = kpart(_ctx as *Emitter)
+    k.outward = 0
+    if on { k.outward = 1 }
+}
+
+// On the surface of model `m` as it stands now (its triangles moved by its
+// matrix), evenly by area, offset by the emitter's position (0 by
+// default: leave it there): a burning log, a dusty statue, a glowing sign.
+// Taken once; call again after it moves. False for a model with no triangles.
+mesh_surface(_ctx: ptr, m: *Model) -> bool {
+    em = _ctx as *Emitter
+    if em == null || m == null { return false }
+    core.model_update_matrix(m)
+    mesh = m.mesh
+    triangles = core.mesh_index_count(mesh) / 3
+    if triangles <= 0 { return false }
+    n = triangles * particlekernels.MESH_FLOATS
+    host = calloc(n, 8)
+    h = host as float[]
+    total = 0.0
+    t = 0
+    while t < triangles {
+        a = core.mat4_transform_point(m.model_matrix, core.mesh_position(mesh, core.mesh_index_at(mesh, t * 3)))
+        b = core.mat4_transform_point(m.model_matrix, core.mesh_position(mesh, core.mesh_index_at(mesh, t * 3 + 1)))
+        c = core.mat4_transform_point(m.model_matrix, core.mesh_position(mesh, core.mesh_index_at(mesh, t * 3 + 2)))
+        total = total + core.v3_len(core.v3_cross(core.v3_sub(b, a), core.v3_sub(c, a))) * 0.5
+        at = t * particlekernels.MESH_FLOATS
+        h[at] = total
+        h[at + 1] = a.x
+        h[at + 2] = a.y
+        h[at + 3] = a.z
+        h[at + 4] = b.x
+        h[at + 5] = b.y
+        h[at + 6] = b.z
+        h[at + 7] = c.x
+        h[at + 8] = c.y
+        h[at + 9] = c.z
+        t = t + 1
+    }
+    if total <= 0.0 {
+        free(host)
+        return false
+    }
+    set_shape(em, particlekernels.SHAPE_MESH, host, n, triangles)
+    em.position = core.vec3(0.0, 0.0, 0.0)
+    return true
+}
+
+// Along a path: a point added to its end, offset by the emitter's position;
+// particles born evenly along its length, in a ball of `path_radius` about
+// it. A path's points go on until clear_path.
+path_point(_ctx: ptr, x: float, y: float, z: float) {
+    em = _ctx as *Emitter
+    if em == null { return }
+    k = kpart(em)
+    count = 0
+    if k.kind == particlekernels.SHAPE_PATH { count = k.shape_count }
+    n = (count + 1) * particlekernels.PATH_FLOATS
+    host = calloc(n, 8)
+    h = host as float[]
+    if count > 0 {
+        old = k.shape_host as float[]
+        i = 0
+        while i < count * particlekernels.PATH_FLOATS {
+            h[i] = old[i]
+            i = i + 1
+        }
+    }
+    at = count * particlekernels.PATH_FLOATS
+    run = 0.0
+    if count > 0 {
+        back = (count - 1) * particlekernels.PATH_FLOATS
+        dx = x - h[back + 1]
+        dy = y - h[back + 2]
+        dz = z - h[back + 3]
+        run = h[back] + sqrt(dx * dx + dy * dy + dz * dz)
+    }
+    h[at] = run
+    h[at + 1] = x
+    h[at + 2] = y
+    h[at + 3] = z
+    set_shape(em, particlekernels.SHAPE_PATH, host, n, count + 1)
+}
+
+// The ball about a path particles are born in, metres.
+path_radius(_ctx: ptr, metres: float) {
+    k = kpart(_ctx as *Emitter)
+    k.extent = core.vec3(metres, metres, metres)
+}
+
+clear_path(em: *Emitter) {
+    k = kpart(em)
+    if k.kind == particlekernels.SHAPE_PATH { k.kind = particlekernels.SHAPE_POINT }
+    k.shape_count = 0
+}
+
+// Along a ribbon (ae3d.ribbons) as it lies now, `lift` metres over its
+// ground: a footpath's dust, sparks down a fuse, a lane's fireflies. Taken
+// once; call again as it grows.
+along_ribbon(_ctx: ptr, r: *Ribbon, lift: float) -> bool {
+    em = _ctx as *Emitter
+    if em == null || r == null || ribbons.ribbon_points(r) < 2 { return false }
+    clear_path(em)
+    i = 0
+    while i < ribbons.ribbon_points(r) {
+        x = ribbons.ribbon_point_x(r, i)
+        z = ribbons.ribbon_point_z(r, i)
+        path_point(em as ptr, x, ribbons.ribbon_ground_height(r, x, z) + lift, z)
+        i = i + 1
+    }
+    return true
+}
+
+set_shape(em: *Emitter, kind: int, host: ptr, floats: int, count: int) {
+    k = kpart(em)
+    if k.shape_host != null { free(k.shape_host) }
+    k.shape_host = host
+    k.shape_host_floats = floats
+    k.shape_count = count
+    k.kind = kind
+    if k.ready && floats > k.shape_floats { rebuild(em) }
+}
+
+// --- running them -------------------------------------------------------------------------------------------------
+
+// The emitter's buffers and kernels, on the path chosen for it: the device
+// where it was asked for or the Vulkan renderer draws, the CPU otherwise.
+kernel_prepare(em: *Emitter) -> bool {
+    k = kpart(em)
+    if k.ready { return true }
+    if k.device < 0 {
+        k.device = 0
+        e = em.engine as *Engine
+        use = false
+        if k.want == 1 {
+            use = true
+        } else if k.want < 0 && vkdevice.device() != null {
+            use = e == null || engine.engine_backend_name(e) != "opengl"
+        }
+        if use {
+            if vkcompute.open() {
+                k.device = 1
+            } else {
+                g_kernel_error = "no device for the particles' kernels: ${vkcompute.last_error()}; run natively"
+            }
+        }
+    }
+    cap = em.capacity
+    k.span = 1
+    while k.span < cap { k.span = k.span * 2 }
+    k.state = make_floats(k, cap * particlekernels.STATE)
+    k.forces = make_floats(k, particlekernels.FORCES * particlekernels.FORCE_FLOATS)
+    k.curves = make_floats(k, particlekernels.CURVES)
+    k.shape_floats = 4
+    if k.shape_host_floats > 4 { k.shape_floats = k.shape_host_floats }
+    k.shape = make_floats(k, k.shape_floats)
+    k.order = make_floats(k, order_floats(k))
+    m = em.model as *Model
+    core.model_set_instance_draw_count(m, cap)
+    if k.device == 1 {
+        k.points = make_floats(k, cap * particlekernels.RECORD)
+        m.device_points = vkcompute.device_buffer(floats_of(k.points, cap * particlekernels.RECORD))
+        if g_device_emitters == null { g_device_emitters = list.new() }
+        list.add(g_device_emitters, em as ptr)
+        k.listed = true
+        if !g_hooked {
+            g_hooked = vkframe.add_begin_hook((&ae3d_particles_begin) as ptr, null)
+        }
+    } else {
+        k.points = geometry.inst_point_data(m.instances)
+    }
+    if k.state == null || k.points == null || k.forces == null || k.curves == null || k.shape == null || k.order == null {
+        g_kernel_error = "no buffers for the particles' kernels"
+        return false
+    }
+    // never-born slots: dead, far below anything
+    s = k.state as f32[]
+    i = 0
+    while i < cap {
+        s[i * particlekernels.STATE + 1] = (0.0 - 100000.0) as f32
+        i = i + 1
+    }
+    build_kernels(em)
+    k.ready = true
+    return true
+}
+
+order_floats(k: *KernelPart) -> int {
+    if k.sorted { return k.span * 2 }
+    return 2
+}
+
+make_floats(k: *KernelPart, n: int) -> ptr {
+    if k.device == 1 { return vkcompute.buffer(n).data }
+    return calloc(n, 4)
+}
+
+free_floats(k: *KernelPart, data: @keep ptr, n: int) {
+    if data == null { return }
+    if k.device == 1 {
+        vkcompute.buffer_free(floats_of(data, n))
+    } else {
+        free(data)
+    }
+}
+
+fl(data: @keep ptr, n: int) -> Floats { return floats_of(data, n) }
+
+build_kernels(em: *Emitter) {
+    k = kpart(em)
+    cap = em.capacity
+    o = vec3(0.0, 0.0, 0.0)
+    state = fl(k.state, cap * particlekernels.STATE)
+    shape = fl(k.shape, k.shape_floats)
+    forces = fl(k.forces, particlekernels.FORCES * particlekernels.FORCE_FLOATS)
+    curves = fl(k.curves, particlekernels.CURVES)
+    order = fl(k.order, order_floats(k))
+    points = fl(k.points, cap * particlekernels.RECORD)
+    k.step_k = particlekernels.step(state, shape, forces, cap, 0, 0, 0, 0, 1, 0.0, 0, o, o, 0, 0, 0, o, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                    0.0, 0.0, 0.0, o, 0.0, o, 0.0, vec2(0.0, 0.0), 0.0, 0.5, o, 0, 0, 0.0, 0, 0.0, 0.0) as ptr
+    k.keys_k = particlekernels.keys(state, order, cap, o) as ptr
+    k.sort_k = particlekernels.sort(order, 1, 2) as ptr
+    k.emit_k = particlekernels.emit(points, state, order, curves, 0, 0, 0, o, 0.0, 0.0, 0.0, o) as ptr
+}
+
+free_kernels(k: *KernelPart) {
+    if k.step_k != null { gpu.shader_free(k.step_k as *GpuShader) }
+    if k.keys_k != null { gpu.shader_free(k.keys_k as *GpuShader) }
+    if k.sort_k != null { gpu.shader_free(k.sort_k as *GpuShader) }
+    if k.emit_k != null { gpu.shader_free(k.emit_k as *GpuShader) }
+    k.step_k = null
+    k.keys_k = null
+    k.sort_k = null
+    k.emit_k = null
+}
+
+// The shape and the order remade at their sizes now, the kernels with them;
+// the particles kept.
+rebuild(em: *Emitter) {
+    k = kpart(em)
+    if !k.ready { return }
+    kernel_wait(em)
+    free_kernels(k)
+    if k.shape_host_floats > k.shape_floats {
+        free_floats(k, k.shape, k.shape_floats)
+        k.shape_floats = k.shape_host_floats
+        k.shape = make_floats(k, k.shape_floats)
+    }
+    free_floats(k, k.order, k.span * 2)
+    k.order = make_floats(k, order_floats(k))
+    build_kernels(em)
+}
+
+// Everything of the kernels' path let go of; the emitter back to none.
+kernel_release(em: *Emitter) {
+    if em.kernel == null { return }
+    k = em.kernel as *KernelPart
+    if !k.ready { return }
+    kernel_wait(em)
+    if k.listed {
+        i = 0
+        while i < list.size(g_device_emitters) {
+            if list.get_raw(g_device_emitters, i) == em as ptr {
+                list.remove(g_device_emitters, i)
+                i = list.size(g_device_emitters)
+            }
+            i = i + 1
+        }
+        k.listed = false
+    }
+    free_kernels(k)
+    cap = em.capacity
+    m = em.model as *Model
+    if m != null { m.device_points = null }
+    free_floats(k, k.state, cap * particlekernels.STATE)
+    free_floats(k, k.forces, particlekernels.FORCES * particlekernels.FORCE_FLOATS)
+    free_floats(k, k.curves, particlekernels.CURVES)
+    free_floats(k, k.shape, k.shape_floats)
+    free_floats(k, k.order, k.span * 2)
+    if k.device == 1 { free_floats(k, k.points, cap * particlekernels.RECORD) }
+    k.state = null
+    k.points = null
+    k.ready = false
+    k.device = 0 - 1
+    k.pending_count = 0
+}
+
+kernel_free(em: *Emitter) {
+    if em.kernel == null { return }
+    kernel_release(em)
+    k = em.kernel as *KernelPart
+    free(k.attractors)
+    free(k.size_keys)
+    free(k.pending)
+    if k.shape_host != null { free(k.shape_host) }
+    heap.free(k)
+    em.kernel = null
+}
+
+// The eye the particles are stretched and sorted by this step.
+eye_now(em: *Emitter) -> Vec3 {
+    k = kpart(em)
+    e = em.engine as *Engine
+    if e != null {
+        cam = engine.engine_camera(e)
+        if cam != null && !k.eye_set { return cam.position }
+    }
+    return k.eye
+}
+
+// A step on the kernels' path: the step's births numbered, its forces and
+// its wind taken, and the step run -- now, natively, or on the device at
+// the start of the next frame.
+kernel_step(em: *Emitter, step: float) {
+    if step <= 0.0 { return }
+    if !kernel_prepare(em) { return }
+    k = kpart(em)
+    em.clock = em.clock + step
+    if em.light != null { flicker(em) }
+    if em.haze_slot >= 0 {
+        engine.engine_set_haze(em.engine as *Engine, em.haze_slot, em.position, em.haze_radius, em.haze_height,
+                               em.haze_strength, em.clock * 1.6)
+    }
+    em.owed = em.owed + em.rate * step
+    streamed = em.owed as int
+    if streamed < 0 { streamed = 0 }
+    em.owed = em.owed - (streamed as float)
+    bursts = k.bursts
+    k.bursts = 0
+    born = bursts + streamed
+    cap = em.capacity
+    // more than the ring holds: the first of them would be written over in
+    // the same step, so they are never born
+    if born > cap {
+        skip = born - cap
+        k.seq = k.seq + skip
+        bursts = bursts - skip
+        if bursts < 0 { bursts = 0 }
+        born = cap
+    }
+    seq0 = k.seq
+    first = seq0 % cap
+    k.seq = k.seq + born
+    em.spawned_count = em.spawned_count + born
+    fill_forces(em)
+    wx = 0.0
+    wz = 0.0
+    gusts = 0.0
+    if k.wind_share > 0.0 {
+        wx = core.wind_direction_x() * core.wind_strength() * k.wind_share
+        wz = core.wind_direction_z() * core.wind_strength() * k.wind_share
+        gusts = core.wind_gustiness()
+    }
+    flow = em.clock * k.swirl_speed * k.swirl_scale
+    if k.pending_count >= MAX_PENDING { kernel_flush(em) }
+    p = k.pending as float[]
+    at = k.pending_count * PENDING_FLOATS
+    p[at] = step
+    p[at + 1] = first as float
+    p[at + 2] = born as float
+    p[at + 3] = bursts as float
+    p[at + 4] = (seq0 % 2147483647) as float
+    p[at + 5] = core.wind_drift_x()
+    p[at + 6] = core.wind_drift_z()
+    p[at + 7] = flow * 0.37
+    p[at + 8] = 0.0 - flow
+    p[at + 9] = flow * 0.23
+    p[at + 10] = wx
+    p[at + 11] = wz
+    p[at + 12] = gusts
+    p[at + 13] = k.force_count as float
+    k.pending_count = k.pending_count + 1
+    k.steps = k.steps + 1
+    if k.device != 1 { kernel_flush(em) }
+}
+
+// The attractors and swirls, then the world's pushers, into the forces' buffer.
+fill_forces(em: *Emitter) {
+    k = kpart(em)
+    f = k.forces as f32[]
+    a = k.attractors as float[]
+    n = 0
+    i = 0
+    while i < k.attractor_count && n < particlekernels.FORCES {
+        c = 0
+        while c < particlekernels.FORCE_FLOATS {
+            f[n * particlekernels.FORCE_FLOATS + c] = a[i * particlekernels.FORCE_FLOATS + c] as f32
+            c = c + 1
+        }
+        n = n + 1
+        i = i + 1
+    }
+    if k.pushers != 0.0 {
+        presses = core.pushers_drawn()
+        at = core.pushers_at() as f32[]
+        motion = core.pushers_motion() as f32[]
+        i = 0
+        while i < presses && n < particlekernels.FORCES {
+            o = n * particlekernels.FORCE_FLOATS
+            f[o] = at[i * 4]
+            f[o + 1] = at[i * 4 + 1]
+            f[o + 2] = at[i * 4 + 2]
+            f[o + 3] = at[i * 4 + 3]
+            f[o + 4] = (0.0 - k.pushers * (motion[i * 4] as float)) as f32
+            f[o + 5] = 0.0 as f32
+            n = n + 1
+            i = i + 1
+        }
+    }
+    k.force_count = n
+}
+
+// The settings every step reads, into the step's kernel and the emit's.
+kernel_settings(em: *Emitter) {
+    k = kpart(em)
+    s = k.step_k as *GpuShader
+    cap = em.capacity
+    gpu.set_int(s, "cap", cap)
+    gpu.set_int(s, "seed", (em.seed & (2147483647 as long)) as int)
+    kind = k.kind
+    extent = k.extent
+    count = k.shape_count
+    if (kind == particlekernels.SHAPE_MESH || kind == particlekernels.SHAPE_PATH) && count < 1 { kind = particlekernels.SHAPE_POINT }
+    if kind == particlekernels.SHAPE_PATH && count < 2 { kind = particlekernels.SHAPE_POINT }
+    // set_area's disc, where no other shape is set
+    if kind == particlekernels.SHAPE_POINT && em.area > 0.0 {
+        kind = particlekernels.SHAPE_DISC
+        extent = core.vec3(em.area, em.area, em.area)
+    }
+    gpu.set_int(s, "kind", kind)
+    gpu.set_vec3(s, "origin", em.position.x, em.position.y, em.position.z)
+    gpu.set_vec3(s, "extent", extent.x, extent.y, extent.z)
+    gpu.set_int(s, "hollow", k.hollow)
+    gpu.set_int(s, "shape_count", count)
+    gpu.set_int(s, "outward", k.outward)
+    gpu.set_vec3(s, "axis", em.direction.x, em.direction.y, em.direction.z)
+    gpu.set_float(s, "spread", 1.0 - cos(em.cone))
+    gpu.set_float(s, "speed_low", em.speed_low)
+    gpu.set_float(s, "speed_high", em.speed_high)
+    gpu.set_float(s, "life_low", em.life_low)
+    gpu.set_float(s, "life_high", em.life_high)
+    gpu.set_float(s, "spin_low", em.spin_low)
+    gpu.set_float(s, "spin_high", em.spin_high)
+    gpu.set_float(s, "size_vary", k.size_vary)
+    gpu.set_vec3(s, "gravity", em.gravity.x, em.gravity.y, em.gravity.z)
+    gpu.set_float(s, "drag", em.drag)
+    gpu.set_float(s, "turbulence", k.turbulence)
+    gpu.set_float(s, "swirl_scale", k.swirl_scale)
+    ground = 0
+    if em.has_ground { ground = 1 }
+    gpu.set_int(s, "ground", ground)
+    gpu.set_float(s, "ground_y", em.ground)
+    gpu.set_int(s, "land", k.land)
+    gpu.set_float(s, "bounce", k.bounce)
+    gpu.set_float(s, "friction", k.friction)
+    // the shape and the curves as set
+    if k.shape_host != null && k.shape_host_floats <= k.shape_floats {
+        sh = k.shape as f32[]
+        hh = k.shape_host as float[]
+        i = 0
+        while i < k.shape_host_floats {
+            sh[i] = hh[i] as f32
+            i = i + 1
+        }
+    }
+    c = k.curves as f32[]
+    keys = em.keys as float[]
+    i = 0
+    while i < KEYS * 5 {
+        c[i] = keys[i] as f32
+        i = i + 1
+    }
+    sk = k.size_keys as float[]
+    i = 0
+    while i < particlekernels.SIZE_KEYS * 2 {
+        c[40 + i] = sk[i] as f32
+        i = i + 1
+    }
+    m = k.emit_k as *GpuShader
+    sorted_flag = 0
+    if k.sorted { sorted_flag = 1 }
+    gpu.set_int(m, "sorted", sorted_flag)
+    gpu.set_int(m, "colour_keys", em.key_count)
+    gpu.set_int(m, "size_keys", k.size_key_count)
+    gpu.set_vec3(m, "colour", em.red, em.green, em.blue)
+    gpu.set_float(m, "size_start", em.size_start)
+    gpu.set_float(m, "size_end", em.size_end)
+    gpu.set_float(m, "stretch", em.stretch)
+    eye = eye_now(em)
+    gpu.set_vec3(m, "eye", eye.x, eye.y, eye.z)
+    gpu.set_vec3(k.keys_k as *GpuShader, "eye", eye.x, eye.y, eye.z)
+    gpu.set_int(k.keys_k as *GpuShader, "cap", cap)
+}
+
+// Pending step `i`'s numbers into the step's kernel.
+pending_into(em: *Emitter, i: int) {
+    k = kpart(em)
+    s = k.step_k as *GpuShader
+    p = k.pending as float[]
+    at = i * PENDING_FLOATS
+    gpu.set_float(s, "dt", p[at])
+    gpu.set_int(s, "first", p[at + 1] as int)
+    gpu.set_int(s, "born", p[at + 2] as int)
+    gpu.set_int(s, "bursts", p[at + 3] as int)
+    gpu.set_int(s, "seq0", p[at + 4] as int)
+    gpu.set_vec2(s, "drift", p[at + 5], p[at + 6])
+    gpu.set_vec3(s, "swirl_flow", p[at + 7], p[at + 8], p[at + 9])
+    gpu.set_vec3(s, "wind", p[at + 10], 0.0, p[at + 11])
+    gpu.set_float(s, "gusts", p[at + 12])
+    gpu.set_int(s, "force_count", p[at + 13] as int)
+}
+
+// The pending steps run: natively now, or on the device in a run of their
+// own (outside a frame: a test's, a step past MAX_PENDING), waited for.
+kernel_flush(em: *Emitter) {
+    k = kpart(em)
+    if !k.ready || k.pending_count == 0 { return }
+    if k.device == 1 {
+        d = vkdevice.device()
+        if d == null { return }
+        // the frames in flight done with the buffers before a run writes them
+        vk.vkDeviceWaitIdle(d)
+        if !vkcompute.run_begin() {
+            g_kernel_error = vkcompute.last_error()
+            return
+        }
+        record(em)
+        vkcompute.run_wait()
+        return
+    }
+    kernel_settings(em)
+    cap = em.capacity
+    i = 0
+    while i < k.pending_count {
+        pending_into(em, i)
+        jobs.parallel_for(native_step, cap, 1024, k.step_k)
+        i = i + 1
+    }
+    k.pending_count = 0
+    if k.sorted {
+        jobs.parallel_for(native_keys, k.span, 4096, k.keys_k)
+        sort_far_first(k.order, k.span)
+    }
+    jobs.parallel_for(native_emit, cap, 1024, k.emit_k)
+    m = em.model as *Model
+    m.instances_updated = true
+    core.model_recalculate_bounds(m)
+}
+
+native_step(from: int, to: int, worker: int, context: ptr) { particlekernels_native.step_run(context as *GpuShader, from, to) }
+native_keys(from: int, to: int, worker: int, context: ptr) { particlekernels_native.keys_run(context as *GpuShader, from, to) }
+native_emit(from: int, to: int, worker: int, context: ptr) { particlekernels_native.emit_run(context as *GpuShader, from, to) }
+
+// The pending steps, the sort and the emit, dispatched into the run or
+// frame vkcompute is recording.
+record(em: *Emitter) -> bool {
+    k = kpart(em)
+    kernel_settings(em)
+    cap = em.capacity
+    ok = true
+    i = 0
+    while i < k.pending_count && ok {
+        pending_into(em, i)
+        ok = vkcompute.dispatch(k.step_k as *GpuShader, particlekernels_spirv.step(), 0, cap)
+        i = i + 1
+    }
+    k.pending_count = 0
+    if ok && k.sorted {
+        ok = vkcompute.dispatch(k.keys_k as *GpuShader, particlekernels_spirv.keys(), 0, k.span)
+        s = k.sort_k as *GpuShader
+        run = 2
+        while run <= k.span && ok {
+            width = run / 2
+            while width >= 1 && ok {
+                gpu.set_int(s, "width", width)
+                gpu.set_int(s, "run", run)
+                ok = vkcompute.dispatch(s, particlekernels_spirv.sort(), 0, k.span)
+                width = width / 2
+            }
+            run = run * 2
+        }
+    }
+    if ok { ok = vkcompute.dispatch(k.emit_k as *GpuShader, particlekernels_spirv.emit(), 0, cap) }
+    if !ok { g_kernel_error = vkcompute.last_error() }
+    return ok
+}
+
+// The frame's start (ae3d.vkframe's begin hooks): every emitter on the
+// device with steps pending recorded into the frame, before any pass.
+@c_callback("ae3d_particles_begin")
+begin_hook(context: ptr, commands: @keep ptr) {
+    if g_device_emitters == null { return }
+    any = false
+    i = 0
+    while i < list.size(g_device_emitters) {
+        em = list.get_raw(g_device_emitters, i) as *Emitter
+        if (em.kernel as *KernelPart).pending_count > 0 { any = true }
+        i = i + 1
+    }
+    if !any { return }
+    if !vkcompute.record_begin(commands, vkframe.frame_slot()) {
+        g_kernel_error = vkcompute.last_error()
+        return
+    }
+    i = 0
+    while i < list.size(g_device_emitters) {
+        em = list.get_raw(g_device_emitters, i) as *Emitter
+        if (em.kernel as *KernelPart).pending_count > 0 { record(em) }
+        i = i + 1
+    }
+    vkcompute.record_end()
+}
+
+// Every step run and done: the device's steps flushed and waited for, so
+// the state can be read.
+kernel_wait(em: *Emitter) {
+    k = kpart(em)
+    if !k.ready { return }
+    kernel_flush(em)
+    if k.device == 1 {
+        d = vkdevice.device()
+        if d != null { vk.vkDeviceWaitIdle(d) }
+    }
+}
+
+// `n` keys, (key, slot) pairs, sorted far first: a merge sort, steady, so
+// equal keys keep their slots' order.
+sort_far_first(data: ptr, n: int) {
+    src = data as f32[]
+    tmp = calloc(n * 2, 4)
+    a = data
+    b = tmp
+    width = 1
+    while width < n {
+        x = a as f32[]
+        y = b as f32[]
+        lo = 0
+        while lo < n {
+            mid = lo + width
+            if mid > n { mid = n }
+            hi = lo + width * 2
+            if hi > n { hi = n }
+            i = lo
+            j = mid
+            o = lo
+            while o < hi {
+                take_left = j >= hi || (i < mid && x[i * 2] >= x[j * 2])
+                if take_left {
+                    y[o * 2] = x[i * 2]
+                    y[o * 2 + 1] = x[i * 2 + 1]
+                    i = i + 1
+                } else {
+                    y[o * 2] = x[j * 2]
+                    y[o * 2 + 1] = x[j * 2 + 1]
+                    j = j + 1
+                }
+                o = o + 1
+            }
+            lo = hi
+        }
+        t = a
+        a = b
+        b = t
+        width = width * 2
+    }
+    if a != data {
+        x = a as f32[]
+        i = 0
+        while i < n * 2 {
+            src[i] = x[i]
+            i = i + 1
+        }
+    }
+    free(tmp)
+}
+
+// --- what a game reads on the kernels' path ----------------------------------------------------------------------
+
+kernel_alive(em: *Emitter) -> int {
+    k = kpart(em)
+    if !k.ready { return 0 }
+    kernel_wait(em)
+    s = k.state as f32[]
+    n = 0
+    i = 0
+    while i < em.capacity {
+        if (s[i * particlekernels.STATE + 7] as float) > 0.0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+kernel_slot(em: *Emitter, index: int, offset: int) -> Vec3 {
+    k = kpart(em)
+    if !k.ready || index < 0 || index >= em.capacity { return core.vec3(0.0, 0.0, 0.0) }
+    kernel_wait(em)
+    s = k.state as f32[]
+    at = index * particlekernels.STATE + offset
+    return core.vec3(s[at] as float, s[at + 1] as float, s[at + 2] as float)
+}
+
+// Slot `index`'s particle on the kernels' path: whether it lives, its age
+// and its life, in seconds (0 for a slot never born into or dead).
+slot_alive(em: *Emitter, index: int) -> bool { return slot_life(em, index) > 0.0 }
+slot_age(em: *Emitter, index: int) -> float { return slot_float(em, index, 3) }
+slot_life(em: *Emitter, index: int) -> float { return slot_float(em, index, 7) }
+slot_bounces(em: *Emitter, index: int) -> int { return slot_float(em, index, 11) as int }
+
+slot_float(em: *Emitter, index: int, offset: int) -> float {
+    if !kernel_on(em) { return 0.0 }
+    k = kpart(em)
+    if !k.ready || index < 0 || index >= em.capacity { return 0.0 }
+    kernel_wait(em)
+    return (k.state as f32[])[index * particlekernels.STATE + offset] as float
+}
+
+// The kernels' state and points as they are (after kernel_wait): STATE and
+// RECORD floats a slot, for a test held to them. Null before the first step.
+kernel_state(em: *Emitter) -> ptr {
+    if !kernel_on(em) { return null }
+    kernel_wait(em)
+    return kpart(em).state
+}
+kernel_points(em: *Emitter) -> ptr {
+    if !kernel_on(em) { return null }
+    kernel_wait(em)
+    return kpart(em).points
+}
+// Kernel steps taken.
+kernel_steps(em: *Emitter) -> int {
+    if em.kernel == null { return 0 }
+    return kpart(em).steps
 }

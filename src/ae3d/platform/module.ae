@@ -51,8 +51,8 @@ exports (
     window_width, window_height, window_fb_width, window_content_scale, window_fb_height, window_scaled,
     window_set_pos, window_center, window_set_mode, WINDOW_WINDOWED, WINDOW_BORDERLESS, WINDOW_EXCLUSIVE, window_set_title, window_set_cursor_mode,
     window_set_size, window_x, window_y,
-    monitor_width, monitor_height, monitor_refresh, poll_events, time, scene_time, set_scene_clock,
-    key_down, mouse_down, cursor_x, cursor_y, scroll_delta, typed_take, TYPED_MAX,
+    monitor_width, monitor_height, monitor_refresh, poll_events, time, scene_time, set_scene_clock, scene_clock_lag,
+    key_down, mouse_down, cursor_x, cursor_y, scroll_delta, scroll_delta_x, scroll_precise_y, scroll_is_precise, typed_take, TYPED_MAX,
     gamepad_present, gamepad_button, gamepad_axis
 )
 
@@ -231,11 +231,21 @@ extern on_glfw_char(win: ptr, codepoint: uint32)
 
 // What a window keeps between frames, through its user pointer: the
 // wheel's turns (a double at 0) and the characters typed (a count at 8,
-// the code points from 12), handed out once each; and whether its frame is
-// drawn at its points, not the display's pixels (an int at ACC_UNSCALED).
+// the code points from 12), handed out once each; whether its frame is
+// drawn at its points, not the display's pixels (an int at ACC_UNSCALED);
+// the sideways turns and the share of the turns that came as precise
+// scrolling (doubles at ACC_SCROLL_X, ACC_PRECISE_Y), with what the frame
+// last took of them (ACC_TAKEN_X, ACC_TAKEN_PRECISE).
 const TYPED_MAX = 64
 const ACC_UNSCALED = 12 + TYPED_MAX * 4
-const ACC_BYTES = ACC_UNSCALED + 4
+const ACC_SCROLL_X = ACC_UNSCALED + 4
+const ACC_PRECISE_Y = ACC_SCROLL_X + 8
+const ACC_TAKEN_X = ACC_PRECISE_Y + 8
+const ACC_TAKEN_PRECISE = ACC_TAKEN_X + 8
+// A hidden window standing in for a display of higher density
+// (AE3D_FRAMEBUFFER_SCALE): its scale, an int at ACC_FAKE_SCALE, 0 for none.
+const ACC_FAKE_SCALE = ACC_TAKEN_PRECISE + 8
+const ACC_BYTES = ACC_FAKE_SCALE + 8
 
 // The description is GLFW's own C string, kept as bytes: a script (a
 // shared library of Aether) links no runtime of its own, so nothing
@@ -265,13 +275,32 @@ char_callback(win: ptr, codepoint: uint32) {
     count[0] = count[0] + 1
 }
 
-// The wheel's turns since the frame last asked, kept on the window.
+// The wheel's turns since the frame last asked, kept on the window: up and
+// down, sideways, and how much of up and down came as precise scrolling.
 @c_callback("on_glfw_scroll")
 scroll_callback(win: ptr, xoffset: float, yoffset: float) {
     acc = glfwGetWindowUserPointer(win)
     if acc == null { return }
     total = acc as float[]
     total[0] = total[0] + yoffset
+    mem.set_float64(acc, ACC_SCROLL_X, mem.get_float64(acc, ACC_SCROLL_X) + xoffset)
+    if scroll_is_precise(yoffset) { mem.set_float64(acc, ACC_PRECISE_Y, mem.get_float64(acc, ACC_PRECISE_Y) + yoffset) }
+}
+
+// Whether one scroll event is precise scrolling -- a trackpad, a Magic
+// Mouse, a free-spinning wheel -- rather than a wheel's notch. A notched
+// wheel's events are whole notches (1, -1, now and then 2); a precise
+// device's are fractions: GLFW's Cocoa backend gives a trackpad's pixels
+// times 0.1, so ten pixels of travel is 1.0, but every event of a gesture
+// is a fraction with some part after the point, and the slow ones are under
+// one. An event with a fractional part, or under one, is precise.
+// (docs/menu-scroll.md says what reads it.)
+scroll_is_precise(delta: float) -> bool {
+    if delta == 0.0 { return false }
+    a = delta
+    if a < 0.0 { a = 0.0 - a }
+    if a < 1.0 { return true }
+    return ((a as int) as float) != a
 }
 
 scratch() -> ptr {
@@ -284,12 +313,39 @@ scratch() -> ptr {
 // down with it.
 init() -> bool {
     if g_error == null { g_error = calloc(512, 1) }
+    if g_fb_scale < 0 { g_fb_scale = fb_scale_from_env() }
     glfwSetErrorCallback((&on_glfw_error) as ptr)
     return glfwInit() == GLFW_TRUE
 }
 
 shutdown() {
     glfwTerminate()
+}
+
+// AE3D_FRAMEBUFFER_SCALE=2 (or 3): a hidden window acts as one on a display
+// of that density -- a Retina Mac's -- with no such display: its frame is
+// that many pixels a point (the window is made that much bigger), its
+// content scale is that, and its size and cursor are in points, so all
+// downstream (the engine's sizes and viewport, the overlay's and menus'
+// points, the input's frame coordinates) take the path a real one takes.
+// Read once, when GLFW is first started; for tests (docs/building.md).
+// Off (0) unset, and for a window that is shown.
+var g_fb_scale = 0 - 1
+
+fb_scale_from_env() -> int {
+    v = os.getenv("AE3D_FRAMEBUFFER_SCALE")
+    if v == "2" { return 2 }
+    if v == "3" { return 3 }
+    if v == "4" { return 4 }
+    return 0
+}
+
+// A window's stand-in density (AE3D_FRAMEBUFFER_SCALE), 0 for none.
+fake_scale(win: ptr) -> int {
+    if win == null { return 0 }
+    acc = glfwGetWindowUserPointer(win)
+    if acc == null { return 0 }
+    return mem.get_int(acc, ACC_FAKE_SCALE)
 }
 
 error() -> string {
@@ -348,10 +404,17 @@ window_create(width: int, height: int, title: string,
     }
     name = title
     if name == "" { name = "ae3d" }
-    win = glfwCreateWindow(width, height, name, null, null)
+    // A hidden window standing in for a denser display: made that many
+    // pixels a point.
+    fake = 0
+    if !visible && g_fb_scale > 1 { fake = g_fb_scale }
+    across = 1
+    if fake > 1 { across = fake }
+    win = glfwCreateWindow(width * across, height * across, name, null, null)
     if win == null { return null }
     acc = calloc(1, ACC_BYTES)
     if !scaled { mem.set_int(acc, ACC_UNSCALED, 1) }
+    mem.set_int(acc, ACC_FAKE_SCALE, fake)
     glfwSetWindowUserPointer(win, acc)
     glfwSetScrollCallback(win, (&on_glfw_scroll) as ptr)
     glfwSetCharCallback(win, (&on_glfw_char) as ptr)
@@ -395,6 +458,14 @@ size_of(win: ptr, framebuffer: bool, index: int) -> int {
     // A window drawn at its points has a frame its points' size, whatever
     // GLFW says: a window with no GL context (Vulkan's) is reported at the
     // display's scale with the hint off, though its layer is not.
+    // A stand-in for a denser display: its pixels are the window's, its
+    // points those over its scale.
+    fake = fake_scale(win)
+    if fake > 1 {
+        glfwGetWindowSize(win, p, p + 4)
+        if framebuffer { return mem.get_int(p, index * 4) }
+        return mem.get_int(p, index * 4) / fake
+    }
     if framebuffer && !window_scaled(win) { framebuffer = false }
     if framebuffer { glfwGetFramebufferSize(win, p, p + 4) } else { glfwGetWindowSize(win, p, p + 4) }
     return mem.get_int(p, index * 4)
@@ -414,6 +485,8 @@ window_scaled(win: ptr) -> bool {
 // in points is multiplied by. 1 with no window.
 window_content_scale(win: ptr) -> float {
     if win == null { return 1.0 }
+    fake = fake_scale(win)
+    if fake > 1 { return fake as float }
     p = scratch()
     mem.set_int(p, 0, 0)
     mem.set_int(p, 4, 0)
@@ -435,6 +508,11 @@ window_set_pos(win: ptr, x: int, y: int) {
 // The window resized to `width` by `height` in points; the framebuffer
 // follows, as when the user drags it.
 window_set_size(win: ptr, width: int, height: int) {
+    fake = fake_scale(win)
+    if fake > 1 {
+        glfwSetWindowSize(win, width * fake, height * fake)
+        return
+    }
     if win != null { glfwSetWindowSize(win, width, height) }
 }
 
@@ -529,13 +607,23 @@ time() -> float {
 // The clock the renderers animate by -- the clouds' drift, the water, the
 // caustics: the monotonic clock, unless the engine runs a fixed tick
 // (AE3D_TICK), when it is the seconds the ticks have added up to, so the
-// same tick draws the same frame on every run and every renderer.
+// same tick draws the same frame on every run and every renderer. On the
+// monotonic clock it is held back by the seconds the game's clock did not
+// take (scene_clock_lag: a pause, a slow motion; ae3d.gametime), so the
+// shaders' time is the game's.
 var g_scene_clock = 0.0
 var g_scene_clock_fixed = false
+var g_scene_lag = 0.0
 
 scene_time() -> float {
     if g_scene_clock_fixed { return g_scene_clock }
-    return time()
+    if g_scene_lag == 0.0 { return time() }
+    return time() - g_scene_lag
+}
+
+// The scene clock held back by `seconds` more (less, for a game run fast).
+scene_clock_lag(seconds: float) {
+    g_scene_lag = g_scene_lag + seconds
 }
 
 set_scene_clock(seconds: float) {
@@ -559,12 +647,17 @@ cursor(win: ptr, index: int) -> float {
     mem.set_float64(p, 0, 0.0)
     mem.set_float64(p, 8, 0.0)
     glfwGetCursorPos(win, p, p + 8)
+    fake = fake_scale(win)
+    if fake > 1 { return mem.get_float64(p, index * 8) / (fake as float) }
     return mem.get_float64(p, index * 8)
 }
 
 cursor_x(win: ptr) -> float { return cursor(win, 0) }
 cursor_y(win: ptr) -> float { return cursor(win, 1) }
 
+// The wheel's turns, up positive, since the frame last asked; and, taken
+// with them, the sideways turns (scroll_delta_x) and the share of the turns
+// that was precise scrolling (scroll_precise_y), each read after this.
 scroll_delta(win: ptr) -> float {
     if win == null { return 0.0 }
     acc = glfwGetWindowUserPointer(win)
@@ -572,7 +665,27 @@ scroll_delta(win: ptr) -> float {
     total = acc as float[]
     value = total[0]
     total[0] = 0.0
+    mem.set_float64(acc, ACC_TAKEN_X, mem.get_float64(acc, ACC_SCROLL_X))
+    mem.set_float64(acc, ACC_SCROLL_X, 0.0)
+    mem.set_float64(acc, ACC_TAKEN_PRECISE, mem.get_float64(acc, ACC_PRECISE_Y))
+    mem.set_float64(acc, ACC_PRECISE_Y, 0.0)
     return value
+}
+
+// The sideways turns scroll_delta last took, right positive as GLFW counts.
+scroll_delta_x(win: ptr) -> float {
+    if win == null { return 0.0 }
+    acc = glfwGetWindowUserPointer(win)
+    if acc == null { return 0.0 }
+    return mem.get_float64(acc, ACC_TAKEN_X)
+}
+
+// Of the turns scroll_delta last took, those that came as precise scrolling.
+scroll_precise_y(win: ptr) -> float {
+    if win == null { return 0.0 }
+    acc = glfwGetWindowUserPointer(win)
+    if acc == null { return 0.0 }
+    return mem.get_float64(acc, ACC_TAKEN_PRECISE)
 }
 
 // The characters typed since the frame last asked, as code points into
