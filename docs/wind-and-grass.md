@@ -89,6 +89,7 @@ grass.grass_field_set_ground(f, 0.30, 0.44, 0.15, "ground_colour.png")
 grass.grass_field_clear_line(f, grass.CLEAR_PATHS, ax, az, bx, bz, 3.0)
 grass.grass_field_clear_rect(f, grass.CLEAR_BUILDINGS, x0, z0, x1, z1)
 grass.grass_field_clear_circle(f, grass.CLEAR_WATER, x, z, radius)
+grass.grass_field_clear_polygon(f, grass.CLEAR_PATHS, points, count)  // float[count * 2], x then z
 grass.grass_field_lift(f, grass.CLEAR_PATHS)                      // the paths moved: lay them again
 ...
 grass.grass_field_free(e, f)
@@ -116,8 +117,14 @@ grass.grass_field_free(e, f)
   `grass_field_paint_density(f, x, z, radius, amount)`.
 - **Clearings.** Eight layers (`CLEAR_PATHS`, `CLEAR_BUILDINGS`,
   `CLEAR_WATER` and five of the game's own) laid with `grass_field_clear_line`
-  (a path `width` metres across), `_rect` and `_circle`, and lifted whole with
-  `grass_field_lift(f, layer)`. A texel is cleared while any layer takes it;
+  (a path `width` metres across, its ends round), `_rect`, `_circle` and
+  `_polygon` (any simple polygon by the even-odd rule: a band that bends, a
+  bed beside a corner, a quad strip's outline), and lifted whole with
+  `grass_field_lift(f, layer)`. Each clear walks its shape row by row over
+  only the texels it covers and asks again only the cells it touched: a
+  65 m by 300 m band laid as 300 quads a metre apart takes 1.6 ms, and as
+  300 capsules 65 m wide 19 ms, against 36 ms when every clear rebuilt its
+  bounding box (#1451). A texel is cleared while any layer takes it;
   a blade is gone where its root's clearing is more than half and shorter
   toward a clearing's edge. A change uploads the map again in the frame it is
   made (a few hundred kilobytes for a 200 m field at two texels a metre).

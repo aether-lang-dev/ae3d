@@ -5,6 +5,20 @@
 // of this frame's pixel and its eight neighbours, and blended in. It was
 // shaders/module.ae's FRAGMENT_TAA.
 //
+// The range is the neighbourhood's colours as they spread, not as far as
+// they reach: in luma and two chroma axes (YCoCg), their mean give or take
+// one standard deviation (Salvi, "An Excursion in Temporal Supersampling",
+// GDC 2016), within their least and most, and a history outside it is
+// clipped toward its middle along the line to it (Karis, "High Quality
+// Temporal Supersampling", SIGGRAPH 2014), not held channel by channel to
+// the least and most of each. Held so, a pixel on the horizon, whose
+// neighbours are bright sky and dark ground, kept a dark red block's
+// colour 30 m out after it had crossed: the sky and the ground between them
+// span enough red, green and blue for a reddish history, and the band behind
+// the block read 116 98 88 against 117 112 100 without the temporal pass
+// (#1469). Grey sky over grey ground has next to no chroma, so in YCoCg the
+// red is cut off in the frame it is uncovered.
+//
 // The frame is radiance, and a lamp is hundreds of times its neighbours:
 // held and blended as it is, one bright pixel decides every pixel it reaches
 // and the edge it sits on flickers. So the history is kept, clamped and
@@ -23,10 +37,10 @@
 
 import std.quote
 import ae3d.gpu (GpuShader, fragment)
-import ae3d.shaderlib (vec2, vec3, vec4, Texture, texture, rgb, xy, dot, max, clamp, min_v3, max_v3, clamp_v3, mix_v3,
-                       length_v2)
+import ae3d.shaderlib (vec2, vec3, vec4, Texture, texture, rgb, xy, dot, max, clamp, min_v3, max_v3, mix_v3,
+                       length_v2, abs, sqrt)
 
-exports (taa, fold, unfold)
+exports (taa, fold, unfold, to_ycocg, from_ycocg, clip_toward)
 
 // A colour over one plus how bright it shows at `exposure`.
 @quotable
@@ -38,6 +52,31 @@ fold(c: vec3, exposure: float) -> vec3 {
 @quotable
 unfold(c: vec3, exposure: float) -> vec3 {
     return c / max(1.0 - dot(c * exposure, vec3(0.2126, 0.7152, 0.0722)), 0.0001)
+}
+
+// A colour in luma and two chroma axes (YCoCg), and back.
+@quotable
+to_ycocg(c: vec3) -> vec3 {
+    return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25)))
+}
+
+@quotable
+from_ycocg(c: vec3) -> vec3 {
+    return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z)
+}
+
+// `p` brought into the box `low`..`high` along the line to its middle (a
+// point inside it is left).
+@quotable
+clip_toward(p: vec3, low: vec3, high: vec3) -> vec3 {
+    middle = (low + high) * 0.5
+    half = max_v3((high - low) * 0.5, vec3(0.00001, 0.00001, 0.00001))
+    off = p - middle
+    out = max(abs(off.x) / half.x, max(abs(off.y) / half.y, abs(off.z) / half.z))
+    if out > 1.0 {
+        return middle + off * (1.0 / out)
+    }
+    return p
 }
 
 taa(screen: Texture, velocity: Texture, history: Texture, screen_size: vec2, blend: float, exposure: float) -> *GpuShader {
@@ -57,29 +96,36 @@ taa(screen: Texture, velocity: Texture, history: Texture, screen_size: vec2, ble
         if prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 {
             return vec4(current, 1.0)
         }
-        past = fold(rgb(texture(history, prev_uv)), exposure)
-        now = fold(current, exposure)
-        // The neighbourhood's range this frame, and the history held to it:
-        // the pixel itself and its eight neighbours.
+        past = to_ycocg(fold(rgb(texture(history, prev_uv)), exposure))
+        now = to_ycocg(fold(current, exposure))
+        // The neighbourhood this frame, the pixel itself and its eight
+        // neighbours: their least and most, and their mean and spread.
         low = now
         high = now
+        sum = now
+        squares = now * now
         y = -1.0
         while y <= 1.0 {
             x = -1.0
             while x <= 1.0 {
                 if x != 0.0 || y != 0.0 {
-                    c = fold(rgb(texture(screen, uv + vec2(x, y) * px)), exposure)
+                    c = to_ycocg(fold(rgb(texture(screen, uv + vec2(x, y) * px)), exposure))
                     low = min_v3(low, c)
                     high = max_v3(high, c)
+                    sum = sum + c
+                    squares = squares + c * c
                 }
                 x = x + 1.0
             }
             y = y + 1.0
         }
-        past = clamp_v3(past, low, high)
+        mean = sum * (1.0 / 9.0)
+        spread = max_v3(squares * (1.0 / 9.0) - mean * mean, vec3(0.0, 0.0, 0.0))
+        sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z))
+        past = clip_toward(past, max_v3(low, mean - sigma), min_v3(high, mean + sigma))
         // A history that had to be moved far -- a fast pan -- is trusted less.
         travel = length_v2((prev_uv - uv) * screen_size)
         weight = clamp(blend + travel * 0.02, blend, 1.0)
-        return vec4(unfold(mix_v3(past, now, weight), exposure), 1.0)
+        return vec4(unfold(from_ycocg(mix_v3(past, now, weight)), exposure), 1.0)
     }
 }

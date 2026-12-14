@@ -1139,7 +1139,11 @@ DecalSurface ae3d_shaders_lit_lay_decals(vec3 dpdx, vec3 dpdy, vec3 facing, vec3
         if (cover <= 0.0) {
             continue;
         }
-        laid_albedo = mix(laid_albedo, picture.rgb, cover);
+        if (de.w > 0.5) {
+            laid_albedo = laid_albedo * mix(vec3(1.0), picture.rgb, cover);
+        } else {
+            laid_albedo = mix(laid_albedo, picture.rgb, cover);
+        }
         if (dy.w >= 0.0) {
             vec3 bump = textureGrad(decal_maps, vec3(uv, dy.w), uv_dx, uv_dy).xyz * 2.0 - vec3(1.0);
             laid_normal = normalize(laid_normal + (normalize(dx.xyz) * bump.x + normalize(dz.xyz) * bump.y) * cover);
