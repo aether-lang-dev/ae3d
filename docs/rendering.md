@@ -711,8 +711,25 @@ the box's sides the probe fades out, and the probe behind it or the sky
 shows through. Boxes are laid smallest first, a small room's box over the
 hall's around it.
 
+A probe that moves with what it is about, the car a race follows, is
+refreshed: `engine_reflection_probe_set_refresh(e, id, faces)` draws
+`faces` of its six a frame, round robin (Unity's realtime probe, time
+sliced), into six views of its own, and lays all six each frame. Placed
+every frame with the car's position and a box about it,
+`engine_reflection_probe_place` then only moves it, and its faces catch up
+as they turn. Its point sits inside the car, so its faces would see the car
+from within. `core.model_set_render_layer(m, k)` puts the car's pieces on
+a layer of their own (0 to 31), and
+`engine_reflection_probe_set_hidden_layers(e, id, 1 << k)` leaves that
+layer out of the probe's faces while the cars beside it stay in. Any
+camera can hide layers the same way (`core.camera_set_hidden_layers`, a
+culling mask with the bits the other way round).
+
 What it costs: the maps 1.4 MiB and the capture 0.7 MiB, plus the six
-face views' targets at 128 texels. A capture is six small scene draws in
+face views' targets at 128 texels. In the test's two-model scene on an
+RTX 4070 Ti a frame takes 0.34 ms with no refreshed probe, and 0.63, 0.72
+and 1.11 ms refreshing 1, 2 and 6 faces a frame. A face is the scene drawn
+at 128 texels, so its cost follows the scene's draws. A capture is six small scene draws in
 the frame it is asked for. In the shading, a pixel reads one texel per
 box it is inside, and none outside every box. With the probes' light on,
 the clear coat's sky reflection is held to what the probes see of the sky,

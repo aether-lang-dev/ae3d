@@ -34,7 +34,8 @@ import ae3d.shaders.skyprobe
 import ae3d.shaderlib (Texture, vec3)
 
 exports (
-    PROBES, FACES, FACE_SIZE, start, stop, add, place, remove, recapture, pending, pending_at, face_front, face_up, face_right, lay,
+    PROBES, FACES, FACE_SIZE, start, stop, add, place, remove, recapture, pending, pending_at, set_refresh, refresh_of,
+    set_hidden_layers, hidden_layers_of, own_face, set_own_face, turn_faces, lays_begin, face_front, face_up, face_right, lay,
     uniforms, count, layer_of
 )
 
@@ -55,6 +56,8 @@ const CAPTURE_LEVELS = 9
 // The faces: six views a probe is seen from, FACE_SIZE a side.
 const FACES = 6
 const FACE_SIZE = 128
+// The most captures laid in a frame: one on demand and the refreshed ones.
+const LAYS = PROBES
 
 // A probe: its box (low, high corners), the point it sees from, the metres
 // over which it is weighed in inside its box, and whether it is placed and
@@ -63,6 +66,12 @@ struct Probe {
     used: bool
     wanted: bool
     captured: bool
+    // Faces drawn a frame, round robin, continuously (0: on demand), the
+    // face the next frame starts at, and the render layers its faces leave
+    // out (core.model_set_render_layer): a car's own probe without the car.
+    refresh: int
+    next_face: int
+    hidden: int
     at: Vec3
     low: Vec3
     high: Vec3
@@ -70,6 +79,12 @@ struct Probe {
 }
 
 var g_probes: ptr = null              // Probe[PROBES], slot k the probe whose layer is k
+// A refreshed probe's own six face views (the renderer's handles,
+// int[PROBES * FACES], 0 for none): drawn a few a frame, they keep the
+// others' last pictures, and no other probe's capture draws over them.
+var g_own_faces: ptr = null
+// The captures laid this frame so far (lays_begin), each in draws of its own.
+var g_lays = 0
 var g_image: ptr = null
 var g_memory: ptr = null
 var g_view: ptr = null                // every layer and level, sampled
@@ -301,6 +316,7 @@ fn blacked(commands: ptr, image: @keep ptr, levels: int, layers: int) {
 start() -> bool {
     if g_started { return true }
     g_probes = calloc(PROBES, sizeof(Probe))
+    g_own_faces = calloc(PROBES * FACES, 4)
     if !make_maps() { return false }
     format = vktargets.scene_format()
     usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -327,11 +343,11 @@ start() -> bool {
     z = vec3(0.0, 0.0, 0.0)
     g_face_pass = vkquote.pass_new(skyprobe.probe_face(Texture { image: null }, z, z, z), vkspirv.PROBE_FACE_QUOTED_VERT,
                                    vkspirv.PROBE_FACE_QUOTED_FRAG, vkspirv.PROBE_FACE_QUOTED_HASH, vktargets.hdr_pass(),
-                                   FACES) as ptr
+                                   FACES * LAYS) as ptr
     if g_face_pass == null { return failed("reflection probe face pass failed") }
     g_filter_pass = vkquote.pass_new(skyprobe.sky_filter(Texture { image: null }, CAPTURE * 1.0, 0.0),
                                      vkspirv.SKY_FILTER_QUOTED_VERT, vkspirv.SKY_FILTER_QUOTED_FRAG,
-                                     vkspirv.SKY_FILTER_QUOTED_HASH, vktargets.hdr_pass(), LEVELS) as ptr
+                                     vkspirv.SKY_FILTER_QUOTED_HASH, vktargets.hdr_pass(), LEVELS * LAYS) as ptr
     if g_filter_pass == null { return failed("reflection probe filter pass failed") }
     commands = vkhost.once_begin()
     blacked(commands, g_image, LEVELS, PROBES)
@@ -372,6 +388,8 @@ stop() {
     vkquote.pass_free(g_filter_pass as *QuotedPass)
     if g_probes != null { free(g_probes) }
     g_probes = null
+    if g_own_faces != null { free(g_own_faces) }
+    g_own_faces = null
     g_framebuffers = null
     g_views = null
     g_sampler = null
@@ -415,6 +433,9 @@ add(at: Vec3, low: Vec3, high: Vec3, blend: float) -> int {
             p.used = true
             p.captured = false
             p.wanted = true
+            p.refresh = 0
+            p.next_face = 0
+            p.hidden = 0
             place(k + 1, at, low, high, blend)
             return k + 1
         }
@@ -423,7 +444,8 @@ add(at: Vec3, low: Vec3, high: Vec3, blend: float) -> int {
     return 0
 }
 
-// A placed probe moved or its box changed: captured again from where it is.
+// A placed probe moved or its box changed: captured again from where it
+// is, or, refreshed, carried there, its faces catching up as they turn.
 place(id: int, at: Vec3, low: Vec3, high: Vec3, blend: float) {
     if !g_started || id < 1 || id > PROBES { return }
     p = probe(id - 1)
@@ -432,8 +454,71 @@ place(id: int, at: Vec3, low: Vec3, high: Vec3, blend: float) {
     p.low = core.vec3(smaller(low.x, high.x), smaller(low.y, high.y), smaller(low.z, high.z))
     p.high = core.vec3(larger(low.x, high.x), larger(low.y, high.y), larger(low.z, high.z))
     p.blend = larger(blend, 0.0)
-    p.wanted = true
+    if p.refresh == 0 { p.wanted = true }
 }
+
+// Probe `id` refreshed continuously, `faces` of its six drawn a frame
+// round robin (1 to FACES), or on demand again (0). A probe that moves
+// with what it is about -- the car a race follows -- is refreshed.
+set_refresh(id: int, faces: int) {
+    if !g_started || id < 1 || id > PROBES { return }
+    p = probe(id - 1)
+    if !p.used { return }
+    if faces < 0 { faces = 0 }
+    if faces > FACES { faces = FACES }
+    p.refresh = faces
+    p.next_face = 0
+    p.captured = false
+    p.wanted = faces == 0
+}
+
+refresh_of(id: int) -> int {
+    if !g_started || id < 1 || id > PROBES { return 0 }
+    return probe(id - 1).refresh
+}
+
+// The render layers probe `id`'s faces leave out, a bit a layer (bit k
+// for core.model_set_render_layer's k): what is inside the probe's point
+// or about it, which it should not see itself in. 0 shows every layer.
+set_hidden_layers(id: int, mask: int) {
+    if !g_started || id < 1 || id > PROBES { return }
+    p = probe(id - 1)
+    p.hidden = mask
+    if p.used && p.refresh == 0 { p.wanted = true }
+}
+
+hidden_layers_of(id: int) -> int {
+    if !g_started || id < 1 || id > PROBES { return 0 }
+    return probe(id - 1).hidden
+}
+
+// A refreshed probe's face view f (the renderer's handle, 0 for none yet),
+// and its setting.
+own_face(id: int, f: int) -> int {
+    if !g_started || id < 1 || id > PROBES || f < 0 || f >= FACES { return 0 }
+    return (g_own_faces as int[])[(id - 1) * FACES + f]
+}
+
+set_own_face(id: int, f: int, handle: int) {
+    if !g_started || id < 1 || id > PROBES || f < 0 || f >= FACES { return }
+    (g_own_faces as int[])[(id - 1) * FACES + f] = handle
+}
+
+// The faces a refreshed probe draws this frame: from `first`, `count` of
+// them (all six until its first capture, so it is never laid with a face
+// not yet drawn), and the round moved on.
+turn_faces(id: int) -> (int, int) {
+    if !g_started || id < 1 || id > PROBES { return 0, 0 }
+    p = probe(id - 1)
+    if !p.used || p.refresh == 0 { return 0, 0 }
+    if !p.captured { return 0, FACES }
+    first = p.next_face
+    p.next_face = (p.next_face + p.refresh) % FACES
+    return first, p.refresh
+}
+
+// A new frame's lays: each takes draws of its own.
+lays_begin() { g_lays = 0 }
 
 // A probe gone: surfaces in its box reflect what the others and the sky
 // give them.
@@ -443,13 +528,15 @@ remove(id: int) {
     p.used = false
     p.wanted = false
     p.captured = false
+    p.refresh = 0
+    p.hidden = 0
 }
 
 // The scene captured again from a placed probe: after what it sees moved.
 recapture(id: int) {
     if !g_started || id < 1 || id > PROBES { return }
     p = probe(id - 1)
-    if p.used { p.wanted = true }
+    if p.used && p.refresh == 0 { p.wanted = true }
 }
 
 // The probe the next frame captures: its id, or 0 for none waiting. One a
@@ -459,7 +546,7 @@ pending() -> int {
     k = 0
     while k < PROBES {
         p = probe(k)
-        if p.used && p.wanted { return k + 1 }
+        if p.used && p.wanted && p.refresh == 0 { return k + 1 }
         k = k + 1
     }
     return 0
@@ -495,7 +582,9 @@ layer_of(id: int) -> int { return id - 1 }
 lay(id: int, faces: ptr) {
     if !g_started || id < 1 || id > PROBES { return }
     p = probe(id - 1)
-    if !p.used { return }
+    if !p.used || g_lays >= LAYS { return }
+    slot = g_lays
+    g_lays = g_lays + 1
     commands = vkframe.frame_commands()
     shader = vkquote.shader(g_face_pass as *QuotedPass)
     f = 0
@@ -507,7 +596,7 @@ lay(id: int, faces: ptr) {
         _f = gpu.set_vec3(shader, "front", front.x, front.y, front.z)
         _r = gpu.set_vec3(shader, "right", right.x, right.y, right.z)
         _u = gpu.set_vec3(shader, "up", up.x, up.y, up.z)
-        vkframe.quoted_screen_pass(g_keep_pass, g_capture_framebuffer, CAPTURE, CAPTURE, g_face_pass, f, texture)
+        vkframe.quoted_screen_pass(g_keep_pass, g_capture_framebuffer, CAPTURE, CAPTURE, g_face_pass, slot * FACES + f, texture)
         f = f + 1
     }
     // The levels under the first remade from it, as the sky's are.
@@ -528,7 +617,7 @@ lay(id: int, faces: ptr) {
         _z = gpu.set_float(filter, "level_size", size as float)
         _g = gpu.set_float(filter, "roughness", (j as float) / ((LEVELS - 1) as float))
         vkframe.quoted_screen_pass(vktargets.hdr_pass(), (g_framebuffers as ptr[])[(id - 1) * LEVELS + j], size, size,
-                                   g_filter_pass, j, g_capture)
+                                   g_filter_pass, slot * LEVELS + j, g_capture)
         j = j + 1
     }
     p.wanted = false
