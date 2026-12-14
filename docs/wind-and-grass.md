@@ -203,6 +203,18 @@ no compute and keeps the cells.
   with no level between. Weighted by how steeply the eye looks down and how
   thinned the blade is, so a blade at full density, or seen from the side,
   is as it was.
+- **The cover, and a bound on it.** `grass_field_set_cover(f, cover, most)`
+  (#1504): `cover` is how many times over the blades cover the ground from
+  above (2 as shipped). A game whose ground is already turf sets 0: a
+  thinned blade then keeps its own size and stance, neither widened nor
+  grown nor laid over, and the turf shows between the blades, so a meadow
+  does not change scale as a builder's camera zooms. `most` bounds the
+  widening and the growth together, either way: no blade is drawn more
+  than `most` times its size (0, as shipped, for no bound). From 60 m
+  straight down over test_grass's field (320x240): 15,467 of the middle's
+  19,200 pixels covered as shipped, 77 bounded at 1.5 times, 3 with a cover
+  of 0 (its 5 cm blades under a pixel there), the same blades placed each
+  way. `grass_field_cover(f)` and `grass_field_most(f)` read them back.
 - **The blade.** A cubic Bezier from its root to its tip (Jahrmann and
   Wimmer; Ghost of Tsushima, GDC 2021): upright at the root, arched by its
   bend, its tip leaning along its way, its width tapering. Seen edge on it
