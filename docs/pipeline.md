@@ -84,6 +84,21 @@ the material's clear coat (`material_set_clearcoat`, glTF's
 `KHR_materials_clearcoat`), so the paint arrives lacquered rather than
 satin. A material with no coat writes neither and reads as before.
 
+### Roughness and metallic from an image (#1476)
+
+A Principled BSDF whose Roughness or Metallic is fed by an image, such as a
+paint whose roughness varies a few percent so its highlights break up, is
+written with its images packed into one picture beside the material, laid
+out as glTF's metallicRoughnessTexture: G the roughness, B the metallic, R
+and A 1. The .mtl names it `rough_metal_map`, and the scalar each image
+stands in for is written as 1 (`Pr 1`, `Pm 1`), since glTF multiplies the
+two and Blender ignores the scalar with the input linked. A channel with no
+image of its own is 1, which its factor then scales. The loader reads the
+picture as the material's roughness map (`material_set_roughness_path`).
+`rough_metal_map` is ae3d's own keyword: the PBR extension's `map_Pr` and
+`map_Pm` are one grey picture each, which the engine does not read
+separately. A material with no image writes none and reads as before.
+
 ### A set that arrives lit (#1233)
 
 A Blender set's emission and lights come through the export, in physical

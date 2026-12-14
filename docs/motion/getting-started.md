@@ -47,6 +47,16 @@ The takes are made once per figure file and shared by every character of the sam
 
 The neutral style's own stop is cut from its idles and slides its planted foot 17 cm, so the program gives the straight stop of the same style's arrival and the StartStop style's start (`gaits_set`). Several stops can be given (`gaits_add_stop`); the one whose hips turn least as it comes to rest is the straight stop.
 
+A style's run tops out at its own speed (100STYLE's neutral run covers 2.99 m/s). Asked faster, a figure stretches the run's stride, up to twice (`ikrig.STRIDE_MOST`). For figures that sprint, give the gaits forward takes faster than the run with `gaits_add_fast`, from a BVH file or a glTF file's animation written as `"file.glb#Name"`, retargeted onto the figure:
+
+```
+g = character.gaits("tests/fixtures/people/100style/neutral")
+character.gaits_add_fast(g, "tests/fixtures/people/ual1_rigify.glb#Jog_Fwd_Loop")   // 5.90 m/s
+character.gaits_add_fast(g, "tests/fixtures/people/ual1_rigify.glb#Sprint_Loop")    // 8.91 m/s
+```
+
+Each is set in the move blend at the speed it covers the ground at. On these, test_feet_edges' 6 m/s sprint onto the ramp turns its fastest joint at 1.2 times the gaits' own fastest, not 2.4, and throws no toe past 1.5 m/s (#1413).
+
 ## Walk, turn, stop
 
 Each frame the game says only what it wants: a velocity over the ground, and a way to face (zero: the way it goes).

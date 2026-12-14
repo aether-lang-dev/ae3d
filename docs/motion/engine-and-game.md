@@ -13,7 +13,7 @@ The engine gives generic ways to animate a figure, hold things, take blows and g
 
 | | the engine | the game |
 |---|---|---|
-| takes | reading, retargeting, contacts, root motion, compression; the gaits' roles (`character.gaits`) | which captures and files its people use; a style's own stop or start (`gaits_set`, `gaits_add_stop`) |
+| takes | reading, retargeting, contacts, root motion, compression; the gaits' roles (`character.gaits`) | which captures and files its people use; a style's own stop or start (`gaits_set`, `gaits_add_stop`); gaits faster than its run (`gaits_add_fast`) |
 | locomotion | the mover's springs, distance-matched starts and stops, the 2D blend, turning on the spot, feet on any ground | the velocity and facing each frame (`character.move`), where to go (`character.use`), how fast |
 | the graph | states, blends, transitions, layers, aims, matching, graph files | the graph file, its parameters, its triggers (`animator.set_float`, `trigger`) |
 | looking and aiming | the turn shared over head and spine within limits, the aim offset, hands on grips | what to look at and aim at, and when (`character.look`, `aim`) |
@@ -30,7 +30,7 @@ What Siltreach asks of the engine, as its issues on ae3d have put it:
 - **A camp of people on shared takes.** Twenty settlers on the same figure file and gaits. The engine made each character read and retarget every capture once per character until #944 shared the takes per file; the game changed nothing.
 - **People at the game's scale.** Its figures are scaled to 1.75 m. Made at the file's size and scaled after, a figure kept a capsule and strides for the size it was made at (#943); `character.humanoid(..., scale)` makes every layer at the asked size.
 - **Sitting, holding and eating.** A settler sits on a log, holds a bowl by its grips in both hands and eats from it. The seat, the bowl's grips and the bite are generic: a usable's slot (`ae3d.usable`) and an item's handles (`ae3d.items`). Palms off the bowl's grips were measured by the game and reported (#858: 0.41 m, then 0.215, then 0.078 m against a 3 cm bound by 2026-11-02, fixed in the engine's physical animation).
-- **Walking to a spot.** A settler sent to a slot to sit, work or stand guard is `character.use` with the slot's stand point: it walks there, stops on the point facing the slot's way, its feet turned in steps (#949, #825).
+- **Walking to a spot.** A settler sent to a slot to sit, work or stand guard is `character.use` with the slot's stand point: it walks there, stops on the point facing the slot's way, its feet turned in steps (#949, #825). Sent at a run (`character.use(c, u, slot, true)`, a pit crew onto its marks), it runs all the way and stops on its own stop, planned to rest on the point at a footfall (#1481).
 - **Fights.** Blows land with a cost the game chooses: `character.hit` takes a share of the struck body's muscle by the blow's newton seconds; a punch to the head moves it hard and should cost little. What a fight is (who strikes, when, combos, damage) is the game's; how a body takes a blow is the engine's.
 - **Knockdowns and get-ups among others.** Two figures knocked down side by side get up without being drawn inside each other (#835); the waiting and the order are the engine's, so every game gets them.
 - **Its own scorecard.** The game measures what a player sees with the engine's meters (`ae3d.metrics`), not copies of them, and files what it finds with those numbers ([measuring.md](measuring.md)).

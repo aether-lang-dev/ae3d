@@ -161,7 +161,7 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
+GPU_SUITES="test_gpu_fxaa test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -193,19 +193,21 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 *" $name "*) first_shard || continue ;;
                 *)
                     # The suites' first shard has the steps that run once as
-                    # well -- the validation layer's and the probes' reruns,
-                    # the benchmarks. With one suite in seven besides it was
-                    # the tier's longest runner (10 to 11 minutes against 5
-                    # to 8), and with none its shortest (6 against 7 to 10,
-                    # 9 suites built in 21 s against 56 in 200): it takes one
-                    # turn in a cycle where every other shard takes four. A
-                    # tier without those steps (the leaks', whose first shard
-                    # ran 5 minutes to the second's 10 on a third of the
-                    # suites) goes round them all.
+                    # well -- the type-check, the validation layer's and the
+                    # probes' reruns, the benchmarks -- and takes no turn of
+                    # the rest. With one suite in seven besides it was the
+                    # tier's longest runner (10 to 11 minutes against 5 to
+                    # 8); with one turn in a cycle where every other shard
+                    # took four it was still: 51.5 minutes of its step's 54
+                    # on main (run 49212783351) against 31 to 35 for the
+                    # others, and a runner 1.3 times slower was cut off at 54
+                    # in its benchmarks (#1483's run 49231047668; test_agent
+                    # alone, one of its turns, 9 to 12 minutes). A tier
+                    # without those steps (the leaks', whose first shard ran
+                    # 5 minutes to the second's 10 on a third of the suites)
+                    # goes round them all.
                     if in_tier suites && [ "$TIER" != all ]; then
-                        slot=$((turn % (4 * (SHARD_COUNT - 1) + 1)))
-                        mine=0
-                        [ "$slot" -gt 0 ] && mine=$(((slot - 1) % (SHARD_COUNT - 1) + 1))
+                        mine=$((turn % (SHARD_COUNT - 1) + 1))
                     else
                         mine=$((turn % SHARD_COUNT))
                     fi
