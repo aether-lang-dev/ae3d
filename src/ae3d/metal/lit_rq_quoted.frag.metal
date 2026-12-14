@@ -1833,7 +1833,7 @@ static float3 ae3d_shaders_lit_scene_reflection(float3 r, float rough, float3 Fr
                 float3 far = max((hi - FragPos) / safe, (lo - FragPos) / safe);
                 float reach = min(min(far.x, far.y), far.z);
                 float3 d = normalize(FragPos + r * reach - reflections.at[k].xyz);
-                float3 c = reflection_maps.sample(ae_smp_reflection_maps, ae3d_shaders_lit_oct_uv(d, 128.0), uint(rint(float(k))), level(level_)).rgb;
+                float3 c = reflection_maps.sample(ae_smp_reflection_maps, ae3d_shaders_lit_oct_uv(d, 256.0), uint(rint(reflections.low[k].w)), level(level_)).rgb;
                 found = found + c * (w * left);
                 left = left * (1.0 - w);
             }

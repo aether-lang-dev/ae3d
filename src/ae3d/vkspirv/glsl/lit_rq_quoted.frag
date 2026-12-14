@@ -1563,7 +1563,7 @@ vec3 ae3d_shaders_lit_scene_reflection(vec3 r, float rough) {
                 vec3 far = max((hi - FragPos) / safe, (lo - FragPos) / safe);
                 float reach = min(min(far.x, far.y), far.z);
                 vec3 d = normalize(FragPos + r * reach - reflections.at[k].xyz);
-                vec3 c = textureLod(reflection_maps, vec3(ae3d_shaders_lit_oct_uv(d, 128.0), float(k)), level).rgb;
+                vec3 c = textureLod(reflection_maps, vec3(ae3d_shaders_lit_oct_uv(d, 256.0), reflections.low[k].w), level).rgb;
                 found = found + c * (w * left);
                 left = left * (1.0 - w);
             }

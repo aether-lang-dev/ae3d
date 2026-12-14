@@ -21,6 +21,7 @@ import ae3d.rendering
 import ae3d.vkscene
 import ae3d.gpu (GpuShader, QuotedSpirv)
 import ae3d.vksky
+import ae3d.vkprobes
 import ae3d.envimage
 import ae3d.skin
 import ae3d.vkmeter
@@ -75,7 +76,8 @@ exports (
     skybox_create, skybox_free,
     offscreen_pixels, offscreen_width, offscreen_height,
     request_capture, capture_ready, capture_pixels, capture_width, capture_height, snapshot,
-    renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_view_texture, renderer_view_shadow_atlases,
+    renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_reflection_probe_add, renderer_reflection_probe_place,
+    renderer_reflection_probe_remove, renderer_reflection_probe_recapture, renderer_reflection_probes, renderer_view_texture, renderer_view_shadow_atlases,
     renderer_view_width, renderer_view_height, renderer_view_set_exposure, renderer_view_pixels, renderer_view_blit,
     live_shadow_targets, renderer_add_model, renderer_remove_model, renderer_set_overlay
 )
@@ -279,6 +281,11 @@ struct VKRenderer {
     // values while it is.
     views: ptr
     viewing: bool
+    // The reflection probes' six faces (#1322): views made the first time a
+    // probe is captured (int[vkprobes.FACES], 0 before), and the probe whose
+    // faces were drawn before this frame and are laid into its maps in it.
+    probe_faces: ptr
+    probe_laying: int
     view_targets: ptr
     view_kept: ptr
     // The HUD's glyph atlas as a texture of the device's, for the world text
@@ -690,6 +697,11 @@ renderer_init(r: *VKRenderer, window: ptr, width: int, height: int) -> int {
     if !vkcrowd.start() || !vkgrass.start() || !vksky.start() {
         println("ae3d: Vulkan init failed (${vkdevice.last_error()})")
         return 0
+    }
+    // Without its maps a scene reflects the sky alone, as before #1322.
+    if !vkprobes.start() {
+        println("ae3d: reflection probes off (${vkdevice.last_error()})")
+        vkprobes.stop()
     }
     // What the sky is captured with when the scene has no clouds yet: a
     // texture is made outside any frame.
@@ -5081,6 +5093,108 @@ fn swap_kept(r: *VKRenderer, k: *ViewKept) {
     k.shadow_space = x
 }
 
+// --- reflection probes (#1322) ---------------------------------------------------------------------------------
+//
+// A box of the scene whose surfaces reflect what is seen from a point in it
+// (ae3d.vkprobes): the scene drawn from that point when the probe is placed
+// and when recapture asks, not every frame.
+
+// A probe seen from `at`, its surfaces those inside the box from `low` to
+// `high`, weighed in over the last `blend` metres inside it; captured over
+// the next frame. Its id, or 0 when eight are placed already or the probes
+// are off.
+renderer_reflection_probe_add(r: *VKRenderer, at: Vec3, low: Vec3, high: Vec3, blend: float) -> int {
+    if !r.initialized { return 0 }
+    return vkprobes.add(at, low, high, blend)
+}
+
+// A placed probe moved or its box changed, captured again.
+renderer_reflection_probe_place(r: *VKRenderer, id: int, at: Vec3, low: Vec3, high: Vec3, blend: float) {
+    if !r.initialized { return }
+    vkprobes.place(id, at, low, high, blend)
+}
+
+renderer_reflection_probe_remove(r: *VKRenderer, id: int) {
+    if !r.initialized { return }
+    vkprobes.remove(id)
+}
+
+// The scene captured again from a probe, after what it sees changed.
+renderer_reflection_probe_recapture(r: *VKRenderer, id: int) {
+    if !r.initialized { return }
+    vkprobes.recapture(id)
+}
+
+// How many probes are placed and captured.
+renderer_reflection_probes(r: *VKRenderer) -> int {
+    if !r.initialized { return 0 }
+    return vkprobes.count()
+}
+
+// The probe waiting, drawn from its point into the six face views (made the
+// first time): 90 degrees each, square, its light kept before the screen's
+// passes (vktargets.post_texture); noted for lay_probe in the frame after.
+fn draw_probe_faces(r: *VKRenderer, light: *Light) {
+    id = vkprobes.pending()
+    if id == 0 { return }
+    if r.probe_faces == null {
+        faces = calloc(vkprobes.FACES, 4)
+        f = 0
+        while f < vkprobes.FACES {
+            handle = renderer_view_new(r, vkprobes.FACE_SIZE, vkprobes.FACE_SIZE)
+            if handle == 0 {
+                free(faces)
+                // Never tried again: the probe stays uncaptured and the sky
+                // stands in for it.
+                vkprobes.remove(id)
+                return
+            }
+            (faces as int[])[f] = handle
+            f = f + 1
+        }
+        r.probe_faces = faces
+    }
+    cam = core.camera_new(vkprobes.FACE_SIZE, vkprobes.FACE_SIZE)
+    core.camera_set_fov(cam, 90.0)
+    core.camera_set_near(cam, 0.05)
+    cam.position = vkprobes.pending_at(id)
+    f = 0
+    while f < vkprobes.FACES {
+        cam.front = vkprobes.face_front(f)
+        cam.up = vkprobes.face_up(f)
+        cam.right = vkprobes.face_right(f)
+        renderer_view_render(r, (r.probe_faces as int[])[f], cam, light)
+        f = f + 1
+    }
+    core.camera_free(cam)
+    r.probe_laying = id
+}
+
+// The faces drawn before this frame laid into the probe's maps, in it.
+fn lay_probe(r: *VKRenderer) {
+    faces = calloc(vkprobes.FACES, 4)
+    f = 0
+    while f < vkprobes.FACES {
+        (faces as int[])[f] = view_light(r, (r.probe_faces as int[])[f])
+        f = f + 1
+    }
+    vkprobes.lay(r.probe_laying, faces)
+    free(faces)
+    r.probe_laying = 0
+}
+
+// A view's light as its scene pass left it, before its screen's passes and
+// the tonemap: its texture handle, 0 for a view that is not.
+fn view_light(r: *VKRenderer, handle: int) -> int {
+    v = view_of(r, handle)
+    if v == null { return 0 }
+    vktargets.view_save(r.view_targets)
+    vktargets.view_load(v.targets)
+    light = vktargets.post_texture()
+    vktargets.view_load(r.view_targets)
+    return light
+}
+
 fn view_of(r: *VKRenderer, handle: int) -> *VKView {
     if r == null || r.views == null || handle < 1 || handle > list.size(r.views) { return null }
     return list.get_raw(r.views, handle - 1) as *VKView
@@ -5432,6 +5546,9 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     r.scene_time = platform.scene_time() - r.scene_start
 
     active_light = key_light(r, light)
+    // A reflection probe waiting: the scene drawn from it six times before
+    // this frame, laid into its maps in it.
+    if !r.viewing { draw_probe_faces(r, light) }
 
     declare_scene_depth(r)
     // The clear colour is given as it shows; the scene it clears is light.
@@ -5586,6 +5703,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         i = i + 1
     }
     capture_sky(r)
+    if r.probe_laying != 0 && !r.viewing { lay_probe(r) }
     render_clouds(r, cam)
     // The screen's occlusion from the last frame's depth, which every lit
     // program's block says it has or not.
@@ -5605,6 +5723,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         vkdesc.set_int(vkscene.OFF_OCCLUSIONHISTORY, history)
         vkdesc.set_int(vkscene.OFF_GIOFF, gi_off)
         probe_uniforms()
+        vkprobes.uniforms()
         k = k + 1
     }
     // The frame's values are all in: the camera's and the world's blocks of
@@ -6405,6 +6524,10 @@ renderer_cleanup(r: *VKRenderer) {
     }
     list.clear(r.models)
     vkddgi.stop()
+    vkprobes.stop()
+    if r.probe_faces != null { free(r.probe_faces) }
+    r.probe_faces = null
+    r.probe_laying = 0
     vksky.stop()
     vkcrowd.stop()
     vkgrass.stop()

@@ -670,6 +670,54 @@ the probes' reading (ae3d.agent's explain), not the sky's. The ray suites
 run again with the probes on, their crowds and posed figures read by the
 probes' rays (`ci.sh`).
 
+### Reflection probes (#1322, Vulkan)
+
+A box of the scene whose surfaces reflect what is seen from a point in it:
+a car's paint by a pit building shows the building, a wet floor in a garage
+the garage. Without one a surface reflects the sky's light, kept by the
+probes' light to what reaches it (above). This is Unity's ReflectionProbe
+with box projection, and UE5's box reflection capture:
+
+```aether
+id = engine.engine_reflection_probe_add(e, core.vec3(0.0, 1.5, 0.0),          // seen from
+                                        core.vec3(-4.0, -0.5, -4.0),           // the box's low corner
+                                        core.vec3(3.2, 4.5, 4.0), 0.25)        // its high one, the blend in metres
+engine.engine_reflection_probe_recapture(e, id)                                // after what it sees moved
+engine.engine_reflection_probe_place(e, id, at, low, high, blend)              // moved: captured again
+engine.engine_reflection_probe_remove(e, id)
+```
+
+![A mirror floor and a red wall, without and with a probe](images/reflection-probes.png)
+
+*`tests/test_reflection_probes.ae`: a mirror floor and a red wall under a
+black sky. Without a probe (left) the floor reflects the sky. With one
+(right) it reflects the wall where the wall's mirror image stands, meeting
+the wall at its foot.*
+
+A probe is captured when it is placed and when asked again, not every
+frame, one probe a frame. The scene is drawn six times from its point (90
+degrees, 128 texels square, six of the renderer's views) and the light is
+kept from before the screen's reflections, the fog, the temporal pass and
+the tonemap. In the next frame the six faces are laid into an octahedral
+capture with the sky's layout (`ae3d.shaders.skyprobe`'s `probe_face`),
+halved down its mips, and filtered by GGX into the probe's layer of the
+maps, one pass a roughness level, by the sky's own filter. The maps are
+one image of 8 layers of 6 levels, 128 texels at the first, which every
+lit draw reads (world binding 6). A surface in a box reads the probe
+box-projected: the ray from the surface to the box's far side, read from
+the probe's point (Lagarde and Zanuttini, "Local Image-based Lighting With
+Parallax-corrected Cubemaps", SIGGRAPH 2012). Within `blend` metres of
+the box's sides the probe fades out, and the probe behind it or the sky
+shows through. Boxes are laid smallest first, a small room's box over the
+hall's around it.
+
+What it costs: the maps 1.4 MiB and the capture 0.7 MiB, plus the six
+face views' targets at 128 texels. A capture is six small scene draws in
+the frame it is asked for. In the shading, a pixel reads one texel per
+box it is inside, and none outside every box. With the probes' light on,
+the clear coat's sky reflection is held to what the probes see of the sky,
+as the base's is: a coat under a roof no longer shines as in the open.
+
 ### Motion vectors
 
 Beside its colour, every scene draw writes where its pixel's surface was

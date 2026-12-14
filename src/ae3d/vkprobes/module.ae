@@ -1,0 +1,578 @@
+// ae3d.vkprobes -- placed reflection probes on the Vulkan backend (#1322).
+//
+// A probe is a box of the world and a point in it the scene is seen from:
+// what a surface inside the box reflects is read from what the probe saw,
+// box-projected (ae3d.shaders.lit's scene_reflection), and outside every
+// box the sky's light is (ae3d.vksky). The scene is captured from the
+// probe when it is placed and when asked again, not every frame: what UE5's
+// and Unity's baked or on-demand captures do with a static scene.
+//
+// A capture is the scene drawn six times from the probe's point, 90 degrees
+// square, into six of the renderer's views (ae3d.vulkan's), their light as
+// it is before the screen's reflections, the fog, the temporal pass and the
+// tonemap; then, in the next frame of the window, laid into an octahedral
+// capture laid out as the sky's is (ae3d.shaders.skyprobe's probe_face),
+// halved down its mips and filtered by GGX into the probe's layer of the
+// maps (the sky's own filter, one pass a roughness level). The maps are one
+// image of PROBES layers, LEVELS levels each, which every lit draw reads
+// (ae3d.vkdesc's world binding 6).
+
+import contrib.vulkan.vk
+import ae3d.core
+import ae3d.vkdevice
+import ae3d.vkhost
+import ae3d.vktexture
+import ae3d.vktargets
+import ae3d.vkframe
+import ae3d.vkdesc
+import ae3d.vkscene
+import ae3d.vkquote
+import ae3d.vkquote (QuotedPass)
+import ae3d.vkspirv
+import ae3d.gpu
+import ae3d.shaders.skyprobe
+import ae3d.shaderlib (Texture, vec3)
+
+exports (
+    PROBES, FACES, FACE_SIZE, start, stop, add, place, remove, recapture, pending, pending_at, face_front, face_up, face_right, lay,
+    uniforms, count, layer_of
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// The most probes a scene holds, which the camera block lists (the lit
+// shader's eight).
+const PROBES = 8
+// A probe's layer: 128 texels a side, LEVELS levels from mirror to rough,
+// as the sky's reflections run (ae3d.skylight's LEVELS).
+const SIZE = 128
+const LEVELS = 6
+// The capture the faces are laid into, the sky's size and layout: the
+// sky's filter reads it as it reads the sky's.
+const CAPTURE = 256
+const CAPTURE_LEVELS = 9
+// The faces: six views a probe is seen from, FACE_SIZE a side.
+const FACES = 6
+const FACE_SIZE = 128
+
+// A probe: its box (low, high corners), the point it sees from, the metres
+// over which it is weighed in inside its box, and whether it is placed and
+// wants capturing.
+struct Probe {
+    used: bool
+    wanted: bool
+    captured: bool
+    at: Vec3
+    low: Vec3
+    high: Vec3
+    blend: float
+}
+
+var g_probes: ptr = null              // Probe[PROBES], slot k the probe whose layer is k
+var g_image: ptr = null
+var g_memory: ptr = null
+var g_view: ptr = null                // every layer and level, sampled
+var g_sampler: ptr = null
+var g_views: ptr = null               // VkImageView[PROBES * LEVELS], layer k level j at k * LEVELS + j
+var g_framebuffers: ptr = null        // VkFramebuffer[PROBES * LEVELS]
+var g_capture = 0                     // the capture, in the texture table: all its levels
+var g_capture_image: ptr = null
+var g_capture_view: ptr = null        // its level 0, drawn into
+var g_capture_framebuffer: ptr = null
+// The colour pass that keeps what the capture held: each face's draw leaves
+// the texels of the other five as they were.
+var g_keep_pass: ptr = null
+var g_face_pass: ptr = null
+var g_filter_pass: ptr = null
+var g_started = false
+
+// --- the faces --------------------------------------------------------------------------------------------------
+
+// Face f's direction, its screen's up and right: +x, -x, +y, -y, +z, -z.
+face_front(f: int) -> Vec3 {
+    if f == 0 { return core.vec3(1.0, 0.0, 0.0) }
+    if f == 1 { return core.vec3(0.0 - 1.0, 0.0, 0.0) }
+    if f == 2 { return core.vec3(0.0, 1.0, 0.0) }
+    if f == 3 { return core.vec3(0.0, 0.0 - 1.0, 0.0) }
+    if f == 4 { return core.vec3(0.0, 0.0, 1.0) }
+    return core.vec3(0.0, 0.0, 0.0 - 1.0)
+}
+
+face_up(f: int) -> Vec3 {
+    if f == 2 { return core.vec3(0.0, 0.0, 0.0 - 1.0) }
+    if f == 3 { return core.vec3(0.0, 0.0, 1.0) }
+    return core.vec3(0.0, 1.0, 0.0)
+}
+
+// As core.mat4_look_at makes it: the direction crossed with the up.
+face_right(f: int) -> Vec3 {
+    return core.v3_normalize(core.v3_cross(face_front(f), face_up(f)))
+}
+
+// --- making -----------------------------------------------------------------------------------------------------
+
+failed(why: string) -> bool {
+    vkdevice.fail(why)
+    return false
+}
+
+// The maps: PROBES layers of LEVELS levels, drawn into and sampled.
+fn make_maps() -> bool {
+    d = vkhost.device()
+    ci = calloc(1, sizeof(VkImageCreateInfo)) as *VkImageCreateInfo
+    ci.sType = vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO
+    ci.imageType = vk.IMAGE_TYPE_2D
+    ci.format = vktargets.scene_format()
+    ci.extent.width = SIZE
+    ci.extent.height = SIZE
+    ci.extent.depth = 1
+    ci.mipLevels = LEVELS
+    ci.arrayLayers = PROBES
+    ci.samples = vk.SAMPLE_COUNT_1_BIT
+    ci.tiling = vk.IMAGE_TILING_OPTIMAL
+    ci.usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT
+    ci.sharingMode = vk.SHARING_MODE_EXCLUSIVE
+    ci.initialLayout = vk.IMAGE_LAYOUT_UNDEFINED
+    cell = calloc(1, 8)
+    r = vk.vkCreateImage(d, ci as ptr, null, cell)
+    free(ci as ptr)
+    if r != vk.SUCCESS {
+        free(cell)
+        return failed("reflection probes vkCreateImage failed")
+    }
+    g_image = (cell as ptr[])[0]
+    free(cell)
+    needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
+    vk.vkGetImageMemoryRequirements(d, g_image, needs as ptr)
+    g_memory = vkhost.allocate(needs, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    free(needs as ptr)
+    if g_memory == null { return failed("reflection probes: no memory for the maps") }
+    vk.vkBindImageMemory(d, g_image, g_memory, 0)
+    g_view = view_of(g_image, vk.IMAGE_VIEW_TYPE_2D_ARRAY, 0, LEVELS, 0, PROBES)
+    if g_view == null { return failed("reflection probes vkCreateImageView failed") }
+    // Read between levels: the roughness falls between them.
+    g_sampler = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_LINEAR,
+                               LEVELS as float, 0.0)
+    if g_sampler == null { return failed("reflection probes vkCreateSampler failed") }
+    g_views = calloc(PROBES * LEVELS, 8)
+    g_framebuffers = calloc(PROBES * LEVELS, 8)
+    k = 0
+    while k < PROBES {
+        j = 0
+        while j < LEVELS {
+            view = view_of(g_image, vk.IMAGE_VIEW_TYPE_2D, j, 1, k, 1)
+            if view == null { return failed("reflection probe level vkCreateImageView failed") }
+            (g_views as ptr[])[k * LEVELS + j] = view
+            fb = framebuffer(vktargets.hdr_pass(), view, SIZE >> j)
+            if fb == null { return failed("reflection probe level vkCreateFramebuffer failed") }
+            (g_framebuffers as ptr[])[k * LEVELS + j] = fb
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// A view of `levels` levels from `level` and `layers` layers from `layer`.
+fn view_of(image: @keep ptr, kind: int, level: int, levels: int, layer: int, layers: int) -> ptr {
+    info = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    info.image = image
+    info.viewType = kind
+    info.format = vktargets.scene_format()
+    info.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    info.subresourceRange.baseMipLevel = level
+    info.subresourceRange.levelCount = levels
+    info.subresourceRange.baseArrayLayer = layer
+    info.subresourceRange.layerCount = layers
+    cell = calloc(1, 8)
+    r = vk.vkCreateImageView(vkhost.device(), info as ptr, null, cell)
+    view = (cell as ptr[])[0]
+    free(cell)
+    free(info as ptr)
+    if r != vk.SUCCESS { return null }
+    return view
+}
+
+// A framebuffer of `pass` over `view`, `size` a side.
+fn framebuffer(pass: @keep ptr, view: @keep ptr, size: int) -> ptr {
+    views = calloc(1, 8)
+    (views as ptr[])[0] = view
+    info = calloc(1, sizeof(VkFramebufferCreateInfo)) as *VkFramebufferCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+    info.renderPass = pass
+    info.attachmentCount = 1
+    info.pAttachments = views
+    info.width = size
+    info.height = size
+    info.layers = 1
+    cell = calloc(1, 8)
+    r = vk.vkCreateFramebuffer(vkhost.device(), info as ptr, null, cell)
+    made = (cell as ptr[])[0]
+    free(cell)
+    free(info as ptr)
+    free(views)
+    if r != vk.SUCCESS { return null }
+    return made
+}
+
+// The screen passes' colour pass (ae3d.vktargets' post passes), but kept:
+// loaded from and left readable, so draws that each cover part of the
+// target add up. Compatible with the scene format's screen pass, so the
+// quoted pipelines made for that one draw in it.
+fn keep_pass() -> ptr {
+    a = calloc(1, sizeof(VkAttachmentDescription)) as *VkAttachmentDescription
+    read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    a.format = vktargets.scene_format()
+    a.samples = vk.SAMPLE_COUNT_1_BIT
+    a.loadOp = vk.ATTACHMENT_LOAD_OP_LOAD
+    a.storeOp = vk.ATTACHMENT_STORE_OP_STORE
+    a.stencilLoadOp = vk.ATTACHMENT_LOAD_OP_DONT_CARE
+    a.stencilStoreOp = vk.ATTACHMENT_STORE_OP_DONT_CARE
+    a.initialLayout = read
+    a.finalLayout = read
+    ref = calloc(1, sizeof(VkAttachmentReference)) as *VkAttachmentReference
+    ref.attachment = 0
+    ref.layout = vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    subpass = calloc(1, sizeof(VkSubpassDescription)) as *VkSubpassDescription
+    subpass.pipelineBindPoint = vk.PIPELINE_BIND_POINT_GRAPHICS
+    subpass.colorAttachmentCount = 1
+    subpass.pColorAttachments = ref as ptr
+    deps = calloc(2, sizeof(VkSubpassDependency))
+    into = deps as *VkSubpassDependency
+    into.srcSubpass = vk.SUBPASS_EXTERNAL
+    into.dstSubpass = 0
+    into.srcStageMask = vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    into.dstStageMask = vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    into.srcAccessMask = vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+    into.dstAccessMask = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+    out = (deps + sizeof(VkSubpassDependency)) as *VkSubpassDependency
+    out.srcSubpass = 0
+    out.dstSubpass = vk.SUBPASS_EXTERNAL
+    out.srcStageMask = vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    out.dstStageMask = vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT
+    out.srcAccessMask = vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+    out.dstAccessMask = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_TRANSFER_READ_BIT
+    info = calloc(1, sizeof(VkRenderPassCreateInfo)) as *VkRenderPassCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO
+    info.attachmentCount = 1
+    info.pAttachments = a as ptr
+    info.subpassCount = 1
+    info.pSubpasses = subpass as ptr
+    info.dependencyCount = 2
+    info.pDependencies = deps
+    cell = calloc(1, 8)
+    r = vk.vkCreateRenderPass(vkhost.device(), info as ptr, null, cell)
+    made = (cell as ptr[])[0]
+    free(cell)
+    free(info as ptr)
+    free(deps)
+    free(subpass as ptr)
+    free(ref as ptr)
+    free(a as ptr)
+    if r != vk.SUCCESS { return null }
+    return made
+}
+
+// Every level of every layer of `image` cleared to black and left
+// readable: a probe not yet captured reflects nothing, and its weight is
+// never asked for (uniforms lists captured probes only).
+fn blacked(commands: ptr, image: @keep ptr, levels: int, layers: int) {
+    vktexture.turn_layers(commands, image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                          vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          levels, layers)
+    colour = calloc(4, 4)
+    range = calloc(1, sizeof(VkImageSubresourceRange)) as *VkImageSubresourceRange
+    range.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    range.levelCount = levels
+    range.layerCount = layers
+    vk.vkCmdClearColorImage(commands, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colour, 1, range as ptr)
+    free(colour)
+    free(range as ptr)
+    vktexture.turn_layers(commands, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
+                          vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, levels, layers)
+}
+
+// The maps, the capture, the passes, and the sets told of the maps. False,
+// with the reason in the backend's last error, when one would not make;
+// what was made is let go of by stop.
+start() -> bool {
+    if g_started { return true }
+    g_probes = calloc(PROBES, sizeof(Probe))
+    if !make_maps() { return false }
+    format = vktargets.scene_format()
+    usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT |
+            vk.IMAGE_USAGE_TRANSFER_SRC_BIT
+    capture = vkhost.image(CAPTURE, CAPTURE, CAPTURE_LEVELS, format, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT)
+    if capture.image == null { return failed("reflection probe capture would not make") }
+    // The filter reads the capture between its mips, clamped: the gutter
+    // holds the far side of each edge.
+    sampler = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_LINEAR,
+                             CAPTURE_LEVELS as float, 0.0)
+    if sampler == null {
+        vkhost.image_free(capture)
+        return failed("reflection probe capture vkCreateSampler failed")
+    }
+    g_capture = vktexture.adopt_target(capture, sampler, CAPTURE, CAPTURE)
+    if g_capture == 0 { return false }
+    g_capture_image = capture.image
+    g_capture_view = view_of(capture.image, vk.IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1)
+    if g_capture_view == null { return failed("reflection probe capture vkCreateImageView failed") }
+    g_keep_pass = keep_pass()
+    if g_keep_pass == null { return failed("reflection probe vkCreateRenderPass failed") }
+    g_capture_framebuffer = framebuffer(g_keep_pass, g_capture_view, CAPTURE)
+    if g_capture_framebuffer == null { return failed("reflection probe capture vkCreateFramebuffer failed") }
+    z = vec3(0.0, 0.0, 0.0)
+    g_face_pass = vkquote.pass_new(skyprobe.probe_face(Texture { image: null }, z, z, z), vkspirv.PROBE_FACE_QUOTED_VERT,
+                                   vkspirv.PROBE_FACE_QUOTED_FRAG, vkspirv.PROBE_FACE_QUOTED_HASH, vktargets.hdr_pass(),
+                                   FACES) as ptr
+    if g_face_pass == null { return failed("reflection probe face pass failed") }
+    g_filter_pass = vkquote.pass_new(skyprobe.sky_filter(Texture { image: null }, CAPTURE * 1.0, 0.0),
+                                     vkspirv.SKY_FILTER_QUOTED_VERT, vkspirv.SKY_FILTER_QUOTED_FRAG,
+                                     vkspirv.SKY_FILTER_QUOTED_HASH, vktargets.hdr_pass(), LEVELS) as ptr
+    if g_filter_pass == null { return failed("reflection probe filter pass failed") }
+    commands = vkhost.once_begin()
+    blacked(commands, g_image, LEVELS, PROBES)
+    blacked(commands, g_capture_image, CAPTURE_LEVELS, 1)
+    vkhost.once_end(commands)
+    vkdesc.set_reflections(g_view, g_sampler)
+    g_started = true
+    return true
+}
+
+// Everything start made, gone; the device idle first.
+stop() {
+    d = vkhost.device()
+    if d == null { return }
+    vk.vkDeviceWaitIdle(d)
+    vkdesc.set_reflections(null, null)
+    if g_framebuffers != null {
+        k = 0
+        while k < PROBES * LEVELS {
+            fb = (g_framebuffers as ptr[])[k]
+            if fb != null { vk.vkDestroyFramebuffer(d, fb, null) }
+            view = (g_views as ptr[])[k]
+            if view != null { vk.vkDestroyImageView(d, view, null) }
+            k = k + 1
+        }
+        free(g_framebuffers)
+        free(g_views)
+    }
+    if g_sampler != null { vk.vkDestroySampler(d, g_sampler, null) }
+    if g_view != null { vk.vkDestroyImageView(d, g_view, null) }
+    if g_image != null { vk.vkDestroyImage(d, g_image, null) }
+    if g_memory != null { vk.vkFreeMemory(d, g_memory, null) }
+    if g_capture_framebuffer != null { vk.vkDestroyFramebuffer(d, g_capture_framebuffer, null) }
+    if g_capture_view != null { vk.vkDestroyImageView(d, g_capture_view, null) }
+    if g_capture != 0 { vkdesc.texture_destroy(g_capture) }
+    if g_keep_pass != null { vk.vkDestroyRenderPass(d, g_keep_pass, null) }
+    vkquote.pass_free(g_face_pass as *QuotedPass)
+    vkquote.pass_free(g_filter_pass as *QuotedPass)
+    if g_probes != null { free(g_probes) }
+    g_probes = null
+    g_framebuffers = null
+    g_views = null
+    g_sampler = null
+    g_view = null
+    g_image = null
+    g_memory = null
+    g_capture = 0
+    g_capture_image = null
+    g_capture_view = null
+    g_capture_framebuffer = null
+    g_keep_pass = null
+    g_face_pass = null
+    g_filter_pass = null
+    g_started = false
+}
+
+// --- the probes -------------------------------------------------------------------------------------------------
+
+fn smaller(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+fn larger(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+fn probe(k: int) -> *Probe { return (g_probes + k * sizeof(Probe)) as *Probe }
+
+// A probe placed: seen from `at`, reflected inside the box from `low` to
+// `high`, weighed in over the last `blend` metres inside it; captured in
+// the frames to come. Its id (1 on), or 0 when PROBES are placed already
+// or the probes are not started.
+add(at: Vec3, low: Vec3, high: Vec3, blend: float) -> int {
+    if !g_started { return 0 }
+    k = 0
+    while k < PROBES {
+        p = probe(k)
+        if !p.used {
+            p.used = true
+            p.captured = false
+            p.wanted = true
+            place(k + 1, at, low, high, blend)
+            return k + 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// A placed probe moved or its box changed: captured again from where it is.
+place(id: int, at: Vec3, low: Vec3, high: Vec3, blend: float) {
+    if !g_started || id < 1 || id > PROBES { return }
+    p = probe(id - 1)
+    if !p.used { return }
+    p.at = at
+    p.low = core.vec3(smaller(low.x, high.x), smaller(low.y, high.y), smaller(low.z, high.z))
+    p.high = core.vec3(larger(low.x, high.x), larger(low.y, high.y), larger(low.z, high.z))
+    p.blend = larger(blend, 0.0)
+    p.wanted = true
+}
+
+// A probe gone: surfaces in its box reflect what the others and the sky
+// give them.
+remove(id: int) {
+    if !g_started || id < 1 || id > PROBES { return }
+    p = probe(id - 1)
+    p.used = false
+    p.wanted = false
+    p.captured = false
+}
+
+// The scene captured again from a placed probe: after what it sees moved.
+recapture(id: int) {
+    if !g_started || id < 1 || id > PROBES { return }
+    p = probe(id - 1)
+    if p.used { p.wanted = true }
+}
+
+// The probe the next frame captures: its id, or 0 for none waiting. One a
+// frame, so placing eight is eight frames' work.
+pending() -> int {
+    if !g_started { return 0 }
+    k = 0
+    while k < PROBES {
+        p = probe(k)
+        if p.used && p.wanted { return k + 1 }
+        k = k + 1
+    }
+    return 0
+}
+
+// Where probe `id` sees from.
+pending_at(id: int) -> Vec3 {
+    if !g_started || id < 1 || id > PROBES { return core.vec3(0.0, 0.0, 0.0) }
+    return probe(id - 1).at
+}
+
+// How many probes are placed and captured: what the lit draws read.
+count() -> int {
+    if !g_started { return 0 }
+    n = 0
+    k = 0
+    while k < PROBES {
+        p = probe(k)
+        if p.used && p.captured { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The layer of the maps probe `id` is read from (its slot).
+layer_of(id: int) -> int { return id - 1 }
+
+// Probe `id`'s capture recorded into this frame, before the scene pass:
+// `faces` the texture handles of the six faces' light (int[FACES], as
+// face_front orders them), drawn from the probe's point this frame. The
+// faces laid into the capture, its mips, and each roughness level filtered
+// into the probe's layer.
+lay(id: int, faces: ptr) {
+    if !g_started || id < 1 || id > PROBES { return }
+    p = probe(id - 1)
+    if !p.used { return }
+    commands = vkframe.frame_commands()
+    shader = vkquote.shader(g_face_pass as *QuotedPass)
+    f = 0
+    while f < FACES {
+        texture = (faces as int[])[f]
+        front = face_front(f)
+        right = face_right(f)
+        up = face_up(f)
+        _f = gpu.set_vec3(shader, "front", front.x, front.y, front.z)
+        _r = gpu.set_vec3(shader, "right", right.x, right.y, right.z)
+        _u = gpu.set_vec3(shader, "up", up.x, up.y, up.z)
+        vkframe.quoted_screen_pass(g_keep_pass, g_capture_framebuffer, CAPTURE, CAPTURE, g_face_pass, f, texture)
+        f = f + 1
+    }
+    // The levels under the first remade from it, as the sky's are.
+    vktexture.turn(commands, g_capture_image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                   vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 1,
+                   CAPTURE_LEVELS - 1)
+    vktexture.turn(commands, g_capture_image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
+                   vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1)
+    vktexture.mip_chain(commands, g_capture_image, CAPTURE, CAPTURE, CAPTURE_LEVELS)
+    filter = vkquote.shader(g_filter_pass as *QuotedPass)
+    j = 0
+    while j < LEVELS {
+        size = SIZE >> j
+        // Laid out as the capture's level 0 is, whatever this level's size:
+        // the level is the capture's size halved j + 1 times, read at one
+        // coordinate as every level of the sky's is.
+        _z = gpu.set_float(filter, "level_size", size as float)
+        _g = gpu.set_float(filter, "roughness", (j as float) / ((LEVELS - 1) as float))
+        vkframe.quoted_screen_pass(vktargets.hdr_pass(), (g_framebuffers as ptr[])[(id - 1) * LEVELS + j], size, size,
+                                   g_filter_pass, j, g_capture)
+        j = j + 1
+    }
+    p.wanted = false
+    p.captured = true
+}
+
+// The captured probes into the current program's block, smallest box
+// first (scene_reflection lays each over those after it, as UE5 sorts its
+// captures): where each sees from and its blend, its box's low corner and
+// its layer, its high corner.
+uniforms() {
+    n = count()
+    vkdesc.set_int(vkscene.OFF_REFLECTIONCOUNT, n)
+    if n == 0 { return }
+    taken = calloc(PROBES, 4)
+    slot = 0
+    while slot < n {
+        best = 0 - 1
+        best_volume = 0.0
+        k = 0
+        while k < PROBES {
+            p = probe(k)
+            if p.used && p.captured && (taken as int[])[k] == 0 {
+                size = core.v3_sub(p.high, p.low)
+                volume = size.x * size.y * size.z
+                if best < 0 || volume < best_volume {
+                    best = k
+                    best_volume = volume
+                }
+            }
+            k = k + 1
+        }
+        (taken as int[])[best] = 1
+        p = probe(best)
+        at = vkscene.OFF_REFLECTIONAT + slot * 16
+        vkdesc.set_vec3(at, p.at.x, p.at.y, p.at.z)
+        vkdesc.set_float(at + 12, p.blend)
+        low = vkscene.OFF_REFLECTIONLOW + slot * 16
+        vkdesc.set_vec3(low, p.low.x, p.low.y, p.low.z)
+        vkdesc.set_float(low + 12, best as float)
+        high = vkscene.OFF_REFLECTIONHIGH + slot * 16
+        vkdesc.set_vec3(high, p.high.x, p.high.y, p.high.z)
+        vkdesc.set_float(high + 12, 0.0)
+        slot = slot + 1
+    }
+    free(taken)
+}
