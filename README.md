@@ -76,6 +76,7 @@ ae3d draws with Vulkan or OpenGL behind one scene API, simulates with a physics 
 - Creatures ([docs](docs/creatures.md)): flocks of birds, herds and schools steered by Reynolds' behaviours and animated without a skeleton (wings that flap and bank, heads that graze, legs that swing), a few instanced draws for hundreds, three thousand stepped in 4 to 6.5 ms on a Chromebook core, the same from a seed.
 - Particles on the GPU ([docs](docs/gpu-particles.md)): the engine's emitters with `gpu(true)`, hundreds of thousands born, moved and drawn by kernels on the Vulkan device each frame, and the same kernels natively on the CPU under OpenGL: shapes, curl-noise turbulence, the world's wind and pushers, attractors, bounces, curves and a far-first sort, the same particles from a seed on both.
 - Wakes ([docs](docs/wakes.md)) and ribbons ([docs](docs/ribbons.md)): boats, ducks and splashes stirring a pond's ripples, with a Kelvin V that follows the track; footpaths and fading wheel tracks laid on the ground.
+- Recording a clip ([docs](docs/recording.md)): `record.start` or `AE3D_RECORD`, the world stepped by exactly 1 / fps however long a frame takes to draw, a numbered PNG for every frame of the span and the mix of every voice beside them in `audio.wav`, sample-locked to the frames and rendered headless, so a hidden run records a trailer's clip in silence.
 - The game's clock ([docs](docs/time.md)): pause, slow motion and fast forward, bullet time eased in and out, a single fixed step while paused; the world on the game's seconds, the input, menus, sound and a photo-mode camera on the real ones, the frames to the pixel what they were at full speed.
 
 **Sound** ([docs](docs/audio.md))
@@ -267,6 +268,7 @@ docs/         the documentation, docs/images/ its pictures
 [Wakes](docs/wakes.md) ·
 [Ribbons](docs/ribbons.md) ·
 [The game's clock](docs/time.md) ·
+[Recording a clip](docs/recording.md) ·
 [Taps shorter than a frame](docs/input-latching.md) ·
 [Settings](docs/settings.md) ·
 [Graphics quality](docs/quality.md) ·

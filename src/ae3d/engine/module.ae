@@ -84,6 +84,7 @@ exports (
     engine_set_skybox, engine_set_sky, engine_sky_path, engine_set_clear_color, engine_draw_calls, engine_set_clouds, engine_clouds, engine_cloud_wind, engine_set_wind, engine_set_cloud_shadows, engine_wind_strength, engine_wind_gustiness, engine_wind_direction, engine_set_sky_overcast, engine_sky_overcast, engine_sky_overcast_color, engine_set_ssao, engine_set_anisotropy, engine_anisotropy, engine_set_shadow_resolution, engine_set_ground_bounce, engine_haze_slot, engine_set_haze, engine_free_haze, HAZE_SLOTS, engine_set_capture_channel, engine_set_wetness, engine_wetness, engine_set_taa, engine_taa, engine_set_dlss, engine_dlss, engine_ray_query, engine_set_ray_shadows, engine_ray_shadows, engine_set_gi, engine_gi, engine_set_sun_size, engine_sun_size, engine_set_ray_occlusion, engine_ray_occlusion, engine_set_lamp_size, engine_set_ray_budget, engine_ray_figures, engine_set_ray_skinned, engine_ray_skinned, engine_map_drawn, engine_ray_reach, engine_set_eye_adaptation, engine_eye_adaptation, engine_set_eye_metering, engine_eye_metering, engine_set_eye_strength, engine_set_exposure, engine_exposure, engine_frame_exposure, engine_set_ssr, engine_load_texture,
     engine_set_time_of_day, engine_time_of_day,
     engine_delta_time, engine_real_delta_time, engine_clock, engine_frame_count, engine_fps, engine_set_frame_limit,
+    engine_record_start, engine_record_span, engine_record_stop, engine_recording, engine_record_fps, engine_record_live, engine_record_now, engine_record_dir, engine_record_written,
     engine_render_ms, engine_render_frames,
     engine_set_debug, engine_set_frustum_culling, engine_set_face_culling,
     engine_add_animation, engine_animations,
@@ -460,6 +461,22 @@ struct Engine {
     tick: float
     clock: float
     hold_at: int
+    // A clip being recorded (engine_record_start, AE3D_RECORD, #1507): the
+    // directory its frames go to, its rate, the span of engine frames it
+    // writes (from, and up to `rec_to`, 0 for until stopped), the tick it
+    // replaced, how many frames it has written, whether it is armed, and
+    // whether this frame is one it writes (`rec_now`) or at least steps
+    // (`rec_live`: armed and not held).
+    rec_dir: string
+    rec_fps: int
+    rec_from: int
+    rec_to: int
+    rec_tick_was: float
+    rec_written: int
+    rec_frames: int
+    rec_on: bool
+    rec_now: bool
+    rec_live: bool
     // Frame pacing under vsync (#1428, ae3d.pacing): the pacer the loop's
     // deltas go through, and whether a game turned it off
     // (engine_set_frame_pacing, AE3D_FRAME_PACING=0).
@@ -1381,6 +1398,7 @@ settings_defaults(e: *Engine) {
     e.grade_b = 0
     e.grade_t = 0.0
     e.env_path = ""
+    e.rec_dir = ""
     e.env_intensity = 1.0
     e.env_yaw = 0.0
     e.overcast_color = core.vec3(0.5, 0.5, 0.5)
@@ -1464,6 +1482,7 @@ engine_new_with(api: int) -> *Engine {
     e.first_mouse = true
     e.frame_limit = frame_limit_from_env()
     e.tick = tick
+    record_from_env(e)
     e.hold_at = core.env_int("AE3D_HOLD", 0)
     e.perf_on = core.env_int("AE3D_PERF", 0) == 1
     profile_from_env()
@@ -1555,6 +1574,13 @@ engine_update(e: *Engine, delta: float) {
     overlay_screen(e)
     menu.process(e.menus as *MenuStack, e.input as *Input, e.overlay as *Hud)
     menu.advance(e.menus as *MenuStack, delta)
+    // Recording (#1507): stepped by the recorder's 1 / fps whatever the
+    // owner's frame took, and its sound rendered by ae3d.audio's late
+    // update; the owner draws, so writes the frames itself.
+    if e.rec_on { delta = e.tick }
+    e.rec_live = e.rec_on
+    e.rec_now = e.rec_live && e.frame_count >= e.rec_from && (e.rec_to <= 0 || e.frame_count < e.rec_to)
+    if e.rec_now { e.rec_frames = e.rec_frames + 1 }
     // The owner's seconds are real; the game's clock gives the world its own.
     real = delta
     delta = game_seconds_for(e, real)
@@ -1579,6 +1605,7 @@ engine_update(e: *Engine, delta: float) {
     core.pushers_advance(delta)
     menu.draw(e.menus as *MenuStack, e.overlay as *Hud)
     e.frame_count = e.frame_count + 1
+    if e.rec_on && e.rec_to > 0 && e.frame_count >= e.rec_to { engine_record_stop(e) }
     profiler.frame_end()
 }
 
@@ -1738,6 +1765,152 @@ write_snapshot(e: *Engine) {
 
 engine_set_frame_limit(e: *Engine, frames: int) {
     e.frame_limit = frames
+}
+
+// --- recording a clip (#1507) ---------------------------------------------
+//
+// A clip for a trailer or a devlog, as Unreal's Movie Render Queue and
+// Unity's Recorder take one: from engine_record_start (or AE3D_RECORD) every
+// frame advances the world by exactly 1 / fps however long it takes to draw,
+// and each frame of the span is written to the directory as
+// frame_00000.png, frame_00001.png, ... (the swapchain's image, as
+// AE3D_SNAPSHOT takes it). The sound is ae3d.audio's: on a headless mix
+// (AE3D_RECORD opens one) it renders each stepped frame's share of samples,
+// frame n of the clip the samples n * rate / fps to (n + 1) * rate / fps,
+// and writes the clip's to audio.wav beside the frames; nothing plays aloud.
+// Encoding stays outside: ffmpeg -framerate 60 -i frame_%05d.png -i
+// audio.wav makes the movie.
+//
+//   engine.engine_record_start(e, "clips/strike", 60)   // or record.start
+//   engine.engine_record_span(e, 60, 120)               // frames 60 up to 120
+//   ...
+//   engine.engine_record_stop(e)
+//
+// AE3D_RECORD=<dir> arms it from the first frame, AE3D_RECORD_FPS its rate
+// (AE3D_TICK's, else 60), AE3D_RECORD_FROM and AE3D_RECORD_TO the span, in
+// frames or in seconds with an s ("2.5s"), TO not included.
+
+// Arms the recorder: frames to `dir` (made if missing) at `fps`, stepping
+// the world by 1 / fps from this frame on. The span is every frame from
+// now until engine_record_stop unless engine_record_span narrows it. False,
+// recording nothing, for no directory, no rate, or one it cannot make.
+engine_record_start(e: *Engine, dir: string, fps: int) -> bool {
+    if e == null || dir == "" || fps <= 0 { return false }
+    if e.rec_on { engine_record_stop(e) }
+    if !fs.dir_exists(dir) { fs.fs_mkdir_p_raw(dir) }
+    if !fs.dir_exists(dir) {
+        println("ae3d: could not make the recording's directory ${dir}")
+        return false
+    }
+    e.rec_dir = dir
+    e.rec_fps = fps
+    e.rec_from = 0
+    e.rec_to = 0
+    e.rec_written = 0
+    e.rec_frames = 0
+    e.rec_tick_was = e.tick
+    e.tick = 1.0 / (fps as float)
+    e.rec_on = true
+    return true
+}
+
+// The engine frames the armed recorder writes: from `from`, up to `to`
+// (not included; 0 until it is stopped). Reaching `to` stops it.
+engine_record_span(e: *Engine, from: int, to: int) {
+    if e == null { return }
+    e.rec_from = from
+    e.rec_to = to
+}
+
+// Stops the recorder: its clock given back (the tick it replaced, or the
+// wall's), and ae3d.audio's audio.wav closed on its next frame.
+engine_record_stop(e: *Engine) {
+    if e == null || !e.rec_on { return }
+    e.rec_on = false
+    e.rec_now = false
+    e.rec_live = false
+    e.tick = e.rec_tick_was
+    if e.rec_written == e.rec_frames {
+        println("ae3d: recorded ${e.rec_frames} frames at ${e.rec_fps} fps to ${e.rec_dir}")
+    } else {
+        println("ae3d: recorded ${e.rec_frames} frames at ${e.rec_fps} fps to ${e.rec_dir} (${e.rec_written} of them drawn here; an owner's loop writes its own)")
+    }
+}
+
+// Whether the recorder is armed.
+engine_recording(e: *Engine) -> bool { return e != null && e.rec_on }
+
+// The armed recorder's rate, frames a second; 0 when none is armed.
+engine_record_fps(e: *Engine) -> int {
+    if e == null || !e.rec_on { return 0 }
+    return e.rec_fps
+}
+
+// Whether this frame steps the armed recorder's clock (armed and not held):
+// what ae3d.audio renders a frame's samples on.
+engine_record_live(e: *Engine) -> bool { return e != null && e.rec_live }
+
+// Whether this frame is one the recorder writes.
+engine_record_now(e: *Engine) -> bool { return e != null && e.rec_now }
+
+// The directory the recorder writes to ("" before any start).
+engine_record_dir(e: *Engine) -> string {
+    if e == null { return "" }
+    return e.rec_dir
+}
+
+// The frames the recorder has written since it was started.
+engine_record_written(e: *Engine) -> int {
+    if e == null { return 0 }
+    return e.rec_written
+}
+
+// AE3D_RECORD=<dir>: armed from the first frame (engine_record_start), at
+// AE3D_RECORD_FPS, AE3D_TICK's rate, or 60, over AE3D_RECORD_FROM to
+// AE3D_RECORD_TO.
+record_from_env(e: *Engine) {
+    dir = core.text(os.getenv("AE3D_RECORD"))
+    if dir == "" { return }
+    fps = core.env_int("AE3D_RECORD_FPS", 0)
+    if fps <= 0 { fps = core.env_int("AE3D_TICK", 0) }
+    if fps <= 0 { fps = 60 }
+    if !engine_record_start(e, dir, fps) { return }
+    engine_record_span(e, record_frame_of(core.text(os.getenv("AE3D_RECORD_FROM")), fps), record_frame_of(core.text(os.getenv("AE3D_RECORD_TO")), fps))
+}
+
+// A span's end as a frame: a whole number of frames, or seconds with an s
+// ("2.5s", at `fps`); 0 for none.
+record_frame_of(text: string, fps: int) -> int {
+    n = string.length(text)
+    if n == 0 { return 0 }
+    if string.substring(text, n - 1, n) == "s" {
+        seconds, bad = string.to_float(string.substring(text, 0, n - 1))
+        if bad != "" { println("ae3d: ${text} is not a time in seconds; 0") }
+        return (seconds * (fps as float) + 0.5) as int
+    }
+    frames, bad_frames = string.to_int(text)
+    if bad_frames != "" { println("ae3d: ${text} is not a frame number; 0") }
+    return frames
+}
+
+// The recorded frame's number, five digits (frame_00042.png).
+record_frame_path(dir: string, index: int) -> string {
+    num = "${index}"
+    while string.length(num) < 5 { num = "0${num}" }
+    return "${dir}/frame_${num}.png"
+}
+
+// This frame to the clip, taken where a snapshot is (before the swap).
+write_record_frame(e: *Engine) {
+    path = record_frame_path(e.rec_dir, e.rec_written)
+    ok = false
+    if e.api == platform.API_VULKAN {
+        ok = vulkan.snapshot(path)
+    } else {
+        ok = gl.snapshot(path, platform.window_fb_width(e.window), platform.window_fb_height(e.window))
+    }
+    if !ok { println("ae3d: could not write the recorded frame ${path}") }
+    e.rec_written = e.rec_written + 1
 }
 
 // Binds a player to a model and takes ownership of the player. The clip is not
@@ -5695,8 +5868,10 @@ engine_loop(e: *Engine) {
         // written on -- the last, or the last N of a burst; an agent capture
         // arms whenever one is waiting.
         shot_frame = e.frame_limit > 0 && e.frame_count + 1 > e.frame_limit - snapshot_burst(e)
+        e.rec_live = e.rec_on && !held
+        e.rec_now = e.rec_live && e.frame_count >= e.rec_from && (e.rec_to <= 0 || e.frame_count < e.rec_to)
         if e.api == platform.API_VULKAN {
-            want_shot = shot_frame && snapshot_path(e) != ""
+            want_shot = (shot_frame && snapshot_path(e) != "") || e.rec_now
             want_read = e.agent_on && (agent_wants_capture(e) || agent_wants_snapshot(e))
             if want_shot || want_read {
                 if !vulkan.request_capture() { println("ae3d: Vulkan would not arm a capture") }
@@ -5732,6 +5907,10 @@ engine_loop(e: *Engine) {
         if e.frame_limit > 0 && e.frame_count + 1 > e.frame_limit - snapshot_burst(e) {
             write_snapshot(e)
         }
+        if e.rec_now {
+            write_record_frame(e)
+            e.rec_frames = e.rec_frames + 1
+        }
         if e.agent_on {
             service_agent_capture(e)
             service_agent_snapshot(e)
@@ -5744,6 +5923,9 @@ engine_loop(e: *Engine) {
         // script saw).
         if e.agent_on { ae3d_console_frame(e.frame_count) }
         if !held { e.frame_count = e.frame_count + 1 }
+        // A span recorded to its end (AE3D_RECORD_TO, engine_record_span):
+        // stopped, the clock given back to what it was.
+        if e.rec_on && e.rec_to > 0 && e.frame_count >= e.rec_to { engine_record_stop(e) }
         // The frame asked to be held at, reached: held as a frame.pause
         // would hold it, before the channel is asked anything this frame.
         if e.agent_on && !held && e.hold_at > 0 && e.frame_count == e.hold_at {
