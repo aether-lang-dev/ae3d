@@ -20,12 +20,31 @@ struct ae_taa_frag_out {
     float4 FragColor [[color(0)]];
 };
 
+static float3 ae3d_shaders_taa_to_ycocg(float3 c) {
+    return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25)));
+}
+
 static float3 ae3d_shaders_taa_fold(float3 c, float exposure) {
     return c / (1.0 + dot(c * exposure, float3(0.2126, 0.7152, 0.0722)));
 }
 
+static float3 ae3d_shaders_taa_clip_toward(float3 p, float3 low, float3 high) {
+    float3 middle = (low + high) * 0.5;
+    float3 half_ = max((high - low) * 0.5, float3(0.00001, 0.00001, 0.00001));
+    float3 off = p - middle;
+    float out_ = max(abs(off.x) / half_.x, max(abs(off.y) / half_.y, abs(off.z) / half_.z));
+    if (out_ > 1.0) {
+        return middle + off * (1.0 / out_);
+    }
+    return p;
+}
+
 static float3 ae3d_shaders_taa_unfold(float3 c, float exposure) {
     return c / max(1.0 - dot(c * exposure, float3(0.2126, 0.7152, 0.0722)), 0.0001);
+}
+
+static float3 ae3d_shaders_taa_from_ycocg(float3 c) {
+    return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
 fragment ae_taa_frag_out ae_taa_fragment(
@@ -50,26 +69,33 @@ fragment ae_taa_frag_out ae_taa_fragment(
         ae_out.FragColor = float4(current, 1.0);
         return ae_out;
     }
-    float3 past = ae3d_shaders_taa_fold(history.sample(ae_smp_history, prev_uv).rgb, exposure);
-    float3 now = ae3d_shaders_taa_fold(current, exposure);
+    float3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(history.sample(ae_smp_history, prev_uv).rgb, exposure));
+    float3 now = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(current, exposure));
     float3 low = now;
     float3 high = now;
+    float3 sum = now;
+    float3 squares = now * now;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
         while (x <= 1.0) {
             if (x != 0.0 || y != 0.0) {
-                float3 c = ae3d_shaders_taa_fold(screen.sample(ae_smp_screen, (uv + float2(x, y) * px)).rgb, exposure);
+                float3 c = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(screen.sample(ae_smp_screen, (uv + float2(x, y) * px)).rgb, exposure));
                 low = min(low, c);
                 high = max(high, c);
+                sum = sum + c;
+                squares = squares + c * c;
             }
             x = x + 1.0;
         }
         y = y + 1.0;
     }
-    past = clamp(past, low, high);
+    float3 mean = sum * (1.0 / 9.0);
+    float3 spread = max(squares * (1.0 / 9.0) - mean * mean, float3(0.0, 0.0, 0.0));
+    float3 sigma = float3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
+    past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
     float travel = length((prev_uv - uv) * screen_size);
     float weight = clamp(blend + travel * 0.02, blend, 1.0);
-    ae_out.FragColor = float4(ae3d_shaders_taa_unfold(mix(past, now, weight), exposure), 1.0);
+    ae_out.FragColor = float4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), 1.0);
     return ae_out;
 }

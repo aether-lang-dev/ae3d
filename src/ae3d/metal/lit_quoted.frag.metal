@@ -1369,7 +1369,11 @@ static DecalSurface ae3d_shaders_lit_lay_decals(float3 dpdx, float3 dpdy, float3
         if (cover <= 0.0) {
             continue;
         }
-        laid_albedo = mix(laid_albedo, picture.rgb, cover);
+        if (de.w > 0.5) {
+            laid_albedo = laid_albedo * mix(float3(1.0), picture.rgb, cover);
+        } else {
+            laid_albedo = mix(laid_albedo, picture.rgb, cover);
+        }
         if (dy.w >= 0.0) {
             float3 bump = decal_maps.sample(ae_smp_decal_maps, uv, uint(rint(dy.w)), gradient2d(uv_dx, uv_dy)).xyz * 2.0 - float3(1.0);
             laid_normal = normalize(laid_normal + (normalize(dx.xyz) * bump.x + normalize(dz.xyz) * bump.y) * cover);

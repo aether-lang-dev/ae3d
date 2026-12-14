@@ -1945,6 +1945,12 @@ a racing line. A decal is a box in the world (`ae3d.decals`):
   its up and gone past `end` (60 to 80 by default), so a decal laid on a
   floor does not smear down the sides of a step. It also fades over the
   last tenth of its box's depth.
+- `set_blend(d, mode)`: `BLEND_COVER` (the default) lays the picture
+  over the surface, its alpha the share, as paint or a sticker;
+  `BLEND_MULTIPLY` darkens the surface's own colour by it,
+  `surface * mix(1, picture, alpha)`, as a stain, wet earth, oil or tyre
+  rubber, so the grain and stripes under it still show and a white
+  picture changes nothing (#1454).
 - `engine_add_decal(e, d)` lays it, over the decals added before it;
   `engine_remove_decal` takes it off. The decal stays the caller's, and a
   change to it shows from the next frame.
@@ -1958,7 +1964,7 @@ decal's colour, normal and roughness become the surface's, so it is lit,
 shadowed, fogged and reflected as the surface is, with no second pass, no
 sorting and no depth fighting. Its records (five vec4s each: centre and
 radius, then each axis over its half size with its layers, opacity, the
-fade's cosines and roughness) and its cells' lists ride in the lamps'
+fade's cosines, roughness and blend) and its cells' lists ride in the lamps'
 storage buffers after the lamps' own (`decalBase`, `decalWords`), so
 decals bind nothing more than their pictures: one sRGB array at binding 9
 of the camera set, a layer a picture however many decals use it, normal
@@ -1971,6 +1977,8 @@ only when a picture is added.
 - a decal colouring the surface inside its box and leaving what is outside
   as it was;
 - half opacity between the surface and the picture;
+- a multiplied stain darkening the surface toward its colour, darker
+  than the same picture covering, and a white stain changing little;
 - a later decal over an earlier one;
 - the angle fade (turned 50 degrees it lays its picture, 85 none);
 - a normal map turning the surface toward the sun;
