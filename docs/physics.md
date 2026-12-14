@@ -515,6 +515,25 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
   acceleration is 1.91 m/s² rms against 2.04 from a pitch-plane car (heave,
   pitch and two unsprung masses) integrated beside it; a restored car steps
   on to the bit. Without it, `test_vehicle` reads the same to the digit.
+- **The air it moves through** (#1328): `set_air_velocity(v, velocity)`,
+  the air's velocity at the car (world space, m/s; zero, still air, by
+  default), and `set_clean_air(v, downforce_share, drag_share)`, the
+  shares of its downforce and drag it keeps in that air (each 0 to 1; 1,
+  clean air, by default). The aero takes q = 1/2 rho u^2 from u, the
+  car's velocity less the air's along its heading, so a head wind of w
+  m/s gives the drag and downforce of w m/s more speed, and a tow behind
+  another car less. The shares take what a wake's turbulence costs beyond
+  its slower air: a wing in dirty air loses more downforce than q says.
+  The side component of the air loads nothing (no yaw aero). The radiator's
+  ram air is the same u. A steady wind, a gust and a wake are all these two
+  inputs, set by the game each step. The wake model itself (the air and
+  turbulence behind and beside a car) is the game's, as rFactor 2 and
+  Assetto Corsa reduce the air speed the aero sees and UE5's Chaos
+  vehicles take a settable wind. Both are in `save` and `restore`. With
+  the defaults the car steps as before to the bit; `test_vehicle` checks
+  that a head wind of w gives the still air's drag and downforce at w more
+  speed, and that keeping 0.7 of the drag the car settles at the power
+  balance for 0.7 of the drag area, within 1.5%.
 
 ### Damage (#1260)
 
