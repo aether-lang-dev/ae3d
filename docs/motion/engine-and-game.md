@@ -13,7 +13,7 @@ The engine gives generic ways to animate a figure, hold things, take blows and g
 
 | | the engine | the game |
 |---|---|---|
-| takes | reading, retargeting, contacts, root motion, compression; the gaits' roles (`character.gaits`) | which captures and files its people use; a style's own stop or start (`gaits_set`, `gaits_add_stop`) |
+| takes | reading, retargeting, contacts, root motion, compression; the gaits' roles (`character.gaits`) | which captures and files its people use; a style's own stop or start (`gaits_set`, `gaits_add_stop`); gaits faster than its run (`gaits_add_fast`) |
 | locomotion | the mover's springs, distance-matched starts and stops, the 2D blend, turning on the spot, feet on any ground | the velocity and facing each frame (`character.move`), where to go (`character.use`), how fast |
 | the graph | states, blends, transitions, layers, aims, matching, graph files | the graph file, its parameters, its triggers (`animator.set_float`, `trigger`) |
 | looking and aiming | the turn shared over head and spine within limits, the aim offset, hands on grips | what to look at and aim at, and when (`character.look`, `aim`) |
