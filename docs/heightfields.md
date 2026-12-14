@@ -71,17 +71,18 @@ the heights as quantised, so `heightfield_at`, `heightfield_height`,
 `field_height_range(low, high)` quantise alike, so their shared edge meets
 exactly.
 
-## A known limit: rays along a grid line
+## Rays through a grid point
 
-aephysics's ray-triangle test (`mesh.intersect_ray_triangle`, Box3D's
-edge-midpoint form) is not watertight: a ray lying exactly in the vertical
-plane of a grid line -- along a row at a z that is a whole number of cells,
-say -- can pass between the two triangles sharing that line and miss the
-field. A triangle mesh of the same ground misses the same rays (700 of
-4,000 rays swept along a row line and a column line, either way); a ray a
-fraction of a millimetre off the line hits. It is aephysics's, for meshes
-and fields alike, and is reported there; the suite's rays start off the
-lines.
+Four cells' triangles meet at each inner grid point. Before aephysics#334,
+aephysics's ray-triangle test (Box3D's edge-midpoint form) was not
+watertight, and its height field's cell walk could step past the cell whose
+triangle owned a vertex, so a ray passing exactly through a grid point could
+slip between the triangles there, on meshes and fields alike. Rays exactly
+along a grid line, not through a point, always hit. aephysics now uses the
+watertight test of Woop, Benthin and Wald and walks a ray as a box a
+millionth of a cell wide; the aephysics ae3d pins has both, and
+`test_heightfield` casts rays through every inner grid point, straight down
+and slanted, and requires every one to hit.
 
 ## The API
 
