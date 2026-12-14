@@ -1,0 +1,197 @@
+// The temporal pass keeps the frame's detail (#1503): its history read with
+// Catmull-Rom's cubic, and a sharpen after it at the frame's own size.
+//
+// A grid of small cubes, alternately light and dark, seen at a slant on
+// Vulkan: edges at every distance. Detail is the frame's mean luma gradient
+// (each pixel against its right and lower neighbours), as tools/shimmer
+// measures it.
+//
+//   - held still, the temporal pass keeps most of the plain frame's detail
+//     (the jitter's own softening is what remains);
+//   - panning, it keeps nearly all of what the same view held still has:
+//     each frame reads the history between texels, and the cubic does not
+//     blur it as one bilinear tap did;
+//   - sharpened at 0.5, the still frame has more detail than without, and
+//     no more than the plain frame's and a fifth;
+//   - and the sharpen does not feed back: the still frame sharpened is the
+//     same at 16 frames and at 32.
+import std.mem
+import ae3d.core
+import ae3d.vulkan
+import ae3d.loader
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, bytes: int) -> ptr
+extern exit(code: int)
+
+const WIDTH = 320
+const HEIGHT = 240
+const SIDE = 15
+const SETTLE = 16
+// The pans: this far sideways a frame (3.6 and 9 m/s at 60 frames a
+// second), for PAN frames.
+const PAN_STEP = 0.06
+const FAST_STEP = 0.15
+const PAN = 20
+// The share of the still view's detail a pan keeps. Read with one bilinear
+// tap, the history kept 0.974 at both speeds; with the cubic, 0.986 and
+// 0.984 (RTX 4070 Ti).
+const KEPT = 0.98
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+luma(pixels: ptr, i: int) -> int {
+    return mem.get_byte(pixels, i * 4) + mem.get_byte(pixels, i * 4 + 1) + mem.get_byte(pixels, i * 4 + 2)
+}
+
+// The mean luma gradient of the frame just drawn.
+detail(backend: *Backend) -> float {
+    pixels = core.backend_frame_pixels(backend)
+    sum = 0
+    n = 0
+    y = 0
+    while y < HEIGHT - 1 {
+        x = 0
+        while x < WIDTH - 1 {
+            i = y * WIDTH + x
+            l = luma(pixels, i)
+            dx = luma(pixels, i + 1) - l
+            dy = luma(pixels, i + WIDTH) - l
+            if dx < 0 { dx = 0 - dx }
+            if dy < 0 { dy = 0 - dy }
+            sum = sum + dx + dy
+            n = n + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return (sum as float) / (n as float)
+}
+
+place(cam: *Camera, x: float) {
+    core.camera_set_position(cam, core.vec3(x, 5.0, 12.0))
+    core.camera_look_at(cam, core.vec3(x, 0.0, 0.0 - 2.0))
+}
+
+// `frames` frames from `cam` where it stands, the last's detail.
+held(backend: *Backend, cam: *Camera, light: *Light, frames: int) -> float {
+    k = 0
+    while k < frames {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    return detail(backend)
+}
+
+// Panned to `end` from PAN frames back at `step` a frame, the history
+// filled where it began and on the way: the last frame's detail.
+pan_to(r: *VKRenderer, backend: *Backend, cam: *Camera, light: *Light, step: float, end: float) -> float {
+    vulkan.renderer_set_taa(r, false)
+    vulkan.renderer_set_taa(r, true)
+    start = end - step * (PAN as float)
+    place(cam, start)
+    _settled = held(backend, cam, light, SETTLE)
+    i = 1
+    while i <= PAN {
+        place(cam, start + step * (i as float))
+        core.backend_render(backend, cam, light)
+        i = i + 1
+    }
+    return detail(backend)
+}
+
+main() {
+    println("taa_detail: the temporal pass keeps the frame's detail (#1503)")
+    if !vulkan.available() {
+        println("taa_detail: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("taa_detail: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    core.backend_set_clear_color(&pass, 0.1, 0.1, 0.12)
+    cubes = calloc(SIDE * SIDE, 8)
+    k = 0
+    while k < SIDE * SIDE {
+        c = loader.cube(1.0)
+        core.model_set_scale(c, 0.45, 0.3, 0.45)
+        core.model_set_position(c, ((k % SIDE) - SIDE / 2) as float, 0.15, 0.0 - ((k / SIDE) as float) * 1.0 + 4.0)
+        if (k + k / SIDE) % 2 == 0 {
+            core.model_matte(c, 0.9, 0.85, 0.7)
+        } else {
+            core.model_matte(c, 0.15, 0.2, 0.3)
+        }
+        core.backend_add_model(&pass, c)
+        (cubes as ptr[])[k] = c as ptr
+        k = k + 1
+    }
+    cam = core.camera_new(WIDTH, HEIGHT)
+    light = core.light_sun(core.vec3(0.4, 1.0, 0.3))
+    end = PAN_STEP * (PAN as float)
+
+    // Plain, at the pan's end.
+    place(cam, end)
+    plain = held(&pass, cam, light, 3)
+
+    // The temporal pass held still there, then sharpened.
+    vulkan.renderer_set_taa(r, true)
+    still = held(&pass, cam, light, SETTLE)
+    vulkan.renderer_set_taa_sharpness(r, 0.5)
+    sharp = held(&pass, cam, light, SETTLE)
+    sharp_later = held(&pass, cam, light, SETTLE)
+    read_back = vulkan.renderer_taa_sharpness(r)
+    vulkan.renderer_set_taa_sharpness(r, 0.0)
+
+    panned = pan_to(r, &pass, cam, light, PAN_STEP, end)
+    fast_end = FAST_STEP * (PAN as float)
+    place(cam, fast_end)
+    fast_still = held(&pass, cam, light, SETTLE)
+    fast = pan_to(r, &pass, cam, light, FAST_STEP, fast_end)
+
+    println("  detail: plain ${plain}; temporal held still ${still} (${still / plain} of plain); panning ${PAN_STEP * 60.0} m/s ${panned} (${panned / still} of still)")
+    println("  panning ${FAST_STEP * 60.0} m/s: ${fast} against ${fast_still} held still (${fast / fast_still})")
+    println("  sharpened at 0.5: ${sharp} (${sharp / plain} of plain), ${sharp_later} 16 frames on")
+    check("the sharpness reads back", read_back == 0.5)
+    check("held still, the temporal pass keeps most of the plain frame's detail (${still / plain})", still > plain * 0.75)
+    check("panning, it keeps nearly all the still view's (${panned / still} at ${PAN_STEP * 60.0} m/s, ${fast / fast_still} at ${FAST_STEP * 60.0})",
+          panned > still * KEPT && fast > fast_still * KEPT)
+    check("sharpened, the still frame has more detail than without, no more than the plain frame's and a fifth",
+          sharp > still * 1.03 && sharp < plain * 1.2)
+    diff = sharp_later - sharp
+    if diff < 0.0 { diff = 0.0 - diff }
+    check("and the sharpen does not feed back: the same detail 16 frames on (${sharp_later} against ${sharp})", diff < sharp * 0.01)
+
+    vulkan.renderer_set_taa(r, false)
+    k = 0
+    while k < SIDE * SIDE {
+        c = (cubes as ptr[])[k] as *Model
+        core.backend_remove_model(&pass, c)
+        core.model_free(c)
+        k = k + 1
+    }
+    free(cubes)
+    core.camera_free(cam)
+    core.light_free(light)
+    core.backend_cleanup(&pass)
+    vulkan.renderer_free(r)
+    if failures == 0 {
+        println("taa_detail: all checks passed")
+    } else {
+        println("taa_detail: ${failures} failure(s)")
+        exit(1)
+    }
+}
