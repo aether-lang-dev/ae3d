@@ -340,12 +340,12 @@ static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std14
 
 struct WorldBlock {
     WorldState world;
-    char ae_pad0[32];
+    char ae_pad0[48];
     Presses presses;
 };
-static_assert(sizeof(WorldBlock) == 2528, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 2544, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
-static_assert(__builtin_offsetof(WorldBlock, presses) == 1488, "WorldBlock.presses: std140");
+static_assert(__builtin_offsetof(WorldBlock, presses) == 1504, "WorldBlock.presses: std140");
 
 struct ae_lit_depth_vertex_in {
     float3 inPosition [[attribute(0)]];

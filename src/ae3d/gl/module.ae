@@ -1474,6 +1474,7 @@ gl_update_instances(inst: ptr, matrix_vbo: int, capacity_bytes: int) -> int {
         needed = count * MATRIX_BYTES
     }
     if data == null { return capacity_bytes }
+    core.instance_upload_add(needed)
     glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, matrix_vbo as uint32)
     if needed > capacity_bytes {
         grown = needed + needed / 2
@@ -1493,6 +1494,7 @@ gl_update_instance_colors(inst: ptr, color_vbo: int) {
     colors = geometry.inst_color_data(inst)
     count = geometry.inst_count(inst)
     if count <= 0 || color_vbo == 0 || colors == null || geometry.inst_has_colors(inst) == 0 { return }
+    core.instance_upload_add(count * COLOR_BYTES)
     buffer_data(glapi.ARRAY_BUFFER, color_vbo, count * COLOR_BYTES, colors, glapi.DYNAMIC_DRAW)
 }
 
@@ -1504,6 +1506,7 @@ gl_update_instance_phases(inst: ptr, phase_vbo: int) {
     phases = geometry.inst_phase_data(inst)
     count = geometry.inst_count(inst)
     if count <= 0 || phase_vbo == 0 || phases == null || geometry.inst_has_phases(inst) == 0 { return }
+    core.instance_upload_add(count * 4)
     buffer_data(glapi.ARRAY_BUFFER, phase_vbo, count * 4, phases, glapi.DYNAMIC_DRAW)
 }
 
@@ -1522,11 +1525,23 @@ sync_instances(r: *GLRenderer, m: *Model) {
         // once in their order, for the opaque pass to cull them (#19).
         send_clustered(m)
     }
+    if (m.instances_updated || m.instance_colors_updated || m.instance_phases_updated) && send_ranges(m) {
+        // A few copies changed (docs/instance-uploads.md): those sent, at
+        // their places, the clusters kept.
+        m.instances_changed = r.frames
+        m.instances_updated = false
+        m.instance_colors_updated = false
+        m.instance_phases_updated = false
+        core.instance_dirty_clear(m)
+        return
+    }
     if m.instances_updated {
         // Moving: its own order, whole, until it is still again.
         geometry.inst_unclustered(m.instances)
         m.instances_changed = r.frames
         m.instance_vbo_capacity = gl_update_instances(m.instances, m.instance_vbo, m.instance_vbo_capacity)
+        m.instances_sent = geometry.inst_count(m.instances)
+        core.instance_dirty_clear(m)
         sync_data(m)
         m.instances_updated = false
         if m.instance_color_vbo != 0 { m.instance_colors_updated = true }
@@ -1567,6 +1582,7 @@ sync_data(m: *Model) {
     if data == null || count <= 0 { return }
     made = m.instance_data_vbo == 0
     if made { m.instance_data_vbo = gl_buffer_create() }
+    core.instance_upload_add(count * DATA_BYTES)
     buffer_data(glapi.ARRAY_BUFFER, m.instance_data_vbo, count * DATA_BYTES, data, glapi.DYNAMIC_DRAW)
     if !made { return }
     // The attribute is each vertex array's: the model's own, its shadow
@@ -1598,18 +1614,85 @@ sync_data(m: *Model) {
 
 // A clustered stream's matrices and colours, in its clusters' order, into
 // the buffers its own order filled (the same size: every copy is in one).
+// Only the ranges of copies marked since the last send, each stream's
+// bytes for them at their places (their own, or their cluster order's):
+// what a cut crop or a recoloured prop costs, in place of every copy. False,
+// sending nothing, where the stream must go whole: ranged uploads off, the
+// stream changed whole, a copy moved in a clustered stream, or a count or
+// a stream the buffers were not made for.
+send_ranges(m: *Model) -> bool {
+    if !core.ranged_instance_uploads() || core.instance_dirty_whole(m) { return false }
+    inst = m.instances
+    count = geometry.inst_count(inst)
+    if count <= 0 || m.instance_vbo == 0 || m.instances_sent != count { return false }
+    clusters = geometry.inst_clusters(inst)
+    places = null as ptr
+    if clusters != null {
+        if core.instance_dirty_moved(m) || clusters.count != count { return false }
+        places = clusters.places
+    }
+    points = geometry.inst_is_points(inst) != 0
+    colours = null as ptr
+    if !points && m.instance_color_vbo != 0 && geometry.inst_has_colors(inst) != 0 { colours = geometry.inst_color_data(inst) }
+    if !points && geometry.inst_has_colors(inst) != 0 && m.instance_color_vbo == 0 { return false }
+    data = null as ptr
+    if !points && geometry.inst_has_phases(inst) == 0 { data = geometry.inst_data(inst) }
+    if data != null && m.instance_data_vbo == 0 { return false }
+    phases = null as ptr
+    if !points && m.instance_phase_vbo != 0 && geometry.inst_has_phases(inst) != 0 { phases = geometry.inst_phase_data(inst) }
+    k = 0
+    while k < core.instance_dirty_count(m) {
+        lo = core.instance_dirty_lo(m, k)
+        hi = core.instance_dirty_hi(m, k)
+        if hi > count { hi = count }
+        if places == null {
+            if lo < hi { send_copies(m, inst, points, colours, data, phases, lo, lo, hi - lo) }
+        } else {
+            c = lo
+            while c < hi {
+                send_copies(m, inst, points, colours, data, phases, c, (places as int[])[c], 1)
+                c = c + 1
+            }
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// `n` copies from `copy` written at place `place` of each of the model's
+// instance buffers.
+send_copies(m: *Model, inst: ptr, points: bool, colours: ptr, data: ptr, phases: ptr, copy: int, place: int, n: int) {
+    if points {
+        sub_data(m.instance_vbo, place * POINT_BYTES, n * POINT_BYTES, geometry.inst_point_data(inst) + copy * POINT_BYTES)
+        return
+    }
+    sub_data(m.instance_vbo, place * MATRIX_BYTES, n * MATRIX_BYTES, geometry.inst_matrix_data(inst) + copy * MATRIX_BYTES)
+    if colours != null { sub_data(m.instance_color_vbo, place * COLOR_BYTES, n * COLOR_BYTES, colours + copy * COLOR_BYTES) }
+    if data != null { sub_data(m.instance_data_vbo, place * DATA_BYTES, n * DATA_BYTES, data + copy * DATA_BYTES) }
+    if phases != null { sub_data(m.instance_phase_vbo, place * 4, n * 4, phases + copy * 4) }
+}
+
+sub_data(vbo: int, offset: int, bytes: int, from: ptr) {
+    glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, vbo as uint32)
+    glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, offset as long, bytes as long, from)
+    core.instance_upload_add(bytes)
+}
+
 send_clustered(m: *Model) {
     count = geometry.inst_count(m.instances)
+    m.instances_sent = count
     matrices = calloc(count * 16, 4)
     geometry.inst_gather(m.instances, 0, matrices)
     glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_vbo as uint32)
     glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, 0, (count * MATRIX_BYTES) as long, matrices)
+    core.instance_upload_add(count * MATRIX_BYTES)
     free(matrices)
     if m.instance_color_vbo != 0 && geometry.inst_has_colors(m.instances) != 0 {
         colours = calloc(count * 3, 4)
         geometry.inst_gather(m.instances, 1, colours)
         glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_color_vbo as uint32)
         glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, 0, (count * COLOR_BYTES) as long, colours)
+        core.instance_upload_add(count * COLOR_BYTES)
         free(colours)
     }
     if m.instance_data_vbo != 0 && geometry.inst_data(m.instances) != null {
@@ -1617,6 +1700,7 @@ send_clustered(m: *Model) {
         geometry.inst_gather(m.instances, 2, data)
         glapi.glBindBuffer(glapi.ARRAY_BUFFER as uint32, m.instance_data_vbo as uint32)
         glapi.glBufferSubData(glapi.ARRAY_BUFFER as uint32, 0, (count * DATA_BYTES) as long, data)
+        core.instance_upload_add(count * DATA_BYTES)
         free(data)
     }
 }
@@ -2333,6 +2417,7 @@ struct ProgramSlots {
     fog_end: int
     fog_radiance: int
     fog_intensity: int
+    fog_height: int
     loaded_names: uint64
     shading_loaded: bool
 }
@@ -4355,6 +4440,7 @@ slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     s.fog_end = gl_uniform_location(program, "fogEnd")
     s.fog_radiance = gl_uniform_location(program, "fogRadiance")
     s.fog_intensity = gl_uniform_location(program, "fogIntensity")
+    s.fog_height = gl_uniform_location(program, "fogHeight")
     s.layer_maps = gl_uniform_location(program, "layerMaps")
     s.decal_maps = gl_uniform_location(program, "decalMaps")
     s.reflection_maps = gl_uniform_location(program, "reflectionMaps")
@@ -5356,6 +5442,8 @@ renderer_add_model(r: *GLRenderer, m: *Model) {
         // matrix's 64, and a capacity taken as 64 an instance let a stream
         // of points grow into bytes the buffer did not have.
         m.instance_vbo_capacity = gl_setup_instance_attribs(m.instances, m.instance_vbo, m.instance_color_vbo)
+        m.instances_sent = core.model_instance_count(m)
+        core.instance_dirty_clear(m)
         m.instances_updated = false
         m.instance_colors_updated = false
         // A crowd (a model carrying a pose bank) also gets the per-instance
@@ -5889,6 +5977,9 @@ renderer_set_fog(r: *GLRenderer, f: *Fog) {
     r.fog.end = f.end
     r.fog.intensity = f.intensity
     r.fog.enabled = f.enabled
+    r.fog.height_base = f.height_base
+    r.fog.height_falloff = f.height_falloff
+    r.fog.height_floor = f.height_floor
 }
 
 renderer_fog(r: *GLRenderer) -> Fog { return r.fog }
@@ -7959,6 +8050,7 @@ sea_values_into(r: *GLRenderer, s: *GpuShader, water: string, eye: string, key: 
         fog = core.display_radiance(r.fog.color)
         sea_vec(s, weather, "fog_radiance", fog.x, fog.y, fog.z)
         sea_float(s, weather, "fog_intensity", r.fog.intensity)
+        sea_vec(s, weather, "fog_height", r.fog.height_base, r.fog.height_falloff, r.fog.height_floor)
         sea_float(s, weather, "overcast", r.sky_overcast)
         sea_vec(s, weather, "overcast_colour", r.sky_overcast_color.x, r.sky_overcast_color.y, r.sky_overcast_color.z)
     }
@@ -9348,6 +9440,7 @@ set_frame_uniforms(r: *GLRenderer, slots: *ProgramSlots, view_projection: *Mat4,
     if r.gi == core.GI_OFF { gi_off = 1 }
     gl_uniform_int(slots.gi_off, gi_off)
     gl_uniform_float(slots.fog_intensity, r.fog.intensity)
+    gl_uniform_vec4(slots.fog_height, r.fog.height_base, r.fog.height_falloff, r.fog.height_floor, 0.0)
 }
 
 // The lights that reach every pixel: the key light in slot zero -- the one

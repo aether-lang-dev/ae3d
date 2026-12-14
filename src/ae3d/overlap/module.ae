@@ -1,0 +1,574 @@
+// Overlap queries: what lies within a sphere, a box, a capsule or a cone.
+//
+// A melee swing asks what its arc reaches, an explosion what its blast
+// covers, a pick-up what lies within an arm's length, a guard what stands
+// in its view. Each is a volume asked of the world, answered as a list of
+// what it touches, nearest first:
+//
+//     hits = overlap.overlaps(32) {
+//         overlap_mask(physics.ALL_LAYERS - physics.layer_mask(DEBRIS))
+//         overlap_exclude(player)
+//     }
+//     ...every frame...
+//     n = physics.overlap(p, hits, overlap.cone(eye, ahead, 0.6, 12.0))
+//     k = 0
+//     while k < n { seen = overlap.hit_object(hits, k) ... k = k + 1 }
+//
+// The volumes:
+//   - sphere(centre, radius)
+//   - box(centre, half_extents, rotation)
+//   - capsule(a, b, radius): the points within `radius` of the segment
+//   - cone(apex, axis, half_angle, radius): a sphere's sector, the points
+//     within `radius` of the apex and within `half_angle` (radians) of the
+//     axis -- a swing's arc, a blast's spread, a view cone.
+//
+// Asked of the physics world (physics.overlap), every collider is tested
+// against the volume's exact shape by aephysics's GJK, layer mask and all.
+// Asked of engine models (overlap.models, overlap.model), each model -- or
+// each instance of an instanced model -- is its bounding sphere, tested
+// exactly. A cone of the physics world is the sector's inscribed polytope:
+// within 2.5% of the radius at its cap, never past the sector (cone_points).
+//
+// The answer goes into an Overlaps made once with room for `capacity` hits:
+// a query allocates nothing, so it runs every frame. Hits are in order of
+// distance from the volume's reference -- a sphere's, a box's centre, a
+// capsule's segment, a cone's apex -- to the nearest point of what was hit,
+// 0 when the reference is inside it; ties go by the order the world made
+// the bodies in (models by their place in the list, instances by index),
+// so the same world gives the same list on every machine. More hits than
+// room keeps the nearest; hit_missed says how many were left out.
+//
+// Distinct from ae3d.raycast (a line's first hit) and physics.box_touches (a
+// yes or no by bounding boxes): this is the volume's hits, every one, ranked.
+
+import std.heap
+import std.list
+import ae3d.core
+import ae3d.geometry
+
+exports (
+    Overlaps, Volume, OverlapHit,
+    SPHERE, BOX, CAPSULE, CONE, MOST_EXCLUDED, CONE_POINTS, SCRATCH_POINTS,
+    overlaps, overlaps_new, overlaps_free, overlap_mask, overlap_exclude, overlap_include, overlap_statics, overlap_moving, overlap_clear_excluded,
+    sphere, box, capsule, cone,
+    hit_count, hit_missed, hit_distance, hit_point, hit_object, hit_model, hit_instance, hit_ragdoll, hit_bone, hit_static,
+    mask_of, excluded, wants_static, wants_moving, begin, offer, hit_new,
+    point_distance, reference_distance, reference_point, touches_sphere, volume_bounds_lower, volume_bounds_upper,
+    cone_points, scratch_points,
+    models, model
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+
+const SPHERE = 0
+const BOX = 1
+const CAPSULE = 2
+const CONE = 3
+
+// The most objects one Overlaps passes over (overlap_exclude).
+const MOST_EXCLUDED = 16
+
+// The points a cone's polytope has at most: its apex, its cap's pole, and
+// up to MOST_RINGS rings of RING_POINTS round its cap, a ring every
+// RING_STEP radians out from the pole.
+const MOST_RINGS = 5
+const RING_POINTS = 24
+const RING_STEP = 0.2617993877991494
+const CONE_POINTS = 122
+// The scratch an Overlaps keeps: the query's points, and room past them
+// for the physics's own (those points in a shape's frame, a reference
+// segment, a triangle) while it is asked.
+const SCRATCH_POINTS = 256
+
+// A volume to ask about. Made by sphere, box, capsule and cone.
+struct Volume {
+    kind: int
+    a: Vec3                        // the centre, a capsule's first end, a cone's apex
+    b: Vec3                        // a capsule's second end; a cone's unit axis
+    half: Vec3                     // a box's half extents
+    rotation: Quat                 // a box's turn
+    radius: float                  // a sphere's, a capsule's; a cone's reach
+    angle: float                   // a cone's half angle, radians
+}
+
+// One thing a volume touched.
+struct OverlapHit {
+    distance: float                // from the volume's reference to its nearest point
+    point: Vec3                    // that point
+    object: ptr                    // *GameObject, or null
+    model: ptr                     // *Model, or null
+    instance: int                  // the model's instance, or -1
+    ragdoll: ptr                   // the ragdoll a bone of which was hit, or null
+    bone: int                      // that bone, or -1
+    is_static: bool                // the static world (the ground, a building)
+    key0: long                     // the tie-break: the order things were made in
+    key1: long
+}
+
+// Where a query's hits go, and what it passes over.
+struct Overlaps {
+    capacity: int
+    count: int
+    missed: int                    // hits past the capacity, left out
+    hits: ptr                      // OverlapHit[capacity], nearest first
+    mask: long                     // the physics layers seen (all by default)
+    excluded: ptr                  // ptr[MOST_EXCLUDED]
+    excluded_count: int
+    statics: bool                  // the static world is hit (true by default)
+    moving: bool                   // and bodies that move (true by default)
+    points: ptr                    // Vec3[SCRATCH_POINTS]: a query's own scratch for its shape's points
+}
+
+// Room for `capacity` hits, everything seen; the block after it sets what
+// is passed over (overlap_mask, overlap_exclude, overlap_statics,
+// overlap_moving):
+//
+//     hits = overlap.overlaps(16) {
+//         overlap_exclude(me)
+//     }
+overlaps(capacity: int) -> *Overlaps {
+    return overlaps_new(capacity)
+}
+
+overlaps_new(capacity: int) -> *Overlaps {
+    h = heap.new(Overlaps)
+    h.capacity = capacity
+    if h.capacity < 1 { h.capacity = 1 }
+    h.hits = calloc(h.capacity, sizeof(OverlapHit))
+    h.mask = (0 - 1) as long
+    h.excluded = calloc(MOST_EXCLUDED, 8)
+    h.statics = true
+    h.moving = true
+    h.points = calloc(SCRATCH_POINTS, sizeof(Vec3))
+    return h
+}
+
+overlaps_free(h: *Overlaps) {
+    if h == null { return }
+    free(h.hits)
+    free(h.excluded)
+    free(h.points)
+    heap.free(h)
+}
+
+// ── Settings: in the block, or called with the Overlaps first ───────────
+
+// The physics layers a query sees: a mask, as physics.layer_mask makes
+// (every layer by default). Models have no layer and are always seen.
+overlap_mask(_ctx: ptr, mask: long) {
+    h = _ctx as *Overlaps
+    if h != null { h.mask = mask }
+}
+// A thing passed over: a *GameObject (its body, its ragdoll's bones) or a
+// *Model. Up to MOST_EXCLUDED; false when there is no room.
+overlap_exclude(_ctx: ptr, thing: @keep ptr) -> bool {
+    h = _ctx as *Overlaps
+    if h == null || thing == null { return false }
+    if excluded(h, thing) { return true }
+    if h.excluded_count >= MOST_EXCLUDED { return false }
+    (h.excluded as ptr[])[h.excluded_count] = thing
+    h.excluded_count = h.excluded_count + 1
+    return true
+}
+// A thing passed over seen again.
+overlap_include(_ctx: ptr, thing: ptr) {
+    h = _ctx as *Overlaps
+    if h == null { return }
+    list_of = h.excluded as ptr[]
+    k = 0
+    while k < h.excluded_count {
+        if list_of[k] == thing {
+            j = k
+            while j + 1 < h.excluded_count {
+                list_of[j] = list_of[j + 1]
+                j = j + 1
+            }
+            h.excluded_count = h.excluded_count - 1
+            return
+        }
+        k = k + 1
+    }
+}
+overlap_clear_excluded(_ctx: ptr) {
+    h = _ctx as *Overlaps
+    if h != null { h.excluded_count = 0 }
+}
+// Whether the static world is hit (true by default).
+overlap_statics(_ctx: ptr, on: bool) {
+    h = _ctx as *Overlaps
+    if h != null { h.statics = on }
+}
+// Whether bodies that move are hit (true by default).
+overlap_moving(_ctx: ptr, on: bool) {
+    h = _ctx as *Overlaps
+    if h != null { h.moving = on }
+}
+
+mask_of(h: *Overlaps) -> long { return h.mask }
+wants_static(h: *Overlaps) -> bool { return h.statics }
+wants_moving(h: *Overlaps) -> bool { return h.moving }
+scratch_points(h: *Overlaps) -> ptr { return h.points }
+
+excluded(h: *Overlaps, thing: ptr) -> bool {
+    if thing == null { return false }
+    list_of = h.excluded as ptr[]
+    k = 0
+    while k < h.excluded_count {
+        if list_of[k] == thing { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// ── The volumes ─────────────────────────────────────────────────────────
+
+blank() -> Volume {
+    z = core.vec3(0.0, 0.0, 0.0)
+    return Volume { kind: SPHERE, a: z, b: z, half: z, rotation: core.quat_ident(), radius: 0.0, angle: 0.0 }
+}
+
+sphere(centre: Vec3, radius: float) -> Volume {
+    v = blank()
+    v.a = centre
+    v.radius = radius
+    if v.radius < 0.0 { v.radius = 0.0 }
+    return v
+}
+
+// A box about `centre`, `half` its half extents along its own axes,
+// turned by `rotation`.
+box(centre: Vec3, half: Vec3, rotation: Quat) -> Volume {
+    v = blank()
+    v.kind = BOX
+    v.a = centre
+    v.half = core.vec3(absf(half.x), absf(half.y), absf(half.z))
+    v.rotation = core.quat_normalize(rotation)
+    return v
+}
+
+capsule(a: Vec3, b: Vec3, radius: float) -> Volume {
+    v = blank()
+    v.kind = CAPSULE
+    v.a = a
+    v.b = b
+    v.radius = radius
+    if v.radius < 0.0 { v.radius = 0.0 }
+    return v
+}
+
+// A sphere's sector: within `radius` of `apex` and within `half_angle`
+// radians of `axis`. The physics world takes half angles to a right angle
+// (a hemisphere); models take any.
+cone(apex: Vec3, axis: Vec3, half_angle: float, radius: float) -> Volume {
+    v = blank()
+    v.kind = CONE
+    v.a = apex
+    v.b = core.v3_normalize(axis)
+    if core.v3_len(v.b) == 0.0 { v.b = core.vec3(0.0, 0.0, 1.0) }
+    v.angle = core.clampf(half_angle, 0.0, 3.141592653589793)
+    v.radius = radius
+    if v.radius < 0.0 { v.radius = 0.0 }
+    return v
+}
+
+absf(x: float) -> float { if x < 0.0 { return 0.0 - x } return x }
+
+// The point of segment a-b nearest p.
+segment_nearest(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
+    ab = core.v3_sub(b, a)
+    len2 = core.v3_dot(ab, ab)
+    if len2 <= 0.0 { return a }
+    t = core.clampf(core.v3_dot(core.v3_sub(p, a), ab) / len2, 0.0, 1.0)
+    return core.v3_add(a, core.v3_mul(ab, t))
+}
+
+// How far point `p` is from the volume: 0 inside it or on it.
+point_distance(v: Volume, p: Vec3) -> float {
+    if v.kind == SPHERE {
+        d = core.v3_len(core.v3_sub(p, v.a)) - v.radius
+        if d < 0.0 { return 0.0 }
+        return d
+    }
+    if v.kind == BOX {
+        local = core.quat_apply(core.quat_conjugate(v.rotation), core.v3_sub(p, v.a))
+        dx = absf(local.x) - v.half.x
+        dy = absf(local.y) - v.half.y
+        dz = absf(local.z) - v.half.z
+        if dx < 0.0 { dx = 0.0 }
+        if dy < 0.0 { dy = 0.0 }
+        if dz < 0.0 { dz = 0.0 }
+        return sqrt(dx * dx + dy * dy + dz * dz)
+    }
+    if v.kind == CAPSULE {
+        d = core.v3_len(core.v3_sub(p, segment_nearest(v.a, v.b, p))) - v.radius
+        if d < 0.0 { return 0.0 }
+        return d
+    }
+    // The cone, in the plane through its axis and p: x along the axis, y
+    // across it. Within the half angle the nearest point is on the cap (or
+    // p is inside); outside it, on the sector's edge from the apex.
+    rel = core.v3_sub(p, v.a)
+    x = core.v3_dot(rel, v.b)
+    across = core.v3_sub(rel, core.v3_mul(v.b, x))
+    y = core.v3_len(across)
+    ce = cos_of(v.angle)
+    se = sin_of(v.angle)
+    if y * ce - x * se <= 0.0 {
+        d = sqrt(x * x + y * y) - v.radius
+        if d < 0.0 { return 0.0 }
+        return d
+    }
+    t = core.clampf(x * ce + y * se, 0.0, v.radius)
+    ex = x - t * ce
+    ey = y - t * se
+    return sqrt(ex * ex + ey * ey)
+}
+
+// Whether the volume touches the sphere at `centre` of `radius`.
+touches_sphere(v: Volume, centre: Vec3, radius: float) -> bool {
+    return point_distance(v, centre) <= radius
+}
+
+// The volume's reference point nearest `p`: a sphere's or a box's centre, a
+// capsule's segment, a cone's apex.
+reference_point(v: Volume, p: Vec3) -> Vec3 {
+    if v.kind == CAPSULE { return segment_nearest(v.a, v.b, p) }
+    return v.a
+}
+
+reference_distance(v: Volume, p: Vec3) -> float {
+    return core.v3_len(core.v3_sub(p, reference_point(v, p)))
+}
+
+// The volume's bounds, for a broad phase.
+volume_bounds_lower(v: Volume) -> Vec3 {
+    e = extent(v)
+    if v.kind == CAPSULE {
+        return core.vec3(minf(v.a.x, v.b.x) - e.x, minf(v.a.y, v.b.y) - e.y, minf(v.a.z, v.b.z) - e.z)
+    }
+    return core.v3_sub(v.a, e)
+}
+volume_bounds_upper(v: Volume) -> Vec3 {
+    e = extent(v)
+    if v.kind == CAPSULE {
+        return core.vec3(maxf(v.a.x, v.b.x) + e.x, maxf(v.a.y, v.b.y) + e.y, maxf(v.a.z, v.b.z) + e.z)
+    }
+    return core.v3_add(v.a, e)
+}
+extent(v: Volume) -> Vec3 {
+    if v.kind == BOX {
+        // The turned box's half extents along the world's axes.
+        ax = core.quat_apply(v.rotation, core.vec3(v.half.x, 0.0, 0.0))
+        ay = core.quat_apply(v.rotation, core.vec3(0.0, v.half.y, 0.0))
+        az = core.quat_apply(v.rotation, core.vec3(0.0, 0.0, v.half.z))
+        return core.vec3(absf(ax.x) + absf(ay.x) + absf(az.x), absf(ax.y) + absf(ay.y) + absf(az.y), absf(ax.z) + absf(ay.z) + absf(az.z))
+    }
+    return core.vec3(v.radius, v.radius, v.radius)
+}
+minf(a: float, b: float) -> float { if a < b { return a } return b }
+maxf(a: float, b: float) -> float { if a > b { return a } return b }
+
+// cos and sin by their series, the same on every machine (the engine's
+// determinism rule: IEEE arithmetic and square roots only).
+cos_of(x: float) -> float { return sin_of(1.5707963267948966 - x) }
+sin_of(angle: float) -> float {
+    // Into [-pi, pi], then [-pi/2, pi/2] by sin(pi - x) = sin(x).
+    x = angle
+    two_pi = 6.283185307179586
+    while x > 3.141592653589793 { x = x - two_pi }
+    while x < 0.0 - 3.141592653589793 { x = x + two_pi }
+    if x > 1.5707963267948966 { x = 3.141592653589793 - x }
+    if x < 0.0 - 1.5707963267948966 { x = 0.0 - 3.141592653589793 - x }
+    x2 = x * x
+    term = x
+    sum = x
+    n = 1
+    while n < 12 {
+        term = 0.0 - term * x2 / (((2 * n) * (2 * n + 1)) as float)
+        sum = sum + term
+        n = n + 1
+    }
+    return sum
+}
+
+// The cone's polytope, inscribed in its sector, into `points` (Vec3 room
+// for CONE_POINTS), relative to its apex: the apex, the cap's pole, and
+// rings of RING_POINTS on the cap at even angles out to the half angle, no
+// more than RING_STEP (15 degrees) apart up to MOST_RINGS. The count
+// written. Its faces lie within 2.5% of the radius of the sector's cap
+// and within 1% of its side. A half angle past a right angle is taken as a
+// right angle: the sector is convex no further.
+cone_points(v: Volume, points: ptr) -> int {
+    out = points as Vec3[]
+    angle = v.angle
+    if angle > 1.5707963267948966 { angle = 1.5707963267948966 }
+    rings = (angle / RING_STEP) as int
+    if (rings as float) * RING_STEP < angle { rings = rings + 1 }
+    if rings < 1 { rings = 1 }
+    if rings > MOST_RINGS { rings = MOST_RINGS }
+    // Two directions across the axis.
+    side = core.vec3(1.0, 0.0, 0.0)
+    if absf(v.b.x) > 0.7 { side = core.vec3(0.0, 1.0, 0.0) }
+    u = core.v3_normalize(core.v3_cross(v.b, side))
+    w = core.v3_cross(v.b, u)
+    out[0] = core.vec3(0.0, 0.0, 0.0)
+    out[1] = core.v3_mul(v.b, v.radius)
+    n = 2
+    ring = 1
+    while ring <= rings {
+        polar = angle * ((ring as float) / (rings as float))
+        along = cos_of(polar) * v.radius
+        out_r = sin_of(polar) * v.radius
+        k = 0
+        while k < RING_POINTS {
+            turn = 6.283185307179586 * ((k as float) / (RING_POINTS as float))
+            across = core.v3_add(core.v3_mul(u, cos_of(turn) * out_r), core.v3_mul(w, sin_of(turn) * out_r))
+            out[n] = core.v3_add(core.v3_mul(v.b, along), across)
+            n = n + 1
+            k = k + 1
+        }
+        ring = ring + 1
+    }
+    return n
+}
+
+// ── The hits ────────────────────────────────────────────────────────────
+
+hit_new(distance: float, point: Vec3) -> OverlapHit {
+    return OverlapHit { distance: distance, point: point, object: null, model: null, instance: 0 - 1, ragdoll: null, bone: 0 - 1,
+                        is_static: false, key0: 0 as long, key1: 0 as long }
+}
+
+hit_at(h: *Overlaps, k: int) -> *OverlapHit { return (h.hits + k * sizeof(OverlapHit)) as *OverlapHit }
+
+// A query starting: no hits yet.
+begin(h: *Overlaps) {
+    h.count = 0
+    h.missed = 0
+}
+
+before(a: OverlapHit, b: OverlapHit) -> bool {
+    if a.distance != b.distance { return a.distance < b.distance }
+    if a.key0 != b.key0 { return a.key0 < b.key0 }
+    return a.key1 < b.key1
+}
+
+// A hit put in its place, nearest first; the farthest dropped when full.
+offer(h: *Overlaps, hit: @keep OverlapHit) {
+    hits = h.hits as OverlapHit[]
+    if h.count == h.capacity {
+        h.missed = h.missed + 1
+        if !before(hit, hits[h.count - 1]) { return }
+        h.count = h.count - 1
+    }
+    k = h.count
+    while k > 0 && before(hit, hits[k - 1]) {
+        hits[k] = hits[k - 1]
+        k = k - 1
+    }
+    hits[k] = hit
+    h.count = h.count + 1
+}
+
+hit_count(h: *Overlaps) -> int { if h == null { return 0 } return h.count }
+hit_missed(h: *Overlaps) -> int { if h == null { return 0 } return h.missed }
+valid(h: *Overlaps, k: int) -> bool { return h != null && k >= 0 && k < h.count }
+hit_distance(h: *Overlaps, k: int) -> float { if !valid(h, k) { return 0.0 - 1.0 } return hit_at(h, k).distance }
+hit_point(h: *Overlaps, k: int) -> Vec3 { if !valid(h, k) { return core.vec3(0.0, 0.0, 0.0) } return hit_at(h, k).point }
+hit_object(h: *Overlaps, k: int) -> ptr { if !valid(h, k) { return null } return hit_at(h, k).object }
+hit_model(h: *Overlaps, k: int) -> ptr { if !valid(h, k) { return null } return hit_at(h, k).model }
+hit_instance(h: *Overlaps, k: int) -> int { if !valid(h, k) { return 0 - 1 } return hit_at(h, k).instance }
+hit_ragdoll(h: *Overlaps, k: int) -> ptr { if !valid(h, k) { return null } return hit_at(h, k).ragdoll }
+hit_bone(h: *Overlaps, k: int) -> int { if !valid(h, k) { return 0 - 1 } return hit_at(h, k).bone }
+hit_static(h: *Overlaps, k: int) -> bool { if !valid(h, k) { return false } return hit_at(h, k).is_static }
+
+// ── Models ──────────────────────────────────────────────────────────────
+
+// The models of `list_of` (a list of *Model) the volume touches, into `h`,
+// nearest first: each its bounding sphere, or for an instanced model each
+// instance's. The hits found.
+models(h: *Overlaps, list_of: ptr, v: Volume) -> int {
+    begin(h)
+    if list_of == null { return 0 }
+    n = list.size(list_of)
+    k = 0
+    while k < n {
+        gather(h, list.get_raw(list_of, k) as *Model, v, k)
+        k = k + 1
+    }
+    return h.count
+}
+
+// The same for one model.
+model(h: *Overlaps, m: *Model, v: Volume) -> int {
+    begin(h)
+    gather(h, m, v, 0)
+    return h.count
+}
+
+gather(h: *Overlaps, m: *Model, v: Volume, order: int) {
+    if m == null || excluded(h, m as ptr) { return }
+    if m.is_instanced && m.instances != null && geometry.inst_count(m.instances) > 0 {
+        lx, ly, lz, lr = geometry.mesh_local_bounds(m.mesh)
+        count = geometry.inst_count(m.instances)
+        points = geometry.inst_is_points(m.instances) != 0
+        i = 0
+        while i < count {
+            c = core.vec3(0.0, 0.0, 0.0)
+            r = 0.0
+            if points {
+                pd = geometry.inst_point_data(m.instances) as f32[]
+                at = i * geometry.POINT_FLOATS
+                s = absf(pd[at + 3] as float)
+                c = core.vec3((pd[at] as float) + lx * s, (pd[at + 1] as float) + ly * s, (pd[at + 2] as float) + lz * s)
+                r = lr * s
+            } else {
+                mt = geometry.inst_matrix_data(m.instances) as f32[]
+                b = i * 16
+                c = core.vec3((mt[b] as float) * lx + (mt[b + 4] as float) * ly + (mt[b + 8] as float) * lz + (mt[b + 12] as float),
+                              (mt[b + 1] as float) * lx + (mt[b + 5] as float) * ly + (mt[b + 9] as float) * lz + (mt[b + 13] as float),
+                              (mt[b + 2] as float) * lx + (mt[b + 6] as float) * ly + (mt[b + 10] as float) * lz + (mt[b + 14] as float))
+                s0 = column_scale(mt, b)
+                s1 = column_scale(mt, b + 4)
+                s2 = column_scale(mt, b + 8)
+                if s1 > s0 { s0 = s1 }
+                if s2 > s0 { s0 = s2 }
+                r = lr * s0
+            }
+            c = core.v3_add(c, m.world_position)
+            offer_sphere(h, v, c, r, m, i, order)
+            i = i + 1
+        }
+        return
+    }
+    offer_sphere(h, v, m.bounding_center, m.bounding_radius, m, 0 - 1, order)
+}
+
+column_scale(mt: f32[], at: int) -> float {
+    x = mt[at] as float
+    y = mt[at + 1] as float
+    z = mt[at + 2] as float
+    return sqrt(x * x + y * y + z * z)
+}
+
+offer_sphere(h: *Overlaps, v: Volume, centre: Vec3, radius: float, m: *Model, instance: int, order: int) {
+    if !touches_sphere(v, centre, radius) { return }
+    ref = reference_point(v, centre)
+    gap = core.v3_sub(ref, centre)
+    apart = core.v3_len(gap)
+    d = apart - radius
+    point = ref
+    if d < 0.0 {
+        d = 0.0
+    } else if apart > 0.0 {
+        point = core.v3_add(centre, core.v3_mul(gap, radius / apart))
+    }
+    hit = hit_new(d, point)
+    hit.model = m as ptr
+    hit.instance = instance
+    hit.key0 = order as long
+    hit.key1 = (instance + 1) as long
+    offer(h, hit)
+}

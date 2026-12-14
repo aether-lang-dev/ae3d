@@ -1,0 +1,341 @@
+// One call for a game's graphics quality (docs/quality.md): each level sets
+// the engine's own settings, reads back as set, takes overrides; HIGH is a
+// new engine's settings, so a frame at HIGH is the frame drawn without a
+// preset, to the pixel, on both renderers; the scene's own effects -- bloom,
+// occlusion, volumetric fog -- are held off by a level that does not allow
+// them and given back as they were when one does.
+import std.mem
+import ae3d.core
+import ae3d.platform
+import ae3d.engine
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.vkdevice
+import ae3d.offscreen
+import ae3d.loader
+import ae3d.lampshadows
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern exit(code: int)
+
+const WIDTH = 192
+const HEIGHT = 144
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+near(a: float, b: float) -> bool {
+    d = a - b
+    if d < 0.0 { d = 0.0 - d }
+    return d < 0.0001
+}
+
+// --- the levels, headless ------------------------------------------------------------------
+
+level_checks() {
+    e = engine.engine_new()
+    check("an engine with no preset reads HIGH", engine.engine_quality_level(e) == engine.QUALITY_HIGH &&
+          engine.engine_quality_preset(e) == null)
+    // A new engine's settings, before any preset: what HIGH must equal.
+    msaa0 = engine.engine_msaa(e)
+    shadow0 = engine.engine_shadow_resolution(e)
+    aniso0 = engine.engine_anisotropy(e)
+    scale0 = engine.engine_render_scale(e)
+    lamps0 = engine.engine_lamp_shadow_limit(e)
+    shadows0 = engine.engine_shadows(e)
+
+    q = engine.quality(e, engine.QUALITY_HIGH)
+    check("HIGH is a new engine's MSAA (${engine.engine_msaa(e)} of ${msaa0})", engine.engine_msaa(e) == msaa0 && q.msaa == msaa0)
+    check("its shadow maps' size", engine.engine_shadow_resolution(e) == shadow0)
+    check("its anisotropy", near(engine.engine_anisotropy(e), aniso0))
+    check("its render scale", near(engine.engine_render_scale(e), scale0))
+    check("its lamp shadows", engine.engine_lamp_shadow_limit(e) == lamps0)
+    check("its shadows", engine.engine_shadows(e) == shadows0)
+    check("and every effect allowed, the probes' light uncapped", q.ssao && q.bloom && q.volumetric_fog && q.ssr && q.gi == core.GI_AUTO)
+    check("reads back HIGH", engine.engine_quality_level(e) == engine.QUALITY_HIGH && engine.engine_quality_preset(e) == q)
+
+    engine.quality(e, engine.QUALITY_LOW)
+    check("LOW: no MSAA", engine.engine_msaa(e) == 0)
+    check("LOW: three quarters of the pixels across, upscaled", near(engine.engine_render_scale(e), 0.75))
+    check("LOW: 1024 shadow maps", engine.engine_shadow_resolution(e) == 1024)
+    check("LOW: two lamps shadowed", engine.engine_lamp_shadow_limit(e) == 2)
+    check("LOW: anisotropy 2", near(engine.engine_anisotropy(e), 2.0))
+    check("LOW: the sun still shadows", engine.engine_shadows(e))
+    check("LOW: no occlusion, bloom, volumetric fog or reflections; the sky's light at most",
+          !q.ssao && !q.bloom && !q.volumetric_fog && !q.ssr && q.gi == core.GI_SKY)
+    check("LOW reads back", engine.engine_quality_level(e) == engine.QUALITY_LOW)
+
+    engine.quality(e, engine.QUALITY_MEDIUM)
+    check("MEDIUM: MSAA 2, full scale, 1024 maps, four lamps, anisotropy 8",
+          engine.engine_msaa(e) == 2 && near(engine.engine_render_scale(e), 1.0) && engine.engine_shadow_resolution(e) == 1024 &&
+          engine.engine_lamp_shadow_limit(e) == 4 && near(engine.engine_anisotropy(e), 8.0))
+    check("MEDIUM: bloom and volumetric fog allowed, occlusion and reflections not, the sky's light at most",
+          q.bloom && q.volumetric_fog && !q.ssao && !q.ssr && q.gi == core.GI_SKY)
+
+    engine.quality(e, engine.QUALITY_ULTRA)
+    check("ULTRA: MSAA 8, 4096 maps, every lamp, anisotropy 16",
+          engine.engine_msaa(e) == 8 && engine.engine_shadow_resolution(e) == 4096 &&
+          engine.engine_lamp_shadow_limit(e) == lampshadows.SLOTS && near(engine.engine_anisotropy(e), 16.0))
+    check("ULTRA: everything allowed", q.ssao && q.bloom && q.volumetric_fog && q.ssr && q.gi == core.GI_AUTO)
+
+    // Overrides, in the block: the level's other settings stand.
+    q2 = engine.quality(e, engine.QUALITY_MEDIUM) {
+        quality_shadow_resolution(2048)
+        quality_bloom(false)
+    }
+    check("the block's override is applied (${engine.engine_shadow_resolution(e)})", engine.engine_shadow_resolution(e) == 2048 && !q2.bloom)
+    check("the rest of the level stands", engine.engine_msaa(e) == 2 && near(engine.engine_anisotropy(e), 8.0))
+    check("and the level reads CUSTOM", engine.engine_quality_level(e) == engine.QUALITY_CUSTOM && q2 == q)
+    // And as plain calls.
+    engine.quality_msaa(q, 0)
+    engine.quality_anisotropy(q, 4.0)
+    engine.quality_lamp_shadows(q, 1)
+    engine.quality_render_scale(q, 0.5)
+    check("plain overrides: MSAA, anisotropy, lamps, scale", engine.engine_msaa(e) == 0 && near(engine.engine_anisotropy(e), 4.0) &&
+          engine.engine_lamp_shadow_limit(e) == 1 && near(engine.engine_render_scale(e), 0.5))
+    engine.quality_shadows(q, false)
+    check("the sun's shadows off", !engine.engine_shadows(e) && !q.shadows)
+    // An engine setting set after the preset is the engine's, as ever.
+    engine.quality(e, engine.QUALITY_HIGH)
+    engine.engine_set_anisotropy(e, 8.0)
+    check("an engine setting after a preset stands", near(engine.engine_anisotropy(e), 8.0))
+    // The scene's own choices read back as asked, whatever the preset allows.
+    engine.quality(e, engine.QUALITY_LOW)
+    engine.engine_set_ssao(e, true, 3.0, 1.0)
+    engine.engine_set_post(e, false, true, 0.8, 0.4)
+    check("the scene's occlusion and bloom read back as the scene asked", engine.engine_ssao(e) && engine.engine_bloom(e))
+    // AUTO with no device yet: HIGH's settings until it is known.
+    engine.quality(e, engine.QUALITY_AUTO)
+    check("AUTO before the backend is up: HIGH's settings", engine.engine_msaa(e) == msaa0 &&
+          engine.engine_quality_level(e) == engine.QUALITY_HIGH && engine.engine_quality_device(e) == 0 - 1)
+
+    // Names, and the device rule.
+    check("the levels' names", engine.quality_level_name(engine.QUALITY_LOW) == "low" && engine.quality_level_name(engine.QUALITY_MEDIUM) == "medium" &&
+          engine.quality_level_name(engine.QUALITY_HIGH) == "high" && engine.quality_level_name(engine.QUALITY_ULTRA) == "ultra" &&
+          engine.quality_level_name(engine.QUALITY_AUTO) == "auto" && engine.quality_level_name(engine.QUALITY_CUSTOM) == "custom")
+    check("a software rasterizer: LOW", engine.quality_for_device(true, vkdevice.KIND_CPU, 0) == engine.QUALITY_LOW &&
+          engine.quality_for_device(true, vkdevice.KIND_OTHER, 0) == engine.QUALITY_LOW)
+    check("a GPU with little memory: LOW", engine.quality_for_device(false, vkdevice.KIND_DISCRETE, 1024) == engine.QUALITY_LOW)
+    check("an integrated, virtual or unknown GPU: MEDIUM", engine.quality_for_device(false, vkdevice.KIND_INTEGRATED, 8192) == engine.QUALITY_MEDIUM &&
+          engine.quality_for_device(false, vkdevice.KIND_VIRTUAL, 0) == engine.QUALITY_MEDIUM &&
+          engine.quality_for_device(false, vkdevice.KIND_OTHER, 0) == engine.QUALITY_MEDIUM)
+    check("a discrete GPU: HIGH, never ULTRA", engine.quality_for_device(false, vkdevice.KIND_DISCRETE, 8192) == engine.QUALITY_HIGH &&
+          engine.quality_for_device(false, vkdevice.KIND_DISCRETE, 0) == engine.QUALITY_HIGH)
+    engine.engine_free(e)
+    check("an engine freed gives the lamps' limit back", engine.engine_lamp_shadow_limit(engine.engine_new()) == lampshadows.SLOTS)
+}
+
+// --- drawn ---------------------------------------------------------------------------------
+
+frame(b: *Backend, cam: *Camera, light: *Light) -> ptr {
+    core.backend_render(b, cam, light)
+    core.backend_render(b, cam, light)
+    core.backend_render(b, cam, light)
+    // OpenGL's readback answers the read before this one: read twice.
+    core.backend_frame_pixels(b)
+    out = calloc(WIDTH * HEIGHT, 4)
+    memcpy(out, core.backend_frame_pixels(b), (WIDTH * HEIGHT * 4) as long)
+    return out
+}
+
+// Pixels that differ at all.
+differing(a: ptr, b: ptr) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        if mem.get_byte(a, i * 4) != mem.get_byte(b, i * 4) || mem.get_byte(a, i * 4 + 1) != mem.get_byte(b, i * 4 + 1) ||
+           mem.get_byte(a, i * 4 + 2) != mem.get_byte(b, i * 4 + 2) {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+drawn_checks(b: *Backend, renderer: @keep ptr, api: int, name: string) {
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_fov(cam, 60.0)
+    core.camera_set_position(cam, core.vec3(0.0, 2.5, 7.0))
+    core.camera_look_at(cam, core.vec3(0.0, 1.0, 0.0))
+    light = core.light_sun(core.vec3(0.3, 1.0, 0.4))
+    e = engine.engine_over(renderer, api, cam, light)
+    ground = loader.plane(2, 40.0)
+    core.model_set_position(ground, 0.0 - 20.0, 0.0, 0.0 - 20.0)
+    core.model_matte(ground, 0.5, 0.5, 0.5)
+    core.backend_add_model(b, ground)
+    block = loader.cube(1.0)
+    core.model_set_scale(block, 2.0, 2.0, 2.0)
+    core.model_set_position(block, 0.0, 1.0, 0.0)
+    core.model_matte(block, 0.9, 0.9, 0.9)
+    core.backend_add_model(b, block)
+    // What the engine's start applies, as it applies it.
+    engine.engine_set_shadows(e, true)
+    engine.engine_set_anisotropy(e, 16.0)
+    engine.engine_set_render_scale(e, 1.0)
+
+    plain = frame(b, cam, light)
+    engine.quality(e, engine.QUALITY_HIGH)
+    high = frame(b, cam, light)
+    d_high = differing(plain, high)
+    check("${name}: a frame at HIGH is the frame with no preset (${d_high} px differ)", d_high == 0)
+    engine.quality(e, engine.QUALITY_LOW)
+    low = frame(b, cam, light)
+    d_low = differing(plain, low)
+    check("${name}: LOW draws at three quarters, upscaled (${d_low} px differ)", d_low > 0 && near(engine.engine_render_scale(e), 0.75))
+    engine.quality(e, engine.QUALITY_HIGH)
+    back = frame(b, cam, light)
+    d_back = differing(plain, back)
+    check("${name}: back at HIGH, the same frame again (${d_back} px)", d_back == 0)
+
+    // Bloom: the scene's, held off by a level that does not allow it.
+    engine.engine_set_post(e, false, true, 0.2, 1.5)
+    bloomed = frame(b, cam, light)
+    engine.engine_set_post(e, false, false, 0.2, 1.5)
+    unbloomed = frame(b, cam, light)
+    check("${name}: the scene's bloom shows (${differing(bloomed, unbloomed)} px)", differing(bloomed, unbloomed) > 0)
+    engine.engine_set_post(e, false, true, 0.2, 1.5)
+    q = engine.engine_quality_preset(e)
+    engine.quality_bloom(q, false)
+    held = frame(b, cam, light)
+    check("${name}: held off, the frame without it (${differing(held, unbloomed)} px)", differing(held, unbloomed) == 0)
+    check("${name}: and the scene still asks for it", engine.engine_bloom(e))
+    engine.quality_bloom(q, true)
+    given = frame(b, cam, light)
+    check("${name}: allowed again, as it was (${differing(given, bloomed)} px)", differing(given, bloomed) == 0)
+    engine.engine_set_post(e, false, false, 0.8, 0.4)
+
+    // Occlusion, the same way.
+    engine.engine_set_ssao(e, true, 3.0, 2.0)
+    occluded = frame(b, cam, light)
+    engine.engine_set_ssao(e, false, 3.0, 2.0)
+    open_air = frame(b, cam, light)
+    engine.engine_set_ssao(e, true, 3.0, 2.0)
+    engine.quality(e, engine.QUALITY_HIGH) {
+        quality_ssao(false)
+    }
+    gated = frame(b, cam, light)
+    d_occ = differing(occluded, open_air)
+    d_gated = differing(gated, open_air)
+    check("${name}: the scene's occlusion held off is the frame without it (${d_gated} px; it moves ${d_occ})", d_gated == 0)
+    engine.quality(e, engine.QUALITY_HIGH)
+    regiven = frame(b, cam, light)
+    check("${name}: and given back (${differing(regiven, occluded)} px)", differing(regiven, occluded) == 0)
+    engine.engine_set_ssao(e, false, 3.0, 1.0)
+
+    // The probes' light capped: what the renderer has in force.
+    engine.engine_set_gi(e, core.GI_AUTO)
+    engine.quality(e, engine.QUALITY_MEDIUM)
+    capped = engine.engine_gi(e)
+    check("${name}: MEDIUM holds the global illumination to the sky's (${core.gi_name(capped)})", capped == core.GI_SKY || capped == core.GI_OFF)
+    engine.quality(e, engine.QUALITY_LOW) {
+        quality_gi(core.GI_OFF)
+    }
+    check("${name}: a level overridden to none has none", engine.engine_gi(e) == core.GI_OFF)
+    engine.quality(e, engine.QUALITY_HIGH)
+
+    // Volumetric fog, Vulkan's.
+    if api == platform.API_VULKAN {
+        engine.engine_set_volumetric_fog(e, 0.08, 0.1, 0.0, 30.0, 0.6, 0.9)
+        foggy = frame(b, cam, light)
+        engine.engine_set_volumetric_fog(e, 0.0, 0.1, 0.0, 30.0, 0.6, 0.9)
+        clear = frame(b, cam, light)
+        engine.engine_set_volumetric_fog(e, 0.08, 0.1, 0.0, 30.0, 0.6, 0.9)
+        engine.quality(e, engine.QUALITY_LOW)
+        engine.quality_render_scale(engine.engine_quality_preset(e), 1.0)
+        engine.engine_set_upscaler(e, engine.UPSCALER_BILINEAR, 0.5)
+        engine.quality_anisotropy(engine.engine_quality_preset(e), 16.0)
+        engine.quality_lamp_shadows(engine.engine_quality_preset(e), lampshadows.SLOTS)
+        engine.quality_gi(engine.engine_quality_preset(e), core.GI_AUTO)
+        held_fog = frame(b, cam, light)
+        check("${name}: the scene's volumetric fog shows (${differing(foggy, clear)} px)", differing(foggy, clear) > 0)
+        check("${name}: LOW holds it off (${differing(held_fog, clear)} px from the clear frame)", differing(held_fog, clear) == 0)
+        check("${name}: and the scene still has it", engine.engine_volumetric_fog(e))
+        engine.quality(e, engine.QUALITY_HIGH)
+        engine.engine_set_volumetric_fog(e, 0.0, 0.1, 0.0, 30.0, 0.6, 0.9)
+        free(foggy)
+        free(clear)
+        free(held_fog)
+    }
+
+    device = engine.engine_quality_device(e)
+    check("${name}: this device's level is a level (${engine.quality_level_name(device)})", device >= engine.QUALITY_LOW && device <= engine.QUALITY_HIGH)
+    if api == platform.API_VULKAN && vkdevice.software() {
+        check("${name}: a software device chooses LOW", device == engine.QUALITY_LOW)
+    }
+
+    free(plain)
+    free(high)
+    free(low)
+    free(back)
+    free(bloomed)
+    free(unbloomed)
+    free(held)
+    free(given)
+    free(occluded)
+    free(open_air)
+    free(gated)
+    free(regiven)
+    core.backend_remove_model(b, ground)
+    core.backend_remove_model(b, block)
+    engine.engine_free(e)
+    core.model_free(ground)
+    core.model_free(block)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+main() {
+    println("quality: one call for the graphics settings")
+    level_checks()
+
+    context = offscreen.context_create(WIDTH, HEIGHT)
+    if context != null {
+        renderer = gl.renderer_new()
+        gl_pass = gl.backend(renderer)
+        if core.backend_init(&gl_pass, context, WIDTH, HEIGHT) {
+            target = offscreen.target_create(WIDTH, HEIGHT)
+            gl.renderer_set_target(renderer, target)
+            gl.renderer_set_msaa(renderer, false)
+            drawn_checks(&gl_pass, renderer as ptr, platform.API_GL, "opengl")
+            core.backend_cleanup(&gl_pass)
+            offscreen.target_destroy(target)
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    } else {
+        println("  opengl: SKIP no OpenGL context")
+    }
+    if vulkan.available() {
+        vulkan.set_samples(1)
+        vr = vulkan.renderer_new()
+        vpass = vulkan.backend(vr)
+        if core.backend_init(&vpass, null, WIDTH, HEIGHT) {
+            drawn_checks(&vpass, vr as ptr, platform.API_VULKAN, "vulkan")
+            core.backend_cleanup(&vpass)
+        } else {
+            println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(vr)
+    } else {
+        println("  vulkan: SKIP no Vulkan driver (${vulkan.last_error()})")
+    }
+
+    if g_failures == 0 {
+        println("quality: all checks passed (${g_checks})")
+    } else {
+        println("quality: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+}

@@ -1,0 +1,525 @@
+// Overlap queries (ae3d.overlap, physics.overlap_volume): what a sphere, a
+// box, a capsule or a cone touches, nearest first, held to geometry worked
+// out by hand. No window.
+//
+//   - the volumes: a point's distance from each, at points placed on,
+//     just inside and just outside their surfaces, edges and corners, a
+//     cone's rim, its edge and behind its apex;
+//   - models: each its bounding sphere, an instanced model's each instance,
+//     touched exactly at the sum of the radii and not 1e-6 m past it; the
+//     hits nearest first, ties in list order; excluded models passed over;
+//     more hits than room keeps the nearest and counts the rest;
+//   - the physics world: spheres and boxes placed by hand, each found by
+//     every volume exactly when it touches (or, for a cone, when it touches
+//     the cone's inscribed polytope, within 2.5% of the radius of the sector);
+//     the distance to each its centre's less its radius; the layer mask, the
+//     excluded objects, the static world and the moving bodies left out when
+//     asked; a mesh's and a height field's nearest triangle;
+//   - against brute force: 300 spheres at random, 400 queries of each kind,
+//     every hit list the one the spheres' own geometry gives;
+//   - the same query twice gives the same list; a query allocates nothing
+//     and its time is printed.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.loader
+import ae3d.physics
+import ae3d.overlap
+import ae3d.overlap (Overlaps, Volume)
+
+extern exit(code: int)
+extern clock_ns() -> long
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const PI = 3.141592653589793
+
+var g_failures = 0
+var g_checks = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+near(a: float, b: float, tolerance: float) -> bool { return absf(a - b) <= tolerance }
+v3(x: float, y: float, z: float) -> Vec3 { return core.vec3(x, y, z) }
+
+var g_seed = 987654321
+
+random() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) % 2147483647
+    if g_seed < 0 { g_seed = 0 - g_seed }
+    return (g_seed % 1000000) as float / 1000000.0
+}
+
+// --- the volumes -----------------------------------------------------------------------------
+
+volumes() {
+    println("the volumes")
+    s = overlap.sphere(v3(1.0, 2.0, 3.0), 2.0)
+    check("a sphere: its centre is inside", overlap.point_distance(s, v3(1.0, 2.0, 3.0)) == 0.0)
+    check("a point on its surface is on it", overlap.point_distance(s, v3(3.0, 2.0, 3.0)) == 0.0)
+    check("a point 1 m out is 1 m off", near(overlap.point_distance(s, v3(1.0, 5.0, 3.0)), 1.0, 1e-12))
+    check("diagonally out, its distance less the radius", near(overlap.point_distance(s, v3(4.0, 6.0, 3.0)), 3.0, 1e-12))
+
+    b = overlap.box(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0), core.quat_ident())
+    check("a box: a point inside", overlap.point_distance(b, v3(0.9, 1.9, 2.9)) == 0.0)
+    check("on a face", overlap.point_distance(b, v3(1.0, 0.0, 0.0)) == 0.0)
+    check("off a face by 0.5", near(overlap.point_distance(b, v3(0.0, 2.5, 0.0)), 0.5, 1e-12))
+    check("off an edge", near(overlap.point_distance(b, v3(2.0, 3.0, 0.0)), sqrt(2.0), 1e-12))
+    check("off a corner", near(overlap.point_distance(b, v3(2.0, 3.0, 4.0)), sqrt(3.0), 1e-12))
+    // Turned 45 degrees about up: its x corner reaches sqrt(1 + 9) along the diagonal.
+    turned = overlap.box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), core.quat(0.0, sin(PI / 8.0), 0.0, cos(PI / 8.0)))
+    check("a box turned 45 degrees reaches its corner along x", near(overlap.point_distance(turned, v3(sqrt(2.0), 0.0, 0.0)), 0.0, 1e-9))
+    check("and not 1 mm past it", near(overlap.point_distance(turned, v3(sqrt(2.0) + 0.001, 0.0, 0.0)), 0.001, 1e-9))
+    check("its face is 1 m off its centre along its diagonal", near(overlap.point_distance(turned, v3(1.5, 0.0, 1.5)), sqrt(4.5) - 1.0, 1e-9))
+
+    c = overlap.capsule(v3(0.0, 0.0, 0.0), v3(0.0, 4.0, 0.0), 0.5)
+    check("a capsule: on its axis", overlap.point_distance(c, v3(0.0, 2.0, 0.0)) == 0.0)
+    check("beside its middle, its radius out", near(overlap.point_distance(c, v3(1.5, 2.0, 0.0)), 1.0, 1e-12))
+    check("past its end cap", near(overlap.point_distance(c, v3(0.0, 6.0, 0.0)), 1.5, 1e-12))
+    check("off its end cap diagonally", near(overlap.point_distance(c, v3(3.0, 0.0 - 4.0, 0.0)), 4.5, 1e-12))
+
+    // A cone along +z, 30 degrees each side, 10 m.
+    k = overlap.cone(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 2.0), PI / 6.0, 10.0)
+    check("a cone: its apex is in it", overlap.point_distance(k, v3(0.0, 0.0, 0.0)) == 0.0)
+    check("on its axis", overlap.point_distance(k, v3(0.0, 0.0, 9.99)) == 0.0)
+    check("past its cap along its axis", near(overlap.point_distance(k, v3(0.0, 0.0, 12.0)), 2.0, 1e-12))
+    // 29.9 degrees off at 5 m: in; 30.1: out by 5 sin(0.1 degree).
+    a_in = PI / 6.0 - 0.1 * PI / 180.0
+    a_out = PI / 6.0 + 0.1 * PI / 180.0
+    check("29.9 degrees off its axis, in", overlap.point_distance(k, v3(5.0 * sin(a_in), 0.0, 5.0 * cos(a_in))) == 0.0)
+    check("30.1 degrees off, out by its edge's distance", near(overlap.point_distance(k, v3(0.0, 5.0 * sin(a_out), 5.0 * cos(a_out))), 5.0 * sin(0.1 * PI / 180.0), 1e-9))
+    check("beside its apex, its distance from the apex", near(overlap.point_distance(k, v3(3.0, 0.0, 0.0 - 4.0)), 5.0, 1e-12))
+    check("off its rim, its distance from the rim", near(overlap.point_distance(k, v3(0.0, 10.0 * sin(PI / 6.0) + 3.0 * cos(PI / 6.0), 10.0 * cos(PI / 6.0) - 3.0 * sin(PI / 6.0))), 3.0, 1e-9))
+    check("on its cap inside the angle", near(overlap.point_distance(k, v3(10.5 * sin(0.2), 0.0, 10.5 * cos(0.2))), 0.5, 1e-9))
+    wide = overlap.cone(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 2.0 * PI / 3.0, 5.0)
+    // (-1, 2) is 116.6 degrees off the axis.
+    check("a cone 120 degrees each side holds a point behind its apex", overlap.point_distance(wide, v3(0.0 - 1.0, 2.0, 0.0)) == 0.0)
+    check("and not one straight behind it", near(overlap.point_distance(wide, v3(0.0 - 2.0, 0.0, 0.0)), 2.0 * sin(PI / 3.0), 1e-9))
+
+    check("a sphere touching a sphere at the sum of their radii", overlap.touches_sphere(s, v3(1.0, 2.0, 6.0), 1.0))
+    check("and not 1e-6 m past it", !overlap.touches_sphere(s, v3(1.0, 2.0, 6.000001), 1.0))
+
+    // The cone's polytope lies within the sector and reaches its radius.
+    pts = calloc(overlap.CONE_POINTS, 24)
+    n = overlap.cone_points(k, pts)
+    arr = pts as Vec3[]
+    inside = true
+    reach = 0.0
+    i = 0
+    while i < n {
+        if overlap.point_distance(k, arr[i]) > 1e-9 { inside = false }
+        r = core.v3_len(arr[i])
+        if r > reach { reach = r }
+        i = i + 1
+    }
+    // 30 degrees: two rings 15 degrees apart.
+    check("a 30 degree cone's polytope has its apex, its pole and two rings of 24 (${n})", n == 50)
+    check("every one of them in the sector", inside)
+    check("reaching its radius", near(reach, 10.0, 1e-9))
+    free(pts)
+}
+
+// --- models ----------------------------------------------------------------------------------
+
+placed_cube(x: float, y: float, z: float, size: float) -> *Model {
+    m = loader.cube(size)
+    core.model_set_position(m, x, y, z)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+models() {
+    println("models")
+    ms = list.new()
+    // Cubes 1 m across: bounding radius sqrt(3)/2.
+    list.add_raw(ms, placed_cube(3.0, 0.0, 0.0, 1.0) as ptr)
+    list.add_raw(ms, placed_cube(0.0 - 3.0, 0.0, 0.0, 1.0) as ptr)
+    list.add_raw(ms, placed_cube(0.0, 5.0, 0.0, 1.0) as ptr)
+    list.add_raw(ms, placed_cube(1.0, 0.0, 1.0, 1.0) as ptr)
+    first = list.get_raw(ms, 0) as *Model
+    // The bounds are kept in 32-bit floats: the tests below use them as kept.
+    r = first.bounding_radius
+    check("a cube's bounding radius is half its diagonal (${r})", near(r, sqrt(3.0) * 0.5, 1e-6))
+    h = overlap.overlaps(8)
+    n = overlap.models(h, ms, overlap.sphere(v3(0.0, 0.0, 0.0), 3.0 - r))
+    check("a sphere reaching the near cubes' bounds exactly finds the three on the ground (${n})", n == 3)
+    check("nearest first: the one at (1, 0, 1)", overlap.hit_model(h, 0) == list.get_raw(ms, 3))
+    check("its distance its centre's less its radius", near(overlap.hit_distance(h, 0), sqrt(2.0) - r, 1e-12))
+    check("then the two 3 m off, tied, in list order", overlap.hit_model(h, 1) == list.get_raw(ms, 0) && overlap.hit_model(h, 2) == list.get_raw(ms, 1))
+    check("at 3 m less their radius", near(overlap.hit_distance(h, 1), 3.0 - r, 1e-12) && near(overlap.hit_distance(h, 2), 3.0 - r, 1e-12))
+    p = overlap.hit_point(h, 1)
+    check("the point is the bound's nearest to the centre", near(p.x, 3.0 - r, 1e-12) && p.y == 0.0 && p.z == 0.0)
+    n = overlap.models(h, ms, overlap.sphere(v3(0.0, 0.0, 0.0), 3.0 - r - 0.000001))
+    check("1e-6 m short of them it finds the near one alone (${n})", n == 1)
+    overlap.overlap_exclude(h, list.get_raw(ms, 3))
+    n = overlap.models(h, ms, overlap.sphere(v3(0.0, 0.0, 0.0), 3.0))
+    check("an excluded model is passed over (${n})", n == 2 && overlap.hit_model(h, 0) == list.get_raw(ms, 0))
+    overlap.overlap_include(h, list.get_raw(ms, 3))
+    n = overlap.models(h, ms, overlap.cone(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 0.3, 10.0))
+    check("a cone along x finds the cube ahead and the one 45 degrees off within its radius (${n})", n == 2)
+    n = overlap.models(h, ms, overlap.cone(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.1, 10.0))
+    check("a cone up finds the one overhead (${n})", n == 1 && overlap.hit_model(h, 0) == list.get_raw(ms, 2))
+    check("its distance from the apex less its radius", near(overlap.hit_distance(h, 0), 5.0 - r, 1e-12))
+    n = overlap.models(h, ms, overlap.capsule(v3(0.0 - 10.0, 0.0, 0.0), v3(10.0, 0.0, 0.0), 0.2))
+    check("a capsule along x finds the three on it and beside it (${n})", n == 3)
+    check("each at no distance from its segment but the near one", overlap.hit_distance(h, 0) == 0.0 && overlap.hit_distance(h, 1) == 0.0 &&
+          near(overlap.hit_distance(h, 2), 1.0 - r, 1e-12))
+    n = overlap.models(h, ms, overlap.box(v3(0.0, 2.5, 0.0), v3(0.5, 2.5 - r + 1e-9, 0.5), core.quat_ident()))
+    check("a box up to the overhead one's bound reaches it (${n})", n == 1)
+
+    // Room for one: the nearest kept, the rest counted.
+    one = overlap.overlaps(1)
+    n = overlap.models(one, ms, overlap.sphere(v3(0.0, 0.0, 0.0), 100.0))
+    check("room for one keeps the nearest (${n})", n == 1 && overlap.hit_model(one, 0) == list.get_raw(ms, 3))
+    check("and says three were left out (${overlap.hit_missed(one)})", overlap.hit_missed(one) == 3)
+    overlap.overlaps_free(one)
+
+    // An instanced model: each instance its own sphere.
+    crowd = loader.cube(1.0)
+    core.model_enable_instancing(crowd, 5)
+    xyz = calloc(15, 8) as float[]
+    k = 0
+    while k < 5 {
+        xyz[k * 3] = 2.0 * (k as float)
+        xyz[k * 3 + 1] = 0.0
+        xyz[k * 3 + 2] = 10.0
+        k = k + 1
+    }
+    core.model_set_instance_positions(crowd, xyz as ptr, 5)
+    core.model_recalculate_bounds(crowd)
+    free(xyz as ptr)
+    n = overlap.model(h, crowd, overlap.sphere(v3(4.0, 0.0, 10.0), 2.0 - r + 0.00001))
+    check("a sphere over an instanced model finds the instances it reaches (${n})", n == 3)
+    check("the middle one first, at no distance", overlap.hit_instance(h, 0) == 2 && overlap.hit_distance(h, 0) == 0.0)
+    check("its neighbours next, in index order", overlap.hit_instance(h, 1) == 1 && overlap.hit_instance(h, 2) == 3)
+    check("each named by its model", overlap.hit_model(h, 1) == crowd as ptr)
+    core.model_free(crowd)
+
+    k = 0
+    while k < list.size(ms) {
+        core.model_free(list.get_raw(ms, k) as *Model)
+        k = k + 1
+    }
+    list.free(ms)
+    overlap.overlaps_free(h)
+}
+
+// --- the physics world -----------------------------------------------------------------------
+
+world() -> *Engine {
+    e = engine.engine_new()
+    engine.engine_set_fixed_step(e, 1.0 / 240.0)
+    p = physics.attach(e)
+    physics.physics_set_gravity(p, core.vec3(0.0, 0.0, 0.0))
+    return e
+}
+
+ball(e: *Engine, name: string, at: Vec3, radius: float) -> *GameObject {
+    o = engine.object(e, name, null)
+    behaviour.object_set_position(o, at)
+    physics.rigidbody(o, physics.DYNAMIC)
+    physics.sphere_collider(o, radius, physics.material(0.6, 0.0), 1.0)
+    return o
+}
+
+crate(e: *Engine, name: string, at: Vec3, half: Vec3, kind: int) -> *GameObject {
+    o = engine.object(e, name, null)
+    behaviour.object_set_position(o, at)
+    physics.rigidbody(o, kind)
+    physics.box_collider(o, half, physics.material(0.6, 0.0), 1.0)
+    return o
+}
+
+world_queries() {
+    println("the physics world")
+    e = world()
+    p = physics.of(e)
+    a = ball(e, "A", v3(3.0, 0.0, 0.0), 0.5)
+    b = ball(e, "B", v3(0.0 - 3.0, 0.0, 0.0), 0.5)
+    c = ball(e, "C", v3(0.0, 0.0, 4.0), 0.5)
+    d = ball(e, "D", v3(0.0, 6.0, 0.0), 0.5)
+    wall = crate(e, "Wall", v3(0.0, 0.0, 0.0 - 5.0), v3(4.0, 2.0, 0.25), physics.STATIC)
+    h = overlap.overlaps(16)
+
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 2.5))
+    check("a sphere 2.5 m round touches A and B at its rim (${n})", n == 2)
+    check("tied, in the order they were made", overlap.hit_object(h, 0) == a as ptr && overlap.hit_object(h, 1) == b as ptr)
+    check("each 2.5 m off: its centre's distance less its radius", near(overlap.hit_distance(h, 0), 2.5, 1e-6) && near(overlap.hit_distance(h, 1), 2.5, 1e-6))
+    pt = overlap.hit_point(h, 0)
+    check("A's nearest point is its surface toward the centre", near(pt.x, 2.5, 1e-6) && near(pt.y, 0.0, 1e-6) && near(pt.z, 0.0, 1e-6))
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 2.499))
+    check("1 mm short of them, nothing (${n})", n == 0)
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("4.75 m round: A, B, C and the wall (${n})", n == 4)
+    check("nearest first: A, B, C, then the wall", overlap.hit_object(h, 0) == a as ptr && overlap.hit_object(h, 1) == b as ptr &&
+          overlap.hit_object(h, 2) == c as ptr && overlap.hit_object(h, 3) == wall as ptr)
+    check("the wall 4.75 m off and static", near(overlap.hit_distance(h, 3), 4.75, 1e-6) && overlap.hit_static(h, 3))
+    check("the balls not static", !overlap.hit_static(h, 0))
+
+    // A box: turned 45 degrees about up, its corner reaches along x.
+    q = core.quat(0.0, sin(PI / 8.0), 0.0, cos(PI / 8.0))
+    reach = 2.5 / sqrt(2.0)
+    n = physics.overlap_volume(p, h, overlap.box(v3(0.0, 0.0, 0.0), v3(reach, 1.0, reach), q))
+    check("a box turned 45 degrees touches A and B with its corners (${n})", n == 2)
+    n = physics.overlap_volume(p, h, overlap.box(v3(0.0, 0.0, 0.0), v3(reach - 0.001, 1.0, reach - 0.001), q))
+    check("a millimetre smaller, nothing (${n})", n == 0)
+    n = physics.overlap_volume(p, h, overlap.box(v3(0.0, 0.0, 0.0), v3(2.4, 1.0, 2.4), core.quat_ident()))
+    check("unturned and 2.4 m wide its faces reach neither (${n})", n == 0)
+    n = physics.overlap_volume(p, h, overlap.box(v3(0.0, 3.0, 0.0), v3(0.1, 2.5, 0.1), core.quat_ident()))
+    check("a tall thin box reaches D overhead (${n})", n == 1 && overlap.hit_object(h, 0) == d as ptr)
+    check("D measured from the box's centre", near(overlap.hit_distance(h, 0), 2.5, 1e-6))
+
+    // A capsule: a swing's arc, from the origin out along x past A.
+    n = physics.overlap_volume(p, h, overlap.capsule(v3(0.0, 0.0, 0.0), v3(5.0, 0.0, 0.0), 0.2))
+    check("a capsule along x meets A (${n})", n == 1 && overlap.hit_object(h, 0) == a as ptr)
+    check("A on its segment: no distance", overlap.hit_distance(h, 0) == 0.0)
+    n = physics.overlap_volume(p, h, overlap.capsule(v3(0.0, 1.0, 0.0), v3(5.0, 1.0, 0.0), 0.5))
+    check("1 m up with a 0.5 m radius it touches A's top (${n})", n == 1)
+    check("A 0.5 m from its segment", near(overlap.hit_distance(h, 0), 0.5, 1e-6))
+    n = physics.overlap_volume(p, h, overlap.capsule(v3(0.0, 1.0, 0.0), v3(5.0, 1.0, 0.0), 0.499))
+    check("with 0.499, nothing (${n})", n == 0)
+
+    // A cone: 20 degrees each side of +x, 10 m.
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 20.0 * PI / 180.0, 10.0))
+    check("a cone along x sees A (${n})", n == 1 && overlap.hit_object(h, 0) == a as ptr)
+    check("A 2.5 m from the apex", near(overlap.hit_distance(h, 0), 2.5, 1e-6))
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0 - 1.0), 0.5, 4.0))
+    check("one 4 m along -z does not reach the wall 4.75 m off (${n})", n == 0)
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0 - 1.0), 0.5, 4.8))
+    check("4.8 m does (${n})", n == 1 && overlap.hit_object(h, 0) == wall as ptr)
+    // Off its edge: A is at 0 degrees from x; a cone aimed 30 degrees off x
+    // with a 20 degree half angle misses its centre by 10 degrees: its edge
+    // passes 3 sin(10) = 0.52 m from A's centre, past its 0.5 m radius.
+    aim = v3(cos(30.0 * PI / 180.0), sin(30.0 * PI / 180.0), 0.0)
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), aim, 20.0 * PI / 180.0, 10.0))
+    check("a cone whose edge passes 0.52 m from A's centre misses it (${n})", n == 0)
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), aim, 21.0 * PI / 180.0, 10.0))
+    check("widened a degree, its edge 0.47 m off, it sees A (${n})", n == 1)
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.2, 5.6))
+    check("a cone up 5.6 m reaches D's underside at 5.5 (${n})", n == 1 && overlap.hit_object(h, 0) == d as ptr)
+    n = physics.overlap_volume(p, h, overlap.cone(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.2, 5.4))
+    check("5.4 m does not (${n})", n == 0)
+
+    // The filters.
+    physics.set_layer(c, 5)
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("C on layer 5 is seen by a query of every layer (${n})", n == 4)
+    overlap.overlap_mask(h, physics.ALL_LAYERS ^ physics.layer_mask(5))
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("and not by one masking layer 5 out (${n})", n == 3)
+    overlap.overlap_mask(h, physics.layer_mask(5))
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("a query of layer 5 alone sees C alone (${n})", n == 1 && overlap.hit_object(h, 0) == c as ptr)
+    overlap.overlap_mask(h, physics.ALL_LAYERS)
+    overlap.overlap_exclude(h, a as ptr)
+    overlap.overlap_exclude(h, wall as ptr)
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("A and the wall excluded, B and C (${n})", n == 2 && overlap.hit_object(h, 0) == b as ptr && overlap.hit_object(h, 1) == c as ptr)
+    overlap.overlap_clear_excluded(h)
+    overlap.overlap_statics(h, false)
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("the static world left out, the three balls (${n})", n == 3)
+    overlap.overlap_statics(h, true)
+    overlap.overlap_moving(h, false)
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 4.75))
+    check("the moving bodies left out, the wall (${n})", n == 1 && overlap.hit_object(h, 0) == wall as ptr)
+    overlap.overlap_moving(h, true)
+    // A trigger is not hit.
+    t = engine.object(e, "Trigger", null)
+    behaviour.object_set_position(t, v3(0.0, 0.0 - 2.0, 0.0))
+    physics.box_collider(t, v3(0.5, 0.5, 0.5), physics.material(0.6, 0.0), 1.0, true)
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 2.0))
+    check("a trigger in reach is not hit (${n})", n == 0)
+
+    // The ground as a mesh and as a height field: their nearest triangle.
+    ground = engine.object(e, "Ground", loader.plane(11, 1.0))
+    behaviour.object_set_position(ground, v3(100.0, 0.0, 0.0))
+    physics.mesh_collider_of_model(ground, physics.material(0.6, 0.0))
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(105.0, 0.75, 5.0), 0.8))
+    check("a sphere 0.75 m over a mesh floor touches it (${n})", n == 1 && overlap.hit_object(h, 0) == ground as ptr)
+    check("at its height over it", near(overlap.hit_distance(h, 0), 0.75, 1e-6))
+    hp = overlap.hit_point(h, 0)
+    check("its point straight under the centre", near(hp.x, 105.0, 1e-6) && near(hp.y, 0.0, 1e-6) && near(hp.z, 5.0, 1e-6))
+    field = engine.object(e, "Field", null)
+    _hf = physics.heightfield(field, 11, 11, 1.0) {
+        field_origin(v3(200.0, 1.0, 0.0))
+    }
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(205.0, 2.0, 5.0), 1.01))
+    check("a sphere 1 m over a height field touches it (${n})", n == 1 && overlap.hit_object(h, 0) == field as ptr)
+    check("at its height over it", near(overlap.hit_distance(h, 0), 1.0, 1e-6))
+    n = physics.overlap_volume(p, h, overlap.capsule(v3(203.0, 3.0, 5.0), v3(207.0, 1.5, 5.0), 0.6))
+    check("a slanted capsule over it measured from its lower end (${n})", n == 1 && near(overlap.hit_distance(h, 0), 0.5, 1e-6))
+    n = physics.overlap_volume(p, h, overlap.sphere(v3(205.0, 2.0, 5.0), 0.99))
+    check("1 cm short, nothing (${n})", n == 0)
+
+    // The same query twice: the same list.
+    n1 = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 100.0))
+    first = calloc(n1, 8) as ptr[]
+    k = 0
+    while k < n1 {
+        first[k] = overlap.hit_object(h, k)
+        k = k + 1
+    }
+    n2 = physics.overlap_volume(p, h, overlap.sphere(v3(0.0, 0.0, 0.0), 100.0))
+    same = n1 == n2
+    k = 0
+    while k < n1 && same {
+        if first[k] != overlap.hit_object(h, k) { same = false }
+        k = k + 1
+    }
+    free(first as ptr)
+    check("the same query twice gives the same list (${n1} hits)", same && n1 >= 6)
+    overlap.overlaps_free(h)
+    engine.engine_free(e)
+}
+
+// --- against brute force ---------------------------------------------------------------------
+
+struct Ball {
+    o: ptr
+    at: Vec3
+    radius: float
+}
+
+volume_of(kind: int) -> Volume {
+    c = v3(random() * 40.0 - 20.0, random() * 10.0 - 5.0, random() * 40.0 - 20.0)
+    if kind == 0 { return overlap.sphere(c, 1.0 + random() * 5.0) }
+    if kind == 1 {
+        axis = core.v3_normalize(v3(random() - 0.5, random() - 0.5, random() - 0.5))
+        turn = random() * PI
+        q = core.quat(axis.x * sin(turn * 0.5), axis.y * sin(turn * 0.5), axis.z * sin(turn * 0.5), cos(turn * 0.5))
+        return overlap.box(c, v3(0.5 + random() * 4.0, 0.5 + random() * 4.0, 0.5 + random() * 4.0), q)
+    }
+    if kind == 2 {
+        b = core.v3_add(c, v3(random() * 12.0 - 6.0, random() * 4.0 - 2.0, random() * 12.0 - 6.0))
+        return overlap.capsule(c, b, 0.3 + random() * 2.0)
+    }
+    axis = core.v3_normalize(v3(random() - 0.5, random() - 0.5, random() - 0.5))
+    return overlap.cone(c, axis, 0.1 + random() * 1.2, 3.0 + random() * 10.0)
+}
+
+brute_force() {
+    println("against brute force")
+    e = world()
+    p = physics.of(e)
+    count = 300
+    balls = calloc(count, sizeof(Ball)) as Ball[]
+    k = 0
+    while k < count {
+        at = v3(random() * 50.0 - 25.0, random() * 14.0 - 7.0, random() * 50.0 - 25.0)
+        r = 0.2 + random() * 1.0
+        balls[k] = Ball { o: ball(e, "Ball", at, r) as ptr, at: at, radius: r }
+        k = k + 1
+    }
+    h = overlap.overlaps(count)
+    names = ["spheres", "boxes", "capsules", "cones"]
+    kind = 0
+    while kind < 4 {
+        wrong = 0
+        hits = 0
+        unsure = 0
+        order_wrong = 0
+        distance_wrong = 0.0
+        q = 0
+        while q < 400 {
+            v = volume_of(kind)
+            n = physics.overlap_volume(p, h, v)
+            hits = hits + n
+            // Every ball: found exactly when its sphere touches the volume.
+            // A cone's polytope is inscribed: a ball touching the sector
+            // but within 2.5% of the radius of missing it may go either way.
+            band = 0.0
+            if kind == 3 { band = 0.025 * v.radius }
+            i = 0
+            while i < count {
+                gap = overlap.point_distance(v, balls[i].at) - balls[i].radius
+                found = false
+                j = 0
+                while j < n && !found {
+                    if overlap.hit_object(h, j) == balls[i].o { found = true }
+                    j = j + 1
+                }
+                if (gap <= 0.0 - band - 1e-6 && !found) || (gap > 1e-6 && found) {
+                    wrong = wrong + 1
+                    if wrong <= 3 { println("         ${names[kind]}: a ball ${gap} m off the volume was found: ${found}") }
+                }
+                if gap > 0.0 - band - 1e-6 && gap <= 1e-6 { unsure = unsure + 1 }
+                i = i + 1
+            }
+            // Nearest first, each at its centre's distance from the
+            // reference less its radius (0 for one the reference is in).
+            j = 0
+            while j < n {
+                if j > 0 && overlap.hit_distance(h, j) < overlap.hit_distance(h, j - 1) { order_wrong = order_wrong + 1 }
+                o = overlap.hit_object(h, j)
+                i = 0
+                while i < count {
+                    if balls[i].o == o {
+                        want = overlap.reference_distance(v, balls[i].at) - balls[i].radius
+                        if want < 0.0 { want = 0.0 }
+                        d = absf(overlap.hit_distance(h, j) - want)
+                        if d > distance_wrong { distance_wrong = d }
+                    }
+                    i = i + 1
+                }
+                j = j + 1
+            }
+            q = q + 1
+        }
+        check("400 ${names[kind]}: every one of 300 balls found exactly when it touches (${wrong} wrong of 120000, ${hits} hits, ${unsure} at the edge)", wrong == 0 && hits > 400)
+        check("  nearest first (${order_wrong} out of order), each at its distance (${distance_wrong} m off at worst)", order_wrong == 0 && distance_wrong < 1e-5)
+        kind = kind + 1
+    }
+
+    // The time a query takes, and that it allocates nothing: the same
+    // Overlaps, 10,000 times.
+    began = clock_ns()
+    total = 0
+    q = 0
+    while q < 10000 {
+        total = total + physics.overlap_volume(p, h, overlap.sphere(v3(balls[q % count].at.x, 0.0, balls[q % count].at.z), 3.0))
+        q = q + 1
+    }
+    us = (clock_ns() - began) / 1000
+    println("         10,000 sphere queries of 3 m among 300 bodies: ${us} us (${total} hits)")
+    began = clock_ns()
+    q = 0
+    while q < 10000 {
+        total = total + physics.overlap_volume(p, h, overlap.cone(balls[q % count].at, v3(1.0, 0.0, 0.0), 0.5, 8.0))
+        q = q + 1
+    }
+    cone_us = (clock_ns() - began) / 1000
+    println("         10,000 cone queries of 8 m: ${cone_us} us")
+    check("a sphere query among 300 bodies takes under 50 us (${us / 10000} us)", us < 500000)
+    free(balls as ptr)
+    overlap.overlaps_free(h)
+    engine.engine_free(e)
+}
+
+main() {
+    println("overlap queries (ae3d.overlap, physics.overlap_volume)")
+    volumes()
+    models()
+    world_queries()
+    brute_force()
+    if g_failures > 0 {
+        println("overlap: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+    println("overlap: all checks passed (${g_checks})")
+}

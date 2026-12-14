@@ -54,12 +54,16 @@ import std.heap
 import std.list
 import std.string
 import ae3d.core
+import ae3d.fdlibm
 import ae3d.behaviour
 
 exports (
     Usables, Kind, usables_new, usables_free, kind_read, kind_free, kind_slots, kind_error,
     add, remove, moved, slots, find, find_every, claim, release, claimant, slot_at, slot_facing, slot_approach,
     slot_object, slot_name, slot_tagged, slot_enter, slot_loop, slot_exit, slot_enter_from, slot_loop_from, slot_exit_from, slot_enter_span, slot_loop_span, slot_exit_span, slot_lands,
+    Action, action, action_new, action_remove, action_at, action_reach, action_angle, action_side, action_hold, action_priority, action_enabled, action_sight, action_data, action_key_label,
+    action_key, action_label, action_prompt, action_point, action_object, action_is_enabled, action_hold_seconds, action_get_data, actions,
+    focus, focus_every, hold, hold_progress, held_action, sight, view_weight, sight_asked, MOST_CANDIDATES,
     LANDS_PELVIS, LANDS_HAND_L, LANDS_HAND_R, LANDS_FEET
 )
 
@@ -114,6 +118,22 @@ struct Usables {
     keys: ptr                      // int[]: each sorted slot's key
     count: int                     // slots sorted
     dirty: bool
+    // What a player can do (action): list of *Action, gridded as the slots are.
+    actions: ptr
+    action_sorted: ptr             // int[]
+    action_keys: ptr               // int[]
+    action_count: int
+    action_dirty: bool
+    reach_most: float              // the longest reach of any action
+    sight_check: fn(Vec3, Vec3, ptr, ptr) -> bool   // whether the eye sees a point (from, to, its object, context), or null
+    sight_context: ptr
+    view_weight: float             // how much being looked at counts against being near (focus)
+    candidates: ptr                // int[MOST_CANDIDATES], focus's own
+    ranks: ptr                     // float[MOST_CANDIDATES]
+    sight_asked: int               // sight checks the last focus asked
+    holding: ptr                   // *Action the hold is for, or null
+    held_for: float
+    spent: bool                    // the press now down has been used (or came before the focus)
 }
 
 var g_text: string = ""
@@ -131,6 +151,11 @@ usables_new(cell: float) -> *Usables {
     if u.cell <= 0.0 { u.cell = 2.0 }
     u.slots = list.new()
     u.dirty = true
+    u.actions = list.new()
+    u.action_dirty = true
+    u.view_weight = 1.0
+    u.candidates = calloc(MOST_CANDIDATES, 4)
+    u.ranks = calloc(MOST_CANDIDATES, 8)
     return u
 }
 
@@ -144,6 +169,20 @@ usables_free(u: *Usables) {
     list.free(u.slots)
     if u.sorted != null { free(u.sorted) }
     if u.keys != null { free(u.keys) }
+    i = 0
+    while i < list.size(u.actions) {
+        a = list.get_raw(u.actions, i) as *Action
+        string.free(a.key)
+        string.free(a.label)
+        string.free(a.prompt)
+        heap.free(a)
+        i = i + 1
+    }
+    list.free(u.actions)
+    if u.action_sorted != null { free(u.action_sorted) }
+    if u.action_keys != null { free(u.action_keys) }
+    free(u.candidates)
+    free(u.ranks)
     heap.free(u)
 }
 
@@ -310,10 +349,21 @@ remove(u: *Usables, o: *GameObject) {
         i = i + 1
     }
     u.dirty = true
+    i = 0
+    while i < list.size(u.actions) {
+        a = list.get_raw(u.actions, i) as *Action
+        if a.object == o as ptr { a.gone = true }
+        i = i + 1
+    }
+    u.action_dirty = true
+    if u.holding != null && (u.holding as *Action).gone { u.holding = null }
 }
 
-// An object has moved: its slots found where it is now.
-moved(u: *Usables) { u.dirty = true }
+// An object has moved: its slots and actions found where it is now.
+moved(u: *Usables) {
+    u.dirty = true
+    u.action_dirty = true
+}
 
 slots(u: *Usables) -> int { return list.size(u.slots) }
 
@@ -600,4 +650,432 @@ take_file(s: *SlotKind, which: int) -> string {
 rest_of_line() -> string {
     if at_line_end() { return string.copy("") }
     return next_token()
+}
+
+// --- actions: what a player can do here, and the prompt for it ------------------------------------------
+//
+// A slot is where a figure goes to sit or work; an action is what the player
+// can do at a thing from where they stand: open this gate, pull this lever,
+// pick up this key. Each has the key that does it and a label for the HUD's
+// prompt, how far it reaches and how far off the player's view it may be,
+// the side it is used from, how long the key is held for it, a priority
+// over others in reach, and whether it is on now:
+//
+//     gate_open = usable.action(u, gate, "E", "Open gate") {
+//         action_at(core.vec3(0.0, 1.1, 0.0))      // the handle, in the gate's frame
+//         action_reach(2.0)
+//         action_side(core.vec3(0.0, 0.0, 1.0), 1.4)  // from in front, within 80 degrees
+//         action_hold(0.6)                          // held for 0.6 s
+//     }
+//     usable.sight(u, physics.sight_clear, p as ptr)  // seen past walls only
+//
+//     // every frame:
+//     a = usable.focus(u, eye, look)                // the one to prompt for, or null
+//     if usable.hold(u, a, input.down(i, "use"), delta) { open(a) }
+//     if a != null {
+//         hud.text(hud, x, y, 24.0, usable.action_prompt(a), white)      // "E — Open gate"
+//         ring(usable.hold_progress(u))
+//     }
+//
+// focus picks, among the enabled actions in reach of the eye, within their
+// view angle of the look and on their side: the highest priority, then the
+// best of nearness and being looked at -- distance over reach plus
+// view_weight times angle over view angle (1 by default; 0 for the nearest)
+// -- then the first added. Line of sight, when a sight check is given, is
+// asked of those in that order until one is seen: one or two checks a
+// frame, not one an action. The actions are gridded as the slots are, so a
+// world of thousands is asked in microseconds; one that moves says so
+// (moved).
+
+// The most actions focus weighs at once (the best kept past that).
+const MOST_CANDIDATES = 64
+
+struct Action {
+    usables: ptr                   // *Usables
+    object: ptr                    // *GameObject
+    at: Vec3                       // the point used, in the object's frame
+    key: string
+    label: string
+    prompt: string                 // key, " — ", label
+    priority: int
+    reach: float                   // metres from the eye
+    angle: float                   // radians off the look it may be
+    side: Vec3                     // the side it is used from, in the object's frame; zero: any
+    side_angle: float              // radians off that side (level) the eye may be
+    hold: float                    // seconds the key is held for it; 0, a press
+    enabled: bool
+    sight: bool                    // whether the eye must see it (when a sight check is given)
+    gone: bool
+    index: int                     // its place in the actions
+    data: ptr                      // the game's own
+}
+
+// What the player can do at `o` with `key`, labelled `label`: at the
+// object's origin, reaching 2 m, within 40 degrees of the look, from any
+// side, on a press, priority 0, needing sight; the block after it sets the
+// rest (action_at, action_reach, action_angle, action_side, action_hold,
+// action_priority, action_enabled, action_sight, action_data). Null for no
+// object.
+action(u: *Usables, o: *GameObject, key: string, label: string) -> *Action {
+    return action_new(u, o, key, label)
+}
+
+action_new(u: *Usables, o: *GameObject, key: string, label: string) -> *Action {
+    if u == null || o == null { return null }
+    a = heap.new(Action)
+    a.usables = u as ptr
+    a.object = o as ptr
+    a.at = core.vec3(0.0, 0.0, 0.0)
+    a.key = string.copy(key)
+    a.label = string.copy(label)
+    a.prompt = prompt_of(a.key, a.label)
+    a.reach = 2.0
+    a.angle = 0.7
+    a.side = core.vec3(0.0, 0.0, 0.0)
+    a.side_angle = 3.141592653589793
+    a.enabled = true
+    a.sight = true
+    a.index = list.size(u.actions)
+    list.add_raw(u.actions, a as ptr)
+    if a.reach > u.reach_most { u.reach_most = a.reach }
+    u.action_dirty = true
+    return a
+}
+
+prompt_of(key: string, label: string) -> string {
+    head = string.concat(key, " — ")
+    whole = string.concat(head, label)
+    string.free(head)
+    return whole
+}
+
+// The action gone: never focused again. Its object's actions all go with
+// remove.
+action_remove(_ctx: ptr) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.gone = true
+    u = a.usables as *Usables
+    u.action_dirty = true
+    if u.holding == a as ptr { u.holding = null }
+}
+
+// ── Settings: in the block, or called with the action first ─────────────
+
+// The point used, in the object's frame (its origin when not set): the
+// handle, the lever's grip. Reach and view are measured to it.
+action_at(_ctx: ptr, at: Vec3) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.at = at
+    (a.usables as *Usables).action_dirty = true
+}
+// Metres from the eye it is reached at (2 when not set).
+action_reach(_ctx: ptr, metres: float) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.reach = metres
+    if a.reach < 0.0 { a.reach = 0.0 }
+    u = a.usables as *Usables
+    if a.reach > u.reach_most { u.reach_most = a.reach }
+}
+// Radians off the look it may be and still be focused (0.7, 40 degrees,
+// when not set; pi for anywhere round).
+action_angle(_ctx: ptr, radians: float) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.angle = core.clampf(radians, 0.0, 3.141592653589793)
+}
+// Used from one side: the eye within `radians` (level) of `side`, a
+// direction in the object's frame -- a door's handle from in front, a
+// terminal from its screen. A zero side: any.
+action_side(_ctx: ptr, side: Vec3, radians: float) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.side = core.v3_normalize(core.vec3(side.x, 0.0, side.z))
+    a.side_angle = core.clampf(radians, 0.0, 3.141592653589793)
+}
+// Seconds the key is held for it (0, a press, when not set).
+action_hold(_ctx: ptr, seconds: float) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.hold = seconds
+    if a.hold < 0.0 { a.hold = 0.0 }
+}
+// Its priority: a higher one is focused over any lower in reach and view
+// (0 when not set).
+action_priority(_ctx: ptr, priority: int) {
+    a = _ctx as *Action
+    if a != null { a.priority = priority }
+}
+// On or off: an off action is never focused (a locked gate, a spent lever).
+action_enabled(_ctx: ptr, on: bool) {
+    a = _ctx as *Action
+    if a == null { return }
+    a.enabled = on
+    u = a.usables as *Usables
+    if !on && u.holding == a as ptr { u.holding = null }
+}
+// Whether the eye must see it, when a sight check is given (it must when
+// not set): a pick-up felt for in the dark need not be.
+action_sight(_ctx: ptr, needed: bool) {
+    a = _ctx as *Action
+    if a != null { a.sight = needed }
+}
+// The game's own, read back with action_get_data.
+action_data(_ctx: ptr, data: @keep ptr) {
+    a = _ctx as *Action
+    if a != null { a.data = data }
+}
+// Its key and label changed: "E", "Close gate".
+action_key_label(_ctx: ptr, key: string, label: string) {
+    a = _ctx as *Action
+    if a == null { return }
+    string.free(a.key)
+    string.free(a.label)
+    string.free(a.prompt)
+    a.key = string.copy(key)
+    a.label = string.copy(label)
+    a.prompt = prompt_of(a.key, a.label)
+}
+
+action_key(a: *Action) -> string { if a == null { return "" } return a.key }
+action_label(a: *Action) -> string { if a == null { return "" } return a.label }
+// The HUD's line: its key, a dash, its label ("E — Open gate"). Kept on the
+// action: nothing is made a frame.
+action_prompt(a: *Action) -> string { if a == null { return "" } return a.prompt }
+// Its point in the world now, for the HUD to put the prompt over.
+action_point(a: *Action) -> Vec3 {
+    if a == null { return core.vec3(0.0, 0.0, 0.0) }
+    return world_point(a.object as *GameObject, a.at)
+}
+action_object(a: *Action) -> *GameObject { if a == null { return null } return a.object as *GameObject }
+action_is_enabled(a: *Action) -> bool { return a != null && a.enabled && !a.gone }
+action_hold_seconds(a: *Action) -> float { if a == null { return 0.0 } return a.hold }
+action_get_data(a: *Action) -> ptr { if a == null { return null } return a.data }
+actions(u: *Usables) -> int { return list.size(u.actions) }
+
+// The sight check focus asks, `check(from, to, object, context)` true when
+// the eye at `from` sees the point `to` on `object` (physics.sight_clear
+// with the physics as context: a ray that meets nothing before it but the
+// object itself); null for none.
+sight(u: *Usables, check: fn(Vec3, Vec3, ptr, ptr) -> bool, context: @keep ptr) {
+    u.sight_check = check
+    u.sight_context = context
+}
+
+// How much being looked at counts against being near in focus: 1 when not
+// set, 0 for the nearest alone.
+view_weight(u: *Usables, weight: float) {
+    u.view_weight = weight
+    if u.view_weight < 0.0 { u.view_weight = 0.0 }
+}
+
+// How many sight checks the last focus asked.
+sight_asked(u: *Usables) -> int { return u.sight_asked }
+
+// ── Focus ───────────────────────────────────────────────────────────────
+
+// The action's rank from the eye, or -1 when it is out of reach, out of
+// view, off its side, off or gone. Lower is better; priority comes first.
+action_score(u: *Usables, a: *Action, eye: Vec3, look: Vec3) -> float {
+    if a.gone || !a.enabled { return 0.0 - 1.0 }
+    p = action_point(a)
+    to = core.v3_sub(p, eye)
+    d = core.v3_len(to)
+    if d > a.reach { return 0.0 - 1.0 }
+    off = 0.0
+    if d > 0.000001 {
+        c = core.clampf(core.v3_dot(look, to) / d, 0.0 - 1.0, 1.0)
+        off = fdlibm.acos(c)
+    }
+    if off > a.angle { return 0.0 - 1.0 }
+    if a.side.x != 0.0 || a.side.z != 0.0 {
+        side = core.quat_apply(behaviour.object_rotation(a.object as *GameObject), a.side)
+        back = core.vec3(eye.x - p.x, 0.0, eye.z - p.z)
+        level = core.v3_len(back)
+        side_level = core.v3_len(core.vec3(side.x, 0.0, side.z))
+        if level > 0.000001 && side_level > 0.000001 {
+            c = core.clampf((side.x * back.x + side.z * back.z) / (level * side_level), 0.0 - 1.0, 1.0)
+            if fdlibm.acos(c) > a.side_angle { return 0.0 - 1.0 }
+        }
+    }
+    score = 0.0
+    if a.reach > 0.0 { score = d / a.reach }
+    if a.angle > 0.0 { score = score + u.view_weight * off / a.angle }
+    return score
+}
+
+// Whether candidate x (an action index, its score) goes before y.
+ranks_before(u: *Usables, xi: int, xs: float, yi: int, ys: float) -> bool {
+    xa = list.get_raw(u.actions, xi) as *Action
+    ya = list.get_raw(u.actions, yi) as *Action
+    if xa.priority != ya.priority { return xa.priority > ya.priority }
+    if xs != ys { return xs < ys }
+    return xi < yi
+}
+
+// A candidate into the ranked buffer; `n` kept so far. The count kept.
+rank_in(u: *Usables, n: int, i: int, score: float) -> int {
+    cands = u.candidates as int[]
+    ranks = u.ranks as float[]
+    count = n
+    if count == MOST_CANDIDATES {
+        if !ranks_before(u, i, score, cands[count - 1], ranks[count - 1]) { return count }
+        count = count - 1
+    }
+    k = count
+    while k > 0 && ranks_before(u, i, score, cands[k - 1], ranks[k - 1]) {
+        cands[k] = cands[k - 1]
+        ranks[k] = ranks[k - 1]
+        k = k - 1
+    }
+    cands[k] = i
+    ranks[k] = score
+    return count + 1
+}
+
+// The first ranked candidate the eye sees.
+seen_first(u: *Usables, n: int, eye: Vec3) -> *Action {
+    cands = u.candidates as int[]
+    u.sight_asked = 0
+    k = 0
+    while k < n {
+        a = list.get_raw(u.actions, cands[k]) as *Action
+        if !a.sight || u.sight_check == null { return a }
+        check = u.sight_check
+        u.sight_asked = u.sight_asked + 1
+        if check(eye, action_point(a), a.object, u.sight_context) { return a }
+        k = k + 1
+    }
+    return null
+}
+
+// The action to prompt for, the eye at `eye` looking along `look`: see the
+// top of this part. Null when there is none.
+focus(u: *Usables, eye: Vec3, look_in: Vec3) -> *Action {
+    if u == null { return null }
+    if u.action_dirty { regrid_actions(u) }
+    look = core.v3_normalize(look_in)
+    sorted = u.action_sorted as int[]
+    keys = u.action_keys as int[]
+    reach = u.reach_most
+    cx0 = cell_of(eye.x - reach, u.cell)
+    cx1 = cell_of(eye.x + reach, u.cell)
+    cz0 = cell_of(eye.z - reach, u.cell)
+    cz1 = cell_of(eye.z + reach, u.cell)
+    n = 0
+    cz = cz0
+    while cz <= cz1 {
+        cx = cx0
+        while cx <= cx1 {
+            key = cell_key(cx, cz)
+            m = first_with(keys, u.action_count, key)
+            while m < u.action_count && keys[m] == key {
+                i = sorted[m]
+                score = action_score(u, list.get_raw(u.actions, i) as *Action, eye, look)
+                if score >= 0.0 { n = rank_in(u, n, i, score) }
+                m = m + 1
+            }
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+    return seen_first(u, n, eye)
+}
+
+// The same over every action: what focus must give, for a test to hold it to.
+focus_every(u: *Usables, eye: Vec3, look_in: Vec3) -> *Action {
+    if u == null { return null }
+    look = core.v3_normalize(look_in)
+    n = 0
+    i = 0
+    while i < list.size(u.actions) {
+        score = action_score(u, list.get_raw(u.actions, i) as *Action, eye, look)
+        if score >= 0.0 { n = rank_in(u, n, i, score) }
+        i = i + 1
+    }
+    return seen_first(u, n, eye)
+}
+
+// Every action's cell found again, the actions sorted by it.
+regrid_actions(u: *Usables) {
+    n = list.size(u.actions)
+    if u.action_sorted != null { free(u.action_sorted) }
+    if u.action_keys != null { free(u.action_keys) }
+    u.action_sorted = calloc(n + 1, 4)
+    u.action_keys = calloc(n + 1, 4)
+    sorted = u.action_sorted as int[]
+    keys = u.action_keys as int[]
+    count = 0
+    i = 0
+    while i < n {
+        a = list.get_raw(u.actions, i) as *Action
+        if !a.gone {
+            p = action_point(a)
+            key = cell_key(cell_of(p.x, u.cell), cell_of(p.z, u.cell))
+            k = count
+            while k > 0 && keys[k - 1] > key {
+                keys[k] = keys[k - 1]
+                sorted[k] = sorted[k - 1]
+                k = k - 1
+            }
+            keys[k] = key
+            sorted[k] = i
+            count = count + 1
+        }
+        i = i + 1
+    }
+    u.action_count = count
+    u.action_dirty = false
+}
+
+// ── Holding the key ─────────────────────────────────────────────────────
+
+// The key for focused action `a` down (`pressed`) or not this frame of
+// `delta` seconds: true the frame it is used -- at the press for a press
+// action, once held its seconds for a held one. A key already down when
+// the focus came, or kept down after a use, must be let go first; letting
+// go early, or the focus moving, starts the hold again.
+hold(u: *Usables, a: *Action, pressed: bool, delta: float) -> bool {
+    if u == null { return false }
+    if a != null && !action_is_enabled(a) { a = null }
+    if (a as ptr) != u.holding {
+        u.holding = a as ptr
+        u.held_for = 0.0
+        u.spent = pressed
+    }
+    if a == null { return false }
+    if !pressed {
+        u.held_for = 0.0
+        u.spent = false
+        return false
+    }
+    if u.spent { return false }
+    if a.hold <= 0.0 {
+        u.spent = true
+        return true
+    }
+    u.held_for = u.held_for + delta
+    if u.held_for >= a.hold {
+        u.held_for = a.hold
+        u.spent = true
+        return true
+    }
+    return false
+}
+
+// How far through its hold the focused action is, 0 to 1 (0 for a press
+// action, or none): for the HUD's ring.
+hold_progress(u: *Usables) -> float {
+    if u == null || u.holding == null { return 0.0 }
+    a = u.holding as *Action
+    if a.hold <= 0.0 { return 0.0 }
+    return core.clampf(u.held_for / a.hold, 0.0, 1.0)
+}
+
+// The action the hold is for now, or null.
+held_action(u: *Usables) -> *Action {
+    if u == null { return null }
+    return u.holding as *Action
 }

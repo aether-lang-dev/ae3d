@@ -116,6 +116,7 @@ struct Weather {
     float fog_end;
     vec3 fog_radiance;
     float fog_intensity;
+    vec4 fog_height;
     float overcast;
     vec3 overcast_colour;
 };
@@ -495,6 +496,19 @@ float ae3d_shaders_sea_sea_caustics() {
     return combined * water.caustics_intensity * attenuation;
 }
 
+float ae3d_shaders_lit_fog_height_share() {
+    float falloff = climate.fog_height.y;
+    float h0 = max(eye.position.y - climate.fog_height.x, 0.0);
+    float h1 = max(world_pos.y - climate.fog_height.x, 0.0);
+    float d0 = exp(0.0 - falloff * h0);
+    float rise = (h1 - h0) * falloff;
+    float mean = d0;
+    if (abs(rise) > 0.0001) {
+        mean = (d0 - exp(0.0 - falloff * h1)) / rise;
+    }
+    return climate.fog_height.z + (1.0 - climate.fog_height.z) * mean;
+}
+
 vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return vec2(0.0);
@@ -708,7 +722,11 @@ void main() {
     float caustic = ae3d_shaders_sea_sea_caustics();
     lit = lit + sun * (caustic * 0.1 * cover);
     if (climate.fog != 0) {
-        float haze = smoothstep(climate.fog_start, climate.fog_end, distance_from_camera) * climate.fog_intensity;
+        float fog_reach = distance_from_camera;
+        if (climate.fog_height.y > 0.0) {
+            fog_reach = distance_from_camera * ae3d_shaders_lit_fog_height_share();
+        }
+        float haze = smoothstep(climate.fog_start, climate.fog_end, fog_reach) * climate.fog_intensity;
         lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
     }
     if (eye.depth_on == 1 && below < 999.0) {
