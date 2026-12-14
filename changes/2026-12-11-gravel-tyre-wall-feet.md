@@ -86,7 +86,7 @@
   0.23 m up, was locked there, let go the next frame and held four frames
   as the clip swung on, then caught up at 8.6 m/s (seed 8 person 13). A
   touch sets a slip down only where the clip has the foot down. Over the
-  plaza's seeds 3 to 8 the worst toe thrown goes 8.41 / 3.67 / 2.20 / 4.87
+  plaza's seeds 3 to 8 the worst toe thrown goes 8.41 / 3.24 / 2.20 / 4.87
   / 5.44 / 8.60 to 4.15 / 3.67 / 2.95 / 4.87 / 3.51 / 4.39 m/s (main
   4.12 / 5.22 / 3.60 / 4.14 / 6.02 / 4.39).
 - **Hold cost (#1198, part):** the hands' keep-out reads each torso
