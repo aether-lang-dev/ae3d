@@ -731,11 +731,14 @@ RTX 4070 Ti a frame takes 0.34 ms with no refreshed probe, and 0.63, 0.72
 and 1.11 ms refreshing 1, 2 and 6 faces a frame. A face is the scene drawn
 at 128 texels, so its cost follows the scene's draws. A face is drawn as
 a capture, as Unreal's scene captures and HDRP's probe frame settings
-draw theirs: no grass, no ray tracing, no model under two texels across
-(its bounding radius under 0.0156 of its distance), and no shadows unless
-`engine_reflection_probe_set_shadows(e, id, true)` asks for the maps.
-Drawn with everything, a face cost Paddock's race 2.3 ms, near the
-window's own frame at 1080p. The faces are drawn before the window's frame
+draw theirs: no grass, no ray tracing, no skinned figures or crowds, no
+model under four texels across (its bounding radius under 0.031 of its
+distance), no screen effects (occlusion, screen reflections, the temporal
+pass, depth of field, motion blur) and so no depth split for them, and no
+shadows unless `engine_reflection_probe_set_shadows(e, id, true)` asks
+for the maps. Drawn with everything, a face cost Paddock's race 2.3 ms,
+near the window's own frame at 1080p; with the grass and rays left out,
+2.15 ms, 1.9 of it the opaque draws. The faces are drawn before the window's frame
 sets anything of its own, so a probe's hidden layers never reach the
 window's view. A capture is six small scene draws in
 the frame it is asked for. In the shading, a pixel reads one texel per
