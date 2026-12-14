@@ -49,8 +49,8 @@ import std.string
 import ae3d.gpu
 import ae3d.gpu (GpuShader, GpuLayout, vertex)
 import ae3d.shaders.frame
-import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, WorldLight, WorldState, Weather, Presses)
-import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
+import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, Reflections, WorldLight, WorldState, Weather, Presses)
+import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, texture_layer_lod, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
                        abs, sign, clamp, smoothstep, mix, fract, floor, min_v3, max_v3, clamp_v3, mix_v3, mix_v4,
                        length_v2, length_v3, mul, normalize, normalize_v2, cross, distance, sqrt, sin, cos, tan, exp, pow,
                        log2, reflect, texture, texture_lod, texture_size, floor_v2, floor_v3, fract_v2, fract_v3, clamp_v2,
@@ -568,11 +568,11 @@ fn surface_offset(f: string) -> int {
 // ones'.
 const IMAGE_UNIFORMS[] = ["textureSampler", "normalMap", "sceneDepth", "damageMask", "shadowMap", "clusterLights",
                           "clusterWords", "lampShadowMap", "occlusionMap", "skyLight", "brdfLut", "skyIrradiance",
-                          "skinRows", "emissiveMap", "fieldMap", "surfaceMap", "layerMaps", "decalMaps"]
+                          "skinRows", "emissiveMap", "fieldMap", "surfaceMap", "layerMaps", "decalMaps", "reflectionMaps"]
 const IMAGE_NAMES[] = ["colour_map", "normal_map", "scene_depth", "damage_mask", "shadow_map", "cluster_lights",
                        "cluster_words", "lamp_shadow_map", "occlusion_map", "sky_light", "brdf_lut", "sky_irradiance",
-                       "skin_rows", "emissive_map", "field_map", "surface_map", "layer_maps", "decal_maps"]
-const IMAGE_COUNT = 18
+                       "skin_rows", "emissive_map", "field_map", "surface_map", "layer_maps", "decal_maps", "reflection_maps"]
+const IMAGE_COUNT = 19
 
 // The GLSL name the quoted scene shaders give what the hand-written ones
 // called `name`, which OpenGL sets it by: viewPos is eye.position,
@@ -659,6 +659,11 @@ place(s: *GpuShader) {
     // the lamps' (9; 6 to 8 are the probes'). Their records and lists are
     // in the lamps' buffers.
     _dm = gpu.capture_binding(s, "decal_maps", 1, 9)
+    // The reflection probes' maps (#1322): the world's 6, after the sky's light.
+    _rm = gpu.capture_binding(s, "reflection_maps", 2, 6)
+    // Read by a fixed sampler on Metal where the stage is past its 16
+    // samplers: the traced shader's, which Metal does not run (no ray query).
+    _rf = gpu.fixed_sampler(s, "reflection_maps")
     gpu.read_in_place(s)
 }
 
@@ -1228,7 +1233,7 @@ coat_fresnel(c: float) -> float {
 // coat.
 @quotable
 coat_sky(base: vec3, v: vec3, coat_n: vec3, coat: float, coat_rough: float, gi_off: int, ibl: int, ibl_intensity: float,
-         sky_light_map: Texture, brdf_lut: Texture) -> vec3 {
+         sky_light_map: Texture, brdf_lut: Texture, p: vec3, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8], reflection_maps: TextureArray) -> vec3 {
     if coat <= 0.0 || gi_off != 0 {
         return base
     }
@@ -1238,7 +1243,8 @@ coat_sky(base: vec3, v: vec3, coat_n: vec3, coat: float, coat_rough: float, gi_o
         return covered
     }
     ab = xy(texture(brdf_lut, vec2(nv, coat_rough)))
-    return covered + sky_reflection(reflect(-v, coat_n), coat_rough, sky_light_map) * ((0.04 * ab.x + ab.y) * coat * ibl_intensity)
+    return covered + scene_reflection(p, reflect(-v, coat_n), coat_rough, sky_light_map, rcount, rat, rlow, rhigh, reflection_maps) *
+                     ((0.04 * ab.x + ab.y) * coat * ibl_intensity)
 }
 
 @quotable
@@ -2529,10 +2535,57 @@ sky_reflection(r: vec3, rough: float, sky_light_map: Texture) -> vec3 {
     return rgb(texture_lod(sky_light_map, oct_uv(r, 256.0), level))
 }
 
+// What is reflected about `r` from `p` at `rough` (#1322): the reflection
+// probes placed round p, each box-projected (the ray from p to its box's
+// far side read from the probe's centre: Lagarde and Zanuttini, Local
+// Image-based Lighting With Parallax-corrected Cubemaps, SIGGRAPH 2012),
+// weighed in over the last `blend` metres inside its box and laid over
+// those after it (the renderer lists them smallest first, as UE5 draws its
+// captures), and the sky through what they leave. No probe, the sky's.
+@quotable
+scene_reflection(p: vec3, r: vec3, rough: float, sky_light_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8],
+                 reflection_maps: TextureArray) -> vec3 {
+    sky = sky_reflection(r, rough, sky_light_map)
+    if rcount <= 0 {
+        return sky
+    }
+    level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0)
+    found = splat3(0.0)
+    left = 1.0
+    for (k = 0; k < 8; k++) {
+        if k < rcount && left > 0.001 {
+            lo = xyz(rlow[k])
+            hi = xyz(rhigh[k])
+            inside = min(min(min(p.x - lo.x, hi.x - p.x), min(p.y - lo.y, hi.y - p.y)), min(p.z - lo.z, hi.z - p.z))
+            if inside > 0.0 {
+                w = clamp(inside / max(rat[k].w, 0.0001), 0.0, 1.0)
+                safe = vec3(sign_or_one(r.x) * max(abs(r.x), 0.00001), sign_or_one(r.y) * max(abs(r.y), 0.00001),
+                            sign_or_one(r.z) * max(abs(r.z), 0.00001))
+                far = max_v3((hi - p) / safe, (lo - p) / safe)
+                reach = min(min(far.x, far.y), far.z)
+                d = normalize(p + r * reach - xyz(rat[k]))
+                c = rgb(texture_layer_lod(reflection_maps, oct_uv(d, 128.0), float_of(k), level))
+                found = found + c * (w * left)
+                left = left * (1.0 - w)
+            }
+        }
+    }
+    return found + sky * left
+}
+
+// 1 for x at or over 0, -1 under: sign, never 0.
+@quotable
+sign_or_one(x: float) -> float {
+    if x < 0.0 {
+        return 0.0 - 1.0
+    }
+    return 1.0
+}
+
 @quotable
 sky_lit(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: float, ndotv: float, gi_off: int, ibl: int,
           ibl_intensity: float, sky_irradiance_map: Texture, sky_light_map: Texture, brdf_lut: Texture,
-          diffuse_through: vec4) -> vec3 {
+          diffuse_through: vec4, p: vec3, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8], reflection_maps: TextureArray) -> vec3 {
     if gi_off != 0 {
         return splat3(0.0)
     }
@@ -2549,7 +2602,7 @@ sky_lit(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: float, nd
         return diffuse
     }
     ab = xy(texture(brdf_lut, vec2(ndotv, rough)))
-    specular = sky_reflection(reflect(-v, n), rough, sky_light_map) * (f0 * ab.x + splat3(ab.y))
+    specular = scene_reflection(p, reflect(-v, n), rough, sky_light_map, rcount, rat, rlow, rhigh, reflection_maps) * (f0 * ab.x + splat3(ab.y))
     return diffuse + specular * ibl_intensity
 }
 
@@ -2598,7 +2651,8 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
           scene_depth: Texture, damage_mask: Texture, shadow_map: Texture, cluster_lights: Vec4s, cluster_words: Floats,
           lamp_shadow_map: Texture, occlusion_map: Texture, sky_light: Texture, brdf_lut: Texture,
           sky_irradiance: Texture, emissive_map: Texture, surface_map: Texture,
-          layer_maps: TextureArray, decal_maps: TextureArray) -> *GpuShader {
+          layer_maps: TextureArray, decal_maps: TextureArray, reflections: Reflections,
+          reflection_maps: TextureArray) -> *GpuShader {
     s = gpu.fragment("lit") quote | f: LitVaryings | {
         // A cut model's far side, not drawn (#545); a wound's core a hole (#543).
         if clipped_away(f.BindPos, cut.on, f.ClipLimb, cut.detached, cut.plane, cut.noise, cut.noise_scale) {
@@ -3081,9 +3135,10 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         }
         shut = mix(1.0, f.Occlusion, world.occlusion_strength) * screen_occlusion(eye.history, f.ClipPrev, occlusion_map) * baked_ao
         colour0 = coat_sky(sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
-                                   shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut, material.diffuse_transmission),
+                                   shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut, material.diffuse_transmission,
+                                   f.FragPos, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps),
                            view_dir, coat_n, coat, coat_rough, world.gi_off, shading.ibl, shading.ibl_intensity, sky_light,
-                           brdf_lut) * shut + lo
+                           brdf_lut, f.FragPos, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps) * shut + lo
 
         distance_to_camera = length_v3(f.FragPos - eye.position)
         colour2 = colour0 + caustic_light(f.FragPos, norm, shading.caustics, shading.caustics_water_level, shading.caustics_scale,
@@ -3146,7 +3201,8 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
           lamp_shadow_map: Texture, occlusion_map: Texture, sky_light: Texture, brdf_lut: Texture,
           sky_irradiance: Texture, scene: AccelerationStructure, ddgi_irradiance: Texture, ddgi_distance: Texture,
           ddgi_state: Vec4s, emissive_map: Texture, surface_map: Texture,
-          layer_maps: TextureArray, decal_maps: TextureArray, cuts: Vec4s) -> *GpuShader {
+          layer_maps: TextureArray, decal_maps: TextureArray, cuts: Vec4s, reflections: Reflections,
+          reflection_maps: TextureArray) -> *GpuShader {
     s = gpu.fragment("lit_rq") quote | f: LitVaryings | {
         // A cut model's far side, not drawn (#545); a wound's core a hole (#543).
         if clipped_away(f.BindPos, cut.on, f.ClipLimb, cut.detached, cut.plane, cut.noise, cut.noise_scale) {
@@ -3658,10 +3714,11 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         colour0 = coat_sky_probed(sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
                                                  shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut, f.FragPos, probes.on,
                                                  probes.dims, probes.base, probes.spacing, probes.atlas, ddgi_irradiance,
-                                                 ddgi_distance, ddgi_state, material.diffuse_transmission),
+                                                 ddgi_distance, ddgi_state, material.diffuse_transmission, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps),
                                   view_dir, coat_n, coat, coat_rough, world.gi_off, shading.ibl, shading.ibl_intensity,
                                   sky_irradiance, sky_light, brdf_lut, f.FragPos, probes.on, probes.dims, probes.base,
-                                  probes.spacing, probes.atlas, ddgi_irradiance, ddgi_distance, ddgi_state) * shut + lo
+                                  probes.spacing, probes.atlas, ddgi_irradiance, ddgi_distance, ddgi_state, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps) *
+                  shut + lo
 
         distance_to_camera = length_v3(f.FragPos - eye.position)
         colour2 = colour0 + caustic_light(f.FragPos, norm, shading.caustics, shading.caustics_water_level, shading.caustics_scale,
@@ -4185,7 +4242,7 @@ ddgi_irradiance(p: vec3, n: vec3, v: vec3, r: vec3, beyond: vec3, beyond_r: vec3
 sky_lit_probed(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: float, ndotv: float, gi_off: int, ibl: int,
                ibl_intensity: float, sky_irradiance_map: Texture, sky_light_map: Texture, brdf_lut: Texture, frag_pos: vec3,
                probes_on: int, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4, irradiance_map: Texture,
-               distance_map: Texture, state: Vec4s, diffuse_through: vec4) -> vec3 {
+               distance_map: Texture, state: Vec4s, diffuse_through: vec4, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8], reflection_maps: TextureArray) -> vec3 {
     if gi_off != 0 {
         return splat3(0.0)
     }
@@ -4232,7 +4289,7 @@ sky_lit_probed(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: fl
     // a mirror loses the sky where its one ray meets the roof, a rough
     // surface by its lobe. What it loses is what is around it, the probes'
     // mean radiance about R, not black.
-    reflected = sky_seen_reflection(r, rough, ndotv, around, open_r, over, open_up, sky_light_map)
+    reflected = sky_seen_reflection(frag_pos, r, rough, ndotv, around, open_r, over, open_up, sky_light_map, rcount, rat, rlow, rhigh, reflection_maps)
     specular = reflected * (f0 * ab.x + splat3(ab.y))
     return diffuse + specular * ibl_intensity
 }
@@ -4243,13 +4300,13 @@ sky_lit_probed(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: fl
 // Lagarde and de Rousiers' specular occlusion (sky_lit_probed); the rest is
 // what is around, not black.
 @quotable
-sky_seen_reflection(r: vec3, rough: float, ndotv: float, around: vec3, open_r: vec3, over: vec3, open_up: vec3,
-                    sky_light_map: Texture) -> vec3 {
+sky_seen_reflection(p: vec3, r: vec3, rough: float, ndotv: float, around: vec3, open_r: vec3, over: vec3, open_up: vec3,
+                    sky_light_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8], reflection_maps: TextureArray) -> vec3 {
     seen_r = luminance(around) / max(luminance(open_r), 0.0001)
     seen_up = luminance(over) / max(luminance(open_up), 0.0001)
     seen = clamp(max(seen_r, seen_up), 0.0, 1.0)
     kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0)
-    return mix_v3(around / 3.14159265, sky_reflection(r, rough, sky_light_map), kept)
+    return mix_v3(around / 3.14159265, scene_reflection(p, r, rough, sky_light_map, rcount, rat, rlow, rhigh, reflection_maps), kept)
 }
 
 // coat_sky where the probes may see what hides the sky (#1322): the coat's
@@ -4262,9 +4319,9 @@ sky_seen_reflection(r: vec3, rough: float, ndotv: float, around: vec3, open_r: v
 coat_sky_probed(base: vec3, v: vec3, coat_n: vec3, coat: float, coat_rough: float, gi_off: int, ibl: int, ibl_intensity: float,
                 sky_irradiance_map: Texture, sky_light_map: Texture, brdf_lut: Texture, frag_pos: vec3, probes_on: int, dims: vec4,
                 base_cells: vec4[2], spacing: vec4, atlas: vec4, irradiance_map: Texture, distance_map: Texture,
-                state: Vec4s) -> vec3 {
+                state: Vec4s, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8], reflection_maps: TextureArray) -> vec3 {
     if probes_on == 0 || coat <= 0.0 || gi_off != 0 || ibl == 0 {
-        return coat_sky(base, v, coat_n, coat, coat_rough, gi_off, ibl, ibl_intensity, sky_light_map, brdf_lut)
+        return coat_sky(base, v, coat_n, coat, coat_rough, gi_off, ibl, ibl_intensity, sky_light_map, brdf_lut, frag_pos, rcount, rat, rlow, rhigh, reflection_maps)
     }
     nv = clamp(dot(coat_n, v), 0.001, 1.0)
     covered = base * (1.0 - coat * coat_fresnel(nv))
@@ -4275,7 +4332,8 @@ coat_sky_probed(base: vec3, v: vec3, coat_n: vec3, coat: float, coat_rough: floa
     open_up = sky_irradiance(vec3(0.0, 1.0, 0.0), sky_irradiance_map)
     found = ddgi_irradiance(frag_pos, coat_n, v, r, open_n, open_r, open_up, dims, base_cells, spacing, atlas, irradiance_map,
                             distance_map, state)
-    reflected = sky_seen_reflection(r, coat_rough, nv, found.reflected, open_r, found.overhead, open_up, sky_light_map)
+    reflected = sky_seen_reflection(frag_pos, r, coat_rough, nv, found.reflected, open_r, found.overhead, open_up, sky_light_map,
+                                    rcount, rat, rlow, rhigh, reflection_maps)
     return covered + reflected * ((0.04 * ab.x + ab.y) * coat * ibl_intensity)
 }
 
