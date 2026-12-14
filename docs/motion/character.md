@@ -19,6 +19,8 @@ A game asks for a velocity over the ground and, optionally, a way to face (straf
 
 The gait is chosen by the graph from the real velocity, not by the mover. A standing figure asked to go more than 30 degrees off its facing (`START_ARC`) turns where it stands first, its feet stepping it round, then starts: started at once, a forward start played while the figure turned 90 degrees and its feet crossed 110 mm. Turning on the spot, the eyes, head and chest lead by 0.15 s (`TURN_LEAD`) and the body turns no further than its feet let it, as people move the eyes and head first and the pelvis 100 to 200 ms after (Hollands and Patla, as the code cites them). Through a curve past a right angle a walker keeps 0.6 of its speed (`CURVE_SLOW`, #969).
 
+A face ahead (a wall, a solid neighbour, or a ledge it does not walk off) is met at a walk: `mover.brake_ahead` holds what is asked into the face, along its normal, to the speed it can still brake from at 5 m/s² in the room left, and leaves what goes along the face alone. A sprint at 6 m/s square into a block turns its fastest joint 35.3 rad/s (the gaits' own 31.3); stopped dead by the block instead, a calf turned 62.6 rad/s and the feet crossed 42 mm (#1487).
+
 `mover.future(m, t)` and `path` give the springs' way ahead, which motion matching asks for and avoidance reads. `set_follow` turns it round: the figure goes by its takes' root motion, eased toward the springs' simulation over 0.3 s and kept within 0.15 m of it.
 
 ## Starts and stops
