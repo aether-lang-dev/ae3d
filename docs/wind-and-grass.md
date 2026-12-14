@@ -238,6 +238,15 @@ no compute and keeps the cells.
   upright, and each cascade draws its own with the three-row template. Its
   shadow grows in over the next half texel, so none pops. A lamp's faces
   take the nearest cascade's, the blades round the eye.
+  A cascade holds three quarters of the budget's casters. Where its
+  blades outgrow that (a builder's camera, whose whole view lies in one
+  cascade), it casts a share of them, steered from the counts read back
+  and held still once they fit (#1501): the blades of the lowest rank
+  within their keep, the same ones every frame, each as much wider as the
+  thinning widens a kept blade. Cut where the room ran out instead, the
+  blades past it went in whatever order the device placed them, and a
+  still view's grass shadows flickered: 3185 to 4111 of a 320x240 frame's
+  pixels moved between two frames, 16 with the share.
 - **The budget.** 20,000 blades by default when the program sets none
   (64,000 for the cells, whose clumps were a triangle each).
   `grass_field_blades(f)` and `grass_field_cells(f, 0)` / `(f, 1)` read the
