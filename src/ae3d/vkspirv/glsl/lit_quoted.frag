@@ -1393,11 +1393,7 @@ float ae3d_shaders_lit_sign_or_one(float x) {
     return 1.0;
 }
 
-vec3 ae3d_shaders_lit_scene_reflection(vec3 r, float rough) {
-    vec3 sky = ae3d_shaders_lit_sky_reflection(r, rough);
-    if (reflections.count <= 0) {
-        return sky;
-    }
+vec4 ae3d_shaders_lit_probes_reflection(vec3 r, float rough) {
     float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
     vec3 found = vec3(0.0);
     float left = 1.0;
@@ -1418,7 +1414,16 @@ vec3 ae3d_shaders_lit_scene_reflection(vec3 r, float rough) {
             }
         }
     }
-    return found + sky * left;
+    return vec4(found, left);
+}
+
+vec3 ae3d_shaders_lit_scene_reflection(vec3 r, float rough) {
+    vec3 sky = ae3d_shaders_lit_sky_reflection(r, rough);
+    if (reflections.count <= 0) {
+        return sky;
+    }
+    vec4 probed = ae3d_shaders_lit_probes_reflection(r, rough);
+    return probed.xyz + sky * probed.w;
 }
 
 vec3 ae3d_shaders_lit_coat_sky(vec3 base, vec3 v, vec3 coat_n, float coat, float coat_rough) {

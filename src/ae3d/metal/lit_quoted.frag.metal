@@ -1651,11 +1651,7 @@ static float ae3d_shaders_lit_sign_or_one(float x) {
     return 1.0;
 }
 
-static float3 ae3d_shaders_lit_scene_reflection(float3 r, float rough, float3 FragPos, texture2d<float> sky_light, sampler ae_smp_sky_light, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
-    float3 sky = ae3d_shaders_lit_sky_reflection(r, rough, sky_light, ae_smp_sky_light);
-    if (reflections.count <= 0) {
-        return sky;
-    }
+static float4 ae3d_shaders_lit_probes_reflection(float3 r, float rough, float3 FragPos, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
     float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
     float3 found = float3(0.0);
     float left = 1.0;
@@ -1676,7 +1672,16 @@ static float3 ae3d_shaders_lit_scene_reflection(float3 r, float rough, float3 Fr
             }
         }
     }
-    return found + sky * left;
+    return float4(found, left);
+}
+
+static float3 ae3d_shaders_lit_scene_reflection(float3 r, float rough, float3 FragPos, texture2d<float> sky_light, sampler ae_smp_sky_light, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
+    float3 sky = ae3d_shaders_lit_sky_reflection(r, rough, sky_light, ae_smp_sky_light);
+    if (reflections.count <= 0) {
+        return sky;
+    }
+    float4 probed = ae3d_shaders_lit_probes_reflection(r, rough, FragPos, reflections, reflection_maps, ae_smp_reflection_maps);
+    return probed.xyz + sky * probed.w;
 }
 
 static float3 ae3d_shaders_lit_coat_sky(float3 base, float3 v, float3 coat_n, float coat, float coat_rough, constant WorldState& world, constant Surface& shading, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
