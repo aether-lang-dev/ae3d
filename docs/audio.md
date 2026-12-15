@@ -357,6 +357,38 @@ the first car's go after the hold. A second of the field costs 32 ms of
 work through the budget against 63 ms with all twelve made (headless mix,
 `tests/test_engine_voice`).
 
+### A sound the game makes (#1512)
+
+A game that makes its engine's sound itself, from the engine's build (each
+exhaust pipe a digital waveguide, as Paddock's paddock.exhaust), gives the
+car the maker in place of a recording. Given to a voice as a recorded
+sweep instead, a car held at steady revs loops by jumping within the sweep,
+and each jump is a click: 4 in 3 s at a steady 10000 rpm.
+
+```aether
+// made(state, rpm, load, out, n): n f32 samples at the car's rate into out
+car.sound_generated(c, 10, exhaust_made, left_bank, level, 48000)
+car.sound_outlet_generated(c, exhaust_made, right_bank, level, right_pipe)
+```
+
+- The car asks for `VOICE_CHUNK` (256) samples a call, on the game's thread
+  as each step needs them, kept ahead of the mixer as a voice is.
+- Each chunk is asked at its own revs and load, moved a chunk at a time
+  from the last step's to this one's, so nothing steps in stairs at a
+  frame's rate. The load is 0 off load to 1 full, with the drive cut (a
+  shift, the limiter) given as 0. The maker does its own off-load sound.
+- `level` is the sound's own level (rms) at full load. The engine's
+  level is brought from it as a recording's is.
+- Generated outlets go through the voice budget as any other. A virtual
+  one is not asked, and its first chunk made again fades in.
+- `state` stays the game's.
+
+As FMOD's programmer sounds, Wwise's source plug-ins and Unreal's
+procedural sound waves. A car with a sine for each pipe, held in neutral
+for 2 s: 672 chunks asked a pipe, the revs between chunks never jumping
+more than 0.12%, and the mix's largest step 0.01007 against the sine's own
+0.01003 (`tests/test_engine_voice`).
+
 ### Levels
 
 A recording's level is its own, so the car brings a recorded engine (its
@@ -419,6 +451,10 @@ Add Component, checks it offers every bus, saves, and finds the component
 and its fields in the file.
 
 ## Not yet
+
+A generated sound is made on the game's thread. Made on the mixer's, as
+FMOD's DSP callbacks are, it needs std.audio to pull a source through a
+callback (aether's audio has streams the game pushes to, not pulls).
 
 OGG Vorbis is aether#2364; until then a game decodes its engine recordings
 itself and hands `voice_new` the samples.

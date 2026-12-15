@@ -120,7 +120,7 @@ import ae3d.enginevoice
 import ae3d.enginevoice (Voice, Bank)
 
 exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, set_wheel_still_spin, wheel_still_spin, set_wheel_strength, wheel_strength, on_wheel_off, wheels_torn, tear_wheel, wheel_link_load, WHEEL_MASS, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
-         sound_outlet, sound_outlet_bank, sound_outlet_place, sound_outlets, outlet_sound_of, OUTLETS,
+         sound_outlet, sound_outlet_bank, sound_generated, sound_outlet_generated, sound_outlet_place, sound_outlets, outlet_sound_of, OUTLETS,
          set_voice_budget, voice_budget, voices_made, voices_virtual, outlet_made, VOICE_BUDGET, AUDIBLE_FLOOR, VIRTUAL_HOLD,
          sound_bank, sound_event, engine_events, sound_levels, squeal_heard, wind_heard, SHIFT, LIMITER, BACKFIRE,
          feel, set_zone, ZONE_ENGINE, ZONE_RADIATOR, ZONE_FRONT_WING, ZONE_REAR_WING,
@@ -276,6 +276,12 @@ struct Outlet {
     made_now: bool                   // its voice is made (real), not virtual
     ranked_out: float                // seconds it has been ranked out of the budget while made (VIRTUAL_HOLD)
     fade: int                        // 1: its next chunk fades in; -1: its next chunk fades out and it goes virtual
+    // A sound the game makes itself (sound_generated, #1512): asked a chunk
+    // at a time, at the revs and load each chunk is heard at.
+    generated: bool
+    made_by: fn(ptr, float, float, ptr, int)
+    made_state: ptr
+    load_made: float                 // the load its last chunk was made at
 }
 
 struct Car {
@@ -1088,6 +1094,7 @@ sound_recorded(c: *Car, cylinders: int, on: *Voice, off: *Voice, rate: int) -> b
     t.on = on as ptr
     t.off = off as ptr
     t.bank = null
+    t.generated = false
     t.level = enginevoice.voice_level(on)
     rescale(c)
     sound_step(c)
@@ -1105,6 +1112,7 @@ sound_bank(c: *Car, cylinders: int, bank: *Bank, rate: int) -> bool {
     t.on = null
     t.off = null
     t.bank = bank as ptr
+    t.generated = false
     t.level = enginevoice.bank_level(bank)
     rescale(c)
     sound_step(c)
@@ -1145,6 +1153,55 @@ sound_outlet_bank(c: *Car, bank: *Bank, local: Vec3) -> int {
     t.level = enginevoice.bank_level(bank)
     rescale(c)
     return k
+}
+
+// The car heard as `sound` hears it, but its engine a sound the game makes
+// itself (#1512): `made(state, rpm, load, out, n)` writes `n` samples (f32,
+// one channel) at `rate` into `out`, for a chunk heard at `rpm` and `load`
+// (0 off load to 1 full, the drive cut heard as 0). The revs and load move
+// a chunk at a time from the last chunk's to this step's, so a sound made
+// from the engine's own build (a waveguide exhaust, Paddock's
+// paddock.exhaust) follows them as smoothly as it can make them, and holds
+// steady revs with nothing looped: a recorded sweep given to a voice
+// loops by jumping within it, and each jump is a click (4 in 3 s at a
+// steady 10000 rpm, #1512). `level` is the sound's own level (rms) at full
+// load, which the engine's level is brought from as a recording's is. Made
+// on the game's thread as each step asks, VOICE_CHUNK samples a call, kept
+// ahead of the mixer as a voice is; through the voice budget as any
+// outlet (a virtual one is not asked). As FMOD's programmer sounds,
+// Wwise's source plug-ins and Unreal's procedural sound waves. `state`
+// stays the caller's. As sound_recorded, the first outlet's; false
+// without ae3d.audio, with a level under 0 or a rate under 1000.
+sound_generated(c: *Car, cylinders: int, made: fn(ptr, float, float, ptr, int), state: @keep ptr, level: float, rate: int) -> bool {
+    if level < 0.0 || rate < 1000 { return false }
+    if !first_outlet(c, cylinders, rate) { return false }
+    t = outlet_at(c, 0)
+    t.on = null
+    t.off = null
+    t.bank = null
+    outlet_generated(t, made, state, level)
+    rescale(c)
+    sound_step(c)
+    return true
+}
+
+// As sound_outlet, the outlet's sound one the game makes (sound_generated):
+// each of an engine's banks rendered from its own pipe. Its index, or -1.
+sound_outlet_generated(c: *Car, made: fn(ptr, float, float, ptr, int), state: @keep ptr, level: float, local: Vec3) -> int {
+    if level < 0.0 { return 0 - 1 }
+    k = more_outlet(c, local)
+    if k < 0 { return k }
+    outlet_generated(outlet_at(c, k), made, state, level)
+    rescale(c)
+    return k
+}
+
+outlet_generated(t: *Outlet, made: fn(ptr, float, float, ptr, int), state: @keep ptr, level: float) {
+    t.generated = true
+    t.made_by = made
+    t.made_state = state
+    t.level = level
+    t.load_made = t.load_heard
 }
 
 // Outlet `k` moved to `local` on the chassis (the first, from the origin
@@ -1480,6 +1537,7 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
         // Virtual: its revs and load followed, nothing made.
         t.rpm = rpm
         t.load_heard = throttle
+        t.load_made = throttle
         t.owed = 0.0
         return
     }
@@ -1501,11 +1559,19 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
     chunks = (t.owed / VOICE_CHUNK as float) as int
     if t.rpm <= 0.0 { t.rpm = rpm }
     from_rpm = t.rpm
+    from_load = t.load_made
     rounds = 0
     while rounds < chunks {
         off = null
-        rpm_now = from_rpm + (rpm - from_rpm) * ((rounds + 1) as float) / (chunks as float)
-        if t.bank != null {
+        share = ((rounds + 1) as float) / (chunks as float)
+        rpm_now = from_rpm + (rpm - from_rpm) * share
+        if t.generated {
+            // The game's own sound, at this chunk's revs and load.
+            load_now = from_load + (throttle - from_load) * share
+            t.made_by(t.made_state, rpm_now, load_now, t.out, VOICE_CHUNK)
+            t.load_made = load_now
+            t.load_heard = load_now
+        } else if t.bank != null {
             b = t.bank as *Bank
             enginevoice.bank_render(b, rpm_now, true, t.made, VOICE_CHUNK)
             if enginevoice.bank_has(b, false) {
@@ -1519,8 +1585,10 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
                 off = t.made_off
             }
         }
-        ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
-        t.load_heard = enginevoice.load_mix(t.made, off, t.out, VOICE_CHUNK, t.load_heard, throttle, ease, OFF_LEVEL)
+        if !t.generated {
+            ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
+            t.load_heard = enginevoice.load_mix(t.made, off, t.out, VOICE_CHUNK, t.load_heard, throttle, ease, OFF_LEVEL)
+        }
         t.rpm = rpm_now
         t.owed = t.owed - VOICE_CHUNK as float
         going = t.fade < 0
@@ -1539,8 +1607,14 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
     }
     // Going and owed no chunk this step: one made to fade out on, as it goes.
     if t.fade < 0 && t.made_now {
-        enginevoice_chunk(t, rpm)
-        t.load_heard = enginevoice.load_mix(t.made, outlet_off(t), t.out, VOICE_CHUNK, t.load_heard, throttle, 1.0 / (LOAD_SECONDS * c.voice_rate as float), OFF_LEVEL)
+        if t.generated {
+            t.made_by(t.made_state, rpm, throttle, t.out, VOICE_CHUNK)
+            t.load_made = throttle
+            t.load_heard = throttle
+        } else {
+            enginevoice_chunk(t, rpm)
+            t.load_heard = enginevoice.load_mix(t.made, outlet_off(t), t.out, VOICE_CHUNK, t.load_heard, throttle, 1.0 / (LOAD_SECONDS * c.voice_rate as float), OFF_LEVEL)
+        }
         chunk_fade(t.out, 0 - 1)
         audio.stream_push(s, t.out, VOICE_CHUNK)
         t.fade = 0
