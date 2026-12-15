@@ -1106,6 +1106,9 @@ def packed_rough_metal(name, surface, out_directory):
         return None
     finally:
         bpy.data.images.remove(packed)
+    if not os.path.isfile(destination):
+        print("ae3d_export: %s was not written; the material names no rough-metal map" % destination)
+        return None
     return file_name
 
 
@@ -1137,6 +1140,10 @@ def export_image(image, out_directory):
                     dst.write(src.read())
     except RuntimeError:
         return None
+    # A save that wrote nothing is not named in the MTL (#1519).
+    if not os.path.isfile(destination):
+        print("ae3d_export: %s was not written; the material names no image for it" % destination)
+        return None
     return os.path.basename(destination)
 
 
@@ -1166,6 +1173,12 @@ def main(argv):
     parser.add_argument("--only", default=None,
                         help="export just this object, by name")
     args = parser.parse_args(argv)
+    # Absolute from here on (#1519): Blender's Image.save() and save_render()
+    # on a relative path return without an error and write no file, so a
+    # relative --out left every packed map unwritten while its .mtl still
+    # named it (Paddock's --out build/assets/parts: 60 "texture load failed"
+    # lines in a ten-car race).
+    args.out = os.path.abspath(args.out)
 
     scene = bpy.context.scene
     depsgraph = bpy.context.evaluated_depsgraph_get()
