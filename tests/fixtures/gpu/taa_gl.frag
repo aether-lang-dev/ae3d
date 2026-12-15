@@ -50,7 +50,25 @@ void main() {
         FragColor = vec4(current, 1.0);
         return;
     }
-    vec3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(texture(history, prev_uv).rgb, exposure));
+    vec2 at = prev_uv * screen_size;
+    vec2 t1 = floor(at - vec2(0.5, 0.5)) + vec2(0.5, 0.5);
+    vec2 f = at - t1;
+    vec2 w0 = f * (vec2(-0.5, -0.5) + f * (vec2(1.0, 1.0) - f * 0.5));
+    vec2 w1 = vec2(1.0, 1.0) + f * f * (vec2(-2.5, -2.5) + f * 1.5);
+    vec2 w2 = f * (vec2(0.5, 0.5) + f * (vec2(2.0, 2.0) - f * 1.5));
+    vec2 w3 = f * f * (vec2(-0.5, -0.5) + f * 0.5);
+    vec2 w12 = w1 + w2;
+    vec2 t0 = (t1 - vec2(1.0, 1.0)) * px;
+    vec2 t3 = (t1 + vec2(2.0, 2.0)) * px;
+    vec2 t12 = vec2((t1.x + w2.x / w12.x) * px.x, (t1.y + w2.y / w12.y) * px.y);
+    float k_up = w12.x * w0.y;
+    float k_left = w0.x * w12.y;
+    float k_mid = w12.x * w12.y;
+    float k_right = w3.x * w12.y;
+    float k_down = w12.x * w3.y;
+    vec3 cubic = texture(history, vec2(t12.x, t0.y)).rgb * k_up + texture(history, vec2(t0.x, t12.y)).rgb * k_left + texture(history, t12).rgb * k_mid + texture(history, vec2(t3.x, t12.y)).rgb * k_right + texture(history, vec2(t12.x, t3.y)).rgb * k_down;
+    vec3 read = max(cubic * (1.0 / (k_up + k_left + k_mid + k_right + k_down)), vec3(0.0, 0.0, 0.0));
+    vec3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(read, exposure));
     vec3 now = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(current, exposure));
     vec3 low = now;
     vec3 high = now;

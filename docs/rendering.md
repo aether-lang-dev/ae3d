@@ -1301,6 +1301,21 @@ shading's own aliasing goes with it.
 On both backends; the pass runs between the reflection and the composite,
 and the two history textures are written in turn.
 
+The history is read with Catmull-Rom's cubic in five bilinear taps
+(Jimenez, "Filmic SMAA", SIGGRAPH 2016), not one bilinear tap (#1503): a
+moving camera reads it between texels every frame, and each bilinear read
+is a small blur the next frame's adds to. Panning a grid of cubes at 3.6
+and 9 m/s, the frame kept 0.974 of the same view held still with the
+bilinear read and 0.986 and 0.984 with the cubic (`tests/test_taa_detail.ae`).
+Held still, the jitter itself keeps 0.94 of the plain frame's detail:
+`engine_set_taa_sharpness(e, s)` (0, the default, to 1; `AE3D_TAA_SHARPNESS`
+in hundredths) gives it back with the spatial upscaler's sharpen (RCAS)
+after the temporal pass at the frame's own size, as FSR 2 and DLSS sharpen
+theirs; at 0.5 the still frame has 1.13 of the plain frame's detail. What
+it sharpens is what the frame shows, never the history, so it does not
+build up frame on frame. Below a render scale of 1 the upscaler's
+sharpness stands. Vulkan.
+
 ### An exposure that follows the frame
 
 A scene lit for a noon sun and a street lit by lamps want different

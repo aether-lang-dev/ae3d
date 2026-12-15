@@ -203,6 +203,18 @@ no compute and keeps the cells.
   with no level between. Weighted by how steeply the eye looks down and how
   thinned the blade is, so a blade at full density, or seen from the side,
   is as it was.
+- **The cover, and a bound on it.** `grass_field_set_cover(f, cover, most)`
+  (#1504): `cover` is how many times over the blades cover the ground from
+  above (2 as shipped). A game whose ground is already turf sets 0: a
+  thinned blade then keeps its own size and stance, neither widened nor
+  grown nor laid over, and the turf shows between the blades, so a meadow
+  does not change scale as a builder's camera zooms. `most` bounds the
+  widening and the growth together, either way: no blade is drawn more
+  than `most` times its size (0, as shipped, for no bound). From 60 m
+  straight down over test_grass's field (320x240): 15,467 of the middle's
+  19,200 pixels covered as shipped, 77 bounded at 1.5 times, 3 with a cover
+  of 0 (its 5 cm blades under a pixel there), the same blades placed each
+  way. `grass_field_cover(f)` and `grass_field_most(f)` read them back.
 - **The blade.** A cubic Bezier from its root to its tip (Jahrmann and
   Wimmer; Ghost of Tsushima, GDC 2021): upright at the root, arched by its
   bend, its tip leaning along its way, its width tapering. Seen edge on it
@@ -238,6 +250,15 @@ no compute and keeps the cells.
   upright, and each cascade draws its own with the three-row template. Its
   shadow grows in over the next half texel, so none pops. A lamp's faces
   take the nearest cascade's, the blades round the eye.
+  A cascade holds three quarters of the budget's casters. Where its
+  blades outgrow that (a builder's camera, whose whole view lies in one
+  cascade), it casts a share of them, steered from the counts read back
+  and held still once they fit (#1501): the blades of the lowest rank
+  within their keep, the same ones every frame, each as much wider as the
+  thinning widens a kept blade. Cut where the room ran out instead, the
+  blades past it went in whatever order the device placed them, and a
+  still view's grass shadows flickered: 3185 to 4111 of a 320x240 frame's
+  pixels moved between two frames, 16 with the share.
 - **The budget.** 20,000 blades by default when the program sets none
   (64,000 for the cells, whose clumps were a triangle each).
   `grass_field_blades(f)` and `grass_field_cells(f, 0)` / `(f, 1)` read the

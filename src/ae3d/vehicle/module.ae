@@ -106,12 +106,13 @@ import aephysics.math
 import aephysics.dynamics
 import aephysics.physics_world
 import aephysics.shape
+import aephysics.distance
 import ae3d.tyre
 import ae3d.tyre (TyreModel, TyreState, TyreForce, Slips)
 
 exports (
     Vehicle, VehicleSpec, Corner, Aero, Drivetrain, WheelReading,
-    spec_new, spec_free, spec_corner, spec_formula, formula_mass, formula_inertia, spec_gt, gt_mass, gt_inertia, set_corner, set_tyre_ride, set_torque_curve, set_gears,
+    spec_new, spec_free, spec_corner, spec_formula, formula_mass, formula_inertia, spec_gt, gt_mass, gt_inertia, set_corner, set_tyre_ride, set_wheel_cast, set_torque_curve, set_gears,
     vehicle_new, vehicle_free, step,
     set_throttle, set_brake, set_steer, set_clutch, set_gear, set_wing, set_surface_grip, set_surface_drag,
     surface_grip, surface_drag,
@@ -121,7 +122,7 @@ exports (
     set_aero, aero_front, aero_rear, set_air_velocity, air_velocity, set_clean_air, clean_downforce, clean_drag,
     set_engine_health, engine_health, set_radiator, radiator, set_coolant, coolant,
     repair, engine_peak_rpm, rev_limit, full_torque, wheel_radius, THERMOSTAT, OVERHEAT,
-    DIFF_OPEN, DIFF_LOCKED, DIFF_LIMITED, DRIVE_REAR, DRIVE_FRONT, AIR_DENSITY, RPM
+    DIFF_OPEN, DIFF_LOCKED, DIFF_LIMITED, DRIVE_REAR, DRIVE_FRONT, AIR_DENSITY, RPM, WHEEL_RAY, WHEEL_CYLINDER
 )
 
 extern sin(x: float) -> float
@@ -141,6 +142,20 @@ const AIR_DENSITY = 1.225           // kg/m^3, sea level at 15 C
 const RPM = 9.549296585513721       // rpm per rad/s
 const ITERATIONS = 12               // the drivetrain's impulse passes a sub-step
 const WHEELS = 4                    // front left, front right, rear left, rear right
+// How a wheel finds the ground (set_wheel_cast, #1510): a ray down its
+// strut from the mount (the hub's line alone), or the tyre's cylinder about
+// its axle swept down the strut, so a kerb's edge meets the tyre's front
+// and side where they reach it, as aephysics#249 casts its own vehicle's.
+const WHEEL_RAY = 0
+const WHEEL_CYLINDER = 1
+// The cast cylinder's rim: points round each of its two circles, a corner
+// straight down the strut (aephysics' CYLINDER_SIDES: 0.07% of the radius
+// off at most between corners).
+const TYRE_SIDES = 48
+// The steepest ground a cylinder's tyre stands on, from the strut's up
+// (cos 60 degrees): steeper is a wall or a kerb's far face beside the tyre,
+// and the cast goes on past it, as aephysics' max slope does.
+const TYRE_STAND_COS = 0.5
 const GRAVITY = 9.81
 const SURFACES = 32                 // grounds of their own grip a car tells apart
 const WHEEL_FLOATS = 13             // a wheel's share of the saved state
@@ -192,6 +207,8 @@ struct Corner {
     tyre_stiffness: float            // N/m, the tyre's vertical stiffness; 0 rigid (set_tyre_ride)
     tyre_damping: float              // N s/m, the tyre's vertical damping
     unsprung: float                  // kg, the wheel, upright, brake and half the links
+    cast: int                        // WHEEL_RAY or WHEEL_CYLINDER (set_wheel_cast)
+    width: float                     // m, the tyre's tread width a cylinder cast sweeps
     tyre: TyreModel
 }
 
@@ -309,6 +326,7 @@ struct Vehicle {
     // The step's working rows, made once: each wheel's strut length and
     // load, and each brake's impulse so far in a sub-step.
     lengths: ptr                     // float[WHEELS]
+    rim: ptr                         // Vec3[2 TYRE_SIDES]: a cylinder cast's proxy (#1510)
     loads: ptr                       // float[WHEELS]
     struts: ptr                      // float[WHEELS], N the struts push the chassis with (set_tyre_ride)
     brake_totals: ptr                // float[WHEELS]
@@ -349,6 +367,8 @@ spec_new() -> *VehicleSpec {
         c.inertia = 1.0
         c.travel = 0.1
         c.knee = 0.1
+        c.cast = WHEEL_RAY
+        c.width = 0.0
         (s.corners as ptr[])[k] = c as ptr
         k = k + 1
     }
@@ -613,6 +633,21 @@ set_tyre_ride(s: *VehicleSpec, k: int, stiffness: float, damping: float, unsprun
     c.unsprung = unsprung
 }
 
+// How wheel `k` finds the ground (#1510): WHEEL_RAY (as made), or
+// WHEEL_CYLINDER, the tyre `width` metres wide swept down its strut. A
+// width of 0 or less, or another cast, leaves the ray.
+set_wheel_cast(s: *VehicleSpec, k: int, cast: int, width: float) {
+    if k < 0 || k >= WHEELS { return }
+    c = spec_corner(s, k)
+    if cast == WHEEL_CYLINDER && width > 0.0 {
+        c.cast = WHEEL_CYLINDER
+        c.width = width
+        return
+    }
+    c.cast = WHEEL_RAY
+    c.width = 0.0
+}
+
 // Whether corner `c` has its tyre in the ride: a stiffness and a mass.
 riding(c: *Corner) -> bool { return c.tyre_stiffness > 0.0 && c.unsprung > 0.0 }
 
@@ -702,6 +737,7 @@ vehicle_new(world: WorldId, body: BodyId, s: *VehicleSpec) -> *Vehicle {
     v.surface_drags = calloc(SURFACES, 8)
     v.offs = calloc(WHEELS, 8)
     v.lengths = calloc(WHEELS, 8)
+    v.rim = calloc(2 * TYRE_SIDES, sizeof(Vec3))
     v.loads = calloc(WHEELS, 8)
     v.struts = calloc(WHEELS, 8)
     v.brake_totals = calloc(WHEELS, 8)
@@ -727,6 +763,7 @@ vehicle_free(v: *Vehicle) {
     free(v.surface_drags)
     free(v.offs)
     free(v.lengths)
+    free(v.rim)
     free(v.loads)
     free(v.struts)
     free(v.brake_totals)
@@ -1243,6 +1280,8 @@ struct Hit {
     normal: Vec3
     material: long
     body: BodyId
+    up: Vec3                         // the strut's up, for a cylinder's ground test
+    stand: float                     // cos of the steepest ground it takes; below -1 any (a ray)
 }
 
 wheel_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float, material: long, triangle: int, child: int,
@@ -1252,6 +1291,10 @@ wheel_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float, mat
     if owner.index1 == hit.body.index1 && owner.world0 == hit.body.world0 && owner.generation == hit.body.generation {
         return 0.0 - 1.0
     }
+    // Too steep to stand on (a cylinder's cast): a wall or a kerb's far
+    // face beside the tyre. The cast goes on past it.
+    if math.dot(normal, hit.up) < hit.stand { return 0.0 - 1.0 }
+    if hit.stand > 0.0 - 1.5 && fraction == 0.0 { return 0.0 - 1.0 }
     hit.found = true
     hit.fraction = fraction
     hit.point = point
@@ -1318,18 +1361,24 @@ step(v: *Vehicle, dt: float) {
         origin = math.transform_point(xf, math.sub(c.mount, math.vec3(0.0, strut(v, k), 0.0)))
         radius = wheel_radius(v, k)
         reach = c.travel + radius
-        hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: body }
-        _stats = physics_world.cast_ray(v.world, origin, math.mul_sv(0.0 - reach, up), shape.default_query_filter(),
-                                        wheel_visitor, (&hit) as ptr)
-        w.reading.contact = hit.found && hit.fraction * reach <= reach && !wheel_off(v, k)
+        hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: body, up: up, stand: 0.0 - 2.0 }
+        ground = reach + 1.0
+        if c.cast == WHEEL_CYLINDER {
+            heading = turn_about(ahead, up, steer_angle(v, k) + toe(v, k))
+            ground = tyre_cast(v, &hit, origin, up, heading, radius, c.width, reach)
+        } else {
+            _stats = physics_world.cast_ray(v.world, origin, math.mul_sv(0.0 - reach, up), shape.default_query_filter(),
+                                            wheel_visitor, (&hit) as ptr)
+            if hit.found { ground = hit.fraction * reach }
+        }
+        w.reading.contact = hit.found && ground <= reach && !wheel_off(v, k)
         length = c.travel
         if hit.found {
-            length = hit.fraction * reach - radius
+            length = ground - radius
             if length < 0.0 { length = 0.0 }
             if length > c.travel { length = c.travel }
         }
-        grounds[k] = reach + 1.0
-        if hit.found { grounds[k] = hit.fraction * reach }
+        grounds[k] = ground
         mounts[k] = math.dot(dynamics.body_get_world_point_velocity(body, origin), up)
         // A riding wheel is where its own motion left it (ride).
         if riding_at(v, k, c) { length = w.last_length }
@@ -1545,6 +1594,7 @@ ride(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt
     firsts = [0.0, 0.0, 0.0, 0.0]
     moved = [0.0, 0.0, 0.0, 0.0]
     nows = [0.0, 0.0, 0.0, 0.0]
+    ahead = math.rotate_vector(xf.q, math.vec3(0.0, 0.0, 0.0 - 1.0))
     k = 0
     while k < WHEELS {
         c = spec_corner(s, k)
@@ -1554,7 +1604,7 @@ ride(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt
             rows[k * (RIDE_MOST + 1)] = grounds[k]
             i = 1
             while i <= n {
-                rows[k * (RIDE_MOST + 1) + i] = ground_below(v, math.add(origin, math.mul_sv((i as float) * h, speed)), up, c.travel + c.radius)
+                rows[k * (RIDE_MOST + 1) + i] = wheel_ground(v, k, c, math.add(origin, math.mul_sv((i as float) * h, speed)), up, ahead, c.travel + c.radius)
                 i = i + 1
             }
         }
@@ -1723,11 +1773,58 @@ ride_steps(v: *Vehicle, xf: Transform, dt: float) -> int {
 // How far below `origin` along -`up` the ground is, within `reach`; past it
 // (reach + 1) for none.
 ground_below(v: *Vehicle, origin: Vec3, up: Vec3, reach: float) -> float {
-    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body }
+    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body, up: up, stand: 0.0 - 2.0 }
     _stats = physics_world.cast_ray(v.world, origin, math.mul_sv(0.0 - reach, up), shape.default_query_filter(),
                                     wheel_visitor, (&hit) as ptr)
     if !hit.found { return reach + 1.0 }
     return hit.fraction * reach
+}
+
+// The ground under corner k's wheel from `origin` along -`up` within
+// `reach` (reach + 1 for none): its ray's, or its tyre's cylinder's.
+wheel_ground(v: *Vehicle, k: int, c: *Corner, origin: Vec3, up: Vec3, ahead: Vec3, reach: float) -> float {
+    if c.cast != WHEEL_CYLINDER { return ground_below(v, origin, up, reach) }
+    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body, up: up, stand: 0.0 - 2.0 }
+    rolling = turn_about(ahead, up, steer_angle(v, k) + toe(v, k))
+    return tyre_cast(v, &hit, origin, up, rolling, wheel_radius(v, k), c.width, reach)
+}
+
+// The tyre's cylinder cast (#1510, aephysics' cast_wheel and shape_length,
+// aephysics#249): the rim's two circles about the axle, the hub a radius
+// above `origin` so it reaches as far as the ray and a wheel bottomed on
+// its stop still finds the ground, swept `reach` down -`up`. Ground no
+// steeper than TYRE_STAND_COS takes it: a kerb's edge meets the tyre's
+// front as it rolls up, not the hub once it is over it. The point is
+// taken in the wheel's middle plane (where the ray's is), and the ground
+// is where the tyre's circle passes through it, below `origin` as the
+// ray's is: reach + 1 for none.
+tyre_cast(v: *Vehicle, hit: *Hit, origin: Vec3, up: Vec3, rolling: Vec3, radius: float, width: float, reach: float) -> float {
+    dir = math.mul_sv(0.0 - 1.0, up)
+    along = math.normalize(math.sub(rolling, math.mul_sv(math.dot(rolling, dir), dir)))
+    axle = math.cross(dir, along)
+    half = math.mul_sv(0.5 * width, axle)
+    points = v.rim as Vec3[]
+    i = 0
+    while i < TYRE_SIDES {
+        angle = math.TWO_PI * (i as float) / (TYRE_SIDES as float)
+        rim = math.add(math.mul_sv(radius * cos(angle), dir), math.mul_sv(radius * sin(angle), along))
+        points[2 * i] = math.add(rim, half)
+        points[2 * i + 1] = math.sub(rim, half)
+        i = i + 1
+    }
+    hit.up = up
+    hit.stand = TYRE_STAND_COS
+    from = math.add(origin, math.mul_sv(radius, up))
+    _stats = physics_world.cast_shape(v.world, from, distance.shape_proxy(v.rim, 2 * TYRE_SIDES, 0.0), math.mul_sv(reach, dir),
+                                      shape.default_query_filter(), wheel_visitor, hit as ptr)
+    if !hit.found { return reach + 1.0 }
+    hit.point = math.sub(hit.point, math.mul_sv(math.dot(math.sub(hit.point, origin), axle), axle))
+    q = math.sub(hit.point, origin)
+    t = math.dot(q, dir)
+    side = math.dot(q, along)
+    cut = radius * radius - side * side
+    if cut < 0.0 { cut = 0.0 }
+    return t - sqrt(cut) + radius
 }
 
 // A damper's force at `rate` m/s: `slow` N s/m to the knee, `fast` past it.

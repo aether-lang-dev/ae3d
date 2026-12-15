@@ -31,7 +31,16 @@
 // advances when a test asks it to render, so a mix is held to numbers the way
 // a frame is held to pixels; AE3D_AUDIO=0 opens none and every call is
 // silent. A machine with no sound device runs as with AE3D_AUDIO=0.
+//
+// A clip recorded (AE3D_RECORD, engine_record_start, #1507) is heard on a
+// headless mix: AE3D_RECORD opens one at AE3D_RECORD_RATE (48000), over
+// AE3D_AUDIO=0 too (AE3D_RECORD_AUDIO=0 records the frames alone), so a
+// recorded run plays nothing aloud. Each frame the recorder steps renders
+// that frame's share of the mix, frame n's samples n * rate / fps to
+// (n + 1) * rate / fps, and the recorded frames' go to audio.wav beside the
+// frames, 16-bit stereo PCM: sample-locked to them, whatever a frame took.
 import std.audio as mix
+import std.mem
 import std.bytes
 import std.fs
 import std.heap
@@ -56,6 +65,10 @@ exports (
 )
 
 extern free(p: ptr)
+extern fopen(path: string, mode: string) -> ptr
+extern fclose(f: ptr) -> int
+extern fwrite(buffer: ptr, size: long, count: long, f: ptr) -> long
+extern fseek(f: ptr, offset: long, whence: int) -> int
 
 const MUSIC = 0
 const EFFECTS = 1
@@ -120,6 +133,16 @@ struct Audio {
     update_seconds: float            // what the last frame's placing took
     frame_most: float                // the longest frame of late (FRAME_HOLD), s: what a fed stream must outlast
     is_muted: bool                   // every bus silent (the editor outside its play)
+    rate: int                        // a headless mix's frames a second
+    // The engine's recorder (engine_record_start, #1507): audio.wav being
+    // written (null none), the stepped frames rendered since it was armed,
+    // the sample frames written, whether it was armed last frame, and
+    // whether a recording without its sound has been said once.
+    rec_file: ptr
+    rec_n: long
+    rec_samples: long
+    rec_was: bool
+    rec_noted: bool
 }
 
 struct SoundClip {
@@ -135,6 +158,10 @@ var g_attached: ptr = null
 // updates. Once an engine.
 attach(e: *Engine) -> *Audio {
     if env_is("AE3D_AUDIO", "headless") { return attach_mode(e, 2, 48000) }
+    // Recorded: rendered with the frames, not played (#1507), AE3D_AUDIO=0
+    // or not: a recording asks for its sound, and a headless mix plays none
+    // aloud. AE3D_RECORD_AUDIO=0 records the frames alone.
+    if core.text(os.getenv("AE3D_RECORD")) != "" && core.env_int("AE3D_RECORD_AUDIO", 1) != 0 { return attach_mode(e, 2, core.env_int("AE3D_RECORD_RATE", 48000)) }
     if core.env_int("AE3D_AUDIO", 1) == 0 { return attach_mode(e, 0, 0) }
     return attach_mode(e, 1, 0)
 }
@@ -160,6 +187,7 @@ attach_mode(e: *Engine, mode: int, rate: int) -> *Audio {
     if mode == 2 {
         a.opened = mix.open_headless(rate, 2)
         a.is_headless = a.opened
+        a.rate = rate
     } else if mode == 1 {
         a.opened = mix.open()
     }
@@ -246,6 +274,8 @@ audio_free(a: *Audio) {
         i = i - 1
     }
     list.free(a.sources)
+    // A recording still open when the engine goes: its audio.wav closed.
+    if a.rec_file != null { record_close(a) }
     k = 0
     while k < BUSES {
         g = (a.groups as ptr[])[k]
@@ -934,7 +964,127 @@ on_frame(state: ptr, e: *Engine, delta: float) {
         apply_bus(a, k)
         k = k + 1
     }
+    record_frame(a, e)
     a.update_seconds = platform.time() - started
+}
+
+// The engine's recorder's share of the mix for this frame (#1507): rendered
+// on a headless mix for every frame the recorder steps, its samples written
+// to audio.wav for every frame it writes. Placed above first, so a frame's
+// samples are mixed at the gains and pitches its sources ended it on.
+record_frame(a: *Audio, e: *Engine) {
+    fps = engine.engine_record_fps(e)
+    if fps <= 0 {
+        if a.rec_file != null { record_close(a) }
+        a.rec_was = false
+        return
+    }
+    if !a.rec_was {
+        a.rec_was = true
+        a.rec_n = 0 as long
+    }
+    if !engine.engine_record_live(e) { return }
+    if !a.is_headless {
+        if !a.rec_noted {
+            if a.opened {
+                println("ae3d: recording frames without their sound: the mix plays on the device; AE3D_RECORD set at start renders it to audio.wav")
+            } else {
+                println("ae3d: recording frames without sound: no mix is open (AE3D_RECORD_AUDIO=0, or no sound attached)")
+            }
+            a.rec_noted = true
+        }
+        return
+    }
+    rate = a.rate as long
+    n = a.rec_n
+    count = ((n + (1 as long)) * rate / (fps as long) - n * rate / (fps as long)) as int
+    a.rec_n = n + (1 as long)
+    if count <= 0 { return }
+    mix.render(count)
+    if !engine.engine_record_now(e) { return }
+    if a.rec_file == null { record_open(a, engine.engine_record_dir(e)) }
+    if a.rec_file == null { return }
+    pcm = calloc(count * 4, 1)
+    i = 0
+    while i < count {
+        c = 0
+        while c < 2 {
+            v = mix.rendered_sample(i, c)
+            if v > 1.0 { v = 1.0 }
+            if v < 0.0 - 1.0 { v = 0.0 - 1.0 }
+            q = 0
+            if v >= 0.0 { q = (v * 32767.0 + 0.5) as int } else { q = (v * 32767.0 - 0.5) as int }
+            if q < 0 { q = q + 65536 }
+            at = (i * 2 + c) * 2
+            mem.set_uint8(pcm, at, q & 255)
+            mem.set_uint8(pcm, at + 1, (q >> 8) & 255)
+            c = c + 1
+        }
+        i = i + 1
+    }
+    fwrite(pcm, 1 as long, (count * 4) as long, a.rec_file)
+    free(pcm)
+    a.rec_samples = a.rec_samples + (count as long)
+}
+
+// audio.wav in `dir`, its header to be filled in as it is closed.
+record_open(a: *Audio, dir: string) {
+    path = "${dir}/audio.wav"
+    a.rec_file = fopen(path, "wb")
+    if a.rec_file == null {
+        println("ae3d: could not write the recording's sound to ${path}")
+        return
+    }
+    a.rec_samples = 0 as long
+    header = calloc(44, 1)
+    fwrite(header, 1 as long, 44 as long, a.rec_file)
+    free(header)
+}
+
+// The header (RIFF WAVE, PCM, 16-bit stereo at the mix's rate, the data's
+// length) written over its place, and the file closed.
+record_close(a: *Audio) {
+    if a.rec_file == null { return }
+    data = a.rec_samples * (4 as long)
+    h = calloc(44, 1)
+    put_tag(h, 0, "RIFF")
+    put_le32(h, 4, (36 as long) + data)
+    put_tag(h, 8, "WAVE")
+    put_tag(h, 12, "fmt ")
+    put_le32(h, 16, 16 as long)
+    put_le16(h, 20, 1)
+    put_le16(h, 22, 2)
+    put_le32(h, 24, a.rate as long)
+    put_le32(h, 28, (a.rate * 4) as long)
+    put_le16(h, 32, 4)
+    put_le16(h, 34, 16)
+    put_tag(h, 36, "data")
+    put_le32(h, 40, data)
+    fseek(a.rec_file, 0 as long, 0)
+    fwrite(h, 1 as long, 44 as long, a.rec_file)
+    free(h)
+    fclose(a.rec_file)
+    a.rec_file = null
+    println("ae3d: recorded ${a.rec_samples} sample frames of sound at ${a.rate} Hz")
+}
+
+put_tag(p: ptr, at: int, tag: string) {
+    mem.set_uint8(p, at, string.char_at(tag, 0))
+    mem.set_uint8(p, at + 1, string.char_at(tag, 1))
+    mem.set_uint8(p, at + 2, string.char_at(tag, 2))
+    mem.set_uint8(p, at + 3, string.char_at(tag, 3))
+}
+
+put_le16(p: ptr, at: int, v: int) {
+    mem.set_uint8(p, at, v & 255)
+    mem.set_uint8(p, at + 1, (v >> 8) & 255)
+}
+
+put_le32(p: ptr, at: int, v: long) {
+    mem.set_uint8(p, at, (v & (255 as long)) as int)
+    mem.set_uint8(p, at + 1, ((v >> 8) & (255 as long)) as int)
+    mem.set_uint8(p, at + 2, ((v >> 16) & (255 as long)) as int)
+    mem.set_uint8(p, at + 3, ((v >> 24) & (255 as long)) as int)
 }
 
 // Whether any source on a bus is playing.

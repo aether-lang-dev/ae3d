@@ -69,7 +69,25 @@ fragment ae_taa_frag_out ae_taa_fragment(
         ae_out.FragColor = float4(current, 1.0);
         return ae_out;
     }
-    float3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(history.sample(ae_smp_history, prev_uv).rgb, exposure));
+    float2 at = prev_uv * screen_size;
+    float2 t1 = floor(at - float2(0.5, 0.5)) + float2(0.5, 0.5);
+    float2 f = at - t1;
+    float2 w0 = f * (float2(-0.5, -0.5) + f * (float2(1.0, 1.0) - f * 0.5));
+    float2 w1 = float2(1.0, 1.0) + f * f * (float2(-2.5, -2.5) + f * 1.5);
+    float2 w2 = f * (float2(0.5, 0.5) + f * (float2(2.0, 2.0) - f * 1.5));
+    float2 w3 = f * f * (float2(-0.5, -0.5) + f * 0.5);
+    float2 w12 = w1 + w2;
+    float2 t0 = (t1 - float2(1.0, 1.0)) * px;
+    float2 t3 = (t1 + float2(2.0, 2.0)) * px;
+    float2 t12 = float2((t1.x + w2.x / w12.x) * px.x, (t1.y + w2.y / w12.y) * px.y);
+    float k_up = w12.x * w0.y;
+    float k_left = w0.x * w12.y;
+    float k_mid = w12.x * w12.y;
+    float k_right = w3.x * w12.y;
+    float k_down = w12.x * w3.y;
+    float3 cubic = history.sample(ae_smp_history, float2(t12.x, t0.y)).rgb * k_up + history.sample(ae_smp_history, float2(t0.x, t12.y)).rgb * k_left + history.sample(ae_smp_history, t12).rgb * k_mid + history.sample(ae_smp_history, float2(t3.x, t12.y)).rgb * k_right + history.sample(ae_smp_history, float2(t12.x, t3.y)).rgb * k_down;
+    float3 read = max(cubic * (1.0 / (k_up + k_left + k_mid + k_right + k_down)), float3(0.0, 0.0, 0.0));
+    float3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(read, exposure));
     float3 now = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(current, exposure));
     float3 low = now;
     float3 high = now;
