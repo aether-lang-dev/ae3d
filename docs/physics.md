@@ -424,6 +424,24 @@ not bodies at all but a model each, stepped with the world.
   For a load within a few percent of the fine step's, step the world at
   240 Hz or more (`engine_set_fixed_step`), as racing simulators step their
   cars at 333 to 400 Hz.
+- **The tyre's cylinder** (`set_wheel_cast(spec, corner, WHEEL_CYLINDER,
+  width)`, #1510): the wheel meets the ground with its tyre, not with a ray
+  from its hub. The rim's two circles, `width` apart across the axle and
+  steered with the wheel, are swept down the strut (aephysics#249's cast,
+  a 48-gon, 0.07% of the radius off at most) from a radius above the
+  mount, so the cylinder reaches as far as the ray and a wheel bottomed on
+  its stop still finds the ground. Ground steeper than 60 degrees (a
+  wall, or a kerb's far face) is passed through to what is under it, as
+  Jolt's max slope angle does. The contact is taken in the wheel's middle
+  plane, where the ray's is, and the strut's length is where the tyre's
+  circle passes through it. So a kerb's edge meets the tyre's front as the
+  tyre rolls up to it, not its hub once it is over the edge. 6 cm short of
+  a 30 degree ramp's foot, the ray still sees the flat, and the cylinder
+  lies on the ramp 16.41 mm up, as the circle's tangent gives
+  (`tests/test_wheel_cast.ae`). Riding tyres meet the road ahead the same
+  way. On the flat it is the ray, and a car on its tyres keeps to the ray
+  car's path within 0.0001 mm over a second at 20 m/s. `WHEEL_RAY`, the
+  default, is unchanged to the bit.
 - **Two cars ship**: `spec_formula` (600 kg, an open-wheeler with wings)
   and `spec_gt` (1300 kg, a road-going GT on soft springs that rolls,
   dives and squats where it can be seen).
