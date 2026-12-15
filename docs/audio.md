@@ -322,6 +322,41 @@ stream runs dry (`tests/test_engine_voice`). `sound_recorded` or
 `sound_bank` again keeps the first outlet's stream and takes the others
 away; `car_free` takes every outlet's.
 
+### A field of cars: the voice budget (#1514)
+
+Every outlet's voice is made sample by sample on the game's thread, its on
+and off loads both. A voice from Paddock's modelled V10 costs 1.2 percent
+of a core, so a field of ten cars heard from three outlets each (60 voices)
+took 0.72 of a core, and the race ran at almost no frames a second. As
+UE5's sound concurrency (16 a sound by default) and FMOD's and Wwise's
+virtual voices do it, the car makes only the outlets the listener hears
+loudest, at most `car.VOICE_BUDGET` (16) across every car. "Loudest" is the
+outlet's volume times the distance law the mixer places it by. The rest
+are virtual: their revs and load are followed and nothing is made, and
+they are made again from where the engine is when they are heard again.
+
+```aether
+car.set_voice_budget(12)        // 0 makes none; car.voice_budget() reads it
+car.voices_made()               // outlets made now, across every car
+car.voices_virtual()            // and virtual
+car.outlet_made(c, k)           // whether car c's outlet k is made
+```
+
+- An outlet heard under `car.AUDIBLE_FLOOR` (60 dB down) is not made
+  whatever the count.
+- One ranked out is kept `car.VIRTUAL_HOLD` (0.25 s) before it goes, so two
+  cars passing at the budget's edge do not trade places every step. While
+  it is held, the made count can be over the budget by the outlets held.
+- Going virtual, its last chunk fades out, so its stream runs dry in
+  silence. Made again, its first chunk fades in.
+
+Six cars in a line 30 m apart, each from two outlets (12), through a budget
+of 4: the two nearest cars' outlets are made and the rest virtual. With the
+ear moved beside the last car, its outlets and the next car's are made, and
+the first car's go after the hold. A second of the field costs 32 ms of
+work through the budget against 63 ms with all twelve made (headless mix,
+`tests/test_engine_voice`).
+
 ### Levels
 
 A recording's level is its own, so the car brings a recorded engine (its
