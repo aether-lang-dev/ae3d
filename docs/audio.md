@@ -18,6 +18,13 @@ audio.set_bus_volume(e, audio.MUSIC, 0.6)
 audio.duck(e, audio.MUSIC, audio.VOICE, 0.35)      // the music under a line of dialogue
 ```
 
+A volume, a source's or a bus's, is a linear gain of 0 or more, as
+FMOD's channel volume and Unity's mixer groups take one: 2 is 6 dB up.
+A far camera's mix is brought up to its loudness by its bus (#1551), and
+a sound stated far under full scale by its source's volume (#1528).
+The effects bus at 2 and 4 peaks at 2 and 4 times its level at 1
+(test_audio).
+
 ## Sources and the listener
 
 An AudioSource is a component, like Unity's: it is taken off with its
