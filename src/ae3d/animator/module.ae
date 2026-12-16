@@ -304,6 +304,12 @@ struct Animator {
     lift_goal: float               // and where it eases to
     lift_t: float                  // seconds into the easing
     lift_time: float               // its length
+    // A gait's rise and fall held to a person's (bob_hold, #1526).
+    bob_w: float                   // the hold's share now, 0 to 1
+    bob_takes: ptr                 // ptr[BOB_TAKES + BOB_PLAYING]: the takes read (bob_take), then the playing ones
+    bob_stats: ptr                 // float[2 BOB_TAKES]: each read take's pelvis mean and travel; then the playing shares
+    bob_count: int                 // takes read
+    bob_next: int                  // the read slot to reuse next once full
     // Steps after the graph (add_post): the pose drawn made from the graph's
     // -- physical animation, ae3d.physanim -- without being the pose the
     // graph goes on from.
@@ -628,6 +634,8 @@ animator_free(a: *Animator) {
     free(a.plant_from)
     free(a.down_drawn)
     free(a.plant_drawn)
+    if a.bob_takes != null { free(a.bob_takes) }
+    if a.bob_stats != null { free(a.bob_stats) }
     free_graph(a)
     // Its uses of shared takes, once nothing of it plays them.
     i = 0
@@ -5078,7 +5086,125 @@ warp_step(a: *Animator, s: *State, from: float, moved: Vec3) -> Vec3 {
     return d
 }
 
-// The lift eased on by `dt` and laid on the pelvis of pose `p` (local).
+// How far a running gait's pelvis goes up and down a stride at the most,
+// metres, top to bottom (bob_hold, #1526). A person running carries the
+// pelvis 6 to 10 cm up and down a step, less at a sprint (Cavanagh and
+// Kram 1989; Heiderscheit et al. 2011, 7 to 9 cm at 2.9 m/s). UAL1's jog
+// and sprint carry it 20 to 24 cm: the anim showcase's female, her pelvis
+// 0.66 m over the ground on 0.83 m legs at each landing, ran in a crouched
+// bound.
+const BOB_MOST = 0.09
+// Held from BOB_FROM, wholly from BOB_FULL, metres a second: a walk's own
+// rise and fall (4 to 5 cm) is the take's, and a run's starts there.
+const BOB_FROM = 1.6
+const BOB_FULL = 2.2
+// Takes whose pelvis an animator keeps read (bob_take), and the most it
+// weighs playing at once.
+const BOB_TAKES = 16
+const BOB_PLAYING = 16
+// Seconds the hold takes to come on or go off as the state changes.
+const BOB_EASE = 0.3
+
+// How far to raise the pelvis of pose `p` (local), lowered below 0, to hold
+// a running gait's rise and fall to BOB_MOST (#1526): its height between its
+// cycle's top and bottom scaled into the band about their middle, as UE5's stride warping adjusts the
+// pelvis and a Control Rig offsets it, the feet kept where the take has
+// them (apply_lift, ikrig.feet_set_raise) so the legs straighten under a
+// raised landing and fold under a lowered flight. Only a gait's state (a
+// blend or motion matching) at a run's pace: a jump, a fall, a get-up and
+// any single take go as the take has them.
+bob_hold(a: *Animator, p: ptr, dt: float) -> float {
+    r = a.rig as *pose.Rig
+    j = pose.human(r, pose.PELVIS)
+    if j < 0 || dt <= 0.0 { return 0.0 }
+    s = state_at(a, a.current)
+    gait = s != null && (s.kind == STATE_BLEND || s.kind == STATE_BLEND2) && s.loop
+    w = core.clampf((a.ground_speed - BOB_FROM) / (BOB_FULL - BOB_FROM), 0.0, 1.0)
+    if !gait { w = 0.0 }
+    a.bob_w = a.bob_w + core.clampf(w - a.bob_w, 0.0 - dt / BOB_EASE, dt / BOB_EASE)
+    if a.bob_w <= 0.0 { return 0.0 }
+    // The cycle's mean and travel: each playing take's own over its frames
+    // (bob_take), weighed as the takes play. Read off the pelvis as it
+    // goes (a running mean, or the cycle's top and bottom held a step), the
+    // reading lagged as a gait changed pace and the hold moved the pelvis
+    // up to 13 cm a stride where the takes moved it 6.5.
+    if a.bob_takes == null {
+        a.bob_takes = calloc(BOB_TAKES + BOB_PLAYING, 8)
+        a.bob_stats = calloc(BOB_TAKES * 2 + BOB_PLAYING, 8)
+    }
+    tk = a.bob_takes as ptr[]
+    st = a.bob_stats as float[]
+    n = takes_playing(a, a.bob_takes + BOB_TAKES * 8, a.bob_stats + BOB_TAKES * 16, BOB_PLAYING)
+    if n == 0 { return 0.0 }
+    mean = 0.0
+    travel = 0.0
+    weight = 0.0
+    i = 0
+    while i < n {
+        t = tk[BOB_TAKES + i]
+        share = st[BOB_TAKES * 2 + i]
+        c = 0
+        found = 0 - 1
+        while c < a.bob_count && found < 0 {
+            if tk[c] == t { found = c }
+            c = c + 1
+        }
+        if found < 0 {
+            found = a.bob_count
+            if found >= BOB_TAKES {
+                found = a.bob_next
+                a.bob_next = (a.bob_next + 1) % BOB_TAKES
+            } else {
+                a.bob_count = a.bob_count + 1
+            }
+            m_t, tr_t = bob_take(a, t as *Take)
+            tk[found] = t
+            st[found * 2] = m_t
+            st[found * 2 + 1] = tr_t
+        }
+        mean = mean + st[found * 2] * share
+        travel = travel + st[found * 2 + 1] * share
+        weight = weight + share
+        i = i + 1
+    }
+    if weight <= 0.0 { return 0.0 }
+    mean = mean / weight
+    travel = travel / weight
+    if travel <= BOB_MOST { return 0.0 }
+    pose.world(r, p, a.worlds)
+    y = ikrig.to_ground(r, pose.translation(a.worlds, j)).y
+    return (BOB_MOST / travel - 1.0) * (y - mean) * a.bob_w
+}
+
+// Take `t`'s pelvis over the ground on this animator's rig: its mean over
+// the take's frames and how far it goes top to bottom, metres.
+bob_take(a: *Animator, t: *Take) -> (float, float) {
+    r = a.rig as *pose.Rig
+    j = pose.human(r, pose.PELVIS)
+    frames = clips.frames(t)
+    if j < 0 || frames <= 0 { return 0.0, 0.0 }
+    local = pose.new(r)
+    w = pose.new(r)
+    lo = 0.0
+    hi = 0.0
+    sum = 0.0
+    f = 0
+    while f < frames {
+        clips.sample_frame(t, r, f, local)
+        pose.world(r, local, w)
+        y = ikrig.to_ground(r, pose.translation(w, j)).y
+        if f == 0 || y < lo { lo = y }
+        if f == 0 || y > hi { hi = y }
+        sum = sum + y
+        f = f + 1
+    }
+    pose.release(local)
+    pose.release(w)
+    return sum / frames as float, hi - lo
+}
+
+// The lift eased on by `dt` and laid on the pelvis of pose `p` (local),
+// with a running gait's rise and fall held (bob_hold).
 apply_lift(a: *Animator, p: ptr, dt: float) {
     if a.lift_t < a.lift_time {
         a.lift_t = a.lift_t + dt
@@ -5086,14 +5212,22 @@ apply_lift(a: *Animator, p: ptr, dt: float) {
         e = u * u * (3.0 - 2.0 * u)
         a.lift = a.lift_from + (a.lift_goal - a.lift_from) * e
     }
-    // The feet kept where the take puts them over the ground (ikrig.feet_set_raise).
-    if a.feet != null { ikrig.feet_set_raise(a.feet as *Feet, 0.0 - a.lift) }
-    if core.abs_of(a.lift) < 0.000001 { return }
+    bob = bob_hold(a, p, dt)
+    raise = a.lift + bob
+    // The feet kept where the take puts them over the ground (ikrig.feet_set_raise):
+    // the lift's whole, and the bob's where it raises a landing's pelvis
+    // over the feet the take plants. Lowered in the flight, the feet go
+    // down with the pelvis, the legs as the take bends them: kept where
+    // the take had them, each flight folded the knees further up.
+    kept = a.lift
+    if bob > 0.0 { kept = kept + bob }
+    if a.feet != null { ikrig.feet_set_raise(a.feet as *Feet, 0.0 - kept) }
+    if core.abs_of(raise) < 0.000001 { return }
     r = a.rig as *pose.Rig
     j = pose.human(r, pose.PELVIS)
     if j < 0 { return }
     pose.world(r, p, a.worlds)
-    up = ikrig.dir_to_rig(r, core.vec3(0.0, a.lift, 0.0))
+    up = ikrig.dir_to_rig(r, core.vec3(0.0, raise, 0.0))
     parent = pose.parent(r, j)
     if parent >= 0 {
         ps = pose.scale(a.worlds, parent)
@@ -5686,13 +5820,14 @@ state_write(a: *Animator, out: float[], at: int) -> int {
          a.steps_drawn as float, state_flag(a.framed), a.ahead, a.span, a.lod_moved.x, a.lod_moved.y, a.lod_moved.z, a.lod_at.x, a.lod_at.y, a.lod_at.z,
          a.lod_yaw, a.lod_turned.x, a.lod_turned.y, a.lod_turned.z, a.lod_turned.w, a.lod_elapsed, state_flag(a.lod_known), a.lod_phase as float,
          a.eased_need, a.orient, state_flag(a.breathing), a.breath_time, a.breath_phase, a.breath_now, a.sway_now, a.breath_weight,
-         held_index(a) as float, a.rest_from as float, a.rest_stand as float, a.rest_at, a.rest_left, a.rest_entry, a.left_state as float, a.left_time, a.left_rate]
+         held_index(a) as float, a.rest_from as float, a.rest_stand as float, a.rest_at, a.rest_left, a.rest_entry, a.left_state as float, a.left_time, a.left_rate,
+         a.bob_w]
     k = 0
-    while k < 65 {
+    while k < 66 {
         out[n + k] = scalars[k]
         k = k + 1
     }
-    n = n + 65
+    n = n + 66
     // The parts it solves after the graph, each with whether it has it
     // (a look and an aim are made at their first use).
     out[n] = state_flag(a.feet != null)
@@ -5873,7 +6008,8 @@ state_read(a: *Animator, saved: float[], at: int, blend: float) -> int {
     a.left_state = saved[n + 62] as int
     a.left_time = saved[n + 63]
     a.left_rate = saved[n + 64]
-    n = n + 65
+    a.bob_w = saved[n + 65]
+    n = n + 66
     if saved[n] > 0.5 {
         n = ikrig.feet_state_read(a.feet as *Feet, saved, n + 1)
     } else {
