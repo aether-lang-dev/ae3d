@@ -50,6 +50,9 @@ import std.list
 import std.heap
 import aephysics.math
 import aephysics.dynamics
+import aephysics.hull
+import aephysics.hull (HullData)
+import aephysics.math (Transform)
 import ae3d.core
 import ae3d.behaviour
 import ae3d.engine
@@ -59,7 +62,7 @@ import ae3d.crumple (Crumple, Crush)
 
 exports (
     Breakoff, Part, Mount, Breaking, KIND_BREAKOFF, KIND_BREAKOFF_PART, RIGID, HANGING, FREE,
-    attach, of, part, part_on, mount, on_break, set_debris,
+    attach, of, part, part_on, pieces, piece_count, mount, on_break, set_debris,
     part_state, held, mount_count, mount_held, mount_left, part_object, part_count, debris_count, breaks,
     share
 )
@@ -108,7 +111,10 @@ struct Part {
     mounts: ptr                    // list of *Mount
     held: int
     state: int
-    shape: ShapeId                 // its hull on the body, while rigid
+    shapes: ptr                    // ShapeId[shape_count]: its colliders on the body while rigid, or on its own once it hangs
+    shape_count: int
+    pieces: ptr                    // *HullData[piece_count], its convex pieces in its model's frame (pieces), its own copies; null: one hull of its mesh
+    piece_count: int
     apart: bool                    // off the body and colliding with it: clear of it, or never deep in it
     own: *Crumple                  // its own, once it hangs
     marker: *Component             // on its object once it hangs: told when the object goes
@@ -138,6 +144,8 @@ struct Breakoff {
 }
 
 extern sqrt(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
 
 // The breakoff of `body`, which has a rigidbody and a crumple (the blows it
 // takes are the crumple's crushes); null without them. One per body.
@@ -229,8 +237,6 @@ part(b: *Breakoff, o: *GameObject, mass: float) -> *Part {
     m = behaviour.object_model(o)
     if m == null || m.mesh == null { return null }
     position, rotation = in_body(b, m)
-    h = physics.hull_of_mesh_placed(m.mesh, m.world_scale, position, rotation)
-    if h == null { return null }
     rb = physics.rigidbody_of(b.object)
     p = heap.new(Part)
     p.b = b as ptr
@@ -239,7 +245,11 @@ part(b: *Breakoff, o: *GameObject, mass: float) -> *Part {
     p.mass = mass
     p.mounts = list.new()
     p.state = RIGID
-    p.shape = physics.hull_collider(b.object, h, physics.material(rb.friction, rb.restitution), mass / physics.hull_volume(h))
+    if !collide_on(p, b.object, position, rotation, physics.material(rb.friction, rb.restitution)) {
+        list.free(p.mounts)
+        heap.free(p as ptr)
+        return null
+    }
     list.add_raw(b.parts, p as ptr)
     crumple.add_part(b.crumple, m)
     return p
@@ -277,12 +287,11 @@ carry(b: *Breakoff, p: *Part) {
                     k = k + 1
                 }
             }
-            physics.collider_remove(b.object, q.shape)
+            colliders_off(q, b.object)
             crumple.remove_part(b.crumple, q.model)
             position, rotation = in_body(b2, q.model)
-            h = physics.hull_of_mesh_placed(q.model.mesh, q.model.world_scale, position, rotation)
             rb = physics.rigidbody_of(p.object)
-            q.shape = physics.hull_collider(p.object, h, physics.material(rb.friction, rb.restitution), q.mass / physics.hull_volume(h))
+            collide_on(q, p.object, position, rotation, physics.material(rb.friction, rb.restitution))
             crumple.add_part(b2.crumple, q.model)
             q.b = b2 as ptr
             q.holder = null
@@ -298,6 +307,131 @@ carry(b: *Breakoff, p: *Part) {
             i = i + 1
         }
     }
+}
+
+// The part's convex pieces (#1549): `count` hulls, `hulls` a *HullData[count],
+// in its model's own frame before its scale, as UE5's UCX proxies are. It
+// collides as them, rigid on the body, carried, hanging and free, not as
+// one hull of its whole mesh: a rear wing's hull filled the space between
+// its endplates, 114 l of it more than 3 cm from the wing, and a ray down
+// between them met it 0.45 m above the body (Paddock). Its mass is shared
+// over them by their volumes. The hulls stay the caller's (each is
+// copied). False for a part no longer rigid, or no hull given; the part
+// is left as it was.
+pieces(p: *Part, hulls: ptr, count: int) -> bool {
+    if p == null || p.state != RIGID || hulls == null || count < 1 { return false }
+    given = hulls as ptr[]
+    k = 0
+    while k < count {
+        if given[k] == null { return false }
+        k = k + 1
+    }
+    b = p.b as *Breakoff
+    onto = b.object
+    colliders_off(p, onto)
+    forget_pieces(p)
+    p.pieces = calloc(count, 8)
+    kept = p.pieces as ptr[]
+    k = 0
+    while k < count {
+        kept[k] = hull.clone_hull(given[k] as *HullData) as ptr
+        k = k + 1
+    }
+    p.piece_count = count
+    position, rotation = in_body(b, p.model)
+    rb = physics.rigidbody_of(onto)
+    collide_on(p, onto, position, rotation, physics.material(rb.friction, rb.restitution))
+    return true
+}
+
+// How many convex pieces the part collides as (pieces); 0 for one hull of
+// its mesh.
+piece_count(p: *Part) -> int {
+    if p == null { return 0 }
+    return p.piece_count
+}
+
+// The part's colliders made on `onto`, the part placed at `position`,
+// `rotation` in its frame at its model's scale: its pieces, or the hull
+// of its mesh, its mass shared by their volumes. False where none makes a
+// hull.
+collide_on(p: *Part, onto: *GameObject, position: Vec3, rotation: Quat, m: SurfaceMaterial) -> bool {
+    scale = p.model.world_scale
+    n = p.piece_count
+    if n == 0 { n = 1 }
+    made = calloc(n, 8)
+    hs = made as ptr[]
+    total = 0.0
+    if p.piece_count == 0 {
+        hs[0] = physics.hull_of_mesh_placed(p.model.mesh, scale, position, rotation) as ptr
+    } else {
+        kept = p.pieces as ptr[]
+        k = 0
+        while k < n {
+            hs[k] = hull.clone_and_transform_hull(kept[k] as *HullData, Transform { p: position, q: rotation }, scale) as ptr
+            k = k + 1
+        }
+    }
+    k = 0
+    while k < n {
+        if hs[k] != null { total = total + physics.hull_volume(hs[k] as *HullData) }
+        k = k + 1
+    }
+    if total <= 0.0 {
+        free(made)
+        return false
+    }
+    if p.shapes != null { free(p.shapes) }
+    p.shapes = calloc(n, sizeof(ShapeId))
+    p.shape_count = 0
+    ids = p.shapes as ShapeId[]
+    k = 0
+    while k < n {
+        if hs[k] != null {
+            ids[p.shape_count] = physics.hull_collider(onto, hs[k] as *HullData, m, p.mass / total)
+            p.shape_count = p.shape_count + 1
+        }
+        k = k + 1
+    }
+    free(made)
+    return true
+}
+
+// The part's colliders taken off `o`.
+colliders_off(p: *Part, o: *GameObject) {
+    ids = p.shapes as ShapeId[]
+    k = 0
+    while k < p.shape_count {
+        physics.collider_remove(o, ids[k])
+        k = k + 1
+    }
+    p.shape_count = 0
+}
+
+// Whether any of the part's colliders is deep in another of `o`'s hulls
+// (physics.shape_overlaps_body).
+colliders_deep(p: *Part, o: *GameObject) -> bool {
+    ids = p.shapes as ShapeId[]
+    k = 0
+    while k < p.shape_count {
+        if physics.shape_overlaps_body(o, ids[k]) { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// The part's copies of its pieces let go.
+forget_pieces(p: *Part) {
+    if p.pieces == null { return }
+    kept = p.pieces as ptr[]
+    k = 0
+    while k < p.piece_count {
+        if kept[k] != null { hull.destroy_hull(kept[k] as *HullData) }
+        k = k + 1
+    }
+    free(p.pieces)
+    p.pieces = null
+    p.piece_count = 0
 }
 
 // The part's place in the body's frame: where the body's shapes are.
@@ -545,8 +679,8 @@ hang(b: *Breakoff, p: *Part) {
     // A part authored into the body cannot collide with it from where it
     // is: the two keep apart until it is clear. Else they collide, a door
     // against its frame, a bumper against the nose.
-    deep = physics.shape_overlaps_body(b.object, p.shape)
-    physics.collider_remove(b.object, p.shape)
+    deep = colliders_deep(p, b.object)
+    colliders_off(p, b.object)
     crumple.remove_part(b.crumple, m)
     // Out of the body's hierarchy, where it is.
     core.model_set_parent(m, null)
@@ -555,8 +689,7 @@ hang(b: *Breakoff, p: *Part) {
     core.model_set_scale(m, scale.x, scale.y, scale.z)
     core.model_update_matrix(m)
     rb = physics.rigidbody(p.object, physics.DYNAMIC)
-    h = physics.hull_of_mesh(m.mesh, scale)
-    physics.hull_collider(p.object, h, physics.material(body_rb.friction, body_rb.restitution), p.mass / physics.hull_volume(h))
+    collide_on(p, p.object, math.vec3_zero(), math.quat_identity(), physics.material(body_rb.friction, body_rb.restitution))
     physics.rigidbody_set_velocity(rb, physics.rigidbody_point_velocity(body_rb, at))
     physics.rigidbody_set_angular_velocity(rb, physics.rigidbody_angular_velocity(body_rb))
     if b.aggregate >= 0 { physics.aggregate_add(b.physics as *Physics, b.aggregate, p.object) }
@@ -712,6 +845,8 @@ part_free(p: *Part) {
         i = i + 1
     }
     list.free(p.mounts)
+    forget_pieces(p)
+    if p.shapes != null { free(p.shapes) }
     heap.free(p as ptr)
 }
 

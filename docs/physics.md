@@ -815,6 +815,16 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
   it hangs, so a 505 kg car with a 12 kg wing weighs 517 kg, not what its
   colliders' densities give (#1331). Any collider added to or removed from
   such a body does the same.
+- **Its pieces** (#1549): a part whose mesh is not convex, a rear wing
+  with its two endplates, collides as the hull of its whole mesh unless
+  it is given its convex pieces: `breakoff.pieces(p, hulls, count)`
+  takes a list of `*HullData` in the model's own frame (before its
+  scale), as a UE5 mesh's UCX hulls or a Unity mesh's compound colliders
+  are authored, and copies them. They are the part's colliders rigid,
+  hanging and free, its mass shared over them by their volumes;
+  `piece_count(p)` says how many (0 for its mesh's hull). The endplates
+  as one hull of their mesh: a ray down between them meets it 15 cm over
+  the body; as their two pieces, it meets the body.
 - **What loosens a mount**: a crush whose point is on the part pushes at
   the body's crush force through the part's mounts still holding, each a
   share by how near it is, `1 / (d + 1 cm)`, as the bolt beside a blow
@@ -885,7 +895,10 @@ the car 10 kg lighter and the game told; struck at the other end at 12 m/s
 it drops and comes to rest on the road. A door on two hinges and a 30 kN
 latch, struck at its rear edge, loses the latch; the car struck again
 behind it spins away and leaves the door swinging open 23 degrees on its
-hinges, never through the body, and it stays on. A part with no mounts never comes off. The same
+hinges, never through the body, and it stays on. A part with no mounts never comes off.
+A wing's two endplates given as its pieces collide as them: the car's
+mass is the same, and struck off, the part is a body of its own as its
+two pieces. The same
 run twice leaves the bumper to the bit where it lay. The step a bumper
 lets go in takes about 65 us, its hull of 294 vertices made and jointed.
 `tools/breakoff_showcase.ae` draws a car with its bumper hanging and its

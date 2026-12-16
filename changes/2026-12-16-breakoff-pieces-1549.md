@@ -1,0 +1,5 @@
+### Breakoff: a part collides as its convex pieces (#1549)
+
+- A part collided as the convex hull of its whole mesh. A rear wing's two endplates made one hull over the gap between them (Paddock: 114 l of it more than 3 cm from the wing, a ray down between the plates met it 0.45 m above the body).
+- `breakoff.pieces(p, hulls, count)` gives a rigid part a list of convex hulls (`*HullData`, in the model's own frame before its scale; copied, so the caller keeps and frees its own). They are its colliders rigid, hanging and free, its mass shared over them by volume. `breakoff.piece_count(p)` says how many; 0 means the mesh's hull, as before.
+- test_breakoff: two endplates 0.9 m apart as one mesh on a car. As one hull a ray down between them meets it at 1.55 m; given their two pieces it meets the car's top at 2 m, the car's mass the same (1206 kg) and one shape more. Struck off, the part is a body of its own with the same shape count. With the pieces ignored, the ray reads 1.55 m and the check fails.
