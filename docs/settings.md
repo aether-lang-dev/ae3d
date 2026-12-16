@@ -134,5 +134,5 @@ an array, no settings; an old file renamed and migrated, once, then saved at the
 new version; a newer file; keys by name both ways; keys bound to actions and
 rebound with the pad's binding kept; a directory that cannot be made.
 
-`examples/options_menu.ae` keeps a quality, three volumes, a sensitivity and a
+`examples/options_menu.ae` keeps the quality preset, render scale, lamp budgets, shadow mode, three volumes, a sensitivity and a
 key in a menu, applied through a watcher and saved as the menu closes.

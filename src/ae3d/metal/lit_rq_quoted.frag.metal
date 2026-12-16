@@ -529,6 +529,7 @@ struct ClusterLamp {
     WorldLight light;
     float reach;
     int slot;
+    float skip_ray;
 };
 
 struct Parallax {
@@ -959,7 +960,7 @@ static ClusterLamp ae3d_shaders_lit_clustered_light(int i, const device float4* 
     float4 c = cluster_lights[(i * 5 + 2)];
     float4 d = cluster_lights[(i * 5 + 3)];
     float4 e = cluster_lights[(i * 5 + 4)];
-    return ClusterLamp{ae_make_WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5))};
+    return ClusterLamp{ae_make_WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5)), e.w};
 }
 
 static float2 ae3d_shaders_lit_oct_encode(float3 d_in) {
@@ -2603,14 +2604,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             float3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
-            if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, float3(0.333)) > 0.002) {
-                shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
-            }
-            if (traced && world.rays == 1 && shading.shadows != 0) {
-                if (dot(lit, float3(0.333)) > 0.002) {
+            if (shading.shadows != 0 && dot(lit, float3(0.333)) > 0.002) {
+                if (traced && world.rays == 1 && cl.skip_ray == 0.0) {
                     shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, cuts, Normal, FragPos, world, eye, shading, ae_frag_coord);
-                } else {
-                    shade = 1.0;
+                } else if (cl.slot >= 0 && grid.lamp_base >= 0) {
+                    shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
                 }
             }
             lo = lo + lit * shade;
