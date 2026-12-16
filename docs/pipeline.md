@@ -72,7 +72,15 @@ by the piece's name.
   Principled BSDF's own Alpha, where no image drives it, is written as
   OBJ's `d` (#1558): a clear pane, a 3 mm polycarbonate windscreen at
   0.14, drawn mixed by it. Under 1 only, so an opaque blend's file reads
-  as it did; the exporter is v5.
+  as it did.
+- **Specular** (#1565): `Ks` is ae3d's specular, the reflectance at
+  normal incidence over 0.04 (1 is an index of 1.5, as a material made
+  in code has it). The exporter writes the Principled BSDF's own: from
+  its IOR, ((n - 1) / (n + 1))^2 / 0.04, times twice Specular IOR Level,
+  tinted by Specular Tint (before Blender 4, twice Specular). Blender's
+  defaults are 1. The exporter is v6; v5 and before wrote 0.5, and every
+  exported dielectric reflected half (rubber 0.38 of the same made in
+  code). The repository's exported materials are re-exported.
 
 OBJ has no words for these; `alpha_cutoff`, `double_sided` and
 `alpha_mode` are ae3d's, named after glTF's, and other readers skip them.

@@ -51,7 +51,7 @@ import os
 import re
 import sys
 
-EXPORTER_VERSION = 5
+EXPORTER_VERSION = 6
 
 # What the vertex shader's bone array holds; ae3d.skin says the same number.
 MAX_BONES = 48
@@ -891,7 +891,7 @@ def principled_surface(material):
                "roughness": 0.5, "texture": None, "normal": None,
                "emission": (0.0, 0.0, 0.0), "emission_image": None,
                "cutout": None, "double_sided": False, "blend": False,
-               "alpha": 1.0,
+               "alpha": 1.0, "specular": (1.0, 1.0, 1.0),
                "coat": 0.0, "coat_roughness": 0.03,
                "roughness_image": None, "metallic_image": None}
     if not material:
@@ -934,6 +934,25 @@ def principled_surface(material):
                 # surface, a paint's few percent of noise that breaks its
                 # highlights up. Written packed (rough_metal_map).
                 surface[key + "_image"] = linked_image(socket)
+        # Its specular (#1565), on ae3d's scale: lit takes a dielectric's
+        # reflectance at normal incidence as 0.04 times it, so 1 is an index
+        # of 1.5. Blender 4 on has it from the IOR, ((n - 1) / (n + 1))^2,
+        # scaled by twice Specular IOR Level and tinted by Specular Tint;
+        # before 4, 0.08 times Specular. Its defaults (IOR 1.5, level 0.5,
+        # white) are 1 here. Written as Blender's 0.5, every exported
+        # dielectric reflected half: rubber 0.38 of the same made in code.
+        level = node.inputs.get("Specular IOR Level")
+        old_level = node.inputs.get("Specular")
+        if level is not None:
+            ior_socket = node.inputs.get("IOR")
+            n = float(ior_socket.default_value) if ior_socket is not None else 1.5
+            f0 = ((n - 1.0) / (n + 1.0)) ** 2 if n > 0.0 else 0.04
+            scale = f0 / 0.04 * 2.0 * float(level.default_value)
+            tint = node.inputs.get("Specular Tint")
+            colour = tuple(tint.default_value[:3]) if tint is not None and len(tint.default_value) >= 3 else (1.0, 1.0, 1.0)
+            surface["specular"] = tuple(scale * float(c) for c in colour)
+        elif old_level is not None and old_level.type == "VALUE":
+            surface["specular"] = (2.0 * float(old_level.default_value),) * 3
         # Its clear coat (#1387): Coat Weight and Coat Roughness (Blender
         # 4.0 on; Clearcoat and Clearcoat Roughness before), written as the
         # PBR .mtl extension's Pc and Pcr, as Blender's own OBJ exporter
@@ -992,7 +1011,7 @@ def write_mtl(material, path, out_directory, open_mesh=True):
              "newmtl %s" % material.name,
              "Kd %.6f %.6f %.6f" % tuple(rounded(c) for c in surface["diffuse"]),
              "Ka 0.000000 0.000000 0.000000",
-             "Ks 0.500000 0.500000 0.500000",
+             "Ks %.6f %.6f %.6f" % tuple(rounded(c) for c in surface["specular"]),
              "Ns 50.000000",
              "Pm %.6f" % rounded(surface["metallic"]),
              "Pr %.6f" % rounded(surface["roughness"])]
