@@ -110,11 +110,8 @@ SCENES="${AE3D_CI_SCENES:-}"
 # A tier split over several runners at once (AE3D_CI_SHARD=k/n, the
 # workflow's matrix, #710): almost all of a runner's minutes are compiling,
 # so n runners each building a share finish in about a share of the time.
-# The suites go every n-th to each; the steps that run once -- the checks of
-# what is generated, the type-check, the validation layer's and the probes'
-# reruns -- go to the first, with the suites they rerun; the benchmarks to
-# the third where there are three or more (bench_shard); the apps' examples
-# to the first and the editor to the second.
+# The first suite shard owns one-off checks. The rest share benchmarks.
+# Both apps runners build examples, leaving less on the editor runner.
 SHARD="${AE3D_CI_SHARD:-0/1}"
 SHARD_INDEX="${SHARD%/*}"
 SHARD_COUNT="${SHARD#*/}"
@@ -127,19 +124,43 @@ if [ "$SHARD_INDEX" -ge "$SHARD_COUNT" ]; then
     exit 2
 fi
 first_shard() { [ "$SHARD_INDEX" = 0 ]; }
-# The benchmarks' runner: the third where there are three or more, else the
-# first. On the first with everything else that runs once, the suites' first
-# Linux shard of six took 49.5 of its 54 minutes, 16 of them the benchmarks,
-# and a cold cache put it over (#1521's run 49668181141, #1525); the third
-# took 24 (macOS's 33 against its first's 46).
-bench_shard() {
-    if [ "$SHARD_COUNT" -ge 3 ]; then [ "$SHARD_INDEX" = 2 ]; else first_shard; fi
+# Rotate optimised examples separately. The editor runner gets two in
+# five of each group. Scenes need all the examples on their own runner.
+example_sources() {
+    local example turn mine normal=0 optimised=0
+    for example in examples/*.ae examples/docs/*.ae tools/anim_showcase.ae tools/plaza_showcase.ae tools/people_plaza.ae tools/anim_viewer.ae; do
+        # Examples/docs may be empty. Explicit tools must still fail
+        # the build if a required source disappears.
+        case "$example" in examples/docs/\*.ae) continue ;; esac
+        mine=0
+        if [ "$SHARD_COUNT" -gt 1 ] && [ -z "$SCENES" ]; then
+            if grep -q '^// ci: optimised' "$example"; then
+                turn=$optimised
+                optimised=$((optimised + 1))
+            else
+                turn=$normal
+                normal=$((normal + 1))
+            fi
+            case $((turn % 5)) in 1|3) mine=1 ;; esac
+        fi
+        if [ "$mine" = "$SHARD_INDEX" ]; then echo "$example"; fi
+    done
 }
-# The apps' part on this runner: `examples` or `editor`, both where unsplit.
-apps_part() {
-    [ "$SHARD_COUNT" = 1 ] && return 0
-    case "$1" in examples) [ "$SHARD_INDEX" = 0 ] ;; editor) [ "$SHARD_INDEX" = 1 ] ;; esac
+
+benchmark_sources() {
+    local bench mine turn=0
+    for bench in benchmarks/bench_*.ae; do
+        [ -e "$bench" ] || continue
+        mine=0
+        if [ "$SHARD_COUNT" -gt 1 ]; then
+            mine=$((turn % (SHARD_COUNT - 1) + 1))
+        fi
+        turn=$((turn + 1))
+        if [ "$mine" = "$SHARD_INDEX" ]; then echo "$bench"; fi
+    done
 }
+
+editor_shard() { [ "$SHARD_COUNT" = 1 ] || [ "$SHARD_INDEX" = 1 ]; }
 # The suites the first shard's steps run again: the validation layer's, the
 # probes', and the determinism trail's.
 ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
@@ -188,23 +209,28 @@ GPU_SUITES="test_gpu_fxaa test_frame_cap test_shadow_resolution test_display_mod
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
     test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
-    turn=0
+    local turn=0 suite name mine platform gpu once
+    # Normalise whitespace once per partition. Spawning three subshells
+    # per name dominated the cost of listing a shard on MSYS2.
+    platform=" $(echo $PLATFORM_SUITES) "
+    gpu=" $(echo $GPU_SUITES) "
+    once=" $(echo $ONCE_SUITES) "
     for suite in tests/test_*.ae; do
-        name="$(basename "$suite" .ae)"
+        name=${suite##*/}
+        name=${name%.ae}
         if [ "$TIER" = platform ]; then
-            case " $(echo $PLATFORM_SUITES) " in *" $name "*) ;; *) continue ;; esac
+            case "$platform" in *" $name "*) ;; *) continue ;; esac
         fi
         if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
-            case " $(echo $GPU_SUITES) " in *" $name "*) continue ;; esac
+            case "$gpu" in *" $name "*) continue ;; esac
         fi
         if [ "$SHARD_COUNT" -gt 1 ]; then
-            case " $(echo $ONCE_SUITES) " in
+            case "$once" in
                 *" $name "*) first_shard || continue ;;
                 *)
                     # The suites' first shard has the steps that run once as
                     # well -- the type-check, the validation layer's and the
-                    # probes' reruns; the benchmarks are the third's since
-                    # #1525 -- and takes no turn of
+                    # probes' reruns -- and takes no turn of
                     # the rest. With one suite in seven besides it was the
                     # tier's longest runner (10 to 11 minutes against 5 to
                     # 8); with one turn in a cycle where every other shard
@@ -222,6 +248,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         mine=$((turn % SHARD_COUNT))
                     fi
                     turn=$((turn + 1))
+                    # The determinism trail also needs test_net_anim.
+                    # Keep its turn so later suites retain their cache.
+                    if [ "$name" = test_net_anim ]; then mine=0; fi
                     [ "$mine" = "$SHARD_INDEX" ] || continue
                     ;;
             esac
@@ -229,6 +258,17 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
         echo "$suite"
     done
 }
+
+# List the real partition without building or opening a window.
+if [ "${1:-}" = --list-workload ]; then
+    if in_tier suites leaks platform; then suite_sources; fi
+    if in_tier suites; then benchmark_sources; fi
+    if in_tier apps; then
+        example_sources
+        if editor_shard; then echo editor/editor.ae; fi
+    fi
+    exit 0
+fi
 
 # A suite, example or benchmark that hangs should fail this step by name rather
 # than stall the job until the runner's own six-hour limit: one did, on Linux,
@@ -1106,7 +1146,7 @@ done
 
 fi
 
-if in_tier apps && apps_part examples; then
+if in_tier apps && { first_shard || [ -z "$SCENES" ]; }; then
 step "examples build and run"
 # The scenes' tools are built in the same pass when the scenes run:
 # build_together starts from a clean status directory, so a later call would
@@ -1120,16 +1160,10 @@ fi
 # the eight that build a world at start-up (2 to 5 times slower so) are
 # marked `// ci: optimised`.
 export SUITE_CFLAGS=-O0
-# The showcases and the animation viewer a person watches run as the
-# examples do: the motion showcase crashed on its first frame for 43 commits
-# while every suite passed, its people's shared takes freed under them.
-showcases="tools/anim_showcase.ae tools/plaza_showcase.ae tools/people_plaza.ae tools/anim_viewer.ae"
-# The programs docs/motion shows its code from (#1027): built and run as the
-# examples are, each exiting 0 only when what it did is what the page says.
-doc_examples="$(ls examples/docs/*.ae 2>/dev/null)"
-build_together examples/*.ae $doc_examples $showcases $scene_tools
+examples="$(example_sources)"
+build_together $examples $scene_tools
 unset SUITE_CFLAGS
-for example in examples/*.ae $doc_examples $showcases; do
+for example in $examples; do
     name="$(basename "$example" .ae)"
     if ! built_ok "$name"; then
         fail "$name (build)"
@@ -1160,9 +1194,9 @@ done
 
 fi
 
-if [ -n "$SCENES" ] && in_tier apps && apps_part examples; then
+if [ -n "$SCENES" ] && in_tier apps && first_shard; then
     . "$ROOT/scripts/ci_scenes.sh"
-elif in_tier apps && apps_part examples; then
+elif in_tier apps && first_shard; then
     step "showcase scenes"
     skip "the street, the demo scene, the impostor atlas, renderer parity" "the local gate's; AE3D_CI_SCENES=1 runs them here"
 fi
@@ -1413,7 +1447,7 @@ check_editor_run() {
     rm -f "$report" "$snapshot" "$log"
 }
 
-if in_tier apps && apps_part editor; then
+if in_tier apps && editor_shard; then
 step "editor"
 # A print left in from working something out ships silently: it goes to the
 # editor's own console, where it looks like a message the editor meant to
@@ -1611,9 +1645,7 @@ if [ -n "$editor_scale_was" ]; then export AE3D_RENDER_SCALE="$editor_scale_was"
 if [ -n "$editor_shadow_was" ]; then export AE3D_SHADOW_SIZE="$editor_shadow_was"; else unset AE3D_SHADOW_SIZE; fi
 fi
 
-# On the suites' runner (bench_shard: the third where there are three or
-# more): the apps' one is the run's longest without it.
-if in_tier suites && bench_shard; then
+if in_tier suites && benchmarks="$(benchmark_sources)" && [ -n "$benchmarks" ]; then
 step "benchmarks"
 # A shared runner is not a machine anyone should take a timing from, and a
 # software rasteriser needs orders of magnitude longer per frame than the
@@ -1623,8 +1655,8 @@ if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
-build_together benchmarks/bench_*.ae
-for bench in benchmarks/bench_*.ae; do
+build_together $benchmarks
+for bench in $benchmarks; do
     [ -e "$bench" ] || continue
     name="$(basename "$bench" .ae)"
     if ! built_ok "$name"; then

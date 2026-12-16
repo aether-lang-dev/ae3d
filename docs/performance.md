@@ -93,6 +93,29 @@ advancing: the simulation -- which is where a frame goes once the device
 is done with it: half a million zombies are 8 ms of device and 25 of
 simulation.
 
+## Measuring lamp ray budgets
+
+Run `./build.sh tools/measure_lamp_rays.ae && ./build/measure_lamp_rays`
+on a Vulkan device with ray queries. The tool keeps ten overlapping lamps
+lit at 2560 by 1440. It disables lamp maps and uses steady sky illumination
+so a lamp that falls outside the budget still lights the scene but casts no
+shadow. Each round rotates the order, warms up for 30 frames per setting,
+then records 600 frames. The report combines three rounds per setting.
+
+On a Windows RTX 4070 Ti, driver 621.47, 4x MSAA, Aether 0.986.0 and
+GCC -O2, the stationary sphere and plane gave these GPU timestamps in ms.
+
+| Lamp ray limit | Opaque median | GPU median | GPU p95 | GPU p99 |
+|---|---:|---:|---:|---:|
+| Unrestricted | 2.545 | 3.269 | 3.745 | 3.865 |
+| 4 | 1.918 | 2.637 | 3.107 | 3.230 |
+| 2 | 1.731 | 2.448 | 2.915 | 3.056 |
+| 0 | 1.552 | 2.263 | 2.703 | 2.867 |
+
+The GPU total sums shadow, scene and post. It excludes CPU submission
+and presentation. In a game, check the shadow transitions along a camera
+path and measure again with the intended mapped shadow budget.
+
 ## A frame's cost by system
 
 `AE3D_PROFILE=1` says, when the engine shuts down, where the frame's CPU
