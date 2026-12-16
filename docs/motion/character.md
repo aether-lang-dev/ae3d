@@ -64,6 +64,17 @@ What it adds over the layers:
   - **Onto the slot quickly** (#1491). A figure that comes already facing the slot's way goes on as soon as its feet have nothing to square, with no turn's least time. A turn on the spot steps at a standing turn's pace: `ikrig.TURN_KEEP_TOE_SPEED`, 3.2 m/s at the toe, its facing on `mover.PLACE_HALF_LIFE` (0.12 s) while it turns into place (`mover.placing`, #984). People turn 180 degrees standing in 1.5 to 3 s (Khobkhun et al. 2023); a half turn now takes 1.7 to 1.8 s and a quarter 1.1 to 1.2, against 3.9 and 2.2 before #1491. Free turns keep the 0.2 s spring.
   - **Side steps** (#1491). Where the figure's `move` state steps sideways, it side-steps onto the slot facing the slot's way. That needs a `blend2` with takes going across, such as 100STYLE's `_sw` and `_sr` captures, which `animator.blend_side` reads. It does so when that gets it there and faced sooner than turning out, walking and turning back, each turn at a moderate standing turn's pace (`USE_TURN_PACE`, 180 degrees in 2 s). 1.5 m beside its slot and running there, the humanoid is on it in 1.9 s, not 4.6. A graph whose `move` blends ahead only (a `blend` by speed) walks there as before.
   - **Shuffles** (#1518). A figure with no takes going across shuffles onto a slot up to 2 m away (`USE_SHUFFLE_MOST`) when that is sooner, facing the slot's way on its standing clip, as people side-step into place. Its mover feeds no travel (`mover.shuffle`) and comes to rest on its own spring with no stop played; its feet step it, each landing a little ahead of the hips on its own side (`ikrig.feet_shuffle`), one foot in the air at a time. 1.5 m beside its slot, it is on in 2.1 s and 5 mm off the point, against 5.4 s turning out and back.
+  - **Dashes** (#1557). A figure sent running onto a slot (`use(c, u, slot, true)`) stops in a hurry: at the first footfall it can rest at braking no harder than `mover.HURRY_BRAKE`, 5.7 m/s^2, the least of soccer players' peak decelerations in match play (Harper et al. 2022, Sports Med 52), instead of at its gait's own stop, which for a walk is its second footfall on (`mover.stop_lands`' `hurry`). A side-step onto a slot is stopped the same way, and its velocity's spring is a side step's (`mover.side_steps`, the shuffle's 0.12 s half-life): on the walk's spring its acceleration was its pace's, and a side run at 1.45 m/s took a second to reach it. Paddock's rear jack man, sent onto his jack's handle from beside the car's path:
+
+    | Slot | Before | After | A person's start and stop |
+    |---|---|---|---|
+    | 1.6 m ahead | 1.78 s | 1.33 s | 0.87 s |
+    | 1.9 m ahead | 1.70 s | 1.53 s | 0.95 s |
+    | 1.6 m aside | 2.12 s | 1.67 s | 0.87 s |
+    | 1.9 m aside | 2.13 s | 1.83 s | 0.95 s |
+    | 1.78 m diagonal | 2.18 s | 1.80 s | 0.92 s |
+
+    What is left: its first 0.25 s keep to a walk's start take's pace, and its side run's own pace, 1.45 m/s, bounds a dash sideways, where a person 1.9 m off turns and runs.
 - **Acts** (`act`, `act_stop`, `swing`): a take played over everything, a swing of a held item.
 - **Loads**: a load in its hands (`ikrig.hands_load`) leans its trunk away and slows it by half the load's share of its mass (`LOAD_SLOW`: 20 kg on a 75 kg person slows its walk by 13%; `laden_pace`).
 - **Avoidance** (`set_avoidance`, #956): other characters' paths looked at 4 s ahead in 0.1 s steps (`AVOID_HORIZON`, `AVOID_DT`), 6 cm kept between capsules beyond their radii.

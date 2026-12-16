@@ -68,7 +68,11 @@ by the piece's name.
   gives the material its own blend (`core.material_set_blend`), so that
   part is drawn mixed over what is behind it by its texture's alpha, though
   its `d` is 1 and its model sets no blend: a fence's wire, a window's
-  grime. A model's own blend (`model_set_blend`) still wins.
+  grime. A model's own blend (`model_set_blend`) still wins. Its
+  Principled BSDF's own Alpha, where no image drives it, is written as
+  OBJ's `d` (#1558): a clear pane, a 3 mm polycarbonate windscreen at
+  0.14, drawn mixed by it. Under 1 only, so an opaque blend's file reads
+  as it did; the exporter is v5.
 
 OBJ has no words for these; `alpha_cutoff`, `double_sided` and
 `alpha_mode` are ae3d's, named after glTF's, and other readers skip them.
