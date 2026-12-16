@@ -397,7 +397,10 @@ not bodies at all but a model each, stepped with the world.
   new gear's revs, so braking at the threshold stays within 1% of steady
   braking in that gear and the rears hold below their peak slip. Without
   it, the game blips through `set_throttle` and slips the clutch through
-  `set_clutch`, heel and toe. `save` and `restore` take the car's whole
+  `set_clutch`, heel and toe. `engine_throttle` is the throttle the engine
+  is on, not the pedal: through traction control, open through a blip
+  (`blipping`), held at idle, shut at the limiter. The car's sound is told
+  it, so a downshift's blip is heard on load. `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
 - **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
   damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
@@ -846,6 +849,17 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
   own body (a breakoff of the holder's, heard by the same listeners), so
   the car loses both masses and the holder's body weighs both, and a blow
   on the wing later tears it off the flying gearbox.
+- **One box in the broad phase** (#1532): the body is put in an aephysics
+  aggregate (PhysX's `PxAggregate`) as it attaches, with its hanging parts'
+  bodies. The broad phase tests the box round all their shapes against the
+  world, and their shapes one by one only where two boxes overlap. Before,
+  every rigid part's collider was a proxy of its own, and in Paddock's
+  24-car race the broad phase's pairs were 31% of the physics step. They
+  still collide with each other (a door against its frame). A part let go
+  free leaves the box, to strike its own car as anything else. A world
+  steps bit for bit the same with aggregates or without. Any assembly can
+  use them: `physics.aggregate_new(p, self_collision)`, `aggregate_add`,
+  `aggregate_remove`, `aggregate_of`, `aggregate_free`.
 - **Hanging**: once a mount lets go, the part is a body of its own, as the
   body's material at its place was moving, held at each mount still holding
   by a ball joint: one and it dangles, two and it swings about the line
