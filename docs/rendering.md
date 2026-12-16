@@ -2833,8 +2833,18 @@ before the frame that shows it: `core.backend_view_new(backend, w, h)`, then
 each frame `backend_view_render(backend, view, camera, light)` (the engine's:
 `engine_view_new`, `engine_view_render(e, view, camera)`). A material shows it
 (`engine_view_show`, `core.material_set_texture_id(material,
-backend_view_texture(...))`): a monitor, a mirror, a portal, a minimap on a
-wall. `backend_view_blit(backend, view, x, y, w, h)` draws it into a rectangle
+backend_view_texture(...))`) as paint: a monitor, a portal, a minimap on a
+wall. A mirror shows it as its own light instead (`engine_view_show_light`,
+`core.model_show_light(model, backend_view_light(...))`, #1546). Its
+material emits the view's light as the view's scene pass left it, linear,
+before the view's exposure and tonemap, and its own colour is black. So the
+sun on it or behind it changes nothing, and the frame's exposure and tonemap
+reach it once, as they reach the scene. Shown as paint, the same view read
+94 of 255 in a quad turned to the sun and 30 in one turned away, against the
+picture's 129; shown as light, both read 128 (test_engine_view). A mirror's
+picture is its camera's flipped left to right, which the model's UVs give.
+The view's light is Vulkan's; OpenGL keeps none and `engine_view_show_light`
+returns false there. `backend_view_blit(backend, view, x, y, w, h)` draws it into a rectangle
 of the window's frame instead, over the scene and under the overlay, asked
 every frame it is wanted as the HUD's rectangles are: picture-in-picture, a
 split screen's halves. `backend_view_pixels` reads a view back (RGBA, top row
