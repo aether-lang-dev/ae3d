@@ -134,5 +134,11 @@ an array, no settings; an old file renamed and migrated, once, then saved at the
 new version; a newer file; keys by name both ways; keys bound to actions and
 rebound with the pad's binding kept; a directory that cannot be made.
 
-`examples/options_menu.ae` keeps the quality preset, render scale, lamp budgets, shadow mode, three volumes, a sensitivity and a
-key in a menu, applied through a watcher and saved as the menu closes.
+`examples/options_menu.ae` opens with Escape or `AE3D_OPTIONS_OPEN=1`.
+The video page stores a preset, render scale, lamp budgets, shadow mode,
+MSAA, cascade size, anisotropy, indirect light, occlusion, bloom, temporal
+AA and frame cap. MSAA and cascade size take effect at the next start.
+Allowing a scene effect leaves its actual use up to the scene. Reset
+preserves the selected preset and clears the overrides in one update.
+The store also keeps three volumes, mouse sensitivity and a key binding.
+Closing the menu saves pending changes.

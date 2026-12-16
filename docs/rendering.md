@@ -514,6 +514,28 @@ whole turn is no turn, and 0 is the map as placed above. It is one float
 the capture and its filters once (about 1-2 ms on the M6) and does not read the
 file again.
 
+To show the same map behind the scene, use
+`engine.engine_set_environment_backdrop(e, true, 1.0, 0.0)` or set
+`AE3D_ENV_BACKDROP=1`. The last two arguments are a brightness multiplier
+(0 to 64, `AE3D_BACKDROP_GAIN`) and a mip level (0 to 16,
+`AE3D_BACKDROP_MIP`). A larger level softens the background. Both affect
+only the background. Illumination and reflections keep their original
+detail. The camera sees the same yaw and intensity as the lighting before
+that extra multiplier, with HDR values preserved through compositing.
+
+This uses the existing sky draw at far depth and the uploaded map's mip
+chain. Disabling it or clearing the map restores the original sky and
+clouds. By default a map only supplies lighting.
+
+Run `./build.sh examples/environment_studio.ae && ./build/environment_studio`.
+Use 1 for lighting only, 2 for a sharp backdrop, 3 for a soft backdrop,
+4 to rotate the environment by 45 degrees, P to pause the light and
+material animation, and R to reset the camera. The Vulkan chrome sample
+uses a box-projected local reflection probe and refreshes two faces per
+frame. The other samples reflect the filtered sky. The included workshop
+is 1K. Pass a higher-resolution HDR file via `AE3D_ENV` for a sharper
+background. This does not change the resolution of the reflection probes.
+
 The map is the scene's **Environment** component's too (Nic, 875-7): the fields
 `environment map` (a path; empty is the sky), `environment intensity` and
 `environment yaw` (degrees, -360 to 360) are the engine's own, so the scene
