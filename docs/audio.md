@@ -414,6 +414,13 @@ falling with 120 ms (`car.squeal_heard`): set straight from each step's
 slip, a few milliseconds of rear slip at a shift switched it fully on and
 off, a click at every upshift that Paddock measured at 0.3 to 0.6 against
 the engine's 0.02.
+The squeal and the wind are seeded noise through a band-pass resonator
+(near 1.1 kHz for the squeal, 180 Hz for the wind; `car.squeal_wave`,
+`car.wind_wave`), even about 0 and with nothing at 0 Hz, made a tenth long
+and faded into their start so the loop runs on without a seam. Made from
+noise that lay in -1.5 to -0.5, through a resonator that passed it, the
+squeal was 0.93 of its power under 100 Hz, a thump stepping with its level
+rather than a squeal (Paddock, #1543).
 
 ### Shifts, the limiter and backfires
 
