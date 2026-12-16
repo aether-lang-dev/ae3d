@@ -209,7 +209,7 @@ GPU_SUITES="test_gpu_fxaa test_frame_cap test_shadow_resolution test_display_mod
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
     test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
-    local turn=0 suite name mine checksum platform gpu once
+    local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
     # per name dominated the cost of listing a shard on MSYS2.
     platform=" $(echo $PLATFORM_SUITES) "
@@ -246,8 +246,14 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         # macOS caches belong to individual shards. Inserting
                         # a suite used to move every later suite to a cold
                         # cache. Hash the path, independent of its contents.
-                        checksum="$(printf '%s' "$suite" | cksum)"
-                        mine=$(( ${checksum%% *} % SHARD_COUNT ))
+                        # FNV-1a, 32 bits. Bash 3.2 builtins avoid spawning
+                        # a process per path on every shard.
+                        checksum=2166136261
+                        for ((i=0; i<${#suite}; i++)); do
+                            printf -v byte '%d' "'${suite:i:1}"
+                            checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
+                        done
+                        mine=$((checksum % SHARD_COUNT))
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
                     else
@@ -375,7 +381,14 @@ build_together() {   # build_together <source> [<source>...]
 build_costs() {
     cat "$BUILD_DIR"/*.log 2>/dev/null | awk -v wall="$1" -v jobs="$JOBS" '
         /^aetherc: from the cache$/ { cached++ }
-        /^built: .* against libae3d \([0-9]+ s\)$/ { lib++; libsecs += $(NF-1) }
+        /^built: .* against libae3d \([0-9]+ s\)$/ {
+            # The seconds token includes the opening parenthesis, so
+            # converting it directly to a number always returned zero.
+            seconds = substr($(NF-1), 2) + 0
+            lib++; libsecs += seconds
+            name = $2; sub(/.*\//, "", name)
+            print seconds, name > "/dev/stderr"
+        }
         /^built: .*\(aetherc [0-9]+ s, cc [0-9]+ s, link [0-9]+ s\)$/ {
             n++; a += $(NF-7); c += $(NF-4); l += $(NF-1)
             name = $2; sub(/.*\//, "", name)
