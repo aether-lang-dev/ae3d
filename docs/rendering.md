@@ -2860,6 +2860,13 @@ keeps of a camera:
 - the matrices its motion vectors are made from and the jitter's count;
 - its exposure (`backend_view_set_exposure`), which the window's adaptation
   does not follow.
+- its own placement of each grass field the device places (#1553), so its
+  camera's blades are its own and the window's frame keeps the ones placed
+  for the window's camera. Placed once a frame for whichever camera asked
+  first, a mirror's view drawn in the update left the window's lawn with the
+  blades placed for the mirror (far plane 8 m): a fraction of them, each
+  drawn larger. With its own, the window's frame is the same to the pixel
+  with the view and without (test_grass).
 
 The scene's settings are shared: the post chain, the shadow distance, the sky,
 the models, the lights and the textures. A view does not run the probes (it
