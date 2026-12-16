@@ -23,7 +23,7 @@
 //           color.rgb, intensity
 //           direction.xyz, kind      a spot's axis; 0 point, 2 spot
 //           constant, linear, quadratic, temperature
-//           spot cos outer, spot cos inner, shadow slot, 0
+//           spot cos outer, spot cos inner, shadow slot, skip ray shadow
 //           (the slot of the lamp's own shadow, ae3d.lampshadows, or -1)
 //   tail    after the lights, room for set_tail's floats: the lamps'
 //           shadows (ae3d.lampshadows.write_slots), uploaded with them
@@ -46,7 +46,7 @@ import std.list
 import ae3d.core
 
 exports (
-    LightGrid, grid_new, grid_free, build, build_records, reach, pack, set_tail, tail_data, data_floats,
+    LightGrid, grid_new, grid_free, build, build_with_ray_limit, build_records, reach, pack, set_tail, tail_data, data_floats,
     placed_light, set_shadow_slot,
     light_count, light_data, word_count, word_data, cell_count, cell_of,
     COLUMNS, ROWS, SLICES, LIGHT_FLOATS, FADE_START
@@ -106,6 +106,9 @@ struct LightGrid {
     pairs: ptr                   // int[pair_capacity * 2]
     pair_capacity: int
     pair_total: int
+    ray_indices: ptr             // int[ray_capacity], best score first
+    ray_scores: ptr              // float[ray_capacity]
+    ray_capacity: int
 }
 
 grid_new() -> *LightGrid {
@@ -129,6 +132,8 @@ grid_new() -> *LightGrid {
 
 grid_free(g: *LightGrid) {
     if g == null { return }
+    free(g.ray_indices)
+    free(g.ray_scores)
     free(g.lights)
     free(g.words)
     free(g.counts)
@@ -190,6 +195,12 @@ falloff_reach(l: *Light, unbounded: float) -> float {
 // The lists for this frame: every point and spot light of `lights` other
 // than `key`, against the camera's view.
 build(g: *LightGrid, lights: ptr, key: *Light, cam: *Camera) {
+    build_with_ray_limit(g, lights, key, cam, 0 - 1)
+}
+
+// Select once per view, never per fragment. Every direct light remains in
+// the grid. A negative limit leaves all shadow-casting lamps eligible.
+build_with_ray_limit(g: *LightGrid, lights: ptr, key: *Light, cam: *Camera, limit: int) {
     prepare(g, cam)
     list.clear(g.placed)
     if lights != null {
@@ -205,14 +216,63 @@ build(g: *LightGrid, lights: ptr, key: *Light, cam: *Camera) {
     n = list.size(g.placed)
     grow_lights(g, n + (g.tail + LIGHT_FLOATS - 1) / LIGHT_FLOATS)
     g.light_total = n
+    bounded = limit >= 0 && limit < n
+    if bounded && limit > g.ray_capacity {
+        g.ray_capacity = limit
+        g.ray_indices = realloc(g.ray_indices, (limit * 4) as long)
+        g.ray_scores = realloc(g.ray_scores, (limit * 8) as long)
+    }
+    selected = 0
+    data = g.lights as f32[]
     i = 0
     while i < n {
         l = list.get_raw(g.placed, i) as *Light
         write_light(g, i, l)
+        before = g.pair_total
         visit(g, i, l.position, reach(l, g.far * 2.0))
+        if bounded {
+            data[i * LIGHT_FLOATS + 19] = 1.0 as f32
+            if limit > 0 && !l.shadowless && l.intensity > 0.0 && g.pair_total > before {
+                selected = consider_ray(g, i, l, cam, selected, limit)
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < selected {
+        index = (g.ray_indices as int[])[i]
+        data[index * LIGHT_FLOATS + 19] = 0.0 as f32
         i = i + 1
     }
     finish(g)
+}
+
+// Estimate a visible lamp's contribution at the eye with its own
+// attenuation. Keep registration order on ties. The common unlimited
+// path does no ranking, and a small budget needs only its top K entries.
+consider_ray(g: *LightGrid, index: int, l: *Light, cam: *Camera, n: int, limit: int) -> int {
+    x = l.position.x - cam.position.x
+    y = l.position.y - cam.position.y
+    z = l.position.z - cam.position.z
+    d2 = x * x + y * y + z * z
+    atten = l.constant_atten + l.linear_atten * sqrt(d2) + l.quadratic_atten * d2
+    if atten < 0.0001 { atten = 0.0001 }
+    score = l.intensity * (0.2126 * l.color.x + 0.7152 * l.color.y + 0.0722 * l.color.z) / atten
+    if score <= 0.0 { return n }
+    scores = g.ray_scores as float[]
+    indices = g.ray_indices as int[]
+    at = n
+    if n == limit && score <= scores[n - 1] { return n }
+    if at == limit { at = at - 1 }
+    while at > 0 && score > scores[at - 1] {
+        scores[at] = scores[at - 1]
+        indices[at] = indices[at - 1]
+        at = at - 1
+    }
+    scores[at] = score
+    indices[at] = index
+    if n < limit { return n + 1 }
+    return n
 }
 
 // The lists for this frame of `n` records of LIGHT_FLOATS each at
@@ -370,6 +430,7 @@ pack(into: ptr, l: *Light, unbounded: float) {
     // No shadow of its own until a renderer gives it one (set_shadow_slot).
     out[18] = (0.0 - 1.0) as f32
     out[19] = 0.0 as f32
+    if l.shadowless { out[19] = 1.0 as f32 }
 }
 
 // Every cell entry `index`'s sphere reaches, counted and remembered as a pair. The

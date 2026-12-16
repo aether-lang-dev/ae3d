@@ -12,18 +12,21 @@ builds, the cost of starting and not of a frame):
 
 ```
 perf backend=vulkan frames=110 fps=86 gpu_shadow_ms=0.03 gpu_scene_ms=7.25 gpu_post_ms=0.01 cpu_ms=0.14 draws=6 width=1280 height=800
-perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03 grass=0.00 fog=0.00 screen_pass=0.00 composite=0.01 post_rest=0.00
+perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03 lamps=0.00 lighting=0.00 grass=0.00 fog=0.00 screen_pass=0.00 composite=0.01 post_rest=0.00
 ```
 
-On Vulkan the frame is split by eighteen timestamps -- the start, the
-crowds' sorts done, the grass placed, the rays' structure built, the end of
-the shadow work; the camera depth, the opaque draws, the grass's blades,
+On Vulkan the frame is split by twenty timestamps -- the start, the
+crowds' sorts done, the grass placed, the rays' structure built, the cascades, the end of
+the shadow work; lighting setup, the camera depth, the opaque draws, the grass's blades,
 the sky, the occlusion, the transparent draws; the volumetric fog's start
 and end, the screen pass's, the composite's, and the post chain's end -- so
-the second line says which stage a frame's cost is in: the scene's five,
-the shadow work's three (the sorts, the rays' structure with the skinned
-figures posed into it, and the maps: the cascades and the lamps' faces),
+the second line says which stage a frame's cost is in: the scene's six,
+the shadow work's four (the sorts, the rays' structure with the skinned
+figures posed into it, and maps for the cascades and lamps for their faces),
 and the newer passes' own (#1275):
+
+- `lighting` covers sky capture, clouds, screen occlusion and dynamic probe updates before scene draws.
+- `lamps` covers static face updates, atlas copies and moving casters. The `maps` stage now measures the cascades alone.
 
 - `grass`: the grass fields the device places, placed (a compute pass
   before the shadows) and their blades drawn (after the other opaque
@@ -89,6 +92,29 @@ is the behaviours' own time -- the fixed updates, the updates, the clips
 advancing: the simulation -- which is where a frame goes once the device
 is done with it: half a million zombies are 8 ms of device and 25 of
 simulation.
+
+## Measuring lamp ray budgets
+
+Run `./build.sh tools/measure_lamp_rays.ae && ./build/measure_lamp_rays`
+on a Vulkan device with ray queries. The tool keeps ten overlapping lamps
+lit at 2560 by 1440. It disables lamp maps and uses steady sky illumination
+so a lamp that falls outside the budget still lights the scene but casts no
+shadow. Each round rotates the order, warms up for 30 frames per setting,
+then records 600 frames. The report combines three rounds per setting.
+
+On a Windows RTX 4070 Ti, driver 621.47, 4x MSAA, Aether 0.986.0 and
+GCC -O2, the stationary sphere and plane gave these GPU timestamps in ms.
+
+| Lamp ray limit | Opaque median | GPU median | GPU p95 | GPU p99 |
+|---|---:|---:|---:|---:|
+| Unrestricted | 2.545 | 3.269 | 3.745 | 3.865 |
+| 4 | 1.918 | 2.637 | 3.107 | 3.230 |
+| 2 | 1.731 | 2.448 | 2.915 | 3.056 |
+| 0 | 1.552 | 2.263 | 2.703 | 2.867 |
+
+The GPU total sums shadow, scene and post. It excludes CPU submission
+and presentation. In a game, check the shadow transitions along a camera
+path and measure again with the intended mapped shadow budget.
 
 ## A frame's cost by system
 

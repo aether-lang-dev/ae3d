@@ -266,6 +266,7 @@ struct ClusterLamp {
     WorldLight light;
     float reach;
     int slot;
+    float skip_ray;
 };
 
 struct Parallax {
@@ -688,7 +689,7 @@ ClusterLamp ae3d_shaders_lit_clustered_light(int i) {
     vec4 c = cluster_lights[(i * 5 + 2)];
     vec4 d = cluster_lights[(i * 5 + 3)];
     vec4 e = cluster_lights[(i * 5 + 4)];
-    return ClusterLamp(WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5)));
+    return ClusterLamp(WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5)), e.w);
 }
 
 vec2 ae3d_shaders_lit_oct_encode(vec3 d_in) {
@@ -2278,14 +2279,11 @@ void main() {
             vec3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
-            if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {
-                shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal));
-            }
-            if (traced && world.rays == 1 && shading.shadows != 0) {
-                if (dot(lit, vec3(0.333)) > 0.002) {
+            if (shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {
+                if (traced && world.rays == 1 && cl.skip_ray == 0.0) {
                     shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position);
-                } else {
-                    shade = 1.0;
+                } else if (cl.slot >= 0 && grid.lamp_base >= 0) {
+                    shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal));
                 }
             }
             lo = lo + lit * shade;

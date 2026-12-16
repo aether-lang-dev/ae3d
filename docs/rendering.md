@@ -1189,9 +1189,13 @@ ground and the wall's top do not, and off again the screen-space pass is
 back. In the city at 720p the opaque pass goes from 1.23 to 1.81 ms
 (best of five) and the 0.11 ms screen-space pass is skipped.
 
-Every lamp throws its own shadow. On the map path each lamp the budget
+A clustered fill light marked with `light_set_shadows(lamp, false)` casts
+neither a mapped nor a traced shadow. A finite ray budget ranks lamps
+intersecting the view grid by luminance attenuated at the camera, breaking
+ties in registration order. A lamp outside the budget uses its own map
+where available and otherwise contributes unshadowed light. On the map path each lamp the budget
 holds has a cube of maps of its own ([The lamps' own
-shadows](#the-lamps-own-shadows)); by ray, each
+shadows](#the-lamps-own-shadows)); by ray, each selected
 point light that reaches a pixel casts one ray from the surface to a spot
 on the lamp's face (`engine_set_lamp_size`, the face's width in metres,
 twelve centimetres unless set), stopped sixty centimetres short of the

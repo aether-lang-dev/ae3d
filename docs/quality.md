@@ -30,7 +30,7 @@ level for any program, under `AE3D_MSAA` and the other overrides.
 | Render scale | 0.75, spatial upscaler | 1 | 1 | 1 |
 | Sun's shadows | on | on | on | on |
 | Shadow cascade size (texels) | 1024 | 1024 | 2048 | 4096 |
-| Lamps casting shadows | 2 | 4 | 10 | 10 |
+| Lamps with shadow maps | 2 | 4 | 10 | 10 |
 | Anisotropy | 2 | 8 | 16 | 16 |
 | Scene's occlusion (SSAO) | held off | held off | allowed | allowed |
 | Scene's bloom | held off | allowed | allowed | allowed |
@@ -55,6 +55,21 @@ rest change at the next frame. The shadow maps' size among them (#1463): on
 Vulkan the frame after it is set makes the sun's cascades' atlas again at the
 new size before its shadow pass, the old one let go as the new one is made
 (`tests/test_shadow_resolution.ae`). OpenGL still takes it at the next start.
+
+## Lamp budgets
+
+`quality_lamp_shadows(q, 4)` limits the cube maps. On Vulkan,
+`quality_ray_lamps(q, 2)` independently limits how many clustered lamps
+can trace shadows in one view. All presets retain the unrestricted default
+(-1). Zero leaves direct lighting and any assigned shadow maps intact.
+`engine_set_ray_lamp_limit` and `engine_ray_lamp_limit` also work without
+a preset. The limit does not enable ray tracing or affect the key light.
+
+The options example saves Auto and each override separately. Choose Scene
+to follow the original shadow mode, Maps for raster shadows or Rays on a
+capable device. The HUD shows the applied scale and budgets, flags an
+unavailable ray path and shows the MSAA requested for the next start.
+Reset returns the overrides to the selected preset.
 
 ## Auto
 
@@ -108,7 +123,7 @@ game sets them beside the preset. The sun's cascade count is fixed at four.
 
 `tests/test_quality.ae`: each level's settings as the table says, read back;
 overrides in the block and as calls; the scene's choices reading back as asked;
-AUTO before the device; the device rule. Drawn on OpenGL and Vulkan: HIGH the
+AUTO before the device; the device rule. Drawn on OpenGL and Vulkan with steady sky illumination (dynamic probes update between frames): HIGH the
 frame with no preset (0 px), LOW different and back at HIGH the same frame
 again, the scene's bloom, occlusion and volumetric fog held off to the frame
 without them and given back to the frame with them, the global illumination
