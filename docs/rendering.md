@@ -751,6 +751,15 @@ layer out of the probe's faces while the cars beside it stay in. Any
 camera can hide layers the same way (`core.camera_set_hidden_layers`, a
 culling mask with the bits the other way round).
 
+Set `AE3D_PROBE_SIZE` before starting Vulkan to choose a square face and
+filtered map size. The default is 128 texels per side. Use 64 for distant
+or rough reflections and 256 for close inspection of polished objects.
+Other values fall back to 128. Doubling a side quadruples the pixel count
+of the face targets and filtered maps. The intermediate octahedral
+capture stays at 256, and the number of faces updated per frame is
+independent of resolution. The renderer reuses one camera and six texture
+handles across captures and allocates them only on the first capture.
+
 What it costs: the maps 1.4 MiB and the capture 0.7 MiB, plus the six
 face views' targets at 128 texels. In the test's two-model scene on an
 RTX 4070 Ti a frame takes 0.34 ms with no refreshed probe, and 0.63, 0.72
