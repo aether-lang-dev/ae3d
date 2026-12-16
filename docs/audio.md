@@ -309,6 +309,52 @@ The recording outlives its voices. A shared bank plays its source's loops
 with places of its own; a bank shared from takes no more loops. `car.sound`
 makes its engine, squeal and wind loops once for every car.
 
+### One engine over several recordings (#1552)
+
+No one recording holds every rev a car races: Paddock's period V10 holds
+3,935 to 9,256 rpm, and a lap runs 4,072 to 14,013, so 0.92 of its time on
+the throttle was the top pull read up to 1.5 times fast. A blend plays one
+engine from several recordings of it, each over its own revs, as Wwise's
+blend containers play their children over a game parameter and FMOD's
+multi instruments theirs: rev-banded recordings are how commercial engine
+sound is built.
+
+```aether
+low = enginevoice.recording_new(...)         // each recording analysed once
+high = enginevoice.recording_new(...)
+b = enginevoice.blend_new()
+enginevoice.blend_add(b, low)                // the first sets the level
+enginevoice.blend_add(b, high)
+car.sound_blended(c, 10, b, null, 44100)     // or blend_render(b, rpm, out, n)
+// ... blend_free(b), then recording_free each
+```
+
+- Each recording plays through a voice of its own, reading its own pulls.
+  Which one plays: the one whose pulls hold the revs. Between two the
+  handover is at the middle of their overlap (or of the gap between them),
+  and it holds BAND (4%) either side, never past either one's pulls, so
+  revs held on it are not handed back and forth.
+- The change is blended as a jump between pulls is: over FADE_STEPS steps
+  (93 ms), the recording left behind playing on beside the new one at the
+  power of either. One plays, and two only while handing over: two
+  recordings at the same revs all the time would beat, their harmonics at
+  the same frequencies and their phases their own.
+- Each recording is brought to the first one's level (`voice_level`), so a
+  car is as loud on either; the firing layer (`blend_set_firing`) is the
+  top recording's.
+
+test_engine_voice makes two recordings of one engine, 3,000 to 8,000 rpm
+with all its harmonics and 7,000 to 13,000 with the odd ones only at half
+the scale, and holds the blend to them:
+
+| | |
+|---|---|
+| under the handover (3,500 to 7,000 rpm) | the low recording's own voice, sample for sample, at the first's level |
+| held at 11,000 rpm | the high recording: even harmonics 0.0004 of the first four's power (the low one pitched up: 0.32), level 0.0589 against 0.0602 under the handover |
+| swept 4,000 to 12,000 in 4 s | handed over once, the pitch 0.13% off in the middle, no click, the quietest 5 ms 0.84 of the middle |
+| held on the handover, 1% either side at 3 Hz | no handover in 3 s (18 with no hold either side) |
+| a car pulling in second | heard from the blend with no underrun |
+
 ### Each bank from its own pipe (#1477)
 
 An engine whose banks each have their own exhaust is heard from each
