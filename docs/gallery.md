@@ -1,0 +1,70 @@
+# Run the gallery
+
+[Back to the gallery](../README.md#gallery) | [Platform setup](building.md) | [Recording guide](recording.md)
+
+Run these commands in Bash from the repository root. Build each example once, then change the environment variables between runs to compare the same scene.
+
+## Material studio
+
+```bash
+./build.sh examples/environment_studio.ae
+AE3D_API=vulkan ./build/environment_studio
+```
+
+Watch the light move across the chrome sphere on the left. The local probe updates two cube faces per frame. The center sample changes both roughness and color. Press **P** to freeze the animation, then **1**, **2** and **3** to compare lighting alone, a sharp panorama and a soft backdrop. Press **4** to turn the environment.
+
+For the panorama in the clip, download the 4K HDR version of [Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop) to `build/workshop_4k.hdr`. Panorama resolution, backdrop softness and the resolution of the local reflection probe are independent. For a close look at the chrome sphere, try `AE3D_PROBE_SIZE=256` in the command below. Compare with 64 and the default 128 at the same camera position.
+
+```bash
+AE3D_API=vulkan AE3D_ENV=build/workshop_4k.hdr AE3D_BACKDROP_MIP=0 \
+  AE3D_BACKDROP_GAIN=0.7 ./build/environment_studio
+```
+
+## Black hole
+
+```bash
+./build.sh examples/black_hole.ae
+AE3D_API=opengl ./build/black_hole
+```
+
+This example needs OpenGL. Follow the bright arc above the shadow as the camera orbits. Press **Tab** for manual control and hold the right mouse button to look around. See [the ray integration walkthrough](black-hole.md).
+
+## Street life and open world
+
+```bash
+./build.sh examples/street_life.ae
+AE3D_TIME=1730 ./build/street_life
+AE3D_TIME=2200 ./build/street_life
+
+./build.sh examples/open_world.ae
+AE3D_VIEW=aerial ./build/open_world
+```
+
+Compare the street in afternoon sunlight and at night. The aerial route shows [streaming](streaming.md) at city scale. Give the first cells time to load.
+
+## Underwater caustics and street drive
+
+```bash
+./build.sh examples/caustics.ae
+./build/caustics
+AE3D_VIEW=1 ./build/caustics
+
+./build.sh examples/street_drive.ae
+./build/street_drive
+```
+
+Compare the same water from below and above the surface. In the driving scene use **W/S** for throttle and reverse, **A/D** to steer and **Space** to brake. Leave the controls alone for three seconds to start the automatic drive.
+
+## Record a clip
+
+With the studio built, capture six seconds at 24 frames per second. A hidden window still needs a graphics context. Use an empty output directory for each take.
+
+```bash
+AE3D_API=vulkan AE3D_HIDDEN=1 AE3D_WIDTH=640 AE3D_HEIGHT=360 \
+  AE3D_RECORD=build/studio-take AE3D_RECORD_FPS=24 AE3D_RECORD_AUDIO=0 \
+  AE3D_RECORD_FROM=8 AE3D_RECORD_TO=152 AE3D_FRAMES=153 ./build/environment_studio
+ffmpeg -framerate 24 -i build/studio-take/frame_%05d.png \
+  -c:v libx264 -pix_fmt yuv420p -movflags +faststart build/studio.mp4
+```
+
+The recorder advances the scene by a fixed step for each saved frame. Use [benchmarks](../benchmarks/) to measure rendering speed. The GIFs in the gallery are edited loops.
