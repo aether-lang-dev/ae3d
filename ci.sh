@@ -1057,6 +1057,7 @@ for suite in $SUITES; do
 done
 if [ -s "$BUILD_DIR/runs" ]; then
     printf '        ran %d in %d s; slowest:' "$(wc -l <"$BUILD_DIR/runs")" "$((SECONDS - runs_started))"
+    suite_times="$(cat "$BUILD_DIR/runs")"
     sort -rn "$BUILD_DIR/runs" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
     printf '\n'
 fi
@@ -1732,6 +1733,13 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
         name=${name%.ae}
         [ -x "build/$name" ] && leak_targets="$leak_targets $name"
     done
+    # Start the longest observed suites first. Otherwise a long suite
+    # late in the alphabet can leave the other workers idle for minutes.
+    # Keep the execution set and the reporting order independent of time.
+    if ordered="$(printf '%s\n' "${suite_times:-}" | bash scripts/order_leaks.sh $leak_targets)" &&
+       [ -n "$ordered" ]; then
+        leak_targets="$ordered"
+    fi
     in_pool leak_one $leak_targets
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
