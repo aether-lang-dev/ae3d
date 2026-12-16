@@ -335,7 +335,8 @@ took 0.72 of a core, and the race ran at almost no frames a second. As
 UE5's sound concurrency (16 a sound by default) and FMOD's and Wwise's
 virtual voices do it, the car makes only the outlets the listener hears
 loudest, at most `car.VOICE_BUDGET` (16) across every car. "Loudest" is the
-outlet's volume times the distance law the mixer places it by. The rest
+outlet's level in the mix (its volume times its sound's own level, #1527)
+times the distance law the mixer places it by. The rest
 are virtual: their revs and load are followed and nothing is made, and
 they are made again from where the engine is when they are heard again.
 
@@ -382,8 +383,12 @@ car.sound_outlet_generated(c, exhaust_made, right_bank, level, right_pipe)
   from the last step's to this one's, so nothing steps in stairs at a
   frame's rate. The load is 0 off load to 1 full, with the drive cut (a
   shift, the limiter) given as 0. The maker does its own off-load sound.
-- `level` is the sound's own level (rms) at full load. The engine's
-  level is brought from it as a recording's is.
+- `level` is the sound's own level (rms) at full load, in whatever unit
+  its samples are in. The engine's level is brought from it as a
+  recording's is, and the voice budget ranks the outlet by what it is in
+  the mix, so a sound stated in pascals (Paddock's exhaust, 297 rms) is
+  made and heard as one stated in full scale's share is (#1527). A level
+  of 0 is taken as full scale.
 - Generated outlets go through the voice budget as any other. A virtual
   one is not asked, and its first chunk made again fades in.
 - `state` stays the game's.
