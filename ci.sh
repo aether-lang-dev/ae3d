@@ -112,8 +112,9 @@ SCENES="${AE3D_CI_SCENES:-}"
 # so n runners each building a share finish in about a share of the time.
 # The suites go every n-th to each; the steps that run once -- the checks of
 # what is generated, the type-check, the validation layer's and the probes'
-# reruns, the benchmarks -- go to the first, with the suites they rerun; the
-# apps' examples to the first and the editor to the second.
+# reruns -- go to the first, with the suites they rerun; the benchmarks to
+# the third where there are three or more (bench_shard); the apps' examples
+# to the first and the editor to the second.
 SHARD="${AE3D_CI_SHARD:-0/1}"
 SHARD_INDEX="${SHARD%/*}"
 SHARD_COUNT="${SHARD#*/}"
@@ -126,6 +127,14 @@ if [ "$SHARD_INDEX" -ge "$SHARD_COUNT" ]; then
     exit 2
 fi
 first_shard() { [ "$SHARD_INDEX" = 0 ]; }
+# The benchmarks' runner: the third where there are three or more, else the
+# first. On the first with everything else that runs once, the suites' first
+# Linux shard of six took 49.5 of its 54 minutes, 16 of them the benchmarks,
+# and a cold cache put it over (#1521's run 49668181141, #1525); the third
+# took 24 (macOS's 33 against its first's 46).
+bench_shard() {
+    if [ "$SHARD_COUNT" -ge 3 ]; then [ "$SHARD_INDEX" = 2 ]; else first_shard; fi
+}
 # The apps' part on this runner: `examples` or `editor`, both where unsplit.
 apps_part() {
     [ "$SHARD_COUNT" = 1 ] && return 0
@@ -194,7 +203,8 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 *)
                     # The suites' first shard has the steps that run once as
                     # well -- the type-check, the validation layer's and the
-                    # probes' reruns, the benchmarks -- and takes no turn of
+                    # probes' reruns; the benchmarks are the third's since
+                    # #1525 -- and takes no turn of
                     # the rest. With one suite in seven besides it was the
                     # tier's longest runner (10 to 11 minutes against 5 to
                     # 8); with one turn in a cycle where every other shard
@@ -1601,9 +1611,9 @@ if [ -n "$editor_scale_was" ]; then export AE3D_RENDER_SCALE="$editor_scale_was"
 if [ -n "$editor_shadow_was" ]; then export AE3D_SHADOW_SIZE="$editor_shadow_was"; else unset AE3D_SHADOW_SIZE; fi
 fi
 
-# On the suites' runner: the two Linux runners take about as long with it
-# there, and the apps' one is the run's longest without it.
-if in_tier suites && first_shard; then
+# On the suites' runner (bench_shard: the third where there are three or
+# more): the apps' one is the run's longest without it.
+if in_tier suites && bench_shard; then
 step "benchmarks"
 # A shared runner is not a machine anyone should take a timing from, and a
 # software rasteriser needs orders of magnitude longer per frame than the
