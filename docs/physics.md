@@ -397,7 +397,10 @@ not bodies at all but a model each, stepped with the world.
   new gear's revs, so braking at the threshold stays within 1% of steady
   braking in that gear and the rears hold below their peak slip. Without
   it, the game blips through `set_throttle` and slips the clutch through
-  `set_clutch`, heel and toe. `save` and `restore` take the car's whole
+  `set_clutch`, heel and toe. `engine_throttle` is the throttle the engine
+  is on, not the pedal: through traction control, open through a blip
+  (`blipping`), held at idle, shut at the limiter. The car's sound is told
+  it, so a downshift's blip is heard on load. `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
 - **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
   damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
