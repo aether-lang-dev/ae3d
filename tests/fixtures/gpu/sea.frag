@@ -147,6 +147,7 @@ struct ClusterLamp {
     WorldLight light;
     float reach;
     int slot;
+    float skip_ray;
 };
 
 layout(location = 2) in vec3 world_pos;
@@ -425,7 +426,7 @@ ClusterLamp ae3d_shaders_lit_clustered_light(int i) {
     vec4 c = cluster_lights[(i * 5 + 2)];
     vec4 d = cluster_lights[(i * 5 + 3)];
     vec4 e = cluster_lights[(i * 5 + 4)];
-    return ClusterLamp(WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5)));
+    return ClusterLamp(WorldLight(a.xyz, b.rgb, b.w, d.w, int((c.w + 0.5)), c.xyz, d.x, d.y, d.z, e.x, e.y), a.w, int(floor(e.z + 0.5)), e.w);
 }
 
 vec3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
