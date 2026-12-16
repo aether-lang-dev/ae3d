@@ -29,13 +29,13 @@ Each title links to the Aether source. Open any image for the full-size capture.
 | [![Sunlight refracted into bright moving patterns on the seabed](docs/images/caustics-vulkan.png)](docs/images/caustics-vulkan.png) | [![Driving between houses on a lamp-lit street](docs/images/street-drive.png)](docs/images/street-drive.png) |
 | Follow the bands of sunlight across the seabed as the surface rises and falls in Gerstner waves. | Steer a car with simulated suspension through a city block. Press **E** to explore on foot. |
 
-[Run all six scenes and record a clip](docs/gallery.md) · [More examples](examples/)
+[Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
 
 The studio and black hole clips play forward and back. The studio clip uses Poly Haven's [4K Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop). The example includes a 1K copy. Use `AE3D_ENV` to load a higher-resolution HDR or EXR panorama.
 
 ## Quick start
 
-Install the [Aether toolchain](https://github.com/aether-lang-dev/aether) and put `ae` and `aetherc` on your path. You also need a C compiler, GLFW 3.3 or later, zlib, pkg-config and Vulkan headers. See the [platform setup](docs/building.md) for Linux, macOS and Windows with MSYS2 UCRT64.
+Install the [Aether toolchain](https://github.com/aether-lang-dev/aether) and put `ae` and `aetherc` on your path. For the tested version, see `AETHER_REF` in [CI](.github/workflows/ci.yml). You also need a C compiler, GLFW 3.3 or later, zlib, pkg-config and Vulkan headers. See the [platform setup](docs/building.md) for Linux, macOS and Windows with MSYS2 UCRT64.
 
 ```bash
 git clone --recursive https://github.com/aether-lang-dev/ae3d.git

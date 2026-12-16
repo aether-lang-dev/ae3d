@@ -13,11 +13,37 @@ AE3D_API=vulkan ./build/environment_studio
 
 Watch the light move across the chrome sphere on the left. The local probe updates two cube faces per frame. The center sample changes both roughness and color. Press **P** to freeze the animation, then **1**, **2** and **3** to compare lighting alone, a sharp panorama and a soft backdrop. Press **4** to turn the environment.
 
-For the panorama in the clip, download the 4K HDR version of [Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop) to `build/workshop_4k.hdr`. Panorama resolution, backdrop softness and the resolution of the local reflection probe are independent. For a close look at the chrome sphere, try `AE3D_PROBE_SIZE=256` in the command below. Compare with 64 and the default 128 at the same camera position.
+For the panorama in the clip, download the 4K HDR version of [Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop) to `build/workshop_4k.hdr`. Panorama resolution, backdrop softness and the resolution of the local reflection probe are independent. For a close look at the chrome sphere, add `AE3D_PROBE_SIZE=256` before the executable in the command below. Compare with 64 and the default 128 at the same camera position.
 
 ```bash
 AE3D_API=vulkan AE3D_ENV=build/workshop_4k.hdr AE3D_BACKDROP_MIP=0 \
   AE3D_BACKDROP_GAIN=0.7 ./build/environment_studio
+```
+
+### Reflection cost
+
+The studio refreshed two faces per frame in this run on an RTX 4070 Ti
+with Vulkan, 4x MSAA, 1600 by 900 and the 4K workshop. Each entry is the
+median of three runs of the optimized build. GPU time sums shadow, scene
+and post across the two views and the main draw. It excludes CPU work and
+presentation.
+
+| Face and map width | GPU time per frame |
+| ---: | ---: |
+| 64 | 0.838 ms |
+| 128 (default) | 0.851 ms |
+| 256 | 0.886 ms |
+
+To reproduce, run the following with `size` set to 64, 128 or 256. The
+[performance readout](performance.md) averages 1,250 frames after 10
+warmup frames. The profiler starts after 60 frames.
+
+```bash
+size=128
+AE3D_PROBE_SIZE=$size AE3D_ENV=build/workshop_4k.hdr AE3D_BACKDROP_GAIN=0.7 \
+  AE3D_API=vulkan AE3D_WIDTH=1600 AE3D_HEIGHT=900 AE3D_HIDDEN=1 \
+  AE3D_PRESENT=immediate AE3D_FRAME_CAP=0 AE3D_FRAMES=1260 \
+  AE3D_PERF=1 AE3D_PROFILE=1 ./build/environment_studio
 ```
 
 ## Black hole

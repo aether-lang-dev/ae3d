@@ -41,6 +41,13 @@ and the newer passes' own (#1275):
   DLSS, the upscaler, depth of field, the bloom, the hooks (the overlay,
   the readback).
 
+Vulkan reports the last complete frame, including offscreen views submitted
+before its main draw. Each refreshed reflection face is one such view.
+The timestamp queries retire in submission order when their fences are
+ready. While a group is incomplete the previous complete frame stays
+visible. The profiler records each submission separately, so two refreshed
+faces and a main draw give three calls per GPU stage per frame.
+
 These leaves add up to the frame (the shadow work, the scene and post),
 since the stamps between them telescope: `test_vk_stages` holds a frame's
 leaves to its whole within a microsecond. The same split is in the
