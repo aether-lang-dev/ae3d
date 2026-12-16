@@ -709,7 +709,11 @@ the probe's point (Lagarde and Zanuttini, "Local Image-based Lighting With
 Parallax-corrected Cubemaps", SIGGRAPH 2012). Within `blend` metres of
 the box's sides the probe fades out, and the probe behind it or the sky
 shows through. Boxes are laid smallest first, a small room's box over the
-hall's around it.
+hall's around it. The sky in its faces is drawn without the sun's disc, as
+the sky's own capture is: the key light is the sun, and its highlight is the
+lit pass's own. Drawn into a face, a sun of a few texels at up to 512 times
+the frame's white was spread over the box by the probe's filtered levels, and
+a car carried with its probe read white (#1539).
 
 A probe that moves with what it is about, the car a race follows, is
 refreshed: `engine_reflection_probe_set_refresh(e, id, faces)` draws

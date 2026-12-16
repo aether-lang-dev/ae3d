@@ -419,6 +419,30 @@ falling with 120 ms (`car.squeal_heard`): set straight from each step's
 slip, a few milliseconds of rear slip at a shift switched it fully on and
 off, a click at every upshift that Paddock measured at 0.3 to 0.6 against
 the engine's 0.02.
+The squeal and the wind are seeded noise through a band-pass resonator
+(near 1.1 kHz for the squeal, 180 Hz for the wind; `car.squeal_wave`,
+`car.wind_wave`), even about 0 and with nothing at 0 Hz, made a tenth long
+and faded into their start so the loop runs on without a seam. Made from
+noise that lay in -1.5 to -0.5, through a resonator that passed it, the
+squeal was 0.93 of its power under 100 Hz, a thump stepping with its level
+rather than a squeal (Paddock, #1543).
+
+The ground under the wheels is heard too (#1545). `car.surface_sound(c,
+material, samples, frames, rate, made_at, level)` gives the ground of a
+user material (gravel, grass, a kerb's ridges, a wet road) a loop, made or
+recorded rolling over it at `made_at` m/s, `level` its loudness there
+against the engine at full load. Each step it is heard by the share of the
+car's load its wheels in contact on that ground carry (the root of it, as
+power adds: one wheel of four on a kerb is 6 dB under all four), eased in
+over 10 ms and out over 40 ms so a wheel flickering at a kerb's edge does
+not click. Its pitch is the speed over the ground over `made_at`, and its
+level rises 35 dB a decade of that speed (CNOSSOS-EU's rolling noise). ae3d
+makes three grounds: `car.gravel_wave` (stones struck a grain at a time,
+round 2.5 kHz, over the bed's rumble), `car.grass_wave` (blades brushed in
+clumps, round 700 Hz) and `car.kerb_wave(frames, spacing, made_at)` (a
+thump at each ridge, the carcass ringing near 180 Hz, struck at the speed
+over the ridges' spacing). `car.surface_heard(c, material)` reads a ground's
+level as heard.
 
 ### Shifts, the limiter and backfires
 
