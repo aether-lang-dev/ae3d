@@ -78,7 +78,11 @@ in and out over a quarter of a second.
 silent. A machine with no device runs as if `AE3D_AUDIO=0` were set.
 `AE3D_AUDIO=headless`, or `attach_headless(e, rate)`, opens a mix that only
 advances when it is rendered (`std.audio.render`). That is how a mix is held
-to numbers, the way a frame is held to pixels.
+to numbers, the way a frame is held to pixels. `audio.attach_silent(e)`
+attaches with nothing open, as `AE3D_AUDIO=0` does, and `audio.sounding(a)`
+reads whether anything is heard: a device or a headless mix. What makes
+sound itself checks it: with nothing open, ae3d.car makes no voice (#1358),
+so a hidden measuring run costs what the game does with its sound off.
 
 ## Measured
 
@@ -342,6 +346,7 @@ car.voices_virtual()            // and virtual
 car.outlet_made(c, k)           // whether car c's outlet k is made
 ```
 
+- With nothing open (`audio.sounding` false: `AE3D_AUDIO=0` or no device), no outlet is made, whatever the budget (#1358). Six cars with two outlets each: a second of steps 30.4 ms before, 6.7 ms now.
 - An outlet heard under `car.AUDIBLE_FLOOR` (60 dB down) is not made
   whatever the count.
 - One ranked out is kept `car.VIRTUAL_HOLD` (0.25 s) before it goes, so two
