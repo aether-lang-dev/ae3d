@@ -65,6 +65,7 @@
 import std.heap
 exports (Voice, voice_new, voice_free, Recording, recording_new, recording_free, recording_pulls, voice_of, bank_share, voice_reset, voice_render, voice_pulls, voice_set_firing, voice_low, voice_high, voice_jumps,
          voice_level, Bank, bank_new, bank_free, bank_add, bank_has, bank_count, bank_render, bank_level,
+         Blend, blend_new, blend_free, blend_add, blend_set_firing, blend_reset, blend_count, blend_level, blend_playing, blend_handovers, blend_voice, blend_handover, blend_render,
          load_mix, roughness, repeat_peak, line_share, loudness,
          CLEAR_LEAST, RUN_LEAST, BAND, GRAIN_SECONDS)
 
@@ -1204,6 +1205,316 @@ bank_read(b: *Bank, k: int, rpm: float) -> float {
     while at >= frames as float { at = at - frames as float }
     places[k] = at
     return y
+}
+
+// --- one engine over several recordings (#1552) ---------------------------------------------------------------
+//
+// No single recording holds every rev a car races: Paddock's period V10
+// holds 3,935 to 9,256 rpm, and a lap runs 4,072 to 14,013. A blend plays
+// one engine from several recordings of it, each over its own revs, as a
+// Wwise blend container does its children over a game parameter and FMOD
+// a multi instrument over one: commercial engine sound is rev-banded
+// recordings, the band chosen by the revs.
+//
+//   b = enginevoice.blend_new()
+//   enginevoice.blend_add(b, low_rec)     // recording_new over each recording
+//   enginevoice.blend_add(b, high_rec)
+//   enginevoice.blend_render(b, rpm, out, n)
+//
+// - Each recording plays through a voice of its own (voice_of), so it reads
+//   its own pulls and its own steady-revs jumps, as one recording's voice
+//   does.
+// - Which recording: the one whose pulls hold the revs. Between two the
+//   handover is at the middle of where they overlap (or of the gap between
+//   them), and it holds a BAND either side, so revs held at the handover do
+//   not flip between them: a car holds its revs all the time.
+// - The change is blended as a jump between pulls is (FADE_STEPS of the
+//   voices' steps, 93 ms), the recording left behind playing on beside the
+//   new one, at the power of either (a^2 + b^2 + 2 rho a b = 1, rho the two
+//   reads' correlation measured as the blend begins). Two recordings
+//   played together all the time at the same revs would beat against each
+//   other, their harmonics at the same frequencies and their phases their
+//   own: so one plays, and two only while handing over.
+// - Each recording's level is brought to the first's (its voice_level: the
+//   middle of its pulls'), so a car is as loud on either.
+// - The firing layer (voice_set_firing) is the top recording's: over its
+//   top pull, past every recording.
+//
+// The recordings must be at one rate; they are the caller's, and outlive
+// the blend (recording_free after blend_free).
+
+const BLEND_MOST = 8                 // recordings a blend holds, at most
+
+struct Blend {
+    count: int
+    recs: ptr                        // ptr[BLEND_MOST]: each *Recording, by the middle of their revs
+    voices: ptr                      // ptr[BLEND_MOST]: each *Voice
+    gains: ptr                       // float[BLEND_MOST]: each brought to the first's level
+    up: ptr                          // float[BLEND_MOST]: the revs past which the next one up plays
+    down: ptr                        // float[BLEND_MOST]: the revs under which the one before plays
+    first_level: float
+    rate: int
+    cur: int                         // the recording playing
+    old: int                         // the one left behind, while a handover blends
+    fade_left: int                   // samples of the handover still to lay
+    fade_whole: int
+    fade_rho: float
+    rpm_was: float
+    other: ptr                       // float[other_size]: the old recording's samples
+    other_size: int
+    handovers: int                   // since made or reset
+    firing: float
+}
+
+blend_new() -> *Blend {
+    b = heap.new(Blend)
+    b.recs = calloc(BLEND_MOST, 8)
+    b.voices = calloc(BLEND_MOST, 8)
+    b.gains = calloc(BLEND_MOST, 8)
+    b.up = calloc(BLEND_MOST, 8)
+    b.down = calloc(BLEND_MOST, 8)
+    b.count = 0
+    b.cur = 0 - 1
+    b.old = 0 - 1
+    return b
+}
+
+blend_free(b: *Blend) {
+    if b == null { return }
+    vs = b.voices as ptr[]
+    k = 0
+    while k < b.count {
+        voice_free(vs[k] as *Voice)
+        k = k + 1
+    }
+    free(b.recs)
+    free(b.voices)
+    free(b.gains)
+    free(b.up)
+    free(b.down)
+    if b.other != null { free(b.other) }
+    heap.free(b)
+}
+
+// A recording into the blend: false when it is full, the recording is null,
+// or its rate is not the others'. The blend starts afresh (blend_reset).
+blend_add(b: *Blend, rec: *Recording) -> bool {
+    if b == null || rec == null || b.count >= BLEND_MOST { return false }
+    if b.count > 0 && rec.made.rate != b.rate { return false }
+    v = voice_of(rec)
+    if v == null { return false }
+    if b.count == 0 {
+        b.rate = rec.made.rate
+        b.first_level = v.level
+    }
+    recs = b.recs as ptr[]
+    vs = b.voices as ptr[]
+    // Kept by the middle of their revs.
+    mid = 0.5 * (v.low + v.high)
+    k = b.count
+    while k > 0 && 0.5 * ((vs[k - 1] as *Voice).low + (vs[k - 1] as *Voice).high) > mid {
+        recs[k] = recs[k - 1]
+        vs[k] = vs[k - 1]
+        k = k - 1
+    }
+    recs[k] = rec as ptr
+    vs[k] = v as ptr
+    b.count = b.count + 1
+    blend_lay_out(b)
+    blend_set_firing(b, b.firing)
+    blend_reset(b)
+    return true
+}
+
+// Each recording's gain, and the handovers between neighbours.
+blend_lay_out(b: *Blend) {
+    vs = b.voices as ptr[]
+    gains = b.gains as float[]
+    up = b.up as float[]
+    down = b.down as float[]
+    k = 0
+    while k < b.count {
+        v = vs[k] as *Voice
+        g = 1.0
+        if v.level > 0.0 { g = b.first_level / v.level }
+        if g > GAIN_MOST { g = GAIN_MOST }
+        if g < GAIN_LEAST { g = GAIN_LEAST }
+        gains[k] = g
+        k = k + 1
+    }
+    k = 0
+    while k + 1 < b.count {
+        below = vs[k] as *Voice
+        above = vs[k + 1] as *Voice
+        // The middle of their overlap, or of the gap between them.
+        at = 0.5 * (below.high + above.low)
+        reach = BAND * at
+        // Inside an overlap, never past either one's pulls.
+        if above.low < below.high {
+            half = 0.5 * (below.high - above.low)
+            if half < reach { reach = half }
+        }
+        up[k] = at + reach
+        down[k] = at - reach
+        k = k + 1
+    }
+}
+
+// The firing layer's share over the top recording's top pull (as
+// voice_set_firing; none on the others).
+blend_set_firing(b: *Blend, most: float) {
+    if b == null { return }
+    b.firing = most
+    vs = b.voices as ptr[]
+    k = 0
+    while k < b.count {
+        share = 0.0
+        if k == b.count - 1 { share = most }
+        voice_set_firing(vs[k] as *Voice, share)
+        k = k + 1
+    }
+}
+
+// Back to before its first sample.
+blend_reset(b: *Blend) {
+    if b == null { return }
+    vs = b.voices as ptr[]
+    k = 0
+    while k < b.count {
+        voice_reset(vs[k] as *Voice)
+        k = k + 1
+    }
+    b.cur = 0 - 1
+    b.old = 0 - 1
+    b.fade_left = 0
+    b.rpm_was = 0.0
+    b.handovers = 0
+}
+
+blend_count(b: *Blend) -> int { return b.count }
+// The level it plays at (rms): the first recording's (voice_level).
+blend_level(b: *Blend) -> float { return b.first_level }
+// The recording playing (by the middle of their revs, from 0), the last
+// render's end.
+blend_playing(b: *Blend) -> int { return b.cur }
+blend_handovers(b: *Blend) -> int { return b.handovers }
+blend_voice(b: *Blend, k: int) -> *Voice {
+    if b == null || k < 0 || k >= b.count { return null }
+    return (b.voices as ptr[])[k] as *Voice
+}
+// The handover between recording k and k + 1: (up past, down under).
+blend_handover(b: *Blend, k: int) -> (float, float) {
+    if b == null || k < 0 || k + 1 >= b.count { return 0.0, 0.0 }
+    return (b.up as float[])[k], (b.down as float[])[k]
+}
+
+// The recording for `rpm` from the one playing: the next up past its
+// handover up, the one before under its handover down.
+blend_choose(b: *Blend, rpm: float) -> int {
+    up = b.up as float[]
+    down = b.down as float[]
+    k = b.cur
+    if k < 0 {
+        k = 0
+        while k + 1 < b.count && rpm > 0.5 * (up[k] + down[k]) { k = k + 1 }
+        return k
+    }
+    while k + 1 < b.count && rpm > up[k] { k = k + 1 }
+    while k > 0 && rpm < down[k - 1] { k = k - 1 }
+    return k
+}
+
+// A voice taken up afresh at `rpm`: its read placed anew where its pulls
+// hold the revs, its seed and its eased levels kept, so it does not play
+// the same stretch each time it is taken up.
+voice_take_up(v: *Voice, rpm: float) {
+    v.started = false
+    v.cur = 0 - 1
+    v.before = 0.0
+    v.wanted_before = 0.0
+    v.onward = 1.0
+    v.last_speed = 1.0
+    v.rpm_was = rpm
+    v.ready_at = v.step
+    v.leave = BAND
+    v.fade_left = 0
+}
+
+// `n` samples into `out` (float[]), the revs eased in a line from where the
+// last call ended to `rpm` over them (the first call starts at `rpm`).
+blend_render(b: *Blend, rpm: float, out: ptr, n: int) {
+    o = out as float[]
+    if b == null || b.count == 0 {
+        i = 0
+        while i < n {
+            o[i] = 0.0
+            i = i + 1
+        }
+        return
+    }
+    if b.rpm_was <= 0.0 { b.rpm_was = rpm }
+    vs = b.voices as ptr[]
+    gains = b.gains as float[]
+    if b.cur < 0 {
+        b.cur = blend_choose(b, rpm)
+    } else if b.fade_left <= 0 {
+        next = blend_choose(b, rpm)
+        if next != b.cur {
+            b.old = b.cur
+            b.cur = next
+            voice_take_up(vs[next] as *Voice, b.rpm_was)
+            b.fade_whole = FADE_STEPS * (vs[next] as *Voice).step
+            b.fade_left = b.fade_whole
+            b.handovers = b.handovers + 1
+        }
+    }
+    voice_render(vs[b.cur] as *Voice, rpm, out, n)
+    g = gains[b.cur]
+    i = 0
+    while i < n {
+        o[i] = o[i] * g
+        i = i + 1
+    }
+    if b.fade_left > 0 {
+        if b.other_size < n {
+            if b.other != null { free(b.other) }
+            b.other = calloc(n, 8)
+            b.other_size = n
+        }
+        other = b.other as float[]
+        voice_render(vs[b.old] as *Voice, rpm, b.other, n)
+        go = gains[b.old]
+        if b.fade_left == b.fade_whole {
+            cross = 0.0
+            ea = 0.0
+            eb = 0.0
+            i = 0
+            while i < n {
+                cross = cross + go * other[i] * o[i]
+                ea = ea + go * other[i] * go * other[i]
+                eb = eb + o[i] * o[i]
+                i = i + 1
+            }
+            b.fade_rho = 0.0
+            if ea > 0.0 && eb > 0.0 { b.fade_rho = cross / sqrt(ea * eb) }
+            if b.fade_rho < 0.0 { b.fade_rho = 0.0 }
+        }
+        rho = b.fade_rho
+        i = 0
+        while i < n {
+            u = (b.fade_whole - b.fade_left + i) as float / b.fade_whole as float
+            if u > 1.0 { u = 1.0 }
+            a = 1.0 - u
+            o[i] = (a * go * other[i] + u * o[i]) / sqrt(a * a + u * u + 2.0 * rho * a * u)
+            i = i + 1
+        }
+        b.fade_left = b.fade_left - n
+        if b.fade_left <= 0 {
+            b.fade_left = 0
+            b.old = 0 - 1
+        }
+    }
+    b.rpm_was = rpm
 }
 
 // --- measures -------------------------------------------------------------------------------------------------
