@@ -111,17 +111,20 @@ available for the rest of the lighting in every run.
 
 | Render size | Reflections off | Screen space | Ray queries |
 | --- | ---: | ---: | ---: |
-| 960 ? 540 | 351.5 FPS | 341.2 FPS | 346.9 FPS |
-| 1280 ? 720 | 273.4 FPS | 250.1 FPS | 260.4 FPS |
-| 1600 ? 900 | 222.8 FPS | 197.8 FPS | 203.0 FPS |
+| 960 ? 540 | 303.3 FPS | 311.8 FPS | 320.9 FPS |
+| 1280 ? 720 | 347.8 FPS | 321.9 FPS | 333.4 FPS |
+| 1600 ? 900 | 281.4 FPS | 272.3 FPS | 247.7 FPS |
 
-At 1600 ? 900, the median GPU scene time was 2.02 ms with reflections
-off, 2.08 ms with screen-space reflections and 2.27 ms with ray queries.
-The corresponding post-processing times were 0.35, 0.52 and 0.30 ms.
+At 1600 ? 900, median GPU scene times were 1.28 ms with local reflections
+off, 1.27 ms with screen-space reflections and 1.39 ms with ray queries.
+The corresponding post-processing times were 0.19, 0.32 and 0.19 ms.
 The two reflection paths add work at different stages. Compare both
-stages and the end-to-end rate. These measurements describe one machine
-and camera path. Other builds were finishing on the host during the
-first few runs, and the frame-rate ranges overlap.
+stages and the end-to-end rate.
+
+This was a local smoke test on one machine. Software rendering tests
+shared the CPU. Frame rates varied substantially at 540p, including a
+run where disabling reflections had a lower frame rate. Use an idle
+machine and repeat the sweep before making performance decisions.
 
 ## Frame capture
 
