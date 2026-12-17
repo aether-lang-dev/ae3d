@@ -1,7 +1,7 @@
 # Sourced by ci.sh so the suite counters stay in the parent shell.
 # On the headless macOS tier the ordinary suite pass used to wait for
 # every executable (1,677 s of builds, then 259 s of runs on macos-5,
-# run 49954678274). Consume completed builds in queue order. Keep a single
+# run 49954678274). Run ready suites without waiting for an earlier slow build. Keep a single
 # foreground runner, and leave timing-sensitive suites until the pool drains.
 # The leak pass still runs separately, after all ordinary results are in.
 build_pid=""
@@ -35,15 +35,27 @@ else
     build_together $SUITES_BUILT
 fi
 : >"$BUILD_DIR/runs"
-for source in $run_order; do
-    target=${source##*/}
-    # build_one writes a one-line status only after closing its log. A
-    # worker that dies without a status must fail the suite, never hang it.
-    while [ -n "$build_pid" ] && [ ! -s "$BUILD_DIR/${target%.ae}.status" ] && kill -0 "$build_pid" 2>/dev/null; do
-        sleep 1
+# A large source build can occupy the first worker for minutes after
+# other suites are ready. Scan in queue order, carrying only unfinished
+# targets forward. The foreground runner remains the sole writer of results.
+while [ -n "$build_pid" ] && [ -n "$run_order" ] && kill -0 "$build_pid" 2>/dev/null; do
+    pending_builds=""
+    ran_ready=0
+    for source in $run_order; do
+        target=${source##*/}
+        if [ -s "$BUILD_DIR/${target%.ae}.status" ]; then
+            run_built_suite "$source"
+            ran_ready=1
+        else
+            pending_builds="$pending_builds $source"
+        fi
     done
-    run_built_suite "$source"
+    run_order="$pending_builds"
+    if [ "$ran_ready" = 0 ]; then sleep 1; fi
 done
+# Include missing statuses after the pool exits so built_ok reports the
+# worker failure. This also handles tiers that compile before running.
+for source in $run_order; do run_built_suite "$source"; done
 if [ -n "$build_pid" ]; then
     wait "$build_pid" || fail "suite build pool"
     if [ -s "$BUILD_DIR/pool-time" ]; then build_costs "$(cat "$BUILD_DIR/pool-time")"; fi

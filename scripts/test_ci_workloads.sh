@@ -81,7 +81,7 @@ ordered="$(printf '%s\n' '90 test_z' '5 test_a' '60 test_z' '1000 absent' '100 t
 test "$ordered" = "$(printf '%s\n' test_z test_b test_a bench_untimed)"
 test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n' test_a test_b)"
 
-# A worker waits for the first run before completing. One build never
+# The later build must run while an earlier one is unfinished. One build never
 # publishes its status. A timing suite must wait for the pool to drain.
 (
     TIER=leaks
@@ -91,7 +91,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     echo '// ci: engine-optimised' >"$tmp/tests/heavy.ae"
     touch "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
     echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
-    SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/first.ae $tmp/tests/test_late.ae"
+    SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/test_late.ae $tmp/tests/first.ae"
     SUITES_BUILT="$SUITES $tmp/tests/heavy.ae"
     prepare_builds() { :; }
     build_costs() { :; }
