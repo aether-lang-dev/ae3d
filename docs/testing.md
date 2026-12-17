@@ -52,6 +52,40 @@ consumers that failed to link, with the compiler log in the build directory.
 across workers, so they can exceed elapsed time. Benchmark execution has
 its own slowest-three report.
 
+On the headless macOS workers the test runner scans for completed builds
+in queue order. A later suite can run while an earlier target compiles.
+One foreground process runs tests. Suites that time their work or require
+an optimized build wait for the pool to drain. A missing build status
+still fails its suite when the workers finish.
+
+Aether 0.993 leaves tuple results out of compiled packages
+([Aether #4100](https://github.com/aether-lang-dev/aether/issues/4100)).
+Use `ikrig.sole_points(feet, rig, worlds, side)` for a ground-space heel,
+pad and toe in one value. The existing `ikrig.feet_soles` tuple remains
+available in source builds.
+
+## Night Line reflection costs
+
+Run on a Vulkan device with ray queries, GPU timestamps and immediate
+presentation. Build the release executable once. Run from the repository
+root with the window size supported by your desktop.
+
+```bash
+./build.sh examples/night_line.ae
+python3 scripts/bench_night.py build/night_line --width 1600 --runs 3
+```
+
+The script runs the same 60 Hz camera rail with local reflections off,
+screen-space reflections forced, and automatic ray selection. It keeps ray
+queries available for lighting in every mode. Each run discards the first
+ten frames and measures the next 1,200 by default. The order rotates to
+spread warm-up costs across modes. The last three rows give column medians.
+
+The benchmark rejects clipped window sizes, FIFO fallback, missing GPU
+timing, a different frame count or unexpected reflection settings.
+`AE3D_PERF=1` reports enabled frames for each reflection path. These
+counters measure settings. They do not count individual ray hits.
+
 ## Sky coverage comparison
 
 Build `examples/smooth_terrain.ae` once. With the camera fixed, switch
