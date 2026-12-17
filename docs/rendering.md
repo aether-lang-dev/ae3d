@@ -413,6 +413,16 @@ every mesh whole (a crowd casts by its far mesh, as before). OpenGL 4.1
 has no compute and draws every mesh whole. `AE3D_PERF=1` says what the
 last frame's cut kept (`perf cut`).
 
+### Vulkan submission counts
+
+With `AE3D_PERF=1`, each `perf submissions` line gives the mean number of
+draws, pipeline binds and material binds per measured frame. The depth
+line counts replays separately. Opaque, grass and other draws add up to
+the scene draw count before rounding. Material binds count changes in
+the material set, so plain depth draws can have none. Compare the same
+camera and simulation tick with `AE3D_PREPASS=0` and `AE3D_PREPASS=1`
+alongside the GPU stage times.
+
 ### Light and the frame
 
 The scene is drawn as light, into half floats (RGBA16F on both backends),
@@ -697,6 +707,15 @@ lights its far wall green; asked about the wall, the engine answers with
 the probes' reading (ae3d.agent's explain), not the sky's. The ray suites
 run again with the probes on, their crowds and posed figures read by the
 probes' rays (`ci.sh`).
+
+Changing a local lamp accelerates irradiance updates near its old and
+new influence. Vulkan compares the packed lights, including the key lamp,
+and bounds their changed volumes together. The box includes one extra
+cell on each side. Two rotating windows of 24 probe updates keep changes
+near a window boundary active for a full window. Inside this box, each
+update retains at most 75% of the previous irradiance. The distance
+history and the number of rays per frame stay the same. Widely spaced
+moving lights can put the space between them in the faster blend too.
 
 ### Reflection probes (#1322, Vulkan)
 

@@ -254,6 +254,12 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
                         mine=$((checksum % SHARD_COUNT))
+                        # Run 50116813872: 59 min on macos-3 vs 29 on
+                        # macos-5. Move the longest build (828 s) and
+                        # execution (273 s) without disturbing other caches.
+                        if [ "$SHARD_COUNT" = 5 ]; then
+                            case "$name" in test_deaths|test_balance) mine=4 ;; esac
+                        fi
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
                     else

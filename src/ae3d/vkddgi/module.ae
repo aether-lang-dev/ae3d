@@ -45,6 +45,7 @@ extern sin(x: float) -> float
 extern cos(x: float) -> float
 extern sqrt(x: float) -> float
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memcmp(a: ptr, b: ptr, n: long) -> int
 
 const CASCADES = 2
 const FRAMES = 2
@@ -97,6 +98,89 @@ var g_bases: ptr = null              // float[CASCADES * 3]: each cascade's firs
 // The light changed all at once (relight): the next dispatch traces every
 // probe and takes what it finds whole.
 var g_relight = false
+
+// Compare the records already packed for the trace shader. Slot zero is
+// the optional key lamp. Keep two windows of 24 probe updates so even
+// a change on a window boundary reaches every batch, and a moving light
+// cannot leave its entire path in the fast blend indefinitely.
+var g_lamp_history: ptr = null
+var g_lamp_capacity = 0
+var g_lamp_count = 0
+var g_regions: ptr = null
+
+include_lamp(box: f32[], lamp: f32[]) {
+    radius = lamp[3] as float
+    if radius <= 0.0 { return }
+    axis = 0
+    while axis < 3 {
+        x = lamp[axis] as float
+        if box[3] == 0 || x - radius < box[axis] as float { box[axis] = (x - radius) as f32 }
+        if box[3] == 0 || x + radius > box[axis + 4] as float { box[axis + 4] = (x + radius) as f32 }
+        axis = axis + 1
+    }
+    box[3] = 1.0 as f32
+}
+
+moving_lamps(grid: *LightGrid, count: int, p: f32[]) {
+    if count == 0 && p[38] == 0 && g_regions == null { return }
+    if g_regions == null { g_regions = calloc(2, 32) }
+    if g_regions == null { return }
+    window = g_share * 24
+    current = g_regions + ((g_turn / window) % 2) * 32
+    if g_turn % window == 0 { memset(current, 0, 32) }
+    n = count + 1
+    stride = lightgrid.LIGHT_FLOATS * 4
+    if n > g_lamp_capacity {
+        capacity = n * 2
+        next = calloc(capacity, stride)
+        if next == null { return }
+        if g_lamp_history != null {
+            memcpy(next, g_lamp_history, (g_lamp_count * stride) as long)
+            free(g_lamp_history)
+        }
+        g_lamp_history = next
+        g_lamp_capacity = capacity
+    }
+    // One contiguous comparison for a static cluster list.
+    end = n
+    if count > 0 && n == g_lamp_count && memcmp(g_lamp_history + stride, lightgrid.light_data(grid), (count * stride) as long) == 0 {
+        end = 1
+    }
+    if n < g_lamp_count { end = g_lamp_count }
+    i = 0
+    while i < end {
+        old = g_lamp_history + i * stride
+        if i >= n {
+            include_lamp(current as f32[], old as f32[])
+        } else {
+            now = (p as ptr) + 72 * 4
+            if i > 0 { now = lightgrid.light_data(grid) + (i - 1) * stride }
+            if i >= g_lamp_count || memcmp(old, now, stride as long) != 0 {
+                if i < g_lamp_count { include_lamp(current as f32[], old as f32[]) }
+                include_lamp(current as f32[], now as f32[])
+                memcpy(old, now, stride as long)
+            }
+        }
+        i = i + 1
+    }
+    g_lamp_count = n
+    // DdgiParams 23 and 24 follow the key lamp at 18..22.
+    box = ((p as ptr) + 92 * 4) as f32[]
+    i = 0
+    while i < 2 {
+        region = (g_regions + i * 32) as f32[]
+        if region[3] != 0 {
+            axis = 0
+            while axis < 3 {
+                if box[3] == 0 || region[axis] < box[axis] { box[axis] = region[axis] }
+                if box[3] == 0 || region[axis + 4] > box[axis + 4] { box[axis + 4] = region[axis + 4] }
+                axis = axis + 1
+            }
+            box[3] = 1.0 as f32
+        }
+        i = i + 1
+    }
+}
 
 // The light the probes learned is gone at a stroke -- another environment
 // map, the map turned or brightened (#1168): the next frame traces every
@@ -446,6 +530,12 @@ start() -> bool {
 }
 
 stop() {
+    if g_lamp_history != null { free(g_lamp_history) }
+    g_lamp_history = null
+    g_lamp_capacity = 0
+    g_lamp_count = 0
+    if g_regions != null { free(g_regions) }
+    g_regions = null
     d = vkdevice.device()
     if d == null { return }
     vk.vkDeviceWaitIdle(d)
@@ -676,7 +766,7 @@ memory_barrier(commands: ptr, src_stage: int, dst_stage: int, src_access: int, d
 // (`lamps`, their buffer, `lamp_count` of them) and by `key` where it is a
 // lamp, which the clusters leave out; a miss the sky's light at `sky_view`
 // read by `sky_sampler`.
-dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, lamp_count: int, sky_view: @keep ptr, sky_sampler: @keep ptr) {
+dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, grid: *LightGrid, sky_view: @keep ptr, sky_sampler: @keep ptr) {
     if !g_ready || !vkhost.recording() || vkhost.pass_open() { return }
     frame = vkhost.frame_slot()
     commands = vkhost.frame_commands()
@@ -724,6 +814,8 @@ dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, lamp_count: int,
         al = 1.0
     }
     rotation(p, 5, ax / al, ay / al, az / al, hashed(g_turn, 4) * 6.28318531)
+    lamp_count = 0
+    if grid != null { lamp_count = lightgrid.light_count(grid) }
     p[32] = lamp_count as f32
     p[33] = RAYS as f32
     p[34] = g_turn as f32
@@ -776,6 +868,8 @@ dispatch(eye: Vec3, lights: ptr, key: *Light, lamps: @keep ptr, lamp_count: int,
         lightgrid.pack((p as ptr) + 72 * 4, key, spacing(CASCADES - 1) * (g_x as float))
         p[38] = 1.0 as f32
     }
+
+    moving_lamps(grid, lamp_count, p)
 
     // The frame's bindings: the structure, its parameters, its records, its
     // lamps, the sky.

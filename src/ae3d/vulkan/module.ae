@@ -59,7 +59,7 @@ import ae3d.cascades
 import ae3d.lampshadows
 
 exports (
-    VKRenderer,
+    VKRenderer, SubmissionCounts,
     renderer_new, renderer_free, renderer_serial, backend, start_clock, pipeline_cache_path, pipeline_cache_loaded,
     available, device_name, last_error, frames_lost, set_native_window, native_window_kind,
     VKTarget, target_create, target_wrap, target_destroy, target_image, target_width, target_height, target_pixels,
@@ -123,6 +123,13 @@ struct VKBatch {
     // The sum of the members' world stamps when the instances were last
     // written: a batch whose members moved has another.
     stamps: long
+}
+
+// Counts of scene commands. Replay draws stay outside renderer_draw_calls.
+struct SubmissionCounts {
+    draws: int
+    pipelines: int
+    materials: int
 }
 
 struct VKRenderer {
@@ -222,6 +229,9 @@ struct VKRenderer {
     jitter_x: float
     jitter_y: float
     last_draw_calls: int
+    depth_counts: SubmissionCounts
+    opaque_counts: SubmissionCounts
+    grass_counts: SubmissionCounts
     last_shadow_ms: float
     last_scene_ms: float
     last_post_ms: float
@@ -306,10 +316,6 @@ struct VKRenderer {
     probe_eye: Vec3
     view_targets: ptr
     view_kept: ptr
-    // The HUD's glyph atlas as a texture of the device's, for the world text
-    // (#871), and the serial of the atlas it was made from.
-    text_atlas: int
-    text_atlas_serial: int
 }
 
 available() -> bool {
@@ -4906,12 +4912,6 @@ prepare_clusters(r: *VKRenderer, key: *Light, cam: *Camera) {
     }
 }
 
-// The frame's clustered lamps, which the probes' hits are lit by too.
-lamp_count(r: *VKRenderer) -> int {
-    if r.light_grid == null { return 0 }
-    return lightgrid.light_count(r.light_grid as *LightGrid)
-}
-
 // Where the probes are and how to read them, into the current program's
 // block; off where they are not on.
 probe_uniforms() {
@@ -5818,49 +5818,18 @@ render_pick_pass(r: *VKRenderer) {
     vkframe.pick_end()
 }
 
-// The HUD's glyph atlas as a texture of the device's, made again when the
-// HUD's font was changed: one byte a texel made four (the distance in red),
-// at one level, so Vulkan and OpenGL (whose atlas is the one byte) read the
-// same texels. 0 where the HUD has none or the device would not make it.
-text_atlas(r: *VKRenderer, o: *Hud) -> int {
-    a = hud.atlas(o)
-    if a == null { return 0 }
-    serial = hud.atlas_serial(o)
-    if r.text_atlas != 0 && r.text_atlas_serial == serial { return r.text_atlas }
-    if r.text_atlas != 0 {
-        vkframe.texture_destroy(r.text_atlas)
-        r.text_atlas = 0
-    }
-    texels = a.width * a.height
-    rgba = calloc(texels, 4)
-    from = a.pixels as uint8[]
-    to = rgba as uint8[]
-    i = 0
-    while i < texels {
-        to[i * 4] = from[i]
-        to[i * 4 + 3] = 255 as uint8
-        i = i + 1
-    }
-    r.text_atlas = vktexture.texture_create_rgba(a.width, a.height, 1, rgba)
-    free(rgba)
-    r.text_atlas_serial = serial
-    return r.text_atlas
-}
-
 // The world text asked for this frame (ae3d.hud, #871) drawn into the scene,
 // over what is there and under its depth, from the camera the frame is
 // drawn from: a view's frame draws it from the view's camera. The pick pass
 // has already run and does not see it: text is not picked.
-draw_world_text(r: *VKRenderer, cam: *Camera) {
+draw_world_text(cam: *Camera) {
     o = vkoverlay.overlay() as *Hud
     w = hud.world(o)
     if worldtext.run_count(w) == 0 { return }
-    atlas = text_atlas(r, o)
-    if atlas == 0 { return }
     view = core.camera_view(cam)
     // The frame's height as it is shown, not the render scale's: a run sized
     // in pixels is sized in those.
-    vkframe.draw_world_text(w, atlas, &view, &cam.projection, vktargets.height() as float)
+    vkframe.draw_world_text(w, vkoverlay.atlas_view(), vkoverlay.atlas_sampler(), &view, &cam.projection, vktargets.height() as float)
 }
 
 // The opaque depth prepass on or off (AE3D_PREPASS=0 or 1 starts it so):
@@ -5909,6 +5878,10 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         report_failed_frame(r)
         return
     }
+    // Transfers must precede the scene's render pass, including when
+    // this frame contains world labels without any screen-space HUD.
+    labels = hud.world(vkoverlay.overlay() as *Hud)
+    labels_ready = worldtext.run_count(labels) > 0 && vkoverlay.prepare_atlas()
     upload_damage(r)
     upload_meadows(r)
     // The frame's structure starts empty, with no probes' records, and
@@ -6065,7 +6038,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // The probes' share of the frame, traced through the structure and lit
     // by the sky just captured, before the pass that reads them.
     if vkddgi.ready() && !r.viewing {
-        vkddgi.dispatch(cam.position, r.lights, active_light, vkdesc.clusters_buffer(vkframe.frame_slot()), lamp_count(r),
+        vkddgi.dispatch(cam.position, r.lights, active_light, vkdesc.clusters_buffer(vkframe.frame_slot()), r.light_grid as *LightGrid,
                         vksky.reflections_view(), vksky.reflections_sampler())
     }
     vkframe.lighting_done()
@@ -6129,7 +6102,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         pass = pass + 1
     }
 
-    draw_world_text(r, cam)
+    if labels_ready { draw_world_text(cam) }
 
     r.last_draw_calls = vkframe.draw_calls()
     r.last_pipeline_binds = vkframe.pipeline_binds()
@@ -6273,18 +6246,26 @@ draw_opaque(r: *VKRenderer) {
     // its frustum reaches.
     g_run_pass = true
     if core.frustum_culling() { g_run_frustum = r.frustum }
+    before = current_counts()
     if renderer_prepass(r) {
         vkframe.prepass_begin(&r.frame_view_projection)
         draw_opaque_set(r)
         draw_grass_set(r)
         vkframe.prepass_end()
     }
+    // Keep the depth replay separate from the public scene draw total.
+    before_opaque = current_counts()
+    r.depth_counts = submitted(before, before_opaque)
+    r.depth_counts.draws = vkframe.depth_draws()
     draw_opaque_set(r)
     // The grass's blades after the other opaque draws, between stamps of
     // their own: the grass stage (#1275), which was the opaque stage's.
     vkframe.mark_opaque_done()
+    before_grass = current_counts()
+    r.opaque_counts = submitted(before_opaque, before_grass)
     draw_grass_set(r)
     vkframe.mark_grass_drawn()
+    r.grass_counts = submitted(before_grass, current_counts())
     g_run_frustum = null
     g_run_pass = false
     vkframe.prepass_over()
@@ -6863,7 +6844,6 @@ renderer_cleanup(r: *VKRenderer) {
         r.backdrop_cube = null
     }
     if r.skybox != null { skybox_free(r, r.skybox as *Skybox) ; r.skybox = null }
-    if r.text_atlas != 0 { vkframe.texture_destroy(r.text_atlas) ; r.text_atlas = 0 }
     if r.cloud_shape_texture != 0 { vkframe.texture_destroy(r.cloud_shape_texture) ; r.cloud_shape_texture = 0 }
     if r.cloud_weather_texture != 0 { vkframe.texture_destroy(r.cloud_weather_texture) ; r.cloud_weather_texture = 0 }
     if r.cloud_detail_texture != 0 { vkframe.texture_destroy(r.cloud_detail_texture) ; r.cloud_detail_texture = 0 }
@@ -6931,6 +6911,18 @@ renderer_model(r: *VKRenderer, index: int) -> *Model {
 
 renderer_draw_calls(r: *VKRenderer) -> int {
     return r.last_draw_calls
+}
+
+current_counts() -> SubmissionCounts {
+    return SubmissionCounts { draws: vkframe.draw_calls(), pipelines: vkframe.pipeline_binds(), materials: vkframe.set_binds() }
+}
+
+submitted(before: SubmissionCounts, after: SubmissionCounts) -> SubmissionCounts {
+    return SubmissionCounts {
+        draws: after.draws - before.draws,
+        pipelines: after.pipelines - before.pipelines,
+        materials: after.materials - before.materials
+    }
 }
 
 renderer_post_active(r: *VKRenderer) -> bool { return vkframe.post_active() }

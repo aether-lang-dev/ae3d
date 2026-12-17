@@ -26,6 +26,10 @@ check_split() {
             grep -Fxq tests/test_determinism.ae "$tmp/part"
             grep -Fxq tests/test_net_anim.ae "$tmp/part"
         fi
+        if [ "$tier:$k/$n" = leaks:4/5 ]; then
+            grep -Fxq tests/test_deaths.ae "$tmp/part"
+            grep -Fxq tests/test_balance.ae "$tmp/part"
+        fi
         echo "$tier $k/$n: $(wc -l < "$tmp/part") targets"
         cat "$tmp/part" >> "$tmp/parts"
     done
