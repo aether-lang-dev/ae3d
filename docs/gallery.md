@@ -4,6 +4,22 @@
 
 Run these commands in Bash from the repository root. Build each example once, then change the environment variables between runs to compare the same scene.
 
+## Night Line
+
+[Night Line source](../examples/night_line.ae) | [10-second camera pass](images/night-line.webp)
+
+```bash
+./build.sh examples/night_line.ae
+AE3D_API=vulkan AE3D_CINEMATIC=1 ./build/night_line
+```
+
+Look across the platform at North Quay as the last train rolls through.
+The overhead signs use world text with separate colour and coverage.
+Pause with **P** and switch bloom with **B** to see how far the lettering
+lights the surrounding pixels. **V** toggles floor reflections. The scene
+uses local rays where available and screen-space reflections elsewhere.
+**C** releases the camera for right-mouse and **WASD** flight.
+
 ## Nocturne
 
 [Nocturne source](../examples/nocturne.ae) | [12-second camera pass](images/nocturne.webp)

@@ -28,7 +28,7 @@ import ae3d.shaders.ssr
 import ae3d.shaders.ssao
 import ae3d.shaderlib
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, ShaderImage, texture, rgb, mul, xyz, normalize, distance, abs,
-                       min, max, clamp, mix, reflect, texture_size, length_v3, image_new, image_set, image_channel,
+                       min, max, clamp, mix, smoothstep, reflect, texture_size, length_v3, image_new, image_set, image_channel,
                        image_free, texture_of, mat4_of)
 
 extern exit(code: int)
@@ -148,13 +148,18 @@ reference(screen: Texture, depth: Texture, blur: Texture, strength: float, inv: 
     b = normalize(v3(f3(xyz(here as vec4)) / lanes.splat4(here.w) - f3(eye)))
     pixel_angle = length_v3(v3(f3(a) - f3(b)))
     tolerance = 0.06 + distance(eye, p) * pixel_angle
-    if abs(f3(p).y - ROAD) > tolerance { return vec4(scene, 1.0) }
+    offset_y = abs(f3(p).y - ROAD)
+    if offset_y > tolerance { return vec4(scene, 1.0) }
     v = normalize(v3(f3(p) - f3(eye)))
     r = reflect(v, vec3(0.0, 1.0, 0.0))
     cos_look = clamp(0.0 - f3(v).y, 0.0, 1.0)
     fresnel = 0.02 + 0.98 * shaderlib.pow(1.0 - cos_look, 5.0)
     pool = ssr.puddle(vec2(f3(p).x, f3(p).z))
-    wet = mix(0.6, 1.0, pool)
+    // Keep a pixel of depth uncertainty and 3 cm of relief.
+    // Fade the outer 3 cm instead of switching a kerb on at
+    // the first distance where the tolerance reaches its height.
+    road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y)
+    wet = mix(0.6, 1.0, pool) * road
     rough = mix(0.35, 0.02, pool)
     step_len = 0.25
     pos = f3(p) + f3(r) * lanes.splat4(step_len)
@@ -173,13 +178,16 @@ reference(screen: Texture, depth: Texture, blur: Texture, strength: float, inv: 
         if behind > 0.03 && behind < step_len * 2.0 + 0.2 {
             lo = prev
             hi = pos
+            residual = behind
             k = 0
             while k < 4 {
                 mid = (lo + hi) * lanes.splat4(0.5)
                 mclip = f4(mul(vp, vec4(v3(mid), 1.0)))
                 muv = vec2(mclip.x / mclip.w * 0.5 + 0.5, mclip.y / mclip.w * 0.5 + 0.5)
-                if distance(eye, v3(mid)) > distance(eye, ssao.world_at(inv, muv, f4(texture(depth, muv)).x)) {
+                gap = distance(eye, v3(mid)) - distance(eye, ssao.world_at(inv, muv, f4(texture(depth, muv)).x))
+                if gap > 0.0 {
                     hi = mid
+                    residual = gap
                 } else {
                     lo = mid
                 }
@@ -192,7 +200,9 @@ reference(screen: Texture, depth: Texture, blur: Texture, strength: float, inv: 
             radius = min(rough * travelled / max(distance(eye, v3(hi)), 0.5) * 0.35, 0.06)
             hit = f3(ssr.reflection_at(screen, blur, vec2(hx, hy), radius, vec2(u.x * 1024.0, u.y * 1024.0)))
             edge = min(min(hx, 1.0 - hx), min(hy, 1.0 - hy))
-            edge_fade = clamp(edge * 8.0, 0.0, 1.0)
+            edge_fade = smoothstep(0.0, 0.125 + radius, edge)
+            thickness = step_len * 2.0 + 0.2
+            edge_fade = edge_fade * (1.0 - smoothstep(thickness * 0.25, thickness, residual))
             break
         }
         prev = pos
@@ -301,6 +311,9 @@ main() {
     same_lit = 0
     added = 0.0
     want_added = 0.0
+    peak = 0.0
+    peak_x = 0
+    peak_y = 0
     y = 0
     while y < H {
         x = 0
@@ -321,6 +334,11 @@ main() {
                 } else if kind == 1 {
                     road = road + 1
                     if gpu.val_x(got) > base + 0.01 { lit = lit + 1 }
+                    if gpu.val_x(got) - base > peak {
+                        peak = gpu.val_x(got) - base
+                        peak_x = x
+                        peak_y = y
+                    }
                 }
                 want = f4(reference(sc, dp, sc, STRENGTH, inv, vp, eye3, vec2(u, v)))
                 if (gpu.val_x(got) > base + 0.01) == (want.x > base + 0.01) { same_lit = same_lit + 1 }
@@ -349,6 +367,33 @@ main() {
           want_added > 0.0 && absf(added - want_added) < want_added * 0.02)
     gpu.cpu_free(cx)
     gpu.shader_free(s)
+
+    // Hold the strongest reflection fixed. Lower the nominal wet plane
+    // in 5 mm increments until this pixel is on a raised kerb. A hard
+    // tolerance loses the entire reflection in one step.
+    last = peak
+    largest_step = 0.0
+    rising = false
+    i = 1
+    while i <= 80 && last > 0.00001 {
+        lowered = ssr.ssr(sc, dp, sc, STRENGTH, ROAD - (i as float) * 0.005, inv, vp, eye3)
+        test_cx = gpu.cpu_new(lowered)
+        point = gpu.v2((peak_x + 0.5) / W, (peak_y + 0.5) / H)
+        sample = gpu.cpu_run(test_cx, point)
+        if sample == null { rising = true } else {
+            now = gpu.val_x(sample) - image_channel(colour, peak_x, peak_y, 0)
+            if now > last + 0.00001 { rising = true }
+            if last - now > largest_step { largest_step = last - now }
+            last = now
+            heap.free(sample)
+        }
+        heap.free(point)
+        gpu.cpu_free(test_cx)
+        gpu.shader_free(lowered)
+        i = i + 1
+    }
+    check("a raised kerb fades monotonically to the base colour", peak > 0.01 && !rising && absf(last) < 0.00001)
+    check("5 mm never loses a third of the reflection", largest_step * 3.0 < peak)
 
     // Strength 0: a passthrough.
     off = ssr.ssr(sc, dp, sc, 0.0, ROAD, inv, vp, eye3)

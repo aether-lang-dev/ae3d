@@ -71,7 +71,8 @@ void main() {
     vec4 next = (inv_view_projection * vec4(vec3((uv.x + texel.x) * 2.0 - 1.0, (uv.y + texel.y) * 2.0 - 1.0, 0.0), 1.0));
     float pixel_angle = length(normalize(next.xyz / next.w - view_pos) - normalize(here.xyz / here.w - view_pos));
     float tolerance = 0.06 + distance(view_pos, p) * pixel_angle;
-    if (abs(p.y - road_height) > tolerance) {
+    float offset_y = abs(p.y - road_height);
+    if (offset_y > tolerance) {
         FragColor = vec4(scene, 1.0);
         return;
     }
@@ -80,7 +81,8 @@ void main() {
     float cos_look = clamp(-v.y, 0.0, 1.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - cos_look, 5.0);
     float pool = ae3d_shaders_ssr_puddle(vec2(p.x, p.z));
-    float wet = mix(0.6, 1.0, pool);
+    float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
+    float wet = mix(0.6, 1.0, pool) * road;
     float rough = mix(0.35, 0.02, pool);
     float step_len = 0.25;
     vec3 pos = p + r * step_len;
@@ -101,13 +103,16 @@ void main() {
         if (behind > 0.03 && behind < step_len * 2.0 + 0.2) {
             vec3 lo = prev;
             vec3 hi = pos;
+            float residual = behind;
             int k = 0;
             while (k < 4) {
                 vec3 mid = (lo + hi) * 0.5;
                 vec4 mclip = (view_projection * vec4(mid, 1.0));
                 vec2 muv = vec2(mclip.x / mclip.w * 0.5 + 0.5, mclip.y / mclip.w * 0.5 + 0.5);
-                if (distance(view_pos, mid) > distance(view_pos, ae3d_shaders_ssao_world_at(inv_view_projection, muv, texture(depth, muv).x))) {
+                float gap = distance(view_pos, mid) - distance(view_pos, ae3d_shaders_ssao_world_at(inv_view_projection, muv, texture(depth, muv).x));
+                if (gap > 0.0) {
                     hi = mid;
+                    residual = gap;
                 } else {
                     lo = mid;
                 }
@@ -119,7 +124,9 @@ void main() {
             float radius = min(rough * travelled / max(distance(view_pos, hi), 0.5) * 0.35, 0.06);
             hit = ae3d_shaders_ssr_reflection_at(screen, blur, huv, radius, uv * 1024.0);
             float edge = min(min(huv.x, 1.0 - huv.x), min(huv.y, 1.0 - huv.y));
-            edge_fade = clamp(edge * 8.0, 0.0, 1.0);
+            edge_fade = smoothstep(0.0, 0.125 + radius, edge);
+            float thickness = step_len * 2.0 + 0.2;
+            edge_fade = edge_fade * (1.0 - smoothstep(thickness * 0.25, thickness, residual));
             break;
         }
         prev = pos;

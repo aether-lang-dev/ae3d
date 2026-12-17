@@ -1586,9 +1586,11 @@ colour, offset)` a run moved `offset` right and down along the text's own axes.
 Both are in the size's units, so a share of the em at any size, and each is a
 run (and a draw) of its own, before the text. Like `world_text_depth`, the
 pixels, outline and shadow switches hold for the runs after them until the
-frame's `hud.clear`. Colours are
-display values, as the HUD's, turned to the scene's light the way the clear
-colour is. `hud.clear` forgets the runs after each frame like the rectangles;
+frame's `hud.clear`. For world text, each RGB channel through 1 is a display value.
+Above 1, it multiplies the linear light of display white before bloom
+and tone mapping. For example, `hud.rgba(3.0, 0.4, 0.1, 0.75)` triples
+red's white radiance and keeps green, blue and coverage unchanged.
+The screen HUD continues to use display colours. `hud.clear` forgets the runs after each frame like the rectangles;
 512 runs a frame at most, the rest dropped and said once.
 
 It is `ae3d.worldtext` (the runs and their vertices, one quad a glyph, laid out

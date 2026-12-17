@@ -20,6 +20,10 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 **[Nocturne](examples/nocturne.ae)** brings 72 brass vanes, rain on glass and a moving light into one architectural interior. Watch the floor as the sun sets, or [fly through the hall](docs/gallery.md#nocturne).
 
+[![An illuminated train at North Quay reflected on the wet platform](docs/images/night-line.webp)](docs/gallery.md#night-line)
+
+**[Night Line](examples/night_line.ae)** follows the last train through North Quay. [Pause the scene](docs/gallery.md#night-line) to compare glowing signs and reflections on polished stone.
+
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |
 | [![A moving light crosses chrome, lacquer and copper samples](docs/images/studio.gif)](docs/images/studio.gif) | [![An orbiting camera reveals light bending around an accretion disc](docs/images/black-hole-orbit.gif)](docs/images/black-hole-orbit.gif) |
