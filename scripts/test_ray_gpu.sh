@@ -20,7 +20,7 @@ check_frame() {
     tail -1 "$log"
 }
 
-for suite in test_gi test_ray_shadows test_ray_reflections test_environment test_scene_look test_pick test_pick_crowd test_quality test_backend_parity test_anisotropy test_reflection_probes test_vk_stages; do
+for suite in test_gi test_ray_shadows test_ray_reflections test_environment test_scene_look test_pick test_pick_crowd test_quality test_backend_parity test_anisotropy test_tile_breakup test_reflection_probes test_vk_stages; do
     bash build.sh "tests/$suite.ae"
     check_frame "$suite" rays
     # The RT suites above explicitly reject a device without ray queries.

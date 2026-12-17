@@ -6,6 +6,11 @@ Run these commands in Bash from the repository root. Build each example once, th
 
 ## Meridian
 
+[![The moving lamp and trefoil reflected in the circular dais](images/meridian-tour.webp)](images/meridian-tour.webp)
+
+*12 seconds of engine output. The camera tracks across the hall as the
+lamp moves from amber to blue. [Open the clip](images/meridian-tour.webp) to replay it.*
+
 ```bash
 ./build.sh examples/atrium.ae
 AE3D_API=vulkan AE3D_PROBE_SIZE=256 AE3D_CINEMATIC=1 ./build/atrium

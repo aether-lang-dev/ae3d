@@ -46,6 +46,12 @@ The feature list in full, with the reasoning behind each. The [README](../README
   a repeating noise wall's frame matches itself a tile over at 0.94 and at
   0.01 broken up; varied, a white wall's spread is 0.076 against 0.002;
   the detail layer takes a magnified wall's grain from 16.8 to 46.1.
+  Hex offsets, ember cells and glitter facets use an integer cell
+  hash ([PCG3D](https://jcgt.org/published/0009/03/02/)) so rounding a
+  sine cannot relocate a grain between renderers. Glitter blends adjacent
+  footprint levels as the camera pulls away. The tile test compares flash
+  positions and measures texture grain using a common trilinear sampler,
+  since [anisotropic footprints vary by implementation](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-texel-anisotropic-filtering).
   `material_set_triplanar` maps a material from the world on three planes
   (slopes and cliffs without stretch, whiteout-blended normals), and every
   normal map's averaged-away bumps widen its roughness (Toksvig), so a
