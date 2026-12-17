@@ -21,8 +21,8 @@ s = scene() {
     }
 }
 objects = scenedsl.place(e, s)      // each model an object, the lights lit, the components on
-engine.engine_run(e)
-engine.engine_free(e)
+engine.run(e)
+engine.free(e)
 scenedsl.release(s)                 // after the engine: its lights are the scene's
 ```
 

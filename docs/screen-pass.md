@@ -8,17 +8,17 @@ FXAA and before the view blits, so what it writes is shown as it is.
 
 ```aether
 s = screenpass.rings(vec2(960.0, 600.0), 0.0)           // the program's quoted shader
-engine.engine_set_screen_pass(e, s, screenpass_spirv.rings())
+engine.set_screen_pass(e, s, screenpass_spirv.rings())
 ...
 _t = gpu.set_float(s, "time", t)                         // each frame, its inputs by name
 ...
-engine.engine_set_screen_pass(e, null, null)             // off; the shader stays the program's
+engine.set_screen_pass(e, null, null)             // off; the shader stays the program's
 gpu.shader_free(s)
 ```
 
 ## Where in the frame
 
-`engine_set_screen_pass_rect(e, x, y, w, h)` draws the pass in a rectangle
+`engine.set_screen_pass_rect(e, x, y, w, h)` draws the pass in a rectangle
 of the frame instead of the whole of it: `w` by `h` from (x, y), in the
 framebuffer's pixels from the top left (window points times
 `platform.window_content_scale`). The rest of the frame is the scene's and
@@ -39,8 +39,8 @@ shader's textures the engine binds, and the engine fills them each frame:
 s = mist.pass(Texture { image: null }, Texture { image: null }, ident, 0.0)
 _c = gpu.bind_scene_color(s, "scene")      // the scene's HDR light
 _d = gpu.bind_scene_depth(s, "depth")      // the camera's depth, 0 near to 1 far
-engine.engine_set_screen_pass(e, s, mist_spirv.pass())
-engine.engine_set_screen_pass_stage(e, engine.BEFORE_TONEMAP)
+engine.set_screen_pass(e, s, mist_spirv.pass())
+engine.set_screen_pass_stage(e, engine.BEFORE_TONEMAP)
 ```
 
 Each returns false, and binds nothing, where the shader samples no
@@ -54,7 +54,7 @@ where the depth jumps. A depth of 1 is the far plane, where the scene drew
 nothing. A frame with no depth of its own makes one for a pass that reads
 it.
 
-`engine_set_screen_pass_stage(e, stage)` says where the pass runs:
+`engine.set_screen_pass_stage(e, stage)` says where the pass runs:
 
 - `AFTER_TONEMAP`, the default: last, over the shown frame, as above.
   `scene` is the HDR light the composite read, in its own scale: what the
@@ -77,21 +77,21 @@ is the frame drawn with no pass, to the last digit.
 
 ## Many draws: a program's sprites
 
-`engine_screen_draw(e, s, spirv, x, y, w, h)` queues a draw of a quoted
+`engine.screen_draw(e, s, spirv, x, y, w, h)` queues a draw of a quoted
 shader in a rectangle, with the shader's inputs as they are when it is
 queued: the program sets them again and queues it again, as often as it
 likes, a draw each, each with its own inputs. The draws are drawn over
 every frame, after the screen pass and in the order queued, until the
-program clears them (`engine_screen_draws_clear`) to queue the next lot;
+program clears them (`engine.screen_draws_clear`) to queue the next lot;
 a program that draws only when something changes queues only then.
 
 ```aether
-engine.engine_screen_draws_clear(e)
-engine.engine_set_screen_clip(e, x0, y0, w, h)          // what the draws after it are cut to
+engine.screen_draws_clear(e)
+engine.set_screen_clip(e, x0, y0, w, h)          // what the draws after it are cut to
 _c = gpu.set_vec3(ball, "colour", 1.0, 0.0, 0.0)
-engine.engine_screen_draw(e, ball, spirv.ball(), x, y, 32, 32)
+engine.screen_draw(e, ball, spirv.ball(), x, y, 32, 32)
 _c = gpu.set_vec3(ball, "colour", 0.0, 1.0, 0.0)
-engine.engine_screen_draw(e, ball, spirv.ball(), x + 40, y, 32, 32)
+engine.screen_draw(e, ball, spirv.ball(), x + 40, y, 32, 32)
 ```
 
 Each draw is blended over what is there as a premultiplied colour is:
@@ -99,7 +99,7 @@ what the shader writes is already times its alpha, so a clear pixel (all
 0) leaves the frame as it was and an alpha of 1 covers it. Its quad fills
 its rectangle, `uv` 0 to 1 across it, as the screen pass's does; a
 rectangle may run off the frame or its clip
-(`engine_set_screen_clip`, 0 wide for the frame), which cuts it. Many
+(`engine.set_screen_clip`, 0 wide for the frame), which cuts it. Many
 shaders may be queued, one after another in any order; each is made the
 first time it is (its pipeline from its SPIR-V on Vulkan, its GLSL
 compiled on OpenGL) and kept. `examples/screen_draws.ae` draws a ruled
@@ -148,7 +148,7 @@ when the pass is made, naming the shader and saying to run its generator
 again, as ae3d does for its own (`vkquote.fresh`).
 
 OpenGL compiles the tree's GLSL when the pass is set, and needs no SPIR-V:
-`engine_set_screen_pass(e, s, null)` is enough there. On Vulkan a pass with
+`engine.set_screen_pass(e, s, null)` is enough there. On Vulkan a pass with
 no SPIR-V is left out, and said.
 
 ## On the CPU: the same shader, native

@@ -35,7 +35,7 @@ file's size, not its decoded one.
 
 After the frame's updates, in the late phase, the engine places every
 spatial source against the listener. The listener is the camera, or an
-object given to `set_listener` (a player's head). `engine_update` runs the
+object given to `set_listener` (a player's head). `engine.update` runs the
 late phase too, so the editor's engine places sources as the game's loop
 does.
 

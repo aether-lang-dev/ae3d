@@ -8,7 +8,7 @@ forward, and single steps for looking at a simulation one fixed step at a
 time are calls on it.
 
 ```
-c = engine.engine_clock(e)
+c = engine.clock(e)
 
 gametime.slow_motion(c, 0.15) {      // a burst of bullet time
     ease_in(0.2)                     // real seconds down to 0.15
@@ -42,11 +42,11 @@ touches the clock runs as it did.
 |---|---|
 | the fixed steps (physics, particles, everything in `fixed_update`) | the input (`input.poll_frame`), its repeats and edges |
 | the clips (`anim.registry_advance`) | the menus (`menu.advance`: a list flung in a pause menu glides) |
-| every behaviour's `update` and `late_update`, and `engine_delta_time` | the engine's fly camera and its wander |
+| every behaviour's `update` and `late_update`, and `engine.delta_time` | the engine's fly camera and its wander |
 | the wind's clock, and with it the swaying, the gust drift, the cloud and sky drift (`core.wind_advance`) | the eye's adaptation to the light |
 | the pushers and their fading marks (`core.pushers_advance`) | the frame rate the engine reports |
 | the renderers' scene clock, the shaders' time: caustics, embers (`platform.scene_time`) | a behaviour marked `engine.behaviour_real_time(b, true)` |
-| what a program advances from its update with the `delta` it is handed: creatures, water and its ripples and wakes, ribbons, weather | `engine_real_delta_time(e)` |
+| what a program advances from its update with the `delta` it is handed: creatures, water and its ripples and wakes, ribbons, weather | `engine.real_delta_time(e)` |
 
 Marked real time by the engine: the audio mixer's late update (`ae3d.audio`:
 fades, ducks, placing), the synth's feed (`ae3d.synth`: fed by the game's
@@ -60,7 +60,7 @@ game's fixed steps: a fixed step is the game's.
 
 Paused, the updates still run, with no seconds: a game's script sees its
 input and can resume. The fixed steps do not, the clips stand, and the
-frame's share of the next step (`engine_step_fraction`) stands with them, so
+frame's share of the next step (`engine.step_fraction`) stands with them, so
 what the steps moved is drawn where it was. A frame drawn while paused is the
 frame drawn before it, to the pixel (on both renderers, `tests/test_time.ae`).
 
@@ -74,7 +74,7 @@ and is the clock it was.
 
 | Call | |
 |---|---|
-| `engine.engine_clock(e) -> *GameClock` | the engine's clock |
+| `engine.clock(e) -> *GameClock` | the engine's clock |
 | `set_scale(c, s)` | the game's seconds a real second, at once; 0 .. `MAX_SCALE` (16); ends a ramp or burst |
 | `scale_to(c, s, seconds)` | eased there over real seconds (smoothstep unless `easing(c, EASE_LINEAR)`) |
 | `scale(c)`, `target_scale(c)`, `ramping(c)` | now, where it is going, whether a ramp or burst is under way |
@@ -86,7 +86,7 @@ and is the clock it was.
 | `game_seconds(c)`, `real_seconds(c)`, `game_delta(c)`, `real_delta(c)`, `frames(c)` | what the frames came to |
 | `clock_frame(c, real, fixed_step) -> float` | a frame through it (the engine calls it; a program with a loop of its own can) |
 | `clock_new()`, `clock_free(c)`, `clock_reset(c)` | |
-| `engine.engine_delta_time(e)`, `engine.engine_real_delta_time(e)` | the frame's game and real seconds |
+| `engine.delta_time(e)`, `engine.real_delta_time(e)` | the frame's game and real seconds |
 | `engine.behaviour_real_time(b, on)`, `engine.behaviour_is_real_time(b)` | a behaviour's update and late update on real seconds |
 
 Ramps, holds and bursts are counted in real seconds, so one eased into a
@@ -120,7 +120,7 @@ the engine has a dozen functions called `hold`.
 
 ## Measured (`tests/test_time.ae`)
 
-The clock alone, through `engine_simulate` with no window, and through the
+The clock alone, through `engine.simulate` with no window, and through the
 loop at a 64 Hz tick on OpenGL and on Vulkan (lavapipe), each of the loop's
 runs a process of its own (the test starts itself again: virgl makes one GL
 window a process). 97 checks, built from source and against `libae3d`:

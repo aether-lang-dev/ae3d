@@ -75,7 +75,7 @@ The 96 marks on the dial share one instanced mesh.
 
 ### Local reflections
 
-Call `engine.engine_set_ray_reflections(e, 32.0, 0.38)` for Meridian's
+Call `engine.set_ray_reflections(e, 32.0, 0.38)` for Meridian's
 settings. The engine defaults to zero reach. A glossy pixel traces to
 the nearest rigid mesh or mesh instance, including alpha-tested holes.
 The shader estimates the hit color from the texture mean, emission, sky

@@ -10,13 +10,13 @@ The same pair can draw a canvas on the CPU too, with no GPU
 ([On the CPU](#on-the-cpu-the-same-pair-native-over-every-core)).
 
 ```aether
-canvas = engine.engine_canvas_new(e, 480, 480)          // once the engine has started
-globe = engine.engine_mesh_new(e, mesh)                  // an ae3d.core mesh of the program's
+canvas = engine.canvas_new(e, 480, 480)          // once the engine has started
+globe = engine.mesh_new(e, mesh)                  // an ae3d.core mesh of the program's
 ...
-_l = gpu.set_m4(vs, "lens", engine.engine_canvas_lens(e, frustum))   // each frame
-engine.engine_canvas_begin(e, canvas, 0.1, 0.12, 0.2, 1.0)           // cleared to, and the last frame's draws off
-engine.engine_canvas_draw(e, canvas, vs, ps, globe_spirv.globe(), globe, true, false, null, 0)
-engine.engine_canvas_show(e, canvas, x, y, 480, 480)
+_l = gpu.set_m4(vs, "lens", engine.canvas_lens(e, frustum))   // each frame
+engine.canvas_begin(e, canvas, 0.1, 0.12, 0.2, 1.0)           // cleared to, and the last frame's draws off
+engine.canvas_draw(e, canvas, vs, ps, globe_spirv.globe(), globe, true, false, null, 0)
+engine.canvas_show(e, canvas, x, y, 480, 480)
 ```
 
 ## The pair
@@ -33,11 +33,11 @@ an array of them, 8 bytes each, and how many.
 
 ## Pictures of the program's
 
-`engine_texture_new(e, width, height, rgba)` makes a texture of RGBA bytes
+`engine.texture_new(e, width, height, rgba)` makes a texture of RGBA bytes
 the program has, from the top row: its bytes as they are, through no
 colour curve, sampled nearest (the one texel a place falls in), repeating,
 no mips. So a pixel shader reads exactly the bytes the program gave. The
-program frees it with `engine_texture_free`.
+program frees it with `engine.texture_free`.
 
 A draw takes both shaders' inputs as they are when it is queued: the
 program sets them again and queues the same pair for the next mesh, a draw
@@ -46,14 +46,14 @@ back faces culled when asked, and blended over what is there by its
 pixel shader's alpha when asked (`over`, source-alpha blending, depth still
 tested and written): queue see-through meshes after opaque ones, furthest
 first. They stay queued, drawn every frame, until
-`engine_canvas_begin` clears them; a program that changes nothing queues
+`engine.canvas_begin` clears them; a program that changes nothing queues
 nothing.
 
 ## Clip space
 
 A canvas's vertex shader writes OpenGL's clip space on both renderers, y
 up and z from -1 to 1 as a frustum makes it, when the matrix it multiplies
-by has been through `engine_canvas_lens`: on OpenGL that is the matrix as
+by has been through `engine.canvas_lens`: on OpenGL that is the matrix as
 it is, on Vulkan its y turned over and its z halved into 0 to 1, as ae3d
 does its own camera's (`vkdesc.clip_correct`).
 
@@ -81,7 +81,7 @@ image, drawn by a render pass of its own (`ae3d.vkcanvas`) at the start of
 the frame's commands, each pair a pass of its own made the first time it
 is queued and grown as more of its draws are. On OpenGL it is an offscreen
 target with depth, drawn at the start of the frame. Either way it is shown
-through the view blit, as a view's picture is (`engine_view_blit`): its
+through the view blit, as a view's picture is (`engine.view_blit`): its
 colour written as it is and sampled through an sRGB view, so what was
 written is what is shown.
 
@@ -124,7 +124,7 @@ It draws by the GPU canvas's rules, so the two pictures are one:
 - **Clip space is Vulkan's** (y down, z 0 to 1), the space a quoted
   shader's native code works in (`screen_y_sign()` is -1 there):
   `cpucanvas.lens(m)` makes an OpenGL frustum that, as
-  `engine_canvas_lens` does on Vulkan. Triangles are clipped to the near
+  `engine.canvas_lens` does on Vulkan. Triangles are clipped to the near
   and far planes.
 - **Pixel centres at a half, the top-left rule** at an edge two triangles
   share (a pixel on it is drawn once), corners snapped to 1/256 of a pixel.
@@ -153,7 +153,7 @@ CPU, where the canvas reads the one texel a place falls in), derivatives
 that reads `frag_coord()` (it would read the global).
 
 **Shown in a window.** The picture goes to the GPU as a picture of the
-program's: `engine_texture_new` once, `engine_texture_update` each frame it
+program's: `engine.texture_new` once, `engine.texture_update` each frame it
 changes (on Vulkan the bytes are copied then and reach the texture at the
 start of the next frame, before the canvases are drawn), drawn over the
 whole of the GPU canvas by a pair that reads it as it is.
@@ -181,7 +181,7 @@ straight across the screen, no clipping behind the eye, the front face the
 wrong way, the depth test less than, `over`'s alpha blended, `discard`
 ignored. It also holds the picture drawn on one thread to the picture drawn
 on all of them, byte for byte, and a CPU picture shown through the canvas,
-then given the next picture's bytes by `engine_texture_update`, to be every
+then given the next picture's bytes by `engine.texture_update`, to be every
 byte the CPU's on both renderers.
 
 `tests/test_canvas` holds a canvas to what is said here, on OpenGL and on

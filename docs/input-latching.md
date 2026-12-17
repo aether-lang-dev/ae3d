@@ -10,7 +10,7 @@ The engine now counts every press and release as GLFW reports it, between
 polls, and the poll reads those counts with the levels:
 
 ```aether
-in = engine.engine_input(e)
+in = engine.input(e)
 input.bind_key(in, "jump", platform.KEY_SPACE)
 
 if input.pressed(in, "jump") { ... }          // a tap inside the frame counts
@@ -56,7 +56,7 @@ input from the game or the menus, so they get the same.
   false)` before the next poll is a tap. `inject_clear` forgets taps not yet
   polled.
 
-`platform.key_down`, `engine_key_down` and `engine_mouse_down` are the
+`platform.key_down`, `engine.key_down` and `engine.mouse_down` are the
 device's level, as they were. A gamepad is polled (GLFW has no callback for
 its buttons), so a press shorter than a frame on a pad is not seen.
 

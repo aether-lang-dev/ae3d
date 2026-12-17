@@ -1,11 +1,11 @@
 # One call for the graphics quality
 
 A game's options menu has a "Quality: Low / Medium / High / Ultra" row. The
-engine already had every knob such a row turns -- `engine_set_msaa`,
-`engine_set_render_scale`, `engine_set_shadows`, `engine_set_shadow_resolution`,
-`engine_set_lamp_shadow_limit`, `engine_set_anisotropy`, `engine_set_ssao`,
-`engine_set_post` (bloom), `engine_set_volumetric_fog`, `engine_set_ssr`,
-`engine_set_gi`, `engine_set_ray_reflections`, `engine_set_upscaler` -- and `engine.quality` sets them all
+engine already had every knob such a row turns -- `engine.set_msaa`,
+`engine.set_render_scale`, `engine.set_shadows`, `engine.set_shadow_resolution`,
+`engine.set_lamp_shadow_limit`, `engine.set_anisotropy`, `engine.set_ssao`,
+`engine.set_post` (bloom), `engine.set_volumetric_fog`, `engine.set_ssr`,
+`engine.set_gi`, `engine.set_ray_reflections`, `engine.set_upscaler` -- and `engine.quality` sets them all
 from one level, each overridable, all readable back.
 
 ```aether
@@ -14,7 +14,7 @@ q = engine.quality(e, engine.QUALITY_MEDIUM) {
     quality_bloom(true)
 }
 engine.quality(e, engine.QUALITY_AUTO)       // chosen from the device
-level = engine.engine_quality_level(e)        // QUALITY_CUSTOM after an override
+level = engine.quality_level(e)        // QUALITY_CUSTOM after an override
 ```
 
 Every setter in the block is also a plain call with the preset first
@@ -36,10 +36,10 @@ For Auto, reapply saved overrides after device selection, as
 `examples/options_menu.ae` does in `begin`.
 
 Local reflections have a separate switch from screen-space reflections.
-Use `engine.engine_set_ray_reflections(e, 32.0, 0.38)` to request a reach
+Use `engine.set_ray_reflections(e, 32.0, 0.38)` to request a reach
 and roughness cutoff. `engine.quality_ray_reflections(q, false)` suppresses
 local hits while retaining both values for when the preset allows them
-again. `engine.engine_ray_reflections(e)` reports whether the request is
+again. `engine.ray_reflections(e)` reports whether the request is
 enabled by the preset, GI mode and device.
 
 ## The levels
@@ -59,7 +59,7 @@ enabled by the preset, GI mode and device.
 | Local ray reflections | held off | held off | allowed | allowed |
 | Global illumination, at most | the sky's | the sky's | as asked | as asked |
 
-**HIGH is a new engine.** Its numbers are `engine_new`'s, setting for
+**HIGH is a new engine.** Its numbers are `engine.new`'s, setting for
 setting, so a game that chooses HIGH draws what it drew before: a frame at
 HIGH is the frame with no preset, to the pixel, on both renderers
 (`tests/test_quality.ae`). An engine with no preset reads back HIGH.
@@ -67,8 +67,8 @@ HIGH is the frame with no preset, to the pixel, on both renderers
 **The look stays the scene's.** Occlusion, bloom, volumetric fog, reflections
 and the probes' light are what a scene chooses for how it looks, not only what
 it costs; a level *allows* them or holds them off, and allowing them again
-gives back exactly what the scene asked for. `engine_ssao`, `engine_bloom` and
-`engine_volumetric_fog` read what the scene asked; `engine_gi` reads what is in
+gives back exactly what the scene asked for. `engine.ssao`, `engine.bloom` and
+`engine.volumetric_fog` read what the scene asked; `engine.gi` reads what is in
 force. A level never turns an effect on that the scene did not ask for.
 
 MSAA is made when the engine starts (a menu says "applies on restart"); the
@@ -83,7 +83,7 @@ new size before its shadow pass, the old one let go as the new one is made
 `quality_ray_lamps(q, 2)` independently limits how many clustered lamps
 can trace shadows in one view. All presets retain the unrestricted default
 (-1). Zero leaves direct lighting and any assigned shadow maps intact.
-`engine_set_ray_lamp_limit` and `engine_ray_lamp_limit` also work without
+`engine.set_ray_lamp_limit` and `engine.ray_lamp_limit` also work without
 a preset. The limit does not enable ray tracing or affect the key light.
 
 The options example saves Auto and each override separately. Choose Scene
@@ -95,7 +95,7 @@ Reset returns the overrides to the selected preset.
 ## Auto
 
 `QUALITY_AUTO` chooses from the device once the backend is up
-(`engine_quality_device`, by `quality_for_device(software, kind, megabytes)`):
+(`engine.quality_device`, by `quality_for_device(software, kind, megabytes)`):
 
 - a software rasterizer (lavapipe, llvmpipe, SwiftShader), or a GPU with less
   than 1.5 GB of its own memory: LOW;
@@ -117,17 +117,17 @@ A settings menu's display rows sit beside the preset, each applied live:
 ```aether
 n = platform.monitor_mode_count()                 // the primary monitor's modes (#1460)
 w, h, hz = platform.monitor_mode(k)               // one: a size and a refresh
-engine.engine_set_window_mode(e, platform.WINDOW_EXCLUSIVE)   // or WINDOWED, BORDERLESS (#1277)
-engine.engine_set_window_size(e, w, h)            // the window, or the exclusive mode
-engine.engine_set_refresh(e, hz)                  // an exclusive mode's hertz, 0 the desktop's
-engine.engine_set_present(e, 0)                   // vsync: 0 FIFO, 1 mailbox, 2 immediate (#1274)
-engine.engine_set_frame_cap(e, 60)                // frames a second at most, 0 none (#1459)
+engine.set_window_mode(e, platform.WINDOW_EXCLUSIVE)   // or WINDOWED, BORDERLESS (#1277)
+engine.set_window_size(e, w, h)            // the window, or the exclusive mode
+engine.set_refresh(e, hz)                  // an exclusive mode's hertz, 0 the desktop's
+engine.set_present(e, 0)                   // vsync: 0 FIFO, 1 mailbox, 2 immediate (#1274)
+engine.set_frame_cap(e, 60)                // frames a second at most, 0 none (#1459)
 ```
 
 The modes are GLFW's, kept to the desktop's colour depth, smallest first. In
-a window, `engine_set_window_size` resizes it and the frame follows at the
+a window, `engine.set_window_size` resizes it and the frame follows at the
 next frame; held exclusively, the display takes that mode at
-`engine_set_refresh`'s hertz; borderless, the size waits for the window's
+`engine.set_refresh`'s hertz; borderless, the size waits for the window's
 return. `tests/test_display_modes.ae` lists the modes (148 on the machine it
 was written on, the desktop's 1920x1080 at 144 Hz among them) and resizes a
 running window from 320x240 to 400x300, its framebuffer with it. It does not

@@ -116,7 +116,7 @@ animlod.enter_character(bank, stood, 0.37, core.vec3(0.0, 0.0, WALK), STEP, 0.3)
 k = 0
 while k < 60 {
     character.move(stood, core.vec3(0.0, 0.0, WALK), core.vec3(0.0, 0.0, 0.0))
-    engine.engine_update(e, STEP)
+    engine.update(e, STEP)
     k = k + 1
 }
 phase = animlod.leave(bank, character.animator_of(stood))   // the phase the instance goes on from

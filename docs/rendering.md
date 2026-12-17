@@ -16,7 +16,7 @@ The feature list in full, with the reasoning behind each. The [README](../README
   too: `tools/scene_parity.ae` draws `zombie_city` from its seven views,
   `zombie_street` and `street_drive` on both at a fixed tick and compares
   them region by region ([testing.md](testing.md#the-scenes-on-both-renderers)).
-- **The sun by the hour.** `engine_set_time_of_day(hours)` puts the sun where
+- **The sun by the hour.** `engine.set_time_of_day(hours)` puts the sun where
   the hour does and sets the key light, the fog and a sky drawn from the same
   sun -- blue at noon, gold and red at dusk, moonlit at night -- so the sky,
   the clouds and the light agree; the editor has it as a switch and a slider,
@@ -24,7 +24,7 @@ The feature list in full, with the reasoning behind each. The [README](../README
   horizon the key light is the moon, across the sky on the sun's arc, and
   the night is lit and shadowed from above; the sky stays the hour's whatever
   the key light is, with the stars and the moon's disc over it at night
-  (#526). The sun's disc is the sun's size (the one `engine_set_sun_size`
+  (#526). The sun's disc is the sun's size (the one `engine.set_sun_size`
   gives the rays' shadows, else the real 0.53 degrees) and the moon's its
   0.52, each drawn as radiance, not as the sky's shown colour: the light it
   gives over the solid angle it fills, the sun's darkened toward its limb,
@@ -34,7 +34,7 @@ The feature list in full, with the reasoning behind each. The [README](../README
   is never shadowed: under the sun's map, cast up through the ground, it
   had been a night's whole light, and a shadow took a third of it.
 - **Ground that holds up to the horizon (#737).** Scene textures filter
-  across up to 16 texels at a slant (`engine_set_anisotropy`, both
+  across up to 16 texels at a slant (`engine.set_anisotropy`, both
   backends), so ground ahead of a walker stays sharp where one mip blurred
   it: a 1 m checker's detail at a grazing view reads 71.7 at 16 against
   44.6 at 1 (`tests/test_anisotropy.ae`). A material can break up its
@@ -92,7 +92,7 @@ The feature list in full, with the reasoning behind each. The [README](../README
   (`core.light_spot`) is a point light confined to a cone about its
   direction, whole within an inner angle and gone at an outer with a smooth
   fall-off between, which is what a headlight is -- normal mapping, baked per-vertex occlusion and
-  screen-space ambient occlusion from the scene's depth (`engine_set_ssao`,
+  screen-space ambient occlusion from the scene's depth (`engine.set_ssao`,
   both backends), the key light's shadow in four cascades that a moving camera does not
   move ([Shadows](#shadows), both
   backends), volumetric clouds and their shadows, a sky drawn from the sun by
@@ -102,7 +102,7 @@ The feature list in full, with the reasoning behind each. The [README](../README
   MSAA, FXAA and bloom, a colour grade from a strip PNG or a .cube
   ([Colour grading](#colour-grading)). Screen-space reflections on wet
   surfaces on Vulkan.
-- **A wet road, not a mirror.** The reflection (`engine_set_ssr(e, on,
+- **A wet road, not a mirror.** The reflection (`engine.set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
@@ -230,8 +230,8 @@ The feature list in full, with the reasoning behind each. The [README](../README
   order spares it the pixels the ground covers. The ground computes
   the same weather field where the sun's ray meets the layer, so their
   shadows cross the terrain as they drift. One call,
-  `engine_set_clouds(cover, speed)`, on either backend; they drift down the
-  world's wind (`engine_set_wind`) at `speed` times their own pace.
+  `engine.set_clouds(cover, speed)`, on either backend; they drift down the
+  world's wind (`engine.set_wind`) at `speed` times their own pace.
 - **Weather.** `ae3d.weather` puts rain, snow, dust or a storm over any
   scene with one call: `weather_set(w, STORM, 0.8)`. The particles are point
   instances -- a position, a scale, a colour and a phase each, the stream
@@ -239,19 +239,19 @@ The feature list in full, with the reasoning behind each. The [README](../README
   camera, so a hundred thousand drops cost a fraction of a millisecond
   wherever the eye goes; rain is a thin streak falling fast, snow a flake
   swaying down, dust a mote carried by the wind. Each kind sets the fog it
-  brings, the cloud cover, the sky's overcast (`engine_set_sky_overcast`:
+  brings, the cloud cover, the sky's overcast (`engine.set_sky_overcast`:
   the sky pulled toward a flat grey or ochre at its own brightness, which
   the clouds' ambient follows) and dims the sun; a storm adds lightning, the
   key light thrown up for three frames every few seconds at the storm's own
   beat. What the weather takes it gives back when set clear: the scene's
   own fog, clouds and overcast as they stood when the weather came
-  (`engine_clouds`, `engine_sky_overcast` and their colour and drift are
+  (`engine.clouds`, `engine.sky_overcast` and their colour and drift are
   what the engine last set), and the key light's intensity, re-taken by
   `weather_relight` when the scene sets its light under the weather. The
   weather is a behaviour the engine runs; `tests/test_weather` holds the
   counts, the box, the sun, the fog, the sky given back and the lightning
   to their numbers. The editor runs the same module over its viewport
-  through `engine_over`, an engine wrapped around a renderer somebody else
+  through `engine.over`, an engine wrapped around a renderer somebody else
   draws with ([docs/editor.md](editor.md)); the agent channel sets the
   sky a weather brings by hand (`render.set` with `clouds`, `cloud_wind`,
   `overcast`, `overcast_color`) so a frame under it can be held against
@@ -295,7 +295,7 @@ figure into an atlas: the figure seen from eight angles around it by eight
 frames of its walk, posed exactly as the crowd poses it (its gait baked in
 place into a pose bank, one instance at the origin), through a lens narrow
 enough that the picture is near orthographic. Two atlases, read back
-through the engine's capture channel (`engine_set_capture_channel`; no
+through the engine's capture channel (`engine.set_capture_channel`; no
 effect -- post chain, reflections, occlusion -- runs over a channel): the
 figure's **albedo**, before any light, and its **normals** in its own
 frame. A crowd model whose mesh is one upright quad, given the atlases and
@@ -439,7 +439,7 @@ The bloom is a pyramid of the frame's light (Jimenez, "Next Generation
 Post Processing in Call of Duty", 2014), on both backends: from half the
 scene's size, halved down to six levels, each a 13-tap filter of the one
 above; the first takes only the light past the threshold
-(`engine_set_post`'s, in light at the frame's exposure, eased in over a
+(`engine.set_post`'s, in light at the frame's exposure, eased in over a
 knee half its width) and averages its taps by brightness, so one fiery
 pixel does not flicker its glow. Back up, each level is its own and a tent
 of the coarser one's sum, the six averaged at the top: a lamp's halo and
@@ -502,12 +502,12 @@ lighting off keeps the diffuse and loses the reflections.
 
 ### An environment map in place of the sky (#869)
 
-`engine_set_environment(e, "studio.hdr", intensity)` (or `AE3D_ENV=studio.hdr`
+`engine.set_environment(e, "studio.hdr", intensity)` (or `AE3D_ENV=studio.hdr`
 with `AE3D_ENV_INTENSITY=2` on any program) lights the scene from a picture
 instead of the sky model: a product, a model viewer or an interior has no sky,
 and a render is matched against reference lighting. An empty path goes back
 to the sky; a file that does not load leaves the sky (or the map before) in
-place and `engine_environment_error()` says why.
+place and `engine.environment_error()` says why.
 
 The map is an equirectangular (latitude-longitude) Radiance `.hdr` (RGBE, flat
 or run-length, the four mirror orientations of its resolution line) or OpenEXR
@@ -521,8 +521,8 @@ is: the top row is the zenith and the middle column looks along +x. Its light
 is the engine's radiance times `intensity`: 1 is the file's own values, and
 exposure handles the rest.
 
-The map can be turned about up: `engine_set_environment_yaw(e, degrees)` (or
-`AE3D_ENV_YAW=degrees`; `engine_set_environment_look(e, intensity, degrees)` sets
+The map can be turned about up: `engine.set_environment_yaw(e, degrees)` (or
+`AE3D_ENV_YAW=degrees`; `engine.set_environment_look(e, intensity, degrees)` sets
 the scale and the turn together). Yaw is in the sense the camera's yaw turns, so
 a feature of the picture at some azimuth is seen that many degrees on from it, a
 whole turn is no turn, and 0 is the map as placed above. It is one float
@@ -531,7 +531,7 @@ the capture and its filters once (about 1-2 ms on the M6) and does not read the
 file again.
 
 To show the same map behind the scene, use
-`engine.engine_set_environment_backdrop(e, true, 1.0, 0.0)` or set
+`engine.set_environment_backdrop(e, true, 1.0, 0.0)` or set
 `AE3D_ENV_BACKDROP=1`. The last two arguments are a brightness multiplier
 (0 to 64, `AE3D_BACKDROP_GAIN`) and a mip level (0 to 16,
 `AE3D_BACKDROP_MIP`). A larger level softens the background. Both affect
@@ -574,7 +574,7 @@ the program's own, and no ground albedo is laid under the horizon (the map has
 its own ground). The map is held as half floats, so a texel's light is held to
 65504.
 
-The screen's occlusion (`engine_set_ssao`) is found before the scene, from
+The screen's occlusion (`engine.set_ssao`) is found before the scene, from
 the last frame's depth, into an occlusion map: the positions rebuilt with
 this frame's matrices, which is the last frame's geometry moved rigidly by
 the camera's step, so each sample still lands on the image it was drawn in;
@@ -603,14 +603,14 @@ game needs.
 
 ### The probes' light
 
-`engine_set_gi(e, mode)`, or `AE3D_GI=auto|rt|sky|off` on any program, picks
+`engine.set_gi(e, mode)`, or `AE3D_GI=auto|rt|sky|off` on any program, picks
 the light that is not straight from a light (#537): `core.GI_RT`, the
 probes', the sky's light and every bounce of it, traced; `GI_SKY`, the sky's
 light alone, above; `GI_OFF`, none, the direct light only. `GI_AUTO`, the
 default, is the probes on a GPU that offers them and the sky's light
 elsewhere: on OpenGL, on a device without `VK_KHR_ray_query` or without the
 extended storage formats, and on a software rasterizer, which would trace a
-frame's probes in seconds. `engine_gi(e)` says what is in effect.
+frame's probes in seconds. `engine.gi(e)` says what is in effect.
 
 The probes (Majercik et al., "Dynamic Diffuse Global Illumination with
 Ray-Traced Irradiance Fields", 2019) stand in two cascades round the
@@ -726,12 +726,12 @@ probes' light to what reaches it (above). This is Unity's ReflectionProbe
 with box projection, and UE5's box reflection capture:
 
 ```aether
-id = engine.engine_reflection_probe_add(e, core.vec3(0.0, 1.5, 0.0),          // seen from
+id = engine.reflection_probe_add(e, core.vec3(0.0, 1.5, 0.0),          // seen from
                                         core.vec3(-4.0, -0.5, -4.0),           // the box's low corner
                                         core.vec3(3.2, 4.5, 4.0), 0.25)        // its high one, the blend in metres
-engine.engine_reflection_probe_recapture(e, id)                                // after what it sees moved
-engine.engine_reflection_probe_place(e, id, at, low, high, blend)              // moved: captured again
-engine.engine_reflection_probe_remove(e, id)
+engine.reflection_probe_recapture(e, id)                                // after what it sees moved
+engine.reflection_probe_place(e, id, at, low, high, blend)              // moved: captured again
+engine.reflection_probe_remove(e, id)
 ```
 
 ![A mirror floor and a red wall, without and with a probe](images/reflection-probes.png)
@@ -763,15 +763,15 @@ the frame's white was spread over the box by the probe's filtered levels, and
 a car carried with its probe read white (#1539).
 
 A probe that moves with what it is about, the car a race follows, is
-refreshed: `engine_reflection_probe_set_refresh(e, id, faces)` draws
+refreshed: `engine.reflection_probe_set_refresh(e, id, faces)` draws
 `faces` of its six a frame, round robin (Unity's realtime probe, time
 sliced), into six views of its own, and lays all six each frame. Placed
 every frame with the car's position and a box about it,
-`engine_reflection_probe_place` then only moves it, and its faces catch up
+`engine.reflection_probe_place` then only moves it, and its faces catch up
 as they turn. Its point sits inside the car, so its faces would see the car
 from within. `core.model_set_render_layer(m, k)` puts the car's pieces on
 a layer of their own (0 to 31), and
-`engine_reflection_probe_set_hidden_layers(e, id, 1 << k)` leaves that
+`engine.reflection_probe_set_hidden_layers(e, id, 1 << k)` leaves that
 layer out of the probe's faces while the cars beside it stay in. Any
 camera can hide layers the same way (`core.camera_set_hidden_layers`, a
 culling mask with the bits the other way round).
@@ -795,7 +795,7 @@ draw theirs: no grass, no ray tracing, no skinned figures or crowds, no
 model under four texels across (its bounding radius under 0.031 of its
 distance), no screen effects (occlusion, screen reflections, the temporal
 pass, depth of field, motion blur) and so no depth split for them, and no
-shadows unless `engine_reflection_probe_set_shadows(e, id, true)` asks
+shadows unless `engine.reflection_probe_set_shadows(e, id, true)` asks
 for the maps. Drawn with everything, a face cost Paddock's race 2.3 ms,
 near the window's own frame at 1080p; with the grass and rays left out,
 2.15 ms, 1.9 of it the opaque draws. The faces are drawn before the window's frame
@@ -832,7 +832,7 @@ matrix's top three rows (`prevBoneRows`), so both palettes fit the vertex
 stage's uniform budget, which two whole ones were over; on Vulkan the
 draw's block is 13,056 bytes, inside the 16,384 every device gives.
 Without it, a limb that swung 20 cm in a frame read as still, and the
-temporal pass smeared it into a ghost of where it had been. Capture channel 3 (`engine_set_capture_channel(e, 3)`,
+temporal pass smeared it into a ghost of where it had been. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
 `AE3D_CAPTURE=3`) draws the vector in pixels, a hundred either way across
 the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
@@ -840,7 +840,7 @@ is the resolved target, which is what an upscaler is handed (#324).
 
 ### Render scale
 
-`engine_set_render_scale(e, scale)` (0.25..1; `AE3D_RENDER_SCALE=50` for
+`engine.set_render_scale(e, scale)` (0.25..1; `AE3D_RENDER_SCALE=50` for
 half) draws the scene at that fraction of the window's size: on both
 backends the scene's own targets -- its colour, depth and motion vectors,
 and the camera depth, the reflection and the temporal textures over them
@@ -855,7 +855,7 @@ the spatial upscaler below.
 
 ### The spatial upscaler
 
-`engine_set_upscaler(e, UPSCALER_SPATIAL, sharpness)`, or `AE3D_UPSCALER=1`
+`engine.set_upscaler(e, UPSCALER_SPATIAL, sharpness)`, or `AE3D_UPSCALER=1`
 with `AE3D_UPSCALE_SHARPNESS=50` (hundredths), chooses how a scene drawn below
 the window's size is made the window's. `UPSCALER_BILINEAR` (the default) is
 the composite's bilinear sampling, as the render scale above always was, and it
@@ -921,7 +921,7 @@ bright edge), each with negative controls.
 
 ### Depth of field
 
-`engine_set_depth_of_field(e, on, focus, aperture, max_radius)`, or
+`engine.set_depth_of_field(e, on, focus, aperture, max_radius)`, or
 `AE3D_DOF=1` with `AE3D_DOF_FOCUS`, `AE3D_DOF_APERTURE` and `AE3D_DOF_MAX`
 (#870, #823 item 4). Off by default, and off the frame is what it was, byte
 for byte. `focus` is the distance (the scene's units, from the lens along its
@@ -937,7 +937,7 @@ component beside the bloom and TAA: `depth of field`, `dof focus distance`
 1080-line frame). They are the engine's own fields, so the editor's Scene
 panel, `component.get` and `component.set` over the agent channel, a save
 game and the scene file all carry them, and a program calling
-`engine_set_depth_of_field` and the panel edit one value. A component or scene
+`engine.set_depth_of_field` and the panel edit one value. A component or scene
 file writes only what differs from the defaults (off, 10, 12, 16), so every
 earlier file loads with it off. The upscaler and the render scale are the
 device's, not the scene's, and are not on the component.
@@ -987,7 +987,7 @@ sample, 1.4% at 4x (the depth at silhouettes differs by a sample).
 
 ### Motion blur
 
-`engine_set_motion_blur(e, on, shutter, max_px, samples)`, or
+`engine.set_motion_blur(e, on, shutter, max_px, samples)`, or
 `AE3D_MOTION_BLUR=1` with `AE3D_MOTION_BLUR_SHUTTER`, `AE3D_MOTION_BLUR_MAX`
 and `AE3D_MOTION_BLUR_SAMPLES` (#1273), on Vulkan. Off by default, and off the
 frame is what it was, byte for byte. What moves across the frame streaks along
@@ -997,7 +997,7 @@ from the motion vectors the scene pass already writes for the temporal pass.
 - **`shutter`** is the share of the frame the shutter is open: 0.5 (the
   default) is a film camera's 180 degrees, 1 the whole frame. The streak is
   the frame's motion times it, so it shortens as the frame rate climbs, as a
-  camera's does. `engine_set_motion_blur_time(e, seconds)` (or
+  camera's does. `engine.set_motion_blur_time(e, seconds)` (or
   `AE3D_MOTION_BLUR_TIME`) opens the shutter for a fixed time instead: a
   streak is the thing's speed times `seconds`, as UE scales its motion blur to
   a target frame rate, so the streaks are as long at 144 frames a second as at
@@ -1083,8 +1083,8 @@ byte, as is the frame after it is turned off.
 
 ### Ray-traced shadows
 
-`engine_set_ray_shadows(e, on)`, or `AE3D_RAYS=1`, on Vulkan where the
-device has `VK_KHR_ray_query` (`engine_ray_query(e)` says): a ray from
+`engine.set_ray_shadows(e, on)`, or `AE3D_RAYS=1`, on Vulkan where the
+device has `VK_KHR_ray_query` (`engine.ray_query(e)` says): a ray from
 every lit surface toward the sun through the scene's acceleration
 structure, in the shadow map's place for the static scene. Every static
 mesh gets a bottom-level structure at upload, from the same vertex and
@@ -1170,7 +1170,7 @@ so a shadow ray crosses hundreds of overlapping structures, a density no
 game scene has -- and 20,000 at a 28 m near band stays at 110.
 
 A skinned figure -- a player, anything drawn by its own skeleton -- is
-posed into the rays each frame (`engine_set_ray_skinned(e, n)`, 32 by
+posed into the rays each frame (`engine.set_ray_skinned(e, n)`, 32 by
 default, 0 leaves them to the map): the nearest within the shadow
 distance, each skinned on the device by a compute pass
 (`skin_vk.comp`, a thread a vertex) from its bind pose and the palette
@@ -1198,7 +1198,7 @@ not drawn: the device's frame is 2.28 ms, against 2.29 ms with them left to
 the map (`AE3D_RAY_SKINNED=0`), their shadows now the rays' like the
 street's.
 
-The sun has a size: `engine_set_sun_size(e, degrees)`, the angle its
+The sun has a size: `engine.set_sun_size(e, degrees)`, the angle its
 disc subtends (`AE3D_SUN_SIZE=n` in tenths of a degree; the real sun is
 about half a degree, and zero, the default, is a point sun and a hard
 edge). The sky draws its disc that size, the real sun's where none is set. With a size, a lit pixel traces four rays into the cone the disc
@@ -1227,8 +1227,8 @@ holds the folded frame to the same half-lit edge as four rays
 (`renderer_sun_rays` says which is in force); `AE3D_RAY_DUMP` writes it as
 `ray_soft_taa.png`.
 
-Occlusion by ray: `engine_set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
-with the rays and the occlusion (`engine_set_ssao`) both on. The scene
+Occlusion by ray: `engine.set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
+with the rays and the occlusion (`engine.set_ssao`) both on. The scene
 shader traces four cosine-weighted rays into the hemisphere over every
 lit pixel, each stopped at the occlusion's reach, on the same turned
 spiral as the sun's taps, and darkens the sky's light by the share that
@@ -1253,7 +1253,7 @@ where available and otherwise contributes unshadowed light. On the map path each
 holds has a cube of maps of its own ([The lamps' own
 shadows](#the-lamps-own-shadows)); by ray, each selected
 point light that reaches a pixel casts one ray from the surface to a spot
-on the lamp's face (`engine_set_lamp_size`, the face's width in metres,
+on the lamp's face (`engine.set_lamp_size`, the face's width in metres,
 twelve centimetres unless set), stopped sixty centimetres short of the
 light so the fitting it hangs from -- the head, the arm -- does not
 shadow the whole street with a grain. The spot turns by the golden angle
@@ -1265,7 +1265,7 @@ goes from 598 with the ball casting nothing to 403, on the map path and by
 ray alike, and the ground under the lamp stays lit on both. The city runs with the
 rays on where the device traces, a light under every lamp head its tiles
 place (twenty-one lamps; the nearest fifteen light a frame), the wet road's
-reflection (`engine_set_ssr`), the occlusion by ray and the temporal pass:
+reflection (`engine.set_ssr`), the occlusion by ray and the temporal pass:
 400 figures 139 fps, 20,000 at a 28 m near band 54 (113 with the map alone,
 `AE3D_RAYS=0`).
 
@@ -1308,8 +1308,8 @@ What is left for the rays to do next: reflections by ray (#323).
 
 ### DLSS
 
-NVIDIA's DLSS, through Streamline, on Vulkan: `engine_set_dlss(e, mode)`
-before `engine_run`, or `AE3D_DLSS=n` (1 performance, 2 balanced, 3
+NVIDIA's DLSS, through Streamline, on Vulkan: `engine.set_dlss(e, mode)`
+before `engine.run`, or `AE3D_DLSS=n` (1 performance, 2 balanced, 3
 quality, 4 ultra performance, 6 DLAA; ultra quality is not offered by the
 current DLSS). The scene is drawn at the render size the mode wants --
 the render scale above, with the scene's textures sampled a mip finer by
@@ -1350,7 +1350,7 @@ by its pixels gains by the render scale.
 
 ### Temporal anti-aliasing
 
-`engine_set_taa(e, on)`, or `AE3D_TAA=1`. The projection is nudged a
+`engine.set_taa(e, on)`, or `AE3D_TAA=1`. The projection is nudged a
 fraction of a pixel each frame (a Halton sequence over eight frames), so
 over frames every pixel sees its surface at eight points within itself,
 and a temporal pass folds each frame into a history: each pixel's motion
@@ -1372,7 +1372,7 @@ is a small blur the next frame's adds to. Panning a grid of cubes at 3.6
 and 9 m/s, the frame kept 0.974 of the same view held still with the
 bilinear read and 0.986 and 0.984 with the cubic (`tests/test_taa_detail.ae`).
 Held still, the jitter itself keeps 0.94 of the plain frame's detail:
-`engine_set_taa_sharpness(e, s)` (0, the default, to 1; `AE3D_TAA_SHARPNESS`
+`engine.set_taa_sharpness(e, s)` (0, the default, to 1; `AE3D_TAA_SHARPNESS`
 in hundredths) gives it back with the spatial upscaler's sharpen (RCAS)
 after the temporal pass at the frame's own size, as FSR 2 and DLSS sharpen
 theirs; at 0.5 the still frame has 1.13 of the plain frame's detail. What
@@ -1385,7 +1385,7 @@ sharpness stands. Vulkan.
 A scene lit for a noon sun and a street lit by lamps want different
 exposures, and a figure stepping into a headlight beam wants less than the
 street behind it: tuning each scene's lights to one exposure is tuning the
-next scene all over again (#378). With `engine_set_eye_adaptation(e, true)`
+next scene all over again (#378). With `engine.set_eye_adaptation(e, true)`
 (`AE3D_EYE=1` for any program) the renderer measures what it drew and the
 frame's exposure is steered from it, the way an eye adapts:
 
@@ -1412,7 +1412,7 @@ frame's exposure is steered from it, the way an eye adapts:
 What the meter weighs is the whole frame alike unless told otherwise, the
 way a camera's average meter reads (#1482). A sunlit garage floor filling a
 car's orbit view sets the exposure then, and the car in the shade at the
-middle sits three or four stops under. `engine_set_eye_metering(e, mode,
+middle sits three or four stops under. `engine.set_eye_metering(e, mode,
 x, y, radius)` weighs the frame about (x, y), across and down it from its
 top left in 0..1, with `radius` in frame heights:
 
@@ -1425,7 +1425,7 @@ top left in 0..1, with `radius` in frame heights:
 The mean and the near-white share are both of the weighted frame, so a
 bright surround neither darkens the subject through the mean nor through
 its white. The controller still takes the frame only part of the way to
-the key (0.3); `engine_set_eye_strength(e, 1.0)` puts what the meter reads
+the key (0.3); `engine.set_eye_strength(e, 1.0)` puts what the meter reads
 at the key, as a camera's spot meter puts its subject at mid-grey. A frame
 of floor at 0.9 round a car at 0.02, by numbers: the average reads 0.84
 with 93% near white, the spot on the car 0.02 with none, the
@@ -1436,7 +1436,7 @@ meter; on a spot over the box at full strength the box settles at the key
 
 A scene lit by physical light needs an exposure as a camera does: a night
 street under its lamps is stops darker than a noon square.
-`engine_set_exposure(e, stops)` (the Rendering component's `exposure`,
+`engine.set_exposure(e, stops)` (the Rendering component's `exposure`,
 saved with the scene) draws the frame at 2 to that, and with the
 adaptation on moves the key it settles toward and its range by as much.
 The zombie street is shown 1.5 stops up.
@@ -1465,7 +1465,7 @@ exposure keeps it and a test's pixels do not move under it
 
 ### Volumetric fog
 
-`engine_set_volumetric_fog(e, density, falloff, base, reach, anisotropy,
+`engine.set_volumetric_fog(e, density, falloff, base, reach, anisotropy,
 albedo)` fills the air between the eye and the scene with a participating
 medium, on Vulkan (#915). The sun comes through a gap between buildings as a
 shaft, a wall's shadow falls through the air, and a street lamp glows in the
@@ -1483,7 +1483,7 @@ light like any other and the frame's one exposure and curve apply to it.
   `reach` metres, its slices spread in log depth from 0.5 m. There are three
   compute passes:
   - **Light:** each cell takes the sun through the shadow cascades, the sky's
-    light (the colour of `engine_set_fog`) and the 16 lamps nearest the eye
+    light (the colour of `engine.set_fog`) and the 16 lamps nearest the eye
     that reach the view, with the lit shader's own attenuation, cut at each
     lamp's reach.
   - **Integrate:** each column is integrated front to back, conserving energy
@@ -1516,15 +1516,15 @@ image tool, and cut the strip back out. On both renderers (#1118):
 - `grade.write_strip(grade.neutral(32), "neutral.png")` writes the neutral
   strip: 1024 by 32, thirty-two squares side by side. Blue rises from square
   to square, red rises to the right inside each square and green rises down.
-- `engine_load_grade(e, path)` reads a strip PNG of any size n (n² wide by n
+- `engine.load_grade(e, path)` reads a strip PNG of any size n (n² wide by n
   high, n from 2 to 64) or an Adobe/Resolve `.cube` file (`LUT_3D_SIZE`, a
   domain of 0 to 1). It returns a handle, or 0 after printing why.
-  `engine_add_grade(e, table)` takes a table a program made with
+  `engine.add_grade(e, table)` takes a table a program made with
   `ae3d.grade` instead.
-- `engine_set_grade(e, a, b, t)` grades the frame by `a`, `t` of the way (0
+- `engine.set_grade(e, a, b, t)` grades the frame by `a`, `t` of the way (0
   to 1) toward `b`. A day's look moves with `t` over the hour, from dawn's
   grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
-  `engine_free_grade` lets one go.
+  `engine.free_grade` lets one go.
 
 The table is a 3D texture read trilinearly in the composite. The lookup
 happens on the colour the pixel shows: after the exposure, ACES and the sRGB
@@ -1550,7 +1550,7 @@ soft disc for a texture, drawn this way.
 ### Text in the world
 
 Name tags, damage numbers, signs and labels are asked for the way the HUD's
-text is, every frame, from the HUD (`engine_hud(e)`), with a place in the scene
+text is, every frame, from the HUD (`engine.hud(e)`), with a place in the scene
 instead of a place on the screen (#871):
 
 ```
@@ -2131,8 +2131,8 @@ a racing line. A decal is a box in the world (`ae3d.decals`):
   `surface * mix(1, picture, alpha)`, as a stain, wet earth, oil or tyre
   rubber, so the grain and stripes under it still show and a white
   picture changes nothing (#1454).
-- `engine_add_decal(e, d)` lays it, over the decals added before it;
-  `engine_remove_decal` takes it off. The decal stays the caller's, and a
+- `engine.add_decal(e, d)` lays it, over the decals added before it;
+  `engine.remove_decal` takes it off. The decal stays the caller's, and a
   change to it shows from the next frame.
 
 Decals are clustered as id's Doom (2016) has them, not drawn as geometry:
@@ -2297,11 +2297,11 @@ rasteriser, whose timings describe nothing.
 
 ### Rain on the surfaces
 
-`engine_set_wetness(e, amount)` is rain on the scene: every surface that
+`engine.set_wetness(e, amount)` is rain on the scene: every surface that
 faces up goes darker (its pores filled), smoother, and a mirror at a
 grazing angle, so the lamps smear down a wet road; walls, which water
 runs off, hardly change. The weather sets it with the rain and the storm
-and takes it back with the clear; set before `engine_run`, it is kept
+and takes it back with the clear; set before `engine.run`, it is kept
 until the renderer is up.
 
 How each surface takes the water is its porosity (#1376;
@@ -2314,13 +2314,13 @@ water in: the albedo darkened toward a fifth, the roughness eased to 0.6
 of itself, no film and no mirror. Between, a share of each. Wet grass is
 then darker and matte beside a shining track (`tests/test_porosity.ae`).
 The scene file keeps `porosity`. The screen's reflection on the wet road
-(`engine_set_ssr`) still mirrors every pixel at the road's height; it
+(`engine.set_ssr`) still mirrors every pixel at the road's height; it
 following the surface's film is #1376's second part.
 
 ### The camera
 
 **It keeps out of the scene** (#470). The camera the engine flies by the
-input (`engine_set_camera_input`, on by default) is a sphere around the eye,
+input (`engine.set_camera_input`, on by default) is a sphere around the eye,
 0.2 m unless the near plane's corners reach further (they widen it), that
 the scene's static geometry keeps out. A move is swept and slid the way the
 character controller walks -- Box3D's mover in aephysics: the sphere cast
@@ -2331,9 +2331,9 @@ stops in a corner a radius from both faces, and does not pass through a
 0.5 m wall at 200 m/s, three metres a frame. It never goes under the
 ground: a move is held to a radius over the lowest surface of the static
 world as it is swept, so past the ground's edge the eye cannot drop below
-the street and look up at it. `engine_set_camera_collision(e, false)`
+the street and look up at it. `engine.set_camera_collision(e, false)`
 turns it off; the editor flies its own camera, which passes through
-everything, over `engine_over`, which starts with it off.
+everything, over `engine.over`, which starts with it off.
 
 What it collides with is `ae3d.viewpoint`'s. With physics attached
 (`physics.attach` lends its world), the physics world's static bodies --
@@ -2348,13 +2348,13 @@ way round let the eye into the hollow building behind it), at its own
 transform or each instance's. The scene is read once a frame the camera
 moves, a couple of milliseconds the first time for a street of 1,500
 models and then only what moved; a model's collision mesh is built the
-first time the eye comes near it (`engine_camera_prepare` builds a large
+first time the eye comes near it (`engine.camera_prepare` builds a large
 one as the scene loads instead), and its body is let go when the eye has
 been away for a while, so a city streamed around the camera never fills
 the world. A move through the street costs 0.15 ms on average.
 
 A camera a script places each frame -- `street_drive`'s chase camera --
-asks `engine_camera_boom(e, pivot, wanted)`: the sphere cast from over
+asks `engine.camera_boom(e, pivot, wanted)`: the sphere cast from over
 what it follows toward where it wants to be, so a wall that comes between
 them brings the camera in front of the wall rather than through it.
 With physics the boom meets what moves too, a parked car or a crate, as
@@ -2362,8 +2362,8 @@ UE's spring arm probes its camera channel against pawns and vehicles. A
 chase camera that follows a body asks `physics.camera_boom(e, pivot,
 wanted, followed)`, which goes past the followed object's own bodies (its
 Rigidbody, or the bones of a ragdoll that stands for it), so it does not
-stop inside the car it chases (#1348). `engine_camera_boom_past` takes the
-bodies to go past as a list. The fly camera (`engine_camera_move`) still
+stop inside the car it chases (#1348). `engine.camera_boom_past` takes the
+bodies to go past as a list. The fly camera (`engine.camera_move`) still
 meets the static bodies alone.
 
 `tests/test_camera_collision` flies the camera by injected keys into a
@@ -2380,14 +2380,14 @@ point, with a ray's crossings for whether it is inside anything: thousands
 of frames through `zombie_street` and `zombie_city`, up to 20 m/s, come
 no nearer anything than 0.205 m, never inside, never under the ground.
 
-**It frames what it is shown** (#471). `engine_frame(e, models, share,
+**It frames what it is shown** (#471). `engine.frame(e, models, share,
 yaw, pitch)` puts the camera where the models -- every vertex where it is
 drawn: through its transform, its skin's pose, each instance, a crowd's
 figures at their phases -- fill `share` of the frame's height seen along
 yaw and pitch, centred, further back where they would be wider than the
 frame, never inside the sphere about them, with the near plane at half the
 nearest point's depth and the far at four times the furthest's.
-`engine_frame_bounds` frames a box, and `engine_frame_points` points a
+`engine.frame_bounds` frames a box, and `engine.frame_points` points a
 program gathered (`viewpoint.points_add_*`), eased over a time so a
 framing that follows something moving does not cut. `gltf_viewer` frames
 whatever file it is given over its whole clip; `gltf_crowd` frames its
@@ -2443,7 +2443,7 @@ the engine read its input every update: the left mouse button dragged (after
 wheel, and the arrow keys (90 degrees a second; `orbit_bind_zoom_keys` binds
 two keys to zoom). A menu that blocks the input moves nothing.
 Attached to the engine's own camera it switches the fly controls off
-(`engine_set_camera_input`); `orbit_set_active(o, false)` stands it down so
+(`engine.set_camera_input`); `orbit_set_active(o, false)` stands it down so
 that something else has the camera.
 
 **`ae3d.campath`** flies a camera along keys. A key is a time, a position,
@@ -2473,7 +2473,7 @@ reasoning.
 
 **A view follows a path** by being drawn from a camera a path is attached to:
 `campath.attach(e, p, view_cam)` with the view's own camera
-(`core.camera_new`), and `engine_view_render(e, view, view_cam)` in a late
+(`core.camera_new`), and `engine.view_render(e, view, view_cam)` in a late
 update. `examples/camera_rig.ae` flies the engine's camera along a path and
 switches to an orbit with the 1 and 2 keys; `tests/test_camera_path.ae`
 holds the frames of both on Vulkan and OpenGL, and a view's, to a camera
@@ -2636,7 +2636,7 @@ far = gltf.load("tree_far.glb")
 core.model_add_instance_lod_model(trees, gltf.primitive(far, 0), 70.0)
 gltf.scene_destroy(far)
 
-engine.engine_add_model(e, trees)
+engine.add_model(e, trees)
 ```
 
 A tree loaded from glTF is a model a primitive (its branches, its leaf
@@ -2785,7 +2785,7 @@ the model's). With the last such model it lets the texture go
 model whose geometry changed is uploaded again with the texture it had. A
 world streamed past therefore keeps only the textures its near cells draw
 with. Only what the renderer read from a path is its own to let go: an id
-set with no path, such as a view's picture (`engine_view_texture`), stays
+set with no path, such as a view's picture (`engine.view_texture`), stays
 as it was set. `tests/test_texture_release.ae` holds this on both
 renderers.
 
@@ -2796,7 +2796,7 @@ kept the deleted id. Vulkan never let a texture go.
 
 ### What a frame's draw count is
 
-The draw count (`backend_draw_calls`, `engine_draw_calls`, `frame.stats`' draw
+The draw count (`backend_draw_calls`, `engine.draw_calls`, `frame.stats`' draw
 calls, the `draw_calls` a `*.budget.json` holds) is the scene's draws: each
 draw of scene geometry, on either renderer. That is the models' draws (the
 opaque and transparent passes, the depth prepass, a crowd's), the shadow
@@ -2828,8 +2828,8 @@ of its own.
 the frame shows at a pixel: the model drawn there (its `id`), which of its
 instances, the depth the scene wrote and the world point, as a `core.Pick`
 (`hit` false for the sky and anything nothing is drawn at). The engine's
-forms are `engine_pick` (an extra frame), and `engine_pick_ask` before a draw
-with `engine_pick_read` in a behaviour's `late_update` after it, which is how
+forms are `engine.pick` (an extra frame), and `engine.pick_ask` before a draw
+with `engine.pick_read` in a behaviour's `late_update` after it, which is how
 a loop that picks as the pointer moves costs no more than the pick pass.
 `backend_pick_ask` and `backend_pick_read` are the same on a backend, and one
 frame answers for as many as sixteen pixels. The editor selects by it, and
@@ -2837,7 +2837,7 @@ the agent channel's `frame.pixel` carries it as `pick` (docs/agent.md).
 
 What space the pixel is in:
 - **The engine's forms take a window point**, the cursor's space, so
-  `engine_mouse_x` and `engine_mouse_y` go in as they are. The engine takes
+  `engine.mouse_x` and `engine.mouse_y` go in as they are. The engine takes
   the point to the frame's pixel. On a display that scales (a Retina Mac)
   that pixel is twice the point; the render scale is the backend's to
   apply.
@@ -2848,10 +2848,10 @@ Before 2026-11-23 a point was passed through as a pixel, and on a Retina
 Mac every pick read a spot halfway to the frame's top left corner.
 
 **Reading without waiting.** Read in the frame that asked (in its
-`late_update`, or `engine_pick`), a pick waits for the device to finish
+`late_update`, or `engine.pick`), a pick waits for the device to finish
 that frame, a whole frame's work with the program stopped. A game that
 picks as the pointer moves instead asks, then reads on the first frame
-`engine_pick_ready(e, k)` is true: on Vulkan, two frames later, once a
+`engine.pick_ready(e, k)` is true: on Vulkan, two frames later, once a
 later frame's start has waited for the answering one; on OpenGL, the next
 frame. Read when ready, a pick costs no more than a frame with none
 (1.70-1.77 ms against 2.8-3.0 ms read at once, in a light scene; in a
@@ -2891,10 +2891,10 @@ temporal pass on it is within half a pixel of the surface.
 A view is a camera drawn into a texture of its own, at a size of its own,
 before the frame that shows it: `core.backend_view_new(backend, w, h)`, then
 each frame `backend_view_render(backend, view, camera, light)` (the engine's:
-`engine_view_new`, `engine_view_render(e, view, camera)`). A material shows it
-(`engine_view_show`, `core.material_set_texture_id(material,
+`engine.view_new`, `engine.view_render(e, view, camera)`). A material shows it
+(`engine.view_show`, `core.material_set_texture_id(material,
 backend_view_texture(...))`) as paint: a monitor, a portal, a minimap on a
-wall. A mirror shows it as its own light instead (`engine_view_show_light`,
+wall. A mirror shows it as its own light instead (`engine.view_show_light`,
 `core.model_show_light(model, backend_view_light(...))`, #1546). Its
 material emits the view's light as the view's scene pass left it, linear,
 before the view's exposure and tonemap, and its own colour is black. So the
@@ -2903,7 +2903,7 @@ reach it once, as they reach the scene. Shown as paint, the same view read
 94 of 255 in a quad turned to the sun and 30 in one turned away, against the
 picture's 129; shown as light, both read 128 (test_engine_view). A mirror's
 picture is its camera's flipped left to right, which the model's UVs give.
-The view's light is Vulkan's; OpenGL keeps none and `engine_view_show_light`
+The view's light is Vulkan's; OpenGL keeps none and `engine.view_show_light`
 returns false there. `backend_view_blit(backend, view, x, y, w, h)` draws it into a rectangle
 of the window's frame instead, over the scene and under the overlay, asked
 every frame it is wanted as the HUD's rectangles are: picture-in-picture, a
@@ -3020,7 +3020,7 @@ fractions of a texel whenever the camera moved, so every edge crawled, and
 past its distance there were no shadows at all.
 
 - **The splits.** The view is cut in depth into four slices, out to the
-  shadow distance (`engine_set_shadow_distance`), or as far as the scene
+  shadow distance (`engine.set_shadow_distance`), or as far as the scene
   reaches when none is set. The cuts are 95% logarithmic and 5% uniform,
   and the logarithmic cut runs from a metre out rather than from the
   camera's near plane, so the near slice is a few metres deep on any
@@ -3105,7 +3105,7 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
 - **Which lamps cast.** A light that should never cast -- a window's glow, a
   fill -- says so: `core.light_set_shadows(l, false)`, kept in the scene
   file as `"shadows": false`. It is lit as before and gives its slot to the
-  next lamp. `engine.engine_set_lamp_shadow_limit(e, n)` keeps the nearest
+  next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the nearest
   `n` (at most ten), for a scene of many small lamps whose faces cost more
   than their shadows give.
 - **Two layers.** A face's static casters -- plain models, whose world

@@ -47,6 +47,14 @@ compiler, its standard library, or aether-ui gets an issue on the corresponding
 `aether-lang-dev` repository with a minimal reproduction, and is worked around
 here only in a way that is defensible on its own merits.
 
+## Calling the engine
+
+Use Aether's short names in code, examples, diagnostics and documentation.
+Write `engine.camera(engine.of(go))`, `engine.new()` and `engine.run(e)`.
+The module name already identifies the owner of each operation. The compiler
+resolves these calls to the existing exports, so older projects keep working.
+To migrate a file, run `ae fmt --short-names path/to/game.ae` and review the diff.
+
 ## Adding a module
 
 A module is `src/ae3d/<name>/module.ae` with an `exports (...)` list. Note that a

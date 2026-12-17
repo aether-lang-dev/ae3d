@@ -12,8 +12,8 @@ A character walks on whatever the physics world has under it. Without `physics.a
 
 <!-- example: examples/docs/first_walk.ae#world -->
 ```aether
-e = engine.engine_new()
-engine.engine_set_fixed_step(e, STEP)
+e = engine.new()
+engine.set_fixed_step(e, STEP)
 physics.attach(e)
 floor = engine.object(e, "Floor", null)
 behaviour.object_set_position(floor, core.vec3(0.0, 0.0 - 0.5, 0.0))
@@ -68,7 +68,7 @@ walked = steps(e, hero, m, 240, core.vec3(0.0, 0.0, 1.2), still)    // 4 s ahead
 went = core.v3_len(core.v3_sub(behaviour.object_position(o), from))
 ```
 
-`steps` calls `character.move(hero, velocity, facing)` and `engine.engine_update(e, STEP)` once a frame. The mover's springs bring the figure up to speed (from standing, through the start take), the graph picks the gaits' weights from the real velocity, and the feet lock where each take plants them.
+`steps` calls `character.move(hero, velocity, facing)` and `engine.update(e, STEP)` once a frame. The mover's springs bring the figure up to speed (from standing, through the start take), the graph picks the gaits' weights from the real velocity, and the feet lock where each take plants them.
 
 <!-- example: examples/docs/first_walk.ae#turn -->
 ```aether
@@ -112,7 +112,7 @@ character.character_free(hero)
 character.gaits_free(gaits)
 physics.physics_free(physics.of(e))
 figure.figures_free(e)
-engine.engine_free(e)
+engine.free(e)
 ```
 
 A character is freed before the gaits it was made on; `gaits_free` lets go of the shared takes once their last character is freed.

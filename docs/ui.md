@@ -152,7 +152,7 @@ there, and a line between their values cuts across the bend. Of the
 import ae3d.hud
 
 // in a script's update, every frame
-hud = engine.engine_hud(e)
+hud = engine.hud(e)
 hud.rect(hud, 20.0, 660.0, 280.0 * health, 22.0, hud.rgba(0.2, 0.8, 0.15, 0.95))
 hud.text(hud, 20.0, 16.0, 26.0, "${fps} fps", hud.rgba(1.0, 1.0, 1.0, 1.0))
 hud.text_outlined(hud, 312.0, 654.0, 26.0, "${points}", white, black, 1.5)
@@ -194,11 +194,11 @@ what its scripts drew last. The menus and late updates drawn over it go
 each frame, so nothing piles up. Before 2026-11-23 the overlay was cleared
 after every draw, so a held frame showed no HUD, and the agent's
 `snapshot` of a paused scene had none (`test_hud_hold`). `hud.mark`,
-`hud.back_to` and `hud.drop_before` are the keeping and the letting go. `engine_over` -- the editor's engine over its own
+`hud.back_to` and `hud.drop_before` are the keeping and the letting go. `engine.over` -- the editor's engine over its own
 renderer -- makes one too. It is cleared at the start of each
-`engine_update`, so the owner's renders between two updates draw what the
+`engine.update`, so the owner's renders between two updates draw what the
 first asked for. It reaches the renderer once the owner calls
-`engine_show_overlay`, which the editor does for its viewport's engine
+`engine.show_overlay`, which the editor does for its viewport's engine
 (#460), so a HUD script can be seen and tuned there. A second engine over
 the same renderer (a play mode's client) keeps its overlay to itself.
 `tests/test_overlay` checks this path on both renderers.
@@ -266,7 +266,7 @@ when the display is denser (#459). The engine tells the overlay the
 screen it is drawn over at the start of every frame (`hud.set_screen`):
 its size in pixels and the UI's scale. The scale is the window's content
 scale (2 on a display of twice the density, set by the system), unless the
-program sets one (`engine_set_ui_scale`, or `AE3D_UI_SCALE`).
+program sets one (`engine.set_ui_scale`, or `AE3D_UI_SCALE`).
 
 - **Anchors.** `hud.place(o, anchor, dx, dy, w, h)` gives the top-left, in
   whole pixels, of a box of `w` x `h` points at one of nine anchors, offset
@@ -326,7 +326,7 @@ and 400 x 240 (scale 1.5):
 frame (#484): a pause menu, settings, a lobby. A menu holds widgets laid
 out like any overlay box (anchor, offset and size in points): buttons,
 toggles, sliders, text fields and labels, optionally on a panel. Menus are
-pushed onto the engine's stack (`engine_menus(e)`). The top menu takes the
+pushed onto the engine's stack (`engine.menus(e)`). The top menu takes the
 input and the ones below are drawn under a veil. The engine processes the
 stack after polling the input and before the updates, so a widget
 activated this frame reads as activated in every script that frame. It
@@ -372,7 +372,7 @@ the same, so a menu written for the game works unchanged in its viewport.
   brass = menu.theme_default()
   brass.panel = hud.rgba(0.2, 0.15, 0.1, 0.9)
   brass.accent = hud.rgba(0.85, 0.65, 0.3, 1.0)
-  menu.set_theme(engine.engine_menus(e), brass)
+  menu.set_theme(engine.menus(e), brass)
   ```
 
 - **Taller than the screen.** A menu that does not fit the screen (more

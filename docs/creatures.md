@@ -189,7 +189,7 @@ animation's offsets, the creature's size, the part's pivot and turn, and the
 model's shape. The renderer puts a model's own matrix over its instances,
 so a model given to a flock is held at the origin, its own rotation, scale
 and position kept as its shape under every creature's transform. Add each
-model to the engine once (`engine_add_model`); nothing about the drawing is
+model to the engine once (`engine.add_model`); nothing about the drawing is
 particular to creatures, so they are lit, shadowed, culled by bounds and
 drawn the same on Vulkan and OpenGL.
 
