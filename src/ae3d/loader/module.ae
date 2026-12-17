@@ -16,6 +16,7 @@ import std.worker
 import std.set
 import ae3d.core
 import ae3d.geometry
+import ae3d.glyphs
 
 // The luminous efficacy a watt of Blender's emission is taken at (#1233): 683
 // lumens, the candela's definition at 555 nm, as Blender's glTF exporter has it.
@@ -23,7 +24,7 @@ const EMISSION_LUMENS_PER_WATT = 683.0
 
 exports (
     cache_flush, cache_hits, cache_directory, load_obj, load_obj_skinned, load_obj_baked, load_obj_instanced, load_mtl, materials_free,
-    cube, sphere, cylinder, capsule, push_capsule, plane, water_surface, quad, grid, box_outline,
+    lettering, cube, sphere, cylinder, capsule, push_capsule, plane, water_surface, quad, grid, box_outline,
     cone, tapered_cylinder, disc, ring, torus, tube, lathe, extrude, rounded_box,
     tetrahedron, octahedron, icosahedron, dodecahedron,
     last_error
@@ -2703,5 +2704,189 @@ dodecahedron(radius: float, detail: int) -> *Model {
     free(corners as ptr)
     free(order as ptr)
     free(angles as ptr)
+    return m
+}
+
+// Non-zero winding fill on horizontal bands between consecutive endpoint
+// heights. Inside each band the order of the crossings is fixed. A pair of
+// crossing contours can change order within a band. Reject that glyph so
+// the caller can keep its text in the distance-field pass.
+letter_x(lines: ptr, j: int, y: float) -> float {
+    s = lines as float[]
+    if y == s[j + 1] { return s[j] }
+    if y == s[j + 3] { return s[j + 2] }
+    t = (y - s[j + 1]) / (s[j + 3] - s[j + 1])
+    return s[j] + (s[j + 2] - s[j]) * t
+}
+
+letter_vertex(mesh: ptr, x: float, y: float) -> int {
+    return geometry.mesh_push_vertex(mesh, x, y, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+letter_band(mesh: ptr, lines: ptr, n: int, edges: ptr, lo: float, hi: float, x: float, y: float, em: float) -> bool {
+    s = lines as float[]
+    ids = edges as int[]
+    middle = (lo + hi) * 0.5
+    size = 0
+    j = 0
+    while j < n * 4 {
+        if (s[j + 1] > middle) != (s[j + 3] > middle) {
+            at = letter_x(lines, j, middle)
+            k = size
+            while k > 0 && letter_x(lines, ids[k - 1], middle) > at {
+                ids[k] = ids[k - 1]
+                k = k - 1
+            }
+            ids[k] = j
+            size = size + 1
+        }
+        j = j + 4
+    }
+    winding = 0
+    left_lo = 0.0
+    left_hi = 0.0
+    last_lo = 0.0
+    last_hi = 0.0
+    j = 0
+    while j < size {
+        r = ids[j]
+        bottom = letter_x(lines, r, lo)
+        top = letter_x(lines, r, hi)
+        if j > 0 && (bottom < last_lo || top < last_hi) { return false }
+        last_lo = bottom
+        last_hi = top
+        if winding == 0 {
+            left_lo = bottom
+            left_hi = top
+        }
+        if s[r + 3] > s[r + 1] { winding = winding + 1 }
+        else { winding = winding - 1 }
+        if winding == 0 && (bottom > left_lo || top > left_hi) {
+            // A tip has only three distinct vertices.
+            a = letter_vertex(mesh, x + left_lo * em, y + lo * em)
+            c = letter_vertex(mesh, x + top * em, y + hi * em)
+            if a < 0 || c < 0 { return false }
+            before = core.mesh_index_count(mesh)
+            expected = 0
+            if bottom > left_lo {
+                b = letter_vertex(mesh, x + bottom * em, y + lo * em)
+                if b < 0 { return false }
+                core.mesh_push_triangle(mesh, a, b, c)
+                expected = expected + 3
+            }
+            if top > left_hi {
+                d = letter_vertex(mesh, x + left_hi * em, y + hi * em)
+                if d < 0 { return false }
+                core.mesh_push_triangle(mesh, a, c, d)
+                expected = expected + 3
+            }
+            if core.mesh_index_count(mesh) != before + expected { return false }
+        }
+        j = j + 1
+    }
+    return winding == 0
+}
+
+extern floor(value: float) -> float
+
+letter_fill(mesh: ptr, lines: ptr, n: int, x: float, y: float, em: float) -> bool {
+    if n == 0 { return true }
+    heights = calloc(n * 2, 8)
+    edges = calloc(n, 8)
+    if heights == null || edges == null {
+        free(heights)
+        free(edges)
+        return false
+    }
+    // Snap this private outline to a millionth of an em. Quadratic
+    // subdivision can otherwise put two nominally identical endpoints
+    // a rounding error apart, creating zero-height strips in the GPU mesh.
+    s = lines as float[]
+    ys = heights as float[]
+    count = 0
+    j = 1
+    while j < n * 4 {
+        h = floor(s[j] * 1000000.0 + 0.5) / 1000000.0
+        s[j] = h
+        k = 0
+        while k < count && ys[k] < h { k = k + 1 }
+        if k == count || ys[k] != h {
+            t = count
+            while t > k {
+                ys[t] = ys[t - 1]
+                t = t - 1
+            }
+            ys[k] = h
+            count = count + 1
+        }
+        j = j + 2
+    }
+    row = 1
+    ok = true
+    while ok && row < count {
+        ok = letter_band(mesh, lines, n, edges, ys[row - 1], ys[row], x, y, em)
+        row = row + 1
+    }
+    free(heights)
+    free(edges)
+    return ok
+}
+
+// A centred line of solid, planar TrueType lettering facing +Z. Build
+// once for permanent signs. A single model can serve many instances.
+// Uses advances and pair kerning. No shaping, wrapping or fallback fonts.
+lettering(path: string, text: string, em: float) -> *Model {
+    n = string.length(text)
+    if n == 0 || !(em > 0.0) {
+        set_error("lettering: expected a line and positive size", "")
+        return null
+    }
+    face = glyphs.load(path)
+    if face == null {
+        set_error("lettering: could not load ", path)
+        return null
+    }
+    scale = 1.0 / (face.units_per_em as float)
+    m = core.model_new()
+    y = ((face.line_gap - face.ascender - face.descender) as float) * scale * em * 0.5
+    width = 0.0
+    ok = true
+    phase = 0
+    while phase < 2 && ok {
+        i = 0
+        x = 0.0 - width * 0.5
+        previous = 0
+        while i < n && ok {
+            code, next = glyphs.decode_utf8(text, n, i)
+            id = glyphs.glyph_index(face, code)
+            if id == 0 || code < 32 {
+                ok = false
+                break
+            }
+            if i > 0 { x = x + scale * em * (glyphs.kerning(face, previous, id) as float) }
+            if phase == 1 {
+                shape = glyphs.outline(face, id, scale, 0.0015625)
+                if shape == null {
+                    ok = false
+                    break
+                }
+                ok = letter_fill(m.mesh, shape.segments, shape.count, x, y, em)
+                glyphs.outline_free(shape)
+            }
+            x = x + scale * em * (glyphs.advance(face, id) as float)
+            previous = id
+            i = next
+        }
+        if phase == 0 { width = x }
+        phase = phase + 1
+    }
+    glyphs.typeface_free(face)
+    if !ok || core.mesh_index_count(m.mesh) == 0 {
+        core.model_free(m)
+        set_error("lettering: empty or unsupported outline in ", path)
+        return null
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
     return m
 }
