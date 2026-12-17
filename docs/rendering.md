@@ -1606,6 +1606,19 @@ the ray-traced reflection shows only the underlying sign. This also
 applies to fixed labels. Raising their brightness affects bloom but
 does not add the glyphs to the ray scene.
 
+For a permanent sign, build a model once with `loader.lettering(path, text, em)`.
+The arguments are a TrueType file, one UTF-8 line and the size of an em in
+world units. The mesh faces +Z, centred on its advance width and line height.
+Apply a material and instance the model like any other static prop. See
+[Night Line](../examples/night_line.ae) for a station name shared by four signs.
+
+The loader follows the [TrueType non-zero winding rule](https://learn.microsoft.com/en-us/typography/opentype/spec/ttch01)
+and uses pair kerning. It does not shape complex scripts or substitute fonts.
+Blank lines, missing glyphs and unsupported contours (including crossings
+inside a tessellation band) return `null`. Check `loader.last_error()` or
+use the live text pass as a fallback. Keep changing labels in the live pass
+to avoid rebuilding meshes and ray acceleration structures.
+
 It is `ae3d.worldtext` (the runs and their vertices, one quad a glyph, laid out
 by `ae3d.glyphs` from the HUD's own atlas at 64 px to the em) drawn by one
 quoted pair, `ae3d.shaders.lettering` (docs/aether_quote_design.md section 11),

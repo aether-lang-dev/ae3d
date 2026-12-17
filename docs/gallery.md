@@ -14,7 +14,9 @@ AE3D_API=vulkan AE3D_CINEMATIC=1 ./build/night_line
 ```
 
 Look across the platform at North Quay as the last train rolls through.
-The overhead signs use world text with separate colour and coverage.
+Watch the station name in the polished floor and train windows. The four
+signs share one mesh for the name. The departure time and platform number
+use live world text, so the ray reflections omit those smaller labels.
 Pause with **P** and switch bloom with **B** to see how far the lettering
 lights the surrounding pixels. **V** toggles floor reflections. The scene
 uses local rays where available and screen-space reflections elsewhere.
