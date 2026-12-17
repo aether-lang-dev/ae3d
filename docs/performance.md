@@ -123,6 +123,19 @@ stages and the end-to-end rate. These measurements describe one machine
 and camera path. Other builds were finishing on the host during the
 first few runs, and the frame-rate ranges overlap.
 
+## Frame capture
+
+`AE3D_SNAPSHOT` and `AE3D_SNAPSHOT_BURST` write lossless RGBA images on
+OpenGL and Vulkan. Captures use the [PNG Sub filter](https://www.w3.org/TR/png-3/#filter-types)
+and level 3 compression. The first pixel in each row stays intact, then
+each channel stores its difference from the previous pixel modulo 256.
+The ordinary asset and save-slot encoders keep their previous settings.
+
+Capture includes readback, compression and file writes. Disable it for
+frame-rate measurements. To time the encoder separately, compare
+`png.write` and `png.write_frame` on the same top-down RGBA buffers and
+check every decoded channel, including alpha.
+
 ## Measuring lamp ray budgets
 
 Run `./build.sh tools/measure_lamp_rays.ae && ./build/measure_lamp_rays`
