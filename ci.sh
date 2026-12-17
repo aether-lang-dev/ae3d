@@ -258,7 +258,13 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         # macos-5. Move the longest build (828 s) and
                         # execution (273 s) without disturbing other caches.
                         if [ "$SHARD_COUNT" = 5 ]; then
-                            case "$name" in test_deaths|test_balance) mine=4 ;; esac
+                            case "$name" in
+                                test_deaths|test_balance) mine=4 ;;
+                                # Run 50138081882: macos-2 and -3 both took
+                                # 49 min, -4 took 24. Move one long run
+                                # (389 s) and one long build (1057 s).
+                                test_knockdowns|test_get_up_pair) mine=3 ;;
+                            esac
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))

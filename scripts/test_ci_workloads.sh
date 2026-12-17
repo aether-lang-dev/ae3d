@@ -31,6 +31,9 @@ check_split() {
             grep -Fxq tests/test_balance.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
+            leaks:3/5)
+                grep -Fxq tests/test_knockdowns.ae "$tmp/part"
+                grep -Fxq tests/test_get_up_pair.ae "$tmp/part" ;;
             suites:2/6) grep -Fxq tests/test_cluster_cut.ae "$tmp/part" ;;
             suites:3/6) grep -Fxq tests/test_balance.ae "$tmp/part" ;;
         esac
