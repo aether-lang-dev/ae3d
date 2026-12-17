@@ -5,6 +5,7 @@ using namespace metal;
 struct ae_Params {
     int kind;
     char ae_pad0[12];
+    float4 env_look;
     packed_float3 sky_sun;
     char ae_pad1[4];
     packed_float3 cloud_sun;
@@ -19,18 +20,19 @@ struct ae_Params {
     char ae_pad3[4];
     float2 screen_size;
 };
-static_assert(sizeof(ae_Params) == 112, "ae_Params: std140");
+static_assert(sizeof(ae_Params) == 128, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, kind) == 0, "ae_Params.kind: std140");
-static_assert(__builtin_offsetof(ae_Params, sky_sun) == 16, "ae_Params.sky_sun: std140");
-static_assert(__builtin_offsetof(ae_Params, cloud_sun) == 32, "ae_Params.cloud_sun: std140");
-static_assert(__builtin_offsetof(ae_Params, cloud_sun_colour) == 48, "ae_Params.cloud_sun_colour: std140");
-static_assert(__builtin_offsetof(ae_Params, turbidity) == 60, "ae_Params.turbidity: std140");
-static_assert(__builtin_offsetof(ae_Params, flat_colour) == 64, "ae_Params.flat_colour: std140");
-static_assert(__builtin_offsetof(ae_Params, overcast) == 76, "ae_Params.overcast: std140");
-static_assert(__builtin_offsetof(ae_Params, overcast_colour) == 80, "ae_Params.overcast_colour: std140");
-static_assert(__builtin_offsetof(ae_Params, sun_radius) == 92, "ae_Params.sun_radius: std140");
-static_assert(__builtin_offsetof(ae_Params, cloud_cover) == 96, "ae_Params.cloud_cover: std140");
-static_assert(__builtin_offsetof(ae_Params, screen_size) == 104, "ae_Params.screen_size: std140");
+static_assert(__builtin_offsetof(ae_Params, env_look) == 16, "ae_Params.env_look: std140");
+static_assert(__builtin_offsetof(ae_Params, sky_sun) == 32, "ae_Params.sky_sun: std140");
+static_assert(__builtin_offsetof(ae_Params, cloud_sun) == 48, "ae_Params.cloud_sun: std140");
+static_assert(__builtin_offsetof(ae_Params, cloud_sun_colour) == 64, "ae_Params.cloud_sun_colour: std140");
+static_assert(__builtin_offsetof(ae_Params, turbidity) == 76, "ae_Params.turbidity: std140");
+static_assert(__builtin_offsetof(ae_Params, flat_colour) == 80, "ae_Params.flat_colour: std140");
+static_assert(__builtin_offsetof(ae_Params, overcast) == 92, "ae_Params.overcast: std140");
+static_assert(__builtin_offsetof(ae_Params, overcast_colour) == 96, "ae_Params.overcast_colour: std140");
+static_assert(__builtin_offsetof(ae_Params, sun_radius) == 108, "ae_Params.sun_radius: std140");
+static_assert(__builtin_offsetof(ae_Params, cloud_cover) == 112, "ae_Params.cloud_cover: std140");
+static_assert(__builtin_offsetof(ae_Params, screen_size) == 120, "ae_Params.screen_size: std140");
 
 struct ae_sky_in {
     float4 ae_frag_coord [[position]];
@@ -43,6 +45,12 @@ struct ae_sky_frag_out {
     float4 out_colour [[color(0)]];
     float4 out_velocity [[color(1)]];
 };
+
+static float2 ae3d_shaders_envmap_equirect_uv(float3 d, float half_v, float yaw) {
+    float u = (atan2(d.z, d.x) + 3.14159265 - yaw) / 6.28318531;
+    float v = (asin(clamp(d.y, -1.0, 1.0)) + 1.57079633) / 3.14159265;
+    return float2(u, clamp(v, half_v, 1.0 - half_v));
+}
 
 static float3 ae3d_shaders_skydome_dusk_sky(float3 dir, float3 sun, float3 sun_colour) {
     float elevation = sun.y;
@@ -233,6 +241,7 @@ fragment ae_sky_frag_out ae_sky_fragment(
     float4 clip_now = ae_in.clip_now;
     float4 clip_prev = ae_in.clip_prev;
     constant int& kind = ae_params.kind;
+    constant float4& env_look = ae_params.env_look;
     constant packed_float3& sky_sun = ae_params.sky_sun;
     constant packed_float3& cloud_sun = ae_params.cloud_sun;
     constant packed_float3& cloud_sun_colour = ae_params.cloud_sun_colour;
@@ -244,13 +253,20 @@ fragment ae_sky_frag_out ae_sky_fragment(
     constant float& cloud_cover = ae_params.cloud_cover;
     constant float2& screen_size = ae_params.screen_size;
     float3 dir = normalize(tex_coords);
-    float3 sky_colour = ae3d_shaders_skydome_sky_at(dir, skybox, ae_smp_skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
-    float3 discs = ae3d_shaders_skydome_sky_discs(dir, kind, sky_sun, cloud_sun, cloud_sun_colour, overcast, sun_radius);
+    float3 radiance = float3(0.0);
+    if (kind == 3) {
+        float2 uv = ae3d_shaders_envmap_equirect_uv(dir, env_look.z, env_look.y);
+        radiance = max(skybox.sample(ae_smp_skybox, uv, level(env_look.w)).rgb * env_look.x, float3(0.0));
+    } else {
+        float3 sky_colour = ae3d_shaders_skydome_sky_at(dir, skybox, ae_smp_skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
+        float3 discs = ae3d_shaders_skydome_sky_discs(dir, kind, sky_sun, cloud_sun, cloud_sun_colour, overcast, sun_radius);
+        radiance = ae3d_shaders_skydome_display_radiance(sky_colour) + discs;
+    }
     float4 clouds = float4(0.0);
     if (cloud_cover > 0.0) {
         clouds = cloud_buffer.sample(ae_smp_cloud_buffer, (ae_frag_coord.xy / screen_size));
     }
-    ae_out.out_colour = float4((ae3d_shaders_skydome_display_radiance(sky_colour) + discs) * (1.0 - clouds.w) + clouds.rgb, 1.0);
+    ae_out.out_colour = float4(radiance * (1.0 - clouds.w) + clouds.rgb, 1.0);
     ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, float2(0.0)), 0.0, 0.0);
     return ae_out;
 }

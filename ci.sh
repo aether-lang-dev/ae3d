@@ -209,7 +209,7 @@ GPU_SUITES="test_gpu_fxaa test_frame_cap test_shadow_resolution test_display_mod
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
     test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
-    local turn=0 suite name mine platform gpu once
+    local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
     # per name dominated the cost of listing a shard on MSYS2.
     platform=" $(echo $PLATFORM_SUITES) "
@@ -242,7 +242,19 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                     # without those steps (the leaks', whose first shard ran
                     # 5 minutes to the second's 10 on a third of the suites)
                     # goes round them all.
-                    if in_tier suites && [ "$TIER" != all ]; then
+                    if [ "$TIER" = leaks ]; then
+                        # macOS caches belong to individual shards. Inserting
+                        # a suite used to move every later suite to a cold
+                        # cache. Hash the path, independent of its contents.
+                        # FNV-1a, 32 bits. Bash 3.2 builtins avoid spawning
+                        # a process per path on every shard.
+                        checksum=2166136261
+                        for ((i=0; i<${#suite}; i++)); do
+                            printf -v byte '%d' "'${suite:i:1}"
+                            checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
+                        done
+                        mine=$((checksum % SHARD_COUNT))
+                    elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
                     else
                         mine=$((turn % SHARD_COUNT))
@@ -308,7 +320,8 @@ in_pool() {
 }
 
 build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
-    target="$(basename "$1" .ae)"
+    target=${1##*/}
+    target=${target%.ae}
     # Against the engine built once as a library (engine_library), where the
     # suite can be: a second or so, where build.sh compiles the engine into
     # it again. A suite that cannot be falls back to build.sh below, the
@@ -318,7 +331,9 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     with one handed the other's bodies or loader (the vehicle suites
     #     died in the library's vehicle_step on the suite's aephysics world);
     #   `// ci: optimised`: a suite timed against a budget, built as the
-    #     engine ships, its calls into the engine inlined;
+    #     engine ships, its calls into the engine inlined. A CPU-heavy
+    #     suite marked `// ci: engine-optimised` only needs the library's
+    #     optimised engine and can use the regular test harness;
     #   a script it loads, which links the engine library build.sh makes.
     # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
     # built while the suites that cannot use it are, which go first: a suite
@@ -342,7 +357,9 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     # start-up builds its world on the CPU, says so and is built as the
     # engine ships; the rest take SUITE_CFLAGS (see the suites).
     flags="${SUITE_CFLAGS:-}"
-    grep -q '^// ci: optimised' "$1" && flags=""
+    # engine-optimised can link the optimised library. Its source
+    # fallback must still optimise the engine, including on Windows.
+    grep -qE '^// ci: (engine-)?optimised' "$1" && flags=""
     AE3D_PROGRAM_CFLAGS="$flags" ./build.sh "$1" "$target" >"$BUILD_DIR/$target.log" 2>&1
     echo $? >"$BUILD_DIR/$target.status"
 }
@@ -364,7 +381,14 @@ build_together() {   # build_together <source> [<source>...]
 build_costs() {
     cat "$BUILD_DIR"/*.log 2>/dev/null | awk -v wall="$1" -v jobs="$JOBS" '
         /^aetherc: from the cache$/ { cached++ }
-        /^built: .* against libae3d \([0-9]+ s\)$/ { lib++; libsecs += $(NF-1) }
+        /^built: .* against libae3d \([0-9]+ s\)$/ {
+            # The seconds token includes the opening parenthesis, so
+            # converting it directly to a number always returned zero.
+            seconds = substr($(NF-1), 2) + 0
+            lib++; libsecs += seconds
+            name = $2; sub(/.*\//, "", name)
+            print seconds, name > "/dev/stderr"
+        }
         /^built: .*\(aetherc [0-9]+ s, cc [0-9]+ s, link [0-9]+ s\)$/ {
             n++; a += $(NF-7); c += $(NF-4); l += $(NF-1)
             name = $2; sub(/.*\//, "", name)
@@ -1003,7 +1027,8 @@ unset SUITE_CFLAGS AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/runs"
 runs_started=$SECONDS
 for suite in $SUITES; do
-    name="$(basename "$suite" .ae)"
+    name=${suite##*/}
+    name=${name%.ae}
     if ! built_ok "$name"; then
         fail "$name (build)"
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
@@ -1703,13 +1728,15 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     leak_targets=""
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
-        name="$(basename "$suite" .ae)"
+        name=${suite##*/}
+        name=${name%.ae}
         [ -x "build/$name" ] && leak_targets="$leak_targets $name"
     done
     in_pool leak_one $leak_targets
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
-        name="$(basename "$suite" .ae)"
+        name=${suite##*/}
+        name=${name%.ae}
         [ -f "$leak_dir/$name.out" ] || continue
         # Only allocations this code lost count, judged by whose stack they are
         # on rather than by how leaks labelled them.

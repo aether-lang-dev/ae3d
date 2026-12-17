@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# A real ray-query device, an OpenGL context and a window are required.
+# Fail closed on a missing backend, even for suites that normally allow skips.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset AE3D_NO_RAYS AE3D_GI AE3D_RAYS AE3D_ALLOW_NO_BACKEND
+export AE3D_BACKENDS=both
+mkdir -p build/ray-gate
+
+check_frame() {
+    local suite=$1 mode=$2 log="build/ray-gate/$1-$2.log"
+    echo "== $suite ($mode)"
+    if ! "./build/$suite" >"$log" 2>&1 ||
+       ! grep -q 'all checks passed' "$log" ||
+       ! grep -qi 'Vulkan on ' "$log" ||
+       grep -Eq 'SKIP|FAIL' "$log"; then
+        cat "$log"
+        return 1
+    fi
+    tail -1 "$log"
+}
+
+for suite in test_gi test_ray_shadows test_environment test_scene_look test_pick test_pick_crowd test_quality; do
+    bash build.sh "tests/$suite.ae"
+    check_frame "$suite" rays
+    # The two RT suites above explicitly reject a device without ray queries.
+    case "$suite" in
+        test_gi|test_ray_shadows) ;;
+        *) AE3D_NO_RAYS=1 check_frame "$suite" raster ;;
+    esac
+done

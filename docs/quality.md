@@ -22,6 +22,19 @@ Every setter in the block is also a plain call with the preset first
 stands as it always did. `AE3D_QUALITY=low|medium|high|ultra|auto` chooses a
 level for any program, under `AE3D_MSAA` and the other overrides.
 
+## Applying a page of overrides together
+
+Call `engine.quality_with(e, level, configure, context)` to apply a preset
+and its overrides once. The callback `configure(context: ptr, q: *Quality)`
+uses the normal `quality_*` setters. During the callback the preset holds
+the new values and the device still has the old settings. When it returns,
+the engine applies the final values together. This avoids a temporary
+resolution change when the preset and a saved scale differ.
+
+Use the callback for settings only. The engine owns and reuses the preset.
+For Auto, reapply saved overrides after device selection, as
+`examples/options_menu.ae` does in `begin`.
+
 ## The levels
 
 | | LOW | MEDIUM | HIGH | ULTRA |

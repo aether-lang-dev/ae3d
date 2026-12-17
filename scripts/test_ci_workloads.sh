@@ -5,7 +5,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
-trap 'rm -f "$tmp/whole" "$tmp/parts" "$tmp/part"; rmdir "$tmp"' EXIT
+cleanup() {
+    rm -f "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
+    rmdir "$tmp/tests" "$tmp"
+}
+trap cleanup EXIT
+mkdir "$tmp/tests"
 
 check_split() {
     local tier=$1 n=$2 gpu=$3 scenes=$4 k
@@ -29,3 +34,19 @@ check_split suites 6 1 ""
 check_split leaks 5 0 ""
 check_split apps 2 1 ""
 check_split apps 2 1 1
+
+# Inserting an earlier suite must leave an existing macOS cache warm.
+cp ci.sh "$tmp/ci.sh"
+touch "$tmp/tests/test_late.ae"
+shard_of_late() {
+    local k
+    for ((k=0; k<5; k++)); do
+        AE3D_CI_TIER=leaks AE3D_CI_GPU=0 AE3D_CI_SHARD="$k/5" bash "$tmp/ci.sh" --list-workload > "$tmp/part" || return 1
+        if grep -Fxq tests/test_late.ae "$tmp/part"; then echo "$k"; return; fi
+    done
+    return 1
+}
+before="$(shard_of_late)"
+touch "$tmp/tests/test_early.ae"
+after="$(shard_of_late)"
+test "$before" = "$after"

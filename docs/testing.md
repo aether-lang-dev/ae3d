@@ -5,6 +5,20 @@ program that prints its own verdict; benchmarks with no window; a critique
 that judges a scene by number; a frame budget that fails on one extra
 triangle; and a way of looking at a scene that does not trust one still.
 
+## Local ray-query gate
+
+Run `bash scripts/test_ray_gpu.sh` on a workstation with a ray-query Vulkan
+device, an OpenGL context and a window. It builds each suite once and keeps
+the logs under `build/ray-gate`. The probe and shadow suites require ray
+queries. Environment lighting, scene controls, picking, crowd picking and
+quality also run with `AE3D_NO_RAYS=1`. A skipped check fails this gate.
+
+For exact picking comparisons, keep the sky lighting fixed over the
+reference, picked and following frames. The probes refine their lighting
+each frame even for a stationary camera. The GI suite separately checks
+that they respond to an environment rotation on the next frame and retain
+their history after a failed map load.
+
 ## The suites
 
 `tests/` is one program a suite, built and run like any example
@@ -286,6 +300,20 @@ sweep, and by number:
   model is made of, where it landed on screen, what colour it arrived at,
   and whether the picture is stable under a movement too small to change
   what is in it.
+
+## Compile time and macOS caches
+
+The macOS leak jobs assign each test by a stable hash of its path. Both
+determinism programs stay on the first job. Run
+`bash scripts/test_ci_workloads.sh` to check the complete partition and
+verify that adding an earlier test leaves later assignments unchanged.
+
+Use `// ci: engine-optimised` for a test whose cost is in the engine and
+which can link the optimized engine library. The ordinary test harness
+compiles at `-O0`. The fallback source build still optimizes the engine.
+Use `// ci: optimised` when the harness itself must be optimized or the
+test measures a time budget. Direct physics imports and scripts retain
+their standalone builds.
 
 ## Leaks and platforms
 
