@@ -233,7 +233,9 @@ struct DrawMaterial {
     float4 parallax_steps;
     float4 diffuse_transmission;
     float porosity;
-    char ae_pad3[12];
+    float brush;
+    float glass_ior;
+    float rain;
 };
 static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -278,6 +280,9 @@ static_assert(__builtin_offsetof(DrawMaterial, parallax) == 224, "DrawMaterial.p
 static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMaterial.parallax_steps: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
 static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
+static_assert(__builtin_offsetof(DrawMaterial, brush) == 276, "DrawMaterial.brush: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 280, "DrawMaterial.glass_ior: std140");
+static_assert(__builtin_offsetof(DrawMaterial, rain) == 284, "DrawMaterial.rain: std140");
 
 struct ShadowCascades {
     int on;
@@ -454,7 +459,7 @@ struct Reflections {
     int count;
     float reach;
     float rough_limit;
-    char ae_pad0[4];
+    int lamp_limit;
     float4 at[8];
     float4 low[8];
     float4 high[8];
@@ -463,6 +468,7 @@ static_assert(sizeof(Reflections) == 400, "Reflections: std140");
 static_assert(__builtin_offsetof(Reflections, count) == 0, "Reflections.count: std140");
 static_assert(__builtin_offsetof(Reflections, reach) == 4, "Reflections.reach: std140");
 static_assert(__builtin_offsetof(Reflections, rough_limit) == 8, "Reflections.rough_limit: std140");
+static_assert(__builtin_offsetof(Reflections, lamp_limit) == 12, "Reflections.lamp_limit: std140");
 static_assert(__builtin_offsetof(Reflections, at) == 16, "Reflections.at: std140");
 static_assert(__builtin_offsetof(Reflections, low) == 144, "Reflections.low: std140");
 static_assert(__builtin_offsetof(Reflections, high) == 272, "Reflections.high: std140");
@@ -1248,17 +1254,17 @@ static float ae3d_shaders_lit_soft_fade(constant DrawMaterial& material, constan
     return clamp(gap / material.soft, 0.0, 1.0);
 }
 
-static Frame ae3d_shaders_lit_cotangent_frame(float3 normal, float3 position, float2 fragTexCoord) {
+static Frame ae3d_shaders_lit_cotangent_frame(float3 normal, float3 position, float2 uv) {
     float3 dpx = dfdx(position);
     float3 dpy = dfdy(position);
-    float2 duvx = dfdx(fragTexCoord);
-    float2 duvy = dfdy(fragTexCoord);
+    float2 duvx = dfdx(uv);
+    float2 duvy = dfdy(uv);
     float3 perp_y = cross(dpy, normal);
     float3 perp_x = cross(normal, dpx);
     float3 tangent = perp_y * duvx.x + perp_x * duvy.x;
     float3 bitangent = perp_y * duvx.y + perp_x * duvy.y;
     float handed = dot(dpx, perp_y) < 0.0 ? -1.0 : 1.0;
-    float scale = handed * rsqrt(max(dot(tangent, tangent), dot(bitangent, bitangent)));
+    float scale = handed * rsqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 0.00000000000000000001));
     return Frame{tangent * scale, bitangent * scale, normal};
 }
 
@@ -1445,6 +1451,24 @@ static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
     return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
 }
 
+static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant DrawMaterial& material, constant WorldState& world) {
+    float3 side = cross(float3(0.0, 1.0, 0.0), n);
+    if (material.rain <= 0.0 || dot(side, side) < 0.01) {
+        return n;
+    }
+    side = normalize(side);
+    float u = dot(side, FragPos) * 15.0;
+    float3 seed = ae3d_shaders_lit_cell_random(float3(floor(u), 0.0, 1.0));
+    float v = FragPos.y * 2.5 + seed.x + world.time * (0.2 + seed.y * seed.y * 1.6);
+    float3 drop = ae3d_shaders_lit_cell_random(float3(floor(u), floor(v), 2.0));
+    float x = (fract(u) - 0.24 - drop.x * 0.52) * 5.0;
+    float y = (fract(v) - 0.25 - drop.y * 0.45) * 13.0;
+    float bead = 1.0 - smoothstep(0.2, 1.0, x * x + y * y);
+    float trail = (1.0 - smoothstep(0.0, 0.3, x * x)) * smoothstep(0.0, 0.5, y) * (1.0 - smoothstep(0.5, 3.0, y));
+    float3 slope = side * (x * (bead + trail)) + cross(n, side) * (y * bead);
+    return normalize(n + slope * (material.rain * (0.4 + drop.z)));
+}
+
 static float ae3d_shaders_lit_ground_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
     if (world.cloud_shadow.x <= 0.0 || world.cloud_sun.y <= 0.05) {
         return 1.0;
@@ -1576,7 +1600,7 @@ static float3 ae3d_shaders_lit_apply_energy_conservation(float3 diffuse, float3 
     return total;
 }
 
-static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, float3 view_dir, float3 albedo, float3 f0, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, float3 coat_n, float3 FragPos, constant DrawMaterial& material, constant Surface& shading) {
+static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, float3 view_dir, float3 albedo, float3 f0, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, float3 coat_n, float3 grain, float3 FragPos, constant DrawMaterial& material, constant Surface& shading) {
     float3 adjusted_colour = l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature);
     float3 light_dir = float3(0.0);
     float attenuation = 1.0;
@@ -1599,6 +1623,20 @@ static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, floa
     float ndotl = max(ndotl_raw, 0.0);
     float ndf = ae3d_shaders_lit_distribution_ggx(norm, halfway, adjusted_roughness);
     float g = ae3d_shaders_lit_geometry_smith(norm, view_dir, light_dir, adjusted_roughness);
+    if (material.brush != 0.0 && dot(grain, grain) > 0.5) {
+        float3 across = cross(norm, grain);
+        float aspect = sqrt(1.0 - 0.9 * abs(material.brush));
+        float ax = adjusted_roughness * adjusted_roughness / aspect;
+        float ay = adjusted_roughness * adjusted_roughness * aspect;
+        float ht = dot(halfway, grain) / ax;
+        float hb = dot(halfway, across) / ay;
+        float hn = max(dot(halfway, norm), 0.0);
+        float d = ht * ht + hb * hb + hn * hn;
+        ndf = 1.0 / max(3.14159265 * ax * ay * d * d, 0.00000001);
+        float lv = length(float3(ax * dot(grain, view_dir), ay * dot(across, view_dir), ndotv));
+        float ll = length(float3(ax * dot(grain, light_dir), ay * dot(across, light_dir), ndotl));
+        g = 2.0 * ndotl * ndotv / max(ndotl * lv + ndotv * ll, 0.000001);
+    }
     float3 f = ae3d_shaders_lit_fresnel_schlick(hdotv, f0);
     float3 ks = f;
     float3 kd0 = float3(1.0) - ks;
@@ -2188,7 +2226,26 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (coat > 0.0) {
         f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
+    if (material.glass_ior > 1.0) {
+        norm = ae3d_shaders_lit_pane_normal(norm, FragPos, material, world);
+        if (dot(norm, view_dir) < 0.0) {
+            norm = -norm;
+        }
+        float reflectance = (material.glass_ior - 1.0) / (material.glass_ior + 1.0);
+        f0 = float3(reflectance * reflectance);
+    }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
+    float3 grain = float3(0.0);
+    if (material.brush != 0.0) {
+        Frame basis = ae3d_shaders_lit_cotangent_frame(norm, FragPos, uv);
+        float3 axis = basis.tangent;
+        if (material.brush < 0.0) {
+            axis = basis.bitangent;
+        }
+        if (dot(axis, axis) > 0.000001) {
+            grain = normalize(axis);
+        }
+    }
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
     float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
@@ -2241,7 +2298,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, FragPos, material, shading);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, grain, FragPos, material, shading);
         lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -2263,7 +2320,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, FragPos, material, shading);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, grain, FragPos, material, shading);
             float3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
@@ -2292,6 +2349,15 @@ fragment ae_lit_frag_out ae_lit_fragment(
         colour4 = colour4 + material.emissive;
     }
     colour4 = colour4 + own_light;
+    if (material.glass_ior > 1.0) {
+        float eta = 1.0 / material.glass_ior;
+        float cosine = ndotv;
+        float bend = eta * cosine - sqrt(1.0 - eta * eta * (1.0 - cosine * cosine));
+        float3 through_dir = norm * bend - view_dir * eta;
+        float3 through_sky = ae3d_shaders_lit_scene_reflection(through_dir, adjusted, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
+        float3 fresnel = ae3d_shaders_lit_fresnel_schlick(cosine, f0);
+        colour4 = colour4 * fresnel + through_sky * albedo * (float3(1.0) - fresnel);
+    }
     float3 colour = colour4;
     if (weather.fog != 0) {
         float fog_reach = distance_to_camera;

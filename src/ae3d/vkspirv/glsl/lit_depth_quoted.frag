@@ -70,6 +70,9 @@ struct DrawMaterial {
     vec4 parallax_steps;
     vec4 diffuse_transmission;
     float porosity;
+    float brush;
+    float glass_ior;
+    float rain;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     vec4 draw_unread[24];

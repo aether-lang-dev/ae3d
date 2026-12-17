@@ -111,9 +111,11 @@ fragment ae_taa_frag_out ae_taa_fragment(
     float3 mean = sum * (1.0 / 9.0);
     float3 spread = max(squares * (1.0 / 9.0) - mean * mean, float3(0.0, 0.0, 0.0));
     float3 sigma = float3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
+    float previous_y = past.x;
     past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
     float travel = length((prev_uv - uv) * screen_size);
-    float weight = clamp(blend + travel * 0.02, blend, 1.0);
+    float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
+    float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0);
     ae_out.FragColor = float4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), 1.0);
     return ae_out;
 }

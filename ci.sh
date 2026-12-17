@@ -1012,8 +1012,17 @@ export AE3D_CI_LIB_DIR AE3D_CI_LIB_OFF
 # builds, then the ones it can. Run in SUITES' order as before.
 SUITES_BUILT="$SUITES"
 if [ -n "$AE3D_CI_LIB_DIR" ]; then
-    SUITES_BUILT="$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" && echo "$s"; done)
-$(for s in $SUITES; do grep -qE "$AE3D_CI_LIB_OFF" "$s" || echo "$s"; done)"
+    # Classify the shard in one scan. Keep both partitions stable. This
+    # replaces two grep processes per suite on every library-capable runner.
+    source_only="$(grep -lE "$AE3D_CI_LIB_OFF" $SUITES </dev/null || true)"
+    against_lib=""
+    for s in $SUITES; do
+        case " ${source_only//$'\n'/ } " in
+            *" $s "*) ;;
+            *) against_lib="$against_lib $s" ;;
+        esac
+    done
+    SUITES_BUILT="$source_only $against_lib"
 fi
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
     drawn="$(AE3D_CI_GPU=1 suite_sources | wc -l)"

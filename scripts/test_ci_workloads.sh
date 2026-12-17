@@ -8,6 +8,7 @@ tmp="$(mktemp -d)"
 cleanup() {
     rm -f "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
+    rm -f "$tmp/tests/heavy.ae"
     rmdir "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
@@ -66,10 +67,11 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     AE3D_CI_GPU=0
     JOBS=2
     BUILD_DIR="$tmp"
+    echo '// ci: engine-optimised' >"$tmp/tests/heavy.ae"
     touch "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
     echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
     SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/first.ae $tmp/tests/test_late.ae"
-    SUITES_BUILT="$SUITES"
+    SUITES_BUILT="$SUITES $tmp/tests/heavy.ae"
     prepare_builds() { :; }
     build_costs() { :; }
     engine_library_said() { :; }
@@ -84,12 +86,12 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     run_built_suite() {
         case "$1" in
-            */test_time.ae|*/test_early.ae) test -s "$tmp/pool-time" ;;
+            */test_time.ae|*/test_early.ae|*/heavy.ae) test -s "$tmp/pool-time" ;;
             */test_late.ae) test -f "$tmp/ready" ;;
             *) test -s "$tmp/first.status" ;;
         esac
         echo "${1##*/}" >>"$tmp/ran"
     }
     . scripts/run_built_suites.sh
-    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae)"
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae heavy.ae)"
 )
