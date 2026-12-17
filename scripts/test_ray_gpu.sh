@@ -13,14 +13,14 @@ check_frame() {
     if ! "./build/$suite" >"$log" 2>&1 ||
        ! grep -q 'all checks passed' "$log" ||
        ! grep -qi 'Vulkan on ' "$log" ||
-       grep -Eq 'SKIP|FAIL' "$log"; then
+       grep -Eq 'SKIP|FAIL|no OpenGL context' "$log"; then
         cat "$log"
         return 1
     fi
     tail -1 "$log"
 }
 
-for suite in test_gi test_ray_shadows test_ray_reflections test_environment test_scene_look test_pick test_pick_crowd test_quality test_backend_parity test_anisotropy test_tile_breakup test_reflection_probes test_vk_stages; do
+for suite in test_gi test_ray_shadows test_ray_reflections test_environment test_scene_look test_pick test_pick_crowd test_quality test_backend_parity test_anisotropy test_tile_breakup test_reflection_probes test_vk_stages test_world_text test_overlay test_gpu_fxaa test_camera_path test_cluster_cut test_vk_prepass test_hdr; do
     bash build.sh "tests/$suite.ae"
     check_frame "$suite" rays
     # The RT suites above explicitly reject a device without ray queries.

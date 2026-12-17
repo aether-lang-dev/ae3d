@@ -17,6 +17,12 @@ AE3D_API=vulkan AE3D_CINEMATIC=1 AE3D_PROBE_SIZE=256 ./build/nocturne
 **WASD** to fly to the glass. **R** returns to the central view. **P**
 holds the sculpture, lamp, camera rail and solar clock. Rain keeps falling.
 
+With the view held, press **V** to cycle through probes, screen-space
+reflections and local rays where supported. The window title names the
+selection. **L** cuts or restores the moving light and its glowing surface.
+**G** switches between sky lighting and ray-traced indirect light on
+ray-query devices. Watch the colour on the stone after switching the lamp.
+
 For a repeatable comparison, fix the simulation tick with `AE3D_TICK=60`
 and start each run on the rail. Set `AE3D_PERF=1 AE3D_PROFILE=1` for frame
 and pass timings. Compare these settings one at a time.

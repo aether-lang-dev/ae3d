@@ -1,0 +1,4 @@
+- Vulkan indirect light responds faster around moving lamps. In Nocturne, pause with **P**, cycle reflections with **V**, toggle the beacon with **L** and compare sky and ray-traced indirect lighting with **G**.
+- World labels and the HUD share a single-channel Vulkan glyph atlas. `AE3D_PERF=1` reports draws, pipeline binds and material binds for depth, opaque geometry, grass and the remaining scene commands.
+- Extend the workstation GPU checks to HDR bloom, the depth prepass, text, overlays, FXAA, camera playback and cluster culling. Separate probe history from matched image comparisons.
+- Move two expensive suites from the third to the fifth macOS shard. `python3 scripts/mac_queue.py RUN_ID` reports wait and execution time separately.

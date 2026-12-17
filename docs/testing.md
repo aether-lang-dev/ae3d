@@ -11,15 +11,34 @@ Run `bash scripts/test_ray_gpu.sh` on a workstation with a ray-query Vulkan
 device, an OpenGL context and a window. It builds each suite once and keeps
 the logs under `build/ray-gate`. The GI and ray shadow suites require ray
 queries. Environment lighting, scene controls, picking, crowd picking,
-quality, backend parity, anisotropy, local reflections and Vulkan stage
-timings also run with
-`AE3D_NO_RAYS=1`. A skipped check fails this gate.
+quality, backend parity, anisotropy, local reflections, Vulkan stage
+timings, world text, overlays, FXAA, camera playback, cluster culling,
+the depth prepass and HDR also run with `AE3D_NO_RAYS=1`. A skipped
+check fails this gate. The HDR test requires both backends, including
+a bloom sample outside the emitting surface.
+
+FXAA, camera playback and the depth comparison hold indirect light at
+`GI_SKY`. This keeps the probe update schedule from changing the result
+between two views of the same scene. The separate GI suite moves a red
+lamp across a sealed room and reads indirect light at the far wall after
+the lamp leaves. The reflection suite tracks the same 400 points on a
+mirror as the reflected wall leaves the camera's field of view.
 
 The parity suite compares normal maps and material bindings with trilinear
 filtering on both backends. The anisotropy suite measures detail retained
 at 16x versus 1x and compares the two backends. Local reflections run at
 the default 128, at 64 and 256, and at an unsupported 512 to verify the
 fallback. Each run checks the dimensions of all six capture faces.
+
+## Time spent waiting for macOS
+
+Run `python3 scripts/mac_queue.py RUN_ID` with an authenticated GitHub CLI.
+Supply multiple numeric run IDs to compare branches or retries. The report
+uses job creation, start and finish times. Wait includes workflow concurrency
+and runner allocation. A job without a runner or steps has no execution
+time, even if GitHub filled in a start timestamp. The report only calls out
+a failure to acquire a hosted runner when the check annotation confirms it.
+A failed-only retry can reuse successful jobs from an earlier attempt.
 
 For exact picking comparisons, keep the sky lighting fixed over the
 reference, picked and following frames. The probes refine their lighting
