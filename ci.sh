@@ -260,10 +260,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         if [ "$SHARD_COUNT" = 5 ]; then
                             case "$name" in
                                 test_deaths|test_balance) mine=4 ;;
-                                # Run 50138081882: macos-2 and -3 both took
-                                # 49 min, -4 took 24. Move one long run
-                                # (389 s) and one long build (1057 s).
-                                test_knockdowns|test_get_up_pair) mine=3 ;;
+                                # Run 50138081882: macos-2 took 50 min
+                                # against 24 on -4. Move its 389 s suite.
+                                # Six tests on -3 can now reuse libae3d.
+                                test_knockdowns) mine=3 ;;
                             esac
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
