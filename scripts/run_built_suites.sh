@@ -20,7 +20,9 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
         case "$suite" in
             *_cost.ae|*_time.ae|*/test_stream.ae) deferred="$deferred $suite" ;;
             *)
-                if grep -q '^// ci: optimised' "$suite"; then
+                # Some suites time their engine calls directly even though
+                # the harness needs no optimization (test_engine_voice).
+                if grep -qE '^// ci: optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' "$suite"; then
                     deferred="$deferred $suite"
                 else
                     run_order="$run_order $suite"

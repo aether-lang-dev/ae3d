@@ -67,7 +67,8 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     JOBS=2
     BUILD_DIR="$tmp"
     touch "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
-    SUITES="$tmp/tests/test_time.ae $tmp/tests/first.ae $tmp/tests/test_late.ae"
+    echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
+    SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/first.ae $tmp/tests/test_late.ae"
     SUITES_BUILT="$SUITES"
     prepare_builds() { :; }
     build_costs() { :; }
@@ -83,12 +84,12 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     run_built_suite() {
         case "$1" in
-            */test_time.ae) test -s "$tmp/pool-time" ;;
+            */test_time.ae|*/test_early.ae) test -s "$tmp/pool-time" ;;
             */test_late.ae) test -f "$tmp/ready" ;;
             *) test -s "$tmp/first.status" ;;
         esac
         echo "${1##*/}" >>"$tmp/ran"
     }
     . scripts/run_built_suites.sh
-    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae)"
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae)"
 )
