@@ -4,6 +4,23 @@
 
 Run these commands in Bash from the repository root. Build each example once, then change the environment variables between runs to compare the same scene.
 
+## Meridian
+
+```bash
+./build.sh examples/atrium.ae
+AE3D_API=vulkan AE3D_PROBE_SIZE=256 AE3D_EXPOSURE=0.5 ./build/atrium
+```
+
+Aether builds a closed trefoil from 384 rings of 40 vertices. A local
+probe captures the hall once, excluding the knot itself. As the knot
+turns, the polished surface reflects the hall and the luminous dial.
+The 96 marks around the dial share one instanced mesh. The README shows
+the Vulkan path with volumetric fog and a local reflection probe. OpenGL
+uses environment lighting without those two effects.
+
+Press **P** to pause the rotation. Use **WASD** and the right mouse
+button to inspect the reflections. Press **R** to return to the center.
+
 ## Material studio
 
 ```bash
@@ -54,6 +71,16 @@ AE3D_API=opengl ./build/black_hole
 ```
 
 This example needs OpenGL. Follow the bright arc above the shadow as the camera orbits. Press **Tab** for manual control and hold the right mouse button to look around. See [the ray integration walkthrough](black-hole.md).
+
+## Fire at dusk
+
+```bash
+./build.sh examples/campfire.ae
+AE3D_CAMP_HOUR=18.35 ./build/campfire
+```
+
+The fire lights a ring of irregular stones. Watch the sparks change color
+as they cool, then try `AE3D_CAMP_HOUR=20` to see the fire after dark.
 
 ## Street life and open world
 

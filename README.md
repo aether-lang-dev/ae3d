@@ -8,9 +8,9 @@
 
 [Quick start](#quick-start) · [Gallery](#gallery) · [First program](#first-program) · [Editor](#editor) · [Documentation](docs/README.md) · [Performance](docs/performance.md)
 
-[![Pedestrians on a brick-lined street in low afternoon sunlight](docs/images/hero.jpg)](examples/street_life.ae)
+[![A gold trefoil suspended in a blue and amber colonnade](docs/images/meridian.png)](docs/images/meridian.png)
 
-*Street Life · Vulkan · [Scene source](examples/street_life.ae) · [Animation pipeline](docs/motion/README.md)*
+*Meridian · [Play the scene](docs/gallery.md#meridian) · [Aether source](examples/atrium.ae)*
 
 Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, stream city blocks around a moving camera, or drive a scene from a test and read back the pixels. Aether code defines the game loop, physics, animation and shaders. [Native bindings](native/README.md) connect the engine to the platform.
 
@@ -22,16 +22,13 @@ Each title links to the Aether source. Open any image for the full-size capture.
 | :--- | :--- |
 | [![A moving light crosses chrome, lacquer and copper samples](docs/images/studio.gif)](docs/images/studio.gif) | [![An orbiting camera reveals light bending around an accretion disc](docs/images/black-hole-orbit.gif)](docs/images/black-hole-orbit.gif) |
 | Watch the chrome sphere reflect its surroundings as the center sample changes color and roughness. The Vulkan probe refreshes two faces per frame. | An OpenGL fragment shader traces rays back from the camera through curved spacetime. The far side of the disc appears above the shadow. [How the shader works](docs/black-hole.md) |
-| **[Street life](examples/street_life.ae)** | **[Open world](examples/open_world.ae)** |
-| [![People walking past the camera and stopping to talk on the pavement](docs/images/street-life.gif)](docs/images/street-life.gif) | [![An aerial view over city blocks streamed around the camera](docs/images/open-world.jpg)](docs/images/open-world.jpg) |
-| Retargeted gaits, foot placement and turns play out at street level. Change the hour with `AE3D_TIME`. | Fly over the roofs with `AE3D_VIEW=aerial`. The engine loads and releases cells as the camera moves. |
-| **[Underwater caustics](examples/caustics.ae)** | **[Street drive](examples/street_drive.ae)** |
-| [![Sunlight refracted into bright moving patterns on the seabed](docs/images/caustics-vulkan.png)](docs/images/caustics-vulkan.png) | [![Driving between houses on a lamp-lit street](docs/images/street-drive.png)](docs/images/street-drive.png) |
-| Follow the bands of sunlight across the seabed as the surface rises and falls in Gerstner waves. | Steer a car with simulated suspension through a city block. Press **E** to explore on foot. |
+| **[Fire at dusk](examples/campfire.ae)** | **[Underwater caustics](examples/caustics.ae)** |
+| [![Embers rise between a stone fire ring and two distant mountain ridges](docs/images/campfire.gif)](docs/images/campfire.gif) | [![Refracted sunlight on rippled sand beneath the waves](docs/images/caustics-vulkan.png)](docs/images/caustics-vulkan.png) |
+| Sparks cool from yellow to red as they rise. The flame lights the stones and distorts the air above the logs. | Follow the bands of light across the seabed as waves pass overhead. Set `AE3D_VIEW=1` to look down through the surface. |
 
 [Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
 
-The studio and black hole clips play forward and back. The studio clip uses Poly Haven's [4K Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop). The example includes a 1K copy. Use `AE3D_ENV` to load a higher-resolution HDR or EXR panorama.
+The studio and black hole clips loop forward and back. The studio uses [Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop) at 4K in the clip and 1K in the example. Set `AE3D_ENV` to load your own HDR or EXR panorama.
 
 ## Quick start
 
@@ -111,7 +108,7 @@ For a working project, start with [spinning_cube.ae](examples/spinning_cube.ae).
 
 ## Editor
 
-[![Scene editor with the viewport, object hierarchy and property inspector](docs/images/editor-viewport.png)](docs/editor.md)
+[![Scene editor with the viewport, object hierarchy and property inspector](docs/images/editor-windows.png)](docs/editor.md)
 
 The [scene editor](docs/editor.md) uses [aether-ui](https://github.com/aether-lang-dev/aether-ui). Select an object in the hierarchy, edit its components in the inspector and run the simulation in the viewport.
 
