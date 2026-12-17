@@ -1596,8 +1596,15 @@ frame's `hud.clear`. For world text, each RGB channel through 1 is a display val
 Above 1, it multiplies the linear light of display white before bloom
 and tone mapping. For example, `hud.rgba(3.0, 0.4, 0.1, 0.75)` triples
 red's white radiance and keeps green, blue and coverage unchanged.
-The screen HUD continues to use display colours. `hud.clear` forgets the runs after each frame like the rectangles;
-512 runs a frame at most, the rest dropped and said once.
+The screen HUD continues to use display colours. `hud.clear` forgets the
+runs each frame. The renderer accepts 512 runs per frame and warns once
+when it drops additional runs.
+
+Vulkan builds its ray scene from models. World text is a separate draw
+after those models, so it can appear in a screen-space reflection while
+the ray-traced reflection shows only the underlying sign. This also
+applies to fixed labels. Raising their brightness affects bloom but
+does not add the glyphs to the ray scene.
 
 It is `ae3d.worldtext` (the runs and their vertices, one quad a glyph, laid out
 by `ae3d.glyphs` from the HUD's own atlas at 64 px to the em) drawn by one
