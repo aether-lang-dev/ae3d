@@ -21,7 +21,7 @@ The owner asks through `netanim` instead of the character (`move`, `look`, `look
 <!-- example: examples/docs/net_figure.ae#owner -->
 ```aether
 ask(owned, t)                                  // as character.move, through netanim
-engine.engine_update(oe, STEP)
+engine.update(oe, STEP)
 netanim.sent(nh, now)                          // after the engine's step: the tick closed and streamed
 ```
 
@@ -38,7 +38,7 @@ seen = netanim.add(nc, we, wc, false)          // the host's figure, laid from i
 ```aether
 while nc != null && netanim.due(nc, now) && netanim.playing(nc) + 1 < t {
     netanim.play(nc)                               // the next tick's inputs and events to its figures
-    engine.engine_update(we, STEP)
+    engine.update(we, STEP)
     netanim.played(nc)                             // held to the owner's state at that tick
 }
 ```

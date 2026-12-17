@@ -58,7 +58,7 @@ in its block, on either backend:
 
 ```aether,fragment
 lithooks.attach(stalks, wheat(push, 1.0, tint, 0.5, straw), wheathooks_spirv.wheat()) {
-    hook_texture(lithooks.SURFACE_HOOK, 0, straw_texture)    // engine_texture_new's, a loaded texture's
+    hook_texture(lithooks.SURFACE_HOOK, 0, straw_texture)    // engine.texture_new's, a loaded texture's
 }
 ```
 

@@ -15,14 +15,14 @@ scene it was played from. What is saved is declared, not written:
 
 ```aether
 // Once the scene is loaded, as authored: what saves are written over.
-base = persist.baseline(engine.engine_scene(e))
+base = persist.baseline(engine.scene(e))
 persist.set_spawner(make_crate, e as ptr)        // what makes a spawned object back
 
 // Save: the game captured on this frame, written by a worker.
 save_slot(e: *Engine, base: *Baseline, slot: int, played: float) -> *SaveJob {
-    engine.engine_view_render(e, g_thumbnail_view, engine.engine_camera(e))   // a small view
-    picture = engine.engine_view_pixels(e, g_thumbnail_view)     // 160 x 90, RGBA
-    return persist.save_async(engine.engine_scene(e), base, "saves/${slot}.save",
+    engine.view_render(e, g_thumbnail_view, engine.camera(e))   // a small view
+    picture = engine.view_pixels(e, g_thumbnail_view)     // 160 x 90, RGBA
+    return persist.save_async(engine.scene(e), base, "saves/${slot}.save",
                               "Slot ${slot}", played, null, picture, 160, 90)
 }
 // Each frame after: persist.save_finished(job), then save_job_ok or save_job_error.
@@ -39,7 +39,7 @@ list_slot(slot: int) {
 }
 
 // Load: the scene loaded again as authored, then the slot read over it.
-load_slot(e: *Engine, slot: int) -> bool { return persist.load(engine.engine_scene(e), "saves/${slot}.save") }
+load_slot(e: *Engine, slot: int) -> bool { return persist.load(engine.scene(e), "saves/${slot}.save") }
 ```
 
 ## What the frame pays

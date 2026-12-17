@@ -145,7 +145,7 @@ What the kernels' path adds:
 | `size_over_life(t, metres)` | A size curve, up to 8 keys; with none, `size`'s start and end. |
 | `size_vary(share)` | Each its own size, up to that share larger or smaller. |
 | `turbulence(strength, scale)`, `turbulence_speed(m/s)` | Curl noise: a flow with no sources or sinks, so the particles swirl and never bunch up. |
-| `wind(share)` | Carried by the world's wind (`engine_set_wind`) and its gusts, the same gust field the grass and trees sway in. Drag is what carries them: a particle with no drag feels no wind. |
+| `wind(share)` | Carried by the world's wind (`engine.set_wind`) and its gusts, the same gust field the grass and trees sway in. Drag is what carries them: a particle with no drag feels no wind. |
 | `attractor(x, y, z, reach, strength)` | Pulled toward a point (pushed away below 0), falling off to nothing at its reach. |
 | `swirl(x, y, z, reach, strength)` | Pushed round the upright line through a point. |
 | `pushers(strength)` | Pushed away by the world's pushers ([pushers.md](pushers.md)): a walker through the snow, a car through the smoke. |

@@ -356,9 +356,9 @@ rows still act, and the weather dims from whatever they set. The kind is
 one undo step, the rows undo like any row, and the scene file carries all
 of it as the scene's Weather component (the kind by name, the intensity,
 the wind's heading and speed; #895). Underneath,
-the editor holds an `engine.engine_over` -- an Engine wrapped around the
+the editor holds an `engine.over` -- an Engine wrapped around the
 viewport's renderer, camera and light, with no window or loop of its own,
-stepped by the frame with `engine_update` -- so what is written for the
+stepped by the frame with `engine.update` -- so what is written for the
 engine runs in the editor unchanged.
 
 The light section is the light itself: three buttons for its kind -- Sun
@@ -421,7 +421,7 @@ clip planes, whether face and frustum culling were on, the reflections'
 road height and strength, the fog -- whether, where it starts and is
 whole, and its colour, the sky's -- and the sky itself: its colour, the
 hour the sun is set by, and the image it is drawn from when it is drawn
-from one (`skybox.image`, what `engine.engine_set_sky` was given). A
+from one (`skybox.image`, what `engine.set_sky` was given). A
 program that sets a sky -- five of the examples do -- had its scene open
 here under the clear colour until the file carried that name. Each model names its `parent` by index,
 and a `group` is a model with no mesh: a transform its children are

@@ -21,7 +21,7 @@ What the feet do each step:
 slab = engine.object(e, "Slab", null)                  // a 0.1 m slab 8 cm over the floor, 5 m to the side
 behaviour.object_set_position(slab, core.vec3(5.0, 0.13, 0.0))
 physics.box_collider(slab, core.vec3(1.0, 0.05, 1.0), physics.material(0.8, 0.0))
-engine.engine_update(e, STEP)
+engine.update(e, STEP)
 deep = core.vec3(5.0, 0.12, 0.0)                       // 6 cm into its top, nearer its underside
 pressed = physics.ground_below_from(physics.of(e), deep, 0.18, 0.6, 1.6, ikrig.STAND_UP, null)   // come from its top
 risen = physics.ground_below_from(physics.of(e), deep, 0.0, 0.6, 1.6, ikrig.STAND_UP, null)      // come from the floor under it

@@ -72,7 +72,7 @@ import ae3d.loader
 struct Spinner { pitch: float, yaw: float }        // the script's own state
 
 start(state: ptr, go: *GameObject) {               // once, on its first frame
-    cam = engine.engine_camera(engine.of(go))
+    cam = engine.camera(engine.of(go))
     core.camera_look_at(cam, behaviour.object_position(go))
 }
 
@@ -82,14 +82,14 @@ update(state: ptr, go: *GameObject, delta: float) { // every frame
 }
 
 main() {
-    e = engine.engine_new()
+    e = engine.new()
     cube = loader.cube(1.0)
     core.model_set_scale(cube, 20.0, 20.0, 20.0)
     spinner = Spinner { pitch: 18.0, yaw: 30.0 }
     object = engine.object(e, "Cube", cube)
     engine.script(object, "Spinner", &spinner, start, update)
-    engine.engine_run(e)
-    engine.engine_free(e)
+    engine.run(e)
+    engine.free(e)
 }
 ```
 

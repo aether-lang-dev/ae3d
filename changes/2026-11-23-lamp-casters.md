@@ -12,7 +12,7 @@
 - **`core.light_set_shadows(l, false)`**: a light lit but never given a
   map (a window's glow, a fill light). The scene file keeps it as
   `"shadows": false`.
-- **`engine.engine_set_lamp_shadow_limit(e, n)`**: how many lamps a frame
+- **`engine.set_lamp_shadow_limit(e, n)`**: how many lamps a frame
   are shadowed, the nearest first, at most ten.
 - `test_lamp_shadows` (27 checks):
   - a still instance stream drawn into its faces as it settles, then not

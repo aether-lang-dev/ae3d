@@ -1,13 +1,13 @@
 # Fog that thins with height
 
-The engine's distance fog (`engine_set_fog`, `core.fog_distance`) is the same
+The engine's distance fog (`engine.set_fog`, `core.fog_distance`) is the same
 at every height: a hilltop 300 m off is as fogged as the valley floor at
 300 m. Real mist lies in valleys. The fog now thins with height on request:
 whole below a base height, thinning exponentially above it.
 
 ```aether
-engine.engine_set_fog(e, core.fog_distance(20.0, 400.0, core.vec3(0.7, 0.75, 0.8), 1.0))
-engine.engine_set_fog_height(e, 0.0, 0.04, 0.1)    // base, falloff a metre, floor
+engine.set_fog(e, core.fog_distance(20.0, 400.0, core.vec3(0.7, 0.75, 0.8), 1.0))
+engine.set_fog_height(e, 0.0, 0.04, 0.1)    // base, falloff a metre, floor
 ```
 
 or on a `Fog` value, `core.fog_with_height(f, base, falloff, floor)`; or by the
@@ -55,7 +55,7 @@ density summed in 20,000 steps.
 With a falloff of 0 -- every fog made before, and the default -- each site
 computes exactly what it did before: the share is not taken, the distance is
 the distance. Frames are unchanged to the pixel: `examples/lights` and `examples/wheat_field`, 30 ticked frames, 0 pixels apart from the base branch on OpenGL and on Vulkan (lavapipe). The volumetric
-fog (`engine_set_volumetric_fog`, Vulkan's `vkfog`) had its own height
+fog (`engine.set_volumetric_fog`, Vulkan's `vkfog`) had its own height
 falloff already and is untouched; this is the distance fog both renderers
 draw. The sky is not fogged by it.
 

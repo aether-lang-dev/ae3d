@@ -33,7 +33,7 @@ and the newer passes' own (#1275):
   draws, between stamps of their own).
 - `fog`: the volumetric fog over the scene's light.
 - `screen_pass`: a program's pass in the scene's light
-  (`engine_set_screen_pass`).
+  (`engine.set_screen_pass`).
 - `composite`: the tone curve, the colour grade (#1251) and FXAA. The grade
   is a lookup inside the composite's pixel shader, not a pass, so its cost
   is the composite's with it against without.
@@ -319,7 +319,7 @@ against, and every pixel of the quarter of a million impostors past them
 traced its rays too, each under the others. Two things now:
 
 - the rays take a crowd's nearest figures up to a budget
-  (`engine_set_ray_budget`, 2048 unless set): the reach follows the
+  (`engine.set_ray_budget`, 2048 unless set): the reach follows the
   crowd's density frame by frame -- 5.5 m at half a million, the whole
   48 m at twenty thousand -- instead of a fixed distance that takes 40
   figures one day and 40,000 the next;

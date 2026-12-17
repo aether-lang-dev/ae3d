@@ -18,7 +18,7 @@ metrics.meter_reset(m)                                 // a new window
 k = 0
 while k < frames {
     character.move(hero, velocity, facing)
-    engine.engine_update(e, STEP)
+    engine.update(e, STEP)
     metrics.meter_take(m, STEP)                        // after the frame is drawn
     k = k + 1
 }

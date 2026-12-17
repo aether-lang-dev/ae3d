@@ -438,11 +438,11 @@
   Choosing Spot on a light that had never been one gave it a cone of
   ninety degrees -- the whole hemisphere -- and now gives it the
   editor's 20/35.
-- A scene keeps the sky it is drawn under. `engine.engine_set_sky` is
+- A scene keeps the sky it is drawn under. `engine.set_sky` is
   written into the file as `skybox.image` and read back when it opens,
   so `examples/lights.ae` opens in the editor under its own starfield
   rather than the clear colour, and Save keeps it. Five of the examples
-  set a sky and none of it survived the file. `engine.engine_sky_path`
+  set a sky and none of it survived the file. `engine.sky_path`
   reads back the image an engine was given; the editor reports it as
   `sky` for a bounded run, and the roundtrip run asserts it came back.
 
@@ -857,7 +857,7 @@
   strength, the wind's heading and speed as rows, undone and saved with
   the scene (`weather` in the file, the kind by name), and an overcast
   row beside the cloud cover. The weather module runs over the viewport
-  through `engine.engine_over(renderer, api, camera, light)`, an Engine
+  through `engine.over(renderer, api, camera, light)`, an Engine
   around a renderer somebody else draws with, stepped by `engine_update`.
   `tools/drive_editor.py` presses the buttons, reads the file and loads
   it back.
