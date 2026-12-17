@@ -7,6 +7,7 @@ export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
     rm -f "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
+    rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rmdir "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
@@ -57,3 +58,38 @@ ordered="$(printf '%s\n' '90 test_z' '5 test_a' '60 test_z' '1000 absent' '100 t
     bash scripts/order_leaks.sh test_a test_b bench_untimed test_z)"
 test "$ordered" = "$(printf '%s\n' test_z test_b test_a bench_untimed)"
 test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n' test_a test_b)"
+
+# A worker waits for the first run before completing. One build never
+# publishes its status. A timing suite must wait for the pool to drain.
+(
+    TIER=leaks
+    AE3D_CI_GPU=0
+    JOBS=2
+    BUILD_DIR="$tmp"
+    touch "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
+    echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
+    SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/first.ae $tmp/tests/test_late.ae"
+    SUITES_BUILT="$SUITES"
+    prepare_builds() { :; }
+    build_costs() { :; }
+    engine_library_said() { :; }
+    fail() { exit 1; }
+    in_pool() {
+        echo 0 >"$tmp/first.status"
+        for i in 1 2 3 4 5; do
+            if [ -s "$tmp/ran" ]; then touch "$tmp/ready"; return; fi
+            sleep 1
+        done
+        exit 1
+    }
+    run_built_suite() {
+        case "$1" in
+            */test_time.ae|*/test_early.ae) test -s "$tmp/pool-time" ;;
+            */test_late.ae) test -f "$tmp/ready" ;;
+            *) test -s "$tmp/first.status" ;;
+        esac
+        echo "${1##*/}" >>"$tmp/ran"
+    }
+    . scripts/run_built_suites.sh
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae)"
+)

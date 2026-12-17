@@ -202,7 +202,7 @@ GPU_SUITES="test_gpu_fxaa test_frame_cap test_shadow_resolution test_display_mod
     test_instance_streams test_instances test_lamp_clusters
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics
-    test_ray_occlusion test_ray_shadows test_readback_buffers
+    test_ray_occlusion test_ray_shadows test_ray_reflections test_readback_buffers
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
@@ -364,12 +364,16 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     echo $? >"$BUILD_DIR/$target.status"
 }
 
-build_together() {   # build_together <source> [<source>...]
+prepare_builds() {
     rm -rf "$BUILD_DIR"
     mkdir -p "$BUILD_DIR"
     # The C half once, up front: every build below would otherwise race to
     # compile the same objects into the same files.
     ./build.sh --natives >"$BUILD_DIR/natives.log" 2>&1 || true
+}
+
+build_together() {   # build_together <source> [<source>...]
+    prepare_builds
     pool_started=$SECONDS
     in_pool build_one "$@"
     build_costs $((SECONDS - pool_started))
@@ -1021,29 +1025,25 @@ fi
 # time but for the few marked `// ci: optimised` (#511). test_motion's
 # compiles in 4 s for 16, and runs in the same 5.4 s.
 export SUITE_CFLAGS=-O0
-build_together $SUITES_BUILT
-engine_library_said
-unset SUITE_CFLAGS AE3D_CI_LIB_DIR
-: >"$BUILD_DIR/runs"
-runs_started=$SECONDS
-for suite in $SUITES; do
+run_built_suite() {
+    suite="$1"
     name=${suite##*/}
     name=${name%.ae}
     if ! built_ok "$name"; then
         fail "$name (build)"
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
-        continue
+        return
     fi
     if grep -qE "warning|^error" "$BUILD_DIR/$name.log"; then
         fail "$name (build warnings or errors)"
         grep -E "warning|^error|In function|inlined from" "$BUILD_DIR/$name.log" | sed 's/^/        /' | head -30
-        continue
+        return
     fi
     needs_window=0
     grep -q "ae3d.engine" "$suite" && needs_window=1
     if [ "$needs_window" = 1 ] && ! have_display; then
         skip "$name" "no display"
-        continue
+        return
     fi
     if [ "$CI_GL" = report ] && touches_gl "$suite"; then
         run_suite "$name" vulkan
@@ -1054,9 +1054,10 @@ for suite in $SUITES; do
         run_suite "$name" both
     fi
     suite_notes "$output"
-done
+}
+. scripts/run_built_suites.sh
 if [ -s "$BUILD_DIR/runs" ]; then
-    printf '        ran %d in %d s; slowest:' "$(wc -l <"$BUILD_DIR/runs")" "$((SECONDS - runs_started))"
+    printf '        ran %d in %d s; slowest:' "$(wc -l <"$BUILD_DIR/runs")" "$(awk '{s += $1} END {print s}' "$BUILD_DIR/runs")"
     suite_times="$(cat "$BUILD_DIR/runs")"
     sort -rn "$BUILD_DIR/runs" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
     printf '\n'

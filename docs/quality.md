@@ -5,7 +5,7 @@ engine already had every knob such a row turns -- `engine_set_msaa`,
 `engine_set_render_scale`, `engine_set_shadows`, `engine_set_shadow_resolution`,
 `engine_set_lamp_shadow_limit`, `engine_set_anisotropy`, `engine_set_ssao`,
 `engine_set_post` (bloom), `engine_set_volumetric_fog`, `engine_set_ssr`,
-`engine_set_gi`, `engine_set_upscaler` -- and `engine.quality` sets them all
+`engine_set_gi`, `engine_set_ray_reflections`, `engine_set_upscaler` -- and `engine.quality` sets them all
 from one level, each overridable, all readable back.
 
 ```aether
@@ -35,6 +35,13 @@ Use the callback for settings only. The engine owns and reuses the preset.
 For Auto, reapply saved overrides after device selection, as
 `examples/options_menu.ae` does in `begin`.
 
+Local reflections have a separate switch from screen-space reflections.
+Use `engine.engine_set_ray_reflections(e, 32.0, 0.38)` to request a reach
+and roughness cutoff. `engine.quality_ray_reflections(q, false)` suppresses
+local hits while retaining both values for when the preset allows them
+again. `engine.engine_ray_reflections(e)` reports whether the request is
+enabled by the preset, GI mode and device.
+
 ## The levels
 
 | | LOW | MEDIUM | HIGH | ULTRA |
@@ -49,6 +56,7 @@ For Auto, reapply saved overrides after device selection, as
 | Scene's bloom | held off | allowed | allowed | allowed |
 | Scene's volumetric fog | held off | allowed | allowed | allowed |
 | Scene's screen-space reflections | held off | held off | allowed | allowed |
+| Local ray reflections | held off | held off | allowed | allowed |
 | Global illumination, at most | the sky's | the sky's | as asked | as asked |
 
 **HIGH is a new engine.** Its numbers are `engine_new`'s, setting for

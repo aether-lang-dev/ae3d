@@ -208,6 +208,8 @@ struct Damage {
 };
 struct Reflections {
     int count;
+    float reach;
+    float rough_limit;
     vec4 at[8];
     vec4 low[8];
     vec4 high[8];
@@ -790,9 +792,25 @@ mat2 ae3d_shaders_lit_hex_rotation(int cx, int cy, float strength) {
     return mat2(c, -s, s, c);
 }
 
+vec3 ae3d_shaders_lit_cell_random(vec3 cell) {
+    uint a = uint(int(cell.x)) * 1664525 + 1013904223;
+    uint b = uint(int(cell.y)) * 1664525 + 1013904223;
+    uint c = uint(int(cell.z)) * 1664525 + 1013904223;
+    a = a + b * c;
+    b = b + c * a;
+    c = c + a * b;
+    a = a ^ a >> 16u;
+    b = b ^ b >> 16u;
+    c = c ^ c >> 16u;
+    a = a + b * c;
+    b = b + c * a;
+    c = c + a * b;
+    return vec3(float((a >> 8u)), float((b >> 8u)), float((c >> 8u))) * (1.0 / 16777216.0);
+}
+
 vec2 ae3d_shaders_lit_hex_offset(int cx, int cy) {
-    vec2 q = vec2(float(cx), float(cy));
-    return fract(sin(vec2(dot(q, vec2(127.1, 311.7)), dot(q, vec2(269.5, 183.3)))) * 43758.5453);
+    vec3 h = ae3d_shaders_lit_cell_random(vec3(float(cx), float(cy), 0.0));
+    return vec2(h.x, h.y);
 }
 
 Hex ae3d_shaders_lit_hex_setup_at(vec2 uv, vec2 dx, vec2 dy, float rotation) {
@@ -1356,29 +1374,37 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
     return DirectLight(lit, back_fill, through);
 }
 
-vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
-    vec3 grid = FragPos * material.glitter_grains;
-    float footprint = max(length(fwidth(grid)), 1e-4);
-    float level = max(ceil(log2(footprint)), 0.0);
-    if (level > 7.0) {
-        return vec3(0.0);
-    }
-    float scale = exp2(level);
-    vec3 cell = floor(grid / scale);
-    vec3 h = fract(sin(vec3(dot(cell, vec3(127.1, 311.7, 74.7)), dot(cell, vec3(269.5, 183.3, 246.1)), dot(cell, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
-    float chance = min(material.glitter * scale * scale, 1.0);
-    if (h.x > chance) {
-        return vec3(0.0);
-    }
-    vec3 l = normalize(l_in.direction);
-    float lit = max(dot(n, l), 0.0);
-    if (lit <= 0.0) {
-        return vec3(0.0);
+float ae3d_shaders_lit_facet_flash(vec3 n, vec3 halfway, vec3 grid, float scale) {
+    vec3 h = ae3d_shaders_lit_cell_random(floor(grid / scale));
+    float area = scale * scale;
+    if (h.x > material.glitter * area) {
+        return 0.0;
     }
     vec3 k = fract(h * 13.731 + h.yzx * 7.17);
     vec3 facet = normalize(n * 0.6 + (k * 2.0 - vec3(1.0)));
-    float flash = pow(max(dot(facet, normalize(l + v)), 0.0), 900.0);
-    return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength / (scale * scale);
+    return pow(max(dot(facet, halfway), 0.0), 900.0) / area;
+}
+
+vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
+    vec3 grid = FragPos * material.glitter_grains;
+    float footprint = length(fwidth(grid));
+    vec3 l = normalize(l_in.direction);
+    float lit = dot(n, l);
+    if (lit <= 0.0 || footprint >= 256.0) {
+        return vec3(0.0);
+    }
+    vec3 halfway = normalize(l + v);
+    float level = floor(log2(max(footprint, 1.0)));
+    float scale = exp2(level);
+    float flash = ae3d_shaders_lit_facet_flash(n, halfway, grid, scale);
+    if (footprint > scale) {
+        float next_flash = 0.0;
+        if (level < 7.0) {
+            next_flash = ae3d_shaders_lit_facet_flash(n, halfway, grid, scale * 2.0);
+        }
+        flash = mix(flash, next_flash, smoothstep(scale, scale * 2.0, footprint));
+    }
+    return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength;
 }
 
 float ae3d_shaders_lit_screen_occlusion() {
@@ -1506,7 +1532,7 @@ vec3 ae3d_shaders_lit_caustic_light(vec3 world_pos, vec3 norm) {
 }
 
 float ae3d_shaders_lit_ember_hash(vec3 c) {
-    return fract(sin(dot(c, vec3(41.3, 289.1, 157.7))) * 43758.5453);
+    return ae3d_shaders_lit_cloud_hash(c);
 }
 
 float ae3d_shaders_lit_ember_noise(vec3 p) {
@@ -1530,8 +1556,8 @@ vec3 ae3d_shaders_lit_ember_light() {
             for (int x = -1; x <= 1; x += 1) {
                 vec3 o = vec3(float(x), float(y), float(z));
                 vec3 c = i + o;
-                vec3 h = fract(sin(vec3(dot(c, vec3(127.1, 311.7, 74.7)), dot(c, vec3(269.5, 183.3, 246.1)), dot(c, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
-                float d = length(o + h - f);
+                vec3 delta = o + ae3d_shaders_lit_cell_random(c) - f;
+                float d = dot(delta, delta);
                 if (d < f1) {
                     f2 = f1;
                     f1 = d;
@@ -1542,7 +1568,7 @@ vec3 ae3d_shaders_lit_ember_light() {
             }
         }
     }
-    float crack = 1.0 - smoothstep(0.0, 0.07, f2 - f1);
+    float crack = 1.0 - smoothstep(0.0, 0.07, sqrt(f2) - sqrt(f1));
     float hn = ae3d_shaders_lit_ember_hash(nearest);
     float hot = ae3d_shaders_lit_ember_noise(nearest * 0.2) * 0.75 + hn * 0.25;
     float breath = 0.75 + 0.25 * sin(world.time * (0.9 + hn * 1.6) + hn * 37.0);

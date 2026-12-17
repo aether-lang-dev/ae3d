@@ -6,20 +6,43 @@ Run these commands in Bash from the repository root. Build each example once, th
 
 ## Meridian
 
+[![The moving lamp and trefoil reflected in the circular dais](images/meridian-tour.webp)](images/meridian-tour.webp)
+
+*12 seconds of engine output. The camera tracks across the hall as the
+lamp moves from amber to blue. [Open the clip](images/meridian-tour.webp) to replay it.*
+
 ```bash
 ./build.sh examples/atrium.ae
-AE3D_API=vulkan AE3D_PROBE_SIZE=256 AE3D_EXPOSURE=0.5 ./build/atrium
+AE3D_API=vulkan AE3D_PROBE_SIZE=256 AE3D_CINEMATIC=1 ./build/atrium
 ```
 
-Aether builds a closed trefoil from 384 rings of 40 vertices. A local
-probe captures the hall once, excluding the knot itself. As the knot
-turns, the polished surface reflects the hall and the luminous dial.
-The 96 marks around the dial share one instanced mesh. The README shows
-the Vulkan path with volumetric fog and a local reflection probe. OpenGL
-uses environment lighting without those two effects.
+Press **C** to switch between the tracking shot and free flight. Use
+**WASD** and the right mouse button to explore. **P** pauses the sculpture,
+the moving lamp and the tracking shot. **R** returns to the center.
 
-Press **P** to pause the rotation. Use **WASD** and the right mouse
-button to inspect the reflections. Press **R** to return to the center.
+Watch the illuminated sphere pass over the dais. With Vulkan ray queries,
+the sphere and the knot appear in the polished surfaces as they move.
+For a comparison with identical lighting, repeat the command with
+`AE3D_RAY_REFLECTIONS=0`. A box probe captures the hall once, excluding
+both moving objects. OpenGL uses environment lighting.
+
+The trefoil has 384 longitudinal segments and 40 around its cross-section.
+The duplicated UV seam carries a brushed roughness map. The floor uses a
+separate stone finish. Rebuild both textures with `./build.sh tools/make_meridian.ae && ./build/make_meridian`.
+The 96 marks on the dial share one instanced mesh.
+
+### Local reflections
+
+Call `engine.engine_set_ray_reflections(e, 32.0, 0.38)` for Meridian's
+settings. The engine defaults to zero reach. A glossy pixel traces to
+the nearest rigid mesh or mesh instance, including alpha-tested holes.
+The shader estimates the hit color from the texture mean, emission, sky
+and shadowed directional light. Single-material metallic hits sample the
+prefiltered environment. Groups share an area approximation weighted
+by index count. Transparent, skinned and wind-deformed geometry are
+excluded from local hits. A miss or a surface outside the configured
+range keeps the existing probe or sky reflection. Disabling GI also
+disables local reflections.
 
 ## Material studio
 

@@ -247,9 +247,25 @@ mat2 ae3d_shaders_lit_hex_rotation(int cx, int cy, float strength) {
     return mat2(c, -s, s, c);
 }
 
+vec3 ae3d_shaders_lit_cell_random(vec3 cell) {
+    uint a = uint(int(cell.x)) * 1664525 + 1013904223;
+    uint b = uint(int(cell.y)) * 1664525 + 1013904223;
+    uint c = uint(int(cell.z)) * 1664525 + 1013904223;
+    a = a + b * c;
+    b = b + c * a;
+    c = c + a * b;
+    a = a ^ a >> 16u;
+    b = b ^ b >> 16u;
+    c = c ^ c >> 16u;
+    a = a + b * c;
+    b = b + c * a;
+    c = c + a * b;
+    return vec3(float((a >> 8u)), float((b >> 8u)), float((c >> 8u))) * (1.0 / 16777216.0);
+}
+
 vec2 ae3d_shaders_lit_hex_offset(int cx, int cy) {
-    vec2 q = vec2(float(cx), float(cy));
-    return fract(sin(vec2(dot(q, vec2(127.1, 311.7)), dot(q, vec2(269.5, 183.3)))) * 43758.5453);
+    vec3 h = ae3d_shaders_lit_cell_random(vec3(float(cx), float(cy), 0.0));
+    return vec2(h.x, h.y);
 }
 
 Hex ae3d_shaders_lit_hex_setup_at(vec2 uv, vec2 dx, vec2 dy, float rotation) {
