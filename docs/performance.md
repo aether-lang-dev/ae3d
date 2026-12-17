@@ -100,6 +100,29 @@ advancing: the simulation -- which is where a frame goes once the device
 is done with it: half a million zombies are 8 ms of device and 25 of
 simulation.
 
+## Night Line reflection costs
+
+The [Night Line benchmark](testing.md#night-line-reflection-costs) repeats
+one camera rail and changes only the requested reflection path. The table
+shows median frame rates from three runs per mode on an RTX 4070 Ti with
+Windows, Vulkan, immediate presentation and 4? MSAA. Each release run
+measured 1,200 frames after ten warm-up frames. Ray queries remained
+available for the rest of the lighting in every run.
+
+| Render size | Reflections off | Screen space | Ray queries |
+| --- | ---: | ---: | ---: |
+| 960 ? 540 | 351.5 FPS | 341.2 FPS | 346.9 FPS |
+| 1280 ? 720 | 273.4 FPS | 250.1 FPS | 260.4 FPS |
+| 1600 ? 900 | 222.8 FPS | 197.8 FPS | 203.0 FPS |
+
+At 1600 ? 900, the median GPU scene time was 2.02 ms with reflections
+off, 2.08 ms with screen-space reflections and 2.27 ms with ray queries.
+The corresponding post-processing times were 0.35, 0.52 and 0.30 ms.
+The two reflection paths add work at different stages. Compare both
+stages and the end-to-end rate. These measurements describe one machine
+and camera path. Other builds were finishing on the host during the
+first few runs, and the frame-rate ranges overlap.
+
 ## Measuring lamp ray budgets
 
 Run `./build.sh tools/measure_lamp_rays.ae && ./build/measure_lamp_rays`
