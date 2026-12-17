@@ -51,7 +51,7 @@ import os
 import re
 import sys
 
-EXPORTER_VERSION = 4
+EXPORTER_VERSION = 5
 
 # What the vertex shader's bone array holds; ae3d.skin says the same number.
 MAX_BONES = 48
@@ -891,6 +891,7 @@ def principled_surface(material):
                "roughness": 0.5, "texture": None, "normal": None,
                "emission": (0.0, 0.0, 0.0), "emission_image": None,
                "cutout": None, "double_sided": False, "blend": False,
+               "alpha": 1.0,
                "coat": 0.0, "coat_roughness": 0.03,
                "roughness_image": None, "metallic_image": None}
     if not material:
@@ -917,9 +918,14 @@ def principled_surface(material):
         if base is not None:
             surface["diffuse"] = tuple(base.default_value[:3])
             surface["texture"] = linked_image(base)
-        clip = alpha_clip(node.inputs.get("Alpha"))
+        alpha = node.inputs.get("Alpha")
+        clip = alpha_clip(alpha)
         if clip is not None:
             surface["cutout"] = clip
+        # Its own alpha (#1558): a constant on the socket, as glTF's
+        # exporter writes baseColorFactor's alpha. A clear pane, a visor.
+        if alpha is not None and not alpha.is_linked:
+            surface["alpha"] = float(alpha.default_value)
         for name, key in (("Metallic", "metallic"), ("Roughness", "roughness")):
             socket = node.inputs.get(name)
             if socket is not None:
@@ -1015,6 +1021,12 @@ def write_mtl(material, path, out_directory, open_mesh=True):
         if written_texture:
             lines.append("map_d %s" % written_texture)
         lines.append("alpha_mode BLEND")
+        # And how much of it shows (#1558), OBJ's own "d", written only
+        # under 1 so an opaque blend's file reads as it did. Without it a
+        # polycarbonate windscreen of alpha 0.14 was drawn opaque: the
+        # loader reads "d" into the material's alpha, and nothing said it.
+        if surface["alpha"] < 1.0:
+            lines.append("d %.6f" % rounded(surface["alpha"]))
     # A clear coat (#1387), only where there is one, so an uncoated
     # material's file reads as it did.
     if surface["coat"] > 0.0:
