@@ -5,5 +5,5 @@
 - Start clustered warmup while the first full frame is in flight in the 600-tile benchmark. Report its scene and shadow times separately.
 - Keep OpenGL exposure meter objects with their renderer and release them before the context closes. Test same-size context recreation.
 - Speed up lossless OpenGL and Vulkan frame captures with the PNG Sub filter. Keep asset and save-slot encoding unchanged.
-- Expose named sole points to compiled Aether clients. Reuse the optimized library for cluster cuts and let ready Mac tests run while earlier targets compile.
-- Classify suites once for the build workers, report source build reasons and slow benchmarks, and redistribute two long Linux suites and one Intel macOS suite.
+- Expose named sole points, goal projections and get-up reports to compiled Aether clients. Reuse the optimized library for cluster cuts and let ready Mac tests run while earlier targets compile.
+- Classify suites once for the build workers, report source build reasons and slow benchmarks, and redistribute two long suites each on Linux and macOS. Log each leak worker's progress and duration.
