@@ -93,7 +93,8 @@ fragment ae_world_text_frag_out ae_world_text_fragment(
     if (a < 0.002) {
         discard_fragment();
     }
-    ae_out.out_colour = float4(ae3d_shaders_skydome_display_radiance(colour), a);
+    float3 light = ae3d_shaders_skydome_display_radiance(colour) * max(colour, float3(1.0));
+    ae_out.out_colour = float4(light, a);
     ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, jitter), 0.0, 0.0);
     return ae_out;
 }

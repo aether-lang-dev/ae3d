@@ -40,6 +40,75 @@ time, even if GitHub filled in a start timestamp. The report only calls out
 a failure to acquire a hosted runner when the check annotation confirms it.
 A failed-only retry can reuse successful jobs from an earlier attempt.
 
+## Build and benchmark costs
+
+The CI build report groups source builds by the reason they skipped the
+shared library. `dependency` covers suites importing physics or contrib
+directly. `script` covers dynamically loaded code. `optimised` preserves
+whole-program timing requirements. `library-fallback` identifies individual
+consumers that failed to link, with the compiler log in the build directory.
+`library-unavailable` means the library itself failed to build.
+`standalone` includes builds outside the library pool. These are totals
+across workers, so they can exceed elapsed time. Benchmark execution has
+its own slowest-three report.
+
+On the headless macOS workers the test runner scans for completed builds
+in queue order. A later suite can run while an earlier target compiles.
+One foreground process runs tests. Suites that time their work or require
+an optimized build wait for the pool to drain. A missing build status
+still fails its suite when the workers finish.
+
+Aether 0.993 leaves tuple results out of compiled packages
+([Aether #4100](https://github.com/aether-lang-dev/aether/issues/4100)).
+Use `ikrig.sole_points(feet, rig, worlds, side)` for a ground-space heel,
+pad and toe in one value. The existing `ikrig.feet_soles` tuple remains
+available in source builds.
+
+## Night Line reflection costs
+
+Run on a Vulkan device with ray queries, GPU timestamps and immediate
+presentation. Build the release executable once. Run from the repository
+root with the window size supported by your desktop.
+
+```bash
+./build.sh examples/night_line.ae
+python3 scripts/bench_night.py build/night_line --width 1600 --runs 3
+```
+
+The script runs the same 60 Hz camera rail with local reflections off,
+screen-space reflections forced, and automatic ray selection. It keeps ray
+queries available for lighting in every mode. Each run discards the first
+ten frames and measures the next 1,200 by default. The order rotates to
+spread warm-up costs across modes. The last three rows give column medians.
+
+The benchmark rejects clipped window sizes, FIFO fallback, missing GPU
+timing, a different frame count or unexpected reflection settings.
+`AE3D_PERF=1` reports enabled frames for each reflection path. These
+counters measure settings. They do not count individual ray hits.
+
+## Sky coverage comparison
+
+Build `examples/smooth_terrain.ae` once. With the camera fixed, switch
+cloud coverage between 38 and 0 at each of the two views. Use the same
+frame count and time step on each backend.
+
+```bash
+for api in vulkan opengl; do
+    for aim in 850 -450; do
+        for clouds in 38 0; do
+            echo "$api aim=$aim clouds=$clouds"
+            AE3D_API=$api AE3D_AIMY=$aim AE3D_CLOUDS=$clouds \
+            AE3D_TICK=60 AE3D_FRAMES=200 AE3D_PERF=1 \
+            AE3D_WIDTH=1280 AE3D_HEIGHT=720 ./build/smooth_terrain
+        done
+    done
+done
+```
+
+Compare `sky` in the Vulkan stage report. The higher aim exposes more sky.
+OpenGL reports the whole scene, including terrain and water. A difference
+between views cannot isolate the cost of the sky on that backend.
+
 For exact picking comparisons, keep the sky lighting fixed over the
 reference, picked and following frames. The probes refine their lighting
 each frame even for a stationary camera. The GI suite separately checks

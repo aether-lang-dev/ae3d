@@ -1,0 +1,10 @@
+- Cache plaza overlap samples once per walker and simulation step. Preserve the scorecard, contact checks and simulation order.
+- Support uniform screen-space reflection roughness on polished planes. Preserve the street material by default.
+- Add Night Line, a moving train scene with luminous world text, and fade screen-space reflections near uncertain depth hits and raised curbs.
+- Expose the local penetration measurement for deck edges and curbs. Print accepted snapshot ticks and view times when UDP interpolation misses its budget.
+- Start clustered warmup while the first full frame is in flight in the 600-tile benchmark. Report its scene and shadow times separately.
+- Build permanent TrueType signs with `loader.lettering` so ray reflections can see the station name.
+- Keep OpenGL exposure meter objects with their renderer and release them before the context closes. Test same-size context recreation.
+- Speed up lossless OpenGL and Vulkan frame captures with the PNG Sub filter. Keep asset and save-slot encoding unchanged.
+- Expose named sole points, goal projections and get-up reports to compiled Aether clients. Reuse the optimized library for cluster cuts and let ready Mac tests run while earlier targets compile.
+- Classify suites once for the build workers, report source build reasons and slow benchmarks, and redistribute two long suites each on Linux and macOS. Log each leak worker's progress and duration.

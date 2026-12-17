@@ -4,6 +4,27 @@
 
 Run these commands in Bash from the repository root. Build each example once, then change the environment variables between runs to compare the same scene.
 
+## Night Line
+
+[Night Line source](../examples/night_line.ae) | [10-second camera pass](images/night-line.webp)
+
+```bash
+./build.sh examples/night_line.ae
+AE3D_API=vulkan AE3D_CINEMATIC=1 ./build/night_line
+```
+
+Look across the platform at North Quay as the last train rolls through.
+Watch the station name in the polished floor and train windows. The four
+signs share one mesh for the name. The departure time and platform number
+use live world text, so the ray reflections omit those smaller labels.
+Pause with **P** and switch bloom with **B** to see how far the lettering
+lights the surrounding pixels. **V** toggles floor reflections. The scene
+uses local rays where available and screen-space reflections elsewhere.
+On a ray-capable GPU, press **R** to force screen-space reflections and
+press it again to restore automatic selection. With the train paused,
+tap **N** to advance the train, lamp and camera rail by 1/60 second.
+**C** releases the camera for right-mouse and **WASD** flight.
+
 ## Nocturne
 
 [Nocturne source](../examples/nocturne.ae) | [12-second camera pass](images/nocturne.webp)

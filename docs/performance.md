@@ -100,6 +100,44 @@ advancing: the simulation -- which is where a frame goes once the device
 is done with it: half a million zombies are 8 ms of device and 25 of
 simulation.
 
+## Night Line reflection costs
+
+The [Night Line benchmark](testing.md#night-line-reflection-costs) repeats
+one camera rail and changes only the requested reflection path. The table
+shows median frame rates from three runs per mode on an RTX 4070 Ti with
+Windows, Vulkan, immediate presentation and 4x MSAA. Each release run
+measured 1,200 frames after ten warm-up frames. Ray queries remained
+available for the rest of the lighting in every run.
+
+| Render size | Reflections off | Screen space | Ray queries |
+| --- | ---: | ---: | ---: |
+| 960 x 540 | 599.1 FPS | 574.9 FPS | 586.5 FPS |
+| 1280 x 720 | 490.5 FPS | 463.7 FPS | 472.5 FPS |
+| 1600 x 900 | 392.3 FPS | 368.4 FPS | 374.5 FPS |
+
+At 1600 x 900, median GPU scene times were 1.30 ms with local reflections
+off, 1.30 ms with screen-space reflections and 1.41 ms with ray queries.
+The corresponding post-processing times were 0.19, 0.32 and 0.19 ms.
+The two reflection paths add work at different stages. Compare both
+stages and the end-to-end rate.
+
+These measurements include the instanced station lettering. The sweep
+ran after the build and test jobs finished on this machine. Repeat it on
+your target GPU before choosing a reflection path.
+
+## Frame capture
+
+`AE3D_SNAPSHOT` and `AE3D_SNAPSHOT_BURST` write lossless RGBA images on
+OpenGL and Vulkan. Captures use the [PNG Sub filter](https://www.w3.org/TR/png-3/#filter-types)
+and level 3 compression. The first pixel in each row stays intact, then
+each channel stores its difference from the previous pixel modulo 256.
+The ordinary asset and save-slot encoders keep their previous settings.
+
+Capture includes readback, compression and file writes. Disable it for
+frame-rate measurements. To time the encoder separately, compare
+`png.write` and `png.write_frame` on the same top-down RGBA buffers and
+check every decoded channel, including alpha.
+
 ## Measuring lamp ray budgets
 
 Run `./build.sh tools/measure_lamp_rays.ae && ./build/measure_lamp_rays`
@@ -376,8 +414,8 @@ emitters).
 
 | | before | after |
 |---|---|---|
-| growing, ms a frame | 20.3–20.6 | 3.10–3.13 |
-| moving, not growing, ms a frame | 4.84–5.06 | 4.82–4.86 |
+| growing, ms a frame | 20.3â€“20.6 | 3.10â€“3.13 |
+| moving, not growing, ms a frame | 4.84â€“5.06 | 4.82â€“4.86 |
 
 `test_vk_rings` holds it:
 - a stream creeping from 1 to 256 instances remakes its ring 9 times, where
@@ -393,7 +431,7 @@ A text parse of an OBJ is fast for text (#396); not doing it again is faster (#4
 - **Where.** `AE3D_MESH_CACHE` names the directory; without it the cache is `build/cache/meshes` when the program runs where there is a `build/` directory, and off otherwise. `AE3D_MESH_CACHE=off` turns it off.
 - **When it is written.** Not during the load: the files are queued, and handed to one worker (`std.worker`) when a scene has loaded and at the end of every frame (`loader.cache_flush()`). A few hundred small files written beside the parse cost it half again its time on Windows.
 - **What is never cached.** A skinned or baked load (its weights and occlusion are written per position, which only a parse can place), and a source modified within the two seconds before its parse began: modification times are to the second, so a write in that second could otherwise be read stale.
-- **What decides a hit.** The path, size and time in the file against the source's now. The directory is listed once, so a source without a cache file costs no disk probe (a missed probe is 40 µs on Windows).
+- **What decides a hit.** The path, size and time in the file against the source's now. The directory is listed once, so a source without a cache file costs no disk probe (a missed probe is 40 Âµs on Windows).
 
 The street's 305 OBJs (`resources/blender/zombie_street`, 7.6 MB of text), loaded one after another, on Windows:
 

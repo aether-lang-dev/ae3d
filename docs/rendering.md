@@ -102,7 +102,13 @@ The feature list in full, with the reasoning behind each. The [README](../README
   MSAA, FXAA and bloom, a colour grade from a strip PNG or a .cube
   ([Colour grading](#colour-grading)). Screen-space reflections on wet
   surfaces on Vulkan.
-- **A wet road, not a mirror.** The reflection (`engine.set_ssr(e, on,
+- **Polished planes.** Call `engine.set_ssr_roughness(e, roughness)`
+  alongside `engine.set_ssr` to give the plane a uniform finish on Vulkan
+  and OpenGL. Zero samples the reflected image sharply. Positive values up
+  to one widen the sampling cone. A negative value restores the default
+  puddles. The setting can change during a run. It only affects the
+  screen-space pass, which cannot recover objects outside the view.
+- **Wet roads.** The reflection (`engine.set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
@@ -1586,10 +1592,32 @@ colour, offset)` a run moved `offset` right and down along the text's own axes.
 Both are in the size's units, so a share of the em at any size, and each is a
 run (and a draw) of its own, before the text. Like `world_text_depth`, the
 pixels, outline and shadow switches hold for the runs after them until the
-frame's `hud.clear`. Colours are
-display values, as the HUD's, turned to the scene's light the way the clear
-colour is. `hud.clear` forgets the runs after each frame like the rectangles;
-512 runs a frame at most, the rest dropped and said once.
+frame's `hud.clear`. For world text, each RGB channel through 1 is a display value.
+Above 1, it multiplies the linear light of display white before bloom
+and tone mapping. For example, `hud.rgba(3.0, 0.4, 0.1, 0.75)` triples
+red's white radiance and keeps green, blue and coverage unchanged.
+The screen HUD continues to use display colours. `hud.clear` forgets the
+runs each frame. The renderer accepts 512 runs per frame and warns once
+when it drops additional runs.
+
+Vulkan builds its ray scene from models. World text is a separate draw
+after those models, so it can appear in a screen-space reflection while
+the ray-traced reflection shows only the underlying sign. This also
+applies to fixed labels. Raising their brightness affects bloom but
+does not add the glyphs to the ray scene.
+
+For a permanent sign, build a model once with `loader.lettering(path, text, em)`.
+The arguments are a TrueType file, one UTF-8 line and the size of an em in
+world units. The mesh faces +Z, centred on its advance width and line height.
+Apply a material and instance the model like any other static prop. See
+[Night Line](../examples/night_line.ae) for a station name shared by four signs.
+
+The loader follows the [TrueType non-zero winding rule](https://learn.microsoft.com/en-us/typography/opentype/spec/ttch01)
+and uses pair kerning. It does not shape complex scripts or substitute fonts.
+Blank lines, missing glyphs and unsupported contours (including crossings
+inside a tessellation band) return `null`. Check `loader.last_error()` or
+use the live text pass as a fallback. Keep changing labels in the live pass
+to avoid rebuilding meshes and ray acceleration structures.
 
 It is `ae3d.worldtext` (the runs and their vertices, one quad a glyph, laid out
 by `ae3d.glyphs` from the HUD's own atlas at 64 px to the em) drawn by one

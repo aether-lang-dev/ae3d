@@ -74,6 +74,7 @@ void main() {
     if (a < 0.002) {
         discard;
     }
-    out_colour = vec4(ae3d_shaders_skydome_display_radiance(colour), a);
+    vec3 light = ae3d_shaders_skydome_display_radiance(colour) * max(colour, vec3(1.0));
+    out_colour = vec4(light, a);
     out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, jitter);
 }
