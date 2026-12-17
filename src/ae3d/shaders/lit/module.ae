@@ -49,6 +49,7 @@ import std.string
 import ae3d.gpu
 import ae3d.gpu (GpuShader, GpuLayout, vertex)
 import ae3d.shaders.frame
+import ae3d.shaders.skyprobe (oct_decode)
 import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, Reflections, WorldLight, WorldState, Weather, Presses)
 import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, texture_layer_lod, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
                        abs, sign, clamp, smoothstep, mix, fract, floor, min_v3, max_v3, clamp_v3, mix_v3, mix_v4,
@@ -62,7 +63,7 @@ import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, text
                        yzx, zy, zyx, xzy, xy_v3, vec3_of_v2, yx, AccelerationStructure, ray_query, ray_query_initialize,
                        ray_query_proceed, ray_query_committed_hit, ray_flag_opaque, ray_flag_terminate_on_first_hit, instance_index,
                        ray_query_candidate_triangle, ray_query_candidate_custom_index, ray_query_candidate_primitive,
-                       ray_query_candidate_barycentrics, ray_query_confirm)
+                       ray_query_candidate_barycentrics, ray_query_confirm, ray_hit_index, ray_hit_triangle, ray_hit_distance, ray_hit_normal)
 
 exports (
     Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin, LitVertex, LitPlainVertex, LitVaryings, LitOut,
@@ -3755,7 +3756,19 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             shut = shut0 * ray_occlusion_factor(scene, cuts, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion,
                                                 world.ray_occlusion_strength)
         }
-        colour0 = coat_sky_probed(sky_lit_probed(norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
+        bounce = splat4(0.0)
+        if reflections.reach > 0.01 && adjusted < reflections.rough_limit && world.gi_off == 0 && shading.ibl != 0 {
+            reflected_dir = reflect(-view_dir, norm)
+            face = normalize(f.Normal)
+            if dot(face, view_dir) < 0.0 { face = -face }
+            if dot(face, reflected_dir) > 0.0 {
+                hit_light = mirror_light(scene, cuts, f.FragPos, face, reflected_dir, reflections.reach, world.lights[0], sky_irradiance,
+                                         sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps)
+                fade = 1.0 - smoothstep(reflections.rough_limit * 0.5, reflections.rough_limit, adjusted)
+                bounce = vec4(xyz(hit_light), hit_light.w * fade)
+            }
+        }
+        colour0 = coat_sky_probed(sky_lit_probed(bounce, norm, view_dir, albedo, f0, adjusted, metal, ndotv, world.gi_off, shading.ibl,
                                                  shading.ibl_intensity, sky_irradiance, sky_light, brdf_lut, f.FragPos, probes.on,
                                                  probes.dims, probes.base, probes.spacing, probes.atlas, ddgi_irradiance,
                                                  ddgi_distance, ddgi_state, material.diffuse_transmission, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps),
@@ -3899,6 +3912,54 @@ ray_hit(scene: AccelerationStructure, cuts: Vec4s, origin: vec3, near: float, di
         }
     }
     return ray_query_committed_hit(q)
+}
+
+// Trace the nearest opaque surface, confirming masked triangles only
+// where their coverage is solid. The instance table is shared with the
+// shadow pass. Mask 4 excludes geometry without a reflection record.
+@quotable
+mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, reach: float,
+             key: WorldLight, sky: Texture, sky_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8],
+             rhigh: vec4[8], reflection_maps: TextureArray) -> vec4 {
+    origin = p + n * 0.004
+    q = ray_query()
+    ray_query_initialize(q, scene, 0, 4, origin, 0.004, dir, reach)
+    while ray_query_proceed(q) {
+        if ray_query_candidate_triangle(q) {
+            if !cut_through(cuts, ray_query_candidate_custom_index(q), ray_query_candidate_primitive(q),
+                            ray_query_candidate_barycentrics(q)) {
+                ray_query_confirm(q)
+            }
+        }
+    }
+    if !ray_query_committed_hit(q) { return splat4(0.0) }
+    entry = vec4s_at_i(cuts, ray_hit_index(q))
+    if entry.z <= 0.0 { return splat4(0.0) }
+    surface = vec4s_at_i(cuts, int_of(entry.z))
+    glow = vec4s_at_i(cuts, int_of(entry.z) + 1)
+    primitive = ray_hit_triangle(q)
+    packed_n = int_of(lane_at(vec4s_at_i(cuts, int_of(entry.w) + primitive / 4), primitive % 4))
+    local_n = oct_decode(vec2(float_of(packed_n & 4095), float_of(packed_n >> 12)) / 2047.5 - splat2(1.0))
+    normal = ray_hit_normal(q, local_n)
+    if dot(normal, dir) > 0.0 { normal = -normal }
+    t = ray_hit_distance(q)
+    hit = origin + dir * t + normal * 0.004
+    light = rgb(texture_lod(sky, oct_uv(normal, 16.0), 0.0))
+    if key.kind == 1 && key.intensity > 0.0 {
+        toward = normalize(key.direction)
+        facing = dot(normal, toward)
+        if facing > 0.0 && !ray_hit(scene, cuts, hit, 0.004, toward, 10000.0) {
+            light = light + key.colour * kelvin_to_rgb(key.temperature) * (key.intensity * facing)
+        }
+    }
+    radiance = xyz(glow) + xyz(surface) * light * ((1.0 - surface.w) / 3.14159265)
+    // Close a metallic hit with the prefiltered environment, without
+    // launching another reflection ray.
+    if surface.w > 0.0 {
+        env = scene_reflection(hit, reflect(dir, normal), glow.w, sky_map, rcount, rat, rlow, rhigh, reflection_maps)
+        radiance = radiance + env * xyz(surface) * surface.w
+    }
+    return vec4(radiance, 1.0 - smoothstep(reach * 0.85, reach, t))
 }
 
 // Whether a ray passes through a cut-out surface's triangle `triangle` of
@@ -4287,7 +4348,7 @@ ddgi_irradiance(p: vec3, n: vec3, v: vec3, r: vec3, beyond: vec3, beyond_r: vec3
 // What the sky gives a surface where the probes may add to it: sky_lit, with
 // the irradiance the probes' where they are on (#537).
 @quotable
-sky_lit_probed(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: float, ndotv: float, gi_off: int, ibl: int,
+sky_lit_probed(bounce: vec4, n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: float, ndotv: float, gi_off: int, ibl: int,
                ibl_intensity: float, sky_irradiance_map: Texture, sky_light_map: Texture, brdf_lut: Texture, frag_pos: vec3,
                probes_on: int, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4, irradiance_map: Texture,
                distance_map: Texture, state: Vec4s, diffuse_through: vec4, rcount: int, rat: vec4[8], rlow: vec4[8], rhigh: vec4[8], reflection_maps: TextureArray) -> vec3 {
@@ -4338,7 +4399,7 @@ sky_lit_probed(n: vec3, v: vec3, albedo: vec3, f0: vec3, rough: float, metal: fl
     // surface by its lobe. What it loses is what is around it, the probes'
     // mean radiance about R, not black.
     reflected = sky_seen_reflection(frag_pos, r, rough, ndotv, around, open_r, over, open_up, sky_light_map, rcount, rat, rlow, rhigh, reflection_maps)
-    specular = reflected * (f0 * ab.x + splat3(ab.y))
+    specular = mix_v3(reflected, xyz(bounce), bounce.w) * (f0 * ab.x + splat3(ab.y))
     return diffuse + specular * ibl_intensity
 }
 

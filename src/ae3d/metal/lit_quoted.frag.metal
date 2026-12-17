@@ -452,13 +452,17 @@ static_assert(__builtin_offsetof(Damage, clamp) == 96, "Damage.clamp: std140");
 
 struct Reflections {
     int count;
-    char ae_pad0[12];
+    float reach;
+    float rough_limit;
+    char ae_pad0[4];
     float4 at[8];
     float4 low[8];
     float4 high[8];
 };
 static_assert(sizeof(Reflections) == 400, "Reflections: std140");
 static_assert(__builtin_offsetof(Reflections, count) == 0, "Reflections.count: std140");
+static_assert(__builtin_offsetof(Reflections, reach) == 4, "Reflections.reach: std140");
+static_assert(__builtin_offsetof(Reflections, rough_limit) == 8, "Reflections.rough_limit: std140");
 static_assert(__builtin_offsetof(Reflections, at) == 16, "Reflections.at: std140");
 static_assert(__builtin_offsetof(Reflections, low) == 144, "Reflections.low: std140");
 static_assert(__builtin_offsetof(Reflections, high) == 272, "Reflections.high: std140");

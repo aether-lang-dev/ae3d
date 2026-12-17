@@ -10,7 +10,7 @@
 
 [![A gold trefoil suspended in a blue and amber colonnade](docs/images/meridian.png)](docs/images/meridian.png)
 
-*Meridian · [Play the scene](docs/gallery.md#meridian) · [Aether source](examples/atrium.ae)*
+*Meridian · [Play the scene or follow the camera tour](docs/gallery.md#meridian) · [Aether source](examples/atrium.ae)*
 
 Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, stream city blocks around a moving camera, or drive a scene from a test and read back the pixels. Aether code defines the game loop, physics, animation and shaders. [Native bindings](native/README.md) connect the engine to the platform.
 

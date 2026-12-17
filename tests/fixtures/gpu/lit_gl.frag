@@ -208,6 +208,8 @@ struct Damage {
 };
 struct Reflections {
     int count;
+    float reach;
+    float rough_limit;
     vec4 at[8];
     vec4 low[8];
     vec4 high[8];

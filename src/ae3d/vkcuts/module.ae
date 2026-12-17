@@ -11,7 +11,8 @@
 //
 // One storage buffer a frame slot (set 2, binding 5), of vec4s:
 //   - an entry for every custom index from 0 (the instance's, vkrays): its
-//     first triangle's vec4 and the surfaces' first vec4, then 0 0; -1 in x
+//     first triangle's vec4 and the surfaces' first vec4, then the bounce's
+//     material and normal offsets (zero when absent); -1 in x
 //     for an index that is no cut-out's;
 //   - then the surfaces: a mesh's triangles, two vec4s each, its corners'
 //     UVs (u0 v0 u1 v1) and then u2 v2, its cover's first vec4 counted from
@@ -30,7 +31,7 @@ import ae3d.vktexture
 import ae3d.geometry
 
 exports (
-    begin, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
+    normals_new, normals_free, bounce, begin, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -75,8 +76,179 @@ var g_buffers: ptr = null            // *HostBuffer[FRAMES]
 var g_buffer_room: ptr = null        // int[FRAMES]: entries the slot's buffer has room for
 var g_buffer_version: ptr = null     // int[FRAMES]: the surfaces' version the slot's buffer holds
 
-// The frame's entries begin: none yet.
-begin() { g_entry_count = 0 }
+// Four triangle normals per vec4. Octahedral encoding fits two 12-bit
+// coordinates in the exact integer range of an f32. The shape owns its
+// table, shared by every instance and released with the mesh.
+struct Normals {
+    data: ptr
+    words: int
+    batch: long
+    offset: int
+    written0: long
+    written1: long
+    at0: int
+    at1: int
+}
+
+var g_batch: long = 0
+var g_words = 0
+var g_serial0: long = 0
+var g_serial1: long = 0
+
+normal_word(mesh: ptr, a: int, b: int, c: int) -> float {
+    ax = geometry.mesh_pos_x(mesh, a)
+    ay = geometry.mesh_pos_y(mesh, a)
+    az = geometry.mesh_pos_z(mesh, a)
+    ux = geometry.mesh_pos_x(mesh, b) - ax
+    uy = geometry.mesh_pos_y(mesh, b) - ay
+    uz = geometry.mesh_pos_z(mesh, b) - az
+    vx = geometry.mesh_pos_x(mesh, c) - ax
+    vy = geometry.mesh_pos_y(mesh, c) - ay
+    vz = geometry.mesh_pos_z(mesh, c) - az
+    x = uy * vz - uz * vy
+    y = uz * vx - ux * vz
+    z = ux * vy - uy * vx
+    ax0 = x
+    ay0 = y
+    az0 = z
+    if x < 0.0 { ax0 = 0.0 - x }
+    if y < 0.0 { ay0 = 0.0 - y }
+    if z < 0.0 { az0 = 0.0 - z }
+    scale = ax0 + ay0 + az0
+    if scale <= 0.0 { return 0.0 }
+    u = x / scale
+    v = z / scale
+    if y < 0.0 {
+        u = 1.0 - az0 / scale
+        v = 1.0 - ax0 / scale
+        if x < 0.0 { u = 0.0 - u }
+        if z < 0.0 { v = 0.0 - v }
+    }
+    return (((u + 1.0) * 2047.5 + 0.5) as int + (((v + 1.0) * 2047.5 + 0.5) as int) * 4096) as float
+}
+
+normals_new(mesh: ptr, count: int) -> ptr {
+    if mesh == null || count < 3 { return null }
+    indexed = geometry.mesh_index_count(mesh) > 0
+    if indexed && geometry.mesh_index_count(mesh) != count { return null }
+    if !indexed && geometry.mesh_vertex_count(mesh) != count { return null }
+    n = calloc(1, sizeof(Normals)) as *Normals
+    if n == null { return null }
+    n.words = (count / 3 + 3) / 4
+    n.data = calloc(n.words, VEC4_BYTES)
+    if n.data == null {
+        free(n as ptr)
+        return null
+    }
+    t = 0
+    while t < count / 3 {
+        a = t * 3
+        b = a + 1
+        c = a + 2
+        if indexed {
+            a = geometry.mesh_index_at(mesh, a)
+            b = geometry.mesh_index_at(mesh, b)
+            c = geometry.mesh_index_at(mesh, c)
+        }
+        (n.data as f32[])[t] = normal_word(mesh, a, b, c) as f32
+        t = t + 1
+    }
+    return n as ptr
+}
+
+normals_free(data: ptr) {
+    if data == null { return }
+    free((data as *Normals).data)
+    free(data)
+}
+
+struct Bounce {
+    normals: ptr
+    red: float
+    green: float
+    blue: float
+    er: float
+    eg: float
+    eb: float
+    metal: float
+    rough: float
+}
+var g_bounces: ptr = null
+var g_bounce_room = 0
+
+bounce(index: int, normals: @keep ptr, red: float, green: float, blue: float, er: float, eg: float, eb: float, metal: float, rough: float) {
+    if index < 0 || normals == null { return }
+    if index >= g_entry_count { entry(index, 0 - 1) }
+    if g_entry_room > g_bounce_room {
+        grown = calloc(g_entry_room, sizeof(Bounce))
+        if g_bounces != null {
+            memcpy(grown, g_bounces, (g_bounce_room * sizeof(Bounce)) as long)
+            free(g_bounces)
+        }
+        g_bounces = grown
+        g_bounce_room = g_entry_room
+    }
+    item = (g_bounces + index * sizeof(Bounce)) as *Bounce
+    item.normals = normals
+    item.red = red
+    item.green = green
+    item.blue = blue
+    item.er = er
+    item.eg = eg
+    item.eb = eb
+    item.metal = metal
+    item.rough = rough
+    n = normals as *Normals
+    if n.batch != g_batch {
+        n.batch = g_batch
+        n.offset = g_words
+        g_words = g_words + n.words
+    }
+}
+
+// A slot can keep the normals when it last saw this same mesh at this
+// offset. An intervening frame, resized buffer or reordered mesh invalidates it.
+write_bounce(frame: int, target: ptr, index: int, base: int, serial: long) {
+    if index >= g_bounce_room { return }
+    item = (g_bounces + index * sizeof(Bounce)) as *Bounce
+    if item.normals == null { return }
+    n = item.normals as *Normals
+    address = base + index * 2
+    first = base + g_entry_count * 2 + n.offset
+    out = target as f32[]
+    out[index * 4 + 2] = address as f32
+    out[index * 4 + 3] = first as f32
+    out[address * 4] = item.red as f32
+    out[address * 4 + 1] = item.green as f32
+    out[address * 4 + 2] = item.blue as f32
+    out[address * 4 + 3] = item.metal as f32
+    out[address * 4 + 7] = item.rough as f32
+    out[address * 4 + 4] = item.er as f32
+    out[address * 4 + 5] = item.eg as f32
+    out[address * 4 + 6] = item.eb as f32
+    last = n.written0
+    at = n.at0
+    if frame == 1 {
+        last = n.written1
+        at = n.at1
+    }
+    if at != first || last < serial - 1 {
+        memcpy(target + first * VEC4_BYTES, n.data, (n.words * VEC4_BYTES) as long)
+    }
+    if frame == 0 {
+        n.written0 = serial
+        n.at0 = first
+    } else {
+        n.written1 = serial
+        n.at1 = first
+    }
+}
+
+begin() {
+    g_entry_count = 0
+    g_batch = g_batch + 1
+    g_words = 0
+}
 
 // Custom index `index` is a cut-out's, whose triangles are at `at`
 // (surface_of, surface_make).
@@ -96,6 +268,7 @@ entry(index: int, at: int) {
     e = g_entries as int[]
     while g_entry_count <= index {
         e[g_entry_count] = 0 - 1
+        if g_entry_count < g_bounce_room { ((g_bounces + g_entry_count * sizeof(Bounce)) as *Bounce).normals = null }
         g_entry_count = g_entry_count + 1
     }
     e[index] = at
@@ -258,17 +431,26 @@ upload() -> bool {
     room = FIRST_ROOM
     while room < g_entry_count { room = room * 2 }
     have = (g_buffers as ptr[])[frame] as *HostBuffer
-    need = (room + g_static_count) * VEC4_BYTES
+    base = room + g_static_count
+    extra = 0
+    if g_words > 0 { extra = g_entry_count * 2 + g_words }
+    // Keep addresses exact and stay within the portable 128 MiB range.
+    if base + extra > 8388608 { return false }
+    need = (base + extra) * VEC4_BYTES
+    serial = g_serial0 + 1
+    if frame == 1 { serial = g_serial1 + 1 }
     if have == null || have.bytes < need || (g_buffer_room as int[])[frame] != room {
-        if have != null { vkhost.host_buffer_free(have) }
+        serial = serial + 1
         size = need
         if have != null && have.bytes > size { size = have.bytes }
+        if have != null { vkhost.host_buffer_free(have) }
         have = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
         (g_buffers as ptr[])[frame] = have as ptr
         if have == null { return false }
         (g_buffer_room as int[])[frame] = room
         (g_buffer_version as int[])[frame] = 0 - 1
     }
+    if frame == 0 { g_serial0 = serial } else { g_serial1 = serial }
     out = have.mapped as f32[]
     e = g_entries as int[]
     i = 0
@@ -283,6 +465,7 @@ upload() -> bool {
         out[i * 4 + 1] = room as f32
         out[i * 4 + 2] = 0.0 as f32
         out[i * 4 + 3] = 0.0 as f32
+        if i < g_entry_count && extra > 0 { write_bounce(frame, have.mapped, i, base, serial) }
         i = i + 1
     }
     if (g_buffer_version as int[])[frame] != g_version && g_static_count > 0 {
@@ -315,6 +498,9 @@ entries() -> int { return g_entry_count }
 
 // Everything gone: the buffers (the device idle), the surfaces and covers.
 reset() {
+    if g_bounces != null { free(g_bounces) }
+    g_bounces = null
+    g_bounce_room = 0
     if g_buffers != null {
         f = 0
         while f < FRAMES {
