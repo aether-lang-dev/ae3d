@@ -5,6 +5,7 @@ uniform float strength;
 uniform mat4 inv_view_projection;
 uniform vec3 view_pos;
 uniform float road_height;
+uniform float surface_roughness;
 uniform mat4 view_projection;
 uniform sampler2D screen;
 uniform sampler2D depth;
@@ -80,10 +81,16 @@ void main() {
     vec3 r = reflect(v, vec3(0.0, 1.0, 0.0));
     float cos_look = clamp(-v.y, 0.0, 1.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - cos_look, 5.0);
-    float pool = ae3d_shaders_ssr_puddle(vec2(p.x, p.z));
+    float pool = 1.0;
+    if (surface_roughness < 0.0) {
+        pool = ae3d_shaders_ssr_puddle(vec2(p.x, p.z));
+    }
     float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
     float wet = mix(0.6, 1.0, pool) * road;
-    float rough = mix(0.35, 0.02, pool);
+    float rough = surface_roughness;
+    if (surface_roughness < 0.0) {
+        rough = mix(0.35, 0.02, pool);
+    }
     float step_len = 0.25;
     vec3 pos = p + r * step_len;
     vec3 prev = p;

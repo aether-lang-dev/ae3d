@@ -102,7 +102,13 @@ The feature list in full, with the reasoning behind each. The [README](../README
   MSAA, FXAA and bloom, a colour grade from a strip PNG or a .cube
   ([Colour grading](#colour-grading)). Screen-space reflections on wet
   surfaces on Vulkan.
-- **A wet road, not a mirror.** The reflection (`engine.set_ssr(e, on,
+- **Polished planes.** Call `engine.set_ssr_roughness(e, roughness)`
+  alongside `engine.set_ssr` to give the plane a uniform finish on Vulkan
+  and OpenGL. Zero samples the reflected image sharply. Positive values up
+  to one widen the sampling cone. A negative value restores the default
+  puddles. The setting can change during a run. It only affects the
+  screen-space pass, which cannot recover objects outside the view.
+- **Wet roads.** The reflection (`engine.set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
