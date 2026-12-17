@@ -50,3 +50,10 @@ before="$(shard_of_late)"
 touch "$tmp/tests/test_early.ae"
 after="$(shard_of_late)"
 test "$before" = "$after"
+
+# A slow suite may have two backend runs. Include each requested target
+# exactly once, including untimed benchmarks, and ignore unrelated timings.
+ordered="$(printf '%s\n' '90 test_z' '5 test_a' '60 test_z' '1000 absent' '100 test_b' |
+    bash scripts/order_leaks.sh test_a test_b bench_untimed test_z)"
+test "$ordered" = "$(printf '%s\n' test_z test_b test_a bench_untimed)"
+test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n' test_a test_b)"

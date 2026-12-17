@@ -9,9 +9,17 @@ triangle; and a way of looking at a scene that does not trust one still.
 
 Run `bash scripts/test_ray_gpu.sh` on a workstation with a ray-query Vulkan
 device, an OpenGL context and a window. It builds each suite once and keeps
-the logs under `build/ray-gate`. The probe and shadow suites require ray
-queries. Environment lighting, scene controls, picking, crowd picking and
-quality also run with `AE3D_NO_RAYS=1`. A skipped check fails this gate.
+the logs under `build/ray-gate`. The GI and ray shadow suites require ray
+queries. Environment lighting, scene controls, picking, crowd picking,
+quality, backend parity, anisotropy, local reflections and Vulkan stage
+timings also run with
+`AE3D_NO_RAYS=1`. A skipped check fails this gate.
+
+The parity suite compares normal maps and material bindings with trilinear
+filtering on both backends. The anisotropy suite measures detail retained
+at 16x versus 1x and compares the two backends. Local reflections run at
+the default 128, at 64 and 256, and at an unsupported 512 to verify the
+fallback. Each run checks the dimensions of all six capture faces.
 
 For exact picking comparisons, keep the sky lighting fixed over the
 reference, picked and following frames. The probes refine their lighting

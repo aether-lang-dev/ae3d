@@ -95,7 +95,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     lamp_shadow_begin, lamp_shadow_tile, lamp_static_begin, lamp_copy, lamp_shadow_generation,
     clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, set_screen_pass_stage, program_reads_depth, queue_screen_draw, clear_screen_draws,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
-    set_bloom_intensity, bloom_intensity, draw_calls, pass_ms, pipeline_binds, set_binds, sample_count,
+    set_bloom_intensity, bloom_intensity, draw_calls, pass_ms, timed_views, pipeline_binds, set_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
@@ -212,7 +212,9 @@ var g_pending_height = 0
 var g_timestamps: ptr = null
 var g_timestamp_ms = 0.0
 var g_timestamps_usable = false
-var g_stamped: ptr = null          // bool[FRAMES] as int
+var g_stamped: ptr = null          // int[FRAMES], carries the submission kind through the fence
+const STAMP_MAIN = 1
+const STAMP_VIEW = 2
 // How many times each slot's frame was begun (its fence reset) and handed to
 // the queue with that fence: a wait that never ends says in these which of the
 // two it was, a fence reset and then never submitted or one submitted and
@@ -221,7 +223,11 @@ var g_begun: ptr = null            // int[FRAMES]
 var g_sent: ptr = null             // int[FRAMES]
 var g_fence_stuck = false          // a fence wait ran out: no more are tried
 var g_stamp_next = 0
-var g_pass_ms: ptr = null          // float[STAGES]
+var g_pass_ms: ptr = null          // float[STAGES], one submission for the profiler
+var g_view_ms: ptr = null          // views awaiting their main submission
+var g_complete_ms: ptr = null      // last complete frame for the HUD, agent and AE3D_PERF
+var g_view_count = 0
+var g_complete_views = 0
 var g_ticks: ptr = null            // long[STAMPS]
 var g_stamp_frames: ptr = null     // int[FRAMES]: the profiler's frame each slot's stamps are of
 var g_stage_sections: ptr = null   // int[STAGES]: the profiler's sections, made when it is first on
@@ -598,6 +604,8 @@ scratch() {
     g_begun = calloc(FRAMES, 4)
     g_sent = calloc(FRAMES, 4)
     g_pass_ms = calloc(STAGES, 8)
+    g_view_ms = calloc(STAGES, 8)
+    g_complete_ms = calloc(STAGES, 8)
     g_ticks = calloc(STAMPS, 8)
     g_stamp_frames = calloc(FRAMES, 4)
     g_scene_clear = calloc(4, 4)
@@ -849,11 +857,15 @@ mark_rays_built() {
 // opaque, occlusion, transparent; and the shadow's: the sorts, the rays'
 // structure, the cascades and the lamps.
 collect_stamps() {
-    if (g_stamped as int[])[g_frame] == 0 { return }
+    kind = (g_stamped as int[])[g_frame]
+    if kind == 0 { return }
     (g_stamped as int[])[g_frame] = 0
     r = vk.vkGetQueryPoolResults(vkdevice.device(), g_timestamps, g_frame * STAMPS, STAMPS, STAMPS * 8, g_ticks, 8,
                                  vk.QUERY_RESULT_64_BIT)
-    if r != vk.SUCCESS { return }
+    if r != vk.SUCCESS {
+        g_view_count = 0
+        return
+    }
     ms = g_pass_ms as float[]
     ms[0] = span(0, STAMP_SHADOW)
     ms[1] = span(STAMP_SHADOW, STAMP_SCENE)
@@ -876,6 +888,24 @@ collect_stamps() {
     ms[15] = span(STAMP_SCENE, STAMP_FOG_START) + span(STAMP_FOG_END, STAMP_SCREEN_START) +
              span(STAMP_SCREEN_END, STAMP_COMPOSITE_START) + span(STAMP_COMPOSITE_END, STAMP_POST)
     profile_stages()
+    // Slots retire in submission order. Count the views preceding a main
+    // draw exactly once, even when a frame spans several trips around the
+    // fence ring. A partial frame must never replace the last complete one.
+    if g_view_count > 0 {
+        i = 0
+        while i < STAGES {
+            ms[i] = ms[i] + (g_view_ms as float[])[i]
+            i = i + 1
+        }
+    }
+    if kind == STAMP_VIEW {
+        memcpy(g_view_ms, g_pass_ms, (STAGES * 8) as long)
+        g_view_count = g_view_count + 1
+    } else {
+        memcpy(g_complete_ms, g_pass_ms, (STAGES * 8) as long)
+        g_complete_views = g_view_count
+        g_view_count = 0
+    }
 }
 
 // The stages of the finished frame into the profiler (AE3D_PROFILE, #1275),
@@ -926,9 +956,12 @@ stage_name(stage: int) -> string {
 // What a stage of the last finished frame cost on the device, in
 // milliseconds.
 pass_ms(pass: int) -> float {
-    if pass < 0 || pass >= STAGES || g_pass_ms == null { return 0.0 }
-    return (g_pass_ms as float[])[pass]
+    if pass < 0 || pass >= STAGES || g_complete_ms == null { return 0.0 }
+    return (g_complete_ms as float[])[pass]
 }
+
+// Auxiliary views included in pass_ms, excluding the main draw.
+timed_views() -> int { return g_complete_views }
 
 pipeline_binds() -> int { return g_pipeline_binds }
 set_binds() -> int { return g_set_binds }
@@ -1132,6 +1165,9 @@ start(width: int, height: int) -> bool {
     g_scene_depth_wanted = false
     g_capture_bypass = false
     memset(g_pass_ms, 0, (STAGES * 8) as long)
+    memset(g_complete_ms, 0, (STAGES * 8) as long)
+    g_view_count = 0
+    g_complete_views = 0
     vktargets.set_render_scale(g_render_scale)
     vktargets.pick_samples(g_samples_wanted)
     if !vktargets.choose_formats(vkdevice.surface()) { return false }
@@ -5118,7 +5154,10 @@ frame_end() -> bool {
 
     stamp_through(STAMP_POST)
     stamped = 0
-    if g_stamp_next == STAMPS { stamped = 1 }
+    if g_stamp_next == STAMPS {
+        stamped = STAMP_MAIN
+        if g_view_frame { stamped = STAMP_VIEW }
+    }
     if g_stamp_frames != null { (g_stamp_frames as int[])[g_frame] = profiler.frame_number() }
     (g_stamped as int[])[g_frame] = stamped
     vk.vkEndCommandBuffer(commands)

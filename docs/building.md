@@ -276,6 +276,9 @@ to read them.
 | `AE3D_JOBS=n` | the job pool's thread count, the machine's by default |
 | `AE3D_AGENT=port` | open the control channel on loopback; `auto` for a port the system picks, written to `AE3D_AGENT_PORT_FILE` ([agent.md](agent.md)) |
 | `AE3D_AGENT_RECORD=path` | write the channel's whole session to `path`, every request and answer, for `tools/agent_replay.ae` ([agent.md](agent.md#recording-a-session-and-replaying-it)) |
+| `AE3D_PROBE_SIZE=64`, `128` or `256` | Vulkan reflection face and filtered map size in texels per side, fixed at startup (default 128) |
+| `AE3D_ENV=path`, `AE3D_ENV_BACKDROP=1` | light the scene from an HDR or EXR panorama and show it behind the scene ([rendering](rendering.md)) |
+| `AE3D_BACKDROP_GAIN=n`, `AE3D_BACKDROP_MIP=n` | backdrop brightness and softness, independent of the light on objects |
 | `AE3D_MSAA=n`, `AE3D_TAA=1`, `AE3D_SSAO=1`, `AE3D_SSR=1` | the anti-aliasing and screen-space passes |
 | `AE3D_RAYS=1` | shadows by ray through the scene's acceleration structure, where the device has ray queries |
 | `AE3D_RAY_SKINNED=n` | how many skinned figures the rays pose a frame, the nearest first (32; 0 leaves them to the shadow map) |
