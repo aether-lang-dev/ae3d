@@ -262,6 +262,15 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
+                        # Main run 50116813872: linux-2 and linux-6 took
+                        # 36 and 37 minutes, linux-3 and linux-4 under 30.
+                        # Keep the normal turn for every other suite.
+                        if [ "$TIER" = suites ] && [ "$SHARD_COUNT" = 6 ]; then
+                            case "$name" in
+                                test_cluster_cut) mine=2 ;;
+                                test_balance) mine=3 ;;
+                            esac
+                        fi
                     else
                         mine=$((turn % SHARD_COUNT))
                     fi
@@ -341,14 +350,29 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     suite marked `// ci: engine-optimised` only needs the library's
     #     optimised engine and can use the regular test harness;
     #   a script it loads, which links the engine library build.sh makes.
-    # (AE3D_CI_LIB_OFF, set beside the library's directory.) The library is
-    # built while the suites that cannot use it are, which go first: a suite
-    # that can waits here for it, and builds from source if it did not build.
-    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1"; then
-        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
+    # Only a classified suite may use the library. The later example and
+    # benchmark pools always use their own source optimisation flags.
+    route=standalone
+    flags="${SUITE_CFLAGS:-}"
+    if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
+        case "$AE3D_CI_ROUTES" in
+            *" $1="*)
+                record=${AE3D_CI_ROUTES#*" $1="}
+                record=${record%% *}
+                route=${record%,*}
+                if [ "${record#*,}" = 1 ]; then flags=""; fi
+                ;;
+            *) echo "unclassified suite $1" >&2; echo 1 >"$BUILD_DIR/$target.status"; return 1 ;;
+        esac
+    elif grep -qE '^// ci: (engine-)?optimised' "$1"; then
+        flags=""
     fi
-    if [ -n "${AE3D_CI_LIB_DIR:-}" ] && ! grep -qE "$AE3D_CI_LIB_OFF" "$1" &&
-       [ "$(cut -d' ' -f1 "$AE3D_CI_LIB_DIR/state")" = built ]; then
+    if [ "$route" = library ]; then
+        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
+        read -r state rest <"$AE3D_CI_LIB_DIR/state"
+        if [ "$state" != built ]; then route=library-unavailable; fi
+    fi
+    if [ "$route" = library ]; then
         lib_out="$PWD/build/$target"
         lib_started=$SECONDS
         if (cd "$AE3D_CI_LIB_DIR/consumer" && ae build --lib "$AE3D_CI_LIB_DIR" "$1" -o "$lib_out") \
@@ -358,16 +382,12 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
             echo 0 >"$BUILD_DIR/$target.status"
             return 0
         fi
+        route=library-fallback
     fi
-    # A suite that times its own code against a budget, or an example whose
-    # start-up builds its world on the CPU, says so and is built as the
-    # engine ships; the rest take SUITE_CFLAGS (see the suites).
-    flags="${SUITE_CFLAGS:-}"
-    # engine-optimised can link the optimised library. Its source
-    # fallback must still optimise the engine, including on Windows.
-    grep -qE '^// ci: (engine-)?optimised' "$1" && flags=""
     AE3D_PROGRAM_CFLAGS="$flags" ./build.sh "$1" "$target" >"$BUILD_DIR/$target.log" 2>&1
-    echo $? >"$BUILD_DIR/$target.status"
+    status=$?
+    echo "source-route $route $target" >>"$BUILD_DIR/$target.log"
+    echo "$status" >"$BUILD_DIR/$target.status"
 }
 
 prepare_builds() {
@@ -404,9 +424,16 @@ build_costs() {
             name = $2; sub(/.*\//, "", name)
             total = $(NF-7) + $(NF-4) + $(NF-1)
             print total, name > "/dev/stderr"
+            seconds_by_name[name] = total
+        }
+        /^source-route / {
+            routes[$2]++
+            route_seconds[$2] += seconds_by_name[$3]
+            if ($2 == "library-fallback") print "        library fallback: " $3
         }
         END {
             if (n) printf "        built %d in %d s, %d at a time: aetherc %d s (%d from its cache), cc %d s, link %d s in all\n", n, wall, jobs, a, cached, c, l
+            for (route in routes) printf "        source %-19s %3d programs %5d s in all\n", route, routes[route], route_seconds[route]
             if (lib) printf "        and %d against libae3d, %d s in all\n", lib, libsecs
         }' 2>"$BUILD_DIR/costs"
     if [ -s "$BUILD_DIR/costs" ]; then
@@ -908,7 +935,7 @@ run_suite() {   # run_suite <name> <backends>
 # four-core Linux runner, where the cores built nothing else while it did.
 # `state` in its directory says how it went once it has: `built <s> <left
 # out>` or `failed <s>`.
-AE3D_CI_LIB_OFF='^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open'
+
 engine_library_start() {
     AE3D_CI_LIB_DIR=""
     [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0
@@ -1013,21 +1040,25 @@ EOF
 step "test suites"
 SUITES="$(suite_sources)"
 engine_library_start
-export AE3D_CI_LIB_DIR AE3D_CI_LIB_OFF
-# Built in this order: the suites the library cannot take first, while it
-# builds, then the ones it can. Run in SUITES' order as before.
+export AE3D_CI_LIB_DIR
 SUITES_BUILT="$SUITES"
-if [ -n "$AE3D_CI_LIB_DIR" ]; then
-    # Classify the shard in one scan. Keep both partitions stable. This
-    # replaces two grep processes per suite on every library-capable runner.
-    source_only="$(grep -lE "$AE3D_CI_LIB_OFF" $SUITES </dev/null || true)"
+if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
+    # One classification for scheduling, worker flags and the cost report.
+    # Keep both partitions stable. Execution still follows SUITES.
+    routes="$(awk -f scripts/suite_routes.awk $SUITES)" || fail "classifying suites"
+    source_only=""
     against_lib=""
-    for s in $SUITES; do
-        case " ${source_only//$'\n'/ } " in
-            *" $s "*) ;;
-            *) against_lib="$against_lib $s" ;;
-        esac
-    done
+    AE3D_CI_ROUTES=" "
+    while read -r s route optimise; do
+        [ -n "$s" ] || continue
+        AE3D_CI_ROUTES="$AE3D_CI_ROUTES$s=$route,$optimise "
+        if [ "$route" = library ]; then
+            against_lib="$against_lib $s"
+        else
+            source_only="$source_only $s"
+        fi
+    done <<< "$routes"
+    export AE3D_CI_ROUTES
     SUITES_BUILT="$source_only $against_lib"
 fi
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
@@ -1698,6 +1729,7 @@ if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
 build_together $benchmarks
+: >"$BUILD_DIR/bench-times"
 for bench in $benchmarks; do
     [ -e "$bench" ] || continue
     name="$(basename "$bench" .ae)"
@@ -1710,6 +1742,7 @@ for bench in $benchmarks; do
         fail "$name (build warnings or errors)"
         continue
     fi
+    bench_started=$SECONDS
     if output="$(AE3D_WIDTH= AE3D_HEIGHT= bounded "$RUN_LIMIT" ./build/"$name" 2>&1)"; then
         pass "$name"
         printf '%s\n' "$output" | sed 's/^/        /'
@@ -1717,7 +1750,13 @@ for bench in $benchmarks; do
         fail "$name"
         printf '%s\n' "$output" | sed 's/^/        /' | head -20
     fi
+    echo "$((SECONDS - bench_started)) $name" >>"$BUILD_DIR/bench-times"
 done
+if [ -s "$BUILD_DIR/bench-times" ]; then
+    printf '        slowest benchmarks:'
+    sort -rn "$BUILD_DIR/bench-times" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
+    printf '\n'
+fi
 
 fi
 

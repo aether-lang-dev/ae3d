@@ -30,6 +30,10 @@ check_split() {
             grep -Fxq tests/test_deaths.ae "$tmp/part"
             grep -Fxq tests/test_balance.ae "$tmp/part"
         fi
+        case "$tier:$k/$n" in
+            suites:2/6) grep -Fxq tests/test_cluster_cut.ae "$tmp/part" ;;
+            suites:3/6) grep -Fxq tests/test_balance.ae "$tmp/part" ;;
+        esac
         echo "$tier $k/$n: $(wc -l < "$tmp/part") targets"
         cat "$tmp/part" >> "$tmp/parts"
     done
@@ -40,6 +44,16 @@ check_split suites 6 1 ""
 check_split leaks 5 0 ""
 check_split apps 2 1 ""
 check_split apps 2 1 1
+
+# No suite with a second copy of physics, contrib or a script may move
+# onto libae3d. Check source and fallback optimisation independently.
+awk -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/whole"
+grep -lE '^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
+awk '$2 != "library" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+grep -lE '^// ci: (engine-)?optimised' tests/test_*.ae > "$tmp/parts"
+awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+printf '%s\n' tests/test_*.ae > "$tmp/parts"
+awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
 # Inserting an earlier suite must leave an existing macOS cache warm.
 cp ci.sh "$tmp/ci.sh"

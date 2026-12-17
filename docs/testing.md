@@ -40,6 +40,41 @@ time, even if GitHub filled in a start timestamp. The report only calls out
 a failure to acquire a hosted runner when the check annotation confirms it.
 A failed-only retry can reuse successful jobs from an earlier attempt.
 
+## Build and benchmark costs
+
+The CI build report groups source builds by the reason they skipped the
+shared library. `dependency` covers suites importing physics or contrib
+directly. `script` covers dynamically loaded code. `optimised` preserves
+whole-program timing requirements. `library-fallback` identifies individual
+consumers that failed to link, with the compiler log in the build directory.
+`library-unavailable` means the library itself failed to build.
+`standalone` includes builds outside the library pool. These are totals
+across workers, so they can exceed elapsed time. Benchmark execution has
+its own slowest-three report.
+
+## Sky coverage comparison
+
+Build `examples/smooth_terrain.ae` once. With the camera fixed, switch
+cloud coverage between 38 and 0 at each of the two views. Use the same
+frame count and time step on each backend.
+
+```bash
+for api in vulkan opengl; do
+    for aim in 850 -450; do
+        for clouds in 38 0; do
+            echo "$api aim=$aim clouds=$clouds"
+            AE3D_API=$api AE3D_AIMY=$aim AE3D_CLOUDS=$clouds \
+            AE3D_TICK=60 AE3D_FRAMES=200 AE3D_PERF=1 \
+            AE3D_WIDTH=1280 AE3D_HEIGHT=720 ./build/smooth_terrain
+        done
+    done
+done
+```
+
+Compare `sky` in the Vulkan stage report. The higher aim exposes more sky.
+OpenGL reports the whole scene, including terrain and water. A difference
+between views cannot isolate the cost of the sky on that backend.
+
 For exact picking comparisons, keep the sky lighting fixed over the
 reference, picked and following frames. The probes refine their lighting
 each frame even for a stationary camera. The GI suite separately checks
