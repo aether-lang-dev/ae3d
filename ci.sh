@@ -1810,11 +1810,12 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
         leak_targets="$ordered"
     fi
     in_pool leak_one $leak_targets
+    . scripts/read_leak_report.sh
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
         name=${suite##*/}
         name=${name%.ae}
-        [ -f "$leak_dir/$name.out" ] || continue
+        [ -x "build/$name" ] || continue
         # Only allocations this code lost count, judged by whose stack they are
         # on rather than by how leaks labelled them.
         #
@@ -1836,8 +1837,11 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
         # this binary. That is what lets the suites using ae3d.engine be
         # checked at all: they were skipped wholesale for opening a window, and
         # the exclusion was hiding a lost model in each of them.
-        output="$(cat "$leak_dir/$name.out")"
-        report="$(printf '%s' "$output" | grep -o '[0-9]* leaks for [0-9]* total leaked bytes' | tail -1)"
+        if ! read_leak_report "$name"; then
+            fail "$name (incomplete leak report)"
+            printf '%s\n' "$output" | tail -n 20 | sed 's/^/        /'
+            continue
+        fi
         lost="$(printf '%s' "$output" | awk -v bin="$name" '
             /^STACK OF /   { inblock = (index($0, "ROOT LEAK") > 0); ours = 0; next }
             inblock && $1 ~ /^[0-9]+$/ && $1 + 0 <= 4 && index($0, bin) { ours = 1 }
@@ -1845,9 +1849,7 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
             END { print n + 0 }
         ')"
         cycles="$(printf '%s' "$output" | grep -c 'ROOT CYCLE')"
-        if [ -z "$report" ]; then
-            skip "$name" "no leak report"
-        elif [ "$lost" -eq 0 ]; then
+        if [ "$lost" -eq 0 ]; then
             if [ "$cycles" -gt 0 ]; then
                 pass "$name (no lost allocations; $cycles system retain cycle(s) from the GPU context)"
             else
