@@ -185,7 +185,7 @@ at half size.
 ## What a frame costs
 
 `benchmarks/bench_black_hole.ae` runs offscreen, because a windowed run reports
-`engine_fps` and that is pinned to the display's refresh: on a 144 Hz panel it
+`engine.fps` and that is pinned to the display's refresh: on a 144 Hz panel it
 hides everything under 6.9 ms. The example reported "144 fps" through an entire
 rewrite from Schwarzschild to Kerr.
 

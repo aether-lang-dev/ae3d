@@ -66,7 +66,7 @@ w = heap.new(Walker)
 w.m = mover.mover_new(a, o)
 b = engine.behaviour_new("walker", w as ptr)
 b.fixed_update = walker_fixed
-engine.engine_add_behaviour(e, b)
+engine.add_behaviour(e, b)
 ```
 
 Asked 3 m/s, the graph plays `move` at 2.999 m/s; let go, it plays `idle` (`examples/docs/graph.ae`, 2026-11-19, `bea4c991`).

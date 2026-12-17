@@ -21,7 +21,7 @@ path = ribbons.ribbon(1.3) {
     ribbon_point(12.0, 4.0)
     ribbon_point(20.0, 15.0)
 }
-engine.engine_add_model(e, ribbons.ribbon_model(path))
+engine.add_model(e, ribbons.ribbon_model(path))
 
 // A cart's two wheel tracks, grown behind it and fading.
 tracks = ribbons.ribbon(0.28) {
@@ -31,7 +31,7 @@ tracks = ribbons.ribbon(0.28) {
     ribbon_fade(9.0)                      // seconds a stretch takes to go
     ribbon_follow(cart)
 }
-engine.engine_add_model(e, ribbons.ribbon_model(tracks))
+engine.add_model(e, ribbons.ribbon_model(tracks))
 
 // Every frame, from the game's update: the followers grown, the old faded.
 ribbons.ribbons_advance(delta)

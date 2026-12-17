@@ -3,7 +3,7 @@
 A day is not one look: a pink dawn, a white noon, an orange dusk and a
 blue night, with a fog and a grade to each. `ae3d.skypalette` keys the
 look of the hours that matter and eases every hour between them, on top of
-the engine's own day (`engine_set_time_of_day`), on Vulkan and OpenGL.
+the engine's own day (`engine.set_time_of_day`), on Vulkan and OpenGL.
 
 ```aether,fragment
 import ae3d.skypalette
@@ -22,7 +22,7 @@ day = skypalette.palette() {
     key(18.5) {                          // dusk
         sun(1.0, 0.50, 0.25, 1.2)
         tint(1.0, 0.5, 0.25, 0.35)
-        grade_with(dusk_grade)           // a grade the engine loaded (engine_load_grade)
+        grade_with(dusk_grade)           // a grade the engine loaded (engine.load_grade)
     }
     key(23.0) {                          // night
         sun(0.5, 0.6, 1.0, 1.0)          // the key light is the moon by now
@@ -53,10 +53,10 @@ key to it, or change one, before attaching it.
 | Part | Setter | Applied as | Left out |
 |---|---|---|---|
 | Sun | `sun(r, g, b, strength)` | the key light's colour; its intensity the hour's sun (`sky.sun_intensity`, the moon's at night) times `strength` | the sky's sun colour for that hour, strength 1 |
-| Sky | `tint(r, g, b, amount)` | the sky's overcast (`engine_set_sky_overcast`): the sky pulled `amount` of the way toward the colour at its own brightness | no tint |
-| Fog | `fog(r, g, b)`, `fog_range(start, end)` | the engine's fog (`engine_set_fog`); a range turns it on | the horizon's colour for that hour, as the engine's day gives it; the scene's own reach |
+| Sky | `tint(r, g, b, amount)` | the sky's overcast (`engine.set_sky_overcast`): the sky pulled `amount` of the way toward the colour at its own brightness | no tint |
+| Fog | `fog(r, g, b)`, `fog_range(start, end)` | the engine's fog (`engine.set_fog`); a range turns it on | the horizon's colour for that hour, as the engine's day gives it; the scene's own reach |
 | Ambient | `ambient(r, g, b, strength)` | a shadowless light of the palette's own from straight overhead | none |
-| Grade | `look(r, g, b, saturation, contrast)` or `grade_with(handle)` | the frame's grade (`engine_set_grade`): the two keys' grades blended | the neutral grade |
+| Grade | `look(r, g, b, saturation, contrast)` or `grade_with(handle)` | the frame's grade (`engine.set_grade`): the two keys' grades blended | the neutral grade |
 
 A part no key sets is never touched: a palette of looks alone grades the
 engine's day and leaves its sky, fog and light as the hour makes them. A
@@ -77,7 +77,7 @@ from one key's grade to the next's, by the share of the span gone.
 
 ## What it builds on
 
-- **The engine's day** (`engine_set_time_of_day`, `ae3d.sky`): the sun's
+- **The engine's day** (`engine.set_time_of_day`, `ae3d.sky`): the sun's
   way across the sky by the hour, the procedural sky (Preetham's) drawn
   from it, the moon as the key light at night, the fog taking the
   horizon's colour. The palette sets the hour first, then colours what the
@@ -88,13 +88,13 @@ from one key's grade to the next's, by the share of the span gone.
   light the sky casts (#655) takes the tint too. A palette is the second
   writer of the overcast after `ae3d.weather`; under a storm, leave the
   tint out of the palette.
-- **The grade** (`ae3d.grade`, `engine_set_grade`), which blends two
+- **The grade** (`ae3d.grade`, `engine.set_grade`), which blends two
   grades and was made for exactly this. `grade.toned(size, tint,
   saturation, contrast)` is new: a grade from numbers, so a preset needs
   no file. The looks are made into the engine's grades the first time the
   palette is applied, with one neutral grade for the keys without one,
   and freed with the palette.
-- **The fog** (`engine_set_fog`) as it is.
+- **The fog** (`engine.set_fog`) as it is.
 - The ambient fill is the one new light: the scene's ambient proper is its
   sky light, which the tint already reaches, and the engine has no flat
   ambient term to scale (no shader was changed). A shadowless directional

@@ -240,8 +240,8 @@ produces:
 ```aether
 scene = gltf.load("Soldier.glb")
 i = 0
-while i < gltf.primitive_count(scene) { engine.engine_add_model(e, gltf.primitive(scene, i)) ; i = i + 1 }
-gltf.play(scene, "Walk", engine.engine_animations(e) as *Registry, true)
+while i < gltf.primitive_count(scene) { engine.add_model(e, gltf.primitive(scene, i)) ; i = i + 1 }
+gltf.play(scene, "Walk", engine.animations(e) as *Registry, true)
 ```
 
 Every node is a model placed by its TRS (or its matrix, decomposed) and
@@ -282,7 +282,7 @@ the scene's warnings, and the rest of the file loads. The palette holds ninety-s
 bones, which is a Mixamo rig with its fingers. `examples/gltf_viewer.ae`
 frames any file on a floor -- every vertex, skinned, over sixteen points of
 the clip it plays, filling 55% of the frame's height from a three-quarter
-view (`engine_frame_points`), a hundred-unit fox and a centimetre arm alike
+view (`engine.frame_points`), a hundred-unit fox and a centimetre arm alike
 -- and plays one of its animations;
 `tests/test_gltf` holds the loader to a two-bone arm it can do the
 arithmetic for, to the Khronos Fox, and to a square written with sparse

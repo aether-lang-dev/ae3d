@@ -80,7 +80,7 @@ surface's friction and restitution and the density. `spec_of(o)` answers
 it for an object with a body; `apply_spec(o, spec)` gives an object a body
 and a collider from one, which is what the editor's Simulate does for
 every object with a record. `attach` registers the module as one of the
-engine's attachment providers, so `engine_save_scene` -- and
+engine's attachment providers, so `engine.save_scene` -- and
 `AE3D_SCENE_OUT=path`, which writes any program's scene on its first
 frame -- carries the record of every body, and the street opens in the
 editor with its 299 bodies ([docs/editor.md](editor.md)). A ragdoll's
@@ -439,7 +439,7 @@ not bodies at all but a model each, stepped with the world.
   | load swing over 1/60 s | 43% | 40% | 44% | 48% | 52% | 53% |
 
   For a load within a few percent of the fine step's, step the world at
-  240 Hz or more (`engine_set_fixed_step`), as racing simulators step their
+  240 Hz or more (`engine.set_fixed_step`), as racing simulators step their
   cars at 333 to 400 Hz.
 - **The tyre's cylinder** (`set_wheel_cast(spec, corner, WHEEL_CYLINDER,
   width)`, #1510): the wheel meets the ground with its tyre, not with a ray
@@ -486,7 +486,7 @@ not bodies at all but a model each, stepped with the world.
   out, not even dashes; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
   slow slide does not billow; `spray(c, seed)` (#1377) throws the road's
-  water from each tyre, by the world's wetness (`engine_wetness`) and the
+  water from each tyre, by the world's wetness (`engine.wetness`) and the
   tread's speed (from 3 m/s, full at 50), from the back of the contact, up
   and back at 0.09 of the tread's speed. The drops are mostly 0.1 mm and
   under (TRL's spray studies; Weir, Strange and Heffley, FHWA 1978), the

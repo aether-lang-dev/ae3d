@@ -26,7 +26,7 @@ while k < n {
 }
 
 // The same volumes asked of plain models and their instances.
-n = overlap.models(hits, engine.engine_models(e), overlap.sphere(blast_at, 6.0))
+n = overlap.models(hits, engine.models(e), overlap.sphere(blast_at, 6.0))
 ```
 
 ## The volumes

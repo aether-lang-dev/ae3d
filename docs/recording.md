@@ -45,8 +45,8 @@ record.span(e, 60, 120)                // engine frames 60 up to 120 only
 record.stop(e)                         // or stopped at the span's end
 ```
 
-`ae3d.record` wraps `engine.engine_record_start`, `engine_record_span` and
-`engine_record_stop`. `record.recording(e)` says whether a recording is
+`ae3d.record` wraps `engine.record_start`, `engine.record_span` and
+`engine.record_stop`. `record.recording(e)` says whether a recording is
 under way, and `record.written(e)` how many frames it has written.
 
 ## What is written
@@ -67,7 +67,7 @@ under way, and `record.written(e)` how many frames it has written.
   wall clock. A frame held by the agent channel is not stepped and not
   written.
 
-An engine driven by its owner (`engine_update`, the editor's loop) is
+An engine driven by its owner (`engine.update`, the editor's loop) is
 stepped and heard the same way. The owner draws, so it writes its own
 frames.
 

@@ -106,7 +106,7 @@ needs nothing else. `unwatch` with the number `watch` answered.
 ## Keys and actions
 
 ```aether
-settings.bind_keys(options, engine.engine_input(e), "input.")
+settings.bind_keys(options, engine.input(e), "input.")
 ```
 
 binds every key setting named `input.<action>` to that action of `ae3d.input`,

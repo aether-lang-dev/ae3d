@@ -32,7 +32,7 @@ items.ready(pistol, how)                               // aimed, or at the low o
 items.aim(pistol, point, 1.0)                          // each step: the trunk turns its sight line onto the point
 character.look(hero, point)
 character.move(hero, core.vec3(0.0, 0.0, 0.0), ahead)  // standing, facing the point's way
-engine.engine_update(e, STEP)
+engine.update(e, STEP)
 ```
 
 `aim` is called every step, so the point can move. What it does depends on the kind:

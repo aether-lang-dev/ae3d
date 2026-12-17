@@ -15,10 +15,10 @@ struct Spinner { speed: float }
 start(state: ptr, go: *GameObject) { ... }                  // once, the first frame
 update(state: ptr, go: *GameObject, delta: float) { ... }   // every frame
 
-e = engine.engine_new()
+e = engine.new()
 cube = engine.object(e, "Cube", loader.cube(1.0))          // a game object with a mesh
 engine.script(cube, "Spinner", &spinner, start, update)      // AddComponent
-engine.engine_run(e)
+engine.run(e)
 ```
 
 `engine.object` puts an object in the scene and its model in the renderer;
@@ -35,7 +35,7 @@ behaviours on the engine, added and removed like any other.
 
 ## A frame
 
-`engine_run` owns the loop. Each frame, in order:
+`engine.run` owns the loop. Each frame, in order:
 
 1. **Input.** The window's events are polled and `ae3d.input` resolves the
    actions and axes a program bound (`pressed`, `held`, `axis`) before any
@@ -44,7 +44,7 @@ behaviours on the engine, added and removed like any other.
    scene: `ae3d.viewpoint` sweeps it through the static geometry
    ([rendering.md](rendering.md#the-camera)).
 2. **`fixed_update`** as many times as the frame's time covers at the fixed
-   step (1/60 s by default, `engine_set_fixed_step`). Simulation goes here:
+   step (1/60 s by default, `engine.set_fixed_step`). Simulation goes here:
    the physics world steps, the horde separates and moves, the weather's
    particles fall. An object another peer simulates -- in a multiplayer
    session, what the host owns seen from a client, or another client's
@@ -58,19 +58,19 @@ behaviours on the engine, added and removed like any other.
    it rather than where the clip left it. Both run on a held frame too,
    so an agent looking at a pose looks at a solved one.
 5. **Interpolation.** What the fixed steps moved is drawn between its last two
-   steps, by the frame's share of the next (`engine_step_fraction`), in
+   steps, by the frame's share of the next (`engine.step_fraction`), in
    world space under its parent as the parent is now. Without this, a body
    drawn at 144 frames a second where its last step left it stands still on
    most frames and jumps twice on some (#563). It is put there only for the
    draw and taken back after, as Godot's physics interpolation is. Every
    script reads where the steps left things, so the simulation never reads
    a drawn pose. A camera that follows a body asks
-   `core.model_interpolated_position(m, engine_step_fraction(e))` and moves
+   `core.model_interpolated_position(m, engine.step_fraction(e))` and moves
    with it on the screen. A transform written in `update` is drawn where it
    was put. A teleport in a step is drawn where it lands
    (`core.model_reset_interpolation`). It is off on a fixed tick
    (`AE3D_TICK`), where every frame is one step, with `AE3D_INTERPOLATE=0`,
-   or with `engine_set_interpolation(e, false)`. `tests/test_interpolation`
+   or with `engine.set_interpolation(e, false)`. `tests/test_interpolation`
    runs the issue's falling ball: without interpolation 57 of 98 frames drew
    it where the frame before had, the worst moving 6.1 times what its time
    asked; with it, none of 101 did, the worst at 1.005 times.
@@ -97,7 +97,7 @@ the camera -- and a `Backend` vtable. Two backends implement it:
 - **`ae3d.gl`** (OpenGL 4.1 core), kept at parity: `tests/test_backend_parity`
   draws the same scene through both and holds them to 0.7% of channels.
 
-Which one runs is a constructor argument (`engine_new_with`) or
+Which one runs is a constructor argument (`engine.new_with`) or
 `AE3D_API=opengl`; nothing else in a program changes. The GLSL lives in
 `ae3d.shaders`, and `tools/generate_shaders.ae` derives the Vulkan
 SPIR-V and the uniform block layout from it, so one source feeds both

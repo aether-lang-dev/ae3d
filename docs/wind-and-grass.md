@@ -12,19 +12,19 @@ across a top-down view (#1127). `examples/living_ground.ae` has all three:
 ## The wind
 
 ```
-engine.engine_set_wind(e, 1.0, 0.35, 9.0, 0.7)   // toward (x, z), m/s, gustiness 0..1
+engine.set_wind(e, 1.0, 0.35, 9.0, 0.7)   // toward (x, z), m/s, gustiness 0..1
 core.model_set_sway(tree, core.SWAY_TREE, 1.0, 7.0)    // mode, stiffness, height in metres
 core.model_set_sway(banner, core.SWAY_CLOTH, 1.0, 2.0)
 core.model_set_sway(reeds, core.SWAY_GRASS, 0.8, 1.2)
 ```
 
-- **The field.** `engine_set_wind(e, x, z, strength, gustiness)`: the way it
+- **The field.** `engine.set_wind(e, x, z, strength, gustiness)`: the way it
   blows on the ground (made unit), its speed in metres a second (0 calm, 5 a
   breeze, 10 a fresh wind, 20 a gale), and its gustiness: 0 a steady push, 1
   gusts from calm to twice the mean. The gusts are a value noise of 16 m
   cells carried down the wind at its speed, so a gust is seen crossing a
-  field and a wood. `engine_wind_strength`, `engine_wind_gustiness` and
-  `engine_wind_direction` read it back. Its clock is the engine's frame
+  field and a wood. `engine.wind_strength`, `engine.wind_gustiness` and
+  `engine.wind_direction` read it back. Its clock is the engine's frame
   (`core.wind_advance`): a held or paused frame stands still, and a program
   driving its own loop calls `core.wind_advance(seconds)` itself.
   `core.wind_set_clock(t)` puts it at a moment (tests, replays).
@@ -71,10 +71,10 @@ core.model_set_sway(reeds, core.SWAY_GRASS, 0.8, 1.2)
 
 It is the one wind of the world. The weather (`ae3d.weather`) blows its rain,
 snow and dust down it: `weather_set_wind(w, direction, speed)` sets it as
-`engine_set_wind` does (its gustiness kept), and the Weather component's wind
+`engine.set_wind` does (its gustiness kept), and the Weather component's wind
 heading and speed are its rows. A world with no wind set is calm, and its
 rain falls straight. The sky's clouds drift down it too, at their own pace
-(`engine_set_clouds(e, cover, speed)`: 1 is about 3 m/s, as fast as they went
+(`engine.set_clouds(e, cover, speed)`: 1 is about 3 m/s, as fast as they went
 when they kept a heading of their own), the weather tile, their shape, their
 puffs and their eroded edges carried alike and repeating where the drift wraps
 at the 24 km tile; the ground's cloud shadows (below) go at the wind's own
@@ -309,15 +309,15 @@ two renderers covering alike.
 ## Cloud shadows at the ground's scale
 
 ```
-engine.engine_set_cloud_shadows(e, 40.0, 0.5, 0.4, 0.6)   // metres, cover, softness, strength
+engine.set_cloud_shadows(e, 40.0, 0.5, 0.4, 0.6)   // metres, cover, softness, strength
 ```
 
 The sky's own cloud shadow is cells of hundreds of metres to kilometres: one
-tint over a builder's 200 m view. `engine_set_cloud_shadows(e, scale_m,
+tint over a builder's 200 m view. `engine.set_cloud_shadows(e, scale_m,
 coverage, softness, strength)` shades the ground with a pattern of its own,
 cells of `scale_m` metres (20 to 80 for a top-down or isometric camera),
 `coverage` of the sky clouded, edges `softness` soft, the sun darkened by
-`strength` under them, carried down the wind (`engine_set_wind`) at its
+`strength` under them, carried down the wind (`engine.set_wind`) at its
 speed; projected along the sun, so a roof and the ground under its eave share
 a cloud. It is a lookup in the lit pixel shader on both renderers, no
 geometry, and needs no clouds drawn in the sky; 0 metres turns it off and the

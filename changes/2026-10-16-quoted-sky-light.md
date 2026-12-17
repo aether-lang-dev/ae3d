@@ -39,7 +39,7 @@
   and holds its hash to the one the SPIR-V was made from (on the old name,
   both sky shaders fail it). `test_engine_skybox` fails, rather than skips,
   when the engine had a window and the renderer would not start on it
-  (`engine.engine_renderer_failed`).
+  (`engine.renderer_failed`).
 - **The sky itself, its capture and its clouds move to step 6** (Paul,
   2026-10-16): each takes its direction and two clip positions from its
   own vertex shader and writes a colour and a motion vector.

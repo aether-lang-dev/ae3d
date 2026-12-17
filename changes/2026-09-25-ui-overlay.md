@@ -3,7 +3,7 @@
 - `ae3d.hud` (#449, slice 2): a HUD's text and rectangles in the
   window's pixels, y down, asked for every frame and forgotten after it --
   `rect`, `rect_outline`, `text`, `text_outlined`, `text_shadowed`,
-  `measure`, `set_font` -- as the engine's (`engine.engine_hud(e)`),
+  `measure`, `set_font` -- as the engine's (`engine.hud(e)`),
   cleared by the loop after each frame is drawn. Text is drawn from the
   glyphs' distance-field atlas, PT Sans by default, baked at a 6 px spread
   so an outline can grow a glyph by 1.9 px at 24 px text.

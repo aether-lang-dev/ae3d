@@ -127,7 +127,7 @@ open library cannot be deleted, when the script is closed.
 While the channel is open, the program's console is kept: every line
 written to stdout and stderr, which covers every `println` and every
 engine warning. Each line carries the frame it was printed in (the
-`engine_frame_count` its script saw) and, for a line a script's phase
+`engine.frame_count` its script saw) and, for a line a script's phase
 printed, that object:
 
     log.tail count=20

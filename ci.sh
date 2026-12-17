@@ -537,9 +537,9 @@ step "the agent channel stays behind its gate"
 ./scripts/check_agent_gating.sh 2>/tmp/ae3d_gate.log
 gate_status=$?
 if [ "$gate_status" -eq 0 ]; then
-    pass "engine_loop reaches the agent only through e.agent_on"
+    pass "engine.loop reaches the agent only through e.agent_on"
 elif [ "$gate_status" -eq 1 ]; then
-    fail "engine_loop reaches the agent outside the gate"
+    fail "engine.loop reaches the agent outside the gate"
     sed "s/^/        /" /tmp/ae3d_gate.log | head -10
 else
     # 126 is "not executable", 127 is "not found". Reporting either as an
