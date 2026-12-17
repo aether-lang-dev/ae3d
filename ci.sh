@@ -254,12 +254,14 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
                         mine=$((checksum % SHARD_COUNT))
-                        # Run 50116813872: 59 min on macos-3 vs 29 on
-                        # macos-5. Move the longest build (828 s) and
-                        # execution (273 s) without disturbing other caches.
+                        # Keep the expensive deaths build off macos-3.
+                        # Moving balance with it left macos-5 timing out
+                        # in leaks while -3 finished in 23 min (50149369494).
+                        # Split them so their long runs can overlap.
                         if [ "$SHARD_COUNT" = 5 ]; then
                             case "$name" in
-                                test_deaths|test_balance) mine=4 ;;
+                                test_deaths) mine=4 ;;
+                                test_balance) mine=2 ;;
                                 # Run 50138081882: macos-2 took 50 min
                                 # against 24 on -4. Move its 389 s suite.
                                 # Six tests on -3 can now reuse libae3d.
@@ -1784,7 +1786,13 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
     export leak_dir="$(mktemp -d)" RUN_LIMIT LEAK_BACKENDS
     leak_one() {   # leak_one <name>
-        AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "./build/$1" >"$leak_dir/$1.out" 2>&1
+        # A timeout can truncate the entire pool before ordered reporting.
+        # Keep worker progress separate from the heap report we parse below.
+        local started=$SECONDS rc=0
+        printf '        leaks start %s\n' "$1"
+        AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "./build/$1" >"$leak_dir/$1.out" 2>&1 || rc=$?
+        printf '        leaks end %s in %d s (exit %d)\n' "$1" "$((SECONDS - started))" "$rc"
+        return "$rc"
     }
     export -f bounded
     leak_targets=""
