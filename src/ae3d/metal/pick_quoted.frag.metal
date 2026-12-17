@@ -105,7 +105,9 @@ struct DrawMaterial {
     float4 parallax_steps;
     float4 diffuse_transmission;
     float porosity;
-    char ae_pad3[12];
+    float brush;
+    float glass_ior;
+    float rain;
 };
 static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -150,6 +152,9 @@ static_assert(__builtin_offsetof(DrawMaterial, parallax) == 224, "DrawMaterial.p
 static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMaterial.parallax_steps: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
 static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
+static_assert(__builtin_offsetof(DrawMaterial, brush) == 276, "DrawMaterial.brush: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 280, "DrawMaterial.glass_ior: std140");
+static_assert(__builtin_offsetof(DrawMaterial, rain) == 284, "DrawMaterial.rain: std140");
 
 struct Eye {
     float4x4 view_projection;

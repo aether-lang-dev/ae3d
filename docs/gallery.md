@@ -4,6 +4,42 @@
 
 Run these commands in Bash from the repository root. Build each example once, then change the environment variables between runs to compare the same scene.
 
+## Nocturne
+
+[Nocturne source](../examples/nocturne.ae) | [12-second camera pass](images/nocturne.webp)
+
+```bash
+./build.sh examples/nocturne.ae
+AE3D_API=vulkan AE3D_CINEMATIC=1 AE3D_PROBE_SIZE=256 ./build/nocturne
+```
+
+**C** releases or resumes the camera. Hold the right mouse button and use
+**WASD** to fly to the glass. **R** returns to the central view. **P**
+holds the sculpture, lamp, camera rail and solar clock. Rain keeps falling.
+
+For a repeatable comparison, fix the simulation tick with `AE3D_TICK=60`
+and start each run on the rail. Set `AE3D_PERF=1 AE3D_PROFILE=1` for frame
+and pass timings. Compare these settings one at a time.
+
+| Control | Nocturne | Work it controls |
+| --- | --- | --- |
+| `AE3D_PANE_RAIN` | 1 | Set to 0 for dry glass. Drops perturb a vertical pane's world-space normal without a simulation texture. |
+| `AE3D_RAY_REFLECTIONS` | 32 | Maximum local ray distance. Zero leaves the sky and probes. Requires Vulkan ray queries and indirect lighting. |
+| `AE3D_REFLECTION_ROUGHNESS` | 0.38 | Skip local rays above this roughness. Lower values keep more rough surfaces on the probe path. |
+| `AE3D_REFLECTION_LAMPS` | 3 | Consider the first 0 to 4 lamps in the packed table. Each in-range, front-facing lamp can add one visibility ray per reflected hit. Other scenes default to zero. |
+
+`core.material_set_brush(mat, amount)` stretches direct GGX highlights along
+one UV axis. Change the sign to exchange axes. The allowed range is
+-0.95 to 0.95. Missing UV gradients retain isotropic shading.
+`core.material_set_glass(mat, ior, rain)` samples the probe or sky in the
+refracted direction. Local objects behind the glass show through with the
+material's existing alpha. Their silhouettes remain undistorted. An index
+at or below one turns off the effect.
+
+The implementation uses [Filament's anisotropic microfacet model](https://google.github.io/filament/main/filament.html)
+and builds on [neighborhood clipping for temporal antialiasing](https://alextardif.com/TAA.html).
+The marble albedo can be regenerated with `tools/make_nero.ae`.
+
 ## Meridian
 
 [![The moving lamp and trefoil reflected in the circular dais](images/meridian-tour.webp)](images/meridian-tour.webp)

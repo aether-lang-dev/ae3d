@@ -92,8 +92,10 @@ void main() {
     vec3 mean = sum * (1.0 / 9.0);
     vec3 spread = max(squares * (1.0 / 9.0) - mean * mean, vec3(0.0, 0.0, 0.0));
     vec3 sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
+    float previous_y = past.x;
     past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
     float travel = length((prev_uv - uv) * screen_size);
-    float weight = clamp(blend + travel * 0.02, blend, 1.0);
+    float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
+    float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0);
     FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), 1.0);
 }

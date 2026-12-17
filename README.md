@@ -16,7 +16,9 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 ## Gallery
 
-Each title links to the Aether source. Open any image for the full-size capture.
+[![A moving blue light crosses a brass spiral above polished marble at dusk](docs/images/nocturne.webp)](docs/gallery.md#nocturne)
+
+**[Nocturne](examples/nocturne.ae)** brings 72 brass vanes, rain on glass and a moving light into one architectural interior. Watch the floor as the sun sets, or [fly through the hall](docs/gallery.md#nocturne).
 
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |

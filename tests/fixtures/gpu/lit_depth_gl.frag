@@ -70,6 +70,9 @@ struct DrawMaterial {
     vec4 parallax_steps;
     vec4 diffuse_transmission;
     float porosity;
+    float brush;
+    float glass_ior;
+    float rain;
 };
 uniform DrawMaterial material;
 uniform Cut cut;

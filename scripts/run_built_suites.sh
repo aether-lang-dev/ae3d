@@ -16,17 +16,19 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     ) &
     build_pid=$!
     run_order=""
+    # CPU-heavy engine suites contend with three compiler processes on
+    # the hosted Macs. test_balance alone went from 91 to 292 seconds
+    # under contention. Defer these as well as explicit clock users.
+    # Read all the headers in one process, preserving the queue order.
+    timed="$(grep -lE '^// ci: (engine-)?optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' $SUITES_BUILT </dev/null || true)"
     for suite in $SUITES_BUILT; do
         case "$suite" in
             *_cost.ae|*_time.ae|*/test_stream.ae) deferred="$deferred $suite" ;;
             *)
-                # Some suites time their engine calls directly even though
-                # the harness needs no optimization (test_engine_voice).
-                if grep -qE '^// ci: optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' "$suite"; then
-                    deferred="$deferred $suite"
-                else
-                    run_order="$run_order $suite"
-                fi ;;
+                case " ${timed//$'\n'/ } " in
+                    *" $suite "*) deferred="$deferred $suite" ;;
+                    *) run_order="$run_order $suite" ;;
+                esac ;;
         esac
     done
 else
