@@ -410,8 +410,8 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     call the engine across the library boundary;
     #   shaders missing types in the pinned library ABI (suite_routes.awk);
     #   a script it loads, which links the engine library build.sh makes.
-    # Only a classified suite may use the library. The later example and
-    # benchmark pools always use their own source optimisation flags.
+    # Only classified suites and CI benchmark smoke tests may use the
+    # library. Examples and local timing runs keep standalone builds.
     route=standalone
     consumer=consumer
     flags="${SUITE_CFLAGS:-}"
@@ -1095,13 +1095,14 @@ engine_library() {   # engine_library <dir> <ext>
     fi
     # The catalog can omit individual exports. Classify direct calls
     # once before publishing state, for both fresh and restored packages.
-    awk -f scripts/library_exclusions.awk "$lib_dir/build.log" $SUITES >"$lib_dir/source-only" ||
+    awk -f scripts/library_exclusions.awk "$lib_dir/build.log" $SUITES $smoke_targets >"$lib_dir/source-only" ||
         : >"$lib_dir/source-only"
     # Parallel workers must never rewrite a shared consumer manifest.
     mkdir -p "$lib_dir/consumer-opt"
     for dir in consumer consumer-opt; do
         ln -s "$ROOT/tests" "$lib_dir/$dir/tests"
         ln -s "$ROOT/examples" "$lib_dir/$dir/examples"
+        if [ -n "$smoke_targets" ]; then ln -s "$ROOT/benchmarks" "$lib_dir/$dir/benchmarks"; fi
     done
     # -O0 as build.sh compiles a suite's own C (SUITE_CFLAGS); the engine in
     # the library is optimised. At ae build's -O2, GCC's range analysis read
@@ -1131,19 +1132,26 @@ EOF
 
 step "test suites"
 SUITES="$(suite_sources)"
+# The Linux suites tier runs short benchmark probes after its tests.
+# Keep the same compiled engine for these probes. Their own C gets -O2.
+smoke_targets=""
+if [ "$TIER" = suites ] && [ -n "${CI:-}" ]; then smoke_targets="$(benchmark_sources)"; fi
 engine_library_start
+smoke_library="$AE3D_CI_LIB_DIR"
 export AE3D_CI_LIB_DIR
 SUITES_BUILT="$SUITES"
 if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
     # One classification for scheduling, worker flags and the cost report.
     # Keep both partitions stable. Execution still follows SUITES.
-    routes="$(awk -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES)" || fail "classifying suites"
+    routes="$(awk -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES $smoke_targets)" || fail "classifying suites"
     source_only=""
     against_lib=""
     AE3D_CI_ROUTES=" "
     while read -r s route optimise; do
         [ -n "$s" ] || continue
         AE3D_CI_ROUTES="$AE3D_CI_ROUTES$s=$route,$optimise "
+        # Record benchmark routes now, but leave them out of the test pool.
+        case "$s" in benchmarks/*) continue ;; esac
         if [ "$route" = library ]; then
             against_lib="$against_lib $s"
         else
@@ -1814,7 +1822,11 @@ if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
+if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then
+    export AE3D_CI_LIB_DIR="$smoke_library"
+fi
 build_together $benchmarks
+unset AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/bench-times"
 for bench in $benchmarks; do
     [ -e "$bench" ] || continue

@@ -59,6 +59,9 @@ BEGIN {
         if (status < 0) exit 1
         close(path)
         if (route == "library" && (lit || fixture || (shaderlib && shader_types))) route = "shader-source"
+        # Benchmark smoke builds use an optimised consumer and optimised
+        # standalone fallback. The ABI exclusions above still apply.
+        if (path ~ /^benchmarks\//) optimise = 2
         print path, route, optimise
     }
     exit
