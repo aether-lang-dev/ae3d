@@ -2880,6 +2880,37 @@ that a shadow mesh a tenth of the copies' size shrinks their shadows to
 under a third and leaves the copies as they were drawn; `test_depth_proxy`
 holds the proxy.
 
+### Simpler geometry for ray shadows
+
+A Vulkan model can use a separate mesh for shadow, occlusion and diffuse
+probe rays. The camera and raster shadow maps keep their own geometry.
+Choose a cell size in model units and check the silhouette in motion.
+
+```aether
+proxy = geometry.mesh_decimate(core.model_mesh(figure), 0.03)
+core.model_set_ray_mesh(figure, proxy)
+```
+
+The model owns the proxy. Give it a separate mesh and pass `null` to
+restore full detail. Cloning the model also copies its proxy. Static
+copies share the proxy through their instance transforms. A skinned
+proxy uses the same joint indices and palette as the original and
+refits each frame the figure is selected. It consumes one slot in the
+existing skinned figure budget. Models outside the budget still cast
+into the shadow maps.
+
+Use an opaque, single-material mesh. Material groups, cutouts, morphs,
+an incompatible skin or a static mesh visible in ray reflections keep
+the original geometry. The full mesh stays resident for these cases.
+A custom proxy costs extra GPU memory. The original mesh's vertex
+readback is unavailable while the ray pass poses only its proxy.
+
+Run `AE3D_BENCH_RAY_PROXY=1 ./build/bench_skin` to compare the GPU rays
+stage in alternating order. The camera draws the same 512 by 512 grid
+in both cases. The proxy reduces the refit to a 128 by 128 grid driven
+by the same 96 bones. This measures a synthetic grid, and the benefit
+depends on how much of the scene's ray work goes into refits.
+
 ### How long a texture is held
 
 A renderer reads a texture the first time a model it draws uses a material
