@@ -61,6 +61,17 @@ awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
+# These suites time the engine, so they can share its optimised build.
+# Retain optimisation if the library is unavailable on a given runner.
+for suite in crawl fall_heap writhe; do
+    grep -Fxq "tests/test_$suite.ae library 1" "$tmp/whole"
+done
+# The physics suite reads raw body IDs through its own dynamics import.
+# A library consumer would look them up in a separate world.
+grep -Fxq "tests/test_physics.ae dependency 0" "$tmp/whole"
+# Handover also times its own consumer code.
+grep -Fxq "tests/test_handover.ae optimised 1" "$tmp/whole"
+
 # Inserting an earlier suite must leave an existing macOS cache warm.
 cp ci.sh "$tmp/ci.sh"
 touch "$tmp/tests/test_late.ae"

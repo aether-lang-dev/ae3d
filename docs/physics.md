@@ -235,6 +235,31 @@ aephysics's twelve-bone human with a game object per bone (named
 `"<name>/<bone>"`, drawn as the bone's capsule), following its bones every
 step. `ragdoll_kick` and `ragdoll_set_velocity` act on all of it.
 
+Use the identifiers in `ae3d.physics` when working with ragdoll bodies.
+For example, `physics.ragdoll_bone(r, physics.BONE_NECK)` returns the neck
+object. A standard figure uses `physics.BONE_COUNT` slots. When allocating
+pose buffers for extended figures, use `physics.MAX_BONE_COUNT` and check
+optional slots with `physics.ragdoll_has_bone(r, index)`. Animation joints
+have a separate numbering scheme.
+
+`physics.ragdoll_bone_reference_rotation(r, index)` returns the body's rest
+orientation. To measure rotation from rest in world space, multiply the
+current body rotation by the conjugate of this reference. Both accessors
+return identity for an absent body.
+
+For collision geometry use `physics.ragdoll_bone_bounds(r, index)`. When
+`.found` is true, `.lower` and `.upper` give the world-space corners of
+the axis-aligned box. `physics.ragdoll_bone_friction(r, index)` reads the
+body material before mixing friction with the surface it touches.
+
+For contact effects, `physics.ragdoll_flesh_extreme(r, index, direction)`
+returns the world-space point on the posed mesh furthest along a unit
+direction. Read `.at` only when `.found` is true. With a nonnegative radius,
+`physics.ragdoll_flesh_extreme_near(r, index, direction, centre, radius)`
+restricts the search to the cylinder through the supplied centre,
+parallel to the direction. Pass a downward direction to find the bottom
+of a foot, or use `ragdoll_flesh_lowest` for just the height and flag.
+
 `ragdoll_stand(r, ground, hertz, damping_ratio)` makes the figure stand:
 its pelvis is sprung upright to the ground's body and every bone is held
 at its pose by a kinematic anchor through a parallel joint -- the pose
@@ -947,6 +972,17 @@ The capsule rides a step height (0.35 m) above the feet, so a kerb or a stair lo
 A foot, a get-up and a meter all ask what a point stands on. The static world answers, by rays that only read it, so they may run from the job pool's threads ([performance.md](motion/performance.md#the-job-pool)):
 - `ray_static_ground(p, origin, direction, reach, least_up)`: the first static surface along a ray that faces up at least `least_up` (a cosine); steeper ones are passed.
 - `ground_below(p, at, look_up, look_down, least_up)`: the ground under `at` as a foot reads it, looked for from `look_up` over it, or from just under the underside of whatever is over it nearer than that, down to `look_down` under it. A foot under something stands on what is under it: read from over it, a heel 6 cm under a bench's edge took the bench's top for its ground and the figure stood on the bench, 45 cm up.
+- `physics.set_static_query_cache(p, true)` shares a snapshot of the static
+  tree across ground, ceiling, penetration and static ray queries in a
+  world. Use it for crowds that cast many probes around moving bodies.
+  It starts off. The first query builds the snapshot. When aephysics
+  changes the static version, the next query rebuilds it. A query that
+  cannot build a snapshot uses the live world. Dynamic and mixed queries
+  still use the world. This uses extra memory for the tree, shape slots,
+  materials and hulls, so measure rebuilds before enabling it in levels
+  that stream geometry frequently. As with the live world, keep the mesh
+  and height field storage alive. Passing `false` releases the snapshot,
+  as does freeing the physics world.
 - `ground_below_near(p, at, ..., near)`: the same with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast: a walker's feet read about 53 points a frame, and 70% of the rays were not cast.
 - `ground_below_from(p, at, from, ..., near)` (#1083): for a point that came from height `from` (the ground its foot stood on last). A point inside a solid hanging over a gap, come from the solid's underside's height or over it, was pressed in from over it and stands on the solid however deep it is; come from under that height, it is read as `ground_below_near` reads it (nearer the underside, from under it; nearer the top, through its side). Read so whatever it came from, a toe pressed more than halfway into the plaza ramp's 0.1 m slab took the floor under the ramp for its ground and stood 37 to 51 mm inside the ramp.
 - `static_depth(p, point, reach)`: how far a point is inside a solid, the shortest way out.
