@@ -187,8 +187,15 @@ pops, _pop_most, tries = character.get_up_pops(hero)   // frames that jump past 
 
 When linking against the compiled library, use `report = character.get_up_report(hero)`.
 The snapshot includes `planning`, `free_s`, `turn_s`, `plan_cost`, `frame_cost`, `pops`,
-`pop_most` and `tries`. All times are in seconds. The two cost fields measure CPU
-time. The free and turn durations describe the motion.
+`pop_most`, `tries`, `enter_s` and `hold_s`. All times are in seconds. The two cost fields
+measure CPU time. The free and turn durations describe the motion. `enter_s` is the
+offset into the chosen clip and `hold_s` is the time spent holding that pose.
+
+For collision probes, `pose = physics.ragdoll_capsule_pose(r, bone)` returns
+both local endpoints (`center1`, `center2`), the radius and the body's world
+position `p` and rotation `q` together. Transform a local point with
+`core.v3_add(pose.p, core.quat_apply(pose.q, point))`. A missing body returns
+a zero radius and the identity transform.
 
 `examples/docs/physical.ae` on 2026-11-30 at `83958b0e` (built `-O0` as CI builds it, 0 warnings, exit 0): shoved with 60 N s it staggered and stayed up; knocked down with 300 N s it lay still 1.63 s on, face down (`LIES_DOWN`), and got up by `LayToIdle`, entered 1.1 s into the take at a frame lying on its side, its joints turned onto the take over 1.92 s, the take held 0.45 s, no hand drawn out, 4 tries and no frame popping; planned in 25.9 ms; on its stand 1.97 s after `get_up`; dead, its ragdoll was at rest 4 s on.
 
