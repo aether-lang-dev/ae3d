@@ -248,9 +248,12 @@ AE3D_VIEW=1 ./build/caustics
 
 ./build.sh examples/street_drive.ae
 ./build/street_drive
+AE3D_CINEMATIC=1 AE3D_NO_RAYS=1 AE3D_RAYS=0 ./build/street_drive
 ```
 
 Compare the same water from below and above the surface. In the driving scene use **W/S** for throttle and reverse, **A/D** to steer and **Space** to brake. Leave the controls alone for three seconds to start the automatic drive.
+
+The cinematic command starts a tracking shot on an empty road at dawn. Press **C** to switch between tracking and chase cameras. The wheels and suspension follow the same physics as the interactive drive. Look for the spokes turning as the camera passes the front wing. The shot uses shadow maps so the car crosses pools of light on the wet pavement. Set `AE3D_HOUR` to change the sun angle or `AE3D_EXPOSURE` to adjust brightness.
 
 ## Record a clip
 
