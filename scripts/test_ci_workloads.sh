@@ -317,6 +317,8 @@ grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae library 2" "$tmp/whole"
 # The horde advances all phases in one engine call.
 grep -Fxq "tests/test_horde_scale.ae library 2" "$tmp/whole"
+awk -v host=Darwin -f scripts/suite_routes.awk tests/test_horde_scale.ae |
+    grep -Fxq "tests/test_horde_scale.ae optimised 1"
 grep -l '^// ci: consumer-optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 == 2 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 

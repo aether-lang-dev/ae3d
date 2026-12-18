@@ -64,6 +64,13 @@ BEGIN {
         if (status < 0) exit 1
         close(path)
         if (route == "library" && (lit || fixture || (shaderlib && shader_types))) route = "shader-source"
+        # Keep the shipping inline build for the Mac frame budget. The
+        # shared build exceeded it even without concurrent builds or leaks
+        # on the Intel runner (155531075739).
+        if (host == "Darwin" && path == "tests/test_horde_scale.ae" && route == "library") {
+            route = "optimised"
+            optimise = 1
+        }
         # Benchmark smoke builds use an optimised consumer and optimised
         # standalone fallback. The ABI exclusions above still apply.
         if (path ~ /^benchmarks\//) optimise = 2
