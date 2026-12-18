@@ -161,8 +161,8 @@ benchmark_sources() {
 }
 
 editor_shard() { [ "$SHARD_COUNT" = 1 ] || [ "$SHARD_INDEX" = 1 ]; }
-# The suites the first shard's steps run again: the validation layer's, the
-# probes', and the determinism trail's.
+# The first shard's regular assignments. The layer runs on the same
+# worker as each suite, including the two long reruns assigned below.
 ONCE_SUITES="test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
     test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view test_pushers"
 in_tier() {   # in_tier <tier>...: whether this run covers any of them
@@ -200,7 +200,7 @@ GPU_SUITES="test_gpu_fxaa test_frame_cap test_shadow_resolution test_display_mod
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
     test_hud_layout test_hud_vector test_fonts test_menu_scroll test_framebuffer_scale test_impostor test_instance_colours test_instance_positions test_interpolation
     test_instance_streams test_instances test_lamp_clusters
-    test_camera_path test_environment test_lit_hooks_drawn test_world_text
+    test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics
     test_ray_occlusion test_ray_shadows test_ray_reflections test_readback_buffers
@@ -226,6 +226,22 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
             case "$gpu" in *" $name "*) continue ;; esac
         fi
         if [ "$SHARD_COUNT" -gt 1 ]; then
+            if [ "$TIER" = suites ] && [ "$SHARD_COUNT" = 6 ]; then
+                # Run 50258126164: linux took 40 min, -2 and -3 took 22.
+                # Move GI and parity with their validation passes. Assign
+                # the new canvas and flow checks to -6 (26 min) outside
+                # the rotation so 325 existing tests keep their caches.
+                case "$name" in
+                    test_gi) mine=1 ;;
+                    test_backend_parity) mine=2 ;;
+                    test_cpucanvas_drawn|test_surface_flow) mine=5 ;;
+                    *) mine=-1 ;;
+                esac
+                if [ "$mine" -ge 0 ]; then
+                    if [ "$mine" = "$SHARD_INDEX" ]; then echo "$suite"; fi
+                    continue
+                fi
+            fi
             case "$once" in
                 *" $name "*) first_shard || continue ;;
                 *)
@@ -301,6 +317,21 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
         echo "$suite"
     done
 }
+
+# Check membership before consulting the build status. Otherwise a suite
+# assigned to another worker silently skips validation on every worker.
+validation_targets() {
+    local name layer_sources=" ${1//$'\n'/ } "
+    for name in test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window test_pushers; do
+        case "$layer_sources" in *" tests/$name.ae "*) ;; *) continue ;; esac
+        echo "$name"
+    done
+}
+
+if [ "${1:-}" = --list-validation ]; then
+    if in_tier suites; then validation_targets "$(suite_sources)"; fi
+    exit 0
+fi
 
 # List the real partition without building or opening a window.
 if [ "${1:-}" = --list-workload ]; then
@@ -1162,7 +1193,7 @@ fi
 
 fi
 
-if in_tier suites && first_shard; then
+if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
 # Synchronization validation, by the name the installed layer reads: layers
 # of 1.4.341 on take VK_LAYER_VALIDATE_SYNC=1 and warn, once a suite, that
@@ -1192,7 +1223,7 @@ esac
 # the layer reports fails the suite. The loader names every layer it inserts
 # when asked (VK_LOADER_DEBUG=layer): a run it did not insert the layer into
 # would pass having checked nothing, so that is a skip, never a pass.
-for name in test_fog test_overlay test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window test_pushers; do
+for name in $(validation_targets "$SUITES"); do
     reporting=0
     if ! built_ok "$name"; then
         skip "$name under the layer" "did not build"

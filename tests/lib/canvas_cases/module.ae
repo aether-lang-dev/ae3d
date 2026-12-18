@@ -1,0 +1,330 @@
+// Shared canvas geometry, reference rendering and byte comparisons.
+import std.mem
+import ae3d.core
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.cpucanvas
+import ae3d.cpucanvas (CpuCanvas, CpuPair)
+import ae3d.shaderlib (vec3, vec4, mat4, mat4_floats, m4_at)
+import examples.lib.canvasglobe
+import examples.lib.canvasglobe_native
+import tests.lib.cpucard
+import tests.lib.cpucard_native
+exports (SIZE, SCENES, Scene, Item, identity, scenes, scenes_free, on_cpu, shaders, compare)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const SIZE = 192
+const SCENES = 7
+
+identity() -> mat4 {
+    return mat4_floats(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+// A frustum, a third of the distance each way, near 1 and far 20, the eye
+// `back` behind the origin and `up` above it, looking down by `tilt`.
+fn frustum(back: float, up: float, tilt: float) -> mat4 {
+    n = 1.0
+    f = 20.0
+    t = 1.0 / 3.0
+    c = cos(tilt)
+    s = sin(tilt)
+    // the view: turned down by tilt about x, then moved back and down
+    // (columns): rotation about x, then the translation
+    v = mat4_floats(1.0, 0.0, 0.0, 0.0,
+                    0.0, c, s, 0.0,
+                    0.0, 0.0 - s, c, 0.0,
+                    0.0, 0.0 - up * c + back * s, 0.0 - up * s - back * c, 1.0)
+    p = mat4_floats(n / t, 0.0, 0.0, 0.0,
+                    0.0, n / t, 0.0, 0.0,
+                    0.0, 0.0, (f + n) / (n - f), -1.0,
+                    0.0, 0.0, (2.0 * f * n) / (n - f), 0.0)
+    return mul4(p, v)
+}
+
+fn mul4(a: mat4, b: mat4) -> mat4 {
+    o = calloc(16, 8) as float[]
+    i = 0
+    while i < 4 {
+        j = 0
+        while j < 4 {
+            sum = 0.0
+            k = 0
+            while k < 4 {
+                sum = sum + shaderlib_at(a, i, k) * shaderlib_at(b, k, j)
+                k = k + 1
+            }
+            o[j * 4 + i] = sum
+            j = j + 1
+        }
+        i = i + 1
+    }
+    m = mat4_floats(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15])
+    free(o as ptr)
+    return m
+}
+
+// row i, column j
+fn shaderlib_at(m: mat4, i: int, j: int) -> float { return m4_at(m, j, i) }
+
+// A grid of n x n quads from (x0, z0) to (x1, z1) at height y, facing up,
+// uv 0 to 1 across it.
+fn grid_mesh(x0: float, z0: float, x1: float, z1: float, y: float, n: int) -> ptr {
+    m = core.mesh_create()
+    up = core.vec3(0.0, 1.0, 0.0)
+    j = 0
+    while j <= n {
+        i = 0
+        while i <= n {
+            u = (i * 1.0) / n
+            w = (j * 1.0) / n
+            _v = core.mesh_push_vertex(m, core.vec3(x0 + (x1 - x0) * u, y, z0 + (z1 - z0) * w), u, w, up)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < n {
+        i = 0
+        while i < n {
+            a = j * (n + 1) + i
+            b = a + n + 1
+            // counter-clockwise seen from above
+            core.mesh_push_triangle(m, a, b, b + 1)
+            core.mesh_push_triangle(m, a, b + 1, a + 1)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return m
+}
+
+// A card in the plane z, from (x0, y0) to (x1, y1), facing +z
+// (counter-clockwise seen from in front), or away when `away`.
+fn card_mesh(x0: float, y0: float, x1: float, y1: float, z: float, away: bool) -> ptr {
+    m = core.mesh_create()
+    n = core.vec3(0.0, 0.0, 1.0)
+    _a = core.mesh_push_vertex(m, core.vec3(x0, y0, z), 0.0, 1.0, n)
+    _b = core.mesh_push_vertex(m, core.vec3(x1, y0, z), 1.0, 1.0, n)
+    _c = core.mesh_push_vertex(m, core.vec3(x1, y1, z), 1.0, 0.0, n)
+    _d = core.mesh_push_vertex(m, core.vec3(x0, y1, z), 0.0, 0.0, n)
+    if away {
+        core.mesh_push_triangle(m, 0, 2, 1)
+        core.mesh_push_triangle(m, 0, 3, 2)
+    } else {
+        core.mesh_push_triangle(m, 0, 1, 2)
+        core.mesh_push_triangle(m, 0, 2, 3)
+    }
+    return m
+}
+
+const RINGS = 24
+const SEGMENTS = 48
+
+fn globe_mesh() -> ptr {
+    m = core.mesh_create()
+    r = 0
+    while r <= RINGS {
+        theta = 3.141592653589793 * r / RINGS
+        s = 0
+        while s <= SEGMENTS {
+            phi = 6.283185307179586 * s / SEGMENTS
+            p = core.vec3(sin(theta) * sin(phi), cos(theta), sin(theta) * cos(phi))
+            _v = core.mesh_push_vertex(m, p, (s * 1.0) / SEGMENTS, (r * 1.0) / RINGS, p)
+            s = s + 1
+        }
+        r = r + 1
+    }
+    r = 0
+    while r < RINGS {
+        s = 0
+        while s < SEGMENTS {
+            a = r * (SEGMENTS + 1) + s
+            b = a + SEGMENTS + 1
+            core.mesh_push_triangle(m, a, b, b + 1)
+            core.mesh_push_triangle(m, a, b + 1, a + 1)
+            s = s + 1
+        }
+        r = r + 1
+    }
+    return m
+}
+
+// --- one scene, on both ------------------------------------------------------------------------------------
+
+// A draw of a scene: which pair, its mesh, culled, over.
+struct Item {
+    pair: int           // 0 globe, 1 shade, 2 colour, 3 cut
+    mesh: ptr
+    model: mat4
+    colour: vec4
+    cull: bool
+    over: bool
+}
+
+struct Scene {
+    name: string
+    lens: mat4          // OpenGL's
+    items: ptr          // *Item[]
+    count: int
+    edges: int          // pixels allowed to differ by more than a step, at edges
+}
+
+fn item(sc: *Scene, pair: int, mesh: @keep ptr, model: mat4, colour: vec4, cull: bool, over: bool) {
+    it = (sc.items + ((sc.count * sizeof(Item)) as long)) as *Item
+    it.pair = pair
+    it.mesh = mesh
+    it.model = model
+    it.colour = colour
+    it.cull = cull
+    it.over = over
+    sc.count = sc.count + 1
+}
+
+fn scene_new(name: string, lens: mat4, edges: int) -> *Scene {
+    sc = calloc(1, sizeof(Scene)) as *Scene
+    sc.name = name
+    sc.lens = lens
+    sc.items = calloc(16, sizeof(Item))
+    sc.count = 0
+    sc.edges = edges
+    return sc
+}
+
+shaders(it: *Item, lens: mat4) -> (*GpuShader, *GpuShader) {
+    if it.pair == 0 {
+        return (canvasglobe.globe_vertex(lens, it.model),
+                canvasglobe.globe_lit(vec3(0.0 - 0.577, 0.577, 0.577), vec3(0.9, 0.6, 0.3), vec3(0.3, 0.5, 0.9)))
+    }
+    vs = cpucard.cpucard_vertex(lens, it.model)
+    if it.pair == 1 { return (vs, cpucard.cpucard_shade(it.colour)) }
+    if it.pair == 2 { return (vs, cpucard.cpucard_colour(it.colour)) }
+    return (vs, cpucard.cpucard_cut(it.colour))
+}
+
+fn native_of(pair: int, vs: *GpuShader, ps: *GpuShader) -> *CpuPair {
+    if pair == 0 { return canvasglobe_native.globe_cpu(vs, ps) }
+    if pair == 1 { return cpucard_native.shade_cpu(vs, ps) }
+    if pair == 2 { return cpucard_native.colour_cpu(vs, ps) }
+    return cpucard_native.cut_cpu(vs, ps)
+}
+
+// The scene on the CPU: its canvas, the caller's to free.
+on_cpu(sc: *Scene) -> *CpuCanvas {
+    c = cpucanvas.new(SIZE, SIZE)
+    cpucanvas.begin(c, 0.1, 0.12, 0.2, 1.0)
+    k = 0
+    while k < sc.count {
+        it = (sc.items + ((k * sizeof(Item)) as long)) as *Item
+        vs, ps = shaders(it, cpucanvas.lens(sc.lens))
+        p = native_of(it.pair, vs, ps)
+        if p == null { println("  (${sc.name}: the native pair is not of its shaders)") }
+        _d = cpucanvas.draw(c, p, it.mesh, it.cull, it.over)
+        cpucanvas.pair_free(p)
+        gpu.shader_free(vs)
+        gpu.shader_free(ps)
+        k = k + 1
+    }
+    return c
+}
+
+// How many pixels differ by more than one step of 255 in any channel, and
+// the worst difference.
+compare(a: ptr, b: ptr) -> (int, int) {
+    n = 0
+    worst = 0
+    i = 0
+    while i < SIZE * SIZE {
+        far = 0
+        ch = 0
+        while ch < 4 {
+            d = mem.get_uint8(a, i * 4 + ch) - mem.get_uint8(b, i * 4 + ch)
+            if d < 0 { d = 0 - d }
+            if d > far { far = d }
+            ch = ch + 1
+        }
+        if far > 1 { n = n + 1 }
+        if far > worst { worst = far }
+        i = i + 1
+    }
+    return (n, worst)
+}
+
+fn turn_y(a: float) -> mat4 {
+    return mat4_floats(cos(a), 0.0, 0.0 - sin(a), 0.0, 0.0, 1.0, 0.0, 0.0, sin(a), 0.0, cos(a), 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+scenes() -> ptr {
+    all = calloc(SCENES, 8) as ptr[]
+    // the globe from 3 back, turned
+    globe = scene_new("globe", frustum(4.0, 0.0, 0.0), 40)
+    item(globe, 0, globe_mesh(), turn_y(0.6), vec4(vec3(1.0, 1.0, 1.0), 1.0), true, false)
+    all[0] = globe as ptr
+    // a floor 1 under the eye, from 2 behind it to 18 ahead, looking down a little
+    floor = scene_new("floor", frustum(0.0, 1.0, 0.25), 60)
+    item(floor, 1, grid_mesh(-8.0, 2.0, 8.0, -18.0, 0.0, 8), identity(), vec4(vec3(1.0, 0.8, 0.9), 1.0), false, false)
+    all[1] = floor as ptr
+    // a red card, then the same card green (one mesh, so its depths are the
+    // red's to the bit on a GPU too: it wins), a card of its own at that
+    // depth in yellow (where the GPU's depths are its own, as ae3d's
+    // are not asked to be), and blue behind them all
+    order = scene_new("order", frustum(4.0, 0.0, 0.0), 20)
+    same = card_mesh(-1.0, -1.0, 0.6, 0.6, 0.0, false)
+    item(order, 2, same, identity(), vec4(vec3(1.0, 0.0, 0.0), 1.0), true, false)
+    item(order, 2, same, identity(), vec4(vec3(0.0, 1.0, 0.0), 1.0), true, false)
+    item(order, 2, card_mesh(0.7, 0.7, 1.1, 1.1, 0.0, false), identity(), vec4(vec3(1.0, 1.0, 0.0), 1.0), true, false)
+    item(order, 2, card_mesh(-1.2, -0.2, 1.2, 0.2, -0.5, false), identity(), vec4(vec3(0.0, 0.0, 1.0), 1.0), true, false)
+    all[2] = order as ptr
+    // a card facing away: culled on the left, drawn on the right
+    cull = scene_new("cull", frustum(4.0, 0.0, 0.0), 20)
+    item(cull, 2, card_mesh(-1.2, -0.5, -0.2, 0.5, 0.0, true), identity(), vec4(vec3(1.0, 1.0, 0.0), 1.0), true, false)
+    item(cull, 2, card_mesh(0.2, -0.5, 1.2, 0.5, 0.0, true), identity(), vec4(vec3(0.0, 1.0, 1.0), 1.0), false, false)
+    all[3] = cull as ptr
+    // a grid of half see-through triangles over a card
+    over = scene_new("over", frustum(4.0, 0.0, 0.0), 40)
+    item(over, 2, card_mesh(-1.0, -1.0, 1.0, 1.0, -0.2, false), identity(), vec4(vec3(0.2, 0.3, 0.9), 1.0), true, false)
+    item(over, 2, grid_mesh(-1.2, 1.2, 1.2, -1.2, 0.0, 7), turn_x(1.5707963), vec4(vec3(1.0, 0.9, 0.2), 0.5), false, true)
+    all[4] = over as ptr
+    // stripes cut out of a card in front, the card behind seen through them
+    cut = scene_new("cut", frustum(4.0, 0.0, 0.0), 40)
+    item(cut, 3, card_mesh(-1.0, -1.0, 1.0, 1.0, 0.3, false), identity(), vec4(vec3(1.0, 0.5, 0.0), 1.0), true, false)
+    item(cut, 2, card_mesh(-1.2, -0.4, 1.2, 0.4, 0.0, false), identity(), vec4(vec3(0.2, 0.9, 0.4), 1.0), true, false)
+    all[5] = cut as ptr
+    // one quad 32 deep, from 2 behind the eye to 10 past the far plane
+    deep = scene_new("deep", frustum(0.0, 1.0, 0.1), 60)
+    item(deep, 1, grid_mesh(-12.0, 2.0, 12.0, -30.0, 0.0, 1), identity(), vec4(vec3(0.9, 1.0, 0.8), 1.0), false, false)
+    all[6] = deep as ptr
+    return all as ptr
+}
+
+fn turn_x(a: float) -> mat4 {
+    return mat4_floats(1.0, 0.0, 0.0, 0.0, 0.0, cos(a), sin(a), 0.0, 0.0, 0.0 - sin(a), cos(a), 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+// Every scene of `scenes()` gone, each mesh once.
+scenes_free(all: ptr) {
+    a = all as ptr[]
+    k = 0
+    while k < SCENES {
+        sc = a[k] as *Scene
+        i = 0
+        while i < sc.count {
+            it = (sc.items + ((i * sizeof(Item)) as long)) as *Item
+            seen = false
+            j = 0
+            while j < i {
+                if ((sc.items + ((j * sizeof(Item)) as long)) as *Item).mesh == it.mesh { seen = true }
+                j = j + 1
+            }
+            if !seen { core.mesh_destroy(it.mesh) }
+            i = i + 1
+        }
+        free(sc.items)
+        free(sc as ptr)
+        k = k + 1
+    }
+    free(all)
+}

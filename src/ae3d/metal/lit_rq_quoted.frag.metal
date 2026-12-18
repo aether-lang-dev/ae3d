@@ -2587,7 +2587,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     float2 mask_at = damage.rect.xy + clamp(MaskUV, float2(damage.clamp), float2(1.0 - damage.clamp)) * float2(damage.rect.z, damage.rect.w);
     float4 damaged = damage_mask.sample(ae_smp_damage_mask, mask_at);
     float3 albedo2 = albedo1;
-    if (damage.on != 0) {
+    if (damage.on == 2) {
+        float3 pigment = mix(damage.colours[0].rgb, damage.colours[1].rgb, damaged.w);
+        albedo2 = mix(albedo1, pigment, damaged.z);
+    }
+    if (damage.on == 1) {
         for (int k = 0; k < 4; k += 1) {
             albedo2 = mix(albedo2, damage.colours[k].rgb, clamp(damaged[k] * damage.colours[k].w, 0.0, 1.0));
         }
@@ -2708,6 +2712,9 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     float adjusted = adjusted0;
     float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
     float wet = wet0 * wet0;
+    if (damage.on == 2) {
+        wet = damaged.x;
+    }
     float wet_mirror = 0.0;
     float3 albedo = albedo6;
     if (wet > 0.001) {
