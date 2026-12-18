@@ -213,7 +213,7 @@ awk 'NF != 3 || $3 != 2 {exit 1}' "$tmp/pinned"
 # quotes across the package boundary. Keep working imports on the library
 # and try the library again automatically with the next compiler.
 awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/pinned"
-for suite in test_cloud_shadows test_fog_height test_quoted_hashes test_wind; do
+for suite in test_cloud_shadows test_fog_height test_quoted_hashes test_wind test_gpu_depth; do
     grep -Fxq "tests/$suite.ae shader-source 0" "$tmp/pinned"
 done
 grep -Fxq "tests/test_cpucanvas.ae shader-source 0" "$tmp/pinned"

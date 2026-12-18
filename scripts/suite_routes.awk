@@ -52,8 +52,13 @@ BEGIN {
                 # signatures truncates the reflections and ddgi_state types.
                 if (line ~ /^import ae3d[.]shaders[.]lit([ \t]|$)/) lit = 1
                 if (line ~ /^import ae3d[.]shaderlib([ \t]|$)/) shaderlib = 1
-                sub(/(\/\/|").*/, "", line)
-                if (needs_shader_source(line)) shader_types = 1
+                # A string argument may precede the quote block. Check
+                # only candidates and keep code after closing quotes.
+                if (!shader_types && needs_shader_source(line)) {
+                    gsub(/"([^"\\]|\\.)*"/, "", line)
+                    sub(/\/\/.*/, "", line)
+                    if (needs_shader_source(line)) shader_types = 1
+                }
             }
         }
         if (status < 0) exit 1
