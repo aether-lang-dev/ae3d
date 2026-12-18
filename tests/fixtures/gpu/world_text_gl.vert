@@ -26,7 +26,8 @@ void main() {
     vec3 world = ae3d_shaders_lettering_text_place(instanceModel[2].xyz, right.xyz, up.xyz, inPosition.x, inPosition.y);
     vec4 now = (view_projection * vec4(world, 1.0));
     vec4 prev = (prev_view_projection * vec4(world, 1.0));
-    float z = mix(now.z, (0.0001 * 2.0 - 1.0) * now.w, right.w);
+    float near_z = (1.0) == 0.0 ? 0.9999 : (0.0001 * 2.0 - 1.0);
+    float z = mix(now.z, near_z * now.w, right.w);
     gl_Position = vec4(vec3(now.x, now.y, z), now.w);
     uv = inTexCoord;
     colour = inNormal;

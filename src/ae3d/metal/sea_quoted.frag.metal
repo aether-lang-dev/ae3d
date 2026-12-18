@@ -624,6 +624,13 @@ static float ae3d_shaders_sea_sea_ridged(float2 st) {
     return 1.0 - abs(n * 2.0 - 1.0);
 }
 
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 static float3 ae3d_shaders_sea_reflected_sky(float3 ray_in, constant Water& water, texture2d<float> sky_light_map, sampler ae_smp_sky_light_map, texture2d<float> sky_image, sampler ae_smp_sky_image, constant Weather& climate) {
     float3 ray = float3(ray_in.x, abs(ray_in.y), ray_in.z);
     if (water.sky_capture == 1) {
@@ -895,7 +902,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
     if (eye.depth_on == 1) {
         float2 suv = ae_frag_coord.xy / eye.screen_size;
         float dd = scene_depth.sample(ae_smp_scene_depth, suv).x;
-        if (dd < 0.99999) {
+        if (!ae3d_shaders_depth_camera_sky(dd)) {
             float2 ndc = suv * 2.0 - float2(1.0);
             float4 clip = float4(float3(ndc.x, ndc.y, dd), 1.0);
             float4 at = (eye.inv_view_projection * clip);

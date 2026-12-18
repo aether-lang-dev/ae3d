@@ -20,9 +20,16 @@ vec2 ae3d_shaders_motionblur_streak(vec2 v, vec2 screen_size, float scale, float
     return h;
 }
 
+bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 float ae3d_shaders_motionblur_scene_depth(sampler2D depth, vec2 p, vec2 depth_w) {
     float d = texelFetch(depth, ivec2(p), 0).x;
-    if (d >= 0.99999) {
+    if (ae3d_shaders_depth_camera_sky(d)) {
         return 60000.0;
     }
     return 1.0 / max(abs(depth_w.x * d + depth_w.y), 0.0000001);

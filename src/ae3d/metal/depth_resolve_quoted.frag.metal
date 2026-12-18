@@ -24,10 +24,15 @@ fragment ae_depth_resolve_frag_out ae_depth_resolve_fragment(
     ae_depth_resolve_frag_out ae_out;
     float4 ae_frag_coord = ae_in.ae_frag_coord;
     constant int& samples = ae_params.samples;
-    float nearest = 1.0;
+    float nearest = (0.0);
     int s = 0;
     while (s < samples) {
-        nearest = min(nearest, depth.read(uint2(int2(ae_frag_coord.xy)), uint(s)).x);
+        float sample_depth = depth.read(uint2(int2(ae_frag_coord.xy)), uint(s)).x;
+        if ((0.0) == 0.0) {
+            nearest = max(nearest, sample_depth);
+        } else {
+            nearest = min(nearest, sample_depth);
+        }
         s = s + 1;
     }
     ae_out.ae_depth = nearest;

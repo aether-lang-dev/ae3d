@@ -33,6 +33,13 @@ static float3 ae3d_shaders_ssao_world_at(float4x4 inv_view_projection, float2 uv
     return world.xyz / world.w;
 }
 
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 static float ae3d_shaders_ssao_dither(float2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
 }
@@ -53,7 +60,7 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float2 uv = float2(fc.x / screen_size.x, fc.y / screen_size.y);
     float d = depth.sample(ae_smp_depth, uv).x;
     float3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
-    if (d >= 0.99999 || intensity <= 0.0) {
+    if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
         ae_out.FragColor = float4(float3(1.0, 0.0, 0.0), 1.0);
         return ae_out;
     }

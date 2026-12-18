@@ -33,9 +33,16 @@ static float2 ae3d_shaders_motionblur_streak(float2 v, float2 screen_size, float
     return h;
 }
 
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 static float ae3d_shaders_motionblur_scene_depth(texture2d<float> depth, sampler ae_smp_depth, float2 p, float2 depth_w) {
     float d = depth.read(uint2(int2(p)), 0).x;
-    if (d >= 0.99999) {
+    if (ae3d_shaders_depth_camera_sky(d)) {
         return 60000.0;
     }
     return 1.0 / max(abs(depth_w.x * d + depth_w.y), 0.0000001);

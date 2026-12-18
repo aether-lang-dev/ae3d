@@ -11,9 +11,16 @@ layout(std140, set = 0, binding = 0) uniform Params {
 layout(set = 0, binding = 1) uniform sampler2D screen;
 layout(set = 0, binding = 2) uniform sampler2D depth;
 
+bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 float ae3d_shaders_dof_disc_radius(float z, float d, float focus, float aperture, float max_radius) {
     float r = aperture;
-    if (d < 0.99999) {
+    if (!ae3d_shaders_depth_camera_sky(d)) {
         r = aperture * (z - focus) / max(z, 0.0001);
     }
     return clamp(r, 0.0 - max_radius, max_radius);

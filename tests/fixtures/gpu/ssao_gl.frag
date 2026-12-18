@@ -14,6 +14,13 @@ vec3 ae3d_shaders_ssao_world_at(mat4 inv_view_projection, vec2 uv, float depth) 
     return world.xyz / world.w;
 }
 
+bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((1.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 float ae3d_shaders_ssao_dither(vec2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
@@ -26,7 +33,7 @@ void main() {
     vec2 uv = vec2(fc.x / screen_size.x, fc.y / screen_size.y);
     float d = texture(depth, uv).x;
     vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
-    if (d >= 0.99999 || intensity <= 0.0) {
+    if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
         FragColor = vec4(vec3(1.0, 0.0, 0.0), 1.0);
         return;
     }

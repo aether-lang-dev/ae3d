@@ -26,9 +26,16 @@ struct ae_dof_coc_frag_out {
     float4 FragColor [[color(0)]];
 };
 
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
 static float ae3d_shaders_dof_disc_radius(float z, float d, float focus, float aperture, float max_radius) {
     float r = aperture;
-    if (d < 0.99999) {
+    if (!ae3d_shaders_depth_camera_sky(d)) {
         r = aperture * (z - focus) / max(z, 0.0001);
     }
     return clamp(r, 0.0 - max_radius, max_radius);
