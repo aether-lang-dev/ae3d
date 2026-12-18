@@ -1032,7 +1032,9 @@ and `writes` report sleeping pieces and transforms written at the last sync.
 
 For permanent clutter, call `debris.consolidate(pool, 32)` after `sync`.
 It visits up to 32 slots in turn and returns how many sleeping pieces
-became static. Neighbouring slots share a static body in groups of 32.
+became static. Pieces resting against other dynamic or kinematic bodies
+stay in the solver so a change to one cannot wake a sleeping pile.
+Neighbouring slots share a static body in groups of 32.
 The last pose stays in the same instanced draw. A consolidated piece
 blocks collisions and static rays but can no longer wake on impact.
 Reusing the slot removes its static shape and reactivates the pooled body.
