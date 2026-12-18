@@ -18,6 +18,6 @@ read_leak_report() {
             output="$(cat "$file")"
             ;;
     esac
-    report="$(printf '%s' "$output" | grep -o '[0-9]* leaks for [0-9]* total leaked bytes' | tail -1)"
+    report="$(printf '%s' "$output" | grep -Eo '[0-9]+ leaks? for [0-9]+ total leaked bytes' | tail -1)"
     [ -n "$report" ]
 }

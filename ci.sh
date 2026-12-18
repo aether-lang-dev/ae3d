@@ -266,6 +266,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 # against 24 on -4. Move its 389 s suite.
                                 # Six tests on -3 can now reuse libae3d.
                                 test_knockdowns) mine=3 ;;
+                                # Run 50176045659: sky used 160 s plus
+                                # 382 s under leaks on the slowest leg (-4).
+                                test_gpu_sky) mine=1 ;;
                             esac
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then

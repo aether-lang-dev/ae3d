@@ -32,6 +32,7 @@ check_split() {
             grep -Fxq tests/test_deaths.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
+            leaks:1/5) grep -Fxq tests/test_gpu_sky.ae "$tmp/part" ;;
             leaks:2/5)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;
@@ -126,7 +127,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     leak_dir="$tmp"
     calls=0
     clean="0 leaks for 0 total leaked bytes"
-    lost="1 leaks for 128 total leaked bytes"
+    lost="1 leak for 128 total leaked bytes"
     leak_one() {
         calls=$((calls + 1))
         printf '%s\n' "$reply" >"$leak_dir/$1.out"

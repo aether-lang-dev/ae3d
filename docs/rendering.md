@@ -627,7 +627,16 @@ slot is its world cell modulo the grid: the grid scrolls with the camera by
 whole cells and what a probe has learned stays where it learned it; a probe
 come to a new cell starts over and counts as off until it has traced.
 
-Each frame a quarter of the probes trace 128 rays each, spherical Fibonacci
+Use `engine.set_gi_update_interval(e, frames)` before startup or at runtime
+to spread a Vulkan probe sweep over 1 to 16 frames. The default is 4.
+The setter returns false for values outside this range and leaves the
+last request intact. Read that request with `engine.gi_update_interval(e)`.
+Longer sweeps reduce the steady ray budget and increase the delay before
+a probe sees a change. The setting does not enable GI on its own.
+In Night Line, press **G** to cycle through 4, 8, 16 and 1 or launch with
+`AE3D_GI_INTERVAL` set to any supported value.
+
+By default each frame a quarter of the probes trace 128 rays each, spherical Fibonacci
 directions turned by a rotation of the frame's, through the frame's
 acceleration structure (`ae3d.vkddgi`, a compute pass after the sky's
 capture and before the scene). The structure holds every static mesh shown
@@ -719,7 +728,11 @@ new influence. Vulkan compares the packed lights, including the key lamp,
 and bounds their changed volumes together. The box includes one extra
 cell on each side. Two rotating windows of 24 probe updates keep changes
 near a window boundary active for a full window. Inside this box, each
-update retains at most 75% of the previous irradiance. The distance
+update keeps a fraction `min(0.75, 4 / (4 + frames))` of the previous
+irradiance. A four-frame sweep keeps half. For equally spaced updates
+with weight `h`, the mean age at an update is `frames * h / (1 - h)`
+frames in steady state. This caps it at four while the box is active.
+The distance
 history and the number of rays per frame stay the same. Widely spaced
 moving lights can put the space between them in the faster blend too.
 
