@@ -1182,6 +1182,26 @@ In `tests/test_gi`, a sealed room's wall made a half-cut leaf card lights
 the far wall to 0.123 from the probes, against 0.049 with the card solid
 and 0.217 with the wall gone; traced as solid, it was 0.021.
 
+For a CPU-sorted crowd, call `crowd.pose_bank_rays(model)` on each
+opaque matrix stream after adding it to the scene and before drawing.
+It builds the posed meshes once and returns false if the device or
+bank cannot support them. A model's removal releases its structures.
+Keep the bank immutable while registered. Register again after changing
+the mesh or replacing the bank.
+
+The CPU streams use their current instance matrices and wrapped animation
+phases for directional shadows. The renderer keeps all registered tiers
+in the map if their combined count exceeds a finite figure budget or
+a device-sorted crowd shares that budget. Zero means unlimited.
+The first measured frame with both traced shadows and cascades prints
+up to eight `perf rays kept_by` entries under `AE3D_PERF=1`.
+
+Run `examples/gltf_crowd.ae` with `AE3D_API=vulkan`, `AE3D_RAYS=1`
+and `AE3D_PERF=1`. The default fox uses the device sort. For a CPU
+comparison use `AE3D_GPU_CROWD=0` and switch `AE3D_RAYBUDGET` between
+300 and 299. With 300 figures the lower budget retains the cascades.
+The example keeps multipart figures in the map so every part can cast.
+
 A crowd sorted on the device goes into the rays too:
 `crowd.device_crowd_rays(dc, far, bank)` skins the far tier's mesh (a
 hundred and sixty-eight triangles) at every frame of the pose bank on
@@ -2650,6 +2670,16 @@ clusters over its box, and a lamp's face the clusters it casts onto. These
 are the same tests that already culled whole casters. Past 16 runs, the runs with the
 smallest gaps between them are joined, so a scattered view costs a few
 draws.
+
+Vulkan can submit several visible ranges of one mesh, material and level
+with a single indexed indirect call. This applies to opaque draws, the
+depth prepass and each shadow tile. The device must support both
+`multiDrawIndirect` and `drawIndirectFirstInstance`. Each frame slot
+allocates 80 KiB on its first batch. Ranges that exceed the remaining
+space or the device's command limit use direct draws. Picking keeps its
+original instance IDs. Set `AE3D_DIRECT_RUNS=1` to compare direct draws
+on the same device. The benchmark prints CPU work and submissions saved
+outside the prepass alongside its scene and shadow timings.
 
 Measured on an M1 Pro, Vulkan, 1280x720 (`benchmarks/bench_instance_cull`):
 600 tiles of 16 m, each with a 3,200-triangle ground piece and four props

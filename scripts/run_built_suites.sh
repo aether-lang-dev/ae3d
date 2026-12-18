@@ -20,7 +20,7 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     # the hosted Macs. test_balance alone went from 91 to 292 seconds
     # under contention. Defer these as well as explicit clock users.
     # Read all the headers in one process, preserving the queue order.
-    timed="$(grep -lE '^// ci: (engine-)?optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' $SUITES_BUILT </dev/null || true)"
+    timed="$(grep -lE '^// ci: ((engine|consumer)-)?optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' $SUITES_BUILT </dev/null || true)"
     for suite in $SUITES_BUILT; do
         case "$suite" in
             *_cost.ae|*_time.ae|*/test_stream.ae) deferred="$deferred $suite" ;;

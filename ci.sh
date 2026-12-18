@@ -359,11 +359,14 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined. A CPU-heavy
     #     suite marked `// ci: engine-optimised` only needs the library's
-    #     optimised engine and can use the regular test harness;
+    #     optimised engine and can use the regular test harness.
+    #     `// ci: consumer-optimised` times its own code too, but can
+    #     call the engine across the library boundary;
     #   a script it loads, which links the engine library build.sh makes.
     # Only a classified suite may use the library. The later example and
     # benchmark pools always use their own source optimisation flags.
     route=standalone
+    consumer=consumer
     flags="${SUITE_CFLAGS:-}"
     if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
         case "$AE3D_CI_ROUTES" in
@@ -371,11 +374,14 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
                 record=${AE3D_CI_ROUTES#*" $1="}
                 record=${record%% *}
                 route=${record%,*}
-                if [ "${record#*,}" = 1 ]; then flags=""; fi
+                case "${record#*,}" in
+                    1) flags="" ;;
+                    2) flags=""; consumer=consumer-opt ;;
+                esac
                 ;;
             *) echo "unclassified suite $1" >&2; echo 1 >"$BUILD_DIR/$target.status"; return 1 ;;
         esac
-    elif grep -qE '^// ci: (engine-)?optimised' "$1"; then
+    elif grep -qE '^// ci: ((engine|consumer)-)?optimised' "$1"; then
         flags=""
     fi
     if [ "$route" = library ]; then
@@ -386,7 +392,7 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     if [ "$route" = library ]; then
         lib_out="$PWD/build/$target"
         lib_started=$SECONDS
-        if (cd "$AE3D_CI_LIB_DIR/consumer" && ae build --lib "$AE3D_CI_LIB_DIR" "$1" -o "$lib_out") \
+        if (cd "$AE3D_CI_LIB_DIR/$consumer" && ae build --lib "$AE3D_CI_LIB_DIR" "$1" -o "$lib_out") \
                >"$BUILD_DIR/$target.lib.log" 2>&1; then
             cp "$BUILD_DIR/$target.lib.log" "$BUILD_DIR/$target.log"
             echo "built: build/$target against libae3d ($((SECONDS - lib_started)) s)" >>"$BUILD_DIR/$target.log"
@@ -1024,13 +1030,20 @@ engine_library() {   # engine_library <dir> <ext>
                 printf '%s' "$lib_stamp" >"$lib_cache/stamp"
         fi
     fi
-    ln -s "$ROOT/tests" "$lib_dir/consumer/tests"
-    ln -s "$ROOT/examples" "$lib_dir/consumer/examples"
+    # Parallel workers must never rewrite a shared consumer manifest.
+    mkdir -p "$lib_dir/consumer-opt"
+    for dir in consumer consumer-opt; do
+        ln -s "$ROOT/tests" "$lib_dir/$dir/tests"
+        ln -s "$ROOT/examples" "$lib_dir/$dir/examples"
+    done
     # -O0 as build.sh compiles a suite's own C (SUITE_CFLAGS); the engine in
     # the library is optimised. At ae build's -O2, GCC's range analysis read
     # test_engine_voice's sample buffers as possibly 2^64 bytes long
     # (-Walloc-size-larger-than), and a warning fails a suite here.
-    cat >"$lib_dir/consumer/aether.toml" <<EOF
+    for dir in consumer consumer-opt; do
+        level=-O0
+        if [ "$dir" = consumer-opt ]; then level=-O2; fi
+        cat >"$lib_dir/$dir/aether.toml" <<EOF
 [package]
 name = "ae3d-suites"
 
@@ -1041,8 +1054,9 @@ name = "ae3d-suites"
 "github.com/aether-lang-dev/aephysics" = "$ROOT/deps/aephysics"
 
 [build]
-cflags = "-ffp-contract=off -O0"
+cflags = "-ffp-contract=off $level"
 EOF
+    done
     echo "built $((SECONDS - lib_started)) $(grep -cE 'stub skipped|skipping alias stub' "$lib_dir/build.log") $lib_from" \
         >"$lib_dir/state.part"
     mv "$lib_dir/state.part" "$lib_dir/state"

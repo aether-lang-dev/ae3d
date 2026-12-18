@@ -45,6 +45,7 @@ import ae3d.vkfog
 import ae3d.vkclusterlod
 import ae3d.vkpipes
 import ae3d.vkframe
+import ae3d.vkcompute
 import ae3d.vkdesc
 import ae3d.vktargets
 import ae3d.vkhost
@@ -66,6 +67,7 @@ exports (
     renderer_set_target, renderer_wait, device_handle, physical_handle, instance_handle, queue_family, TARGET_FORMAT, TARGET_LAYOUT,
     renderer_morph_stats, renderer_read_vertices, renderer_read_posed, renderer_time_morph,
     renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_set_clear_color,
+    renderer_report_map_casters,
     renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
     renderer_set_normal_strength, renderer_set_anisotropy, renderer_set_ground_bounce, renderer_set_haze, renderer_set_occlusion_strength, renderer_set_capture_channel, renderer_set_wetness, renderer_set_frame_exposure, renderer_set_meter, renderer_meter, renderer_set_metering, renderer_material_texture_size,
     renderer_grade_new, renderer_set_grade, renderer_load_texture, renderer_release_texture, renderer_texture_count, renderer_sample_count, renderer_set_post,
@@ -208,6 +210,7 @@ struct VKRenderer {
     // it keeps batches of its own rather than sharing the scene pass's, which
     // are keyed on the material as well.
     shadow_batches: ptr
+    stream_rays: bool
     shadow_batch_count: int
     // What the lamps' faces draw, where the rays are on: the cascades leave
     // out what the rays shade, and a lamp's face is read past the rays'
@@ -1429,6 +1432,30 @@ renderer_map_drawn(r: *VKRenderer) -> bool {
     if r == null { return false }
     return r.map_drawn
 }
+// Sample the actual cascade lists once for AE3D_PERF, after the ray
+// scene is built. Include the model ID for repeated or unnamed meshes.
+renderer_report_map_casters(r: *VKRenderer) {
+    if r == null || !r.map_drawn || !vkrays.shadows_now() { return }
+    shown = 0
+    i = 0
+    while i < list.size(r.shadow_singles) && shown < 8 {
+        m = list.get_raw(r.shadow_singles, i) as *Model
+        println("perf rays kept_by=${core.text(m.name)} id=${m.id} instances=${core.model_instance_count(m)}")
+        shown = shown + 1
+        i = i + 1
+    }
+    i = 0
+    while i < r.shadow_batch_count && shown < 8 {
+        b = list.get_raw(r.shadow_batches, i) as *VKBatch
+        if b.count > 0 {
+            m = list.get_raw(b.members, 0) as *Model
+            println("perf rays kept_by=${core.text(m.name)} id=${m.id} batch=${b.count}")
+            shown = shown + 1
+        }
+        i = i + 1
+    }
+}
+
 renderer_ray_figures(r: *VKRenderer) -> int { return vkrays.figures() }
 renderer_ray_reach(r: *VKRenderer) -> float { return vkrays.reach_now() }
 
@@ -1655,6 +1682,8 @@ pose_skinned(r: *VKRenderer) {
 // instances -- before any sort records into it, since the buffer cannot
 // be remade once one has.
 reserve_ray_scene(r: *VKRenderer) {
+    r.stream_rays = false
+    streams = 0
     if !vkrays.traced() { return }
     // The crowd's figures in the rays reach as far as the map did.
     vkrays.set_reach(r.shadow_distance)
@@ -1667,6 +1696,8 @@ reserve_ray_scene(r: *VKRenderer) {
         m = list.get_raw(r.models, i) as *Model
         if ray_mask(m) != 0 {
             if m.is_instanced { statics = statics + core.model_instance_count(m) } else { statics = statics + 1 }
+        } else if stream_pose(m) != 0 {
+            streams = streams + core.model_instance_count(m)
         } else if crowd_traced(m) {
             dc = m.device_crowd as *DeviceCrowd
             if dc.reserved_serial != r.sort_serial + 1 && crowd_casts(r, dc) {
@@ -1676,7 +1707,19 @@ reserve_ray_scene(r: *VKRenderer) {
         }
         i = i + 1
     }
-    if statics + figures > 0 { vkrays.reserve(statics + figures, statics) }
+    // Reserve complete tiers together. An over-budget CPU stream must
+    // remain in the map, never lose the last instances of its shadows.
+    r.stream_rays = streams > 0 && vkrays.shadows_requested() &&
+                    (vkrays.budget() == 0 || (streams <= vkrays.budget() && figures == 0))
+    if r.stream_rays { statics = statics + streams }
+    if statics + figures > 0 && !vkrays.reserve(statics + figures, statics) { r.stream_rays = false }
+}
+
+stream_pose(m: *Model) -> int {
+    if m == null || m.pose_bank == null || m.device_crowd != null || !m.visible || !m.casts_shadow { return 0 }
+    if !m.is_instanced || m.instances == null || m.vbo == 0 || m.clip_on || m.wound_count > 0 { return 0 }
+    if geometry.inst_phase_data(m.instances) == null || geometry.inst_matrix_data(m.instances) == null { return 0 }
+    return vkrays.stream_find(ray_key(m), m.geometry_stamp, m.pose_bank, m.pose_bank_frames)
 }
 
 // The frame's instances into the scene's structure, and the structure
@@ -1701,6 +1744,11 @@ build_ray_scene(r: *VKRenderer) {
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
+        if r.stream_rays {
+            pose_set = stream_pose(m)
+            if pose_set != 0 && !vkrays.stream_add(pose_set, geometry.inst_matrix_data(m.instances),
+                geometry.inst_phase_data(m.instances), core.model_instance_count(m)) { r.stream_rays = false }
+        }
         mask = ray_mask(m)
         if mask != 0 {
             core.model_sync_transform(m)
@@ -2193,7 +2241,7 @@ gather_casters(r: *VKRenderer, lamps: bool) {
             i = i + 1
             continue
         }
-        if !lamps && rays && (traced(m) || crowd_traced(m) || skin_traced(m)) {
+        if !lamps && rays && (traced(m) || crowd_traced(m) || skin_traced(m) || (r.stream_rays && stream_pose(m) != 0)) {
             i = i + 1
             continue
         }
@@ -2973,6 +3021,8 @@ shadow_copies(m: *Model, through: int, texture: int, runs: bool, count: int, ins
         vkframe.shadow_draw(through, texture, m.instance_vbo, instances, first_index, index_count)
         return
     }
+    if count > 1 && vkframe.draw_instance_runs(through, texture, m.instance_vbo, first_index, index_count,
+                                               count, core.run_first, core.run_count) { return }
     k = 0
     while k < count {
         vkframe.set_first_instance(core.run_first(k))
@@ -4146,6 +4196,7 @@ renderer_remove_model(r: *VKRenderer, m: *Model) {
     let_go_materials(r, m)
     // Its figure's structure for the rays reads its mesh's buffers: it goes
     // first.
+    vkrays.stream_forget(ray_key(m))
     if m.skeleton != null { vkrays.skin_forget(ray_key(m)) }
     if m.vbo != 0 { vkmesh.mesh_free(m.vbo) ; m.vbo = 0 }
     if m.instance_vbo != 0 { vkmesh.mesh_free(m.instance_vbo) ; m.instance_vbo = 0 }
@@ -6614,18 +6665,25 @@ draw_runs(m: *Model, texture: int, group: *MaterialGroup) -> bool {
     // Not culled and at one level: drawn whole, in one draw.
     if g_run_frustum == null && levels == null { return false }
     runs = core.instance_runs_of(m, frustum_reaches, g_run_frustum, levels, 1)
+    submit_runs(m.vbo, m.instance_vbo, texture, group, runs)
+    return true
+}
+
+// Each level selects a different mesh and material but reads the original
+// instance stream. Only the runs of that material share a command.
+submit_runs(handle: int, stream: int, texture: int, group: *MaterialGroup, runs: int) {
+    first = 0
+    indices = 0 - 1
+    if group != null { first = group.index_start; indices = group.index_count }
+    if runs > 1 && vkframe.draw_instance_runs(handle, texture, stream, first, indices,
+                                              runs, core.run_first, core.run_count) { return }
     k = 0
     while k < runs {
         vkframe.set_first_instance(core.run_first(k))
-        if group == null {
-            vkframe.draw(m.vbo, texture, m.instance_vbo, core.run_count(k))
-        } else {
-            vkframe.draw_range(m.vbo, texture, m.instance_vbo, core.run_count(k), group.index_start, group.index_count)
-        }
+        vkframe.draw_range(handle, texture, stream, core.run_count(k), first, indices)
         k = k + 1
     }
     vkframe.set_first_instance(0)
-    return true
 }
 
 // The copies at each coarser level (#1120) the frustum reaches, run by run,
@@ -6659,16 +6717,7 @@ draw_levels(r: *VKRenderer, m: *Model) {
                     // Culled as its own material says (doubleSided, #1185):
                     // a far card is two-sided.
                     vkframe.set_face_culling(core.model_culls(m, material))
-                    k = 0
-                    while k < runs {
-                        vkframe.set_first_instance(core.run_first(k))
-                        if group == null {
-                            vkframe.draw(lm.vbo, texture, m.instance_vbo, core.run_count(k))
-                        } else {
-                            vkframe.draw_range(lm.vbo, texture, m.instance_vbo, core.run_count(k), group.index_start, group.index_count)
-                        }
-                        k = k + 1
-                    }
+                    submit_runs(lm.vbo, m.instance_vbo, texture, group, runs)
                 }
                 g = g + 1
             }
@@ -6888,6 +6937,7 @@ renderer_cleanup(r: *VKRenderer) {
             let_go_materials(r, m)
             m.cluster_graph = 0
             m.cluster_draw = 0 - 1
+            vkrays.stream_forget(ray_key(m))
             if m.skeleton != null { vkrays.skin_forget(ray_key(m)) }
             if m.vbo != 0 { vkmesh.mesh_free(m.vbo) ; m.vbo = 0 }
             if m.instance_vbo != 0 { vkmesh.mesh_free(m.instance_vbo) ; m.instance_vbo = 0 }
@@ -6917,6 +6967,7 @@ renderer_cleanup(r: *VKRenderer) {
     // The frame's meshes, textures and targets go with it (vkframe.shutdown),
     // and the device after them.
     vkframe.shutdown()
+    vkcompute.close_borrowed()
     vkdevice.close()
     r.initialized = false
 }
