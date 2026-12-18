@@ -17,6 +17,13 @@ the depth prepass and HDR also run with `AE3D_NO_RAYS=1`. A skipped
 check fails this gate. The HDR test requires both backends, including
 a bloom sample outside the emitting surface.
 
+Use `AE3D_GPU_BUILD_JOBS=4 bash scripts/test_ray_gpu.sh` to compile up to
+four suites concurrently. The default is one. Choose between one and eight
+to suit available memory. Rendering stays in order, with one executable
+using the GPU at a time. A failed build stops the run before its executable
+can start, even if an older binary exists. The exit handler waits for any
+outstanding compilers.
+
 FXAA, camera playback and the depth comparison hold indirect light at
 `GI_SKY`. This keeps the probe update schedule from changing the result
 between two views of the same scene. The separate GI suite moves a red
