@@ -830,6 +830,8 @@ breakoff.mount(bumper, core.vec3(-0.1, 0.0, -0.8), 100000.0)   // a bolt, in the
 breakoff.mount(bumper, core.vec3(-0.1, 0.0, 0.8), 100000.0)    // space, giving at 100 kN
 breakoff.on_break(b, broke, game)               // each mount that lets go, the mass the car lost
 breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none at rest past 60 m
+breakoff.set_debris_triangles(b, 12000)         // negative restores unlimited geometry
+// Query breakoff.debris_triangles(b) and breakoff.debris_sleeping(b) after a step.
 ```
 
 - **Rigid**: the part's hull (from its mesh) is a collider of the body at
@@ -996,11 +998,52 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
 
 A person's ragdoll is aephysics' twelve-body human fitted to the rig, with fitted feet on a world that gives its ragdolls ankles. The physics asset (#858) adds the head, the clavicles, the hands and the second spine body where the rig has the bones, de Leva's segment masses, capsules fitted to the flesh, and drives scaled to the mass each body carries. It is off by default (`physics_set_asset_bones(p, bones, twist)`, or `AE3D_ASSET_BONES=1`); every loop over a ragdoll's bones asks `ragdoll_has_bone`. What it adds, its ranges and what holds it are in [docs/motion/physical.md](motion/physical.md#the-physics-asset).
 
+## Repeated rigid fragments
+
+Use `ae3d.debris` for many pieces with one shape and one material. Use
+`ae3d.breakoff` for unique parts that deform or hang from mounts.
+The pool reserves box colliders and one instance stream. Its capacity
+is the smaller of the piece limit and the number of full meshes the
+triangle budget can hold. Each additional emission recycles the oldest
+slot. The cost is the full indexed mesh per piece before culling.
+
+```ae
+// After physics.attach(e), with ae3d.debris, ae3d.loader and aephysics.math imported.
+block = loader.cube(0.2)
+pool = debris.pool(e, block, core.vec3(0.1, 0.1, 0.1), 100.0, 256, 3072)
+if pool == null {
+    core.model_free(block)
+    return
+}
+debris.emit(pool, core.vec3(0.0, 2.0, 0.0), math.quat_identity(),
+            core.vec3(2.0, 1.0, 0.0), core.vec3(0.0, 0.0, 3.0))
+// In the frame update after stepping physics
+debris.sync(pool)
+// At shutdown before releasing the world
+debris.pool_free(pool)
+```
+
+Supply a fresh, centred mesh with its dimensions baked in. The pool takes
+ownership on success. Keep its bodies and mesh alive until `pool_free`.
+Emit outside solver callbacks. Call `sync` each frame to capture the last
+pose as bodies settle. Sleeping bodies remain collidable and can wake.
+`count`, `capacity` and `triangles` report the active budget. `sleeping`
+and `writes` report sleeping pieces and transforms written at the last sync.
+
+To measure a full pool without a renderer, build `tests/test_breakoff.ae`
+with optimizations and run it with `AE3D_DEBRIS_BENCH=1`. The benchmark
+drops 4,000 separate boxes on a plane at 60 Hz. It reports setup and
+emission costs, then mean update and sync times per frame in six blocks
+of 60 frames. Update time includes sync. The gallery exercises denser
+contacts with a smaller piece count.
+
 ## The scenes
 
-**`examples/physics.ae`** runs four of the reference's own scenes rather
-than scenes made to look good, every body a game object whose transform is
-the world's each step: `AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
+Run **`examples/physics.ae`** with `AE3D_PHYSICS_SCENE=gallery` for a
+cannonball hitting 288 bevelled blocks. The scene prints its triangle
+count and final transform writes at exit. Set `AE3D_HOUR` to change the
+sun position. The four reference scenes are
+`AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
 and an iron ball through them), `pile` (spheres, capsules and crates on a
 wave of ground), `ragdolls` (eight figures falling onto a torus) and
 `cloth` (a grid of spheres on spherical joints with a ball rolled into it).
