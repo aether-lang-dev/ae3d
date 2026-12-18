@@ -114,7 +114,11 @@ void main() {
     vec3 hit = scene;
     float edge_fade = 0.0;
     int i = 0;
-    while (i < 64) {
+    int steps = 64;
+    if (surface_roughness < 0.0) {
+        steps = 51;
+    }
+    while (i < steps) {
         vec4 clip = (view_projection * vec4(pos, 1.0));
         if (clip.w <= 0.0) {
             break;
@@ -149,6 +153,9 @@ void main() {
             hit = ae3d_shaders_ssr_reflection_at(screen, blur, huv, radius, uv * 1024.0);
             float edge = min(min(huv.x, 1.0 - huv.x), min(huv.y, 1.0 - huv.y));
             edge_fade = smoothstep(0.0, 0.125 + radius, edge);
+            if (surface_roughness < 0.0) {
+                edge_fade = edge_fade * (1.0 - smoothstep(15.0, 55.0, travelled));
+            }
             float thickness = step_len * 2.0 + 0.2;
             edge_fade = edge_fade * (1.0 - smoothstep(thickness * 0.25, thickness, residual));
             break;

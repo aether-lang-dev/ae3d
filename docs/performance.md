@@ -12,7 +12,7 @@ builds, the cost of starting and not of a frame):
 
 ```
 perf backend=vulkan frames=110 fps=86 gpu_shadow_ms=0.03 gpu_scene_ms=7.25 gpu_post_ms=0.01 cpu_ms=0.14 draws=6 width=1280 height=800
-perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03 lamps=0.00 lighting=0.00 grass=0.00 fog=0.00 screen_pass=0.00 composite=0.01 post_rest=0.00
+perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03 lamps=0.00 lighting=0.00 grass=0.00 fog=0.00 screen_pass=0.00 composite=0.01 post_rest=0.00 ssr=0.00
 ```
 
 On Vulkan the frame is split by twenty timestamps -- the start, the
@@ -37,7 +37,10 @@ and the newer passes' own (#1275):
 - `composite`: the tone curve, the colour grade (#1251) and FXAA. The grade
   is a lookup inside the composite's pixel shader, not a pass, so its cost
   is the composite's with it against without.
-- `post_rest`: the rest of post: the reflection, the temporal pass or
+- `ssr` measures the two downsample passes and the reflection draw.
+  In Street Life set `AE3D_WET=1`, `AE3D_WALK_CAMERA=1.6` and
+  `AE3D_TICK=30` to compare the same moving view with `AE3D_PERF=1`.
+- `post_rest` covers the temporal pass or
   DLSS, the upscaler, depth of field, the bloom, the hooks (the overlay,
   the readback).
 

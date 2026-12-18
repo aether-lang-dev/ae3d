@@ -113,7 +113,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
   damp tarmac between them dimmer and blurred by a cone over the distance
-  the ray travelled. Four pairs of opposite taps rotate together, so the
+  the ray travelled. On wet roads the contribution fades over the last
+  40 metres of a 55 metre search. The growing steps reach a metre after
+  15 metres, where they begin to miss the edges of distant buildings.
+  The march stops after 51 steps. A uniform finish keeps all 64 steps.
+  Four pairs of opposite taps rotate together, so the
   sample centre stays at the hit even on a smooth brightness gradient.
   Each pair covers one quarter of the disc area. A cone wider
   than eight pixels takes its taps from a quarter-size copy of the frame,
