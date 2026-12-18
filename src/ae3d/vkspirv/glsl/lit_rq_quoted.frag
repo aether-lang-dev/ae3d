@@ -2258,7 +2258,11 @@ void main() {
     vec2 mask_at = damage.rect.xy + clamp(MaskUV, vec2(damage.clamp), vec2(1.0 - damage.clamp)) * vec2(damage.rect.z, damage.rect.w);
     vec4 damaged = texture(damage_mask, mask_at);
     vec3 albedo2 = albedo1;
-    if (damage.on != 0) {
+    if (damage.on == 2) {
+        vec3 pigment = mix(damage.colours[0].rgb, damage.colours[1].rgb, damaged.w);
+        albedo2 = mix(albedo1, pigment, damaged.z);
+    }
+    if (damage.on == 1) {
         for (int k = 0; k < 4; k += 1) {
             albedo2 = mix(albedo2, damage.colours[k].rgb, clamp(damaged[k] * damage.colours[k].w, 0.0, 1.0));
         }
@@ -2379,6 +2383,9 @@ void main() {
     float adjusted = adjusted0;
     float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
     float wet = wet0 * wet0;
+    if (damage.on == 2) {
+        wet = damaged.x;
+    }
     float wet_mirror = 0.0;
     vec3 albedo = albedo6;
     if (wet > 0.001) {

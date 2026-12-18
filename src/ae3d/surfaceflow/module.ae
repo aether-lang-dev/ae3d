@@ -1,0 +1,453 @@
+// Transport on an authored UV grid. Positions are metres in the current
+// pose. A missing or differently numbered island blocks flow across a seam.
+// A second buffer makes the update independent of texel traversal order.
+import std.heap
+import ae3d.core
+import ae3d.core (Model, DamageMask, DamageAtlas, Vec3)
+import ae3d.geometry
+import ae3d.skin
+
+exports (Film, slot, follow, splash, bind, bind_in, publish, create, destroy, surface, deposit, advance, amount, WATER, SWEAT, BLOOD, AGE)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(block: ptr)
+
+const WATER = 0
+const SWEAT = 1
+const BLOOD = 2
+const AGE = 3
+
+struct Sample {
+    x: float
+    y: float
+    z: float
+    exposure: float
+    island: int
+}
+
+struct Film {
+    size: int
+    samples: ptr
+    mesh: ptr
+    topology: ptr
+    anchors: ptr
+    posed: ptr
+    vertices: int
+    indices: int
+    current: ptr
+    scratch: ptr
+    active: bool
+}
+
+// Round-robin slot for a fixed-size crowd. Service min(count, budget)
+// slots each frame. For elapsed time use the interval since that figure's
+// last update, including frames it skipped.
+slot(frame: int, lane: int, count: int, budget: int) -> int {
+    if frame < 0 || lane < 0 || lane >= count || lane >= budget { return -1 }
+    if budget >= count { return lane }
+    return (((frame % count) as long * (budget as long) + (lane as long)) % (count as long)) as int
+}
+
+create(size: int) -> *Film {
+    if size < 2 || size > 512 { return null }
+    f = heap.new(Film)
+    f.size = size
+    f.samples = calloc(size * size, sizeof(Sample))
+    f.current = calloc(size * size * 4, 4)
+    f.scratch = calloc(size * size * 4, 4)
+    if f.samples == null || f.current == null || f.scratch == null {
+        destroy(f)
+        return null
+    }
+    return f
+}
+
+destroy(f: *Film) {
+    if f == null { return }
+    free(f.topology)
+    free(f.anchors)
+    free(f.posed)
+    free(f.samples)
+    free(f.current)
+    free(f.scratch)
+    heap.free(f)
+}
+
+fn unit(x: float) -> float {
+    if !(x > 0.0) { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    return x
+}
+
+fn point(f: *Film, i: int) -> *Sample {
+    return (f.samples + i * sizeof(Sample)) as *Sample
+}
+
+// Visibility times the upward component of the world-space unit normal.
+surface(f: *Film, i: int, island: int, x: float, y: float, z: float, exposure: float) {
+    if f == null || i < 0 || i >= f.size * f.size { return }
+    p = point(f, i)
+    p.island = island
+    p.x = x
+    p.y = y
+    p.z = z
+    p.exposure = unit(exposure)
+}
+
+deposit(f: *Film, i: int, layer: int, volume: float) {
+    if f == null || i < 0 || i >= f.size * f.size || layer < 0 || layer > BLOOD { return }
+    if !(volume > 0.0) || point(f, i).island <= 0 { return }
+    data = f.current as f32[]
+    at = i * 4 + layer
+    data[at] = (data[at] + volume) as f32
+    f.active = true
+}
+
+// Deposit a radial stain in world space using the most recent pose.
+// The centre receives the full intensity, falling to zero at the rim.
+splash(f: *Film, centre: Vec3, radius: float, layer: int, intensity: float) -> bool {
+    if f == null || !(radius > 0.0) || !(intensity > 0.0) || layer < WATER || layer > BLOOD { return false }
+    hit = false
+    r2 = radius * radius
+    i = 0
+    while i < f.size * f.size {
+        p = point(f, i)
+        dx = p.x - centre.x
+        dy = p.y - centre.y
+        dz = p.z - centre.z
+        d2 = dx * dx + dy * dy + dz * dz
+        if p.island > 0 && d2 < r2 {
+            deposit(f, i, layer, intensity * (1.0 - d2 / r2))
+            hit = true
+        }
+        i = i + 1
+    }
+    return hit
+}
+
+amount(f: *Film, i: int, layer: int) -> float {
+    if f == null || i < 0 || i >= f.size * f.size || layer < 0 || layer > AGE { return 0.0 }
+    data = f.current as f32[]
+    if layer == AGE {
+        blood = data[i * 4 + BLOOD] as float
+        if blood <= 0.0 { return 0.0 }
+        return data[i * 4 + AGE] / blood
+    }
+    return data[i * 4 + layer]
+}
+
+// Squared downhill grade. The vertical drop alone would favour a more
+// distant but nearly level neighbour where the UV chart is stretched.
+fn grade(p: *Sample, q: *Sample) -> float {
+    if q.island != p.island || q.y >= p.y { return 0.0 }
+    dx = q.x - p.x
+    dy = q.y - p.y
+    dz = q.z - p.z
+    d2 = dx * dx + dy * dy + dz * dz
+    if d2 <= 0.000000000001 { return 0.0 }
+    return dy * dy / d2
+}
+
+// One conservative Jacobi step. Transfer at most one cell per step. Age
+// travels as a volume-weighted moment, so a fresh hit dilutes old blood.
+advance(f: *Film, seconds: float, rain: float, sweat: float, adhesion: float, dry_rate: float) -> bool {
+    if f == null || !(seconds > 0.0) { return false }
+    if !f.active && rain <= 0.0 && sweat <= 0.0 { return false }
+    n = f.size
+    src = f.current as f32[]
+    dst = f.scratch as f32[]
+    i = 0
+    while i < n * n * 4 {
+        dst[i] = 0.0 as f32
+        i = i + 1
+    }
+    dry = if dry_rate > 0.0 { dry_rate * seconds } else { 0.0 }
+    rain_input = unit(rain) * seconds
+    sweat_input = unit(sweat) * seconds
+    speed = seconds * 12.0 * (1.0 - unit(adhesion))
+    f.active = false
+    i = 0
+    while i < n * n {
+        p = point(f, i)
+        if p.island > 0 {
+            at = i * 4
+            // Stop adding at saturation. Retain runoff that pooled here.
+            water = src[at] as float
+            film = src[at + 1] as float
+            if water < 1.0 { water = unit(water + rain_input * p.exposure) }
+            if film < 1.0 { film = unit(film + sweat_input) }
+            water = water - dry
+            film = film - dry
+            blood = src[at + 2] - dry
+            if water > 0.0 || film > 0.0 || blood > 0.0 {
+                f.active = true
+                best = 0.0
+                into = i
+                x = i % n
+                if x > 0 {
+                    slope = grade(p, point(f, i - 1))
+                    if slope > best { best = slope; into = i - 1 }
+                }
+                if x + 1 < n {
+                    slope = grade(p, point(f, i + 1))
+                    if slope > best { best = slope; into = i + 1 }
+                }
+                if i >= n {
+                    slope = grade(p, point(f, i - n))
+                    if slope > best { best = slope; into = i - n }
+                }
+                if i + n < n * n {
+                    slope = grade(p, point(f, i + n))
+                    if slope > best { best = slope; into = i + n }
+                }
+                fraction = unit(speed * best)
+                to = into * 4
+                if water > 0.0 {
+                    dst[at] = (dst[at] + water * (1.0 - fraction)) as f32
+                    dst[to] = (dst[to] + water * fraction) as f32
+                }
+                if film > 0.0 {
+                    dst[at + 1] = (dst[at + 1] + film * (1.0 - fraction)) as f32
+                    dst[to + 1] = (dst[to + 1] + film * fraction) as f32
+                }
+                if blood > 0.0 {
+                    age = src[at + 3] / (src[at + 2] as float) + seconds
+                    flow = blood * fraction
+                    dst[at + 2] = (dst[at + 2] + blood - flow) as f32
+                    dst[to + 2] = (dst[to + 2] + flow) as f32
+                    dst[at + 3] = (dst[at + 3] + age * (blood - flow)) as f32
+                    dst[to + 3] = (dst[to + 3] + age * flow) as f32
+                }
+            }
+        }
+        i = i + 1
+    }
+    prev = f.current
+    f.current = f.scratch
+    f.scratch = prev
+    return true
+}
+
+// Reserve the model's material map. A conventional damage mask or custom
+// material field stays owned by its caller and cannot be replaced here.
+bind(f: *Film, model: *Model) -> bool {
+    if f == null || model == null || model.damage != null { return false }
+    if !core.model_enable_mask(model, f.size) { return false }
+    return configure(model)
+}
+
+bind_in(f: *Film, model: *Model, page: *DamageAtlas) -> bool {
+    if f == null || model == null || model.damage != null || page == null || page.cell != f.size { return false }
+    if !core.model_enable_mask_in(model, page) { return false }
+    return configure(model)
+}
+
+fn configure(model: *Model) -> bool {
+    d = model.damage as *DamageMask
+    d.liquid = true
+    core.model_set_damage_colour(model, 0, 0.22, 0.015, 0.01, 1.0)
+    core.model_set_damage_colour(model, 1, 0.055, 0.019, 0.01, 1.0)
+    return true
+}
+
+fn quantize(v: float) -> byte { return ((unit(v) * 255.0 + 0.5) as int) as byte }
+
+// Only invalidate the renderer's upload when a displayable value changed.
+// The solver keeps the unquantized amount between frames.
+publish(f: *Film, model: *Model, age_seconds: float) -> bool {
+    if f == null || model == null || model.damage == null || !(age_seconds > 0.0) { return false }
+    d = model.damage as *DamageMask
+    if !d.liquid || d.size != f.size { return false }
+    data = f.current as f32[]
+    pixels = d.pixels as byte[]
+    changed = false
+    at = 0
+    while at < f.size * f.size * 4 {
+        water = quantize(data[at])
+        sweat = quantize(data[at + 1])
+        blood = quantize(data[at + 2])
+        age = 0 as byte
+        if blood != 0 { age = quantize(data[at + 3] / (data[at + 2] * age_seconds)) }
+        if pixels[at] != water || pixels[at + 1] != sweat || pixels[at + 2] != blood || pixels[at + 3] != age {
+            pixels[at] = water
+            pixels[at + 1] = sweat
+            pixels[at + 2] = blood
+            pixels[at + 3] = age
+            changed = true
+        }
+        at = at + 4
+    }
+    if changed { core.model_mask_changed(model) }
+    return changed
+}
+
+// Resolve the current skin once per vertex, not four joint matrices per
+// texel. The palette uses column-major f32 matrices like the vertex shader.
+fn position(vertices: ptr, weights: ptr, matrices: ptr, joints: int, i: int) -> Vec3 {
+    v = vertices as f32[]
+    base = i * geometry.VERTEX_FLOATS
+    x = v[base] as float
+    y = v[base + 1] as float
+    z = v[base + 2] as float
+    if matrices == null || weights == null { return core.vec3(x, y, z) }
+    bones = matrices as f32[]
+    w = weights as f32[]
+    slot = i * geometry.SKIN_FLOATS
+    px = 0.0
+    py = 0.0
+    pz = 0.0
+    total = 0.0
+    k = 0
+    while k < 4 {
+        factor = w[slot + 4 + k] as float
+        id = w[slot + k] as int
+        if factor > 0.0 && id >= 0 && id < joints {
+            m = id * 16
+            px = px + factor * (bones[m] * x + bones[m + 4] * y + bones[m + 8] * z + bones[m + 12])
+            py = py + factor * (bones[m + 1] * x + bones[m + 5] * y + bones[m + 9] * z + bones[m + 13])
+            pz = pz + factor * (bones[m + 2] * x + bones[m + 6] * y + bones[m + 10] * z + bones[m + 14])
+            total = total + factor
+        }
+        k = k + 1
+    }
+    if total <= 0.0 { return core.vec3(x, y, z) }
+    return core.vec3(px / total, py / total, pz / total)
+}
+
+fn component(ids: int[], vertex: int) -> int {
+    root = vertex
+    while ids[root] != root {
+        ids[root] = ids[ids[root]]
+        root = ids[root]
+    }
+    return root
+}
+
+// Chart connectivity is determined on the undeformed indexed mesh. Two
+// neighboring islands cannot exchange liquid just because the pose brings
+// them close. Recreate the film if the mesh topology or UV layout changes.
+fn prepare(f: *Film, mesh: @keep ptr) -> bool {
+    count = geometry.mesh_vertex_count(mesh)
+    length = geometry.mesh_index_count(mesh)
+    if count <= 0 || length < 3 { return false }
+    indices = geometry.mesh_index_data(mesh) as int[]
+    labels = calloc(count, 4)
+    if labels == null { return false }
+    ids = labels as int[]
+    i = 0
+    while i < count { ids[i] = i; i = i + 1 }
+    i = 0
+    while i + 2 < length {
+        a = indices[i]
+        b = indices[i + 1]
+        c = indices[i + 2]
+        if a < 0 || b < 0 || c < 0 || a >= count || b >= count || c >= count { free(labels); return false }
+        parent = component(ids, a)
+        ids[component(ids, b)] = parent
+        ids[component(ids, c)] = parent
+        i = i + 3
+    }
+    samples = core.mesh_surface_samples(mesh, f.size)
+    posed = calloc(count, sizeof(Vec3))
+    topology = calloc(length, 4)
+    if samples == null || posed == null || topology == null {
+        free(topology)
+        free(samples)
+        free(posed)
+        free(labels)
+        return false
+    }
+    // A colour-only mesh can supply a constant UV for every vertex.
+    // Do not silently attach a simulation with no addressable cells.
+    first = 0
+    while first < f.size * f.size && (samples as int[])[first * 4] == 0 { first = first + 1 }
+    if first == f.size * f.size {
+        free(topology)
+        free(samples)
+        free(posed)
+        free(labels)
+        return false
+    }
+    i = 0
+    while i < length { (topology as int[])[i] = indices[i]; i = i + 1 }
+    f.topology = topology
+    f.anchors = samples
+    f.posed = posed
+    f.mesh = mesh
+    f.vertices = count
+    f.indices = length
+    i = 0
+    while i < f.size * f.size {
+        tri = (samples as int[])[i * 4] - 1
+        if tri >= 0 {
+            p = point(f, i)
+            p.island = component(ids, indices[tri]) + 1
+        }
+        i = i + 1
+    }
+    free(labels)
+    return true
+}
+
+// Call after animation and the world transform update. A shelter field,
+// when present, contains one visibility byte per texel (255 is open).
+follow(f: *Film, model: *Model, visibility: ptr = null) -> bool {
+    if f == null || model == null || model.mesh == null { return false }
+    if f.mesh == null && !prepare(f, model.mesh) { return false }
+    if f.mesh != model.mesh || f.vertices != geometry.mesh_vertex_count(model.mesh) ||
+       f.indices != geometry.mesh_index_count(model.mesh) { return false }
+    matrices = null as ptr
+    weights = null as ptr
+    joints = 0
+    if model.skeleton != null && geometry.mesh_is_skinned(model.mesh) != 0 {
+        skeleton = model.skeleton as *Skeleton
+        skin.skeleton_update(skeleton)
+        joints = skin.skeleton_count(skeleton)
+        matrices = core.palette_data(skin.skeleton_palette(skeleton))
+        weights = geometry.mesh_skin_data(model.mesh)
+    }
+    vertices = geometry.mesh_vertex_data(model.mesh)
+    i = 0
+    while i < f.vertices {
+        v = position(vertices, weights, matrices, joints, i)
+        world = (f.posed + i * sizeof(Vec3)) as *Vec3
+        pos = core.mat4_transform_point(model.model_matrix, v)
+        world.x = pos.x
+        world.y = pos.y
+        world.z = pos.z
+        i = i + 1
+    }
+    idx = f.topology as int[]
+    uv = f.anchors as f32[]
+    last = 0 - 1
+    sky = 0.0
+    i = 0
+    while i < f.size * f.size {
+        at = i * 4
+        tri = (f.anchors as int[])[at] - 1
+        if tri >= 0 {
+            a = (f.posed + idx[tri] * sizeof(Vec3)) as *Vec3
+            b = (f.posed + idx[tri + 1] * sizeof(Vec3)) as *Vec3
+            c = (f.posed + idx[tri + 2] * sizeof(Vec3)) as *Vec3
+            wa = uv[at + 1] as float
+            wb = uv[at + 2] as float
+            wc = uv[at + 3] as float
+            p = point(f, i)
+            p.x = a.x * wa + b.x * wb + c.x * wc
+            p.y = a.y * wa + b.y * wb + c.y * wc
+            p.z = a.z * wa + b.z * wb + c.z * wc
+            // Contiguous texels in a triangle share a geometric normal.
+            if tri != last {
+                last = tri
+                ab = core.vec3(b.x - a.x, b.y - a.y, b.z - a.z)
+                ac = core.vec3(c.x - a.x, c.y - a.y, c.z - a.z)
+                normal = core.v3_normalize(core.v3_cross(ab, ac))
+                sky = unit(normal.y)
+            }
+            p.exposure = sky
+            if visibility != null { p.exposure = p.exposure * ((visibility as byte[])[i] as float) / 255.0 }
+        }
+        i = i + 1
+    }
+    return true
+}
