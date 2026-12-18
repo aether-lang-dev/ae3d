@@ -67,14 +67,19 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/pinned"
 grep -Fxq "tests/test_gpu_ssao.ae shader-source 0" "$tmp/pinned"
 grep -Fxq "tests/test_world_text.ae shader-source 1" "$tmp/pinned"
+grep -Fxq "tests/test_vk_stages.ae shader-source 0" "$tmp/pinned"
 grep -Fxq "tests/test_gpu_fxaa.ae library 0" "$tmp/pinned"
 grep -Fxq "tests/test_gpu_ssao.ae library 0" "$tmp/whole"
 sed 's/ shader-source / library /' "$tmp/pinned" | diff -u "$tmp/whole" -
 
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
-for suite in crawl fall_heap writhe car_over_body; do
+for suite in crawl fall_heap writhe car_over_body springs; do
     grep -Fxq "tests/test_$suite.ae library 1" "$tmp/whole"
+done
+# These consumers must stay eligible for the shared engine package.
+for suite in humanoid anim_pipeline morph characters_avoid persist; do
+    grep -Fxq "tests/test_$suite.ae library 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
 grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
