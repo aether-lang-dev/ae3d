@@ -1053,6 +1053,11 @@ simulation with all 4,000 blocks at full detail, set `AE3D_GALLERY_LOD=0`.
 The default reduces mesh detail for distant blocks while keeping their
 physics active.
 
+Both impact scenes use one emitter with a 128-particle limit. Each projectile
+raises dust once at its first hard impact above the floor. The burst uses
+the strongest contact in that step. Space resets the emitter and its seed.
+Set `AE3D_GALLERY_DUST=0` to disable the effect and projectile hit reporting.
+
 The four reference scenes are
 `AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
 and an iron ball through them), `pile` (spheres, capsules and crates on a
