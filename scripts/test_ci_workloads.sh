@@ -141,6 +141,10 @@ check_split() {
     sort "$tmp/parts" | diff -u "$tmp/whole" -
 }
 
+# The full camera collision flight uses a window. Keep the diagonal sweep
+# covered on the headless Windows leg as well.
+AE3D_CI_SHARD=0/1 AE3D_CI_TIER=platform AE3D_CI_GPU=0 bash ci.sh --list-workload > "$tmp/part"
+grep -Fxq tests/test_camera_slide.ae "$tmp/part"
 check_split suites 6 1 ""
 # Every layer rerun must have an executable on that same worker.
 : > "$tmp/parts"
@@ -219,8 +223,9 @@ grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
-grep -Fxq "tests/test_motion.ae library 0" "$tmp/whole"
-grep -Fxq "tests/test_hit_reaction.ae library 0" "$tmp/whole"
+for suite in test_motion test_hit_reaction test_brace test_eat test_kneel test_motion_rest test_part_powered test_sit; do
+    grep -Fxq "tests/$suite.ae library 0" "$tmp/whole"
+done
 grep -Fxq "tests/test_knockdowns.ae library 1" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
