@@ -24,6 +24,10 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 **[Night Line](examples/night_line.ae)** follows the last train through North Quay. [Pause the scene](docs/gallery.md#night-line) to compare glowing signs and reflections on polished stone.
 
+[![A low tracking shot follows a fox through fresh snow beneath fir trees](docs/images/fox-trail.webp)](docs/gallery.md#fox-trail)
+
+**[Fox Trail](examples/gltf_crowd.ae)** follows a single glTF walk cycle through a forest of instanced firs. [Take the camera off the trail](docs/gallery.md#fox-trail) to watch the snow fall, then press **F** to catch up.
+
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |
 | [![A moving light crosses chrome, lacquer and copper samples](docs/images/studio.gif)](docs/images/studio.gif) | [![An orbiting camera reveals light bending around an accretion disc](docs/images/black-hole-orbit.gif)](docs/images/black-hole-orbit.gif) |

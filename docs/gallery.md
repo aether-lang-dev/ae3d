@@ -107,6 +107,32 @@ excluded from local hits. A miss or a surface outside the configured
 range keeps the existing probe or sky reflection. Disabling GI also
 disables local reflections.
 
+## Fox Trail
+
+[Scene source](../examples/gltf_crowd.ae) | [Forest geometry](../examples/lib/foxtrail/module.ae) | [10-second tracking shot](images/fox-trail.webp)
+
+```bash
+./build.sh examples/gltf_crowd.ae
+AE3D_API=vulkan AE3D_TRAIL=1 AE3D_RAYS=1 ./build/gltf_crowd
+```
+
+The camera tracks one animated fox at eye level. Use **WASD** and the
+right mouse button to explore the forest. Press **F** to resume tracking.
+The snowfield rises into ridges behind the trees. Instanced branches
+and snow caps share geometry across 560 firs. A GPU emitter simulates
+the flakes. On a device with Vulkan ray queries, watch the shadow
+follow the fox's feet through each pose.
+
+For a crowd comparison, leave out `AE3D_TRAIL` and set `AE3D_CROWD=300`.
+Add `AE3D_PERF=1` to report how often the renderer needed shadow maps.
+
+The [Khronos Fox sample](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Fox)
+uses PixelMannen's [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
+model. Tomkranis rigged and animated it. Asobo Studio and scurest converted
+it to glTF. The rig, animation and conversion are licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The clip renders
+the walk animation in AE3D with a new landscape, lighting and camera.
+
 ## Material studio
 
 ```bash
