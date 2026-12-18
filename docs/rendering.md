@@ -2880,6 +2880,43 @@ that a shadow mesh a tenth of the copies' size shrinks their shadows to
 under a third and leaves the copies as they were drawn; `test_depth_proxy`
 holds the proxy.
 
+### A time target for animated ray geometry
+
+```aether
+engine.set_ray_skinned(e, 32)
+engine.set_refit_target(e, 0.35)
+```
+
+The first call caps the number of skinned figures. The second sets a
+soft GPU target in milliseconds for posing and building or refitting
+their acceleration structures. It leaves the rest of the frame outside
+the measurement, including the top-level build and lighting.
+
+Read `engine.refit_ms(e)` for the last completed sample and
+`engine.refit_budget(e)` for the current figure allowance. The renderer
+collects timestamps after the frame fence, so the result lags the camera.
+An overrun reduces the allowance in proportion to measured cost. When
+the allowance is full and the sample leaves room for another figure,
+the next selection may grow by one. The nearest figures win, with draw
+order breaking ties. A positive budget keeps at least one figure to
+measure. Other figures still cast into the maps. The target cannot
+guarantee a frame time.
+
+Both limits can be set before startup. To override them at launch use
+`AE3D_RAY_SKINNED=32` and `AE3D_REFIT_US=350` (the latter in microseconds).
+Set the target to zero to restore the fixed count. This is the default.
+Without usable GPU timestamps the renderer also keeps the fixed count.
+Set `AE3D_GPU_TIMESTAMPS=0` before Vulkan startup to disable GPU timestamps
+for the entire device, including the profiler.
+
+To compare the two modes on a Vulkan device with ray queries, build
+`benchmarks/bench_skin.ae` and run it with `AE3D_BENCH_REFIT_US=170`.
+The benchmark alternates a fixed eight figures with a 170 microsecond
+target. Each block discards 16 warmup frames, then measures the whole
+ray stage and counts the figures updated per frame. Adaptive blocks
+also report the narrower refit interval. The camera always draws all
+eight animated grids. Use an even `AE3D_BENCH_BLOCKS` for paired trials.
+
 ### Simpler geometry for ray shadows
 
 A Vulkan model can use a separate mesh for shadow, occlusion and diffuse

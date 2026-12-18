@@ -3,7 +3,7 @@
 # Fail closed on a missing backend, even for suites that normally allow skips.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-unset AE3D_RAY_REFLECTIONS AE3D_REFLECTION_ROUGHNESS AE3D_NO_RAYS AE3D_GI AE3D_RAYS AE3D_ALLOW_NO_BACKEND AE3D_PROBE_SIZE
+unset AE3D_RAY_REFLECTIONS AE3D_REFLECTION_ROUGHNESS AE3D_NO_RAYS AE3D_GI AE3D_RAYS AE3D_ALLOW_NO_BACKEND AE3D_PROBE_SIZE AE3D_GPU_TIMESTAMPS
 export AE3D_BACKENDS=both
 mkdir -p build/ray-gate
 
@@ -25,7 +25,8 @@ for suite in test_gi test_ray_shadows test_ray_occlusion test_ray_reflections te
     check_frame "$suite" rays
     # The RT suites above explicitly reject a device without ray queries.
     case "$suite" in
-        test_gi|test_ray_shadows|test_ray_occlusion|test_ray_reflections) ;;
+        test_gi|test_ray_occlusion|test_ray_reflections) ;;
+        test_ray_shadows) AE3D_GPU_TIMESTAMPS=0 check_frame "$suite" untimed ;;
         test_reflection_probes)
             AE3D_NO_RAYS=1 check_frame "$suite" raster
             for size in 64 256 512; do

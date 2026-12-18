@@ -97,6 +97,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, set_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
+    set_refit_target, refit_budget, refit_ms, refit_begin, refit_end, refit_limit,
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
@@ -147,6 +148,9 @@ const PRESENT_IMAGES = 16
 // the transparent draws done; the fog's start and end, the screen pass's,
 // the composite's, and post's end.
 const STAMPS = 20
+// Optional nested interval after the ordinary stage queries in each slot.
+// Its two markers are written only when the application requests a budget.
+const QUERIES = STAMPS + 2
 const STAGES = 18
 // The stamps by name.
 const STAMP_SORTED = 1
@@ -223,12 +227,17 @@ var g_begun: ptr = null            // int[FRAMES]
 var g_sent: ptr = null             // int[FRAMES]
 var g_fence_stuck = false          // a fence wait ran out: no more are tried
 var g_stamp_next = 0
+var g_refit_target = 0.0
+var g_refit_ms = 0.0
+var g_refit_cap = 0
+var g_refit_counts: ptr = null
+var g_refit_limits: ptr = null
 var g_pass_ms: ptr = null          // float[STAGES], one submission for the profiler
 var g_view_ms: ptr = null          // views awaiting their main submission
 var g_complete_ms: ptr = null      // last complete frame for the HUD, agent and AE3D_PERF
 var g_view_count = 0
 var g_complete_views = 0
-var g_ticks: ptr = null            // long[STAMPS]
+var g_ticks: ptr = null            // long[QUERIES]
 var g_stamp_frames: ptr = null     // int[FRAMES]: the profiler's frame each slot's stamps are of
 var g_stage_sections: ptr = null   // int[STAGES]: the profiler's sections, made when it is first on
 
@@ -611,7 +620,9 @@ scratch() {
     g_pass_ms = calloc(STAGES, 8)
     g_view_ms = calloc(STAGES, 8)
     g_complete_ms = calloc(STAGES, 8)
-    g_ticks = calloc(STAMPS, 8)
+    g_ticks = calloc(QUERIES, 8)
+    g_refit_counts = calloc(FRAMES, 4)
+    g_refit_limits = calloc(FRAMES, 4)
     g_stamp_frames = calloc(FRAMES, 4)
     g_scene_clear = calloc(4, 4)
     g_dlss_camera = calloc(1, DLSS_CAMERA_BYTES)
@@ -826,7 +837,7 @@ offscreen_height() -> int {
 stamp() {
     if g_timestamps == null || g_stamp_next >= STAMPS { return }
     vk.vkCmdWriteTimestamp(commands_now(), vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamps,
-                           g_frame * STAMPS + g_stamp_next)
+                           g_frame * QUERIES + g_stamp_next)
     g_stamp_next = g_stamp_next + 1
 }
 
@@ -857,6 +868,56 @@ mark_grass_placed() {
     stamp_through(STAMP_GRASS_PLACED)
 }
 
+// Keep one figure for feedback while a positive hard budget is active.
+// Decrease in proportion to observed cost. Grow one at a time only when
+// the previous selection filled its allowance and another figure fits.
+refit_limit(limit: int, count: int, elapsed: float, target: float) -> int {
+    if target <= 0.0 || count <= 0 || elapsed <= 0.0 || limit <= 0 { return limit }
+    if elapsed > target {
+        fit = ((count as float) * target / elapsed) as int
+        if fit < 1 { return 1 }
+        if fit < limit { return fit }
+    } else if count == limit && elapsed * ((count + 1) as float) <= target * (count as float) {
+        return limit + 1
+    }
+    return limit
+}
+
+set_refit_target(ms: float) {
+    g_refit_target = ms
+    g_refit_ms = 0.0
+    g_refit_cap = 0
+    if g_refit_counts != null {
+        i = 0
+        while i < FRAMES {
+            (g_refit_counts as int[])[i] = 0
+            i = i + 1
+        }
+    }
+}
+
+refit_ms() -> float { return g_refit_ms }
+
+refit_budget(maximum: int) -> int {
+    if g_refit_target <= 0.0 || g_timestamps == null { return maximum }
+    if g_refit_cap <= 0 || g_refit_cap > maximum { g_refit_cap = maximum }
+    return g_refit_cap
+}
+
+refit_begin() {
+    if g_refit_target <= 0.0 || g_timestamps == null || g_view_frame { return }
+    vk.vkCmdWriteTimestamp(commands_now(), vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamps,
+                           g_frame * QUERIES + STAMPS)
+}
+
+refit_end(count: int) {
+    if g_refit_target <= 0.0 || g_timestamps == null || g_view_frame || count <= 0 { return }
+    vk.vkCmdWriteTimestamp(commands_now(), vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamps,
+                           g_frame * QUERIES + STAMPS + 1)
+    (g_refit_counts as int[])[g_frame] = count
+    (g_refit_limits as int[])[g_frame] = g_refit_cap
+}
+
 mark_rays_built() {
     if !vkhost.recording() || vkhost.pass_open() { return }
     stamp_through(STAMP_RAYS)
@@ -872,11 +933,22 @@ collect_stamps() {
     kind = (g_stamped as int[])[g_frame]
     if kind == 0 { return }
     (g_stamped as int[])[g_frame] = 0
-    r = vk.vkGetQueryPoolResults(vkdevice.device(), g_timestamps, g_frame * STAMPS, STAMPS, STAMPS * 8, g_ticks, 8,
+    samples = STAMPS
+    count = (g_refit_counts as int[])[g_frame]
+    if count > 0 { samples = QUERIES }
+    r = vk.vkGetQueryPoolResults(vkdevice.device(), g_timestamps, g_frame * QUERIES, samples, samples * 8, g_ticks, 8,
                                  vk.QUERY_RESULT_64_BIT)
     if r != vk.SUCCESS {
         g_view_count = 0
         return
+    }
+    if count > 0 && kind == STAMP_MAIN && g_refit_target > 0.0 {
+        observed_cap = (g_refit_limits as int[])[g_frame]
+        g_refit_ms = span(STAMPS, STAMPS + 1)
+        // A second old sample can still be in flight after the cap changes.
+        if observed_cap == g_refit_cap {
+            g_refit_cap = refit_limit(observed_cap, count, g_refit_ms, g_refit_target)
+        }
     }
     ms = g_pass_ms as float[]
     ms[0] = span(0, STAMP_SHADOW)
@@ -990,7 +1062,7 @@ max_texture_size() -> int { return vkdevice.max_image_2d() }
 
 // The frame's command buffers, its semaphores and fences, and the query
 // pool its stamps go into, where the graphics queue keeps time.
-create_commands() -> bool {
+create_commands(measure: bool) -> bool {
     d = vkdevice.device()
     alloc = calloc(1, sizeof(VkCommandBufferAllocateInfo)) as *VkCommandBufferAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
@@ -1022,13 +1094,14 @@ create_commands() -> bool {
         vkdevice.fail("could not create frame synchronisation objects")
         return false
     }
-    g_timestamps_usable = vkdevice.timestamps_usable()
+    set_refit_target(0.0)
+    g_timestamps_usable = measure && vkdevice.timestamps_usable()
     g_timestamp_ms = vkdevice.timestamp_period() / 1000000.0
     if g_timestamps_usable {
         pool = calloc(1, sizeof(VkQueryPoolCreateInfo)) as *VkQueryPoolCreateInfo
         pool.sType = vk.STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
         pool.queryType = vk.QUERY_TYPE_TIMESTAMP
-        pool.queryCount = FRAMES * STAMPS
+        pool.queryCount = FRAMES * QUERIES
         r = vk.vkCreateQueryPool(d, pool as ptr, null, g_cell)
         free(pool as ptr)
         // Not fatal: a frame without a timer still draws.
@@ -1136,7 +1209,7 @@ create_defaults() -> bool {
 // default texture and buffers, the pipelines; DLSS checked where it was
 // loaded. False, with the reason in the last error, when a part would not
 // make.
-start(width: int, height: int) -> bool {
+start(width: int, height: int, measure: bool = true) -> bool {
     if g_ready { return true }
     scratch()
     if vkdevice.device() == null {
@@ -1193,7 +1266,7 @@ start(width: int, height: int) -> bool {
     if !vktargets.create_frame(vkdevice.surface(), width, height) { return false }
     if !vktargets.create_passes() { return false }
     if !vktargets.create_framebuffers() { return false }
-    if !create_commands() { return false }
+    if !create_commands(measure) { return false }
     // The lamps' atlas is cleared through a one-off command buffer, so it is
     // made once there is a pool to take one from, and before any set is
     // written: every scene set names it.
@@ -1872,7 +1945,8 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
 
     g_stamp_next = 0
     if g_timestamps != null {
-        vk.vkCmdResetQueryPool(commands, g_timestamps, g_frame * STAMPS, STAMPS)
+        vk.vkCmdResetQueryPool(commands, g_timestamps, g_frame * QUERIES, QUERIES)
+        (g_refit_counts as int[])[g_frame] = 0
         stamp()
     }
     g_bound_pipeline = null
