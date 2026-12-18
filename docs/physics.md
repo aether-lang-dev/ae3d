@@ -1044,7 +1044,16 @@ cannonball hitting 288 bevelled blocks. The scene prints its triangle
 count and final transform writes at exit. Set `AE3D_HOUR` to change the
 sun position. Press Space to rebuild the wall and replay the impact.
 For automatic replays, set `AE3D_GALLERY_REPEAT` to an interval in seconds
-of at least three. The four reference scenes are
+of at least three.
+
+Set `AE3D_PHYSICS_SCENE=ring` for twenty walls of 200 blocks each.
+The camera rises above the arena as cannonballs strike opposite walls.
+Space and `AE3D_GALLERY_REPEAT` work here too. To compare the same
+simulation with all 4,000 blocks at full detail, set `AE3D_GALLERY_LOD=0`.
+The default reduces mesh detail for distant blocks while keeping their
+physics active.
+
+The four reference scenes are
 `AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
 and an iron ball through them), `pile` (spheres, capsules and crates on a
 wave of ground), `ragdolls` (eight figures falling onto a torus) and
