@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
-    rm -f "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
+    rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
@@ -60,6 +60,16 @@ grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+
+# The pinned compiler cannot use shader vector declarations or trailing
+# quotes across the package boundary. Keep working imports on the library
+# and try the library again automatically with the next compiler.
+awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/pinned"
+grep -Fxq "tests/test_gpu_ssao.ae shader-source 0" "$tmp/pinned"
+grep -Fxq "tests/test_world_text.ae shader-source 1" "$tmp/pinned"
+grep -Fxq "tests/test_gpu_fxaa.ae library 0" "$tmp/pinned"
+grep -Fxq "tests/test_gpu_ssao.ae library 0" "$tmp/whole"
+sed 's/ shader-source / library /' "$tmp/pinned" | diff -u "$tmp/whole" -
 
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.

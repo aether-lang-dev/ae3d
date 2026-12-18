@@ -362,6 +362,7 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     optimised engine and can use the regular test harness.
     #     `// ci: consumer-optimised` times its own code too, but can
     #     call the engine across the library boundary;
+    #   shaders missing types in the pinned library ABI (suite_routes.awk);
     #   a script it loads, which links the engine library build.sh makes.
     # Only a classified suite may use the library. The later example and
     # benchmark pools always use their own source optimisation flags.
@@ -1070,7 +1071,7 @@ SUITES_BUILT="$SUITES"
 if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
     # One classification for scheduling, worker flags and the cost report.
     # Keep both partitions stable. Execution still follows SUITES.
-    routes="$(awk -f scripts/suite_routes.awk $SUITES)" || fail "classifying suites"
+    routes="$(awk -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES)" || fail "classifying suites"
     source_only=""
     against_lib=""
     AE3D_CI_ROUTES=" "
