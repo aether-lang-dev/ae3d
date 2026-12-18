@@ -40,7 +40,7 @@ exports (
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
     pose_create, pose_destroy, pose_frames, pose_addresses, pose_vertices, pose_indices, pose_ready, pose_bytes,
-    skin_pose, skin_end, skin_posed, skin_posed_buffer, skin_structure, skin_vertices, skin_indices, skin_forget, set_skin_budget, skin_budget, skinned
+    MAX_SKINNED, skin_pose, skin_end, skin_posed, skin_posed_buffer, skin_structure, skin_vertices, skin_indices, skin_forget, set_skin_budget, skin_budget, skinned
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -478,14 +478,14 @@ frame_reserve(frame: int, count: int) -> bool {
 }
 
 // The frame's instances begin: nothing in it yet. At every frame's start.
-begin() {
+begin(serial: long) {
     g_count = 0
     g_static = 0
     g_appended = false
     g_reserved = false
     g_ready = false
     g_locked = false
-    g_serial = g_serial + 1
+    g_serial = serial
     g_skin_started = false
     g_skinned_now = 0
 }
@@ -1239,6 +1239,9 @@ pose_bytes(handle: int) -> long {
 // ones a camera sees. A figure posed costs its skinning, a thread a vertex,
 // and the refit of its structure.
 const MAX_SKINNED = 64
+// Consecutive frames can select disjoint sets. Keep room for the entire
+// in-flight window. Mesh buffers are allocated only as slots are used.
+const SKIN_SLOTS = MAX_SKINNED * FRAMES
 // A refit keeps the tree the build made for the pose it was built in; a
 // walk that swings the arms far from that pose loosens the tree's boxes a
 // frame at a time, so a figure's structure is built afresh every REBUILD
@@ -1275,17 +1278,18 @@ struct SkinSet {
     last_palette: ptr              // the palette it was last posed by, f32s
     built: bool
     age: int                       // frames refitted since it was built
-    posed_frame: int               // the frame it was last posed in (g_serial)
+    posed_frame: long               // the frame it was last posed in (g_serial)
     pending: bool                  // posed this frame, its build not yet recorded
 }
 
-var g_skins: ptr = null            // SkinSet[MAX_SKINNED]
+var g_skin_span = 0 // one past the last live slot
+var g_skins: ptr = null            // SkinSet[SKIN_SLOTS]
 var g_skin_set_layout: ptr = null
 var g_skin_pool: ptr = null
 var g_skin_layout: ptr = null
 var g_skin_pipeline: ptr = null
 var g_skin_budget = 32
-var g_serial = 0                   // frames begun: what was posed in which
+var g_serial = 0 as long                   // frames begun: what was posed in which
 var g_skin_started = false         // this frame's first skinning recorded
 var g_skinned_now = 0              // figures posed into this frame's structure
 var g_skin_ids = 0                 // sets made, for their turns at a rebuild
@@ -1317,7 +1321,7 @@ taken_from(c: ptr) -> ptr {
 skin_pipeline() -> bool {
     if g_skin_pipeline != null { return true }
     d = vkdevice.device()
-    if g_skins == null { g_skins = calloc(MAX_SKINNED, sizeof(SkinSet)) }
+    if g_skins == null { g_skins = calloc(SKIN_SLOTS, sizeof(SkinSet)) }
     bindings = calloc(4, sizeof(VkDescriptorSetLayoutBinding))
     i = 0
     while i < 4 {
@@ -1344,13 +1348,13 @@ skin_pipeline() -> bool {
     }
     size = calloc(1, sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     size.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
-    size.descriptorCount = 4 * MAX_SKINNED * FRAMES
+    size.descriptorCount = 4 * SKIN_SLOTS * FRAMES
     pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
     pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
     // A figure's sets go back to the pool when it goes: a program that
     // adds and removes skinned figures reuses them.
     pool.flags = vk.DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
-    pool.maxSets = MAX_SKINNED * FRAMES
+    pool.maxSets = SKIN_SLOTS * FRAMES
     pool.poolSizeCount = 1
     pool.pPoolSizes = size as ptr
     out = cell_of()
@@ -1425,7 +1429,7 @@ skin_stop() {
     d = vkdevice.device()
     if g_skins != null {
         i = 0
-        while i < MAX_SKINNED {
+        while i < g_skin_span {
             if skin_at(i).in_use { skin_free(i) }
             i = i + 1
         }
@@ -1446,7 +1450,7 @@ skin_stop() {
 skin_find(mesh: int) -> int {
     if g_skins == null { return 0 - 1 }
     i = 0
-    while i < MAX_SKINNED {
+    while i < g_skin_span {
         k = skin_at(i)
         if k.in_use && k.mesh == mesh { return i }
         i = i + 1
@@ -1484,14 +1488,28 @@ skin_flags() -> int {
 // a build and a refit takes, a palette of `bones` for each frame in
 // flight, and the skinning pass's set for each. Its index, or -1.
 skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, vertex_count: int, index_count: int, bones: int) -> int {
+    // The frame fence has retired every use at least FRAMES old.
+    // Prefer empty slots, then the oldest completed pose. Keep a slot
+    // referenced by an in-flight TLAS intact even if its owner is hidden.
     slot = 0 - 1
+    oldest = g_serial
     i = 0
-    while i < MAX_SKINNED && slot < 0 {
-        if !skin_at(i).in_use { slot = i }
+    while i < SKIN_SLOTS {
+        other = skin_at(i)
+        if !other.in_use {
+            slot = i
+            break
+        }
+        if !other.pending && other.posed_frame < oldest && g_serial >= other.posed_frame + FRAMES {
+            slot = i
+            oldest = other.posed_frame
+        }
         i = i + 1
     }
     if slot < 0 { return 0 - 1 }
+    if skin_at(slot).in_use { skin_free(slot) }
     d = vkdevice.device()
+    if slot >= g_skin_span { g_skin_span = slot + 1 }
     k = skin_at(slot)
     memset(k as ptr, 0, sizeof(SkinSet) as long)
     k.in_use = true
@@ -1651,6 +1669,7 @@ skin_free(index: int) {
     if k.sets != null { free(k.sets) }
     if k.last_palette != null { free(k.last_palette) }
     memset(k as ptr, 0, sizeof(SkinSet) as long)
+    while g_skin_span > 0 && !skin_at(g_skin_span - 1).in_use { g_skin_span = g_skin_span - 1 }
 }
 
 // The figure structure of mesh `mesh` let go: the mesh is going. Waits for
@@ -1796,7 +1815,7 @@ skin_end() {
     if !g_query || !vkhost.recording() || vkhost.pass_open() || g_skins == null { return }
     n = 0
     i = 0
-    while i < MAX_SKINNED {
+    while i < g_skin_span {
         if skin_at(i).in_use && skin_at(i).pending { n = n + 1 }
         i = i + 1
     }
@@ -1812,7 +1831,7 @@ skin_end() {
     range_ptrs = calloc(n, 8)
     at = 0
     i = 0
-    while i < MAX_SKINNED {
+    while i < g_skin_span {
         k = skin_at(i)
         if k.in_use && k.pending {
             geometry = skin_geometry(k)
