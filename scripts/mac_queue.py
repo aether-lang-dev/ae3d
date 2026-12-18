@@ -20,6 +20,20 @@ def duration(start, end):
     return f"{minutes}:{seconds:02}"
 
 
+def phases(job, start, end):
+    """Return observed setup, suite and post-suite time, excluding the queue."""
+    blank = ("-", "-", "-")
+    step = next((s for s in job["steps"] if s["name"] == "Run CI"), None)
+    if not step or not step.get("started_at") or step["conclusion"] == "skipped":
+        return blank
+    entered = timestamp(step["started_at"])
+    left = timestamp(step["completed_at"]) if step.get("completed_at") else end
+    if not start <= entered <= left <= end:
+        return blank
+    tail = duration(left, end) if step.get("completed_at") else "-"
+    return duration(start, entered), duration(entered, left), tail
+
+
 def report(run):
     jobs = api(f"actions/runs/{run}/jobs?filter=all&per_page=100")
     rows = jobs["jobs"]
@@ -31,13 +45,14 @@ def report(run):
         rows.extend(more)
         pages += 1
     now = datetime.now(timezone.utc)
-    print(f"Run {run}    shard    wait   run    result (minutes:seconds)")
+    print(f"Run {run}    shard    wait    run  setup suites   post  result (minutes:seconds)")
     for job in sorted(rows, key=lambda j: (j["run_attempt"], j["name"])):
         name = job["name"]
         if name != "macos" and not name.startswith("macos-"):
             continue
         created = timestamp(job["created_at"])
         end = timestamp(job["completed_at"]) if job["completed_at"] else now
+        setup = suites = post = "-"
         state = job["conclusion"] or job["status"]
         # GitHub may set started_at to created_at even for an unassigned job.
         if job["runner_name"] or job["steps"]:
@@ -45,9 +60,10 @@ def report(run):
             # Failed-only retries also return copies of successful jobs.
             # Their execution predates creation of the copied record.
             if start < created and job["run_attempt"] > 1 and job["conclusion"] == "success":
-                print(f"  attempt {job['run_attempt']:2}     {name:7}      -      -  reused success")
+                print(f"  attempt {job['run_attempt']:2}     {name:7}      -      -      -      -      -  reused success")
                 continue
             elapsed = duration(start, end)
+            setup, suites, post = phases(job, start, end)
         else:
             start = end
             elapsed = "-"
@@ -58,7 +74,7 @@ def report(run):
                 else:
                     state += " (no steps recorded)"
         wait = duration(created, start)
-        print(f"  attempt {job['run_attempt']:2}     {name:7}  {wait:>5}  {elapsed:>5}  {state}")
+        print(f"  attempt {job['run_attempt']:2}     {name:7}  {wait:>5}  {elapsed:>5}  {setup:>5}  {suites:>5}  {post:>5}  {state}")
 
 
 if __name__ == "__main__":
