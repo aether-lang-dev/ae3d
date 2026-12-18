@@ -63,12 +63,11 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
-for suite in crawl fall_heap writhe; do
+for suite in crawl fall_heap writhe car_over_body; do
     grep -Fxq "tests/test_$suite.ae library 1" "$tmp/whole"
 done
-# The physics suite reads raw body IDs through its own dynamics import.
-# A library consumer would look them up in a separate world.
-grep -Fxq "tests/test_physics.ae dependency 0" "$tmp/whole"
+# Simulation positions and standalone mesh hulls stay in the engine's world.
+grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 # Handover also times its own consumer code.
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
