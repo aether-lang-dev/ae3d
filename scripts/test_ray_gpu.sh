@@ -9,6 +9,11 @@ unset AE3D_API AE3D_DLSS
 unset AE3D_RAY_REFLECTIONS AE3D_REFLECTION_ROUGHNESS AE3D_NO_RAYS AE3D_GI AE3D_RAYS AE3D_ALLOW_NO_BACKEND AE3D_PROBE_SIZE AE3D_GPU_TIMESTAMPS
 export AE3D_BACKENDS=both
 mkdir -p build/ray-gate
+. scripts/validation_layer.sh
+if [ "${AE3D_VALIDATE_SYNC:-0}" = 1 ]; then
+    export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+    export $SYNC_VALIDATION
+fi
 
 check_frame() {
     local suite=$1 mode=$2 log="build/ray-gate/$1-$2.log"
@@ -16,7 +21,8 @@ check_frame() {
     if ! "./build/$suite" >"$log" 2>&1 ||
        ! grep -q 'all checks passed' "$log" ||
        ! grep -qi 'Vulkan on ' "$log" ||
-       grep -Eq 'SKIP|FAIL|no OpenGL context|VUID-|SYNC-HAZARD|Validation Error' "$log"; then
+       grep -Eq 'SKIP|FAIL|no OpenGL context' "$log" ||
+       [ -n "$(validation_messages < "$log")" ]; then
         cat "$log"
         return 1
     fi
@@ -68,3 +74,12 @@ for suite in "${suites[@]}"; do
         *) AE3D_NO_RAYS=1 check_frame "$suite" raster ;;
     esac
 done
+
+# The sort leaves some slots untouched. Both those transfer writes and
+# the compute shader's live instances must be visible to the TLAS build.
+if [ "${AE3D_VALIDATE_SYNC:-0}" = 1 ]; then
+    AE3D_GPU_CROWD=1 AE3D_EYE=1 AE3D_VALIDATE_LOG_DIR=build/ray-gate \
+        AE3D_VALIDATE_FRAMES="${AE3D_VALIDATE_FRAMES:-12}" bash scripts/validate.sh zombie_city
+    grep -Fq 'shadows by ray' build/ray-gate/zombie_city.log
+    grep -Fq 'sorted on the device' build/ray-gate/zombie_city.log
+fi

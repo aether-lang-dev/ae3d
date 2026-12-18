@@ -7,6 +7,12 @@ triangle; and a way of looking at a scene that does not trust one still.
 
 ## Local ray-query gate
 
+With a Khronos validation layer installed, set `AE3D_VALIDATE_SYNC=1`
+to include the GPU-sorted crowd in `zombie_city`. The gate checks that
+ray shadows and the device sort ran. The full scene log is in
+`build/ray-gate/zombie_city.log`. Standalone `scripts/validate.sh` runs
+save one log per scene in `build/validation` by default.
+
 Run `bash scripts/test_ray_gpu.sh` on a workstation with a ray-query Vulkan
 device, an OpenGL context and a window. It builds each suite once and keeps
 the logs under `build/ray-gate`. The GI and ray shadow suites require ray
