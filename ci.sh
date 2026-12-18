@@ -436,8 +436,17 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
         flags=""
     fi
     if [ "$route" = library ]; then
-        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
-        read -r state rest <"$AE3D_CI_LIB_DIR/state"
+        # A terminated compiler worker cannot publish its state. Check
+        # again after observing exit in case the atomic rename just won.
+        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do
+            if ! kill -0 "$AE3D_CI_LIBRARY_PID" 2>/dev/null; then break; fi
+            sleep 1
+        done
+        if [ ! -s "$AE3D_CI_LIB_DIR/state" ] || ! read -r state rest <"$AE3D_CI_LIB_DIR/state"; then
+            echo "libae3d worker exited without publishing state" >"$BUILD_DIR/$target.log"
+            echo 1 >"$BUILD_DIR/$target.status"
+            return 1
+        fi
         if [ "$state" != built ]; then
             route=library-unavailable
         elif [[ "$(<"$AE3D_CI_LIB_DIR/source-only")" == *" $1 "* ]]; then
@@ -1038,6 +1047,7 @@ engine_library_start() {
     mkdir -p "$AE3D_CI_LIB_DIR/consumer"
     engine_library "$AE3D_CI_LIB_DIR" "$lib_ext" &
     lib_pid=$!
+    export AE3D_CI_LIBRARY_PID="$lib_pid"
 }
 
 engine_library_said() {   # after the suites' builds: how the library went

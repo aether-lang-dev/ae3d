@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
+    rm -f "$tmp/absent.log" "$tmp/absent.status"
     rm -f "$tmp/report.sh" "$tmp/lib-result" "$tmp/lib-report/state" "$tmp/lib-report/build.log"
     if [ -d "$tmp/lib-report" ]; then rmdir "$tmp/lib-report"; fi
     rm -f "$tmp/VkLayer_khronos_validation.json"
@@ -196,7 +197,16 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
     AE3D_CI_LIB_DIR="$tmp/lib-report"
     mkdir -p "$AE3D_CI_LIB_DIR"
     sed -n '/^engine_library_said() {/,/^}/p' ci.sh > "$tmp/report.sh"
+    sed -n '/^build_one() {/,/^}/p' ci.sh >> "$tmp/report.sh"
     . "$tmp/report.sh"
+    BUILD_DIR="$tmp"
+    AE3D_CI_ROUTES=" absent.ae=library,0 "
+    true &
+    AE3D_CI_LIBRARY_PID=$!
+    wait "$AE3D_CI_LIBRARY_PID"
+    if build_one absent.ae; then exit 1; fi
+    grep -q 'without publishing state' "$tmp/absent.log"
+    grep -qx 1 "$tmp/absent.status"
     failures=0
     fail() { failures=$((failures + 1)); }
     report() {
