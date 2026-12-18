@@ -1446,15 +1446,16 @@ vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
 }
 
 float ae3d_shaders_lit_screen_occlusion() {
-    if (eye.history == 0 || ClipPrev.w <= 0.0) {
+    vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+    if (eye.history == 0 || clip_prev.w <= 0.0) {
         return 1.0;
     }
-    vec2 uv = ClipPrev.xy / ClipPrev.w * 0.5 + vec2(0.5);
+    vec2 uv = clip_prev.xy / clip_prev.w * 0.5 + vec2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
     vec2 found = texture(occlusion_map, uv).xy;
-    if (abs(found.y - ClipPrev.w) > 0.05 * ClipPrev.w) {
+    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
         return 1.0;
     }
     return found.x;
@@ -2058,7 +2059,12 @@ void main() {
         colour4 = colour4 + material.emissive;
     }
     colour4 = colour4 + own_light;
-    if (material.glass_ior > 1.0) {
+    float opacity = material.alpha;
+    if (material.blend == 3) {
+        vec3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0);
+        opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
+        colour4 = colour4 / opacity;
+    } else if (material.glass_ior > 1.0) {
         float eta = 1.0 / material.glass_ior;
         float cosine = ndotv;
         float bend = eta * cosine - sqrt(1.0 - eta * eta * (1.0 - cosine * cosine));
@@ -2083,7 +2089,7 @@ void main() {
     }
     float final_alpha = final1;
     if (material.blend != 0) {
-        final_alpha = own_alpha * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade();
+        final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade();
     }
     out_colour = vec4(colour, final_alpha);
     out_velocity = moved;

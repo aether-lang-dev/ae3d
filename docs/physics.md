@@ -352,6 +352,36 @@ torque budget, aims, per-body modes and weights), and what is built on
 them (hits, shoves, knockdowns, get-ups, deaths), is
 [docs/motion/physical.md](motion/physical.md).
 
+### Inspecting a fall
+
+Read the ragdoll after a fixed step. Call `physics.ragdoll_energy(r)` once
+to get both the kinetic energy in joules and the simulated mass in kg.
+The sum includes rotation about each body's centre of mass. For example,
+the maximum rise from converting all that energy into gravitational
+potential energy, in metres, is
+
+```aether
+energy = physics.ragdoll_energy(r)
+gravity = core.v3_len(physics.physics_gravity(physics.of(e)))
+if energy.mass > 0.0 && gravity > 0.0 {
+    rise = energy.joules / (energy.mass * gravity)
+    println("Rise from kinetic energy alone: ${rise} m")
+}
+```
+
+A powered joint can add energy after landing. Use
+`ragdoll_bone_drive_count(r, bone)` to check for active springs, motors,
+anchors, muscles and non-dynamic bodies. A zero-speed motor adds friction
+and does not count. Contacts with moving objects can also add energy.
+
+For motion matching, `ragdoll_bone_origin_velocity` reports the velocity
+at the bone origin. `ragdoll_bone_linear_velocity` reports the velocity
+at its centre of mass. They can differ when the bone spins.
+`ragdoll_cone_gap` reports the remaining swing angle in radians, negative
+past the limit. Missing bones and joints without an enabled cone return
+zero. `ragdoll_foot_held(r, side)` reads the foot lock for the left (0)
+or right (1) side.
+
 ## Vehicles
 
 `vehicle(chassis, wheels, mounts, suspension_hertz, suspension_damping,
@@ -830,7 +860,26 @@ breakoff.mount(bumper, core.vec3(-0.1, 0.0, -0.8), 100000.0)   // a bolt, in the
 breakoff.mount(bumper, core.vec3(-0.1, 0.0, 0.8), 100000.0)    // space, giving at 100 kN
 breakoff.on_break(b, broke, game)               // each mount that lets go, the mass the car lost
 breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none at rest past 60 m
+breakoff.set_debris_triangles(b, 12000)         // negative restores unlimited geometry
+// Query breakoff.debris_triangles(b) and breakoff.debris_sleeping(b) after a step.
 ```
+
+A pre-cut panel can also break along authored seams. Keep the mount
+returned by `breakoff.mount`. Pass its crack area in square metres and
+the material's fracture energy in joules per square metre. Count the
+area once. For a brittle seam the full cost must be available in one
+strike. These sample inputs spend 10 J and leave 5 J for the next seam.
+
+```aether
+left = breakoff.fracture(seam, 0.125, 80.0, 15.0)
+left = breakoff.fracture(next_seam, 0.125, 160.0, left)
+```
+
+Use a separate fracture budget after subtracting any energy already
+spent on crush or motion. The call returns unused joules. Calling it
+again on a pending or broken seam spends nothing. Release runs at the
+next physics step and follows the ordinary mount lifecycle below.
+The caller supplies the meshes and the order in which seams are loaded.
 
 - **Rigid**: the part's hull (from its mesh) is a collider of the body at
   the part's place, its mass the body's, and it dents with the body. A
@@ -975,9 +1024,12 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
 - `physics.set_static_query_cache(p, true)` shares a snapshot of the static
   tree across ground, ceiling, penetration and static ray queries in a
   world. Use it for crowds that cast many probes around moving bodies.
-  It starts off. The first query builds the snapshot. When aephysics
-  changes the static version, the next query rebuilds it. A query that
-  cannot build a snapshot uses the live world. Dynamic and mixed queries
+  It starts off. Enable it on the world thread after adding the level.
+  That thread builds the snapshot and refreshes it after a physics step
+  if the static version has changed. Between a geometry edit and the next
+  step, rays use the live world. Calling the setter again with `true`
+  refreshes the snapshot immediately. Join query workers before changing
+  geometry, stepping the world or calling the setter. Dynamic and mixed queries
   still use the world. This uses extra memory for the tree, shape slots,
   materials and hulls, so measure rebuilds before enabling it in levels
   that stream geometry frequently. As with the live world, keep the mesh
@@ -993,11 +1045,86 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
 
 A person's ragdoll is aephysics' twelve-body human fitted to the rig, with fitted feet on a world that gives its ragdolls ankles. The physics asset (#858) adds the head, the clavicles, the hands and the second spine body where the rig has the bones, de Leva's segment masses, capsules fitted to the flesh, and drives scaled to the mass each body carries. It is off by default (`physics_set_asset_bones(p, bones, twist)`, or `AE3D_ASSET_BONES=1`); every loop over a ragdoll's bones asks `ragdoll_has_bone`. What it adds, its ranges and what holds it are in [docs/motion/physical.md](motion/physical.md#the-physics-asset).
 
+## Repeated rigid fragments
+
+Use `ae3d.debris` for many pieces with one shape and one material. Use
+`ae3d.breakoff` for unique parts that deform or hang from mounts.
+The pool reserves box colliders and one instance stream. Its capacity
+is the smaller of the piece limit and the number of full meshes the
+triangle budget can hold. Each additional emission recycles the oldest
+slot. The cost is the full indexed mesh per piece before culling.
+
+```ae
+// After physics.attach(e), with ae3d.debris, ae3d.loader and aephysics.math imported.
+block = loader.cube(0.2)
+pool = debris.pool(e, block, core.vec3(0.1, 0.1, 0.1), 100.0, 256, 3072)
+if pool == null {
+    core.model_free(block)
+    return
+}
+debris.emit(pool, core.vec3(0.0, 2.0, 0.0), math.quat_identity(),
+            core.vec3(2.0, 1.0, 0.0), core.vec3(0.0, 0.0, 3.0))
+// In the frame update after stepping physics
+debris.sync(pool)
+// At shutdown before releasing the world
+debris.pool_free(pool)
+```
+
+Supply a fresh, centred mesh with its dimensions baked in. The pool takes
+ownership on success. Keep its bodies and mesh alive until `pool_free`.
+Emit outside solver callbacks. Call `sync` each frame to capture the last
+pose as bodies settle. Sleeping bodies remain collidable and can wake.
+`count`, `capacity` and `triangles` report the active budget. `sleeping`
+and `writes` report sleeping pieces and transforms written at the last sync.
+
+For permanent clutter, call `debris.consolidate(pool, 32)` after `sync`.
+It visits up to 32 slots in turn and returns how many sleeping pieces
+became static. Pieces resting against other dynamic or kinematic bodies
+stay in the solver so a change to one cannot wake a sleeping pile.
+Neighbouring slots share a static body in groups of 32.
+The last pose stays in the same instanced draw. A consolidated piece
+blocks collisions and static rays but can no longer wake on impact.
+Reusing the slot removes its static shape and reactivates the pooled body.
+The dynamic bodies stay allocated, and each group adds one static body
+on first use. Use `debris.consolidated(pool)` for the current static count.
+Skip consolidation if the player should be able to kick the pieces again.
+
+To measure a full pool without a renderer, build `tests/test_breakoff.ae`
+with optimizations and run it with `AE3D_DEBRIS_BENCH=1`. The benchmark
+drops 4,000 separate boxes on a plane at 60 Hz. It reports setup and
+emission costs, then mean update and sync times per frame in six blocks
+of 60 frames. Set `AE3D_DEBRIS_STATIC_SLOTS=32` to include consolidation.
+Update time includes sync. The gallery exercises denser
+contacts with a smaller piece count.
+
 ## The scenes
 
-**`examples/physics.ae`** runs four of the reference's own scenes rather
-than scenes made to look good, every body a game object whose transform is
-the world's each step: `AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
+Run **`examples/physics.ae`** with `AE3D_PHYSICS_SCENE=gallery` for a
+cannonball hitting 288 bevelled blocks. The scene prints its triangle
+count and final transform writes at exit. Set `AE3D_HOUR` to change the
+sun position. Press Space to rebuild the wall and replay the impact.
+For automatic replays, set `AE3D_GALLERY_REPEAT` to an interval in seconds
+of at least three.
+
+Set `AE3D_PHYSICS_SCENE=ring` for twenty walls of 200 blocks each.
+The camera rises above the arena as cannonballs strike opposite walls.
+Space and `AE3D_GALLERY_REPEAT` work here too. To compare the same
+simulation with all 4,000 blocks at full detail, set `AE3D_GALLERY_LOD=0`.
+The default reduces mesh detail for distant blocks while keeping their
+physics active.
+
+To try static clutter, set `AE3D_DEBRIS_STATIC_SLOTS=32`. The gallery
+starts consolidating sleepers after three seconds and the arena after
+seven so the walls can take the first volley. Press Space to recycle both
+dynamic and consolidated pieces. The default leaves all pieces dynamic.
+
+Both impact scenes use one emitter with a 128-particle limit. Each projectile
+raises dust once at its first hard impact above the floor. The burst uses
+the strongest contact in that step. Space resets the emitter and its seed.
+Set `AE3D_GALLERY_DUST=0` to disable the effect and projectile hit reporting.
+
+The four reference scenes are
+`AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
 and an iron ball through them), `pile` (spheres, capsules and crates on a
 wave of ground), `ragdolls` (eight figures falling onto a torus) and
 `cloth` (a grid of spheres on spherical joints with a ball rolled into it).

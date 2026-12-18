@@ -218,10 +218,13 @@ update`, `physics: pose`), the frame's simulation and its drawing (the
 backend's frame, the device's wait in it), and its systems mark their
 own parts: the physics step and the ragdolls driven and read back, the
 characters' steering, mover and get-up planning by stage, and the
-animator's sections (`animator.profile`'s: the graph, the feet, the
-look) where the figures are evaluated on the calling thread (`AE3D_JOBS=1`,
-or the animator's pool off), since the profiler is read and written on
-one thread. A section nests in the one around it and is counted in both.
+animator's graph, feet and look calculations. Each animation worker
+records the CPU time and call count for each section. The calling thread
+combines those totals after the workers finish. The sum across workers
+can exceed the elapsed time for the batch. Read the enclosing Animator
+update for elapsed time and the individual sections for where the work
+went. Nested sections contribute to both their own and their parent's
+totals.
 
 On Vulkan the device's stages are sections too, one line each beside the
 CPU's (#1275): `profile gpu: <stage>: mean=... worst=... at=... calls=1`

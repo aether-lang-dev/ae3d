@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
+    rm -f "$tmp/absent.log" "$tmp/absent.status"
+    rm -f "$tmp/report.sh" "$tmp/lib-result" "$tmp/lib-report/state" "$tmp/lib-report/build.log"
+    if [ -d "$tmp/lib-report" ]; then rmdir "$tmp/lib-report"; fi
     rm -f "$tmp/VkLayer_khronos_validation.json"
     if [ -d "$tmp/stamp" ]; then
         rm -f "$tmp/stamp/native/platform/metal_surface.m" "$tmp/stamp/native/dlss/"{stub.c,streamline.h,streamline.cpp}
@@ -37,7 +40,12 @@ trap cleanup EXIT
             *) [ "$SYNC_VALIDATION" = "$SYNC_NEW" ] ;;
         esac
     done
-    for message in 'Validation Error' 'Validation Warning' 'Validation Performance Warning' \
+    for message in 'warning[W0100]' 'file.c:2: warning: unused' 'file.c(2): warning C4100:'; do
+        build_has_warnings <<< "$message"
+    done
+    if build_has_warnings <<< 'built: build/test_warnings (0 warnings)'; then exit 1; fi
+    for message in 'carries a custom GLSL shader, which the Vulkan backend cannot compile at run time' \
+        'Validation Error' 'Validation Warning' 'Validation Performance Warning' \
         '[streamline][warn]' '[streamline][error]' 'VUID-VkImageMemoryBarrier-oldLayout-01197' 'SYNC-HAZARD-WRITE-AFTER-WRITE'; do
         [ "$(validation_messages <<< "$message")" = "$message" ]
     done
@@ -91,7 +99,7 @@ check_split() {
         for suite in test_cpucanvas test_camera_roll test_morph test_instance_opacity; do
             grep -Fxq "tests/$suite.ae" "$tmp/whole"
         done
-        for suite in test_camera_path test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_world_text; do
+        for suite in test_camera_path test_contact_history test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_world_text; do
             if [ "$AE3D_CI_GPU" = 0 ]; then
                 if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi
             else
@@ -106,20 +114,18 @@ check_split() {
             grep -Fxq tests/test_determinism.ae "$tmp/part"
             grep -Fxq tests/test_net_anim.ae "$tmp/part"
         fi
-        if [ "$tier:$k/$n" = leaks:4/5 ]; then
-            grep -Fxq tests/test_deaths.ae "$tmp/part"
-            grep -Fxq tests/test_knockdowns.ae "$tmp/part"
-            grep -Fxq tests/test_stream.ae "$tmp/part"
-        fi
         case "$tier:$k/$n" in
-            leaks:1/5)
-                for name in test_gpu_sky test_crumple; do
+            leaks:1/4)
+                for name in test_gpu_sky test_crumple test_deaths test_knockdowns test_stream; do
                     grep -Fxq "tests/$name.ae" "$tmp/part"
                 done ;;
-            leaks:2/5)
+            leaks:2/4)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;
-            leaks:3/5) grep -Fxq tests/test_knockdowns.ae "$tmp/part" ;;
+            leaks:3/4)
+                grep -Fxq tests/test_knockdowns.ae "$tmp/part"
+                # This worker keeps the gallery PNGs for the decoder.
+                grep -Fxq tests/test_image_decode.ae "$tmp/part" ;;
             suites:1/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
             suites:2/6)
                 grep -Fxq tests/test_backend_parity.ae "$tmp/part"
@@ -134,13 +140,17 @@ check_split() {
     done
     # Only knockdowns has two disjoint batches. Require both assignments
     # above and a single assignment for every other test.
-    if [ "$tier:$n" = leaks:5 ]; then
+    if [ "$tier:$n" = leaks:4 ]; then
         echo tests/test_knockdowns.ae >> "$tmp/whole"
         sort -o "$tmp/whole" "$tmp/whole"
     fi
     sort "$tmp/parts" | diff -u "$tmp/whole" -
 }
 
+# The full camera collision flight uses a window. Keep the diagonal sweep
+# covered on the headless Windows leg as well.
+AE3D_CI_SHARD=0/1 AE3D_CI_TIER=platform AE3D_CI_GPU=0 bash ci.sh --list-workload > "$tmp/part"
+grep -Fxq tests/test_camera_slide.ae "$tmp/part"
 check_split suites 6 1 ""
 # Every layer rerun must have an executable on that same worker.
 : > "$tmp/parts"
@@ -158,7 +168,21 @@ for name in test_motion_blur test_vk_host_target test_vk_native_window test_gi t
     grep -Fxq "$name" "$tmp/whole"
 done
 unset AE3D_CI_SHARD
-check_split leaks 5 0 ""
+check_split leaks 4 0 ""
+# Verify the batch inherited by the executable, including an environment
+# left over from a previous run. Listing both workers alone misses duplicates.
+for slot in 0 1 2 3; do
+    batch="$(AE3D_CI_TIER=leaks AE3D_CI_SHARD="$slot/4" AE3D_KNOCK_BATCH=invalid bash -c '
+        report_batch() { echo "${AE3D_KNOCK_BATCH-unset}"; }
+        trap report_batch EXIT
+        source ./ci.sh --list-workload >/dev/null
+    ')"
+    case "$slot" in
+        1) test "$batch" = 2 ;;
+        3) test "$batch" = 1 ;;
+        *) test "$batch" = unset ;;
+    esac
+done
 check_split apps 2 1 ""
 check_split apps 2 1 1
 
@@ -172,11 +196,55 @@ awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
+# Successful source builds cannot hide a broken library on hosted CI.
+(
+    AE3D_CI_LIB_DIR="$tmp/lib-report"
+    mkdir -p "$AE3D_CI_LIB_DIR"
+    sed -n '/^engine_library_said() {/,/^}/p' ci.sh > "$tmp/report.sh"
+    sed -n '/^build_one() {/,/^}/p' ci.sh >> "$tmp/report.sh"
+    . "$tmp/report.sh"
+    BUILD_DIR="$tmp"
+    AE3D_CI_ROUTES=" absent.ae=library,0 "
+    true &
+    AE3D_CI_LIBRARY_PID=$!
+    wait "$AE3D_CI_LIBRARY_PID"
+    if build_one absent.ae; then exit 1; fi
+    grep -q 'without publishing state' "$tmp/absent.log"
+    grep -qx 1 "$tmp/absent.status"
+    failures=0
+    fail() { failures=$((failures + 1)); }
+    report() {
+        true &
+        lib_pid=$!
+        engine_library_said > "$tmp/lib-result" 2>&1
+    }
+    GITHUB_ACTIONS=true
+    echo "built 7 3 cached" > "$AE3D_CI_LIB_DIR/state"
+    report
+    grep -q 'from the compile cache' "$tmp/lib-result"
+    [ "$failures" = 0 ]
+    echo "failed 414" > "$AE3D_CI_LIB_DIR/state"
+    echo "fatal error: missing header" > "$AE3D_CI_LIB_DIR/build.log"
+    report
+    grep -q 'fatal error: missing header' "$tmp/lib-result"
+    [ "$failures" = 1 ]
+    : > "$AE3D_CI_LIB_DIR/state"
+    report
+    [ "$failures" = 2 ]
+    AE3D_CI_LIB_DIR=""
+    engine_library_said
+    [ "$failures" = 2 ]
+)
+
 # Direct uses of omitted exports take the source route. A comment, string,
 # similar symbol or method of a different receiver must not opt a suite out.
 cat >"$tmp/library.log" <<'EOF'
 warning: function 'core_instance_runs' has a parameter type that isn't representable in the --emit=lib ABI; skipping alias stub
+warning: function 'clips_track_kinds' returns a tuple; --emit=lib alias stub skipped
 warning: function 'clips_keys_kept' returns a tuple; --emit=lib alias stub skipped
+warning: function 'physics_ragdoll_foot_planted' returns a tuple; --emit=lib alias stub skipped
+warning: function 'physics_ragdoll_bone_velocity' returns a tuple; --emit=lib alias stub skipped
+warning: function 'core_mesh_uv_at' returns a tuple; --emit=lib alias stub skipped
 EOF
 printf '%s\n' 'import ae3d.core' 'x = core.instance_runs(m)' >"$tmp/a.ae"
 printf '%s\n' 'import ae3d.clips' 'x = foo(clips.keys_kept (m))' >"$tmp/b.ae"
@@ -184,14 +252,29 @@ printf '%s\n' 'import ae3d.clips' 'println("clips.keys_kept(a)") // clips.keys_k
     'clips.keys_kept_extra()' 'core.instance_runs(m)' >"$tmp/c.ae"
 excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae")"
 test "$excluded" = " $tmp/a.ae  $tmp/b.ae "
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_lookat.ae tests/test_gltf.ae)"
+# The culling suite still exercises the array API. The benchmark reads
+# runs directly and can link the shared engine.
+excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_instance_cull.ae benchmarks/bench_instance_cull.ae benchmarks/bench_animlod.ae)"
+test "$excluded" = " tests/test_instance_cull.ae "
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_anim_memory.ae)"
+# Optional trace paths also compile on every run. Calls to either
+# tuple API would put the entire suite back on the source build.
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_settle.ae tests/test_deaths.ae)"
 : >"$tmp/library.log"
 test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")"
+
+# A CI benchmark still needs an optimised harness when it links the
+# shared engine. Preserve the benchmark pool and all of its members.
+awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk benchmarks/bench_*.ae > "$tmp/pinned"
+grep -Fxq "benchmarks/bench_animlod.ae library 2" "$tmp/pinned"
+awk 'NF != 3 || $3 != 2 {exit 1}' "$tmp/pinned"
 
 # The pinned compiler cannot use shader vector declarations or trailing
 # quotes across the package boundary. Keep working imports on the library
 # and try the library again automatically with the next compiler.
 awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/pinned"
-for suite in test_cloud_shadows test_fog_height test_quoted_hashes test_wind; do
+for suite in test_cloud_shadows test_fog_height test_quoted_hashes test_wind test_gpu_depth; do
     grep -Fxq "tests/$suite.ae shader-source 0" "$tmp/pinned"
 done
 grep -Fxq "tests/test_cpucanvas.ae shader-source 0" "$tmp/pinned"
@@ -213,12 +296,22 @@ for suite in humanoid anim_pipeline morph characters_avoid persist persist_bodie
     grep -Fxq "tests/test_$suite.ae library 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
+grep -Fxq "tests/test_agent_record.ae library 0" "$tmp/whole"
 grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
+# Compression statistics are available as a value through libae3d.
+grep -Fxq "tests/test_anim_memory.ae library 0" "$tmp/whole"
 # These suites also time their own consumer code.
 grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_breakoff.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_deaths.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_settle.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
+for suite in test_motion test_hit_reaction test_brace test_eat test_kneel test_motion_rest test_part_powered test_sit test_gltf test_lookat test_car_tear test_ragdoll_mass; do
+    grep -Fxq "tests/$suite.ae library 0" "$tmp/whole"
+done
+grep -Fxq "tests/test_knockdowns.ae library 1" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae library 2" "$tmp/whole"
@@ -232,8 +325,8 @@ cp ci.sh "$tmp/ci.sh"
 touch "$tmp/tests/test_late.ae"
 shard_of_late() {
     local k
-    for ((k=0; k<5; k++)); do
-        AE3D_CI_TIER=leaks AE3D_CI_GPU=0 AE3D_CI_SHARD="$k/5" bash "$tmp/ci.sh" --list-workload > "$tmp/part" || return 1
+    for ((k=0; k<4; k++)); do
+        AE3D_CI_TIER=leaks AE3D_CI_GPU=0 AE3D_CI_SHARD="$k/4" bash "$tmp/ci.sh" --list-workload > "$tmp/part" || return 1
         if grep -Fxq tests/test_late.ae "$tmp/part"; then echo "$k"; return; fi
     done
     return 1
@@ -396,4 +489,48 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     reply="no summary"
     if read_leak_report missing; then exit 1; fi
     test "$calls" = 3
+)
+
+# Successful suites supply the cross-platform trail, even when an
+# unrelated suite fails. A partial output never substitutes for a pass.
+(
+    root="$PWD"
+    export AE3D_CI_TRAIL_DIR="$tmp/trails"
+    BUILD_DIR="$tmp/trails"
+    mkdir -p "$BUILD_DIR/build"
+    sed -n '/^run_suite() {/,/^}/p' ci.sh > "$BUILD_DIR/runner.sh"
+    cd "$BUILD_DIR"
+    . ./runner.sh
+    RUN_LIMIT=60
+    FRAMES=1
+    bounded() { shift; "$@"; }
+    pass() { :; }
+    fail() { exit 1; }
+    printf '%s\n' '#!/usr/bin/env bash' 'echo physics > "$AE3D_DETERMINISM_TRAIL"' 'echo all checks passed' > build/test_determinism
+    printf '%s\n' '#!/usr/bin/env bash' 'echo anim > "$AE3D_ANIM_TRAIL"' 'echo all checks passed' > build/test_net_anim
+    chmod +x build/test_*
+    run_suite test_determinism both
+    run_suite test_net_anim both
+    test -s physics
+    test -s anim
+    test -z "${AE3D_DETERMINISM_TRAIL:-}${AE3D_ANIM_TRAIL:-}"
+    mv build/test_determinism build/saved
+    mv build/test_net_anim build/again
+    bash "$root/scripts/ci_trails.sh" trail
+    printf 'physics\nanim\n' > expected
+    cmp expected trail
+    mv anim anim.part
+    echo truncated > anim.part
+    mv build/again build/test_net_anim
+    bash "$root/scripts/ci_trails.sh" trail
+    cmp expected trail
+    rm -f anim
+    printf '%s\n' '#!/usr/bin/env bash' 'echo partial > "$AE3D_ANIM_TRAIL"' 'exit 1' > build/test_net_anim
+    if bash "$root/scripts/ci_trails.sh" failed || [ -e failed ]; then exit 1; fi
+    printf '%s\n' '#!/usr/bin/env bash' 'echo incomplete > "$AE3D_ANIM_TRAIL"' 'echo could not write the trail' 'echo all checks passed' > build/test_net_anim
+    if bash "$root/scripts/ci_trails.sh" failed || [ -e failed ]; then exit 1; fi
+    rm -f expected trail physics anim.part anim.retry anim.log runs runner.sh build/saved build/test_net_anim
+    rmdir build
+    cd "$root"
+    rmdir "$BUILD_DIR"
 )

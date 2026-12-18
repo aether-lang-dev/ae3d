@@ -28,6 +28,10 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 **[Fox Trail](examples/gltf_crowd.ae)** follows a single glTF walk cycle through a forest of instanced firs. [Take the camera off the trail](docs/gallery.md#fox-trail) to watch the snow fall, then press **F** to catch up. [Run Snow Pack](docs/gallery.md#snow-pack) for a wider shot of three foxes sharing the same animation at different phases.
 
+[![Cannonballs break through teal and gold brick walls as the camera rises above the arena](docs/images/impact-ring.webp)](docs/gallery.md#impact-ring)
+
+**[Impact Ring](examples/physics.ae)** follows a volley through 20 walls. Watch the dust lift from each impact and the bricks scatter across the floor. [Run the arena or replay a single wall](docs/gallery.md#impact-ring) to see how 4,000 rigid bodies share one instanced mesh.
+
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |
 | [![A moving light crosses chrome, lacquer and copper samples](docs/images/studio.gif)](docs/images/studio.gif) | [![An orbiting camera reveals light bending around an accretion disc](docs/images/black-hole-orbit.gif)](docs/images/black-hole-orbit.gif) |
@@ -108,7 +112,7 @@ For a working project, start with [spinning_cube.ae](examples/spinning_cube.ae).
 | Area | What to try | Further reading |
 | :--- | :--- | :--- |
 | Rendering | Tune shadows, light budgets, temporal filtering and resolution in [Options](examples/options_menu.ae). | [Rendering](docs/rendering.md) · [Quality](docs/quality.md) · [Shader hooks](docs/lit-hooks.md) |
-| Characters | Inspect animation blending, retargeting and foot contact in the [animation viewer](tools/anim_viewer.ae). | [Motion](docs/motion/README.md) · [Animation](docs/motion/animator.md) · [Crowds](docs/crowds.md) |
+| Characters | Inspect clips in the [animation viewer](tools/anim_viewer.ae) or follow a sprint on the [marked track](docs/motion/measuring.md#check-a-sprint-on-the-marked-track). | [Motion](docs/motion/README.md) · [Animation](docs/motion/animator.md) · [Crowds](docs/crowds.md) |
 | Physics | Explore rigid bodies, contacts and constraints with [aephysics](https://github.com/aether-lang-dev/aephysics). | [Physics](docs/physics.md) · [Overlap queries](docs/overlap.md) |
 | Worlds | Compare [smooth terrain](examples/smooth_terrain.ae) and [voxel terrain](examples/voxel_world.ae). | [Streaming](docs/streaming.md) · [Heightfields](docs/heightfields.md) · [Wind and grass](docs/wind-and-grass.md) |
 | Audio | Build and audition a signal chain in [Audio DSP](examples/audio_dsp.ae). | [Audio](docs/audio.md) · [DSP](docs/audio-dsp.md) |

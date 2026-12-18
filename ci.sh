@@ -127,11 +127,11 @@ first_shard() { [ "$SHARD_INDEX" = 0 ]; }
 
 # Run 50297828800 spent 424 seconds on knockdowns and 640 under leaks
 # on macos-4. Keep its deterministic seed sweep intact, then divide the
-# five independent landing variants across the last two leak workers.
+# five independent landing variants across two Intel workers.
 # Both the ordinary process and leaks inherit the same batch.
 case "$TIER:$SHARD" in
-    leaks:3/5) export AE3D_KNOCK_BATCH=1 ;;
-    leaks:4/5) export AE3D_KNOCK_BATCH=2 ;;
+    leaks:3/4|leaks:3/5) export AE3D_KNOCK_BATCH=1 ;;
+    leaks:1/4|leaks:4/5) export AE3D_KNOCK_BATCH=2 ;;
     *) unset AE3D_KNOCK_BATCH ;;
 esac
 # Rotate optimised examples separately. The editor runner gets two in
@@ -193,7 +193,8 @@ PLATFORM_SUITES="test_net test_net_authority test_net_budget test_net_delta
     test_net_sight test_net_udp test_net_anim test_fdlibm test_players test_agent test_agent_net
     test_jobs test_assets test_obj_cache test_image_decode test_gltf
     test_loader test_scene_io test_font test_determinism test_gmath
-    test_script test_audio_dsp test_heightfield test_overlap test_usable_actions test_settings"
+    test_script test_audio_dsp test_heightfield test_overlap test_usable_actions test_settings
+    test_camera_slide"
 # The suites that draw: each needs a window, a GL context or a Vulkan device,
 # and says SKIP where there is none. The macOS and Windows runners have none
 # (run 36919172954: these 61 skipped on macOS), so there each was built --
@@ -218,7 +219,7 @@ GPU_SUITES="test_gpu_fxaa test_frame_limits test_frame_cap test_shadow_resolutio
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -244,7 +245,7 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 case "$name" in
                     test_gi) mine=1 ;;
                     test_backend_parity) mine=2 ;;
-                    test_cpucanvas_drawn|test_surface_flow) mine=5 ;;
+                    test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
                 esac
                 if [ "$mine" -ge 0 ]; then
@@ -281,25 +282,29 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
                         mine=$((checksum % SHARD_COUNT))
-                        # Keep the expensive deaths build off macos-3.
-                        # Moving balance with it left macos-5 timing out
-                        # in leaks while -3 finished in 23 min (50149369494).
-                        # Split them so their long runs can overlap.
-                        if [ "$SHARD_COUNT" = 5 ]; then
+                        # Retain the five-bucket hash so only the retired
+                        # worker's suites lose their cached objects. Never
+                        # add work to the Arm determinism runner.
+                        if [ "$SHARD_COUNT" = 4 ] || [ "$SHARD_COUNT" = 5 ]; then
+                            mine=$((checksum % 5))
                             case "$name" in
                                 test_deaths) mine=4 ;;
                                 test_balance) mine=2 ;;
                                 test_knockdowns)
                                     mine=3
-                                    if [ "$SHARD_INDEX" = 4 ]; then mine=4; fi ;;
-                                # Run 50176045659: sky used 160 s plus
-                                # 382 s under leaks on the slowest leg (-4).
-                                test_gpu_sky) mine=1 ;;
-                                # Run 50249108415: crumple took 566 s on
-                                # -4. Collision filter now links the shared
-                                # library. Move only crumple to -2.
-                                test_crumple) mine=1 ;;
+                                    if [ "$SHARD_COUNT" = 4 ]; then
+                                        if [ "$SHARD_INDEX" = 1 ]; then mine=1; fi
+                                    elif [ "$SHARD_INDEX" = 4 ]; then mine=4; fi ;;
+                                test_gpu_sky|test_crumple) mine=1 ;;
                             esac
+                            if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
+                                # Keep deaths apart from balance. The first
+                                # Intel list also has room for stream's replay.
+                                case "$name" in
+                                    test_deaths|test_stream) mine=1 ;;
+                                    *) mine=$((1 + (checksum >> 16) % 3)) ;;
+                                esac
+                            fi
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
@@ -409,8 +414,8 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     call the engine across the library boundary;
     #   shaders missing types in the pinned library ABI (suite_routes.awk);
     #   a script it loads, which links the engine library build.sh makes.
-    # Only a classified suite may use the library. The later example and
-    # benchmark pools always use their own source optimisation flags.
+    # Only classified suites and CI benchmark smoke tests may use the
+    # library. Examples and local timing runs keep standalone builds.
     route=standalone
     consumer=consumer
     flags="${SUITE_CFLAGS:-}"
@@ -431,8 +436,17 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
         flags=""
     fi
     if [ "$route" = library ]; then
-        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
-        read -r state rest <"$AE3D_CI_LIB_DIR/state"
+        # A terminated compiler worker cannot publish its state. Check
+        # again after observing exit in case the atomic rename just won.
+        while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do
+            if ! kill -0 "$AE3D_CI_LIBRARY_PID" 2>/dev/null; then break; fi
+            sleep 1
+        done
+        if [ ! -s "$AE3D_CI_LIB_DIR/state" ] || ! read -r state rest <"$AE3D_CI_LIB_DIR/state"; then
+            echo "libae3d worker exited without publishing state" >"$BUILD_DIR/$target.log"
+            echo 1 >"$BUILD_DIR/$target.status"
+            return 1
+        fi
         if [ "$state" != built ]; then
             route=library-unavailable
         elif [[ "$(<"$AE3D_CI_LIB_DIR/source-only")" == *" $1 "* ]]; then
@@ -958,6 +972,19 @@ if in_tier suites leaks platform; then
 # and judged: passed, skipped for want of what it needs, or failed.
 run_suite() {   # run_suite <name> <backends>
     run_started=$SECONDS
+    # The normal run already computes the cross-platform hashes. Keep
+    # incomplete output private until the suite has passed.
+    local trail=""
+    if [ -n "${AE3D_CI_TRAIL_DIR:-}" ]; then
+        case "$1" in
+            test_determinism)
+                trail="$AE3D_CI_TRAIL_DIR/physics"
+                local -x AE3D_DETERMINISM_TRAIL="$trail.part" ;;
+            test_net_anim)
+                trail="$AE3D_CI_TRAIL_DIR/anim"
+                local -x AE3D_ANIM_TRAIL="$trail.part" ;;
+        esac
+    fi
     output="$(AE3D_BACKENDS="$2" AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$1" 2>&1)"
     suite_status=$?
     # What each run cost, for the slowest said after the suites (#1209): the
@@ -971,6 +998,10 @@ run_suite() {   # run_suite <name> <backends>
         suite_failure "$output"
         [ "$reporting" = 1 ] || trace_crash "$suite_status" ./build/"$1"
     elif printf '%s' "$output" | grep -q "all checks passed"; then
+        if [ -n "$trail" ] && [ -s "$trail.part" ] &&
+           [[ "$output" != *"could not write the trail"* ]]; then
+            mv "$trail.part" "$trail" || echo "        trail unavailable for $1, will regenerate"
+        fi
         pass "$1"
     elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
         # A suite that cannot run where it finds itself, for want of a display,
@@ -1016,19 +1047,26 @@ engine_library_start() {
     mkdir -p "$AE3D_CI_LIB_DIR/consumer"
     engine_library "$AE3D_CI_LIB_DIR" "$lib_ext" &
     lib_pid=$!
+    export AE3D_CI_LIBRARY_PID="$lib_pid"
 }
 
 engine_library_said() {   # after the suites' builds: how the library went
     [ -n "${AE3D_CI_LIB_DIR:-}" ] || return 0
     wait "$lib_pid" 2>/dev/null || true
-    read -r lib_how lib_secs lib_left lib_from <"$AE3D_CI_LIB_DIR/state"
+    if ! read -r lib_how lib_secs lib_left lib_from <"$AE3D_CI_LIB_DIR/state"; then
+        fail "libae3d build produced no state"
+        return
+    fi
     if [ "$lib_how" = built ] && [ "$lib_from" = cached ]; then
         echo "        libae3d from the compile cache (nothing it is built from changed), $lib_left of its functions left out of it"
     elif [ "$lib_how" = built ]; then
         echo "        libae3d built in $lib_secs s beside them, $lib_left of its functions left out of it"
     else
         echo "        libae3d did not build ($lib_secs s); every suite built from source:"
-        grep -E "^error|error:" "$AE3D_CI_LIB_DIR/build.log" | head -5 | sed 's/^/          /'
+        awk '/^error|error:/ && ++n <= 5 { print "          " $0 }' "$AE3D_CI_LIB_DIR/build.log"
+        # Keep all suite diagnostics, but never mark an unexpected
+        # source-only run green on the hosted library tiers.
+        if [ "${GITHUB_ACTIONS:-}" = true ]; then fail "libae3d build"; fi
     fi
 }
 
@@ -1094,13 +1132,14 @@ engine_library() {   # engine_library <dir> <ext>
     fi
     # The catalog can omit individual exports. Classify direct calls
     # once before publishing state, for both fresh and restored packages.
-    awk -f scripts/library_exclusions.awk "$lib_dir/build.log" $SUITES >"$lib_dir/source-only" ||
+    awk -f scripts/library_exclusions.awk "$lib_dir/build.log" $SUITES $smoke_targets >"$lib_dir/source-only" ||
         : >"$lib_dir/source-only"
     # Parallel workers must never rewrite a shared consumer manifest.
     mkdir -p "$lib_dir/consumer-opt"
     for dir in consumer consumer-opt; do
         ln -s "$ROOT/tests" "$lib_dir/$dir/tests"
         ln -s "$ROOT/examples" "$lib_dir/$dir/examples"
+        if [ -n "$smoke_targets" ]; then ln -s "$ROOT/benchmarks" "$lib_dir/$dir/benchmarks"; fi
     done
     # -O0 as build.sh compiles a suite's own C (SUITE_CFLAGS); the engine in
     # the library is optimised. At ae build's -O2, GCC's range analysis read
@@ -1130,19 +1169,26 @@ EOF
 
 step "test suites"
 SUITES="$(suite_sources)"
+# The Linux suites tier runs short benchmark probes after its tests.
+# Keep the same compiled engine for these probes. Their own C gets -O2.
+smoke_targets=""
+if [ "$TIER" = suites ] && [ -n "${CI:-}" ]; then smoke_targets="$(benchmark_sources)"; fi
 engine_library_start
+smoke_library="$AE3D_CI_LIB_DIR"
 export AE3D_CI_LIB_DIR
 SUITES_BUILT="$SUITES"
 if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
     # One classification for scheduling, worker flags and the cost report.
     # Keep both partitions stable. Execution still follows SUITES.
-    routes="$(awk -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES)" || fail "classifying suites"
+    routes="$(awk -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES $smoke_targets)" || fail "classifying suites"
     source_only=""
     against_lib=""
     AE3D_CI_ROUTES=" "
     while read -r s route optimise; do
         [ -n "$s" ] || continue
         AE3D_CI_ROUTES="$AE3D_CI_ROUTES$s=$route,$optimise "
+        # Record benchmark routes now, but leave them out of the test pool.
+        case "$s" in benchmarks/*) continue ;; esac
         if [ "$route" = library ]; then
             against_lib="$against_lib $s"
         else
@@ -1813,7 +1859,11 @@ if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
+if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then
+    export AE3D_CI_LIB_DIR="$smoke_library"
+fi
 build_together $benchmarks
+unset AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/bench-times"
 for bench in $benchmarks; do
     [ -e "$bench" ] || continue

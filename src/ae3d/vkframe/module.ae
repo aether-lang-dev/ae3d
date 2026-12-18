@@ -94,7 +94,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     set_face_culling, set_shadows, shadows, shadow_begin, shadow_draw, shadow_end, shadow_viewport, cascades_done, shadow_done, lighting_done,
     lamp_shadow_begin, lamp_shadow_tile, lamp_static_begin, lamp_copy, lamp_shadow_generation,
     clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, set_screen_pass_stage, program_reads_depth, queue_screen_draw, clear_screen_draws,
-    canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
+    canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, meter_source, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, set_binds, scene_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
     set_refit_target, refit_budget, refit_ms, refit_begin, refit_end, refit_limit,
@@ -102,7 +102,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, set_ssao, ssao, ssao_radius,
-    ssao_intensity, occlusion_pass, mark_sky_done, mark_opaque_done, mark_occlusion_done,
+    ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, mark_occlusion_done,
     prepass_available, solid_prepass, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_failed, dlss_camera, clip_correct,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
@@ -304,8 +304,9 @@ var g_capture_bypass = false
 // screen's effects stand down, and the depth they would split is not.
 var g_light_only = false
 // The texture the composite read this frame: the scene's light as the post
-// chain left it, before the tone curve -- what the meter measures.
+// chain left it, before the tone curve.
 var g_composited = 0
+var g_meter_source = 0
 // A nearest, clamped sampler for what is read by the texel: the multisampled
 // colour the resolve reads sample by sample.
 var g_nearest_sampler: ptr = null
@@ -1323,15 +1324,17 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_bloom_up_pass = vkquote.pass_new(bloom.bloom_up(Texture { image: null }, Texture { image: null }, vec2(0.0, 0.0), 0.0),
                                        vkspirv.BLOOM_UP_QUOTED_VERT, vkspirv.BLOOM_UP_QUOTED_FRAG,
                                        vkspirv.BLOOM_UP_QUOTED_HASH, vktargets.hdr_pass(), BLOOM_UP_DRAWS) as ptr
+    // The early and final resolves can both be recorded in one command
+    // buffer. They need distinct descriptor sets until submission.
     g_depth_copy_pass = vkquote.pass_new(depth.depth_copy(Texture { image: null }), vkspirv.DEPTH_COPY_QUOTED_VERT,
                                          vkspirv.DEPTH_COPY_QUOTED_FRAG, vkspirv.DEPTH_COPY_QUOTED_HASH,
-                                         vktargets.camdepth_pass(), 1) as ptr
+                                         vktargets.camdepth_pass(), 2) as ptr
     if g_depth_copy_pass != null {
         vkquote.set_image_layout(g_depth_copy_pass as *QuotedPass, vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
     }
     g_depth_resolve_pass = vkquote.pass_new(depth.depth_resolve(TextureMS { image: null }, 1),
                                             vkspirv.DEPTH_RESOLVE_QUOTED_VERT, vkspirv.DEPTH_RESOLVE_QUOTED_FRAG,
-                                            vkspirv.DEPTH_RESOLVE_QUOTED_HASH, vktargets.camdepth_pass(), 1) as ptr
+                                            vkspirv.DEPTH_RESOLVE_QUOTED_HASH, vktargets.camdepth_pass(), 2) as ptr
     if g_depth_resolve_pass != null {
         vkquote.set_image_layout(g_depth_resolve_pass as *QuotedPass, vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
     }
@@ -1998,6 +2001,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     // through.
     g_post_active = g_screen_quad > 0 && vktargets.post_texture() > 0
     g_composited = 0
+    g_meter_source = 0
     vkhost.set_pass_open(false)
     g_in_shadow_pass = false
     g_pick_on = false
@@ -3797,15 +3801,22 @@ depth_resolvable() -> bool {
     return g_depth_resolve_pass != null
 }
 
-resolve_scene_depth() -> bool {
+resolve_scene_depth() -> bool { return resolve_depth(false) }
+
+// Keep the final resolve for geometry deliberately omitted from the
+// prepass, e.g. sections, wounds and impostors. Only it advances the
+// public sky timestamp and makes scene depth available to materials.
+resolve_depth(early: bool) -> bool {
     if !vkhost.recording() || !g_depth_split || g_depth_resolved { return false }
     if vktargets.camdepth_framebuffer() == null || !depth_resolvable() { return false }
     open_scene_pass()
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
     // The scene pass's edge: the opaque draws and the sky are done.
-    stamp_through(STAMP_SKY)
-    g_depth_resolved = true
+    if !early {
+        stamp_through(STAMP_SKY)
+        g_depth_resolved = true
+    }
     memset(g_clears, 0, 48 as long)
     (g_clears as f32[])[0] = 1.0
     w = vktargets.render_width()
@@ -3813,13 +3824,15 @@ resolve_scene_depth() -> bool {
     begin_pass(vktargets.camdepth_pass(), vktargets.camdepth_framebuffer(), w, h, 1)
     vkhost.set_pass_open(true)
     viewport(w, h)
+    slot = 0
+    if early { slot = 1 }
     if vktargets.samples() == vk.SAMPLE_COUNT_1_BIT {
-        draw_quoted(g_depth_copy_pass as *QuotedPass, 0, vktargets.depth_view(), vktargets.camdepth_sampler())
+        draw_quoted(g_depth_copy_pass as *QuotedPass, slot, vktargets.depth_view(), vktargets.camdepth_sampler())
     } else {
         p = g_depth_resolve_pass as *QuotedPass
         // A sample count's flag bit is the count (VK_SAMPLE_COUNT_4_BIT is 4).
         _n = gpu.set_int(vkquote.shader(p), "samples", vktargets.samples())
-        draw_quoted(p, 0, vktargets.depth_view(), vktargets.camdepth_sampler())
+        draw_quoted(p, slot, vktargets.depth_view(), vktargets.camdepth_sampler())
     }
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
@@ -3842,8 +3855,12 @@ post_active() -> bool { return g_post_active }
 set_frame_exposure(exposure: float) { g_frame_exposure = (exposure as f32) as float }
 frame_exposure() -> float { return g_frame_exposure }
 // The texture the composite read this frame, 0 before it has run: the
-// scene's light before the tone curve, the meter's source.
+// scene's light before the tone curve.
 composited() -> int { return g_composited }
+meter_source() -> int {
+    if g_meter_source > 0 { return g_meter_source }
+    return g_composited
+}
 
 // The bloom intensity on its own, so a caller can read it, dial it out to
 // see what the bloom is worth, and put it back, without knowing the other
@@ -3906,6 +3923,7 @@ set_taa(on: bool) {
     if !g_ready { return }
     vk.vkDeviceWaitIdle(vkdevice.device())
     vktargets.camdepth_destroy()
+    if !on { release_unused_upscale_targets() }
     if on || g_ssr_enabled || g_ssao_enabled || g_scene_depth_wanted || g_dof_enabled || g_motion_blur {
         vktargets.camdepth_create(vktargets.render_width(), vktargets.render_height(), on)
     }
@@ -3922,21 +3940,39 @@ set_taa_sharpness(sharpness: float) {
     if s < 0.0 { s = 0.0 }
     if s > 1.0 { s = 1.0 }
     g_taa_sharpness = (s as f32) as float
-    // None asked for and no upscaler: its targets go now, as set_upscaler's do.
-    if g_taa_sharpness <= 0.0 && g_upscaler == 0 { vktargets.upscale_release() }
+    release_unused_upscale_targets()
 }
 taa_sharpness() -> float { return g_taa_sharpness }
 // Whether this frame's temporal pass will fold a history in, or take the
 // frame as it is: what the blend uniform is set from.
 taa_history() -> bool { return g_taa_enabled && vktargets.taa_history_valid() }
 
-// The screen's occlusion found before the scene pass (#655): from the last
-// frame's camera depth into the occlusion map, which the scene shader reads
-// where each surface was then. Only where there is a last frame's depth of
-// the camera depth's present size; true when the map holds this frame's.
+// Compute occlusion before colour shading. With a prepass, resolve the
+// current depth here. Without one, reuse compatible depth history (#655).
+prepass_ao_ready() -> bool {
+    return vkhost.recording() && !g_capture_bypass && !g_light_only && g_ssao_enabled &&
+           scene_depth_ready() && depth_resolvable() && g_ssao_pass != null &&
+           vktargets.occlusion_framebuffer() != null && vktargets.scene_pass_middle() != null
+}
+
+prepass_ao() {
+    if !resolve_depth(true) { return }
+    _ok = draw_occlusion()
+    w = vktargets.render_width()
+    h = vktargets.render_height()
+    begin_pass(vktargets.scene_pass_middle(), vktargets.scene_framebuffer(), w, h, 0)
+    viewport(w, h)
+    vkhost.set_pass_open(true)
+}
+
 occlusion_pass() -> bool {
+    if !g_occlusion_history { return false }
+    return draw_occlusion()
+}
+
+draw_occlusion() -> bool {
     if !vkhost.recording() || vkhost.pass_open() || !g_ssao_enabled || g_light_only || g_ssao_pass == null || g_capture_bypass { return false }
-    if !g_occlusion_history || vktargets.occlusion_framebuffer() == null || vktargets.camdepth_view() == null { return false }
+    if vktargets.occlusion_framebuffer() == null || vktargets.camdepth_view() == null { return false }
     // The camera as the scene block holds it now, Vulkan's clip correction
     // in its matrices: what the pass read from the block before it was
     // quoted, at the same moment.
@@ -4882,9 +4918,21 @@ set_upscaler(mode: int, sharpness: float) {
     if s < 0.0 { s = 0.0 }
     if s > 1.0 { s = 1.0 }
     g_upscale_sharpness = (s as f32) as float
-    // Off, the two frame-size targets go now, not when the frame is remade
-    // (Nic 874-2). A frame may still be reading them: the device idles first.
-    if g_upscaler == 0 { vktargets.upscale_release() }
+    release_unused_upscale_targets()
+}
+
+// The spatial, temporal and DLSS paths share the display-size RCAS target.
+// Reapplying an unrelated setting must not idle the GPU and discard a live
+// target. A size change retires the old targets with the rest of the frame.
+release_unused_upscale_targets() {
+    if vktargets.upscale_count() == 0 { return }
+    if vktargets.scaled() {
+        if g_dlss_mode != 0 && g_upscale_sharpness > 0.0 { return }
+        if g_dlss_mode == 0 && g_upscaler != 0 { return }
+    } else if g_dlss_mode == 0 && g_taa_enabled && g_taa_sharpness > 0.0 {
+        return
+    }
+    vktargets.upscale_release()
 }
 upscaler() -> int { return g_upscaler }
 // How many of the spatial upscaler's two RGBA16F targets are alive (0 to 2).
@@ -5288,6 +5336,11 @@ frame_end() -> bool {
         fogged = fog_pass(source, rw, rh)
         stamp_through(STAMP_FOG_END)
         if fogged > 0 { source = fogged }
+        // Expose the current scene, before temporal reconstruction can
+        // clamp, sharpen or carry a highlight across frames.
+        if !g_view_frame && !g_capture_bypass && !g_program_before && (taa() || g_dlss_mode != 0) {
+            g_meter_source = source
+        }
 
         // DLSS, in the temporal pass's place: the scene at its size, its
         // depth and its motion vectors into the frame at the frame's.
@@ -5534,7 +5587,7 @@ set_dlss(mode: int) -> int {
             set_render_scale(g_dlss_restore_scale)
             vk.vkDeviceWaitIdle(vkdevice.device())
             vktargets.dlss_output_destroy()
-            if g_upscaler == 0 && g_taa_sharpness <= 0.0 { vktargets.upscale_release() }
+            release_unused_upscale_targets()
             if !g_needs_resize { rebias() }
         }
         return 0

@@ -349,6 +349,7 @@ struct Animator {
     // Evaluated with its step group's other animators on the engine's job
     // pool (evaluate_step_all) this step: what its own turn has left to do.
     batched: bool
+    profile_slot: int              // one plus worker index during parallel evaluation
     batch_kind: int                // what evaluate_write has left to write
     // Secondary motion (#989, springs_of): spring chains and jiggle solved
     // after the IK; null with none.
@@ -561,6 +562,11 @@ animator_free(a: *Animator) {
         while k >= 0 {
             if list.get_raw(g_animators, k) == a as ptr { list.remove(g_animators, k) }
             k = k - 1
+        }
+        if list.size(g_animators) == 0 && g_profile_rows != null {
+            free(g_profile_rows)
+            g_profile_rows = null
+            g_profile_rows_room = 0
         }
     }
     // Out of the engine's loop first: freed while the engine ran, the pose
@@ -3681,13 +3687,13 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     moved = warp_step(a, s, from, moved)
     pass_state(a, s, from)
     sample_state(a, s, a.out)
-    clock = profile_add(PROF_GRAPH, clock)
+    clock = graph_span(a, PROF_GRAPH, clock)
     if a.blend_t < a.blend_time {
         a.blend_t = a.blend_t + dt
         if a.blend_t < a.blend_time { apply_inertia(a, a.out, a.blend_t) }
     }
     shape(a, a.out, dt)
-    clock = profile_add(PROF_INERTIA, clock)
+    clock = graph_span(a, PROF_INERTIA, clock)
     // A cross-fade: the state left still playing, its pose blended out.
     if a.fade_from >= 0 {
         a.fade_t = a.fade_t + dt
@@ -3705,7 +3711,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
             a.ground_speed = a.ground_speed * (1.0 - w) + speed_now * w
         }
     }
-    clock = profile_add(PROF_GRAPH, clock)
+    clock = graph_span(a, PROF_GRAPH, clock)
     // The gait's share drawn this frame: what the next transition eases out of.
     a.cycle_drawn = cycle_share(a)
     // The graph's own pose, kept for the transitions that ease out of it:
@@ -3729,7 +3735,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     } else {
         move_object(a, moved, dt)
     }
-    clock = profile_add(PROF_LAYERS, clock)
+    clock = graph_span(a, PROF_LAYERS, clock)
     if a.feet != null {
         orient_step(a, dt)
         ikrig.feet_set_gait_turn(a.feet as *Feet, a.orient)
@@ -3744,7 +3750,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         // stood on by a figure lying, and locked there a get-up's foot was
         // thrown up to 127 rad/s as the clip lifted it.
         pose.world(r, a.out, a.worlds)
-        clock = profile_add(PROF_WORLD, clock)
+        clock = graph_span(a, PROF_WORLD, clock)
         standing = ikrig.trunk_upright(r, a.worlds)
         drawn_down = a.down_drawn as float[]
         drawn_plant = a.plant_drawn as float[]
@@ -3787,7 +3793,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
             ikrig.feet_set_weight(a.feet as *Feet, weight)
             ikrig.feet_set_ease(a.feet as *Feet, 1.0)
         }
-        clock = profile_add(PROF_FEET, clock)
+        clock = graph_span(a, PROF_FEET, clock)
     }
     if a.aim != null {
         // A load's lean first: the aim turns the trunk after it, so what is
@@ -3795,7 +3801,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         if a.hands != null && ikrig.aim_weight(a.aim as *ikrig.Aim) > 0.0 { ikrig.hands_lean(a.hands as *Hands, r, a.out, a.worlds) }
         ikrig.aim_solve(a.aim as *ikrig.Aim, r, a.out, a.worlds, dt)
     }
-    clock = profile_add(PROF_REST, clock)
+    clock = graph_span(a, PROF_REST, clock)
     // The look before the body's reach and the hands: it turns the upper
     // spine, and solved after them it carried a hand off what it was put on
     // (a bench's tool by 1.2 cm, a rifle's grips as the eyes turned).
@@ -3813,7 +3819,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         // The free hands carried with the head, before any hold takes one.
         ikrig.hands_carry(a.look as *Look, a.hands as *Hands, r, a.out, a.worlds)
     }
-    clock = profile_add(PROF_LOOK, clock)
+    clock = graph_span(a, PROF_LOOK, clock)
     apply_face(a, dt)
     // The free arms swung with the walk and kept off the thighs (#1369,
     // #1370), after the aim and the look have turned the trunk that carries
@@ -3848,7 +3854,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     // carried by the figure's world motion this step. Off between
     // evaluations at a slower rate (`spread`): each tail on its pose.
     if a.springs != null { springs.solve(a.springs as *Springs, a.out, dt, !spread) }
-    profile_add(PROF_REST, clock)
+    graph_span(a, PROF_REST, clock)
     if dt > 0.0 { a.dt_before = dt }
     a.evaluated = true
     return true
@@ -4020,7 +4026,8 @@ graph_cost(a: *Animator) -> float {
 // branch). The sections of ae3d.character's own step are added here too
 // (profile_add), so one table holds the figure's frame. Read on one thread:
 // figures evaluated on workers (evaluate_step_all) are summed into the same
-// table without a lock, so a profile is taken on one.
+// table after the batch joins. The total is CPU work across the workers,
+// which can exceed the wall time for the batch.
 const PROF_GRAPH = 0               // bindings, transitions, the clocks, the states' samples and blends
 const PROF_INERTIA = 1             // a transition's offsets decayed
 const PROF_LAYERS = 2              // layers, aim poses, lift, root motion
@@ -4059,23 +4066,56 @@ profile_now() -> long {
     return os.now_monotonic_ns()
 }
 
-// The time since `began` (profile_now) added to `section`; the clock now,
-// the next section's start. With the engine's profiler on (AE3D_PROFILE=1,
-// ae3d.profiler) added to its section of the same name too, where the span
-// was timed on this thread: ae3d.character's own sections always, the
-// graph's while the figures are evaluated here (the pool off, on_pool, or
-// a pool of one thread, AE3D_JOBS=1). The profiler is read on one thread.
+// Serial spans update both profilers directly. Worker spans are merged
+// here on the calling thread after parallel_for joins.
+publish_spans(section: int, elapsed: long, count: int) {
+    if g_prof_on {
+        p = g_prof as long[]
+        p[section] = p[section] + elapsed
+    }
+    if profiler.on() { profiler.add_spans(profile_section(section), elapsed, count) }
+}
+
 profile_add(section: int, began: long) -> long {
     if !g_prof_on && !profiler.on() { return 0 }
     now = os.now_monotonic_ns()
-    if g_prof_on {
-        p = g_prof as long[]
-        p[section] = p[section] + (now - began)
-    }
-    if profiler.on() && (section >= PROF_MOVER || !g_on_pool || jobs.threads() <= 1) {
-        profiler.add_span(profile_section(section), now - began)
-    }
+    publish_spans(section, now - began, 1)
     return now
+}
+
+// Each worker is the sole writer of its row. Leave a cache line between
+// rows even when the allocator starts the array on a partial line.
+const PROFILE_STRIDE = PROF_SECTIONS * 2 + 8
+var g_profile_rows: ptr = null
+var g_profile_rows_room = 0
+
+graph_span(a: *Animator, section: int, began: long) -> long {
+    if !g_prof_on && !profiler.on() { return 0 }
+    if a.profile_slot == 0 { return profile_add(section, began) }
+    now = os.now_monotonic_ns()
+    times = g_profile_rows as long[]
+    i = (a.profile_slot - 1) * PROFILE_STRIDE + section * 2
+    times[i] = times[i] + (now - began)
+    times[i + 1] = times[i + 1] + 1
+    return now
+}
+
+join_profile(n: int) {
+    times = g_profile_rows as long[]
+    worker = 0
+    while worker < n {
+        section = 0
+        while section < PROF_SECTIONS {
+            i = worker * PROFILE_STRIDE + section * 2
+            if times[i + 1] > 0 {
+                publish_spans(section, times[i], times[i + 1] as int)
+                times[i] = 0
+                times[i + 1] = 0
+            }
+            section = section + 1
+        }
+        worker = worker + 1
+    }
 }
 
 // Section `section`'s id in the engine's profiler, made once.
@@ -4722,13 +4762,13 @@ var g_batch_room = 0
 var g_on_pool = true               // on_pool
 
 struct BatchPass {
+    measuring: bool
     animators: ptr                 // ptr[count]
     dt: float
 }
 
 // Off, a step group's animators are evaluated together on this thread
-// alone, in the same order to the same poses: what a profile (profile) is
-// taken on, and what the pool is measured against. On by default.
+// alone, in the same order to the same poses. On by default.
 on_pool(on: bool) { g_on_pool = on }
 
 // The animator attached to object `o` (attach), or null.
@@ -4781,9 +4821,16 @@ evaluate_step_all(e: *Engine, step: float, fixed: bool) {
         k = k + 1
     }
     if n == 0 { return }
-    pass = BatchPass { animators: g_batch, dt: step }
+    measuring = (g_prof_on || profiler.on()) && g_on_pool && jobs.threads() > 1
+    if measuring && g_profile_rows_room < jobs.threads() {
+        if g_profile_rows != null { free(g_profile_rows) }
+        g_profile_rows_room = jobs.threads()
+        g_profile_rows = calloc(g_profile_rows_room * PROFILE_STRIDE, 8)
+    }
+    pass = BatchPass { animators: g_batch, dt: step, measuring: measuring }
     if g_on_pool {
         jobs.parallel_for(evaluate_step_block, n, 1, (&pass) as ptr)
+        if measuring { join_profile(jobs.threads()) }
     } else {
         evaluate_step_block(0, n, 0, (&pass) as ptr)
     }
@@ -4795,7 +4842,9 @@ evaluate_step_block(start: int, end: int, worker: int, context: ptr) {
     k = start
     while k < end {
         a = chosen[k] as *Animator
+        if pass.measuring { a.profile_slot = worker + 1 }
         a.batch_kind = evaluate_graph_now(a, pass.dt)
+        if pass.measuring { a.profile_slot = 0 }
         a.batched = true
         k = k + 1
     }

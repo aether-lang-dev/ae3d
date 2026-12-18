@@ -300,6 +300,33 @@ the crowd, and the simulation runs over the engine's job pool on every
 core. Twenty thousand hold ~120 fps on an RTX 4070 Ti at 1280x720 with
 the GPU shared, half a million 79.*
 
+### Thin glass and moving contact shadows
+
+Use a separate model for the panes so the frame and fittings stay opaque.
+
+```ae
+core.model_thin_glass(pane, 1.52, 0.72, 0.08)
+```
+
+The arguments after the model are the index of refraction, transmission
+and reflection roughness. The pane shows the opaque scene behind it.
+Reflection increases at grazing angles. The preset disables shadow casting
+and sets a neutral surface on every material in the model. It treats glass
+as a thin sheet with no lateral refraction or coloured absorption. Overlapping
+panes follow the renderer's usual transparent draw order.
+
+Run `examples/street_drive.ae` with `AE3D_CINEMATIC=1` to see the interior
+through the windshield. Press C to alternate between tracking and chase.
+For a close look at the tyre contact, compare `AE3D_PREPASS=1` and
+`AE3D_PREPASS=0` on Vulkan with screen-space ambient occlusion enabled.
+
+With a depth prepass, Vulkan computes occlusion from this frame's depth
+before shading. Geometry omitted from the prepass cannot occlude at that
+stage. A second resolve includes the completed opaque scene for water and
+reflections. Without a prepass the renderer reprojects the previous frame's
+occlusion, which can leave a short trail where a moving object uncovers
+the ground. Ray-traced occlusion has its own path.
+
 ### Impostors
 
 The third tier of a crowd is a picture. `tools/bake_impostor` bakes a
@@ -1503,8 +1530,13 @@ next scene all over again (#378). With `engine.set_eye_adaptation(e, true)`
 (`AE3D_EYE=1` for any program) the renderer measures what it drew and the
 frame's exposure is steered from it, the way an eye adapts:
 
-- the measure: the light the composite read -- before the frame's exposure
-  and tone curve -- blitted into a half-float texture and mip-chained down
+- Vulkan meters the current scene after fog and before TAA or DLSS on
+  a grid tied to the display size. This keeps reconstructed highlights
+  from feeding back into exposure. A custom HDR pass takes precedence.
+  On Vulkan a sample's contribution to the near-white share rises
+  linearly from zero at 0.75 to full weight at 0.85 linear luminance.
+  Other paths measure the composite input. The light before exposure
+  and tone mapping is blitted into a half-float texture and mip-chained down
   to 320 texels across (OpenGL: a blit and `glGenerateMipmap`; Vulkan: a
   blit chain after the composite), read back two frames late through a
   ring of buffers, so nothing waits on the frame just drawn; each texel

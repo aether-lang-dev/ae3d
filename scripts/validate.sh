@@ -34,7 +34,7 @@ for scene in "${scenes[@]}"; do
         failed=1
         continue
     fi
-    if grep -Eiq 'warning:|warning\[|warning [A-Z]+[0-9]+:' <<< "$build_log"; then
+    if build_has_warnings <<< "$build_log"; then
         printf '%-24s build warnings\n' "$scene"
         printf '%s\n' "$build_log"
         failed=1
