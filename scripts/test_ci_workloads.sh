@@ -36,6 +36,20 @@ check_split() {
     export AE3D_CI_TIER="$tier" AE3D_CI_GPU="$gpu" AE3D_CI_SCENES="$scenes"
     AE3D_CI_SHARD=0/1 bash ci.sh --list-workload | sort > "$tmp/whole"
     test -s "$tmp/whole"
+    # These four suites have no checks before device or context creation.
+    # Mixed suites still exercise CPU paths on workers without a GPU.
+    if [ "$tier" = suites ] || [ "$tier" = leaks ]; then
+        for suite in test_cpucanvas test_camera_roll test_morph test_instance_opacity; do
+            grep -Fxq "tests/$suite.ae" "$tmp/whole"
+        done
+        for suite in test_camera_path test_environment test_lit_hooks_drawn test_world_text; do
+            if [ "$AE3D_CI_GPU" = 0 ]; then
+                if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi
+            else
+                grep -Fxq "tests/$suite.ae" "$tmp/whole"
+            fi
+        done
+    fi
     : > "$tmp/parts"
     for ((k=0; k<n; k++)); do
         AE3D_CI_SHARD="$k/$n" bash ci.sh --list-workload > "$tmp/part"
