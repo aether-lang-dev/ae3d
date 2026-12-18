@@ -196,6 +196,24 @@ as they cool, then try `AE3D_CAMP_HOUR=20` to see the fire after dark.
 
 ## Street life and open world
 
+[![A walk past pedestrians and warm street lamps reflected on wet asphalt](images/wet-street.webp)](images/wet-street.webp)
+
+**Wet Street** follows the pavement at 1.6 metres per second. Look across
+the kerb as the camera passes the lamps. Their reflections stretch over
+the puddles and break up on rougher patches. [Open the six-second walk](images/wet-street.webp)
+or run [Street Life](../examples/street_life.ae) with the same camera.
+
+```bash
+./build.sh examples/street_life.ae
+AE3D_API=vulkan AE3D_WIDTH=1920 AE3D_HEIGHT=1080 AE3D_TICK=30 \
+AE3D_AWAY=1 AE3D_PEOPLE=6 AE3D_WET=1 AE3D_WALK_CAMERA=1.6 ./build/street_life
+```
+
+Omit `AE3D_WALK_CAMERA` to take control. Set `AE3D_SSR=0` to compare
+the same route without screen-space reflections.
+
+### Changing the hour and the scale
+
 ```bash
 ./build.sh examples/street_life.ae
 AE3D_TIME=1730 ./build/street_life

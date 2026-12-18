@@ -36,7 +36,7 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 | [![Embers rise between a stone fire ring and two distant mountain ridges](docs/images/campfire.gif)](docs/images/campfire.gif) | [![Refracted sunlight on rippled sand beneath the waves](docs/images/caustics-vulkan.png)](docs/images/caustics-vulkan.png) |
 | Sparks cool from yellow to red as they rise. The flame lights the stones and distorts the air above the logs. | Follow the bands of light across the seabed as waves pass overhead. Set `AE3D_VIEW=1` to look down through the surface. |
 
-[Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
+[Walk the wet street at sunset](docs/gallery.md#street-life-and-open-world) · [Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
 
 The studio and black hole clips loop forward and back. The studio uses [Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop) at 4K in the clip and 1K in the example. Set `AE3D_ENV` to load your own HDR or EXR panorama.
 
