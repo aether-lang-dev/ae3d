@@ -1419,7 +1419,16 @@ passes and the composite. The runtime -- `sl.interposer.dll`,
 shipped here: build with `AE3D_STREAMLINE_ROOT` naming the SDK
 (github.com/NVIDIA-RTX/Streamline; the C++ shim is compiled only then,
 a stub otherwise, so every other machine builds the same), and put the
-SDK's `bin/x64` beside the program or in `AE3D_STREAMLINE`. Where DLSS is
+SDK's `bin/x64` beside the program or in `AE3D_STREAMLINE`.
+
+Streamline retires frame resources through Vulkan presentation. Use a
+hidden window for unattended DLSS rendering. A surface-less backend
+keeps DLSS unavailable and retains the engine's regular scaling path.
+The hardware test presents to a hidden window and reads back each mode.
+Run the same executable separately with `AE3D_DLSS_TEST_OFFSCREEN=1`
+to check the fallback and shutdown without a surface.
+
+Where DLSS is
 not built in, not there or not for the card, the program is told why,
 draws as before, and the temporal pass stands in for the multisampling
 that was turned off for it. `tests/test_dlss` skips there; on an RTX it

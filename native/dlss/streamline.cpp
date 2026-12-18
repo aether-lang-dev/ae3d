@@ -36,6 +36,8 @@ static sl::ViewportHandle g_viewport{0u};
 /* The exports, by name, from the module. */
 static PFun_slInit *p_slInit;
 static PFun_slShutdown *p_slShutdown;
+static PFun_slFreeResources *p_slFreeResources;
+static bool g_evaluated;
 static PFun_slIsFeatureSupported *p_slIsFeatureSupported;
 static PFun_slSetTagForFrame *p_slSetTagForFrame;
 static PFun_slSetConstants *p_slSetConstants;
@@ -110,6 +112,7 @@ extern "C" int ae3d_dlss_load(const char *directory) {
         }
     }
     p_slInit = (PFun_slInit *)load_symbol("slInit");
+    p_slFreeResources = (PFun_slFreeResources *)load_symbol("slFreeResources");
     p_slShutdown = (PFun_slShutdown *)load_symbol("slShutdown");
     p_slIsFeatureSupported = (PFun_slIsFeatureSupported *)load_symbol("slIsFeatureSupported");
     p_slSetTagForFrame = (PFun_slSetTagForFrame *)load_symbol("slSetTagForFrame");
@@ -118,7 +121,7 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     p_slGetNewFrameToken = (PFun_slGetNewFrameToken *)load_symbol("slGetNewFrameToken");
     p_slEvaluateFeature = (PFun_slEvaluateFeature *)load_symbol("slEvaluateFeature");
     g_gipa = load_symbol("vkGetInstanceProcAddr");
-    if (!p_slInit || !p_slShutdown || !p_slIsFeatureSupported || !p_slSetTagForFrame || !p_slSetConstants ||
+    if (!p_slInit || !p_slFreeResources || !p_slShutdown || !p_slIsFeatureSupported || !p_slSetTagForFrame || !p_slSetConstants ||
         !p_slGetFeatureFunction || !p_slGetNewFrameToken || !p_slEvaluateFeature || !g_gipa) {
         snprintf(g_error, sizeof(g_error), "sl.interposer.dll is missing an export");
         return 0;
@@ -316,6 +319,7 @@ extern "C" int ae3d_dlss_evaluate(void *command_buffer) {
     const sl::BaseStructure *inputs[1] = { &g_viewport };
     sl::Result result;
     if (!g_ready || !g_frame) return 0;
+    g_evaluated = true;
     result = p_slEvaluateFeature(sl::kFeatureDLSS, *g_frame, inputs, 1, (sl::CommandBuffer *)command_buffer);
     if (result != sl::Result::eOk) { fail("slEvaluateFeature failed", result); return 0; }
     return 1;
@@ -323,7 +327,14 @@ extern "C" int ae3d_dlss_evaluate(void *command_buffer) {
 
 extern "C" void ae3d_dlss_shutdown(void) {
     if (!g_ready) return;
+    if (g_evaluated) {
+        sl::Result released = p_slFreeResources(sl::kFeatureDLSS, g_viewport);
+        if (released != sl::Result::eOk) fail("slFreeResources failed", released);
+        g_evaluated = false;
+    }
     p_slShutdown();
     g_ready = 0;
     g_frame = NULL;
+    p_slDLSSGetOptimalSettings = NULL;
+    p_slDLSSSetOptions = NULL;
 }
