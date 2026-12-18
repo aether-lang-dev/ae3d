@@ -28,6 +28,10 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 **[Fox Trail](examples/gltf_crowd.ae)** follows a single glTF walk cycle through a forest of instanced firs. [Take the camera off the trail](docs/gallery.md#fox-trail) to watch the snow fall, then press **F** to catch up. [Run Snow Pack](docs/gallery.md#snow-pack) for a wider shot of three foxes sharing the same animation at different phases.
 
+[![Cannonballs break through teal and gold brick walls as the camera rises above the arena](docs/images/impact-ring.webp)](docs/gallery.md#impact-ring)
+
+**[Impact Ring](examples/physics.ae)** follows a volley through 20 walls. Watch the dust lift from each impact and the bricks scatter across the floor. [Run the arena or replay a single wall](docs/gallery.md#impact-ring) to see how 4,000 rigid bodies share one instanced mesh.
+
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |
 | [![A moving light crosses chrome, lacquer and copper samples](docs/images/studio.gif)](docs/images/studio.gif) | [![An orbiting camera reveals light bending around an accretion disc](docs/images/black-hole-orbit.gif)](docs/images/black-hole-orbit.gif) |

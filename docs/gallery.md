@@ -150,6 +150,26 @@ it to glTF. The rig, animation and conversion are licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Both clips render
 the walk animation in AE3D with new scenery, lighting and camera motion.
 
+## Impact Ring
+
+[Physics source](../examples/physics.ae) | [Nine-second orbit](images/impact-ring.webp) | [Debris pools](physics.md)
+
+```bash
+./build.sh examples/physics.ae
+AE3D_API=vulkan AE3D_PHYSICS_SCENE=ring AE3D_GALLERY_REPEAT=12 ./build/physics
+AE3D_API=vulkan AE3D_PHYSICS_SCENE=gallery ./build/physics
+```
+
+The ring fires a volley through 20 walls of 200 bricks. The last command
+runs **Impact Gallery**, a close view of one cannonball striking 288 bricks.
+Press **Space** to replay either scene. The dust starts at the first hard
+contact of each shot, so the strike stays visible through the opening.
+
+In the ring, set `AE3D_GALLERY_LOD=0` to keep the bevels at full resolution
+as the camera rises. In either scene, set `AE3D_GALLERY_DUST=0` to isolate
+the rigid bodies. The program reports sleeping bricks and transform updates
+at exit. See [the recording guide](recording.md) for fixed-step captures.
+
 ## Material studio
 
 ```bash
