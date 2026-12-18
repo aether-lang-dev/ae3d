@@ -32,17 +32,17 @@ printf 'v0.993.0\nOTHER=value\n' >"$tmp/.github/aether-version"
 if bash scripts/aether_version.sh "$tmp" >/dev/null 2>&1; then exit 1; fi
 
 check_split() {
-    local tier=$1 n=$2 gpu=$3 scenes=$4 k
+    local tier=$1 n=$2 gpu=$3 scenes=$4 k suite
     export AE3D_CI_TIER="$tier" AE3D_CI_GPU="$gpu" AE3D_CI_SCENES="$scenes"
     AE3D_CI_SHARD=0/1 bash ci.sh --list-workload | sort > "$tmp/whole"
     test -s "$tmp/whole"
-    # These four suites have no checks before device or context creation.
+    # These suites have no checks before device or context creation.
     # Mixed suites still exercise CPU paths on workers without a GPU.
     if [ "$tier" = suites ] || [ "$tier" = leaks ]; then
         for suite in test_cpucanvas test_camera_roll test_morph test_instance_opacity; do
             grep -Fxq "tests/$suite.ae" "$tmp/whole"
         done
-        for suite in test_camera_path test_environment test_lit_hooks_drawn test_world_text; do
+        for suite in test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text; do
             if [ "$AE3D_CI_GPU" = 0 ]; then
                 if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi
             else
@@ -69,7 +69,13 @@ check_split() {
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;
             leaks:3/5) grep -Fxq tests/test_knockdowns.ae "$tmp/part" ;;
-            suites:2/6) grep -Fxq tests/test_cluster_cut.ae "$tmp/part" ;;
+            suites:1/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
+            suites:2/6)
+                grep -Fxq tests/test_backend_parity.ae "$tmp/part"
+                grep -Fxq tests/test_cluster_cut.ae "$tmp/part" ;;
+            suites:5/6)
+                grep -Fxq tests/test_surface_flow.ae "$tmp/part"
+                grep -Fxq tests/test_cpucanvas_drawn.ae "$tmp/part" ;;
             suites:3/6) grep -Fxq tests/test_balance.ae "$tmp/part" ;;
         esac
         echo "$tier $k/$n: $(wc -l < "$tmp/part") targets"
@@ -79,6 +85,22 @@ check_split() {
 }
 
 check_split suites 6 1 ""
+# Every layer rerun must have an executable on that same worker.
+: > "$tmp/parts"
+for ((k=0; k<6; k++)); do
+    export AE3D_CI_SHARD="$k/6"
+    bash ci.sh --list-workload > "$tmp/part"
+    for name in $(bash ci.sh --list-validation); do
+        grep -Fxq "tests/$name.ae" "$tmp/part"
+        echo "$name" >> "$tmp/parts"
+    done
+done
+AE3D_CI_SHARD=0/1 bash ci.sh --list-validation | sort > "$tmp/whole"
+sort "$tmp/parts" | diff -u "$tmp/whole" -
+for name in test_motion_blur test_vk_host_target test_vk_native_window test_gi test_backend_parity; do
+    grep -Fxq "$name" "$tmp/whole"
+done
+unset AE3D_CI_SHARD
 check_split leaks 5 0 ""
 check_split apps 2 1 ""
 check_split apps 2 1 1
@@ -112,6 +134,11 @@ test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")
 # quotes across the package boundary. Keep working imports on the library
 # and try the library again automatically with the next compiler.
 awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/pinned"
+for suite in test_cloud_shadows test_fog_height test_quoted_hashes test_wind; do
+    grep -Fxq "tests/$suite.ae shader-source 0" "$tmp/pinned"
+done
+grep -Fxq "tests/test_cpucanvas.ae shader-source 0" "$tmp/pinned"
+grep -Fxq "tests/test_cpucanvas_drawn.ae shader-source 0" "$tmp/pinned"
 grep -Fxq "tests/test_gpu_ssao.ae shader-source 0" "$tmp/pinned"
 grep -Fxq "tests/test_world_text.ae shader-source 1" "$tmp/pinned"
 grep -Fxq "tests/test_vk_stages.ae shader-source 0" "$tmp/pinned"

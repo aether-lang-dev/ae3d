@@ -166,7 +166,9 @@ twelve (the mean of 200).
 
 ## Checked by
 
-`tests/test_cpucanvas` draws seven scenes on the CPU and on the GPU's
+`tests/test_cpucanvas` checks sampling, colour interpolation and strip
+scheduling without a graphics device. On graphics workers,
+`tests/test_cpucanvas_drawn` draws seven scenes on the CPU and on the GPU's
 canvas, OpenGL and Vulkan, and compares every pixel: the globe (culled), a
 floor of checks from under the eye to the far distance (the varyings'
 perspective, and triangles clipped where they pass the eye), one quad from

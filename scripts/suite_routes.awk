@@ -3,7 +3,10 @@
 # optimizes the consumer when its own code is timed across the library ABI.
 # A suite can also import a local shader fixture. Inspect each directly
 # imported helper once, including on shards with several users of a fixture.
-function shader_fixture(name,    file, source, imports, quoted) {
+function needs_shader_source(line) {
+    return line ~ /:[ \t]*(vec[234]|mat[34])([^[:alnum:]_]|$)/ || line ~ /(^|[^[:alnum:]_])quote[ \t]*[|{]/
+}
+function shader_fixture(name,    file, source, imports, typed) {
     if (name in fixtures) return fixtures[name]
     file = name
     gsub(/[.]/, "/", file)
@@ -13,11 +16,11 @@ function shader_fixture(name,    file, source, imports, quoted) {
         if (source ~ /^import ae3d[.]shaderlib([ \t]|$)/) imports = 1
         gsub(/"([^"\\]|\\.)*"/, "", source)
         sub(/\/\/.*/, "", source)
-        if (source ~ /(^|[^[:alnum:]_])quote[ \t]*[|{]/) quoted = 1
-        if (imports && quoted) break
+        if (needs_shader_source(source)) typed = 1
+        if (imports && typed) break
     }
     close(file)
-    fixtures[name] = imports && quoted
+    fixtures[name] = imports && typed
     return fixtures[name]
 }
 
@@ -28,6 +31,7 @@ BEGIN {
         optimise = 0
         shaderlib = 0
         shader_types = 0
+        lit = 0
         fixture = 0
         while ((status = getline line < path) > 0) {
             if (line ~ /^\/\/ ci: (engine-)?optimised/) optimise = 1
@@ -44,15 +48,17 @@ BEGIN {
                     split(line, fields)
                     if (shader_fixture(fields[2])) fixture = 1
                 }
+                # Aether #4107. The generated import for the long lit
+                # signatures truncates the reflections and ddgi_state types.
+                if (line ~ /^import ae3d[.]shaders[.]lit([ \t]|$)/) lit = 1
                 if (line ~ /^import ae3d[.]shaderlib([ \t]|$)/) shaderlib = 1
                 sub(/(\/\/|").*/, "", line)
-                if (line ~ /:[ \t]*(vec[234]|mat[34])([^[:alnum:]_]|$)/ ||
-                    line ~ /(^|[^[:alnum:]_])quote[ \t]*[|{]/) shader_types = 1
+                if (needs_shader_source(line)) shader_types = 1
             }
         }
         if (status < 0) exit 1
         close(path)
-        if (route == "library" && (fixture || (shaderlib && shader_types))) route = "shader-source"
+        if (route == "library" && (lit || fixture || (shaderlib && shader_types))) route = "shader-source"
         print path, route, optimise
     }
     exit
