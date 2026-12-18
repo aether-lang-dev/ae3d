@@ -1593,7 +1593,7 @@ light like any other and the frame's one exposure and curve apply to it.
   height, and 0.5 lays mist in the low ground. `albedo` is the share of what
   it takes out that it scatters. `anisotropy` is the Henyey-Greenstein g:
   0 scatters every way, and 0.9 gathers bright shafts round the sun.
-- **The grid.** A froxel grid of 160 by 90 by 64 cells covers the view out to
+- **The grid.** A froxel grid of 160 by 90 by 64 cells by default covers the view out to
   `reach` metres, its slices spread in log depth from 0.5 m. There are three
   compute passes:
   - **Light:** each cell takes the sun through the shadow cascades, the sky's
@@ -1616,6 +1616,28 @@ light like any other and the frame's one exposure and curve apply to it.
   `volumetric_*` preset, a march inside each material towards the key light,
   is retired: the grid lights all the air once, for every lamp and the sun,
   and with shadows.
+
+Use `engine.set_fog_grid(e, level)` or `AE3D_VFOG_GRID` to set the Vulkan grid.
+The Meridian graphics panel and the options example save this as Fog grid.
+The setting changes the resolution of the light volume. Density, reach and
+the preset's decision to enable fog remain independent.
+
+| Level | Menu | Width ? height ? depth | Three RGBA16F volumes |
+| --- | --- | --- | --- |
+| 0 | Standard | 160 ? 90 ? 64 | 21.09 MiB |
+| 1 | Economy | 96 ? 54 ? 48 | 5.70 MiB |
+| 2 | Fine | 224 ? 126 ? 80 | 51.68 MiB |
+
+These sizes exclude alignment, the output image and any retiring grids.
+A live change starts fresh history on the next fog pass. The old grid stays
+alive through its last GPU use. If allocation fails, rendering continues
+on the previous grid. `engine.fog_grid(e)` returns the requested level.
+An invalid level selects Standard.
+
+Build `examples/atrium.ae` and run `python scripts/bench_fog.py` on a Vulkan
+device with timestamps. It rotates the order over six runs per level, using
+the same 1080p rail and an isolated settings directory. The reported time
+is for the fog pass alone.
 
 `AE3D_VFOG=n` turns it on in any program at n thousandths a metre, which is
 handy for looking at a scene in fog without changing its code.

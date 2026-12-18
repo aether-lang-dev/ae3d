@@ -31,7 +31,7 @@ import ae3d.vkspirv
 import ae3d.vktexture
 
 exports (
-    start, stop, configure, enabled, set_sun, set_ambient, clear_lamps, add_lamp, lamp_count, run, forget_history,
+    start, stop, set_grid, grid, configure, enabled, set_sun, set_ambient, clear_lamps, add_lamp, lamp_count, run, forget_history,
     GRID_X, GRID_Y, GRID_Z, MAX_LAMPS, NEAR
 )
 
@@ -83,7 +83,13 @@ var g_apply: ptr = null
 var g_linear: ptr = null         // the volumes' sampler: linear, clamped
 var g_buffers: ptr = null        // *HostBuffer[FRAMES], the parameters
 var g_params: ptr = null         // PARAMS_BYTES, this frame's
-var g_scatter: ptr = null        // *VKImage[2], the lit grid: this frame's and last frame's
+var g_requested = 0
+var g_active = 0
+var g_width = GRID_X
+var g_height = GRID_Y
+var g_depth = GRID_Z
+var g_retired: ptr = null
+var g_scatter: ptr = null        // *VKImage[3], last entry is the integral, the lit grid: this frame's and last frame's
 var g_integrated: ptr = null     // *VKImage
 var g_volumes_fresh = false      // made and not yet moved to the general layout
 var g_out = 0                    // the fogged frame, a texture of the table
@@ -348,15 +354,15 @@ fn make_layouts() -> bool {
 
 // A volume of the grid's size in half floats, written by the passes and
 // sampled by the next; null when the device would not make it.
-fn volume() -> *VKImage {
+fn volume(w: int, h: int, z: int) -> *VKImage {
     d = vkdevice.device()
     ci = calloc(1, sizeof(VkImageCreateInfo)) as *VkImageCreateInfo
     ci.sType = vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO
     ci.imageType = vk.IMAGE_TYPE_3D
     ci.format = vk.FORMAT_R16G16B16A16_SFLOAT
-    ci.extent.width = GRID_X
-    ci.extent.height = GRID_Y
-    ci.extent.depth = GRID_Z
+    ci.extent.width = w
+    ci.extent.height = h
+    ci.extent.depth = z
     ci.mipLevels = 1
     ci.arrayLayers = 1
     ci.samples = vk.SAMPLE_COUNT_1_BIT
@@ -377,7 +383,11 @@ fn volume() -> *VKImage {
         vk.vkDestroyImage(d, image, null)
         return null
     }
-    vk.vkBindImageMemory(d, image, memory, 0)
+    if vk.vkBindImageMemory(d, image, memory, 0) != vk.SUCCESS {
+        vk.vkDestroyImage(d, image, null)
+        vk.vkFreeMemory(d, memory, null)
+        return null
+    }
     vi = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
     vi.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
     vi.image = image
@@ -408,6 +418,75 @@ fn volume_free(v: *VKImage) {
     free(v as ptr)
 }
 
+// Standard, economy and fine. Change only at the next fog pass.
+set_grid(level: int) {
+    g_requested = level
+    if level < 0 || level > 2 { g_requested = 0 }
+}
+
+grid() -> int { return g_active }
+
+fn drop_grid(images: ptr) {
+    if images == null { return }
+    k = 0
+    while k < 3 {
+        volume_free((images as ptr[])[k] as *VKImage)
+        k = k + 1
+    }
+    free(images)
+}
+
+// Allocate the entire replacement before switching any descriptor.
+fn replace_grid() -> bool {
+    w = GRID_X
+    h = GRID_Y
+    z = GRID_Z
+    if g_requested == 1 {
+        w = 96
+        h = 54
+        z = 48
+    }
+    if g_requested == 2 {
+        w = 224
+        h = 126
+        z = 80
+    }
+    images = calloc(3, 8)
+    k = 0
+    while k < 3 {
+        made = volume(w, h, z)
+        if made == null {
+            drop_grid(images)
+            return false
+        }
+        (images as ptr[])[k] = made as ptr
+        k = k + 1
+    }
+    g_scatter = images
+    g_integrated = (images as ptr[])[2]
+    g_width = w
+    g_height = h
+    g_depth = z
+    g_active = g_requested
+    g_volumes_fresh = true
+    g_history = false
+    return true
+}
+
+// The slot fence covers all earlier submissions on this queue. Retain
+// the displaced grid until this same slot comes around again.
+fn update_grid(frame: int) {
+    drop_grid((g_retired as ptr[])[frame])
+    (g_retired as ptr[])[frame] = null
+    if g_requested == g_active { return }
+    old = g_scatter
+    if replace_grid() {
+        (g_retired as ptr[])[frame] = old
+    } else {
+        g_requested = g_active
+    }
+}
+
 // Everything the fog needs, made the first frame it runs. False, with the
 // reason in the backend's last error, when one would not make; the fog
 // then stays off.
@@ -431,15 +510,8 @@ start() -> bool {
         f = f + 1
     }
     g_params = calloc(PARAMS_BYTES, 1)
-    g_scatter = calloc(2, 8)
-    (g_scatter as ptr[])[0] = volume() as ptr
-    (g_scatter as ptr[])[1] = volume() as ptr
-    g_integrated = volume() as ptr
-    if (g_scatter as ptr[])[0] == null || (g_scatter as ptr[])[1] == null || g_integrated == null {
-        return failed("fog volumes failed")
-    }
-    g_volumes_fresh = true
-    g_history = false
+    g_retired = calloc(FRAMES, 8)
+    if !replace_grid() { return failed("fog volumes failed") }
     g_ready = true
     return true
 }
@@ -481,23 +553,24 @@ fn release_out() {
 // Everything let go, the device idle: before the frame shuts down.
 stop() {
     d = vkdevice.device()
-    if d == null || !g_ready {
+    if d == null || (!g_ready && !g_failed) {
         g_failed = false
         return
     }
     vk.vkDeviceWaitIdle(d)
     release_out()
-    volume_free((g_scatter as ptr[])[0] as *VKImage)
-    volume_free((g_scatter as ptr[])[1] as *VKImage)
-    volume_free(g_integrated as *VKImage)
-    free(g_scatter)
+    drop_grid(g_scatter)
     g_scatter = null
     g_integrated = null
     f = 0
     while f < FRAMES {
-        vkhost.host_buffer_free((g_buffers as ptr[])[f] as *HostBuffer)
+        if g_retired != null { drop_grid((g_retired as ptr[])[f]) }
+        if g_buffers != null { vkhost.host_buffer_free((g_buffers as ptr[])[f] as *HostBuffer) }
         f = f + 1
     }
+    free(g_retired)
+    g_retired = null
+    g_requested = 0
     free(g_buffers)
     g_buffers = null
     free(g_params)
@@ -582,8 +655,8 @@ fn fill_params(block: ptr) {
     am = g_ambient as f32[]
     put4(P_AMBIENT, am[0] as float, am[1] as float, am[2] as float, g_anisotropy)
     put4(P_MEDIUM, g_density, g_falloff, g_base, g_albedo)
-    put4(P_RANGE, NEAR, g_reach, log(g_reach / NEAR), GRID_Z as float)
-    put4(P_GRID, GRID_X as float, GRID_Y as float, GRID_Z as float, g_lamp_count as float)
+    put4(P_RANGE, NEAR, g_reach, log(g_reach / NEAR), g_depth as float)
+    put4(P_GRID, g_width as float, g_height as float, g_depth as float, g_lamp_count as float)
     memcpy(g_params + P_LAMPS, g_lamps, (g_lamp_count * 64) as long)
     prev[0] = eye[0]
     prev[1] = eye[1]
@@ -688,6 +761,7 @@ run(commands: ptr, frame: int, source: int, w: int, h: int, depth_view: @keep pt
     shadow_view: @keep ptr, shadow_sampler: @keep ptr) -> int {
     if !enabled() || commands == null || source <= 0 || w < 1 || h < 1 { return 0 }
     if !start() || !ensure_out(w, h) { return 0 }
+    update_grid(frame)
     fill_params(vkdesc.block(vkdesc.PROGRAM_SCENE))
     params = (g_buffers as ptr[])[frame] as *HostBuffer
     memcpy(params.mapped, g_params, PARAMS_BYTES as long)
@@ -716,9 +790,9 @@ run(commands: ptr, frame: int, source: int, w: int, h: int, depth_view: @keep pt
     image_barrier(commands, out_image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_GENERAL, vk.ACCESS_SHADER_READ_BIT,
                   vk.ACCESS_SHADER_WRITE_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | compute, compute)
 
-    bind_and_dispatch(commands, g_light, set, GRID_X / 4, (GRID_Y + 3) / 4, GRID_Z / 4)
+    bind_and_dispatch(commands, g_light, set, g_width / 4, (g_height + 3) / 4, g_depth / 4)
     memory_barrier(commands, compute, compute, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
-    bind_and_dispatch(commands, g_integrate, set, GRID_X / 8, (GRID_Y + 7) / 8, 1)
+    bind_and_dispatch(commands, g_integrate, set, g_width / 8, (g_height + 7) / 8, 1)
     memory_barrier(commands, compute, compute, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
     bind_and_dispatch(commands, g_apply, set, (w + 7) / 8, (h + 7) / 8, 1)
     image_barrier(commands, out_image, vk.IMAGE_LAYOUT_GENERAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
