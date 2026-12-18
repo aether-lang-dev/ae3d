@@ -65,6 +65,28 @@ Each suite prints its measurements and its verdict; `ci.sh` builds and runs ever
 
 A suite that runs seeds (`test_knockdowns` takes 100) prints its worst seed, so a failure replays with that seed alone.
 
+## Check a sprint on the marked track
+
+Build the showcase and follow the first runner from beside the track.
+
+```sh
+./build.sh tools/anim_showcase.ae
+AE3D_TRACK=1 AE3D_WATCH=1 AE3D_LABELS=0 AE3D_WATCH_DIST=3.35 \
+  AE3D_WATCH_LIFT=-0.24 AE3D_WATCH_ANGLE=18 ./build/anim_showcase
+```
+
+Use `AE3D_WATCH=2` to see the same gait cycle on the second rig. The two
+circuits follow the movers' five-metre paths. Each has 64 divisions, about
+49 cm apart along the centre line. The longer marks divide each lap into
+eighths. The paint and stands leave the collision floor unchanged.
+
+Watch the planted toe against the marks as the heel rises. For a numerical
+check, run `AE3D_EDGES_ONLY=24 ./build/test_feet_edges` after building that
+suite. Add `AE3D_EDGES_TRACE=24` to inspect the ramp approach frame by frame.
+The suite checks the retargeted reference speed independently of the drawn
+joint speed. A spike in the reference would otherwise raise the limit on
+the movement being tested.
+
 ## The tools a person watches
 
 - **`tools/anim_showcase.ae`**: the pipeline's figures for a person to watch (`AE3D_WATCH=1` to `8` follows one: the runner, the female, the hit figure, the captured walker, the figure on a stick, the climber, the rifleman, the swordsman). `AE3D_METRICS=1` prints each figure's meters each cycle. `ci.sh` builds and runs it with the examples.
