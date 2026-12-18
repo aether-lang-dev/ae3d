@@ -226,7 +226,7 @@ grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
-for suite in test_motion test_hit_reaction test_brace test_eat test_kneel test_motion_rest test_part_powered test_sit test_gltf test_lookat; do
+for suite in test_motion test_hit_reaction test_brace test_eat test_kneel test_motion_rest test_part_powered test_sit test_gltf test_lookat test_car_tear test_ragdoll_mass; do
     grep -Fxq "tests/$suite.ae library 0" "$tmp/whole"
 done
 grep -Fxq "tests/test_knockdowns.ae library 1" "$tmp/whole"
