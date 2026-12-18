@@ -54,7 +54,7 @@ for suite in "${suites[@]}"; do
         pids[next]=$!
         next=$((next + 1))
     done
-    if ! wait "${pids[current]}"; then
+    if ! wait "${pids[current]}" || build_has_warnings <"build/ray-gate/$suite-build.log"; then
         cat "build/ray-gate/$suite-build.log"
         exit 1
     fi

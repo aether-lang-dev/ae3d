@@ -30,6 +30,11 @@ case "$(sync_layer_version)" in
     *) SYNC_VALIDATION="$SYNC_NEW" ;;
 esac
 
+# Aether, GCC/Clang and MSVC can all return success with diagnostics.
+build_has_warnings() {
+    grep -Eiq 'warning:|warning\[|warning [A-Z]+[0-9]+:'
+}
+
 # Some callbacks omit the Validation prefix or wrap the VUID onto a new line.
 validation_messages() {
     grep -Ei 'Validation (Performance )?(Warning|Error)|VUID-|SYNC-HAZARD-|\[streamline\]\[(warn|error)\]|carries a custom GLSL shader, which the Vulkan backend cannot compile' || :

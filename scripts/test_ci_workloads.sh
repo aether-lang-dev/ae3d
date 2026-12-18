@@ -40,6 +40,10 @@ trap cleanup EXIT
             *) [ "$SYNC_VALIDATION" = "$SYNC_NEW" ] ;;
         esac
     done
+    for message in 'warning[W0100]' 'file.c:2: warning: unused' 'file.c(2): warning C4100:'; do
+        build_has_warnings <<< "$message"
+    done
+    if build_has_warnings <<< 'built: build/test_warnings (0 warnings)'; then exit 1; fi
     for message in 'carries a custom GLSL shader, which the Vulkan backend cannot compile at run time' \
         'Validation Error' 'Validation Warning' 'Validation Performance Warning' \
         '[streamline][warn]' '[streamline][error]' 'VUID-VkImageMemoryBarrier-oldLayout-01197' 'SYNC-HAZARD-WRITE-AFTER-WRITE'; do
