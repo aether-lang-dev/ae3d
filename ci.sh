@@ -1046,6 +1046,11 @@ engine_library_stamp() {
     {
         $lib_sum "$(command -v ae)" "$(command -v aetherc)" | cut -d' ' -f1
         echo "$LIB_BUILD_ARGS"
+        # The package carries the linker's rpath as well as the compiled
+        # engine. A different dependency prefix needs a fresh library.
+        if [ -n "${AETHER_CFLAGS_EXTRA:-}${AETHER_LDFLAGS_EXTRA:-}" ]; then
+            printf '%s\n' "${AETHER_CFLAGS_EXTRA:-}" "${AETHER_LDFLAGS_EXTRA:-}"
+        fi
         find src deps/aephysics -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
             tr '\n' '\0' | xargs -0 $lib_sum
     } | $lib_sum | cut -d' ' -f1
