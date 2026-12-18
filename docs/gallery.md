@@ -123,6 +123,20 @@ and snow caps share geometry across 560 firs. A GPU emitter simulates
 the flakes. On a device with Vulkan ray queries, watch the shadow
 follow the fox's feet through each pose.
 
+### Snow Pack
+
+[![Three foxes cross a snowfield beneath fir trees](images/snow-pack.webp)](images/snow-pack.webp)
+
+```bash
+AE3D_API=vulkan AE3D_TRAIL=1 AE3D_ROUTES=1 AE3D_RAYS=1 ./build/gltf_crowd
+```
+
+The camera follows the middle fox as it crosses the trail. Watch the
+feet and shadows of the other two foxes. All three share one walk cycle,
+each at its own phase. The GPU advances their positions and phases
+in the same pass that selects the detail level. The tracking camera
+samples just the middle route on the CPU.
+
 For a crowd comparison, leave out `AE3D_TRAIL` and set `AE3D_CROWD=300`.
 Add `AE3D_PERF=1` to report how often the renderer needed shadow maps.
 
@@ -130,8 +144,8 @@ The [Khronos Fox sample](https://github.com/KhronosGroup/glTF-Sample-Assets/tree
 uses PixelMannen's [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
 model. Tomkranis rigged and animated it. Asobo Studio and scurest converted
 it to glTF. The rig, animation and conversion are licensed under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The clip renders
-the walk animation in AE3D with a new landscape, lighting and camera.
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Both clips render
+the walk animation in AE3D with new scenery, lighting and camera motion.
 
 ## Material studio
 
