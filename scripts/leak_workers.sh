@@ -22,6 +22,11 @@ start_early_leak() {
     [ -n "${leak_dir:-}" ] && [ -z "$early_leak_pid" ] || return 0
     case "$1" in
         test_knockdowns|test_balance) ;;
+        test_determinism)
+            # Only the suite may publish a trail. Keep the serial path
+            # when the caller supplies a shared destination explicitly.
+            [ -z "${AE3D_DETERMINISM_TRAIL:-}" ] || return 0
+            ;;
         test_stream)
             # The drive writes its own world, textures and round-trip files
             # under build/. Never let the two processes share those files.
@@ -58,8 +63,10 @@ run_leak_pool() {
     for target in "$@"; do
         if [ "$target" != "$early_leak_name" ]; then remaining="$remaining $target"; fi
     done
-    # Reserve one worker until the early sweep is joined. Every report,
-    # including an incomplete one, goes through the same ordered reader.
-    JOBS=$((JOBS - 1)) in_pool leak_one $remaining
+    # Compilation can outlast the early sweep. Reserve capacity only
+    # while it is alive, but always join it and read its report in order.
+    local slots=$JOBS
+    if kill -0 "$early_leak_pid" 2>/dev/null; then slots=$((slots - 1)); fi
+    JOBS=$slots in_pool leak_one $remaining
     wait "$early_leak_pid" || true
 }

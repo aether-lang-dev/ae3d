@@ -20,7 +20,7 @@ cleanup() {
     rm -f "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
     if [ -d "$tmp/stream/build" ]; then rmdir "$tmp/stream/build" "$tmp/stream"; fi
     rm -f "$tmp/test_stream.out"
-    rm -f "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
+    rm -f "$tmp/test_determinism.out" "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
     if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
@@ -402,6 +402,13 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     in_pool() { echo "$JOBS $*" >>"$tmp/early-results"; }
     run_leak_pool test_a test_b
     leak_one() {
+        # Keep the early worker alive until the pool records its capacity.
+        local tries=100
+        until grep -q '^2 leak_one' "$tmp/early-results"; do
+            tries=$((tries - 1))
+            [ "$tries" -gt 0 ] || return 1
+            sleep 0.05
+        done
         echo "$1" >>"$tmp/$1.out"
         echo "1 leak for 80 total leaked bytes" >>"$tmp/$1.out"
         return 1
@@ -410,8 +417,10 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     test -n "$early_leak_pid"
     start_early_leak test_knockdowns
     run_leak_pool test_a test_knockdowns test_b
+    # The same failed worker has now exited. Its report still counts.
+    run_leak_pool test_a test_knockdowns test_b
     test "$JOBS" = 3
-    test "$(cat "$tmp/early-results")" = "$(printf '%s\n' '3 leak_one test_a test_b' '2 leak_one test_a test_b')"
+    test "$(cat "$tmp/early-results")" = "$(printf '%s\n' '3 leak_one test_a test_b' '2 leak_one test_a test_b' '3 leak_one test_a test_b')"
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
@@ -458,6 +467,13 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     start_early_leak test_balance
     wait "$early_leak_pid"
     test "$(cat "$tmp/test_balance.out")" = "$tmp"
+    early_leak_pid=""
+    AE3D_DETERMINISM_TRAIL="$tmp/shared" start_early_leak test_determinism
+    test -z "$early_leak_pid"
+    unset AE3D_DETERMINISM_TRAIL
+    start_early_leak test_determinism
+    wait "$early_leak_pid"
+    test "$(cat "$tmp/test_determinism.out")" = "$tmp"
 )
 
 # The pool can finish with a partial file or without creating one. Never
