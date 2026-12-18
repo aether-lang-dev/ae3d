@@ -1709,7 +1709,11 @@ rebuild(width: int, height: int) -> bool {
 // The scene textures' samplers remade at the LOD bias the render scale
 // asks for, and the sets that named the old ones let go.
 rebias() {
-    if vktexture.rebias(vktargets.lod_bias_for_scale()) { vkdesc.forget_all() }
+    // NVIDIA DLSS Programming Guide, mip-map bias: one mip finer than
+    // display density for reconstruction (-2 at half resolution).
+    bias = vktargets.lod_bias_for_scale()
+    if g_dlss_mode != 0 { bias = bias - 1.0 }
+    if vktexture.rebias(bias) { vkdesc.forget_all() }
 }
 
 // The presentation (vktargets.PRESENT_*, #1274): asked before the start, it
@@ -4880,7 +4884,7 @@ set_upscaler(mode: int, sharpness: float) {
     if g_upscaler == 0 { vktargets.upscale_release() }
 }
 upscaler() -> int { return g_upscaler }
-// How many of the spatial upscaler's two RGBA16F targets are alive (0 or 2).
+// How many of the spatial upscaler's two RGBA16F targets are alive (0 to 2).
 upscale_targets() -> int { return vktargets.upscale_count() }
 upscale_sharpness() -> float { return g_upscale_sharpness }
 
@@ -5060,7 +5064,7 @@ motion_blur_chain(source: int, sw: int, sh: int) -> int {
 // reads; 0 where the passes or their targets would not make (the composite
 // samples the scene bilinearly, as it always did).
 upscale_chain(source: int, sw: int, sh: int) -> int {
-    if g_easu_pass == null || !vktargets.upscale_ensure() { return 0 }
+    if g_easu_pass == null || !vktargets.upscale_ensure(0) { return 0 }
     fw = vktargets.width()
     fh = vktargets.height()
     begin_pass(vktargets.hdr_pass(), vktargets.upscale_framebuffer(0), fw, fh, 0)
@@ -5081,7 +5085,7 @@ upscale_chain(source: int, sw: int, sh: int) -> int {
 // second of the upscaler's frame-size targets: the texture, or 0 where the
 // pass or its target would not make.
 sharpen_into(source: int, sharpness: float) -> int {
-    if g_rcas_pass == null || !vktargets.upscale_ensure() { return 0 }
+    if g_rcas_pass == null || !vktargets.upscale_ensure(1) { return 0 }
     fw = vktargets.width()
     fh = vktargets.height()
     begin_pass(vktargets.hdr_pass(), vktargets.upscale_framebuffer(1), fw, fh, 0)
@@ -5288,6 +5292,12 @@ frame_end() -> bool {
             upscaled = run_dlss(source)
             if upscaled != 0 {
                 source = upscaled
+                // Reconstruct first, then sharpen once in display space.
+                // Native DLAA never needs the spatial reconstruction pass.
+                if vktargets.scaled() && g_upscale_sharpness > 0.0 {
+                    detail = sharpen_into(source, g_upscale_sharpness)
+                    if detail > 0 { source = detail }
+                }
                 source_w = vktargets.width()
                 source_h = vktargets.height()
             }
@@ -5521,6 +5531,8 @@ set_dlss(mode: int) -> int {
             set_render_scale(g_dlss_restore_scale)
             vk.vkDeviceWaitIdle(vkdevice.device())
             vktargets.dlss_output_destroy()
+            if g_upscaler == 0 && g_taa_sharpness <= 0.0 { vktargets.upscale_release() }
+            if !g_needs_resize { rebias() }
         }
         return 0
     }
@@ -5551,6 +5563,8 @@ set_dlss(mode: int) -> int {
         set_render_scale(g_dlss_restore_scale)
         return 0
     }
+    // A switch at the current resolution will not run the resize hooks.
+    if !g_needs_resize { rebias() }
     g_dlss_reset = true
     return mode
 }
@@ -5646,25 +5660,6 @@ run_dlss(source: int) -> int {
     if g_dlss_mode == 0 || output == 0 || velocity == 0 || vktargets.camdepth_view() == null { return 0 }
     if !vktexture.valid(source) || !g_dlss_camera_set || !g_depth_resolved { return 0 }
     commands = commands_now()
-    if vktargets.dlss_output_fresh() {
-        // The output starts in no layout; it is kept shader-readable between
-        // frames, and DLSS moves it to what it writes through and back.
-        b = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
-        b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
-        b.oldLayout = vk.IMAGE_LAYOUT_UNDEFINED
-        b.newLayout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
-        b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
-        b.image = vktexture.image_of(output)
-        b.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
-        b.subresourceRange.levelCount = 1
-        b.subresourceRange.layerCount = 1
-        b.dstAccessMask = vk.ACCESS_SHADER_READ_BIT
-        vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                0, 0, null, 0, null, 1, b as ptr)
-        free(b as ptr)
-        vktargets.set_dlss_output_fresh(false)
-    }
     frame = g_dlss_frame
     g_dlss_frame = g_dlss_frame + 1
     if ae3d_dlss_begin_frame(frame) != 1 || ae3d_dlss_set_constants(g_dlss_camera) != 1 {
@@ -5680,13 +5675,46 @@ run_dlss(source: int) -> int {
                vktargets.velocity_format(), vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
     dlss_image(2, vktexture.image_of(source), vktexture.memory_of(source), vktexture.view(source), read, rw, rh,
                vktargets.scene_format(), vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
-    dlss_image(3, vktexture.image_of(output), vktexture.memory_of(output), vktexture.view(output), read,
+    dlss_image(3, vktexture.image_of(output), vktexture.memory_of(output), vktexture.view(output), vk.IMAGE_LAYOUT_GENERAL,
                vktargets.width(), vktargets.height(), vktargets.scene_format(),
                vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT |
                vk.IMAGE_USAGE_TRANSFER_DST_BIT)
+    // Consecutive NGX evaluations fill the same internal scratch buffers.
+    // Their handles are private. Order only transfer writes on this queue.
+    transfers = VkMemoryBarrier { sType: vk.STRUCTURE_TYPE_MEMORY_BARRIER, pNext: null, srcAccessMask: vk.ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: vk.ACCESS_TRANSFER_WRITE_BIT }
+    // NGX can clear the target before dispatching its compute shader.
+    // Keep it in GENERAL for both operations, then publish both writes
+    // to the composite. No queue idle or temporary heap allocation.
+    b = VkImageMemoryBarrier {}
+    b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    b.oldLayout = read
+    b.newLayout = vk.IMAGE_LAYOUT_GENERAL
+    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.image = vktexture.image_of(output)
+    b.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    b.subresourceRange.levelCount = 1
+    b.subresourceRange.layerCount = 1
+    b.srcAccessMask = vk.ACCESS_SHADER_READ_BIT
+    if vktargets.dlss_output_fresh() {
+        b.oldLayout = vk.IMAGE_LAYOUT_UNDEFINED
+        b.srcAccessMask = 0
+        vktargets.set_dlss_output_fresh(false)
+    }
+    b.dstAccessMask = vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT
+    stages = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT,
+                            stages, 0, 1, (&transfers) as ptr, 0, null, 1, (&b) as ptr)
     tagged = ae3d_dlss_tag(g_dlss_images, g_dlss_images + DLSS_IMAGE_BYTES, g_dlss_images + 2 * DLSS_IMAGE_BYTES,
                            g_dlss_images + 3 * DLSS_IMAGE_BYTES, commands) == 1
-    if !tagged || ae3d_dlss_evaluate(commands) != 1 {
+    evaluated = tagged && ae3d_dlss_evaluate(commands) == 1
+    b.oldLayout = vk.IMAGE_LAYOUT_GENERAL
+    b.newLayout = read
+    b.srcAccessMask = vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT
+    b.dstAccessMask = vk.ACCESS_SHADER_READ_BIT
+    vk.vkCmdPipelineBarrier(commands, stages, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            0, 0, null, 0, null, 1, (&b) as ptr)
+    if !evaluated {
         return reject_dlss_frame()
     }
     g_bound_pipeline = null

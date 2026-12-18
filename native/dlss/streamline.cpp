@@ -195,6 +195,9 @@ static void fill_options(sl::DLSSOptions &options, int mode, unsigned out_w, uns
        weighs it by its own exposure, which it measures. */
     options.colorBuffersHDR = sl::Boolean::eTrue;
     options.useAutoExposure = sl::Boolean::eTrue;
+    // The 310.9 performance default expects GENERAL on first use of two
+    // private NGX images. K uses a clean initialization path on Vulkan.
+    options.performancePreset = sl::DLSSPreset::ePresetK;
 }
 
 extern "C" int ae3d_dlss_optimal(int mode, unsigned out_w, unsigned out_h, unsigned *render_w, unsigned *render_h) {
@@ -304,11 +307,13 @@ extern "C" int ae3d_dlss_tag(const ae3d_dlss_image *depth, const ae3d_dlss_image
     render_extent.height = colour_in->height;
     out_extent.width = colour_out->width;
     out_extent.height = colour_out->height;
+    // Both colour targets stay allocated through presentation. Tagging
+    // the input as volatile makes Streamline clone it before evaluation.
     sl::ResourceTag tags[4] = {
         sl::ResourceTag(&res[0], sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &render_extent),
         sl::ResourceTag(&res[1], sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &render_extent),
-        sl::ResourceTag(&res[2], sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, &render_extent),
-        sl::ResourceTag(&res[3], sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow, &out_extent),
+        sl::ResourceTag(&res[2], sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent, &render_extent),
+        sl::ResourceTag(&res[3], sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, &out_extent),
     };
     result = p_slSetTagForFrame(*g_frame, g_viewport, tags, 4, (sl::CommandBuffer *)command_buffer);
     if (result != sl::Result::eOk) { fail("slSetTagForFrame failed", result); return 0; }

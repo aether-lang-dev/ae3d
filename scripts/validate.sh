@@ -6,7 +6,7 @@
 #
 # Each example is rebuilt first (an old binary would validate old code) and
 # runs hidden for AE3D_VALIDATE_FRAMES frames (default 40) on Vulkan with the
-# layer on. Prints each scene's error count, the first few distinct VUIDs of
+# layer on. Prints each scene's diagnostic line count, the first few diagnostics of
 # any that has errors, and exits non-zero if any scene had one. It needs the
 # Vulkan SDK's layer: VK_LAYER_PATH pointing at it where the loader does not
 # find it itself (on Windows, the SDK's Bin directory). AE3D_VALIDATE_SYNC=1
@@ -15,8 +15,10 @@
 set -uo pipefail
 
 frames="${AE3D_VALIDATE_FRAMES:-40}"
-enables=""
-[ "${AE3D_VALIDATE_SYNC:-0}" = 1 ] && enables="VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+. scripts/validation_layer.sh
+if [ "${AE3D_VALIDATE_SYNC:-0}" = 1 ]; then
+    export $SYNC_VALIDATION
+fi
 scenes=("$@")
 if [ "${#scenes[@]}" -eq 0 ]; then
     for f in examples/*.ae; do scenes+=("$(basename "$f" .ae)"); done
@@ -31,17 +33,25 @@ for scene in "${scenes[@]}"; do
     fi
     bin="./build/$scene"
     [ -x "$bin" ] || bin="$bin.exe"
-    out="$(VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES="$enables" AE3D_API=vulkan AE3D_HIDDEN=1 \
+    out="$(VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation AE3D_API=vulkan AE3D_HIDDEN=1 \
            AE3D_FRAMES="$frames" timeout 180 "$bin" 2>&1)"
-    if ! printf '%s\n' "$out" | grep -q '^ae3d: Vulkan on'; then
-        printf '%-24s did not start on Vulkan\n' "$scene"
-        continue
-    fi
-    errors="$(printf '%s\n' "$out" | grep -c 'Validation Error' || true)"
-    printf '%-24s %s\n' "$scene" "$errors"
-    if [ "$errors" != 0 ]; then
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        printf '%-24s exited %s\n' "$scene" "$status"
+        tail -10 <<< "$out"
         failed=1
-        printf '%s\n' "$out" | grep -o 'VUID-[A-Za-z0-9_-]*\|SYNC-HAZARD-[A-Z_-]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/    /'
+    elif ! grep -q '^ae3d: Vulkan on' <<< "$out"; then
+        printf '%-24s did not start on Vulkan\n' "$scene"
+        failed=1
+    elif ! grep -Fq 'Insert instance layer "VK_LAYER_KHRONOS_validation"' <<< "$out"; then
+        printf '%-24s validation layer missing\n' "$scene"
+        failed=1
+    fi
+    diagnostics="$(validation_messages <<< "$out")"
+    printf '%-24s %s\n' "$scene" "$(grep -c . <<< "$diagnostics")"
+    if [ -n "$diagnostics" ]; then
+        failed=1
+        sed -n '1,10s/^/    /p' <<< "$diagnostics"
     fi
 done
 exit "$failed"

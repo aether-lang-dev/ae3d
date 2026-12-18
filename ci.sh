@@ -1204,26 +1204,7 @@ fi
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
-# Synchronization validation, by the name the installed layer reads: layers
-# of 1.4.341 on take VK_LAYER_VALIDATE_SYNC=1 and warn, once a suite, that
-# VK_LAYER_ENABLES is deprecated; older ones know only VK_LAYER_ENABLES. The
-# layer's manifest says which it is; where none is found, both names.
-sync_layer_version() {
-    for manifest in /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json \
-                    /usr/local/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json \
-                    /etc/vulkan/explicit_layer.d/VkLayer_khronos_validation.json; do
-        [ -f "$manifest" ] || continue
-        sed -n 's/.*"api_version" *: *"\([0-9.]*\)".*/\1/p' "$manifest" | head -1
-        return
-    done
-}
-SYNC_OLD="VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
-SYNC_NEW="VK_LAYER_VALIDATE_SYNC=1"
-case "$(sync_layer_version)" in
-    "") SYNC_VALIDATION="$SYNC_OLD $SYNC_NEW" ;;
-    1.[0-3].*|1.4.[0-9]|1.4.[0-9][0-9]|1.4.[0-2][0-9][0-9]|1.4.3[0-3][0-9]|1.4.340) SYNC_VALIDATION="$SYNC_OLD" ;;
-    *) SYNC_VALIDATION="$SYNC_NEW" ;;
-esac
+. scripts/validation_layer.sh
 # The suites that read frames back, run again with the Khronos layer and its
 # synchronization validation on: a frame copied out while the pass that wrote
 # it was still writing, or overwritten while the copy was still reading it,
@@ -1255,17 +1236,17 @@ for name in $(validation_targets "$SUITES"); do
               AE3D_BACKENDS="$layer_backends" VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
               AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$name" 2>&1)"
     layered_status=$?
-    if ! printf '%s' "$output" | grep -q 'Insert instance layer "VK_LAYER_KHRONOS_validation"'; then
+    if [ "$layered_status" -eq 0 ] && ! grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' <<< "$output" >/dev/null; then
         skip "$name under the layer" "the Khronos validation layer is not installed"
         continue
     fi
-    errors="$(printf '%s\n' "$output" | grep -c 'Validation Error' || true)"
+    diagnostics="$(validation_messages <<< "$output")"
     if [ "$layered_status" -ne 0 ]; then
         fail "$name under the layer$(died_on "$layered_status")"
         printf '%s\n' "$output" | grep -v '^\[Vulkan Loader\]' | sed 's/^/        /' | tail -10
-    elif [ "$errors" != 0 ]; then
-        fail "$name under the layer ($errors validation errors)"
-        printf '%s\n' "$output" | grep -o 'VUID-[A-Za-z0-9_-]*\|SYNC-HAZARD-[A-Z_-]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/        /'
+    elif [ -n "$diagnostics" ]; then
+        fail "$name under the layer (validation warnings or errors)"
+        sed -n '1,10s/^/        /p' <<< "$diagnostics"
     elif printf '%s' "$output" | grep -q "all checks passed"; then
         pass "$name under the layer"
     else

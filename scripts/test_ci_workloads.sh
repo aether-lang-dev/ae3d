@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
+    rm -f "$tmp/VkLayer_khronos_validation.json"
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
@@ -18,6 +19,23 @@ cleanup() {
     rmdir "$tmp/.github/workflows" "$tmp/.github" "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
+# A callback can emit just a VUID. Also catch performance and SDK warnings.
+(
+    export VK_LAYER_PATH="$tmp"
+    for version in 1.3.275 1.4.340 1.4.341 1.4.370; do
+        printf '{"api_version": "%s"}\n' "$version" > "$tmp/VkLayer_khronos_validation.json"
+        . scripts/validation_layer.sh
+        case "$version" in
+            1.3.275|1.4.340) [ "$SYNC_VALIDATION" = "$SYNC_OLD" ] ;;
+            *) [ "$SYNC_VALIDATION" = "$SYNC_NEW" ] ;;
+        esac
+    done
+    for message in 'Validation Error' 'Validation Warning' 'Validation Performance Warning' \
+        '[streamline][warn]' '[streamline][error]' 'VUID-VkImageMemoryBarrier-oldLayout-01197' 'SYNC-HAZARD-WRITE-AFTER-WRITE'; do
+        [ "$(validation_messages <<< "$message")" = "$message" ]
+    done
+    [ -z "$(validation_messages <<< 'Insert instance layer "VK_LAYER_KHRONOS_validation"')" ]
+)
 mkdir "$tmp/tests"
 mkdir -p "$tmp/.github/workflows"
 
