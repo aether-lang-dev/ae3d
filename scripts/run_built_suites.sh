@@ -3,7 +3,7 @@
 # every executable (1,677 s of builds, then 259 s of runs on macos-5,
 # run 49954678274). Run ready suites without waiting for an earlier slow build. Keep a single
 # foreground runner, and leave timing-sensitive suites until the pool drains.
-# The leak pass still runs separately, after all ordinary results are in.
+# The isolated knockdown sweep can start its leak worker during its ordinary run.
 build_pid=""
 run_order="$SUITES"
 deferred=""

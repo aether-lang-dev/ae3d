@@ -107,6 +107,32 @@ excluded from local hits. A miss or a surface outside the configured
 range keeps the existing probe or sky reflection. Disabling GI also
 disables local reflections.
 
+## Fox Trail
+
+[Scene source](../examples/gltf_crowd.ae) | [Forest geometry](../examples/lib/foxtrail/module.ae) | [10-second tracking shot](images/fox-trail.webp)
+
+```bash
+./build.sh examples/gltf_crowd.ae
+AE3D_API=vulkan AE3D_TRAIL=1 AE3D_RAYS=1 ./build/gltf_crowd
+```
+
+The camera tracks one animated fox at eye level. Use **WASD** and the
+right mouse button to explore the forest. Press **F** to resume tracking.
+The snowfield rises into ridges behind the trees. Instanced branches
+and snow caps share geometry across 560 firs. A GPU emitter simulates
+the flakes. On a device with Vulkan ray queries, watch the shadow
+follow the fox's feet through each pose.
+
+For a crowd comparison, leave out `AE3D_TRAIL` and set `AE3D_CROWD=300`.
+Add `AE3D_PERF=1` to report how often the renderer needed shadow maps.
+
+The [Khronos Fox sample](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Fox)
+uses PixelMannen's [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
+model. Tomkranis rigged and animated it. Asobo Studio and scurest converted
+it to glTF. The rig, animation and conversion are licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The clip renders
+the walk animation in AE3D with a new landscape, lighting and camera.
+
 ## Material studio
 
 ```bash
@@ -169,6 +195,24 @@ The fire lights a ring of irregular stones. Watch the sparks change color
 as they cool, then try `AE3D_CAMP_HOUR=20` to see the fire after dark.
 
 ## Street life and open world
+
+[![A walk past pedestrians and warm street lamps reflected on wet asphalt](images/wet-street.webp)](images/wet-street.webp)
+
+**Wet Street** follows the pavement at 1.6 metres per second. Look across
+the kerb as the camera passes the lamps. Their reflections stretch over
+the puddles and break up on rougher patches. [Open the six-second walk](images/wet-street.webp)
+or run [Street Life](../examples/street_life.ae) with the same camera.
+
+```bash
+./build.sh examples/street_life.ae
+AE3D_API=vulkan AE3D_WIDTH=1920 AE3D_HEIGHT=1080 AE3D_TICK=30 \
+AE3D_AWAY=1 AE3D_PEOPLE=6 AE3D_WET=1 AE3D_WALK_CAMERA=1.6 ./build/street_life
+```
+
+Omit `AE3D_WALK_CAMERA` to take control. Set `AE3D_SSR=0` to compare
+the same route without screen-space reflections.
+
+### Changing the hour and the scale
 
 ```bash
 ./build.sh examples/street_life.ae

@@ -6,9 +6,10 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
-    rm -f "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
+    rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae"
+    rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
     rmdir "$tmp/tests" "$tmp"
@@ -61,14 +62,28 @@ awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
+# The pinned compiler cannot use shader vector declarations or trailing
+# quotes across the package boundary. Keep working imports on the library
+# and try the library again automatically with the next compiler.
+awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/pinned"
+grep -Fxq "tests/test_gpu_ssao.ae shader-source 0" "$tmp/pinned"
+grep -Fxq "tests/test_world_text.ae shader-source 1" "$tmp/pinned"
+grep -Fxq "tests/test_vk_stages.ae shader-source 0" "$tmp/pinned"
+grep -Fxq "tests/test_gpu_fxaa.ae library 0" "$tmp/pinned"
+grep -Fxq "tests/test_gpu_ssao.ae library 0" "$tmp/whole"
+sed 's/ shader-source / library /' "$tmp/pinned" | diff -u "$tmp/whole" -
+
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
-for suite in crawl fall_heap writhe; do
+for suite in crawl fall_heap writhe car_over_body springs; do
     grep -Fxq "tests/test_$suite.ae library 1" "$tmp/whole"
 done
-# The physics suite reads raw body IDs through its own dynamics import.
-# A library consumer would look them up in a separate world.
-grep -Fxq "tests/test_physics.ae dependency 0" "$tmp/whole"
+# These consumers must stay eligible for the shared engine package.
+for suite in humanoid anim_pipeline morph characters_avoid persist; do
+    grep -Fxq "tests/test_$suite.ae library 0" "$tmp/whole"
+done
+# Simulation positions and standalone mesh hulls stay in the engine's world.
+grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 # Handover also times its own consumer code.
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
@@ -134,6 +149,40 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     . scripts/run_built_suites.sh
     test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae heavy.ae)"
+)
+
+# A single worker, a normal tier or a windowed run keeps the serial path.
+# Join the isolated worker before reading even a failing heap report.
+(
+    . scripts/leak_workers.sh
+    . scripts/read_leak_report.sh
+    TIER=leaks
+    leak_dir="$tmp"
+    JOBS=1
+    AE3D_CI_GPU=0
+    start_early_leak test_knockdowns
+    JOBS=3
+    AE3D_CI_GPU=1 start_early_leak test_knockdowns
+    TIER=suites start_early_leak test_knockdowns
+    leak_dir="" start_early_leak test_knockdowns
+    start_early_leak test_other
+    test -z "$early_leak_pid"
+    in_pool() { echo "$JOBS $*" >>"$tmp/early-results"; }
+    run_leak_pool test_a test_b
+    leak_one() {
+        echo "$1" >>"$tmp/$1.out"
+        echo "1 leak for 80 total leaked bytes" >>"$tmp/$1.out"
+        return 1
+    }
+    start_early_leak test_knockdowns
+    test -n "$early_leak_pid"
+    start_early_leak test_knockdowns
+    run_leak_pool test_a test_knockdowns test_b
+    test "$JOBS" = 3
+    test "$(cat "$tmp/early-results")" = "$(printf '%s\n' '3 leak_one test_a test_b' '2 leak_one test_a test_b')"
+    read_leak_report test_knockdowns
+    test "$report" = "1 leak for 80 total leaked bytes"
+    test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
 )
 
 # The pool can finish with a partial file or without creating one. Never

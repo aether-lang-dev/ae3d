@@ -113,7 +113,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
   damp tarmac between them dimmer and blurred by a cone over the distance
-  the ray travelled. Four pairs of opposite taps rotate together, so the
+  the ray travelled. On wet roads the contribution fades over the last
+  40 metres of a 55 metre search. The growing steps reach a metre after
+  15 metres, where they begin to miss the edges of distant buildings.
+  The march stops after 51 steps. A uniform finish keeps all 64 steps.
+  Four pairs of opposite taps rotate together, so the
   sample centre stays at the hit even on a smooth brightness gradient.
   Each pair covers one quarter of the disc area. A cone wider
   than eight pixels takes its taps from a quarter-size copy of the frame,
@@ -2879,6 +2883,74 @@ both, the shadow mesh is drawn. `test_instance_lod` checks on both renderers
 that a shadow mesh a tenth of the copies' size shrinks their shadows to
 under a third and leaves the copies as they were drawn; `test_depth_proxy`
 holds the proxy.
+
+### A time target for animated ray geometry
+
+```aether
+engine.set_ray_skinned(e, 32)
+engine.set_refit_target(e, 0.35)
+```
+
+The first call caps the number of skinned figures. The second sets a
+soft GPU target in milliseconds for posing and building or refitting
+their acceleration structures. It leaves the rest of the frame outside
+the measurement, including the top-level build and lighting.
+
+Read `engine.refit_ms(e)` for the last completed sample and
+`engine.refit_budget(e)` for the current figure allowance. The renderer
+collects timestamps after the frame fence, so the result lags the camera.
+An overrun reduces the allowance in proportion to measured cost. When
+the allowance is full and the sample leaves room for another figure,
+the next selection may grow by one. The nearest figures win, with draw
+order breaking ties. A positive budget keeps at least one figure to
+measure. Other figures still cast into the maps. The target cannot
+guarantee a frame time.
+
+Both limits can be set before startup. To override them at launch use
+`AE3D_RAY_SKINNED=32` and `AE3D_REFIT_US=350` (the latter in microseconds).
+Set the target to zero to restore the fixed count. This is the default.
+Without usable GPU timestamps the renderer also keeps the fixed count.
+Set `AE3D_GPU_TIMESTAMPS=0` before Vulkan startup to disable GPU timestamps
+for the entire device, including the profiler.
+
+To compare the two modes on a Vulkan device with ray queries, build
+`benchmarks/bench_skin.ae` and run it with `AE3D_BENCH_REFIT_US=170`.
+The benchmark alternates a fixed eight figures with a 170 microsecond
+target. Each block discards 16 warmup frames, then measures the whole
+ray stage and counts the figures updated per frame. Adaptive blocks
+also report the narrower refit interval. The camera always draws all
+eight animated grids. Use an even `AE3D_BENCH_BLOCKS` for paired trials.
+
+### Simpler geometry for ray shadows
+
+A Vulkan model can use a separate mesh for shadow, occlusion and diffuse
+probe rays. The camera and raster shadow maps keep their own geometry.
+Choose a cell size in model units and check the silhouette in motion.
+
+```aether
+proxy = geometry.mesh_decimate(core.model_mesh(figure), 0.03)
+core.model_set_ray_mesh(figure, proxy)
+```
+
+The model owns the proxy. Give it a separate mesh and pass `null` to
+restore full detail. Cloning the model also copies its proxy. Static
+copies share the proxy through their instance transforms. A skinned
+proxy uses the same joint indices and palette as the original and
+refits each frame the figure is selected. It consumes one slot in the
+existing skinned figure budget. Models outside the budget still cast
+into the shadow maps.
+
+Use an opaque, single-material mesh. Material groups, cutouts, morphs,
+an incompatible skin or a static mesh visible in ray reflections keep
+the original geometry. The full mesh stays resident for these cases.
+A custom proxy costs extra GPU memory. The original mesh's vertex
+readback is unavailable while the ray pass poses only its proxy.
+
+Run `AE3D_BENCH_RAY_PROXY=1 ./build/bench_skin` to compare the GPU rays
+stage in alternating order. The camera draws the same 512 by 512 grid
+in both cases. The proxy reduces the refit to a 128 by 128 grid driven
+by the same 96 bones. This measures a synthetic grid, and the benefit
+depends on how much of the scene's ray work goes into refits.
 
 ### How long a texture is held
 

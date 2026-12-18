@@ -24,6 +24,10 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 **[Night Line](examples/night_line.ae)** follows the last train through North Quay. [Pause the scene](docs/gallery.md#night-line) to compare glowing signs and reflections on polished stone.
 
+[![A low tracking shot follows a fox through fresh snow beneath fir trees](docs/images/fox-trail.webp)](docs/gallery.md#fox-trail)
+
+**[Fox Trail](examples/gltf_crowd.ae)** follows a single glTF walk cycle through a forest of instanced firs. [Take the camera off the trail](docs/gallery.md#fox-trail) to watch the snow fall, then press **F** to catch up.
+
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |
 | [![A moving light crosses chrome, lacquer and copper samples](docs/images/studio.gif)](docs/images/studio.gif) | [![An orbiting camera reveals light bending around an accretion disc](docs/images/black-hole-orbit.gif)](docs/images/black-hole-orbit.gif) |
@@ -32,7 +36,7 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 | [![Embers rise between a stone fire ring and two distant mountain ridges](docs/images/campfire.gif)](docs/images/campfire.gif) | [![Refracted sunlight on rippled sand beneath the waves](docs/images/caustics-vulkan.png)](docs/images/caustics-vulkan.png) |
 | Sparks cool from yellow to red as they rise. The flame lights the stones and distorts the air above the logs. | Follow the bands of light across the seabed as waves pass overhead. Set `AE3D_VIEW=1` to look down through the surface. |
 
-[Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
+[Walk the wet street at sunset](docs/gallery.md#street-life-and-open-world) · [Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
 
 The studio and black hole clips loop forward and back. The studio uses [Aerodynamics Workshop](https://polyhaven.com/a/aerodynamics_workshop) at 4K in the clip and 1K in the example. Set `AE3D_ENV` to load your own HDR or EXR panorama.
 

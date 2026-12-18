@@ -97,6 +97,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, set_binds, sample_count,
     set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
+    set_refit_target, refit_budget, refit_ms, refit_begin, refit_end, refit_limit,
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
@@ -139,15 +140,18 @@ const PRESENT_IMAGES = 16
 // structure, 10 the cascades, 11 grass (its placing and
 // its blades' draws, #1275), 12 volumetric fog, 13 the program's screen
 // pass, 14 the composite (the tone curve and the colour grade), 15 the
-// rest of post (the reflection, the temporal pass or DLSS, the upscaler,
-// depth of field, the bloom, the hooks), 16 lamp faces, 17 lighting setup. The leaves -- 3 to 17
+// rest of post (the temporal pass or DLSS, the upscaler,
+// depth of field, the bloom, the hooks), 16 lamp faces, 17 lighting setup, 18 SSR. The leaves -- 3 to 18
 // -- add up to the frame. The stamps in order: the frame's start, the
 // sorts done, the grass placed, the structure built, cascades done, lamps done, lighting ready;
 // the camera depth, the opaque draws, the grass's, the sky, the occlusion,
-// the transparent draws done; the fog's start and end, the screen pass's,
+// the transparent draws done, SSR start and end, the fog's start and end, the screen pass's,
 // the composite's, and post's end.
-const STAMPS = 20
-const STAGES = 18
+const STAMPS = 22
+// Optional nested interval after the ordinary stage queries in each slot.
+// Its two markers are written only when the application requests a budget.
+const QUERIES = STAMPS + 2
+const STAGES = 19
 // The stamps by name.
 const STAMP_SORTED = 1
 const STAMP_GRASS_PLACED = 2
@@ -161,13 +165,15 @@ const STAMP_GRASS_DRAWN = 9
 const STAMP_SKY = 10
 const STAMP_OCCLUSION = 11
 const STAMP_SCENE = 12
-const STAMP_FOG_START = 13
-const STAMP_FOG_END = 14
-const STAMP_SCREEN_START = 15
-const STAMP_SCREEN_END = 16
-const STAMP_COMPOSITE_START = 17
-const STAMP_COMPOSITE_END = 18
-const STAMP_POST = 19
+const STAMP_SSR_START = 13
+const STAMP_SSR_END = 14
+const STAMP_FOG_START = 15
+const STAMP_FOG_END = 16
+const STAMP_SCREEN_START = 17
+const STAMP_SCREEN_END = 18
+const STAMP_COMPOSITE_START = 19
+const STAMP_COMPOSITE_END = 20
+const STAMP_POST = 21
 // When in the frame's end a hook records: what measures the scene, then
 // what draws over it, then what reads the finished picture.
 const STAGE_MEASURE = 0
@@ -223,12 +229,17 @@ var g_begun: ptr = null            // int[FRAMES]
 var g_sent: ptr = null             // int[FRAMES]
 var g_fence_stuck = false          // a fence wait ran out: no more are tried
 var g_stamp_next = 0
+var g_refit_target = 0.0
+var g_refit_ms = 0.0
+var g_refit_cap = 0
+var g_refit_counts: ptr = null
+var g_refit_limits: ptr = null
 var g_pass_ms: ptr = null          // float[STAGES], one submission for the profiler
 var g_view_ms: ptr = null          // views awaiting their main submission
 var g_complete_ms: ptr = null      // last complete frame for the HUD, agent and AE3D_PERF
 var g_view_count = 0
 var g_complete_views = 0
-var g_ticks: ptr = null            // long[STAMPS]
+var g_ticks: ptr = null            // long[QUERIES]
 var g_stamp_frames: ptr = null     // int[FRAMES]: the profiler's frame each slot's stamps are of
 var g_stage_sections: ptr = null   // int[STAGES]: the profiler's sections, made when it is first on
 
@@ -611,7 +622,9 @@ scratch() {
     g_pass_ms = calloc(STAGES, 8)
     g_view_ms = calloc(STAGES, 8)
     g_complete_ms = calloc(STAGES, 8)
-    g_ticks = calloc(STAMPS, 8)
+    g_ticks = calloc(QUERIES, 8)
+    g_refit_counts = calloc(FRAMES, 4)
+    g_refit_limits = calloc(FRAMES, 4)
     g_stamp_frames = calloc(FRAMES, 4)
     g_scene_clear = calloc(4, 4)
     g_dlss_camera = calloc(1, DLSS_CAMERA_BYTES)
@@ -826,7 +839,7 @@ offscreen_height() -> int {
 stamp() {
     if g_timestamps == null || g_stamp_next >= STAMPS { return }
     vk.vkCmdWriteTimestamp(commands_now(), vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamps,
-                           g_frame * STAMPS + g_stamp_next)
+                           g_frame * QUERIES + g_stamp_next)
     g_stamp_next = g_stamp_next + 1
 }
 
@@ -857,6 +870,56 @@ mark_grass_placed() {
     stamp_through(STAMP_GRASS_PLACED)
 }
 
+// Keep one figure for feedback while a positive hard budget is active.
+// Decrease in proportion to observed cost. Grow one at a time only when
+// the previous selection filled its allowance and another figure fits.
+refit_limit(limit: int, count: int, elapsed: float, target: float) -> int {
+    if target <= 0.0 || count <= 0 || elapsed <= 0.0 || limit <= 0 { return limit }
+    if elapsed > target {
+        fit = ((count as float) * target / elapsed) as int
+        if fit < 1 { return 1 }
+        if fit < limit { return fit }
+    } else if count == limit && elapsed * ((count + 1) as float) <= target * (count as float) {
+        return limit + 1
+    }
+    return limit
+}
+
+set_refit_target(ms: float) {
+    g_refit_target = ms
+    g_refit_ms = 0.0
+    g_refit_cap = 0
+    if g_refit_counts != null {
+        i = 0
+        while i < FRAMES {
+            (g_refit_counts as int[])[i] = 0
+            i = i + 1
+        }
+    }
+}
+
+refit_ms() -> float { return g_refit_ms }
+
+refit_budget(maximum: int) -> int {
+    if g_refit_target <= 0.0 || g_timestamps == null { return maximum }
+    if g_refit_cap <= 0 || g_refit_cap > maximum { g_refit_cap = maximum }
+    return g_refit_cap
+}
+
+refit_begin() {
+    if g_refit_target <= 0.0 || g_timestamps == null || g_view_frame { return }
+    vk.vkCmdWriteTimestamp(commands_now(), vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamps,
+                           g_frame * QUERIES + STAMPS)
+}
+
+refit_end(count: int) {
+    if g_refit_target <= 0.0 || g_timestamps == null || g_view_frame || count <= 0 { return }
+    vk.vkCmdWriteTimestamp(commands_now(), vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_timestamps,
+                           g_frame * QUERIES + STAMPS + 1)
+    (g_refit_counts as int[])[g_frame] = count
+    (g_refit_limits as int[])[g_frame] = g_refit_cap
+}
+
 mark_rays_built() {
     if !vkhost.recording() || vkhost.pass_open() { return }
     stamp_through(STAMP_RAYS)
@@ -872,11 +935,22 @@ collect_stamps() {
     kind = (g_stamped as int[])[g_frame]
     if kind == 0 { return }
     (g_stamped as int[])[g_frame] = 0
-    r = vk.vkGetQueryPoolResults(vkdevice.device(), g_timestamps, g_frame * STAMPS, STAMPS, STAMPS * 8, g_ticks, 8,
+    samples = STAMPS
+    count = (g_refit_counts as int[])[g_frame]
+    if count > 0 { samples = QUERIES }
+    r = vk.vkGetQueryPoolResults(vkdevice.device(), g_timestamps, g_frame * QUERIES, samples, samples * 8, g_ticks, 8,
                                  vk.QUERY_RESULT_64_BIT)
     if r != vk.SUCCESS {
         g_view_count = 0
         return
+    }
+    if count > 0 && kind == STAMP_MAIN && g_refit_target > 0.0 {
+        observed_cap = (g_refit_limits as int[])[g_frame]
+        g_refit_ms = span(STAMPS, STAMPS + 1)
+        // A second old sample can still be in flight after the cap changes.
+        if observed_cap == g_refit_cap {
+            g_refit_cap = refit_limit(observed_cap, count, g_refit_ms, g_refit_target)
+        }
     }
     ms = g_pass_ms as float[]
     ms[0] = span(0, STAMP_SHADOW)
@@ -897,7 +971,9 @@ collect_stamps() {
     ms[12] = span(STAMP_FOG_START, STAMP_FOG_END)
     ms[13] = span(STAMP_SCREEN_START, STAMP_SCREEN_END)
     ms[14] = span(STAMP_COMPOSITE_START, STAMP_COMPOSITE_END)
-    ms[15] = span(STAMP_SCENE, STAMP_FOG_START) + span(STAMP_FOG_END, STAMP_SCREEN_START) +
+    ms[18] = span(STAMP_SSR_START, STAMP_SSR_END)
+    ms[15] = span(STAMP_SCENE, STAMP_SSR_START) + span(STAMP_SSR_END, STAMP_FOG_START) +
+             span(STAMP_FOG_END, STAMP_SCREEN_START) +
              span(STAMP_SCREEN_END, STAMP_COMPOSITE_START) + span(STAMP_COMPOSITE_END, STAMP_POST)
     profile_stages()
     // Slots retire in submission order. Count the views preceding a main
@@ -962,6 +1038,7 @@ stage_name(stage: int) -> string {
     if stage == 15 { return "post_rest" }
     if stage == 16 { return "lamps" }
     if stage == 17 { return "lighting" }
+    if stage == 18 { return "ssr" }
     return "?"
 }
 
@@ -990,7 +1067,7 @@ max_texture_size() -> int { return vkdevice.max_image_2d() }
 
 // The frame's command buffers, its semaphores and fences, and the query
 // pool its stamps go into, where the graphics queue keeps time.
-create_commands() -> bool {
+create_commands(measure: bool) -> bool {
     d = vkdevice.device()
     alloc = calloc(1, sizeof(VkCommandBufferAllocateInfo)) as *VkCommandBufferAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
@@ -1022,13 +1099,14 @@ create_commands() -> bool {
         vkdevice.fail("could not create frame synchronisation objects")
         return false
     }
-    g_timestamps_usable = vkdevice.timestamps_usable()
+    set_refit_target(0.0)
+    g_timestamps_usable = measure && vkdevice.timestamps_usable()
     g_timestamp_ms = vkdevice.timestamp_period() / 1000000.0
     if g_timestamps_usable {
         pool = calloc(1, sizeof(VkQueryPoolCreateInfo)) as *VkQueryPoolCreateInfo
         pool.sType = vk.STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
         pool.queryType = vk.QUERY_TYPE_TIMESTAMP
-        pool.queryCount = FRAMES * STAMPS
+        pool.queryCount = FRAMES * QUERIES
         r = vk.vkCreateQueryPool(d, pool as ptr, null, g_cell)
         free(pool as ptr)
         // Not fatal: a frame without a timer still draws.
@@ -1136,7 +1214,7 @@ create_defaults() -> bool {
 // default texture and buffers, the pipelines; DLSS checked where it was
 // loaded. False, with the reason in the last error, when a part would not
 // make.
-start(width: int, height: int) -> bool {
+start(width: int, height: int, measure: bool = true) -> bool {
     if g_ready { return true }
     scratch()
     if vkdevice.device() == null {
@@ -1193,7 +1271,7 @@ start(width: int, height: int) -> bool {
     if !vktargets.create_frame(vkdevice.surface(), width, height) { return false }
     if !vktargets.create_passes() { return false }
     if !vktargets.create_framebuffers() { return false }
-    if !create_commands() { return false }
+    if !create_commands(measure) { return false }
     // The lamps' atlas is cleared through a one-off command buffer, so it is
     // made once there is a pool to take one from, and before any set is
     // written: every scene set names it.
@@ -1872,7 +1950,8 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
 
     g_stamp_next = 0
     if g_timestamps != null {
-        vk.vkCmdResetQueryPool(commands, g_timestamps, g_frame * STAMPS, STAMPS)
+        vk.vkCmdResetQueryPool(commands, g_timestamps, g_frame * QUERIES, QUERIES)
+        (g_refit_counts as int[])[g_frame] = 0
         stamp()
     }
     g_bound_pipeline = null
@@ -2025,6 +2104,24 @@ bind_pipeline(pipeline: @keep ptr) {
     }
 }
 
+// Direct, indirect and cluster-cut draws share the same scene pipelines.
+// Classify the original pipeline even when a hook supplies the bound one.
+bind_scene_pipeline(pipeline: @keep ptr, drawn: @keep ptr) {
+    // A static pipeline can invalidate dynamic state. Set the mode on
+    // every transition into a dynamic pipeline, then only when it changes.
+    if drawn != g_bound_pipeline {
+        g_cull_dynamic = vkpipes.uses_dynamic_cull(pipeline)
+        g_bound_cull = 0 - 1
+    }
+    bind_pipeline(drawn)
+    if g_cull_dynamic && g_bound_cull != g_cull {
+        mode = vk.CULL_MODE_NONE
+        if g_cull == 1 { mode = vk.CULL_MODE_BACK_BIT }
+        vk.vkCmdSetCullMode(commands_now(), mode as uint32)
+        g_bound_cull = g_cull
+    }
+}
+
 // A draw's set at its block's `offset` in the ring, with the frame slot's
 // camera and world sets after it: the three every scene pipeline's layout
 // starts with.
@@ -2154,19 +2251,7 @@ draw_batch(pipeline: @keep ptr, handle: int, texture: int, instances: int, insta
     set = set_now(tex)
     if set == null { return }
     drawn = with_hooks(pipeline)
-    // A static pipeline can invalidate dynamic state. Set the mode on
-    // every transition into a dynamic pipeline, then only when it changes.
-    if drawn != g_bound_pipeline {
-        g_cull_dynamic = vkpipes.uses_dynamic_cull(pipeline)
-        g_bound_cull = 0 - 1
-    }
-    bind_pipeline(drawn)
-    if g_cull_dynamic && g_bound_cull != g_cull {
-        mode = vk.CULL_MODE_NONE
-        if g_cull == 1 { mode = vk.CULL_MODE_BACK_BIT }
-        vk.vkCmdSetCullMode(commands_now(), mode as uint32)
-        g_bound_cull = g_cull
-    }
+    bind_scene_pipeline(pipeline, drawn)
     // The set is bound every draw because its dynamic offset moves every
     // draw; what is counted is the material behind it changing.
     if material_moved(tex) { g_set_binds = g_set_binds + 1 }
@@ -2715,7 +2800,7 @@ draw_indirect(handle: int, texture: int, instances: @keep ptr, draws: ptr, offse
     set = set_now(tex)
     if set == null { return }
     drawn = with_hooks(pipeline)
-    bind_pipeline(drawn)
+    bind_scene_pipeline(pipeline, drawn)
     bind_set(set, at)
     bind_hook_set(drawn)
     if !crowd_bound(pipeline) { return }
@@ -2750,7 +2835,7 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
     cut_pipeline = pipeline_for(handle, false)
     if cut_pipeline == null { return }
     drawn = with_hooks(cut_pipeline)
-    bind_pipeline(drawn)
+    bind_scene_pipeline(cut_pipeline, drawn)
     if material_moved(tex) { g_set_binds = g_set_binds + 1 }
     bind_set(set, offset)
     bind_hook_set(drawn)
@@ -5126,6 +5211,7 @@ frame_end() -> bool {
         // bloom it does picks up the mirrored lamps as well.
         ssr_now = g_ssr_enabled && !g_light_only && !g_capture_bypass && g_ssr_pass != null && vktargets.ssr_framebuffer() != null &&
                   vktargets.camdepth_framebuffer() != null && vktargets.ssr_reflect_texture() > 0 && g_bloom_down_pass != null
+        stamp_through(STAMP_SSR_START)
         if ssr_now {
             // The scene at half its size and a quarter, for the
             // reflection's wide cones (the bloom's plain downsample).
@@ -5163,6 +5249,7 @@ frame_end() -> bool {
             vk.vkCmdEndRenderPass(commands)
             vkhost.set_pass_open(false)
         }
+        stamp_through(STAMP_SSR_END)
         source = vktargets.post_texture()
         if ssr_now { source = vktargets.ssr_reflect_texture() }
         source_w = rw
