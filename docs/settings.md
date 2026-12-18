@@ -137,7 +137,21 @@ rebound with the pad's binding kept; a directory that cannot be made.
 `examples/options_menu.ae` opens with Escape or `AE3D_OPTIONS_OPEN=1`.
 The video page stores a preset, render scale, lamp budgets, shadow mode,
 MSAA, cascade size, anisotropy, indirect light, occlusion, bloom, temporal
-AA and frame cap. MSAA and cascade size take effect at the next start.
+AA, frame cap, upscaling and spatial sharpening. MSAA and cascade size
+take effect at the next start.
+
+Meridian opens the graphics panel with **F2**. Use the arrow keys or
+scroll and click to change a setting. **Escape** saves and closes the
+panel. Meridian keeps a separate `ae3d-meridian` settings file. A first
+run keeps the scene defaults until you change a setting.
+
+For a spatial comparison, choose 75% render scale, then alternate
+Bilinear and Spatial. Sharpening applies only to Spatial. On a Vulkan
+build with Streamline, select DLSS Performance, Balanced, Quality or
+DLAA and restart to load the runtime. Once loaded you can switch
+between modes live. The status shows the active scale and whether DLSS
+is inactive. A saved preference can outlive a GPU or driver change.
+
 Allowing a scene effect leaves its actual use up to the scene. Reset
 preserves the selected preset and clears the overrides in one update.
 The store also keeps three volumes, mouse sensitivity and a key binding.
