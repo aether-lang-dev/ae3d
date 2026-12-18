@@ -3136,6 +3136,20 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the nearest
   `n` (at most ten), for a scene of many small lamps whose faces cost more
   than their shadows give.
+- **Caster visibility.** Both renderers visit each caster once per lamp
+  when validating the six cached faces. One range test and three pairs of
+  plane tests produce a six-bit mask. A caster on a seam can cover more
+  than one face. Each face still hashes its static casters in draw order.
+- **Atlas work.** Call `engine.lamp_shadow_stats(e)` to read the last
+  main view. `lamps` counts occupied map slots. `static_faces` counts
+  static layers redrawn, `copied_faces` counts tiles restored from those
+  layers and `moving_faces` counts tiles with a dynamic overlay. The
+  counts can overlap. A moving object leaving a tile can require one
+  last copy with no new overlay. The counters start at zero.
+  `AE3D_PERF=1` prints frame averages as `perf lamp_atlas`.
+  In Night Line, press **L** to toggle platform lamp shadows and **H**
+  for the counters. To start with both enabled, set `AE3D_NIGHT_SHADOWS=1`
+  and `AE3D_NIGHT_STATS=1`. Use `AE3D_NO_RAYS=1` to isolate the atlas.
 - **Two layers.** A face's static casters -- plain models, whose world
   stamp says when they move -- are drawn into a static atlas only when what
   stands still in the face changes. The atlas the shader reads is that
