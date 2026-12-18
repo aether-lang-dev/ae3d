@@ -239,6 +239,7 @@ for suite in humanoid anim_pipeline morph characters_avoid persist persist_bodie
     grep -Fxq "tests/test_$suite.ae library 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
+grep -Fxq "tests/test_agent_record.ae library 0" "$tmp/whole"
 grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 # Compression statistics are available as a value through libae3d.
 grep -Fxq "tests/test_anim_memory.ae library 0" "$tmp/whole"
