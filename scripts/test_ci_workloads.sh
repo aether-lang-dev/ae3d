@@ -188,7 +188,7 @@ grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
-grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
+grep -Fxq "tests/test_ik_constraints.ae library 2" "$tmp/whole"
 # The horde's tight per-entity phase loop depends on inlining.
 grep -Fxq "tests/test_horde_scale.ae optimised 1" "$tmp/whole"
 grep -l '^// ci: consumer-optimised' tests/test_*.ae > "$tmp/parts"
