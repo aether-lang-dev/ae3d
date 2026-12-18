@@ -116,12 +116,31 @@ Omit `AE3D_TRAIL` to see the whole field on circular routes.
 
 ### Handing a figure to a character
 
+If you already have a figure ID, skip discovery. Otherwise pass a
+positive final argument to `device_crowd_time` to search a small radius
+around the camera in the XZ plane. This example asks for five metres.
+
+```aether
+ready = crowd.device_crowd_time(dc, seconds, cx, cz, 20.0, 0.0, 100.0, 5.0)
+id = crowd.route_candidate(dc, 0)
+```
+
+Read indices 0 through 63 until the result is negative. Each frame
+slot has a separate 256-byte result list. The renderer reads that slot
+after its existing fence signals. Until then the result is empty or
+from an earlier frame. The list contains the lowest qualifying IDs in
+ascending order, regardless of GPU execution order. It excludes culled
+figures and characters already reserved when the sort ran. Check
+current distance and ownership again before promotion, particularly
+after seeking or moving the camera. Passing zero clears the list and
+turns off the search.
+
 The application selects which IDs to promote. Reserve the ID before
 drawing a character in its place. The next sort omits that figure from
 all instance draws, including its shadows and ray geometry.
 
 ```aether
-if crowd.route_graph(dc, id, true) {
+if id >= 0 && crowd.route_graph(dc, id, true) {
     sample = crowd.route_pose(dc, id, seconds)
     animlod.enter_character(bank, person, sample.phase, sample.velocity, dt, 0.3)
 }
@@ -143,19 +162,21 @@ skinned quads, a 100 m draw radius and a 320 x 180 render target. Every
 figure is classified, including those outside the radius. The streamed
 baseline uploads stationary figures each frame. The route path advances
 moving figures. CPU time includes the update and renderer command work.
-GPU frame time includes the sort. The last row measures the exclusion
-of 64 IDs without drawing their replacement characters.
+GPU frame time includes the sort. The last two rows exclude 64 IDs
+without drawing their replacement characters. The final row also
+collects candidates within five metres.
 
 Medians of five runs on an RTX 4070 Ti with 4x MSAA, each averaging
 90 frames after ten warmup frames, in milliseconds.
 
 | Figures | Path | CPU | GPU frame | GPU sort |
 | ---: | --- | ---: | ---: | ---: |
-| 100,000 | Stream | 0.436 | 0.174 | 0.013 |
-| 100,000 | Routes | 0.112 | 0.175 | 0.013 |
-| 1,000,000 | Stream | 3.311 | 0.204 | 0.023 |
-| 1,000,000 | Routes | 0.120 | 0.321 | 0.133 |
-| 1,000,000 | Routes with 64 exclusions | 0.124 | 0.318 | 0.129 |
+| 100,000 | Stream | 0.425 | 0.168 | 0.012 |
+| 100,000 | Routes | 0.110 | 0.170 | 0.013 |
+| 1,000,000 | Stream | 3.421 | 0.196 | 0.023 |
+| 1,000,000 | Routes | 0.116 | 0.309 | 0.129 |
+| 1,000,000 | Routes with 64 exclusions | 0.124 | 0.310 | 0.133 |
+| 1,000,000 | Exclusions and 5 m search | 0.127 | 0.318 | 0.137 |
 
 Set `AE3D_BENCH_CROWD` for a single population and `AE3D_BENCH_FRAMES`
 for the measured frame count. CI uses 4096 figures for a smoke test.
