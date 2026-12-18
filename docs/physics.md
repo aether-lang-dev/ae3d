@@ -975,9 +975,12 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
 - `physics.set_static_query_cache(p, true)` shares a snapshot of the static
   tree across ground, ceiling, penetration and static ray queries in a
   world. Use it for crowds that cast many probes around moving bodies.
-  It starts off. The first query builds the snapshot. When aephysics
-  changes the static version, the next query rebuilds it. A query that
-  cannot build a snapshot uses the live world. Dynamic and mixed queries
+  It starts off. Enable it on the world thread after adding the level.
+  That thread builds the snapshot and refreshes it after a physics step
+  if the static version has changed. Between a geometry edit and the next
+  step, rays use the live world. Calling the setter again with `true`
+  refreshes the snapshot immediately. Join query workers before changing
+  geometry, stepping the world or calling the setter. Dynamic and mixed queries
   still use the world. This uses extra memory for the tree, shape slots,
   materials and hulls, so measure rebuilds before enabling it in levels
   that stream geometry frequently. As with the live world, keep the mesh
