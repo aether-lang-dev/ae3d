@@ -7,6 +7,11 @@ export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
     rm -f "$tmp/VkLayer_khronos_validation.json"
+    if [ -d "$tmp/stamp" ]; then
+        rm -f "$tmp/stamp/native/platform/metal_surface.m" "$tmp/stamp/native/dlss/"{stub.c,streamline.h,streamline.cpp}
+        rm -f "$tmp/stamp/"{ae,aetherc,stamp.sh}
+        rmdir "$tmp/stamp/"{src,deps/aephysics,deps,native/platform,native/dlss,native} "$tmp/stamp"
+    fi
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
@@ -37,6 +42,30 @@ trap cleanup EXIT
         [ "$(validation_messages <<< "$message")" = "$message" ]
     done
     [ -z "$(validation_messages <<< 'Insert instance layer "VK_LAYER_KHRONOS_validation"')" ]
+)
+# A library consumer bypasses build.sh. Only the native sources used
+# by ae build can invalidate this cache. The SDK adapter stays separate.
+(
+    mkdir -p "$tmp/stamp/"{src,deps/aephysics,native/platform,native/dlss}
+    sed -n '/^LIB_BUILD_ARGS=/,/^}/p' ci.sh > "$tmp/stamp/stamp.sh"
+    cd "$tmp/stamp"
+    . ./stamp.sh
+    touch ae aetherc native/platform/metal_surface.m native/dlss/{stub.c,streamline.h}
+    chmod +x ae aetherc
+    export PATH="$PWD:$PATH"
+    before="$(engine_library_stamp)"
+    [ -n "$before" ]
+    echo change > native/dlss/streamline.cpp
+    [ "$before" = "$(engine_library_stamp)" ]
+    for input in native/platform/metal_surface.m native/dlss/stub.c native/dlss/streamline.h; do
+        echo change > "$input"
+        after="$(engine_library_stamp)"
+        [ "$before" != "$after" ]
+        before="$after"
+    done
+    [ "$before" != "$(AETHER_LDFLAGS_EXTRA=-L/sample engine_library_stamp)" ]
+    rm -f native/dlss/streamline.h
+    if engine_library_stamp >/dev/null 2>&1; then exit 1; fi
 )
 mkdir "$tmp/tests"
 mkdir -p "$tmp/.github/workflows"
