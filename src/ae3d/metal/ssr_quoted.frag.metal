@@ -60,15 +60,32 @@ static float3 ae3d_shaders_ssr_reflection_at(texture2d<float> screen, sampler ae
     float2 aspect = float2(1.0, size.x / size.y);
     bool wide = radius * size.x > 8.0;
     float3 sum = float3(0.0, 0.0, 0.0);
-    float i = 0.0;
-    while (i < 8.0) {
-        float a = i * 0.7853982;
-        float r = radius * (0.35 + 0.65 * (i + 1.0) / 8.0);
-        float2 d = float2(cos(a), sin(a)) * r;
-        d = float2(d.x * c - d.y * s, d.x * s + d.y * c) * aspect;
-        float2 at = clamp(uv + d, float2(0.001, 0.001), float2(0.999, 0.999));
-        sum = sum + (wide ? blur.sample(ae_smp_blur, at).rgb : screen.sample(ae_smp_screen, at).rgb);
-        i = i + 1.0;
+    float2 axis = float2(c, s);
+    float2 across = float2(-s, c);
+    float2 d0 = axis * (radius * 0.35355339) * aspect;
+    float2 d1 = (axis + across) * (radius * 0.43301270) * aspect;
+    float2 d2 = across * (radius * 0.79056942) * aspect;
+    float2 d3 = (across - axis) * (radius * 0.66143783) * aspect;
+    float2 low = float2(0.001, 0.001);
+    float2 high = float2(0.999, 0.999);
+    if (wide) {
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv + d0, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv - d0, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv + d1, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv - d1, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv + d2, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv - d2, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv + d3, low, high)).rgb;
+        sum = sum + blur.sample(ae_smp_blur, clamp(uv - d3, low, high)).rgb;
+    } else {
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv + d0, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv - d0, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv + d1, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv - d1, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv + d2, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv - d2, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv + d3, low, high)).rgb;
+        sum = sum + screen.sample(ae_smp_screen, clamp(uv - d3, low, high)).rgb;
     }
     return sum * 0.125;
 }
