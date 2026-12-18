@@ -1425,7 +1425,14 @@ draws as before, and the temporal pass stands in for the multisampling
 that was turned off for it. `tests/test_dlss` skips there; on an RTX it
 holds the performance mode's frame, from half the pixels, to more than
 the composite's own scaling of them and to within a fifth of the native
-frame's sharpness.
+frame's sharpness. It also switches directly to Quality and DLAA and
+checks both modes against native mean RGB.
+
+With DLSS active, `engine.render_scale(e)` reports the scale selected by
+the runtime. A call to `engine.set_render_scale` records a fallback
+without changing the active resolution. Disabling DLSS or rejecting a
+frame restores that scale for the next frame. The output image stays
+alive until the submitted commands have finished.
 
 What it buys depends on where the frame's cost is: `zombie_city` at
 1080p with half a million figures, vertex-bound, goes from 73 fps under
