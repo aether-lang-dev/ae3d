@@ -194,10 +194,10 @@ printf '%s\n' 'import ae3d.clips' 'println("clips.keys_kept(a)") // clips.keys_k
 excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae")"
 test "$excluded" = " $tmp/a.ae  $tmp/b.ae "
 test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_lookat.ae tests/test_gltf.ae)"
-# The culling benchmark calls core.instance_runs with a frustum. Its
-# signature is one of the pinned compiler's omitted exports.
-excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" benchmarks/bench_instance_cull.ae benchmarks/bench_animlod.ae)"
-test "$excluded" = " benchmarks/bench_instance_cull.ae "
+# The culling suite still exercises the array API. The benchmark reads
+# runs directly and can link the shared engine.
+excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_instance_cull.ae benchmarks/bench_instance_cull.ae benchmarks/bench_animlod.ae)"
+test "$excluded" = " tests/test_instance_cull.ae "
 : >"$tmp/library.log"
 test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")"
 
