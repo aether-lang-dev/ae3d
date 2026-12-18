@@ -1605,6 +1605,17 @@ image tool, and cut the strip back out. On both renderers (#1118):
   domain of 0 to 1). It returns a handle, or 0 after printing why.
   `engine.add_grade(e, table)` takes a table a program made with
   `ae3d.grade` instead.
+- `grade.cdl(size, slope, offset, power, saturation)` builds a table with
+  the [ASC CDL forward transform](https://opencolorio.readthedocs.io/en/stable/api/transforms.html#PyOpenColorIO.CDLTransform).
+  The three vectors provide RGB parameters. Each channel is multiplied
+  by its slope, offset, clamped to [0, 1] and raised to its power.
+  Saturation mixes the result away from its Rec. 709 luma. Values are
+  clamped again when stored as bytes. This operates on display colours.
+  The neutral slope and power are (1, 1, 1), the neutral offset is
+  (0, 0, 0), and saturation 1 preserves colour. Saturation 0 gives grey.
+  Build each look once and pass it to `engine.add_grade` for reuse.
+  Try **G** in `examples/atrium.ae` to cycle through the four looks,
+  including while paused. `AE3D_LOOK=2` starts with the cool look.
 - `engine.set_grade(e, a, b, t)` grades the frame by `a`, `t` of the way (0
   to 1) toward `b`. A day's look moves with `t` over the hour, from dawn's
   grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
