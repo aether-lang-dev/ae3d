@@ -551,9 +551,41 @@ This uses the existing sky draw at far depth and the uploaded map's mip
 chain. Disabling it or clearing the map restores the original sky and
 clouds. By default a map only supplies lighting.
 
+### Cast shadows from a panorama
+
+For a panorama with one dominant sun, opt in with
+
+```ae
+engine.set_environment_sun(e, "daylight.exr", 1.0, 16.0, 2.0)
+```
+
+For an external file use `AE3D_ENV=daylight.hdr AE3D_ENV_SUN=16 AE3D_ENV_RADIUS=2`.
+A positive `AE3D_ENV_SUN` selects extraction. The default radius is two degrees.
+
+The last three values are the map gain, a linear luminance threshold
+before gain, and a search radius in degrees (greater than 0 and at most
+10). Choose a threshold above the sky around the sun and below the disc.
+The brightest pixel locates the search, so a brighter reflection or a
+studio lamp can become the key instead. Use `engine.set_environment` for
+a diffuse sky or to restore the scene's own key.
+
+The engine integrates the RGB above the threshold within that angle,
+weighting pixels by solid angle. It uses the result as one directional
+light. The remaining map lights the sky probes and reflections. The camera
+keeps the original panorama. A second texture holds the residual light,
+normally at most 1024 by 512. The lighting texture can use the original
+size if downsampling cannot allocate its buffer. Rotation and gain update
+both parts without decoding the file again. The search radius does not
+set the width of a shadow's penumbra.
+
+As with a regular map, a call before startup queues the path. During
+rendering a failed load or a peak below the threshold returns false and
+leaves the current light and map in place.
+
 Run `./build.sh examples/environment_studio.ae && ./build/environment_studio`.
 Use 1 for lighting only, 2 for a sharp backdrop, 3 for a soft backdrop,
-4 to rotate the environment by 45 degrees, P to pause the light and
+4 to rotate the environment by 45 degrees, 5 for the outdoor sun,
+6 for the workshop, O for a camera orbit, P to pause the light and
 material animation, and R to reset the camera. The Vulkan chrome sample
 uses a box-projected local reflection probe and refreshes two faces per
 frame. The other samples reflect the filtered sky. The included workshop

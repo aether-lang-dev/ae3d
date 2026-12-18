@@ -20,7 +20,147 @@ import ae3d.radiance
 import ae3d.openexr
 import std.mem
 
-exports (load, from_memory, decode_any, dispose, error, half_rows, float_rows, lod_for_width)
+exports (EnvironmentSun, split_sun, lighting_mip, sun_direction, load, from_memory, decode_any, dispose, error, half_rows, float_rows, lod_for_width)
+
+
+// A compact light removed from a latitude-longitude image, in map space.
+// The integral carries linear RGB, before the map's intensity and yaw.
+struct EnvironmentSun {
+    found: bool
+    toward: Vec3
+    integral: Vec3
+    solid_angle: float
+}
+
+sun_direction(s: EnvironmentSun, yaw_degrees: float) -> Vec3 {
+    turn = yaw_degrees * (core.PI / 180.0)
+    c = core.cos_of(turn)
+    z = core.sin_of(turn)
+    return core.vec3(c * s.toward.x - z * s.toward.z, s.toward.y, z * s.toward.x + c * s.toward.z)
+}
+
+map_value(raw: f32) -> float {
+    v = raw as float
+    if v != v || v < 0.0 { return 0.0 }
+    if v > 65504.0 { return 65504.0 }
+    return v
+}
+
+map_luma(p: f32[], at: int) -> float {
+    return 0.2126 * map_value(p[at]) + 0.7152 * map_value(p[at + 1]) + 0.0722 * map_value(p[at + 2])
+}
+
+// Split only the radiance above a caller-selected luminance in the
+// neighbourhood of the peak. The rest stays in the environment, including
+// bright windows elsewhere. A failed search leaves the image untouched.
+split_sun(img: ptr, threshold: float, radius_degrees: float) -> EnvironmentSun {
+    sun = EnvironmentSun {}
+    if img == null || !(threshold > 0.0 && radius_degrees > 0.0 && radius_degrees <= 10.0) { return sun }
+    w = hdrimage.width(img)
+    h = hdrimage.height(img)
+    if w != 2 * h || h < 2 { return sun }
+    p = hdrimage.pixels(img) as f32[]
+    peak = threshold
+    index = 0 - 1
+    i = 0
+    while i < w * h {
+        value = map_luma(p, i * 4)
+        if value > peak {
+            peak = value
+            index = i
+        }
+        i = i + 1
+    }
+    if index < 0 { return sun }
+    angle = core.PI / (h as float)
+    radius = radius_degrees * (core.PI / 180.0)
+    limit = core.cos_of(radius)
+    row = index / w
+    col = index % w
+    peak_theta = ((row as float) + 0.5) * angle
+    peak_y = core.cos_of(peak_theta)
+    peak_ring = core.sin_of(peak_theta)
+    weighted = core.vec3(0.0, 0.0, 0.0)
+    y = 0
+    while y < h {
+        theta = ((y as float) + 0.5) * angle
+        if core.abs_of(theta - peak_theta) <= radius {
+            // Exact solid angle between the parallels at the row edges.
+            area = angle * (core.cos_of((y as float) * angle) - core.cos_of(((y + 1) as float) * angle))
+            up = core.cos_of(theta)
+            ring = core.sin_of(theta)
+            x = 0
+            while x < w {
+                at = (y * w + x) * 4
+                lum = map_luma(p, at)
+                if lum > threshold && (y * w + x == index || up * peak_y + ring * peak_ring * core.cos_of(((x - col) as float) * angle) >= limit) {
+                    phi = ((x as float) + 0.5) * angle - core.PI
+                    direction = core.vec3(ring * core.cos_of(phi), up, ring * core.sin_of(phi))
+                    before = core.vec3(map_value(p[at]), map_value(p[at + 1]), map_value(p[at + 2]))
+                    keep = threshold / lum
+                    p[at] = (before.x * keep) as f32
+                    p[at + 1] = (before.y * keep) as f32
+                    p[at + 2] = (before.z * keep) as f32
+                    after = core.vec3(p[at] as float, p[at + 1] as float, p[at + 2] as float)
+                    sun.integral = core.v3_add(sun.integral, core.v3_mul(core.v3_sub(before, after), area))
+                    weighted = core.v3_add(weighted, core.v3_mul(direction, (lum - threshold) * area))
+                    sun.solid_angle = sun.solid_angle + area
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+    sun.toward = core.v3_normalize(weighted)
+    sun.found = sun.solid_angle > 0.0
+    return sun
+}
+
+// The capture reads at a width of about 450. Keep a full extra
+// level for trilinear filtering, without duplicating a large panorama.
+// Return a separately owned image, or null if no reduction is needed.
+lighting_mip(img: ptr) -> ptr {
+    w = hdrimage.width(img)
+    h = hdrimage.height(img)
+    if w <= 1024 { return null }
+    width = 1024
+    height = 512
+    small = hdrimage.new_image(width, height)
+    if small == null { return null }
+    src = hdrimage.pixels(img) as f32[]
+    dest = hdrimage.pixels(small) as f32[]
+    y = 0
+    while y < height {
+        y0 = y * h / height
+        y1 = (y + 1) * h / height
+        x = 0
+        while x < width {
+            x0 = x * w / width
+            x1 = (x + 1) * w / width
+            sum = core.vec3(0.0, 0.0, 0.0)
+            row = y0
+            while row < y1 {
+                col = x0
+                while col < x1 {
+                    at = (row * w + col) * 4
+                    sum.x = sum.x + map_value(src[at])
+                    sum.y = sum.y + map_value(src[at + 1])
+                    sum.z = sum.z + map_value(src[at + 2])
+                    col = col + 1
+                }
+                row = row + 1
+            }
+            inv = 1.0 / (((x1 - x0) * (y1 - y0)) as float)
+            out = (y * width + x) * 4
+            dest[out] = (sum.x * inv) as f32
+            dest[out + 1] = (sum.y * inv) as f32
+            dest[out + 2] = (sum.z * inv) as f32
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return small
+}
 
 error() -> string { return hdrimage.error() }
 dispose(img: ptr) { hdrimage.dispose(img) }
