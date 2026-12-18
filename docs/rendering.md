@@ -2639,6 +2639,16 @@ are the same tests that already culled whole casters. Past 16 runs, the runs wit
 smallest gaps between them are joined, so a scattered view costs a few
 draws.
 
+Vulkan can submit several visible ranges of one mesh, material and level
+with a single indexed indirect call. This applies to opaque draws, the
+depth prepass and each shadow tile. The device must support both
+`multiDrawIndirect` and `drawIndirectFirstInstance`. Each frame slot
+allocates 80 KiB on its first batch. Ranges that exceed the remaining
+space or the device's command limit use direct draws. Picking keeps its
+original instance IDs. Set `AE3D_DIRECT_RUNS=1` to compare direct draws
+on the same device. The benchmark prints CPU work and submissions saved
+outside the prepass alongside its scene and shadow timings.
+
 Measured on an M1 Pro, Vulkan, 1280x720 (`benchmarks/bench_instance_cull`):
 600 tiles of 16 m, each with a 3,200-triangle ground piece and four props
 of 5,000 triangles, with every kind one instanced model, the camera over a
