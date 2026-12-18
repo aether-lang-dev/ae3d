@@ -1042,7 +1042,9 @@ contacts with a smaller piece count.
 Run **`examples/physics.ae`** with `AE3D_PHYSICS_SCENE=gallery` for a
 cannonball hitting 288 bevelled blocks. The scene prints its triangle
 count and final transform writes at exit. Set `AE3D_HOUR` to change the
-sun position. The four reference scenes are
+sun position. Press Space to rebuild the wall and replay the impact.
+For automatic replays, set `AE3D_GALLERY_REPEAT` to an interval in seconds
+of at least three. The four reference scenes are
 `AE3D_PHYSICS_SCENE=pyramid` (seventy-eight crates
 and an iron ball through them), `pile` (spheres, capsules and crates on a
 wave of ground), `ragdolls` (eight figures falling onto a torus) and
