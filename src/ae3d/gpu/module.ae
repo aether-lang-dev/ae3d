@@ -73,6 +73,7 @@
 // cpu_run runs it in the helper's place; shader_hash covers it.
 
 import std.heap
+import std.mem
 import std.list
 import std.lanes
 import std.quote
@@ -158,6 +159,7 @@ struct GpuShader {
     handed: ptr      // the helpers' parameters handed on even so (hand_on): list of *GpuSub
     scene_depth: int // a program's screen pass: its texture the engine binds the scene's depth to, plus one; 0 none (bind_scene_depth)
     scene_color: int // and the scene's light to, plus one; 0 none (bind_scene_color)
+    hook_revision: int
     hooks: ptr       // the program's hooks in its helpers' places (set_hook): list of *GpuHook
     gl_shared: ptr   // its textures OpenGL reads through another (gl_share_texture): list of *GpuField, the one read through as `type`
     fixed: ptr       // textures a fixed sampler may read on Metal past its 16 (fixed_sampler): list of *GpuPlace, by name
@@ -233,6 +235,7 @@ fragment(name: string, t: quote.Tree) -> *GpuShader {
     s.handed = null
     s.scene_depth = 0
     s.scene_color = 0
+    s.hook_revision = 0
     s.hooks = null
     s.gl_shared = null
     return s
@@ -3401,6 +3404,7 @@ set_hook(s: *GpuShader, helper: string, h: *GpuShader, set: int, binding: int) -
         g_error = "${quote.source(ot)}: ${why}"
         return false
     }
+    s.hook_revision = s.hook_revision + 1
     if s.hooks == null { s.hooks = list.new() }
     k = 0
     while k < list.size(s.hooks) {
@@ -5494,15 +5498,74 @@ struct GpuBinding {
     arr: ptr         // a helper's parameter given a captured struct's array: its *GpuMember (img the cell)
 }
 
-// A run of a shader: the captures' values as the run began, the locals as
-// it goes, and every value it makes (freed after each pixel).
-struct BuiltinCall {
-    spelling: string
-    index: int
+// A run borrows immutable quote trees for its lifetime. Decode only
+// syntax here. Local bindings, captures and hook values remain live.
+// Each bucket compares the complete opaque handle, including on collision.
+struct CpuSyntax {
+    node: ptr
+    next: ptr
+    name: string
+    ty: string
+    number: float
+    lanes: int
+    builtin: int
+}
+
+const SYNTAX_BUCKETS = 256
+
+fn clear_syntax(cx: *GpuRun) {
+    i = 0
+    while i < SYNTAX_BUCKETS {
+        cached = (cx.syntax_cache as ptr[])[i] as *CpuSyntax
+        while cached != null {
+            following = cached.next as *CpuSyntax
+            cached.name = ""
+            cached.ty = ""
+            heap.free(cached)
+            cached = following
+        }
+        (cx.syntax_cache as ptr[])[i] = null
+        i = i + 1
+    }
+}
+
+// A replaced hook can release its tree and the allocator can reuse
+// those node addresses. Never carry syntax across a hook change.
+fn sync_syntax(cx: *GpuRun) {
+    if cx.hook_revision != cx.s.hook_revision {
+        clear_syntax(cx)
+        cx.hook_revision = cx.s.hook_revision
+    }
+}
+
+fn syntax(cx: *GpuRun, n: quote.Node, kind: int) -> *CpuSyntax {
+    key = n as ptr
+    slot = ((mem.ptr_to_long(key) >> 4) & (SYNTAX_BUCKETS - 1)) as int
+    buckets = cx.syntax_cache as ptr[]
+    e = buckets[slot] as *CpuSyntax
+    while e != null {
+        if e.node == key { return e }
+        e = e.next as *CpuSyntax
+    }
+    e = heap.new(CpuSyntax)
+    e.node = key
+    e.next = buckets[slot]
+    e.lanes = 0 - 1
+    if kind == quote.BINARY || kind == quote.UNARY {
+        e.name = quote.op(n)
+        e.ty = quote.type_of(n)
+    } else if kind == quote.CALL {
+        e.builtin = call_index(bare_call(quote.name(n)))
+    } else if kind != quote.LIT {
+        e.name = quote.name(n)
+    }
+    buckets[slot] = e as ptr
+    return e
 }
 
 struct GpuRun {
-    builtins: ptr
+    hook_revision: int
+    syntax_cache: ptr
     s: *GpuShader
     caps: ptr        // list of *GpuBinding
     local_slots: ptr
@@ -5542,7 +5605,8 @@ cpu_new(s: *GpuShader) -> *GpuRun {
     cx.s = s
     cx.caps = list.new()
     cx.locals = list.new()
-    cx.builtins = calloc(BUILTIN_SLOTS, sizeof(ptr))
+    cx.hook_revision = s.hook_revision
+    cx.syntax_cache = calloc(SYNTAX_BUCKETS, sizeof(ptr))
     cx.local_slots = list.new()
     cx.local_top = 0
     cx.frames = list.new()
@@ -5738,6 +5802,7 @@ fn read_captures(cx: *GpuRun) {
 // fresh value the caller frees (val_free), or null when it could not run
 // (last_error says why).
 cpu_run(cx: *GpuRun, param: *GpuVal) -> *GpuVal {
+    sync_syntax(cx)
     g_error = ""
     cx.flow = FLOW_ON
     cx.out = null
@@ -5840,6 +5905,7 @@ cpu_vertex_attr(cx: *GpuRun, name: string, val: *GpuVal) {
 // them. True when it returned; its outputs are then cpu_varying's until the
 // next run.
 cpu_run_vertex(cx: *GpuRun) -> bool {
+    sync_syntax(cx)
     g_error = ""
     cx.flow = FLOW_ON
     cx.out = null
@@ -5900,18 +5966,8 @@ cpu_free(cx: *GpuRun) {
         i = i + 1
     }
     list.free(cx.local_slots)
-    if cx.builtins != null {
-        i = 0
-        while i < BUILTIN_SLOTS {
-            entry = (cx.builtins as ptr[])[i] as *BuiltinCall
-            if entry != null {
-                entry.spelling = ""
-                heap.free(entry)
-            }
-            i = i + 1
-        }
-        free(cx.builtins)
-    }
+    clear_syntax(cx)
+    free(cx.syntax_cache)
     i = 0
     while i < list.size(cx.pages) {
         free(list.get_raw(cx.pages, i))
@@ -5950,11 +6006,11 @@ fn loop_body(cx: *GpuRun, body: quote.Node) -> bool {
 fn cpu_stmt(cx: *GpuRun, s: quote.Node) {
     k = quote.kind(s)
     if k == quote.LET {
-        bind_local(cx, cx.locals, quote.name(s), cpu_expr(cx, quote.child(s, 0)), null, null)
+        bind_local(cx, cx.locals, syntax(cx, s, k).name, cpu_expr(cx, quote.child(s, 0)), null, null)
     } else if k == quote.ASSIGN {
         target = quote.child(s, 0)
         if quote.kind(target) != quote.LOCAL { _f = fail(cx, s, "an assignment to a ${quote.kind_name(quote.kind(target))}"); return }
-        bd = find(cx.locals, quote.name(target))
+        bd = find(cx.locals, syntax(cx, target, quote.LOCAL).name)
         if bd == null { _f2 = fail(cx, s, "an assignment to ${quote.name(target)}, which is not a local"); return }
         v = cpu_expr(cx, quote.child(s, 1))
         op = quote.op(s)
@@ -6088,9 +6144,23 @@ fn cpu_lit(cx: *GpuRun, n: quote.Node) -> *GpuVal {
 
 fn cpu_expr(cx: *GpuRun, n: quote.Node) -> *GpuVal {
     k = quote.kind(n)
-    if k == quote.LIT { return cpu_lit(cx, n) }
+    if k == quote.LIT {
+        lit = syntax(cx, n, k)
+        if lit.lanes < 0 {
+            parsed = cpu_lit(cx, n)
+            if cx.failed == 0 {
+                lit.lanes = parsed.n
+                lit.number = parsed.x
+            }
+            return parsed
+        }
+        // Copy after initialisation to preserve exact integer bits.
+        value = temporary(cx, lit.lanes, 0.0, 0.0, 0.0, 0.0)
+        value.x = lit.number
+        return value
+    }
     if k == quote.LOCAL {
-        bd = find(cx.locals, quote.name(n))
+        bd = find(cx.locals, syntax(cx, n, k).name)
         if bd == null { return fail(cx, n, "no local ${quote.name(n)}") }
         return bd.val
     }
@@ -6140,7 +6210,7 @@ fn cpu_expr(cx: *GpuRun, n: quote.Node) -> *GpuVal {
             if a == null { return fail(cx, n, "no value given for the attribute ${quote.name(n)}") }
             return a.val
         }
-        return cpu_field(cx, n, cpu_expr(cx, o), quote.name(n))
+        return cpu_field(cx, n, cpu_expr(cx, o), syntax(cx, n, k).name)
     }
     if k == quote.CHOOSE {
         if truth(cpu_expr(cx, quote.child(n, 0))) { return cpu_expr(cx, quote.child(n, 1)) }
@@ -6148,17 +6218,19 @@ fn cpu_expr(cx: *GpuRun, n: quote.Node) -> *GpuVal {
     }
     if k == quote.UNARY {
         a = cpu_expr(cx, quote.child(n, 0))
-        if quote.op(n) == "!" {
+        unary = syntax(cx, n, k)
+        if unary.name == "!" {
             if truth(a) { return temporary(cx, 0, 0.0, 0.0, 0.0, 0.0) }
             return temporary(cx, 0, 1.0, 0.0, 0.0, 0.0)
         }
-        if quote.op(n) != "-" { return fail(cx, n, "the operator ${quote.op(n)} is not run on the CPU") }
+        if unary.name != "-" { return fail(cx, n, "the operator ${quote.op(n)} is not run on the CPU") }
         // An int negated exactly: one past 2^24 is no f32.
-        if quote.type_of(n) == "int" { return int_val(cx, 0 - (a.x as long)) }
+        if unary.ty == "int" { return int_val(cx, 0 - (a.x as long)) }
         return temporary(cx, a.n, 0.0 - a.x, 0.0 - a.y, 0.0 - a.z, 0.0 - a.w)
     }
     if k == quote.BINARY {
-        op = quote.op(n)
+        binary = syntax(cx, n, k)
+        op = binary.name
         // && and || take their right side only when it decides.
         if op == "&&" || op == "||" {
             a = truth(cpu_expr(cx, quote.child(n, 0)))
@@ -6169,7 +6241,7 @@ fn cpu_expr(cx: *GpuRun, n: quote.Node) -> *GpuVal {
             if on { r = 1.0 }
             return temporary(cx, 0, r, 0.0, 0.0, 0.0)
         }
-        return cpu_binary(cx, n, op, quote.type_of(n), cpu_expr(cx, quote.child(n, 0)), cpu_expr(cx, quote.child(n, 1)))
+        return cpu_binary(cx, n, op, binary.ty, cpu_expr(cx, quote.child(n, 0)), cpu_expr(cx, quote.child(n, 1)))
     }
     if k == quote.CALL { return cpu_call(cx, n) }
     if k == quote.MAKE {
@@ -6698,30 +6770,8 @@ fn sample3d(cx: *GpuRun, img: *ShaderImage3D, u: float, v: float, w: float) -> *
     return out
 }
 
-// Shader loops revisit a small set of builtins. Index by spelling and
-// verify the full name so collisions only cost another table lookup.
-// Arity remains a property of the call site and is checked on every call.
-const BUILTIN_SLOTS = 128
-
-fn builtin_index(cx: *GpuRun, spelling: string) -> int {
-    size = string.length(spelling)
-    if size == 0 || cx.builtins == null { return call_index(bare_call(spelling)) }
-    slot = (size * 31 + string.char_at(spelling, size - 1) * 7 + string.char_at(spelling, size / 2)) & (BUILTIN_SLOTS - 1)
-    entries = cx.builtins as ptr[]
-    entry = entries[slot] as *BuiltinCall
-    if entry == null {
-        entry = heap.new(BuiltinCall)
-        entries[slot] = entry as ptr
-    } else if entry.spelling == spelling {
-        return entry.index
-    }
-    entry.spelling = spelling
-    entry.index = call_index(bare_call(spelling))
-    return entry.index
-}
-
 fn cpu_call(cx: *GpuRun, n: quote.Node) -> *GpuVal {
-    idx = builtin_index(cx, quote.name(n))
+    idx = syntax(cx, n, quote.CALL).builtin
     argc0 = quote.child_count(n)
     if idx < 0 || (CALL_ARGS[idx] >= 0 && CALL_ARGS[idx] != argc0) {
         return fail(cx, n, call_refused(n))
