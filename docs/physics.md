@@ -352,6 +352,36 @@ torque budget, aims, per-body modes and weights), and what is built on
 them (hits, shoves, knockdowns, get-ups, deaths), is
 [docs/motion/physical.md](motion/physical.md).
 
+### Inspecting a fall
+
+Read the ragdoll after a fixed step. Call `physics.ragdoll_energy(r)` once
+to get both the kinetic energy in joules and the simulated mass in kg.
+The sum includes rotation about each body's centre of mass. For example,
+the maximum rise from converting all that energy into gravitational
+potential energy, in metres, is
+
+```aether
+energy = physics.ragdoll_energy(r)
+gravity = core.v3_len(physics.physics_gravity(physics.of(e)))
+if energy.mass > 0.0 && gravity > 0.0 {
+    rise = energy.joules / (energy.mass * gravity)
+    println("Rise from kinetic energy alone: ${rise} m")
+}
+```
+
+A powered joint can add energy after landing. Use
+`ragdoll_bone_drive_count(r, bone)` to check for active springs, motors,
+anchors, muscles and non-dynamic bodies. A zero-speed motor adds friction
+and does not count. Contacts with moving objects can also add energy.
+
+For motion matching, `ragdoll_bone_origin_velocity` reports the velocity
+at the bone origin. `ragdoll_bone_linear_velocity` reports the velocity
+at its centre of mass. They can differ when the bone spins.
+`ragdoll_cone_gap` reports the remaining swing angle in radians, negative
+past the limit. Missing bones and joints without an enabled cone return
+zero. `ragdoll_foot_held(r, side)` reads the foot lock for the left (0)
+or right (1) side.
+
 ## Vehicles
 
 `vehicle(chassis, wheels, mounts, suspension_hertz, suspension_damping,
@@ -833,6 +863,23 @@ breakoff.set_debris(b, 32, 60.0)                // at most 32 loose parts, none 
 breakoff.set_debris_triangles(b, 12000)         // negative restores unlimited geometry
 // Query breakoff.debris_triangles(b) and breakoff.debris_sleeping(b) after a step.
 ```
+
+A pre-cut panel can also break along authored seams. Keep the mount
+returned by `breakoff.mount`. Pass its crack area in square metres and
+the material's fracture energy in joules per square metre. Count the
+area once. For a brittle seam the full cost must be available in one
+strike. These sample inputs spend 10 J and leave 5 J for the next seam.
+
+```aether
+left = breakoff.fracture(seam, 0.125, 80.0, 15.0)
+left = breakoff.fracture(next_seam, 0.125, 160.0, left)
+```
+
+Use a separate fracture budget after subtracting any energy already
+spent on crush or motion. The call returns unused joules. Calling it
+again on a pending or broken seam spends nothing. Release runs at the
+next physics step and follows the ordinary mount lifecycle below.
+The caller supplies the meshes and the order in which seams are loaded.
 
 - **Rigid**: the part's hull (from its mesh) is a collider of the body at
   the part's place, its mass the body's, and it dents with the body. A

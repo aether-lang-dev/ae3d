@@ -185,6 +185,7 @@ cat >"$tmp/library.log" <<'EOF'
 warning: function 'core_instance_runs' has a parameter type that isn't representable in the --emit=lib ABI; skipping alias stub
 warning: function 'clips_track_kinds' returns a tuple; --emit=lib alias stub skipped
 warning: function 'clips_keys_kept' returns a tuple; --emit=lib alias stub skipped
+warning: function 'physics_ragdoll_foot_planted' returns a tuple; --emit=lib alias stub skipped
 warning: function 'physics_ragdoll_bone_velocity' returns a tuple; --emit=lib alias stub skipped
 warning: function 'core_mesh_uv_at' returns a tuple; --emit=lib alias stub skipped
 EOF
@@ -200,6 +201,9 @@ test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_l
 excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_instance_cull.ae benchmarks/bench_instance_cull.ae benchmarks/bench_animlod.ae)"
 test "$excluded" = " tests/test_instance_cull.ae "
 test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_anim_memory.ae)"
+# Optional trace paths also compile on every run. Calls to either
+# tuple API would put the entire suite back on the source build.
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_settle.ae tests/test_deaths.ae)"
 : >"$tmp/library.log"
 test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")"
 
@@ -241,6 +245,8 @@ grep -Fxq "tests/test_anim_memory.ae library 0" "$tmp/whole"
 # These suites also time their own consumer code.
 grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_breakoff.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_deaths.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_settle.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
