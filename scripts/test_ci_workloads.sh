@@ -9,6 +9,8 @@ cleanup() {
     rm -f "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae"
+    rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
+    rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
     rmdir "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
@@ -30,6 +32,7 @@ check_split() {
             grep -Fxq tests/test_deaths.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
+            leaks:1/5) grep -Fxq tests/test_gpu_sky.ae "$tmp/part" ;;
             leaks:2/5)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;
@@ -115,4 +118,39 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     . scripts/run_built_suites.sh
     test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae heavy.ae)"
+)
+
+# The pool can finish with a partial file or without creating one. Never
+# let an incomplete report or retry turn a real finding into a pass.
+(
+    . scripts/read_leak_report.sh
+    leak_dir="$tmp"
+    calls=0
+    clean="0 leaks for 0 total leaked bytes"
+    lost="1 leak for 128 total leaked bytes"
+    leak_one() {
+        calls=$((calls + 1))
+        printf '%s\n' "$reply" >"$leak_dir/$1.out"
+        return 1
+    }
+    printf '%s\n' "$clean" >"$tmp/clean.out"
+    read_leak_report clean
+    test "$report" = "$clean"
+    printf '%s\n' "$lost" >"$tmp/finding.out"
+    read_leak_report finding
+    test "$report" = "$lost"
+    printf '%s\n' 'STACK OF ROOT LEAK' >"$tmp/partial.out"
+    if read_leak_report partial; then exit 1; fi
+    test "$calls" = 0
+    reply="$clean"
+    read_leak_report absent
+    test "$report" = "$clean"
+    printf '%s\n' 'attach failed' >"$tmp/retry.out"
+    reply="$lost"
+    read_leak_report retry
+    test "$report" = "$lost"
+    test "$(cat "$tmp/retry.out.first")" = 'attach failed'
+    reply="no summary"
+    if read_leak_report missing; then exit 1; fi
+    test "$calls" = 3
 )
