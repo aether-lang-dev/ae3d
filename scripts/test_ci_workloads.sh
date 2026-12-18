@@ -106,20 +106,15 @@ check_split() {
             grep -Fxq tests/test_determinism.ae "$tmp/part"
             grep -Fxq tests/test_net_anim.ae "$tmp/part"
         fi
-        if [ "$tier:$k/$n" = leaks:4/5 ]; then
-            grep -Fxq tests/test_deaths.ae "$tmp/part"
-            grep -Fxq tests/test_knockdowns.ae "$tmp/part"
-            grep -Fxq tests/test_stream.ae "$tmp/part"
-        fi
         case "$tier:$k/$n" in
-            leaks:1/5)
-                for name in test_gpu_sky test_crumple; do
+            leaks:1/4)
+                for name in test_gpu_sky test_crumple test_deaths test_knockdowns test_stream; do
                     grep -Fxq "tests/$name.ae" "$tmp/part"
                 done ;;
-            leaks:2/5)
+            leaks:2/4)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;
-            leaks:3/5)
+            leaks:3/4)
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
                 # This worker keeps the gallery PNGs for the decoder.
                 grep -Fxq tests/test_image_decode.ae "$tmp/part" ;;
@@ -137,7 +132,7 @@ check_split() {
     done
     # Only knockdowns has two disjoint batches. Require both assignments
     # above and a single assignment for every other test.
-    if [ "$tier:$n" = leaks:5 ]; then
+    if [ "$tier:$n" = leaks:4 ]; then
         echo tests/test_knockdowns.ae >> "$tmp/whole"
         sort -o "$tmp/whole" "$tmp/whole"
     fi
@@ -165,7 +160,21 @@ for name in test_motion_blur test_vk_host_target test_vk_native_window test_gi t
     grep -Fxq "$name" "$tmp/whole"
 done
 unset AE3D_CI_SHARD
-check_split leaks 5 0 ""
+check_split leaks 4 0 ""
+# Verify the batch inherited by the executable, including an environment
+# left over from a previous run. Listing both workers alone misses duplicates.
+for slot in 0 1 2 3; do
+    batch="$(AE3D_CI_TIER=leaks AE3D_CI_SHARD="$slot/4" AE3D_KNOCK_BATCH=invalid bash -c '
+        report_batch() { echo "${AE3D_KNOCK_BATCH-unset}"; }
+        trap report_batch EXIT
+        source ./ci.sh --list-workload >/dev/null
+    ')"
+    case "$slot" in
+        1) test "$batch" = 2 ;;
+        3) test "$batch" = 1 ;;
+        *) test "$batch" = unset ;;
+    esac
+done
 check_split apps 2 1 ""
 check_split apps 2 1 1
 
@@ -268,8 +277,8 @@ cp ci.sh "$tmp/ci.sh"
 touch "$tmp/tests/test_late.ae"
 shard_of_late() {
     local k
-    for ((k=0; k<5; k++)); do
-        AE3D_CI_TIER=leaks AE3D_CI_GPU=0 AE3D_CI_SHARD="$k/5" bash "$tmp/ci.sh" --list-workload > "$tmp/part" || return 1
+    for ((k=0; k<4; k++)); do
+        AE3D_CI_TIER=leaks AE3D_CI_GPU=0 AE3D_CI_SHARD="$k/4" bash "$tmp/ci.sh" --list-workload > "$tmp/part" || return 1
         if grep -Fxq tests/test_late.ae "$tmp/part"; then echo "$k"; return; fi
     done
     return 1

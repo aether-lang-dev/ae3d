@@ -127,11 +127,11 @@ first_shard() { [ "$SHARD_INDEX" = 0 ]; }
 
 # Run 50297828800 spent 424 seconds on knockdowns and 640 under leaks
 # on macos-4. Keep its deterministic seed sweep intact, then divide the
-# five independent landing variants across the last two leak workers.
+# five independent landing variants across two Intel workers.
 # Both the ordinary process and leaks inherit the same batch.
 case "$TIER:$SHARD" in
-    leaks:3/5) export AE3D_KNOCK_BATCH=1 ;;
-    leaks:4/5) export AE3D_KNOCK_BATCH=2 ;;
+    leaks:3/4|leaks:3/5) export AE3D_KNOCK_BATCH=1 ;;
+    leaks:1/4|leaks:4/5) export AE3D_KNOCK_BATCH=2 ;;
     *) unset AE3D_KNOCK_BATCH ;;
 esac
 # Rotate optimised examples separately. The editor runner gets two in
@@ -282,25 +282,29 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
                         mine=$((checksum % SHARD_COUNT))
-                        # Keep the expensive deaths build off macos-3.
-                        # Moving balance with it left macos-5 timing out
-                        # in leaks while -3 finished in 23 min (50149369494).
-                        # Split them so their long runs can overlap.
-                        if [ "$SHARD_COUNT" = 5 ]; then
+                        # Retain the five-bucket hash so only the retired
+                        # worker's suites lose their cached objects. Never
+                        # add work to the Arm determinism runner.
+                        if [ "$SHARD_COUNT" = 4 ] || [ "$SHARD_COUNT" = 5 ]; then
+                            mine=$((checksum % 5))
                             case "$name" in
                                 test_deaths) mine=4 ;;
                                 test_balance) mine=2 ;;
                                 test_knockdowns)
                                     mine=3
-                                    if [ "$SHARD_INDEX" = 4 ]; then mine=4; fi ;;
-                                # Run 50176045659: sky used 160 s plus
-                                # 382 s under leaks on the slowest leg (-4).
-                                test_gpu_sky) mine=1 ;;
-                                # Run 50249108415: crumple took 566 s on
-                                # -4. Collision filter now links the shared
-                                # library. Move only crumple to -2.
-                                test_crumple) mine=1 ;;
+                                    if [ "$SHARD_COUNT" = 4 ]; then
+                                        if [ "$SHARD_INDEX" = 1 ]; then mine=1; fi
+                                    elif [ "$SHARD_INDEX" = 4 ]; then mine=4; fi ;;
+                                test_gpu_sky|test_crumple) mine=1 ;;
                             esac
+                            if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
+                                # Keep deaths apart from balance. The first
+                                # Intel list also has room for stream's replay.
+                                case "$name" in
+                                    test_deaths|test_stream) mine=1 ;;
+                                    *) mine=$((1 + (checksum >> 16) % 3)) ;;
+                                esac
+                            fi
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
