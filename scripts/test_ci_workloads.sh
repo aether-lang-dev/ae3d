@@ -8,7 +8,7 @@ tmp="$(mktemp -d)"
 cleanup() {
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
-    rm -f "$tmp/tests/heavy.ae"
+    rm -f "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
@@ -73,6 +73,21 @@ grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+
+# Direct uses of omitted exports take the source route. A comment, string,
+# similar symbol or method of a different receiver must not opt a suite out.
+cat >"$tmp/library.log" <<'EOF'
+warning: function 'core_instance_runs' has a parameter type that isn't representable in the --emit=lib ABI; skipping alias stub
+warning: function 'clips_keys_kept' returns a tuple; --emit=lib alias stub skipped
+EOF
+printf '%s\n' 'import ae3d.core' 'x = core.instance_runs(m)' >"$tmp/a.ae"
+printf '%s\n' 'import ae3d.clips' 'x = foo(clips.keys_kept (m))' >"$tmp/b.ae"
+printf '%s\n' 'import ae3d.clips' 'println("clips.keys_kept(a)") // clips.keys_kept(a)' \
+    'clips.keys_kept_extra()' 'core.instance_runs(m)' >"$tmp/c.ae"
+excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae")"
+test "$excluded" = " $tmp/a.ae  $tmp/b.ae "
+: >"$tmp/library.log"
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")"
 
 # The pinned compiler cannot use shader vector declarations or trailing
 # quotes across the package boundary. Keep working imports on the library
