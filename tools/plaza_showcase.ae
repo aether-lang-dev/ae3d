@@ -222,6 +222,8 @@ struct Walker {
     scuff: ptr                       // float[12]: per foot its heel's x z, its toe's x z, 1 known, metres dragged this step (scuffing)
     drawn: ptr                       // its pose as drawn this step, and in the rig's space
     worlds: ptr
+    score_extent: Span
+    feet_ready: bool
     score_points: ptr              // four drawn points for overlap comparisons
     score_position: Vec3           // walking origin or ragdoll pelvis this step
     score_thrown: bool
@@ -280,7 +282,15 @@ struct Plaza {
     worst_frame_ns: long
     last_ns: long
     prof_game: int                   // AE3D_PROFILE=1: its step's sections (ae3d.profiler), -1 not made
+    segments: ptr                    // reusable capsule endpoints and radii for one struck figure
     prof_measures: int
+    prof_prepare: int
+    prof_through: int
+    prof_heads: int
+    prof_trodden: int
+    prof_score: int
+    prof_meter: int
+    prof_launches: int
     prof_report: int
     prof_sim: int                    // the engine's "frame: simulation"
     prof_scene: int                  // and that less the plaza's measures and report: the scene's own
@@ -549,6 +559,7 @@ start(state: ptr, e: *Engine) {
     p.engine = e as ptr
     p.view = view_new(e) as ptr
     physics.attach(e)
+    physics.set_static_query_cache(physics.of(e), true)
     build_plaza(p, e)
     if !lanes_clear(p) { exit(1) }
     build_car(p, e)
@@ -986,6 +997,13 @@ fixed(state: ptr, e: *Engine, step: float) {
         p.prof_game = profiler.section("plaza: the car, errands, the struck's way back")
         p.prof_measures = profiler.section("plaza: its measures (not a game's)")
         p.prof_report = profiler.section("plaza: its report every 5 s (not a game's)")
+        p.prof_prepare = profiler.section("plaza measures: prepare")
+        p.prof_through = profiler.section("plaza measures: through")
+        p.prof_heads = profiler.section("plaza measures: heads")
+        p.prof_trodden = profiler.section("plaza measures: trodden")
+        p.prof_score = profiler.section("plaza measures: score")
+        p.prof_meter = profiler.section("plaza measures: meter")
+        p.prof_launches = profiler.section("plaza measures: launches")
         p.prof_sim = profiler.section("frame: simulation")
         p.prof_scene = profiler.section("plaza: the frame's simulation less its measures and report")
     }
@@ -1002,13 +1020,21 @@ fixed(state: ptr, e: *Engine, step: float) {
     }
     clock = profiler.add(p.prof_game, clock)
     if core.env_int("AE3D_HASH", 0) > 0 { hash_step(p) }
+    phase = profiler.now()
     prepare_scores(p)
+    phase = profiler.add(p.prof_prepare, phase)
     through(p, step)
+    phase = profiler.add(p.prof_through, phase)
     heads(p, step)
+    phase = profiler.add(p.prof_heads, phase)
     trodden(p, step)
+    phase = profiler.add(p.prof_trodden, phase)
     score(p, step)
+    phase = profiler.add(p.prof_score, phase)
     meter(p, step)
+    phase = profiler.add(p.prof_meter, phase)
     launches(p)
+    phase = profiler.add(p.prof_launches, phase)
     profiler.add(p.prof_measures, clock)
 }
 
@@ -1743,6 +1769,7 @@ ragdoll_of(w: *Walker) -> *Ragdoll { return physanim.ragdoll_of(character.physan
 // CAR_SINK is held past a contact's give: two bodies lying one on the other
 // touch within it.
 inside(a: *Walker, b: *Walker) -> bool {
+    if apart(a.score_extent, b.score_extent) { return false }
     ta = a.thick as float[]
     tb = b.thick as float[]
     i = 0
@@ -1842,9 +1869,13 @@ prepare_scores(p: *Plaza) {
     i = 0
     while i < p.count {
         w = ws[i] as *Walker
+        w.feet_ready = false
         part = 0
         while part < 4 {
-            put3(w.score_points as float[], part * 3, drawn_point(w, part))
+            point = drawn_point(w, part)
+            put3(w.score_points as float[], part * 3, point)
+            radius = (w.thick as float[])[part]
+            include_point(&w.score_extent, point, radius, part == 0)
             part = part + 1
         }
         w.score_thrown = thrown(w)
@@ -2400,6 +2431,9 @@ trodden(p: *Plaza, step: float) {
             if lying { phase = 1 }
             if down.state == RISING { phase = 2 }
             if down.state == RISEN { phase = 3 }
+            if p.segments == null { p.segments = calloc(physics.MAX_BONE_COUNT * 7, 8) }
+            count = physics.ragdoll_bone_count(r)
+            extent = body_span(p.segments as float[], r, count)
             j = 0
             while j < p.count {
                 w = ws[j] as *Walker
@@ -2407,7 +2441,7 @@ trodden(p: *Plaza, step: float) {
                     p.trodden_seconds = p.trodden_seconds + step
                     if lying { p.trodden_lying = p.trodden_lying + step }
                 }
-                if j != i && w.state == WALKING && foot_in_body(w, r) {
+                if j != i && w.state == WALKING && foot_in_body(w, p.segments as float[], count, extent) {
                     feet_in[phase] = feet_in[phase] + step
                     if core.env_int("AE3D_FEET_IN", 0) == 1 { println("    feet in: walker ${j} in ${i}'s body (phase ${phase}) at ${p.seconds} s") }
                 }
@@ -2418,24 +2452,66 @@ trodden(p: *Plaza, step: float) {
     }
 }
 
-// Whether a foot of walker `w`, as drawn, is inside one of ragdoll `r`'s
-// bodies: the line from its ankle to its ball inside a body's capsule (a
-// foot resting on a limb keeps it a sole's thickness out).
-foot_in_body(w: *Walker, r: *Ragdoll) -> bool {
-    c = w.person as *Character
-    a = character.animator_of(c)
+// A conservative projection onto the ground. Only reject separated pairs.
+// Derive the bounds from the exact points used below, even during a fall.
+struct Span {
+    low_x: float
+    high_x: float
+    low_z: float
+    high_z: float
+}
+
+include_point(s: *Span, v: Vec3, radius: float, first: bool) {
+    if first || v.x - radius < s.low_x { s.low_x = v.x - radius }
+    if first || v.x + radius > s.high_x { s.high_x = v.x + radius }
+    if first || v.z - radius < s.low_z { s.low_z = v.z - radius }
+    if first || v.z + radius > s.high_z { s.high_z = v.z + radius }
+}
+
+apart(a: Span, b: Span) -> bool {
+    return a.high_x < b.low_x || b.high_x < a.low_x || a.high_z < b.low_z || b.high_z < a.low_z
+}
+
+// Read a struck person's capsules once per step, shared by both feet of
+// every walker. The next struck person reuses the same scratch space.
+body_span(data: float[], r: *Ragdoll, count: int) -> Span {
+    bounds = Span {}
+    q = 0
+    while q < count {
+        s1, s2, radius = physics.ragdoll_bone_segment(r, q)
+        put3(data, q * 7, s1)
+        put3(data, q * 7 + 3, s2)
+        data[q * 7 + 6] = radius
+        include_point(&bounds, s1, radius, q == 0)
+        include_point(&bounds, s2, radius, false)
+        q = q + 1
+    }
+    return bounds
+}
+
+// Test the same ankle-to-ball segments against the original capsules.
+// The animated pose can differ from the drawn pose used for overlap.
+foot_in_body(w: *Walker, data: float[], count: int, extent: Span) -> bool {
+    a = character.animator_of(w.person as *Character)
     rig = animator.rig(a)
-    if w.feet_pose == null { w.feet_pose = pose.new(rig) }
-    pose.world(rig, animator.pose_now(a), w.feet_pose)
+    if !w.feet_ready {
+        if w.feet_pose == null { w.feet_pose = pose.new(rig) }
+        pose.world(rig, animator.pose_now(a), w.feet_pose)
+        w.feet_ready = true
+    }
     side = 0
     while side < 2 {
         foot = ikrig.to_ground(rig, pose.translation(w.feet_pose, pose.human(rig, pose.FOOT_L + side * 4)))
         ball = ikrig.to_ground(rig, pose.translation(w.feet_pose, pose.human(rig, pose.BALL_L + side * 4)))
-        q = 0
-        while q < physics.ragdoll_bone_count(r) {
-            s1, s2, radius = physics.ragdoll_bone_segment(r, q)
-            if physics.segments_apart(foot, ball, s1, s2) < radius { return true }
-            q = q + 1
+        line = Span {}
+        include_point(&line, foot, 0.0, true)
+        include_point(&line, ball, 0.0, false)
+        if !apart(line, extent) {
+            q = 0
+            while q < count {
+                if physics.segments_apart(foot, ball, get3(data, q * 7), get3(data, q * 7 + 3)) < data[q * 7 + 6] { return true }
+                q = q + 1
+            }
         }
         side = side + 1
     }
@@ -3107,6 +3183,8 @@ main() {
     if p.gaits != null { character.gaits_free(p.gaits as *Gaits) }
     if p.get_ups != null { character.get_ups_free(p.get_ups as *GetUps) }
     if p.vehicle != null { physics.vehicle_free(p.vehicle as *Vehicle) }
+    if p.segments != null { free(p.segments) }
+    if p.feet_in != null { free(p.feet_in) }
     if p.wheels != null { free(p.wheels) }
     if p.blocks != null { free(p.blocks) }
     if p.view != null { core.camera_free(p.view as *Camera) }
