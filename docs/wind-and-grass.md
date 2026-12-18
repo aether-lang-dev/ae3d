@@ -27,7 +27,10 @@ core.model_set_sway(reeds, core.SWAY_GRASS, 0.8, 1.2)
   `engine.wind_direction` read it back. Its clock is the engine's frame
   (`core.wind_advance`): a held or paused frame stands still, and a program
   driving its own loop calls `core.wind_advance(seconds)` itself.
-  `core.wind_set_clock(t)` puts it at a moment (tests, replays).
+  `core.wind_set_clock(t)` seeks to a moment for tests and replays.
+  Each view restarts cloud sampling on the next draw so clouds from the
+  previous time cannot bleed into the new image. Use `core.wind_advance`
+  for continuous play to keep the samples accumulated by earlier frames.
 - **A model's sway.** `core.model_set_sway(m, mode, stiffness, height_ref)`:
   - `SWAY_TREE`: the trunk bent from its foot, its top furthest; its leaves --
     any surface whose material is an alpha cutout (`model_set_cutout`, glTF

@@ -40,6 +40,14 @@ time, even if GitHub filled in a start timestamp. The report only calls out
 a failure to acquire a hosted runner when the check annotation confirms it.
 A failed-only retry can reuse successful jobs from an earlier attempt.
 
+## Vulkan validation assignments
+
+Use `AE3D_CI_TIER=suites AE3D_CI_SHARD=1/6 bash ci.sh --list-validation`
+to see which tests run again under the Khronos layer on the second Linux
+worker. Each rerun follows its executable. The workload test compares
+the combined assignments with an unsharded run and checks that each
+worker builds everything on its validation list.
+
 ## Build and benchmark costs
 
 The CI build report groups source builds by the reason they skipped the
