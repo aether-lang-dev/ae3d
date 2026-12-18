@@ -15,6 +15,34 @@ perf backend=vulkan frames=110 fps=86 gpu_shadow_ms=0.03 gpu_scene_ms=7.25 gpu_p
 perf stages camdepth=0.03 sky=6.68 opaque=0.20 occlusion=0.06 transparent=0.28 sorts=0.00 rays=0.00 maps=0.03 lamps=0.00 lighting=0.00 grass=0.00 fog=0.00 screen_pass=0.00 composite=0.01 post_rest=0.00 ssr=0.00
 ```
 
+Vulkan also reports `perf descriptors` per measured frame. Use it to
+distinguish frequent binding from changes to the resources being bound.
+
+| Counter | What it measures |
+| --- | --- |
+| `scene_binds` | Commands binding the scene sets with a dynamic uniform offset |
+| `lookups` | Requests for a draw descriptor set |
+| `probes` | Cache cells examined while resolving those requests |
+| `writes` | Draw sets populated on a cache miss, including recycled sets |
+| `uniform_bytes` | Payload copied into the uniform ring, including skin palettes and excluding alignment gaps |
+
+A stable scene can bind thousands of sets and write none after warmup.
+When `probes` is close to `lookups`, most requests resolve in the first
+cell. A collision falls back to comparing the full texture tuple in the
+frame slot. Each lookup checks the ring generation before reusing a set.
+
+Use `frame.stats` on a held frame to find which pass accounts for a budget
+change. Vulkan reports a `submissions` object with `shadow` (cascades and
+lamp maps), `depth` (camera replay), `opaque`, `grass` and `other`. Each
+contains `draw_calls`, `program_binds` and `material_binds`. Add all five
+for each bind total. For the draw total omit `depth`, whose geometry is
+already counted in the colour pass. Add its draws back to count replay
+work. The counters describe the commands tracked by the renderer.
+
+`AE3D_PERF=1` prints the corresponding averages as `perf submissions`
+lines. A material switch counts a change in resources. A scene bind
+also happens when only the uniform offset changes.
+
 On Vulkan the frame is split by twenty timestamps -- the start, the
 crowds' sorts done, the grass placed, the rays' structure built, the cascades, the end of
 the shadow work; lighting setup, the camera depth, the opaque draws, the grass's blades,

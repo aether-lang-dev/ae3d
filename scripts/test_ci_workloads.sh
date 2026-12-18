@@ -42,7 +42,7 @@ check_split() {
         for suite in test_cpucanvas test_camera_roll test_morph test_instance_opacity; do
             grep -Fxq "tests/$suite.ae" "$tmp/whole"
         done
-        for suite in test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text; do
+        for suite in test_camera_path test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_world_text; do
             if [ "$AE3D_CI_GPU" = 0 ]; then
                 if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi
             else
@@ -165,6 +165,8 @@ done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
 grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 # These suites also time their own consumer code.
+grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
