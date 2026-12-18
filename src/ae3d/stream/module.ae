@@ -139,6 +139,8 @@ struct Streamer {
     nx: int
     nz: int
     cells: ptr                   // list of *Cell, row by row
+    candidates: ptr              // borrowed cells in manifest order
+    spans: ptr                   // int[2 * nz], half-open x range per row
     base: string                 // the manifest's directory
     radius: float
     margin: float
@@ -204,6 +206,8 @@ open(path: string) -> *Streamer {
     }
     st.base = directory_of(path)
     st.cells = list.new()
+    st.candidates = list.new()
+    st.spans = calloc(st.nz, 8)
     iz = 0
     while iz < st.nz {
         ix = 0
@@ -362,26 +366,70 @@ focus(st: *Streamer, x: float, z: float) {
     st.focus_count = st.focus_count + 1
 }
 
+// A row can cover several players. Merge their ranges before walking the
+// row so a cell appears once and distance ties keep manifest order.
+extend_row(st: *Streamer, row: int, lo: int, hi: int) {
+    spans = st.spans as int[]
+    at = row * 2
+    if spans[at + 1] == 0 || lo < spans[at] { spans[at] = lo }
+    if hi > spans[at + 1] { spans[at + 1] = hi }
+}
+
+// Last update retained spans for live layers. Add this frame's foci
+// before visiting either, including when all players have teleported.
+select_rows(st: *Streamer) {
+    list.clear(st.candidates)
+    radius = st.radius
+    if st.far > radius { radius = st.far }
+    k = 0
+    while k < st.focus_count {
+        x = (st.foci as float[])[2 * k] - st.x0
+        z = (st.foci as float[])[2 * k + 1] - st.z0
+        // Include both cells touching an exact grid line. The circular
+        // distance check in update still decides what to load or evict.
+        lo = core.clampf((x - radius) / st.cell - 1.0, 0.0, st.nx as float) as int
+        hi = core.clampf((x + radius) / st.cell + 2.0, 0.0, st.nx as float) as int
+        row = core.clampf((z - radius) / st.cell - 1.0, 0.0, st.nz as float) as int
+        end = core.clampf((z + radius) / st.cell + 2.0, 0.0, st.nz as float) as int
+        while row < end && lo < hi {
+            extend_row(st, row, lo, hi)
+            row = row + 1
+        }
+        k = k + 1
+    }
+}
+
 // What arrived, what is wanted and what is not, the loads begun and the
 // frame's budget given to the renderer.
 update(st: *Streamer) {
     st.frame = st.frame + 1
     worker.drain(0)
-    n = list.size(st.cells)
+    select_rows(st)
     reach = st.radius + st.margin
     far_reach = st.far + st.margin
-    i = 0
-    while i < n {
-        c = list.get_raw(st.cells, i) as *Cell
-        c.distance = distance_to(st, c)
-        // A layer with no file is nothing to load.
-        if c.full.file != "" { want(st, c, c.full, c.distance <= st.radius, c.distance <= reach) }
-        if c.far.file != "" && st.far > 0.0 {
-            want(st, c, c.far, c.distance <= st.far, c.distance <= far_reach)
-        } else if c.far.state != UNLOADED {
-            want(st, c, c.far, false, false)
+    spans = st.spans as int[]
+    row = 0
+    while row < st.nz {
+        at = row * 2
+        i = spans[at]
+        stop = spans[at + 1]
+        spans[at + 1] = 0
+        while i < stop {
+            c = list.get_raw(st.cells, row * st.nx + i) as *Cell
+            c.distance = distance_to(st, c)
+            if c.full.file != "" { want(st, c, c.full, c.distance <= st.radius, c.distance <= reach) }
+            if c.far.file != "" && st.far > 0.0 {
+                want(st, c, c.far, c.distance <= st.far, c.distance <= far_reach)
+            } else if c.far.state != UNLOADED {
+                want(st, c, c.far, false, false)
+            }
+            if c.full.state != UNLOADED || c.far.state != UNLOADED {
+                extend_row(st, row, i, i + 1)
+            }
+            list.add_raw(st.candidates, c as ptr)
+            i = i + 1
         }
-        i = i + 1
+        row = row + 1
     }
     begin_loads(st)
     attach(st)
@@ -432,8 +480,8 @@ begin_loads(st: *Streamer) {
     while st.in_flight < st.loads {
         best = null as *Cell
         i = 0
-        while i < list.size(st.cells) {
-            c = list.get_raw(st.cells, i) as *Cell
+        while i < list.size(st.candidates) {
+            c = list.get_raw(st.candidates, i) as *Cell
             if c.full.file != "" && c.full.state == UNLOADED && c.distance <= st.radius &&
                (best == null || c.distance < best.distance) {
                 best = c
@@ -446,8 +494,8 @@ begin_loads(st: *Streamer) {
             // A stand-in where its cell is not wanted: inside the radius the
             // cell itself is coming.
             i = 0
-            while i < list.size(st.cells) {
-                c = list.get_raw(st.cells, i) as *Cell
+            while i < list.size(st.candidates) {
+                c = list.get_raw(st.candidates, i) as *Cell
                 if c.far.file != "" && st.far > 0.0 && c.far.state == UNLOADED && c.distance <= st.far &&
                    c.distance > st.radius && (best == null || c.distance < best.distance) {
                     best = c
@@ -461,6 +509,8 @@ begin_loads(st: *Streamer) {
 }
 
 load(st: *Streamer, c: *Cell, l: *Layer) {
+    // Even if the focus disappears next frame, drain or cancel this load.
+    extend_row(st, c.iz, c.ix, c.ix + 1)
     l.state = LOADING
     l.loads = l.loads + 1
     st.in_flight = st.in_flight + 1
@@ -551,8 +601,8 @@ attach(st: *Streamer) {
         best = null as *Cell
         best_layer = null as *Layer
         i = 0
-        while i < list.size(st.cells) {
-            c = list.get_raw(st.cells, i) as *Cell
+        while i < list.size(st.candidates) {
+            c = list.get_raw(st.candidates, i) as *Cell
             if (c.full.state == LOADED || c.full.state == ATTACHING) && (best == null || c.distance < best.distance) {
                 best = c
                 best_layer = c.full
@@ -748,8 +798,8 @@ detach(st: *Streamer, c: *Cell, l: *Layer) {
 // A stand-in drawn while its cell is not all there.
 show_stand_ins(st: *Streamer) {
     i = 0
-    while i < list.size(st.cells) {
-        c = list.get_raw(st.cells, i) as *Cell
+    while i < list.size(st.candidates) {
+        c = list.get_raw(st.candidates, i) as *Cell
         if c.far.state == RESIDENT || c.far.state == ATTACHING {
             show = c.full.state != RESIDENT
             k = 0
@@ -788,6 +838,8 @@ stream_free(st: *Streamer) {
         heap.free(c)
         i = i + 1
     }
+    free(st.spans)
+    list.free(st.candidates)
     list.free(st.cells)
     events_clear(st)
     list.free(st.events)

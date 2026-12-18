@@ -7,9 +7,16 @@ export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
     rm -f "$tmp/VkLayer_khronos_validation.json"
+    if [ -d "$tmp/stamp" ]; then
+        rm -f "$tmp/stamp/native/platform/metal_surface.m" "$tmp/stamp/native/dlss/"{stub.c,streamline.h,streamline.cpp}
+        rm -f "$tmp/stamp/"{ae,aetherc,stamp.sh}
+        rmdir "$tmp/stamp/"{src,deps/aephysics,deps,native/platform,native/dlss,native} "$tmp/stamp"
+    fi
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
-    rm -f "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    rm -f "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    if [ -d "$tmp/stream/build" ]; then rmdir "$tmp/stream/build" "$tmp/stream"; fi
+    rm -f "$tmp/test_stream.out"
     rm -f "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
     if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
@@ -35,6 +42,30 @@ trap cleanup EXIT
         [ "$(validation_messages <<< "$message")" = "$message" ]
     done
     [ -z "$(validation_messages <<< 'Insert instance layer "VK_LAYER_KHRONOS_validation"')" ]
+)
+# A library consumer bypasses build.sh. Only the native sources used
+# by ae build can invalidate this cache. The SDK adapter stays separate.
+(
+    mkdir -p "$tmp/stamp/"{src,deps/aephysics,native/platform,native/dlss}
+    sed -n '/^LIB_BUILD_ARGS=/,/^}/p' ci.sh > "$tmp/stamp/stamp.sh"
+    cd "$tmp/stamp"
+    . ./stamp.sh
+    touch ae aetherc native/platform/metal_surface.m native/dlss/{stub.c,streamline.h}
+    chmod +x ae aetherc
+    export PATH="$PWD:$PATH"
+    before="$(engine_library_stamp)"
+    [ -n "$before" ]
+    echo change > native/dlss/streamline.cpp
+    [ "$before" = "$(engine_library_stamp)" ]
+    for input in native/platform/metal_surface.m native/dlss/stub.c native/dlss/streamline.h; do
+        echo change > "$input"
+        after="$(engine_library_stamp)"
+        [ "$before" != "$after" ]
+        before="$after"
+    done
+    [ "$before" != "$(AETHER_LDFLAGS_EXTRA=-L/sample engine_library_stamp)" ]
+    rm -f native/dlss/streamline.h
+    if engine_library_stamp >/dev/null 2>&1; then exit 1; fi
 )
 mkdir "$tmp/tests"
 mkdir -p "$tmp/.github/workflows"
@@ -78,6 +109,7 @@ check_split() {
         if [ "$tier:$k/$n" = leaks:4/5 ]; then
             grep -Fxq tests/test_deaths.ae "$tmp/part"
             grep -Fxq tests/test_knockdowns.ae "$tmp/part"
+            grep -Fxq tests/test_stream.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
             leaks:1/5)
@@ -186,9 +218,10 @@ grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
-grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
+grep -Fxq "tests/test_ik_constraints.ae library 2" "$tmp/whole"
 # The horde's tight per-entity phase loop depends on inlining.
 grep -Fxq "tests/test_horde_scale.ae optimised 1" "$tmp/whole"
 grep -l '^// ci: consumer-optimised' tests/test_*.ae > "$tmp/parts"
@@ -225,10 +258,10 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     JOBS=2
     BUILD_DIR="$tmp"
     echo '// ci: engine-optimised' >"$tmp/tests/heavy.ae"
-    touch "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
+    touch "$tmp/tests/test_knockdowns.ae" "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
     echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
     SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/test_late.ae $tmp/tests/first.ae"
-    SUITES_BUILT="$SUITES $tmp/tests/heavy.ae"
+    SUITES_BUILT="$SUITES $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae"
     prepare_builds() { :; }
     build_costs() { :; }
     engine_library_said() { :; }
@@ -250,7 +283,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
         echo "${1##*/}" >>"$tmp/ran"
     }
     . scripts/run_built_suites.sh
-    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae heavy.ae)"
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_knockdowns.ae test_time.ae test_early.ae heavy.ae)"
 )
 
 # A single worker, a normal tier or a windowed run keeps the serial path.
@@ -285,6 +318,27 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
+)
+
+# A second stream drive writes only inside its private directory, while
+# leaks launches the binary from the real build tree.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks
+    leak_dir="$tmp"
+    JOBS=2
+    AE3D_CI_GPU=0
+    LEAK_BACKENDS=both
+    RUN_LIMIT=300
+    original="$PWD"
+    bounded() {
+        test "$PWD" = "$tmp/stream" && test -d build &&
+        test "$5" = "$original/build/test_stream" && echo isolated
+    }
+    start_early_leak test_stream
+    wait "$early_leak_pid"
+    grep -Fxq isolated "$tmp/test_stream.out"
+    test "$PWD" = "$original"
 )
 
 # Keep shader scratch local to the worker, never race a fixture writer.

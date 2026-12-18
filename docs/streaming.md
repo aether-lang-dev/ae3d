@@ -19,6 +19,17 @@ holds one row's models and not the city's. Building and baking take 34 s,
 10 s of that the bake, at 274 MB peak resident (M1 Pro). The stream holds
 about 60 cells and 220 MB at its peak.
 
+Set `AE3D_VIEW=crane` to climb from the moving street camera to the roofs
+and descend again. The shot follows a lead car past oncoming traffic,
+with wheel rotation driven by distance travelled. The traffic is scripted
+for this camera and does not participate in the physics test. The shot
+uses volumetric haze and road reflections. It starts level for two seconds, then repeats
+every 24 seconds. `AE3D_VIEW=aerial` and `AE3D_VIEW=corner` stay above
+the city. Set `AE3D_ALTITUDE` in metres for these views. It defaults to
+48 m, or 55 m for the corner. `AE3D_HEIGHT` controls the window in pixels.
+`AE3D_SPEED` sets the drive in metres per second and defaults to 9.
+`AE3D_DRIVE=0` holds the starting view.
+
 ## Baking
 
 ```
@@ -58,6 +69,10 @@ bake writes, under the directory:
     so no crack opens between them.
   - Each material's texture is replaced by the texture's mean colour (in
     linear light) baked into its diffuse. A stand-in holds no texture.
+  - Adjacent triangle ranges with identical baked materials share a draw.
+    Their vertex and index order stays the same. Rebuild existing cell
+    files once with `AE3D_REBAKE=1` in Open World to get the smaller
+    group tables.
 - `world.json`: the cell size, the origin, the size in cells, and each
   cell's two files.
 
@@ -87,6 +102,18 @@ Each cell moves through these states:
 | loaded | Decoded, waiting for the frame's budget. |
 | attaching | Its models are going to the renderer, as many each frame as the budget allows, and at least one, so no cell waits for ever. |
 | resident | Every model is in. |
+
+The streamer tracks the range of columns to visit on each row. It merges
+the ranges around every focus with cells still loading or held from the
+previous frame. Visiting cells in manifest order preserves tie breaks.
+Two players far apart along the same row can still require a scan between
+them. The index costs two integers per row plus a reusable list of cell
+references. It does not change the size of the manifest.
+
+Run `tools/bench_stream_grid.ae` to isolate selection time for one and
+two moving foci without asset files. Use `tests/test_stream.ae` for
+residency and navigation, and `tests/test_stream_drive.ae` for colliders
+and the 99th percentile of frame time on the moving drive.
 
 A cell is wanted when its square comes within the radius of any focus. It
 is kept until it is past the radius plus the margin, so a focus pacing

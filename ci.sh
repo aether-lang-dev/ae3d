@@ -1035,7 +1035,8 @@ engine_library_said() {   # after the suites' builds: how the library went
 # The library from the last run, while nothing it is built from has changed:
 # kept under AE3D_AETHERC_CACHE (the workflow restores and saves that
 # directory with the compile cache), with a stamp that hashes every file
-# under src/ and deps/aephysics, path and content, the ae and aetherc it was
+# under src/ and deps/aephysics plus the native platform sources and DLSS
+# stub used by ae build, path and content, the ae and aetherc it was
 # built by, and how. Built anew on every shard of every run, it was the
 # longest thing in a warm linux-3's build step: 361 s, where the 48 suites
 # that stayed on build.sh took 424 s from their own cache. A run whose change
@@ -1044,14 +1045,15 @@ LIB_BUILD_ARGS="--emit=lib --package ae3d --shared-runtime --with=fs,net,os,exte
 engine_library_stamp() {
     if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
     {
-        $lib_sum "$(command -v ae)" "$(command -v aetherc)" | cut -d' ' -f1
+        $lib_sum "$(command -v ae)" "$(command -v aetherc)" | cut -d' ' -f1 || return 1
         echo "$LIB_BUILD_ARGS"
         # The package carries the linker's rpath as well as the compiled
         # engine. A different dependency prefix needs a fresh library.
         if [ -n "${AETHER_CFLAGS_EXTRA:-}${AETHER_LDFLAGS_EXTRA:-}" ]; then
             printf '%s\n' "${AETHER_CFLAGS_EXTRA:-}" "${AETHER_LDFLAGS_EXTRA:-}"
         fi
-        find src deps/aephysics -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
+        find src deps/aephysics native/platform native/dlss/stub.c native/dlss/streamline.h \
+            -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
             tr '\n' '\0' | xargs -0 $lib_sum
     } | $lib_sum | cut -d' ' -f1
 }
@@ -1063,9 +1065,14 @@ engine_library() {   # engine_library <dir> <ext>
     lib_cache=""
     lib_from=built
     if [ -n "${AE3D_AETHERC_CACHE:-}" ]; then
-        lib_cache="$AE3D_AETHERC_CACHE/libae3d"
-        lib_stamp="$(engine_library_stamp)"
-        if [ -f "$lib_cache/$lib_file" ] && [ -f "$lib_cache/stamp" ] &&
+        # A partial hash cannot identify a package. Skip both restore
+        # and save if a dependency could not be read.
+        if lib_stamp="$(engine_library_stamp)" && [ -n "$lib_stamp" ]; then
+            lib_cache="$AE3D_AETHERC_CACHE/libae3d"
+        else
+            echo "libae3d cache disabled because a build input could not be hashed" >&2
+        fi
+        if [ -n "$lib_cache" ] && [ -f "$lib_cache/$lib_file" ] && [ -f "$lib_cache/stamp" ] &&
            [ "$(cat "$lib_cache/stamp")" = "$lib_stamp" ] &&
            cp "$lib_cache/$lib_file" "$lib_dir/$lib_file" &&
            cp "$lib_cache/build.log" "$lib_dir/build.log"; then
