@@ -1,9 +1,9 @@
 leak_one() {   # leak_one <name>
     # A timeout can truncate the entire pool before ordered reporting.
     # Keep worker progress separate from the heap report we parse below.
-    local started=$SECONDS rc=0
+    local started=$SECONDS rc=0 executable="${2:-./build/$1}"
     printf '        leaks start %s\n' "$1"
-    AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "./build/$1" >"$leak_dir/$1.out" 2>&1 || rc=$?
+    AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "$executable" >"$leak_dir/$1.out" 2>&1 || rc=$?
     printf '        leaks end %s in %d s (exit %d)\n' "$1" "$((SECONDS - started))" "$rc"
     return "$rc"
 }
@@ -19,6 +19,11 @@ start_early_leak() {
     [ -n "${leak_dir:-}" ] && [ -z "$early_leak_pid" ] || return 0
     case "$1" in
         test_knockdowns|test_balance) ;;
+        test_stream)
+            # The drive writes its own world, textures and round-trip files
+            # under build/. Never let the two processes share those files.
+            mkdir -p "$leak_dir/stream/build" || return 0
+            ;;
         test_gpu_sky)
             # Golden generation writes shared fixtures. During normal CI
             # Aether's os.temp_dir() respects TMPDIR for GLSL and SPIR-V.
@@ -30,7 +35,13 @@ start_early_leak() {
     early_leak_name=$1
     (
         if [ "$1" = test_gpu_sky ]; then export TMPDIR="$leak_dir/sky"; fi
-        leak_one "$1"
+        if [ "$1" = test_stream ]; then
+            executable="$PWD/build/$1"
+            cd "$leak_dir/stream" || exit 1
+            leak_one "$1" "$executable"
+        else
+            leak_one "$1"
+        fi
     ) &
     early_leak_pid=$!
 }

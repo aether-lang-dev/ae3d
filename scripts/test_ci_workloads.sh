@@ -10,6 +10,8 @@ cleanup() {
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    if [ -d "$tmp/stream/build" ]; then rmdir "$tmp/stream/build" "$tmp/stream"; fi
+    rm -f "$tmp/test_stream.out"
     rm -f "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
     if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
@@ -78,6 +80,7 @@ check_split() {
         if [ "$tier:$k/$n" = leaks:4/5 ]; then
             grep -Fxq tests/test_deaths.ae "$tmp/part"
             grep -Fxq tests/test_knockdowns.ae "$tmp/part"
+            grep -Fxq tests/test_stream.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
             leaks:1/5)
@@ -285,6 +288,27 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
+)
+
+# A second stream drive writes only inside its private directory, while
+# leaks launches the binary from the real build tree.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks
+    leak_dir="$tmp"
+    JOBS=2
+    AE3D_CI_GPU=0
+    LEAK_BACKENDS=both
+    RUN_LIMIT=300
+    original="$PWD"
+    bounded() {
+        test "$PWD" = "$tmp/stream" && test -d build &&
+        test "$5" = "$original/build/test_stream" && echo isolated
+    }
+    start_early_leak test_stream
+    wait "$early_leak_pid"
+    grep -Fxq isolated "$tmp/test_stream.out"
+    test "$PWD" = "$original"
 )
 
 # Keep shader scratch local to the worker, never race a fixture writer.
