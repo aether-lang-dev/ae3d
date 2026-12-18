@@ -124,6 +124,16 @@ if [ "$SHARD_INDEX" -ge "$SHARD_COUNT" ]; then
     exit 2
 fi
 first_shard() { [ "$SHARD_INDEX" = 0 ]; }
+
+# Run 50297828800 spent 424 seconds on knockdowns and 640 under leaks
+# on macos-4. Keep its deterministic seed sweep intact, then divide the
+# five independent landing variants across the last two leak workers.
+# Both the ordinary process and leaks inherit the same batch.
+case "$TIER:$SHARD" in
+    leaks:3/5) export AE3D_KNOCK_BATCH=1 ;;
+    leaks:4/5) export AE3D_KNOCK_BATCH=2 ;;
+    *) unset AE3D_KNOCK_BATCH ;;
+esac
 # Rotate optimised examples separately. The editor runner gets two in
 # five of each group. Scenes need all the examples on their own runner.
 example_sources() {
@@ -279,10 +289,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             case "$name" in
                                 test_deaths) mine=4 ;;
                                 test_balance) mine=2 ;;
-                                # Run 50138081882: macos-2 took 50 min
-                                # against 24 on -4. Move its 389 s suite.
-                                # Six tests on -3 can now reuse libae3d.
-                                test_knockdowns) mine=3 ;;
+                                test_knockdowns)
+                                    mine=3
+                                    if [ "$SHARD_INDEX" = 4 ]; then mine=4; fi ;;
                                 # Run 50176045659: sky used 160 s plus
                                 # 382 s under leaks on the slowest leg (-4).
                                 test_gpu_sky) mine=1 ;;

@@ -3384,6 +3384,12 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the nearest
   `n` (at most ten), for a scene of many small lamps whose faces cost more
   than their shadows give.
+- **Spotlights.** A narrow headlight pointing along one cube axis needs
+  one face. Both renderers test the outer cone against the face planes
+  and keep every face the beam can touch, including shared edges and
+  corners. A rotating spotlight can reuse an unchanged tile when it turns
+  back. Point lights and cones with half angles of 90 degrees or more
+  retain all six faces.
 - **Caster visibility.** Both renderers visit each caster once per lamp
   when validating the six cached faces. One range test and three pairs of
   plane tests produce a six-bit mask. A caster on a seam can cover more
@@ -3398,9 +3404,12 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   In Night Line, press **L** to toggle platform lamp shadows and **H**
   for the counters. To start with both enabled, set `AE3D_NIGHT_SHADOWS=1`
   and `AE3D_NIGHT_STATS=1`. Use `AE3D_NO_RAYS=1` to isolate the atlas.
-- **Two layers.** A face's static casters -- plain models, whose world
-  stamp says when they move -- are drawn into a static atlas only when what
-  stands still in the face changes. The atlas the shader reads is that
+- **Two layers.** A single edit to a rigid model refreshes the affected
+  static faces. If its world transform changes on consecutive shadow
+  passes, the renderer removes its old shadow from the static atlas and
+  draws it in the moving layer. When the transform settles, the model
+  rejoins the static layer. Copies of one mesh can batch separately in
+  each layer, so a passing car can share geometry with parked cars. The atlas the shader reads is that
   layer copied up a tile at a time, with what moves on its own -- a skinned
   figure, a crowd, an instance stream whose instances changed this frame --
   drawn over the copy every frame it is there. An instance stream that

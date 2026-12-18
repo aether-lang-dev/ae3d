@@ -54,7 +54,7 @@ import ae3d.rendering
 exports (
     LampShadowStats, stats, LampShadows, lamps_new, lamps_free, choose, slot_count, lamp_of, slot_of,
     strength_of, far_of, face_matrix, face_tile, casts_onto, face_signature,
-    begin_faces, include_caster, face_mask,
+    begin_faces, lit_faces, track_motion, include_caster, face_mask,
     static_stale, static_drawn, statics_drawn, moving_was, set_moving, write_slots,
     FACE, ATLAS, ACROSS, SLOTS, FACES, NEAR, SLOT_VEC4S, FADE, view_face, set_limit, limit
 )
@@ -134,8 +134,7 @@ struct LampShadows {
     drawn_now: int               // static layers drawn this frame
     // Scratch for the choice: candidates and their distances.
     candidates: ptr
-    distances: ptr               // float[candidate_capacity]
-    candidate_capacity: int
+    distances: ptr               // float[SLOTS]
 }
 
 lamps_new() -> *LampShadows {
@@ -155,8 +154,7 @@ lamps_new() -> *LampShadows {
     s.drawn = calloc(SLOTS * FACES, 4)
     s.moving = calloc(SLOTS * FACES, 4)
     s.candidates = list.new()
-    s.candidate_capacity = 64
-    s.distances = calloc(s.candidate_capacity, 8)
+    s.distances = calloc(SLOTS, 8)
     return s
 }
 
@@ -199,6 +197,35 @@ face_matrix(s: *LampShadows, slot: int, face: int) -> Mat4 {
 // The atlas tile of a slot's face.
 face_tile(slot: int, face: int) -> int { return slot * FACES + face }
 
+// The receiver selects the dominant axis of its direction from the
+// lamp. Each face is a pyramid bounded by four planes through the lamp.
+// A cone narrower than a hemisphere misses a plane's positive half-space
+// if its unit axis projects below -sin(outer) on the inward unit normal.
+// Keep tangencies, including rounding of the GPU's f32 cone and axis.
+lit_faces(l: *Light) -> int {
+    if l == null { return 0 }
+    all = (1 << FACES) - 1
+    if l.mode != core.MODE_SPOT || l.spot_cos_outer <= 0.0 { return all }
+    if core.v3_len(l.direction) < 0.00001 { return all }
+    axis = core.v3_normalize(l.direction)
+    cosine = l.spot_cos_outer
+    sine = core.sqrt_of((1.0 - cosine) * (1.0 + cosine)) + 0.0005
+    margin = 1.41421356238 * sine
+    mask = 0
+    f = 0
+    while f < FACES {
+        look = face_direction(f)
+        up = face_up(f)
+        along = core.v3_dot(axis, look)
+        if along >= 0.0 - sine && core.abs_of(core.v3_dot(axis, up)) <= along + margin &&
+           core.abs_of(core.v3_dot(axis, core.v3_cross(look, up))) <= along + margin {
+            mask = mask | (1 << f)
+        }
+        f = f + 1
+    }
+    return mask
+}
+
 // Which way face f looks, and which way is up in it: +x, -x, +y, -y, +z,
 // -z, the cube map's own order and orientation.
 face_direction(face: int) -> Vec3 {
@@ -230,22 +257,18 @@ choose(s: *LampShadows, lights: ptr, key: *Light, cam: *Camera, range: float, in
     list.clear(s.candidates)
     frustum = core.camera_frustum(cam)
     unbounded = cam.far * 2.0
-    if lights != null {
+    if lights != null && g_limit > 0 {
         i = 0
         while i < list.size(lights) {
             l = list.get_raw(lights, i) as *Light
-            if l != null && l.mode != core.MODE_DIRECTIONAL && !l.shadowless {
+            if l != null && l != key && l.mode != core.MODE_DIRECTIONAL && !l.shadowless {
                 reach = lightgrid.reach(l, unbounded)
                 apart = core.v3_len(core.v3_sub(l.position, cam.position))
                 gap = apart - reach
                 if gap < 0.0 { gap = 0.0 }
                 seen = core.frustum_intersects_sphere(&frustum, l.position, reach)
                 traced = inner > 0.0 && apart + reach <= inner
-                if !traced && (l == key || (seen && gap < range)) {
-                    grow(s, list.size(s.candidates) + 1)
-                    (s.distances as float[])[list.size(s.candidates)] = gap
-                    list.add_raw(s.candidates, l as ptr)
-                }
+                if !traced && seen && gap < range { consider(s, l, gap) }
             }
             i = i + 1
         }
@@ -255,36 +278,10 @@ choose(s: *LampShadows, lights: ptr, key: *Light, cam: *Camera, range: float, in
     if key != null && inner > 0.0 {
         key_traced = core.v3_len(core.v3_sub(key.position, cam.position)) + lightgrid.reach(key, unbounded) <= inner
     }
-    if key != null && key.mode != core.MODE_DIRECTIONAL && !key_traced && !key.shadowless &&
-       !among(s.candidates, list.size(s.candidates), key as ptr) {
-        grow(s, list.size(s.candidates) + 1)
-        (s.distances as float[])[list.size(s.candidates)] = 0.0
-        list.add_raw(s.candidates, key as ptr)
+    if key != null && key.mode != core.MODE_DIRECTIONAL && !key_traced && !key.shadowless {
+        consider(s, key, -1.0)
     }
-    // The key first, then by distance: an insertion sort, the lists being a
-    // street's lamps and not thousands.
     n = list.size(s.candidates)
-    d = s.distances as float[]
-    i = 0
-    while i < n {
-        if list.get_raw(s.candidates, i) == key as ptr { d[i] = 0.0 - 1.0 }
-        i = i + 1
-    }
-    i = 1
-    while i < n {
-        j = i
-        while j > 0 && d[j - 1] > d[j] {
-            t = d[j - 1]
-            d[j - 1] = d[j]
-            d[j] = t
-            a = list.get_raw(s.candidates, j - 1)
-            list.set(s.candidates, j - 1, list.get_raw(s.candidates, j))
-            list.set(s.candidates, j, a)
-            j = j - 1
-        }
-        i = i + 1
-    }
-    if n > g_limit { n = g_limit }
 
     // Slots whose lamp is no longer among the chosen are freed; the rest
     // keep theirs, and the newly chosen take the free ones.
@@ -329,19 +326,26 @@ among(candidates: ptr, n: int, l: ptr) -> bool {
     return false
 }
 
-grow(s: *LampShadows, n: int) {
-    if n <= s.candidate_capacity { return }
-    old = s.distances
-    capacity = s.candidate_capacity * 2
-    while capacity < n { capacity = capacity * 2 }
-    s.distances = calloc(capacity, 8)
-    i = 0
-    while i < s.candidate_capacity {
-        (s.distances as float[])[i] = (old as float[])[i]
-        i = i + 1
+// Keep just the nearest lamps. Insert after equal distances so ties
+// follow registration order, including at the last available slot.
+consider(s: *LampShadows, lamp: *Light, gap: float) {
+    if g_limit == 0 { return }
+    d = s.distances as float[]
+    n = list.size(s.candidates)
+    at = n
+    if n == g_limit {
+        at = n - 1
+        if gap >= d[at] { return }
+    } else {
+        list.add_raw(s.candidates, lamp as ptr)
     }
-    free(old)
-    s.candidate_capacity = capacity
+    while at > 0 && d[at - 1] > gap {
+        d[at] = d[at - 1]
+        list.set(s.candidates, at, list.get_raw(s.candidates, at - 1))
+        at = at - 1
+    }
+    d[at] = gap
+    list.set(s.candidates, at, lamp as ptr)
 }
 
 // A slot given to another lamp: none of its faces holds anything yet.
@@ -450,6 +454,16 @@ begin_faces(s: *LampShadows) {
         pending[f] = 0 as long
         f = f + 1
     }
+}
+
+// Once per gather, after the world transform is current. A single edit
+// costs one static refresh. On consecutive changes retire the old shadow
+// and draw over the cached scenery until the transform settles.
+track_motion(m: *Model, animated: bool) {
+    changed = m.lamp_stamp != 0 - 1 && m.lamp_stamp != m.world_stamp
+    m.lamp_dynamic = animated || (changed && m.lamp_changed)
+    m.lamp_changed = changed
+    m.lamp_stamp = m.world_stamp
 }
 
 // Fold in draw order so each signature matches a separate face walk.
