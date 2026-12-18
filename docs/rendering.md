@@ -671,6 +671,13 @@ The setter returns false for values outside this range and leaves the
 last request intact. Read that request with `engine.gi_update_interval(e)`.
 Longer sweeps reduce the steady ray budget and increase the delay before
 a probe sees a change. The setting does not enable GI on its own.
+
+When the clear colour lights a scene, an abrupt change in any channel
+can refresh the whole probe grid on the next frame. The change in linear
+radiance must exceed both 0.05 and half the brighter value. A gradual
+fade keeps the normal sweep budget. Changing the clear colour behind a
+sky texture or an environment map leaves that lighting alone.
+
 In Night Line, press **G** to cycle through 4, 8, 16 and 1 or launch with
 `AE3D_GI_INTERVAL` set to any supported value.
 
