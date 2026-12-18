@@ -4,12 +4,15 @@
 // Keep unique, deforming parts on ae3d.breakoff.
 import std.heap
 import aephysics.dynamics
+import aephysics.hull
 import ae3d.core
 import ae3d.physics
 import ae3d.physics (Rigidbody)
 import ae3d.engine
 
-exports (Pool, pool, emit, sync, pool_free, count, sleeping, triangles, writes, capacity)
+exports (Pool, pool, emit, sync, pool_free, count, sleeping, triangles, writes, capacity, consolidate, consolidated)
+
+const GROUP_SIZE = 32
 
 extern calloc(n: int, size: int) -> ptr
 extern free(p: ptr)
@@ -25,6 +28,12 @@ struct Pool {
     resting: int
     changed: int
     cost: int
+    half: Vec3
+    groups: ptr
+    shapes: ptr
+    template: ptr
+    scan: int
+    fixed_count: int
 }
 
 // A fresh centred mesh in metres, transferred on success. Half extents
@@ -44,6 +53,7 @@ pool(e: *Engine, m: *Model, half: Vec3, density: float, pieces: int, triangle_bu
     p.asleep = calloc(limit, 4)
     p.limit = limit
     p.cost = cost
+    p.half = half
     i = 0
     while i < limit {
         o = engine.object(e, "debris", null)
@@ -63,6 +73,15 @@ pool(e: *Engine, m: *Model, half: Vec3, density: float, pieces: int, triangle_bu
 // to retire old contacts before the same body enters at its new position.
 emit(p: *Pool, at: Vec3, rotation: Quat, velocity: Vec3, spin: Vec3) {
     i = p.next
+    if p.shapes != null {
+        shape = (p.shapes as ShapeId[])[i]
+        if shape.index1 != 0 {
+            group = (p.groups as ptr[])[i / GROUP_SIZE] as *GameObject
+            if !physics.collider_remove(group, shape) { return }
+            (p.shapes as ShapeId[])[i] = dynamics.null_shape_id()
+            p.fixed_count = p.fixed_count - 1
+        }
+    }
     p.next = (i + 1) % p.limit
     rb = (p.bodies as ptr[])[i] as *Rigidbody
     if p.live == p.limit {
@@ -91,6 +110,11 @@ sync(p: *Pool) {
     i = 0
     while i < p.live {
         rb = (p.bodies as ptr[])[i] as *Rigidbody
+        if p.shapes != null && (p.shapes as ShapeId[])[i].index1 != 0 {
+            p.resting = p.resting + 1
+            i = i + 1
+            continue
+        }
         awake = physics.rigidbody_is_awake(rb)
         if awake || (p.asleep as int[])[i] == 0 {
             core.model_set_instance_transform(m, i, physics.rigidbody_position(rb), scale, dynamics.body_get_rotation(rb.body_id))
@@ -104,6 +128,46 @@ sync(p: *Pool) {
     }
 }
 
+// Call after sync, outside the physics step. Consolidated pieces stay
+// solid but cannot wake again until recycled. Bound work by the number
+// of slots inspected, even if none are asleep. Keep the dynamic slots
+// disabled for reuse and the final transforms in the same draw stream.
+consolidate(p: *Pool, slots: int) -> int {
+    if p == null || slots <= 0 || p.live == 0 || p.resting <= p.fixed_count { return 0 }
+    if p.groups == null {
+        p.groups = calloc((p.limit + GROUP_SIZE - 1) / GROUP_SIZE, 8)
+        p.shapes = calloc(p.limit, sizeof(ShapeId))
+        p.template = hull.make_box_hull(p.half.x, p.half.y, p.half.z) as ptr
+    }
+    remaining = slots
+    if remaining > p.live { remaining = p.live }
+    changed = 0
+    while remaining > 0 {
+        remaining = remaining - 1
+        i = p.scan
+        p.scan = (i + 1) % p.live
+        if (p.asleep as int[])[i] == 0 || (p.shapes as ShapeId[])[i].index1 != 0 { continue }
+        rb = (p.bodies as ptr[])[i] as *Rigidbody
+        if physics.rigidbody_is_awake(rb) { continue }
+        k = i / GROUP_SIZE
+        group = (p.groups as ptr[])[k] as *GameObject
+        if group == null {
+            group = engine.object(p.owner as *Engine, "settled debris", null)
+            (p.groups as ptr[])[k] = group as ptr
+        }
+        id = physics.placed_hull_collider(group, p.template as *HullData, physics.rigidbody_position(rb),
+                dynamics.body_get_rotation(rb.body_id), physics.material(0.6, 0.1))
+        if id.index1 == 0 { continue }
+        physics.rigidbody_set_enabled(rb, false)
+        (p.shapes as ShapeId[])[i] = id
+        changed = changed + 1
+        p.fixed_count = p.fixed_count + 1
+    }
+    return changed
+}
+
+consolidated(p: *Pool) -> int { return p.fixed_count }
+
 capacity(p: *Pool) -> int { return p.limit }
 count(p: *Pool) -> int { return p.live }
 triangles(p: *Pool) -> int { return p.live * p.cost }
@@ -113,6 +177,17 @@ writes(p: *Pool) -> int { return p.changed }
 pool_free(p: *Pool) {
     if p == null { return }
     e = p.owner as *Engine
+    if p.groups != null {
+        k = (p.limit - 1) / GROUP_SIZE
+        while k >= 0 {
+            group = (p.groups as ptr[])[k] as *GameObject
+            if group != null { engine.destroy(e, group) }
+            k = k - 1
+        }
+        hull.destroy_hull(p.template as *HullData)
+        free(p.groups)
+        free(p.shapes)
+    }
     i = p.limit - 1
     while i >= 0 {
         rb = (p.bodies as ptr[])[i] as *Rigidbody

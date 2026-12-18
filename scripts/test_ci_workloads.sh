@@ -240,6 +240,7 @@ grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 grep -Fxq "tests/test_anim_memory.ae library 0" "$tmp/whole"
 # These suites also time their own consumer code.
 grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_breakoff.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
