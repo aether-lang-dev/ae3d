@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--frames", type=int, default=1210)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--width", type=int, default=1600)
+    parser.add_argument("--tick", type=int, default=60, help="fixed simulation steps per second")
     parser.add_argument("--gi-intervals", nargs="+", type=int, metavar="FRAMES",
                         help="sweep probe intervals with automatic reflections")
     parser.add_argument("--lamp-shadows", action="store_true", help="enable and measure the platform shadow maps")
@@ -65,11 +66,13 @@ def main():
     intervals = args.gi_intervals
     if intervals and (len(set(intervals)) != len(intervals) or any(i < 1 or i > 16 for i in intervals)):
         parser.error("choose distinct probe intervals between 1 and 16")
+    if args.tick < 1:
+        parser.error("choose a positive simulation rate")
     if args.frames <= 10 or args.runs < 1 or args.width < 16 or args.width % 16:
         parser.error("use at least 11 frames, one run and a positive multiple of 16 for width")
     width, height = args.width, args.width * 9 // 16
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AE3D_")}
-    env.update(AE3D_API="vulkan", AE3D_HIDDEN="1", AE3D_CINEMATIC="1", AE3D_TICK="60",
+    env.update(AE3D_API="vulkan", AE3D_HIDDEN="1", AE3D_CINEMATIC="1", AE3D_TICK=str(args.tick),
                AE3D_PERF="1", AE3D_PRESENT="immediate", AE3D_FRAMES=str(args.frames),
                AE3D_WIDTH=str(width), AE3D_HEIGHT=str(height))
     if args.lamp_shadows:
