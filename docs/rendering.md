@@ -1530,8 +1530,13 @@ next scene all over again (#378). With `engine.set_eye_adaptation(e, true)`
 (`AE3D_EYE=1` for any program) the renderer measures what it drew and the
 frame's exposure is steered from it, the way an eye adapts:
 
-- the measure: the light the composite read -- before the frame's exposure
-  and tone curve -- blitted into a half-float texture and mip-chained down
+- Vulkan meters the current scene after fog and before TAA or DLSS on
+  a grid tied to the display size. This keeps reconstructed highlights
+  from feeding back into exposure. A custom HDR pass takes precedence.
+  On Vulkan a sample's contribution to the near-white share rises
+  linearly from zero at 0.75 to full weight at 0.85 linear luminance.
+  Other paths measure the composite input. The light before exposure
+  and tone mapping is blitted into a half-float texture and mip-chained down
   to 320 texels across (OpenGL: a blit and `glGenerateMipmap`; Vulkan: a
   blit chain after the composite), read back two frames late through a
   ring of buffers, so nothing waits on the frame just drawn; each texel
