@@ -234,6 +234,10 @@ for suite in humanoid anim_pipeline morph characters_avoid persist persist_bodie
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
 grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
+# Compression statistics are available as a value through libae3d.
+grep -Fxq "tests/test_anim_memory.ae library 0" "$tmp/whole"
+printf "%s\n" "warning: function 'clips_keys_kept' returns a tuple" "warning: function 'clips_track_kinds' returns a tuple" > "$tmp/clip-warnings"
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/clip-warnings" tests/test_anim_memory.ae)"
 # These suites also time their own consumer code.
 grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
