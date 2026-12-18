@@ -631,6 +631,10 @@ static bool ae3d_shaders_depth_camera_sky(float d) {
     return d >= 0.99999;
 }
 
+static float4 ae3d_shaders_depth_camera_unproject(float2 uv, float depth, constant Eye& eye) {
+    return (eye.inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+}
+
 static float3 ae3d_shaders_sea_reflected_sky(float3 ray_in, constant Water& water, texture2d<float> sky_light_map, sampler ae_smp_sky_light_map, texture2d<float> sky_image, sampler ae_smp_sky_image, constant Weather& climate) {
     float3 ray = float3(ray_in.x, abs(ray_in.y), ray_in.z);
     if (water.sky_capture == 1) {
@@ -903,9 +907,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
         float2 suv = ae_frag_coord.xy / eye.screen_size;
         float dd = scene_depth.sample(ae_smp_scene_depth, suv).x;
         if (!ae3d_shaders_depth_camera_sky(dd)) {
-            float2 ndc = suv * 2.0 - float2(1.0);
-            float4 clip = float4(float3(ndc.x, ndc.y, dd), 1.0);
-            float4 at = (eye.inv_view_projection * clip);
+            float4 at = ae3d_shaders_depth_camera_unproject(suv, dd, eye);
             float3 ground = at.xyz / at.w;
             below = max(distance(eye.position, ground) - distance(eye.position, world_pos), 0.0);
         }

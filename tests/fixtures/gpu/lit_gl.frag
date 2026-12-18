@@ -974,6 +974,10 @@ bool ae3d_shaders_depth_camera_sky(float d) {
     return d >= 0.99999;
 }
 
+vec4 ae3d_shaders_depth_camera_unproject(vec2 uv, float depth) {
+    return (eye.inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
+}
+
 float ae3d_shaders_lit_soft_fade() {
     if (material.soft <= 0.0 || eye.depth_on != 1) {
         return 1.0;
@@ -983,9 +987,7 @@ float ae3d_shaders_lit_soft_fade() {
     if (ae3d_shaders_depth_camera_sky(d)) {
         return 1.0;
     }
-    vec2 sp = suv * 2.0 - vec2(1.0);
-    vec4 clip = vec4(vec3(sp.x, sp.y, (d * 2.0 - 1.0)), 1.0);
-    vec4 world = (eye.inv_view_projection * clip);
+    vec4 world = ae3d_shaders_depth_camera_unproject(suv, d);
     vec3 behind = world.xyz / world.w;
     float gap = distance(eye.position, behind) - distance(eye.position, FragPos);
     return clamp(gap / material.soft, 0.0, 1.0);

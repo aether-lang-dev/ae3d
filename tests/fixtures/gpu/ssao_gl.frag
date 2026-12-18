@@ -9,8 +9,12 @@ uniform float radius;
 uniform mat4 view_projection;
 uniform sampler2D depth;
 
+vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
+    return (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
+}
+
 vec3 ae3d_shaders_ssao_world_at(mat4 inv_view_projection, vec2 uv, float depth) {
-    vec4 world = (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
+    vec4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
     return world.xyz / world.w;
 }
 

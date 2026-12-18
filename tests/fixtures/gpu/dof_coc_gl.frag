@@ -24,8 +24,12 @@ float ae3d_shaders_dof_disc_radius(float z, float d, float focus, float aperture
     return clamp(r, 0.0 - max_radius, max_radius);
 }
 
+vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
+    return (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
+}
+
 float ae3d_shaders_dof_view_depth(mat4 inv_view_projection, vec2 uv, float d) {
-    vec4 p = (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (d * 2.0 - 1.0)), 1.0));
+    vec4 p = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, d);
     return 1.0 / max(abs(p.w), 0.0000001);
 }
 
