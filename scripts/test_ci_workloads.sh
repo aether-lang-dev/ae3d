@@ -48,7 +48,7 @@ check_split() {
         fi
         case "$tier:$k/$n" in
             leaks:1/5)
-                for name in test_gpu_sky test_collision_filter test_crumple; do
+                for name in test_gpu_sky test_crumple; do
                     grep -Fxq "tests/$name.ae" "$tmp/part"
                 done ;;
             leaks:2/5)
@@ -111,12 +111,13 @@ for suite in crawl fall_heap writhe car_over_body springs; do
     grep -Fxq "tests/test_$suite.ae library 1" "$tmp/whole"
 done
 # These consumers must stay eligible for the shared engine package.
-for suite in humanoid anim_pipeline morph characters_avoid persist; do
+for suite in humanoid anim_pipeline morph characters_avoid persist persist_bodies net_rewind; do
     grep -Fxq "tests/test_$suite.ae library 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
 grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
-# Handover also times its own consumer code.
+# These suites also time their own consumer code.
+grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
 # The horde's tight per-entity phase loop depends on inlining.
