@@ -12,10 +12,22 @@ cleanup() {
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
-    rmdir "$tmp/tests" "$tmp"
+    rm -f "$tmp/.github/aether-version" "$tmp/.github/workflows/ci.yml"
+    rmdir "$tmp/.github/workflows" "$tmp/.github" "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
 mkdir "$tmp/tests"
+mkdir -p "$tmp/.github/workflows"
+
+# Read releases from both sides of a frame comparison. A broken new pin
+# must never quietly use the installed compiler or the previous value.
+bash scripts/aether_version.sh >/dev/null
+printf '  AETHER_REF: v0.990.0\r\n' >"$tmp/.github/workflows/ci.yml"
+test "$(bash scripts/aether_version.sh "$tmp")" = v0.990.0
+printf 'v0.993.0\r\n' >"$tmp/.github/aether-version"
+test "$(bash scripts/aether_version.sh "$tmp")" = v0.993.0
+printf 'v0.993.0\nOTHER=value\n' >"$tmp/.github/aether-version"
+if bash scripts/aether_version.sh "$tmp" >/dev/null 2>&1; then exit 1; fi
 
 check_split() {
     local tier=$1 n=$2 gpu=$3 scenes=$4 k

@@ -27,8 +27,8 @@
 #     side and the closest pair is held to 4 steps on at most 400 channels,
 #     so another mode does not fail a change that did not cause it.
 #
-# Each tree is built with the Aether release it pins (AETHER_REF in its
-# .github/workflows/ci.yml). One toolchain for both drew nothing on Vulkan
+# Each tree is built with the Aether release it pins in .github/aether-version
+# or, for older trees, in its workflow. One toolchain for both drew nothing on Vulkan
 # when the pins differed: a release that names a quote's helpers otherwise
 # (aether#2943) hashes the other tree's quoted shaders otherwise, and its
 # Vulkan refuses their SPIR-V. A pin the toolchain on PATH is gets that one;
@@ -95,7 +95,7 @@ fi
 
 # The Aether release a tree pins, as its CI builds it.
 pin_of() {  # pin_of <tree>
-    sed -n 's/^  AETHER_REF: *//p' "$1/.github/workflows/ci.yml" | head -1
+    bash "$ROOT/scripts/aether_version.sh" "$1"
 }
 # The release the toolchain on PATH is (v0.821.0), or nothing.
 ON_PATH="$(aetherc --version 2>/dev/null | sed -n 's/.* v\([0-9][0-9.]*\).*/v\1/p')"
@@ -129,7 +129,7 @@ toolchain_for() {  # toolchain_for <pin>
 
 build() {   # build <tree>: the programs this draws with, by the Aether it pins
     local pin dir
-    pin="$(pin_of "$1")"
+    pin="$(pin_of "$1")" || exit 2
     dir="$(toolchain_for "$pin")" || exit 2
     echo "frames_against: $1 with Aether ${pin:-as on PATH}${dir:+ (built at $dir)}"
     for program in tests/test_backend_parity.ae examples/zombie_city.ae tools/ae3d_agent.ae; do

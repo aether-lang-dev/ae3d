@@ -42,7 +42,7 @@ The studio and black hole clips loop forward and back. The studio uses [Aerodyna
 
 ## Quick start
 
-Install the [Aether toolchain](https://github.com/aether-lang-dev/aether) and put `ae` and `aetherc` on your path. For the tested version, see `AETHER_REF` in [CI](.github/workflows/ci.yml). You also need a C compiler, GLFW 3.3 or later, zlib, pkg-config and Vulkan headers. See the [platform setup](docs/building.md) for Linux, macOS and Windows with MSYS2 UCRT64.
+Install the [Aether toolchain](https://github.com/aether-lang-dev/aether) and put `ae` and `aetherc` on your path. For the tested version, see the [Aether release used by CI](.github/aether-version). You also need a C compiler, GLFW 3.3 or later, zlib, pkg-config and Vulkan headers. See the [platform setup](docs/building.md) for Linux, macOS and Windows with MSYS2 UCRT64.
 
 ```bash
 git clone --recursive https://github.com/aether-lang-dev/ae3d.git
