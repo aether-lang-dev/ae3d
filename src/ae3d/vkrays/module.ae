@@ -36,8 +36,9 @@ import ae3d.geometry
 exports (
     Blas, start, stop, input_usage, address_of, blas_build, blas_free,
     begin, reserve, add, add_one, build, empty, structure,
-    RAY_SHADOW, RAY_PROBES, RAY_MIRROR, set_frame_reflections, reflections, reflections_now, RAY_CUT, query, set_shadows, shadows, shadows_now, set_frame_shadows, set_frame_occlusion, occlusion_now, set_probes, probes, traced, set_reach, reach_now, set_budget, budget, figures,
+    RAY_SHADOW, RAY_PROBES, RAY_MIRROR, set_frame_reflections, reflections, reflections_now, RAY_CUT, query, set_shadows, shadows, shadows_requested, shadows_now, set_frame_shadows, set_frame_occlusion, occlusion_now, set_probes, probes, traced, set_reach, reach_now, set_budget, budget, figures,
     instances, counter, limit, statics, reserved, claim,
+    stream_prepare, stream_find, stream_forget, stream_add,
     pose_create, pose_destroy, pose_frames, pose_addresses, pose_vertices, pose_indices, pose_ready, pose_bytes,
     skin_pose, skin_end, skin_posed, skin_posed_buffer, skin_structure, skin_vertices, skin_indices, skin_forget, set_skin_budget, skin_budget, skinned
 )
@@ -48,6 +49,7 @@ extern memset(p: ptr, value: int, n: long) -> ptr
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern memcmp(a: ptr, b: ptr, n: long) -> int
 extern sqrt(x: float) -> float
+extern floor(x: float) -> float
 
 const FRAMES = 2
 // The crowds a device keeps, and so the pose structures.
@@ -94,6 +96,9 @@ struct RayFrame {
 // and the buffer of the structures' addresses.
 struct PoseSet {
     in_use: bool
+    stream_key: int
+    stream_stamp: int
+    stream_bank: ptr
     frames: int
     vertices: ptr                  // VkBuffer[frames]
     vertex_memory: ptr             // VkDeviceMemory[frames]
@@ -844,7 +849,8 @@ probes() -> bool { return g_query && g_probes }
 traced() -> bool { return g_query && ((g_shadows && (g_shadows_frame || g_occlusion_frame)) || g_probes || g_reflections_frame) }
 // This frame traces: the flag the scene block carries, set by the renderer
 // after the build.
-shadows_now() -> bool { return g_query && g_shadows && g_shadows_frame && g_ready }
+shadows_requested() -> bool { return g_query && g_shadows && g_shadows_frame }
+shadows_now() -> bool { return shadows_requested() && g_ready }
 // This frame's sky occlusion traces: the scene's shadows on or off.
 occlusion_now() -> bool { return g_query && g_shadows && g_occlusion_frame && g_ready }
 
@@ -1118,6 +1124,66 @@ compact(records: ptr, count: int) -> long {
     free(fresh)
     if !ok { return 0 as long }
     return total
+}
+
+// CPU matrix streams reuse the same compacted per-frame BLAS as device
+// crowds. The model owns this registration and the bank stays borrowed.
+stream_slot(key: int) -> int {
+    if g_poses == null || key <= 0 { return 0 }
+    i = 0
+    while i < MAX_POSES {
+        if pose_at(i).stream_key == key { return i + 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+stream_find(key: int, stamp: int, bank: ptr, frames: int) -> int {
+    h = stream_slot(key)
+    if h == 0 { return 0 }
+    p = pose_at(h - 1)
+    if p.stream_stamp != stamp || p.stream_bank != bank || p.frames != frames { return 0 }
+    return h
+}
+
+stream_forget(key: int) {
+    h = stream_slot(key)
+    if h != 0 { pose_destroy(h) }
+}
+
+stream_prepare(key: int, stamp: int, mesh: ptr, bank: @keep ptr, data: ptr, frames: int, bones: int) -> bool {
+    if !g_query || key <= 0 || vkhost.recording() { return false }
+    if stream_find(key, stamp, bank, frames) != 0 { return true }
+    stream_forget(key)
+    h = pose_create(mesh, data, frames, bones)
+    if h == 0 { return false }
+    p = pose_at(h - 1)
+    p.stream_key = key
+    p.stream_stamp = stamp
+    p.stream_bank = bank
+    return true
+}
+
+// The CPU stream takes fixed slots before the GPU sorts append their
+// figures. Use the same wrapped phase as the device crowd shader.
+stream_add(handle: int, matrices: ptr, phases: ptr, count: int) -> bool {
+    if !pose_ready(handle) || count < 0 || count > g_static - g_count { return false }
+    if count == 0 { return true }
+    if matrices == null || phases == null { return false }
+    p = pose_at(handle - 1)
+    f = frame_at(vkhost.frame_slot())
+    i = 0
+    while i < count {
+        phase = (phases as f32[])[i] as float
+        frame = (((phase - floor(phase)) * (p.frames as float)) as f32) as int
+        if frame < 0 || frame >= p.frames { frame = 0 }
+        b = (p.blas + frame * sizeof(Blas)) as *Blas
+        at = f.instances_mapped + (g_count + i) * INSTANCE_BYTES
+        write_instance(at, matrices + i * 64, b.address, RAY_SHADOW, 0)
+        i = i + 1
+    }
+    g_count = g_count + count
+    return true
 }
 
 pose_destroy(handle: int) {

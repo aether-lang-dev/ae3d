@@ -1150,6 +1150,26 @@ In `tests/test_gi`, a sealed room's wall made a half-cut leaf card lights
 the far wall to 0.123 from the probes, against 0.049 with the card solid
 and 0.217 with the wall gone; traced as solid, it was 0.021.
 
+For a CPU-sorted crowd, call `crowd.pose_bank_rays(model)` on each
+opaque matrix stream after adding it to the scene and before drawing.
+It builds the posed meshes once and returns false if the device or
+bank cannot support them. A model's removal releases its structures.
+Keep the bank immutable while registered. Register again after changing
+the mesh or replacing the bank.
+
+The CPU streams use their current instance matrices and wrapped animation
+phases for directional shadows. The renderer keeps all registered tiers
+in the map if their combined count exceeds a finite figure budget or
+a device-sorted crowd shares that budget. Zero means unlimited.
+The first measured frame with both traced shadows and cascades prints
+up to eight `perf rays kept_by` entries under `AE3D_PERF=1`.
+
+Run `examples/gltf_crowd.ae` with `AE3D_API=vulkan`, `AE3D_RAYS=1`
+and `AE3D_PERF=1`. The default fox uses the device sort. For a CPU
+comparison use `AE3D_GPU_CROWD=0` and switch `AE3D_RAYBUDGET` between
+300 and 299. With 300 figures the lower budget retains the cascades.
+The example keeps multipart figures in the map so every part can cast.
+
 A crowd sorted on the device goes into the rays too:
 `crowd.device_crowd_rays(dc, far, bank)` skins the far tier's mesh (a
 hundred and sixty-eight triangles) at every frame of the pose bank on
