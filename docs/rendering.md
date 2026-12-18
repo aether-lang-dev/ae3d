@@ -3134,6 +3134,36 @@ size, so the same lookup serves both. `gl.renderer_view_shadow_atlases` and
 with shadows turned on before the view is made and after, on both renderers,
 and holds the rule to them.
 
+## Camera depth
+
+The camera keeps the near and far distances you set. Vulkan stores the near
+plane at 1 and clears the far plane to 0. This gives distant surfaces more
+precision in the floating-point depth buffer. OpenGL uses its conventional
+range so the same scenes run on OpenGL 4.1.
+
+| Camera attachment | Vulkan | OpenGL |
+| --- | --- | --- |
+| Near plane | 1 | 0 |
+| Clear value | 0 | 1 |
+| Nearest MSAA sample | Maximum | Minimum |
+
+For a screen effect, test `camera_sky(d)` before treating a sample as a
+surface. In a wet street, for example, a clear pixel near the horizon can
+otherwise pass the road's height test and reflect the sky onto itself.
+Pass the stored sample and the camera's matching inverse view-projection
+to `camera_unproject` in `ae3d.shaders.depth`. Divide the returned xyz by
+w for world position. For a perspective camera, reciprocal w gives forward
+distance. Use `camera_behind` for occlusion comparisons.
+
+Shadow maps keep their conventional depth. Public picking results still
+increase with distance, so callers can keep their existing comparisons.
+
+Run `bash build.sh tests/test_depth_precision.ae` and then
+`./build/test_depth_precision` on Vulkan. Two overlapping planes stay
+2 cm apart at 10 m, 2 km and 10 km. The test swaps which plane is closer,
+keeps draw order fixed and checks every pixel with the prepass on and off.
+A skipped run means the device could not be tested.
+
 ## Lamps
 
 Every point and spot light a scene registers lights what it reaches, and
