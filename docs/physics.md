@@ -1030,11 +1030,22 @@ pose as bodies settle. Sleeping bodies remain collidable and can wake.
 `count`, `capacity` and `triangles` report the active budget. `sleeping`
 and `writes` report sleeping pieces and transforms written at the last sync.
 
+For permanent clutter, call `debris.consolidate(pool, 32)` after `sync`.
+It visits up to 32 slots in turn and returns how many sleeping pieces
+became static. Neighbouring slots share a static body in groups of 32.
+The last pose stays in the same instanced draw. A consolidated piece
+blocks collisions and static rays but can no longer wake on impact.
+Reusing the slot removes its static shape and reactivates the pooled body.
+The dynamic bodies stay allocated, and each group adds one static body
+on first use. Use `debris.consolidated(pool)` for the current static count.
+Skip consolidation if the player should be able to kick the pieces again.
+
 To measure a full pool without a renderer, build `tests/test_breakoff.ae`
 with optimizations and run it with `AE3D_DEBRIS_BENCH=1`. The benchmark
 drops 4,000 separate boxes on a plane at 60 Hz. It reports setup and
 emission costs, then mean update and sync times per frame in six blocks
-of 60 frames. Update time includes sync. The gallery exercises denser
+of 60 frames. Set `AE3D_DEBRIS_STATIC_SLOTS=32` to include consolidation.
+Update time includes sync. The gallery exercises denser
 contacts with a smaller piece count.
 
 ## The scenes
@@ -1052,6 +1063,11 @@ Space and `AE3D_GALLERY_REPEAT` work here too. To compare the same
 simulation with all 4,000 blocks at full detail, set `AE3D_GALLERY_LOD=0`.
 The default reduces mesh detail for distant blocks while keeping their
 physics active.
+
+To try static clutter, set `AE3D_DEBRIS_STATIC_SLOTS=32`. The gallery
+starts consolidating sleepers after three seconds and the arena after
+seven so the walls can take the first volley. Press Space to recycle both
+dynamic and consolidated pieces. The default leaves all pieces dynamic.
 
 Both impact scenes use one emitter with a 128-particle limit. Each projectile
 raises dust once at its first hard impact above the floor. The burst uses
