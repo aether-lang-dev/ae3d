@@ -69,6 +69,10 @@ bake writes, under the directory:
     so no crack opens between them.
   - Each material's texture is replaced by the texture's mean colour (in
     linear light) baked into its diffuse. A stand-in holds no texture.
+  - Adjacent triangle ranges with identical baked materials share a draw.
+    Their vertex and index order stays the same. Rebuild existing cell
+    files once with `AE3D_REBAKE=1` in Open World to get the smaller
+    group tables.
 - `world.json`: the cell size, the origin, the size in cells, and each
   cell's two files.
 
