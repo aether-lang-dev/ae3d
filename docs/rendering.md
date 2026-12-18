@@ -1938,6 +1938,10 @@ texels, the same texels on both renderers. On a 256 x 256 mask a hit costs
 
 ### Liquid on animated surfaces
 
+Build `examples/atrium.ae` and run `AE3D_INK=1 AE3D_CINEMATIC=1 ./build/atrium`
+for Meridian's rotating ceramic study. The pigment starts turquoise and ages
+to cobalt. Press **P** to pause or **C** to switch to manual camera control.
+
 Use `ae3d.surfaceflow` for local rain, sweat and pigment on a mesh with
 non-overlapping UVs. It uses the second UV set when present. A film
 occupies the model's mask slot. Binding fails if another effect owns it.
@@ -1977,6 +1981,7 @@ if surfaceflow.follow(film, coat, null) {
   moves liquid at most one texel downhill. Split long frames into steps
   of 1/12 second or less for close views. Disconnected mesh islands cannot
   exchange liquid. Leave a gutter between unrelated chart edges.
+  `follow` returns false when no texel falls inside the UV chart.
 - A drying rate of 0.04 removes a unit in 25 seconds without new input.
   Runoff can pool above one unit. The last argument to `publish` sets the
   age in seconds at which the pigment reaches its darkest colour. Packing
