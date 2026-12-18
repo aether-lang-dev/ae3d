@@ -13,7 +13,7 @@ check_frame() {
     if ! "./build/$suite" >"$log" 2>&1 ||
        ! grep -q 'all checks passed' "$log" ||
        ! grep -qi 'Vulkan on ' "$log" ||
-       grep -Eq 'SKIP|FAIL|no OpenGL context' "$log"; then
+       grep -Eq 'SKIP|FAIL|no OpenGL context|VUID-|Validation Error' "$log"; then
         cat "$log"
         return 1
     fi
