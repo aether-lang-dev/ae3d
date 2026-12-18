@@ -2,6 +2,13 @@
 
 ## [current]
 
+### Moving crowds on Vulkan
+
+- [Crowd routes](docs/crowds.md#moving-crowds-on-vulkan) advance position,
+  yaw and animation phase in the existing GPU sort. Callers can seek to
+  a time and hand individual figures to animation graphs without drawing
+  duplicates. The new benchmark reports CPU, GPU and sort times.
+
 ### A canvas drawn on the CPU
 
 - `ae3d.cpucanvas`: a program's canvas drawn with no GPU, by the same
