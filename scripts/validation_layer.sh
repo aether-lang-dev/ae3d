@@ -32,5 +32,5 @@ esac
 
 # Some callbacks omit the Validation prefix or wrap the VUID onto a new line.
 validation_messages() {
-    grep -Ei 'Validation (Performance )?(Warning|Error)|VUID-|SYNC-HAZARD-|\[streamline\]\[(warn|error)\]' || :
+    grep -Ei 'Validation (Performance )?(Warning|Error)|VUID-|SYNC-HAZARD-|\[streamline\]\[(warn|error)\]|carries a custom GLSL shader, which the Vulkan backend cannot compile' || :
 }

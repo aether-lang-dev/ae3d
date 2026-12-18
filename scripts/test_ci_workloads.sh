@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
+    rm -f "$tmp/report.sh" "$tmp/lib-result" "$tmp/lib-report/state" "$tmp/lib-report/build.log"
+    if [ -d "$tmp/lib-report" ]; then rmdir "$tmp/lib-report"; fi
     rm -f "$tmp/VkLayer_khronos_validation.json"
     if [ -d "$tmp/stamp" ]; then
         rm -f "$tmp/stamp/native/platform/metal_surface.m" "$tmp/stamp/native/dlss/"{stub.c,streamline.h,streamline.cpp}
@@ -37,7 +39,8 @@ trap cleanup EXIT
             *) [ "$SYNC_VALIDATION" = "$SYNC_NEW" ] ;;
         esac
     done
-    for message in 'Validation Error' 'Validation Warning' 'Validation Performance Warning' \
+    for message in 'carries a custom GLSL shader, which the Vulkan backend cannot compile at run time' \
+        'Validation Error' 'Validation Warning' 'Validation Performance Warning' \
         '[streamline][warn]' '[streamline][error]' 'VUID-VkImageMemoryBarrier-oldLayout-01197' 'SYNC-HAZARD-WRITE-AFTER-WRITE'; do
         [ "$(validation_messages <<< "$message")" = "$message" ]
     done
@@ -187,6 +190,37 @@ grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+
+# Successful source builds cannot hide a broken library on hosted CI.
+(
+    AE3D_CI_LIB_DIR="$tmp/lib-report"
+    mkdir -p "$AE3D_CI_LIB_DIR"
+    sed -n '/^engine_library_said() {/,/^}/p' ci.sh > "$tmp/report.sh"
+    . "$tmp/report.sh"
+    failures=0
+    fail() { failures=$((failures + 1)); }
+    report() {
+        true &
+        lib_pid=$!
+        engine_library_said > "$tmp/lib-result" 2>&1
+    }
+    GITHUB_ACTIONS=true
+    echo "built 7 3 cached" > "$AE3D_CI_LIB_DIR/state"
+    report
+    grep -q 'from the compile cache' "$tmp/lib-result"
+    [ "$failures" = 0 ]
+    echo "failed 414" > "$AE3D_CI_LIB_DIR/state"
+    echo "fatal error: missing header" > "$AE3D_CI_LIB_DIR/build.log"
+    report
+    grep -q 'fatal error: missing header' "$tmp/lib-result"
+    [ "$failures" = 1 ]
+    : > "$AE3D_CI_LIB_DIR/state"
+    report
+    [ "$failures" = 2 ]
+    AE3D_CI_LIB_DIR=""
+    engine_library_said
+    [ "$failures" = 2 ]
+)
 
 # Direct uses of omitted exports take the source route. A comment, string,
 # similar symbol or method of a different receiver must not opt a suite out.
