@@ -2375,7 +2375,12 @@ fragment ae_lit_frag_out ae_lit_fragment(
         colour4 = colour4 + material.emissive;
     }
     colour4 = colour4 + own_light;
-    if (material.glass_ior > 1.0) {
+    float opacity = material.alpha;
+    if (material.blend == 3) {
+        float3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0);
+        opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
+        colour4 = colour4 / opacity;
+    } else if (material.glass_ior > 1.0) {
         float eta = 1.0 / material.glass_ior;
         float cosine = ndotv;
         float bend = eta * cosine - sqrt(1.0 - eta * eta * (1.0 - cosine * cosine));
@@ -2400,7 +2405,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     }
     float final_alpha = final1;
     if (material.blend != 0) {
-        final_alpha = own_alpha * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
+        final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
     }
     ae_out.out_colour = float4(colour, final_alpha);
     ae_out.out_velocity = float4(moved, 0.0, 0.0);

@@ -2065,7 +2065,12 @@ void main() {
         colour4 = colour4 + material.emissive;
     }
     colour4 = colour4 + own_light;
-    if (material.glass_ior > 1.0) {
+    float opacity = material.alpha;
+    if (material.blend == 3) {
+        vec3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0);
+        opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
+        colour4 = colour4 / opacity;
+    } else if (material.glass_ior > 1.0) {
         float eta = 1.0 / material.glass_ior;
         float cosine = ndotv;
         float bend = eta * cosine - sqrt(1.0 - eta * eta * (1.0 - cosine * cosine));
@@ -2090,7 +2095,7 @@ void main() {
     }
     float final_alpha = final1;
     if (material.blend != 0) {
-        final_alpha = own_alpha * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade();
+        final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade();
     }
     out_colour = vec4(colour, final_alpha);
     out_velocity = moved;
