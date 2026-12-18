@@ -227,7 +227,7 @@ const STAMP_VIEW = 2
 // never signalled.
 var g_begun: ptr = null            // int[FRAMES]
 var g_sent: ptr = null             // int[FRAMES]
-var g_fence_stuck = false          // a fence wait ran out: no more are tried
+var g_fence_stuck = false          // no further frame fence can safely be awaited
 var g_stamp_next = 0
 var g_refit_target = 0.0
 var g_refit_ms = 0.0
@@ -777,6 +777,7 @@ wait_fence(slot: int, who: string) -> bool {
     res = vk.vkWaitForFences(d, 1, g_in_flight + slot * 8, 1, g_fence_wait_ns)
     if res == vk.SUCCESS { return true }
     g_fence_stuck = true
+    g_frames_lost = true
     s0 = vk.vkGetFenceStatus(d, (g_in_flight as ptr[])[0])
     s1 = vk.vkGetFenceStatus(d, (g_in_flight as ptr[])[1])
     msg = "frame ${slot}'s fence (${who}) did not signal in ${g_fence_wait_ns / 1000000} ms (VkResult ${res}): on frame ${g_frame}, recording ${vkhost.recording()}, fence statuses ${s0}/${s1} (0 signalled, 1 not), begun ${(g_begun as int[])[0]}/${(g_begun as int[])[1]}, submitted ${(g_sent as int[])[0]}/${(g_sent as int[])[1]}"
@@ -1837,7 +1838,7 @@ open_scene_pass() {
     c[1] = clear[1]
     c[2] = clear[2]
     c[3] = clear[3]
-    c[4] = 1.0
+    c[4] = 0.0
     pass = vktargets.scene_pass()
     if g_depth_split {
         pass = vktargets.scene_pass_first()
@@ -1881,13 +1882,25 @@ fn frame_failed(res: int) {
 // cannot show another, and the engine ends it, saying why (last_error).
 frames_lost() -> bool { return g_frames_lost }
 
+// Once a frame has acquired its image, abandoning the commands leaves
+// the acquire semaphore unconsumed. A rejected submit can also leave a
+// reset fence with no work to signal it. Stop this renderer and preserve
+// the original error through subsequent readbacks.
+fn reject_frame(operation: string, res: int) -> bool {
+    vkhost.set_recording(false)
+    g_frames_lost = true
+    g_fence_stuck = true
+    vkdevice.fail("${operation} failed on frame slot ${g_frame} (VkResult ${res})")
+    return false
+}
+
 // A frame begun: the uploads flushed, a pending resize done, the slot's
 // fence waited on and its stamps and the hooks' results collected, the
 // next image acquired (a swapchain out of date is remade and the frame
 // skipped), the command buffer begun and the frame's state reset. False
 // when there is no frame this time.
 frame_begin(r: float, g: float, b: float, a: float) -> bool {
-    if !g_ready || vkhost.recording() { return false }
+    if !g_ready || g_frames_lost || vkhost.recording() { return false }
     flush_uploads()
     d = vkdevice.device()
     // The cascades' size set since their atlas was made (#1463): the atlas
@@ -1905,7 +1918,6 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
             return false
         }
     }
-    fence = g_in_flight + g_frame * 8
     if !wait_fence(g_frame, "begin of the frame") {
         frame_failed(0)
         return false
@@ -1937,16 +1949,17 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
         if !present_semaphore(g_image_index) { return false }
     }
     g_failed_frames = 0
-    vk.vkResetFences(d, 1, fence)
-    (g_begun as int[])[g_frame] = (g_begun as int[])[g_frame] + 1
     commands = commands_now()
     publish_slot()
-    vk.vkResetCommandBuffer(commands, 0)
+    reset_command = vk.vkResetCommandBuffer(commands, 0)
+    if reset_command != vk.SUCCESS { return reject_frame("vkResetCommandBuffer", reset_command) }
     begin = calloc(1, sizeof(VkCommandBufferBeginInfo)) as *VkCommandBufferBeginInfo
     begin.sType = vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
     begin.flags = vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-    vk.vkBeginCommandBuffer(commands, begin as ptr)
+    begun = vk.vkBeginCommandBuffer(commands, begin as ptr)
     free(begin as ptr)
+    if begun != vk.SUCCESS { return reject_frame("vkBeginCommandBuffer", begun) }
+    (g_begun as int[])[g_frame] = (g_begun as int[])[g_frame] + 1
 
     g_stamp_next = 0
     if g_timestamps != null {
@@ -2378,7 +2391,7 @@ prepass_begin(view_projection: *Mat4) {
     while p < vkdesc.PROGRAM_COUNT {
         memcpy(g_prepass_saved + p * 64, vkdesc.block(p) + vkscene.OFF_LIGHTSPACEMATRIX, 64 as long)
         vkdesc.set_program(p)
-        vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, view_projection)
+        vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, view_projection, true)
         p = p + 1
     }
     vkdesc.set_program(was)
@@ -5374,7 +5387,10 @@ frame_end() -> bool {
     }
     if g_stamp_frames != null { (g_stamp_frames as int[])[g_frame] = profiler.frame_number() }
     (g_stamped as int[])[g_frame] = stamped
-    vk.vkEndCommandBuffer(commands)
+    ended = vk.vkEndCommandBuffer(commands)
+    if ended != vk.SUCCESS { return reject_frame("vkEndCommandBuffer", ended) }
+    reset = vk.vkResetFences(vkdevice.device(), 1, g_in_flight + g_frame * 8)
+    if reset != vk.SUCCESS { return reject_frame("vkResetFences", reset) }
 
     submit = calloc(1, sizeof(VkSubmitInfo)) as *VkSubmitInfo
     submit.sType = vk.STRUCTURE_TYPE_SUBMIT_INFO
@@ -5390,14 +5406,10 @@ frame_end() -> bool {
     submit.commandBufferCount = 1
     submit.pCommandBuffers = g_commands + g_frame * 8
     res = vk.vkQueueSubmit(vkdevice.graphics_queue(), 1, submit as ptr, (g_in_flight as ptr[])[g_frame])
-    (g_sent as int[])[g_frame] = (g_sent as int[])[g_frame] + 1
     free(wait_stage)
     free(submit as ptr)
-    if res != vk.SUCCESS {
-        vkhost.set_recording(false)
-        vkdevice.fail("vkQueueSubmit failed (VkResult ${res})")
-        return false
-    }
+    if res != vk.SUCCESS { return reject_frame("vkQueueSubmit", res) }
+    (g_sent as int[])[g_frame] = (g_sent as int[])[g_frame] + 1
     if vktargets.offscreen() {
         g_frame = (g_frame + 1) % FRAMES
         publish_slot()
@@ -5539,8 +5551,8 @@ dlss_camera(view: ptr, projection: ptr, prev_view: ptr, prev_projection: ptr, ji
     p2c = m + 768
     prev_proj_c = m + 896
     view_c = m + 1024
-    vkdesc.clip_correct(projection, proj_c)
-    vkdesc.clip_correct(prev_projection, prev_proj_c)
+    vkdesc.clip_correct(projection, proj_c, true)
+    vkdesc.clip_correct(prev_projection, prev_proj_c, true)
     memcpy(view_c, view, 128 as long)
     vkdesc.mat4_mul(proj_c, view_c, vp)
     vkdesc.mat4_mul(prev_proj_c, prev_view, pvp)
@@ -5579,7 +5591,7 @@ dlss_camera(view: ptr, projection: ptr, prev_view: ptr, prev_projection: ptr, ji
     cam[82] = fov as f32
     cam[83] = aspect as f32
     words = g_dlss_camera as int[]
-    words[84] = 0
+    words[84] = 1  // depth_inverted in Streamline
     words[85] = 0
     if g_dlss_reset { words[85] = 1 }
     g_dlss_camera_set = true

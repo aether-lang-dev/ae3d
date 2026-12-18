@@ -16,6 +16,13 @@ layout(std140, set = 0, binding = 0) uniform Params {
 layout(set = 0, binding = 1) uniform sampler2D marks;
 layout(set = 0, binding = 2) uniform sampler2D depth;
 
+bool ae3d_shaders_depth_camera_behind(float d, float surface, float tolerance) {
+    if ((0.0) == 0.0) {
+        return d < surface - tolerance;
+    }
+    return d > surface + tolerance;
+}
+
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 FragColor;
 
@@ -64,7 +71,7 @@ void main() {
             }
             vec4 ghost = mark.xray[kk];
             if (abs(own - mark.info[kk].x) < 0.5 && ghost.w > 0.0) {
-                if (here.z > texelFetch(depth, ivec2(at), 0).x + 0.00002) {
+                if (ae3d_shaders_depth_camera_behind(here.z, texelFetch(depth, ivec2(at), 0).x, 0.00002)) {
                     colour = vec4(ghost.xyz * ghost.w, ghost.w);
                 }
                 break;

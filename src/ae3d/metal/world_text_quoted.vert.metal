@@ -51,7 +51,8 @@ vertex ae_world_text_vertex_out ae_world_text_vertex_vertex(
     float3 world = ae3d_shaders_lettering_text_place(instanceModel[2].xyz, right.xyz, up.xyz, inPosition.x, inPosition.y);
     float4 now = (view_projection * float4(world, 1.0));
     float4 prev = (prev_view_projection * float4(world, 1.0));
-    float z = mix(now.z, 0.0001 * now.w, right.w);
+    float near_z = (0.0) == 0.0 ? 0.9999 : 0.0001;
+    float z = mix(now.z, near_z * now.w, right.w);
     ae_out.ae_position = float4(float3(now.x, now.y, z), now.w);
     ae_out.uv = inTexCoord;
     ae_out.colour = inNormal;

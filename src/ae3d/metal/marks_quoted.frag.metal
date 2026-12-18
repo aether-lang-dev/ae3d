@@ -36,6 +36,13 @@ struct ae_marks_frag_out {
     float4 FragColor [[color(0)]];
 };
 
+static bool ae3d_shaders_depth_camera_behind(float d, float surface, float tolerance) {
+    if ((0.0) == 0.0) {
+        return d < surface - tolerance;
+    }
+    return d > surface + tolerance;
+}
+
 fragment ae_marks_frag_out ae_marks_fragment(
     ae_marks_in ae_in [[stage_in]],
     constant ae_Params& ae_params [[buffer(0)]],
@@ -91,7 +98,7 @@ fragment ae_marks_frag_out ae_marks_fragment(
             }
             float4 ghost = mark.xray[kk];
             if (abs(own - mark.info[kk].x) < 0.5 && ghost.w > 0.0) {
-                if (here.z > depth.read(uint2(int2(at)), 0).x + 0.00002) {
+                if (ae3d_shaders_depth_camera_behind(here.z, depth.read(uint2(int2(at)), 0).x, 0.00002)) {
                     colour = float4(ghost.xyz * ghost.w, ghost.w);
                 }
                 break;

@@ -1269,18 +1269,27 @@ static float3 ae3d_shaders_lit_black_body(float kelvin) {
     return pow(float3(1.0, g, b), float3(2.2));
 }
 
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
+static float4 ae3d_shaders_depth_camera_unproject(float2 uv, float depth, constant Eye& eye) {
+    return (eye.inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+}
+
 static float ae3d_shaders_lit_soft_fade(constant DrawMaterial& material, constant Eye& eye, texture2d<float> scene_depth, sampler ae_smp_scene_depth, float3 FragPos, float4 ae_frag_coord) {
     if (material.soft <= 0.0 || eye.depth_on != 1) {
         return 1.0;
     }
     float2 suv = ae_frag_coord.xy / eye.screen_size;
     float d = scene_depth.sample(ae_smp_scene_depth, suv).x;
-    if (d >= 0.99999) {
+    if (ae3d_shaders_depth_camera_sky(d)) {
         return 1.0;
     }
-    float2 sp = suv * 2.0 - float2(1.0);
-    float4 clip = float4(float3(sp.x, sp.y, d), 1.0);
-    float4 world = (eye.inv_view_projection * clip);
+    float4 world = ae3d_shaders_depth_camera_unproject(suv, d, eye);
     float3 behind = world.xyz / world.w;
     float gap = distance(eye.position, behind) - distance(eye.position, FragPos);
     return clamp(gap / material.soft, 0.0, 1.0);

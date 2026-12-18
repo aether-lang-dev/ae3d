@@ -458,6 +458,17 @@ float ae3d_shaders_sea_sea_ridged(vec2 st) {
     return 1.0 - abs(n * 2.0 - 1.0);
 }
 
+bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
+vec4 ae3d_shaders_depth_camera_unproject(vec2 uv, float depth) {
+    return (eye.inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+}
+
 vec3 ae3d_shaders_sea_reflected_sky(vec3 ray_in) {
     vec3 ray = vec3(ray_in.x, abs(ray_in.y), ray_in.z);
     if (water.sky_capture == 1) {
@@ -705,10 +716,8 @@ void main() {
     if (eye.depth_on == 1) {
         vec2 suv = gl_FragCoord.xy / eye.screen_size;
         float dd = texture(scene_depth, suv).x;
-        if (dd < 0.99999) {
-            vec2 ndc = suv * 2.0 - vec2(1.0);
-            vec4 clip = vec4(vec3(ndc.x, ndc.y, dd), 1.0);
-            vec4 at = (eye.inv_view_projection * clip);
+        if (!ae3d_shaders_depth_camera_sky(dd)) {
+            vec4 at = ae3d_shaders_depth_camera_unproject(suv, dd);
             vec3 ground = at.xyz / at.w;
             below = max(distance(eye.position, ground) - distance(eye.position, world_pos), 0.0);
         }

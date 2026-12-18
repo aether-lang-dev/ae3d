@@ -64,13 +64,7 @@ static float2 ae3d_shaders_skyprobe_oct_uv(float3 d, float size) {
 }
 
 static float ae3d_shaders_skyprobe_radical_inverse(float i) {
-    uint bits = uint(i);
-    bits = bits << 16u | bits >> 16u;
-    bits = (bits & 0x55555555u) << 1u | (bits & 0xAAAAAAAAu) >> 1u;
-    bits = (bits & 0x33333333u) << 2u | (bits & 0xCCCCCCCCu) >> 2u;
-    bits = (bits & 0x0F0F0F0Fu) << 4u | (bits & 0xF0F0F0F0u) >> 4u;
-    bits = (bits & 0x00FF00FFu) << 8u | (bits & 0xFF00FF00u) >> 8u;
-    return float(bits) * 2.3283064365386963e-10;
+    return float(reverse_bits(uint(i))) * 2.3283064365386963e-10;
 }
 
 fragment ae_sky_filter_frag_out ae_sky_filter_fragment(

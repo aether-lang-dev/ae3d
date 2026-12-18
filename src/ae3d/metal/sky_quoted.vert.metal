@@ -32,7 +32,7 @@ vertex ae_sky_vertex_out ae_sky_vertex_vertex(
     constant float4x4& view = ae_params.view;
     constant float4x4& prev_view_projection = ae_params.prev_view_projection;
     float4 pos = ((projection * view) * float4(inPosition, 1.0));
-    ae_out.ae_position = float4(float3(pos.x, pos.y, pos.w), pos.w);
+    ae_out.ae_position = float4(float3(pos.x, pos.y, pos.w * (0.0)), pos.w);
     ae_out.tex_coords = inPosition;
     ae_out.clip_now = pos;
     ae_out.clip_prev = (prev_view_projection * float4(inPosition, 0.0));

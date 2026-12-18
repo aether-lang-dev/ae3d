@@ -671,6 +671,13 @@ The setter returns false for values outside this range and leaves the
 last request intact. Read that request with `engine.gi_update_interval(e)`.
 Longer sweeps reduce the steady ray budget and increase the delay before
 a probe sees a change. The setting does not enable GI on its own.
+
+When the clear colour lights a scene, an abrupt change in any channel
+can refresh the whole probe grid on the next frame. The change in linear
+radiance must exceed both 0.05 and half the brighter value. A gradual
+fade keeps the normal sweep budget. Changing the clear colour behind a
+sky texture or an environment map leaves that lighting alone.
+
 In Night Line, press **G** to cycle through 4, 8, 16 and 1 or launch with
 `AE3D_GI_INTERVAL` set to any supported value.
 
@@ -3133,6 +3140,36 @@ size, so the same lookup serves both. `gl.renderer_view_shadow_atlases` and
 `tests/test_backend_parity.ae` draws a view under a lamp and under the sun,
 with shadows turned on before the view is made and after, on both renderers,
 and holds the rule to them.
+
+## Camera depth
+
+The camera keeps the near and far distances you set. Vulkan stores the near
+plane at 1 and clears the far plane to 0. This gives distant surfaces more
+precision in the floating-point depth buffer. OpenGL uses its conventional
+range so the same scenes run on OpenGL 4.1.
+
+| Camera attachment | Vulkan | OpenGL |
+| --- | --- | --- |
+| Near plane | 1 | 0 |
+| Clear value | 0 | 1 |
+| Nearest MSAA sample | Maximum | Minimum |
+
+For a screen effect, test `camera_sky(d)` before treating a sample as a
+surface. In a wet street, for example, a clear pixel near the horizon can
+otherwise pass the road's height test and reflect the sky onto itself.
+Pass the stored sample and the camera's matching inverse view-projection
+to `camera_unproject` in `ae3d.shaders.depth`. Divide the returned xyz by
+w for world position. For a perspective camera, reciprocal w gives forward
+distance. Use `camera_behind` for occlusion comparisons.
+
+Shadow maps keep their conventional depth. Public picking results still
+increase with distance, so callers can keep their existing comparisons.
+
+Run `bash build.sh tests/test_depth_precision.ae` and then
+`./build/test_depth_precision` on Vulkan. Two overlapping planes stay
+2 cm apart at 10 m, 2 km and 10 km. The test swaps which plane is closer,
+keeps draw order fixed and checks every pixel with the prepass on and off.
+A skipped run means the device could not be tested.
 
 ## Lamps
 

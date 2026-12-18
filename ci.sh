@@ -195,11 +195,12 @@ GPU_SUITES="test_gpu_fxaa test_frame_cap test_shadow_resolution test_display_mod
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
-    test_culling test_damage test_dent test_depth_clear test_depth_proxy test_device_crowd
+    test_culling test_damage test_dent test_depth_clear test_depth_precision test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
     test_hud_layout test_hud_vector test_fonts test_menu_scroll test_framebuffer_scale test_impostor test_instance_colours test_instance_positions test_interpolation
     test_instance_streams test_instances test_lamp_clusters
+    test_camera_path test_environment test_lit_hooks_drawn test_world_text
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics
     test_ray_occlusion test_ray_shadows test_ray_reflections test_readback_buffers
@@ -269,6 +270,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 # Run 50176045659: sky used 160 s plus
                                 # 382 s under leaks on the slowest leg (-4).
                                 test_gpu_sky) mine=1 ;;
+                                # Run 50249108415: crumple took 566 s on
+                                # -4. Collision filter now links the shared
+                                # library. Move only crumple to -2.
+                                test_crumple) mine=1 ;;
                             esac
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then

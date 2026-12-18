@@ -41,7 +41,11 @@ which is the engine's and not this module's: any model can be in it.
 
 - **Never in the wall.** Both renderers draw a foreground model in the
   front 2% of the depth range (`core.FOREGROUND_DEPTH`): on Vulkan the
-  viewport's depth bounds for its draws, on OpenGL `glDepthRange`. The
+  viewport maps foreground draws into [0.98, 1] with the near plane at 1.
+  OpenGL uses `glDepthRange` with the near plane at 0. In camera shaders
+  use `camera_far_depth()` for the far plane and `depth.camera_sky` for
+  background tests. Picking still reports depth increasing with distance.
+  Shadow maps retain their own conventional depth range. The
   world's depths start where a surface 1.02 times the near plane away
   would be, so a wall the eye stands against (the camera's collision keeps
   it 20 cm off) is behind everything held, while the held parts still hide

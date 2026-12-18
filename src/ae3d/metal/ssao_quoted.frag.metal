@@ -28,9 +28,20 @@ struct ae_ssao_frag_out {
     float4 FragColor [[color(0)]];
 };
 
+static float4 ae3d_shaders_depth_camera_unproject(float4x4 inv_view_projection, float2 uv, float depth) {
+    return (inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+}
+
 static float3 ae3d_shaders_ssao_world_at(float4x4 inv_view_projection, float2 uv, float depth) {
-    float4 world = (inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+    float4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
     return world.xyz / world.w;
+}
+
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
 }
 
 static float ae3d_shaders_ssao_dither(float2 pixel) {
@@ -53,7 +64,7 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float2 uv = float2(fc.x / screen_size.x, fc.y / screen_size.y);
     float d = depth.sample(ae_smp_depth, uv).x;
     float3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
-    if (d >= 0.99999 || intensity <= 0.0) {
+    if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
         ae_out.FragColor = float4(float3(1.0, 0.0, 0.0), 1.0);
         return ae_out;
     }

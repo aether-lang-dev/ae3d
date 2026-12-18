@@ -9,9 +9,20 @@ uniform float radius;
 uniform mat4 view_projection;
 uniform sampler2D depth;
 
+vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
+    return (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
+}
+
 vec3 ae3d_shaders_ssao_world_at(mat4 inv_view_projection, vec2 uv, float depth) {
-    vec4 world = (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
+    vec4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
     return world.xyz / world.w;
+}
+
+bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((1.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
 }
 
 float ae3d_shaders_ssao_dither(vec2 pixel) {
@@ -26,7 +37,7 @@ void main() {
     vec2 uv = vec2(fc.x / screen_size.x, fc.y / screen_size.y);
     float d = texture(depth, uv).x;
     vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
-    if (d >= 0.99999 || intensity <= 0.0) {
+    if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
         FragColor = vec4(vec3(1.0, 0.0, 0.0), 1.0);
         return;
     }
