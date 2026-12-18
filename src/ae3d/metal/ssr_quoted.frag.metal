@@ -28,13 +28,15 @@ struct ae_ssr_frag_out {
     float4 FragColor [[color(0)]];
 };
 
-static float4 ae3d_shaders_depth_camera_unproject(float4x4 inv_view_projection, float2 uv, float depth) {
-    return (inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
 }
 
-static float3 ae3d_shaders_ssao_world_at(float4x4 inv_view_projection, float2 uv, float depth) {
-    float4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
-    return world.xyz / world.w;
+static float4 ae3d_shaders_depth_camera_unproject(float4x4 inv_view_projection, float2 uv, float depth) {
+    return (inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
 }
 
 static float ae3d_shaders_ssr_hash2(float2 p) {
@@ -51,6 +53,11 @@ static float ae3d_shaders_ssr_value_noise(float2 p) {
 static float ae3d_shaders_ssr_puddle(float2 xz) {
     float n = ae3d_shaders_ssr_value_noise(xz * 0.35) * 0.6 + ae3d_shaders_ssr_value_noise(xz * 0.9) * 0.3 + ae3d_shaders_ssr_value_noise(xz * 2.7) * 0.1;
     return smoothstep(0.55, 0.62, n);
+}
+
+static float3 ae3d_shaders_ssao_world_at(float4x4 inv_view_projection, float2 uv, float depth) {
+    float4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
+    return world.xyz / world.w;
 }
 
 static float3 ae3d_shaders_ssr_reflection_at(texture2d<float> screen, sampler ae_smp_screen, texture2d<float> blur, sampler ae_smp_blur, float2 uv, float radius, float2 seed) {
@@ -113,19 +120,24 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
         ae_out.FragColor = float4(scene, 1.0);
         return ae_out;
     }
-    float3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, depth.sample(ae_smp_depth, uv).x);
+    float stored = depth.sample(ae_smp_depth, uv).x;
+    if (ae3d_shaders_depth_camera_sky(stored)) {
+        ae_out.FragColor = float4(scene, 1.0);
+        return ae_out;
+    }
+    float4 here = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, stored);
+    float3 p = here.xyz / here.w;
     float2 size = float2(float(depth.get_width()), float(depth.get_height()));
     float2 texel = float2(1.0 / size.x, 1.0 / size.y);
-    float4 here = (inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 0.0), 1.0));
-    float4 next = (inv_view_projection * float4(float3((uv.x + texel.x) * 2.0 - 1.0, (uv.y + texel.y) * 2.0 - 1.0, 0.0), 1.0));
-    float pixel_angle = length(normalize(next.xyz / next.w - view_pos) - normalize(here.xyz / here.w - view_pos));
+    float4 next = here + inv_view_projection[0] * (2.0 * texel.x) + inv_view_projection[1] * (2.0 * texel.y);
+    float3 v = normalize(p - view_pos);
+    float pixel_angle = length(normalize(next.xyz - view_pos * next.w) - v);
     float tolerance = 0.06 + distance(view_pos, p) * pixel_angle;
     float offset_y = abs(p.y - road_height);
     if (offset_y > tolerance) {
         ae_out.FragColor = float4(scene, 1.0);
         return ae_out;
     }
-    float3 v = normalize(p - view_pos);
     float3 r = reflect(v, float3(0.0, 1.0, 0.0));
     float cos_look = clamp(-v.y, 0.0, 1.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - cos_look, 5.0);

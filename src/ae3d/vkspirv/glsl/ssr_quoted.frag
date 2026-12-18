@@ -13,13 +13,15 @@ layout(set = 0, binding = 1) uniform sampler2D screen;
 layout(set = 0, binding = 2) uniform sampler2D depth;
 layout(set = 0, binding = 3) uniform sampler2D blur;
 
-vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
-    return (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
 }
 
-vec3 ae3d_shaders_ssao_world_at(mat4 inv_view_projection, vec2 uv, float depth) {
-    vec4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
-    return world.xyz / world.w;
+vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
+    return (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
 }
 
 float ae3d_shaders_ssr_hash2(vec2 p) {
@@ -36,6 +38,11 @@ float ae3d_shaders_ssr_value_noise(vec2 p) {
 float ae3d_shaders_ssr_puddle(vec2 xz) {
     float n = ae3d_shaders_ssr_value_noise(xz * 0.35) * 0.6 + ae3d_shaders_ssr_value_noise(xz * 0.9) * 0.3 + ae3d_shaders_ssr_value_noise(xz * 2.7) * 0.1;
     return smoothstep(0.55, 0.62, n);
+}
+
+vec3 ae3d_shaders_ssao_world_at(mat4 inv_view_projection, vec2 uv, float depth) {
+    vec4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
+    return world.xyz / world.w;
 }
 
 vec3 ae3d_shaders_ssr_reflection_at(sampler2D screen, sampler2D blur, vec2 uv, float radius, vec2 seed) {
@@ -88,19 +95,24 @@ void main() {
         FragColor = vec4(scene, 1.0);
         return;
     }
-    vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, texture(depth, uv).x);
+    float stored = texture(depth, uv).x;
+    if (ae3d_shaders_depth_camera_sky(stored)) {
+        FragColor = vec4(scene, 1.0);
+        return;
+    }
+    vec4 here = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, stored);
+    vec3 p = here.xyz / here.w;
     vec2 size = vec2(textureSize(depth, 0));
     vec2 texel = vec2(1.0 / size.x, 1.0 / size.y);
-    vec4 here = (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, 0.0), 1.0));
-    vec4 next = (inv_view_projection * vec4(vec3((uv.x + texel.x) * 2.0 - 1.0, (uv.y + texel.y) * 2.0 - 1.0, 0.0), 1.0));
-    float pixel_angle = length(normalize(next.xyz / next.w - view_pos) - normalize(here.xyz / here.w - view_pos));
+    vec4 next = here + inv_view_projection[0] * (2.0 * texel.x) + inv_view_projection[1] * (2.0 * texel.y);
+    vec3 v = normalize(p - view_pos);
+    float pixel_angle = length(normalize(next.xyz - view_pos * next.w) - v);
     float tolerance = 0.06 + distance(view_pos, p) * pixel_angle;
     float offset_y = abs(p.y - road_height);
     if (offset_y > tolerance) {
         FragColor = vec4(scene, 1.0);
         return;
     }
-    vec3 v = normalize(p - view_pos);
     vec3 r = reflect(v, vec3(0.0, 1.0, 0.0));
     float cos_look = clamp(-v.y, 0.0, 1.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - cos_look, 5.0);
