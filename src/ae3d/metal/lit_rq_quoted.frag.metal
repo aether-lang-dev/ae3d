@@ -1856,16 +1856,17 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
     return 1.0;
 }
 
-static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    if (eye.history == 0 || ClipPrev.w <= 0.0) {
+static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+    if (eye.history == 0 || clip_prev.w <= 0.0) {
         return 1.0;
     }
-    float2 uv = ClipPrev.xy / ClipPrev.w * 0.5 + float2(0.5);
+    float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
     float2 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xy;
-    if (abs(found.y - ClipPrev.w) > 0.05 * ClipPrev.w) {
+    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
         return 1.0;
     }
     return found.x;
@@ -2810,7 +2811,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (material.occlusion_map != 0) {
         baked_ao = 1.0 + material.occlusion_strength * (surface_map.sample(ae_smp_surface_map, uv).x - 1.0);
     }
-    float shut0 = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion(eye, ClipPrev, occlusion_map, ae_smp_occlusion_map) * baked_ao;
+    float shut0 = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map) * baked_ao;
     float shut = shut0;
     if (traced && world.ray_occlusion > 0.0) {
         shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);

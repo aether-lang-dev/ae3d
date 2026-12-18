@@ -102,7 +102,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, set_ssao, ssao, ssao_radius,
-    ssao_intensity, occlusion_pass, mark_sky_done, mark_opaque_done, mark_occlusion_done,
+    ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, mark_occlusion_done,
     prepass_available, solid_prepass, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_failed, dlss_camera, clip_correct,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
@@ -1323,15 +1323,17 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_bloom_up_pass = vkquote.pass_new(bloom.bloom_up(Texture { image: null }, Texture { image: null }, vec2(0.0, 0.0), 0.0),
                                        vkspirv.BLOOM_UP_QUOTED_VERT, vkspirv.BLOOM_UP_QUOTED_FRAG,
                                        vkspirv.BLOOM_UP_QUOTED_HASH, vktargets.hdr_pass(), BLOOM_UP_DRAWS) as ptr
+    // The early and final resolves can both be recorded in one command
+    // buffer. They need distinct descriptor sets until submission.
     g_depth_copy_pass = vkquote.pass_new(depth.depth_copy(Texture { image: null }), vkspirv.DEPTH_COPY_QUOTED_VERT,
                                          vkspirv.DEPTH_COPY_QUOTED_FRAG, vkspirv.DEPTH_COPY_QUOTED_HASH,
-                                         vktargets.camdepth_pass(), 1) as ptr
+                                         vktargets.camdepth_pass(), 2) as ptr
     if g_depth_copy_pass != null {
         vkquote.set_image_layout(g_depth_copy_pass as *QuotedPass, vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
     }
     g_depth_resolve_pass = vkquote.pass_new(depth.depth_resolve(TextureMS { image: null }, 1),
                                             vkspirv.DEPTH_RESOLVE_QUOTED_VERT, vkspirv.DEPTH_RESOLVE_QUOTED_FRAG,
-                                            vkspirv.DEPTH_RESOLVE_QUOTED_HASH, vktargets.camdepth_pass(), 1) as ptr
+                                            vkspirv.DEPTH_RESOLVE_QUOTED_HASH, vktargets.camdepth_pass(), 2) as ptr
     if g_depth_resolve_pass != null {
         vkquote.set_image_layout(g_depth_resolve_pass as *QuotedPass, vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
     }
@@ -3797,15 +3799,22 @@ depth_resolvable() -> bool {
     return g_depth_resolve_pass != null
 }
 
-resolve_scene_depth() -> bool {
+resolve_scene_depth() -> bool { return resolve_depth(false) }
+
+// Keep the final resolve for geometry deliberately omitted from the
+// prepass, e.g. sections, wounds and impostors. Only it advances the
+// public sky timestamp and makes scene depth available to materials.
+resolve_depth(early: bool) -> bool {
     if !vkhost.recording() || !g_depth_split || g_depth_resolved { return false }
     if vktargets.camdepth_framebuffer() == null || !depth_resolvable() { return false }
     open_scene_pass()
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
     // The scene pass's edge: the opaque draws and the sky are done.
-    stamp_through(STAMP_SKY)
-    g_depth_resolved = true
+    if !early {
+        stamp_through(STAMP_SKY)
+        g_depth_resolved = true
+    }
     memset(g_clears, 0, 48 as long)
     (g_clears as f32[])[0] = 1.0
     w = vktargets.render_width()
@@ -3813,13 +3822,15 @@ resolve_scene_depth() -> bool {
     begin_pass(vktargets.camdepth_pass(), vktargets.camdepth_framebuffer(), w, h, 1)
     vkhost.set_pass_open(true)
     viewport(w, h)
+    slot = 0
+    if early { slot = 1 }
     if vktargets.samples() == vk.SAMPLE_COUNT_1_BIT {
-        draw_quoted(g_depth_copy_pass as *QuotedPass, 0, vktargets.depth_view(), vktargets.camdepth_sampler())
+        draw_quoted(g_depth_copy_pass as *QuotedPass, slot, vktargets.depth_view(), vktargets.camdepth_sampler())
     } else {
         p = g_depth_resolve_pass as *QuotedPass
         // A sample count's flag bit is the count (VK_SAMPLE_COUNT_4_BIT is 4).
         _n = gpu.set_int(vkquote.shader(p), "samples", vktargets.samples())
-        draw_quoted(p, 0, vktargets.depth_view(), vktargets.camdepth_sampler())
+        draw_quoted(p, slot, vktargets.depth_view(), vktargets.camdepth_sampler())
     }
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
@@ -3930,13 +3941,32 @@ taa_sharpness() -> float { return g_taa_sharpness }
 // frame as it is: what the blend uniform is set from.
 taa_history() -> bool { return g_taa_enabled && vktargets.taa_history_valid() }
 
-// The screen's occlusion found before the scene pass (#655): from the last
-// frame's camera depth into the occlusion map, which the scene shader reads
-// where each surface was then. Only where there is a last frame's depth of
-// the camera depth's present size; true when the map holds this frame's.
+// Compute occlusion before colour shading. With a prepass, resolve the
+// current depth here. Without one, reuse compatible depth history (#655).
+prepass_ao_ready() -> bool {
+    return vkhost.recording() && !g_capture_bypass && !g_light_only && g_ssao_enabled &&
+           scene_depth_ready() && depth_resolvable() && g_ssao_pass != null &&
+           vktargets.occlusion_framebuffer() != null && vktargets.scene_pass_middle() != null
+}
+
+prepass_ao() {
+    if !resolve_depth(true) { return }
+    _ok = draw_occlusion()
+    w = vktargets.render_width()
+    h = vktargets.render_height()
+    begin_pass(vktargets.scene_pass_middle(), vktargets.scene_framebuffer(), w, h, 0)
+    viewport(w, h)
+    vkhost.set_pass_open(true)
+}
+
 occlusion_pass() -> bool {
+    if !g_occlusion_history { return false }
+    return draw_occlusion()
+}
+
+draw_occlusion() -> bool {
     if !vkhost.recording() || vkhost.pass_open() || !g_ssao_enabled || g_light_only || g_ssao_pass == null || g_capture_bypass { return false }
-    if !g_occlusion_history || vktargets.occlusion_framebuffer() == null || vktargets.camdepth_view() == null { return false }
+    if vktargets.occlusion_framebuffer() == null || vktargets.camdepth_view() == null { return false }
     // The camera as the scene block holds it now, Vulkan's clip correction
     // in its matrices: what the pass read from the block before it was
     // quoted, at the same moment.

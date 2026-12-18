@@ -300,6 +300,33 @@ the crowd, and the simulation runs over the engine's job pool on every
 core. Twenty thousand hold ~120 fps on an RTX 4070 Ti at 1280x720 with
 the GPU shared, half a million 79.*
 
+### Thin glass and moving contact shadows
+
+Use a separate model for the panes so the frame and fittings stay opaque.
+
+```ae
+core.model_thin_glass(pane, 1.52, 0.72, 0.08)
+```
+
+The arguments after the model are the index of refraction, transmission
+and reflection roughness. The pane shows the opaque scene behind it.
+Reflection increases at grazing angles. The preset disables shadow casting
+and sets a neutral surface on every material in the model. It treats glass
+as a thin sheet with no lateral refraction or coloured absorption. Overlapping
+panes follow the renderer's usual transparent draw order.
+
+Run `examples/street_drive.ae` with `AE3D_CINEMATIC=1` to see the interior
+through the windshield. Press C to alternate between tracking and chase.
+For a close look at the tyre contact, compare `AE3D_PREPASS=1` and
+`AE3D_PREPASS=0` on Vulkan with screen-space ambient occlusion enabled.
+
+With a depth prepass, Vulkan computes occlusion from this frame's depth
+before shading. Geometry omitted from the prepass cannot occlude at that
+stage. A second resolve includes the completed opaque scene for water and
+reflections. Without a prepass the renderer reprojects the previous frame's
+occlusion, which can leave a short trail where a moving object uncovers
+the ground. Ray-traced occlusion has its own path.
+
 ### Impostors
 
 The third tier of a crowd is a picture. `tools/bake_impostor` bakes a

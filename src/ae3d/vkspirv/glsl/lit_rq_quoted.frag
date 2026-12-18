@@ -1582,15 +1582,16 @@ float ae3d_shaders_lit_ray_lamp_factor(vec3 lamp) {
 }
 
 float ae3d_shaders_lit_screen_occlusion() {
-    if (eye.history == 0 || ClipPrev.w <= 0.0) {
+    vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+    if (eye.history == 0 || clip_prev.w <= 0.0) {
         return 1.0;
     }
-    vec2 uv = ClipPrev.xy / ClipPrev.w * 0.5 + vec2(0.5);
+    vec2 uv = clip_prev.xy / clip_prev.w * 0.5 + vec2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
     vec2 found = texture(occlusion_map, uv).xy;
-    if (abs(found.y - ClipPrev.w) > 0.05 * ClipPrev.w) {
+    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
         return 1.0;
     }
     return found.x;
