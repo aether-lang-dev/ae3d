@@ -82,7 +82,8 @@ AE3D_API=vulkan AE3D_PROBE_SIZE=256 AE3D_CINEMATIC=1 ./build/atrium
 Press **C** to switch between the tracking shot and free flight. Use
 **WASD** and the right mouse button to explore. **P** pauses the sculpture,
 the moving lamp and the tracking shot. **R** returns to the center.
-Press **G** while paused to compare neutral, tungsten, cool and monochrome
+Press **F2** to compare graphics settings next to the sculpture. **Escape**
+saves your settings and returns to the scene. Press **G** while paused to compare neutral, tungsten, cool and monochrome
 grades on the same composition. Set `AE3D_LOOK=2` to start with the cool grade.
 
 Watch the illuminated sphere pass over the dais. With Vulkan ray queries,

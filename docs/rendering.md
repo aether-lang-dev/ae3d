@@ -1415,17 +1415,47 @@ and the motion vectors' scale (texture space, and the other way round:
 from where a pixel is to where it was) go in as constants, the four
 images are tagged, and the evaluation is recorded between the scene's
 passes and the composite. The runtime -- `sl.interposer.dll`,
-`sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll` -- is NVIDIA's and not
+`sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll` and `NvLowLatencyVk.dll`
+on Windows -- is NVIDIA's and not
 shipped here: build with `AE3D_STREAMLINE_ROOT` naming the SDK
 (github.com/NVIDIA-RTX/Streamline; the C++ shim is compiled only then,
 a stub otherwise, so every other machine builds the same), and put the
-SDK's `bin/x64` beside the program or in `AE3D_STREAMLINE`. Where DLSS is
-not built in, not there or not for the card, the program is told why,
+five runtime files from the SDK's `bin/x64` beside the program or in
+`AE3D_STREAMLINE`. Extra feature plugins can trigger unrelated startup warnings.
+
+Streamline retires frame resources through Vulkan presentation. Use a
+hidden window for unattended DLSS rendering. A surface-less backend
+keeps DLSS unavailable and retains the engine's regular scaling path.
+The hardware test presents to a hidden window and reads back each mode.
+Run the same executable separately with `AE3D_DLSS_TEST_OFFSCREEN=1`
+to check the fallback and shutdown without a surface.
+
+Performance and Ultra Performance request transformer preset K. On the
+tested RTX 4070 Ti, the NGX 310.9 defaults for both modes generated two
+first-use layout errors on internal images. Preset K passed Vulkan
+synchronization validation.
+Streamline 2.14.16 still reports three unsupported Vulkan command hooks
+during startup. AE3D disables SDK state tracking and rebinds its own state.
+
+DLSS uses a texture mip bias of `log2(render width / display width) - 1`.
+At reduced resolution it applies the upscaler sharpness setting after
+reconstruction. The default of 0.5 uses one full-size RGBA16F target.
+Use `engine.set_upscaler(e, 0, 0.0)` to skip this pass and its allocation.
+DLAA skips the pass at native resolution.
+
+Where DLSS is not built in, not there or not for the card, the program is told why,
 draws as before, and the temporal pass stands in for the multisampling
 that was turned off for it. `tests/test_dlss` skips there; on an RTX it
 holds the performance mode's frame, from half the pixels, to more than
 the composite's own scaling of them and to within a fifth of the native
-frame's sharpness.
+frame's sharpness. It also switches directly to Quality and DLAA and
+checks both modes against native mean RGB.
+
+With DLSS active, `engine.render_scale(e)` reports the scale selected by
+the runtime. A call to `engine.set_render_scale` records a fallback
+without changing the active resolution. Disabling DLSS or rejecting a
+frame restores that scale for the next frame. The output image stays
+alive until the submitted commands have finished.
 
 What it buys depends on where the frame's cost is: `zombie_city` at
 1080p with half a million figures, vertex-bound, goes from 73 fps under

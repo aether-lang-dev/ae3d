@@ -3,6 +3,9 @@
 # Fail closed on a missing backend, even for suites that normally allow skips.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# These tests select their own renderers. A launcher's API override can
+# otherwise send GL readback calls to a Vulkan window.
+unset AE3D_API AE3D_DLSS
 unset AE3D_RAY_REFLECTIONS AE3D_REFLECTION_ROUGHNESS AE3D_NO_RAYS AE3D_GI AE3D_RAYS AE3D_ALLOW_NO_BACKEND AE3D_PROBE_SIZE AE3D_GPU_TIMESTAMPS
 export AE3D_BACKENDS=both
 mkdir -p build/ray-gate
