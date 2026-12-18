@@ -9,6 +9,8 @@ cleanup() {
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    rm -f "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
+    if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
@@ -210,6 +212,28 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
+)
+
+# Keep shader scratch local to the worker, never race a fixture writer.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks
+    leak_dir="$tmp"
+    JOBS=2
+    AE3D_CI_GPU=0
+    unset AE3D_GPU_WRITE_GOLDEN
+    leak_one() { echo "$TMPDIR" >"$tmp/$1.out"; }
+    TMPDIR="$tmp"
+    AE3D_GPU_WRITE_GOLDEN=1 start_early_leak test_gpu_sky
+    test -z "$early_leak_pid"
+    start_early_leak test_gpu_sky
+    wait "$early_leak_pid"
+    test "$(cat "$tmp/test_gpu_sky.out")" = "$tmp/sky"
+    test "$TMPDIR" = "$tmp"
+    early_leak_pid=""
+    start_early_leak test_balance
+    wait "$early_leak_pid"
+    test "$(cat "$tmp/test_balance.out")" = "$tmp"
 )
 
 # The pool can finish with a partial file or without creating one. Never
