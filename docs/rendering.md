@@ -113,11 +113,13 @@ The feature list in full, with the reasoning behind each. The [README](../README
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
   damp tarmac between them dimmer and blurred by a cone over the distance
-  the ray travelled (eight taps on a disc turned per pixel; a cone wider
+  the ray travelled. Four pairs of opposite taps rotate together, so the
+  sample centre stays at the hit even on a smooth brightness gradient.
+  Each pair covers one quarter of the disc area. A cone wider
   than eight pixels takes its taps from a quarter-size copy of the frame,
   each the light of the texels it stands for, out of an image that stays
   in the cache -- across the full frame the scattered taps missed it at
-  every one, 1.3 of the city's 4.3 ms of reflection). The base
+  every one, 1.3 of the city's 4.3 ms of reflection. The base
   reflectance is water's 0.02: the frame is light, so a lamp is the thousand
   times its tarmac it is, and two percent of it is the streak every wet
   street has. Which pixels are the road is read from the depth with a

@@ -11,7 +11,7 @@ MODES = ("off", "ssr", "auto")
 METRICS = ("fps", "gpu_shadow_ms", "gpu_scene_ms", "gpu_post_ms", "cpu_ms", "update_ms")
 
 
-def read_run(log, mode, width, height, frames, interval=None, shadows=False):
+def read_run(log, mode, width, height, frames, interval=None):
     def row(prefix):
         matches = [line for line in log.splitlines() if line.startswith(prefix)]
         if len(matches) != 1:
@@ -40,16 +40,7 @@ def read_run(log, mode, width, height, frames, interval=None, shadows=False):
         if rays <= 0 or int(gi["probes_on"]) <= 0:
             raise ValueError("the probe grid is inactive")
         values.append(rays)
-    if shadows:
-        atlas = row("perf lamp_atlas ")
-        faces = [float(atlas[key]) for key in ATLAS]
-        if not all(math.isfinite(v) and v >= 0 for v in faces) or faces[0] == 0:
-            raise ValueError(f"expected active mapped lamps, got {faces}")
-        values.extend(faces)
     return values
-
-
-ATLAS = ("lamps", "static_faces", "copied_faces", "moving_faces")
 
 
 def main():
@@ -61,7 +52,6 @@ def main():
     parser.add_argument("--tick", type=int, default=60, help="fixed simulation steps per second")
     parser.add_argument("--gi-intervals", nargs="+", type=int, metavar="FRAMES",
                         help="sweep probe intervals with automatic reflections")
-    parser.add_argument("--lamp-shadows", action="store_true", help="enable and measure the platform shadow maps")
     args = parser.parse_args()
     intervals = args.gi_intervals
     if intervals and (len(set(intervals)) != len(intervals) or any(i < 1 or i > 16 for i in intervals)):
@@ -75,11 +65,9 @@ def main():
     env.update(AE3D_API="vulkan", AE3D_HIDDEN="1", AE3D_CINEMATIC="1", AE3D_TICK=str(args.tick),
                AE3D_PERF="1", AE3D_PRESENT="immediate", AE3D_FRAMES=str(args.frames),
                AE3D_WIDTH=str(width), AE3D_HEIGHT=str(height))
-    if args.lamp_shadows:
-        env["AE3D_NIGHT_SHADOWS"] = "1"
     cases = intervals or MODES
     samples = {case: [] for case in cases}
-    metrics = METRICS + (("rays_per_frame",) if intervals else ()) + (ATLAS if args.lamp_shadows else ())
+    metrics = METRICS + (("rays_per_frame",) if intervals else ())
     print("run", "interval" if intervals else "mode", *metrics)
     for run in range(args.runs):
         # Rotate the first case to distribute warm-up costs.
@@ -92,7 +80,7 @@ def main():
             env["AE3D_NIGHT_REFLECTIONS"] = mode
             data = subprocess.run([str(args.binary.resolve())], cwd=ROOT, env=env,
                                   stdout=subprocess.PIPE, text=True, check=True)
-            values = read_run(data.stdout, mode, width, height, args.frames, interval, args.lamp_shadows)
+            values = read_run(data.stdout, mode, width, height, args.frames, interval)
             samples[case].append(values)
             print(run + 1, case, *values, flush=True)
     for case, rows in samples.items():

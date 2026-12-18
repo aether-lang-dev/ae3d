@@ -84,7 +84,7 @@ spread warm-up costs across modes. The final rows give column medians.
 To measure the probe budget with ray reflections held on, run
 
 ```sh
-python3 scripts/bench_night.py build/night_line --width 1920 --runs 4 --gi-intervals 1 4 8 16 --lamp-shadows
+python3 scripts/bench_night.py build/night_line --width 1920 --runs 4 --gi-intervals 1 4 8 16
 ```
 
 The default simulation rate is 60 Hz. For a 20-second sample of the
@@ -92,9 +92,7 @@ moving train at 30 Hz, add `--tick 30 --frames 610`.
 
 The benchmark checks the interval reported by Vulkan and requires an
 active grid. The ray count describes the final grid at its steady update
-rate. Frame timings and atlas counters average the measured frames.
-`--lamp-shadows` also works with the reflection comparison. It requires
-mapped lamps and reports static redraws, tile copies and moving overlays.
+rate. Frame timings average the measured frames.
 
 The benchmark rejects clipped window sizes, FIFO fallback, missing GPU
 timing, a different frame count or unexpected reflection settings.
