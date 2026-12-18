@@ -54,7 +54,7 @@ exports (
     set_inv_viewproj, set_float_array, set_vec3_array, offset, clip_correct, mat4_mul, mat4_invert,
     ring_begin, ring_push, ring_buffer, set_for, allocate, rewrite_shadow, set_sky_light, sky_view, sky_sampler,
     set_occlusion, set_probes, set_reflections,
-    set_writes, ring_bytes
+    set_writes, ring_bytes, set_lookups, lookup_probes
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -155,11 +155,18 @@ var g_set_emissive: ptr = null     // its emissive map at binding 11
 var g_set_surface: ptr = null      // its occlusion-roughness-metallic map at 12 (#1113)
 var g_set_layer_maps: ptr = null   // its ground layers' colours and normal maps at 14 (#1114)
 var g_set_gen: ptr = null          // the ring it names at binding 0 (g_ring_gen's)
+// Frame-local hints store indices plus one, never Vulkan handles.
+// Validate the complete tuple and current ring on every hit. Invalidated
+// cells, hash collisions and array growth all leave the scan authoritative.
+const SET_HINTS = 2048
+var g_set_hints: ptr = null
 var g_set_count: ptr = null        // int[FRAMES]
 // What a frame's draws cost to bind (#632): the sets it had to write, a
 // material combination the cache did not hold, and the bytes of uniform
 // blocks it copied into its ring.
 var g_set_writes = 0
+var g_set_lookups = 0
+var g_set_probes = 0
 var g_ring_bytes = 0
 var g_set_room = MAX_SETS          // cells each slot has
 // The scene's clustered lamps, per frame slot (#468): the lamps and the
@@ -235,6 +242,7 @@ start() -> bool {
         g_set_layer_maps = calloc(FRAMES * g_set_room, 4)
         g_set_gen = calloc(FRAMES * g_set_room, 4)
         g_set_count = calloc(FRAMES, 4)
+        g_set_hints = calloc(FRAMES * SET_HINTS, 4)
         g_writes = calloc(WRITES_MOST, sizeof(VkWriteDescriptorSet))
         g_infos = calloc(WRITES_MOST, sizeof(VkDescriptorImageInfo))
         g_sky_views = calloc(3, 8)
@@ -1147,11 +1155,15 @@ offset(name: string) -> int { return vkscene.offset_of(name) }
 // submission done: the rings it outgrew last time destroyed, and every
 // cached set still naming one pointed at the ring it has now.
 set_writes() -> int { return g_set_writes }
+set_lookups() -> int { return g_set_lookups }
+lookup_probes() -> int { return g_set_probes }
 ring_bytes() -> int { return g_ring_bytes }
 
 ring_begin(frame: int) {
     (g_ring_used as int[])[frame] = 0
     g_set_writes = 0
+    g_set_lookups = 0
+    g_set_probes = 0
     g_ring_bytes = 0
     if g_retired_count == null || (g_retired_count as int[])[frame] == 0 { return }
     retire_done(frame)
@@ -1354,6 +1366,14 @@ image_write(index: int, set: @keep ptr, binding: int, view: @keep ptr, sampler: 
     w.pImageInfo = info as ptr
 }
 
+matches(c: int, texture: int, normal_handle: int, bank_handle: int, mask_handle: int,
+        emissive_handle: int, surface_handle: int, layers_handle: int) -> bool {
+    return (g_set_texture as int[])[c] == texture && (g_set_normal as int[])[c] == normal_handle &&
+           (g_set_bank as int[])[c] == bank_handle && (g_set_mask as int[])[c] == mask_handle &&
+           (g_set_emissive as int[])[c] == emissive_handle && (g_set_surface as int[])[c] == surface_handle &&
+           (g_set_layer_maps as int[])[c] == layers_handle
+}
+
 // The frame slot's draw set binding `texture` at 1, `normal` at 3, `bank`
 // at 4 -- a texture handle, or AUX_SCENE_DEPTH for the camera depth at
 // `depth_view` -- and `mask` at 9: the cached one, or one written now. A set
@@ -1386,22 +1406,36 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     // outgrew this frame was bound by a draw already recorded, and is not
     // written again until the frame's fence has passed (ring_begin).
     gen = (g_ring_gen as int[])[frame]
+    g_set_lookups = g_set_lookups + 1
     reuse = 0 - 1
     n = (g_set_count as int[])[frame]
+    hash = texture ^ (normal_handle * 31) ^ (bank_handle * 53) ^ (mask_handle * 79) ^
+           (emissive_handle * 97) ^ (surface_handle * 113) ^ (layers_handle * 131)
+    bucket = frame * SET_HINTS + (hash & (SET_HINTS - 1))
+    hints = g_set_hints as int[]
+    hint = hints[bucket] - 1
+    if hint >= 0 && hint < n {
+        c = cell_at(frame, hint)
+        g_set_probes = g_set_probes + 1
+        if (g_set_gen as int[])[c] == gen && matches(c, texture, normal_handle, bank_handle, mask_handle,
+                                                     emissive_handle, surface_handle, layers_handle) {
+            return (g_sets as ptr[])[c]
+        }
+    }
     i = 0
     while i < n {
         c = cell_at(frame, i)
         if (g_set_gen as int[])[c] == gen {
-            if (g_set_texture as int[])[c] == texture && (g_set_normal as int[])[c] == normal_handle &&
-               (g_set_bank as int[])[c] == bank_handle && (g_set_mask as int[])[c] == mask_handle &&
-               (g_set_emissive as int[])[c] == emissive_handle && (g_set_surface as int[])[c] == surface_handle &&
-               (g_set_layer_maps as int[])[c] == layers_handle {
+            if matches(c, texture, normal_handle, bank_handle, mask_handle, emissive_handle, surface_handle, layers_handle) {
+                hints[bucket] = i + 1
+                g_set_probes = g_set_probes + i + 1
                 return (g_sets as ptr[])[c]
             }
             if (g_set_texture as int[])[c] == SET_FREE && reuse < 0 { reuse = i }
         }
         i = i + 1
     }
+    g_set_probes = g_set_probes + n
     // More sets than the cache has cells: it grows (#725). At 256 a slot,
     // a set asked for past them was refused and its draw dropped.
     if reuse < 0 && n >= g_set_room { grow_sets() }
@@ -1477,6 +1511,7 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     (g_set_surface as int[])[c] = surface_handle
     (g_set_layer_maps as int[])[c] = layers_handle
     (g_set_gen as int[])[c] = gen
+    hints[bucket] = index + 1
     return set
 }
 
