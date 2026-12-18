@@ -181,6 +181,8 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 cat >"$tmp/library.log" <<'EOF'
 warning: function 'core_instance_runs' has a parameter type that isn't representable in the --emit=lib ABI; skipping alias stub
 warning: function 'clips_keys_kept' returns a tuple; --emit=lib alias stub skipped
+warning: function 'physics_ragdoll_bone_velocity' returns a tuple; --emit=lib alias stub skipped
+warning: function 'core_mesh_uv_at' returns a tuple; --emit=lib alias stub skipped
 EOF
 printf '%s\n' 'import ae3d.core' 'x = core.instance_runs(m)' >"$tmp/a.ae"
 printf '%s\n' 'import ae3d.clips' 'x = foo(clips.keys_kept (m))' >"$tmp/b.ae"
@@ -188,6 +190,7 @@ printf '%s\n' 'import ae3d.clips' 'println("clips.keys_kept(a)") // clips.keys_k
     'clips.keys_kept_extra()' 'core.instance_runs(m)' >"$tmp/c.ae"
 excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae")"
 test "$excluded" = " $tmp/a.ae  $tmp/b.ae "
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" tests/test_lookat.ae tests/test_gltf.ae)"
 : >"$tmp/library.log"
 test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")"
 
@@ -223,7 +226,7 @@ grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_car_strike.ae library 0" "$tmp/whole"
-for suite in test_motion test_hit_reaction test_brace test_eat test_kneel test_motion_rest test_part_powered test_sit; do
+for suite in test_motion test_hit_reaction test_brace test_eat test_kneel test_motion_rest test_part_powered test_sit test_gltf test_lookat; do
     grep -Fxq "tests/$suite.ae library 0" "$tmp/whole"
 done
 grep -Fxq "tests/test_knockdowns.ae library 1" "$tmp/whole"
