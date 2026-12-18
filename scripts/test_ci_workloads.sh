@@ -167,6 +167,7 @@ grep -Fxq "tests/test_physics.ae library 0" "$tmp/whole"
 # These suites also time their own consumer code.
 grep -Fxq "tests/test_items.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_physanim.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_crumple.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
