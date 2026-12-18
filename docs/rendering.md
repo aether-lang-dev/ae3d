@@ -3384,6 +3384,12 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the nearest
   `n` (at most ten), for a scene of many small lamps whose faces cost more
   than their shadows give.
+- **Spotlights.** A narrow headlight pointing along one cube axis needs
+  one face. Both renderers test the outer cone against the face planes
+  and keep every face the beam can touch, including shared edges and
+  corners. A rotating spotlight can reuse an unchanged tile when it turns
+  back. Point lights and cones with half angles of 90 degrees or more
+  retain all six faces.
 - **Caster visibility.** Both renderers visit each caster once per lamp
   when validating the six cached faces. One range test and three pairs of
   plane tests produce a six-bit mask. A caster on a seam can cover more
