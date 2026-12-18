@@ -1430,9 +1430,10 @@ The hardware test presents to a hidden window and reads back each mode.
 Run the same executable separately with `AE3D_DLSS_TEST_OFFSCREEN=1`
 to check the fallback and shutdown without a surface.
 
-Performance mode requests transformer preset K. On the tested RTX 4070 Ti,
-the default performance preset in NGX 310.9 generated two first-use layout
-errors on internal images. Preset K passed Vulkan synchronization validation.
+Performance and Ultra Performance request transformer preset K. On the
+tested RTX 4070 Ti, the NGX 310.9 defaults for both modes generated two
+first-use layout errors on internal images. Preset K passed Vulkan
+synchronization validation.
 Streamline 2.14.16 still reports three unsupported Vulkan command hooks
 during startup. AE3D disables SDK state tracking and rebinds its own state.
 

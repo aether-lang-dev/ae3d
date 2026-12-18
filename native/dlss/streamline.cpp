@@ -195,9 +195,10 @@ static void fill_options(sl::DLSSOptions &options, int mode, unsigned out_w, uns
        weighs it by its own exposure, which it measures. */
     options.colorBuffersHDR = sl::Boolean::eTrue;
     options.useAutoExposure = sl::Boolean::eTrue;
-    // The 310.9 performance default expects GENERAL on first use of two
-    // private NGX images. K uses a clean initialization path on Vulkan.
+    // The 310.9 Performance and Ultra Performance defaults expect GENERAL
+    // on first use of two private NGX images. K initializes them on Vulkan.
     options.performancePreset = sl::DLSSPreset::ePresetK;
+    options.ultraPerformancePreset = sl::DLSSPreset::ePresetK;
 }
 
 extern "C" int ae3d_dlss_optimal(int mode, unsigned out_w, unsigned out_h, unsigned *render_w, unsigned *render_h) {
