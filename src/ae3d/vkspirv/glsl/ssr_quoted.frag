@@ -45,15 +45,32 @@ vec3 ae3d_shaders_ssr_reflection_at(sampler2D screen, sampler2D blur, vec2 uv, f
     vec2 aspect = vec2(1.0, size.x / size.y);
     bool wide = radius * size.x > 8.0;
     vec3 sum = vec3(0.0, 0.0, 0.0);
-    float i = 0.0;
-    while (i < 8.0) {
-        float a = i * 0.7853982;
-        float r = radius * (0.35 + 0.65 * (i + 1.0) / 8.0);
-        vec2 d = vec2(cos(a), sin(a)) * r;
-        d = vec2(d.x * c - d.y * s, d.x * s + d.y * c) * aspect;
-        vec2 at = clamp(uv + d, vec2(0.001, 0.001), vec2(0.999, 0.999));
-        sum = sum + (wide ? texture(blur, at).rgb : texture(screen, at).rgb);
-        i = i + 1.0;
+    vec2 axis = vec2(c, s);
+    vec2 across = vec2(-s, c);
+    vec2 d0 = axis * (radius * 0.35355339) * aspect;
+    vec2 d1 = (axis + across) * (radius * 0.43301270) * aspect;
+    vec2 d2 = across * (radius * 0.79056942) * aspect;
+    vec2 d3 = (across - axis) * (radius * 0.66143783) * aspect;
+    vec2 low = vec2(0.001, 0.001);
+    vec2 high = vec2(0.999, 0.999);
+    if (wide) {
+        sum = sum + texture(blur, clamp(uv + d0, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv - d0, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv + d1, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv - d1, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv + d2, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv - d2, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv + d3, low, high)).rgb;
+        sum = sum + texture(blur, clamp(uv - d3, low, high)).rgb;
+    } else {
+        sum = sum + texture(screen, clamp(uv + d0, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv - d0, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv + d1, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv - d1, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv + d2, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv - d2, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv + d3, low, high)).rgb;
+        sum = sum + texture(screen, clamp(uv - d3, low, high)).rgb;
     }
     return sum * 0.125;
 }
