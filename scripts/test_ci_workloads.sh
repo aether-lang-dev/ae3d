@@ -56,7 +56,7 @@ check_split apps 2 1 1
 awk -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/whole"
 grep -lE '^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
 awk '$2 != "library" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
-grep -lE '^// ci: (engine-)?optimised' tests/test_*.ae > "$tmp/parts"
+grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
@@ -70,7 +70,12 @@ done
 # A library consumer would look them up in a separate world.
 grep -Fxq "tests/test_physics.ae dependency 0" "$tmp/whole"
 # Handover also times its own consumer code.
-grep -Fxq "tests/test_handover.ae optimised 1" "$tmp/whole"
+grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
+grep -Fxq "tests/test_ik_constraints.ae optimised 1" "$tmp/whole"
+# The horde's tight per-entity phase loop depends on inlining.
+grep -Fxq "tests/test_horde_scale.ae optimised 1" "$tmp/whole"
+grep -l '^// ci: consumer-optimised' tests/test_*.ae > "$tmp/parts"
+awk '$3 == 2 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
 # Inserting an earlier suite must leave an existing macOS cache warm.
 cp ci.sh "$tmp/ci.sh"
