@@ -959,6 +959,19 @@ if in_tier suites leaks platform; then
 # and judged: passed, skipped for want of what it needs, or failed.
 run_suite() {   # run_suite <name> <backends>
     run_started=$SECONDS
+    # The normal run already computes the cross-platform hashes. Keep
+    # incomplete output private until the suite has passed.
+    local trail=""
+    if [ -n "${AE3D_CI_TRAIL_DIR:-}" ]; then
+        case "$1" in
+            test_determinism)
+                trail="$AE3D_CI_TRAIL_DIR/physics"
+                local -x AE3D_DETERMINISM_TRAIL="$trail.part" ;;
+            test_net_anim)
+                trail="$AE3D_CI_TRAIL_DIR/anim"
+                local -x AE3D_ANIM_TRAIL="$trail.part" ;;
+        esac
+    fi
     output="$(AE3D_BACKENDS="$2" AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$1" 2>&1)"
     suite_status=$?
     # What each run cost, for the slowest said after the suites (#1209): the
@@ -972,6 +985,10 @@ run_suite() {   # run_suite <name> <backends>
         suite_failure "$output"
         [ "$reporting" = 1 ] || trace_crash "$suite_status" ./build/"$1"
     elif printf '%s' "$output" | grep -q "all checks passed"; then
+        if [ -n "$trail" ] && [ -s "$trail.part" ] &&
+           [[ "$output" != *"could not write the trail"* ]]; then
+            mv "$trail.part" "$trail" || echo "        trail unavailable for $1, will regenerate"
+        fi
         pass "$1"
     elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
         # A suite that cannot run where it finds itself, for want of a display,

@@ -426,3 +426,47 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     if read_leak_report missing; then exit 1; fi
     test "$calls" = 3
 )
+
+# Successful suites supply the cross-platform trail, even when an
+# unrelated suite fails. A partial output never substitutes for a pass.
+(
+    root="$PWD"
+    export AE3D_CI_TRAIL_DIR="$tmp/trails"
+    BUILD_DIR="$tmp/trails"
+    mkdir -p "$BUILD_DIR/build"
+    sed -n '/^run_suite() {/,/^}/p' ci.sh > "$BUILD_DIR/runner.sh"
+    cd "$BUILD_DIR"
+    . ./runner.sh
+    RUN_LIMIT=60
+    FRAMES=1
+    bounded() { shift; "$@"; }
+    pass() { :; }
+    fail() { exit 1; }
+    printf '%s\n' '#!/usr/bin/env bash' 'echo physics > "$AE3D_DETERMINISM_TRAIL"' 'echo all checks passed' > build/test_determinism
+    printf '%s\n' '#!/usr/bin/env bash' 'echo anim > "$AE3D_ANIM_TRAIL"' 'echo all checks passed' > build/test_net_anim
+    chmod +x build/test_*
+    run_suite test_determinism both
+    run_suite test_net_anim both
+    test -s physics
+    test -s anim
+    test -z "${AE3D_DETERMINISM_TRAIL:-}${AE3D_ANIM_TRAIL:-}"
+    mv build/test_determinism build/saved
+    mv build/test_net_anim build/again
+    bash "$root/scripts/ci_trails.sh" trail
+    printf 'physics\nanim\n' > expected
+    cmp expected trail
+    mv anim anim.part
+    echo truncated > anim.part
+    mv build/again build/test_net_anim
+    bash "$root/scripts/ci_trails.sh" trail
+    cmp expected trail
+    rm -f anim
+    printf '%s\n' '#!/usr/bin/env bash' 'echo partial > "$AE3D_ANIM_TRAIL"' 'exit 1' > build/test_net_anim
+    if bash "$root/scripts/ci_trails.sh" failed || [ -e failed ]; then exit 1; fi
+    printf '%s\n' '#!/usr/bin/env bash' 'echo incomplete > "$AE3D_ANIM_TRAIL"' 'echo could not write the trail' 'echo all checks passed' > build/test_net_anim
+    if bash "$root/scripts/ci_trails.sh" failed || [ -e failed ]; then exit 1; fi
+    rm -f expected trail physics anim.part anim.retry anim.log runs runner.sh build/saved build/test_net_anim
+    rmdir build
+    cd "$root"
+    rmdir "$BUILD_DIR"
+)
