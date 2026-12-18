@@ -8,14 +8,28 @@ tmp="$(mktemp -d)"
 cleanup() {
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
-    rm -f "$tmp/tests/heavy.ae"
+    rm -f "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    rm -f "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
+    if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
     rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
-    rmdir "$tmp/tests" "$tmp"
+    rm -f "$tmp/.github/aether-version" "$tmp/.github/workflows/ci.yml"
+    rmdir "$tmp/.github/workflows" "$tmp/.github" "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
 mkdir "$tmp/tests"
+mkdir -p "$tmp/.github/workflows"
+
+# Read releases from both sides of a frame comparison. A broken new pin
+# must never quietly use the installed compiler or the previous value.
+bash scripts/aether_version.sh >/dev/null
+printf '  AETHER_REF: v0.990.0\r\n' >"$tmp/.github/workflows/ci.yml"
+test "$(bash scripts/aether_version.sh "$tmp")" = v0.990.0
+printf 'v0.993.0\r\n' >"$tmp/.github/aether-version"
+test "$(bash scripts/aether_version.sh "$tmp")" = v0.993.0
+printf 'v0.993.0\nOTHER=value\n' >"$tmp/.github/aether-version"
+if bash scripts/aether_version.sh "$tmp" >/dev/null 2>&1; then exit 1; fi
 
 check_split() {
     local tier=$1 n=$2 gpu=$3 scenes=$4 k
@@ -61,6 +75,21 @@ grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+
+# Direct uses of omitted exports take the source route. A comment, string,
+# similar symbol or method of a different receiver must not opt a suite out.
+cat >"$tmp/library.log" <<'EOF'
+warning: function 'core_instance_runs' has a parameter type that isn't representable in the --emit=lib ABI; skipping alias stub
+warning: function 'clips_keys_kept' returns a tuple; --emit=lib alias stub skipped
+EOF
+printf '%s\n' 'import ae3d.core' 'x = core.instance_runs(m)' >"$tmp/a.ae"
+printf '%s\n' 'import ae3d.clips' 'x = foo(clips.keys_kept (m))' >"$tmp/b.ae"
+printf '%s\n' 'import ae3d.clips' 'println("clips.keys_kept(a)") // clips.keys_kept(a)' \
+    'clips.keys_kept_extra()' 'core.instance_runs(m)' >"$tmp/c.ae"
+excluded="$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae")"
+test "$excluded" = " $tmp/a.ae  $tmp/b.ae "
+: >"$tmp/library.log"
+test -z "$(awk -f scripts/library_exclusions.awk "$tmp/library.log" "$tmp/a.ae")"
 
 # The pinned compiler cannot use shader vector declarations or trailing
 # quotes across the package boundary. Keep working imports on the library
@@ -183,6 +212,28 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
+)
+
+# Keep shader scratch local to the worker, never race a fixture writer.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks
+    leak_dir="$tmp"
+    JOBS=2
+    AE3D_CI_GPU=0
+    unset AE3D_GPU_WRITE_GOLDEN
+    leak_one() { echo "$TMPDIR" >"$tmp/$1.out"; }
+    TMPDIR="$tmp"
+    AE3D_GPU_WRITE_GOLDEN=1 start_early_leak test_gpu_sky
+    test -z "$early_leak_pid"
+    start_early_leak test_gpu_sky
+    wait "$early_leak_pid"
+    test "$(cat "$tmp/test_gpu_sky.out")" = "$tmp/sky"
+    test "$TMPDIR" = "$tmp"
+    early_leak_pid=""
+    start_early_leak test_balance
+    wait "$early_leak_pid"
+    test "$(cat "$tmp/test_balance.out")" = "$tmp"
 )
 
 # The pool can finish with a partial file or without creating one. Never

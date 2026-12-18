@@ -30,7 +30,7 @@ import ae3d.jobs
 
 exports (
     start, stop, frame_start, create, destroy, count, seen_count, set_tier, set_reach, fill, sort, set_poses, set_near_poses, draw, shadow_draw,
-    sorted, capacity, lit_stream, draws_buffer, lit_count_offset
+    create_routes, route_time, route_seed, route_graph, route_candidate, GRAPH_LIMIT, sorted, capacity, lit_stream, draws_buffer, lit_count_offset
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -52,6 +52,10 @@ const PARTS = 16
 const SORT_DRAWS = 7
 const SEEN = 6
 const DRAWS = 103
+const GRAPH_LIMIT = 64
+// Route command tail: one word pointing at this frame's list, then
+// the reserved IDs, then one block of candidates per frame fence.
+const ROUTE_TAIL = 1 + GRAPH_LIMIT * (FRAMES + 1)
 const COMMAND_BYTES = 20
 // The sort's push constants: the count and whether there are three tiers,
 // the camera, the tiers' squared distances and the rays' reach, the tiers'
@@ -74,6 +78,14 @@ struct DeviceCrowdState {
     in_use: bool
     capacity: int
     count: int                     // figures filled this frame
+    candidates: ptr
+    candidate_count: int
+    candidate_pending: ptr
+    candidate_radius: float
+    graph_ids: ptr
+    graph_count: int
+    routes: bool                   // immutable route seeds shared by both frame slots
+    seconds: float
     state: ptr                     // VkBuffer[FRAMES]
     state_memory: ptr              // VkDeviceMemory[FRAMES]
     state_mapped: ptr              // void*[FRAMES]
@@ -133,7 +145,7 @@ start() -> bool {
     d = vkdevice.device()
     if g_crowds == null { g_crowds = calloc(MAX_CROWDS, sizeof(DeviceCrowdState)) }
     if g_commands == null {
-        g_commands = calloc(DRAWS * 5, 4)
+        g_commands = calloc(DRAWS * 5 + 1 + GRAPH_LIMIT, 4)
         g_params = calloc(1, PARAMS_BYTES)
         g_copies = calloc(TIERS * (1 + PARTS * 2), sizeof(VkBufferCopy))
     }
@@ -323,6 +335,9 @@ release_record(c: *DeviceCrowdState) {
     if c.indices != null { free(c.indices) }
     if c.shadow_indices != null { free(c.shadow_indices) }
     if c.parts != null { free(c.parts) }
+    if c.graph_ids != null { free(c.graph_ids) }
+    if c.candidates != null { free(c.candidates) }
+    if c.candidate_pending != null { free(c.candidate_pending) }
     memset(c as ptr, 0, sizeof(DeviceCrowdState) as long)
 }
 
@@ -330,7 +345,9 @@ release_record(c: *DeviceCrowdState) {
 // A crowd of up to `capacity` figures on the device: its state buffers,
 // its three tier streams and its draw commands. Returns the handle, or 0
 // when the device has no compute for it.
-create(capacity: int) -> int {
+create(capacity: int) -> int { return allocate_crowd(capacity, false) }
+
+allocate_crowd(capacity: int, routes: bool) -> int {
     if !vkframe.ready() || g_pipeline == null || capacity <= 0 { return 0 }
     slot = 0 - 1
     k = 0
@@ -346,6 +363,7 @@ create(capacity: int) -> int {
     memset(c as ptr, 0, sizeof(DeviceCrowdState) as long)
     c.in_use = true
     c.capacity = capacity
+    c.routes = routes
     c.state = calloc(FRAMES, 8)
     c.state_memory = calloc(FRAMES, 8)
     c.state_mapped = calloc(FRAMES, 8)
@@ -358,13 +376,16 @@ create(capacity: int) -> int {
     c.parts = calloc(TIERS, 4)
     host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
     i = 0
-    while i < FRAMES {
+    copies = FRAMES
+    if routes { copies = 1 }
+    while i < copies {
         // The state is written by the CPU and read by the sort: in the
         // device's own memory where the host can see it (the BAR: sixteen
         // megabytes a frame at half a million, which read from system
         // memory over the bus cost the sort more than the sort), and in
         // system memory where it cannot.
         bytes = capacity * 32
+        if routes { bytes = capacity * 48 }
         made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host)
         if made.buffer == null { made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, host) }
         (c.state as ptr[])[i] = made.buffer
@@ -401,7 +422,14 @@ create(capacity: int) -> int {
         free_crowd(c)
         return 0
     }
-    draws = vkhost.buffer_of(DRAWS * COMMAND_BYTES,
+    draw_bytes = DRAWS * COMMAND_BYTES
+    if routes {
+        c.graph_ids = calloc(GRAPH_LIMIT, 4)
+        c.candidates = calloc(GRAPH_LIMIT, 4)
+        c.candidate_pending = calloc(FRAMES, 4)
+        draw_bytes = draw_bytes + ROUTE_TAIL * 4
+    }
+    draws = vkhost.buffer_of(draw_bytes,
                              vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                              vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT, host)
     c.draws = draws.buffer
@@ -442,7 +470,11 @@ create(capacity: int) -> int {
             while b < BINDINGS {
                 info = (buffers + b * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
                 info.buffer = c.draws
-                if b == 0 { info.buffer = (c.state as ptr[])[i] }
+                if b == 0 {
+                    slot_at = i
+                    if routes { slot_at = 0 }
+                    info.buffer = (c.state as ptr[])[slot_at]
+                }
                 if b >= 1 && b <= 3 { info.buffer = (c.tier as ptr[])[b - 1] }
                 if b == 9 { info.buffer = c.seen }
                 info.offset = 0
@@ -542,6 +574,8 @@ set_tier(handle: int, tier: int, part: int, sx: float, sy: float, sz: float, ind
 
 // A fill's job: the figures from `start` into the mapped state at `out`.
 struct CrowdFill {
+    facing: float
+    rates: ptr
     out: ptr
     pos: ptr
     yaw: ptr
@@ -557,10 +591,18 @@ fill_block(begin: int, end: int, worker: int, context: ptr) {
     yaw = job.yaw as float[]
     phase = job.phase as float[]
     col = job.col as float[]
+    rates = job.rates as float[]
     i = begin
     while i < end {
         f = job.start + i
         o = i * 8
+        if job.rates != null {
+            o = i * 12
+            out[o + 8] = rates[f * 3] as f32
+            out[o + 9] = rates[f * 3 + 1] as f32
+            out[o + 10] = rates[f * 3 + 2] as f32
+            out[o + 11] = job.facing as f32
+        }
         out[o] = pos[f * 3] as f32
         out[o + 1] = pos[f * 3 + 1] as f32
         out[o + 2] = pos[f * 3 + 2] as f32
@@ -579,16 +621,111 @@ fill_block(begin: int, end: int, worker: int, context: ptr) {
     }
 }
 
+// Route seeds are copied once, before any dispatch can read the buffer.
+// The sort reads the same immutable array through every frame's set.
+create_routes(pos: @keep ptr, yaw: @keep ptr, phase: @keep ptr, col: @keep ptr, rates: @keep ptr, n: int, facing: float) -> int {
+    if pos == null || yaw == null || phase == null || rates == null || n <= 0 { return 0 }
+    handle = allocate_crowd(n, true)
+    if handle == 0 { return 0 }
+    c = crowd_at(handle - 1)
+    job = CrowdFill { facing: facing, rates: rates, out: (c.state_mapped as ptr[])[0], pos: pos, yaw: yaw,
+                      phase: phase, col: col, start: 0 }
+    jobs.parallel_for(fill_block, n, 8192, (&job) as ptr)
+    return handle
+}
+
+// frame_begin waited for this slot. The other slot may still be
+// writing, so read only the finished list, never the shared header.
+collect_candidates(c: *DeviceCrowdState, slot: int) {
+    pending = c.candidate_pending as int[]
+    if pending[slot] == 0 { return }
+    pending[slot] = 0
+    offset = candidate_offset(slot)
+    ids = c.draws_mapped as int[]
+    n = 0
+    while n < GRAPH_LIMIT && ids[offset + n] >= 0 {
+        (c.candidates as int[])[n] = ids[offset + n]
+        n = n + 1
+    }
+    c.candidate_count = n
+}
+
+candidate_offset(slot: int) -> int {
+    return DRAWS * 5 + 1 + GRAPH_LIMIT * (1 + slot)
+}
+
+route_candidate(handle: int, place: int) -> int {
+    if !valid(handle) || place < 0 { return 0 - 1 }
+    c = crowd_at(handle - 1)
+    if place >= c.candidate_count { return 0 - 1 }
+    return (c.candidates as int[])[place]
+}
+
+route_time(handle: int, seconds: float, radius: float) -> bool {
+    if !valid(handle) { return false }
+    c = crowd_at(handle - 1)
+    if !c.routes { return false }
+    c.seconds = seconds
+    if c.candidate_radius > 0.0 && !(radius > 0.0) {
+        c.candidate_count = 0
+        memset(c.candidate_pending, 0, (FRAMES * 4) as long)
+    }
+    c.candidate_radius = radius
+    return true
+}
+
+// The small sorted set of figures owned by animation graphs. A frame
+// takes a copy with its indirect commands, including on a slot in flight.
+route_graph(handle: int, index: int, active: bool) -> bool {
+    if !valid(handle) { return false }
+    c = crowd_at(handle - 1)
+    if !c.routes || index < 0 || index >= c.capacity { return false }
+    ids = c.graph_ids as int[]
+    k = 0
+    while k < c.graph_count && ids[k] < index { k = k + 1 }
+    found = k < c.graph_count && ids[k] == index
+    if found == active { return true }
+    if active {
+        if c.graph_count >= GRAPH_LIMIT { return false }
+        j = c.graph_count
+        while j > k {
+            ids[j] = ids[j - 1]
+            j = j - 1
+        }
+        ids[k] = index
+        c.graph_count = c.graph_count + 1
+    } else {
+        c.graph_count = c.graph_count - 1
+        while k < c.graph_count {
+            ids[k] = ids[k + 1]
+            k = k + 1
+        }
+    }
+    return true
+}
+
+route_seed(handle: int, index: int) -> ptr {
+    if !valid(handle) { return null }
+    c = crowd_at(handle - 1)
+    if !c.routes || index < 0 || index >= c.capacity { return null }
+    return (c.state_mapped as ptr[])[0] + index * 48
+}
+
 // The crowd's figures from `start`, `n` of them, into this frame's state
 // buffer: thirty-two bytes a figure, converted over every core. Between
 // the frame's start and the sort. Returns the count taken.
 fill(handle: int, pos: @keep ptr, yaw: @keep ptr, phase: @keep ptr, col: @keep ptr, start: int, n: int) -> int {
     if !vkframe.ready() || !vkframe.recording() || !valid(handle) { return 0 }
     c = crowd_at(handle - 1)
+    if c.routes {
+        if n != c.capacity { return 0 }
+        c.count = n
+        return n
+    }
     if pos == null || yaw == null || phase == null || n <= 0 { return 0 }
     taken_n = n
     if taken_n > c.capacity { taken_n = c.capacity }
-    job = CrowdFill { out: (c.state_mapped as ptr[])[vkframe.frame_slot()], pos: pos, yaw: yaw, phase: phase,
+    job = CrowdFill { facing: 0.0, rates: null, out: (c.state_mapped as ptr[])[vkframe.frame_slot()], pos: pos, yaw: yaw, phase: phase,
                       col: col, start: start }
     jobs.parallel_for(fill_block, taken_n, 8192, (&job) as ptr)
     c.count = taken_n
@@ -700,7 +837,23 @@ sort(handle: int, cx: float, cz: float, near_dist: float, mid_dist: float, cull_
         }
         t = t + 1
     }
-    vk.vkCmdUpdateBuffer(commands, c.draws, 0, (DRAWS * COMMAND_BYTES) as long, g_commands)
+    extra = 0
+    collecting = c.routes && c.candidate_radius > 0.0
+    if collecting || c.graph_count > 0 {
+        extra = 1 + c.graph_count
+        words[DRAWS * 5] = candidate_offset(frame)
+    }
+    if collecting {
+        collect_candidates(c, frame)
+        (c.candidate_pending as int[])[frame] = 1
+        vk.vkCmdFillBuffer(commands, c.draws, (candidate_offset(frame) * 4) as long, (GRAPH_LIMIT * 4) as long, 4294967295)
+    }
+    k_graph = 0
+    while k_graph < c.graph_count {
+        words[DRAWS * 5 + 1 + k_graph] = (c.graph_ids as uint32[])[k_graph]
+        k_graph = k_graph + 1
+    }
+    vk.vkCmdUpdateBuffer(commands, c.draws, 0, (DRAWS * COMMAND_BYTES + extra * 4) as long, g_commands)
     buffer_barrier(commands, c.draws, vk.ACCESS_TRANSFER_WRITE_BIT,
                    vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT,
                    vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT)
@@ -734,6 +887,19 @@ sort(handle: int, cx: float, cz: float, near_dist: float, mid_dist: float, cull_
     while k < TIERS * 4 {
         reals[8 + k] = scale[k]
         k = k + 1
+    }
+    // The scale vectors use xyz only. Keep both modes inside the same
+    // 128-byte push constant range without another descriptor or pass.
+    reals[11] = 0.0
+    reals[15] = 0.0
+    reals[19] = c.graph_count as f32
+    if c.routes {
+        reals[11] = 0.0 - 1.0
+        if collecting {
+            radius2 = (c.candidate_radius * c.candidate_radius) as f32
+            if radius2 > 0.0 { reals[11] = radius2 }
+        }
+        reals[15] = c.seconds as f32
     }
     // The rays' instances: a slot a figure in this frame's structure,
     // reserved here, the pose structures' addresses at binding 6 and the
@@ -797,6 +963,10 @@ sort(handle: int, cx: float, cz: float, near_dist: float, mid_dist: float, cull_
     // the same buffer the sort wrote, so its writes come before theirs too.
     buffer_barrier(commands, c.draws, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
                    vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
+    if collecting {
+        buffer_barrier(commands, c.draws, vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_HOST_READ_BIT,
+                       vk.PIPELINE_STAGE_TRANSFER_BIT | vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_HOST_BIT)
+    }
     // The sort's count of each tier into the shadow command and into every
     // part's lit and shadow command.
     copies = 0

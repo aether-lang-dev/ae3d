@@ -8,17 +8,30 @@ leak_one() {   # leak_one <name>
     return "$rc"
 }
 
-# Only the headless knockdown sweep opts in. It reads fixtures, uses no
-# shared output files or ports and gates on simulated time. On macos-4
-# (50229091230) its regular run took 422 s, then its leak run took 717 s.
-# Keep the complete sweep in each process, including the determinism check.
+# Independent, headless sweeps, one per shard. Balance and knockdowns
+# gate simulated motion, never elapsed time. On macos-3 (50247789146)
+# balance took 215 s plus 428 s under leaks. On macos-2 the sky shader
+# took 68 s plus 291 s. Its validators need a separate scratch directory.
 early_leak_pid=""
 early_leak_name=""
 start_early_leak() {
     [ "$TIER" = leaks ] && [ "$JOBS" -gt 1 ] && [ "${AE3D_CI_GPU:-1}" = 0 ] || return 0
-    [ -n "${leak_dir:-}" ] && [ -z "$early_leak_pid" ] && [ "$1" = test_knockdowns ] || return 0
+    [ -n "${leak_dir:-}" ] && [ -z "$early_leak_pid" ] || return 0
+    case "$1" in
+        test_knockdowns|test_balance) ;;
+        test_gpu_sky)
+            # Golden generation writes shared fixtures. During normal CI
+            # Aether's os.temp_dir() respects TMPDIR for GLSL and SPIR-V.
+            [ -z "${AE3D_GPU_WRITE_GOLDEN+x}" ] || return 0
+            mkdir "$leak_dir/sky" || return 0
+            ;;
+        *) return 0 ;;
+    esac
     early_leak_name=$1
-    leak_one "$1" &
+    (
+        if [ "$1" = test_gpu_sky ]; then export TMPDIR="$leak_dir/sky"; fi
+        leak_one "$1"
+    ) &
     early_leak_pid=$!
 }
 

@@ -225,6 +225,13 @@ before its pull request is merged:
    driver on each backend;
 8. the headless programs checked for leaks.
 
+CI uses the release in [`.github/aether-version`](../.github/aether-version).
+Run `bash scripts/aether_version.sh` to print it. Update that file when
+bumping the compiler and record the reason in the workflow's release
+history. Merging a new version warms the toolchain and compile caches on
+`main`. Workflow-only edits still run the full PR matrix. To refresh the
+default branch caches manually, run the CI workflow on `main`.
+
 The runners run the same script, each over the part its platform is there
 for (`AE3D_CI_TIER`, set in the workflow's matrix, #511):
 

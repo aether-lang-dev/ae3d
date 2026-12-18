@@ -74,6 +74,113 @@ half a million is 8 ms of a frame at 79 fps ([performance.md](performance.md)).
 owns the device crowd (`device_crowd_new`, `device_crowd_update`), the
 buffer the compute sort reads.
 
+## Moving crowds on Vulkan
+
+For straight paths and constant turns, let the device evaluate each
+figure at the requested time. The compute shader advances motion and
+animation before it chooses a tier, culls or writes a ray instance.
+There is no extra dispatch. OpenGL 4.1 callers keep the CPU step.
+
+```aether
+dc = crowd.device_crowd_routes(pos, yaw, phase, tint, rates, count)
+if dc != null {
+    crowd.device_crowd_bind(dc, near_model, 0)
+    crowd.device_crowd_bind(dc, far_model, 1)
+    ready = crowd.device_crowd_time(dc, seconds, cx, cz, 20.0, 0.0, 100.0)
+}
+```
+
+Pass column data pointers. Each figure takes three position values,
+one yaw in radians, one bank phase in cycles, an optional RGB triple
+(pass null for white) and three rates in metres, radians and cycles per
+second. At yaw zero, forward is +Z. Positive yaw turns toward +X.
+An optional final argument, `facing`, adds a mesh yaw offset in radians
+after motion. It changes the returned mesh yaw and leaves velocity intact.
+The constructor copies the columns into 48 bytes per figure shared by
+both frame slots. Release the input columns after construction. Add the
+models to the scene as usual and call `device_crowd_time` each frame.
+Use elapsed seconds since the start of the route. The shader uses
+single precision, so avoid absolute wall clock timestamps. Seeking and
+rewinding do not accumulate integration error.
+
+Try the three-fox tracking shot from the repository root. Use the
+camera controls to explore and press F to resume tracking.
+
+```sh
+./build.sh examples/gltf_crowd.ae
+AE3D_API=vulkan AE3D_TRAIL=1 AE3D_ROUTES=1 AE3D_RAYS=1 ./build/gltf_crowd
+```
+
+Omit `AE3D_TRAIL` to see the whole field on circular routes.
+`AE3D_CROWD` controls the population in that view.
+
+### Handing a figure to a character
+
+If you already have a figure ID, skip discovery. Otherwise pass a
+positive final argument to `device_crowd_time` to search a small radius
+around the camera in the XZ plane. This example asks for five metres.
+
+```aether
+ready = crowd.device_crowd_time(dc, seconds, cx, cz, 20.0, 0.0, 100.0, 5.0)
+id = crowd.route_candidate(dc, 0)
+```
+
+Read indices 0 through 63 until the result is negative. Each frame
+slot has a separate 256-byte result list. The renderer reads that slot
+after its existing fence signals. Until then the result is empty or
+from an earlier frame. The list contains the lowest qualifying IDs in
+ascending order, regardless of GPU execution order. It excludes culled
+figures and characters already reserved when the sort ran. Check
+current distance and ownership again before promotion, particularly
+after seeking or moving the camera. Passing zero clears the list and
+turns off the search.
+
+The application selects which IDs to promote. Reserve the ID before
+drawing a character in its place. The next sort omits that figure from
+all instance draws, including its shadows and ray geometry.
+
+```aether
+if id >= 0 && crowd.route_graph(dc, id, true) {
+    sample = crowd.route_pose(dc, id, seconds)
+    animlod.enter_character(bank, person, sample.phase, sample.velocity, dt, 0.3)
+}
+```
+
+Place the character at `sample.position` with `sample.yaw`. Sample only
+the figures changing representation. The CPU evaluates each from its
+immutable seed without waiting on a GPU readback. A crowd can reserve
+64 distinct IDs. An invalid ID or a full set leaves the existing set
+unchanged. Releasing with `crowd.route_graph(dc, id, false)` resumes the
+original route at its current time. Match the character back to that
+pose first if it has left the path. Remove the models before calling
+`crowd.device_crowd_free(dc)`.
+
+### Measuring the step
+
+Run `benchmarks/bench_crowd_routes.ae` with an optimized build. It uses
+skinned quads, a 100 m draw radius and a 320 x 180 render target. Every
+figure is classified, including those outside the radius. The streamed
+baseline uploads stationary figures each frame. The route path advances
+moving figures. CPU time includes the update and renderer command work.
+GPU frame time includes the sort. The last two rows exclude 64 IDs
+without drawing their replacement characters. The final row also
+collects candidates within five metres.
+
+Medians of five runs on an RTX 4070 Ti with 4x MSAA, each averaging
+90 frames after ten warmup frames, in milliseconds.
+
+| Figures | Path | CPU | GPU frame | GPU sort |
+| ---: | --- | ---: | ---: | ---: |
+| 100,000 | Stream | 0.425 | 0.168 | 0.012 |
+| 100,000 | Routes | 0.110 | 0.170 | 0.013 |
+| 1,000,000 | Stream | 3.421 | 0.196 | 0.023 |
+| 1,000,000 | Routes | 0.116 | 0.309 | 0.129 |
+| 1,000,000 | Routes with 64 exclusions | 0.124 | 0.310 | 0.133 |
+| 1,000,000 | Exclusions and 5 m search | 0.127 | 0.318 | 0.137 |
+
+Set `AE3D_BENCH_CROWD` for a single population and `AE3D_BENCH_FRAMES`
+for the measured frame count. CI uses 4096 figures for a smoke test.
+
 ## Navigation
 
 A path per figure is a search per figure; a hundred thousand of them want

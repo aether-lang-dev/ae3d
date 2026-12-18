@@ -388,7 +388,11 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     if [ "$route" = library ]; then
         while [ ! -f "$AE3D_CI_LIB_DIR/state" ]; do sleep 1; done
         read -r state rest <"$AE3D_CI_LIB_DIR/state"
-        if [ "$state" != built ]; then route=library-unavailable; fi
+        if [ "$state" != built ]; then
+            route=library-unavailable
+        elif [[ "$(<"$AE3D_CI_LIB_DIR/source-only")" == *" $1 "* ]]; then
+            route=omitted-export
+        fi
     fi
     if [ "$route" = library ]; then
         lib_out="$PWD/build/$target"
@@ -1031,6 +1035,10 @@ engine_library() {   # engine_library <dir> <ext>
                 printf '%s' "$lib_stamp" >"$lib_cache/stamp"
         fi
     fi
+    # The catalog can omit individual exports. Classify direct calls
+    # once before publishing state, for both fresh and restored packages.
+    awk -f scripts/library_exclusions.awk "$lib_dir/build.log" $SUITES >"$lib_dir/source-only" ||
+        : >"$lib_dir/source-only"
     # Parallel workers must never rewrite a shared consumer manifest.
     mkdir -p "$lib_dir/consumer-opt"
     for dir in consumer consumer-opt; do
@@ -1764,6 +1772,7 @@ step "benchmarks"
 # tests; AE3D_BENCH_FRAMES unset gives the counts the numbers were measured at.
 if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
+    export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
 build_together $benchmarks

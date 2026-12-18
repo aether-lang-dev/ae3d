@@ -26,7 +26,7 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 
 [![A low tracking shot follows a fox through fresh snow beneath fir trees](docs/images/fox-trail.webp)](docs/gallery.md#fox-trail)
 
-**[Fox Trail](examples/gltf_crowd.ae)** follows a single glTF walk cycle through a forest of instanced firs. [Take the camera off the trail](docs/gallery.md#fox-trail) to watch the snow fall, then press **F** to catch up.
+**[Fox Trail](examples/gltf_crowd.ae)** follows a single glTF walk cycle through a forest of instanced firs. [Take the camera off the trail](docs/gallery.md#fox-trail) to watch the snow fall, then press **F** to catch up. [Run Snow Pack](docs/gallery.md#snow-pack) for a wider shot of three foxes sharing the same animation at different phases.
 
 | [Material studio](examples/environment_studio.ae) | [Black hole](examples/black_hole.ae) |
 | :--- | :--- |
@@ -42,7 +42,7 @@ The studio and black hole clips loop forward and back. The studio uses [Aerodyna
 
 ## Quick start
 
-Install the [Aether toolchain](https://github.com/aether-lang-dev/aether) and put `ae` and `aetherc` on your path. For the tested version, see `AETHER_REF` in [CI](.github/workflows/ci.yml). You also need a C compiler, GLFW 3.3 or later, zlib, pkg-config and Vulkan headers. See the [platform setup](docs/building.md) for Linux, macOS and Windows with MSYS2 UCRT64.
+Install the [Aether toolchain](https://github.com/aether-lang-dev/aether) and put `ae` and `aetherc` on your path. For the tested version, see the [Aether release used by CI](.github/aether-version). You also need a C compiler, GLFW 3.3 or later, zlib, pkg-config and Vulkan headers. See the [platform setup](docs/building.md) for Linux, macOS and Windows with MSYS2 UCRT64.
 
 ```bash
 git clone --recursive https://github.com/aether-lang-dev/ae3d.git
