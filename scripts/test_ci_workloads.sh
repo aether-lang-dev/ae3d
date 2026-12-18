@@ -47,7 +47,10 @@ check_split() {
             grep -Fxq tests/test_deaths.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
-            leaks:1/5) grep -Fxq tests/test_gpu_sky.ae "$tmp/part" ;;
+            leaks:1/5)
+                for name in test_gpu_sky test_collision_filter test_crumple; do
+                    grep -Fxq "tests/$name.ae" "$tmp/part"
+                done ;;
             leaks:2/5)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;

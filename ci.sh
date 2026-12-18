@@ -269,6 +269,11 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 # Run 50176045659: sky used 160 s plus
                                 # 382 s under leaks on the slowest leg (-4).
                                 test_gpu_sky) mine=1 ;;
+                                # Main run 50247789146: these took 428 and
+                                # 425 worker-seconds on -4 (36 min). Move
+                                # them to -2 (22 min), keeping the other
+                                # shard caches and the leak pool unchanged.
+                                test_collision_filter|test_crumple) mine=1 ;;
                             esac
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
