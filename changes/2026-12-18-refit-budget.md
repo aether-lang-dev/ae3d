@@ -12,5 +12,10 @@
   engine. Their local Windows consumer builds took 26.8 seconds in total
   after the library was ready. The same suites built from source took
   282 seconds in total. CI still runs their full checks.
+- On headless multi-worker macOS jobs, run the isolated knockdown leak
+  sweep alongside its ordinary checks. Both sweeps retain every seed and
+  landing. Run 50229091230 took 422 and 717 seconds in series. Locally
+  one uninstrumented Windows sweep took 130 s and two concurrent sweeps
+  took 136 s together. The Mac leak checker adds its own overhead.
 - For Aether 0.993.0, detect quoted shader helpers in test fixtures before
   trying the library. Six more known failures go directly to source.

@@ -1092,6 +1092,17 @@ if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
     drawn=$((drawn - $(printf '%s\n' $SUITES | wc -l)))
     [ "$drawn" -gt 0 ] && skip "$drawn suites that draw" "AE3D_CI_GPU=0: no window, GL context or Vulkan device here"
 fi
+. scripts/leak_workers.sh
+leak_dir=""
+if [ -z "${AE3D_SKIP_LEAKS:-}" ] && command -v leaks >/dev/null 2>&1 && in_tier leaks; then
+    # Vulkan's heap where OpenGL reports (#1129): an OpenGL-only leak no
+    # longer gates, as an OpenGL-only failure does not.
+    LEAK_BACKENDS=both
+    [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
+    leak_dir="$(mktemp -d)" || exit 1
+    export leak_dir RUN_LIMIT LEAK_BACKENDS
+    export -f bounded
+fi
 # The suites' own C unoptimised: the one file a change to the engine makes
 # anew for every suite, the bulk of its compile, and none of its running
 # time but for the few marked `// ci: optimised` (#511). test_motion's
@@ -1117,6 +1128,7 @@ run_built_suite() {
         skip "$name" "no display"
         return
     fi
+    start_early_leak "$name"
     if [ "$CI_GL" = report ] && touches_gl "$suite"; then
         run_suite "$name" vulkan
         reporting=1
@@ -1798,21 +1810,6 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     # after: one at a time they were half of the macOS runner's minutes, and
     # what a leak run reports is the heap at exit, which a neighbour cannot
     # change.
-    # Vulkan's heap where OpenGL reports (#1129): an OpenGL-only leak no
-    # longer gates, as an OpenGL-only failure does not.
-    LEAK_BACKENDS=both
-    [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
-    export leak_dir="$(mktemp -d)" RUN_LIMIT LEAK_BACKENDS
-    leak_one() {   # leak_one <name>
-        # A timeout can truncate the entire pool before ordered reporting.
-        # Keep worker progress separate from the heap report we parse below.
-        local started=$SECONDS rc=0
-        printf '        leaks start %s\n' "$1"
-        AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "./build/$1" >"$leak_dir/$1.out" 2>&1 || rc=$?
-        printf '        leaks end %s in %d s (exit %d)\n' "$1" "$((SECONDS - started))" "$rc"
-        return "$rc"
-    }
-    export -f bounded
     leak_targets=""
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
@@ -1827,7 +1824,7 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
        [ -n "$ordered" ]; then
         leak_targets="$ordered"
     fi
-    in_pool leak_one $leak_targets
+    run_leak_pool $leak_targets
     . scripts/read_leak_report.sh
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue

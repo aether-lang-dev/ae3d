@@ -9,6 +9,7 @@ cleanup() {
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/heavy.ae"
+    rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
     rmdir "$tmp/tests" "$tmp"
@@ -148,6 +149,40 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     . scripts/run_built_suites.sh
     test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_time.ae test_early.ae heavy.ae)"
+)
+
+# A single worker, a normal tier or a windowed run keeps the serial path.
+# Join the isolated worker before reading even a failing heap report.
+(
+    . scripts/leak_workers.sh
+    . scripts/read_leak_report.sh
+    TIER=leaks
+    leak_dir="$tmp"
+    JOBS=1
+    AE3D_CI_GPU=0
+    start_early_leak test_knockdowns
+    JOBS=3
+    AE3D_CI_GPU=1 start_early_leak test_knockdowns
+    TIER=suites start_early_leak test_knockdowns
+    leak_dir="" start_early_leak test_knockdowns
+    start_early_leak test_other
+    test -z "$early_leak_pid"
+    in_pool() { echo "$JOBS $*" >>"$tmp/early-results"; }
+    run_leak_pool test_a test_b
+    leak_one() {
+        echo "$1" >>"$tmp/$1.out"
+        echo "1 leak for 80 total leaked bytes" >>"$tmp/$1.out"
+        return 1
+    }
+    start_early_leak test_knockdowns
+    test -n "$early_leak_pid"
+    start_early_leak test_knockdowns
+    run_leak_pool test_a test_knockdowns test_b
+    test "$JOBS" = 3
+    test "$(cat "$tmp/early-results")" = "$(printf '%s\n' '3 leak_one test_a test_b' '2 leak_one test_a test_b')"
+    read_leak_report test_knockdowns
+    test "$report" = "1 leak for 80 total leaked bytes"
+    test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
 )
 
 # The pool can finish with a partial file or without creating one. Never
