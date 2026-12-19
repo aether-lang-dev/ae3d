@@ -48,12 +48,10 @@ const PROBES = 8
 // A probe's layer: one face wide, LEVELS levels from mirror to rough,
 // as the sky's reflections run (ae3d.skylight's LEVELS).
 const LEVELS = 6
-// The capture the faces are laid into, the sky's size and layout: the
-// sky's filter reads it as it reads the sky's.
-const CAPTURE = 256
-const CAPTURE_LEVELS = 9
-// The face views and filtered layers share a size for the device lifetime.
-// Keep the intermediate capture fixed to the sky shader's octahedral layout.
+// Preserve the normalized sky layout. At 512 the capture and its
+// gutter both double in texels, so the lighting shader uses the same UV.
+var g_capture_size = 256
+var g_capture_levels = 9
 const FACES = 6
 const FACE_SIZE = 128
 var g_size = FACE_SIZE
@@ -81,8 +79,13 @@ struct Probe {
     low: Vec3
     high: Vec3
     blend: float
+    volume: float
 }
 
+// Three std140 vec4 arrays shared by all scene programs. A negative
+// count means a box, capture membership or placement changed.
+var g_packed: ptr = null
+var g_packed_count = 0
 var g_probes: ptr = null              // Probe[PROBES], slot k the probe whose layer is k
 // A refreshed probe's own six face views (the renderer's handles,
 // int[PROBES * FACES], 0 for none): drawn a few a frame, they keep the
@@ -185,10 +188,10 @@ fn make_maps() -> bool {
         while j < LEVELS {
             view = view_of(g_image, vk.IMAGE_VIEW_TYPE_2D, j, 1, k, 1)
             if view == null { return failed("reflection probe level vkCreateImageView failed") }
-            (g_views as ptr[])[k * LEVELS + j] = view
+            (g_views as ptr[])[0..PROBES * LEVELS][k * LEVELS + j] = view
             fb = framebuffer(vktargets.hdr_pass(), view, g_size >> j)
             if fb == null { return failed("reflection probe level vkCreateFramebuffer failed") }
-            (g_framebuffers as ptr[])[k * LEVELS + j] = fb
+            (g_framebuffers as ptr[])[0..PROBES * LEVELS][k * LEVELS + j] = fb
             j = j + 1
         }
         k = k + 1
@@ -266,44 +269,55 @@ start() -> bool {
     if g_started { return true }
     requested = core.env_int("AE3D_PROBE_SIZE", FACE_SIZE)
     g_size = FACE_SIZE
-    if requested == 64 || requested == 256 { g_size = requested }
+    if requested == 64 || requested == 256 || requested == 512 { g_size = requested }
+    g_capture_size = 256
+    g_capture_levels = 9
+    if g_size == 512 {
+        g_capture_size = 512
+        g_capture_levels = 10
+    }
+    g_packed = calloc(3 * PROBES, 16)
+    g_packed_count = 0
     g_probes = calloc(PROBES, sizeof(Probe))
     g_own_faces = calloc(PROBES * FACES, 4)
+    if g_packed == null || g_probes == null || g_own_faces == null {
+        return failed("reflection probe storage could not be allocated")
+    }
     if !make_maps() { return false }
     format = vktargets.scene_format()
     usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT |
             vk.IMAGE_USAGE_TRANSFER_SRC_BIT
-    capture = vkhost.image(CAPTURE, CAPTURE, CAPTURE_LEVELS, format, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT)
+    capture = vkhost.image(g_capture_size, g_capture_size, g_capture_levels, format, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT)
     if capture.image == null { return failed("reflection probe capture would not make") }
     // The filter reads the capture between its mips, clamped: the gutter
     // holds the far side of each edge.
     sampler = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_LINEAR,
-                             CAPTURE_LEVELS as float, 0.0)
+                             g_capture_levels as float, 0.0)
     if sampler == null {
         vkhost.image_free(capture)
         return failed("reflection probe capture vkCreateSampler failed")
     }
-    g_capture = vktexture.adopt_target(capture, sampler, CAPTURE, CAPTURE)
+    g_capture = vktexture.adopt_target(capture, sampler, g_capture_size, g_capture_size)
     if g_capture == 0 { return false }
     g_capture_image = capture.image
     g_capture_view = view_of(capture.image, vk.IMAGE_VIEW_TYPE_2D, 0, 1, 0, 1)
     if g_capture_view == null { return failed("reflection probe capture vkCreateImageView failed") }
     g_keep_pass = vktargets.make_hdr_load_pass()
     if g_keep_pass == null { return failed("reflection probe vkCreateRenderPass failed") }
-    g_capture_framebuffer = framebuffer(g_keep_pass, g_capture_view, CAPTURE)
+    g_capture_framebuffer = framebuffer(g_keep_pass, g_capture_view, g_capture_size)
     if g_capture_framebuffer == null { return failed("reflection probe capture vkCreateFramebuffer failed") }
     z = vec3(0.0, 0.0, 0.0)
     g_face_pass = vkquote.pass_new(skyprobe.probe_face(Texture { image: null }, z, z, z), vkspirv.PROBE_FACE_QUOTED_VERT,
                                    vkspirv.PROBE_FACE_QUOTED_FRAG, vkspirv.PROBE_FACE_QUOTED_HASH, vktargets.hdr_pass(),
                                    FACES * LAYS) as ptr
     if g_face_pass == null { return failed("reflection probe face pass failed") }
-    g_filter_pass = vkquote.pass_new(skyprobe.sky_filter(Texture { image: null }, CAPTURE * 1.0, 0.0),
+    g_filter_pass = vkquote.pass_new(skyprobe.sky_filter(Texture { image: null }, g_capture_size * 1.0, 0.0),
                                      vkspirv.SKY_FILTER_QUOTED_VERT, vkspirv.SKY_FILTER_QUOTED_FRAG,
                                      vkspirv.SKY_FILTER_QUOTED_HASH, vktargets.hdr_pass(), LEVELS * LAYS) as ptr
     if g_filter_pass == null { return failed("reflection probe filter pass failed") }
     commands = vkhost.once_begin()
     blacked(commands, g_image, LEVELS, PROBES)
-    blacked(commands, g_capture_image, CAPTURE_LEVELS, 1)
+    blacked(commands, g_capture_image, g_capture_levels, 1)
     vkhost.once_end(commands)
     vkdesc.set_reflections(g_view, g_sampler)
     g_started = true
@@ -319,9 +333,9 @@ stop() {
     if g_framebuffers != null {
         k = 0
         while k < PROBES * LEVELS {
-            fb = (g_framebuffers as ptr[])[k]
+            fb = (g_framebuffers as ptr[])[0..PROBES * LEVELS][k]
             if fb != null { vk.vkDestroyFramebuffer(d, fb, null) }
-            view = (g_views as ptr[])[k]
+            view = (g_views as ptr[])[0..PROBES * LEVELS][k]
             if view != null { vk.vkDestroyImageView(d, view, null) }
             k = k + 1
         }
@@ -340,6 +354,9 @@ stop() {
     vkquote.pass_free(g_filter_pass as *QuotedPass)
     if g_probes != null { free(g_probes) }
     g_probes = null
+    if g_packed != null { free(g_packed) }
+    g_packed = null
+    g_packed_count = 0
     if g_own_faces != null { free(g_own_faces) }
     g_own_faces = null
     g_framebuffers = null
@@ -402,10 +419,13 @@ place(id: int, at: Vec3, low: Vec3, high: Vec3, blend: float) {
     if !g_started || id < 1 || id > PROBES { return }
     p = probe(id - 1)
     if !p.used { return }
+    if p.captured { g_packed_count = 0 - 1 }
     p.at = at
     p.low = core.vec3(smaller(low.x, high.x), smaller(low.y, high.y), smaller(low.z, high.z))
     p.high = core.vec3(larger(low.x, high.x), larger(low.y, high.y), larger(low.z, high.z))
     p.blend = larger(blend, 0.0)
+    size = core.v3_sub(p.high, p.low)
+    p.volume = size.x * size.y * size.z
     if p.refresh == 0 { p.wanted = true }
 }
 
@@ -418,6 +438,7 @@ set_refresh(id: int, faces: int) {
     if !p.used { return }
     if faces < 0 { faces = 0 }
     if faces > FACES { faces = FACES }
+    if p.captured { g_packed_count = 0 - 1 }
     p.refresh = faces
     p.next_face = 0
     p.captured = false
@@ -464,12 +485,12 @@ shadows_of(id: int) -> bool {
 // and its setting.
 own_face(id: int, f: int) -> int {
     if !g_started || id < 1 || id > PROBES || f < 0 || f >= FACES { return 0 }
-    return (g_own_faces as int[])[(id - 1) * FACES + f]
+    return (g_own_faces as int[])[0..PROBES * FACES][(id - 1) * FACES + f]
 }
 
 set_own_face(id: int, f: int, handle: int) {
     if !g_started || id < 1 || id > PROBES || f < 0 || f >= FACES { return }
-    (g_own_faces as int[])[(id - 1) * FACES + f] = handle
+    (g_own_faces as int[])[0..PROBES * FACES][(id - 1) * FACES + f] = handle
 }
 
 // The faces a refreshed probe draws this frame: from `first`, `count` of
@@ -493,6 +514,7 @@ lays_begin() { g_lays = 0 }
 remove(id: int) {
     if !g_started || id < 1 || id > PROBES { return }
     p = probe(id - 1)
+    if p.captured { g_packed_count = 0 - 1 }
     p.used = false
     p.wanted = false
     p.captured = false
@@ -558,24 +580,24 @@ lay(id: int, faces: ptr) {
     shader = vkquote.shader(g_face_pass as *QuotedPass)
     f = 0
     while f < FACES {
-        texture = (faces as int[])[f]
+        texture = (faces as int[])[0..FACES][f]
         front = face_front(f)
         right = face_right(f)
         up = face_up(f)
         _f = gpu.set_vec3(shader, "front", front.x, front.y, front.z)
         _r = gpu.set_vec3(shader, "right", right.x, right.y, right.z)
         _u = gpu.set_vec3(shader, "up", up.x, up.y, up.z)
-        vkframe.quoted_screen_pass(g_keep_pass, g_capture_framebuffer, CAPTURE, CAPTURE, g_face_pass, slot * FACES + f, texture)
+        vkframe.quoted_screen_pass(g_keep_pass, g_capture_framebuffer, g_capture_size, g_capture_size, g_face_pass, slot * FACES + f, texture)
         f = f + 1
     }
     // The levels under the first remade from it, as the sky's are.
     vktexture.turn(commands, g_capture_image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                    vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 1,
-                   CAPTURE_LEVELS - 1)
+                   g_capture_levels - 1)
     vktexture.turn(commands, g_capture_image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
                    vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1)
-    vktexture.mip_chain(commands, g_capture_image, CAPTURE, CAPTURE, CAPTURE_LEVELS)
+    vktexture.mip_chain(commands, g_capture_image, g_capture_size, g_capture_size, g_capture_levels)
     filter = vkquote.shader(g_filter_pass as *QuotedPass)
     j = 0
     while j < LEVELS {
@@ -583,54 +605,64 @@ lay(id: int, faces: ptr) {
         // All levels share the capture's normalized coordinates and gutter.
         _z = gpu.set_float(filter, "level_size", size as float)
         _g = gpu.set_float(filter, "roughness", (j as float) / ((LEVELS - 1) as float))
-        vkframe.quoted_screen_pass(vktargets.hdr_pass(), (g_framebuffers as ptr[])[(id - 1) * LEVELS + j], size, size,
+        vkframe.quoted_screen_pass(vktargets.hdr_pass(), (g_framebuffers as ptr[])[0..PROBES * LEVELS][(id - 1) * LEVELS + j], size, size,
                                    g_filter_pass, slot * LEVELS + j, g_capture)
         j = j + 1
     }
     p.wanted = false
+    if !p.captured { g_packed_count = 0 - 1 }
     p.captured = true
 }
 
-// The captured probes into the current program's block, smallest box
-// first (scene_reflection lays each over those after it, as UE5 sorts its
-// captures): where each sees from and its blend, its box's low corner and
-// its layer, its high corner.
-uniforms() {
-    n = count()
-    vkdesc.set_int(vkscene.OFF_REFLECTIONCOUNT, n)
-    if n == 0 { return }
-    taken = calloc(PROBES, 4)
+fn pack_probe_vec(index: int, v: Vec3, w: float) {
+    values = (g_packed as f32[])[0..12 * PROBES]
+    base = index * 4
+    values[base] = v.x as f32
+    values[base + 1] = v.y as f32
+    values[base + 2] = v.z as f32
+    values[base + 3] = w as f32
+}
+
+// The smallest box takes priority in scene_reflection. Visit equal
+// volumes in layer order, including when a slot has been reused.
+fn pack_probes() {
+    taken = 0
     slot = 0
-    while slot < n {
+    while slot < PROBES {
         best = 0 - 1
         best_volume = 0.0
         k = 0
         while k < PROBES {
             p = probe(k)
-            if p.used && p.captured && (taken as int[])[k] == 0 {
-                size = core.v3_sub(p.high, p.low)
-                volume = size.x * size.y * size.z
-                if best < 0 || volume < best_volume {
+            if p.used && p.captured && (taken & (1 << k)) == 0 {
+                if best < 0 || p.volume < best_volume {
                     best = k
-                    best_volume = volume
+                    best_volume = p.volume
                 }
             }
             k = k + 1
         }
-        (taken as int[])[best] = 1
+        if best < 0 { break }
+        taken = taken | (1 << best)
         p = probe(best)
-        at = vkscene.OFF_REFLECTIONAT + slot * 16
-        vkdesc.set_vec3(at, p.at.x, p.at.y, p.at.z)
-        vkdesc.set_float(at + 12, p.blend)
-        low = vkscene.OFF_REFLECTIONLOW + slot * 16
-        vkdesc.set_vec3(low, p.low.x, p.low.y, p.low.z)
-        vkdesc.set_float(low + 12, best as float)
-        high = vkscene.OFF_REFLECTIONHIGH + slot * 16
-        vkdesc.set_vec3(high, p.high.x, p.high.y, p.high.z)
-        vkdesc.set_float(high + 12, 0.0)
+        pack_probe_vec(slot, p.at, p.blend)
+        pack_probe_vec(PROBES + slot, p.low, best as float)
+        pack_probe_vec(2 * PROBES + slot, p.high, 0.0)
         slot = slot + 1
     }
-    free(taken)
+    g_packed_count = slot
+}
+
+// Each program has its own block. Refresh the contents even on a cache
+// hit, since the destination may have changed between draws.
+uniforms() {
+    if g_packed_count < 0 { pack_probes() }
+    n = g_packed_count
+    vkdesc.set_int(vkscene.OFF_REFLECTIONCOUNT, n)
+    if n == 0 { return }
+    vkdesc.set_vec4v(vkscene.OFF_REFLECTIONAT, n, g_packed)
+    vkdesc.set_vec4v(vkscene.OFF_REFLECTIONLOW, n, g_packed + PROBES * 16)
+    vkdesc.set_vec4v(vkscene.OFF_REFLECTIONHIGH, n, g_packed + PROBES * 32)
 }
 
 // --- read back, for a test to see each stage ---------------------------------------------------------------------
@@ -656,13 +688,18 @@ fn half_value(h: int) -> float {
 // by hand on (CI's lavapipe) say which stage, the capture or the filter,
 // left a probe dark.
 level_mean(capture: bool, layer: int, level: int) -> (float, float, float) {
-    if !g_started { return 0.0, 0.0, 0.0 }
+    if !g_started || level < 0 { return 0.0, 0.0, 0.0 }
+    if capture {
+        if level >= g_capture_levels { return 0.0, 0.0, 0.0 }
+    } else {
+        if layer < 0 || layer >= PROBES || level >= LEVELS { return 0.0, 0.0, 0.0 }
+    }
     image = g_image
     size = g_size
     at = layer
     if capture {
         image = g_capture_image
-        size = CAPTURE
+        size = g_capture_size
         at = 0
     }
     w = size >> level

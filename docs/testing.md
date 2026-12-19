@@ -53,6 +53,13 @@ time, even if GitHub filled in a start timestamp. The report only calls out
 a failure to acquire a hosted runner when the check annotation confirms it.
 A failed-only retry can reuse successful jobs from an earlier attempt.
 
+Add `--summary` to compare the Mac jobs' elapsed time with a replay in
+which each job starts at creation and runs for its observed duration.
+This estimates the queue delay on the last Mac finish. Summing the waits
+would double count overlap. Only successful attempts are summarised and
+reused jobs are excluded. The estimate covers the Mac jobs alone. It
+cannot predict how long the entire workflow would take on other runners.
+
 ## Vulkan validation assignments
 
 Use `AE3D_CI_TIER=suites AE3D_CI_SHARD=1/6 bash ci.sh --list-validation`

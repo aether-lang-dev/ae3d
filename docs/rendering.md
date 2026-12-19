@@ -877,11 +877,16 @@ culling mask with the bits the other way round).
 
 Set `AE3D_PROBE_SIZE` before starting Vulkan to choose a square face and
 filtered map size. The default is 128 texels per side. Use 64 for distant
-or rough reflections and 256 for close inspection of polished objects.
-Other values fall back to 128. Doubling a side quadruples the pixel count
-of the face targets and filtered maps. The intermediate octahedral
-capture stays at 256, and the number of faces updated per frame is
-independent of resolution. The renderer reuses one camera and six texture
+or rough reflections and 256 for polished objects. For a close-up of a
+mirror with a mostly static scene, try 512. Other values fall back to 128.
+
+Doubling a side quadruples the pixel count of the face targets and
+filtered maps. The six mip levels of the eight-layer RGBA16F array alone
+take about 5.3 MiB at 256 and 21.3 MiB at 512, before allocation padding.
+The intermediate octahedral capture stays at 256 for smaller sizes and
+grows to 512 for the largest setting. Its gutter doubles to two texels
+per edge, keeping the same normalized coordinates at every resolution.
+The number of faces updated per frame is independent of resolution. The renderer reuses one camera and six texture
 handles across captures and allocates them only on the first capture.
 
 What it costs: the maps 1.4 MiB and the capture 0.7 MiB, plus the six

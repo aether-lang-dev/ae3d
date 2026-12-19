@@ -92,6 +92,15 @@ AE3D_API=vulkan AE3D_PROBE_SIZE=256 AE3D_CINEMATIC=1 ./build/atrium
 Press **C** to switch between the tracking shot and free flight. Use
 **WASD** and the right mouse button to explore. **P** pauses the sculpture,
 the moving lamp and the tracking shot. **R** returns to the center.
+
+[Compare four finishes in eight seconds](images/meridian-finishes.webp).
+The same camera move continues across four two-second cuts, from gold
+to silver, copper and red lacquer. The [material settings](settings.md)
+control the base roughness independently of the lacquer's clear coat.
+
+Press **M** to cycle the finishes or **N** to step the roughness. To
+start with silver, add `AE3D_FINISH=1` to the command above.
+Press **F3** for the frame graph and the three costliest GPU passes.
 Press **F2** to compare graphics settings next to the sculpture. **Escape**
 saves your settings and returns to the scene. Press **G** while paused to compare neutral, tungsten, cool and monochrome
 grades on the same composition. Set `AE3D_LOOK=2` to start with the cool grade.

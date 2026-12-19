@@ -69,7 +69,9 @@ void main() {
     vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 t = normalize(cross(up, n));
     vec3 b = cross(n, t);
-    float texel = 4.0 * 3.14159265 / ((256.0 - 2.0) * (256.0 - 2.0));
+    vec2 extent = vec2(textureSize(capture, 0));
+    float inner = extent.x * (254.0 / 256.0);
+    float texel = 4.0 * 3.14159265 / (inner * inner);
     vec3 sum = vec3(0.0, 0.0, 0.0);
     float weight = 0.0;
     float i = 0.0;

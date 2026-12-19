@@ -68,7 +68,7 @@ for suite in "${suites[@]}"; do
         test_contact_history) AE3D_MSAA=0 AE3D_NO_RAYS=1 check_frame "$suite" raster ;;
         test_reflection_probes)
             AE3D_NO_RAYS=1 check_frame "$suite" raster
-            for size in 64 256 512; do
+            for size in 64 256 512 192; do
                 AE3D_PROBE_SIZE=$size check_frame "$suite" "size-$size"
             done
             ;;

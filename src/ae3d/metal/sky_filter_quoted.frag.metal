@@ -85,7 +85,9 @@ fragment ae_sky_filter_frag_out ae_sky_filter_fragment(
     float3 up = abs(n.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 t = normalize(cross(up, n));
     float3 b = cross(n, t);
-    float texel = 4.0 * 3.14159265 / ((256.0 - 2.0) * (256.0 - 2.0));
+    float2 extent = float2(float(capture.get_width()), float(capture.get_height()));
+    float inner = extent.x * (254.0 / 256.0);
+    float texel = 4.0 * 3.14159265 / (inner * inner);
     float3 sum = float3(0.0, 0.0, 0.0);
     float weight = 0.0;
     float i = 0.0;
