@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
+    rm -f "$tmp/worker_a.out" "$tmp/worker_b.out" "$tmp/worker-joined" "$tmp/worker-release"
     rm -f "$tmp/absent.log" "$tmp/absent.status"
     rm -f "$tmp/report.sh" "$tmp/lib-result" "$tmp/lib-report/state" "$tmp/lib-report/build.log"
     if [ -d "$tmp/lib-report" ]; then rmdir "$tmp/lib-report"; fi
@@ -406,7 +407,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     leak_one() {
         # Keep the early worker alive until the pool records its capacity.
         local tries=100
-        until grep -q '^2 leak_one' "$tmp/early-results"; do
+        until grep -q '^3 leak_one test_knockdowns' "$tmp/early-results"; do
             tries=$((tries - 1))
             [ "$tries" -gt 0 ] || return 1
             sleep 0.05
@@ -422,10 +423,46 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     # The same failed worker has now exited. Its report still counts.
     run_leak_pool test_a test_knockdowns test_b
     test "$JOBS" = 3
-    test "$(cat "$tmp/early-results")" = "$(printf '%s\n' '3 leak_one test_a test_b' '2 leak_one test_a test_b' '3 leak_one test_a test_b')"
+    test "$(cat "$tmp/early-results")" = "$(printf '%s\n' '3 leak_one test_a test_b' '3 leak_one test_knockdowns test_a test_b' '3 leak_one test_a test_b')"
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
+)
+
+# Exercise the real two-slot pool. A must remain busy until B proves
+# the early sweep's slot has been reused. A serial pool cannot do this.
+(
+    . scripts/leak_workers.sh
+    . scripts/worker_pool.sh
+    export leak_dir="$tmp" RUN_LIMIT=10 LEAK_BACKENDS=vulkan
+    JOBS=2
+    bounded() {
+        local tries=120
+        if [ "$5" = ./build/worker_a ]; then
+            touch "$leak_dir/worker-release"
+            until [ -f "$leak_dir/worker-joined" ]; do
+                tries=$((tries - 1))
+                [ "$tries" -gt 0 ] || return 1
+                sleep 0.05
+            done
+            echo reused
+        else
+            touch "$leak_dir/worker-joined"
+        fi
+    }
+    export -f bounded
+    early_leak_name=test_knockdowns
+    (
+        for ((i=0; i<120; i++)); do
+            [ ! -f "$leak_dir/worker-release" ] || exit 1
+            sleep 0.05
+        done
+        exit 2
+    ) &
+    early_leak_pid=$!
+    run_leak_pool worker_a test_knockdowns worker_b
+    grep -Fxq reused "$tmp/worker_a.out"
+    grep -Fxq "1 leak for 80 total leaked bytes" "$tmp/test_knockdowns.out"
 )
 
 # A second stream drive writes only inside its private directory, while
