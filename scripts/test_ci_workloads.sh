@@ -28,8 +28,11 @@ cleanup() {
     rm -f "$tmp/tests/test_engine_voice.ae" "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
     if [ -d "$tmp/stream/build" ]; then rmdir "$tmp/stream/build" "$tmp/stream"; fi
     rm -f "$tmp/test_stream.out"
-    rm -f "$tmp/test_determinism.out" "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
-    if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
+    rm -f "$tmp/test_determinism.out" "$tmp/test_balance.out"
+    for shader in test_gpu_sky test_gpu_ssao test_gpu_upscale; do
+        rm -f "$tmp/$shader.out"
+        if [ -d "$tmp/$shader" ]; then rmdir "$tmp/$shader"; fi
+    done
     rm -f "$tmp/reused" "$tmp/balance-report" "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
@@ -565,13 +568,15 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     unset AE3D_GPU_WRITE_GOLDEN
     leak_one() { echo "$TMPDIR" >"$tmp/$1.out"; }
     TMPDIR="$tmp"
-    AE3D_GPU_WRITE_GOLDEN=1 start_early_leak test_gpu_sky
-    test -z "$early_leak_pid"
-    start_early_leak test_gpu_sky
-    wait "$early_leak_pid"
-    test "$(cat "$tmp/test_gpu_sky.out")" = "$tmp/sky"
-    test "$TMPDIR" = "$tmp"
-    early_leak_pid=""
+    for shader in test_gpu_sky test_gpu_ssao test_gpu_upscale; do
+        AE3D_GPU_WRITE_GOLDEN=1 start_early_leak "$shader"
+        test -z "$early_leak_pid"
+        start_early_leak "$shader"
+        wait "$early_leak_pid"
+        test "$(cat "$tmp/$shader.out")" = "$tmp/$shader"
+        test "$TMPDIR" = "$tmp"
+        early_leak_pid=""
+    done
     start_early_leak test_balance
     wait "$early_leak_pid"
     test "$(cat "$tmp/test_balance.out")" = "$tmp"
