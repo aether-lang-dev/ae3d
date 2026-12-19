@@ -167,7 +167,7 @@ static float3 ae3d_shaders_skydome_night_sky(float3 dir, float3 moon, float nigh
     }
     if (moon.y > 0.0) {
         float c = dot(dir, moon);
-        add = add + float3(0.30, 0.34, 0.45) * pow(max(c, 0.0), 60.0) * 0.18;
+        add = add + float3(0.30, 0.34, 0.45) * pow(max(c, 0.0), 60.0) * 0.18 * smoothstep(0.0, 0.15, dir.y);
     }
     return add * night;
 }

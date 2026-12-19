@@ -577,6 +577,9 @@ void main() {
         float wa = 0.028 / wk;
         float w_lambda = 6.28318531 / wk;
         float w_fade = (1.0 - smoothstep(w_lambda * 40.0, w_lambda * 160.0, distance_from_camera)) * sets;
+        if (w_fade <= 0.0) {
+            continue;
+        }
         float w_bend = (warp.x * wd.y - warp.y * wd.x) * 2.4;
         float w_phase = dot(wd, p) * wk + t * sqrt(9.81 * wk) * speed_mul + float(j) * 1.7 + w_bend;
         float wc = cos(w_phase) * wa * wk * w_fade;
@@ -698,7 +701,7 @@ void main() {
     float through = pow(clamp(dot(view_dir, -light_dir), 0.0, 1.0), 3.0) * (0.3 + 0.7 * crest) + crest * 0.25 * n_dot_l;
     vec3 scatter = (base * 2.5 + water.crest_colour) * sun * (0.30 * water.crest_strength) * through;
     float foam = 0.0;
-    if (water.foam != 0 && tallest > 0.0) {
+    if (water.foam != 0 && water.foam_intensity > 0.0 && tallest > 0.0 && steep > 0.45) {
         float torn = ae3d_shaders_sea_sea_ridged(p * ripple_freq * 0.08 + vec2(water.time * 0.02));
         float breaking = smoothstep(0.45, 0.9, steep) * (0.4 + 0.6 * crest);
         foam = breaking * (0.35 + 0.65 * smoothstep(0.35, 0.8, torn));
@@ -707,10 +710,12 @@ void main() {
         foam = clamp(foam, 0.0, 1.0);
     }
     float below = 1000.0;
+    bool sky_behind = false;
     if (eye.depth_on == 1) {
         vec2 suv = gl_FragCoord.xy / eye.screen_size;
         float dd = texture(scene_depth, suv).x;
-        if (!ae3d_shaders_depth_camera_sky(dd)) {
+        sky_behind = ae3d_shaders_depth_camera_sky(dd);
+        if (!sky_behind) {
             vec4 at = ae3d_shaders_depth_camera_unproject(suv, dd);
             vec3 ground = at.xyz / at.w;
             below = max(distance(eye.position, ground) - distance(eye.position, world_pos), 0.0);
@@ -732,13 +737,18 @@ void main() {
     cover = mix(cover, 1.0, foam);
     float caustic = ae3d_shaders_sea_sea_caustics();
     lit = lit + sun * (caustic * 0.1 * cover);
+    float visibility = 1.0;
     if (climate.fog != 0) {
         float fog_reach = distance_from_camera;
         if (climate.fog_height.y > 0.0) {
             fog_reach = distance_from_camera * ae3d_shaders_lit_fog_height_share();
         }
         float haze = smoothstep(climate.fog_start, climate.fog_end, fog_reach) * climate.fog_intensity;
-        lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
+        if (sky_behind && eye_below <= 0.0 && water.sky_capture == 1) {
+            visibility = 1.0 - clamp(haze, 0.0, 1.0);
+        } else {
+            lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
+        }
     }
     if (eye.depth_on == 1 && below < 999.0 && water.shore_foam > 0.0) {
         float wash = 1.0 - smoothstep(0.0, water.shore_foam, below);
@@ -772,6 +782,6 @@ void main() {
         lit = mix(seen_under, murk, underwater_fog) * cover;
     }
     float alpha = clamp(cover, 0.001, 0.98);
-    out_colour = vec4(lit / alpha, alpha);
+    out_colour = vec4(lit / alpha, alpha * visibility);
     out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter);
 }

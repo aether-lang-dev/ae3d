@@ -98,7 +98,7 @@ interleaved with the first.
 | `snapshot` | `path` | Write the next completed frame to a PNG. Answers once the file exists. |
 | `frame.pause` |  | Hold the simulation still. The scene still renders and can be queried; time and the frame counter stop. |
 | `frame.resume` |  | Let the simulation run again. |
-| `frame.step` | `count` | Pause, run exactly count frames, pause again. Answers with stepped_from and stepped. |
+| `frame.step` | `count, [input]` | Pause, apply optional input.set fields from input on the first step, run exactly count frames and pause again. Answers with stepped_from and stepped. |
 | `physics.bodies` | `[region], [world]` | Every rigid body of the engine's physics (ae3d.physics), or those inside region ([x0, y0, z0, x1, y1, z1]): its object's name and id, its kind (dynamic, kinematic, static), position, velocity, whether it is awake, its mass and how many colliders it has; the first 256, with count and more. |
 | `physics.contacts` | `[object], [world]` | Every pair of bodies touching now, or those of one object: the two (their objects' names and ids, or ragdoll), how many points, where they touch (the points' middle), the normal, how deep and how hard (the step's normal impulse); each pair once; the first 256, with count and more. |
 | `physics.ray` | `origin, direction, [reach], [world]` | What a ray from origin along direction ([x, y, z] each) meets first within reach metres (100 by default), the static world too: whether it hit, the distance, the point, the normal, whether what it met is static, and its body's object. |
@@ -123,6 +123,16 @@ Read the same frame twice and the answer is the same.
 
 `frame.step` pauses first for the same reason: counting frames off a running
 loop measures the round trip as much as the request.
+
+A held frame still polls the keyboard for menus. To deliver a press on the
+first simulation update, send the input and step in the same request.
+These two requests press T for five updates and release it on the sixth.
+
+    {"id":1,"op":"frame.step","count":5,"input":{"key":84,"down":true}}
+    {"id":2,"op":"frame.step","count":1,"input":{"key":84,"down":false}}
+
+The input object accepts the same fields as `input.set`. Held buttons stay
+down until released or cleared.
 
 `snapshot` answers when the file is on disk, not when the request was accepted.
 
