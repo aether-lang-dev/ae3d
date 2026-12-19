@@ -145,6 +145,27 @@ scroll and click to change a setting. **Escape** saves and closes the
 panel. Meridian keeps a separate `ae3d-meridian` settings file. A first
 run keeps the scene defaults until you change a setting.
 
+The camera and lighting continue to move with the panel open. Press
+**P** to hold the scene still, **G** to cycle colour grades, **C** to
+toggle tracking and **F3** to compare frame times.
+
+* **Ray reflections**, **Screen reflections** and **Volumetric fog**
+  independently allow or block effects requested by the scene. Meridian
+  reports whether ray reflections are active. Allow still requires
+  compatible hardware and indirect lighting for ray reflections.
+* **Reflected lamps** limits the lamps used to shade a reflected hit.
+  **GI sweep** spreads a probe refresh over 1 to 16 frames. Longer
+  sweeps trade slower lighting updates for less work each frame.
+* **Exposure** adds stops to the scene value. **Bloom strength** scales
+  the authored intensity while bloom is enabled. Choose **Scene** to
+  restore either value independently.
+
+To check a local build, run `python scripts/check_meridian.py build/atrium`
+from the repository root, substituting the path to your executable. The
+check opens a hidden window with temporary settings, drives the panel
+through the loopback channel and verifies motion, pause, grade, GPU
+overlay visibility and the seven saved lighting choices.
+
 For a spatial comparison, choose 75% render scale, then alternate
 Bilinear and Spatial. Sharpening applies only to Spatial. On a Vulkan
 build with Streamline, select DLSS Performance, Balanced, Quality or
