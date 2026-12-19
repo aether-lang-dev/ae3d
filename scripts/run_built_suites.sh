@@ -20,8 +20,11 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     # CPU-heavy engine suites contend with three compiler processes on
     # the hosted Macs. test_balance alone went from 91 to 292 seconds
     # under contention. Defer these as well as explicit clock users.
-    # Read all the headers in one process, preserving the queue order.
-    timed="$(grep -lE '^// ci: ((engine|consumer)-)?optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' $SUITES_BUILT </dev/null || true)"
+    # Ten short, simulated-time physics checks cost 26/27/28 s after
+    # compilation on the Intel shards (50427941432). Let them use the
+    # ready queue, but keep a clock reader deferred even if it is listed.
+    clocks="$(grep -lE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]' $SUITES_BUILT </dev/null || true)"
+    heavy="$(grep -lE '^// ci: ((engine|consumer)-)?optimised' $SUITES_BUILT </dev/null || true)"
     for suite in $SUITES_BUILT; do
         case "$suite" in
             # The half-million-entity budget measures elapsed time. Run
@@ -33,7 +36,16 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
             */test_knockdowns.ae) deferred="$suite $deferred" ;;
             *_cost.ae|*_time.ae|*/test_stream.ae) deferred="$deferred $suite" ;;
             *)
-                case " ${timed//$'\n'/ } " in
+                case " ${clocks//$'\n'/ } " in
+                    *" $suite "*) deferred="$deferred $suite"; continue ;;
+                esac
+                case "$suite" in
+                    */test_car_over_body.ae|*/test_crawl.ae|*/test_deaths.ae|*/test_falls.ae|\
+                    */test_feet_edges.ae|*/test_get_up_pair.ae|*/test_jump.ae|*/test_ledges.ae|\
+                    */test_character_walls.ae|*/test_fall_heap.ae)
+                        run_order="$run_order $suite"; continue ;;
+                esac
+                case " ${heavy//$'\n'/ } " in
                     *" $suite "*) deferred="$deferred $suite" ;;
                     *) run_order="$run_order $suite" ;;
                 esac ;;
