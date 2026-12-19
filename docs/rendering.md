@@ -106,8 +106,16 @@ The feature list in full, with the reasoning behind each. The [README](../README
   alongside `engine.set_ssr` to give the plane a uniform finish on Vulkan
   and OpenGL. Zero samples the reflected image sharply. Positive values up
   to one widen the sampling cone. A negative value restores the default
-  puddles. The setting can change during a run. It only affects the
-  screen-space pass, which cannot recover objects outside the view.
+  puddles. A sharp mirror skips both blur draws. Zero strength skips
+  the reflection draw too. Neither setting changes the reflections
+  produced by ray tracing.
+
+  The view and the **reflection roughness** field in the inspector keep
+  this setting even when reflections are disabled. To try a different
+  finish at runtime, send `{"op":"render.set","ssr_roughness":0.15}`.
+  This preserves the plane height and strength. Read all three back in
+  `frame.stats` under `render`. Screen-space reflections fade near the
+  frame edges because they cannot recover objects outside the view.
 - **Wet roads.** The reflection (`engine.set_ssr(e, on,
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
