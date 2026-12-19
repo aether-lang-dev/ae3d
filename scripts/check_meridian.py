@@ -39,7 +39,7 @@ def benchmark_curves(call, key):
         key(ord("T"))
 
 
-def exercise(sock, settings, benchmark=False):
+def exercise(sock, settings, benchmark=False, tour=False):
     with sock.makefile("rb") as replies:
         def call(op, **args):
             packet = json.dumps(dict(id=1, op=op, **args))
@@ -52,6 +52,32 @@ def exercise(sock, settings, benchmark=False):
         def key(code):
             for down in (True, False):
                 call("frame.step", count=1, input=dict(key=code, down=down))
+
+        if tour:
+            def expect_sun(expected):
+                sun = call("light.list")["lights"][0]
+                if abs(sun["intensity"] - expected) > 1e-5:
+                    raise RuntimeError(f"tour expected sunlight {expected}, got {sun}")
+
+            def advance():
+                for _ in range(6):
+                    call("frame.step", count=30)
+
+            call("frame.step", count=12)
+            expect_sun(4.5)
+            key(ord("P"))
+            advance()
+            expect_sun(4.5)
+            key(ord("P"))
+            for power in (3.8, 1.6, 0.5, 4.5):
+                advance()
+                expect_sun(power)
+            key(ord("L"))
+            advance()
+            expect_sun(3.8)
+            print("Lighting tour paused, cycled all four rigs and held the manual choice")
+            call("quit")
+            return
 
         def changed(code):
             call("frame.capture")
@@ -197,13 +223,14 @@ def exercise(sock, settings, benchmark=False):
         call("quit")
 
 
-def check(executable, benchmark=False):
+def check(executable, benchmark=False, tour=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         port = folder / "port"
         env = dict(os.environ, AE3D_SETTINGS_DIR=tmp, AE3D_AGENT="auto",
                    AE3D_AGENT_PORT_FILE=str(port), AE3D_TICK="60", AE3D_FRAMES="",
-                   AE3D_OPTIONS_OPEN="1", AE3D_CINEMATIC="1", AE3D_HIDDEN="1",
+                   AE3D_LIGHT_TOUR="1" if tour else "0",
+                   AE3D_OPTIONS_OPEN="0" if tour else "1", AE3D_CINEMATIC="1", AE3D_HIDDEN="1",
                    AE3D_FRAME_TRACE="0", AE3D_WIDTH="1280", AE3D_HEIGHT="720",
                    AE3D_LIGHT_RIG="0", AE3D_FINISH="0", AE3D_INK="0", AE3D_LOOK="0", AE3D_TAA="0")
         if benchmark:
@@ -216,7 +243,7 @@ def check(executable, benchmark=False):
                     raise RuntimeError("Meridian did not open its loopback channel")
                 time.sleep(0.05)
             with socket.create_connection(("127.0.0.1", int(port.read_text())), timeout=30) as sock:
-                exercise(sock, folder / "settings.json", benchmark)
+                exercise(sock, folder / "settings.json", benchmark, tour)
             if proc.wait(timeout=30):
                 raise RuntimeError("Meridian failed during shutdown")
         finally:
@@ -230,5 +257,9 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("--benchmark", action="store_true",
                         help="also compare GPU times for both curves at 1080p on Vulkan")
+    parser.add_argument("--tour", action="store_true",
+                        help="also check automatic lighting, pause and manual takeover")
     args = parser.parse_args()
     check(args.executable, args.benchmark)
+    if args.tour:
+        check(args.executable, tour=True)

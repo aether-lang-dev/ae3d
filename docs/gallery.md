@@ -101,7 +101,18 @@ control the base roughness independently of the lacquer's clear coat.
 Press **M** to cycle the finishes or **N** to step the roughness. To
 start with silver, add `AE3D_FINISH=1` to the command above.
 Press **F3** for the frame graph and the three costliest GPU passes.
-Press **L** to cycle Amber, Skylight, Blue hour and Stage. These presets
+
+[Watch silver under four lighting setups](images/meridian-lighting.webp)
+or follow the same camera path live. The beacon changes colour as it
+moves around the sculpture. Look for its reflection on the inside curves.
+
+```bash
+AE3D_API=vulkan AE3D_PROBE_SIZE=512 AE3D_CINEMATIC=1 \
+  AE3D_LIGHT_TOUR=1 AE3D_FINISH=1 ./build/atrium
+```
+
+The tour changes lighting every three seconds. **P** holds the shot.
+Press **L** to leave the tour and cycle Amber, Skylight, Blue hour and Stage. These presets
 move the sun, rebalance the two fill lights and request one new reflection
 capture. The clerestory and canopy provide broad highlights on the metal.
 Set `AE3D_SOFTBOXES=0` to compare the original colonnade with these two
