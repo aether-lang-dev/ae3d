@@ -3503,6 +3503,10 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   layers and `moving_faces` counts tiles with a dynamic overlay. The
   counts can overlap. A moving object leaving a tile can require one
   last copy with no new overlay. The counters start at zero.
+  Use `engine.lamp_shadow_slot(e, lamp)` to find the slot a light used
+  in that view. It returns `-1` if the light had no map. The slot can
+  change when the budget, lamp intensity or visibility changes. In
+  Nocturne, set `AE3D_SHADOW_STUDY=1` to see two lights share one slot.
   `AE3D_PERF=1` prints frame averages as `perf lamp_atlas`.
   In Night Line, press **L** to toggle platform lamp shadows and **H**
   for the counters. To start with both enabled, set `AE3D_NIGHT_SHADOWS=1`

@@ -285,7 +285,19 @@ grep -Fxq "tests/test_world_text.ae shader-source 1" "$tmp/pinned"
 grep -Fxq "tests/test_vk_stages.ae shader-source 0" "$tmp/pinned"
 grep -Fxq "tests/test_gpu_fxaa.ae library 0" "$tmp/pinned"
 grep -Fxq "tests/test_gpu_ssao.ae library 0" "$tmp/whole"
-sed 's/ shader-source / library /' "$tmp/pinned" | diff -u "$tmp/whole" -
+# These tuples are unrepresentable in the pinned library. They must
+# not wait for its build, even on a cold cache.
+for suite in test_combat_takes test_rifle_ready test_stop_speeds; do
+    grep -Fxq "tests/$suite.ae tuple-source 0" "$tmp/pinned"
+done
+printf '%s\n' 'import ae3d.ikrig' '    tip, _pad, heel = ikrig.feet_soles(r, f, w, 1)' > "$tmp/a.ae"
+printf '%s\n' 'import ae3d.core' '    x, y = local_pair()' '    // a, b = core.pair()' '    a, b = local.pair()' > "$tmp/b.ae"
+printf '%s\n' 'import ae3d.ikrig' '    a,b=ikrig.hands_palm(h,r,w,1)' > "$tmp/c.ae"
+awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae" > "$tmp/parts"
+grep -Fxq "$tmp/a.ae tuple-source 0" "$tmp/parts"
+grep -Fxq "$tmp/b.ae library 0" "$tmp/parts"
+grep -Fxq "$tmp/c.ae tuple-source 0" "$tmp/parts"
+sed -e 's/ shader-source / library /' -e 's/ tuple-source / library /' "$tmp/pinned" | diff -u "$tmp/whole" -
 
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.

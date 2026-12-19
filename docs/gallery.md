@@ -46,6 +46,14 @@ selection. **L** cuts or restores the moving light and its glowing surface.
 **G** switches between sky lighting and ray-traced indirect light on
 ray-query devices. Watch the colour on the stone after switching the lamp.
 
+For a closer look at lighting, run Nocturne with
+`AE3D_SHADOW_STUDY=1`. The beacon fades out and back over eight seconds.
+With one shadow map available, the fixed lamp gets the map while the
+beacon is dark. **L** takes over the beacon manually. **H** toggles the
+readout. With traced indirect light active, **I** changes the probe sweep
+between 1, 2, 4, 8 and 16 frames. Pause the sculpture and switch the beacon
+to see how long the reflected colour takes to settle.
+
 For a repeatable comparison, fix the simulation tick with `AE3D_TICK=60`
 and start each run on the rail. Set `AE3D_PERF=1 AE3D_PROFILE=1` for frame
 and pass timings. Compare these settings one at a time.
