@@ -16,6 +16,19 @@ def sample(time, splay):
 
 
 class MotionReport(unittest.TestCase):
+    def test_crowd_requires_each_walker_in_order(self):
+        lines = [f"hash {i} -321" for i in range(1, FRAMES + 1)]
+        lines.append("profile plaza: its measures taken: mean=0.05 worst=1.0")
+        lines += ["plaza 5 s: 100 walkers;", "plaza scorecard 5 s", "plaza meters 5 s",
+                  "plaza thrown up 5 s", *(f"  person {i} (struck 0)" for i in range(100))] * 8
+        output = "\n".join(lines)
+        readings(output, figures=100)
+        with self.assertRaises(ValueError):
+            readings(output)
+        lines[-1] = lines[-2]
+        with self.assertRaises(ValueError):
+            readings("\n".join(lines), figures=100)
+
     def test_viewer_requires_every_hash_without_meter_samples(self):
         hashes = [f"hash {i} -321" for i in range(1, FRAMES + 1)]
         profile = "profile plaza: fixed update: mean=0.05 worst=1.0"

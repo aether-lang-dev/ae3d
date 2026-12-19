@@ -12,7 +12,7 @@ FRAMES = 2400
 SEEDS = (1, 2, 3)
 
 
-def readings(output, stances=False, viewer=False):
+def readings(output, stances=False, viewer=False, figures=24):
     lines = output.splitlines()
     steps = [int(line.split()[1]) for line in lines if line.startswith("hash ")]
     if steps != list(range(1, FRAMES + 1)):
@@ -26,11 +26,13 @@ def readings(output, stances=False, viewer=False):
         if not sections or any(not line.endswith(" calls=0") for line in sections):
             raise ValueError("viewer still collecting scores")
         return [line for line in lines if line.startswith("hash ")], profile(lines, "fixed update")
-    for prefix, expected in (("plaza scorecard ", 8), ("plaza meters ", 8),
-                             ("plaza thrown up ", 8), ("  person ", 8 * 24)):
-        if sum(line.startswith(prefix) for line in lines) != expected:
+    for prefix in ("plaza scorecard ", "plaza meters ", "plaza thrown up "):
+        if sum(line.startswith(prefix) for line in lines) != 8:
             raise ValueError(f"missing or repeated {prefix.strip()} readings")
-    if sum(bool(re.match(r"plaza [0-9]+ s: 24 walkers", line)) for line in lines) != 8:
+    people = [int(line.split()[1]) for line in lines if line.startswith("  person ")]
+    if people != list(range(figures)) * 8:
+        raise ValueError("expected one reading per walker in each report")
+    if sum(bool(re.match(rf"plaza [0-9]+ s: {figures} walkers;", line)) for line in lines) != 8:
         raise ValueError("expected eight reports for the full crowd")
     if stances and not any(line.startswith("stance ") for line in lines):
         raise ValueError("missing per-stance readings")
@@ -52,9 +54,9 @@ def profile(lines, section):
     return costs[0]
 
 
-def run(path, seed, stances=False, viewer=False):
+def run(path, seed, stances=False, viewer=False, figures=24):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AE3D_")}
-    env.update(AE3D_FRAMES=str(FRAMES), AE3D_TICK="60", AE3D_FIGURES="24",
+    env.update(AE3D_FRAMES=str(FRAMES), AE3D_TICK="60", AE3D_FIGURES=str(figures),
                AE3D_HIDDEN="1", AE3D_SEED=str(seed), AE3D_HASH="1",
                AE3D_PROFILE="1", AE3D_EACH="1", AE3D_WIDTH="640", AE3D_HEIGHT="360")
     if viewer:
@@ -63,7 +65,7 @@ def run(path, seed, stances=False, viewer=False):
         env["AE3D_STANCES"] = "1"
     out = subprocess.run([path], cwd=ROOT, env=env, check=True, text=True,
                          stdout=subprocess.PIPE, timeout=600)
-    return readings(out.stdout, stances, viewer)
+    return readings(out.stdout, stances, viewer, figures)
 
 
 # Each report is cumulative. Compare the last one from each seed, never
@@ -119,6 +121,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
+    parser.add_argument("--figures", type=int, default=24, help="walkers in both builds (default 24)")
     parser.add_argument("--stances", action="store_true",
                         help="compare every logged stance, including sole clearance")
     parser.add_argument("--scorecard", action="store_true",
@@ -126,6 +129,8 @@ def main():
     parser.add_argument("--viewer", action="store_true",
                         help="also verify every tick with AE3D_SCORE=0 on the second build")
     args = parser.parse_args()
+    if args.figures < 1:
+        parser.error("--figures must be positive")
     if args.viewer and args.scorecard:
         parser.error("--viewer needs the exact replay check")
     if args.scorecard and args.stances:
@@ -136,7 +141,7 @@ def main():
     for seed in (range(1, PAIRS + 1) if args.scorecard else SEEDS):
         samples = {}
         for index in ((0, 1) if seed % 2 else (1, 0)):
-            samples[index], cost = run(builds[index], seed, args.stances)
+            samples[index], cost = run(builds[index], seed, args.stances, figures=args.figures)
             times[index].append(cost)
         if args.scorecard:
             pairs.append((score(samples[0]), score(samples[1])))
@@ -146,7 +151,7 @@ def main():
             if a != b:
                 raise ValueError(f"seed {seed} changed\n{a}\n{b}")
         if args.viewer:
-            hashes, fixed = run(builds[1], seed, viewer=True)
+            hashes, fixed = run(builds[1], seed, viewer=True, figures=args.figures)
             if hashes != [line for line in samples[1] if line.startswith("hash ")]:
                 raise ValueError(f"seed {seed} changed state with scoring off")
             print(f"seed {seed} viewer matched, fixed update {fixed:.4f} ms", flush=True)
