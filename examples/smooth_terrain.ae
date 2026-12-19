@@ -5,9 +5,16 @@
 //
 //   ./build.sh examples/smooth_terrain.ae && ./build/smooth_terrain
 
+//   AE3D_COAST=1 ./build/smooth_terrain
+// The coastal flight loops in 90 seconds. P holds the camera, C changes
+// cloud cover and R returns to the first view. The water keeps moving.
+// AE3D_COAST_START sets the starting point in seconds from 0 to 90.
+
 import ae3d.core
 import ae3d.png
+import ae3d.jobs
 import ae3d.platform
+import ae3d.input
 import ae3d.engine
 import ae3d.behaviour
 import ae3d.noise
@@ -46,6 +53,10 @@ var g_world: ptr = null
 var g_weather: ptr = null
 var g_surface: ptr = null
 var g_sea: ptr = null
+var g_coast = false
+var g_hold = false
+var g_flight = 0.0
+var g_cover = 0
 
 // The land's height at a point of the grid, in cells, continuous in x and z
 // so the albedo can read it between the columns the field is filled at.
@@ -69,6 +80,19 @@ land_height(field: *Perlin, x: float, z: float) -> float {
     // Eased at the foot, so the land runs out under the sea as a shelf and
     // the shore is shallows and a beach, not a wall the water stops at.
     keep = pow(keep, 0.6)
+    if g_coast {
+        // A broken ridge with a low saddle and two headlands. The
+        // outer shelf still vanishes before the edge of the voxel field.
+        warp = noise.fbm2(field, x * 0.047, z * 0.047, 3, 0.55)
+        across = dz + 0.37 * dx + 10.0 * warp
+        spine = core.abs_of(across) / 31.0
+        crest = core.clampf(1.0 - spine, 0.0, 1.0)
+        stone = noise.ridge(field, x * 0.054, 0.0, z * 0.054, 4, 0.52)
+        shelf = core.clampf((0.95 - shore) / 0.28, 0.0, 1.0)
+        mass = (height * 0.52 + 10.0 * stone + 4.4 * detail) * (0.16 + 0.84 * crest * (2.0 - crest))
+        saddle = 0.82 + 0.18 * core.sin_of(dx * 0.16)
+        return 6.0 + core.clampf((mass + 8.0 * warp) * saddle * shelf, 0.0, 54.0)
+    }
     return 6.0 + (height - 6.0) * keep
 }
 
@@ -106,23 +130,25 @@ build_field(world: *VoxelWorld) {
 
 const ALBEDO_SIZE = 1024
 
-// What the island is made of, painted from its own height and slope: sand
-// at the waterline, grass on the flats, rock where the ground is steep and
-// scrub up high, the borders mottled by noise so no contour is a line.
-// The mesher's UVs run x/cells and z/cells across the grid, so a texel of
-// this is a spot of the island, and the image goes to the model through the
-// image layer's registry with nothing written to disk. `sea` is the sea
-// level in cells of the field.
-bake_albedo(sea: float) -> string {
-    pixels = calloc(ALBEDO_SIZE * ALBEDO_SIZE * 4, 1)
-    if pixels == null { return "" }
-    field = noise.perlin_new(4242)
-    mottle = noise.perlin_new(9090)
-    if field == null || mottle == null { free(pixels); return "" }
+struct Paint {
+    pixels: ptr
+    field: ptr
+    mottle: ptr
+    sea: float
+}
+
+// Perlin's permutation tables are read-only. Each job owns whole
+// scanlines, and registration happens on the caller after the join.
+paint_rows(first: int, last: int, worker: int, context: ptr) {
+    paint = context as *Paint
+    pixels = paint.pixels
+    field = paint.field as *Perlin
+    mottle = paint.mottle as *Perlin
+    sea = paint.sea
     step = (WORLD_X as float) / (ALBEDO_SIZE as float)
 
-    row = 0
-    while row < ALBEDO_SIZE {
+    row = first
+    while row < last {
         z = ((row as float) + 0.5) * step
         column = 0
         while column < ALBEDO_SIZE {
@@ -130,10 +156,9 @@ bake_albedo(sea: float) -> string {
             h = land_height(field, x, z)
             // Metres above the sea and metres of rise per metre of run.
             above = (h - sea) * CELL
-            rise = core.sqrt_of((land_height(field, x + 0.5, z) - land_height(field, x - 0.5, z)) *
-                                (land_height(field, x + 0.5, z) - land_height(field, x - 0.5, z)) +
-                                (land_height(field, x, z + 0.5) - land_height(field, x, z - 0.5)) *
-                                (land_height(field, x, z + 0.5) - land_height(field, x, z - 0.5)))
+            dx = land_height(field, x + 0.5, z) - land_height(field, x - 0.5, z)
+            dz = land_height(field, x, z + 0.5) - land_height(field, x, z - 0.5)
+            rise = core.sqrt_of(dx * dx + dz * dz)
             wobble = noise.fbm2(mottle, x * 0.15, z * 0.15, 3, 0.5)
             fine = noise.fbm2(mottle, x * 2.6 + 7.0, z * 2.6, 4, 0.5)
 
@@ -156,6 +181,14 @@ bake_albedo(sea: float) -> string {
             r = r + (rock * 1.02 - r) * rocky
             g = g + (rock * 0.98 - g) * rocky
             b = b + (rock * 0.90 - b) * rocky
+            if g_coast {
+                // Broken limestone bands, with scrub on flatter ledges.
+                cliff = core.clampf((rise - 0.64) * 1.2 + wobble, 0.0, 1.0)
+                band = 0.54 + 0.018 * core.sin_of(above * 0.43 + wobble * 7.0) + fine * 0.19 + wobble * 0.12
+                r = 0.35 + (band - 0.35) * cliff + wobble * 0.14
+                g = 0.46 + (band * 0.93 - 0.46) * cliff + fine * 0.09
+                b = 0.22 + (band * 0.83 - 0.22) * cliff
+            }
             // Sand at the waterline, and wet sand just under it.
             sandy = 1.0 - (above - 2.0) / 5.0 + wobble * 0.6
             if sandy < 0.0 { sandy = 0.0 }
@@ -171,6 +204,28 @@ bake_albedo(sea: float) -> string {
         }
         row = row + 1
     }
+}
+
+// What the island is made of, painted from its own height and slope: sand
+// at the waterline, grass on the flats, rock where the ground is steep and
+// scrub up high, the borders mottled by noise so no contour is a line.
+// The mesher's UVs run x/cells and z/cells across the grid, so a texel of
+// this is a spot of the island, and the image goes to the model through the
+// image layer's registry with nothing written to disk. `sea` is the sea
+// level in cells of the field.
+bake_albedo(sea: float) -> string {
+    pixels = calloc(ALBEDO_SIZE * ALBEDO_SIZE * 4, 1)
+    if pixels == null { return "" }
+    field = noise.perlin_new(4242)
+    mottle = noise.perlin_new(9090)
+    if field == null || mottle == null {
+        noise.perlin_free(field)
+        noise.perlin_free(mottle)
+        free(pixels)
+        return ""
+    }
+    paint = Paint { pixels: pixels, field: field as ptr, mottle: mottle as ptr, sea: sea }
+    jobs.parallel_for(paint_rows, ALBEDO_SIZE, 8, (&paint) as ptr)
 
     name = "ae3d://island-albedo"
     ok = picture.register_rgba(name, pixels, ALBEDO_SIZE, ALBEDO_SIZE) == 1
@@ -194,6 +249,7 @@ start(state: ptr, go: *GameObject) {
 
     world = voxel.world_new(WORLD_X, WORLD_Z, WORLD_HEIGHT, CELL)
     if world == null || !voxel.world_sdf_enable(world) {
+        if world != null { voxel.world_free(world) }
         println("could not allocate the field")
         return
     }
@@ -245,10 +301,21 @@ start(state: ptr, go: *GameObject) {
     // along the waterline.
     water.simulation_set_shore(sea, 9.0, 3.0)
     water.simulation_set_normal_strength(sea, 1.6)
-    water.simulation_set_foam(sea, true, 0.3)
+    // Whitecaps are sparse on the long coastal swells. The foam on
+    // the beach is driven separately by depth.
+    water.simulation_set_foam(sea, true, if g_coast { 0.06 } else { 0.3 })
     // Opaque enough that the drowned slopes do not show through as a shadow
     // of the island under the island.
     water.simulation_set_opacity(sea, 0.97)
+    if g_coast {
+        water.simulation_set_color(sea, 0.012, 0.105, 0.145)
+        // The 12 km grid spans about 47 m per edge. Keep four or more
+        // samples on even the shortest displaced swell. Smaller waves
+        // are shaded per pixel by the sea shader.
+        water.simulation_set_wave_scale(sea, 40.0)
+        water.simulation_set_normal_strength(sea, 0.74)
+        water.simulation_set_shore(sea, 18.0, 5.0)
+    }
     ocean = water.simulation_build(sea, water.RESOLUTION)
     if ocean != null {
         core.model_set_position(ocean, (WORLD_X as float) * CELL * 0.5, 0.0,
@@ -277,10 +344,12 @@ start(state: ptr, go: *GameObject) {
     }
     core.model_set_position(surface, 0.0, 0.0 - (lowest + SEA_DEPTH), 0.0)
     // The island's colours, from the same field, now the sea level is known.
+    paint_start = clock_ns()
     albedo = bake_albedo((lowest + SEA_DEPTH) / CELL)
+    paint_ms = (clock_ns() - paint_start) / 1000000
     if albedo != "" { core.model_set_texture(surface, albedo) }
     println("surface: ${core.mesh_vertex_count(surface.mesh)} vertices, ${core.mesh_index_count(surface.mesh) / 3} triangles, ${highest - lowest} m of relief, ${SEA_DEPTH} m of it under the sea")
-    println("field ${(filled - started) / 1000000} ms, mesh ${(meshed - filled) / 1000000} ms")
+    println("field ${(filled - started) / 1000000} ms, mesh ${(meshed - filled) / 1000000} ms, albedo ${paint_ms} ms")
 
     engine.set_clear_color(e, HAZE_R, HAZE_G, HAZE_B)
     engine.set_post(e, true, false, 0.8, 0.4)
@@ -301,6 +370,7 @@ start(state: ptr, go: *GameObject) {
     core.camera_set_position(cam, core.vec3(core.env_int("AE3D_CAMX", 1150) as float,
                                             core.env_int("AE3D_CAMY", 45) as float,
                                             core.env_int("AE3D_CAMZ", 0 - 60) as float))
+    if g_coast { core.camera_set_fov(cam, 49.0) }
     core.camera_set_speed(cam, 500.0)
     core.camera_set_far(cam, 30000.0)
     core.camera_look_at(cam, core.vec3(core.env_int("AE3D_AIMX", 480) as float,
@@ -322,7 +392,30 @@ start(state: ptr, go: *GameObject) {
     }
 }
 
+coast_view(e: *Engine, delta: float) {
+    keys = engine.input(e)
+    if input.pressed(keys, "hold") { g_hold = !g_hold }
+    if !g_hold { g_flight = g_flight + delta }
+    if input.pressed(keys, "restart") { g_flight = 0.0 }
+    if input.pressed(keys, "cover") {
+        g_cover = (g_cover + 1) % 3
+        cover = if g_cover == 1 { 0.8 } else { 0.38 }
+        if g_cover == 2 { cover = 0.0 }
+        engine.set_clouds(e, cover, 1.0)
+    }
+    if g_flight >= 90.0 { g_flight = g_flight - 90.0 }
+    angle = g_flight * 6.283185307179586 / 90.0
+    climb = 0.5 - 0.5 * core.cos_of(angle)
+    distance = 655.0 + 128.0 * core.sin_of(angle * 2.0)
+    eye = core.vec3(480.0 + distance * core.cos_of(angle + 0.85), 39.0 + 365.0 * climb,
+                    480.0 + distance * core.sin_of(angle + 0.85))
+    cam = engine.camera(e)
+    core.camera_set_position(cam, eye)
+    core.camera_look_at(cam, core.vec3(480.0 + 92.0 * core.cos_of(angle + 1.65), 92.0 - 48.0 * climb, 480.0))
+}
+
 update(state: ptr, go: *GameObject, delta: float) {
+    if g_coast { coast_view(engine.of(go), delta) }
     sea = g_sea as *Simulation
     if sea == null { return }
     water.simulation_update(sea, delta)
@@ -332,6 +425,16 @@ main() {
     e = engine.new()
     engine.set_size(e, 1280, 800)
     engine.set_title(e, "ae3d - smooth terrain")
+    g_coast = core.env_int("AE3D_COAST", 0) == 1
+    if g_coast {
+        g_flight = core.clampf(core.env_float("AE3D_COAST_START", 0.0), 0.0, 90.0)
+        engine.set_title(e, "AE3D  /  The Headlands     P  Hold camera     C  Clouds     R  Restart")
+        keys = engine.input(e)
+        input.bind_key(keys, "hold", platform.KEY_P)
+        input.bind_key(keys, "cover", platform.KEY_C)
+        input.bind_key(keys, "restart", platform.KEY_R)
+        engine.set_taa(e, true)
+    }
     engine.set_face_culling(e, true)
 
     // The sun, in hundredths: AE3D_SUN=100 sweeps it without a rebuild. The

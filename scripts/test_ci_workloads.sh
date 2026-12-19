@@ -125,6 +125,7 @@ check_split() {
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part" ;;
             leaks:3/4)
+                grep -Fxq tests/test_balance.ae "$tmp/part"
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
                 # This worker keeps the gallery PNGs for the decoder.
                 grep -Fxq tests/test_image_decode.ae "$tmp/part" ;;
@@ -140,10 +141,11 @@ check_split() {
         echo "$tier $k/$n: $(wc -l < "$tmp/part") targets"
         cat "$tmp/part" >> "$tmp/parts"
     done
-    # Only knockdowns has two disjoint batches. Require both assignments
+    # Balance and knockdowns each have two disjoint batches. Require both assignments
     # above and a single assignment for every other test.
     if [ "$tier:$n" = leaks:4 ]; then
         echo tests/test_knockdowns.ae >> "$tmp/whole"
+        echo tests/test_balance.ae >> "$tmp/whole"
         sort -o "$tmp/whole" "$tmp/whole"
     fi
     sort "$tmp/parts" | diff -u "$tmp/whole" -
@@ -174,15 +176,16 @@ check_split leaks 4 0 ""
 # Verify the batch inherited by the executable, including an environment
 # left over from a previous run. Listing both workers alone misses duplicates.
 for slot in 0 1 2 3; do
-    batch="$(AE3D_CI_TIER=leaks AE3D_CI_SHARD="$slot/4" AE3D_KNOCK_BATCH=invalid bash -c '
-        report_batch() { echo "${AE3D_KNOCK_BATCH-unset}"; }
+    batch="$(AE3D_CI_TIER=leaks AE3D_CI_SHARD="$slot/4" AE3D_KNOCK_BATCH=invalid AE3D_BALANCE_BATCH=invalid bash -c '
+        report_batch() { echo "${AE3D_KNOCK_BATCH-unset} ${AE3D_BALANCE_BATCH-unset}"; }
         trap report_batch EXIT
         source ./ci.sh --list-workload >/dev/null
     ')"
     case "$slot" in
-        1) test "$batch" = 2 ;;
-        3) test "$batch" = 1 ;;
-        *) test "$batch" = unset ;;
+        1) test "$batch" = "2 unset" ;;
+        2) test "$batch" = "unset 2" ;;
+        3) test "$batch" = "1 1" ;;
+        *) test "$batch" = "unset unset" ;;
     esac
 done
 check_split apps 2 1 ""

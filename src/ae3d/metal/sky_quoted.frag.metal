@@ -147,25 +147,27 @@ static float3 ae3d_shaders_skydome_night_sky(float3 dir, float3 moon, float nigh
 }
 
 static float3 ae3d_shaders_skydome_sky_at(float3 dir, texture2d<float> skybox, sampler ae_smp_skybox, int kind, float3 sky_sun, float3 cloud_sun, float3 cloud_sun_colour, float turbidity, float3 flat_colour, float overcast, float3 overcast_colour) {
-    float theta = atan2(dir.z, dir.x);
-    float phi = asin(dir.y);
-    float u = (theta + 3.14159265) / 6.28318531;
-    float v = (phi + 1.57079633) / 3.14159265;
-    float3 sky_colour = skybox.sample(ae_smp_skybox, float2(u, v), level(0.0)).rgb;
+    float3 sky_colour = flat_colour;
+    float3 broad = flat_colour;
     if (kind == 1) {
         float3 hour_sun = normalize(sky_sun);
         sky_colour = ae3d_shaders_skydome_procedural_sky(dir, hour_sun, cloud_sun_colour, turbidity);
         float night = 1.0 - smoothstep(-0.14, -0.02, hour_sun.y);
         sky_colour = sky_colour + ae3d_shaders_skydome_night_sky(dir, normalize(cloud_sun), night);
-    }
-    if (kind == 2) {
-        sky_colour = flat_colour;
-    }
-    if (overcast > 0.0) {
-        float3 broad = sky_colour;
-        if (kind != 1) {
+        broad = sky_colour;
+    } else {
+        float theta = atan2(dir.z, dir.x);
+        float phi = asin(dir.y);
+        float u = (theta + 3.14159265) / 6.28318531;
+        float v = (phi + 1.57079633) / 3.14159265;
+        if (kind != 2) {
+            sky_colour = skybox.sample(ae_smp_skybox, float2(u, v), level(0.0)).rgb;
+        }
+        if (overcast > 0.0) {
             broad = skybox.sample(ae_smp_skybox, float2(u, v), level(4.0)).rgb;
         }
+    }
+    if (overcast > 0.0) {
         float luma = dot(broad, float3(0.299, 0.587, 0.114));
         sky_colour = mix(sky_colour, overcast_colour * (0.35 + 0.65 * luma), clamp(overcast, 0.0, 1.0));
     }
