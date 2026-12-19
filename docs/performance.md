@@ -298,6 +298,60 @@ stances and state hashes, then replays the second executable with scoring
 off and compares every hash again. The viewer time covers Plaza's fixed
 update callback only. Use `profile frame: simulation` for the whole simulation.
 
+### Presentation and frame timing
+
+The Meridian graphics panel and the options example save **Vulkan present**
+as `video.present`. Default follows `AE3D_PRESENT` or FIFO. Choose a mode
+to change it live. The frame cap remains independent.
+
+| [Vulkan mode](https://docs.vulkan.org/refpages/latest/refpages/source/VkPresentModeKHR.html) | Display behaviour |
+|---|---|
+| FIFO | Queue frames in order for refresh. Always supported. |
+| Mailbox | Replace a pending frame with a newer one before refresh. Frames can be dropped. |
+| Immediate | Allow an update between refreshes. Tearing is possible. |
+
+Use `engine.set_present(e, mode)` with 0, 1 or 2 respectively.
+`engine.requested_present(e)` keeps that preference.
+`engine.active_present(e)` reports what the Vulkan surface accepted,
+or -1 before startup and on OpenGL. A live change takes effect when the
+swapchain is rebuilt. If an option is unavailable, the display stays on
+FIFO and the engine uses FIFO pacing. The Meridian readout shows the
+active mode.
+
+For a frame budget across simulation, rendering and the frame cap, use
+`AE3D_PROFILE_PEAK="frame: loop"`. It times the host loop from the start
+of the cap wait through event processing and performance accounting.
+This is CPU elapsed time. Actual display latency requires a separate
+measurement. Redrawing a held agent frame does not advance the profile.
+
+The `percentiles` line gives nearest-rank p50, p95 and p99 in nanoseconds
+for the latest 4,096 measured frames containing the watched section.
+Multiple calls in one frame are summed first. `profiler.watch_samples()`
+reports the window size and `profiler.percentile_ns(95)` reads the 95th
+percentile. The peak and over-budget count span the whole watch. A new
+watch or profiler reset clears the window.
+
+### Finding a slow Vulkan frame
+
+Set `AE3D_PROFILE=1`, `AE3D_PROFILE_PEAK="frame: drawing"` and
+`AE3D_PROFILE_BUDGET_US=16667` to see the CPU spans on the slowest
+draw and the number of draws over a 60 Hz budget. Compare the values
+under `peak` for that same frame. Section maxima can come from different
+frames.
+
+| Host section | Interval |
+|---|---|
+| `vulkan: fence wait` | Waiting for a frame slot or for a read of a submitted frame |
+| `vulkan: acquire` | Obtaining a swapchain image |
+| `vulkan: record` | From resetting the command buffer through finishing its recording |
+| `vulkan: submit` | Submitting commands to the graphics queue |
+| `vulkan: present` | Time inside the [presentation call](https://docs.vulkan.org/refpages/latest/refpages/source/vkQueuePresentKHR.html), which can block |
+
+Offscreen draws have no acquire or present. Multiple views can submit
+more than once in one frame. These spans do not cover every CPU operation
+and may nest. GPU timestamps describe device work that can overlap CPU
+work, so adding them to the host times would double-count elapsed time.
+
 The engine times each behaviour's phases by name (`character: fixed
 update`, `physics: pose`), the frame's simulation and its drawing (the
 backend's frame, the device's wait in it), and its systems mark their

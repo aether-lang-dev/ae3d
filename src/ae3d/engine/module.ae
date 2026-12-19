@@ -72,7 +72,7 @@ exports (
     quality, quality_with, engine_quality_preset, engine_quality_level, quality_level_name, quality_for_device, engine_quality_device,
     quality_msaa, quality_render_scale, quality_shadows, quality_shadow_resolution, quality_lamp_shadows, quality_ray_lamps, quality_anisotropy,
     quality_ssao, quality_bloom, quality_volumetric_fog, quality_ssr, quality_ray_reflections, quality_gi, engine_msaa, engine_shadow_resolution,
-    engine_set_size, engine_set_title, engine_set_msaa, engine_set_present, engine_set_frame_pacing, engine_frame_pacing, engine_set_frame_cap, engine_frame_cap, engine_frame_paced, engine_set_window_mode, engine_window_mode, engine_set_window_size, engine_set_refresh, engine_refresh, engine_set_decorated, engine_set_post,
+    engine_set_size, engine_set_title, engine_set_msaa, engine_set_present, engine_requested_present, engine_active_present, engine_set_frame_pacing, engine_frame_pacing, engine_set_frame_cap, engine_frame_cap, engine_frame_paced, engine_set_window_mode, engine_window_mode, engine_set_window_size, engine_set_refresh, engine_refresh, engine_set_decorated, engine_set_post,
     engine_set_render_scale, engine_render_scale, engine_set_screen_pass, engine_set_screen_pass_rect, engine_set_screen_pass_stage, engine_screen_pass_stage, AFTER_TONEMAP, BEFORE_TONEMAP, engine_screen_draw, engine_screen_draws_clear, engine_set_screen_clip,
     engine_canvas_new, engine_canvas_free, engine_canvas_begin, engine_canvas_draw, engine_canvas_show, engine_canvas_lens,
     engine_mesh_new, engine_mesh_free, engine_texture_new, engine_texture_update, engine_texture_free, engine_set_upscaler, engine_upscaler, engine_upscale_sharpness, engine_set_depth_of_field, engine_depth_of_field, engine_set_volumetric_fog, engine_volumetric_fog, engine_set_fog_grid, engine_fog_grid, engine_add_decal, engine_remove_decal, engine_decals, engine_load_grade, engine_add_grade, engine_set_grade, engine_grade, engine_free_grade, engine_set_environment, engine_set_environment_sun, engine_set_environment_yaw, engine_set_environment_look, engine_set_environment_backdrop, engine_environment_backdrop, engine_backdrop_gain, engine_backdrop_mip, engine_environment, engine_environment_intensity, engine_environment_yaw, engine_dof_focus, engine_dof_aperture, engine_dof_max_radius, engine_set_motion_blur, engine_set_motion_blur_time, engine_motion_blur, engine_motion_blur_shutter,
@@ -1735,8 +1735,7 @@ size_from_env(e: *Engine) {
     msaa = core.env_int("AE3D_MSAA", 0 - 1)
     if msaa >= 0 { e.msaa = msaa }
     // AE3D_PRESENT=fifo|mailbox|immediate: how a frame reaches the display
-    // (#1274). FIFO, the default, waits for the display's refresh, and the
-    // wait is inside a frame's time; the other two do not, for measuring.
+    // (#1274). FIFO is the default. Presentation can block in any mode.
     present = core.text(os.getenv("AE3D_PRESENT"))
     if present == "mailbox" { e.present = 1 }
     if present == "immediate" { e.present = 2 }
@@ -2600,13 +2599,28 @@ engine_set_refresh(e: *Engine, hertz: int) {
 }
 engine_refresh(e: *Engine) -> int { return e.refresh }
 
-// How a frame reaches the display (#1274), a game's vsync setting: 0 waits
-// for the display (FIFO, the default), 1 mailbox and 2 immediate do not.
+// How a frame reaches the display (#1274). FIFO queues in order, mailbox
+// replaces a pending frame, and immediate allows tearing. Any can block.
 // Asked before the run or during it (Vulkan: the frame is remade at the
 // next frame). AE3D_PRESENT names it for a run.
 engine_set_present(e: *Engine, mode: int) {
-    e.present = mode
-    if e.api == platform.API_VULKAN && e.backend_state != null { vulkan.set_present(mode) }
+    wanted = mode
+    if wanted < 0 || wanted > 2 { wanted = 0 }
+    if e.present == wanted { return }
+    e.present = wanted
+    if e.pacer != null {
+        pacing.pacer_free(e.pacer as *Pacer)
+        e.pacer = null
+    }
+    if e.api == platform.API_VULKAN && e.running && e.backend_state != null { vulkan.set_present(wanted) }
+}
+
+// Keep the preference when a surface falls back to FIFO. The active
+// mode is unknown before startup and on backends without a swapchain.
+engine_requested_present(e: *Engine) -> int { return e.present }
+engine_active_present(e: *Engine) -> int {
+    if !e.running || e.api != platform.API_VULKAN { return 0 - 1 }
+    return vulkan.present_mode()
 }
 
 // Frame pacing under vsync (#1428): on (the default), a visible window
@@ -2660,7 +2674,9 @@ engine_frame_paced(e: *Engine) -> bool {
 }
 
 frame_pacing_applies(e: *Engine) -> bool {
-    return !e.raw_frames && e.present == 0 && e.visible && e.tick <= 0.0
+    if e.raw_frames || !e.visible || e.tick > 0.0 { return false }
+    if e.api == platform.API_VULKAN { return engine_active_present(e) == 0 }
+    return e.vsync > 0
 }
 
 // Post-processing is a backend capability rather than a renderer-specific call,
@@ -6274,6 +6290,7 @@ engine_loop(e: *Engine) {
     // With no warm-up frames there is no excluded frame to start the clock.
     if e.perf_on { e.perf_started = last_time }
 
+    loop_section = 0 - 1
     while e.running && !platform.window_should_close(e.window) {
         // A window whose Vulkan frames cannot be shown any more (its
         // surface or device lost, or two seconds of frames that would not
@@ -6285,6 +6302,7 @@ engine_loop(e: *Engine) {
             e.running = false
             break
         }
+        loop_started = profiler.now()
         frame_cap_wait(e)
         now = platform.time()
         delta = now - last_time
@@ -6317,7 +6335,10 @@ engine_loop(e: *Engine) {
         // frame twice and get the same answer.
         held = false
         if e.agent_on { held = agent.is_paused(e.agent_ctx as *Context) }
-        if held { delta = 0.0 }
+        if held {
+            delta = 0.0
+            profiler.hold_frame()
+        }
         // `real` the frame's seconds as the wall (or the tick) gave them, for
         // what keeps real time -- the input, the menus, the flown camera, the
         // eye, the real-time behaviours; `delta` the game's (engine.clock),
@@ -6462,7 +6483,11 @@ engine_loop(e: *Engine) {
         // frame's, and a snapshot taken now is of a frame that exists.
         if e.agent_on { pump_agent(e) }
         if e.perf_on && !held { account_perf(e) }
-        if !held { profiler.frame_end() }
+        if !held && loop_started != 0 {
+            if loop_section < 0 { loop_section = profiler.section("frame: loop") }
+            profiler.add(loop_section, loop_started)
+        }
+        profiler.frame_end()
         // Meshes loaded since the last frame, to the parse cache.
         loader.cache_flush()
 

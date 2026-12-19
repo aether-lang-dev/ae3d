@@ -24,13 +24,14 @@
 // here.
 import std.string
 import std.os
+import std.sort
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 
 exports (
-    section, on, set_on, now, add, add_span, add_spans, add_finished, frame_number, frame_ns, frame_end, reset, frames, sections, name, mean_ms,
-    worst_ms, worst_frame, watch_peak, peak_frame, peak_ns, peak_calls, over_budget,
+    section, on, set_on, now, add, add_span, add_spans, add_finished, frame_number, frame_ns, frame_end, hold_frame, reset, frames, sections, name, mean_ms,
+    worst_ms, worst_frame, watch_peak, peak_frame, peak_ns, peak_calls, over_budget, watch_samples, percentile_ns, WATCH_WINDOW,
     calls_per_frame, total_seconds, say, SECTIONS_MOST
 )
 
@@ -46,6 +47,7 @@ var g_total: ptr = null            // long[]: every counted frame's
 var g_calls: ptr = null            // long[]: and spans
 var g_worst: ptr = null            // long[]: the worst frame's
 var g_worst_at: ptr = null         // int[]: and which frame it was (frame_end's count)
+var g_held = false
 var g_frames = 0                   // frames ended
 var g_counted = 0                  // of them counted (past g_from)
 var g_from = 0
@@ -56,6 +58,38 @@ var g_peak_frame = 0
 var g_peak_ns: ptr = null
 var g_peak_calls: ptr = null
 var g_discard_through = 0
+// Bounded history for the watched CPU section. Only queries sort a copy.
+// Keep the peak and over-budget count over the entire measured run.
+const WATCH_WINDOW = 4096
+var g_history: ptr = null
+var g_sorted: ptr = null
+var g_samples = 0
+var g_write = 0
+var g_dirty = false
+
+clear_samples() {
+    g_samples = 0
+    g_write = 0
+    g_dirty = false
+}
+
+watch_samples() -> int { return g_samples }
+
+// Nearest rank, in nanoseconds. No samples or an invalid rank gives zero.
+percentile_ns(percent: int) -> long {
+    if g_samples == 0 || percent < 1 || percent > 100 { return 0 }
+    sorted = g_sorted as long[]
+    if g_dirty {
+        i = 0
+        while i < g_samples {
+            sorted[i] = (g_history as long[])[i]
+            i = i + 1
+        }
+        sort.longs(sorted[0..g_samples])
+        g_dirty = false
+    }
+    return sorted[(percent * g_samples - 1) / 100]
+}
 
 made() {
     if g_names != null { return }
@@ -126,7 +160,15 @@ add_spans(id: int, ns: long, count: int) {
 
 // The frame being made now, as worst_frame counts them (1 on): a span timed
 // later than its frame (the GPU's, read back a frame or two on) is given it.
-frame_number() -> int { return g_frames + 1 }
+frame_number() -> int {
+    if g_held { return 0 }
+    return g_frames + 1
+}
+
+// A paused agent can redraw the window many times without a simulation
+// frame. Mark those submissions with zero so delayed timings are ignored.
+// Earlier measured GPU frames can still finish while the agent is paused.
+hold_frame() { g_held = true }
 
 // `ns` nanoseconds of frame `frame` (frame_number when it was made), timed
 // after that frame ended: summed into the run and held against its worst as
@@ -161,10 +203,13 @@ watch_peak(id: int, budget_ns: long) {
     g_peak_frame = 0
     g_over = 0
     g_limit = budget_ns
+    clear_samples()
     if id < 0 || id >= g_count { return }
     if g_peak_ns == null {
         g_peak_ns = calloc(SECTIONS_MOST, 8)
         g_peak_calls = calloc(SECTIONS_MOST, 4)
+        g_history = calloc(WATCH_WINDOW, 8)
+        g_sorted = calloc(WATCH_WINDOW, 8)
     }
     g_watch = id
 }
@@ -185,6 +230,18 @@ peak_calls(id: int) -> int {
 // A frame ended: each section's frame summed into the run, its worst kept,
 // and the frame's started again.
 frame_end() {
+    if g_held {
+        g_held = false
+        if g_names != null {
+            k = 0
+            while k < g_count {
+                (g_frame as long[])[k] = 0
+                (g_frame_calls as int[])[k] = 0
+                k = k + 1
+            }
+        }
+        return
+    }
     if !g_on { return }
     g_frames = g_frames + 1
     fr = g_frame as long[]
@@ -193,6 +250,10 @@ frame_end() {
     if counting {
         g_counted = g_counted + 1
         if g_watch >= 0 && fc[g_watch] > 0 {
+            (g_history as long[])[g_write] = fr[g_watch]
+            g_write = (g_write + 1) % WATCH_WINDOW
+            if g_samples < WATCH_WINDOW { g_samples = g_samples + 1 }
+            g_dirty = true
             if g_limit > 0 && fr[g_watch] > g_limit { g_over = g_over + 1 }
             if g_peak_frame == 0 || fr[g_watch] > peak_ns(g_watch) {
                 g_peak_frame = g_frames
@@ -235,6 +296,7 @@ reset() {
         k = k + 1
     }
     g_counted = 0
+    clear_samples()
     g_peak_frame = 0
     g_over = 0
     // A delayed GPU read from the previous interval must not enter this one.
@@ -288,6 +350,9 @@ say() {
         k = k + 1
     }
     if g_watch < 0 { return }
+    if g_samples > 0 {
+        println("percentiles samples=${g_samples} p50_ns=${percentile_ns(50)} p95_ns=${percentile_ns(95)} p99_ns=${percentile_ns(99)}")
+    }
     println("peak watch=${name(g_watch)} frame=${g_peak_frame} budget_ns=${g_limit} over=${g_over}")
     k = 0
     while k < g_count {
