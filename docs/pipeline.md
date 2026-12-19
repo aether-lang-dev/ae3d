@@ -244,6 +244,17 @@ while i < gltf.primitive_count(scene) { engine.add_model(e, gltf.primitive(scene
 gltf.play(scene, "Walk", engine.animations(e) as *Registry, true)
 ```
 
+Use `gltf.instantiate(scene)` for another instance of the same loaded asset.
+A fresh instance starts at the file's rest pose even if the source is playing
+an animation. Each instance owns its nodes, skeletons, morph state and
+springs. Immutable meshes and file clips stay shared until the last owner
+releases them. Runtime additions such as extra clips stay on the scene that
+received them. Destroy each standalone scene with `gltf.scene_destroy` in
+either order. Call `gltf.load` again to read changes on disk.
+
+For an engine object, `figure.from_scene(e, name, scene)` creates and owns
+its own instance. The caller still owns the source scene.
+
 Every node is a model placed by its TRS (or its matrix, decomposed) and
 parented as the tree says; every mesh primitive is a model of its own, with
 position, normal, texture coordinate, joints and weights; a material's base
