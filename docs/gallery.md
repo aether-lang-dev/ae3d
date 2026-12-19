@@ -21,8 +21,10 @@ Pause with **P** and switch bloom with **B** to see how far the lettering
 lights the surrounding pixels. **V** toggles floor reflections. The scene
 uses local rays where available and screen-space reflections elsewhere.
 On a ray-capable GPU, press **R** to force screen-space reflections and
-press it again to restore automatic selection. With the train paused,
-tap **N** to advance the train, lamp and camera rail by 1/60 second.
+press it again to restore automatic selection. Press **F** to select
+screen-space reflections and cycle through polished stone, rough stone,
+puddles and a mirror. **H** shows the finish and shadow statistics.
+With the train paused, tap **N** to advance the train, lamp and camera rail by 1/60 second.
 **C** releases the camera for right-mouse and **WASD** flight.
 
 ## Nocturne
