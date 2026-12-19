@@ -135,6 +135,16 @@ new version; a newer file; keys by name both ways; keys bound to actions and
 rebound with the pad's binding kept; a directory that cannot be made.
 
 `examples/options_menu.ae` opens with Escape or `AE3D_OPTIONS_OPEN=1`.
+**Frame cap** starts at the limit the scene requested, including
+`AE3D_FRAME_CAP`. Choose **Unlimited** to remove it or a fixed rate from
+24 to 360 FPS. The existing 30, 60, 90, 120 and 144 FPS preferences
+keep their saved values. Reapplying a cap preserves the next deadline.
+
+**Frame pacing** controls simulation time separately. **Refresh** follows
+the display cadence in a visible FIFO window. **Raw** uses elapsed time.
+**Startup** restores the original choice, including `AE3D_FRAME_PACING`.
+A cap cannot force a slower display to present more frames.
+
 The video page stores a preset, render scale, lamp budgets, shadow mode,
 MSAA, cascade size, anisotropy, indirect light, occlusion, bloom, temporal
 AA, frame cap, upscaling and spatial sharpening. MSAA and cascade size
