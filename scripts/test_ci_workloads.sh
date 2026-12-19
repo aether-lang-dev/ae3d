@@ -107,6 +107,15 @@ check_split() {
         for suite in test_cpucanvas test_camera_roll test_morph test_instance_opacity; do
             grep -Fxq "tests/$suite.ae" "$tmp/whole"
         done
+        if [ "$tier" = leaks ]; then
+            if grep -Fxq tests/test_gl_toolkit_proc.ae "$tmp/whole"; then return 1; fi
+        else
+            grep -Fxq tests/test_gl_toolkit_proc.ae "$tmp/whole"
+        fi
+        for suite in test_weather test_gltf_crowd test_crowd_ecs test_hierarchy; do
+            if grep -Eq '^// ci: opengl|API_GL|^import ae3d[.](gl|offscreen)$' "tests/$suite.ae"; then return 1; fi
+            grep -Fq platform.API_VULKAN "tests/$suite.ae"
+        done
         for suite in test_camera_path test_contact_history test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_world_text; do
             if [ "$AE3D_CI_GPU" = 0 ]; then
                 if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi

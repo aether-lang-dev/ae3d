@@ -41,7 +41,7 @@ for scene in "${scenes[@]}"; do
     fi
     bin="./build/$scene"
     [ -x "$bin" ] || bin="$bin.exe"
-    out="$(VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation AE3D_API=vulkan AE3D_HIDDEN=1 \
+    out="$(VK_LOADER_DEBUG=layer AE3D_VK_VALIDATION=1 AE3D_API=vulkan AE3D_HIDDEN=1 \
            AE3D_FRAMES="$frames" timeout 180 "$bin" 2>&1)"
     status=$?
     printf '%s\n' "$out" > "$log_dir/$scene.log" || exit 1
