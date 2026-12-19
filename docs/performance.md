@@ -324,6 +324,17 @@ zero before startup, when timestamps are unavailable and on OpenGL.
 A zero total hides the strip. The host and GPU can work concurrently,
 so adding their timings does not give frame latency.
 
+The three rows below the strip rank the most expensive individual passes
+in that sample. Each bar shows the pass's share of total GPU time. A
+`lamps` row measures shadow faces, while `maps` measures cascades. Both
+are already included in the shadow total.
+
+To inspect every pass, iterate from zero to `engine.gpu_stage_count() - 1`.
+Use `engine.gpu_stage_name(i)` for the profiler label and
+`engine.gpu_stage_ms(e, i)` for the completed device time. These indices
+exclude the three parent totals. An invalid index returns an empty name
+and zero milliseconds. Match stages by name across engine versions.
+
 | [Vulkan mode](https://docs.vulkan.org/refpages/latest/refpages/source/VkPresentModeKHR.html) | Display behaviour |
 |---|---|
 | FIFO | Queue frames in order for refresh. Always supported. |
