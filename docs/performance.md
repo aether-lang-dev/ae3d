@@ -214,6 +214,35 @@ worst there is the tool's own report every 5 s, which it times as
 `plaza: its report every 5 s`, and `plaza: the frame's simulation less its
 measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
 
+### What happened on the slowest simulation frame?
+
+Use a synchronous CPU section as the trigger. This example skips the first
+60 frames and counts simulation frames that took more than 10 ms.
+
+```sh
+AE3D_PROFILE=1 AE3D_PROFILE_FROM=60 AE3D_PROFILE_PEAK='frame: simulation' \
+  AE3D_PROFILE_BUDGET_US=10000 AE3D_PLAZA=1 AE3D_SCORE=0 AE3D_SEED=3 \
+  AE3D_FIGURES=24 AE3D_TICK=60 AE3D_FRAMES=2400 ./build/plaza_showcase
+```
+
+The `peak watch=` line gives the frame number, budget in nanoseconds and
+number of frames over budget. Each `peak` row gives the time in nanoseconds
+and call count for that same frame. The first frame wins ties. A frame
+number of zero means the watched section never ran during measurement.
+Omit the budget to capture the peak without counting overruns.
+
+Compare these rows with each section's independent `worst` in the regular
+report. Nested sections and concurrent jobs overlap, so adding them can
+double count time. GPU results arrive later and appear only if they match
+the selected frame and have arrived before the report.
+
+In code, call `profiler.watch_peak(id, budget_ns)` before measuring. Read
+`peak_frame()`, `peak_ns(id)`, `peak_calls(id)` and `over_budget()` from
+the profiler. Resetting the measurements keeps the watch and clears the
+snapshot. Use `watch_peak(-1, 0)` to disable it.
+
+### Replaying Plaza
+
 To watch the Plaza street scene, run `AE3D_PLAZA=1 ./build/plaza_showcase`.
 An interactive street tour skips the motion scorecard by default. Hidden
 runs, frame limits, the lab scene and explicit score diagnostics such as
@@ -223,7 +252,8 @@ without collecting scores. Hashes, camera movement and foot markers still
 work with scoring disabled.
 
 Run `python3 scripts/bench_plaza.py before after --viewer --stances` with
-two release executables. For seeds 1 through 3 it checks the full reports,
+two release executables. Add `--figures 100` to replay a larger crowd on
+both builds. For seeds 1 through 3 it checks the full reports,
 stances and state hashes, then replays the second executable with scoring
 off and compares every hash again. The viewer time covers Plaza's fixed
 update callback only. Use `profile frame: simulation` for the whole simulation.
