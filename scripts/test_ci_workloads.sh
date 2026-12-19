@@ -481,6 +481,23 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
 )
 
+# The motion capture scan may overlap the normal pass only on a
+# headless runner without an isolated timing measurement pending.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks JOBS=3 AE3D_CI_GPU=0 leak_dir="$tmp"
+    leak_one() { echo "$1" >>"$tmp/capture-scans"; }
+    isolated=test_engine_voice
+    start_early_leak test_combat_takes
+    test -z "$early_leak_pid"
+    isolated=""
+    start_early_leak test_combat_takes
+    wait "$early_leak_pid"
+    start_early_leak test_combat_takes
+    test "$(cat "$tmp/capture-scans")" = test_combat_takes
+    rm -f "$tmp/capture-scans"
+)
+
 # A completed sweep releases its slot to the next eligible suite. Keep
 # its failed report and run each suite exactly once, even on re-entry.
 (
