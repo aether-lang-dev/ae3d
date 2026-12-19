@@ -63,7 +63,9 @@ fragment ae_probe_face_frag_out ae_probe_face_fragment(
     constant packed_float3& right = ae_params.right;
     constant packed_float3& up = ae_params.up;
     float2 fc = ae_frag_coord.xy;
-    float3 d = ae3d_shaders_skyprobe_oct_texel_direction(float2(fc.x / 256.0, fc.y / 256.0), 256.0);
+    float2 extent = float2(float(face.get_width()), float(face.get_height()));
+    float side = max(256.0, extent.x);
+    float3 d = ae3d_shaders_skyprobe_oct_texel_direction(float2(fc.x / side, fc.y / side), 256.0);
     float ahead = dot(d, front);
     float across = dot(d, right);
     float above = dot(d, up);

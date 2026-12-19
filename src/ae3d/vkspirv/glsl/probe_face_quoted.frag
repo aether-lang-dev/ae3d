@@ -43,7 +43,9 @@ layout(location = 0) out vec4 FragColor;
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 d = ae3d_shaders_skyprobe_oct_texel_direction(vec2(fc.x / 256.0, fc.y / 256.0), 256.0);
+    vec2 extent = vec2(textureSize(face, 0));
+    float side = max(256.0, extent.x);
+    vec3 d = ae3d_shaders_skyprobe_oct_texel_direction(vec2(fc.x / side, fc.y / side), 256.0);
     float ahead = dot(d, front);
     float across = dot(d, right);
     float above = dot(d, up);
