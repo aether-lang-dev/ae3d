@@ -22,11 +22,11 @@ struct ae_Params {
     float bloom_intensity;
     int dof_on;
     float frame_exposure;
+    int tone_mapper;
     int grade_on;
-    char ae_pad1[4];
     float2 grade_steps;
     float grade_mix;
-    char ae_pad2[12];
+    char ae_pad1[12];
 };
 static_assert(sizeof(ae_Params) == 272, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, haze) == 0, "ae_Params.haze: std140");
@@ -36,7 +36,8 @@ static_assert(__builtin_offsetof(ae_Params, bloom_on) == 224, "ae_Params.bloom_o
 static_assert(__builtin_offsetof(ae_Params, bloom_intensity) == 228, "ae_Params.bloom_intensity: std140");
 static_assert(__builtin_offsetof(ae_Params, dof_on) == 232, "ae_Params.dof_on: std140");
 static_assert(__builtin_offsetof(ae_Params, frame_exposure) == 236, "ae_Params.frame_exposure: std140");
-static_assert(__builtin_offsetof(ae_Params, grade_on) == 240, "ae_Params.grade_on: std140");
+static_assert(__builtin_offsetof(ae_Params, tone_mapper) == 240, "ae_Params.tone_mapper: std140");
+static_assert(__builtin_offsetof(ae_Params, grade_on) == 244, "ae_Params.grade_on: std140");
 static_assert(__builtin_offsetof(ae_Params, grade_steps) == 248, "ae_Params.grade_steps: std140");
 static_assert(__builtin_offsetof(ae_Params, grade_mix) == 256, "ae_Params.grade_mix: std140");
 
@@ -70,6 +71,20 @@ static float ae3d_shaders_composite_haze_noise(float2 p) {
     return mix(mix(ae3d_shaders_composite_haze_hash(i), ae3d_shaders_composite_haze_hash(i + float2(1.0, 0.0)), f.x), mix(ae3d_shaders_composite_haze_hash(i + float2(0.0, 1.0)), ae3d_shaders_composite_haze_hash(i + float2(1.0, 1.0)), f.x), f.y);
 }
 
+static float3 ae3d_shaders_composite_pbr_neutral(float3 x) {
+    float3 c = max(x, float3(0.0));
+    float low = min(c.x, min(c.y, c.z));
+    float pedestal = low < 0.08 ? low - 6.25 * low * low : 0.04;
+    float3 base = c - float3(pedestal);
+    float peak = max(base.x, max(base.y, base.z));
+    if (peak <= 0.76) {
+        return base;
+    }
+    float target = 1.0 - 0.0576 / (peak - 0.52);
+    float white = 1.0 - 1.0 / (1.0 + 0.15 * (peak - target));
+    return mix(base * (target / peak), float3(target), white);
+}
+
 static float3 ae3d_shaders_composite_aces(float3 x) {
     return clamp(x * (x * 2.51 + float3(0.03)) / (x * (x * 2.43 + float3(0.59)) + float3(0.14)), float3(0.0), float3(1.0));
 }
@@ -96,6 +111,7 @@ fragment ae_composite_frag_out ae_composite_fragment(
     constant float& bloom_intensity = ae_params.bloom_intensity;
     constant int& dof_on = ae_params.dof_on;
     constant float& frame_exposure = ae_params.frame_exposure;
+    constant int& tone_mapper = ae_params.tone_mapper;
     constant int& grade_on = ae_params.grade_on;
     constant float2& grade_steps = ae_params.grade_steps;
     constant float& grade_mix = ae_params.grade_mix;
@@ -147,7 +163,8 @@ fragment ae_composite_frag_out ae_composite_fragment(
         float4 focused = dof.sample(ae_smp_dof, at);
         radiance = radiance + (focused.rgb - screen.sample(ae_smp_screen, at).rgb) * focused.w;
     }
-    float3 shown = ae3d_shaders_composite_aces(radiance * frame_exposure);
+    float3 exposed = radiance * frame_exposure;
+    float3 shown = tone_mapper == 1 ? ae3d_shaders_composite_pbr_neutral(exposed) : ae3d_shaders_composite_aces(exposed);
     shown = float3(ae3d_shaders_composite_srgb_encode(shown.x), ae3d_shaders_composite_srgb_encode(shown.y), ae3d_shaders_composite_srgb_encode(shown.z));
     if (grade_on != 0) {
         float3 graded = grade_a.sample(ae_smp_grade_a, (shown * ((grade_steps.x - 1.0) / grade_steps.x) + float3(0.5 / grade_steps.x))).rgb;

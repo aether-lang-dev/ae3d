@@ -14,6 +14,7 @@ layout(std140, set = 0, binding = 0) uniform Params {
     float bloom_intensity;
     int dof_on;
     float frame_exposure;
+    int tone_mapper;
     int grade_on;
     vec2 grade_steps;
     float grade_mix;
@@ -43,6 +44,20 @@ float ae3d_shaders_composite_haze_noise(vec2 p) {
     vec2 f0 = fract(p);
     vec2 f = f0 * f0 * (vec2(3.0) - f0 * 2.0);
     return mix(mix(ae3d_shaders_composite_haze_hash(i), ae3d_shaders_composite_haze_hash(i + vec2(1.0, 0.0)), f.x), mix(ae3d_shaders_composite_haze_hash(i + vec2(0.0, 1.0)), ae3d_shaders_composite_haze_hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+vec3 ae3d_shaders_composite_pbr_neutral(vec3 x) {
+    vec3 c = max(x, vec3(0.0));
+    float low = min(c.x, min(c.y, c.z));
+    float pedestal = low < 0.08 ? low - 6.25 * low * low : 0.04;
+    vec3 base = c - vec3(pedestal);
+    float peak = max(base.x, max(base.y, base.z));
+    if (peak <= 0.76) {
+        return base;
+    }
+    float target = 1.0 - 0.0576 / (peak - 0.52);
+    float white = 1.0 - 1.0 / (1.0 + 0.15 * (peak - target));
+    return mix(base * (target / peak), vec3(target), white);
 }
 
 vec3 ae3d_shaders_composite_aces(vec3 x) {
@@ -105,7 +120,8 @@ void main() {
         vec4 focused = texture(dof, at);
         radiance = radiance + (focused.rgb - texture(screen, at).rgb) * focused.w;
     }
-    vec3 shown = ae3d_shaders_composite_aces(radiance * frame_exposure);
+    vec3 exposed = radiance * frame_exposure;
+    vec3 shown = tone_mapper == 1 ? ae3d_shaders_composite_pbr_neutral(exposed) : ae3d_shaders_composite_aces(exposed);
     shown = vec3(ae3d_shaders_composite_srgb_encode(shown.x), ae3d_shaders_composite_srgb_encode(shown.y), ae3d_shaders_composite_srgb_encode(shown.z));
     if (grade_on != 0) {
         vec3 graded = texture(grade_a, shown * ((grade_steps.x - 1.0) / grade_steps.x) + vec3(0.5 / grade_steps.x)).rgb;

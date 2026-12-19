@@ -1687,6 +1687,26 @@ is for the fog pass alone.
 `AE3D_VFOG=n` turns it on in any program at n thousandths a metre, which is
 handy for looking at a scene in fog without changing its code.
 
+### Tone mapping
+
+The default ACES fit maps each channel independently. To compare bright
+paint and metal under the same lights, switch to
+[Khronos PBR Neutral](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/README.md#pbr-neutral-specification).
+It subtracts a small neutral offset, scales all three channels together
+when highlights compress, and brings intense reflections toward white.
+
+```aether
+engine.set_tone_mapper(e, engine.TONE_PBR_NEUTRAL)
+curve = engine.tone_mapper(e)
+engine.set_tone_mapper(e, engine.TONE_ACES)
+```
+
+The switch is a uniform in the existing composite pass. It acts on exposed
+linear light before sRGB encoding and colour grading. Raw capture channels
+bypass it. No extra render target or shader rebuild is needed.
+The scene light stays the same between previews, including the light from
+world labels and the sky. The screen HUD is drawn after this transform.
+
 ### Colour grading
 
 A grade is the art-directed look of a frame: warm at dawn, cold at night, a
@@ -1719,7 +1739,7 @@ image tool, and cut the strip back out. On both renderers (#1118):
   `engine.free_grade` lets one go.
 
 The table is a 3D texture read trilinearly in the composite. The lookup
-happens on the colour the pixel shows: after the exposure, ACES and the sRGB
+happens on the colour the pixel shows: after exposure, tone mapping and sRGB
 encoding, and before the grain, FXAA, and the program's own after-tone-map
 pass. A grade authored on a screenshot therefore applies exactly as
 authored. Colour c is looked up at c·(n−1)/n + 0.5/n, so 0 and 1 land on the
