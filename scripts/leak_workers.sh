@@ -15,6 +15,9 @@ leak_one() {   # leak_one <name>
 early_leak_pid=""
 early_leak_name=""
 start_early_leak() {
+    # A ready suite may run before the compiler pool drains. Leave the
+    # machine clear for any pending isolated measurement.
+    [ -z "${isolated:-}" ] || return 0
     [ "$TIER" = leaks ] && [ "$JOBS" -gt 1 ] && [ "${AE3D_CI_GPU:-1}" = 0 ] || return 0
     [ -n "${leak_dir:-}" ] && [ -z "$early_leak_pid" ] || return 0
     case "$1" in

@@ -1180,7 +1180,7 @@ SUITES_BUILT="$SUITES"
 if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
     # One classification for scheduling, worker flags and the cost report.
     # Keep both partitions stable. Execution still follows SUITES.
-    routes="$(awk -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES $smoke_targets)" || fail "classifying suites"
+    routes="$(awk -v host="$(uname -s)" -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk $SUITES $smoke_targets)" || fail "classifying suites"
     source_only=""
     against_lib=""
     AE3D_CI_ROUTES=" "

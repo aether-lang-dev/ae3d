@@ -7,6 +7,7 @@
 build_pid=""
 run_order="$SUITES"
 deferred=""
+isolated=""
 if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     prepare_builds
     pool_started=$SECONDS
@@ -23,6 +24,9 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     timed="$(grep -lE '^// ci: ((engine|consumer)-)?optimised|platform[.]time[(]|monotonic[(]|os[.]time[(]' $SUITES_BUILT </dev/null || true)"
     for suite in $SUITES_BUILT; do
         case "$suite" in
+            # The half-million-entity budget measures elapsed time. Run
+            # it after compilation and before starting any heap scan.
+            */test_horde_scale.ae) isolated="$isolated $suite" ;;
             # Start the long leak sweep as soon as the compiler pool
             # drains. On job 155078973662 it began 70 s later and was
             # the last worker running for another seven minutes.
@@ -66,4 +70,6 @@ if [ -n "$build_pid" ]; then
 fi
 engine_library_said
 unset SUITE_CFLAGS AE3D_CI_LIB_DIR
+for source in $isolated; do run_built_suite "$source"; done
+isolated=""
 for source in $deferred; do run_built_suite "$source"; done

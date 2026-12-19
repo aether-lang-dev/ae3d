@@ -17,7 +17,7 @@ cleanup() {
     fi
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
-    rm -f "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    rm -f "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
     if [ -d "$tmp/stream/build" ]; then rmdir "$tmp/stream/build" "$tmp/stream"; fi
     rm -f "$tmp/test_stream.out"
     rm -f "$tmp/test_determinism.out" "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
@@ -315,8 +315,10 @@ grep -Fxq "tests/test_knockdowns.ae library 1" "$tmp/whole"
 grep -Fxq "tests/test_collision_filter.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_handover.ae library 2" "$tmp/whole"
 grep -Fxq "tests/test_ik_constraints.ae library 2" "$tmp/whole"
-# The horde's tight per-entity phase loop depends on inlining.
-grep -Fxq "tests/test_horde_scale.ae optimised 1" "$tmp/whole"
+# The horde advances all phases in one engine call.
+grep -Fxq "tests/test_horde_scale.ae library 2" "$tmp/whole"
+awk -v host=Darwin -f scripts/suite_routes.awk tests/test_horde_scale.ae |
+    grep -Fxq "tests/test_horde_scale.ae optimised 1"
 grep -l '^// ci: consumer-optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 == 2 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
@@ -351,10 +353,10 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     JOBS=2
     BUILD_DIR="$tmp"
     echo '// ci: engine-optimised' >"$tmp/tests/heavy.ae"
-    touch "$tmp/tests/test_knockdowns.ae" "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
+    touch "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
     echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
     SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/test_late.ae $tmp/tests/first.ae"
-    SUITES_BUILT="$SUITES $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae"
+    SUITES_BUILT="$SUITES $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae $tmp/tests/test_horde_scale.ae"
     prepare_builds() { :; }
     build_costs() { :; }
     engine_library_said() { :; }
@@ -369,6 +371,8 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     run_built_suite() {
         case "$1" in
+            */test_horde_scale.ae) test -s "$tmp/pool-time" && test -n "$isolated" ;;
+            */test_knockdowns.ae) test -z "$isolated" ;;
             */test_time.ae|*/test_early.ae|*/heavy.ae) test -s "$tmp/pool-time" ;;
             */test_late.ae) test -f "$tmp/ready" ;;
             *) test -s "$tmp/first.status" ;;
@@ -376,7 +380,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
         echo "${1##*/}" >>"$tmp/ran"
     }
     . scripts/run_built_suites.sh
-    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_knockdowns.ae test_time.ae test_early.ae heavy.ae)"
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_late.ae test_horde_scale.ae test_knockdowns.ae test_time.ae test_early.ae heavy.ae)"
 )
 
 # A single worker, a normal tier or a windowed run keeps the serial path.
@@ -390,6 +394,8 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     AE3D_CI_GPU=0
     start_early_leak test_knockdowns
     JOBS=3
+    isolated=test_horde_scale start_early_leak test_knockdowns
+    test -z "$early_leak_pid"
     AE3D_CI_GPU=1 start_early_leak test_knockdowns
     TIER=suites start_early_leak test_knockdowns
     leak_dir="" start_early_leak test_knockdowns

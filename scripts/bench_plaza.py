@@ -1,10 +1,10 @@
-"""Compare two plaza builds over 7,200 ticks, including each walker's reports."""
+"""Check exact Plaza replay, or compare motion over 30 paired seeds."""
 import argparse
 import math
 import os
 from pathlib import Path
 import re
-from statistics import mean
+from statistics import mean, stdev
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,24 +51,85 @@ def run(path, seed, stances=False):
     return readings(out.stdout, stances)
 
 
+# Each report is cumulative. Compare the last one from each seed, never
+# the sum of its eight samples. Lower is better for these defect measures.
+METRICS = {
+    "backward knees (s)": "knees backwards",
+    "splay (s)": "legs splayed",
+    "overlap (s)": "figures inside each other",
+    "ground penetration (s)": "sunk in the ground",
+    "car penetration (s)": "in the car",
+    "head spin (s)": "heads spinning",
+    "walk-through (s)": "bodies walked through",
+    "skating (cm/walker-s)": "toes skating",
+    "walking flickers": "legs flickering",
+    "worst slide (mm)": "a toe skating",
+    "worst penetration (mm)": "a sole",
+    "worst flicker (rad)": "a leg flickering",
+}
+PAIRS = 30
+
+
+def score(lines):
+    scorecard, meters = (next(line for line in reversed(lines) if line.startswith(prefix))
+                         for prefix in ("plaza scorecard ", "plaza meters "))
+    if scorecard.split()[2] != meters.split()[2]:
+        raise ValueError("scorecard and motion readings end at different times")
+    result = {}
+    for name, label in METRICS.items():
+        values = re.findall(r"\b" + re.escape(label) + r" (\S+)", scorecard + " " + meters)
+        if len(values) != 1:
+            raise ValueError(f"expected one reading for {name}")
+        value = float(values[0])
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid {name} reading")
+        result[name] = value
+    return result
+
+
+def summarize(pairs):
+    if len(pairs) != PAIRS:
+        raise ValueError("expected all 30 paired seeds")
+    yield "Per-seed means and paired changes (after minus before). SD is across seeds."
+    yield f"{'Measure':26} {'Before':>10} {'After':>10} {'Change':>10} {'SD':>10} {'Better/same/worse':>18}"
+    for name in METRICS:
+        before, after = zip(*((a[name], b[name]) for a, b in pairs))
+        delta = [b - a for a, b in zip(before, after)]
+        counts = f"{sum(d < 0 for d in delta)}/{delta.count(0)}/{sum(d > 0 for d in delta)}"
+        yield (f"{name:26} {mean(before):10.5g} {mean(after):10.5g} "
+               f"{mean(delta):+10.5g} {stdev(delta):10.5g} {counts:>18}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--stances", action="store_true",
                         help="compare every logged stance, including sole clearance")
+    parser.add_argument("--scorecard", action="store_true",
+                        help="compare motion changes across seeds 1 to 30 instead of requiring exact replay")
     args = parser.parse_args()
+    if args.scorecard and args.stances:
+        parser.error("--stances is an exact replay check")
     builds = [args.before.resolve(strict=True), args.after.resolve(strict=True)]
     times = [[], []]
-    for seed in SEEDS:
+    pairs = []
+    for seed in (range(1, PAIRS + 1) if args.scorecard else SEEDS):
         samples = {}
         for index in ((0, 1) if seed % 2 else (1, 0)):
             samples[index], cost = run(builds[index], seed, args.stances)
             times[index].append(cost)
+        if args.scorecard:
+            pairs.append((score(samples[0]), score(samples[1])))
+            print(f"seed {seed}/{PAIRS} recorded", flush=True)
+            continue
         for a, b in zip(samples[0], samples[1], strict=True):
             if a != b:
                 raise ValueError(f"seed {seed} changed\n{a}\n{b}")
         print(f"seed {seed} matched, measures {times[0][-1]:.4f} -> {times[1][-1]:.4f} ms", flush=True)
+    if args.scorecard:
+        print("\n".join(summarize(pairs)))
+        return
     print(f"three-seed mean {mean(times[0]):.4f} -> {mean(times[1]):.4f} ms")
 
 
