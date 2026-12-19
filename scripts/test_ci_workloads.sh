@@ -378,10 +378,10 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     echo "    t0 = platform.time()" >"$tmp/tests/test_engine_voice.ae"
     touch "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
     echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
-    SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/test_late.ae $tmp/tests/first.ae"
+    SUITES="$tmp/tests/test_engine_voice.ae $tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/test_late.ae $tmp/tests/first.ae"
     cp "$tmp/tests/heavy.ae" "$tmp/tests/test_jump.ae"
     cat "$tmp/tests/heavy.ae" "$tmp/tests/test_early.ae" >"$tmp/tests/test_crawl.ae"
-    SUITES_BUILT="$SUITES $tmp/tests/test_jump.ae $tmp/tests/test_crawl.ae $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae $tmp/tests/test_engine_voice.ae $tmp/tests/test_horde_scale.ae"
+    SUITES_BUILT="$SUITES $tmp/tests/test_jump.ae $tmp/tests/test_crawl.ae $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae $tmp/tests/test_horde_scale.ae"
     prepare_builds() { :; }
     build_costs() { :; }
     engine_library_said() { :; }
@@ -398,7 +398,15 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     run_built_suite() {
         case "$1" in
-            */test_engine_voice.ae|*/test_horde_scale.ae) test -s "$tmp/pool-time" && test -n "$isolated" ;;
+            */test_engine_voice.ae)
+                test -s "$tmp/pool-time" && test -n "$isolated"
+                test ! -e "$tmp/voice-ran"
+                touch "$tmp/voice-ran"
+                return ;;
+            */test_horde_scale.ae)
+                test -s "$tmp/pool-time" && test -n "$isolated"
+                test -e "$tmp/voice-ran"
+                rm "$tmp/voice-ran" ;;
             */test_knockdowns.ae) test -z "$isolated" ;;
             */test_time.ae|*/test_early.ae|*/test_crawl.ae|*/heavy.ae) test -s "$tmp/pool-time" ;;
             */test_jump.ae) test ! -e "$tmp/pool-time" ;;
@@ -408,7 +416,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
         echo "${1##*/}" >>"$tmp/ran"
     }
     . scripts/run_built_suites.sh
-    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_jump.ae test_late.ae test_engine_voice.ae test_horde_scale.ae test_knockdowns.ae test_time.ae test_early.ae test_crawl.ae heavy.ae)"
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_jump.ae test_late.ae test_horde_scale.ae test_knockdowns.ae test_time.ae test_early.ae test_crawl.ae heavy.ae)"
 )
 
 # A single worker, a normal tier or a windowed run keeps the serial path.
