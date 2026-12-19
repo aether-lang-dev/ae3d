@@ -15,20 +15,25 @@ leak_one() {   # leak_one <name>
     return "$rc"
 }
 
-# Independent, headless sweeps, one per shard. Balance and knockdowns
+# Independent, headless sweeps, one at a time per shard. Balance and knockdowns
 # gate simulated motion, never elapsed time. On macos-3 (50247789146)
 # balance took 215 s plus 428 s under leaks. On macos-2 the sky shader
 # took 68 s plus 291 s. Its validators need a separate scratch directory.
 early_leak_pid=""
 early_leak_name=""
+finished_early_leaks=""
 start_early_leak() {
     # A ready suite may run before the compiler pool drains. Leave the
     # machine clear for any pending isolated measurement.
     [ -z "${isolated:-}" ] || return 0
     [ "$TIER" = leaks ] && [ "$JOBS" -gt 1 ] && [ "${AE3D_CI_GPU:-1}" = 0 ] || return 0
-    [ -n "${leak_dir:-}" ] && [ -z "$early_leak_pid" ] || return 0
+    [ -n "${leak_dir:-}" ] || return 0
+    case " $finished_early_leaks $early_leak_name " in *" $1 "*) return 0 ;; esac
+    if [ -n "$early_leak_pid" ] && kill -0 "$early_leak_pid" 2>/dev/null; then
+        return 0
+    fi
     case "$1" in
-        test_knockdowns|test_balance) ;;
+        test_knockdowns|test_balance|test_turn_spot) ;;
         test_determinism)
             # Only the suite may publish a trail. Keep the serial path
             # when the caller supplies a shared destination explicitly.
@@ -47,6 +52,12 @@ start_early_leak() {
             ;;
         *) return 0 ;;
     esac
+    # Reuse the slot only once the previous sweep has exited. The final
+    # ordered pass still judges its report, including failures.
+    if [ -n "$early_leak_pid" ]; then
+        wait "$early_leak_pid" || true
+        finished_early_leaks="$finished_early_leaks $early_leak_name"
+    fi
     early_leak_name=$1
     (
         if [ "$1" = test_gpu_sky ]; then export TMPDIR="$leak_dir/sky"; fi
@@ -68,7 +79,8 @@ run_leak_pool() {
         return
     fi
     for target in "$@"; do
-        if [ "$target" != "$early_leak_name" ]; then remaining="$remaining $target"; fi
+        case " $finished_early_leaks $early_leak_name " in *" $target "*) continue ;; esac
+        remaining="$remaining $target"
     done
     if kill -0 "$early_leak_pid" 2>/dev/null; then
         # Queue the active sweep first. Once it exits, xargs assigns its

@@ -29,7 +29,7 @@ cleanup() {
     rm -f "$tmp/test_stream.out"
     rm -f "$tmp/test_determinism.out" "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
     if [ -d "$tmp/sky" ]; then rmdir "$tmp/sky"; fi
-    rm -f "$tmp/early-results" "$tmp/test_knockdowns.out"
+    rm -f "$tmp/reused" "$tmp/balance-report" "$tmp/early-results" "$tmp/test_knockdowns.out"
     rm -f "$tmp/clean.out" "$tmp/finding.out" "$tmp/partial.out" "$tmp/absent.out"
     rm -f "$tmp/retry.out" "$tmp/retry.out.first" "$tmp/missing.out"
     rm -f "$tmp/.github/aether-version" "$tmp/.github/workflows/ci.yml"
@@ -445,6 +445,8 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     start_early_leak test_knockdowns
     test -n "$early_leak_pid"
     start_early_leak test_knockdowns
+    start_early_leak test_balance
+    test "$early_leak_name" = test_knockdowns
     run_leak_pool test_a test_knockdowns test_b
     # The same failed worker has now exited. Its report still counts.
     run_leak_pool test_a test_knockdowns test_b
@@ -453,6 +455,32 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     read_leak_report test_knockdowns
     test "$report" = "1 leak for 80 total leaked bytes"
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
+)
+
+# A completed sweep releases its slot to the next eligible suite. Keep
+# its failed report and run each suite exactly once, even on re-entry.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks JOBS=3 AE3D_CI_GPU=0 leak_dir="$tmp"
+    leak_one() {
+        echo "$1" >>"$tmp/reused"
+        if [ "$1" = test_balance ]; then
+            echo "1 leak for 64 total leaked bytes" >"$tmp/balance-report"
+            return 1
+        fi
+    }
+    in_pool() {
+        shift
+        for target in "$@"; do leak_one "$target"; done
+    }
+    start_early_leak test_balance
+    wait "$early_leak_pid" || true
+    start_early_leak test_turn_spot
+    wait "$early_leak_pid"
+    start_early_leak test_balance
+    run_leak_pool test_balance test_other test_turn_spot
+    test "$(cat "$tmp/reused")" = "$(printf '%s\n' test_balance test_turn_spot test_other)"
+    test "$(cat "$tmp/balance-report")" = "1 leak for 64 total leaked bytes"
 )
 
 # Exercise the real two-slot pool. A must remain busy until B proves
