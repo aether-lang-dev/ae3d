@@ -50,8 +50,11 @@ def exercise(sock, settings):
         # Start at Quality. Traverse the scrolling panel with the keyboard.
         names = ("ray_reflections", "ssr", "fog", "reflection_lamps",
                  "gi_interval", "exposure", "bloom_strength")
-        for row in range(1, 24):
+        for row in range(1, 25):
             key(264)  # Down
+            if row == 12:
+                for _ in range(13):
+                    key(262)  # Startup to 144 FPS in the ordered choices
             if row >= 17:
                 key(262)  # Right
         key(256)  # Escape
@@ -60,7 +63,9 @@ def exercise(sock, settings):
         for name in names:
             if saved["video." + name] != 1:
                 raise RuntimeError(f"{name} did not persist")
-        print("All seven lighting options persisted")
+        if saved["video.fps"] != 5 or saved["video.pacing"] != 1:
+            raise RuntimeError("144 FPS or refresh pacing did not persist")
+        print("All seven lighting options, 144 FPS and refresh pacing persisted")
         call("quit")
 
 

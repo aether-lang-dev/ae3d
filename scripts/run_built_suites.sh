@@ -23,7 +23,12 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     # Ten short, simulated-time physics checks cost 26/27/28 s after
     # compilation on the Intel shards (50427941432). Let them use the
     # ready queue, but keep a clock reader deferred even if it is listed.
+    # In run 50495838535, settle and the two walk_round suites ran for
+    # 66 s after the Mac compiler pool drained. These also use fixed steps.
     clocks="$(grep -lE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]' $SUITES_BUILT </dev/null || true)"
+    # Limit this extra safeguard to the named simulations. Other suites
+    # use monotonic time for diagnostics during the build, not assertions.
+    monotonic="$(grep -lE 'now_monotonic_ns[(]' $SUITES_BUILT </dev/null || true)"
     heavy="$(grep -lE '^// ci: ((engine|consumer)-)?optimised' $SUITES_BUILT </dev/null || true)"
     for suite in $SUITES_BUILT; do
         case "$suite" in
@@ -42,8 +47,14 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
                 case "$suite" in
                     */test_car_over_body.ae|*/test_crawl.ae|*/test_deaths.ae|*/test_falls.ae|\
                     */test_feet_edges.ae|*/test_get_up_pair.ae|*/test_jump.ae|*/test_ledges.ae|\
-                    */test_character_walls.ae|*/test_fall_heap.ae)
-                        run_order="$run_order $suite"; continue ;;
+                    */test_character_walls.ae|*/test_fall_heap.ae|\
+                    */test_settle.ae|*/test_walk_round_body.ae|*/test_walk_round_car.ae|\
+                    */test_struck_walker.ae|*/test_limp_stance.ae|*/test_trip_kerb_character.ae|*/test_writhe.ae)
+                        case " ${monotonic//$'\n'/ } " in
+                            *" $suite "*) deferred="$deferred $suite" ;;
+                            *) run_order="$run_order $suite" ;;
+                        esac
+                        continue ;;
                 esac
                 case " ${heavy//$'\n'/ } " in
                     *" $suite "*) deferred="$deferred $suite" ;;
