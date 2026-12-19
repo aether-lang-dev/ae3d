@@ -126,6 +126,9 @@ check_split() {
             grep -Fxq tests/test_net_anim.ae "$tmp/part"
         fi
         case "$tier:$k/$n" in
+            leaks:0/4)
+                grep -Fxq tests/test_gpu_ssao.ae "$tmp/part"
+                if grep -Eq '/test_(horde_scale|engine_voice)[.]ae$' "$tmp/part"; then exit 1; fi ;;
             leaks:1/4)
                 for name in test_gpu_sky test_crumple test_deaths test_knockdowns test_stream; do
                     grep -Fxq "tests/$name.ae" "$tmp/part"
