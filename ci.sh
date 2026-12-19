@@ -238,6 +238,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
     for suite in tests/test_*.ae; do
         name=${suite##*/}
         name=${name%.ae}
+        # The Mac-only leak matrix would build and scan a compile-time
+        # SKIP. In 26 runs through 50502715981 the scan alone took a
+        # median 4 s. The Linux suite still resolves both EGL commands.
+        if [ "$TIER" = leaks ] && [ "$name" = test_gl_toolkit_proc ]; then continue; fi
         if [ "$TIER" = platform ]; then
             case "$platform" in *" $name "*) ;; *) continue ;; esac
         fi
@@ -1288,7 +1292,7 @@ for name in $(validation_targets "$SUITES"); do
     # (Exported in the command's own subshell: a variable's words are no
     # assignments where a command begins.)
     output="$(export $SYNC_VALIDATION
-              AE3D_BACKENDS="$layer_backends" VK_LOADER_DEBUG=layer VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+              AE3D_BACKENDS="$layer_backends" VK_LOADER_DEBUG=layer AE3D_VK_VALIDATION=1 \
               AE3D_FRAMES="$FRAMES" bounded "$RUN_LIMIT" ./build/"$name" 2>&1)"
     layered_status=$?
     if [ "$layered_status" -eq 0 ] && ! grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' <<< "$output" >/dev/null; then

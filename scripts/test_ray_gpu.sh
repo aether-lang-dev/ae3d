@@ -11,7 +11,7 @@ export AE3D_BACKENDS=both
 mkdir -p build/ray-gate
 . scripts/validation_layer.sh
 if [ "${AE3D_VALIDATE_SYNC:-0}" = 1 ]; then
-    export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+    export AE3D_VK_VALIDATION=1 VK_LOADER_DEBUG=layer
     export $SYNC_VALIDATION
 fi
 
@@ -25,6 +25,11 @@ check_frame() {
        [ -n "$(validation_messages < "$log")" ]; then
         cat "$log"
         return 1
+    fi
+    if [ "${AE3D_VALIDATE_SYNC:-0}" = 1 ] &&
+       ! grep -Fq 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "$log"; then
+        echo "$suite ($mode): validation layer missing" >&2
+        exit 1
     fi
     tail -1 "$log"
 }
