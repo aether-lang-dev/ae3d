@@ -181,16 +181,34 @@ Silver and copper use the linear equivalents of the sRGB values in
 * **Exposure** adds stops to the scene value. **Bloom strength** scales
   the authored intensity while bloom is enabled. Choose **Scene** to
   restore either value independently.
+* **Bloom threshold** sets the brightness at which light starts feeding
+  bloom. Lower it to include dimmer reflections. **FXAA** toggles the
+  final edge filter independently of temporal AA and MSAA.
+* **Tone mapping** selects the ACES fit or Khronos PBR Neutral. In
+  Meridian, pause with **P** and press **T** to preview the other curve
+  without saving it. Opening the menu ends the preview.
+* **Exposure metering** keeps the authored behaviour with **Scene**.
+  **Fixed** disables adaptation. **Average** follows the whole frame.
+  On Vulkan, **Center** gives the middle more weight and **Spot** meters
+  a central disc with a radius of 8% of frame height. OpenGL uses the
+  whole frame for all three adaptive modes. Reset restores the scene's
+  original metering position and radius.
 
 To check a local build, run `python scripts/check_meridian.py build/atrium`
 from the repository root, substituting the path to your executable. The
 check opens a hidden window with temporary settings, drives the panel
 through the loopback channel and verifies motion, pause, grade, GPU
-overlay visibility and the seven saved lighting choices.
+overlay visibility, tone mapping and saved lighting and pacing choices.
+
+On a Vulkan GPU with timestamps, add `--benchmark` to compare ACES and
+PBR Neutral at 1920?1080. The camera stays still while the script takes
+250 samples per curve, alternating the order between blocks. It reports
+median and 95th percentile GPU times for the composite and all post
+processing. Use the same hardware and graphics settings for comparisons.
 
 For a spatial comparison, choose 75% render scale, then alternate
 Bilinear and Spatial. Sharpening applies only to Spatial. On a Vulkan
-build with Streamline, select DLSS Performance, Balanced, Quality or
+build with Streamline, select DLSS Ultra Performance, Performance, Balanced, Quality or
 DLAA and restart to load the runtime. Once loaded you can switch
 between modes live. The status shows the active scale and whether DLSS
 is inactive. A saved preference can outlive a GPU or driver change.

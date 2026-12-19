@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import statistics
 from pathlib import Path
 import socket
 import subprocess
@@ -9,7 +10,36 @@ import tempfile
 import time
 
 
-def exercise(sock, settings):
+def benchmark_curves(call, key):
+    """Measure the same held view in alternating order, after GPU queries settle."""
+    samples = [[], []]
+    active = 0
+    for block in range(10):
+        for mode in (block % 2, 1 - block % 2):
+            if active != mode:
+                key(ord("T"))
+                active = mode
+            call("frame.step", count=12)
+            for _ in range(25):
+                call("frame.step", count=3)
+                stats = call("frame.stats")
+                if not stats.get("stages_ms", {}).get("composite", 0) > 0:
+                    raise RuntimeError("curve benchmark requires Vulkan GPU timestamps")
+                samples[mode].append(stats)
+    print(f"{stats['device']} at {stats['width']}x{stats['height']}, GPU milliseconds")
+    for curve, rows in zip(("ACES", "PBR Neutral"), samples):
+        for name, values in (
+            ("composite", [r["stages_ms"]["composite"] for r in rows]),
+            ("post", [r["post_ms"] for r in rows]),
+        ):
+            median = statistics.median(values)
+            p95 = statistics.quantiles(values, n=20, method="inclusive")[18]
+            print(f"{curve} {name} ({len(rows)} samples) median {median:.6f}, p95 {p95:.6f}")
+    if active:
+        key(ord("T"))
+
+
+def exercise(sock, settings, benchmark=False):
     with sock.makefile("rb") as replies:
         def call(op, **args):
             packet = json.dumps(dict(id=1, op=op, **args))
@@ -72,6 +102,15 @@ def exercise(sock, settings):
         print(f"Smallest finish change {min(finishes):.2%}, largest roughness change {max(roughness):.2%}")
         if min(finishes) < 0.005 or max(roughness) < 0.01:
             raise RuntimeError("material controls did not change the held view")
+        tone = changed(ord("T"))
+        restored = changed(ord("T"))
+        print(f"Changed pixels switching curves {tone:.2%}, switching back {restored:.2%}")
+        if min(tone, restored) < 0.02:
+            raise RuntimeError("tone mapping did not change the held scene in both directions")
+        if benchmark:
+            benchmark_curves(call, key)
+            if held != call("camera.get"):
+                raise RuntimeError("the camera moved during the benchmark")
         key(291)  # F2
         grade = changed(ord("G"))
         timings = changed(292)  # F3
@@ -82,13 +121,19 @@ def exercise(sock, settings):
         # Start at Quality. Traverse the scrolling panel with the keyboard.
         names = ("ray_reflections", "ssr", "fog", "reflection_lamps",
                  "gi_interval", "exposure", "bloom_strength")
-        for row in range(1, 25):
+        for row in range(1, 29):
             key(264)  # Down
             if row == 12:
                 for _ in range(13):
                     key(262)  # Startup to 144 FPS in the ordered choices
             if row >= 17:
                 key(262)  # Right
+            if row == 25:
+                key(262)  # ACES to PBR Neutral
+            if row == 28:
+                for _ in range(3):
+                    key(262)  # Fixed to Spot
+                call("frame.step", count=30)
         key(256)  # Escape
         call("frame.step", count=2)
         saved = json.loads(settings.read_bytes())["settings"]
@@ -97,11 +142,15 @@ def exercise(sock, settings):
                 raise RuntimeError(f"{name} did not persist")
         if saved["video.fps"] != 5 or saved["video.pacing"] != 1:
             raise RuntimeError("144 FPS or refresh pacing did not persist")
-        print("All seven lighting options, 144 FPS and refresh pacing persisted")
+        if saved["video.tone_mapper"] != 2:
+            raise RuntimeError("PBR Neutral did not persist")
+        if (saved["video.bloom_threshold"], saved["video.fxaa"], saved["video.metering"]) != (1, 1, 4):
+            raise RuntimeError("bloom threshold, FXAA or spot exposure did not persist")
+        print("Bloom threshold, FXAA, spot exposure, PBR Neutral, all seven lighting options, 144 FPS and refresh pacing persisted")
         call("quit")
 
 
-def check(executable):
+def check(executable, benchmark=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         port = folder / "port"
@@ -110,6 +159,8 @@ def check(executable):
                    AE3D_OPTIONS_OPEN="1", AE3D_CINEMATIC="1", AE3D_HIDDEN="1",
                    AE3D_FRAME_TRACE="0", AE3D_WIDTH="1280", AE3D_HEIGHT="720",
                    AE3D_FINISH="0", AE3D_INK="0", AE3D_LOOK="0", AE3D_TAA="0")
+        if benchmark:
+            env.update(AE3D_WIDTH="1920", AE3D_HEIGHT="1080", AE3D_EYE="0")
         proc = subprocess.Popen([str(executable.resolve())], env=env)
         try:
             deadline = time.monotonic() + 60
@@ -118,7 +169,7 @@ def check(executable):
                     raise RuntimeError("Meridian did not open its loopback channel")
                 time.sleep(0.05)
             with socket.create_connection(("127.0.0.1", int(port.read_text())), timeout=30) as sock:
-                exercise(sock, folder / "settings.json")
+                exercise(sock, folder / "settings.json", benchmark)
             if proc.wait(timeout=30):
                 raise RuntimeError("Meridian failed during shutdown")
         finally:
@@ -130,4 +181,7 @@ def check(executable):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    check(parser.parse_args().executable)
+    parser.add_argument("--benchmark", action="store_true",
+                        help="also compare GPU times for both curves at 1080p on Vulkan")
+    args = parser.parse_args()
+    check(args.executable, args.benchmark)
