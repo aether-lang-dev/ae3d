@@ -1,4 +1,11 @@
 leak_one() {   # leak_one <name>
+    # The first pool slot represents the sweep already running. Its
+    # parent joins it concurrently, so even a failed sweep releases this
+    # slot without relaunching the test or rewriting its heap report.
+    if [ "$1" = "${AE3D_ACTIVE_SWEEP:-}" ]; then
+        while kill -0 "$AE3D_SWEEP_PID" 2>/dev/null; do sleep 1; done
+        return 0
+    fi
     # A timeout can truncate the entire pool before ordered reporting.
     # Keep worker progress separate from the heap report we parse below.
     local started=$SECONDS rc=0 executable="${2:-./build/$1}"
@@ -63,10 +70,20 @@ run_leak_pool() {
     for target in "$@"; do
         if [ "$target" != "$early_leak_name" ]; then remaining="$remaining $target"; fi
     done
-    # Compilation can outlast the early sweep. Reserve capacity only
-    # while it is alive, but always join it and read its report in order.
-    local slots=$JOBS
-    if kill -0 "$early_leak_pid" 2>/dev/null; then slots=$((slots - 1)); fi
-    JOBS=$slots in_pool leak_one $remaining
-    wait "$early_leak_pid" || true
+    if kill -0 "$early_leak_pid" 2>/dev/null; then
+        # Queue the active sweep first. Once it exits, xargs assigns its
+        # slot the next pending test instead of losing a worker for the
+        # rest of the pool. Only this shell can wait for both children.
+        local pool_pid
+        (
+            export AE3D_ACTIVE_SWEEP="$early_leak_name" AE3D_SWEEP_PID="$early_leak_pid"
+            in_pool leak_one "$early_leak_name" $remaining
+        ) &
+        pool_pid=$!
+        wait "$early_leak_pid" || true
+        wait "$pool_pid"
+    else
+        wait "$early_leak_pid" || true
+        in_pool leak_one $remaining
+    fi
 }
