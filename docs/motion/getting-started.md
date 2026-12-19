@@ -38,6 +38,7 @@ For a crowd using the same model, import `ae3d.gltf` and load the file once.
 Pass the loaded scene to each spawn so the engine can skip reading and
 checksumming the file again.
 
+<!-- example: examples/docs/first_walk.ae#crowd -->
 ```aether
 source = gltf.load(FIGURE)
 if source == null { exit(1) }
@@ -47,6 +48,7 @@ gltf.scene_destroy(source)
 if first == null || second == null { exit(1) }
 ```
 
+Release each character with `character.free` before freeing the gaits.
 Both characters keep their own pose, animator and controller. The optional
 last argument sets scale just as it does for `character.humanoid`.
 For a graph-driven character use
@@ -128,9 +130,9 @@ The 4.24 m includes the start: the mover sets off no faster than 1.25 times the 
 <!-- example: examples/docs/first_walk.ae#free -->
 ```aether
 metrics.meter_free(m)
-character.character_free(hero)
+character.free(hero)
 character.gaits_free(gaits)
-physics.physics_free(physics.of(e))
+physics.free(physics.of(e))
 figure.figures_free(e)
 engine.free(e)
 ```
