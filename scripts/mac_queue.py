@@ -34,7 +34,33 @@ def phases(job, start, end):
     return duration(start, entered), duration(entered, left), tail
 
 
-def report(run):
+def timing_summary(rows):
+    """Compare each completed attempt with identical runs starting at creation."""
+    samples = []
+    for job in rows:
+        if not (job["name"] == "macos" or job["name"].startswith("macos-")):
+            continue
+        if job["conclusion"] != "success" or not job["completed_at"] or not job["started_at"]:
+            return None
+        created = timestamp(job["created_at"])
+        start = timestamp(job["started_at"])
+        end = timestamp(job["completed_at"])
+        if start < created:  # Reused successful job on a failed-only retry.
+            continue
+        if end < start or not (job["runner_name"] or job["steps"]):
+            return None
+        samples.append((created, start, end, job["name"]))
+    if not samples:
+        return None
+    origin = min(row[0] for row in samples)
+    last = max(samples, key=lambda row: row[2])
+    # Leave differences in job creation times intact. The slowest actual
+    # runtime can belong to a different job than the one finishing last.
+    ready = max(created + (end - start) for created, start, end, _ in samples)
+    return (last[3], duration(origin, last[2]), duration(origin, ready), duration(ready, last[2]))
+
+
+def report(run, summary=False):
     jobs = api(f"actions/runs/{run}/jobs?filter=all&per_page=100")
     rows = jobs["jobs"]
     pages = 1
@@ -77,8 +103,20 @@ def report(run):
         print(f"  attempt {job['run_attempt']:2}     {name:7}  {wait:>5}  {elapsed:>5}  {setup:>5}  {suites:>5}  {post:>5}  {state}")
 
 
+    if summary:
+        for attempt in sorted({job["run_attempt"] for job in rows}):
+            result = timing_summary(job for job in rows if job["run_attempt"] == attempt)
+            if result:
+                last, elapsed, execution, gap = result
+                print(f"  attempt {attempt}  last Mac {last}  elapsed {elapsed}  "
+                      f"without waits {execution}  queue delay {gap}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=int, nargs="+")
-    for run in parser.parse_args().run:
-        report(run)
+    parser.add_argument("--summary", action="store_true",
+                        help="estimate the wall time added by waiting for Macs")
+    args = parser.parse_args()
+    for run in args.run:
+        report(run, args.summary)
