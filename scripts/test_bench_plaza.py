@@ -30,6 +30,13 @@ class MotionReport(unittest.TestCase):
             lines.append(f"budget {timer}: limit_ns=5 frames={MEASURED} missed=2 excess_ns=3")
         output = "\n".join(lines)
         hashes, rows, timings = parse(output, "fifo", 24)
+        rates = output + "\nplaza pose rates full=8000 half=9600 quarter=40000 protected=7500"
+        parse(rates, "fifo", 24, lod=True)
+        with self.assertRaises(ValueError):
+            parse(rates, "fifo", 24)
+        for invalid in (output, rates.replace("7500", "8001"), rates.replace("9600", "9599")):
+            with self.assertRaises(ValueError):
+                parse(invalid, "fifo", 24, lod=True)
         self.assertEqual(len(hashes), FRAMES)
         self.assertEqual(rows["frame: loop"], (5, MEASURED, 2, 3))
         self.assertEqual(timings, (3, 6, 9))

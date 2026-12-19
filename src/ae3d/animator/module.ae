@@ -65,7 +65,7 @@ exports (
     set_feet, feet, set_hands, hands, set_arms, arms_of, look_at, look_off, look_sight, look_cut, aim_at, aim_off, trunk_aim, set_body, body, evaluate, pose_now, pose_graph, pose_unheld, pose_shown, add_post, remove_post, hold, on_free, on_free_off, show, set_fixed, fixed,
     contact_weight, plant_weight, duty, takes_playing, running, stopping, RUN_DUTY, figure_object, update_now,
     event_count, event_name, fired,
-    take_over, set_every, update_every, graph_cost, cost_averaged, state_sample,
+    take_over, set_every, update_every, set_independent_lod, graph_cost, cost_averaged, state_sample,
     blend_cadence, CADENCE_TAKES, CADENCE_HUMAN, walk_step, run_strides, rest_leg,
     on_pool, profile, profile_reset, profile_now, profile_add, profile_seconds, profile_name, PROF_SECTIONS, PROF_MOVER, PROF_STEER, PROF_CHARACTER, state_cycle, state_speed, hold_cadence, transition_rests, stop_seconds, footfall_seconds, stop_walk_seconds, cycle_time, cycle_phase,
     state_size, state_write, state_read
@@ -335,6 +335,8 @@ struct Animator {
     // ahead of the frame, and the frames between drawn between its last two
     // evaluations.
     every: int                     // frames an evaluation serves, 1 every frame
+    independent_lod: bool          // prediction may be staged before this group's graphs
+    lod_staged: bool               // transient, restored by the caller after the join
     lod_phase: int                 // frames the first evaluation at a new rate serves instead, 0 none
     ahead: float                   // seconds the pose evaluated last (out) is ahead of the frame
     span: float                    // and ahead of the one before it (before)
@@ -3503,6 +3505,14 @@ evaluate_write(a: *Animator, drew: int, dt: float) -> bool {
     return false
 }
 
+// Number of frames covered by the next sample, including a phase
+// offset on the first sample after changing rates.
+lod_interval(a: *Animator) -> int {
+    if a.lod_phase > 0 { return a.lod_phase }
+    if a.every > 1 { return a.every }
+    return 1
+}
+
 // The frame's graph evaluated, its pose not yet written to the joints
 // (evaluate_write).
 evaluate_graph_now(a: *Animator, dt: float) -> int {
@@ -3530,20 +3540,16 @@ evaluate_graph_now(a: *Animator, dt: float) -> int {
     // optimisation draws it; a figure taken back to every frame finishes
     // the interval it is in first, so the rate changes without a jump.
     a.ahead = a.ahead - dt
-    a.lod_elapsed = a.lod_elapsed + dt
+    if !a.lod_staged { a.lod_elapsed = a.lod_elapsed + dt }
     if a.ahead < 0.0 - 0.5 * dt {
-        serves = a.every
-        if a.lod_phase > 0 {
-            serves = a.lod_phase
-            a.lod_phase = 0
-        }
-        if serves < 1 { serves = 1 }
+        serves = lod_interval(a)
+        a.lod_phase = 0
         step = ((serves - 1) as float) * dt - a.ahead
         // Its feet and eyes solved where the figure will stand when the
         // pose is drawn. Solved where it stood, a walker at 1.2 m/s one
         // frame in 4 bent a knee 0.16 rad off the same walker's every frame
         // (its planted foot reached for from 6 cm behind).
-        lod_place_ahead(a, ((serves - 1) as float) * dt)
+        if !a.lod_staged { lod_place_ahead(a, ((serves - 1) as float) * dt) }
         // And the feet on the ground as the clip sets them down, not locked
         // where they land, as Unreal's foot IK is turned off on its lower
         // LODs: sampled one frame in 8, a foot was locked where the clip had
@@ -3553,7 +3559,7 @@ evaluate_graph_now(a: *Animator, dt: float) -> int {
         if locks { ikrig.feet_set_lock(a.feet as *Feet, false) }
         drew = graph_timed(a, step, dt, true)
         if locks { ikrig.feet_set_lock(a.feet as *Feet, true) }
-        lod_place_back(a)
+        if !a.lod_staged { lod_place_back(a) }
         if !drew { return DREW_NONE }
         a.ahead = ((serves - 1) as float) * dt
         a.span = step
@@ -3999,10 +4005,18 @@ set_every(a: *Animator, every: int, phase: int) {
     a.every = n
     a.lod_phase = 0
     if n > 1 {
-        p = phase
-        while p < 0 { p = p + n }
-        a.lod_phase = p - (p / n) * n
+        // Reduce first, including for the most negative phase.
+        p = phase % n
+        if p < 0 { p = p + n }
+        a.lod_phase = p
     }
+}
+
+// Opt in only for independent roots. No other graph or behaviour in
+// the group may depend on this object's predicted transform, or move
+// it before its turn. Parent transforms and root motion stay serial.
+set_independent_lod(a: *Animator, on: bool) {
+    if a != null { a.independent_lod = on }
 }
 
 update_every(a: *Animator) -> int {
@@ -4751,8 +4765,8 @@ shown_between(a: *Animator, alpha: float) {
 //   - paused (another writer's), which keeps its turn;
 //   - moved by its root motion, whose capsule moves in the physics world
 //     as its graph is evaluated, before its feet are solved;
-//   - between evaluations at a slower rate (set_every), which moves its
-//     object to where it will be drawn as it is evaluated.
+//   - a slower graph (set_every), unless it explicitly allows its root
+//     prediction to be staged on the caller (set_independent_lod).
 // Every figure's evaluation reads only its own state and the static world,
 // so the poses are the same to the bit whatever the pool's size, and the
 // same with no pool (the loop then runs here, in order).
@@ -4797,7 +4811,11 @@ first_in_step(a: *Animator) -> bool {
 }
 
 step_batched_now(a: *Animator, e: *Engine, fixed: bool) -> bool {
-    if a.engine != e as ptr || a.fixed != fixed || a.paused || a.root_motion || !every_frame_now(a) { return false }
+    if a.engine != e as ptr || a.fixed != fixed || a.paused || a.root_motion { return false }
+    if !every_frame_now(a) {
+        if !a.independent_lod || !g_on_pool || jobs.threads() <= 1 { return false }
+        if core.model_parent(behaviour.object_transform(a.object as *GameObject)) != null { return false }
+    }
     b = a.stepper as *Behaviour
     return b != null && b.enabled
 }
@@ -4810,12 +4828,14 @@ evaluate_step_all(e: *Engine, step: float, fixed: bool) {
         g_batch = calloc(g_batch_room, 8)
     }
     chosen = g_batch as ptr[]
+    has_lod = false
     n = 0
     k = 0
     while k < count {
         a = list.get_raw(g_animators, k) as *Animator
         if a.engine == e as ptr && a.fixed == fixed { a.batched = false }
         if step_batched_now(a, e, fixed) {
+            if !every_frame_now(a) { has_lod = true }
             chosen[n] = a as ptr
             n = n + 1
         }
@@ -4835,11 +4855,37 @@ evaluate_step_all(e: *Engine, step: float, fixed: bool) {
         g_batch_elapsed = profiler.section("animator: batch elapsed")
     }
     started = profiler.now()
+    // Transform writes touch a shared interpolation list. Stage only
+    // graphs due this step, and restore every staged root after join,
+    // including a graph returning DREW_NONE.
+    staged = false
+    k = 0
+    while has_lod && k < n {
+        a = chosen[k] as *Animator
+        if !every_frame_now(a) && a.ahead - step < 0.0 - 0.5 * step {
+            a.lod_elapsed = a.lod_elapsed + step
+            lod_place_ahead(a, ((lod_interval(a) - 1) as float) * step)
+            a.lod_staged = true
+            staged = true
+        }
+        k = k + 1
+    }
     if g_on_pool {
         jobs.parallel_for(evaluate_step_block, n, 1, (&pass) as ptr)
         if measuring { join_profile(jobs.threads()) }
     } else {
         evaluate_step_block(0, n, 0, (&pass) as ptr)
+    }
+    if staged {
+        k = 0
+        while k < n {
+            a = chosen[k] as *Animator
+            if a.lod_staged {
+                lod_place_back(a)
+                a.lod_staged = false
+            }
+            k = k + 1
+        }
     }
     if started != 0 { profiler.add(g_batch_elapsed, started) }
 }

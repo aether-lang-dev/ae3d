@@ -256,6 +256,27 @@ resolution and matching state hashes at every step. A device that falls
 back to FIFO cannot supply an immediate comparison. Percentiles are
 the median of the per-run percentiles after 60 warmup frames.
 
+Pass `--lod` to enable screen-size animation rates in both runs, or set
+`AE3D_PLAZA_LOD=1` in a single tour. The example estimates a standing
+walker's height on screen. Below 20% of the picture height it samples
+the graph every second step, below 10% every fourth step. It restores
+detail at 12% and 24% to avoid switching back and forth. The car's
+approach, knockdowns and recovery request full rate. Each walker
+finishes its current interpolation interval before switching.
+
+For independent characters, `animator.set_independent_lod(a, true)`
+lets the caller predict and restore their root transforms around a
+batch of worker jobs. Only enable it when no other graph reads those
+temporary transforms and no behaviour moves the object before its
+animation turn. Parented or root-motion characters keep the serial
+path at reduced rates. Leave the option off for shared rigs.
+
+The final pose report counts requested rates in walker-steps, including
+warmup. Protected steps are a subset of full rate. Movement and physics
+still run every step, but the poses they see can change. Keep the camera
+and LOD setting fixed for replay comparisons. The default remains full
+rate, independent of the camera.
+
 To inspect one run, set `AE3D_PROFILE=1` and `AE3D_PLAZA_BUDGETS=1`.
 The sample thresholds allocate 10 ms to simulation and 6.67 ms to
 drawing within a 60 Hz frame. The finer thresholds are diagnostic
