@@ -304,6 +304,13 @@ The Meridian graphics panel and the options example save **Vulkan present**
 as `video.present`. Default follows `AE3D_PRESENT` or FIFO. Choose a mode
 to change it live. The frame cap remains independent.
 
+In Meridian, press **F3** or start with `AE3D_FRAME_TRACE=1` for a graph
+of the last 96 intervals between host updates. The newest is on the
+right. The white line marks the configured cap's frame budget, or a
+60 fps reference when uncapped. Amber bars exceed the budget. Bars stop
+at twice the budget and the peak readout keeps the full value. A fixed
+simulation tick does not change the clock used by the graph.
+
 | [Vulkan mode](https://docs.vulkan.org/refpages/latest/refpages/source/VkPresentModeKHR.html) | Display behaviour |
 |---|---|
 | FIFO | Queue frames in order for refresh. Always supported. |
