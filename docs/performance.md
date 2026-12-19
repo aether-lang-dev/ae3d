@@ -298,6 +298,11 @@ stances and state hashes, then replays the second executable with scoring
 off and compares every hash again. The viewer time covers Plaza's fixed
 update callback only. Use `profile frame: simulation` for the whole simulation.
 
+The `animator: batch elapsed` span measures wall time on the calling thread
+from dispatch through completion, including the join. The detailed graph,
+foot placement and pose spans sum work across workers and may exceed elapsed
+time. Do not add those spans to the batch total.
+
 ### Presentation and frame timing
 
 The Meridian graphics panel and the options example save **Vulkan present**
@@ -310,6 +315,14 @@ right. The white line marks the configured cap's frame budget, or a
 60 fps reference when uncapped. Amber bars exceed the budget. Bars stop
 at twice the budget and the peak readout keeps the full value. A fixed
 simulation tick does not change the clock used by the graph.
+
+The GPU strip below it shows how the most recent completed Vulkan sample
+splits between shadow, scene and post-processing. It can lag the host
+graph. `engine.gpu_timing(e)` reads the same snapshot without waiting for
+the GPU. Its `shadow_ms`, `scene_ms`, `post_ms` and `total_ms` fields are
+zero before startup, when timestamps are unavailable and on OpenGL.
+A zero total hides the strip. The host and GPU can work concurrently,
+so adding their timings does not give frame latency.
 
 | [Vulkan mode](https://docs.vulkan.org/refpages/latest/refpages/source/VkPresentModeKHR.html) | Display behaviour |
 |---|---|
