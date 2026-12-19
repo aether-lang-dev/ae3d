@@ -24,7 +24,7 @@ cleanup() {
     rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/tests/test_jump.ae" "$tmp/tests/test_crawl.ae" "$tmp/test_jump.status" "$tmp/test_crawl.status"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
-    rm -f "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
+    rm -f "$tmp/tests/test_engine_voice.ae" "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
     if [ -d "$tmp/stream/build" ]; then rmdir "$tmp/stream/build" "$tmp/stream"; fi
     rm -f "$tmp/test_stream.out"
     rm -f "$tmp/test_determinism.out" "$tmp/test_balance.out" "$tmp/test_gpu_sky.out"
@@ -375,12 +375,13 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     JOBS=2
     BUILD_DIR="$tmp"
     echo '// ci: engine-optimised' >"$tmp/tests/heavy.ae"
+    echo "    t0 = platform.time()" >"$tmp/tests/test_engine_voice.ae"
     touch "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/first.ae" "$tmp/tests/test_time.ae"
     echo '    t0 = platform.time()' >"$tmp/tests/test_early.ae"
     SUITES="$tmp/tests/test_time.ae $tmp/tests/test_early.ae $tmp/tests/test_late.ae $tmp/tests/first.ae"
     cp "$tmp/tests/heavy.ae" "$tmp/tests/test_jump.ae"
     cat "$tmp/tests/heavy.ae" "$tmp/tests/test_early.ae" >"$tmp/tests/test_crawl.ae"
-    SUITES_BUILT="$SUITES $tmp/tests/test_jump.ae $tmp/tests/test_crawl.ae $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae $tmp/tests/test_horde_scale.ae"
+    SUITES_BUILT="$SUITES $tmp/tests/test_jump.ae $tmp/tests/test_crawl.ae $tmp/tests/heavy.ae $tmp/tests/test_knockdowns.ae $tmp/tests/test_engine_voice.ae $tmp/tests/test_horde_scale.ae"
     prepare_builds() { :; }
     build_costs() { :; }
     engine_library_said() { :; }
@@ -397,7 +398,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     run_built_suite() {
         case "$1" in
-            */test_horde_scale.ae) test -s "$tmp/pool-time" && test -n "$isolated" ;;
+            */test_engine_voice.ae|*/test_horde_scale.ae) test -s "$tmp/pool-time" && test -n "$isolated" ;;
             */test_knockdowns.ae) test -z "$isolated" ;;
             */test_time.ae|*/test_early.ae|*/test_crawl.ae|*/heavy.ae) test -s "$tmp/pool-time" ;;
             */test_jump.ae) test ! -e "$tmp/pool-time" ;;
@@ -407,7 +408,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
         echo "${1##*/}" >>"$tmp/ran"
     }
     . scripts/run_built_suites.sh
-    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_jump.ae test_late.ae test_horde_scale.ae test_knockdowns.ae test_time.ae test_early.ae test_crawl.ae heavy.ae)"
+    test "$(cat "$tmp/ran")" = "$(printf '%s\n' first.ae test_jump.ae test_late.ae test_engine_voice.ae test_horde_scale.ae test_knockdowns.ae test_time.ae test_early.ae test_crawl.ae heavy.ae)"
 )
 
 # A single worker, a normal tier or a windowed run keeps the serial path.
