@@ -12,11 +12,20 @@ FRAMES = 2400
 SEEDS = (1, 2, 3)
 
 
-def readings(output, stances=False):
+def readings(output, stances=False, viewer=False):
     lines = output.splitlines()
     steps = [int(line.split()[1]) for line in lines if line.startswith("hash ")]
     if steps != list(range(1, FRAMES + 1)):
         raise ValueError("expected one ordered state hash per fixed step")
+    if viewer:
+        if any(line.startswith(("plaza scorecard ", "plaza meters ", "  person ",
+                                "plaza thrown up ", "stance ")) for line in lines):
+            raise ValueError("viewer emitted a score report")
+        sections = [line for line in lines if line.startswith(
+            ("profile plaza measures:", "profile plaza: its measures ", "profile plaza: its report "))]
+        if not sections or any(not line.endswith(" calls=0") for line in sections):
+            raise ValueError("viewer still collecting scores")
+        return [line for line in lines if line.startswith("hash ")], profile(lines, "fixed update")
     for prefix, expected in (("plaza scorecard ", 8), ("plaza meters ", 8),
                              ("plaza thrown up ", 8), ("  person ", 8 * 24)):
         if sum(line.startswith(prefix) for line in lines) != expected:
@@ -32,23 +41,29 @@ def readings(output, stances=False):
             line = re.sub(r"frame [0-9.e+-]+ ms on average, [0-9.e+-]+ at most", "frame time", line)
             line = re.sub(r"the bodies put on in [0-9.e+-]+ ms", "body time", line)
             results.append(line)
+    return results, profile(lines, "its measures ")
+
+
+def profile(lines, section):
     costs = [float(line.split("mean=")[1].split()[0]) for line in lines
-             if line.startswith("profile plaza: its measures ")]
+             if line.startswith("profile plaza: " + section)]
     if len(costs) != 1 or not math.isfinite(costs[0]) or costs[0] <= 0:
         raise ValueError("expected a positive profiler mean")
-    return results, costs[0]
+    return costs[0]
 
 
-def run(path, seed, stances=False):
+def run(path, seed, stances=False, viewer=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AE3D_")}
     env.update(AE3D_FRAMES=str(FRAMES), AE3D_TICK="60", AE3D_FIGURES="24",
                AE3D_HIDDEN="1", AE3D_SEED=str(seed), AE3D_HASH="1",
                AE3D_PROFILE="1", AE3D_EACH="1", AE3D_WIDTH="640", AE3D_HEIGHT="360")
+    if viewer:
+        env["AE3D_SCORE"] = "0"
     if stances:
         env["AE3D_STANCES"] = "1"
     out = subprocess.run([path], cwd=ROOT, env=env, check=True, text=True,
                          stdout=subprocess.PIPE, timeout=600)
-    return readings(out.stdout, stances)
+    return readings(out.stdout, stances, viewer)
 
 
 # Each report is cumulative. Compare the last one from each seed, never
@@ -108,7 +123,11 @@ def main():
                         help="compare every logged stance, including sole clearance")
     parser.add_argument("--scorecard", action="store_true",
                         help="compare motion changes across seeds 1 to 30 instead of requiring exact replay")
+    parser.add_argument("--viewer", action="store_true",
+                        help="also verify every tick with AE3D_SCORE=0 on the second build")
     args = parser.parse_args()
+    if args.viewer and args.scorecard:
+        parser.error("--viewer needs the exact replay check")
     if args.scorecard and args.stances:
         parser.error("--stances is an exact replay check")
     builds = [args.before.resolve(strict=True), args.after.resolve(strict=True)]
@@ -126,6 +145,11 @@ def main():
         for a, b in zip(samples[0], samples[1], strict=True):
             if a != b:
                 raise ValueError(f"seed {seed} changed\n{a}\n{b}")
+        if args.viewer:
+            hashes, fixed = run(builds[1], seed, viewer=True)
+            if hashes != [line for line in samples[1] if line.startswith("hash ")]:
+                raise ValueError(f"seed {seed} changed state with scoring off")
+            print(f"seed {seed} viewer matched, fixed update {fixed:.4f} ms", flush=True)
         print(f"seed {seed} matched, measures {times[0][-1]:.4f} -> {times[1][-1]:.4f} ms", flush=True)
     if args.scorecard:
         print("\n".join(summarize(pairs)))

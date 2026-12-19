@@ -1,7 +1,7 @@
 """Regression checks for the paired Plaza motion report."""
 import unittest
 
-from bench_plaza import score, summarize
+from bench_plaza import FRAMES, readings, score, summarize
 
 
 def sample(time, splay):
@@ -16,6 +16,17 @@ def sample(time, splay):
 
 
 class MotionReport(unittest.TestCase):
+    def test_viewer_requires_every_hash_without_meter_samples(self):
+        hashes = [f"hash {i} -321" for i in range(1, FRAMES + 1)]
+        profile = "profile plaza: fixed update: mean=0.05 worst=1.0"
+        output = "\n".join([profile, "profile plaza measures: meter: mean=0 calls=0"] + hashes)
+        self.assertEqual(readings(output, viewer=True), (hashes, 0.05))
+        for extra in ("plaza scorecard 5 s", "profile plaza measures: meter: mean=0.3 calls=1"):
+            with self.assertRaises(ValueError):
+                readings(output + "\n" + extra, viewer=True)
+        with self.assertRaises(ValueError):
+            readings(output.replace(hashes[-1], ""), viewer=True)
+
     def test_final_report_only(self):
         result = score(sample(5, 1) + sample(39, 3))
         self.assertEqual(result["splay (s)"], 3)

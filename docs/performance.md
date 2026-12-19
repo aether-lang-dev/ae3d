@@ -213,6 +213,20 @@ worst there is the tool's own report every 5 s, which it times as
 `plaza: its report every 5 s`, and `plaza: the frame's simulation less its
 measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
 
+To watch the Plaza street scene, run `AE3D_PLAZA=1 ./build/plaza_showcase`.
+An interactive street tour skips the motion scorecard by default. Hidden
+runs, frame limits, the lab scene and explicit score diagnostics such as
+`AE3D_PROFILE=1` or `AE3D_STANCES=1` keep full readings. Set
+`AE3D_SCORE=1` to collect every step or `AE3D_SCORE=0` to time the viewer
+without collecting scores. Hashes, camera movement and foot markers still
+work with scoring disabled.
+
+Run `python3 scripts/bench_plaza.py before after --viewer --stances` with
+two release executables. For seeds 1 through 3 it checks the full reports,
+stances and state hashes, then replays the second executable with scoring
+off and compares every hash again. The viewer time covers Plaza's fixed
+update callback only. Use `profile frame: simulation` for the whole simulation.
+
 The engine times each behaviour's phases by name (`character: fixed
 update`, `physics: pose`), the frame's simulation and its drawing (the
 backend's frame, the device's wait in it), and its systems mark their
