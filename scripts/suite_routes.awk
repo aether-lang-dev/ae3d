@@ -33,6 +33,8 @@ BEGIN {
         shader_types = 0
         lit = 0
         fixture = 0
+        tuple_call = 0
+        for (mod in modules) delete modules[mod]
         while ((status = getline line < path) > 0) {
             if (line ~ /^\/\/ ci: (engine-)?optimised/) optimise = 1
             if (line ~ /^\/\/ ci: consumer-optimised/) optimise = 2
@@ -44,6 +46,22 @@ BEGIN {
             # source definitions on this compiler. Re-probe on upgrade.
             if (compiler_ref == "v0.993.0") {
                 sub(/\r$/, "", line)
+                # Aether #4100. A direct tuple result from an engine
+                # module has no library alias. Start these builds with
+                # the source pool instead of waiting for libae3d. Keep
+                # the diagnostic scan for other omitted exports.
+                if (line ~ /^import ae3d[.][[:alnum:]_]+[ \t]*$/) {
+                    split(line, fields)
+                    modules[substr(fields[2], 6)] = 1
+                }
+                if (!tuple_call && line ~ /^[ \t]*[[:alnum:]_]+[ \t]*,/) {
+                    call = line
+                    if (sub(/^[ \t]*[[:alnum:]_]+([ \t]*,[ \t]*[[:alnum:]_]+)+[ \t]*=[ \t]*/, "", call) &&
+                        call ~ /^[[:alnum:]_]+[.][[:alnum:]_]+[ \t]*[(]/) {
+                        split(call, fields, /[.]/)
+                        if (fields[1] in modules) tuple_call = 1
+                    }
+                }
                 if (line ~ /^import tests[.]lib[.][[:alnum:]_]+([ \t]|$)/) {
                     split(line, fields)
                     if (shader_fixture(fields[2])) fixture = 1
@@ -64,6 +82,7 @@ BEGIN {
         if (status < 0) exit 1
         close(path)
         if (route == "library" && (lit || fixture || (shaderlib && shader_types))) route = "shader-source"
+        if (route == "library" && tuple_call) route = "tuple-source"
         # Keep the shipping inline build for the Mac frame budget. The
         # shared build exceeded it even without concurrent builds or leaks
         # on the Intel runner (155531075739).
