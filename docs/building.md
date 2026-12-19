@@ -232,6 +232,15 @@ history. Merging a new version warms the toolchain and compile caches on
 `main`. Workflow-only edits still run the full PR matrix. To refresh the
 default branch caches manually, run the CI workflow on `main`.
 
+[GitHub scopes caches](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
+created by a pull request to its merge ref. They help a rerun of that PR.
+Once a same-repository PR merges into `main`, the
+[cache release workflow](../.github/workflows/release-merged-cache.yml)
+removes entries for that exact ref to leave room for shared builds. It
+skips forks and unmerged PRs. Use `gh cache list --ref refs/heads/main`
+to inspect shared caches and `gh cache list --ref refs/pull/NUMBER/merge`
+to inspect a PR's entries.
+
 The runners run the same script, each over the part its platform is there
 for (`AE3D_CI_TIER`, set in the workflow's matrix, #511):
 

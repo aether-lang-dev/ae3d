@@ -145,7 +145,7 @@ vec3 ae3d_shaders_skydome_night_sky(vec3 dir, vec3 moon, float night) {
     }
     if (moon.y > 0.0) {
         float c = dot(dir, moon);
-        add = add + vec3(0.30, 0.34, 0.45) * pow(max(c, 0.0), 60.0) * 0.18;
+        add = add + vec3(0.30, 0.34, 0.45) * pow(max(c, 0.0), 60.0) * 0.18 * smoothstep(0.0, 0.15, dir.y);
     }
     return add * night;
 }

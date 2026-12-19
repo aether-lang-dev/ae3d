@@ -56,6 +56,16 @@ Read the same frame twice and the answer is the same.
 `frame.step` pauses first for the same reason: counting frames off a running
 loop measures the round trip as much as the request.
 
+A held frame still polls the keyboard for menus. To deliver a press on the
+first simulation update, send the input and step in the same request.
+These two requests press T for five updates and release it on the sixth.
+
+    {"id":1,"op":"frame.step","count":5,"input":{"key":84,"down":true}}
+    {"id":2,"op":"frame.step","count":1,"input":{"key":84,"down":false}}
+
+The input object accepts the same fields as `input.set`. Held buttons stay
+down until released or cleared.
+
 `snapshot` answers when the file is on disk, not when the request was accepted.
 
 ## Running to a moment, and watching the way there

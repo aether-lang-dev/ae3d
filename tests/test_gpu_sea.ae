@@ -28,6 +28,7 @@
 // On a GPU the surface is drawn by test_backend_parity, test_water_sky and
 // test_caustics. AE3D_GPU_WRITE_GOLDEN=1 writes the fixtures.
 import std.os
+import ae3d.glslang
 import std.fs
 import std.file
 import std.list
@@ -74,7 +75,8 @@ maxf(a: float, b: float) -> float { if a > b { return a } return b }
 // OpenGL's GLSL (`opengl`), glslang's check of it. Skipped where they are
 // not on PATH.
 compiles(label: string, text: string, stage: string, opengl: bool) {
-    if string.length(os.which("glslangValidator")) == 0 {
+    compiler = glslang.program()
+    if compiler == "" {
         println("  skip glslang (not on PATH)")
         return
     }
@@ -89,7 +91,7 @@ compiles(label: string, text: string, stage: string, opengl: bool) {
         list.add(argv, spv)
     }
     list.add(argv, src)
-    out, status, _err = os.run_capture("glslangValidator", argv, null)
+    out, status, _err = os.run_capture(compiler, argv, null)
     list.free(argv)
     if opengl {
         check("glslang takes ${label}.${stage} as OpenGL's GLSL", status == 0)
@@ -173,7 +175,7 @@ ripple_picture() -> *ShaderImage {
 }
 
 // The scene's depth behind the surface, 64 by 36 (the screen's size): a
-// ground falling away toward the top of the frame, and sky (1.0) in a
+// ground falling away toward the top of the frame, and sky (reversed depth 0) in a
 // corner.
 depth_picture() -> *ShaderImage {
     img = image_new(64, 36)
@@ -183,6 +185,7 @@ depth_picture() -> *ShaderImage {
         while x < 64 {
             d = 0.93 + 0.06 * (y / 35.0) + 0.0004 * (x % 5)
             if x > 56 && y > 30 { d = 1.0 }
+            d = (1.0 - d) * 0.5
             image_set(img, x, y, d, d, d, 1.0)
             x = x + 1
         }
@@ -198,6 +201,11 @@ depth_picture() -> *ShaderImage {
 camera_matrix(eye: vec3, jx: float) -> Mat4 {
     e = eye as f32x4
     proj = core.mat4_perspective(1.0, 16.0 / 9.0, 0.2, 2000.0)
+    // The CPU shader uses Vulkan clip coordinates. Apply the
+    // camera correction y = -y, z = (w - z) / 2 to the projection.
+    proj.m5 = 0.0 - proj.m5
+    proj.m10 = (proj.m11 - proj.m10) * 0.5
+    proj.m14 = (proj.m15 - proj.m14) * 0.5
     proj.m8 = jx
     look = core.mat4_look_at(core.vec3(e.x, e.y, e.z), core.vec3(e.x, e.y - 1.5, e.z - 20.0), core.vec3(0.0, 1.0, 0.0))
     return core.mat4_mul(proj, look)
@@ -430,11 +438,13 @@ sea_reference(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky: Worl
         foam = foam * (clamp(water.foam_intensity, 0.0, 2.0) * (1.0 - 0.7 * far))
         foam = clamp(foam, 0.0, 1.0)
     }
+    empty_ray = false
     below = 1000.0
     if eye.depth_on == 1 {
         suv = shaderlib.frag_coord() / eye.screen_size
         dd = (shaderlib.texture(scene_depth, suv) as f32x4).x
-        if dd < 0.99999 {
+        empty_ray = dd <= 0.0
+        if !empty_ray {
             ndc = (suv * 2.0 - splat2(1.0)) as f32x4
             clip = vec4(vec3(ndc.x, ndc.y, shaderlib.depth_clip(dd)), 1.0)
             at = mul(eye.inv_view_projection, clip)
@@ -461,9 +471,14 @@ sea_reference(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky: Worl
     caustic = sea.sea_caustics(world, water.time, water.caustics, water.caustics_scale, water.caustics_intensity,
                                eye.position)
     seen = seen + sun * (caustic * 0.1 * cover)
+    transmitted = 1.0
     if weather.fog != 0 {
         haze = smoothstep(weather.fog_start, weather.fog_end, distance_from_camera) * weather.fog_intensity
-        seen = mix_v3(seen, weather.fog_radiance * cover, clamp(haze, 0.0, 1.0))
+        if empty_ray && eye_below <= 0.0 && water.sky_capture == 1 {
+            transmitted = 1.0 - clamp(haze, 0.0, 1.0)
+        } else {
+            seen = mix_v3(seen, weather.fog_radiance * cover, clamp(haze, 0.0, 1.0))
+        }
     }
     if eye.depth_on == 1 && below < 999.0 {
         wash = 1.0 - smoothstep(0.0, max(water.shore_foam, 0.01), below)
@@ -496,7 +511,7 @@ sea_reference(water: Water, eye: Eye, key: KeyLight, weather: Weather, sky: Worl
         seen = mix_v3(seen_under, murk, underwater_fog) * cover
     }
     alpha = clamp(cover, 0.001, 0.98)
-    return SeaOut { colour: vec4(seen / alpha, alpha), velocity: skydome.velocity(clip_now, clip_prev, eye.jitter) }
+    return SeaOut { colour: vec4(seen / alpha, alpha * transmitted), velocity: skydome.velocity(clip_now, clip_prev, eye.jitter) }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
@@ -609,9 +624,16 @@ sea_case(k: int) -> SeaCase {
         w.caustics = 1
         below = 6.0
     }
+    if k == 6 {
+        w.sky_capture = 1
+        fair.fog = 1
+        fair.fog_start = 30.0
+        fair.fog_end = 140.0
+        fair.fog_intensity = 1.0
+    }
     return SeaCase { water: w, weather: fair, sky: sky, eye_below: below }
 }
-const SEA_CASES = 6
+const SEA_CASES = 7
 
 main() {
     println("ae3d.shaders.sea: the water's surface")
@@ -889,10 +911,11 @@ main() {
     vel_right = 0
     runs = 0
     c = 0
+    horizon = 0
     while c < SEA_CASES {
         sc = sea_case(c)
         eye_c = eye
-        if c == 4 { eye_c.depth_on = 1 }
+        if c == 4 || c == 6 { eye_c.depth_on = 1 }
         vsc = sea.sea_vertex(sc.water, eye_c)
         psc = sea.sea(sc.water, key, sc.weather, eye_c, unshadowed, no_grid, sc.sky, sky_image, scene_depth, ripple_mask,
                       sky_light_map, sky_irradiance, no_map, no_lamps, no_words, no_map)
@@ -910,6 +933,12 @@ main() {
             prev4 = mul(prev_vp, vec4(world, 1.0))
             fx = 2.5 + (k * 7 % 60)
             fy = 1.5 + (k * 5 % 33)
+            // The last row looks into the sky corner at full haze.
+            // Other samples still have ground behind them.
+            if c == 6 && k >= 18 {
+                fx = 60.5
+                fy = 33.5
+            }
             gpu.cpu_set_frag_coord(cx, fx, fy)
             set_frag_coord(fx, fy)
             vary = gpu.vstruct()
@@ -943,6 +972,7 @@ main() {
                 colour = gpu.val_field(out, "colour")
                 vel = gpu.val_field(out, "velocity")
                 if colour != null && vel != null {
+                    if c == 6 && gpu.val_w(colour) == 0.0 { horizon = horizon + 1 }
                     d = apart(colour, want.colour)
                     worst = maxf(worst, d)
                     if d < 0.0005 { good = good + 1 } else { println("  case ${c} point ${k}: ${d}") }
@@ -964,6 +994,7 @@ main() {
     check("the CPU lights the surface as the shader written as Aether does: the sky's colours with foam, the captured sky with caustics and fog, the sky's image, ripples, the shore, from under it (${cases_right} of ${SEA_CASES}, worst ${worst})",
           cases_right == SEA_CASES)
     check("and its motion vector (${vel_right} of ${runs})", vel_right == runs)
+    check("only the six fully fogged sky rays reveal the horizon (${horizon})", horizon == 6)
     ch = changed as int[]
     check("each case's feature shows at some of its points: capture ${ch[1]}, image ${ch[2]}, ripples ${ch[3]}, shore ${ch[4]}, under ${ch[5]} of 24",
           ch[1] >= 6 && ch[2] >= 6 && ch[3] >= 2 && ch[4] >= 2 && ch[5] >= 12)
