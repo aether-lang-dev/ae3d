@@ -84,6 +84,7 @@ interleaved with the first.
 | `scene.load` | `path` | Replace the scene with one from a file, and reframe the camera as it was saved. |
 | `frame.capture` |  | Read the finished frame into the engine. Answers with its size once it is there. |
 | `frame.pixel` | `x, y` | One pixel of the captured frame as r, g, b, a and hex, and what is drawn there: the frame is drawn once more into a target of ids, so the answer's pick names the model at the pixel (its id, its index among the renderer's models, its name and, for an asset, where it came from), which of its instances, how deep and where in the world, however it is posed, instanced or cut out. A skinned figure's bent arm, one tree of a thousand and the visible part of an alpha-tested leaf are each the model that is seen there, which a ray against bind-pose bounds gets wrong. pick.hit is false for the sky and anything nothing is drawn at. |
+| `frame.histogram` |  | Display RGB luma in 256 bins, exact black and white pixels and pixels with a channel at 255. |
 | `frame.region` | `x, y, width, height, [background], [tolerance]` | Mean colour, coverage, and the luminance spread over a rectangle. A flat surface has a stddev near zero; stipple and shadow acne do not. |
 | `frame.grid` | `[x], [y], [width], [height], [columns], [rows], [background], [tolerance]` | A window of the frame as a grid of cells, each with its mean colour and how much of it is not the background; the whole frame by default. One answer instead of a round trip a pixel, which is what makes a picture something an agent can read. Given a window no larger than the grid is fine, every cell is one pixel. |
 | `frame.hold` |  | Keep the captured frame as the reference frame.diff compares against. |
@@ -241,6 +242,17 @@ texture sampling. A model without a primary material uses the first
 group's material when available.
 
 ## Reading pixels
+
+`frame.histogram` reads the finished frame on demand. The reply includes
+`frame`, `width`, `height` and `luma`, an array of 256 counts in order from
+darkest to brightest. The bin is the nearest integer to
+`0.2126 R + 0.7152 G + 0.0722 B` on the encoded RGB bytes, using the
+[BT.709 weights](https://www.itu.int/rec/R-REC-BT.709). Alpha is ignored.
+`black` and `white` count exact RGB black and white. `max_channel` counts
+each pixel with at least one channel at 255 once, including white.
+A bright saturated colour can reach that endpoint without appearing in
+the last luma bin. These counts describe the display image after tone
+mapping and cannot measure the original HDR radiance.
 
 `frame.capture` reads the finished frame into the engine; `frame.pixel` and
 `frame.region` answer questions about it. Regions are summarised where the
