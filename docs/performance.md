@@ -132,6 +132,30 @@ advancing: the simulation -- which is where a frame goes once the device
 is done with it: half a million zombies are 8 ms of device and 25 of
 simulation.
 
+### How much fragment work does the main camera submit?
+
+On Vulkan, enable pipeline statistics for a diagnostic run.
+
+```sh
+AE3D_API=vulkan AE3D_PERF=1 AE3D_FRAGMENTS=1 AE3D_FRAMES=200 \
+  AE3D_WIDTH=1280 AE3D_HEIGHT=720 ./build/smooth_terrain
+```
+
+The `perf fragments` line reports mean fragment shader invocations per
+completed sample for the opaque colour pass and the sky. The opaque count
+excludes the depth prepass, grass, transparent draws and secondary cameras.
+A device without pipeline statistics reports `samples=0 unavailable`.
+The queries work with GPU timestamps disabled and reuse the existing
+frame fence, so the last submissions can still be in flight.
+
+Compare the counts at the same render resolution, camera and MSAA setting.
+For example, if opaque invocations stay steady while the opaque stage gets
+slower, investigate shader cost and memory traffic. A fragment invocation
+is not a visible pixel. Depth rejection, sample shading and the GPU's
+execution granularity can all affect the count. See the
+[Vulkan pipeline statistics definition](https://docs.vulkan.org/spec/latest/chapters/queries.html#queries-pipestats).
+The counters are off by default. Leave them off for final frame timings.
+
 ## Night Line reflection costs
 
 The [Night Line benchmark](testing.md#night-line-reflection-costs) repeats

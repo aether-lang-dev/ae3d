@@ -102,7 +102,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, ssao_radius,
-    ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, mark_occlusion_done,
+    ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_available, mark_occlusion_done,
     prepass_available, solid_prepass, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_failed, dlss_camera, clip_correct,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
@@ -216,6 +216,12 @@ var g_pending_width = 0
 var g_pending_height = 0
 
 // The stamps.
+var g_fragments: ptr = null
+var g_fragment_pending = 0
+var g_fragment_ready = false
+var g_fragment_opaque: long = 0
+var g_fragment_sky: long = 0
+const FRAGMENT_PASSES = 2
 var g_timestamps: ptr = null
 var g_timestamp_ms = 0.0
 var g_timestamps_usable = false
@@ -637,6 +643,44 @@ scratch() {
 }
 
 commands_now() -> ptr { return (g_commands as ptr[])[g_frame] }
+
+// Count only the primary camera's opaque colour draws and sky. Begin
+// and end inside the same render pass even when no geometry is visible.
+begin_fragments(index: int) {
+    if g_fragments == null || g_view_frame || !vkhost.recording() { return }
+    open_scene_pass()
+    vk.vkCmdBeginQuery(commands_now(), g_fragments, g_frame * FRAGMENT_PASSES + index, 0)
+}
+
+end_fragments(index: int) {
+    if g_fragments == null || g_view_frame || !vkhost.recording() { return }
+    vk.vkCmdEndQuery(commands_now(), g_fragments, g_frame * FRAGMENT_PASSES + index)
+    if index == FRAGMENT_PASSES - 1 { g_fragment_pending = g_fragment_pending | (1 << g_frame) }
+}
+
+// The slot fence already completed. Reuse the timestamp scratch space
+// after reading stamps. Do not wait or count a sample twice.
+collect_fragments() {
+    bit = 1 << g_frame
+    if (g_fragment_pending & bit) == 0 { return }
+    g_fragment_pending = g_fragment_pending - bit
+    g_fragment_ready = false
+    result = vk.vkGetQueryPoolResults(vkdevice.device(), g_fragments, g_frame * FRAGMENT_PASSES,
+        FRAGMENT_PASSES, FRAGMENT_PASSES * 8, g_ticks, 8, vk.QUERY_RESULT_64_BIT)
+    if result == vk.SUCCESS {
+        g_fragment_opaque = (g_ticks as long[])[0]
+        g_fragment_sky = (g_ticks as long[])[1]
+        g_fragment_ready = true
+    }
+}
+
+fragments_available() -> bool { return g_fragments != null }
+
+fragment_sample() -> (bool, long, long) {
+    ready = g_fragment_ready
+    g_fragment_ready = false
+    return ready, g_fragment_opaque, g_fragment_sky
+}
 
 // The slot the frame is on, and its command buffer, where the modules below
 // the frame read them (ae3d.vkhost).
@@ -1108,6 +1152,19 @@ create_commands(measure: bool) -> bool {
         return false
     }
     set_refit_target(0.0)
+    g_fragment_ready = false
+    g_fragment_pending = 0
+    if vkdevice.fragment_queries() {
+        info = calloc(1, sizeof(VkQueryPoolCreateInfo)) as *VkQueryPoolCreateInfo
+        info.sType = vk.STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+        info.queryType = vk.QUERY_TYPE_PIPELINE_STATISTICS
+        info.pipelineStatistics = vk.QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
+        info.queryCount = FRAMES * FRAGMENT_PASSES
+        if vk.vkCreateQueryPool(d, info as ptr, null, g_cell) == vk.SUCCESS {
+            g_fragments = (g_cell as ptr[])[0]
+        }
+        free(info as ptr)
+    }
     g_timestamps_usable = measure && vkdevice.timestamps_usable()
     g_timestamp_ms = vkdevice.timestamp_period() / 1000000.0
     if g_timestamps_usable {
@@ -1486,6 +1543,9 @@ shutdown() {
         }
     }
     vkmesh.clear()
+    if g_fragments != null { vk.vkDestroyQueryPool(d, g_fragments, null) }
+    g_fragments = null
+    g_fragment_ready = false
     if g_timestamps != null { vk.vkDestroyQueryPool(d, g_timestamps, null) }
     g_timestamps = null
     i = 0
@@ -1945,6 +2005,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     vkmesh.frame_begun()
     g_frame_serial = g_frame_serial + 1
     collect_stamps()
+    if g_fragments != null { collect_fragments() }
     run_hooks(1)
     if vktargets.offscreen() {
         g_image_index = 0
@@ -1978,6 +2039,9 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     (g_begun as int[])[g_frame] = (g_begun as int[])[g_frame] + 1
 
     g_stamp_next = 0
+    if g_fragments != null && !g_view_frame {
+        vk.vkCmdResetQueryPool(commands, g_fragments, g_frame * FRAGMENT_PASSES, FRAGMENT_PASSES)
+    }
     if g_timestamps != null {
         vk.vkCmdResetQueryPool(commands, g_timestamps, g_frame * QUERIES, QUERIES)
         (g_refit_counts as int[])[g_frame] = 0
