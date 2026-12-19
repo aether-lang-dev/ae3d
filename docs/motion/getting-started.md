@@ -34,6 +34,28 @@ if hero == null {
 }
 ```
 
+For a crowd using the same model, import `ae3d.gltf` and load the file once.
+Pass the loaded scene to each spawn so the engine can skip reading and
+checksumming the file again.
+
+<!-- example: examples/docs/first_walk.ae#crowd -->
+```aether
+source = gltf.load(FIGURE)
+if source == null { exit(1) }
+first = character.humanoid_from_scene(e, "First", source, gaits)
+second = character.humanoid_from_scene(e, "Second", source, gaits)
+gltf.scene_destroy(source)
+if first == null || second == null { exit(1) }
+```
+
+Release each character with `character.free` before freeing the gaits.
+Both characters keep their own pose, animator and controller. The optional
+last argument sets scale just as it does for `character.humanoid`.
+For a graph-driven character use
+`character.graphed_from_scene(e, name, source, graph, scale)`. A scene
+obtained from `figure.scene` belongs to that figure. Keep the figure alive
+while spawning from it and let the figure release the borrowed scene.
+
 `character.humanoid` builds every layer a person needs and keeps each one reachable (`character.animator_of`, `mover_of`, `feet_of`, `physanim_of`):
 - the figure (`ae3d.figure`) and its animator, the one writer of its joints;
 - each capture read, retargeted onto the figure with its feet kept on their contacts, its root motion taken out, and straightened onto its axis; the side walk and run mirrored for the other side;
@@ -108,9 +130,9 @@ The 4.24 m includes the start: the mover sets off no faster than 1.25 times the 
 <!-- example: examples/docs/first_walk.ae#free -->
 ```aether
 metrics.meter_free(m)
-character.character_free(hero)
+character.free(hero)
 character.gaits_free(gaits)
-physics.physics_free(physics.of(e))
+physics.free(physics.of(e))
 figure.figures_free(e)
 engine.free(e)
 ```
