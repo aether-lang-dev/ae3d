@@ -16,6 +16,36 @@ def sample(time, splay):
 
 
 class MotionReport(unittest.TestCase):
+    def test_budget_report_checks_presentation_and_counted_frames(self):
+        from plaza_budget import MEASURED, parse
+        lines = [f"hash {i} -321" for i in range(1, FRAMES + 1)]
+        lines.extend(["profile plaza: fixed update: mean=0.05 worst=1.0",
+                      "profile plaza measures: meter: mean=0 calls=0",
+                      "profile character: fixed update: mean=1.5 worst=3 at=441 calls=24",
+                      "profile present=fifo width=1280 height=720",
+                      f"profile frames={MEASURED} (from frame 61)",
+                      f"percentiles samples={MEASURED} p50_ns=3 p95_ns=6 p99_ns=9",
+                      "peak watch=frame: loop frame=81 budget_ns=0 over=0"])
+        for timer in ("frame: loop", "frame: simulation", "frame: drawing", "vulkan: fence wait"):
+            lines.append(f"budget {timer}: limit_ns=5 frames={MEASURED} missed=2 excess_ns=3")
+        output = "\n".join(lines)
+        hashes, rows, timings = parse(output, "fifo", 24)
+        self.assertEqual(len(hashes), FRAMES)
+        self.assertEqual(rows["frame: loop"], (5, MEASURED, 2, 3))
+        self.assertEqual(timings, (3, 6, 9))
+        with self.assertRaises(ValueError):
+            parse(output, "immediate", 24)
+        with self.assertRaises(ValueError):
+            parse(output, "fifo", 100)
+        for broken in (output + "\n" + lines[-1],
+                       output.replace("missed=2", "missed=5000"),
+                       output.replace("excess_ns=3", "excess_ns=0"),
+                       output.replace("p99_ns=9", "p99_ns=5"),
+                       output.replace("from frame 61", "from frame 62"),
+                       "\n".join(lines[:-1])):
+            with self.assertRaises(ValueError):
+                parse(broken, "fifo", 24)
+
     def test_crowd_requires_each_walker_in_order(self):
         lines = [f"hash {i} -321" for i in range(1, FRAMES + 1)]
         lines.append("profile plaza: its measures taken: mean=0.05 worst=1.0")

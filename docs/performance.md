@@ -240,6 +240,37 @@ worst there is the tool's own report every 5 s, which it times as
 `plaza: its report every 5 s`, and `plaza: the frame's simulation less its
 measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
 
+### Which systems missed their frame budgets?
+
+Build `tools/plaza_showcase.ae`, then compare presentation modes on
+the same vehicle strike.
+
+```sh
+./build.sh tools/plaza_showcase.ae
+python3 scripts/plaza_budget.py ./build/plaza_showcase --pairs 3 --figures 24
+```
+
+Each pair runs the hidden Vulkan scene at 1280 by 720 for 2,400 fixed
+steps. Pair order alternates. The report requires the requested mode,
+resolution and matching state hashes at every step. A device that falls
+back to FIFO cannot supply an immediate comparison. Percentiles are
+the median of the per-run percentiles after 60 warmup frames.
+
+To inspect one run, set `AE3D_PROFILE=1` and `AE3D_PLAZA_BUDGETS=1`.
+The sample thresholds allocate 10 ms to simulation and 6.67 ms to
+drawing within a 60 Hz frame. The finer thresholds are diagnostic
+targets for a 24-person run. Parent sections include their children,
+and workers can run in parallel. Read each row separately.
+
+`profiler.set_budget(id, ns)` tracks synchronous CPU work including
+time blocked in API calls. At the end of each measured frame the
+profiler sums the section's calls, counting one active frame if the
+section ran. `budget_frames`, `missed_frames` and `excess_ns` expose
+the denominator, number strictly over budget and accumulated overrun.
+A different limit starts fresh for that section. Zero disables it.
+`reset()` clears statistics and preserves limits. Delayed GPU timestamps
+are reported separately.
+
 ### What happened on the slowest simulation frame?
 
 Use a synchronous CPU section as the trigger. This example skips the first
