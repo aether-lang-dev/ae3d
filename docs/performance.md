@@ -6,9 +6,11 @@ stage of the frame, and the CPU's time in building and submitting it.
 
 ## Measuring
 
-Any program run with `AE3D_PERF=1` says, when it ends, what an average
-frame cost past the first ten (which carry the uploads and the pipeline
-builds, the cost of starting and not of a frame):
+Set `AE3D_PERF=1` to print average frame costs at shutdown. The engine
+skips ten frames by default to let uploads and pipeline builds finish.
+Set `AE3D_PERF_FROM=0` to include the first frame. For a shared measurement
+window, set `AE3D_PERF_FROM` and `AE3D_PROFILE_FROM` to the same number of
+warm-up frames. A run that ends during warm-up emits no frame average.
 
 ```
 perf backend=vulkan frames=110 fps=86 gpu_shadow_ms=0.03 gpu_scene_ms=7.25 gpu_post_ms=0.01 cpu_ms=0.14 draws=6 width=1280 height=800
@@ -24,7 +26,7 @@ distinguish frequent binding from changes to the resources being bound.
 | `lookups` | Requests for a draw descriptor set |
 | `probes` | Cache cells examined while resolving those requests |
 | `writes` | Draw sets populated on a cache miss, including recycled sets |
-| `uniform_bytes` | Payload copied into the uniform ring, including skin palettes and excluding alignment gaps |
+| `uniform_bytes` | Payload copied into the uniform ring, including newly uploaded skin palettes and excluding alignment gaps |
 
 A stable scene can bind thousands of sets and write none after warmup.
 When `probes` is close to `lookups`, most requests resolve in the first
@@ -268,6 +270,20 @@ snapshot. Use `watch_peak(-1, 0)` to disable it.
 ### Replaying Plaza
 
 To watch the Plaza street scene, run `AE3D_PLAZA=1 ./build/plaza_showcase`.
+Press **F2** to move down to the kerb and follow the car as it crosses
+the square. Press it again to return to the wide view. **F3** sweeps the
+sun through the afternoon and holds it on the next press. **F1** toggles
+foot targets and motion markers. To start at the kerb with changing light,
+run
+
+```sh
+AE3D_PLAZA=1 AE3D_CURBSIDE=1 AE3D_SUN_SWEEP=1 ./build/plaza_showcase
+```
+
+The sweep spans 2.85 hours on either side of `AE3D_HOUR` (default 15.3).
+The simulation uses a separate fixed view to place and remove the car.
+`AE3D_WATCH` still takes priority over the street camera.
+
 An interactive street tour skips the motion scorecard by default. Hidden
 runs, frame limits, the lab scene and explicit score diagnostics such as
 `AE3D_PROFILE=1` or `AE3D_STANCES=1` keep full readings. Set
@@ -317,7 +333,9 @@ Off, `now` and `add` cost a branch on a global and read no clock.
 `scripts/perf.sh [scene ...]` runs each scene hidden on Vulkan for
 `AE3D_PERF_FRAMES` frames (240) `AE3D_PERF_RUNS` times (3) and keeps the
 run with the highest frame rate: on a machine where anything else is using
-the GPU, the other runs measured that too. It prints the table below.
+the GPU, the other runs measured that too. The script rejects failed runs,
+a fallback renderer or a frame count different from
+`AE3D_PERF_FRAMES - AE3D_PERF_FROM`. It prints the table below.
 
 ## Where the frames are (2026-09-18, RTX 4070 Ti, 1280x800, 4x MSAA, Vulkan)
 

@@ -6,6 +6,11 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 tmp="$(mktemp -d)"
 cleanup() {
+    if [ -d "$tmp/sampling" ]; then
+        rm -f "$tmp/sampling/build/test_scene"
+        if [ -d "$tmp/sampling/build" ]; then rmdir "$tmp/sampling/build"; fi
+        rmdir "$tmp/sampling"
+    fi
     rm -f "$tmp/worker_a.out" "$tmp/worker_b.out" "$tmp/worker-joined" "$tmp/worker-release"
     rm -f "$tmp/absent.log" "$tmp/absent.status"
     rm -f "$tmp/report.sh" "$tmp/lib-result" "$tmp/lib-report/state" "$tmp/lib-report/build.log"
@@ -613,4 +618,32 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     rmdir build
     cd "$root"
     rmdir "$BUILD_DIR"
+)
+
+# A high fps from an incomplete run must never win the comparison.
+(
+    root=$PWD
+    mkdir -p "$tmp/sampling/build"
+    cd "$tmp/sampling"
+    cat >build/test_scene <<'SCENE'
+#!/usr/bin/env bash
+echo "perf backend=${BACKEND:-vulkan} frames=${MEASURED:-16} fps=120 gpu_shadow_ms=2 gpu_scene_ms=3 gpu_post_ms=1 cpu_ms=4 update_ms=1 draws=45"
+echo "perf stages sky=0.1 opaque=2 occlusion=0.2 transparent=0.5"
+exit "${FAIL_AFTER:-0}"
+SCENE
+    chmod +x build/test_scene
+    export AE3D_PERF_RUNS=1 AE3D_PERF_FRAMES=20 AE3D_PERF_FROM=4
+    unset BACKEND MEASURED FAIL_AFTER
+    report="$(bash "$root/scripts/perf.sh" test_scene)"
+    [[ "$report" == *"| test_scene | 120 | 3.00 |"* ]]
+    for bad in FAIL_AFTER=1 BACKEND=opengl MEASURED=15 AE3D_PERF_FROM=20; do
+        if env "$bad" bash "$root/scripts/perf.sh" test_scene >/dev/null 2>&1; then
+            echo "perf.sh accepted $bad" >&2
+            exit 1
+        fi
+    done
+    rm -f build/test_scene
+    rmdir build
+    cd "$root"
+    rmdir "$tmp/sampling"
 )
