@@ -2637,6 +2637,11 @@ stop inside the car it chases (#1348). `engine.camera_boom_past` takes the
 bodies to go past as a list. The fly camera (`engine.camera_move`) still
 meets the static bodies alone.
 
+For a keyboard replay, call `input.set_gamepad_enabled(engine.input(e), false)`
+before the first poll. This excludes the connected pad's axes and buttons
+while keeping injected pad events. Clearing injections leaves this choice
+intact. Pass `true` to resume reading the physical pad.
+
 `tests/test_camera_collision` flies the camera by injected keys into a
 road, a wall and a corner at 60 and 200 m/s, and holds it, every frame,
 to at least its radius from every box measured from the boxes themselves
