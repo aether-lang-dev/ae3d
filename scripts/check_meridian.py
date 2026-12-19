@@ -111,6 +111,53 @@ def exercise(sock, settings, benchmark=False):
             benchmark_curves(call, key)
             if held != call("camera.get"):
                 raise RuntimeError("the camera moved during the benchmark")
+        # Relight a held view without touching the material or camera.
+        def lights():
+            return call("light.list")["lights"]
+
+        def measure_light(name):
+            sample = call("frame.histogram")
+            bins = sample["luma"]
+            pixels = sample["width"] * sample["height"]
+            if pixels <= 0 or len(bins) != 256 or sum(bins) != pixels or min(bins) < 0:
+                raise RuntimeError("incomplete frame histogram")
+            if not (0 <= sample["white"] <= sample["max_channel"] <= pixels and
+                    0 <= sample["black"] <= bins[0] and sample["white"] <= bins[255]):
+                raise RuntimeError("invalid display endpoint counts")
+            total = 0
+            levels = []
+            for level, count in enumerate(bins):
+                total += count
+                while len(levels) < 3 and total * 100 >= pixels * (5, 50, 95)[len(levels)]:
+                    levels.append(level)
+            print(f"{name} luma p05/50/95 {levels}, black {sample['black']/pixels:.2%}, "
+                  f"white {sample['white']/pixels:.2%}, any channel at max {sample['max_channel']/pixels:.2%}")
+            if levels[-1] == levels[0]:
+                raise RuntimeError(f"{name} has no contrast across the central 90% of the histogram")
+
+        initial = lights()
+        if len(initial) != 4:
+            raise RuntimeError("unexpected Meridian light count")
+        differences = []
+        for label, expected in (("Skylight", 3.8), ("Blue hour", 1.6), ("Stage", 0.5), ("Amber", 4.5)):
+            differences.append(changed(ord("L")))
+            call("frame.step", count=6)
+            measure_light(label)
+            if abs(lights()[0]["intensity"] - expected) > 1e-5:
+                raise RuntimeError("lighting shortcut did not change the key")
+        if min(differences) < 0.02 or lights() != initial:
+            raise RuntimeError("lighting cycle did not visibly change and restore the scene")
+        print(f"Smallest change between lighting rigs {min(differences):.2%}")
+        key(ord("B"))
+        call("frame.step", count=45)
+        key(ord("B"))
+        stopped = lights()
+        call("frame.step", count=12)
+        if (initial[:-1] != stopped[:-1] or stopped != lights() or
+                any(initial[-1][k] == stopped[-1][k] for k in ("position", "color")) or
+                held != call("camera.get")):
+            raise RuntimeError("beacon isolation changed the camera or other lights")
+        print("Beacon moved, changed colour and stopped on a held camera")
         key(291)  # F2
         grade = changed(ord("G"))
         timings = changed(292)  # F3
@@ -158,7 +205,7 @@ def check(executable, benchmark=False):
                    AE3D_AGENT_PORT_FILE=str(port), AE3D_TICK="60", AE3D_FRAMES="",
                    AE3D_OPTIONS_OPEN="1", AE3D_CINEMATIC="1", AE3D_HIDDEN="1",
                    AE3D_FRAME_TRACE="0", AE3D_WIDTH="1280", AE3D_HEIGHT="720",
-                   AE3D_FINISH="0", AE3D_INK="0", AE3D_LOOK="0", AE3D_TAA="0")
+                   AE3D_LIGHT_RIG="0", AE3D_FINISH="0", AE3D_INK="0", AE3D_LOOK="0", AE3D_TAA="0")
         if benchmark:
             env.update(AE3D_WIDTH="1920", AE3D_HEIGHT="1080", AE3D_EYE="0")
         proc = subprocess.Popen([str(executable.resolve())], env=env)
