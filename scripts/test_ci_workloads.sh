@@ -496,11 +496,13 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     start_early_leak test_balance
     wait "$early_leak_pid" || true
+    start_early_leak test_envimage
+    wait "$early_leak_pid"
     start_early_leak test_turn_spot
     wait "$early_leak_pid"
     start_early_leak test_balance
-    run_leak_pool test_balance test_other test_turn_spot
-    test "$(cat "$tmp/reused")" = "$(printf '%s\n' test_balance test_turn_spot test_other)"
+    run_leak_pool test_balance test_other test_turn_spot test_envimage
+    test "$(cat "$tmp/reused")" = "$(printf '%s\n' test_balance test_envimage test_turn_spot test_other)"
     test "$(cat "$tmp/balance-report")" = "1 leak for 64 total leaked bytes"
 )
 

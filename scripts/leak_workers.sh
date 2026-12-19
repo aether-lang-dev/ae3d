@@ -33,7 +33,10 @@ start_early_leak() {
         return 0
     fi
     case "$1" in
-        test_knockdowns|test_balance|test_turn_spot) ;;
+        # test_envimage only reads fixtures and mutates private copies.
+        # Eight eligible Mac jobs through 50501913524 spent a median
+        # 32.5 s scanning it after the ordinary pass.
+        test_envimage|test_knockdowns|test_balance|test_turn_spot) ;;
         test_determinism)
             # Only the suite may publish a trail. Keep the serial path
             # when the caller supplies a shared destination explicitly.

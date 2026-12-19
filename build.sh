@@ -159,7 +159,7 @@ for header in native/*.h native/*/*.h; do
 done
 
 for src in $NATIVE_SOURCES; do
-    base="$(basename "$src")"
+    base="${src##*/}"
     obj="$OBJ_DIR/${base%.*}.o"
     extra="$(ae3d_native_extra_flags "$src")"
     compiler="$(ae3d_native_compiler "$CC" "$src")"
@@ -175,7 +175,7 @@ for obj in "$OBJ_DIR"/*.o; do
     [ -e "$obj" ] || continue
     keep=0
     for src in $NATIVE_SOURCES; do
-        base="$(basename "$src")"
+        base="${src##*/}"
         [ "$obj" = "$OBJ_DIR/${base%.*}.o" ] && keep=1
     done
     # The library is linked again without it: no object being newer than the
@@ -262,7 +262,7 @@ PROGRAM_OBJECTS="$PROGRAM_OBJ_DIR/$NAME.o"
 compile_started=$SECONDS
 $LAUNCHER "$CC" -c $PROGRAM_CFLAGS $FP_FLAGS $VULKAN_CFLAGS $AETHER_COMPILE_FLAGS $PROGRAM_INCLUDES "$GEN" -o "$PROGRAM_OBJ_DIR/$NAME.o"
 for src in $AETHER_SOURCES; do
-    base="$(basename "$src")"
+    base="${src##*/}"
     obj="$PROGRAM_OBJ_DIR/${base%.*}.o"
     $LAUNCHER "$CC" -c $CFLAGS $FP_FLAGS $VULKAN_CFLAGS $AETHER_COMPILE_FLAGS $PROGRAM_INCLUDES "$src" -o "$obj"
     PROGRAM_OBJECTS="$PROGRAM_OBJECTS $obj"
