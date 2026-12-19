@@ -41,6 +41,38 @@ def exercise(sock, settings):
         if held != call("camera.get"):
             raise RuntimeError("pause did not hold the camera")
 
+        # Hide the panel before comparing materials. The label alone
+        # cannot satisfy the image check and the view remains paused.
+        key(256)  # Escape
+        call("frame.step", count=4)
+        if held != call("camera.get"):
+            raise RuntimeError("closing the menu moved the paused view")
+        models = call("scene.tree")["models"]
+        index, = [model["index"] for model in models if model["name"] == "Trefoil"]
+
+        def surface(expected, metal, coat):
+            model = call("model.get", index=index)
+            if (abs(model["roughness"] - expected) > 1e-6 or
+                    model["metallic"] != metal or model["clearcoat"] != coat):
+                raise RuntimeError(f"unexpected surface {model}")
+
+        surface(0.19, 1, 0)
+        finishes = []
+        for preset in ((0.07, 1, 0), (0.24, 1, 0), (0.32, 0, 1), (0.19, 1, 0)):
+            finishes.append(changed(ord("M")))
+            surface(*preset)
+        roughness = []
+        for value in (0.04, 0.12, 0.28, 0.50, 0.85, 0.19):
+            roughness.append(changed(ord("N")))
+            surface(value, 1, 0)
+        if held != call("camera.get"):
+            raise RuntimeError("the camera moved during material comparisons")
+        # Adjacent polished settings may sample the same probe mip.
+        # Verify every value above and visible contrast over the whole range.
+        print(f"Smallest finish change {min(finishes):.2%}, largest roughness change {max(roughness):.2%}")
+        if min(finishes) < 0.005 or max(roughness) < 0.01:
+            raise RuntimeError("material controls did not change the held view")
+        key(291)  # F2
         grade = changed(ord("G"))
         timings = changed(292)  # F3
         print(f"Changed pixels with the camera held, grade {grade:.2%}, timings {timings:.2%}")
@@ -72,7 +104,7 @@ def check(executable):
                    AE3D_AGENT_PORT_FILE=str(port), AE3D_TICK="60", AE3D_FRAMES="",
                    AE3D_OPTIONS_OPEN="1", AE3D_CINEMATIC="1", AE3D_HIDDEN="1",
                    AE3D_FRAME_TRACE="0", AE3D_WIDTH="1280", AE3D_HEIGHT="720",
-                   AE3D_LOOK="0", AE3D_TAA="0")
+                   AE3D_FINISH="0", AE3D_INK="0", AE3D_LOOK="0", AE3D_TAA="0")
         proc = subprocess.Popen([str(executable.resolve())], env=env)
         try:
             deadline = time.monotonic() + 60

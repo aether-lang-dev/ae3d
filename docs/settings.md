@@ -149,6 +149,18 @@ The camera and lighting continue to move with the panel open. Press
 **P** to hold the scene still, **G** to cycle colour grades, **C** to
 toggle tracking and **F3** to compare frame times.
 
+For a material comparison, pause on the moving light with **P**.
+**M** cycles gold, silver, copper and red lacquer. **N** steps through
+the authored roughness, 4%, 12%, 28%, 50% and 85%. The brushed map
+remains bound. The lacquer keeps its own clear coat over the base.
+Open **F2** to read the active finish and base roughness. These choices
+are temporary. Set `AE3D_FINISH=0..3` for the starting finish.
+The wet ceramic study (`AE3D_INK=1`) keeps its own surface and ignores
+both material shortcuts.
+
+Silver and copper use the linear equivalents of the sRGB values in
+[Filament's conductor reference](https://google.github.io/filament/main/filament.html#materialsystem/standardmodel/reflectanceremapping/metals).
+
 * **Ray reflections**, **Screen reflections** and **Volumetric fog**
   independently allow or block effects requested by the scene. Meridian
   reports whether ray reflections are active. Allow still requires
