@@ -53,7 +53,8 @@ the shadow work's four (the sorts, the rays' structure with the skinned
 figures posed into it, and maps for the cascades and lamps for their faces),
 and the newer passes' own (#1275):
 
-- `lighting` covers sky capture, clouds, screen occlusion and dynamic probe updates before scene draws.
+- `clouds` measures the cloud march and temporal reprojection. The sky composite stays in `sky`.
+- `lighting` covers sky capture, screen occlusion and dynamic probe updates before scene draws.
 - `lamps` covers static face updates, atlas copies and moving casters. The `maps` stage now measures the cascades alone.
 
 - `grass`: the grass fields the device places, placed (a compute pass

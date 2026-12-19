@@ -134,6 +134,14 @@ case "$TIER:$SHARD" in
     leaks:1/4|leaks:4/5) export AE3D_KNOCK_BATCH=2 ;;
     *) unset AE3D_KNOCK_BATCH ;;
 esac
+# On run 50433086642 the balance sweep took 440 s plus 769 s under
+# leaks, partially overlapped. Send the 100 base knockdowns to the
+# other Intel worker. Keep the 300 landing cases and behaviours together.
+case "$TIER:$SHARD" in
+    leaks:3/4) export AE3D_BALANCE_BATCH=1 ;;
+    leaks:2/4) export AE3D_BALANCE_BATCH=2 ;;
+    *) unset AE3D_BALANCE_BATCH ;;
+esac
 # Rotate optimised examples separately. The editor runner gets two in
 # five of each group. Scenes need all the examples on their own runner.
 example_sources() {
@@ -289,7 +297,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             mine=$((checksum % 5))
                             case "$name" in
                                 test_deaths) mine=4 ;;
-                                test_balance) mine=2 ;;
+                                test_balance)
+                                    mine=2
+                                    if [ "$SHARD" = 3/4 ]; then mine=3; fi ;;
                                 test_knockdowns)
                                     mine=3
                                     if [ "$SHARD_COUNT" = 4 ]; then

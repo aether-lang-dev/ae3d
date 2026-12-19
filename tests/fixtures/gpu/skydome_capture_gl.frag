@@ -149,25 +149,27 @@ vec3 ae3d_shaders_skydome_night_sky(vec3 dir, vec3 moon, float night) {
 }
 
 vec3 ae3d_shaders_skydome_sky_at(vec3 dir, sampler2D skybox, int kind, vec3 sky_sun, vec3 cloud_sun, vec3 cloud_sun_colour, float turbidity, vec3 flat_colour, float overcast, vec3 overcast_colour) {
-    float theta = atan(dir.z, dir.x);
-    float phi = asin(dir.y);
-    float u = (theta + 3.14159265) / 6.28318531;
-    float v = (phi + 1.57079633) / 3.14159265;
-    vec3 sky_colour = textureLod(skybox, vec2(u, v), 0.0).rgb;
+    vec3 sky_colour = flat_colour;
+    vec3 broad = flat_colour;
     if (kind == 1) {
         vec3 hour_sun = normalize(sky_sun);
         sky_colour = ae3d_shaders_skydome_procedural_sky(dir, hour_sun, cloud_sun_colour, turbidity);
         float night = 1.0 - smoothstep(-0.14, -0.02, hour_sun.y);
         sky_colour = sky_colour + ae3d_shaders_skydome_night_sky(dir, normalize(cloud_sun), night);
-    }
-    if (kind == 2) {
-        sky_colour = flat_colour;
-    }
-    if (overcast > 0.0) {
-        vec3 broad = sky_colour;
-        if (kind != 1) {
+        broad = sky_colour;
+    } else {
+        float theta = atan(dir.z, dir.x);
+        float phi = asin(dir.y);
+        float u = (theta + 3.14159265) / 6.28318531;
+        float v = (phi + 1.57079633) / 3.14159265;
+        if (kind != 2) {
+            sky_colour = textureLod(skybox, vec2(u, v), 0.0).rgb;
+        }
+        if (overcast > 0.0) {
             broad = textureLod(skybox, vec2(u, v), 4.0).rgb;
         }
+    }
+    if (overcast > 0.0) {
         float luma = dot(broad, vec3(0.299, 0.587, 0.114));
         sky_colour = mix(sky_colour, overcast_colour * (0.35 + 0.65 * luma), clamp(overcast, 0.0, 1.0));
     }
@@ -257,7 +259,7 @@ float ae3d_shaders_skydome_cloud_sun_shade(vec3 p, vec3 sun, float cover, vec2 d
 }
 
 vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, vec2 drift, float dither, float near_steps, float far_steps, vec3 eye, vec3 cloud_sun, vec3 cloud_sun_colour, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
-    if (cover <= 0.0 || dir.y <= 0.03) {
+    if (cover <= 0.0 || dir.y <= 0.04) {
         return vec4(0.0);
     }
     float t0 = 1400.0 / dir.y;
