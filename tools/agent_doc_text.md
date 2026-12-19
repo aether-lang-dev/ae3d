@@ -163,6 +163,15 @@ program's last lines reach the terminal. A crash puts them back before its
 stack trace. The last 4,096 lines are kept, and an answer carries at most
 1,024. `AE3D_CONSOLE=0` leaves the streams alone.
 
+## Inspecting material settings
+
+Call `model.get` with a model index or request `scene.tree` with
+`detail=true` to inspect several models together. When the model has a
+surface, the response includes `diffuse`, `metallic`, `roughness`,
+`clearcoat` and `clearcoat_roughness`. These are material factors before
+texture sampling. A model without a primary material uses the first
+group's material when available.
+
 ## Reading pixels
 
 `frame.capture` reads the finished frame into the engine; `frame.pixel` and
