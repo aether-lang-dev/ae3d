@@ -33,7 +33,10 @@ start_early_leak() {
         return 0
     fi
     case "$1" in
-        test_knockdowns|test_balance|test_turn_spot) ;;
+        # test_envimage only reads fixtures and mutates private copies.
+        # Eight eligible Mac jobs through 50501913524 spent a median
+        # 32.5 s scanning it after the ordinary pass.
+        test_envimage|test_knockdowns|test_balance|test_turn_spot) ;;
         test_determinism)
             # Only the suite may publish a trail. Keep the serial path
             # when the caller supplies a shared destination explicitly.
@@ -48,11 +51,11 @@ start_early_leak() {
             # under build/. Never let the two processes share those files.
             mkdir -p "$leak_dir/stream/build" || return 0
             ;;
-        test_gpu_sky)
+        test_gpu_sky|test_gpu_upscale|test_gpu_ssao)
             # Golden generation writes shared fixtures. During normal CI
             # Aether's os.temp_dir() respects TMPDIR for GLSL and SPIR-V.
             [ -z "${AE3D_GPU_WRITE_GOLDEN+x}" ] || return 0
-            mkdir "$leak_dir/sky" || return 0
+            mkdir "$leak_dir/$1" || return 0
             ;;
         *) return 0 ;;
     esac
@@ -64,7 +67,7 @@ start_early_leak() {
     fi
     early_leak_name=$1
     (
-        if [ "$1" = test_gpu_sky ]; then export TMPDIR="$leak_dir/sky"; fi
+        case "$1" in test_gpu_*) export TMPDIR="$leak_dir/$1" ;; esac
         if [ "$1" = test_stream ]; then
             executable="$PWD/build/$1"
             cd "$leak_dir/stream" || exit 1

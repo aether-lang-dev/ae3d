@@ -101,6 +101,32 @@ control the base roughness independently of the lacquer's clear coat.
 Press **M** to cycle the finishes or **N** to step the roughness. To
 start with silver, add `AE3D_FINISH=1` to the command above.
 Press **F3** for the frame graph and the three costliest GPU passes.
+
+[Watch silver under four lighting setups](images/meridian-lighting.webp)
+or follow the same camera path live. The beacon changes colour as it
+moves around the sculpture. Look for its reflection on the inside curves.
+
+```bash
+AE3D_API=vulkan AE3D_PROBE_SIZE=512 AE3D_CINEMATIC=1 \
+  AE3D_LIGHT_TOUR=1 AE3D_FINISH=1 ./build/atrium
+```
+
+The tour changes lighting every three seconds. **P** holds the shot.
+Press **L** to leave the tour and cycle Amber, Skylight, Blue hour and Stage. These presets
+move the sun, rebalance the two fill lights and request one new reflection
+capture. The clerestory and canopy provide broad highlights on the metal.
+Set `AE3D_SOFTBOXES=0` to compare the original colonnade with these two
+draws disabled. Start on a particular rig with `AE3D_LIGHT_RIG=0` through `3`.
+
+Press **P** to hold the camera and sculpture, then **B** to sweep only
+the beacon. Watch the coloured light travel along the brushed metal.
+Press **B** again to freeze it, or **P** to resume the full scene.
+
+Pause with **P** and press **T** to compare the ACES fit with Khronos
+PBR Neutral. Look at the colour of the brightest reflections along the
+curves. Press **T** again or open **F2** to end the preview. Save a choice
+under **Tone mapping** in the graphics panel.
+
 Press **F2** to compare graphics settings next to the sculpture. **Escape**
 saves your settings and returns to the scene. Press **G** while paused to compare neutral, tungsten, cool and monochrome
 grades on the same composition. Set `AE3D_LOOK=2` to start with the cool grade.

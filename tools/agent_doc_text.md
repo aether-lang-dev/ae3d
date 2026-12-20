@@ -174,6 +174,17 @@ group's material when available.
 
 ## Reading pixels
 
+`frame.histogram` reads the finished frame on demand. The reply includes
+`frame`, `width`, `height` and `luma`, an array of 256 counts in order from
+darkest to brightest. The bin is the nearest integer to
+`0.2126 R + 0.7152 G + 0.0722 B` on the encoded RGB bytes, using the
+[BT.709 weights](https://www.itu.int/rec/R-REC-BT.709). Alpha is ignored.
+`black` and `white` count exact RGB black and white. `max_channel` counts
+each pixel with at least one channel at 255 once, including white.
+A bright saturated colour can reach that endpoint without appearing in
+the last luma bin. These counts describe the display image after tone
+mapping and cannot measure the original HDR radiance.
+
 `frame.capture` reads the finished frame into the engine; `frame.pixel` and
 `frame.region` answer questions about it. Regions are summarised where the
 pixels are, so a 1280x720 rectangle costs an answer of about twenty bytes

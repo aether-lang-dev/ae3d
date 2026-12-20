@@ -206,6 +206,18 @@ DLSS goes through NVIDIA Streamline on Vulkan. With
 sit beside the program). `AE3D_DLSS=n` picks the mode. Without the SDK the
 stub is built and `engine.set_dlss` reports the feature absent.
 
+Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
+both display curves against their native references. The surface-less
+test exercises fallback only. On Windows with the signed
+[Streamline 2.14.16 runtime](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16),
+device creation can report three unsupported Vulkan hooks for
+`CmdBindPipeline`, `CmdBindDescriptorSets` and `BeginCommandBuffer`.
+These also reproduce on a standalone Vulkan device before drawing.
+The [common plugin](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/source/plugins/sl.common/common.json)
+requests hooks absent from the [plugin manager's Vulkan map](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/source/core/sl.plugin-manager/pluginManager.cpp#L1587).
+Check mode retention and output after evaluation. A successful startup
+alone does not verify reconstruction.
+
 ## The gate: `ci.sh`
 
 `./ci.sh` is the whole gate, run on the machine a change is written on
@@ -304,7 +316,7 @@ to read them.
 | `AE3D_RAY_AO=1` | ambient occlusion by ray in the screen-space pass's place |
 | `AE3D_GI=auto\|rt\|sky\|off` | the global illumination: the probes' (`rt`, where the GPU traces), the sky's light alone, none; `auto` the most the device does |
 | `AE3D_CLUSTERS=auto\|on\|off` | a big mesh drawn at the detail its distance needs, chosen on the device each frame ([rendering.md](rendering.md#the-cluster-cut)); `auto` wherever the device can |
-| `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 6 DLAA) |
+| `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 4 ultra performance, 6 DLAA) |
 | `AE3D_RENDER_SCALE=50` | draw the scene at half the window's size, the composite scaling it up |
 | `AE3D_TIME=HHMM` | the time of day, where a scene takes one |
 | `AE3D_WEATHER=rain\|snow\|dust\|storm` | the weather over a scene that takes one; `AE3D_WEATHER_LEVEL` its strength |

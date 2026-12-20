@@ -309,6 +309,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                     if [ "$SHARD_COUNT" = 4 ]; then
                                         if [ "$SHARD_INDEX" = 1 ]; then mine=1; fi
                                     elif [ "$SHARD_INDEX" = 4 ]; then mine=4; fi ;;
+                                # On macos-2 the isolated entity budget
+                                # blocks the early SSAO heap scan. The
+                                # first shard can run it beside the build.
+                                test_gpu_ssao) if [ "$SHARD_COUNT" = 4 ]; then mine=0; fi ;;
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
