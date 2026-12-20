@@ -1513,7 +1513,7 @@ vec3 ae3d_shaders_lit_scene_reflection(vec3 r, float rough) {
     return probed.xyz + sky * probed.w;
 }
 
-vec3 ae3d_shaders_lit_coat_sky(vec3 base, vec3 v, vec3 coat_n, float coat, float coat_rough) {
+vec3 ae3d_shaders_lit_coat_sky(vec4 bounce, vec3 base, vec3 v, vec3 coat_n, float coat, float coat_rough) {
     if (coat <= 0.0 || world.gi_off != 0) {
         return base;
     }
@@ -1523,7 +1523,8 @@ vec3 ae3d_shaders_lit_coat_sky(vec3 base, vec3 v, vec3 coat_n, float coat, float
         return covered;
     }
     vec2 ab = texture(brdf_lut, vec2(nv, coat_rough)).xy;
-    return covered + ae3d_shaders_lit_scene_reflection(reflect(-v, coat_n), coat_rough) * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
+    vec3 seen = mix(ae3d_shaders_lit_scene_reflection(reflect(-v, coat_n), coat_rough), bounce.xyz, bounce.w);
+    return covered + seen * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
 }
 
 vec3 ae3d_shaders_lit_sky_irradiance(vec3 n) {
@@ -2052,7 +2053,7 @@ void main() {
         baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, uv).x - 1.0);
     }
     float shut = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion() * baked_ao;
-    vec3 colour0 = ae3d_shaders_lit_coat_sky(ae3d_shaders_lit_sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
+    vec3 colour0 = ae3d_shaders_lit_coat_sky(vec4(0.0), ae3d_shaders_lit_sky_lit(norm, view_dir, albedo, f0, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     vec3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
     vec3 colour3 = colour2 * material.exposure;
