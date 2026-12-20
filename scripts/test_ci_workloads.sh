@@ -21,7 +21,7 @@ cleanup() {
         rm -f "$tmp/stamp/"{ae,aetherc,stamp.sh}
         rmdir "$tmp/stamp/"{src,deps/aephysics,deps,native/platform,native/dlss,native} "$tmp/stamp"
     fi
-    rm -f "$tmp/pinned" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
+    rm -f "$tmp/pinned" "$tmp/pinned_all" "$tmp/next" "$tmp/d.ae" "$tmp/e.ae" "$tmp/f.ae" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/tests/test_settle.ae" "$tmp/tests/test_walk_round_body.ae" "$tmp/test_settle.status" "$tmp/test_walk_round_body.status"
     rm -f "$tmp/tests/test_jump.ae" "$tmp/tests/test_crawl.ae" "$tmp/test_jump.status" "$tmp/test_crawl.status"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
@@ -322,7 +322,25 @@ awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk "$tmp/a.ae" "$tmp/b.ae"
 grep -Fxq "$tmp/a.ae tuple-source 0" "$tmp/parts"
 grep -Fxq "$tmp/b.ae library 0" "$tmp/parts"
 grep -Fxq "$tmp/c.ae tuple-source 0" "$tmp/parts"
-sed -e 's/ shader-source / library /' -e 's/ tuple-source / library /' "$tmp/pinned" | diff -u "$tmp/whole" -
+# A quote of the suite's own that calls an engine @quotable function stays
+# off the library on every compiler (Aether #4138): its tree there has no
+# helper. A quote with none, and engine shaders quoted in the library, stay on.
+awk -v compiler_ref=v0.1007.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/next"
+for suite in test_screen_stage test_vk_stages test_pushers test_lit_hooks test_lit_hooks_drawn; do
+    grep -Fxq "tests/$suite.ae quotable-source 0" "$tmp/next"
+done
+for suite in test_quoted_hashes test_gpu_fxaa test_gpu_depth test_fog_height; do
+    grep -Fxq "tests/$suite.ae library 0" "$tmp/next"
+done
+printf '%s\n' 'import ae3d.shaders.depth' 'f() {' '    depth.depth_copy(t)' '    s = fragment("a") quote | uv: vec2 | {' '        x = 1.0' '    }' '    depth.camera_sky(0.5)' '}' > "$tmp/d.ae"
+printf '%s\n' 'import ae3d.shaders.depth' '    s = fragment("b") quote | uv: vec2 | {' '        if depth.camera_sky(d) { return 1.0 }' '    }' > "$tmp/e.ae"
+printf '%s\n' 'import ae3d.shaders.depth (camera_sky)' '    s = fragment("c") quote | d: float | -> camera_sky(d)' > "$tmp/f.ae"
+awk -v compiler_ref=v0.1007.0 -f scripts/suite_routes.awk "$tmp/d.ae" "$tmp/e.ae" "$tmp/f.ae" > "$tmp/parts"
+grep -Fxq "$tmp/d.ae library 0" "$tmp/parts"
+grep -Fxq "$tmp/e.ae quotable-source 0" "$tmp/parts"
+grep -Fxq "$tmp/f.ae quotable-source 0" "$tmp/parts"
+sed -E 's/ (shader|tuple|quotable)-source / library /' "$tmp/pinned" > "$tmp/pinned_all"
+sed -E 's/ (shader|tuple|quotable)-source / library /' "$tmp/whole" | diff -u - "$tmp/pinned_all"
 
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
