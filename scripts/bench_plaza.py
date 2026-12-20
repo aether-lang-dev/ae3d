@@ -56,7 +56,10 @@ def profile(lines, section):
 
 def run(path, seed, stances=False, viewer=False, figures=24):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AE3D_")}
-    env.update(AE3D_FRAMES=str(FRAMES), AE3D_TICK="60", AE3D_FIGURES=str(figures),
+    # The motion run is hidden. Request immediate presentation to
+    # avoid measuring a monitor refresh wait on Vulkan. The separate
+    # plaza_budget.py comparison checks the actual mode on both runs.
+    env.update(AE3D_PRESENT="immediate", AE3D_FRAMES=str(FRAMES), AE3D_TICK="60", AE3D_FIGURES=str(figures),
                AE3D_HIDDEN="1", AE3D_SEED=str(seed), AE3D_HASH="1",
                AE3D_PROFILE="1", AE3D_EACH="1", AE3D_WIDTH="640", AE3D_HEIGHT="360")
     if viewer:

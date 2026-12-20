@@ -39,6 +39,10 @@ start_early_leak() {
             # when the caller supplies a shared destination explicitly.
             [ -z "${AE3D_DETERMINISM_TRAIL:-}" ] || return 0
             ;;
+        # Fixed-step motion capture checks read the fixtures in memory.
+        # In run 50512209392 this scan took 32 s, with 530 s between
+        # the regular pass finishing and the knockdowns scan starting.
+        test_combat_takes) ;;
         test_stream)
             # The drive writes its own world, textures and round-trip files
             # under build/. Never let the two processes share those files.
