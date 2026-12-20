@@ -454,8 +454,14 @@ not bodies at all but a model each, stepped with the world.
   it, the game blips through `set_throttle` and slips the clutch through
   `set_clutch`, heel and toe. `engine_throttle` is the throttle the engine
   is on, not the pedal: through traction control, open through a blip
-  (`blipping`), held at idle, shut at the limiter. The car's sound is told
-  it, so a downshift's blip is heard on load. `save` and `restore` take the car's whole
+  (`blipping`), held at idle, shut at the limiter. An ECU's blip ends once
+  the revs arrive (54 to 62 ms for the reference car); a spec's `blip_time`
+  holds it open at least that long while the drive is cut or taking up, as
+  a driver's heel and toe does (0.1 to 0.3 s), the revs flaring over the
+  gear's and the clutch pulling them back. The car's sound is told the
+  load over each step's sub-steps (`heard_load`), not its end, so a
+  downshift's blip is heard on load and as long at any step rate the car
+  holds at (#1560). `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
 - **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
   damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,

@@ -81,7 +81,7 @@ exports (
     request_capture, capture_ready, capture_pixels, capture_width, capture_height, snapshot, record_frame,
     renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_reflection_probe_add, renderer_reflection_probe_place,
     renderer_reflection_probe_remove, renderer_reflection_probe_recapture, renderer_reflection_probes, renderer_reflection_probe_face, renderer_reflection_level_mean,
-    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_light, renderer_view_shadow_atlases, renderer_view_shadow_sizes,
+    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_light, renderer_view_set_shadows, renderer_view_shadow_atlases, renderer_view_shadow_sizes,
     renderer_view_width, renderer_view_height, renderer_view_set_exposure, renderer_view_pixels, renderer_view_blit,
     live_shadow_targets, renderer_add_model, renderer_remove_model, renderer_set_overlay
 )
@@ -329,6 +329,9 @@ struct VKRenderer {
     probe_eye: Vec3
     view_targets: ptr
     view_kept: ptr
+    // What a metre a metre off spans on the window's frame, in pixels, as
+    // its last frame drew: a view's instance levels go by it (#1553).
+    window_pixels: float
 }
 
 available() -> bool {
@@ -4228,6 +4231,15 @@ let_go_meadow(r: *VKRenderer, leaving: *Model) {
         vkgrass.destroy(map.vk_grass)
         map.vk_grass = 0
     }
+    // And the views' own placements of it (swap_grass).
+    if r.views != null {
+        k = 0
+        while k < list.size(r.views) {
+            v = list.get_raw(r.views, k) as *VKView
+            if v != null { forget_view_grass(v.kept as *ViewKept, map as ptr) }
+            k = k + 1
+        }
+    }
 }
 
 renderer_remove_model(r: *VKRenderer, m: *Model) {
@@ -5349,7 +5361,17 @@ struct ViewKept {
     cloud_phase: int
     map_drawn: bool
     shadow_space: Mat4
+    // A view's own grass placements (#1553): for each grass field it has
+    // drawn, the field's map and the view's handle in ae3d.vkgrass, swapped
+    // with the window's in place_grass's MeadowMap.vk_grass while it draws
+    // (swap_grass). VIEW_GRASS of each, made the first time.
+    grass_maps: ptr                // ptr[VIEW_GRASS], *MeadowMap, null free
+    grass_handles: ptr             // int[VIEW_GRASS]
 }
+
+// The grass fields a view keeps its own placements of (ViewKept): as many
+// as ae3d.vkgrass places.
+const VIEW_GRASS = 8
 
 struct VKView {
     width: int
@@ -5358,10 +5380,82 @@ struct VKView {
     frame: ptr              // vkframe's: the view's history
     kept: ptr               // *ViewKept
     texture: int            // the final image, as a material samples it
+    unshadowed: bool        // drawn with no shadow pass of its own (renderer_view_set_shadows)
 }
 
 // The renderer's values and a view's exchanged: the window's kept in `k`
 // while the view's are in, and the view's back in it when they are out.
+// A view's grass placements swapped with the window's (#1553): each grass
+// field the device places, its map's handle (MeadowMap.vk_grass) exchanged
+// with the view's own for it, one made by place_grass the first frame the
+// view draws the field. So a view places the blades its camera sees and
+// draws those, and the window's frame its own. One placement a field a
+// frame, the first asked for, and a mirror's view drawn in the update
+// before the frame left the window's frame drawing the blades placed for
+// the mirror's camera: with its far plane at 8 m, a lawn with a fraction
+// of its blades, each drawn larger (Paddock, view_thins_grass).
+fn swap_grass(r: *VKRenderer, k: *ViewKept) {
+    if k.grass_maps == null {
+        k.grass_maps = calloc(VIEW_GRASS, 8)
+        k.grass_handles = calloc(VIEW_GRASS, 4)
+    }
+    maps = k.grass_maps as ptr[]
+    handles = k.grass_handles as int[]
+    done = calloc(VIEW_GRASS, 4) as int[]
+    i = 0
+    while i < list.size(r.models) {
+        m = list.get_raw(r.models, i) as *Model
+        if m != null && device_grass(m) {
+            map = (m.meadow as *Meadow).map
+            slot = 0 - 1
+            free_slot = 0 - 1
+            j = 0
+            while j < VIEW_GRASS {
+                if maps[j] == map { slot = j }
+                if maps[j] == null && free_slot < 0 { free_slot = j }
+                j = j + 1
+            }
+            if slot < 0 && free_slot >= 0 {
+                slot = free_slot
+                maps[slot] = map
+                handles[slot] = 0
+            }
+            if slot >= 0 && done[slot] == 0 {
+                mm = map as *MeadowMap
+                h = mm.vk_grass
+                mm.vk_grass = handles[slot]
+                handles[slot] = h
+                done[slot] = 1
+            }
+        }
+        i = i + 1
+    }
+    free(done as ptr)
+}
+
+// A view's grass placements let go: every one, or only `map`'s (null for
+// every one), the field gone from the renderer or the view freed.
+fn forget_view_grass(k: *ViewKept, map: ptr) {
+    if k == null || k.grass_maps == null { return }
+    maps = k.grass_maps as ptr[]
+    handles = k.grass_handles as int[]
+    j = 0
+    while j < VIEW_GRASS {
+        if maps[j] != null && (map == null || maps[j] == map) {
+            if handles[j] != 0 { vkgrass.destroy(handles[j]) }
+            handles[j] = 0
+            maps[j] = null
+        }
+        j = j + 1
+    }
+    if map == null {
+        free(k.grass_maps)
+        free(k.grass_handles)
+        k.grass_maps = null
+        k.grass_handles = null
+    }
+}
+
 fn swap_kept(r: *VKRenderer, k: *ViewKept) {
     a = r.prev_view
     r.prev_view = k.prev_view
@@ -5796,17 +5890,33 @@ renderer_view_render(r: *VKRenderer, handle: int, cam: *Camera, light: *Light) {
     if v == null || !r.initialized || r.viewing { return }
     vktargets.view_save(r.view_targets)
     vktargets.view_load(v.targets)
+    // Unshadowed (renderer_view_set_shadows), no shadow pass of its own and
+    // no atlases.
+    shadowed = vkframe.shadows()
+    if v.unshadowed { vkframe.set_shadows(false) }
     // Its atlases on its first frame with shadows on.
     if vkframe.shadows() && !vktargets.view_shadows_held() { vktargets.view_shadows_make() }
     vkframe.view_frame_in(v.frame)
     swap_kept(r, v.kept as *ViewKept)
     r.viewing = true
+    swap_grass(r, v.kept as *ViewKept)
     renderer_render(r, cam, light)
+    swap_grass(r, v.kept as *ViewKept)
     r.viewing = false
+    vkframe.set_shadows(shadowed)
     swap_kept(r, v.kept as *ViewKept)
     vkframe.view_frame_out(v.frame)
     vktargets.view_save(v.targets)
     vktargets.view_load(r.view_targets)
+}
+
+// Whether the view is drawn with shadows (#1553): on, as made, it fits and
+// draws cascades and lamps' atlases of its own for its camera; off, none,
+// and it is drawn unshadowed. A wing mirror 52 mm tall shows no shadow
+// worth its pass: the view's shadow stage cost Paddock's race 0.5 ms.
+renderer_view_set_shadows(r: *VKRenderer, handle: int, on: bool) {
+    v = view_of(r, handle)
+    if v != null { v.unshadowed = !on }
 }
 
 // The view's picture as RGBA bytes, top row first, `width` by `height`: the
@@ -5849,6 +5959,7 @@ renderer_view_free(r: *VKRenderer, handle: int) {
     r.lamp_shadows = null
     r.light_grid = null
     swap_kept(r, v.kept as *ViewKept)
+    forget_view_grass(v.kept as *ViewKept, null)
     free(v.targets)
     free(v.frame)
     heap.free(v.kept)
@@ -6019,6 +6130,21 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     if !r.viewing { draw_probe_faces(r, light) }
     r.frames = r.frames + 1
     r.hidden_layers = cam.hidden_layers
+    // The instance levels at the camera's scale (core.camera_set_lod_scale)
+    // and, for a view, at the window's screen size: a level switches where
+    // a copy spans what it spans on the window's frame at its distance, so
+    // a view a quarter of the window's lines draws a copy four times as
+    // near at the level the window draws it (UE5's levels by screen size).
+    // Taken at the window's distances, a 52 mm mirror drew the window's
+    // detail (Paddock, #1553).
+    spans = cam.projection.m5 * (vkframe.render_height() as float) * 0.5
+    lod_scale = core.camera_lod_scale(cam)
+    if r.viewing {
+        if spans > 0.000001 && r.window_pixels > 0.000001 { lod_scale = lod_scale * r.window_pixels / spans }
+    } else if !r.probing {
+        r.window_pixels = spans
+    }
+    core.set_instance_lod_scale(lod_scale)
     g_lod_x = cam.position.x
     g_lod_y = cam.position.y
     g_lod_z = cam.position.z

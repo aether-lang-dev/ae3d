@@ -3303,6 +3303,44 @@ keeps of a camera:
 - the matrices its motion vectors are made from and the jitter's count;
 - its exposure (`backend_view_set_exposure`), which the window's adaptation
   does not follow.
+- its own placement of each grass field the device places (#1553), so its
+  camera's blades are its own and the window's frame keeps the ones placed
+  for the window's camera. Placed once a frame for whichever camera asked
+  first, a mirror's view drawn in the update left the window's lawn with the
+  blades placed for the mirror (far plane 8 m): a fraction of them, each
+  drawn larger. With its own, the window's frame is the same to the pixel
+  with the view and without (test_grass).
+
+**A small view costs what it shows** (#1553). A wing mirror is a quarter of
+the window's lines and shows shapes, not detail, so four switches keep its
+cost to what it shows:
+
+- **Its instance levels go by its size.** A copy's level is chosen by its
+  distance from the eye (`core.choose_levels`) times a scale the renderer sets
+  as each frame begins: for a view, the window's pixels per unit of depth
+  over the view's (the projections' vertical scale times each target's
+  height), so a view 90 lines tall under a window 240 tall with the same
+  field of view takes each copy to be 2.67 times as far and switches each
+  level at that fraction of its distance. The window keeps 1, as authored.
+  `core.camera_set_lod_scale(camera, s)` multiplies it for the camera, as
+  Unity's LOD bias (the other way round) and UE5's per-view screen-size
+  scale do: 2 is a level sooner as a level is twice as far, 0 or 1 is as
+  authored. The scale is part of the frame's cached levels, so a view and
+  the window never share a choice (test_instance_lod at a scale of 2: no
+  copy coarser than twice its distance asks, and fewer at full detail;
+  test_grass reads 2.67 for the view, 5.33 with its camera at 2, and 1 for
+  the window).
+- **It can be drawn without shadows.** `engine_view_set_shadows(e, view,
+  false)` (`vulkan.renderer_view_set_shadows`) draws the view with no shadow
+  passes of its own and holds no atlas while it is off; the window's stay
+  on. Vulkan only, as the view's light is.
+- **What it draws is chosen as the window's is.** A model on a render layer
+  (`core.model_set_render_layer`) is left out of a camera that hides the
+  layer (`core.camera_set_hidden_layers`), and the camera's far plane culls
+  what lies past it (the frustum's sixth plane).
+- **Its time is its own.** With the profiler on, a view's GPU stages are
+  timed in sections of their own, `gpu view: <stage>`, beside the window's
+  `gpu: <stage>`, so a mirror's cost reads apart from the frame's.
 
 The scene's settings are shared: the post chain, the shadow distance, the sky,
 the models, the lights and the textures. A view does not run the probes (it

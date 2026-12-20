@@ -117,10 +117,10 @@ import ae3d.crumple
 import ae3d.crumple (Crumple, Crush)
 import ae3d.dent
 import ae3d.enginevoice
-import ae3d.enginevoice (Voice, Bank)
+import ae3d.enginevoice (Voice, Bank, Blend)
 
-exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, set_wheel_still_spin, wheel_still_spin, set_wheel_strength, wheel_strength, on_wheel_off, wheels_torn, tear_wheel, wheel_link_load, WHEEL_MASS, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
-         sound_outlet, sound_outlet_bank, sound_generated, sound_outlet_generated, sound_outlet_place, sound_outlets, outlet_sound_of, OUTLETS,
+exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, set_wheel_still_spin, wheel_still_spin, set_wheel_strength, wheel_strength, set_wheel_stiffness, wheel_stiffness, LINK_STIFFNESS, on_wheel_off, wheels_torn, tear_wheel, wheel_link_load, WHEEL_MASS, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
+         sound_outlet, sound_outlet_bank, sound_blended, sound_outlet_blend, sound_generated, sound_outlet_generated, sound_outlet_place, sound_outlets, outlet_sound_of, OUTLETS,
          set_voice_budget, voice_budget, voices_made, voices_virtual, outlet_made, VOICE_BUDGET, AUDIBLE_FLOOR, VIRTUAL_HOLD,
          sound_bank, sound_event, engine_events, sound_levels, squeal_heard, wind_heard, squeal_wave, wind_wave, surface_sound, surface_heard, surface_source, gravel_wave, grass_wave, kerb_wave, SURFACE_SOUNDS, SURFACE_LAW, SHIFT, LIMITER, BACKFIRE,
          feel, set_zone, ZONE_ENGINE, ZONE_RADIATOR, ZONE_FRONT_WING, ZONE_REAR_WING,
@@ -262,6 +262,14 @@ const KIND_CAR_HITS = 14
 // own (set_wheel_strength's mass).
 const WHEEL_MASS = 20.0
 
+// A corner's links' stiffness where the game states none
+// (set_wheel_stiffness), N/m: a formula car's rod-ended steel links, a
+// 25 mm tube of 2 mm wall 0.4 m long taking EA/L = 200 GPa x 145 mm2 /
+// 0.4 m = 7.2e7 N/m along itself, about two of a corner's six along any
+// one direction (#1616). A road car's rubber bushings bring a corner to
+// about a tenth of it; a game sets its own.
+const LINK_STIFFNESS = 1.4e8
+
 // A wheel's tyre across, a share of its radius, for its cylinder where its
 // object has no mesh: a 13 in formula front's 0.28 m on 0.33 m.
 const TYRE_WIDTH = 0.85
@@ -277,8 +285,9 @@ struct OffListener {
 // stay the caller's.
 struct Outlet {
     source: ptr                      // *AudioSource, a stream at `local` on the car
-    on: ptr                          // *Voice on load, or null with a bank
-    off: ptr                         // *Voice off load, or null
+    on: ptr                          // *Voice on load (a *Blend when blended), or null with a bank
+    off: ptr                         // *Voice off load (a *Blend when blended), or null
+    blended: bool                    // on and off are blends of several recordings (#1552)
     bank: ptr                        // *Bank, the dyno loops, or null
     level: float                     // its voice's (or bank's) own level (rms)
     load_heard: float                // the load as heard (eased)
@@ -343,7 +352,7 @@ struct Car {
     // Wheels torn off (#1403): each corner's strength (N, 0 never), the
     // tear asked by the last step's contacts and its point and force, the
     // chassis's motion as each step began, the contact hook and listeners.
-    strengths: ptr                   // float[WHEELS]
+    strengths: ptr                   // float[WHEELS * 3]: each corner's strength, its wheel's mass, its links' stiffness
     tearing: ptr                     // float[WHEELS]: the force that asked it, 0 none
     loaded: ptr                      // float[WHEELS]: each corner's links' load this step, N
     tear_at: ptr                     // Vec3[WHEELS], the world
@@ -473,14 +482,33 @@ before_step(state: ptr, step: float) {
 
 // Wheel `k`'s links and upright give at `newtons` (0: never), the wheel
 // `mass` kg when torn (0: its corner's unsprung mass, else WHEEL_MASS).
+// The corners' strengths and loads, made at the first asked for.
+links_made(c: *Car) {
+    if c.strengths != null { return }
+    c.strengths = calloc(WHEELS * 3, 8)
+    c.tearing = calloc(WHEELS, 8)
+    c.loaded = calloc(WHEELS, 8)
+    c.tear_at = calloc(WHEELS, sizeof(Vec3))
+}
+
+// Wheel `k`'s links' stiffness, N/m (0: LINK_STIFFNESS): what a blow that
+// stops the chassis at once loads them by (chassis_hit, #1616).
+set_wheel_stiffness(c: *Car, k: int, newtons_per_metre: float) {
+    if k < 0 || k >= WHEELS { return }
+    links_made(c)
+    (c.strengths as float[])[WHEELS * 2 + k] = newtons_per_metre
+}
+
+wheel_stiffness(c: *Car, k: int) -> float {
+    if c.strengths == null || k < 0 || k >= WHEELS { return LINK_STIFFNESS }
+    n = (c.strengths as float[])[WHEELS * 2 + k]
+    if n <= 0.0 { return LINK_STIFFNESS }
+    return n
+}
+
 set_wheel_strength(c: *Car, k: int, newtons: float, mass: float = 0.0) {
     if k < 0 || k >= WHEELS { return }
-    if c.strengths == null {
-        c.strengths = calloc(WHEELS * 2, 8)
-        c.tearing = calloc(WHEELS, 8)
-        c.loaded = calloc(WHEELS, 8)
-        c.tear_at = calloc(WHEELS, sizeof(Vec3))
-    }
+    links_made(c)
     (c.strengths as float[])[k] = newtons
     (c.strengths as float[])[WHEELS + k] = mass
     if c.hit_hook == null {
@@ -533,25 +561,49 @@ chassis_hit(state: ptr, o: *GameObject, hit: *Collision) {
     // Spent (its rigid stop, crumple.set_crush_length), the push is whole.
     push = math.normalize(hit.normal)
     impulse = hit.impulse
+    crushing = false
     if c.crumple != null {
         k0 = c.crumple as *Crumple
         gives = crumple.force_at(k0, crumple.crushed_at(k0, hit.centre, math.neg(push)))
-        if gives * c.step_s < impulse { impulse = gives * c.step_s }
+        if gives * c.step_s < impulse {
+            impulse = gives * c.step_s
+            crushing = true
+        }
     }
     j = math.mul_sv(0.0 - impulse, push)
     turned = math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(body), math.cross(math.sub(hit.centre, centre), j))
-    force = impulse / c.step_s
+    // How much of the step's change is a blow (#1616): the share of it
+    // that stops the contact's closing speed, which the solver does within
+    // the step whatever the step is. The rest is a push held over the step
+    // (resting on a wall, a car shoving), whose load is its mass times its
+    // acceleration. Where a crush structure still crushes, the chassis
+    // slows at the structure's force: no blow reaches the links but that.
+    // Read all as m dv / dt, a 505 kg car into a wall at 55.6 m/s loaded
+    // its links 169 kN at 120 Hz, 299 kN at 240 and 548 kN at 480.
+    blow = 0.0
+    centre_dv = impulse / mass
+    if !crushing && hit.speed > 0.0 && centre_dv > 0.000001 { blow = core.clampf(hit.speed / centre_dv, 0.0, 1.0) }
+    held = impulse * (1.0 - blow) / c.step_s
     k = 0
     while k < WHEELS {
         strength = (c.strengths as float[])[k]
         if strength > 0.0 && !vehicle.wheel_off(v, k) {
             wheel = vehicle.wheel_local(v, k).p
             r = math.sub(math.transform_point(xf, wheel), centre)
-            dv = math.add(math.mul_sv(1.0 / mass, j), math.cross(turned, r))
-            load = wheel_mass(c, k) * math.length(dv) / c.step_s
+            dv = math.length(math.add(math.mul_sv(1.0 / mass, j), math.cross(turned, r)))
+            // The wheel on its links is a mass on a spring: stopped with the
+            // chassis at once (a blow), they take its change of speed times
+            // sqrt(k m) at the most, whatever the step; pushed over the step,
+            // its mass times the chassis's acceleration there.
+            m = wheel_mass(c, k)
+            stiff = wheel_stiffness(c, k)
+            load = dv * blow * core.sqrt_of(stiff * m) + m * dv * (1.0 - blow) / c.step_s
             reach = vehicle.wheel_radius(v, k) + WHEEL_REACH
             d = math.length(math.sub(at, wheel))
-            if d < reach { load = load + force * (1.0 - d / reach) }
+            // Struck at the wheel, its links take the blow between the wheel
+            // stopped and the chassis going on (its mass on the same spring),
+            // and a push's force whole.
+            if d < reach { load = load + (hit.speed * blow * core.sqrt_of(stiff * mass) + held) * (1.0 - d / reach) }
             loads = c.loaded as float[]
             loads[k] = loads[k] + load
             if loads[k] > strength && loads[k] > (c.tearing as float[])[k] {
@@ -1124,6 +1176,7 @@ sound_recorded(c: *Car, cylinders: int, on: *Voice, off: *Voice, rate: int) -> b
     t = outlet_at(c, 0)
     t.on = on as ptr
     t.off = off as ptr
+    t.blended = false
     t.bank = null
     t.generated = false
     t.level = enginevoice.voice_level(on)
@@ -1142,12 +1195,49 @@ sound_bank(c: *Car, cylinders: int, bank: *Bank, rate: int) -> bool {
     t = outlet_at(c, 0)
     t.on = null
     t.off = null
+    t.blended = false
     t.bank = bank as ptr
     t.generated = false
     t.level = enginevoice.bank_level(bank)
     rescale(c)
     sound_step(c)
     return true
+}
+
+// The car heard as `sound_recorded` hears it, but its engine from blends
+// of several recordings of it (ae3d.enginevoice's Blend, #1552): each
+// recording over its own revs, handed over by the revs, as Wwise's blend
+// containers and FMOD's multi instruments. `on` the engine pulling, `off`
+// (or null) on the overrun. The blends stay the caller's. As
+// sound_recorded, the first outlet's.
+sound_blended(c: *Car, cylinders: int, on: *Blend, off: *Blend, rate: int) -> bool {
+    if on == null || enginevoice.blend_count(on) < 1 || rate < 1000 { return false }
+    if !first_outlet(c, cylinders, rate) { return false }
+    t = outlet_at(c, 0)
+    t.on = on as ptr
+    t.off = off as ptr
+    t.blended = true
+    t.bank = null
+    t.generated = false
+    t.level = enginevoice.blend_level(on)
+    rescale(c)
+    sound_step(c)
+    return true
+}
+
+// As sound_outlet, the outlet's sound from blends (sound_blended). Its
+// index, or -1.
+sound_outlet_blend(c: *Car, on: *Blend, off: *Blend, local: Vec3) -> int {
+    if on == null || enginevoice.blend_count(on) < 1 { return 0 - 1 }
+    k = more_outlet(c, local)
+    if k < 0 { return k }
+    t = outlet_at(c, k)
+    t.on = on as ptr
+    t.off = off as ptr
+    t.blended = true
+    t.level = enginevoice.blend_level(on)
+    rescale(c)
+    return k
 }
 
 // A further outlet of a recorded engine (#1477), after sound_recorded or
@@ -1169,6 +1259,7 @@ sound_outlet(c: *Car, on: *Voice, off: *Voice, local: Vec3) -> int {
     t = outlet_at(c, k)
     t.on = on as ptr
     t.off = off as ptr
+    t.blended = false
     t.level = enginevoice.voice_level(on)
     rescale(c)
     return k
@@ -1682,19 +1773,9 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
             t.made_by(t.made_state, rpm_now, load_now, t.out, VOICE_CHUNK)
             t.load_made = load_now
             t.load_heard = load_now
-        } else if t.bank != null {
-            b = t.bank as *Bank
-            enginevoice.bank_render(b, rpm_now, true, t.made, VOICE_CHUNK)
-            if enginevoice.bank_has(b, false) {
-                enginevoice.bank_render(b, rpm_now, false, t.made_off, VOICE_CHUNK)
-                off = t.made_off
-            }
         } else {
-            enginevoice.voice_render(t.on as *Voice, rpm_now, t.made, VOICE_CHUNK)
-            if t.off != null {
-                enginevoice.voice_render(t.off as *Voice, rpm_now, t.made_off, VOICE_CHUNK)
-                off = t.made_off
-            }
+            enginevoice_chunk(t, rpm_now)
+            off = outlet_off(t)
         }
         if !t.generated {
             ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
@@ -1741,6 +1822,9 @@ enginevoice_chunk(t: *Outlet, rpm: float) {
         b = t.bank as *Bank
         enginevoice.bank_render(b, rpm, true, t.made, VOICE_CHUNK)
         if enginevoice.bank_has(b, false) { enginevoice.bank_render(b, rpm, false, t.made_off, VOICE_CHUNK) }
+    } else if t.blended {
+        enginevoice.blend_render(t.on as *Blend, rpm, t.made, VOICE_CHUNK)
+        if t.off != null { enginevoice.blend_render(t.off as *Blend, rpm, t.made_off, VOICE_CHUNK) }
     } else {
         enginevoice.voice_render(t.on as *Voice, rpm, t.made, VOICE_CHUNK)
         if t.off != null { enginevoice.voice_render(t.off as *Voice, rpm, t.made_off, VOICE_CHUNK) }
@@ -1817,11 +1901,12 @@ sound_step(c: *Car, dt: float = 0.0) {
     firing = vehicle.rpm(v) / 60.0 * (c.cylinders as float) * 0.5
     engine_s = c.engine_sound as *AudioSource
     // The throttle the engine is on, not the pedal: a downshift's blip is
-    // heard open, traction control's cut as the throttle it leaves (#1540).
-    load = vehicle.engine_throttle(v)
-    // The drive cut is heard off load: while a gear changes, but for a
-    // downshift's blip, and while the limiter cuts the fuel.
-    if (v.shift_left > 0.0 && !vehicle.blipping(v)) || c.cut_was { load = 0.0 }
+    // heard open, traction control's cut as the throttle it leaves (#1540);
+    // the drive cut off load while a gear changes, but for a downshift's
+    // blip; over the step's sub-steps, not its end (#1560). And off load
+    // while the limiter cuts the fuel.
+    load = vehicle.heard_load(v)
+    if c.cut_was { load = 0.0 }
     if c.outlet_count > 0 {
         k = 0
         a = audio.of(engine.of(c.object as *GameObject))

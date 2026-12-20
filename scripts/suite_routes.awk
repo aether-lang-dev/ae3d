@@ -24,6 +24,70 @@ function shader_fixture(name,    file, source, imports, typed) {
     return fixtures[name]
 }
 
+# Aether #4138, on every compiler so far: a quote compiled in the suite
+# that calls an engine @quotable function the library carries gets a plain
+# call and no helper, so its tree is not the one the checked-in SPIR-V was
+# made from (scene_mark in tests/lib/scenepass, against libae3d). Such a
+# quote is built from source, where the hash check still runs. Engine
+# shaders quoted inside the library are whole and stay on it.
+# Re-probe when Aether closes #4138.
+function quotes_engine_helper(file,    source, fields, parts, names, mods, inq, depth, opened, rest, c, k, n, list, hit, name) {
+    if (file in quoting) return quoting[file]
+    hit = 0
+    inq = 0
+    while ((getline source < file) > 0) {
+        sub(/\r$/, "", source)
+        gsub(/"([^"\\]|\\.)*"/, "\"\"", source)
+        sub(/\/\/.*/, "", source)
+        if (source ~ /^import ae3d[.](shaders[.][[:alnum:]_]+|batchmaterials|particlekernels)[ \t]*[(]/) {
+            list = source
+            sub(/^[^(]*[(]/, "", list)
+            sub(/[)].*$/, "", list)
+            n = split(list, fields, /[ \t]*,[ \t]*/)
+            for (k = 1; k <= n; k++) {
+                name = fields[k]
+                gsub(/[ \t]/, "", name)
+                if (name ~ /^[a-z_][[:alnum:]_]*$/) names[name] = 1
+            }
+            continue
+        }
+        if (source ~ /^import ae3d[.](shaders[.][[:alnum:]_]+|batchmaterials|particlekernels)[ \t]*$/) {
+            split(source, fields)
+            n = split(fields[2], parts, /[.]/)
+            mods[parts[n]] = 1
+            continue
+        }
+        rest = ""
+        if (inq) {
+            rest = source
+        } else if (match(source, /(^|[^[:alnum:]_])quote[ \t]*[|{]/)) {
+            rest = substr(source, RSTART + RLENGTH - 1)
+            inq = 1
+            depth = 0
+            opened = 0
+        }
+        if (!inq) continue
+        for (name in names) {
+            if (rest ~ ("(^|[^[:alnum:]_.])" name "[ \t]*[(]")) hit = 1
+        }
+        for (name in mods) {
+            if (rest ~ ("(^|[^[:alnum:]_.])" name "[.][a-z_][[:alnum:]_]*[ \t]*[(]")) hit = 1
+        }
+        if (hit) break
+        n = length(rest)
+        for (k = 1; k <= n; k++) {
+            c = substr(rest, k, 1)
+            if (c == "{") { depth++; opened = 1 }
+            else if (c == "}") depth--
+        }
+        # `quote | x | -> expression` has no braces: one line.
+        if ((opened && depth <= 0) || (!opened && rest ~ /[|][ \t]*->/)) inq = 0
+    }
+    close(file)
+    quoting[file] = hit
+    return hit
+}
+
 BEGIN {
     for (i = 1; i < ARGC; i++) {
         path = ARGV[i]
@@ -34,9 +98,16 @@ BEGIN {
         lit = 0
         fixture = 0
         tuple_call = 0
+        local_count = 0
         for (mod in modules) delete modules[mod]
         while ((status = getline line < path) > 0) {
             if (line ~ /^\/\/ ci: (engine-)?optimised/) optimise = 1
+            if (line ~ /^import (tests|examples)[.]lib[.][[:alnum:]_]+([ \t]|$)/) {
+                split(line, fields)
+                local_module = fields[2]
+                gsub(/[.]/, "/", local_module)
+                locals[++local_count] = local_module "/module.ae"
+            }
             if (line ~ /^\/\/ ci: consumer-optimised/) optimise = 2
             if (line ~ /^\/\/ ci: optimised/ && route == "library") route = "optimised"
             if (line ~ /build\/scripts|script_open/ && route != "dependency") route = "script"
@@ -83,6 +154,11 @@ BEGIN {
         close(path)
         if (route == "library" && (lit || fixture || (shaderlib && shader_types))) route = "shader-source"
         if (route == "library" && tuple_call) route = "tuple-source"
+        if (route == "library") {
+            helper_quote = quotes_engine_helper(path)
+            for (k = 1; !helper_quote && k <= local_count; k++) helper_quote = quotes_engine_helper(locals[k])
+            if (helper_quote) route = "quotable-source"
+        }
         # Keep the shipping inline build for the Mac frame budget. The
         # shared build exceeded it even without concurrent builds or leaks
         # on the Intel runner (155531075739).

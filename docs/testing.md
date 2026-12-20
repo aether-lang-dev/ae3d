@@ -91,11 +91,12 @@ One foreground process runs tests. Suites that time their work or require
 an optimized build wait for the pool to drain. A missing build status
 still fails its suite when the workers finish.
 
-Aether 0.993 leaves tuple results out of compiled packages
-([Aether #4100](https://github.com/aether-lang-dev/aether/issues/4100)).
-Use `ikrig.sole_points(feet, rig, worlds, side)` for a ground-space heel,
-pad and toe in one value. The existing `ikrig.feet_soles` tuple remains
-available in source builds.
+Aether 0.993 left tuple results out of compiled packages
+([Aether #4100](https://github.com/aether-lang-dev/aether/issues/4100)),
+fixed in 0.1005. `ikrig.sole_points(feet, rig, worlds, side)` gives a
+ground-space heel, pad and toe in one value; the `ikrig.feet_soles` tuple
+gives the same three in source builds and, from Aether 0.1005 on, in
+compiled packages.
 
 ## Night Line reflection costs
 
