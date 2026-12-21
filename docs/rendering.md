@@ -1212,6 +1212,18 @@ holds the rays' shadow to the map's -- the same ground shaded to the
 same depth, the same edge -- and past the edge, a ray's ground fully lit
 where a map's filtered edge is still part way.
 
+The ray toward the sun is the sun's alone: it is traced where the key
+light (the scene block's light 0) is directional. A lamp as the key light
+is shadowed by its own cube, and the clustered lamps by their own rays
+(below). Before #1661 the sun's ray was traced for a lamp key too, along
+a shadow direction nothing sets for a lamp, (0, 0, 0). Every such ray was
+NaN, and on an RTX 4070 Ti the traversal hung until Windows reset the GPU
+(a TDR, the device lost). Paddock's view repro (a ground plane, a lamp
+key, shadows by ray, 300 frames) lost the device in 6 of 10 runs, and in
+every run when the frames waited on the device between them; now none in
+7, nor with the waits. `tests/test_ray_shadows` holds a lamp-keyed frame
+by ray to the map path's, under the lamp and behind the ball.
+
 A cut-out surface (an alpha-tested material, `material.cutout`) casts
 its holes by ray as it does in the map. Its instance goes into the
 structure as not opaque, so the shadow ray stops at each of its
