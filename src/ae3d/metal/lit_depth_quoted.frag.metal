@@ -107,8 +107,10 @@ struct DrawMaterial {
     float brush;
     float glass_ior;
     float rain;
+    float reflection_limit;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 304, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -154,6 +156,7 @@ static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.p
 static_assert(__builtin_offsetof(DrawMaterial, brush) == 276, "DrawMaterial.brush: std140");
 static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 280, "DrawMaterial.glass_ior: std140");
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 284, "DrawMaterial.rain: std140");
+static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 288, "DrawMaterial.reflection_limit: std140");
 
 struct DrawBlock {
     char ae_pad0[384];
@@ -162,10 +165,10 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2544, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2560, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 784, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 912, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 800, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 928, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
     float3 BindPos [[user(locn0)]];
