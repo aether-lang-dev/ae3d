@@ -54,6 +54,9 @@ import ae3d.enginevoice (Voice, Bank)
 import ae3d.physics
 import ae3d.vehicle
 import ae3d.car
+import ae3d.car (Car)
+import ae3d.jobs
+import aephysics.native
 import ae3d.png
 import std.os
 import std.sort
@@ -850,6 +853,7 @@ car_silent(v: *Voice, w: *Voice) {
 // over, #1527).
 const GEN_STATE = 7
 const GEN_PEAK = 0.25
+const GEN_WORK = 100                 // gen_take's sines a sample over its own: 8 such voices cost a frame several ms made on one thread
 
 gen_sine(state: ptr, rpm: float, load: float, out: ptr, n: int) {
     g = state as float[]
@@ -1014,6 +1018,196 @@ generated_heard(unit: float) -> (int, float) {
     engine.free(e)
     vehicle.spec_free(spec)
     return made, peak
+}
+
+// What a generated voice's made_by reads of its chunk besides revs and
+// load (#1569), on the worker: the listener in the chassis's frame, the
+// gear, the pedal and the game's own value 0 (car.chunk_*), as the last
+// chunk made took them; its calls, and its own cost (WORK sines a sample
+// over the sine it makes, a voice that models its pipes).
+var g_right_thread = false          // generated_pool's last run made every chunk on the thread it should
+
+struct Take {
+    car: ptr
+    phase: float
+    work: int
+    calls: int
+    off_step: int                    // the calls made off the step's thread (its worker index is 0)
+    heard: Vec3
+    gear: int
+    throttle: float
+    user: float
+    seconds: float
+}
+
+gen_take(state: ptr, rpm: float, load: float, out: ptr, n: int) {
+    t = state as *Take
+    c = t.car as *Car
+    x = out as f32[]
+    step = 2.0 * PI * rpm / 60.0 * ORDER / 48000.0
+    phase = t.phase
+    i = 0
+    while i < n {
+        phase = phase + step
+        if phase > 2.0 * PI { phase = phase - 2.0 * PI }
+        y = sin(phase)
+        w = 0
+        while w < t.work {
+            y = y + 0.000001 * sin(phase * (w + 2) as float)
+            w = w + 1
+        }
+        x[i] = (GEN_PEAK * y) as f32
+        i = i + 1
+    }
+    t.phase = phase
+    t.calls = t.calls + 1
+    if native.worker_index() != 0 { t.off_step = t.off_step + 1 }
+    t.heard = car.chunk_listener(c)
+    t.gear = car.chunk_gear(c)
+    t.throttle = car.chunk_throttle(c)
+    t.user = car.chunk_user(c, 0)
+    t.seconds = car.chunk_seconds(c)
+}
+
+// `cars` cars 3 m apart, each a generated voice costing `work` sines a
+// sample, the ear 4 m behind the first; 120 frames at 60 Hz on a pool of
+// `threads`, the step's thread among them (1: it alone). The
+// game's value 0 set to 7 and to 9 from frame 60. What it gives: the
+// frames' updates' time (ms a frame, the mean past the first 10), the mix
+// summed over every frame (the same with a pool or without), and the
+// checks on the first car's last chunk made: the listener, the game's
+// value, and the gear, pedal and clock. g_right_thread: whether its every
+// chunk was made off the step's thread with a pool, and on it alone.
+generated_pool(threads: int, cars: int, work: int) -> (float, float, bool, bool, bool) {
+    // The engine's pool (AE3D_JOBS): started first, it is the one the
+    // engine keeps; 1 is the step's thread alone.
+    jobs.start(threads)
+    e = engine.new()
+    engine.set_fixed_step(e, 1.0 / 60.0)
+    a = sound.attach_headless(e, 48000)
+    if !sound.headless(a) {
+        engine.free(e)
+        return 0.0 - 1.0, 0.0, false, false, false
+    }
+    physics.attach(e)
+    ground = engine.object(e, "Ground", null)
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 1.0, 0.0))
+    physics.box_collider(ground, core.vec3(500.0, 1.0, 500.0), physics.material(1.0, 0.0))
+    ear = engine.object(e, "Ear", null)
+    sound.set_listener(e, ear)
+    behaviour.object_set_position(ear, core.vec3(0.0, 1.0, 4.0))
+    spec = vehicle.spec_formula()
+    all = calloc(cars, 8) as ptr[]
+    takes = calloc(cars, 8) as ptr[]
+    car.set_voice_budget(cars)
+    k = 0
+    while k < cars {
+        body = engine.object(e, "Car", null)
+        behaviour.object_set_position(body, core.vec3(3.0 * (k as float), 0.6, 0.0))
+        physics.rigidbody(body, physics.DYNAMIC)
+        physics.box_collider(body, core.vec3(0.9, 0.3, 2.2), physics.material(0.5, 0.0))
+        c = car.attach(body, spec, vehicle.formula_mass(), vehicle.formula_inertia())
+        t = calloc(1, sizeof(Take)) as *Take
+        t.car = c as ptr
+        t.work = work
+        car.sound_generated(c, 8, gen_take, t as ptr, GEN_PEAK / sqrt(2.0), 48000)
+        car.sound_levels(c, 1.0, 0.0, 0.0)
+        vehicle.set_throttle(car.vehicle_of(c), 0.5)
+        car.set_voice_user(c, 0, 7.0)
+        all[k] = c as ptr
+        takes[k] = t as ptr
+        k = k + 1
+    }
+    first = all[0] as *Car
+    take = takes[0] as *Take
+    spent = calloc(120, 8) as float[]
+    sum = 0.0
+    heard_right = true
+    user_right = true
+    rest_right = true
+    frame = 0
+    while frame < 120 {
+        if frame == 60 { car.set_voice_user(first, 0, 9.0) }
+        calls = take.calls
+        started = platform.time()
+        engine.update(e, 1.0 / 60.0)
+        spent[frame] = platform.time() - started
+        mix.render(800)
+        i = 0
+        while i < 800 {
+            sum = sum + fabs(mix.rendered_sample(i, 0)) + fabs(mix.rendered_sample(i, 1))
+            i = i + 1
+        }
+        if take.calls > calls {
+            // The last chunk is at the step's end: the ear where the
+            // chassis's frame put it then.
+            o = car.object_of(first)
+            want = core.quat_apply(core.quat_conjugate(behaviour.object_world_rotation(o)), core.v3_sub(core.vec3(0.0, 1.0, 4.0), behaviour.object_world_position(o)))
+            if core.v3_len(core.v3_sub(take.heard, want)) > 0.001 { heard_right = false }
+            wanted = 7.0
+            if frame >= 60 { wanted = 9.0 }
+            if take.user != wanted { user_right = false }
+            if take.gear != vehicle.gear(car.vehicle_of(first)) || fabs(take.throttle - 0.5) > 0.000001 { rest_right = false }
+            if fabs(take.seconds - ((frame + 1) as float) / 60.0) > 0.0001 { rest_right = false }
+        }
+        frame = frame + 1
+    }
+    if take.calls < 100 { heard_right = false }
+    off_step = 0
+    if threads > 1 { off_step = take.calls }
+    g_right_thread = take.off_step == off_step
+    // The mean past the first 10 (the queues' first fill): a frame makes
+    // a chunk or none, so the mean, not the fastest frames.
+    fast = 0.0
+    i = 10
+    while i < 120 {
+        fast = fast + spent[i]
+        i = i + 1
+    }
+    k = 0
+    while k < cars {
+        car.car_free(all[k] as *Car)
+        free(takes[k])
+        k = k + 1
+    }
+    free(all)
+    free(takes)
+    free(spent)
+    engine.free(e)
+    vehicle.spec_free(spec)
+    return fast / 110.0 * 1000.0, sum, heard_right, user_right, rest_right
+}
+
+// Generated voices made on the pool (#1569): the same mix with a pool or
+// without (its samples' sum equal exactly); each chunk made with the listener in its
+// chassis's frame, the gear, the pedal and the game's value as its step
+// took them; and the frame's cost with 8 costly voices, on the step's
+// thread alone and on a pool of 4, each the faster of two tries (another
+// job on the machine only adds time). Made on the step's thread, Paddock's
+// 24 cars' voices cost a frame 2.96 ms of its 6.67 (#1569).
+generated_on_pool() {
+    alone, sum_alone, heard_a, user_a, rest_a = generated_pool(1, 8, GEN_WORK)
+    if alone < 0.0 { return }
+    on_step = g_right_thread
+    pooled, sum_pooled, heard_p, user_p, rest_p = generated_pool(4, 8, GEN_WORK)
+    off_step = g_right_thread
+    again, _s3, _h3, _u3, _r3 = generated_pool(1, 8, GEN_WORK)
+    if again < alone { alone = again }
+    again, _s4, _h4, _u4, _r4 = generated_pool(4, 8, GEN_WORK)
+    if again < pooled { pooled = again }
+    // The voices' own cost: each one's update with voices that cost
+    // nothing taken off (the pool steps the physics too).
+    bare_alone, _s1, _h1, _u1, _r1 = generated_pool(1, 8, 0)
+    bare_pooled, _s2, _h2, _u2, _r2 = generated_pool(4, 8, 0)
+    own_alone = alone - bare_alone
+    own_pooled = pooled - bare_pooled
+    println("  8 generated voices of ${GEN_WORK} sines a sample: a frame's update ${alone} ms made on the step's thread (${bare_alone} with free voices), ${pooled} ms on a pool of 4 (${bare_pooled}); the voices' own ${own_alone} and ${own_pooled} ms; the mix summed ${sum_alone} and ${sum_pooled}")
+    // The times are printed, not checked: a shared runner's are its own.
+    check("with a pool every chunk is made off the step's thread, and with none on it (#1569)", on_step && off_step)
+    check("made on a pool, the mix's samples sum to exactly what they do made on the step's thread (#1569)", sum_alone == sum_pooled && sum_alone > 0.0)
+    check("each chunk made with the listener in its chassis's frame as its step left it (#1569)", heard_a && heard_p)
+    check("and the game's own value as the step took it, a value set between steps heard from the next (#1569)", user_a && user_p)
+    check("and the gear, the pedal and the car's sound clock as the step took them (#1569)", rest_a && rest_p)
 }
 
 // The same sine stated in full scale's unit, in a thousandth of it and in
@@ -1419,6 +1613,7 @@ main() {
     car_silent(v, w)
     car_generated()
     generated_units()
+    generated_on_pool()
     enginevoice.voice_free(w)
 
     // Its cost, as test_motion_cost times one on a shared machine: the

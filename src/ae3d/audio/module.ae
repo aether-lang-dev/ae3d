@@ -36,6 +36,18 @@
 // a frame is held to pixels; AE3D_AUDIO=0 opens none and every call is
 // silent. A machine with no sound device runs as with AE3D_AUDIO=0.
 //
+// A source read between its samples (a stream at another rate than the
+// mix, a pitch, a Doppler shift) is read by a straight line (std.audio's
+// RESAMPLER_LINEAR) unless set_resampler before attach asks for its
+// band-limited windowed sinc (RESAMPLER_SINC, #1658), flat to 15 kHz
+// within 0.1 dB. By the straight line a 15 kHz tone in a 44,100 Hz stream
+// plays 3.4 dB down in a 48,000 Hz mix, and a source moving away at 40 m/s
+// loses 2.9 dB there: a made car's top over 8 kHz was heard 1.45 times
+// under its own (Paddock). The sinc becomes the default with the Aether
+// release that fixes aether#4160: through a bus (a std.audio group) its
+// output, and so a volume set between two renders, was heard a render
+// late.
+//
 // A clip recorded (AE3D_RECORD, engine.record_start, #1507) is heard on a
 // headless mix: AE3D_RECORD opens one at AE3D_RECORD_RATE (48000), over
 // AE3D_AUDIO=0 too (AE3D_RECORD_AUDIO=0 records the frames alone), so a
@@ -65,8 +77,9 @@ exports (
     set_filter, set_tap, set_tap_filter, is_sounding,
     set_listener, listener_position, set_bus_volume, bus_volume, duck,
     gain, pan, pitch, source_count, headless, sounding, attach_silent, update_seconds, frame_seconds,
-    register_kind, set_muted, muted,
+    register_kind, set_muted, muted, set_resampler, resampler, add_join, remove_join,
     MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE,
+    RESAMPLER_LINEAR, RESAMPLER_SINC,
     FILTER_OFF, FILTER_LOW_PASS, FILTER_HIGH_SHELF, FILTER_STAGES, TAPS, TAP_MAX_MS
 )
 
@@ -129,6 +142,7 @@ struct Audio {
     engine: ptr
     behaviour: ptr
     sources: ptr                     // list of *AudioSource
+    joins: ptr                       // list of *Join: what feeds streams off the frame's thread, collected first each frame (add_join)
     groups: ptr                      // ptr[BUSES], std.audio groups
     volumes: ptr                     // float[BUSES], asked for
     ducks: ptr                       // float[BUSES]: the bus each is ducked under (-1 none), as int
@@ -155,6 +169,14 @@ struct Audio {
     rec_noted: bool
 }
 
+// Work that feeds stream sources off the frame's thread (ae3d.car's
+// generated voices, #1569), collected before the sound is placed, mixed or
+// recorded: `collect(state)` returns once it is done.
+struct Join {
+    collect: fn(ptr) -> void
+    state: ptr
+}
+
 struct SoundClip {
     path: string
     data: string
@@ -162,6 +184,24 @@ struct SoundClip {
 }
 
 var g_attached: ptr = null
+
+// How a source is read between its samples (above): std.audio's kinds.
+const RESAMPLER_LINEAR = 0
+const RESAMPLER_SINC = 1
+var g_resampler = 0
+
+// The resampler the next attach opens its mix with, RESAMPLER_LINEAR
+// unless set: false for another kind, or once an engine's sound is attached (its
+// mix is open and keeps the one it was opened with).
+set_resampler(kind: int) -> bool {
+    if kind != RESAMPLER_LINEAR && kind != RESAMPLER_SINC { return false }
+    if g_attached != null && list.size(g_attached) > 0 { return false }
+    g_resampler = kind
+    return true
+}
+
+// The resampler an attach opens its mix with.
+resampler() -> int { return g_resampler }
 
 // The sound in an engine: the device opened (or a headless one, or none, by
 // AE3D_AUDIO), the buses made, and the sources placed after every frame's
@@ -192,12 +232,14 @@ attach_mode(e: *Engine, mode: int, rate: int) -> *Audio {
     a = heap.new(Audio)
     a.engine = e as ptr
     a.sources = list.new()
+    a.joins = list.new()
     a.clips = list.new()
     a.groups = calloc_ptrs(BUSES)
     a.volumes = calloc_floats(BUSES)
     a.ducks = calloc_floats(BUSES)
     a.duck_amount = calloc_floats(BUSES)
     a.duck_now = calloc_floats(BUSES)
+    if mode != 0 { _chosen = mix.set_resampler(g_resampler) }
     if mode == 2 {
         a.opened = mix.open_headless(rate, 2)
         a.is_headless = a.opened
@@ -244,6 +286,41 @@ env_is(name: string, value: string) -> bool {
     return same
 }
 
+// Work feeding this sound's streams off the frame's thread (a job on
+// ae3d.jobs' background lane), to be collected by `collect(state)` at the
+// start of each frame's sound and before it is freed: a stream has one
+// feeder at a time, and what a frame made is heard and recorded with it.
+add_join(a: *Audio, collect: fn(ptr) -> void, state: @keep ptr) {
+    if a == null { return }
+    j = heap.new(Join)
+    j.collect = collect
+    j.state = state
+    list.add_raw(a.joins, j as ptr)
+}
+
+// The join `add_join` gave for `state`, taken away (its owner going).
+remove_join(a: *Audio, state: ptr) {
+    if a == null { return }
+    k = list.size(a.joins) - 1
+    while k >= 0 {
+        j = list.get_raw(a.joins, k) as *Join
+        if j.state == state {
+            list.remove(a.joins, k)
+            heap.free(j)
+        }
+        k = k - 1
+    }
+}
+
+collect_joins(a: *Audio) {
+    k = 0
+    while k < list.size(a.joins) {
+        j = list.get_raw(a.joins, k) as *Join
+        j.collect(j.state)
+        k = k + 1
+    }
+}
+
 // The sound attached to an engine, or null.
 of(e: *Engine) -> *Audio {
     if g_attached == null { return null }
@@ -284,6 +361,14 @@ audio_released(state: ptr) { audio_free(state as *Audio) }
 // Every source's sound, the buses and the device, gone.
 audio_free(a: *Audio) {
     if a == null { return }
+    // No stream freed while a worker still feeds it.
+    collect_joins(a)
+    k = list.size(a.joins) - 1
+    while k >= 0 {
+        heap.free(list.get_raw(a.joins, k) as *Join)
+        k = k - 1
+    }
+    list.free(a.joins)
     i = list.size(a.sources) - 1
     while i >= 0 {
         s = list.get_raw(a.sources, i) as *AudioSource
@@ -1070,6 +1155,9 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
 on_frame(state: ptr, e: *Engine, delta: float) {
     a = state as *Audio
     started = platform.time()
+    // What was made off the frame's thread is in its streams before the
+    // mix is placed and a recording renders it (joins).
+    collect_joins(a)
     // The longest frame of late, let down over FRAME_HOLD: a stream the
     // game feeds once a frame must hold that much and more queued.
     a.frame_most = a.frame_most * core.clampf(1.0 - delta / FRAME_HOLD, 0.0, 1.0)
