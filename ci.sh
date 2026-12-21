@@ -411,10 +411,12 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     # suite can be: a second or so, where build.sh compiles the engine into
     # it again. A suite that cannot be falls back to build.sh below, the
     # library's attempt left in its .lib.log. What keeps a suite off it:
-    #   aephysics.* or contrib.* of its own: the library carries a copy of
-    #     each, and the suite would compile in another, two sets of state
-    #     with one handed the other's bodies or loader (the vehicle suites
-    #     died in the library's vehicle_step on the suite's aephysics world);
+    #   contrib.* of its own: the library compiles contrib.vulkan.vk in, and
+    #     the suite would compile in another, two sets of state with one
+    #     handed the other's (the vehicle suites died in the library's
+    #     vehicle_step on the suite's own aephysics world before aephysics
+    #     was exported from the library; its consumers carry no aephysics
+    #     source, so aephysics.* resolves to the library's, #1682);
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined. A CPU-heavy
     #     suite marked `// ci: engine-optimised` only needs the library's
@@ -1113,7 +1115,14 @@ engine_library_said() {   # after the suites' builds: how the library went
 # longest thing in a warm linux-3's build step: 361 s, where the 48 suites
 # that stayed on build.sh took 424 s from their own cache. A run whose change
 # touches the engine builds it once again, and stores it for the next.
-LIB_BUILD_ARGS="--emit=lib --package ae3d --shared-runtime --with=fs,net,os,extern --lib src"
+# Both packages, ae3d and aephysics, exported from the one library (Aether
+# 0.1005's several packages in one library): a suite that imports
+# aephysics.* itself resolves it to the library's copy, the one the engine's
+# world runs on, and builds against it like any other. Built from source
+# instead (one copy of aephysics in the library, another in the suite), the
+# 17 suites that import aephysics compiled the whole engine again on every
+# runner: about 7 min each on a macOS leg (#1682).
+LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics --shared-runtime --with=fs,net,os,extern --lib src"
 engine_library_stamp() {
     if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
     {
@@ -1185,12 +1194,6 @@ engine_library() {   # engine_library <dir> <ext>
         cat >"$lib_dir/$dir/aether.toml" <<EOF
 [package]
 name = "ae3d-suites"
-
-[dependencies]
-"github.com/aether-lang-dev/aephysics" = "0.1.0"
-
-[patch]
-"github.com/aether-lang-dev/aephysics" = "$ROOT/deps/aephysics"
 
 [build]
 cflags = "-ffp-contract=off $level"

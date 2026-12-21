@@ -213,10 +213,10 @@ done
 check_split apps 2 1 ""
 check_split apps 2 1 1
 
-# No suite with a second copy of physics, contrib or a script may move
+# No suite with a second copy of contrib or a script may move
 # onto libae3d. Check source and fallback optimisation independently.
 awk -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/whole"
-grep -lE '^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
+grep -lE '^import contrib\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
 awk '$2 != "library" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
@@ -342,6 +342,14 @@ done
 # These consumers must stay eligible for the shared engine package.
 for suite in humanoid anim_pipeline morph characters_avoid persist persist_bodies net_rewind; do
     grep -Fxq "tests/test_$suite.ae library 0" "$tmp/whole"
+done
+# A suite importing aephysics.* builds against the library, which exports
+# aephysics (#1682); contrib.* of its own still builds from source.
+for suite in trip_kerb ragdoll_fit get_up physics_lifetime vehicle; do
+    grep -Eq "^tests/test_$suite.ae library [012]$" "$tmp/whole"
+done
+for suite in vk_device_choice vk_host_target; do
+    grep -Fxq "tests/test_$suite.ae dependency 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
 grep -Fxq "tests/test_agent_record.ae library 0" "$tmp/whole"
