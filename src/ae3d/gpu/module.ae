@@ -83,6 +83,8 @@ import ae3d.shaderlib (reverse_bits, vec2, vec3, vec4, mat4, m4_at, Texture, Tex
                        Floats, Ints, Vec4s, image_w, image_h, image_channel, image_ms_sample, image_ms_samples, image_level)
 
 extern sqrt(x: float) -> float
+// A captured bool's cell, a C _Bool, as std.quote reads it (params_write).
+extern aether_quote_read_bool(cell: ptr) -> int
 extern sin(x: float) -> float
 extern cos(x: float) -> float
 extern tan(x: float) -> float
@@ -104,7 +106,7 @@ exports (
     gl_share_texture, cpu_vertex_attr, cpu_run_vertex, cpu_varying, ScreenVertex, ScreenVaryings, VERTEX_STAGE, FRAGMENT_STAGE, KERNEL_STAGE, QuotedKernel, KERNEL_GROUP, kernel, is_kernel, emit_kernel_glsl, writes_depth, shader_free, shader_name, shader_tree, shader_hash, pair_hash,
     emit_glsl, emit_screen_vertex, outputs_count,
     params_count, params_name, params_type, params_offset, params_size, params_write,
-    capture_field, capture_element_field, capture_struct, set_field_words, field_slot, set_slot_words, uniforms_count, uniforms_name, uniforms_type, uniforms_offset,
+    params_write_by_name, capture_field, capture_element_field, capture_struct, set_field_words, field_slot, set_slot_words, uniforms_count, uniforms_name, uniforms_type, uniforms_offset,
     uniforms_set, uses_layouts, read_in_place, hand_on, GpuLayout, layout_new, layout_free, layout_struct, layout_field, layout_element_field, layout_size,
     layout_offset, layout_stride, layout_part_offset, use_layout, capture_binding, fixed_sampler, block_size, block_write,
     set_float, set_int, set_vec2, set_vec3, set_vec4, set_mat4, set_m4, set_mat4_f32, set_float_f32, set_vec2_f32, set_vec3_f32, set_vec4_f32,
@@ -163,6 +165,9 @@ struct GpuShader {
     gl_shared: ptr   // its textures OpenGL reads through another (gl_share_texture): list of *GpuField, the one read through as `type`
     fixed: ptr       // textures a fixed sampler may read on Metal past its 16 (fixed_sampler): list of *GpuPlace, by name
     slots: ptr       // its struct fields resolved once (field_slot): list of *GpuSlot
+    plan: ptr        // its uniforms resolved once for params_write (param_plan): list of *GpuParam
+    plan_key: int    // what the plan was made from: captures, members and blocks' entries (plan_key)
+    plan_size: int   // the block's size, as params_size gives it
 }
 
 // A struct's field, or a linked pixel shader's varying: its name, its type
@@ -239,6 +244,9 @@ fragment(name: string, t: quote.Tree) -> *GpuShader {
     s.hooks = null
     s.gl_shared = null
     s.slots = null
+    s.plan = null
+    s.plan_key = 0 - 1
+    s.plan_size = 0
     return s
 }
 
@@ -332,6 +340,8 @@ shader_free(s: *GpuShader) {
     s.fixed = null
     slots_free(s.slots)
     s.slots = null
+    params_free(s.plan)
+    s.plan = null
     s.refused = ""
     s.name = ""
     heap.free(s)
@@ -1522,30 +1532,53 @@ params_offset(s: *GpuShader, k: int) -> int {
 }
 
 // The block's size, rounded up to sixteen as a buffer of it is; 0 when the
-// shader has no uniforms. One pass over the captures, as params_write
-// makes: params_offset, a pass for each uniform with a pass over the
+// shader has no uniforms. Read off the plan params_write writes by
+// (param_plan): params_offset, a pass for each uniform with a pass over the
 // captures for each of those, cost a host a few milliseconds a draw for a
-// pair of 75 uniforms, queued each frame.
+// pair of 75 uniforms, queued each frame, and a pass by name a draw still
+// compared strings (#1670).
 params_size(s: *GpuShader) -> int {
-    at = 0
-    any = false
-    i = 0
-    while i < quote.capture_count(s.tree) {
-        c = quote.capture(s.tree, i)
-        if is_param(s, c) {
-            at = round_up(at, capture_align(s, c)) + capture_size(s, c)
-            any = true
-        }
-        i = i + 1
-    }
-    if !any { return 0 }
-    return round_up(at, 16)
+    _plan = param_plan(s)
+    return s.plan_size
 }
 
 // Each uniform's current value, read through its capture's cell, written
 // at its offset in `dst` (params_size bytes) as the GPU reads it: floats as
 // f32, ints and bools as 32-bit ints, vectors as their lanes.
 params_write(s: *GpuShader, dst: ptr) {
+    l = param_plan(s)
+    k = 0
+    while k < list.size(l) {
+        pa = list.get_raw(l, k) as *GpuParam
+        k = k + 1
+        to = dst + pa.at
+        if pa.kind == PARAM_STRUCT {
+            j = 0
+            while j < list.size(pa.slots) {
+                slot_write(list.get_raw(pa.slots, j) as *GpuSlot, pa.cell, to)
+                j = j + 1
+            }
+        } else if pa.kind == PARAM_FLOAT {
+            (to as f32[])[0] = (pa.cell as float[])[0] as f32
+        } else if pa.kind == PARAM_INT {
+            (to as int[])[0] = (pa.cell as int[])[0]
+        } else if pa.kind == PARAM_BOOL {
+            (to as int[])[0] = aether_quote_read_bool(pa.cell)
+        } else {
+            // f32, a vector's lanes or a mat4's sixteen, as f32 in the cell.
+            j = 0
+            while j < pa.lanes {
+                (to as f32[])[j] = (pa.cell as f32[])[j]
+                j = j + 1
+            }
+        }
+    }
+}
+
+// The same, finding each capture's kind, place and size by name on every
+// call: params_write before its plan (#1670), kept as the reference
+// test_gpu_crowd compares params_write's block with.
+params_write_by_name(s: *GpuShader, dst: ptr) {
     next = 0
     i = 0
     while i < quote.capture_count(s.tree) {
@@ -2395,6 +2428,7 @@ struct GpuSlot {
     count: int       // elements, at least one
     cell_step: int   // an element's stride in the cell
     block_step: int  // and in the block, as std140 lays it out
+    parts: ptr       // SLOT_PARTS': its element's parts, each a slot with no cell (params_write); null otherwise
 }
 
 const SLOT_NONE = 0
@@ -2408,10 +2442,60 @@ fn slots_free(l: ptr) {
     if l == null { return }
     k = 0
     while k < list.size(l) {
-        heap.free(list.get_raw(l, k) as *GpuSlot)
+        sl = list.get_raw(l, k) as *GpuSlot
+        slots_free(sl.parts)
+        sl.parts = null
+        heap.free(sl)
         k = k + 1
     }
     list.free(l)
+}
+
+// The member `m`, in the struct cell `cell` (null for an array element's
+// part), resolved: its kind, lanes, elements and their strides.
+fn slot_new(m: *GpuMember, cell: ptr) -> *GpuSlot {
+    sl = heap.new(GpuSlot)
+    sl.member = m
+    sl.cell = null
+    sl.parts = null
+    sl.kind = SLOT_NONE
+    sl.lanes = 1
+    sl.count = m.count
+    if sl.count < 1 { sl.count = 1 }
+    sl.cell_step = 0
+    sl.block_step = 0
+    if m.type != "" {
+        sl.cell = cell
+        sl.cell_step = cell_stride(m.type)
+        sl.block_step = round_up(std140_size(m.type), 16)
+        if m.parts != null {
+            sl.kind = SLOT_PARTS
+            // Each part as a member of an element, `at` from the element.
+            sl.parts = list.new()
+            j = 0
+            while j < list.size(m.parts) {
+                pm = list.get_raw(m.parts, j) as *GpuMember
+                if pm.type != "" {
+                    ps = slot_new(pm, null)
+                    // One value a part, as struct_write writes each.
+                    ps.count = 1
+                    list.add_raw(sl.parts, ps as ptr)
+                }
+                j = j + 1
+            }
+        } else if m.type == "float" {
+            sl.kind = SLOT_FLOAT
+        } else if m.type == "int" {
+            sl.kind = SLOT_INT
+        } else {
+            sl.kind = SLOT_LANES
+            if m.type == "vec2" { sl.lanes = 2 }
+            if m.type == "vec3" { sl.lanes = 3 }
+            if m.type == "vec4" { sl.lanes = 4 }
+            if m.type == "mat4" { sl.lanes = 16 }
+        }
+    }
+    return sl
 }
 
 // The field `field` of the captured struct `capture` resolved for
@@ -2427,35 +2511,163 @@ field_slot(s: *GpuShader, capture: string, field: string) -> ptr {
         if was.member == m { return was as ptr }
         k = k + 1
     }
-    sl = heap.new(GpuSlot)
-    sl.member = m
-    sl.cell = null
-    sl.kind = SLOT_NONE
-    sl.lanes = 1
-    sl.count = m.count
-    if sl.count < 1 { sl.count = 1 }
-    sl.cell_step = 0
-    sl.block_step = 0
-    if m.type != "" {
-        sl.cell = quote.cell(quote.capture_named(s.tree, capture))
-        sl.cell_step = cell_stride(m.type)
-        sl.block_step = round_up(std140_size(m.type), 16)
-        if m.parts != null {
-            sl.kind = SLOT_PARTS
-        } else if m.type == "float" {
-            sl.kind = SLOT_FLOAT
-        } else if m.type == "int" {
-            sl.kind = SLOT_INT
-        } else {
-            sl.kind = SLOT_LANES
-            if m.type == "vec2" { sl.lanes = 2 }
-            if m.type == "vec3" { sl.lanes = 3 }
-            if m.type == "vec4" { sl.lanes = 4 }
-            if m.type == "mat4" { sl.lanes = 16 }
-        }
-    }
+    sl = slot_new(m, quote.cell(quote.capture_named(s.tree, capture)))
     list.add_raw(s.slots, sl as ptr)
     return sl as ptr
+}
+
+// A uniform of a shader's block resolved once for params_write: its cell,
+// how its words go into the block, and where. params_write found each
+// capture's kind, alignment and size by name on every call, and a captured
+// struct's members among all members by name; under it string_equals was
+// still 0.98% of a race's main thread after #1663 (Paddock, #1670).
+struct GpuParam {
+    cell: ptr
+    kind: int        // PARAM_STRUCT, PARAM_FLOAT, PARAM_INT, PARAM_BOOL or PARAM_LANES
+    lanes: int       // PARAM_LANES': f32s
+    at: int          // its place in the block
+    slots: ptr       // PARAM_STRUCT's members read, each as field_slot resolves it: list of *GpuSlot, owned
+}
+
+const PARAM_STRUCT = 0
+const PARAM_FLOAT = 1
+const PARAM_INT = 2
+const PARAM_BOOL = 3
+const PARAM_LANES = 4
+
+fn params_free(l: ptr) {
+    if l == null { return }
+    k = 0
+    while k < list.size(l) {
+        pa = list.get_raw(l, k) as *GpuParam
+        slots_free(pa.slots)
+        pa.slots = null
+        heap.free(pa)
+        k = k + 1
+    }
+    list.free(l)
+}
+
+// What a plan is made from, in one number: the captures, the captured
+// structs' members and the entries of the layouts the shader declares its
+// structs in. Each only grows while a shader is put together, so a plan made
+// from the same counts is the same plan.
+fn plan_key(s: *GpuShader) -> int {
+    key = quote.capture_count(s.tree)
+    if s.members != null { key = key + list.size(s.members) * 4096 }
+    if s.blocks != null {
+        k = 0
+        while k < list.size(s.blocks) {
+            u = list.get_raw(s.blocks, k) as *GpuBlockUse
+            key = key + 16777216 + list.size((u.layout as *GpuLayout).entries) * 65536
+            k = k + 1
+        }
+    }
+    return key
+}
+
+// The shader's uniforms resolved for params_write, made when first written
+// and again only when what it is made from has grown (plan_key).
+fn param_plan(s: *GpuShader) -> ptr {
+    key = plan_key(s)
+    if s.plan != null && s.plan_key == key { return s.plan }
+    params_free(s.plan)
+    l = list.new()
+    next = 0
+    any = false
+    i = 0
+    while i < quote.capture_count(s.tree) {
+        c = quote.capture(s.tree, i)
+        i = i + 1
+        if !is_param(s, c) { continue }
+        any = true
+        t = quote.capture_type(c)
+        pa = heap.new(GpuParam)
+        pa.cell = quote.cell(c)
+        pa.slots = null
+        pa.lanes = 0
+        pa.at = round_up(next, capture_align(s, c))
+        // A captured struct's size lays its members out (placed) first.
+        next = pa.at + capture_size(s, c)
+        name = quote.capture_name(c)
+        if is_struct_capture(s, name) {
+            pa.kind = PARAM_STRUCT
+            pa.slots = list.new()
+            k = 0
+            while k < list.size(s.members) {
+                m = list.get_raw(s.members, k) as *GpuMember
+                if m.capture == name && m.type != "" { list.add_raw(pa.slots, slot_new(m, pa.cell) as ptr) }
+                k = k + 1
+            }
+        } else if t == "float" {
+            // Each read once through std.quote, which refuses a cell of
+            // another type, as params_write's reads did on every call.
+            _f = quote.get_float(c)
+            pa.kind = PARAM_FLOAT
+        } else if t == "f32" {
+            _g = quote.get_f32(c)
+            pa.kind = PARAM_LANES
+            pa.lanes = 1
+        } else if t == "int" {
+            _n = quote.get_int(c)
+            pa.kind = PARAM_INT
+        } else if t == "bool" {
+            _b = quote.get_bool(c)
+            pa.kind = PARAM_BOOL
+        } else if t == "mat4" {
+            pa.kind = PARAM_LANES
+            pa.lanes = std140_size(t) / 4
+        } else {
+            _v = quote.get_f32x4(c)
+            pa.kind = PARAM_LANES
+            pa.lanes = 2
+            if t == "vec3" { pa.lanes = 3 }
+            if t == "vec4" { pa.lanes = 4 }
+        }
+        list.add_raw(l, pa as ptr)
+    }
+    s.plan = l
+    s.plan_key = key
+    s.plan_size = 0
+    if any { s.plan_size = round_up(next, 16) }
+    return l
+}
+
+// The member of slot `sl` from its struct's cell `cell` into its struct's
+// place in a block, `dst`, as struct_write writes it.
+fn slot_write(sl: *GpuSlot, cell: ptr, dst: ptr) {
+    m = sl.member
+    if sl.kind == SLOT_NONE { return }
+    if sl.kind == SLOT_PARTS {
+        e = 0
+        while e < m.count {
+            element = cell + m.at + e * m.stride
+            j = 0
+            while j < list.size(sl.parts) {
+                slot_write(list.get_raw(sl.parts, j) as *GpuSlot, element, dst + m.placed + e * m.size)
+                j = j + 1
+            }
+            e = e + 1
+        }
+        return
+    }
+    e = 0
+    while e < sl.count {
+        from = cell + m.at + e * sl.cell_step
+        to = dst + m.placed + e * sl.block_step
+        if sl.kind == SLOT_FLOAT {
+            (to as f32[])[0] = (from as float[])[0] as f32
+        } else if sl.kind == SLOT_INT {
+            (to as int[])[0] = (from as int[])[0]
+        } else {
+            j = 0
+            while j < sl.lanes {
+                (to as f32[])[j] = (from as f32[])[j]
+                j = j + 1
+            }
+        }
+        e = e + 1
+    }
 }
 
 // The field `slot` (field_slot) of `s` set from a uniform block's words at
