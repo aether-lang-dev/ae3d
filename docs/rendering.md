@@ -1654,6 +1654,15 @@ light like any other and the frame's one exposure and curve apply to it.
   previous view-projection), nine parts history to one. A still camera's
   frames agree to within the jitter's step. Setting the fog again lets the
   history go.
+- **Each view its own air (#1654).** A view (a second camera: a mirror, a
+  minimap, a split screen) keeps its own grid, sets and history, swapped in
+  with the view's frame state, so its frames never blend into the main
+  camera's history nor resize the main grid. Before, one shared grid was
+  rebuilt at each view's size and its history mixed two cameras: with a
+  half-size mirror rendered before each frame, the main frame ended 84 steps
+  of 255 apart from the frame without it (20,174 channels off); now 4, inside
+  the jitter's own 5 between runs. 270 frames with the mirror took 1.9 to 2.5 s
+  before (three runs) and 1.3 to 1.45 s after, as no grid is rebuilt.
 - **Cost.** Measured at 2560×1440 on an M1 Pro: 0.95 ms (post 3.05 ms to
   4.00 ms over 300 frames, unthrottled). The grid is the same at any
   resolution, so only the apply pass grows with the pixels.

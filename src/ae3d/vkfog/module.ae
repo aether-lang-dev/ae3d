@@ -32,6 +32,7 @@ import ae3d.vktexture
 
 exports (
     start, stop, set_grid, grid, configure, enabled, set_sun, set_ambient, clear_lamps, add_lamp, lamp_count, run, forget_history,
+    view_new, view_free, view_swap, FogView,
     GRID_X, GRID_Y, GRID_Z, MAX_LAMPS, NEAR
 )
 
@@ -40,6 +41,7 @@ extern free(p: ptr)
 extern memcmp(a: ptr, b: ptr, n: long) -> int
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern memset(dst: ptr, c: int, n: long) -> ptr
+extern realloc(p: ptr, size: int) -> ptr
 extern log(x: float) -> float
 
 const FRAMES = 2
@@ -100,6 +102,44 @@ var g_history = false            // whether the other holds last frame's
 var g_frame_count = 0
 var g_prev_eye: ptr = null       // f32[3]
 
+// A view's own fog (#1654), as the window's is in the globals above: its
+// parameters and their set, its lit grids and their history, its fogged
+// frame and its jitter. A view drawn in a frame (ae3d.vkframe's
+// view_frame_in) swaps its own in and out (view_swap). Shared, they were
+// rewritten by each view in turn: a mirror's view smaller than the window
+// remade the fogged frame twice a frame behind two device waits (3.8% of
+// Paddock's main thread), each camera folded the other's grid in as its
+// history, and the frame's set and parameters were rewritten under a
+// command buffer that read them. UE5 keeps each view's volumetric fog
+// history in its view state the same way.
+struct FogView {
+    pool: ptr
+    sets: ptr
+    buffers: ptr
+    params: ptr
+    retired: ptr
+    scatter: ptr
+    integrated: ptr
+    volumes_fresh: bool
+    out: int
+    out_width: int
+    out_height: int
+    current: int
+    history: bool
+    frame_count: int
+    prev_eye: ptr
+    width: int
+    height: int
+    depth: int
+    active: int
+}
+
+// Every view's fog made (view_new) and not yet freed: let go with the
+// device (stop), told of a change of settings (configure).
+var g_views: ptr = null          // *FogView[g_view_cap]
+var g_view_count = 0
+var g_view_cap = 0
+
 // The settings (configure).
 var g_on = false
 var g_density = 0.02
@@ -152,21 +192,29 @@ configure(on: bool, density: float, falloff: float, base: float, reach: float, a
     g_albedo = albedo
     if g_albedo < 0.0 { g_albedo = 0.0 }
     if g_albedo > 1.0 { g_albedo = 1.0 }
-    g_history = false
+    forget_history()
 }
 
 enabled() -> bool { return g_on && !g_failed }
 
 // The grid made anew next frame: after a cut, or a change the last frame's
 // grid would smear.
-forget_history() { g_history = false }
+// No view's lit grid is folded into the next frame's (a change of the
+// fog's settings).
+forget_history() {
+    g_history = false
+    k = 0
+    while k < g_view_count {
+        ((g_views as ptr[])[k] as *FogView).history = false
+        k = k + 1
+    }
+}
 
 ensure_cells() {
     if g_sun_dir != null { return }
     g_sun_dir = floats3()
     g_sun_colour = floats3()
     g_ambient = floats3()
-    g_prev_eye = floats3()
     g_lamps = calloc(MAX_LAMPS * 16, 4)
     (g_sun_dir as f32[])[1] = 1.0 as f32
 }
@@ -298,6 +346,25 @@ fn make_layouts() -> bool {
     free(bindings)
     if r != vk.SUCCESS { return failed("fog vkCreateDescriptorSetLayout failed") }
 
+    layouts = cell()
+    (layouts as ptr[])[0] = g_set_layout
+    pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
+    pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    pl.setLayoutCount = 1
+    pl.pSetLayouts = layouts
+    out = cell()
+    r = vk.vkCreatePipelineLayout(d, pl as ptr, null, out)
+    g_layout = taken(out)
+    free(pl as ptr)
+    free(layouts)
+    if r != vk.SUCCESS { return failed("fog vkCreatePipelineLayout failed") }
+
+    return true
+}
+
+// The view's own pool and a set a frame from it.
+fn make_sets() -> bool {
+    d = vkdevice.device()
     sizes = calloc(3, sizeof(VkDescriptorPoolSize))
     kinds = [vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER]
     counts = [1, 3, 6]
@@ -320,18 +387,6 @@ fn make_layouts() -> bool {
     free(sizes)
     if r != vk.SUCCESS { return failed("fog vkCreateDescriptorPool failed") }
 
-    layouts = cell()
-    (layouts as ptr[])[0] = g_set_layout
-    pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
-    pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
-    pl.setLayoutCount = 1
-    pl.pSetLayouts = layouts
-    out = cell()
-    r = vk.vkCreatePipelineLayout(d, pl as ptr, null, out)
-    g_layout = taken(out)
-    free(pl as ptr)
-    free(layouts)
-    if r != vk.SUCCESS { return failed("fog vkCreatePipelineLayout failed") }
 
     g_sets = calloc(FRAMES, 8)
     all = calloc(FRAMES, 8)
@@ -491,16 +546,26 @@ fn update_grid(frame: int) {
 // reason in the backend's last error, when one would not make; the fog
 // then stays off.
 start() -> bool {
-    if g_ready { return true }
     if g_failed { return false }
-    ensure_cells()
-    if !make_layouts() { return false }
-    g_light = pipeline(vkspirv.FOG_LIGHT_COMP, "fog light")
-    g_integrate = pipeline(vkspirv.FOG_INTEGRATE_COMP, "fog integrate")
-    g_apply = pipeline(vkspirv.FOG_APPLY_COMP, "fog apply")
-    if g_light == null || g_integrate == null || g_apply == null { return failed("fog pipelines failed") }
-    g_linear = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_NEAREST, 0.0, 0.0)
-    if g_linear == null { return failed("fog vkCreateSampler failed") }
+    if !g_ready {
+        ensure_cells()
+        if !make_layouts() { return false }
+        g_light = pipeline(vkspirv.FOG_LIGHT_COMP, "fog light")
+        g_integrate = pipeline(vkspirv.FOG_INTEGRATE_COMP, "fog integrate")
+        g_apply = pipeline(vkspirv.FOG_APPLY_COMP, "fog apply")
+        if g_light == null || g_integrate == null || g_apply == null { return failed("fog pipelines failed") }
+        g_linear = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_NEAREST, 0.0, 0.0)
+        if g_linear == null { return failed("fog vkCreateSampler failed") }
+        g_ready = true
+    }
+    if g_buffers == null { return make_view() }
+    return true
+}
+
+// The view's own fog (the window's, or one swapped in), made the first
+// fog pass under it.
+fn make_view() -> bool {
+    if !make_sets() { return false }
     g_buffers = calloc(FRAMES, 8)
     f = 0
     while f < FRAMES {
@@ -511,8 +576,8 @@ start() -> bool {
     }
     g_params = calloc(PARAMS_BYTES, 1)
     g_retired = calloc(FRAMES, 8)
+    g_prev_eye = floats3()
     if !replace_grid() { return failed("fog volumes failed") }
-    g_ready = true
     return true
 }
 
@@ -550,15 +615,14 @@ fn release_out() {
     g_out_height = 0
 }
 
-// Everything let go, the device idle: before the frame shuts down.
-stop() {
+// The view's own fog in the globals let go, the device idle: made again
+// the next fog pass under it.
+fn release_view() {
     d = vkdevice.device()
-    if d == null || (!g_ready && !g_failed) {
-        g_failed = false
-        return
-    }
-    vk.vkDeviceWaitIdle(d)
-    release_out()
+    if g_out != 0 { vkdesc.texture_destroy(g_out) }
+    g_out = 0
+    g_out_width = 0
+    g_out_height = 0
     drop_grid(g_scatter)
     g_scatter = null
     g_integrated = null
@@ -570,26 +634,156 @@ stop() {
     }
     free(g_retired)
     g_retired = null
-    g_requested = 0
     free(g_buffers)
     g_buffers = null
     free(g_params)
     g_params = null
+    if g_pool != null && d != null { vk.vkDestroyDescriptorPool(d, g_pool, null) }
+    g_pool = null
+    free(g_sets)
+    g_sets = null
+    free(g_prev_eye)
+    g_prev_eye = null
+    g_volumes_fresh = false
+    g_current = 0
+    g_history = false
+    g_frame_count = 0
+    g_active = 0
+}
+
+// The globals' view and `v`'s change places.
+fn swap_view(v: *FogView) {
+    pool = g_pool
+    g_pool = v.pool
+    v.pool = pool
+    sets = g_sets
+    g_sets = v.sets
+    v.sets = sets
+    buffers = g_buffers
+    g_buffers = v.buffers
+    v.buffers = buffers
+    params = g_params
+    g_params = v.params
+    v.params = params
+    retired = g_retired
+    g_retired = v.retired
+    v.retired = retired
+    scatter = g_scatter
+    g_scatter = v.scatter
+    v.scatter = scatter
+    integrated = g_integrated
+    g_integrated = v.integrated
+    v.integrated = integrated
+    fresh = g_volumes_fresh
+    g_volumes_fresh = v.volumes_fresh
+    v.volumes_fresh = fresh
+    out = g_out
+    g_out = v.out
+    v.out = out
+    ow = g_out_width
+    g_out_width = v.out_width
+    v.out_width = ow
+    oh = g_out_height
+    g_out_height = v.out_height
+    v.out_height = oh
+    current = g_current
+    g_current = v.current
+    v.current = current
+    history = g_history
+    g_history = v.history
+    v.history = history
+    count = g_frame_count
+    g_frame_count = v.frame_count
+    v.frame_count = count
+    eye = g_prev_eye
+    g_prev_eye = v.prev_eye
+    v.prev_eye = eye
+    w = g_width
+    g_width = v.width
+    v.width = w
+    h = g_height
+    g_height = v.height
+    v.height = h
+    z = g_depth
+    g_depth = v.depth
+    v.depth = z
+    active = g_active
+    g_active = v.active
+    v.active = active
+}
+
+// A view's own fog, nothing made yet: made the first fog pass it is
+// swapped in for (view_swap).
+view_new() -> ptr {
+    v = calloc(1, sizeof(FogView)) as *FogView
+    v.width = GRID_X
+    v.height = GRID_Y
+    v.depth = GRID_Z
+    if g_view_count == g_view_cap {
+        g_view_cap = g_view_cap * 2 + 4
+        g_views = realloc(g_views, g_view_cap * 8)
+    }
+    (g_views as ptr[])[g_view_count] = v as ptr
+    g_view_count = g_view_count + 1
+    return v as ptr
+}
+
+// The view `v`'s fog in place of the one in use, and that one kept in `v`:
+// swapped in before a view's frame is drawn, and back after it.
+view_swap(v: ptr) {
+    if v != null { swap_view(v as *FogView) }
+}
+
+// A view's fog let go (not swapped in), the device idle first.
+view_free(v: ptr) {
+    if v == null { return }
+    fv = v as *FogView
+    d = vkdevice.device()
+    if d != null && (fv.buffers != null || fv.out != 0) { vk.vkDeviceWaitIdle(d) }
+    swap_view(fv)
+    release_view()
+    swap_view(fv)
+    k = 0
+    while k < g_view_count {
+        if (g_views as ptr[])[k] == v {
+            (g_views as ptr[])[k] = (g_views as ptr[])[g_view_count - 1]
+            g_view_count = g_view_count - 1
+            k = g_view_count
+        }
+        k = k + 1
+    }
+    free(v)
+}
+
+// Everything let go, the device idle: before the frame shuts down.
+stop() {
+    d = vkdevice.device()
+    if d == null || (!g_ready && !g_failed) {
+        g_failed = false
+        return
+    }
+    vk.vkDeviceWaitIdle(d)
+    release_view()
+    k = 0
+    while k < g_view_count {
+        v = (g_views as ptr[])[k] as *FogView
+        swap_view(v)
+        release_view()
+        swap_view(v)
+        k = k + 1
+    }
+    g_requested = 0
     if g_linear != null { vk.vkDestroySampler(d, g_linear, null) }
     if g_light != null { vk.vkDestroyPipeline(d, g_light, null) }
     if g_integrate != null { vk.vkDestroyPipeline(d, g_integrate, null) }
     if g_apply != null { vk.vkDestroyPipeline(d, g_apply, null) }
     if g_layout != null { vk.vkDestroyPipelineLayout(d, g_layout, null) }
-    if g_pool != null { vk.vkDestroyDescriptorPool(d, g_pool, null) }
     if g_set_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_set_layout, null) }
-    free(g_sets)
-    g_sets = null
     g_linear = null
     g_light = null
     g_integrate = null
     g_apply = null
     g_layout = null
-    g_pool = null
     g_set_layout = null
     g_ready = false
     g_failed = false
