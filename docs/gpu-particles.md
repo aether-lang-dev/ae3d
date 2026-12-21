@@ -191,6 +191,28 @@ landed (`on_land`). Its ground is a plane; collision against the depth
 buffer, which would need the frame's depth read in a kernel (kernels read
 buffers, not textures), is not done.
 
+The CPU emitter's landing is exact and cheap where its particles drift in
+the open (#1664). Each particle keeps a sphere the static world was found
+free of (`physics.static_sphere_free`, tested against the shapes, a mesh's
+triangles too) and casts no ray while a step's move stays inside it: a
+segment between two points of a sphere stays in it, so every landing the
+rays found is still found, to the bit (test_particles' spray). A sphere is
+as wide as the particle can go in `set_free_ahead` seconds (0.5; its speed
+spent as drag spends it, gravity on top) and at most twice the last it
+kept. Near a surface, where none is free, it casts its rays and looks
+again 8 steps on. The static world's version moving on forgets them all.
+`set_free_ahead(em, 0.0)` casts a ray every step, as before; `rays(em)` and
+`looks(em)` count both.
+
+| Paddock's spray repro, 96 emitters, 400 boxes, 300 frames | particles' fixed update a frame |
+|---|---|
+| a ray every step (main) | 3.28, 3.36 ms |
+| free spheres | 1.14, 1.13 ms |
+| no static collisions | 0.80, 0.86 ms |
+
+So the collisions' share goes from 2.5 to 0.31 ms (RTX 4070 Ti box, ae3d's
+optimised build, `AE3D_TICK=60`).
+
 ## What it costs
 
 `tests/test_gpu_particles.ae` with `AE3D_PARTICLE_COST=1` times one step
