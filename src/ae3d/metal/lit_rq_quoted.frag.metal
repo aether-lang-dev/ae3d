@@ -245,8 +245,10 @@ struct DrawMaterial {
     float brush;
     float glass_ior;
     float rain;
+    float reflection_limit;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 288, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 304, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -292,6 +294,7 @@ static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.p
 static_assert(__builtin_offsetof(DrawMaterial, brush) == 276, "DrawMaterial.brush: std140");
 static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 280, "DrawMaterial.glass_ior: std140");
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 284, "DrawMaterial.rain: std140");
+static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 288, "DrawMaterial.reflection_limit: std140");
 
 struct ShadowCascades {
     int on;
@@ -505,13 +508,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2656, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2672, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 672, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 784, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 912, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2544, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 688, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 800, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 928, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2560, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -2818,7 +2821,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
     }
     float4 bounce = float4(0.0);
-    if (reflections.reach > 0.01 && adjusted < reflections.rough_limit && world.gi_off == 0 && shading.ibl != 0) {
+    float rough_limit = reflections.rough_limit;
+    if (material.reflection_limit > 0.0) {
+        rough_limit = material.reflection_limit;
+    }
+    if (reflections.reach > 0.01 && adjusted < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         float3 reflected_dir = reflect(-view_dir, norm);
         float3 face = normalize(Normal);
         if (dot(face, view_dir) < 0.0) {
@@ -2826,12 +2833,12 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         }
         if (dot(face, reflected_dir) > 0.0) {
             float4 hit_light = ae3d_shaders_lit_mirror_light(face, reflected_dir, adjusted, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps);
-            float fade = 1.0 - smoothstep(reflections.rough_limit * 0.5, reflections.rough_limit, adjusted);
+            float fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, adjusted);
             bounce = float4(hit_light.xyz, hit_light.w * fade);
         }
     }
     float4 coat_bounce = float4(0.0);
-    if (coat > 0.0 && reflections.reach > 0.01 && coat_rough < reflections.rough_limit && world.gi_off == 0 && shading.ibl != 0) {
+    if (coat > 0.0 && reflections.reach > 0.01 && coat_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         float3 coat_dir = reflect(-view_dir, coat_n);
         float3 coat_face = normalize(Normal);
         if (dot(coat_face, view_dir) < 0.0) {
@@ -2839,7 +2846,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         }
         if (dot(coat_face, coat_dir) > 0.0) {
             float4 coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, coat_rough, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps);
-            float coat_fade = 1.0 - smoothstep(reflections.rough_limit * 0.5, reflections.rough_limit, coat_rough);
+            float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
             coat_bounce = float4(coat_light.xyz, coat_light.w * coat_fade);
         }
     }
