@@ -42,6 +42,24 @@ local hits while retaining both values for when the preset allows them
 again. `engine.ray_reflections(e)` reports whether the request is
 enabled by the preset, GI mode and device.
 
+The roughness cutoff is the engine's, for every surface. A traced
+reflection is one ray along the mirror direction, so a surface just under
+the cutoff mirrors the scene as sharply as a polished one, faded out from
+half the cutoff. A material can carry its own cutoff instead
+(`core.material_set_reflection_limit(material, limit)`, or
+`core.model_set_reflection_limit` for every material of a model, saved
+in a scene as `reflection_limit`; 0 keeps the engine's). That way a wet
+road's film can reflect the cars up to 0.6 while a carbon part at 0.3
+stays satin at its own 0.25 (#1640). The engine's
+`set_ray_reflections` still turns the rays on, and a material's cutoff
+works in both directions: below or above the engine's.
+
+| floor at roughness 0.3, posts before a wall (test_ray_reflections) | mean step between neighbouring pixels |
+|---|---|
+| engine cutoff 0.6 | 11.2 (the posts mirrored) |
+| engine cutoff 0.6, the material's own 0.25 | 0.44 (the probes', as under an engine cutoff of 0.25) |
+| engine cutoff 0.02, the material's own 0.6 | 11.2 |
+
 ## The levels
 
 | | LOW | MEDIUM | HIGH | ULTRA |
