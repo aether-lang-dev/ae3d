@@ -51,7 +51,7 @@ import os
 import re
 import sys
 
-EXPORTER_VERSION = 6
+EXPORTER_VERSION = 7
 
 # What the vertex shader's bone array holds; ae3d.skin says the same number.
 MAX_BONES = 48
@@ -1427,6 +1427,26 @@ OCCLUSION_RAYS = 16
 # Never fully black. Ambient occlusion multiplies light that is already the
 # dimmest in the scene, and a corner that reaches zero reads as a hole.
 OCCLUSION_FLOOR = 0.25
+# The most blended surfaces one ray passes through before it counts what it
+# has left (#1568): a windscreen's two faces, a glazed box's four, and room
+# over.
+OCCLUSION_PASSES = 8
+
+
+class Occluders:
+    """The scene's tree, and what each of its triangles lets through.
+
+    A blended material's triangles let through what its alpha does not cover
+    (1 - alpha); every other's nothing. A path tracer's occlusion passes a
+    transparent surface's transmittance the same way (Cycles' transparent
+    shadows). Counted as solid, a clear polycarbonate windscreen of alpha
+    0.14 shaded the floor under it as a solid pane: a mean of 0.6119 where it
+    passes 0.86 of the sky (#1568).
+    """
+
+    def __init__(self, tree, passes):
+        self.tree = tree
+        self.passes = passes
 
 
 def scene_bvh(depsgraph, objects):
@@ -1440,6 +1460,8 @@ def scene_bvh(depsgraph, objects):
 
     vertices = []
     polygons = []
+    passes = []
+    seen = {}
     for obj in objects:
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.to_mesh()
@@ -1447,15 +1469,54 @@ def scene_bvh(depsgraph, objects):
             matrix = obj.matrix_world
             base = len(vertices)
             vertices.extend(matrix @ v.co for v in mesh.vertices)
+            slots = obj.material_slots
             for face in mesh.polygons:
+                material = slots[face.material_index].material if face.material_index < len(slots) else None
+                key = material.name if material else ""
+                if key not in seen:
+                    seen[key] = passed_by(material)
                 loop = [base + i for i in face.vertices]
                 for corner in range(1, len(loop) - 1):
                     polygons.append((loop[0], loop[corner], loop[corner + 1]))
+                    passes.append(seen[key])
         finally:
             evaluated.to_mesh_clear()
     if not polygons:
         return None
-    return BVHTree.FromPolygons(vertices, polygons, all_triangles=True)
+    return Occluders(BVHTree.FromPolygons(vertices, polygons, all_triangles=True), passes)
+
+
+def passed_by(material):
+    """What of a ray a material's surface lets through, 0 to 1: a blended
+    one's 1 - alpha, as write_mtl writes it ("d"); a clipped or opaque one's
+    nothing."""
+    surface = principled_surface(material)
+    if surface["blend"] and surface["cutout"] is None:
+        return max(0.0, min(1.0, 1.0 - surface["alpha"]))
+    return 0.0
+
+
+def sky_passed(occluders, origin, aimed):
+    """What of the sky a ray from `origin` along `aimed` reaches within
+    OCCLUSION_REACH: 1 where it hits nothing, each blended surface's share
+    taken off on the way through, 0 at the first that lets nothing by."""
+    left = 1.0
+    at = origin
+    reach = OCCLUSION_REACH
+    for _ in range(OCCLUSION_PASSES):
+        found = occluders.tree.ray_cast(at, aimed, reach)
+        if found[0] is None:
+            return left
+        left *= occluders.passes[found[2]]
+        if left <= 0.0:
+            return 0.0
+        # On past it: just beyond the surface, with what reach is left.
+        step = found[3] + 0.0005
+        at = found[0] + aimed * 0.0005
+        reach -= step
+        if reach <= 0.0:
+            return left
+    return left
 
 
 def hemisphere(rays):
@@ -1481,7 +1542,8 @@ def bake_occlusion(obj, depsgraph, tree, positions, sources, warnings):
     """How much of the sky each written position can see.
 
     Cast over the hemisphere about the vertex normal and count what comes back
-    having hit something within reach. The result is one number a vertex, which
+    having hit something within reach, a blended surface counted for what it
+    stops of the ray (sky_passed). The result is one number a vertex, which
     the renderer multiplies its ambient by -- the term light arriving from every
     direction belongs to, and the only one: darkening the direct light as well
     would put a shadow where a lamp is plainly shining.
@@ -1508,13 +1570,10 @@ def bake_occlusion(obj, depsgraph, tree, positions, sources, warnings):
             # Lifted off the surface, or every ray hits the face it started on.
             origin = at + normal * 0.004
             frame = normal.to_track_quat("Z", "Y").to_matrix()
-            hits = 0
+            seen = 0.0
             for direction in directions:
-                aimed = frame @ direction
-                found = tree.ray_cast(origin, aimed, OCCLUSION_REACH)
-                if found[0] is not None:
-                    hits += 1
-            open_sky = 1.0 - hits / float(len(directions))
+                seen += sky_passed(tree, origin, frame @ direction)
+            open_sky = seen / float(len(directions))
             out.append(rounded(OCCLUSION_FLOOR + (1.0 - OCCLUSION_FLOOR) * open_sky, 4))
         return out
     finally:
