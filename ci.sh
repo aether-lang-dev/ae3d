@@ -924,12 +924,36 @@ fi
 step "scripts"
 # With them, the fixtures test_script holds the loader to (a library built
 # before scripts said their layout, and one built against another engine).
+# Built JOBS at a time, each into a log of its own, and judged in order
+# after: one at a time they took 58 s of every macOS runner (run
+# 50730815301). The first is built alone, as it builds the engine's
+# native library if there is none yet, which the rest link against.
+script_logs="$(mktemp -d)" || exit 1
+script_pids=""
+script_first=1
 for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
     [ -e "$script_source" ] || continue
     script_name="$(basename "$script_source" .ae)"
-    if ! ./scripts/build_script.sh "$script_source" >/tmp/ae3d_script.log 2>&1; then
+    if [ "$script_first" = 1 ]; then
+        ./scripts/build_script.sh "$script_source" >"$script_logs/$script_name.log" 2>&1
+        echo $? >"$script_logs/$script_name.rc"
+        script_first=0
+        continue
+    fi
+    if [ "$(echo $script_pids | wc -w)" -ge "$JOBS" ]; then
+        wait "${script_pids%% *}"
+        case "$script_pids" in *" "*) script_pids="${script_pids#* }" ;; *) script_pids="" ;; esac
+    fi
+    ( ./scripts/build_script.sh "$script_source" >"$script_logs/$script_name.log" 2>&1; echo $? >"$script_logs/$script_name.rc" ) &
+    script_pids="${script_pids:+$script_pids }$!"
+done
+for script_pid in $script_pids; do wait "$script_pid"; done
+for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
+    [ -e "$script_source" ] || continue
+    script_name="$(basename "$script_source" .ae)"
+    if [ "$(cat "$script_logs/$script_name.rc" 2>/dev/null)" != 0 ]; then
         fail "script $script_name"
-        sed 's/^/        /' /tmp/ae3d_script.log | head -10
+        sed 's/^/        /' "$script_logs/$script_name.log" | head -10
         continue
     fi
     # A script reaches into the engine the host is running, never a copy of its
@@ -971,6 +995,7 @@ for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
     esac
     pass "script $script_name"
 done
+rm -rf "$script_logs"
 
 if in_tier suites leaks platform; then
 # A suite run on `backends` (vulkan, opengl or both: platform.backend_on)

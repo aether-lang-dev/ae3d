@@ -690,6 +690,25 @@ toward the wall at 2.3 m/s at most (55.2 given the chassis's velocity from
 before the blow), up at 2.4 m/s at most (9.9 started in the road), and
 bouncing; at 40 km/h they see 7.8 kN and hold.
 
+A blow takes as long as the struck structure takes to stop it (#1634). The
+solver stops a contact's closing speed within one step whatever the step,
+but a crush structure is elastic up to its yield speed v0 and crushes at
+its force F past it. So a contact closing at v between bodies of reduced
+mass mu peaks at P = F min(v / v0, 1) and lasts pi mu v / (2 P). Each link
+then takes the most a wheel on that spring takes from the chassis's
+acceleration over that pulse (undamped, a half-sine): the wheel's mass
+times the acceleration for a pulse far longer than the links' period, and
+sqrt(k m) times the change for one far shorter. A chassis with no crush
+structure, or one spent at its rigid stop, takes the blow at once, as
+before.
+
+| two 505 kg box cars, 150 kN of crush yielding past 2 m/s, one nudged into the other's back | links' peak, before | after |
+|---|---|---|
+| at 2.7 m/s | 71.2 kN every corner of both | 7.40 kN |
+| at 1 m/s | 18.3 kN | 4.53 kN |
+
+The game's corners hold 10.9 kN front and 13.2 kN rear: before, every wheel of both cars tore off.
+
 Held to numbers (`tests/test_vehicle_damage.ae`, `test_car_crash.ae`):
 - a degree of toe on both fronts turns the car as half a degree of steer
   does each (0.1725 rad against 0.1773 at their tyres);
