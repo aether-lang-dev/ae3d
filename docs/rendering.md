@@ -2429,7 +2429,11 @@ a racing line. A decal is a box in the world (`ae3d.decals`):
   picture changes nothing (#1454).
 - `engine.add_decal(e, d)` lays it, over the decals added before it;
   `engine.remove_decal` takes it off. The decal stays the caller's, and a
-  change to it shows from the next frame.
+  change to it through its setters (`set_place`, `set_opacity`,
+  `set_angle_fade`, `set_roughness`, `set_blend`) shows from the next
+  frame. A decal's record is written when it is added or one of its
+  setters changes it, its pictures found by name once: a still decal
+  costs a frame nothing to pack (#1641).
 
 Decals are clustered as id's Doom (2016) has them, not drawn as geometry:
 each frame every decal is listed in the cells of the view its box's
@@ -2449,7 +2453,9 @@ only when a picture is added.
 
 `tests/test_decals.ae` covers:
 - the set: pictures shared by path, normal maps flagged, the records as
-  the shader reads them;
+  the shader reads them; a still decal's record not written again, one
+  its setters changed written, one moved into another set taking that
+  set's layers (#1641);
 - a decal colouring the surface inside its box and leaving what is outside
   as it was;
 - half opacity between the surface and the picture;
