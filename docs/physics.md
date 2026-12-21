@@ -698,9 +698,33 @@ mass mu peaks at P = F min(v / v0, 1) and lasts pi mu v / (2 P). Each link
 then takes the most a wheel on that spring takes from the chassis's
 acceleration over that pulse (undamped, a half-sine): the wheel's mass
 times the acceleration for a pulse far longer than the links' period, and
-sqrt(k m) times the change for one far shorter. A chassis with no crush
-structure, or one spent at its rigid stop, takes the blow at once, as
-before.
+sqrt(k m) times the change for one far shorter. A structure at its rigid
+stop crushes no more, but two stiff bodies still touch for half an elastic
+period. Given the stop's stiffness k (`set_stop_stiffness(c, newtons_per_metre)`),
+a contact there lasts pi sqrt(mu / k); given none, it takes the blow at
+once. Two such cars touching at 2.7 m/s load their links 71.2 kN at once,
+or 3.1 kN with their stops at 1e7 N/m. ae3d.crumple notes the only rule-book
+figure for a survival cell: in 1995, a static 30 kN at most 20 mm (at least
+1.5e6 N/m).
+
+Where no crush structure gives the time (none attached, or none at the
+point struck), a contact lasts the car's contact time (#1655):
+`car.CONTACT_TIME`, 0.1 s, the shortest of the 98 to 215 ms that 30
+staged low-speed collisions between cars lasted whatever their closing
+speed (SAE 2002-01-0540), as a contact on a linear spring does. A game
+sets its own with `set_contact_time(c, seconds)`, 0 for rigid.
+
+Along the suspension's travel a blow reaches the wheel through its spring
+and bump stop, not its links (#1651). The strike at a wheel counts only
+the part of the push across that travel, and the damper's force is not
+added as a blow; ae3d.vehicle gives it every step at the strut's speed.
+
+| formula car, Paddock's corners (10.9 kN front, 13.2 kN rear) | links' peak, before | after |
+|---|---|---|
+| two cars with no crush structure, nose to tail at 1 m/s | 23.2 to 34.4 kN, all eight torn | 0.31 kN |
+| the same at 2.7 m/s | 64.9 to 92.3 kN, all eight torn | 0.68 kN |
+| its floor down at 1.6 m/s onto a kerb beside the front right wheel | 21.4 kN front right, torn | 1.32 kN |
+| slid sideways at 10 m/s into a wall at the front right wheel | | 11.6 kN, torn |
 
 | two 505 kg box cars, 150 kN of crush yielding past 2 m/s, one nudged into the other's back | links' peak, before | after |
 |---|---|---|
