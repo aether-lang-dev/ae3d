@@ -104,7 +104,7 @@ exports (
     gl_share_texture, cpu_vertex_attr, cpu_run_vertex, cpu_varying, ScreenVertex, ScreenVaryings, VERTEX_STAGE, FRAGMENT_STAGE, KERNEL_STAGE, QuotedKernel, KERNEL_GROUP, kernel, is_kernel, emit_kernel_glsl, writes_depth, shader_free, shader_name, shader_tree, shader_hash, pair_hash,
     emit_glsl, emit_screen_vertex, outputs_count,
     params_count, params_name, params_type, params_offset, params_size, params_write,
-    capture_field, capture_element_field, capture_struct, set_field_words, uniforms_count, uniforms_name, uniforms_type, uniforms_offset,
+    capture_field, capture_element_field, capture_struct, set_field_words, field_slot, set_slot_words, uniforms_count, uniforms_name, uniforms_type, uniforms_offset,
     uniforms_set, uses_layouts, read_in_place, hand_on, GpuLayout, layout_new, layout_free, layout_struct, layout_field, layout_element_field, layout_size,
     layout_offset, layout_stride, layout_part_offset, use_layout, capture_binding, fixed_sampler, block_size, block_write,
     set_float, set_int, set_vec2, set_vec3, set_vec4, set_mat4, set_m4, set_mat4_f32, set_float_f32, set_vec2_f32, set_vec3_f32, set_vec4_f32,
@@ -162,6 +162,7 @@ struct GpuShader {
     hooks: ptr       // the program's hooks in its helpers' places (set_hook): list of *GpuHook
     gl_shared: ptr   // its textures OpenGL reads through another (gl_share_texture): list of *GpuField, the one read through as `type`
     fixed: ptr       // textures a fixed sampler may read on Metal past its 16 (fixed_sampler): list of *GpuPlace, by name
+    slots: ptr       // its struct fields resolved once (field_slot): list of *GpuSlot
 }
 
 // A struct's field, or a linked pixel shader's varying: its name, its type
@@ -237,6 +238,7 @@ fragment(name: string, t: quote.Tree) -> *GpuShader {
     s.hook_revision = 0
     s.hooks = null
     s.gl_shared = null
+    s.slots = null
     return s
 }
 
@@ -328,6 +330,8 @@ shader_free(s: *GpuShader) {
     s.gl_shared = null
     places_free(s.fixed)
     s.fixed = null
+    slots_free(s.slots)
+    s.slots = null
     s.refused = ""
     s.name = ""
     heap.free(s)
@@ -2373,6 +2377,119 @@ capture_struct(s: *GpuShader, name: string, t: string) -> ptr {
 set_field_words(s: *GpuShader, capture: string, field: string, p: ptr) -> bool {
     m = member_named(s, capture, field)
     if m == null || p == null { return false }
+    return member_words(s, m, p)
+}
+
+// A field of a captured struct resolved once: its member, the cell it is
+// in, and how its words go there, read off its type. set_slot_words then
+// sets it from a block's words with no lookup by name: set_field_words,
+// called for every crowd field of every batch drawn, found each field
+// among the members and the capture in the tree by name and read each
+// word's type by name, and string_equals was 4.36% of a race's main thread
+// (Paddock, 24 cars with mirrors, #1663).
+struct GpuSlot {
+    member: *GpuMember
+    cell: ptr
+    kind: int        // SLOT_NONE (a field the body does not read), SLOT_FLOAT, SLOT_INT, SLOT_LANES or SLOT_PARTS
+    lanes: int       // SLOT_LANES': f32s an element
+    count: int       // elements, at least one
+    cell_step: int   // an element's stride in the cell
+    block_step: int  // and in the block, as std140 lays it out
+}
+
+const SLOT_NONE = 0
+const SLOT_FLOAT = 1
+const SLOT_INT = 2
+const SLOT_LANES = 3
+// An array of structs: set as set_field_words does, its parts by type.
+const SLOT_PARTS = 4
+
+fn slots_free(l: ptr) {
+    if l == null { return }
+    k = 0
+    while k < list.size(l) {
+        heap.free(list.get_raw(l, k) as *GpuSlot)
+        k = k + 1
+    }
+    list.free(l)
+}
+
+// The field `field` of the captured struct `capture` resolved for
+// set_slot_words, or null when capture_field placed no such field. The
+// shader owns it: it lasts as long as the shader and is freed with it.
+field_slot(s: *GpuShader, capture: string, field: string) -> ptr {
+    m = member_named(s, capture, field)
+    if m == null { return null }
+    if s.slots == null { s.slots = list.new() }
+    k = 0
+    while k < list.size(s.slots) {
+        was = list.get_raw(s.slots, k) as *GpuSlot
+        if was.member == m { return was as ptr }
+        k = k + 1
+    }
+    sl = heap.new(GpuSlot)
+    sl.member = m
+    sl.cell = null
+    sl.kind = SLOT_NONE
+    sl.lanes = 1
+    sl.count = m.count
+    if sl.count < 1 { sl.count = 1 }
+    sl.cell_step = 0
+    sl.block_step = 0
+    if m.type != "" {
+        sl.cell = quote.cell(quote.capture_named(s.tree, capture))
+        sl.cell_step = cell_stride(m.type)
+        sl.block_step = round_up(std140_size(m.type), 16)
+        if m.parts != null {
+            sl.kind = SLOT_PARTS
+        } else if m.type == "float" {
+            sl.kind = SLOT_FLOAT
+        } else if m.type == "int" {
+            sl.kind = SLOT_INT
+        } else {
+            sl.kind = SLOT_LANES
+            if m.type == "vec2" { sl.lanes = 2 }
+            if m.type == "vec3" { sl.lanes = 3 }
+            if m.type == "vec4" { sl.lanes = 4 }
+            if m.type == "mat4" { sl.lanes = 16 }
+        }
+    }
+    list.add_raw(s.slots, sl as ptr)
+    return sl as ptr
+}
+
+// The field `slot` (field_slot) of `s` set from a uniform block's words at
+// `p`, as set_field_words sets it. False for no slot or no words.
+set_slot_words(s: *GpuShader, slot: ptr, p: ptr) -> bool {
+    if slot == null || p == null { return false }
+    sl = slot as *GpuSlot
+    if sl.kind == SLOT_NONE { return true }
+    if sl.kind == SLOT_PARTS { return member_words(s, sl.member, p) }
+    at = sl.cell + sl.member.at
+    e = 0
+    while e < sl.count {
+        to = at + e * sl.cell_step
+        from = p + e * sl.block_step
+        if sl.kind == SLOT_FLOAT {
+            (to as float[])[0] = (from as f32[])[0] as float
+        } else if sl.kind == SLOT_INT {
+            (to as int[])[0] = (from as int[])[0]
+        } else {
+            j = 0
+            while j < sl.lanes {
+                (to as f32[])[j] = (from as f32[])[j]
+                j = j + 1
+            }
+        }
+        e = e + 1
+    }
+    return true
+}
+
+// The member `m` of `s` set from a uniform block's words at `p`
+// (set_field_words).
+fn member_words(s: *GpuShader, m: *GpuMember, p: ptr) -> bool {
+    capture = m.capture
     if m.type == "" { return true }
     cell = quote.cell(quote.capture_named(s.tree, capture))
     if m.parts != null {
