@@ -72,6 +72,47 @@ A sound played again after it stopped comes in at its gain at once, as a
 new sound does. Ramped from where it stopped, a thunder voice reused for a
 nearer strike rose from the last strike's level through its first frame.
 
+### Filters and reflections (#1544)
+
+A source has two filter stages and four delayed taps, over std.audio's
+(Aether 0.1008, aether#4082). Both are off until set, and a source never
+given one mixes as before.
+
+```
+// The air over 500 m: a high-shelf taking the highs (the game's fit).
+audio.set_filter(src, 0, audio.FILTER_HIGH_SHELF, 2000.0, 0.7071, -30.0)
+// The pit wall's reflection: the image source's extra path over the speed
+// of sound, its gain by the two paths and the wall's share, its pan.
+audio.set_tap(src, 0, (image_path - direct_path) / audio.SPEED_OF_SOUND * 1000.0,
+              direct_path / image_path * 0.6, image_pan)
+audio.set_tap_filter(src, 0, audio.FILTER_LOW_PASS, 6000.0, 0.7071, 0.0)
+```
+
+- **Stages.** `set_filter(src, stage, kind, hz, q, gain_db)`. Stage 0 or 1,
+  each `FILTER_LOW_PASS` or `FILTER_HIGH_SHELF` (the RBJ cookbook's), or
+  `FILTER_OFF`. They are for the air's absorption by distance (ISO 9613-1),
+  fitted onto a low-pass and a shelf.
+- **Taps.** `set_tap(src, index, delay_ms, gain, pan)` and
+  `set_tap_filter(src, index, kind, hz, q, gain_db)`, taps 0 to 3. Each tap
+  is the source heard again up to `TAP_MAX_MS` (2 s) later, with its own
+  pan and one filter stage. One tap is one image source, a reflection off
+  one of the scene's large faces: the early reflections of Wwise Reflect
+  and Steam Audio.
+- **What a tap reads.** It reads the source after its placed gain, its
+  Doppler pitch and its stages. So its gain is relative to the direct
+  sound: an image path r' against the direct path r is r / r' times the
+  face's share. Its pan is where the image source lies.
+- **Moving.** Every setting glides to its value over 50 ms in the mixer. A
+  delay moved every frame therefore moves steadily, and its rate of change
+  is the image path's Doppler over the direct one's, to first order.
+- **Stopping.** After `stop`, the taps sound on until the longest delay
+  drains. `is_sounding` is true until then, while `is_playing` is already
+  false.
+- **Kept.** The settings stay with the source, and a sound loaded again
+  for a new clip takes them on. On an engine with no sound they are kept
+  and not checked. With one, a setting std.audio refuses returns false and
+  is not kept.
+
 ## Buses
 
 MUSIC, EFFECTS, AMBIENCE and VOICE are `std.audio` groups, each with a
@@ -109,6 +150,8 @@ exactly:
 | Music ducked under a voice to 0.35 | 0.35 while the voice plays, 1 after it |
 | Placed twice before it is first mixed, 40 m off | its first 2.5 ms at 1.000 of its gain (19.98 ramped from the fade's own level) |
 | Moving away at 20 frames a second, 4 m to 8 m | the level's largest move in 2.5 ms 0.09 of a frame's change (1.82 set in steps) |
+| Low-pass stage at 4 kHz, Q 0.7071, on 1 kHz and 8 kHz tones (#1544) | 0.998215 and 0.210561 of their RMS, the bilinear Butterworth's 0.998215 and 0.210561 |
+| Tap at 100 ms, half gain, centred (#1544) | 0.530298 playing (direct 0.35355 + tap 0.17678); 0.176766 from 20 to 70 ms after the stop; 0 from 110 ms; `is_sounding` true at 20 ms, false at 130 ms |
 | 258 sources placed | 0.023 ms a frame at worst |
 
 ## The world's sounds
