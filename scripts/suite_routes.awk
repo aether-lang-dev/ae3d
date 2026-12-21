@@ -40,7 +40,7 @@ BEGIN {
             if (line ~ /^\/\/ ci: consumer-optimised/) optimise = 2
             if (line ~ /^\/\/ ci: optimised/ && route == "library") route = "optimised"
             if (line ~ /build\/scripts|script_open/ && route != "dependency") route = "script"
-            if (line ~ /^import (aephysics|contrib)\./) route = "dependency"
+            if (line ~ /^import contrib\./) route = "dependency"
             # Aether #4101 and #4102. A shaderlib import alone works.
             # Direct vector annotations and trailing shader quotes need
             # source definitions on this compiler. Re-probe on upgrade.
