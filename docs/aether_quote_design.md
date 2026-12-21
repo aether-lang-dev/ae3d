@@ -645,7 +645,14 @@ sky(...) -> *GpuShader {
    the tree and the scene block's uniforms by name, and `string_equals` was
    4.36% of a race's main thread with mirrors (#1663). `ae3d.vkframe` keeps
    one plan a crowd shader; gltf_crowd's record went from 0.44 to 0.38 ms
-   (`AE3D_PROFILE`, 600 frames, two runs each). On Vulkan the pair is drawn per draw through
+   (`AE3D_PROFILE`, 600 frames, two runs each). The block itself is
+   written the same way: `gpu.params_write` and `gpu.params_size` read a
+   plan made when the shader is first written (each uniform's cell, its
+   place and how its words go there, a struct's members as slots), made
+   again only when the shader's captures, members or layouts grow. Found by
+   name on every call, they kept `string_equals` at 0.98% of the main
+   thread after #1663 (#1670); `gpu.params_write_by_name` is the reference
+   the tests compare the plan's block with. On Vulkan the pair is drawn per draw through
    `vkquote`'s ring (`mesh_pair_new`: opaque, culled and blended pipelines
    on its layout), every struct in each draw's block for now; the scene
    shader's draws are where the frame's structs want a binding of their
