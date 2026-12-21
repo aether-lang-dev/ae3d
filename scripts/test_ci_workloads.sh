@@ -213,12 +213,10 @@ check_split apps 2 1 ""
 check_split apps 2 1 1
 
 # No suite with a second copy of physics, contrib or a script may move
-# onto libae3d. Check source and fallback optimisation independently. A
-# suite kept off it for its quotes (quotable-source, Aether #4138) is
-# checked below.
+# onto libae3d. Check source and fallback optimisation independently.
 awk -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/whole"
 grep -lE '^import (aephysics|contrib)\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
-awk '$2 != "library" && $2 != "quotable-source" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
+awk '$2 != "library" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
@@ -324,25 +322,16 @@ awk -v compiler_ref=v0.993.0 -f scripts/suite_routes.awk "$tmp/a.ae" "$tmp/b.ae"
 grep -Fxq "$tmp/a.ae tuple-source 0" "$tmp/parts"
 grep -Fxq "$tmp/b.ae library 0" "$tmp/parts"
 grep -Fxq "$tmp/c.ae tuple-source 0" "$tmp/parts"
-# A quote of the suite's own that calls an engine @quotable function stays
-# off the library on every compiler (Aether #4138): its tree there has no
-# helper. A quote with none, and engine shaders quoted in the library, stay on.
-awk -v compiler_ref=v0.1007.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/next"
-for suite in test_screen_stage test_vk_stages test_pushers test_lit_hooks test_lit_hooks_drawn; do
-    grep -Fxq "tests/$suite.ae quotable-source 0" "$tmp/next"
-done
-for suite in test_quoted_hashes test_gpu_fxaa test_gpu_depth test_fog_height; do
+# A quote of the suite's own that calls an engine @quotable function is
+# whole against the library since Aether v0.1009.0 (#4138), so it builds
+# there like any other: kept off it until then, the suites that quote one
+# built from source on every runner.
+awk -v compiler_ref=v0.1009.0 -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/next"
+for suite in test_screen_stage test_vk_stages test_pushers test_lit_hooks test_lit_hooks_drawn test_quoted_hashes test_gpu_fxaa test_gpu_depth test_fog_height; do
     grep -Fxq "tests/$suite.ae library 0" "$tmp/next"
 done
-printf '%s\n' 'import ae3d.shaders.depth' 'f() {' '    depth.depth_copy(t)' '    s = fragment("a") quote | uv: vec2 | {' '        x = 1.0' '    }' '    depth.camera_sky(0.5)' '}' > "$tmp/d.ae"
-printf '%s\n' 'import ae3d.shaders.depth' '    s = fragment("b") quote | uv: vec2 | {' '        if depth.camera_sky(d) { return 1.0 }' '    }' > "$tmp/e.ae"
-printf '%s\n' 'import ae3d.shaders.depth (camera_sky)' '    s = fragment("c") quote | d: float | -> camera_sky(d)' > "$tmp/f.ae"
-awk -v compiler_ref=v0.1007.0 -f scripts/suite_routes.awk "$tmp/d.ae" "$tmp/e.ae" "$tmp/f.ae" > "$tmp/parts"
-grep -Fxq "$tmp/d.ae library 0" "$tmp/parts"
-grep -Fxq "$tmp/e.ae quotable-source 0" "$tmp/parts"
-grep -Fxq "$tmp/f.ae quotable-source 0" "$tmp/parts"
-sed -E 's/ (shader|tuple|quotable)-source / library /' "$tmp/pinned" > "$tmp/pinned_all"
-sed -E 's/ (shader|tuple|quotable)-source / library /' "$tmp/whole" | diff -u - "$tmp/pinned_all"
+sed -E 's/ (shader|tuple)-source / library /' "$tmp/pinned" > "$tmp/pinned_all"
+sed -E 's/ (shader|tuple)-source / library /' "$tmp/whole" | diff -u - "$tmp/pinned_all"
 
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
