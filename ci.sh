@@ -316,10 +316,14 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
-                                # Keep deaths apart from balance. The first
-                                # Intel list also has room for stream's replay.
+                                # Keep deaths apart from balance. Stream's
+                                # replay goes on the second Intel list: on the
+                                # first (run 50730815301) macos-2 ran its
+                                # suites in 456 s and macos-4 in 300, and
+                                # stream took 84 s there and 88 under leaks.
                                 case "$name" in
-                                    test_deaths|test_stream) mine=1 ;;
+                                    test_deaths) mine=1 ;;
+                                    test_stream) mine=3 ;;
                                     *) mine=$((1 + (checksum >> 16) % 3)) ;;
                                 esac
                             fi
