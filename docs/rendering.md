@@ -3368,6 +3368,14 @@ cost to what it shows:
 - **Its time is its own.** With the profiler on, a view's GPU stages are
   timed in sections of their own, `gpu view: <stage>`, beside the window's
   `gpu: <stage>`, so a mirror's cost reads apart from the frame's.
+- **Its rays carry no probe records** (#1653). Only the window's frame
+  traces the probes, so a view's frame builds its ray structure without
+  them (`vkrays.set_frame_probes`). Before, a view wrote a probe record for
+  every traced model and every crowd pose frame and nothing read them. A
+  crowd's figures keep their custom index all the same: where no probe
+  records are written, it names cut-out table entries held empty for them
+  ahead of the models' entries, so a reflection that hits a figure finds no
+  surface rather than another model's.
 
 The scene's settings are shared: the post chain, the shadow distance, the sky,
 the models, the lights and the textures. A view does not run the probes (it
