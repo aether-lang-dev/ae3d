@@ -128,6 +128,7 @@ struct DrawMaterial {
     float brush;
     float glass_ior;
     float rain;
+    float reflection_limit;
 };
 struct ShadowCascades {
     int on;
@@ -2489,7 +2490,11 @@ void main() {
         shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor();
     }
     vec4 bounce = vec4(0.0);
-    if (reflections.reach > 0.01 && adjusted < reflections.rough_limit && world.gi_off == 0 && shading.ibl != 0) {
+    float rough_limit = reflections.rough_limit;
+    if (material.reflection_limit > 0.0) {
+        rough_limit = material.reflection_limit;
+    }
+    if (reflections.reach > 0.01 && adjusted < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         vec3 reflected_dir = reflect(-view_dir, norm);
         vec3 face = normalize(Normal);
         if (dot(face, view_dir) < 0.0) {
@@ -2497,12 +2502,12 @@ void main() {
         }
         if (dot(face, reflected_dir) > 0.0) {
             vec4 hit_light = ae3d_shaders_lit_mirror_light(face, reflected_dir, adjusted);
-            float fade = 1.0 - smoothstep(reflections.rough_limit * 0.5, reflections.rough_limit, adjusted);
+            float fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, adjusted);
             bounce = vec4(hit_light.xyz, hit_light.w * fade);
         }
     }
     vec4 coat_bounce = vec4(0.0);
-    if (coat > 0.0 && reflections.reach > 0.01 && coat_rough < reflections.rough_limit && world.gi_off == 0 && shading.ibl != 0) {
+    if (coat > 0.0 && reflections.reach > 0.01 && coat_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         vec3 coat_dir = reflect(-view_dir, coat_n);
         vec3 coat_face = normalize(Normal);
         if (dot(coat_face, view_dir) < 0.0) {
@@ -2510,7 +2515,7 @@ void main() {
         }
         if (dot(coat_face, coat_dir) > 0.0) {
             vec4 coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, coat_rough);
-            float coat_fade = 1.0 - smoothstep(reflections.rough_limit * 0.5, reflections.rough_limit, coat_rough);
+            float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
             coat_bounce = vec4(coat_light.xyz, coat_light.w * coat_fade);
         }
     }

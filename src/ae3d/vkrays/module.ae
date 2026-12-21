@@ -35,7 +35,7 @@ import ae3d.geometry
 
 exports (
     Blas, start, stop, input_usage, address_of, blas_build, blas_free,
-    begin, reserve, add, add_one, build, empty, structure,
+    begin, reserve, add, add_still, kept_now, add_one, build, empty, structure,
     RAY_SHADOW, RAY_PROBES, RAY_MIRROR, set_frame_reflections, reflections, reflections_now, RAY_CUT, query, set_shadows, shadows, shadows_requested, shadows_now, set_frame_shadows, set_frame_occlusion, occlusion_now, set_probes, probes, traced, set_reach, reach_now, set_budget, budget, figures,
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
@@ -48,6 +48,7 @@ extern free(p: ptr)
 extern memset(p: ptr, value: int, n: long) -> ptr
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern memcmp(a: ptr, b: ptr, n: long) -> int
+extern realloc(p: ptr, size: long) -> ptr
 extern sqrt(x: float) -> float
 extern floor(x: float) -> float
 
@@ -130,6 +131,22 @@ var g_appended = false
 var g_reserved = false
 var g_locked = false
 var g_ready = false
+
+// The still models' records kept from frame to frame (#1642), as UE5's GPU
+// scene keeps its primitives and writes only those marked dirty. Each frame
+// slot's buffer keeps what its last frame wrote; for each call of add_still
+// that frame, in order, its key: where its records start, how many, the
+// structure, mask and record, the model's identity and the stamp of its
+// matrices' last change. A call whose key is the one the same call had
+// in the slot's last frame finds its records there as it would write them,
+// and writes nothing. Written whole every frame, 40,000 still boxes took
+// 0.3 ms of the frame's recording (Paddock's race, 1.8 ms, #1642).
+const KEPT_WORDS = 7
+var g_kept: ptr = null             // long[FRAMES][kept_capacity * KEPT_WORDS]
+var g_kept_capacity: ptr = null    // int[FRAMES]
+var g_kept_valid: ptr = null       // int[FRAMES]: the keys the slot's last frame left
+var g_kept_used: ptr = null        // int[FRAMES]: the keys this frame has put
+var g_kept_now = 0                 // the records this frame found kept
 
 // Shadows by ray, the probes' light (ae3d.vkddgi), how far from the camera
 // a crowd's figures may be in the rays (0 for all) and the reach that keeps
@@ -404,6 +421,8 @@ free_frame(frame: int) {
     if f.range != null { vk.vkDestroyBuffer(d, f.range, null) }
     if f.range_memory != null { vk.vkFreeMemory(d, f.range_memory, null) }
     memset(f as ptr, 0, sizeof(RayFrame) as long)
+    // Its records gone with the buffer: none kept.
+    kept_forget(frame)
     // The frame's sets named the structure: written again when next claimed.
     vkdesc.forget_all()
 }
@@ -488,6 +507,67 @@ begin(serial: long) {
     g_serial = serial
     g_skin_started = false
     g_skinned_now = 0
+    g_kept_now = 0
+    // The keys the slot's last frame put are the ones this frame's calls
+    // are matched against.
+    if g_kept_used != null {
+        frame = vkhost.frame_slot()
+        if frame >= 0 && frame < FRAMES {
+            (g_kept_valid as int[])[frame] = (g_kept_used as int[])[frame]
+            (g_kept_used as int[])[frame] = 0
+        }
+    }
+}
+
+// The records the frame found kept from its slot's last frame.
+kept_now() -> int { return g_kept_now }
+
+// Slot `frame` keeps no records: every call writes its own at its next frame.
+kept_forget(frame: int) {
+    if g_kept_used == null || frame < 0 || frame >= FRAMES { return }
+    (g_kept_valid as int[])[frame] = 0
+    (g_kept_used as int[])[frame] = 0
+}
+
+// The key of this frame's next call in slot `frame` put; whether the same
+// call put the same key in the slot's last frame.
+kept_put(frame: int, at: int, count: int, address: long, mask: int, record: int, ident: long, stamp: long) -> bool {
+    if g_kept_used == null {
+        g_kept = calloc(FRAMES, 8)
+        g_kept_capacity = calloc(FRAMES, 4)
+        g_kept_valid = calloc(FRAMES, 4)
+        g_kept_used = calloc(FRAMES, 4)
+    }
+    used = g_kept_used as int[]
+    j = used[frame]
+    capacity = (g_kept_capacity as int[])[frame]
+    keys = (g_kept as ptr[])[frame]
+    if j >= capacity {
+        grown = capacity * 2
+        if grown < 64 { grown = 64 }
+        more = realloc(keys, (grown * KEPT_WORDS * 8) as long)
+        if more == null {
+            kept_forget(frame)
+            return false
+        }
+        keys = more
+        (g_kept as ptr[])[frame] = keys
+        (g_kept_capacity as int[])[frame] = grown
+    }
+    w = keys as long[]
+    o = j * KEPT_WORDS
+    same = j < (g_kept_valid as int[])[frame] && w[o] == at as long && w[o + 1] == count as long &&
+           w[o + 2] == address && w[o + 3] == mask as long && w[o + 4] == record as long &&
+           w[o + 5] == ident && w[o + 6] == stamp
+    w[o] = at as long
+    w[o + 1] = count as long
+    w[o + 2] = address
+    w[o + 3] = mask as long
+    w[o + 4] = record as long
+    w[o + 5] = ident
+    w[o + 6] = stamp
+    used[frame] = j + 1
+    return same
 }
 
 // The reach that holds the figures in the rays near the budget. The
@@ -635,6 +715,14 @@ write_instance(at: ptr, m: ptr, address: long, mask: int, record: int) {
 // structure (address 0: a skinned one, or one the build refused) adds
 // nothing.
 add(address: long, matrices: ptr, count: int, mask: int, record: int) {
+    add_still(address, matrices, count, mask, record, 0 as long, (0 - 1) as long)
+}
+
+// add's instances, of a model the renderer knows by `ident` whose matrices
+// last changed at `stamp` (below 0: changed now, or not known): written
+// only when the call's records in this frame slot are not already these
+// (the kept records above).
+add_still(address: long, matrices: ptr, count: int, mask: int, record: int, ident: long, stamp: long) {
     frame = vkhost.frame_slot()
     if !g_query || !vkhost.recording() || count <= 0 || matrices == null || address == 0 { return }
     if g_static > 0 {
@@ -649,6 +737,12 @@ add(address: long, matrices: ptr, count: int, mask: int, record: int) {
         return
     }
     f = frame_at(frame)
+    kept = kept_put(frame, g_count, count, address, mask, record, ident, stamp)
+    if kept && stamp >= (0 as long) {
+        g_kept_now = g_kept_now + count
+        g_count = g_count + count
+        return
+    }
     i = 0
     while i < count {
         at = f.instances_mapped + (g_count + i) * INSTANCE_BYTES
@@ -660,10 +754,13 @@ add(address: long, matrices: ptr, count: int, mask: int, record: int) {
 }
 
 // One instance at a column-major matrix of doubles: a model drawn on its
-// own, whose matrix the scene keeps in doubles.
+// own, whose matrix the scene keeps in doubles. Its floats in one buffer
+// kept for every call, not one made and freed per model a frame (#1642).
+var g_one: ptr = null
 add_one(address: long, matrix: ptr, mask: int, record: int) {
     if matrix == null { return }
-    m = calloc(16, 4)
+    if g_one == null { g_one = calloc(16, 4) }
+    m = g_one
     floats = m as f32[]
     doubles = matrix as float[]
     i = 0
@@ -672,7 +769,6 @@ add_one(address: long, matrix: ptr, mask: int, record: int) {
         i = i + 1
     }
     add(address, m, 1, mask, record)
-    free(m)
 }
 
 // The frame's top-level structure built from its instances, recorded

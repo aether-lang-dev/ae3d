@@ -647,6 +647,42 @@ millisecond. A number in the CPU column that is not near zero is that
 kind of thing: the engine's CPU work in a frame is small, so what shows
 up there is a wait.
 
+### Still things cost a frame nothing to record
+
+Paddock's circuit is mostly things that never move: about 3,900 decals
+(the racing line's rubber, marbles, posters, stones, cracks) and
+instanced armco posts, tyre walls, trees and crowds. Each frame the
+renderer wrote all of them again. `decals.pack` wrote every decal's record
+and found its pictures by name, a walk of the set's pictures comparing
+strings (#1641). `build_ray_scene` wrote every instance's record for the
+rays' top level structure, moved or not (#1642). Now:
+
+- a decal's record is written when it is added, moved down by a removal,
+  or changed by one of its setters, and its picture layers are found
+  once;
+- each frame slot of the rays' instance buffer keeps what its last frame
+  wrote. A model's records are written again only when the key of its
+  call differs: where they start, how many, the structure, mask and
+  record, the model, and the frame its copies were last sent in
+  (`instances_changed`). This is how UE5's GPU scene writes only the
+  primitives marked dirty. A change not yet sent always writes.
+  `add_one` stopped allocating a matrix per model per frame.
+
+Paddock's repros (on #1641 and #1642, `repro/decal_pack_every_frame.ae` and
+`repro/ray_instances_every_frame.ae`), the frame's recording on the CPU (`profile vulkan: record`,
+mean over frames 100 to 400), RTX 4070 Ti, 1280x720:
+
+| scene | before ms | after ms |
+|---|---|---|
+| empty | 0.29 to 0.35 | 0.34 to 0.36 |
+| 4,000 still decals, 1 picture | 0.97 | 0.92 |
+| 4,000 still decals, 60 pictures | 5.80 | 0.98 |
+| 40,000 still instances, shadows by ray | 1.23 | 0.34 |
+| 40,000 still instances, shadows by map | 1.00 | 0.35 |
+
+What remains for the decals is the cells' lists (`lightgrid.build_records`).
+They follow the camera and are built every frame, like the lamps'.
+
 ### Streams that grow, and buffers let go of
 
 Two waits of the same kind were left. Both drained the whole device with

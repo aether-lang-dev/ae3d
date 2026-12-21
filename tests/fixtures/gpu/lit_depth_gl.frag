@@ -73,6 +73,7 @@ struct DrawMaterial {
     float brush;
     float glass_ior;
     float rain;
+    float reflection_limit;
 };
 uniform DrawMaterial material;
 uniform Cut cut;
