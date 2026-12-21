@@ -23,6 +23,10 @@
 //     (f' = f (c - v_l.u) / (c - v_s.u), u from source to listener), each
 //     velocity the object's movement over the frame.
 //
+// The game shapes a source further with two filter stages and four delayed
+// taps (set_filter, set_tap, set_tap_filter, #1544): the air's absorption
+// by distance, and a scene's first reflections as image sources.
+//
 // Buses are std.audio groups: MUSIC, EFFECTS, AMBIENCE and VOICE, each with
 // a volume. A duck lowers one bus while another has a source playing, eased
 // in and out over `DUCK_SECONDS`.
@@ -58,10 +62,12 @@ exports (
     Audio, AudioSource,
     attach, attach_headless, of, audio_free, source, source_pcm, source_stream, source_stream_stereo, stream_push, stream_queued, stream_underruns, source_of, remove, play, stop, is_playing,
     set_volume, set_pitch, set_looping, set_spatial, set_distances, set_doppler, set_offset, offset, source_position,
+    set_filter, set_tap, set_tap_filter, is_sounding,
     set_listener, listener_position, set_bus_volume, bus_volume, duck,
     gain, pan, pitch, source_count, headless, sounding, attach_silent, update_seconds, frame_seconds,
     register_kind, set_muted, muted,
-    MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE
+    MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE,
+    FILTER_OFF, FILTER_LOW_PASS, FILTER_HIGH_SHELF, FILTER_STAGES, TAPS, TAP_MAX_MS
 )
 
 extern free(p: ptr)
@@ -113,6 +119,10 @@ struct AudioSource {
     streamed: bool                   // a queue the game feeds (source_stream)
     channels: int                    // a stream's: 1, or 2 (source_stream_stereo)
     local: Vec3                      // where on its object it sounds from (set_offset), m in the object's frame
+    // Its filter stages and taps as last set (#1544), float[ACOUSTICS]:
+    // null while none was ever set. Kept so a sound loaded again (a new
+    // clip) takes them on.
+    acoustics: ptr
 }
 
 struct Audio {
@@ -541,6 +551,8 @@ source_gone(state: ptr, o: *GameObject) {
             i = i + 1
         }
     }
+    if s.acoustics != null { free(s.acoustics) }
+    s.acoustics = null
     heap.free(s)
 }
 
@@ -626,6 +638,122 @@ source_position(s: *AudioSource) -> Vec3 {
 
 // How much of the Doppler shift is applied: 1 the physical one, 0 none.
 set_doppler(s: *AudioSource, amount: float) { if s != null { s.doppler = amount } }
+
+// --- acoustics: filter stages and delayed taps (#1544) ---------------------------------------------
+//
+// What a game does its acoustics with on a source, over std.audio's
+// (aether#4082): two filter stages on the source itself (the air's
+// absorption by distance, fitted onto a low-pass and a high-shelf), and up
+// to four taps, copies of the filtered source heard later, each with a
+// gain, a pan and a filter of its own: the first reflections off a scene's
+// large faces as image sources, one tap each, delayed by the extra path
+// over the speed of sound (Wwise Reflect's early reflections, Steam Audio's
+// image sources).
+//
+// A tap reads the source after its placed gain (distance and volume), its
+// pitch (the direct path's Doppler) and its filter stages. So a tap's gain
+// is relative to the direct sound: an image source at path r' against the
+// direct path r is (r / r') times the face's reflected share. Its pan is
+// its own, where the image source lies. Each setting glides to its value
+// over 50 ms in the mixer, so a delay moved every frame moves steadily: the
+// image path's Doppler over the direct one's, to first order.
+//
+// After `stop`, a source's taps sound on until the longest delay drains
+// (`is_sounding`). All off by default: a source never given one mixes as
+// before. On an engine with no sound the settings are kept and nothing is
+// checked; with one, a setting std.audio refuses returns false and is not
+// kept.
+
+// A filter stage's kinds: off, and the RBJ cookbook's low-pass and
+// high-shelf (std.audio's).
+const FILTER_OFF = 0
+const FILTER_LOW_PASS = 1
+const FILTER_HIGH_SHELF = 2
+const FILTER_STAGES = 2
+const TAPS = 4
+// The longest tap delay std.audio takes, ms.
+const TAP_MAX_MS = 2000.0
+// The kept settings: each stage's kind, hz, q, gain_db (STAGE_FIELDS),
+// then each tap's delay_ms, gain, pan and its filter's kind, hz, q,
+// gain_db (TAP_FIELDS).
+const STAGE_FIELDS = 4
+const TAP_FIELDS = 7
+const ACOUSTICS = 36
+
+acoustics_of(s: *AudioSource) -> float[] {
+    if s.acoustics == null { s.acoustics = calloc_floats(ACOUSTICS) }
+    return s.acoustics as float[]
+}
+
+// Stage 0 or 1 of the source's own filter: `kind` FILTER_LOW_PASS or
+// FILTER_HIGH_SHELF at `hz` (the cutoff, or the shelf's corner, under half
+// the mix's rate), `q` above 0 (0.7071: Butterworth, a shelf with no bump),
+// `gain_db` the shelf's gain above `hz` in [-96, 24] (a low-pass ignores
+// it); FILTER_OFF turns the stage off.
+set_filter(s: *AudioSource, stage: int, kind: int, hz: float, q: float, gain_db: float) -> bool {
+    if s == null || stage < 0 || stage >= FILTER_STAGES { return false }
+    if s.sound != null && !mix.filter(s.sound, stage, kind, hz, q, gain_db) { return false }
+    f = acoustics_of(s)
+    at = stage * STAGE_FIELDS
+    f[at] = kind as float
+    f[at + 1] = hz
+    f[at + 2] = q
+    f[at + 3] = gain_db
+    return true
+}
+
+// Tap 0 to 3: the source `delay_ms` later (0 to TAP_MAX_MS), times `gain`
+// (relative to the direct sound; negative inverts it), at `pan` (-1 left
+// to 1 right, equal power). A gain of 0 fades it out and turns it off.
+set_tap(s: *AudioSource, index: int, delay_ms: float, gain: float, pan_value: float) -> bool {
+    if s == null || index < 0 || index >= TAPS { return false }
+    if s.sound != null && !mix.tap(s.sound, index, delay_ms, gain, pan_value) { return false }
+    f = acoustics_of(s)
+    at = FILTER_STAGES * STAGE_FIELDS + index * TAP_FIELDS
+    f[at] = delay_ms
+    f[at + 1] = gain
+    f[at + 2] = pan_value
+    return true
+}
+
+// The one filter stage of tap 0 to 3, as `set_filter` sets the source's
+// (the absorption of the face a reflection comes off).
+set_tap_filter(s: *AudioSource, index: int, kind: int, hz: float, q: float, gain_db: float) -> bool {
+    if s == null || index < 0 || index >= TAPS { return false }
+    if s.sound != null && !mix.tap_filter(s.sound, index, kind, hz, q, gain_db) { return false }
+    f = acoustics_of(s)
+    at = FILTER_STAGES * STAGE_FIELDS + index * TAP_FIELDS + 3
+    f[at] = kind as float
+    f[at + 1] = hz
+    f[at + 2] = q
+    f[at + 3] = gain_db
+    return true
+}
+
+// True while the source plays, or after it stops while its taps drain.
+is_sounding(s: *AudioSource) -> bool {
+    if s == null || s.sound == null { return false }
+    return mix.is_sounding(s.sound)
+}
+
+// A sound loaded again (a new clip) given the stages and taps kept.
+apply_acoustics(s: *AudioSource) {
+    if s.sound == null || s.acoustics == null { return }
+    f = s.acoustics as float[]
+    k = 0
+    while k < FILTER_STAGES {
+        at = k * STAGE_FIELDS
+        if f[at] != 0.0 { mix.filter(s.sound, k, f[at] as int, f[at + 1], f[at + 2], f[at + 3]) }
+        k = k + 1
+    }
+    k = 0
+    while k < TAPS {
+        at = FILTER_STAGES * STAGE_FIELDS + k * TAP_FIELDS
+        if f[at + 3] != 0.0 { mix.tap_filter(s.sound, k, f[at + 3] as int, f[at + 4], f[at + 5], f[at + 6]) }
+        if f[at + 1] != 0.0 { mix.tap(s.sound, k, f[at], f[at + 1], f[at + 2]) }
+        k = k + 1
+    }
+}
 
 // What was last applied: the gain (volume and distance), the pan (-1 left
 // to 1 right) and the pitch (asked for, times the Doppler shift).
@@ -759,6 +887,8 @@ kind_create() -> ptr {
 kind_destroy(p: ptr) {
     s = p as *AudioSource
     unbind(s)
+    if s.acoustics != null { free(s.acoustics) }
+    s.acoustics = null
     heap.free(s)
 }
 
@@ -833,6 +963,7 @@ load_into(a: *Audio, s: *AudioSource) {
     s.sound = sound
     mix.set_group(s.sound, (a.groups as ptr[])[s.bus])
     mix.looping(s.sound, s.looping)
+    apply_acoustics(s)
 }
 
 // Out of the engine's sound: stopped, unloaded, no longer placed.
