@@ -19,6 +19,13 @@
 // or a networked game needs. A landing is found by a ray along the step's
 // move against the static world (physics.ray_static_hit), one a particle a
 // step: a thousand particles at 60 Hz are sixty thousand rays a second.
+// Unless it is in a sphere the static world was found free of (#1664):
+// each particle keeps one about where it was when it last looked, as wide
+// as it goes in FREE_AHEAD seconds, and casts no ray while its step stays
+// inside it. A segment between two points of a sphere stays in it, so
+// that finds every landing the rays did. Spray over a road, 96 emitters of
+// up to 384 puffs each, cast a ray for every puff every step, 22.6 ms of
+// fixed update a frame (Paddock's rain race).
 
 import std.heap
 import std.list
@@ -44,13 +51,13 @@ import ae3d.particlekernels_spirv
 import ae3d.particlekernels_native
 
 exports (
-    Emitter, emitter, emitter_free, emitter_step, burst, reset_cpu, set_static_collisions,
+    Emitter, emitter, emitter_free, emitter_step, burst, reset_cpu, set_static_collisions, set_free_ahead,
     set_position, set_direction, set_rate, set_speed, set_lifetime, set_gravity, set_drag,
     set_size, set_color, set_ground, set_seed, on_land,
     set_blend, set_texture, add_color_key, clear_color_keys, set_spin, set_glow, set_fire, set_heat, set_smoke,
     set_stretch, set_area, set_soft, set_light, emitter_light, set_haze, KEYS,
     FLAMES, SMOKE,
-    alive, landed, spawned, particle_position, particle_velocity, emitter_model,
+    alive, landed, rays, looks, spawned, particle_position, particle_velocity, emitter_model,
     gpu, device, position, direction, rate, life, speed, gravity, drag, size, colour, seed, spin, stretch, blend, glow, soft,
     texture, ground, colour_over_life, size_over_life, clear_size_keys, size_vary, turbulence, turbulence_speed, wind, pushers,
     attractor, swirl, move_force, clear_forces, land, sorted, eye, point_shape, sphere, box, disc, outward, mesh_surface,
@@ -121,6 +128,16 @@ struct Emitter {
     // radians a second between spin_low and spin_high.
     angle: ptr                       // float[capacity]
     turning: ptr                     // float[capacity]
+    // Each particle's sphere free of the static world (free_holds): its
+    // centre, and its radius, 0 for none, under 0 the steps to wait before
+    // looking again after one was not free.
+    free_at: ptr                     // float[capacity * 3]
+    free_radius: ptr                 // float[capacity]
+    free_held: ptr                   // float[capacity]: the radius of the last sphere it kept, 0 none
+    free_version: long               // the static world's version they were found free of
+    free_ahead: float                // seconds of travel a sphere is sized for; 0 casts a ray every step
+    ray_count: int                   // rays cast against the static world, and spheres looked for
+    look_count: int
     spin_low: float
     spin_high: float
     // Drawn along their flight as it shows on the screen, as long as the
@@ -167,6 +184,11 @@ emitter(e: *Engine, capacity: int) -> *Emitter {
     em.scales = calloc(capacity, 8)
     em.angle = calloc(capacity, 8)
     em.turning = calloc(capacity, 8)
+    em.free_at = calloc(capacity * 3, 8)
+    em.free_radius = calloc(capacity, 8)
+    em.free_held = calloc(capacity, 8)
+    em.free_version = 0 as long
+    em.free_ahead = FREE_AHEAD
     em.keys = calloc(KEYS * 5, 8)
     em.position = core.vec3(0.0, 0.0, 0.0)
     em.direction = core.vec3(0.0, 1.0, 0.0)
@@ -232,6 +254,9 @@ emitter_free(em: *Emitter) {
     free(em.scales)
     free(em.angle)
     free(em.turning)
+    free(em.free_at)
+    free(em.free_radius)
+    free(em.free_held)
     free(em.keys)
     heap.free(em)
 }
@@ -305,6 +330,10 @@ alive(em: *Emitter) -> int {
     return em.count
 }
 landed(em: *Emitter) -> int { return em.landed_count }
+// The rays a CPU emitter has cast against the static world, and the
+// spheres it has looked for free of it (set_free_ahead), since it was made.
+rays(em: *Emitter) -> int { return em.ray_count }
+looks(em: *Emitter) -> int { return em.look_count }
 spawned(em: *Emitter) -> int { return em.spawned_count }
 emitter_model(em: *Emitter) -> *Model { return em.model as *Model }
 
@@ -329,6 +358,29 @@ particle_velocity(em: *Emitter, index: int) -> Vec3 {
 // CPU emitters can skip scene queries for airborne effects. An explicit
 // ground plane still applies. Device emitters have their own land mode.
 set_static_collisions(em: *Emitter, enabled: bool) { em.skip_static = !enabled }
+
+// Seconds of a particle's travel the sphere it keeps free of the static
+// world is sized for (FREE_AHEAD, 0.5): longer, fewer looks and more of
+// them refused near a surface; 0 casts a ray along every step, as before
+// #1664. The landings are the same either way.
+set_free_ahead(em: *Emitter, seconds: float) {
+    em.free_ahead = seconds
+    if seconds < 0.0 { em.free_ahead = 0.0 }
+    k = 0
+    while k < em.capacity {
+        (em.free_radius as float[])[k] = 0.0
+        k = k + 1
+    }
+}
+
+// Seconds of travel a particle's free sphere is sized for (set_free_ahead).
+const FREE_AHEAD = 0.5
+// The narrowest sphere worth keeping, metres, and the widest looked for.
+const FREE_LEAST = 0.02
+const FREE_MOST = 2.0
+// Steps a particle waits to look again after neither sphere was free: it
+// is near a surface, and casts its rays meanwhile.
+const FREE_WAIT = 8.0
 
 // Restart a CPU burst sequence without recreating its model or texture.
 reset_cpu(em: *Emitter, seed: long) -> bool {
@@ -405,7 +457,7 @@ emitter_step(em: *Emitter, step: float) {
             v[at] = vx
             v[at + 1] = vy
             v[at + 2] = vz
-            if lands(em, p, from, to) {
+            if lands(em, p, i, from, to, sqrt(vx * vx + vy * vy + vz * vz)) {
                 kill(em, i)
             } else {
                 x[at] = to.x
@@ -420,7 +472,7 @@ emitter_step(em: *Emitter, step: float) {
 
 // Whether the move from `from` to `to` meets the static world or the
 // ground; said to the game where it does.
-lands(em: *Emitter, p: *Physics, from: Vec3, to: Vec3) -> bool {
+lands(em: *Emitter, p: *Physics, i: int, from: Vec3, to: Vec3, speed: float) -> bool {
     crosses = em.has_ground && to.y <= em.ground && from.y > em.ground
     if (em.skip_static || p == null) && !crosses { return false }
     move = core.v3_sub(to, from)
@@ -428,7 +480,8 @@ lands(em: *Emitter, p: *Physics, from: Vec3, to: Vec3) -> bool {
     best = 2.0
     point = to
     normal = core.vec3(0.0, 1.0, 0.0)
-    if !em.skip_static && p != null && reach > 0.000001 {
+    if !em.skip_static && p != null && reach > 0.000001 && !free_holds(em, p, i, from, to, reach, speed) {
+        em.ray_count = em.ray_count + 1
         hit = physics.ray_static_hit(p, from, core.v3_mul(move, 1.0 / reach), reach)
         if hit.hit {
             best = hit.fraction
@@ -451,6 +504,70 @@ lands(em: *Emitter, p: *Physics, from: Vec3, to: Vec3) -> bool {
         said(em.land_context, point, normal)
     }
     return true
+}
+
+// Whether particle `i`'s move from `from` to `to` stays in a sphere the
+// static world is free of: the one it keeps, or one found about `from` as
+// wide as it can go in free_ahead seconds (travel) but no more than twice
+// the last it kept, or a quarter or a sixteenth of that while it still
+// holds two steps' moves. None free, it is near a surface and looks again
+// FREE_WAIT steps on. Sized from the travel alone, a puff of mist hanging
+// over the floor looked three times each time its sphere ran out.
+fn free_holds(em: *Emitter, p: *Physics, i: int, from: Vec3, to: Vec3, reach: float, speed: float) -> bool {
+    if em.free_ahead <= 0.0 { return false }
+    radii = em.free_radius as float[]
+    at = em.free_at as float[]
+    version = physics.static_version(p)
+    if version != em.free_version {
+        k = 0
+        while k < em.count {
+            radii[k] = 0.0
+            k = k + 1
+        }
+        em.free_version = version
+    }
+    r = radii[i]
+    if r > 0.0 {
+        c = core.vec3(at[i * 3], at[i * 3 + 1], at[i * 3 + 2])
+        if core.v3_len(core.v3_sub(from, c)) < r && core.v3_len(core.v3_sub(to, c)) < r { return true }
+        r = 0.0
+    }
+    if r < 0.0 {
+        radii[i] = r + 1.0
+        return false
+    }
+    wide = travel(em, speed, em.free_ahead)
+    held = (em.free_held as float[])[i]
+    if held > 0.0 && wide > 2.0 * held { wide = 2.0 * held }
+    if wide > FREE_MOST { wide = FREE_MOST }
+    least = 2.0 * reach
+    if least < FREE_LEAST { least = FREE_LEAST }
+    tries = 0
+    while tries < 3 && wide >= least {
+        em.look_count = em.look_count + 1
+        if physics.static_sphere_free(p, from, wide) {
+            at[i * 3] = from.x
+            at[i * 3 + 1] = from.y
+            at[i * 3 + 2] = from.z
+            radii[i] = wide
+            (em.free_held as float[])[i] = wide
+            return true
+        }
+        wide = wide * 0.25
+        tries = tries + 1
+    }
+    radii[i] = 0.0 - FREE_WAIT
+    return false
+}
+
+// The furthest a particle going `speed` gets in `seconds`: its speed
+// spent as drag spends it (an e-fold every 1 / drag seconds), and
+// gravity's pull from rest on top, which drag only lessens.
+fn travel(em: *Emitter, speed: float, seconds: float) -> float {
+    g = core.v3_len(em.gravity)
+    coast = speed * seconds
+    if em.drag > 0.0 { coast = speed * (1.0 - pow(2.718281828459045, 0.0 - em.drag * seconds)) / em.drag }
+    return coast + 0.5 * g * seconds * seconds
 }
 
 // A particle born at the emitter, thrown into the cone.
@@ -487,6 +604,8 @@ emit_one(em: *Emitter) {
     v[i * 3 + 1] = dir.y * speed
     v[i * 3 + 2] = dir.z * speed
     (em.age as float[])[i] = 0.0
+    (em.free_radius as float[])[i] = 0.0
+    (em.free_held as float[])[i] = 0.0
     (em.life as float[])[i] = em.life_low + (em.life_high - em.life_low) * random(em)
     (em.angle as float[])[i] = 0.0
     (em.turning as float[])[i] = 0.0
@@ -514,6 +633,13 @@ kill(em: *Emitter, i: int) {
         (em.life as float[])[i] = (em.life as float[])[last]
         (em.angle as float[])[i] = (em.angle as float[])[last]
         (em.turning as float[])[i] = (em.turning as float[])[last]
+        (em.free_radius as float[])[i] = (em.free_radius as float[])[last]
+        (em.free_held as float[])[i] = (em.free_held as float[])[last]
+        k = 0
+        while k < 3 {
+            (em.free_at as float[])[i * 3 + k] = (em.free_at as float[])[last * 3 + k]
+            k = k + 1
+        }
     }
     em.count = last
 }
