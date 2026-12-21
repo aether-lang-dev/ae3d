@@ -638,7 +638,14 @@ sky(...) -> *GpuShader {
    block uniform it was, and both renderers fill the structs from what
    filled those uniforms: Vulkan copies the water program's block word for
    word (`gpu.set_field_words`), OpenGL from the renderer's state and the
-   model's uniforms by name. On Vulkan the pair is drawn per draw through
+   model's uniforms by name. A field set every draw is resolved once
+   (`gpu.field_slot`: its member, its cell and its type read as a kind) and
+   set through that (`gpu.set_slot_words`), with no lookup by name: the
+   crowd's batches looked each field up among the members, the capture in
+   the tree and the scene block's uniforms by name, and `string_equals` was
+   4.36% of a race's main thread with mirrors (#1663). `ae3d.vkframe` keeps
+   one plan a crowd shader; gltf_crowd's record went from 0.44 to 0.38 ms
+   (`AE3D_PROFILE`, 600 frames, two runs each). On Vulkan the pair is drawn per draw through
    `vkquote`'s ring (`mesh_pair_new`: opaque, culled and blended pipelines
    on its layout), every struct in each draw's block for now; the scene
    shader's draws are where the frame's structs want a binding of their
