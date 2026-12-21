@@ -647,6 +647,14 @@ millisecond. A number in the CPU column that is not near zero is that
 kind of thing: the engine's CPU work in a frame is small, so what shows
 up there is a wait.
 
+Models are put in their merged draws by a table keyed on their mesh (#1648):
+a model's material is compared only with the draws of its own mesh, not with
+every draw made so far. The camera's gather, each view's, the shadows' and the
+lamps' all use it. 2,880 cubes in 720 groups, with shadows, 192 by 144: a frame's
+render call takes 1.36 ms against 2.65 ms by the walk (RTX 4070 Ti,
+i7-13700K, the median of 300 frames in three rounds), the same 960 draws and
+the same picture.
+
 ### Still things cost a frame nothing to record
 
 Paddock's circuit is mostly things that never move: about 3,900 decals
