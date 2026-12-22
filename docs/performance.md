@@ -319,6 +319,22 @@ In code, call `profiler.watch_peak(id, budget_ns)` before measuring. Read
 the profiler. Resetting the measurements keeps the watch and clears the
 snapshot. Use `watch_peak(-1, 0)` to disable it.
 
+### Was it timed on a slow core?
+
+On a processor with fast and slow cores, Windows 11 moves a program whose
+window is hidden or covered to the slow ones after a while with no keyboard or
+mouse input. A frame timed there says nothing of the machine's speed. The
+engine asks Windows for its full speed as it starts (`ae3d.power`, #1699);
+`AE3D_POWER=system` leaves the choice to Windows. A program that starts no
+engine calls `power.full_speed(true)` itself.
+
+On such a processor the report says how many of the measured frames ended with
+the main thread on a slow core, and `profiler.slow_frames()` reads it:
+
+```
+profile slow core: frames=0 of 1200
+```
+
 ### What do the slowest frames have in common?
 
 A 1 percent low is many frames, and each section's own `worst` falls in a
