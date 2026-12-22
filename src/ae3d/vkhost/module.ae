@@ -16,13 +16,14 @@ import contrib.vulkan.vk
 import ae3d.vkdevice
 import ae3d.profiler
 import std.mem
+import std.list
 import ae3d.platform
 
 exports (
     HostBuffer, DeviceBuffer, device, memory_type, device_local_megabytes, allocate, host_buffer, upload_buffer, mapped_buffer,
     host_buffer_free, device_buffer, buffer_of, upload, device_buffer_free,
     VKImage, image, image_free, sampler, sampler_anisotropic, start, stop, command_pool, once_begin, once_end,
-    batch_commands, batch_keep, batch_serial, flush, waits,
+    batch_commands, batch_keep, batch_serial, flush, flush_wait, batches_sent, batches_done, waits,
     frame_commands, frame_slot, recording, pass_open, set_frame, set_recording, set_pass_open
 )
 
@@ -393,7 +394,9 @@ start() -> bool {
 
 // The pool gone, after everything recorded from it has run.
 stop() {
-    flush()
+    flush_wait()
+    if g_sent != null { list.free(g_sent) }
+    g_sent = null
     if g_batch_kept != null { free(g_batch_kept) }
     if g_batch_kept_memory != null { free(g_batch_kept_memory) }
     g_batch_kept = null
@@ -466,9 +469,10 @@ once_end(commands: @keep ptr) {
 
 // --- the upload batch --------------------------------------------------------------------------------------------
 
-// Meshes' uploads and structures recorded together and submitted once
-// (flush) rather than a submit and a wait each: a scene of 250 distinct
-// meshes waited on the queue 750 times. What it reads -- the staging, the
+// Meshes', textures' and instance streams' uploads and the meshes'
+// structures recorded together and submitted once (flush) rather than a
+// submit and a wait each: a scene of 250 distinct meshes waited on the
+// queue 750 times. What it reads -- the staging, the
 // structures' scratch -- is kept until it has run.
 var g_batch: ptr = null
 var g_batch_kept: ptr = null       // VkBuffer[]
@@ -478,6 +482,18 @@ var g_batch_capacity = 0
 // Counts the flushes for as long as the process runs (a restart of the
 // backend does not reset it): staging taken before the last one is gone.
 var g_batch_serial = 0
+
+// A batch the queue has been given and may not have run: its commands, the
+// fence that says it has, and what it reads.
+struct SentBatch {
+    commands: ptr
+    fence: ptr
+    buffers: ptr                   // VkBuffer[count]
+    memories: ptr                  // VkDeviceMemory[count]
+    count: int
+    serial: int                    // g_batch_serial while it was recorded
+}
+var g_sent: ptr = null             // list of *SentBatch, oldest first
 
 // The batch's command buffer, begun the first time something is recorded
 // into it; null when it could not be.
@@ -510,28 +526,134 @@ batch_keep(buffer: @keep ptr, memory: @keep ptr) {
 
 batch_serial() -> int { return g_batch_serial }
 
-// Submit what the batch recorded and wait for it once, then free the
-// staging and scratch it kept. Called before a frame is begun and before
-// one is submitted (the frame reads what the batch wrote), before a mesh
-// is freed (the batch may name its buffers) and at shutdown. Nothing to do
-// when nothing was recorded.
+// Submit what the batch recorded, ahead of whatever the queue is given
+// next. Called before a frame is begun and before one is submitted (the
+// frame reads what the batch wrote). Nothing waits (#1731): one queue runs
+// its submissions in order and the batch ends in a barrier, so what comes
+// after reads what it wrote. It waited for the whole queue, every frame in
+// flight with it: 7 to 21 ms the first time a smoke emitter had a particle
+// or a mesh came into view. The staging and scratch the batch kept go once
+// its fence says it has run (sent_collect). What a flushed batch names must
+// be retired behind the frames' fences or freed after flush_wait.
 flush() {
-    d = device()
+    sent_collect(false)
     if g_batch != null {
         from = platform.time()
-        submitted(g_batch)
-        g_batch = null
+        send_batch()
         vkdevice.clock_add(vkdevice.CLOCK_FLUSH, platform.time() - from)
-    }
-    // Staging still mapped is unmapped by freeing it.
-    buffers = (g_batch_kept as ptr[])[0..g_batch_count]
-    memories = (g_batch_kept_memory as ptr[])[0..g_batch_count]
-    for i in 0..buffers.len {
-        vk.vkDestroyBuffer(d, buffers[i], null)
-        vk.vkFreeMemory(d, memories[i], null)
-    }
+    } else { free_kept(g_batch_kept, g_batch_kept_memory, g_batch_count) }
     g_batch_count = 0
     g_batch_serial = g_batch_serial + 1
+}
+
+// The same, and every batch run when it returns.
+flush_wait() {
+    flush()
+    if g_sent == null || list.size(g_sent) == 0 { return }
+    g_waits = g_waits + 1
+    vk.vkQueueWaitIdle(vkdevice.graphics_queue())
+    sent_collect(true)
+}
+
+// Batches given to the queue and not yet known to have run: a test's.
+batches_sent() -> int {
+    if g_sent == null { return 0 }
+    return list.size(g_sent)
+}
+
+// Whether every batch recorded up to serial `upto` (batch_serial) has run:
+// what one of them names can be destroyed. A frame's fence says so only of
+// the batches sent before that frame.
+batches_done(upto: int) -> bool {
+    if g_batch != null && g_batch_serial <= upto { return false }
+    if g_sent == null || list.size(g_sent) == 0 { return true }
+    return (list.get_raw(g_sent, 0) as *SentBatch).serial > upto
+}
+
+fn free_kept(buffers: ptr, memories: ptr, count: int) {
+    d = device()
+    i = 0
+    while i < count {
+        // Staging still mapped is unmapped by freeing it.
+        vk.vkDestroyBuffer(d, (buffers as ptr[])[0..count][i], null)
+        vk.vkFreeMemory(d, (memories as ptr[])[0..count][i], null)
+        i = i + 1
+    }
+}
+
+fn send_batch() {
+    commands = g_batch
+    g_batch = null
+    all = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    all.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    all.srcAccessMask = vk.ACCESS_MEMORY_WRITE_BIT
+    all.dstAccessMask = vk.ACCESS_MEMORY_READ_BIT | vk.ACCESS_MEMORY_WRITE_BIT
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, all as ptr,
+                            0, null, 0, null)
+    free(all as ptr)
+    cell = calloc(1, 8)
+    info = calloc(1, sizeof(VkFenceCreateInfo)) as *VkFenceCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_FENCE_CREATE_INFO
+    fenced = vk.vkCreateFence(device(), info as ptr, null, cell) == vk.SUCCESS
+    free(info as ptr)
+    fence = (cell as ptr[])[0..1][0]
+    if !fenced {
+        // No fence to say when it has run: waited for, as a one-off is.
+        free(cell)
+        submitted(commands)
+        free_kept(g_batch_kept, g_batch_kept_memory, g_batch_count)
+        return
+    }
+    vk.vkEndCommandBuffer(commands)
+    (cell as ptr[])[0..1][0] = commands
+    submit = calloc(1, sizeof(VkSubmitInfo)) as *VkSubmitInfo
+    submit.sType = vk.STRUCTURE_TYPE_SUBMIT_INFO
+    submit.commandBufferCount = 1
+    submit.pCommandBuffers = cell
+    given = vk.vkQueueSubmit(vkdevice.graphics_queue(), 1, submit as ptr, fence) == vk.SUCCESS
+    free(submit as ptr)
+    if !given {
+        // Never run, so nothing reads what it kept.
+        vk.vkDestroyFence(device(), fence, null)
+        vk.vkFreeCommandBuffers(device(), g_pool, 1, cell)
+        free(cell)
+        free_kept(g_batch_kept, g_batch_kept_memory, g_batch_count)
+        return
+    }
+    free(cell)
+    if g_sent == null { g_sent = list.new() }
+    s = heap.new(SentBatch)
+    s.commands = commands
+    s.fence = fence
+    // The batch's own arrays go with it; the next makes its own.
+    s.buffers = g_batch_kept
+    s.memories = g_batch_kept_memory
+    s.count = g_batch_count
+    s.serial = g_batch_serial
+    g_batch_kept = null
+    g_batch_kept_memory = null
+    g_batch_capacity = 0
+    list.add_raw(g_sent, s as ptr)
+}
+
+// The sent batches that have run let go of, with what they kept; all of
+// them with `idle` (the queue has been waited for).
+fn sent_collect(idle: bool) {
+    if g_sent == null { return }
+    while list.size(g_sent) > 0 {
+        s = list.get_raw(g_sent, 0) as *SentBatch
+        if !idle && vk.vkGetFenceStatus(device(), s.fence) != vk.SUCCESS { return }
+        free_kept(s.buffers, s.memories, s.count)
+        if s.buffers != null { free(s.buffers) }
+        if s.memories != null { free(s.memories) }
+        cell = calloc(1, 8)
+        (cell as ptr[])[0..1][0] = s.commands
+        vk.vkFreeCommandBuffers(device(), g_pool, 1, cell)
+        free(cell)
+        vk.vkDestroyFence(device(), s.fence, null)
+        list.remove(g_sent, 0)
+        heap.free(s)
+    }
 }
 
 // --- the frame being recorded ------------------------------------------------------------------------------------
