@@ -703,6 +703,17 @@ and a glow that changes every frame costs a write of the group's stream. 24
 discs, each at its own strength: 9 draws a frame, the same as 24 alike, and
 32 before. An emissive map is still shared by the group.
 
+Each camera keeps its own merged draws (#1653). A mirror or a second view
+sees other members of a group than the window does, and with one set of
+draws every group's stream was written again for each camera, each frame.
+The depth prepass sets only what depth reads: a solid surface's material and
+maps are left to the lit pass, and merged still copies in a row share one
+uniform block. 2,880 spheres in 720 groups with a 1246 by 270 view looking
+another way: the prepass records in 0.72 to 0.76 ms for the window (0.84 to
+0.89) and 0.64 to 0.67 ms for the view (0.75 to 0.78), RTX 4070 Ti,
+i7-13700K, the first two of three rounds. Other work ran on the machine in
+the third, which was slower for both.
+
 ### Still things cost a frame nothing to record
 
 Paddock's circuit is mostly things that never move: about 3,900 decals
