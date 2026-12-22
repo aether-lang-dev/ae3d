@@ -1972,6 +1972,11 @@ static float3 ae3d_shaders_skyprobe_oct_decode(float2 p) {
     return normalize(d);
 }
 
+static float3 ae3d_shaders_lit_packed_normal(int word, int levels) {
+    int steps = levels + 1;
+    return ae3d_shaders_skyprobe_oct_decode(float2(float((word % steps)), float((word / steps))) * (2.0 / float(levels)) - float2(1.0));
+}
+
 static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, float4 surface, float rough) {
     float3 h = normalize(v + l);
     float3 f0 = mix(float3(0.04), surface.xyz, surface.w);
@@ -2036,24 +2041,31 @@ static float4 ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread, 
     if (entry.z <= 0.0) {
         return float4(0.0);
     }
-    float4 surface = cuts[int(entry.z)];
-    float4 glow = cuts[(int(entry.z) + 1)];
-    int primitive = int(q.get_committed_primitive_id());
-    int packed_n = int(cuts[(int(entry.w) + primitive / 4)][(primitive % 4)]);
-    float3 local_n = ae3d_shaders_skyprobe_oct_decode(float2(float((packed_n & 4095)), float((packed_n >> 12))) / 2047.5 - float2(1.0));
+    float4 corners = cuts[(int(entry.w) + int(q.get_committed_primitive_id()))];
+    int tail = int(corners.w);
+    int own = int(entry.z) + (tail & 63) * 2;
+    float4 surface = cuts[own];
+    float4 glow = cuts[(own + 1)];
+    float3 facet = normalize((ae3d_shaders_lit_packed_normal(tail >> 6, 511) * q.get_committed_world_to_object_transform()).xyz);
+    float2 bary = q.get_committed_triangle_barycentric_coord();
+    float3 local_n = ae3d_shaders_lit_packed_normal(int(corners.x), 4095) * (1.0 - bary.x - bary.y) + ae3d_shaders_lit_packed_normal(int(corners.y), 4095) * bary.x + ae3d_shaders_lit_packed_normal(int(corners.z), 4095) * bary.y;
     float3 normal = normalize((local_n * q.get_committed_world_to_object_transform()).xyz);
-    if (dot(normal, dir) > 0.0) {
+    if (dot(facet, dir) > 0.0) {
+        facet = -facet;
         normal = -normal;
     }
+    if (dot(normal, dir) >= 0.0) {
+        normal = facet;
+    }
     float t = q.get_committed_distance();
-    float3 hit = origin + dir * t + normal * 0.004;
+    float3 hit = origin + dir * t + facet * 0.004;
     float3 light = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(normal, 16.0), level(0.0)).rgb;
     float width = clamp(sqrt(glow.w * glow.w + spread * spread), 0.08, 1.0);
     float3 spec = float3(0.0);
     if (world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
         float3 toward = normalize(world.lights[0].direction);
         float facing = dot(normal, toward);
-        if (facing > 0.0 && !ae3d_shaders_lit_ray_hit(hit, 0.004, toward, 10000.0, scene, cuts)) {
+        if (facing > 0.0 && (dot(facet, toward) <= 0.0 || !ae3d_shaders_lit_ray_hit(hit, 0.004, toward, 10000.0, scene, cuts))) {
             float3 sun = world.lights[0].colour * ae3d_shaders_lit_kelvin_to_rgb(world.lights[0].temperature) * (world.lights[0].intensity * facing);
             light = light + sun;
             spec = spec + sun * ae3d_shaders_lit_mirror_specular(normal, -dir, toward, surface, width);
@@ -2076,7 +2088,7 @@ static float4 ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread, 
         if (lamp.kind == 2) {
             power = power * smoothstep(lamp.cos_outer, lamp.cos_inner, dot(-toward_lamp, normalize(lamp.direction)));
         }
-        if (power > 0.0 && !ae3d_shaders_lit_ray_hit(hit, 0.004, toward_lamp, dist - 0.004, scene, cuts)) {
+        if (power > 0.0 && (dot(facet, toward_lamp) <= 0.0 || !ae3d_shaders_lit_ray_hit(hit, 0.004, toward_lamp, dist - 0.004, scene, cuts))) {
             float3 incoming = lamp.colour * ae3d_shaders_lit_kelvin_to_rgb(lamp.temperature) * power;
             light = light + incoming;
             spec = spec + incoming * ae3d_shaders_lit_mirror_specular(normal, -dir, toward_lamp, surface, width);
@@ -2912,10 +2924,14 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (material.embers > 0.0) {
         colour4 = colour3 + ae3d_shaders_lit_ember_light(FragPos, world, material);
     }
-    if (inside == 0 && material.emissive_map != 0) {
-        colour4 = colour4 + material.emissive * emissive_map.sample(ae_smp_emissive_map, uv).rgb;
+    float3 glow = material.emissive;
+    if (material.emissive_map > 1) {
+        glow = HookData.xyz;
+    }
+    if (inside == 0 && (material.emissive_map == 1 || material.emissive_map == 3)) {
+        colour4 = colour4 + glow * emissive_map.sample(ae_smp_emissive_map, uv).rgb;
     } else if (inside == 0) {
-        colour4 = colour4 + material.emissive;
+        colour4 = colour4 + glow;
     }
     colour4 = colour4 + own_light;
     float opacity = material.alpha;

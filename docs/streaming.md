@@ -125,7 +125,10 @@ not resident.
 The loop thread does only cheap work. A decoded model becomes the engine's
 by being handed its mesh, and the decoded textures are offered to the
 renderer (`core.offer_preloaded_image`), which takes them as the models
-reach it.
+reach it. A game that decodes its own pictures can offer them the same way,
+before `engine_run` or after: an offered picture stays until a model takes it
+or `core.drop_preloaded_image` lets it go, and the engine's own preload does
+not decode that path again (#1728).
 
 ### Colliders and walkers
 

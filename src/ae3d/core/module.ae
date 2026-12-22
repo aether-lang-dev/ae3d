@@ -61,7 +61,7 @@ exports (
     CLUSTERS_AUTO, CLUSTERS_ON, CLUSTERS_OFF, clusters_name, clusters_of, clusters_from_env,
     light_range, light_set_range, light_inner_degrees, light_outer_degrees,
     UNIFORM_FLOAT, UNIFORM_INT, UNIFORM_VEC3, UNIFORM_FLOAT_ARRAY, UNIFORM_VEC3_ARRAY,
-    env_int, env_float, resource_path, material_new, material_default, material_clone, material_equals, material_free,
+    env_int, env_float, resource_path, material_new, material_default, material_clone, material_equals, material_equals_but_glow, material_glows_alike, material_free,
     model_new, model_free, Meadow, MeadowMap,
     SWAY_NONE, SWAY_TREE, SWAY_GRASS, SWAY_CLOTH, model_set_sway, model_sway_mode, model_sway_stiffness, model_sway_height,
     model_sways, model_sway_equals, model_set_pushable, model_push_response, model_push_height, model_pushed, model_bends,
@@ -494,6 +494,7 @@ struct MaterialGroup {
 struct PreloadedImage {
     path: string
     image: ptr                     // an ae3d.picture, or null when it did not decode
+    offered: bool                  // the program's own (offer_preloaded_image), kept until it is taken or dropped
 }
 
 var g_preloaded: ptr = null        // list of *PreloadedImage
@@ -520,7 +521,8 @@ decode_images(context: ptr, start: int, end: int) {
 
 // Decode every path in `paths` (a strarr, distinct) across the engine's job
 // pool, keeping what comes back for the renderer to take. What an earlier
-// preload left untaken is freed first.
+// preload left untaken is freed first; a path the program has offered a
+// picture for (offer_preloaded_image) is not decoded again (#1728).
 //
 // The pool joins exactly these. They were std.worker jobs joined with
 // worker.wait(), which waits for every job the process ever launched,
@@ -529,81 +531,97 @@ decode_images(context: ptr, start: int, end: int) {
 // pool (no engine yet) they decode on this thread.
 preload_images(paths: ptr) {
     release_preloaded_images()
-    n = strarr.size(paths)
-    if n == 0 { return }
-    d = Decoding { paths: paths, images: calloc(n, 8) }
-    geometry.run_blocks(n, 1, (&core_decode_images_for_pool) as ptr, (&d) as ptr)
-    g_preloaded = list.new()
+    wanted = strarr.new()
     i = 0
-    while i < n {
-        entry = heap.new(PreloadedImage)
-        entry.path = string.copy(strarr.get(paths, i))
-        entry.image = (d.images as ptr[])[i]
-        list.add_raw(g_preloaded, entry as ptr)
+    while i < strarr.size(paths) {
+        if preloaded_at(strarr.get(paths, i)) < 0 { strarr.push_copy(wanted, strarr.get(paths, i)) }
         i = i + 1
     }
-    free(d.images)
+    n = strarr.size(wanted)
+    if n > 0 {
+        d = Decoding { paths: wanted, images: calloc(n, 8) }
+        geometry.run_blocks(n, 1, (&core_decode_images_for_pool) as ptr, (&d) as ptr)
+        i = 0
+        while i < n {
+            keep_preloaded(strarr.get(wanted, i), (d.images as ptr[])[i], false)
+            i = i + 1
+        }
+        free(d.images)
+    }
+    strarr.free(wanted)
+}
+
+keep_preloaded(path: string, image: @keep ptr, offered: bool) {
+    if g_preloaded == null { g_preloaded = list.new() }
+    entry = heap.new(PreloadedImage)
+    entry.path = string.copy(path)
+    entry.image = image
+    entry.offered = offered
+    list.add_raw(g_preloaded, entry as ptr)
+}
+
+// Where `path`'s picture is among the preloaded, -1 for none.
+preloaded_at(path: string) -> int {
+    if g_preloaded == null { return 0 - 1 }
+    i = 0
+    while i < list.size(g_preloaded) {
+        entry = list.get_raw(g_preloaded, i) as *PreloadedImage
+        if entry.image != null && string.equals(entry.path, path) == 1 { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Entry `i` gone from the preloaded, its picture with it if it still has one.
+forget_preloaded(i: int) {
+    entry = list.get_raw(g_preloaded, i) as *PreloadedImage
+    if entry.image != null { picture.dispose(entry.image) }
+    string.free(entry.path)
+    heap.free(entry)
+    list.remove(g_preloaded, i)
 }
 
 // The decoded image for `path`, handed over (the caller frees it as it
 // would one it decoded), or null when none was preloaded.
 take_preloaded_image(path: string) -> ptr {
-    if g_preloaded == null { return null }
-    i = 0
-    while i < list.size(g_preloaded) {
-        entry = list.get_raw(g_preloaded, i) as *PreloadedImage
-        if entry.image != null && string.equals(entry.path, path) == 1 {
-            image = entry.image
-            entry.image = null
-            return image
-        }
-        i = i + 1
-    }
-    return null
+    i = preloaded_at(path)
+    if i < 0 { return null }
+    entry = list.get_raw(g_preloaded, i) as *PreloadedImage
+    image = entry.image
+    entry.image = null
+    forget_preloaded(i)
+    return image
 }
 
 // A picture decoded elsewhere (a streamed cell's, on a worker) for the
 // renderer to take when a model names `path`: handed over, the taker's or
-// drop_preloaded_image's to free.
+// drop_preloaded_image's to free. Before the engine runs or after: it is
+// there until then.
 offer_preloaded_image(path: string, image: @keep ptr) {
     if image == null { return }
-    if g_preloaded == null { g_preloaded = list.new() }
-    entry = heap.new(PreloadedImage)
-    entry.path = string.copy(path)
-    entry.image = image
-    list.add_raw(g_preloaded, entry as ptr)
+    keep_preloaded(path, image, true)
 }
 
 // An offered picture no model took (the renderer held the texture already)
 // let go, and its entry with it.
 drop_preloaded_image(path: string) {
-    if g_preloaded == null { return }
-    i = 0
-    while i < list.size(g_preloaded) {
-        entry = list.get_raw(g_preloaded, i) as *PreloadedImage
-        if string.equals(entry.path, path) == 1 {
-            if entry.image != null { picture.dispose(entry.image) }
-            string.free(entry.path)
-            heap.free(entry)
-            list.remove(g_preloaded, i)
-            return
-        }
-        i = i + 1
-    }
+    i = preloaded_at(path)
+    if i >= 0 { forget_preloaded(i) }
 }
 
-// Whatever was preloaded and never taken.
+// Whatever preload_images decoded and nobody took, freed. The program's own
+// (offer_preloaded_image) stay.
 release_preloaded_images() {
     if g_preloaded == null { return }
-    i = 0
-    while i < list.size(g_preloaded) {
-        entry = list.get_raw(g_preloaded, i) as *PreloadedImage
-        if entry.image != null { picture.dispose(entry.image) }
-        heap.free(entry)
-        i = i + 1
+    i = list.size(g_preloaded) - 1
+    while i >= 0 {
+        if !(list.get_raw(g_preloaded, i) as *PreloadedImage).offered { forget_preloaded(i) }
+        i = i - 1
     }
-    list.free(g_preloaded)
-    g_preloaded = null
+    if list.size(g_preloaded) == 0 {
+        list.free(g_preloaded)
+        g_preloaded = null
+    }
 }
 
 // The distinct image paths a set of models' materials name -- each model's
@@ -2958,6 +2976,20 @@ material_default() -> *Material {
 // say where the material came from, not what it looks like.
 material_equals(a: *Material, b: *Material) -> bool {
     if a == b { return true }
+    return material_equals_but_glow(a, b) && material_glows_alike(a, b)
+}
+
+// Whether two materials give off the same light of their own.
+material_glows_alike(a: *Material, b: *Material) -> bool {
+    if a == b { return true }
+    if a == null || b == null { return false }
+    return a.emissive.x == b.emissive.x && a.emissive.y == b.emissive.y && a.emissive.z == b.emissive.z
+}
+
+// Whether two materials are one surface but for how much each glows: what
+// a merged draw can carry a copy (#1727), as it does its place.
+material_equals_but_glow(a: *Material, b: *Material) -> bool {
+    if a == b { return true }
     if a == null || b == null { return false }
     if a.texture_id != b.texture_id { return false }
     // The shape it is shaded with is as much the surface as its colour: two
@@ -2985,7 +3017,6 @@ material_equals(a: *Material, b: *Material) -> bool {
        !vec4_same(a.layer_roughness, b.layer_roughness) {
         return false
     }
-    if a.emissive.x != b.emissive.x || a.emissive.y != b.emissive.y || a.emissive.z != b.emissive.z { return false }
     if a.metallic != b.metallic { return false }
     if a.roughness != b.roughness || a.exposure != b.exposure || a.alpha != b.alpha || a.cutout != b.cutout || a.normal_strength != b.normal_strength ||
        a.double_sided != b.double_sided || a.blend != b.blend {

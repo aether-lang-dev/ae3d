@@ -2428,10 +2428,14 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (material.embers > 0.0) {
         colour4 = colour3 + ae3d_shaders_lit_ember_light(FragPos, world, material);
     }
-    if (inside == 0 && material.emissive_map != 0) {
-        colour4 = colour4 + material.emissive * emissive_map.sample(ae_smp_emissive_map, uv).rgb;
+    float3 glow = material.emissive;
+    if (material.emissive_map > 1) {
+        glow = HookData.xyz;
+    }
+    if (inside == 0 && (material.emissive_map == 1 || material.emissive_map == 3)) {
+        colour4 = colour4 + glow * emissive_map.sample(ae_smp_emissive_map, uv).rgb;
     } else if (inside == 0) {
-        colour4 = colour4 + material.emissive;
+        colour4 = colour4 + glow;
     }
     colour4 = colour4 + own_light;
     float opacity = material.alpha;

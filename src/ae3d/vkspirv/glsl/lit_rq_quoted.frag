@@ -1694,6 +1694,11 @@ vec3 ae3d_shaders_skyprobe_oct_decode(vec2 p) {
     return normalize(d);
 }
 
+vec3 ae3d_shaders_lit_packed_normal(int word, int levels) {
+    int steps = levels + 1;
+    return ae3d_shaders_skyprobe_oct_decode(vec2(float((word % steps)), float((word / steps))) * (2.0 / float(levels)) - vec2(1.0));
+}
+
 vec3 ae3d_shaders_lit_mirror_specular(vec3 n, vec3 v, vec3 l, vec4 surface, float rough) {
     vec3 h = normalize(v + l);
     vec3 f0 = mix(vec3(0.04), surface.xyz, surface.w);
@@ -1758,24 +1763,31 @@ vec4 ae3d_shaders_lit_mirror_light(vec3 n, vec3 dir, float spread) {
     if (entry.z <= 0.0) {
         return vec4(0.0);
     }
-    vec4 surface = cuts[int(entry.z)];
-    vec4 glow = cuts[(int(entry.z) + 1)];
-    int primitive = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
-    int packed_n = int(cuts[(int(entry.w) + primitive / 4)][(primitive % 4)]);
-    vec3 local_n = ae3d_shaders_skyprobe_oct_decode(vec2(float((packed_n & 4095)), float((packed_n >> 12))) / 2047.5 - vec2(1.0));
+    vec4 corners = cuts[(int(entry.w) + rayQueryGetIntersectionPrimitiveIndexEXT(q, true))];
+    int tail = int(corners.w);
+    int own = int(entry.z) + (tail & 63) * 2;
+    vec4 surface = cuts[own];
+    vec4 glow = cuts[(own + 1)];
+    vec3 facet = normalize(ae3d_shaders_lit_packed_normal(tail >> 6, 511) * mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true)));
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec3 local_n = ae3d_shaders_lit_packed_normal(int(corners.x), 4095) * (1.0 - bary.x - bary.y) + ae3d_shaders_lit_packed_normal(int(corners.y), 4095) * bary.x + ae3d_shaders_lit_packed_normal(int(corners.z), 4095) * bary.y;
     vec3 normal = normalize(local_n * mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true)));
-    if (dot(normal, dir) > 0.0) {
+    if (dot(facet, dir) > 0.0) {
+        facet = -facet;
         normal = -normal;
     }
+    if (dot(normal, dir) >= 0.0) {
+        normal = facet;
+    }
     float t = rayQueryGetIntersectionTEXT(q, true);
-    vec3 hit = origin + dir * t + normal * 0.004;
+    vec3 hit = origin + dir * t + facet * 0.004;
     vec3 light = textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(normal, 16.0), 0.0).rgb;
     float width = clamp(sqrt(glow.w * glow.w + spread * spread), 0.08, 1.0);
     vec3 spec = vec3(0.0);
     if (world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
         vec3 toward = normalize(world.lights[0].direction);
         float facing = dot(normal, toward);
-        if (facing > 0.0 && !ae3d_shaders_lit_ray_hit(hit, 0.004, toward, 10000.0)) {
+        if (facing > 0.0 && (dot(facet, toward) <= 0.0 || !ae3d_shaders_lit_ray_hit(hit, 0.004, toward, 10000.0))) {
             vec3 sun = world.lights[0].colour * ae3d_shaders_lit_kelvin_to_rgb(world.lights[0].temperature) * (world.lights[0].intensity * facing);
             light = light + sun;
             spec = spec + sun * ae3d_shaders_lit_mirror_specular(normal, -dir, toward, surface, width);
@@ -1798,7 +1810,7 @@ vec4 ae3d_shaders_lit_mirror_light(vec3 n, vec3 dir, float spread) {
         if (lamp.kind == 2) {
             power = power * smoothstep(lamp.cos_outer, lamp.cos_inner, dot(-toward_lamp, normalize(lamp.direction)));
         }
-        if (power > 0.0 && !ae3d_shaders_lit_ray_hit(hit, 0.004, toward_lamp, dist - 0.004)) {
+        if (power > 0.0 && (dot(facet, toward_lamp) <= 0.0 || !ae3d_shaders_lit_ray_hit(hit, 0.004, toward_lamp, dist - 0.004))) {
             vec3 incoming = lamp.colour * ae3d_shaders_lit_kelvin_to_rgb(lamp.temperature) * power;
             light = light + incoming;
             spec = spec + incoming * ae3d_shaders_lit_mirror_specular(normal, -dir, toward_lamp, surface, width);
@@ -2580,10 +2592,14 @@ void main() {
     if (material.embers > 0.0) {
         colour4 = colour3 + ae3d_shaders_lit_ember_light();
     }
-    if (inside == 0 && material.emissive_map != 0) {
-        colour4 = colour4 + material.emissive * texture(emissive_map, uv).rgb;
+    vec3 glow = material.emissive;
+    if (material.emissive_map > 1) {
+        glow = HookData.xyz;
+    }
+    if (inside == 0 && (material.emissive_map == 1 || material.emissive_map == 3)) {
+        colour4 = colour4 + glow * texture(emissive_map, uv).rgb;
     } else if (inside == 0) {
-        colour4 = colour4 + material.emissive;
+        colour4 = colour4 + glow;
     }
     colour4 = colour4 + own_light;
     float opacity = material.alpha;
