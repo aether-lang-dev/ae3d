@@ -40,32 +40,44 @@ def variables(text):
         out.append((name, kind, init))
     return out
 
+# The cells (calloc(VIEW_CELLS, 8)) seen as each kind a variable is: cell k
+# is ptrs[k] or floats[k], and an int (4 bytes) the first half of it, ints[2 * k].
+def views(vars_):
+    kinds = set("int" if kind == "bool" else kind for name, kind, init in vars_)
+    out = []
+    if "ptr" in kinds:
+        out.append("    ptrs = (cells as ptr[])[0..VIEW_CELLS]")
+    if "int" in kinds:
+        out.append("    ints = (cells as int[])[0..VIEW_CELLS * 2]")
+    if "float" in kinds:
+        out.append("    floats = (cells as float[])[0..VIEW_CELLS]")
+    return out
+
+def cell(k, kind):
+    if kind == "ptr":
+        return "ptrs[%d]" % k
+    if kind == "float":
+        return "floats[%d]" % k
+    return "ints[%d]" % (2 * k)
+
 def block(vars_):
     lines = [BEGIN,
              "// ${count} variables, 8 bytes each. A view is saved from and loaded into the module's variables.".replace("${count}", str(len(vars_))),
              "const VIEW_CELLS = %d" % len(vars_), "",
-             "view_save(cells: ptr) {"]
+             "view_save(cells: ptr) {"] + views(vars_)
     for k, (name, kind, init) in enumerate(vars_):
-        at = "(cells + %d)" % (k * 8)
-        if kind == "ptr":
-            lines.append("    (%s as ptr[])[0] = %s" % (at, name))
-        elif kind == "bool":
-            lines.append("    if %s { (%s as int[])[0] = 1 } else { (%s as int[])[0] = 0 }" % (name, at, at))
-        elif kind == "float":
-            lines.append("    (%s as float[])[0] = %s" % (at, name))
+        at = cell(k, kind)
+        if kind == "bool":
+            lines.append("    if %s { %s = 1 } else { %s = 0 }" % (name, at, at))
         else:
-            lines.append("    (%s as int[])[0] = %s" % (at, name))
-    lines += ["}", "", "view_load(cells: ptr) {"]
+            lines.append("    %s = %s" % (at, name))
+    lines += ["}", "", "view_load(cells: ptr) {"] + views(vars_)
     for k, (name, kind, init) in enumerate(vars_):
-        at = "(cells + %d)" % (k * 8)
-        if kind == "ptr":
-            lines.append("    %s = (%s as ptr[])[0]" % (name, at))
-        elif kind == "bool":
-            lines.append("    %s = (%s as int[])[0] != 0" % (name, at))
-        elif kind == "float":
-            lines.append("    %s = (%s as float[])[0]" % (name, at))
+        at = cell(k, kind)
+        if kind == "bool":
+            lines.append("    %s = %s != 0" % (name, at))
         else:
-            lines.append("    %s = (%s as int[])[0]" % (name, at))
+            lines.append("    %s = %s" % (name, at))
     lines += ["}", "", "// Every variable as a frame with nothing made has it.", "view_reset() {"]
     for name, kind, init in vars_:
         lines.append("    %s = %s" % (name, init))
