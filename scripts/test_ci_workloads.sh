@@ -173,14 +173,14 @@ check_split() {
                 done ;;
             leaks:2/4)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
-                grep -Fxq tests/test_balance.ae "$tmp/part" ;;
+                grep -Fxq tests/test_balance.ae "$tmp/part"
+                grep -Fxq tests/test_stream.ae "$tmp/part" ;;
             leaks:3/4)
                 grep -Fxq tests/test_balance.ae "$tmp/part"
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
-                grep -Fxq tests/test_stream.ae "$tmp/part"
                 # This worker keeps the gallery PNGs for the decoder.
                 grep -Fxq tests/test_image_decode.ae "$tmp/part" ;;
-            suites:1/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
+            suites:4/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
             suites:2/6)
                 grep -Fxq tests/test_backend_parity.ae "$tmp/part"
                 grep -Fxq tests/test_cluster_cut.ae "$tmp/part" ;;

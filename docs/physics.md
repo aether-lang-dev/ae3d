@@ -62,7 +62,7 @@ fall where it is.
 | `hull_collider(o, hull, m)`, `convex_collider_of_model(o, m)` | a convex hull, or the hull of the object's own mesh at the model's scale |
 | `mesh_collider(o, mesh, m)`, `mesh_collider_of_model(o, m)` | the object's triangles themselves, for ground and buildings |
 | `mesh_collider_of_models(o, models, materials, count)` | several models of the static world as one collider, each with its own surface ([below](#one-collider-of-several-models)) |
-| `collider_material_count(id)`, `collider_material(id, i)`, `collider_set_material(id, i, m)` | a collider's surfaces, read and changed: a road gone wet (a contact at rest takes the change once its body moves) |
+| `collider_material_count(id)`, `collider_material(id, i)`, `collider_set_material(id, i, m)` | a collider's surfaces, read and changed: a road gone wet. What stands on it takes the change on the next step; a body asleep on it is not woken by it (wake one that should now slide), and each call goes over the ground's contacts, so change a surface when it changes, not every step |
 | `rigidbody_set_velocity`, `rigidbody_apply_impulse`, `rigidbody_apply_force`, `rigidbody_set_damping` | the usual |
 | `rigidbody_enable_hit_events(rb, true)`; `hit_event_count(p)`, `hit_event(p, i)` | contacts above the world's hit speed, reported after each step with the shapes, the point, the normal and the approach speed |
 | `physics_body_count`, `physics_step_count`, `physics_set_gravity` | the world's counters and gravity |
