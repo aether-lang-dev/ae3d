@@ -22,6 +22,7 @@
 // step. Its math types (Vec3, Quat) are the engine's own, defined the
 // same way, so a transform crosses without conversion.
 import std.list
+import std.os
 import std.mem
 import std.intmap
 import std.heap
@@ -70,7 +71,7 @@ exports (
     Physics, Rigidbody, Ragdoll, Vehicle, ragdoll_bone_count, ragdoll_has_bone, ragdoll_has_ankles, ragdoll_bone_in_order, ragdoll_ordered_count, bone_name,
     ragdoll_twisting_hinge, ragdoll_hinge_local_axis, ragdoll_hinge_rest, ragdoll_hinge_now, ragdoll_hinge_limits,
     DYNAMIC, KINEMATIC, STATIC, KIND_RIGIDBODY, WHEEL_COUNT,
-    attach, of, physics_free, set_static_query_cache, physics_world_id, physics_add_step_hook, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
+    attach, of, physics_free, set_static_query_cache, physics_world_id, physics_add_step_hook, physics_set_step_work, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
     aggregate_new, aggregate_add, aggregate_remove, aggregate_of, aggregate_free,
     material, compliant, camera_boom, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_solver_iterations, rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
     surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, LAYERS, ALL_LAYERS,
@@ -199,6 +200,10 @@ struct Physics {
     passing: int                   // how many ragdolls pass along a way now (ragdoll_pass_along)
     passers: ptr                   // list of *Ragdoll: those, or null before the first
     hooks: ptr                     // list of *StepHook, in the order added
+    works: ptr                     // list of *StepHook: this step's with work
+    work_step: float
+    work_cost: float                 // ns, what one of them takes, eased (step_works)
+    works_ns: ptr                   // long[WORKS_THREADS]: what each thread took this step
     // Collision layers and ignored pairs (#1261): each layer's mask of the
     // layers it meets (long[LAYERS]); the pairs set apart, list of
     // *Ignored; and the layers given objects before they had a body, list
@@ -228,9 +233,11 @@ struct Placed {
 // step before the world moves, after the kinematic bodies and figures are
 // driven; `after` once it has and the objects have its bodies' places,
 // before its contacts are told; `release` when the physics is freed with
-// the hook still on. Any may be null.
+// the hook still on. Any may be null. `work` (physics_set_step_work): once
+// every hook's `before` has run, beside the other hooks' own on ae3d.jobs.
 struct StepHook {
     before: fn(ptr, float)
+    work: fn(ptr, float)
     after: fn(ptr, float)
     release: fn(ptr)
     state: ptr
@@ -473,6 +480,8 @@ attach(e: *Engine) -> *Physics {
     p.controller_by_object = intmap.new(0)
     p.touches = list.new()
     p.hooks = list.new()
+    p.works = list.new()
+    p.works_ns = calloc(WORKS_THREADS, 8)
     p.meets = calloc(LAYERS, 8)
     k = 0
     while k < LAYERS {
@@ -600,6 +609,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
     p = state as *Physics
     if profiler.on() && g_prof_drive < 0 {
         g_prof_drive = profiler.section("physics: bodies and ragdolls driven")
+        g_prof_works = profiler.section("physics: step hooks' work")
         g_prof_world = profiler.section("physics: world step")
         g_prof_pulled = profiler.section("physics: bodies and ragdolls read back, contacts told")
     }
@@ -660,6 +670,8 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
         k = k + 1
     }
     clock = profiler.add(g_prof_drive, clock)
+    step_works(p, step)
+    clock = profiler.add(g_prof_works, clock)
     physics_world.step(p.world_id, step, sub_steps)
     if p.cache_static { refresh_static_scene(p) }
     clock = profiler.add(g_prof_world, clock)
@@ -701,6 +713,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
 
 // AE3D_PROFILE=1: the step's sections (ae3d.profiler), made once.
 var g_prof_drive = 0 - 1
+var g_prof_works = 0 - 1
 var g_prof_world = 0 - 1
 var g_prof_pulled = 0 - 1
 
@@ -711,10 +724,97 @@ var g_prof_pulled = 0 - 1
 physics_add_step_hook(p: *Physics, before: fn(ptr, float), after: fn(ptr, float), release: fn(ptr), state: @keep ptr) {
     hook = heap.new(StepHook)
     hook.before = before
+    hook.work = null
     hook.after = after
     hook.release = release
     hook.state = state
     list.add_raw(p.hooks, hook as ptr)
+}
+
+// The part of a hook's step that is its own, run beside the other hooks'
+// parts on ae3d.jobs (#1687): `work(state, step)` once a fixed step, after
+// every hook's `before` and before the world moves. The hook is the one
+// added with `state`; null takes its work away.
+//
+// It runs on any thread, in no order against the others', so it may write
+// only what is its hook's own: its state, and the force on a body no other
+// work touches, awake already. It may read the world, its queries included.
+// What wakes, adds or removes bodies, or times a profiler section, belongs
+// in `before`, on the main thread and in order. Kept to that, the step is
+// the same to the bit at any number of threads.
+physics_set_step_work(p: *Physics, state: ptr, work: fn(ptr, float)) {
+    count = list.size(p.hooks)
+    i = 0
+    while i < count {
+        hook = list.get_raw(p.hooks, i) as *StepHook
+        if hook.state == state { hook.work = work }
+        i = i + 1
+    }
+}
+
+// Every hook's work. Side by side only where that pays: waking the pool
+// costs some microseconds, and a car's state read on another core comes from
+// a colder cache, so a few light hooks are done sooner one after another.
+// What a work costs is kept from the steps before (WORK_EASE); it says how
+// the works are shared out, never what they give. One after another too
+// while a recording keeps the world's calls in their order.
+const WORKS_WORTH = 25000.0          // ns, the least all the works take before the pool is asked
+const WORKS_BLOCK = 5000.0          // ns, the least a thread is given at a time
+const WORK_EASE = 0.1
+
+step_works(p: *Physics, step: float) {
+    list.clear(p.works)
+    count = list.size(p.hooks)
+    i = 0
+    while i < count {
+        hook = list.get_raw(p.hooks, i) as *StepHook
+        if hook.work != null { list.add_raw(p.works, hook as ptr) }
+        i = i + 1
+    }
+    count = list.size(p.works)
+    if count == 0 { return }
+    p.work_step = step
+    if count == 1 || jobs.workers() == 0 || dynamics.recording_on(p.world_id.index1 - 1) {
+        works_run(p, 0, count)
+        return
+    }
+    spent = p.works_ns as long[]
+    if p.work_cost * (count as float) < WORKS_WORTH {
+        began = os.now_monotonic_ns()
+        works_run(p, 0, count)
+        spent[0] = os.now_monotonic_ns() - began
+    } else {
+        block = (WORKS_BLOCK / p.work_cost) as int + 1
+        jobs.parallel_for(works_block, count, block, p as ptr)
+    }
+    total = 0 as long
+    i = 0
+    while i < WORKS_THREADS {
+        total = total + spent[i]
+        spent[i] = 0
+        i = i + 1
+    }
+    cost = (total as float) / (count as float)
+    if p.work_cost > 0.0 { cost = p.work_cost + (cost - p.work_cost) * WORK_EASE }
+    p.work_cost = cost
+}
+
+const WORKS_THREADS = 64               // as many as the pool has at most
+works_block(start: int, end: int, worker: int, context: ptr) {
+    p = context as *Physics
+    began = os.now_monotonic_ns()
+    works_run(p, start, end)
+    spent = p.works_ns as long[]
+    spent[worker] = spent[worker] + os.now_monotonic_ns() - began
+}
+
+works_run(p: *Physics, start: int, end: int) {
+    i = start
+    while i < end {
+        hook = list.get_raw(p.works, i) as *StepHook
+        hook.work(hook.state, p.work_step)
+        i = i + 1
+    }
 }
 
 // The hook `state` was added with taken off, its release not called.
@@ -803,6 +903,8 @@ physics_free(p: *Physics) {
         heap.free(hook)
     }
     list.free(p.hooks)
+    list.free(p.works)
+    free(p.works_ns)
     // The height fields' own heights; their shapes go with their bodies below.
     while list.size(p.fields) > 0 {
         hf = list.get_raw(p.fields, 0) as *Heightfield
