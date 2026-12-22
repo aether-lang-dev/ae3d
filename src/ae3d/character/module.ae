@@ -2673,6 +2673,7 @@ get_up_try(c: *Character, m: *Motion, blend: float, looking: bool) -> int {
     pl.hold_s = 0.0
     pl.clock = 0.0
     pl.shifts = 0
+    pl.way_n = 0
     pl.tries = 0
     pl.step_s = 0.0
     pl.steps = 0
@@ -2890,6 +2891,11 @@ struct Planned {
     marks: ptr                     // float[MARKS_MOST * 6]: this frame's floor checks' raises kept back (check_lift); null: made at once
     mark_n: int
     mark_pair: bool                // a check between two moments (plan_check's halves): its raises kept back for both
+    way_pts: ptr                   // float[way_room * PATH_JOINTS * 3]: its way's joints in the world at each frame of the plan held (way_keep)
+    clear_worst: float             // plan_clear's depth before its last lay off, and that lay off (the world's)
+    clear_by: Vec3
+    way_n: int                     // the frames it keeps, 0 for none: before the plan is held, or laid off since
+    way_room: int
     play: ptr                      // *Playback: plan_slower's frames and its workers' plans, made once
     lift_main: ptr                 // float[LIFT_KEPT]: its lifts as plan_lift made them last for the plan kept (lift_save), and the plan they were made for
     lift_trial: ptr                // and for a try's, until the try is kept (plan_turn_step)
@@ -2992,6 +2998,9 @@ planned_of(c: *Character) -> *Planned {
     pl.marks = null
     pl.mark_n = 0
     pl.play = null
+    pl.way_pts = null
+    pl.way_n = 0
+    pl.way_room = 0
     pl.lift_main = calloc(LIFT_KEPT, 8)
     pl.lift_trial = calloc(LIFT_KEPT, 8)
     pl.main_ok = false
@@ -3127,6 +3136,7 @@ planned_free(pl: *Planned) {
     free(pl.end_list)
     free(pl.end_n)
     playback_keep(pl.play)
+    if pl.way_pts != null { free(pl.way_pts) }
     if pl.grid_h != null { free(pl.grid_h) }
     physics.static_near_free(pl.grid_near as *physics.StaticNear)
     pose.release(pl.pelvis_w)
@@ -4064,7 +4074,7 @@ plan_continue(c: *Character, dt: float) {
         if plan_turn_step(pl, r, o, take, pl.up_drawn, pl.up_first, pl.up_work, pl.up_blend) { pl.phase = PLAN_CLEAR }
     } else if pl.phase == PLAN_CLEAR {
         pl.phase = PLAN_HELD
-        if plan_clear(c, pl, r, take) { pl.phase = PLAN_LIFT }
+        if plan_clear(c, pl, r, take) { pl.phase = PLAN_LIFT } else { way_keep(pl, r, take) }
     }
     // Planned and held until its held frames are on its first moment
     // (held_toward), WAIT_MOST at the most.
@@ -4191,14 +4201,46 @@ plan_clear(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> bool {
     if worst <= 0.0 { return false }
     if share < CLEAR_LEAST { share = CLEAR_LEAST }
     by = core.v3_mul(away, core.clampf((need + CLEAR_SPARE) / share, 0.0, SHIFT_MOST))
+    // All its lays together no further than one (SHIFT_MOST), the one it was
+    // chosen with too (up_shift): each to 0.45 m of its own, three took the
+    // car plaza's seed 7's person 19 1.34 m along the kerb in its turn's 0.4
+    // s, its hips at 6.2 m/s (#1689).
+    by = lay_within(flat_of(c.up_shift), by)
+    // Laid off and no less deep: laid back where it was, and left there. The
+    // body is met on the way over, not where the way ends, and laid further
+    // it is only met sooner: of two lying 0.15 m apart, one over the other
+    // (test_get_up_pair), the depth stayed 13 cm through three lays that
+    // took the figure 1.3 m from where it lay (#1689).
+    if pl.shifts > 0 && worst >= pl.clear_worst {
+        lay_off(c, pl, r, t, core.v3_mul(pl.clear_by, 0.0 - 1.0))
+        pl.shifts = CLEAR_SHIFTS
+        return true
+    }
     // Never onto a way up that comes before this one or is already rising
     // (way_crossing): a body lying limp is shoved aside, a figure getting up
     // is not. One published after it that this crosses yields to it
     // (plan_continue).
     if way_crossing(c, pl, core.v3_add(c.up_at, by)) > 0.0 { return false }
+    if core.v3_len(by) < CLEAR_SPARE { return false }
+    before = c.up_at
     lay_off(c, pl, r, t, by)
+    pl.clear_by = core.v3_sub(c.up_at, before)
+    pl.clear_worst = worst
     pl.shifts = pl.shifts + 1
     return true
+}
+
+// Lay `by` cut short where, with what the way is laid off already (`off`,
+// level), it would go past SHIFT_MOST in all.
+lay_within(off: Vec3, by: Vec3) -> Vec3 {
+    if core.v3_len(core.v3_add(off, by)) <= SHIFT_MOST { return by }
+    // Where off + by t leaves the circle of SHIFT_MOST.
+    a = core.v3_dot(by, by)
+    b = core.v3_dot(off, by)
+    c = core.v3_dot(off, off) - SHIFT_MOST * SHIFT_MOST
+    root = b * b - a * c
+    if a <= 0.0 || root <= 0.0 { return core.vec3(0.0, 0.0, 0.0) }
+    return core.v3_mul(by, core.clampf((core.sqrt_of(root) - b) / a, 0.0, 1.0))
 }
 
 // The most times a get-up's way is laid off by plan_clear; the least share
@@ -4337,12 +4379,66 @@ played_joints(pl: *Planned, r: *pose.Rig, p: ptr, t: *Take, at: float, out: floa
     }
 }
 
+// The held plan's joints as it will draw them, a frame at a time in the
+// world from where it lies (played_joints over its playback), kept for the
+// ways scored against each other (way_crossing, riser_depth). Until then a
+// hand-over is only guessed at, each joint in a line from where it lies
+// onto its way (way_from_lying). Of two lying 0.3 m apart (test_get_up_pair,
+// #1689) the guess had both ways 1 cm clear, a knee 5 to 15 cm from where
+// it was drawn, and they rose 3.7 cm into each other.
+way_keep(pl: *Planned, r: *pose.Rig, t: *Take) {
+    pl.way_n = 0
+    pb = pl.play as *Playback
+    if pb == null { return }
+    n = pb.n + 1
+    if n > pl.way_room {
+        if pl.way_pts != null { free(pl.way_pts) }
+        pl.way_pts = calloc(n * PATH_JOINTS * 3, 8)
+        pl.way_room = n
+    }
+    frames = pb.frames as ptr[]
+    pts = pl.way_pts as float[]
+    one = calloc(PATH_JOINTS * 3, 8) as float[]
+    // Frame 0 is the pose it lies in, its frame of the playback the take's.
+    played_joints(pl, r, pl.snap, t, 0.0, one)
+    fr = 0
+    while fr < n {
+        if fr > 0 { played_joints(pl, r, frames[fr], t, core.clampf((fr as float) / 60.0 - pl.free, 0.0, 1000.0), one) }
+        k = 0
+        while k < PATH_JOINTS * 3 {
+            pts[fr * PATH_JOINTS * 3 + k] = one[k]
+            k = k + 1
+        }
+        fr = fr + 1
+    }
+    free(one as ptr)
+    pl.way_n = n
+}
+
+// The kept way's joints `at` seconds into its take (under 0: a hand drawn
+// out first), into `out`: whether the kept frames reach there.
+way_kept(pl: *Planned, at: float, out: float[]) -> bool {
+    if pl == null || pl.way_n < 1 { return false }
+    x = (at + pl.free) * 60.0
+    if x < 0.0 { x = 0.0 }
+    fr = (x + 0.5) as int
+    if fr >= pl.way_n { return false }
+    pts = pl.way_pts as float[]
+    k = 0
+    while k < PATH_JOINTS * 3 {
+        out[k] = pts[fr * PATH_JOINTS * 3 + k]
+        k = k + 1
+    }
+    return true
+}
+
 // The get-up's way laid `by` (the world's) further off the body, as
 // choose_get_up lays it (up_shift): the object moved by it and the poses it
 // is planned from moved back about it, so the body stays where it lies, and
 // its plan begun again from its lifts (plan_continue's PLAN_LIFT).
 lay_off(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take, by_level: Vec3) {
     o = c.object as *GameObject
+    pl.way_n = 0
     // Onto the ground its capsule stands on there (on_its_ground), the
     // pelvis's offset from the take's then that much more.
     by = core.v3_sub(on_its_ground(c, core.v3_add(c.up_at, by_level)), c.up_at)
@@ -5849,8 +5945,12 @@ plan_lift(pl: *Planned, r: *pose.Rig, t: *Take) {
 const LIFT_KEY = 7
 const LIFT_KEPT = LIFT_KEY + LIFT_MOST + LIFTS * LIFT_MOST * 8 + ARM_TRACK
 // Each arm's swivel at each moment, its ease a moment, and where it eases
-// to past the last (arm_track).
-const ARM_TRACK = 2 * LIFT_MOST + 4
+// to past the last (arm_track); then, from ARM_WAYS, the way each arm's
+// elbow is lifted toward at each moment (arm_ways), and from ARM_POLES
+// where each arm's hand is pushed out from (arm_pole).
+const ARM_WAYS = 2 * LIFT_MOST + 4
+const ARM_POLES = ARM_WAYS + 2 * LIFT_MOST
+const ARM_TRACK = ARM_POLES + 2
 const LIFTS_CHANGED = 0
 const LIFTS_MAIN = 1
 const LIFTS_TRIAL = 2
@@ -7123,7 +7223,7 @@ arm_path(pl: *Planned, r: *pose.Rig, w: ptr, k: int, h0: Vec3) -> Vec3 {
 // snapshot drawn out). The shoulder's lift raises it in proportion.
 arm_chain(pl: *Planned, r: *pose.Rig, w: ptr, k: int, upper: int, middle: int, end: int, s: Vec3, e0: Vec3, h0: Vec3, l1: float, l2: float, goal_in: Vec3, psi: float) -> (Quat, Quat, Vec3, bool) {
     plane = arm_plane(pl, r, w, k, upper, s, e0, h0)
-    along, tip, centre, a, b, y, ok = arm_circle(s, e0, h0, l1, l2, goal_in, plane)
+    along, tip, centre, a, b, y, ok = arm_circle(s, e0, h0, l1, l2, goal_in, plane, (pl.arm_swivels as float[])[ARM_POLES + k])
     if !ok { return pose.rotation(w, upper), pose.rotation(w, middle), h0, false }
     side = core.v3_add(core.v3_mul(a, core.cos_of(psi)), core.v3_mul(b, core.sin_of(psi)))
     elbow = core.v3_add(centre, core.v3_mul(side, y))
@@ -7131,6 +7231,8 @@ arm_chain(pl: *Planned, r: *pose.Rig, w: ptr, k: int, upper: int, middle: int, e
     least = ground_under(pl, elbow, false) + GROUND_CLEAR
     if elbow.y < least {
         angle, axis = arm_lift(pl, k, s, elbow, tip, least)
+        way = arm_way(pl, k)
+        if way != ARM_WAY_NONE { angle, axis = arm_lift_toward(s, elbow, least, way, angle, axis) }
         if angle != 0.0 {
             lift = core.quat_rotate(angle, axis)
             elbow = core.v3_add(s, core.quat_apply(lift, core.v3_sub(elbow, s)))
@@ -7249,7 +7351,12 @@ arm_lift_out(pl: *Planned, k: int) -> Vec3 {
 // the elbow was sent down where the goal was far off the pose's hand. The
 // two are one where the line stays in the pose's plane, and added they go
 // to nothing only where the line is turned a half turn from the pose's own.
-arm_circle(s: Vec3, e0: Vec3, h0: Vec3, l1: float, l2: float, goal_in: Vec3, plane: Vec3) -> (Vec3, Vec3, Vec3, Vec3, Vec3, float, bool) {
+//
+// `pole` moves the point the goal is taken out from: 1 the circle's, as
+// above, 0 the shoulder, between them the part of the way out. The way out
+// from that point itself is none, so a goal passing by it is thrown across
+// the shoulder; arm_pole picks one the hand-over's goals pass clear of.
+arm_circle(s: Vec3, e0: Vec3, h0: Vec3, l1: float, l2: float, goal_in: Vec3, plane: Vec3, pole: float) -> (Vec3, Vec3, Vec3, Vec3, Vec3, float, bool) {
     zero = core.vec3(0.0, 0.0, 0.0)
     goal = goal_in
     full = l1 + l2
@@ -7267,11 +7374,14 @@ arm_circle(s: Vec3, e0: Vec3, h0: Vec3, l1: float, l2: float, goal_in: Vec3, pla
         if core.v3_len(side) < 0.000001 { side = core.vec3(h0.x - s.x, 0.0, h0.z - s.z) }
         if near > core.abs_of(dy) && core.v3_len(side) > 0.000001 {
             rho = core.sqrt_of(near * near - dy * dy)
-            from = core.v3_mul(core.v3_normalize(side), 0.0 - rho)
+            from = core.v3_mul(core.v3_normalize(side), 0.0 - rho * pole)
             q = core.v3_sub(level, from)
             qq = core.v3_dot(q, q)
             if qq > 0.000000000001 {
-                out = core.v3_add(from, core.v3_mul(q, (0.0 - 2.0) * core.v3_dot(from, q) / qq))
+                pq = core.v3_dot(from, q)
+                far = (0.0 - 2.0) * pq / qq
+                if pole < 1.0 { far = (core.sqrt_of(pq * pq + qq * rho * rho * (1.0 - pole * pole)) - pq) / qq }
+                out = core.v3_add(from, core.v3_mul(q, far))
                 goal = core.v3_add(core.v3_add(s, out), core.vec3(0.0, dy, 0.0))
                 d = core.v3_sub(goal, s)
                 dist = core.v3_len(d)
@@ -7384,27 +7494,50 @@ arm_track(w: *Planned, r: *pose.Rig, pb: *Playback, k: int) {
         track[k * LIFT_MOST + m] = 0.0
         m = m + 1
     }
+    m = 0
+    while m < LIFT_MOST {
+        track[ARM_WAYS + k * LIFT_MOST + m] = ARM_WAY_NONE
+        m = m + 1
+    }
+    track[ARM_POLES + k] = 1.0
     track[2 * LIFT_MOST + k] = 0.0
     track[2 * LIFT_MOST + 2 + k] = 0.0
-    if upper < 0 || middle < 0 || end < 0 { return }
+    if upper < 0 || middle < 0 || end < 0 || w.lift_n <= 0 { return }
     rate = 0.0
     if w.own_joints != null { rate = joint_bound(w, upper) / PLAN_RATE }
     track[2 * LIFT_MOST + k] = rate
-    last = 0.0
-    home = 0.0
+    // Each moment's arm as its trunk has it, read once.
+    arms = calloc(w.lift_n, sizeof(ArmMoment)) as *ArmMoment
     i = 0
     while i < w.lift_n {
         pose.copy(r, trunks[i], w.clip)
         pose.world(r, w.clip, w.worlds)
         w.moment = i
+        q = arms + i
+        q.s = ikrig.to_ground(r, pose.translation(w.worlds, upper))
+        q.e = ikrig.to_ground(r, pose.translation(w.worlds, middle))
+        q.h = ikrig.to_ground(r, pose.translation(w.worlds, end))
+        q.l1 = core.v3_len(core.v3_sub(q.e, q.s))
+        q.l2 = core.v3_len(core.v3_sub(q.h, q.e))
+        if q.l1 > 0.000001 && q.l2 > 0.000001 {
+            q.goal = arm_path(w, r, w.worlds, k, q.h)
+            q.plane = arm_plane(w, r, w.worlds, k, upper, q.s, q.e, q.h)
+        }
+        i = i + 1
+    }
+    pole = arm_pole(arms, w.lift_n, rate)
+    track[ARM_POLES + k] = pole
+    low = false
+    last = 0.0
+    home = 0.0
+    i = 0
+    while i < w.lift_n {
+        w.moment = i
         home = 0.0
-        s = ikrig.to_ground(r, pose.translation(w.worlds, upper))
-        e0 = ikrig.to_ground(r, pose.translation(w.worlds, middle))
-        h0 = ikrig.to_ground(r, pose.translation(w.worlds, end))
-        l1 = core.v3_len(core.v3_sub(e0, s))
-        l2 = core.v3_len(core.v3_sub(h0, e0))
-        if l1 > 0.000001 && l2 > 0.000001 {
-            _along, tip, centre, a, b, y, ok = arm_circle(s, e0, h0, l1, l2, arm_path(w, r, w.worlds, k, h0), arm_plane(w, r, w.worlds, k, upper, s, e0, h0))
+        q = arms + i
+        s = q.s
+        if q.l1 > 0.000001 && q.l2 > 0.000001 {
+            _along, tip, centre, a, b, y, ok = arm_circle(s, q.e, q.h, q.l1, q.l2, q.goal, q.plane, pole)
             if ok {
                 // Toward the pose's own side where its elbow is over the
                 // ground there. Else, where turning on to the end of what
@@ -7419,6 +7552,7 @@ arm_track(w: *Planned, r: *pose.Rig, pb: *Playback, k: int) {
                 // rad round in a moment, either way, and back (seed 52).
                 least = ground_under(w, centre, false) + GROUND_CLEAR
                 if centre.y + y * a.y < least {
+                    low = true
                     out = arm_swivel(least, centre, a, b, y, last)
                     at = arm_held(last)
                     elbow = core.v3_add(centre, core.v3_mul(core.v3_add(core.v3_mul(a, core.cos_of(at)), core.v3_mul(b, core.sin_of(at))), y))
@@ -7437,8 +7571,9 @@ arm_track(w: *Planned, r: *pose.Rig, pb: *Playback, k: int) {
         i = i + 1
     }
     w.moment = 0 - 1
-    if rate <= 0.0 || w.lift_n <= 0 {
+    if rate <= 0.0 {
         track[2 * LIFT_MOST + 2 + k] = home
+        free(arms as ptr)
         return
     }
     // Each moment's swivel held over the moments within the lifts' easing
@@ -7487,6 +7622,207 @@ arm_track(w: *Planned, r: *pose.Rig, pb: *Playback, k: int) {
     }
     free(held as ptr)
     track[2 * LIFT_MOST + 2 + k] = 0.0
+    if low { arm_ways(w, k, arms, rate) }
+    free(arms as ptr)
+}
+
+// An arm as a moment's trunk has it (arm_track): its shoulder, elbow and
+// hand, its bones' lengths, where its hand goes (arm_path) and the plane its
+// bones lie in (arm_plane), the ground's space.
+struct ArmMoment {
+    s: Vec3
+    e: Vec3
+    h: Vec3
+    goal: Vec3
+    plane: Vec3
+    l1: float
+    l2: float
+}
+
+// Where the hand of the arm whose moments are `arms` (`n`) is pushed out
+// from (arm_circle's `pole`): the circle's own point while the line to the
+// hand turns no faster than the upper arm's own fastest (`rate` a moment),
+// else the one of ARM_POLES_TRIED it turns least from. No one point does for
+// every hand: whichever it is, a goal that passes by it is thrown across the
+// shoulder. Test_knockdowns' seed 61, landing 2 (#1677): the hand went by
+// the shoulder on the side away from the elbow, 3 cm inside the circle, was
+// pushed out through the shoulder on one moment and not on the next, and
+// the arm swapped sides, its upper arm at 180 rad/s for a frame.
+arm_pole(arms: *ArmMoment, n: int, rate: float) -> float {
+    best = 1.0
+    least = arm_pole_turn(arms, n, 1.0)
+    if rate <= 0.0 || least <= rate { return 1.0 }
+    i = 1
+    while i <= ARM_POLES_TRIED {
+        pole = 1.0 - (i as float) / (ARM_POLES_TRIED as float)
+        turn = arm_pole_turn(arms, n, pole)
+        if turn < least {
+            least = turn
+            best = pole
+        }
+        i = i + 1
+    }
+    return best
+}
+const ARM_POLES_TRIED = 4
+
+// The most the line from the shoulder to the hand turns between two moments,
+// the hand pushed out from `pole` on either, radians.
+arm_pole_turn(arms: *ArmMoment, n: int, pole: float) -> float {
+    most = 0.0
+    was = core.vec3(0.0, 0.0, 0.0)
+    was_ok = false
+    was_out = false
+    i = 0
+    while i < n {
+        q = arms + i
+        now_ok = false
+        now_out = false
+        now = was
+        if q.l1 > 0.000001 && q.l2 > 0.000001 {
+            along, _tip, _centre, _a, _b, _y, ok = arm_circle(q.s, q.e, q.h, q.l1, q.l2, q.goal, q.plane, pole)
+            if ok {
+                now = along
+                now_ok = true
+                to = core.v3_sub(q.goal, q.s)
+                now_out = core.v3_len(core.v3_cross(to, along)) > 0.000001
+            }
+        }
+        if was_ok && now_ok && (was_out || now_out) {
+            turn = core.acos_of(core.clampf(core.v3_dot(was, now), 0.0 - 1.0, 1.0))
+            if turn > most { most = turn }
+        }
+        was = now
+        was_ok = now_ok
+        was_out = now_out
+        i = i + 1
+    }
+    return most
+}
+
+// The way an arm's elbow is lifted toward where none is planned: its own.
+const ARM_WAY_NONE = 1000.0
+
+// The way (the angle of its level part from x toward z) arm `k`'s elbow is
+// lifted toward at each moment it is lifted about the shoulder (arm_lift),
+// into the track from ARM_WAYS. Its own way, and none planned, while that
+// turns no faster than the upper arm's own fastest (`rate` a moment). An
+// elbow under the floor that passes under the shoulder has a way that turns
+// half round as it does, and the arm lifted along it swung from one side to
+// the other: upper arms at 67 and 72 rad/s for a frame (test_knockdowns'
+// seeds 330, landing 4, and 344, landing 1, #1677), as an arm on its way
+// out did (arm_lift_out). So over a run of lifted moments whose way turns
+// faster, the way is moved on no faster than `rate`, from the elbow's own a
+// moment before the run to its own a moment after it, or as fast as gets it
+// there where the run is too short.
+arm_ways(w: *Planned, k: int, arms: *ArmMoment, rate: float) {
+    track = w.arm_swivels as float[]
+    n = w.lift_n
+    // The moments the tracks hold (plan_lift keeps to them).
+    if n < 1 || n > LIFT_MOST { return }
+    pole = track[ARM_POLES + k]
+    own = calloc(n, 8) as float[]
+    lifted = calloc(n, 4) as int[]
+    i = 0
+    while i < n {
+        q = arms + i
+        if i > 0 { own[i] = own[i - 1] }
+        if q.l1 > 0.000001 && q.l2 > 0.000001 {
+            w.moment = i
+            _along, _tip, centre, a, b, y, ok = arm_circle(q.s, q.e, q.h, q.l1, q.l2, q.goal, q.plane, pole)
+            if ok {
+                at = arm_held(track[k * LIFT_MOST + i])
+                elbow = core.v3_add(centre, core.v3_mul(core.v3_add(core.v3_mul(a, core.cos_of(at)), core.v3_mul(b, core.sin_of(at))), y))
+                if elbow.y < ground_under(w, elbow, false) + GROUND_CLEAR { lifted[i] = 1 }
+                way = core.atan2_of(elbow.z - q.s.z, elbow.x - q.s.x)
+                // Within half a turn of the moment's before.
+                if i > 0 {
+                    while way > own[i - 1] + core.PI { way = way - 2.0 * core.PI }
+                    while way < own[i - 1] - core.PI { way = way + 2.0 * core.PI }
+                }
+                own[i] = way
+            }
+        }
+        i = i + 1
+    }
+    w.moment = 0 - 1
+    i = 0
+    while i < n {
+        if lifted[i] == 0 {
+            i = i + 1
+        } else {
+            // The run of lifted moments, a moment on either side of it.
+            from = i
+            while i < n && lifted[i] == 1 { i = i + 1 }
+            last = i
+            if last > n - 1 { last = n - 1 }
+            if from > 0 { from = from - 1 }
+            arm_way_run(track, ARM_WAYS + k * LIFT_MOST, own, from, last, rate)
+        }
+    }
+    free(own as ptr)
+    free(lifted as ptr)
+}
+
+// Ways `own` from moment `from` to `last` into `track` (from `at`), each a
+// step of `rate` at the most from the one before, those at either end their
+// own; nothing where they are so already (arm_ways).
+arm_way_run(track: float[], at: int, own: float[], from: int, last: int, rate: float) {
+    fast = false
+    i = from + 1
+    while i <= last {
+        if core.abs_of(own[i] - own[i - 1]) > rate { fast = true }
+        i = i + 1
+    }
+    if !fast || last <= from { return }
+    step = core.abs_of(own[last] - own[from]) / ((last - from) as float)
+    if step < rate { step = rate }
+    was = own[from]
+    i = from
+    while i <= last {
+        was = core.clampf(own[i], was - step, was + step)
+        track[at + i] = was
+        i = i + 1
+    }
+    was = own[last]
+    i = last
+    while i >= from {
+        was = core.clampf(track[at + i], was - step, was + step)
+        track[at + i] = was
+        i = i - 1
+    }
+}
+
+// Arm `k`'s way as planned (arm_ways) where the frame is: the moment's own,
+// or between the two about it; ARM_WAY_NONE where either has none.
+arm_way(pl: *Planned, k: int) -> float {
+    if pl.drawing_out || pl.lift_n <= 0 { return ARM_WAY_NONE }
+    track = pl.arm_swivels as float[]
+    from = ARM_WAYS + k * LIFT_MOST
+    if pl.moment >= 0 { return track[from + pl.moment] }
+    x = pl.last_t * PLAN_RATE
+    i = x as int
+    if i < 0 || i >= pl.lift_n - 1 { return ARM_WAY_NONE }
+    a = track[from + i]
+    b = track[from + i + 1]
+    if a == ARM_WAY_NONE || b == ARM_WAY_NONE { return ARM_WAY_NONE }
+    return a + (b - a) * (x - (i as float))
+}
+
+// The turn about the shoulder `s` that brings the elbow at `elbow` to the
+// height `least`, on the way `way` (arm_ways), by the least turn; `angle`
+// about `axis`, the lift along its own way, where the elbow does not reach
+// that height.
+arm_lift_toward(s: Vec3, elbow: Vec3, least: float, way: float, angle: float, axis: Vec3) -> (float, Vec3) {
+    d = core.v3_sub(elbow, s)
+    up = least - s.y
+    out = core.v3_dot(d, d) - up * up
+    if out <= 0.0 { return angle, axis }
+    out = core.sqrt_of(out)
+    to = core.vec3(core.cos_of(way) * out, up, core.sin_of(way) * out)
+    about = core.v3_cross(d, to)
+    if core.v3_len(about) < 0.000001 { return angle, axis }
+    return core.atan2_of(core.v3_len(about), core.v3_dot(d, to)), core.v3_normalize(about)
 }
 
 // A swivel `d` (arm_track's, off the pose's own side) as the arm takes it:
@@ -7654,12 +7990,13 @@ aim_bones(pl: *Planned, r: *pose.Rig, out: ptr, k: int, upper: int, middle: int,
     toward = core.v3_sub(goal, knee_g)
     if core.v3_len(toward) < 0.000001 || lower < 0.000001 { return }
     unlifted = core.v3_add(knee_g, core.v3_mul(core.v3_normalize(toward), lower))
-    lifted = lift_point(pl, k * 3 + 1, knee_g, unlifted, flat)
+    angle, axis = lift_turned(pl, k * 3 + 1, knee_g, unlifted, flat)
     // The lower bone's lift folds the middle joint no further than the
     // rig's solvers bend it (fold_held), and what that takes off its lift is
     // given back about the root (root_turn).
-    tip_g = fold_held(fold_most(k), h, knee_g, unlifted, lifted)
-    folded = tip_g.y < lifted.y
+    held = fold_held(fold_most(k), h, knee_g, unlifted, axis, angle)
+    tip_g = turned_about(knee_g, unlifted, axis, held)
+    folded = held < angle
     bit = 1
     i = 0
     while i < k {
@@ -7708,37 +8045,51 @@ bend_at(root: Vec3, middle: Vec3, end: Vec3) -> float {
     return core.acos_of(core.clampf(core.v3_dot(core.v3_normalize(a), core.v3_normalize(b)), 0.0 - 1.0, 1.0))
 }
 
-// The end of a limb's lower bone lifted about its middle joint from `from`
-// to `to` (lift_point), the lift held where it would bend the middle joint
-// past `most`, or past where the pose turned joint by joint has it already
-// (a body lying folded past it, whose hand-over begins as it lies): the
-// most of the way along the lift's turn that bends it no further, found by
-// halving. A knee's lift folded past the feet's KNEE_MOST is unfolded again
-// by their solve (ikrig.limb_solve stops at the knee's most bend and puts
-// the ankle out along the hip's line to its goal): test_knockdowns' seed 10,
-// landing 4, its shin lifted out of the floor to a knee of 2.74 rad on a
-// body sitting up, the feet put the ankle 5 cm lower, into the floor, and
-// a ball went 4.2 cm under it.
-fold_held(most: float, root: Vec3, middle: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+// The most of a lift of `angle` about `axis` (unit) a limb's lower bone may
+// be given about its middle joint, its end at `from`: as far as first bends
+// the joint to `most`, or to where the pose turned joint by joint has it
+// already (a body lying folded past it, whose hand-over begins as it lies).
+// A knee's lift folded past the feet's KNEE_MOST is unfolded again by their
+// solve (ikrig.limb_solve stops at the knee's most bend and puts the ankle
+// out along the hip's line to its goal): test_knockdowns' seed 10, landing
+// 4, its shin lifted out of the floor to a knee of 2.74 rad on a body
+// sitting up, the feet put the ankle 5 cm lower, into the floor, and a ball
+// went 4.2 cm under it.
+//
+// First, on the way: a lift that goes on past the joint's whole fold ends
+// less bent, on the bone's other side, where no knee goes. Read by the bend
+// where it ended, such a lift was held on one frame and let through on the
+// next, the shin over the top of its fold in between at 169 rad/s (seed
+// 253, landing 3, #1677). The bend's cosine along the turn is
+// a + b cos x + c sin x, so where it first comes to the most is an angle.
+fold_held(most: float, root: Vec3, middle: Vec3, from: Vec3, axis: Vec3, angle: float) -> float {
+    if angle <= 0.0 { return angle }
     limit = bend_at(root, middle, from)
     if most > limit { limit = most }
-    if bend_at(root, middle, to) <= limit { return to }
-    turn = core.quat_from_to(core.v3_sub(from, middle), core.v3_sub(to, middle))
-    lo = 0.0
-    hi = 1.0
-    n = 0
-    while n < FOLD_HALVINGS {
-        u = (lo + hi) * 0.5
-        p = core.v3_add(middle, core.quat_apply(core.quat_slerp(core.quat_ident(), turn, u), core.v3_sub(from, middle)))
-        if bend_at(root, middle, p) > limit { hi = u } else { lo = u }
-        n = n + 1
-    }
-    return core.v3_add(middle, core.quat_apply(core.quat_slerp(core.quat_ident(), turn, lo), core.v3_sub(from, middle)))
+    n = core.v3_sub(middle, root)
+    f = core.v3_sub(from, middle)
+    if core.v3_len(n) < 0.000001 || core.v3_len(f) < 0.000001 { return angle }
+    n = core.v3_normalize(n)
+    f = core.v3_normalize(f)
+    a = core.v3_dot(n, axis) * core.v3_dot(axis, f)
+    b = core.v3_dot(n, f) - a
+    c = core.v3_dot(n, core.v3_cross(axis, f))
+    m = core.sqrt_of(b * b + c * c)
+    if m < 0.000001 { return angle }
+    k = (core.cos_of(limit) - a) / m
+    if k <= 0.0 - 1.0 { return angle }
+    if k > 1.0 { k = 1.0 }
+    first = core.atan2_of(c, b) + core.acos_of(k)
+    if first < 0.0 { first = 0.0 }
+    if first < angle { return first }
+    return angle
 }
 
-// Halvings of the lift's turn fold_held makes: the turn found to 2^-20 of
-// itself, under a micro-radian of the most lifts turn.
-const FOLD_HALVINGS = 20
+// Point `p` turned by `angle` about `axis` (unit) through `pivot`.
+turned_about(pivot: Vec3, p: Vec3, axis: Vec3, angle: float) -> Vec3 {
+    if angle <= 0.0 { return p }
+    return core.v3_add(pivot, core.quat_apply(core.quat_rotate(angle, axis), core.v3_sub(p, pivot)))
+}
 
 // Limb `k`'s lift about its root (lift ROOT_LIFTS + k): the whole limb
 // turned up about its root, its bend kept, as a person lying lifts a folded
@@ -7788,11 +8139,17 @@ fold_bound(pl: *Planned, k: int) -> bool {
 // rad/s past LayToIdle's own 27.9 in one frame; each limited to 12 rad/s,
 // a forearm still went 25 rad/s past it on 53 of 100 knockdowns.
 lift_point(pl: *Planned, slot: int, pivot: Vec3, p: Vec3, flat: bool) -> Vec3 {
+    angle, axis = lift_turned(pl, slot, pivot, p, flat)
+    return turned_about(pivot, p, axis, angle)
+}
+
+// The turn lift_point gives `p`: how far, 0 for none, and about what.
+lift_turned(pl: *Planned, slot: int, pivot: Vec3, p: Vec3, flat: bool) -> (float, Vec3) {
     least = lift_least(pl, p, flat)
     angle, axis = ikrig.lift_turn(pivot, p, least, lift_kept(pl, slot, flat))
     angle, axis = lift_planned(pl, slot, angle, axis, flat)
     if !flat { lift_bounds_read(pl, slot, pivot, p, axis, least) }
-    if angle <= 0.0 { return p }
+    if angle <= 0.0 { return 0.0, axis }
     // A lift never lowers what it lifts. The axis planned for a moment is
     // the mean of its neighbours' (steady_axes) and its turn eased on from
     // theirs (lifts_eased); on a limb not where they had it, about that
@@ -7811,8 +8168,8 @@ lift_point(pl: *Planned, slot: int, pivot: Vec3, p: Vec3, flat: bool) -> Vec3 {
     // comes back down, a thigh at 68.6 rad/s for one frame (test_knockdowns'
     // seed 31, landing 3).
     angle = lift_held(pivot, p, axis, angle, pl.drawing_out, least)
-    if angle <= 0.0 { return p }
-    return core.v3_add(pivot, core.quat_apply(core.quat_rotate(angle, axis), core.v3_sub(p, pivot)))
+    if angle <= 0.0 { return 0.0, axis }
+    return angle, axis
 }
 
 // The turn of `angle` about `axis` (unit) through `pivot` that point `p`
@@ -8996,6 +9353,7 @@ struct Near {
     from: ptr                      // int[PATH_SEGS]: each part's first joint in a way
     to: ptr                        // int[PATH_SEGS]: and its second
     lying: ptr                     // float[PATH_JOINTS * 3]: the figure's own joints as it lies, in the world
+    own: ptr                       // *Planned: the figure's own plan held, its way read as it will be drawn (way_keep); null to read it as guessed
     turn: float                    // seconds its hand-over turns from them onto its way's (get_up_try's blend)
     drop: float                    // and lowers its pelvis over; 0: turn times PLAN_DROP
     hold: float                    // and holds its take at its entry over (plan_hold); below 0: the turn's
@@ -9018,6 +9376,7 @@ near_new(c: *Character) -> *Near {
     n.lying = calloc(PATH_JOINTS * 3, 8)
     n.turn = 0.0
     n.drop = 0.0
+    n.own = null
     // A way being chosen begins once its hold is over, no hand drawn out yet.
     n.lead = HOLD_EASE
     from = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
@@ -9341,7 +9700,13 @@ way_overlap_deciding(c: *Character, near: *Near, i: int, at: Vec3, facing: Vec3,
         // over 1,750 ways took 378 ms in one step (the plaza, #1182).
         bound = centre
         bound_reach = reach
-        if down < 1.0 && near.count > 0 {
+        kept_way = near.own != null && way_kept(near.own as *Planned, (s as float) / PATH_RATE, pts)
+        if kept_way {
+            placed = true
+            placed_at, placed_reach = points_sphere(pts)
+            bound = placed_at
+            bound_reach = placed_reach + near.thickest
+        } else if down < 1.0 && near.count > 0 {
             way_place(v, drawn_at, base, q, pts)
             way_from_lying(pts, near.lying as float[], u, down)
             placed = true
@@ -9443,18 +9808,25 @@ riser_depth(near: *Near, h: int, s: int, at: int, centre: Vec3, reach: float, ba
         o_u = smoothest(o_t / o_turn)
         o_down = smoothest(o_t / o_drop)
     }
-    if o_down >= 1.0 && down >= 1.0 && core.v3_len(core.v3_sub(centre, ocentre)) > reach + ov[ob + 54] + near.thickest { return 0.0 - 1.0, ended }
     pts = near.pts as float[]
     other_pts = near.other as float[]
+    // Both as they will be drawn where their plans are held (way_keep).
+    mine_kept = near.own != null && way_kept(near.own as *Planned, (s as float) / PATH_RATE, pts)
+    its_kept = other.planned != null && way_kept(other.planned as *Planned, then_s, other_pts)
+    if !mine_kept && !its_kept && o_down >= 1.0 && down >= 1.0 && core.v3_len(core.v3_sub(centre, ocentre)) > reach + ov[ob + 54] + near.thickest { return 0.0 - 1.0, ended }
     radii = near.radii as float[]
     // This one drawn as way_overlap draws it, from where it lies onto its
     // way: placed on its way alone, two lying 0.1 m apart scored their ways
     // clear and rose into each other as their hand-overs turned them onto
     // them (test_get_up_pair).
-    way_place(v, at, base, q, pts)
-    if down < 1.0 { way_from_lying(pts, near.lying as float[], u, down) }
-    way_place(ov, then, obase, oq, other_pts)
-    if o_down < 1.0 { way_from_lying(other_pts, other.up_lying as float[], o_u, o_down) }
+    if !mine_kept {
+        way_place(v, at, base, q, pts)
+        if down < 1.0 { way_from_lying(pts, near.lying as float[], u, down) }
+    }
+    if !its_kept {
+        way_place(ov, then, obase, oq, other_pts)
+        if o_down < 1.0 { way_from_lying(other_pts, other.up_lying as float[], o_u, o_down) }
+    }
     // Deciding whether a way can be taken (way_overlap_deciding): the two
     // bodies' joints further apart than their spheres' reaches and their
     // thickest parts cannot meet, every part's depth under 0, so the way
@@ -9485,7 +9857,49 @@ riser_depth(near: *Near, h: int, s: int, at: int, centre: Vec3, reach: float, ba
         }
         j = j + 1
     }
+    // One planned and not yet begun may still be held where it lies (its
+    // way laid off, or yielding to this one once it is up): a way about to
+    // begin is clear of it there too. Of two lying 0.125 m apart
+    // (test_get_up_pair), the second began as the first was to leave, the
+    // first then waited for it, and it drew a knee 1 cm past the give into
+    // the first's (#1689).
+    if near.own != null && other.up_planning {
+        d = lying_depth(near, h, other, pts)
+        if d > depth { depth = d }
+    }
     return depth, ended
+}
+
+// How far the joints `pts` of a figure's own way, its trunk and legs, go
+// into riser `h` (`other`) where it lies, past what the two lie in each
+// other already (as plan_clear scores a body lying); -1 for nowhere.
+lying_depth(near: *Near, h: int, other: *Character, pts: float[]) -> float {
+    if other.up_lying == null { return 0.0 - 1.0 }
+    its = other.up_lying as float[]
+    mine = near.lying as float[]
+    radii = near.radii as float[]
+    oradii = near.riser_r as float[]
+    from = near.from as int[]
+    to = near.to as int[]
+    depth = 0.0 - 1.0
+    j = 0
+    while j < CLEAR_SEGS {
+        k = 0
+        while k < PATH_SEGS {
+            b1 = way_point(its, from[k])
+            b2 = way_point(its, to[k])
+            touch = radii[j] + oradii[h * PATH_SEGS + k]
+            d = touch - physics.segments_apart(way_point(pts, from[j]), way_point(pts, to[j]), b1, b2)
+            if d > WAY_GIVE {
+                lay = touch - physics.segments_apart(way_point(mine, from[j]), way_point(mine, to[j]), b1, b2) - WAY_GIVE
+                if lay > 0.0 { d = d - lay }
+            }
+            if d > depth { depth = d }
+            k = k + 1
+        }
+        j = j + 1
+    }
+    return depth
 }
 
 // --- the ways up reserved (#835, #1013) ---------------------------------------------------------------
@@ -9582,6 +9996,9 @@ way_crossing(c: *Character, pl: *Planned, at: Vec3) -> float {
         near.turn = pl.turn
         near.drop = pl.drop
         near.hold = pl.hold
+        // As it will draw it, where it is laid as planned (way_keep).
+        near.own = null
+        if core.v3_len(core.v3_sub(at, c.up_at)) <= 0.000001 { near.own = pl as ptr }
         near.lead = up_lead(c)
         k = 0
         while k < PATH_JOINTS * 3 {
@@ -9964,6 +10381,7 @@ near_view(near: *Near) -> *Near {
     n.thickest = near.thickest
     n.pts = calloc(PATH_JOINTS * 3, 8)
     n.other = calloc(PATH_JOINTS * 3, 8)
+    n.own = null
     n.from = near.from
     n.to = near.to
     n.lying = near.lying
@@ -10115,6 +10533,11 @@ keep_place(c: *Character, on: bool) {
 // What it is doing with a slot.
 const USE_NONE = 0
 const USE_GO = 1                   // walking to the slot's approach point
+// A run to a slot curves onto its facing as it stops (#1534) when the slot
+// is turned more than this from the way it comes (radians, 20 degrees),
+// and the curve leaves less than USE_CURVE_LEFT to turn on the spot.
+const USE_CURVE_LEAST = 0.35
+const USE_CURVE_LEFT = 0.1
 const USE_TURN = 2                 // turning on the spot to face the slot's way
 const USE_ENTER = 3                // its enter take, warped onto the slot
 const USE_LOOP = 4                 // its loop take, until it leaves
@@ -10488,7 +10911,40 @@ use_step(c: *Character, dt: float) -> bool {
         // past the slot (#1625).
         under_way = c.use_run && core.v3_len(mover.velocity(m)) > mover.MOVING
         if going && !c.use_shuffle && !c.use_ran && (d > ARRIVED || under_way) {
-            if (d <= ARRIVED && under_way) || mover.stop_lands(m, d, dt, c.use_run) {
+            // A slot turned from the way it comes (#1534): a run curves
+            // onto the slot's facing as it stops, as a runner plants and
+            // turns onto a mark, where its speed lets it make the turn
+            // before it stands (mover.stop_curve). Steered on so the curve
+            // ends on the point, its stop planned the length of the curve.
+            // Stopped straight, a run to a slot 6 m off turned a quarter
+            // turned on the spot after for 1.02 s (#1533).
+            yaw = core.atan2_of(usable.slot_facing(u, c.use_slot).x, usable.slot_facing(u, c.use_slot).z)
+            speed = core.v3_len(mover.velocity(m))
+            way = core.atan2_of(to.x, to.z)
+            if speed >= mover.MOVING { way = core.atan2_of(mover.velocity(m).x, mover.velocity(m).z) }
+            rate, _on_loop = mover.stop_rate_for(m, speed)
+            curving = false
+            needed = d
+            side = 0.0
+            lx = core.cos_of(way)
+            lz = 0.0 - core.sin_of(way)
+            if c.use_run && !c.use_side && speed >= mover.MOVING && rate > 0.0 && core.abs_of(wrap_angle(yaw - way)) > USE_CURVE_LEAST {
+                cx, cz, left = mover.stop_curve(speed, rate, way, yaw, 0.0)
+                arc = speed * speed / (2.0 * rate)
+                chord = core.sqrt_of(cx * cx + cz * cz)
+                if core.abs_of(left) < USE_CURVE_LEFT && chord > 0.01 {
+                    curving = true
+                    needed = d * arc / chord
+                    side = cx * lx + cz * lz
+                }
+            }
+            if curving && mover.stop_lands(m, needed, dt) {
+                c.use_ran = true
+                mover.stop_to_facing(m, needed, yaw, usable.slot_approach(u, c.use_slot))
+            } else if curving {
+                aim = core.vec3(to.x - side * lx, 0.0, to.z - side * lz)
+                ask = core.v3_mul(core.v3_normalize(aim), USE_RUN)
+            } else if (d <= ARRIVED && under_way) || mover.stop_lands(m, d, dt, c.use_run) {
                 c.use_ran = true
                 mover.stop_to(m, d)
             } else if c.use_run && !c.use_side {

@@ -15,6 +15,11 @@ marked ranges:
 | `model_set_instance_color`, `model_set_instance_data`, `model_set_instance_alpha`, `model_set_instance_phase` | the copy |
 | `model_set_instance_positions(_yaw)`, `_colors`, `_datas`, `_phases`, `_scales`, `_draw_count`, `model_remove_instance`, `model_enable_*` | the stream, whole |
 | the first colour, datum or opacity of a stream (it turns them on for every copy) | the stream, whole |
+| `model_set_instance_draw_count` with the number it already draws | nothing (#1698) |
+
+The rays' records of a stream hold its copies' places and sizes alone, so
+they are written again only after a setter that moves a copy or changes their
+number (`Model.places_updated`), not after a phase, a colour or a datum.
 
 Marks within 32 copies of a range join it; up to 64 ranges are kept, and past
 that the two nearest are joined -- up to 64 joins, after which the stream goes

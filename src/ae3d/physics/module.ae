@@ -22,6 +22,7 @@
 // step. Its math types (Vec3, Quat) are the engine's own, defined the
 // same way, so a transform crosses without conversion.
 import std.list
+import std.os
 import std.mem
 import std.intmap
 import std.heap
@@ -70,14 +71,14 @@ exports (
     Physics, Rigidbody, Ragdoll, Vehicle, ragdoll_bone_count, ragdoll_has_bone, ragdoll_has_ankles, ragdoll_bone_in_order, ragdoll_ordered_count, bone_name,
     ragdoll_twisting_hinge, ragdoll_hinge_local_axis, ragdoll_hinge_rest, ragdoll_hinge_now, ragdoll_hinge_limits,
     DYNAMIC, KINEMATIC, STATIC, KIND_RIGIDBODY, WHEEL_COUNT,
-    attach, of, physics_free, set_static_query_cache, physics_world_id, physics_add_step_hook, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
+    attach, of, physics_free, set_static_query_cache, physics_world_id, physics_add_step_hook, physics_set_step_work, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
     aggregate_new, aggregate_add, aggregate_remove, aggregate_of, aggregate_free,
     material, compliant, camera_boom, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_solver_iterations, rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
     surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, LAYERS, ALL_LAYERS,
     rigidbody_apply_impulse, rigidbody_apply_force, rigidbody_apply_force_at, rigidbody_world_point, rigidbody_local_point, rigidbody_set_gravity_scale,
     rigidbody_point_velocity, rigidbody_angular_velocity, rigidbody_set_angular_velocity, ball_joint, joint_free, joint_valid, broken_joints, broken_joint, hull_of_mesh_placed, hull_volume, shape_overlaps_body, shape_deep_in, rigidbody_mass, rigidbody_mass_data, rigidbody_set_mass_data, rigidbody_mass_set, rigidbody_position, rigidbody_enabled, rigidbody_set_enabled, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_hull, box_collider, sphere_collider, capsule_collider, cylinder_collider, mesh_collider, hull_collider, placed_hull_collider,
-    hull_of_mesh, hull_free, hull_vertex_count, mesh_of_mesh, convex_collider_of_model, mesh_collider_of_model,
+    hull_of_mesh, hull_free, hull_vertex_count, mesh_of_mesh, convex_collider_of_model, mesh_collider_of_model, mesh_of_models, mesh_collider_of_models, collider_material, collider_material_count, collider_set_material,
     Heightfield, heightfield, heightfield_new, heightfield_free, heightfield_collider, field_heights, field_from_function, field_origin, field_friction, field_restitution, field_height_range,
     heightfield_height, heightfield_normal, heightfield_covers, heightfield_at, heightfield_columns, heightfield_rows, heightfield_cell, heightfield_shape, heightfield_friction, heightfield_object, heightfield_bytes, heightfield_builds,
     heightfield_mesh, heightfield_draw,
@@ -199,6 +200,10 @@ struct Physics {
     passing: int                   // how many ragdolls pass along a way now (ragdoll_pass_along)
     passers: ptr                   // list of *Ragdoll: those, or null before the first
     hooks: ptr                     // list of *StepHook, in the order added
+    works: ptr                     // list of *StepHook: this step's with work
+    work_step: float
+    work_cost: float                 // ns, what one of them takes, eased (step_works)
+    works_ns: ptr                   // long[WORKS_THREADS]: what each thread took this step
     // Collision layers and ignored pairs (#1261): each layer's mask of the
     // layers it meets (long[LAYERS]); the pairs set apart, list of
     // *Ignored; and the layers given objects before they had a body, list
@@ -228,9 +233,11 @@ struct Placed {
 // step before the world moves, after the kinematic bodies and figures are
 // driven; `after` once it has and the objects have its bodies' places,
 // before its contacts are told; `release` when the physics is freed with
-// the hook still on. Any may be null.
+// the hook still on. Any may be null. `work` (physics_set_step_work): once
+// every hook's `before` has run, beside the other hooks' own on ae3d.jobs.
 struct StepHook {
     before: fn(ptr, float)
+    work: fn(ptr, float)
     after: fn(ptr, float)
     release: fn(ptr)
     state: ptr
@@ -473,6 +480,8 @@ attach(e: *Engine) -> *Physics {
     p.controller_by_object = intmap.new(0)
     p.touches = list.new()
     p.hooks = list.new()
+    p.works = list.new()
+    p.works_ns = calloc(WORKS_THREADS, 8)
     p.meets = (calloc(LAYERS, 8) as long[])[0..LAYERS]
     k = 0
     while k < LAYERS {
@@ -600,6 +609,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
     p = state as *Physics
     if profiler.on() && g_prof_drive < 0 {
         g_prof_drive = profiler.section("physics: bodies and ragdolls driven")
+        g_prof_works = profiler.section("physics: step hooks' work")
         g_prof_world = profiler.section("physics: world step")
         g_prof_pulled = profiler.section("physics: bodies and ragdolls read back, contacts told")
     }
@@ -660,6 +670,8 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
         k = k + 1
     }
     clock = profiler.add(g_prof_drive, clock)
+    step_works(p, step)
+    clock = profiler.add(g_prof_works, clock)
     physics_world.step(p.world_id, step, sub_steps)
     if p.cache_static { refresh_static_scene(p) }
     clock = profiler.add(g_prof_world, clock)
@@ -701,6 +713,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
 
 // AE3D_PROFILE=1: the step's sections (ae3d.profiler), made once.
 var g_prof_drive = 0 - 1
+var g_prof_works = 0 - 1
 var g_prof_world = 0 - 1
 var g_prof_pulled = 0 - 1
 
@@ -711,10 +724,97 @@ var g_prof_pulled = 0 - 1
 physics_add_step_hook(p: *Physics, before: fn(ptr, float), after: fn(ptr, float), release: fn(ptr), state: @keep ptr) {
     hook = heap.new(StepHook)
     hook.before = before
+    hook.work = null
     hook.after = after
     hook.release = release
     hook.state = state
     list.add_raw(p.hooks, hook as ptr)
+}
+
+// The part of a hook's step that is its own, run beside the other hooks'
+// parts on ae3d.jobs (#1687): `work(state, step)` once a fixed step, after
+// every hook's `before` and before the world moves. The hook is the one
+// added with `state`; null takes its work away.
+//
+// It runs on any thread, in no order against the others', so it may write
+// only what is its hook's own: its state, and the force on a body no other
+// work touches, awake already. It may read the world, its queries included.
+// What wakes, adds or removes bodies, or times a profiler section, belongs
+// in `before`, on the main thread and in order. Kept to that, the step is
+// the same to the bit at any number of threads.
+physics_set_step_work(p: *Physics, state: ptr, work: fn(ptr, float)) {
+    count = list.size(p.hooks)
+    i = 0
+    while i < count {
+        hook = list.get_raw(p.hooks, i) as *StepHook
+        if hook.state == state { hook.work = work }
+        i = i + 1
+    }
+}
+
+// Every hook's work. Side by side only where that pays: waking the pool
+// costs some microseconds, and a car's state read on another core comes from
+// a colder cache, so a few light hooks are done sooner one after another.
+// What a work costs is kept from the steps before (WORK_EASE); it says how
+// the works are shared out, never what they give. One after another too
+// while a recording keeps the world's calls in their order.
+const WORKS_WORTH = 25000.0          // ns, the least all the works take before the pool is asked
+const WORKS_BLOCK = 5000.0          // ns, the least a thread is given at a time
+const WORK_EASE = 0.1
+
+step_works(p: *Physics, step: float) {
+    list.clear(p.works)
+    count = list.size(p.hooks)
+    i = 0
+    while i < count {
+        hook = list.get_raw(p.hooks, i) as *StepHook
+        if hook.work != null { list.add_raw(p.works, hook as ptr) }
+        i = i + 1
+    }
+    count = list.size(p.works)
+    if count == 0 { return }
+    p.work_step = step
+    if count == 1 || jobs.workers() == 0 || dynamics.recording_on(p.world_id.index1 - 1) {
+        works_run(p, 0, count)
+        return
+    }
+    spent = p.works_ns as long[]
+    if p.work_cost * (count as float) < WORKS_WORTH {
+        began = os.now_monotonic_ns()
+        works_run(p, 0, count)
+        spent[0] = os.now_monotonic_ns() - began
+    } else {
+        block = (WORKS_BLOCK / p.work_cost) as int + 1
+        jobs.parallel_for(works_block, count, block, p as ptr)
+    }
+    total = 0 as long
+    i = 0
+    while i < WORKS_THREADS {
+        total = total + spent[i]
+        spent[i] = 0
+        i = i + 1
+    }
+    cost = (total as float) / (count as float)
+    if p.work_cost > 0.0 { cost = p.work_cost + (cost - p.work_cost) * WORK_EASE }
+    p.work_cost = cost
+}
+
+const WORKS_THREADS = 64               // as many as the pool has at most
+works_block(start: int, end: int, worker: int, context: ptr) {
+    p = context as *Physics
+    began = os.now_monotonic_ns()
+    works_run(p, start, end)
+    spent = p.works_ns as long[]
+    spent[worker] = spent[worker] + os.now_monotonic_ns() - began
+}
+
+works_run(p: *Physics, start: int, end: int) {
+    i = start
+    while i < end {
+        hook = list.get_raw(p.works, i) as *StepHook
+        hook.work(hook.state, p.work_step)
+        i = i + 1
+    }
 }
 
 // The hook `state` was added with taken off, its release not called.
@@ -803,6 +903,8 @@ physics_free(p: *Physics) {
         heap.free(hook)
     }
     list.free(p.hooks)
+    list.free(p.works)
+    free(p.works_ns)
     // The height fields' own heights; their shapes go with their bodies below.
     while list.size(p.fields) > 0 {
         hf = list.get_raw(p.fields, 0) as *Heightfield
@@ -1753,6 +1855,8 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
     out.impulse = 0.0
     out.speed = 0.0
     out.centre = core.vec3(0.0, 0.0, 0.0)
+    out.material = 0 as long
+    out.material_index = 0
     weighted = core.vec3(0.0, 0.0, 0.0)
     data = dynamics.contact_get_data(t.contact)
     if data.manifold_count <= 0 || data.manifolds == null { return }
@@ -1765,6 +1869,7 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
     centre_a = dynamics.body_get_world_center(body_a)
     centre_b = dynamics.body_get_world_center(body_b)
     deepest = 0.0
+    triangle = 0
     found = false
     i = 0
     while i < data.manifold_count {
@@ -1790,14 +1895,30 @@ touch_collision(t: *Touch, from_b: bool, out: *Collision) {
                 found = true
                 out.point = at
                 out.normal = math.widen3(m.normal)
+                triangle = mp.triangle_index
             }
             k = k + 1
         }
         i = i + 1
     }
+    // The other side's surface there: with `flip` this side is the contact's
+    // b, so the other is its a.
+    theirs = data.shape_id_b
+    if flip { theirs = data.shape_id_a }
+    out.material = dynamics.shape_get_hit_material(theirs, 0, triangle).user_material_id
+    out.material_index = triangle_material_index(theirs, triangle)
     if flip { out.normal = core.v3_mul(out.normal, 0.0 - 1.0) }
     out.centre = out.point
     if out.impulse > 0.0 { out.centre = core.v3_mul(weighted, 1.0 / out.impulse) }
+}
+
+// Which of a mesh collider's materials triangle `triangle` has
+// (mesh_collider_of_models); 0 for any other shape.
+triangle_material_index(id: ShapeId, triangle: int) -> int {
+    if dynamics.shape_get_mesh_material_count(id) < 2 || dynamics.shape_get_type(id) != shape.SHAPE_MESH { return 0 }
+    md = dynamics.shape_get_mesh(id).data
+    if triangle < 0 || triangle >= md.triangle_count { return 0 }
+    return mesh.mesh_material_indices(md)[triangle]
 }
 
 // Both sides of a pair told one phase, each with the other; a side given as
@@ -1816,7 +1937,7 @@ tell_touch(p: *Physics, t: *Touch, phase: int, skip: *GameObject) {
         return
     }
     hit = Collision { other: second, point: core.vec3(0.0, 0.0, 0.0), normal: core.vec3(0.0, 0.0, 0.0), impulse: 0.0, speed: 0.0,
-                      centre: core.vec3(0.0, 0.0, 0.0) }
+                      centre: core.vec3(0.0, 0.0, 0.0), material: 0 as long, material_index: 0 }
     if phase != behaviour.CONTACT_EXIT { touch_collision(t, false, &hit) }
     if first != skip { behaviour.object_collide(first, phase, &hit) }
     hit.other = first
@@ -2690,6 +2811,135 @@ mesh_collider_of_model(o: *GameObject, m: SurfaceMaterial) -> ShapeId {
     model = behaviour.object_model(o)
     if model == null || model.mesh == null { return dynamics.null_shape_id() }
     return mesh_collider(o, mesh_of_mesh(model.mesh), m, model.scale)
+}
+
+// Several models as one collision mesh in object `o`'s frame, each triangle
+// marked with its model's place in `models` (the first `count` of it): each
+// model's own place, turn and scale applied, its parents' with them. A model
+// mirrored by its scale has its triangles turned to face out again. Vertices
+// models share are welded over all of them, so a wheel or a hull crosses
+// from one model's surface to the next with no seam between. An instanced
+// model gives the one copy its own transform places. Null where no model
+// has a triangle. The caller's until a collider is made from it
+// (mesh_collider_of_models).
+mesh_of_models(o: *GameObject, models: ptr[], count: int) -> *MeshData {
+    vertex_count = 0
+    index_count = 0
+    i = 0
+    while i < count {
+        m = models[i] as *Model
+        if m != null && m.mesh != null {
+            vertex_count = vertex_count + core.mesh_vertex_count(m.mesh)
+            index_count = index_count + core.mesh_index_count(m.mesh) / 3 * 3
+        }
+        i = i + 1
+    }
+    if o == null || vertex_count < 3 || index_count < 3 { return null }
+    vertices_block = calloc(vertex_count, sizeof(Vec3))
+    indices_block = calloc(index_count, 4)
+    marks_block = calloc(index_count / 3, 4)
+    vertices = vertices_block as Vec3[]
+    indices = indices_block as int[]
+    marks = marks_block as int[]
+    // The body stands where the object does, unscaled (rigidbody).
+    at = behaviour.object_world_position(o)
+    back = core.quat_conjugate(behaviour.object_world_rotation(o))
+    vertex = 0
+    index = 0
+    i = 0
+    while i < count {
+        m = models[i] as *Model
+        if m != null && m.mesh != null {
+            core.model_sync_transform(m)
+            mirrored = m.world_scale.x * m.world_scale.y * m.world_scale.z < 0.0
+            first = vertex
+            n = core.mesh_vertex_count(m.mesh)
+            k = 0
+            while k < n {
+                there = core.mat4_transform_point(m.model_matrix, core.mesh_position(m.mesh, k))
+                vertices[vertex] = core.quat_apply(back, core.v3_sub(there, at))
+                vertex = vertex + 1
+                k = k + 1
+            }
+            triangles = core.mesh_index_count(m.mesh) / 3
+            k = 0
+            while k < triangles {
+                b = core.mesh_index_at(m.mesh, k * 3 + 1)
+                c = core.mesh_index_at(m.mesh, k * 3 + 2)
+                marks[index / 3] = i
+                indices[index] = first + core.mesh_index_at(m.mesh, k * 3)
+                if mirrored {
+                    indices[index + 1] = first + c
+                    indices[index + 2] = first + b
+                } else {
+                    indices[index + 1] = first + b
+                    indices[index + 2] = first + c
+                }
+                index = index + 3
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    def = mesh.mesh_def()
+    def.vertices = vertices_block
+    def.indices = indices_block
+    def.material_indices = marks_block
+    def.vertex_count = vertex_count
+    def.triangle_count = index_count / 3
+    def.weld_vertices = true
+    def.weld_tolerance = 0.0001
+    md = mesh.create_mesh(&def, null, 0)
+    free(marks_block)
+    free(indices_block)
+    free(vertices_block)
+    return md
+}
+
+// The static world's several models as one collider on `o`, each surface its
+// own: models[i]'s triangles have materials[i], `count` of each
+// (mesh_of_models). Contacts, wheels and rays take the friction, the
+// restitution and the user_material_id of the triangle they meet, and a
+// Collision says which (material, material_index). A mesh a material each
+// instead, a circuit's surfaces each spanning all of it, keeps every moving
+// shape in a pair with every one of them all race: 19,465 standing pairs for
+// 24 cars of 101 hulls, none touching (#1709).
+//
+//     models = [road as ptr, kerbs as ptr, gravel as ptr]
+//     surfaces = [tarmac, painted, stones]
+//     physics.mesh_collider_of_models(circuit, models, surfaces, 3)
+//
+// The models are read once: moved or edited after, make the collider again.
+// The scene file keeps an object's collider as its own model's, so one made
+// of several is made again by the game that made it.
+mesh_collider_of_models(o: *GameObject, models: ptr[], materials: SurfaceMaterial[], count: int) -> ShapeId {
+    if count < 1 { return dynamics.null_shape_id() }
+    md = mesh_of_models(o, models, count)
+    if md == null { return dynamics.null_shape_id() }
+    rb = body_for_collider(o)
+    if rb == null {
+        mesh.destroy_mesh(md)
+        return dynamics.null_shape_id()
+    }
+    sdef = collider_def(rb, materials[0], dynamics.default_shape_def().density, false)
+    // aephysics keeps its own copy of the table.
+    sdef.materials = materials as ptr
+    sdef.material_count = count
+    note_collider(rb, COLLIDER_MESH, materials[0], 0.0)
+    return keep_collider(rb, dynamics.create_mesh_shape(rb.body_id, &sdef, md, math.vec3_one()), null, md as ptr)
+}
+
+// How many surfaces a collider has: its models' (mesh_collider_of_models), 1
+// for any other. And surface `i` of it, read and changed: a road gone wet,
+// its other surfaces as they were. A contact at rest is
+// kept as it is until its body moves, and takes the change then.
+collider_material_count(id: ShapeId) -> int {
+    if !dynamics.shape_is_valid(id) { return 0 }
+    return dynamics.shape_get_mesh_material_count(id)
+}
+collider_material(id: ShapeId, i: int) -> SurfaceMaterial { return dynamics.shape_get_mesh_surface_material(id, i) }
+collider_set_material(id: ShapeId, i: int, m: SurfaceMaterial) {
+    if dynamics.shape_is_valid(id) { dynamics.shape_set_mesh_material(id, m, i) }
 }
 
 // --- vehicles ------------------------------------------------------------------------------------------------
@@ -8102,11 +8352,51 @@ ragdoll_set_mass(r: *Ragdoll, kg: float) {
             }
             dynamics.body_apply_mass_from_shapes(body)
         }
+        if want > 0.0 && !ragdoll_has_ankles(r) && (i == human.BONE_CALF_L || i == human.BONE_CALF_R) {
+            calf_split(human.bone_at(&r.human, i), want, FOOT_SHARE / (SHANK_SHARE + FOOT_SHARE))
+        }
         i = i + 1
     }
     free(wants_block)
     free(ids_block)
 }
+
+// A calf body that carries its foot (no ankle bones) weighing `kg`, its
+// foot shape `foot_part` of it and its shin's shapes the rest, each part's
+// shapes scaled together so they keep their shapes. The split is de
+// Leva's (FOOT_SHARE of SHANK_SHARE + FOOT_SHARE, 24%), not whatever the
+// physics builds the calf with: scaled whole, the foot held 40% of the
+// calf on aephysics 535d0260 (41.8%) and 14.5% on #456's (Box3D's human), and the
+// mannequin was tuned on a foot 1.7 times a person's (#1677).
+calf_split(bone: *HumanBone, kg: float, foot_part: float) {
+    foot = bone.foot_shape_id
+    if !dynamics.shape_is_valid(foot) { return }
+    ids_block = calloc(8, sizeof(ShapeId))
+    ids = ids_block as ShapeId[]
+    n = dynamics.body_get_shapes(bone.body_id, ids, 8)
+    foot_now = dynamics.shape_compute_mass_data(foot).mass
+    shin_now = 0.0
+    k = 0
+    while k < n {
+        if !shape_same(ids[k], foot) { shin_now = shin_now + dynamics.shape_compute_mass_data(ids[k]).mass }
+        k = k + 1
+    }
+    if foot_now > 0.0 && shin_now > 0.0 {
+        foot_scale = kg * foot_part / foot_now
+        shin_scale = kg * (1.0 - foot_part) / shin_now
+        k = 0
+        while k < n {
+            scale = shin_scale
+            if shape_same(ids[k], foot) { scale = foot_scale }
+            dynamics.shape_set_density(ids[k], dynamics.shape_get_density(ids[k]) * scale, false)
+            k = k + 1
+        }
+        dynamics.body_apply_mass_from_shapes(bone.body_id)
+    }
+    free(ids_block)
+}
+
+shape_same(a: ShapeId, b: ShapeId) -> bool { return a.index1 == b.index1 && a.world0 == b.world0 && a.generation == b.generation }
 
 // From the lowest point of its bodies to the top of its head (the neck's
 // capsule carries it, or with a head body of its own the head's: #858),

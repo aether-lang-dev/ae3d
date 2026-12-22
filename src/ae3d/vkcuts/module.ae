@@ -9,7 +9,8 @@
 // and Unity's ray-traced shadows test masked materials the same way: an
 // any-hit, or a ray query's candidates, against the material's alpha.
 //
-// One storage buffer a frame slot (set 2, binding 5), of vec4s:
+// One storage buffer a frame in flight for the window and for each view
+// (ae3d.vkviewring; set 2, binding 5), of vec4s:
 //   - an entry for every custom index from 0 (the instance's, vkrays): its
 //     first triangle's vec4 and the surfaces' first vec4, then the bounce's
 //     material and normal offsets (zero when absent); -1 in x
@@ -21,26 +22,28 @@
 //   - and the covers (vktexture.cover_pack: a cutout texture's texels at or
 //     past its cutout, sixteen a float), each where its triangles say.
 // The surfaces and the covers are made once a mesh and once a texture, kept
-// on the host, and copied into a slot's buffer when it has not had them
+// on the host, and copied into a buffer when it has not had them
 // since they last grew; the entries are written every frame.
 
 import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkhost (HostBuffer)
 import ae3d.vktexture
+import ae3d.vkviewring
 import ae3d.geometry
 
 exports (
-    normals_new, normals_free, bounce, begin, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
+    normals_new, normals_free, bounce, begin, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
 )
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(p: ptr, value: int, n: long) -> ptr
 
-const FRAMES = 2
+const FRAMES = 2                       // vkviewring.FRAMES
 const VEC4_BYTES = 16
-const FIRST_ROOM = 64                  // entries a slot's buffer is first made for
+const FIRST_ROOM = 64                  // entries a buffer is first made for
 const COVER_SIZE_SCALE = 4096          // a cover's width times this plus its height, in a triangle's last float
 
 // The surfaces made: a mesh with its groups' textures (a key of the cut
@@ -72,9 +75,29 @@ var g_version = 0                    // bumped whenever the surfaces or covers g
 var g_entries: ptr = null            // int[g_entry_room]: each custom index's surface, -1 none
 var g_entry_count = 0
 var g_entry_room = 0
-var g_buffers: ptr = null            // *HostBuffer[FRAMES]
-var g_buffer_room: ptr = null        // int[FRAMES]: entries the slot's buffer has room for
-var g_buffer_version: ptr = null     // int[FRAMES]: the surfaces' version the slot's buffer holds
+
+// One buffer, and what its last frame left in it: how many entries it has
+// room for, the surfaces' version it holds, and the tables of normals, in
+// the order they were laid, each by its number and where it starts. A
+// view's own (ae3d.vkviewring), so what one holds is what the same camera's
+// last frame there laid.
+struct CutTable {
+    buffer: ptr                      // *HostBuffer
+    room: int
+    version: int
+    held: ptr                        // int[held_room * 2]: a table's number, its first vec4
+    held_count: int
+    held_room: int
+}
+
+var g_ring: ptr = null               // *ViewRing: which table a view writes
+var g_tables: ptr = null             // CutTable[g_table_room], by the ring's places
+var g_table_room = 0
+var g_place = 0 - 1                  // the table this frame writes, -1 before the first frame
+var g_laid: ptr = null               // *Normals[g_laid_room]: this frame's tables of normals, in order
+var g_laid_count = 0
+var g_laid_room = 0
+var g_numbered = 0                   // the tables of normals numbered so far
 
 // Four triangle normals per vec4. Octahedral encoding fits two 12-bit
 // coordinates in the exact integer range of an f32. The shape owns its
@@ -82,18 +105,13 @@ var g_buffer_version: ptr = null     // int[FRAMES]: the surfaces' version the s
 struct Normals {
     data: ptr
     words: int
+    number: int                      // its own, from 1: a freed table's is no other's
     batch: long
     offset: int
-    written0: long
-    written1: long
-    at0: int
-    at1: int
 }
 
 var g_batch: long = 0
 var g_words = 0
-var g_serial0: long = 0
-var g_serial1: long = 0
 
 normal_word(mesh: ptr, a: int, b: int, c: int) -> float {
     ax = geometry.mesh_pos_x(mesh, a)
@@ -134,6 +152,8 @@ normals_new(mesh: ptr, count: int) -> ptr {
     if !indexed && geometry.mesh_vertex_count(mesh) != count { return null }
     n = calloc(1, sizeof(Normals)) as *Normals
     if n == null { return null }
+    g_numbered = g_numbered + 1
+    n.number = g_numbered
     n.words = (count / 3 + 3) / 4
     n.data = calloc(n.words, VEC4_BYTES)
     if n.data == null {
@@ -204,12 +224,24 @@ bounce(index: int, normals: @keep ptr, red: float, green: float, blue: float, er
         n.batch = g_batch
         n.offset = g_words
         g_words = g_words + n.words
+        if g_laid_count == g_laid_room {
+            room = g_laid_room * 2
+            if room == 0 { room = 64 }
+            grown = calloc(room, 8)
+            if g_laid != null {
+                memcpy(grown, g_laid, (g_laid_room * 8) as long)
+                free(g_laid)
+            }
+            g_laid = grown
+            g_laid_room = room
+        }
+        (g_laid as ptr[])[0..g_laid_room][g_laid_count] = normals
+        g_laid_count = g_laid_count + 1
     }
 }
 
-// A slot can keep the normals when it last saw this same mesh at this
-// offset. An intervening frame, resized buffer or reordered mesh invalidates it.
-write_bounce(frame: int, target: ptr, index: int, base: int, serial: long) {
+// Entry `index`'s material, and where its normals start.
+write_bounce(target: ptr, index: int, base: int) {
     if index >= g_bounce_room { return }
     item = (g_bounces + index * sizeof(Bounce)) as *Bounce
     if item.normals == null { return }
@@ -227,25 +259,64 @@ write_bounce(frame: int, target: ptr, index: int, base: int, serial: long) {
     out[address * 4 + 4] = item.er as f32
     out[address * 4 + 5] = item.eg as f32
     out[address * 4 + 6] = item.eb as f32
-    last = n.written0
-    at = n.at0
-    if frame == 1 {
-        last = n.written1
-        at = n.at1
-    }
-    if at != first || last < serial - 1 {
-        memcpy(target + first * VEC4_BYTES, n.data, (n.words * VEC4_BYTES) as long)
-    }
-    if frame == 0 {
-        n.written0 = serial
-        n.at0 = first
-    } else {
-        n.written1 = serial
-        n.at1 = first
-    }
 }
 
-begin() {
+// This frame's tables of normals into `table`, from vec4 `first`. One that
+// the last frame here laid in the same turn and the same place is there
+// still: a frame's tables never overlap, so what that frame laid is whole
+// but for what this one has laid over it, which never reaches a place the
+// two share.
+write_normals(table: *CutTable, target: ptr, first: int) {
+    if g_laid_count > table.held_room {
+        room = 64
+        while room < g_laid_count { room = room * 2 }
+        grown = calloc(room * 2, 4)
+        if table.held != null {
+            memcpy(grown, table.held, (table.held_count * 8) as long)
+            free(table.held)
+        }
+        table.held = grown
+        table.held_room = room
+    }
+    held = table.held as int[]
+    i = 0
+    while i < g_laid_count {
+        n = (g_laid as ptr[])[0..g_laid_count][i] as *Normals
+        at = first + n.offset
+        if i >= table.held_count || held[i * 2] != n.number || held[i * 2 + 1] != at {
+            memcpy(target + at * VEC4_BYTES, n.data, (n.words * VEC4_BYTES) as long)
+            held[i * 2] = n.number
+            held[i * 2 + 1] = at
+        }
+        i = i + 1
+    }
+    table.held_count = g_laid_count
+}
+
+table_at(place: int) -> *CutTable { return (g_tables + place * sizeof(CutTable)) as *CutTable }
+
+// The table of view `view`'s frame `serial` begins (0 for the window's):
+// nothing in it yet.
+begin(view: int, serial: long) {
+    if g_ring == null { g_ring = vkviewring.ring_new() as ptr }
+    ring = g_ring as *ViewRing
+    g_place = vkviewring.ring_take(ring, view, serial)
+    places = vkviewring.ring_places(ring)
+    if places > g_table_room {
+        grown = calloc(places, sizeof(CutTable))
+        if g_tables != null {
+            memcpy(grown, g_tables, (g_table_room * sizeof(CutTable)) as long)
+            free(g_tables)
+        }
+        g_tables = grown
+        g_table_room = places
+    }
+    clear()
+}
+
+// This frame's entries dropped: nothing in it.
+clear() {
+    g_laid_count = 0
     g_entry_count = 0
     g_batch = g_batch + 1
     g_words = 0
@@ -417,44 +488,33 @@ static_grow(count: int) -> int {
     return at
 }
 
-// This frame's entries, and the surfaces where the slot's buffer has not
-// had them since they grew, into the slot's buffer: remade bigger when it
+// This frame's entries, and the surfaces where its buffer has not had them
+// since they grew, into its buffer: remade bigger when it
 // has not the room. Before the frame's sets name it (vkframe's
-// frame_sets_now); its fence passed, so nothing reads the slot's buffer.
+// frame_sets_now); its fence passed, so nothing reads it.
 upload() -> bool {
-    frame = vkhost.frame_slot()
-    if frame < 0 || frame >= FRAMES { return false }
-    if g_buffers == null {
-        g_buffers = calloc(FRAMES, 8)
-        g_buffer_room = calloc(FRAMES, 4)
-        g_buffer_version = calloc(FRAMES, 4)
-    }
-    buffers = (g_buffers as ptr[])[0..FRAMES]
-    rooms = (g_buffer_room as int[])[0..FRAMES]
-    versions = (g_buffer_version as int[])[0..FRAMES]
+    if g_place < 0 { return false }
+    table = table_at(g_place)
     room = FIRST_ROOM
     while room < g_entry_count { room = room * 2 }
-    have = buffers[frame] as *HostBuffer
+    have = table.buffer as *HostBuffer
     base = room + g_static_count
     extra = 0
     if g_words > 0 { extra = g_entry_count * 2 + g_words }
     // Keep addresses exact and stay within the portable 128 MiB range.
     if base + extra > 8388608 { return false }
     need = (base + extra) * VEC4_BYTES
-    serial = g_serial0 + 1
-    if frame == 1 { serial = g_serial1 + 1 }
-    if have == null || have.bytes < need || rooms[frame] != room {
-        serial = serial + 1
+    if have == null || have.bytes < need || table.room != room {
         size = need
         if have != null && have.bytes > size { size = have.bytes }
         if have != null { vkhost.host_buffer_free(have) }
         have = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
-        buffers[frame] = have as ptr
+        table.buffer = have as ptr
+        table.held_count = 0
         if have == null { return false }
-        rooms[frame] = room
-        versions[frame] = 0 - 1
+        table.room = room
+        table.version = 0 - 1
     }
-    if frame == 0 { g_serial0 = serial } else { g_serial1 = serial }
     out = have.mapped as f32[]
     e = g_entries as int[]
     i = 0
@@ -469,30 +529,50 @@ upload() -> bool {
         out[i * 4 + 1] = room as f32
         out[i * 4 + 2] = 0.0 as f32
         out[i * 4 + 3] = 0.0 as f32
-        if i < g_entry_count && extra > 0 { write_bounce(frame, have.mapped, i, base, serial) }
+        if i < g_entry_count && extra > 0 { write_bounce(have.mapped, i, base) }
         i = i + 1
     }
-    if versions[frame] != g_version && g_static_count > 0 {
+    write_normals(table, have.mapped, base + g_entry_count * 2)
+    if table.version != g_version && g_static_count > 0 {
         memcpy(have.mapped + room * VEC4_BYTES, g_static, (g_static_count * VEC4_BYTES) as long)
     }
-    versions[frame] = g_version
+    table.version = g_version
     return true
 }
 
-// Slot `frame`'s buffer and its size, for the world set's binding 5; null
+// The frame's buffer and its size, for the world set's binding 5; null
 // before the first upload.
-buffer(frame: int) -> ptr {
-    if g_buffers == null || frame < 0 || frame >= FRAMES { return null }
-    b = (g_buffers as ptr[])[0..FRAMES][frame] as *HostBuffer
+buffer() -> ptr {
+    if g_place < 0 { return null }
+    b = table_at(g_place).buffer as *HostBuffer
     if b == null { return null }
     return b.buffer
 }
 
-bytes(frame: int) -> int {
-    if g_buffers == null || frame < 0 || frame >= FRAMES { return 0 }
-    b = (g_buffers as ptr[])[0..FRAMES][frame] as *HostBuffer
+bytes() -> int {
+    if g_place < 0 { return 0 }
+    b = table_at(g_place).buffer as *HostBuffer
     if b == null { return 0 }
     return b.bytes
+}
+
+free_table(place: int) {
+    t = table_at(place)
+    if t.buffer != null { vkhost.host_buffer_free(t.buffer as *HostBuffer) }
+    if t.held != null { free(t.held) }
+    memset(t as ptr, 0, sizeof(CutTable) as long)
+}
+
+// View `view` is gone: its tables freed, the device idle.
+view_forget(view: int) {
+    if g_ring == null { return }
+    first = vkviewring.ring_drop(g_ring as *ViewRing, view)
+    if first < 0 { return }
+    k = 0
+    while k < FRAMES {
+        free_table(first + k)
+        k = k + 1
+    }
 }
 
 // The vec4s of surfaces and covers made, and this frame's entries: what a
@@ -505,18 +585,21 @@ reset() {
     if g_bounces != null { free(g_bounces) }
     g_bounces = null
     g_bounce_room = 0
-    if g_buffers != null {
-        buffers = (g_buffers as ptr[])[0..FRAMES]
-        for f in 0..buffers.len {
-            vkhost.host_buffer_free(buffers[f] as *HostBuffer)
-        }
-        free(g_buffers)
-        free(g_buffer_room)
-        free(g_buffer_version)
-        g_buffers = null
-        g_buffer_room = null
-        g_buffer_version = null
+    i = 0
+    while i < g_table_room {
+        free_table(i)
+        i = i + 1
     }
+    if g_tables != null { free(g_tables) }
+    g_tables = null
+    g_table_room = 0
+    g_place = 0 - 1
+    vkviewring.ring_free(g_ring as *ViewRing)
+    g_ring = null
+    if g_laid != null { free(g_laid) }
+    g_laid = null
+    g_laid_count = 0
+    g_laid_room = 0
     if g_surfaces != null { free(g_surfaces) }
     if g_covers != null { free(g_covers) }
     if g_static != null { free(g_static) }

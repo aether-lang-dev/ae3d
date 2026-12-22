@@ -319,6 +319,47 @@ In code, call `profiler.watch_peak(id, budget_ns)` before measuring. Read
 the profiler. Resetting the measurements keeps the watch and clears the
 snapshot. Use `watch_peak(-1, 0)` to disable it.
 
+### Was it timed on a slow core?
+
+On a processor with fast and slow cores, Windows 11 moves a program whose
+window is hidden or covered to the slow ones after a while with no keyboard or
+mouse input. A frame timed there says nothing of the machine's speed. The
+engine asks Windows for its full speed as it starts (`ae3d.power`, #1699);
+`AE3D_POWER=system` leaves the choice to Windows. A program that starts no
+engine calls `power.full_speed(true)` itself.
+
+On such a processor the report says how many of the measured frames ended with
+the main thread on a slow core, and `profiler.slow_frames()` reads it:
+
+```
+profile slow core: frames=0 of 1200
+```
+
+### What do the slowest frames have in common?
+
+A 1 percent low is many frames, and each section's own `worst` falls in a
+different one. `AE3D_PROFILE_WORST=n` keeps the `n` slowest frames whole
+(up to 256), by the section `AE3D_PROFILE_PEAK` names or by the whole loop
+where it names none, and says them slowest first (#1695):
+
+```sh
+AE3D_PROFILE=1 AE3D_PROFILE_WORST=20 ./build/plaza_showcase
+```
+
+Each frame begins with a `slow <rank> frame=<number>` line. Its sections
+follow, those furthest over their own mean first, each with its time in
+that frame, its mean, the difference and its calls. A section is named where
+it took 50 microseconds or more, or where most frames do not run it at all.
+
+Four sections time what most frames do not do, so a slow frame says whether
+it was one of these: `vulkan: pipelines made`, `vulkan: memory made`,
+`vulkan: ray structures made` and `vulkan: device waits` (the whole device
+waited on, as when a target is resized).
+
+In code, `profiler.keep_slowest(count)` keeps them, `slowest()` says how
+many are kept, and `slowest_frame(rank)`, `slowest_ns(rank, id)` and
+`slowest_calls(rank, id)` read them, rank 0 the slowest.
+
 ### Replaying Plaza
 
 To watch the Plaza street scene, run `AE3D_PLAZA=1 ./build/plaza_showcase`.
@@ -646,6 +687,14 @@ now, like a model's own stream, and the scene's CPU time is a tenth of a
 millisecond. A number in the CPU column that is not near zero is that
 kind of thing: the engine's CPU work in a frame is small, so what shows
 up there is a wait.
+
+Models are put in their merged draws by a table keyed on their mesh (#1648):
+a model's material is compared only with the draws of its own mesh, not with
+every draw made so far. The camera's gather, each view's, the shadows' and the
+lamps' all use it. 2,880 cubes in 720 groups, with shadows, 192 by 144: a frame's
+render call takes 1.36 ms against 2.65 ms by the walk (RTX 4070 Ti,
+i7-13700K, the median of 300 frames in three rounds), the same 960 draws and
+the same picture.
 
 ### Still things cost a frame nothing to record
 

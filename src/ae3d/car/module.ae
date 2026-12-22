@@ -105,11 +105,12 @@ import aephysics.dynamics
 import ae3d.core
 import ae3d.behaviour
 import ae3d.engine
+import ae3d.jobs
 import ae3d.physics
 import ae3d.vehicle
 import ae3d.vehicle (Vehicle, VehicleSpec, WheelReading)
 import ae3d.audio
-import ae3d.audio (AudioSource)
+import ae3d.audio (AudioSource, Audio)
 import ae3d.dsp
 import ae3d.particles
 import ae3d.particles (Emitter)
@@ -120,7 +121,7 @@ import ae3d.enginevoice
 import ae3d.enginevoice (Voice, Bank, Blend)
 
 exports (Car, attach, car_free, vehicle_of, object_of, set_wheel, set_wheel_still_spin, wheel_still_spin, set_wheel_strength, wheel_strength, set_wheel_stiffness, wheel_stiffness, LINK_STIFFNESS, set_contact_time, contact_time, CONTACT_TIME, set_stop_stiffness, stop_stiffness, on_wheel_off, wheels_torn, tear_wheel, wheel_link_load, WHEEL_MASS, marks, marks_laid, smoke, spray, sound, sound_recorded, sound_load, voice_revs, engine_sound_of,
-         sound_outlet, sound_outlet_bank, sound_blended, sound_outlet_blend, sound_generated, sound_outlet_generated, sound_outlet_place, sound_outlets, outlet_sound_of, OUTLETS,
+         sound_outlet, sound_outlet_bank, sound_blended, sound_outlet_blend, sound_generated, sound_outlet_generated, sound_outlet_place, set_voice_user, voice_user, chunk_listener, chunk_seconds, chunk_gear, chunk_throttle, chunk_user, VOICE_USER, sound_outlets, outlet_sound_of, OUTLETS,
          set_voice_budget, voice_budget, voices_made, voices_virtual, outlet_made, VOICE_BUDGET, AUDIBLE_FLOOR, VIRTUAL_HOLD,
          sound_bank, sound_event, engine_events, sound_levels, squeal_heard, wind_heard, squeal_wave, wind_wave, surface_sound, surface_heard, surface_source, gravel_wave, grass_wave, kerb_wave, SURFACE_SOUNDS, SURFACE_LAW, SHIFT, LIMITER, BACKFIRE,
          feel, set_zone, ZONE_ENGINE, ZONE_RADIATOR, ZONE_FRONT_WING, ZONE_REAR_WING,
@@ -279,6 +280,10 @@ const LINK_STIFFNESS = 1.4e8
 // A game sets its own (set_contact_time, 0: rigid, at once).
 const CONTACT_TIME = 0.1
 
+// The game's own values a generated voice's chunk is made with
+// (set_voice_user, chunk_user), taken at the step as its revs are.
+const VOICE_USER = 4
+
 // A wheel's tyre across, a share of its radius, for its cylinder where its
 // object has no mesh: a 13 in formula front's 0.28 m on 0.33 m.
 const TYRE_WIDTH = 0.85
@@ -315,6 +320,16 @@ struct Outlet {
     made_by: fn(ptr, float, float, ptr, int)
     made_state: ptr
     load_made: float                 // the load its last chunk was made at
+    // What its car's voice job makes of it this step (voice_plan): `chunks`
+    // chunks, chunk i at share (i + 1) / `div` of the way from the `from`
+    // revs and load to the `to`, the first faded by `fade` (chunk_fade).
+    job_chunks: int
+    job_div: int
+    job_from_rpm: float
+    job_to_rpm: float
+    job_from_load: float
+    job_to_load: float
+    job_fade: int
 }
 
 // A ground heard under the wheels (surface_sound): its user material, its
@@ -353,6 +368,29 @@ struct Car {
     surfaces: ptr                    // *SurfaceSound[SURFACE_SOUNDS] (surface_sound), null for none
     surface_count: int
     cylinders: int
+    // Its generated voices' chunks, made on a worker (#1569): the job's
+    // handle while one is out (voice_busy), whether this step planned any,
+    // and the sound its join is on (voice_audio, null before the first).
+    voice_job: int
+    voice_busy: bool
+    voice_planned: bool
+    voice_audio: ptr
+    // What a generated voice's chunk is heard with besides its revs and
+    // load (chunk_listener and the rest), taken at the step for the worker:
+    // the car's sound clock, the listener in the chassis's frame at the last
+    // step and this one, the gear and the pedal, the game's own values
+    // (set_voice_user: VOICE_USER as set, then as taken), and the chunk
+    // being made's place between the two steps.
+    sound_seconds: float
+    take_seconds_from: float
+    take_seconds_to: float
+    take_heard_from: Vec3
+    take_heard_to: Vec3
+    take_heard_known: bool
+    take_gear: int
+    take_throttle: float
+    voice_user: ptr                  // float[VOICE_USER * 2], or null before set_voice_user
+    chunk_share: float
     // Crashes: the crumple listened to, and each zone's centre in the
     // chassis's frame and reach (m, 0 for none).
     crumple: ptr                     // *Crumple
@@ -424,6 +462,7 @@ attach(o: *GameObject, spec: *VehicleSpec, mass: float, inertia: Vec3) -> *Car {
     c.contact_time = CONTACT_TIME
     c.wheels = calloc(WHEELS, 8)
     physics.physics_add_step_hook(p, before_step, after_step, released, c as ptr)
+    physics.physics_set_step_work(p, c as ptr, drive)
     return c
 }
 
@@ -487,6 +526,16 @@ before_step(state: ptr, step: float) {
     c.went_v = physics.rigidbody_velocity(rb)
     c.went_w = physics.rigidbody_angular_velocity(rb)
     c.step_s = step
+    // Its forces come on a worker (drive), which may not wake a body.
+    body = physics.rigidbody_body(rb)
+    if dynamics.body_is_enabled(body) && !dynamics.body_is_awake(body) { dynamics.body_set_awake(body, true) }
+}
+
+// The car's own step, beside the other cars' on ae3d.jobs (#1687): it reads
+// the world under its wheels, and writes its own state and the force on its
+// own chassis.
+drive(state: ptr, step: float) {
+    c = state as *Car
     vehicle.step(c.car as *Vehicle, step)
 }
 
@@ -1458,9 +1507,15 @@ sound_outlet_bank(c: *Car, bank: *Bank, local: Vec3) -> int {
 // loops by jumping within it, and each jump is a click (4 in 3 s at a
 // steady 10000 rpm, #1512). `level` is the sound's own level (rms) at full
 // load, which the engine's level is brought from as a recording's is. Made
-// on the game's thread as each step asks, VOICE_CHUNK samples a call, kept
-// ahead of the mixer as a voice is; through the voice budget as any
-// outlet (a virtual one is not asked). As FMOD's programmer sounds,
+// on a worker (ae3d.jobs' background lane, #1569) as each step asks,
+// VOICE_CHUNK samples a call, kept ahead of the mixer as a voice is: the
+// step plans each chunk's revs and load and the frame goes on while the
+// voices are made, collected before the sound is mixed. `made` is called
+// off the game's thread, with `state` and the chunk's revs and load: it
+// may touch its own state and nothing the game changes meanwhile, and
+// reads what else it is heard with from the car (chunk_listener and the
+// rest). Through the voice budget as any outlet (a virtual one is not
+// asked). As FMOD's programmer sounds,
 // Wwise's source plug-ins and Unreal's procedural sound waves. `state`
 // stays the caller's. As sound_recorded, the first outlet's; false
 // without ae3d.audio, with a level under 0 or a rate under 1000.
@@ -1472,6 +1527,7 @@ sound_generated(c: *Car, cylinders: int, made: fn(ptr, float, float, ptr, int), 
     t.off = null
     t.bank = null
     outlet_generated(t, made, state, level)
+    voice_hook(c)
     rescale(c)
     sound_step(c)
     return true
@@ -1484,6 +1540,7 @@ sound_outlet_generated(c: *Car, made: fn(ptr, float, float, ptr, int), state: @k
     k = more_outlet(c, local)
     if k < 0 { return k }
     outlet_generated(outlet_at(c, k), made, state, level)
+    voice_hook(c)
     rescale(c)
     return k
 }
@@ -1520,6 +1577,7 @@ outlet_at(c: *Car, k: int) -> *Outlet { return (c.outlets as ptr[])[k] as *Outle
 first_outlet(c: *Car, cylinders: int, rate: int) -> bool {
     o = c.object as *GameObject
     if audio.of(engine.of(o)) == null { return false }
+    voice_join(c as ptr)
     if c.engine_sound == null {
         if !sound(c, cylinders) { return false }
     }
@@ -1548,6 +1606,7 @@ first_outlet(c: *Car, cylinders: int, rate: int) -> bool {
 // A further outlet at `local`: its index, or -1.
 more_outlet(c: *Car, local: Vec3) -> int {
     if c.outlet_count < 1 || c.outlet_count >= OUTLETS { return 0 - 1 }
+    voice_join(c as ptr)
     k = c.outlet_count
     t = outlet_new(c, local)
     // Started where the first is, so the outlets keep together.
@@ -1719,6 +1778,7 @@ chunk_fade(out: ptr, way: int) {
 
 // The last outlet taken away, its stream with it.
 drop_outlet(c: *Car) {
+    voice_join(c as ptr)
     k = c.outlet_count - 1
     t = outlet_at(c, k)
     if t.source != null { audio.remove(t.source as *AudioSource) }
@@ -1932,25 +1992,19 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
     if t.rpm <= 0.0 { t.rpm = rpm }
     from_rpm = t.rpm
     from_load = t.load_made
+    if t.generated {
+        voice_plan(c, t, chunks, from_rpm, rpm, from_load, throttle)
+        return
+    }
     rounds = 0
     while rounds < chunks {
         off = null
         share = ((rounds + 1) as float) / (chunks as float)
         rpm_now = from_rpm + (rpm - from_rpm) * share
-        if t.generated {
-            // The game's own sound, at this chunk's revs and load.
-            load_now = from_load + (throttle - from_load) * share
-            t.made_by(t.made_state, rpm_now, load_now, t.out, VOICE_CHUNK)
-            t.load_made = load_now
-            t.load_heard = load_now
-        } else {
-            enginevoice_chunk(t, rpm_now)
-            off = outlet_off(t)
-        }
-        if !t.generated {
-            ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
-            t.load_heard = enginevoice.load_mix(t.made, off, t.out, VOICE_CHUNK, t.load_heard, throttle, ease, OFF_LEVEL)
-        }
+        enginevoice_chunk(t, rpm_now)
+        off = outlet_off(t)
+        ease = 1.0 / (LOAD_SECONDS * c.voice_rate as float)
+        t.load_heard = enginevoice.load_mix(t.made, off, t.out, VOICE_CHUNK, t.load_heard, throttle, ease, OFF_LEVEL)
         t.rpm = rpm_now
         t.owed = t.owed - VOICE_CHUNK as float
         going = t.fade < 0
@@ -1969,20 +2023,183 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
     }
     // Going and owed no chunk this step: one made to fade out on, as it goes.
     if t.fade < 0 && t.made_now {
-        if t.generated {
-            t.made_by(t.made_state, rpm, throttle, t.out, VOICE_CHUNK)
-            t.load_made = throttle
-            t.load_heard = throttle
-        } else {
-            enginevoice_chunk(t, rpm)
-            t.load_heard = enginevoice.load_mix(t.made, outlet_off(t), t.out, VOICE_CHUNK, t.load_heard, throttle, 1.0 / (LOAD_SECONDS * c.voice_rate as float), OFF_LEVEL)
-        }
+        enginevoice_chunk(t, rpm)
+        t.load_heard = enginevoice.load_mix(t.made, outlet_off(t), t.out, VOICE_CHUNK, t.load_heard, throttle, 1.0 / (LOAD_SECONDS * c.voice_rate as float), OFF_LEVEL)
         chunk_fade(t.out, 0 - 1)
         audio.stream_push(s, t.out, VOICE_CHUNK)
         t.fade = 0
         t.made_now = false
         t.owed = 0.0
     }
+}
+
+// A generated voice's step planned (#1569): what voice_feed's loop made
+// here before, decided here and made on a worker (voice_make). The chunks
+// owed, each at its share of the revs and load from the last step's to
+// this one's, the first faded in or out; a voice going makes one chunk,
+// faded out, and is virtual after it. What the voice will be once they are
+// made (its revs, load and fade) is set now, so the step's choices never
+// wait on the worker and come out the same however it runs.
+voice_plan(c: *Car, t: *Outlet, chunks: int, from_rpm: float, rpm: float, from_load: float, throttle: float) {
+    n = chunks
+    div = chunks
+    fade = t.fade
+    going = fade < 0
+    keep_rpm = false
+    if going {
+        if n > 0 {
+            n = 1
+        } else {
+            // Owed no chunk this step: one made to fade out on, at its revs and load now.
+            n = 1
+            div = 1
+            from_rpm = rpm
+            from_load = throttle
+            keep_rpm = true
+        }
+    }
+    t.job_chunks = n
+    t.job_div = div
+    t.job_from_rpm = from_rpm
+    t.job_to_rpm = rpm
+    t.job_from_load = from_load
+    t.job_to_load = throttle
+    t.job_fade = fade
+    if n > 0 {
+        last = (n as float) / (div as float)
+        if !keep_rpm { t.rpm = from_rpm + (rpm - from_rpm) * last }
+        t.load_made = from_load + (throttle - from_load) * last
+        t.load_heard = t.load_made
+        t.fade = 0
+        c.voice_planned = true
+    }
+    if going {
+        t.made_now = false
+        t.owed = 0.0
+    } else {
+        t.owed = t.owed - (n * VOICE_CHUNK) as float
+    }
+}
+
+// The car's generated voices' planned chunks made and queued (voice_plan):
+// the game's own sound (made_by) called here, on a worker, with its own
+// state and the revs and load the chunk is heard at, and nothing of the
+// step's. A stream fills only from here while its job is out.
+voice_make(state: ptr) {
+    c = state as *Car
+    k = 0
+    while k < c.outlet_count {
+        t = outlet_at(c, k)
+        if t.generated && t.job_chunks > 0 {
+            s = t.source as *AudioSource
+            i = 0
+            while i < t.job_chunks {
+                share = ((i + 1) as float) / (t.job_div as float)
+                c.chunk_share = share
+                rpm_now = t.job_from_rpm + (t.job_to_rpm - t.job_from_rpm) * share
+                load_now = t.job_from_load + (t.job_to_load - t.job_from_load) * share
+                t.made_by(t.made_state, rpm_now, load_now, t.out, VOICE_CHUNK)
+                if i == 0 && t.job_fade != 0 { chunk_fade(t.out, t.job_fade) }
+                if audio.stream_push(s, t.out, VOICE_CHUNK) < VOICE_CHUNK { i = t.job_chunks }
+                i = i + 1
+            }
+            t.job_chunks = 0
+        }
+        k = k + 1
+    }
+}
+
+// What the step gives a generated voice's chunks besides revs and load
+// (#1569), once the last job is in: the car's sound clock moved on by the
+// step, the listener (`at`, the world) in the chassis's frame, the gear,
+// the pedal and the game's values (set_voice_user). A chunk reads them
+// (chunk_listener and the rest) at its own share of the way from the last
+// step's: its made_by, on the worker, reads these and nothing the game
+// changes meanwhile.
+voice_take(c: *Car, at: Vec3, dt: float) {
+    o = c.object as *GameObject
+    heard = core.quat_apply(core.quat_conjugate(behaviour.object_world_rotation(o)), core.v3_sub(at, behaviour.object_world_position(o)))
+    c.take_heard_from = c.take_heard_to
+    if !c.take_heard_known { c.take_heard_from = heard }
+    c.take_heard_to = heard
+    c.take_heard_known = true
+    c.take_seconds_from = c.sound_seconds
+    c.sound_seconds = c.sound_seconds + dt
+    c.take_seconds_to = c.sound_seconds
+    v = c.car as *Vehicle
+    c.take_gear = vehicle.gear(v)
+    c.take_throttle = v.throttle
+    if c.voice_user != null {
+        user = c.voice_user as float[]
+        i = 0
+        while i < VOICE_USER {
+            user[VOICE_USER + i] = user[i]
+            i = i + 1
+        }
+    }
+    c.chunk_share = 1.0
+}
+
+// A value of the game's own (`i` of VOICE_USER) its generated voices'
+// chunks are made with (chunk_user): the place of a listener it keeps
+// itself, a surface, a damage state. Taken at the next step, as the revs
+// are; set from the game's thread between steps. Out of range, nothing.
+set_voice_user(c: *Car, i: int, value: float) {
+    if i < 0 || i >= VOICE_USER { return }
+    if c.voice_user == null { c.voice_user = calloc(VOICE_USER * 2, 8) }
+    (c.voice_user as float[])[i] = value
+}
+
+// The game's value `i` as last set (0 before any, or out of range).
+voice_user(c: *Car, i: int) -> float {
+    if c.voice_user == null || i < 0 || i >= VOICE_USER { return 0.0 }
+    return (c.voice_user as float[])[i]
+}
+
+// For a generated voice's made_by, on the worker (#1569): what the chunk
+// being made is heard with. The listener in the chassis's own frame (m,
+// from its origin, along its own axes), at the chunk's share of the way
+// from the last step's place to this one's: each outlet's delay and level
+// from where the listener is against it.
+chunk_listener(c: *Car) -> Vec3 {
+    f = c.take_heard_from
+    t = c.take_heard_to
+    u = c.chunk_share
+    return core.vec3(f.x + (t.x - f.x) * u, f.y + (t.y - f.y) * u, f.z + (t.z - f.z) * u)
+}
+
+// The car's sound clock at the chunk (s): its steps' time summed, at the
+// chunk's share of the way through the step.
+chunk_seconds(c: *Car) -> float {
+    return c.take_seconds_from + (c.take_seconds_to - c.take_seconds_from) * c.chunk_share
+}
+
+// The gear and the pedal (0 to 1) as the step left them.
+chunk_gear(c: *Car) -> int { return c.take_gear }
+chunk_throttle(c: *Car) -> float { return c.take_throttle }
+
+// The game's value `i` (set_voice_user) as the step took it.
+chunk_user(c: *Car, i: int) -> float {
+    if c.voice_user == null || i < 0 || i >= VOICE_USER { return 0.0 }
+    return (c.voice_user as float[])[VOICE_USER + i]
+}
+
+// The car's voice job waited for (audio's joins call it each frame, and the
+// car before each step and before its voices change): its chunks queued.
+voice_join(state: ptr) {
+    c = state as *Car
+    if !c.voice_busy { return }
+    jobs.wait(c.voice_job)
+    c.voice_busy = false
+}
+
+// The car's join on its sound, once it has a generated voice.
+voice_hook(c: *Car) {
+    if c.voice_audio != null { return }
+    a = audio.of(engine.of(c.object as *GameObject))
+    if a == null { return }
+    audio.add_join(a, voice_join, c as ptr)
+    c.voice_audio = a as ptr
 }
 
 // Outlet `t`'s on and off voices made one chunk at `rpm` (into made and
@@ -2087,6 +2304,11 @@ sound_step(c: *Car, dt: float = 0.0) {
         // fixed step 0.70 to 0.79 ms with no device and 0.29 to 0.35 with
         // one (Paddock's hidden measuring runs, #1358).
         silent = !audio.sounding(a)
+        // The last step's chunks in their streams before this one reads
+        // how much they hold (one feeder a stream at a time).
+        voice_join(c as ptr)
+        c.voice_planned = false
+        voice_take(c, at, dt)
         while k < c.outlet_count {
             t = outlet_at(c, k)
             src = t.source as *AudioSource
@@ -2101,6 +2323,13 @@ sound_step(c: *Car, dt: float = 0.0) {
             voice_feed(c, t, vehicle.rpm(v), load, dt)
             audio.set_volume(src, volume)
             k = k + 1
+        }
+        // The generated voices' chunks made on a worker while the frame
+        // goes on; here, when the lane takes none.
+        if c.voice_planned {
+            c.voice_job = jobs.submit(voice_make, c as ptr)
+            c.voice_busy = c.voice_job >= 0
+            if c.voice_job == 0 - 1 { voice_make(c as ptr) }
         }
     } else {
         // The loop's firing order sits at the base, its half orders below it.
@@ -2500,6 +2729,12 @@ car_free(c: *Car) {
 // the world's model; its smoke and sounds go with it.
 released(state: ptr) {
     c = state as *Car
+    // Its voices' last job done, and their join gone with them.
+    voice_join(c as ptr)
+    if c.voice_audio != null {
+        audio.remove_join(c.voice_audio as *Audio, c as ptr)
+        c.voice_audio = null
+    }
     if c.smoke != null {
         k = 0
         while k < WHEELS {
@@ -2543,6 +2778,7 @@ released(state: ptr) {
         free(c.reaches)
     }
     if c.event_counts != null { free(c.event_counts) }
+    if c.voice_user != null { free(c.voice_user) }
     if c.mark_from != null { free(c.mark_from) }
     if c.marking != null { free(c.marking) }
     if c.mark_share != null { free(c.mark_share) }
