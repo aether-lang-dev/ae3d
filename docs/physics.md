@@ -154,7 +154,8 @@ component.set_triggers(kind, picked_up, null, null)       // fn(ptr, *GameObject
   (`ae3d.crumple`).
 - `hit.material`: the `user_material_id` of the other's surface at `point`, on
   a collider of several models its triangle's; `hit.material_index`: which of
-  that collider's surfaces it is.
+  that collider's surfaces it is. A `StaticRayHit` (`ray_static_hit`,
+  `ray_static_ground`) and a crash's `Crush` carry both too.
 
 An exit says only `other`: they no longer touch.
 
@@ -652,6 +653,19 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
   acceleration is 1.91 m/s² rms against 2.04 from a pitch-plane car (heave,
   pitch and two unsprung masses) integrated beside it; a restored car steps
   on to the bit. Without it, `test_vehicle` reads the same to the digit.
+- **The ground it stands on** (#1692): each tyre reads the velocity of the
+  body under it at its contact, so its slip is against that ground, moving
+  or not. Parked on a deck at 2 m/s, along it or across it, a car stays
+  within 1 mm of its place for 10 s. A dynamic body takes the opposite of
+  each tyre's force where it stands: a car's weight presses a raft, and
+  pulling away drives the raft back by the momentum the car gains, within
+  1%. A light body gives way within the car's sub-steps, so a 20 kg plate
+  under driven wheels goes back no faster than the tread drives it. The
+  forces on the ground are gathered with each car's own work and put on the
+  bodies on the main thread, car after car (`physics_set_step_settle`), so
+  two cars on one raft are the same at any number of threads
+  (`tests/test_vehicle_ground.ae`). Stepping a car by hand, `vehicle.step`
+  does both; `vehicle.step_own` and `vehicle.press_ground` are its halves.
 - **The air it moves through** (#1328): `set_air_velocity(v, velocity)`,
   the air's velocity at the car (world space, m/s; zero, still air, by
   default), and `set_clean_air(v, downforce_share, drag_share)`, the
@@ -731,22 +745,27 @@ toward the wall at 2.3 m/s at most (55.2 given the chassis's velocity from
 before the blow), up at 2.4 m/s at most (9.9 started in the road), and
 bouncing; at 40 km/h they see 7.8 kN and hold.
 
-A blow takes as long as the struck structure takes to stop it (#1634). The
-solver stops a contact's closing speed within one step whatever the step,
-but a crush structure is elastic up to its yield speed v0 and crushes at
-its force F past it. So a contact closing at v between bodies of reduced
-mass mu peaks at P = F min(v / v0, 1) and lasts pi mu v / (2 P). Each link
-then takes the most a wheel on that spring takes from the chassis's
-acceleration over that pulse (undamped, a half-sine): the wheel's mass
+A blow takes as long as the structures between the two bodies take to stop
+it (#1634, #1715). The solver stops a contact's closing speed within one
+step whatever the step. The two bodies press on each other with one force,
+so it is the weaker of their crush structures' forces F at that spot. Up to
+F they are springs, one after the other: 1 / k is the sum of each one's
+1 / k. A contact closing at v between bodies of reduced mass mu then peaks at
+P = min(F, v sqrt(k mu)) and takes pi mu v / (2 P), as a half-sine of the
+impulse that stops it. Each link takes the most a wheel on that spring takes
+from the chassis's acceleration over that pulse (undamped): the wheel's mass
 times the acceleration for a pulse far longer than the links' period, and
-sqrt(k m) times the change for one far shorter. A structure at its rigid
-stop crushes no more, but two stiff bodies still touch for half an elastic
-period. Given the stop's stiffness k (`set_stop_stiffness(c, newtons_per_metre)`),
-a contact there lasts pi sqrt(mu / k); given none, it takes the blow at
-once. Two such cars touching at 2.7 m/s load their links 71.2 kN at once,
-or 3.1 kN with their stops at 1e7 N/m. ae3d.crumple notes the only rule-book
-figure for a survival cell: in 1995, a static 30 kN at most 20 mm (at least
-1.5e6 N/m).
+sqrt(k m) times the change for one far shorter.
+
+`crumple.set_stiffness(k, newtons_per_metre)` gives a structure's stiffness
+before it crushes. It is apart from the yield speed, which only says what
+dents. Given none, the contact is taken to reach F at the yield speed, which
+is stiff: 2.3e7 N/m for two 505 kg cars at 153 kN and 2 m/s. A 1988 to 1991
+survival cell takes 2,000 kg on its side and narrows by 2 cm at most, so at
+least 9.8e5 N/m. At a rigid stop the stiffness is the car's
+`set_stop_stiffness(c, newtons_per_metre)`; given none, the blow comes at
+once. ae3d.crumple notes the only rule-book figure for a survival cell's
+stop: in 1995, a static 30 kN at most 20 mm (at least 1.5e6 N/m).
 
 Where no crush structure gives the time (none attached, or none at the
 point struck), a contact lasts the car's contact time (#1655):

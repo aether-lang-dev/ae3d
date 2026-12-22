@@ -522,6 +522,26 @@ car.sound_outlet_generated(c, exhaust_made, right_bank, level, right_pipe)
 - Generated outlets go through the voice budget as any other. A virtual
   one is not asked, and its first chunk made again fades in.
 - `state` stays the game's.
+- **Two channels.** With a last argument of 2, `out` takes `n` frames of a
+  left and a right sample in turn: a mix of microphones on the car, say
+  (#1707). `level` is then a channel's own. Who hears them apart is the
+  listener's place: `car.sound_riding(c, 1.0)` for a camera on the car plays
+  them as made, 0 (the default) places their mean at the outlet as a sound of
+  one channel is, and a share between is that much of each.
+
+```aether
+car.sound_generated(c, 8, mics_made, mics, level, 48000, 2)
+car.sound_riding(c, 1.0)        // the cockpit camera; 0.0 as it cuts to the trackside
+```
+
+  `tests/test_engine_voice` puts 300 Hz in the left channel and 500 Hz in
+  the right. Riding, each ear holds its own tone alone; outside, at three
+  places round the car, each ear's level is that of the same sound made in
+  one channel.
+
+Any source can be placed in part: `audio.set_spatial_share(s, share)`, 1
+placed by distance, side and Doppler shift, 0 as made at its volume (FMOD's
+3D level, Unity's spatial blend).
 
 As FMOD's programmer sounds, Wwise's source plug-ins and Unreal's
 procedural sound waves. A car with a sine for each pipe, held in neutral
@@ -554,15 +574,36 @@ the air, eased over 0.1 s: read along the nose each step, a shift's jolt
 stepped it, 2 ms clicks at 5 to 27 times the engine's level, and set 21 dB
 over a recording it made the mix a noise loop (Paddock, both).
 `car.sound_levels(c, engine, squeal, wind)` rebalances them (each 1 as
-made), for an onboard camera say. The squeal follows the
+made).
+
+That wind is a trackside listener's. A rider's is the game's to give (#1708):
+
+```aether
+// as loud as the engine at 300 km/h, 15.5 dB more each time the speed doubles
+car.wind_sound(c, car.RIDING, null, 0, 0, 1.0, 15.5)
+car.sound_riding(c, 1.0)
+```
+
+`null` takes the made loop; samples of the game's own (or `car.wind_wave` at
+another middle frequency) give another spectrum. It is heard all round and
+not from a point, in place of the trackside wind as far as the listener
+rides, at equal power between. `car.OUTSIDE` sets the trackside one's the
+same way. The figures above are a starting point: Lower, Hurst and Thomas
+(Internoise 96) measured 114 to 116 dB(A) at the ear under motorcycle
+helmets at 54 m/s, 15.5 dB more a doubling of speed. A rider given none
+hears the trackside wind. `car.wind_sound_of(c, which)` and
+`car.squeal_sound_of(c)` are the sources, for a game's own filters and
+reflections (#1652).
+
+The squeal follows the
 tyres' slide through an envelope, rising with a 15 ms time constant and
 falling with 120 ms (`car.squeal_heard`): set straight from each step's
 slip, a few milliseconds of rear slip at a shift switched it fully on and
 off, a click at every upshift that Paddock measured at 0.3 to 0.6 against
 the engine's 0.02.
 The squeal and the wind are seeded noise through a band-pass resonator
-(near 1.1 kHz for the squeal, 180 Hz for the wind; `car.squeal_wave`,
-`car.wind_wave`), even about 0 and with nothing at 0 Hz, made a tenth long
+(near 1.1 kHz for the squeal; about 180 Hz for the wind, twice, falling 12 dB
+an octave over it; `car.squeal_wave`, `car.wind_wave`), even about 0 and with nothing at 0 Hz, made a tenth long
 and faded into their start so the loop runs on without a seam. Made from
 noise that lay in -1.5 to -0.5, through a resonator that passed it, the
 squeal was 0.93 of its power under 100 Hz, a thump stepping with its level

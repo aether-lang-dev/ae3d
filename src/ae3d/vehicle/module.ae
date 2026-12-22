@@ -113,7 +113,7 @@ import ae3d.tyre (TyreModel, TyreState, TyreForce, Slips)
 exports (
     Vehicle, VehicleSpec, Corner, Aero, Drivetrain, WheelReading,
     spec_new, spec_free, spec_corner, spec_formula, formula_mass, formula_inertia, spec_gt, gt_mass, gt_inertia, set_corner, set_tyre_ride, set_wheel_cast, set_torque_curve, set_gears,
-    vehicle_new, vehicle_free, step,
+    vehicle_new, vehicle_free, step, step_own, press_ground,
     set_throttle, set_brake, set_steer, set_clutch, set_gear, set_wing, set_surface_grip, set_surface_drag,
     surface_grip, surface_drag,
     speed, rpm, gear, gear_count, downforce, drag, wheel, wheel_load, wheel_spin, wheel_tyre, wheel_local,
@@ -303,6 +303,17 @@ struct Wheel {
     rise: float                      // m/s, the wheel centre's speed along the chassis's up (set_tyre_ride)
     fx_sum: float
     fy_sum: float
+    // The body it stands on (#1692), its kind, and for a dynamic one how
+    // fast it gives, along and across, for each newton second the tyre
+    // pushes it with (0 for any other); and what the step pushes it with,
+    // at the contact and at the axle's roll centre.
+    ground: BodyId
+    ground_kind: int
+    give_x: float
+    give_y: float
+    pressed: Vec3
+    pressed_side: Vec3
+    pressed_side_at: Vec3
 }
 
 struct Vehicle {
@@ -1062,6 +1073,15 @@ wheel_load(v: *Vehicle, k: int) -> float { return wheel_of(v, k).reading.load }
 wheel_spin(v: *Vehicle, k: int) -> float { return wheel_of(v, k).spin }
 wheel_tyre(v: *Vehicle, k: int) -> *TyreState { return &wheel_of(v, k).state }
 
+// The turn of `angle` about unit `axis`, exact. aephysics's own
+// (make_quat_from_axis_angle) takes Bhaskara's sine, within 0.1 degrees: a
+// wheel rolling free was drawn up to 0.007 rad ahead of the road it had run
+// over and back again each turn, as much as it slips in 100 m.
+about_axis(axis: Vec3, angle: float) -> Quat {
+    s = sin(0.5 * angle)
+    return Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: cos(0.5 * angle) }
+}
+
 // Wheel `k`'s place in the chassis's frame, to draw it by: its centre the
 // strut's length below the mount, steered about the chassis's up and
 // rolled about its axle (the chassis's x) by the angle it has turned.
@@ -1069,11 +1089,11 @@ wheel_local(v: *Vehicle, k: int) -> Transform {
     c = spec_corner(v.spec, k)
     w = wheel_of(v, k)
     centre = math.sub(c.mount, math.vec3(0.0, w.reading.length + strut(v, k), 0.0))
-    steer = math.make_quat_from_axis_angle(math.vec3(0.0, 1.0, 0.0), w.reading.steer)
+    steer = about_axis(math.vec3(0.0, 1.0, 0.0), w.reading.steer)
     // Leaning its top to the left (-x) is about +z.
-    lean = math.make_quat_from_axis_angle(math.vec3(0.0, 0.0, 1.0), camber(v, k))
+    lean = about_axis(math.vec3(0.0, 0.0, 1.0), camber(v, k))
     // Rolling forward, toward -z, turns the wheel's top ahead: about -x.
-    roll = math.make_quat_from_axis_angle(math.vec3(1.0, 0.0, 0.0), 0.0 - w.angle)
+    roll = about_axis(math.vec3(1.0, 0.0, 0.0), 0.0 - w.angle)
     return Transform { p: centre, q: math.mul_quat(steer, math.mul_quat(lean, roll)) }
 }
 
@@ -1365,6 +1385,7 @@ struct Hit {
     normal: Vec3
     material: long
     body: BodyId
+    ground: BodyId                   // the body met
     up: Vec3                         // the strut's up, for a cylinder's ground test
     stand: float                     // cos of the steepest ground it takes; below -1 any (a ray)
 }
@@ -1385,6 +1406,7 @@ wheel_visitor(shape_id: ShapeId, point: Vec3, normal: Vec3, fraction: float, mat
     hit.point = point
     hit.normal = normal
     hit.material = material
+    hit.ground = owner
     return fraction
 }
 
@@ -1416,9 +1438,49 @@ steer_angle(v: *Vehicle, k: int) -> float {
     return angle
 }
 
+// The velocity of the ground wheel `w` stands on, at `at`: none for ground
+// that does not move.
+ground_velocity(w: *Wheel, at: Vec3) -> Vec3 {
+    if w.ground_kind == dynamics.BODY_STATIC { return math.vec3_zero() }
+    return dynamics.body_get_world_point_velocity(w.ground, at)
+}
+
+// How fast a dynamic body goes at `at` along unit `dir` for each newton
+// second it is pushed with there.
+gives(body: BodyId, at: Vec3, dir: Vec3) -> float {
+    arm = math.cross(math.sub(at, dynamics.body_get_world_center(body)), dir)
+    return dynamics.body_get_inverse_mass(body) + math.dot(arm, math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(body), arm))
+}
+
 // One step of the world's `dt`: the struts, the aero and the tyres' mean
-// forces over the sub-steps onto the chassis. Called before the world steps.
+// forces over the sub-steps onto the chassis, and the tyres' own onto the
+// loose bodies they stand on. Called before the world steps.
 step(v: *Vehicle, dt: float) {
+    step_own(v, dt)
+    press_ground(v)
+}
+
+// The tyres' forces onto the dynamic bodies they stood on in step_own
+// (#1692), the opposite of what they put on the chassis and at the same
+// points: the car's weight on a raft, its thrust pushing the raft back. On
+// the main thread, one car after another, as cars may share a body; it is
+// woken. A static or kinematic body takes none.
+press_ground(v: *Vehicle) {
+    k = 0
+    while k < WHEELS {
+        w = wheel_of(v, k)
+        if w.reading.contact && w.ground_kind == dynamics.BODY_DYNAMIC && dynamics.body_is_valid(w.ground) {
+            dynamics.body_apply_force(w.ground, w.pressed, w.reading.point, true)
+            dynamics.body_apply_force(w.ground, w.pressed_side, w.pressed_side_at, true)
+        }
+        k = k + 1
+    }
+}
+
+// The car's own part of step: it reads the world and writes its own state
+// and the force on its own chassis, so cars may take it side by side
+// (ae3d.car); press_ground after it.
+step_own(v: *Vehicle, dt: float) {
     s = v.spec
     body = v.body
     xf = dynamics.body_get_transform(body)
@@ -1446,7 +1508,7 @@ step(v: *Vehicle, dt: float) {
         origin = math.transform_point(xf, math.sub(c.mount, math.vec3(0.0, strut(v, k), 0.0)))
         radius = wheel_radius(v, k)
         reach = c.travel + radius
-        hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: body, up: up, stand: 0.0 - 2.0 }
+        hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: body, ground: dynamics.null_body_id(), up: up, stand: 0.0 - 2.0 }
         ground = reach + 1.0
         if c.cast == WHEEL_CYLINDER {
             heading = turn_about(ahead, up, steer_angle(v, k) + toe(v, k))
@@ -1457,6 +1519,11 @@ step(v: *Vehicle, dt: float) {
             if hit.found { ground = hit.fraction * reach }
         }
         w.reading.contact = hit.found && ground <= reach && !wheel_off(v, k)
+        w.ground_kind = dynamics.BODY_STATIC
+        if hit.found {
+            w.ground = hit.ground
+            w.ground_kind = dynamics.body_get_type(hit.ground)
+        }
         length = c.travel
         if hit.found {
             length = ground - radius
@@ -1559,9 +1626,16 @@ step(v: *Vehicle, dt: float) {
             w.forward = fwd
             w.side = side
             w.up = n
-            contact_velocity = dynamics.body_get_world_point_velocity(body, w.reading.point)
+            // Over the ground, which may itself be moving (#1692).
+            contact_velocity = math.sub(dynamics.body_get_world_point_velocity(body, w.reading.point), ground_velocity(w, w.reading.point))
             w.vx = math.dot(contact_velocity, fwd)
             w.vy = math.dot(contact_velocity, side)
+            w.give_x = 0.0
+            w.give_y = 0.0
+            if w.ground_kind == dynamics.BODY_DYNAMIC {
+                w.give_x = gives(w.ground, w.reading.point, fwd)
+                w.give_y = gives(w.ground, w.reading.point, side)
+            }
         } else {
             w.vx = 0.0
             w.vy = 0.0
@@ -1597,6 +1671,7 @@ step(v: *Vehicle, dt: float) {
             w.reading.fx = fx
             w.reading.fy = fy
             p = w.reading.point
+            along = fx
             if !riding_at(v, k, c) { dynamics.body_apply_force(body, math.mul_sv(loads[k], up), p, true) }
             dynamics.body_apply_force(body, math.mul_sv(fx, w.forward), p, true)
             roll_point = math.add(p, math.mul_sv(c.roll_centre, up))
@@ -1604,9 +1679,15 @@ step(v: *Vehicle, dt: float) {
             rolling = (tyre.rolling_share(&c.tyre, &w.state) + surface_drag(v, w.reading.material)) * loads[k]
             if w.vx > 0.05 {
                 dynamics.body_apply_force(body, math.mul_sv(0.0 - rolling, w.forward), p, true)
+                along = along - rolling
             } else if w.vx < 0.0 - 0.05 {
                 dynamics.body_apply_force(body, math.mul_sv(rolling, w.forward), p, true)
+                along = along + rolling
             }
+            // And the ground's share of it, kept for press_ground.
+            w.pressed = math.neg(math.add(math.mul_sv(loads[k], up), math.mul_sv(along, w.forward)))
+            w.pressed_side = math.mul_sv(0.0 - fy, w.side)
+            w.pressed_side_at = roll_point
         } else {
             w.reading.fx = 0.0
             w.reading.fy = 0.0
@@ -1689,7 +1770,8 @@ ride(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
             origin = math.transform_point(xf, c.mount)
-            speed = dynamics.body_get_world_point_velocity(v.body, origin)
+            // Past the ground, which may be moving too.
+            speed = math.sub(dynamics.body_get_world_point_velocity(v.body, origin), ground_velocity(wheel_of(v, k), origin))
             rows[k * (RIDE_MOST + 1)] = grounds[k]
             i = 1
             while i <= n {
@@ -1844,7 +1926,7 @@ ride_steps(v: *Vehicle, xf: Transform, dt: float) -> int {
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
             origin = math.transform_point(xf, c.mount)
-            speed = dynamics.body_get_world_point_velocity(v.body, origin)
+            speed = math.sub(dynamics.body_get_world_point_velocity(v.body, origin), ground_velocity(wheel_of(v, k), origin))
             road = math.length(speed) * dt / RIDE_PATCH
             hop = sqrt((c.tyre_stiffness + c.spring) / c.unsprung) * dt / RIDE_HOP
             want = road
@@ -1862,7 +1944,7 @@ ride_steps(v: *Vehicle, xf: Transform, dt: float) -> int {
 // How far below `origin` along -`up` the ground is, within `reach`; past it
 // (reach + 1) for none.
 ground_below(v: *Vehicle, origin: Vec3, up: Vec3, reach: float) -> float {
-    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body, up: up, stand: 0.0 - 2.0 }
+    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body, ground: dynamics.null_body_id(), up: up, stand: 0.0 - 2.0 }
     _stats = physics_world.cast_ray(v.world, origin, math.mul_sv(0.0 - reach, up), shape.default_query_filter(),
                                     wheel_visitor, (&hit) as ptr)
     if !hit.found { return reach + 1.0 }
@@ -1873,7 +1955,7 @@ ground_below(v: *Vehicle, origin: Vec3, up: Vec3, reach: float) -> float {
 // `reach` (reach + 1 for none): its ray's, or its tyre's cylinder's.
 wheel_ground(v: *Vehicle, k: int, c: *Corner, origin: Vec3, up: Vec3, ahead: Vec3, reach: float) -> float {
     if c.cast != WHEEL_CYLINDER { return ground_below(v, origin, up, reach) }
-    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body, up: up, stand: 0.0 - 2.0 }
+    hit = Hit { found: false, fraction: 1.0, point: origin, normal: up, material: 0 as long, body: v.body, ground: dynamics.null_body_id(), up: up, stand: 0.0 - 2.0 }
     rolling = turn_about(ahead, up, steer_angle(v, k) + toe(v, k))
     return tyre_cast(v, &hit, origin, up, rolling, wheel_radius(v, k), c.width, reach)
 }
@@ -1971,6 +2053,13 @@ wheels_substep(v: *Vehicle, h: float) {
             f = tyre.force(&c.tyre, &w.state, w.reading.load, grip, slip_x, w.vy)
             w.fx_sum = w.fx_sum + f.fx
             w.fy_sum = w.fy_sum + f.fy
+            // A loose body under it is pushed the other way, and its slip
+            // falls as it goes: a light one held at its first speed through
+            // the step was thrown past the tread's, and back the next.
+            if w.ground_kind == dynamics.BODY_DYNAMIC {
+                w.vx = w.vx + f.fx * w.give_x * h
+                w.vy = w.vy + f.fy * w.give_y * h
+            }
             // The ground's force along drives the chassis and holds the wheel back.
             w.spin = w.spin - f.fx * radius * h / c.inertia
             tyre.heat_rolling(&c.tyre, &w.state, f.slip_power, f.fx, f.fy, w.reading.load, w.state.alpha,
