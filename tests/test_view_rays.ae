@@ -1,0 +1,202 @@
+// A view costs the same each time it is drawn, however often that is
+// (#1693): the still models' ray records the window and the view wrote are
+// kept over the frames the view misses. Before, the two shared a buffer a
+// frame slot, a missed view swapped which of them came to which, and both
+// wrote every record again.
+//
+// Still boxes stand on a plane, with a small view beside the window, drawn
+// every frame, every 2nd and every 3rd. Then one box moves in frames the view
+// misses: the view's next picture has it where it is, its shadow with it.
+// On Vulkan where the device traces rays; elsewhere the suite says so and
+// skips.
+
+import std.mem
+import ae3d.core
+import ae3d.loader
+import ae3d.rendering
+import ae3d.vulkan
+import ae3d.vkrays
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(to: ptr, from: ptr, bytes: long) -> ptr
+
+const WIDTH = 320
+const HEIGHT = 200
+const VIEW_W = 160
+const VIEW_H = 100
+const BOXES = 400
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+box_at(boxes: *Model, i: int, x: float, z: float) {
+    core.model_set_instance_transform(boxes, i, core.vec3(x, 4.0, z), core.vec3(1.0, 1.0, 1.0), core.quat_ident())
+}
+
+// How many of the view's pixels differ by more than 24 levels, summed over
+// the three colours, between two pictures.
+apart(a: ptr, b: ptr) -> int {
+    n = 0
+    i = 0
+    while i < VIEW_W * VIEW_H {
+        d = 0
+        c = 0
+        while c < 3 {
+            one = mem.get_byte(a, i * 4 + c) - mem.get_byte(b, i * 4 + c)
+            if one < 0 { one = 0 - one }
+            d = d + one
+            c = c + 1
+        }
+        if d > 24 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+copied(pixels: ptr) -> ptr {
+    out = calloc(VIEW_W * VIEW_H, 4)
+    memcpy(out, pixels, (VIEW_W * VIEW_H * 4) as long)
+    return out
+}
+
+main() {
+    if !vulkan.available() {
+        println("view_rays: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("view_rays: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    if !vulkan.renderer_ray_query(renderer) {
+        println("view_rays: SKIP the device does not trace rays (no VK_KHR_ray_query)")
+        core.backend_cleanup(&backend)
+        vulkan.renderer_free(renderer)
+        return
+    }
+    config = rendering.default_config()
+    ground = loader.plane(8, 40.0)
+    core.model_set_position(ground, 0.0 - 160.0, 0.0, 0.0 - 160.0)
+    core.model_matte(ground, 0.8, 0.8, 0.8)
+    rendering.apply(ground, config)
+    core.backend_add_model(&backend, ground)
+    boxes = loader.cube(8.0)
+    core.model_matte(boxes, 0.7, 0.4, 0.3)
+    core.model_enable_instancing(boxes, BOXES)
+    i = 0
+    while i < BOXES {
+        box_at(boxes, i, ((i % 20) as float) * 15.0 - 142.0, ((i / 20) as float) * 15.0 - 142.0)
+        i = i + 1
+    }
+    core.model_set_instance_draw_count(boxes, BOXES)
+    rendering.apply(boxes, config)
+    core.backend_add_model(&backend, boxes)
+
+    light = core.light_sun(core.vec3(0.5, 1.0, 0.2))
+    core.backend_set_shadows(&backend, true)
+    vulkan.renderer_set_ray_shadows(renderer, true)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 220.0, 1.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    eye = core.camera_new(VIEW_W, VIEW_H)
+    core.camera_set_position(eye, core.vec3(0.0, 90.0, 60.0))
+    core.camera_look_at(eye, core.vec3(0.0, 0.0, 0.0))
+    view = core.backend_view_new(&backend, VIEW_W, VIEW_H)
+    check("the view is made", view > 0)
+
+    every = 1
+    while every <= 3 {
+        view_least = BOXES
+        window_least = BOXES
+        drawn = 0
+        frame = 0
+        while frame < 24 {
+            if frame % every == 0 {
+                core.backend_view_render(&backend, view, eye, light)
+                kept = vkrays.kept_now()
+                // Its first two draws write its two buffers.
+                if frame >= 6 {
+                    drawn = drawn + 1
+                    if kept < view_least { view_least = kept }
+                }
+            }
+            core.backend_render(&backend, cam, light)
+            kept = vkrays.kept_now()
+            if frame >= 6 && kept < window_least { window_least = kept }
+            frame = frame + 1
+        }
+        check("drawn every ${every}, the view keeps the still boxes' records (${view_least} of ${BOXES} at the least, ${drawn} draws)",
+              view_least == BOXES)
+        check("and so does the window (${window_least} at the least)", window_least == BOXES)
+        every = every + 1
+    }
+
+    // A box moved while the view is not drawn.
+    core.backend_view_render(&backend, view, eye, light)
+    before = copied(core.backend_view_pixels(&backend, view))
+    core.backend_view_render(&backend, view, eye, light)
+    again = copied(core.backend_view_pixels(&backend, view))
+    still = apart(before, again)
+    box_at(boxes, 210, 0.0 - 5.0, 0.0 - 3.0)
+    i = 0
+    while i < 3 {
+        core.backend_render(&backend, cam, light)
+        i = i + 1
+    }
+    core.backend_view_render(&backend, view, eye, light)
+    moved = copied(core.backend_view_pixels(&backend, view))
+    // The same picture with every record written afresh: a new view's.
+    fresh = core.backend_view_new(&backend, VIEW_W, VIEW_H)
+    core.backend_view_render(&backend, fresh, eye, light)
+    whole = copied(core.backend_view_pixels(&backend, fresh))
+    changed = apart(again, moved)
+    differs = apart(whole, moved)
+    check("still, the view's picture stays (${still} pixels change)", still == 0)
+    check("a box moved while it was not drawn is where it moved to (${changed} pixels change)", changed > 100)
+    check("and the picture is a new view's (${differs} pixels apart)", differs == 0)
+
+    // A view freed and another made in its place writes its own records.
+    core.backend_view_free(&backend, view)
+    next = core.backend_view_new(&backend, VIEW_W, VIEW_H)
+    core.backend_view_render(&backend, next, eye, light)
+    check("a view made where one was freed starts with none kept (${vkrays.kept_now()})", vkrays.kept_now() == 0)
+    remade = copied(core.backend_view_pixels(&backend, next))
+    differs = apart(whole, remade)
+    check("and draws the same picture (${differs} pixels apart)", differs == 0)
+    core.backend_view_free(&backend, next)
+    core.backend_view_free(&backend, fresh)
+
+    free(before)
+    free(again)
+    free(moved)
+    free(whole)
+    free(remade)
+    core.backend_cleanup(&backend)
+    core.model_free(ground)
+    core.model_free(boxes)
+    vulkan.renderer_free(renderer)
+    core.camera_free(cam)
+    core.camera_free(eye)
+    core.light_free(light)
+    if g_failures == 0 {
+        println("view_rays: all checks passed (${g_checks})")
+    } else {
+        println("view_rays: ${g_failures} of ${g_checks} failed")
+        exit(1)
+    }
+}
