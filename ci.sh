@@ -210,7 +210,7 @@ PLATFORM_SUITES="test_power test_net test_net_authority test_net_budget test_net
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
+GPU_SUITES="test_gpu_fxaa test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -254,8 +254,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # Move GI and parity with their validation passes. Assign
                 # the new canvas and flow checks to -6 (26 min) outside
                 # the rotation so 325 existing tests keep their caches.
+                # Over nine green runs to 50990423336, -2 took 1693 s and -5
+                # 1059: GI, 198 s of -2 before its validation pass, is -5's.
                 case "$name" in
-                    test_gi) mine=1 ;;
+                    test_gi) mine=4 ;;
                     test_backend_parity) mine=2 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
@@ -317,13 +319,13 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             esac
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
                                 # Keep deaths apart from balance. Stream's
-                                # replay goes on the second Intel list: on the
-                                # first (run 50730815301) macos-2 ran its
-                                # suites in 456 s and macos-4 in 300, and
-                                # stream took 84 s there and 88 under leaks.
+                                # replay goes on macos-3, an Arm runner: over
+                                # nine green runs to 50990423336 it took 436 s
+                                # and macos-4, where stream took 94 s before
+                                # its leak check, 877.
                                 case "$name" in
                                     test_deaths) mine=1 ;;
-                                    test_stream) mine=3 ;;
+                                    test_stream) mine=2 ;;
                                     *) mine=$((1 + (checksum >> 16) % 3)) ;;
                                 esac
                             fi

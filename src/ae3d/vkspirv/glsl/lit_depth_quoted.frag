@@ -69,6 +69,7 @@ struct DrawMaterial {
     vec4 parallax;
     vec4 parallax_steps;
     vec4 diffuse_transmission;
+    vec4 anisotropy;
     float porosity;
     float brush;
     float glass_ior;
