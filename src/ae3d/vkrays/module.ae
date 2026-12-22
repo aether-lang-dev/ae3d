@@ -31,11 +31,12 @@ import ae3d.vkhost
 import ae3d.vkdevice
 import ae3d.vkdesc
 import ae3d.vkspirv
+import ae3d.vkviewring
 import ae3d.geometry
 
 exports (
     Blas, start, stop, input_usage, address_of, blas_build, blas_free,
-    begin, reserve, add, add_still, kept_now, add_one, build, empty, structure,
+    begin, view_forget, reserve, add, add_still, kept_now, add_one, build, empty, structure,
     RAY_SHADOW, RAY_PROBES, RAY_MIRROR, set_frame_reflections, set_frame_probes, reflections, reflections_now, RAY_CUT, query, set_shadows, shadows, shadows_requested, shadows_now, set_frame_shadows, set_frame_occlusion, occlusion_now, set_probes, probes, traced, set_reach, reach_now, set_budget, budget, figures,
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
@@ -70,9 +71,8 @@ struct Blas {
 }
 
 // A frame slot's top-level structure: the structure and its storage, the
-// scratch its build uses, the instances it is built from (mapped: the
-// static scene's are written by the CPU) and how many they can be, and
-// the count the sorts add to, where the CPU reads it back.
+// scratch its build uses, and the count the sorts add to, where the CPU
+// reads it back.
 struct RayFrame {
     structure: ptr
     buffer: ptr
@@ -81,14 +81,26 @@ struct RayFrame {
     scratch: ptr
     scratch_memory: ptr
     scratch_size: long
-    instances: ptr
-    instances_memory: ptr
-    instances_mapped: ptr
-    capacity: int
     range: ptr
     range_memory: ptr
     range_mapped: ptr
     built_empty: bool
+}
+
+// The instances a structure is built from (mapped: the static scene's are
+// written by the CPU), how many they can be, and the keys of the still
+// models' records among them. The window and each view have their own, a
+// frame in flight each (ae3d.vkviewring), so what a view's hold is what
+// that view wrote there last, however many frames it was not drawn in.
+struct Records {
+    instances: ptr
+    memory: ptr
+    mapped: ptr
+    capacity: int
+    kept: ptr                      // long[kept_capacity * KEPT_WORDS]
+    kept_capacity: int
+    kept_valid: int                // the keys the last frame written here left
+    kept_used: int                 // the keys this frame has put
 }
 
 // A crowd's pose structures: one a frame of its pose bank, the posed
@@ -133,19 +145,19 @@ var g_locked = false
 var g_ready = false
 
 // The still models' records kept from frame to frame (#1642), as UE5's GPU
-// scene keeps its primitives and writes only those marked dirty. Each frame
-// slot's buffer keeps what its last frame wrote; for each call of add_still
-// that frame, in order, its key: where its records start, how many, the
-// structure, mask and record, the model's identity and the stamp of its
-// matrices' last change. A call whose key is the one the same call had
-// in the slot's last frame finds its records there as it would write them,
-// and writes nothing. Written whole every frame, 40,000 still boxes took
-// 0.3 ms of the frame's recording (Paddock's race, 1.8 ms, #1642).
+// scene keeps its primitives and writes only those marked dirty. Each
+// buffer of records keeps what its last frame wrote; for each call of
+// add_still that frame, in order, its key: where its records start, how
+// many, the structure, mask and record, the model's identity and the stamp
+// of its matrices' last change. A call whose key is the one the same call
+// had in the buffer's last frame finds its records there as it would write
+// them, and writes nothing. Written whole every frame, 40,000 still boxes
+// took 0.3 ms of the frame's recording (Paddock's race, 1.8 ms, #1642).
 const KEPT_WORDS = 7
-var g_kept: ptr = null             // long[FRAMES][kept_capacity * KEPT_WORDS]
-var g_kept_capacity: ptr = null    // int[FRAMES]
-var g_kept_valid: ptr = null       // int[FRAMES]: the keys the slot's last frame left
-var g_kept_used: ptr = null        // int[FRAMES]: the keys this frame has put
+var g_ring: ptr = null             // *ViewRing: which records a view writes
+var g_records: ptr = null          // Records[g_records_room], by the ring's places
+var g_records_room = 0
+var g_place = 0 - 1                // the records this frame writes, -1 before the first frame
 var g_kept_now = 0                 // the records this frame found kept
 
 // Shadows by ray, the probes' light (ae3d.vkddgi), how far from the camera
@@ -173,6 +185,7 @@ var g_seen = 0
 var g_budget = 2048
 
 frame_at(frame: int) -> *RayFrame { return (g_frames + frame * sizeof(RayFrame)) as *RayFrame }
+records_at(place: int) -> *Records { return (g_records + place * sizeof(Records)) as *Records }
 pose_at(index: int) -> *PoseSet { return (g_poses + index * sizeof(PoseSet)) as *PoseSet }
 
 // The rays on the device ae3d.vkdevice made, where it traces: the build
@@ -220,6 +233,17 @@ stop() {
             free_frame(f)
             f = f + 1
         }
+        i = 0
+        while i < g_records_room {
+            free_records(i)
+            i = i + 1
+        }
+        if g_records != null { free(g_records) }
+        g_records = null
+        g_records_room = 0
+        vkviewring.ring_free(g_ring as *ViewRing)
+        g_ring = null
+        g_place = 0 - 1
         p = 0
         while p < MAX_POSES {
             if pose_at(p).in_use { pose_destroy(p + 1) }
@@ -417,17 +441,35 @@ free_frame(frame: int) {
     if f.memory != null { vk.vkFreeMemory(d, f.memory, null) }
     if f.scratch != null { vk.vkDestroyBuffer(d, f.scratch, null) }
     if f.scratch_memory != null { vk.vkFreeMemory(d, f.scratch_memory, null) }
-    if f.instances_mapped != null { vk.vkUnmapMemory(d, f.instances_memory) }
-    if f.instances != null { vk.vkDestroyBuffer(d, f.instances, null) }
-    if f.instances_memory != null { vk.vkFreeMemory(d, f.instances_memory, null) }
     if f.range_mapped != null { vk.vkUnmapMemory(d, f.range_memory) }
     if f.range != null { vk.vkDestroyBuffer(d, f.range, null) }
     if f.range_memory != null { vk.vkFreeMemory(d, f.range_memory, null) }
     memset(f as ptr, 0, sizeof(RayFrame) as long)
-    // Its records gone with the buffer: none kept.
-    kept_forget(frame)
     // The frame's sets named the structure: written again when next claimed.
     vkdesc.forget_all()
+}
+
+// The buffer at `place` gone, and its keys with it, the device idle.
+free_records(place: int) {
+    d = vkdevice.device()
+    s = records_at(place)
+    if s.mapped != null { vk.vkUnmapMemory(d, s.memory) }
+    if s.instances != null { vk.vkDestroyBuffer(d, s.instances, null) }
+    if s.memory != null { vk.vkFreeMemory(d, s.memory, null) }
+    if s.kept != null { free(s.kept) }
+    memset(s as ptr, 0, sizeof(Records) as long)
+}
+
+// View `view` is gone: its records freed, the device idle.
+view_forget(view: int) {
+    if g_ring == null { return }
+    first = vkviewring.ring_drop(g_ring as *ViewRing, view)
+    if first < 0 { return }
+    k = 0
+    while k < FRAMES {
+        free_records(first + k)
+        k = k + 1
+    }
 }
 
 // A buffer the host writes and the device reads: in the device's own
@@ -446,13 +488,15 @@ host_written(bytes: int, usage: int) -> Placed {
     return out
 }
 
-// The frame's instance buffer, big enough for `count` instances: grown by
-// doubling, which waits for the device once and remakes the structure
-// with it.
+// The frame's records, big enough for `count` instances: grown by
+// doubling, which waits for the device once. The structure grows to them
+// when it is next built (build_frame).
 frame_reserve(frame: int, count: int) -> bool {
-    f = frame_at(frame)
-    capacity = f.capacity
-    if count <= capacity && f.instances != null { return true }
+    if g_place < 0 { return false }
+    if !range_ready(frame_at(frame)) { return false }
+    s = records_at(g_place)
+    capacity = s.capacity
+    if count <= capacity && s.instances != null { return true }
     // Once a sort has been recorded into this frame's buffer it cannot be
     // remade: the renderer reserves the frame's total before the sorts
     // (reserve), and this is what happens when it did not.
@@ -464,7 +508,7 @@ frame_reserve(frame: int, count: int) -> bool {
         if capacity == 0 { capacity = 256 } else { capacity = capacity * 2 }
     }
     vk.vkDeviceWaitIdle(vkdevice.device())
-    free_frame(frame)
+    free_records(g_place)
     // Written by the CPU (the static scene) and by the sort (the crowd); a
     // transfer's destination too: a frame clears the crowds' room with a
     // fill before the sorts write into it.
@@ -472,14 +516,20 @@ frame_reserve(frame: int, count: int) -> bool {
             vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
     made = host_written(capacity * INSTANCE_BYTES, usage)
     if made.buffer == null { return false }
-    f.instances = made.buffer
-    f.instances_memory = made.memory
-    f.instances_mapped = made.mapped
+    s.instances = made.buffer
+    s.memory = made.memory
+    s.mapped = made.mapped
     if made.mapped == null {
         vkdevice.fail("instance vkMapMemory failed")
         return false
     }
-    f.capacity = capacity
+    s.capacity = capacity
+    return true
+}
+
+// The slot's count is made, on its first frame.
+range_ready(f: *RayFrame) -> bool {
+    if f.range != null { return f.range_mapped != null }
     // The count, four words, where the host can read it back.
     host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
     range = vkhost.buffer_of(16, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, host)
@@ -499,8 +549,9 @@ frame_reserve(frame: int, count: int) -> bool {
     return true
 }
 
-// The frame's instances begin: nothing in it yet. At every frame's start.
-begin(serial: long) {
+// The instances of view `view`'s frame `serial` begin (0 for the window's):
+// nothing in it yet. At every frame's start.
+begin(view: int, serial: long) {
     g_count = 0
     g_static = 0
     g_appended = false
@@ -511,55 +562,50 @@ begin(serial: long) {
     g_skin_started = false
     g_skinned_now = 0
     g_kept_now = 0
-    // The keys the slot's last frame put are the ones this frame's calls
-    // are matched against.
-    if g_kept_used != null {
-        frame = vkhost.frame_slot()
-        if frame >= 0 && frame < FRAMES {
-            (g_kept_valid as int[])[frame] = (g_kept_used as int[])[frame]
-            (g_kept_used as int[])[frame] = 0
+    if !g_query { return }
+    if g_ring == null { g_ring = vkviewring.ring_new() as ptr }
+    ring = g_ring as *ViewRing
+    g_place = vkviewring.ring_take(ring, view, serial)
+    places = vkviewring.ring_places(ring)
+    if places > g_records_room {
+        grown = calloc(places, sizeof(Records))
+        if g_records != null {
+            memcpy(grown, g_records, (g_records_room * sizeof(Records)) as long)
+            free(g_records)
         }
+        g_records = grown
+        g_records_room = places
     }
+    // The keys the last frame here put are the ones this frame's calls are
+    // matched against.
+    s = records_at(g_place)
+    s.kept_valid = s.kept_used
+    s.kept_used = 0
 }
 
-// The records the frame found kept from its slot's last frame.
+// The records the frame found kept from its view's last frame in this place.
 kept_now() -> int { return g_kept_now }
 
-// Slot `frame` keeps no records: every call writes its own at its next frame.
-kept_forget(frame: int) {
-    if g_kept_used == null || frame < 0 || frame >= FRAMES { return }
-    (g_kept_valid as int[])[frame] = 0
-    (g_kept_used as int[])[frame] = 0
-}
-
-// The key of this frame's next call in slot `frame` put; whether the same
-// call put the same key in the slot's last frame.
-kept_put(frame: int, at: int, count: int, address: long, mask: int, record: int, ident: long, stamp: long) -> bool {
-    if g_kept_used == null {
-        g_kept = calloc(FRAMES, 8)
-        g_kept_capacity = calloc(FRAMES, 4)
-        g_kept_valid = calloc(FRAMES, 4)
-        g_kept_used = calloc(FRAMES, 4)
-    }
-    used = g_kept_used as int[]
-    j = used[frame]
-    capacity = (g_kept_capacity as int[])[frame]
-    keys = (g_kept as ptr[])[frame]
-    if j >= capacity {
-        grown = capacity * 2
+// The key of this frame's next call put; whether the same call put the same
+// key in the last frame written to these records.
+kept_put(at: int, count: int, address: long, mask: int, record: int, ident: long, stamp: long) -> bool {
+    s = records_at(g_place)
+    j = s.kept_used
+    if j >= s.kept_capacity {
+        grown = s.kept_capacity * 2
         if grown < 64 { grown = 64 }
-        more = realloc(keys, (grown * KEPT_WORDS * 8) as long)
+        more = realloc(s.kept, (grown * KEPT_WORDS * 8) as long)
         if more == null {
-            kept_forget(frame)
+            s.kept_valid = 0
+            s.kept_used = 0
             return false
         }
-        keys = more
-        (g_kept as ptr[])[frame] = keys
-        (g_kept_capacity as int[])[frame] = grown
+        s.kept = more
+        s.kept_capacity = grown
     }
-    w = keys as long[]
+    w = s.kept as long[]
     o = j * KEPT_WORDS
-    same = j < (g_kept_valid as int[])[frame] && w[o] == at as long && w[o + 1] == count as long &&
+    same = j < s.kept_valid && w[o] == at as long && w[o + 1] == count as long &&
            w[o + 2] == address && w[o + 3] == mask as long && w[o + 4] == record as long &&
            w[o + 5] == ident && w[o + 6] == stamp
     w[o] = at as long
@@ -569,7 +615,7 @@ kept_put(frame: int, at: int, count: int, address: long, mask: int, record: int,
     w[o + 4] = record as long
     w[o + 5] = ident
     w[o + 6] = stamp
-    used[frame] = j + 1
+    s.kept_used = j + 1
     return same
 }
 
@@ -624,9 +670,10 @@ reserve(count: int, static_count: int) -> bool {
     if !g_query || !vkhost.recording() || count <= 0 || vkhost.pass_open() { return false }
     if !frame_reserve(frame, count) { return false }
     f = frame_at(frame)
+    s = records_at(g_place)
     statics_now = static_count
     if statics_now < 0 { statics_now = 0 }
-    if statics_now > f.capacity { statics_now = f.capacity }
+    if statics_now > s.capacity { statics_now = s.capacity }
     g_static = statics_now
     g_count = 0
     g_reserved = true
@@ -659,13 +706,13 @@ reserve(count: int, static_count: int) -> bool {
     // found 54 write-after-write hazards in zombie_city.
     if room > 0 {
         commands = vkhost.frame_commands()
-        buffer_barrier(commands, f.instances, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT,
+        buffer_barrier(commands, s.instances, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT,
                        vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                        vk.PIPELINE_STAGE_TRANSFER_BIT)
-        vk.vkCmdFillBuffer(commands, f.instances, (g_static * INSTANCE_BYTES) as long, (room * INSTANCE_BYTES) as long, 0)
+        vk.vkCmdFillBuffer(commands, s.instances, (g_static * INSTANCE_BYTES) as long, (room * INSTANCE_BYTES) as long, 0)
         // TLAS builds consume the instance buffer as shader reads.
         // Slots left inactive by the sort still read the transfer's zeros.
-        buffer_barrier(commands, f.instances, vk.ACCESS_TRANSFER_WRITE_BIT,
+        buffer_barrier(commands, s.instances, vk.ACCESS_TRANSFER_WRITE_BIT,
                        vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT,
                        vk.PIPELINE_STAGE_TRANSFER_BIT,
                        vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR)
@@ -723,7 +770,7 @@ add(address: long, matrices: ptr, count: int, mask: int, record: int) {
 
 // add's instances, of a model the renderer knows by `ident` whose matrices
 // last changed at `stamp` (below 0: changed now, or not known): written
-// only when the call's records in this frame slot are not already these
+// only when the call's records in this view's buffer are not already these
 // (the kept records above).
 add_still(address: long, matrices: ptr, count: int, mask: int, record: int, ident: long, stamp: long) {
     frame = vkhost.frame_slot()
@@ -739,8 +786,8 @@ add_still(address: long, matrices: ptr, count: int, mask: int, record: int, iden
     } else if !frame_reserve(frame, g_count + count) {
         return
     }
-    f = frame_at(frame)
-    kept = kept_put(frame, g_count, count, address, mask, record, ident, stamp)
+    s = records_at(g_place)
+    kept = kept_put(g_count, count, address, mask, record, ident, stamp)
     if kept && stamp >= (0 as long) {
         g_kept_now = g_kept_now + count
         g_count = g_count + count
@@ -748,7 +795,7 @@ add_still(address: long, matrices: ptr, count: int, mask: int, record: int, iden
     }
     i = 0
     while i < count {
-        at = f.instances_mapped + (g_count + i) * INSTANCE_BYTES
+        at = s.mapped + (g_count + i) * INSTANCE_BYTES
         memset(at, 0, INSTANCE_BYTES as long)
         write_instance(at, matrices + i * 64, address, mask, record)
         i = i + 1
@@ -804,12 +851,14 @@ build_frame(allow_empty: bool) -> bool {
     count = g_count
     if count == 0 && !g_appended && !allow_empty { return false }
     f = frame_at(frame)
-    if f.instances == null { return false }
+    if g_place < 0 { return false }
+    s = records_at(g_place)
+    if s.instances == null { return false }
     d = vkdevice.device()
     commands = vkhost.frame_commands()
     // The static slots not written this frame are inactive.
     if g_static > count {
-        memset(f.instances_mapped + count * INSTANCE_BYTES, 0, ((g_static - count) * INSTANCE_BYTES) as long)
+        memset(s.mapped + count * INSTANCE_BYTES, 0, ((g_static - count) * INSTANCE_BYTES) as long)
         count = g_static
     }
 
@@ -819,7 +868,7 @@ build_frame(allow_empty: bool) -> bool {
     geometry.flags = vk.GEOMETRY_OPAQUE_BIT_KHR
     geometry.geometry.instances.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR
     geometry.geometry.instances.arrayOfPointers = 0
-    geometry.geometry.instances.data.deviceAddress = address_of(f.instances)
+    geometry.geometry.instances.data.deviceAddress = address_of(s.instances)
 
     info = calloc(1, sizeof(VkAccelerationStructureBuildGeometryInfoKHR)) as *VkAccelerationStructureBuildGeometryInfoKHR
     info.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
@@ -837,7 +886,7 @@ build_frame(allow_empty: bool) -> bool {
     sizes = calloc(1, sizeof(VkAccelerationStructureBuildSizesInfoKHR)) as *VkAccelerationStructureBuildSizesInfoKHR
     sizes.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
     capacity = calloc(1, 4)
-    (capacity as uint32[])[0] = f.capacity
+    (capacity as uint32[])[0] = s.capacity
     vk.vkGetAccelerationStructureBuildSizesKHR(d, vk.ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info as ptr, capacity, sizes as ptr)
     free(capacity)
     structure_size = sizes.accelerationStructureSize as long
@@ -989,7 +1038,10 @@ structure(frame: int) -> ptr {
     return frame_at(frame).structure
 }
 
-instances() -> ptr { return frame_at(vkhost.frame_slot()).instances }
+instances() -> ptr {
+    if g_place < 0 { return null }
+    return records_at(g_place).instances
+}
 counter() -> ptr { return frame_at(vkhost.frame_slot()).range }
 limit() -> int { return g_limit }
 statics() -> int { return g_static }
@@ -1277,14 +1329,14 @@ stream_add(handle: int, matrices: ptr, phases: ptr, count: int) -> bool {
     if count == 0 { return true }
     if matrices == null || phases == null { return false }
     p = pose_at(handle - 1)
-    f = frame_at(vkhost.frame_slot())
+    s = records_at(g_place)
     i = 0
     while i < count {
         phase = (phases as f32[])[i] as float
         frame = (((phase - floor(phase)) * (p.frames as float)) as f32) as int
         if frame < 0 || frame >= p.frames { frame = 0 }
         b = (p.blas + frame * sizeof(Blas)) as *Blas
-        at = f.instances_mapped + (g_count + i) * INSTANCE_BYTES
+        at = s.mapped + (g_count + i) * INSTANCE_BYTES
         write_instance(at, matrices + i * 64, b.address, RAY_SHADOW, 0)
         i = i + 1
     }

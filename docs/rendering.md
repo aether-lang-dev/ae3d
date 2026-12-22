@@ -3376,6 +3376,18 @@ cost to what it shows:
   records are written, it names cut-out table entries held empty for them
   ahead of the models' entries, so a reflection that hits a figure finds no
   surface rather than another model's.
+- **Its ray records are its own, and kept while it is not drawn** (#1693).
+  The still models' records and the cut-outs' table are written into buffers
+  that keep what their last frame wrote. The window and each view have two of
+  each (`ae3d.vkviewring`), taken in the order that view is drawn, so a mirror
+  drawn every second or third frame finds its records as it left them and
+  costs the same each time. Before, the window and the views shared two
+  buffers by frame slot: a view that missed a frame swapped which camera's
+  records came to which, and both wrote every one again.
+  `tests/test_view_rays` counts what is kept at every second and third
+  frame, and moves a box while its view is not drawn; `tests/test_view_ring`
+  holds, with no GPU, that no buffer is taken while a frame in flight may
+  read it.
 
 The scene's settings are shared: the post chain, the shadow distance, the sky,
 the models, the lights and the textures. A view does not run the probes (it
