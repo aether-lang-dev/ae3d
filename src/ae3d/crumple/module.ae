@@ -67,9 +67,9 @@ import ae3d.dent
 
 exports (
     Crumple, Crush, KIND_CRUMPLE,
-    attach, of, add_part, remove_part, part_count, set_yield_speed, yield_speed, set_radius, set_crush_force, crush_force, set_folds, fold, fold_spacing,
+    attach, of, add_part, remove_part, part_count, set_yield_speed, yield_speed, set_stiffness, stiffness, set_radius, set_crush_force, crush_force, set_folds, fold, fold_spacing,
     on_crush, off_crush, crushes, press_ns, energy, deepest_crush, footprint, profile_for, share,
-    set_crush_length, crush_length, set_curve, set_linear_curve, clear_curve, curve_count, CrushSnapshot, snapshot, force_at, crush_by, crushed_at, sites, save, load, reset
+    set_crush_length, crush_length, set_curve, set_linear_curve, clear_curve, curve_count, CrushSnapshot, snapshot, force_at, crush_by, crushed_at, crushed_after, sites, RIGID, save, load, reset
 )
 
 extern sqrt(x: float) -> float
@@ -139,6 +139,8 @@ struct Crumple {
     curve_f: ptr                   // float[curve_n]: and its forces there
     curve_n: int
     sites: ptr                     // list of *Site
+    stiffness: float               // N/m: how stiff it is before it crushes, 0 where not given (set_stiffness)
+    pressed_at: Vec3               // the point its last press was at (count of them above 0)
 }
 
 // The body's crumple: a component on `o`, which has a rigidbody, giving at
@@ -252,6 +254,18 @@ fold_spacing(c: *Crumple) -> float { return c.fold_wave }
 set_yield_speed(c: *Crumple, v: float) { c.yield_speed = v }
 
 yield_speed(c: *Crumple) -> float { return c.yield_speed }
+
+// How stiff the structure is before it crushes, N/m (#1715): what a contact
+// too soft to crush it presses it with, for what else hears the contact
+// (ae3d.car's wheels). The yield speed is what dents; this is how hard a
+// touch under it, or just past it, pushes. 0, as attached: not given, and a
+// contact is taken to reach the crush force at the yield speed.
+set_stiffness(c: *Crumple, newtons_per_metre: float) {
+    if newtons_per_metre < 0.0 { newtons_per_metre = 0.0 }
+    c.stiffness = newtons_per_metre
+}
+
+stiffness(c: *Crumple) -> float { return c.stiffness }
 
 // The panel's own radius of curvature, metres: a flat door's is large, a
 // wheel arch's small. 0 takes each part's bounding radius.
@@ -438,6 +452,18 @@ crushed_at(c: *Crumple, point: Vec3, push: Vec3) -> float {
     return st.depth
 }
 
+// Metres `c`, struck by `other` as `hit` tells it and pushed `push` (unit),
+// is crushed there once this contact has pressed it, whether it has been
+// told of it yet or not (#1715): the two bodies of a contact are told one
+// after the other, and both are to read the same of each.
+crushed_after(c: *Crumple, other: *GameObject, hit: *Collision, push: Vec3) -> float {
+    if c == null { return 0.0 }
+    told = c.count > 0 && c.pressed_at.x == hit.centre.x && c.pressed_at.y == hit.centre.y && c.pressed_at.z == hit.centre.z
+    if told { return crushed_at(c, hit.centre, push) }
+    p = press_of(c, other, hit, push)
+    return p.from + p.depth
+}
+
 // `heard(state, crush)` after each press, the crush the listener's to read
 // during the call. Each listener is told in the order added: the game's
 // sound and masks, ae3d.breakoff's mounts.
@@ -576,18 +602,28 @@ profile_for(other: float, own: float) -> int {
     return dent.ROUND
 }
 
-struck(state: ptr, o: *GameObject, hit: *Collision) {
-    began = os.now_monotonic_ns()
-    c = state as *Crumple
+// What a contact does to a structure: where it is crushed already, how far
+// on it goes and the joules that takes; no depth where it leaves no dent.
+struct Press {
+    site: *Site
+    from: float
+    depth: float
+    spent: float
+}
+
+press_of(c: *Crumple, other: *GameObject, hit: *Collision, push: Vec3) -> Press {
+    out = Press { site: site_of(c, hit.centre, push), from: 0.0, depth: 0.0, spent: 0.0 }
+    // Each structure's force where it is crushed already (its curve).
+    if out.site != null { out.from = out.site.depth }
     v = hit.speed
-    if v <= c.yield_speed || hit.impulse <= 0.0 || (c.force <= 0.0 && c.curve_n == 0) { return }
-    rb = physics.rigidbody_of(o)
-    if rb == null { return }
+    if v <= c.yield_speed || hit.impulse <= 0.0 || (c.force <= 0.0 && c.curve_n == 0) { return out }
+    rb = physics.rigidbody_of(c.object as *GameObject)
+    if rb == null { return out }
     // The pair's reduced mass along the normal; the struck body's own where
     // the other is fixed or has no body.
     m = physics.rigidbody_mass(rb)
-    if m <= 0.0 { return }
-    other_rb = physics.rigidbody_of(hit.other)
+    if m <= 0.0 { return out }
+    other_rb = physics.rigidbody_of(other)
     if other_rb != null && physics.rigidbody_kind(other_rb) == physics.DYNAMIC {
         mo = physics.rigidbody_mass(other_rb)
         if mo > 0.0 { m = m * mo / (m + mo) }
@@ -596,23 +632,34 @@ struck(state: ptr, o: *GameObject, hit: *Collision) {
     if after < 0.0 { after = 0.0 }
     taken = hit.impulse * (v + after) * 0.5
     spent = taken * (1.0 - c.yield_speed * c.yield_speed / (v * v))
+    force_now = force_at(c, out.from)
+    if force_now <= 0.0 { return out }
+    other_force = 0.0
+    oc = of(other)
+    if oc != null { other_force = force_at(oc, crushed_at(oc, hit.centre, core.v3_mul(push, 0.0 - 1.0))) }
+    spent = spent * share(force_now, other_force)
+    depth = crush_by(c, out.from, spent)
+    if depth <= 0.0 { return out }
+    // Stopped by a rigid stop, only what reaching it took is spent crushing.
+    if rigid(c) && spent > depth * c.force { spent = depth * c.force }
+    out.depth = depth
+    out.spent = spent
+    return out
+}
+
+struck(state: ptr, o: *GameObject, hit: *Collision) {
+    began = os.now_monotonic_ns()
+    c = state as *Crumple
+    v = hit.speed
+    if v <= c.yield_speed { return }
     // The contact's normal points from this body into the other: it is
     // pushed back along it, the other the other way.
     push = core.v3_mul(core.v3_normalize(hit.normal), 0.0 - 1.0)
-    // Each structure's force where it is crushed already (its curve).
-    site = site_of(c, hit.centre, push)
-    from = 0.0
-    if site != null { from = site.depth }
-    force_now = force_at(c, from)
-    if force_now <= 0.0 { return }
-    other_force = 0.0
-    oc = of(hit.other)
-    if oc != null { other_force = force_at(oc, crushed_at(oc, hit.centre, core.v3_mul(push, 0.0 - 1.0))) }
-    spent = spent * share(force_now, other_force)
-    depth = crush_by(c, from, spent)
+    press = press_of(c, hit.other, hit, push)
+    depth = press.depth
     if depth <= 0.0 { return }
-    // Stopped by a rigid stop, only what reaching it took is spent crushing.
-    if rigid(c) && spent > depth * c.force { spent = depth * c.force }
+    spent = press.spent
+    site = press.site
     presser = physics.surface_radius(hit.other, hit.centre, push)
     if presser <= 0.0 { presser = physics.FLAT_RADIUS }
     // A pole, a rail, an edge: pressed along its line, as a crease.
@@ -652,6 +699,7 @@ struck(state: ptr, o: *GameObject, hit: *Collision) {
     site.depth = site.depth + depth
     if widest > site.reach { site.reach = widest }
     c.count = c.count + 1
+    c.pressed_at = hit.centre
     c.energy = c.energy + spent
     if depth > c.deepest { c.deepest = depth }
     c.pressing = c.pressing + (os.now_monotonic_ns() - began)

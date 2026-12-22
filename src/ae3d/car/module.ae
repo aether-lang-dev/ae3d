@@ -278,7 +278,7 @@ const LINK_STIFFNESS = 1.4e8
 
 // How long a contact on the chassis lasts where its crush structure gives
 // no time (none attached, or none at that point), s: the half-sine its
-// change of speed is spread over (blow_pulse, #1655). Staged low-speed
+// change of speed is spread over (contact_of, #1655). Staged low-speed
 // collisions between cars last 98 to 215 ms whatever their closing speed
 // (SAE 2002-01-0540's 30 tests), as a contact on a linear spring does;
 // 0.1 s is their shortest, and the lightest pulse on the wheels taken so.
@@ -483,6 +483,7 @@ attach(o: *GameObject, spec: *VehicleSpec, mass: float, inertia: Vec3) -> *Car {
     c.wheels = calloc(WHEELS, 8)
     physics.physics_add_step_hook(p, before_step, after_step, released, c as ptr)
     physics.physics_set_step_work(p, c as ptr, drive)
+    physics.physics_set_step_settle(p, c as ptr, press)
     return c
 }
 
@@ -556,7 +557,14 @@ before_step(state: ptr, step: float) {
 // own chassis.
 drive(state: ptr, step: float) {
     c = state as *Car
-    vehicle.step(c.car as *Vehicle, step)
+    vehicle.step_own(c.car as *Vehicle, step)
+}
+
+// What its tyres put on the loose bodies they stand on (#1692), once every
+// car has stepped: two cars may stand on one.
+press(state: ptr, step: float) {
+    c = state as *Car
+    vehicle.press_ground(c.car as *Vehicle)
 }
 
 // --- wheels torn off (#1403) -------------------------------------------------------------------------------
@@ -597,8 +605,8 @@ set_contact_time(c: *Car, seconds: float) {
 contact_time(c: *Car) -> float { return c.contact_time }
 
 // The stiffness of the chassis where its crush structure is at its rigid
-// stop, N/m (0: rigid, at once): a contact there lasts pi sqrt(mu / k),
-// mu the pair's reduced mass (blow_pulse).
+// stop, N/m (0: rigid, at once): a contact there closing at v peaks at
+// v sqrt(k mu), mu the pair's reduced mass (contact_of).
 set_stop_stiffness(c: *Car, newtons_per_metre: float) {
     if newtons_per_metre < 0.0 { newtons_per_metre = 0.0 }
     c.stop_stiffness = newtons_per_metre
@@ -655,16 +663,26 @@ chassis_hit(state: ptr, o: *GameObject, hit: *Collision) {
     if mass <= 0.0 { return }
     centre = dynamics.body_get_world_center(body)
     // The impulse on the chassis: back along the normal (from it into the
-    // other). Where its crush structure (feel's crumple) still crushes at
-    // that spot, the chassis slows at the structure's force and no faster:
-    // the solver stops a body in its step, the structure over its crush.
-    // Spent (its rigid stop, crumple.set_crush_length), the push is whole.
+    // other). The solver stops a body in its step, the structures between
+    // the two over their squeeze and crush: the chassis slows at the most
+    // force they pass (contact_of), and no faster, beside what the contact
+    // held up without closing. At a rigid stop the push is whole.
     push = math.normalize(hit.normal)
     impulse = hit.impulse
+    // A resting contact closes each step at what the step's own gravity
+    // gave the chassis toward it (#1629): that much is its weight held, not
+    // a blow. Read as a blow, a jack holding a car up loaded the links of
+    // its hanging wheels 20 kN a step.
+    fall = 0.0
+    if c.physics != null { fall = math.dot(physics.physics_gravity(c.physics as *Physics), push) * c.step_s }
+    if fall < 0.0 { fall = 0.0 }
+    closing = hit.speed - fall
+    contact = contact_of(c, o, hit, push, closing, mass)
     crushing = false
-    if c.crumple != null {
-        k0 = c.crumple as *Crumple
-        gives = crumple.force_at(k0, crumple.crushed_at(k0, hit.centre, math.neg(push)))
+    if contact.force > 0.0 && contact.force < crumple.RIGID {
+        gives = contact.peak
+        if closing > 0.0 && impulse > mass * closing { gives = gives + (impulse - mass * closing) / c.step_s }
+        if gives > contact.force { gives = contact.force }
         if gives * c.step_s < impulse {
             impulse = gives * c.step_s
             crushing = true
@@ -680,19 +698,11 @@ chassis_hit(state: ptr, o: *GameObject, hit: *Collision) {
     // slows at the structure's force: no blow reaches the links but that.
     // Read all as m dv / dt, a 505 kg car into a wall at 55.6 m/s loaded
     // its links 169 kN at 120 Hz, 299 kN at 240 and 548 kN at 480.
-    // A resting contact closes each step at what the step's own gravity
-    // gave the chassis toward it (#1629): that much is its weight held, not
-    // a blow. Read as a blow, a jack holding a car up loaded the links of
-    // its hanging wheels 20 kN a step.
     blow = 0.0
     centre_dv = impulse / mass
-    fall = 0.0
-    if c.physics != null { fall = math.dot(physics.physics_gravity(c.physics as *Physics), push) * c.step_s }
-    if fall < 0.0 { fall = 0.0 }
-    closing = hit.speed - fall
     if !crushing && closing > 0.0 && centre_dv > 0.000001 { blow = core.clampf(closing / centre_dv, 0.0, 1.0) }
     held = impulse * (1.0 - blow) / c.step_s
-    pulse = blow_pulse(c, hit.centre, push, closing, impulse, mass)
+    pulse = contact.pulse
     up = math.rotate_vector(xf.q, math.vec3(0.0, 1.0, 0.0))
     across_push = math.sub(push, math.mul_sv(math.dot(push, up), up))
     across_share = math.length(across_push)
@@ -735,53 +745,105 @@ chassis_hit(state: ptr, o: *GameObject, hit: *Collision) {
     }
 }
 
-// How long a contact's blow takes, s (#1634): the compression of the
-// struck structure as its crush (ae3d.crumple) gives it, 0 (at once) where
-// the chassis has none or it is spent. The structure is elastic up to its
-// yield speed v0 and crushes at its force F past it: a spring that just
-// reaches F at v0 on the pair's reduced mass mu has the stiffness
-// F^2 / (v0^2 mu), so a contact closing at v peaks at P = F min(v / v0, 1)
-// and, as a half-sine of the impulse mu v that stops it, lasts
-// pi mu v / (2 P). mu is the impulse over the closing speed the solver
-// stopped, at most the chassis's mass. Taken at once, as the solver stops
-// it, two 505 kg cars touching at 2.7 m/s loaded every link of both 71 kN
-// (sqrt(k m) of a 20.8 kg wheel on 1.4e8 N/m), against a corner's 11 to
-// 13 kN, and every wheel of both was torn off (Paddock's race).
+// What a contact passes between the chassis and what it met.
+struct Contact {
+    force: float                     // N, the most it can: the weaker structure's, crumple.RIGID at rigid stops, 0 where neither body has one
+    peak: float                      // N, the most it does, closing as it is
+    pulse: float                     // s, how long the blow takes as a half-sine; 0 at once
+}
+
+// The force a contact closing at `closing` m/s passes and how long it takes
+// (#1634, #1715). The two bodies press on each other with one force, so it
+// is the weaker of their crush structures' (ae3d.crumple), each at the
+// crush it has at that spot. Up to that force the two are springs, one
+// after the other: 1 / k is the sum of 1 / k of each given a stiffness
+// (crumple.set_stiffness; at its rigid stop, the car's set_stop_stiffness),
+// one given none adding no give. So a contact closing at v peaks at
+//   P = min(F, v sqrt(k mu)),
+// mu the pair's reduced mass, and as a half-sine of the impulse mu v that
+// stops it takes pi mu v / (2 P). mu is the impulse over the closing speed
+// the solver stopped, at most the chassis's mass.
 //
-// Where no crush structure gives the time (none attached, or none at that
+// With no stiffness given, the contact is taken to reach F at the weaker
+// structure's yield speed v0: P = F min(v / v0, 1). That is stiff: at 153
+// kN and 2 m/s, 2.3e7 N/m between two 505 kg cars, where a 1988 to 1991
+// survival cell's side is held to 9.8e5 at least; a touch at 2.3 to 3 m/s
+// tore wheels off in Paddock's race (#1715). Taken at once, as the solver
+// stops it, 2.7 m/s loaded every link of both 71 kN (sqrt(k m) of a 20.8
+// kg wheel on 1.4e8 N/m), against a corner's 11 to 13 kN.
+//
+// Where neither body gives a force (no crush structure, or none at that
 // point), the contact lasts the car's contact time (CONTACT_TIME,
 // set_contact_time, #1655). Taken at once there, two formula cars touching
 // nose to tail at 1 m/s loaded every link of both 23 to 34 kN, and at 2.7
 // m/s 65 to 92 kN, and tore all eight wheels off.
 //
-// A structure at its rigid stop (crumple.set_crush_length) crushes no more,
-// but two stiff bodies still touch for half an elastic period: given the
-// stop's stiffness k (set_stop_stiffness), pi sqrt(mu / k). Given none, at
-// once. A road car's bumper time is no stop's: at 0.1 s a GT's rigid cell
-// into a wall at 200 km/h loaded its links 24.9 kN, not the 2.9 MN at once.
-blow_pulse(c: *Car, point: Vec3, push: Vec3, closing: float, impulse: float, mass: float) -> float {
-    if closing <= 0.0 || impulse <= 0.0 { return 0.0 }
-    if c.crumple == null { return c.contact_time }
-    k0 = c.crumple as *Crumple
-    v0 = crumple.yield_speed(k0)
-    force = crumple.force_at(k0, crumple.crushed_at(k0, point, math.neg(push)))
-    if force >= PULSE_RIGID {
-        if c.stop_stiffness <= 0.0 { return 0.0 }
-        mu_stop = impulse / closing
-        if mu_stop > mass { mu_stop = mass }
-        return core.PI * core.sqrt_of(mu_stop / c.stop_stiffness)
+// At rigid stops with no stiffness given, at once. A road car's bumper time
+// is no stop's: at 0.1 s a GT's rigid cell into a wall at 200 km/h loaded
+// its links 24.9 kN, not the 2.9 MN at once.
+contact_of(c: *Car, o: *GameObject, hit: *Collision, push: Vec3, closing: float, mass: float) -> Contact {
+    back = math.neg(push)
+    ours = c.crumple as *Crumple
+    theirs = crumple.of(hit.other)
+    out = Contact { force: 0.0, peak: 0.0, pulse: 0.0 }
+    v0 = 0.0
+    soft = 0.0                       // m/N, the two springs' give
+    side = 0
+    while side < 2 {
+        k = ours
+        by = hit.other
+        way = back
+        stop = c.stop_stiffness
+        if side == 1 {
+            k = theirs
+            by = o
+            way = push
+            stop = stop_stiffness_of(hit.other)
+        }
+        side = side + 1
+        if k != null {
+            force = crumple.force_at(k, crumple.crushed_after(k, by, hit, way))
+            if force > 0.0 {
+                if out.force <= 0.0 || force < out.force {
+                    out.force = force
+                    v0 = crumple.yield_speed(k)
+                }
+                spring = crumple.stiffness(k)
+                if force >= crumple.RIGID { spring = stop }
+                if spring > 0.0 { soft = soft + 1.0 / spring }
+            }
+        }
     }
-    if v0 <= 0.0 || force <= 0.0 { return c.contact_time }
-    mu = impulse / closing
+    if out.force <= 0.0 {
+        if closing > 0.0 { out.pulse = c.contact_time }
+        return out
+    }
+    out.peak = out.force
+    if closing <= 0.0 || hit.impulse <= 0.0 { return out }
+    mu = hit.impulse / closing
     if mu > mass { mu = mass }
-    peak = force
-    if closing < v0 { peak = force * closing / v0 }
-    return core.PI * mu * closing / (2.0 * peak)
+    if soft > 0.0 {
+        elastic = closing * core.sqrt_of(mu / soft)
+        if elastic < out.peak { out.peak = elastic }
+    } else {
+        if out.force >= crumple.RIGID { return out }
+        if v0 <= 0.0 {
+            out.pulse = c.contact_time
+            return out
+        }
+        if closing < v0 { out.peak = out.force * closing / v0 }
+    }
+    out.pulse = core.PI * mu * closing / (2.0 * out.peak)
+    return out
 }
 
-// A structure's force past which it is taken as rigid (ae3d.crumple's
-// rigid stop gives 1e30).
-const PULSE_RIGID = 1.0e20
+// The stiffness given to the rigid stop of the car on `o`, 0 for none.
+stop_stiffness_of(o: *GameObject) -> float {
+    if o == null { return 0.0 }
+    h = behaviour.object_find_component(o, KIND_CAR_HITS)
+    if h == null { return 0.0 }
+    return (h.state as *Car).stop_stiffness
+}
 
 // The most a mass m on a spring of angular frequency `omega` (rad/s) is
 // loaded, over m and the chassis's change of speed dv, when the chassis
@@ -835,7 +897,7 @@ pulse_rate(omega: float, pulse: float) -> float {
 // corner's links 18.6 kN, and in races contacts at 2 to 4 m/s tore wheels
 // off at 36 to 500 kN.
 //
-// The change comes over `pulse` seconds, the contact's (blow_pulse, #1634):
+// The change comes over `pulse` seconds, the contact's (contact_of, #1634):
 // each part's load is then the most a mass on that spring takes from the
 // chassis's acceleration over it (pulse_rate), which is sqrt(k m) times the
 // change for a pulse far shorter than the spring's period (0: at once) and
