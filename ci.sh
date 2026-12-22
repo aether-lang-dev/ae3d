@@ -403,6 +403,7 @@ JOBS="${AE3D_CI_JOBS:-$( (nproc || sysctl -n hw.ncpu) 2>/dev/null || echo 2 )}"
 export BUILD_DIR="${TMPDIR:-/tmp}/ae3d_builds"
 
 . scripts/worker_pool.sh
+. scripts/engine_library.sh
 
 build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     target=${1##*/}
@@ -1106,72 +1107,13 @@ engine_library_said() {   # after the suites' builds: how the library went
     fi
 }
 
-# The library from the last run, while nothing it is built from has changed:
-# kept under AE3D_AETHERC_CACHE (the workflow restores and saves that
-# directory with the compile cache), with a stamp that hashes every file
-# under src/ and deps/aephysics plus the native platform sources and DLSS
-# stub used by ae build, path and content, the ae and aetherc it was
-# built by, and how. Built anew on every shard of every run, it was the
-# longest thing in a warm linux-3's build step: 361 s, where the 48 suites
-# that stayed on build.sh took 424 s from their own cache. A run whose change
-# touches the engine builds it once again, and stores it for the next.
-# Both packages, ae3d and aephysics, exported from the one library (Aether
-# 0.1005's several packages in one library): a suite that imports
-# aephysics.* itself resolves it to the library's copy, the one the engine's
-# world runs on, and builds against it like any other. Built from source
-# instead (one copy of aephysics in the library, another in the suite), the
-# 17 suites that import aephysics compiled the whole engine again on every
-# runner: about 7 min each on a macOS leg (#1682).
-LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics --shared-runtime --with=fs,net,os,extern --lib src"
-engine_library_stamp() {
-    if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
-    {
-        $lib_sum "$(command -v ae)" "$(command -v aetherc)" | cut -d' ' -f1 || return 1
-        echo "$LIB_BUILD_ARGS"
-        # The package carries the linker's rpath as well as the compiled
-        # engine. A different dependency prefix needs a fresh library.
-        if [ -n "${AETHER_CFLAGS_EXTRA:-}${AETHER_LDFLAGS_EXTRA:-}" ]; then
-            printf '%s\n' "${AETHER_CFLAGS_EXTRA:-}" "${AETHER_LDFLAGS_EXTRA:-}"
-        fi
-        find src deps/aephysics native/platform native/dlss/stub.c native/dlss/streamline.h \
-            -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
-            tr '\n' '\0' | xargs -0 $lib_sum
-    } | $lib_sum | cut -d' ' -f1
-}
-
 engine_library() {   # engine_library <dir> <ext>
     lib_dir="$1"
-    lib_file="libae3d.$2"
     lib_started=$SECONDS
-    lib_cache=""
-    lib_from=built
-    if [ -n "${AE3D_AETHERC_CACHE:-}" ]; then
-        # A partial hash cannot identify a package. Skip both restore
-        # and save if a dependency could not be read.
-        if lib_stamp="$(engine_library_stamp)" && [ -n "$lib_stamp" ]; then
-            lib_cache="$AE3D_AETHERC_CACHE/libae3d"
-        else
-            echo "libae3d cache disabled because a build input could not be hashed" >&2
-        fi
-        if [ -n "$lib_cache" ] && [ -f "$lib_cache/$lib_file" ] && [ -f "$lib_cache/stamp" ] &&
-           [ "$(cat "$lib_cache/stamp")" = "$lib_stamp" ] &&
-           cp "$lib_cache/$lib_file" "$lib_dir/$lib_file" &&
-           cp "$lib_cache/build.log" "$lib_dir/build.log"; then
-            lib_from=cached
-        fi
-    fi
-    if [ "$lib_from" = built ]; then
-        if ! ae build $LIB_BUILD_ARGS -o "$lib_dir/$lib_file" >"$lib_dir/build.log" 2>&1; then
-            echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
-            mv "$lib_dir/state.part" "$lib_dir/state"
-            return 0
-        fi
-        if [ -n "$lib_cache" ]; then
-            rm -rf "$lib_cache"
-            mkdir -p "$lib_cache"
-            cp "$lib_dir/$lib_file" "$lib_dir/build.log" "$lib_cache/" &&
-                printf '%s' "$lib_stamp" >"$lib_cache/stamp"
-        fi
+    if ! engine_library_package "$lib_dir" "libae3d.$2"; then
+        echo "failed $((SECONDS - lib_started))" >"$lib_dir/state.part"
+        mv "$lib_dir/state.part" "$lib_dir/state"
+        return 0
     fi
     # The catalog can omit individual exports. Classify direct calls
     # once before publishing state, for both fresh and restored packages.

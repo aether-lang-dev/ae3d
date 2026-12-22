@@ -18,8 +18,12 @@ cleanup() {
     rm -f "$tmp/VkLayer_khronos_validation.json"
     if [ -d "$tmp/stamp" ]; then
         rm -f "$tmp/stamp/native/platform/metal_surface.m" "$tmp/stamp/native/dlss/"{stub.c,streamline.h,streamline.cpp}
-        rm -f "$tmp/stamp/"{ae,aetherc,stamp.sh}
-        rmdir "$tmp/stamp/"{src,deps/aephysics,deps,native/platform,native/dlss,native} "$tmp/stamp"
+        rm -f "$tmp/stamp/"{ae,aetherc,builds,refuse,scripts/engine_library.sh}
+        rm -f "$tmp/stamp/cache/libae3d/"{stamp,build.log,libae3d.so,libae3d.dylib}
+        for dir in cache/libae3d cache; do
+            if [ -d "$tmp/stamp/$dir" ]; then rmdir "$tmp/stamp/$dir"; fi
+        done
+        rmdir "$tmp/stamp/"{scripts,src,deps/aephysics,deps,native/platform,native/dlss,native} "$tmp/stamp"
     fi
     rm -f "$tmp/pinned" "$tmp/pinned_all" "$tmp/next" "$tmp/d.ae" "$tmp/e.ae" "$tmp/f.ae" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/tests/test_settle.ae" "$tmp/tests/test_walk_round_body.ae" "$tmp/test_settle.status" "$tmp/test_walk_round_body.status"
@@ -66,9 +70,10 @@ trap cleanup EXIT
 # by ae build can invalidate this cache. The SDK adapter stays separate.
 (
     mkdir -p "$tmp/stamp/"{src,deps/aephysics,native/platform,native/dlss}
-    sed -n '/^LIB_BUILD_ARGS=/,/^}/p' ci.sh > "$tmp/stamp/stamp.sh"
+    mkdir -p "$tmp/stamp/scripts"
+    cp scripts/engine_library.sh "$tmp/stamp/scripts/"
     cd "$tmp/stamp"
-    . ./stamp.sh
+    . scripts/engine_library.sh
     touch ae aetherc native/platform/metal_surface.m native/dlss/{stub.c,streamline.h}
     chmod +x ae aetherc
     export PATH="$PWD:$PATH"
@@ -83,6 +88,30 @@ trap cleanup EXIT
         before="$after"
     done
     [ "$before" != "$(AETHER_LDFLAGS_EXTRA=-L/sample engine_library_stamp)" ]
+    # The workflow's own steps: the same stamp on the command line, one
+    # build for it, the stored package after that, and a new build once
+    # an input changes. A build that fails stores nothing.
+    [ "$before" = "$(bash scripts/engine_library.sh stamp)" ]
+    cat > ae <<'EOF'
+#!/bin/sh
+[ -f refuse ] && { echo "error: refused"; exit 1; }
+echo built >> builds
+for out; do :; done
+echo package > "$out"
+EOF
+    export AE3D_AETHERC_CACHE="$PWD/cache"
+    bash scripts/engine_library.sh build | grep -q 'libae3d built'
+    [ "$(cat cache/libae3d/stamp)" = "$(bash scripts/engine_library.sh stamp)" ]
+    bash scripts/engine_library.sh build | grep -q 'libae3d cached'
+    [ "$(wc -l < builds)" -eq 1 ]
+    echo another > native/dlss/stub.c
+    touch refuse
+    if bash scripts/engine_library.sh build > /dev/null 2>&1; then exit 1; fi
+    [ "$(cat cache/libae3d/stamp)" != "$(bash scripts/engine_library.sh stamp)" ]
+    rm -f refuse
+    bash scripts/engine_library.sh build | grep -q 'libae3d built'
+    [ "$(wc -l < builds)" -eq 2 ]
+    unset AE3D_AETHERC_CACHE
     rm -f native/dlss/streamline.h
     if engine_library_stamp >/dev/null 2>&1; then exit 1; fi
 )
