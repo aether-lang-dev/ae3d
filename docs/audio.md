@@ -132,6 +132,25 @@ reads whether anything is heard: a device or a headless mix. What makes
 sound itself checks it: with nothing open, ae3d.car makes no voice (#1358),
 so a hidden measuring run costs what the game does with its sound off.
 
+### Reading between samples (#1658)
+
+A source played at another rate than the mix, at a pitch or with a Doppler
+shift is read between its samples. By default `std.audio` reads it by a
+straight line (`audio.RESAMPLER_LINEAR`), whose response is a sinc squared:
+a 15 kHz tone in a 44,100 Hz stream plays 3.44 dB down in a 48,000 Hz mix,
+and a source at pitch 0.9 (going away at 38 m/s) loses 2.88 dB at its top.
+`audio.set_resampler(audio.RESAMPLER_SINC)` before `attach` reads it through
+`std.audio`'s band-limited windowed sinc instead: both keep 15 kHz within
+0.1 dB of 1 kHz (`tests/test_audio_resample.ae`). The choice is the next
+attach's, and is refused while one is open.
+
+The sinc becomes the default with the Aether release that fixes
+aether#4160. Before that fix, a source on a bus (a `std.audio` group) was
+heard one render call late through the sinc, and with it any volume set
+between two renders. A source moving from 2 m to 4 m began its ramp
+2.5 ms late, a render later, at the same slope (`tests/test_audio.ae`
+fails two checks under the sinc on v0.1013.0, none under the line).
+
 ## Measured
 
 `tests/test_audio.ae` uses a headless engine stepped by hand and a
@@ -473,8 +492,23 @@ car.sound_generated(c, 10, exhaust_made, left_bank, level, 48000)
 car.sound_outlet_generated(c, exhaust_made, right_bank, level, right_pipe)
 ```
 
-- The car asks for `VOICE_CHUNK` (256) samples a call, on the game's thread
-  as each step needs them, kept ahead of the mixer as a voice is.
+- The car asks for `VOICE_CHUNK` (256) samples a call, kept ahead of the
+  mixer as a voice is. The step plans the chunks (how many, each one's
+  revs, load and fade) and hands them to a worker (`ae3d.jobs.submit`, the
+  pool's background lane); the frame goes on while they are made, and the
+  sound collects them (`audio.add_join`) before it places and mixes the
+  frame's sources. With no pool (`AE3D_JOBS=1`) they are made at the step,
+  as before. Either way the mix is the same.
+- `made` runs on that worker. It may touch its own state and read-only
+  tables, and nothing the game changes meanwhile. What else a chunk is
+  heard with is taken at the step for it, and read in `made` from the car:
+  `car.chunk_listener(c)` (the listener in the chassis's own frame, moved
+  a chunk at a time from the last step's place to this one's, for each
+  pipe's delay and level), `car.chunk_seconds(c)` (the car's sound clock),
+  `car.chunk_gear(c)`, `car.chunk_throttle(c)` (the pedal), and
+  `car.chunk_user(c, i)`: the game's own values, `car.VOICE_USER` (4) of
+  them, set with `car.set_voice_user(c, i, v)` between steps and taken at
+  the next step, as the revs are.
 - Each chunk is asked at its own revs and load, moved a chunk at a time
   from the last step's to this one's, so nothing steps in stairs at a
   frame's rate. The load is 0 off load to 1 full, with the drive cut (a
@@ -494,6 +528,17 @@ procedural sound waves. A car with a sine for each pipe, held in neutral
 for 2 s: 672 chunks asked a pipe, the revs between chunks never jumping
 more than 0.12%, and the mix's largest step 0.01007 against the sine's own
 0.01003 (`tests/test_engine_voice`).
+
+Made at the step, Paddock's 24 cars' voices cost a frame 2.96 ms of its
+6.67 (#1569). Eight voices of a sine and 100 more a sample, 120 frames
+(`tests/test_engine_voice`, i7-13700K, the middle of three runs):
+
+| Made | A frame's update | The voices' own |
+|---|---|---|
+| At the step (`AE3D_JOBS=1`) | 3.51 ms | 3.41 ms |
+| On a pool of 4 | 1.40 ms | 1.29 ms |
+
+The mix's samples sum to exactly the same both ways.
 
 ### Levels
 
@@ -582,9 +627,13 @@ and its fields in the file.
 
 ## Not yet
 
-A generated sound is made on the game's thread. Made on the mixer's, as
-FMOD's DSP callbacks are, it needs std.audio to pull a source through a
-callback (aether's audio has streams the game pushes to, not pulls).
+A generated sound is made on a worker, a frame ahead of the mixer. Made on
+the mixer's own thread, as FMOD's DSP callbacks are, it would need
+std.audio to pull a source through a callback (aether's audio has streams
+the game pushes to, not pulls).
+
+The band-limited resampler is not the default until aether#4160 is released
+(Reading between samples, above).
 
 OGG Vorbis is aether#2364; until then a game decodes its engine recordings
 itself and hands `voice_new` the samples.
