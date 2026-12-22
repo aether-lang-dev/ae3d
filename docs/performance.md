@@ -319,6 +319,31 @@ In code, call `profiler.watch_peak(id, budget_ns)` before measuring. Read
 the profiler. Resetting the measurements keeps the watch and clears the
 snapshot. Use `watch_peak(-1, 0)` to disable it.
 
+### What do the slowest frames have in common?
+
+A 1 percent low is many frames, and each section's own `worst` falls in a
+different one. `AE3D_PROFILE_WORST=n` keeps the `n` slowest frames whole
+(up to 256), by the section `AE3D_PROFILE_PEAK` names or by the whole loop
+where it names none, and says them slowest first (#1695):
+
+```sh
+AE3D_PROFILE=1 AE3D_PROFILE_WORST=20 ./build/plaza_showcase
+```
+
+Each frame begins with a `slow <rank> frame=<number>` line. Its sections
+follow, those furthest over their own mean first, each with its time in
+that frame, its mean, the difference and its calls. A section is named where
+it took 50 microseconds or more, or where most frames do not run it at all.
+
+Four sections time what most frames do not do, so a slow frame says whether
+it was one of these: `vulkan: pipelines made`, `vulkan: memory made`,
+`vulkan: ray structures made` and `vulkan: device waits` (the whole device
+waited on, as when a target is resized).
+
+In code, `profiler.keep_slowest(count)` keeps them, `slowest()` says how
+many are kept, and `slowest_frame(rank)`, `slowest_ns(rank, id)` and
+`slowest_calls(rank, id)` read them, rank 0 the slowest.
+
 ### Replaying Plaza
 
 To watch the Plaza street scene, run `AE3D_PLAZA=1 ./build/plaza_showcase`.

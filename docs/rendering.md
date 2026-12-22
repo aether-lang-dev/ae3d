@@ -3388,6 +3388,15 @@ cost to what it shows:
   frame, and moves a box while its view is not drawn; `tests/test_view_ring`
   holds, with no GPU, that no buffer is taken while a frame in flight may
   read it.
+- **A still stream's ray records are kept while its copies stand where they
+  are** (#1698). A new phase, colour or datum leaves them, and so does a draw
+  count set to what it already is. A record is kept where it lies in the
+  buffer, so the streams whose number of copies has stood for 300 frames are
+  laid first, then those whose number changes, then the models drawn on their
+  own: a tyre mark more, or a crate shown, no longer moves every stand and
+  tree after it. A stream first seen counts as settled until its number
+  changes. `perf rays` under `AE3D_PERF=1` says the records `kept=` and
+  `written=` a frame. `tests/test_ray_records` holds each case.
 
 The scene's settings are shared: the post chain, the shadow distance, the sky,
 the models, the lights and the textures. A view does not run the probes (it
