@@ -390,7 +390,7 @@ void main() {
     vec3 frag_pos = frag_pos0;
     vec4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     vec4 clip_now = clip_now0;
-    vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
     vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;

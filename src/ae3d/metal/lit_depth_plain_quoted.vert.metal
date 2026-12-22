@@ -739,7 +739,7 @@ vertex ae_lit_depth_plain_vertex_out ae_lit_depth_plain_vertex_vertex(
     }
     float4 placed_at = ((draw.light_space * model_matrix) * posed);
     float3 world_pos0 = (model_matrix * posed).xyz;
-    float3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
+    float3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : float3(1.0, 1.0, 1.0);
     float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
     float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;

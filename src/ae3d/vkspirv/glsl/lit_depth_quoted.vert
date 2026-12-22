@@ -529,7 +529,7 @@ void main() {
     }
     vec4 placed_at = ((draw.light_space * model_matrix) * posed);
     vec3 world_pos0 = (model_matrix * posed).xyz;
-    vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
     vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;

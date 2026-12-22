@@ -12,15 +12,20 @@
 // One storage buffer a frame in flight for the window and for each view
 // (ae3d.vkviewring; set 2, binding 5), of vec4s:
 //   - an entry for every custom index from 0 (the instance's, vkrays): its
-//     first triangle's vec4 and the surfaces' first vec4, then the bounce's
-//     material and normal offsets (zero when absent); -1 in x
-//     for an index that is no cut-out's;
+//     first triangle's vec4 and the surfaces' first vec4, then its first
+//     material's and its corners' (the bounce's, below; zero when absent);
+//     -1 in x for an index that is no cut-out's;
 //   - then the surfaces: a mesh's triangles, two vec4s each, its corners'
 //     UVs (u0 v0 u1 v1) and then u2 v2, its cover's first vec4 counted from
 //     the surfaces' first, and its cover's width times 4096 plus its height
 //     -- 0 for a triangle of a group that is not cut, which is a hit;
 //   - and the covers (vktexture.cover_pack: a cutout texture's texels at or
-//     past its cutout, sixteen a float), each where its triangles say.
+//     past its cutout, sixteen a float), each where its triangles say;
+//   - then what a mirror's ray shades a hit with (bounce_begin): the
+//     materials, two vec4s each (colour and metalness, glow and roughness),
+//     a model's groups' one after the other;
+//   - and the corners, a vec4 a triangle: its corners' normals, and in the
+//     last float its own normal times 64 plus its group.
 // The surfaces and the covers are made once a mesh and once a texture, kept
 // on the host, and copied into a buffer when it has not had them
 // since they last grew; the entries are written every frame.
@@ -31,9 +36,10 @@ import ae3d.vkhost (HostBuffer)
 import ae3d.vktexture
 import ae3d.vkviewring
 import ae3d.geometry
+import ae3d.core
 
 exports (
-    normals_new, normals_free, bounce, begin, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
+    corners_new, corners_find, corners_free, corners_fit, bounce_begin, bounce_material, GROUPS_MOST, begin, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -77,7 +83,7 @@ var g_entry_count = 0
 var g_entry_room = 0
 
 // One buffer, and what its last frame left in it: how many entries it has
-// room for, the surfaces' version it holds, and the tables of normals, in
+// room for, the surfaces' version it holds, and the tables of corners, in
 // the order they were laid, each by its number and where it starts. A
 // view's own (ae3d.vkviewring), so what one holds is what the same camera's
 // last frame there laid.
@@ -94,26 +100,138 @@ var g_ring: ptr = null               // *ViewRing: which table a view writes
 var g_tables: ptr = null             // CutTable[g_table_room], by the ring's places
 var g_table_room = 0
 var g_place = 0 - 1                  // the table this frame writes, -1 before the first frame
-var g_laid: ptr = null               // *Normals[g_laid_room]: this frame's tables of normals, in order
+var g_laid: ptr = null               // *Corners[g_laid_room]: this frame's tables of corners, in order
 var g_laid_count = 0
 var g_laid_room = 0
-var g_numbered = 0                   // the tables of normals numbered so far
+var g_numbered = 0                   // the tables of corners numbered so far
 
-// Four triangle normals per vec4. Octahedral encoding fits two 12-bit
-// coordinates in the exact integer range of an f32. The shape owns its
-// table, shared by every instance and released with the mesh.
-struct Normals {
+// A mesh's triangles for the bounce: four floats each, its three corners'
+// normals and its own with its group, for one way of its indices into groups
+// (`key`; a mesh two models share may be grouped two ways). Octahedral, 12
+// bits an axis for a corner's and 9 for its own, whole numbers under 2^24,
+// which a float holds exactly. The shape owns its tables, shared by every
+// instance and released with the mesh.
+struct Corners {
     data: ptr
-    words: int
+    vecs: int                        // vec4s: one a triangle
+    key: int
+    next: ptr                        // *Corners: the mesh's, grouped another way
     number: int                      // its own, from 1: a freed table's is no other's
     batch: long
     offset: int
 }
 
+// The groups a triangle can name; a model of more has the rest in the last,
+// whose material is their mean.
+const GROUPS_MOST = 64
+const CORNER_LEVELS = 4095.0
+const FLAT_LEVELS = 511.0
+// The table's vec4s at the most: the portable 128 MiB of a storage buffer,
+// and its addresses exact in a float.
+const TABLE_MOST = 8388608
+
 var g_batch: long = 0
 var g_words = 0
 
-normal_word(mesh: ptr, a: int, b: int, c: int) -> float {
+// A direction in `levels` + 1 steps an axis, the second axis over the first;
+// (0, 1, 0)'s for none.
+oct_word(x: float, y: float, z: float, levels: float) -> int {
+    ax = core.abs_of(x)
+    ay = core.abs_of(y)
+    az = core.abs_of(z)
+    scale = ax + ay + az
+    u = 0.0
+    v = 0.0
+    if scale > 0.0 {
+        u = x / scale
+        v = z / scale
+        if y < 0.0 {
+            u = 1.0 - az / scale
+            v = 1.0 - ax / scale
+            if x < 0.0 { u = 0.0 - u }
+            if z < 0.0 { v = 0.0 - v }
+        }
+    }
+    half = levels * 0.5
+    return ((u + 1.0) * half + 0.5) as int + (((v + 1.0) * half + 0.5) as int) * (levels as int + 1)
+}
+
+// The corner normal of vertex `v` where it is on its triangle's own side
+// (`n`): a vertex with none, or one that faces away from it, takes the
+// triangle's, which the raster pass would show as unlit.
+corner_word(mesh: ptr, v: int, n: Vec3) -> float {
+    x = geometry.mesh_norm_x(mesh, v)
+    y = geometry.mesh_norm_y(mesh, v)
+    z = geometry.mesh_norm_z(mesh, v)
+    if x * n.x + y * n.y + z * n.z <= 0.0 { return oct_word(n.x, n.y, n.z, CORNER_LEVELS) as float }
+    return oct_word(x, y, z, CORNER_LEVELS) as float
+}
+
+// The table of `first`'s chain grouped by `key`, or null.
+corners_find(first: @keep ptr, key: int) -> ptr {
+    at = first
+    while at != null {
+        if (at as *Corners).key == key { return at }
+        at = (at as *Corners).next
+    }
+    return null
+}
+
+// `mesh`'s table for `count` indices in `groups` groups (each `firsts[g]`
+// and `counts[g]` of them; 0 groups: one), under `key`, before `next` in its
+// chain; null for a mesh that is not those indices.
+corners_new(mesh: ptr, count: int, key: int, groups: int, firsts: int[], counts: int[], next: @keep ptr) -> ptr {
+    if mesh == null || count < 3 { return null }
+    indexed = geometry.mesh_index_count(mesh) > 0
+    if indexed && geometry.mesh_index_count(mesh) != count { return null }
+    if !indexed && geometry.mesh_vertex_count(mesh) != count { return null }
+    n = calloc(1, sizeof(Corners)) as *Corners
+    if n == null { return null }
+    n.vecs = count / 3
+    n.data = calloc(n.vecs, VEC4_BYTES)
+    if n.data == null {
+        free(n as ptr)
+        return null
+    }
+    g_numbered = g_numbered + 1
+    n.number = g_numbered
+    n.key = key
+    n.next = next
+    words = (n.data as f32[])[0..n.vecs * 4]
+    t = 0
+    while t < n.vecs {
+        a = t * 3
+        b = a + 1
+        c = a + 2
+        if indexed {
+            a = geometry.mesh_index_at(mesh, a)
+            b = geometry.mesh_index_at(mesh, b)
+            c = geometry.mesh_index_at(mesh, c)
+        }
+        own = triangle_normal(mesh, a, b, c)
+        words[t * 4] = corner_word(mesh, a, own) as f32
+        words[t * 4 + 1] = corner_word(mesh, b, own) as f32
+        words[t * 4 + 2] = corner_word(mesh, c, own) as f32
+        words[t * 4 + 3] = (oct_word(own.x, own.y, own.z, FLAT_LEVELS) * GROUPS_MOST) as f32
+        t = t + 1
+    }
+    g = 1
+    while g < groups {
+        name = g
+        if name > GROUPS_MOST - 1 { name = GROUPS_MOST - 1 }
+        t = (firsts[g] + 2) / 3
+        while t < n.vecs && t * 3 < firsts[g] + counts[g] {
+            word = words[t * 4 + 3] as int
+            words[t * 4 + 3] = (word - word % GROUPS_MOST + name) as f32
+            t = t + 1
+        }
+        g = g + 1
+    }
+    return n as ptr
+}
+
+// A triangle's own normal, not of unit length.
+triangle_normal(mesh: ptr, a: int, b: int, c: int) -> Vec3 {
     ax = geometry.mesh_pos_x(mesh, a)
     ay = geometry.mesh_pos_y(mesh, a)
     az = geometry.mesh_pos_z(mesh, a)
@@ -123,82 +241,46 @@ normal_word(mesh: ptr, a: int, b: int, c: int) -> float {
     vx = geometry.mesh_pos_x(mesh, c) - ax
     vy = geometry.mesh_pos_y(mesh, c) - ay
     vz = geometry.mesh_pos_z(mesh, c) - az
-    x = uy * vz - uz * vy
-    y = uz * vx - ux * vz
-    z = ux * vy - uy * vx
-    ax0 = x
-    ay0 = y
-    az0 = z
-    if x < 0.0 { ax0 = 0.0 - x }
-    if y < 0.0 { ay0 = 0.0 - y }
-    if z < 0.0 { az0 = 0.0 - z }
-    scale = ax0 + ay0 + az0
-    if scale <= 0.0 { return 0.0 }
-    u = x / scale
-    v = z / scale
-    if y < 0.0 {
-        u = 1.0 - az0 / scale
-        v = 1.0 - ax0 / scale
-        if x < 0.0 { u = 0.0 - u }
-        if z < 0.0 { v = 0.0 - v }
-    }
-    return (((u + 1.0) * 2047.5 + 0.5) as int + (((v + 1.0) * 2047.5 + 0.5) as int) * 4096) as float
+    return core.vec3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
 }
 
-normals_new(mesh: ptr, count: int) -> ptr {
-    if mesh == null || count < 3 { return null }
-    indexed = geometry.mesh_index_count(mesh) > 0
-    if indexed && geometry.mesh_index_count(mesh) != count { return null }
-    if !indexed && geometry.mesh_vertex_count(mesh) != count { return null }
-    n = calloc(1, sizeof(Normals)) as *Normals
-    if n == null { return null }
-    g_numbered = g_numbered + 1
-    n.number = g_numbered
-    n.words = (count / 3 + 3) / 4
-    n.data = calloc(n.words, VEC4_BYTES)
-    if n.data == null {
-        free(n as ptr)
-        return null
+// A mesh's tables freed, the whole chain.
+corners_free(first: ptr) {
+    at = first
+    while at != null {
+        next = (at as *Corners).next
+        free((at as *Corners).data)
+        free(at)
+        at = next
     }
-    words = (n.data as f32[])[0..n.words * 4]
-    t = 0
-    while t < count / 3 {
-        a = t * 3
-        b = a + 1
-        c = a + 2
-        if indexed {
-            a = geometry.mesh_index_at(mesh, a)
-            b = geometry.mesh_index_at(mesh, b)
-            c = geometry.mesh_index_at(mesh, c)
-        }
-        words[t] = normal_word(mesh, a, b, c) as f32
-        t = t + 1
-    }
-    return n as ptr
 }
 
-normals_free(data: ptr) {
-    if data == null { return }
-    free((data as *Normals).data)
-    free(data)
+// Whether this frame's table has room for `corners` too: with none, what
+// they are of is left out of the mirrors, not every ray out of the frame.
+corners_fit(corners: ptr) -> bool {
+    n = corners as *Corners
+    if n.batch == g_batch { return true }
+    // The entries' room and two materials' each are the rest of it.
+    return n.vecs <= TABLE_MOST - TABLE_SPARE - g_static_count - g_words
 }
+const TABLE_SPARE = 1048576
 
+// What entry `index` is shaded with: its corners, and its materials' first
+// in this frame's (8 floats each).
 struct Bounce {
-    normals: ptr
-    red: float
-    green: float
-    blue: float
-    er: float
-    eg: float
-    eb: float
-    metal: float
-    rough: float
+    corners: ptr
+    first: int
 }
 var g_bounces: ptr = null
 var g_bounce_room = 0
+var g_materials: ptr = null          // f32[g_material_room * 8], as they go into the table
+var g_material_count = 0
+var g_material_room = 0
 
-bounce(index: int, normals: @keep ptr, red: float, green: float, blue: float, er: float, eg: float, eb: float, metal: float, rough: float) {
-    if index < 0 || normals == null { return }
+// Entry `index` is shaded with `corners` and the `count` materials that
+// follow (bounce_material), one for each group its corners name.
+bounce_begin(index: int, corners: @keep ptr) {
+    if index < 0 || corners == null { return }
     if index >= g_entry_count { entry(index, 0 - 1) }
     if g_entry_room > g_bounce_room {
         grown = calloc(g_entry_room, sizeof(Bounce))
@@ -210,20 +292,13 @@ bounce(index: int, normals: @keep ptr, red: float, green: float, blue: float, er
         g_bounce_room = g_entry_room
     }
     item = (g_bounces + index * sizeof(Bounce)) as *Bounce
-    item.normals = normals
-    item.red = red
-    item.green = green
-    item.blue = blue
-    item.er = er
-    item.eg = eg
-    item.eb = eb
-    item.metal = metal
-    item.rough = rough
-    n = normals as *Normals
+    item.corners = corners
+    item.first = g_material_count
+    n = corners as *Corners
     if n.batch != g_batch {
         n.batch = g_batch
         n.offset = g_words
-        g_words = g_words + n.words
+        g_words = g_words + n.vecs
         if g_laid_count == g_laid_room {
             room = g_laid_room * 2
             if room == 0 { room = 64 }
@@ -235,38 +310,54 @@ bounce(index: int, normals: @keep ptr, red: float, green: float, blue: float, er
             g_laid = grown
             g_laid_room = room
         }
-        (g_laid as ptr[])[0..g_laid_room][g_laid_count] = normals
+        (g_laid as ptr[])[0..g_laid_room][g_laid_count] = corners
         g_laid_count = g_laid_count + 1
     }
 }
 
-// Entry `index`'s material, and where its normals start.
+// The next material of the entry begun (bounce_begin): its colour and
+// metalness, its glow and roughness.
+bounce_material(red: float, green: float, blue: float, metal: float, er: float, eg: float, eb: float, rough: float) {
+    if g_material_count == g_material_room {
+        room = g_material_room * 2
+        if room == 0 { room = 256 }
+        grown = calloc(room, VEC4_BYTES * 2)
+        if g_materials != null {
+            memcpy(grown, g_materials, (g_material_count * VEC4_BYTES * 2) as long)
+            free(g_materials)
+        }
+        g_materials = grown
+        g_material_room = room
+    }
+    out = (g_materials as f32[])[0..g_material_room * 8]
+    o = g_material_count * 8
+    out[o] = red as f32
+    out[o + 1] = green as f32
+    out[o + 2] = blue as f32
+    out[o + 3] = metal as f32
+    out[o + 4] = er as f32
+    out[o + 5] = eg as f32
+    out[o + 6] = eb as f32
+    out[o + 7] = rough as f32
+    g_material_count = g_material_count + 1
+}
+
+// Where entry `index`'s materials and corners start, in it.
 write_bounce(target: ptr, index: int, base: int) {
     if index >= g_bounce_room { return }
     item = (g_bounces + index * sizeof(Bounce)) as *Bounce
-    if item.normals == null { return }
-    n = item.normals as *Normals
-    address = base + index * 2
-    first = base + g_entry_count * 2 + n.offset
+    if item.corners == null { return }
     out = target as f32[]
-    out[index * 4 + 2] = address as f32
-    out[index * 4 + 3] = first as f32
-    out[address * 4] = item.red as f32
-    out[address * 4 + 1] = item.green as f32
-    out[address * 4 + 2] = item.blue as f32
-    out[address * 4 + 3] = item.metal as f32
-    out[address * 4 + 7] = item.rough as f32
-    out[address * 4 + 4] = item.er as f32
-    out[address * 4 + 5] = item.eg as f32
-    out[address * 4 + 6] = item.eb as f32
+    out[index * 4 + 2] = (base + item.first * 2) as f32
+    out[index * 4 + 3] = (base + g_material_count * 2 + (item.corners as *Corners).offset) as f32
 }
 
-// This frame's tables of normals into `table`, from vec4 `first`. One that
+// This frame's tables of corners into `table`, from vec4 `first`. One that
 // the last frame here laid in the same turn and the same place is there
 // still: a frame's tables never overlap, so what that frame laid is whole
 // but for what this one has laid over it, which never reaches a place the
 // two share.
-write_normals(table: *CutTable, target: ptr, first: int) {
+write_corners(table: *CutTable, target: ptr, first: int) {
     if g_laid_count > table.held_room {
         room = 64
         while room < g_laid_count { room = room * 2 }
@@ -281,10 +372,10 @@ write_normals(table: *CutTable, target: ptr, first: int) {
     held = table.held as int[]
     i = 0
     while i < g_laid_count {
-        n = (g_laid as ptr[])[0..g_laid_count][i] as *Normals
+        n = (g_laid as ptr[])[0..g_laid_count][i] as *Corners
         at = first + n.offset
         if i >= table.held_count || held[i * 2] != n.number || held[i * 2 + 1] != at {
-            memcpy(target + at * VEC4_BYTES, n.data, (n.words * VEC4_BYTES) as long)
+            memcpy(target + at * VEC4_BYTES, n.data, (n.vecs * VEC4_BYTES) as long)
             held[i * 2] = n.number
             held[i * 2 + 1] = at
         }
@@ -320,6 +411,7 @@ clear() {
     g_entry_count = 0
     g_batch = g_batch + 1
     g_words = 0
+    g_material_count = 0
 }
 
 // Custom index `index` is a cut-out's, whose triangles are at `at`
@@ -340,7 +432,7 @@ entry(index: int, at: int) {
     e = g_entries as int[]
     while g_entry_count <= index {
         e[g_entry_count] = 0 - 1
-        if g_entry_count < g_bounce_room { ((g_bounces + g_entry_count * sizeof(Bounce)) as *Bounce).normals = null }
+        if g_entry_count < g_bounce_room { ((g_bounces + g_entry_count * sizeof(Bounce)) as *Bounce).corners = null }
         g_entry_count = g_entry_count + 1
     }
     e[index] = at
@@ -500,9 +592,8 @@ upload() -> bool {
     have = table.buffer as *HostBuffer
     base = room + g_static_count
     extra = 0
-    if g_words > 0 { extra = g_entry_count * 2 + g_words }
-    // Keep addresses exact and stay within the portable 128 MiB range.
-    if base + extra > 8388608 { return false }
+    if g_words > 0 { extra = g_material_count * 2 + g_words }
+    if base + extra > TABLE_MOST { return false }
     need = (base + extra) * VEC4_BYTES
     if have == null || have.bytes < need || table.room != room {
         size = need
@@ -532,7 +623,8 @@ upload() -> bool {
         if i < g_entry_count && extra > 0 { write_bounce(have.mapped, i, base) }
         i = i + 1
     }
-    write_normals(table, have.mapped, base + g_entry_count * 2)
+    if g_material_count > 0 { memcpy(have.mapped + base * VEC4_BYTES, g_materials, (g_material_count * VEC4_BYTES * 2) as long) }
+    write_corners(table, have.mapped, base + g_material_count * 2)
     if table.version != g_version && g_static_count > 0 {
         memcpy(have.mapped + room * VEC4_BYTES, g_static, (g_static_count * VEC4_BYTES) as long)
     }
@@ -585,6 +677,10 @@ reset() {
     if g_bounces != null { free(g_bounces) }
     g_bounces = null
     g_bounce_room = 0
+    if g_materials != null { free(g_materials) }
+    g_materials = null
+    g_material_count = 0
+    g_material_room = 0
     i = 0
     while i < g_table_room {
         free_table(i)

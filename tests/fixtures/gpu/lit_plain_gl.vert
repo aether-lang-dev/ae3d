@@ -578,7 +578,7 @@ void main() {
     vec4 clip_prev0 = ((eye.prev_view_projection * prev_model_matrix) * posed_prev);
     vec4 clip_prev = clip_prev0;
     vec3 normal0 = normalize((mat3(model_matrix) * posed_normal));
-    vec3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
+    vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
     vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
@@ -615,6 +615,10 @@ void main() {
     }
     vec3 normal_out = hooked.normal;
     vec3 instance_colour = hooked.colour;
+    vec4 handed = hooked.data;
+    if (draw.instance_colour < 0) {
+        handed = vec4(instanceColor, 1.0);
+    }
     vec4 light_space = (draw.light_space * vec4(frag_pos, 1.0));
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade();
@@ -649,5 +653,5 @@ void main() {
     ParticleAlpha = particle_alpha;
     FlipNext = flip_next;
     Splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
-    HookData = hooked.data;
+    HookData = handed;
 }

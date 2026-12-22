@@ -808,7 +808,7 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     float4 clip_prev0 = ((eye.prev_view_projection * prev_model_matrix) * posed_prev);
     float4 clip_prev = clip_prev0;
     float3 normal0 = normalize((ae_mat3(model_matrix) * posed_normal));
-    float3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
+    float3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : float3(1.0, 1.0, 1.0);
     float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
     float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;
@@ -850,6 +850,10 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     }
     float3 normal_out = hooked.normal;
     float3 instance_colour = hooked.colour;
+    float4 handed = hooked.data;
+    if (draw.instance_colour < 0) {
+        handed = float4(instanceColor, 1.0);
+    }
     float4 light_space = (draw.light_space * float4(frag_pos, 1.0));
     if (draw.meadow != 0) {
         Blade blade = ae3d_shaders_lit_meadow_blade(inPosition, instanceModel, instanceColor, draw, eye, field_map, ae_smp_field_map);
@@ -884,7 +888,7 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     ae_out.ParticleAlpha = particle_alpha;
     ae_out.FlipNext = flip_next;
     ae_out.Splat = inSplat;
-    ae_out.HookData = hooked.data;
+    ae_out.HookData = handed;
     ae_out.ae_position.y = -ae_out.ae_position.y;
     return ae_out;
 }
