@@ -291,8 +291,8 @@ both renderers morph a mesh on the GPU before skinning it, the active
 targets only, and a rig carries the weights as pose curves
 (`pose.add_morph_curves`) that takes, blends and the animator treat as they
 do the joints. `ae3d.face` maps a head's targets onto ARKit's 52 shapes by
-name and blinks it. A material's `KHR_materials_emissive_strength` and
-`KHR_materials_clearcoat` (#1232) are read, and `KHR_lights_punctual`'s
+name and blinks it. A material's `KHR_materials_emissive_strength`,
+`KHR_materials_clearcoat` (#1232) and `KHR_materials_anisotropy` (#1675) are read, and `KHR_lights_punctual`'s
 lights (#1233) become lamps in physical units where their nodes put them
 (`gltf.light_count`, `gltf.light`): a point's or a spot's intensity is
 candela, a directional's lux, a spot's cone its inner and outer angles,

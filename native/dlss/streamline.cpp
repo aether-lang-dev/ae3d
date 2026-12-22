@@ -75,6 +75,40 @@ extern "C" const char *ae3d_dlss_last_error(void) { return g_error; }
 
 extern "C" void *ae3d_dlss_instance_proc_addr(void) { return g_ready ? g_gipa : NULL; }
 
+#if defined(_WIN32)
+/* The directory Streamline's runtime is looked for in: `directory`, else
+   AE3D_STREAMLINE, else the program's own. */
+static bool runtime_in(const char *directory, char *out, size_t size) {
+    if (!directory || !*directory) directory = getenv("AE3D_STREAMLINE");
+    if (directory && *directory) {
+        int n = snprintf(out, size, "%s", directory);
+        return n > 0 && (size_t)n < size;
+    }
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)size);
+    if (n == 0 || n >= size) return false;
+    char *slash = strrchr(out, '\\');
+    if (slash) *slash = 0;
+    return true;
+}
+#endif
+
+extern "C" int ae3d_dlss_installed(const char *directory) {
+#if defined(_WIN32)
+    static const char *const files[] = { "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll" };
+    char path[1024];
+    char file[1200];
+    if (!runtime_in(directory, path, sizeof(path))) return 0;
+    for (const char *name : files) {
+        snprintf(file, sizeof(file), "%s\\%s", path, name);
+        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) return 0;
+    }
+    return 1;
+#else
+    (void)directory;
+    return 0;
+#endif
+}
+
 extern "C" int ae3d_dlss_load(const char *directory) {
 #if !defined(_WIN32)
     (void)directory;
@@ -89,19 +123,8 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     sl::Result result;
 
     if (g_ready) return 1;
-    if (!directory || !*directory) directory = getenv("AE3D_STREAMLINE");
-    if (!directory || !*directory) {
-        /* Beside the program. */
-        DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
-        char *slash;
-        if (n == 0 || n >= sizeof(path)) { snprintf(g_error, sizeof(g_error), "no program path"); return 0; }
-        slash = strrchr(path, '\\');
-        if (slash) *slash = 0;
-        directory = path;
-    } else {
-        snprintf(path, sizeof(path), "%s", directory);
-        directory = path;
-    }
+    if (!runtime_in(directory, path, sizeof(path))) { snprintf(g_error, sizeof(g_error), "no program path"); return 0; }
+    directory = path;
     {
         char module_path[1200];
         snprintf(module_path, sizeof(module_path), "%s\\sl.interposer.dll", directory);
