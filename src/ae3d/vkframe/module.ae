@@ -104,7 +104,7 @@ exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, ssao_radius,
     ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_available, mark_occlusion_done,
-    prepass_available, solid_prepass, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
+    prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_failed, dlss_camera, clip_correct,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
@@ -1928,6 +1928,7 @@ begin_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, clear_count:
     b.clearValueCount = clear_count
     if clear_count > 0 { b.pClearValues = g_clears }
     vk.vkCmdBeginRenderPass(commands_now(), g_begin, vk.SUBPASS_CONTENTS_INLINE)
+    vertices_forget()
 }
 
 // The scene pass, opened by the first scene draw: the whole of it, or its
@@ -2109,6 +2110,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
         stamp()
     }
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0 - 1
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
@@ -2284,6 +2286,7 @@ bind_scene_pipeline(pipeline: @keep ptr, drawn: @keep ptr) {
 bind_set(set: @keep ptr, offset: int) {
     if !frame_sets_now() { return }
     g_scene_binds = g_scene_binds + 1
+    g_depth_block = false
     (g_dynamic as uint32[])[0..1][0] = offset
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkpipes.layout(), 0, vkdesc.SCENE_SETS,
                                vkdesc.scene_sets(g_frame, set), 1, g_dynamic)
@@ -2331,7 +2334,65 @@ bind_vertices(binding: int, buffer: @keep ptr) {
     bind_vertices_at(binding, buffer, 0)
 }
 
+// The buffers the scene's draws last bound at the mesh's, the instances'
+// and the skin's bindings: a draw binds the ones that changed (#1653). Most
+// draws of a frame are plain meshes in one place, whose instances and skin
+// are the identity and the unused stream, bound again for each. Forgotten
+// where a pass begins, since what draws between passes binds its own.
+var g_bound_mesh: ptr = null
+var g_bound_instances: ptr = null
+var g_bound_skin: ptr = null
+
+vertices_forget() {
+    g_bound_mesh = null
+    g_bound_instances = null
+    g_bound_skin = null
+    g_depth_block = false
+}
+
+fn bind_scene_vertices(mesh: @keep ptr, instances: @keep ptr, skin: @keep ptr) {
+    if mesh != g_bound_mesh { bind_vertices(0, mesh) }
+    if instances != null && instances != g_bound_instances { bind_vertices(1, instances) }
+    if skin != g_bound_skin { bind_vertices(2, skin) }
+    g_bound_mesh = mesh
+    if instances != null { g_bound_instances = instances }
+    g_bound_skin = skin
+}
+
+// Whether the block bound is a merged draw's in the depth prepass
+// (depth_batch), which the next one's would repeat.
+var g_depth_block = false
+depth_block() -> bool { return g_depth_block && solid_prepass() }
+
+// A merged draw of solid still copies in the depth prepass (#1653): their
+// places are in their stream, and depth reads nothing else of them, so one
+// block serves every such draw in a row. The first one's is the caller's to
+// fill (depth_block false).
+depth_batch(handle: int, instances: int, count: int) {
+    if !vkhost.recording() || count <= 0 || !vkmesh.in_range(handle) || !vkmesh.in_range(instances) { return }
+    if !vkmesh.drawable(handle) || !vkmesh.drawable(instances) || vkmesh.index_count(handle) == 0 { return }
+    pipeline = pipeline_for(handle, false)
+    if pipeline == null { return }
+    open_scene_pass()
+    if !g_depth_block {
+        offset = vkdesc.ring_push(g_frame, vkdesc.program(), false)
+        if offset < 0 { return }
+        set = set_now(g_default_texture)
+        if set == null { return }
+        bind_scene_pipeline(pipeline, pipeline)
+        bind_set(set, offset)
+        g_depth_block = true
+    } else { bind_scene_pipeline(pipeline, pipeline) }
+    skin = vkmesh.skin_buffer(handle)
+    if skin == null { skin = empty_skin_buffer() }
+    bind_scene_vertices(vkmesh.vertex_buffer(handle), vkmesh.vertex_buffer(instances), skin)
+    vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
+    vk.vkCmdDrawIndexed(commands_now(), vkmesh.index_count(handle), count, 0, 0, 0)
+    g_depth_draws = g_depth_draws + 1
+}
+
 bind_vertices_at(binding: int, buffer: @keep ptr, offset: int) {
+    if binding == 0 { g_bound_mesh = null } else if binding == 1 { g_bound_instances = null } else if binding == 2 { g_bound_skin = null }
     (g_buffers as ptr[])[0..4][0] = buffer
     (g_offsets as long[])[0..4][0] = offset as long
     vk.vkCmdBindVertexBuffers(commands_now(), binding, 1, g_buffers, g_offsets)
@@ -2415,16 +2476,15 @@ draw_batch(pipeline: @keep ptr, handle: int, texture: int, instances: int, insta
     bind_set(set, offset)
     bind_hook_set(drawn)
     if !crowd_bound(pipeline) { return }
-    bind_vertices(0, vkmesh.vertex_buffer(handle))
     count = instance_count
+    stream = identity_buffer()
     if vkmesh.in_range(instances) && instance_count > 0 {
-        if vkmesh.drawable(instances) { bind_vertices(1, vkmesh.vertex_buffer(instances)) }
-    } else {
-        bind_vertices(1, identity_buffer())
-        count = 1
-    }
+        stream = null
+        if vkmesh.drawable(instances) { stream = vkmesh.vertex_buffer(instances) }
+    } else { count = 1 }
     skin = vkmesh.skin_buffer(handle)
-    if skin != null { bind_vertices(2, skin) } else { bind_vertices(2, empty_skin_buffer()) }
+    if skin == null { skin = empty_skin_buffer() }
+    bind_scene_vertices(vkmesh.vertex_buffer(handle), stream, skin)
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     // A run of a clustered stream starts at its first place (set_first_instance).
     from = 0
@@ -2810,6 +2870,7 @@ marks_begin() -> bool {
     vkhost.set_pass_open(true)
     g_pick_on = true
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0 - 1
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
@@ -2824,6 +2885,7 @@ marks_end() {
     g_pick_on = false
     g_marks_drawn = true
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0 - 1
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
@@ -2909,6 +2971,7 @@ pick_begin() -> bool {
     g_pick_pipelines = g_pipeline_binds
     g_pick_sets = g_set_binds
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0 - 1
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
@@ -2926,6 +2989,7 @@ pick_end() {
     g_pipeline_binds = g_pick_pipelines
     g_set_binds = g_pick_sets
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0 - 1
     g_bound_normal = 0 - 1
     g_bound_emissive = 0 - 1
@@ -3333,6 +3397,7 @@ draw_water(handle: int, texture: int, instances: int, instance_count: int, first
     // Its own set at 0, the frame's camera and world sets at 1 and 2 (the
     // cascades, the light grid, the lamps' shadows and the clouds, as the
     // scene's surfaces read them; #1192, #1194), its vertex block at 3.
+    g_depth_block = false
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, vkdesc.SCENE_SETS,
                                vkdesc.scene_sets(g_frame, set), 0, null)
     (g_set_cell as ptr[])[0..1][0] = vset
@@ -4896,6 +4961,7 @@ fn draw_canvas(c: *Canvas, counts: ptr) {
     b.clearValueCount = 2
     b.pClearValues = g_canvas_clears
     vk.vkCmdBeginRenderPass(commands_now(), g_begin, vk.SUBPASS_CONTENTS_INLINE)
+    vertices_forget()
     viewport(w, h)
     draws = (c.draws as ptr[])[0..c.count]
     pairs = (g_pairs as ptr[])[0..g_pair_count]
@@ -5939,6 +6005,7 @@ run_dlss(source: int) -> int {
         return reject_dlss_frame()
     }
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0
     g_bound_normal = 0
     return output
@@ -5952,6 +6019,7 @@ reject_dlss_frame() -> int {
     g_dlss_mode = 0
     g_dlss_failed = true
     g_bound_pipeline = null
+    vertices_forget()
     g_bound_texture = 0
     g_bound_normal = 0
     return 0
