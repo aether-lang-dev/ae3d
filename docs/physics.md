@@ -154,7 +154,8 @@ component.set_triggers(kind, picked_up, null, null)       // fn(ptr, *GameObject
   (`ae3d.crumple`).
 - `hit.material`: the `user_material_id` of the other's surface at `point`, on
   a collider of several models its triangle's; `hit.material_index`: which of
-  that collider's surfaces it is.
+  that collider's surfaces it is. A `StaticRayHit` (`ray_static_hit`,
+  `ray_static_ground`) and a crash's `Crush` carry both too.
 
 An exit says only `other`: they no longer touch.
 
