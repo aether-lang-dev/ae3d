@@ -526,7 +526,12 @@ not bodies at all but a model each, stepped with the world.
 - **In the engine** (`ae3d.car`): `attach(chassis, spec, mass, inertia)`
   puts a car on the chassis's rigidbody and steps it from the physics's
   step hooks (`physics_add_step_hook`), before the world steps and after
-  its transforms come back. `set_wheel` parents a wheel object to the
+  its transforms come back. Many cars' forces are worked out beside each
+  other on the job pool (`physics_set_step_work`, #1687), the same to the
+  bit on any number of threads: 24 cars take 64 us a step on 8 threads and
+  291 us on one (i7-13700K, `tests/test_car_jobs.ae`). A game's own step
+  hook can do the same with the part of it that touches nothing shared.
+  `set_wheel` parents a wheel object to the
   chassis and places it each step at its strut, steered and turned by the
   road it rolled. The tyre effects are keyed on how far past its peak each
   tyre slips (#1279): `tyre.slip_share`, its slip ratio and angle each over
