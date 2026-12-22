@@ -696,6 +696,13 @@ render call takes 1.36 ms against 2.65 ms by the walk (RTX 4070 Ti,
 i7-13700K, the median of 300 frames in three rounds), the same 960 draws and
 the same picture.
 
+Copies that differ only in how much they glow share a draw too, on Vulkan
+(#1727). Each copy's light (`core.model_set_emissive`) goes with its matrix,
+so brake discs at their own temperatures or a street's windows are one draw,
+and a glow that changes every frame costs a write of the group's stream. 24
+discs, each at its own strength: 9 draws a frame, the same as 24 alike, and
+32 before. An emissive map is still shared by the group.
+
 ### Still things cost a frame nothing to record
 
 Paddock's circuit is mostly things that never move: about 3,900 decals

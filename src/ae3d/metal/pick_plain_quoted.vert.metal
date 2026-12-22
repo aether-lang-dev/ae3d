@@ -602,7 +602,7 @@ vertex ae_pick_plain_vertex_out ae_pick_plain_vertex_vertex(
     float3 frag_pos = frag_pos0;
     float4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     float4 clip_now = clip_now0;
-    float3 tint0 = draw.instanced != 0 && draw.instance_colour != 0 ? instanceColor : float3(1.0, 1.0, 1.0);
+    float3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : float3(1.0, 1.0, 1.0);
     float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
     float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;

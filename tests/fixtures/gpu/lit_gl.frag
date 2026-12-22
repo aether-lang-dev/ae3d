@@ -2108,10 +2108,14 @@ void main() {
     if (material.embers > 0.0) {
         colour4 = colour3 + ae3d_shaders_lit_ember_light();
     }
-    if (inside == 0 && material.emissive_map != 0) {
-        colour4 = colour4 + material.emissive * texture(emissive_map, uv).rgb;
+    vec3 glow = material.emissive;
+    if (material.emissive_map > 1) {
+        glow = HookData.xyz;
+    }
+    if (inside == 0 && (material.emissive_map == 1 || material.emissive_map == 3)) {
+        colour4 = colour4 + glow * texture(emissive_map, uv).rgb;
     } else if (inside == 0) {
-        colour4 = colour4 + material.emissive;
+        colour4 = colour4 + glow;
     }
     colour4 = colour4 + own_light;
     float opacity = material.alpha;

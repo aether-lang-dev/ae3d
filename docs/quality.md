@@ -60,6 +60,14 @@ works in both directions: below or above the engine's.
 | engine cutoff 0.6, the material's own 0.25 | 0.44 (the probes', as under an engine cutoff of 0.25) |
 | engine cutoff 0.02, the material's own 0.6 | 11.2 |
 
+What a ray hits is shaded by the material of the group it hits, and by the
+mesh's own normals between the corners of the triangle, so a car's body,
+glass and wheels are each themselves in a mirror and a round shape of few
+sides reads round (#1726, #1724). In a model of more than 64 groups, the
+ones past the 63rd share their mean colour. A mesh that does not fit in the
+table the rays read (128 MiB for the scene) is left out of the traced
+mirrors, and the rest are traced as before.
+
 ## The levels
 
 | | LOW | MEDIUM | HIGH | ULTRA |
