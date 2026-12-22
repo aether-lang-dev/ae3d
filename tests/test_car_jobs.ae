@@ -1,0 +1,311 @@
+// ci: engine-optimised -- 24 cars for a minute, four times over
+// Many cars stepped beside each other on the job pool (#1687):
+//
+//   - 24 cars driven for 60 s, half on a mesh of low waves, half on a deck
+//     that sways and heaves under them, crates in their way and one car
+//     losing a wheel on the way, end every step with the same bodies and
+//     the same wheels to the bit on 1 thread, 4, 8 and the machine's own;
+//   - the pool was one: with threads, the cars' work was cut in blocks;
+//   - a hook's `before` runs in the order added and ahead of every hook's
+//     work, its work once a step, and none once it is taken away.
+//
+// Printed, and held to nothing (a shared machine's clock): what the cars'
+// work takes of the step's thread with 1, 8 and 24 cars, each way.
+
+extern sin(x: float) -> float
+import aephysics.math
+import aephysics.mesh
+import aephysics.dynamics
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.jobs
+import ae3d.physics
+import ae3d.profiler
+import ae3d.vehicle
+import ae3d.car
+import ae3d.car (Car)
+import ae3d.vehicle (Vehicle)
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const STEP = 0.008333333333333333   // 120 a second: at 60 the formula car's springs hop
+const CARS = 24
+const STEPS = 7200                   // 60 s
+const TIMED = 2400                   // steps a timing takes
+const DECK_X = 600.0
+const DECK_Y = 5.0
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+fold(hash: long, word: long) -> long {
+    return (hash ^ word) * (1099511628211 as long)
+}
+
+fold_float(hash: long, x: float, cell: ptr) -> long {
+    (cell as float[])[0] = x
+    return fold(hash, (cell as long[])[0])
+}
+
+fold_vec(hash: long, v: Vec3, cell: ptr) -> long {
+    return fold_float(fold_float(fold_float(hash, v.x, cell), v.y, cell), v.z, cell)
+}
+
+struct Ran {
+    ms: float                        // the cars' work a step, on the step's thread
+    blocks: int                      // the blocks the pool cut over the run
+    contacts: int                    // wheels on the ground, summed over the steps
+    apart: float                     // m, the furthest a car went from where it began
+}
+
+// `cars` cars for `steps` steps on `threads` threads (0: the machine's own
+// count, which the engine starts by itself; 1: one after another), every
+// body's and wheel's state after each step into `trail` (long[steps]).
+drive_all(cars: int, steps: int, threads: int, trail: ptr) -> Ran {
+    out = Ran { ms: 0.0, blocks: 0, contacts: 0, apart: 0.0 }
+    jobs.start(threads)
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    physics.attach(e)
+    cell = calloc(1, 8)
+    waves = mesh.create_wave_mesh(100, 100, 4.0, 0.12, 0.05, 0.05)
+    ground = engine.object(e, "Ground", null)
+    physics.mesh_collider(ground, waves, physics.material(1.0, 0.0))
+    deck = engine.object(e, "Deck", null)
+    behaviour.object_set_position(deck, core.vec3(DECK_X, DECK_Y, 0.0))
+    physics.rigidbody(deck, physics.KINEMATIC)
+    physics.box_collider(deck, core.vec3(150.0, 1.0, 150.0), physics.material(1.0, 0.0))
+    spec = vehicle.spec_formula()
+    all = calloc(cars, 8)
+    bodies = calloc(cars * 2, sizeof(BodyId))
+    from = calloc(cars, sizeof(Vec3))
+    k = 0
+    while k < cars {
+        row = (k / 2) % 4
+        column = k / 8
+        at = core.vec3((row as float) * 30.0 - 45.0, 1.2, (column as float) * 30.0 - 30.0)
+        if k % 2 == 1 { at = core.vec3(at.x + DECK_X, DECK_Y + 1.0 + 0.4, at.z) }
+        o = engine.object(e, "Car", null)
+        behaviour.object_set_position(o, at)
+        rb = physics.rigidbody(o, physics.DYNAMIC)
+        physics.box_collider(o, core.vec3(0.9, 0.2, 2.2), physics.material(0.4, 0.1))
+        c = car.attach(o, spec, vehicle.formula_mass(), vehicle.formula_inertia())
+        v = car.vehicle_of(c)
+        vehicle.set_gear(v, 1 + k % 3)
+        vehicle.set_throttle(v, 0.12 + 0.02 * ((k % 7) as float))
+        (all as ptr[])[k] = c as ptr
+        (bodies as BodyId[])[k] = physics.rigidbody_body(rb)
+        (from as Vec3[])[k] = math.vec3(at.x, at.y, at.z)
+        // A crate ahead of it, for it to meet asleep.
+        crate = engine.object(e, "Crate", null)
+        behaviour.object_set_position(crate, core.vec3(at.x + 1.0, at.y - 0.2, at.z - 14.0))
+        crate_rb = physics.rigidbody(crate, physics.DYNAMIC)
+        physics.box_collider(crate, core.vec3(0.4, 0.4, 0.4), physics.material(0.5, 0.1), 80.0)
+        (bodies as BodyId[])[cars + k] = physics.rigidbody_body(crate_rb)
+        k = k + 1
+    }
+    works = profiler.section("physics: step hooks' work")
+    profiler.set_on(true, 0)
+    profiler.reset()
+    blocks = jobs.blocks()
+    i = 0
+    while i < steps {
+        t = (i as float) * STEP
+        behaviour.object_set_position(deck, core.vec3(DECK_X + 3.0 * sin(0.5 * t), DECK_Y + 0.3 * sin(0.9 * t), 0.0))
+        k = 0
+        while k < cars {
+            v = car.vehicle_of((all as ptr[])[k] as *Car)
+            vehicle.set_steer(v, 0.55 + 0.35 * sin(0.7 * t + (k as float)))
+            k = k + 1
+        }
+        if i == 1200 && cars > 3 {
+            torn = (all as ptr[])[3] as *Car
+            hub = dynamics.body_get_position((bodies as BodyId[])[3])
+            car.tear_wheel(torn, 0, hub, 50000.0)
+        }
+        engine.update(e, STEP)
+        hash = 1469598103934665603 as long
+        k = 0
+        while k < cars * 2 {
+            id = (bodies as BodyId[])[k]
+            xf = dynamics.body_get_transform(id)
+            hash = fold_vec(hash, xf.p, cell)
+            hash = fold_float(fold_float(hash, xf.q.x, cell), xf.q.y, cell)
+            hash = fold_float(fold_float(hash, xf.q.z, cell), xf.q.w, cell)
+            hash = fold_vec(hash, dynamics.body_get_linear_velocity(id), cell)
+            hash = fold_vec(hash, dynamics.body_get_angular_velocity(id), cell)
+            if k < cars {
+                gone = math.length(math.sub(xf.p, (from as Vec3[])[k]))
+                if gone > out.apart { out.apart = gone }
+                v = car.vehicle_of((all as ptr[])[k] as *Car)
+                w = 0
+                while w < 4 {
+                    r = vehicle.wheel(v, w)
+                    hash = fold_float(hash, r.load, cell)
+                    hash = fold_float(hash, r.length, cell)
+                    hash = fold_float(hash, r.spin, cell)
+                    hash = fold_float(hash, r.slip_share, cell)
+                    if r.contact { out.contacts = out.contacts + 1 }
+                    w = w + 1
+                }
+            }
+            k = k + 1
+        }
+        if trail != null { (trail as long[])[i] = hash }
+        i = i + 1
+    }
+    profiler.frame_end()
+    out.ms = profiler.total_seconds(works) * 1000.0 / (steps as float)
+    out.blocks = jobs.blocks() - blocks
+    profiler.set_on(false, 0)
+    engine.free(e)
+    vehicle.spec_free(spec)
+    free(all)
+    free(bodies)
+    free(from)
+    free(cell)
+    jobs.stop()
+    return out
+}
+
+test_same_on_any_threads() {
+    alone = calloc(STEPS, 8)
+    first = drive_all(CARS, STEPS, 1, alone)
+    println("  ${CARS} cars, ${STEPS} steps on one thread: ${first.ms} ms a step; ${first.contacts} wheel contacts, the furthest went ${first.apart} m")
+    check("the cars stood on their wheels for most of the run", first.contacts > CARS * 4 * STEPS / 2)
+    check("the cars were driven, not parked", first.apart > 10.0)
+    counts = [4, 8, 0]
+    n = 0
+    while n < 3 {
+        threads = counts[n]
+        trail = calloc(STEPS, 8)
+        ran = drive_all(CARS, STEPS, threads, trail)
+        parted = 0 - 1
+        i = 0
+        while i < STEPS && parted < 0 {
+            if (trail as long[])[i] != (alone as long[])[i] { parted = i }
+            i = i + 1
+        }
+        println("  on ${threads} threads (0: the machine's own): ${ran.ms} ms a step, ${ran.blocks} blocks; first step apart ${parted}")
+        check("on ${threads} threads every step is the one on one thread, to the bit", parted < 0)
+        if threads > 0 { check("on ${threads} threads the pool cut the cars' work", ran.blocks > STEPS) }
+        free(trail)
+        n = n + 1
+    }
+    free(alone)
+}
+
+// What a hook heard, in the order it heard it.
+struct Heard {
+    order: ptr                       // int[HEARD]
+    n: int
+}
+const HEARD = 64
+var g_heard: ptr = null              // *Heard
+struct Told { id: int  worked: int  before_first: bool }
+
+told_before(state: ptr, step: float) {
+    h = g_heard as *Heard
+    if h.n < HEARD { (h.order as int[])[h.n] = (state as *Told).id }
+    h.n = h.n + 1
+}
+
+told_work(state: ptr, step: float) {
+    t = state as *Told
+    t.worked = t.worked + 1
+    // Three hooks have been before every work.
+    if (g_heard as *Heard).n % 3 != 0 { t.before_first = false }
+}
+
+test_order() {
+    h = calloc(1, sizeof(Heard)) as *Heard
+    h.order = calloc(HEARD, 8)
+    g_heard = h as ptr
+    jobs.start(4)
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    told = calloc(3, 8)
+    k = 0
+    while k < 3 {
+        t = calloc(1, sizeof(Told)) as *Told
+        t.id = k
+        t.before_first = true
+        (told as ptr[])[k] = t as ptr
+        physics.physics_add_step_hook(p, told_before, null, null, t as ptr)
+        k = k + 1
+    }
+    a = (told as ptr[])[0] as *Told
+    b = (told as ptr[])[1] as *Told
+    c = (told as ptr[])[2] as *Told
+    physics.physics_set_step_work(p, a as ptr, told_work)
+    physics.physics_set_step_work(p, c as ptr, told_work)
+    i = 0
+    while i < 10 {
+        if i == 6 { physics.physics_set_step_work(p, a as ptr, null) }
+        engine.update(e, STEP)
+        i = i + 1
+    }
+    in_order = h.n == 30
+    i = 0
+    while i < 30 && in_order {
+        if (h.order as int[])[i] != i % 3 { in_order = false }
+        i = i + 1
+    }
+    check("every hook's before runs once a step, in the order added", in_order)
+    check("a hook's work runs once a step (${a.worked} of 6, ${c.worked} of 10), one without none", a.worked == 6 && c.worked == 10 && b.worked == 0)
+    check("no work before every hook's before", a.before_first && c.before_first)
+    k = 0
+    while k < 3 {
+        physics.physics_remove_step_hook(p, (told as ptr[])[k])
+        free((told as ptr[])[k])
+        k = k + 1
+    }
+    free(told)
+    engine.free(e)
+    jobs.stop()
+    free(h.order)
+    free(h as ptr)
+}
+
+say_cost() {
+    counts = [1, 8, 24]
+    ways = [1, 4, 8]
+    i = 0
+    while i < 3 {
+        cars = counts[i]
+        line = "  the cars' work, ms a step, ${cars} cars:"
+        w = 0
+        while w < 3 {
+            threads = ways[w]
+            ran = drive_all(cars, TIMED, threads, null)
+            line = "${line}  ${threads} threads ${ran.ms}"
+            w = w + 1
+        }
+        println(line)
+        i = i + 1
+    }
+}
+
+main() {
+    println("test_car_jobs")
+    test_order()
+    test_same_on_any_threads()
+    say_cost()
+    if g_failures > 0 {
+        println("test_car_jobs: ${g_failures} failed")
+        exit(1)
+    }
+    println("test_car_jobs: all checks passed")
+}
