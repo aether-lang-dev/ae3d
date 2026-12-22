@@ -126,7 +126,14 @@ struct VKBatch {
     // The sum of the members' world stamps when the instances were last
     // written: a batch whose members moved has another.
     stamps: long
+    // The next batch of its bucket this gather, its place in the batches
+    // and one more; 0 for none (batch_filed).
+    next: int
 }
+
+// The buckets a gather finds its batches by (batch_filed): a power of two,
+// several times the meshes a scene merges, so a bucket is one mesh's.
+const BATCH_BUCKETS = 1024
 
 // Counts of scene commands. Replay draws stay outside renderer_draw_calls.
 struct SubmissionCounts {
@@ -198,6 +205,11 @@ struct VKRenderer {
     shadow_space: Mat4
     batches: ptr
     batch_count: int
+    // The gather under way's batches by their mesh: int[BATCH_BUCKETS],
+    // each bucket's last batch made, its place and one more, 0 for none.
+    // One gather runs at a time (the camera's, the cascades', the lamps'),
+    // each from an empty table (batches_begin).
+    batch_heads: ptr
     opaque_singles: ptr            // the opaque models drawn on their own this frame
     opaque_grass: ptr              // and the grass fields' levels, drawn after them (their stage, #1275)
     // The opaque depth prepass (ae3d.vkframe): 1 on, 0 off, -1 the device's
@@ -455,6 +467,7 @@ renderer_new() -> *VKRenderer {
     r.clusters = core.clusters_from_env(core.CLUSTERS_AUTO)
     r.cut_matrix = calloc(16, 4)
     r.batches = list.new()
+    r.batch_heads = calloc(BATCH_BUCKETS, 8)
     r.opaque_singles = list.new()
     r.opaque_grass = list.new()
     r.prepass = core.env_int("AE3D_PREPASS", 0 - 1)
@@ -489,6 +502,7 @@ renderer_free(r: *VKRenderer) {
     free_batches(r.batches)
     free_batches(r.shadow_batches)
     free_batches(r.lamp_batches)
+    if r.batch_heads != null { free(r.batch_heads) }
     if r.light_grid != null { lightgrid.grid_free(r.light_grid as *LightGrid) }
     if r.decal_grid != null { lightgrid.grid_free(r.decal_grid as *LightGrid) }
     if r.cascades != null { cascades.cascades_free(r.cascades as *Cascades) }
@@ -2317,6 +2331,7 @@ gather_casters(r: *VKRenderer, lamps: bool) {
         r.shadow_batch_count = 0
     }
     singles = caster_singles(r, lamps)
+    batches_begin(r)
     count = list.size(r.models)
     i = 0
     while i < count {
@@ -3214,15 +3229,16 @@ shadow_batchable(m: *Model) -> bool {
 shadow_batch_for(r: *VKRenderer, lamps: bool, m: *Model) -> *VKBatch {
     batches = caster_batches(r, lamps)
     count = caster_batch_count(r, lamps)
-    i = 0
-    while i < count {
-        b = list.get_raw(batches, i) as *VKBatch
+    heads = r.batch_heads as int[]
+    i = heads[m.vbo & (BATCH_BUCKETS - 1)]
+    while i > 0 {
+        b = list.get_raw(batches, i - 1) as *VKBatch
         // Its members cast alike: the same mesh, swaying alike, cut alike.
         if b.mesh == m.vbo && (b.first as *Model).lamp_dynamic == m.lamp_dynamic &&
            core.model_sway_equals(b.first as *Model, m) && cut_alike(r, b.first as *Model, m) {
             return b
         }
-        i = i + 1
+        i = b.next
     }
 
     if count >= list.size(batches) {
@@ -3242,6 +3258,7 @@ shadow_batch_for(r: *VKRenderer, lamps: bool, m: *Model) -> *VKBatch {
     b.material = null
     b.first = m as ptr
     b.count = 0
+    batch_filed(r, b, count)
     if lamps { r.lamp_batch_count = count + 1 } else { r.shadow_batch_count = count + 1 }
     return b
 }
@@ -6529,14 +6546,15 @@ batchable(m: *Model) -> bool {
 }
 
 batch_for(r: *VKRenderer, m: *Model) -> *VKBatch {
-    i = 0
-    while i < r.batch_count {
-        b = list.get_raw(r.batches, i) as *VKBatch
+    heads = r.batch_heads as int[]
+    i = heads[m.vbo & (BATCH_BUCKETS - 1)]
+    while i > 0 {
+        b = list.get_raw(r.batches, i - 1) as *VKBatch
         if b.mesh == m.vbo && core.material_equals(b.material as *Material, m.material) &&
            core.model_sway_equals(b.first as *Model, m) {
             return b
         }
-        i = i + 1
+        i = b.next
     }
 
     if r.batch_count >= list.size(r.batches) {
@@ -6556,12 +6574,37 @@ batch_for(r: *VKRenderer, m: *Model) -> *VKBatch {
     b.material = m.material as ptr
     b.first = m as ptr
     b.count = 0
+    batch_filed(r, b, r.batch_count)
     r.batch_count = r.batch_count + 1
     return b
 }
 
+// A gather's batches found by their mesh (#1648), not by a walk of every
+// batch made so far for every model: Paddock's race walks 2,900 models and
+// makes 743 opaque draws a frame, and again for each view. A model is
+// compared only with the batches of its own bucket. At most one batch
+// matches a model (another is made only where none does), so which is
+// found, and the order they are made and drawn in, are the walk's.
+batches_begin(r: *VKRenderer) {
+    heads = r.batch_heads as int[]
+    i = 0
+    while i < BATCH_BUCKETS {
+        heads[i] = 0
+        i = i + 1
+    }
+}
+
+// Batch `b`, made for its mesh at place `at`, put in its bucket.
+batch_filed(r: *VKRenderer, b: *VKBatch, at: int) {
+    heads = r.batch_heads as int[]
+    k = b.mesh & (BATCH_BUCKETS - 1)
+    b.next = heads[k]
+    heads[k] = at + 1
+}
+
 draw_opaque(r: *VKRenderer, current_ao: bool) {
     r.batch_count = 0
+    batches_begin(r)
     list.clear(r.opaque_singles)
     list.clear(r.opaque_grass)
 
