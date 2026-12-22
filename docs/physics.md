@@ -61,6 +61,8 @@ fall where it is.
 | `cylinder_collider(o, center1, center2, radius, m)` | a round cylinder between its caps' centres: a wheel or a barrel rolls on it, its contact under its axis, where a hull of its section spun fast strikes the ground with each corner |
 | `hull_collider(o, hull, m)`, `convex_collider_of_model(o, m)` | a convex hull, or the hull of the object's own mesh at the model's scale |
 | `mesh_collider(o, mesh, m)`, `mesh_collider_of_model(o, m)` | the object's triangles themselves, for ground and buildings |
+| `mesh_collider_of_models(o, models, materials, count)` | several models of the static world as one collider, each with its own surface ([below](#one-collider-of-several-models)) |
+| `collider_material_count(id)`, `collider_material(id, i)`, `collider_set_material(id, i, m)` | a collider's surfaces, read and changed: a road gone wet (a contact at rest takes the change once its body moves) |
 | `rigidbody_set_velocity`, `rigidbody_apply_impulse`, `rigidbody_apply_force`, `rigidbody_set_damping` | the usual |
 | `rigidbody_enable_hit_events(rb, true)`; `hit_event_count(p)`, `hit_event(p, i)` | contacts above the world's hit speed, reported after each step with the shapes, the point, the normal and the approach speed |
 | `physics_body_count`, `physics_step_count`, `physics_set_gravity` | the world's counters and gravity |
@@ -69,6 +71,37 @@ fall where it is.
 
 Hulls and meshes are held by the world by reference; `physics_free`
 releases them after the world, so a program never frees one itself.
+
+### One collider of several models
+
+A circuit or a town built as a mesh a material gives each material its own
+collider, and each of them spans the whole of it. Every moving shape then
+stands in a pair with nearly all of them for as long as it drives there:
+19,465 pairs for 24 cars of 101 hulls, none touching (#1709). Made into one
+collider, a shape has one pair with the ground.
+
+```aether
+tarmac = physics.material(0.9, 0.0)
+tarmac.user_material_id = ROAD as long
+stones = physics.material(0.6, 0.0)
+stones.user_material_id = GRAVEL as long
+
+models = [road as ptr, gravel as ptr]
+surfaces = [tarmac, stones]
+ground = physics.mesh_collider_of_models(circuit, models, surfaces, 2)
+```
+
+- Each model's triangles go in where the model is in the world, its scale and
+  its parents' applied. One mirrored by its scale still faces out.
+- Contacts, rays and wheels take the friction, the restitution and the
+  `user_material_id` of the triangle they meet. A `Collision` says which
+  (`material`, `material_index`).
+- Vertices the models share are welded, so nothing catches where one surface
+  meets the next: `test_mesh_materials` slides a crate over two joins at
+  10 m/s and it stays at 10 m/s.
+- The models are read once. Moved or edited after, make the collider again.
+- The scene file keeps an object's collider as its own model's, so one made of
+  several is made again by the game.
 
 ### The scene file
 
@@ -119,6 +152,9 @@ component.set_triggers(kind, picked_up, null, null)       // fn(ptr, *GameObject
   weighted by their impulse: the middle of a face met square, where
   `point` is one of its corners. A crash's dent is pressed here
   (`ae3d.crumple`).
+- `hit.material`: the `user_material_id` of the other's surface at `point`, on
+  a collider of several models its triangle's; `hit.material_index`: which of
+  that collider's surfaces it is.
 
 An exit says only `other`: they no longer touch.
 
