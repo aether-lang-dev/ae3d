@@ -4,10 +4,12 @@
    tagged and evaluated into the frame-size output. See docs/rendering.md,
    "DLSS".
 
-   Built two ways: native/ae3d_dlss.cpp against the Streamline SDK's C++
-   headers when AE3D_STREAMLINE_ROOT names the SDK at build time, otherwise
-   native/ae3d_dlss_stub.c, where every call says the feature was not built
-   in. The Vulkan backend only ever calls this C surface, so it builds the
+   Built two ways: streamline.cpp, against the Streamline SDK's C++ headers,
+   into the engine when AE3D_STREAMLINE_ROOT names the SDK at build time or
+   into a library of its own, ae3d_dlss.dll (scripts/dlss_shim.sh); and
+   stub.c, which hands every call to that library where it is found and says
+   the feature is absent otherwise. The Vulkan backend only ever calls this C
+   surface, so it builds the
    same either way. The Streamline runtime (sl.interposer.dll, sl.common.dll,
    sl.dlss.dll, nvngx_dlss.dll) is loaded at run time from AE3D_STREAMLINE or
    beside the program; it is NVIDIA's and not shipped here. */
@@ -67,8 +69,13 @@ enum {
     AE3D_DLSS_DLAA = 6
 };
 
-/* 1 when this library was built against the Streamline SDK. */
+/* 1 when the shim is here: built in, or found as ae3d_dlss.dll. */
 int ae3d_dlss_built(void);
+
+/* 1 when the Streamline runtime is in `directory` too (NULL or empty:
+   AE3D_STREAMLINE, or beside the program). Loads nothing of it, so a menu
+   can ask before Vulkan starts; the card is asked after (supported). */
+int ae3d_dlss_installed(const char *directory);
 
 /* Loads the Streamline runtime from `directory` (NULL: AE3D_STREAMLINE, or
    beside the program) and initialises it for Vulkan with DLSS. Before any

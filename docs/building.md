@@ -203,8 +203,20 @@ DLSS goes through NVIDIA Streamline on Vulkan. With
 `AE3D_STREAMLINE_ROOT` pointing at the SDK, `scripts/native.sh` compiles
 `native/dlss/streamline.cpp` in place of the stub, and at run time
 `AE3D_STREAMLINE` names the directory the runtime's DLLs are in (or they
-sit beside the program). `AE3D_DLSS=n` picks the mode. Without the SDK the
-stub is built and `engine.set_dlss` reports the feature absent.
+sit beside the program). `AE3D_DLSS=n` picks the mode.
+
+A program made with `ae build` takes DLSS from a library of its own (#1646).
+Build it once, on Windows with the SDK:
+
+```
+AE3D_STREAMLINE_ROOT=<the SDK> sh scripts/dlss_shim.sh <output directory>
+```
+
+Put `ae3d_dlss.dll` beside the program, or in `AE3D_STREAMLINE`, with
+Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`,
+`nvngx_dlss.dll`). Without it `engine.set_dlss` returns 0 and says why.
+`engine.dlss_available(e)` says whether to offer the modes, before
+`engine.run` too.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
 both display curves against their native references. The surface-less

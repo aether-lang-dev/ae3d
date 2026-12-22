@@ -7,7 +7,7 @@ files and a shim -- and each is here for a reason the language cannot meet
 | folder | what | why still C |
 |---|---|---|
 | `platform/` | `crash.c`, the native stack printed on a crash; `metal_surface.m`, the CAMetalLayer MoltenVK draws into on macOS | a signal handler may call only what is async-signal-safe and has to be installed when the library loads, before any entry point; the Objective-C runtime |
-| `dlss/` | `streamline.cpp`, DLSS through NVIDIA Streamline; `stub.c`, what is built without the SDK | the SDK's interface is C++ |
+| `dlss/` | `streamline.cpp`, DLSS through NVIDIA Streamline; `stub.c`, built without the SDK: every call to `ae3d_dlss.dll` where the program has it | the SDK's interface is C++ |
 
 Everything else that was C is Aether now, each part moved on its own and
 measured against the C it replaced in the same run on the same machine.
