@@ -2324,6 +2324,44 @@ smooth coat over a rough surface to a sharp highlight nearly three times
 the bare surface's peak, a rough coat to a dimmer one, and the map's alpha
 to the coat whole (opaque) and gone (clear).
 
+### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
+
+Metal that has been turned or brushed, and a fibre lying in a weave, draw a
+highlight out across their grain: the rim of a wheel shows two bright
+wedges, a carbon twill flashes one set of tows and then the other as the
+eye moves round it. `core.model_set_anisotropy(m, strength, rotation)`
+(`material_set_anisotropy`) sets it as glTF's `KHR_materials_anisotropy`
+does:
+- `strength`, 0 (none) to 1: along the drawn-out way the lobe's width goes
+  from the roughness's own toward a fully rough surface's by the
+  strength's square; across it, it stays the roughness's own;
+- `rotation`: which way it is drawn out, radians counter-clockwise from U
+  toward V. That is across the scratches, not along them: a tow running
+  along U takes a quarter turn;
+- `core.model_set_anisotropy_map(m, path)` (`material_set_anisotropy_path`)
+  gives both by texel, as `anisotropyTexture`: the way in red and green (0
+  to 255 for -1 to 1 along U and V), the strength in blue, each turned and
+  scaled by the material's own. One picture holds a weave's warp and weft.
+
+The sun, the lamps, the sky, the probes and the ray reflections are all
+drawn out: the last three are read about a normal bent toward the eye's
+side of the grain. A clear coat over it keeps its own round highlight.
+
+The picture is kept as the cosine and sine of twice each angle, times the
+strength. Drawn out one way and the opposite way is the same highlight, so
+texels that differ by half a turn agree in a mip instead of cancelling, and
+a warp and a weft too far off to tell apart average to a round highlight
+instead of one along the diagonal. It is bound where a ground's layers are,
+so it adds no sampler, and a material with ground layers does not read it.
+
+The glTF loader reads the extension's strength, rotation and texture, and
+the scene file keeps `anisotropy`, `anisotropy_rotation` and
+`anisotropy_path`. `core.material_set_brush` is the earlier control, along
+U or V alone and to a ratio of 7; it draws what it did where the anisotropy
+is 0, and its reflections of the sky, probes and rays are now drawn out
+too. `tests/test_grain.ae` measures the highlight's reach along U, V
+and both diagonals.
+
 ### Diffuse transmission: leaves and cloth lit from behind (#1373, Vulkan)
 
 A leaf, a sheet of paper, a lampshade or a thin curtain lets part of the

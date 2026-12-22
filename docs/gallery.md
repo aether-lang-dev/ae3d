@@ -65,8 +65,8 @@ and pass timings. Compare these settings one at a time.
 | `AE3D_REFLECTION_ROUGHNESS` | 0.38 | Skip local rays above this roughness. Lower values keep more rough surfaces on the probe path. |
 | `AE3D_REFLECTION_LAMPS` | 3 | Consider the first 0 to 4 lamps in the packed table. Each in-range, front-facing lamp can add one visibility ray per reflected hit. Other scenes default to zero. |
 
-`core.material_set_brush(mat, amount)` stretches direct GGX highlights along
-one UV axis. Change the sign to exchange axes. The allowed range is
+`core.material_set_brush(mat, amount)` stretches highlights and reflections
+along one UV axis (`core.material_set_anisotropy` along any). Change the sign to exchange axes. The allowed range is
 -0.95 to 0.95. Missing UV gradients retain isotropic shading.
 `core.material_set_glass(mat, ior, rain)` samples the probe or sky in the
 refracted direction. Local objects behind the glass show through with the

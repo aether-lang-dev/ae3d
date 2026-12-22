@@ -241,6 +241,7 @@ struct DrawMaterial {
     float4 parallax;
     float4 parallax_steps;
     float4 diffuse_transmission;
+    float4 anisotropy;
     float porosity;
     float brush;
     float glass_ior;
@@ -248,7 +249,7 @@ struct DrawMaterial {
     float reflection_limit;
     char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 304, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -290,11 +291,12 @@ static_assert(__builtin_offsetof(DrawMaterial, layer_blend) == 208, "DrawMateria
 static_assert(__builtin_offsetof(DrawMaterial, parallax) == 224, "DrawMaterial.parallax: std140");
 static_assert(__builtin_offsetof(DrawMaterial, parallax_steps) == 240, "DrawMaterial.parallax_steps: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse_transmission) == 256, "DrawMaterial.diffuse_transmission: std140");
-static_assert(__builtin_offsetof(DrawMaterial, porosity) == 272, "DrawMaterial.porosity: std140");
-static_assert(__builtin_offsetof(DrawMaterial, brush) == 276, "DrawMaterial.brush: std140");
-static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 280, "DrawMaterial.glass_ior: std140");
-static_assert(__builtin_offsetof(DrawMaterial, rain) == 284, "DrawMaterial.rain: std140");
-static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 288, "DrawMaterial.reflection_limit: std140");
+static_assert(__builtin_offsetof(DrawMaterial, anisotropy) == 272, "DrawMaterial.anisotropy: std140");
+static_assert(__builtin_offsetof(DrawMaterial, porosity) == 288, "DrawMaterial.porosity: std140");
+static_assert(__builtin_offsetof(DrawMaterial, brush) == 292, "DrawMaterial.brush: std140");
+static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.glass_ior: std140");
+static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
+static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 
 struct ShadowCascades {
     int on;
@@ -508,13 +510,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2672, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2688, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 688, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 800, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 928, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2560, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 704, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 816, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 944, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2576, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -606,6 +608,11 @@ struct DecalSurface {
     float3 albedo;
     float3 normal;
     float rough;
+};
+
+struct Grain {
+    float3 along;
+    float strength;
 };
 
 struct DirectLight {
@@ -1513,6 +1520,65 @@ static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant Dr
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
 }
 
+static float ae3d_shaders_lit_sign_or_one(float x) {
+    if (x < 0.0) {
+        return 0.0 - 1.0;
+    }
+    return 1.0;
+}
+
+static Grain ae3d_shaders_lit_grain_of(float3 normal, float2 uv, float3 told, float3 FragPos, constant DrawMaterial& material) {
+    if (material.brush == 0.0 && material.anisotropy.x <= 0.0) {
+        return Grain{float3(0.0), 0.0};
+    }
+    Frame basis = ae3d_shaders_lit_cotangent_frame(normal, FragPos, uv);
+    float3 axis = basis.tangent;
+    if (material.brush < 0.0) {
+        axis = basis.bitangent;
+    }
+    float strength = abs(material.brush);
+    if (material.anisotropy.x > 0.0) {
+        strength = material.anisotropy.x;
+        float2 twice = float2(material.anisotropy.y, material.anisotropy.z);
+        if (material.anisotropy.w > 0.5) {
+            float2 at = told.xy * 2.0 - float2(1.0, 1.0);
+            float size = sqrt(at.x * at.x + at.y * at.y);
+            strength = strength * min(size, 1.0);
+            if (size > 0.001) {
+                float2 q = at / size;
+                twice = float2(q.x * twice.x - q.y * twice.y, q.x * twice.y + q.y * twice.x);
+            }
+        }
+        float3 side = basis.bitangent * rsqrt(max(dot(basis.bitangent, basis.bitangent), 0.00000001));
+        float3 ahead = basis.tangent * rsqrt(max(dot(basis.tangent, basis.tangent), 0.00000001));
+        axis = ahead * sqrt(max(0.5 + 0.5 * twice.x, 0.0)) + side * (ae3d_shaders_lit_sign_or_one(twice.y) * sqrt(max(0.5 - 0.5 * twice.x, 0.0)));
+    }
+    if (dot(axis, axis) <= 0.000001) {
+        return Grain{float3(0.0), 0.0};
+    }
+    return Grain{normalize(axis), strength};
+}
+
+static float3 ae3d_shaders_lit_grain_lobe(float roughness, float strength, constant DrawMaterial& material) {
+    float alpha = roughness * roughness;
+    if (material.anisotropy.x > 0.0) {
+        return float3(mix(alpha, 1.0, strength * strength), alpha, 10.0);
+    }
+    float aspect = sqrt(1.0 - 0.9 * abs(material.brush));
+    return float3(alpha / aspect, alpha * aspect, 100000000.0);
+}
+
+static float3 ae3d_shaders_lit_grain_normal(float3 n, float3 v, Grain grain, float rough) {
+    if (grain.strength <= 0.0) {
+        return n;
+    }
+    float3 across = cross(n, grain.along);
+    float3 facing = cross(cross(across, v), across);
+    float left = 1.0 - grain.strength * (1.0 - rough);
+    float kept = left * left * left * left;
+    return normalize(facing * (1.0 - kept) + n * kept);
+}
+
 static bool ae3d_shaders_lit_cut_through(int instance, int triangle, float2 bary, const device float4* cuts) {
     float4 entry = cuts[instance];
     if (entry.x < 0.0) {
@@ -1724,7 +1790,7 @@ static float3 ae3d_shaders_lit_apply_energy_conservation(float3 diffuse, float3 
     return total;
 }
 
-static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, float3 view_dir, float3 albedo, float3 f0, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, float3 coat_n, float3 grain, float3 FragPos, constant DrawMaterial& material, constant Surface& shading) {
+static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, float3 view_dir, float3 albedo, float3 f0, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, float3 coat_n, float3 lobe, float3 grain, float3 FragPos, constant DrawMaterial& material, constant Surface& shading) {
     float3 adjusted_colour = l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature);
     float3 light_dir = float3(0.0);
     float attenuation = 1.0;
@@ -1747,16 +1813,15 @@ static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, floa
     float ndotl = max(ndotl_raw, 0.0);
     float ndf = ae3d_shaders_lit_distribution_ggx(norm, halfway, adjusted_roughness);
     float g = ae3d_shaders_lit_geometry_smith(norm, view_dir, light_dir, adjusted_roughness);
-    if (material.brush != 0.0 && dot(grain, grain) > 0.5) {
+    if (dot(grain, grain) > 0.5) {
         float3 across = cross(norm, grain);
-        float aspect = sqrt(1.0 - 0.9 * abs(material.brush));
-        float ax = adjusted_roughness * adjusted_roughness / aspect;
-        float ay = adjusted_roughness * adjusted_roughness * aspect;
+        float ax = lobe.x;
+        float ay = lobe.y;
         float ht = dot(halfway, grain) / ax;
         float hb = dot(halfway, across) / ay;
         float hn = max(dot(halfway, norm), 0.0);
         float d = ht * ht + hb * hb + hn * hn;
-        ndf = 1.0 / max(3.14159265 * ax * ay * d * d, 0.00000001);
+        ndf = min(1.0 / max(3.14159265 * ax * ay * d * d, 0.00000001), lobe.z);
         float lv = length(float3(ax * dot(grain, view_dir), ay * dot(across, view_dir), ndotv));
         float ll = length(float3(ax * dot(grain, light_dir), ay * dot(across, light_dir), ndotl));
         g = 2.0 * ndotl * ndotv / max(ndotl * lv + ndotv * ll, 0.000001);
@@ -1918,13 +1983,6 @@ static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, flo
 static float3 ae3d_shaders_lit_sky_reflection(float3 r, float rough, texture2d<float> sky_light, sampler ae_smp_sky_light) {
     float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
     return sky_light.sample(ae_smp_sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level(level_)).rgb;
-}
-
-static float ae3d_shaders_lit_sign_or_one(float x) {
-    if (x < 0.0) {
-        return 0.0 - 1.0;
-    }
-    return 1.0;
 }
 
 static float4 ae3d_shaders_lit_probes_reflection(float3 p, float3 r, float rough, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
@@ -2222,13 +2280,13 @@ static float3 ae3d_shaders_lit_coat_sky_probed(float4 bounce, float3 base, float
     return covered + mix(reflected, bounce.xyz, bounce.w) * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
 }
 
-static float3 ae3d_shaders_lit_sky_lit_probed(float4 bounce, float3 n, float3 v, float3 albedo, float3 f0, float rough, float metal_, float ndotv, constant WorldState& world, constant Surface& shading, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant DrawMaterial& material, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
+static float3 ae3d_shaders_lit_sky_lit_probed(float4 bounce, float3 n, float3 v, float3 about, float3 albedo, float3 f0, float rough, float metal_, float ndotv, constant WorldState& world, constant Surface& shading, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant DrawMaterial& material, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
     if (world.gi_off != 0) {
         return float3(0.0);
     }
     float3 f = f0 + (max(float3(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0);
     float3 kd = (float3(1.0) - f) * (1.0 - metal_);
-    float3 r = reflect(-v, n);
+    float3 r = reflect(-v, about);
     float3 irradiance = ae3d_shaders_lit_sky_irradiance(n, sky_irradiance, ae_smp_sky_irradiance);
     float3 open_r = ae3d_shaders_lit_sky_irradiance(r, sky_irradiance, ae_smp_sky_irradiance);
     float3 open_up = ae3d_shaders_lit_sky_irradiance(float3(0.0, 1.0, 0.0), sky_irradiance, ae_smp_sky_irradiance);
@@ -2702,17 +2760,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         f0 = float3(reflectance * reflectance);
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
-    float3 grain = float3(0.0);
-    if (material.brush != 0.0) {
-        Frame basis = ae3d_shaders_lit_cotangent_frame(norm, FragPos, uv);
-        float3 axis = basis.tangent;
-        if (material.brush < 0.0) {
-            axis = basis.bitangent;
-        }
-        if (dot(axis, axis) > 0.000001) {
-            grain = normalize(axis);
-        }
+    float3 way = float3(0.0);
+    if (material.anisotropy.w > 0.5) {
+        way = layer_maps.sample(ae_smp_layer_maps, uv, uint(rint(0.0)), gradient2d(dfdx(uv), dfdy(uv))).rgb;
     }
+    Grain grain = ae3d_shaders_lit_grain_of(norm, uv, way, FragPos, material);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
     float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
@@ -2732,6 +2784,8 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     } else {
         wet_mirror = 0.0;
     }
+    float3 lobe = ae3d_shaders_lit_grain_lobe(adjusted, grain.strength, material);
+    float3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;
     if (cascades.on != 0 && shading.shadows != 0) {
         shaded0 = ae3d_shaders_lit_shadow_factor(Normal, world, eye, FragPos, cascades, shading, shadow_map, ae_smp_shadow_map);
@@ -2775,7 +2829,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, grain, FragPos, material, shading);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, lobe, grain.along, FragPos, material, shading);
         lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -2797,7 +2851,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, grain, FragPos, material, shading);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, lobe, grain.along, FragPos, material, shading);
             float3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
@@ -2826,7 +2880,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         rough_limit = material.reflection_limit;
     }
     if (reflections.reach > 0.01 && adjusted < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
-        float3 reflected_dir = reflect(-view_dir, norm);
+        float3 reflected_dir = reflect(-view_dir, about);
         float3 face = normalize(Normal);
         if (dot(face, view_dir) < 0.0) {
             face = -face;
@@ -2850,7 +2904,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             coat_bounce = float4(coat_light.xyz, coat_light.w * coat_fade);
         }
     }
-    float3 colour0 = ae3d_shaders_lit_coat_sky_probed(coat_bounce, ae3d_shaders_lit_sky_lit_probed(bounce, norm, view_dir, albedo, f0, adjusted, metal_, ndotv, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, material, reflections, reflection_maps, ae_smp_reflection_maps), view_dir, coat_n, coat, coat_rough, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, reflections, reflection_maps, ae_smp_reflection_maps) * shut + lo;
+    float3 colour0 = ae3d_shaders_lit_coat_sky_probed(coat_bounce, ae3d_shaders_lit_sky_lit_probed(bounce, norm, view_dir, about, albedo, f0, adjusted, metal_, ndotv, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, material, reflections, reflection_maps, ae_smp_reflection_maps), view_dir, coat_n, coat, coat_rough, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, reflections, reflection_maps, ae_smp_reflection_maps) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     float3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm, shading, world) * albedo;
     float3 colour3 = colour2 * material.exposure;
