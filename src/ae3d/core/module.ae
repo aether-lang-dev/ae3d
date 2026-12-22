@@ -78,7 +78,7 @@ exports (
     model_set_wound, model_set_splat, interp_begin_step, interp_end_step, interp_apply, interp_restore, interp_count, model_reset_interpolation, model_interpolated_position, model_interpolated_rotation, interp_set_frame, model_drawn_transform, DrawnTransform, model_drawn_pose, DamageMask, model_enable_damage, model_enable_mask, model_mask_changed, model_disable_damage, model_has_damage, model_set_damage_colour, model_damage_splat, model_damage_fade, model_clear_damage, model_damage_at, model_damage_size, model_damage_pixels, mesh_surface_samples, DamageAtlas, damage_atlas_new, damage_atlas_free, damage_atlas_free_cells, model_enable_damage_in, model_enable_mask_in, model_damage_rect, model_damage_clamp, model_damage_colours, model_damage_serial, DAMAGE_BLOOD, DAMAGE_BRUISE, DAMAGE_BURN, DAMAGE_SPARE, model_set_wound_count, model_wound_count, model_clear_wounds, model_set_wound_layer, model_set_wound_core, MAX_WOUNDS, model_set_impostor, model_is_impostor, drawn_transform, model_clip_word, interp_frame,
     DeviceCrowd, model_set_device_crowd, model_frame_done, model_prev_matrix, model_set_still_spin, model_still_spin, model_set_crowd_walk,
     model_set_position, model_set_scale, model_set_rotation, model_set_transform, model_rotate,
-    model_update_matrix, model_recalculate_bounds, model_mark_dirty, model_geometry_changed, model_set_diffuse,
+    model_update_matrix, model_recalculate_bounds, model_fresh_bounds, models_fresh_bounds, model_copy_shape, model_mark_dirty, model_geometry_changed, model_set_diffuse,
     model_set_parent, model_parent, model_released_report, model_released_clear, model_sync_transform, model_world_position,
     model_set_mesh, model_mesh, model_disable_instancing,
     model_set_skeleton, model_skeleton,
@@ -865,6 +865,12 @@ struct Model {
     // colour leaves as they are.
     places_updated: bool
     places_stamp: int
+    // Whether the bounds are behind the copies (model_fresh_bounds):
+    // BOUNDS_GROW when only the ranges above moved, BOUNDS_WHOLE when any
+    // may have; and how many copies they have grown over since they were
+    // last worked out whole.
+    bounds_behind: int
+    bounds_grown: int
     // The copies the rays held of it in the last window's frame, one more
     // than that (0: never seen), and the frame that number last changed:
     // where its ray records are laid (ae3d.vulkan's build_ray_scene).
@@ -3636,22 +3642,106 @@ model_morph_active(m: *Model) -> bool {
     return false
 }
 
+const BOUNDS_GROW = 1
+const BOUNDS_WHOLE = 2
+
+// What a posed or skinned crowd's figures may reach past their mesh.
+figure_reach(m: *Model) -> float {
+    if m.pose_bank != null || m.skeleton != null || m.device_crowd != null { return 10.0 }
+    return 0.0
+}
+
+// The sphere of one of an instanced model's copies before its own matrix or
+// point places it. A point is drawn through the model's turn and scale, and
+// a billboard one turned any way about its point, and raised.
+model_copy_shape(m: *Model) -> CopyShape {
+    lx, ly, lz, lr = geometry.mesh_local_bounds(m.mesh)
+    if m.instances == null || geometry.inst_is_points(m.instances) == 0 {
+        return CopyShape { x: lx, y: ly, z: lz, radius: lr, stretched: false }
+    }
+    f = m.model_matrix
+    sx = v3_len(vec3(f.m0, f.m1, f.m2))
+    sy = v3_len(vec3(f.m4, f.m5, f.m6))
+    sz = v3_len(vec3(f.m8, f.m9, f.m10))
+    most = sx
+    if sy > most { most = sy }
+    if sz > most { most = sz }
+    if m.billboard > 0 {
+        lift = m.billboard_lift * sy
+        if lift < 0.0 { lift = 0.0 - lift }
+        reach = (v3_len(vec3(lx, ly, lz)) + lr) * most + lift
+        return CopyShape { x: 0.0, y: 0.0, z: 0.0, radius: reach, stretched: true }
+    }
+    return CopyShape {
+        x: f.m0 * lx + f.m4 * ly + f.m8 * lz,
+        y: f.m1 * lx + f.m5 * ly + f.m9 * lz,
+        z: f.m2 * lx + f.m6 * ly + f.m10 * lz,
+        radius: lr * most, stretched: false
+    }
+}
+
+// An instanced model's bounds brought up to its copies, however they were
+// set: a few that moved are grown over from their ranges, and worked out
+// whole once as many as a quarter of them were, so a copy that moves every
+// frame in a field of 100,000 costs its own sphere, not the field's.
+// The renderers ask this of each model as a frame starts; a reader of
+// bounding_center between frames asks it first. Copies the device places
+// are not the CPU's to bound.
+model_fresh_bounds(m: *Model) {
+    if m == null || m.bounds_behind == 0 || !m.is_instanced || m.instances == null { return }
+    if m.device_crowd != null || m.device_points != null { return }
+    count = geometry.inst_count(m.instances)
+    if m.bounds_behind == BOUNDS_GROW && !m.instance_whole && m.instance_range_count > 0 {
+        r = m.instance_ranges as int[]
+        k = 0
+        while k < m.instance_range_count {
+            m.bounds_grown = m.bounds_grown + r[k * 2 + 1] - r[k * 2]
+            k = k + 1
+        }
+        if m.bounds_grown < count / 4 {
+            shape = model_copy_shape(m)
+            c = m.bounding_center
+            k = 0
+            while k < m.instance_range_count {
+                reach = geometry.inst_copies_reach(m.instances, r[k * 2], r[k * 2 + 1], &shape, c.x, c.y, c.z) + figure_reach(m)
+                if reach > m.bounding_radius { m.bounding_radius = reach }
+                k = k + 1
+            }
+            m.bounds_behind = 0
+            return
+        }
+    }
+    model_recalculate_bounds(m)
+}
+
+// The same for every model of a renderer's list that is shown.
+models_fresh_bounds(models: ptr) {
+    count = list.size(models)
+    i = 0
+    while i < count {
+        m = list.get_raw(models, i) as *Model
+        if m != null && m.visible && m.bounds_behind != 0 { model_fresh_bounds(m) }
+        i = i + 1
+    }
+}
+
 model_recalculate_bounds(m: *Model) {
+    m.bounds_behind = 0
+    m.bounds_grown = 0
     if m.is_instanced && m.instances != null && geometry.inst_count(m.instances) > 0 {
         // Every copy whole, its mesh moved and scaled by its own matrix: a
         // fixed 10 m over the copies' places alone left the ends of a wall
         // stretched past it outside, and a camera at that end culled the
         // model. A posed or skinned crowd keeps the 10 m: its figures reach
         // past their bind-pose mesh, by as much as an arm.
-        geometry.inst_compute_mesh_bounds(m.instances, m.mesh)
-        centre = vec3(geometry.inst_bound_x(m.instances),
-                            geometry.inst_bound_y(m.instances),
-                            geometry.inst_bound_z(m.instances))
-        m.bounding_center = v3_add(centre, m.world_position)
-        m.bounding_radius = geometry.inst_bound_radius(m.instances)
-        if m.pose_bank != null || m.skeleton != null || m.device_crowd != null {
-            m.bounding_radius = m.bounding_radius + 10.0
-        }
+        // A copy stands where its own matrix or point puts it: the model's
+        // place is no part of any renderer's draw of it, nor of these.
+        shape = model_copy_shape(m)
+        geometry.inst_compute_copy_bounds(m.instances, &shape)
+        m.bounding_center = vec3(geometry.inst_bound_x(m.instances),
+                                 geometry.inst_bound_y(m.instances),
+                                 geometry.inst_bound_z(m.instances))
+        m.bounding_radius = geometry.inst_bound_radius(m.instances) + figure_reach(m)
         return
     }
 
@@ -4811,6 +4901,7 @@ instance_upload_add(bytes: int) { g_instance_bytes = g_instance_bytes + (bytes a
 model_instances_changed(m: *Model) {
     if m == null { return }
     m.places_updated = true
+    m.bounds_behind = BOUNDS_WHOLE
     stream_whole(m)
 }
 
@@ -4827,6 +4918,11 @@ mark_instance(m: *Model, index: int, moved: bool) {
     if moved {
         m.instance_moved = true
         m.places_updated = true
+        if m.instance_whole || index < 0 {
+            m.bounds_behind = BOUNDS_WHOLE
+        } else if m.bounds_behind == 0 {
+            m.bounds_behind = BOUNDS_GROW
+        }
     }
     if m.instance_whole { return }
     if index < 0 { m.instance_whole = true ; return }
@@ -4892,6 +4988,8 @@ instance_dirty_count(m: *Model) -> int { return m.instance_range_count }
 instance_dirty_lo(m: *Model, k: int) -> int { return (m.instance_ranges as int[])[k * 2] }
 instance_dirty_hi(m: *Model, k: int) -> int { return (m.instance_ranges as int[])[k * 2 + 1] }
 instance_dirty_clear(m: *Model) {
+    // The ranges are what the bounds grow over: taken before they go.
+    model_fresh_bounds(m)
     m.instance_range_count = 0
     m.instance_whole = false
     m.instance_moved = false
@@ -5954,6 +6052,7 @@ mesh_push_skybox_cube(mesh: ptr, size: float) {
 // the turn. Zero draws the mesh as it is.
 model_set_billboard(m: *Model, mode: int) {
     m.billboard = mode
+    m.bounds_behind = BOUNDS_WHOLE
 }
 
 // How a surface goes over what is behind it: drawn over it (BLEND_OPAQUE,
@@ -5989,7 +6088,10 @@ model_set_flipbook(m: *Model, columns: int, rows: int) {
 
 // A billboard raised by `share` of its height off its point (0 its middle
 // there, 0.5 its foot): a flame stands on the fire it rises from (#738).
-model_set_billboard_lift(m: *Model, share: float) { m.billboard_lift = share }
+model_set_billboard_lift(m: *Model, share: float) {
+    m.billboard_lift = share
+    m.bounds_behind = BOUNDS_WHOLE
+}
 
 // How a model sways in the wind (#1142): SWAY_TREE, its trunk bent from its
 // foot and its leaves -- an alpha-cutout material's surfaces -- fluttering
@@ -6616,16 +6718,14 @@ choose_levels(m: *Model, l: *InstanceLods, c: *InstClusters, eye: Vec3, out: ptr
     levels = out as byte[]
     first = c.first as int[]
     sp = c.places_spheres
-    scale = fabs(m.world_scale.x)
-    if fabs(m.world_scale.y) > scale { scale = fabs(m.world_scale.y) }
-    if fabs(m.world_scale.z) > scale { scale = fabs(m.world_scale.z) }
     k = 0
     while k < c.clusters {
-        centre = mat4_transform_point(m.model_matrix, vec3(sp[k * 4] as float, sp[k * 4 + 1] as float, sp[k * 4 + 2] as float))
-        dx = centre.x - eye.x
-        dy = centre.y - eye.y
-        dz = centre.z - eye.z
-        d = (sqrt(dx * dx + dy * dy + dz * dz) - (sp[k * 4 + 3] as float) * scale) * g_instance_lod_scale
+        // In the world already, as each copy's own matrix places it: the
+        // model's is no part of any renderer's draw of it.
+        dx = (sp[k * 4] as float) - eye.x
+        dy = (sp[k * 4 + 1] as float) - eye.y
+        dz = (sp[k * 4 + 2] as float) - eye.z
+        d = (sqrt(dx * dx + dy * dy + dz * dz) - (sp[k * 4 + 3] as float)) * g_instance_lod_scale
         coarse = 0
         held = 0
         j = 1
@@ -8089,16 +8189,17 @@ instance_runs_of(m: *Model, reaches: fn(ptr, Vec3, float) -> bool, context: ptr,
     first = c.first as int[]
     sp = c.spheres as f32[]
     level = levels as byte[]
-    scale = fabs(m.world_scale.x)
-    if fabs(m.world_scale.y) > scale { scale = fabs(m.world_scale.y) }
-    if fabs(m.world_scale.z) > scale { scale = fabs(m.world_scale.z) }
     runs = 0
     open = false
     joinable = true                 // nothing drawn since the last run closed
     k = 0
     while k < c.clusters {
-        centre = mat4_transform_point(m.model_matrix, vec3(sp[k * 4] as float, sp[k * 4 + 1] as float, sp[k * 4 + 2] as float))
-        if reaches(context, centre, (sp[k * 4 + 3] as float) * scale) {
+        // The clusters' spheres are in the world: a copy is drawn by its own
+        // matrix alone. Put through the model's as well, a model with a
+        // scale or a place of its own had every cluster tested elsewhere, and
+        // its copies vanished once they had stood still.
+        centre = vec3(sp[k * 4] as float, sp[k * 4 + 1] as float, sp[k * 4 + 2] as float)
+        if reaches(context, centre, sp[k * 4 + 3] as float) {
             lv = 0
             if levels != null { lv = level[k] as int }
             if ((mask >> lv) & 1) != 0 {
