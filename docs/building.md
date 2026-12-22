@@ -253,6 +253,14 @@ skips forks and unmerged PRs. Use `gh cache list --ref refs/heads/main`
 to inspect shared caches and `gh cache list --ref refs/pull/NUMBER/merge`
 to inspect a PR's entries.
 
+The suites link the engine as one library, `libae3d`, that `ci.sh` builds
+once a run ([`scripts/engine_library.sh`](../scripts/engine_library.sh)).
+On the Macs it is a step of its own before `ci.sh`, stored under the hash
+of what it is built from as soon as it is ready: the two legs of an
+architecture need the same one, and the leg that gets its runner later
+restores it instead of building it again. `scripts/engine_library.sh stamp`
+prints that hash and `build` builds it into `$AE3D_AETHERC_CACHE/libae3d`.
+
 The runners run the same script, each over the part its platform is there
 for (`AE3D_CI_TIER`, set in the workflow's matrix, #511):
 
@@ -300,7 +308,8 @@ to read them.
 | `AE3D_CLUSTER_CACHE=dir` | where the Vulkan backend keeps meshes' cluster LOD graphs: a file a mesh, named by a hash of its vertices, indices, material ranges and the builder's own output on a fixed grid, so a changed builder misses every old file. Unset, `ae3d_clusters` beside the executable; `0` keeps none. A mesh the size of Paddock's armco (163,216 vertices) builds its graph in 1.5 s and reads it in 13 to 20 ms (#1443, `tests/test_start_uploads`) |
 | `AE3D_SNAPSHOT=path.png` | write the last frame; `AE3D_SNAPSHOT_BURST=k` for the last `k` |
 | `AE3D_PERF=1` | print the frame's cost by stage at exit ([performance.md](performance.md)) |
-| `AE3D_PROFILE=1` | print the frame's cost by system at exit, mean and worst frame ([performance.md](performance.md#a-frames-cost-by-system)); `AE3D_PROFILE_FROM=n` frames left out first (60) |
+| `AE3D_POWER=system` | leave it to Windows how fast a program with a hidden or covered window runs; unset, the engine asks for its full speed ([performance.md](performance.md#was-it-timed-on-a-slow-core)) |
+| `AE3D_PROFILE=1` | print the frame's cost by system at exit, mean and worst frame ([performance.md](performance.md#a-frames-cost-by-system)); `AE3D_PROFILE_FROM=n` frames left out first (60); `AE3D_PROFILE_WORST=n` the n slowest frames whole ([performance.md](performance.md#what-do-the-slowest-frames-have-in-common)) |
 | `AE3D_JOBS=n` | the job pool's thread count, the machine's by default |
 | `AE3D_AGENT=port` | open the control channel on loopback; `auto` for a port the system picks, written to `AE3D_AGENT_PORT_FILE` ([agent.md](agent.md)) |
 | `AE3D_AGENT_RECORD=path` | write the channel's whole session to `path`, every request and answer, for `tools/agent_replay.ae` ([agent.md](agent.md#recording-a-session-and-replaying-it)) |
