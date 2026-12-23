@@ -41,7 +41,7 @@ import ae3d.core
 
 exports (
     start, stop, started, acquire, release, materials, clusters_of, frame_start, queue, queue_pulled, pull_set, cull,
-    index_buffer, command_buffer, COMMAND_BYTES, kept_last, indices_last, cache_reads, cache_writes, cache_dir, triangles_of, vertex_refs_of
+    index_buffer, command_buffer, COMMAND_BYTES, kept_last, indices_last, cache_reads, cache_writes, cache_dir, triangles_of, vertex_refs_of, graph_bytes_sent
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -140,6 +140,16 @@ var g_tris: ptr = null
 var g_tri_count = 0
 var g_tri_capacity = 0
 var g_dirty = false
+// Whether a graph left since they were last sent, those after it moved down
+// over it; and how many of each the device's buffers hold as they are here,
+// and the bytes each has room for (sync_graphs).
+var g_moved = false
+var g_record_sent = 0
+var g_ref_sent = 0
+var g_tri_sent = 0
+var g_record_room = 0
+var g_ref_room = 0
+var g_tri_room = 0
 var g_record_buffer: ptr = null
 var g_record_memory: ptr = null
 var g_ref_buffer: ptr = null
@@ -437,7 +447,7 @@ free_pair(buffer: ptr, memory: ptr) {
 
 // --- the frame's buffers -----------------------------------------------------------------------------------------
 
-// Room for `count` commands; the device idle first when there were some.
+// Room for `count` commands.
 grow_commands(count: int) -> bool {
     if count <= g_command_capacity { return true }
     room = next_room(g_command_capacity, count, FIRST_COMMANDS, MOST_COMMANDS)
@@ -498,12 +508,9 @@ next_room(had: int, count: int, first: int, most: int) -> int {
 }
 
 // A fresh device-local buffer for `usage` in place of `buffer`, which the
-// device may still be reading: it is let go of once the device is idle.
-replace(buffer: ptr, memory: ptr, bytes: int, usage: int) -> DeviceBuffer {
-    if buffer != null {
-        vkdevice.wait_idle(vkdevice.device())
-        free_pair(buffer, memory)
-    }
+// device may still be reading: it goes once no frame in flight does (#1773).
+replace(buffer: @keep ptr, memory: @keep ptr, bytes: int, usage: int) -> DeviceBuffer {
+    vkhost.buffer_retire(buffer, memory, null)
     return vkhost.device_buffer(bytes, usage)
 }
 
@@ -824,6 +831,13 @@ release(handle: int) {
     g_ref_count = g_ref_count - g.ref_count
     g_tri_count = g_tri_count - g.tri_count
     g.in_use = false
+    // One the device was never sent moves nothing it holds.
+    if g.first < g_record_sent {
+        g_moved = true
+        g_record_sent = g.first
+        g_ref_sent = g.first_ref
+        g_tri_sent = g.first_tri
+    }
     g_dirty = true
 }
 
@@ -857,34 +871,110 @@ forget_graph_buffers() {
     g_ref_memory = null
     g_tri_buffer = null
     g_tri_memory = null
+    g_record_sent = 0
+    g_ref_sent = 0
+    g_tri_sent = 0
+    g_record_room = 0
+    g_ref_room = 0
+    g_tri_room = 0
+    g_moved = false
 }
 
-// The graphs onto the device, where they changed: the device idle first,
-// since the frames before may still read the buffers being replaced.
+// The graphs onto the device, where they changed, in the frame being
+// recorded: what is there already stays, and what came since is staged and
+// copied onto the ends. Buffers without room for it, or whose graphs moved
+// down as one left (g_moved), give way to others, what still holds of the old
+// copied across on the device, and go once no frame in flight reads them.
+// Sent whole behind an idle device, a mesh's graph added to twelve took 6.5
+// to 9.1 ms of its frame, and 23 ms of a race's at 1440p, 16 of it waiting
+// (#1773). False when they could not be made.
 sync_graphs() -> bool {
     if !g_dirty { return true }
-    d = vkdevice.device()
-    vkdevice.wait_idle(d)
-    free_pair(g_record_buffer, g_record_memory)
-    free_pair(g_ref_buffer, g_ref_memory)
-    free_pair(g_tri_buffer, g_tri_memory)
-    forget_graph_buffers()
     g_dirty = false
-    if g_record_count == 0 { return true }
-    records = vkhost.upload(g_records, g_record_count * clusterlod.RECORD_WORDS * 4, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
-    refs = vkhost.upload(g_refs, g_ref_count * 4, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
-    tris = vkhost.upload(g_tris, g_tri_count * 4, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    if g_record_count == 0 {
+        vkhost.buffer_retire(g_record_buffer, g_record_memory, null)
+        vkhost.buffer_retire(g_ref_buffer, g_ref_memory, null)
+        vkhost.buffer_retire(g_tri_buffer, g_tri_memory, null)
+        forget_graph_buffers()
+        return true
+    }
+    commands = vkhost.frame_commands()
+    // The copies onto them a frame before wrote what is copied across now.
+    barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+    words = clusterlod.RECORD_WORDS * 4
+    records = sync_part(commands, DeviceBuffer { buffer: g_record_buffer, memory: g_record_memory }, g_records, g_record_room, g_record_sent * words, g_record_count * words)
+    refs = sync_part(commands, DeviceBuffer { buffer: g_ref_buffer, memory: g_ref_memory }, g_refs, g_ref_room, g_ref_sent * 4, g_ref_count * 4)
+    tris = sync_part(commands, DeviceBuffer { buffer: g_tri_buffer, memory: g_tri_memory }, g_tris, g_tri_room, g_tri_sent * 4, g_tri_count * 4)
+    if records.buffer != g_record_buffer { g_record_room = part_room(g_record_count * words) }
+    if refs.buffer != g_ref_buffer { g_ref_room = part_room(g_ref_count * 4) }
+    if tris.buffer != g_tri_buffer { g_tri_room = part_room(g_tri_count * 4) }
     g_record_buffer = records.buffer
     g_record_memory = records.memory
     g_ref_buffer = refs.buffer
     g_ref_memory = refs.memory
     g_tri_buffer = tris.buffer
     g_tri_memory = tris.memory
+    g_moved = false
     if g_record_buffer == null || g_ref_buffer == null || g_tri_buffer == null {
+        // Whole again the next time.
+        vkhost.buffer_retire(g_record_buffer, g_record_memory, null)
+        vkhost.buffer_retire(g_ref_buffer, g_ref_memory, null)
+        vkhost.buffer_retire(g_tri_buffer, g_tri_memory, null)
+        forget_graph_buffers()
+        g_dirty = true
         vkdevice.fail("the cluster graphs could not be uploaded")
         return false
     }
+    g_record_sent = g_record_count
+    g_ref_sent = g_ref_count
+    g_tri_sent = g_tri_count
+    barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
     return true
+}
+
+// Bytes of graphs sent to the device since the start: a test's.
+var g_graph_bytes = 0
+graph_bytes_sent() -> int { return g_graph_bytes }
+
+// Bytes a graphs' buffer is made with for `bytes` of them: a quarter more,
+// so the next few are added in place.
+part_room(bytes: int) -> int { return bytes + bytes / 16 * 4 }
+
+// One of the graphs' buffers (`had`, `room` bytes long, its first `sent`
+// bytes as `data` has them) brought to `bytes` of `data`: itself with the
+// rest copied on, or, too short or its graphs moved, another in its place.
+// Nulls when that would not be made; the old one is let go all the same.
+sync_part(commands: ptr, had: @keep vkhost.DeviceBuffer, data: ptr, room: int, sent: int, bytes: int) -> DeviceBuffer {
+    out = had
+    if had.buffer == null || room < bytes || g_moved {
+        out = vkhost.device_buffer(part_room(bytes), vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
+        if had.buffer == null { sent = 0 }
+        if out.buffer != null && sent > 0 { copy_part(commands, had.buffer, out.buffer, 0, sent) }
+        vkhost.buffer_retire(had.buffer, had.memory, null)
+        if out.buffer == null { return out }
+    }
+    if bytes > sent {
+        staging = vkhost.upload_buffer(bytes - sent)
+        if staging == null {
+            vkhost.buffer_retire(out.buffer, out.memory, null)
+            return DeviceBuffer { buffer: null, memory: null }
+        }
+        memcpy(staging.mapped, data + sent, (bytes - sent) as long)
+        copy_part(commands, staging.buffer, out.buffer, sent, bytes - sent)
+        vkhost.host_buffer_retire(staging)
+        g_graph_bytes = g_graph_bytes + bytes - sent
+    }
+    return out
+}
+
+// `bytes` bytes from the start of `from` to `at` in `to`.
+copy_part(commands: ptr, from: ptr, to: ptr, at: int, bytes: int) {
+    region = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
+    region.dstOffset = at
+    region.size = bytes
+    vk.vkCmdCopyBuffer(commands, from, to, 1, region as ptr)
+    free(region as ptr)
 }
 
 // --- the frame ---------------------------------------------------------------------------------------------------

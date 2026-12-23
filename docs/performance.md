@@ -795,6 +795,21 @@ emitters).
 - what was retired is gone frames later, from a ring and from a stream
   let go of.
 
+What is let go of together is not freed together (#1778). Each buffer and
+ray structure has a device allocation of its own, and freeing one takes a
+driver 0.11 to 0.2 ms (RTX 4070 Ti, Windows). A frame gives 1 ms to it
+(`vkhost.FREE_NS`), the oldest first, and always frees at least four, or a
+64th of those waiting. An allocation that finds the memory full frees all
+that is ready and is tried again. The worst frame after so many meshes were
+let go of at once:
+
+| | all in one frame | a frame's share |
+|---|---|---|
+| 67 meshes and a 2048 picture, ms | 23.6 to 41.5 | 1.4 to 1.6 |
+| 200 meshes and a 2048 picture, ms | 79.2 to 92.0 | 3.9 to 6.4 |
+
+A mesh that will be drawn again is better kept: `engine.mesh_keep`.
+
 Textures go the same way (#1761): a texture let go, and the picture a HUD's
 page or glyph atlas replaces, wait for the frames in flight and the upload
 batch (`vkhost.image_retire`), not for the device. The HUD has a descriptor
