@@ -37,7 +37,6 @@ exports (
 
 // This module's own hooks, by their C names, for their addresses.
 extern ae3d_vkoverlay_record(context: ptr)
-extern ae3d_vkoverlay_collect(context: ptr)
 extern ae3d_vkoverlay_release(context: ptr)
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
@@ -59,7 +58,9 @@ struct Painter {
     pipeline_layout: ptr
     pipeline: ptr
     pool: ptr                        // VkDescriptorPool
-    set: ptr                         // VkDescriptorSet: the atlas at binding 0, the image page at 1
+    sets: ptr                        // VkDescriptorSet[MAX_FRAMES]: the atlas at binding 0, the image page at 1
+    named: ptr                       // int[MAX_FRAMES * 2]: the upload each set's bindings name
+    uploads: int                     // how many textures have been uploaded
     sampler: ptr
     atlas: ptr                       // *OverlayTexture, the glyphs' field
     images: ptr                      // *OverlayTexture, the image page (#459)
@@ -69,21 +70,18 @@ struct Painter {
 }
 
 // One of the overlay's textures on the device: the glyph atlas or the
-// image page, with the serial of what it holds (-1 for nothing yet) and its
-// staging buffer while that is on its way.
+// image page, with the serial of what it holds (-1 for nothing yet).
 struct OverlayTexture {
     image: ptr
     memory: ptr
     view: ptr
     serial: int
-    staging: ptr                     // *HostBuffer
-    staging_slot: int
+    upload: int                      // which of the painter's uploads it is, from 1
 }
 
 texture_record() -> ptr {
     t = calloc(1, sizeof(OverlayTexture)) as *OverlayTexture
     t.serial = 0 - 1
-    t.staging_slot = 0 - 1
     return t as ptr
 }
 
@@ -95,6 +93,8 @@ painter() -> *Painter {
         p.views = calloc(MAX_VIEWS, 8)
         p.framebuffers = calloc(MAX_VIEWS, 8)
         p.buffers = calloc(MAX_FRAMES, 8)
+        p.sets = calloc(MAX_FRAMES, 8)
+        p.named = calloc(MAX_FRAMES * 2, 4)
         p.atlas = texture_record()
         p.images = texture_record()
         g_painter = p as ptr
@@ -116,7 +116,7 @@ set_overlay(o: @keep ptr) {
     p.overlay = o
     if o != null && !p.hooked {
         p.hooked = true
-        vkframe.add_hooks(vkframe.STAGE_DRAW, (&ae3d_vkoverlay_record) as ptr, (&ae3d_vkoverlay_collect) as ptr,
+        vkframe.add_hooks(vkframe.STAGE_DRAW, (&ae3d_vkoverlay_record) as ptr, null,
                           (&ae3d_vkoverlay_release) as ptr, null)
     }
 }
@@ -208,8 +208,8 @@ shader_module(d: ptr, stage: int) -> ptr {
     return m
 }
 
-// The textures' sampler, the set that names them and their layouts: the
-// atlas at binding 0, the image page at 1.
+// The textures' sampler, a set a frame slot that names them and their
+// layouts: the atlas at binding 0, the image page at 1.
 make_layouts(p: *Painter, d: ptr) -> bool {
     binding = calloc(2, sizeof(VkDescriptorSetLayoutBinding))
     k = 0
@@ -236,8 +236,8 @@ make_layouts(p: *Painter, d: ptr) -> bool {
     push.stageFlags = vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT
     push.offset = 0
     push.size = PUSH_BYTES
-    layouts = calloc(1, 8)
-    (layouts as ptr[])[0..1][0] = p.set_layout
+    layouts = calloc(MAX_FRAMES, 8)
+    for i in 0..MAX_FRAMES { (layouts as ptr[])[0..MAX_FRAMES][i] = p.set_layout }
     layout_info = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
     layout_info.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
     layout_info.setLayoutCount = 1
@@ -256,10 +256,10 @@ make_layouts(p: *Painter, d: ptr) -> bool {
 
     size = calloc(1, sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     size.type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-    size.descriptorCount = 2
+    size.descriptorCount = MAX_FRAMES * 2
     pool_info = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
     pool_info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    pool_info.maxSets = 1
+    pool_info.maxSets = MAX_FRAMES
     pool_info.poolSizeCount = 1
     pool_info.pPoolSizes = size as ptr
     out = calloc(1, 8)
@@ -274,11 +274,9 @@ make_layouts(p: *Painter, d: ptr) -> bool {
     alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     alloc.descriptorPool = p.pool
-    alloc.descriptorSetCount = 1
+    alloc.descriptorSetCount = MAX_FRAMES
     alloc.pSetLayouts = layouts
-    out = calloc(1, 8)
-    r = vk.vkAllocateDescriptorSets(d, alloc as ptr, out)
-    p.set = handle_of(out)
+    r = vk.vkAllocateDescriptorSets(d, alloc as ptr, p.sets)
     free(alloc as ptr)
     free(layouts)
     if r != vk.SUCCESS { return false }
@@ -447,8 +445,8 @@ release(p: *Painter) {
         vkhost.host_buffer_free(buffers[i] as *HostBuffer)
         buffers[i] = null
     }
-    drop_texture(p.atlas as *OverlayTexture, d)
-    drop_texture(p.images as *OverlayTexture, d)
+    drop_texture(p.atlas as *OverlayTexture)
+    drop_texture(p.images as *OverlayTexture)
     if p.pipeline != null { vk.vkDestroyPipeline(d, p.pipeline, null) }
     if p.pipeline_layout != null { vk.vkDestroyPipelineLayout(d, p.pipeline_layout, null) }
     if p.pool != null { vk.vkDestroyDescriptorPool(d, p.pool, null) }
@@ -458,26 +456,21 @@ release(p: *Painter) {
     p.pipeline = null
     p.pipeline_layout = null
     p.pool = null
-    p.set = null
+    memset(p.sets, 0, (MAX_FRAMES * 8) as long)
+    memset(p.named, 0, (MAX_FRAMES * 8) as long)
     p.set_layout = null
     p.sampler = null
     p.pass = null
     p.device = null
 }
 
-// A texture's image and its staging, gone; the set names nothing there
-// until the next is uploaded.
-drop_texture(t: *OverlayTexture, d: ptr) {
-    if t.view != null { vk.vkDestroyImageView(d, t.view, null) }
-    if t.image != null { vk.vkDestroyImage(d, t.image, null) }
-    if t.memory != null { vk.vkFreeMemory(d, t.memory, null) }
+// A texture's image let go, destroyed once no frame in flight samples it.
+drop_texture(t: *OverlayTexture) {
+    vkhost.image_retire(vkhost.VKImage { image: t.image, memory: t.memory, view: t.view }, null)
     t.view = null
     t.image = null
     t.memory = null
     t.serial = 0 - 1
-    vkhost.host_buffer_free(t.staging as *HostBuffer)
-    t.staging = null
-    t.staging_slot = 0 - 1
 }
 
 // The pass, the pipeline and the set for this frame's format and layout.
@@ -518,18 +511,15 @@ atlas_barrier(commands: ptr, image: @keep ptr, from: int, to: int, src_access: i
     free(b as ptr)
 }
 
-// One of the overlay's textures on the device at `binding` -- the atlas
-// (one byte a texel) or the image page (four) -- `serial` its number.
+// One of the overlay's textures on the device -- the atlas (one byte a texel) or the image page (four) -- `serial` its number.
 // Null pixels are one blank texel, standing in for a sampler nothing reads:
 // an overlay of rectangles alone has no atlas, one with no images no page.
 // Copied from a staging buffer in this frame's command buffer, ahead of the
 // pass that samples it.
-upload_texture(p: *Painter, t: *OverlayTexture, binding: int, commands: ptr, slot: int, pixels: ptr,
+upload_texture(p: *Painter, t: *OverlayTexture, commands: ptr, pixels: ptr,
                width: int, height: int, texel_bytes: int, format: int, serial: int) -> bool {
     d = p.device
-    // Frames in flight sample the texture being replaced.
-    if t.image != null { vkdevice.wait_idle(d) }
-    drop_texture(t, d)
+    drop_texture(t)
     w = 1
     h = 1
     if pixels != null {
@@ -586,8 +576,7 @@ upload_texture(p: *Painter, t: *OverlayTexture, binding: int, commands: ptr, slo
     } else {
         memset(staging.mapped, 0, bytes as long)
     }
-    t.staging = staging as ptr
-    t.staging_slot = slot
+    vkhost.host_buffer_retire(staging)
 
     atlas_barrier(commands, t.image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                   0, vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
@@ -603,24 +592,33 @@ upload_texture(p: *Painter, t: *OverlayTexture, binding: int, commands: ptr, slo
                   vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
                   vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
 
-    // No frame in flight reads the set: it was waited for above, or there
-    // was no texture before.
+    t.serial = serial
+    p.uploads = p.uploads + 1
+    t.upload = p.uploads
+    return true
+}
+
+// This slot's set naming `t` at `binding`, written if it names another. The
+// slot's fence was waited on before this frame: no frame reads the set. Told
+// apart by upload, not by view: a view destroyed may give its handle to the next.
+name_texture(p: *Painter, slot: int, binding: int, t: *OverlayTexture) {
+    named = (p.named as int[])[0..MAX_FRAMES * 2]
+    if named[slot * 2 + binding] == t.upload { return }
+    named[slot * 2 + binding] = t.upload
     image = calloc(1, sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
     image.sampler = p.sampler
     image.imageView = t.view
     image.imageLayout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
     write = calloc(1, sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
     write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-    write.dstSet = p.set
+    write.dstSet = (p.sets as ptr[])[0..MAX_FRAMES][slot]
     write.dstBinding = binding
     write.descriptorCount = 1
     write.descriptorType = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
     write.pImageInfo = image as ptr
-    vk.vkUpdateDescriptorSets(d, 1, write as ptr, 0, null)
+    vk.vkUpdateDescriptorSets(p.device, 1, write as ptr, 0, null)
     free(write as ptr)
     free(image as ptr)
-    t.serial = serial
-    return true
 }
 
 // The framebuffer over this frame's view, made the first time it is seen.
@@ -694,8 +692,8 @@ prepare_atlas() -> bool {
             aw = a.width
             ah = a.height
         }
-        if !upload_texture(p, at, 0, commands, slot, pixels, aw, ah, 1, vk.FORMAT_R8_UNORM, serial) {
-            drop_texture(at, p.device)
+        if !upload_texture(p, at, commands, pixels, aw, ah, 1, vk.FORMAT_R8_UNORM, serial) {
+            drop_texture(at)
             return false
         }
     }
@@ -729,12 +727,14 @@ record_hook(context: ptr) {
     page = p.images as *OverlayTexture
     page_serial = hud.image_serial(o)
     if page.serial != page_serial {
-        if !upload_texture(p, page, 1, commands, slot, hud.image_page(o), hud.IMAGE_PAGE, hud.IMAGE_PAGE, 4,
+        if !upload_texture(p, page, commands, hud.image_page(o), hud.IMAGE_PAGE, hud.IMAGE_PAGE, 4,
                            vk.FORMAT_R8G8B8A8_UNORM, page_serial) {
-            drop_texture(page, p.device)
+            drop_texture(page)
             return
         }
     }
+    name_texture(p, slot, 0, p.atlas as *OverlayTexture)
+    name_texture(p, slot, 1, page)
     fb = framebuffer_for(p, view, w, h)
     bytes = count * hud.VERTEX_BYTES
     vertices = vertices_for(p, slot, bytes)
@@ -751,7 +751,7 @@ record_hook(context: ptr) {
     free(begin as ptr)
     vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, p.pipeline)
     sets = calloc(1, 8)
-    (sets as ptr[])[0..1][0] = p.set
+    (sets as ptr[])[0..1][0] = (p.sets as ptr[])[0..MAX_FRAMES][slot]
     vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, p.pipeline_layout, 0, 1, sets, 0, null)
     free(sets)
     viewport = calloc(1, sizeof(VkViewport)) as *VkViewport
@@ -786,22 +786,6 @@ record_hook(context: ptr) {
     free(offsets)
     vk.vkCmdDraw(commands, count, 1, 0, 0)
     vk.vkCmdEndRenderPass(commands)
-}
-
-// A frame slot's fence has passed: the staging buffers it copied the
-// textures from can go.
-@c_callback("ae3d_vkoverlay_collect")
-collect_hook(context: ptr) {
-    p = painter()
-    collect_staging(p.atlas as *OverlayTexture)
-    collect_staging(p.images as *OverlayTexture)
-}
-
-collect_staging(t: *OverlayTexture) {
-    if t.staging == null || vkframe.frame_slot() != t.staging_slot { return }
-    vkhost.host_buffer_free(t.staging as *HostBuffer)
-    t.staging = null
-    t.staging_slot = 0 - 1
 }
 
 @c_callback("ae3d_vkoverlay_release")
