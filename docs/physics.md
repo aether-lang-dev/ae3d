@@ -1089,6 +1089,45 @@ door swung open, and one whose bumper lies on the road, on Vulkan.
 
 Damage that changes how the car drives (#1260) comes next.
 
+## Solids that give
+
+![A tyre wall after a 600 kg body struck it at 30 m/s: the two units it hit keep the dent, the others are untouched](images/softbody.png)
+
+`ae3d.softbody` stands solids that crush and spring back: tyre walls, foam
+blocks, cushions. A set is one kind of solid, stood as often as wanted.
+
+```aether
+def = softbody.def()
+def.nx = 7 ; def.ny = 2 ; def.nz = 2 ; def.edge = 0.525
+def.corner = core.vec3(0.0 - 1.8375, 0.01, 0.0 - 0.525)
+def.gives = 6.0e4                                // Pa: past it, it stays crushed
+def.held = core.vec3(0.0, 0.0, 1.0)              // its back is fastened to the rail
+walls = softbody.new(physics.of(e), &def)
+softbody.part(walls, tyres)                      // a model for each material
+softbody.part(walls, belt)
+unit = softbody.stand(walls, place, facing)
+softbody.reset_all(walls)                        // a new race: every wall whole again
+```
+
+- **Meshes.** A part's vertices are in metres, in the unit's frame. They are
+  bound to the cells once for the whole set. A flat face needs enough vertices
+  to bend: a square for every quarter of a cell or so.
+- **Drawing.** Units with no dent to see are instances of one model a part. A
+  unit whose dent is a pixel or more on the screen gets models of its own, at
+  most `def.shown` units (16), the largest dents on the screen first. Its
+  shadow and the traced scene use the dented mesh.
+- **Cost.** 200 units of 7 x 2 x 2 cells, stepped at 60 Hz with 8 sub-steps:
+  about 0.03 ms a step with all asleep, 0.3 to 0.5 ms on average over the
+  second after one is struck, and up to 1 ms in a single step. While they
+  settle after being stood a step takes 7 to 12 ms, so stand them as the scene
+  loads. These are headless runs on one Windows PC; sending a dented mesh to
+  the GPU is not in them.
+- **What it does not do yet.** A soft solid raises no contact events, so
+  `ae3d.crumple`, `ae3d.breakoff` and collision sounds do not hear a car strike
+  one. The car's colliders meet it; the wheels' own casts do not.
+
+`tools/softbody_showcase.ae` draws the wall above.
+
 ## Characters
 
 `physics.character_controller(object, radius, height)` gives a game object a
