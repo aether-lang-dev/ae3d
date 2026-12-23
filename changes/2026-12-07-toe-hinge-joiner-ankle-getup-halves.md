@@ -1,4 +1,4 @@
-# Toes bend about their hinge; a joiner's ankles; the get-up checked between its moments
+### Toes bend about their hinge; a joiner's ankles; the get-up checked between its moments
 
 2026-12-07, #1267, #1286
 

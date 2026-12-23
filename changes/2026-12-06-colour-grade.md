@@ -1,4 +1,4 @@
-# Colour grading: a 3D table after the tone curve, two blended (#1118)
+### Colour grading: a 3D table after the tone curve, two blended (#1118)
 
 `engine_load_grade(e, path)` reads a grade from either:
 
