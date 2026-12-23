@@ -114,6 +114,23 @@ What `test_humanoid` holds (the UE5 mannequin on 100STYLE's neutral gaits, 26 ch
 
 A full figure's frame by system on one thread (`bench_animlod`, #862, 2026-11-09 then 2026-11-10): the mover 2.5 µs, steering 1.35 ms for the people plaza's crowd (from 2.78), the whole figure 34.5 µs on one thread. Today's: [performance.md](performance.md).
 
+## Other gaits for a while
+
+`character.gaits_to(c, gaits, seconds)` puts a living character on another `Gaits`, and the same call puts it back (#1774): a pushing walk, a limp, a carry. Its states stay and play the other gaits' takes, as Unity's AnimatorOverrideController and UE5's linked anim layers do, so its stances, uses and a game's own transitions go on working.
+
+- **Make the takes first.** `gaits_ready(c, gaits)` reads and retargets them, at load. Without it the first `gaits_to` for a figure's file does that in the frame that asks.
+- **When it begins.** Walking, at the next footfall, half a stride on at the most; both walks then play in step and one is mixed into the other (`animator.blend_over`). Standing, at once. Setting off, stopping or already changing, once that has ended. `gaits_of(c)` is the gaits it moves on now.
+- **Freeing.** A character holds every gaits it has been on until it is freed. `gaits_free` may be called at any time.
+- **What it leaves.** A crouch keeps the takes it was made with. A saved state (`ae3d.netanim`) does not say which gaits a character is on: a peer puts it on them itself.
+
+`test_gaits_to` (16 checks; the UE5 mannequin at 0.8 m/s, 100STYLE's neutral walk to UAL1's `Push_Loop` and back, over 0.5 s, asked at 60 points of the stride each way):
+
+| | worst joint | worst toe slide | trunk |
+|---|---|---|---|
+| Its own walk, no change | 16.8 rad/s | 0.47 mm | 2.6 degrees |
+| Changed, begun wherever it was asked | 33 rad/s | 3.1 mm | |
+| Changed, begun at a footfall | 25.4 rad/s | 0.50 mm | 30.1, and 2.4 back |
+
 ## Limits and known issues
 
 - Stops from a run (#1024, open): on this head 1.25 s from 3 m/s in `test_locomotion` and 1.60 s in `test_stop_speeds`, from 2.07 s before; the trailing heel drops 12 mm in a frame four frames after rest at 2 m/s (#1024).
