@@ -135,21 +135,15 @@ so a hidden measuring run costs what the game does with its sound off.
 ### Reading between samples (#1658)
 
 A source played at another rate than the mix, at a pitch or with a Doppler
-shift is read between its samples. By default `std.audio` reads it by a
-straight line (`audio.RESAMPLER_LINEAR`), whose response is a sinc squared:
-a 15 kHz tone in a 44,100 Hz stream plays 3.44 dB down in a 48,000 Hz mix,
-and a source at pitch 0.9 (going away at 38 m/s) loses 2.88 dB at its top.
-`audio.set_resampler(audio.RESAMPLER_SINC)` before `attach` reads it through
-`std.audio`'s band-limited windowed sinc instead: both keep 15 kHz within
-0.1 dB of 1 kHz (`tests/test_audio_resample.ae`). The choice is the next
-attach's, and is refused while one is open.
+shift is read between its samples, through `std.audio`'s band-limited
+windowed sinc (`audio.RESAMPLER_SINC`): a 44,100 Hz stream in a 48,000 Hz
+mix, and a source at pitch 0.9 (going away at 38 m/s), keep 15 kHz within
+0.1 dB of 1 kHz (`tests/test_audio_resample.ae`).
 
-The sinc becomes the default with the Aether release that fixes
-aether#4160. Before that fix, a source on a bus (a `std.audio` group) was
-heard one render call late through the sinc, and with it any volume set
-between two renders. A source moving from 2 m to 4 m began its ramp
-2.5 ms late, a render later, at the same slope (`tests/test_audio.ae`
-fails two checks under the sinc on v0.1013.0, none under the line).
+`audio.set_resampler(audio.RESAMPLER_LINEAR)` before `attach` reads it by a
+straight line instead, as every mix was before Aether 0.1017. Its
+response is a sinc squared: the same two lose 3.44 and 2.88 dB at their top. The choice is the next attach's, and is refused while
+one is open.
 
 ## Measured
 
@@ -672,9 +666,6 @@ A generated sound is made on a worker, a frame ahead of the mixer. Made on
 the mixer's own thread, as FMOD's DSP callbacks are, it would need
 std.audio to pull a source through a callback (aether's audio has streams
 the game pushes to, not pulls).
-
-The band-limited resampler is not the default until aether#4160 is released
-(Reading between samples, above).
 
 OGG Vorbis is aether#2364; until then a game decodes its engine recordings
 itself and hands `voice_new` the samples.

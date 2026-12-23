@@ -11,6 +11,8 @@ import ae3d.ecs
 import ae3d.crowd
 import ae3d.platform
 extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
 
 const N = 500000
 const FIELD = 630.0
@@ -32,6 +34,93 @@ var g_seed = 0x6d2b79f5
 next_random() -> float {
     g_seed = (g_seed * 1103515245 + 12345) & 0x7FFFFFFF
     return (g_seed as float) / 2147483647.0
+}
+
+// The cell of a coordinate, kept off the field's rim so that every cell has
+// eight neighbours.
+inner_cell(v: float, cols: int) -> int {
+    at = ((v + FIELD) / SEP_RADIUS) as int
+    if at < 1 { return 1 }
+    if at > cols - 2 { return cols - 2 }
+    return at
+}
+
+// Seconds for the gather the packed pass replaced, over the crowd as it stands:
+// the entities are listed by cell and stay where they are in the column, so
+// each entity reads its neighbours' positions from all over it. It is the
+// packed pass's yardstick on whatever machine this runs, so only the reads are
+// timed, at their best of three. A crowd that could not be listed takes 0.
+scattered_gather(pos: ptr, cols: int) -> float {
+    cells = cols * cols
+    first = (calloc(cells + 2, 4) as int[])[0..cells + 2]
+    listed = (calloc(N, 4) as int[])[0..N]
+    cell = (calloc(N, 4) as int[])[0..N]
+    if first == null || listed == null || cell == null { return 0.0 }
+    p = (pos as float[])[0..N * 3]
+    i = 0
+    while i < N {
+        x = inner_cell(p[i * 3], cols)
+        z = inner_cell(p[i * 3 + 2], cols)
+        cell[i] = z * cols + x
+        first[cell[i] + 1] = first[cell[i] + 1] + 1
+        i = i + 1
+    }
+    c = 0
+    while c < cells {
+        first[c + 1] = first[c + 1] + first[c]
+        c = c + 1
+    }
+    i = N - 1
+    while i >= 0 {
+        // Filled from each cell's end, which leaves cell c's start in
+        // first[c + 1] and its end in first[c + 2].
+        at = first[cell[i] + 1] - 1
+        first[cell[i] + 1] = at
+        listed[at] = i
+        i = i - 1
+    }
+    first[cells + 1] = N
+    best = 0.0
+    turn = 0
+    while turn < 3 {
+        began = platform.time()
+        push = 0.0
+        i = 0
+        while i < N {
+            row = 0 - 1
+            while row <= 1 {
+                // The three cells of this row are one run of the list.
+                left = cell[i] - 1 + row * cols
+                k = first[left + 1]
+                last = first[left + 4]
+                while k < last {
+                    j = listed[k]
+                    dx = p[i * 3] - p[j * 3]
+                    dy = p[i * 3 + 1] - p[j * 3 + 1]
+                    dz = p[i * 3 + 2] - p[j * 3 + 2]
+                    apart = dx * dx + dy * dy + dz * dz
+                    if apart > 0.00000001 && apart < SEP_RADIUS * SEP_RADIUS {
+                        away = core.sqrt_of(apart)
+                        shove = (SEP_RADIUS - away) / (away * SEP_RADIUS)
+                        push = push + (dx + dy + dz) * shove
+                    }
+                    k = k + 1
+                }
+                row = row + 1
+            }
+            i = i + 1
+        }
+        took = platform.time() - began
+        // The pushes of a pair are equal and opposite; the sum is used so
+        // that the reads are not optimised away.
+        check_true("the scattered gather's pushes cancel", core.abs_of(push) < 1.0)
+        if turn == 0 || took < best { best = took }
+        turn = turn + 1
+    }
+    free(first as ptr)
+    free(listed as ptr)
+    free(cell as ptr)
+    return best
 }
 
 main() {
@@ -69,6 +158,8 @@ main() {
     t_sep = 0.0
     t_int = 0.0
     t_ph = 0.0
+    core_best = 0.0
+    sep_best = 0.0
     s = 0
     while s < STEPS {
         angle = (s as float) * 0.2
@@ -89,6 +180,9 @@ main() {
         t_sep = t_sep + (m2 - m1)
         t_int = t_int + (m3 - m2)
         t_ph = t_ph + (m4 - m3)
+        core_step = (m1 - m0) + (m4 - m2)
+        if s == 0 || core_step < core_best { core_best = core_step }
+        if s == 0 || m2 - m1 < sep_best { sep_best = m2 - m1 }
         s = s + 1
     }
     scale = 1000.0 / (STEPS * 1.0)
@@ -97,18 +191,22 @@ main() {
 
     println("  horde_scale: ${N} entities -- ECS core (seek+integrate+phase) ${core_ms} ms/step, separation ${sep_ms} ms/step")
     println("    seek ${t_seek * scale} ms, integrate ${t_int * scale} ms, phase ${t_ph * scale} ms, separate ${sep_ms} ms")
+    scattered = scattered_gather(ecs.column_data(pos), cols)
+    println("    best step: core ${core_best * 1000.0} ms, separate ${sep_best * 1000.0} ms; the scattered gather ${scattered * 1000.0} ms")
     check_true("the crowd is all there", ecs.world_live(world) == N)
     // The ECS core -- steering, integration and the walk advance over dense
     // columns -- is what "500k on the ECS" rests on, and it stays inside a frame
-    // by a wide margin: three linear passes at direct-indexed cost.
+    // by a wide margin: three linear passes at direct-indexed cost. The best
+    // step is judged, since a busy machine only ever adds time to one.
     check_true("the ECS core simulates half a million entities within a frame",
-               core_ms < 12.0)
+               core_best * 1000.0 < 12.0)
     // ae3d.horde packs positions in cell order. The serial pass scans
     // two contiguous spans per entity, applying the equal and opposite
-    // pushes once per pair. Catch a regression to scattered accesses on
-    // a large field, with headroom for slower hosted machines.
+    // pushes once per pair: about a third of the scattered gather's time.
+    // Both are timed here, so the ratio holds on a slow machine as on a
+    // fast one, and a pass back to scattered accesses takes 1 or more.
     check_true("the packed separation pass stays well under a scattered gather",
-               sep_ms < 150.0)
+               scattered > 0.0 && sep_best < scattered * 0.8)
 
     crowd.grid_free(grid)
     ecs.column_free(pos)
