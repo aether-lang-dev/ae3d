@@ -1,4 +1,4 @@
-# A planted foot swivels up to the step beside it, not onto it (Part of #1753)
+### A planted foot swivels up to the step beside it, not onto it (Part of #1753)
 
 - **What was wrong.** A foot turning on its ball at the foot of the plaza's
   steps swept its toe 3 mm over the 0.30 m tread. The tread was read as ground

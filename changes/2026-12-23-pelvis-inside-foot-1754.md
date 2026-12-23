@@ -1,4 +1,4 @@
-# The pelvis stays inside the foot it stands on (Part of #1754)
+### The pelvis stays inside the foot it stands on (Part of #1754)
 
 - **What was wrong.** A planted foot is stepped off when the body comes over it
   sideways at 0.1 m/s or more. Slower than that nothing kept the hips from
