@@ -1136,8 +1136,8 @@ softbody.reset_all(walls)                        // a new race: every wall whole
   zone stronger than the push is not crushed at any speed. The unit's object is
   in no scene; a component on it hears the unit's side. `ae3d.worldsound` plays
   nothing for a soft contact: play the sound from `on_collision_enter`.
-- **Held against a wall.** Until aephysics#528 is fixed, keep the held side
-  20 mm or more off a static face, or inside it.
+- **Held against a wall.** The held side may stand flush to a static face, a few
+  millimetres off it or inside it.
 - **A car's wheels.** A soft solid meets the car's colliders. For an open
   wheel to strike it too, call `car.set_soft_wheels(c, true)`: each wheel gets a
   cylinder that only soft solids meet. The car's mass and its ride on the road
