@@ -82,7 +82,8 @@ What it adds over the layers:
 - **Loads**: a load in its hands (`ikrig.hands_load`) leans its trunk away and slows it by half the load's share of its mass (`LOAD_SLOW`: 20 kg on a 75 kg person slows its walk by 13%; `laden_pace`).
 - **Avoidance** (`set_avoidance`, #956): other characters' paths looked at 4 s ahead in 0.1 s steps (`AVOID_HORIZON`, `AVOID_DT`), 6 cm kept between capsules beyond their radii.
 - **Obstacles** (`obstacle_add(rigidbody, half_x, half_z)`, `obstacle_remove`, #1187): a body walkers steer round, like Unity's NavMeshObstacle. A car, a cart or a crate on a rigidbody, its footprint a box read as discs a quarter metre apart along its edge, each carried at its own velocity, the body's turn included. A moving body does not steer round the walkers, so it is a velocity obstacle, as RVO and ORCA read one. A way that meets it within the horizon costs more than any turn (`OBSTACLE_MEET`). Standing still is one of the ways, so a walker takes the least turn that clears the body, or waits for it to pass. `test_walk_round_car` crosses the lane of a car going at 5 km/h, pulling away and backing, and walks at its nose as it comes, over 8 seeds each. The walker keeps at least 0.31 m off the car's box in every case and gets where it was going. Not made an obstacle, it walks into the car's side or nose.
-- **Ledges** (`set_ledges`), stances (`ae3d.stance`, below), and the physical calls: `hit`, `shove`, `knock`, `get_up`, `die` ([physical.md](physical.md)).
+- **Ledges** (`set_ledges`): a person keeps to the ground it walks on, and stops at an edge or goes along it. A face too steep to stand on is not an edge by itself (#1780): a low body on the floor is walked up to as any body is, and a kerb with a sloped side is stepped down where the ground goes on within a step height at its foot. A steep side that falls further is an edge.
+- Stances (`ae3d.stance`, below), and the physical calls: `hit`, `shove`, `knock`, `get_up`, `die` ([physical.md](physical.md)).
 - **Scale**: made at `scale` of the file's size, its capsule, strides and feet at that size (#943).
 
 What `test_humanoid` holds (the UE5 mannequin on 100STYLE's neutral gaits, 26 checks; 2026-11-30, `83958b0e`):
@@ -114,6 +115,23 @@ What `test_humanoid` holds (the UE5 mannequin on 100STYLE's neutral gaits, 26 ch
 ## Costs
 
 A full figure's frame by system on one thread (`bench_animlod`, #862, 2026-11-09 then 2026-11-10): the mover 2.5 µs, steering 1.35 ms for the people plaza's crowd (from 2.78), the whole figure 34.5 µs on one thread. Today's: [performance.md](performance.md).
+
+## Other gaits for a while
+
+`character.gaits_to(c, gaits, seconds)` puts a living character on another `Gaits`, and the same call puts it back (#1774): a pushing walk, a limp, a carry. Its states stay and play the other gaits' takes, as Unity's AnimatorOverrideController and UE5's linked anim layers do, so its stances, uses and a game's own transitions go on working.
+
+- **Make the takes first.** `gaits_ready(c, gaits)` reads and retargets them, at load. Without it the first `gaits_to` for a figure's file does that in the frame that asks.
+- **When it begins.** Walking, at the next footfall, half a stride on at the most; both walks then play in step and one is mixed into the other (`animator.blend_over`). Standing, at once. Setting off, stopping or already changing, once that has ended. `gaits_of(c)` is the gaits it moves on now.
+- **Freeing.** A character holds every gaits it has been on until it is freed. `gaits_free` may be called at any time.
+- **What it leaves.** A crouch keeps the takes it was made with. A saved state (`ae3d.netanim`) does not say which gaits a character is on: a peer puts it on them itself.
+
+`test_gaits_to` (16 checks; the UE5 mannequin at 0.8 m/s, 100STYLE's neutral walk to UAL1's `Push_Loop` and back, over 0.5 s, asked at 60 points of the stride each way):
+
+| | worst joint | worst toe slide | trunk |
+|---|---|---|---|
+| Its own walk, no change | 16.8 rad/s | 0.47 mm | 2.6 degrees |
+| Changed, begun wherever it was asked | 33 rad/s | 3.1 mm | |
+| Changed, begun at a footfall | 25.4 rad/s | 0.50 mm | 30.1, and 2.4 back |
 
 ## Limits and known issues
 
