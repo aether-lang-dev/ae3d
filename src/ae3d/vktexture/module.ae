@@ -36,7 +36,8 @@ exports (
     texture_create, texture_create_cutout, cutout_levels, cover_at, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_float, texture_create_table, texture_create_environment, mip_chain, turn, turn_layers,
     valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, cover_of, cover_width, cover_height,
     cover_floats, COVER_MOST, cover_pack, adopt, adopt_target, destroy, retire, rebias, set_anisotropy, clear,
-    update_in_frame, update_region_in_frame, collect_slot
+    update_in_frame, update_region_in_frame, collect_slot,
+    Ahead, ahead_new, ahead_fill, ahead_texture, ahead_free
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -278,6 +279,12 @@ upload_layers(width: int, height: int, depth: int, layers: int, arrayed: bool, t
     staging = vkhost.upload_buffer(bytes)
     if staging == null { return 0 }
     memcpy(staging.mapped, texels, bytes as long)
+    return staged_layers(staging, width, height, depth, layers, arrayed, format, levels, kind)
+}
+
+// The same from texels staged already; the staging goes with it, made or not.
+staged_layers(staging: *HostBuffer, width: int, height: int, depth: int, layers: int, arrayed: bool, format: int, levels: int,
+              kind: int) -> int {
     made = make_layers(width, height, depth, layers, arrayed, levels, format, levels > 1)
     if made.image == null {
         vkhost.host_buffer_free(staging)
@@ -312,21 +319,100 @@ upload_layers(width: int, height: int, depth: int, layers: int, arrayed: bool, t
 // be filtered: sRGB when the bytes are a colour (`srgb`), so a sample -- and
 // every mip level, filtered as light -- is the colour's light; the bytes as
 // they are when they are data.
-texture_create(width: int, height: int, rgba: ptr, srgb: bool) -> int {
-    format = vk.FORMAT_R8G8B8A8_UNORM
-    if srgb { format = vk.FORMAT_R8G8B8A8_SRGB }
-    levels = 1
-    if filterable(format) {
-        extent = width
-        if height > extent { extent = height }
-        while extent > 1 {
-            extent = extent / 2
-            levels = levels + 1
+texture_create(width: int, height: int, rgba: ptr, srgb: bool) -> int { return texture_create_cutout(width, height, rgba, srgb, 0.0) }
+
+// A scene texture on its way to the device, in the three steps it is made of:
+// the memory it is staged in (ahead_new), its texels and what is worked out of
+// them put there (ahead_fill), and the image, its copy and its mips recorded
+// (ahead_texture). The first and the last are the drawing thread's; the middle,
+// most of the time, is any thread's, so a picture given to a model while a game
+// runs costs its frame nothing (ae3d.texturestream, #1772).
+struct Ahead {
+    staging: ptr                     // *HostBuffer
+    width: int
+    height: int
+    format: int
+    levels: int
+    bytes: int
+    srgb: bool
+    cutout: float                    // 0 for none: its mips are blits
+    mean: Vec3
+    cover: ptr
+    cover_width: int
+    cover_height: int
+}
+
+// Null when it is no texture, or there is no memory for it.
+ahead_new(width: int, height: int, srgb: bool, cutout: float) -> *Ahead {
+    if width <= 0 || height <= 0 { return null }
+    a = calloc(1, sizeof(Ahead)) as *Ahead
+    a.width = width
+    a.height = height
+    a.srgb = srgb
+    if cutout > 0.0 && cutout < 1.0 { a.cutout = cutout }
+    a.format = vk.FORMAT_R8G8B8A8_UNORM
+    if srgb { a.format = vk.FORMAT_R8G8B8A8_SRGB }
+    a.levels = 1
+    a.bytes = width * height * 4
+    if a.cutout > 0.0 || filterable(a.format) {
+        w = width
+        h = height
+        while w > 1 || h > 1 {
+            if w > 1 { w = w / 2 }
+            if h > 1 { h = h / 2 }
+            if a.cutout > 0.0 { a.bytes = a.bytes + w * h * 4 }
+            a.levels = a.levels + 1
         }
     }
-    handle = upload(width, height, 1, rgba, width * height * 4, format, levels, SCENE)
-    if handle != 0 && srgb { slot_at(handle).mean = texel_mean(width, height, rgba) }
+    vkhost.device()
+    a.staging = vkhost.upload_buffer(a.bytes) as ptr
+    if a.staging == null {
+        free(a as ptr)
+        return null
+    }
+    return a
+}
+
+// `width` by `height` RGBA texels in, on any thread.
+ahead_fill(a: *Ahead, rgba: ptr) {
+    to = (a.staging as *HostBuffer).mapped
+    if a.cutout > 0.0 {
+        all, bytes, levels = cutout_levels(a.width, a.height, rgba, a.srgb, a.cutout)
+        memcpy(to, all, bytes as long)
+        keep_cover_mask(a, all, a.width, a.height, levels, a.cutout)
+        free(all)
+    } else { memcpy(to, rgba, a.bytes as long) }
+    if a.srgb { a.mean = texel_mean(a.width, a.height, rgba) }
+}
+
+// The texture, or 0; `a` is gone either way.
+ahead_texture(a: *Ahead) -> int {
+    staging = a.staging as *HostBuffer
+    a.staging = null
+    handle = 0
+    if a.cutout > 0.0 {
+        handle = staged_levels(staging, a.width, a.height, a.format, a.levels)
+    } else {
+        handle = staged_layers(staging, a.width, a.height, 1, 1, false, a.format, a.levels, SCENE)
+    }
+    if handle != 0 {
+        t = slot_at(handle)
+        if a.srgb { t.mean = a.mean }
+        t.cover = a.cover
+        t.cover_width = a.cover_width
+        t.cover_height = a.cover_height
+        a.cover = null
+    }
+    ahead_free(a)
     return handle
+}
+
+// Let go of without a texture made. Nothing for null.
+ahead_free(a: *Ahead) {
+    if a == null { return }
+    vkhost.host_buffer_free(a.staging as *HostBuffer)
+    free(a.cover)
+    free(a as ptr)
 }
 
 // A scene texture for a cutout material (alpha tested at `cutout`), its mip
@@ -340,15 +426,11 @@ texture_create(width: int, height: int, rgba: ptr, srgb: bool) -> int {
 // cutout at or past 1 cuts everything at every level: mipped as
 // texture_create mips.
 texture_create_cutout(width: int, height: int, rgba: ptr, srgb: bool, cutout: float) -> int {
-    if cutout <= 0.0 || cutout >= 1.0 || width <= 0 || height <= 0 || rgba == null { return texture_create(width, height, rgba, srgb) }
-    format = vk.FORMAT_R8G8B8A8_UNORM
-    if srgb { format = vk.FORMAT_R8G8B8A8_SRGB }
-    all, bytes, levels = cutout_levels(width, height, rgba, srgb, cutout)
-    handle = upload_levels(width, height, all, bytes, format, levels)
-    if handle != 0 && srgb { slot_at(handle).mean = texel_mean(width, height, rgba) }
-    if handle != 0 { keep_cover_mask(slot_at(handle), all, width, height, levels, cutout) }
-    free(all)
-    return handle
+    if rgba == null { return 0 }
+    a = ahead_new(width, height, srgb, cutout)
+    if a == null { return 0 }
+    ahead_fill(a, rgba)
+    return ahead_texture(a)
 }
 
 // The most texels across a cutout texture's cover is kept at: its level
@@ -359,7 +441,7 @@ const COVER_MOST = 512
 // cutout_levels made them), the first no wider nor taller than COVER_MOST,
 // each texel whether its alpha is at or past `cutout` -- what the raster
 // pass keeps of that level -- packed by cover_pack.
-keep_cover_mask(t: *VKTexture, all: ptr, width: int, height: int, levels: int, cutout: float) {
+keep_cover_mask(t: *Ahead, all: ptr, width: int, height: int, levels: int, cutout: float) {
     at = 0
     w = width
     h = height
@@ -601,14 +683,11 @@ keep_cover(texels: ptr, count: int, cutout: float, target: float) {
     }
 }
 
-// A texture of `levels` mip levels whose bytes are all at `texels`, the
+// A texture of `levels` mip levels whose bytes are all in `staging`, the
 // first level `width` by `height` and each halved after it, uploaded level
-// by level (no blits): made, uploaded and adopted, its handle or 0.
-upload_levels(width: int, height: int, texels: ptr, bytes: int, format: int, levels: int) -> int {
-    vkhost.device()
-    staging = vkhost.upload_buffer(bytes)
-    if staging == null { return 0 }
-    memcpy(staging.mapped, texels, bytes as long)
+// by level (no blits): made, uploaded and adopted, its handle or 0. The
+// staging goes with it, made or not.
+staged_levels(staging: *HostBuffer, width: int, height: int, format: int, levels: int) -> int {
     made = make_layers(width, height, 1, 1, false, levels, format, false)
     if made.image == null {
         vkhost.host_buffer_free(staging)

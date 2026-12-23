@@ -194,3 +194,28 @@ A renderer holds a texture while a model it draws uses a material that
 names it, and lets it go with the last such model (`Material.renderer_users`).
 A world streamed past therefore keeps only the near cells' textures in
 memory, and a cell that comes back reads its textures again.
+
+## A picture given while the game runs
+
+```aether
+engine.stream_texture(e, model, "textures/helmet_44.png")
+engine.textures_waiting(e)            // models still waiting for theirs
+```
+
+`core.model_set_texture` reads, decodes and uploads its picture inside the draw
+that first meets it, so use it before the engine runs. `engine.stream_texture` is
+for a picture that changes during play. The model keeps drawing the one it has
+until the new one is ready, a few frames later.
+
+- The file is read and decoded on the job pool. So are the copy into the memory
+  the device reads and a cutout's mips. The drawing thread only makes that memory
+  and the image, and records the copy.
+- The last picture asked for is the one the model gets. A picture set with
+  `core.model_set_texture` in the meantime stays.
+- Models given the same picture share one texture, read once. One the renderer
+  already holds arrives with the next frame.
+- A file that cannot be read leaves the model as it is, and says so.
+- Before the engine runs, or without a job pool, it is `core.model_set_texture`.
+- On OpenGL only the reading and decoding are off the frame.
+
+Do not change or delete the file until it has arrived.

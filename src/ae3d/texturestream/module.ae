@@ -1,0 +1,301 @@
+// Pictures given to models while a game runs, none of it waited for by a
+// frame (#1772): engine.stream_texture's.
+//
+// core.model_set_texture has its picture read, decoded and sent to the device
+// inside the draw that first meets it: 17 to 24 ms for a 2048 PNG. Here the
+// file is read and decoded on the job pool (ae3d.jobs), and so are its copy
+// into the memory the device reads and a cutout's mips; the frame makes that
+// memory, then, a frame or more on, the image, and records its copy. The model
+// goes on drawing the picture it has until then.
+//
+// A picture several models are given is read once, and one the renderer holds
+// already is given at once. OpenGL has its picture decoded ahead, and sends it
+// in the draw.
+
+import std.heap
+import std.list
+import std.string
+import std.strarr
+import ae3d.core
+import ae3d.jobs
+import ae3d.picture
+import ae3d.vkframe
+import ae3d.vktexture
+import ae3d.vulkan
+
+exports (
+    TextureStream, new, dispose, ask, forget, step, waiting
+)
+
+// Where a picture is on its way.
+const WANTED = 0
+const READING = 1
+const READ = 2
+const LAYING = 3
+const READY = 4
+
+// A picture at a material's cutout.
+struct Load {
+    path: string
+    cutout: float
+    stage: int
+    job: int                // jobs.submit's
+    limit: int              // the most texels a side the device takes
+    halvings: int
+    image: ptr              // an ae3d.picture
+    ahead: ptr              // *vktexture.Ahead
+    handle: int             // the texture, held until every model that waits has it
+    failed: bool
+}
+
+// A model that waits for one, and what its materials drew when it asked: a
+// material given another picture since keeps that.
+struct Wish {
+    model: *Model
+    path: string
+    was: ptr                // strarr, a path a material
+}
+
+struct TextureStream {
+    renderer: ptr           // *VKRenderer, or null on OpenGL
+    loads: ptr              // list of *Load
+    wishes: ptr             // list of *Wish
+}
+
+new(renderer: @keep ptr) -> *TextureStream {
+    s = heap.new(TextureStream)
+    s.renderer = renderer
+    s.loads = list.new()
+    s.wishes = list.new()
+    return s
+}
+
+// How many models wait for a picture.
+waiting(s: *TextureStream) -> int {
+    if s == null { return 0 }
+    return list.size(s.wishes)
+}
+
+// `m` given the picture at `path` as soon as it is there. The last asked for
+// is the one it gets.
+ask(s: *TextureStream, m: *Model, path: string) {
+    forget(s, m)
+    w = heap.new(Wish)
+    w.model = m
+    w.path = string.copy(path)
+    w.was = strarr.new()
+    k = 0
+    while k < core.model_material_count(m) {
+        mat = core.model_material_at(m, k)
+        if mat != null {
+            strarr.push(w.was, core.text(mat.texture_path))
+            if load_of(s, path, mat.cutout) == null {
+                l = heap.new(Load)
+                l.path = string.copy(path)
+                l.cutout = mat.cutout
+                l.stage = WANTED
+                list.add_raw(s.loads, l as ptr)
+                advance(s, l)
+            }
+        } else { strarr.push(w.was, "") }
+        k = k + 1
+    }
+    list.add_raw(s.wishes, w as ptr)
+}
+
+// `m` waits for nothing any more.
+forget(s: *TextureStream, m: *Model) {
+    if s == null { return }
+    i = list.size(s.wishes) - 1
+    while i >= 0 {
+        w = list.get_raw(s.wishes, i) as *Wish
+        if w.model == m {
+            list.remove(s.wishes, i)
+            wish_free(w)
+        }
+        i = i - 1
+    }
+}
+
+wish_free(w: *Wish) {
+    string.free(w.path)
+    strarr.free(w.was)
+    heap.free(w)
+}
+
+load_of(s: *TextureStream, path: string, cutout: float) -> *Load {
+    i = 0
+    while i < list.size(s.loads) {
+        l = list.get_raw(s.loads, i) as *Load
+        if l.cutout == cutout && string.equals(l.path, path) == 1 { return l }
+        i = i + 1
+    }
+    return null as *Load
+}
+
+// Once a frame, on the thread that draws: every picture as far on as it has
+// come, and the models whose pictures are there given them.
+step(s: *TextureStream) {
+    if s == null || list.size(s.loads) == 0 { return }
+    i = 0
+    while i < list.size(s.loads) {
+        advance(s, list.get_raw(s.loads, i) as *Load)
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.wishes) {
+        w = list.get_raw(s.wishes, i) as *Wish
+        if there(s, w) {
+            give(s, w)
+            list.remove(s.wishes, i)
+            wish_free(w)
+        } else { i = i + 1 }
+    }
+    // What no model waits for goes, once no worker is at it.
+    i = list.size(s.loads) - 1
+    while i >= 0 {
+        l = list.get_raw(s.loads, i) as *Load
+        if !wanted(s, l) && ((l.stage != READING && l.stage != LAYING) || jobs.done(l.job)) {
+            list.remove(s.loads, i)
+            load_free(s, l)
+        }
+        i = i - 1
+    }
+}
+
+wanted(s: *TextureStream, l: *Load) -> bool {
+    i = 0
+    while i < list.size(s.wishes) {
+        if string.equals((list.get_raw(s.wishes, i) as *Wish).path, l.path) == 1 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+there(s: *TextureStream, w: *Wish) -> bool {
+    i = 0
+    while i < list.size(s.loads) {
+        l = list.get_raw(s.loads, i) as *Load
+        if l.stage != READY && string.equals(l.path, w.path) == 1 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+read_picture(context: ptr) {
+    l = context as *Load
+    l.image = picture.load(l.path)
+    if l.image != null && l.limit > 0 { l.halvings = picture.fit(l.image, l.limit) }
+}
+
+lay_picture(context: ptr) {
+    l = context as *Load
+    vktexture.ahead_fill(l.ahead as *Ahead, picture.pixels(l.image))
+}
+
+// As far as `l` goes without waiting for a worker.
+advance(s: *TextureStream, l: *Load) {
+    r = s.renderer as *VKRenderer
+    if l.stage == WANTED {
+        if r != null {
+            l.handle = vulkan.renderer_texture_held(r, l.path, l.cutout)
+            if l.handle != 0 {
+                l.stage = READY
+                return
+            }
+            l.limit = vkframe.max_texture_size()
+        }
+        l.job = jobs.submit(read_picture, l as ptr)
+        // The lane is full: asked again the next frame.
+        if l.job == 0 - 1 { return }
+        l.stage = READING
+    }
+    if l.stage == READING && jobs.done(l.job) {
+        jobs.wait(l.job)
+        l.stage = READ
+        if l.image == null {
+            println("ae3d: ${l.path} could not be read; what was to have it keeps its picture")
+            l.failed = true
+            l.stage = READY
+            return
+        }
+        if l.halvings > 0 { println("ae3d: ${l.path} is larger than this device's textures; halved ${l.halvings} time(s) to fit") }
+        if r == null {
+            l.stage = READY
+            return
+        }
+    }
+    if l.stage == READ {
+        if l.ahead == null { l.ahead = vktexture.ahead_new(picture.width(l.image), picture.height(l.image), true, l.cutout) as ptr }
+        if l.ahead == null {
+            println("ae3d: no memory for ${l.path}; what was to have it keeps its picture")
+            l.failed = true
+            l.stage = READY
+            return
+        }
+        l.job = jobs.submit(lay_picture, l as ptr)
+        if l.job == 0 - 1 { return }
+        l.stage = LAYING
+        return
+    }
+    if l.stage == LAYING && jobs.done(l.job) {
+        jobs.wait(l.job)
+        l.handle = vulkan.renderer_texture_laid(r, l.path, l.cutout, l.ahead as *Ahead)
+        l.ahead = null
+        picture.dispose(l.image)
+        l.image = null
+        l.failed = l.handle == 0
+        l.stage = READY
+    }
+}
+
+// The model's materials given their picture, those that have been given no
+// other since. The renderer takes it here, whether the model is in view or not,
+// so nothing is left to read when it comes into it.
+give(s: *TextureStream, w: *Wish) {
+    r = s.renderer as *VKRenderer
+    k = 0
+    while k < core.model_material_count(w.model) {
+        mat = core.model_material_at(w.model, k)
+        if mat != null && k < strarr.size(w.was) && string.equals(core.text(mat.texture_path), strarr.get(w.was, k)) == 1 {
+            l = load_of(s, w.path, mat.cutout)
+            if l == null || !l.failed {
+                if l != null && l.image != null {
+                    core.offer_preloaded_image(l.path, l.image)
+                    l.image = null
+                }
+                core.material_set_texture_path(mat, w.path)
+                if r != null { vulkan.renderer_resolve_texture(r, mat) }
+            }
+        }
+        k = k + 1
+    }
+}
+
+load_free(s: *TextureStream, l: *Load) {
+    if l.stage == READING || l.stage == LAYING { jobs.wait(l.job) }
+    if l.image != null { picture.dispose(l.image) }
+    if l.ahead != null { vktexture.ahead_free(l.ahead as *Ahead) }
+    // Its models hold it by now, or no one does.
+    if l.handle != 0 { vulkan.renderer_release_texture(s.renderer as *VKRenderer, l.handle) }
+    string.free(l.path)
+    heap.free(l)
+}
+
+// While the renderer it was made for still stands.
+dispose(s: *TextureStream) {
+    if s == null { return }
+    while list.size(s.wishes) > 0 {
+        w = list.get_raw(s.wishes, 0) as *Wish
+        list.remove(s.wishes, 0)
+        wish_free(w)
+    }
+    while list.size(s.loads) > 0 {
+        l = list.get_raw(s.loads, 0) as *Load
+        list.remove(s.loads, 0)
+        load_free(s, l)
+    }
+    list.free(s.wishes)
+    list.free(s.loads)
+    heap.free(s)
+}
