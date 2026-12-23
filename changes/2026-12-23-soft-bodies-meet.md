@@ -13,3 +13,6 @@
   (aephysics#532).
 - aephysics pinned at afdaed0d. Saved states of cloths and soft solids are
   version 12; older ones are refused.
+- **`corner_count`** and **`corner_at`** say where the corners of a unit's cells
+  are, so a program need not import aephysics for them. `test_softbody` no longer
+  does, and CI builds it against libae3d instead of from source (#1682).
