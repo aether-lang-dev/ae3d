@@ -39,7 +39,7 @@ exports (
     mesh_upload, mesh_upload_as, mesh_upload_shared, mesh_free, mesh_shared, corners, corners_make, blas_address, uploads, shares, live, slots,
     in_range, drawable, vertex_buffer, index_buffer, index_count, vertex_count, skin_buffer, skinned, jointed, points,
     vertex_address, index_address, STRIDE,
-    upload_instances, chunks_made, update_instances, update_instance_ranges, instance_bytes, borrow_points, borrowed, clear, frame_begun, retired, retired_blas, ring_size, data_offset, zeros, copies
+    upload_instances, chunks_made, update_instances, update_instance_ranges, instance_bytes, borrow_points, borrowed, clear, retired, retired_blas, ring_size, data_offset, zeros, copies
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -548,7 +548,7 @@ mesh_free(handle: int) {
     // Retire the bottom-level structure with the last mesh reference.
     // The fence protecting its buffers protects rays in flight too.
     if shape.blas != null {
-        enqueue_retired(shape.blas_buffer, shape.blas_memory, false, shape.blas)
+        vkhost.buffer_retire(shape.blas_buffer, shape.blas_memory, shape.blas, true)
     }
     drop(handle, false)
     // A morphed mesh's record writes these buffers: it goes first. A
@@ -667,85 +667,14 @@ const PENDING_WORDS = 1 + PENDING * 2
 // many frames had begun, and goes once FRAMES more have: the start of a frame
 // waits for the fence of the frame FRAMES before it, so by then every frame
 // that could have bound it has finished.
-struct Retired {
-    acceleration: ptr
-    buffer: ptr
-    memory: ptr
-    mapped: bool                   // its memory mapped, unmapped as it goes
-    after: long                    // destroyed once this many frames have begun
-    batch: int                     // and the upload batches to this serial have run (vkhost.batches_done)
-}
+// It waits in ae3d.vkhost's queue with the images, freed a frame's share at
+// a time (vkhost.FREE_NS).
+retire(buffer: @keep ptr, memory: @keep ptr) { vkhost.buffer_retire(buffer, memory, null, true) }
 
-var g_retired: ptr = null          // list of *Retired, oldest first
-var g_frames_begun: long = 0
-
-retire(buffer: @keep ptr, memory: @keep ptr, mapped: bool) {
-    enqueue_retired(buffer, memory, mapped, null)
-}
-
-// Destroy the acceleration structure before its backing buffer and memory.
-enqueue_retired(buffer: @keep ptr, memory: @keep ptr, mapped: bool, acceleration: @keep ptr) {
-    if buffer == null && memory == null { return }
-    if g_retired == null { g_retired = list.new() }
-    r = heap.new(Retired)
-    r.acceleration = acceleration
-    r.buffer = buffer
-    r.memory = memory
-    r.mapped = mapped
-    r.after = g_frames_begun + FRAMES
-    r.batch = vkhost.batch_serial()
-    list.add_raw(g_retired, r as ptr)
-}
-
-// Buffers waiting to go: a test's count.
-retired_blas() -> int {
-    n = 0
-    i = 0
-    while i < retired() {
-        r = list.get_raw(g_retired, i) as *Retired
-        if r.acceleration != null { n = n + 1 }
-        i = i + 1
-    }
-    return n
-}
-
-retired() -> int {
-    if g_retired == null { return 0 }
-    return list.size(g_retired)
-}
-
-// A frame has begun, its slot's fence waited for: what the frames before it
-// let go of is destroyed once none can still be reading it.
-frame_begun() {
-    g_frames_begun = g_frames_begun + 1
-    destroy_retired(false)
-}
-
-// The retired buffers whose frames are done; every one with `all` (the
-// device idle).
-destroy_retired(all: bool) {
-    if g_retired == null { return }
-    d = vkhost.device()
-    kept = 0
-    count = list.size(g_retired)
-    i = 0
-    while i < count {
-        r = list.get_raw(g_retired, i) as *Retired
-        if all || (r.after <= g_frames_begun && vkhost.batches_done(r.batch)) {
-            if r.acceleration != null { vk.vkDestroyAccelerationStructureKHR(d, r.acceleration, null) }
-            if r.mapped { vk.vkUnmapMemory(d, r.memory) }
-            if r.buffer != null { vk.vkDestroyBuffer(d, r.buffer, null) }
-            if r.memory != null { vk.vkFreeMemory(d, r.memory, null) }
-            heap.free(r)
-        } else {
-            // Oldest first, so what is kept stays in order at the front.
-            list.set(g_retired, kept, r as ptr)
-            kept = kept + 1
-        }
-        i = i + 1
-    }
-    while list.size(g_retired) > kept { list.remove(g_retired, list.size(g_retired) - 1) }
-}
+// The ray tracing structures waiting to go, and the buffers with them: a
+// test's counts.
+retired_blas() -> int { return vkhost.retired_meshes(true) }
+retired() -> int { return vkhost.retired_meshes(false) }
 
 // How many bytes a stream's ring holds a frame (0 for none): a test's.
 ring_size(handle: int) -> int {
@@ -849,9 +778,8 @@ retire_ring(s: *VKMeshSlot) {
     if s.ring != null {
         ring = (s.ring as ptr[])[0..FRAMES]
         memories = (s.ring_memory as ptr[])[0..FRAMES]
-        mapped = (s.ring_mapped as ptr[])[0..FRAMES]
         for i in 0..ring.len {
-            retire(ring[i], memories[i], mapped[i] != null)
+            retire(ring[i], memories[i])
         }
         free(s.ring)
         free(s.ring_memory)
@@ -931,9 +859,9 @@ release_slot(handle: int) {
         s.vertex_memory = null
         retire_ring(s)
     }
-    retire(s.vertex_buffer, s.vertex_memory, false)
-    retire(s.index_buffer, s.index_memory, false)
-    retire(s.skin_buffer, s.skin_memory, false)
+    retire(s.vertex_buffer, s.vertex_memory)
+    retire(s.index_buffer, s.index_memory)
+    retire(s.skin_buffer, s.skin_memory)
     memset(s as ptr, 0, sizeof(VKMeshSlot) as long)
 }
 
@@ -950,11 +878,11 @@ clear() {
     if g_slots != null { free(g_slots) }
     g_slots = null
     g_slot_capacity = 0
-    retire(g_zeros, g_zeros_memory, false)
+    retire(g_zeros, g_zeros_memory)
     g_zeros = null
     g_zeros_memory = null
     g_zeros_count = 0
-    destroy_retired(true)
+    vkhost.retired_free()
     forget(true)
 }
 
@@ -1070,14 +998,14 @@ zeros(count: int) -> ptr {
     cell = calloc(1, 8)
     if vk.vkMapMemory(vkhost.device(), made.memory, 0, want * 16, 0, cell) != vk.SUCCESS {
         free(cell)
-        retire(made.buffer, made.memory, false)
+        retire(made.buffer, made.memory)
         return g_zeros
     }
     mapped = (cell as ptr[])[0..1][0]
     free(cell)
     memset(mapped, 0, (want * 16) as long)
     vk.vkUnmapMemory(vkhost.device(), made.memory)
-    retire(g_zeros, g_zeros_memory, false)
+    retire(g_zeros, g_zeros_memory)
     g_zeros = made.buffer
     g_zeros_memory = made.memory
     g_zeros_count = want
@@ -1160,7 +1088,7 @@ ensure_ring(s: *VKMeshSlot, bytes: int) -> bool {
     // The old ring, and the device-local buffer the first upload made, are
     // not written again; the frames in flight may still draw them.
     retire_ring(s)
-    retire(s.vertex_buffer, s.vertex_memory, false)
+    retire(s.vertex_buffer, s.vertex_memory)
     s.vertex_buffer = null
     s.vertex_memory = null
     s.ring = calloc(FRAMES, 8)
