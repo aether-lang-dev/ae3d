@@ -55,7 +55,7 @@ exports (
     springs_of, springs_from_file, of_object,
     Animator, STATE_TAKE, STATE_BLEND, STATE_BLEND2, STATE_POSE, add_blend2, blend_add2, blend_side, set_velocity, blend_weight, orient_warp, orient_of,
     ANY, ABOVE, BELOW, IS, IS_NOT, TRIGGERED, ENDED, set_float, set_bool, trigger, float_param, ease_params,
-    add_transition, transition_count, transition_from, transition_when, transition_crossfade, bind, bind2, snapshot, add_aim, aim_add, set_aim, set_time, clock_by, clock_from, clock_pace, transition_synced, transition_or, transition_match,
+    add_transition, transition_count, transition_from, transition_when, transition_crossfade, bind, bind2, snapshot, add_aim, aim_add, set_aim, set_time, clock_by, clock_from, clock_pace, transition_synced, transition_or, transition_match, transition_value, state_set_take, blend_over, changing, play_among,
     STATE_MATCH, add_matcher, matcher_add, matcher_build, match_trajectory, matcher_searches, matcher_changes, matcher_find, matcher_frames, MATCH_BLEND, state_take, state_count, state_take_count, state_take_at, warp, warp_off, warping, lift_to, lift_now,
     attach, animator_free, rig, take, add_take, share_take, pause, paused, resume, read_drawn, add_state, add_blend, blend_add, set_param, param, play, play_at, play_synced, play_shaped, shaping, shape_share, phase,
     current, current_take, state_name, find_state, state_time, set_rate, rate, transitioning, transition_offset, transition_seconds, transition_need, set_root_motion,
@@ -197,6 +197,10 @@ struct State {
     way_x: float                   // a 2D blend's way as it last went (param_2d, #1559), 0 none
     way_z: float
     eased_speed: float             // a 2D blend's asked speed when its run share was last its speed's (ease_gait), -1 none
+    off: ptr                       // *State: the takes a 2D blend is coming off, weighed alone (blend_over), null none
+    onto: ptr                      // *State: and those it is going onto
+    over_t: float                  // seconds into that change
+    over_time: float               // of these
 }
 
 struct Layer {
@@ -226,6 +230,7 @@ struct Animator {
     worlds: ptr                    // rig-space scratch for IK
     states: ptr                    // list of *State
     current: int
+    over: ptr                      // *State changing its takes (blend_over), or null
     inertia: ptr                   // float[count * INERTIA_FLOATS]
     blend_t: float
     eased_from: float              // the largest joint offset the last transition eased out of, radians
@@ -588,17 +593,7 @@ animator_free(a: *Animator) {
     }
     i = 0
     while i < list.size(a.states) {
-        s = list.get_raw(a.states, i) as *State
-        list.free(s.takes)
-        free(s.values)
-        free(s.values2)
-        free(s.weights)
-        free(s.walk_seen)
-        free(s.runs)
-        pose.release(s.held)
-        if s.matcher != null { matcher_free(s.matcher as *Matcher) }
-        string.free(s.name)
-        heap.free(s)
+        state_free(list.get_raw(a.states, i) as *State)
         i = i + 1
     }
     list.free(a.states)
@@ -737,9 +732,153 @@ add_blend2(a: *Animator, title: string) -> int {
     return list.size(a.states) - 1
 }
 
+// State `state`'s one take changed for `t`, its loop, clock and transitions
+// kept, as Unity's AnimatorOverrideController puts another clip in a state
+// (#1774). Its distance clock counts from the first frame again until
+// clock_from says otherwise. What is drawn does not change until the state is
+// played again (play, play_among): changed while it plays, it jumps.
+state_set_take(a: *Animator, state: int, t: *Take) {
+    s = state_at(a, state)
+    if s == null || t == null || s.kind != STATE_TAKE { return }
+    list.clear(s.takes)
+    s.count = 0
+    add_to_state(s, t, 0.0)
+    s.clock_zero = 0.0
+    s.clock_zero_d = 0.0
+    takes_changed(s)
+}
+
+// 2D blend `state` goes onto other takes over `seconds` (0: at once), those
+// added next (blend_add2), its parameters, phase and transitions kept. Both
+// sets play meanwhile, each weighed at the velocity asked as if alone and
+// mixed by a share that eases from the old to the new, in step by their
+// footfalls and with their stances laid together, as any two of a blend's
+// takes are (#1774). Played again with the joints' offsets eased out
+// (inertialize), a pushing walk left for a walk while its rear foot still
+// stood where the other's swings added the push's straighter knee to one
+// the walk was straightening: 33 degrees to 2 in a frame, locked there for
+// eight, and the shin then whipped 35.7 rad/s.
+blend_over(a: *Animator, state: int, seconds: float) {
+    s = state_at(a, state)
+    if s == null || s.kind != STATE_BLEND2 { return }
+    over_end(a, s)
+    if seconds > 0.0 && s.count > 0 {
+        off = new_state("", STATE_BLEND2)
+        k = 0
+        while k < s.count {
+            add2(off, list.get_raw(s.takes, k) as *Take, (s.values as float[])[0..s.room][k], (s.values2 as float[])[0..s.room][k])
+            k = k + 1
+        }
+        off.run_eased = s.run_eased
+        off.eased_speed = s.eased_speed
+        off.way_x = s.way_x
+        off.way_z = s.way_z
+        s.off = off as ptr
+        s.onto = new_state("", STATE_BLEND2) as ptr
+        s.over_t = 0.0
+        s.over_time = seconds
+        a.over = s as ptr
+        takes_changed(s)
+        return
+    }
+    list.clear(s.takes)
+    s.count = 0
+    takes_changed(s)
+}
+
+// The change of blend `s`'s takes ended (blend_over): those it goes onto are
+// all it has.
+over_end(a: *Animator, s: *State) {
+    if s.onto == null { return }
+    onto = s.onto as *State
+    list.clear(s.takes)
+    s.count = 0
+    takes_changed(s)
+    k = 0
+    while k < onto.count {
+        add2(s, list.get_raw(onto.takes, k) as *Take, (onto.values as float[])[0..onto.room][k], (onto.values2 as float[])[0..onto.room][k])
+        k = k + 1
+    }
+    s.run_eased = onto.run_eased
+    s.eased_speed = onto.eased_speed
+    s.way_x = onto.way_x
+    s.way_z = onto.way_z
+    state_free(s.off as *State)
+    state_free(onto)
+    s.off = null
+    s.onto = null
+    if a.over == s as ptr { a.over = null }
+}
+
+// A change of a blend's takes carried `dt` seconds on, whatever state plays.
+over_step(a: *Animator, dt: float) {
+    if a.over == null { return }
+    s = a.over as *State
+    s.over_t = s.over_t + dt
+    if s.over_t >= s.over_time { over_end(a, s) }
+}
+
+// Each part of a blend changing its takes given what the blend is played by.
+over_parts(s: *State) {
+    parts = [s.off, s.onto]
+    k = 0
+    while k < 2 {
+        p = parts[k] as *State
+        p.param = s.param
+        p.param2 = s.param2
+        p.pace = s.pace
+        p.rate = s.rate
+        p.held_cycle = s.held_cycle
+        k = k + 1
+    }
+}
+
+// The weights of a blend changing its takes: each part's own, by its share.
+over_weights(s: *State) {
+    over_parts(s)
+    u = core.clampf(s.over_t / s.over_time, 0.0, 1.0)
+    share = u * u * (3.0 - 2.0 * u)
+    off = s.off as *State
+    onto = s.onto as *State
+    if onto.count == 0 { share = 0.0 }
+    weights_2d(off)
+    weights_2d(onto)
+    w = (s.weights as float[])[0..s.room]
+    k = 0
+    while k < off.count {
+        w[k] = (off.weights as float[])[0..off.room][k] * (1.0 - share)
+        k = k + 1
+    }
+    k = 0
+    while k < onto.count {
+        w[off.count + k] = (onto.weights as float[])[0..onto.room][k] * share
+        k = k + 1
+    }
+}
+
+// What `s` keeps read from its takes, unread.
+takes_changed(s: *State) {
+    free(s.walk_seen)
+    s.walk_seen = null
+    s.walk_n = 0
+    free(s.runs)
+    s.runs = null
+    s.runs_n = 0
+    s.offset = 0.0
+    s.entry_at = 0.0 - 1.0
+    s.chosen = false
+    s.run_eased = 0.0 - 1.0
+    s.eased_speed = 0.0 - 1.0
+}
+
 blend_add2(a: *Animator, state: int, t: *Take, x: float, z: float) {
     s = state_at(a, state)
     if s == null || t == null || s.kind != STATE_BLEND2 { return }
+    add2(s, t, x, z)
+    if s.onto != null { add2(s.onto as *State, t, x, z) }
+}
+
+add2(s: *State, t: *Take, x: float, z: float) {
     make_room(s)
     (s.values as float[])[0..s.room][s.count] = x
     (s.values2 as float[])[0..s.room][s.count] = z
@@ -799,6 +938,22 @@ blend_add(a: *Animator, state: int, t: *Take, value: float) {
     s = state_at(a, state)
     if s == null || t == null { return }
     add_to_state(s, t, value)
+}
+
+state_free(s: *State) {
+    if s == null { return }
+    state_free(s.off as *State)
+    state_free(s.onto as *State)
+    list.free(s.takes)
+    free(s.values)
+    free(s.values2)
+    free(s.weights)
+    free(s.walk_seen)
+    free(s.runs)
+    pose.release(s.held)
+    if s.matcher != null { matcher_free(s.matcher as *Matcher) }
+    string.free(s.name)
+    heap.free(s)
 }
 
 new_state(title: string, kind: int) -> *State {
@@ -1139,6 +1294,36 @@ play_synced(a: *Animator, state: int, seconds: float) {
     play_at(a, state, at, seconds)
 }
 
+// Whether two states are drawn together now (a cross-fade under way), a
+// blend is going onto other takes (blend_over), or a stop holds its gait's cadence or its stand's stance (hold_cadence): while
+// so, the takes of the states drawn are not to be changed (state_set_take).
+changing(a: *Animator) -> bool {
+    if a.over != null || (a.fade_from >= 0 && a.fade_t < a.fade_time) { return true }
+    return a.held != null || a.rest_stand >= 0
+}
+
+// Play whichever of `state` and `other` (-1 none) enters with its feet
+// nearest the pose drawn, within `window` seconds of where it would enter or
+// anywhere in a loop, eased over `seconds`: what a transition with
+// transition_or and transition_match does, asked for by the game.
+play_among(a: *Animator, state: int, other: int, window: float, seconds: float) {
+    if state_at(a, state) == null { return }
+    t = heap.new(Transition)
+    t.from = ANY
+    t.to = state
+    t.seconds = seconds
+    t.window = window
+    if other >= 0 {
+        t.others = calloc(8, 4)
+        (t.others as int[])[0..8][0] = other
+        t.other_count = 1
+    }
+    to = best_target(a, t)
+    free(t.others)
+    heap.free(t)
+    play(a, to, seconds)
+}
+
 // Each joint's offset from `target` to the pose drawn now, and the speed it
 // was changing at, as quintics (Bollo's, Gears of War). The speed is the
 // offset's own: the pose drawn's (from the frame before) less the
@@ -1373,7 +1558,7 @@ stance_weigh(s: *State) {
 // A blend's weights as its parameter places them (line_weights, weights_2d).
 param_weights(s: *State) {
     if s.kind == STATE_BLEND2 {
-        weights_2d(s)
+        if s.onto != null { over_weights(s) } else { weights_2d(s) }
         return
     }
     line_weights_reset(s)
@@ -1454,6 +1639,13 @@ run_placed(s: *State, pair: int) -> float {
 // walk slid a planted toe 13.1 mm where they slid 10.5 before; over a
 // cycle, 10.1. Entered (run_eased -1) at its placed share.
 ease_gait(s: *State, dt: float) {
+    if s.onto != null {
+        // Changing its takes (blend_over): each part's own share.
+        over_parts(s)
+        ease_gait(s.off as *State, dt)
+        ease_gait(s.onto as *State, dt)
+        return
+    }
     goal = 0.0
     if s.kind == STATE_BLEND2 {
         // A 2D blend's the same (#1559): the character's gait is one, and
@@ -3058,6 +3250,21 @@ transition_from(a: *Animator, tr: int) -> int {
     return (list.get_raw(a.transitions, tr) as *Transition).from
 }
 
+// The value transition `tr` tests parameter `title` against (transition_when)
+// changed: a stop's distance, when its take is another (state_set_take).
+transition_value(a: *Animator, tr: int, title: string, value: float) {
+    if tr < 0 || tr >= list.size(a.transitions) { return }
+    p = param_index(a, title, false)
+    if p < 0 { return }
+    t = list.get_raw(a.transitions, tr) as *Transition
+    k = 0
+    while k < list.size(t.conditions) {
+        c = list.get_raw(t.conditions, k) as *Condition
+        if c.param == p { c.value = value }
+        k = k + 1
+    }
+}
+
 // A condition of transition `tr`: parameter `title` ABOVE or BELOW `value`,
 // a switch that IS or IS_NOT on, a trigger TRIGGERED; or the state's take
 // ENDED (`title` unread), the transition's time before its end.
@@ -3807,6 +4014,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     if a.evaluated { take_transitions(a) }
     s = state_at(a, a.current)
     if s == null { return false }
+    over_step(a, dt)
     // Parameters that jumped (ease_params): eased into from what was drawn,
     // over no less than what is left of a transition's own easing, and not
     // at all on a frame a transition is taken (it eases from what was drawn
