@@ -74,3 +74,18 @@ one scaled to nothing, data turned on, one copy's data, forty ranges merged, a
 new draw count -- is the frame a whole send draws, 0 channels different, on
 OpenGL and on Vulkan; ten copies send a few kilobytes where the stream is
 hundreds, and forty send more than ten.
+
+## The bounds of the copies
+
+A model's bounding sphere holds every copy where it is drawn: by the copy's own matrix alone, or for a point at its place
+with the model's turn and scale. The model's own position moves no copy, and so does not move the sphere.
+
+Every setter marks the sphere as behind, and each renderer brings it up to date as its frame starts, before the lamps, the
+shadows and the cull read it. The ranges above say which copies moved: the sphere grows over those, and is worked out
+whole once as many as a quarter of the copies have moved since it last was, so it closes again when they come home. With
+one copy moving each frame that is about 0.07 microseconds a frame at 1,000 copies and at 100,000, where working out
+100,000 whole takes 1.4 ms (Windows desktop).
+
+A program that reads `bounding_center` or `bounding_radius` between frames calls `core.model_fresh_bounds(m)` first; the
+rays, the overlap queries and the agent do. Copies written straight into the matrices (`geometry.inst_set_matrix`) are the
+program's to announce, with `core.model_instances_changed(m)`.
