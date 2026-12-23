@@ -620,6 +620,23 @@ thump at each ridge, the carcass ringing near 180 Hz, struck at the speed
 over the ridges' spacing). `car.surface_heard(c, material)` reads a ground's
 level as heard.
 
+A dry road is a ground too (#1563), material 0 where none was given. Its
+sound does not move up with the speed as a gravel's does: TRRL's LR 601
+measured one spectrum at every speed, level by third octaves to 800 Hz and
+falling 30 dB a decade over that. `car.road_wave(frames)` is that spectrum,
+most of a rolling car's sound under 100 Hz; `car.road_level(speed, mass,
+engine_db, rough)` is how loud it is against an engine heard at `engine_db`
+(unweighted, 7.5 m away, full load), from the same report's 15 + 30 log10
+(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Give the loop with
+its own law and not pitched:
+
+```aether
+road = car.road_wave(192000)   // 4 s: a shorter loop is heard to repeat
+level = car.road_level(27.8, spec_mass, 110.0)
+car.surface_sound(c, 0, road, 192000, 48000, 27.8, level, car.ROAD_LAW, false)
+free(road)
+```
+
 ### Shifts, the limiter and backfires
 
 The car reads three events from the vehicle's own state each step and
