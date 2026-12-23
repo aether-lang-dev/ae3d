@@ -38,7 +38,7 @@ exports (
     mesh_upload, mesh_upload_as, mesh_upload_shared, mesh_free, mesh_shared, corners, corners_make, blas_address, uploads, shares, live, slots,
     in_range, drawable, vertex_buffer, index_buffer, index_count, vertex_count, skin_buffer, skinned, jointed, points,
     vertex_address, index_address, STRIDE,
-    upload_instances, update_instances, update_instance_ranges, instance_bytes, borrow_points, borrowed, clear, frame_begun, retired, retired_blas, ring_size, data_offset, zeros, copies
+    upload_instances, chunks_made, update_instances, update_instance_ranges, instance_bytes, borrow_points, borrowed, clear, frame_begun, retired, retired_blas, ring_size, data_offset, zeros, copies
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -83,7 +83,13 @@ var g_shapes: ptr = null             // a mesh's record, by the handle of its sl
 var g_capacity = 0
 var g_device: ptr = null             // the device they were uploaded to
 
-// The staging chunk being filled, and the flush that frees it.
+// The staging chunk being filled, and the last batch that reads it. `g_kept`
+// is the one kept from batch to batch (#1766); another, taken while that one
+// is full and its batches have not run, is its batch's to free.
+var g_kept: ptr = null               // *HostBuffer
+var g_kept_used = 0
+var g_kept_serial = 0
+var g_chunks_made = 0
 var g_stage_buffer: ptr = null
 var g_stage_mapped: ptr = null
 var g_stage_size = 0
@@ -206,16 +212,45 @@ find(vertices: ptr, indices: ptr, vertex_count: int, index_count: int) -> int {
     return 0
 }
 
+// Staging chunks made since the start: a test's.
+chunks_made() -> int { return g_chunks_made }
+
 // `bytes` bytes from `source` staged and their copy into `target`
-// recorded into the batch. False when no staging could be had.
+// recorded into the batch. False when no staging could be had. A chunk is
+// kept between batches, filled on from where the last one stopped, and from
+// its start again once every batch that reads it has run: made and freed for
+// each batch, 16 MB of it went to an upload of 500 bytes (#1766).
 stage(commands: ptr, source: ptr, bytes: int, target: ptr) -> bool {
+    serial = vkhost.batch_serial()
+    if g_kept == null {
+        g_kept = vkhost.upload_buffer(CHUNK) as ptr
+        g_chunks_made = g_chunks_made + 1
+        g_kept_used = 0
+        if g_kept != null && (g_kept as *HostBuffer).mapped == null {
+            vkhost.host_buffer_free(g_kept as *HostBuffer)
+            g_kept = null
+        }
+    }
+    if g_kept != null {
+        if g_kept_used > 0 && g_kept_serial != serial && vkhost.batches_done(g_kept_serial) { g_kept_used = 0 }
+        from = (g_kept_used + 15) / 16 * 16
+        if from + bytes <= CHUNK {
+            kept = g_kept as *HostBuffer
+            memcpy(kept.mapped + from, source, bytes as long)
+            stage_copy(commands, kept.buffer, from, bytes, target)
+            g_kept_used = from + bytes
+            g_kept_serial = serial
+            return true
+        }
+    }
     // A chunk taken before the last flush was freed by it.
-    if g_stage_buffer != null && g_stage_serial != vkhost.batch_serial() { g_stage_buffer = null }
+    if g_stage_buffer != null && g_stage_serial != serial { g_stage_buffer = null }
     at = (g_stage_used + 15) / 16 * 16
     if g_stage_buffer == null || at + bytes > g_stage_size {
         size = CHUNK
         if bytes > size { size = bytes }
         chunk = vkhost.upload_buffer(size)
+        g_chunks_made = g_chunks_made + 1
         if chunk == null { return false }
         if chunk.mapped == null {
             vkhost.host_buffer_free(chunk)
@@ -225,19 +260,23 @@ stage(commands: ptr, source: ptr, bytes: int, target: ptr) -> bool {
         g_stage_buffer = chunk.buffer
         g_stage_mapped = chunk.mapped
         g_stage_size = size
-        g_stage_serial = vkhost.batch_serial()
+        g_stage_serial = serial
         // The chunk is the batch's to free now; only its record goes.
         free(chunk as ptr)
         at = 0
     }
     memcpy(g_stage_mapped + at, source, bytes as long)
+    stage_copy(commands, g_stage_buffer, at, bytes, target)
+    g_stage_used = at + bytes
+    return true
+}
+
+stage_copy(commands: ptr, from: ptr, at: int, bytes: int, target: ptr) {
     region = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
     region.srcOffset = at
     region.size = bytes
-    vk.vkCmdCopyBuffer(commands, g_stage_buffer, target, 1, region as ptr)
+    vk.vkCmdCopyBuffer(commands, from, target, 1, region as ptr)
     free(region as ptr)
-    g_stage_used = at + bytes
-    return true
 }
 
 // The buffers of a mesh made, filled and adopted, its structure for the
@@ -475,6 +514,11 @@ forget(with_structures: bool) {
     if g_shapes != null { free(g_shapes) }
     g_shapes = null
     g_capacity = 0
+    if g_kept != null {
+        if with_structures { vkhost.host_buffer_free(g_kept as *HostBuffer) } else { free(g_kept) }
+    }
+    g_kept = null
+    g_kept_used = 0
     g_device = null
     g_stage_buffer = null
     g_stage_mapped = null

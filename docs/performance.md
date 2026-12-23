@@ -714,6 +714,17 @@ another way: the prepass records in 0.72 to 0.76 ms for the window (0.84 to
 i7-13700K, the first two of three rounds. Other work ran on the machine in
 the third, which was slower for both.
 
+A copy that moves keeps its own motion in a merged draw (#1764). When a member
+has moved since the last frame, every member's last matrix goes with the draw,
+so the temporal pass follows each one; a group that stands still sends nothing
+more.
+
+What the renderer outgrows does not stop it. The rays' records, their structure
+and its scratch go behind the frames in flight when a larger one takes their
+place (#1765), and mesh uploads share one 16 MB staging chunk kept from batch to
+batch (#1766). `vkdevice.idle_waits()` counts the waits for the whole device and
+`vkmesh.chunks_made()` the staging chunks: neither should rise in play.
+
 ### Still things cost a frame nothing to record
 
 Paddock's circuit is mostly things that never move: about 3,900 decals
