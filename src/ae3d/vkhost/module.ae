@@ -17,12 +17,13 @@ import ae3d.vkdevice
 import ae3d.profiler
 import std.mem
 import std.list
+import std.os
 import ae3d.platform
 
 exports (
     HostBuffer, DeviceBuffer, device, memory_type, device_local_megabytes, allocate, host_buffer, upload_buffer, mapped_buffer,
     host_buffer_free, device_buffer, buffer_of, upload, device_buffer_free,
-    VKImage, image, image_free, image_retire, host_buffer_retire, buffer_retire, frame_begun, retired, sampler, sampler_anisotropic, start, stop, command_pool, once_begin, once_end,
+    VKImage, image, image_free, image_retire, host_buffer_retire, buffer_retire, frame_begun, retired, retired_meshes, retired_free, sampler, sampler_anisotropic, start, stop, command_pool, once_begin, once_end,
     batch_commands, batch_keep, batch_serial, flush, flush_wait, batches_sent, batches_done, waits,
     frame_commands, frame_slot, recording, pass_open, set_frame, set_recording, set_pass_open
 )
@@ -113,6 +114,10 @@ allocate_addressed(requirements: *VkMemoryRequirements, wanted: int, addressed: 
     out = calloc(1, 8)
     began = profiler.now()
     r = vk.vkAllocateMemory(device(), info as ptr, null, out)
+    if r != vk.SUCCESS && retired_collect(false, false) > 0 {
+        // Full, with memory waiting to go that no frame reads (FREE_NS).
+        r = vk.vkAllocateMemory(device(), info as ptr, null, out)
+    }
     vkdevice.rare_add(vkdevice.MADE_MEMORY, began)
     got = (out as ptr[])[0..1][0]
     free(out)
@@ -357,6 +362,7 @@ struct RetiredImage {
     buffer: ptr                    // a buffer in `memory`, instead of an image
     after: long                    // destroyed once this many frames have begun
     batch: int                     // and the upload batches to this serial have run
+    mesh: bool                     // a mesh's (retired_meshes)
 }
 
 var g_retired: ptr = null          // list of *RetiredImage, oldest first
@@ -384,12 +390,13 @@ host_buffer_retire(b: @keep *HostBuffer) {
 // A buffer and its memory (mapped or not: freeing it unmaps it), with the
 // ray tracing structure over it or null, destroyed once no frame in flight
 // and no upload batch reads them.
-buffer_retire(buffer: @keep ptr, memory: @keep ptr, structure: @keep ptr) {
+buffer_retire(buffer: @keep ptr, memory: @keep ptr, structure: @keep ptr, mesh: bool = false) {
     if buffer == null && memory == null && structure == null { return }
     r = retired_new()
     r.structure = structure
     r.buffer = buffer
     r.memory = memory
+    r.mesh = mesh
 }
 
 retired_new() -> *RetiredImage {
@@ -401,33 +408,70 @@ retired_new() -> *RetiredImage {
     return r
 }
 
-// How many wait to go: a test's.
+// How many wait to go, but for the meshes' buffers: a test's.
 retired() -> int {
     if g_retired == null { return 0 }
-    return list.size(g_retired)
+    return list.size(g_retired) - retired_meshes(false)
 }
+
+// How many of the meshes' buffers wait to go, or, `structures`, of the ray
+// tracing structures over them: a test's.
+retired_meshes(structures: bool) -> int {
+    n = 0
+    i = 0
+    while g_retired != null && i < list.size(g_retired) {
+        r = list.get_raw(g_retired, i) as *RetiredImage
+        if r.mesh && (!structures || r.structure != null) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// The nanoseconds of a frame given to freeing what waits to go, and the
+// least it frees whatever they take: FREE_LEAST, or a FREE_OVERth of those
+// waiting, so a set changed every frame does not pile up. Each buffer and
+// structure has a device allocation of its own, and a driver takes 0.11 to
+// 0.2 ms to free one (RTX 4070 Ti, Windows): 67 meshes let go of in a frame
+// took 28 to 35 ms of a later one, freed all at once (#1778). A frame out of
+// memory frees every one that is ready (allocate).
+const FREE_NS = 1000000
+const FREE_LEAST = 4
+const FREE_OVER = 64
+
+// Every one freed, the device idle.
+retired_free() { _n = retired_collect(true, false) }
 
 // A frame has begun, its slot's fence waited for (ae3d.vkframe).
 frame_begun() {
     g_frames_begun = g_frames_begun + 1
-    retired_collect(false)
+    _n = retired_collect(false, true)
 }
 
-// What no frame reads any more, destroyed; all of it with `all` (the device
-// idle).
-retired_collect(all: bool) {
-    count = retired()
+// What no frame reads any more, destroyed, the oldest first; all of it with
+// `all` (the device idle), and with `budget` no more than a frame's share
+// (FREE_NS), the rest left for the frames after. How many went.
+retired_collect(all: bool, budget: bool) -> int {
+    if g_retired == null { return 0 }
+    count = list.size(g_retired)
+    if count == 0 { return 0 }
+    least = FREE_LEAST
+    if count / FREE_OVER > least { least = count / FREE_OVER }
+    began = os.now_monotonic_ns()
+    went = 0
+    spent = false
     kept = 0
     i = 0
     while i < count {
         r = list.get_raw(g_retired, i) as *RetiredImage
-        if all || (r.after <= g_frames_begun && batches_done(r.batch)) {
+        if all || (!spent && r.after <= g_frames_begun && batches_done(r.batch)) {
             if r.sampler != null { vk.vkDestroySampler(device(), r.sampler, null) }
             if r.structure != null { vk.vkDestroyAccelerationStructureKHR(device(), r.structure, null) }
             if r.buffer != null { vk.vkDestroyBuffer(device(), r.buffer, null) }
             image_free(VKImage { image: r.image, memory: r.memory, view: r.view })
             host_buffer_free(r.staging as *HostBuffer)
             free(r as ptr)
+            went = went + 1
+            if budget && went >= least && os.now_monotonic_ns() - began >= (FREE_NS as long) { spent = true }
         } else {
             // Oldest first, so what is kept stays in order at the front.
             list.set(g_retired, kept, r as ptr)
@@ -435,7 +479,8 @@ retired_collect(all: bool) {
         }
         i = i + 1
     }
-    while retired() > kept { list.remove(g_retired, retired() - 1) }
+    while list.size(g_retired) > kept { list.remove(g_retired, list.size(g_retired) - 1) }
+    return went
 }
 
 // A sampler: `filter` both ways, `address` on every axis, `mipmap` between
@@ -497,7 +542,7 @@ start() -> bool {
 // The pool gone, after everything recorded from it has run, the device idle.
 stop() {
     flush_wait()
-    retired_collect(true)
+    retired_free()
     if g_sent != null { list.free(g_sent) }
     g_sent = null
     if g_batch_kept != null { free(g_batch_kept) }
