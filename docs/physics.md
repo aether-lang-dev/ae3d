@@ -1119,12 +1119,20 @@ softbody.reset_all(walls)                        // a new race: every wall whole
 - **Cost.** 200 units of 7 x 2 x 2 cells, stepped at 60 Hz with 8 sub-steps:
   about 0.03 ms a step with all asleep, 0.3 to 0.5 ms on average over the
   second after one is struck, and up to 1 ms in a single step. While they
-  settle after being stood a step takes 7 to 12 ms, so stand them as the scene
-  loads. These are headless runs on one Windows PC; sending a dented mesh to
+  settle after being stood a step takes 7 to 12 ms: stand them as the scene
+  loads, or with `def.asleep`, which stands each as it is, at rest, until
+  something comes near. These are headless runs on one Windows PC; sending a dented mesh to
   the GPU is not in them.
-- **What it does not do yet.** A soft solid raises no contact events, so
-  `ae3d.crumple`, `ae3d.breakoff` and collision sounds do not hear a car strike
-  one.
+- **Contacts.** A body a unit pushes hears `on_collision_enter`, `stay` and
+  `exit`, as from a collider. `Collision.other` is the unit's object
+  (`softbody.unit_of(set, other)`), and `Collision.held` is the force it pushes
+  with, in newtons; a rigid contact has 0 there. `ae3d.crumple`, `ae3d.breakoff`
+  and a car's wheel links weigh that force against their strength, so a crush
+  zone stronger than the push is not crushed at any speed. The unit's object is
+  in no scene; a component on it hears the unit's side. `ae3d.worldsound` plays
+  nothing for a soft contact: play the sound from `on_collision_enter`.
+- **Held against a wall.** Until aephysics#528 is fixed, keep the held side
+  20 mm or more off a static face, or inside it.
 - **A car's wheels.** A soft solid meets the car's colliders. For an open
   wheel to strike it too, call `car.set_soft_wheels(c, true)`: each wheel gets a
   cylinder that only soft solids meet. The car's mass and its ride on the road

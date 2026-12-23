@@ -85,7 +85,7 @@ exports (
     overlap_volume, sight_clear,
     vehicle, vehicle_free, vehicle_drive, vehicle_speed, vehicle_chassis, vehicle_wheel,
     ragdoll, ragdoll_free, ragdoll_destroy, ragdoll_bone, ragdoll_set_order_keys, ragdoll_set_solver_iterations, ragdoll_human,ragdoll_set_velocity, ragdoll_still, ragdoll_kick,
-    ragdoll_stand, ragdoll_release, ragdoll_stands, ragdoll_keep_animation, ragdoll_set_object, ragdoll_is_standing, ragdoll_turn, ragdoll_of_shape, hit_event_count, hit_event,
+    ragdoll_stand, ragdoll_release, ragdoll_stands, ragdoll_keep_animation, ragdoll_set_object, ragdoll_is_standing, ragdoll_turn, ragdoll_of_shape, hit_event_count, hit_event, physics_report_touch, physics_forget_touches, physics_hear_touches, physics_unhear_touches,
     ragdoll_dress, ragdoll_dress_named, ragdoll_is_dressed, humanoid_bone, ragdoll_bone_axis, ragdoll_bone_speed,
     ragdoll_bone_velocity, ragdoll_bone_origin_velocity, ragdoll_bone_linear_velocity, ragdoll_bone_angular_velocity, ragdoll_set_bone_velocity, ragdoll_set_bone_place, ragdoll_animation_velocity, ragdoll_bone_mass, ragdoll_carried_inertia, ragdoll_girdle_inertia, ragdoll_girdle_drive,
     ragdoll_hold_shape, ragdoll_let_go_shape, ragdoll_is_holding_shape,
@@ -194,6 +194,8 @@ struct Physics {
     // marking it, and swept once they have been; `quiet` while the world
     // is freed, when nothing is told.
     touches: ptr
+    reported: ptr                  // list of *Reported: touches the step's hooks told of (physics_report_touch)
+    hearers: ptr                   // list of *TouchHearer
     triggers: int                  // how many trigger shapes the world holds
     telling: bool
     quiet: bool
@@ -481,6 +483,8 @@ attach(e: *Engine) -> *Physics {
     p.live_ragdolls = intmap.new(0)
     p.controller_by_object = intmap.new(0)
     p.touches = list.new()
+    p.reported = list.new()
+    p.hearers = list.new()
     p.hooks = list.new()
     p.works = list.new()
     p.works_ns = calloc(WORKS_THREADS, 8)
@@ -991,6 +995,13 @@ physics_free(p: *Physics) {
     p.passing = 0
     sweep_touches(p, true)
     list.free(p.touches)
+    reported_clear(p)
+    list.free(p.reported)
+    while list.size(p.hearers) > 0 {
+        heap.free(list.get_raw(p.hearers, 0) as *TouchHearer)
+        list.remove(p.hearers, 0)
+    }
+    list.free(p.hearers)
     if g_attached != null {
         n = list.size(g_attached)
         i = 0
@@ -1824,6 +1835,8 @@ struct Touch {
     a: ptr                         // *Rigidbody of shape_a, or of the trigger a character overlaps
     b: ptr                         // *Rigidbody of shape_b, or null for a character
     character: ptr                 // *CharacterController in a trigger, or null
+    by: ptr                        // *GameObject of what is no body and pushes shape_a (physics_report_touch), or null
+    hit: Collision                 // its last push, as shape_a's object is told it
     shape_a: ShapeId
     shape_b: ShapeId
     contact: ContactId
@@ -1956,6 +1969,7 @@ tell_touch(p: *Physics, t: *Touch, phase: int, skip: *GameObject) {
     first = rb_object(t.a)
     second = rb_object(t.b)
     if t.character != null { second = character_object(t.character) }
+    if t.by != null { second = t.by as *GameObject }
     // A scene freeing every object at once tells none of them: each pair
     // goes with the first of its two.
     if closing(first) || closing(second) { return }
@@ -1965,7 +1979,19 @@ tell_touch(p: *Physics, t: *Touch, phase: int, skip: *GameObject) {
         return
     }
     hit = Collision { other: second, point: core.vec3(0.0, 0.0, 0.0), normal: core.vec3(0.0, 0.0, 0.0), impulse: 0.0, speed: 0.0,
-                      centre: core.vec3(0.0, 0.0, 0.0), material: 0 as long, material_index: 0 }
+                      centre: core.vec3(0.0, 0.0, 0.0), material: 0 as long, material_index: 0, held: 0.0 }
+    if t.by != null {
+        if phase != behaviour.CONTACT_EXIT {
+            memcpy((&hit) as ptr, (&t.hit) as ptr, sizeof(Collision) as long)
+            hit.other = second
+        }
+        if first != skip { behaviour.object_collide(first, phase, &hit) }
+        hit.other = first
+        hit.normal = core.v3_mul(hit.normal, 0.0 - 1.0)
+        // The first may have let the pair go as it was told.
+        if second != skip && !(t.gone && phase != behaviour.CONTACT_EXIT) { behaviour.object_collide(second, phase, &hit) }
+        return
+    }
     if phase != behaviour.CONTACT_EXIT { touch_collision(t, false, &hit) }
     if first != skip { behaviour.object_collide(first, phase, &hit) }
     hit.other = first
@@ -1994,6 +2020,154 @@ begin_touch(p: *Physics, a: *Rigidbody, b: *Rigidbody, character: @keep ptr, sha
     t.shape_b = shape_b
     t.contact = contact
     t.trigger = trigger
+    t.born = p.step_count
+    t.seen = p.step_count
+    list.add_raw(p.touches, t as ptr)
+    tell_touch(p, t, behaviour.CONTACT_ENTER, null)
+}
+
+// --- touches of what is no body -------------------------------------------------
+//
+// A soft solid (ae3d.softbody) pushes the world's bodies and is none of them:
+// the world raises no contact for it. What steps one reports each push as the
+// step goes, and the bodies' objects are told it with the step's own contacts,
+// entered, stayed and exited, by the same phases: a crumple zone, a part's
+// mounts and a script hear a tyre wall as they hear a concrete one.
+
+struct Reported {
+    shape: ShapeId
+    by: ptr                        // *GameObject
+    hit: Collision
+}
+
+struct TouchHearer {
+    heard: fn(ptr, ShapeId, *Collision)
+    state: ptr
+}
+
+// The push of `by` on a body's shape in the step under way: `hit` as the
+// body's object is to be told it, its normal from the body into `by`, its
+// impulse all of the step's, and `held` the force that is. From a step hook,
+// each step it goes on; told once the world has moved. `by` outlives its
+// touches (physics_forget_touches).
+physics_report_touch(p: *Physics, shape: ShapeId, by: *GameObject, hit: *Collision) {
+    if p == null || by == null || hit == null { return }
+    r = heap.new(Reported)
+    r.shape = shape
+    r.by = by as ptr
+    memcpy((&r.hit) as ptr, hit as ptr, sizeof(Collision) as long)
+    r.hit.other = by
+    list.add_raw(p.reported, r as ptr)
+}
+
+// `by` is going: each body it touches is told it exited, and nothing reported
+// of it is told after.
+physics_forget_touches(p: *Physics, by: *GameObject) {
+    if p == null || by == null { return }
+    i = 0
+    while i < list.size(p.reported) {
+        r = list.get_raw(p.reported, i) as *Reported
+        if r.by == by as ptr { r.by = null }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(p.touches) {
+        t = list.get_raw(p.touches, i) as *Touch
+        if !t.gone && t.by == by as ptr { end_touch(p, t, by) }
+        i = i + 1
+    }
+    if !p.telling { sweep_touches(p, false) }
+}
+
+// `heard(state, shape, hit)` for every push reported on a shape that is no
+// collider of an object (a wheel's, ae3d.car.set_soft_wheels), which no object
+// is told of. Until physics_unhear_touches.
+physics_hear_touches(p: *Physics, heard: fn(ptr, ShapeId, *Collision), state: @keep ptr) {
+    h = heap.new(TouchHearer)
+    h.heard = heard
+    h.state = state
+    list.add_raw(p.hearers, h as ptr)
+}
+
+physics_unhear_touches(p: *Physics, state: ptr) {
+    if p == null || p.hearers == null { return }
+    i = list.size(p.hearers) - 1
+    while i >= 0 {
+        h = list.get_raw(p.hearers, i) as *TouchHearer
+        if h.state == state {
+            list.remove(p.hearers, i)
+            heap.free(h)
+        }
+        i = i - 1
+    }
+}
+
+reported_clear(p: *Physics) {
+    i = list.size(p.reported) - 1
+    while i >= 0 {
+        heap.free(list.get_raw(p.reported, i) as *Reported)
+        list.remove(p.reported, i)
+        i = i - 1
+    }
+}
+
+// The step's reports told: a pair begun, or kept for the step's stays.
+tell_reported(p: *Physics) {
+    i = 0
+    while i < list.size(p.reported) {
+        r = list.get_raw(p.reported, i) as *Reported
+        // A handler before this one may have destroyed either.
+        if r.by != null && dynamics.shape_is_valid(r.shape) {
+            rb = body_of_shape(r.shape)
+            if rb == null {
+                k = 0
+                while k < list.size(p.hearers) {
+                    h = list.get_raw(p.hearers, k) as *TouchHearer
+                    h.heard(h.state, r.shape, &r.hit)
+                    k = k + 1
+                }
+            } else {
+                t = reported_touch(p, r.shape, r.by)
+                if t != null {
+                    t.seen = p.step_count
+                    memcpy((&t.hit) as ptr, (&r.hit) as ptr, sizeof(Collision) as long)
+                } else {
+                    begin_reported(p, rb, r)
+                }
+            }
+        }
+        i = i + 1
+    }
+    reported_clear(p)
+    i = 0
+    while i < list.size(p.touches) {
+        t = list.get_raw(p.touches, i) as *Touch
+        if !t.gone && t.by != null && t.seen != p.step_count { end_touch(p, t, null) }
+        i = i + 1
+    }
+}
+
+reported_touch(p: *Physics, shape: ShapeId, by: ptr) -> *Touch {
+    i = 0
+    while i < list.size(p.touches) {
+        t = list.get_raw(p.touches, i) as *Touch
+        if !t.gone && t.by == by && same_shape(t.shape_a, shape) { return t }
+        i = i + 1
+    }
+    return null
+}
+
+begin_reported(p: *Physics, rb: *Rigidbody, r: *Reported) {
+    first = rb_object(rb as ptr)
+    if first == null { return }
+    if !behaviour.object_hears_collisions(first) && !behaviour.object_hears_collisions(r.by as *GameObject) { return }
+    t = heap.new(Touch)
+    t.a = rb as ptr
+    t.by = r.by
+    memcpy((&t.hit) as ptr, (&r.hit) as ptr, sizeof(Collision) as long)
+    t.shape_a = r.shape
+    t.shape_b = dynamics.null_shape_id()
+    t.contact = no_contact()
     t.born = p.step_count
     t.seen = p.step_count
     list.add_raw(p.touches, t as ptr)
@@ -2136,7 +2310,7 @@ tell_contacts(p: *Physics) {
     begins = physics_world.contact_begin_event_count(w)
     sensor_ends = physics_world.sensor_end_event_count(w)
     sensor_begins = physics_world.sensor_begin_event_count(w)
-    if ends + begins + sensor_ends + sensor_begins == 0 && list.size(p.touches) == 0 && (p.triggers == 0 || list.size(p.characters) == 0) { return }
+    if ends + begins + sensor_ends + sensor_begins == 0 && list.size(p.touches) == 0 && list.size(p.reported) == 0 && (p.triggers == 0 || list.size(p.characters) == 0) { return }
     p.telling = true
     i = 0
     while i < ends {
@@ -2170,6 +2344,7 @@ tell_contacts(p: *Physics) {
         i = i + 1
     }
     sense_characters(p)
+    tell_reported(p)
     // What touched before this step and still does.
     i = 0
     while i < list.size(p.touches) {

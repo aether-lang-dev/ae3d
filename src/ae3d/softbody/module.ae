@@ -18,6 +18,12 @@
 // among them. It sleeps when nothing near
 // it moves, and wakes when something does.
 //
+// Contacts. A unit is no collider, but each has an object (`object_of`) and
+// the bodies it pushes are told of it as they are of one another
+// (on_collision_enter, stay and exit; Collision.held the force it pushes
+// with), so ae3d.crumple, ae3d.breakoff and a car's wheel links bear it: they
+// crush, break and tear by what the unit pushes with, not as if it were a wall.
+//
 // Drawing. Units with no dent to see are the instances of one model a part.
 // One whose dent is a pixel or more on the screen, whatever its distance,
 // leaves the instances for models of its own, their vertices carried by its
@@ -28,6 +34,7 @@
 import std.heap
 import std.list
 import std.os
+import ae3d.behaviour
 import ae3d.core
 import ae3d.engine
 import ae3d.geometry
@@ -40,7 +47,7 @@ import aephysics.soft
 exports (
     SoftBodyDef, SoftBodies, SoftBody,
     def, new, dispose, part, stand, remove, reset, reset_all, count, unit,
-    dent, awake, awake_count, shown, shown_count, instances, drawn, step_ns
+    object_of, unit_of, dent, awake, awake_count, shown, shown_count, instances, drawn, step_ns
 )
 
 extern malloc(size: long) -> ptr
@@ -73,11 +80,16 @@ struct SoftBodyDef {
     gives: float            // Pa, the stress above which it keeps a dent; 0, never
     most: float             // the most strain it keeps
     recovers: float         // s, a dent is down to 1/e of it in that; 0, it stays
+    keeps: float            // the share of its deepest a dent that recovers keeps all the same, 0 to 1
     thickness: float        // m, how far off its skin things rest
     friction: float
     // Sub-steps a second of its own solve: 480, 8 in a step of 1/60 s. More,
     // for a harder or a faster struck one.
     rate: float
+    // Stood asleep, as it is: nothing settles, and nothing is stepped until
+    // something comes near. For a unit stood on its ground or held; one in
+    // the air would hang there.
+    asleep: bool
     shown: int              // at most this many drawn by their own dented meshes
     least: float            // m, a dent smaller than this is never drawn
 }
@@ -86,8 +98,8 @@ def() -> SoftBodyDef {
     return SoftBodyDef {
         nx: 2, ny: 2, nz: 2, cells: null, cell_count: 0, edge: 0.25, corner: core.v3_zero(), held: core.v3_zero(),
         density: 100.0, young: 1.0e6, poisson: 0.3, internal: 0.01, damping: 0.0,
-        gives: 0.0, most: 0.7, recovers: 0.0, thickness: 0.01, friction: 0.5,
-        rate: 480.0, shown: 16, least: 0.005
+        gives: 0.0, most: 0.7, recovers: 0.0, keeps: 0.0, thickness: 0.01, friction: 0.5,
+        rate: 480.0, asleep: false, shown: 16, least: 0.005
     }
 }
 
@@ -107,6 +119,8 @@ struct SoftBodies {
     vertices: int           // of all the parts
     slots: ptr              // list of *SoftSlot
     reach: float            // m, from a unit's origin to its farthest corner
+    told: ptr               // int[told_room]: the pushes of a unit already told (tell)
+    told_room: int
     ns: long                // the last step's own time
 }
 
@@ -120,6 +134,8 @@ struct SoftBody {
     slot: ptr               // *SoftSlot, or null
     dent: float             // m, the farthest a corner of it is from where it was stood
     left: int               // steps until what is drawn has caught up with it
+    object: ptr             // *GameObject, what those it pushes are told they met
+    fresh: bool             // to be put to sleep before it is first stepped
 }
 
 // A model of the unit: the instances of it, and its mesh bound to the cells.
@@ -204,6 +220,7 @@ solid_at(s: *SoftBodies, position: Vec3, rotation: Quat) -> ptr {
     d.gives = s.def.gives
     d.most = s.def.most
     d.recovers = s.def.recovers
+    d.keeps = s.def.keeps
     d.thickness = s.def.thickness
     d.friction = s.def.friction
     // Every layer's shapes, those that meet nothing but soft solids too
@@ -301,6 +318,11 @@ stand(s: *SoftBodies, position: Vec3, rotation: Quat) -> *SoftBody {
     u.rotation = rotation
     u.index = list.size(s.units)
     u.instance = 0 - 1
+    u.fresh = s.def.asleep
+    o = behaviour.object_new("soft body")
+    behaviour.object_set_position(o, position)
+    behaviour.object_set_rotation(o, rotation)
+    u.object = o as ptr
     list.add_raw(s.units, u as ptr)
     if u.index >= s.room {
         s.room = math.max_int(16, 2 * s.room)
@@ -320,7 +342,7 @@ remove(u: *SoftBody) {
     if u.slot != null { let_go(u.slot as *SoftSlot) }
     if u.instance >= 0 { instance_off(s, u) }
     draw_instances(s)
-    cloth.destroy(u.solid as *Cloth)
+    unit_gone(s, u)
     last = list.size(s.units) - 1
     if u.index < last {
         moved = list.get_raw(s.units, last) as *SoftBody
@@ -330,6 +352,14 @@ remove(u: *SoftBody) {
     }
     list.remove(s.units, last)
     heap.free(u)
+}
+
+// Its solid and its object freed, those it touches told it exited.
+unit_gone(s: *SoftBodies, u: *SoftBody) {
+    o = u.object as *GameObject
+    if s.physics != null { physics.physics_forget_touches(s.physics as *Physics, o) }
+    cloth.destroy(u.solid as *Cloth)
+    behaviour.object_free(o)
 }
 
 // The unit as it was stood, whole and where it was: a race begun again.
@@ -343,6 +373,7 @@ reset(u: *SoftBody) {
     (s.solids as ptr[])[0..s.room][u.index] = k
     u.dent = 0.0
     u.left = 0
+    u.fresh = s.def.asleep
     if u.slot != null {
         let_go(u.slot as *SoftSlot)
         instance_on(s, u)
@@ -369,6 +400,24 @@ count(s: *SoftBodies) -> int {
 unit(s: *SoftBodies, i: int) -> *SoftBody {
     if s == null || i < 0 || i >= list.size(s.units) { return null }
     return list.get_raw(s.units, i) as *SoftBody
+}
+
+// The object a body it pushes is told it met (Collision.other), where the unit
+// was stood. In no scene. A component on it hears the unit's collisions.
+object_of(u: *SoftBody) -> *GameObject {
+    if u == null { return null }
+    return u.object as *GameObject
+}
+
+// The unit of the set whose object that is, or null.
+unit_of(s: *SoftBodies, o: *GameObject) -> *SoftBody {
+    i = 0
+    while o != null && i < count(s) {
+        u = unit(s, i)
+        if u.object == o as ptr { return u }
+        i = i + 1
+    }
+    return null
 }
 
 // How far, in metres, the corner of it that has moved most is from where it
@@ -428,8 +477,84 @@ stepping(state: ptr, step: float) {
     began = os.now_monotonic_ns()
     parts = math.max_int(1, ceil(step * s.def.rate - 0.001) as int)
     p = s.physics as *Physics
+    i = 0
+    while i < n {
+        u = list.get_raw(s.units, i) as *SoftBody
+        if u.fresh {
+            u.fresh = false
+            cloth.sleep(physics.physics_world_id(p), u.solid as *Cloth, core.v3_zero())
+        }
+        i = i + 1
+    }
     cloth.step_all(physics.physics_world_id(p), s.solids, n, core.v3_zero(), step, parts)
+    i = 0
+    while i < n {
+        tell(s, list.get_raw(s.units, i) as *SoftBody, step)
+        i = i + 1
+    }
     s.ns = os.now_monotonic_ns() - began
+}
+
+// Each shape the unit pushed in the step reported once, its pushes together.
+tell(s: *SoftBodies, u: *SoftBody, step: float) {
+    k = u.solid as *Cloth
+    n = cloth.push_count(k)
+    if n == 0 { return }
+    if n > s.told_room {
+        s.told_room = 2 * n
+        s.told = realloc(s.told, (s.told_room * 4) as long)
+    }
+    told = (s.told as int[])[0..s.told_room]
+    i = 0
+    while i < n {
+        told[i] = 0
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        if told[i] == 0 {
+            first = cloth.push(k, i)
+            impulse = core.v3_zero()
+            way = core.v3_zero()
+            centre = core.v3_zero()
+            point = first.point
+            total = 0.0
+            most = 0.0 - 1.0
+            speed = 0.0
+            j = i
+            while j < n {
+                if told[j] == 0 {
+                    one = cloth.push(k, j)
+                    if one.shape.index1 == first.shape.index1 && one.shape.generation == first.shape.generation {
+                        told[j] = 1
+                        by = math.max_float(core.v3_dot(one.impulse, one.normal), 0.0)
+                        impulse = core.v3_add(impulse, one.impulse)
+                        way = core.v3_add(way, core.v3_mul(one.normal, by))
+                        centre = core.v3_add(centre, core.v3_mul(one.point, by))
+                        total = total + by
+                        if by > most {
+                            most = by
+                            point = one.point
+                        }
+                        speed = math.max_float(speed, one.speed)
+                    }
+                }
+                j = j + 1
+            }
+            if total > 0.0 && core.v3_len(way) > 0.0 {
+                way = core.v3_normalize(way)
+                along = core.v3_dot(impulse, way)
+                if along > 0.0 {
+                    hit = Collision {
+                        other: u.object as *GameObject, point: point, normal: core.v3_mul(way, 0.0 - 1.0), impulse: along, speed: speed,
+                        centre: core.v3_mul(centre, 1.0 / total), material: 0 as long, material_index: 0, held: along / step
+                    }
+                    physics.physics_report_touch(s.physics as *Physics, first.shape, u.object as *GameObject, &hit)
+                }
+            }
+        }
+        i = i + 1
+    }
 }
 
 stepped(state: ptr, step: float) {
@@ -732,7 +857,7 @@ gone(s: *SoftBodies) {
     while list.size(s.units) > 0 {
         u = list.get_raw(s.units, list.size(s.units) - 1) as *SoftBody
         list.remove(s.units, list.size(s.units) - 1)
-        cloth.destroy(u.solid as *Cloth)
+        unit_gone(s, u)
         heap.free(u)
     }
     cloth.destroy(s.pattern as *Cloth)
@@ -741,6 +866,7 @@ gone(s: *SoftBodies) {
     list.free(s.slots)
     free(s.solids)
     free(s.order)
+    free(s.told)
     free(s.cells)
     heap.free(s)
 }
