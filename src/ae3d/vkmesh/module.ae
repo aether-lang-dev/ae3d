@@ -25,6 +25,7 @@
 
 import std.list
 import std.heap
+import std.mem
 import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkdevice
@@ -77,7 +78,16 @@ struct VKMeshShape {
     vertex_address: long             // the buffers' device addresses, for the probes' hits (ae3d.vkddgi)
     index_address: long
     source: ptr                      // the skinned mesh it was uploaded from, drawn by every model sharing it (mesh_upload_shared); null otherwise
+    key: int                         // the bucket it is filed in (mesh_key, source_key), -1 for none
+    next: int                        // the next handle in it, 0 for none
 }
+
+// The meshes another model may draw, by a key of what they were made from
+// (#1767): an upload looks through its own bucket, not through every mesh on
+// the device. The key only finds them; the bytes are still compared.
+const KEYS = 1024
+const KEY_WORDS = 24
+var g_keys: ptr = null               // int[KEYS], each bucket's first handle
 
 var g_shapes: ptr = null             // a mesh's record, by the handle of its slot in the table
 var g_capacity = 0
@@ -138,11 +148,67 @@ put(handle: int, shape: *VKMeshShape) {
     (g_shapes as ptr[])[0..g_capacity][handle] = shape as ptr
 }
 
+// A mesh's key: its counts and KEY_WORDS words spread over its vertices.
+mesh_key(vertices: ptr, vertex_count: int, index_count: int) -> int {
+    words = vertex_count * (STRIDE / 4)
+    w = (vertices as uint32[])[0..words]
+    h = ((vertex_count as long) * 1000003 + (index_count as long)) % 2147483647
+    k = 0
+    while k < KEY_WORDS {
+        at = (((k as long) * (words as long)) / (KEY_WORDS as long)) as int
+        h = (h * 1000003 + (w[at] as long)) % 2147483647
+        k = k + 1
+    }
+    return (h % (KEYS as long)) as int
+}
+
+// A skinned mesh's: the mesh itself.
+source_key(mesh: ptr) -> int {
+    return ((mem.ptr_to_long(mesh) >> 4) & (KEYS - 1)) as int
+}
+
+bucket_first(key: int) -> int {
+    if g_keys == null { return 0 }
+    return (g_keys as int[])[0..KEYS][key]
+}
+
+file_under(handle: int, key: int) {
+    if g_keys == null { g_keys = calloc(KEYS, 4) }
+    shape = shape_at(handle)
+    if shape == null || g_keys == null { return }
+    first = (g_keys as int[])[0..KEYS]
+    shape.key = key
+    shape.next = first[key]
+    first[key] = handle
+}
+
+unfile(handle: int, shape: *VKMeshShape) {
+    if shape.key < 0 || g_keys == null { return }
+    first = (g_keys as int[])[0..KEYS]
+    if first[shape.key] == handle {
+        first[shape.key] = shape.next
+    } else {
+        h = first[shape.key]
+        while h != 0 {
+            at = shape_at(h)
+            if at == null { break }
+            if at.next == handle {
+                at.next = shape.next
+                break
+            }
+            h = at.next
+        }
+    }
+    shape.key = 0 - 1
+    shape.next = 0
+}
+
 // The record under `handle` forgotten, its copies freed; its structure
 // too, when `with_structure` (the device no longer reading it).
 drop(handle: int, with_structure: bool) {
     shape = shape_at(handle)
     if shape == null { return }
+    unfile(handle, shape)
     if with_structure { vkrays.blas_free(structure_of(shape)) }
     if shape.vertices != null { free(shape.vertices) }
     if shape.indices != null { free(shape.indices) }
@@ -198,16 +264,18 @@ index_address(handle: int) -> long {
 
 // The mesh already uploaded from these bytes, or 0.
 find(vertices: ptr, indices: ptr, vertex_count: int, index_count: int) -> int {
-    h = 1
-    while h < g_capacity {
+    if vertices == null || vertex_count <= 0 { return 0 }
+    h = bucket_first(mesh_key(vertices, vertex_count, index_count))
+    while h != 0 {
         shape = shape_at(h)
-        if shape != null && shape.vertices != null && shape.refs > 0 && shape.vertex_count == vertex_count && shape.index_count == index_count {
+        if shape == null { return 0 }
+        if shape.vertices != null && shape.refs > 0 && shape.vertex_count == vertex_count && shape.index_count == index_count {
             if memcmp(shape.vertices, vertices, (vertex_count * STRIDE) as long) == 0 {
                 if indices == null || index_count <= 0 { return h }
                 if memcmp(shape.indices, indices, (index_count * 4) as long) == 0 { return h }
             }
         }
-        h = h + 1
+        h = shape.next
     }
     return 0
 }
@@ -405,6 +473,7 @@ mesh_upload_as(mesh: ptr, alone: bool) -> int {
     }
 
     shape = calloc(1, sizeof(VKMeshShape)) as *VKMeshShape
+    shape.key = 0 - 1
     handle = upload_new(mesh, vertices, indices, vertex_count, index_count, skinned, shape)
     if handle == 0 { free(shape as ptr) }
     if handle != 0 {
@@ -428,6 +497,7 @@ mesh_upload_as(mesh: ptr, alone: bool) -> int {
         // A slot the table hands out again was let go of through here.
         drop(handle, true)
         put(handle, shape)
+        if shape.vertices != null { file_under(handle, mesh_key(vertices, vertex_count, index_count)) }
     }
     if numbered != null { free(numbered) }
     return handle
@@ -444,19 +514,23 @@ mesh_upload_shared(mesh: @keep ptr) -> int {
     d = vkhost.device()
     if d != null && d == g_device {
         vertex_count = geometry.mesh_vertex_count(mesh)
-        h = 1
-        while h < g_capacity {
+        h = bucket_first(source_key(mesh))
+        while h != 0 {
             shape = shape_at(h)
-            if shape != null && shape.source == mesh && shape.vertex_count == vertex_count && shape.refs > 0 {
+            if shape == null { break }
+            if shape.source == mesh && shape.vertex_count == vertex_count && shape.refs > 0 {
                 shape.refs = shape.refs + 1
                 g_shares = g_shares + 1
                 return h
             }
-            h = h + 1
+            h = shape.next
         }
     }
     handle = mesh_upload_as(mesh, false)
-    if handle != 0 { shape_at(handle).source = mesh }
+    if handle != 0 {
+        shape_at(handle).source = mesh
+        file_under(handle, source_key(mesh))
+    }
     return handle
 }
 
@@ -514,6 +588,8 @@ forget(with_structures: bool) {
     if g_shapes != null { free(g_shapes) }
     g_shapes = null
     g_capacity = 0
+    if g_keys != null { free(g_keys) }
+    g_keys = null
     if g_kept != null {
         if with_structures { vkhost.host_buffer_free(g_kept as *HostBuffer) } else { free(g_kept) }
     }

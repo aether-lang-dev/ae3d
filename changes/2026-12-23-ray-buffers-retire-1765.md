@@ -1,4 +1,4 @@
-# The rays' buffers grow without draining the device (#1765)
+### The rays' buffers grow without draining the device (#1765)
 
 - **What was wrong.** A frame with more traced instances than its records held
   waited for the whole device before it let the old buffer go. Paddock measured
