@@ -3059,9 +3059,17 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   level's mesh. A run never joins across a cluster drawn at another level
   (its copies would be drawn twice), so a view takes a few more draws: 89
   runs where it took 69 in the bench below.
-- Metres, not a share of the screen: a builder's camera keeps its lens, a
-  distance is what a designer can set and check by eye, and the crowd's tiers
-  (`near_dist`, `mid_dist`) are set the same way.
+- Written in metres, chosen by size on the screen: a distance is what a
+  designer can set and check by eye, and it is taken as seen through a lens
+  of 45 degrees, a new camera's. A camera with another lens switches where a
+  copy spans as much of the frame as it does at that distance through this
+  one, as UE5 and Unity do by screen size, so a trackside camera zoomed to 2
+  degrees draws a figure 200 m off as at 8 m, not a coarse level magnified.
+  `core.set_lod_lens(55.0)`, once, for distances written looking through
+  another lens. The crowd's tiers (`near_dist`, `mid_dist`) sorted on the
+  device go the same way.
+- What a zoom does not show keeps the levels its distance was written for:
+  those copies are drawn only into the shadow maps, which nobody magnifies.
 - No popping back and forth: a cluster that has gone coarser comes back only
   once it is 10% nearer than the distance it went at
   (`core.INSTANCE_LOD_HYSTERESIS`). The engine has no dither path in its lit
@@ -3070,8 +3078,8 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   the prepass (above) the fast depth path they are for.
 - The camera's opaque draws, their depth prepass and the sun's cascades take
   each copy at the camera's level, so a copy's shadow is cast by the mesh it
-  is drawn with. A lamp's face chooses from the lamp, with no hysteresis: a
-  lamp stands still, so its still layer is drawn once and stays as drawn.
+  is drawn with. A lamp's face chooses from the lamp, with no hysteresis and
+  whatever the camera's lens: a lamp stands still, so its still layer is drawn once and stays as drawn.
   The pick pass draws every copy at full detail.
 - A level that is a model of its own draws each of its groups in its own
   material; a group with none, or a level with none, draws in the instanced

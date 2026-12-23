@@ -898,7 +898,12 @@ c = crumple.attach(car, 400000.0)           // a crush structure that gives at 4
 crumple.add_part(c, bonnet)                 // the body's own model is a part already
 crumple.set_yield_speed(c, 2.0)             // no dent below 2 m/s of closing speed
 crumple.on_crush(c, heard, game)            // each press: what struck, where, how deep, the joules
+crumple.on_press(c, about_to, game)         // the same, before the parts are pressed
 ```
+
+A game that draws a far car's parts at a coarser level of detail puts their
+own meshes back in `about_to`: it is told once for each contact that is going
+to dent, before any part is pressed, and never of one that leaves no dent.
 
 - **How deep**: a contact's step takes `J (v + v') / 2` of the pair's
   normal energy, `J` its normal impulse, `v` its closing speed and `v' = v -
