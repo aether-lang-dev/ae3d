@@ -1124,7 +1124,11 @@ softbody.reset_all(walls)                        // a new race: every wall whole
   the GPU is not in them.
 - **What it does not do yet.** A soft solid raises no contact events, so
   `ae3d.crumple`, `ae3d.breakoff` and collision sounds do not hear a car strike
-  one. The car's colliders meet it; the wheels' own casts do not.
+  one.
+- **A car's wheels.** A soft solid meets the car's colliders. For an open
+  wheel to strike it too, call `car.set_soft_wheels(c, true)`: each wheel gets a
+  cylinder that only soft solids meet. The car's mass and its ride on the road
+  stay the same. The cylinders do not steer or move with the suspension.
 
 `tools/softbody_showcase.ae` draws the wall above.
 
