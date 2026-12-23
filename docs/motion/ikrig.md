@@ -70,6 +70,16 @@ ikrig.body_set(b, ikrig.BODY_HAND_L, low, 1.0)         // low and ahead: the spi
 ```
 
 - **The whole body** (`body_new`, `body_set`, `animator.set_body`): four ends with points and weights. What the hands cannot reach from the shoulders bends the spine toward them (a chain from the pelvis to the chest, within `SPINE_CONE` 0.35 rad a joint), what is still out of reach moves the pelvis as far as the held feet let it, then each limb is solved onto its point.
+- **A hold low and ahead** (#1760) is bent to at the hips and the knees, not by the spine alone. The trunk's turn is shared by the pelvis turning over the thighs (0.48 of it, to 1.21 rad) and the lower back, and the hips go back so that the weight stays over the feet. `ikrig.body_crouch(b, share)` says how much the knees take instead: 0 stoops over nearly straight legs, 1 squats, 0.3 unless said. Both hands to a hold 0.55 m up and 0.45 m ahead, the rigify figure:
+
+| the knees' share | the trunk from upright | the pelvis turned | the more bent knee | the hips down |
+|---|---|---|---|---|
+| before #1760 | 32 degrees | 1 degree | 147 degrees | 608 mm (the pelvis) |
+| 0 | 90 | 60 | 57 | 76 mm |
+| 0.2 | 70 | 40 | 85 | 192 mm |
+| 0.3 | 61 | 33 | 102 | 283 mm |
+| 0.5 | 49 | 24 | 121 | 403 mm |
+
 
 <!-- example: examples/docs/ik.ae#aim -->
 ```aether

@@ -1,4 +1,4 @@
-# A foot let go as it peels keeps its toe's tip in place (Part of #1636, #1668)
+### A foot let go as it peels keeps its toe's tip in place (Part of #1636, #1668)
 
 - **What was wrong.** A planted foot whose lock gives way is stepped to its new
   place from where it was drawn. In the step's first frame that place was the
