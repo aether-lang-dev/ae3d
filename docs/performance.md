@@ -714,6 +714,17 @@ another way: the prepass records in 0.72 to 0.76 ms for the window (0.84 to
 i7-13700K, the first two of three rounds. Other work ran on the machine in
 the third, which was slower for both.
 
+A copy that moves keeps its own motion in a merged draw (#1764). When a member
+has moved since the last frame, every member's last matrix goes with the draw,
+so the temporal pass follows each one; a group that stands still sends nothing
+more.
+
+What the renderer outgrows does not stop it. The rays' records, their structure
+and its scratch go behind the frames in flight when a larger one takes their
+place (#1765), and mesh uploads share one 16 MB staging chunk kept from batch to
+batch (#1766). `vkdevice.idle_waits()` counts the waits for the whole device and
+`vkmesh.chunks_made()` the staging chunks: neither should rise in play.
+
 ### Still things cost a frame nothing to record
 
 Paddock's circuit is mostly things that never move: about 3,900 decals
@@ -765,9 +776,8 @@ Now a ring at least doubles when it grows. Whatever a ring outgrew, and the
 buffers of a freed mesh, are retired (`ae3d.vkmesh`): each is stamped with
 the number of frames begun, and destroyed once `FRAMES` more have begun.
 A frame's start waits for the fence of the frame `FRAMES` before it, so by
-then no frame can be reading the buffer. A mesh with a ray-tracing
-structure still waits as it is freed, since the structure goes with it;
-only a device that traces has one.
+then no frame can be reading the buffer. A mesh's ray-tracing
+structure, and a traced figure's, go the same way.
 
 `benchmarks/bench_streams.ae`, M1 Pro, Vulkan, 640x360 offscreen: 200
 streams each one instance fuller a frame up to 120 (a ground mist of small
@@ -794,6 +804,32 @@ changes went from a median of 92 and 104 ms to 47 and 55 ms, two runs of 9
 changes each way. `vkdevice.idle_waits()` counts the waits still made; a
 frame's own targets, the sky's tables and a canvas still make one on a
 resize or a rebuild. `test_texture_release` and `test_overlay` hold it.
+
+### A model given another mesh
+
+A program that keeps its own levels of detail gives a model another mesh with
+`core.model_share_mesh`. On Vulkan that is a change of handles (#1767): the
+model keeps its place, its materials and its textures, and nothing is sent for
+a mesh the device already holds.
+
+A mesh leaves the device with the last model that draws it. Hold the levels
+nothing draws yet, so that the change uploads nothing:
+
+```aether
+held = engine.mesh_keep(e, core.model_mesh(level))   // once, as the level is loaded
+...
+core.model_share_mesh(part, level)                   // the change: no upload, no wait
+...
+engine.mesh_free(e, held)                            // before the mesh is destroyed
+```
+
+`engine.mesh_keep` may be called before `engine.run`: the mesh is sent as the
+renderer comes up. A handle is 0 only when nothing is held.
+
+It costs the mesh's memory and that of its structure for the rays. An instanced
+model, a morphed one and one with levels of its own
+(`core.model_add_instance_lod`) are still taken out and added again.
+`test_mesh_swap` holds it.
 
 ## Loading: the OBJ parse cache
 

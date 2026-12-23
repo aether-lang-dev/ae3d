@@ -42,7 +42,7 @@ exports (
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
     pose_create, pose_destroy, pose_frames, pose_addresses, pose_vertices, pose_indices, pose_ready, pose_bytes,
-    MAX_SKINNED, skin_pose, skin_end, skin_posed, skin_posed_buffer, skin_structure, skin_vertices, skin_indices, skin_forget, set_skin_budget, skin_budget, skinned
+    MAX_SKINNED, skin_pose, skin_end, skin_posed, skin_posed_buffer, skin_structure, skin_vertices, skin_indices, skin_forget, skins_held, set_skin_budget, skin_budget, skinned
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -492,8 +492,9 @@ host_written(bytes: int, usage: int) -> Placed {
 }
 
 // The frame's records, big enough for `count` instances: grown by
-// doubling, which waits for the device once. The structure grows to them
-// when it is next built (build_frame).
+// doubling, the old ones let go behind the frames in flight (#1765). It
+// waited for the device: 12.3 ms in a frame of Paddock's race. The structure
+// grows to them when it is next built (build_frame), as they do.
 frame_reserve(frame: int, count: int) -> bool {
     if g_place < 0 { return false }
     if !range_ready(frame_at(frame)) { return false }
@@ -510,7 +511,10 @@ frame_reserve(frame: int, count: int) -> bool {
     while capacity < count {
         if capacity == 0 { capacity = 256 } else { capacity = capacity * 2 }
     }
-    vkdevice.wait_idle(vkdevice.device())
+    vkhost.buffer_retire(s.instances, s.memory, null)
+    s.instances = null
+    s.memory = null
+    s.mapped = null
     free_records(g_place)
     // Written by the CPU (the static scene) and by the sort (the crowd); a
     // transfer's destination too: a frame clears the crowds' room with a
@@ -566,6 +570,7 @@ begin(view: int, serial: long) {
     g_skinned_now = 0
     g_kept_now = 0
     if !g_query { return }
+    skins_collect()
     if g_ring == null { g_ring = vkviewring.ring_new() as ptr }
     ring = g_ring as *ViewRing
     g_place = vkviewring.ring_take(ring, view, serial)
@@ -906,10 +911,7 @@ build_frame(allow_empty: bool) -> bool {
     if f.structure == null || f.size < structure_size {
         f.built_empty = false
         if f.structure != null {
-            vkdevice.wait_idle(d)
-            vk.vkDestroyAccelerationStructureKHR(d, f.structure, null)
-            vk.vkDestroyBuffer(d, f.buffer, null)
-            vk.vkFreeMemory(d, f.memory, null)
+            vkhost.buffer_retire(f.buffer, f.memory, f.structure)
             f.structure = null
             f.buffer = null
             f.memory = null
@@ -932,9 +934,7 @@ build_frame(allow_empty: bool) -> bool {
     if ok {
         if f.scratch == null || f.scratch_size < scratch_size {
             if f.scratch != null {
-                vkdevice.wait_idle(d)
-                vk.vkDestroyBuffer(d, f.scratch, null)
-                vk.vkFreeMemory(d, f.scratch_memory, null)
+                vkhost.buffer_retire(f.scratch, f.scratch_memory, null)
                 f.scratch = null
                 f.scratch_memory = null
             }
@@ -1368,28 +1368,23 @@ stream_add(handle: int, matrices: ptr, phases: ptr, count: int) -> bool {
 pose_destroy(handle: int) {
     if handle <= 0 || handle > MAX_POSES || g_poses == null { return }
     p = pose_at(handle - 1)
-    d = vkdevice.device()
-    if d != null {
-        vkdevice.wait_idle(d)
+    if vkdevice.device() != null {
+        // Retired, not waited for: a frame in flight may trace them (#1767).
         f = 0
         while f < p.frames {
             if p.blas != null {
                 b = (p.blas + f * sizeof(Blas)) as *Blas
-                blas_free(Blas { handle: b.handle, buffer: b.buffer, memory: b.memory, address: b.address })
+                vkhost.buffer_retire(b.buffer, b.memory, b.handle)
             }
-            if p.vertices != null {
-                made = (p.vertices as ptr[])[0..p.frames][f]
-                if made != null { vk.vkDestroyBuffer(d, made, null) }
-            }
-            if p.vertex_memory != null {
-                memory = (p.vertex_memory as ptr[])[0..p.frames][f]
-                if memory != null { vk.vkFreeMemory(d, memory, null) }
-            }
+            made = null as ptr
+            memory = null as ptr
+            if p.vertices != null { made = (p.vertices as ptr[])[0..p.frames][f] }
+            if p.vertex_memory != null { memory = (p.vertex_memory as ptr[])[0..p.frames][f] }
+            vkhost.buffer_retire(made, memory, null)
             f = f + 1
         }
-        if p.addresses != null { vk.vkDestroyBuffer(d, p.addresses, null) }
-        if p.address_memory != null { vk.vkFreeMemory(d, p.address_memory, null) }
-        vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: p.indices, memory: p.index_memory })
+        vkhost.buffer_retire(p.addresses, p.address_memory, null)
+        vkhost.buffer_retire(p.indices, p.index_memory, null)
     }
     if p.vertices != null { free(p.vertices) }
     if p.vertex_memory != null { free(p.vertex_memory) }
@@ -1436,6 +1431,8 @@ const SKIN_SLOTS = MAX_SKINNED * FRAMES
 // frames, the figures taking their turns on different frames.
 const REBUILD = 16
 const SKIN_GROUP = 64
+// The mesh of a structure let go of; a model's key is 1 or more.
+const NOBODY = 0 - 1
 const SKIN_PARAMS_BYTES = 8
 
 // A skinned figure's structure: the mesh it poses (vkmesh's handle and
@@ -1873,14 +1870,44 @@ skin_free(index: int) {
     while g_skin_span > 0 && !skin_at(g_skin_span - 1).in_use { g_skin_span = g_skin_span - 1 }
 }
 
-// The figure structure of mesh `mesh` let go: the mesh is going. Waits for
-// the device, which may still trace it.
+// The figure structure of mesh `mesh` let go: the mesh is going. Nothing
+// waits (#1767): it is nobody's from here, and goes once the frames that may
+// still trace it have run (skins_collect). It waited for the whole device, a
+// car's driver changing to another level a frame's stall.
 skin_forget(mesh: int) {
     index = skin_find(mesh)
-    if index < 0 { return }
-    d = vkdevice.device()
-    if d != null { vkdevice.wait_idle(d) }
-    skin_free(index)
+    if index >= 0 { skin_retire(index) }
+}
+
+// Figures' structures held, the ones let go of and not yet gone with them: a
+// test's.
+skins_held() -> int {
+    if g_skins == null { return 0 }
+    n = 0
+    i = 0
+    while i < g_skin_span {
+        if skin_at(i).in_use { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+skin_retire(index: int) {
+    k = skin_at(index)
+    k.mesh = NOBODY
+    k.pending = false
+}
+
+// The structures nobody has any more that no frame in flight traces: a
+// frame's fence has been waited for, so every pose FRAMES old has run.
+skins_collect() {
+    if g_skins == null { return }
+    i = 0
+    while i < g_skin_span {
+        k = skin_at(i)
+        if k.in_use && k.mesh == NOBODY && g_serial >= k.posed_frame + FRAMES { skin_free(i) }
+        i = i + 1
+    }
 }
 
 // Whether mesh `mesh`'s figure is in this frame's structure: the map need
@@ -1922,8 +1949,7 @@ skin_pose(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
         // A mesh remade in place under the same handle, or a palette that
         // grew: the structure is made again for it.
         if was.vertex_count != vertex_count || was.index_count != index_count || was.bones < bones || was.indices != indices {
-            vkdevice.wait_idle(vkdevice.device())
-            skin_free(index)
+            skin_retire(index)
             index = 0 - 1
         }
     }

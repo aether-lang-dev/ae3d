@@ -1,4 +1,4 @@
-# Volumetric fog in a froxel grid (#915)
+### Volumetric fog in a froxel grid (#915)
 
 `engine_set_volumetric_fog(e, density, falloff, base, reach, anisotropy, albedo)`
 fills the air with a height-falling medium on Vulkan. The fog is lit by:

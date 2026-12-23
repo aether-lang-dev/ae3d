@@ -578,6 +578,9 @@ void main() {
     }
     mat4 prev_model_matrix0 = draw.instanced != 0 ? (draw.prev_model * instanceModel) : draw.prev_model;
     mat4 prev_model_matrix = prev_model_matrix0;
+    if (draw.instanced > 1) {
+        prev_model_matrix = ae3d_shaders_lit_prev_bone(float(int(gl_InstanceIndex)));
+    }
     if (draw.instanced != 0 && draw.points != 0) {
         prev_model_matrix = model_matrix;
     }

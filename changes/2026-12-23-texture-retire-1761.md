@@ -1,4 +1,4 @@
-# A texture let go no longer drains the device (#1761)
+### A texture let go no longer drains the device (#1761)
 
 - **What was wrong.** Destroying a texture waited for the whole device first,
   and so did putting a new picture on the HUD's page. Paddock counted 15 such
