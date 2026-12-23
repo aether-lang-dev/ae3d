@@ -1,4 +1,4 @@
-# A texture let go no longer drains the device
+# A texture let go no longer drains the device (#1761)
 
 - **What was wrong.** Destroying a texture waited for the whole device first,
   and so did putting a new picture on the HUD's page. Paddock counted 15 such
@@ -17,3 +17,6 @@
   picture added in each of six frames, no wait, every one in its own colour.
   Both are clean under the Khronos validation layer. `vkdevice.idle_waits()`
   counts the waits.
+- **In Paddock** (its own measurement: 2560x1440, 24 cars, 9 changes of driver
+  a run, two runs each way): the frame of a change has a median of 47 and 55 ms,
+  against 92 and 104 before; 6 device waits in 2,000 frames against 22.
