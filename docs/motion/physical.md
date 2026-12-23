@@ -135,6 +135,10 @@ at = behaviour.object_position(o)
 character.shove(hero, core.vec3(60.0, 0.0, 0.0), core.vec3(at.x, at.y + 1.3, at.z))   // 60 N s from its left
 ```
 
+### Run into
+
+`character.set_met(c, true)` (#1758): the figure answers a moving body that runs into its capsule, a car rolling into someone or a crate sliding at them. The capsule is moved out of a body's way at the body's own speed whatever the figure does, so without this a car at 5 m/s carries a standing figure 3.3 m before it in 0.8 s, on its feet. With it, the speed the blow gives a person's mass (the body's, by its share of the two masses; all of it from a kinematic one) is stepped out as a shove's is up to `STAGGER_MOST`, and past that it is knocked down awake, in the step it is met. Under 0.3 m/s it does nothing, so a 3 kg box at 5 m/s is walked through. A figure in a slot, or on its way in or out of one, does not answer; one acting is knocked down but does not step. Off by default. A game reads `character.knocked`, or asks the capsule itself: `physics.character_run_into(capsule)` gives the speed, the way, the point and the body's mass of what came at it in its last move. `tests/test_run_into.ae` holds these.
+
 ### Balance
 
 **Changing in #1025.** On this head a standing figure's balance under a shove is the stagger above (the mover stepping it out). The physical balance of a figure on its own bodies, correcting with its legs and ankles instead of rocking on its feet like a bottle, is on branch `agent/sway` (#1025): SIMBICON's torque split (Yin, Loken and van de Panne, "SIMBICON: Simple Biped Locomotion Control", ACM TOG 26(3), 2007), the ankle capped at what the sole holds (the zero moment point; Vukobratovic and Borovac 2004), and steps from the capture point (Pratt, Carff, Drakunov and Goswami, "Capture Point: A Step toward Humanoid Push Recovery", Humanoids 2006; Hof, Gazendam and Sinke, "The condition for dynamic stability", J Biomech 38(1), 2005). Related: #1015, #1016, #1019.

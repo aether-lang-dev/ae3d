@@ -1,4 +1,4 @@
-# The tests' index views of known length (#1607)
+### The tests' index views of known length (#1607)
 
 - **What changed.** In 75 test files, an index into a raw pointer view,
   `(x as T[])[i]`, now carries the length its memory was allocated with:
