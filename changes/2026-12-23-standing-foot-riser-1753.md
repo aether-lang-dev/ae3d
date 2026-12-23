@@ -9,3 +9,6 @@
   it to, or a wall. The rest of the turn is the foot's next step.
 - **Tried first:** pushing the foot back off the face. It slid a planted toe
   along the ground, 31 mm for one walker in 96 layouts of the car plaza.
+- **Measured.** 102 turns on the spot beside a 0.3 m step, over six turns and
+  17 distances: 20 had a joint over 40 rad/s before, 69 at the worst; now 3 do,
+  46 at the worst. `tests/test_turn_spot` holds three of the turns it mends.
