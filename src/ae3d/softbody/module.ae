@@ -13,6 +13,9 @@
 //     softbody.part(walls, belt)
 //     unit = softbody.stand(walls, place, facing)
 //
+// Units of kinds with `def.meets` push and carry each other, and one with
+// `def.meets_itself` folds onto itself.
+//
 // A unit rests on the ground under its own weight, or is held by one side
 // (`def.held`), meets every shape of the world and pushes back on the bodies
 // among them. It sleeps when nothing near
@@ -83,8 +86,17 @@ struct SoftBodyDef {
     keeps: float            // the share of its deepest a dent that recovers keeps all the same, 0 to 1
     thickness: float        // m, how far off its skin things rest
     friction: float
-    // Sub-steps a second of its own solve: 480, 8 in a step of 1/60 s. More,
-    // for a harder or a faster struck one.
+    // It meets the units that have it too, of its set and of the others of its
+    // rate: a barrier pushed into the next moves it, one stands on another.
+    // They lie skin on skin, so stand them flush. A row that all touch costs
+    // about twice as much awake.
+    meets: bool
+    // It meets itself where it is folded over: for one with a slot or arms. A
+    // block needs none of it.
+    meets_itself: bool
+    // Sub-steps a second of its solve: 480, 8 in a step of 1/60 s. More, for a
+    // harder or a faster struck one. Sets of one rate are solved together, a
+    // body between two of them stopped by both; those of another, apart.
     rate: float
     // Stood asleep, as it is: nothing settles, and nothing is stepped until
     // something comes near. For a unit stood on its ground or held; one in
@@ -98,7 +110,7 @@ def() -> SoftBodyDef {
     return SoftBodyDef {
         nx: 2, ny: 2, nz: 2, cells: null, cell_count: 0, edge: 0.25, corner: core.v3_zero(), held: core.v3_zero(),
         density: 100.0, young: 1.0e6, poisson: 0.3, internal: 0.01, damping: 0.0,
-        gives: 0.0, most: 0.7, recovers: 0.0, keeps: 0.0, thickness: 0.01, friction: 0.5,
+        gives: 0.0, most: 0.7, recovers: 0.0, keeps: 0.0, thickness: 0.01, friction: 0.5, meets: false, meets_itself: false,
         rate: 480.0, asleep: false, shown: 16, least: 0.005
     }
 }
@@ -121,7 +133,9 @@ struct SoftBodies {
     reach: float            // m, from a unit's origin to its farthest corner
     told: ptr               // int[told_room]: the pushes of a unit already told (tell)
     told_room: int
-    ns: long                // the last step's own time
+    all: ptr                // ptr[all_room]: the solids of the sets it solves with its own (stepping)
+    all_room: int
+    ns: long                // the last step's solve
 }
 
 struct SoftBody {
@@ -196,6 +210,8 @@ new(p: *Physics, d: *SoftBodyDef) -> *SoftBodies {
     s.units = list.new()
     s.parts = list.new()
     s.slots = list.new()
+    if g_sets == null { g_sets = list.new() }
+    list.add_raw(g_sets, s as ptr)
     physics.physics_add_step_hook(p, null, stepped, physics_gone, s as ptr)
     physics.physics_set_step_settle(p, s as ptr, stepping)
     b = engine.behaviour_new("soft bodies", s as ptr)
@@ -223,6 +239,8 @@ solid_at(s: *SoftBodies, position: Vec3, rotation: Quat) -> ptr {
     d.keeps = s.def.keeps
     d.thickness = s.def.thickness
     d.friction = s.def.friction
+    d.meets = s.def.meets
+    d.meets_itself = s.def.meets_itself
     // Every layer's shapes, those that meet nothing but soft solids too
     // (physics.SOFT_LAYER).
     d.filter = physics.query_filter(physics.ALL_LAYERS)
@@ -461,7 +479,8 @@ drawn(u: *SoftBody, i: int) -> *Model {
     return list.get_raw((u.slot as *SoftSlot).models, i) as *Model
 }
 
-// What the set's own solve took in the last step, ns.
+// What the last step's solve took, ns: the set's and that of those solved
+// together with it (SoftBodyDef.rate).
 step_ns(s: *SoftBodies) -> long {
     if s == null { return 0 as long }
     return s.ns
@@ -469,30 +488,80 @@ step_ns(s: *SoftBodies) -> long {
 
 // --- the step ---------------------------------------------------------------
 
-// Once every hook has put its forces on the bodies, before the world moves.
+// Every set there is, in the order they were made. Those on one physics and of
+// one rate are solved as one: apart, each would stop a body that touches two
+// of them as if it were alone with it, and their units would never meet.
+var g_sets: ptr = null
+
+together(s: *SoftBodies, t: *SoftBodies) -> bool { return t.physics == s.physics && t.def.rate == s.def.rate }
+
+// Once every hook has put its forces on the bodies, before the world moves:
+// the first of the sets solved together solves them all.
 stepping(state: ptr, step: float) {
     s = state as *SoftBodies
-    n = list.size(s.units)
+    sets = 0
+    n = 0
+    i = 0
+    while i < list.size(g_sets) {
+        t = list.get_raw(g_sets, i) as *SoftBodies
+        if together(s, t) {
+            if sets == 0 && t != s { return }
+            sets = sets + 1
+            n = n + list.size(t.units)
+        }
+        i = i + 1
+    }
     if n == 0 { return }
     began = os.now_monotonic_ns()
     parts = math.max_int(1, ceil(step * s.def.rate - 0.001) as int)
     p = s.physics as *Physics
+    solids = s.solids
+    if sets > 1 {
+        if n > s.all_room {
+            s.all_room = 2 * n
+            s.all = realloc(s.all, (s.all_room * 8) as long)
+        }
+        solids = s.all
+    }
+    n = 0
     i = 0
-    while i < n {
-        u = list.get_raw(s.units, i) as *SoftBody
-        if u.fresh {
-            u.fresh = false
-            cloth.sleep(physics.physics_world_id(p), u.solid as *Cloth, core.v3_zero())
+    while i < list.size(g_sets) {
+        t = list.get_raw(g_sets, i) as *SoftBodies
+        if together(s, t) {
+            j = 0
+            while j < list.size(t.units) {
+                u = list.get_raw(t.units, j) as *SoftBody
+                if u.fresh {
+                    u.fresh = false
+                    cloth.sleep(physics.physics_world_id(p), u.solid as *Cloth, core.v3_zero())
+                }
+                if sets > 1 { (solids as ptr[])[0..s.all_room][n] = u.solid }
+                n = n + 1
+                j = j + 1
+            }
         }
         i = i + 1
     }
-    cloth.step_all(physics.physics_world_id(p), s.solids, n, core.v3_zero(), step, parts)
+    cloth.step_all(physics.physics_world_id(p), solids, n, core.v3_zero(), step, parts)
     i = 0
-    while i < n {
-        tell(s, list.get_raw(s.units, i) as *SoftBody, step)
+    while i < list.size(g_sets) {
+        t = list.get_raw(g_sets, i) as *SoftBodies
+        if together(s, t) {
+            j = 0
+            while j < list.size(t.units) {
+                tell(t, list.get_raw(t.units, j) as *SoftBody, step)
+                j = j + 1
+            }
+        }
         i = i + 1
     }
-    s.ns = os.now_monotonic_ns() - began
+    took = os.now_monotonic_ns() - began
+    i = 0
+    while i < list.size(g_sets) {
+        t = list.get_raw(g_sets, i) as *SoftBodies
+        if together(s, t) { t.ns = took }
+        i = i + 1
+    }
 }
 
 // Each shape the unit pushed in the step reported once, its pushes together.
@@ -843,6 +912,15 @@ physics_gone(state: ptr) {
 
 gone(s: *SoftBodies) {
     e = s.engine as *Engine
+    i = list.size(g_sets) - 1
+    while i >= 0 {
+        if list.get_raw(g_sets, i) == s as ptr { list.remove(g_sets, i) }
+        i = i - 1
+    }
+    if list.size(g_sets) == 0 {
+        list.free(g_sets)
+        g_sets = null
+    }
     engine.remove_behaviour(e, s.behaviour as *Behaviour)
     heap.free(s.behaviour as *Behaviour)
     slots_go(s)
@@ -867,6 +945,7 @@ gone(s: *SoftBodies) {
     free(s.solids)
     free(s.order)
     free(s.told)
+    free(s.all)
     free(s.cells)
     heap.free(s)
 }
