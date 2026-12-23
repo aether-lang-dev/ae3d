@@ -1,0 +1,872 @@
+// ae3d.softbody -- solids that give: tyre walls, foam blocks, cushions
+// (#1770), aephysics' soft cells drawn by the program's own meshes.
+//
+// A set is one kind of solid stood many times: two hundred units of a tyre
+// wall round a circuit, a room's cushions.
+//
+//     def = softbody.def()
+//     def.nx = 7 ; def.ny = 2 ; def.nz = 2 ; def.edge = 0.525     // cells: 3.7 x 1.05 x 1.05 m
+//     def.corner = core.vec3(0.0 - 1.84, 0.0, 0.0 - 0.525)       // the first cell's low corner, in the unit's frame
+//     def.gives = 6.0e4                                           // Pa: crushes past it, and stays crushed
+//     walls = softbody.new(physics.of(e), &def)
+//     softbody.part(walls, tyres)                                 // a model of the unit, as many as it has materials
+//     softbody.part(walls, belt)
+//     unit = softbody.stand(walls, place, facing)
+//
+// A unit rests on the ground under its own weight, or is held by one side
+// (`def.held`), meets every shape of the world and pushes back on the bodies
+// among them. It sleeps when nothing near
+// it moves, and wakes when something does.
+//
+// Contacts. A unit is no collider, but each has an object (`object_of`) and
+// the bodies it pushes are told of it as they are of one another
+// (on_collision_enter, stay and exit; Collision.held the force it pushes
+// with), so ae3d.crumple, ae3d.breakoff and a car's wheel links bear it: they
+// crush, break and tear by what the unit pushes with, not as if it were a wall.
+//
+// Drawing. Units with no dent to see are the instances of one model a part.
+// One whose dent is a pixel or more on the screen, whatever its distance,
+// leaves the instances for models of its own, their vertices carried by its
+// cells, so its shadow and its place in the traced scene are the deformed
+// one's. At most `def.shown` are drawn so, the largest dents on the screen
+// first. A unit asleep keeps its shape with nothing carried.
+
+import std.heap
+import std.list
+import std.os
+import ae3d.behaviour
+import ae3d.core
+import ae3d.engine
+import ae3d.geometry
+import ae3d.physics
+import aephysics.cloth
+import aephysics.math
+import aephysics.math (Transform)
+import aephysics.soft
+
+exports (
+    SoftBodyDef, SoftBodies, SoftBody,
+    def, new, dispose, part, stand, remove, reset, reset_all, count, unit,
+    object_of, unit_of, dent, awake, awake_count, shown, shown_count, instances, drawn, step_ns
+)
+
+extern malloc(size: long) -> ptr
+extern calloc(count: int, size: int) -> ptr
+extern realloc(p: ptr, size: long) -> ptr
+extern free(p: ptr)
+extern ceil(x: float) -> float
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+
+// One kind of solid: the cells it is made of, what of, and how it is drawn.
+struct SoftBodyDef {
+    // A block of nx by ny by nz cubes, or, with `cells`, those cubes of the
+    // grid alone (int[3 * cell_count], by x, y and z), copied by `new`.
+    nx: int
+    ny: int
+    nz: int
+    cells: ptr
+    cell_count: int
+    edge: float             // of a cube, m
+    corner: Vec3            // where the grid's cube 0, 0, 0 has its low corner, in the unit's frame
+    // Which side of it is fastened where it is stood, a way in the unit's
+    // frame: (0, 0, 1) holds the corners farthest along z, a barrier's back
+    // to its rail. Zero, and it stands free.
+    held: Vec3
+    density: float          // kg/m3
+    young: float            // Young's modulus, Pa
+    poisson: float          // 0, a sponge, to below 0.5, rubber
+    internal: float         // s, how much it resists being strained fast
+    damping: float          // 1/s, of all its motion
+    gives: float            // Pa, the stress above which it keeps a dent; 0, never
+    most: float             // the most strain it keeps
+    recovers: float         // s, a dent is down to 1/e of it in that; 0, it stays
+    keeps: float            // the share of its deepest a dent that recovers keeps all the same, 0 to 1
+    thickness: float        // m, how far off its skin things rest
+    friction: float
+    // Sub-steps a second of its own solve: 480, 8 in a step of 1/60 s. More,
+    // for a harder or a faster struck one.
+    rate: float
+    // Stood asleep, as it is: nothing settles, and nothing is stepped until
+    // something comes near. For a unit stood on its ground or held; one in
+    // the air would hang there.
+    asleep: bool
+    shown: int              // at most this many drawn by their own dented meshes
+    least: float            // m, a dent smaller than this is never drawn
+}
+
+def() -> SoftBodyDef {
+    return SoftBodyDef {
+        nx: 2, ny: 2, nz: 2, cells: null, cell_count: 0, edge: 0.25, corner: core.v3_zero(), held: core.v3_zero(),
+        density: 100.0, young: 1.0e6, poisson: 0.3, internal: 0.01, damping: 0.0,
+        gives: 0.0, most: 0.7, recovers: 0.0, keeps: 0.0, thickness: 0.01, friction: 0.5,
+        rate: 480.0, asleep: false, shown: 16, least: 0.005
+    }
+}
+
+struct SoftBodies {
+    physics: ptr            // *Physics, null once it has gone
+    engine: ptr
+    behaviour: ptr
+    def: SoftBodyDef
+    cells: ptr              // int[3 * cell_count], its own
+    pattern: ptr            // *Cloth in no world, at rest: what the meshes are bound to
+    units: ptr              // list of *SoftBody
+    solids: ptr             // ptr[room]: each unit's *Cloth, in the units' order
+    order: ptr              // ptr[room]: the *SoftBody of each instance
+    room: int
+    standing: int           // instances drawn
+    parts: ptr              // list of *SoftPart
+    vertices: int           // of all the parts
+    slots: ptr              // list of *SoftSlot
+    reach: float            // m, from a unit's origin to its farthest corner
+    told: ptr               // int[told_room]: the pushes of a unit already told (tell)
+    told_room: int
+    ns: long                // the last step's own time
+}
+
+struct SoftBody {
+    set: *SoftBodies
+    solid: ptr              // *Cloth
+    position: Vec3
+    rotation: Quat
+    index: int              // among the units
+    instance: int           // among the instances, or -1
+    slot: ptr               // *SoftSlot, or null
+    dent: float             // m, the farthest a corner of it is from where it was stood
+    left: int               // steps until what is drawn has caught up with it
+    object: ptr             // *GameObject, what those it pushes are told they met
+    fresh: bool             // to be put to sleep before it is first stepped
+}
+
+// A model of the unit: the instances of it, and its mesh bound to the cells.
+struct SoftPart {
+    still: *Model
+    bound: ptr              // *Bound
+    first: int              // its first vertex among the set's
+    count: int
+    added: bool             // in the renderer
+}
+
+// The models of one dented unit, and where its vertices are after the last
+// two steps: drawn in between, as bodies are.
+struct SoftSlot {
+    unit: ptr               // *SoftBody, or null
+    models: ptr             // list of *Model, a part each
+    before: ptr             // Vec3[vertices], in the world
+    now: ptr
+    normals: ptr
+    fresh: bool             // given a unit and nothing carried yet
+    done: bool              // its meshes are where its unit lies still
+}
+
+// A set with no unit yet, on the engine's physics; null for a definition that
+// makes no solid. It goes with the physics unless disposed of first.
+new(p: *Physics, d: *SoftBodyDef) -> *SoftBodies {
+    if p == null || d == null { return null }
+    n = d.cell_count
+    if d.cells == null { n = d.nx * d.ny * d.nz }
+    if n < 1 || (d.cells == null && (d.nx < 1 || d.ny < 1)) { return null }
+    s = heap.new(SoftBodies)
+    s.physics = p as ptr
+    s.engine = p.engine
+    memcpy((&s.def) as ptr, d as ptr, sizeof(SoftBodyDef) as long)
+    s.cells = malloc((n * 3 * 4) as long)
+    if d.cells != null {
+        memcpy(s.cells, d.cells, (n * 3 * 4) as long)
+    } else {
+        to = (s.cells as int[])[0..n * 3]
+        i = 0
+        while i < n {
+            to[3 * i] = i % d.nx
+            to[3 * i + 1] = (i / d.nx) % d.ny
+            to[3 * i + 2] = i / (d.nx * d.ny)
+            i = i + 1
+        }
+    }
+    s.def.cells = s.cells
+    s.def.cell_count = n
+    if s.def.rate <= 0.0 { s.def.rate = 480.0 }
+    s.pattern = solid_at(s, core.v3_zero(), core.quat_ident())
+    if s.pattern == null {
+        free(s.cells)
+        heap.free(s)
+        return null
+    }
+    s.reach = reach_of(s.pattern as *Cloth)
+    s.units = list.new()
+    s.parts = list.new()
+    s.slots = list.new()
+    physics.physics_add_step_hook(p, null, stepped, physics_gone, s as ptr)
+    physics.physics_set_step_settle(p, s as ptr, stepping)
+    b = engine.behaviour_new("soft bodies", s as ptr)
+    b.late_update = on_late_update
+    engine.add_behaviour(p.engine as *Engine, b)
+    s.behaviour = b as ptr
+    return s
+}
+
+// A solid of the kind, in the world's frame.
+solid_at(s: *SoftBodies, position: Vec3, rotation: Quat) -> ptr {
+    d = soft.def()
+    d.cells = s.cells
+    d.cell_count = s.def.cell_count
+    d.edge = s.def.edge
+    d.at = Transform { p: core.v3_add(position, core.quat_apply(rotation, s.def.corner)), q: rotation }
+    d.density = s.def.density
+    d.young = s.def.young
+    d.poisson = s.def.poisson
+    d.internal = s.def.internal
+    d.damping = s.def.damping
+    d.gives = s.def.gives
+    d.most = s.def.most
+    d.recovers = s.def.recovers
+    d.keeps = s.def.keeps
+    d.thickness = s.def.thickness
+    d.friction = s.def.friction
+    // Every layer's shapes, those that meet nothing but soft solids too
+    // (physics.SOFT_LAYER).
+    d.filter = physics.query_filter(physics.ALL_LAYERS)
+    k = soft.create(&d)
+    if k != null { hold(k, core.quat_apply(rotation, s.def.held), 0.01 * s.def.edge) }
+    return k as ptr
+}
+
+// The corners within `near` of the farthest along `way` pinned where they are.
+hold(k: *Cloth, way: Vec3, near: float) {
+    if core.v3_len(way) == 0.0 { return }
+    along = core.v3_normalize(way)
+    n = cloth.particle_count(k)
+    far = core.v3_dot(cloth.place(k, 0), along)
+    i = 1
+    while i < n {
+        far = math.max_float(far, core.v3_dot(cloth.place(k, i), along))
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        at = cloth.place(k, i)
+        if core.v3_dot(at, along) > far - near { cloth.pin(k, i, at) }
+        i = i + 1
+    }
+}
+
+reach_of(k: *Cloth) -> float {
+    far = 0.0
+    i = 0
+    while i < cloth.particle_count(k) {
+        far = math.max_float(far, core.v3_len(cloth.place(k, i)))
+        i = i + 1
+    }
+    return far
+}
+
+// `source`'s mesh and material drawn for every unit: its vertices in metres in
+// the unit's frame, its own place, turn and scale not used. It is copied, and
+// stays the caller's. False for a model with no vertex. A vertex in no cell
+// moves with the nearest.
+part(s: *SoftBodies, source: *Model) -> bool {
+    if s == null || source == null || source.mesh == null { return false }
+    n = geometry.mesh_vertex_count(source.mesh)
+    if n < 1 { return false }
+    // Bound in the grid's frame.
+    points_block = malloc((n * 24) as long)
+    normals_block = malloc((n * 24) as long)
+    points = (points_block as Vec3[])[0..n]
+    normals = (normals_block as Vec3[])[0..n]
+    i = 0
+    while i < n {
+        points[i] = core.v3_sub(core.mesh_position(source.mesh, i), s.def.corner)
+        normals[i] = core.mesh_normal(source.mesh, i)
+        i = i + 1
+    }
+    bound = soft.bind(s.pattern as *Cloth, points_block, normals_block, n)
+    free(points_block)
+    free(normals_block)
+    if bound == null { return false }
+    q = heap.new(SoftPart)
+    q.still = core.model_clone(source)
+    core.model_set_position(q.still, 0.0, 0.0, 0.0)
+    q.still.rotation = core.quat_ident()
+    q.still.scale = core.vec3(1.0, 1.0, 1.0)
+    core.model_enable_instancing(q.still, s.standing)
+    q.bound = bound as ptr
+    q.first = s.vertices
+    q.count = n
+    s.vertices = s.vertices + n
+    list.add_raw(s.parts, q as ptr)
+    // Slots made for fewer parts are made again when next wanted.
+    slots_go(s)
+    i = 0
+    while i < s.standing {
+        u = (s.order as ptr[])[0..s.room][i] as *SoftBody
+        core.model_set_instance_transform(q.still, i, u.position, q.still.scale, u.rotation)
+        i = i + 1
+    }
+    draw_instances(s)
+    return true
+}
+
+// A unit stood at `position`, turned `rotation`.
+stand(s: *SoftBodies, position: Vec3, rotation: Quat) -> *SoftBody {
+    if s == null || s.physics == null { return null }
+    k = solid_at(s, position, rotation)
+    if k == null { return null }
+    u = heap.new(SoftBody)
+    u.set = s
+    u.solid = k
+    u.position = position
+    u.rotation = rotation
+    u.index = list.size(s.units)
+    u.instance = 0 - 1
+    u.fresh = s.def.asleep
+    o = behaviour.object_new("soft body")
+    behaviour.object_set_position(o, position)
+    behaviour.object_set_rotation(o, rotation)
+    u.object = o as ptr
+    list.add_raw(s.units, u as ptr)
+    if u.index >= s.room {
+        s.room = math.max_int(16, 2 * s.room)
+        s.solids = realloc(s.solids, (s.room * 8) as long)
+        s.order = realloc(s.order, (s.room * 8) as long)
+    }
+    (s.solids as ptr[])[0..s.room][u.index] = k
+    instance_on(s, u)
+    draw_instances(s)
+    return u
+}
+
+// The unit out of the world and off the screen, and freed.
+remove(u: *SoftBody) {
+    if u == null { return }
+    s = u.set
+    if u.slot != null { let_go(u.slot as *SoftSlot) }
+    if u.instance >= 0 { instance_off(s, u) }
+    draw_instances(s)
+    unit_gone(s, u)
+    last = list.size(s.units) - 1
+    if u.index < last {
+        moved = list.get_raw(s.units, last) as *SoftBody
+        list.set(s.units, u.index, moved as ptr)
+        (s.solids as ptr[])[0..s.room][u.index] = moved.solid
+        moved.index = u.index
+    }
+    list.remove(s.units, last)
+    heap.free(u)
+}
+
+// Its solid and its object freed, those it touches told it exited.
+unit_gone(s: *SoftBodies, u: *SoftBody) {
+    o = u.object as *GameObject
+    if s.physics != null { physics.physics_forget_touches(s.physics as *Physics, o) }
+    cloth.destroy(u.solid as *Cloth)
+    behaviour.object_free(o)
+}
+
+// The unit as it was stood, whole and where it was: a race begun again.
+reset(u: *SoftBody) {
+    if u == null { return }
+    s = u.set
+    k = solid_at(s, u.position, u.rotation)
+    if k == null { return }
+    cloth.destroy(u.solid as *Cloth)
+    u.solid = k
+    (s.solids as ptr[])[0..s.room][u.index] = k
+    u.dent = 0.0
+    u.left = 0
+    u.fresh = s.def.asleep
+    if u.slot != null {
+        let_go(u.slot as *SoftSlot)
+        instance_on(s, u)
+        draw_instances(s)
+    }
+}
+
+// Those of the set that have moved at all.
+reset_all(s: *SoftBodies) {
+    if s == null { return }
+    i = 0
+    while i < list.size(s.units) {
+        u = list.get_raw(s.units, i) as *SoftBody
+        if u.dent > 0.0 { reset(u) }
+        i = i + 1
+    }
+}
+
+count(s: *SoftBodies) -> int {
+    if s == null { return 0 }
+    return list.size(s.units)
+}
+
+unit(s: *SoftBodies, i: int) -> *SoftBody {
+    if s == null || i < 0 || i >= list.size(s.units) { return null }
+    return list.get_raw(s.units, i) as *SoftBody
+}
+
+// The object a body it pushes is told it met (Collision.other), where the unit
+// was stood. In no scene. A component on it hears the unit's collisions.
+object_of(u: *SoftBody) -> *GameObject {
+    if u == null { return null }
+    return u.object as *GameObject
+}
+
+// The unit of the set whose object that is, or null.
+unit_of(s: *SoftBodies, o: *GameObject) -> *SoftBody {
+    i = 0
+    while o != null && i < count(s) {
+        u = unit(s, i)
+        if u.object == o as ptr { return u }
+        i = i + 1
+    }
+    return null
+}
+
+// How far, in metres, the corner of it that has moved most is from where it
+// was stood: dented, or pushed along.
+dent(u: *SoftBody) -> float {
+    if u == null { return 0.0 }
+    return u.dent
+}
+
+awake(u: *SoftBody) -> bool { return u != null && cloth.is_awake(u.solid as *Cloth) }
+
+awake_count(s: *SoftBodies) -> int {
+    n = 0
+    i = 0
+    while i < count(s) {
+        if awake(unit(s, i)) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// Whether it is drawn by its own dented meshes, not as an instance.
+shown(u: *SoftBody) -> bool { return u != null && u.slot != null }
+
+shown_count(s: *SoftBodies) -> int {
+    if s == null { return 0 }
+    return list.size(s.units) - s.standing
+}
+
+// The model of part `i` (in the order they were given) every unit with no dent
+// to see is an instance of: its material, its shadow. The set's to free.
+instances(s: *SoftBodies, i: int) -> *Model {
+    if s == null || i < 0 || i >= list.size(s.parts) { return null }
+    return (list.get_raw(s.parts, i) as *SoftPart).still
+}
+
+// Part `i` of a unit drawn by its own dented meshes, or null when it is an
+// instance. Another unit's as soon as this one is not `shown`.
+drawn(u: *SoftBody, i: int) -> *Model {
+    if u == null || u.slot == null || i < 0 || i >= list.size(u.set.parts) { return null }
+    return list.get_raw((u.slot as *SoftSlot).models, i) as *Model
+}
+
+// What the set's own solve took in the last step, ns.
+step_ns(s: *SoftBodies) -> long {
+    if s == null { return 0 as long }
+    return s.ns
+}
+
+// --- the step ---------------------------------------------------------------
+
+// Once every hook has put its forces on the bodies, before the world moves.
+stepping(state: ptr, step: float) {
+    s = state as *SoftBodies
+    n = list.size(s.units)
+    if n == 0 { return }
+    began = os.now_monotonic_ns()
+    parts = math.max_int(1, ceil(step * s.def.rate - 0.001) as int)
+    p = s.physics as *Physics
+    i = 0
+    while i < n {
+        u = list.get_raw(s.units, i) as *SoftBody
+        if u.fresh {
+            u.fresh = false
+            cloth.sleep(physics.physics_world_id(p), u.solid as *Cloth, core.v3_zero())
+        }
+        i = i + 1
+    }
+    cloth.step_all(physics.physics_world_id(p), s.solids, n, core.v3_zero(), step, parts)
+    i = 0
+    while i < n {
+        tell(s, list.get_raw(s.units, i) as *SoftBody, step)
+        i = i + 1
+    }
+    s.ns = os.now_monotonic_ns() - began
+}
+
+// Each shape the unit pushed in the step reported once, its pushes together.
+tell(s: *SoftBodies, u: *SoftBody, step: float) {
+    k = u.solid as *Cloth
+    n = cloth.push_count(k)
+    if n == 0 { return }
+    if n > s.told_room {
+        s.told_room = 2 * n
+        s.told = realloc(s.told, (s.told_room * 4) as long)
+    }
+    told = (s.told as int[])[0..s.told_room]
+    i = 0
+    while i < n {
+        told[i] = 0
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        if told[i] == 0 {
+            first = cloth.push(k, i)
+            impulse = core.v3_zero()
+            way = core.v3_zero()
+            centre = core.v3_zero()
+            point = first.point
+            total = 0.0
+            most = 0.0 - 1.0
+            speed = 0.0
+            j = i
+            while j < n {
+                if told[j] == 0 {
+                    one = cloth.push(k, j)
+                    if one.shape.index1 == first.shape.index1 && one.shape.generation == first.shape.generation {
+                        told[j] = 1
+                        by = math.max_float(core.v3_dot(one.impulse, one.normal), 0.0)
+                        impulse = core.v3_add(impulse, one.impulse)
+                        way = core.v3_add(way, core.v3_mul(one.normal, by))
+                        centre = core.v3_add(centre, core.v3_mul(one.point, by))
+                        total = total + by
+                        if by > most {
+                            most = by
+                            point = one.point
+                        }
+                        speed = math.max_float(speed, one.speed)
+                    }
+                }
+                j = j + 1
+            }
+            if total > 0.0 && core.v3_len(way) > 0.0 {
+                way = core.v3_normalize(way)
+                along = core.v3_dot(impulse, way)
+                if along > 0.0 {
+                    hit = Collision {
+                        other: u.object as *GameObject, point: point, normal: core.v3_mul(way, 0.0 - 1.0), impulse: along, speed: speed,
+                        centre: core.v3_mul(centre, 1.0 / total), material: 0 as long, material_index: 0, held: along / step
+                    }
+                    physics.physics_report_touch(s.physics as *Physics, first.shape, u.object as *GameObject, &hit)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+stepped(state: ptr, step: float) {
+    s = state as *SoftBodies
+    n = list.size(s.units)
+    i = 0
+    while i < n {
+        u = list.get_raw(s.units, i) as *SoftBody
+        k = u.solid as *Cloth
+        if k.asleep == false {
+            u.left = 2
+            u.dent = moved(k)
+        }
+        if u.left > 0 {
+            u.left = u.left - 1
+            if u.slot != null { carry(s, u, u.slot as *SoftSlot) }
+        }
+        i = i + 1
+    }
+}
+
+moved(k: *Cloth) -> float {
+    n = cloth.particle_count(k)
+    rest = (k.rest as Vec3[])[0..n]
+    most = 0.0
+    i = 0
+    while i < n {
+        most = math.max_float(most, core.v3_len_sq(core.v3_sub(cloth.place(k, i), rest[i])))
+        i = i + 1
+    }
+    return core.sqrt_of(most)
+}
+
+// The slot's vertices where its unit is now, what they were kept.
+carry(s: *SoftBodies, u: *SoftBody, slot: *SoftSlot) {
+    was = slot.before
+    slot.before = slot.now
+    slot.now = was
+    k = u.solid as *Cloth
+    now = (slot.now as Vec3[])[0..s.vertices]
+    normals = (slot.normals as Vec3[])[0..s.vertices]
+    i = 0
+    while i < list.size(s.parts) {
+        q = list.get_raw(s.parts, i) as *SoftPart
+        soft.carry(k, q.bound as *Bound, (&now[q.first]) as ptr, (&normals[q.first]) as ptr)
+        i = i + 1
+    }
+    if slot.fresh { memcpy(slot.before, slot.now, (s.vertices * 24) as long) }
+    slot.fresh = false
+    slot.done = false
+}
+
+// --- drawing ----------------------------------------------------------------
+
+// A dent keeps its models until another is this much larger on the screen, or
+// it is down to half a pixel: two of a size do not trade places every frame.
+const KEEPS = 1.25
+
+on_late_update(state: ptr, e: *Engine, delta: float) {
+    s = state as *SoftBodies
+    if list.size(s.parts) == 0 || s.physics == null { return }
+    choose(s, e)
+    i = 0
+    while i < list.size(s.slots) {
+        slot = list.get_raw(s.slots, i) as *SoftSlot
+        if slot.unit != null && !slot.done { reshape(s, slot, core.interp_frame()) }
+        i = i + 1
+    }
+}
+
+// The dent in pixels, from the nearest the unit may be to the camera.
+pixels_of(u: *SoftBody, eye: Vec3, scale: float) -> float {
+    if u.dent < u.set.def.least { return 0.0 }
+    far = core.v3_len(core.v3_sub(u.position, eye)) - u.set.reach - u.dent
+    return scale * u.dent / math.max_float(far, 0.1)
+}
+
+choose(s: *SoftBodies, e: *Engine) {
+    cam = engine.camera(e)
+    if cam == null { return }
+    scale = cam.projection.m5 * (e.height as float) * 0.5
+    was = s.standing
+    changed = false
+    i = 0
+    while i < list.size(s.slots) {
+        slot = list.get_raw(s.slots, i) as *SoftSlot
+        u = slot.unit as *SoftBody
+        if u != null && pixels_of(u, cam.position, scale) < 0.5 {
+            let_go(slot)
+            instance_on(s, u)
+            changed = true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.units) {
+        u = list.get_raw(s.units, i) as *SoftBody
+        if u.slot == null && u.dent > 0.0 {
+            pixels = pixels_of(u, cam.position, scale)
+            if pixels >= 1.0 {
+                slot = slot_for(s, pixels, cam.position, scale)
+                if slot != null {
+                    instance_off(s, u)
+                    slot.unit = u as ptr
+                    slot.fresh = true
+                    u.slot = slot as ptr
+                    carry(s, u, slot)
+                    changed = true
+                }
+            }
+        }
+        i = i + 1
+    }
+    if changed || was != s.standing { draw_instances(s) }
+}
+
+// A free slot, one more while the set may have it, or the one whose dent is
+// the smallest on the screen when that is well under `pixels`; else null.
+slot_for(s: *SoftBodies, pixels: float, eye: Vec3, scale: float) -> *SoftSlot {
+    least = pixels / KEEPS
+    worst = null as *SoftSlot
+    i = 0
+    while i < list.size(s.slots) {
+        slot = list.get_raw(s.slots, i) as *SoftSlot
+        if slot.unit == null { return slot }
+        its = pixels_of(slot.unit as *SoftBody, eye, scale)
+        if its < least {
+            least = its
+            worst = slot
+        }
+        i = i + 1
+    }
+    if list.size(s.slots) < s.def.shown { return slot_new(s) }
+    if worst != null {
+        out = worst.unit as *SoftBody
+        let_go(worst)
+        instance_on(s, out)
+    }
+    return worst
+}
+
+slot_new(s: *SoftBodies) -> *SoftSlot {
+    slot = heap.new(SoftSlot)
+    slot.models = list.new()
+    slot.before = calloc(s.vertices, 24)
+    slot.now = calloc(s.vertices, 24)
+    slot.normals = calloc(s.vertices, 24)
+    i = 0
+    while i < list.size(s.parts) {
+        q = list.get_raw(s.parts, i) as *SoftPart
+        m = core.model_clone(q.still)
+        m.visible = false
+        engine.add_model(s.engine as *Engine, m)
+        list.add_raw(slot.models, m as ptr)
+        i = i + 1
+    }
+    list.add_raw(s.slots, slot as ptr)
+    return slot
+}
+
+// Its unit has no models of its own any more: what draws it is the caller's.
+let_go(slot: *SoftSlot) {
+    if slot.unit != null { (slot.unit as *SoftBody).slot = null }
+    slot.unit = null
+    i = 0
+    while i < list.size(slot.models) {
+        (list.get_raw(slot.models, i) as *Model).visible = false
+        i = i + 1
+    }
+}
+
+slots_go(s: *SoftBodies) {
+    while list.size(s.slots) > 0 {
+        at = list.size(s.slots) - 1
+        slot = list.get_raw(s.slots, at) as *SoftSlot
+        u = slot.unit as *SoftBody
+        let_go(slot)
+        if u != null { instance_on(s, u) }
+        while list.size(slot.models) > 0 {
+            m = list.get_raw(slot.models, list.size(slot.models) - 1) as *Model
+            list.remove(slot.models, list.size(slot.models) - 1)
+            engine.remove_model(s.engine as *Engine, m)
+            core.model_free(m)
+        }
+        list.free(slot.models)
+        free(slot.before)
+        free(slot.now)
+        free(slot.normals)
+        heap.free(slot)
+        list.remove(s.slots, at)
+    }
+}
+
+// The slot's meshes `alpha` of the way from the step before the last to the
+// last, about where its unit was stood; below 0, at the last.
+reshape(s: *SoftBodies, slot: *SoftSlot, alpha: float) {
+    u = slot.unit as *SoftBody
+    before = (slot.before as Vec3[])[0..s.vertices]
+    now = (slot.now as Vec3[])[0..s.vertices]
+    normals = (slot.normals as Vec3[])[0..s.vertices]
+    t = alpha
+    if t < 0.0 || t > 1.0 { t = 1.0 }
+    i = 0
+    while i < list.size(s.parts) {
+        q = list.get_raw(s.parts, i) as *SoftPart
+        m = list.get_raw(slot.models, i) as *Model
+        k = 0
+        while k < q.count {
+            at = core.v3_lerp(before[q.first + k], now[q.first + k], t)
+            core.mesh_set_position(m.mesh, k, core.v3_sub(at, u.position))
+            core.mesh_set_normal(m.mesh, k, normals[q.first + k])
+            k = k + 1
+        }
+        core.model_set_position(m, u.position.x, u.position.y, u.position.z)
+        core.model_recalculate_bounds(m)
+        m.visible = true
+        i = i + 1
+    }
+    // Still, and drawn where it lies: nothing more until it wakes.
+    slot.done = u.left == 0
+}
+
+// The unit the last of the instances.
+instance_on(s: *SoftBodies, u: *SoftBody) {
+    if u.instance >= 0 { return }
+    u.instance = s.standing
+    s.standing = s.standing + 1
+    (s.order as ptr[])[0..s.room][u.instance] = u as ptr
+    place_instance(s, u)
+}
+
+// Out of the instances, the last of them in its place.
+instance_off(s: *SoftBodies, u: *SoftBody) {
+    if u.instance < 0 { return }
+    order = (s.order as ptr[])[0..s.room]
+    s.standing = s.standing - 1
+    last = order[s.standing] as *SoftBody
+    if last != u {
+        last.instance = u.instance
+        order[last.instance] = last as ptr
+        place_instance(s, last)
+    }
+    u.instance = 0 - 1
+}
+
+place_instance(s: *SoftBodies, u: *SoftBody) {
+    i = 0
+    while i < list.size(s.parts) {
+        q = list.get_raw(s.parts, i) as *SoftPart
+        if core.model_instance_count(q.still) <= u.instance { core.model_enable_instancing(q.still, u.instance + 1) }
+        core.model_set_instance_transform(q.still, u.instance, u.position, q.still.scale, u.rotation)
+        i = i + 1
+    }
+}
+
+// Each part draws as many as stand.
+draw_instances(s: *SoftBodies) {
+    i = 0
+    while i < list.size(s.parts) {
+        q = list.get_raw(s.parts, i) as *SoftPart
+        core.model_set_instance_draw_count(q.still, s.standing)
+        q.still.visible = s.standing > 0
+        if s.standing > 0 {
+            core.model_recalculate_bounds(q.still)
+            if !q.added {
+                q.added = true
+                engine.add_model(s.engine as *Engine, q.still)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// --- the end ----------------------------------------------------------------
+
+// The set, its units and what draws them, freed.
+dispose(s: *SoftBodies) {
+    if s == null { return }
+    if s.physics != null { physics.physics_remove_step_hook(s.physics as *Physics, s as ptr) }
+    gone(s)
+}
+
+physics_gone(state: ptr) {
+    gone(state as *SoftBodies)
+}
+
+gone(s: *SoftBodies) {
+    e = s.engine as *Engine
+    engine.remove_behaviour(e, s.behaviour as *Behaviour)
+    heap.free(s.behaviour as *Behaviour)
+    slots_go(s)
+    while list.size(s.parts) > 0 {
+        q = list.get_raw(s.parts, list.size(s.parts) - 1) as *SoftPart
+        list.remove(s.parts, list.size(s.parts) - 1)
+        if q.added { engine.remove_model(e, q.still) }
+        core.model_free(q.still)
+        soft.unbind(q.bound as *Bound)
+        heap.free(q)
+    }
+    while list.size(s.units) > 0 {
+        u = list.get_raw(s.units, list.size(s.units) - 1) as *SoftBody
+        list.remove(s.units, list.size(s.units) - 1)
+        unit_gone(s, u)
+        heap.free(u)
+    }
+    cloth.destroy(s.pattern as *Cloth)
+    list.free(s.units)
+    list.free(s.parts)
+    list.free(s.slots)
+    free(s.solids)
+    free(s.order)
+    free(s.told)
+    free(s.cells)
+    heap.free(s)
+}
