@@ -22,7 +22,7 @@ import ae3d.platform
 exports (
     HostBuffer, DeviceBuffer, device, memory_type, device_local_megabytes, allocate, host_buffer, upload_buffer, mapped_buffer,
     host_buffer_free, device_buffer, buffer_of, upload, device_buffer_free,
-    VKImage, image, image_free, sampler, sampler_anisotropic, start, stop, command_pool, once_begin, once_end,
+    VKImage, image, image_free, image_retire, host_buffer_retire, frame_begun, retired, sampler, sampler_anisotropic, start, stop, command_pool, once_begin, once_end,
     batch_commands, batch_keep, batch_serial, flush, flush_wait, batches_sent, batches_done, waits,
     frame_commands, frame_slot, recording, pass_open, set_frame, set_recording, set_pass_open
 )
@@ -336,6 +336,93 @@ image_free(img: VKImage) {
     if img.memory != null { vk.vkFreeMemory(d, img.memory, null) }
 }
 
+// --- images and staging no frame will read again ---------------------------------------------------------------
+//
+// An image let go of while frames are in flight may still be sampled by
+// them. It was destroyed behind vkDeviceWaitIdle: a game changing a car or
+// putting a picture on its HUD drained the device inside the frame, up to
+// 215 ms on a busy one (#1759). It waits here instead, as a mesh's buffers
+// do (ae3d.vkmesh), and goes once IN_FLIGHT more frames have begun (the
+// start of a frame waits for the fence of the one IN_FLIGHT before it) and
+// the upload batches recorded by then have run.
+const IN_FLIGHT = 2                  // ae3d.vkframe's FRAMES
+
+struct RetiredImage {
+    image: ptr
+    view: ptr
+    sampler: ptr
+    memory: ptr
+    staging: ptr                   // *HostBuffer, a copy's source, instead of an image
+    after: long                    // destroyed once this many frames have begun
+    batch: int                     // and the upload batches to this serial have run
+}
+
+var g_retired: ptr = null          // list of *RetiredImage, oldest first
+var g_frames_begun: long = 0
+
+// An image, with its view, its memory and its sampler (null for a shared
+// one), destroyed once no frame in flight reads it. What bound it is told
+// before this: no frame begun from now on may name it.
+image_retire(img: VKImage, sampler: @keep ptr) {
+    if img.image == null && img.view == null && img.memory == null && sampler == null { return }
+    r = retired_new()
+    r.image = img.image
+    r.view = img.view
+    r.memory = img.memory
+    r.sampler = sampler
+}
+
+// A host buffer the frame being recorded copies from, freed once it has run.
+host_buffer_retire(b: @keep *HostBuffer) {
+    if b == null { return }
+    r = retired_new()
+    r.staging = b as ptr
+}
+
+retired_new() -> *RetiredImage {
+    if g_retired == null { g_retired = list.new() }
+    r = calloc(1, sizeof(RetiredImage)) as *RetiredImage
+    r.after = g_frames_begun + IN_FLIGHT
+    r.batch = batch_serial()
+    list.add_raw(g_retired, r as ptr)
+    return r
+}
+
+// How many wait to go: a test's.
+retired() -> int {
+    if g_retired == null { return 0 }
+    return list.size(g_retired)
+}
+
+// A frame has begun, its slot's fence waited for (ae3d.vkframe).
+frame_begun() {
+    g_frames_begun = g_frames_begun + 1
+    retired_collect(false)
+}
+
+// What no frame reads any more, destroyed; all of it with `all` (the device
+// idle).
+retired_collect(all: bool) {
+    count = retired()
+    kept = 0
+    i = 0
+    while i < count {
+        r = list.get_raw(g_retired, i) as *RetiredImage
+        if all || (r.after <= g_frames_begun && batches_done(r.batch)) {
+            if r.sampler != null { vk.vkDestroySampler(device(), r.sampler, null) }
+            image_free(VKImage { image: r.image, memory: r.memory, view: r.view })
+            host_buffer_free(r.staging as *HostBuffer)
+            free(r as ptr)
+        } else {
+            // Oldest first, so what is kept stays in order at the front.
+            list.set(g_retired, kept, r as ptr)
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    while retired() > kept { list.remove(g_retired, retired() - 1) }
+}
+
 // A sampler: `filter` both ways, `address` on every axis, `mipmap` between
 // levels, up to `max_lod`, biased by `bias`; null when it would not make.
 sampler(filter: int, address: int, mipmap: int, max_lod: float, bias: float) -> ptr {
@@ -392,9 +479,10 @@ start() -> bool {
     return true
 }
 
-// The pool gone, after everything recorded from it has run.
+// The pool gone, after everything recorded from it has run, the device idle.
 stop() {
     flush_wait()
+    retired_collect(true)
     if g_sent != null { list.free(g_sent) }
     g_sent = null
     if g_batch_kept != null { free(g_batch_kept) }
