@@ -823,6 +823,9 @@ core.model_share_mesh(part, level)                   // the change: no upload, n
 engine.mesh_free(e, held)                            // before the mesh is destroyed
 ```
 
+`engine.mesh_keep` may be called before `engine.run`: the mesh is sent as the
+renderer comes up. A handle is 0 only when nothing is held.
+
 It costs the mesh's memory and that of its structure for the rays. An instanced
 model, a morphed one and one with levels of its own
 (`core.model_add_instance_lod`) are still taken out and added again.
