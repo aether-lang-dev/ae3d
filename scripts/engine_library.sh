@@ -47,6 +47,22 @@ engine_library_stamp() {
 
 # Leaves the library and its build log in <dir>, and sets lib_from to
 # `built` or `cached`. Fails when it does not build; the log says why.
+# `ae build -v`'s own lines ([cmd], [cache], [toolchain]) kept out of the
+# build's log, each command in <dir>/build.steps with the second it began:
+# how the build's time divides between aetherc and the C compiler
+# (aether#4174).
+engine_library_steps() {   # engine_library_steps <dir>
+    : >"$1/build.steps"
+    steps_from=$SECONDS
+    while IFS= read -r step_line || [ -n "$step_line" ]; do
+        case "$step_line" in
+            "[cmd]"*) printf '%s %.110s\n' "$((SECONDS - steps_from))" "$step_line" >>"$1/build.steps" ;;
+            "[cache]"*|"[toolchain]"*) ;;
+            *) printf '%s\n' "$step_line" ;;
+        esac
+    done >"$1/build.log"
+}
+
 engine_library_package() {   # engine_library_package <dir> <file name>
     lib_cache=""
     lib_from=built
@@ -66,7 +82,8 @@ engine_library_package() {   # engine_library_package <dir> <file name>
             return 0
         fi
     fi
-    ae build $LIB_BUILD_ARGS -o "$1/$2" >"$1/build.log" 2>&1 || return 1
+    ae build $LIB_BUILD_ARGS -v -o "$1/$2" 2>&1 | engine_library_steps "$1"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
     if [ -n "$lib_cache" ]; then
         rm -rf "$lib_cache"
         mkdir -p "$lib_cache"
@@ -93,6 +110,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
             lib_work="$(mktemp -d)" || exit 1
             lib_started=$SECONDS
             if engine_library_package "$lib_work" "$lib_name"; then
+                if [ -f "$lib_work/build.steps" ]; then
+                    echo "each command and the second it began:"
+                    sed 's/^/  /' "$lib_work/build.steps"
+                fi
                 echo "libae3d $lib_from in $((SECONDS - lib_started)) s"
                 rm -rf "$lib_work"
             else
