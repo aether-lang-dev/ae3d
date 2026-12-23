@@ -785,6 +785,16 @@ emitters).
 - what was retired is gone frames later, from a ring and from a stream
   let go of.
 
+Textures go the same way (#1761): a texture let go, and the picture a HUD's
+page or glyph atlas replaces, wait for the frames in flight and the upload
+batch (`vkhost.image_retire`), not for the device. The HUD has a descriptor
+set for each frame slot, so naming a new picture waits for nothing either.
+In Paddock (2560x1440, 24 cars) the frame in which the followed driver
+changes went from a median of 92 and 104 ms to 47 and 55 ms, two runs of 9
+changes each way. `vkdevice.idle_waits()` counts the waits still made; a
+frame's own targets, the sky's tables and a canvas still make one on a
+resize or a rebuild. `test_texture_release` and `test_overlay` hold it.
+
 ## Loading: the OBJ parse cache
 
 A text parse of an OBJ is fast for text (#396); not doing it again is faster (#411). After a parse, `ae3d.loader` keeps what it made -- the vertices and indices as they will be drawn, each group's index range and material name, the model's material name and the mtllib lines -- in a file of its own under `build/cache/meshes/`, headed by the source's absolute path, size and modification time. The next load of an unchanged source reads that file, copies the geometry in one go, and parses only the MTLs (they are small), binding their materials by name as the parse would have.
