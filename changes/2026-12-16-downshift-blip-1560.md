@@ -1,4 +1,4 @@
-# A downshift's blip: held for a driver's time, heard over the step (#1560)
+### A downshift's blip: held for a driver's time, heard over the step (#1560)
 
 - `Drivetrain.blip_time` (s, 0 by default): a change down with `rev_match`
   keeps blipping at least that long while the drive is cut or the clutch

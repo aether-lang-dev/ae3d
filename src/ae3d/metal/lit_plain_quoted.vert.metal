@@ -710,7 +710,8 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     constant CameraBlock& ae_set1 [[buffer(1)]],
     constant WorldBlock& ae_set2 [[buffer(2)]],
     texture2d<float> field_map [[texture(0)]], sampler ae_smp_field_map [[sampler(0)]],
-    const device float4* skin_rows [[buffer(8)]]) {
+    const device float4* skin_rows [[buffer(8)]],
+    uint ae_instance_id [[instance_id]]) {
     ae_lit_plain_vertex_out ae_out;
     float3 inPosition = ae_in.inPosition;
     float2 inTexCoord = ae_in.inTexCoord;
@@ -790,6 +791,9 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     }
     float4x4 prev_model_matrix0 = draw.instanced != 0 ? (draw.prev_model * instanceModel) : draw.prev_model;
     float4x4 prev_model_matrix = prev_model_matrix0;
+    if (draw.instanced > 1) {
+        prev_model_matrix = ae3d_shaders_lit_prev_bone(float(int(ae_instance_id)), skin_rows, skin);
+    }
     if (draw.instanced != 0 && draw.points != 0) {
         prev_model_matrix = model_matrix;
     }
