@@ -28,7 +28,11 @@
 # instead (one copy of aephysics in the library, another in the suite), the
 # 17 suites that import aephysics compiled the whole engine again on every
 # runner: about 7 min each on a macOS leg (#1682).
-LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics --shared-runtime --with=fs,net,os,extern --lib src"
+# Its C compiled as four units at the same time (aether#4174): one compiler
+# over the one file kept one core, and was most of the build. Linux and macOS
+# only, where this library is built: MinGW's emulated thread-locals do not
+# assemble in units (Aether 0.1023).
+LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics --shared-runtime --with=fs,net,os,extern --lib src --units=4"
 engine_library_stamp() {
     if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
     {
