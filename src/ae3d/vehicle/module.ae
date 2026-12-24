@@ -73,7 +73,13 @@
 //
 // Rates. The chassis moves with the world's step; the wheels and the tyres'
 // lag run `sub_steps` times within it, the forces on the chassis their
-// mean. A race car wants the world at 400 Hz or more (engine.set_fixed_step)
+// mean. Within them each contact's velocity goes on as the chassis answers
+// the forces (Answer, #1800), to what the world's step will leave it at. A
+// tyre near standstill is a spring, its stiffness over its relaxation
+// length: against a chassis held at the speed the step began with, its
+// force came most of a step late, which feeds a spring, and a car standing
+// on its brakes shook itself from nothing to 0.33 rad/s of yaw at 120 Hz.
+// A race car wants the world at 400 Hz or more (engine.set_fixed_step)
 // and the wheels at four times that: a tyre's stiffness against a wheel's
 // inertia is the fastest thing in the car.
 //
@@ -303,6 +309,25 @@ struct Wheel {
     rise: float                      // m/s, the wheel centre's speed along the chassis's up (set_tyre_ride)
     fx_sum: float
     fy_sum: float
+    // A rigid wheel's strut through the step's sub-steps (strut_push): how
+    // far its wheel is below its full bump (m, under none or past its
+    // travel where the ground is), how fast the ground closes on the mount
+    // but for what the chassis has gained since (m/s), and the loads'
+    // and the rolling resistances' sums.
+    below: float
+    closing: float
+    // A riding wheel's (ride_push): its mount's speed along the chassis's up
+    // now and as the step began (m/s), how far it has gone in the step (m),
+    // and its strut's push now and their sum.
+    mount_at: Vec3                   // world, as the step began
+    mount_speed: float
+    mount_first: float
+    went: float
+    strut_now: float
+    strut_sum: float
+    load_sum: float
+    roll_share: float                // of its load, along the heading: against the way it rolls
+    roll_sum: float
     // The body it stands on (#1692), its kind, and for a dynamic one how
     // fast it gives, along and across, for each newton second the tyre
     // pushes it with (0 for any other); and what the step pushes it with,
@@ -314,6 +339,19 @@ struct Wheel {
     pressed: Vec3
     pressed_side: Vec3
     pressed_side_at: Vec3
+}
+
+// What the step puts on the chassis besides the tyres' slip forces, and
+// how it answers (#1800): the sum of the forces (N, its weight with them)
+// and of their torques about its centre of mass (N m), held through the
+// step as the world's step holds them, and what it gives to each.
+struct Answer {
+    centre: Vec3
+    up: Vec3                         // the chassis's
+    inv_mass: float
+    inv_inertia: Matrix3
+    force: Vec3
+    torque: Vec3
 }
 
 struct Vehicle {
@@ -1459,6 +1497,14 @@ gives(body: BodyId, at: Vec3, dir: Vec3) -> float {
     return dynamics.body_get_inverse_mass(body) + math.dot(arm, math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(body), arm))
 }
 
+// `force` at `at` onto the chassis through the world's step, and into its
+// answer within the step.
+push(v: *Vehicle, a: *Answer, force: Vec3, at: Vec3) {
+    dynamics.body_apply_force(v.body, force, at, true)
+    a.force = math.add(a.force, force)
+    a.torque = math.add(a.torque, math.cross(math.sub(at, a.centre), force))
+}
+
 // One step of the world's `dt`: the struts, the aero and the tyres' mean
 // forces over the sub-steps onto the chassis, and the tyres' own onto the
 // loose bodies they stand on. Called before the world steps.
@@ -1551,7 +1597,10 @@ step_own(v: *Vehicle, dt: float) {
         k = k + 1
     }
 
-    // The loads: spring, damper, bump stop and the axle's anti-roll bar.
+    // What each rigid wheel's strut starts the sub-steps from: its length
+    // now and how fast it closes, which is the change since the last step
+    // (the road's rise in it) where the strut was within its travel at both,
+    // and the mount's own speed onto the ground where it met an end of it.
     loads = (v.loads as float[])[0..WHEELS]
     struts = v.struts
     k = 0
@@ -1559,43 +1608,34 @@ step_own(v: *Vehicle, dt: float) {
         c = spec_corner(s, k)
         w = wheel_of(v, k)
         w.reading.deflection = 0.0
-        if riding_at(v, k, c) {
-            k = k + 1
-            continue
-        }
-        if !w.reading.contact {
+        if !riding_at(v, k, c) {
             loads[k] = 0.0
+            struts[k] = 0.0
+            w.below = lengths[k]
+            w.closing = 0.0
+            if w.reading.contact {
+                w.below = grounds[k] - wheel_radius(v, k)
+                w.closing = (w.last_length - lengths[k]) / dt
+                if w.last_length <= 0.0 || w.last_length >= c.travel || w.below <= 0.0 || w.below >= c.travel {
+                    w.closing = math.dot(ground_velocity(w, w.reading.point), up) - mounts[k]
+                }
+            }
             w.last_length = lengths[k]
-            k = k + 1
-            continue
         }
-        squeeze = c.travel - lengths[k]
-        f = c.preload + c.spring * squeeze
-        // The strut's speed, compression positive.
-        rate = (w.last_length - lengths[k]) / dt
-        if rate >= 0.0 {
-            f = f + damp(rate, c.bump, c.bump_fast, c.knee)
-        } else {
-            f = f - damp(0.0 - rate, c.rebound, c.rebound_fast, c.knee)
-        }
-        if lengths[k] < c.bump_gap {
-            into = c.bump_gap - lengths[k]
-            f = f + c.bump_stop * into * into
-        }
-        partner = k ^ 1
-        bar = s.anti_roll_front
-        if k >= 2 { bar = s.anti_roll_rear }
-        f = f + bar * (lengths[partner] - lengths[k])
-        if f < 0.0 { f = 0.0 }
-        loads[k] = f
-        struts[k] = f
-        w.last_length = lengths[k]
         k = k + 1
     }
-    ride(v, xf, grounds, mounts, up, dt)
+    steps = s.sub_steps
+    if ride_start(v, xf, grounds, mounts, up, dt) { steps = ride_steps(v, xf, dt) }
 
     // Aero, at the air's speed along the car and the ride height, each
     // share kept in the air it moves through.
+    weight = math.mul_sv(dynamics.body_get_mass(body) * dynamics.body_get_gravity_scale(body), physics_world.get_gravity(v.world))
+    answer = Answer { centre: centre, up: up, inv_mass: 0.0, inv_inertia: math.mat3_zero(), force: weight, torque: math.vec3_zero() }
+    // A chassis a game holds or carries (kinematic) answers nothing.
+    if dynamics.body_get_type(body) == dynamics.BODY_DYNAMIC {
+        answer.inv_mass = dynamics.body_get_inverse_mass(body)
+        answer.inv_inertia = dynamics.body_get_world_inverse_rotational_inertia(body)
+    }
     a = &s.aero
     q_dyn = 0.5 * AIR_DENSITY * air_speed * air_speed
     front_ride = (lengths[0] + lengths[1]) * 0.5
@@ -1610,21 +1650,25 @@ step_own(v: *Vehicle, dt: float) {
     v.drag_now = drag_force
     front_axle = math.transform_point(xf, mid_mount(s, 0, 1))
     rear_axle = math.transform_point(xf, mid_mount(s, 2, 3))
-    dynamics.body_apply_force(body, math.mul_sv(0.0 - front_down, up), front_axle, true)
-    dynamics.body_apply_force(body, math.mul_sv(0.0 - rear_down, up), rear_axle, true)
+    push(v, &answer, math.mul_sv(0.0 - front_down, up), front_axle)
+    push(v, &answer, math.mul_sv(0.0 - rear_down, up), rear_axle)
     if air_speed != 0.0 {
         drag_dir = ahead
         if air_speed > 0.0 { drag_dir = math.neg(ahead) }
         drag_at = math.add(centre, math.mul_sv(a.drag_height, up))
-        dynamics.body_apply_force(body, math.mul_sv(drag_force, drag_dir), drag_at, true)
+        push(v, &answer, math.mul_sv(drag_force, drag_dir), drag_at)
     }
 
-    // Each wheel's contact frame and the contact's velocity there.
+    // Each wheel's contact frame and the contact's velocity there, and what
+    // rolls against it: a share of its load.
     k = 0
     while k < WHEELS {
         w = wheel_of(v, k)
         w.fx_sum = 0.0
         w.fy_sum = 0.0
+        w.load_sum = 0.0
+        w.roll_sum = 0.0
+        w.roll_share = 0.0
         if w.reading.contact {
             n = w.reading.normal
             steer_q_heading = turn_about(ahead, up, w.reading.steer)
@@ -1648,23 +1692,30 @@ step_own(v: *Vehicle, dt: float) {
             w.vy = 0.0
         }
         w.reading.load = loads[k]
+        w.strut_sum = 0.0
+        if w.reading.contact {
+            share = tyre.rolling_share(&spec_corner(s, k).tyre, &w.state) + surface_drag(v, w.reading.material)
+            if w.vx > 0.05 { w.roll_share = 0.0 - share }
+            if w.vx < 0.0 - 0.05 { w.roll_share = share }
+        }
         k = k + 1
     }
 
     // The wheels and the drivetrain, sub-stepped.
-    h = dt / (s.sub_steps as float)
+    h = dt / (steps as float)
     sub = 0
     heard = 0.0
-    while sub < s.sub_steps {
-        wheels_substep(v, h)
+    while sub < steps {
+        wheels_substep(v, &answer, sub, h)
         heard = heard + load_now(v)
         if v.blip_left > 0.0 { v.blip_left = v.blip_left - h }
         sub = sub + 1
     }
-    v.heard = heard / (s.sub_steps as float)
+    v.heard = heard / (steps as float)
+    ride_end(v, dt, steps)
 
-    // The mean tyre forces, the struts' loads and the rolling resistance onto
-    // the chassis.
+    // The struts', the tyres' and the rolling resistance's means onto the
+    // chassis.
     k = 0
     while k < WHEELS {
         c = spec_corner(s, k)
@@ -1673,24 +1724,21 @@ step_own(v: *Vehicle, dt: float) {
         // the ground or not (the wheel's own motion takes the other end).
         if riding_at(v, k, c) { dynamics.body_apply_force(body, math.mul_sv(struts[k], up), w.reading.point, true) }
         if w.reading.contact {
-            fx = w.fx_sum / (s.sub_steps as float)
-            fy = w.fy_sum / (s.sub_steps as float)
+            fx = w.fx_sum / (steps as float)
+            fy = w.fy_sum / (steps as float)
             w.reading.fx = fx
             w.reading.fy = fy
             p = w.reading.point
-            along = fx
-            if !riding_at(v, k, c) { dynamics.body_apply_force(body, math.mul_sv(loads[k], up), p, true) }
-            dynamics.body_apply_force(body, math.mul_sv(fx, w.forward), p, true)
+            along = fx + w.roll_sum / (steps as float)
+            if !riding_at(v, k, c) {
+                loads[k] = w.load_sum / (steps as float)
+                struts[k] = loads[k]
+                w.reading.load = loads[k]
+                dynamics.body_apply_force(body, math.mul_sv(loads[k], up), p, true)
+            }
+            dynamics.body_apply_force(body, math.mul_sv(along, w.forward), p, true)
             roll_point = math.add(p, math.mul_sv(c.roll_centre, up))
             dynamics.body_apply_force(body, math.mul_sv(fy, w.side), roll_point, true)
-            rolling = (tyre.rolling_share(&c.tyre, &w.state) + surface_drag(v, w.reading.material)) * loads[k]
-            if w.vx > 0.05 {
-                dynamics.body_apply_force(body, math.mul_sv(0.0 - rolling, w.forward), p, true)
-                along = along - rolling
-            } else if w.vx < 0.0 - 0.05 {
-                dynamics.body_apply_force(body, math.mul_sv(rolling, w.forward), p, true)
-                along = along + rolling
-            }
             // And the ground's share of it, kept for press_ground.
             w.pressed = math.neg(math.add(math.mul_sv(loads[k], up), math.mul_sv(along, w.forward)))
             w.pressed_side = math.mul_sv(0.0 - fy, w.side)
@@ -1727,58 +1775,52 @@ step_own(v: *Vehicle, dt: float) {
     cool(v, air_speed, dt)
 }
 
-// The riding wheels (set_tyre_ride) over a step of `dt`, sub-stepped: each
-// a mass on its strut's line, pushed by the strut (spring, damper, bump
-// stop and anti-roll bar, from the chassis) and by its tyre (a spring and a
-// damper on its squeeze, from the road, never pulling). The road is met
-// where each wheel will be at each sub-step (road_rows): its mount carried
-// on at its own velocity through the step, a ray down from there, so the
-// road's rise under it is the change between two sub-steps' grounds less
-// the mount's own (`mounts`, its speed along the up). The sub-steps are as
+// The riding wheels (set_tyre_ride), each a mass on its strut's line, pushed
+// by the strut (spring, damper, bump stop and anti-roll bar, from the
+// chassis) and by its tyre (a spring and a damper on its squeeze, from the
+// road, never pulling), moved with the rest of the car in its sub-steps
+// (wheels_substep). The road is met where each wheel will be at each
+// sub-step (road_rows): its mount carried on at its own velocity through the
+// step, a ray down from there, so the road's rise under it is the change
+// between two sub-steps' grounds less the mount's own. The sub-steps are as
 // many as ride_steps asks. `grounds`: each ray's ground below its mount at
-// the step's start. Each wheel weighs its mass under GRAVITY along `up`'s
-// share of the vertical. Integrated semi-implicitly (the speed, then the
-// place by it), the strut's ends held to its travel: met, the wheel goes on
-// with the chassis. Their means are the tyres' loads and the struts'
-// pushes; the strut's length, the wheel's speed and its squeeze are kept.
+// the step's start; `mounts`: each mount's speed along the up then. Each
+// wheel weighs its mass under GRAVITY along `up`'s share of the vertical.
+// Integrated semi-implicitly (the speed, then the place by it), the strut's
+// ends held to its travel: met, the wheel goes on with the chassis. Their
+// means are the tyres' loads and the struts' pushes; the strut's length, the
+// wheel's speed and its squeeze are kept.
 //
-// The chassis answers the struts within the step (#1310): the world steps
-// it once, by the struts' mean push, but each mount here moves as that
-// rigid body moves under the change in the struts' pushes since the step
-// began (its mass and its inertia about its centre). Held at its speed as
-// the step began, a mount's motion met the wheel a step late, 140 degrees
-// of a 23 Hz hop at 1/60 s, and the strut's damper fed the hop rather than
-// taking it: at rest a front tyre's load swung 550 to 2,260 N, growing.
-// The part of the chassis's motion the struts' pushes as the step began and
-// every other force make is the world's, a step late, as before: the
-// chassis's own modes, under 3 Hz.
-ride(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt: float) {
+// The chassis answers within the step (#1310, #1800), to every force on it:
+// the struts, the tyres, its weight and the air. Held at its speed as the
+// step began, a mount's motion met the wheel a step late, 140 degrees of a
+// 23 Hz hop at 1/60 s, and the strut's damper fed the hop rather than taking
+// it: at rest a front tyre's load swung 550 to 2,260 N, growing. Answering
+// only the change in the struts' pushes, the chassis's own roll was still a
+// step late, and spec_formula's rocked at 0.32 rad/s standing at 60 Hz.
+//
+// ride_start: what each starts the step from; whether any wheel rides.
+ride_start(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt: float) -> bool {
     s = v.spec
-    weigh = GRAVITY * up.y
-    n = ride_steps(v, xf, dt)
-    h = dt / (n as float)
+    any = false
     rows = v.road_rows
-    // The chassis's answer: its speed and spin gained since the step
-    // began, from the struts' pushes past their first; each mount's place
-    // gained by it; and the arms from its centre of mass.
-    inv_mass = 0.0
-    mass = dynamics.body_get_mass(v.body)
-    if mass > 0.0 { inv_mass = 1.0 / mass }
-    inv_inertia = dynamics.body_get_world_inverse_rotational_inertia(v.body)
-    centre = dynamics.body_get_world_center(v.body)
-    gained_v = math.vec3(0.0, 0.0, 0.0)
-    gained_w = math.vec3(0.0, 0.0, 0.0)
-    firsts = [0.0, 0.0, 0.0, 0.0]
-    moved = [0.0, 0.0, 0.0, 0.0]
-    nows = [0.0, 0.0, 0.0, 0.0]
+    n = 0
     ahead = math.rotate_vector(xf.q, math.vec3(0.0, 0.0, 0.0 - 1.0))
     k = 0
     while k < WHEELS {
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
+            if !any { n = ride_steps(v, xf, dt) }
+            any = true
+            w = wheel_of(v, k)
+            w.mount_first = mounts[k]
+            w.mount_speed = mounts[k]
+            w.went = 0.0
+            h = dt / (n as float)
             origin = math.transform_point(xf, c.mount)
             // Past the ground, which may be moving too.
-            speed = math.sub(dynamics.body_get_world_point_velocity(v.body, origin), ground_velocity(wheel_of(v, k), origin))
+            w.mount_at = origin
+            speed = math.sub(dynamics.body_get_world_point_velocity(v.body, origin), ground_velocity(w, origin))
             rows[k * (RIDE_MOST + 1)] = grounds[k]
             i = 1
             while i <= n {
@@ -1788,133 +1830,77 @@ ride(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt
         }
         k = k + 1
     }
+    return any
+}
+
+// Riding wheel k's strut's push and its tyre's load (N) at sub-step `i` of
+// `h`, from where it is over the road met there: the rays are from the mount
+// carried on at its first speed, which has gone `went` since.
+ride_push(v: *Vehicle, k: int, i: int, h: float) -> (float, float) {
+    c = spec_corner(v.spec, k)
+    w = wheel_of(v, k)
+    length = (v.lengths as float[])[0..WHEELS][k]
+    // The strut's speed, compression positive: the wheel rising faster than
+    // its mount.
+    f = strut_force(v, k, w.rise - w.mount_speed)
+    // The tyre: the wheel's centre over the road, and the road's rise
+    // through the sub-step (none off its end).
+    reach = c.travel + c.radius
+    here = v.road_rows[k * (RIDE_MOST + 1) + i]
+    next = v.road_rows[k * (RIDE_MOST + 1) + i + 1]
+    road = 0.0
+    if here <= reach && next <= reach { road = w.mount_first - (next - here) / h }
+    squeeze = c.radius - (here + w.went - (i as float) * h * w.mount_first - length)
+    if squeeze <= 0.0 { return f, 0.0 }
+    bear = c.tyre_stiffness * squeeze + c.tyre_damping * (road - w.rise)
+    if bear < 0.0 { bear = 0.0 }
+    return f, bear
+}
+
+// Riding wheel k moved over a sub-step of `h` by its strut's push and its
+// tyre's load `bear`, its mount having gained `gained` m/s along `up`.
+ride_move(v: *Vehicle, k: int, bear: float, gained: float, up: Vec3, h: float) {
+    c = spec_corner(v.spec, k)
+    w = wheel_of(v, k)
+    lengths = (v.lengths as float[])[0..WHEELS]
+    w.mount_speed = w.mount_speed + gained
+    w.rise = w.rise + h * ((bear - w.strut_now) / c.unsprung - GRAVITY * up.y)
+    length = lengths[k] + h * (w.mount_speed - w.rise)
+    if length < 0.0 {
+        length = 0.0
+        w.rise = w.mount_speed
+    } else if length > c.travel {
+        length = c.travel
+        w.rise = w.mount_speed
+    }
+    lengths[k] = length
+    w.went = w.went + h * w.mount_speed
+}
+
+// The riding wheels' step ended after `n` sub-steps: their means, and what
+// is kept of each. The world moves the chassis the whole step at the speed
+// it ends with, so each strut is as much longer as its mount goes further
+// than it went here, and the wheel is where its own motion left it.
+ride_end(v: *Vehicle, dt: float, n: int) {
+    s = v.spec
     lengths = (v.lengths as float[])[0..WHEELS]
     loads = (v.loads as float[])[0..WHEELS]
-    struts = v.struts
-    pushes = [0.0, 0.0, 0.0, 0.0]
-    bears = [0.0, 0.0, 0.0, 0.0]
-    k = 0
-    while k < WHEELS {
-        if riding_at(v, k, spec_corner(s, k)) {
-            loads[k] = 0.0
-            struts[k] = 0.0
-        }
-        k = k + 1
-    }
-    i = 0
-    while i < n {
-        // Each mount's speed along the up now, the chassis's answer in.
-        k = 0
-        while k < WHEELS {
-            nows[k] = mounts[k]
-            c = spec_corner(s, k)
-            if riding_at(v, k, c) && inv_mass > 0.0 {
-                arm = math.sub(math.transform_point(xf, c.mount), centre)
-                nows[k] = mounts[k] + math.dot(math.add(gained_v, math.cross(gained_w, arm)), up)
-            }
-            k = k + 1
-        }
-        // The forces on each, from where all four are.
-        k = 0
-        while k < WHEELS {
-            c = spec_corner(s, k)
-            if !riding_at(v, k, c) {
-                k = k + 1
-                continue
-            }
-            w = wheel_of(v, k)
-            length = lengths[k]
-            f = c.preload + c.spring * (c.travel - length)
-            // The strut's speed, compression positive: the wheel rising
-            // faster than its mount.
-            rate = w.rise - nows[k]
-            if rate >= 0.0 {
-                f = f + damp(rate, c.bump, c.bump_fast, c.knee)
-            } else {
-                f = f - damp(0.0 - rate, c.rebound, c.rebound_fast, c.knee)
-            }
-            if length < c.bump_gap {
-                into = c.bump_gap - length
-                f = f + c.bump_stop * into * into
-            }
-            bar = s.anti_roll_front
-            if k >= 2 { bar = s.anti_roll_rear }
-            f = f + bar * (lengths[k ^ 1] - length)
-            if f < 0.0 { f = 0.0 }
-            pushes[k] = f
-            if i == 0 { firsts[k] = f }
-            // The tyre: the wheel's centre over the road met there (the
-            // rays from the mount carried on at its first speed, the mount
-            // `moved` off that since), and the road's rise through the
-            // sub-step (none off its end).
-            reach = c.travel + c.radius
-            here = rows[k * (RIDE_MOST + 1) + i]
-            next = rows[k * (RIDE_MOST + 1) + i + 1]
-            road = 0.0
-            if here <= reach && next <= reach { road = mounts[k] - (next - here) / h }
-            squeeze = c.radius - (here + moved[k] - length)
-            bear = 0.0
-            if squeeze > 0.0 {
-                bear = c.tyre_stiffness * squeeze + c.tyre_damping * (road - w.rise)
-                if bear < 0.0 { bear = 0.0 }
-            }
-            bears[k] = bear
-            k = k + 1
-        }
-        // Each wheel moved by them.
-        k = 0
-        while k < WHEELS {
-            c = spec_corner(s, k)
-            if !riding_at(v, k, c) {
-                k = k + 1
-                continue
-            }
-            w = wheel_of(v, k)
-            w.rise = w.rise + h * ((bears[k] - pushes[k]) / c.unsprung - weigh)
-            length = lengths[k] + h * (nows[k] - w.rise)
-            if length < 0.0 {
-                length = 0.0
-                w.rise = nows[k]
-            } else if length > c.travel {
-                length = c.travel
-                w.rise = nows[k]
-            }
-            lengths[k] = length
-            moved[k] = moved[k] + h * (nows[k] - mounts[k])
-            loads[k] = loads[k] + bears[k]
-            struts[k] = struts[k] + pushes[k]
-            k = k + 1
-        }
-        // The chassis gains by the struts' pushes past their first, each
-        // at the point the step pushes it at.
-        if inv_mass > 0.0 {
-            k = 0
-            while k < WHEELS {
-                c = spec_corner(s, k)
-                if riding_at(v, k, c) {
-                    more = math.mul_sv(h * (pushes[k] - firsts[k]), up)
-                    gained_v = math.add(gained_v, math.mul_sv(inv_mass, more))
-                    arm = math.sub(wheel_of(v, k).reading.point, centre)
-                    gained_w = math.add(gained_w, math.mul_mv(inv_inertia, math.cross(arm, more)))
-                }
-                k = k + 1
-            }
-        }
-        i = i + 1
-    }
     k = 0
     while k < WHEELS {
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
             w = wheel_of(v, k)
-            loads[k] = loads[k] / (n as float)
-            struts[k] = struts[k] / (n as float)
-            w.last_length = lengths[k]
-            w.reading.length = lengths[k]
-            squeeze = c.radius - (rows[k * (RIDE_MOST + 1) + n] + moved[k] - lengths[k])
+            loads[k] = w.load_sum / (n as float)
+            v.struts[k] = w.strut_sum / (n as float)
+            squeeze = c.radius - (v.road_rows[k * (RIDE_MOST + 1) + n] + w.went - dt * w.mount_first - lengths[k])
             if squeeze < 0.0 { squeeze = 0.0 }
             w.reading.deflection = squeeze
-            w.reading.contact = loads[k] > 0.0
+            w.reading.load = loads[k]
+            lengths[k] = clamp(lengths[k] + dt * w.mount_speed - w.went, 0.0, c.travel)
+            w.last_length = lengths[k]
+            w.reading.length = lengths[k]
+            w.reading.contact = w.reading.contact && loads[k] > 0.0
+            if !w.reading.contact { tyre.reset(&w.state) }
         }
         k = k + 1
     }
@@ -2042,12 +2028,73 @@ turn_about(heading: Vec3, axis: Vec3, angle: float) -> Vec3 {
                     math.mul_sv(math.dot(axis, heading) * (1.0 - c), axis))
 }
 
-// One sub-step of `h`: the tyres' forces from their slips, the wheels' and
-// the engine's spin under them and the drivetrain's couplings, the slips
-// relaxed toward the new spin.
-wheels_substep(v: *Vehicle, h: float) {
+// N a strut pushes its corner up with, closing at `rate` m/s (compression
+// positive) at the length it has now: its spring, damper, bump stop and the
+// axle's anti-roll bar, never pulling.
+strut_force(v: *Vehicle, k: int, rate: float) -> float {
     s = v.spec
+    c = spec_corner(s, k)
+    lengths = (v.lengths as float[])[0..WHEELS]
+    length = lengths[k]
+    f = c.preload + c.spring * (c.travel - length)
+    if rate >= 0.0 {
+        f = f + damp(rate, c.bump, c.bump_fast, c.knee)
+    } else {
+        f = f - damp(0.0 - rate, c.rebound, c.rebound_fast, c.knee)
+    }
+    if length < c.bump_gap {
+        into = c.bump_gap - length
+        f = f + c.bump_stop * into * into
+    }
+    bar = s.anti_roll_front
+    if k >= 2 { bar = s.anti_roll_rear }
+    f = f + bar * (lengths[k ^ 1] - length)
+    if f < 0.0 { return 0.0 }
+    return f
+}
+
+// A rigid wheel's, from where it is in the step. At its full bump it no
+// longer moves, so its damper gives nothing; past its full droop the wheel
+// is off the ground.
+strut_push(v: *Vehicle, k: int) -> float {
+    w = wheel_of(v, k)
+    if w.below > spec_corner(v.spec, k).travel { return 0.0 }
+    if w.below <= 0.0 { return strut_force(v, k, 0.0) }
+    return strut_force(v, k, w.closing)
+}
+
+// One sub-step of `h`, the `i`th: the struts' forces, the tyres' from their
+// slips, the wheels' and the engine's spin under them and the drivetrain's
+// couplings, the slips relaxed toward the new spin and the speed the chassis
+// has by then under them and the rest of the step's forces (`a`).
+wheels_substep(v: *Vehicle, a: *Answer, i: int, h: float) {
+    s = v.spec
+    force = a.force
+    torque = a.torque
     d = &s.drive
+    // The struts from where they are, and their loads onto the tyres.
+    lengths = (v.lengths as float[])[0..WHEELS]
+    k = 0
+    while k < WHEELS {
+        w = wheel_of(v, k)
+        rides = riding_at(v, k, spec_corner(s, k))
+        if w.reading.contact || rides {
+            lift = 0.0
+            if rides {
+                lift, bear = ride_push(v, k, i, h)
+                w.reading.load = bear
+                w.strut_now = lift
+                w.strut_sum = w.strut_sum + lift
+            } else {
+                lift = strut_push(v, k)
+                w.reading.load = lift
+            }
+            w.load_sum = w.load_sum + w.reading.load
+            force = math.add(force, math.mul_sv(lift, a.up))
+            torque = math.add(torque, math.mul_sv(lift, math.cross(math.sub(w.reading.point, a.centre), a.up)))
+        }
+        k = k + 1
+    }
     // The tyre forces now, and their torque on each wheel.
     k = 0
     while k < WHEELS {
@@ -2060,6 +2107,13 @@ wheels_substep(v: *Vehicle, h: float) {
             f = tyre.force(&c.tyre, &w.state, w.reading.load, grip, slip_x, w.vy)
             w.fx_sum = w.fx_sum + f.fx
             w.fy_sum = w.fy_sum + f.fy
+            rolling = w.roll_share * w.reading.load
+            w.roll_sum = w.roll_sum + rolling
+            along = math.mul_sv(f.fx + rolling, w.forward)
+            across = math.mul_sv(f.fy, w.side)
+            arm = math.sub(w.reading.point, a.centre)
+            force = math.add(force, math.add(along, across))
+            torque = math.add(torque, math.add(math.cross(arm, along), math.cross(math.add(arm, math.mul_sv(c.roll_centre, a.up)), across)))
             // A loose body under it is pushed the other way, and its slip
             // falls as it goes: a light one held at its first speed through
             // the step was thrown past the tread's, and back the next.
@@ -2073,6 +2127,29 @@ wheels_substep(v: *Vehicle, h: float) {
                               w.vx, s.air, s.track, h)
         } else {
             tyre.heat(&c.tyre, &w.state, 0.0, w.vx, s.air, h)
+        }
+        k = k + 1
+    }
+    // The chassis answers, and each contact goes on with it.
+    gained_v = math.mul_sv(a.inv_mass * h, force)
+    gained_w = math.mul_sv(h, math.mul_mv(a.inv_inertia, torque))
+    k = 0
+    while k < WHEELS {
+        w = wheel_of(v, k)
+        c = spec_corner(s, k)
+        if riding_at(v, k, c) {
+            gained = math.add(gained_v, math.cross(gained_w, math.sub(w.mount_at, a.centre)))
+            ride_move(v, k, w.reading.load, math.dot(gained, a.up), a.up, h)
+        }
+        if w.reading.contact {
+            gained = math.add(gained_v, math.cross(gained_w, math.sub(w.reading.point, a.centre)))
+            w.vx = w.vx + math.dot(gained, w.forward)
+            w.vy = w.vy + math.dot(gained, w.side)
+            if !riding_at(v, k, c) {
+                w.closing = w.closing - math.dot(gained, a.up)
+                w.below = w.below - h * w.closing
+                lengths[k] = clamp(w.below, 0.0, c.travel)
+            }
         }
         k = k + 1
     }
