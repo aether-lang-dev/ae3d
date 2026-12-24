@@ -45,7 +45,7 @@ import ae3d.metrics
 exports (
     Kind, Item, kind_read, kind_free, kind_error, kind_mass, kind_two_handed, kind_sockets,
     item_new, item_free, carry, hold, draw, sheathe, swing, swing_at, swing_over, swinging, swing_rate, hold_inertia_ratio, strike_at,
-    aim, aim_off, aiming, front_of, ready, readied, READY_AIM, READY_HIGH, READY_LOW, sight_line, butt_point,
+    aim, aim_off, aiming, work, work_off, working, work_point, work_way, work_short, front_of, ready, readied, READY_AIM, READY_HIGH, READY_LOW, sight_line, butt_point,
     held, carried, phase_of, holder_of, main_hand, object_of, grip_point, off_grip_point, edge_points, handle_axis, HandleSegment, handle_segment, EdgeSegment, edge_segment,
     hits, hit_object, hit_ragdoll, hit_point, hit_kind, hit_bone, hit_velocity, hit_depth, hit_item, HIT_BODY, HIT_STATIC, HIT_OBJECT, HIT_ITEM, swing_stop, swing_ready, sweep_seconds, sweeps,
     PHASE_FREE, PHASE_CARRIED, PHASE_DRAWING, PHASE_HELD, PHASE_SHEATHING,
@@ -183,6 +183,9 @@ struct Kind {
     hold_take: string              // the take whose first frame its main arm is held in between swings (`hold`), or null
     swings: ptr                    // list of *SwingKind
     aim: ptr                       // *SocketKind where it is held aimed (`aim`), or null
+    works: bool                    // a working end (`work`): what items.work puts on its work
+    work_end: Vec3                 // that end, the item's frame (a socket's face, a drill's tip)
+    work_way: Vec3                 // and the way it works along, out of the item
     shouldered: bool               // a butt and a sight (`butt`, `sight`): aimed from the shoulder
     sighted: bool                  // a sight (`sight`); with no butt, aimed held out before the eye (held_out_frame)
     butted: bool                   // a butt (`butt`)
@@ -267,6 +270,21 @@ struct Item {
     ready_rate: float
     aim_sight: Vec3                // shouldered: its sight point on the aim joint, aimed (the rig's units)
     aim_eye: Vec3                  // held out: where the eye is on its sight line, on the aim joint (the rig's units)
+    working: bool                  // put to its work (work): its working end on it, both hands bringing it there
+    leaving: bool                  // let go of its work, the hands still easing off it
+    job_at: Vec3                   // the work's point and the way the tool works along there, the world's
+    job_way: Vec3
+    job_roll: float                // radians the tool is turned about that way from as it is held before the body
+    tool_natural: Quat             // the tool as held before the body, the rig's space at rest (tool_goal)
+    tool_known: bool               // its place at work read since it was put to it
+    goal_at: Vec3                  // where its work has it (its origin, the world's), and its turn there
+    goal_turn: Quat
+    tool_at: Vec3                  // and where the hands bring it this step: there, or on its way there from its last work
+    tool_turn: Quat
+    part_at: Vec3                  // what is left of that way, begun `part_t` seconds ago of `part_time`
+    part_turn: Quat
+    part_t: float
+    part_time: float
     lowering: bool                 // held out and its aim let go: the main hand still easing off its aim frame
     aim_front: Vec3                // aimed: its front on the aim joint (the way its sight line goes)
     out_at: Vec3                   // held out: its frame aimed on the aim joint (held_out_frame), what a ready is taken from
@@ -311,10 +329,10 @@ kind_mass(k: *Kind) -> float { return k.mass }
 kind_two_handed(k: *Kind) -> bool { return k.off && !k.off_aimed }
 
 // Its second hand on its grip now: always for a two-handed kind, only aimed
-// for one whose second grip is `aimed`.
+// or at its work for one whose second grip is `aimed`.
 off_held(it: *Item) -> bool {
     k = it.kind as *Kind
-    return k.off && (!k.off_aimed || it.aiming)
+    return k.off && (!k.off_aimed || it.aiming || it.working)
 }
 kind_sockets(k: *Kind) -> int { return list.size(k.sockets) }
 
@@ -376,6 +394,12 @@ kind_read(path: string) -> *Kind {
                 good = socket_line(k)
             } else if string.equals(word, "aim") == 1 {
                 good = aim_line(k)
+            } else if string.equals(word, "work") == 1 {
+                // work <point> <way>: its working end, and the way out of it.
+                k.work_end = next_vec3()
+                k.work_way = next_vec3()
+                k.works = true
+                if core.v3_len(k.work_way) < 0.000001 { good = fail("a working end's way is a way, not zero") }
             } else if string.equals(word, "butt") == 1 {
                 k.butt = next_vec3()
                 k.butted = true
@@ -698,6 +722,8 @@ hold(it: *Item, a: *Animator, side: int) -> bool {
     it.turn = it.hand_turn
     it.line_known = false
     it.lowering = false
+    it.working = false
+    it.leaving = false
     it.phase = PHASE_HELD
     grip_hands(it, 0.0)
     return true
@@ -724,6 +750,8 @@ sheathe(it: *Item) -> bool {
     if it.phase != PHASE_HELD || it.socket < 0 { return false }
     lower(it)
     it.lowering = false
+    it.working = false
+    it.leaving = false
     it.phase = PHASE_SHEATHING
     it.t = 0.0
     it.switched = false
@@ -764,6 +792,7 @@ swing_over(it: *Item, which: int, rate: float) -> bool {
     animator.layer_weight(a, it.swing_layer, 1.0, SWING_IN)
     clear_hits(it)
     it.edge_known = false
+    work_off(it)
     return true
 }
 
@@ -809,6 +838,7 @@ swing_ready(it: *Item, which: int, rate: float) -> int {
     it.swing_returns = false
     clear_hits(it)
     it.edge_known = false
+    work_off(it)
     return it.swing_state
 }
 
@@ -841,10 +871,10 @@ strike_at(it: *Item) -> float { return it.strike }
 // points at the point (animator.aim_at on that line, after the feet), and
 // both hands put on their grips (the main hand's no longer carrying it).
 // Called again to follow a moving point. False unless it is held, not
-// swinging, and its kind has an aim.
+// swinging nor at its work, and its kind has an aim.
 aim(it: *Item, point: Vec3, weight: float) -> bool {
     k = it.kind as *Kind
-    if it.phase != PHASE_HELD || k.aim == null || it.animator == null || swinging(it) { return false }
+    if it.phase != PHASE_HELD || k.aim == null || it.animator == null || swinging(it) || at_work(it) { return false }
     a = it.animator as *Animator
     unit = unit_of(animator.rig(a))
     if !it.aiming {
@@ -944,7 +974,7 @@ ready_asked(it: *Item) -> float {
 // cycle).
 pace_wanted(it: *Item) -> bool {
     k = it.kind as *Kind
-    if k.run_ready < 0 || k.aim == null || it.phase != PHASE_HELD || it.animator == null || swinging(it) { return false }
+    if k.run_ready < 0 || k.aim == null || it.phase != PHASE_HELD || it.animator == null || swinging(it) || at_work(it) { return false }
     a = it.animator as *Animator
     // And kept through a stop from the run till the figure stands: let go
     // on its slowing steps, the hands came off the gun toward the stopping
@@ -1991,6 +2021,185 @@ let_trunk_go(it: *Item) {
     }
 }
 
+// --- a tool at its work --------------------------------------------------------------------------
+
+// Metres its place at work moves in a step, and radians it turns, that is a
+// new piece of work the hands go on to and not one that moves: 3 m/s and 12
+// rad/s at 60 Hz, faster than a hand follows. How fast the hands take it
+// there, metres and radians a second on average, and the seconds that takes
+// at the least.
+const WORK_MOVED = 0.05
+const WORK_TURNED = 0.2
+const WORK_PACE = 0.8
+const WORK_SPIN = 3.0
+const WORK_LEAST = 0.3
+
+// Held and put to its work: its working end (its kind's `work`) on the
+// world's point `at`, working along `way` there (a socket on a nut, a drill
+// on a hole, a nozzle in a filler). Placed from the work and not from the
+// body, as UE5 drives a two-handed tool from the tool with both hands' IK on
+// its sockets: the main hand brings it there and back, never letting go of
+// it, the second hand stays on its grip, and the trunk is brought in by what
+// the arms do not reach alone (ikrig.hands_hold_reach). Out of reach of both
+// it is left short along the way there: work_short says by how much, for the
+// caller to move the figure. Turned to `way` the shortest way from as it is
+// held before the body (its kind's `aim`'s ways, or its handle up and its
+// front ahead), then `roll` radians about `way`. Called again to follow work
+// that moves; given other work, the hands take it there at WORK_PACE. False
+// unless it is held, not swinging, and its kind has a working end.
+work(it: *Item, at: Vec3, way: Vec3, roll: float) -> bool {
+    k = it.kind as *Kind
+    if it.phase != PHASE_HELD || !k.works || it.animator == null || swinging(it) || core.v3_len(way) < 0.000001 { return false }
+    if !it.working {
+        // From its aim: that let go, the hands on it as they are.
+        if it.aiming { lower(it) }
+        it.lowering = false
+        r = animator.rig(it.animator as *Animator)
+        w = pose.new(r)
+        pose.rest_world(r, w)
+        left, up, ahead = body_axes(r, w)
+        pose.release(w)
+        up_as = core.vec3(0.0, 1.0, 0.0)
+        front_as = core.vec3(0.0, 0.0, 1.0)
+        if k.aim != null {
+            sk = k.aim as *SocketKind
+            up_as = sk.up
+            front_as = sk.front
+        }
+        it.tool_natural = turn_onto(core.v3_sub(k.handle_to, k.handle_from), k.front, of_body(left, up, ahead, up_as), of_body(left, up, ahead, front_as))
+        it.tool_known = false
+        it.working = true
+        it.leaving = false
+    }
+    it.job_at = at
+    it.job_way = core.v3_normalize(way)
+    it.job_roll = roll
+    return true
+}
+
+// Let go of its work: the main hand brings it back to where its holder's
+// take has that hand.
+work_off(it: *Item) {
+    if !it.working { return }
+    it.working = false
+    it.leaving = true
+}
+
+// Put to its work (work), and not let go of it since.
+working(it: *Item) -> bool { return it.working }
+
+// Its working end, the world's, as it is drawn, and the way it points there.
+work_point(it: *Item) -> Vec3 { return item_point(it, (it.kind as *Kind).work_end) }
+work_way(it: *Item) -> Vec3 {
+    k = it.kind as *Kind
+    o = it.object as *GameObject
+    if o == null || !k.works { return core.v3_normalize(k.front) }
+    return core.v3_normalize(core.quat_apply(behaviour.object_rotation(o), k.work_way))
+}
+
+// Metres its working end is drawn off its work: on its way there, and then
+// what the figure's arms and trunk do not reach. 0 when it is not at work.
+work_short(it: *Item) -> float {
+    if !it.working { return 0.0 }
+    return core.v3_len(core.v3_sub(work_point(it), it.job_at))
+}
+
+// At its work, or its hands still easing off it.
+at_work(it: *Item) -> bool { return it.phase == PHASE_HELD && (it.working || it.leaving) }
+
+// The body's way `v` (x to its left, y up, z ahead) by its axes.
+of_body(left: Vec3, up: Vec3, ahead: Vec3, v: Vec3) -> Vec3 {
+    return core.v3_add(core.v3_add(core.v3_mul(left, v.x), core.v3_mul(up, v.y)), core.v3_mul(ahead, v.z))
+}
+
+// The world's turn `q` in the rig's space, and back.
+turn_in_rig(r: *pose.Rig, q: Quat) -> Quat {
+    x = ikrig.dir_to_rig(r, core.quat_apply(q, core.vec3(1.0, 0.0, 0.0)))
+    y = ikrig.dir_to_rig(r, core.quat_apply(q, core.vec3(0.0, 1.0, 0.0)))
+    return turn_onto(core.vec3(0.0, 1.0, 0.0), core.vec3(1.0, 0.0, 0.0), y, x)
+}
+
+turn_in_world(r: *pose.Rig, q: Quat) -> Quat {
+    x = ikrig.dir_to_ground(r, core.quat_apply(q, core.vec3(1.0, 0.0, 0.0)))
+    y = ikrig.dir_to_ground(r, core.quat_apply(q, core.vec3(0.0, 1.0, 0.0)))
+    return turn_onto(core.vec3(0.0, 1.0, 0.0), core.vec3(1.0, 0.0, 0.0), y, x)
+}
+
+// Where its work has the tool: its origin and its turn, the world's.
+tool_goal(it: *Item) -> (Vec3, Quat) {
+    k = it.kind as *Kind
+    held = turn_in_world(animator.rig(it.animator as *Animator), it.tool_natural)
+    points = core.v3_normalize(core.quat_apply(held, k.work_way))
+    turn = core.quat_mul(core.quat_from_to(points, it.job_way), held)
+    turn = core.quat_normalize(core.quat_mul(core.quat_rotate(it.job_roll, it.job_way), turn))
+    return core.v3_sub(it.job_at, core.quat_apply(turn, k.work_end)), turn
+}
+
+// Radians between two turns.
+turned_by(a: Quat, b: Quat) -> float {
+    d = core.abs_of(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)
+    if d >= 1.0 { return 0.0 }
+    return 2.0 * core.acos_of(d)
+}
+
+// The tool's place this step (tool_at, tool_turn): its work's, or on its way
+// there from where the hands had it when it was given that work, the rest of
+// the way eased out as an offset from the work so it goes with work that
+// moves.
+tool_step(it: *Item, dt: float) {
+    if !it.working { return }
+    at, turn = tool_goal(it)
+    parted = false
+    from_at = it.tool_at
+    from_turn = it.tool_turn
+    if !it.tool_known {
+        // Its hands not on anything yet, their own easing brings it there;
+        // else (from an aim, or back to work) from where it is drawn.
+        h = animator.hands(it.animator as *Animator)
+        it.part_time = 0.0
+        if h != null && it.object != null && ikrig.hands_weight(h, it.side) > RELEASED {
+            parted = true
+            from_at = item_point(it, core.vec3(0.0, 0.0, 0.0))
+            from_turn = behaviour.object_rotation(it.object as *GameObject)
+        }
+    } else if core.v3_len(core.v3_sub(at, it.goal_at)) > WORK_MOVED || turned_by(turn, it.goal_turn) > WORK_TURNED {
+        parted = true
+    }
+    if parted {
+        it.part_at = core.v3_sub(from_at, at)
+        it.part_turn = core.quat_normalize(core.quat_mul(from_turn, core.quat_conjugate(turn)))
+        it.part_t = 0.0
+        it.part_time = greater(WORK_LEAST, greater(core.v3_len(it.part_at) / WORK_PACE, turned_by(from_turn, turn) / WORK_SPIN))
+    }
+    it.tool_known = true
+    it.goal_at = at
+    it.goal_turn = turn
+    it.tool_at = at
+    it.tool_turn = turn
+    if it.part_time > 0.0 {
+        it.part_t = it.part_t + dt
+        left = 1.0 - smooth(it.part_t / it.part_time)
+        it.tool_at = core.v3_add(at, core.v3_mul(it.part_at, left))
+        it.tool_turn = core.quat_normalize(core.quat_mul(core.quat_slerp(core.quat_ident(), it.part_turn, left), turn))
+        if it.part_t >= it.part_time { it.part_time = 0.0 }
+    }
+}
+
+// The tool's frame in the main hand at its work: turned as its work has it as
+// far as that hand is on it (from as it is carried, `it.turn`), its grip in
+// the palm. The hand rolls round a round grip to spare its wrist; the tool
+// does not roll with it. By the hand as it was drawn last, so at rest exact.
+tool_in_hand(it: *Item, h: *Hands, unit: float) {
+    k = it.kind as *Kind
+    a = it.animator as *Animator
+    r = animator.rig(a)
+    pose.world(r, animator.pose_shown(a), it.work)
+    wanted = core.quat_mul(core.quat_conjugate(pose.rotation(it.work, it.hand_joint)), turn_in_rig(r, it.tool_turn))
+    it.turn = core.quat_normalize(core.quat_slerp(it.turn, core.quat_normalize(wanted), ikrig.hands_weight(h, it.side)))
+    grip = core.v3_mul(grip_on_handle(k), unit)
+    it.at = core.v3_sub(core.v3_add(it.hand_at, core.quat_apply(it.hand_turn, grip)), core.quat_apply(it.turn, grip))
+}
+
 // Aimed (aim), not at its gait's ready.
 aiming(it: *Item) -> bool { return it.aiming && !it.paced }
 
@@ -2183,6 +2392,8 @@ holder_gone(state: ptr) {
     it = state as *Item
     it.animator = null
     it.aiming = false
+    it.working = false
+    it.leaving = false
     it.paced = false
     it.hold_on = false
     it.swing_layer = 0 - 1
@@ -2365,7 +2576,14 @@ grip_hands(it: *Item, holding: float) {
     if k.carry_neutral && it.phase == PHASE_HELD { neutral = 1.0 }
     ikrig.hands_wrist_neutral(h, it.side, neutral, core.quat_apply(it.hand_turn, k.front))
     // Aimed, its frame is the aim's on the trunk, not fitted to the hands.
-    if off_held(it) && it.phase == PHASE_HELD && !it.aiming { two_hand_fit(it, unit) }
+    // At its work, the hands bring it there, both on it (tool_in_hand).
+    at_job = at_work(it)
+    if at_job && !kind_two_handed(k) {
+        it.at = it.hand_at
+        it.turn = it.hand_turn
+    }
+    if off_held(it) && it.phase == PHASE_HELD && !it.aiming && (!at_job || kind_two_handed(k)) { two_hand_fit(it, unit) }
+    if at_job { tool_in_hand(it, h, unit) }
     j = it.joint
     // The item's frame on joint j, in the rig's units.
     grip = core.v3_add(it.at, core.quat_apply(it.turn, core.v3_mul(grip_on_handle(k), unit)))
@@ -2394,7 +2612,7 @@ grip_hands(it: *Item, holding: float) {
     // to the clip.
     main_roll = k.main_roll
     off_roll = k.off_roll
-    if k.sighted && (it.aiming || it.lowering) {
+    if k.sighted && (it.aiming || it.lowering) || at_job {
         if main_roll < 0.0 { main_roll = 0.0 }
         if off_roll < 0.0 { off_roll = 0.0 }
     }
@@ -2408,10 +2626,23 @@ grip_hands(it: *Item, holding: float) {
     // Held out, both arms kept out of the trunk past the flesh's press as it
     // moves under the hold (ikrig.hands_hold_clear): at a run's ready, fitted
     // on one pose, an upper arm came 2 cm into the ribs through the stride.
-    out_held = held_out(k) && it.phase == PHASE_HELD && (it.aiming || it.lowering)
+    out_held = held_out(k) && it.phase == PHASE_HELD && (it.aiming || it.lowering) || at_job
     ikrig.hands_hold_clear(h, it.side, out_held)
     if kind_two_handed(k) || off_held(it) || it.off_owned { ikrig.hands_hold_clear(h, 1 - it.side, out_held) }
-    if held_out(k) && it.phase == PHASE_HELD && (it.aiming || it.lowering) {
+    ikrig.hands_hold_reach(h, it.side, at_job)
+    if kind_two_handed(k) || off_held(it) || it.off_owned { ikrig.hands_hold_reach(h, 1 - it.side, at_job && off_held(it)) }
+    if at_job {
+        // On its grip where its work has the tool, the world's.
+        t_way = core.v3_normalize(core.quat_apply(it.tool_turn, core.v3_sub(k.handle_to, k.handle_from)))
+        t_front = core.quat_apply(it.tool_turn, k.front)
+        t_front = core.v3_normalize(core.v3_sub(t_front, core.v3_mul(t_way, core.v3_dot(t_front, t_way))))
+        t_facing = palm_facing(it.side, t_way, t_front)
+        t_grip = core.v3_add(it.tool_at, core.quat_apply(it.tool_turn, grip_on_handle(k)))
+        on = 0.0
+        if it.working { on = 1.0 }
+        ikrig.hands_hold(h, it.side, 0 - 1, core.v3_sub(t_grip, core.v3_mul(t_facing, k.radius)), t_facing, t_front, 0.0, on)
+        if !it.working && ikrig.hands_weight(h, it.side) <= RELEASED { it.leaving = false }
+    } else if held_out(k) && it.phase == PHASE_HELD && (it.aiming || it.lowering) {
         // Held out, the item rides on the main hand, and the hand is put on
         // the grip where the aim frame on the trunk has it, on the hands'
         // spring: it brings the item up and, let go (lowering), down again
@@ -2645,6 +2876,7 @@ let_go_hands(it: *Item) {
         ikrig.hands_set(h, side, held, 0.0)
         ikrig.hands_wrap_off(h, side)
         ikrig.hands_hold_clear(h, side, false)
+        ikrig.hands_hold_reach(h, side, false)
         ikrig.hands_hold_elbow_plan(h, side, 0 - 1, core.vec3(0.0, 0.0, 0.0), 0.0)
         k = k + 1
     }
@@ -2697,6 +2929,7 @@ item_step(state: ptr, e: *Engine, dt: float) {
         }
     } else if it.phase == PHASE_HELD {
         pace_step(it)
+        tool_step(it, dt)
         grip_hands(it, 0.0)
     }
     if it.settle_t > 0.0 { it.settle_t = it.settle_t - dt }
