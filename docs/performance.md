@@ -362,6 +362,16 @@ many are kept, and `slowest_frame(rank)`, `slowest_ns(rank, id)` and
 
 ### Replaying Plaza
 
+To measure how its people move over many layouts, run it with no window and no
+GPU, each layout by its seed. It prints the same meters, and every step is the
+same to the bit as with a window:
+
+```sh
+AE3D_NOWIN=1 AE3D_SEED=32 AE3D_TICK=60 AE3D_FRAMES=1200 ./build/plaza_showcase
+```
+
+96 layouts of 20 seconds take about 3 min 40 s on a desktop, four at a time.
+
 To watch the Plaza street scene, run `AE3D_PLAZA=1 ./build/plaza_showcase`.
 Press **F2** to move down to the kerb and follow the car as it crosses
 the square. Press it again to return to the wide view. **F3** sweeps the
