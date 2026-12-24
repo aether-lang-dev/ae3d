@@ -118,7 +118,9 @@ state and its object. Unity's names, in Unity's order:
 A disabled component is not updated and is not told of contacts. It is told
 `awake` and `on_net_spawn`, which come once. Destroy an object from a phase
 with `behaviour.scene_destroy_later`: the scene is walking its objects, and
-one freed under it is a freed object walked.
+one freed under it is a freed object walked. It leaves before the next fixed
+step or the next frame's updates, whichever comes first, its body with it: an
+object made in its place in the same phase is not struck by it.
 
 **The state's type.** A script only ever loaded (by the editor, or by a
 program that opens libraries) may take its state typed, as `bob.ae` does. A

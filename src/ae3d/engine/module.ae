@@ -46,6 +46,7 @@ import ae3d.menu
 import ae3d.viewpoint
 import ae3d.vkdevice
 import ae3d.vkhost
+import ae3d.texturestream
 import std.os
 import std.fs
 
@@ -69,7 +70,7 @@ exports (
     object, script, destroy, running, of, engine_scene, engine_scene_root, engine_view, engine_apply_view, environment_kind, rendering_kind, engine_defaults, engine_defaults_free, engine_input, engine_hud, engine_menus, engine_set_interpolation, engine_step_fraction, engine_show_overlay, engine_set_ui_scale, engine_ui_scale,
     engine_new, engine_new_with, engine_over, engine_update, engine_simulate, engine_free, engine_run, engine_run_at, engine_start, engine_loop, engine_shutdown, engine_jobs,
     engine_stop,
-    engine_add_model, engine_remove_model, engine_set_light, engine_light,
+    engine_add_model, engine_remove_model, engine_stream_texture, engine_textures_waiting, engine_set_light, engine_light,
     engine_add_light, engine_remove_light,
     engine_camera, engine_window, engine_renderer_failed, engine_backend_name,
     Quality, QUALITY_LOW, QUALITY_MEDIUM, QUALITY_HIGH, QUALITY_ULTRA, QUALITY_AUTO, QUALITY_CUSTOM,
@@ -243,6 +244,7 @@ struct Engine {
     // and the models made before the backend was up, added at start.
     scene: ptr
     pending_models: ptr
+    textures: ptr                    // *TextureStream, once one was asked for (engine_stream_texture)
     // What is drawn over the frame (an ae3d.hud): filled by the
     // behaviours and scripts each frame, drawn by the backend after its post
     // chain, cleared after the draw. On an engine over somebody else's
@@ -724,6 +726,7 @@ object_leaving(host: ptr, o: *GameObject) {
     e = host as *Engine
     m = o.model as *Model
     viewpoint.forget(e.viewpoint as *Viewpoint, m)
+    texturestream.forget(e.textures as *TextureStream, m)
     if e.backend_state != null {
         i = 0
         while i < engine_model_count(e) {
@@ -1150,8 +1153,9 @@ script(o: *GameObject, name: string, state: @keep ptr,
     return behaviour.object_add_script(o, name, state, start, update, fixed_update, late_update)
 }
 
-// The object out of the scene and the model it owns out of the renderer, at
-// the end of this frame: Unity's Destroy. A model it only borrows
+// The object out of the scene and the model it owns out of the renderer, once
+// the phase that asks is done: Unity's Destroy. It runs no later fixed step
+// and no later frame's update, and its body is in no later step. A model it only borrows
 // (behaviour.object_set_model) is its owner's, who put it in the renderer and
 // takes it out: it stays drawn, as it does when the object leaves by a roll
 // back or a scene_remove (object_leaving, #1157).
@@ -1159,6 +1163,7 @@ destroy(e: *Engine, o: *GameObject) {
     if o == null { return }
     if o.owns_model && o.model != null {
         viewpoint.forget(e.viewpoint as *Viewpoint, o.model as *Model)
+        texturestream.forget(e.textures as *TextureStream, o.model as *Model)
         if e.running {
             e.backend_remove_model(e.backend_state, o.model as *Model)
         } else {
@@ -1654,6 +1659,7 @@ engine_over(renderer: @keep ptr, api: int, camera: *Camera, light: *Light) -> *E
 // as it steps under a program.
 engine_update(e: *Engine, delta: float) {
     compact_behaviours(e)
+    texturestream.step(e.textures as *TextureStream)
     // The owner's renders since the last update drew what it asked for;
     // this one asks again.
     if e.overlay != null { hud.clear(e.overlay as *Hud) }
@@ -2059,6 +2065,7 @@ bind_backend(e: *Engine, b: @keep Backend) {
 engine_free(e: *Engine) {
     if e == null { return }
     if g_running == e as ptr { g_running = null }
+    stop_textures(e)
     if e.pacer != null {
         pacing.pacer_free(e.pacer as *Pacer)
         e.pacer = null
@@ -4440,6 +4447,40 @@ engine_load_texture(e: *Engine, path: string) -> int {
     return e.backend_load_texture(e.backend_state, path)
 }
 
+// Every material of `m` given the picture at `path` while the game runs, no
+// frame waiting for it (ae3d.texturestream): the file is read and decoded on
+// the job pool and sent to the device beside the frames, and the model draws
+// the picture it has until the new one is there, some frames on. The last one
+// asked for is the one it gets, and a picture set by core.model_set_texture
+// meanwhile stays. The file is to stay as it is until then. Before the engine
+// runs, or with no pool, it is core.model_set_texture. Take a model out of the
+// engine (engine_remove_model) before freeing it, as ever.
+engine_stream_texture(e: *Engine, m: *Model, path: string) {
+    if e == null || m == null || core.text(path) == "" { return }
+    if !e.running || e.backend_state == null || jobs.workers() == 0 {
+        core.model_set_texture(m, path)
+        return
+    }
+    if e.textures == null {
+        renderer = null
+        if e.api == platform.API_VULKAN { renderer = e.backend_state }
+        e.textures = texturestream.new(renderer) as ptr
+    }
+    texturestream.ask(e.textures as *TextureStream, m, path)
+}
+
+// How many models still wait for theirs.
+engine_textures_waiting(e: *Engine) -> int {
+    if e == null || e.textures == null { return 0 }
+    return texturestream.waiting(e.textures as *TextureStream)
+}
+
+stop_textures(e: *Engine) {
+    if e.textures == null { return }
+    texturestream.dispose(e.textures as *TextureStream)
+    e.textures = null
+}
+
 engine_set_decorated(e: *Engine, decorated: bool) { e.decorated = decorated }
 engine_set_vsync(e: *Engine, interval: int) { e.vsync = interval }
 engine_set_camera_input(e: *Engine, enabled: bool) { e.camera_input = enabled }
@@ -5101,7 +5142,9 @@ engine_add_model(e: *Engine, m: *Model) {
 
 engine_remove_model(e: *Engine, m: *Model) {
     if m == null { return }
-    // Out of the camera's world with it: its owner may free it next.
+    // Out of the camera's world with it, and out of what waits for a picture:
+    // its owner may free it next.
+    texturestream.forget(e.textures as *TextureStream, m)
     viewpoint.forget(e.viewpoint as *Viewpoint, m)
     if e.running {
         e.backend_remove_model(e.backend_state, m)
@@ -6314,6 +6357,7 @@ engine_shutdown(e: *Engine) {
         e.agent_ctx = null
         e.agent_on = false
     }
+    stop_textures(e)
     if e.window == null { return }
     e.backend_cleanup(e.backend_state)
     platform.window_destroy(e.window)
@@ -6455,6 +6499,7 @@ engine_loop(e: *Engine) {
         if delta > MAX_FRAME_SECONDS { delta = MAX_FRAME_SECONDS }
         if e.tick > 0.0 { delta = e.tick }
         compact_behaviours(e)
+        texturestream.step(e.textures as *TextureStream)
 
         // A held frame still draws, so the window stays alive and the scene can
         // be queried and snapshotted; it just does not advance. Time stops and

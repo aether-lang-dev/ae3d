@@ -79,7 +79,10 @@ The CI build report groups source builds by the reason they skipped the
 shared library. `dependency` covers suites importing physics or contrib
 directly. `script` covers dynamically loaded code. `optimised` preserves
 whole-program timing requirements. `library-fallback` identifies individual
-consumers that failed to link, with the compiler log in the build directory.
+consumers that failed to build against it, each named with the compiler's
+first error. Past ten of them (`AE3D_CI_FALLBACK_MOST`) the leg fails: the
+library is broken for its consumers, and building every suite from source
+would only run into the time limit.
 `library-unavailable` means the library itself failed to build.
 `standalone` includes builds outside the library pool. These are totals
 across workers, so they can exceed elapsed time. Benchmark execution has
