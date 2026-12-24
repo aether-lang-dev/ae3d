@@ -39,6 +39,9 @@ Use the same scene API on Vulkan and OpenGL. Attach scripts to game objects, str
 | **[Fire at dusk](examples/campfire.ae)** | **[Underwater caustics](examples/caustics.ae)** |
 | [![Embers rise between a stone fire ring and two distant mountain ridges](docs/images/campfire.gif)](docs/images/campfire.gif) | [![Refracted sunlight on rippled sand beneath the waves](docs/images/caustics-vulkan.png)](docs/images/caustics-vulkan.png) |
 | Sparks cool from yellow to red as they rise. The flame lights the stones and distorts the air above the logs. | Follow the bands of light across the seabed as waves pass overhead. Set `AE3D_VIEW=1` to look down through the surface. |
+| **[Fine sand, grain by grain](examples/sand.ae)** | |
+| [![Sand pours into a heap in a timber pit while an iron ball and a crate dig into it](docs/images/sand.gif)](docs/images/sand.gif) | |
+| 30,000 grains push each other, roll and rest; the slope is what they hold by themselves. Hold the left button to plough them. [Sand and water](docs/physics.md#sand-and-water) | |
 
 [Walk the wet street at sunset](docs/gallery.md#street-life-and-open-world) · [Run the scenes and record a clip](docs/gallery.md) · [More examples](examples/)
 
