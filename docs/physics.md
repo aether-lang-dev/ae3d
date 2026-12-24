@@ -1172,6 +1172,54 @@ softbody.reset_all(walls)                        // a new race: every wall whole
 
 `tools/softbody_showcase.ae` draws the wall above.
 
+## Sand and water
+
+`ae3d.granular` puts sand, gravel and water in the physics world: aephysics'
+grains and liquids, stepped with it. They push the scene's bodies and are
+pushed by them.
+
+![Sand pours into a heap in a timber pit](images/sand.gif)
+
+```aether
+import ae3d.granular
+
+sand = granular.sand(e, 0.022, 20000)             // radius in metres, the most there can be
+granular.fill(sand, low, high)                    // a box of them, at rest
+granular.add(sand, at, velocity)                  // or one at a time
+granular.surface(sand, low, core.vec3(high.x, top, high.z))
+
+water = granular.water(e, 0.05, 6000)             // drops 0.1 m apart
+granular.fill(water, low, high)
+granular.surface(water, low, core.vec3(high.x, top, high.z))
+```
+
+- **Without `surface`** each grain is drawn as a chip of stone: gravel, shingle.
+- **With it** they are drawn as what they stand for. Water is a closed mesh
+  about its drops (`aephysics.surface`), so a wave that curls over keeps its
+  hollow and a drop alone is a small ball. Fine sand is a sheet, and what flies
+  clear of it is drawn as a puff of 40 small grains.
+- `surface_height(g, x, z)` is how high it stands there, for sounds or feet.
+- `airborne(g)` is how many are in the air, for a splash's sound.
+- They are drawn between the last two steps, as bodies are:
+  `drawn_place(g, id)` is where one is drawn, `place(g, id)` where the last
+  step left it.
+- `drops_below(g, y)` takes out what falls under `y`. `substeps(g, n)` makes a
+  deep heap stiffer. `awake(g)` is how many still move.
+- A body in water should be five drops wide or more: a smaller one may rest on
+  a layer of drops over the floor.
+
+Under a surface the grains only carry what is drawn, so take them as large as
+the bodies and furrows allow: 20,000 of 22 mm hold what 30,000 of 19 mm do, for
+two thirds of the step. A bed at rest costs neither a step nor a surface. The
+sand scene takes 8.8 ms a frame while it pours, 6.1 of them in the physics
+(RTX 4070 Ti, 1280x800, traced light). The dam break's 4,800 drops take 8.2 ms,
+2.6 of them making the mesh on an i7-13700K's workers.
+
+`examples/sand.ae` pours a heap and ploughs it; `examples/dam_break.ae` lets a
+tank of water go onto crates and a stone. `tests/test_granular.ae` checks that
+sand holds a slope and water does not, that an iron block digs in, that a crate
+of half water's density floats half under, and that a run repeats to the bit.
+
 ## Characters
 
 `physics.character_controller(object, radius, height)` gives a game object a
