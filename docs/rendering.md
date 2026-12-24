@@ -423,6 +423,12 @@ go whole once the error allows their size. The graph is built once a mesh
 and shared by every model of it; the zombie's body (26,636 triangles)
 takes 0.21 s on an M1 Pro.
 
+A frame never waits for a graph. It is built on the job pool's workers, or
+read there from `ae3d_clusters` when an earlier run built it, and the mesh is
+drawn whole until it is ready. Only the first frame waits: for the graphs of
+the models added before it, all the workers building them side by side. A
+model removed or given another mesh meanwhile drops what was being built.
+
 Each frame `ae3d.vkclusterlod` cuts the graph on the device, recorded right
 after the crowds' sort so it has run before the scene pass reads it: a
 compute thread an instance's cluster keeps it where its error and its

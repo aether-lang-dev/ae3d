@@ -24,12 +24,16 @@
 // asked for, so a scene settles in a frame or two; a frame past them draws
 // what fitted.
 
+import std.heap
+import std.list
 import std.string
 import std.fs
 import std.os
 import std.path
 import std.bytes
 import contrib.vulkan.vk
+import aephysics.native
+import ae3d.jobs
 import ae3d.vkhost
 import ae3d.vkdevice
 import ae3d.vkframe
@@ -40,7 +44,7 @@ import ae3d.geometry
 import ae3d.core
 
 exports (
-    start, stop, started, acquire, release, materials, clusters_of, frame_start, queue, queue_pulled, pull_set, cull,
+    start, stop, started, acquire, release, whole, building, settle, materials, clusters_of, frame_start, queue, queue_pulled, pull_set, cull,
     index_buffer, command_buffer, COMMAND_BYTES, kept_last, indices_last, cache_reads, cache_writes, cache_dir, triangles_of, vertex_refs_of, graph_bytes_sent
 )
 
@@ -85,9 +89,12 @@ const MOST_COMMANDS = 4194304
 
 // A mesh's graph in the device's buffers: its first cluster there and how
 // many, how many materials its clusters are of, the mesh it is of and how
-// many models draw it.
+// many models draw it. While it is `building` it has no clusters yet, and one
+// that came to nothing (`whole`) never has: their models are drawn whole.
 struct Graph {
     in_use: bool
+    building: bool
+    whole: bool
     mesh: int
     refs: int
     first: int
@@ -352,6 +359,8 @@ pipeline(shader: int) -> ptr {
 
 // Everything made here destroyed, the device idle; the graphs forgotten.
 stop() {
+    drop_builds()
+    g_begun = false
     d = vkdevice.device()
     if d != null { vkdevice.wait_idle(d) }
     if d != null {
@@ -514,13 +523,6 @@ replace(buffer: @keep ptr, memory: @keep ptr, bytes: int, usage: int) -> DeviceB
     return vkhost.device_buffer(bytes, usage)
 }
 
-// --- the graphs ------------------------------------------------------------------------------------------------
-
-// The graph of the mesh uploaded under `mesh` (a vkmesh handle) from its
-// vertices and indices (`source`, a geometry mesh), split by material into
-// `ranges` (first index, count, `range_count` pairs; null for one): built
-// the first time a model asks, shared by every model after. Its handle, or
-// 0 when it could not be made.
 // --- the graphs' cache (#1443) ---------------------------------------------------------------------------------
 //
 // A graph is the mesh's bytes and its material ranges built, and nothing
@@ -538,6 +540,7 @@ const FINGER_SIDE = 24
 var g_cache_dir = ""
 var g_cache_known = false
 var g_finger = 0 as long
+var g_finger_known = 0              // atomic: set once g_finger is
 var g_cache_reads = 0
 var g_cache_writes = 0
 
@@ -563,8 +566,17 @@ cache_dir() -> string {
         }
         string.free(exe)
     }
-    g_finger = fingerprint()
     return g_cache_dir
+}
+
+// The builder's fingerprint, made by the first build that asks. Two at once
+// both make it, the same.
+finger() -> long {
+    if native.atomic_load((&g_finger_known) as ptr) == 0 {
+        g_finger = fingerprint()
+        native.atomic_store((&g_finger_known) as ptr, 1)
+    }
+    return g_finger
 }
 
 // `bytes` bytes at `p` hashed into `h` (FNV-1a's prime over 64-bit words,
@@ -651,12 +663,38 @@ cache_file(dir: string, key: long) -> string {
     return at
 }
 
+// A mesh's graph being built, on a worker (jobs.submit), from copies of what
+// the mesh held when it was asked for.
+struct GraphBuild {
+    handle: int             // the graph it is for, or 0 when nothing wants it any more
+    job: int                // jobs.submit's, NOT_SENT, or jobs.DONE_HERE
+    cancelled: int          // atomic: not begun yet, it need not be
+    vertices: ptr
+    vertex_count: int
+    indices: ptr
+    index_count: int
+    ranges: ptr
+    range_count: int
+    cm: ptr                 // *ClusterMesh, what it made
+    read: bool              // from the cache
+    kept: bool              // or put there
+    lost: bool              // or it could not be
+}
+
+const NOT_SENT = 0 - 1
+
 // The mesh's graph: from the cache where it holds it, else built (and kept
-// there when it made one).
-built(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ranges: ptr, range_count: int) -> *ClusterMesh {
-    dir = cache_dir()
+// there when it made one). On a worker: it touches nothing but `b`.
+built(b: *GraphBuild) -> *ClusterMesh {
+    vertices = b.vertices
+    vertex_count = b.vertex_count
+    indices = b.indices
+    index_count = b.index_count
+    ranges = b.ranges
+    range_count = b.range_count
+    dir = g_cache_dir
     if string.length(dir) == 0 { return clusterlod.build(vertices, vertex_count, indices, index_count, ranges, range_count) }
-    key = g_finger
+    key = finger()
     key = hash_in(key, vertices, vertex_count * clusterlod.VERTEX_FLOATS * 4)
     key = hash_in(key ^ (vertex_count as long), indices, index_count * 4)
     key = hash_in(key ^ (index_count as long), ranges, range_count * 8)
@@ -670,7 +708,7 @@ built(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ra
             cm = clusterlod.graph_unpack(bytes.data(held), length)
             bytes.free(held)
             if cm != null {
-                g_cache_reads = g_cache_reads + 1
+                b.read = true
                 string.free(file)
                 return cm
             }
@@ -681,13 +719,138 @@ built(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ra
         packed, length = clusterlod.graph_pack(cm)
         _made = fs.mkdir_p(dir)
         err = fs.write_atomic(file, (packed as byte[])[0..length])
-        if err == "" { g_cache_writes = g_cache_writes + 1 } else { println("ae3d: a cluster graph was not kept in ${dir}: ${err}") }
+        if err == "" { b.kept = true } else { b.lost = true }
         free(packed)
     }
     string.free(file)
     return cm
 }
 
+build_one(context: ptr) {
+    b = context as *GraphBuild
+    if native.atomic_load((&b.cancelled) as ptr) == 0 { b.cm = built(b) as ptr }
+}
+
+// The builds not collected yet, in the order they were asked for.
+//
+// Built in the frame that first drew its mesh, a graph of 16,384 triangles not
+// in the cache held that frame 80 ms (#1776). So a frame never waits for one:
+// the mesh is drawn whole until it is there. Those asked for before the first
+// frame are waited for by it (frame_start), all the workers at them, so a
+// scene starts as it goes on.
+var g_builds: ptr = null           // list of *GraphBuild
+var g_begun = false                // a frame has been
+
+// Whether the graph is still being built, and whether it came to nothing: its
+// models let go of it then.
+building(handle: int) -> bool { return valid(handle) && graph_at(handle).building }
+whole(handle: int) -> bool { return valid(handle) && graph_at(handle).whole }
+
+// As many of the builds waiting handed to the workers as may run at once: all
+// the workers before the first frame, a quarter of them beside the frames,
+// whose own passes want the rest.
+send_builds() {
+    most = jobs.workers()
+    if g_begun { most = most / 4 }
+    if most < 1 { most = 1 }
+    running = 0
+    i = 0
+    while i < list.size(g_builds) {
+        if (list.get_raw(g_builds, i) as *GraphBuild).job >= 0 { running = running + 1 }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(g_builds) && running < most {
+        b = list.get_raw(g_builds, i) as *GraphBuild
+        if b.job == NOT_SENT {
+            b.job = jobs.submit(build_one, b as ptr)
+            if b.job == NOT_SENT { return }
+            if b.job >= 0 { running = running + 1 }
+        }
+        i = i + 1
+    }
+}
+
+// The builds that are done taken, and more sent.
+collect() {
+    if g_builds == null { return }
+    i = 0
+    while i < list.size(g_builds) {
+        b = list.get_raw(g_builds, i) as *GraphBuild
+        if b.job != NOT_SENT && jobs.done(b.job) {
+            jobs.wait(b.job)
+            list.remove(g_builds, i)
+            finish(b)
+        } else { i = i + 1 }
+    }
+    send_builds()
+}
+
+// Every graph asked for waited for, this thread building too.
+settle() {
+    if g_builds == null { return }
+    collect()
+    while list.size(g_builds) > 0 {
+        i = list.size(g_builds) - 1
+        while i > 0 && (list.get_raw(g_builds, i) as *GraphBuild).job != NOT_SENT { i = i - 1 }
+        b = list.get_raw(g_builds, i) as *GraphBuild
+        if b.job == NOT_SENT { build_one(b as ptr) } else { jobs.wait(b.job) }
+        b.job = jobs.DONE_HERE
+        collect()
+    }
+}
+
+// What was built taken as its graph's, where one still wants it.
+finish(b: *GraphBuild) {
+    if b.read { g_cache_reads = g_cache_reads + 1 }
+    if b.kept { g_cache_writes = g_cache_writes + 1 }
+    if b.lost { println("ae3d: a cluster graph was not kept in ${g_cache_dir}") }
+    cm = b.cm as *ClusterMesh
+    if b.handle != 0 {
+        g = graph_at(b.handle)
+        g.building = false
+        g.whole = !take(g, cm)
+    }
+    if cm != null { clusterlod.free_mesh(cm) }
+    free(b.vertices)
+    free(b.indices)
+    free(b.ranges)
+    heap.free(b)
+}
+
+// Every build let go: those running are waited for, the rest never begun.
+drop_builds() {
+    if g_builds == null { return }
+    i = 0
+    while i < list.size(g_builds) {
+        native.atomic_store((&(list.get_raw(g_builds, i) as *GraphBuild).cancelled) as ptr, 1)
+        i = i + 1
+    }
+    while list.size(g_builds) > 0 {
+        b = list.get_raw(g_builds, list.size(g_builds) - 1) as *GraphBuild
+        list.remove(g_builds, list.size(g_builds) - 1)
+        if b.job != NOT_SENT { jobs.wait(b.job) }
+        b.handle = 0
+        finish(b)
+    }
+    list.free(g_builds)
+    g_builds = null
+}
+
+// `bytes` of `from` in memory of their own; null for none.
+copied(from: ptr, bytes: long) -> ptr {
+    if from == null || bytes <= 0 { return null }
+    p = malloc(bytes)
+    memcpy(p, from, bytes)
+    return p
+}
+
+// The graph of the mesh uploaded under `mesh` (a vkmesh handle) from its
+// vertices and indices (`source`, a geometry mesh, not read after), split by
+// material into `ranges` (first index, count, `range_count` pairs; null for
+// one): built the first time a model asks, shared by every model after. Its
+// handle, its models drawn whole while it is `building`, or 0 when there is
+// none to be had.
 acquire(mesh: int, source: ptr, ranges: ptr, range_count: int) -> int {
     if !g_started || mesh <= 0 { return 0 }
     h = 1
@@ -699,8 +862,42 @@ acquire(mesh: int, source: ptr, ranges: ptr, range_count: int) -> int {
         }
         h = h + 1
     }
-    cm = built(geometry.mesh_vertex_data(source), geometry.mesh_vertex_count(source),
-               geometry.mesh_index_data(source), geometry.mesh_index_count(source), ranges, range_count)
+    _dir = cache_dir()
+    b = heap.new(GraphBuild)
+    b.job = NOT_SENT
+    b.vertex_count = geometry.mesh_vertex_count(source)
+    b.vertices = copied(geometry.mesh_vertex_data(source), (b.vertex_count as long) * clusterlod.VERTEX_FLOATS * 4)
+    b.index_count = geometry.mesh_index_count(source)
+    b.indices = copied(geometry.mesh_index_data(source), (b.index_count as long) * 4)
+    b.range_count = range_count
+    b.ranges = copied(ranges, (range_count as long) * 8)
+    handle = free_graph()
+    b.handle = handle
+    g = graph_at(handle)
+    memset(g as ptr, 0, sizeof(Graph) as long)
+    g.in_use = true
+    g.building = true
+    g.mesh = mesh
+    g.refs = 1
+    g.materials = range_count
+    if ranges == null || range_count <= 0 { g.materials = 1 }
+    if g_builds == null { g_builds = list.new() }
+    list.add_raw(g_builds, b as ptr)
+    send_builds()
+    // No pool, and it was built here.
+    if b.job == jobs.DONE_HERE {
+        collect()
+        if whole(handle) {
+            release(handle)
+            return 0
+        }
+    }
+    return handle
+}
+
+// The graph's clusters from what was built; false when the mesh is better
+// drawn whole.
+take(g: *Graph, cm: *ClusterMesh) -> bool {
     // A mesh whose indices or ranges run outside it gets no graph and is
     // drawn whole, and says why (#1266).
     if cm != null && clusterlod.refused(cm) != clusterlod.REFUSED_NONE {
@@ -709,32 +906,20 @@ acquire(mesh: int, source: ptr, ranges: ptr, range_count: int) -> int {
         } else {
             vkdevice.fail("cluster LOD: a mesh's material range runs outside its indices; drawn whole")
         }
-        clusterlod.free_mesh(cm)
-        return 0
+        return false
     }
     // A graph whose coarsest cut is still most of the mesh would cost the
     // cut every frame and draw what the mesh draws whole.
-    if cm == null || clusterlod.cluster_count(cm) == 0 || clusterlod.coarsest_share(cm) > MOST_KEPT_SHARE {
-        if cm != null { clusterlod.free_mesh(cm) }
-        return 0
-    }
-    handle = free_graph()
-    g = graph_at(handle)
-    g.in_use = true
-    g.mesh = mesh
-    g.refs = 1
+    if cm == null || clusterlod.cluster_count(cm) == 0 || clusterlod.coarsest_share(cm) > MOST_KEPT_SHARE { return false }
     g.first = g_record_count
     g.count = clusterlod.cluster_count(cm)
-    g.materials = range_count
-    if ranges == null || range_count <= 0 { g.materials = 1 }
     g.first_ref = g_ref_count
     g.ref_count = clusterlod.vertex_ref_count(cm)
     g.first_tri = g_tri_count
     g.tri_count = clusterlod.triangle_total(cm)
     append(cm, g)
-    clusterlod.free_mesh(cm)
     g_dirty = true
-    return handle
+    return true
 }
 
 free_graph() -> int {
@@ -809,6 +994,21 @@ release(handle: int) {
     g = graph_at(handle)
     g.refs = g.refs - 1
     if g.refs > 0 { return }
+    if g.building || g.whole {
+        // Nothing of it is in the buffers. What is being built of it goes to
+        // no one.
+        i = 0
+        while g.building && i < list.size(g_builds) {
+            b = list.get_raw(g_builds, i) as *GraphBuild
+            if b.handle == handle {
+                b.handle = 0
+                native.atomic_store((&b.cancelled) as ptr, 1)
+            }
+            i = i + 1
+        }
+        g.in_use = false
+        return
+    }
     words = clusterlod.RECORD_WORDS
     after = g_record_count - g.first - g.count
     memmove(g_records + g.first * words * 4, g_records + (g.first + g.count) * words * 4, (after * words * 4) as long)
@@ -984,6 +1184,8 @@ copy_part(commands: ptr, from: ptr, to: ptr, at: int, bytes: int) {
 // indices it asked for -- the budgets grown to.
 frame_start() {
     if !g_started { return }
+    if g_begun { collect() } else { settle() }
+    g_begun = true
     g_queue_count = 0
     g_command_count = 0
     slot = vkframe.frame_slot()
@@ -1014,7 +1216,7 @@ queued_at(i: int) -> *Queued {
 // draw of material `m` of instance `i` is command first + i * materials + m.
 // -1 when it could not be queued.
 queue(handle: int, model: ptr, instances: @keep ptr, count: int) -> int {
-    if !g_started || !valid(handle) || count <= 0 { return 0 - 1 }
+    if !g_started || !valid(handle) || graph_at(handle).count == 0 || count <= 0 { return 0 - 1 }
     if g_queue_count >= g_queue_capacity {
         grown = g_queue_capacity * 2
         if grown < 16 { grown = 16 }
@@ -1051,7 +1253,7 @@ queue(handle: int, model: ptr, instances: @keep ptr, count: int) -> int {
 // command, or -1.
 queue_pulled(handle: int, model: ptr, instances: @keep ptr, capacity: int, counted: @keep ptr, count_at: int,
              vertices: @keep ptr, skin: @keep ptr, bits: int) -> int {
-    if !g_started || !valid(handle) || capacity <= 0 || instances == null || counted == null { return 0 - 1 }
+    if !g_started || !valid(handle) || graph_at(handle).count == 0 || capacity <= 0 || instances == null || counted == null { return 0 - 1 }
     if vertices == null || skin == null || vkpipes.pull_set_layout() == null { return 0 - 1 }
     set = take_set(vkpipes.pull_set_layout())
     if set == null { return 0 - 1 }

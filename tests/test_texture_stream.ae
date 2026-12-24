@@ -1,0 +1,239 @@
+// A picture given to a model while the game runs, no frame waiting for it
+// (engine.stream_texture, #1772), on the Vulkan renderer with no window:
+//
+//   - the model draws the picture it has until the new one is there, and then
+//     draws, to the bit, what core.model_set_texture would have;
+//   - a cutout's mips and the shadow rays' cover come with it;
+//   - the last picture asked for is the one it gets, and one set meanwhile
+//     stays;
+//   - two models given one picture hold one texture, and one the renderer
+//     holds is given at once;
+//   - a file that is not there leaves the model as it is;
+//   - a model taken out while it waits, and an engine freed meanwhile, leave
+//     nothing;
+//   - with no job pool the picture is set at once.
+
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.jobs
+import ae3d.loader
+import ae3d.platform
+import ae3d.png
+import ae3d.vktexture
+import ae3d.vulkan
+
+const WIDTH = 96
+const HEIGHT = 96
+const SIDE = 512
+
+extern calloc(count: int, size: int) -> ptr
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern free(p: ptr)
+extern exit(code: int)
+
+var g_checks = 0
+var g_failures = 0
+var g_seen: ptr = null
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+image_path(k: int) -> string { return "build/texture_stream_${k}.png" }
+
+// Picture `k`: stripes tinted by k, every fourth of them see-through.
+write_image(k: int) {
+    rgba = calloc(SIDE * SIDE, 4)
+    i = 0
+    while i < SIDE * SIDE {
+        stripe = (i % SIDE + i / SIDE) / 8 % 4
+        mem.set_byte(rgba, i * 4, (40 + 60 * k) % 256)
+        mem.set_byte(rgba, i * 4 + 1, 60 * stripe)
+        mem.set_byte(rgba, i * 4 + 2, (220 + 90 * k) % 256)
+        alpha = 255
+        if stripe == 3 { alpha = 0 }
+        mem.set_byte(rgba, i * 4 + 3, alpha)
+        i = i + 1
+    }
+    png.write(image_path(k), rgba, SIDE, SIDE)
+    free(rgba)
+}
+
+struct Scene {
+    engine: *Engine
+    backend: *Backend
+    cam: *Camera
+    light: *Light
+}
+
+// The frame after a few, the last eight bits of each channel.
+drawn(s: *Scene) -> ptr {
+    i = 0
+    while i < 4 {
+        core.backend_render(s.backend, s.cam, s.light)
+        i = i + 1
+    }
+    return core.backend_frame_pixels(s.backend)
+}
+
+keep(s: *Scene) { memcpy(g_seen, drawn(s), (WIDTH * HEIGHT * 4) as long) }
+
+differs(s: *Scene) -> int {
+    a = (drawn(s) as uint8[])[0..WIDTH * HEIGHT * 4]
+    b = (g_seen as uint8[])[0..WIDTH * HEIGHT * 4]
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if a[i] != b[i] { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// Frames until nothing waits: how many it took, or -1 past a thousand.
+until_there(s: *Scene) -> int {
+    n = 0
+    while engine.engine_textures_waiting(s.engine) > 0 {
+        engine.engine_update(s.engine, 0.016)
+        core.backend_render(s.backend, s.cam, s.light)
+        sleep(1)
+        n = n + 1
+        if n > 1000 { return 0 - 1 }
+    }
+    // The hold a finished one had of its own goes with the next frame.
+    engine.engine_update(s.engine, 0.016)
+    return n
+}
+
+card(s: *Scene, k: int) -> *Model {
+    m = loader.quad(1.6, 1.6)
+    core.model_set_diffuse(m, 1.0, 1.0, 1.0)
+    core.model_set_texture(m, image_path(k))
+    engine.engine_add_model(s.engine, m)
+    return m
+}
+
+path_of(m: *Model) -> string { return core.text(m.material.texture_path) }
+
+// `path` streamed onto a model against the same set by core.model_set_texture.
+as_set(name: string, s: *Scene, renderer: *VKRenderer, cutout: float) {
+    m = card(s, 0)
+    m.material.cutout = cutout
+    m.material.texture_stale = true
+    keep(s)
+    core.model_set_position(m, 50.0, 0.0, 0.0)
+    shown = differs(s)
+    core.model_set_position(m, 0.0, 0.0, 0.0)
+    check("${name}: the card is in the frame (${shown} bytes)", shown > 3000)
+    held = vulkan.renderer_texture_count(renderer)
+    engine.engine_stream_texture(s.engine, m, image_path(1))
+    check("${name}: it draws the picture it has until the new one is there", engine.engine_textures_waiting(s.engine) == 1 && string_is(path_of(m), image_path(0)) && differs(s) == 0)
+    frames = until_there(s)
+    check("${name}: then it has it, some frames on (${frames})", frames > 0 && string_is(path_of(m), image_path(1)) && differs(s) > 1000)
+    check("${name}: the one it had is let go (${vulkan.renderer_texture_count(renderer)} textures, ${held} before)", vulkan.renderer_texture_count(renderer) == held)
+    keep(s)
+    covered = vktexture.cover_width(m.material.texture_id)
+    engine.engine_remove_model(s.engine, m)
+    core.model_free(m)
+    n = card(s, 1)
+    n.material.cutout = cutout
+    n.material.texture_stale = true
+    off = differs(s)
+    check("${name}: what it draws is what one set at once draws (${off} bytes differ)", off == 0 && vktexture.cover_width(n.material.texture_id) == covered && (covered > 0) == (cutout > 0.0))
+    engine.engine_remove_model(s.engine, n)
+    core.model_free(n)
+}
+
+string_is(a: string, b: string) -> bool { return a == b }
+
+main() {
+    println("texture stream:")
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("texture stream: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    k = 0
+    while k < 4 {
+        write_image(k)
+        k = k + 1
+    }
+    g_seen = calloc(WIDTH * HEIGHT, 4)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 2.0, 0.6))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.2, 1.0, 0.3))
+    e = engine.engine_over(renderer as ptr, platform.API_VULKAN, cam, light)
+    s = Scene { engine: e, backend: &backend, cam: cam, light: light }
+
+    lone = card(&s, 0)
+    keep(&s)
+    engine.engine_stream_texture(e, lone, image_path(1))
+    check("with no pool it is set at once", string_is(path_of(lone), image_path(1)) && engine.engine_textures_waiting(e) == 0)
+    engine.engine_remove_model(e, lone)
+    core.model_free(lone)
+
+    jobs.start(4)
+    as_set("a picture", &s, renderer, 0.0)
+    as_set("a cutout", &s, renderer, 0.5)
+
+    // One after another, and one set by the program meanwhile.
+    a = card(&s, 0)
+    b = card(&s, 0)
+    engine.engine_stream_texture(e, a, image_path(1))
+    engine.engine_stream_texture(e, a, image_path(2))
+    engine.engine_stream_texture(e, b, image_path(1))
+    core.model_set_texture(b, image_path(3))
+    check("two wait", engine.engine_textures_waiting(e) == 2)
+    until_there(&s)
+    check("the last asked for is the one it gets", string_is(path_of(a), image_path(2)))
+    check("one set meanwhile stays", string_is(path_of(b), image_path(3)))
+
+    // One picture for both, then one that is held already.
+    held = vulkan.renderer_texture_count(renderer)
+    engine.engine_stream_texture(e, a, image_path(1))
+    engine.engine_stream_texture(e, b, image_path(1))
+    until_there(&s)
+    check("one picture for two models is one texture (${vulkan.renderer_texture_count(renderer)}, ${held} before)",
+          vulkan.renderer_texture_count(renderer) == held - 1 && a.material.texture_id == b.material.texture_id && a.material.texture_id != 0)
+    core.model_set_texture(a, image_path(0))
+    drawn(&s)
+    engine.engine_stream_texture(e, a, image_path(1))
+    engine.engine_update(e, 0.016)
+    check("one the renderer holds is there with the next frame", engine.engine_textures_waiting(e) == 0 && a.material.texture_id == b.material.texture_id)
+
+    engine.engine_stream_texture(e, a, "build/texture_stream_none.png")
+    until_there(&s)
+    check("a file that is not there leaves it as it is", string_is(path_of(a), image_path(1)) && a.material.texture_id == b.material.texture_id)
+
+    engine.engine_stream_texture(e, a, image_path(2))
+    engine.engine_remove_model(e, a)
+    core.model_free(a)
+    check("one taken out waits for nothing", engine.engine_textures_waiting(e) == 0)
+    until_there(&s)
+    engine.engine_stream_texture(e, b, image_path(3))
+    engine.engine_free(e)
+    core.backend_remove_model(&backend, b)
+    core.model_free(b)
+    check("the engine freed meanwhile, the renderer holds nothing of it (${vulkan.renderer_texture_count(renderer)})", vulkan.renderer_texture_count(renderer) == 0)
+
+    vulkan.renderer_free(renderer)
+    jobs.stop()
+    core.light_free(light)
+    core.camera_free(cam)
+    free(g_seen)
+    if g_failures > 0 {
+        println("texture stream: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+    println("texture stream: all checks passed (${g_checks})")
+}

@@ -1136,6 +1136,17 @@ softbody.reset_all(walls)                        // a new race: every wall whole
   zone stronger than the push is not crushed at any speed. The unit's object is
   in no scene; a component on it hears the unit's side. `ae3d.worldsound` plays
   nothing for a soft contact: play the sound from `on_collision_enter`.
+- **Against each other.** With `def.meets` a unit pushes the ones beside it and
+  carries the ones on top, of its own set and of any other set that has it too.
+  They lie skin on skin, so stand them flush. Leave it off for units that never
+  touch: awake, a row that all touch costs about twice as much. Without it they
+  pass through each other.
+- **Several sets.** Sets of one `def.rate` on one physics are solved together,
+  so a body between a tyre wall and a foam block is stopped by both. Sets of
+  different rates are solved apart: they do not meet, and a body that touches
+  both is stopped by each as if alone. `step_ns` is the time of the shared solve.
+- **Folded onto itself.** `def.meets_itself` is for one with a slot or arms. A
+  plain block does not need it.
 - **Held against a wall.** The held side may stand flush to a static face, a few
   millimetres off it or inside it.
 - **A car's wheels.** A soft solid meets the car's colliders. For an open
