@@ -64,7 +64,7 @@ The neck's stiffness against published head-neck data, and blows that land in on
 
 `ae3d.physanim` gives each body two numbers, as Unreal's Physical Animation component (profile strengths, physics blend weights) and PuppetMaster's pin and muscle weights do:
 
-- **A mode**, what moves it: `MODE_KINEMATIC` (exactly where the animation has it; pushes what it meets, is not pushed), `MODE_DRIVEN` (pulled there by its anchor at a strength: hertz, force and torque), or `MODE_SIMULATED` (no anchor). The pelvis is never simulated while the figure stands.
+- **A mode**, what moves it: `MODE_KINEMATIC` (exactly where the animation has it; is not pushed, and pushes what it meets with no more than the figure's weight, #1079), `MODE_DRIVEN` (pulled there by its anchor at a strength: hertz, force and torque), or `MODE_SIMULATED` (no anchor). The pelvis is never simulated while the figure stands.
 - **A weight**, how it is drawn: 0 exactly as the animation has it, 1 wholly from its body, between that share of the way, eased (`set_weight(pa, bone, weight, seconds)`).
 
 Underneath, `ae3d.physics` gives three drives. `ragdoll_follow(r)` drives each mapped bone's kinematic anchor to where the rig has it, the bodies following through their joints' springs (the pose drive); `ragdoll_release` lets the anchors go. `ragdoll_power(r, torque, assist)` plays the rig through the joints' motors within a torque budget instead. `ragdoll_aim(r, bone, rotation)` drives one bone to a rotation in the world from wherever its parent is, instead of to the rig's pose (`ragdoll_clear_aim`, `ragdoll_clear_aims`): what the protective fall's reach and tuck are made of.
