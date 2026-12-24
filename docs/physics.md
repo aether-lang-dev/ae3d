@@ -513,8 +513,7 @@ not bodies at all but a model each, stepped with the world.
   damper act on the road under it as it comes. There are enough sub-steps
   for no more than 0.3 m of road to pass between two (a contact patch's
   length) and for the hop to turn no more than 0.62 rad in one. Through the
-  step, the chassis answers the struts: each mount moves as the rigid
-  chassis moves under the change in their pushes since the step began.
+  step the chassis answers (below).
   Give the
   chassis body the sprung mass (the car's less four unsprung): the wheels
   weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
@@ -527,18 +526,35 @@ not bodies at all but a model each, stepped with the world.
   23 Hz hop 140 degrees late. The strut's damper then fed the hop: a front
   tyre's load at rest swung 550 to 2,260 N and grew, and at 70 m/s on a
   class A road the tyre was off the road more than half the time and the
-  car slowed from 70 to 45 m/s. The chassis's own modes, under 5 Hz, are
-  still the world's, a step late. A step's load is its sub-steps' mean.
+  car slowed from 70 to 45 m/s. A step's load is its sub-steps' mean.
+- **The chassis answers within the step** (#1800): the struts, the tyres
+  and the wheels share one set of sub-steps, in which the chassis moves as
+  the forces on it (its weight, the air, every strut and tyre) will have
+  the world's step move it. Held at the speed the step began with, it met
+  each spring a step late, which feeds a spring: near standstill a tyre is
+  one, its stiffness over its relaxation length. `spec_formula` on its
+  brakes, given a yaw rate of 1e-6 rad/s, shook itself to
+  0.42 rad/s at 60 Hz and 0.33 at 120 Hz. It comes to rest now, under
+  1e-9 rad/s after six seconds at 60, 120, 240 and 480 Hz, as `spec_gt`
+  does, on rigid wheels and riding ones (`tests/test_vehicle_stand.ae`).
+  On a slope of one in five it creeps at 5 to 7 mm/s, its tyres' slip at
+  the 0.5 m/s their lag runs no slower than (#1801). A kinematic chassis
+  answers nothing.
+
   Over the same 1/60 s windows, at 70 m/s on class A
-  (`tests/test_tyre_ride.ae`, 2026-12-08), a front tyre's load swings:
+  (`tests/test_tyre_ride.ae`, 2026-12-24), a front tyre's load swings, and
+  is off the road:
 
   | the world stepped at | 60 Hz | 90 Hz | 120 Hz | 240 Hz | 500 Hz | 1 kHz |
   |---|---|---|---|---|---|---|
-  | load swing over 1/60 s | 43% | 40% | 44% | 48% | 52% | 53% |
+  | load swing over 1/60 s | 54% | 53% | 54% | 55% | 55% | 55% |
+  | before #1800 | 43% | 40% | 44% | 48% | 52% | 53% |
+  | off the road | 2.7% | 4.5% | 5.4% | 6.6% | 7.4% | 8.0% |
 
-  For a load within a few percent of the fine step's, step the world at
-  240 Hz or more (`engine.set_fixed_step`), as racing simulators step their
-  cars at 333 to 400 Hz.
+  So a game's 60 Hz has the load's swing within 4% of the fine step's. The
+  shortest hops off the road still want 240 Hz or more
+  (`engine.set_fixed_step`); racing simulators step their cars at 333 to
+  400 Hz.
 - **The tyre's cylinder** (`set_wheel_cast(spec, corner, WHEEL_CYLINDER,
   width)`, #1510): the wheel meets the ground with its tyre, not with a ray
   from its hub. The rim's two circles, `width` apart across the axle and
@@ -1155,6 +1171,54 @@ softbody.reset_all(walls)                        // a new race: every wall whole
   stay the same. The cylinders do not steer or move with the suspension.
 
 `tools/softbody_showcase.ae` draws the wall above.
+
+## Sand and water
+
+`ae3d.granular` puts sand, gravel and water in the physics world: aephysics'
+grains and liquids, stepped with it. They push the scene's bodies and are
+pushed by them.
+
+![Sand pours into a heap in a timber pit](images/sand.gif)
+
+```aether
+import ae3d.granular
+
+sand = granular.sand(e, 0.022, 20000)             // radius in metres, the most there can be
+granular.fill(sand, low, high)                    // a box of them, at rest
+granular.add(sand, at, velocity)                  // or one at a time
+granular.surface(sand, low, core.vec3(high.x, top, high.z))
+
+water = granular.water(e, 0.05, 6000)             // drops 0.1 m apart
+granular.fill(water, low, high)
+granular.surface(water, low, core.vec3(high.x, top, high.z))
+```
+
+- **Without `surface`** each grain is drawn as a chip of stone: gravel, shingle.
+- **With it** they are drawn as what they stand for. Water is a closed mesh
+  about its drops (`aephysics.surface`), so a wave that curls over keeps its
+  hollow and a drop alone is a small ball. Fine sand is a sheet, and what flies
+  clear of it is drawn as a puff of 40 small grains.
+- `surface_height(g, x, z)` is how high it stands there, for sounds or feet.
+- `airborne(g)` is how many are in the air, for a splash's sound.
+- They are drawn between the last two steps, as bodies are:
+  `drawn_place(g, id)` is where one is drawn, `place(g, id)` where the last
+  step left it.
+- `drops_below(g, y)` takes out what falls under `y`. `substeps(g, n)` makes a
+  deep heap stiffer. `awake(g)` is how many still move.
+- A body in water should be five drops wide or more: a smaller one may rest on
+  a layer of drops over the floor.
+
+Under a surface the grains only carry what is drawn, so take them as large as
+the bodies and furrows allow: 20,000 of 22 mm hold what 30,000 of 19 mm do, for
+two thirds of the step. A bed at rest costs neither a step nor a surface. The
+sand scene takes 8.8 ms a frame while it pours, 6.1 of them in the physics
+(RTX 4070 Ti, 1280x800, traced light). The dam break's 4,800 drops take 8.2 ms,
+2.6 of them making the mesh on an i7-13700K's workers.
+
+`examples/sand.ae` pours a heap and ploughs it; `examples/dam_break.ae` lets a
+tank of water go onto crates and a stone. `tests/test_granular.ae` checks that
+sand holds a slope and water does not, that an iron block digs in, that a crate
+of half water's density floats half under, and that a run repeats to the bit.
 
 ## Characters
 

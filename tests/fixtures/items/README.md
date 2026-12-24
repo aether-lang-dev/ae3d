@@ -14,6 +14,7 @@ the pommel) at the origin, its front (the edge's way, the muzzle's) +z.
 | `bat.item` | a baseball bat, two-handed | 0.84 | 0.9 |
 | `pistol.item` | a 9 mm pistol, its grip raked 18 degrees, a trigger, a sight; aimed held out in both hands | 0.19 | 0.85 |
 | `rifle.item` | an assault rifle: a pistol grip, a fore-end for the other hand, a trigger | 0.95 | 3.6 |
+| `wheel_gun.item` | a racing wheel gun: a pistol grip, the second hand round its body, a trigger, a working end (its socket) | 0.21 | 8.2 |
 | `bowl.item` | a soup bowl, 26 cm across, cradled from under its sides in both hands, a carry pose | 0.26 | 0.8 |
 
 A kind declares:
@@ -60,6 +61,11 @@ A kind declares:
   far as the wrists, the trunk and the other arm allow;
 - `grip off ... aimed`: a second grip held only while the item is aimed or
   at a ready (a pistol's support hand), the item one-handed otherwise;
+- `work <point> <way>`: a tool's working end and the way it works along (a
+  socket's face and its axis, a drill's tip, a nozzle's mouth). Put to its
+  work (`items.work`), that end goes on a point of the world along a way of
+  the world, both hands on their grips; a second grip that is `aimed` is
+  held then too;
 - `carry neutral`: carried in the main hand, when not aimed, at a ready or
   swung, with the wrist straight (ikrig.hands_wrist_neutral): its front
   along the forearm, not where the take's relaxed wrist points it (a
