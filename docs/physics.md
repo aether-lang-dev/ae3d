@@ -1260,7 +1260,7 @@ The capsule rides a step height (0.35 m) above the feet, so a kerb or a stair lo
 
 A foot, a get-up and a meter all ask what a point stands on. The static world answers, by rays that only read it, so they may run from the job pool's threads ([performance.md](motion/performance.md#the-job-pool)):
 - `ray_static_ground(p, origin, direction, reach, least_up)`: the first static surface along a ray that faces up at least `least_up` (a cosine); steeper ones are passed.
-- `ground_below(p, at, look_up, look_down, least_up)`: the ground under `at` as a foot reads it, looked for from `look_up` over it, or from just under the underside of whatever is over it nearer than that, down to `look_down` under it. A foot under something stands on what is under it: read from over it, a heel 6 cm under a bench's edge took the bench's top for its ground and the figure stood on the bench, 45 cm up.
+- `ground_below(p, at, look_up, look_down, least_up)`: the ground under `at` as a foot reads it, looked for from `look_up` over it, or from just under the underside of whatever is over it nearer than that, down to `look_down` under it. A foot under something stands on what is under it: read from over it, a heel 6 cm under a bench's edge took the bench's top for its ground and the figure stood on the bench, 45 cm up. A planted foot whose edge goes from under it is let down onto the lower ground on a spring; onto higher ground it stands at once, so it is never drawn inside a kerb on its way up (#1815).
 - `physics.set_static_query_cache(p, true)` shares a snapshot of the static
   tree across ground, ceiling, penetration and static ray queries in a
   world. Use it for crowds that cast many probes around moving bodies.
