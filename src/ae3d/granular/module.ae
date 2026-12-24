@@ -13,16 +13,20 @@
 //   granular.surface(sea, low, core.vec3(high.x, top, high.z))
 //
 // By themselves the grains are one instanced draw: gravel, shingle. With a
-// surface they are drawn as what they stand for, fine sand or water, as films
-// do it: a sheet over them, each column as high as those in it stand, and each
-// one thrown clear of it a puff of FINE small ones.
+// surface they are drawn as what they stand for. Water is a closed mesh about
+// its drops (aephysics.surface): a wave that curls over keeps its hollow, a drop
+// alone is a small ball. Fine sand is a sheet, each column as high as those in
+// it stand, and each grain thrown clear of it a puff of FINE small ones.
 import std.heap
 import aephysics.grains
+import aephysics.surface as skins
 import ae3d.core
 import ae3d.engine
 import ae3d.behaviour
 import ae3d.loader
 import ae3d.physics
+import ae3d.geometry
+import ae3d.jobs
 
 exports (
     Granular, sand, water, add, fill, count, place, awake, surface, surface_height, airborne, drawn_place, substeps, drops_below, colour, inner, model, granular_free
@@ -41,13 +45,12 @@ const SPRAY = 5.0
 // this many radii about it.
 const FINE = 40
 const FINE_SAND = 0.10
-const FINE_WATER = 0.16
 const SPREAD = 1.7
 const PUFFS = 64
 // Sand faster than this is in the air, not in the heap, m/s: what slides down
 // a heap goes slower.
 const FALLING = 1.0
-// How far under its floor the sheet lies where there is no water.
+// How far under its floor the sheet lies where there is nothing.
 const DRY = 0.02
 
 struct Granular {
@@ -75,7 +78,10 @@ struct Granular {
     red: float
     green: float
     blue: float
-    sheet: ptr                         // *Model, the water's surface, or null
+    sheet: ptr                         // *Model, the surface, or null
+    skin: ptr                          // *Surface, aephysics' own mesh about the drops, or null
+    rows: ptr                          // f32[rows_room * 9], its vertices as the engine lays them out
+    rows_room: int
     heights: ptr                       // float[nx * nz]
     work: ptr
     held: ptr                          // int[nx * nz]: drops over each cell
@@ -123,6 +129,9 @@ made(e: *Engine, radius: float, most: int, liquid: bool) -> *Granular {
     g.drawn_n = 0 - 1
     g.tints = calloc(most * 3, 8)
     g.sheet = null
+    g.skin = null
+    g.rows = null
+    g.rows_room = 0
     g.heights = null
     g.work = null
     g.held = null
@@ -180,6 +189,8 @@ granular_free(g: *Granular) {
     free(g.tints)
     free(g.before)
     if g.stood != null { free(g.stood) }
+    if g.skin != null { skins.destroy(g.skin as *Surface) }
+    if g.rows != null { free(g.rows) }
     if g.fines != null { free(g.fines) }
     if g.puffs != null { free(g.puffs) }
     if g.heights != null { free(g.heights) }
@@ -339,7 +350,7 @@ drawn(state: ptr, e: *Engine) {
         core.model_set_instance_positions(ball, g.places, shown)
         if g.fines != null { core.model_set_instance_colors(ball, g.fines, shown) } else { core.model_set_instance_colors(ball, g.tints, shown) }
     }
-    if g.sheet != null { sheet_laid(g) }
+    if g.skin != null { skin_laid(g, n) } else if g.sheet != null { sheet_laid(g) }
 }
 
 // Grain `i`, in the air at `at`, as FINE small ones trailing behind it as it
@@ -384,10 +395,10 @@ puffs_made(g: *Granular) {
     }
 }
 
-// --- the water's surface --------------------------------------------------------------------------------------
+// --- the surface ----------------------------------------------------------------------------------------------
 
-// Drawn as a sheet with sides over the level box from `low` (its floor) to
-// `high`: a tank, a basin, a pit. Its model, for its material.
+// Drawn as sand or water, in the level box from `low` (its floor) to `high`: a
+// tank, a basin, a pit. Its model, for its material.
 surface(g: *Granular, low: Vec3, high: Vec3) -> *Model {
     if g.sheet != null { return g.sheet as *Model }
     g.cell = 2.0 * g.radius
@@ -403,6 +414,20 @@ surface(g: *Granular, low: Vec3, high: Vec3) -> *Model {
     g.held = calloc(cells, 4)
     g.stood = calloc(cells, 8)
     m = core.model_new()
+    if g.liquid {
+        g.skin = skins.create() as ptr
+        g.sheet = m as ptr
+        core.model_matte(m, 0.02, 0.13, 0.17)
+        core.model_set_pbr(m, 0.0, 0.05)
+        core.model_set_alpha(m, 0.60)
+        core.model_set_casts_shadow(m, false)
+        core.model_set_nearest_only(m, true)
+        core.model_update_matrix(m)
+        skin_laid(g, count(g))
+        g.at_rest = false
+        engine.add_model(g.engine as *Engine, m)
+        return m
+    }
     up = core.vec3(0.0, 1.0, 0.0)
     round = 2 * (g.nx + g.nz) - 4
     core.mesh_reserve(m.mesh, cells + round * 2, (g.nx - 1) * (g.nz - 1) * 6 + round * 6)
@@ -442,20 +467,12 @@ surface(g: *Granular, low: Vec3, high: Vec3) -> *Model {
     }
     core.model_update_matrix(m)
     core.model_recalculate_bounds(m)
-    if g.liquid {
-        core.model_matte(m, 0.02, 0.13, 0.17)
-        core.model_set_pbr(m, 0.0, 0.05)
-        core.model_set_alpha(m, 0.60)
-        core.model_set_casts_shadow(m, false)
-    } else {
-        core.model_matte(m, g.red, g.green, g.blue)
-        core.model_set_pbr(m, 0.0, 0.95)
-        core.model_set_specular(m, 0.03, 0.03, 0.03)
-        // Its quartz, grain by grain.
-        core.model_set_glitter(m, 0.25, 900.0, 40.0)
-    }
+    core.model_matte(m, g.red, g.green, g.blue)
+    core.model_set_pbr(m, 0.0, 0.95)
+    core.model_set_specular(m, 0.03, 0.03, 0.03)
+    // Its quartz, grain by grain.
+    core.model_set_glitter(m, 0.25, 900.0, 40.0)
     size = g.radius * FINE_SAND
-    if g.liquid { size = g.radius * FINE_WATER }
     core.model_set_scale(g.model as *Model, size, size, size)
     puffs_made(g)
     g.at_rest = false
@@ -463,9 +480,8 @@ surface(g: *Granular, low: Vec3, high: Vec3) -> *Model {
     fines = (g.fines as float[])[0..g.room * 3]
     i = 0
     while i < g.room {
-        shade = 1.0
         // Lit through, a thin fall of sand is paler than the heap.
-        if !g.liquid { shade = 1.2 + 0.7 * chance(g) }
+        shade = 1.2 + 0.7 * chance(g)
         fines[i * 3] = g.red * shade
         fines[i * 3 + 1] = g.green * shade
         fines[i * 3 + 2] = g.blue * shade
@@ -560,7 +576,7 @@ sheet_heights(g: *Granular, n: int) -> int {
         }
         if flies {
             g.flying = g.flying + 1
-            shown = puff(g, i, at, shown)
+            if !g.liquid { shown = puff(g, i, at, shown) }
         } else {
             // To the four nodes about it: by the nearest alone, a node with
             // no drop at its own place was a hole.
@@ -610,6 +626,82 @@ sheet_heights(g: *Granular, n: int) -> int {
         pass = pass + 1
     }
     return shown
+}
+
+// The water's mesh, made anew about its `n` drops where they are drawn. It may
+// reach half a drop's spacing into a wall: what is that near outside the box is
+// put back on its side, flat against the glass.
+skin_laid(g: *Granular, n: int) {
+    m = g.sheet as *Model
+    s = g.skin as *Surface
+    // `places` has room: with a surface no drop is drawn by itself.
+    spots = (g.places as Vec3[])[0..g.most]
+    i = 0
+    while i < n {
+        spots[i] = drawn_place(g, i)
+        i = i + 1
+    }
+    skins.build(s, spots, n, 2.0 * g.radius, 0.0, jobs.scheduler())
+    // Nothing to draw is no mesh at all: the last one is hidden.
+    m.visible = s.triangle_count > 0
+    if s.triangle_count == 0 { return }
+    if s.vertex_count > g.rows_room {
+        if g.rows != null { free(g.rows) }
+        g.rows_room = s.vertex_count + s.vertex_count / 2
+        g.rows = calloc(g.rows_room * 9, 4)
+    }
+    rows = (g.rows as f32[])[0..g.rows_room * 9]
+    points = skins.vertices(s)
+    slopes = skins.normals(s)
+    near = 2.0 * g.radius
+    i = 0
+    while i < s.vertex_count {
+        p = points[i]
+        nx = slopes[i].x as float
+        ny = slopes[i].y as float
+        nz = slopes[i].z as float
+        if p.y < g.low.y && p.y > g.low.y - near {
+            p.y = g.low.y
+            nx = 0.0
+            ny = 0.0 - 1.0
+            nz = 0.0
+        }
+        if p.x < g.low.x && p.x > g.low.x - near {
+            p.x = g.low.x
+            nx = 0.0 - 1.0
+            ny = 0.0
+            nz = 0.0
+        } else if p.x > g.high.x && p.x < g.high.x + near {
+            p.x = g.high.x
+            nx = 1.0
+            ny = 0.0
+            nz = 0.0
+        }
+        if p.z < g.low.z && p.z > g.low.z - near {
+            p.z = g.low.z
+            nx = 0.0
+            ny = 0.0
+            nz = 0.0 - 1.0
+        } else if p.z > g.high.z && p.z < g.high.z + near {
+            p.z = g.high.z
+            nx = 0.0
+            ny = 0.0
+            nz = 1.0
+        }
+        row = rows[i * 9..i * 9 + 9]
+        row[0] = p.x
+        row[1] = p.y
+        row[2] = p.z
+        row[3] = 0.0
+        row[4] = 0.0
+        row[5] = nx
+        row[6] = ny
+        row[7] = nz
+        row[8] = 1.0
+        i = i + 1
+    }
+    geometry.mesh_clear(m.mesh)
+    geometry.mesh_append_raw(m.mesh, g.rows, s.vertex_count, skins.indices(s) as ptr, s.triangle_count * 3)
 }
 
 sheet_laid(g: *Granular) {

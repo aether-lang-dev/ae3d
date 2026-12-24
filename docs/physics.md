@@ -1194,11 +1194,10 @@ granular.surface(water, low, core.vec3(high.x, top, high.z))
 ```
 
 - **Without `surface`** each grain is drawn as a chip of stone: gravel, shingle.
-- **With it** they are drawn as what they stand for. A sheet lies over them,
-  fine sand or clear water, and what flies clear of it is drawn as a puff of 40
-  small ones. The sheet has one height a column, so a wave that curls over is
-  drawn without its hollow.
-  Water that runs over a body is water, not spray.
+- **With it** they are drawn as what they stand for. Water is a closed mesh
+  about its drops (`aephysics.surface`), so a wave that curls over keeps its
+  hollow and a drop alone is a small ball. Fine sand is a sheet, and what flies
+  clear of it is drawn as a puff of 40 small grains.
 - `surface_height(g, x, z)` is how high it stands there, for sounds or feet.
 - `airborne(g)` is how many are in the air, for a splash's sound.
 - They are drawn between the last two steps, as bodies are:
@@ -1211,9 +1210,10 @@ granular.surface(water, low, core.vec3(high.x, top, high.z))
 
 Under a surface the grains only carry what is drawn, so take them as large as
 the bodies and furrows allow: 20,000 of 22 mm hold what 30,000 of 19 mm do, for
-two thirds of the step. A bed at rest costs neither a step nor a sheet. The
+two thirds of the step. A bed at rest costs neither a step nor a surface. The
 sand scene takes 8.8 ms a frame while it pours, 6.1 of them in the physics
-(RTX 4070 Ti, 1280x800, traced light).
+(RTX 4070 Ti, 1280x800, traced light). The dam break's 4,800 drops take 8.2 ms,
+2.6 of them making the mesh on an i7-13700K's workers.
 
 `examples/sand.ae` pours a heap and ploughs it; `examples/dam_break.ae` lets a
 tank of water go onto crates and a stone. `tests/test_granular.ae` checks that
