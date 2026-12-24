@@ -4,7 +4,7 @@ Things a figure holds by their handles: a knife, a sword, an axe, a bowl, a rifl
 
 ## A kind is data
 
-A kind is a file (`tests/fixtures/items/README.md` lists every line): its handle (a segment and a radius in the item's frame), where along it the main hand goes and the stretch a second hand may slide along, a trigger for the index, an edge, its mass and centre, the sockets it is carried at, an aim frame, a sight or a butt, and the takes that swing it. The kinds in the repository are a knife, an arming sword, a longsword, a felling axe, a baseball bat, a 9 mm pistol, an assault rifle and a soup bowl, each with a real one's lengths and mass.
+A kind is a file (`tests/fixtures/items/README.md` lists every line): its handle (a segment and a radius in the item's frame), where along it the main hand goes and the stretch a second hand may slide along, a trigger for the index, an edge, its mass and centre, the sockets it is carried at, an aim frame, a sight or a butt, and the takes that swing it. The kinds in the repository are a knife, an arming sword, a longsword, a felling axe, a baseball bat, a 9 mm pistol, an assault rifle, a racing wheel gun and a soup bowl, each with a real one's lengths and mass.
 
 **The grips rule.** A thing is held by where it is gripped and by what it weighs, not by a pose made for it. The hand closes on the handle until the fingers touch it (`ikrig.hands_wrap`), the index lies on the trigger (`hands_trigger`), a second hand goes on its own grip, and the item rides on the main hand as on a socket. Its weight leans the trunk away from it (`ikrig.hands_load`), slows the walk by half its share of the body's mass (`character.laden_pace`) and slows its swings by the arm's and the item's inertia about the shoulder. So a heavy thing changes the gait and a light one barely does. `tests/test_hold_pistol.ae` prints the posture with the 0.85 kg pistol carried beside the same person with empty hands, on 2026-11-30 at `83958b0e`: walking, the chest leans 6.49 degrees against 6.61 and the right hand rides 2.06 cm under the pelvis against 2.34.
 
@@ -20,7 +20,8 @@ held = items.hold(pistol, character.animator_of(hero), 1)   // in the right hand
 - `hold(it, a, side)` puts it in a hand at once (0 left, 1 right);
 - `carry(it, a, socket)` puts it at a socket on the body (a hip, a thigh holster), and `draw` and `sheathe` take it to the hand and back over `REACH` (0.5 s) and `RETURN` (0.4 s), the item never jumping;
 - `swing(it, n)` plays its kind's swing take, its edge swept against the world each step (`hits`, `hit_object`, `hit_ragdoll`);
-- `aim(it, point, weight)`, `ready(it, how)` and `aim_off(it)`, below.
+- `aim(it, point, weight)`, `ready(it, how)` and `aim_off(it)`, below;
+- `work(it, at, way, roll)` and `work_off(it)` put a tool to its work, below.
 
 A kind with `carry neutral` (the pistol) is carried with the wrist straight, its front along the forearm (`ikrig.hands_wrist_neutral`): left on a walk's relaxed hand, a pistol grip's 18 degree rake pointed the muzzle in at the thigh (#1097).
 
@@ -52,6 +53,17 @@ items.aim_off(pistol)                                  // lowered to the carry, 
 items.ready(pistol, items.READY_AIM)
 character.look_ahead(hero)
 ```
+
+## A tool at its work
+
+A wheel gun on a nut, a drill on a hole, a nozzle in a filler: the point is a few centimetres from the grip, and an aim is the wrong tool for it, because turning the trunk moves the grip by as much as the point is away. `work(it, at, way, roll)` (#1803) places the tool from the work instead, as UE5 drives a two-handed tool from the tool with both hands' IK on its sockets. Its kind names its working end (`work <point> <way>`); that end goes on the world point `at`, along the world's `way`, turned `roll` radians about it.
+
+- **The hands** both stay on their grips: the main hand brings the tool there, the second holds it where its kind says.
+- **The trunk** helps only with what the arms do not reach alone (`ikrig.hands_hold_reach`): up to 60 degrees of bend and 35 of twist, spread up the spine.
+- **Out of reach** of both, the tool stops short, still along its way and in both hands. `work_short(it)` says by how many metres, so the game can move the person.
+- Call it every step to follow work that moves. Given other work, the hands take the tool there at 0.8 m/s on average (`WORK_PACE`). `work_off(it)` lets go, and the tool comes back to the carry. It is not aimed or swung while at its work.
+
+`tests/test_tool_work.ae` (38 checks, 2026-12-24): the UE5 mannequin with an 8.2 kg wheel gun, its socket put on six points before it. At all six the socket is on its point and its way, and both palms on their grips, to under a thousandth of a millimetre. The furthest, 0.78 m ahead at 1.0 m high, brings the trunk over 21 degrees; within the arms' reach it stays as the take has it. Between works no hand passes 1.2 m/s, and no arm joint turns faster than the takes' own.
 
 ## What it is held to
 
