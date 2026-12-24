@@ -1198,7 +1198,12 @@ granular.surface(water, low, core.vec3(high.x, top, high.z))
   fine sand or clear water, and what flies clear of it is drawn as a puff of 40
   small ones. The sheet has one height a column, so a wave that curls over is
   drawn without its hollow.
+  Water that runs over a body is water, not spray.
 - `surface_height(g, x, z)` is how high it stands there, for sounds or feet.
+- `airborne(g)` is how many are in the air, for a splash's sound.
+- They are drawn between the last two steps, as bodies are:
+  `drawn_place(g, id)` is where one is drawn, `place(g, id)` where the last
+  step left it.
 - `drops_below(g, y)` takes out what falls under `y`. `substeps(g, n)` makes a
   deep heap stiffer. `awake(g)` is how many still move.
 - A body in water should be five drops wide or more: a smaller one may rest on

@@ -25,7 +25,7 @@ import ae3d.loader
 import ae3d.physics
 
 exports (
-    Granular, sand, water, add, fill, count, place, awake, surface, surface_height, substeps, drops_below, colour, inner, model, granular_free
+    Granular, sand, water, add, fill, count, place, awake, surface, surface_height, airborne, drawn_place, substeps, drops_below, colour, inner, model, granular_free
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -57,6 +57,9 @@ struct Granular {
     behaviour: ptr                     // *Behaviour
     model: ptr                         // *Model, a grain, instanced
     places: ptr                        // float[most * 3], as drawn
+    before: ptr                        // Vec3[most], where the step before left each
+    flying: int                        // in the air, as last drawn
+    stood: ptr                         // float[nx * nz]: how much of each column is bodies, m; -1 not asked
     tints: ptr                         // float[most * 3], by id
     most: int
     room: int                          // how many the model draws at most
@@ -111,6 +114,9 @@ made(e: *Engine, radius: float, most: int, liquid: bool) -> *Granular {
     g.below = 0.0 - 50.0
     g.seed = 7
     g.places = calloc(g.room * 3, 8)
+    g.before = calloc(most, sizeof(Vec3))
+    g.flying = 0
+    g.stood = null
     g.fines = null
     g.puffs = null
     g.at_rest = false
@@ -139,7 +145,9 @@ made(e: *Engine, radius: float, most: int, liquid: bool) -> *Granular {
     core.model_set_instance_draw_count(ball, 0)
     g.model = ball as ptr
     b = engine.behaviour_new("granular", g as ptr)
-    b.update = drawn
+    // With the poses, where the frame's place between the last two steps is
+    // known: a ball's water is then drawn at the ball's own time.
+    b.pose = drawn
     engine.add_behaviour(e, b)
     g.behaviour = b as ptr
     physics.physics_add_step_hook(g.physics as *Physics, stepped, null, null, g as ptr)
@@ -170,6 +178,8 @@ granular_free(g: *Granular) {
     if g.sheet != null { (g.sheet as *Model).visible = false }
     free(g.places)
     free(g.tints)
+    free(g.before)
+    if g.stood != null { free(g.stood) }
     if g.fines != null { free(g.fines) }
     if g.puffs != null { free(g.puffs) }
     if g.heights != null { free(g.heights) }
@@ -214,6 +224,8 @@ add(g: *Granular, at: Vec3, v: Vec3) -> int {
     if count(g) >= g.most { return 0 - 1 }
     id = grains.add(g.grains as *Grains, at, v)
     if id < 0 { return id }
+    was = (g.before as Vec3[])[0..g.most]
+    was[id] = at
     tints = (g.tints as float[])[0..g.most * 3]
     shade = 1.0
     if !g.liquid {
@@ -263,6 +275,12 @@ fill(g: *Granular, low: Vec3, high: Vec3) -> int {
 stepped(state: ptr, dt: float) {
     g = state as *Granular
     inside = g.grains as *Grains
+    was = (g.before as Vec3[])[0..g.most]
+    i = grains.count(inside) - 1
+    while i >= 0 {
+        was[i] = grains.place(inside, i)
+        i = i - 1
+    }
     grains.step_in(physics.physics_world_id(g.physics as *Physics), inside, dt, g.steps)
     // The last one takes a removed one's id, and its colour.
     tints = (g.tints as float[])[0..g.most * 3]
@@ -271,6 +289,7 @@ stepped(state: ptr, dt: float) {
         if grains.place(inside, i).y < g.below {
             last = grains.count(inside) - 1
             grains.remove(inside, i)
+            was[i] = was[last]
             tints[i * 3] = tints[last * 3]
             tints[i * 3 + 1] = tints[last * 3 + 1]
             tints[i * 3 + 2] = tints[last * 3 + 2]
@@ -279,7 +298,20 @@ stepped(state: ptr, dt: float) {
     }
 }
 
-drawn(state: ptr, e: *Engine, dt: float) {
+// Where grain `id` is drawn: between the last two steps as the bodies are
+// (core.interp_frame), or where the last one left it.
+drawn_place(g: *Granular, id: int) -> Vec3 {
+    at = grains.place(g.grains as *Grains, id)
+    share = core.interp_frame()
+    if share < 0.0 || share >= 1.0 { return at }
+    was = (g.before as Vec3[])[0..g.most][id]
+    return core.v3_add(was, core.v3_mul(core.v3_sub(at, was), share))
+}
+
+// How many were in the air as last drawn with a surface: spray, falling sand.
+airborne(g: *Granular) -> int { return g.flying }
+
+drawn(state: ptr, e: *Engine) {
     g = state as *Granular
     n = count(g)
     // At rest, and drawn as it lies: nothing to do. Drawn once more after
@@ -293,7 +325,7 @@ drawn(state: ptr, e: *Engine, dt: float) {
     shown = 0
     if g.sheet == null {
         while shown < n {
-            at = grains.place(g.grains as *Grains, shown)
+            at = drawn_place(g, shown)
             places[shown * 3] = at.x
             places[shown * 3 + 1] = at.y
             places[shown * 3 + 2] = at.z
@@ -369,6 +401,7 @@ surface(g: *Granular, low: Vec3, high: Vec3) -> *Model {
     g.heights = calloc(cells, 8)
     g.work = calloc(cells, 8)
     g.held = calloc(cells, 4)
+    g.stood = calloc(cells, 8)
     m = core.model_new()
     up = core.vec3(0.0, 1.0, 0.0)
     round = 2 * (g.nx + g.nz) - 4
@@ -463,6 +496,24 @@ cell_of(g: *Granular, at: Vec3) -> int {
     return i * g.nz + k
 }
 
+// How much of column `c`'s height bodies take up, m, by a ray from each end:
+// the water over a ball stands on it, and is not in the air.
+bodies_in(g: *Granular, c: int) -> float {
+    p = g.physics as *Physics
+    tall = g.high.y - g.low.y
+    x = node_x(g, c / g.nz) + 0.5 * g.cell
+    z = node_z(g, c % g.nz) + 0.5 * g.cell
+    edge = 0.1 * g.radius
+    down = physics.ray_distance(p, core.vec3(x, g.high.y, z), core.vec3(0.0, 0.0 - 1.0, 0.0), tall - edge)
+    if down < 0.0 { return 0.0 }
+    // None from below: it rests on the floor, the ray starting inside it.
+    up = physics.ray_distance(p, core.vec3(x, g.low.y + edge, z), core.vec3(0.0, 1.0, 0.0), tall - edge)
+    if up < 0.0 { up = 0.0 }
+    thick = tall - down - up
+    if thick < 0.0 { return 0.0 }
+    return thick
+}
+
 // Each node as high as the highest one by it that is not in the air, then
 // smoothed: those under the sheet do not show in it. Those in the air are
 // clear of what is about them: water over what its column holds, sand in
@@ -471,36 +522,44 @@ cell_of(g: *Granular, at: Vec3) -> int {
 sheet_heights(g: *Granular, n: int) -> int {
     cells = g.nx * g.nz
     held = (g.held as int[])[0..cells]
+    stood = (g.stood as float[])[0..cells]
+    g.flying = 0
     h = (g.heights as float[])[0..cells]
     w = (g.work as float[])[0..cells]
     dry = g.low.y - DRY
     c = 0
     while c < cells {
         held[c] = 0
+        stood[c] = 0.0 - 1.0
         h[c] = dry
         c = c + 1
     }
     i = 0
     while g.liquid && i < n {
-        c = cell_of(g, grains.place(g.grains as *Grains, i))
+        c = cell_of(g, drawn_place(g, i))
         if c >= 0 { held[c] = held[c] + 1 }
         i = i + 1
     }
     shown = 0
     i = 0
     while i < n {
-        at = grains.place(g.grains as *Grains, i)
+        at = drawn_place(g, i)
         c = cell_of(g, at)
         flies = c < 0
         if !flies {
             if g.liquid {
-                flies = at.y > g.low.y + (held[c] as float) * 2.0 * g.radius + SPRAY * g.radius
+                clear = at.y - g.low.y - (held[c] as float) * 2.0 * g.radius - SPRAY * g.radius
+                if clear > 0.0 {
+                    if stood[c] < 0.0 { stood[c] = bodies_in(g, c) }
+                    flies = clear > stood[c]
+                }
             } else {
                 v = grains.velocity(g.grains as *Grains, i)
                 flies = v.x * v.x + v.y * v.y + v.z * v.z > FALLING * FALLING
             }
         }
         if flies {
+            g.flying = g.flying + 1
             shown = puff(g, i, at, shown)
         } else {
             // To the four nodes about it: by the nearest alone, a node with
