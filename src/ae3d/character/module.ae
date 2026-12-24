@@ -3154,7 +3154,7 @@ struct Planned {
     feet: ptr                      // *Feet: the animator's, what its frames' feet correction is read by (feet_correction)
     feet_work: ptr                 // a worker's poses to read it in, local and the rig's
     feet_worlds: ptr
-    feet_prev: float[]             // float[FEET_FLOATS]: a worker's feet correction of the frame before its block's first (feet_block)
+    feet_prev: float[]             // float[FEET_FLOATS]: a worker's feet correction of the frame before its block's first (turns_block)
     pelvis_known: bool             // the take's own fastest pelvis read (planned_pelvis_most): for take pelvis_take, the object at pelvis_at facing pelvis_facing
     pelvis_take: ptr
     pelvis_at: Vec3
@@ -5102,9 +5102,11 @@ try_begin(pl: *Planned, kind: int) {
 // the way round each joint goes run on from them here (play_ahead,
 // way_signs); then every frame planned and checked against the floor by
 // whichever worker takes it, on scratch poses of the worker's own, its
-// floor checks' raises kept back (check_lift); then each frame's feet and
-// turns from the frame before (feet_block); then, in order, the fastest
-// turn, the pelvis's speed and the raises (play_gather). Played one frame
+// floor checks' raises kept back (check_lift); then each frame's feet
+// (feet_block), what the ground under them jumped by eased over the frames
+// in order (raises_ease), and each frame's turns from the one before
+// (turns_block); then, in order, the fastest turn, the pelvis's speed and the
+// raises (play_gather). Played one frame
 // after another on this thread, a get-up's planning took up to 42 ms
 // (test_knockdowns), most of it here.
 plan_slower(pl: *Planned, r: *pose.Rig, t: *Take) -> (float, bool) {
@@ -5116,6 +5118,8 @@ plan_slower(pl: *Planned, r: *pose.Rig, t: *Take) -> (float, bool) {
     if pb.base <= n { jobs.parallel_for(play_block, n + 1 - pb.base, PLAY_GRAIN, pb as ptr) }
     drawn_keep(pl, pb, t, n)
     jobs.parallel_for(feet_block, n + 1, PLAY_GRAIN, pb as ptr)
+    raises_ease(pb, n)
+    jobs.parallel_for(turns_block, n + 1, PLAY_GRAIN, pb as ptr)
     // (A raise made here forgets the frames drawn: need_raised.)
     most, raised = play_gather(pl, r, pb)
     pl.fresh = true
@@ -5218,6 +5222,7 @@ struct Playback {
     mark_n: ptr                    // int[room]
     toes: ptr                      // float[room * 6]: each foot's toe as drawn at each frame, the ground's (feet_correction)
     feet_d: float[]                // float[room * FEET_JOINTS * 2 * 4]: the feet's correction of each leg joint at each frame, eased and whole (feet_correction)
+    raises: ptr                    // float[room * RAISE_FLOATS]: each foot's raise out of its ground at each frame, and what it is read from (feet_correction, raises_ease)
     workers: ptr[]                 // ptr[count]: a *Planned per worker, the plan read through it, the scratch its own
     count: int
     // The frames drawn already (play_ahead): 0 to `drawn` for the plan, the
@@ -5379,6 +5384,7 @@ playback_of(pl: *Planned, r: *pose.Rig, n: int) -> *Playback {
             free(pb.mark_n)
             free(pb.toes)
             free(pb.feet_d)
+            free(pb.raises)
         }
         pb.frames = frames as ptr
         pb.takes = takes as ptr
@@ -5395,6 +5401,7 @@ playback_of(pl: *Planned, r: *pose.Rig, n: int) -> *Playback {
         pb.mark_n = calloc(room, 4)
         pb.toes = calloc(room * 6, 8)
         pb.feet_d = (calloc(room * FEET_JOINTS * 2 * 4, 8) as float[])[0..room * FEET_JOINTS * 2 * 4]
+        pb.raises = calloc(room * RAISE_FLOATS, 8)
         pb.room = room
     }
     pb.rig = r as ptr
@@ -5447,6 +5454,7 @@ playback_free(p: ptr) {
         free(pb.mark_n)
         free(pb.toes)
         free(pb.feet_d)
+        free(pb.raises)
     }
     heap.free(pb)
 }
@@ -5811,20 +5819,124 @@ plan_share(pl: *Planned, f: int) -> float {
 // Floats a frame's feet correction takes (feet_correction).
 const FEET_FLOATS = FEET_JOINTS * 2 * 4
 
+// A foot's raise at a frame (Playback.raises): how far it is raised, 1 where
+// it is read (0 before the feet are on), 1 where the take has it down, its
+// swing's clearance, then each point of its sole's height (heel to pad, pad to
+// toe) and the ground's under each.
+const RAISE_READ = 1
+const RAISE_DOWN = 2
+const RAISE_CLEAR = 3
+const RAISE_POINTS = 4
+const SOLE_POINTS = ikrig.SOLE_SAMPLES + ikrig.TOE_SAMPLES + 2
+const RAISE_FOOT = RAISE_POINTS + 2 * SOLE_POINTS
+// Floats a frame's raises take, both feet's.
+const RAISE_FLOATS = 2 * RAISE_FOOT
+
 // Frames `start` to `end` of the playback, on worker `worker`'s plan: their
-// feet's correction read (feet_correction), then each one's turns from the
-// frame before (gather_frame). The frame before the first is the block's
-// own to read again, into the worker's feet_prev: read in a pass of their
-// own, the feet and the turns took a pass over the pool each, and each pass
-// costs some 26 us to begin and end (24 threads, #1056).
+// feet's correction read (feet_correction).
 feet_block(start: int, end: int, worker: int, context: ptr) {
     pb = context as *Playback
     w = pb.workers[worker] as *Planned
-    r = pb.rig as *pose.Rig
-    if start > 0 { feet_correction(w, r, pb, start - 1, w.feet_prev, 0) }
     f = start
     while f < end {
-        feet_correction(w, r, pb, f, pb.feet_d, f * FEET_FLOATS)
+        feet_correction(w, pb.rig as *pose.Rig, pb, f)
+        f = f + 1
+    }
+}
+
+// The raises of the playback's `n` + 1 frames as the feet will be drawn, in
+// order. What a raise changed by because the ground under its sole did, a
+// kerb's edge gone over, is this frame's raise less what it would be over the
+// ground each of its points was over the frame before; that, where it is more
+// than ikrig.SAME_PLANE, and a raise's whole change where the take puts the
+// foot down or takes it up, is eased out on the spring the feet go over it on
+// (ikrig.SETTLE down, SWING_SETTLE in the air). The rest, a sole's own way
+// into the ground and out, is as read. Read whole, a point of a sole 1 mm over
+// an edge put the plan's foot up by the kerb's height in a frame which nobody
+// is drawn doing: 39 jumps in 30 of 591 get-ups (the car plaza's 192 layouts,
+// #1816), each a plan judged by it.
+//
+// A foot's first raise is there the frame before too: lying with its foot on a
+// kerb, a body is drawn on it all along, and read as put there as the feet
+// come on it jumped 123 mm (layout 7, 15 mm at most as drawn).
+raises_ease(pb: *Playback, n: int) {
+    raises = (pb.raises as float[])[0..pb.room * RAISE_FLOATS]
+    side = 0
+    while side < 2 {
+        left = 0.0
+        speed = 0.0
+        was = 0.0
+        f = 0
+        while f <= n {
+            at = f * RAISE_FLOATS + side * RAISE_FOOT
+            prior = at - RAISE_FLOATS
+            raise = raises[at]
+            if raises[at + RAISE_READ] < 0.5 {
+                left = 0.0
+                speed = 0.0
+            } else if f > 0 && raises[prior + RAISE_READ] < 0.5 {
+                raises[prior] = raise
+            } else {
+                omega = ikrig.SWING_SETTLE
+                if raises[at + RAISE_DOWN] > 0.5 { omega = ikrig.SETTLE }
+                left, speed = ikrig.spring(left, speed, 0.0, omega, 1.0 / 60.0)
+                if f > 0 {
+                    by = raise - was
+                    if raises[at + RAISE_DOWN] == raises[prior + RAISE_DOWN] { by = raise - raise_over(raises, at, prior) }
+                    if core.abs_of(by) > ikrig.SAME_PLANE { left = left - by }
+                }
+                raises[at] = raise + left
+            }
+            was = raise
+            f = f + 1
+        }
+        side = side + 1
+    }
+}
+
+// How far the foot read at `at` of the raises is raised out of the ground read
+// at `over` (its own, or another frame's under the same points): one down onto
+// the ground under its heel to its pad, its toes bent for the rest; one in the
+// air to its swing's clearance where any of its sole is under that.
+raise_over(raises: float[], at: int, over: int) -> float {
+    low = 1000.0
+    toe_low = 1000.0
+    k = 0
+    while k < SOLE_POINTS {
+        h = raises[at + RAISE_POINTS + k] - raises[over + RAISE_POINTS + SOLE_POINTS + k]
+        if k <= ikrig.SOLE_SAMPLES {
+            if h < low { low = h }
+        } else if h < toe_low { toe_low = h }
+        k = k + 1
+    }
+    clear = raises[at + RAISE_CLEAR]
+    if raises[at + RAISE_DOWN] > 0.5 { return clear - low }
+    if toe_low < low { low = toe_low }
+    if low < clear { return clear - low }
+    return 0.0
+}
+
+// Frames `start` to `end` of the playback: their legs raised (feet_raise),
+// then each one's turns from the frame before (gather_frame). The frame
+// before the first is the block's own to raise again, into the worker's
+// feet_prev: raised in a pass of their own, the legs and the turns took a
+// pass over the pool each, and each pass costs some 26 us to begin and end
+// (24 threads, #1056).
+turns_block(start: int, end: int, worker: int, context: ptr) {
+    pb = context as *Playback
+    w = pb.workers[worker] as *Planned
+    r = pb.rig as *pose.Rig
+    if start > 0 {
+        k = 0
+        while k < FEET_JOINTS * 4 {
+            w.feet_prev[k] = pb.feet_d[(start - 1) * FEET_FLOATS + k]
+            k = k + 1
+        }
+        feet_raise(w, r, pb, start - 1, w.feet_prev, 0)
+    }
+    f = start
+    while f < end {
+        feet_raise(w, r, pb, f, pb.feet_d, f * FEET_FLOATS)
         if f > 0 {
             if f == start {
                 gather_frame(w, r, pb, f, w.feet_prev, 0)
@@ -5837,13 +5949,21 @@ feet_block(start: int, end: int, worker: int, context: ptr) {
 }
 
 // Playback frame `f`'s feet correction, per leg joint (FEET_JOINTS): the
-// turn the leg's solve adds, eased on with the share (`eased`), and the turn
-// a sole's raise out of the ground adds after it, whole (`whole`): each its
-// local turn off the one before, into `d` from `base`. None (each the
+// turn the leg's solve adds, eased on with the share, its local turn off the
+// plan's (feet_d's first half of the frame), and how far its sole is to be
+// raised out of the ground, whole (raises), for feet_raise. None (each the
 // identity) where the feet are not on yet.
-feet_correction(w: *Planned, r: *pose.Rig, pb: *Playback, f: int, d: float[], base: int) {
+feet_correction(w: *Planned, r: *pose.Rig, pb: *Playback, f: int) {
+    d = pb.feet_d
+    base = f * FEET_FLOATS
+    raises = (pb.raises as float[])[0..pb.room * RAISE_FLOATS]
+    row = f * RAISE_FLOATS
+    raises[row] = 0.0
+    raises[row + RAISE_READ] = 0.0
+    raises[row + RAISE_FOOT] = 0.0
+    raises[row + RAISE_FOOT + RAISE_READ] = 0.0
     k = 0
-    while k < FEET_JOINTS * 2 {
+    while k < FEET_JOINTS {
         d[base + k * 4] = 0.0
         d[base + k * 4 + 1] = 0.0
         d[base + k * 4 + 2] = 0.0
@@ -5883,10 +6003,9 @@ feet_correction(w: *Planned, r: *pose.Rig, pb: *Playback, f: int, d: float[], ba
         // it; one in the air raised to its swing's clearance where any of
         // its sole is under that.
         heel, pad, toe = ikrig.feet_soles(fe, r, worlds, side)
-        low = sole_low(w, heel, pad, ikrig.SOLE_SAMPLES)
-        toe_low = sole_low(w, pad, toe, ikrig.TOE_SAMPLES)
-        lowest = low
-        if toe_low < lowest { lowest = toe_low }
+        at_foot = row + side * RAISE_FOOT
+        sole_read(w, heel, pad, ikrig.SOLE_SAMPLES, raises, at_foot + RAISE_POINTS)
+        sole_read(w, pad, toe, ikrig.TOE_SAMPLES, raises, at_foot + RAISE_POINTS + ikrig.SOLE_SAMPLES + 1)
         clip_low = heel.y
         if pad.y < clip_low { clip_low = pad.y }
         if toe.y < clip_low { clip_low = toe.y }
@@ -5898,22 +6017,52 @@ feet_correction(w: *Planned, r: *pose.Rig, pb: *Playback, f: int, d: float[], ba
             dz = toes[f * 6 + side * 3 + 2] - toes[(f - 1) * 6 + side * 3 + 2]
             clear = ikrig.feet_swing_clear(core.sqrt_of(dx * dx + dz * dz) * 60.0)
         }
-        move = 0.0
-        if down * share >= 0.5 {
-            move = clear - low
-        } else if lowest < clear {
-            move = clear - lowest
-        }
-        if core.abs_of(move) > 0.00001 {
-            // Each joint's turn before the raise, kept where the whole
-            // correction goes, then made the raise's off it.
+        raises[at_foot + RAISE_READ] = 1.0
+        raises[at_foot + RAISE_DOWN] = 0.0
+        if down * share >= 0.5 { raises[at_foot + RAISE_DOWN] = 1.0 }
+        raises[at_foot + RAISE_CLEAR] = clear
+        raises[at_foot] = raise_over(raises, at_foot, at_foot)
+        side = side + 1
+    }
+}
+
+// Playback frame `f`'s legs raised by their soles' raises (raises_ease), after
+// the turns their solve adds (`d` from `base`, feet_correction): what each leg
+// joint turns by for it, its local turn off the one before, into `d` after
+// those. None (each the identity) for a foot not raised.
+feet_raise(w: *Planned, r: *pose.Rig, pb: *Playback, f: int, d: float[], base: int) {
+    raises = (pb.raises as float[])[0..pb.room * RAISE_FLOATS]
+    row = f * RAISE_FLOATS
+    k = FEET_JOINTS
+    while k < FEET_JOINTS * 2 {
+        feet_put(d, base + k * 4, core.quat_ident())
+        k = k + 1
+    }
+    if core.abs_of(raises[row]) <= RAISE_LEAST && core.abs_of(raises[row + RAISE_FOOT]) <= RAISE_LEAST { return }
+    p = (pb.frames as ptr[])[0..pb.room][f]
+    work = w.feet_work
+    worlds = w.feet_worlds
+    pose.copy(r, p, work)
+    k = 0
+    while k < FEET_JOINTS {
+        j = pose.human(r, feet_slot(k))
+        if j >= 0 { pose.set_rotation(work, j, core.quat_mul(pose.rotation(p, j), feet_get(d, base + k * 4))) }
+        k = k + 1
+    }
+    pose.world(r, work, worlds)
+    side = 0
+    while side < 2 {
+        move = raises[row + side * RAISE_FOOT]
+        if core.abs_of(move) > RAISE_LEAST {
+            // Each joint's turn before the raise, kept where the raise's
+            // goes, then made the raise's off it.
             k = side * 3
             while k < side * 3 + 3 {
                 j = pose.human(r, feet_slot(k))
                 if j >= 0 { feet_put(d, base + (FEET_JOINTS + k) * 4, pose.rotation(work, j)) }
                 k = k + 1
             }
-            ikrig.feet_leg_solve(fe, r, work, worlds, side, move)
+            ikrig.feet_leg_solve(w.feet as *Feet, r, work, worlds, side, move)
             k = side * 3
             while k < side * 3 + 3 {
                 j = pose.human(r, feet_slot(k))
@@ -5924,6 +6073,9 @@ feet_correction(w: *Planned, r: *pose.Rig, pb: *Playback, f: int, d: float[], ba
         side = side + 1
     }
 }
+
+// A raise under this is none, metres.
+const RAISE_LEAST = 0.00001
 
 feet_put(d: float[], at: int, q: Quat) {
     d[at] = q.x
@@ -5936,18 +6088,17 @@ feet_get(d: float[], at: int) -> Quat {
     return core.quat(d[at], d[at + 1], d[at + 2], d[at + 3])
 }
 
-// The lowest of the sole from `from` to `to` (the ground's), `steps` + 1
-// points on it, over the ground the plan reads under each (ground_under).
-sole_low(pl: *Planned, from: Vec3, to: Vec3, steps: int) -> float {
-    low = 1000.0
+// The sole from `from` to `to` (the ground's) at `steps` + 1 points on it: each
+// one's height, into `out` from `at`, and the ground's the plan reads under it
+// (ground_under), SOLE_POINTS on.
+sole_read(pl: *Planned, from: Vec3, to: Vec3, steps: int, out: float[], at: int) {
     k = 0
     while k <= steps {
-        at = core.v3_lerp(from, to, (k as float) / (steps as float))
-        h = at.y - ground_under(pl, at, false)
-        if h < low { low = h }
+        p = core.v3_lerp(from, to, (k as float) / (steps as float))
+        out[at + k] = p.y
+        out[at + SOLE_POINTS + k] = ground_under(pl, p, false)
         k = k + 1
     }
-    return low
 }
 
 // The fastest any leg joint is drawn from playback frame `f` - 1 to `f`
