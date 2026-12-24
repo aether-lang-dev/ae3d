@@ -403,11 +403,15 @@ RUN_LIMIT="${AE3D_CI_RUN_LIMIT:-300}"
 # and report timings nobody can read.
 JOBS="${AE3D_CI_JOBS:-$( (nproc || sysctl -n hw.ncpu) 2>/dev/null || echo 2 )}"
 export BUILD_DIR="${TMPDIR:-/tmp}/ae3d_builds"
+# The suites that may fail to build against libae3d and be built from source
+# instead before the leg fails (build_one): 2 to 5 a leg do.
+export FALLBACK_MOST="${AE3D_CI_FALLBACK_MOST:-10}"
 
 . scripts/worker_pool.sh
 . scripts/engine_library.sh
 
 build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
+    why=""
     target=${1##*/}
     target=${target%.ae}
     # Against the engine built once as a library (engine_library), where the
@@ -478,10 +482,26 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
             return 0
         fi
         route=library-fallback
+        # Why, in one line for the run's log. And a few suites the library
+        # cannot serve are built from source, but past FALLBACK_MOST it is
+        # the library that is broken for whoever links it: each one from
+        # source is the engine compiled again, and six legs of #1783 spent
+        # their 54 minutes on that and named no reason.
+        why="$(grep -m 1 -iE 'error|undefined|unresolved' "$BUILD_DIR/$target.lib.log" | cut -c1-220)"
+        : >"$BUILD_DIR/$target.fell"
+        fell="$(find "$BUILD_DIR" -name '*.fell' | wc -l)"
+        if [ "$fell" -gt "$FALLBACK_MOST" ]; then
+            {
+                echo "FAIL not built: $fell suites do not build against libae3d (at most $FALLBACK_MOST are built from source instead)"
+                tail -15 "$BUILD_DIR/$target.lib.log"
+            } >"$BUILD_DIR/$target.log"
+            echo 1 >"$BUILD_DIR/$target.status"
+            return 1
+        fi
     fi
     AE3D_PROGRAM_CFLAGS="$flags" ./build.sh "$1" "$target" >"$BUILD_DIR/$target.log" 2>&1
     status=$?
-    echo "source-route $route $target" >>"$BUILD_DIR/$target.log"
+    echo "source-route $route $target ${why:-}" >>"$BUILD_DIR/$target.log"
     echo "$status" >"$BUILD_DIR/$target.status"
 }
 
@@ -524,7 +544,12 @@ build_costs() {
         /^source-route / {
             routes[$2]++
             route_seconds[$2] += seconds_by_name[$3]
-            if ($2 == "library-fallback") print "        library fallback: " $3
+            if ($2 == "library-fallback") {
+                name = $3
+                why = $0
+                sub(/^source-route [^ ]+ [^ ]+ ?/, "", why)
+                print "        library fallback: " name (why == "" ? "" : ": " why)
+            }
         }
         END {
             if (n) printf "        built %d in %d s, %d at a time: aetherc %d s (%d from its cache), cc %d s, link %d s in all\n", n, wall, jobs, a, cached, c, l
