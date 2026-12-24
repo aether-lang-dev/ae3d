@@ -55,7 +55,8 @@ What `retarget.retarget` does, in order:
 4. **The pelvis and root** carried as the source's moved, scaled by the ratio of the two pelvis heights: a shorter figure takes shorter steps over the same ground in the same time.
 5. **The feet kept on their contacts** (Unreal's IK goals): each leg reaches by two-bone IK for where the source's toe tip is, held where it was planted through each stance, and the pelvis comes down where a leg cannot reach within 0.97 of its length (`REACH`), eased over 0.1 s either side (`SMOOTH`). `retarget.retarget_with(..., false)` turns this off.
 6. **A root made under the hips** for a capture that has none, its place and heading averaged over 0.4 s either side (`ROOT_SMOOTH`) so it does not sway with each step.
-7. **Fingers the source lacks** relaxed as a living hand rests (`ikrig.relax_fingers`), not left straight and spread.
+7. **An arm's twist kept in a person's range.** What a shoulder is turned past it is shared down the arm. A straight arm has all of it to give and a bent elbow little, so both the turn and the elbow's room are eased over 0.1 s either side: decided a frame at a time, each of CMU 140's six get-ups snapped an arm, at 61 to 208 rad/s; eased, the fastest is 30.3, the capture's own (#1785).
+8. **Fingers the source lacks** relaxed as a living hand rests (`ikrig.relax_fingers`), not left straight and spread.
 
 The take that comes out is the target's own: its contacts, speed and heading found on it as for a take read from its own file.
 
