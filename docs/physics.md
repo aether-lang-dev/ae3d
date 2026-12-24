@@ -513,8 +513,7 @@ not bodies at all but a model each, stepped with the world.
   damper act on the road under it as it comes. There are enough sub-steps
   for no more than 0.3 m of road to pass between two (a contact patch's
   length) and for the hop to turn no more than 0.62 rad in one. Through the
-  step, the chassis answers the struts: each mount moves as the rigid
-  chassis moves under the change in their pushes since the step began.
+  step the chassis answers (below).
   Give the
   chassis body the sprung mass (the car's less four unsprung): the wheels
   weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
@@ -527,18 +526,35 @@ not bodies at all but a model each, stepped with the world.
   23 Hz hop 140 degrees late. The strut's damper then fed the hop: a front
   tyre's load at rest swung 550 to 2,260 N and grew, and at 70 m/s on a
   class A road the tyre was off the road more than half the time and the
-  car slowed from 70 to 45 m/s. The chassis's own modes, under 5 Hz, are
-  still the world's, a step late. A step's load is its sub-steps' mean.
+  car slowed from 70 to 45 m/s. A step's load is its sub-steps' mean.
+- **The chassis answers within the step** (#1800): the struts, the tyres
+  and the wheels share one set of sub-steps, in which the chassis moves as
+  the forces on it (its weight, the air, every strut and tyre) will have
+  the world's step move it. Held at the speed the step began with, it met
+  each spring a step late, which feeds a spring: near standstill a tyre is
+  one, its stiffness over its relaxation length. `spec_formula` on its
+  brakes, given a yaw rate of 1e-6 rad/s, shook itself to
+  0.42 rad/s at 60 Hz and 0.33 at 120 Hz. It comes to rest now, under
+  1e-9 rad/s after six seconds at 60, 120, 240 and 480 Hz, as `spec_gt`
+  does, on rigid wheels and riding ones (`tests/test_vehicle_stand.ae`).
+  On a slope of one in five it creeps at 5 to 7 mm/s, its tyres' slip at
+  the 0.5 m/s their lag runs no slower than (#1801). A kinematic chassis
+  answers nothing.
+
   Over the same 1/60 s windows, at 70 m/s on class A
-  (`tests/test_tyre_ride.ae`, 2026-12-08), a front tyre's load swings:
+  (`tests/test_tyre_ride.ae`, 2026-12-24), a front tyre's load swings, and
+  is off the road:
 
   | the world stepped at | 60 Hz | 90 Hz | 120 Hz | 240 Hz | 500 Hz | 1 kHz |
   |---|---|---|---|---|---|---|
-  | load swing over 1/60 s | 43% | 40% | 44% | 48% | 52% | 53% |
+  | load swing over 1/60 s | 54% | 53% | 54% | 55% | 55% | 55% |
+  | before #1800 | 43% | 40% | 44% | 48% | 52% | 53% |
+  | off the road | 2.7% | 4.5% | 5.4% | 6.6% | 7.4% | 8.0% |
 
-  For a load within a few percent of the fine step's, step the world at
-  240 Hz or more (`engine.set_fixed_step`), as racing simulators step their
-  cars at 333 to 400 Hz.
+  So a game's 60 Hz has the load's swing within 4% of the fine step's. The
+  shortest hops off the road still want 240 Hz or more
+  (`engine.set_fixed_step`); racing simulators step their cars at 333 to
+  400 Hz.
 - **The tyre's cylinder** (`set_wheel_cast(spec, corner, WHEEL_CYLINDER,
   width)`, #1510): the wheel meets the ground with its tyre, not with a ray
   from its hub. The rim's two circles, `width` apart across the axle and
