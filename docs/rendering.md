@@ -3013,6 +3013,11 @@ core.model_enable_instancing(trees, 2500)
 // (geometry.mesh_decimate_runs), cells of 0.4 m, drawn past 30 m.
 core.model_add_instance_lod_decimated(trees, 0.4, 30.0)
 
+// Or simplified to an error: its surface no more than 5 cm from the
+// model's own, each group's vertices its own (geometry.mesh_simplify_runs).
+//   level = core.model_add_instance_lod_simplified(trees, 0.05, 47.0)
+//   off = core.model_instance_lod_error(trees, level)      // what it came to, metres
+
 // A far card made by the artist, in a file of its own with its own
 // material, drawn past 70 m. The level is a copy of the model given
 // (model_clone), so the file's scene is freed as it always is.
@@ -3022,6 +3027,27 @@ gltf.scene_destroy(far)
 
 engine.add_model(e, trees)
 ```
+
+Decimating joins the vertices in each cell of a grid: quick, and it takes
+any mesh, but what is lost depends on how the vertices fall into the cells.
+Simplifying (`core.mesh_simplify` for a mesh of its own) collapses edges,
+the ones that move the surface least first, and measures what is left
+against the mesh as it came, both ways; where it lies too far it is made
+again, finer there. Of the crowd's figure, at the same measured error:
+
+| part | triangles | cell | decimated | simplified | error |
+| --- | --- | --- | --- | --- | --- |
+| joints | 5,732 | 2 cm | 3,703 | 2,375 | 12 mm |
+| joints | 5,732 | 4 cm | 2,380 | 502 | 41 mm |
+| body | 8,012 | 2 cm | 927 | 316 | 28 mm |
+| body | 8,012 | 4 cm | 522 | 127 | 100 mm |
+
+The error says where a level may start. On a view `h` pixels high with a
+vertical field of view `fov`, an error of `e` metres is under a pixel past
+`e * h / (2 * tan(fov / 2))` metres: 5 cm at 1080 lines and 60 degrees,
+47 m. Simplifying is work for loading: 0.1 to 0.2 s for each part above, 3.5 s
+for 51,000 triangles, 23 s for 205,000 (a mesh that size is the cluster
+LOD's).
 
 A tree loaded from glTF is a model a primitive (its branches, its leaf
 cards), each instanced over the same places. The far card is given to one
