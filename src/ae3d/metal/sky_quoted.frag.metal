@@ -90,6 +90,10 @@ static float ae3d_shaders_skydome_perez(float cos_theta, float gamma, float a, f
     return (1.0 + a * exp(b / max(cos_theta, 0.01))) * (1.0 + c * exp(d * gamma) + e * cos(gamma) * cos(gamma));
 }
 
+static float ae3d_shaders_skydome_daylight_locus(float x) {
+    return -3.0 * x * x + 2.870 * x - 0.275;
+}
+
 static float3 ae3d_shaders_skydome_daylight(float3 dir_in, float3 sun, float turbidity) {
     float3 dir = dir_in;
     float tt = turbidity;
@@ -111,6 +115,7 @@ static float3 ae3d_shaders_skydome_daylight(float3 dir_in, float3 sun, float tur
     float lum = yz_lum * ae3d_shaders_skydome_perez(cos_theta, gamma, 0.1787 * tt - 1.4630, -0.3554 * tt + 0.4275, -0.0227 * tt + 5.3251, 0.1206 * tt - 2.5771, -0.0670 * tt + 0.3703) / ae3d_shaders_skydome_perez(1.0, theta_s, 0.1787 * tt - 1.4630, -0.3554 * tt + 0.4275, -0.0227 * tt + 5.3251, 0.1206 * tt - 2.5771, -0.0670 * tt + 0.3703);
     float cx = xz_c * ae3d_shaders_skydome_perez(cos_theta, gamma, -0.0193 * tt - 0.2592, -0.0665 * tt + 0.0008, -0.0004 * tt + 0.2125, -0.0641 * tt - 0.8989, -0.0033 * tt + 0.0452) / ae3d_shaders_skydome_perez(1.0, theta_s, -0.0193 * tt - 0.2592, -0.0665 * tt + 0.0008, -0.0004 * tt + 0.2125, -0.0641 * tt - 0.8989, -0.0033 * tt + 0.0452);
     float cy = yz_c * ae3d_shaders_skydome_perez(cos_theta, gamma, -0.0167 * tt - 0.2608, -0.0950 * tt + 0.0092, -0.0079 * tt + 0.2102, -0.0441 * tt - 1.6537, -0.0109 * tt + 0.0529) / ae3d_shaders_skydome_perez(1.0, theta_s, -0.0167 * tt - 0.2608, -0.0950 * tt + 0.0092, -0.0079 * tt + 0.2102, -0.0441 * tt - 1.6537, -0.0109 * tt + 0.0529);
+    cy = clamp(cy, ae3d_shaders_skydome_daylight_locus(cx), ae3d_shaders_skydome_daylight_locus(cx) + 0.005);
     float3 xyz_c = float3(cx / cy * lum, lum, (1.0 - cx - cy) / cy * lum);
     float3 lin = float3(3.2406 * xyz_c.x - 1.5372 * xyz_c.y - 0.4986 * xyz_c.z, -0.9689 * xyz_c.x + 1.8758 * xyz_c.y + 0.0415 * xyz_c.z, 0.0557 * xyz_c.x - 0.2040 * xyz_c.y + 1.0570 * xyz_c.z);
     return max(lin, float3(0.0)) * (2.0e-5 * below);

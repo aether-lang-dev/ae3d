@@ -688,6 +688,11 @@ third place. Low down the daylight hands over to the dusk gradient the sky
 had, where the analytic model is weakest; the night keeps a moon's light a
 game needs.
 
+Its colour is held to a daylight's: from the CIE daylight locus, where
+measured skylight lies, to 0.005 over it in y, the greener side a clear blue
+sky is on. The model's own fit falls 0.011 under the locus near the horizon,
+which showed as a mauve band over every far hill (#1718).
+
 ### The probes' light
 
 `engine.set_gi(e, mode)`, or `AE3D_GI=auto|rt|sky|off` on any program, picks
