@@ -277,7 +277,8 @@ struct DrawMaterial {
     float glass_ior;
     float rain;
     float reflection_limit;
-    char ae_pad3[12];
+    float grazing_loss;
+    char ae_pad3[8];
 };
 static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -327,6 +328,7 @@ static_assert(__builtin_offsetof(DrawMaterial, brush) == 292, "DrawMaterial.brus
 static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.glass_ior: std140");
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
+static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 
 struct DrawBlock {
     Draw draw;

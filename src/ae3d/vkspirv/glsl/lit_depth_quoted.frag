@@ -75,6 +75,7 @@ struct DrawMaterial {
     float glass_ior;
     float rain;
     float reflection_limit;
+    float grazing_loss;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     vec4 draw_unread[24];

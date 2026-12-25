@@ -2337,6 +2337,19 @@ smooth coat over a rough surface to a sharp highlight nearly three times
 the bare surface's peak, a rough coat to a dimmer one, and the map's alpha
 to the coat whole (opaque) and gone (clear).
 
+### What a surface reflects along itself (#1829, Vulkan)
+
+Every real surface reflects nearly all of the light that skims it, however
+little it reflects head on, so a black, matte-looking surface still shows a
+bright edge. Where a material must not (glTF's `KHR_materials_specular` with a
+`specularFactor` under 1, cloth or soot drawn with no sheen),
+`core.model_set_grazing_loss(m, loss)` (`material_set_grazing_loss`) takes that
+share away: 0, unless set, keeps all of it, 1 leaves none. With
+`core.model_set_specular(m, 0, 0, 0)` and a loss of 1 a surface has no
+highlight and no reflection at any angle. Metals are not changed by it, nor is
+the film of water on a wet surface. The scene file keeps `grazing_loss`
+(`tests/test_porosity.ae`).
+
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
 
 Metal that has been turned or brushed, and a fibre lying in a weave, draw a

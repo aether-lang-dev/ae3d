@@ -294,7 +294,8 @@ do the joints. `ae3d.face` maps a head's targets onto ARKit's 52 shapes by
 name and blinks it. A material's `KHR_materials_emissive_strength`,
 `KHR_materials_clearcoat` (#1232), `KHR_materials_anisotropy` (#1675),
 `KHR_materials_ior` and `KHR_materials_specular` (#1721: what a surface
-reflects head on, by factor and colour, not their textures) are read, and `KHR_lights_punctual`'s
+reflects head on by factor and colour, and at a grazing angle by the factor,
+#1829; not their textures) are read, and `KHR_lights_punctual`'s
 lights (#1233) become lamps in physical units where their nodes put them
 (`gltf.light_count`, `gltf.light`): a point's or a spot's intensity is
 candela, a directional's lux, a spot's cone its inner and outer angles,
