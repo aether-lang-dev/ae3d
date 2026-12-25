@@ -3525,6 +3525,9 @@ It works by clustered shading (`ae3d.lightgrid`, #468).
 - **The grid.** Every frame the view is cut into 16 columns × 9 rows ×
   24 depth slices. The slices are logarithmic, so a cell is about as deep
   as it is wide at any distance.
+  On Vulkan a view smaller than 1280 by 720 is cut by its pixels (#1750), a
+  cell for every 80 across and down and no fewer than 4 by 3, so a mirror's
+  or a probe's face's lamps cost by its size.
 - **The lists.** Each lamp is listed in every cell its sphere of reach
   overlaps: the distance from the lamp's view-space centre to the cell's
   box against its reach, taken axis by axis. A pixel shades with its own
