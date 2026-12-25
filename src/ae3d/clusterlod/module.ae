@@ -25,6 +25,7 @@ exports (
     MAX_TRIANGLES, MAX_VERTICES, GROUP_SIZE, RECORD_WORDS, ROOT_ERROR,
     ClusterMesh, build, free_mesh, cluster_count, refused, REFUSED_NONE, REFUSED_INDEX, REFUSED_RANGE, record, vertex_refs, vertex_ref_count, triangles, levels, triangle_total, coarsest_share,
     graph_pack, graph_unpack, VERTEX_FLOATS,
+    Simpler, simplified, simpler_free,
     REC_REFS, REC_VERTICES, REC_TRIS, REC_TRIANGLES, REC_CULL, REC_LOD, REC_LOD_ERROR, REC_PARENT, REC_PARENT_ERROR,
     REC_LEVEL, REC_MATERIAL
 )
@@ -61,6 +62,17 @@ const UV_WEIGHT = 0.0025
 const BORDER_WEIGHT = 10.0
 const VERTEX_FLOATS = 9
 const PASSES = 24
+// Passes for a whole mesh taken down in one go, and the bound of none.
+const WHOLE_PASSES = 200
+const NO_BOUND = 1.0e15
+// How many times a mesh is simplified again, finer where it
+// went too far; and how many times a place's bound is halved before its
+// vertices are held.
+const HOLD_ROUNDS = 24
+const MOST_HALVED = 5
+// The most parts a triangle's side is cut in to measure how far it lies
+// from another surface.
+const MOST_CUTS = 256
 
 // A cluster's record, RECORD_WORDS 32-bit words: where its vertex
 // references and its triangles start and how many; the sphere that holds it
@@ -211,6 +223,7 @@ struct Build {
     position_count: int
     held: uint8[]                  // position -> held by the caller (a material's border)
     scale: float                   // 1 over the mesh's extent: errors are measured on a unit mesh
+    halved: uint8[]                // position -> how many times a whole mesh's bound is halved there, or null
     // Scratch, a word a vertex or a position, left zeroed (or as noted)
     // between uses.
     stamp: int[]                   // vertex -> the mark of the pass that last met it
@@ -1511,7 +1524,11 @@ struct Simplified {
 // never moves; one on an open edge moves only along it. A collapse is
 // refused that would turn a triangle over, or that would join a vertex to
 // two different vertices across a seam.
-simplify(b: *Build, tris: int[], n: int, lock: uint8[], target: int) -> Simplified {
+//
+// `most` is the furthest a collapse may move the surface (on the unit mesh,
+// by its quadric; NO_BOUND for any), and `whole` a mesh simplified as far as
+// it goes, not a group given up on once it will not lose its share.
+simplify(b: *Build, tris: int[], n: int, lock: uint8[], target: int, most: float, whole: bool) -> Simplified {
     out = Simplified { tris: null, count: 0, error: 0.0 }
     // The group's vertices and positions, locally numbered.
     vmark = next_mark(b)
@@ -1593,7 +1610,9 @@ simplify(b: *Build, tris: int[], n: int, lock: uint8[], target: int) -> Simplifi
     worst = 0.0
 
     pass = 0
-    while pass < PASSES && tcount > target {
+    passes = PASSES
+    if whole { passes = WHOLE_PASSES }
+    while pass < passes && tcount > target {
         pass = pass + 1
         // This pass's edges between positions, with how many triangles
         // each borders.
@@ -1816,6 +1835,14 @@ simplify(b: *Build, tris: int[], n: int, lock: uint8[], target: int) -> Simplifi
             c = (corder[j] & (4294967295 as long)) as int
             if crank[c] > limit { break }
             j = j + 1
+            bound = most
+            if whole && b.halved != null { 
+                // A piece that goes whole is named by its root alone.
+                who = csrc[c]
+                if who < 0 { who = cdst[c] }
+                bound = most / ((1 << (b.halved[pos[who]] as int)) as float)
+            }
+            if ccost[c] > bound * bound { continue }
             from = csrc[c]
             to = cdst[c]
             if from < 0 {
@@ -1915,7 +1942,7 @@ simplify(b: *Build, tris: int[], n: int, lock: uint8[], target: int) -> Simplifi
         // Two passes that took off less than a twentieth will not reach the
         // share a group has to lose: its seams or its held vertices hold it
         // (a voxel world's faces, each its own texture coordinates).
-        if pass >= 2 && (tcount as float) > (n as float) * GIVE_UP_SHARE { break }
+        if !whole && pass >= 2 && (tcount as float) > (n as float) * GIVE_UP_SHARE { break }
     }
     result = (calloc(tcount * 3 + 1, 4) as int[])[0..tcount * 3 + 1]
     i = 0
@@ -2403,6 +2430,381 @@ build(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ra
     if vertices == null || indices == null || vertex_count <= 0 || index_count < 3 { return cm }
     cm.refused = check_input(vertex_count, indices, index_count, ranges, range_count)
     if cm.refused != REFUSED_NONE { return cm }
+    b, nranges = build_new(vertices, vertex_count, indices, index_count, ranges, range_count)
+
+    g = 0
+    while g < nranges {
+        tris, n = range_triangles(b, indices, index_count, ranges, range_count, g)
+        if n > 0 { build_material(b, cm, tris, n, g) }
+        free(tris as ptr)
+        g = g + 1
+    }
+    build_free(b)
+    return cm
+}
+
+// A mesh made simpler: its triangles, each range's one after another, over
+// the vertices it came with; where each range's start and how many indices it
+// has; and the farthest the surface went from where it was, in the mesh's
+// units.
+struct Simpler {
+    indices: ptr                   // int[index_count]
+    index_count: int
+    ranges: ptr                    // int[range_count * 2]: first index and count
+    range_count: int
+    error: float
+}
+
+// The mesh `build` takes, simplified whole and not into a graph: toward
+// `target` triangles (0 as few as the bound allows), the surface moved no
+// farther than `most_error` (0 or under, any distance). The error is
+// measured, the original's surface against what it became, and a range that
+// cannot go within the bound keeps its triangles. No vertex is made or
+// moved, so whatever a vertex carries (its skin, its colours) holds. Where
+// two ranges meet they keep the vertices they share. Null for a mesh with
+// nothing to draw or indices past its vertices; simpler_free's to free.
+simplified(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ranges: ptr, range_count: int, most_error: float, target: int) -> *Simpler {
+    if vertices == null || indices == null || vertex_count <= 0 || index_count < 3 { return null }
+    if check_input(vertex_count, indices, index_count, ranges, range_count) != REFUSED_NONE { return null }
+    b, nranges = build_new(vertices, vertex_count, indices, index_count, ranges, range_count)
+    out = calloc(1, sizeof(Simpler)) as *Simpler
+    out.ranges = calloc(nranges * 2, 4)
+    out.range_count = nranges
+    ranges_out = (out.ranges as int[])[0..nranges * 2]
+    room = 0
+    g = 0
+    while g < nranges {
+        if ranges != null && range_count > 0 { room = room + (ranges as int[])[0..range_count * 2][g * 2 + 1] } else { room = index_count }
+        g = g + 1
+    }
+    out.indices = calloc(room + 3, 4)
+    into = (out.indices as int[])[0..room + 3]
+    g = 0
+    while g < nranges {
+        tris, n = range_triangles(b, indices, index_count, ranges, range_count, g)
+        ranges_out[g * 2] = out.index_count
+        if n > 0 {
+            share = 0
+            if target > 0 { share = ((target as float) * (n as float) * 3.0 / (room as float)) as int }
+            kept = simplify_bound(b, tris, n, share, most_error)
+            at = out.index_count
+            if kept.tris != null {
+                for (w = 0; w < kept.count * 3; w++) { into[at + w] = (kept.tris as int[])[w] }
+                out.index_count = at + kept.count * 3
+                if kept.error > out.error { out.error = kept.error }
+                free(kept.tris)
+            } else {
+                for (w = 0; w < n * 3; w++) { into[at + w] = tris[w] }
+                out.index_count = at + n * 3
+            }
+        }
+        ranges_out[g * 2 + 1] = out.index_count - ranges_out[g * 2]
+        free(tris as ptr)
+        g = g + 1
+    }
+    build_free(b)
+    return out
+}
+
+simpler_free(s: *Simpler) {
+    if s == null { return }
+    free(s.indices)
+    free(s.ranges)
+    free(s as ptr)
+}
+
+// `tris` simplified to within `most_error` as it is measured, both ways
+// (surfaces_apart). A quadric's own error is a mean over its planes, and
+// says neither how far a vertex taken away lies from what is left nor how
+// far a triangle left spans from what was there. So what is left is
+// measured, and where it lies too far the collapses' bound is halved and the
+// mesh simplified again, the vertices there held after MOST_HALVED times: one
+// hard place, a finger or a strap, stays fine by itself and not the whole
+// mesh with it. A looser bound to begin with ends no simpler (a hillside of
+// 205,000 triangles, 5 cm: 15,243 left; from twice the bound 15,510). No
+// triangles where it never came within.
+simplify_bound(b: *Build, tris: int[], n: int, target: int, most_error: float) -> Simplified {
+    if most_error <= 0.0 { return simplify(b, tris, n, b.held, target, NO_BOUND, true) }
+    best = Simplified { tris: null, count: 0, error: 0.0 }
+    was = surface_new(b, tris, n)
+    lock = (calloc(b.position_count, 1) as uint8[])[0..b.position_count]
+    b.halved = calloc(b.position_count, 1) as uint8[]
+    ring = (calloc(b.position_count, 1) as uint8[])[0..b.position_count]
+    for (p = 0; p < b.position_count; p++) { lock[p] = b.held[p] }
+    for (round = 0; round < HOLD_ROUNDS; round++) {
+        got = simplify(b, tris, n, lock, target, most_error * b.scale, true)
+        if got.tris == null || got.count == 0 {
+            free(got.tris)
+            break
+        }
+        left = got.tris as int[]
+        now = surface_new(b, left, got.count)
+        error, far = surfaces_apart(was, now, most_error)
+        if far == 0 {
+            got.error = error
+            surface_free(now)
+            best = got
+            break
+        }
+        // Of a triangle as it came, its corners; of one left, everything
+        // round its corners: held, neither can come out so again.
+        for (p = 0; p < b.position_count; p++) { ring[p] = 0 }
+        for (t = 0; t < got.count * 3; t++) {
+            if now.far[t / 3] != 0 { ring[b.position_of[left[t]]] = 1 }
+        }
+        for (t = 0; t < n; t++) {
+            p0 = b.position_of[tris[t * 3]]
+            p1 = b.position_of[tris[t * 3 + 1]]
+            p2 = b.position_of[tris[t * 3 + 2]]
+            if was.far[t] != 0 || (ring[p0] & 1) != 0 || (ring[p1] & 1) != 0 || (ring[p2] & 1) != 0 {
+                ring[p0] = ring[p0] | 2
+                ring[p1] = ring[p1] | 2
+                ring[p2] = ring[p2] | 2
+            }
+        }
+        for (p = 0; p < b.position_count; p++) {
+            if (ring[p] & 2) != 0 {
+                if (b.halved[p] as int) < MOST_HALVED { b.halved[p] = b.halved[p] + 1 } else { lock[p] = 1 }
+            }
+        }
+        surface_free(now)
+        free(got.tris)
+    }
+    surface_free(was)
+    free(lock as ptr)
+    free(ring as ptr)
+    free(b.halved as ptr)
+    b.halved = null
+    return best
+}
+
+// --- how far two surfaces lie apart --------------------------------------------------------------------------------
+
+// Triangles in a tree of boxes, to find the nearest to a point: each node
+// halves its run of triangles by their middles along its longer side, a
+// node's halves at 2i + 1 and 2i + 2, down to LEAF_TRIANGLES.
+struct Surface {
+    points: float[]                // each triangle's corners in the tree's order, and one more: the point asked about
+    count: int                     // triangles
+    boxes: float[]                 // a node's least and most x, y and z
+    spacing: float                 // the mean length of an edge
+    order: int[]                   // the triangle each of the tree's is, of those it was made of
+    far: uint8[]                   // triangle -> 1 where it lies too far from the other surface
+    last: int                      // the triangle last found nearest: the next point's first guess
+}
+
+const LEAF_TRIANGLES = 4
+
+surface_new(b: *Build, tris: int[], n: int) -> *Surface {
+    s = calloc(1, sizeof(Surface)) as *Surface
+    s.count = n
+    s.points = calloc(n * 9 + 3, 8) as float[]
+    nodes = 1
+    while nodes * LEAF_TRIANGLES < n { nodes = nodes * 2 }
+    s.boxes = calloc(nodes * 2 * 6, 8) as float[]
+    s.far = calloc(n + 1, 1) as uint8[]
+    order = (calloc(n + 1, 4) as int[])[0..n + 1]
+    mids = (calloc(n * 3 + 3, 8) as float[])[0..n * 3 + 3]
+    for (t = 0; t < n; t++) {
+        order[t] = t
+        for (k = 0; k < 3; k++) {
+            mids[t * 3] = mids[t * 3] + px(b, tris[t * 3 + k])
+            mids[t * 3 + 1] = mids[t * 3 + 1] + py(b, tris[t * 3 + k])
+            mids[t * 3 + 2] = mids[t * 3 + 2] + pz(b, tris[t * 3 + k])
+        }
+    }
+    surface_order(order, mids, 0, n)
+    length = 0.0
+    for (t = 0; t < n; t++) {
+        for (k = 0; k < 3; k++) {
+            v = tris[order[t] * 3 + k]
+            w = tris[order[t] * 3 + (k + 1) % 3]
+            at = t * 9 + k * 3
+            s.points[at] = px(b, v)
+            s.points[at + 1] = py(b, v)
+            s.points[at + 2] = pz(b, v)
+            length = length + sqrt(distance_to(px(b, v), py(b, v), pz(b, v), px(b, w), py(b, w), pz(b, w)))
+        }
+    }
+    s.spacing = length / ((n * 3) as float)
+    surface_box(s, 0, 0, n)
+    s.order = order
+    free(mids as ptr)
+    return s
+}
+
+surface_free(s: *Surface) {
+    if s == null { return }
+    free(s.points as ptr)
+    free(s.boxes as ptr)
+    free(s.order as ptr)
+    free(s.far as ptr)
+    free(s as ptr)
+}
+
+// Triangles `from` up to `to` of `order` put so every node's halves lie to
+// either side of its middle one along its longer side.
+surface_order(order: int[], mids: float[], from: int, to: int) {
+    if to - from <= LEAF_TRIANGLES { return }
+    axis = 0
+    widest = -1.0
+    for (k = 0; k < 3; k++) {
+        least = 1.0e30
+        most = -1.0e30
+        for (i = from; i < to; i++) {
+            x = mids[order[i] * 3 + k]
+            if x < least { least = x }
+            if x > most { most = x }
+        }
+        if most - least > widest {
+            widest = most - least
+            axis = k
+        }
+    }
+    half = (from + to) / 2
+    // Hoare's selection: the triangle whose middle is the halfway one put
+    // there, the lesser before it.
+    lo = from
+    hi = to - 1
+    while lo < hi {
+        pivot = mids[order[(lo + hi) / 2] * 3 + axis]
+        i = lo
+        j = hi
+        while i <= j {
+            while mids[order[i] * 3 + axis] < pivot { i = i + 1 }
+            while mids[order[j] * 3 + axis] > pivot { j = j - 1 }
+            if i <= j {
+                held = order[i]
+                order[i] = order[j]
+                order[j] = held
+                i = i + 1
+                j = j - 1
+            }
+        }
+        if half <= j { hi = j } else if half >= i { lo = i } else { break }
+    }
+    surface_order(order, mids, from, half)
+    surface_order(order, mids, half, to)
+}
+
+// Node `node`'s box, round triangles `from` up to `to`, and its halves'.
+surface_box(s: *Surface, node: int, from: int, to: int) {
+    if to - from > LEAF_TRIANGLES {
+        half = (from + to) / 2
+        surface_box(s, node * 2 + 1, from, half)
+        surface_box(s, node * 2 + 2, half, to)
+    }
+    for (k = 0; k < 3; k++) {
+        least = 1.0e30
+        most = -1.0e30
+        for (i = from * 3; i < to * 3; i++) {
+            x = s.points[i * 3 + k]
+            if x < least { least = x }
+            if x > most { most = x }
+        }
+        s.boxes[node * 6 + k] = least
+        s.boxes[node * 6 + 3 + k] = most
+    }
+}
+
+// How far, squared, the surface's point is from a node's box.
+box_apart(s: *Surface, node: int) -> float {
+    sum = 0.0
+    for (k = 0; k < 3; k++) {
+        x = s.points[s.count * 9 + k]
+        d = 0.0
+        if x < s.boxes[node * 6 + k] { d = s.boxes[node * 6 + k] - x }
+        if x > s.boxes[node * 6 + 3 + k] { d = x - s.boxes[node * 6 + 3 + k] }
+        sum = sum + d * d
+    }
+    return sum
+}
+
+// The least of `nearest` and how far, squared, the surface's point is from
+// the triangles under `node`; given up on once within `enough`.
+nearest_under(s: *Surface, node: int, from: int, to: int, nearest: float, enough: float) -> float {
+    if to - from <= LEAF_TRIANGLES {
+        for (t = from; t < to; t++) {
+            d = point_triangle(s.points, s.count * 3, t * 3, t * 3 + 1, t * 3 + 2)
+            if d < nearest {
+                nearest = d
+                s.last = t
+            }
+        }
+        return nearest
+    }
+    half = (from + to) / 2
+    left = box_apart(s, node * 2 + 1)
+    right = box_apart(s, node * 2 + 2)
+    if left <= right {
+        if left < nearest { nearest = nearest_under(s, node * 2 + 1, from, half, nearest, enough) }
+        if right < nearest && nearest > enough { nearest = nearest_under(s, node * 2 + 2, half, to, nearest, enough) }
+    } else {
+        if right < nearest { nearest = nearest_under(s, node * 2 + 2, half, to, nearest, enough) }
+        if left < nearest && nearest > enough { nearest = nearest_under(s, node * 2 + 1, from, half, nearest, enough) }
+    }
+    return nearest
+}
+
+// The farther of `worst` and how far surface `from` lies from `to`, squared,
+// over points spread on its triangles no more than `spacing` apart; and how
+// many of its triangles lie past `most`, each marked `far` and left out of
+// `worst`.
+apart_one_way(from: *Surface, to: *Surface, spacing: float, worst: float, most: float) -> (float, int) {
+    p = to.count * 9
+    count = 0
+    for (t = 0; t < from.count; t++) {
+        from.far[from.order[t]] = 0
+        a = t * 9
+        q = from.points[a..a + 9]
+        longest = distance_to(q[0], q[1], q[2], q[3], q[4], q[5])
+        side = distance_to(q[3], q[4], q[5], q[6], q[7], q[8])
+        if side > longest { longest = side }
+        side = distance_to(q[6], q[7], q[8], q[0], q[1], q[2])
+        if side > longest { longest = side }
+        cuts = (sqrt(longest) / spacing) as int + 1
+        // Its middle edges and its own middle even where it is small.
+        if cuts < 2 { cuts = 2 }
+        if cuts > MOST_CUTS { cuts = MOST_CUTS }
+        near = true
+        for (i = 0; i <= cuts && near; i++) {
+            for (j = 0; j <= cuts - i && near; j++) {
+                u = (i as float) / (cuts as float)
+                v = (j as float) / (cuts as float)
+                w = 1.0 - u - v
+                for (k = 0; k < 3; k++) { to.points[p + k] = q[k] * w + q[3 + k] * u + q[6 + k] * v }
+                g = to.last * 3
+                nearest = point_triangle(to.points, to.count * 3, g, g + 1, g + 2)
+                if nearest > worst { nearest = nearest_under(to, 0, 0, to.count, nearest, worst) }
+                if nearest > most {
+                    near = false
+                } else if nearest > worst {
+                    worst = nearest
+                }
+            }
+        }
+        if !near {
+            from.far[from.order[t]] = 1
+            count = count + 1
+        }
+    }
+    return worst, count
+}
+
+// How far apart two surfaces lie, in the mesh's units: the farthest any
+// point of either is from the other (their Hausdorff distance), over points
+// half the first's mean edge apart, the size of what it has to lose. The
+// triangles of either past `most` are marked `far`, counted and left out.
+surfaces_apart(was: *Surface, now: *Surface, most: float) -> (float, int) {
+    spacing = was.spacing * 0.5
+    there, lost = apart_one_way(was, now, spacing, 0.0, most * most)
+    worst, over = apart_one_way(now, was, spacing, there, most * most)
+    return sqrt(worst), lost + over
+}
+
+// A build's state over a mesh, its positions welded and the ones two ranges
+// share held; and how many ranges it has.
+build_new(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ranges: ptr, range_count: int) -> (*Build, int) {
     b = calloc(1, sizeof(Build)) as *Build
     b.vertices = vertices as f32[]
     b.vertex_count = vertex_count
@@ -2438,45 +2840,10 @@ build(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ra
         }
         free(seen as ptr)
     }
+    return b, nranges
+}
 
-    g = 0
-    while g < nranges {
-        first = 0
-        count = index_count
-        if ranges != null && range_count > 0 {
-            first = ranges_of[g * 2]
-            count = ranges_of[g * 2 + 1]
-        }
-        // A triangle with two corners at one place covers nothing, and
-        // its edge between them would hold its neighbours where they are
-        // (an edge three triangles border): a sphere's poles, where every
-        // quad of the first ring is one, never simplified at all.
-        tris = (calloc(count + 3, 4) as int[])[0..count + 3]
-        n = 0
-        i = 0
-        while i + 2 < count {
-            idx_row_at = first + i
-            idx_row = idx[idx_row_at..idx_row_at + 3]
-            a = idx_row[0] as int
-            bb = idx_row[1] as int
-            c = idx_row[2] as int
-            pa = b.position_of[a]
-            pb = b.position_of[bb]
-            pc = b.position_of[c]
-            if pa != pb && pb != pc && pa != pc {
-                tris_row_at = n * 3
-                tris_row = tris[tris_row_at..tris_row_at + 3]
-                tris_row[0] = a
-                tris_row[1] = bb
-                tris_row[2] = c
-                n = n + 1
-            }
-            i = i + 3
-        }
-        if n > 0 { build_material(b, cm, tris, n, g) }
-        free(tris as ptr)
-        g = g + 1
-    }
+build_free(b: *Build) {
     free(b.position_of as ptr)
     free(b.stamp as ptr)
     free(b.local as ptr)
@@ -2484,7 +2851,46 @@ build(vertices: @keep ptr, vertex_count: int, indices: ptr, index_count: int, ra
     free(b.plocal as ptr)
     free(b.held as ptr)
     free(b as ptr)
-    return cm
+}
+
+// Range `g`'s triangles (vertex indices), and how many: the ones that cover
+// something.
+range_triangles(b: *Build, indices: ptr, index_count: int, ranges: ptr, range_count: int, g: int) -> (int[], int) {
+    idx = (indices as uint32[])[0..index_count]
+    ranges_of = (ranges as int[])[0..range_count * 2]
+    first = 0
+    count = index_count
+    if ranges != null && range_count > 0 {
+        first = ranges_of[g * 2]
+        count = ranges_of[g * 2 + 1]
+    }
+    // A triangle with two corners at one place covers nothing, and
+    // its edge between them would hold its neighbours where they are
+    // (an edge three triangles border): a sphere's poles, where every
+    // quad of the first ring is one, never simplified at all.
+    tris = (calloc(count + 3, 4) as int[])[0..count + 3]
+    n = 0
+    i = 0
+    while i + 2 < count {
+        idx_row_at = first + i
+        idx_row = idx[idx_row_at..idx_row_at + 3]
+        a = idx_row[0] as int
+        bb = idx_row[1] as int
+        c = idx_row[2] as int
+        pa = b.position_of[a]
+        pb = b.position_of[bb]
+        pc = b.position_of[c]
+        if pa != pb && pb != pc && pa != pc {
+            tris_row_at = n * 3
+            tris_row = tris[tris_row_at..tris_row_at + 3]
+            tris_row[0] = a
+            tris_row[1] = bb
+            tris_row[2] = c
+            n = n + 1
+        }
+        i = i + 3
+    }
+    return tris, n
 }
 
 // One material's graph: its triangles cut into the first level's clusters,
@@ -2563,7 +2969,7 @@ build_material(b: *Build, cm: *ClusterMesh, tris: int[], n: int, material: int) 
             }
             total = end / 3
             level_triangles = level_triangles + total
-            done = simplify(b, corners, total, lock, total / 2)
+            done = simplify(b, corners, total, lock, total / 2, NO_BOUND, false)
             if (done.count as float) > (total as float) * STUCK_SHARE || done.count == 0 {
                 // It will not go with these neighbours: its clusters wait for
                 // the next level's grouping, still what the others meet.

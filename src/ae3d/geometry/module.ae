@@ -23,12 +23,15 @@
 // A mesh or an instance store is a handle (ptr), as it was across the C
 // boundary.
 
-// No imports: a script (a shared library of Aether that links no runtime of
-// its own) imports ae3d.core, and core imports this, so nothing here may
-// pull in a module that needs one. The heading loop reaches the engine's
+// No imports but ae3d.clusterlod, which has none (its simplifier makes
+// mesh_simplify's levels): a script (a shared library of Aether that links
+// no runtime of its own) imports ae3d.core, and core imports this, so
+// nothing here may pull in a module that needs one. The heading loop reaches the engine's
 // job pool through the runner ae3d.jobs installs here (set_runner), not
 // through ae3d.jobs; a script's own copy of this module has none, and runs
 // its loops on the thread that calls them.
+
+import ae3d.clusterlod
 
 exports (
     GeoMesh, GeoInstances, VERTEX_FLOATS, SKIN_FLOATS, STREAM_UV1, STREAM_COLOUR, STREAM_SPLAT, WHITE, FIRST_LAYER,
@@ -44,7 +47,7 @@ exports (
     BoundingSphere, mesh_world_sphere, mesh_local_sphere,
     mesh_world_bounds, mesh_local_bounds,
     mesh_dirty, mesh_clear_dirty, mesh_vertex_data, mesh_index_data,
-    mesh_surface_area, mesh_uv_area, mesh_distinct_planes, mesh_extent, mesh_decimate, mesh_decimate_runs,
+    mesh_surface_area, mesh_uv_area, mesh_distinct_planes, mesh_extent, mesh_decimate, mesh_decimate_runs, mesh_simplify, mesh_simplify_runs,
     inst_create, inst_destroy, inst_enable_points, inst_is_points, inst_point_data,
     inst_resize, inst_count, inst_set_count, inst_set_trs, inst_set_positions,
     inst_set_positions_yaw, inst_set_colors, inst_set_point_scales, inst_set_point_extras, inst_set_point_stretch, inst_enable_phases,
@@ -1389,6 +1392,110 @@ mesh_decimate_runs(handle: ptr, cell_size: float, firsts: int[], counts: int[], 
     }
     free(remap as ptr)
     return out
+}
+
+// --- simplification, to an error ------------------------------------------------------------------------------------
+//
+// mesh_decimate's grid is quick and takes any mesh, but what it leaves
+// depends on how the vertices fall into its cells. This collapses edges, the
+// ones that move the surface least first (ae3d.clusterlod's quadrics), until
+// going on would move it farther than was allowed: flat parts go to a few
+// triangles whatever their size, and the level says how far it is off, which
+// is what choosing one by its size on the screen needs (#1755).
+
+// The mesh made simpler: its surface moved no more than `most_error` metres
+// (0 or under, any distance) and no fewer than `target` triangles left (0, as
+// few as the error allows), and how far it did move. The vertices left are
+// the mesh's own, each with all it carries: its skin, colours, layer weights,
+// second UV and occlusion. A new mesh the caller owns, or null.
+mesh_simplify(handle: ptr, most_error: float, target: int) -> (ptr, float) {
+    no_runs = (null as ptr) as int[]
+    return mesh_simplify_runs(handle, most_error, target, no_runs, no_runs, 0)
+}
+
+// The same, for a mesh drawn in runs of its indices (mesh_decimate_runs's
+// `firsts` and `counts`, which come back as the simpler mesh's): each run is
+// simplified on its own, and where two meet both keep the vertices they
+// share, so no gap opens between them.
+mesh_simplify_runs(handle: ptr, most_error: float, target: int, firsts: int[], counts: int[], runs: int) -> (ptr, float) {
+    if handle == null { return null, 0.0 }
+    src = handle as *GeoMesh
+    ranges = null as ptr
+    if runs > 0 {
+        ranges = calloc(runs * 2, 4)
+        pairs = (ranges as int[])[0..runs * 2]
+        r = 0
+        while r < runs {
+            pairs[r * 2] = firsts[r]
+            pairs[r * 2 + 1] = counts[r]
+            r = r + 1
+        }
+    }
+    simpler = clusterlod.simplified(src.vertices, src.vertex_count, src.indices, src.index_count, ranges, runs, most_error, target)
+    if ranges != null { free(ranges) }
+    if simpler == null { return null, 0.0 }
+    r = 0
+    while r < runs {
+        pairs = (simpler.ranges as int[])[0..runs * 2]
+        firsts[r] = pairs[r * 2]
+        counts[r] = pairs[r * 2 + 1]
+        r = r + 1
+    }
+    out = mesh_of_vertices(src, (simpler.indices as int[])[0..simpler.index_count])
+    error = simpler.error
+    clusterlod.simpler_free(simpler)
+    return out, error
+}
+
+// A mesh of `src`'s vertices that `indices` name, numbered in the order they
+// are met, with all each of them carries.
+mesh_of_vertices(src: *GeoMesh, indices: int[]) -> ptr {
+    n = src.vertex_count
+    number = (calloc(n + 1, 4) as int[])[0..n + 1]
+    from = (calloc(n + 1, 4) as int[])[0..n + 1]
+    count = 0
+    for (i = 0; i < indices.len; i++) {
+        v = indices[i]
+        if number[v] == 0 {
+            from[count] = v
+            count = count + 1
+            number[v] = count
+        }
+    }
+    out = mesh_create() as *GeoMesh
+    if count > 0 {
+        out.vertices = malloc((count as long) * ((VERTEX_FLOATS * 4) as long))
+        out.vertex_count = count
+        out.vertex_capacity = count
+        if src.skin != null { out.skin = calloc(count, SKIN_FLOATS * 4) }
+        if src.uv1 != null { out.uv1 = calloc(count, 2 * 4) }
+        for (i = 0; i < count; i++) {
+            row_copy(out.vertices, i, src.vertices, from[i], VERTEX_FLOATS)
+            if src.skin != null { row_copy(out.skin, i, src.skin, from[i], SKIN_FLOATS) }
+            if src.uv1 != null { row_copy(out.uv1, i, src.uv1, from[i], 2) }
+        }
+        out.indices = malloc((indices.len as long) * (4 as long))
+        out.index_count = indices.len
+        out.index_capacity = indices.len
+        into = (out.indices as int[])[0..indices.len]
+        for (i = 0; i < indices.len; i++) { into[i] = number[indices[i]] - 1 }
+    }
+    out.jointed = src.jointed
+    out.coloured = src.coloured
+    out.splatted = src.splatted
+    out.dirty = 1
+    out.skin_dirty = 1
+    free(number as ptr)
+    free(from as ptr)
+    return out as ptr
+}
+
+// Row `to` of `into` made row `from` of `src`, `words` four-byte words each,
+// copied as they lie: a colour packed in a float's bits stays that colour.
+row_copy(into: ptr, to: int, src: ptr, from: int, words: int) {
+    a = (into as int[])[to * words..(to + 1) * words]
+    b = (src as int[])[from * words..(from + 1) * words]
+    for (w = 0; w < words; w++) { a[w] = b[w] }
 }
 
 // --- instances -----------------------------------------------------------------------------------------------------
