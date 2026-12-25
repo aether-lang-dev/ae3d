@@ -62,7 +62,7 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 
 exports (
-    gaits_prepare,
+    gaits_prepare, gaits_prepare_many,
     Character, Gaits, gaits, gaits_set, gaits_add_stop, gaits_add_fast, FAST_MOST, gaits_fast_count, gaits_stop_count, gaits_stop_chosen, gaits_stop_path, STOPS_MOST, gaits_free, gaits_ready, gaits_to, gaits_of, gaits_batch, GAITS_OVER, GAIT_FW, GAIT_BW, GAIT_SW, GAIT_FR, GAIT_BR, GAIT_SR, GAIT_START, GAIT_STOP, GAIT_STAND,
     humanoid, humanoid_from_scene, graphed, graphed_from_scene, graph_of, character_free, capsule_off, match_add, matching, use_takes, use, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
     USE_NONE, USE_GO, USE_TURN, USE_ENTER, USE_LOOP, USE_EXIT, move, look, look_ahead, look_free, aim, aim_off, aims, keep_place,
@@ -266,8 +266,9 @@ struct Gaits {
     stop_chosen: int               // the straight stop of them (0 GAIT_STOP's), as last made
     fast: ptr                      // ptr[FAST_MOST]: forward gaits faster than the run (gaits_add_fast), string.keep references
     fast_count: int
-    motion_file: ptr               // *GltfScene, last glTF read for this set of gaits
-    bvh_sources: ptr               // *GaitSource, one per distinct capture in the batch
+    motion_files: ptr              // list of *GltfScene backing the source rigs in this batch
+    fitting: bool                  // worker, may only borrow preloaded captures
+    inputs: ptr                    // *GaitSource, one per distinct capture in the batch
     bvh_reads: int                 // source reads over this library's lifetime
     bvh_takes: int                 // full clips decoded and cleaned over its lifetime
     batch: bool                    // keep inputs between figures until gaits_batch(g, false)
@@ -467,34 +468,162 @@ known_takes(g: *Gaits, figure: string) -> ptr {
 // through the armature just as on humanoid_from_scene. The library owns
 // the finished takes. The caller may release its source immediately.
 gaits_prepare(g: *Gaits, source: *GltfScene, scale: float = 1.0) -> bool {
+    return gaits_prepare_many(g, [source as ptr], [scale])
+}
+
+// One private target per distinct (file, scale). Its scene keeps the
+// skeleton alive until the workers have finished evaluating the skin.
+struct GaitFit {
+    key: string
+    file: *GltfScene
+    group: *Model
+    rig: *pose.Rig
+    local: *Gaits
+    takes: ptr
+}
+
+// The caller owns the scenes. Repeated requests share their result,
+// including requests prepared in earlier calls on this library.
+gaits_prepare_many(g: *Gaits, sources: ptr[], scales: float[]) -> bool {
     g_error = ""
-    if g == null || source == null || !(scale > 0.0) {
-        g_error = "preparing gaits needs a library, a figure and a positive scale"
+    if g == null || sources.len != scales.len {
+        g_error = "preparing strides needs one scale per figure and a library"
         return false
     }
-    key = "${source.source} x${scale}"
-    if known_takes(g, key) != null { return true }
-    file = gltf.instantiate(source)
-    if file == null { g_error = "cannot instance ${source.source}"; return false }
-    group = core.model_new()
-    core.model_set_scale(group, scale, scale, scale)
+    if sources.len == 0 { return true }
+    fits = (calloc(sources.len, 8) as ptr[])[0..sources.len]
+    n = 0
     i = 0
-    while i < gltf.root_count(file) {
-        core.model_set_parent(gltf.root(file, i), group)
+    ok = true
+    while i < sources.len && ok {
+        source = sources[i] as *GltfScene
+        scale = scales[i]
+        if source == null || !(scale > 0.0) {
+            g_error = "preparing gaits needs a figure and a positive scale"
+            ok = false
+            break
+        }
+        key = "${source.source} x${scale}"
+        j = 0
+        while j < n && (fits[j] as *GaitFit).key != key { j = j + 1 }
+        if j == n && known_takes(g, key) == null {
+            fit = heap.new(GaitFit)
+            fits[n] = fit as ptr
+            n = n + 1
+            fit.key = string.copy(key)
+            fit.file = gltf.instantiate(source)
+            if fit.file == null {
+                g_error = "cannot instance ${source.source}"
+                ok = false
+                break
+            }
+            fit.group = core.model_new()
+            core.model_set_scale(fit.group, scale, scale, scale)
+            root = 0
+            while root < gltf.root_count(fit.file) {
+                core.model_set_parent(gltf.root(fit.file, root), fit.group)
+                root = root + 1
+            }
+            fit.rig = animator.scene_rig(fit.file)
+            if fit.rig == null {
+                g_error = "no skinned rig in ${source.source}"
+                ok = false
+            }
+        }
         i = i + 1
     }
-    r = animator.scene_rig(file)
-    made = false
-    if r == null {
-        g_error = "no skinned rig in ${source.source}"
-    } else {
-        made = gait_takes(g, key, r) != null
-        pose.rig_free(r)
+    if ok && n > 0 {
+        if n == 1 {
+            fit = fits[0] as *GaitFit
+            ok = gait_takes(g, fit.key, fit.rig) != null
+        } else {
+            ok = fit_roster(g, fits, n)
+        }
     }
-    gltf.scene_destroy(file)
-    core.model_free(group)
-    return made
+    i = 0
+    while i < n {
+        fit = fits[i] as *GaitFit
+        if fit.rig != null { pose.rig_free(fit.rig) }
+        if fit.file != null { gltf.scene_destroy(fit.file) }
+        if fit.group != null { core.model_free(fit.group) }
+        string.free(fit.key)
+        heap.free(fit)
+        i = i + 1
+    }
+    free(fits as ptr)
+    return ok
 }
+
+// Decode before dispatch. Workers may only read captures, with their
+// own target skeleton, stop measurements and output. Commit in request
+// order so the library reports the same last stop as a serial pass.
+fit_roster(g: *Gaits, fits: ptr[], n: int) -> bool {
+    if !gait_inputs(g) {
+        gaits_drop_inputs(g)
+        return false
+    }
+    i = 0
+    while i < n {
+        fit = fits[i] as *GaitFit
+        local = heap.new(Gaits)
+        local.paths = g.paths
+        local.stops = g.stops
+        local.stop_count = g.stop_count
+        local.fast = g.fast
+        local.fast_count = g.fast_count
+        local.inputs = g.inputs
+        local.fitting = true
+        local.stop_turns = (calloc(STOPS_MOST + 1, 8) as float[])[0..STOPS_MOST + 1]
+        local.stop_across = (calloc(STOPS_MOST + 1, 8) as float[])[0..STOPS_MOST + 1]
+        fit.local = local
+        i = i + 1
+    }
+    jobs.parallel_for(fit_block, n, 1, fits as ptr)
+    ok = true
+    i = 0
+    while i < n {
+        if (fits[i] as *GaitFit).takes == null { ok = false }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        fit = fits[i] as *GaitFit
+        local = fit.local
+        if ok {
+            save_takes(g, fit.key, fit.takes)
+            if i == n - 1 {
+                g.stop_chosen = local.stop_chosen
+                j = 0
+                while j <= g.stop_count {
+                    g.stop_turns[j] = local.stop_turns[j]
+                    g.stop_across[j] = local.stop_across[j]
+                    j = j + 1
+                }
+            }
+        } else if fit.takes != null {
+            free_takes(fit.takes, GAIT_ALL)
+        } else {
+            g_error = "cannot fit gaits to ${fit.key}"
+        }
+        free(local.stop_turns as ptr)
+        free(local.stop_across as ptr)
+        heap.free(local)
+        i = i + 1
+    }
+    if !ok || !g.batch { gaits_drop_inputs(g) }
+    return ok
+}
+
+fit_block(first: int, end: int, worker: int, context: ptr) {
+    fits = (context as ptr[])[0..end]
+    i = first
+    while i < end {
+        fit = fits[i] as *GaitFit
+        fit.takes = make_gait_takes(fit.local, fit.rig)
+        i = i + 1
+    }
+}
+
 
 // The gaits' takes for the figure file `figure`, on rig `r`: made the first
 // time a character of it asks, kept for the rest. Null when a capture cannot
@@ -505,6 +634,11 @@ gait_takes(g: *Gaits, figure: string, r: *pose.Rig) -> ptr {
     takes = make_gait_takes(g, r)
     if !g.batch || takes == null { gaits_drop_inputs(g) }
     if takes == null { return null }
+    save_takes(g, figure, takes)
+    return takes
+}
+
+save_takes(g: *Gaits, figure: string, takes: @keep ptr) {
     if g.figure_count >= g.room {
         room = g.room * 2
         if room < 4 { room = 4 }
@@ -525,7 +659,6 @@ gait_takes(g: *Gaits, figure: string, r: *pose.Rig) -> ptr {
     (g.figures as ptr[])[0..g.room][g.figure_count] = string.keep(figure)
     (g.made as ptr[])[0..g.room][g.figure_count] = takes
     g.figure_count = g.figure_count + 1
-    return takes
 }
 
 // The GAIT_TAKES takes, in their order, made on rig `r` from the gaits'
@@ -661,15 +794,13 @@ make_gait_takes(g: *Gaits, r: *pose.Rig) -> ptr {
 // The capture at `path` read and retargeted onto rig `r`, its root motion
 // taken out (as animator.add_take takes it out): the caller's.
 gait_capture(g: *Gaits, r: *pose.Rig, path: string) -> *Take {
-    cut = string.index_of(path, ".glb#")
-    if cut >= 0 { return gltf_gait_capture(g, r, string.substring(path, 0, cut + 4), string.substring(path, cut + 5, string.length(path))) }
-    t = gait_bvh(g, r, path)
+    t = gait_target(g, r, path)
     if t != null && !clips.has_root_motion(t) { clips.extract_root(t, r, clips.up_of(r)) }
     return t
 }
 
 // A batch of characters on the same gaits. With on true keep the
-// last glTF file and each distinct BVH input between figures. End
+// glTF files and each distinct motion input between figures. End
 // the batch with false to release the sources, even while the characters
 // are in play. Without a batch only clips for the same figure share
 // a glTF file and every BVH is freed after use (#1845, #1850).
@@ -690,42 +821,87 @@ struct GaitSource {
     next: ptr
 }
 
-gait_bvh(g: *Gaits, r: *pose.Rig, path: string) -> *Take {
-    at = g.bvh_sources as *GaitSource
+// Read the same roles in the same order as make_gait_takes. All
+// parsing, file access and binding happen on the calling thread.
+gait_inputs(g: *Gaits) -> bool {
+    if gait_input(g, gait_path(g, GAIT_STAND)) == null { return false }
+    k = 0
+    while k < GAIT_STAND {
+        if gait_input(g, gait_path(g, k)) == null { return false }
+        k = k + 1
+    }
+    k = 0
+    while k < g.stop_count {
+        path, _why = string.from_ptr((g.stops as ptr[])[0..STOPS_MOST][k])
+        if gait_input(g, path) == null { return false }
+        k = k + 1
+    }
+    k = 0
+    while k < g.fast_count {
+        path, _why = string.from_ptr((g.fast as ptr[])[0..FAST_MOST][k])
+        if gait_input(g, path) == null { return false }
+        k = k + 1
+    }
+    return true
+}
+
+gait_input(g: *Gaits, path: string) -> *GaitSource {
+    at = g.inputs as *GaitSource
     while at != null {
         file, _err = string.from_ptr(at.path)
-        if file == path { return retarget.retarget(at.rig as *pose.Rig, at.take as *Take, r) }
+        if file == path { return at }
         at = at.next as *GaitSource
     }
-    g.bvh_reads = g.bvh_reads + 1
-    c = bvh.load(path, 0.0)
-    if c == null {
-        g_error = "cannot read ${path}: ${bvh.error()}"
-        return null
+    if g.fitting { return null }
+    cut = string.index_of(path, ".glb#")
+    saved = null as *GaitSource
+    if cut >= 0 {
+        saved = gltf_gait_input(g, string.substring(path, 0, cut + 4), string.substring(path, cut + 5, string.length(path)))
+        if saved == null { return null }
+    } else {
+        g.bvh_reads = g.bvh_reads + 1
+        c = bvh.load(path, 0.0)
+        if c == null {
+            g_error = "cannot read ${path}: ${bvh.error()}"
+            return null
+        }
+        g.bvh_takes = g.bvh_takes + 1
+        saved = heap.new(GaitSource)
+        saved.take = bvh.take(c, path, 0, 0 - 1) as ptr
+        saved.rig = bvh.capture_free_keep_rig(c) as ptr
     }
-    g.bvh_takes = g.bvh_takes + 1
-    made = bvh.take(c, path, 0, 0 - 1)
-    source = bvh.capture_free_keep_rig(c)
-    t = retarget.retarget(source, made, r)
-    if !g.batch || t == null {
-        clips.take_free(made)
-        pose.rig_free(source)
-        return t
-    }
-    saved = heap.new(GaitSource)
     saved.path = string.keep(path)
-    saved.rig = source as ptr
-    saved.take = made as ptr
-    saved.next = g.bvh_sources
-    g.bvh_sources = saved as ptr
+    saved.next = g.inputs
+    g.inputs = saved as ptr
+    return saved
+}
+
+gait_target(g: *Gaits, r: *pose.Rig, path: string) -> *Take {
+    input = gait_input(g, path)
+    if input == null { return null }
+    t = retarget.retarget(input.rig as *pose.Rig, input.take as *Take, r)
+    if !g.batch && !g.fitting { gaits_drop_captures(g) }
     return t
 }
 
+
 gaits_drop_inputs(g: *Gaits) {
-    gaits_drop_file(g)
-    while g.bvh_sources != null {
-        at = g.bvh_sources as *GaitSource
-        g.bvh_sources = at.next
+    gaits_drop_captures(g)
+    if g.motion_files != null {
+        i = 0
+        while i < list.size(g.motion_files) {
+            gltf.scene_destroy(list.get_raw(g.motion_files, i) as *GltfScene)
+            i = i + 1
+        }
+        list.free(g.motion_files)
+        g.motion_files = null
+    }
+}
+
+gaits_drop_captures(g: *Gaits) {
+    while g.inputs != null {
+        at = g.inputs as *GaitSource
+        g.inputs = at.next
         clips.take_free(at.take as *Take)
         pose.rig_free(at.rig as *pose.Rig)
         string.release_kept(at.path)
@@ -733,35 +909,26 @@ gaits_drop_inputs(g: *Gaits) {
     }
 }
 
-// The same file often supplies a walk, jog and sprint for a crowd of
-// different statures (#1845). Keep one input per library. Takes still
-// belong to each target rig, with their own scale and root motion.
-gaits_drop_file(g: *Gaits) {
-    if g.motion_file == null { return }
-    gltf.scene_destroy(g.motion_file as *GltfScene)
-    g.motion_file = null
-}
-
-// Animation `name` of the glTF file at `file` read and retargeted onto rig
-// `r` from the file's first skeleton, its root motion taken out, as
-// gait_capture reads a BVH capture.
-gltf_gait_capture(g: *Gaits, r: *pose.Rig, file: string, name: string) -> *Take {
-    scene = g.motion_file as *GltfScene
-    if scene != null && scene.source != file {
-        gaits_drop_file(g)
-        scene = null
+// A source rig borrows the file's joints until its last retarget.
+gltf_gait_input(g: *Gaits, file: string, name: string) -> *GaitSource {
+    if g.motion_files == null { g.motion_files = list.new() }
+    scene = null as *GltfScene
+    i = 0
+    while i < list.size(g.motion_files) {
+        loaded = list.get_raw(g.motion_files, i) as *GltfScene
+        if loaded.source == file { scene = loaded; break }
+        i = i + 1
     }
     if scene == null {
         scene = gltf.load(file)
-        g.motion_file = scene as ptr
-    }
-    if scene == null {
-        g_error = "cannot read ${file}"
-        return null
+        if scene == null {
+            g_error = "cannot read ${file}"
+            return null
+        }
+        list.add_raw(g.motion_files, scene as ptr)
     }
     if gltf.skeleton_count(scene) == 0 {
         g_error = "${file} has no skeleton to read ${name} on"
-        gaits_drop_file(g)
         return null
     }
     source = pose.of_skeleton(gltf.skeleton(scene, 0))
@@ -769,14 +936,12 @@ gltf_gait_capture(g: *Gaits, r: *pose.Rig, file: string, name: string) -> *Take 
     if made == null {
         g_error = "${file} has no animation ${name}"
         pose.rig_free(source)
-        gaits_drop_file(g)
         return null
     }
-    t = retarget.retarget(source, made, r)
-    if t != null && !clips.has_root_motion(t) { clips.extract_root(t, r, clips.up_of(r)) }
-    clips.take_free(made)
-    pose.rig_free(source)
-    return t
+    saved = heap.new(GaitSource)
+    saved.rig = source as ptr
+    saved.take = made as ptr
+    return saved
 }
 
 // A stop capture read as gait_capture reads one, and its path measured
@@ -784,7 +949,7 @@ gltf_gait_capture(g: *Gaits, r: *pose.Rig, file: string, name: string) -> *Take 
 // far its hips turn as it comes to rest, radians (+ to its left), and how
 // far across its way it rests, metres.
 gait_stop_capture(g: *Gaits, r: *pose.Rig, path: string) -> (*Take, float, float) {
-    t = gait_bvh(g, r, path)
+    t = gait_target(g, r, path)
     turned = 0.0
     across = 0.0
     if t != null && !clips.has_root_motion(t) {

@@ -83,7 +83,17 @@ Each is set in the move blend at the speed it covers the ground at. On these, te
 
 The jog and sprint above share one read of the glTF file. When building several figures of different heights together, call `character.gaits_batch(g, true)` before the first `humanoid`, `humanoid_from_scene` or `gaits_ready` and `character.gaits_batch(g, false)` after the last. End the batch on early exits too.
 
-During a batch each set of gaits keeps the last glTF file and one capture per distinct BVH path. Each figure still gets strides made for its own proportions. Ending the batch releases all inputs. A failed set of takes, a change of gait sources or freeing the gaits also releases them. Without a batch each BVH capture is released after use and the glTF file is released once the figure's takes are ready.
+During a batch each library keeps the glTF files and the source motion for each distinct BVH path or glTF clip. Each figure still gets strides made for its own proportions. Ending the batch releases all inputs. A failed set of takes, a change of gait sources or freeing the gaits also releases them.
+
+For a known roster, prepare the figures before adding them to the world.
+
+```
+figures = [scene as ptr, scene as ptr, scene as ptr]
+sizes = [0.94, 1.0, 0.94]
+if !character.gaits_prepare_many(g, figures, sizes) { println(character.error()) }
+```
+
+This prepares two sets of strides. Use the same figure paths and scales when creating the characters. The caller owns the scenes and may release them after the call. Reading the sources and publishing the results happen on the calling thread. Fitting the motion to each skeleton runs on the engine's job pool, or on the caller alone without a pool. The function waits for all fits before returning. Without an explicit batch it releases the inputs on return. For a single figure use `character.gaits_prepare(g, scene, scale)`.
 
 ## Walk, turn, stop
 
