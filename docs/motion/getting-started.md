@@ -83,7 +83,7 @@ Each is set in the move blend at the speed it covers the ground at. On these, te
 
 The jog and sprint above share one read of the glTF file. When building several figures of different heights together, call `character.gaits_batch(g, true)` before the first `humanoid`, `humanoid_from_scene` or `gaits_ready` and `character.gaits_batch(g, false)` after the last. End the batch on early exits too.
 
-Each set of gaits keeps at most one glTF input between figures during the batch. A different glTF file replaces it. Ending the batch releases the input. Each figure keeps the strides made for its proportions. For a single figure the input is released automatically by default.
+During a batch each set of gaits keeps the last glTF file and one capture per distinct BVH path. Each figure still gets strides made for its own proportions. Ending the batch releases all inputs. A failed set of takes, a change of gait sources or freeing the gaits also releases them. Without a batch each BVH capture is released after use and the glTF file is released once the figure's takes are ready.
 
 ## Walk, turn, stop
 
