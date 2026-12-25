@@ -36,6 +36,8 @@ import ae3d.vkpipes
 import ae3d.vkpick
 import std.list
 import std.heap
+import std.fs
+import std.string
 import ae3d.vktexture
 import ae3d.vkmesh
 import ae3d.vkcanvas
@@ -83,7 +85,7 @@ import std.io
 import ae3d.profiler
 import std.string
 
-exports (frames_lost, picture_update, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
+exports (frames_lost, stat_cpu_ms, picture_update, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
     set_first_instance,
     set_light_only, light_only, STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, add_device_hooks, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
@@ -818,6 +820,7 @@ frame_wait(slot: int) -> bool {
 // editor, a hung test and a runner held to its limit with nothing in the log.
 const FENCE_WAIT_NS = 30000000000
 var g_fence_wait_ns = FENCE_WAIT_NS
+const FENCE_LONG_NS = 100000000
 
 // For a test: the wait shortened (0 puts it back), and a slot's fence made
 // unsignalled with nothing submitted to signal it, which is what a frame
@@ -831,6 +834,50 @@ hold_fence(slot: int) {
     vk.vkResetFences(vkdevice.device(), 1, g_in_flight + slot * 8)
 }
 
+// The processor time a process had used, in ms, from its `/proc/<pid>/stat`
+// line `text`: its user and system time, fields 14 and 15, in hundredths of
+// a second whatever the kernel's own tick is. Its name (field 2, in
+// brackets) may hold spaces and brackets of its own, so they are counted
+// from the last bracket. -1 where there is none.
+stat_cpu_ms(text: string) -> int {
+    n = string.length(text)
+    at = n - 1
+    while at >= 0 && string.char_at(text, at) != 41 { at = at - 1 }
+    if at < 0 { return 0 - 1 }
+    field = 2
+    ticks = 0
+    spent = 0
+    k = at + 1
+    while k < n {
+        c = string.char_at(text, k)
+        if c == 32 {
+            field = field + 1
+        } else if (field == 14 || field == 15) && c >= 48 && c <= 57 {
+            if string.char_at(text, k - 1) == 32 { spent = 0 }
+            spent = spent * 10 + c - 48
+            if k + 1 >= n || string.char_at(text, k + 1) < 48 { ticks = ticks + spent }
+        }
+        k = k + 1
+    }
+    if field < 15 { return 0 - 1 }
+    return ticks * 10
+}
+
+// This process's, -1 where the system does not say (Windows, macOS).
+process_cpu_ms() -> int {
+    text, err = fs.read("/proc/self/stat")
+    if err != "" { return 0 - 1 }
+    return stat_cpu_ms(text)
+}
+
+// What the process did while a fence was waited on, for the message: under a
+// software driver a frame that is only slow uses the processor all along,
+// and one that is stuck does not (#1846).
+wait_worked(before: int, after: int) -> string {
+    if before < 0 || after < 0 { return "" }
+    return ", the process ${after - before} ms on the processor meanwhile"
+}
+
 // A slot's fence, waited on for at most FENCE_WAIT_NS. False when it did not
 // signal, after saying which frame, which fence and what that fence had been
 // through; once one has not, the rest are not waited for (each would cost the
@@ -839,7 +886,16 @@ wait_fence(slot: int, who: string) -> bool {
     if g_fence_stuck { return false }
     d = vkdevice.device()
     began = profiler.now()
-    res = vk.vkWaitForFences(d, 1, g_in_flight + slot * 8, 1, g_fence_wait_ns)
+    // The processor time is read only once a wait is long: a read of a file
+    // on every frame's wait is not free.
+    first = g_fence_wait_ns
+    if first > FENCE_LONG_NS { first = FENCE_LONG_NS }
+    res = vk.vkWaitForFences(d, 1, g_in_flight + slot * 8, 1, first)
+    worked = 0 - 1
+    if res == vk.TIMEOUT && g_fence_wait_ns > first {
+        worked = process_cpu_ms()
+        res = vk.vkWaitForFences(d, 1, g_in_flight + slot * 8, 1, g_fence_wait_ns - first)
+    }
     if profiler.on() {
         if g_fence_section < 0 { g_fence_section = profiler.section("vulkan: fence wait") }
         profiler.add(g_fence_section, began)
@@ -852,7 +908,7 @@ wait_fence(slot: int, who: string) -> bool {
     submitted = (g_sent as int[])[0..FRAMES]
     s0 = vk.vkGetFenceStatus(d, fences[0])
     s1 = vk.vkGetFenceStatus(d, fences[1])
-    msg = "frame ${slot}'s fence (${who}) did not signal in ${g_fence_wait_ns / 1000000} ms (VkResult ${res}): on frame ${g_frame}, recording ${vkhost.recording()}, fence statuses ${s0}/${s1} (0 signalled, 1 not), begun ${begun[0]}/${begun[1]}, submitted ${submitted[0]}/${submitted[1]}"
+    msg = "frame ${slot}'s fence (${who}) did not signal in ${g_fence_wait_ns / 1000000} ms (VkResult ${res}): on frame ${g_frame}, recording ${vkhost.recording()}, fence statuses ${s0}/${s1} (0 signalled, 1 not), begun ${begun[0]}/${begun[1]}, submitted ${submitted[0]}/${submitted[1]}${wait_worked(worked, process_cpu_ms())}"
     println("ae3d: vkframe: ${msg}")
     vkdevice.fail(msg)
     return false
