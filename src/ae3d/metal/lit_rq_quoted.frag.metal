@@ -1522,6 +1522,10 @@ static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant Dr
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
 }
 
+static bool ae3d_shaders_lit_ways_told(constant DrawMaterial& material) {
+    return abs(material.anisotropy.w - 1.0) < 0.5 || material.anisotropy.w > 2.5;
+}
+
 static float ae3d_shaders_lit_sign_or_one(float x) {
     if (x < 0.0) {
         return 0.0 - 1.0;
@@ -1542,7 +1546,7 @@ static Grain ae3d_shaders_lit_grain_of(float3 normal, float2 uv, float3 told, fl
     if (material.anisotropy.x > 0.0) {
         strength = material.anisotropy.x;
         float2 twice = float2(material.anisotropy.y, material.anisotropy.z);
-        if (material.anisotropy.w > 0.5) {
+        if (ae3d_shaders_lit_ways_told(material)) {
             float2 at = told.xy * 2.0 - float2(1.0, 1.0);
             float size = sqrt(at.x * at.x + at.y * at.y);
             strength = strength * min(size, 1.0);
@@ -2745,7 +2749,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         own_alpha = own.alpha;
         own_light = own.emissive;
     }
-    float3 f0a = float3(0.04) * material.specular;
+    float4 told = float4(float3(1.0), 1.0);
+    if (material.anisotropy.w > 1.5) {
+        told = layer_maps.sample(ae_smp_layer_maps, uv, uint(rint((material.anisotropy.w - 2.0))), gradient2d(dfdx(uv), dfdy(uv)));
+    }
+    float3 f0a = float3(0.04) * material.specular * told.rgb * told.w;
     float3 f0 = f0a;
     if (metal_ > 0.5) {
         float3 metal_f0 = albedo6;
@@ -2775,7 +2783,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
     float3 way = float3(0.0);
-    if (material.anisotropy.w > 0.5) {
+    if (ae3d_shaders_lit_ways_told(material)) {
         way = layer_maps.sample(ae_smp_layer_maps, uv, uint(rint(0.0)), gradient2d(dfdx(uv), dfdy(uv))).rgb;
     }
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, way, FragPos, material);
@@ -2798,7 +2806,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     } else {
         wet_mirror = 0.0;
     }
-    float f90 = 1.0 - material.grazing_loss * (1.0 - metal_) * (1.0 - wet_mirror);
+    float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal_) * (1.0 - wet_mirror);
     float3 lobe = ae3d_shaders_lit_grain_lobe(adjusted, grain.strength, material);
     float3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;

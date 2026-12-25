@@ -1642,7 +1642,7 @@ check_editor_run() {
     elif [ "$(play_number play_focus)" != "1" ]; then
         # W held in client 2's view walks client 2's player over a metre, and
         # no other a centimetre.
-        fail "$name (play: the keys did not walk the player in view, and only it -- it went $(play_number play_walked_mm) mm, another $(play_number play_strayed_mm) mm)"
+        fail "$name (play: the keys did not walk the player in view, and only it -- it went $(play_number play_walked_mm) mm, player $(play_number play_strayed) $(play_number play_strayed_mm) mm; another stood $(play_number play_near_mm) mm from its way, all at rest after $(play_number play_settled) steps)"
         sed 's/^/        /' "$report"
     elif [ "$(play_number play_leaked)" != "0" ] || [ "$(play_number play_restored)" != "1" ]; then
         # Stop lets every session, world, player and floor go -- the
