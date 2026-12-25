@@ -537,9 +537,13 @@ not bodies at all but a model each, stepped with the world.
   0.42 rad/s at 60 Hz and 0.33 at 120 Hz. It comes to rest now, under
   1e-9 rad/s after six seconds at 60, 120, 240 and 480 Hz, as `spec_gt`
   does, on rigid wheels and riding ones (`tests/test_vehicle_stand.ae`).
-  On a slope of one in five it creeps at 5 to 7 mm/s, its tyres' slip at
-  the 0.5 m/s their lag runs no slower than (#1801). A kinematic chassis
-  answers nothing.
+  A kinematic chassis answers nothing.
+- **A braked car holds on a slope** (#1801): under 0.5 m/s a tyre is the
+  spring its carcass is, wound up by how far its contact has moved, and it
+  stays wound with the car still; past its peak it slides. On one in five
+  `spec_formula` is within 0.01 mm of its place after a minute, along the
+  slope and across, at 60 to 480 Hz, where it crept 5 to 7 mm/s, up to 42
+  cm; on two in one it slides (`tests/test_vehicle_stand.ae`).
 
   Over the same 1/60 s windows, at 70 m/s on class A
   (`tests/test_tyre_ride.ae`, 2026-12-24), a front tyre's load swings, and
