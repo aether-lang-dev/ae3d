@@ -1640,8 +1640,9 @@ check_editor_run() {
         fail "$name (play: players off the host's -- reconciled $(play_number play_prediction_um) um, own $(play_number play_own_um) um, others $(play_number play_remote_um) um)"
         sed 's/^/        /' "$report"
     elif [ "$(play_number play_focus)" != "1" ]; then
-        # W held in client 2's view walks client 2's player, and no other.
-        fail "$name (play: the keys did not walk the player in view, and only it)"
+        # W held in client 2's view walks client 2's player over a metre, and
+        # no other a centimetre.
+        fail "$name (play: the keys did not walk the player in view, and only it -- it went $(play_number play_walked_mm) mm, another $(play_number play_strayed_mm) mm)"
         sed 's/^/        /' "$report"
     elif [ "$(play_number play_leaked)" != "0" ] || [ "$(play_number play_restored)" != "1" ]; then
         # Stop lets every session, world, player and floor go -- the
