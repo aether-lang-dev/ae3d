@@ -537,9 +537,13 @@ not bodies at all but a model each, stepped with the world.
   0.42 rad/s at 60 Hz and 0.33 at 120 Hz. It comes to rest now, under
   1e-9 rad/s after six seconds at 60, 120, 240 and 480 Hz, as `spec_gt`
   does, on rigid wheels and riding ones (`tests/test_vehicle_stand.ae`).
-  On a slope of one in five it creeps at 5 to 7 mm/s, its tyres' slip at
-  the 0.5 m/s their lag runs no slower than (#1801). A kinematic chassis
-  answers nothing.
+  A kinematic chassis answers nothing.
+- **A braked car holds on a slope** (#1801): under 0.5 m/s a tyre is the
+  spring its carcass is, wound up by how far its contact has moved, and it
+  stays wound with the car still; past its peak it slides. On one in five
+  `spec_formula` is within 0.01 mm of its place after a minute, along the
+  slope and across, at 60 to 480 Hz, where it crept 5 to 7 mm/s, up to 42
+  cm; on two in one it slides (`tests/test_vehicle_stand.ae`).
 
   Over the same 1/60 s windows, at 70 m/s on class A
   (`tests/test_tyre_ride.ae`, 2026-12-24), a front tyre's load swings, and
@@ -1260,7 +1264,10 @@ The capsule rides a step height (0.35 m) above the feet, so a kerb or a stair lo
 
 A foot, a get-up and a meter all ask what a point stands on. The static world answers, by rays that only read it, so they may run from the job pool's threads ([performance.md](motion/performance.md#the-job-pool)):
 - `ray_static_ground(p, origin, direction, reach, least_up)`: the first static surface along a ray that faces up at least `least_up` (a cosine); steeper ones are passed.
-- `ground_below(p, at, look_up, look_down, least_up)`: the ground under `at` as a foot reads it, looked for from `look_up` over it, or from just under the underside of whatever is over it nearer than that, down to `look_down` under it. A foot under something stands on what is under it: read from over it, a heel 6 cm under a bench's edge took the bench's top for its ground and the figure stood on the bench, 45 cm up.
+- `ground_below(p, at, look_up, look_down, least_up)`: the ground under `at` as a foot reads it, looked for from `look_up` over it, or from just under the underside of whatever is over it nearer than that, down to `look_down` under it. A foot under something stands on what is under it: read from over it, a heel 6 cm under a bench's edge took the bench's top for its ground and the figure stood on the bench, 45 cm up. A planted foot whose edge goes from under it is let down onto the lower ground on a spring; onto higher ground it stands at once, so it is never drawn inside a kerb on its way up (#1815).
+  A foot held on the ground reads it where the foot is drawn, not where its
+  take has it (`ikrig.feet_solve`): over a kerb's edge the two differ by
+  centimetres, enough to put a heel's hold over the road.
 - `physics.set_static_query_cache(p, true)` shares a snapshot of the static
   tree across ground, ceiling, penetration and static ray queries in a
   world. Use it for crowds that cast many probes around moving bodies.

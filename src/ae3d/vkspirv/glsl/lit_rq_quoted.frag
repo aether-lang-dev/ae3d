@@ -130,6 +130,7 @@ struct DrawMaterial {
     float glass_ior;
     float rain;
     float reflection_limit;
+    float grazing_loss;
 };
 struct ShadowCascades {
     int on;
@@ -1451,17 +1452,17 @@ float ae3d_shaders_lit_geometry_smith(vec3 n, vec3 v, vec3 l, float rough) {
     return ggx1 * ggx2;
 }
 
-vec3 ae3d_shaders_lit_fresnel_schlick(float cos_theta, vec3 f0) {
+vec3 ae3d_shaders_lit_fresnel_schlick(float cos_theta, vec3 f0, float f90) {
     float inv = clamp(1.0 - cos_theta, 0.0, 1.0);
     float inv2 = inv * inv;
     float inv5 = inv2 * inv2 * inv;
-    return f0 + (vec3(1.0) - f0) * inv5;
+    return f0 + (vec3(f90) - f0) * inv5;
 }
 
 vec3 ae3d_shaders_lit_calculate_clearcoat(vec3 n, vec3 v, vec3 l, vec3 h, float rough) {
     float ndf = ae3d_shaders_lit_distribution_ggx(n, h, rough);
     float g = ae3d_shaders_lit_geometry_smith(n, v, l, rough);
-    vec3 f = ae3d_shaders_lit_fresnel_schlick(max(dot(h, v), 0.0), vec3(0.04));
+    vec3 f = ae3d_shaders_lit_fresnel_schlick(max(dot(h, v), 0.0), vec3(0.04), 1.0);
     return f * (ndf * g) / (4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0) + 0.001);
 }
 
@@ -1512,7 +1513,7 @@ vec3 ae3d_shaders_lit_apply_energy_conservation(vec3 diffuse, vec3 specular, vec
     return total;
 }
 
-DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir, vec3 albedo, vec3 f0, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, vec3 coat_n, vec3 lobe, vec3 grain) {
+DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir, vec3 albedo, vec3 f0, float f90, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, vec3 coat_n, vec3 lobe, vec3 grain) {
     vec3 adjusted_colour = l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature);
     vec3 light_dir = vec3(0.0);
     float attenuation = 1.0;
@@ -1548,7 +1549,7 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
         float ll = length(vec3(ax * dot(grain, light_dir), ay * dot(across, light_dir), ndotl));
         g = 2.0 * ndotl * ndotv / max(ndotl * lv + ndotv * ll, 0.000001);
     }
-    vec3 f = ae3d_shaders_lit_fresnel_schlick(hdotv, f0);
+    vec3 f = ae3d_shaders_lit_fresnel_schlick(hdotv, f0, f90);
     vec3 ks = f;
     vec3 kd0 = vec3(1.0) - ks;
     vec3 kd = kd0 * (1.0 - metallic);
@@ -1702,7 +1703,7 @@ vec3 ae3d_shaders_lit_packed_normal(int word, int levels) {
 vec3 ae3d_shaders_lit_mirror_specular(vec3 n, vec3 v, vec3 l, vec4 surface, float rough) {
     vec3 h = normalize(v + l);
     vec3 f0 = mix(vec3(0.04), surface.xyz, surface.w);
-    vec3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0);
+    vec3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0, 1.0);
     float dg = ae3d_shaders_lit_distribution_ggx(n, h, rough) * ae3d_shaders_lit_geometry_smith(n, v, l, rough);
     return f * (dg / max(4.0 * dot(n, v) * dot(n, l), 0.0001));
 }
@@ -2014,11 +2015,11 @@ vec3 ae3d_shaders_lit_coat_sky_probed(vec4 bounce, vec3 base, vec3 v, vec3 coat_
     return covered + mix(reflected, bounce.xyz, bounce.w) * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
 }
 
-vec3 ae3d_shaders_lit_sky_lit_probed(vec4 bounce, vec3 n, vec3 v, vec3 about, vec3 albedo, vec3 f0, float rough, float metal, float ndotv) {
+vec3 ae3d_shaders_lit_sky_lit_probed(vec4 bounce, vec3 n, vec3 v, vec3 about, vec3 albedo, vec3 f0, float f90, float rough, float metal, float ndotv) {
     if (world.gi_off != 0) {
         return vec3(0.0);
     }
-    vec3 f = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndotv, 5.0);
+    vec3 f = f0 + (max(vec3((1.0 - rough) * f90), f0) - f0) * pow(1.0 - ndotv, 5.0);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
     vec3 r = reflect(-v, about);
     vec3 irradiance = ae3d_shaders_lit_sky_irradiance(n);
@@ -2046,7 +2047,7 @@ vec3 ae3d_shaders_lit_sky_lit_probed(vec4 bounce, vec3 n, vec3 v, vec3 about, ve
     }
     vec2 ab = texture(brdf_lut, vec2(ndotv, rough)).xy;
     vec3 reflected = ae3d_shaders_lit_sky_seen_reflection(r, rough, ndotv, around, open_r, over, open_up);
-    vec3 specular = mix(reflected, bounce.xyz, bounce.w) * (f0 * ab.x + vec3(ab.y));
+    vec3 specular = mix(reflected, bounce.xyz, bounce.w) * (f0 * ab.x + vec3(f90 * ab.y));
     return diffuse + specular * shading.ibl_intensity;
 }
 
@@ -2464,6 +2465,7 @@ void main() {
     } else {
         wet_mirror = 0.0;
     }
+    float f90 = 1.0 - material.grazing_loss * (1.0 - metal) * (1.0 - wet_mirror);
     vec3 lobe = ae3d_shaders_lit_grain_lobe(adjusted, grain.strength);
     vec3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;
@@ -2509,7 +2511,7 @@ void main() {
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along);
         lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -2531,7 +2533,7 @@ void main() {
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along);
             vec3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
@@ -2584,7 +2586,7 @@ void main() {
             coat_bounce = vec4(coat_light.xyz, coat_light.w * coat_fade);
         }
     }
-    vec3 colour0 = ae3d_shaders_lit_coat_sky_probed(coat_bounce, ae3d_shaders_lit_sky_lit_probed(bounce, norm, view_dir, about, albedo, f0, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
+    vec3 colour0 = ae3d_shaders_lit_coat_sky_probed(coat_bounce, ae3d_shaders_lit_sky_lit_probed(bounce, norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     vec3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
     vec3 colour3 = colour2 * material.exposure;
@@ -2604,7 +2606,7 @@ void main() {
     colour4 = colour4 + own_light;
     float opacity = material.alpha;
     if (material.blend == 3) {
-        vec3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0);
+        vec3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
         colour4 = colour4 / opacity;
     } else if (material.glass_ior > 1.0) {
@@ -2613,7 +2615,7 @@ void main() {
         float bend = eta * cosine - sqrt(1.0 - eta * eta * (1.0 - cosine * cosine));
         vec3 through_dir = norm * bend - view_dir * eta;
         vec3 through_sky = ae3d_shaders_lit_scene_reflection(FragPos, through_dir, adjusted);
-        vec3 fresnel = ae3d_shaders_lit_fresnel_schlick(cosine, f0);
+        vec3 fresnel = ae3d_shaders_lit_fresnel_schlick(cosine, f0, 1.0);
         colour4 = colour4 * fresnel + through_sky * albedo * (vec3(1.0) - fresnel);
     }
     vec3 colour = colour4;

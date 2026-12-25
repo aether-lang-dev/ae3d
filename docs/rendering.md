@@ -688,6 +688,11 @@ third place. Low down the daylight hands over to the dusk gradient the sky
 had, where the analytic model is weakest; the night keeps a moon's light a
 game needs.
 
+Its colour is held to a daylight's: from the CIE daylight locus, where
+measured skylight lies, to 0.005 over it in y, the greener side a clear blue
+sky is on. The model's own fit falls 0.011 under the locus near the horizon,
+which showed as a mauve band over every far hill (#1718).
+
 ### The probes' light
 
 `engine.set_gi(e, mode)`, or `AE3D_GI=auto|rt|sky|off` on any program, picks
@@ -2332,6 +2337,19 @@ smooth coat over a rough surface to a sharp highlight nearly three times
 the bare surface's peak, a rough coat to a dimmer one, and the map's alpha
 to the coat whole (opaque) and gone (clear).
 
+### What a surface reflects along itself (#1829, Vulkan)
+
+Every real surface reflects nearly all of the light that skims it, however
+little it reflects head on, so a black, matte-looking surface still shows a
+bright edge. Where a material must not (glTF's `KHR_materials_specular` with a
+`specularFactor` under 1, cloth or soot drawn with no sheen),
+`core.model_set_grazing_loss(m, loss)` (`material_set_grazing_loss`) takes that
+share away: 0, unless set, keeps all of it, 1 leaves none. With
+`core.model_set_specular(m, 0, 0, 0)` and a loss of 1 a surface has no
+highlight and no reflection at any angle. Metals are not changed by it, nor is
+the film of water on a wet surface. The scene file keeps `grazing_loss`
+(`tests/test_porosity.ae`).
+
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
 
 Metal that has been turned or brushed, and a fibre lying in a weave, draw a
@@ -3013,6 +3031,11 @@ core.model_enable_instancing(trees, 2500)
 // (geometry.mesh_decimate_runs), cells of 0.4 m, drawn past 30 m.
 core.model_add_instance_lod_decimated(trees, 0.4, 30.0)
 
+// Or simplified to an error: its surface no more than 5 cm from the
+// model's own, each group's vertices its own (geometry.mesh_simplify_runs).
+//   level = core.model_add_instance_lod_simplified(trees, 0.05, 47.0)
+//   off = core.model_instance_lod_error(trees, level)      // what it came to, metres
+
 // A far card made by the artist, in a file of its own with its own
 // material, drawn past 70 m. The level is a copy of the model given
 // (model_clone), so the file's scene is freed as it always is.
@@ -3022,6 +3045,27 @@ gltf.scene_destroy(far)
 
 engine.add_model(e, trees)
 ```
+
+Decimating joins the vertices in each cell of a grid: quick, and it takes
+any mesh, but what is lost depends on how the vertices fall into the cells.
+Simplifying (`core.mesh_simplify` for a mesh of its own) collapses edges,
+the ones that move the surface least first, and measures what is left
+against the mesh as it came, both ways; where it lies too far it is made
+again, finer there. Of the crowd's figure, at the same measured error:
+
+| part | triangles | cell | decimated | simplified | error |
+| --- | --- | --- | --- | --- | --- |
+| joints | 5,732 | 2 cm | 3,703 | 2,375 | 12 mm |
+| joints | 5,732 | 4 cm | 2,380 | 502 | 41 mm |
+| body | 8,012 | 2 cm | 927 | 316 | 28 mm |
+| body | 8,012 | 4 cm | 522 | 127 | 100 mm |
+
+The error says where a level may start. On a view `h` pixels high with a
+vertical field of view `fov`, an error of `e` metres is under a pixel past
+`e * h / (2 * tan(fov / 2))` metres: 5 cm at 1080 lines and 60 degrees,
+47 m. Simplifying is work for loading: 0.1 to 0.2 s for each part above, 3.5 s
+for 51,000 triangles, 23 s for 205,000 (a mesh that size is the cluster
+LOD's).
 
 A tree loaded from glTF is a model a primitive (its branches, its leaf
 cards), each instanced over the same places. The far card is given to one
@@ -3525,6 +3569,9 @@ It works by clustered shading (`ae3d.lightgrid`, #468).
 - **The grid.** Every frame the view is cut into 16 columns × 9 rows ×
   24 depth slices. The slices are logarithmic, so a cell is about as deep
   as it is wide at any distance.
+  On Vulkan a view smaller than 1280 by 720 is cut by its pixels (#1750), a
+  cell for every 80 across and down and no fewer than 4 by 3, so a mirror's
+  or a probe's face's lamps cost by its size.
 - **The lists.** Each lamp is listed in every cell its sphere of reach
   overlaps: the distance from the lamp's view-space centre to the cell's
   box against its reach, taken axis by axis. A pixel shades with its own
