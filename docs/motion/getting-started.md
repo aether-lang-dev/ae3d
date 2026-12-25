@@ -79,6 +79,12 @@ character.gaits_add_fast(g, "tests/fixtures/people/ual1_rigify.glb#Sprint_Loop")
 
 Each is set in the move blend at the speed it covers the ground at. On these, test_feet_edges' 6 m/s sprint onto the ramp turns its fastest joint at 1.2 times the gaits' own fastest, not 2.4, and throws no toe past 1.5 m/s (#1413).
 
+### Building a crowd
+
+The jog and sprint above share one read of the glTF file. When building several figures of different heights together, call `character.gaits_batch(g, true)` before the first `humanoid`, `humanoid_from_scene` or `gaits_ready` and `character.gaits_batch(g, false)` after the last. End the batch on early exits too.
+
+Each set of gaits keeps at most one glTF input between figures during the batch. A different glTF file replaces it. Ending the batch releases the input. Each figure keeps the strides made for its proportions. For a single figure the input is released automatically by default.
+
 ## Walk, turn, stop
 
 Each frame the game says only what it wants: a velocity over the ground, and a way to face (zero: the way it goes).
