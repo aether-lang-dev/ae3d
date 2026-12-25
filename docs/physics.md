@@ -480,7 +480,13 @@ not bodies at all but a model each, stepped with the world.
   steering, brakes with a front bias, downforce and drag. The drivetrain is
   an engine on a torque curve with a gearbox, a clutch, and an open,
   locked or limited-slip differential, solved by sequential impulses
-  between the engine, the axle and the wheels. Traction control cuts the
+  between the engine, the axle and the wheels. Give `drive.crank_axis`
+  the direction of positive crank spin in chassis coordinates to make
+  the body react to a change in revs. The solver normalizes the axis
+  and applies the opposite of the crank's net change in angular momentum
+  over the step, including clutch take-up. Steady revs give zero reaction.
+  The default zero vector leaves this off. Gyroscopic effects are outside
+  this model. Traction control cuts the
   throttle between a target slip ratio and twice it; the clutch bites by
   the revs over idle or the road speed through the gear, whichever is
   more, and eases with traction control. A gear change cuts the drive for
