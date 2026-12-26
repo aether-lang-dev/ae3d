@@ -15,7 +15,7 @@
 # The library from the last run, while nothing it is built from has changed:
 # kept under AE3D_AETHERC_CACHE (the workflow restores and saves that
 # directory with the compile cache), with a stamp that hashes every file
-# under src/ and deps/aephysics plus the native platform sources and DLSS
+# under src/, deps/aephysics and deps/ae2d plus the native platform sources and DLSS
 # stub used by ae build, path and content, the ae and aetherc it was
 # built by, and how. Built anew on every shard of every run, it was the
 # longest thing in a warm linux-3's build step: 361 s, where the 48 suites
@@ -28,11 +28,14 @@
 # instead (one copy of aephysics in the library, another in the suite), the
 # 17 suites that import aephysics compiled the whole engine again on every
 # runner: about 7 min each on a macOS leg (#1682).
+# deps/ae2d is compiled in, for ae3d.scene2d, and not exported: --package wants
+# <package>/<module>/module.ae and ae2d's modules are ae2d/<module>.ae. A suite
+# that imports ae2d.* itself is built from source (test_scene2d).
 # Its C compiled as four units at the same time (aether#4174): one compiler
 # over the one file kept one core, and was most of the build. Linux and macOS
 # only, where this library is built: MinGW's emulated thread-locals do not
 # assemble in units (Aether 0.1023).
-LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics,ae2d --shared-runtime --with=fs,net,os,extern --lib src --units=4"
+LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics --shared-runtime --with=fs,net,os,extern --lib src --units=4"
 engine_library_stamp() {
     if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
     {
