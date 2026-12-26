@@ -32,7 +32,7 @@
 # over the one file kept one core, and was most of the build. Linux and macOS
 # only, where this library is built: MinGW's emulated thread-locals do not
 # assemble in units (Aether 0.1023).
-LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics --shared-runtime --with=fs,net,os,extern --lib src --units=4"
+LIB_BUILD_ARGS="--emit=lib --package ae3d,aephysics,ae2d --shared-runtime --with=fs,net,os,extern --lib src --units=4"
 engine_library_stamp() {
     if command -v sha256sum >/dev/null 2>&1; then lib_sum="sha256sum"; else lib_sum="shasum -a 256"; fi
     {
@@ -43,7 +43,7 @@ engine_library_stamp() {
         if [ -n "${AETHER_CFLAGS_EXTRA:-}${AETHER_LDFLAGS_EXTRA:-}" ]; then
             printf '%s\n' "${AETHER_CFLAGS_EXTRA:-}" "${AETHER_LDFLAGS_EXTRA:-}"
         fi
-        find src deps/aephysics native/platform native/dlss/stub.c native/dlss/streamline.h \
+        find src deps/aephysics deps/ae2d native/platform native/dlss/stub.c native/dlss/streamline.h \
             -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
             tr '\n' '\0' | xargs -0 $lib_sum
     } | $lib_sum | cut -d' ' -f1

@@ -23,7 +23,7 @@ cleanup() {
         for dir in cache/libae3d cache; do
             if [ -d "$tmp/stamp/$dir" ]; then rmdir "$tmp/stamp/$dir"; fi
         done
-        rmdir "$tmp/stamp/"{scripts,src,deps/aephysics,deps,native/platform,native/dlss,native} "$tmp/stamp"
+        rmdir "$tmp/stamp/"{scripts,src,deps/aephysics,deps/ae2d,deps,native/platform,native/dlss,native} "$tmp/stamp"
     fi
     rm -f "$tmp/pinned" "$tmp/pinned_all" "$tmp/next" "$tmp/d.ae" "$tmp/e.ae" "$tmp/f.ae" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/tests/test_settle.ae" "$tmp/tests/test_walk_round_body.ae" "$tmp/test_settle.status" "$tmp/test_walk_round_body.status"
@@ -69,7 +69,7 @@ trap cleanup EXIT
 # A library consumer bypasses build.sh. Only the native sources used
 # by ae build can invalidate this cache. The SDK adapter stays separate.
 (
-    mkdir -p "$tmp/stamp/"{src,deps/aephysics,native/platform,native/dlss}
+    mkdir -p "$tmp/stamp/"{src,deps/aephysics,deps/ae2d,native/platform,native/dlss}
     mkdir -p "$tmp/stamp/scripts"
     cp scripts/engine_library.sh "$tmp/stamp/scripts/"
     cd "$tmp/stamp"

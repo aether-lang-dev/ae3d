@@ -94,7 +94,7 @@ asking for frames that never came, at a whole core, for ever.
 With the toolchain alone, from the repository root:
 
 ```bash
-git submodule update --init                 # deps/aephysics, the physics engine
+git submodule update --init                 # deps/aephysics, the physics engine; deps/ae2d, 2D scenes
 ae run examples/spinning_cube.ae            # build (cached) and run
 ae build examples/physics.ae -o build/physics
 ```
@@ -130,7 +130,9 @@ cflags = "-ffp-contract=off"
 ```
 
 ae3d exports `src/ae3d` (`[package] modules`), so `import ae3d.core` resolves
-with no `--lib`. Two lines restate what ae3d's own manifest says, because a
+with no `--lib`. A game that imports `ae3d.scene2d` names ae2d the same way
+(`"github.com/aether-lang-dev/ae2d" = "0.1.0"`, patched to
+`ext/ae3d/deps/ae2d`); one that does not needs nothing of it. Two lines restate what ae3d's own manifest says, because a
 dependency's manifest does not reach its consumer: the aephysics dependency
 and its patch (aether-lang-dev/aether#2335), and `-ffp-contract=off`, which
 keeps the networked horde and aephysics bit-exact across peers (#441). The

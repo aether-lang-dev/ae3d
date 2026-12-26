@@ -39,6 +39,7 @@ at the root is the front page; this is the map.
 | [Saving and loading](persistence.md) | `ae3d.persist`: save slots with pictures, saved off the frame; a system's own state (the bodies' motion); checkpoints and roll back; versions and migrations; what each costs |
 | [Scripting](scripting.md) | A game's scripts: from an empty folder (`tools/new_game`) to a moving, tunable object; a struct's derived schema as its fields, the phases, collisions and triggers, building, the layout check, hot reload |
 | [A program's canvas](canvas.md) | A program's own meshes drawn by its own `quote` shader pairs into a picture with depth, on Vulkan and OpenGL, or on the CPU over every core with the same pair as native code |
+| [2D pages](scene2d.md) | `ae3d.scene2d`: a page of vector graphics as an ae2d scene (the package aether-ui draws with), over the frame or on a model in the world as its paint or its own light, pointed at by a ray; pictures baked from SVG with no loader in the engine |
 | [Shaders in Aether](screen-pass.md) | A program's own `quote` shaders: a full-screen pass over every frame, sprites drawn by its shaders, the same shader run natively on the CPU |
 | [Hooks in the lit shaders](lit-hooks.md) | A program's own vertex and surface hooks, written with `quote`, in the scene's lit, shadow and pick shaders: a field of wheat bent by the wind and by what walks through it, coloured by its ripeness, on Vulkan and OpenGL |
 | [Pushers](pushers.md) | What moves through the plants bends them aside: a world list of pushers (a walker, a car, a blast) that the grass, models marked as foliage and a program's own lit hooks bend away from, on Vulkan and OpenGL, the plants standing again behind them over a recovery |
@@ -63,7 +64,7 @@ at the root is the front page; this is the map.
 ```
 src/ae3d/     the engine, one module a directory (docs: architecture.md)
 native/       the C that remains, by role: gpu/, image/, platform/, dlss/ (native/README.md)
-deps/         aephysics, the physics engine, as a submodule
+deps/         aephysics, the physics engine, and ae2d, 2D scenes, as submodules
 examples/     runnable scenes; examples/lib/ what they share
 tests/        one program a suite, each printing its own verdict
 benchmarks/   per-frame cost measured without a window
