@@ -2347,7 +2347,18 @@ bright edge. Where a material must not (glTF's `KHR_materials_specular` with a
 share away: 0, unless set, keeps all of it, 1 leaves none. With
 `core.model_set_specular(m, 0, 0, 0)` and a loss of 1 a surface has no
 highlight and no reflection at any angle. Metals are not changed by it, nor is
-the film of water on a wet surface. The scene file keeps `grazing_loss`
+the film of water on a wet surface.
+
+`core.model_set_specular_maps(m, share, colour)` (`material_set_specular_paths`)
+gives both by texel, as glTF's two textures do: the alpha of the picture at
+`share` times what the surface reflects at every angle, and the colour of the
+one at `colour` (sRGB) times what it reflects head on. Dust on lacquer, dry
+patches in a varnish and cloth beside leather then need one material. Either
+may be `""`, and one path given twice is one picture holding both. They are a
+layer of the array the anisotropy's picture is in, so they take no texture
+slot, and a material without them does no lookup; one with ground layers does
+not read them. A surface seen in a ray reflection does not either. The scene
+file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
 
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)

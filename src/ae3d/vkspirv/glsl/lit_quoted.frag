@@ -1223,6 +1223,10 @@ vec3 ae3d_shaders_lit_pane_normal(vec3 n) {
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
 }
 
+bool ae3d_shaders_lit_ways_told() {
+    return abs(material.anisotropy.w - 1.0) < 0.5 || material.anisotropy.w > 2.5;
+}
+
 float ae3d_shaders_lit_sign_or_one(float x) {
     if (x < 0.0) {
         return 0.0 - 1.0;
@@ -1243,7 +1247,7 @@ Grain ae3d_shaders_lit_grain_of(vec3 normal, vec2 uv, vec3 told) {
     if (material.anisotropy.x > 0.0) {
         strength = material.anisotropy.x;
         vec2 twice = vec2(material.anisotropy.y, material.anisotropy.z);
-        if (material.anisotropy.w > 0.5) {
+        if (ae3d_shaders_lit_ways_told()) {
             vec2 at = told.xy * 2.0 - vec2(1.0, 1.0);
             float size = sqrt(at.x * at.x + at.y * at.y);
             strength = strength * min(size, 1.0);
@@ -1970,7 +1974,11 @@ void main() {
         own_alpha = own.alpha;
         own_light = own.emissive;
     }
-    vec3 f0a = vec3(0.04) * material.specular;
+    vec4 told = vec4(vec3(1.0), 1.0);
+    if (material.anisotropy.w > 1.5) {
+        told = textureGrad(layer_maps, vec3(uv, (material.anisotropy.w - 2.0)), dFdx(uv), dFdy(uv));
+    }
+    vec3 f0a = vec3(0.04) * material.specular * told.rgb * told.w;
     vec3 f0 = f0a;
     if (metal > 0.5) {
         vec3 metal_f0 = albedo6;
@@ -2000,7 +2008,7 @@ void main() {
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
     vec3 way = vec3(0.0);
-    if (material.anisotropy.w > 0.5) {
+    if (ae3d_shaders_lit_ways_told()) {
         way = textureGrad(layer_maps, vec3(uv, 0.0), dFdx(uv), dFdy(uv)).rgb;
     }
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, way);
@@ -2033,7 +2041,7 @@ void main() {
         adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
         wet_mirror = max(wet_mirror, sheen * 0.45);
     }
-    float f90 = 1.0 - material.grazing_loss * (1.0 - metal) * (1.0 - wet_mirror);
+    float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal) * (1.0 - wet_mirror);
     vec3 lobe = ae3d_shaders_lit_grain_lobe(adjusted, grain.strength);
     vec3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;

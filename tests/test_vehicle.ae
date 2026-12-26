@@ -256,12 +256,42 @@ gear_ratio(r: *Rig) -> float {
     return r.spec.drive.ratios[r.car.gear_index] * r.spec.drive.final_drive
 }
 
-// The run, `matched` spec_formula's rev_match and take-up as it sets them,
-// else off (the drive cut, then the clutch closed at once). `ideal` the
-// change (0..CHANGES-1) made as steady braking in its gear has it: the gear
-// in at once, the engine at its revs, no cut; -1 none. Only that change's
-// window is measured then.
-downshift_run(matched: bool, ideal: int, out: *Downshifts) {
+// Read the same 0.3 s window after a real or ideal gear change.
+change_window(r: *Rig, i: int, out: *Downshifts) {
+    v0 = vehicle.speed(r.car)
+    worst = 0.0
+    peak = 0.0 - 1.0
+    off = 0.0
+    cut = r.car.shift_left > 0.0
+    n = 0
+    while n < WINDOW {
+        tick(r)
+        k = 2
+        while k < 4 {
+            kappa = vehicle.wheel(r.car, k).kappa
+            if kappa < worst {
+                worst = kappa
+                peak = peak_kappa(r, k)
+            }
+            k = k + 1
+        }
+        if cut && r.car.shift_left <= 0.0 {
+            cut = false
+            off = vehicle.rpm(r.car) - gear_rpm(r)
+        }
+        n = n + 1
+    }
+    (out.decel as float[])[0..CHANGES][i] = (v0 - vehicle.speed(r.car)) / (WINDOW as float * STEP)
+    (out.slip as float[])[0..CHANGES][i] = worst
+    (out.peak as float[])[0..CHANGES][i] = peak
+    (out.off as float[])[0..CHANGES][i] = off
+}
+
+// Each steady-braking reference starts where the matched driver selects
+// that gear. Rewind the car and body after measuring the reference, so
+// every comparison has the identical approach. This saves driving the
+// same nine seconds another time per reference on each CI runner.
+downshift_run(matched: bool, out: *Downshifts, steady: *Downshifts) {
     s = race_spec(true, vehicle.DIFF_LIMITED)
     if !matched {
         s.drive.rev_match = false
@@ -273,51 +303,36 @@ downshift_run(matched: bool, ideal: int, out: *Downshifts) {
     vehicle.set_throttle(r.car, 0.0)
     vehicle.set_brake(r.car, PEDAL)
     saved = calloc(vehicle.STATE_FLOATS, 8)
+    ideal = calloc(vehicle.STATE_FLOATS, 8)
     i = 0
     while i < CHANGES {
         while vehicle.speed(r.car) > down_at(i) { tick(&r) }
-        if i == ideal {
+        if steady != null {
+            at = dynamics.body_get_transform(r.body)
+            moving = dynamics.body_get_linear_velocity(r.body)
+            turning = dynamics.body_get_angular_velocity(r.body)
             vehicle.save(r.car, saved)
-            f = saved as float[]
+            // The gear in at once, the engine at its revs, no cut.
+            vehicle.save(r.car, ideal)
+            f = ideal as float[]
             f[1] = (4 - i) as float
             f[2] = 0.0
             f[8] = 0.0
             f[9] = 0.0
-            vehicle.restore(r.car, saved)
+            vehicle.restore(r.car, ideal)
             f[0] = gear_rpm(&r) / RPM_PER
+            vehicle.restore(r.car, ideal)
+            change_window(&r, i, steady)
             vehicle.restore(r.car, saved)
-        } else {
-            vehicle.set_gear(r.car, 4 - i)
+            dynamics.body_set_transform(r.body, at.p, at.q)
+            dynamics.body_set_linear_velocity(r.body, moving)
+            dynamics.body_set_angular_velocity(r.body, turning)
         }
-        v0 = vehicle.speed(r.car)
-        worst = 0.0
-        peak = 0.0 - 1.0
-        off = 0.0
-        cut = r.car.shift_left > 0.0
-        n = 0
-        while n < WINDOW {
-            tick(&r)
-            k = 2
-            while k < 4 {
-                kappa = vehicle.wheel(r.car, k).kappa
-                if kappa < worst {
-                    worst = kappa
-                    peak = peak_kappa(&r, k)
-                }
-                k = k + 1
-            }
-            if cut && r.car.shift_left <= 0.0 {
-                cut = false
-                off = vehicle.rpm(r.car) - gear_rpm(&r)
-            }
-            n = n + 1
-        }
-        (out.decel as float[])[0..CHANGES][i] = (v0 - vehicle.speed(r.car)) / (WINDOW as float * STEP)
-        (out.slip as float[])[0..CHANGES][i] = worst
-        (out.peak as float[])[0..CHANGES][i] = peak
-        (out.off as float[])[0..CHANGES][i] = off
-        if i == ideal { i = CHANGES } else { i = i + 1 }
+        vehicle.set_gear(r.car, 4 - i)
+        change_window(&r, i, out)
+        i = i + 1
     }
+    free(ideal)
     free(saved)
     rig_free(&r)
 }
@@ -541,8 +556,49 @@ air_checks() {
     rig_free(&r)
 }
 
+// No contacts in the first quarter second from ten metres up. Gravity
+// acts at the centre. Only the revving engine can turn the car (#1844).
+crank_check(axis: Vec3, hz: int, coupled: bool, name: string) {
+    s = race_spec(false, vehicle.DIFF_OPEN)
+    s.drive.crank_axis = axis
+    s.aero.drag_area = 0.0
+    m = vehicle.formula_inertia()
+    r = rig_of(s, MASS, m, 10.0)
+    q = math.make_quat_from_axis_angle(math.vec3(0.0, 1.0, 0.0), 0.7)
+    dynamics.body_set_transform(r.body, math.vec3(0.0, 10.0, 0.0), q)
+    vehicle.set_gear(r.car, 2)
+    vehicle.set_clutch(r.car, 0.0)
+    vehicle.set_throttle(r.car, 0.5)
+    start = vehicle.rpm(r.car)
+    step = 1.0 / (hz as float)
+    i = 0
+    while i < hz / 4 {
+        if i == hz / 6 {
+            vehicle.set_throttle(r.car, 0.0)
+            if coupled { vehicle.set_clutch(r.car, 0.5) }
+        }
+        vehicle.step(r.car, step)
+        physics_world.step(r.world, step, 1)
+        i = i + 1
+    }
+    spin = (vehicle.rpm(r.car) - start) / vehicle.RPM
+    w = math.rotate_vector(math.conjugate(q), dynamics.body_get_angular_velocity(r.body))
+    actual = math.vec3(m.x * w.x, m.y * w.y, m.z * w.z)
+    error = actual
+    if math.length(axis) > 0.0 {
+        error = math.add(actual, math.mul_sv(s.drive.inertia * spin, math.normalize(axis)))
+    }
+    check("crank reaction, ${name} at ${hz} Hz, residual ${math.length(error)} N m s", absf(spin) > 1.0 && math.length(error) < 0.00001)
+    rig_free(&r)
+}
+
 main() {
     println("vehicle: a racing car on aephysics, held to its physics (#1231)")
+    crank_check(math.vec3_zero(), 120, false, "unspecified")
+    crank_check(math.vec3(0.0, 0.0, 1.0), 60, false, "longitudinal")
+    crank_check(math.vec3(0.0, 0.0, 0.0 - 2.0), 120, false, "reversed")
+    crank_check(math.vec3(1.0, 0.0, 0.0), 240, false, "transverse")
+    crank_check(math.vec3(0.0, 0.0, 1.0), 120, true, "taking up drive")
 
     // ── Statics ──
     r = rig_new(false, vehicle.DIFF_OPEN)
@@ -705,17 +761,8 @@ main() {
     plain = downshifts_new()
     matched = downshifts_new()
     steady = downshifts_new()
-    one = downshifts_new()
-    downshift_run(false, 0 - 1, &plain)
-    downshift_run(true, 0 - 1, &matched)
-    i = 0
-    while i < CHANGES {
-        downshift_run(true, i, &one)
-        (steady.decel as float[])[0..CHANGES][i] = (one.decel as float[])[0..CHANGES][i]
-        (steady.slip as float[])[0..CHANGES][i] = (one.slip as float[])[0..CHANGES][i]
-        (steady.peak as float[])[0..CHANGES][i] = (one.peak as float[])[0..CHANGES][i]
-        i = i + 1
-    }
+    downshift_run(false, &plain, null)
+    downshift_run(true, &matched, &steady)
     within = true
     held = true
     slipped = false
@@ -736,7 +783,6 @@ main() {
     downshifts_free(&plain)
     downshifts_free(&matched)
     downshifts_free(&steady)
-    downshifts_free(&one)
 
     // ── A change down's blip as its sound hears it (#1560) ──
     // The sound hears each step's mean load over its sub-steps, so a blip
