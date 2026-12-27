@@ -56,6 +56,24 @@ wins, even when the listener stays on the same object.
   movement over the frame. `set_doppler` scales the shift (0 turns it off),
   and the pitch is kept between half and double.
 
+### A separate stereo viewpoint
+
+A microphone can stand across the road from a camera. To place
+direct sounds on the side shown in the picture, call
+`set_pan_view(e, origin, right)` with the view's world position and
+right vector. The engine copies both values and normalises the axis.
+Update them as the view moves or turns. An invalid axis, non-finite
+pose or missing audio system returns false and leaves the previous
+setting in place.
+
+The override belongs to this audio system until `clear_pan_view(e)`
+or teardown. Changing the listener keeps it. With no override, pan
+follows the listener as usual. A source at the pan origin is centred.
+The physical listener still determines distance and Doppler, including
+when it coincides with the source. View motion changes no pitch.
+Spatial share scales the direct pan as usual and explicit reflection
+pans retain their own bearings.
+
 A source that is not spatial (music, a voice in the player's head) plays
 centred at its own volume.
 
