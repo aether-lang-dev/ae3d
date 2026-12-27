@@ -180,6 +180,44 @@ as it is now. `tests/test_quote_native.ae` holds it to `cpu_run`, within
 quote run for each index of a range, is written out the same way
 ([compute.md](compute.md)).
 
+## With nothing else of the engine
+
+`ae3d.glpass` draws a quoted pixel shader in whatever OpenGL 4.1 context is
+current -- a toolkit's (a `GtkGLArea`, aether-ui's `gpuview`) or
+`ae3d.offscreen`'s -- with no scene, renderer or window of ae3d's:
+
+```aether,fragment
+p = glpass.pass_new(s)                          // the program's quoted shader
+_t = gpu.set_float(s, "time", t)                // each frame, its inputs by name
+if !glpass.pass_draw(p) { println(glpass.pass_error(p)) }   // the bound framebuffer's viewport
+ok = glpass.pass_run(p, 64, 1, out)             // or 64 numbers, read back
+glpass.pass_free(p)
+```
+
+`pass_run` is for work a compute shader would do, which OpenGL 4.1 has none
+of: the shader draws into a picture of floats, and the red of each pixel is
+read back as an `f32`, a row at a time from `uv`'s y 0. It waits for the GPU.
+Kernels on Vulkan are [compute.md](compute.md).
+
+A list the shader reads is a `Floats` or `Vec4s` it captures, read with
+`floats_at_i` or `vec4s_at_i` and replaced with `pass_set_floats` or
+`pass_set_vec4s`; an index past its end is undefined. A shader that samples a
+texture is refused. So, on OpenGL in any shader, are `ints_at_i`, `floats_at`
+and `vec4s_at`: a buffer there is a texture of floats, and `gpu.last_error()`
+says which call to use instead.
+
+Both calls leave OpenGL's state as the caller had it, and set aside what would
+change the result (blending, the depth, scissor and stencil tests, culling, the
+colour mask, the pixel store). `tests/test_glpass.ae` turns all of those on
+first and holds the numbers to the same functions run in Aether.
+
+`examples/ui/shader_view.ae` is a window of aether-ui's with such a shader in
+it. It needs an aether-ui checkout, so the editor's script builds it:
+
+```bash
+./editor/build_editor.sh examples/ui/shader_view.ae shader_view && ./build/shader_view
+```
+
 ## Checked by
 
 `examples/screen_pass.ae` draws the same picture on Vulkan and on OpenGL,
