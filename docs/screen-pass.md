@@ -237,11 +237,11 @@ vkpass.close()
 | `pass_lost(p)` | nothing: what is lost is made again | as Vulkan's |
 | `pass_run`, `pass_set_floats`, `pass_set_vec4s`, `pass_error`, `pass_draws`, `pass_free` | the same | the same |
 
-A shader one of them draws the others draw: what OpenGL has no form of is
-refused by all three, with the same words (`gpu.pass_unfit`). `uv`,
-`frag_coord()` and `dfdy()` run up in each. A draw waits for the one before it.
-What differs:
+A shader `ae3d.glpass` draws, both others draw. `uv`, `frag_coord()` and
+`dfdy()` run up in each. A draw waits for the one before it. What differs:
 
+- Vulkan and Metal read what OpenGL has no form of too: an `Ints`
+  (`ints_at_i`, `pass_set_ints`), and lists by `floats_at` and `vec4s_at`.
 - Vulkan compiles no GLSL, so its pass is made with the shader's SPIR-V, which
   `quotegen.add_pass` writes at the program's build. Metal compiles its own
   language, written from the quote at the first draw.
