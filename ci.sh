@@ -887,6 +887,16 @@ if [ "$(uname -s)" = "Darwin" ]; then
     fi
 fi
 
+# A program that draws in a toolkit's window, or in none, links no GLFW.
+if in_tier suites && first_shard; then
+    if ./scripts/check_alone.sh >/tmp/ae3d_alone.log 2>&1; then
+        pass "ae3d.glpass links without GLFW"
+    else
+        fail "ae3d.glpass links without GLFW"
+        sed 's/^/        /' /tmp/ae3d_alone.log | tail -20
+    fi
+fi
+
 # The motion modules retired onto the pipeline (#860, docs/animation-
 # pipeline.md, "The old modules: frozen") stay gone: nothing in the engine,
 # its tests, tools, examples or editor imports one again.
