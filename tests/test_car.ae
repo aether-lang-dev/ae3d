@@ -52,6 +52,31 @@ const TWO_PI = 6.283185307179586
 
 var g_failures = 0
 
+// A Goertzel recurrence at one DFT bin. Keep several independent
+// bins in flight on each pass over the samples.
+struct Bin {
+    c: float
+    previous: float
+    older: float
+}
+
+bin_at(k: int, frames: int) -> Bin {
+    w = 6.283185307179586 * (k as float) / (frames as float)
+    return Bin { c: 2.0 * core.cos_of(w), previous: 0.0, older: 0.0 }
+}
+
+feed_bin(b: *Bin, sample: float) {
+    now = sample + b.c * b.previous - b.older
+    b.older = b.previous
+    b.previous = now
+}
+
+bin_power(b: *Bin, k: int, frames: int) -> float {
+    e = b.previous * b.previous + b.older * b.older - b.c * b.previous * b.older
+    if k == 0 || k * 2 == frames { return e }
+    return 2.0 * e
+}
+
 // The share of a loop's power between `lo` and `hi` Hz, its `frames`
 // samples at `rate` taken as one period (Goertzel at each of its DFT bins,
 // against Parseval's total): a squeal's band, or a steady offset's.
@@ -69,20 +94,36 @@ band_share(samples: ptr, frames: int, rate: int, lo: float, hi: float) -> float 
     if k < 0 { k = 0 }
     top = (hi / per) as int
     inside = 0.0
-    while k <= top && k <= frames / 2 {
-        w = 6.283185307179586 * (k as float) / (frames as float)
-        c = 2.0 * core.cos_of(w)
-        s1 = 0.0
-        s2 = 0.0
+    if top > frames / 2 { top = frames / 2 }
+    while k + 3 <= top {
+        a = bin_at(k, frames)
+        b = bin_at(k + 1, frames)
+        c = bin_at(k + 2, frames)
+        d = bin_at(k + 3, frames)
         i = 0
         while i < frames {
-            s0 = (x[i] as float) + c * s1 - s2
-            s2 = s1
-            s1 = s0
+            sample = x[i] as float
+            feed_bin(&a, sample)
+            feed_bin(&b, sample)
+            feed_bin(&c, sample)
+            feed_bin(&d, sample)
             i = i + 1
         }
-        e = s1 * s1 + s2 * s2 - c * s1 * s2
-        if k == 0 || k * 2 == frames { inside = inside + e } else { inside = inside + 2.0 * e }
+        // Preserve the original summation order, including DC and Nyquist.
+        inside = inside + bin_power(&a, k, frames)
+        inside = inside + bin_power(&b, k + 1, frames)
+        inside = inside + bin_power(&c, k + 2, frames)
+        inside = inside + bin_power(&d, k + 3, frames)
+        k = k + 4
+    }
+    while k <= top {
+        tail = bin_at(k, frames)
+        i = 0
+        while i < frames {
+            feed_bin(&tail, x[i] as float)
+            i = i + 1
+        }
+        inside = inside + bin_power(&tail, k, frames)
         k = k + 1
     }
     return inside / ((frames as float) * total)
@@ -281,10 +322,18 @@ worst_share(v: *Vehicle) -> float {
     }
     return worst
 }
+// Length of the transformed quad across its tread (local Z).
+print_width(m: *Model, slot: int) -> float {
+    mat = geometry.inst_matrix_data(m.instances) as f32[]
+    i = slot * 16 + 8
+    return math.length(math.vec3(mat[i] as float, mat[i + 1] as float, mat[i + 2] as float))
+}
+
 corner(steer: float, gear: int, seconds: float) -> Corner {
     out = Corner { most: 0.0, share_at_most: 0.0, under_marks: 0, under_smoke: 0, under_share: 0.0, marks: 0, smoke: 0, share: 0.0, speed_at_most: 0.0, begun: 0, dashes: 0 }
     r = engine_run_new()
-    car.marks(r.c, 8192)
+    // Exercise the old two-argument call through repeated wraps.
+    car.marks(r.c, 8)
     car.smoke(r.c, 7)
     v = car.vehicle_of(r.c)
     vehicle.set_gear(v, gear)
@@ -380,6 +429,10 @@ corner(steer: float, gear: int, seconds: float) -> Corner {
         i = i + 1
     }
     out.marks = marks[n - 1] - marks[top]
+    ring = r.c.marks as *Model
+    check("the default tread stays 24 cm wide across ring reuse",
+          car.marks_laid(r.c) > 8 && core.model_instance_count(ring) == 8 &&
+          absf(print_width(ring, (car.marks_laid(r.c) - 1) % 8) - 0.24) < 0.00001)
     free(on_was as ptr)
     free(gap_least as ptr)
     free(lat as ptr)
@@ -561,6 +614,9 @@ main() {
     // A slipping tread's noise sits at 800 to 4,000 Hz; the squeal's loop
     // round 1.1 kHz, with nothing of it a steady offset, and both loops
     // going round without a seam.
+    check("empty and negative loop lengths refused", car.wind_wave(0) == null && car.squeal_wave(0 - 1) == null)
+    check("surface loops refuse a tail outside signed sample indices", car.gravel_wave(2147483647) == null && car.grass_wave(2147483647) == null && car.road_wave(2147483647) == null)
+    check("kerb clicks cannot wrap the sample index", car.kerb_wave(2147483647, 0.25, 10.0) == null && car.kerb_wave(0 - 2, 0.25, 10.0) == null)
     sq_wave = car.squeal_wave(48000)
     wind_w = car.wind_wave(96000)
     sq_low = band_share(sq_wave, 48000, 48000, 0.0, 100.0)
@@ -736,6 +792,39 @@ main() {
     car.sound_riding(wd.c, 0.0)
     engine.update(wd.e, STEP)
     check("off it again, the trackside one alone", sound.gain(car.wind_sound_of(wd.c)) > 0.0 && sound.gain(car.wind_sound_of(wd.c, car.RIDING)) == 0.0)
+    // Air velocity is a world vector. Track the relative speed
+    // independently of the car's wind source, including the first
+    // eased step into and out of a wake. The wheels still see road speed.
+    expected = wd.c.air_heard
+    worst_wind = 0.0
+    phase = 0
+    while phase < 4 {
+        flow = math.vec3_zero()
+        if phase == 0 { flow = math.vec3(0.0, 0.0, -30.0) }
+        if phase == 1 { flow = math.vec3(25.0, 0.0, 0.0) }
+        if phase == 2 { flow = math.vec3(0.0, 0.0, 15.0) }
+        vehicle.set_air_velocity(wd_v, flow)
+        i = 0
+        while i < 100 {
+            engine.update(wd.e, STEP)
+            v_now = dynamics.body_get_linear_velocity(wd_v.body)
+            dx = v_now.x - flow.x
+            dz = v_now.z - flow.z
+            across = math.length(math.vec3(dx, v_now.y, dz))
+            expected = expected + (across - expected) * (1.0 - exp(0.0 - STEP / 0.1))
+            ratio = expected / 83.3
+            outside = 0.056 * math.min_float(1.5, exp(18.06 / 6.020599913279624 * log(ratio)))
+            riding = math.min_float(1.5, exp(15.5 / 6.020599913279624 * log(ratio)))
+            pitch = 0.8 + 0.5 * math.min_float(1.0, ratio)
+            worst_wind = math.max_float(worst_wind, absf(car.wind_heard(wd.c) - outside))
+            worst_wind = math.max_float(worst_wind, absf(car.wind_heard(wd.c, car.RIDING) - riding))
+            worst_wind = math.max_float(worst_wind, absf(car.wind_sound_of(wd.c).pitch - pitch))
+            worst_wind = math.max_float(worst_wind, absf(car.wind_sound_of(wd.c, car.RIDING).pitch - pitch))
+            i = i + 1
+        }
+        phase = phase + 1
+    }
+    check("both wind sources follow tailwind, crosswind, headwind and still air in level and pitch (#1868), worst error ${worst_wind}", worst_wind < 0.000001)
     spec_wd = wd.spec
     engine.free(wd.e)
     vehicle.spec_free(spec_wd)
@@ -864,7 +953,7 @@ main() {
     // the road the tyres slid over is the marks laid, to within the part
     // of a segment each wheel's run starts and ends in.
     skid = engine_run_new()
-    car.marks(skid.c, 4096)
+    car.marks(skid.c, 4096, 0.29, 0.39, "print.png")
     // Up to speed first: the launch spins the driven wheels past MARK_SLIP,
     // as it should, and lays marks of its own.
     _launched = cruise(&skid, 25.0, 4000)
@@ -906,6 +995,26 @@ main() {
     laid = car.marks_laid(skid.c) - launch_marks - rolling_marks
     stopped = behaviour.object_world_position(car.object_of(skid.c))
     marks_model = skid.c.marks as *Model
+    verts = geometry.mesh_vertex_data(marks_model.mesh) as f32[]
+    check("one textured quad, U across the tread and V along the slide",
+          geometry.mesh_vertex_count(marks_model.mesh) == 4 &&
+          core.model_material_at(marks_model, 0).texture_path == "print.png" &&
+          (verts[3] as float) == 0.0 && (verts[4] as float) == 0.0 &&
+          (verts[12] as float) == 0.0 && (verts[13] as float) == 1.0 &&
+          (verts[21] as float) == 1.0 && (verts[22] as float) == 1.0 &&
+          (verts[30] as float) == 1.0 && (verts[31] as float) == 0.0)
+    fronts = 0
+    rears = 0
+    slot = 0
+    while slot < car.marks_laid(skid.c) {
+        width = print_width(marks_model, slot)
+        if absf(width - 0.29) < 0.00001 { fronts = fronts + 1 }
+        if absf(width - 0.39) < 0.00001 { rears = rears + 1 }
+        slot = slot + 1
+    }
+    check("rear drive lays wide prints, lock-up adds both axle widths",
+          launch_marks > 0 && absf(print_width(marks_model, 0) - 0.39) < 0.00001 &&
+          fronts > 0 && rears > launch_marks && fronts + rears == car.marks_laid(skid.c))
     core.model_fresh_bounds(marks_model)
     held_start = core.v3_len(core.v3_sub(started, marks_model.bounding_center)) <= marks_model.bounding_radius
     held_stop = core.v3_len(core.v3_sub(stopped, marks_model.bounding_center)) <= marks_model.bounding_radius

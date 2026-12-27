@@ -39,6 +39,13 @@ object given to `set_listener` (a player's head). `engine.update` runs the
 late phase too, so the editor's engine places sources as the game's loop
 does.
 
+When cutting to a moving listener, call
+`set_listener_motion(e, object, velocity)` with its incoming world
+velocity in m/s. Pass `null` for the camera. All sources use that
+velocity for one placement, then measure movement from the new position.
+An ordinary `set_listener` starts at rest. The last call before placement
+wins, even when the listener stays on the same object.
+
 - **Distance.** Full volume within `min_distance`, then `min / d`, the
   inverse of the distance (the physical falloff, and Unity's logarithmic
   rolloff). Held at its value at `max_distance` beyond that.
@@ -58,6 +65,13 @@ object carries several sources where they are: a car's exhaust outlets, its
 intake, each tyre. `source_position` is where it is heard from in the world.
 As Unreal's components on a vehicle's sockets and Wwise's multi-position
 emitters.
+
+Use `set_offset` for a moving emitter such as a sliding door handle.
+Its motion contributes to Doppler. Use `set_emission_offset` when sound
+is distributed over a body and the balance changes, for example between
+two contact patches. It takes the same local metres. Pan and distance
+follow the new point. Doppler follows the physical motion of that point
+on the body, including rotation, and ignores the change in balance.
 
 A source's gain is ramped through the frame to the frame's new value,
 never set in a step. Set once a frame, a moving source's gain went up and

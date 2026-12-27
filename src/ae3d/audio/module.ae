@@ -70,9 +70,9 @@ import ae3d.dsp
 exports (
     Audio, AudioSource,
     attach, attach_headless, of, audio_free, source, source_pcm, source_stream, source_stream_stereo, stream_push, stream_queued, stream_underruns, source_of, remove, play, stop, is_playing,
-    set_volume, set_pitch, set_looping, set_spatial, set_spatial_share, spatial_share, heard_gain, set_distances, set_doppler, set_offset, offset, source_position,
+    set_volume, set_pitch, set_looping, set_spatial, set_spatial_share, spatial_share, heard_gain, set_distances, set_doppler, set_offset, set_emission_offset, offset, source_position,
     set_filter, set_tap, set_tap_filter, is_sounding,
-    set_listener, listener_position, set_bus_volume, bus_volume, duck,
+    set_listener, set_listener_motion, listener_position, set_bus_volume, bus_volume, duck,
     gain, pan, pitch, source_count, headless, sounding, attach_silent, update_seconds, frame_seconds,
     register_kind, set_muted, muted, set_resampler, resampler, add_join, remove_join,
     MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE,
@@ -113,6 +113,7 @@ struct AudioSource {
     min_distance: float
     max_distance: float
     last: Vec3
+    last_rotation: Quat              // world orientation at that placement
     known: bool
     // What was last applied: the gain, the pan and the pitch.
     applied_gain: float
@@ -149,6 +150,7 @@ struct Audio {
     listener: ptr                    // *GameObject, or null for the camera
     listener_last: Vec3
     listener_known: bool
+    listener_arrival: Vec3
     opened: bool
     is_headless: bool
     clips: ptr                       // list of *SoundClip: encoded bytes by path, read once
@@ -708,7 +710,11 @@ spatial_share(s: *AudioSource) -> float {
 heard_gain(s: *AudioSource, at: Vec3) -> float {
     if s == null { return 0.0 }
     if !s.spatial { return 1.0 }
-    far = dsp.distance_gain(core.v3_len(core.v3_sub(source_position(s), at)), s.min_distance, s.max_distance)
+    return gain_at_distance(s, core.v3_len(core.v3_sub(source_position(s), at)))
+}
+
+gain_at_distance(s: *AudioSource, distance: float) -> float {
+    far = dsp.distance_gain(distance, s.min_distance, s.max_distance)
     return far + (1.0 - far) * s.flat
 }
 
@@ -730,6 +736,19 @@ set_offset(s: *AudioSource, local: Vec3) {
     s.local = local
 }
 
+// The loudest part of a distributed source changes. Compare the new
+// point with where that same point was on the object last frame. This
+// keeps translation and rotation in Doppler even if the centre of
+// emission changes several times between placements.
+set_emission_offset(s: *AudioSource, local: Vec3) {
+    if s == null { return }
+    if s.known {
+        change = core.quat_apply(s.last_rotation, core.v3_sub(local, s.local))
+        s.last = core.v3_add(s.last, change)
+    }
+    s.local = local
+}
+
 offset(s: *AudioSource) -> Vec3 {
     if s == null { return core.vec3(0.0, 0.0, 0.0) }
     return s.local
@@ -739,10 +758,14 @@ offset(s: *AudioSource) -> Vec3 {
 // turned with the object.
 source_position(s: *AudioSource) -> Vec3 {
     if s == null { return core.vec3(0.0, 0.0, 0.0) }
-    o = s.object as *GameObject
-    at = behaviour.object_world_position(o)
-    if s.local.x == 0.0 && s.local.y == 0.0 && s.local.z == 0.0 { return at }
-    return core.v3_add(at, core.quat_apply(behaviour.object_world_rotation(o), s.local))
+    m = behaviour.object_transform(s.object as *GameObject)
+    core.model_sync_transform(m)
+    return point_on(m, s.local)
+}
+
+point_on(m: *Model, local: Vec3) -> Vec3 {
+    if local.x == 0.0 && local.y == 0.0 && local.z == 0.0 { return m.world_position }
+    return core.v3_add(m.world_position, core.quat_apply(m.world_rotation, local))
 }
 
 // How much of the Doppler shift is applied: 1 the physical one, 0 none.
@@ -889,9 +912,16 @@ source_count(a: *Audio) -> int {
 // The listener: an object (a player's head) instead of the camera, or null
 // for the camera again.
 set_listener(e: *Engine, o: *GameObject) {
+    set_listener_motion(e, o, core.vec3(0.0, 0.0, 0.0))
+}
+
+// A cut to a moving listener. Use the incoming world velocity (m/s)
+// for the first placement only. No travel between the two viewpoints.
+set_listener_motion(e: *Engine, o: *GameObject, velocity: Vec3) {
     a = of(e)
     if a == null { return }
     a.listener = o as ptr
+    a.listener_arrival = velocity
     a.listener_known = false
 }
 
@@ -1121,7 +1151,10 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
     gain = s.volume
     pan_value = 0.0
     shift = 1.0
-    position = source_position(s)
+    m = behaviour.object_transform(s.object as *GameObject)
+    core.model_sync_transform(m)
+    position = point_on(m, s.local)
+    s.last_rotation = m.world_rotation
     velocity = core.vec3(0.0, 0.0, 0.0)
     if s.known && delta > 0.0 { velocity = core.v3_mul(core.v3_sub(position, s.last), 1.0 / delta) }
     s.last = position
@@ -1134,7 +1167,7 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
         // max_distance; equal-power pan across the listener's right; the
         // Doppler ratio. The share not placed (set_spatial_share) has none
         // of the three.
-        gain = gain * heard_gain(s, at)
+        gain = gain * gain_at_distance(s, d)
         if d > 0.000001 {
             pan_value = dsp.spatial_pan(offset, d, right)
             // u: from the source to the listener.
@@ -1194,7 +1227,8 @@ on_frame(state: ptr, e: *Engine, delta: float) {
     at = listener_position(a)
     right = listener_right(a)
     listener_velocity = core.vec3(0.0, 0.0, 0.0)
-    if a.listener_known && delta > 0.0 { listener_velocity = core.v3_mul(core.v3_sub(at, a.listener_last), 1.0 / delta) }
+    if !a.listener_known { listener_velocity = a.listener_arrival }
+    else if delta > 0.0 { listener_velocity = core.v3_mul(core.v3_sub(at, a.listener_last), 1.0 / delta) }
     a.listener_last = at
     a.listener_known = true
     i = 0

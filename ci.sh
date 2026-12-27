@@ -79,8 +79,11 @@ gl_backends_for() {   # gl_backends_for <name>
     case "$1" in test_backend_parity) printf 'both' ;; *) printf 'opengl' ;; esac
 }
 
+# The host is constant across suites. A display server may appear
+# later in a job, so keep checking the environment on Linux.
+ci_host_os="$(uname -s)"
 have_display() {
-    case "$(uname -s)" in
+    case "$ci_host_os" in
         Darwin) return 0 ;;
         MINGW*|MSYS*|CYGWIN*|Windows_NT) return 0 ;;
         *) [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] ;;
@@ -297,8 +300,8 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         done
                         mine=$((checksum % SHARD_COUNT))
                         # Retain the five-bucket hash so only the retired
-                        # worker's suites lose their cached objects. Never
-                        # add work to the Arm determinism runner.
+                        # worker's suites lose their cached objects. Keep
+                        # subsequent assignments explicit below.
                         if [ "$SHARD_COUNT" = 4 ] || [ "$SHARD_COUNT" = 5 ]; then
                             mine=$((checksum % 5))
                             case "$name" in
@@ -318,14 +321,15 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
-                                # Keep deaths apart from balance. Stream's
-                                # replay goes on macos-3, an Arm runner: over
-                                # nine green runs to 50990423336 it took 436 s
-                                # and macos-4, where stream took 94 s before
-                                # its leak check, 877.
+                                # Keep deaths apart from balance. macos-3 is
+                                # now Intel. In run 52106996063 stream took
+                                # 102 s beside its 118 s leak scan there.
+                                # Over eight merges through #1876 the Arm
+                                # worker finished in 903 s at the median,
+                                # against 1307 s on macos-3.
                                 case "$name" in
                                     test_deaths) mine=1 ;;
-                                    test_stream) mine=2 ;;
+                                    test_stream) mine=0 ;;
                                     *) mine=$((1 + (checksum >> 16) % 3)) ;;
                                 esac
                             fi
@@ -1239,9 +1243,7 @@ run_built_suite() {
         grep -E "warning|^error|In function|inlined from" "$BUILD_DIR/$name.log" | sed 's/^/        /' | head -30
         return
     fi
-    needs_window=0
-    grep -q "ae3d.engine" "$suite" && needs_window=1
-    if [ "$needs_window" = 1 ] && ! have_display; then
+    if ! have_display && grep -q "ae3d.engine" "$suite"; then
         skip "$name" "no display"
         return
     fi
