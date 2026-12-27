@@ -211,6 +211,47 @@ change the result (blending, the depth, scissor and stencil tests, culling, the
 colour mask, the pixel store). `tests/test_glpass.ae` turns all of those on
 first and holds the numbers to the same functions run in Aether.
 
+### The same on Vulkan
+
+`ae3d.vkpass` is its twin, its calls named alike. Vulkan compiles no GLSL, so a
+pass is made with its shader's SPIR-V, which `quotegen.add_pass` writes at the
+program's build, and it draws into a view: a window a toolkit owns, or a
+picture with no window.
+
+```aether,fragment
+v = vkpass.view_new(kind, display, handle, w, h)         // aether-ui's native_view, say
+p = vkpass.pass_new(s, shaders_spirv.rings())
+_t = gpu.set_float(s, "time", t)
+if !vkpass.pass_draw(p, v) { println(vkpass.pass_error(p)) }   // drawn and shown
+ok = vkpass.pass_run(p, 64, 1, out)                      // or 64 numbers, read back
+vkpass.pass_free(p)
+vkpass.view_free(v)                                      // before its window goes
+vkpass.close()
+```
+
+| `ae3d.glpass` | `ae3d.vkpass` |
+|---|---|
+| `pass_new(shader)` | `pass_new(shader, spirv)` |
+| `pass_draw(p)`, the bound framebuffer | `pass_draw(p, view)`, and shows it |
+| `glViewport` | `view_resize(view, w, h)`, in pixels |
+| `glReadPixels` | `view_pixels(view, out)`: RGBA, the top row first |
+| `pass_lost(p)` | nothing: what is lost is made again |
+| `pass_run`, `pass_set_floats`, `pass_set_vec4s`, `pass_error`, `pass_draws`, `pass_free` | the same, and `pass_set_ints` |
+
+`uv`, `frag_coord()` and `dfdy()` run up in both. `ints_at_i`, `floats_at` and
+`vec4s_at` read lists here as well. The device is the renderer's when one is
+open, or one opened for it. A draw waits for the one before it.
+
+`picture_new(w, h)` makes a view with no window. It is what a toolkit without a
+native panel shows (aether-ui's GTK4 backend has none): draw, `view_pixels`,
+and hand the picture to a canvas.
+
+`examples/ui/shader_view_vulkan.ae` does both, and `tests/test_vkpass.ae` draws
+the shaders `tests/test_glpass.ae` does. Neither module needs GLFW on the link
+line (`scripts/check_alone.sh`; on Windows `ae3d.glpass` still does).
+
+### An example
+
 `examples/ui/shader_view.ae` is a window of aether-ui's with such a shader in
 it. It needs an aether-ui checkout, so the editor's script builds it:
 

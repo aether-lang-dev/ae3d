@@ -27,29 +27,24 @@ import std.path
 import std.bytes
 import std.mem
 import contrib.vulkan.vk
-import ae3d.platform
 import ae3d.profiler
 
 // DLSS without the Streamline SDK: every call goes to ae3d_dlss.dll where the
 // program has it (scripts/dlss_shim.sh), and says it is absent otherwise.
 // build.sh swaps in the real one when AE3D_STREAMLINE_ROOT names the SDK, in the
-// engine's shared library, and leaves this copy out. The Metal layer MoltenVK
-// draws into is made in Objective-C, on macOS alone. Which window system GLFW
+// engine's shared library, and leaves this copy out. Which window system GLFW
 // chose on Linux, and a window's handles in it, are asked in C.
 @source("../../../native/dlss/stub.c")
 @source("../../../native/platform/glfw_native.c")
-when target.os == "darwin" {
-    @source("../../../native/platform/metal_surface.m")
-}
 
 exports (
     wait_idle, idle_waits, rare_add, MADE_PIPELINES, MADE_MEMORY, MADE_STRUCTURE, WAITED_IDLE,
     dynamic_cull,
     available, request_dlss, dlss_installed, release_dlss, open, close, use_native, native_kind,
-    instance, surface, physical, device, name, software, kind, KIND_OTHER, KIND_INTEGRATED, KIND_DISCRETE, KIND_VIRTUAL, KIND_CPU, describe, choose, rank, ray_query, storage_formats, cluster_draws, dlss_loaded,
+    instance, surface, surface_taken, physical, device, name, software, kind, KIND_OTHER, KIND_INTEGRATED, KIND_DISCRETE, KIND_VIRTUAL, KIND_CPU, describe, choose, rank, ray_query, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
     graphics_pipelines, compute_pipelines, pipeline_cache_path, pipeline_cache_loaded, pipeline_cache_reported, cache_has_payload, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
-    uses_msl, set_msl, timestamp_period, max_image_2d, max_anisotropy, lod_bias_usable, uniform_alignment, max_bound_sets, max_draw_indirect, fragment_queries, timestamps_usable, portable, last_error, fail
+    uses_msl, set_msl, timestamp_period, max_image_2d, max_anisotropy, lod_bias_usable, uniform_alignment, max_bound_sets, max_draw_indirect, fragment_queries, timestamps_usable, portable, last_error, fail, seconds
 )
 
 extern ae3d_dlss_shutdown()
@@ -64,12 +59,8 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern getenv(name: string) -> string
 
-// The window's native handle, by platform. Declared for every platform and
-// called only on its own (a `when` at the call): a `when` around the
-// declarations themselves is not seen from a module that imports this one
-// (aether-lang-dev/aether#2275).
-extern glfwGetWin32Window(window: ptr) -> ptr
-extern ae3d_vk_native_layer(window: ptr, scaled: int) -> ptr
+// A GLFW window's own handles on Linux and the BSDs, found by name in the
+// process: nothing here links GLFW (ae3d.vkwindow has Windows' and macOS').
 extern ae3d_glfw_window_kind() -> int
 extern ae3d_glfw_display(kind: int) -> ptr
 extern ae3d_glfw_window(kind: int, window: ptr) -> ptr
@@ -122,6 +113,15 @@ var g_native_handle: ptr = null
 
 instance() -> ptr { return g_instance }
 surface() -> ptr { return g_surface }
+// The surface the device was opened with, the caller's from here on: to be
+// destroyed before the device is closed (ae3d.vkpass, whose view it is).
+var g_taken = false
+surface_taken() -> ptr {
+    s = g_surface
+    g_surface = null
+    g_taken = s != null
+    return s
+}
 physical() -> ptr { return g_physical }
 device() -> ptr { return g_device }
 name() -> string { return g_name }
@@ -207,9 +207,10 @@ hint_at(path: string) -> bool {
 available() -> bool {
     if g_probed { return g_available }
     g_probed = true
-    // Off where the run keeps to OpenGL (platform.backend_on): what a
+    // Off where the run keeps to OpenGL (platform.backend_on, whose GLFW a
+    // program with no window of ae3d's does without): what a
     // program finds on a machine without a Vulkan driver.
-    if !platform.backend_on(platform.API_VULKAN) {
+    if os.getenv("AE3D_BACKENDS") == "opengl" {
         g_available = false
         fail("Vulkan is off here (AE3D_BACKENDS=opengl)")
         return false
@@ -434,8 +435,8 @@ make_instance(windowed: bool) -> bool {
 
 // The window's surface, from its native handle: the host's (use_native) or
 // GLFW's window's.
-make_surface(window: ptr) -> bool {
-    handle = null
+make_surface(window: ptr, given: ptr) -> bool {
+    handle = given
     display = null
     if g_native_kind != 0 {
         g_surface = vk.surface_create(g_instance, g_native_kind, g_native_display, g_native_handle)
@@ -446,11 +447,11 @@ make_surface(window: ptr) -> bool {
         return true
     }
     when target.os == "windows" {
-        handle = glfwGetWin32Window(window)
+        if handle == null {
+            fail("the window has no HWND to make a surface from")
+            return false
+        }
     } else when target.os == "darwin" {
-        scaled = 1
-        if !platform.window_scaled(window) { scaled = 0 }
-        handle = ae3d_vk_native_layer(window, scaled)
         if handle == null {
             fail("could not attach a CAMetalLayer to the window")
             return false
@@ -660,7 +661,7 @@ pick(windowed: bool) -> bool {
 // The device drawn on and how it presents, for what is said when something
 // fails: its name, its kind, and the window system.
 describe() -> string {
-    if g_surface == null { return "${g_name} (${kind_name(g_kind)}), offscreen" }
+    if g_surface == null && !g_taken { return "${g_name} (${kind_name(g_kind)}), offscreen" }
     return "${g_name} (${kind_name(g_kind)}) over ${window_system()}"
 }
 
@@ -854,9 +855,10 @@ make_device(windowed: bool, fragments: bool) -> bool {
 }
 
 // The device for `window` (null: offscreen, unless the host gave its own
-// window with use_native), made and handed to the backend. False, with the
+// window with use_native), made and handed to the backend; `handle` is what
+// ae3d.vkwindow says of it. False, with the
 // reason in the backend's last error, leaves nothing made.
-open(window: ptr, fragments: bool = false) -> bool {
+open(window: ptr, fragments: bool = false, handle: ptr = null) -> bool {
     if g_device != null { return true }
     if !available() { return false }
     windowed = window != null || g_native_kind != 0
@@ -864,7 +866,7 @@ open(window: ptr, fragments: bool = false) -> bool {
     // itself on: its vkCreateInstance is the one that adds what DLSS needs.
     if g_gipa != null { vk.load_instance_with(g_gipa, null) }
     ok = make_instance(windowed)
-    if ok && windowed { ok = make_surface(window) }
+    if ok && windowed { ok = make_surface(window, handle) }
     if ok { ok = pick(windowed) }
     if ok { ok = make_device(windowed, fragments) }
     if ok { read_device() }
@@ -900,6 +902,7 @@ close() {
         vk.vkDestroyInstance(g_instance, null)
         g_instance = null
     }
+    g_taken = false
     g_physical = null
     g_ray = false
     g_dynamic_cull = false
@@ -1163,22 +1166,25 @@ wait_idle(d: @keep ptr) {
 // How many times it has been: a test's.
 idle_waits() -> int { return g_idle_waits }
 
+// The time in seconds, as platform.time has it.
+seconds() -> float { return (os.now_monotonic_ns() as float) * 0.000000001 }
+
 // vkCreateGraphicsPipelines on the engine's cache, timed.
 graphics_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
-    from = platform.time()
+    from = seconds()
     began = profiler.now()
     r = vk.vkCreateGraphicsPipelines(d, g_cache, count, infos, allocator, out)
     rare_add(MADE_PIPELINES, began)
-    clock_add(CLOCK_PIPELINES, platform.time() - from)
+    clock_add(CLOCK_PIPELINES, seconds() - from)
     return r
 }
 
 // vkCreateComputePipelines on the engine's cache, timed.
 compute_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
-    from = platform.time()
+    from = seconds()
     began = profiler.now()
     r = vk.vkCreateComputePipelines(d, g_cache, count, infos, allocator, out)
     rare_add(MADE_PIPELINES, began)
-    clock_add(CLOCK_PIPELINES, platform.time() - from)
+    clock_add(CLOCK_PIPELINES, seconds() - from)
     return r
 }
