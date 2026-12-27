@@ -211,16 +211,15 @@ change the result (blending, the depth, scissor and stencil tests, culling, the
 colour mask, the pixel store). `tests/test_glpass.ae` turns all of those on
 first and holds the numbers to the same functions run in Aether.
 
-### The same on Vulkan
+### The same on Vulkan and on Metal
 
-`ae3d.vkpass` is its twin, its calls named alike. Vulkan compiles no GLSL, so a
-pass is made with its shader's SPIR-V, which `quotegen.add_pass` writes at the
-program's build, and it draws into a view: a window a toolkit owns, or a
-picture with no window.
+`ae3d.vkpass` and `ae3d.mtlpass` are its twins, their calls named alike, for a
+program that would have no OpenGL. They draw into a view: a window a toolkit
+owns, or a picture with no window.
 
 ```aether,fragment
 v = vkpass.view_new(kind, display, handle, w, h)         // aether-ui's native_view, say
-p = vkpass.pass_new(s, shaders_spirv.rings())
+p = vkpass.pass_new(s, shaders_spirv.rings())            // mtlpass.pass_new(s)
 _t = gpu.set_float(s, "time", t)
 if !vkpass.pass_draw(p, v) { println(vkpass.pass_error(p)) }   // drawn and shown
 ok = vkpass.pass_run(p, 64, 1, out)                      // or 64 numbers, read back
@@ -229,31 +228,39 @@ vkpass.view_free(v)                                      // before its window go
 vkpass.close()
 ```
 
-| `ae3d.glpass` | `ae3d.vkpass` |
-|---|---|
-| `pass_new(shader)` | `pass_new(shader, spirv)` |
-| `pass_draw(p)`, the bound framebuffer | `pass_draw(p, view)`, and shows it |
-| `glViewport` | `view_resize(view, w, h)`, in pixels |
-| `glReadPixels` | `view_pixels(view, out)`: RGBA, the top row first |
-| `pass_lost(p)` | nothing: what is lost is made again |
-| `pass_run`, `pass_set_floats`, `pass_set_vec4s`, `pass_error`, `pass_draws`, `pass_free` | the same, and `pass_set_ints` |
+| `ae3d.glpass` | `ae3d.vkpass` | `ae3d.mtlpass` |
+|---|---|---|
+| `pass_new(shader)` | `pass_new(shader, spirv)` | the same as OpenGL's |
+| `pass_draw(p)`, the bound framebuffer | `pass_draw(p, view)`, and shows it | as Vulkan's |
+| `glViewport` | `view_resize(view, w, h)`, in pixels | as Vulkan's |
+| `glReadPixels` | `view_pixels(view, out)`: RGBA, the top row first | as Vulkan's |
+| `pass_lost(p)` | nothing: what is lost is made again | as Vulkan's |
+| `pass_run`, `pass_set_floats`, `pass_set_vec4s`, `pass_error`, `pass_draws`, `pass_free` | the same | the same |
 
-`uv`, `frag_coord()` and `dfdy()` run up in both. `ints_at_i`, `floats_at` and
-`vec4s_at` read lists here as well. The device is the renderer's when one is
-open, or one opened for it. A draw waits for the one before it.
+A shader one of them draws the others draw: what OpenGL has no form of is
+refused by all three, with the same words (`gpu.pass_unfit`). `uv`,
+`frag_coord()` and `dfdy()` run up in each. A draw waits for the one before it.
+What differs:
+
+- Vulkan compiles no GLSL, so its pass is made with the shader's SPIR-V, which
+  `quotegen.add_pass` writes at the program's build. Metal compiles its own
+  language, written from the quote at the first draw.
+- Vulkan's device is the renderer's when one is open. Metal's is its own.
+- Metal reads seven lists beside a shader's values, or eight with none.
 
 `picture_new(w, h)` makes a view with no window. It is what a toolkit without a
 native panel shows (aether-ui's GTK4 backend has none): draw, `view_pixels`,
 and hand the picture to a canvas.
 
-`examples/ui/shader_view_vulkan.ae` does both, and `tests/test_vkpass.ae` draws
-the shaders `tests/test_glpass.ae` does. Neither module needs GLFW on the link
-line (`scripts/check_alone.sh`; on Windows `ae3d.glpass` still does).
+`tests/test_vkpass.ae` and `tests/test_mtlpass.ae` draw the shaders
+`tests/test_glpass.ae` does. None of the modules needs GLFW on the link line
+(`scripts/check_alone.sh`; on Windows `ae3d.glpass` still does).
 
 ### An example
 
 `examples/ui/shader_view.ae` is a window of aether-ui's with such a shader in
-it. It needs an aether-ui checkout, so the editor's script builds it:
+it, `shader_view_vulkan.ae` the same on Vulkan and `shader_view_metal.ae` on
+Metal. They need an aether-ui checkout, so the editor's script builds them:
 
 ```bash
 ./editor/build_editor.sh examples/ui/shader_view.ae shader_view && ./build/shader_view

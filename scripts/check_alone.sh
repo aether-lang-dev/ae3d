@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ae3d.glpass and ae3d.vkpass draw in a toolkit's window, or in none, so a
-# program of theirs links with no GLFW: this builds one of each without it, the
+# ae3d.glpass, ae3d.vkpass and ae3d.mtlpass draw in a toolkit's window, or in
+# none, so a program of theirs links with no GLFW: this builds one of each without it, the
 # C the compiler writes and the sources it names and nothing of the engine's
 # library, and runs it.
 #
@@ -34,4 +34,5 @@ one() {
 }
 one glpass_alone
 one vkpass_alone
-echo "check_alone: both link without GLFW"
+one mtlpass_alone
+echo "check_alone: all three link without GLFW"
