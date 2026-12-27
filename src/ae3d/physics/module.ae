@@ -74,7 +74,7 @@ exports (
     attach, of, physics_free, set_static_query_cache, physics_world_id, physics_add_step_hook, physics_set_step_work, physics_set_step_settle, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
     aggregate_new, aggregate_add, aggregate_remove, aggregate_of, aggregate_free,
     material, compliant, camera_boom, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_solver_iterations, rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
-    surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, query_filter, LAYERS, ALL_LAYERS, SOFT_LAYER,
+    surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignore_until_clear, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, query_filter, LAYERS, ALL_LAYERS, SOFT_LAYER,
     rigidbody_apply_impulse, rigidbody_apply_force, rigidbody_apply_force_at, rigidbody_world_point, rigidbody_local_point, rigidbody_set_gravity_scale,
     rigidbody_point_velocity, rigidbody_angular_velocity, rigidbody_set_angular_velocity, ball_joint, joint_free, joint_valid, broken_joints, broken_joint, hull_of_mesh_placed, hull_volume, shape_overlaps_body, shape_deep_in, rigidbody_mass, rigidbody_mass_data, rigidbody_set_mass_data, rigidbody_mass_set, rigidbody_position, rigidbody_enabled, rigidbody_set_enabled, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_hull, box_collider, sphere_collider, capsule_collider, cylinder_collider, mesh_collider, hull_collider, placed_hull_collider,
@@ -212,6 +212,7 @@ struct Physics {
     // of *Placed.
     meets: long[]
     ignored: ptr
+    separating: int                // of the ignored pairs, those waiting for clearance
     placed: ptr
     fields: ptr                    // list of *Heightfield made here (heightfield)
 }
@@ -219,6 +220,7 @@ struct Physics {
 // Two objects that do not collide with each other (ignore_collision): a
 // filter joint between their bodies once both have one.
 struct Ignored {
+    until_clear: ShapeId           // on a, null for a permanent exclusion
     a: ptr                         // *GameObject
     b: ptr
     joint: JointId
@@ -685,6 +687,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
         k = k + 1
     }
     clock = profiler.add(g_prof_works, clock)
+    if p.separating > 0 { release_clear_pairs(p) }
     physics_world.step(p.world_id, step, sub_steps)
     if p.cache_static { refresh_static_scene(p) }
     clock = profiler.add(g_prof_world, clock)
@@ -1379,7 +1382,10 @@ ignore_collision(a: *GameObject, b: *GameObject, ignore: bool) -> bool {
             g.b = b as ptr
             g.joint = dynamics.null_joint_id()
             list.add_raw(p.ignored, g as ptr)
-            join_ignored(p)
+            join_pair(p, g)
+        } else {
+            // An explicit exclusion replaces a temporary one.
+            forget_clearance(p, list.get_raw(p.ignored, at) as *Ignored)
         }
         return true
     }
@@ -1398,10 +1404,78 @@ ignore_collision(a: *GameObject, b: *GameObject, ignore: bool) -> bool {
         rb = rigidbody_of(b)
         if ra != null && dynamics.body_get_aggregate(ra.body_id) >= 0 { dynamics.body_reset_aggregate_pairs(ra.body_id) }
         if rb != null && dynamics.body_get_aggregate(rb.body_id) >= 0 { dynamics.body_reset_aggregate_pairs(rb.body_id) }
+        forget_clearance(p, g)
         list.remove(p.ignored, at)
         heap.free(g)
     }
     return true
+}
+
+// A convex collider just freed inside another body. Suppress the
+// pair until that shape clears the other body, leaving existing
+// exclusions alone. The pair owns the watch so object teardown
+// drops it together with the joint.
+ignore_until_clear(a: *GameObject, b: *GameObject, s: ShapeId) -> bool {
+    if a == null || b == null || a == b || !dynamics.shape_is_valid(s) { return false }
+    ra = rigidbody_of(a)
+    rb = rigidbody_of(b)
+    if ra == null || rb == null || !same_body(ra.body_id, dynamics.shape_get_body(s)) { return false }
+    ws = dynamics.get_shape_full_id(dynamics.world_at(s.world0), s)
+    if shape.make_shape_proxy(&ws.geometry).count == 0 { return false }
+    if ignoring(a, b) { return true }
+    if !ignore_collision(a, b, true) { return false }
+    p = of(engine.of(a))
+    pair = list.get_raw(p.ignored, list.size(p.ignored) - 1) as *Ignored
+    pair.until_clear = s
+    p.separating = p.separating + 1
+    return true
+}
+
+forget_clearance(p: *Physics, pair: *Ignored) {
+    if pair.until_clear.index1 == 0 { return }
+    pair.until_clear = dynamics.null_shape_id()
+    p.separating = p.separating - 1
+}
+
+struct Clearance {
+    shape_id: ShapeId
+    body: BodyId
+    met: bool
+}
+
+clearance_visit(id: ShapeId, state: ptr) -> bool {
+    test = state as *Clearance
+    if !same_body(dynamics.shape_get_body(id), test.body) || dynamics.shape_is_sensor(id) { return true }
+    // The separating shape is convex. Test each candidate in its
+    // frame. The proxy's scratch lasts for one overlap call only.
+    s = test.shape_id
+    w = dynamics.world_at(s.world0)
+    moving = dynamics.get_shape_full_id(w, s)
+    other = dynamics.get_shape_full_id(w, id)
+    a = dynamics.body_get_transform(dynamics.shape_get_body(s))
+    b = dynamics.body_get_transform(test.body)
+    test.met = shape.overlap_shape(&other.geometry, math.inv_mul_transforms(a, b), shape.make_shape_proxy(&moving.geometry))
+    return !test.met
+}
+
+release_clear_pairs(p: *Physics) {
+    i = list.size(p.ignored) - 1
+    while i >= 0 && p.separating > 0 {
+        g = list.get_raw(p.ignored, i) as *Ignored
+        s = g.until_clear
+        if s.index1 != 0 {
+            b = g.b as *GameObject
+            rb = rigidbody_of(b)
+            held = false
+            if rb != null && dynamics.shape_is_valid(s) {
+                test = Clearance { shape_id: s, body: rb.body_id, met: false }
+                physics_world.overlap_aabb(p.world_id, dynamics.shape_get_aabb(s), query_filter(ALL_LAYERS), clearance_visit, (&test) as ptr)
+                held = test.met
+            }
+            if !held { ignore_collision(g.a as *GameObject, b, false) }
+        }
+        i = i - 1
+    }
 }
 
 // Whether the two are set not to collide with each other.
@@ -1427,19 +1501,23 @@ join_ignored(p: *Physics) {
     i = 0
     while i < list.size(p.ignored) {
         g = list.get_raw(p.ignored, i) as *Ignored
-        if !g.made {
-            ra = rigidbody_of(g.a as *GameObject)
-            rb = rigidbody_of(g.b as *GameObject)
-            if ra != null && rb != null {
-                fdef = dynamics.default_filter_joint_def()
-                fdef.base.body_id_a = ra.body_id
-                fdef.base.body_id_b = rb.body_id
-                g.joint = dynamics.create_filter_joint(p.world_id, &fdef)
-                g.made = true
-            }
-        }
+        join_pair(p, g)
         i = i + 1
     }
+}
+
+// Adding one exclusion cannot give another pair its missing body.
+// Revisit waiting pairs only when a body is created.
+join_pair(p: *Physics, g: *Ignored) {
+    if g.made { return }
+    ra = rigidbody_of(g.a as *GameObject)
+    rb = rigidbody_of(g.b as *GameObject)
+    if ra == null || rb == null { return }
+    fdef = dynamics.default_filter_joint_def()
+    fdef.base.body_id_a = ra.body_id
+    fdef.base.body_id_b = rb.body_id
+    g.joint = dynamics.create_filter_joint(p.world_id, &fdef)
+    g.made = true
 }
 
 // An object's body gone: its pairs and a waiting layer with it.
@@ -1448,6 +1526,7 @@ forget_object(p: *Physics, o: ptr) {
     while i < list.size(p.ignored) {
         g = list.get_raw(p.ignored, i) as *Ignored
         if g.a == o || g.b == o {
+            forget_clearance(p, g)
             list.remove(p.ignored, i)
             heap.free(g)
         } else {

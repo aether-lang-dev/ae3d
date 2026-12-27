@@ -236,6 +236,12 @@ physics.ray_hit_object(p, eye, ahead, 30.0, physics.ALL_LAYERS ^ physics.layer_m
   their own limbs apart: their contacts go that step, and set back
   (`ignore_collision(a, b, false)`) the broad phase pairs them again at the
   next, so two left overlapping push apart. `ignoring(a, b)` reads it.
+- **Temporary separation** uses `ignore_until_clear(a, b, shape)` for a
+  convex collider on `a`. Before each solver step the engine checks it
+  against solid colliders on `b`. The pair can collide again when the
+  shape is clear or removed. An explicit exclusion takes precedence.
+  The first request owns the pair until it clears or is cancelled with
+  `ignore_collision(a, b, false)`.
 - **A layer** is the shapes' filter, its bit their category and its row of
   the matrix their mask, so two layers that do not meet are never paired by
   the broad phase at all. The matrix is symmetric; `layers_meet` reads it,
@@ -759,11 +765,13 @@ no more than its force there: the chassis slows over its crush. Spent, at
 its rigid stop, the push is whole. Past the strength the wheel is torn off:
 its corner gives nothing more (`vehicle.set_wheel_off`, saved with the
 car's state), the wheel object leaves as a body with the corner's mass,
-its mesh's hull (a tyre's without one) and a tyre's material (the tyre
+a cylinder at the tyre radius and a tyre's material (the tyre
 model's peak grip, a bounce of 0.5), set clear of the road it stood
 squeezed into, at its hub's velocity and spin as the tearing step ended
 (its links held through that step), and the game is told (`on_wheel_off`).
-A chassis that carried the wheel's mass loses it, its centre and inertia
+If it starts deep inside the chassis, its collision with that car is
+suppressed until its cylinder clears the car. It can then hit that car
+again. A chassis that carried the wheel's mass loses it, its centre and inertia
 with it. `tests/test_car_tear.ae`: the GT with 0.6 m of crush at 300 kN
 then its rigid cell, links at 60 kN: into a wall at 200 km/h the links see
 450 kN and all four wheels leave, the chassis 80 kg lighter, the wheels on
