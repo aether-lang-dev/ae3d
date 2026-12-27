@@ -2357,7 +2357,12 @@ patches in a varnish and cloth beside leather then need one material. Either
 may be `""`, and one path given twice is one picture holding both. They are a
 layer of the array the anisotropy's picture is in, so they take no texture
 slot, and a material without them does no lookup; one with ground layers does
-not read them. A surface seen in a ray reflection does not either. The scene
+not read them.
+
+A surface seen in a ray reflection reflects the sun and the lamps by the same
+specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
+looked at is black in a mirror. Its specular is read there as grey, the mean of
+its three colours, and its two pictures are not read. The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
 
