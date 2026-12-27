@@ -79,8 +79,11 @@ gl_backends_for() {   # gl_backends_for <name>
     case "$1" in test_backend_parity) printf 'both' ;; *) printf 'opengl' ;; esac
 }
 
+# The host is constant across suites. A display server may appear
+# later in a job, so keep checking the environment on Linux.
+ci_host_os="$(uname -s)"
 have_display() {
-    case "$(uname -s)" in
+    case "$ci_host_os" in
         Darwin) return 0 ;;
         MINGW*|MSYS*|CYGWIN*|Windows_NT) return 0 ;;
         *) [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] ;;
@@ -1239,9 +1242,7 @@ run_built_suite() {
         grep -E "warning|^error|In function|inlined from" "$BUILD_DIR/$name.log" | sed 's/^/        /' | head -30
         return
     fi
-    needs_window=0
-    grep -q "ae3d.engine" "$suite" && needs_window=1
-    if [ "$needs_window" = 1 ] && ! have_display; then
+    if ! have_display && grep -q "ae3d.engine" "$suite"; then
         skip "$name" "no display"
         return
     fi
