@@ -46,6 +46,11 @@ start_early_leak() {
         # In run 50512209392 this scan took 32 s, with 530 s between
         # the regular pass finishing and the knockdowns scan starting.
         test_combat_takes) ;;
+        # Shallow water advances private grids by a fixed number of
+        # steps. Its wall time is informational. In run 52106996063
+        # on macos-3 balance released the slot just before these
+        # 34 s of simulation, followed later by an 80 s heap scan.
+        test_shallow) ;;
         test_stream)
             # The drive writes its own world, textures and round-trip files
             # under build/. Never let the two processes share those files.
