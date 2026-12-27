@@ -166,6 +166,7 @@ check_split() {
         case "$tier:$k/$n" in
             leaks:0/4)
                 grep -Fxq tests/test_gpu_ssao.ae "$tmp/part"
+                grep -Fxq tests/test_stream.ae "$tmp/part"
                 if grep -Eq '/test_(horde_scale|engine_voice)[.]ae$' "$tmp/part"; then exit 1; fi ;;
             leaks:1/4)
                 for name in test_gpu_sky test_crumple test_deaths test_knockdowns; do
@@ -174,7 +175,7 @@ check_split() {
             leaks:2/4)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part"
-                grep -Fxq tests/test_stream.ae "$tmp/part" ;;
+                if grep -Fxq tests/test_stream.ae "$tmp/part"; then exit 1; fi ;;
             leaks:3/4)
                 grep -Fxq tests/test_balance.ae "$tmp/part"
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
