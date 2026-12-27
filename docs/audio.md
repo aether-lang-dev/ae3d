@@ -59,6 +59,13 @@ intake, each tyre. `source_position` is where it is heard from in the world.
 As Unreal's components on a vehicle's sockets and Wwise's multi-position
 emitters.
 
+Use `set_offset` for a moving emitter such as a sliding door handle.
+Its motion contributes to Doppler. Use `set_emission_offset` when sound
+is distributed over a body and the balance changes, for example between
+two contact patches. It takes the same local metres. Pan and distance
+follow the new point. Doppler follows the physical motion of that point
+on the body, including rotation, and ignores the change in balance.
+
 A source's gain is ramped through the frame to the frame's new value,
 never set in a step. Set once a frame, a moving source's gain went up and
 down in steps the frame apart. At 20 frames a second that is a level moving
