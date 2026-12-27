@@ -635,6 +635,24 @@ noise that lay in -1.5 to -0.5, through a resonator that passed it, the
 squeal was 0.93 of its power under 100 Hz, a thump stepping with its level
 rather than a squeal (Paddock, #1543).
 
+When cars launch together the same noise can add in step or cancel.
+Give each a stable seed on the first call to `car.sound` (#1879).
+For example, for a 2.5 s loop on the car numbered `id`, use
+`car.sound(c, cylinders, id as long, 120000)`. The last two arguments
+are the seed and the frame count at 48 kHz before pitch changes.
+Omit both to keep the shared one-second waveform (seed 5).
+Set up the squeal before attaching recorded or generated engine
+voices. A repeat call keeps the sources already attached. Initial
+setup returns false for fewer than ten frames, which leave no crossfade,
+or a frame count whose four-byte samples overflow a signed byte count.
+
+The noise changes with the seed. The 1.1 kHz resonance, slip response
+and mix stay the same. Each new loop matches the original's RMS at
+setup, limited to unit peak. The source keeps one mono copy at four
+bytes a frame, so 24 loops of 120,000 frames take 10.99 MiB in place
+of 4.39 MiB. The generator's temporary samples are freed during setup.
+There is no additional work in a physics step or a mix block.
+
 The ground under the wheels is heard too (#1545). `car.surface_sound(c,
 material, samples, frames, rate, made_at, level)` gives the ground of a
 user material (gravel, grass, a kerb's ridges, a wet road) a loop, made or
