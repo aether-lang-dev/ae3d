@@ -39,6 +39,13 @@ object given to `set_listener` (a player's head). `engine.update` runs the
 late phase too, so the editor's engine places sources as the game's loop
 does.
 
+When cutting to a moving listener, call
+`set_listener_motion(e, object, velocity)` with its incoming world
+velocity in m/s. Pass `null` for the camera. All sources use that
+velocity for one placement, then measure movement from the new position.
+An ordinary `set_listener` starts at rest. The last call before placement
+wins, even when the listener stays on the same object.
+
 - **Distance.** Full volume within `min_distance`, then `min / d`, the
   inverse of the distance (the physical falloff, and Unity's logarithmic
   rolloff). Held at its value at `max_distance` beyond that.
