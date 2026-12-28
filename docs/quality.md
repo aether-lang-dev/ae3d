@@ -78,6 +78,15 @@ for a view whose eye is more than 16 m from the one it was laid round. Past
 4096 particles in it some stand for the others. Particles the device moves
 (`particles.gpu`) are not in it, nor is the volumetric fog.
 
+Smoke in a mirror is lit where most of what hides stands: by the sky from
+above, which under a roof is what the irradiance probes hold there (with
+`core.GI_SKY` there are none, and it is the open sky); by the key light, with
+a ray toward it; and by as many lamps as light the surfaces in the mirror
+(`engine.set_reflection_lamps`, none by default and four at most), with a ray
+toward the brightest alone. So at night smoke by a lamp is dark in the wet road
+until a program asks for lamps there, and the clouds' drifting shadow is not on
+it (#2002).
+
 What a ray hits is shaded by the material of the group it hits, and by the
 mesh's own normals between the corners of the triangle, so a car's body,
 glass and wheels are each themselves in a mirror and a round shape of few
