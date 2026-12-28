@@ -1630,9 +1630,10 @@ first eight are shared by the four pixels a device draws together, two rays a
 pixel for them all, as the occlusion's are (#1931); from the ninth on each
 pixel sends its own, and with a denoiser it sends one to every lamp.
 `tests/test_ray_shadows` stands ten lamps round a ball and asks for ten
-shadows as dark as one another. It puts the sun out and a lamp over the ground beside the ball: the ground past the ball
-goes from 598 with the ball casting nothing to 403, on the map path and by
-ray alike, and the ground under the lamp stays lit on both. The city runs with the
+shadows as dark as one another. It puts the sun out and a lamp over the
+ground beside the ball: the ground past the ball goes from 598 with the ball
+casting nothing to 403, on the map path and by ray alike, and the ground
+under the lamp stays lit on both. The city runs with the
 rays on where the device traces, a light under every lamp head its tiles
 place (twenty-one lamps; the nearest fifteen light a frame), the wet road's
 reflection (`engine.set_ssr`), the occlusion by ray and the temporal pass:
