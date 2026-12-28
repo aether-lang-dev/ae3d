@@ -155,8 +155,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -170,6 +172,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -356,7 +359,7 @@ static_assert(__builtin_offsetof(DrawBlock, skin) == 2704, "DrawBlock.skin: std1
 struct CameraBlock {
     Eye eye;
 };
-static_assert(sizeof(CameraBlock) == 272, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 288, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 
 struct WorldBlock {

@@ -508,14 +508,36 @@ sRGB and sampled as light, data textures (normal maps, masks, the pose
 bank, the clouds' noise) as their bytes. A cutout material's colour
 (glTF MASK, `model_set_cutout`) keeps its cover with distance: on Vulkan
 its mips are made on the CPU (`vktexture.texture_create_cutout`), each
-level's alpha scaled so the share of texels at or past the cutout is the
-full size's (I. Castano, "Computing Alpha Mipmaps", 2010; UE's and Unity's
-"preserve coverage"). Averaged as the GPU's blits average a chain, a needle
-card's strokes fell under the cutout from the fourth level and Paddock's
-pines were bare past 45 m (#1352). A level averaged to one grey has no share
-to keep and is kept whole or not at all; drawing cutouts with alpha to
-coverage under MSAA is what keeps that share (#1353).
-`tests/test_cutout_mips` holds the levels to it. The levels are made on
+texel's alpha the share of the full size's texels under it that the cutout
+keeps, and its colour theirs, with none of the holes' in it. Where a texel
+is a pixel or more the alpha is held to the one cutoff, as ever. Where the
+picture is drawn smaller each pixel has a level of its own to be under
+(`cut_away` in `ae3d.shaders.lit`; C. Wyman, M. McGuire, "Hashed Alpha
+Testing", I3D 2017), so a card a fifth of which is leaf keeps a fifth of
+its pixels at any distance, and a crown of such cards is a grey mass the
+size it should be (#1362, #1353). The level comes from interleaved gradient
+noise over the screen, moved on a step for each plane of the model, so
+cards behind one another are thinned at different pixels. It turns each
+frame where the temporal pass or DLSS folds the frames together, which makes
+the greys smooth, and holds still otherwise, where a far card is a fine
+grain. The depth prepass keeps the pixels the lit draw does, and the shadow
+maps and the pick pass keep the same share, the shadow maps' holding still.
+A surface that blends keeps the one cutoff.
+
+A card with lines 3 texels wide every 16 (19 % kept), 2 m square, at 640
+by 360, and what it kept of the pixels the whole card covers, before and
+after (`tests/test_cutout_far`):
+
+| Distance | 4 m | 8 m | 16 m | 32 m to 512 m |
+|---|---|---|---|---|
+| each level's alpha scaled to the cutoff | 0.19 | 0.11 | 0.01 | 1 |
+| a level for each pixel | 0.19 | 0.19 | 0.19 | 0.18 to 0.19 |
+
+![Crowns of cutout cards from near to far, each level's alpha scaled to the cutoff on the left and a level for each pixel on the right](images/cutouts-far.png)
+
+`benchmarks/bench_cutout.ae`'s wood pays 0.1 ms for it in the scene pass and
+0.05 in the shadows (RTX 4070 Ti, 2560 by 1440). `tests/test_cutout_mips`
+holds the levels. The levels are made on
 the CPU, each colour byte from light through a 4,096-cell table whose
 cells are narrower than sRGB's nearest two byte bounds, so a byte is the
 cell's or the next: the bytes `pow` gave, 4 ms a 1024-texel card, not
@@ -675,6 +697,25 @@ just stepped aside, a pane of glass in front of what was there are not
 occluded by what the map says -- and the occlusion darkens its sky's light
 and nothing else: a lamp shining into a corner shines into it. It shows
 from the second frame on, as the temporal pass's history does.
+
+How much is hidden is counted, not guessed. A pixel looks along one slice of
+the hemisphere over it, eight samples to each side, and marks what each fills
+of the slice in a word of 32 sectors that weigh the same in the sky's light
+(ground-truth ambient occlusion, Jimenez et al. 2016, with the visibility
+bitmask of Therrien et al. 2023). The samples a thing gives count once, so
+the ground under a body held close over it goes as dark as it should: at the
+edge of a car's floor 50 mm up, where the rays take 79 % of the shown light,
+the screen's pass takes 67 %; it took 8 %. The depth does not say how thick a
+thing is; it is taken to be as deep as the reach is wide, and only what of it
+is in reach counts, so a large reach darkens a little of what stands well
+behind a body. The slice is another at each pixel and counts by how much of
+the normal lies in it, and the scene's shader reads the map through a 3 by
+3 tent that keeps to the surface; under the temporal pass or the vendor's
+upscaler it is another at each frame too. What it cannot find is what the
+frame does not show: the underside of a high floor, a wall behind the camera.
+Those are the rays' to find.
+
+![A car's floor held over the ground: the pass as it was, as it is, and the rays](images/contact-occlusion.png)
 
 The sky drawn from the sun is light, not a colour: by day it is Preetham,
 Shirley and Smits' analytic sky, its luminance and colour in each direction
@@ -2944,8 +2985,14 @@ water in: the albedo darkened toward a fifth, the roughness eased to 0.6
 of itself, no film and no mirror. Between, a share of each. Wet grass is
 then darker and matte beside a shining track (`tests/test_porosity.ae`).
 The scene file keeps `porosity`. The screen's reflection on the wet road
-(`engine.set_ssr`) still mirrors every pixel at the road's height; it
-following the surface's film is #1376's second part.
+(`engine.set_ssr`) follows it too (#1453): an opaque surface leaves in the
+frame's alpha how much of a film it would hold, one less its porosity,
+where it faces up, and that is how much of the reflection it takes. A
+verge or a gravel bed level with the road mirrors nothing, nor does the
+foot of a wall, and the pass skips their pixels. Smoke or glass drawn over
+a road leaves the road's (`tests/test_ssr.ae`).
+
+![Boards behind wet grass and a wet road: both mirrored them, now the road alone](images/wet-porous-reflection.png)
 
 ### The camera
 

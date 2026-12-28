@@ -115,8 +115,10 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
     constant float& road_height = ae_params.road_height;
     constant float& surface_roughness = ae_params.surface_roughness;
     constant float4x4& view_projection = ae_params.view_projection;
-    float3 scene = screen.sample(ae_smp_screen, uv).rgb;
-    if (strength <= 0.0) {
+    float4 drawn = screen.sample(ae_smp_screen, uv);
+    float3 scene = drawn.rgb;
+    float holds = drawn.w;
+    if (strength <= 0.0 || holds <= 0.002) {
         ae_out.FragColor = float4(scene, 1.0);
         return ae_out;
     }
@@ -146,7 +148,7 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
         pool = ae3d_shaders_ssr_puddle(float2(p.x, p.z));
     }
     float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
-    float wet = mix(0.6, 1.0, pool) * road;
+    float wet = mix(0.6, 1.0, pool) * road * min(holds, 1.0);
     float rough = surface_roughness;
     if (surface_roughness < 0.0) {
         rough = mix(0.35, 0.02, pool);
