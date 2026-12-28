@@ -585,6 +585,8 @@ died_on() {   # died_on <status>
 # failed (test_motion_cost on #727).
 suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
+    # A frame whose fence never came is why every check of its picture failed.
+    printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
     printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
 }
@@ -1771,8 +1773,8 @@ else
         reporting=0
 
         # The same on Vulkan (ae3d.vkpass), into the toolkit's own panel or,
-        # where it has none (GTK), a picture on a canvas; and on a Mac on Metal
-        # (ae3d.mtlpass).
+        # where it has none (GTK), images it is handed, shared or copied; and
+        # on a Mac on Metal (ae3d.mtlpass).
         for view in shader_view_vulkan shader_view_metal; do
             if [ "$view" = shader_view_metal ] && [ "$(uname -s)" != "Darwin" ]; then continue; fi
             if ! ./editor/build_editor.sh examples/ui/$view.ae $view >/tmp/ae3d_$view.log 2>&1 ||
