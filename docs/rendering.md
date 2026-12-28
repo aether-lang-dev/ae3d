@@ -3786,6 +3786,46 @@ that a shadow mesh a tenth of the copies' size shrinks their shadows to
 under a third and leaves the copies as they were drawn; `test_depth_proxy`
 holds the proxy.
 
+### Levels of detail for a moving thing of many parts
+
+```aether
+import ae3d.lodgroup
+
+g = lodgroup.new(body, whole)               // list of *Model: the car as made
+lodgroup.add_level(g, middle, 0.018)        // surfaces up to 18 mm off
+lodgroup.add_level(g, far, 0.072)
+```
+
+`ae3d.lodgroup` (#1542) switches a set of plain models that move as one, a
+car of 36 parts or a crane, between levels. Each level is a list of models
+already in the scene and under `body`'s transform, with how far its surfaces
+are from the whole's in metres: a Hausdorff distance from the tool that made
+them, or what `core.model_simplified(m, most_error)` returns with the model it
+makes of `m`'s own mesh. Things of one kind share the meshes
+(`core.model_share_mesh`).
+
+A camera draws the coarsest level whose error is under a pixel of its frame,
+through its own lens: 18 mm is a pixel at 23.5 m on 1080 lines at 45 degrees,
+twice that through a zoom of two, and a mirror draws the level its own few
+lines ask for. `set_pixels` allows more or less, `set_level_distance` writes a
+distance instead, and `pin` holds a level. A level is given back 10 percent
+nearer than it was taken.
+
+A change is dithered over 0.25 s (`set_fade`), each level drawn at the pixels
+the other leaves, and few things begin one in the same frame. A cut of the
+camera, a thing out of view and a camera's first frame take the right level
+at once. A level comes in with the thing's own motion, so nothing smears at
+speed. A part that is in the lists of both levels stays whole.
+
+One level casts, in the shadow maps and to the rays: the one the window's
+camera shows, or what `set_shadow_level(g, shown, caster)` says. With ray
+shadows keep the caster within a pixel of what is shown. A level drawn by lit
+hooks, an impostor, casts through the level before it, and OpenGL, which draws
+no lit hooks, keeps to that level.
+
+Free the group (`lodgroup.free_of`) before its models. `tests/test_lodgroup.ae`
+holds the choice, the fade, the cut, the caster and the motion.
+
 ### A time target for animated ray geometry
 
 ```aether

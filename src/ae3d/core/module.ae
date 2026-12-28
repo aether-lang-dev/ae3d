@@ -90,7 +90,8 @@ exports (
     offer_preloaded_image, drop_preloaded_image,
     instances_clusterable, instances_cluster, refresh_instance_clusters, model_instances_changed, set_ranged_instance_uploads, ranged_instance_uploads, instance_upload_bytes, instance_upload_reset, instance_upload_add, instance_dirty_whole, instance_dirty_moved, instance_dirty_count, instance_dirty_lo, instance_dirty_hi, instance_dirty_clear, INSTANCE_RANGES, instance_runs, instance_runs_by, RUN_LIMIT, pick_copy_of_place,
     instance_runs_of, run_first, run_count,
-    InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated, model_add_instance_lod_simplified, model_instance_lod_error,
+    InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated, model_add_instance_lod_simplified, model_instance_lod_error, model_simplified,
+    model_drawn, model_casting, model_solid_now, model_fade_now, model_fade_turn, set_lod_release, LOD_CUT, LOD_CUT_SPEED,
     model_add_instance_lod_model, model_hide_instances_past, model_add_instance_stand_in, model_set_instance_lod_fade, model_instance_lod_fade,
     instance_lod_caster, instance_lod_drawn, instance_lod_fades, instance_lod_fade_at, instance_lod_fade_run, set_instance_lod_camera, set_instance_lod_hooks,
     LOD_FADING, LOD_CAMERAS, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
@@ -894,6 +895,16 @@ struct Model {
     instances_sent: int            // the copies a renderer last sent whole (OpenGL's buffers' count)
     visible: bool
     casts_shadow: bool
+    // Its part in a group of levels (ae3d.lodgroup), null for none, and what
+    // the group says of it for the camera being drawn: another level is
+    // shown, so it is not drawn, or it is on its way in or out (`lod_fade`,
+    // as `fade`, the grain turned by `lod_turn`); and whether another
+    // level casts the group's shadows.
+    lod_group: ptr
+    lod_hidden: bool
+    lod_quiet: bool
+    lod_fade: float
+    lod_turn: float
     // Whether a renderer holds its materials (Material.renderer_users): from
     // the add that drew it to the remove that let it go.
     materials_held: bool
@@ -1039,6 +1050,7 @@ struct Model {
     drawn_model_matrix: Mat4
     prev_model_matrix: Mat4
     prev_model_valid: bool
+    drawn_in_frame: bool           // whether a renderer has drawn it since the last frame's end
     // A spin the motion vectors leave out (#1417): a unit axis in the
     // model's own frame, through its origin, about which its turning between
     // frames is not motion; zero for none. A wheel's, about its axle.
@@ -3111,6 +3123,11 @@ set_instance_lod_view(scale: float, frustum: @keep ptr) {
     g_instance_lod_frustum = frustum
 }
 
+// What takes a freed model out of its group of levels: ae3d.lodgroup's, set
+// when the first is made, as core does not import it.
+var g_lod_release: ptr = null
+set_lod_release(release: @keep ptr) { g_lod_release = release }
+
 // Which of the scene's cameras the levels are chosen for from here on (0 the
 // window's, a view's 1 to LOD_CAMERAS - 1), and the scene's clock in
 // seconds, which a change of level fades by (model_set_instance_lod_fade).
@@ -3434,6 +3451,7 @@ model_new() -> *Model {
 
 model_free(m: *Model) {
     if m == null { return }
+    if m.lod_group != null && g_lod_release != null { (g_lod_release as fn(ptr))(m as ptr) }
     pushers_forget(m)
     if m.parent != null { forget_parent(m) }
     if m.children > 0 { let_children_go(m) }
@@ -7091,6 +7109,34 @@ model_instance_lod_error(m: *Model, level: int) -> float {
 // 0, else decimated in cells of `cell_size`.
 add_level_made(m: *Model, cell_size: float, most_error: float, distance: float) -> int {
     if m == null || m.mesh == null || !level_fits(m, distance) { return 0 - 1 }
+    made, error = level_made(m, cell_size, most_error)
+    if made == null { return 0 - 1 }
+    level = add_level(m, made, distance)
+    instance_lod_at(m.instance_lods as *InstanceLods, level).error = error
+    return level
+}
+
+// A coarser model of `m`'s own mesh, for a level of a moving one
+// (ae3d.lodgroup): simplified to within `most_error` metres, in the model's
+// own units, each material group on its own and drawn in its material, and
+// how far the surface it came to is from the model's. It is `m`'s child,
+// moving as it does, and the caller's to free, before `m`, whose materials
+// it draws in. Null, and 0, where the mesh cannot be simplified.
+model_simplified(m: *Model, most_error: float) -> (*Model, float) {
+    if m == null || m.mesh == null || most_error <= 0.0 { return null as *Model, 0.0 }
+    made, error = level_made(m, 0.0, most_error)
+    if made == null { return null as *Model, 0.0 }
+    if model_group_count(m) == 0 { made.material = m.material }
+    made.casts_shadow = m.casts_shadow
+    made.shader = m.shader
+    if !model_set_parent(made, m) {
+        model_free(made)
+        return null as *Model, 0.0
+    }
+    return made, error
+}
+
+level_made(m: *Model, cell_size: float, most_error: float) -> (*Model, float) {
     groups = model_group_count(m)
     firsts = (calloc(groups + 1, 4) as int[])[0..groups + 1]
     counts = (calloc(groups + 1, 4) as int[])[0..groups + 1]
@@ -7108,7 +7154,7 @@ add_level_made(m: *Model, cell_size: float, most_error: float, distance: float) 
     } else {
         coarse = geometry.mesh_decimate_runs(m.mesh, cell_size, firsts, counts, groups)
     }
-    level = 0 - 1
+    made = null as *Model
     if coarse != null && geometry.mesh_index_count(coarse) >= 3 {
         made = model_new()
         model_set_mesh(made, coarse)
@@ -7117,14 +7163,12 @@ add_level_made(m: *Model, cell_size: float, most_error: float, distance: float) 
             if counts[g] > 0 { model_add_group(made, model_group(m, g).material, firsts[g], counts[g]) }
             g = g + 1
         }
-        level = add_level(m, made, distance)
-        instance_lod_at(m.instance_lods as *InstanceLods, level).error = error
     } else if coarse != null {
         geometry.mesh_destroy(coarse)
     }
     free(firsts as ptr)
     free(counts as ptr)
-    return level
+    return made, error
 }
 
 // A run of level `level`'s mesh drawn in the material of the model's group
@@ -7475,15 +7519,19 @@ shadow_level_mesh(m: *Model, level: int) -> ptr {
 // The frame is drawn: the matrix the model was drawn with becomes last
 // frame's, for the next frame's motion vectors. The renderer calls it for
 // every model at its frame's end.
+// One no camera drew has none: it may be drawn next a second or a lap from
+// where it was last, and never drawn at all it had a matrix of zeros.
 model_frame_done(m: *Model) {
-    m.prev_model_matrix = m.drawn_model_matrix
-    m.prev_model_valid = true
+    if m.drawn_in_frame { m.prev_model_matrix = m.drawn_model_matrix }
+    m.prev_model_valid = m.drawn_in_frame
+    m.drawn_in_frame = false
 }
 
 // The matrix to send as last frame's for this model, given the one being
 // sent now: the one it was drawn with before, or this one when it never was.
 model_prev_matrix(m: *Model, sent: Mat4) -> Mat4 {
     m.drawn_model_matrix = sent
+    m.drawn_in_frame = true
     if !m.prev_model_valid { return sent }
     if v3_len_sq(m.still_spin_axis) == 0.0 { return m.prev_model_matrix }
     return without_spin(m.prev_model_matrix, sent, m.still_spin_axis)
@@ -8823,7 +8871,32 @@ model_marked(m: *Model) -> bool {
 // (#545), a fade or a section (#1115): its draw writes them, so it draws on
 // its own and not merged with others, and drops pixels a pass with no pixel
 // shader would keep.
-model_cut(m: *Model) -> bool { return m.clip_on || m.fade > 0.0 || m.section_on }
+model_cut(m: *Model) -> bool { return m.clip_on || m.fade > 0.0 || m.lod_fade > 0.0 || m.section_on }
+
+// Whether the camera being drawn draws the model at all: shown, and of the
+// levels it is one of (ae3d.lodgroup) the one that camera takes.
+model_drawn(m: *Model) -> bool { return m.visible && !m.lod_hidden }
+
+// Whether it casts a shadow this frame: shown, a caster, and of the levels it
+// is one of the one that casts. What the rays hold goes by it too.
+model_casting(m: *Model) -> bool { return m.visible && m.casts_shadow && !m.lod_quiet }
+
+// Whether what the rays meet is this one of its levels.
+model_solid_now(m: *Model) -> bool { return m.visible && !m.lod_quiet }
+
+// How much of the model's pixels are left out, and how far its grain is
+// turned: its own fade (model_set_fade), or its level's on the way in or out.
+model_fade_now(m: *Model) -> float {
+    if m.fade > 0.0 { return m.fade }
+    return m.lod_fade
+}
+
+model_fade_turn(m: *Model, turn: float) -> float {
+    if m.fade > 0.0 || m.lod_fade <= 0.0 { return turn }
+    t = turn + m.lod_turn
+    if t < 0.0 { t = t + 1.0 }
+    return t
+}
 
 // Whether the model's surfaces of `material` have their back faces culled:
 // a sectioned model's are its cap (#1115).
