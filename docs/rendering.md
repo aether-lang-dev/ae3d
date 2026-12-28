@@ -3054,6 +3054,8 @@ the key light down before it reaches the ground, the water, the fog and the
 probes, and the shadows it casts go with it. A program sets the sun of a clear
 sky and does not dim it for cloud: doing both dims it twice.
 
+![The same hill under four, six and eight eighths of cloud](images/cloud-eighths.png)
+
 | Sky under cloud | Sun's light left between the clouds' shadows | On the ground, their shadows counted |
 |---|---|---|
 | none | 1 | 1 |
