@@ -22,6 +22,10 @@ float ae3d_shaders_taa_shown(vec3 c, float exposure) {
     return ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(c, exposure)).x;
 }
 
+float ae3d_shaders_taa_change(float a, float b) {
+    return abs(a - b) / max(a, max(b, 0.0001));
+}
+
 vec3 ae3d_shaders_taa_clip_toward(vec3 p, vec3 low, vec3 high) {
     vec3 middle = (low + high) * 0.5;
     vec3 half_ = max((high - low) * 0.5, vec3(0.00001, 0.00001, 0.00001));
@@ -86,8 +90,10 @@ void main() {
     float up_right = 0.0;
     float down_left = 0.0;
     float down_right = 0.0;
-    float beside = 0.0;
-    float over = 0.0;
+    float left = 0.0;
+    float right = 0.0;
+    float up = 0.0;
+    float down = 0.0;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
@@ -98,11 +104,17 @@ void main() {
                 high = max(high, c);
                 sum = sum + c;
                 squares = squares + c * c;
-                if (y == 0.0) {
-                    beside = beside + c.x * 0.5;
+                if (y == 0.0 && x < 0.0) {
+                    left = c.x;
                 }
-                if (x == 0.0) {
-                    over = over + c.x * 0.5;
+                if (y == 0.0 && x > 0.0) {
+                    right = c.x;
+                }
+                if (x == 0.0 && y < 0.0) {
+                    up = c.x;
+                }
+                if (x == 0.0 && y > 0.0) {
+                    down = c.x;
                 }
                 if (abs(c.x - now.x) <= 0.05 * max(c.x, now.x)) {
                     if (x <= 0.0 && y <= 0.0) {
@@ -131,12 +143,19 @@ void main() {
     vec3 sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
     float previous_y = past.x;
     float travel = length((prev_uv - uv) * screen_size);
-    float still = clamp(1.0 - travel / 0.5, 0.0, 1.0);
-    float kept = max(min(texture(history, t12).w - 0.0625, still), 0.0);
+    float still = clamp(1.0 - travel / 4.0, 0.0, 1.0);
+    vec2 texel = floor(at) + vec2(0.5, 0.5);
+    float left_of = texture(history, texel * px).w;
+    float frames = floor(left_of / 128.0);
+    float speed_was = (left_of - frames * 128.0) * 4.0 / 128.0;
+    float kept = max(min(frames - 1.0, floor(still * 15.0)), 0.0);
+    if (abs(speed_was - travel) > 0.0667) {
+        kept = 0.0;
+    }
     if (kept > 0.0) {
-        float beside_was = (ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(px.x, 0.0)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(px.x, 0.0)).rgb, exposure)) * 0.5;
-        float over_was = (ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(0.0, px.y)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(0.0, px.y)).rgb, exposure)) * 0.5;
-        if (min(abs(beside_was - beside) / max(beside_was, max(beside, 0.0001)), abs(over_was - over) / max(over_was, max(over, 0.0001))) > 0.5) {
+        float beside = ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(px.x, 0.0)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(px.x, 0.0)).rgb, exposure);
+        float over = ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(0.0, px.y)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(0.0, px.y)).rgb, exposure);
+        if (min(ae3d_shaders_taa_change(beside, left + right), ae3d_shaders_taa_change(over, up + down)) > 0.5) {
             kept = 0.0;
         }
     }
@@ -150,9 +169,10 @@ void main() {
         past = ae3d_shaders_taa_clip_toward(past, low, high);
     }
     if (found) {
-        kept = still;
+        kept = floor(still * 15.0);
     }
     float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
     float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0) * share;
-    FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), kept);
+    float speed = floor(min(travel / 4.0, 1.0) * (128.0 - 1.0) + 0.5);
+    FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), kept * 128.0 + speed);
 }
