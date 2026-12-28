@@ -830,11 +830,13 @@ The reflections take the probes too (#1372). Without them a glossy surface
 reflects the open sky wherever it stands: screen and baked occlusion cannot
 see a roof metres up, so a grandstand's steel underside, a garaged car or a
 shutter shone as pale as the sky. The same probes, weighed the same way,
-are read about the reflection and straight up, and the sky is reflected as
-far as they see it: the larger of the two over the open sky's irradiance
-the same ways. Straight up, a roof's underside; about the reflection, a
-garage's walls; and the floor, which the sky's map has as sky, is never
-over a point, so a surface in the open keeps its sky whole. Frostbite's
+are read about the reflection and straight up (its luminance alone, which
+every texel of a probe carries in its alpha, so it is no reading of its own),
+and the sky is reflected as far as they see it: the larger of the two over
+the open sky's irradiance the same ways. Straight up, a roof's underside;
+about the reflection, a garage's walls; and the floor, which the sky's map has
+as sky, is never over a point, so a surface in the open keeps its sky whole.
+Frostbite's
 specular occlusion by roughness (Lagarde and de Rousiers, "Moving
 Frostbite to Physically Based Rendering", 2014, section 4.10) turns that
 into how much of the sky a lobe keeps, a mirror losing it where its ray
@@ -1431,12 +1433,15 @@ holds the folded frame to the same half-lit edge as four rays
 
 Occlusion by ray: `engine.set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
 with the rays and the occlusion (`engine.set_ssao`) both on. The scene
-shader traces four cosine-weighted rays into the hemisphere over every
-lit pixel, each stopped at the occlusion's reach, on the same turned
+shader traces four cosine-weighted rays into the hemisphere for every
+four pixels, each stopped at the occlusion's reach, on the same turned
 spiral as the sun's taps, and darkens the sky's light by the share that
-hit -- the share
+hit. The four pixels are those the device draws together, two by two and of
+one triangle: each traces one of the four rays and takes the mean of all
+(`quad_mean`, after Penner, GPU Pro 2, 2011), where four a pixel cost three
+times as much (#1931). It is the share
 of the sky the point does not see, from the scene itself, with no screen
-edge or hidden surface for a depth-based estimate to miss -- and the
+edge or hidden surface for a depth-based estimate to miss, and the
 screen-space pass is not drawn. The rays start a hand's breadth out,
 since a crowd figure is drawn from its near mesh and traced against its
 far one, a few centimetres apart, and a ray from the skin found the
@@ -1830,9 +1835,10 @@ import ae3d.lens
 
 l = lens.visor(e)                 // or lens.windscreen(e), lens.new(e, metres_across)
 lens.set_rain(l, 10.0)            // millimetres an hour; 200 behind another car's wheels
-lens.set_dust(l, 0.02)            // dirt a kilometre
+lens.set_dust(l, 0.01)            // dirt a kilometre
+lens.set_insects(l, 0.3)          // one in some three kilometres; 0, as it comes, none
 lens.splash(l, 0.5, 0.6, 0.02, 40, 0.002)    // a puddle: about there, 40 drops
-lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, a fly
+lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, rubber
 lens.wipe(l, 0.0, 0.5, 1.0, 0.42, 0.7)       // a glove, a blade, across a band
 lens.clear(l)                     // a tear-off
 ```
@@ -1842,10 +1848,30 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves a wet line, takes in what it meets and washes the dirt under it. The
-wind is the camera's own speed against the world's; `set_air` states another.
-The 255 largest are held one by one and stepped on the CPU; the finest are
-laid by the shader from how wet the glass is there.
+leaves beads and a wet line, takes in what it meets and washes the dirt under
+it. The wind is the camera's own speed against the world's; `set_air` states
+another, and `set_gusts` how far it strays, which is what sets off the drops
+that hang on the edge of letting go.
+
+**No drop is laid by a pattern** (#1946). Up to 4096 are held, each where it
+fell, stepped on the CPU and found by the shader in a grid; only what is too
+fine to be told apart is a veil by how wet the glass is there. Each has an
+outline of its own, since glass holds a drop's edge where it first met it.
+
+**What hangs leans.** Weight and wind pull a drop's top over its foot, steep
+ahead and flat behind, and draw it out by as much as they are of what its edge
+can hold. The air is stopped at the glass itself, so a small drop sits in slow
+air and feels the wind late (Hiemenz's flow, whose layer thins with speed): on
+a visor the drops hang straight down at rest, fan out from its middle at 120
+km/h, and at 250 stream to its edges. In a corner they are thrown aside with
+the driver. It goes over as its edge creeps on the glass, a small drop in a
+tenth of a second and one of two millimetres in most of one, so a corner is
+seen to take them one after another. `drop_lean_x` and `drop_lean_y` read it.
+
+**What runs is a streak.** At 250 km/h a drop crosses a visor at up to two
+metres a second, a third of the glass in one frame at 60 a second. It is drawn
+along all of the way it went since the last frame, as thinly as it was there for
+less of the time, so its streaks join from frame to frame at any frame rate.
 
 **Each drop shows the scene small and upside down**, by the angle a cap of
 water bends a ray at each point of it, read from the frame made a quarter and a
@@ -1854,18 +1880,24 @@ light no longer gets through. `set_focus` is how far out of focus it is, the
 dirt with its water: on a visor, a hand's width from the eye, a crumb is a
 soft faint disc and the dust has no grain (#1920). Dirt
 hides the picture by its grain and, turned to a low sun, glares. The dust of
-the way lands as a film and as crumbs on it, most of them small, each smeared
-along the air.
+the way lands as a film and as crumbs on it, under a millimetre and most of
+them small, each smeared along the air. Insects are counted by the kilometre
+and come one at a time, half to one and a half times their mean way apart: a
+speck where one struck, one to four thin smears drawn out along the air and a
+few flecks beyond, each its own; `add_insect` puts one at a place. Water on the
+glass loosens dirt and takes it off within a minute or two, a wipe at once.
 
 It is on the window's camera alone, and fixed to it: a driver who turns his
 head turns the visor, but a windscreen would stay with the car. A clean lens
-is not drawn; one in rain adds 0.04 ms at 1920x1080 and 0.05 at 2560x1440 on an
-RTX 4070 Ti, one thick with dirt against the sun 0.05 and 0.07. On the CPU its
-water steps in 0.015 ms a frame in rain and 0.022 in another car's spray.
+is not drawn; one in rain adds 0.07 ms at 1920x1080 and 0.10 at 2560x1440 on an
+RTX 4070 Ti, one with half a film of dirt in heavy rain 0.085 and 0.13. On the
+CPU its water steps in 0.05 ms a frame in rain at 60 m/s and 0.12 in another
+car's spray.
 `tests/test_lens.ae` holds the numbers; `AE3D_CAR=formula AE3D_HELMET=1
 AE3D_RAIN=10 ./build/race_track` is one to look through.
 
 ![Rain on a visor at 114 km/h](images/visor-rain.png)
+![The same drops at rest, at 60, 120 and 250 km/h](images/visor-speeds.png)
 ![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
 
 ### Tone mapping
@@ -3118,7 +3150,9 @@ How each surface takes the water is its porosity (#1376;
 default: asphalt's binder, paint, metal, glass), the water films it over:
 darker by a third, smoothed toward a roughness of 0.05, and a mirror at a
 grazing look. Porous (1: grass, soil, gravel, dry concrete), it takes the
-water in: the albedo darkened toward a fifth, the roughness eased to 0.6
+water in: about half as light where it is dark and hardly less where it is
+light, by what the water in it turns back into it (Angstrom, 1925; Lekner and
+Dorf, 1988: sand measured at 0.18 dry is 0.09 wet), the roughness eased to 0.6
 of itself, no film and no mirror. Between, a share of each. Wet grass is
 then darker and matte beside a shining track (`tests/test_porosity.ae`).
 The scene file keeps `porosity`. The screen's reflection on the wet road

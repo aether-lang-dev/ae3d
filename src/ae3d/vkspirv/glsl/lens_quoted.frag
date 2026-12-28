@@ -1,52 +1,35 @@
 #version 450
 // lens: written by ae3d.gpu from its quote.
 
-struct LensDrops {
-    vec4 at[255];
-    vec4 way[255];
-    vec4 cells[240];
-};
 layout(std140, set = 0, binding = 0) uniform Params {
-    vec4 pane;
-    LensDrops drops;
+    vec2 pane;
     vec4 look;
     vec4 dust;
     vec3 sun_light;
     vec3 sun;
 };
-layout(set = 0, binding = 1) uniform sampler2D marks;
-layout(set = 0, binding = 2) uniform sampler2D near;
+layout(set = 0, binding = 1) uniform sampler2D drops;
+layout(set = 0, binding = 2) uniform sampler2D marks;
 layout(set = 0, binding = 3) uniform sampler2D far;
-layout(set = 0, binding = 4) uniform sampler2D depth;
+layout(set = 0, binding = 4) uniform sampler2D near;
+layout(set = 0, binding = 5) uniform sampler2D depth;
 
-struct Bead {
-    vec2 out_;
-    float radius;
-};
+vec4 ae3d_shaders_pane_drop_word(sampler2D drops, float at) {
+    return texelFetch(drops, ivec2(vec2(mod(at, 256.0) + 0.5, floor(at / 256.0) + 0.5)), 0);
+}
+
+float ae3d_shaders_pane_word(float low, float high) {
+    return floor(low * 255.0 + 0.5) + 256.0 * floor(high * 255.0 + 0.5);
+}
+
+float ae3d_shaders_pane_drop_bend(float lean) {
+    return lean * (0.36 + 0.2 * lean * lean);
+}
 
 float ae3d_shaders_composite_haze_hash(vec2 p) {
     vec3 a = fract(vec3(p.x, p.y, p.x) * 0.1031);
     vec3 b = a + vec3(dot(a, a.yzx + vec3(33.33)));
     return fract((b.x + b.y) * b.z);
-}
-
-Bead ae3d_shaders_pane_bead_at(sampler2D marks, vec2 p, float cell, float wide, float salt) {
-    vec2 id = floor(p / cell);
-    float a = ae3d_shaders_composite_haze_hash(id + vec2(salt));
-    float b = ae3d_shaders_composite_haze_hash(id + vec2(salt + 31.7));
-    float c = ae3d_shaders_composite_haze_hash(id + vec2(salt + 73.1));
-    vec2 centre = (id + vec2(0.5) + vec2(a - 0.5, b - 0.5) * 0.35) * cell;
-    float water = texture(marks, vec2(centre.x / wide, centre.y)).x;
-    float radius = cell * 0.4 * sqrt(clamp((water - c) * 3.0, 0.0, 1.0)) * (0.55 + 0.45 * a);
-    vec2 rel = p - centre;
-    if (radius <= 0.0 || dot(rel, rel) >= radius * radius) {
-        return Bead(vec2(0.0, 0.0), 0.0);
-    }
-    return Bead(rel / radius, radius);
-}
-
-float ae3d_shaders_pane_drop_bend(float lean) {
-    return lean * (0.36 + 0.2 * lean * lean);
 }
 
 vec2 ae3d_shaders_pane_grit(vec2 p) {
@@ -107,46 +90,63 @@ void main() {
     vec2 p = vec2(uv.x * pane.x, uv.y);
     vec2 out_ = vec2(0.0, 0.0);
     float radius = 0.0;
-    float steep = 0.8;
+    float steep = 0.87;
+    float share = 1.0;
     float top = 0.0;
-    float cx = min(floor(uv.x * 40.0), 39.0);
-    float cy = min(floor(uv.y * 24.0), 23.0);
-    float cell = cy * 40.0 + cx;
-    float held = drops.cells[int(floor(cell * 0.25))][int(mod(cell, 4.0))];
-    int k = 0;
-    while (k < 3) {
-        k = k + 1;
-        float one = mod(held, 256.0);
+    float cell = 12288.0 + 4.0 * (min(floor(uv.y * 54.0), 53.0) * 96.0 + min(floor(uv.x * 96.0), 95.0));
+    vec4 two = vec4(0.0);
+    float k = 0.0;
+    while (k < 8.0) {
+        float one = 0.0;
+        if (mod(k, 2.0) < 0.5) {
+            two = ae3d_shaders_pane_drop_word(drops, cell + k * 0.5);
+            one = ae3d_shaders_pane_word(two.x, two.y);
+        } else {
+            one = ae3d_shaders_pane_word(two.z, two.w);
+        }
         if (one < 0.5) {
             break;
         }
-        held = floor(held / 256.0);
-        vec4 d = drops.at[int(one) - 1];
-        vec4 w = drops.way[int(one) - 1];
-        vec2 rel = p - d.xy;
-        float along = (rel.x * w.x + rel.y * w.y) / d.w;
-        float beside = (rel.y * w.x - rel.x * w.y) / (d.z * (1.0 + 0.35 * along * (1.0 - d.z / d.w)));
-        float r2 = along * along + beside * beside;
-        if (r2 < 1.0 && (1.0 - r2) * d.z > top) {
-            top = (1.0 - r2) * d.z;
-            out_ = vec2(along * w.x - beside * w.y, along * w.y + beside * w.x);
-            radius = d.z;
-            steep = w.z;
+        k = k + 1.0;
+        float from = (one - 1.0) * 3.0;
+        vec4 place = ae3d_shaders_pane_drop_word(drops, from);
+        vec4 size = ae3d_shaders_pane_drop_word(drops, from + 1.0);
+        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.5 / 65535.0);
+        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.5 / 65535.0);
+        vec2 rel = p - vec2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * pane.x, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
+        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
+            continue;
+        }
+        vec4 way = ae3d_shaders_pane_drop_word(drops, from + 2.0);
+        float heading = ae3d_shaders_pane_word(way.x, way.y) * (6.2831853 / 65536.0);
+        float wx = cos(heading);
+        float wy = sin(heading);
+        float along = (rel.x * wx + rel.y * wy) / reach;
+        float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
+        float round2 = max(along * along + beside * beside, 0.000001);
+        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
+        float told = floor(way.z * 255.0 + 0.5);
+        bool running = told > 127.5;
+        float stays = running ? (told - 128.0) / 127.0 : 1.0;
+        float uneven = 1.0 + 0.26 * lobes * stays;
+        float r2 = round2 * uneven;
+        if (r2 < 1.0 && (1.0 - r2) * broad * stays > top) {
+            top = (1.0 - r2) * broad * stays;
+            out_ = vec2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
+            radius = broad;
+            share = stays;
+            float leans = running ? 1.0 : told / 127.0;
+            steep = 0.87 + 0.1 * leans * along;
         }
     }
     vec4 mark = texture(marks, uv);
-    if (radius <= 0.0 && mark.x > 0.0) {
-        Bead big = ae3d_shaders_pane_bead_at(marks, p, pane.z, pane.x, 3.0);
-        out_ = big.out_;
-        radius = big.radius;
-        if (radius <= 0.0) {
-            Bead small = ae3d_shaders_pane_bead_at(marks, p, pane.w, pane.x, 11.0);
-            out_ = small.out_;
-            radius = small.radius;
-        }
-    }
     vec3 light = vec3(0.0, 0.0, 0.0);
     float kept = 1.0;
+    if (mark.x > 0.0) {
+        float veil = mark.x * 0.3;
+        light = texture(far, uv).rgb * veil;
+        kept = 1.0 - veil;
+    }
     if (radius > 0.0) {
         float r = length(out_);
         float lean = r * steep;
@@ -157,14 +157,15 @@ void main() {
         vec3 behind = mix(texture(near, seen).rgb, texture(far, seen).rgb, down);
         float facing = sqrt(max(1.0 - lean * lean, 0.0));
         float through = 0.98 * (1.0 - pow(1.0 - facing, 5.0));
-        float cover = 1.0 - smoothstep(max(1.0 - (1.5 * pane.y + dust.w) / radius, 0.0), 1.0, r);
-        light = behind * (through * cover);
-        kept = 1.0 - cover;
+        float cover = share * (1.0 - smoothstep(max(1.0 - (1.5 * pane.y + dust.w) / radius, 0.0), 1.0, r));
+        light = light * (1.0 - cover) + behind * (through * cover);
+        kept = kept * (1.0 - cover);
     }
     if (mark.y > 0.0) {
-        vec2 coarse = ae3d_shaders_pane_grit(vec2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + vec2(3.7, 11.1));
-        vec2 fine = ae3d_shaders_pane_grit(vec2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + vec2(27.3, 8.9));
-        vec2 patch_ = ae3d_shaders_pane_grit(vec2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + vec2(5.3, 2.1));
+        float own = floor(mark.z * 255.0 + 0.5);
+        vec2 coarse = ae3d_shaders_pane_grit(vec2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + vec2(3.7 + own * 5.31, 11.1 + own * 3.17));
+        vec2 fine = ae3d_shaders_pane_grit(vec2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + vec2(27.3 + own * 2.73, 8.9 + own * 7.19));
+        vec2 patch_ = ae3d_shaders_pane_grit(vec2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + vec2(5.3 + own * 4.57, 2.1 + own * 6.83));
         float seen_coarse = exp(-(dust.w * dust.w * 4900.0));
         float seen_fine = exp(-(dust.w * dust.w * 36100.0));
         float seen_patch = exp(-(dust.w * dust.w * 49.0));
