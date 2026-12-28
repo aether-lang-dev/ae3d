@@ -2650,7 +2650,9 @@ blocks off.
 
 A CPU emitter moves its particles in the fixed step and writes them to its
 model once a frame, after the last of them (#1962), so a frame that holds three
-steps writes once. `particles.writes(em)` counts it.
+steps writes once, a burst thrown in a step among them. The particles are where
+a write after every step leaves them, to the bit. An emitter with none alive
+writes nothing. `particles.writes(em)` counts it.
 
 A mesh instance has an opacity of its own too (#1390):
 `core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
