@@ -103,6 +103,16 @@ static float4 ae3d_shaders_pane_smooth_read(texture2d<float> tex, sampler ae_smp
     return (tex.sample(ae_smp_tex, near) * low.x + tex.sample(ae_smp_tex, float2(past.x, near.y)) * high.x) * low.y + (tex.sample(ae_smp_tex, float2(near.x, past.y)) * low.x + tex.sample(ae_smp_tex, past) * high.x) * high.y;
 }
 
+static float ae3d_shaders_pane_ramp(float x, float apart) {
+    if (x >= apart) {
+        return x;
+    }
+    if (x <= -apart) {
+        return 0.0;
+    }
+    return (x + apart) * (x + apart) / (4.0 * apart);
+}
+
 static bool ae3d_shaders_depth_camera_sky(float d) {
     if ((0.0) == 0.0) {
         return d <= 0.0;
@@ -186,9 +196,14 @@ fragment ae_lens_frag_out ae_lens_fragment(
         float2 coarse = ae3d_shaders_pane_grit(float2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + float2(3.7, 11.1));
         float2 fine = ae3d_shaders_pane_grit(float2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + float2(27.3, 8.9));
         float2 patch_ = ae3d_shaders_pane_grit(float2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + float2(5.3, 2.1));
-        float2 ragged = (coarse - float2(0.5)) * 0.016 + (fine - float2(0.5)) * 0.004;
+        float seen_coarse = exp(-(dust.w * dust.w * 4900.0));
+        float seen_fine = exp(-(dust.w * dust.w * 36100.0));
+        float seen_patch = exp(-(dust.w * dust.w * 49.0));
+        float2 ragged = (coarse - float2(0.5)) * (0.016 * seen_coarse) + (fine - float2(0.5)) * (0.004 * seen_fine);
         float held_dirt = ae3d_shaders_pane_smooth_read(marks, ae_smp_marks, uv + float2(ragged.x / pane.x, ragged.y)).y;
-        float thick = clamp(held_dirt * 0.35 + 0.65 * clamp(2.0 * held_dirt - 1.0 + coarse.x * 0.35 + fine.x * 0.25 + patch_.x * 0.4, 0.0, 1.0), 0.0, 1.0);
+        float grains = 2.0 * held_dirt - 0.5 + (coarse.x - 0.5) * (0.35 * seen_coarse) + (fine.x - 0.5) * (0.25 * seen_fine) + (patch_.x - 0.5) * (0.4 * seen_patch);
+        float lost = 0.175 * (1.0 - seen_coarse) + 0.125 * (1.0 - seen_fine) + 0.2 * (1.0 - seen_patch);
+        float thick = clamp(held_dirt * 0.35 + 0.65 * (ae3d_shaders_pane_ramp(grains, lost) - ae3d_shaders_pane_ramp(grains - 1.0, lost)), 0.0, 1.0);
         float3 scattered = ae3d_shaders_pane_smooth_read(far, ae_smp_far, uv).rgb * 0.3;
         if (sun_light.x + sun_light.y + sun_light.z > 0.0) {
             float2 at = float2(look.z, look.w);

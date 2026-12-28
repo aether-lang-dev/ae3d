@@ -45,7 +45,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   texture magnified at the feet does not have. `tests/test_tile_breakup.ae`:
   a repeating noise wall's frame matches itself a tile over at 0.94 and at
   0.01 broken up; varied, a white wall's spread is 0.076 against 0.002;
-  the detail layer takes a magnified wall's grain from 16.8 to 46.1.
+  the detail layer takes a magnified wall's grain from 16.8 to 46.1. A
+  layered ground's detail is its first layer's colour and normal (#1921,
+  `tests/test_ground_layers.ae`); textures read on the three planes have none.
   Hex offsets, ember cells and glitter facets use an integer cell
   hash ([PCG3D](https://jcgt.org/published/0009/03/02/)) so rounding a
   sine cannot relocate a grain between renderers. Glitter blends adjacent
@@ -253,7 +255,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   `engine.set_clouds(cover, speed)`, on either backend; they drift down the
   world's wind (`engine.set_wind`) at `speed` times their own pace.
 - **Weather.** `ae3d.weather` puts rain, snow, dust or a storm over any
-  scene with one call: `weather_set(w, STORM, 0.8)`. The particles are point
+  scene with one call: `weather_set(w, STORM, 0.8)`, or a sky that clouds
+  over and rains nothing (OVERCAST); and it changes while the scene runs
+  ([Weather that changes](#weather-that-changes-1933)). The particles are point
   instances -- a position, a scale, a colour and a phase each, the stream
   the sand's grains use -- stepped over the job pool in a box that rides ahead of the
   camera, so a hundred thousand drops cost a fraction of a millisecond
@@ -1431,7 +1435,9 @@ edge or hidden surface for a depth-based estimate to miss -- and the
 screen-space pass is not drawn. The rays start a hand's breadth out,
 since a crowd figure is drawn from its near mesh and traced against its
 far one, a few centimetres apart, and a ray from the skin found the
-proxy. A still frame shows the grain; under the temporal pass it folds
+proxy. A surface's own bake (its map's or its mesh's) and the rays measure
+the same thing, so the darker of the two counts, not their product (#1908).
+A still frame shows the grain; under the temporal pass it folds
 smooth. `tests/test_ray_occlusion` stands a wall on a plane under a sun
 from straight above: the ground at its foot goes darker by ray, the open
 ground and the wall's top do not, and off again the screen-space pass is
@@ -1839,7 +1845,9 @@ laid by the shader from how wet the glass is there.
 **Each drop shows the scene small and upside down**, by the angle a cap of
 water bends a ray at each point of it, read from the frame made a quarter and a
 sixteenth its size so a drop does not sparkle. Its rim is dark where the
-light no longer gets through. `set_focus` is how far out of focus it is. Dirt
+light no longer gets through. `set_focus` is how far out of focus it is, the
+dirt with its water: on a visor, a hand's width from the eye, a crumb is a
+soft faint disc and the dust has no grain (#1920). Dirt
 hides the picture by its grain and, turned to a low sun, glares. The dust of
 the way lands as a film and as crumbs on it, most of them small, each smeared
 along the air.
@@ -2966,14 +2974,83 @@ of 60 frames, M1 Pro, Vulkan:
 The bench measures Vulkan alone (#1129), and skips on a software
 rasteriser, whose timings describe nothing.
 
+### Weather that changes (#1933)
+
+```aether
+weather.turn(w, weather.OVERCAST, 1.0, 120.0)   // clouds over in two minutes
+weather.turn(w, weather.RAIN, 0.3, 60.0)        // then a light rain comes
+weather.turn(w, weather.STORM, 1.0, 90.0)       // and grows into a storm
+weather.turn(w, weather.CLEAR, 0.0, 60.0)       // the scene's own sky back
+```
+
+![A turn to hard rain in fifteen seconds: a second in, half way, and there](images/weather-turns.png)
+
+`weather_turn` goes from whatever the weather is now, a turn under way
+included, to a kind and an intensity over so many seconds: the clouds, the
+overcast, the fog, the sun and the rain ease from one to the other, and drops
+come and go one by one, spread through the box, with none of the others moved.
+Rain grows into a storm with its own drops; between rain, snow and dust, the
+one has stopped before the other begins. Under a quarter of its intensity a
+weather fades, to nothing at 0, so a program that has its own curve may call
+`weather_set(w, RAIN, x)` every frame instead. `weather_kind` and
+`weather_intensity` say where the turn is, `weather_presence` how much weather
+there is (the wind's sound follows it), `weather_turning` whether one is under
+way.
+
+In a minute from clear to hard rain and back the sun changes by 0.04 % of
+itself a frame at the most, the overcast by 0.0003 and the drops by 42 of
+100,000 (`tests/test_weather.ae`).
+
+The target may move. A new one is turned to from the pace things have, so a
+program that asks for a little more or less rain every frame has a weather that
+follows it with no jump, two thirds of the seconds given behind it:
+
+```aether
+weather.turn(w, weather.RAIN, forecast(hour), 3.0)    // every frame
+```
+
+Nothing is allocated, scattered or made again: only the drops that are new are
+placed. `weather_set` with a curve of the program's own costs as little, and so
+do `engine.set_clouds`, `engine.set_sky_overcast` and `engine.set_wetness` for a
+program that keeps its own sky (`weather_set_look(w, false)`). The sky's light
+is a march of the clouds all round, so it is taken again when the sky has moved
+by a 256th, a level of what is shown, and once it has stopped, not in each frame
+that moves it (`ae3d.skylight`, `tests/test_clouds.ae`).
+
+The ground follows at its own pace in a turn: it holds 0.8 mm of water, fills
+by the rate it rains, loses what runs off, and dries by 0.3 mm an hour once
+the rain has stopped. Hard rain covers it in some three minutes and it is wet
+for most of an hour after. `weather_set_ground(w, dries, times)` sets how fast
+it dries and how many times faster than life all of it goes;
+`weather_ground_film(w)` is the share under water now. `weather_set` puts the
+ground where that rain leaves it in the long run, at once.
+
+`weather_set_look(w, false)` keeps only what falls: the clouds, the overcast,
+the fog, the sun and the wet ground are the program's, for one that has a sky
+of its own and takes the rate, the film and the flashes from the weather
+(`weather_rain_rate`, `weather_ground_film`, `weather_flashing`).
+
+The clouds' history (#317) is kept while the cover changes by less than a
+hundredth a frame (`core.sky_clouds_cut`): dropped at every change, a sky
+clouding over was one march's grain from its first frame to its last
+(`tests/test_clouds.ae`).
+
 ### Rain on the surfaces
 
 `engine.set_wetness(e, amount)` is rain on the scene: every surface that
 faces up goes darker (its pores filled), smoother, and a mirror at a
 grazing angle, so the lamps smear down a wet road; walls, which water
-runs off, hardly change. The weather sets it with the rain and the storm
-and takes it back with the clear; set before `engine.run`, it is kept
-until the renderer is up.
+runs off, hardly change. `amount` is the share of a level surface under
+water (#1918), 0 to 1; a sloped one has that times the square of its normal's
+height. The weather sets it with the rain and the storm and takes it back
+with the clear; set before `engine.run`, it is kept until the renderer is up.
+
+The weather's rain is 25 mm an hour at full intensity and in proportion under
+it (`weather.rain_rate(w)`), a storm's 50, and the film follows the rate
+(`weather.film(rate)`): the share of a road's texture the water fills by
+Gallaway's fit (FHWA-RD-79-31, 1979), for 0.8 mm of texture 5 m down a 2 %
+slope. A third at 2.5 mm an hour, 93 % at 15, all of it from 17
+(`tests/test_weather.ae`).
 
 How each surface takes the water is its porosity (#1376;
 `core.model_set_porosity(m, p)`, `material_set_porosity`; S. Lagarde,

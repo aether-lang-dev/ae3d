@@ -658,6 +658,7 @@ struct HookSurface {
     float3 normal;
     float rough;
     float metal_;
+    float occlusion;
     float3 emissive;
     float alpha;
     float3 position;
@@ -962,7 +963,7 @@ static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
     }
 }
 
-static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_dir, float3 FragPos) {
+static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_dir, float3 FragPos, constant DrawMaterial& material) {
     float3 to_light = float3(0.0);
     float attenuation = 1.0;
     if (l.kind == 1) {
@@ -976,8 +977,9 @@ static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_d
             attenuation = attenuation * smoothstep(l.cos_outer, l.cos_inner, dot(-to_light, normalize(l.direction)));
         }
     }
-    float wrap = clamp((dot(n, to_light) + 0.4) / 1.4, 0.0, 1.0);
-    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35;
+    float facing = dot(n, to_light);
+    float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
+    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + max(-facing, 0.0) * material.diffuse_transmission.w;
     return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
 }
 
@@ -2019,25 +2021,6 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
     return 1.0;
 }
 
-static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float3 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xyz;
-    return abs(found.y - w) > 0.05 * w ? float2(0.0) : found.xz;
-}
-
-static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
-    if (eye.history == 0 || clip_prev.w <= 0.0) {
-        return 1.0;
-    }
-    float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return 1.0;
-    }
-    float2 half_ = float2(0.5) / float2(float(occlusion_map.get_width()), float(occlusion_map.get_height()));
-    float2 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
-    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
-}
-
 static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
     float3 surface = normalize(Normal);
     float3 origin = FragPos + surface * clamp(length(FragPos) * 0.000002, 0.004, 0.02);
@@ -2060,6 +2043,25 @@ static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structu
         }
     }
     return clamp(1.0 - world.ray_occlusion_strength * blocked / 4.0, 0.0, 1.0);
+}
+
+static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float3 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xyz;
+    return abs(found.y - w) > 0.05 * w ? float2(0.0) : found.xz;
+}
+
+static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+    if (eye.history == 0 || clip_prev.w <= 0.0) {
+        return 1.0;
+    }
+    float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return 1.0;
+    }
+    float2 half_ = float2(0.5) / float2(float(occlusion_map.get_width()), float(occlusion_map.get_height()));
+    float2 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
+    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
 static float3 ae3d_shaders_skyprobe_oct_decode(float2 p) {
@@ -2608,7 +2610,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                     continue;
                 }
             }
-            float3 blade_one = ae3d_shaders_lit_blade_light(world.lights[blade_gi], blade_n, blade_view, FragPos);
+            float3 blade_one = ae3d_shaders_lit_blade_light(world.lights[blade_gi], blade_n, blade_view, FragPos, material);
             blade_lo = blade_lo + (blade_gi == 0 ? blade_one * (blade_shaded * blade_sunlit) : blade_one);
         }
         if (grid.dims.w > 0.5) {
@@ -2622,7 +2624,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 if (blade_far2 >= blade_cl.reach * blade_cl.reach) {
                     continue;
                 }
-                float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
+                float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos, material) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
                 if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, float3(0.333)) > 0.002) {
                     blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
                 }
@@ -2693,7 +2695,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         discard_fragment();
     }
     float detail_weight = 0.0;
-    if (material.detail_scale > 0.0 && tri_on == 0 && material.layers == 0) {
+    if (material.detail_scale > 0.0 && tri_on == 0 && (material.layers == 0 || material.triplanar <= 0.0)) {
         float away = length(FragPos - eye.position);
         detail_weight = material.detail_strength * (1.0 - smoothstep(material.detail_fade * 0.5, material.detail_fade, away));
     }
@@ -2736,7 +2738,13 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             norm = normalize(gr.normal);
         } else {
             Frame gf = ae3d_shaders_lit_cotangent_frame(norm, FragPos, fragTexCoord);
-            norm = normalize((float3x3(gf.tangent, gf.bitangent, gf.normal) * gr.normal));
+            float3 bumps = gr.normal;
+            if (detail_weight > 0.0) {
+                float grain_at = material.layer_scale.x * material.detail_scale;
+                float3 bump = layer_maps.sample(ae_smp_layer_maps, (uv * grain_at), uint(rint(4.0)), gradient2d((uv_dx * grain_at), (uv_dy * grain_at))).xyz * 2.0 - float3(1.0);
+                bumps = float3(bumps.xy + bump.xy * (detail_weight * world.normal_strength * material.normal_strength), bumps.z);
+            }
+            norm = normalize((float3x3(gf.tangent, gf.bitangent, gf.normal) * bumps));
         }
         normal_variance = gr.variance;
     } else if (material.normal_map != 0) {
@@ -2802,8 +2810,16 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     float3 albedo4 = albedo3;
     if (detail_weight > 0.0) {
-        float3 fine = colour_map.sample(ae_smp_colour_map, (uv * material.detail_scale)).rgb;
-        float3 mean = max(colour_map.sample(ae_smp_colour_map, uv, level(16.0)).rgb, float3(0.02));
+        float3 fine = float3(1.0);
+        float3 mean = float3(1.0);
+        if (material.layers > 0) {
+            float fine_at = material.layer_scale.x * material.detail_scale;
+            fine = layer_maps.sample(ae_smp_layer_maps, (uv * fine_at), uint(rint(0.0)), gradient2d((uv_dx * fine_at), (uv_dy * fine_at))).rgb;
+            mean = max(layer_maps.sample(ae_smp_layer_maps, uv, uint(rint(0.0)), level(16.0)).rgb, float3(0.02));
+        } else {
+            fine = colour_map.sample(ae_smp_colour_map, (uv * material.detail_scale)).rgb;
+            mean = max(colour_map.sample(ae_smp_colour_map, uv, level(16.0)).rgb, float3(0.02));
+        }
         albedo4 = albedo3 * mix(float3(1.0), clamp(fine / mean, float3(0.0), float3(2.0)), detail_weight);
     }
     float3 albedo5 = albedo4;
@@ -2856,7 +2872,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         coat = 0.0;
         normal_variance = 0.0;
     }
-    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData});
+    float baked = mix(1.0, Occlusion, world.occlusion_strength);
+    if (material.occlusion_map != 0) {
+        baked = baked * (1.0 + material.occlusion_strength * (surface_map.sample(ae_smp_surface_map, uv).x - 1.0));
+    }
+    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, baked, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData});
     float own_alpha = tex_colour.w;
     float3 own_light = float3(0.0);
     if (inside == 0) {
@@ -2864,6 +2884,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         norm = own.normal;
         rough = own.rough;
         metal_ = own.metal_;
+        baked = own.occlusion;
         own_alpha = own.alpha;
         own_light = own.emissive;
     }
@@ -2913,8 +2934,8 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way, FragPos);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
-    float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
-    float wet = wet0 * wet0;
+    float level_ = clamp(norm.y, 0.0, 1.0);
+    float wet = world.wetness * level_ * level_;
     if (damage.on == 2) {
         wet = damaged.x;
     }
@@ -3017,15 +3038,10 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             lo = lo + lit * shade;
         }
     }
-    float baked_ao = 1.0;
-    if (material.occlusion_map != 0) {
-        baked_ao = 1.0 + material.occlusion_strength * (surface_map.sample(ae_smp_surface_map, uv).x - 1.0);
-    }
-    float shut0 = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map) * baked_ao;
-    float shut = shut0;
     if (traced && world.ray_occlusion > 0.0) {
-        shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
+        baked = min(baked, ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord));
     }
+    float shut = baked * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
     float4 bounce = float4(0.0);
     float rough_limit = reflections.rough_limit;
     if (material.reflection_limit > 0.0) {
@@ -3106,7 +3122,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (material.blend != 0) {
         final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
     } else if (eye.film != 0) {
-        float level_ = clamp(normalize(Normal).y, 0.0, 1.0);
+        level_ = clamp(normalize(Normal).y, 0.0, 1.0);
         final_alpha = (1.0 - material.porosity) * level_ * level_;
     }
     ae_out.out_colour = float4(colour, final_alpha);
