@@ -71,7 +71,7 @@ exports (
     LitDepthVertex, LitDepthPlainVertex, LitDepthVaryings, PickVertex, PickPlainVertex, PickVaryings,
     HookVertex, HookSurface, HookShadow, vertex_hook, surface_hook, shadow_hook,
     draw_layout, draw_count, draw_uniform, draw_capture, draw_field, draw_type, place, gl_name, gl_share_textures,
-    Blade, meadow_blade, lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash, cloud_noise2, wind_push, wind_sway, pushed_lean, pushed_lean_at, pushed_bend, ground_cloud_shadow,
+    Blade, meadow_blade, lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash, cloud_noise2, wind_push, wind_sway, pushed_lean, pushed_lean_at, pushed_bend, ground_cloud_shadow, AirSeen, air_between,
     // The scene's shadows, light grid and clouds, as the water reads them too (ae3d.shaders.sea).
     ClusterLamp, cluster_of, clustered_light, shadow_factor, lamp_shadow, kelvin_to_rgb, cloud_shadow, fog_height_share, fog_light
 )
@@ -4987,43 +4987,112 @@ packed_normal(word: int, levels: int) -> vec3 {
     return oct_decode(vec2(float_of(word % steps), float_of(word / steps)) * (2.0 / float_of(levels)) - splat2(1.0))
 }
 
-// How much of what stands `far` metres along `dir` from `p` the soft particles
-// between leave to be seen (#1958): 1 for all of it. They are in no structure
-// a ray meets, so the ray is marched through the grid ae3d.airgrid lays them
-// into, how much of the light goes in a metre at each cell's middle: eight
-// steps over the part of the ray inside it, each read from the four columns
-// round it and, in a column's vec4, the two layers. Beer and Lambert's law.
+// What the soft particles in the air leave to be seen along a ray (#1958), 1
+// for all of it, and how far along what hides the rest stands in the mean,
+// metres.
+struct AirSeen {
+    left: float
+    at: float
+}
+
+// A column of the air between its four neighbours' middles (ae3d.airgrid),
+// `row` the first of them.
 @quotable
-air_between(columns: Vec4s, p: vec3, dir: vec3, far: float, low: vec4, cell: vec4) -> float {
+air_column(columns: Vec4s, row: int, fx: float, fz: float) -> vec4 {
+    return mix_v4(mix_v4(vec4s_at_i(columns, row), vec4s_at_i(columns, row + 1), fx),
+                  mix_v4(vec4s_at_i(columns, row + 48), vec4s_at_i(columns, row + 49), fx), fz)
+}
+
+// How much of the light goes in a metre between the heights `from` and `to`
+// of a column: `air.x` what is in it stops from top to bottom, `air.y` that
+// by its height and `air.z` by its height squared, which say where its middle
+// is and how deep it is. A parabola of that spread stands for it, thin at its
+// top and foot, whose sum up to a height is a smooth step: so a ray that goes
+// up through all of a column in one stride meets all that is in it.
+@quotable
+air_layer(air: vec4, from: float, to: float) -> float {
+    if air.x <= 0.0 { return 0.0 }
+    middle = air.y / air.x
+    half_deep = sqrt(max((air.z / air.x - middle * middle) * 5.0, 0.0625))
+    under = clamp((from - middle) / half_deep * 0.5 + 0.5, 0.0, 1.0)
+    over = clamp((to - middle) / half_deep * 0.5 + 0.5, 0.0, 1.0)
+    return air.x * (over * over * (3.0 - 2.0 * over) - under * under * (3.0 - 2.0 * under)) / (to - from)
+}
+
+// How much of what stands `far` metres along `dir` from `p` the soft particles
+// between leave to be seen (#1958). They are in no structure a ray meets, so
+// the ray is marched through the grids ae3d.airgrid lays them into, over the
+// heights there are any at (`cell.y` and `cell.z` over `low.y`). By Beer and
+// Lambert's law.
+//
+// A step goes no further over the ground than a column is wide: what a column
+// stops lies in a tent two columns wide about it, and steps of a column or
+// less meet that whole wherever they fall. It takes 16 steps at the most, each
+// four reads of a vec4 and four more where a column is held as two; a ray that
+// has further to go than 16 columns, or leaves the grid, takes the next one,
+// its columns twice as wide. Past 16 of the widest, 128 m, there is nothing
+// more in its way.
+@quotable
+air_between(columns: Vec4s, p: vec3, dir: vec3, far: float, low: vec4, cell: vec4) -> AirSeen {
     // Along a face the ray never meets its slab: a millionth of a metre
     // stands for none (dry_kept).
-    d = vec3(if (abs(dir.x) < 0.000001) { 0.000001 } else { dir.x },
-             if (abs(dir.y) < 0.000001) { 0.000001 } else { dir.y },
-             if (abs(dir.z) < 0.000001) { 0.000001 } else { dir.z })
-    t0 = (xyz(low) - p) / d
-    t1 = (xyz(low) + xyz(cell) * vec3(48.0, 4.0, 48.0) - p) / d
-    near = min_v3(t0, t1)
-    past = max_v3(t0, t1)
-    goes_in = max(max(near.x, near.y), max(near.z, 0.0))
-    comes_out = min(min(past.x, past.y), min(past.z, far))
-    if comes_out <= goes_in { return 1.0 }
-    pace = (comes_out - goes_in) / 8.0
-    base = int_of(low.w)
-    depth = 0.0
-    for (i = 0; i < 8; i++) {
-        at = (p + dir * (goes_in + pace * (float_of(i) + 0.5)) - xyz(low)) / xyz(cell) - splat3(0.5)
-        gx = clamp(at.x, 0.0, 46.999)
-        gz = clamp(at.z, 0.0, 46.999)
-        gy = clamp(at.y, 0.0, 3.0)
-        fx = fract(gx)
-        fz = fract(gz)
-        row = base + int_of(floor(gz)) * 48 + int_of(floor(gx))
-        column = mix_v4(mix_v4(vec4s_at_i(columns, row), vec4s_at_i(columns, row + 1), fx),
-                        mix_v4(vec4s_at_i(columns, row + 48), vec4s_at_i(columns, row + 49), fx), fz)
-        depth = depth + column.x * max(1.0 - gy, 0.0) + column.y * max(1.0 - abs(gy - 1.0), 0.0) +
-                column.z * max(1.0 - abs(gy - 2.0), 0.0) + column.w * max(gy - 2.0, 0.0)
+    rise = if (abs(dir.y) < 0.000001) { 0.000001 } else { dir.y }
+    t0 = (low.y + cell.z - p.y) / rise
+    t1 = (low.y + cell.y - p.y) / rise
+    goes_in = max(min(t0, t1), 0.0)
+    comes_out = min(max(t0, t1), far)
+    if comes_out <= goes_in { return AirSeen { left: 1.0, at: 0.0 } }
+    level = vec2(if (abs(dir.x) < 0.000001) { 0.000001 } else { dir.x },
+                if (abs(dir.z) < 0.000001) { 0.000001 } else { dir.z })
+    // From the grids' one middle, over the ground.
+    aside = vec2(p.x - low.x, p.z - low.z) - splat2(cell.x * 96.0)
+    level_run = length_v2(level)
+    here = abs_v2(aside + level * goes_in)
+    there = abs_v2(aside + level * comes_out)
+    furthest = max(max(here.x, here.y), max(there.x, there.y))
+    run = level_run * (comes_out - goes_in)
+    side = cell.x
+    first = int_of(low.w)
+    if furthest > side * 23.5 || run > side * 16.0 {
+        side = cell.x * 2.0
+        first = int_of(low.w) + 2304
     }
-    return exp(0.0 - depth * pace)
+    if furthest > side * 23.5 || run > side * 16.0 {
+        side = cell.x * 4.0
+        first = int_of(low.w) + 4608
+    }
+    s0 = (splat2(0.0 - side * 23.5) - aside) / level
+    s1 = (splat2(side * 23.5) - aside) / level
+    goes_in = max(goes_in, max(min(s0.x, s1.x), min(s0.y, s1.y)))
+    comes_out = min(comes_out, min(max(s0.x, s1.x), max(s0.y, s1.y)))
+    if comes_out <= goes_in { return AirSeen { left: 1.0, at: 0.0 } }
+    comes_out = min(comes_out, goes_in + side * 16.0 / level_run)
+    steps = clamp_int(int_of(ceil(level_run * (comes_out - goes_in) / side - 0.0001)), 1, 16)
+    pace = (comes_out - goes_in) / float_of(steps)
+    // The heights a step goes through, a tenth of a metre at the least.
+    half_tall = max(abs(dir.y) * pace, 0.1) * 0.5
+    left = 1.0
+    stands = 0.0
+    for (i = 0; i < 16; i++) {
+        if i >= steps {
+            break
+        }
+        along = goes_in + pace * (float_of(i) + 0.5)
+        ground = (aside + level * along) / side + splat2(23.5)
+        gx = clamp(ground.x, 0.0, 46.999)
+        gz = clamp(ground.y, 0.0, 46.999)
+        row = first + int_of(floor(gz)) * 48 + int_of(floor(gx))
+        high = p.y + dir.y * along - low.y
+        air = air_column(columns, row, fract(gx), fract(gz))
+        depth = air_layer(air, high - half_tall, high + half_tall)
+        if cell.w > 1.5 && air.w > 0.0 {
+            depth = depth + air_layer(air_column(columns, row + 6912, fract(gx), fract(gz)), high - half_tall, high + half_tall)
+        }
+        was = left
+        left = left * exp(0.0 - depth * pace)
+        stands = stands + (was - left) * along
+    }
+    return AirSeen { left: left, at: stands / max(1.0 - left, 0.000001) }
 }
 
 // The light a mirror sees along `dir`, and how much of it there is (w: 0
@@ -5059,7 +5128,8 @@ mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: v
         light = mix_v3(light, fog_light(fog_radiance, fog_height.w, dir, sky_map), clamp((h12 - h1) / max(1.0 - h1, 0.0001), 0.0, 1.0))
     }
     if air_cell.w > 0.0 {
-        through = air_between(lamps, p, dir, far, air_low, air_cell)
+        seen = air_between(lamps, p, dir, far, air_low, air_cell)
+        through = seen.left
         if through < 0.998 {
             cloud = rgb(texture_lod(sky, oct_uv(vec3(0.0, 1.0, 0.0), 16.0), 0.0)) / 3.14159265
             if suns > 0 { cloud = cloud + scattered_light(key, p) }

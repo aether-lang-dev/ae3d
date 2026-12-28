@@ -64,11 +64,18 @@ What a traced reflection shows is seen through the air before it (#1958).
 The scene's fog lies over the ray's way as over the eye's, so a thing lost
 in the fog is lost in the wet road under it too. Soft particles
 (`core.model_set_soft`: smoke, spray, dust) are in no structure a ray meets;
-`ae3d.airgrid` lays those within the reach into a grid of 48 by 48 columns
-of four cells once a frame, and the ray is marched through it in eight
-steps. A cloud between a road and a car hides the car in the road and is seen
-there itself. The grid is coarse, its cells 2 m or more across: it says how
-thick the air is there, not the outline of a puff. Particles the device moves
+`ae3d.airgrid` lays them into three grids of 48 by 48 columns, one in another
+round the eye, their columns 2, 4 and 8 m a side: they go 188 m to each side
+of the eye, however short the mirrors' rays are. A cloud between a road and a
+car hides the car in the road and is seen there itself. A column holds how
+much its smoke stops, at what height it stands and how deep it is; where it
+is spread over more than 4 m it is held as two, so spray on a road under a
+tall plume stays on the road. The ray is marched through the finest grid it
+fits in, a column to a step and at most 16 of them, which is up to 32 m of
+the finest and 128 m of the widest. The grid is coarse: it says how thick the
+air is there, not the outline of a puff. It is laid once a frame, and again
+for a view whose eye is more than 16 m from the one it was laid round. Past
+4096 particles in it some stand for the others. Particles the device moves
 (`particles.gpu`) are not in it, nor is the volumetric fog.
 
 What a ray hits is shaded by the material of the group it hits, and by the
