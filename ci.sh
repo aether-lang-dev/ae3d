@@ -1771,8 +1771,8 @@ else
         reporting=0
 
         # The same on Vulkan (ae3d.vkpass), into the toolkit's own panel or,
-        # where it has none (GTK), a picture on a canvas; and on a Mac on Metal
-        # (ae3d.mtlpass).
+        # where it has none (GTK), images it is handed, shared or copied; and
+        # on a Mac on Metal (ae3d.mtlpass).
         for view in shader_view_vulkan shader_view_metal; do
             if [ "$view" = shader_view_metal ] && [ "$(uname -s)" != "Darwin" ]; then continue; fi
             if ! ./editor/build_editor.sh examples/ui/$view.ae $view >/tmp/ae3d_$view.log 2>&1 ||
