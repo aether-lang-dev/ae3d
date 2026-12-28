@@ -25,6 +25,8 @@ held = items.hold(pistol, character.animator_of(hero), 1)   // in the right hand
 
 A kind with `carry neutral` (the pistol) is carried with the wrist straight, its front along the forearm (`ikrig.hands_wrist_neutral`): left on a walk's relaxed hand, a pistol grip's 18 degree rake pointed the muzzle in at the thigh (#1097).
 
+A kind with `carry front` (the wheel gun) is carried before the trunk on its `aim` frame, standing and at any gait, both hands on their grips and no trunk aim: a two-handed tool whose grips are 14 cm apart has no place at the side that both arms of a walk reach, and its second hand was up to 36 mm off its grip there (#1805, `tests/test_tool_work`).
+
 ## Aiming
 
 <!-- example: examples/docs/held.ae#aim -->
