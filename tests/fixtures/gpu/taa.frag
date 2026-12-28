@@ -18,6 +18,10 @@ vec3 ae3d_shaders_taa_fold(vec3 c, float exposure) {
     return c / (1.0 + dot(c * exposure, vec3(0.2126, 0.7152, 0.0722)));
 }
 
+float ae3d_shaders_taa_shown(vec3 c, float exposure) {
+    return ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(c, exposure)).x;
+}
+
 vec3 ae3d_shaders_taa_clip_toward(vec3 p, vec3 low, vec3 high) {
     vec3 middle = (low + high) * 0.5;
     vec3 half_ = max((high - low) * 0.5, vec3(0.00001, 0.00001, 0.00001));
@@ -44,12 +48,12 @@ void main() {
     vec2 px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y);
     vec3 current = texture(screen, uv).rgb;
     if (blend >= 0.999) {
-        FragColor = vec4(current, 1.0);
+        FragColor = vec4(current, 0.0);
         return;
     }
     vec2 prev_uv = uv - texture(velocity, uv).xy;
     if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
-        FragColor = vec4(current, 1.0);
+        FragColor = vec4(current, 0.0);
         return;
     }
     vec2 at = prev_uv * screen_size;
@@ -76,6 +80,14 @@ void main() {
     vec3 high = now;
     vec3 sum = now;
     vec3 squares = now * now;
+    float unlike_low = 1000.0;
+    float unlike_high = -1000.0;
+    float up_left = 0.0;
+    float up_right = 0.0;
+    float down_left = 0.0;
+    float down_right = 0.0;
+    float beside = 0.0;
+    float over = 0.0;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
@@ -86,6 +98,29 @@ void main() {
                 high = max(high, c);
                 sum = sum + c;
                 squares = squares + c * c;
+                if (y == 0.0) {
+                    beside = beside + c.x * 0.5;
+                }
+                if (x == 0.0) {
+                    over = over + c.x * 0.5;
+                }
+                if (abs(c.x - now.x) <= 0.05 * max(c.x, now.x)) {
+                    if (x <= 0.0 && y <= 0.0) {
+                        up_left = up_left + 1.0;
+                    }
+                    if (x >= 0.0 && y <= 0.0) {
+                        up_right = up_right + 1.0;
+                    }
+                    if (x <= 0.0 && y >= 0.0) {
+                        down_left = down_left + 1.0;
+                    }
+                    if (x >= 0.0 && y >= 0.0) {
+                        down_right = down_right + 1.0;
+                    }
+                } else {
+                    unlike_low = min(unlike_low, c.x);
+                    unlike_high = max(unlike_high, c.x);
+                }
             }
             x = x + 1.0;
         }
@@ -95,9 +130,24 @@ void main() {
     vec3 spread = max(squares * (1.0 / 9.0) - mean * mean, vec3(0.0, 0.0, 0.0));
     vec3 sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
     float previous_y = past.x;
-    past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
     float travel = length((prev_uv - uv) * screen_size);
+    float still = clamp(1.0 - travel, 0.0, 1.0);
+    float kept = max(min(texture(history, t12).w - 0.0625, still), 0.0);
+    if (kept > 0.0) {
+        float beside_was = (ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(px.x, 0.0)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(px.x, 0.0)).rgb, exposure)) * 0.5;
+        float over_was = (ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(0.0, px.y)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(0.0, px.y)).rgb, exposure)) * 0.5;
+        if (min(abs(beside_was - beside) / max(beside_was, max(beside, 0.0001)), abs(over_was - over) / max(over_was, max(over, 0.0001))) > 0.5) {
+            kept = 0.0;
+        }
+    }
+    if (kept <= 0.0) {
+        past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
+    }
+    float blocks = max(max(up_left, up_right), max(down_left, down_right));
+    if ((now.x > unlike_high || now.x < unlike_low) && blocks < 2.5) {
+        kept = still;
+    }
     float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
     float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0);
-    FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), 1.0);
+    FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), kept);
 }

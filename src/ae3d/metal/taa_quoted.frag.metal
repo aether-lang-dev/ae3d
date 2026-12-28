@@ -6,13 +6,11 @@ struct ae_Params {
     float2 screen_size;
     float blend;
     float exposure;
-    float4 tune;
 };
-static_assert(sizeof(ae_Params) == 32, "ae_Params: std140");
+static_assert(sizeof(ae_Params) == 16, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, screen_size) == 0, "ae_Params.screen_size: std140");
 static_assert(__builtin_offsetof(ae_Params, blend) == 8, "ae_Params.blend: std140");
 static_assert(__builtin_offsetof(ae_Params, exposure) == 12, "ae_Params.exposure: std140");
-static_assert(__builtin_offsetof(ae_Params, tune) == 16, "ae_Params.tune: std140");
 
 struct ae_taa_in {
     float2 uv [[user(locn0)]];
@@ -28,6 +26,10 @@ static float3 ae3d_shaders_taa_to_ycocg(float3 c) {
 
 static float3 ae3d_shaders_taa_fold(float3 c, float exposure) {
     return c / (1.0 + dot(c * exposure, float3(0.2126, 0.7152, 0.0722)));
+}
+
+static float ae3d_shaders_taa_shown(float3 c, float exposure) {
+    return ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(c, exposure)).x;
 }
 
 static float3 ae3d_shaders_taa_clip_toward(float3 p, float3 low, float3 high) {
@@ -60,7 +62,6 @@ fragment ae_taa_frag_out ae_taa_fragment(
     constant float2& screen_size = ae_params.screen_size;
     constant float& blend = ae_params.blend;
     constant float& exposure = ae_params.exposure;
-    constant float4& tune = ae_params.tune;
     float2 px = float2(1.0 / screen_size.x, 1.0 / screen_size.y);
     float3 current = screen.sample(ae_smp_screen, uv).rgb;
     if (blend >= 0.999) {
@@ -102,6 +103,8 @@ fragment ae_taa_frag_out ae_taa_fragment(
     float up_right = 0.0;
     float down_left = 0.0;
     float down_right = 0.0;
+    float beside = 0.0;
+    float over = 0.0;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
@@ -112,7 +115,13 @@ fragment ae_taa_frag_out ae_taa_fragment(
                 high = max(high, c);
                 sum = sum + c;
                 squares = squares + c * c;
-                if (abs(c.x - now.x) <= tune.z * max(c.x, now.x)) {
+                if (y == 0.0) {
+                    beside = beside + c.x * 0.5;
+                }
+                if (x == 0.0) {
+                    over = over + c.x * 0.5;
+                }
+                if (abs(c.x - now.x) <= 0.05 * max(c.x, now.x)) {
                     if (x <= 0.0 && y <= 0.0) {
                         up_left = up_left + 1.0;
                     }
@@ -139,19 +148,24 @@ fragment ae_taa_frag_out ae_taa_fragment(
     float3 sigma = float3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
     float previous_y = past.x;
     float travel = length((prev_uv - uv) * screen_size);
-    float still = clamp(1.0 - travel / tune.y, 0.0, 1.0);
-    float kept = clamp(history.sample(ae_smp_history, t12).w - tune.x, 0.0, 1.0) * still;
-    float held = 0.0;
+    float still = clamp(1.0 - travel, 0.0, 1.0);
+    float kept = max(min(history.sample(ae_smp_history, t12).w - 0.0625, still), 0.0);
     if (kept > 0.0) {
-        held = 1.0;
+        float beside_was = (ae3d_shaders_taa_shown(history.sample(ae_smp_history, (prev_uv - float2(px.x, 0.0))).rgb, exposure) + ae3d_shaders_taa_shown(history.sample(ae_smp_history, (prev_uv + float2(px.x, 0.0))).rgb, exposure)) * 0.5;
+        float over_was = (ae3d_shaders_taa_shown(history.sample(ae_smp_history, (prev_uv - float2(0.0, px.y))).rgb, exposure) + ae3d_shaders_taa_shown(history.sample(ae_smp_history, (prev_uv + float2(0.0, px.y))).rgb, exposure)) * 0.5;
+        if (min(abs(beside_was - beside) / max(beside_was, max(beside, 0.0001)), abs(over_was - over) / max(over_was, max(over, 0.0001))) > 0.5) {
+            kept = 0.0;
+        }
     }
-    if ((now.x > unlike_high || now.x < unlike_low) && max(max(up_left, up_right), max(down_left, down_right)) < 2.5 && tune.x > 0.0) {
+    if (kept <= 0.0) {
+        past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
+    }
+    float blocks = max(max(up_left, up_right), max(down_left, down_right));
+    if ((now.x > unlike_high || now.x < unlike_low) && blocks < 2.5) {
         kept = still;
     }
-    past = mix(ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma)), past, held);
     float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
     float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0);
-    weight = weight * (1.0 - held * (1.0 - tune.w));
     ae_out.FragColor = float4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), kept);
     return ae_out;
 }
