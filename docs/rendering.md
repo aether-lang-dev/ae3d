@@ -2983,6 +2983,8 @@ weather.turn(w, weather.STORM, 1.0, 90.0)       // and grows into a storm
 weather.turn(w, weather.CLEAR, 0.0, 60.0)       // the scene's own sky back
 ```
 
+![A turn to hard rain in fifteen seconds: a second in, half way, and there](images/weather-turns.png)
+
 `weather_turn` goes from whatever the weather is now, a turn under way
 included, to a kind and an intensity over so many seconds: the clouds, the
 overcast, the fog, the sun and the rain ease from one to the other, and drops
@@ -2998,6 +3000,22 @@ way.
 In a minute from clear to hard rain and back the sun changes by 0.04 % of
 itself a frame at the most, the overcast by 0.0003 and the drops by 42 of
 100,000 (`tests/test_weather.ae`).
+
+The target may move. A new one is turned to from the pace things have, so a
+program that asks for a little more or less rain every frame has a weather that
+follows it with no jump, two thirds of the seconds given behind it:
+
+```aether
+weather.turn(w, weather.RAIN, forecast(hour), 3.0)    // every frame
+```
+
+Nothing is allocated, scattered or made again: only the drops that are new are
+placed. `weather_set` with a curve of the program's own costs as little, and so
+do `engine.set_clouds`, `engine.set_sky_overcast` and `engine.set_wetness` for a
+program that keeps its own sky (`weather_set_look(w, false)`). The sky's light
+is a march of the clouds all round, so it is taken again when the sky has moved
+by a 256th, a level of what is shown, and once it has stopped, not in each frame
+that moves it (`ae3d.skylight`, `tests/test_clouds.ae`).
 
 The ground follows at its own pace in a turn: it holds 0.8 mm of water, fills
 by the rate it rains, loses what runs off, and dries by 0.3 mm an hour once

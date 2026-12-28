@@ -7,6 +7,11 @@
   frame at the most.
 - `weather_set` moves no drop that falls already: the intensity may be set every
   frame. Under a quarter of its intensity a weather fades, to nothing at 0.
+- The target may move every frame: a turn goes on from the pace things have, no
+  drop is scattered again and nothing is allocated.
+- The sky's light is captured again when the sky has moved by a 256th and once
+  it has stopped, not in every frame that moves it a little: with clouds that was
+  a march of up to 3 ms in each frame of a turn.
 - A new kind, `OVERCAST`: a sky that clouds over with nothing falling.
 - The ground fills with the rain and dries after it at its own pace in a turn
   (`weather_set_ground`, `weather_ground_film`).
