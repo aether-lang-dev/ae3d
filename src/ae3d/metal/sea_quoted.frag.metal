@@ -75,8 +75,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -90,6 +92,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct Water {
     float time;
@@ -295,10 +298,10 @@ struct CameraBlock {
     ShadowCascades cascades;
     Grid grid;
 };
-static_assert(sizeof(CameraBlock) == 720, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 736, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
-static_assert(__builtin_offsetof(CameraBlock, cascades) == 272, "CameraBlock.cascades: std140");
-static_assert(__builtin_offsetof(CameraBlock, grid) == 592, "CameraBlock.grid: std140");
+static_assert(__builtin_offsetof(CameraBlock, cascades) == 288, "CameraBlock.cascades: std140");
+static_assert(__builtin_offsetof(CameraBlock, grid) == 608, "CameraBlock.grid: std140");
 
 struct WorldBlock {
     WorldState world;
@@ -698,6 +701,34 @@ static float ae3d_shaders_lit_fog_height_share(constant Weather& climate, consta
     return climate.fog_height.z + (1.0 - climate.fog_height.z) * mean;
 }
 
+static float2 ae3d_shaders_lit_oct_encode(float3 d_in) {
+    float3 d = d_in / (abs(d_in.x) + abs(d_in.y) + abs(d_in.z));
+    float2 p = d.xz;
+    if (d.y < 0.0) {
+        p = (float2(1.0) - abs(p.yx)) * float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return p;
+}
+
+static float2 ae3d_shaders_lit_oct_uv(float3 d, float size) {
+    return ((ae3d_shaders_lit_oct_encode(d) * 0.5 + float2(0.5)) * (size - 2.0) + float2(1.0)) / size;
+}
+
+static float3 ae3d_shaders_lit_sky_reflection(float3 r, float rough, texture2d<float> sky_light_map, sampler ae_smp_sky_light_map) {
+    float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
+    return sky_light_map.sample(ae_smp_sky_light_map, ae3d_shaders_lit_oct_uv(r, 256.0), level(level_)).rgb;
+}
+
+static float3 ae3d_shaders_lit_fog_light(float3 toward, constant Weather& climate, texture2d<float> sky_light_map, sampler ae_smp_sky_light_map) {
+    if (climate.fog_height.w <= 0.0) {
+        return climate.fog_radiance;
+    }
+    float3 ahead = normalize(toward);
+    float height = max(ahead.y, 0.02);
+    float wide = 0.2 * min((height - 0.02) / 0.14, 1.0);
+    return mix(climate.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(float3(ahead.x, height, ahead.z)), wide, sky_light_map, ae_smp_sky_light_map), climate.fog_height.w);
+}
+
 static float2 ae3d_shaders_skydome_velocity(float4 now, float4 prev, float2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return float2(0.0);
@@ -938,6 +969,15 @@ fragment ae_sea_frag_out ae_sea_fragment(
     cover = mix(cover, 1.0, foam);
     float caustic = ae3d_shaders_sea_sea_caustics(world_pos, water, eye);
     lit = lit + sun * (caustic * 0.1 * cover);
+    if (eye.depth_on == 1 && below < 999.0 && water.shore_foam > 0.0) {
+        float wash = 1.0 - smoothstep(0.0, water.shore_foam, below);
+        float lace = 0.5 + 0.5 * ae3d_shaders_sea_sea_noise(p * ripple_freq * 0.8 + float2(ripple_time * 0.3));
+        float band = water.shore_foam / max(below_px, 0.00001);
+        float shore_foam = clamp(wash * wash * lace * 0.9, 0.0, 1.0) * clamp(band * 0.5, 0.0, 1.0);
+        float3 shore_lit = float3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
+        lit = mix(lit, shore_lit, shore_foam);
+        cover = mix(cover, 1.0, shore_foam);
+    }
     float visibility = 1.0;
     if (climate.fog != 0) {
         float fog_reach = distance_from_camera;
@@ -948,17 +988,9 @@ fragment ae_sea_frag_out ae_sea_fragment(
         if (sky_behind && eye_below <= 0.0 && water.sky_capture == 1) {
             visibility = 1.0 - clamp(haze, 0.0, 1.0);
         } else {
-            lit = mix(lit, climate.fog_radiance * cover, clamp(haze, 0.0, 1.0));
+            float3 air = ae3d_shaders_lit_fog_light(world_pos - eye.position, climate, sky_light_map, ae_smp_sky_light_map);
+            lit = mix(lit, air * cover, clamp(haze, 0.0, 1.0));
         }
-    }
-    if (eye.depth_on == 1 && below < 999.0 && water.shore_foam > 0.0) {
-        float wash = 1.0 - smoothstep(0.0, water.shore_foam, below);
-        float lace = 0.5 + 0.5 * ae3d_shaders_sea_sea_noise(p * ripple_freq * 0.8 + float2(ripple_time * 0.3));
-        float band = water.shore_foam / max(below_px, 0.00001);
-        float shore_foam = clamp(wash * wash * lace * 0.9, 0.0, 1.0) * clamp(band * 0.5, 0.0, 1.0);
-        float3 shore_lit = float3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
-        lit = mix(lit, shore_lit, shore_foam);
-        cover = mix(cover, 1.0, shore_foam);
     }
     float underwater_depth = max(0.0, eye_below);
     if (underwater_depth > 0.0) {

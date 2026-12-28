@@ -55,6 +55,14 @@ static float ae3d_shaders_ssr_puddle(float2 xz) {
     return smoothstep(0.55, 0.62, n);
 }
 
+static float ae3d_shaders_ssr_passed(float3 eye, float3 at, float3 drawn, float plane, float texel_angle) {
+    float away = distance(eye, drawn);
+    if (drawn.y - plane < 1.5 * texel_angle * away) {
+        return 0.0 - 1.0;
+    }
+    return distance(eye, at) - away;
+}
+
 static float3 ae3d_shaders_ssao_world_at(float4x4 inv_view_projection, float2 uv, float depth) {
     float4 world = ae3d_shaders_depth_camera_unproject(inv_view_projection, uv, depth);
     return world.xyz / world.w;
@@ -115,8 +123,10 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
     constant float& road_height = ae_params.road_height;
     constant float& surface_roughness = ae_params.surface_roughness;
     constant float4x4& view_projection = ae_params.view_projection;
-    float3 scene = screen.sample(ae_smp_screen, uv).rgb;
-    if (strength <= 0.0) {
+    float4 drawn = screen.sample(ae_smp_screen, uv);
+    float3 scene = drawn.rgb;
+    float holds = drawn.w;
+    if (strength <= 0.0 || holds <= 0.002) {
         ae_out.FragColor = float4(scene, 1.0);
         return ae_out;
     }
@@ -146,7 +156,7 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
         pool = ae3d_shaders_ssr_puddle(float2(p.x, p.z));
     }
     float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
-    float wet = mix(0.6, 1.0, pool) * road;
+    float wet = mix(0.6, 1.0, pool) * road * min(holds, 1.0);
     float rough = surface_roughness;
     if (surface_roughness < 0.0) {
         rough = mix(0.35, 0.02, pool);
@@ -170,7 +180,7 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
         if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
             break;
         }
-        float behind = distance(view_pos, pos) - distance(view_pos, ae3d_shaders_ssao_world_at(inv_view_projection, suv, depth.sample(ae_smp_depth, suv).x));
+        float behind = ae3d_shaders_ssr_passed(view_pos, pos, ae3d_shaders_ssao_world_at(inv_view_projection, suv, depth.sample(ae_smp_depth, suv).x), p.y, pixel_angle);
         if (behind > 0.03 && behind < step_len * 2.0 + 0.2) {
             float3 lo = prev;
             float3 hi = pos;
@@ -180,7 +190,7 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
                 float3 mid = (lo + hi) * 0.5;
                 float4 mclip = (view_projection * float4(mid, 1.0));
                 float2 muv = float2(mclip.x / mclip.w * 0.5 + 0.5, mclip.y / mclip.w * 0.5 + 0.5);
-                float gap = distance(view_pos, mid) - distance(view_pos, ae3d_shaders_ssao_world_at(inv_view_projection, muv, depth.sample(ae_smp_depth, muv).x));
+                float gap = ae3d_shaders_ssr_passed(view_pos, mid, ae3d_shaders_ssao_world_at(inv_view_projection, muv, depth.sample(ae_smp_depth, muv).x), p.y, pixel_angle);
                 if (gap > 0.0) {
                     hi = mid;
                     residual = gap;

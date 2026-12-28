@@ -127,8 +127,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -142,6 +144,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct Draw {
     float4x4 model;
@@ -536,12 +539,12 @@ struct CameraBlock {
     Probes probes;
     Reflections reflections;
 };
-static_assert(sizeof(CameraBlock) == 1216, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 1232, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
-static_assert(__builtin_offsetof(CameraBlock, cascades) == 272, "CameraBlock.cascades: std140");
-static_assert(__builtin_offsetof(CameraBlock, grid) == 592, "CameraBlock.grid: std140");
-static_assert(__builtin_offsetof(CameraBlock, probes) == 720, "CameraBlock.probes: std140");
-static_assert(__builtin_offsetof(CameraBlock, reflections) == 816, "CameraBlock.reflections: std140");
+static_assert(__builtin_offsetof(CameraBlock, cascades) == 288, "CameraBlock.cascades: std140");
+static_assert(__builtin_offsetof(CameraBlock, grid) == 608, "CameraBlock.grid: std140");
+static_assert(__builtin_offsetof(CameraBlock, probes) == 736, "CameraBlock.probes: std140");
+static_assert(__builtin_offsetof(CameraBlock, reflections) == 832, "CameraBlock.reflections: std140");
 
 struct WorldBlock {
     WorldState world;
@@ -646,8 +649,14 @@ struct DirectLight {
 struct Probed {
     float3 irradiance;
     float3 reflected;
-    float3 overhead;
+    float overhead;
     float total;
+};
+
+struct SkyLit {
+    float3 light;
+    float3 around;
+    float over;
 };
 
 struct HookSurface {
@@ -655,6 +664,7 @@ struct HookSurface {
     float3 normal;
     float rough;
     float metal_;
+    float occlusion;
     float3 emissive;
     float alpha;
     float3 position;
@@ -959,7 +969,7 @@ static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
     }
 }
 
-static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_dir, float3 FragPos) {
+static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_dir, float3 FragPos, constant DrawMaterial& material) {
     float3 to_light = float3(0.0);
     float attenuation = 1.0;
     if (l.kind == 1) {
@@ -973,8 +983,10 @@ static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_d
             attenuation = attenuation * smoothstep(l.cos_outer, l.cos_inner, dot(-to_light, normalize(l.direction)));
         }
     }
-    float wrap = clamp((dot(n, to_light) + 0.4) / 1.4, 0.0, 1.0);
-    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35;
+    float facing = dot(n, to_light);
+    float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
+    float far_wrap = clamp((0.4 - facing) / 1.4, 0.0, 1.0);
+    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + far_wrap * material.diffuse_transmission.w;
     return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
 }
 
@@ -1029,6 +1041,21 @@ static float ae3d_shaders_lit_fog_height_share(constant Weather& weather, consta
         mean = (d0 - exp(0.0 - falloff * h1)) / rise;
     }
     return weather.fog_height.z + (1.0 - weather.fog_height.z) * mean;
+}
+
+static float3 ae3d_shaders_lit_sky_reflection(float3 r, float rough, texture2d<float> sky_light, sampler ae_smp_sky_light) {
+    float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
+    return sky_light.sample(ae_smp_sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level(level_)).rgb;
+}
+
+static float3 ae3d_shaders_lit_fog_light(float3 toward, constant Weather& weather, texture2d<float> sky_light, sampler ae_smp_sky_light) {
+    if (weather.fog_height.w <= 0.0) {
+        return weather.fog_radiance;
+    }
+    float3 ahead = normalize(toward);
+    float height = max(ahead.y, 0.02);
+    float wide = 0.2 * min((height - 0.02) / 0.14, 1.0);
+    return mix(weather.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(float3(ahead.x, height, ahead.z)), wide, sky_light, ae_smp_sky_light), weather.fog_height.w);
 }
 
 static float ae3d_shaders_lit_height_at(int layered, float4 w, float2 uv, float2 dx, float2 dy, texture2d<float> surface_map, sampler ae_smp_surface_map, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps, constant DrawMaterial& material) {
@@ -1296,6 +1323,21 @@ static HexColour ae3d_shaders_lit_hex_texture(texture2d<float> tex, sampler ae_s
     float3 w0 = bright * pow(hx.weights, float3(7.0));
     float3 w = w0 / max(w0.x + w0.y + w0.z, 1e-6);
     return HexColour{c0 * w.x + c1 * w.y + c2 * w.z, w};
+}
+
+static bool ae3d_shaders_lit_cut_away(float alpha, float2 uv, float2 texels, float2 pixel, constant DrawMaterial& material, float3 BindPos, constant Cut& cut) {
+    float2 across = dfdx(uv * texels);
+    float2 down = dfdy(uv * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    float3 out_of = cross(dfdx(BindPos), dfdy(BindPos));
+    if (small <= 0.0 || material.blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    float3 way = out_of * rsqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + float3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level_ = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level_, small);
 }
 
 static float3 ae3d_shaders_lit_black_body(float kelvin) {
@@ -1631,6 +1673,10 @@ static Grain ae3d_shaders_lit_grain_of(float3 normal, float2 uv, float brush, fl
         return Grain{float3(0.0), 0.0};
     }
     return Grain{normalize(axis), strength};
+}
+
+static float3 ae3d_shaders_lit_wet_through(float3 a) {
+    return float3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
 }
 
 static float3 ae3d_shaders_lit_grain_lobe(float roughness, float brush, float aniso, float strength) {
@@ -2001,6 +2047,41 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
     return 1.0;
 }
 
+static float ae3d_shaders_lit_ray_occluded(instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
+    float3 surface = normalize(Normal);
+    float3 origin = FragPos + surface * clamp(length(FragPos) * 0.000002, 0.004, 0.02);
+    float3 side = normalize(cross(surface, abs(surface.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 up = cross(side, surface);
+    float2 corner = floor(ae_frag_coord.xy * 0.5);
+    float2 own = floor(ae_frag_coord.xy) - corner * 2.0;
+    float tap = own.x + own.y * 2.0;
+    float grain = fract(52.9829189 * fract(0.06711056 * corner.x + 0.00583715 * corner.y) + 0.37);
+    float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
+    float u = (tap + 0.5) / 4.0;
+    float sin_theta = sqrt(u);
+    float cos_theta = sqrt(1.0 - u);
+    float angle = tap * 2.3999632 + turn;
+    float3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
+    float radial = fract(grain * 13.0 + float(eye.ray_frame) * 0.7548776662 + tap * 0.25);
+    float limit = world.ray_occlusion - max(world.ray_occlusion - 0.12, 0.0) * (0.25 * radial);
+    if (limit > 0.12 && ae3d_shaders_lit_ray_hit(origin, 0.12, direction, limit, scene, cuts)) {
+        return 1.0;
+    }
+    return 0.0;
+}
+
+static float ae3d_shaders_lit_quad_mean(float x, float4 ae_frag_coord) {
+    float2 at = ae_frag_coord.xy;
+    float2 toward = float2(0.5) - (floor(at) - floor(at * 0.5) * 2.0);
+    float across = x + dfdx(x) * toward.x;
+    return across + dfdy(across) * toward.y;
+}
+
+static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float3 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xyz;
+    return abs(found.y - w) > 0.05 * w ? float2(0.0) : found.xz;
+}
+
 static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
     float4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
@@ -2010,35 +2091,9 @@ static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    float2 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xy;
-    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
-        return 1.0;
-    }
-    return found.x;
-}
-
-static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
-    float3 surface = normalize(Normal);
-    float3 origin = FragPos + surface * clamp(length(FragPos) * 0.000002, 0.004, 0.02);
-    float3 side = normalize(cross(surface, abs(surface.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
-    float3 up = cross(side, surface);
-    float2 pixel = ae_frag_coord.xy;
-    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y) + 0.37);
-    float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
-    float blocked = 0.0;
-    for (int i = 0; i < 4; i += 1) {
-        float u = (float(i) + 0.5) / 4.0;
-        float sin_theta = sqrt(u);
-        float cos_theta = sqrt(1.0 - u);
-        float angle = float(i) * 2.3999632 + turn;
-        float3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
-        float radial = fract(grain * 13.0 + float(eye.ray_frame) * 0.7548776662 + float(i) * 0.25);
-        float limit = world.ray_occlusion - max(world.ray_occlusion - 0.12, 0.0) * (0.25 * radial);
-        if (limit > 0.12 && ae3d_shaders_lit_ray_hit(origin, 0.12, direction, limit, scene, cuts)) {
-            blocked = blocked + 1.0;
-        }
-    }
-    return clamp(1.0 - world.ray_occlusion_strength * blocked / 4.0, 0.0, 1.0);
+    float2 half_ = float2(0.5) / float2(float(occlusion_map.get_width()), float(occlusion_map.get_height()));
+    float2 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
+    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
 static float3 ae3d_shaders_skyprobe_oct_decode(float2 p) {
@@ -2059,11 +2114,6 @@ static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, flo
     float3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0, f90);
     float dg = ae3d_shaders_lit_distribution_ggx(n, h, rough) * ae3d_shaders_lit_geometry_smith(n, v, l, rough);
     return f * (dg / max(4.0 * dot(n, v) * dot(n, l), 0.0001));
-}
-
-static float3 ae3d_shaders_lit_sky_reflection(float3 r, float rough, texture2d<float> sky_light, sampler ae_smp_sky_light) {
-    float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
-    return sky_light.sample(ae_smp_sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level(level_)).rgb;
 }
 
 static float4 ae3d_shaders_lit_probes_reflection(float3 p, float3 r, float rough, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
@@ -2183,22 +2233,12 @@ static float4 ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread, 
     return float4(radiance, 1.0 - smoothstep(reflections.reach * 0.85, reflections.reach, t));
 }
 
-static float3 ae3d_shaders_lit_coat_sky(float4 bounce, float3 base, float3 v, float3 coat_n, float coat, float coat_rough, constant WorldState& world, constant Surface& shading, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
-    if (coat <= 0.0 || world.gi_off != 0) {
-        return base;
-    }
-    float nv = clamp(dot(coat_n, v), 0.001, 1.0);
-    float3 covered = base * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(nv));
-    if (shading.ibl == 0) {
-        return covered;
-    }
-    float2 ab = brdf_lut.sample(ae_smp_brdf_lut, float2(nv, coat_rough)).xy;
-    float3 seen = mix(ae3d_shaders_lit_scene_reflection(FragPos, reflect(-v, coat_n), coat_rough, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps), bounce.xyz, bounce.w);
-    return covered + seen * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
-}
-
 static float3 ae3d_shaders_lit_sky_irradiance(float3 n, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance) {
     return sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(n, 16.0)).rgb;
+}
+
+static float ae3d_shaders_lit_luminance(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
 static float3 ae3d_shaders_lit_ddgi_grid(int c, float3 p, constant Probes& probes) {
@@ -2215,12 +2255,8 @@ static int ae3d_shaders_lit_ddgi_wrap(int v, int d) {
     return v - d * int(floor(float(v) / float(d)));
 }
 
-static int ae3d_shaders_lit_ddgi_index(int c, int gx, int gy, int gz, constant Probes& probes) {
-    float4 b = probes.base[c];
-    int sx = ae3d_shaders_lit_ddgi_wrap(int(b.x) + gx, int(probes.dims.x));
-    int sy = ae3d_shaders_lit_ddgi_wrap(int(b.y) + gy, int(probes.dims.y));
-    int sz = ae3d_shaders_lit_ddgi_wrap(int(b.z) + gz, int(probes.dims.z));
-    return c * int(probes.dims.w) + (sz * int(probes.dims.y) + sy) * int(probes.dims.x) + sx;
+static float2 ae3d_shaders_lit_ddgi_facing(float3 n) {
+    return ae3d_shaders_lit_oct_encode(n) * 0.5 + float2(0.5);
 }
 
 static bool ae3d_shaders_lit_ddgi_on(int c, int gx, int gy, int gz, int index, constant Probes& probes, const device float4* ddgi_state) {
@@ -2238,24 +2274,11 @@ static float3 ae3d_shaders_lit_ddgi_probe_position(int c, int gx, int gy, int gz
     return ae3d_shaders_lit_ddgi_home(c, gx, gy, gz, probes) + ddgi_state[(index * 2)].xyz;
 }
 
-static float2 ae3d_shaders_lit_ddgi_corner(int index, float side, constant Probes& probes) {
-    int c = index / int(probes.dims.w);
-    int within = index - c * int(probes.dims.w);
-    int dx = int(probes.dims.x);
-    int dy = int(probes.dims.y);
-    int dz = int(probes.dims.z);
-    int x = within % dx;
-    int y = within / dx % dy;
-    int z = within / (dx * dy);
-    return float2(float((x + y * dx)), float((z + c * dz))) * (side + 2.0);
+static float2 ae3d_shaders_lit_ddgi_uv(float2 place, float2 facing, float side, float2 atlas) {
+    return (place * (side + 2.0) + float2(1.0) + facing * side) / atlas;
 }
 
-static float2 ae3d_shaders_lit_ddgi_uv(int index, float3 n, float side, float2 atlas, constant Probes& probes) {
-    float2 o = ae3d_shaders_lit_oct_encode(n) * 0.5 + float2(0.5);
-    return (ae3d_shaders_lit_ddgi_corner(index, side, probes) + float2(1.0) + o * side) / atlas;
-}
-
-static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state) {
+static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r, int onto, int mirrors, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state) {
     float cell = probes.spacing[c];
     float bias_view = 0.8 * clamp(dot(n, v), 0.0, 1.0);
     float3 biased = FragPos + (n * (1.0 - bias_view) + v * bias_view) * (0.3 * cell);
@@ -2266,16 +2289,40 @@ static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r,
     float3 alpha = clamp(grid_pos - float3(float(g0x), float(g0y), float(g0z)), float3(0.0), float3(1.0));
     float3 sum = float3(0.0);
     float3 sum_r = float3(0.0);
-    float3 sum_up = float3(0.0);
+    float sum_up = 0.0;
     float total = 0.0;
+    int dx = int(probes.dims.x);
+    int dy = int(probes.dims.y);
+    int dz = int(probes.dims.z);
+    float4 b = probes.base[c];
+    int ax = clamp(g0x, 0, dx - 1);
+    int ay = clamp(g0y, 0, dy - 1);
+    int az = clamp(g0z, 0, dz - 1);
+    int bx = clamp(g0x + 1, 0, dx - 1);
+    int by = clamp(g0y + 1, 0, dy - 1);
+    int bz = clamp(g0z + 1, 0, dz - 1);
+    int slot_ax = ae3d_shaders_lit_ddgi_wrap(int(b.x) + ax, dx);
+    int slot_ay = ae3d_shaders_lit_ddgi_wrap(int(b.y) + ay, dy);
+    int slot_az = ae3d_shaders_lit_ddgi_wrap(int(b.z) + az, dz);
+    int slot_bx = ae3d_shaders_lit_ddgi_wrap(int(b.x) + bx, dx);
+    int slot_by = ae3d_shaders_lit_ddgi_wrap(int(b.y) + by, dy);
+    int slot_bz = ae3d_shaders_lit_ddgi_wrap(int(b.z) + bz, dz);
+    float2 light_atlas = float2(probes.atlas.x, probes.atlas.y);
+    float2 distance_atlas = float2(probes.atlas.z, probes.atlas.w);
+    float2 at_n = ae3d_shaders_lit_ddgi_facing(n);
+    float2 at_r = ae3d_shaders_lit_ddgi_facing(r);
     for (int i = 0; i < 8; i += 1) {
         int ox = i & 1;
         int oy = i >> 1 & 1;
         int oz = i >> 2 & 1;
-        int gx = clamp(g0x + ox, 0, int(probes.dims.x) - 1);
-        int gy = clamp(g0y + oy, 0, int(probes.dims.y) - 1);
-        int gz = clamp(g0z + oz, 0, int(probes.dims.z) - 1);
-        int index = ae3d_shaders_lit_ddgi_index(c, gx, gy, gz, probes);
+        int gx = ox == 0 ? ax : bx;
+        int gy = oy == 0 ? ay : by;
+        int gz = oz == 0 ? az : bz;
+        int sx = ox == 0 ? slot_ax : slot_bx;
+        int sy = oy == 0 ? slot_ay : slot_by;
+        int sz = oz == 0 ? slot_az : slot_bz;
+        int index = c * int(probes.dims.w) + (sz * dy + sy) * dx + sx;
+        float2 place = float2(float((sx + sy * dx)), float((sz + c * dz)));
         if (!ae3d_shaders_lit_ddgi_on(c, gx, gy, gz, index, probes, ddgi_state)) {
             continue;
         }
@@ -2287,7 +2334,7 @@ static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r,
         float weight = facing * facing + 0.2;
         float3 from_probe = biased - probe;
         float far = length(from_probe);
-        float2 moments = ddgi_distance.sample(ae_smp_ddgi_distance, ae3d_shaders_lit_ddgi_uv(index, from_probe / max(far, 0.0001), 14.0, float2(probes.atlas.z, probes.atlas.w), probes), level(0.0)).xy;
+        float2 moments = ddgi_distance.sample(ae_smp_ddgi_distance, ae3d_shaders_lit_ddgi_uv(place, ae3d_shaders_lit_ddgi_facing(from_probe / max(far, 0.0001)), 14.0, distance_atlas), level(0.0)).xy;
         float variance = max(moments.y - moments.x * moments.x, 0.0);
         float visible_ = 1.0;
         if (far > moments.x) {
@@ -2300,31 +2347,37 @@ static Probed ae3d_shaders_lit_ddgi_cascade(int c, float3 n, float3 v, float3 r,
             weight = weight * (weight * weight / 0.04);
         }
         weight = weight * tri.x * tri.y * tri.z;
-        float3 light = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, n, 6.0, float2(probes.atlas.x, probes.atlas.y), probes), level(0.0)).rgb;
-        sum = sum + light * weight;
-        float3 seen = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, r, 6.0, float2(probes.atlas.x, probes.atlas.y), probes), level(0.0)).rgb;
-        sum_r = sum_r + seen * weight;
-        float3 above = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(index, float3(0.0, 1.0, 0.0), 6.0, float2(probes.atlas.x, probes.atlas.y), probes), level(0.0)).rgb;
+        float above = 0.0;
+        if (onto != 0) {
+            float4 light = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(place, at_n, 6.0, light_atlas), level(0.0));
+            sum = sum + light.rgb * weight;
+            above = light.w;
+        }
+        if (mirrors != 0) {
+            float4 seen = ddgi_irradiance.sample(ae_smp_ddgi_irradiance, ae3d_shaders_lit_ddgi_uv(place, at_r, 6.0, light_atlas), level(0.0));
+            sum_r = sum_r + seen.rgb * weight;
+            above = seen.w;
+        }
         sum_up = sum_up + above * weight;
         total = total + weight;
     }
     if (total <= 0.0) {
-        return Probed{float3(0.0), float3(0.0), float3(0.0), total};
+        return Probed{float3(0.0), float3(0.0), 0.0, total};
     }
     return Probed{sum / total * 3.14159265, sum_r / total * 3.14159265, sum_up / total * 3.14159265, total};
 }
 
-static Probed ae3d_shaders_lit_ddgi_irradiance(float3 n, float3 v, float3 r, float3 beyond, float3 beyond_r, float3 beyond_up, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state) {
+static Probed ae3d_shaders_lit_ddgi_irradiance(float3 n, float3 v, float3 r, int onto, int mirrors, float3 beyond, float3 beyond_r, float beyond_up, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state) {
     float3 result = float3(0.0);
     float3 result_r = float3(0.0);
-    float3 result_up = float3(0.0);
+    float result_up = 0.0;
     float left = 1.0;
     for (int c = 0; c < 2; c += 1) {
         float inside = ae3d_shaders_lit_ddgi_inside(c, FragPos, probes);
         if (inside <= 0.0) {
             continue;
         }
-        Probed found = ae3d_shaders_lit_ddgi_cascade(c, n, v, r, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+        Probed found = ae3d_shaders_lit_ddgi_cascade(c, n, v, r, onto, mirrors, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
         if (found.total <= 0.0) {
             continue;
         }
@@ -2340,13 +2393,9 @@ static Probed ae3d_shaders_lit_ddgi_irradiance(float3 n, float3 v, float3 r, flo
     return Probed{result + beyond * left, result_r + beyond_r * left, result_up + beyond_up * left, 1.0};
 }
 
-static float ae3d_shaders_lit_luminance(float3 c) {
-    return dot(c, float3(0.2126, 0.7152, 0.0722));
-}
-
-static float3 ae3d_shaders_lit_sky_seen_reflection(float3 r, float rough, float ndotv, float3 around, float3 open_r, float3 over, float3 open_up, float3 FragPos, texture2d<float> sky_light, sampler ae_smp_sky_light, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
+static float3 ae3d_shaders_lit_sky_seen_reflection(float3 r, float rough, float ndotv, float3 around, float3 open_r, float over, float open_up, float3 FragPos, texture2d<float> sky_light, sampler ae_smp_sky_light, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
     float seen_r = ae3d_shaders_lit_luminance(around) / max(ae3d_shaders_lit_luminance(open_r), 0.0001);
-    float seen_up = ae3d_shaders_lit_luminance(over) / max(ae3d_shaders_lit_luminance(open_up), 0.0001);
+    float seen_up = over / max(open_up, 0.0001);
     float seen = clamp(max(seen_r, seen_up), 0.0, 1.0);
     float kept = clamp(pow(ndotv + seen, exp2(-16.0 * rough - 1.0)) - 1.0 + seen, 0.0, 1.0);
     float3 sky = ae3d_shaders_lit_sky_reflection(r, rough, sky_light, ae_smp_sky_light);
@@ -2357,36 +2406,21 @@ static float3 ae3d_shaders_lit_sky_seen_reflection(float3 r, float rough, float 
     return probed.xyz + mix(around / 3.14159265, sky, kept) * probed.w;
 }
 
-static float3 ae3d_shaders_lit_coat_sky_probed(float4 bounce, float3 base, float3 v, float3 coat_n, float coat, float coat_rough, constant WorldState& world, constant Surface& shading, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
-    if (probes.on == 0 || coat <= 0.0 || world.gi_off != 0 || shading.ibl == 0) {
-        return ae3d_shaders_lit_coat_sky(bounce, base, v, coat_n, coat, coat_rough, world, shading, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, reflections, reflection_maps, ae_smp_reflection_maps);
-    }
-    float nv = clamp(dot(coat_n, v), 0.001, 1.0);
-    float3 covered = base * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(nv));
-    float2 ab = brdf_lut.sample(ae_smp_brdf_lut, float2(nv, coat_rough)).xy;
-    float3 r = reflect(-v, coat_n);
-    float3 open_n = ae3d_shaders_lit_sky_irradiance(coat_n, sky_irradiance, ae_smp_sky_irradiance);
-    float3 open_r = ae3d_shaders_lit_sky_irradiance(r, sky_irradiance, ae_smp_sky_irradiance);
-    float3 open_up = ae3d_shaders_lit_sky_irradiance(float3(0.0, 1.0, 0.0), sky_irradiance, ae_smp_sky_irradiance);
-    Probed found = ae3d_shaders_lit_ddgi_irradiance(coat_n, v, r, open_n, open_r, open_up, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
-    float3 reflected = ae3d_shaders_lit_sky_seen_reflection(r, coat_rough, nv, found.reflected, open_r, found.overhead, open_up, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
-    return covered + mix(reflected, bounce.xyz, bounce.w) * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
-}
-
-static float3 ae3d_shaders_lit_sky_lit_probed(float4 bounce, float3 n, float3 v, float3 about, float3 albedo, float3 f0, float f90, float rough, float metal_, float ndotv, constant WorldState& world, constant Surface& shading, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant DrawMaterial& material, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
+static SkyLit ae3d_shaders_lit_sky_lit_probed(int coated, float4 bounce, float3 n, float3 v, float3 about, float3 albedo, float3 f0, float f90, float rough, float metal_, float ndotv, constant WorldState& world, constant Surface& shading, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant DrawMaterial& material, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
     if (world.gi_off != 0) {
-        return float3(0.0);
+        return SkyLit{float3(0.0), float3(0.0), 0.0};
     }
     float3 f = f0 + (max(float3((1.0 - rough) * f90), f0) - f0) * pow(1.0 - ndotv, 5.0);
     float3 kd = (float3(1.0) - f) * (1.0 - metal_);
     float3 r = reflect(-v, about);
     float3 irradiance = ae3d_shaders_lit_sky_irradiance(n, sky_irradiance, ae_smp_sky_irradiance);
     float3 open_r = ae3d_shaders_lit_sky_irradiance(r, sky_irradiance, ae_smp_sky_irradiance);
-    float3 open_up = ae3d_shaders_lit_sky_irradiance(float3(0.0, 1.0, 0.0), sky_irradiance, ae_smp_sky_irradiance);
+    float open_up = ae3d_shaders_lit_luminance(ae3d_shaders_lit_sky_irradiance(float3(0.0, 1.0, 0.0), sky_irradiance, ae_smp_sky_irradiance));
     float3 around = open_r;
-    float3 over = open_up;
+    float over = open_up;
     if (probes.on != 0) {
-        Probed found = ae3d_shaders_lit_ddgi_irradiance(n, v, r, irradiance, open_r, open_up, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+        int mirrors = coated != 0 || shading.ibl != 0 && bounce.w < 1.0 ? 1 : 0;
+        Probed found = ae3d_shaders_lit_ddgi_irradiance(n, v, r, 1, mirrors, irradiance, open_r, open_up, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
         irradiance = found.irradiance;
         around = found.reflected;
         over = found.overhead;
@@ -2394,19 +2428,62 @@ static float3 ae3d_shaders_lit_sky_lit_probed(float4 bounce, float3 n, float3 v,
     if (material.diffuse_transmission.w > 0.0) {
         float3 behind = ae3d_shaders_lit_sky_irradiance(-n, sky_irradiance, ae_smp_sky_irradiance);
         if (probes.on != 0) {
-            Probed back = ae3d_shaders_lit_ddgi_irradiance(-n, v, r, behind, open_r, open_up, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+            Probed back = ae3d_shaders_lit_ddgi_irradiance(-n, v, r, 1, 0, behind, open_r, open_up, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
             behind = back.irradiance;
         }
         irradiance = irradiance * (1.0 - material.diffuse_transmission.w) + behind * material.diffuse_transmission.xyz * material.diffuse_transmission.w;
     }
     float3 diffuse = kd * albedo * irradiance / 3.14159265;
     if (shading.ibl == 0) {
-        return diffuse;
+        return SkyLit{diffuse, around, over};
     }
     float2 ab = brdf_lut.sample(ae_smp_brdf_lut, float2(ndotv, rough)).xy;
-    float3 reflected = ae3d_shaders_lit_sky_seen_reflection(r, rough, ndotv, around, open_r, over, open_up, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
-    float3 specular = mix(reflected, bounce.xyz, bounce.w) * (f0 * ab.x + float3(f90 * ab.y));
-    return diffuse + specular * shading.ibl_intensity;
+    float3 reflected = bounce.xyz;
+    if (bounce.w < 1.0) {
+        float3 sky = ae3d_shaders_lit_sky_seen_reflection(r, rough, ndotv, around, open_r, over, open_up, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
+        reflected = mix(sky, bounce.xyz, bounce.w);
+    }
+    float3 specular = reflected * (f0 * ab.x + float3(f90 * ab.y));
+    return SkyLit{diffuse + specular * shading.ibl_intensity, around, over};
+}
+
+static float3 ae3d_shaders_lit_coat_sky(float4 bounce, float3 base, float3 v, float3 coat_n, float coat, float coat_rough, constant WorldState& world, constant Surface& shading, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
+    if (coat <= 0.0 || world.gi_off != 0) {
+        return base;
+    }
+    float nv = clamp(dot(coat_n, v), 0.001, 1.0);
+    float3 covered = base * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(nv));
+    if (shading.ibl == 0) {
+        return covered;
+    }
+    float2 ab = brdf_lut.sample(ae_smp_brdf_lut, float2(nv, coat_rough)).xy;
+    float3 seen = mix(ae3d_shaders_lit_scene_reflection(FragPos, reflect(-v, coat_n), coat_rough, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps), bounce.xyz, bounce.w);
+    return covered + seen * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
+}
+
+static float3 ae3d_shaders_lit_coat_sky_probed(float4 bounce, SkyLit under, int same_face, float3 v, float3 coat_n, float coat, float coat_rough, constant WorldState& world, constant Surface& shading, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, texture2d<float> sky_light, sampler ae_smp_sky_light, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut, float3 FragPos, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
+    if (probes.on == 0 || coat <= 0.0 || world.gi_off != 0 || shading.ibl == 0) {
+        return ae3d_shaders_lit_coat_sky(bounce, under.light, v, coat_n, coat, coat_rough, world, shading, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, reflections, reflection_maps, ae_smp_reflection_maps);
+    }
+    float nv = clamp(dot(coat_n, v), 0.001, 1.0);
+    float3 covered = under.light * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(nv));
+    float2 ab = brdf_lut.sample(ae_smp_brdf_lut, float2(nv, coat_rough)).xy;
+    float3 reflected = bounce.xyz;
+    if (bounce.w < 1.0) {
+        float3 r = reflect(-v, coat_n);
+        float3 open_r = ae3d_shaders_lit_sky_irradiance(r, sky_irradiance, ae_smp_sky_irradiance);
+        float open_up = ae3d_shaders_lit_luminance(ae3d_shaders_lit_sky_irradiance(float3(0.0, 1.0, 0.0), sky_irradiance, ae_smp_sky_irradiance));
+        float3 around = under.around;
+        float over = under.over;
+        if (same_face == 0) {
+            Probed found = ae3d_shaders_lit_ddgi_irradiance(coat_n, v, r, 0, 1, open_r, open_r, open_up, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+            around = found.reflected;
+            over = found.overhead;
+        }
+        float3 sky = ae3d_shaders_lit_sky_seen_reflection(r, coat_rough, nv, around, open_r, over, open_up, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
+        reflected = mix(sky, bounce.xyz, bounce.w);
+    }
+    return covered + reflected * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
 }
 
 static float ae3d_shaders_lit_caustic_web(float2 uv, float t, constant Surface& shading) {
@@ -2495,6 +2572,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     texture2d<float> shadow_map [[texture(7)]], sampler ae_smp_shadow_map [[sampler(7)]],
     texture2d<float> lamp_shadow_map [[texture(8)]], sampler ae_smp_lamp_shadow_map [[sampler(8)]],
     texture2d<float> sky_irradiance [[texture(15)]], sampler ae_smp_sky_irradiance [[sampler(15)]],
+    texture2d<float> sky_light [[texture(13)]], sampler ae_smp_sky_light [[sampler(13)]],
     texture2d<float> surface_map [[texture(5)]], sampler ae_smp_surface_map [[sampler(5)]],
     texture2d_array<float> layer_maps [[texture(6)]], sampler ae_smp_layer_maps [[sampler(6)]],
     texture2d<float> scene_depth [[texture(2)]], sampler ae_smp_scene_depth [[sampler(2)]],
@@ -2502,7 +2580,6 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     texture2d<float> damage_mask [[texture(3)]], sampler ae_smp_damage_mask [[sampler(3)]],
     texture2d_array<float> decal_maps [[texture(12)]], sampler ae_smp_decal_maps [[sampler(12)]],
     texture2d<float> occlusion_map [[texture(9)]], sampler ae_smp_occlusion_map [[sampler(9)]],
-    texture2d<float> sky_light [[texture(13)]], sampler ae_smp_sky_light [[sampler(13)]],
     texture2d_array<float> reflection_maps [[texture(16)]],
     texture2d<float> brdf_lut [[texture(14)]], sampler ae_smp_brdf_lut [[sampler(14)]],
     texture2d<float> ddgi_irradiance [[texture(10)]], sampler ae_smp_ddgi_irradiance [[sampler(10)]],
@@ -2587,7 +2664,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                     continue;
                 }
             }
-            float3 blade_one = ae3d_shaders_lit_blade_light(world.lights[blade_gi], blade_n, blade_view, FragPos);
+            float3 blade_one = ae3d_shaders_lit_blade_light(world.lights[blade_gi], blade_n, blade_view, FragPos, material);
             blade_lo = blade_lo + (blade_gi == 0 ? blade_one * (blade_shaded * blade_sunlit) : blade_one);
         }
         if (grid.dims.w > 0.5) {
@@ -2601,7 +2678,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 if (blade_far2 >= blade_cl.reach * blade_cl.reach) {
                     continue;
                 }
-                float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
+                float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos, material) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
                 if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, float3(0.333)) > 0.002) {
                     blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
                 }
@@ -2616,9 +2693,10 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 blade_reach = blade_reach * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
             }
             float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
-            blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
+            blade_colour = mix(blade_colour, ae3d_shaders_lit_fog_light(FragPos - eye.position, weather, sky_light, ae_smp_sky_light), clamp(blade_haze, 0.0, 1.0));
         }
-        ae_out.out_colour = float4(blade_colour, 1.0);
+        float blade_film = eye.film != 0 ? 0.0 : 1.0;
+        ae_out.out_colour = float4(blade_colour, blade_film);
         ae_out.out_velocity = float4(moved, 0.0, 0.0);
         return ae_out;
     }
@@ -2667,11 +2745,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             tex_colour = mix(tex_colour, colour_map.sample(ae_smp_colour_map, FlipNext.xy), FlipNext.z);
         }
     }
-    if (tex_colour.w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, uv, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, BindPos, cut)) {
         discard_fragment();
     }
     float detail_weight = 0.0;
-    if (material.detail_scale > 0.0 && tri_on == 0 && material.layers == 0) {
+    if (material.detail_scale > 0.0 && tri_on == 0 && (material.layers == 0 || material.triplanar <= 0.0)) {
         float away = length(FragPos - eye.position);
         detail_weight = material.detail_strength * (1.0 - smoothstep(material.detail_fade * 0.5, material.detail_fade, away));
     }
@@ -2714,7 +2792,13 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             norm = normalize(gr.normal);
         } else {
             Frame gf = ae3d_shaders_lit_cotangent_frame(norm, FragPos, fragTexCoord);
-            norm = normalize((float3x3(gf.tangent, gf.bitangent, gf.normal) * gr.normal));
+            float3 bumps = gr.normal;
+            if (detail_weight > 0.0) {
+                float grain_at = material.layer_scale.x * material.detail_scale;
+                float3 bump = layer_maps.sample(ae_smp_layer_maps, (uv * grain_at), uint(rint(4.0)), gradient2d((uv_dx * grain_at), (uv_dy * grain_at))).xyz * 2.0 - float3(1.0);
+                bumps = float3(bumps.xy + bump.xy * (detail_weight * world.normal_strength * material.normal_strength), bumps.z);
+            }
+            norm = normalize((float3x3(gf.tangent, gf.bitangent, gf.normal) * bumps));
         }
         normal_variance = gr.variance;
     } else if (material.normal_map != 0) {
@@ -2780,8 +2864,16 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     float3 albedo4 = albedo3;
     if (detail_weight > 0.0) {
-        float3 fine = colour_map.sample(ae_smp_colour_map, (uv * material.detail_scale)).rgb;
-        float3 mean = max(colour_map.sample(ae_smp_colour_map, uv, level(16.0)).rgb, float3(0.02));
+        float3 fine = float3(1.0);
+        float3 mean = float3(1.0);
+        if (material.layers > 0) {
+            float fine_at = material.layer_scale.x * material.detail_scale;
+            fine = layer_maps.sample(ae_smp_layer_maps, (uv * fine_at), uint(rint(0.0)), gradient2d((uv_dx * fine_at), (uv_dy * fine_at))).rgb;
+            mean = max(layer_maps.sample(ae_smp_layer_maps, uv, uint(rint(0.0)), level(16.0)).rgb, float3(0.02));
+        } else {
+            fine = colour_map.sample(ae_smp_colour_map, (uv * material.detail_scale)).rgb;
+            mean = max(colour_map.sample(ae_smp_colour_map, uv, level(16.0)).rgb, float3(0.02));
+        }
         albedo4 = albedo3 * mix(float3(1.0), clamp(fine / mean, float3(0.0), float3(2.0)), detail_weight);
     }
     float3 albedo5 = albedo4;
@@ -2834,7 +2926,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         coat = 0.0;
         normal_variance = 0.0;
     }
-    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData});
+    float baked = mix(1.0, Occlusion, world.occlusion_strength);
+    if (material.occlusion_map != 0) {
+        baked = baked * (1.0 + material.occlusion_strength * (surface_map.sample(ae_smp_surface_map, uv).x - 1.0));
+    }
+    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, baked, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData});
     float own_alpha = tex_colour.w;
     float3 own_light = float3(0.0);
     if (inside == 0) {
@@ -2842,6 +2938,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         norm = own.normal;
         rough = own.rough;
         metal_ = own.metal_;
+        baked = own.occlusion;
         own_alpha = own.alpha;
         own_light = own.emissive;
     }
@@ -2891,8 +2988,8 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way, FragPos);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
-    float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
-    float wet = wet0 * wet0;
+    float level_ = clamp(norm.y, 0.0, 1.0);
+    float wet = world.wetness * level_ * level_;
     if (damage.on == 2) {
         wet = damaged.x;
     }
@@ -2901,7 +2998,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (wet > 0.001) {
         float soak = wet * material.porosity * (1.0 - metal_);
         float film = wet * (1.0 - material.porosity);
-        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
         adjusted = max(mix(soaked, 0.05, film), 0.08);
         wet_mirror = film * 0.7;
@@ -2935,7 +3032,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         }
     }
     bool traced = world.rays != 0 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
-    if (traced && world.rays == 1 && shading.shadows != 0 && world.light_count > 0 && world.lights[0].kind == 1) {
+    if (traced && world.rays == 1 && shading.shadows != 0 && world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
         shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal, scene, cuts, FragPos, world, shading, eye, ae_frag_coord));
         if (material.diffuse_transmission.w > 0.0) {
             shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal, scene, cuts, FragPos, world, shading, eye, ae_frag_coord));
@@ -2995,15 +3092,14 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             lo = lo + lit * shade;
         }
     }
-    float baked_ao = 1.0;
-    if (material.occlusion_map != 0) {
-        baked_ao = 1.0 + material.occlusion_strength * (surface_map.sample(ae_smp_surface_map, uv).x - 1.0);
+    if (world.ray_occlusion > 0.0) {
+        float hidden = 0.0;
+        if (traced) {
+            hidden = ae3d_shaders_lit_ray_occluded(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
+        }
+        baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * ae3d_shaders_lit_quad_mean(hidden, ae_frag_coord), 0.0, 1.0));
     }
-    float shut0 = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map) * baked_ao;
-    float shut = shut0;
-    if (traced && world.ray_occlusion > 0.0) {
-        shut = shut0 * ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
-    }
+    float shut = baked * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
     float4 bounce = float4(0.0);
     float rough_limit = reflections.rough_limit;
     if (material.reflection_limit > 0.0) {
@@ -3034,7 +3130,11 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             coat_bounce = float4(coat_light.xyz, coat_light.w * coat_fade);
         }
     }
-    float3 colour0 = ae3d_shaders_lit_coat_sky_probed(coat_bounce, ae3d_shaders_lit_sky_lit_probed(bounce, norm, view_dir, about, albedo, f0, f90, adjusted, metal_, ndotv, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, material, reflections, reflection_maps, ae_smp_reflection_maps), view_dir, coat_n, coat, coat_rough, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, reflections, reflection_maps, ae_smp_reflection_maps) * shut + lo;
+    float3 apart = abs(norm - coat_n) + abs(about - coat_n);
+    int same_face = apart.x + apart.y + apart.z == 0.0 ? 1 : 0;
+    int coated = coat > 0.0 && coat_bounce.w < 1.0 ? same_face : 0;
+    SkyLit under = ae3d_shaders_lit_sky_lit_probed(coated, bounce, norm, view_dir, about, albedo, f0, f90, adjusted, metal_, ndotv, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, material, reflections, reflection_maps, ae_smp_reflection_maps);
+    float3 colour0 = ae3d_shaders_lit_coat_sky_probed(coat_bounce, under, same_face, view_dir, coat_n, coat, coat_rough, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, reflections, reflection_maps, ae_smp_reflection_maps) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     float3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm, shading, world) * albedo;
     float3 colour3 = colour2 * material.exposure;
@@ -3073,7 +3173,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             fog_reach = distance_to_camera * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
         }
         float haze = smoothstep(weather.fog_start, weather.fog_end, fog_reach) * weather.fog_intensity;
-        colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
+        colour = mix(colour4, ae3d_shaders_lit_fog_light(FragPos - eye.position, weather, sky_light, ae_smp_sky_light), clamp(haze, 0.0, 1.0));
     }
     float final0 = own_alpha * material.alpha;
     float final1 = final0;
@@ -3083,6 +3183,9 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     float final_alpha = final1;
     if (material.blend != 0) {
         final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
+    } else if (eye.film != 0) {
+        level_ = clamp(normalize(Normal).y, 0.0, 1.0);
+        final_alpha = (1.0 - material.porosity) * level_ * level_;
     }
     ae_out.out_colour = float4(colour, final_alpha);
     ae_out.out_velocity = float4(moved, 0.0, 0.0);

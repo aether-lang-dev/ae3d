@@ -37,7 +37,7 @@ wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *
         field("push", "strength", offsetof(Pushers, strength))
         surface() quote | s: HookSurface | {
             glow = tint * rgb(texture(straw, s.uv)) * sheen + vec3(s.data.z, 0.0, 0.0)  // a red of the instance's own
-            return HookSurface { albedo: s.albedo, normal: s.normal, rough: s.rough, metal: s.metal,
+            return HookSurface { albedo: s.albedo, normal: s.normal, rough: s.rough, metal: s.metal, occlusion: s.occlusion,
                                  emissive: s.emissive + glow, alpha: s.alpha, position: s.position, uv: s.uv,
                                  colour: s.colour, eye: s.eye, time: s.time, data: s.data }
         }
@@ -106,6 +106,7 @@ for a cutout, not the hook's.
 | `albedo` | the material's colour, its texture, its tint, its layers and decals | yes |
 | `normal` | the normal in the world, normal map and all | yes |
 | `rough`, `metal` | roughness and metallic | yes |
+| `occlusion` | how much of the sky the surface sees by its bakes, the mesh's times its material's map: 1 all of it | yes: what the sky's and the probes' light on it is scaled by, diffuse and reflected, and no light's (#1912). A road under a car that knows where the car is lowers it there, and keeps the sun beside it. Where the rays measure the sky (`engine.set_ray_occlusion`), the darker of the two counts |
 | `emissive` | a light of the surface's own, added after the lighting and before the fog (none as given) | yes |
 | `alpha` | the texture's alpha | yes: times the material's, as the texture's was |
 | `position` | where the pixel is | no |
