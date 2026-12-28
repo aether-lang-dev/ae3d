@@ -72,6 +72,26 @@ The filters, set in the block or called with the Overlaps first:
 | `overlap_statics(on)` | Whether the static world is hit (true by default) |
 | `overlap_moving(on)` | Whether bodies that move are hit (true by default) |
 
+## Asked before a figure is put somewhere
+
+`physics.ragdoll_inside(r, by)` reads every bone of a figure at once: how deep
+the deepest of them would lie in something that moves (another figure's bone, a
+Rigidbody), were the figure moved by `by`. Ask it before you place a figure or
+call `character.resume`. Bones put inside another body are not always pushed
+out again: a shin put where another figure's hips and waist meet is pushed from
+both sides at once, and stays (#1090).
+
+```aether
+room = physics.ragdoll_inside(r, core.v3_sub(to, behaviour.object_position(o)))
+if room.depth < 0.02 { behaviour.object_set_position(o, to) }
+```
+
+`object`, `ragdoll`, `bone` and `other_bone` say which thing and which bones.
+`physics.ragdoll_put_in(r)` is the same reading for the last time the figure
+was put somewhere, taken in the step that put it there, so a placement nobody
+asked about first can still be caught. The static world is not read: a figure's
+feet touch the ground it stands on.
+
 ## Asked of models
 
 `overlap.models(hits, list, volume)` and `overlap.model(hits, m, volume)`
