@@ -2820,6 +2820,39 @@ faded_out(pixel: vec2, fade: float, turn: float) -> bool {
     return fract(grain + turn) < fade
 }
 
+// Whether a cutout's pixel is a hole (#1362). Near, where a texel is a pixel
+// or more, its texture's alpha against the cutout. Where the picture is drawn
+// smaller its levels hold the share of the texels under a pixel that are kept
+// (vktexture.cutout_levels), and one cutoff for all would keep the whole card
+// or none of it: there each pixel has a level of its own between 0 and 1 to
+// be under, so that share of the pixels is kept (C. Wyman, M. McGuire,
+// "Hashed Alpha Testing", I3D 2017). The level is interleaved gradient noise
+// over the screen, which spreads the kept pixels evenly however few a card
+// has, moved on by the plane the pixel is in, in the model (`at`, its place
+// there): one step over a flat card, so the noise stays even on it, and
+// another on a card behind it, so the two are not thinned at the same
+// pixels. The step is the plane's way by the R3 sequence's three (M.
+// Roberts, 2018) and its distance sixteen to a unit, a turn every few
+// centimetres of a model in metres. `turn` moves it on each frame where the
+// temporal pass folds the frames into the greys between. The prepass and the
+// lit draw hand it the same and keep the same pixels. A surface that blends
+// has its alpha for that, and keeps the one cutoff.
+@quotable
+cut_away(alpha: float, cutout: float, blend: int, uv: vec2, texels: vec2, pixel: vec2, at: vec3, turn: float) -> bool {
+    across = dfdx_v2(uv * texels)
+    down = dfdy_v2(uv * texels)
+    small = clamp(0.5 * log2(max(max(dot_v2(across, across), dot_v2(down, down)), 1.0)), 0.0, 1.0)
+    out_of = cross(dfdx_v3(at), dfdy_v3(at))
+    if small <= 0.0 || blend != 0 || alpha >= 1.0 || alpha <= 0.0 {
+        return alpha < cutout
+    }
+    way = out_of * inversesqrt(max(dot(out_of, out_of), 1e-30))
+    step_on = dot(way, at * 16.0 + vec3(0.8191725, 0.6710436, 0.5497005))
+    grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y))
+    level = fract(grain + turn + step_on)
+    return alpha < mix(cutout, level, small)
+}
+
 // A sectioned model's pixel above its plane, in the world (#1115): not
 // drawn.
 @quotable
@@ -2894,7 +2927,19 @@ splat_cover(p: vec3, count: int, data: vec4[96]) -> float {
     return most
 }
 
+// The screen's occlusion on a surface: in x the light one filtered read of the
+// map at `uv` leaves it, by how much that counts, which is in y; neither
+// where the read is of a surface at another depth than `w`.
+@quotable
+occlusion_read(uv: vec2, w: float, occlusion_map: Texture) -> vec2 {
+    found = xyz(texture(occlusion_map, uv))
+    return if (abs(found.y - w) > 0.05 * w) { splat2(0.0) } else { xz(found) }
+}
+
 // Mode 2 reads this frame's depth prepass. Mode 1 reprojects history.
+// Four filtered reads half a texel off each way are the 3 by 3 tent filter,
+// which is the least that takes in every turn the occlusion's noise gives
+// its neighbours; each read counts only where it is of this surface.
 @quotable
 screen_occlusion(history: int, clip_now: vec4, previous: vec4, occlusion_map: Texture) -> float {
     clip_prev = if (history == 2) { clip_now } else { previous }
@@ -2905,11 +2950,12 @@ screen_occlusion(history: int, clip_now: vec4, previous: vec4, occlusion_map: Te
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
         return 1.0
     }
-    found = xy(texture(occlusion_map, uv))
-    if abs(found.y - clip_prev.w) > 0.05 * clip_prev.w {
-        return 1.0
-    }
-    return found.x
+    half = splat2(0.5) / texture_size(occlusion_map)
+    sum = occlusion_read(uv + vec2(half.x, half.y), clip_prev.w, occlusion_map) +
+          occlusion_read(uv + vec2(-half.x, half.y), clip_prev.w, occlusion_map) +
+          occlusion_read(uv + vec2(half.x, -half.y), clip_prev.w, occlusion_map) +
+          occlusion_read(uv - vec2(half.x, half.y), clip_prev.w, occlusion_map)
+    return if (sum.y > 0.0) { sum.x / sum.y } else { 1.0 }
 }
 
 // The octahedral sky map (ae3d.skylight's arithmetic).
@@ -3181,7 +3227,9 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity
                 blade_colour = mix_v3(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0))
             }
-            return LitOut { colour: vec4(blade_colour, 1.0), velocity: moved }
+            // A blade holds no film for the screen's reflection of a wet plane.
+            blade_film = if (eye.film != 0) { 0.0 } else { 1.0 }
+            return LitOut { colour: vec4(blade_colour, blade_film), velocity: moved }
         }
 
         // Parallax occlusion (#1264): the uv the eye's ray meets the
@@ -3243,7 +3291,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 tex_colour = mix_v4(tex_colour, texture(colour_map, xy_v3(f.FlipNext)), f.FlipNext.z)
             }
         }
-        if tex_colour.w < material.cutout {
+        if material.cutout > 0.0 && cut_away(tex_colour.w, material.cutout, material.blend, uv, texture_size(colour_map), frag_coord(), f.BindPos, cut.fade_turn) {
             discard()
         }
         detail_weight = 0.0
@@ -3718,6 +3766,12 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             final_alpha = own_alpha * opacity * f.ParticleAlpha *
                           soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection,
                                     eye.position, f.FragPos)
+        } else if eye.film != 0 {
+            // How much of a film of water it would hold, for the screen's
+            // reflection of a wet plane (shaders.ssr, #1453): what its pores
+            // do not take, where it faces up.
+            level = clamp(normalize(f.Normal).y, 0.0, 1.0)
+            final_alpha = (1.0 - material.porosity) * level * level
         }
         return LitOut { colour: vec4(colour, final_alpha), velocity: moved }
     }
@@ -3834,7 +3888,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity
                 blade_colour = mix_v3(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0))
             }
-            return LitOut { colour: vec4(blade_colour, 1.0), velocity: moved }
+            // A blade holds no film for the screen's reflection of a wet plane.
+            blade_film = if (eye.film != 0) { 0.0 } else { 1.0 }
+            return LitOut { colour: vec4(blade_colour, blade_film), velocity: moved }
         }
 
         // Parallax occlusion (#1264): the uv the eye's ray meets the
@@ -3896,7 +3952,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 tex_colour = mix_v4(tex_colour, texture(colour_map, xy_v3(f.FlipNext)), f.FlipNext.z)
             }
         }
-        if tex_colour.w < material.cutout {
+        if material.cutout > 0.0 && cut_away(tex_colour.w, material.cutout, material.blend, uv, texture_size(colour_map), frag_coord(), f.BindPos, cut.fade_turn) {
             discard()
         }
         detail_weight = 0.0
@@ -4441,6 +4497,12 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             final_alpha = own_alpha * opacity * f.ParticleAlpha *
                           soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection,
                                     eye.position, f.FragPos)
+        } else if eye.film != 0 {
+            // How much of a film of water it would hold, for the screen's
+            // reflection of a wet plane (shaders.ssr, #1453): what its pores
+            // do not take, where it faces up.
+            level = clamp(normalize(f.Normal).y, 0.0, 1.0)
+            final_alpha = (1.0 - material.porosity) * level * level
         }
         return LitOut { colour: vec4(colour, final_alpha), velocity: moved }
     }
@@ -5994,7 +6056,7 @@ lit_depth_pixel(cut: Cut, wounds: Wounds, material: DrawMaterial, colour_map: Te
         if wounds.count > 0 && wound_depth(f.BindPos, wounds.count, wounds.data) < wounds.core {
             discard()
         }
-        if material.cutout > 0.0 && texture(colour_map, f.fragTexCoord).w < material.cutout {
+        if material.cutout > 0.0 && cut_away(texture(colour_map, f.fragTexCoord).w, material.cutout, 0, f.fragTexCoord, texture_size(colour_map), frag_coord(), f.BindPos, cut.fade_turn) {
             discard()
         }
         return 0.0
@@ -6210,7 +6272,7 @@ pick_pixel(draw: Draw, material: DrawMaterial, cut: Cut, wounds: Wounds, eye: Ey
         } else {
             tex_colour = texture(colour_map, f.fragTexCoord)
         }
-        if tex_colour.w < material.cutout {
+        if material.cutout > 0.0 && cut_away(tex_colour.w, material.cutout, material.blend, f.fragTexCoord, texture_size(colour_map), frag_coord(), f.BindPos, cut.fade_turn) {
             discard()
         }
         if material.blend != 0 && tex_colour.w * material.alpha < 0.5 {

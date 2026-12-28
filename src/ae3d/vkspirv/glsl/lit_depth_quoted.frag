@@ -144,6 +144,21 @@ float ae3d_shaders_lit_wound_depth(vec3 p) {
     return best;
 }
 
+bool ae3d_shaders_lit_cut_away(float alpha, int blend, vec2 texels, vec2 pixel) {
+    vec2 across = dFdx(fragTexCoord * texels);
+    vec2 down = dFdy(fragTexCoord * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    vec3 out_of = cross(dFdx(BindPos), dFdy(BindPos));
+    if (small <= 0.0 || blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    vec3 way = out_of * inversesqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + vec3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level, small);
+}
+
 void main() {
     if (ae3d_shaders_lit_clipped_away(BindPos)) {
         discard;
@@ -151,7 +166,7 @@ void main() {
     if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos) < wounds.core) {
         discard;
     }
-    if (material.cutout > 0.0 && texture(colour_map, fragTexCoord).w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(texture(colour_map, fragTexCoord).w, 0, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy)) {
         discard;
     }
     // kept
