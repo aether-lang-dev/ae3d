@@ -1741,28 +1741,34 @@ float ae3d_shaders_lit_ray_lamp_factor(vec3 lamp) {
     return 1.0;
 }
 
-float ae3d_shaders_lit_ray_occlusion_factor() {
+float ae3d_shaders_lit_ray_occluded() {
     vec3 surface = normalize(Normal);
     vec3 origin = FragPos + surface * clamp(length(FragPos) * 0.000002, 0.004, 0.02);
     vec3 side = normalize(cross(surface, abs(surface.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 up = cross(side, surface);
-    vec2 pixel = gl_FragCoord.xy;
-    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y) + 0.37);
+    vec2 corner = floor(gl_FragCoord.xy * 0.5);
+    vec2 own = floor(gl_FragCoord.xy) - corner * 2.0;
+    float tap = own.x + own.y * 2.0;
+    float grain = fract(52.9829189 * fract(0.06711056 * corner.x + 0.00583715 * corner.y) + 0.37);
     float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
-    float blocked = 0.0;
-    for (int i = 0; i < 4; i += 1) {
-        float u = (float(i) + 0.5) / 4.0;
-        float sin_theta = sqrt(u);
-        float cos_theta = sqrt(1.0 - u);
-        float angle = float(i) * 2.3999632 + turn;
-        vec3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
-        float radial = fract(grain * 13.0 + float(eye.ray_frame) * 0.7548776662 + float(i) * 0.25);
-        float limit = world.ray_occlusion - max(world.ray_occlusion - 0.12, 0.0) * (0.25 * radial);
-        if (limit > 0.12 && ae3d_shaders_lit_ray_hit(origin, 0.12, direction, limit)) {
-            blocked = blocked + 1.0;
-        }
+    float u = (tap + 0.5) / 4.0;
+    float sin_theta = sqrt(u);
+    float cos_theta = sqrt(1.0 - u);
+    float angle = tap * 2.3999632 + turn;
+    vec3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
+    float radial = fract(grain * 13.0 + float(eye.ray_frame) * 0.7548776662 + tap * 0.25);
+    float limit = world.ray_occlusion - max(world.ray_occlusion - 0.12, 0.0) * (0.25 * radial);
+    if (limit > 0.12 && ae3d_shaders_lit_ray_hit(origin, 0.12, direction, limit)) {
+        return 1.0;
     }
-    return clamp(1.0 - world.ray_occlusion_strength * blocked / 4.0, 0.0, 1.0);
+    return 0.0;
+}
+
+float ae3d_shaders_lit_quad_mean(float x) {
+    vec2 at = gl_FragCoord.xy;
+    vec2 toward = vec2(0.5) - (floor(at) - floor(at * 0.5) * 2.0);
+    float across = x + dFdxFine(x) * toward.x;
+    return across + dFdyFine(across) * toward.y;
 }
 
 vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
@@ -2730,8 +2736,12 @@ void main() {
             lo = lo + lit * shade;
         }
     }
-    if (traced && world.ray_occlusion > 0.0) {
-        baked = min(baked, ae3d_shaders_lit_ray_occlusion_factor());
+    if (world.ray_occlusion > 0.0) {
+        float hidden = 0.0;
+        if (traced) {
+            hidden = ae3d_shaders_lit_ray_occluded();
+        }
+        baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * ae3d_shaders_lit_quad_mean(hidden), 0.0, 1.0));
     }
     float shut = baked * ae3d_shaders_lit_screen_occlusion();
     vec4 bounce = vec4(0.0);

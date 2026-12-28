@@ -2027,28 +2027,34 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
     return 1.0;
 }
 
-static float ae3d_shaders_lit_ray_occlusion_factor(instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
+static float ae3d_shaders_lit_ray_occluded(instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant Eye& eye, constant WorldState& world, float4 ae_frag_coord) {
     float3 surface = normalize(Normal);
     float3 origin = FragPos + surface * clamp(length(FragPos) * 0.000002, 0.004, 0.02);
     float3 side = normalize(cross(surface, abs(surface.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
     float3 up = cross(side, surface);
-    float2 pixel = ae_frag_coord.xy;
-    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y) + 0.37);
+    float2 corner = floor(ae_frag_coord.xy * 0.5);
+    float2 own = floor(ae_frag_coord.xy) - corner * 2.0;
+    float tap = own.x + own.y * 2.0;
+    float grain = fract(52.9829189 * fract(0.06711056 * corner.x + 0.00583715 * corner.y) + 0.37);
     float turn = 6.2831853 * fract(grain + float(eye.ray_frame) * 0.6180339887);
-    float blocked = 0.0;
-    for (int i = 0; i < 4; i += 1) {
-        float u = (float(i) + 0.5) / 4.0;
-        float sin_theta = sqrt(u);
-        float cos_theta = sqrt(1.0 - u);
-        float angle = float(i) * 2.3999632 + turn;
-        float3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
-        float radial = fract(grain * 13.0 + float(eye.ray_frame) * 0.7548776662 + float(i) * 0.25);
-        float limit = world.ray_occlusion - max(world.ray_occlusion - 0.12, 0.0) * (0.25 * radial);
-        if (limit > 0.12 && ae3d_shaders_lit_ray_hit(origin, 0.12, direction, limit, scene, cuts)) {
-            blocked = blocked + 1.0;
-        }
+    float u = (tap + 0.5) / 4.0;
+    float sin_theta = sqrt(u);
+    float cos_theta = sqrt(1.0 - u);
+    float angle = tap * 2.3999632 + turn;
+    float3 direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta;
+    float radial = fract(grain * 13.0 + float(eye.ray_frame) * 0.7548776662 + tap * 0.25);
+    float limit = world.ray_occlusion - max(world.ray_occlusion - 0.12, 0.0) * (0.25 * radial);
+    if (limit > 0.12 && ae3d_shaders_lit_ray_hit(origin, 0.12, direction, limit, scene, cuts)) {
+        return 1.0;
     }
-    return clamp(1.0 - world.ray_occlusion_strength * blocked / 4.0, 0.0, 1.0);
+    return 0.0;
+}
+
+static float ae3d_shaders_lit_quad_mean(float x, float4 ae_frag_coord) {
+    float2 at = ae_frag_coord.xy;
+    float2 toward = float2(0.5) - (floor(at) - floor(at * 0.5) * 2.0);
+    float across = x + dfdx(x) * toward.x;
+    return across + dfdy(across) * toward.y;
 }
 
 static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
@@ -3070,8 +3076,12 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             lo = lo + lit * shade;
         }
     }
-    if (traced && world.ray_occlusion > 0.0) {
-        baked = min(baked, ae3d_shaders_lit_ray_occlusion_factor(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord));
+    if (world.ray_occlusion > 0.0) {
+        float hidden = 0.0;
+        if (traced) {
+            hidden = ae3d_shaders_lit_ray_occluded(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
+        }
+        baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * ae3d_shaders_lit_quad_mean(hidden, ae_frag_coord), 0.0, 1.0));
     }
     float shut = baked * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
     float4 bounce = float4(0.0);

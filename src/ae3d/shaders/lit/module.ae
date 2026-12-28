@@ -58,7 +58,7 @@ import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, text
                        log2, reflect, texture, texture_lod, texture_size, floor_v2, floor_v3, fract_v2, fract_v3, clamp_v2,
                        abs_v2, splat2, splat3, splat4, float_of, int_of, uint_of_int, float_of_uint, mat2_of, mul_m2,
                        mul_m4, m4_col, mul_m3, mul_fm4, add_m4, mat4_cols, frag_coord, clip_depth, discard,
-                       dfdx_v2, dfdy_v2, dfdx_v3, dfdy_v3, fwidth_v3, texture_grad, abs_int, sin_v2, sin_v3, pow_v3,
+                       dfdx_fine, dfdy_fine, dfdx_v2, dfdy_v2, dfdx_v3, dfdy_v3, fwidth_v3, texture_grad, abs_int, sin_v2, sin_v3, pow_v3,
                        abs_v3, step, mod, mod_v2, ceil, exp2, log, inversesqrt, mul_cols3, mat4_rows, mul_transpose_m2,
                        vec4s_at_i, vec4s_of, floats_at_i, clamp_int, min_int, lane_at, lane_at_v3, vec3_xv, texel_fetch_at,
                        yzx, zy, zyx, xzy, xy_v3, vec3_of_v2, yx, AccelerationStructure, ray_query, ray_query_initialize,
@@ -4431,9 +4431,12 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // rays measure what the bakes did, so of the two the darker counts:
         // times each other, every baked corner was darkened twice (#1908).
         // What the rays do not hold keeps its bake.
-        if traced && world.ray_occlusion > 0.0 {
-            baked = min(baked, ray_occlusion_factor(scene, cuts, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion,
-                                                    world.ray_occlusion_strength))
+        if world.ray_occlusion > 0.0 {
+            // The mean of four pixels' rays, so it is taken where all four
+            // come, those past the rays' reach too.
+            hidden = 0.0
+            if traced { hidden = ray_occluded(scene, cuts, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion) }
+            baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * quad_mean(hidden), 0.0, 1.0))
         }
         shut = baked * screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
         bounce = splat4(0.0)
@@ -4614,7 +4617,7 @@ fn hand_on(s: *GpuShader) {
 //   - the key light's shadow by ray, the sun a disc of rays on a spiral
 //     (ray_shadow_factor), taken with the shadow map's, the nearer;
 //   - each lamp's by one ray to a spot on its face (ray_lamp_factor);
-//   - the sky's occlusion by rays over the hemisphere (ray_occlusion_factor);
+//   - the sky's occlusion by rays over the hemisphere (ray_occluded);
 //   - and the probes' irradiance (#537, ae3d.vkddgi) in place of the sky's
 //     where the probes are on (ddgi_irradiance).
 //
@@ -4874,33 +4877,51 @@ ray_shadow_factor(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_
 // its near mesh and traced against its far one, a few centimetres apart, so a
 // ray that started at the skin found the proxy and dotted every figure with
 // its own shadow.
+//
+// The four are shared (#1931): a device draws pixels four at a time, two by
+// two, of one triangle, so each traces one of the four rays, 1 where it hit,
+// and the caller takes the mean of all (quad_mean). It is what four a pixel
+// gave for a quarter of them, which were 4.5 of the scene's 11.6 ms at
+// 2560x1440 in a street of four hundred figures.
 @quotable
-ray_occlusion_factor(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_pos: vec3, ray_frame: int, reach: float,
-                     strength: float) -> float {
+ray_occluded(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_pos: vec3, ray_frame: int, reach: float) -> float {
     surface = normalize(normal)
     origin = frag_pos + surface * clamp(length_v3(frag_pos) * 0.000002, 0.004, 0.02)
     side = normalize(cross(surface, if (abs(surface.y) < 0.9) { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }))
     up = cross(side, surface)
-    pixel = frag_coord()
-    grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y) + 0.37)
+    // The four pixels' one noise, and which of its four rays is this one's.
+    corner = floor_v2(frag_coord() * 0.5)
+    own = floor_v2(frag_coord()) - corner * 2.0
+    tap = own.x + own.y * 2.0
+    grain = fract(52.9829189 * fract(0.06711056 * corner.x + 0.00583715 * corner.y) + 0.37)
     turn = 6.2831853 * fract(grain + float_of(ray_frame) * 0.6180339887)
-    blocked = 0.0
-    for (i = 0; i < 4; i++) {
-        u = (float_of(i) + 0.5) / 4.0
-        sin_theta = sqrt(u)
-        cos_theta = sqrt(1.0 - u)
-        angle = float_of(i) * 2.3999632 + turn
-        direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta
-        // Stratify the last quarter of the radius. A blocker there
-        // covers a decreasing share of the taps as it recedes, while
-        // the near contacts keep all four early-out visibility rays.
-        radial = fract(grain * 13.0 + float_of(ray_frame) * 0.7548776662 + float_of(i) * 0.25)
-        limit = reach - max(reach - 0.12, 0.0) * (0.25 * radial)
-        if limit > 0.12 && ray_hit(scene, cuts, origin, 0.12, direction, limit) {
-            blocked = blocked + 1.0
-        }
+    u = (tap + 0.5) / 4.0
+    sin_theta = sqrt(u)
+    cos_theta = sqrt(1.0 - u)
+    angle = tap * 2.3999632 + turn
+    direction = side * (cos(angle) * sin_theta) + up * (sin(angle) * sin_theta) + surface * cos_theta
+    // Stratify the last quarter of the radius. A blocker there
+    // covers a decreasing share of the taps as it recedes, while
+    // the near contacts keep all four early-out visibility rays.
+    radial = fract(grain * 13.0 + float_of(ray_frame) * 0.7548776662 + tap * 0.25)
+    limit = reach - max(reach - 0.12, 0.0) * (0.25 * radial)
+    if limit > 0.12 && ray_hit(scene, cuts, origin, 0.12, direction, limit) {
+        return 1.0
     }
-    return clamp(1.0 - strength * blocked / 4.0, 0.0, 1.0)
+    return 0.0
+}
+
+// The mean of `x` over the two by two pixels a device draws together
+// (Penner, "Shader Amortization using Pixel Quad Message Passing", GPU Pro 2,
+// 2011): half way to the pixel beside it, then half way to the row over or
+// under. All four of them are of the triangle being drawn, those outside it
+// too, so nothing of another surface comes in; and all four must reach it.
+@quotable
+quad_mean(x: float) -> float {
+    at = frag_coord()
+    toward = splat2(0.5) - (floor_v2(at) - floor_v2(at * 0.5) * 2.0)
+    across = x + dfdx_fine(x) * toward.x
+    return across + dfdy_fine(across) * toward.y
 }
 
 // A lamp's shadow: one ray from the surface to the lamp, stopped short of

@@ -1426,12 +1426,15 @@ holds the folded frame to the same half-lit edge as four rays
 
 Occlusion by ray: `engine.set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
 with the rays and the occlusion (`engine.set_ssao`) both on. The scene
-shader traces four cosine-weighted rays into the hemisphere over every
-lit pixel, each stopped at the occlusion's reach, on the same turned
+shader traces four cosine-weighted rays into the hemisphere for every
+four pixels, each stopped at the occlusion's reach, on the same turned
 spiral as the sun's taps, and darkens the sky's light by the share that
-hit -- the share
+hit. The four pixels are those the device draws together, two by two and of
+one triangle: each traces one of the four rays and takes the mean of all
+(`quad_mean`, after Penner, GPU Pro 2, 2011), where four a pixel cost three
+times as much (#1931). It is the share
 of the sky the point does not see, from the scene itself, with no screen
-edge or hidden surface for a depth-based estimate to miss -- and the
+edge or hidden surface for a depth-based estimate to miss, and the
 screen-space pass is not drawn. The rays start a hand's breadth out,
 since a crowd figure is drawn from its near mesh and traced against its
 far one, a few centimetres apart, and a ray from the skin found the
