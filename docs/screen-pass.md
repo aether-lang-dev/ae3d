@@ -182,7 +182,7 @@ quote run for each index of a range, is written out the same way
 
 ## In an aether-ui panel
 
-`ae3d.panel` puts a quoted shader in a panel of an aether-ui window by whatever
+`ae3dui.panel` puts a quoted shader in a panel of an aether-ui window by whatever
 way the machine has, so that a program names none of them:
 
 ```aether,fragment
@@ -222,8 +222,9 @@ panel.close(p)                                     // what it held is given back
   but holds its images until it is closed.
 - `pass_new`'s SPIR-V is what Vulkan draws; Metal reads none.
 
-It imports aether-ui, and is the only module of ae3d's that does: nothing else
-imports it, so a program without aether-ui never needs it. The example is
+It imports aether-ui, which nothing in ae3d does, so it is in a package of its
+own, `ae3dui`, beside ae3d in `src/`: a program without aether-ui never needs it,
+and ae3d builds as a library without it. The example is
 `examples/ui/shader_panel.ae`. It has not been run on Windows yet;
 `ae3d.vkpass`, which it calls there, has been, in aether-ui's panels.
 
