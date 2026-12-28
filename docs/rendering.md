@@ -1625,8 +1625,12 @@ light so the fitting it hangs from -- the head, the arm -- does not
 shadow the whole street with a grain. The spot turns by the golden angle
 every frame (`rayFrame`; the projection's jitter was tried for this and is
 a fraction of a pixel, which turned nothing), so the temporal pass folds
-the frames into the lamp's penumbra. `tests/test_ray_shadows` puts the sun
-out and a lamp over the ground beside the ball: the ground past the ball
+the frames into the lamp's penumbra. Of the lamps that reach a place, the
+first eight are shared by the four pixels a device draws together, two rays a
+pixel for them all, as the occlusion's are (#1931); from the ninth on each
+pixel sends its own, and with a denoiser it sends one to every lamp.
+`tests/test_ray_shadows` stands ten lamps round a ball and asks for ten
+shadows as dark as one another. It puts the sun out and a lamp over the ground beside the ball: the ground past the ball
 goes from 598 with the ball casting nothing to 403, on the map path and by
 ray alike, and the ground under the lamp stays lit on both. The city runs with the
 rays on where the device traces, a light under every lamp head its tiles
@@ -1780,9 +1784,10 @@ What it does to the frame while it is on:
 
 - The lit shader sends a ray of each surface's lobe (the GGX distribution of
   the normals seen, Heitz 2018), a clear coat's too. The rays to the sun's
-  disc, to a lamp's face and for the occlusion are as many as under DLSS, but
-  each pixel draws its own from white noise: a pattern four pixels share is
-  detail to a denoiser, and stays.
+  disc and for the occlusion are as many as under DLSS, but each pixel draws
+  its own from white noise: a pattern four pixels share is detail to a
+  denoiser, and stays. For the same reason it sends a ray to every lamp that
+  reaches it, where four pixels share them otherwise.
 - The window's scene is drawn with four pictures beside its colour, the
   *guides*: the diffuse albedo, the specular albedo (what the surface returns
   of an even light at this angle, as the split sum has it, its coat over it),
