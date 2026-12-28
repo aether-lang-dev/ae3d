@@ -676,6 +676,21 @@ occluded by what the map says -- and the occlusion darkens its sky's light
 and nothing else: a lamp shining into a corner shines into it. It shows
 from the second frame on, as the temporal pass's history does.
 
+How much is hidden is counted, not guessed. A pixel looks along one slice of
+the hemisphere over it, eight samples to each side, and marks what each fills
+of the slice in a word of 32 sectors that weigh the same in the sky's light
+(ground-truth ambient occlusion, Jimenez et al. 2016, with the visibility
+bitmask of Therrien et al. 2023). The samples a thing gives count once, so
+the ground under a body held close over it goes as dark as it should: at the
+edge of a car's floor 50 mm up, out of the 79 % the rays take of the shown
+light, the screen's pass takes 59 %, where it took 8 %. The depth does not
+say how thick a thing is; it is taken to be as deep as the reach. The slice
+is another at each pixel, and the scene's shader reads the map through a 3 by
+3 tent that keeps to the surface; under the temporal pass or the vendor's
+upscaler it is another at each frame too. What it cannot find is what the
+frame does not show: the underside of a high floor, a wall behind the camera.
+Those are the rays' to find.
+
 The sky drawn from the sun is light, not a colour: by day it is Preetham,
 Shirley and Smits' analytic sky, its luminance and colour in each direction
 from the sun's height and the air's turbidity (`renderer_set_sky_turbidity`,

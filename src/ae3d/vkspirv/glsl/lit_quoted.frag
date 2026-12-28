@@ -1588,6 +1588,12 @@ vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
     return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength;
 }
 
+vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
+    vec2 found = texture(occlusion_map, uv).xy;
+    float weight = abs(found.y - w) > 0.05 * w ? 0.0 : 1.0;
+    return vec2(found.x * weight, weight);
+}
+
 float ae3d_shaders_lit_screen_occlusion() {
     vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
@@ -1597,11 +1603,9 @@ float ae3d_shaders_lit_screen_occlusion() {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    vec2 found = texture(occlusion_map, uv).xy;
-    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
-        return 1.0;
-    }
-    return found.x;
+    vec2 half_ = vec2(0.5) / vec2(textureSize(occlusion_map, 0));
+    vec2 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
+    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
 vec3 ae3d_shaders_lit_sky_reflection(vec3 r, float rough) {

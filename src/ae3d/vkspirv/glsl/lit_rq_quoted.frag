@@ -1717,6 +1717,12 @@ float ae3d_shaders_lit_ray_lamp_factor(vec3 lamp) {
     return 1.0;
 }
 
+vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
+    vec2 found = texture(occlusion_map, uv).xy;
+    float weight = abs(found.y - w) > 0.05 * w ? 0.0 : 1.0;
+    return vec2(found.x * weight, weight);
+}
+
 float ae3d_shaders_lit_screen_occlusion() {
     vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
@@ -1726,11 +1732,9 @@ float ae3d_shaders_lit_screen_occlusion() {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    vec2 found = texture(occlusion_map, uv).xy;
-    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
-        return 1.0;
-    }
-    return found.x;
+    vec2 half_ = vec2(0.5) / vec2(textureSize(occlusion_map, 0));
+    vec2 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
+    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
 float ae3d_shaders_lit_ray_occlusion_factor() {
