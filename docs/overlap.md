@@ -92,6 +92,11 @@ was put somewhere, taken in the step that put it there, so a placement nobody
 asked about first can still be caught. The static world is not read: a figure's
 feet touch the ground it stands on.
 
+`physics.ragdoll_in_ground(r, by)` reads the static world alone, the same way:
+how deep a figure lies in the floor, a kerb, a step or a wall. Its height does
+not tell: a person lying over a kerb has a hand on the road, under the kerb's
+top and in nothing (#1074). A contact at rest reads a few millimetres.
+
 ## Asked of models
 
 `overlap.models(hits, list, volume)` and `overlap.model(hits, m, volume)`
