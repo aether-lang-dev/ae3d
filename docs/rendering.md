@@ -2451,7 +2451,9 @@ Its frames blend into each other rather than stepping, its quads are twice
 as tall as wide and stand on their point (`core.model_set_billboard_lift`).
 `set_smoke(em)` plays a puff on its own (`flames.bake_puff(name, seed)`: 16
 square frames, dense as it is born, soft all round, thinned to nothing by the
-last), and a soft, blended surface is lit as a cloud: the same with the sun
+last), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
+same lump does not stand again and again along a trail (#1949), and a soft,
+blended surface is lit as a cloud: the same with the sun
 behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
 along the way the emitter went in it, so smoke off a car at 60 m/s is a trail,
 not a bead a metre (CPU emitters only). It holds however the emitter is moved:
