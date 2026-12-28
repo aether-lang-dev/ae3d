@@ -2308,7 +2308,8 @@ long enough to be a line (K. Garg and S. K. Nayar, "Vision and Rain", 2007).
 `model_set_streak(m, streak, rest, nearest)` draws a point-instanced model's
 points so. `streak` is one vector, the way a point goes past the camera while
 the shutter is open, in metres: its own velocity less the camera's, times the
-shutter's time. The length and the slant of every streak on the screen follow
+shutter's time (`model_set_streak_past` takes the three and gives each view its
+own, [Drift](#drift-points-that-travel-by-themselves-1961)). The length and the slant of every streak on the screen follow
 from it, each at its own place: beside a camera at speed they lie along the
 road, ahead of it they spread from the point it drives at, and one coming
 straight at the eye is a dot. The model's scale is how wide it is drawn: `x`
@@ -2332,7 +2333,8 @@ frame for one that moves; `dry_box_clear(k)` takes it away.
 
 The weather does all of this itself, for every kind. It takes the camera's
 velocity from where the eye was a step ago (a jump of more than 20 m/s in one
-step is a cut, and gives no streak):
+step is a cut, and gives no streak), and a view's from its own camera
+(`core.eye_watched`, which a program may use for its own):
 
 ```aether
 weather.set(w, weather.RAIN, 0.8)
@@ -2387,6 +2389,19 @@ alone, and copies of a mesh are all drawn. The bounds are the
 box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
 shader's own sum on the processor, for a program that asks; `model_clear_drift`
 leaves the points where the stream says.
+
+A mirror's camera, a drone's or the other half of a split screen may look where
+the window's box does not reach. `model_set_drift_ride(m, true, ahead)` puts the
+box about each camera that draws it, its middle `ahead` metres before that
+camera's eye: the same stream, still sent once, and only the three rows of the
+box differ from one camera to the next. Two cameras near each other see the same
+drops, since the points stand in the world. What is read back is of the
+window's box. `model_set_streak_past(m, going, eye, shutter, rest, nearest)` does
+the same for the streaks: it is `model_set_streak` from the points' velocity and
+the camera's, so that a view draws its own, by the way its camera went since it
+was last drawn. The weather asks for both. A reflection probe's faces have the
+box and take the streaks as they are given. OpenGL draws every camera's from
+the box and the streak as given, which the weather sets by the window's camera.
 
 ### Text in the world
 
