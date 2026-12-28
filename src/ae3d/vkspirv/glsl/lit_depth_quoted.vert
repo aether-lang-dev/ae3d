@@ -76,6 +76,7 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
 };
 struct WorldState {
     WorldLight lights[16];

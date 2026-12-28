@@ -5,8 +5,9 @@ uniform vec2 screen_size;
 uniform mat4 inv_view_projection;
 uniform float intensity;
 uniform vec3 view_pos;
-uniform float radius;
 uniform mat4 view_projection;
+uniform float radius;
+uniform float frame;
 uniform sampler2D depth;
 
 vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
@@ -29,6 +30,15 @@ float ae3d_shaders_ssao_dither(vec2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
+float ae3d_shaders_ssao_swept(vec3 d, vec3 laid, vec3 along, float side) {
+    float high = dot(d, laid);
+    float far = dot(d, along);
+    if (high <= 0.0) {
+        return side < 0.0 ? 0.0 : 1.0;
+    }
+    return 0.5 + 0.5 * far / max(sqrt(high * high + far * far), 0.000001);
+}
+
 in vec2 uv_in;
 out vec4 FragColor;
 
@@ -38,7 +48,7 @@ void main() {
     float d = texture(depth, uv).x;
     vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
-        FragColor = vec4(vec3(1.0, 0.0, 0.0), 1.0);
+        FragColor = vec4(vec3(1.0, 0.0, 1.0), 1.0);
         return;
     }
     vec2 px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y);
@@ -59,39 +69,65 @@ void main() {
     vec3 dy = abs(dd - d) < abs(du - d) ? p - pd : pu - p;
     vec3 n = normalize(cross(dx, dy));
     float eye = distance(view_pos, p);
-    vec3 up = abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 t = normalize(cross(up, n));
-    vec3 b = cross(n, t);
-    vec2 pixel = 1.0 < 0.0 ? vec2(fc.x, screen_size.y - fc.y) : fc;
-    float turn = ae3d_shaders_ssao_dither(pixel) * 6.2831853;
-    float occlusion = 0.0;
-    float i = 0.0;
-    while (i < 12.0) {
-        float f = (i + 0.5) / 12.0;
-        i = i + 1.0;
-        float a = turn + f * 15.0796;
-        float r = sqrt(f);
-        float h = sqrt(1.0 - r * r);
-        vec3 dir = t * (cos(a) * r) + b * (sin(a) * r) + n * h;
-        float reach = radius * mix(0.1, 1.0, f * f);
-        vec3 s = p + dir * reach;
-        vec4 clip = (view_projection * vec4(s, 1.0));
-        if (clip.w <= 0.0) {
+    vec3 across = normalize(vec3(view_projection[0][0], view_projection[1][0], view_projection[2][0]));
+    vec3 row = vec3(view_projection[0][1], view_projection[1][1], view_projection[2][1]);
+    vec3 upward = normalize(row);
+    vec3 toward = (view_pos - p) / eye;
+    float depth_of = (view_projection * vec4(p, 1.0)).w;
+    float pixels = radius * length(row) * 0.5 * screen_size.y / max(depth_of, 0.0001);
+    float spread = min(pixels, screen_size.y * 0.25);
+    float flip = 1.0;
+    vec2 pixel = flip < 0.0 ? vec2(fc.x, screen_size.y - fc.y) : fc;
+    float a = fract(ae3d_shaders_ssao_dither(pixel) + frame * 0.7548776662) * 3.14159265;
+    float seed = fract(ae3d_shaders_ssao_dither(pixel + vec2(47.0, 17.0)) + frame * 0.569840291);
+    vec2 way = vec2(cos(a), sin(a) * flip);
+    vec3 axis = normalize(cross(across * way.x + upward * way.y, toward));
+    vec3 laid = n - axis * dot(n, axis);
+    float weight = max(length(laid), 0.0001);
+    laid = laid / weight;
+    vec3 along = cross(laid, axis);
+    uint filled = uint(0);
+    float k = 0.0;
+    while (k < 8.0 * 2.0) {
+        float side = k < 8.0 ? 1.0 : -1.0;
+        float j = k < 8.0 ? k : k - 8.0;
+        k = k + 1.0;
+        float f = (j + seed) / 8.0;
+        vec2 off = way * (side * max(f * f * spread, j + 1.0));
+        vec2 at = vec2((floor(fc.x + off.x) + 0.5) * px.x, (floor(fc.y + off.y) + 0.5) * px.y);
+        if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
             continue;
         }
-        vec2 suv = vec2(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5);
-        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
+        float sd = texture(depth, at).x;
+        if (ae3d_shaders_depth_camera_sky(sd)) {
             continue;
         }
-        float sd = texture(depth, suv).x;
-        float scene_dist = distance(view_pos, ae3d_shaders_ssao_world_at(inv_view_projection, suv, sd));
-        float sample_dist = distance(view_pos, s);
-        if (sample_dist - scene_dist > 0.03 * reach + eye * 0.01) {
-            occlusion = occlusion + smoothstep(0.0, 1.0, radius / max(abs(eye - scene_dist), 0.0001));
+        vec3 delta = ae3d_shaders_ssao_world_at(inv_view_projection, at, sd) - p;
+        float reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0));
+        float nearer = dot(delta, toward);
+        float apart = dot(delta, delta) - nearer * nearer;
+        if (apart >= reach * reach) {
+            continue;
+        }
+        float half_way = sqrt(reach * reach - apart);
+        float into = max(nearer - half_way, 0.0);
+        float out_ = min(nearer + half_way, radius * 2.0);
+        if (into >= out_) {
+            continue;
+        }
+        float front = ae3d_shaders_ssao_swept(delta - toward * into, laid, along, side);
+        float back = ae3d_shaders_ssao_swept(delta - toward * out_, laid, along, side);
+        int first = int((min(front, back) * 32.0 + 0.5));
+        int sectors = int((max(front, back) * 32.0 + 0.5)) - first;
+        if (sectors > 0) {
+            filled = filled | uint(-1) >> 32 - sectors << first;
         }
     }
-    occlusion = occlusion / 12.0;
-    float ao = clamp(1.0 - occlusion * intensity, 0.0, 1.0);
-    ao = mix(ao, 1.0, smoothstep(radius * 40.0, radius * 120.0, eye));
-    FragColor = vec4(vec3(ao, (view_projection * vec4(p, 1.0)).w, 0.0), 1.0);
+    filled = filled - (filled >> 1u & uint(1431655765));
+    filled = (filled & uint(858993459)) + (filled >> 2u & uint(858993459));
+    filled = filled + (filled >> 4u) & uint(252645135);
+    filled = filled * uint(16843009) >> 24u;
+    float ao = clamp(1.0 - float(filled) / 32.0 * intensity, 0.0, 1.0);
+    ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels));
+    FragColor = vec4(vec3(ao * weight, depth_of, weight), 1.0);
 }
