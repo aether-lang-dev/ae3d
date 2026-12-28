@@ -8,5 +8,4 @@
 | The body's middle off the block, at the nearest | 127 to 281 mm | 299 to 301 mm |
 | Its slowest pace, asked 1.2 m/s | 0.80 m/s | 1.18 m/s |
 
-- In the car plaza's layout 112 the walker beside the ramp no longer crosses its feet (87 mm before).
 - `tests/test_walk_by_ledge` holds it.
