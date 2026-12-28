@@ -45,6 +45,7 @@ import ae3d.vkcanvas (VkCanvas)
 import ae3d.vkrays
 import ae3d.vkcuts
 import ae3d.vkfog
+import ae3d.vkover
 import ae3d.vkscene
 import ae3d.vkspirv
 import ae3d.vkquote
@@ -65,6 +66,10 @@ import ae3d.shaders.ssr
 import ae3d.shaders.skydome
 import ae3d.shaders.composite
 import ae3d.shaders.composite (Haze)
+import ae3d.shaders.hotair
+import ae3d.shaders.hotair (HotAir)
+import ae3d.shaders.pane
+import ae3d.shaders.pane (LensDrops)
 import ae3d.shaders.marks
 import ae3d.shaders.marks (Marks)
 import ae3d.shaders.sea
@@ -99,7 +104,7 @@ exports (frames_lost, stat_cpu_ms, picture_update, set_depth_range, set_lit_hook
     clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, set_screen_pass_stage, program_reads_depth, queue_screen_draw, clear_screen_draws,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, meter_source, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, set_binds, scene_binds, sample_count,
-    set_samples, set_scene_depth, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
+    set_samples, set_scene_depth, over_wanted, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
     set_refit_target, refit_budget, refit_ms, refit_begin, refit_end, refit_limit,
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, upscaler, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
@@ -427,6 +432,11 @@ var g_cloud_pass: ptr = null
 // The frame's tone curve (ae3d.shaders.composite), into the frame or the
 // display-format texture FXAA reads.
 var g_composite_pass: ptr = null
+// What is between the eye and the frame, which the composite reads: how far
+// hot air bends the picture (ae3d.shaders.hotair) and the water and dirt on
+// a lens before it (ae3d.shaders.pane). ae3d.vkover holds what they draw.
+var g_bend_pass: ptr = null
+var g_lens_pass: ptr = null
 // The values only it reads, which the scene block held while the
 // hand-written composite did (frameExposure, bloomIntensity, hazeCount,
 // hazeColumn, hazeShape): set here in the same 32-bit words, at these byte
@@ -562,7 +572,8 @@ var g_crowd_samplers: ptr = null
 const QUOTED_TEXTURES = 8
 var g_quoted_views: ptr = null
 var g_quoted_samplers: ptr = null
-const BLOOM_DOWN_DRAWS = 8  // the SSR's 2 blurs + vktargets' BLOOM_LEVELS (6)
+const BLOOM_DOWN_DRAWS = 10 // the SSR's 2 blurs + vktargets' BLOOM_LEVELS (6) + the lens's 2
+const LENS_DOWN_DRAW = 8    // the first of the lens's
 // Its up pass, the same way: a draw for each level but the coarsest.
 var g_bloom_up_pass: ptr = null
 const BLOOM_UP_DRAWS = 5    // vktargets' BLOOM_LEVELS (6), less one
@@ -1526,6 +1537,15 @@ start(width: int, height: int, measure: bool = true) -> bool {
                                     vkspirv.CLOUD_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
     g_composite_pass = vkquote.pass_new(composite_shader(), vkspirv.COMPOSITE_QUOTED_VERT, vkspirv.COMPOSITE_QUOTED_FRAG,
                                         vkspirv.COMPOSITE_QUOTED_HASH, vktargets.post_pass(), 1) as ptr
+    g_bend_pass = vkquote.pass_new(hotair.hotair(Texture { image: null }, vec2(0.0, 0.0), HotAir { count: 0 },
+                                                 splat4(1.0), splat4(1.0), splat4(1.0), 0.0, zero_mat4(), zero_mat4(), vec3(0.0, 0.0, 0.0)),
+                                   vkspirv.HOTAIR_QUOTED_VERT, vkspirv.HOTAIR_QUOTED_FRAG, vkspirv.HOTAIR_QUOTED_HASH,
+                                   vktargets.hdr_pass(), 1) as ptr
+    g_lens_pass = vkquote.pass_new(pane.lens(Texture { image: null }, Texture { image: null }, Texture { image: null },
+                                             Texture { image: null }, LensDrops {}, splat4(1.0), splat4(1.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 0.0),
+                                             splat4(0.0)),
+                                   vkspirv.LENS_QUOTED_VERT, vkspirv.LENS_QUOTED_FRAG, vkspirv.LENS_QUOTED_HASH,
+                                   vktargets.hdr_pass(), 1) as ptr
     // The water's: its pair drawn in the scene pass, as the scene's
     // pipelines draw a mesh.
     g_water_pass = vkquote.mesh_pair_new(sea_vertex_shader(), sea_shader(), vkspirv.SEA_QUOTED_VERT,
@@ -1723,6 +1743,11 @@ shutdown() {
     g_cloud_pass = null
     vkquote.pass_free(g_composite_pass as *QuotedPass)
     g_composite_pass = null
+    vkquote.pass_free(g_bend_pass as *QuotedPass)
+    g_bend_pass = null
+    vkquote.pass_free(g_lens_pass as *QuotedPass)
+    g_lens_pass = null
+    vkover.device_gone()
     vkquote.pass_free(g_water_pass as *QuotedPass)
     g_water_pass = null
     vkquote.pass_free(g_text_pass as *QuotedPass)
@@ -2208,7 +2233,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     g_depth_split = false
     g_depth_resolved = false
     wanted = (!g_light_only && (g_ssr_enabled || g_ssao_enabled || g_taa_enabled || g_dlss_mode != 0 || g_dof_enabled || g_motion_blur)) ||
-             g_scene_depth_wanted || program_reads_depth() || vkfog.enabled()
+             g_scene_depth_wanted || program_reads_depth() || vkfog.enabled() || over_wanted()
     if wanted && depth_resolvable() {
         ensure_camdepth()
         g_depth_split = vktargets.camdepth_framebuffer() != null
@@ -2229,6 +2254,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     // read them, before anything of the frame samples either.
     if !g_view_frame {
         upload_pictures()
+        vkover.upload(commands_now(), g_frame)
         draw_canvases()
     }
     run_begin_hooks(commands)
@@ -4358,15 +4384,88 @@ composite_grade(p: *QuotedPass) {
 // before its draw (composite_values).
 composite_shader() -> *GpuShader {
     return composite.composite(Texture { image: null }, Texture { image: null }, Texture { image: null }, 1.0, 0, 0, 0.0, 0, Haze { count: 0 },
-                               zero_mat4(), Texture3D { image: null }, Texture3D { image: null }, 0, 0.0, vec2(2.0, 2.0))
+                               zero_mat4(), Texture3D { image: null }, Texture3D { image: null }, 0, 0.0, vec2(2.0, 2.0),
+                               Texture { image: null }, Texture { image: null })
+}
+
+// Whether the window's frame is seen through hot air or a lens: then its
+// depth is resolved, which says what is behind the air and whether the sun
+// on the lens's dirt is hidden.
+over_wanted() -> bool {
+    return !g_view_frame && !g_light_only && !g_capture_bypass && (vkover.air_on() || vkover.lens_on())
+}
+
+// How far hot air bends the picture, drawn at the frame's size: its texture,
+// 0 where there is no hot air or no depth to place things by.
+hot_air_pass() -> int {
+    if !over_wanted() || !vkover.air_on() || g_bend_pass == null { return 0 }
+    if !g_depth_resolved || vktargets.camdepth_framebuffer() == null || !vktargets.over_ensure(vktargets.OVER_BEND) { return 0 }
+    w = vktargets.over_width(vktargets.OVER_BEND)
+    h = vktargets.over_height(vktargets.OVER_BEND)
+    p = g_bend_pass as *QuotedPass
+    s = vkquote.shader(p)
+    block = vkdesc.block(vkdesc.PROGRAM_SCENE)
+    vkover.air_values(s, w, h, vktargets.height(), block + vkscene.OFF_VIEWPROJECTION)
+    _iv = gpu.set_mat4_f32(s, "inv_view_projection", block + vkscene.OFF_INVVIEWPROJECTION)
+    _vp = gpu.set_mat4_f32(s, "view_projection", block + vkscene.OFF_VIEWPROJECTION)
+    _e = gpu.set_vec3_f32(s, "view_pos", block + vkscene.OFF_VIEWPOS)
+    begin_pass(vktargets.hdr_pass(), vktargets.over_framebuffer(vktargets.OVER_BEND), w, h, 0)
+    vkhost.set_pass_open(true)
+    viewport(w, h)
+    draw_quoted(p, 0, vktargets.camdepth_view(), vktargets.camdepth_sampler())
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    return vktargets.over_texture(vktargets.OVER_BEND)
+}
+
+// The lens's water and dirt over `source`, `w` by `h` texels: the frame made
+// a quarter and a sixteenth its size, then what the lens puts over it, at
+// half. Its texture, 0 where there is no lens.
+lens_pass(source: int, w: int, h: int) -> int {
+    if !over_wanted() || !vkover.lens_on() || g_lens_pass == null || g_bloom_down_pass == null || source <= 0 { return 0 }
+    if !g_depth_resolved || vktargets.camdepth_framebuffer() == null || vkover.marks_texture() == 0 { return 0 }
+    if !vktargets.over_ensure(vktargets.OVER_NEAR) || !vktargets.over_ensure(vktargets.OVER_FAR) ||
+       !vktargets.over_ensure(vktargets.OVER_LENS) {
+        return 0
+    }
+    from = source
+    from_w = w
+    from_h = h
+    k = 0
+    while k < 2 {
+        slot = vktargets.OVER_NEAR + k
+        bloom_down_pass(vktargets.over_framebuffer(slot), vktargets.over_width(slot), vktargets.over_height(slot),
+                        LENS_DOWN_DRAW + k, from, from_w, from_h, 0)
+        from = vktargets.over_texture(slot)
+        from_w = vktargets.over_width(slot)
+        from_h = vktargets.over_height(slot)
+        k = k + 1
+    }
+    lw = vktargets.over_width(vktargets.OVER_LENS)
+    lh = vktargets.over_height(vktargets.OVER_LENS)
+    p = g_lens_pass as *QuotedPass
+    vkover.lens_values(vkquote.shader(p), lw, lh)
+    begin_pass(vktargets.hdr_pass(), vktargets.over_framebuffer(vktargets.OVER_LENS), lw, lh, 0)
+    vkhost.set_pass_open(true)
+    viewport(lw, lh)
+    quoted_texture(p, "near", vktargets.over_texture(vktargets.OVER_NEAR))
+    quoted_texture(p, "far", vktargets.over_texture(vktargets.OVER_FAR))
+    quoted_texture(p, "marks", vkover.marks_texture())
+    quoted_image(p, "depth", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+    draw_quoted_with(p, 0)
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    return vktargets.over_texture(vktargets.OVER_LENS)
 }
 
 // What the composite is drawn from, copied into `s`'s captures word for
 // word: the exposure, the bloom's strength and the haze's count, columns and
 // shapes from its own words; the capture channel and the camera the columns
 // are projected by from the scene program's block, which the scene shader
-// reads too; and whether the bloom is added, `bloom_on`.
-composite_values(s: *GpuShader, bloom_on: int, dof_on: int) {
+// reads too; and whether the bloom is added, `bloom_on`. The columns are the
+// haze of a frame with no hot-air pass of its own (a view's): none is drawn
+// where `bend_on` says the pass has bent them already.
+composite_values(s: *GpuShader, bloom_on: int, dof_on: int, bend_on: int, lens_on: int) {
     block = vkdesc.block(vkdesc.PROGRAM_SCENE)
     w = composite_words()
     _e = gpu.set_float_f32(s, "frame_exposure", w + COMPOSITE_EXPOSURE)
@@ -4375,7 +4474,11 @@ composite_values(s: *GpuShader, bloom_on: int, dof_on: int) {
     _f = gpu.set_int(s, "dof_on", dof_on)
     _i = gpu.set_float_f32(s, "bloom_intensity", w + COMPOSITE_BLOOM_INTENSITY)
     // The columns then the shapes, one run of 32 words from COMPOSITE_HAZE_COLUMN.
-    _h = composite.set_haze(s, (w as int[])[0..COMPOSITE_BYTES / 4][COMPOSITE_HAZE_COUNT / 4], w + COMPOSITE_HAZE_COLUMN)
+    columns = (w as int[])[0..COMPOSITE_BYTES / 4][COMPOSITE_HAZE_COUNT / 4]
+    if bend_on != 0 { columns = 0 }
+    _h = composite.set_haze(s, columns, w + COMPOSITE_HAZE_COLUMN)
+    _bo = gpu.set_int(s, "bend_on", bend_on)
+    _lo = gpu.set_int(s, "lens_on", lens_on)
     _vp = gpu.set_mat4_f32(s, "view_projection", block + vkscene.OFF_VIEWPROJECTION)
 }
 
@@ -4384,7 +4487,7 @@ composite_values(s: *GpuShader, bloom_on: int, dof_on: int) {
 // frame, or into the display-format texture FXAA then reads when FXAA is on.
 // AE3D_VK_SHOW_DEPTH set composites the resolved scene depth in place of the
 // frame: what the occlusion, the reflection and the water read, looked at.
-draw_composite(source: int, bloom: int, dof_texture: int) {
+draw_composite(source: int, bloom: int, dof_texture: int, bend: int, over: int) {
     commands = commands_now()
     fw = vktargets.width()
     fh = vktargets.height()
@@ -4395,12 +4498,16 @@ draw_composite(source: int, bloom: int, dof_texture: int) {
         // The depth is data: passed through the composite as a capture is.
         p = g_composite_pass as *QuotedPass
         if p != null {
-            composite_values(vkquote.shader(p), 0, 0)
+            composite_values(vkquote.shader(p), 0, 0, 0, 0)
             _c = gpu.set_int(vkquote.shader(p), "capture_channel", 9)
             composite_grade(p)
+            quoted_texture(p, "bend", 0)
+            quoted_texture(p, "lens", 0)
             // The bloom and depth of field are off; their bindings are the depth too.
-            draw_quoted3(p, 0, vktargets.camdepth_view(), vktargets.camdepth_sampler(), vktargets.camdepth_view(),
-                         vktargets.camdepth_sampler(), vktargets.camdepth_view(), vktargets.camdepth_sampler())
+            quoted_image(p, "screen", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+            quoted_image(p, "bloom", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+            quoted_image(p, "dof", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+            draw_quoted_with(p, 0)
         }
         vk.vkCmdEndRenderPass(commands)
         vkhost.set_pass_open(false)
@@ -4419,9 +4526,15 @@ draw_composite(source: int, bloom: int, dof_texture: int) {
     if bloom > 0 { enabled = 1 }
     dof_on = 0
     if dof_texture > 0 { dof_on = 1 }
+    bend_on = 0
+    if bend > 0 { bend_on = 1 }
+    lens_on = 0
+    if over > 0 { lens_on = 1 }
     p = g_composite_pass as *QuotedPass
     if p != null {
-        composite_values(vkquote.shader(p), enabled, dof_on)
+        composite_values(vkquote.shader(p), enabled, dof_on, bend_on, lens_on)
+        quoted_texture(p, "bend", bend)
+        quoted_texture(p, "lens", over)
         quoted_texture(p, "screen", source)
         quoted_texture(p, "bloom", bloom)
         quoted_texture(p, "dof", dof_texture)
@@ -5721,7 +5834,11 @@ frame_end() -> bool {
         bloom = 0
         if g_bloom && !g_capture_bypass { bloom = bloom_chain(source, source_w, source_h) }
         stamp_through(STAMP_COMPOSITE_START)
-        draw_composite(source, bloom, blurred)
+        // Hot air and a lens over the light the composite reads, their cost
+        // counted with it.
+        bend = hot_air_pass()
+        over = lens_pass(source, source_w, source_h)
+        draw_composite(source, bloom, blurred, bend, over)
         stamp_through(STAMP_COMPOSITE_END)
     }
 

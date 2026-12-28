@@ -1,0 +1,279 @@
+// Hot air over the window's frame on Vulkan (#1897): a layer over hot
+// ground, sources of any axis, more than four of them, and the mirage.
+//
+// Glowing walls of fine stripes, so no light varies on them, drawn with the
+// air hot and without:
+//   - all of it at no strength leaves the frame as it was, to the bit, and so
+//     does hot air put out again;
+//   - over hot ground what is far wanders further than what is near, and what
+//     is seen through less than the start of it does not move, to the bit;
+//   - a source ripples what is behind it whichever way it points, and what
+//     stands before it stays where it is, to the bit; the last of the
+//     HOT_SOURCES slots is drawn as the first is;
+//   - far ground under the mirage's angle shows what stands beyond it, and
+//     nearer ground does not.
+import std.mem
+import ae3d.core
+import ae3d.vulkan
+import ae3d.vulkan (VKRenderer)
+import ae3d.picture
+import ae3d.png
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern exit(code: int)
+
+const WIDTH = 640
+const HEIGHT = 360
+const STRIPES = "test://hot_air/stripes"
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+stripes() -> bool {
+    w = 64
+    h = 64
+    pixels = calloc(w * h, 4)
+    i = 0
+    while i < w * h {
+        v = 0.1
+        if (((i % w) / 4) + ((i / w) / 4)) % 2 == 0 { v = 0.9 }
+        png.rgba_set(pixels, i, v, v, v, 1.0)
+        i = i + 1
+    }
+    ok = picture.register_rgba(STRIPES, pixels, w, h) == 1
+    free(pixels)
+    return ok
+}
+
+// A glowing wall facing the camera, from (x0, y0) to (x1, y1) at `z`, a
+// picture of checks every `size` metres on it or `colour` alone.
+wall(x0: float, y0: float, x1: float, y1: float, z: float, size: float, colour: Vec3) -> *Model {
+    m = core.model_new()
+    facing = core.vec3(0.0, 0.0, 1.0)
+    core.mesh_reserve(m.mesh, 4, 6)
+    u = (x1 - x0) / 16.0
+    v = (y1 - y0) / 16.0
+    if size > 0.0 {
+        u = (x1 - x0) / size
+        v = (y1 - y0) / size
+    }
+    core.mesh_push_vertex(m.mesh, core.vec3(x0, y0, z), 0.0, 0.0, facing)
+    core.mesh_push_vertex(m.mesh, core.vec3(x1, y0, z), u, 0.0, facing)
+    core.mesh_push_vertex(m.mesh, core.vec3(x1, y1, z), u, v, facing)
+    core.mesh_push_vertex(m.mesh, core.vec3(x0, y1, z), 0.0, v, facing)
+    core.mesh_push_triangle(m.mesh, 0, 1, 2)
+    core.mesh_push_triangle(m.mesh, 0, 2, 3)
+    if size > 0.0 { core.model_set_texture(m, STRIPES) }
+    core.model_set_diffuse(m, colour.x, colour.y, colour.z)
+    core.model_set_exposure(m, 10.01)
+    core.model_set_casts_shadow(m, false)
+    return m
+}
+
+// Level ground from `near` metres ahead to `far`, black.
+ground(near: float, far: float) -> *Model {
+    m = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    core.mesh_reserve(m.mesh, 4, 6)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0 - 400.0, 0.0, 0.0 - near), 0.0, 0.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(400.0, 0.0, 0.0 - near), 1.0, 0.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(400.0, 0.0, 0.0 - far), 1.0, 1.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0 - 400.0, 0.0, 0.0 - far), 0.0, 1.0, up)
+    core.mesh_push_triangle(m.mesh, 0, 1, 2)
+    core.mesh_push_triangle(m.mesh, 0, 2, 3)
+    core.model_set_diffuse(m, 0.0, 0.0, 0.0)
+    core.model_set_exposure(m, 10.01)
+    core.model_set_casts_shadow(m, false)
+    return m
+}
+
+kept(pixels: ptr) -> ptr {
+    copy = calloc(WIDTH * HEIGHT * 4, 1)
+    mem.copy(copy, pixels, WIDTH * HEIGHT * 4)
+    return copy
+}
+
+// The mean difference of two frames over a box of pixels, in steps of 255:
+// 0 only where not one byte differs.
+struct Gap {
+    mean: float
+    changed: int
+}
+
+gap(a: ptr, b: ptr, x0: int, y0: int, x1: int, y1: int) -> Gap {
+    out = Gap { mean: 0.0, changed: 0 }
+    sum = 0
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            at = (y * WIDTH + x) * 4
+            c = 0
+            while c < 3 {
+                d = mem.get_byte(a, at + c) - mem.get_byte(b, at + c)
+                if d < 0 { d = 0 - d }
+                sum = sum + d
+                if d > 0 { out.changed = out.changed + 1 }
+                c = c + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    n = (x1 - x0) * (y1 - y0) * 3
+    if n > 0 { out.mean = (sum as float) / (n as float) }
+    return out
+}
+
+shot(backend: *Backend, cam: *Camera, light: *Light) -> ptr {
+    i = 0
+    while i < 3 {
+        core.backend_render(backend, cam, light)
+        i = i + 1
+    }
+    return kept(core.backend_frame_pixels(backend))
+}
+
+still(r: *VKRenderer) { vulkan.renderer_set_hot_ground(r, 0.0, 1.0, 0.0, 0.0, 0.0) }
+
+run(r: *VKRenderer, backend: *Backend, light: *Light) {
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 1.0, 0.0))
+    core.camera_look_at(cam, core.vec3(0.0, 1.0, 0.0 - 10.0))
+    white = core.vec3(1.0, 1.0, 1.0)
+
+    // Three walls side by side, 10 m, 60 m and 240 m away, their checks as
+    // large on the screen as each other's: each a third of the frame.
+    near_wall = wall(0.0 - 8.0, 0.0 - 4.0, 0.0 - 2.6, 6.0, 0.0 - 10.0, 2.0, white)
+    mid_wall = wall(0.0 - 15.6, 0.0 - 24.0, 15.6, 30.0, 0.0 - 60.0, 12.0, white)
+    far_wall = wall(62.0, 0.0 - 96.0, 220.0, 120.0, 0.0 - 240.0, 48.0, white)
+    core.backend_add_model(backend, near_wall)
+    core.backend_add_model(backend, mid_wall)
+    core.backend_add_model(backend, far_wall)
+    plain = shot(backend, cam, light)
+    vulkan.renderer_set_hot_ground(r, 0.0, 2.0, 0.0, 20.0, 0.0)
+    vulkan.renderer_set_hot_source(r, 0, core.vec3(0.0, 0.0, 0.0 - 5.0), core.vec3(0.0, 2.0, 0.0 - 5.0), 0.8, 0.0, 1.0)
+    off = shot(backend, cam, light)
+    g = gap(plain, off, 0, 0, WIDTH, HEIGHT)
+    check("at no strength the frame is as it was, to the bit (${g.changed} bytes differ)", g.changed == 0)
+    free(off)
+
+    vulkan.renderer_set_hot_ground(r, 0.0, 2.0, 0.004, 20.0, 0.0)
+    hot = shot(backend, cam, light)
+    third = WIDTH / 3
+    a = gap(plain, hot, 8, 8, third - 24, HEIGHT - 8)
+    b = gap(plain, hot, third + 24, 8, 2 * third - 24, HEIGHT - 8)
+    c = gap(plain, hot, 2 * third + 24, 8, WIDTH - 8, HEIGHT - 8)
+    println("  hot ground: 10 m away moves by ${a.mean}, 60 m by ${b.mean}, 240 m by ${c.mean} (steps of 255)")
+    check("what is seen through less than its start of hot air does not move, to the bit (${a.changed} bytes)", a.changed == 0)
+    check("what is 60 m away wanders", b.mean > 1.0)
+    check("and what is 240 m away wanders further", c.mean > b.mean * 1.3)
+    free(hot)
+    still(r)
+    again = shot(backend, cam, light)
+    g = gap(plain, again, 0, 0, WIDTH, HEIGHT)
+    check("hot ground put out leaves nothing behind (${g.changed} bytes differ)", g.changed == 0)
+    free(again)
+
+    // An exhaust's plume lying across the frame at 5 m in the last slot,
+    // and a post 3 m away before its middle.
+    core.backend_remove_model(backend, near_wall)
+    core.backend_remove_model(backend, far_wall)
+    post = wall(0.0 - 0.15, 0.0, 0.15, 2.0, 0.0 - 3.0, 0.4, white)
+    core.backend_add_model(backend, post)
+    free(plain)
+    plain = shot(backend, cam, light)
+    slot = 0
+    while slot < 2 {
+        at = 0
+        if slot == 1 { at = vulkan.HOT_SOURCES - 1 }
+        vulkan.renderer_set_hot_source(r, at, core.vec3(0.0 - 1.2, 1.0, 0.0 - 5.0), core.vec3(1.2, 1.0, 0.0 - 5.0), 0.3, 1.0, 1.0)
+        hot = shot(backend, cam, light)
+        left = core.camera_world_to_screen(cam, core.vec3(0.0 - 1.2, 1.3, 0.0 - 5.0), WIDTH, HEIGHT)
+        right = core.camera_world_to_screen(cam, core.vec3(1.2, 0.7, 0.0 - 5.0), WIDTH, HEIGHT)
+        p0 = core.camera_world_to_screen(cam, core.vec3(0.0 - 0.15, 1.3, 0.0 - 3.0), WIDTH, HEIGHT)
+        p1 = core.camera_world_to_screen(cam, core.vec3(0.15, 0.7, 0.0 - 3.0), WIDTH, HEIGHT)
+        // The plume before the post, the post, and well above both.
+        a = gap(plain, hot, left.x as int, left.y as int, (p0.x as int) - 6, right.y as int)
+        b = gap(plain, hot, (p0.x as int) + 2, p0.y as int, (p1.x as int) - 1, p1.y as int)
+        c = gap(plain, hot, 0, 0, WIDTH, (left.y as int) - 24)
+        println("  slot ${at}: through the plume ${a.mean}, the post before it ${b.changed} bytes, clear of it ${c.changed}")
+        check("slot ${at}: a plume lying down ripples what is behind it", a.mean > 2.0)
+        check("slot ${at}: what stands before it does not move, to the bit", b.changed == 0)
+        check("slot ${at}: nor what is clear of it", c.changed == 0)
+        free(hot)
+        vulkan.renderer_set_hot_source(r, at, core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0), 0.0, 0.0, 0.0)
+        slot = slot + 1
+    }
+    free(plain)
+    core.backend_remove_model(backend, mid_wall)
+    core.backend_remove_model(backend, post)
+
+    // Black ground out to a glowing wall 300 m away, the eye a metre up: the
+    // ground 25 m away is seen at 40 thousandths of a radian down, and the
+    // wall's foot at 3. Under 20 the ground is the wall's, turned over.
+    floor = ground(2.0, 300.0)
+    red = wall(0.0 - 300.0, 0.0, 300.0, 90.0, 0.0 - 300.0, 0.0, core.vec3(1.0, 0.1, 0.1))
+    core.backend_add_model(backend, floor)
+    core.backend_add_model(backend, red)
+    plain = shot(backend, cam, light)
+    vulkan.renderer_set_hot_ground(r, 0.0, 1.0, 0.0, 20.0, 0.02)
+    wet = shot(backend, cam, light)
+    grazed = core.camera_world_to_screen(cam, core.vec3(0.0, 0.0, 0.0 - 100.0), WIDTH, HEIGHT)
+    close = core.camera_world_to_screen(cam, core.vec3(0.0, 0.0, 0.0 - 25.0), WIDTH, HEIGHT)
+    row = grazed.y as int
+    before = gap(plain, wet, 100, row, WIDTH - 100, row + 2)
+    shown = mem.get_byte(wet, (row * WIDTH + WIDTH / 2) * 4)
+    was = mem.get_byte(plain, (row * WIDTH + WIDTH / 2) * 4)
+    under = gap(plain, wet, 0, close.y as int, WIDTH, HEIGHT)
+    println("  mirage: the ground 100 m away is ${was} red, then ${shown}; ${under.changed} bytes nearer than 25 m differ")
+    check("the mirage: grazed ground shows what is beyond it", was < 40 && shown > was + 80 && before.mean > 10.0)
+    check("and nearer ground does not, to the bit", under.changed == 0)
+    free(plain)
+    free(wet)
+    still(r)
+    core.backend_remove_model(backend, floor)
+    core.backend_remove_model(backend, red)
+    core.model_free(near_wall)
+    core.model_free(mid_wall)
+    core.model_free(far_wall)
+    core.model_free(post)
+    core.model_free(floor)
+    core.model_free(red)
+    core.camera_free(cam)
+}
+
+main() {
+    println("hot air: over ground, along any axis, and the mirage (#1897)")
+    if !vulkan.available() {
+        println("  SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    check("the checks register", stripes())
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("  SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    light = core.light_sun(core.vec3(0.2, 0.6, 1.0))
+    run(renderer, &backend, light)
+    core.light_free(light)
+    vulkan.renderer_free(renderer)
+    if g_failures == 0 {
+        println("hot air: all checks passed")
+    } else {
+        println("hot air: ${g_failures} failure(s)")
+        exit(1)
+    }
+}
