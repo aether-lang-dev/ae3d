@@ -2229,7 +2229,12 @@ the fourth power of it (`core.model_set_fire`), so a flame's core is
 yellow-white and its rags red, and colour keys' red cools it over a life.
 Its frames blend into each other rather than stepping, its quads are twice
 as tall as wide and stand on their point (`core.model_set_billboard_lift`).
-`set_smoke(em)` plays the same run's smoke. `set_area(em, radius)` births
+`set_smoke(em)` plays a puff on its own (`flames.bake_puff(name, seed)`: 16
+square frames, dense as it is born, soft all round, thinned to nothing by the
+last), and a soft, blended surface is lit as a cloud: the same with the sun
+behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
+along the way the emitter went in it, so smoke off a car at 60 m/s is a trail,
+not a bead a metre (CPU emitters only). `set_area(em, radius)` births
 particles over a disc (a fire across its logs), `set_stretch(em, seconds)`
 draws them along their flight as it shows on screen (sparks), `set_glow(em,
 brightness)` makes them glow, and `set_light(em, kelvin, power, range,
@@ -2237,7 +2242,9 @@ lift)` gives the fire a point light of the black body's colour flickering
 about its power on the emitter's own clock. A blended emitter keeps its
 texture's soft rim: `set_blend` cuts only opaque particles. `set_soft(em,
 metres)` fades blended particles out near what the scene drew behind them,
-from the scene's depth (fire's and smoke's are soft by default). `set_haze(em, radius, height, strength)` keeps a column of hot air over
+from the scene's depth, by the gap along the view or three times the gap
+straight out from the surface behind, whichever is less, so a low camera sees no
+line where a puff meets the road (fire's and smoke's are soft by default). `set_haze(em, radius, height, strength)` keeps a column of hot air over
 the emitter that the composite ripples the frame through (four a scene);
 it ripples whatever the column covers on the screen, nearer things too.
 `set_heat(em, kelvin)` glows sparks the same way without the flame's
