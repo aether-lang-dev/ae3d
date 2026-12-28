@@ -811,7 +811,8 @@ built with `AE3D_RAY_QUERY`), is `lit_rq_pixel` now, and both are gone.
   hand-written shader had them: the sun's shadow by four rays on a spiral
   (`ray_shadow_factor`), a lamp's by one ray to a spot on its face
   (`ray_lamp_factor`), the sky's occlusion by four rays over the hemisphere
-  (`ray_occlusion_factor`), and the probes' irradiance (`ddgi_irradiance`:
+  (`ray_occluded`, one of the four a pixel and `quad_mean` over the four
+  pixels drawn together since #1931), and the probes' irradiance (`ddgi_irradiance`:
   two cascades, trilinear over eight probes, each weighed by facing and by
   Chebyshev visibility, a grid cell three ints for GLSL's `ivec3`, written
   out an axis at a time). It is a copy of lit_pixel's body, not a
