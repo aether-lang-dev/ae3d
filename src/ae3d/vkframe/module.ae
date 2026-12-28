@@ -6,13 +6,17 @@
 // (ae3d.vkmesh), the rays (ae3d.vkrays) and the crowds (ae3d.vkcrowd), this
 // is the Vulkan renderer.
 //
-// A frame in flight is two frame slots, each with its command buffer, its
-// semaphores and its fence, and the frame waits on the fence of the slot it
-// takes before it writes anything the slot's last frame read. The scene
-// pass is opened by the first scene draw rather than at the frame's start,
-// so a shadow pass can be recorded into the same command buffer ahead of
-// it: Vulkan forbids nesting render passes, and a shadow map has to be
-// finished before the pass that samples it starts.
+// The window has two frames in flight, each in a frame slot with its command
+// buffer, its semaphores and its fence, and a frame waits on the fence of
+// the slot it takes before it writes anything the slot's last frame read. A
+// view drawn beside the window is a frame of its own, in slots of its own;
+// it waits for what the window's next frame would, which then has no wait
+// left: once for the two of them, and the processor a frame ahead of the
+// device as it is without the view. The scene pass is opened by the first
+// scene draw rather than at the frame's start, so a shadow pass can be
+// recorded into the same command buffer ahead of it: Vulkan forbids nesting
+// render passes, and a shadow map has to be finished before the pass that
+// samples it starts.
 //
 // Four kinds of stamp a frame split its GPU time: the start, the end of
 // the shadow pass, of the camera depth, of the sky, of the opaque draws,
@@ -92,7 +96,7 @@ import std.string
 
 exports (frames_lost, stat_cpu_ms, picture_update, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
     set_first_instance,
-    set_light_only, light_only, STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, add_device_hooks, FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
+    set_light_only, light_only, STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, add_device_hooks, FRAMES, WINDOW_FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
     VIEW_FRAME_CELLS, view_frame_new, view_frame_in, view_frame_out, view_frame_free, view_frame_on, view_blit,
     start, shutdown, ready, resize, set_present, present_name_now, present_mode_now, frame_begin, frame_end, flush_uploads,
@@ -123,6 +127,7 @@ exports (frames_lost, stat_cpu_ms, picture_update, set_depth_range, set_lit_hook
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memset(p: ptr, value: int, n: long) -> ptr
+extern ae3d_vkframe_settle(serial: long)
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern getenv(name: string) -> string
 // DLSS through NVIDIA Streamline (native/dlss): the C++ SDK's surface.
@@ -135,7 +140,12 @@ extern ae3d_dlss_tag(depth: ptr, motion: ptr, colour_in: ptr, colour_out: ptr, c
 extern ae3d_dlss_evaluate(command_buffer: ptr) -> int
 extern ae3d_dlss_last_error() -> string
 
-const FRAMES = 2
+// The frame slots: the window's frames take the first WINDOW_FRAMES in turn,
+// and the views' the rest, so a view drawn beside the window never takes the
+// slot whose fence the window would find passed (#1746). The modules that
+// keep something a slot have as many of them (their FRAMES).
+const FRAMES = 4
+const WINDOW_FRAMES = 2
 // The most swapchain images a frame presents to, each with its own
 // semaphore that the frame's submit signals and its present waits on.
 const PRESENT_IMAGES = 16
@@ -208,7 +218,11 @@ var g_image_available: ptr = null  // VkSemaphore[FRAMES]
 // pSignalSemaphores-00067). Made the first time an image is drawn to.
 var g_render_finished: ptr = null  // VkSemaphore[PRESENT_IMAGES]
 var g_in_flight: ptr = null        // VkFence[FRAMES]
-var g_frame = 0
+var g_frame = 0                    // the slot of the frame being recorded, or between frames of the window's next
+var g_window_turn = 0              // the window's next slot, of the first WINDOW_FRAMES
+var g_view_turn = WINDOW_FRAMES    // and the views', of the rest
+var g_slot_serial: ptr = null      // long[FRAMES]: the frame each slot last gave the queue
+var g_done: long = 0               // the last frame known to be done, and with it all before it
 var g_image_index = 0
 var g_needs_resize = false
 // Frames in a row that could not be begun or shown for a reason that does
@@ -656,6 +670,7 @@ scratch() {
     g_in_flight = calloc(FRAMES, 8)
     g_stamped = calloc(FRAMES, 4)
     g_begun = calloc(FRAMES, 4)
+    g_slot_serial = calloc(FRAMES, 8)
     g_sent = calloc(FRAMES, 4)
     g_pass_ms = calloc(STAGES, 8)
     g_view_ms = calloc(STAGES, 8)
@@ -813,17 +828,54 @@ run_hooks(which: int) {
 // Whether the backend is up, and a frame slot's last submission waited
 // for: what a module that reads a frame back waits on before it reads.
 ready() -> bool { return g_ready }
-// The frames begun so far, each counted once its slot's fence has passed:
-// frame `n`'s work is done once frame n + FRAMES has begun, since a frame's
-// start waits for the fence of the frame FRAMES before it.
+// The frames begun so far, the views' among them, each counted once its
+// slot's fence has passed.
 var g_frame_serial: long = 0
 frame_serial() -> long { return g_frame_serial }
 
-// Whether frame `serial`'s work is done on the device: a frame FRAMES after
-// it has begun.
-frame_done(serial: long) -> bool {
-    if serial < 0 { return false }
-    return g_frame_serial >= serial + FRAMES
+// Whether frame `serial`'s work is known to be done on the device: its
+// fence, or that of a frame given to the queue after it, has been waited on.
+frame_done(serial: long) -> bool { return serial >= 0 && serial <= g_done }
+
+// The slots' serials.
+serials_now() -> long[] { return (g_slot_serial as long[])[0..FRAMES] }
+
+// The slot the frame after this one of its kind takes: the window's in
+// turn, or the views'.
+next_turn() {
+    if g_view_frame {
+        g_view_turn = g_view_turn + 1
+        if g_view_turn == FRAMES { g_view_turn = WINDOW_FRAMES }
+        g_frame = g_view_turn
+    } else {
+        g_window_turn = (g_window_turn + 1) % WINDOW_FRAMES
+        g_frame = g_window_turn
+    }
+    publish_slot()
+}
+
+// What the frame in `slot` left on the device done: its fence waited on, but
+// for one known to have passed. False when it did not pass.
+fn slot_done(slot: int, who: string) -> bool {
+    if serials_now()[slot] <= g_done { return !g_fence_stuck }
+    return wait_fence(slot, who)
+}
+
+// Frame `serial` done, for a module below the frame that writes what it read
+// (vkhost.settle): the first slot whose frame was given to the queue no
+// sooner waited on.
+@c_callback("ae3d_vkframe_settle")
+settle_hook(serial: long) {
+    if !g_ready { return }
+    serials = serials_now()
+    slot = 0 - 1
+    k = 0
+    while k < FRAMES {
+        if serials[k] >= serial && (slot < 0 || serials[k] < serials[slot]) { slot = k }
+        k = k + 1
+    }
+    if slot < 0 { return }
+    _done = slot_done(slot, "a write of what the frame read")
 }
 
 frame_wait(slot: int) -> bool {
@@ -849,6 +901,8 @@ set_fence_wait_ms(ms: int) {
 hold_fence(slot: int) {
     if !g_ready || slot < 0 || slot >= FRAMES { return }
     vk.vkResetFences(vkdevice.device(), 1, g_in_flight + slot * 8)
+    serials = serials_now()
+    serials[slot] = g_frame_serial + 1
 }
 
 // The processor time a process had used, in ms, from its `/proc/<pid>/stat`
@@ -917,15 +971,28 @@ wait_fence(slot: int, who: string) -> bool {
         if g_fence_section < 0 { g_fence_section = profiler.section("vulkan: fence wait") }
         profiler.add(g_fence_section, began)
     }
-    if res == vk.SUCCESS { return true }
+    if res == vk.SUCCESS {
+        // The fences of one queue pass in the order the frames were given
+        // to it: every frame before this one has run as well.
+        if serials_now()[slot] > g_done {
+            g_done = serials_now()[slot]
+            vkhost.set_frames_done(g_done)
+        }
+        return true
+    }
     g_fence_stuck = true
     g_frames_lost = true
     fences = (g_in_flight as ptr[])[0..FRAMES]
     begun = (g_begun as int[])[0..FRAMES]
     submitted = (g_sent as int[])[0..FRAMES]
-    s0 = vk.vkGetFenceStatus(d, fences[0])
-    s1 = vk.vkGetFenceStatus(d, fences[1])
-    msg = "frame ${slot}'s fence (${who}) did not signal in ${g_fence_wait_ns / 1000000} ms (VkResult ${res}): on frame ${g_frame}, recording ${vkhost.recording()}, fence statuses ${s0}/${s1} (0 signalled, 1 not), begun ${begun[0]}/${begun[1]}, submitted ${submitted[0]}/${submitted[1]}${wait_worked(worked, process_cpu_ms())}"
+    // Every slot's: the window's, then the views'.
+    slots = ""
+    k = 0
+    while k < FRAMES {
+        slots = "${slots} ${k}: ${vk.vkGetFenceStatus(d, fences[k])}, ${begun[k]}, ${submitted[k]};"
+        k = k + 1
+    }
+    msg = "frame ${slot}'s fence (${who}) did not signal in ${g_fence_wait_ns / 1000000} ms (VkResult ${res}): on frame ${g_frame}, recording ${vkhost.recording()}, fence statuses (0 signalled, 1 not), begun and submitted by slot:${slots}${wait_worked(worked, process_cpu_ms())}"
     println("ae3d: vkframe: ${msg}")
     vkdevice.fail(msg)
     return false
@@ -1397,6 +1464,13 @@ start(width: int, height: int, measure: bool = true) -> bool {
         return false
     }
     g_frame = 0
+    g_window_turn = 0
+    g_view_turn = WINDOW_FRAMES
+    // The device before this one's frames are over with it.
+    g_done = g_frame_serial
+    memset(g_slot_serial, 0, (FRAMES * 8) as long)
+    vkhost.frame_begun(g_frame_serial, g_done)
+    vkhost.set_settle((&ae3d_vkframe_settle) as ptr)
     g_instance_multi_draw = vkdevice.cluster_draws() && getenv("AE3D_DIRECT_RUNS") == null
     g_fence_stuck = false
     publish_slot()
@@ -2133,16 +2207,20 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
             return false
         }
     }
-    if !wait_fence(g_frame, "begin of the frame") {
+    // The window's frame before last, which its next frame waits for, and a
+    // view's before that one: the window's own then finds the fence passed,
+    // and what is turned about once a frame of the window's (an instance
+    // stream's buffers) is free for the view as well. Then the slot's own.
+    if !slot_done(g_window_turn, "begin of the frame") || !slot_done(g_frame, "begin of the frame") {
         frame_failed(0)
         return false
     }
-    // That fence was the frame FRAMES before this one's: what was let go of
-    // before then is drawn by no frame now, and the staging the slot's
-    // in-frame texture updates used the last time it came round is free.
+    // What was let go of before the last frame those fences passed for is
+    // drawn by no frame now, and the staging the slot's in-frame texture
+    // updates used the last time it came round is free.
     vktexture.collect_slot(g_frame)
-    vkhost.frame_begun()
     g_frame_serial = g_frame_serial + 1
+    vkhost.frame_begun(g_frame_serial, g_done)
     collect_stamps()
     if g_fragments != null { collect_fragments() }
     run_hooks(1)
@@ -2924,6 +3002,8 @@ view_frame_in(cells: ptr) {
     g_view_frame = true
     g_view_dlss = g_dlss_mode
     g_dlss_mode = 0
+    g_frame = g_view_turn
+    publish_slot()
 }
 
 // And the window's values come back, the view's left in the cells.
@@ -2931,6 +3011,8 @@ view_frame_out(cells: ptr) {
     view_frame_swap(cells)
     g_view_frame = false
     g_dlss_mode = g_view_dlss
+    g_frame = g_window_turn
+    publish_slot()
 }
 
 // --- the marks (#1117) ------------------------------------------------------------------------------------------
@@ -5898,9 +5980,10 @@ frame_end() -> bool {
     if res != vk.SUCCESS { return reject_frame("vkQueueSubmit", res) }
     sent = (g_sent as int[])[0..FRAMES]
     sent[g_frame] = sent[g_frame] + 1
+    serials = serials_now()
+    serials[g_frame] = g_frame_serial
     if vktargets.offscreen() {
-        g_frame = (g_frame + 1) % FRAMES
-        publish_slot()
+        next_turn()
         vkhost.set_recording(false)
         return true
     }
@@ -5931,8 +6014,7 @@ frame_end() -> bool {
         frame_failed(res)
         return false
     }
-    g_frame = (g_frame + 1) % FRAMES
-    publish_slot()
+    next_turn()
     vkhost.set_recording(false)
     return true
 }
