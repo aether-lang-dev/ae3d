@@ -50,7 +50,7 @@ void main() {
     float d = texture(depth, uv).x;
     vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
-        FragColor = vec4(vec3(1.0, 0.0, 0.0), 1.0);
+        FragColor = vec4(vec3(1.0, 0.0, 1.0), 1.0);
         return;
     }
     vec2 px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y);
@@ -85,7 +85,8 @@ void main() {
     vec2 way = vec2(cos(a), sin(a) * flip);
     vec3 axis = normalize(cross(across * way.x + upward * way.y, toward));
     vec3 laid = n - axis * dot(n, axis);
-    laid = laid / max(length(laid), 0.0001);
+    float weight = max(length(laid), 0.0001);
+    laid = laid / weight;
     vec3 along = cross(laid, axis);
     uint filled = uint(0);
     float k = 0.0;
@@ -112,7 +113,7 @@ void main() {
         }
         float half_way = sqrt(reach * reach - apart);
         float into = max(nearer - half_way, 0.0);
-        float out_ = min(nearer + half_way, radius);
+        float out_ = min(nearer + half_way, radius * 2.0);
         if (into >= out_) {
             continue;
         }
@@ -130,5 +131,5 @@ void main() {
     filled = filled * uint(16843009) >> 24u;
     float ao = clamp(1.0 - float(filled) / 32.0 * intensity, 0.0, 1.0);
     ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels));
-    FragColor = vec4(vec3(ao, depth_of, 0.0), 1.0);
+    FragColor = vec4(vec3(ao * weight, depth_of, weight), 1.0);
 }

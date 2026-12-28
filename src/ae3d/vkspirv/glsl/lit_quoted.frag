@@ -1589,9 +1589,8 @@ vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
 }
 
 vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
-    vec2 found = texture(occlusion_map, uv).xy;
-    float weight = abs(found.y - w) > 0.05 * w ? 0.0 : 1.0;
-    return vec2(found.x * weight, weight);
+    vec3 found = texture(occlusion_map, uv).xyz;
+    return abs(found.y - w) > 0.05 * w ? vec2(0.0) : found.xz;
 }
 
 float ae3d_shaders_lit_screen_occlusion() {

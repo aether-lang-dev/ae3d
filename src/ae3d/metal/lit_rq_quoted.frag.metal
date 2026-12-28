@@ -2002,9 +2002,8 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
 }
 
 static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float2 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xy;
-    float weight = abs(found.y - w) > 0.05 * w ? 0.0 : 1.0;
-    return float2(found.x * weight, weight);
+    float3 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xyz;
+    return abs(found.y - w) > 0.05 * w ? float2(0.0) : found.xz;
 }
 
 static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {

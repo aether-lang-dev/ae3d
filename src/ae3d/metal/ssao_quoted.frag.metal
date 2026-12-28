@@ -79,7 +79,7 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float d = depth.sample(ae_smp_depth, uv).x;
     float3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
-        ae_out.FragColor = float4(float3(1.0, 0.0, 0.0), 1.0);
+        ae_out.FragColor = float4(float3(1.0, 0.0, 1.0), 1.0);
         return ae_out;
     }
     float2 px = float2(1.0 / screen_size.x, 1.0 / screen_size.y);
@@ -114,7 +114,8 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float2 way = float2(cos(a), sin(a) * flip);
     float3 axis = normalize(cross(across * way.x + upward * way.y, toward));
     float3 laid = n - axis * dot(n, axis);
-    laid = laid / max(length(laid), 0.0001);
+    float weight = max(length(laid), 0.0001);
+    laid = laid / weight;
     float3 along = cross(laid, axis);
     uint filled = uint(0);
     float k = 0.0;
@@ -141,7 +142,7 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
         }
         float half_way = sqrt(reach * reach - apart);
         float into = max(nearer - half_way, 0.0);
-        float out_ = min(nearer + half_way, radius);
+        float out_ = min(nearer + half_way, radius * 2.0);
         if (into >= out_) {
             continue;
         }
@@ -159,6 +160,6 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     filled = filled * uint(16843009) >> 24u;
     float ao = clamp(1.0 - float(filled) / 32.0 * intensity, 0.0, 1.0);
     ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels));
-    ae_out.FragColor = float4(float3(ao, depth_of, 0.0), 1.0);
+    ae_out.FragColor = float4(float3(ao * weight, depth_of, weight), 1.0);
     return ae_out;
 }
