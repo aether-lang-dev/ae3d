@@ -3030,6 +3030,36 @@ the fog, the sun and the wet ground are the program's, for one that has a sky
 of its own and takes the rate, the film and the flashes from the weather
 (`weather_rain_rate`, `weather_ground_film`, `weather_flashing`).
 
+Clouds alone come and go by `OVERCAST`: its intensity is the share of the sky
+under cloud, the scene's own if that is more, and nothing falls from it.
+
+```aether
+weather.set(w, weather.OVERCAST, 2.0 / 8.0)            // two eighths of cloud
+weather.turn(w, weather.OVERCAST, 7.0 / 8.0, 300.0)    // seven, in five minutes
+```
+
+Between clouds the sky stays blue and the air clear; the grey, the haze and the
+dimmer sun come as they close, by the share's power of 3.4 (Kasten and Czeplak,
+1980). Rain, snow and storms fall from a closed sky. The lightest rain, a part
+of itself, comes over the overcast there was and leaves it when it stops, so
+none opens the clouds it comes from; `CLEAR` clears both. For clouds set by hand, `engine.cloud_cover_of(share)` is
+the cover `engine.set_clouds` takes for a share of the sky: the cover itself is
+a threshold, 0.48 for two eighths, 0.72 for half and 1.75 for all of it
+(`tests/test_sky_cover.ae` holds the sky's march to it, within a twentieth).
+
+A program that simulates the water on its ground, because its grip goes by it,
+gives it to the weather:
+
+```aether
+weather.give_ground(w, film)    // each frame: 0 dry to 1, more where water stands
+```
+
+The scene is as wet as that and the weather's own film stays out of it, in a
+turn and in `weather_set` alike; `weather_take_ground(w)` gives the ground back
+to the weather, which goes on from the water there is. The scene is drawn
+with all of a surface under water at 1, and `engine.wetness` is the film as
+given.
+
 The clouds' history (#317) is kept while the cover changes by less than a
 hundredth a frame (`core.sky_clouds_cut`): dropped at every change, a sky
 clouding over was one march's grain from its first frame to its last
