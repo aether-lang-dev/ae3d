@@ -11,6 +11,8 @@
 import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkdevice
+import ae3d.vkorder
+import ae3d.vkorder (Order)
 import ae3d.vkdesc
 import ae3d.vktargets
 import ae3d.vkspirv
@@ -28,7 +30,7 @@ exports (
     scene, scene_blend, scene_add, skinned, skinned_blend, points, points_blend, points_add,
     shadow, skinned_shadow, point_shadow,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
-    twins, twins_drop, twins_whole, twin_of, pipeline_free,
+    twins, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
     kept_count, kept_pipeline, kept_vertex, kept_fragment, kept_build, unkeep, generation, DATA_BINDING
 )
 
@@ -343,13 +345,16 @@ which_of(m: ptr) -> int {
 // through a pane or a puff is what the guides are of.
 //
 // How each scene pipeline was made is kept for that, whether a denoiser is
-// ever on or not: a few words each. The twins are made the first time one
-// is asked for (twins), and from then on with each pipeline as it is made,
-// so none is compiled in the middle of a frame.
+// ever on or not: a few words each. The twins are made while frames go on
+// (ae3d.vkorder), from when they are asked for (twins): a step a frame takes
+// those that are there and orders as many more as half the pool has threads
+// for (twins_step), and the frame is drawn plain until none is missing. A
+// pipeline made later has its twin the same way.
 
 struct Twin {
     plain: ptr         // the pipeline the frame's code knows
     twin: ptr
+    order: *Order      // being made, null when it is not
     vertex: int        // vkspirv's constant, -1 for the program's words
     vertex_words: ptr
     vertex_bytes: int
@@ -370,59 +375,113 @@ struct Twin {
 
 var g_twins: ptr = null         // list of *Twin
 var g_twins_on = false
-var g_twin_short = false
-var g_twin_map: ptr = null      // intmap: a pipeline to its twin
+var g_twin_refused = false
+var g_twin_map: ptr = null      // intmap: a pipeline to its twin, 0 where that is not made
 
-// Every scene pipeline's twin made, where it is not, and each one after
-// with its pipeline. False, with the reason in the backend's last error,
-// when one would not make; the passes are vktargets.guides_ensure's.
+// Every scene pipeline's twin wanted, and that of each one made after.
+// False where there is no pass for them (vktargets.guides_ensure).
 twins() -> bool {
     if vktargets.guided_pass(0) == null { return false }
     g_twins_on = true
-    if g_twins == null { return true }
-    i = 0
-    while i < list.size(g_twins) {
-        t = list.get_raw(g_twins, i) as *Twin
-        if t.twin == null && !twin_make(t) {
-            vkdevice.fail("a denoiser's pipelines would not build")
-            twins_drop()
-            return false
-        }
-        i = i + 1
-    }
     return true
 }
 
-// The twins gone, the device idle, and none made until they are asked for again.
+// The answers of twins_step.
+const TWINS_REFUSED = 0 - 1
+const TWINS_WAITED_FOR = 0
+const TWINS_WHOLE = 1
+
+// Between two frames, while they are wanted: those made since taken, more
+// ordered, and whether all are there. TWINS_REFUSED once the device would
+// not make one: the guided pass is short of it until twins_drop.
+twins_step() -> int {
+    if !g_twins_on || g_twin_refused { return TWINS_REFUSED }
+    if g_twins == null { return TWINS_WHOLE }
+    out = 0
+    missing = 0
+    for i in 0..list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if t.order != null && vkorder.made(t.order) { twin_take(t) }
+        if t.order != null { out = out + 1 }
+        if t.twin == null { missing = missing + 1 }
+    }
+    if g_twin_refused { return TWINS_REFUSED }
+    if missing == 0 { return TWINS_WHOLE }
+    lanes = vkorder.lanes()
+    for i in 0..list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if out >= lanes { break }
+        if t.twin != null || t.order != null { continue }
+        twin_order(t)
+        if t.order == null { return TWINS_REFUSED }
+        out = out + 1
+    }
+    return TWINS_WAITED_FOR
+}
+
+// How many scene pipelines there are, and how many have their twin.
+twins_wanted() -> int {
+    if g_twins == null { return 0 }
+    return list.size(g_twins)
+}
+twins_made() -> int {
+    n = 0
+    for i in 0..twins_wanted() {
+        if (list.get_raw(g_twins, i) as *Twin).twin != null { n = n + 1 }
+    }
+    return n
+}
+
+// The twins gone, the device idle, and none made until they are asked for
+// again. One a thread is making is left to it: it is there when they are, or
+// goes with its pipeline.
 twins_drop() {
     g_twins_on = false
-    g_twin_short = false
-    if g_twin_map != null { intmap.clear(g_twin_map) }
+    g_twin_refused = false
     if g_twins == null { return }
-    i = 0
-    while i < list.size(g_twins) {
+    for i in 0..list.size(g_twins) {
         t = list.get_raw(g_twins, i) as *Twin
-        if t.twin != null { vk.vkDestroyPipeline(vkhost.device(), t.twin, null) }
+        if t.twin == null { continue }
+        vk.vkDestroyPipeline(vkhost.device(), t.twin, null)
         t.twin = null
-        i = i + 1
+        twin_known(t)
     }
 }
 
-// What the guided pass draws `p` with: its twin, or itself where it has
-// none (a pipeline of another pass).
+// What the guided pass draws `p` with: its twin, or itself where it is a
+// pipeline of another pass. One made in the middle of a guided frame has its
+// twin waited for: the renderer makes a frame's pipelines before it begins,
+// so that this is not where they are made.
 twin_of(p: @keep ptr) -> ptr {
     if g_twin_map == null { return p }
-    twin = intmap.get(g_twin_map, mem.ptr_to_long(p), 0)
-    if twin == 0 { return p }
+    twin = intmap.get(g_twin_map, mem.ptr_to_long(p), 0 - 1)
+    if twin == 0 {
+        for i in 0..list.size(g_twins) {
+            t = list.get_raw(g_twins, i) as *Twin
+            if t.plain != p { continue }
+            if t.order == null { twin_order(t) }
+            if t.order != null { twin_take(t) }
+            if t.twin != null { return t.twin }
+        }
+        return p
+    }
+    if twin == 0 - 1 { return p }
     return mem.long_to_ptr(twin)
 }
 
-// Whether every scene pipeline has its twin: one made since they were asked
-// for whose twin would not make leaves the guided pass short of one.
-twins_whole() -> bool { return g_twins_on && !g_twin_short }
+fn twin_known(t: *Twin) {
+    if g_twin_map == null { g_twin_map = intmap.new(0) }
+    _r = intmap.put(g_twin_map, mem.ptr_to_long(t.plain), mem.ptr_to_long(t.twin))
+}
 
-// How the scene pipeline `plain` was made, kept, and its twin made with it
-// while they are asked for.
+fn twin_take(t: *Twin) {
+    t.twin = vkorder.take(t.order)
+    t.order = null
+    if t.twin == null { g_twin_refused = true }
+    twin_known(t)
+}
+
+// How the scene pipeline `plain` was made, kept for its twin.
 fn twin_keep(plain: @keep ptr, vertex: ptr, fragment: ptr, blend: int, depth_test: bool, depth_write: bool, cull: bool,
              is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool) {
     v = made_at(vertex)
@@ -454,7 +513,7 @@ fn twin_keep(plain: @keep ptr, vertex: ptr, fragment: ptr, blend: int, depth_tes
     t.moving_cull = moving_cull
     if g_twins == null { g_twins = list.new() }
     list.add_raw(g_twins, t as ptr)
-    if g_twins_on && !twin_make(t) { g_twin_short = true }
+    twin_known(t)
 }
 
 fn module_again(which: int, words: @keep ptr, bytes: int) -> ptr {
@@ -462,19 +521,20 @@ fn module_again(which: int, words: @keep ptr, bytes: int) -> ptr {
     return shader_words(words, bytes)
 }
 
-fn twin_make(t: *Twin) -> bool {
+// The twin ordered; its modules are the order's. Refused where the device
+// would not make those.
+fn twin_order(t: *Twin) {
     v = module_again(t.vertex, t.vertex_words, t.vertex_bytes)
     f = null as ptr
     if t.fragment != 0 - 2 { f = module_again(t.fragment, t.fragment_words, t.fragment_bytes) }
     if v != null && (f != null || t.fragment == 0 - 2) {
-        t.twin = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
-                              t.layout, t.pulled, t.data, t.moving_cull, true)
+        t.order = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
+                               t.layout, t.pulled, t.data, t.moving_cull, true) as *Order
+        return
     }
     if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
     if f != null { vk.vkDestroyShaderModule(vkhost.device(), f, null) }
-    if t.twin == null { return false }
-    if g_twin_map == null { g_twin_map = intmap.new(0) }
-    return intmap.put(g_twin_map, mem.ptr_to_long(t.plain), mem.ptr_to_long(t.twin)) >= 0
+    g_twin_refused = true
 }
 
 // Whether an opaque surface's pixel shader writes the guides where its part
@@ -493,6 +553,8 @@ pipeline_free(p: ptr) {
     while i < list.size(g_twins) {
         t = list.get_raw(g_twins, i) as *Twin
         if t.plain == p {
+            // Its layout may go next, which a thread making the twin reads.
+            if t.order != null { t.twin = vkorder.take(t.order) }
             if t.twin != null { vk.vkDestroyPipeline(vkhost.device(), t.twin, null) }
             if g_twin_map != null { _r = intmap.remove(g_twin_map, mem.ptr_to_long(p)) }
             list.remove(g_twins, i)
@@ -649,7 +711,8 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
 }
 
 // The same, or with `guided` a scene pipeline's twin (twin_of), for the
-// pass that writes the guides too.
+// pass that writes the guides too: ordered, and its *Order what comes back,
+// with the shader modules in it.
 fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
                 is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool, guided: bool) -> ptr {
     water = guided && fragment != null && which_of(fragment) == vkspirv.SEA_QUOTED_FRAG
@@ -931,10 +994,16 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     info.renderPass = pass
     if guided { info.renderPass = vktargets.guided_pass(0) }
     info.subpass = 0
-    cell = calloc(1, 8)
-    r = vkdevice.graphics_pipelines(vkhost.device(), 1, info as ptr, null, cell)
-    pipeline = (cell as ptr[])[0..1][0]
-    free(cell)
+    r = vk.SUCCESS
+    pipeline = null as ptr
+    if guided {
+        pipeline = vkorder.order(info as ptr, vertex, fragment) as ptr
+    } else {
+        cell = calloc(1, 8)
+        r = vkdevice.graphics_pipelines(vkhost.device(), 1, info as ptr, null, cell)
+        pipeline = (cell as ptr[])[0..1][0]
+        free(cell)
+    }
     free(info as ptr)
     free(dynamic as ptr)
     free(states)

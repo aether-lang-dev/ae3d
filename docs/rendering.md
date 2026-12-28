@@ -1759,6 +1759,7 @@ engine.set_denoiser(e, true)          // what the machine offers, or nothing
 engine.denoiser_available(e)          // whether to put it in a menu
 engine.denoiser_name(e)               // what it is here, "" where nothing is
 engine.denoiser_refused(e)            // why it is not on, in words
+engine.denoising(e)                   // whether the frames are made by it yet
 engine.camera_cut(e)                  // the next frame is another place
 ```
 
@@ -1803,8 +1804,13 @@ shader is the same SPIR-V with one specialization constant off, which the
 driver folds away. A capture channel and the views a program draws beside the
 window are drawn as ever.
 
-Turning it on while a game runs makes each of the scene's pipelines a second
-time, for the passes with the guides. That is a menu's work and not a frame's.
+Turning it on makes each of the scene's pipelines a second time, for the
+passes with the guides. They are made on the job pool's threads, half of them
+at most, while the frames go on as they were; the first frame that finds all
+of them there is the denoiser's (`engine.denoising(e)`). A material that comes
+later brings pipelines of its own, and the frames go back to what they are
+without it until those are made too. A driver that has made them before has
+them in its cache, and the wait is a few frames.
 `engine.camera_cut(e)` is for a cut to another camera or a player put
 somewhere else: DLSS, the denoiser, the temporal pass and the fog's grid start
 again there, rather than fading the last place out through the new one.

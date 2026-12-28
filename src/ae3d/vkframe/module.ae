@@ -116,7 +116,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, 
     ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_blended, fragments_available, mark_occlusion_done,
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
-    denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, set_guide_view, guide_view,
+    denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, denoising, denoiser_step, set_guide_view, guide_view,
     LATENCY_LEVELS, latency_available, latency_refused, set_low_latency, low_latency, latency_ms, turn_begun, turn_simulated,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
@@ -648,10 +648,14 @@ var g_dlss_images: ptr = null      // four ae3d_dlss_image, then the guides'
 var g_dlss_asked = 0
 
 // The denoiser (set_denoiser): whether the device runs one and why not,
-// whether it is on, whether this frame's scene is drawn with its guides, and
-// the camera's matrices it is handed, the world to the view and back.
+// whether it is on, since when what it needs is being made and whether the
+// frames are made by it yet (denoiser_step), whether this frame's scene is
+// drawn with its guides, and the camera's matrices it is handed, the world to
+// the view and back.
 var g_denoise_supported = false
 var g_denoise_why = ""
+var g_denoise_on = false
+var g_denoise_from = 0.0
 var g_denoise = false
 var g_guided = false
 var g_denoise_view: ptr = null     // f32[32]
@@ -1575,6 +1579,7 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_dlss_asked = 0
     g_denoise_supported = false
     g_denoise_why = ""
+    g_denoise_on = false
     g_denoise = false
     g_guided = false
     g_latency_supported = false
@@ -6417,7 +6422,8 @@ turn_simulated() {
 // While it is on, the window's scene is drawn with the guides beside its
 // colour, and the lit shader sends a ray of each surface's lobe where it
 // sent the middle one (ae3d.shaders.lit, guides_wanted). While it is off, no
-// guide is held, no pipeline is made for one, and the frame is what it was.
+// guide is held, no pipeline is made for one, and the frame is what it was;
+// so it is from when it is asked for until its pipelines are made.
 
 // Whether the device runs one, asked once the device is there.
 fn denoiser_ask() {
@@ -6442,7 +6448,7 @@ denoiser_name() -> string {
     if denoiser_available() { return "DLSS Ray Reconstruction" }
     return ""
 }
-denoiser() -> bool { return g_denoise }
+denoiser() -> bool { return g_denoise_on }
 
 // The guide shown in the frame's place: 1 the diffuse albedo, 2 the specular,
 // 3 the way each surface faces (its positive parts) with its roughness kept
@@ -6451,35 +6457,81 @@ set_guide_view(guide: int) { g_guide_view = guide }
 guide_view() -> int { return g_guide_view }
 
 // The denoiser on or off; whether it is on. Refused with a reason in
-// denoiser_refused and the backend's last error. Turned on, it waits for the
-// device and makes a pipeline for each of the scene's: not in the middle of
-// play.
+// denoiser_refused and the backend's last error. Turned on, each of the
+// scene's pipelines is made a second time while frames go on, and the frames
+// are what they were until all are there (denoiser_step).
 set_denoiser(on: bool) -> bool {
     if !on {
-        if g_denoise {
+        if g_denoise_on {
+            worked = g_denoise
             denoiser_end()
-            _back = upscale_at(g_dlss_asked)
+            if worked { _back = upscale_at(g_dlss_asked) }
         }
         g_denoise_why = ""
         return false
     }
-    if g_denoise { return true }
+    if g_denoise_on { return true }
     if !denoiser_available() {
         if !g_ready { g_denoise_why = string.copy("Vulkan has not started") }
         vkdevice.fail(g_denoise_why)
         return false
     }
-    vkdevice.wait_idle(vkdevice.device())
-    g_denoise = true
-    if !vktargets.guides_ensure() || !vkpipes.twins() || upscale_at(denoised_mode(g_dlss_asked)) == 0 {
+    if !vktargets.guided_passes_ensure() || !vkpipes.twins() {
         g_denoise_why = string.copy(vkdevice.last_error())
-        denoiser_end()
-        _back = upscale_at(g_dlss_asked)
-        vkdevice.fail(g_denoise_why)
         return false
     }
+    g_denoise_on = true
+    g_denoise_from = vkdevice.seconds()
     g_denoise_why = ""
     return true
+}
+
+// Whether the frames are made by it: on, and nothing it needs being made.
+denoising() -> bool { return g_denoise }
+
+// Between two frames: the pipelines it needs brought on (vkpipes.twins_step),
+// and the frames made by it from the one that finds them all there. One made
+// since -- a material new to the scene -- puts the frames back to what they
+// are without it until that one's is there too. Whether the frames changed
+// hands, for the caller's history to start again.
+denoiser_step() -> bool {
+    if !g_denoise_on || g_dlss_failed { return false }
+    there = vkpipes.twins_step()
+    if there == vkpipes.TWINS_REFUSED {
+        denoiser_given_up("the device would not make its pipelines")
+        return true
+    }
+    if there == vkpipes.TWINS_WAITED_FOR {
+        if !g_denoise { return false }
+        vkdevice.wait_idle(vkdevice.device())
+        g_denoise = false
+        g_guided = false
+        g_dlss_reset = true
+        vktargets.set_taa_history(false)
+        g_denoise_from = vkdevice.seconds()
+        _without = upscale_at(g_dlss_asked)
+        return true
+    }
+    if g_denoise { return false }
+    vkdevice.wait_idle(vkdevice.device())
+    g_denoise = true
+    if !vktargets.guides_ensure() || upscale_at(denoised_mode(g_dlss_asked)) == 0 {
+        denoiser_given_up(vkdevice.last_error())
+        return true
+    }
+    waited = vkdevice.seconds() - g_denoise_from
+    println("ae3d: the frames are denoised from here, ${vkpipes.twins_made()} pipelines after ${waited} s")
+    return true
+}
+
+// The denoiser off for what it could not have, DLSS as it was asked for.
+fn denoiser_given_up(why: string) {
+    g_denoise_why = string.copy(why)
+    io.stderr_write("ae3d: the denoiser off: ${g_denoise_why}\n")
+    worked = g_denoise
+    denoiser_end()
+    if worked { _back = upscale_at(g_dlss_asked) }
+    vkdevice.fail(g_denoise_why)
 }
 
 // The mode a denoiser runs at where `asked` is DLSS's: the frame's own size
@@ -6492,29 +6544,29 @@ fn denoised_mode(asked: int) -> int {
 // What it held given back, the device idle. The mode is the caller's to set.
 fn denoiser_end() {
     vkdevice.wait_idle(vkdevice.device())
+    g_denoise_on = false
     g_denoise = false
     g_guided = false
     vkpipes.twins_drop()
     vktargets.guides_release()
     ae3d_dlss_denoiser_release()
     g_dlss_reset = true
+    // The temporal pass's is from before the denoiser took the frame.
+    vktargets.set_taa_history(false)
 }
 
 // At the window's frame's start: whether its scene is drawn with the guides.
 // Not while a capture channel is read, which is one ray's work and no
-// denoiser's. A denoiser that has lost what it needs -- a pipeline made since
-// has no twin, the guides would not be made at a new size -- is given up at
-// the frame's end (dlss_recover), and this frame is drawn without.
+// denoiser's. A denoiser whose guides would not be made at a new size is given
+// up at the frame's end (dlss_recover), and this frame is drawn without.
 fn guided_frame() {
     g_guided = false
     if !g_denoise || g_light_only || g_capture_bypass || g_dlss_failed { return }
-    if vktargets.guided_framebuffer() != null && vkpipes.twins_whole() {
-        g_guided = true
+    if vktargets.guided_framebuffer() == null {
+        _none = upscaler_refused(vkdevice.last_error())
         return
     }
-    why = "a pipeline made since the denoiser was turned on would not build for it"
-    if vktargets.guided_framebuffer() == null { why = vkdevice.last_error() }
-    _none = upscaler_refused(why)
+    g_guided = true
 }
 
 // The render size `mode` wants, and the mode set, by whichever makes the

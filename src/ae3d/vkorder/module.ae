@@ -1,0 +1,172 @@
+// ae3d.vkorder -- a graphics pipeline of the Vulkan backend's ordered while
+// frames go on: made on one of the job pool's threads, asked after once a
+// frame, taken when it is there.
+//
+// A pipeline is compiled by the driver the first time a machine sees it, and
+// one of the scene's traced pixel shader's takes seconds of one core. Made
+// in a frame, the frame waits for it.
+//
+//     o = vkorder.order(info, vertex, fragment)   // returns at once
+//     ...
+//     if vkorder.made(o) { pipeline = vkorder.take(o) }
+//
+// vkCreateGraphicsPipelines may be called from any number of threads on one
+// pipeline cache: the device synchronises it unless it is made externally
+// synchronised, which ae3d.vkdevice's is not.
+
+import contrib.vulkan.vk
+import ae3d.vkdevice
+import ae3d.jobs
+import aephysics.native
+
+exports (Order, order, made, take, lanes)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(to: ptr, from: ptr, n: long) -> ptr
+
+// No job of the pool's has it yet: it had no slot when it was ordered.
+const WAITING = 0 - 1
+
+struct Order {
+    pipeline: ptr       // the VkPipeline once made; null before, and when refused
+    info: ptr           // its create info and everything it points at, the order's own
+    vertex: ptr         // its shader modules, the order's own
+    fragment: ptr
+    device: ptr
+    cache: ptr
+    job: int            // ae3d.jobs' handle, or WAITING
+}
+
+// How many are worth having out at once: half the pool's threads, so that
+// the frame's own passes keep the other half, and one at the least.
+lanes() -> int {
+    half = jobs.workers() / 2
+    if half < 1 { return 1 }
+    return half
+}
+
+// The pipeline `info` (VkGraphicsPipelineCreateInfo) describes, being made.
+// `info` and what it points at are the caller's to free at once; the shader
+// modules are the order's from here (`fragment` null for none). With no pool
+// it is made before this returns.
+order(info: ptr, vertex: @keep ptr, fragment: @keep ptr) -> *Order {
+    o = calloc(1, sizeof(Order)) as *Order
+    o.device = vkdevice.device()
+    o.cache = vkdevice.pipeline_cache()
+    o.info = info_copy(info)
+    o.vertex = vertex
+    o.fragment = fragment
+    o.job = jobs.submit(make_one, o as ptr)
+    return o
+}
+
+// The pool's body, on whichever thread takes it.
+make_one(context: ptr) {
+    o = context as *Order
+    cell = calloc(1, 8)
+    if vk.vkCreateGraphicsPipelines(o.device, o.cache, 1, o.info, null, cell) == vk.SUCCESS { o.pipeline = (cell as ptr[])[0..1][0] }
+    free(cell)
+}
+
+// Whether it is made, or refused. One the pool had no slot for is handed to
+// it here.
+made(o: *Order) -> bool {
+    if o.job == WAITING {
+        o.job = jobs.submit(make_one, o as ptr)
+        return false
+    }
+    return jobs.done(o.job)
+}
+
+// The VkPipeline, waited for if it is still being made, and the order gone.
+// Null when the device refused it.
+take(o: *Order) -> ptr {
+    while o.job == WAITING {
+        o.job = jobs.submit(make_one, o as ptr)
+        if o.job == WAITING { native.yield_thread() }
+    }
+    jobs.wait(o.job)
+    pipeline = o.pipeline
+    info_free(o.info)
+    if o.vertex != null { vk.vkDestroyShaderModule(o.device, o.vertex, null) }
+    if o.fragment != null { vk.vkDestroyShaderModule(o.device, o.fragment, null) }
+    free(o as ptr)
+    return pipeline
+}
+
+// --- a create info of its own -----------------------------------------------------------------------------------
+
+// `count` things of `size` bytes copied; null for none.
+fn copied(from: ptr, count: int, size: int) -> ptr {
+    if from == null || count <= 0 { return null }
+    to = calloc(count, size)
+    memcpy(to, from, (count * size) as long)
+    return to
+}
+
+fn stage_at(stages: @keep ptr, k: int) -> *VkPipelineShaderStageCreateInfo {
+    return (stages + k * sizeof(VkPipelineShaderStageCreateInfo)) as *VkPipelineShaderStageCreateInfo
+}
+
+// A stage keeps the name it is given, a constant's text; its specialization
+// constants are copied. A screen pass has no depth state.
+fn info_copy(from: ptr) -> ptr {
+    info = copied(from, 1, sizeof(VkGraphicsPipelineCreateInfo)) as *VkGraphicsPipelineCreateInfo
+    info.pStages = copied(info.pStages, info.stageCount as int, sizeof(VkPipelineShaderStageCreateInfo))
+    for k in 0..info.stageCount as int {
+        stage = stage_at(info.pStages, k)
+        if stage.pSpecializationInfo == null { continue }
+        chosen = copied(stage.pSpecializationInfo, 1, sizeof(VkSpecializationInfo)) as *VkSpecializationInfo
+        chosen.pMapEntries = copied(chosen.pMapEntries, chosen.mapEntryCount as int, sizeof(VkSpecializationMapEntry))
+        chosen.pData = copied(chosen.pData, chosen.dataSize as int, 1)
+        stage.pSpecializationInfo = chosen as ptr
+    }
+    input = copied(info.pVertexInputState, 1, sizeof(VkPipelineVertexInputStateCreateInfo)) as *VkPipelineVertexInputStateCreateInfo
+    input.pVertexBindingDescriptions = copied(input.pVertexBindingDescriptions, input.vertexBindingDescriptionCount as int,
+                                              sizeof(VkVertexInputBindingDescription))
+    input.pVertexAttributeDescriptions = copied(input.pVertexAttributeDescriptions, input.vertexAttributeDescriptionCount as int,
+                                                sizeof(VkVertexInputAttributeDescription))
+    info.pVertexInputState = input as ptr
+    info.pInputAssemblyState = copied(info.pInputAssemblyState, 1, sizeof(VkPipelineInputAssemblyStateCreateInfo))
+    info.pViewportState = copied(info.pViewportState, 1, sizeof(VkPipelineViewportStateCreateInfo))
+    info.pRasterizationState = copied(info.pRasterizationState, 1, sizeof(VkPipelineRasterizationStateCreateInfo))
+    info.pMultisampleState = copied(info.pMultisampleState, 1, sizeof(VkPipelineMultisampleStateCreateInfo))
+    info.pDepthStencilState = copied(info.pDepthStencilState, 1, sizeof(VkPipelineDepthStencilStateCreateInfo))
+    blend = copied(info.pColorBlendState, 1, sizeof(VkPipelineColorBlendStateCreateInfo)) as *VkPipelineColorBlendStateCreateInfo
+    blend.pAttachments = copied(blend.pAttachments, blend.attachmentCount as int, sizeof(VkPipelineColorBlendAttachmentState))
+    info.pColorBlendState = blend as ptr
+    dynamic = copied(info.pDynamicState, 1, sizeof(VkPipelineDynamicStateCreateInfo)) as *VkPipelineDynamicStateCreateInfo
+    dynamic.pDynamicStates = copied(dynamic.pDynamicStates, dynamic.dynamicStateCount as int, 4)
+    info.pDynamicState = dynamic as ptr
+    return info as ptr
+}
+
+fn info_free(from: ptr) {
+    info = from as *VkGraphicsPipelineCreateInfo
+    for k in 0..info.stageCount as int {
+        stage = stage_at(info.pStages, k)
+        if stage.pSpecializationInfo == null { continue }
+        chosen = stage.pSpecializationInfo as *VkSpecializationInfo
+        free(chosen.pMapEntries)
+        free(chosen.pData)
+        free(stage.pSpecializationInfo)
+    }
+    input = info.pVertexInputState as *VkPipelineVertexInputStateCreateInfo
+    free(input.pVertexBindingDescriptions)
+    free(input.pVertexAttributeDescriptions)
+    blend = info.pColorBlendState as *VkPipelineColorBlendStateCreateInfo
+    free(blend.pAttachments)
+    dynamic = info.pDynamicState as *VkPipelineDynamicStateCreateInfo
+    free(dynamic.pDynamicStates)
+    free(info.pStages)
+    free(info.pVertexInputState)
+    free(info.pInputAssemblyState)
+    free(info.pViewportState)
+    free(info.pRasterizationState)
+    free(info.pMultisampleState)
+    free(info.pDepthStencilState)
+    free(info.pColorBlendState)
+    free(info.pDynamicState)
+    free(from)
+}
