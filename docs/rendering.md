@@ -1889,9 +1889,10 @@ glass loosens dirt and takes it off within a minute or two, a wipe at once.
 
 It is on the window's camera alone, and fixed to it: a driver who turns his
 head turns the visor, but a windscreen would stay with the car. A clean lens
-is not drawn; one in rain adds 0.04 ms at 1920x1080 and 0.05 at 2560x1440 on an
-RTX 4070 Ti, one thick with dirt against the sun 0.05 and 0.07. On the CPU its
-water steps in 0.015 ms a frame in rain and 0.022 in another car's spray.
+is not drawn; one in rain adds 0.07 ms at 1920x1080 and 0.10 at 2560x1440 on an
+RTX 4070 Ti, one with half a film of dirt in heavy rain 0.085 and 0.13. On the
+CPU its water steps in 0.05 ms a frame in rain at 60 m/s and 0.12 in another
+car's spray.
 `tests/test_lens.ae` holds the numbers; `AE3D_CAR=formula AE3D_HELMET=1
 AE3D_RAIN=10 ./build/race_track` is one to look through.
 
