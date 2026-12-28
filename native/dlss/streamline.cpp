@@ -25,6 +25,7 @@
 #include "sl.h"
 #include "sl_consts.h"
 #include "sl_dlss.h"
+#include "sl_dlss_d.h"
 
 static char g_error[512];
 static void *g_module;
@@ -46,6 +47,10 @@ static PFun_slGetNewFrameToken *p_slGetNewFrameToken;
 static PFun_slEvaluateFeature *p_slEvaluateFeature;
 static PFun_slDLSSGetOptimalSettings *p_slDLSSGetOptimalSettings;
 static PFun_slDLSSSetOptions *p_slDLSSSetOptions;
+static PFun_slDLSSDGetOptimalSettings *p_slDLSSDGetOptimalSettings;
+static PFun_slDLSSDSetOptions *p_slDLSSDSetOptions;
+static bool g_denoiser_asked;       /* its plugin was asked for with the runtime */
+static bool g_denoiser_evaluated;
 
 static void fail(const char *what, sl::Result result) {
     snprintf(g_error, sizeof(g_error), "%s (sl::Result %u)", what, (unsigned)result);
@@ -90,19 +95,34 @@ static bool runtime_in(const char *directory, char *out, size_t size) {
     if (slash) *slash = 0;
     return true;
 }
+
+/* Whether the `count` files named are all in that directory. */
+static bool files_in(const char *directory, const char *const *names, int count) {
+    char path[1024];
+    char file[1200];
+    if (!runtime_in(directory, path, sizeof(path))) return false;
+    for (int i = 0; i < count; i++) {
+        snprintf(file, sizeof(file), "%s\\%s", path, names[i]);
+        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) return false;
+    }
+    return true;
+}
 #endif
 
 extern "C" int ae3d_dlss_installed(const char *directory) {
 #if defined(_WIN32)
     static const char *const files[] = { "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll" };
-    char path[1024];
-    char file[1200];
-    if (!runtime_in(directory, path, sizeof(path))) return 0;
-    for (const char *name : files) {
-        snprintf(file, sizeof(file), "%s\\%s", path, name);
-        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) return 0;
-    }
-    return 1;
+    return files_in(directory, files, 4) ? 1 : 0;
+#else
+    (void)directory;
+    return 0;
+#endif
+}
+
+extern "C" int ae3d_dlss_denoiser_installed(const char *directory) {
+#if defined(_WIN32)
+    static const char *const files[] = { "sl.dlss_d.dll", "nvngx_dlssd.dll" };
+    return ae3d_dlss_installed(directory) && files_in(directory, files, 2) ? 1 : 0;
 #else
     (void)directory;
     return 0;
@@ -119,7 +139,7 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     wchar_t wdir[1024];
     const wchar_t *plugin_paths[1];
     sl::Preferences pref{};
-    sl::Feature features[1] = { sl::kFeatureDLSS };
+    sl::Feature features[2] = { sl::kFeatureDLSS, sl::kFeatureDLSS_RR };
     sl::Result result;
 
     if (g_ready) return 1;
@@ -162,7 +182,10 @@ extern "C" int ae3d_dlss_load(const char *directory) {
        downloaded or loaded that did not come with the runtime. */
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
     pref.featuresToLoad = features;
-    pref.numFeaturesToLoad = 1;
+    /* The denoiser where its files are: asked for without them, Streamline
+       logs an error for a program that never named it. */
+    g_denoiser_asked = ae3d_dlss_denoiser_installed(directory) != 0;
+    pref.numFeaturesToLoad = g_denoiser_asked ? 2 : 1;
     pref.applicationId = 231313132;   /* the SDK sample's: NGX wants one; a shipped game gets its own from NVIDIA */
     pref.engine = sl::EngineType::eCustom;
     pref.renderAPI = sl::RenderAPI::eVulkan;
@@ -354,8 +377,123 @@ extern "C" int ae3d_dlss_evaluate(void *command_buffer) {
     return 1;
 }
 
+/* --- Ray Reconstruction ------------------------------------------------------ */
+
+/* Its plugin's functions, handed out once the device exists, as DLSS's. */
+static int denoiser_functions(void) {
+    sl::Result result;
+    if (p_slDLSSDGetOptimalSettings && p_slDLSSDSetOptions) return 1;
+    result = p_slGetFeatureFunction(sl::kFeatureDLSS_RR, "slDLSSDGetOptimalSettings", (void *&)p_slDLSSDGetOptimalSettings);
+    if (result != sl::Result::eOk) { fail("slDLSSDGetOptimalSettings missing", result); return 0; }
+    result = p_slGetFeatureFunction(sl::kFeatureDLSS_RR, "slDLSSDSetOptions", (void *&)p_slDLSSDSetOptions);
+    if (result != sl::Result::eOk) { fail("slDLSSDSetOptions missing", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_denoiser_supported(void *vk_physical_device) {
+    sl::AdapterInfo adapter{};
+    sl::Result result;
+    if (!g_ready) return 0;
+    if (!g_denoiser_asked) {
+        snprintf(g_error, sizeof(g_error), "sl.dlss_d.dll and nvngx_dlssd.dll are not beside sl.interposer.dll");
+        return 0;
+    }
+    adapter.vkPhysicalDevice = vk_physical_device;
+    result = p_slIsFeatureSupported(sl::kFeatureDLSS_RR, adapter);
+    switch (result) {
+    case sl::Result::eOk: return 1;
+    case sl::Result::eErrorOSOutOfDate: fail("Ray Reconstruction needs a newer Windows", result); break;
+    case sl::Result::eErrorDriverOutOfDate: fail("Ray Reconstruction needs a newer graphics driver", result); break;
+    case sl::Result::eErrorNoSupportedAdapterFound:
+    case sl::Result::eErrorAdapterNotSupported: fail("Ray Reconstruction does not run on this graphics card", result); break;
+    default: fail("Ray Reconstruction is not supported here", result); break;
+    }
+    return 0;
+}
+
+static void fill_denoiser(sl::DLSSDOptions &options, int mode, unsigned out_w, unsigned out_h,
+                          const float *world_to_view, const float *view_to_world) {
+    static const float same[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    options.mode = mode_of(mode);
+    options.outputWidth = out_w;
+    options.outputHeight = out_h;
+    options.colorBuffersHDR = sl::Boolean::eTrue;     /* it takes no other */
+    options.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
+    matrix(options.worldToCameraView, world_to_view && view_to_world ? world_to_view : same);
+    matrix(options.cameraViewToWorld, world_to_view && view_to_world ? view_to_world : same);
+}
+
+extern "C" int ae3d_dlss_denoiser_optimal(int mode, unsigned out_w, unsigned out_h, unsigned *render_w, unsigned *render_h) {
+    sl::DLSSDOptions options{};
+    sl::DLSSDOptimalSettings settings{};
+    sl::Result result;
+    if (!g_ready || !g_denoiser_asked || !denoiser_functions()) return 0;
+    fill_denoiser(options, mode, out_w, out_h, NULL, NULL);
+    result = p_slDLSSDGetOptimalSettings(options, settings);
+    if (result != sl::Result::eOk) { fail("slDLSSDGetOptimalSettings failed", result); return 0; }
+    if (render_w) *render_w = settings.optimalRenderWidth;
+    if (render_h) *render_h = settings.optimalRenderHeight;
+    if (settings.optimalRenderWidth == 0 || settings.optimalRenderHeight == 0) {
+        snprintf(g_error, sizeof(g_error), "Ray Reconstruction gave no render size for mode %d at %ux%u", mode, out_w, out_h);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_denoiser_options(int mode, unsigned out_w, unsigned out_h,
+                                          const float *world_to_view, const float *view_to_world) {
+    sl::DLSSDOptions options{};
+    sl::Result result;
+    if (!g_ready || !g_denoiser_asked || !denoiser_functions()) return 0;
+    fill_denoiser(options, mode, out_w, out_h, world_to_view, view_to_world);
+    result = p_slDLSSDSetOptions(g_viewport, options);
+    if (result != sl::Result::eOk) { fail("slDLSSDSetOptions failed", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_denoiser_tag(const ae3d_dlss_image *guides, void *command_buffer) {
+    static const sl::BufferType kinds[AE3D_DLSS_GUIDES] = {
+        sl::kBufferTypeAlbedo, sl::kBufferTypeSpecularAlbedo, sl::kBufferTypeNormalRoughness, sl::kBufferTypeSpecularHitDistance
+    };
+    sl::Resource res[AE3D_DLSS_GUIDES];
+    sl::ResourceTag tags[AE3D_DLSS_GUIDES];
+    sl::Extent extent{};
+    sl::Result result;
+    if (!g_ready || !g_frame || !guides) return 0;
+    extent.width = guides[0].width;
+    extent.height = guides[0].height;
+    for (int i = 0; i < AE3D_DLSS_GUIDES; i++) {
+        resource(res[i], &guides[i]);
+        tags[i] = sl::ResourceTag(&res[i], kinds[i], sl::ResourceLifecycle::eValidUntilPresent, &extent);
+    }
+    result = p_slSetTagForFrame(*g_frame, g_viewport, tags, AE3D_DLSS_GUIDES, (sl::CommandBuffer *)command_buffer);
+    if (result != sl::Result::eOk) { fail("slSetTagForFrame failed for the denoiser's guides", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_denoiser_evaluate(void *command_buffer) {
+    const sl::BaseStructure *inputs[1] = { &g_viewport };
+    sl::Result result;
+    if (!g_ready || !g_frame || !g_denoiser_asked) return 0;
+    g_denoiser_evaluated = true;
+    result = p_slEvaluateFeature(sl::kFeatureDLSS_RR, *g_frame, inputs, 1, (sl::CommandBuffer *)command_buffer);
+    if (result != sl::Result::eOk) { fail("slEvaluateFeature failed for Ray Reconstruction", result); return 0; }
+    return 1;
+}
+
+extern "C" void ae3d_dlss_denoiser_release(void) {
+    sl::DLSSDOptions options{};
+    sl::Result released;
+    if (!g_ready || !g_denoiser_evaluated) return;
+    if (p_slDLSSDSetOptions) p_slDLSSDSetOptions(g_viewport, options);
+    released = p_slFreeResources(sl::kFeatureDLSS_RR, g_viewport);
+    if (released != sl::Result::eOk) fail("slFreeResources failed for Ray Reconstruction", released);
+    g_denoiser_evaluated = false;
+}
+
 extern "C" void ae3d_dlss_shutdown(void) {
     if (!g_ready) return;
+    ae3d_dlss_denoiser_release();
     if (g_evaluated) {
         sl::Result released = p_slFreeResources(sl::kFeatureDLSS, g_viewport);
         if (released != sl::Result::eOk) fail("slFreeResources failed", released);
@@ -366,4 +504,7 @@ extern "C" void ae3d_dlss_shutdown(void) {
     g_frame = NULL;
     p_slDLSSGetOptimalSettings = NULL;
     p_slDLSSSetOptions = NULL;
+    p_slDLSSDGetOptimalSettings = NULL;
+    p_slDLSSDSetOptions = NULL;
+    g_denoiser_asked = false;
 }

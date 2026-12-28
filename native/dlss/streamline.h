@@ -107,6 +107,51 @@ int ae3d_dlss_tag(const ae3d_dlss_image *depth, const ae3d_dlss_image *motion,
    render pass). The caller rebinds its own state afterwards. */
 int ae3d_dlss_evaluate(void *command_buffer);
 
+/* --- Ray Reconstruction: a denoiser that is the upscale too -----------------
+
+   DLSS-D, which takes the four pictures below with DLSS's own and writes the
+   output in DLSS's place: a frame is evaluated by the one or the other, never
+   both. It needs two files more (sl.dlss_d.dll, nvngx_dlssd.dll) and is asked
+   for with the runtime where they are there. See docs/rendering.md, "The
+   denoiser". */
+
+/* What each guide is, in the order ae3d_dlss_denoiser_tag takes them: all at
+   the render size, all linear. */
+enum {
+    AE3D_DLSS_GUIDE_DIFFUSE = 0,    /* the diffuse albedo */
+    AE3D_DLSS_GUIDE_MIRROR = 1,     /* the specular albedo, the split sum's */
+    AE3D_DLSS_GUIDE_FACING = 2,     /* the normal in the world, the linear roughness in alpha */
+    AE3D_DLSS_GUIDE_REACH = 3,      /* how far the mirror's ray went, metres */
+    AE3D_DLSS_GUIDES = 4
+};
+
+/* 1 when the denoiser's two files are beside the runtime's (the directory as
+   ae3d_dlss_installed's). Loads nothing. */
+int ae3d_dlss_denoiser_installed(const char *directory);
+
+/* Whether it runs on this VkPhysicalDevice: after the instance exists, by the
+   runtime's own answer. ae3d_dlss_last_error says why not. */
+int ae3d_dlss_denoiser_supported(void *vk_physical_device);
+
+/* The render size it wants for `mode` at an output size. */
+int ae3d_dlss_denoiser_optimal(int mode, unsigned out_w, unsigned out_h, unsigned *render_w, unsigned *render_h);
+
+/* The mode, the output size and the camera the evaluation that follows uses:
+   the world to the view and back, column-major as ae3d_dlss_camera's, or both
+   NULL before there is a camera. DLSS's own options (ae3d_dlss_set_options)
+   are set beside these at the same mode. */
+int ae3d_dlss_denoiser_options(int mode, unsigned out_w, unsigned out_h,
+                               const float *world_to_view, const float *view_to_world);
+
+/* The frame's guides, AE3D_DLSS_GUIDES of them, after ae3d_dlss_tag's four. */
+int ae3d_dlss_denoiser_tag(const ae3d_dlss_image *guides, void *command_buffer);
+
+/* The denoise and the upscale, in ae3d_dlss_evaluate's place. */
+int ae3d_dlss_denoiser_evaluate(void *command_buffer);
+
+/* Turned off, and its memory given back; the device idle. */
+void ae3d_dlss_denoiser_release(void);
+
 const char *ae3d_dlss_last_error(void);
 void ae3d_dlss_shutdown(void);
 

@@ -23,6 +23,13 @@ typedef struct {
     int (*set_constants)(const ae3d_dlss_camera *);
     int (*tag)(const ae3d_dlss_image *, const ae3d_dlss_image *, const ae3d_dlss_image *, const ae3d_dlss_image *, void *);
     int (*evaluate)(void *);
+    int (*denoiser_installed)(const char *);
+    int (*denoiser_supported)(void *);
+    int (*denoiser_optimal)(int, unsigned, unsigned, unsigned *, unsigned *);
+    int (*denoiser_options)(int, unsigned, unsigned, const float *, const float *);
+    int (*denoiser_tag)(const ae3d_dlss_image *, void *);
+    int (*denoiser_evaluate)(void *);
+    void (*denoiser_release)(void);
     const char *(*last_error)(void);
     void (*shutdown)(void);
 } shim_calls;
@@ -38,8 +45,10 @@ static const char *g_why = NOT_BUILT;
 static const char *const NAMES[] = {
     "ae3d_dlss_built", "ae3d_dlss_installed", "ae3d_dlss_load", "ae3d_dlss_instance_proc_addr",
     "ae3d_dlss_supported", "ae3d_dlss_optimal", "ae3d_dlss_set_options", "ae3d_dlss_begin_frame",
-    "ae3d_dlss_set_constants", "ae3d_dlss_tag", "ae3d_dlss_evaluate", "ae3d_dlss_last_error",
-    "ae3d_dlss_shutdown"
+    "ae3d_dlss_set_constants", "ae3d_dlss_tag", "ae3d_dlss_evaluate",
+    "ae3d_dlss_denoiser_installed", "ae3d_dlss_denoiser_supported", "ae3d_dlss_denoiser_optimal",
+    "ae3d_dlss_denoiser_options", "ae3d_dlss_denoiser_tag", "ae3d_dlss_denoiser_evaluate",
+    "ae3d_dlss_denoiser_release", "ae3d_dlss_last_error", "ae3d_dlss_shutdown"
 };
 enum { CALLS = sizeof(NAMES) / sizeof(NAMES[0]) };
 typedef char calls_match[sizeof(shim_calls) == CALLS * sizeof(FARPROC) ? 1 : -1];
@@ -110,5 +119,19 @@ int ae3d_dlss_tag(const ae3d_dlss_image *depth, const ae3d_dlss_image *motion,
     return g_here ? g_shim.tag(depth, motion, colour_in, colour_out, command_buffer) : 0;
 }
 int ae3d_dlss_evaluate(void *command_buffer) { return g_here ? g_shim.evaluate(command_buffer) : 0; }
+int ae3d_dlss_denoiser_installed(const char *directory) { return shim() ? g_shim.denoiser_installed(directory) : 0; }
+int ae3d_dlss_denoiser_supported(void *vk_physical_device) { return g_here ? g_shim.denoiser_supported(vk_physical_device) : 0; }
+int ae3d_dlss_denoiser_optimal(int mode, unsigned out_w, unsigned out_h, unsigned *render_w, unsigned *render_h) {
+    return g_here ? g_shim.denoiser_optimal(mode, out_w, out_h, render_w, render_h) : 0;
+}
+int ae3d_dlss_denoiser_options(int mode, unsigned out_w, unsigned out_h,
+                               const float *world_to_view, const float *view_to_world) {
+    return g_here ? g_shim.denoiser_options(mode, out_w, out_h, world_to_view, view_to_world) : 0;
+}
+int ae3d_dlss_denoiser_tag(const ae3d_dlss_image *guides, void *command_buffer) {
+    return g_here ? g_shim.denoiser_tag(guides, command_buffer) : 0;
+}
+int ae3d_dlss_denoiser_evaluate(void *command_buffer) { return g_here ? g_shim.denoiser_evaluate(command_buffer) : 0; }
+void ae3d_dlss_denoiser_release(void) { if (g_here) g_shim.denoiser_release(); }
 const char *ae3d_dlss_last_error(void) { return g_here ? g_shim.last_error() : g_why; }
 void ae3d_dlss_shutdown(void) { if (g_here) g_shim.shutdown(); }

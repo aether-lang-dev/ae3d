@@ -115,7 +115,8 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, 
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, ssao_radius,
     ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_blended, fragments_available, mark_occlusion_done,
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
-    max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_failed, dlss_camera, clip_correct,
+    max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
+    denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, set_guide_view, guide_view,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
     set_sky_mat4, set_sky_clip_mat4, set_composite_haze, set_tone_mapper, set_grade, water_word, set_water_int, set_water_float, set_water_vec3,
@@ -137,6 +138,12 @@ extern ae3d_dlss_begin_frame(frame_index: int) -> int
 extern ae3d_dlss_set_constants(camera: ptr) -> int
 extern ae3d_dlss_tag(depth: ptr, motion: ptr, colour_in: ptr, colour_out: ptr, command_buffer: ptr) -> int
 extern ae3d_dlss_evaluate(command_buffer: ptr) -> int
+extern ae3d_dlss_denoiser_supported(physical: ptr) -> int
+extern ae3d_dlss_denoiser_optimal(mode: int, out_w: int, out_h: int, render_w: ptr, render_h: ptr) -> int
+extern ae3d_dlss_denoiser_options(mode: int, out_w: int, out_h: int, world_to_view: ptr, view_to_world: ptr) -> int
+extern ae3d_dlss_denoiser_tag(guides: ptr, command_buffer: ptr) -> int
+extern ae3d_dlss_denoiser_evaluate(command_buffer: ptr) -> int
+extern ae3d_dlss_denoiser_release()
 extern ae3d_dlss_last_error() -> string
 
 // The frame slots: the window's frames take the first WINDOW_FRAMES in turn,
@@ -629,7 +636,21 @@ var g_dlss_camera_set = false
 var g_dlss_reset = false
 var g_dlss_failed = false
 var g_dlss_frame = 0
-var g_dlss_images: ptr = null      // four ae3d_dlss_image
+var g_dlss_images: ptr = null      // four ae3d_dlss_image, then the guides'
+// The mode a program asked for: g_dlss_mode's own, but for a denoiser, which
+// makes the frame at its size (6) where no other was asked for.
+var g_dlss_asked = 0
+
+// The denoiser (set_denoiser): whether the device runs one and why not,
+// whether it is on, whether this frame's scene is drawn with its guides, and
+// the camera's matrices it is handed, the world to the view and back.
+var g_denoise_supported = false
+var g_denoise_why = ""
+var g_denoise = false
+var g_guided = false
+var g_denoise_view: ptr = null     // f32[32]
+// The guide shown in the frame's place (set_guide_view), 0 for none.
+var g_guide_view = 0
 
 // The hooks.
 struct FrameHook {
@@ -663,7 +684,7 @@ scratch() {
     g_viewport = calloc(1, sizeof(VkViewport))
     g_scissor = calloc(1, sizeof(VkRect2D))
     g_begin = calloc(1, sizeof(VkRenderPassBeginInfo))
-    g_clears = calloc(3, 16)
+    g_clears = calloc(3 + vktargets.GUIDES, 16)
     g_cell = calloc(4, 8)
     g_commands = calloc(FRAMES, 8)
     g_image_available = calloc(FRAMES, 8)
@@ -682,7 +703,8 @@ scratch() {
     g_stamp_frames = calloc(FRAMES, 4)
     g_scene_clear = calloc(4, 4)
     g_dlss_camera = calloc(1, DLSS_CAMERA_BYTES)
-    g_dlss_images = calloc(4, DLSS_IMAGE_BYTES)
+    g_dlss_images = calloc(4 + vktargets.GUIDES, DLSS_IMAGE_BYTES)
+    g_denoise_view = calloc(32, 4)
     g_hooks = calloc(MAX_HOOKS, sizeof(FrameHook))
 }
 
@@ -1536,6 +1558,11 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_dlss_loaded = vkdevice.dlss_loaded()
     g_dlss_supported = false
     g_dlss_mode = 0
+    g_dlss_asked = 0
+    g_denoise_supported = false
+    g_denoise_why = ""
+    g_denoise = false
+    g_guided = false
     g_dlss_failed = false
     g_dlss_camera_set = false
     g_dlss_reset = false
@@ -1690,6 +1717,7 @@ start(width: int, height: int, measure: bool = true) -> bool {
         g_dlss_supported = ae3d_dlss_supported(vkdevice.physical()) == 1
         if !g_dlss_supported { io.stderr_write("ae3d: DLSS: ${ae3d_dlss_last_error()}\n") }
     }
+    denoiser_ask()
     vkdevice.fail("")
     g_ready = true
     g_failed_frames = 0
@@ -1989,7 +2017,7 @@ rebuild(width: int, height: int) -> bool {
         rh = calloc(1, 4)
         fw = vktargets.width()
         fh = vktargets.height()
-        if ae3d_dlss_optimal(g_dlss_mode, fw, fh, rw, rh) == 1 && ae3d_dlss_set_options(g_dlss_mode, fw, fh) == 1 {
+        if upscaler_size(g_dlss_mode, fw, fh, rw, rh) && upscaler_options(g_dlss_mode, fw, fh) {
             scale = ((rw as uint32[])[0..1][0] as float) / (fw as float)
             if scale > 1.0 { scale = 1.0 }
             if scale < 0.25 { scale = 0.25 }
@@ -2015,6 +2043,9 @@ rebuild(width: int, height: int) -> bool {
         free(rh)
         if !vktargets.dlss_output_create() { return false }
         g_dlss_reset = true
+        // The guides went with the frame. Without them the frame's start
+        // finds the denoiser cannot run, and says so (guided_frame).
+        if g_denoise { _made = vktargets.guides_ensure() }
     }
     g_needs_resize = false
     return true
@@ -2142,6 +2173,11 @@ begin_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, clear_count:
     vertices_forget()
 }
 
+// Whether the frame being recorded draws its scene with a denoiser's guides:
+// the window's, decided at its start (guided_frame). A view drawn in the
+// middle of it does not.
+fn guided_now() -> bool { return g_guided && !g_view_frame }
+
 // The scene pass, opened by the first scene draw: the whole of it, or its
 // first half when something reads the scene's depth, or its second after
 // the resolve; into the scene texture (or the multisampled colour the
@@ -2159,8 +2195,9 @@ open_scene_pass() {
     // Depth is resolved after the opaque draws. Keep the legacy camdepth
     // boundary before the draws so their time stays in opaque.
     stamp_through(STAMP_CAMDEPTH)
-    memset(g_clears, 0, 48 as long)
-    c = (g_clears as f32[])[0..12]
+    clears = 3 + vktargets.GUIDES
+    memset(g_clears, 0, (clears * 16) as long)
+    c = (g_clears as f32[])[0..clears * 4]
     clear = (g_scene_clear as f32[])[0..4]
     c[0] = clear[0]
     c[1] = clear[1]
@@ -2173,9 +2210,30 @@ open_scene_pass() {
         if g_depth_resolved { pass = vktargets.scene_pass_rest() }
     }
     framebuffer = vktargets.scene_framebuffer()
+    count = 3
+    if guided_now() {
+        // Where nothing is drawn, the sky: what NVIDIA's guide gives it (a
+        // half of diffuse, no mirror, no way it faces), and a mirror's ray
+        // that never ends, as lit's own have it (guide_reach).
+        count = clears
+        i = 0
+        while i < 3 {
+            c[(3 + vktargets.GUIDE_DIFFUSE) * 4 + i] = 0.5 as f32
+            i = i + 1
+        }
+        c[(3 + vktargets.GUIDE_DIFFUSE) * 4 + 3] = 1.0 as f32
+        c[(3 + vktargets.GUIDE_REACH) * 4] = 65504.0 as f32
+        part = 0
+        if g_depth_split {
+            part = 1
+            if g_depth_resolved { part = 2 }
+        }
+        pass = vktargets.guided_pass(part)
+        framebuffer = vktargets.guided_framebuffer()
+    }
     w = vktargets.render_width()
     h = vktargets.render_height()
-    begin_pass(pass, framebuffer, w, h, 3)
+    begin_pass(pass, framebuffer, w, h, count)
     viewport(w, h)
     vkhost.set_pass_open(true)
 }
@@ -2352,6 +2410,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     g_in_shadow_pass = false
     g_pick_on = false
     g_marks_drawn = false
+    if !g_view_frame { guided_frame() }
     // Two halves when something reads the scene's depth this frame: the
     // renderer says what wants it before the frame (set_scene_depth, the
     // occlusion, the reflection), and the target is made at the size of the
@@ -2474,9 +2533,13 @@ fn frame_sets_now() -> bool {
     return g_frame_sets_named
 }
 
+// A pipeline bound, by the one the frame's code knows: with a denoiser's
+// guides, its twin for the pass that has them (vkpipes.twin_of).
 bind_pipeline(pipeline: @keep ptr) {
     if pipeline != g_bound_pipeline {
-        vk.vkCmdBindPipeline(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, pipeline)
+        drawn = pipeline
+        if guided_now() { drawn = vkpipes.twin_of(pipeline) }
+        vk.vkCmdBindPipeline(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, drawn)
         g_bound_pipeline = pipeline
         g_pipeline_binds = g_pipeline_binds + 1
     }
@@ -4413,7 +4476,11 @@ prepass_ao() {
     _ok = draw_occlusion()
     w = vktargets.render_width()
     h = vktargets.render_height()
-    begin_pass(vktargets.scene_pass_middle(), vktargets.scene_framebuffer(), w, h, 0)
+    if guided_now() {
+        begin_pass(vktargets.guided_pass(3), vktargets.guided_framebuffer(), w, h, 0)
+    } else {
+        begin_pass(vktargets.scene_pass_middle(), vktargets.scene_framebuffer(), w, h, 0)
+    }
     viewport(w, h)
     vkhost.set_pass_open(true)
 }
@@ -4641,15 +4708,30 @@ composite_values(s: *GpuShader, bloom_on: int, dof_on: int, bend_on: int, lens_o
 // frame, or into the display-format texture FXAA then reads when FXAA is on.
 // AE3D_VK_SHOW_DEPTH set composites the resolved scene depth in place of the
 // frame: what the occlusion, the reflection and the water read, looked at.
+// AE3D_GUIDE=n (set_guide_view) does one of the denoiser's guides: the
+// numbers it reads, clipped to 0 and 1.
 draw_composite(source: int, bloom: int, dof_texture: int, bend: int, over: int) {
     commands = commands_now()
     fw = vktargets.width()
     fh = vktargets.height()
-    if getenv("AE3D_VK_SHOW_DEPTH") != null && vktargets.camdepth_view() != null && vktargets.camdepth_sampler() != null {
+    looked_at = null as ptr
+    looked_by = null as ptr
+    if getenv("AE3D_VK_SHOW_DEPTH") != null {
+        looked_at = vktargets.camdepth_view()
+        looked_by = vktargets.camdepth_sampler()
+    }
+    if guided_now() {
+        guide = vktargets.guide_texture(g_guide_view - 1)
+        if guide != 0 {
+            looked_at = vktexture.view(guide)
+            looked_by = vktexture.sampler_of(guide)
+        }
+    }
+    if looked_at != null && looked_by != null {
         begin_pass(vktargets.post_pass(), vktargets.post_framebuffer(g_image_index), fw, fh, 0)
         vkhost.set_pass_open(true)
         viewport(fw, fh)
-        // The depth is data: passed through the composite as a capture is.
+        // It is data: passed through the composite as a capture is.
         p = g_composite_pass as *QuotedPass
         if p != null {
             composite_values(vkquote.shader(p), 0, 0, 0, 0)
@@ -4657,10 +4739,10 @@ draw_composite(source: int, bloom: int, dof_texture: int, bend: int, over: int) 
             composite_grade(p)
             quoted_texture(p, "bend", 0)
             quoted_texture(p, "lens", 0)
-            // The bloom and depth of field are off; their bindings are the depth too.
-            quoted_image(p, "screen", vktargets.camdepth_view(), vktargets.camdepth_sampler())
-            quoted_image(p, "bloom", vktargets.camdepth_view(), vktargets.camdepth_sampler())
-            quoted_image(p, "dof", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+            // The bloom and depth of field are off; their bindings are it too.
+            quoted_image(p, "screen", looked_at, looked_by)
+            quoted_image(p, "bloom", looked_at, looked_by)
+            quoted_image(p, "dof", looked_at, looked_by)
             draw_quoted_with(p, 0)
         }
         vk.vkCmdEndRenderPass(commands)
@@ -6140,15 +6222,177 @@ texture_destroy(handle: int) {
 
 // DLSS runs here: the runtime loaded and the device fit for it.
 dlss_available() -> bool { return g_ready && g_dlss_loaded && g_dlss_supported }
+// The mode the frame is made at, a denoiser's too, and the one asked for.
 dlss() -> int { return g_dlss_mode }
+dlss_asked() -> int { return g_dlss_asked }
 dlss_failed() -> bool { return g_dlss_failed }
 
 // DLSS at `mode` (0 off, 1 performance, 2 balanced, 3 quality, 4 ultra
 // performance, 5 ultra quality, 6 DLAA): the scene is drawn at the render
 // size the mode wants for the frame's size and DLSS writes the frame from
 // it, in place of the temporal pass. Returns the mode in force: 0 where
-// DLSS is not available.
+// DLSS is not available, or where the denoiser, which is on, has no such
+// mode; the one before stays then.
 set_dlss(mode: int) -> int {
+    if !g_denoise {
+        got = upscale_at(mode)
+        g_dlss_asked = g_dlss_mode
+        return got
+    }
+    asked = mode
+    if asked < 0 { asked = 0 }
+    if upscale_at(denoised_mode(asked)) == 0 { return 0 }
+    g_dlss_asked = asked
+    return asked
+}
+
+// A frame whose DLSS or denoiser was refused has been submitted: the
+// denoiser given up, and DLSS alone at the mode asked for where it was the
+// denoiser that was refused; nothing where it was DLSS.
+dlss_recover() {
+    again = 0
+    if g_denoise {
+        again = g_dlss_asked
+        denoiser_end()
+    }
+    _off = upscale_at(0)
+    g_dlss_asked = 0
+    if again != 0 { _on = set_dlss(again) }
+}
+
+// The next frame has nothing to do with the last: a cut, a camera put
+// somewhere else. What it is made from starts again with it.
+history_drop() {
+    g_dlss_reset = true
+    vktargets.set_taa_history(false)
+    vkfog.forget_history()
+}
+
+// --- the denoiser (#1998) ----------------------------------------------------------------------------------------
+//
+// One seam: a program asks for a denoiser (set_denoiser) and gets what the
+// device offers, or a reason in words (denoiser_refused). Today that is
+// NVIDIA's Ray Reconstruction through Streamline, which is the upscale too
+// and runs at DLSS's modes; where no mode was asked for it makes the frame at
+// its own size. One of the engine's own would take the same guides
+// (vktargets.guides_ensure) in the temporal pass's place.
+//
+// While it is on, the window's scene is drawn with the guides beside its
+// colour, and the lit shader sends a ray of each surface's lobe where it
+// sent the middle one (ae3d.shaders.lit, guides_wanted). While it is off, no
+// guide is held, no pipeline is made for one, and the frame is what it was.
+
+// Whether the device runs one, asked once the device is there.
+fn denoiser_ask() {
+    g_denoise_supported = false
+    g_denoise_why = ""
+    if !g_dlss_loaded {
+        g_denoise_why = string.copy("Streamline was not loaded when Vulkan started: ask for the denoiser before engine.run, with its runtime in AE3D_STREAMLINE or beside the program")
+    } else if !g_dlss_supported {
+        g_denoise_why = string.copy("DLSS, which it is a part of, does not run here")
+    } else {
+        g_denoise_supported = ae3d_dlss_denoiser_supported(vkdevice.physical()) == 1
+        if !g_denoise_supported { g_denoise_why = string.copy(ae3d_dlss_last_error()) }
+    }
+}
+
+denoiser_available() -> bool { return g_ready && g_denoise_supported }
+// Why the last one asked for is not on; empty where it is, or where none was
+// refused.
+denoiser_refused() -> string { return g_denoise_why }
+// What denoises here, for a menu; empty where nothing does.
+denoiser_name() -> string {
+    if denoiser_available() { return "DLSS Ray Reconstruction" }
+    return ""
+}
+denoiser() -> bool { return g_denoise }
+
+// The guide shown in the frame's place: 1 the diffuse albedo, 2 the specular,
+// 3 the way each surface faces (its positive parts) with its roughness kept
+// aside, 4 how far the mirror's ray went, white from a metre on; 0 the frame.
+set_guide_view(guide: int) { g_guide_view = guide }
+guide_view() -> int { return g_guide_view }
+
+// The denoiser on or off; whether it is on. Refused with a reason in
+// denoiser_refused and the backend's last error. Turned on, it waits for the
+// device and makes a pipeline for each of the scene's: not in the middle of
+// play.
+set_denoiser(on: bool) -> bool {
+    if !on {
+        if g_denoise {
+            denoiser_end()
+            _back = upscale_at(g_dlss_asked)
+        }
+        g_denoise_why = ""
+        return false
+    }
+    if g_denoise { return true }
+    if !denoiser_available() {
+        if !g_ready { g_denoise_why = string.copy("Vulkan has not started") }
+        vkdevice.fail(g_denoise_why)
+        return false
+    }
+    vkdevice.wait_idle(vkdevice.device())
+    g_denoise = true
+    if !vktargets.guides_ensure() || !vkpipes.twins() || upscale_at(denoised_mode(g_dlss_asked)) == 0 {
+        g_denoise_why = string.copy(vkdevice.last_error())
+        denoiser_end()
+        _back = upscale_at(g_dlss_asked)
+        vkdevice.fail(g_denoise_why)
+        return false
+    }
+    g_denoise_why = ""
+    return true
+}
+
+// The mode a denoiser runs at where `asked` is DLSS's: the frame's own size
+// where there is none.
+fn denoised_mode(asked: int) -> int {
+    if asked <= 0 { return 6 }
+    return asked
+}
+
+// What it held given back, the device idle. The mode is the caller's to set.
+fn denoiser_end() {
+    vkdevice.wait_idle(vkdevice.device())
+    g_denoise = false
+    g_guided = false
+    vkpipes.twins_drop()
+    vktargets.guides_release()
+    ae3d_dlss_denoiser_release()
+    g_dlss_reset = true
+}
+
+// At the window's frame's start: whether its scene is drawn with the guides.
+// Not while a capture channel is read, which is one ray's work and no
+// denoiser's. A denoiser that has lost what it needs -- a pipeline made since
+// has no twin, the guides would not be made at a new size -- is given up at
+// the frame's end (dlss_recover), and this frame is drawn without.
+fn guided_frame() {
+    g_guided = false
+    if !g_denoise || g_light_only || g_capture_bypass || g_dlss_failed { return }
+    if vktargets.guided_framebuffer() != null && vkpipes.twins_whole() {
+        g_guided = true
+        return
+    }
+    why = "a pipeline made since the denoiser was turned on would not build for it"
+    if vktargets.guided_framebuffer() == null { why = vkdevice.last_error() }
+    _none = upscaler_refused(why)
+}
+
+// The render size `mode` wants, and the mode set, by whichever makes the
+// frame. A denoiser's options stand on DLSS's own, set at the same mode.
+fn upscaler_size(mode: int, w: int, h: int, render_w: ptr, render_h: ptr) -> bool {
+    if g_denoise { return ae3d_dlss_denoiser_optimal(mode, w, h, render_w, render_h) == 1 }
+    return ae3d_dlss_optimal(mode, w, h, render_w, render_h) == 1
+}
+fn upscaler_options(mode: int, w: int, h: int) -> bool {
+    if ae3d_dlss_set_options(mode, w, h) != 1 { return false }
+    return !g_denoise || ae3d_dlss_denoiser_options(mode, w, h, null, null) == 1
+}
+
+// The upscale at `mode`, DLSS's or the denoiser's (set_dlss).
+fn upscale_at(mode: int) -> int {
     if mode <= 0 || !dlss_available() {
         if g_dlss_mode != 0 || g_dlss_failed {
             g_dlss_mode = 0
@@ -6165,11 +6409,11 @@ set_dlss(mode: int) -> int {
     rh = calloc(1, 4)
     fw = vktargets.width()
     fh = vktargets.height()
-    ok = ae3d_dlss_optimal(mode, fw, fh, rw, rh) == 1
+    ok = upscaler_size(mode, fw, fh, rw, rh)
     width = (rw as uint32[])[0..1][0] as int
     free(rw)
     free(rh)
-    if !ok || ae3d_dlss_set_options(mode, fw, fh) != 1 {
+    if !ok || !upscaler_options(mode, fw, fh) {
         vkdevice.fail(ae3d_dlss_last_error())
         return 0
     }
@@ -6234,6 +6478,19 @@ dlss_camera(view: ptr, projection: ptr, prev_view: ptr, prev_projection: ptr, ji
         cam[32 + i] = to_previous[i] as f32
         cam[48 + i] = from_previous[i] as f32
     }
+    if g_denoise {
+        // The way a mirror's ray went is found from the camera's own
+        // matrices, the world to the view and back, beside how far it did.
+        inv_view = inv_vp
+        if !vkdesc.mat4_invert(view_c, inv_view) { memcpy(inv_view, view_c, 128 as long) }
+        seen = (view_c as float[])[0..16]
+        back = (inv_view as float[])[0..16]
+        ways = (g_denoise_view as f32[])[0..32]
+        for i in 0..16 {
+            ways[i] = seen[i] as f32
+            ways[16 + i] = back[i] as f32
+        }
+    }
     free(m)
     // The jitter in pixels of the render size; the motion vectors are in
     // texture space, from where a pixel is to where it was: DLSS wants them
@@ -6288,10 +6545,15 @@ run_dlss(source: int) -> int {
     velocity = vktargets.velocity_texture()
     if g_dlss_mode == 0 || output == 0 || velocity == 0 || vktargets.camdepth_view() == null { return 0 }
     if !vktexture.valid(source) || !g_dlss_camera_set || !g_depth_resolved { return 0 }
+    // A denoiser with no guides this frame (guided_frame): the scene as drawn.
+    if g_denoise && !g_guided { return 0 }
     commands = commands_now()
     frame = g_dlss_frame
     g_dlss_frame = g_dlss_frame + 1
     if ae3d_dlss_begin_frame(frame) != 1 || ae3d_dlss_set_constants(g_dlss_camera) != 1 {
+        return reject_dlss_frame()
+    }
+    if g_denoise && ae3d_dlss_denoiser_options(g_dlss_mode, vktargets.width(), vktargets.height(), g_denoise_view, g_denoise_view + 64) != 1 {
         return reject_dlss_frame()
     }
     g_dlss_reset = false
@@ -6336,7 +6598,20 @@ run_dlss(source: int) -> int {
                             stages, 0, 1, (&transfers) as ptr, 0, null, 1, (&b) as ptr)
     tagged = ae3d_dlss_tag(g_dlss_images, g_dlss_images + DLSS_IMAGE_BYTES, g_dlss_images + 2 * DLSS_IMAGE_BYTES,
                            g_dlss_images + 3 * DLSS_IMAGE_BYTES, commands) == 1
-    evaluated = tagged && ae3d_dlss_evaluate(commands) == 1
+    evaluated = false
+    if g_denoise {
+        k = 0
+        while k < vktargets.GUIDES {
+            guide = vktargets.guide_texture(k)
+            dlss_image(4 + k, vktexture.image_of(guide), vktexture.memory_of(guide), vktexture.view(guide), read, rw, rh,
+                       vktargets.guide_format(k), vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
+            k = k + 1
+        }
+        evaluated = tagged && ae3d_dlss_denoiser_tag(g_dlss_images + 4 * DLSS_IMAGE_BYTES, commands) == 1 &&
+                    ae3d_dlss_denoiser_evaluate(commands) == 1
+    } else {
+        evaluated = tagged && ae3d_dlss_evaluate(commands) == 1
+    }
     b.oldLayout = vk.IMAGE_LAYOUT_GENERAL
     b.newLayout = read
     b.srcAccessMask = vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT
@@ -6355,9 +6630,16 @@ run_dlss(source: int) -> int {
 
 // Stop sampling the output immediately. The command buffer may still
 // reference it, so the renderer releases it after submitting this frame.
-reject_dlss_frame() -> int {
-    io.stderr_write("ae3d: DLSS off: ${ae3d_dlss_last_error()}\n")
-    vkdevice.fail(ae3d_dlss_last_error())
+reject_dlss_frame() -> int { return upscaler_refused(ae3d_dlss_last_error()) }
+
+fn upscaler_refused(why: string) -> int {
+    if g_denoise {
+        g_denoise_why = string.copy(why)
+        io.stderr_write("ae3d: the denoiser off: ${why}\n")
+    } else {
+        io.stderr_write("ae3d: DLSS off: ${why}\n")
+    }
+    vkdevice.fail(why)
     g_dlss_mode = 0
     g_dlss_failed = true
     g_bound_pipeline = null
