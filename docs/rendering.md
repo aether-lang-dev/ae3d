@@ -463,6 +463,51 @@ of the picture steps from what the trees alone would show.
 `benchmarks/bench_far_scenery.ae` measures a wood along a road with and
 without them.
 
+### One stand-in for a still thing of many models
+
+A hall, a stand of seats or a yard of machines is hundreds of draws at any
+distance. `ae3d.hlod` (#1960) bakes one stand-in for a list of still models,
+or for a single one, and says what it gets wrong in metres:
+
+```aether,fragment
+s = hlod.load("far/hall_far")                             // ./build/bake_far hall.glb --from 180 wrote it
+far = hlod.mesh(s)
+engine.add_model(e, far)
+g = hlod.group(s, null, models, null)                     // ae3d.lodgroup: the change by size on screen
+```
+
+The bake takes the distance the stand-in is first to be seen from, and its
+measured errors choose between two ways, or both:
+
+- **One simplified mesh.** Every model's triangles in one mesh, simplified
+  until the surface is a pixel off at that distance on 1080 lines at 45
+  degrees, with one draw a surface left. A texture that repeats within that
+  pixel is drawn as its mean in linear light, and surfaces that are then alike
+  become one; a larger texture is kept, the same picture the models draw with,
+  so no atlas is made and none is held. A cutout's triangles go in as they
+  are.
+- **A picture from every side** (`ae3d.impostor`, above), where the mesh still
+  has a triangle for fewer than 16 of the pixels it covers: leaves, nets,
+  lattices. `hlod.picture_of(s)` is the impostor, its model made with
+  `impostor.model` and given to `hlod.group` last. Its shadows are cast by the
+  simplified mesh where there is one.
+
+`bake_far --from` prints the triangles, draws and error of each, and the
+distance where the error is a pixel. `hlod.bake(models, distance)` does the
+same in a program for models it makes; `hlod.reduce` gives the mesh alone.
+Models baked about the origin and drawn elsewhere, or many times, are given
+their common parent as `hlod.group`'s second argument.
+
+**What it does not do.** Instanced models are left out, as they have distance
+levels of their own. A thing that gives off light gets no picture. A stand-in
+does not change with its models: one that is moved, broken or repainted needs
+`lodgroup.pin(g, 0)` or another bake. Vertex colours and ground layers are
+merged but not written to a file. OpenGL draws the mesh and passes over the
+picture.
+
+`tests/test_hlod.ae` holds the merged mesh to its models, the choice, the
+files, and a drive at 80 m/s across the change in sun, under cloud and in fog.
+
 ### The crowd sorted on the device
 
 On Vulkan a crowd's per-frame sort into its tiers is a compute pass. The
