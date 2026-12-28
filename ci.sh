@@ -585,6 +585,8 @@ died_on() {   # died_on <status>
 # failed (test_motion_cost on #727).
 suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
+    # A frame whose fence never came is why every check of its picture failed.
+    printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
     printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
 }
