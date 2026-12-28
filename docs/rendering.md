@@ -138,7 +138,12 @@ The feature list in full, with the reasoning behind each. The [README](../README
   times its tarmac it is, and two percent of it is the streak every wet
   street has. Which pixels are the road is read from the depth with a
   tolerance of what one pixel spans there, since a multisampled frame's
-  depth is a sample's and not the pixel centre's. The critique
+  depth is a sample's and not the pixel centre's. The march asks the same of
+  what it meets: a ray leaves the plane upward, so the plane is never in its
+  way, though far off, where one pixel of depth covers metres of it, it
+  looks so. What stands less than a pixel and a half over the plane counts
+  as the plane (#1944: a long road mirrored itself from a straight line up).
+  The critique
   counts the reflection as the share of the road band the mirrored scene
   lifts by a visible step (13.6% in the street, wanted 5%), not as cells
   that go white -- the mirror did that; a wet road does not. One pass on
