@@ -1,8 +1,9 @@
 # A program's own hooks in the lit shaders
 
 A program can put its own code into the scene's lit shaders: a vertex hook
-that moves a model's vertices and turns their normals, uvs and tints, and a
-surface hook that changes what the lit pass is about to light. Both are
+that moves a model's vertices and turns their normals, uvs and tints, a
+surface hook that changes what the lit pass is about to light, and a shadow
+hook that says where the key light's shadow is looked up for it. All are
 written in Aether with `quote`, as a screen pass is
 ([screen-pass.md](screen-pass.md)), and may capture values and textures of
 their own. A field of wheat drawn as instances is the case they were made
@@ -39,17 +40,20 @@ wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture, asid
             glow = tint * rgb(texture(straw, s.uv)) * sheen + vec3(s.data.z, 0.0, 0.0)  // a red of the instance's own
             return HookSurface { albedo: s.albedo, normal: s.normal, rough: s.rough, metal: s.metal, occlusion: s.occlusion,
                                  emissive: s.emissive + glow, alpha: s.alpha, position: s.position + aside, uv: s.uv,
-                                 colour: s.colour, eye: s.eye, time: s.time, data: s.data, face: s.face }
+                                 colour: s.colour, eye: s.eye, time: s.time, data: s.data }
+        }
+        shadow() quote | k: HookShadow | {
+            return HookShadow { position: k.moved, face: k.face, moved: k.moved, normal: k.normal, data: k.data }
         }
     }
 }
 ```
 
 This is `tests/lib/wheathooks`. `lithooks.hooks(name)` makes the hooks and
-runs the block after it: `vertex()` and `surface()` take the quotes, and
+runs the block after it: `vertex()`, `surface()` and `shadow()` take the quotes, and
 `field()` places a field of a struct the last of them captures, as
-`gpu.capture_field` does. Either hook may be left out; the scene's own is
-used in its place. The same can be written with plain calls, the hooks
+`gpu.capture_field` does. Any of the hooks may be left out; the scene's own
+is used in its place. The same can be written with plain calls, the hooks
 given first: `h = lithooks.hooks("plain")`, then
 `lithooks.surface(h) quote | s: HookSurface | -> s`.
 
@@ -68,8 +72,8 @@ for a struct's cell), as below.
 
 ## What a hook reads and writes
 
-The lit shaders call two `@quotable` helpers of `ae3d.shaders.lit`,
-`vertex_hook` and `surface_hook`, which hand back what they are given. A
+The lit shaders call three `@quotable` helpers of `ae3d.shaders.lit`,
+`vertex_hook`, `surface_hook` and `shadow_hook`, which hand back what they are given. A
 hook takes the place of one: it takes the same struct and returns one, and
 every field of a struct literal is set, as GLSL's constructors need.
 
@@ -109,17 +113,26 @@ for a cutout, not the hook's.
 | `occlusion` | how much of the sky the surface sees by its bakes, the mesh's times its material's map: 1 all of it | yes: what the sky's and the probes' light on it is scaled by, diffuse and reflected, and no light's (#1912). A road under a car that knows where the car is lowers it there, and keeps the sun beside it. Where the rays measure the sky (`engine.set_ray_occlusion`), the darker of the two counts |
 | `emissive` | a light of the surface's own, added after the lighting and before the fog (none as given) | yes |
 | `alpha` | the texture's alpha | yes: times the material's, as the texture's was |
-| `position` | where the pixel is | for the key light's shadow alone: where it is looked up, in its map, in a key lamp's cube and by the sun's rays |
+| `position` | where the pixel is | to the shadow hook alone, as `HookShadow.moved` |
 | `uv` | its uv | no |
 | `colour` | its tint | no |
 | `eye` | the camera | no |
 | `time` | the wind's clock | no |
-| `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | no |
-| `face` | the way the mesh faces there, in the world: the interpolated normal, not the normal map's | for the key light's shadow alone: the way its lookup is lifted off the surface |
+| `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | to the shadow hook alone |
 
-A hook that gives `position` or `face` back as they were changes nothing of
-the frame. One that moves them is a flat stand-in for a surface that is not
-flat (an impostor's sheet, [rendering.md](rendering.md#impostors-of-still-models)):
+`HookShadow`, the key light's shadow about to be looked up:
+
+| Field | What it is | Written back |
+|---|---|---|
+| `position` | where the pixel is on the mesh | yes: where the shadow is looked up, in the light's map, in a key lamp's cube and by the sun's rays |
+| `face` | the way the mesh faces there, in the world: the interpolated normal, not the normal map's | yes: the way the lookup is lifted off the surface |
+| `moved`, `normal`, `data` | the `position`, `normal` and `data` the surface hook gave back | no |
+
+The shadow hook captures nothing: what it needs of the program's, the surface
+hook works out once and hands on in those three. Hooks with none have their
+shadow looked up where the mesh is, whatever position their surface hook
+gives back, as before there was one. A hook that moves the lookup is a flat
+stand-in for a surface that is not flat (an impostor's sheet, [rendering.md](rendering.md#impostors-of-still-models)):
 its shadow falls where the surface it stands in for has it. What is drawn
 does not move with them: the pixel's depth, the fog in front of it, its
 reflections, the clouds' shadow, the lights' distance and the shadows of the
