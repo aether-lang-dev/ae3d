@@ -219,7 +219,8 @@ window's own size without one. Its runtime is loaded with DLSS's, so the first
 time takes a restart; after that it goes on and off live, with a moment's wait
 as its pipelines are made. Where the machine has none the choice is kept, the
 picture is what it was, and `engine.denoiser_refused` says why in words a menu
-can show.
+can show. Low latency ([rendering.md](rendering.md#low-latency)) goes the same
+way: a restart to begin with, then off, on and on with boost live.
 
 Allowing a scene effect leaves its actual use up to the scene. Reset
 preserves the selected preset and clears the overrides in one update.

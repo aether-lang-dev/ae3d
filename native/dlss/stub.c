@@ -30,6 +30,13 @@ typedef struct {
     int (*denoiser_tag)(const ae3d_dlss_image *, void *);
     int (*denoiser_evaluate)(void *);
     void (*denoiser_release)(void);
+    void (*want)(int);
+    int (*latency_installed)(const char *);
+    int (*latency_supported)(void *);
+    int (*latency_options)(int, unsigned);
+    int (*latency_sleep)(void);
+    int (*latency_mark)(int);
+    double (*latency_ms)(void);
     const char *(*last_error)(void);
     void (*shutdown)(void);
 } shim_calls;
@@ -48,7 +55,9 @@ static const char *const NAMES[] = {
     "ae3d_dlss_set_constants", "ae3d_dlss_tag", "ae3d_dlss_evaluate",
     "ae3d_dlss_denoiser_installed", "ae3d_dlss_denoiser_supported", "ae3d_dlss_denoiser_optimal",
     "ae3d_dlss_denoiser_options", "ae3d_dlss_denoiser_tag", "ae3d_dlss_denoiser_evaluate",
-    "ae3d_dlss_denoiser_release", "ae3d_dlss_last_error", "ae3d_dlss_shutdown"
+    "ae3d_dlss_denoiser_release", "ae3d_dlss_want", "ae3d_dlss_latency_installed",
+    "ae3d_dlss_latency_supported", "ae3d_dlss_latency_options", "ae3d_dlss_latency_sleep",
+    "ae3d_dlss_latency_mark", "ae3d_dlss_latency_ms", "ae3d_dlss_last_error", "ae3d_dlss_shutdown"
 };
 enum { CALLS = sizeof(NAMES) / sizeof(NAMES[0]) };
 typedef char calls_match[sizeof(shim_calls) == CALLS * sizeof(FARPROC) ? 1 : -1];
@@ -133,5 +142,12 @@ int ae3d_dlss_denoiser_tag(const ae3d_dlss_image *guides, void *command_buffer) 
 }
 int ae3d_dlss_denoiser_evaluate(void *command_buffer) { return g_here ? g_shim.denoiser_evaluate(command_buffer) : 0; }
 void ae3d_dlss_denoiser_release(void) { if (g_here) g_shim.denoiser_release(); }
+void ae3d_dlss_want(int parts) { if (shim()) g_shim.want(parts); }
+int ae3d_dlss_latency_installed(const char *directory) { return shim() ? g_shim.latency_installed(directory) : 0; }
+int ae3d_dlss_latency_supported(void *vk_physical_device) { return g_here ? g_shim.latency_supported(vk_physical_device) : 0; }
+int ae3d_dlss_latency_options(int level, unsigned limit_us) { return g_here ? g_shim.latency_options(level, limit_us) : 0; }
+int ae3d_dlss_latency_sleep(void) { return g_here ? g_shim.latency_sleep() : 0; }
+int ae3d_dlss_latency_mark(int marker) { return g_here ? g_shim.latency_mark(marker) : 0; }
+double ae3d_dlss_latency_ms(void) { return g_here ? g_shim.latency_ms() : 0.0; }
 const char *ae3d_dlss_last_error(void) { return g_here ? g_shim.last_error() : g_why; }
 void ae3d_dlss_shutdown(void) { if (g_here) g_shim.shutdown(); }

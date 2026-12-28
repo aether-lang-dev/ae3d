@@ -117,6 +117,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, 
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
     denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, set_guide_view, guide_view,
+    LATENCY_LEVELS, latency_available, latency_refused, set_low_latency, low_latency, latency_ms, turn_begun, turn_simulated,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
     set_sky_mat4, set_sky_clip_mat4, set_composite_haze, set_tone_mapper, set_grade, water_word, set_water_int, set_water_float, set_water_vec3,
@@ -144,6 +145,11 @@ extern ae3d_dlss_denoiser_options(mode: int, out_w: int, out_h: int, world_to_vi
 extern ae3d_dlss_denoiser_tag(guides: ptr, command_buffer: ptr) -> int
 extern ae3d_dlss_denoiser_evaluate(command_buffer: ptr) -> int
 extern ae3d_dlss_denoiser_release()
+extern ae3d_dlss_latency_supported(physical: ptr) -> int
+extern ae3d_dlss_latency_options(level: int, limit_us: int) -> int
+extern ae3d_dlss_latency_sleep() -> int
+extern ae3d_dlss_latency_mark(marker: int) -> int
+extern ae3d_dlss_latency_ms() -> float
 extern ae3d_dlss_last_error() -> string
 
 // The frame slots: the window's frames take the first WINDOW_FRAMES in turn,
@@ -651,6 +657,14 @@ var g_guided = false
 var g_denoise_view: ptr = null     // f32[32]
 // The guide shown in the frame's place (set_guide_view), 0 for none.
 var g_guide_view = 0
+// Low latency (set_low_latency): whether the device's driver holds a frame's
+// start back and why not, the level and the cap set, and whether the frame
+// has its token (turn_begun), which its DLSS then takes too.
+var g_latency_supported = false
+var g_latency_why = ""
+var g_latency = 0
+var g_latency_cap = 0
+var g_turn_open = false
 
 // The hooks.
 struct FrameHook {
@@ -1563,6 +1577,11 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_denoise_why = ""
     g_denoise = false
     g_guided = false
+    g_latency_supported = false
+    g_latency_why = ""
+    g_latency = 0
+    g_latency_cap = 0
+    g_turn_open = false
     g_dlss_failed = false
     g_dlss_camera_set = false
     g_dlss_reset = false
@@ -1718,6 +1737,7 @@ start(width: int, height: int, measure: bool = true) -> bool {
         if !g_dlss_supported { io.stderr_write("ae3d: DLSS: ${ae3d_dlss_last_error()}\n") }
     }
     denoiser_ask()
+    latency_ask()
     vkdevice.fail("")
     g_ready = true
     g_failed_frames = 0
@@ -6126,6 +6146,7 @@ frame_end() -> bool {
     free(wait_stage)
     free(submit as ptr)
     if res != vk.SUCCESS { return reject_frame("vkQueueSubmit", res) }
+    if !g_view_frame { latency_mark(MARK_SUBMIT_END) }
     sent = (g_sent as int[])[0..FRAMES]
     sent[g_frame] = sent[g_frame] + 1
     serials = serials_now()
@@ -6146,7 +6167,11 @@ frame_end() -> bool {
     (g_cell as uint32[])[0..8][2] = g_image_index
     present.pImageIndices = g_cell + 8
     presenting = profiler.now()
+    latency_mark(MARK_PRESENT_START)
     res = vk.vkQueuePresentKHR(vkdevice.present_queue(), present as ptr)
+    latency_mark(MARK_PRESENT_END)
+    // The frame's token is spent, whoever took it.
+    g_turn_open = false
     if profiler.on() {
         if g_present_section < 0 { g_present_section = profiler.section("vulkan: present") }
         profiler.add(g_present_section, presenting)
@@ -6266,6 +6291,118 @@ history_drop() {
     g_dlss_reset = true
     vktargets.set_taa_history(false)
     vkfog.forget_history()
+}
+
+// --- low latency (#1999) -----------------------------------------------------------------------------------------
+//
+// Where the device is what a frame waits for, the processor runs ahead of it
+// and its commands stand in a queue, a frame's input read that much too
+// early. The device's driver can say when to begin instead: the wait goes
+// before the input (turn_begun), and the queue is gone. It needs to know
+// where in a frame the program is, so the loop marks it, by a token each
+// frame that the frame's DLSS shares. Today that is NVIDIA's Reflex through
+// Streamline; a program asks for low latency and gets it, or a reason in
+// words. With none asked for, no call of it is made.
+
+// The levels (set_low_latency): off, on, and on with the device's clocks kept
+// up where it is the processor a frame waits for, at the cost of power.
+const LATENCY_LEVELS = 3
+
+// sl::PCLMarker's, as native/dlss/streamline.h has them.
+const MARK_SIMULATION_START = 0
+const MARK_SIMULATION_END = 1
+const MARK_SUBMIT_START = 2
+const MARK_SUBMIT_END = 3
+const MARK_PRESENT_START = 4
+const MARK_PRESENT_END = 5
+
+fn latency_ask() {
+    g_latency_supported = false
+    g_latency_why = ""
+    if !g_dlss_loaded {
+        g_latency_why = string.copy("Streamline was not loaded when Vulkan started: ask for low latency before engine.run, with its runtime in AE3D_STREAMLINE or beside the program")
+    } else if vkdevice.surface() == null {
+        g_latency_why = string.copy("there is no window to show a frame in")
+    } else {
+        g_latency_supported = ae3d_dlss_latency_supported(vkdevice.physical()) == 1
+        // Told of its level once at the least, off or not, as it asks.
+        if !g_latency_supported || ae3d_dlss_latency_options(0, 0) != 1 {
+            g_latency_supported = false
+            g_latency_why = string.copy(ae3d_dlss_last_error())
+        }
+    }
+}
+
+latency_available() -> bool { return g_ready && g_latency_supported }
+// Why the level last asked for is not in force; empty where it is.
+latency_refused() -> string { return g_latency_why }
+low_latency() -> int { return g_latency }
+
+// The level in force after asking for `level`; 0, with latency_refused saying
+// why, where the device has none. `cap` is the frames a second at most, 0
+// for none: whoever holds a frame back is the one to keep a cap too, or the
+// two wait one after the other.
+set_low_latency(level: int, cap: int) -> int {
+    wanted = level
+    if wanted < 0 { wanted = 0 }
+    if wanted >= LATENCY_LEVELS { wanted = LATENCY_LEVELS - 1 }
+    if !latency_available() {
+        if wanted > 0 {
+            if !g_ready { g_latency_why = string.copy("Vulkan has not started") }
+            vkdevice.fail(g_latency_why)
+        }
+        return 0
+    }
+    if wanted == g_latency && cap == g_latency_cap { return g_latency }
+    limit = 0
+    if wanted > 0 && cap > 0 { limit = 1000000 / cap }
+    if ae3d_dlss_latency_options(wanted, limit) != 1 {
+        g_latency_why = string.copy(ae3d_dlss_last_error())
+        vkdevice.fail(g_latency_why)
+        return g_latency
+    }
+    g_latency_why = ""
+    g_latency = wanted
+    g_latency_cap = cap
+    return g_latency
+}
+
+// From the start of a frame's simulation to the end of the device's work on
+// it, the last frames' mean in milliseconds, as the driver timed them: the
+// input's age when its picture is done. What the display adds is not in it.
+// 0 before there is a frame to tell of.
+latency_ms() -> float {
+    if !latency_available() { return 0.0 }
+    return ae3d_dlss_latency_ms()
+}
+
+fn latency_mark(marker: int) {
+    if g_latency_supported && g_turn_open { _m = ae3d_dlss_latency_mark(marker) }
+}
+
+// The frame's token, taken where it has none yet.
+fn turn_token() -> bool {
+    if g_turn_open { return true }
+    frame = g_dlss_frame
+    g_dlss_frame = g_dlss_frame + 1
+    g_turn_open = ae3d_dlss_begin_frame(frame) == 1
+    return g_turn_open
+}
+
+// A frame of the program's begins, its input not read yet: the driver's wait
+// is here, and nothing where the device has none. Off (level 0) the calls are
+// made all the same, as the runtime asks; it does not wait then.
+turn_begun() {
+    if !g_ready || !g_latency_supported { return }
+    g_turn_open = false
+    if !turn_token() { return }
+    _s = ae3d_dlss_latency_sleep()
+    latency_mark(MARK_SIMULATION_START)
+}
+// Its simulation is done, and what follows records its draws.
+turn_simulated() {
+    latency_mark(MARK_SIMULATION_END)
+    latency_mark(MARK_SUBMIT_START)
 }
 
 // --- the denoiser (#1998) ----------------------------------------------------------------------------------------
@@ -6548,9 +6685,8 @@ run_dlss(source: int) -> int {
     // A denoiser with no guides this frame (guided_frame): the scene as drawn.
     if g_denoise && !g_guided { return 0 }
     commands = commands_now()
-    frame = g_dlss_frame
-    g_dlss_frame = g_dlss_frame + 1
-    if ae3d_dlss_begin_frame(frame) != 1 || ae3d_dlss_set_constants(g_dlss_camera) != 1 {
+    // The frame's token: the one its simulation began on where that said so.
+    if !turn_token() || ae3d_dlss_set_constants(g_dlss_camera) != 1 {
         return reject_dlss_frame()
     }
     if g_denoise && ae3d_dlss_denoiser_options(g_dlss_mode, vktargets.width(), vktargets.height(), g_denoise_view, g_denoise_view + 64) != 1 {

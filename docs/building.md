@@ -219,7 +219,8 @@ Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`,
 `engine.run` too. The denoiser (`engine.set_denoiser`,
 [rendering.md](rendering.md#the-denoiser)) wants `sl.dlss_d.dll` and
 `nvngx_dlssd.dll` there as well; without them DLSS runs and the denoiser is
-refused in words. An `ae3d_dlss.dll` of an older engine is refused the same
+refused in words. Low latency (`engine.set_low_latency`) wants `sl.reflex.dll`,
+`sl.pcl.dll` and `NvLowLatencyVk.dll`. An `ae3d_dlss.dll` of an older engine is refused the same
 way: build it again.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
@@ -342,6 +343,7 @@ to read them.
 | `AE3D_GI=auto\|rt\|sky\|off` | the global illumination: the probes' (`rt`, where the GPU traces), the sky's light alone, none; `auto` the most the device does |
 | `AE3D_CLUSTERS=auto\|on\|off` | a big mesh drawn at the detail its distance needs, chosen on the device each frame ([rendering.md](rendering.md#the-cluster-cut)); `auto` wherever the device can |
 | `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 4 ultra performance, 6 DLAA) |
+| `AE3D_LOW_LATENCY=n` | a frame held back until the card is nearly free, its input read then ([rendering.md](rendering.md#low-latency)): 1 on, 2 on and boost, 0 only timed |
 | `AE3D_DENOISE=1` | the device's denoiser for the rays, where it has one |
 | `AE3D_GUIDE=n` | with the denoiser on, one of its guides in the frame's place (1 diffuse albedo, 2 specular, 3 facing, 4 the ray's distance) |
 | `AE3D_RENDER_SCALE=50` | draw the scene at half the window's size, the composite scaling it up |

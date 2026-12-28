@@ -26,6 +26,7 @@
 #include "sl_consts.h"
 #include "sl_dlss.h"
 #include "sl_dlss_d.h"
+#include "sl_reflex.h"
 
 static char g_error[512];
 static void *g_module;
@@ -51,6 +52,12 @@ static PFun_slDLSSDGetOptimalSettings *p_slDLSSDGetOptimalSettings;
 static PFun_slDLSSDSetOptions *p_slDLSSDSetOptions;
 static bool g_denoiser_asked;       /* its plugin was asked for with the runtime */
 static bool g_denoiser_evaluated;
+static PFun_slReflexGetState *p_slReflexGetState;
+static PFun_slReflexSleep *p_slReflexSleep;
+static PFun_slReflexSetOptions *p_slReflexSetOptions;
+static PFun_slPCLSetMarker *p_slPCLSetMarker;
+static int g_wanted;                /* AE3D_DLSS_WANT_*, before the load */
+static bool g_latency_asked;        /* its plugins were asked for with the runtime */
 
 static void fail(const char *what, sl::Result result) {
     snprintf(g_error, sizeof(g_error), "%s (sl::Result %u)", what, (unsigned)result);
@@ -129,6 +136,18 @@ extern "C" int ae3d_dlss_denoiser_installed(const char *directory) {
 #endif
 }
 
+extern "C" int ae3d_dlss_latency_installed(const char *directory) {
+#if defined(_WIN32)
+    static const char *const files[] = { "sl.reflex.dll", "sl.pcl.dll", "NvLowLatencyVk.dll" };
+    return ae3d_dlss_installed(directory) && files_in(directory, files, 3) ? 1 : 0;
+#else
+    (void)directory;
+    return 0;
+#endif
+}
+
+extern "C" void ae3d_dlss_want(int parts) { g_wanted = parts; }
+
 extern "C" int ae3d_dlss_load(const char *directory) {
 #if !defined(_WIN32)
     (void)directory;
@@ -139,7 +158,8 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     wchar_t wdir[1024];
     const wchar_t *plugin_paths[1];
     sl::Preferences pref{};
-    sl::Feature features[2] = { sl::kFeatureDLSS, sl::kFeatureDLSS_RR };
+    sl::Feature features[4] = { sl::kFeatureDLSS };
+    uint32_t count = 1;
     sl::Result result;
 
     if (g_ready) return 1;
@@ -185,7 +205,14 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     /* The denoiser where its files are: asked for without them, Streamline
        logs an error for a program that never named it. */
     g_denoiser_asked = ae3d_dlss_denoiser_installed(directory) != 0;
-    pref.numFeaturesToLoad = g_denoiser_asked ? 2 : 1;
+    if (g_denoiser_asked) features[count++] = sl::kFeatureDLSS_RR;
+    /* Reflex and the marks it goes by, for a program that wants them. */
+    g_latency_asked = (g_wanted & AE3D_DLSS_WANT_LATENCY) && ae3d_dlss_latency_installed(directory) != 0;
+    if (g_latency_asked) {
+        features[count++] = sl::kFeatureReflex;
+        features[count++] = sl::kFeaturePCL;
+    }
+    pref.numFeaturesToLoad = count;
     pref.applicationId = 231313132;   /* the SDK sample's: NGX wants one; a shipped game gets its own from NVIDIA */
     pref.engine = sl::EngineType::eCustom;
     pref.renderAPI = sl::RenderAPI::eVulkan;
@@ -491,6 +518,102 @@ extern "C" void ae3d_dlss_denoiser_release(void) {
     g_denoiser_evaluated = false;
 }
 
+/* --- Reflex -------------------------------------------------------------------- */
+
+static int latency_functions(void) {
+    static const struct { sl::Feature feature; const char *name; void **to; } wanted[] = {
+        { sl::kFeatureReflex, "slReflexGetState", (void **)&p_slReflexGetState },
+        { sl::kFeatureReflex, "slReflexSleep", (void **)&p_slReflexSleep },
+        { sl::kFeatureReflex, "slReflexSetOptions", (void **)&p_slReflexSetOptions },
+        { sl::kFeaturePCL, "slPCLSetMarker", (void **)&p_slPCLSetMarker },
+    };
+    if (p_slReflexGetState && p_slReflexSleep && p_slReflexSetOptions && p_slPCLSetMarker) return 1;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        sl::Result result = p_slGetFeatureFunction(wanted[i].feature, wanted[i].name, *wanted[i].to);
+        if (result != sl::Result::eOk) {
+            snprintf(g_error, sizeof(g_error), "%s missing (sl::Result %u)", wanted[i].name, (unsigned)result);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_latency_supported(void *vk_physical_device) {
+    static sl::ReflexState state;       /* 64 frames' reports: not the stack's */
+    sl::AdapterInfo adapter{};
+    sl::Result result;
+    if (!g_ready) return 0;
+    if (!g_latency_asked) {
+        if (g_wanted & AE3D_DLSS_WANT_LATENCY)
+            snprintf(g_error, sizeof(g_error), "sl.reflex.dll, sl.pcl.dll and NvLowLatencyVk.dll are not beside sl.interposer.dll");
+        else
+            snprintf(g_error, sizeof(g_error), "low latency was not asked for before Vulkan started");
+        return 0;
+    }
+    adapter.vkPhysicalDevice = vk_physical_device;
+    result = p_slIsFeatureSupported(sl::kFeatureReflex, adapter);
+    if (result == sl::Result::eOk) result = p_slIsFeatureSupported(sl::kFeaturePCL, adapter);
+    switch (result) {
+    case sl::Result::eOk: break;
+    case sl::Result::eErrorOSOutOfDate: fail("Reflex needs a newer Windows", result); return 0;
+    case sl::Result::eErrorDriverOutOfDate: fail("Reflex needs a newer graphics driver", result); return 0;
+    case sl::Result::eErrorNoSupportedAdapterFound:
+    case sl::Result::eErrorAdapterNotSupported: fail("Reflex does not run on this graphics card", result); return 0;
+    default: fail("Reflex is not supported here", result); return 0;
+    }
+    if (!latency_functions()) return 0;
+    result = p_slReflexGetState(state);
+    if (result != sl::Result::eOk) { fail("slReflexGetState failed", result); return 0; }
+    if (!state.lowLatencyAvailable) {
+        snprintf(g_error, sizeof(g_error), "Reflex says this graphics card or its driver holds no frame back");
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_latency_options(int level, unsigned limit_us) {
+    sl::ReflexOptions options{};
+    sl::Result result;
+    if (!g_ready || !g_latency_asked || !latency_functions()) return 0;
+    options.mode = level >= 2 ? sl::eLowLatencyWithBoost : level == 1 ? sl::eLowLatency : sl::eOff;
+    options.frameLimitUs = limit_us;
+    result = p_slReflexSetOptions(options);
+    if (result != sl::Result::eOk) { fail("slReflexSetOptions failed", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_latency_sleep(void) {
+    sl::Result result;
+    if (!g_ready || !g_frame || !p_slReflexSleep) return 0;
+    result = p_slReflexSleep(*g_frame);
+    if (result != sl::Result::eOk) { fail("slReflexSleep failed", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_latency_mark(int marker) {
+    sl::Result result;
+    if (!g_ready || !g_frame || !p_slPCLSetMarker) return 0;
+    result = p_slPCLSetMarker((sl::PCLMarker)marker, *g_frame);
+    if (result != sl::Result::eOk) { fail("slPCLSetMarker failed", result); return 0; }
+    return 1;
+}
+
+extern "C" double ae3d_dlss_latency_ms(void) {
+    static sl::ReflexState state;
+    double total = 0.0;
+    int frames = 0;
+    if (!g_ready || !p_slReflexGetState) return 0.0;
+    if (p_slReflexGetState(state) != sl::Result::eOk || !state.latencyReportAvailable) return 0.0;
+    /* The clocks are microseconds. A frame not finished yet has no end. */
+    for (int i = 0; i < sl::kReflexFrameReportCount; i++) {
+        const sl::ReflexReport &frame = state.frameReport[i];
+        if (frame.simStartTime == 0 || frame.gpuRenderEndTime <= frame.simStartTime) continue;
+        total += (double)(frame.gpuRenderEndTime - frame.simStartTime);
+        frames++;
+    }
+    return frames ? total / frames / 1000.0 : 0.0;
+}
+
 extern "C" void ae3d_dlss_shutdown(void) {
     if (!g_ready) return;
     ae3d_dlss_denoiser_release();
@@ -507,4 +630,9 @@ extern "C" void ae3d_dlss_shutdown(void) {
     p_slDLSSDGetOptimalSettings = NULL;
     p_slDLSSDSetOptions = NULL;
     g_denoiser_asked = false;
+    p_slReflexGetState = NULL;
+    p_slReflexSleep = NULL;
+    p_slReflexSetOptions = NULL;
+    p_slPCLSetMarker = NULL;
+    g_latency_asked = false;
 }

@@ -1819,6 +1819,41 @@ distance (white from a metre on).
 brightness, the guides at known surfaces, a floor and three balls of #1643 for
 their grain and how still they stand, and a cut.
 
+### Low latency
+
+Where the graphics card is what a frame waits for, the processor runs ahead of
+it: a frame's commands stand in a queue behind the one before, and the input
+in them was read that much too early. `engine.set_low_latency(e, 1)` before
+`engine.run`, or `AE3D_LOW_LATENCY=1`, has the driver say when a frame should
+begin instead (#1999): the wait comes before the window's events are read, and
+the queue is gone. `2` also keeps the card's clocks up, which helps where the
+processor is the slow one and costs power.
+
+```
+engine.set_low_latency(e, 1)          // 0 off, 1 on, 2 on and boost; the level in force
+engine.low_latency_available(e)       // whether to put it in a menu
+engine.low_latency_refused(e)         // why it is not on, in words
+engine.latency_ms(e)                  // how old the input is when its picture is done
+```
+
+It is asked for as the denoiser is, by what it does. Today it is NVIDIA's
+Reflex through Streamline, on Vulkan: `sl.reflex.dll` and `sl.pcl.dll` beside
+DLSS's files, loaded for a program that asks before the start and for no
+other. The level changes while the game runs. A frame-rate cap
+(`engine.set_frame_cap`) is kept by the driver while the frames are held back,
+since two waits one after the other are latency again.
+
+`engine.run`'s loop says where in its frame it is: the frame begun, its
+simulation done, its commands handed over, its picture shown. A program with a
+loop of its own calls `vulkan.turn_begun()` before it reads its input and
+`vulkan.turn_simulated()` before it draws; the rest is said for it.
+
+`engine.latency_ms` is the driver's own timing of the last frames, from the
+start of the simulation to the end of the card's work. What the display takes
+to show it is not in it. `AE3D_LOW_LATENCY=0` times a run without holding
+anything back, for the other half of a comparison; a profiled run prints
+`profile input_age_ms` at its end.
+
 ### Temporal anti-aliasing
 
 `engine.set_taa(e, on)`, or `AE3D_TAA=1`. The projection is nudged a

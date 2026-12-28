@@ -152,6 +152,51 @@ int ae3d_dlss_denoiser_evaluate(void *command_buffer);
 /* Turned off, and its memory given back; the device idle. */
 void ae3d_dlss_denoiser_release(void);
 
+/* --- Reflex: the frame's start held back until the device wants it ---------
+
+   What the processor queues ahead of the device is time between a hand and
+   the screen. Reflex holds a frame's start, before its input is read, so that
+   its commands come to the device as it is done with the last frame's; it
+   goes by where in its frame a program is, which the markers say. Three files
+   more (sl.reflex.dll, sl.pcl.dll, NvLowLatencyVk.dll), and a part of the
+   runtime that is loaded only for a program that wants it. See
+   docs/rendering.md, "Low latency". */
+
+/* Before ae3d_dlss_load: the parts wanted beside DLSS. */
+enum { AE3D_DLSS_WANT_LATENCY = 1 };
+void ae3d_dlss_want(int parts);
+
+/* Where in its frame a program is: sl::PCLMarker's own numbers. */
+enum {
+    AE3D_DLSS_MARK_SIMULATION_START = 0,
+    AE3D_DLSS_MARK_SIMULATION_END = 1,
+    AE3D_DLSS_MARK_SUBMIT_START = 2,
+    AE3D_DLSS_MARK_SUBMIT_END = 3,
+    AE3D_DLSS_MARK_PRESENT_START = 4,
+    AE3D_DLSS_MARK_PRESENT_END = 5
+};
+
+/* 1 when its files are beside the runtime's. Loads nothing. */
+int ae3d_dlss_latency_installed(const char *directory);
+
+/* Whether the device's driver holds frames back: after the device exists, by
+   the runtime's own answer. ae3d_dlss_last_error says why not. */
+int ae3d_dlss_latency_supported(void *vk_physical_device);
+
+/* How: 0 not at all, 1 held back, 2 held back and the device's clocks kept up
+   where the processor is what a frame waits for. `limit_us`: a frame each so
+   many microseconds at most, 0 for as many as come. */
+int ae3d_dlss_latency_options(int level, unsigned limit_us);
+
+/* The wait at a frame's start, and its marks: on the token of
+   ae3d_dlss_begin_frame, each frame, at level 0 too. */
+int ae3d_dlss_latency_sleep(void);
+int ae3d_dlss_latency_mark(int marker);
+
+/* The last frames' mean from the start of their simulation to the end of the
+   device's work on them, in milliseconds; 0 where there is none to tell. */
+double ae3d_dlss_latency_ms(void);
+
 const char *ae3d_dlss_last_error(void);
 void ae3d_dlss_shutdown(void);
 
