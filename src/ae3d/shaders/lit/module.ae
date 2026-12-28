@@ -2694,13 +2694,28 @@ mapped_normal(normal: vec3, position: vec3, uv: vec2, frame_uv: vec2, strength_g
     return MappedNormal { normal: normalize(mul_cols3(fr.tangent, fr.bitangent, fr.normal, sampled)), variance: variance }
 }
 
+// What a cloud at `p` scatters of one light, before its own colour: it has no
+// face, so the light goes in from any side and comes out evenly all round, half
+// of what a surface facing it gives, with no highlight (#1554).
+@quotable
+scattered_light(l: WorldLight, p: vec3) -> vec3 {
+    reaches = 1.0
+    if l.kind != 1 {
+        away = p - l.position
+        dist = length_v3(away)
+        reaches = 1.0 / (l.constant + l.linear * dist + l.quadratic * dist * dist)
+        if l.kind == 2 { reaches = reaches * smoothstep(l.cos_outer, l.cos_inner, dot(away / max(dist, 0.0001), normalize(l.direction))) }
+    }
+    return l.colour * kelvin_to_rgb(l.temperature) * (l.intensity * reaches * (0.5 / 3.14159265359))
+}
+
 // One light's contribution, and its back fill.
 @quotable
 direct_light(l: WorldLight, norm: vec3, view_dir: vec3, albedo: vec3, f0: vec3, f90: float, ndotv: float, adjusted_roughness: float,
              wet_mirror: float, frag_pos: vec3, metallic: float, reflectivity: float, roughness: float, coat: float,
              coat_rough: float, coat_n: vec3, sheen_on: int, sheen_roughness: float,
              sheen_colour: vec3, transmission_on: int, transmission_factor: float, multiple_on: int,
-             conservation_on: int, lobe: vec3, grain: vec3, diffuse_through: vec4, cloud: bool) -> DirectLight {
+             conservation_on: int, lobe: vec3, grain: vec3, diffuse_through: vec4) -> DirectLight {
     adjusted_colour = l.colour * kelvin_to_rgb(l.temperature)
     light_dir = splat3(0.0)
     attenuation = 1.0
@@ -2718,12 +2733,6 @@ direct_light(l: WorldLight, norm: vec3, view_dir: vec3, albedo: vec3, f0: vec3, 
     }
     halfway = normalize(light_dir + view_dir)
     radiance = adjusted_colour * l.intensity * attenuation
-    // A cloud (a soft particle) has no face: the light goes in from any side
-    // and is scattered about evenly, half of what a surface facing it gives,
-    // with no highlight.
-    if cloud {
-        return DirectLight { lit: albedo * radiance * (0.5 / 3.14159265359), back_fill: splat3(0.0), through: splat3(0.0) }
-    }
     ndotl_raw = dot(norm, light_dir)
     hdotv = clamp(dot(halfway, view_dir), 0.001, 1.0)
     ndotl = max(ndotl_raw, 0.0)
@@ -3189,6 +3198,95 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             discard()
         }
         moved = velocity(f.ClipNow, f.ClipPrev, eye.jitter)
+        // A cloud (#1554, #1957): a soft particle, a streak of rain, drops or
+        // dust in the air with no face to be lit on, to hold a film of water or
+        // to mirror anything. Each light goes in from any side and is scattered
+        // about evenly (scattered_light), under the shadow that lies where it
+        // is; the sky's is what comes from above; and the air is over it. It is
+        // lit by that and no more, because clouds lie many deep: the whole
+        // surface below, run for every layer of a road's spray, was most of a
+        // frame in the rain.
+        if material.blend != 0 && material.soft != 0.0 && material.fire <= 0.0 && material.exposure <= 10.0 {
+            mist_tex = texture(colour_map, f.fragTexCoord)
+            if f.FlipNext.z >= 0.0 {
+                mist_tex = mix_v4(mist_tex, texture(colour_map, xy_v3(f.FlipNext)), f.FlipNext.z)
+            }
+            mist_up = vec3(0.0, 1.0, 0.0)
+            mist = surface_hook(HookSurface { albedo: material.diffuse * rgb(mist_tex) * f.InstanceColor, normal: mist_up, rough: 1.0, metal: 0.0,
+                                              occlusion: 1.0, emissive: splat3(0.0), alpha: mist_tex.w, position: f.FragPos, uv: f.fragTexCoord,
+                                              colour: f.InstanceColor, eye: eye.position, time: world.wind_clock.x, data: f.HookData })
+            mist_cover = mist.alpha * material.alpha * f.ParticleAlpha
+            // Less than half a step of an eight bit picture: not lit.
+            if mist_cover < 0.00196 {
+                discard()
+            }
+            mist_cover = mist_cover * soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection,
+                                                eye.position, f.FragPos)
+            if eye.capture == 1 {
+                return LitOut { colour: vec4(mist.albedo, mist_cover), velocity: moved }
+            }
+            if eye.capture == 2 {
+                return LitOut { colour: vec4(mist_up * 0.5 + splat3(0.5), 1.0), velocity: moved }
+            }
+            if eye.capture == 3 {
+                mist_shown = moved * eye.screen_size / 200.0 + splat2(0.5)
+                return LitOut { colour: vec4(vec3(mist_shown.x, mist_shown.y, 0.0), 1.0), velocity: moved }
+            }
+            mist_open = 1.0
+            if cascades.on != 0 && shading.shadows != 0 {
+                mist_open = shadow_factor(-world.shadow_direction, world.shadow_direction, eye.depth_plane, f.FragPos, cascades.count,
+                                          cascades.splits, shading.shadow_intensity, cascades.matrices, cascades.texel_world,
+                                          shadow_map, shading.shadow_softness)
+            }
+            if grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 {
+                mist_open = lamp_shadow(grid.key_lamp, mist_up, grid.lamp_base, cluster_lights, f.FragPos,
+                                        lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
+            }
+            mist_sunlit = if (world.cloud_shadow.x > 0.0) {
+                ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
+            } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+            mist_lo = splat3(0.0)
+            for (mist_gi = 0; mist_gi < 16; mist_gi++) {
+                if mist_gi >= world.light_count {
+                    break
+                }
+                mist_one = scattered_light(world.lights[mist_gi], f.FragPos)
+                mist_lo = mist_lo + (if (mist_gi == 0) { mist_one * (mist_open * mist_sunlit) } else { mist_one })
+            }
+            if grid.dims.w > 0.5 {
+                mist_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+                mist_from = int_of(floats_at_i(cluster_words, mist_cell * 2) + 0.5)
+                mist_count = int_of(floats_at_i(cluster_words, mist_cell * 2 + 1) + 0.5)
+                for (mist_gk = 0; mist_gk < mist_count; mist_gk++) {
+                    mist_cl = clustered_light(cluster_lights, int_of(floats_at_i(cluster_words, mist_from + mist_gk) + 0.5))
+                    mist_far = distance(mist_cl.light.position, f.FragPos)
+                    if mist_far >= mist_cl.reach {
+                        continue
+                    }
+                    mist_lamp = scattered_light(mist_cl.light, f.FragPos) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far))
+                    if shading.shadows != 0 && mist_cl.slot >= 0 && grid.lamp_base >= 0 && dot(mist_lamp, splat3(0.333)) > 0.002 {
+                        mist_lamp = mist_lamp * lamp_shadow(mist_cl.slot, mist_up, grid.lamp_base, cluster_lights, f.FragPos,
+                                                            lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
+                    }
+                    mist_lo = mist_lo + mist_lamp
+                }
+            }
+            mist_sky = if (world.gi_off != 0) { splat3(0.0) } else { rgb(texture(sky_irradiance, oct_uv(mist_up, 16.0))) }
+            mist_glow = material.emissive
+            if material.emissive_map > 1 { mist_glow = xyz(f.HookData) }
+            if material.emissive_map == 1 || material.emissive_map == 3 { mist_glow = mist_glow * rgb(texture(emissive_map, f.fragTexCoord)) }
+            mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive
+            if weather.fog != 0 {
+                mist_reach = length_v3(f.FragPos - eye.position)
+                if weather.fog_height.y > 0.0 {
+                    mist_reach = mist_reach * fog_height_share(weather.fog_height, eye.position, f.FragPos)
+                }
+                mist_haze = smoothstep(weather.fog_start, weather.fog_end, mist_reach) * weather.fog_intensity
+                mist_colour = mix_v3(mist_colour, fog_light(weather.fog_radiance, weather.fog_height.w, f.FragPos - eye.position, sky_light),
+                                     clamp(mist_haze, 0.0, 1.0))
+            }
+            return LitOut { colour: vec4(mist_colour, mist_cover), velocity: moved }
+        }
         // A grass field's blade (#1141), shaded by what a blade needs and no
         // more: its tint over the ground's colour, the lights wrapped round it
         // and through it, the key light's shadow and the clouds', the sky's
@@ -3361,14 +3459,6 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         }
 
         norm = normalize(f.Normal)
-        // A soft particle is a cloud, not a card facing the eye: lit by each lamp
-        // from any side (direct_light) and by the sky from above. By the card's
-        // own face, smoke with the sun behind it was drawn darker than the road
-        // (#1554).
-        cloud = material.blend != 0 && material.soft > 0.0
-        if cloud {
-            norm = vec3(0.0, 1.0, 0.0)
-        }
         // The clear coat (#1232): the material's, or the model's shading
         // preset's where the material has none; its face the geometry's,
         // smooth over whatever the maps do to the surface under it.
@@ -3627,6 +3717,8 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         // less by the square of its slope, which water runs off (#1918).
         level = clamp(norm.y, 0.0, 1.0)
         wet = world.wetness * level * level
+        // None on a particle, which the water runs past in the air (#1957).
+        if draw.points != 0 && material.blend != 0 { wet = 0.0 }
         // The local film has already accounted for rain and shelter.
         if damage.on == 2 { wet = damaged.x }
         wet_mirror = 0.0
@@ -3718,7 +3810,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                               metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                               shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                               shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation,
-                              lobe, grain.along, material.diffuse_transmission, cloud)
+                              lobe, grain.along, material.diffuse_transmission)
             lo = lo + (if (i == 0) { (dl.lit * shaded + dl.through * shaded_back) * sunlit } else { dl.lit + dl.through }) + dl.back_fill
         }
         if material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1 {
@@ -3745,7 +3837,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                                    metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                                    shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                                    shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation,
-                                   lobe, grain.along, material.diffuse_transmission, cloud)
+                                   lobe, grain.along, material.diffuse_transmission)
                 lit = (ldl.lit + ldl.through) * fade_out
                 lo = lo + ldl.back_fill * fade_out
                 shade = 1.0
@@ -3873,6 +3965,127 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             discard()
         }
         moved = velocity(f.ClipNow, f.ClipPrev, eye.jitter)
+        // A cloud (#1554, #1957), as lit_pixel's, its shadows by ray: one to
+        // the middle of the sun and one to each lamp's for each two by two
+        // pixels a device draws together. A cloud is drawn over what the
+        // temporal pass follows, so a ray turned by the frame was never
+        // folded away: it lay over the scene as a screen of dots.
+        if material.blend != 0 && material.soft != 0.0 && material.fire <= 0.0 && material.exposure <= 10.0 {
+            mist_tex = texture(colour_map, f.fragTexCoord)
+            if f.FlipNext.z >= 0.0 {
+                mist_tex = mix_v4(mist_tex, texture(colour_map, xy_v3(f.FlipNext)), f.FlipNext.z)
+            }
+            mist_up = vec3(0.0, 1.0, 0.0)
+            mist = surface_hook(HookSurface { albedo: material.diffuse * rgb(mist_tex) * f.InstanceColor, normal: mist_up, rough: 1.0, metal: 0.0,
+                                              occlusion: 1.0, emissive: splat3(0.0), alpha: mist_tex.w, position: f.FragPos, uv: f.fragTexCoord,
+                                              colour: f.InstanceColor, eye: eye.position, time: world.wind_clock.x, data: f.HookData })
+            mist_cover = mist.alpha * material.alpha * f.ParticleAlpha
+            // Less than half a step of an eight bit picture in each of the
+            // four: none of them is lit.
+            if quad_mean(mist_cover) < 0.00049 {
+                discard()
+            }
+            mist_cover = mist_cover * soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection,
+                                                eye.position, f.FragPos)
+            if eye.capture == 1 {
+                return LitOut { colour: vec4(mist.albedo, mist_cover), velocity: moved }
+            }
+            if eye.capture == 2 {
+                return LitOut { colour: vec4(mist_up * 0.5 + splat3(0.5), 1.0), velocity: moved }
+            }
+            if eye.capture == 3 {
+                mist_shown = moved * eye.screen_size / 200.0 + splat2(0.5)
+                return LitOut { colour: vec4(vec3(mist_shown.x, mist_shown.y, 0.0), 1.0), velocity: moved }
+            }
+            mist_open = 1.0
+            if cascades.on != 0 && shading.shadows != 0 {
+                mist_open = shadow_factor(-world.shadow_direction, world.shadow_direction, eye.depth_plane, f.FragPos, cascades.count,
+                                          cascades.splits, shading.shadow_intensity, cascades.matrices, cascades.texel_world,
+                                          shadow_map, shading.shadow_softness)
+            }
+            if grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 {
+                mist_open = lamp_shadow(grid.key_lamp, mist_up, grid.lamp_base, cluster_lights, f.FragPos,
+                                        lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
+            }
+            mist_rays = world.rays == 1 && shading.shadows != 0
+            mist_near = eye.ray_reach <= 0.0 || distance(f.FragPos, eye.position) < eye.ray_reach
+            mist_traces = mist_rays && mist_near && quad_first()
+            if mist_rays && world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0 {
+                mist_hit = 0.0
+                if mist_traces && ray_blocked(scene, cuts, f.FragPos, normalize(-world.shadow_direction)) { mist_hit = 1.0 }
+                mist_open = min(mist_open, mix(1.0, shading.shadow_intensity, clamp(quad_mean(mist_hit) * 4.0, 0.0, 1.0)))
+            }
+            mist_sunlit = if (world.cloud_shadow.x > 0.0) {
+                ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
+            } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+            mist_lo = splat3(0.0)
+            for (mist_gi = 0; mist_gi < 16; mist_gi++) {
+                if mist_gi >= world.light_count {
+                    break
+                }
+                mist_one = scattered_light(world.lights[mist_gi], f.FragPos)
+                mist_lo = mist_lo + (if (mist_gi == 0) { mist_one * (mist_open * mist_sunlit) } else { mist_one })
+            }
+            if grid.dims.w > 0.5 {
+                mist_lamps = splat3(0.0)
+                mist_lost = splat3(0.0)
+                mist_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
+                mist_from = int_of(floats_at_i(cluster_words, mist_cell * 2) + 0.5)
+                mist_count = int_of(floats_at_i(cluster_words, mist_cell * 2 + 1) + 0.5)
+                for (mist_gk = 0; mist_gk < mist_count; mist_gk++) {
+                    mist_cl = clustered_light(cluster_lights, int_of(floats_at_i(cluster_words, mist_from + mist_gk) + 0.5))
+                    mist_gap = mist_cl.light.position - f.FragPos
+                    mist_far = length_v3(mist_gap)
+                    if mist_far >= mist_cl.reach {
+                        continue
+                    }
+                    mist_lamp = scattered_light(mist_cl.light, f.FragPos) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far))
+                    if shading.shadows != 0 && dot(mist_lamp, splat3(0.333)) > 0.002 {
+                        if mist_rays && mist_near && mist_cl.skip_ray == 0.0 {
+                            // Stopped short of the lamp's own fitting, as ray_lamp_factor.
+                            if mist_traces && mist_far > 0.05 &&
+                               ray_blocked_to(scene, cuts, f.FragPos, mist_gap / mist_far, max(mist_far - 0.6, 0.05)) {
+                                mist_lost = mist_lost + mist_lamp * (1.0 - shading.shadow_intensity)
+                            }
+                        } else if mist_cl.slot >= 0 && grid.lamp_base >= 0 {
+                            mist_lamp = mist_lamp * lamp_shadow(mist_cl.slot, mist_up, grid.lamp_base, cluster_lights, f.FragPos,
+                                                                lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
+                        }
+                    }
+                    mist_lamps = mist_lamps + mist_lamp
+                }
+                // The share of the lamps' light the one pixel lost, all four's.
+                if mist_rays {
+                    mist_share = mist_lost / max_v3(mist_lamps, splat3(0.00001))
+                    mist_lamps = mist_lamps * vec3(clamp(1.0 - quad_mean(mist_share.x) * 4.0, 0.0, 1.0),
+                                                   clamp(1.0 - quad_mean(mist_share.y) * 4.0, 0.0, 1.0),
+                                                   clamp(1.0 - quad_mean(mist_share.z) * 4.0, 0.0, 1.0))
+                }
+                mist_lo = mist_lo + mist_lamps
+            }
+            mist_sky = splat3(0.0)
+            if world.gi_off == 0 {
+                mist_sky = rgb(texture(sky_irradiance, oct_uv(mist_up, 16.0)))
+                if probes.on != 0 {
+                    mist_sky = probed_from_above(f.FragPos, normalize(eye.position - f.FragPos), mist_sky, probes.dims, probes.base, probes.spacing,
+                                                 probes.atlas, ddgi_irradiance, ddgi_distance, ddgi_state)
+                }
+            }
+            mist_glow = material.emissive
+            if material.emissive_map > 1 { mist_glow = xyz(f.HookData) }
+            if material.emissive_map == 1 || material.emissive_map == 3 { mist_glow = mist_glow * rgb(texture(emissive_map, f.fragTexCoord)) }
+            mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive
+            if weather.fog != 0 {
+                mist_reach = length_v3(f.FragPos - eye.position)
+                if weather.fog_height.y > 0.0 {
+                    mist_reach = mist_reach * fog_height_share(weather.fog_height, eye.position, f.FragPos)
+                }
+                mist_haze = smoothstep(weather.fog_start, weather.fog_end, mist_reach) * weather.fog_intensity
+                mist_colour = mix_v3(mist_colour, fog_light(weather.fog_radiance, weather.fog_height.w, f.FragPos - eye.position, sky_light),
+                                     clamp(mist_haze, 0.0, 1.0))
+            }
+            return LitOut { colour: vec4(mist_colour, mist_cover), velocity: moved }
+        }
         // A grass field's blade (#1141), shaded by what a blade needs and no
         // more: its tint over the ground's colour, the lights wrapped round it
         // and through it, the key light's shadow and the clouds', the sky's
@@ -4045,14 +4258,6 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         }
 
         norm = normalize(f.Normal)
-        // A soft particle is a cloud, not a card facing the eye: lit by each lamp
-        // from any side (direct_light) and by the sky from above. By the card's
-        // own face, smoke with the sun behind it was drawn darker than the road
-        // (#1554).
-        cloud = material.blend != 0 && material.soft > 0.0
-        if cloud {
-            norm = vec3(0.0, 1.0, 0.0)
-        }
         // The clear coat (#1232): the material's, or the model's shading
         // preset's where the material has none; its face the geometry's,
         // smooth over whatever the maps do to the surface under it.
@@ -4311,6 +4516,8 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // less by the square of its slope, which water runs off (#1918).
         level = clamp(norm.y, 0.0, 1.0)
         wet = world.wetness * level * level
+        // None on a particle, which the water runs past in the air (#1957).
+        if draw.points != 0 && material.blend != 0 { wet = 0.0 }
         // The local film has already accounted for rain and shelter.
         if damage.on == 2 { wet = damaged.x }
         wet_mirror = 0.0
@@ -4422,7 +4629,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                               metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                               shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                               shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation,
-                              lobe, grain.along, material.diffuse_transmission, cloud)
+                              lobe, grain.along, material.diffuse_transmission)
             lo = lo + (if (i == 0) { (dl.lit * shaded + dl.through * shaded_back) * sunlit } else { dl.lit + dl.through }) + dl.back_fill
         }
         if material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1 {
@@ -4449,7 +4656,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                                    metal, material.reflectivity, rough, coat, coat_rough, coat_n, shading.sheen,
                                    shading.sheen_roughness, shading.sheen_colour, shading.transmission,
                                    shading.transmission_factor, shading.multiple_scattering, shading.energy_conservation,
-                                   lobe, grain.along, material.diffuse_transmission, cloud)
+                                   lobe, grain.along, material.diffuse_transmission)
                 lit = (ldl.lit + ldl.through) * fade_out
                 lo = lo + ldl.back_fill * fade_out
                 shade = 1.0
@@ -4476,7 +4683,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             // The mean of four pixels' rays, so it is taken where all four
             // come, those past the rays' reach too.
             hidden = 0.0
-            if traced { hidden = ray_occluded(scene, cuts, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion) }
+            // Not on a particle: what is seen through it is what the temporal
+            // pass follows, and the rays' noise would lie over that (#1957).
+            if traced && (draw.points == 0 || material.blend == 0) { hidden = ray_occluded(scene, cuts, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion) }
             baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * quad_mean(hidden), 0.0, 1.0))
         }
         shut = baked * screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
@@ -4953,6 +5162,15 @@ ray_occluded(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_pos: 
     return 0.0
 }
 
+// Where this run of the shader stands, counted in runs: the pixel, or the
+// block of pixels where one run shades several (core.model_set_shade_size),
+// whose neighbour is a block away.
+@quotable
+quad_cell() -> vec2 {
+    at = frag_coord()
+    return vec2(at.x / max(abs(dfdx_fine(at.x)), 1.0), at.y / max(abs(dfdy_fine(at.y)), 1.0))
+}
+
 // The mean of `x` over the two by two pixels a device draws together
 // (Penner, "Shader Amortization using Pixel Quad Message Passing", GPU Pro 2,
 // 2011): half way to the pixel beside it, then half way to the row over or
@@ -4960,10 +5178,20 @@ ray_occluded(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_pos: 
 // too, so nothing of another surface comes in; and all four must reach it.
 @quotable
 quad_mean(x: float) -> float {
-    at = frag_coord()
+    at = quad_cell()
     toward = splat2(0.5) - (floor_v2(at) - floor_v2(at * 0.5) * 2.0)
     across = x + dfdx_fine(x) * toward.x
     return across + dfdy_fine(across) * toward.y
+}
+
+// Whether this pixel is the first of the two by two a device draws together:
+// one of the four that does what all of them share. What it found, nothing in
+// the other three, is quad_mean times four.
+@quotable
+quad_first() -> bool {
+    at = floor_v2(quad_cell())
+    half_at = floor_v2(at * 0.5) * 2.0
+    return at.x == half_at.x && at.y == half_at.y
 }
 
 // A lamp's shadow: one ray from the surface to the lamp, stopped short of
@@ -5242,6 +5470,16 @@ ddgi_irradiance(p: vec3, n: vec3, v: vec3, r: vec3, onto: int, mirrors: int, bey
     }
     return Probed { irradiance: result + beyond * left, reflected: result_r + beyond_r * left, overhead: result_up + beyond_up * left,
                     total: 1.0 }
+}
+
+// What comes from above onto a point in the air (a cloud's light from the
+// sky, #1957), the probes' where they reach and `beyond` past them.
+@quotable
+probed_from_above(p: vec3, v: vec3, beyond: vec3, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4, irradiance_map: Texture,
+                  distance_map: Texture, state: Vec4s) -> vec3 {
+    up = vec3(0.0, 1.0, 0.0)
+    found = ddgi_irradiance(p, up, v, up, 1, 0, beyond, beyond, 0.0, dims, base, spacing, atlas, irradiance_map, distance_map, state)
+    return found.irradiance
 }
 
 // What the sky gives a surface (sky_lit_probed), and what the probes read
