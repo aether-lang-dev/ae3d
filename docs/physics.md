@@ -1204,10 +1204,13 @@ softbody.reset_all(walls)                        // a new race: every wall whole
 
 `ae3d.fabric` makes cloth of a model: flags, banners, awnings, covers, a cape on
 a figure. It is aephysics' cloth, stepped with the world and drawn by the engine.
+`examples/cloth.ae` hangs out washing in a gusting wind, with a flag, a sack
+thrown over crates and balls to throw through it all.
 
 ```aether
+cut = fabric.sheet(1.5, 0.9, 0.05, 0.0)                              // 1.5 by 0.9 m in 5 cm cells; or any model
 d = fabric.def()
-flag = fabric.new(physics.of(e), sheet, &d)                          // where the model stands is the cloth at rest
+flag = fabric.new(physics.of(e), cut, &d)                            // where the model stands is the cloth at rest
 fabric.hold_edge(flag, core.vec3(0.0 - 1.0, 0.0, 0.0), 0.02, null)   // the edge by its pole
 engine.set_wind(e, 1.0, 0.0, 6.0, 0.5)
 ```
