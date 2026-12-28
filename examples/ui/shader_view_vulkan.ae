@@ -1,7 +1,9 @@
 // examples/ui/shader_view.ae on Vulkan: a quoted shader in a window of
 // aether-ui's, with nothing else of ae3d's but its device. ae3d.vkpass draws it
-// straight into a native_view, beside ordinary native widgets; where the
-// toolkit has no such panel (GTK), into a picture that a canvas shows.
+// straight into a native_view, beside ordinary native widgets. GTK4 has no such
+// panel: there it draws into images GTK shows from where they lie in the GPU's
+// memory (frame_view), or, where the two can share none, into a picture that is
+// read back for it (AE3D_SHADER_VIEW_COPY=1 does so anyway).
 //
 //     AETHER_UI_ROOT=../aether-ui ./editor/build_editor.sh examples/ui/shader_view_vulkan.ae shader_view_vulkan
 //     ./build/shader_view_vulkan
@@ -11,13 +13,14 @@
 // Their SPIR-V is examples/lib/shaderview_spirv, written by
 // tools/pass_test_spirv.ae.
 //
-// AE3D_SHADER_VIEW_CHECK=1 draws three frames, compares each with the same
+// AE3D_SHADER_VIEW_CHECK=1 draws six frames, compares each with the same
 // functions run here, and exits: 0 where they agree.
 
 import std.os
 import ui
 import ui (window, vstack, text, native_view, native_view_available, native_view_kind, native_view_handle, on_native_view_realize,
-           on_native_view_resize, canvas_create, canvas_clear, canvas_draw_image_borrowed_ptr, canvas_redraw, timer)
+           on_native_view_resize, frame_view, frame_view_available, frame_view_layouts, frame_view_show, frame_view_pixels, frame_view_error,
+           on_frame_view_realize, on_frame_view_resize, on_frame_view_done, timer)
 import ae3d.gpu
 import ae3d.gpu (GpuShader)
 import ae3d.shaderlib (floats_of)
@@ -39,8 +42,9 @@ var g_run: *VkPass = null
 var g_paint: *VkPass = null
 var g_view: *VkView = null
 var g_list: ptr = null
-var g_canvas = 0               // where there is no panel: what shows the picture
-var g_shown: ptr = null        // and its pixels, which the canvas reads as it paints
+var g_frames_in = 0            // where there is no panel: the view frames are handed to
+var g_shared = false           // and whether they are handed over uncopied
+var g_kept = 0                 // how many frames it has
 var g_time = 0.0
 var g_failed = ""
 
@@ -56,15 +60,60 @@ draw_frame() {
         g_failed = vkpass.pass_error(g_paint)
         return
     }
-    if g_canvas != 0 {
-        if !vkpass.view_pixels(g_view, g_shown) {
-            g_failed = vkpass.view_error(g_view)
+    if g_frames_in != 0 { hand_over() }
+}
+
+// The most memory layouts GTK is asked for, and what it calls the frames'
+// pixels: DRM's "XB24".
+const LAYOUTS = 256
+const XB24 = 0x34324258
+
+// The view for a panel w by h that takes frames: one whose images the toolkit
+// shows as they are, or a picture.
+frames_open(w: int, h: int) {
+    g_view = null
+    g_shared = false
+    if os.getenv("AE3D_SHADER_VIEW_COPY") == null {
+        layouts = calloc(LAYOUTS, 8)
+        n = frame_view_layouts(XB24, layouts, LAYOUTS)
+        g_view = vkpass.shared_new(layouts, if n > LAYOUTS { LAYOUTS } else { n }, w, h)
+        free(layouts)
+        g_shared = g_view != null
+        if !g_shared { println("shader_view_vulkan: each frame is copied: ${vkpass.view_error(null)}") }
+    }
+    if g_view == null { g_view = vkpass.picture_new(w, h) }
+}
+
+// The frame just drawn, handed to the toolkit.
+hand_over() {
+    w = vkpass.view_width(g_view)
+    h = vkpass.view_height(g_view)
+    if g_shared {
+        f = vkpass.view_frame(g_view)
+        if f == null { return }
+        planes = calloc(12, 4)
+        n = vkpass.frame_planes(f, planes)
+        taken = frame_view_show(g_frames_in, f, w, h, vkpass.frame_format(f), vkpass.frame_layout(f), planes, n)
+        free(planes)
+        if taken == 1 {
+            g_kept = g_kept + 1
             return
         }
-        canvas_clear(g_canvas)
-        canvas_draw_image_borrowed_ptr(g_canvas, 0.0, 0.0, WIDTH, HEIGHT, g_shown, WIDTH * HEIGHT * 4)
-        canvas_redraw(g_canvas)
+        // Refused, on another GPU than ours perhaps: pictures from here on.
+        println("shader_view_vulkan: each frame is copied: ${frame_view_error(g_frames_in)}")
+        vkpass.frame_done(f)
+        vkpass.view_free(g_view)
+        g_view = vkpass.picture_new(w, h)
+        g_shared = false
+        return
     }
+    read = calloc(w * h, 4)
+    if vkpass.view_pixels(g_view, read) {
+        _p = frame_view_pixels(g_frames_in, read, w, h)
+    } else {
+        g_failed = vkpass.view_error(g_view)
+    }
+    free(read)
 }
 
 // The frame last drawn against the same functions run here: how many of the
@@ -80,7 +129,7 @@ compared() -> (int, int) {
     return off, seen
 }
 
-const FRAMES = 3
+const FRAMES = 6                // more than there are images to share
 const TICKS_MOST = 200          // 10 s for them
 
 var g_frames = 0
@@ -105,7 +154,8 @@ check_tick() {
         exit(1)
     }
     if g_frames >= FRAMES {
-        println("shader_view_vulkan: the GPU's frames are the functions run here (${vkdevice.describe()})")
+        how = if g_frames_in == 0 { "into the panel" } else if g_shared { "shared with the toolkit" } else { "copied to the toolkit" }
+        println("shader_view_vulkan: the GPU's frames are the functions run here, ${how} (${vkdevice.describe()})")
         exit(0)
     }
 }
@@ -132,10 +182,17 @@ main() {
                     if g_view == null { g_failed = vkpass.view_error(null) }
                 }
                 on_native_view_resize(id) callback |w: int, h: int| { vkpass.view_resize(g_view, w, h) }
+            } else if frame_view_available() == 1 {
+                id = frame_view(WIDTH, HEIGHT)
+                g_frames_in = id
+                on_frame_view_realize(id) callback |w: int, h: int| { frames_open(w, h) }
+                on_frame_view_resize(id) callback |w: int, h: int| { vkpass.view_resize(g_view, w, h) }
+                on_frame_view_done(id) callback |f: ptr| {
+                    g_kept = g_kept - 1
+                    vkpass.frame_done(f)
+                }
             } else {
-                g_canvas = canvas_create(WIDTH, HEIGHT)
-                g_shown = calloc(WIDTH * HEIGHT, 4)
-                g_view = vkpass.picture_new(WIDTH, HEIGHT)
+                g_failed = "aether-ui has no panel to draw in here"
             }
         }
         if checking {

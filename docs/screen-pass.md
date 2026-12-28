@@ -199,6 +199,12 @@ of: the shader draws into a picture of floats, and the red of each pixel is
 read back as an `f32`, a row at a time from `uv`'s y 0. It waits for the GPU.
 Kernels on Vulkan are [compute.md](compute.md).
 
+A toolkit can lose its context and make another: GTK does when the widget is
+realized again. Then call `pass_lost(p)` on every pass that has drawn in the
+old one, those only `pass_run` uses as well, and the next draw makes all of it
+again. The pass keeps a copy of each list it has sent, so a list may be freed
+once it is drawn, and is not needed again here.
+
 A list the shader reads is a `Floats` or `Vec4s` it captures, read with
 `floats_at_i` or `vec4s_at_i` and replaced with `pass_set_floats` or
 `pass_set_vec4s`; an index past its end is undefined. A shader that samples a
@@ -248,12 +254,48 @@ A shader `ae3d.glpass` draws, both others draw. `uv`, `frag_coord()` and
 - Vulkan's device is the renderer's when one is open. Metal's is its own.
 - Metal reads seven lists beside a shader's values, or eight with none.
 
-`picture_new(w, h)` makes a view with no window. It is what a toolkit without a
-native panel shows (aether-ui's GTK4 backend has none): draw, `view_pixels`,
-and hand the picture to a canvas.
+`picture_new(w, h)` makes a view with no window: draw, `view_pixels`, and hand
+the picture to whatever shows it. Every pixel is then copied twice a frame.
+
+### Shared with GTK4, on Vulkan
+
+GTK4 has no window to give an engine, but it draws an image that lies in the
+GPU's memory without copying it. `vkpass.shared_new` makes a view of a few such
+images (Linux dmabufs, laid out as the toolkit asks), and `pass_draw` draws into
+one the toolkit is not reading. aether-ui's `frame_view` is the other end:
+
+```aether,fragment
+n = frame_view_layouts(0x34324258, layouts, 256)         // DRM's "XB24"
+v = vkpass.shared_new(layouts, n, w, h)                  // null: picture_new, and frame_view_pixels
+...
+if vkpass.pass_draw(p, v) {
+    f = vkpass.view_frame(v)                             // null while the toolkit has them all
+    if f != null {
+        count = vkpass.frame_planes(f, planes)           // 12 ints: fd, stride, offset a plane
+        if frame_view_show(id, f, w, h, vkpass.frame_format(f), vkpass.frame_layout(f), planes, count) == 0 {
+            vkpass.frame_done(f)                         // it would not take it
+        }
+    }
+}
+...
+on_frame_view_done(id) callback |f: ptr| { vkpass.frame_done(f) }
+```
+
+Every frame `view_frame` gives is given back once by `frame_done`, even after
+its view or the device has gone; until then nothing draws into it. Neither side
+waits on the CPU: the dmabuf carries the draw's fence (Linux 6.0; before it,
+`pass_draw` waits). `shared_new` gives null where the driver shares no image in
+a layout the toolkit takes, as everywhere but on Linux, and
+`view_error(null)` says why.
+
+On AMD's Mesa driver, memory GTK has had is used again and never freed: freeing
+it there corrupts the driver's addresses when GTK draws in OpenGL (Mesa 26.2.4,
+seen with no ae3d in the program). It is taken in steps of a half, so what a
+window dragged out leaves behind is a few times its largest frame.
 
 `tests/test_vkpass.ae` and `tests/test_mtlpass.ae` draw the shaders
-`tests/test_glpass.ae` does. None of the modules needs GLFW on the link line
+`tests/test_glpass.ae` does, and Vulkan's reads shared images as a toolkit has
+them. None of the modules needs GLFW on the link line
 (`scripts/check_alone.sh`; on Windows `ae3d.glpass` still does).
 
 ### An example
