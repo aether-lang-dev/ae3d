@@ -27,6 +27,13 @@ static float3 ae3d_shaders_bloom_tap(texture2d<float> screen, sampler ae_smp_scr
     return screen.sample(ae_smp_screen, (uv + offset * texel)).rgb;
 }
 
+static float3 ae3d_shaders_bloom_finite(float3 c) {
+    if (c.x + c.y + c.z >= 0.0) {
+        return c;
+    }
+    return float3(0.0, 0.0, 0.0);
+}
+
 static float ae3d_shaders_bloom_luma(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
@@ -35,11 +42,15 @@ static float3 ae3d_shaders_bloom_group(int first, float3 a, float3 b, float3 c, 
     if (first == 0) {
         return (a + b + c + d) * 0.25;
     }
-    float wa = 1.0 / (1.0 + ae3d_shaders_bloom_luma(a));
-    float wb = 1.0 / (1.0 + ae3d_shaders_bloom_luma(b));
-    float wc = 1.0 / (1.0 + ae3d_shaders_bloom_luma(c));
-    float wd = 1.0 / (1.0 + ae3d_shaders_bloom_luma(d));
-    return (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+    float3 fa = ae3d_shaders_bloom_finite(a);
+    float3 fb = ae3d_shaders_bloom_finite(b);
+    float3 fc = ae3d_shaders_bloom_finite(c);
+    float3 fd = ae3d_shaders_bloom_finite(d);
+    float wa = 1.0 / (1.0 + ae3d_shaders_bloom_luma(fa));
+    float wb = 1.0 / (1.0 + ae3d_shaders_bloom_luma(fb));
+    float wc = 1.0 / (1.0 + ae3d_shaders_bloom_luma(fc));
+    float wd = 1.0 / (1.0 + ae3d_shaders_bloom_luma(fd));
+    return (fa * wa + fb * wb + fc * wc + fd * wd) / (wa + wb + wc + wd);
 }
 
 static float3 ae3d_shaders_bloom_past_threshold(float3 c, float exposure, float threshold) {
@@ -75,7 +86,7 @@ fragment ae_bloom_down_frag_out ae_bloom_down_fragment(
     float3 l = ae3d_shaders_bloom_tap(screen, ae_smp_screen, uv, texel, float2(0.0, 2.0));
     float3 m = ae3d_shaders_bloom_tap(screen, ae_smp_screen, uv, texel, float2(2.0, 2.0));
     float3 sum = ae3d_shaders_bloom_group(first, d, e, i, j) * 0.5 + ae3d_shaders_bloom_group(first, a, b, f, g) * 0.125 + ae3d_shaders_bloom_group(first, b, c, g, h) * 0.125 + ae3d_shaders_bloom_group(first, f, g, k, l) * 0.125 + ae3d_shaders_bloom_group(first, g, h, l, m) * 0.125;
-    if (first != 0) {
+    if (first == 1) {
         sum = ae3d_shaders_bloom_past_threshold(sum, exposure, threshold);
     }
     ae_out.FragColor = float4(sum, 1.0);

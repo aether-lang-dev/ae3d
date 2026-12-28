@@ -2971,9 +2971,17 @@ rasteriser, whose timings describe nothing.
 `engine.set_wetness(e, amount)` is rain on the scene: every surface that
 faces up goes darker (its pores filled), smoother, and a mirror at a
 grazing angle, so the lamps smear down a wet road; walls, which water
-runs off, hardly change. The weather sets it with the rain and the storm
-and takes it back with the clear; set before `engine.run`, it is kept
-until the renderer is up.
+runs off, hardly change. `amount` is the share of a level surface under
+water (#1918), 0 to 1; a sloped one has that times the square of its normal's
+height. The weather sets it with the rain and the storm and takes it back
+with the clear; set before `engine.run`, it is kept until the renderer is up.
+
+The weather's rain is 25 mm an hour at full intensity and in proportion under
+it (`weather.rain_rate(w)`), and the film follows the rate
+(`weather.film(rate)`): the share of a road's texture the water fills by
+Gallaway's fit (FHWA-RD-79-31, 1979), for 0.8 mm of texture 5 m down a 2 %
+slope. A third at 2.5 mm an hour, 93 % at 15, all of it from 17
+(`tests/test_weather.ae`).
 
 How each surface takes the water is its porosity (#1376;
 `core.model_set_porosity(m, p)`, `material_set_porosity`; S. Lagarde,
