@@ -587,7 +587,9 @@ suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
     # A frame whose fence never came is why every check of its picture failed.
     printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
-    printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
+    # Each FAIL line with the lines before it: a suite says what it measured,
+    # and on which seed, just above the check that holds it (#1976).
+    printf '%s\n' "$quiet" | grep -E -B 3 'FAIL' | sed 's/^/        /' | cut -c1-400 | head -40
     printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
 }
 
