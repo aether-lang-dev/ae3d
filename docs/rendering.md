@@ -533,6 +533,8 @@ after (`tests/test_cutout_far`):
 | each level's alpha scaled to the cutoff | 0.19 | 0.11 | 0.01 | 1 |
 | a level for each pixel | 0.19 | 0.19 | 0.19 | 0.18 to 0.19 |
 
+![Crowns of cutout cards from near to far, each level's alpha scaled to the cutoff on the left and a level for each pixel on the right](images/cutouts-far.png)
+
 `benchmarks/bench_cutout.ae`'s wood pays 0.1 ms for it in the scene pass and
 0.05 in the shadows (RTX 4070 Ti, 2560 by 1440). `tests/test_cutout_mips`
 holds the levels. The levels are made on
@@ -712,6 +714,8 @@ the normal lies in it, and the scene's shader reads the map through a 3 by
 upscaler it is another at each frame too. What it cannot find is what the
 frame does not show: the underside of a high floor, a wall behind the camera.
 Those are the rays' to find.
+
+![A car's floor held over the ground: the pass as it was, as it is, and the rays](images/contact-occlusion.png)
 
 The sky drawn from the sun is light, not a colour: by day it is Preetham,
 Shirley and Smits' analytic sky, its luminance and colour in each direction
@@ -1616,6 +1620,8 @@ lines 0.16 m wide on dark ground 300 m off, at 1280x720, the camera still:
 |---|---|---|
 | before | 0.48 % | 22 % |
 | held | 0.001 % | 98 % |
+
+![Two white lines far off in one frame of the temporal pass, three times their size: broken into dashes before, whole when held](images/thin-lines-hold.png)
 
 A pan keeps more too: the grid of cubes above holds 1.04 and 1.02 of its
 still view's detail at 3.6 and 9 m/s, where it held 0.986 at both.
@@ -3014,6 +3020,8 @@ where it faces up, and that is how much of the reflection it takes. A
 verge or a gravel bed level with the road mirrors nothing, nor does the
 foot of a wall, and the pass skips their pixels. Smoke or glass drawn over
 a road leaves the road's (`tests/test_ssr.ae`).
+
+![Boards behind wet grass and a wet road: both mirrored them, now the road alone](images/wet-porous-reflection.png)
 
 ### The camera
 
