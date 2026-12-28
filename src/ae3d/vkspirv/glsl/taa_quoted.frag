@@ -5,6 +5,7 @@ layout(std140, set = 0, binding = 0) uniform Params {
     vec2 screen_size;
     float blend;
     float exposure;
+    vec4 tune;
 };
 layout(set = 0, binding = 1) uniform sampler2D screen;
 layout(set = 0, binding = 2) uniform sampler2D velocity;
@@ -44,12 +45,12 @@ void main() {
     vec2 px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y);
     vec3 current = texture(screen, uv).rgb;
     if (blend >= 0.999) {
-        FragColor = vec4(current, 1.0);
+        FragColor = vec4(current, 0.0);
         return;
     }
     vec2 prev_uv = uv - texture(velocity, uv).xy;
     if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
-        FragColor = vec4(current, 1.0);
+        FragColor = vec4(current, 0.0);
         return;
     }
     vec2 at = prev_uv * screen_size;
@@ -76,6 +77,12 @@ void main() {
     vec3 high = now;
     vec3 sum = now;
     vec3 squares = now * now;
+    float unlike_low = 1000.0;
+    float unlike_high = -1000.0;
+    float up_left = 0.0;
+    float up_right = 0.0;
+    float down_left = 0.0;
+    float down_right = 0.0;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
@@ -86,6 +93,23 @@ void main() {
                 high = max(high, c);
                 sum = sum + c;
                 squares = squares + c * c;
+                if (abs(c.x - now.x) <= tune.z * max(c.x, now.x)) {
+                    if (x <= 0.0 && y <= 0.0) {
+                        up_left = up_left + 1.0;
+                    }
+                    if (x >= 0.0 && y <= 0.0) {
+                        up_right = up_right + 1.0;
+                    }
+                    if (x <= 0.0 && y >= 0.0) {
+                        down_left = down_left + 1.0;
+                    }
+                    if (x >= 0.0 && y >= 0.0) {
+                        down_right = down_right + 1.0;
+                    }
+                } else {
+                    unlike_low = min(unlike_low, c.x);
+                    unlike_high = max(unlike_high, c.x);
+                }
             }
             x = x + 1.0;
         }
@@ -95,9 +119,19 @@ void main() {
     vec3 spread = max(squares * (1.0 / 9.0) - mean * mean, vec3(0.0, 0.0, 0.0));
     vec3 sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
     float previous_y = past.x;
-    past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
     float travel = length((prev_uv - uv) * screen_size);
+    float still = clamp(1.0 - travel / tune.y, 0.0, 1.0);
+    float kept = clamp(texture(history, t12).w - tune.x, 0.0, 1.0) * still;
+    float held = 0.0;
+    if (kept > 0.0) {
+        held = 1.0;
+    }
+    if ((now.x > unlike_high || now.x < unlike_low) && max(max(up_left, up_right), max(down_left, down_right)) < 2.5 && tune.x > 0.0) {
+        kept = still;
+    }
+    past = mix(ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma)), past, held);
     float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
     float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0);
-    FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), 1.0);
+    weight = weight * (1.0 - held * (1.0 - tune.w));
+    FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), kept);
 }
