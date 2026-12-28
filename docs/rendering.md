@@ -3042,10 +3042,33 @@ Between clouds the sky stays blue and the air clear; the grey, the haze and the
 dimmer sun come as they close, by the share's power of 3.4 (Kasten and Czeplak,
 1980). Rain, snow and storms fall from a closed sky. The lightest rain, a part
 of itself, comes over the overcast there was and leaves it when it stops, so
-none opens the clouds it comes from; `CLEAR` clears both. For clouds set by hand, `engine.cloud_cover_of(share)` is
-the cover `engine.set_clouds` takes for a share of the sky: the cover itself is
-a threshold, 0.48 for two eighths, 0.72 for half and 1.75 for all of it
+none opens the clouds it comes from; `CLEAR` clears both.
+
+For clouds set by hand, `engine.cloud_cover_of(share)` is the cover
+`engine.set_clouds` takes for a share of the sky: the cover itself is a
+threshold, 0.48 for two eighths, 0.72 for half and 1.75 for all of it
 (`tests/test_sky_cover.ae` holds the sky's march to it, within a twentieth).
+
+**The sun under them is the engine's.** Whatever sets the clouds, the sky takes
+the key light down before it reaches the ground, the water, the fog and the
+probes, and the shadows it casts go with it. A program sets the sun of a clear
+sky and does not dim it for cloud: doing both dims it twice.
+
+| Sky under cloud | Sun's light left between the clouds' shadows | On the ground, their shadows counted |
+|---|---|---|
+| none | 1 | 1 |
+| 4 eighths | 0.98 | 0.70 |
+| 5 eighths | 0.81 | 0.52 |
+| 6 eighths | 0.56 | 0.31 |
+| 7 eighths | 0.25 | 0.12 |
+| 8 eighths | 0 | 0 |
+
+The last column is the measured one, (1 - 0.75 N^3.4)(1 - N^2) for N of the sky
+under cloud (Kasten and Czeplak). What the clouds scatter down comes back as the
+sky's own light, which is read from the sky they are drawn on. Under a closed
+sky nothing is cast, and the key light's shadow maps are not drawn. A light that
+shines from under the clouds sets `under_clouds` on itself and keeps all of its
+light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
 
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:

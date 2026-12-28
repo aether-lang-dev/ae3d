@@ -9,5 +9,12 @@
   clouds the sky stays blue; it goes grey as they close.
 - Rain, snow and storms fall from a closed sky. The hardest rain left a fifth of
   it open.
+- The sun goes with the clouds: its light on the ground, the water, the fog and
+  the probes, and the shadows it casts, thin from half the sky under cloud and
+  are gone when it closes, on both renderers. Only patches of cloud shadow
+  drifted over a ground as sharply shadowed as under a clear sky. A program sets
+  the clear sky's sun and no longer dims it for cloud.
+- Under a closed sky the sun's shadow maps are not drawn. A light's
+  `under_clouds` keeps the clouds off it; a storm's lightning sets it.
 - `engine.cloud_cover_of(share)` is the cover `engine.set_clouds` takes to put a
   share of the sky under cloud.
