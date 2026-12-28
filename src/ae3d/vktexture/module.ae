@@ -29,6 +29,13 @@ import std.list
 import contrib.vulkan.vk
 import ae3d.vkdevice
 import ae3d.vkhost
+import ae3d.vkhost (HostBuffer)
+import ae3d.vkcompute
+import ae3d.blocks
+import ae3d.blockkernels_spirv
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.shaderlib (Ints, ints_of, floats_of, min_int, max_int)
 import ae3d.core
 
 exports (
@@ -36,7 +43,7 @@ exports (
     texture_create, texture_create_cutout, cutout_levels, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_float, texture_create_table, texture_create_environment, mip_chain, turn, turn_layers,
     valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, cover_of, cover_width, cover_height,
     cover_floats, COVER_MOST, cover_pack, adopt, adopt_target, destroy, retire, rebias, set_anisotropy, clear,
-    update_in_frame, update_region_in_frame, collect_slot,
+    update_in_frame, update_region_in_frame, collect_slot, set_blocks, blocks_on, in_blocks, scene_bytes, BLOCKS_FROM,
     Ahead, ahead_new, ahead_fill, ahead_texture, ahead_free
 )
 
@@ -331,6 +338,7 @@ struct Ahead {
     levels: int
     bytes: int
     srgb: bool
+    blocks: bool                     // held in blocks (ae3d.blocks), where the device packs them
     cutout: float                    // 0 for none: its mips are blits
     mean: Vec3
     cover: ptr
@@ -350,7 +358,8 @@ ahead_new(width: int, height: int, srgb: bool, cutout: float) -> *Ahead {
     if srgb { a.format = vk.FORMAT_R8G8B8A8_SRGB }
     a.levels = 1
     a.bytes = width * height * 4
-    if a.cutout > 0.0 || filterable(a.format) {
+    a.blocks = in_blocks(width, height)
+    if a.cutout > 0.0 || a.blocks || filterable(a.format) {
         w = width
         h = height
         while w > 1 || h > 1 {
@@ -386,7 +395,10 @@ ahead_texture(a: *Ahead) -> int {
     staging = a.staging as *HostBuffer
     a.staging = null
     handle = 0
-    if a.cutout > 0.0 {
+    if a.blocks { handle = staged_blocks(staging, a.width, a.height, 1, false, a.srgb, a.levels, a.cutout > 0.0) }
+    if handle != 0 {
+        // Packed, and the staging the batch's.
+    } else if a.cutout > 0.0 {
         handle = staged_levels(staging, a.width, a.height, a.format, a.levels)
     } else {
         handle = staged_layers(staging, a.width, a.height, 1, 1, false, a.format, a.levels, SCENE)
@@ -739,21 +751,216 @@ staged_levels(staging: *HostBuffer, width: int, height: int, format: int, levels
     return adopt(made.image, made.memory, made.view, width, height, levels, SCENE)
 }
 
+// --- held in blocks (#1562) -----------------------------------------------------------------------------------------
+//
+// A scene texture of BLOCKS_FROM texels or more is held in BC7's blocks, a
+// quarter of its RGBA bytes, where the device reads them. Its picture is
+// staged as ever; the device makes the levels under it and packs each
+// (ae3d.blocks' kernels), into buffers of its own the textures of one upload
+// batch share, and copies the blocks into the image. Nothing waits, and
+// nothing uncompressed is left. On a software device, which would pack and
+// read them slower than it reads bytes, a texture stays as it was.
+
+// A smaller picture saves at most 0.26 MB, with its levels.
+const BLOCKS_FROM = 65536
+
+var g_in_blocks = true
+var g_room_serial = 0 - 1          // the upload batch the buffers below are of
+var g_room_texels = 0
+var g_room_packed = 0
+var g_texels: ptr = null           // Ints' data: a texture's levels, a texel an int
+var g_packed: ptr = null           // their blocks
+var g_shapes: ptr = null           // ae3d.blocks' shapes
+
+// Whether scene textures made from now on are held in blocks: AE3D_BLOCKS=0
+// says no whatever the program does.
+set_blocks(on: bool) { g_in_blocks = on }
+blocks_on() -> bool { return g_in_blocks && core.env_int("AE3D_BLOCKS", 1) != 0 }
+
+// Whether a scene texture of this size would be.
+in_blocks(width: int, height: int) -> bool {
+    if !blocks_on() || !vkdevice.block_textures() || vkdevice.software() { return false }
+    if (width as long) * (height as long) < (BLOCKS_FROM as long) { return false }
+    texels = blocks.texels_in(width, height, blocks.levels_of(width, height))
+    return (texels as long) * (4 as long) <= vkdevice.max_storage_range()
+}
+
+// The device's memory every scene texture takes, by its format and levels.
+scene_bytes() -> long {
+    n = 0 as long
+    h = 1
+    while g_table != null && h <= g_room {
+        t = slot_at(h)
+        if t.in_use { n = n + t.bytes }
+        h = h + 1
+    }
+    return n
+}
+
+fn memory_fence(commands: ptr, src_access: int, dst_access: int, src_stage: int, dst_stage: int) {
+    b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    b.srcAccessMask = src_access
+    b.dstAccessMask = dst_access
+    vk.vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 1, b as ptr, 0, null, 0, null)
+    free(b as ptr)
+}
+
+// Buffers for a texture of `texels` texels in all its levels: the batch's,
+// or larger ones where they are too small. False when there is no memory.
+fn blocks_room(commands: ptr, texels: int, packed: int) -> bool {
+    serial = vkhost.batch_serial()
+    if serial == g_room_serial && texels <= g_room_texels && packed <= g_room_packed { return true }
+    a = vkcompute.batch_ints(texels)
+    b = vkcompute.batch_ints(packed * 4)
+    c = vkcompute.batch_ints(blocks.SHAPES)
+    if a.data == null || b.data == null || c.data == null { return false }
+    shapes = calloc(blocks.SHAPES, 4)
+    blocks.shapes_fill(ints_of(shapes, blocks.SHAPES))
+    vk.vkCmdUpdateBuffer(commands, vkcompute.device_buffer(floats_of(c.data, c.count)), 0, blocks.SHAPES * 4, shapes)
+    free(shapes)
+    g_room_serial = serial
+    g_room_texels = texels
+    g_room_packed = packed
+    g_texels = a.data
+    g_packed = b.data
+    g_shapes = c.data
+    return true
+}
+
+// Kernel `s` over `count` indices, in as many dispatches as the least any
+// device takes at once needs: 65,535 groups.
+fn over_all(s: *GpuShader, spirv: ptr, count: int) -> bool {
+    most = 65535 * gpu.KERNEL_GROUP
+    from = 0
+    ok = true
+    while from < count && ok {
+        to = min_int(from + most, count)
+        ok = vkcompute.dispatch(s, spirv, from, to)
+        from = to
+    }
+    gpu.shader_free(s)
+    return ok
+}
+
+fn dispatches_for(count: int) -> int { return count / (65535 * gpu.KERNEL_GROUP) + 1 }
+
+// A scene texture held in blocks, from `layers` pictures staged one after
+// another; `whole` when every level of the one is staged, else the levels
+// under the first are made here. The handle, the staging the batch's then; 0
+// when it cannot be, the staging the caller's still.
+fn staged_blocks(staging: *HostBuffer, width: int, height: int, layers: int, arrayed: bool, srgb: bool, levels: int, whole: bool) -> int {
+    if !vkcompute.open() { return 0 }
+    texels = blocks.texels_in(width, height, levels)
+    packed = blocks.blocks_in(width, height, levels)
+    commands = vkhost.batch_commands()
+    if commands == null { return 0 }
+    format = vk.FORMAT_BC7_UNORM_BLOCK
+    if srgb { format = vk.FORMAT_BC7_SRGB_BLOCK }
+    made = make_layers(width, height, 1, layers, arrayed, levels, format, false)
+    if made.image == null { return 0 }
+    turn_layers(commands, made.image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, vk.ACCESS_TRANSFER_WRITE_BIT, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, levels,
+                layers)
+    as_light = 0
+    if srgb { as_light = 1 }
+    staged = width * height
+    if whole { staged = texels }
+    ok = true
+    copy = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
+    regions = calloc(levels, sizeof(VkBufferImageCopy))
+    layer = 0
+    while layer < layers && ok {
+        if !vkcompute.batch_begin(2 * (levels + dispatches_for(width * height))) || !blocks_room(commands, texels, packed) {
+            vkcompute.batch_end()
+            ok = false
+            break
+        }
+        from = ints_of(g_texels, g_room_texels)
+        into = ints_of(g_packed, g_room_packed * 4)
+        shapes = ints_of(g_shapes, blocks.SHAPES)
+        from_buffer = vkcompute.device_buffer(floats_of(from.data, from.count))
+        into_buffer = vkcompute.device_buffer(floats_of(into.data, into.count))
+        // What the last texture's copies read, and its kernels wrote, before.
+        memory_fence(commands, vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT,
+                     vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
+        copy.srcOffset = (layer as long) * (staged as long) * (4 as long)
+        copy.size = (staged as long) * (4 as long)
+        vk.vkCmdCopyBuffer(commands, staging.buffer, from_buffer, 1, copy as ptr)
+        memory_fence(commands, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT,
+                     vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+        w = width
+        h = height
+        at = 0
+        to = 0
+        for k in 0..levels {
+            nw = max_int(w / 2, 1)
+            nh = max_int(h / 2, 1)
+            if ok && !whole && k + 1 < levels {
+                ok = over_all(blocks.halve(from, at, w, h, at + w * h, nw, nh, as_light), blockkernels_spirv.halve() as ptr, nw * nh)
+            }
+            count = blocks.across(w) * blocks.across(h)
+            if ok { ok = over_all(blocks.pack(from, shapes, into, at, w, h, to), blockkernels_spirv.pack() as ptr, count) }
+            region = (regions + k * sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
+            region.bufferOffset = (to as long) * (blocks.BLOCK_BYTES as long)
+            region.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+            region.imageSubresource.mipLevel = k
+            region.imageSubresource.baseArrayLayer = layer
+            region.imageSubresource.layerCount = 1
+            region.imageExtent.width = w
+            region.imageExtent.height = h
+            region.imageExtent.depth = 1
+            at = at + w * h
+            to = to + count
+            w = nw
+            h = nh
+        }
+        memory_fence(commands, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     vk.PIPELINE_STAGE_TRANSFER_BIT)
+        vk.vkCmdCopyBufferToImage(commands, into_buffer, made.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions)
+        // And read by them before the next's kernels write.
+        memory_fence(commands, vk.ACCESS_TRANSFER_READ_BIT, vk.ACCESS_SHADER_WRITE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
+                     vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+        vkcompute.batch_end()
+        layer = layer + 1
+    }
+    free(copy as ptr)
+    free(regions)
+    turn_layers(commands, made.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
+                vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, levels, layers)
+    if !ok {
+        // The batch names the image: gone when it has run.
+        println("ae3d: a texture is held uncompressed: ${vkcompute.last_error()}")
+        vkhost.image_retire(vkhost.VKImage { image: made.image, memory: made.memory, view: made.view }, null)
+        return 0
+    }
+    handle = adopt(made.image, made.memory, made.view, width, height, levels, SCENE)
+    if handle == 0 { return 0 }
+    slot_at(handle).bytes = (packed as long) * (layers as long) * (blocks.BLOCK_BYTES as long)
+    staged_kept(staging)
+    return handle
+}
+
 // A scene texture of `layers` layers of RGBA bytes, each width by height,
 // one after another at `rgba` (a sampler2DArray, a ground's splat layers),
 // mipped as texture_create mips one: sRGB when they are colours.
 texture_create_array(width: int, height: int, layers: int, rgba: ptr, srgb: bool) -> int {
     format = vk.FORMAT_R8G8B8A8_UNORM
     if srgb { format = vk.FORMAT_R8G8B8A8_SRGB }
-    levels = 1
-    if filterable(format) {
-        extent = width
-        if height > extent { extent = height }
-        while extent > 1 {
-            extent = extent / 2
-            levels = levels + 1
-        }
+    if rgba != null && layers > 0 && in_blocks(width, height) {
+        vkhost.device()
+        staging = vkhost.upload_buffer(width * height * 4 * layers)
+        if staging == null { return 0 }
+        memcpy(staging.mapped, rgba, (width as long) * (height as long) * (layers as long) * (4 as long))
+        levels = blocks.levels_of(width, height)
+        handle = staged_blocks(staging, width, height, layers, true, srgb, levels, false)
+        if handle != 0 { return handle }
+        if !filterable(format) { levels = 1 }
+        return staged_layers(staging, width, height, 1, layers, true, format, levels, SCENE)
     }
+    levels = 1
+    if filterable(format) { levels = blocks.levels_of(width, height) }
     return upload_layers(width, height, 1, layers, true, rgba, width * height * 4 * layers, format, levels, SCENE)
 }
 
@@ -979,7 +1186,8 @@ struct VKTexture {
     height: int
     in_use: bool
     mip_levels: int                  // a scene texture with a mip chain: its sampler takes the LOD bias
-    mean: Vec3                       // a colour texture's mean light, by its texels' cover (white for data)
+    bytes: long                      // a scene texture's texels, or its blocks, on the device
+    mean: Vec3                      // a colour texture's mean light, by its texels' cover (white for data)
     cover: ptr                       // a cutout texture's cover, packed (cover_pack); null for any other
     cover_width: int
     cover_height: int
@@ -1102,6 +1310,7 @@ adopt(image: @keep ptr, memory: @keep ptr, view: @keep ptr, width: int, height: 
     t.mean = core.vec3(1.0, 1.0, 1.0)
     if kind == SCENE {
         t.mip_levels = mip_levels
+        t.bytes = (blocks.texels_in(width, height, mip_levels) as long) * (4 as long)
         if !scene_sampler(t) {
             vkhost.image_free(made)
             memset(t as ptr, 0, sizeof(VKTexture) as long)
@@ -1228,6 +1437,7 @@ remake_scene_samplers() {
 // starts with no bias.
 clear() {
     g_bias = 0.0
+    g_room_serial = 0 - 1
     k = 0
     while k < UPDATE_SLOTS {
         collect_slot(k)
