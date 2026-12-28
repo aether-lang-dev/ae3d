@@ -1983,10 +1983,9 @@ static float3 ae3d_shaders_lit_packed_normal(int word, int levels) {
     return ae3d_shaders_skyprobe_oct_decode(float2(float((word % steps)), float((word / steps))) * (2.0 / float(levels)) - float2(1.0));
 }
 
-static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, float4 surface, float rough) {
+static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, float3 f0, float f90, float rough) {
     float3 h = normalize(v + l);
-    float3 f0 = mix(float3(0.04), surface.xyz, surface.w);
-    float3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0, 1.0);
+    float3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0, f90);
     float dg = ae3d_shaders_lit_distribution_ggx(n, h, rough) * ae3d_shaders_lit_geometry_smith(n, v, l, rough);
     return f * (dg / max(4.0 * dot(n, v) * dot(n, l), 0.0001));
 }
@@ -2066,7 +2065,12 @@ static float4 ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread, 
     float t = q.get_committed_distance();
     float3 hit = origin + dir * t + facet * 0.004;
     float3 light = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(normal, 16.0), level(0.0)).rgb;
-    float width = clamp(sqrt(glow.w * glow.w + spread * spread), 0.08, 1.0);
+    int gloss = int(glow.w);
+    float rough = float((gloss & 255)) / 255.0;
+    float head_on = float((gloss >> 8 & 255)) / 255.0;
+    float3 f0 = mix(float3(head_on * head_on), surface.xyz, surface.w);
+    float f90 = 1.0 - float((gloss >> 16)) / 255.0 * (1.0 - surface.w);
+    float width = clamp(sqrt(rough * rough + spread * spread), 0.08, 1.0);
     float3 spec = float3(0.0);
     if (world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
         float3 toward = normalize(world.lights[0].direction);
@@ -2074,7 +2078,7 @@ static float4 ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread, 
         if (facing > 0.0 && (dot(facet, toward) <= 0.0 || !ae3d_shaders_lit_ray_hit(hit, 0.004, toward, 10000.0, scene, cuts))) {
             float3 sun = world.lights[0].colour * ae3d_shaders_lit_kelvin_to_rgb(world.lights[0].temperature) * (world.lights[0].intensity * facing);
             light = light + sun;
-            spec = spec + sun * ae3d_shaders_lit_mirror_specular(normal, -dir, toward, surface, width);
+            spec = spec + sun * ae3d_shaders_lit_mirror_specular(normal, -dir, toward, f0, f90, width);
         }
     }
     for (int i = 0; i < reflections.lamp_limit; i += 1) {
@@ -2097,7 +2101,7 @@ static float4 ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread, 
         if (power > 0.0 && (dot(facet, toward_lamp) <= 0.0 || !ae3d_shaders_lit_ray_hit(hit, 0.004, toward_lamp, dist - 0.004, scene, cuts))) {
             float3 incoming = lamp.colour * ae3d_shaders_lit_kelvin_to_rgb(lamp.temperature) * power;
             light = light + incoming;
-            spec = spec + incoming * ae3d_shaders_lit_mirror_specular(normal, -dir, toward_lamp, surface, width);
+            spec = spec + incoming * ae3d_shaders_lit_mirror_specular(normal, -dir, toward_lamp, f0, f90, width);
         }
     }
     float3 radiance = spec + glow.xyz + surface.xyz * light * ((1.0 - surface.w) / 3.14159265);
