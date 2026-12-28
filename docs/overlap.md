@@ -87,9 +87,15 @@ if room.depth < 0.02 { behaviour.object_set_position(o, to) }
 ```
 
 `object`, `ragdoll`, `bone` and `other_bone` say which thing and which bones.
+The reading is of the figure as its bodies are posed now: of one lying down, it
+tells whether there is room to lie there, not to stand.
+
 `physics.ragdoll_put_in(r)` is the same reading for the last time the figure
-was put somewhere, taken in the step that put it there, so a placement nobody
-asked about first can still be caught. The static world is not read: a figure's
+was put somewhere, so a placement nobody asked about first can still be caught:
+by `character.resume`, however short the way, or by its object moved farther in
+a step than a body is driven (0.33 m at 60 steps a second). Read it three steps
+after: it takes the bodies that long to be there. Tell a shorter move of your
+own with `physics.ragdoll_mark_put(r)`. The static world is not read: a figure's
 feet touch the ground it stands on.
 
 ## Asked of models
