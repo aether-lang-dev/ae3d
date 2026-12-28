@@ -160,12 +160,8 @@ turn_layers(commands: ptr, image: @keep ptr, from: int, to: int, src_access: int
     free(b as ptr)
 }
 
-// The staged texels into level 0 of the image.
-copy_in(commands: ptr, staging: *HostBuffer, image: ptr, width: int, height: int, depth: int) {
-    copy_layers(commands, staging, image, width, height, depth, 1)
-}
-
-// The same into `layers` array layers, staged one after another.
+// The staged texels into level 0 of the image's `layers` array layers,
+// staged one after another.
 copy_layers(commands: ptr, staging: *HostBuffer, image: ptr, width: int, height: int, depth: int, layers: int) {
     region = calloc(1, sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
     region.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
@@ -824,15 +820,59 @@ texture_create_environment(width: int, height: int, halves: ptr) -> int {
 // pass -- so the frames still in flight finish reading the old texels and
 // the next pass reads the new: the barriers order the copy after every
 // earlier read on the queue, and the passes after it. No wait on the
-// device, which a texture remade on every hit would cost. The staging
-// buffer goes when this frame slot comes round again (`collect_slot`,
-// called once the slot's fence has passed). An RGBA texture of one level:
-// a damage mask.
+// device, which a texture remade on every hit would cost. An RGBA texture
+// of one level: a damage mask.
+//
+// What is copied is staged in a block the frame slot keeps, written again
+// when the slot comes round (`collect_slot`, called once its fence has
+// passed): a buffer and its memory made for every write were most of a
+// write's cost (#1898). A block outgrown is freed then, the next twice its
+// size, up to BLOCK_MOST; a write past that has a buffer of its own.
 const UPDATE_SLOTS = 4
+const BLOCK_FIRST = 262144
+const BLOCK_MOST = 4194304
 
-var g_updates: ptr = null          // ptr[UPDATE_SLOTS]: a list of *HostBuffer a slot
+var g_updates: ptr = null          // ptr[UPDATE_SLOTS]: a list of *HostBuffer a slot, to free when it comes round
+var g_blocks: ptr = null           // ptr[UPDATE_SLOTS]: the *HostBuffer a slot stages in
+var g_block_used: ptr = null       // int[UPDATE_SLOTS]: the bytes of it this frame has taken
 
-// The list of a slot's staging buffers, made the first time.
+// Where a write is staged: a buffer, and how far into it.
+struct Staged {
+    buffer: *HostBuffer            // null when the device had none to give
+    at: int
+}
+
+fn stage(slot: int, bytes: int) -> Staged {
+    if bytes > BLOCK_MOST {
+        own = vkhost.upload_buffer(bytes)
+        if own != null { list.add_raw(staged(slot), own as ptr) }
+        return Staged { buffer: own, at: 0 }
+    }
+    if g_blocks == null {
+        g_blocks = calloc(UPDATE_SLOTS, 8)
+        g_block_used = calloc(UPDATE_SLOTS, 4)
+    }
+    blocks = (g_blocks as ptr[])[0..UPDATE_SLOTS]
+    used = (g_block_used as int[])[0..UPDATE_SLOTS]
+    block = blocks[slot] as *HostBuffer
+    if block == null || used[slot] + bytes > block.bytes {
+        size = BLOCK_FIRST
+        if block != null { size = block.bytes * 2 }
+        while size < bytes { size = size * 2 }
+        if size > BLOCK_MOST { size = BLOCK_MOST }
+        fresh = vkhost.upload_buffer(size)
+        if fresh == null { return Staged { buffer: null, at: 0 } }
+        if block != null { list.add_raw(staged(slot), block as ptr) }
+        blocks[slot] = fresh as ptr
+        used[slot] = 0
+        block = fresh
+    }
+    at = used[slot]
+    used[slot] = at + bytes
+    return Staged { buffer: block, at: at }
+}
+
+// The list of a slot's staging buffers past their use, made the first time.
 staged(slot: int) -> ptr requires slot >= 0 && slot < UPDATE_SLOTS {
     if g_updates == null { g_updates = calloc(UPDATE_SLOTS, 8) }
     updates = (g_updates as ptr[])[0..UPDATE_SLOTS]
@@ -847,37 +887,35 @@ staged(slot: int) -> ptr requires slot >= 0 && slot < UPDATE_SLOTS {
 update_in_frame(handle: int, rgba: ptr, commands: ptr, slot: int) -> bool {
     if !valid(handle) || rgba == null || commands == null || slot < 0 || slot >= UPDATE_SLOTS { return false }
     t = slot_at(handle)
-    bytes = t.width * t.height * 4
-    staging = vkhost.upload_buffer(bytes)
-    if staging == null { return false }
-    memcpy(staging.mapped, rgba, bytes as long)
-    turn(commands, t.image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-         vk.ACCESS_SHADER_READ_BIT, vk.ACCESS_TRANSFER_WRITE_BIT,
-         vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1)
-    copy_in(commands, staging, t.image, t.width, t.height, 1)
-    turn(commands, t.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-         vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
-         vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1)
-    list.add_raw(staged(slot), staging as ptr)
-    return true
+    return update_region_in_frame(handle, rgba, t.width, 0, 0, t.width, t.height, commands, slot)
 }
 
-// A `width` x `height` region of a texture's level 0, at `x`, `y`,
-// written from tightly packed RGBA in the frame, as update_in_frame writes
-// the whole: a damage mask's cell of its atlas page (#560).
-update_region_in_frame(handle: int, rgba: ptr, x: int, y: int, width: int, height: int, commands: ptr, slot: int) -> bool {
+// A `width` x `height` region of a texture's level 0, at `x`, `y`, written
+// in the frame from RGBA whose rows are `stride` texels apart, as
+// update_in_frame writes the whole: what changed of a mask, or its cell of
+// an atlas page (#560).
+update_region_in_frame(handle: int, rgba: ptr, stride: int, x: int, y: int, width: int, height: int, commands: ptr, slot: int) -> bool {
     if !valid(handle) || rgba == null || commands == null || slot < 0 || slot >= UPDATE_SLOTS { return false }
-    if width <= 0 || height <= 0 { return false }
+    if width <= 0 || height <= 0 || stride < width { return false }
     t = slot_at(handle)
     if x < 0 || y < 0 || x + width > t.width || y + height > t.height { return false }
-    bytes = width * height * 4
-    staging = vkhost.upload_buffer(bytes)
-    if staging == null { return false }
-    memcpy(staging.mapped, rgba, bytes as long)
+    place = stage(slot, width * height * 4)
+    if place.buffer == null { return false }
+    into = place.buffer.mapped + place.at
+    if stride == width {
+        memcpy(into, rgba, (width * height * 4) as long)
+    } else {
+        row = 0
+        while row < height {
+            memcpy(into + row * width * 4, rgba + row * stride * 4, (width * 4) as long)
+            row = row + 1
+        }
+    }
     turn(commands, t.image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
          vk.ACCESS_SHADER_READ_BIT, vk.ACCESS_TRANSFER_WRITE_BIT,
          vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 1)
     region = calloc(1, sizeof(VkBufferImageCopy)) as *VkBufferImageCopy
+    region.bufferOffset = place.at
     region.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
     region.imageSubresource.layerCount = 1
     region.imageOffset.x = x
@@ -885,19 +923,20 @@ update_region_in_frame(handle: int, rgba: ptr, x: int, y: int, width: int, heigh
     region.imageExtent.width = width
     region.imageExtent.height = height
     region.imageExtent.depth = 1
-    vk.vkCmdCopyBufferToImage(commands, staging.buffer, t.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region as ptr)
+    vk.vkCmdCopyBufferToImage(commands, place.buffer.buffer, t.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, region as ptr)
     free(region as ptr)
     turn(commands, t.image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
          vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
          vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1)
-    list.add_raw(staged(slot), staging as ptr)
     return true
 }
 
-// The staging buffers a frame slot's updates copied from, freed: its
-// fence has passed, so the copies are done.
+// The staging a frame slot's updates copied from, its block to write again
+// and the rest freed: its fence has passed, so the copies are done.
 collect_slot(slot: int) {
-    if g_updates == null || slot < 0 || slot >= UPDATE_SLOTS { return }
+    if slot < 0 || slot >= UPDATE_SLOTS { return }
+    if g_block_used != null { (g_block_used as int[])[0..UPDATE_SLOTS][slot] = 0 }
+    if g_updates == null { return }
     l = (g_updates as ptr[])[0..UPDATE_SLOTS][slot]
     if l == null { return }
     i = 0
@@ -1178,6 +1217,10 @@ clear() {
     k = 0
     while k < UPDATE_SLOTS {
         collect_slot(k)
+        if g_blocks != null {
+            vkhost.host_buffer_free((g_blocks as ptr[])[0..UPDATE_SLOTS][k] as *HostBuffer)
+            (g_blocks as ptr[])[0..UPDATE_SLOTS][k] = null
+        }
         k = k + 1
     }
     if g_table == null { return }

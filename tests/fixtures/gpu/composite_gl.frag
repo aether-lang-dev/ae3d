@@ -38,7 +38,9 @@ HazePoint ae3d_shaders_composite_haze_screen(mat4 view_projection, vec3 p) {
 }
 
 float ae3d_shaders_composite_haze_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    vec3 a = fract(vec3(p.x, p.y, p.x) * 0.1031);
+    vec3 b = a + vec3(dot(a, a.yzx + vec3(33.33)));
+    return fract((b.x + b.y) * b.z);
 }
 
 float ae3d_shaders_composite_haze_noise(vec2 p) {
