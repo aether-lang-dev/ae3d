@@ -2638,11 +2638,37 @@ topcoat.share(m, 1, 0.4)                             // all over, no texel writt
 - The mask lies over the model's second UV set, or its first where it has
   none, and holds a skinned model's skin, not the place it is in. Instances
   share one mask; `share_instance` gives each its own share of surface 1.
-- A frame's writes are sent once, however many. `enable_in(m, page)` keeps
-  many models' masks in one texture (`core.damage_atlas_new`).
+- A frame's writes are sent once, however many, and only the texels they
+  span. `enable_in(m, page)` keeps many models' masks in one texture
+  (`core.damage_atlas_new`).
 - A model has one mask, this or its damage, and its material may not be a
   ground's (`enable` is then false). OpenGL draws it bare, and a scene file
   does not keep it.
+
+![A muddy tyre, a worn one and a new one before a car with mud up its side](images/topcoat.png)
+
+What it costs, the opaque pass in ms (the least of three runs of 350
+frames; runs differ by up to 0.25 at 2560x1440, by less than 0.1 at
+1920x1080):
+
+| RTX 4070 Ti | 1920x1080 | 2560x1440 |
+|---|---|---|
+| a wall over the whole picture, bare | 0.67 | 1.16 |
+| with a mask and nothing on it | 0.69 | 1.20 |
+| half under one surface | 0.89 | 1.54 |
+| the same picture as a ground of two layers | 0.75 | 1.29 |
+| 24 cars, 168 parts, bare | 0.88 | 1.44 |
+| a mask each, nothing on them | 0.91 | 1.48 |
+| all muddy | 0.94 | 1.53 |
+| 1000 instanced tyres, bare | 3.10 | 4.03 |
+| each with its own share of a surface | 3.98 | 5.12 |
+
+A coated pixel reads the mask, the surface's two pictures and the base's
+heights on top of what the model reads itself, which a ground's does not. A
+part with a mask is drawn on its own, about 2 us of the CPU each (0.35 to
+0.67 ms for the 168), and a stroke costs about 15 ns a texel it covers. A
+model without a mask pays one test of a number in the shader: a scene of the
+race track example is 0.496 ms before and 0.504 with it.
 
 `tests/test_topcoat.ae` covers all of it: a mask of nothing is the model
 without one to the byte, and a stroke changes only the pixels its texels

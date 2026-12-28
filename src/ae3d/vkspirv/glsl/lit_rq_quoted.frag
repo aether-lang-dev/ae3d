@@ -303,15 +303,6 @@ struct Hex {
     vec3 weights;
 };
 
-struct TriGrad {
-    vec2 xdx;
-    vec2 xdy;
-    vec2 ydx;
-    vec2 ydy;
-    vec2 zdx;
-    vec2 zdy;
-};
-
 struct Ground {
     vec4 colour;
     vec3 normal;
@@ -319,6 +310,15 @@ struct Ground {
     float variance;
     float height;
     vec4 shares;
+};
+
+struct TriGrad {
+    vec2 xdx;
+    vec2 xdy;
+    vec2 ydx;
+    vec2 ydy;
+    vec2 zdx;
+    vec2 zdy;
 };
 
 struct HexColour {
@@ -945,11 +945,7 @@ float ae3d_shaders_lit_toksvig(float len, float strength) {
     return min((1.0 - l) / l * strength * strength, 1.0);
 }
 
-Ground ae3d_shaders_lit_ground(vec4 splat, int mode, vec3 n, float strength, vec2 uv, vec4 rough) {
-    vec2 dx = dFdx(fragTexCoord);
-    vec2 dy = dFdy(fragTexCoord);
-    Tri tri = ae3d_shaders_lit_tri_setup(n, FragPos, 1.0);
-    TriGrad tg = TriGrad(dFdx(tri.x), dFdy(tri.x), dFdx(tri.y), dFdy(tri.y), dFdx(tri.z), dFdy(tri.z));
+Ground ae3d_shaders_lit_ground_at(vec4 splat, int mode, vec3 n, float strength, vec2 uv, vec2 dx, vec2 dy, Tri tri, TriGrad tg, vec4 rough) {
     vec4 s = mode == 2 ? vec4(vec3(1.0 / material.layer_scale.x, 1.0 / material.layer_scale.y, 1.0 / material.layer_scale.z), 1.0 / material.layer_scale.w) : material.layer_scale;
     float total = splat.x + splat.y + splat.z + splat.w;
     vec4 w0 = total > 0.0001 ? splat / total : vec4(vec3(1.0, 0.0, 0.0), 0.0);
@@ -985,6 +981,14 @@ Ground ae3d_shaders_lit_ground(vec4 splat, int mode, vec3 n, float strength, vec
     }
     vec4 colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w;
     return Ground(vec4(colour.rgb, 1.0), nt.xyz, rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w, ae3d_shaders_lit_toksvig(nt.w, strength), colour.w, w);
+}
+
+Ground ae3d_shaders_lit_ground(int mode, vec3 n, float strength, vec2 uv) {
+    vec2 dx = dFdx(fragTexCoord);
+    vec2 dy = dFdy(fragTexCoord);
+    Tri tri = ae3d_shaders_lit_tri_setup(n, FragPos, 1.0);
+    TriGrad tg = TriGrad(dFdx(tri.x), dFdy(tri.x), dFdx(tri.y), dFdy(tri.y), dFdx(tri.z), dFdy(tri.z));
+    return ae3d_shaders_lit_ground_at(Splat, mode, n, strength, uv, dx, dy, tri, tg, material.layer_roughness);
 }
 
 vec4 ae3d_shaders_lit_tri_texture(sampler2D tex, Tri tri) {
@@ -1123,11 +1127,19 @@ MappedNormal ae3d_shaders_lit_mapped_normal(vec3 normal, vec3 position, vec2 uv,
 }
 
 Laid ae3d_shaders_lit_topcoat(vec3 some, int mode, vec3 n, float strength, vec2 uv, vec2 dx, vec2 dy) {
-    Ground g = ae3d_shaders_lit_ground(vec4(vec3(0.0, some.x, some.y), some.z), mode, n, strength, uv, damage.colours[2]);
     Frame fr = ae3d_shaders_lit_cotangent_frame(n, FragPos, fragTexCoord);
-    vec3 facing = mode == 2 ? normalize(g.normal) : normalize((mat3(fr.tangent, fr.bitangent, fr.normal) * g.normal));
+    Tri tri = ae3d_shaders_lit_tri_setup(n, FragPos, 1.0);
+    TriGrad tg = TriGrad(dFdx(tri.x), dFdy(tri.x), dFdx(tri.y), dFdy(tri.y), dFdx(tri.z), dFdy(tri.z));
     float total = min(some.x + some.y + some.z, 1.0);
-    float under = textureGrad(layer_maps, vec3((uv * material.layer_scale.x), 0.0), (dx * material.layer_scale.x), (dy * material.layer_scale.x)).w;
+    if (total <= 0.0) {
+        return Laid(0.0, vec3(0.0), n, 1.0, 0.0, 0.0);
+    }
+    Ground g = ae3d_shaders_lit_ground_at(vec4(vec3(0.0, some.x, some.y), some.z), mode, n, strength, uv, dx, dy, tri, tg, damage.colours[2]);
+    vec3 facing = mode == 2 ? normalize(g.normal) : normalize((mat3(fr.tangent, fr.bitangent, fr.normal) * g.normal));
+    float under = 0.0;
+    if (total < 1.0) {
+        under = textureGrad(layer_maps, vec3((uv * material.layer_scale.x), 0.0), (dx * material.layer_scale.x), (dy * material.layer_scale.x)).w;
+    }
     vec4 taken = ae3d_shaders_lit_layer_share(vec4(vec3(1.0 - total, total, 0.0), 0.0), vec4(vec3(under, g.height, 0.0), 0.0));
     return Laid(taken.y, g.colour.rgb, facing, g.rough, damage.colours[1].y * g.shares.y + damage.colours[1].z * g.shares.z + damage.colours[1].w * g.shares.w, g.variance);
 }
@@ -2295,7 +2307,7 @@ void main() {
     Ground gr = Ground(vec4(1.0), vec3(0.0, 0.0, 1.0), 1.0, 0.0, 1.0, vec4(0.0));
     if (material.layers > 0) {
         int ground_mode = material.triplanar > 0.0 ? 2 : (material.tile_breakup > 0.0 ? 1 : 0);
-        gr = ae3d_shaders_lit_ground(Splat, ground_mode, normalize(Normal), world.normal_strength * material.normal_strength, uv, material.layer_roughness);
+        gr = ae3d_shaders_lit_ground(ground_mode, normalize(Normal), world.normal_strength * material.normal_strength, uv);
         tex_colour = gr.colour;
     } else if (material.triplanar > 0.0) {
         tri = ae3d_shaders_lit_tri_setup(normalize(Normal), FragPos, material.triplanar);
