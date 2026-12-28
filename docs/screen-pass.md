@@ -199,6 +199,12 @@ of: the shader draws into a picture of floats, and the red of each pixel is
 read back as an `f32`, a row at a time from `uv`'s y 0. It waits for the GPU.
 Kernels on Vulkan are [compute.md](compute.md).
 
+A toolkit can lose its context and make another: GTK does when the widget is
+realized again. Then call `pass_lost(p)` on every pass that has drawn in the
+old one, those only `pass_run` uses as well, and the next draw makes all of it
+again. The pass keeps a copy of each list it has sent, so a list may be freed
+once it is drawn, and is not needed again here.
+
 A list the shader reads is a `Floats` or `Vec4s` it captures, read with
 `floats_at_i` or `vec4s_at_i` and replaced with `pass_set_floats` or
 `pass_set_vec4s`; an index past its end is undefined. A shader that samples a
