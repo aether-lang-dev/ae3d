@@ -476,7 +476,7 @@ frames.
 
 | Host section | Interval |
 |---|---|
-| `vulkan: fence wait` | Waiting for a frame slot or for a read of a submitted frame |
+| `vulkan: fence wait` | Waiting for a frame slot or for a read of a submitted frame. Once a frame of the window's, however many views are drawn before it, up to two: a view waits for what the window's frame would have |
 | `vulkan: acquire` | Obtaining a swapchain image |
 | `vulkan: record` | From resetting the command buffer through finishing its recording |
 | `vulkan: submit` | Submitting commands to the graphics queue |

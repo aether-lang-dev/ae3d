@@ -3709,6 +3709,33 @@ cost to what it shows:
 - **Its time is its own.** With the profiler on, a view's GPU stages are
   timed in sections of their own, `gpu view: <stage>`, beside the window's
   `gpu: <stage>`, so a mirror's cost reads apart from the frame's.
+- **It does not make the window wait** (#1746). A view drawn from an update is
+  a frame of its own on Vulkan, in one of two frame slots the views keep to
+  themselves (`vkframe.FRAMES`, the window's `WINDOW_FRAMES` first). It waits
+  for the window's frame before last, which the window's next frame would have
+  waited for, so the two wait on the device once and the processor stays a
+  frame ahead of it. Before, the window and the views took the same two slots
+  turn about, and a frame with a view waited for the window's last frame to
+  finish before it was recorded. What a frame leaves for the next is let go
+  of, or written again, by the last frame known to be done
+  (`vkframe.frame_done`, `vkhost.settle`), not by counting two frames back.
+  With some hundreds of models before the window's camera (400, and 700 at
+  3840x2160) and a small view that hides them (RTX 4070 Ti, FIFO at 144 Hz),
+  a frame took:
+
+  | | waits a frame | 1920x1080, ms | 2560x1440, ms | 3840x2160, ms |
+  |---|---|---|---|---|
+  | no view | 1 | 7.0 | 7.0 | 7.0 |
+  | a view every frame, before | 2 | 9.8 | 10.6 | 9.8 |
+  | a view every frame | 1 | 8.1 | 7.4 | 7.3 |
+
+  Two rounds at 1920x1080 and one at the others, on a machine with other work;
+  the two rounds were up to 0.5 apart. Where the device is the slower of the
+  two, a frame gains nothing. A view's slot holds 512 draws' uniforms in place
+  of the window's 4096, and what a crowd, a skinned figure's rays or a grass
+  field keeps a slot is made the first time a view is drawn. `tests/test_view`
+  counts the waits, and draws five views in a frame with a ball put elsewhere
+  for each.
 - **Its rays carry no probe records** (#1653). Only the window's frame
   traces the probes, so a view's frame builds its ray structure without
   them (`vkrays.set_frame_probes`). Before, a view wrote a probe record for
