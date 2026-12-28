@@ -43,6 +43,7 @@ import ae3d.vkddgi
 import ae3d.vkcrowd
 import ae3d.vkgrass
 import ae3d.vkfog
+import ae3d.vkover
 import ae3d.vkclusterlod
 import ae3d.vkpipes
 import ae3d.vkframe
@@ -72,7 +73,7 @@ exports (
     renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_set_clear_color,
     renderer_report_map_casters, skin_traced,
     renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, fragment_sample, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
-    renderer_set_normal_strength, renderer_set_anisotropy, renderer_set_ground_bounce, renderer_set_haze, renderer_set_occlusion_strength, renderer_set_capture_channel, renderer_set_wetness, renderer_set_frame_exposure, renderer_set_meter, renderer_meter, renderer_set_metering, renderer_material_texture_size,
+    renderer_set_normal_strength, renderer_set_anisotropy, renderer_set_ground_bounce, renderer_set_haze, HOT_SOURCES, renderer_set_hot_source, renderer_set_hot_ground, renderer_set_lens, renderer_set_occlusion_strength, renderer_set_capture_channel, renderer_set_wetness, renderer_set_frame_exposure, renderer_set_meter, renderer_meter, renderer_set_metering, renderer_material_texture_size,
     renderer_grade_new, renderer_set_tone_mapper, renderer_set_grade, renderer_load_texture, renderer_release_texture, renderer_texture_held, renderer_texture_laid, renderer_resolve_texture, renderer_texture_count, renderer_sample_count, renderer_set_post,
     renderer_set_bloom_intensity, renderer_bloom_intensity, renderer_sky_irradiance,
     renderer_set_shadows, renderer_shadows, renderer_set_ssr, renderer_ssr, renderer_set_ssr_params, renderer_set_ssr_roughness, renderer_ssr_road_height, renderer_ssr_strength, renderer_ssr_roughness, renderer_set_taa, renderer_taa, renderer_set_taa_sharpness, renderer_taa_sharpness, renderer_set_upscaler, renderer_upscaler, renderer_set_screen_pass, renderer_set_screen_pass_rect, renderer_set_screen_pass_stage, renderer_screen_draw, renderer_clear_screen_draws, renderer_canvas_new, renderer_canvas_free, renderer_canvas_begin, renderer_canvas_draw, renderer_canvas_show, renderer_mesh_new, renderer_mesh_free, renderer_mesh_keep, renderer_texture_new, renderer_texture_free, renderer_texture_update, renderer_upscale_targets, renderer_upscale_sharpness, renderer_set_dof, renderer_dof, renderer_set_motion_blur, renderer_motion_blur, renderer_set_environment, renderer_environment_sun, renderer_set_environment_look, renderer_set_environment_backdrop, renderer_environment, request_dlss, dlss_available, dlss_offered, renderer_set_dlss, renderer_dlss, renderer_render_scale, set_samples, renderer_ray_query, renderer_set_ray_shadows, renderer_ray_shadows, renderer_set_gi, renderer_gi, renderer_set_clusters, renderer_clusters, renderer_cut_census, renderer_set_gi_probes, renderer_set_gi_update_interval, renderer_indirect_irradiance, renderer_gi_census, renderer_set_sun_size, renderer_sun_size, renderer_sun_rays, renderer_set_ray_reflections, renderer_set_ray_occlusion, renderer_ray_occlusion, renderer_set_lamp_size, renderer_set_ray_lamp_limit, renderer_set_ray_budget, renderer_ray_budget, renderer_ray_figures, renderer_ray_reach, renderer_set_ray_skinned, renderer_set_refit_target, renderer_refit_ms, renderer_refit_budget, renderer_ray_skinned, renderer_ray_records, renderer_map_drawn, renderer_add_light, renderer_remove_light,
@@ -330,6 +331,8 @@ struct VKRenderer {
     ground_albedo: Vec3            // the ground a surface turned down sees, lit (#740); 0 for the capture's
     haze: ptr                      // f32[32]: four columns of hot air, then their shapes (#738)
     haze_count: int
+    over_heading: float            // the window's camera's heading, unwound (over_look)
+    over_blown: float              // how far the wind has carried the hot air's ripple, radians
     sky_overcast_color: Vec3
     defaults: ptr
     loaded_names: ptr
@@ -4306,6 +4309,69 @@ renderer_set_haze(r: *VKRenderer, slot: int, base: Vec3, radius: float, height: 
     }
 }
 
+// Hot air in `slot` (0 to HOT_SOURCES - 1) along any axis (#1897): from
+// `foot` to `top`, `radius` across where it leaves, rippling what is behind
+// it by `strength` (0 clears it), its ripple risen to `phase`. The window's
+// hot-air pass draws them all; the first four, upright, are also the
+// composite's columns, which a view with no such pass draws.
+const HOT_SOURCES = 32
+renderer_set_hot_source(r: *VKRenderer, slot: int, foot: Vec3, top: Vec3, radius: float, strength: float, phase: float) {
+    if r == null || slot < 0 || slot >= HOT_SOURCES { return }
+    axis = core.v3_sub(top, foot)
+    vkover.set_source(slot, foot.x, foot.y, foot.z, radius, axis.x, axis.y, axis.z, strength, phase)
+    if slot >= 4 { return }
+    shown = strength
+    if axis.y <= core.v3_len(axis) * 0.7 { shown = 0.0 }
+    renderer_set_haze(r, slot, foot, radius, axis.y, shown, phase)
+}
+
+// The hot air over the ground and the mirage on it, as vkover takes them.
+renderer_set_hot_ground(r: *VKRenderer, ground: float, height: float, wander: float, start: float, mirage: float) {
+    vkover.set_layer(ground, height, wander, start)
+    vkover.set_mirage(mirage)
+}
+
+// The lens the window is seen through (#1896), null to take it off: a
+// LensDrops and its marks' RGBA bytes, the caller's until then.
+renderer_set_lens(r: *VKRenderer, drops: @keep ptr, marks: @keep ptr, width: int, height: int, changed: bool, large: float, small: float, blur: float, dust: Vec3) {
+    vkover.set_lens(drops, marks, width, height, changed, large, small, blur, dust.x, dust.y, dust.z)
+}
+
+// How the window's camera looks this frame, for the hot air and the lens:
+// its angles, so the ripple stays with the world as it turns; how far the
+// wind has carried the ripple across it; and where the sun is.
+over_look(r: *VKRenderer, light: *Light, cam: *Camera, seconds: float) {
+    if !vkover.air_on() && !vkover.lens_on() { return }
+    heading = core.atan2_of(cam.front.x, 0.0 - cam.front.z)
+    // Unwound, so turning past the back does not jump the ripple.
+    turned = heading - r.over_heading
+    turned = turned - core.floor_of(turned / 6.283185307179586 + 0.5) * 6.283185307179586
+    r.over_heading = r.over_heading + turned
+    level = sqrt(cam.front.x * cam.front.x + cam.front.z * cam.front.z)
+    // The wind across the view carries the cells at the middle of a hundred
+    // metres of air.
+    across = (core.wind_direction_x() * cam.right.x + core.wind_direction_z() * cam.right.z) * core.wind_strength()
+    r.over_blown = r.over_blown + across * seconds / 50.0
+    sun = key_light(r, light)
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0 - 1.0
+    red = 0.0
+    green = 0.0
+    blue = 0.0
+    if sun != null && sun.mode == core.MODE_DIRECTIONAL && sun.direction.y > 0.0 {
+        sx = core.v3_dot(sun.direction, cam.right)
+        sy = core.v3_dot(sun.direction, cam.up)
+        sz = core.v3_dot(sun.direction, cam.front)
+        tint = core.kelvin_rgb(sun.temperature)
+        red = sun.color.x * tint.x * sun.intensity
+        green = sun.color.y * tint.y * sun.intensity
+        blue = sun.color.z * tint.z * sun.intensity
+    }
+    vkover.set_look(1.0 / cam.projection.m0, 1.0 / cam.projection.m5, r.over_heading, core.atan2_of(cam.front.y, level),
+                    r.over_blown, r.scene_time, sx, sy, sz, red, green, blue)
+}
+
 // The ground the scene stands on (#740): its albedo, so a surface turned
 // down is lit by it lit by the sky and the sun; 0 for the sky's capture
 // alone, as before. The capture is drawn again.
@@ -6823,6 +6889,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     g_frame_seconds = r.scene_time - r.last_scene_time
     if g_frame_seconds < 0.0 || g_frame_seconds > 0.25 { g_frame_seconds = 0.0 }
     r.last_scene_time = r.scene_time
+    if !r.viewing && !r.probing { over_look(r, active_light, cam, g_frame_seconds) }
 
     unjittered = core.camera_view_projection(cam)
     view_projection = frame_view_projection(r, cam)
@@ -6852,7 +6919,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     }
     depth_ready = vkframe.scene_depth_ready() && (ssr_on || ssao_on || taa_on || vkframe.dof() || vkframe.motion_blur() ||
                                               wants_scene_depth(r) ||
-                                              vkframe.program_reads_depth() || vkfog.enabled())
+                                              vkframe.program_reads_depth() || vkfog.enabled() || vkframe.over_wanted())
     while i < programs {
         vkdesc.set_program(i)
         vkdesc.set_clip_mat4(vkscene.OFF_VIEWPROJECTION, &view_projection, true)
@@ -8006,6 +8073,7 @@ renderer_cleanup(r: *VKRenderer) {
     vkcrowd.stop()
     vkgrass.stop()
     vkfog.stop()
+    vkover.reset()
     vkclusterlod.stop()
     vkmorph.stop()
     vkrays.stop()
