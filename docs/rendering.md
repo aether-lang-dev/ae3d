@@ -1721,6 +1721,93 @@ is for the fog pass alone.
 `AE3D_VFOG=n` turns it on in any program at n thousandths a metre, which is
 handy for looking at a scene in fog without changing its code.
 
+### Hot air (#1897, Vulkan)
+
+Heat bends light, so what is seen through hot air swims. Three things make it,
+together or alone, in one pass (`ae3d.shaders.hotair`) that only runs while one
+of them is on:
+
+```aether
+engine.set_hot_ground(e, 0.0, 0.5, 0.35)   // ground level, how deep the heat is, how strong
+engine.set_mirage(e, 30.0)                 // the ground 30 degrees over the air
+slot = engine.haze_slot(e)                 // an exhaust, a vent, a fire
+engine.set_hot_source(e, slot, foot, top, 0.12, 1.0, clock)
+```
+
+- **Over hot ground.** The heat is whole at the ground and falls by e every
+  `height` metres. What is behind wanders by the square root of the length of it
+  the eye looks through, so the ground ahead is still and a road's far end
+  swims. `ripple` is how far a hundred metres of it makes things wander, in
+  thousandths of a radian: 0.1 is what a strong day's air measures, which a long
+  lens shows and a wide one does not; 0.3 to 1 is a film's. Nothing seen through
+  less than `start` metres (20) moves at all. The ripple belongs to the
+  directions it is seen in, not to the screen, so it stays put as the camera
+  turns, and it rises and goes with the wind.
+- **The mirage.** Under `sqrt(2 (n - 1) dT / T)` of grazing, 7 thousandths of a
+  radian at 30 degrees, the hot layer bends a ray back up: the far road shows
+  the sky and what stands beyond it upside down, as if wet. It mirrors the
+  frame, so what is off the frame is not in it.
+- **Sources.** A cylinder from `foot` to `top` in any direction, wider as it
+  goes, up to `engine.HAZE_SLOTS` (32) of them. A particle emitter's
+  `set_haze` is one.
+
+Nothing nearer than the hot air moves, to the bit: the pass takes the depth
+behind each pixel and also what the bent ray would show. It is of the window's
+frame; a view keeps the first four sources as upright columns. The ground is
+level: over a road that climbs, set its height where the camera looks.
+`tests/test_hot_air.ae` holds each of these.
+
+![A straight road through a long lens at 30 degrees over the air](images/hot-road.png)
+
+| added to the frame, ms on an RTX 4070 Ti | 1920x1080 | 2560x1440 |
+|---|---|---|
+| hot ground and its mirage | 0.09 | 0.08 |
+| 8 sources | 0.08 | 0.09 |
+| hot ground, its mirage and 32 sources | 0.19 | 0.18 |
+
+### A lens before the eye (#1896, Vulkan)
+
+`ae3d.lens` is a surface right before the camera with water and dirt on it: a
+helmet's visor, a windscreen, a camera's glass.
+
+```aether
+import ae3d.lens
+
+l = lens.visor(e)                 // or lens.windscreen(e), lens.new(e, metres_across)
+lens.set_rain(l, 10.0)            // millimetres an hour; 200 behind another car's wheels
+lens.set_dust(l, 0.02)            // dirt a kilometre
+lens.splash(l, 0.5, 0.6, 0.02, 40, 0.002)    // a puddle: about there, 40 drops
+lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, a fly
+lens.wipe(l, 0.0, 0.5, 1.0, 0.42, 0.7)       // a glove, a blade, across a band
+lens.clear(l)                     // a tear-off
+```
+
+**The water goes as water does.** Rain lands by Marshall and Palmer's count of
+drops for the air the pane sweeps, so a few fall on it at rest and it is
+sprayed at speed. A drop hangs until gravity, the wind over the pane or the
+pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
+radius on clean glass upright and still, a third of that at speed), then runs,
+leaves a wet line, takes in what it meets and washes the dirt under it. The
+wind is the camera's own speed against the world's; `set_air` states another.
+The 255 largest are held one by one and stepped on the CPU; the finest are
+laid by the shader from how wet the glass is there.
+
+**Each drop shows the scene small and upside down**, by the angle a cap of
+water bends a ray at each point of it, read from the frame made a quarter and a
+sixteenth its size so a drop does not sparkle. Its rim is dark where the
+light no longer gets through. `set_focus` is how far out of focus it is. Dirt
+hides the picture by its grain and, turned to a low sun, glares.
+
+It is on the window's camera alone, and fixed to it: a driver who turns his
+head turns the visor, but a windscreen would stay with the car. A clean lens
+is not drawn; one in rain adds 0.04 ms at 1920x1080 and 0.05 at 2560x1440 on an
+RTX 4070 Ti, one thick with dirt against the sun 0.10 and 0.07.
+`tests/test_lens.ae` holds the numbers; `AE3D_CAR=formula AE3D_HELMET=1
+AE3D_RAIN=10 ./build/race_track` is one to look through.
+
+![Rain on a visor at 114 km/h](images/visor-rain.png)
+![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
+
 ### Tone mapping
 
 The default ACES fit maps each channel independently. To compare bright
@@ -2234,7 +2321,9 @@ square frames, dense as it is born, soft all round, thinned to nothing by the
 last), and a soft, blended surface is lit as a cloud: the same with the sun
 behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
 along the way the emitter went in it, so smoke off a car at 60 m/s is a trail,
-not a bead a metre (CPU emitters only). `set_area(em, radius)` births
+not a bead a metre (CPU emitters only). It holds however the emitter is moved:
+placed once a frame, from where its object is drawn, the frame's fixed steps
+share its way out between them. `set_area(em, radius)` births
 particles over a disc (a fire across its logs), `set_stretch(em, seconds)`
 draws them along their flight as it shows on screen (sparks), `set_glow(em,
 brightness)` makes them glow, and `set_light(em, kelvin, power, range,
@@ -2245,8 +2334,9 @@ metres)` fades blended particles out near what the scene drew behind them,
 from the scene's depth, by the gap along the view or three times the gap
 straight out from the surface behind, whichever is less, so a low camera sees no
 line where a puff meets the road (fire's and smoke's are soft by default). `set_haze(em, radius, height, strength)` keeps a column of hot air over
-the emitter that the composite ripples the frame through (four a scene);
-it ripples whatever the column covers on the screen, nearer things too.
+the emitter that ripples what stands behind it (thirty-two a scene on Vulkan,
+[Hot air](#hot-air-1897-vulkan); four on OpenGL, which ripples whatever the
+column covers on the screen, nearer things too).
 `set_heat(em, kelvin)` glows sparks the same way without the flame's
 flipbook: each a black body at its colour's red share of `kelvin`, so a
 spark rises yellow-white and dies a dull red as it fades. And a mesh can
