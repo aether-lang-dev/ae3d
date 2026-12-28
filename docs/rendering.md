@@ -4019,9 +4019,10 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   model's. Its materials are drawn in the opaque pass: a cutout is kept, a
   blend is not. Its own transform plays no part: it is drawn through the
   copies' matrices.
-- Levels need a clustered stream: still, opaque, not a crowd or points, of
-  32 copies or more. A stream that is moving is drawn whole at full detail
-  until it is still again.
+- Levels need a clustered stream: still, opaque, not a crowd or points. A
+  model with levels is clustered from one copy on, in four cells at the least,
+  where one without is left whole under 32 copies. A stream that is moving is
+  drawn whole at full detail until it is still again.
 - Both renderers, every pass above. OpenGL 4.1 has no first instance, so a
   level's runs point its vertex array's copy attributes at each run's first
   place, as the culling's do.
