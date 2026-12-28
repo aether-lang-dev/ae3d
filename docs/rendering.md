@@ -2054,7 +2054,8 @@ or a rain that hardens moves a point by no more than the step it blows. With a
 `sway` above 0 each also sways to the sides in its own time, as a flake does.
 
 `model_set_instances_shown` draws the first so many of the stream and leaves it
-as it is, so a rain that gathers sends nothing either. The bounds are the
+as it is, so a rain that gathers sends nothing either; it is a point stream's
+alone, and copies of a mesh are all drawn. The bounds are the
 box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
 shader's own sum on the processor, for a program that asks; `model_clear_drift`
 leaves the points where the stream says.
