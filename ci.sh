@@ -230,7 +230,7 @@ GPU_SUITES="test_gpu_fxaa test_frame_limits test_frame_cap test_shadow_resolutio
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_glpass test_vkpass test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -884,6 +884,16 @@ if [ "$(uname -s)" = "Darwin" ]; then
     else
         fail "native/platform/metal_surface.m"
         sed 's/^/        /' /tmp/ae3d_cc.log | head -20
+    fi
+fi
+
+# A program that draws in a toolkit's window, or in none, links no GLFW.
+if in_tier suites && first_shard; then
+    if ./scripts/check_alone.sh >/tmp/ae3d_alone.log 2>&1; then
+        pass "ae3d.glpass, ae3d.vkpass and ae3d.mtlpass link without GLFW"
+    else
+        fail "ae3d.glpass, ae3d.vkpass and ae3d.mtlpass link without GLFW"
+        sed 's/^/        /' /tmp/ae3d_alone.log | tail -20
     fi
 fi
 
@@ -1738,6 +1748,46 @@ else
         roundtrip_backend=opengl
         [ "$CI_GL" = report ] && roundtrip_backend=vulkan
         check_editor_run "$roundtrip_backend" roundtrip
+
+        # A quoted shader in a gpuview with nothing else of the engine
+        # (ae3d.glpass), its frames held to the same functions run here. It
+        # is OpenGL's, and reports with it. GTK draws nothing in a window that
+        # is never shown, so only macOS's is headless.
+        view_headless=0
+        [ "$(uname -s)" = Darwin ] && view_headless=1
+        [ "$CI_GL" = report ] && reporting=1
+        if ! ./editor/build_editor.sh examples/ui/shader_view.ae shader_view >/tmp/ae3d_view.log 2>&1 ||
+            grep -qE "warning|^error" /tmp/ae3d_view.log; then
+            fail "shader_view (build)"
+            sed 's/^/        /' /tmp/ae3d_view.log | head -20
+        elif ! AETHER_UI_HEADLESS=$view_headless AE3D_SHADER_VIEW_CHECK=1 timeout 120 ./build/shader_view >/tmp/ae3d_view.log 2>&1; then
+            fail "shader_view"
+            sed 's/^/        /' /tmp/ae3d_view.log | tail -20
+        elif grep -q SKIP /tmp/ae3d_view.log; then
+            skip "shader_view" "aether-ui has no OpenGL view here"
+        else
+            pass "shader_view"
+        fi
+        reporting=0
+
+        # The same on Vulkan (ae3d.vkpass), into the toolkit's own panel or,
+        # where it has none (GTK), a picture on a canvas; and on a Mac on Metal
+        # (ae3d.mtlpass).
+        for view in shader_view_vulkan shader_view_metal; do
+            if [ "$view" = shader_view_metal ] && [ "$(uname -s)" != "Darwin" ]; then continue; fi
+            if ! ./editor/build_editor.sh examples/ui/$view.ae $view >/tmp/ae3d_$view.log 2>&1 ||
+                grep -v aether_vulkan.c /tmp/ae3d_$view.log | grep -qE "warning:|^error"; then
+                fail "$view (build)"
+                sed 's/^/        /' /tmp/ae3d_$view.log | head -20
+            elif ! AETHER_UI_HEADLESS=$view_headless AE3D_SHADER_VIEW_CHECK=1 timeout 120 ./build/$view >/tmp/ae3d_$view.log 2>&1; then
+                fail "$view"
+                sed 's/^/        /' /tmp/ae3d_$view.log | tail -20
+            elif grep -q SKIP /tmp/ae3d_$view.log; then
+                skip "$view" "$(sed -n 's/.*SKIP //p' /tmp/ae3d_$view.log | head -1)"
+            else
+                pass "$view"
+            fi
+        done
 
         # A name the editor shares with the toolkit it imports is bound
         # differently inside the ui.window block than outside it, silently, and

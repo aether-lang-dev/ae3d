@@ -78,7 +78,6 @@ PIC="$(ae3d_native_pic_flag)"
 OS="$(uname -s)"
 case "$OS" in
     Darwin)
-        UI_SOURCES="$UI_ROOT/backend/aether_ui_macos.m $UI_ROOT/backend/aether_ui_test_server.c $UI_ROOT/backend/aether_ui_system_extras.c"
         UI_FLAGS="-fobjc-arc"
         PLATFORM_LIBS="-framework AppKit -framework Foundation -framework QuartzCore -framework CoreText -framework ImageIO -framework Cocoa -framework IOKit -framework CoreVideo -framework Metal -framework OpenGL"
         ;;
@@ -87,7 +86,6 @@ case "$OS" in
             echo "ae3d: GTK4 development libraries not found; aether-ui needs them on $OS" >&2
             exit 1
         fi
-        UI_SOURCES="$UI_ROOT/backend/aether_ui_gtk4.c $UI_ROOT/backend/aether_ui_sni.c $UI_ROOT/backend/aether_ui_test_server.c $UI_ROOT/backend/aether_ui_system_extras.c"
         # The toolkit's backend calls GTK 4.10's deprecated entry points
         # (gtk_css_provider_load_from_data, the message dialog), which are
         # the toolkit's to move off, not the editor's; ci.sh fails this
@@ -106,7 +104,6 @@ case "$OS" in
         # not a guess: MinGW does not honour #pragma comment(lib), so the win32
         # backend documents what it needs at the top of the file and every
         # caller has to name it.
-        UI_SOURCES="$UI_ROOT/backend/aether_ui_win32.c $UI_ROOT/backend/aether_ui_test_server.c $UI_ROOT/backend/aether_ui_system_extras.c"
         UI_FLAGS=""
         PLATFORM_LIBS="-luser32 -lgdi32 -lgdiplus -lmsimg32 -lcomctl32 -lcomdlg32 \
 -lshell32 -lole32 -loleaut32 -luuid -loleacc -ldwmapi -luxtheme \
@@ -117,6 +114,10 @@ case "$OS" in
         exit 1
         ;;
 esac
+# aether-ui's widget driver, which tools/drive_editor.ae presses the editor
+# through: the toolkit builds it in only when asked. It listens only when
+# AETHER_UI_TEST_PORT names a port.
+UI_FLAGS="$UI_FLAGS -DAETHER_UI_WITH_DRIVER"
 
 # The physics engine's one C file goes in as it does in build.sh: the
 # engine's job pool is aephysics's scheduler, so every ae3d program
@@ -161,7 +162,8 @@ aetherc "$SOURCE" "$GEN"
 aetherc_seconds=$((SECONDS - build_started))
 # C files a module compiles into the program with @source (contrib.vulkan's
 # loader, which ae3d.vkmeter's contrib.vulkan.vk calls through), as build.sh
-# links them: the engine's own are left to its library.
+# links them: the engine's own are left to its library. aether-ui's backend
+# is among them: its ui module names it (aether-ui fa1223f9).
 AETHER_SOURCES="$(ae3d_program_sources "$GEN" "$ROOT")"
 # The directories its headers are in, as build.sh reads them.
 PROGRAM_INCLUDES="$(ae3d_program_includes "$GEN")"
@@ -174,7 +176,7 @@ PROGRAM_OBJ_DIR="$OBJ_DIR/$NAME"
 mkdir -p "$PROGRAM_OBJ_DIR"
 PROGRAM_OBJECTS=""
 compile_started=$SECONDS
-for src in "$GEN" $UI_SOURCES $AETHER_SOURCES; do
+for src in "$GEN" $AETHER_SOURCES; do
     base="$(basename "$src")"
     obj="$PROGRAM_OBJ_DIR/${base%.*}.o"
     $LAUNCHER "$CC" -c $CFLAGS $FP_FLAGS $VULKAN_CFLAGS $UI_FLAGS $AETHER_COMPILE_FLAGS $PROGRAM_INCLUDES "$src" -o "$obj"
