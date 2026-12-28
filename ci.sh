@@ -590,7 +590,29 @@ suite_failure() {   # suite_failure <output>
     # Each FAIL line with the lines before it: a suite says what it measured,
     # and on which seed, just above the check that holds it (#1976).
     printf '%s\n' "$quiet" | grep -E -B 3 'FAIL' | sed 's/^/        /' | cut -c1-400 | head -40
-    printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+    # A crash says why just above its stack, and the stack alone is longer than
+    # the last lines: test_knockdowns' was printed from its fourth frame on.
+    if printf '%s\n' "$quiet" | grep -q 'native crash, signal'; then
+        crash_lines "$quiet"
+    else
+        printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+    fi
+}
+
+# A crashed program's last words: the lines before it, and its stack.
+crash_lines() {   # crash_lines <output>
+    printf '%s\n' "$1" | grep -B 6 -A 24 'native crash, signal' | cut -c1-200 | sed 's/^/        /' | head -40
+}
+
+# An abort inside an allocation is a heap damaged before it, by something else.
+# Run again under glibc's checking allocator, the program stops as the damaged
+# block is freed, and its stack names whose it is. Linux only, and only for a
+# program that has aborted.
+trace_heap() {   # trace_heap <status> <binary>
+    [ "$1" -eq 134 ] && [ "$(uname)" = Linux ] || return 0
+    heap_says="$(LD_PRELOAD=libc_malloc_debug.so.0 GLIBC_TUNABLES=glibc.malloc.check=3 bounded "$RUN_LIMIT" "$2" 2>&1)"
+    echo "        --- run again with every block checked as it is freed: status $? ---"
+    crash_lines "$heap_says"
 }
 
 # The lines a suite asks the log to keep, passing or failing: each one
@@ -1078,7 +1100,7 @@ run_suite() {   # run_suite <name> <backends>
     elif [ "$suite_status" -ne 0 ]; then
         fail "$1$(died_on "$suite_status")"
         suite_failure "$output"
-        [ "$reporting" = 1 ] || trace_crash "$suite_status" ./build/"$1"
+        [ "$reporting" = 1 ] || { trace_heap "$suite_status" ./build/"$1"; trace_crash "$suite_status" ./build/"$1"; }
     elif printf '%s' "$output" | grep -q "all checks passed"; then
         if [ -n "$trail" ] && [ -s "$trail.part" ] &&
            [[ "$output" != *"could not write the trail"* ]]; then
