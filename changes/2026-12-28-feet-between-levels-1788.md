@@ -10,7 +10,7 @@
 |---|---|---|
 | 840 turns asked back from twisted stances: joints over 15 rad/s | 21, the worst 24.6 | 5, the worst 19.6 |
 | Car plaza, layout 11, person 19 | 55.6 rad/s | 16.6 rad/s |
-| Car plaza, layout 183, person 6 | 77.0 and 72.6 rad/s | 8.0 rad/s in both |
+| Car plaza, layout 183, person 6 | 77.0 and 72.6 rad/s | 25.7 and 8.0 rad/s |
 
 - `ikrig.FEET_STATE_MOST` was 10 floats short of what `feet_state_write` writes; it is now 557. The animator's margin covered it, so nothing was overwritten.
 - `tests/test_turn_spot` holds two of the turns.
