@@ -1,5 +1,5 @@
-// ae3d.vkorder -- the Vulkan backend's pipelines ordered, made on the job
-// pool's threads and waited for where they are first needed (#1956).
+// ae3d.vkorder -- the Vulkan backend's graphics pipelines ordered, made on
+// the job pool's threads and waited for where they are first needed (#1956).
 //
 // A pipeline is compiled by the driver the first time a machine sees it, and
 // one of the scene's traced pixel shader's takes seconds of one core. Made
@@ -8,34 +8,35 @@
 //
 //     vkorder.begin()                      // from here a pipeline is ordered, not waited for
 //     ...                                  // the backend made: every maker below returns at once
-//     vkorder.settle(null, null)           // all of them made; refused() of them would not be
+//     refused = vkorder.settle(null, null) // all of them made, but those the device refused
 //
 // Outside begin and settle a pipeline is made where it is asked for, as it
 // always was, and the answer is the device's own.
 //
-// What the makers give back is the order, not the VkPipeline: `bind` and
+// What `graphics` gives back is the order, not the VkPipeline: `bind` and
 // `free_pipeline` take it, and wait for it if it is still being made. The
 // shader modules an order is made from are let go through `free_shader`,
 // which keeps them until nothing outstanding can be reading them.
 //
 // vkCreateGraphicsPipelines may be called from any number of threads on one
-// pipeline cache (the cache is synchronised by the device unless it is made
-// externally synchronised, which ae3d.vkdevice's is not).
+// pipeline cache: the device synchronises it unless it is made externally
+// synchronised, which ae3d.vkdevice's is not. The compute pipelines are
+// small and are made in turn (vkdevice.compute_pipelines).
 
 import contrib.vulkan.vk
 import ae3d.vkdevice
+import ae3d.profiler
 import ae3d.jobs
 import aephysics.native
 
 exports (
-    graphics, compute, now, bind, handle, free_pipeline, free_shader,
+    graphics, bind, handle, free_pipeline, free_shader,
     begin, settle, finish, ordering, ordered, made, refused, spent
 )
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memcpy(to: ptr, from: ptr, n: long) -> ptr
-extern memset(p: ptr, value: int, n: long) -> ptr
 
 // No job of the pool's has it: it waits for a slot of the lane, or is done.
 const WAITING = 0 - 3
@@ -49,7 +50,6 @@ struct Order {
     job: int            // ae3d.jobs' handle, or WAITING, or DONE
     result: int
     seconds: float      // of one thread, making it
-    compute: bool
 }
 
 var g_ordering = false
@@ -64,50 +64,36 @@ var g_made = 0
 var g_refused = 0
 var g_spent = 0.0
 
-// --- the makers -------------------------------------------------------------------------------------------------
+// --- the maker --------------------------------------------------------------------------------------------------
 
 // vkCreateGraphicsPipelines for the one pipeline `info`
-// (VkGraphicsPipelineCreateInfo) describes, on the engine's cache. The order
-// is written to `out`; VkResult as it is known now: SUCCESS for one still to
-// be made. `info` and all it points at are the caller's to free at once.
-graphics(info: ptr, out: ptr) -> int { return order(info, false, g_ordering, out) }
-
-// The same for one compute pipeline (VkComputePipelineCreateInfo).
-compute(info: ptr, out: ptr) -> int { return order(info, true, g_ordering, out) }
-
-// A graphics pipeline made here and now, whatever is being ordered: the
-// overlay's, which draws the loading screen while the rest are made.
-now(info: ptr, out: ptr) -> int { return order(info, false, false, out) }
-
-fn order(info: ptr, is_compute: bool, later: bool, out: ptr) -> int {
+// (VkGraphicsPipelineCreateInfo) describes, on the engine's cache. Null when
+// the device is known to refuse it: one still to be made is not known yet.
+// `info` and all it points at are the caller's to free at once.
+graphics(info: ptr) -> ptr {
     o = calloc(1, sizeof(Order)) as *Order
     o.device = vkdevice.device()
-    o.cache = vkdevice.pipeline_cache()
-    o.compute = is_compute
-    (out as ptr[])[0..1][0] = null
-    if !later {
-        o.info = info
-        make_one(o as ptr)
-        o.info = null
+    if !g_ordering {
+        cell = calloc(1, 8)
+        o.result = vkdevice.graphics_pipelines(o.device, 1, info, null, cell)
         o.job = DONE
-        vkdevice.pipeline_made(o.seconds)
-        if o.result != vk.SUCCESS || o.pipeline == null {
-            r = o.result
+        if o.result == vk.SUCCESS { o.pipeline = (cell as ptr[])[0..1][0] }
+        free(cell)
+        if o.pipeline == null {
             free(o as ptr)
-            return r
+            return null
         }
-        (out as ptr[])[0..1][0] = o as ptr
-        return vk.SUCCESS
+        return o as ptr
     }
-    if is_compute { o.info = compute_copy(info) } else { o.info = graphics_copy(info) }
+    o.cache = vkdevice.pipeline_cache()
+    o.info = graphics_copy(info)
     o.job = WAITING
     if g_out == g_room { g_orders, g_room = grown(g_orders, g_room) }
     (g_orders as ptr[])[0..g_room][g_out] = o as ptr
     g_out = g_out + 1
     g_ordered = g_ordered + 1
     hand_out()
-    (out as ptr[])[0..1][0] = o as ptr
-    return vk.SUCCESS
+    return o as ptr
 }
 
 // One order made: the pool's body, on whichever thread takes it.
@@ -115,11 +101,7 @@ make_one(context: ptr) {
     o = context as *Order
     from = vkdevice.seconds()
     cell = calloc(1, 8)
-    if o.compute {
-        o.result = vk.vkCreateComputePipelines(o.device, o.cache, 1, o.info, null, cell)
-    } else {
-        o.result = vk.vkCreateGraphicsPipelines(o.device, o.cache, 1, o.info, null, cell)
-    }
+    o.result = vk.vkCreateGraphicsPipelines(o.device, o.cache, 1, o.info, null, cell)
     if o.result == vk.SUCCESS { o.pipeline = (cell as ptr[])[0..1][0] }
     free(cell)
     o.seconds = vkdevice.seconds() - from
@@ -150,10 +132,12 @@ spent() -> float { return g_spent }
 
 // Every order made, `tick(context)` called again and again meanwhile (null
 // for none: the thread yields), and pipelines made where they are asked for
-// from here on. How many were refused.
+// from here on. How many were refused: `handle` gives null for those.
 settle(tick: ptr, context: @keep ptr) -> int {
     g_ordering = false
+    if g_out == 0 { return g_refused }
     from = vkdevice.seconds()
+    began = profiler.now()
     while g_out > 0 {
         look()
         if g_out > 0 {
@@ -165,11 +149,12 @@ settle(tick: ptr, context: @keep ptr) -> int {
             }
         }
     }
-    vkdevice.pipelines_waited(vkdevice.seconds() - from)
+    vkdevice.pipelines_waited(vkdevice.seconds() - from, began)
     return g_refused
 }
 
-// The same with nobody to tell, for a backend being taken down.
+// The same with nobody to tell, for a backend being taken down: no thread is
+// left using its device.
 finish() {
     if g_out == 0 && !g_ordering { return }
     _refused = settle(null, null)
@@ -215,19 +200,11 @@ fn look() {
 fn taken_off(o: *Order) {
     jobs.wait(o.job)
     o.job = DONE
-    if o.compute { compute_free(o.info) } else { graphics_free(o.info) }
+    graphics_free(o.info)
     o.info = null
     g_made = g_made + 1
     g_spent = g_spent + o.seconds
-    if o.result != vk.SUCCESS || o.pipeline == null { g_refused = g_refused + 1 }
-}
-
-// `o` waited for, where it is needed before the rest.
-fn wait_for(o: *Order) {
-    while o.job != DONE {
-        look()
-        if o.job != DONE { native.yield_thread() }
-    }
+    if o.pipeline == null { g_refused = g_refused + 1 }
 }
 
 // --- the orders used --------------------------------------------------------------------------------------------
@@ -237,26 +214,28 @@ fn wait_for(o: *Order) {
 handle(pipeline: ptr) -> ptr {
     if pipeline == null { return null }
     o = pipeline as *Order
-    if o.job != DONE { wait_for(o) }
+    while o.job != DONE {
+        look()
+        if o.job != DONE { native.yield_thread() }
+    }
     return o.pipeline
 }
 
-// `pipeline` bound at `point` (vk.PIPELINE_BIND_POINT_*).
-bind(commands: ptr, point: int, pipeline: ptr) {
-    vk.vkCmdBindPipeline(commands, point, handle(pipeline))
+// `pipeline` bound for the draws that follow.
+bind(commands: ptr, pipeline: ptr) {
+    vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, handle(pipeline))
 }
 
-// `pipeline` destroyed, the device done with it.
+// `pipeline` destroyed, the device done with it; nothing for null.
 free_pipeline(pipeline: ptr) {
     if pipeline == null { return }
-    made_one = handle(pipeline)
-    o = pipeline as *Order
-    if made_one != null { vk.vkDestroyPipeline(o.device, made_one, null) }
+    own = handle(pipeline)
+    if own != null { vk.vkDestroyPipeline((pipeline as *Order).device, own, null) }
     free(pipeline)
 }
 
 // A shader module the caller has built what it wants from: destroyed now,
-// or when the pipelines being made are.
+// or when the pipelines being made are. Nothing for null.
 free_shader(shader: @keep ptr) {
     if shader == null { return }
     if g_out == 0 {
@@ -302,14 +281,15 @@ fn copied(from: ptr, count: int, size: int) -> ptr {
 }
 
 // The stages keep the names and the modules they are given: a name is a
-// constant's text, and a module outlives the order (free_shader).
+// constant's text, and a module outlives the order (free_shader). A screen
+// pass has no depth state.
 fn graphics_copy(from: ptr) -> ptr {
     info = copied(from, 1, sizeof(VkGraphicsPipelineCreateInfo)) as *VkGraphicsPipelineCreateInfo
-    info.pStages = copied(info.pStages, info.stageCount, sizeof(VkPipelineShaderStageCreateInfo))
+    info.pStages = copied(info.pStages, info.stageCount as int, sizeof(VkPipelineShaderStageCreateInfo))
     input = copied(info.pVertexInputState, 1, sizeof(VkPipelineVertexInputStateCreateInfo)) as *VkPipelineVertexInputStateCreateInfo
-    input.pVertexBindingDescriptions = copied(input.pVertexBindingDescriptions, input.vertexBindingDescriptionCount,
+    input.pVertexBindingDescriptions = copied(input.pVertexBindingDescriptions, input.vertexBindingDescriptionCount as int,
                                               sizeof(VkVertexInputBindingDescription))
-    input.pVertexAttributeDescriptions = copied(input.pVertexAttributeDescriptions, input.vertexAttributeDescriptionCount,
+    input.pVertexAttributeDescriptions = copied(input.pVertexAttributeDescriptions, input.vertexAttributeDescriptionCount as int,
                                                 sizeof(VkVertexInputAttributeDescription))
     info.pVertexInputState = input as ptr
     info.pInputAssemblyState = copied(info.pInputAssemblyState, 1, sizeof(VkPipelineInputAssemblyStateCreateInfo))
@@ -318,10 +298,10 @@ fn graphics_copy(from: ptr) -> ptr {
     info.pMultisampleState = copied(info.pMultisampleState, 1, sizeof(VkPipelineMultisampleStateCreateInfo))
     info.pDepthStencilState = copied(info.pDepthStencilState, 1, sizeof(VkPipelineDepthStencilStateCreateInfo))
     blend = copied(info.pColorBlendState, 1, sizeof(VkPipelineColorBlendStateCreateInfo)) as *VkPipelineColorBlendStateCreateInfo
-    blend.pAttachments = copied(blend.pAttachments, blend.attachmentCount, sizeof(VkPipelineColorBlendAttachmentState))
+    blend.pAttachments = copied(blend.pAttachments, blend.attachmentCount as int, sizeof(VkPipelineColorBlendAttachmentState))
     info.pColorBlendState = blend as ptr
     dynamic = copied(info.pDynamicState, 1, sizeof(VkPipelineDynamicStateCreateInfo)) as *VkPipelineDynamicStateCreateInfo
-    dynamic.pDynamicStates = copied(dynamic.pDynamicStates, dynamic.dynamicStateCount, 4)
+    dynamic.pDynamicStates = copied(dynamic.pDynamicStates, dynamic.dynamicStateCount as int, 4)
     info.pDynamicState = dynamic as ptr
     return info as ptr
 }
@@ -346,6 +326,3 @@ fn graphics_free(from: ptr) {
     free(info.pDynamicState)
     free(from)
 }
-
-fn compute_copy(from: ptr) -> ptr { return copied(from, 1, sizeof(VkComputePipelineCreateInfo)) }
-fn compute_free(from: ptr) { free(from) }
