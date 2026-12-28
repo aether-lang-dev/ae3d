@@ -1603,35 +1603,6 @@ it sharpens is what the frame shows, never the history, so it does not
 build up frame on frame. Below a render scale of 1 the upscaler's
 sharpness stands. Vulkan.
 
-A feature thinner than a pixel is hit by some of the jitter's eight places
-and missed by the others: a shore's foam far off, a wire, a post, a fence.
-A frame that missed it has nothing as bright beside it, so holding the
-history to the neighbourhood threw the feature out, and the next hit
-brought it back. It flickered, and lost most of its light. So a pixel that
-is brighter than all its unlike neighbours, or darker, and in no block of
-four alike, is held, as FSR 2 locks its thin features: its history is left
-unclipped for the sixteen frames after it was last found, fewer the more it
-moves and none past four pixels a frame, half the usual share of each frame
-goes into it, and it is let go at once where the light beside it changes by
-half. How much of the hold is left is the history's alpha. White
-lines 0.16 m wide on dark ground 300 m off, at 1280x720, the camera still:
-
-| | pixels that change by more than 8 in a frame | the lines' light kept |
-|---|---|---|
-| before | 0.48 % | 22 % |
-| held | 0.001 % | 98 % |
-
-![Two white lines far off in one frame of the temporal pass, three times their size: broken into dashes before, whole when held](images/thin-lines-hold.png)
-
-A pan keeps more too: the grid of cubes above holds 1.04 and 1.02 of its
-still view's detail at 3.6 and 9 m/s, where it held 0.986 at both.
-
-The last rule is for a shadow crossing rough ground, where most pixels are
-features: held whatever the light did, 14.9 % of the pixels round a slab's
-shadow moving 0.3 m a frame differed from the same place at rest, against
-5.5 % with nothing held; let go by the light, 6.6 %.
-`tests/test_taa_detail.ae` holds the lines. On both backends.
-
 ### An exposure that follows the frame
 
 A scene lit for a noon sun and a street lit by lamps want different
