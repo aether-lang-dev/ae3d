@@ -1,0 +1,856 @@
+// A lens before the eye: water and dirt on a helmet's visor, a windscreen or
+// a camera's glass, with the frame refracted in every drop (#1896).
+//
+//   l = lens.visor(e)                    // or lens.windscreen(e), lens.new(e, metres)
+//   lens.set_rain(l, 10.0)               // millimetres an hour of it in the air
+//   lens.wipe(l, 0.0, 0.4, 1.0, 0.45, 0.2)   // a glove, a blade, a tear-off strip
+//   lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)   // mud, rubber, a fly
+//   lens.free(l)
+//
+// The drops are water and go as water does. Rain lands where the pane meets
+// the air, so standing still a few fall on it and at speed it is sprayed; a
+// drop hangs where it landed until gravity or the wind over the pane pulls
+// harder than its edge holds, then runs, leaving a wet line, taking in what
+// it meets and washing the dirt under it. The wind is the camera's own speed
+// against the world's wind unless the game gives it (set_air), and a drop is
+// thrown aside in a corner as the driver is. Up to MOST drops are held one by
+// one, the largest; the finest are laid by the shader from how wet the glass
+// is there (ae3d.shaders.pane).
+//
+// It is on the window's camera and only there: a mirror or a rear view is
+// not seen through it. While the glass is clean nothing is drawn and nothing
+// is paid. Vulkan; on OpenGL the drops move and nothing shows them.
+//
+// Places on the pane are shares of it: x 0 at the left to 1, y 0 at the top
+// to 1. Sizes are metres.
+
+import std.heap
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.shaders.pane
+import ae3d.shaders.pane (LensDrops)
+
+exports (
+    Lens, MOST, lens_new, lens_free, visor, windscreen, set_size, set_shape, set_grip, set_focus, set_rain, set_dust, set_dirt_colour,
+    set_air, set_air_from_camera, set_drying, add_drop, splash, add_water, add_dirt, wipe, clear, step, drops, drop_x, drop_y, drop_radius,
+    drop_speed, water_at, dirt_at, clean, WIDE, TALL, bead_size, marks_shown, drops_shown
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memset(p: ptr, value: int, n: long) -> ptr
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+extern log(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const MOST = 255
+// A drop's numbers: its place (metres from the pane's left and top), its
+// radius on the glass, its speed, and how far it has wandered off the pull.
+const FIELDS = 6
+
+// The marks' texels: the water and the dirt of a patch of the glass each.
+const WIDE = 256
+const TALL = 144
+
+const WATER = 1000.0               // kg/m3
+const TENSION = 0.072              // N/m, water's to the air
+const AIR = 1.2                    // kg/m3
+const AIR_THIN = 0.000015          // m2/s, air's kinematic viscosity
+const GRAVITY = 9.81
+const FALL = 6.0                   // m/s, a two millimetre raindrop's
+
+// A cap that meets the glass at 60 degrees, a drop's on it: its volume over
+// its radius cubed, pi (2 - 3 cos + cos3) / (3 sin3); its height over its
+// radius, tan 30; its face to the wind over the radius squared.
+const CAP_VOLUME = 1.0076
+const CAP_HEIGHT = 0.577
+const CAP_FACE = 0.819
+
+struct Lens {
+    engine: ptr
+    behaviour: ptr
+    width: float                     // metres across
+    height: float                    // and down, by the frame's shape
+    tilt: float                      // radians its top leans to the eye
+    curve: float                     // its radius, metres; 0 flat
+    grip: float                      // how hard a drop's edge holds
+    focus: float                     // how wide an edge is out of focus, metres
+    rain: float                      // mm/h
+    dust: float                      // dirt a kilometre of air brings
+    dirt_r: float
+    dirt_g: float
+    dirt_b: float
+    drying: float                    // seconds a wet patch takes in still air
+    // The air over the pane, m/s: across to the right, up it, and at it;
+    // and the pull on what is on it, m/s2, right and down it.
+    own_air: bool
+    across: float
+    up: float
+    against: float
+    pull_x: float
+    pull_y: float
+    // The camera, for the air and the pull.
+    placed: bool
+    was: Vec3
+    speed: Vec3
+    rush: Vec3
+    count: int
+    drop: ptr                        // float[MOST * FIELDS]
+    owed: float                      // drops due to land
+    wet: ptr                         // f32[WIDE * TALL]
+    dirt: ptr                        // f32[WIDE * TALL]
+    marks: ptr                       // the two as RGBA bytes
+    shown: ptr                       // LensDrops
+    changed: bool                    // the marks since they were last given
+    marked: bool                     // any water or dirt on them
+    slow: float                      // seconds since the whole glass dried or was rained on a little
+    film: float                      // the water due over the whole glass
+    fouled: float                    // and the dirt
+    seed: long
+}
+
+// A pane `width` metres across that fills the window's view, flat and
+// upright, stepped by the engine after everything has moved.
+lens_new(e: *Engine, width: float) -> *Lens {
+    l = heap.new(Lens)
+    l.engine = e as ptr
+    l.width = width
+    l.height = width * 0.5625
+    l.tilt = 0.0
+    l.curve = 0.0
+    l.grip = 0.35
+    l.focus = 0.0004
+    l.rain = 0.0
+    l.dust = 0.0
+    l.dirt_r = 0.42
+    l.dirt_g = 0.36
+    l.dirt_b = 0.28
+    l.drying = 90.0
+    l.own_air = false
+    l.placed = false
+    l.count = 0
+    l.owed = 0.0
+    l.slow = 0.0
+    l.film = 0.0
+    l.fouled = 0.0
+    l.changed = false
+    l.marked = false
+    l.seed = 88172645463325252 as long
+    l.pull_x = 0.0
+    l.pull_y = GRAVITY
+    l.drop = calloc(MOST * FIELDS, 8)
+    l.wet = calloc(WIDE * TALL, 4)
+    l.dirt = calloc(WIDE * TALL, 4)
+    l.marks = calloc(WIDE * TALL, 4)
+    l.shown = calloc(1, sizeof(LensDrops))
+    l.behaviour = null
+    if e != null {
+        b = engine.behaviour_new("lens", l as ptr)
+        b.late_update = on_late
+        engine.add_behaviour(e, b)
+        l.behaviour = b as ptr
+    }
+    return l
+}
+
+// A helmet's visor: ten centimetres of it before the eye, bent round a head
+// and coated to shed water.
+visor(e: *Engine) -> *Lens {
+    l = lens_new(e, 0.1)
+    set_shape(l, 0.1, 0.15)
+    set_grip(l, 0.2)
+    return l
+}
+
+// A car's windscreen, a metre of it seen, leaning back.
+windscreen(e: *Engine) -> *Lens {
+    l = lens_new(e, 1.0)
+    set_shape(l, 0.9, 0.0)
+    set_focus(l, 0.0015)
+    return l
+}
+
+lens_free(l: *Lens) {
+    if l == null { return }
+    if l.behaviour != null {
+        _off = engine.set_lens(l.engine as *Engine, null, null, 0, 0, false, 0.0, 0.0, 0.0, core.vec3(0.0, 0.0, 0.0))
+        engine.remove_behaviour(l.engine as *Engine, l.behaviour as *Behaviour)
+        heap.free(l.behaviour as *Behaviour)
+    }
+    free(l.drop)
+    free(l.wet)
+    free(l.dirt)
+    free(l.marks)
+    free(l.shown)
+    heap.free(l)
+}
+
+// --- what a game sets ---------------------------------------------------------------------------------------
+
+// Metres of the pane across the frame, its height by the frame's shape (the
+// engine keeps it, by the camera's).
+set_size(l: *Lens, width: float, height: float) {
+    l.width = width
+    if l.width < 0.01 { l.width = 0.01 }
+    l.height = height
+    if l.height < 0.005 { l.height = 0.005 }
+}
+
+// How far its top leans back to the eye, radians, and the radius it is bent
+// round, metres (0 flat): the wind on a bent one runs out from its middle, on
+// a flat one along it.
+set_shape(l: *Lens, tilt: float, curve: float) {
+    l.tilt = tilt
+    l.curve = curve
+}
+
+// How hard a drop's edge holds: the cosine it leaves the glass at less the
+// one it wets it at, times the shape's 0.6. 0.35 clean glass, 0.2 one coated
+// to shed water, whose drops run early and leave it dry.
+set_grip(l: *Lens, grip: float) { l.grip = grip }
+
+// How wide an edge on it is out of focus, metres: the eye's or the camera's
+// opening, seen from as near as this. 0 sharp.
+set_focus(l: *Lens, width: float) { l.focus = width }
+
+// The water in the air it goes through, as rain's millimetres an hour: 2
+// drizzle, 10 rain, 50 a downpour, 200 the spray behind a wheel. 0 none.
+set_rain(l: *Lens, millimetres: float) {
+    l.rain = millimetres
+    if l.rain < 0.0 { l.rain = 0.0 }
+}
+
+// How much dirt a kilometre of the air brings, 0 to 1 the glass gone brown.
+set_dust(l: *Lens, per_kilometre: float) { l.dust = per_kilometre }
+
+set_dirt_colour(l: *Lens, r: float, g: float, b: float) {
+    l.dirt_r = r
+    l.dirt_g = g
+    l.dirt_b = b
+}
+
+// Seconds a wet patch takes to dry in still air; the wind dries it sooner.
+set_drying(l: *Lens, seconds: float) {
+    l.drying = seconds
+    if l.drying < 0.1 { l.drying = 0.1 }
+}
+
+// The air over the pane, metres a second: `across` to the right, `up` it
+// and `against` it. In place of what the camera's own speed makes until
+// set_air_from_camera.
+set_air(l: *Lens, across: float, up: float, against: float) {
+    l.own_air = true
+    l.across = across
+    l.up = up
+    l.against = against
+}
+
+set_air_from_camera(l: *Lens) { l.own_air = false }
+
+// A drop `radius` metres on the glass at a place on it. When MOST are held
+// the smallest gives way to it.
+add_drop(l: *Lens, x: float, y: float, radius: float) {
+    land(l, x * l.width, y * l.height, radius)
+}
+
+// `count` drops at once about a place, `spread` metres round it, up to
+// `radius` across the glass: a puddle's, a bottle's, a wave's.
+splash(l: *Lens, x: float, y: float, spread: float, count: int, radius: float) {
+    k = 0
+    while k < count {
+        turn = random(l) * 6.283185307179586
+        out = sqrt(random(l)) * spread
+        size = radius * (0.25 + 0.75 * random(l) * random(l))
+        land(l, x * l.width + cos(turn) * out, y * l.height + sin(turn) * out, size)
+        k = k + 1
+    }
+}
+
+// Water on the glass, `amount` 0 to 1 of it, over a disc: fine beads.
+add_water(l: *Lens, x: float, y: float, radius: float, amount: float) {
+    px = x * l.width
+    py = y * l.height
+    paint(l, px, py, px, py, radius, ADD_WATER, amount)
+}
+
+// Dirt on the glass, `amount` 0 to 1 of it, over a disc.
+add_dirt(l: *Lens, x: float, y: float, radius: float, amount: float) {
+    px = x * l.width
+    py = y * l.height
+    paint(l, px, py, px, py, radius, ADD_DIRT, amount)
+}
+
+// Everything taken off along a line from (x0, y0) to (x1, y1), `width` of
+// the pane's height across, and nothing beside it.
+wipe(l: *Lens, x0: float, y0: float, x1: float, y1: float, width: float) {
+    ax = x0 * l.width
+    ay = y0 * l.height
+    bx = x1 * l.width
+    by = y1 * l.height
+    half = width * l.height * 0.5
+    d = (l.drop as float[])[0..MOST * FIELDS]
+    i = 0
+    while i < l.count {
+        at = i * FIELDS
+        if apart(d[at], d[at + 1], ax, ay, bx, by) < half {
+            remove(l, i)
+        } else {
+            i = i + 1
+        }
+    }
+    paint(l, ax, ay, bx, by, half, WIPE, 1.0)
+}
+
+// All of it gone: a new visor, a tear-off pulled.
+clear(l: *Lens) {
+    l.count = 0
+    memset(l.wet, 0, (WIDE * TALL * 4) as long)
+    memset(l.dirt, 0, (WIDE * TALL * 4) as long)
+    l.owed = 0.0
+    l.film = 0.0
+    l.fouled = 0.0
+    l.changed = true
+    l.marked = false
+}
+
+// --- what a game reads --------------------------------------------------------------------------------------
+
+drops(l: *Lens) -> int { return l.count }
+drop_x(l: *Lens, i: int) -> float { return field(l, i, 0) / l.width }
+drop_y(l: *Lens, i: int) -> float { return field(l, i, 1) / l.height }
+drop_radius(l: *Lens, i: int) -> float { return field(l, i, 2) }
+drop_speed(l: *Lens, i: int) -> float {
+    x = field(l, i, 3)
+    y = field(l, i, 4)
+    return sqrt(x * x + y * y)
+}
+fn field(l: *Lens, i: int, k: int) -> float {
+    if i < 0 || i >= l.count { return 0.0 }
+    return (l.drop as float[])[0..MOST * FIELDS][i * FIELDS + k]
+}
+
+water_at(l: *Lens, x: float, y: float) -> float { return mark_at(l.wet, x, y) }
+dirt_at(l: *Lens, x: float, y: float) -> float { return mark_at(l.dirt, x, y) }
+fn mark_at(from: ptr, x: float, y: float) -> float {
+    i = (x * (WIDE as float)) as int
+    j = (y * (TALL as float)) as int
+    if x < 0.0 || y < 0.0 || i >= WIDE || j >= TALL { return 0.0 }
+    return (from as f32[])[0..WIDE * TALL][j * WIDE + i] as float
+}
+
+// Whether nothing is on it, so nothing is drawn.
+clean(l: *Lens) -> bool { return l.count == 0 && !l.marked }
+
+// --- the drops ----------------------------------------------------------------------------------------------
+
+// Zero to one, the same run on run.
+fn random(l: *Lens) -> float {
+    x = l.seed
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & (144115188075855871 as long))
+    x = x ^ (x << 17)
+    l.seed = x
+    return ((x & (4294967295 as long)) as float) / 4294967296.0
+}
+
+fn remove(l: *Lens, i: int) {
+    d = (l.drop as float[])[0..MOST * FIELDS]
+    l.count = l.count - 1
+    k = 0
+    while k < FIELDS {
+        d[i * FIELDS + k] = d[l.count * FIELDS + k]
+        k = k + 1
+    }
+}
+
+// Two drops one: their water kept, where it was weighed.
+fn join(d: ptr, into: int, from: int) {
+    v = (d as float[])[0..MOST * FIELDS]
+    a = into * FIELDS
+    b = from * FIELDS
+    va = v[a + 2] * v[a + 2] * v[a + 2]
+    vb = v[b + 2] * v[b + 2] * v[b + 2]
+    whole = va + vb
+    if whole <= 0.0 { return }
+    k = 0
+    while k < 5 {
+        if k != 2 { v[a + k] = (v[a + k] * va + v[b + k] * vb) / whole }
+        k = k + 1
+    }
+    v[a + 2] = pow(whole, 1.0 / 3.0)
+}
+
+// Drops nearer than their edges are one. `i` against the rest, along the
+// way it came from (x, y).
+fn meet(l: *Lens, i: int, x: float, y: float) {
+    d = (l.drop as float[])[0..MOST * FIELDS]
+    k = 0
+    me = i
+    while k < l.count {
+        if k == me {
+            k = k + 1
+            continue
+        }
+        a = me * FIELDS
+        b = k * FIELDS
+        if apart(d[b], d[b + 1], x, y, d[a], d[a + 1]) < (d[a + 2] + d[b + 2]) * 0.9 {
+            join(l.drop, me, k)
+            remove(l, k)
+            // The last one took k's place, and it may have been this one.
+            if me == l.count { me = k }
+        } else {
+            k = k + 1
+        }
+    }
+}
+
+fn land(l: *Lens, x: float, y: float, radius: float) {
+    if radius <= 0.0 { return }
+    d = (l.drop as float[])[0..MOST * FIELDS]
+    i = l.count
+    if i == MOST {
+        // The smallest makes room, its water left on the glass.
+        i = 0
+        k = 1
+        while k < MOST {
+            if d[k * FIELDS + 2] < d[i * FIELDS + 2] { i = k }
+            k = k + 1
+        }
+        if d[i * FIELDS + 2] >= radius {
+            paint(l, x, y, x, y, radius * 2.0, ADD_WATER, 0.3)
+            return
+        }
+        at = i * FIELDS
+        paint(l, d[at], d[at + 1], d[at], d[at + 1], d[at + 2] * 2.0, ADD_WATER, 0.3)
+    } else {
+        l.count = l.count + 1
+    }
+    at = i * FIELDS
+    d[at] = x
+    d[at + 1] = y
+    d[at + 2] = radius
+    d[at + 3] = 0.0
+    d[at + 4] = 0.0
+    d[at + 5] = 0.0
+    meet(l, i, x, y)
+}
+
+// How far (px, py) is from the line from (ax, ay) to (bx, by).
+fn apart(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float {
+    dx = bx - ax
+    dy = by - ay
+    long2 = dx * dx + dy * dy
+    t = 0.0
+    if long2 > 0.0 { t = ((px - ax) * dx + (py - ay) * dy) / long2 }
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    ex = px - (ax + dx * t)
+    ey = py - (ay + dy * t)
+    return sqrt(ex * ex + ey * ey)
+}
+
+// --- the marks ----------------------------------------------------------------------------------------------
+
+const ADD_WATER = 0
+const ADD_DIRT = 1
+const WIPE = 2
+// A running drop's: the glass behind it wet to `amount`, its beads and its
+// dirt taken up.
+const RUN = 3
+
+// The marks within `radius` of a line, by how near they are.
+fn paint(l: *Lens, ax: float, ay: float, bx: float, by: float, radius: float, how: int, amount: float) {
+    sx = l.width / (WIDE as float)
+    sy = l.height / (TALL as float)
+    // A line thinner than a texel still marks the one it is on.
+    r = radius
+    share = 1.0
+    if r < sy * 0.75 {
+        share = r / (sy * 0.75)
+        r = sy * 0.75
+    }
+    x0 = first((lesser(ax, bx) - r) / sx, WIDE)
+    x1 = first((greater(ax, bx) + r) / sx + 1.0, WIDE)
+    y0 = first((lesser(ay, by) - r) / sy, TALL)
+    y1 = first((greater(ay, by) + r) / sy + 1.0, TALL)
+    wet = (l.wet as f32[])[0..WIDE * TALL]
+    dirt = (l.dirt as f32[])[0..WIDE * TALL]
+    j = y0
+    while j < y1 {
+        i = x0
+        while i < x1 {
+            gap = apart(((i as float) + 0.5) * sx, ((j as float) + 0.5) * sy, ax, ay, bx, by) / r
+            if gap < 1.0 {
+                k = j * WIDE + i
+                // Whole to half way out, then falling off; a wipe's edge is
+                // its blade's.
+                near = (1.0 - gap) * 2.0
+                if near > 1.0 || how == WIPE { near = 1.0 }
+                near = near * share
+                if how == ADD_WATER {
+                    w = (wet[k] as float) + amount * near
+                    if w > 1.0 { w = 1.0 }
+                    wet[k] = w as f32
+                } else if how == ADD_DIRT {
+                    w = (dirt[k] as float) + amount * near
+                    if w > 1.0 { w = 1.0 }
+                    dirt[k] = w as f32
+                } else if how == WIPE {
+                    wet[k] = 0.0 as f32
+                    dirt[k] = 0.0 as f32
+                } else {
+                    was = wet[k] as float
+                    wet[k] = (was + (amount - was) * near) as f32
+                    dirt[k] = ((dirt[k] as float) * (1.0 - 0.7 * near)) as f32
+                }
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    l.changed = true
+    l.marked = true
+}
+
+fn lesser(a: float, b: float) -> float { if a < b { return a } return b }
+fn greater(a: float, b: float) -> float { if a > b { return a } return b }
+fn first(x: float, most: int) -> int {
+    if x <= 0.0 { return 0 }
+    if x >= (most as float) { return most }
+    return x as int
+}
+
+// --- a step -------------------------------------------------------------------------------------------------
+
+on_late(state: ptr, e: *Engine, delta: float) {
+    l = state as *Lens
+    cam = engine.camera(e)
+    if cam != null {
+        if cam.aspect > 0.0 { l.height = l.width / cam.aspect }
+        follow(l, cam, delta)
+    }
+    step(l, delta)
+    show(l, e)
+}
+
+// The air and the pull from how the camera moves.
+fn follow(l: *Lens, cam: *Camera, delta: float) {
+    // The pane's own ways: up it, leaning back to the eye, and out of it.
+    c = cos(l.tilt)
+    s = sin(l.tilt)
+    pane_up = core.v3_sub(core.v3_mul(cam.up, c), core.v3_mul(cam.front, s))
+    out = core.v3_add(core.v3_mul(cam.front, c), core.v3_mul(cam.up, s))
+    if delta > 0.0 {
+        now = core.v3_mul(core.v3_sub(cam.position, l.was), 1.0 / delta)
+        // Put somewhere else, or seen for the first time, it did not fly there.
+        if !l.placed || core.v3_len(now) > 200.0 {
+            now = l.speed
+            if !l.placed { now = core.vec3(0.0, 0.0, 0.0) }
+        }
+        // A tenth of a second's mean: a camera drawn between steps is not
+        // even from frame to frame.
+        keep = exp(0.0 - delta / 0.1)
+        before = l.speed
+        l.speed = core.v3_add(core.v3_mul(l.speed, keep), core.v3_mul(now, 1.0 - keep))
+        rush = core.v3_mul(core.v3_sub(l.speed, before), 1.0 / delta)
+        l.rush = core.v3_add(core.v3_mul(l.rush, keep), core.v3_mul(rush, 1.0 - keep))
+        most = 6.0 * GRAVITY
+        if core.v3_len(l.rush) > most { l.rush = core.v3_mul(core.v3_normalize(l.rush), most) }
+    }
+    l.was = cam.position
+    l.placed = true
+    pull = core.v3_sub(core.vec3(0.0, 0.0 - GRAVITY, 0.0), l.rush)
+    l.pull_x = core.v3_dot(pull, cam.right)
+    l.pull_y = 0.0 - core.v3_dot(pull, pane_up)
+    if l.own_air { return }
+    blow = core.wind_strength()
+    air = core.v3_sub(core.vec3(core.wind_direction_x() * blow, 0.0, core.wind_direction_z() * blow), l.speed)
+    l.across = core.v3_dot(air, cam.right)
+    l.up = core.v3_dot(air, pane_up)
+    l.against = 0.0 - core.v3_dot(air, out)
+}
+
+// `seconds` of it, without an engine too: rain lands, drops run and dry.
+step(l: *Lens, seconds: float) {
+    dt = seconds
+    if dt <= 0.0 { return }
+    if dt > 0.1 { dt = 0.1 }
+    rain_on(l, dt)
+    run_drops(l, dt)
+    // The whole glass a tenth of a second at a time: its water and dirt
+    // change slowly, and every texel of it is touched.
+    l.slow = l.slow + dt
+    if l.slow >= 0.1 {
+        weather(l, l.slow)
+        l.slow = 0.0
+    }
+}
+
+// Rain by Marshall and Palmer ("The distribution of raindrops with size",
+// Journal of Meteorology 5, 1948): 8000 exp(-4.1 R^-0.21 D) drops a cubic
+// metre and a millimetre of diameter D at R millimetres an hour. The pane
+// takes what is in the air it goes through; the largest, as many as can be
+// held, one by one, and the rest as water over the glass.
+fn rain_on(l: *Lens, dt: float) {
+    if l.rain <= 0.0 { return }
+    slope = 4.1 * pow(l.rain, 0.0 - 0.21)
+    through = greater(l.against, 0.0) + FALL * sin(l.tilt) + 0.3
+    swept = l.width * l.height * through
+    // The least held one by one: half a millimetre, or what a hundred a
+    // second are larger than.
+    all = 8000.0 / slope * swept
+    least = 0.5
+    if all * exp(0.0 - slope * least) > 100.0 { least = log(all / 100.0) / slope }
+    l.owed = l.owed + all * exp(0.0 - slope * least) * dt
+    while l.owed >= 1.0 {
+        l.owed = l.owed - 1.0
+        size = least - log(1.0 - random(l) * 0.999) / slope
+        if size > 5.0 { size = 5.0 }
+        // A sphere spread to a cap that meets the glass at 60 degrees is 0.8
+        // of its diameter in radius.
+        land(l, random(l) * l.width, random(l) * l.height, size * 0.0008)
+    }
+    // How much of the glass the smaller ones cover in a second: the integral
+    // of their caps' faces, 0.64 pi D2, up to the least.
+    x = slope * least
+    cover = 8000.0 * through * 0.00000201 * 2.0 / (slope * slope * slope) * (1.0 - exp(0.0 - x) * (1.0 + x + x * x * 0.5))
+    l.film = l.film + cover * dt * 3.0
+}
+
+fn run_drops(l: *Lens, dt: float) {
+    d = (l.drop as float[])[0..MOST * FIELDS]
+    wind = sqrt(l.across * l.across + l.up * l.up + l.against * l.against)
+    bent = l.curve
+    if bent <= 0.0 { bent = 1.0 }
+    // The air stopped at the glass: thinner over it the faster it goes
+    // (Hiemenz's layer at a stagnation point, 2.4 sqrt(v / a), a the rate
+    // it runs out at).
+    layer = 1.0
+    if wind > 0.01 { layer = 2.4 * sqrt(AIR_THIN * bent / wind) }
+    parch = dt * 0.000002 * (1.0 + wind / 5.0) * (90.0 / l.drying)
+    i = 0
+    while i < l.count {
+        at = i * FIELDS
+        r = d[at + 2] - parch
+        if r < 0.00015 {
+            paint(l, d[at], d[at + 1], d[at], d[at + 1], 0.0004, ADD_WATER, 0.3)
+            remove(l, i)
+            continue
+        }
+        d[at + 2] = r
+        // The wind where it is: a bent pane's runs out from its middle,
+        // 1.5 U s / R round a sphere.
+        ax = l.across
+        ay = 0.0 - l.up
+        if l.curve > 0.0 {
+            out = 1.5 * greater(l.against, 0.0) / l.curve
+            ax = ax + (d[at] - l.width * 0.5) * out
+            ay = ay + (d[at + 1] - l.height * 0.5) * out
+        }
+        blow = sqrt(ax * ax + ay * ay)
+        tall = r * CAP_HEIGHT
+        push = 0.5 * AIR * CAP_FACE * r * r * blow * tall * tall / ((tall + layer) * (tall + layer))
+        mass = WATER * CAP_VOLUME * r * r * r
+        fx = mass * l.pull_x + push * ax
+        fy = mass * l.pull_y + push * ay
+        force = sqrt(fx * fx + fy * fy)
+        // Its edge holds with the tension along its width (Furmidge, "Studies
+        // at phase interfaces", Journal of Colloid Science 17, 1962).
+        held = TENSION * 2.0 * r * l.grip
+        moving = d[at + 3] != 0.0 || d[at + 4] != 0.0
+        // One already running is held by less.
+        if moving { held = held * 0.7 }
+        if force <= held {
+            d[at + 3] = 0.0
+            d[at + 4] = 0.0
+            i = i + 1
+            continue
+        }
+        // Past that the water's own thickness at its edge holds it back:
+        // some thirty times its viscosity, its radius and its speed.
+        speed = (force - held) / (0.03 * r)
+        if speed > 2.0 { speed = 2.0 }
+        // The glass is not even, so it does not run straight.
+        d[at + 5] = d[at + 5] * (1.0 - lesser(dt * 6.0, 1.0)) + (random(l) - 0.5) * sqrt(dt) * 5.0
+        c = cos(d[at + 5])
+        s = sin(d[at + 5])
+        vx = (fx * c - fy * s) / force * speed
+        vy = (fx * s + fy * c) / force * speed
+        d[at + 3] = vx
+        d[at + 4] = vy
+        x = d[at]
+        y = d[at + 1]
+        d[at] = x + vx * dt
+        d[at + 1] = y + vy * dt
+        // The wet line it leaves, twenty thousandths of a millimetre thick,
+        // is its own water.
+        gone = 0.0000107 * speed * dt / r
+        if gone > r * 0.5 { gone = r * 0.5 }
+        d[at + 2] = r - gone
+        paint(l, x, y, d[at], d[at + 1], r * 0.8, RUN, 0.42)
+        if d[at] < 0.0 - r || d[at] > l.width + r || d[at + 1] < 0.0 - r || d[at + 1] > l.height + r {
+            remove(l, i)
+            continue
+        }
+        held_count = l.count
+        meet(l, i, x, y)
+        // What it took in may have been moved to its place: the one there
+        // now is stepped next frame.
+        if l.count == held_count { i = i + 1 }
+    }
+}
+
+// The whole glass over `seconds`: the fine rain on it, what has dried and
+// what the dust has brought.
+fn weather(l: *Lens, seconds: float) {
+    foul = l.dust * greater(l.against, 0.0) * seconds * 0.001
+    if !l.marked && l.film <= 0.0 && foul <= 0.0 { return }
+    wind = sqrt(l.across * l.across + l.up * l.up + l.against * l.against)
+    dry = seconds / l.drying * (1.0 + wind / 5.0)
+    add = l.film - dry
+    l.film = 0.0
+    wet = (l.wet as f32[])[0..WIDE * TALL]
+    dirt = (l.dirt as f32[])[0..WIDE * TALL]
+    any = false
+    k = 0
+    while k < WIDE * TALL {
+        w = (wet[k] as float) + add
+        if w < 0.0 { w = 0.0 }
+        if w > 1.0 { w = 1.0 }
+        m = (dirt[k] as float) + foul
+        if m > 1.0 { m = 1.0 }
+        wet[k] = w as f32
+        dirt[k] = m as f32
+        if w > 0.002 || m > 0.002 { any = true }
+        k = k + 1
+    }
+    if any != l.marked || any { l.changed = true }
+    l.marked = any
+}
+
+// --- to the renderer ----------------------------------------------------------------------------------------
+
+fn show(l: *Lens, e: *Engine) {
+    if clean(l) {
+        _off = engine.set_lens(e, null, null, 0, 0, false, 0.0, 0.0, 0.0, core.vec3(0.0, 0.0, 0.0))
+        return
+    }
+    fresh = l.changed
+    large = bead_size(l)
+    _on = engine.set_lens(e, drops_shown(l), marks_shown(l), WIDE, TALL, fresh, large, large * 0.55, l.focus / l.height,
+                          core.vec3(l.dirt_r, l.dirt_g, l.dirt_b))
+}
+
+// The cells of its finest beads, in its height: a millimetre and a half, and
+// never so small on the frame that they are only noise.
+bead_size(l: *Lens) -> float { return greater(0.0016 / l.height, 0.012) }
+
+// Its water and dirt, WIDE by TALL RGBA bytes, as the renderer takes them.
+marks_shown(l: *Lens) -> ptr {
+    if l.changed {
+        wet = (l.wet as f32[])[0..WIDE * TALL]
+        dirt = (l.dirt as f32[])[0..WIDE * TALL]
+        k = 0
+        while k < WIDE * TALL {
+            mem.set_byte(l.marks, k * 4, ((wet[k] as float) * 255.0 + 0.5) as int)
+            mem.set_byte(l.marks, k * 4 + 1, ((dirt[k] as float) * 255.0 + 0.5) as int)
+            k = k + 1
+        }
+        l.changed = false
+    }
+    return l.marks
+}
+
+// The drops as the shader reads them, a LensDrops: in the pane's heights,
+// with the grid they are found by, the largest three over each of its cells.
+drops_shown(l: *Lens) -> ptr {
+    d = (l.drop as float[])[0..MOST * FIELDS]
+    places = ((l.shown + offsetof(LensDrops, at)) as f32[])[0..MOST * 4]
+    ways = ((l.shown + offsetof(LensDrops, way)) as f32[])[0..MOST * 4]
+    grid = l.shown + offsetof(LensDrops, cells)
+    memset(grid, 0, (pane.ACROSS * pane.DOWN * 4) as long)
+    held = (grid as f32[])[0..pane.ACROSS * pane.DOWN]
+    per = 1.0 / l.height
+    wide = l.width * per
+    i = 0
+    while i < l.count {
+        from = i * FIELDS
+        vx = d[from + 3]
+        vy = d[from + 4]
+        speed = sqrt(vx * vx + vy * vy)
+        r = d[from + 2] * per
+        // Drawn out as it runs, its water kept: half as long again at a
+        // third of a metre a second.
+        drawn = 1.0 + 0.5 * lesser(speed / 0.3, 1.6)
+        half = r / sqrt(drawn)
+        length = r * drawn
+        x = d[from] * per
+        y = d[from + 1] * per
+        places[i * 4] = x as f32
+        places[i * 4 + 1] = y as f32
+        places[i * 4 + 2] = half as f32
+        places[i * 4 + 3] = length as f32
+        // One at rest hangs a little: longer than it is wide, down the pull.
+        wx = 0.0
+        wy = 1.0
+        if speed > 0.0 {
+            wx = vx / speed
+            wy = vy / speed
+        }
+        ways[i * 4] = wx as f32
+        ways[i * 4 + 1] = wy as f32
+        ways[i * 4 + 2] = 0.87 as f32
+        ways[i * 4 + 3] = 0.0 as f32
+        // Its box, by what it reaches each way.
+        reach_x = core.abs_of(wx) * length + core.abs_of(wy) * half * 1.35
+        reach_y = core.abs_of(wy) * length + core.abs_of(wx) * half * 1.35
+        x0 = first((x - reach_x) / wide * (pane.ACROSS as float), pane.ACROSS)
+        x1 = first((x + reach_x) / wide * (pane.ACROSS as float) + 1.0, pane.ACROSS)
+        y0 = first((y - reach_y) * (pane.DOWN as float), pane.DOWN)
+        y1 = first((y + reach_y) * (pane.DOWN as float) + 1.0, pane.DOWN)
+        cy = y0
+        while cy < y1 {
+            cx = x0
+            while cx < x1 {
+                put(l, held, cy * pane.ACROSS + cx, i)
+                cx = cx + 1
+            }
+            cy = cy + 1
+        }
+        i = i + 1
+    }
+    return l.shown
+}
+
+// Drop `i` into a cell: in a full one, in the smallest's place if it is
+// larger.
+fn put(l: *Lens, cells: f32[], cell: int, i: int) {
+    held = (cells[cell] as float) as int
+    a = held % 256
+    b = (held / 256) % 256
+    c = held / 65536
+    if a == 0 {
+        a = i + 1
+    } else if b == 0 {
+        b = i + 1
+    } else if c == 0 {
+        c = i + 1
+    } else {
+        ra = field(l, a - 1, 2)
+        rb = field(l, b - 1, 2)
+        rc = field(l, c - 1, 2)
+        r = field(l, i, 2)
+        if ra <= rb && ra <= rc {
+            if r > ra { a = i + 1 }
+        } else if rb <= rc {
+            if r > rb { b = i + 1 }
+        } else if r > rc {
+            c = i + 1
+        }
+    }
+    cells[cell] = ((a + b * 256 + c * 65536) as float) as f32
+}

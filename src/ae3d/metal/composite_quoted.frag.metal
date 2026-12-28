@@ -18,28 +18,32 @@ struct ae_Params {
     int capture_channel;
     char ae_pad0[12];
     float4x4 view_projection;
+    int bend_on;
     int bloom_on;
     float bloom_intensity;
     int dof_on;
+    int lens_on;
     float frame_exposure;
     int tone_mapper;
     int grade_on;
     float2 grade_steps;
     float grade_mix;
-    char ae_pad1[12];
+    char ae_pad1[4];
 };
 static_assert(sizeof(ae_Params) == 272, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, haze) == 0, "ae_Params.haze: std140");
 static_assert(__builtin_offsetof(ae_Params, capture_channel) == 144, "ae_Params.capture_channel: std140");
 static_assert(__builtin_offsetof(ae_Params, view_projection) == 160, "ae_Params.view_projection: std140");
-static_assert(__builtin_offsetof(ae_Params, bloom_on) == 224, "ae_Params.bloom_on: std140");
-static_assert(__builtin_offsetof(ae_Params, bloom_intensity) == 228, "ae_Params.bloom_intensity: std140");
-static_assert(__builtin_offsetof(ae_Params, dof_on) == 232, "ae_Params.dof_on: std140");
-static_assert(__builtin_offsetof(ae_Params, frame_exposure) == 236, "ae_Params.frame_exposure: std140");
-static_assert(__builtin_offsetof(ae_Params, tone_mapper) == 240, "ae_Params.tone_mapper: std140");
-static_assert(__builtin_offsetof(ae_Params, grade_on) == 244, "ae_Params.grade_on: std140");
-static_assert(__builtin_offsetof(ae_Params, grade_steps) == 248, "ae_Params.grade_steps: std140");
-static_assert(__builtin_offsetof(ae_Params, grade_mix) == 256, "ae_Params.grade_mix: std140");
+static_assert(__builtin_offsetof(ae_Params, bend_on) == 224, "ae_Params.bend_on: std140");
+static_assert(__builtin_offsetof(ae_Params, bloom_on) == 228, "ae_Params.bloom_on: std140");
+static_assert(__builtin_offsetof(ae_Params, bloom_intensity) == 232, "ae_Params.bloom_intensity: std140");
+static_assert(__builtin_offsetof(ae_Params, dof_on) == 236, "ae_Params.dof_on: std140");
+static_assert(__builtin_offsetof(ae_Params, lens_on) == 240, "ae_Params.lens_on: std140");
+static_assert(__builtin_offsetof(ae_Params, frame_exposure) == 244, "ae_Params.frame_exposure: std140");
+static_assert(__builtin_offsetof(ae_Params, tone_mapper) == 248, "ae_Params.tone_mapper: std140");
+static_assert(__builtin_offsetof(ae_Params, grade_on) == 252, "ae_Params.grade_on: std140");
+static_assert(__builtin_offsetof(ae_Params, grade_steps) == 256, "ae_Params.grade_steps: std140");
+static_assert(__builtin_offsetof(ae_Params, grade_mix) == 264, "ae_Params.grade_mix: std140");
 
 struct HazePoint {
     float2 at;
@@ -96,20 +100,24 @@ static float ae3d_shaders_composite_srgb_encode(float c) {
 fragment ae_composite_frag_out ae_composite_fragment(
     ae_composite_in ae_in [[stage_in]],
     constant ae_Params& ae_params [[buffer(0)]],
-    texture2d<float> screen [[texture(0)]], sampler ae_smp_screen [[sampler(0)]],
-    texture2d<float> bloom [[texture(1)]], sampler ae_smp_bloom [[sampler(1)]],
-    texture2d<float> dof [[texture(2)]], sampler ae_smp_dof [[sampler(2)]],
-    texture3d<float> grade_a [[texture(3)]], sampler ae_smp_grade_a [[sampler(3)]],
-    texture3d<float> grade_b [[texture(4)]], sampler ae_smp_grade_b [[sampler(4)]]) {
+    texture2d<float> bend [[texture(0)]], sampler ae_smp_bend [[sampler(0)]],
+    texture2d<float> screen [[texture(1)]], sampler ae_smp_screen [[sampler(1)]],
+    texture2d<float> bloom [[texture(2)]], sampler ae_smp_bloom [[sampler(2)]],
+    texture2d<float> dof [[texture(3)]], sampler ae_smp_dof [[sampler(3)]],
+    texture2d<float> lens [[texture(4)]], sampler ae_smp_lens [[sampler(4)]],
+    texture3d<float> grade_a [[texture(5)]], sampler ae_smp_grade_a [[sampler(5)]],
+    texture3d<float> grade_b [[texture(6)]], sampler ae_smp_grade_b [[sampler(6)]]) {
     ae_composite_frag_out ae_out;
     float4 ae_frag_coord = ae_in.ae_frag_coord;
     float2 uv = ae_in.uv;
     constant Haze& haze = ae_params.haze;
     constant int& capture_channel = ae_params.capture_channel;
     constant float4x4& view_projection = ae_params.view_projection;
+    constant int& bend_on = ae_params.bend_on;
     constant int& bloom_on = ae_params.bloom_on;
     constant float& bloom_intensity = ae_params.bloom_intensity;
     constant int& dof_on = ae_params.dof_on;
+    constant int& lens_on = ae_params.lens_on;
     constant float& frame_exposure = ae_params.frame_exposure;
     constant int& tone_mapper = ae_params.tone_mapper;
     constant int& grade_on = ae_params.grade_on;
@@ -151,6 +159,9 @@ fragment ae_composite_frag_out ae_composite_fragment(
         }
         at = at + offset;
     }
+    if (bend_on != 0 && capture_channel == 0) {
+        at = at + bend.sample(ae_smp_bend, uv).xy;
+    }
     float3 radiance = screen.sample(ae_smp_screen, at).rgb;
     if (capture_channel != 0) {
         ae_out.FragColor = float4(radiance, 1.0);
@@ -162,6 +173,10 @@ fragment ae_composite_frag_out ae_composite_fragment(
     if (dof_on != 0) {
         float4 focused = dof.sample(ae_smp_dof, at);
         radiance = radiance + (focused.rgb - screen.sample(ae_smp_screen, at).rgb) * focused.w;
+    }
+    if (lens_on != 0) {
+        float4 over = lens.sample(ae_smp_lens, uv);
+        radiance = radiance * over.w + over.rgb;
     }
     float3 exposed = radiance * frame_exposure;
     float3 shown = tone_mapper == 1 ? ae3d_shaders_composite_pbr_neutral(exposed) : ae3d_shaders_composite_aces(exposed);
