@@ -70,6 +70,13 @@ A kind declares:
   swung, with the wrist straight (ikrig.hands_wrist_neutral): its front
   along the forearm, not where the take's relaxed wrist points it (a
   pistol's muzzle down by the thigh, not in at it);
+- `carry front`: carried before the trunk on its `aim` frame, standing and
+  at any gait, each hand on its grip, with no trunk aim and no look; for a
+  two-handed tool whose grips are closer together than the arms hang apart.
+  Without it such a tool rides at the side with its main hand and the second
+  hand does not reach its grip (the wheel gun's was 36 mm off). Needs an
+  `aim`. Aimed or put to its work, it goes there from the carry and back.
+  With a `gait run low|high` as well, it is carried at that ready;
 - `gait run low|high|carry`: how it is held while its holder runs (a gait
   whose feet are each down under half its cycle, read from the takes' foot
   contacts: `animator.running`) and it is not aimed: at the low ready
