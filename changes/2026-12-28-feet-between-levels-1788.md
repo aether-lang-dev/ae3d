@@ -4,6 +4,8 @@
 - A foot let go from the floor beside a tread was drawn on the tread's top in its first frame. It now rises to it.
 - A foot that touched with its toe 2 mm over a tread's edge was let down onto the floor in a frame. It now goes on down at a swing's pace.
 
+- A turn on the spot steps the foot the hips would cross first. Stopped on stairs with one foot a tread up, a figure turned its hips over the other foot, 98 mm past it; now that foot stays 19 mm clear.
+
 | Fastest joint | Before | Now |
 |---|---|---|
 | 840 turns asked back from twisted stances: joints over 15 rad/s | 21, the worst 24.6 | 5, the worst 19.6 |
