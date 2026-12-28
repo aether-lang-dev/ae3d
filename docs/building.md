@@ -216,7 +216,11 @@ Put `ae3d_dlss.dll` beside the program, or in `AE3D_STREAMLINE`, with
 Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`,
 `nvngx_dlss.dll`). Without it `engine.set_dlss` returns 0 and says why.
 `engine.dlss_available(e)` says whether to offer the modes, before
-`engine.run` too.
+`engine.run` too. The denoiser (`engine.set_denoiser`,
+[rendering.md](rendering.md#the-denoiser)) wants `sl.dlss_d.dll` and
+`nvngx_dlssd.dll` there as well; without them DLSS runs and the denoiser is
+refused in words. An `ae3d_dlss.dll` of an older engine is refused the same
+way: build it again.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
 both display curves against their native references. The surface-less
@@ -338,6 +342,8 @@ to read them.
 | `AE3D_GI=auto\|rt\|sky\|off` | the global illumination: the probes' (`rt`, where the GPU traces), the sky's light alone, none; `auto` the most the device does |
 | `AE3D_CLUSTERS=auto\|on\|off` | a big mesh drawn at the detail its distance needs, chosen on the device each frame ([rendering.md](rendering.md#the-cluster-cut)); `auto` wherever the device can |
 | `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 4 ultra performance, 6 DLAA) |
+| `AE3D_DENOISE=1` | the device's denoiser for the rays, where it has one |
+| `AE3D_GUIDE=n` | with the denoiser on, one of its guides in the frame's place (1 diffuse albedo, 2 specular, 3 facing, 4 the ray's distance) |
 | `AE3D_RENDER_SCALE=50` | draw the scene at half the window's size, the composite scaling it up |
 | `AE3D_TIME=HHMM` | the time of day, where a scene takes one |
 | `AE3D_WEATHER=rain\|snow\|dust\|storm\|overcast` | the weather over a scene that takes one; `AE3D_WEATHER_LEVEL` its strength, `AE3D_WEATHER_TURN=n` to come in `n` seconds |

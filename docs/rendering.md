@@ -1703,7 +1703,9 @@ shipped here: build with `AE3D_STREAMLINE_ROOT` naming the SDK
 (github.com/NVIDIA-RTX/Streamline; the C++ shim is compiled only then,
 a stub otherwise, so every other machine builds the same), and put the
 five runtime files from the SDK's `bin/x64` beside the program or in
-`AE3D_STREAMLINE`. Extra feature plugins can trigger unrelated startup warnings.
+`AE3D_STREAMLINE`. The denoiser below takes two more. The other plugins of the
+SDK are not asked for, and those lying there can say things at the start that
+have nothing to do with the program.
 
 Streamline retires frame resources through Vulkan presentation. Use a
 hidden window for unattended DLSS rendering. A surface-less backend
@@ -1743,6 +1745,79 @@ What it buys depends on where the frame's cost is: `zombie_city` at
 1080p with half a million figures, vertex-bound, goes from 73 fps under
 the temporal pass to 76 at quality and 84 at performance; a scene bound
 by its pixels gains by the render scale.
+
+### The denoiser
+
+A reflection by ray is one ray along the mirror's way, so a floor at roughness
+0.3 reflects as sharply as a polished one (#1643). The right ray is one of the
+surface's lobe, another each frame, and one ray of a lobe is noise until
+something folds many of them. `engine.set_denoiser(e, true)` before
+`engine.run`, or `AE3D_DENOISE=1`, asks for that something (#1998):
+
+```
+engine.set_denoiser(e, true)          // what the machine offers, or nothing
+engine.denoiser_available(e)          // whether to put it in a menu
+engine.denoiser_name(e)               // what it is here, "" where nothing is
+engine.denoiser_refused(e)            // why it is not on, in words
+engine.camera_cut(e)                  // the next frame is another place
+```
+
+A game asks for denoising and not for a product: which card, which driver and
+which files is the runtime's to say, and what it says is in
+`engine.denoiser_refused`. Where there is none the frame is the frame it was,
+with the temporal pass in place of the multisampling left out for it.
+`engine.set_dlss` is as it was. Under a DLSS mode the denoiser runs at that
+mode's render size; with no mode asked for, at the frame's own.
+
+Today there is one behind it, NVIDIA's DLSS Ray Reconstruction. It needs
+Vulkan with ray queries (without them it runs, and has no ray to clean), an
+RTX card and driver that offer it, a program with a window (as DLSS), and
+`sl.dlss_d.dll` and `nvngx_dlssd.dll` beside DLSS's five files. Another, the
+engine's own, would take the same pictures in the temporal pass's place.
+
+What it does to the frame while it is on:
+
+- The lit shader sends a ray of each surface's lobe (the GGX distribution of
+  the normals seen, Heitz 2018), a clear coat's too. The rays to the sun's
+  disc, to a lamp's face and for the occlusion are as many as under DLSS, but
+  each pixel draws its own from white noise: a pattern four pixels share is
+  detail to a denoiser, and stays.
+- The window's scene is drawn with four pictures beside its colour, the
+  *guides*: the diffuse albedo, the specular albedo (what the surface returns
+  of an even light at this angle, as the split sum has it, its coat over it),
+  the way the reflecting surface faces with its roughness, and how far the
+  reflection's ray went. They are linear, at the render size and one sample a
+  pixel. Hooks, wet ground, coats and impostors write what they are shaded
+  with; water writes itself over the ground under it by how much of it hides.
+- Blended things (glass, smoke, streaks) keep the guides of what is behind
+  them: a guide is one surface, and theirs is the one that stays.
+- Smoke in a mirror is part of the light the denoiser folds, not of a layer
+  over it. Each ray of a lobe goes through more or less of it by chance, so
+  its share is noise as the hit's is; and it moves as the reflection moves,
+  not as the mirror does. Its distance is the ray's when it hides more than
+  half of what is behind it.
+- The projection's nudges are 32 at the least, which the denoiser asks for.
+
+Off, none of it is there: no picture is held, no pipeline made, and the lit
+shader is the same SPIR-V with one specialization constant off, which the
+driver folds away. A capture channel and the views a program draws beside the
+window are drawn as ever.
+
+Turning it on while a game runs makes each of the scene's pipelines a second
+time, for the passes with the guides. That is a menu's work and not a frame's.
+`engine.camera_cut(e)` is for a cut to another camera or a player put
+somewhere else: DLSS, the denoiser, the temporal pass and the fog's grid start
+again there, rather than fading the last place out through the new one.
+
+A wrong albedo shows as a wrong colour, and a wrong facing as a smear, so look
+at the guides first: `AE3D_GUIDE=1` puts the diffuse albedo in the frame's
+place, `2` the specular, `3` the facing (its positive parts) and `4` the
+distance (white from a metre on).
+
+`tests/test_denoiser.ae` holds the refusal on any machine;
+`tests/test_dlss.ae` holds the denoiser on a card that has it: the scene's
+brightness, the guides at known surfaces, a floor and three balls of #1643 for
+their grain and how still they stand, and a cut.
 
 ### Temporal anti-aliasing
 

@@ -10,16 +10,22 @@
 // over its whole extent (the upscaler wrote the frame, not a corner of
 // it), and the picture is a sharper one than the same scene drawn at the
 // mode's render size and scaled by the composite alone -- what the mode
-// is for, measured as the mean gradient of the frame.
+// is for, measured as the mean gradient of the frame. And the denoiser in
+// its place (#1998, `denoised`), where the card runs one.
 
 import std.mem
 import std.os
 import ae3d.core
 import ae3d.engine
 import ae3d.vulkan
+import ae3d.vulkan (VKRenderer)
+import ae3d.vkframe
 import ae3d.loader
 import ae3d.platform
+import ae3d.png
 extern exit(code: int)
+extern calloc(n: int, size: int) -> ptr
+extern free(data: ptr)
 
 const WIDTH = 640
 const HEIGHT = 360
@@ -94,6 +100,302 @@ mean_rgb(pixels: ptr) -> float {
         at = at + 4
     }
     return (total as float) / (WIDTH * HEIGHT * 3)
+}
+
+// ── The denoiser (#1998) ────────────────────────────────────────────────
+//
+// DLSS Ray Reconstruction in DLSS's place, on a card that runs it: the lit
+// shader sends a ray of each surface's lobe, and the frame is made of those
+// rays and the guides drawn beside them. Measured is what #1643 asks of a
+// rough mirror: a floor at 0.3 in front of upright bars blurs them, without
+// the grain one ray a pixel leaves; and three balls before bars behind the
+// camera, at 0.05, 0.3 and 0.5, the first as sharp as it was.
+//
+// With AE3D_PROBE_PNG set to a folder every view is written there, and the
+// four guides with them: the numbers say little of what a wrong guide looks
+// like.
+
+keep(pixels: ptr, name: string) {
+    dir = core.text(os.getenv("AE3D_PROBE_PNG"))
+    if dir != "" { _w = png.write("${dir}/denoiser_${name}.png", pixels, WIDTH, HEIGHT) }
+}
+
+green_at(pixels: ptr, x: int, y: int) -> int { return mem.get_byte(pixels, (y * WIDTH + x) * 4 + 1) }
+
+// The mean step in green between neighbours along the rows of a window, as
+// #1643 has it.
+grain(pixels: ptr, x0: int, y0: int, w: int, h: int) -> float {
+    total = 0
+    y = y0
+    while y < y0 + h {
+        x = x0
+        while x < x0 + w - 1 {
+            d = green_at(pixels, x, y) - green_at(pixels, x + 1, y)
+            if d < 0 { d = 0 - d }
+            total = total + d
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return (total as float) / ((w - 1) * h) as float
+}
+
+// How much green a pixel of the window changes from a frame to the next while
+// nothing moves: what an eye sees as boiling.
+boil(backend: *Backend, cam: *Camera, light: *Light, x0: int, y0: int, w: int, h: int) -> float {
+    before = calloc(w * h, 1)
+    total = 0
+    k = 0
+    while k <= 8 {
+        pixels = frame(backend, cam, light, 1)
+        i = 0
+        while i < w * h {
+            now = green_at(pixels, x0 + i % w, y0 + i / w)
+            if k > 0 {
+                d = now - mem.get_byte(before, i)
+                if d < 0 { d = 0 - d }
+                total = total + d
+            }
+            mem.set_byte(before, i, now)
+            i = i + 1
+        }
+        k = k + 1
+    }
+    free(before)
+    return (total as float) / (w * h * 8) as float
+}
+
+// The device's time a frame, the mean of `frames`: its shadows, its scene and
+// all that comes after (DLSS and the denoiser too).
+device_ms(renderer: *VKRenderer, backend: *Backend, cam: *Camera, light: *Light, frames: int) -> float {
+    total = 0.0
+    k = 0
+    while k < frames {
+        _p = frame(backend, cam, light, 1)
+        total = total + vulkan.renderer_stage_ms(renderer, 0) + vulkan.renderer_stage_ms(renderer, 1) + vulkan.renderer_stage_ms(renderer, 2)
+        k = k + 1
+    }
+    return total / (frames as float)
+}
+
+glowing(backend: *Backend, at: Vec3, size: Vec3, r: float, g: float) {
+    m = loader.cube(1.0)
+    core.model_set_position(m, at.x, at.y, at.z)
+    core.model_set_scale(m, size.x, size.y, size.z)
+    core.model_matte(m, 0.0, 0.0, 0.0)
+    core.model_set_emissive(m, r, g, 0.0, 1.0)
+    core.model_update_matrix(m)
+    core.backend_add_model(backend, m)
+}
+
+// A red wall across z, `side` its side the bars stand on, with green bars
+// `wide` across and as far apart before it. They give their own light, so
+// that no lamp and no shadow is in what is read.
+bars(backend: *Backend, x: float, z: float, side: float, wide: float) {
+    glowing(backend, core.vec3(x, 6.0, z), core.vec3(40.0, 16.0, 0.2), 0.6, 0.0)
+    k = 0 - 8
+    while k <= 8 {
+        glowing(backend, core.vec3(x + (k as float) * wide * 2.0, 6.0, z + side * 0.4), core.vec3(wide, 16.0, 0.2), 0.0, 0.6)
+        k = k + 1
+    }
+}
+
+const FLOOR_X = 500.0
+const BALLS_X = 600.0
+const BALLS = 3
+
+// What the two views come to: the grain of the floor and of each ball, and
+// from 4 on how much each of the four boils.
+rough_views(backend: *Backend, cam: *Camera, light: *Light, name: string, into: ptr) {
+    out = (into as float[])[0..8]
+    see_floor(cam)
+    keep(frame(backend, cam, light, 48), "${name}_floor")
+    // The rows of the floor under the wall's foot, where the bars are seen.
+    out[0] = grain(vulkan.capture_pixels(), WIDTH / 4, HEIGHT * 3 / 4, WIDTH / 2, HEIGHT / 8)
+    out[4] = boil(backend, cam, light, WIDTH / 4, HEIGHT * 3 / 4, WIDTH / 2, HEIGHT / 8)
+    see_balls(cam)
+    keep(frame(backend, cam, light, 48), "${name}_balls")
+    k = 0
+    while k < BALLS {
+        at = core.camera_world_to_screen(cam, core.vec3(BALLS_X + ((k - 1) as float) * 2.0, 1.5, 0.0), WIDTH, HEIGHT)
+        out[k + 1] = grain(vulkan.capture_pixels(), at.x as int - 28, at.y as int - 28, 56, 56)
+        k = k + 1
+    }
+    k = 0
+    while k < BALLS {
+        at = core.camera_world_to_screen(cam, core.vec3(BALLS_X + ((k - 1) as float) * 2.0, 1.5, 0.0), WIDTH, HEIGHT)
+        out[k + 5] = boil(backend, cam, light, at.x as int - 28, at.y as int - 28, 56, 56)
+        k = k + 1
+    }
+}
+see_floor(cam: *Camera) {
+    core.camera_set_position(cam, core.vec3(FLOOR_X, 2.0, 5.0))
+    core.camera_look_at(cam, core.vec3(FLOOR_X, 1.0, 0.0 - 1.0))
+}
+see_balls(cam: *Camera) {
+    core.camera_set_position(cam, core.vec3(BALLS_X, 1.5, 5.0))
+    core.camera_look_at(cam, core.vec3(BALLS_X, 1.5, 0.0))
+}
+
+// A guide at a point of the world, 0 to 1 a channel.
+guide_at(backend: *Backend, cam: *Camera, light: *Light, guide: int, p: Vec3) -> Vec3 {
+    vkframe.set_guide_view(guide)
+    pixels = frame(backend, cam, light, 2)
+    vkframe.set_guide_view(0)
+    keep(pixels, "guide_${guide}")
+    at = core.camera_world_to_screen(cam, p, WIDTH, HEIGHT)
+    i = ((at.y as int) * WIDTH + (at.x as int)) * 4
+    return core.vec3((mem.get_byte(pixels, i) as float) / 255.0, (mem.get_byte(pixels, i + 1) as float) / 255.0,
+                     (mem.get_byte(pixels, i + 2) as float) / 255.0)
+}
+
+near(a: float, b: float, by: float) -> bool { return a - b < by && b - a < by }
+
+// `brightness` and `cam` are the first scene's, which is there still.
+denoised(renderer: *VKRenderer, backend: *Backend, cam: *Camera, light: *Light, brightness: float) {
+    if !vulkan.denoiser_offered("") {
+        println("  denoiser: SKIP ${vulkan.denoiser_refused()}")
+        return
+    }
+    check("the denoiser has a name: ${vulkan.denoiser_name()}", vulkan.denoiser_name() != "")
+    // The scene of the modes above, no ray in it: what is made of the guides
+    // alone. An albedo that is not the surface's own is a wrong colour here.
+    check("the denoiser is on", vulkan.renderer_set_denoiser(renderer, true) && vulkan.renderer_denoiser(renderer))
+    mean = mean_rgb(frame(backend, cam, light, 40))
+    println("  mean RGB: native ${brightness}, denoised ${mean}")
+    check("it survived its evaluation: ${vulkan.denoiser_refused()}", vulkan.renderer_denoiser(renderer))
+    check("asked for alone, it is no DLSS mode, and the frame is drawn whole", vulkan.renderer_dlss(renderer) == 0 && vulkan.renderer_render_scale(renderer) == 1.0)
+    check("the scene keeps its brightness", mean > brightness * 0.97 && mean < brightness * 1.03)
+    check("DLSS set under it takes its size", vulkan.renderer_set_dlss(renderer, 1) == 1 && vulkan.renderer_render_scale(renderer) == 0.5)
+    pixels = frame(backend, cam, light, 40)
+    mean = mean_rgb(pixels)
+    println("  mean RGB from half the pixels ${mean}")
+    check("and is evaluated at it", vulkan.renderer_denoiser(renderer) && vulkan.renderer_dlss(renderer) == 1)
+    check("drawn to its edges, as bright", lit_at(pixels, 2, HEIGHT - 3) && lit_at(pixels, WIDTH - 3, HEIGHT - 3) && mean > brightness * 0.97 && mean < brightness * 1.03)
+    check("turned off, DLSS stays", !vulkan.renderer_set_denoiser(renderer, false) && vulkan.renderer_dlss(renderer) == 1)
+    _p = frame(backend, cam, light, 4)
+    check("and still runs", vulkan.renderer_dlss(renderer) == 1)
+
+    if !vulkan.renderer_ray_query(renderer) {
+        println("  denoiser: SKIP its rays, there is no ray query")
+        _o = vulkan.renderer_set_dlss(renderer, 0)
+        return
+    }
+    vulkan.renderer_set_ray_reflections(renderer, 40.0, 0.6)
+    bars(backend, FLOOR_X, 0.0 - 4.0, 1.0, 0.45)
+    ground = loader.cube(1.0)
+    core.model_set_scale(ground, 40.0, 0.2, 12.0)
+    core.model_set_position(ground, FLOOR_X, 0.0 - 0.1, 1.0)
+    core.model_matte(ground, 0.9, 0.9, 0.9)
+    core.model_set_pbr(ground, 1.0, 0.3)
+    core.backend_add_model(backend, ground)
+    box = loader.cube(1.0)
+    core.model_set_position(box, FLOOR_X + 2.0, 0.5, 0.0)
+    core.model_matte(box, 0.8, 0.4, 0.1)
+    core.backend_add_model(backend, box)
+    bars(backend, BALLS_X, 9.0, 0.0 - 1.0, 2.0)
+    k = 0
+    while k < BALLS {
+        ball = loader.sphere(0.8, 48, 32)
+        core.model_set_position(ball, BALLS_X + ((k - 1) as float) * 2.0, 1.5, 0.0)
+        core.model_matte(ball, 0.9, 0.9, 0.9)
+        rough = 0.05
+        if k == 1 { rough = 0.3 }
+        if k == 2 { rough = 0.5 }
+        core.model_set_pbr(ball, 1.0, rough)
+        core.backend_add_model(backend, ball)
+        k = k + 1
+    }
+
+    kept = calloc(16, 8)
+    mirror = (kept as float[])[0..8]
+    denoised_at = kept + 64
+    lobes = (denoised_at as float[])[0..8]
+    _d = vulkan.renderer_set_dlss(renderer, 6)
+    rough_views(backend, cam, light, "dlss", kept)
+    see_floor(cam)
+    alone_ms = device_ms(renderer, backend, cam, light, 60)
+    _n = vulkan.renderer_set_denoiser(renderer, true)
+    rough_views(backend, cam, light, "rays", denoised_at)
+    see_floor(cam)
+    denoised_ms = device_ms(renderer, backend, cam, light, 60)
+    check("it survived the rays: ${vulkan.denoiser_refused()}", vulkan.renderer_denoiser(renderer))
+    names = ["the floor at 0.3", "the ball at 0.05", "the ball at 0.3", "the ball at 0.5"]
+    for k in 0..4 {
+        println("  ${names[k]}: a step of ${mirror[k]} and a change a frame of ${mirror[k + 4]} with DLSS, ${lobes[k]} and ${lobes[k + 4]} denoised")
+    }
+    println("  the device's ms a frame at ${WIDTH}x${HEIGHT}: DLAA ${alone_ms}, denoised ${denoised_ms}")
+    check("the polished ball keeps its bars", lobes[1] > mirror[1] * 0.8)
+    check("the floor at 0.3 is no mirror any more", lobes[0] < mirror[0])
+    check("nor the ball at 0.3", lobes[2] < mirror[2])
+    // A step of 2 of 255 is under the one part in fifty an eye tells apart
+    // (Weber's fraction) from a mid grey up.
+    for k in 0..4 { check("${names[k]} holds still", lobes[k + 4] < 2.0) }
+    free(kept)
+
+    // The guides, where they are known. The ground is a metal: no diffuse, its
+    // colour in the mirror; it faces up, and the wall is metres from it. The
+    // box is matte: its colour, and no more of a mirror than its 4 percent.
+    on_ground = core.vec3(FLOOR_X, 0.0, 2.0)
+    on_box = core.vec3(FLOOR_X + 2.0, 0.5, 0.5)
+    g = guide_at(backend, cam, light, 1, on_box)
+    println("  the box's diffuse albedo ${g.x} ${g.y} ${g.z}")
+    check("the matte box is what it was painted", near(g.x, 0.8, 0.02) && near(g.y, 0.4, 0.02) && near(g.z, 0.1, 0.02))
+    g = guide_at(backend, cam, light, 1, on_ground)
+    check("a metal has no diffuse", g.x < 0.02 && g.y < 0.02 && g.z < 0.02)
+    g = guide_at(backend, cam, light, 2, on_ground)
+    println("  the ground's specular albedo ${g.x}")
+    check("a metal mirrors its colour", g.x > 0.7 && g.x < 0.95 && near(g.x, g.z, 0.02))
+    g = guide_at(backend, cam, light, 2, on_box)
+    check("the matte box hardly mirrors", g.x < 0.1)
+    g = guide_at(backend, cam, light, 3, on_ground)
+    check("the ground faces up", g.y > 0.98 && g.x < 0.02 && g.z < 0.02)
+    g = guide_at(backend, cam, light, 4, on_ground)
+    check("its ray goes further than a metre", g.x > 0.98)
+
+    // A cut: from the floor to the balls in one frame, told and not.
+    see_balls(cam)
+    settled = copied(frame(backend, cam, light, 48))
+    see_floor(cam)
+    _f = frame(backend, cam, light, 24)
+    see_balls(cam)
+    untold = off_by(frame(backend, cam, light, 1), settled)
+    see_floor(cam)
+    _g = frame(backend, cam, light, 24)
+    see_balls(cam)
+    vulkan.renderer_camera_cut(renderer)
+    first = frame(backend, cam, light, 1)
+    keep(first, "cut")
+    told = off_by(first, settled)
+    println("  the first frame after a cut is off the settled one by ${told} of 255 told of it, ${untold} not")
+    check("told of a cut, it shows no more of the last place", told <= untold + 0.5)
+    free(settled)
+    _x = vulkan.renderer_set_denoiser(renderer, false)
+    _y = vulkan.renderer_set_dlss(renderer, 0)
+    vulkan.renderer_set_ray_reflections(renderer, 0.0, 0.4)
+}
+
+copied(pixels: ptr) -> ptr {
+    out = calloc(WIDTH * HEIGHT, 4)
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        mem.set_byte(out, i, mem.get_byte(pixels, i))
+        i = i + 1
+    }
+    return out
+}
+off_by(a: ptr, b: ptr) -> float {
+    total = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if i % 4 != 3 {
+            d = mem.get_byte(a, i) - mem.get_byte(b, i)
+            if d < 0 { d = 0 - d }
+            total = total + d
+        }
+        i = i + 1
+    }
+    return (total as float) / (WIDTH * HEIGHT * 3) as float
 }
 
 main() {
@@ -228,6 +530,7 @@ main() {
         drift = again - native
         if drift < 0.0 { drift = 0.0 - drift }
         check("and the frame is the native one again", drift < native * 0.1)
+        denoised(renderer, &backend, cam, light, brightness)
     }
 
     core.backend_cleanup(&backend)
