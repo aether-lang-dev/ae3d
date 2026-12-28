@@ -162,8 +162,9 @@ void ae3d_dlss_denoiser_release(void);
    runtime that is loaded only for a program that wants it. See
    docs/rendering.md, "Low latency". */
 
-/* Before ae3d_dlss_load: the parts wanted beside DLSS. */
-enum { AE3D_DLSS_WANT_LATENCY = 1 };
+/* Before ae3d_dlss_load: the parts wanted beside DLSS. Frame generation goes
+   by Reflex's marks: wanting it wants them. */
+enum { AE3D_DLSS_WANT_LATENCY = 1, AE3D_DLSS_WANT_FRAMES = 2 };
 void ae3d_dlss_want(int parts);
 
 /* Where in its frame a program is: sl::PCLMarker's own numbers. */
@@ -196,6 +197,48 @@ int ae3d_dlss_latency_mark(int marker);
 /* The last frames' mean from the start of their simulation to the end of the
    device's work on them, in milliseconds; 0 where there is none to tell. */
 double ae3d_dlss_latency_ms(void);
+
+/* --- Frame Generation ----------------------------------------------------------
+
+   Frames made between two that were drawn, from both of them, their depth and
+   how each pixel moved, and shown in their turn by the runtime, which stands
+   in the swapchain's place for it. Two files more (sl.dlss_g.dll,
+   nvngx_dlssg.dll) and Reflex's. The swapchain is made with its part of the
+   runtime loaded where it is on and unloaded where it is off, so that off it
+   stands between nothing. See docs/rendering.md, "Frame generation". */
+
+/* 1 when its files, and Reflex's, are beside the runtime's. Loads nothing. */
+int ae3d_dlss_frames_installed(const char *directory);
+
+/* Whether the device makes them, by the runtime's own answer: after the
+   device exists and before its first swapchain. ae3d_dlss_last_error says why
+   not. */
+int ae3d_dlss_frames_supported(void *vk_physical_device);
+
+/* Its part of the runtime in or out: with no swapchain there, before the next
+   is made. 1 when it is as asked. */
+int ae3d_dlss_frames_load(int on);
+
+/* So many between each two that are drawn, from the next present on; 0 for
+   none, what they are made in kept. After Reflex is on. */
+int ae3d_dlss_frames_options(int frames);
+
+/* What a frame's own are made from, on the token of ae3d_dlss_begin_frame:
+   its depth and motion where ae3d_dlss_tag did not name them already, the
+   picture before the interface was drawn over it, and the interface alone,
+   its colour multiplied by its coverage. All of them are read at the
+   present, in the layouts named. */
+int ae3d_dlss_frames_inputs(const ae3d_dlss_image *depth, const ae3d_dlss_image *motion, void *command_buffer);
+int ae3d_dlss_frames_pictures(const ae3d_dlss_image *scene, const ae3d_dlss_image *interface_over, void *command_buffer);
+
+/* After a present: how many frames were shown since this was last asked, the
+   drawn ones with them; the most that can be made between two; the least
+   width or height it takes. 0 with ae3d_dlss_last_error when something it was
+   given is not right, and then it has to be turned off. */
+int ae3d_dlss_frames_state(int *shown, int *most, int *least);
+
+/* What it holds on the device let go: turned off for longer than a menu. */
+void ae3d_dlss_frames_release(void);
 
 const char *ae3d_dlss_last_error(void);
 void ae3d_dlss_shutdown(void);

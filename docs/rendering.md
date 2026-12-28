@@ -1854,6 +1854,60 @@ to show it is not in it. `AE3D_LOW_LATENCY=0` times a run without holding
 anything back, for the other half of a comparison; a profiled run prints
 `profile input_age_ms` at its end.
 
+### Frame generation
+
+Two frames that were drawn, their depth and how each pixel moved between them
+are enough to make frames that lie between, and
+`engine.set_frame_generation(e, 1)` before `engine.run`, or
+`AE3D_FRAME_GENERATION=1`, has one made and shown between each two (#1999).
+The picture moves more smoothly and nothing else changes: the world steps and
+the input is read as often as before, and a drawn frame is shown after the one
+made to go before it, so what the hand does is seen a little later. It is for
+a scene drawn often enough to be played already.
+
+```
+engine.set_frame_generation(e, 1)     // so many between two; how many it is
+engine.frame_generation_available(e)  // whether to put it in a menu
+engine.frame_generation_most(e)       // the most the machine makes, once it was on
+engine.frame_generation_refused(e)    // why there are none, in words
+engine.hold_frame_generation(e, true) // none for now: a menu, a loading screen
+engine.fps(e), engine.shown_fps(e)    // drawn, and shown: two numbers
+```
+
+It is asked for as the denoiser is, by what it does. Today it is NVIDIA's
+Frame Generation through Streamline, on Vulkan: `sl.dlss_g.dll` and
+`nvngx_dlssg.dll` beside DLSS's files and low latency's, loaded for a program
+that asks before the start and for no other. It runs with DLSS and without.
+It wants:
+
+- a presentation that does not wait for the display (`engine.set_present`,
+  mailbox or immediate): on Vulkan it takes no vertical sync. Turned to
+  vertical sync while it is on, it goes off and says so;
+- low latency, which it brings with it at level 1 at the least and gives back
+  as it was asked for when it goes;
+- the graphics card and Windows' settings to allow it, which is the runtime's
+  to say (`frame_generation_refused` tells hardware-accelerated GPU scheduling
+  off from a driver too old and a card that does not do it).
+
+The runtime reads the scene's depth, its motion vectors and its camera, the
+picture before the interface was drawn over it, and the interface alone, so a
+score stays where it is while the scene moves behind it. The interface is the
+engine's overlay (`ae3d.hud`); what a program draws into the picture itself is
+part of the scene. A cut (`engine.camera_cut`) makes no frame between the two
+places. An interface over the whole frame is seen without being told, and
+nothing is made under it.
+
+The runtime stands in the swapchain's place, so the swapchain is made again as
+it goes on and off, and off there is nothing between the frame and the display
+and no image held. Something it cannot use turns it off for good, in words,
+and the frames drawn go on. A motion blur whose shutter is a share of the
+frame is cut by as many pictures as the frame has become; one given in seconds
+is not.
+
+`engine.fps` counts what was drawn, as it always did, and `engine.shown_fps`
+the made frames too. Tell a player both or the first. A profiled run prints
+`profile drawn_fps` and `shown_fps` at its end.
+
 ### Temporal anti-aliasing
 
 `engine.set_taa(e, on)`, or `AE3D_TAA=1`. The projection is nudged a

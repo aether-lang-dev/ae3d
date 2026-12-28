@@ -98,7 +98,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, 
     set_light_only, light_only, STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, add_device_hooks, FRAMES, WINDOW_FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
     VIEW_FRAME_CELLS, set_sharing, view_frame_new, view_frame_in, view_frame_out, view_frame_free, view_frame_on, view_blit,
-    start, shutdown, ready, resize, set_present, present_name_now, present_mode_now, frame_begin, frame_end, flush_uploads,
+    start, shutdown, ready, resize, swapchain_again, set_present, present_waits, present_name_now, present_mode_now, frame_begin, frame_end, flush_uploads,
     add_hooks, frame_wait, frame_done, set_fence_wait_ms, hold_fence, frame_bgr, frame_commands, frame_slot, frame_image, frame_view, frame_format,
     remake, frame_offscreen, frame_hosted, frame_copyable, frame_width, frame_height, render_width, render_height, recording, pass_open,
     offscreen_width, offscreen_height, draw, draw_range, draw_instance_runs, set_additive, set_shade_size, draw_indirect, draw_cut, draw_pulled, draw_sky, draw_sky_frame, cloud_pass, sky_capture_pass, set_screen_quad, set_blend, set_normal_map, set_emissive_map, set_surface_map, set_layer_maps, set_pose_bank, set_copies_moved, set_damage_mask,
@@ -117,7 +117,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, 
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
     denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, set_guide_view, guide_view,
-    LATENCY_LEVELS, latency_available, latency_refused, set_low_latency, low_latency, latency_ms, turn_begun, turn_simulated,
+    LATENCY_LEVELS, latency_available, latency_refused, set_low_latency, low_latency, set_low_latency_least, latency_ms, turn_begun, turn_simulated, set_between, between_inputs, camera_wanted,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
     set_sky_mat4, set_sky_clip_mat4, set_composite_haze, set_tone_mapper, set_grade, water_word, set_water_int, set_water_float, set_water_vec3,
@@ -150,6 +150,7 @@ extern ae3d_dlss_latency_options(level: int, limit_us: int) -> int
 extern ae3d_dlss_latency_sleep() -> int
 extern ae3d_dlss_latency_mark(marker: int) -> int
 extern ae3d_dlss_latency_ms() -> float
+extern ae3d_dlss_frames_inputs(depth: ptr, motion: ptr, command_buffer: ptr) -> int
 extern ae3d_dlss_last_error() -> string
 
 // The frame slots: the window's frames take the first WINDOW_FRAMES in turn,
@@ -664,7 +665,15 @@ var g_latency_supported = false
 var g_latency_why = ""
 var g_latency = 0
 var g_latency_cap = 0
+var g_latency_asked = 0
+var g_latency_least = 0
 var g_turn_open = false
+// What makes frames between the drawn ones (set_between): whether it reads
+// this frame, whether the frame has a camera yet, and whether its token was
+// told its camera, its depth and its motion (run_dlss, between_inputs).
+var g_between_reads = false
+var g_camera_now = false
+var g_scene_told = false
 
 // The hooks.
 struct FrameHook {
@@ -1581,7 +1590,12 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_latency_why = ""
     g_latency = 0
     g_latency_cap = 0
+    g_latency_asked = 0
+    g_latency_least = 0
     g_turn_open = false
+    g_between_reads = false
+    g_camera_now = false
+    g_scene_told = false
     g_dlss_failed = false
     g_dlss_camera_set = false
     g_dlss_reset = false
@@ -1607,6 +1621,7 @@ start(width: int, height: int, measure: bool = true) -> bool {
     vktargets.pick_samples(g_samples_wanted)
     if !vktargets.choose_formats(vkdevice.surface()) { return false }
     if !vkhost.start() { return false }
+    vkdevice.frames_ask()
     if !vktargets.create_frame(vkdevice.surface(), width, height) { return false }
     if !vktargets.create_passes() { return false }
     if !vktargets.create_framebuffers() { return false }
@@ -2092,6 +2107,17 @@ set_present(mode: int) {
     if vktargets.present() != mode { resize(vktargets.width(), vktargets.height()) }
 }
 
+// The swapchain made again as it is at the next frame's start, or as a resize
+// that is waiting already will have it.
+swapchain_again() {
+    if !g_ready || g_needs_resize || vktargets.offscreen() { return }
+    resize(vktargets.width(), vktargets.height())
+}
+
+// Whether the presentation asked for waits for the display's refresh; the
+// surface may not have offered another (present_name_now).
+present_waits() -> bool { return vktargets.present_wanted() == vktargets.PRESENT_FIFO }
+
 // The presentation in force, by name (fifo, mailbox, immediate).
 present_mode_now() -> int { return vktargets.present() }
 present_name_now() -> string { return vktargets.present_name(vktargets.present()) }
@@ -2440,7 +2466,7 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     g_depth_split = false
     g_depth_resolved = false
     wanted = (!g_light_only && (g_ssr_enabled || g_ssao_enabled || g_taa_enabled || g_dlss_mode != 0 || g_dof_enabled || g_motion_blur)) ||
-             g_scene_depth_wanted || program_reads_depth() || vkfog.enabled() || over_wanted()
+             g_scene_depth_wanted || (g_between_reads && !g_view_frame) || program_reads_depth() || vkfog.enabled() || over_wanted()
     if wanted && depth_resolvable() {
         ensure_camdepth()
         g_depth_split = vktargets.camdepth_framebuffer() != null
@@ -6170,8 +6196,10 @@ frame_end() -> bool {
     latency_mark(MARK_PRESENT_START)
     res = vk.vkQueuePresentKHR(vkdevice.present_queue(), present as ptr)
     latency_mark(MARK_PRESENT_END)
-    // The frame's token is spent, whoever took it.
+    // The frame's token is spent, whoever took it, and what was said on it.
     g_turn_open = false
+    g_camera_now = false
+    g_scene_told = false
     if profiler.on() {
         if g_present_section < 0 { g_present_section = profiler.section("vulkan: present") }
         profiler.add(g_present_section, presenting)
@@ -6353,6 +6381,8 @@ set_low_latency(level: int, cap: int) -> int {
         }
         return 0
     }
+    g_latency_asked = wanted
+    if wanted < g_latency_least { wanted = g_latency_least }
     if wanted == g_latency && cap == g_latency_cap { return g_latency }
     limit = 0
     if wanted > 0 && cap > 0 { limit = 1000000 / cap }
@@ -6365,6 +6395,16 @@ set_low_latency(level: int, cap: int) -> int {
     g_latency = wanted
     g_latency_cap = cap
     return g_latency
+}
+
+// The least level there is while something goes by it (ae3d.vkbetween, whose
+// frames are timed by the marks), 0 for whatever was asked. False where the
+// device has none to give.
+set_low_latency_least(least: int) -> bool {
+    if least > 0 && !latency_available() { return false }
+    g_latency_least = least
+    if !latency_available() { return true }
+    return set_low_latency(g_latency_asked, g_latency_cap) >= least
 }
 
 // From the start of a frame's simulation to the end of the device's work on
@@ -6655,6 +6695,7 @@ dlss_camera(view: ptr, projection: ptr, prev_view: ptr, prev_projection: ptr, ji
     words[85] = 0
     if g_dlss_reset { words[85] = 1 }
     g_dlss_camera_set = true
+    g_camera_now = true
 }
 
 // One of the four images DLSS is handed, at `index`.
@@ -6696,10 +6737,7 @@ run_dlss(source: int) -> int {
     read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
     rw = vktargets.render_width()
     rh = vktargets.render_height()
-    dlss_image(0, vktargets.camdepth_image(), vktargets.camdepth_memory(), vktargets.camdepth_view(), read, rw, rh,
-               vktargets.depth_format(), vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
-    dlss_image(1, vktexture.image_of(velocity), vktexture.memory_of(velocity), vktexture.view(velocity), read, rw, rh,
-               vktargets.velocity_format(), vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
+    scene_images(velocity)
     dlss_image(2, vktexture.image_of(source), vktexture.memory_of(source), vktexture.view(source), read, rw, rh,
                vktargets.scene_format(), vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
     dlss_image(3, vktexture.image_of(output), vktexture.memory_of(output), vktexture.view(output), vk.IMAGE_LAYOUT_GENERAL,
@@ -6754,6 +6792,7 @@ run_dlss(source: int) -> int {
     b.dstAccessMask = vk.ACCESS_SHADER_READ_BIT
     vk.vkCmdPipelineBarrier(commands, stages, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             0, 0, null, 0, null, 1, (&b) as ptr)
+    g_scene_told = tagged
     if !evaluated {
         return reject_dlss_frame()
     }
@@ -6762,6 +6801,42 @@ run_dlss(source: int) -> int {
     g_bound_texture = 0
     g_bound_normal = 0
     return output
+}
+
+// Frames made between the drawn ones are wanted (ae3d.vkbetween): the scene's
+// depth and its camera are kept for them, whatever else reads them.
+set_between(on: bool) { g_between_reads = on }
+
+// Whether something reads the frame's camera (dlss_camera): the upscale, or
+// what makes frames between this one and the last.
+camera_wanted() -> bool { return g_dlss_mode != 0 || (g_between_reads && !g_view_frame) }
+
+// What a frame between this one and the last is made from, but for the
+// pictures: the camera, the scene's depth and how each pixel moved, said on
+// the frame's token where its DLSS did not say them. For the frame's end.
+// False on a frame that has no scene, or whose scene was not kept: there is
+// nothing to make one from.
+between_inputs() -> bool {
+    velocity = vktargets.velocity_texture()
+    if g_view_frame || g_capture_bypass || g_light_only || !g_post_active || velocity == 0 || vktargets.camdepth_view() == null { return false }
+    if !g_camera_now || !g_depth_resolved { return false }
+    if g_scene_told { return true }
+    if !turn_token() || ae3d_dlss_set_constants(g_dlss_camera) != 1 { return false }
+    g_dlss_reset = false
+    scene_images(velocity)
+    return ae3d_dlss_frames_inputs(g_dlss_images, g_dlss_images + DLSS_IMAGE_BYTES, commands_now()) == 1
+}
+
+// The first two of the images Streamline is handed: the scene's depth and the
+// motion vectors, at the size it was drawn.
+fn scene_images(velocity: int) {
+    read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    rw = vktargets.render_width()
+    rh = vktargets.render_height()
+    dlss_image(0, vktargets.camdepth_image(), vktargets.camdepth_memory(), vktargets.camdepth_view(), read, rw, rh,
+               vktargets.depth_format(), vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
+    dlss_image(1, vktexture.image_of(velocity), vktexture.memory_of(velocity), vktexture.view(velocity), read, rw, rh,
+               vktargets.velocity_format(), vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)
 }
 
 // Stop sampling the output immediately. The command buffer may still

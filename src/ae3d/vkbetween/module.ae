@@ -1,0 +1,368 @@
+// ae3d.vkbetween -- frames made between the drawn ones on the Vulkan backend
+// (#1999), on contrib.vulkan.vk, through the frame's hooks (ae3d.vkframe).
+//
+// A frame the device draws and the one before it, the scene's depth and how
+// each pixel moved are enough to make the frames between the two, and to
+// show each in its turn. The picture moves more smoothly; the world does not
+// step more often and the input is not read more often, and a drawn frame is
+// held back until the ones made to go before it were shown. So it is for a scene already
+// drawn often enough to be played, and the rate drawn and the rate shown are
+// two numbers, never one.
+//
+// One seam: a program asks for so many between each two (set_frames) and
+// gets what the device offers, or a reason in words (refused). Today that is
+// NVIDIA's Frame Generation through Streamline, which stands in the
+// swapchain's place (vkdevice.between_swapchain) and goes by low latency's
+// marks (vkframe.set_low_latency_least). Off, no image is held, nothing is
+// copied, and the swapchain is the driver's own.
+//
+// What it is handed beside the scene's depth, motion and camera
+// (vkframe.between_inputs) is two pictures of the frame's size: the scene
+// before the interface was drawn over it, copied out ahead of the overlay,
+// and the interface alone (vkoverlay.cover). With them a score or a map is
+// kept where it stands instead of being dragged along with what moves behind.
+
+import contrib.vulkan.vk
+import std.io
+import std.string
+import ae3d.vkdevice
+import ae3d.vkhost
+import ae3d.vkframe
+import ae3d.vkoverlay
+
+exports (
+    set_frames, frames, most, refused, available, hold, held, making, made
+)
+
+extern ae3d_vkbetween_scene(context: ptr)
+extern ae3d_vkbetween_finish(context: ptr)
+extern ae3d_vkbetween_collect(context: ptr)
+extern ae3d_vkbetween_release(context: ptr)
+extern ae3d_dlss_frames_options(count: int) -> int
+extern ae3d_dlss_frames_pictures(scene: ptr, interface_over: ptr, command_buffer: ptr) -> int
+extern ae3d_dlss_frames_state(shown: ptr, most: ptr, least: ptr) -> int
+extern ae3d_dlss_frames_release()
+extern ae3d_dlss_last_error() -> string
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const IMAGE_BYTES = 48               // ae3d_dlss_image, as ae3d.vkframe lays it out
+
+var g_hooked = false
+var g_frames = 0                     // so many between two, as asked
+var g_most = 0                       // and at most, by the runtime; 0 before it has said
+var g_held = false                   // none for now (hold)
+var g_making = 0                     // what the runtime was last told
+var g_dropped = false                // turned off in a frame's middle: the swapchain to be made again
+var g_why = ""
+var g_settled = false                // the swapchain was made again since it was asked for
+var g_owed = false                   // what it holds on the device is to be let go, the device idle
+var g_made: long = 0                 // the frames made and shown so far, the drawn ones not among them
+var g_asked_since = 0                // the frames drawn with some made since the runtime was last asked
+
+struct Picture {
+    image: ptr
+    memory: ptr
+    view: ptr
+}
+var g_scene = Picture { image: null, memory: null, view: null }
+var g_over = Picture { image: null, memory: null, view: null }
+var g_copied = false                 // the scene's picture is this frame's
+
+available() -> bool { return vkframe.ready() && vkdevice.frames_supported() && vkframe.latency_available() }
+frames() -> int { return g_frames }
+// The most between two the device makes; 1 until it has been on once, since
+// only then does the runtime say.
+most() -> int {
+    if !available() { return 0 }
+    if g_most > 0 { return g_most }
+    return 1
+}
+// Why there are none of those asked for; empty where there are.
+refused() -> string { return g_why }
+
+fn refuse(why: string) -> int {
+    g_why = string.copy(why)
+    vkdevice.fail(why)
+    return 0
+}
+
+// So many frames made between each two that are drawn from now on, 0 for
+// none; how many it is. Refused with the reason in refused and the backend's
+// last error. The swapchain is made again, at the next frame's start, as a
+// change of presentation makes it.
+set_frames(count: int) -> int {
+    wanted = count
+    if wanted < 0 { wanted = 0 }
+    if wanted == 0 {
+        g_why = ""
+        end()
+        return 0
+    }
+    if !vkframe.ready() { return refuse("Vulkan has not started") }
+    if !vkdevice.frames_supported() { return refuse(vkdevice.frames_why()) }
+    if g_most > 0 && wanted > g_most { wanted = g_most }
+    if wanted == g_frames { return g_frames }
+    // Every way to wait for the display's refresh is one it does not take on
+    // Vulkan (DLSS-G Programming Guide, 22.5).
+    if vkframe.present_waits() {
+        return refuse("frame generation needs a presentation that does not wait for the display: mailbox or immediate in place of vertical sync")
+    }
+    if !vkframe.set_low_latency_least(1) {
+        return refuse("frame generation goes by low latency, which is refused here: ${vkframe.latency_refused()}")
+    }
+    if !g_hooked {
+        g_hooked = vkframe.add_hooks(vkframe.STAGE_MEASURE, (&ae3d_vkbetween_scene) as ptr, (&ae3d_vkbetween_collect) as ptr,
+                                     (&ae3d_vkbetween_release) as ptr, null) &&
+                   vkframe.add_hooks(vkframe.STAGE_READ, (&ae3d_vkbetween_finish) as ptr, null, null, null)
+        if !g_hooked { return refuse("the frame has no room for another module's part") }
+    }
+    was = g_frames
+    g_frames = wanted
+    g_why = ""
+    if was == 0 {
+        g_dropped = false
+        g_settled = false
+        vkframe.set_between(true)
+        vkdevice.set_between_wanted(true)
+        vkframe.swapchain_again()
+    }
+    return g_frames
+}
+
+fn end() {
+    if g_frames == 0 { return }
+    if g_making > 0 { _o = tell(0) }
+    g_frames = 0
+    g_making = 0
+    g_asked_since = 0
+    g_owed = true
+    vkframe.set_between(false)
+    vkdevice.set_between_wanted(false)
+    _l = vkframe.set_low_latency_least(0)
+    // Off, the runtime has no business between the frame and the display, and
+    // what it held goes as the swapchain does (release_hook).
+    vkframe.swapchain_again()
+}
+
+// Something given to it, or something it said, was not right: off, in words,
+// and the frames drawn go on. Not from inside a frame's recording, which its
+// images may be a part of: the frame's end does it (g_dropped).
+fn drop(why: string) {
+    if g_dropped { return }
+    g_dropped = true
+    g_why = string.copy(why)
+    io.stderr_write("ae3d: frame generation off: ${why}\n")
+}
+
+// None for now, what they are made in kept: a menu, a loading screen, a
+// picture that stands still. The program says; an interface over the whole
+// frame is seen without being told.
+hold(on: bool) { g_held = on }
+held() -> bool { return g_held }
+// How many are being made between the last two frames.
+making() -> int { return g_making }
+// The frames made and shown since the start, by the runtime's count, which
+// leaves one out where it came too late to be shown. The drawn ones are not
+// among them: what was shown is the two together.
+made() -> long { return g_made }
+
+fn tell(count: int) -> bool {
+    if count == g_making { return true }
+    if ae3d_dlss_frames_options(count) != 1 { return false }
+    g_making = count
+    return true
+}
+
+fn image_dropped(p: *Picture) {
+    vkhost.image_free(vkhost.VKImage { image: p.image, memory: p.memory, view: p.view })
+    p.image = null
+    p.memory = null
+    p.view = null
+}
+
+fn image_made(p: *Picture, usage: int) -> bool {
+    if p.image != null { return true }
+    made = vkhost.image(vkframe.frame_width(), vkframe.frame_height(), 1, vkframe.frame_format(), vk.SAMPLE_COUNT_1_BIT, usage,
+                        vk.IMAGE_ASPECT_COLOR_BIT)
+    p.image = made.image
+    p.memory = made.memory
+    p.view = made.view
+    return p.image != null && p.view != null
+}
+
+const SCENE_USAGE = vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+const OVER_USAGE = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+
+fn turned(at: ptr, image: @keep ptr, from: int, to: int, src_access: int, dst_access: int) {
+    b = at as *VkImageMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    b.oldLayout = from
+    b.newLayout = to
+    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.image = image
+    b.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    b.subresourceRange.levelCount = 1
+    b.subresourceRange.layerCount = 1
+    b.srcAccessMask = src_access
+    b.dstAccessMask = dst_access
+}
+
+// Whether frames are made between this one and the last: they are on, the
+// runtime stands in the swapchain's place, and nothing holds them.
+fn wanted_now() -> bool { return g_frames > 0 && !g_held && !g_dropped && vkdevice.between() }
+
+// The scene's picture copied out before the overlay goes over it: the frame's
+// image moved from presenting to be copied from, and back.
+@c_callback("ae3d_vkbetween_scene")
+scene_hook(context: ptr) {
+    g_copied = false
+    if !wanted_now() { return }
+    if !vkframe.frame_copyable() {
+        drop("the surface's images cannot be copied from, and the scene without its interface is one of what it reads")
+        return
+    }
+    if !image_made(&g_scene, SCENE_USAGE) {
+        drop("no memory for the scene's picture")
+        return
+    }
+    commands = vkframe.frame_commands()
+    frame = vkframe.frame_image()
+    bars = calloc(2, sizeof(VkImageMemoryBarrier))
+    second = bars + sizeof(VkImageMemoryBarrier)
+    present = vk.IMAGE_LAYOUT_PRESENT_SRC_KHR
+    source = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    into = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    turned(bars, frame, present, source, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+    // The last frame's is let go: the runtime read it before the present it
+    // was for gave this queue back.
+    turned(second, g_scene.image, vk.IMAGE_LAYOUT_UNDEFINED, into, 0, vk.ACCESS_TRANSFER_WRITE_BIT)
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 2, bars)
+    region = calloc(1, sizeof(VkImageCopy)) as *VkImageCopy
+    region.srcSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    region.srcSubresource.layerCount = 1
+    region.dstSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    region.dstSubresource.layerCount = 1
+    region.extent.width = vkframe.frame_width()
+    region.extent.height = vkframe.frame_height()
+    region.extent.depth = 1
+    vk.vkCmdCopyImage(commands, frame, source, g_scene.image, into, 1, region as ptr)
+    free(region as ptr)
+    turned(bars, frame, source, present, vk.ACCESS_TRANSFER_READ_BIT, vk.ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+    turned(second, g_scene.image, into, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, null, 0, null, 2, bars)
+    free(bars)
+    g_copied = true
+}
+
+fn described(at: ptr, p: *Picture, usage: int) {
+    handles = (at as ptr[])[0..3]
+    handles[0] = p.image
+    handles[1] = p.memory
+    handles[2] = p.view
+    words = ((at + 24) as uint32[])[0..(IMAGE_BYTES - 24) / 4]
+    words[0] = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    words[1] = vkframe.frame_width()
+    words[2] = vkframe.frame_height()
+    words[3] = vkframe.frame_format()
+    words[4] = usage
+}
+
+// The interface's picture, and all of it named on the frame's token; or none
+// made this time, where the frame has nothing to make them from.
+@c_callback("ae3d_vkbetween_finish")
+finish_hook(context: ptr) {
+    if g_frames == 0 { return }
+    count = 0
+    if g_copied && wanted_now() && vkframe.between_inputs() {
+        if g_most == 0 { ask() }
+        if g_most > 0 && g_frames > g_most { g_frames = g_most }
+        if !image_made(&g_over, OVER_USAGE) || !vkoverlay.cover(g_over.view, vkframe.frame_width(), vkframe.frame_height()) {
+            drop("no memory for the interface's picture")
+        } else if !g_dropped {
+            images = calloc(2, IMAGE_BYTES)
+            described(images, &g_scene, SCENE_USAGE)
+            described(images + IMAGE_BYTES, &g_over, OVER_USAGE)
+            if ae3d_dlss_frames_pictures(images, images + IMAGE_BYTES, vkframe.frame_commands()) == 1 {
+                count = g_frames
+            } else {
+                drop(ae3d_dlss_last_error())
+            }
+            free(images)
+        }
+    }
+    if vkdevice.between() && !tell(count) { drop(ae3d_dlss_last_error()) }
+    if g_making > 0 { g_asked_since = g_asked_since + 1 }
+}
+
+// What the runtime says of the presents since it was last asked: how many
+// were shown, the most it makes, the least size it takes, and whether what
+// it was given is right.
+fn ask() {
+    told = calloc(3, 4)
+    words = (told as int[])[0..3]
+    ok = ae3d_dlss_frames_state(told, told + 4, told + 8) == 1
+    // Shown at its own time, on a thread of its own: a present's may be told
+    // of at the next asking, and the sum comes right.
+    if g_making > 0 {
+        extra = words[0] - g_asked_since
+        g_made = g_made + extra as long
+        g_asked_since = 0
+    }
+    if words[1] > 0 { g_most = words[1] }
+    small = vkframe.frame_width()
+    if vkframe.frame_height() < small { small = vkframe.frame_height() }
+    least = words[2]
+    free(told)
+    if !ok {
+        drop(ae3d_dlss_last_error())
+    } else if least > 0 && small < least {
+        drop("the frame is ${small} pixels on its short side, and frame generation takes ${least} at the least")
+    }
+}
+
+@c_callback("ae3d_vkbetween_collect")
+collect_hook(context: ptr) {
+    if g_frames == 0 { return }
+    // The presentation was changed under it, or its part would not load.
+    if g_settled && !vkdevice.between() {
+        if vkframe.present_name_now() == "fifo" {
+            drop("the presentation waits for the display, which frame generation does not take")
+        } else {
+            drop(vkdevice.last_error())
+        }
+    }
+    if g_making > 0 { ask() }
+    if g_dropped {
+        g_dropped = false
+        why = g_why
+        end()
+        g_why = why
+        vkdevice.fail(g_why)
+    }
+}
+
+// The frame's images go, and these were its size. Nothing is made over the
+// change; the next frame says again what it wants.
+@c_callback("ae3d_vkbetween_release")
+release_hook(context: ptr) {
+    if g_making > 0 && vkdevice.between() { _o = tell(0) }
+    g_making = 0
+    g_copied = false
+    image_dropped(&g_scene)
+    image_dropped(&g_over)
+    g_asked_since = 0
+    g_settled = g_frames > 0
+    if g_owed {
+        g_owed = false
+        ae3d_dlss_frames_release()
+    }
+    if !vkframe.ready() || !vkdevice.frames_supported() {
+        // The device goes: what was asked goes with it.
+        g_frames = 0
+        g_most = 0
+        g_held = false
+        g_dropped = false
+    }
+}
