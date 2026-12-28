@@ -73,6 +73,8 @@ struct Draw {
     int sway_mode;
     vec4 sway;
     int meadow;
+    float streak_rest;
+    vec4 streak;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;
@@ -187,6 +189,8 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 dry[12];
+    int dry_count;
 };
 struct Grid {
     vec4 dims;
@@ -2056,6 +2060,9 @@ void main() {
         metal = own.metal;
         own_alpha = own.alpha;
         own_light = own.emissive;
+    }
+    if (draw.points != 0 && material.blend == 1 && own_alpha * material.alpha * ParticleAlpha < 0.00196) {
+        discard;
     }
     vec4 told = vec4(vec3(1.0), 1.0);
     float own_layer = material.anisotropy.w > 7.5 ? 8.0 : 0.0;

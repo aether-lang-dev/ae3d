@@ -37,7 +37,8 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memset(p: ptr, value: int, n: long) -> ptr
 
-const FRAMES = 2
+const FRAMES = 4                    // ae3d.vkframe's: the window's slots, then the views'
+const WINDOW_FRAMES = 2             // and its WINDOW_FRAMES
 const MAX_CROWDS = 8
 const TIERS = 3
 // How many models may draw one tier: a figure's parts -- a body and its
@@ -51,10 +52,11 @@ const PARTS = 16
 // their counts copied from the sort's after it ran.
 const SORT_DRAWS = 7
 const SEEN = 6
-const DRAWS = 103
+const DRAWS = 103                   // the shader's ROUTE_TAIL counts them too
 const GRAPH_LIMIT = 64
-// Route command tail: one word pointing at this frame's list, then
-// the reserved IDs, then one block of candidates per frame fence.
+// Route command tail, after the commands: one word pointing at this
+// frame's list, then the reserved IDs, then one block of candidates per
+// frame slot.
 const ROUTE_TAIL = 1 + GRAPH_LIMIT * (FRAMES + 1)
 const COMMAND_BYTES = 20
 // The sort's push constants: the count and whether there are three tiers,
@@ -84,7 +86,7 @@ struct DeviceCrowdState {
     candidate_radius: float
     graph_ids: ptr
     graph_count: int
-    routes: bool                   // immutable route seeds shared by both frame slots
+    routes: bool                   // immutable route seeds shared by every frame slot
     seconds: float
     state: ptr                     // VkBuffer[FRAMES]
     state_memory: ptr              // VkDeviceMemory[FRAMES]
@@ -352,6 +354,55 @@ release_record(c: *DeviceCrowdState) {
 // when the device has no compute for it.
 create(capacity: int) -> int { return allocate_crowd(capacity, false) }
 
+// Slot `i`'s state buffer made and mapped. It is written by the CPU and read
+// by the sort: in the device's own memory where the host can see it (the
+// BAR: sixteen megabytes a frame at half a million, which read from system
+// memory over the bus cost the sort more than the sort), and in system
+// memory where it cannot. False when it would not make.
+state_make(c: *DeviceCrowdState, i: int) -> bool {
+    host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+    state_bufs = (c.state as ptr[])[0..FRAMES]
+    state_mems = (c.state_memory as ptr[])[0..FRAMES]
+    state_maps = (c.state_mapped as ptr[])[0..FRAMES]
+    bytes = c.capacity * 32
+    if c.routes { bytes = c.capacity * 48 }
+    made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host)
+    if made.buffer == null { made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, host) }
+    if made.buffer == null { return false }
+    out = cell()
+    r = vk.vkMapMemory(vkdevice.device(), made.memory, 0, vk.WHOLE_SIZE, 0, out)
+    mapped = taken(out)
+    if r != vk.SUCCESS {
+        vkhost.device_buffer_free(made)
+        return false
+    }
+    state_bufs[i] = made.buffer
+    state_mems[i] = made.memory
+    state_maps[i] = mapped
+    return true
+}
+
+// The state slot `i` writes this frame, made and named in the slot's set the
+// first time a view is drawn in it; null when it would not make.
+state_now(c: *DeviceCrowdState, i: int) -> ptr {
+    maps = (c.state_mapped as ptr[])[0..FRAMES]
+    if maps[i] != null { return maps[i] }
+    if !state_make(c, i) { return null }
+    info = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+    info.buffer = (c.state as ptr[])[0..FRAMES][i]
+    info.range = vk.WHOLE_SIZE
+    w = calloc(1, sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+    w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    w.dstSet = (c.sets as ptr[])[0..FRAMES][i]
+    w.descriptorCount = 1
+    w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+    w.pBufferInfo = info as ptr
+    vk.vkUpdateDescriptorSets(vkdevice.device(), 1, w as ptr, 0, null)
+    free(w as ptr)
+    free(info as ptr)
+    return maps[i]
+}
+
 allocate_crowd(capacity: int, routes: bool) -> int {
     if !vkframe.ready() || g_pipeline == null || capacity <= 0 { return 0 }
     slot = 0 - 1
@@ -381,32 +432,12 @@ allocate_crowd(capacity: int, routes: bool) -> int {
     c.parts = calloc(TIERS, 4)
     host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
     state_bufs = (c.state as ptr[])[0..FRAMES]
-    state_mems = (c.state_memory as ptr[])[0..FRAMES]
-    state_maps = (c.state_mapped as ptr[])[0..FRAMES]
+    // The window's slots' now; a view's the first time one is drawn (fill).
     i = 0
-    copies = FRAMES
+    copies = WINDOW_FRAMES
     if routes { copies = 1 }
     while i < copies {
-        // The state is written by the CPU and read by the sort: in the
-        // device's own memory where the host can see it (the BAR: sixteen
-        // megabytes a frame at half a million, which read from system
-        // memory over the bus cost the sort more than the sort), and in
-        // system memory where it cannot.
-        bytes = capacity * 32
-        if routes { bytes = capacity * 48 }
-        made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host)
-        if made.buffer == null { made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, host) }
-        state_bufs[i] = made.buffer
-        state_mems[i] = made.memory
-        if made.buffer == null {
-            free_crowd(c)
-            return 0
-        }
-        out = cell()
-        r = vk.vkMapMemory(vkdevice.device(), made.memory, 0, vk.WHOLE_SIZE, 0, out)
-        state_maps[i] = taken(out)
-        if r != vk.SUCCESS {
-            state_maps[i] = null
+        if !state_make(c, i) {
             free_crowd(c)
             return 0
         }
@@ -484,7 +515,7 @@ allocate_crowd(capacity: int, routes: bool) -> int {
                 if b == 0 {
                     slot_at = i
                     if routes { slot_at = 0 }
-                    info.buffer = state_bufs[slot_at]
+                    if state_bufs[slot_at] != null { info.buffer = state_bufs[slot_at] }
                 }
                 if b >= 1 && b <= 3 { info.buffer = tier_bufs[b - 1] }
                 if b == 9 { info.buffer = c.seen }
@@ -654,7 +685,7 @@ create_routes(pos: @keep ptr, yaw: @keep ptr, phase: @keep ptr, col: @keep ptr, 
     return handle
 }
 
-// frame_begin waited for this slot. The other slot may still be
+// frame_begin waited for this slot. Another slot may still be
 // writing, so read only the finished list, never the shared header.
 collect_candidates(c: *DeviceCrowdState, slot: int) {
     pending = (c.candidate_pending as int[])[0..FRAMES]
@@ -746,8 +777,9 @@ fill(handle: int, pos: @keep ptr, yaw: @keep ptr, phase: @keep ptr, col: @keep p
     if pos == null || yaw == null || phase == null || n <= 0 { return 0 }
     taken_n = n
     if taken_n > c.capacity { taken_n = c.capacity }
-    job = CrowdFill { facing: 0.0, rates: null, out: (c.state_mapped as ptr[])[0..FRAMES][vkframe.frame_slot()], pos: pos, yaw: yaw, phase: phase,
-                      col: col, start: start }
+    into = state_now(c, vkframe.frame_slot())
+    if into == null { return 0 }
+    job = CrowdFill { facing: 0.0, rates: null, out: into, pos: pos, yaw: yaw, phase: phase, col: col, start: start }
     jobs.parallel_for(fill_block, taken_n, 8192, (&job) as ptr)
     c.count = taken_n
     return taken_n

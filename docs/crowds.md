@@ -97,7 +97,7 @@ second. At yaw zero, forward is +Z. Positive yaw turns toward +X.
 An optional final argument, `facing`, adds a mesh yaw offset in radians
 after motion. It changes the returned mesh yaw and leaves velocity intact.
 The constructor copies the columns into 48 bytes per figure shared by
-both frame slots. Release the input columns after construction. Add the
+every frame slot. Release the input columns after construction. Add the
 models to the scene as usual and call `device_crowd_time` each frame.
 Use elapsed seconds since the start of the route. The shader uses
 single precision, so avoid absolute wall clock timestamps. Seeking and
