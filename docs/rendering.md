@@ -395,9 +395,21 @@ as it runs: `impostor.bake_begin` reads the parts and hands the views to the
 job pool's background workers, `bake_done` says when they are ready and
 `bake_wait` takes them, so the start waits for nothing and the models are
 drawn as they are until then; `impostor.register` gives the pictures names
-the renderer loads as it loads files. `impostor.bake` is the same at once: 0.7 s on eight
+the renderer loads as it loads files, and `impostor.unregister` lets those
+copies go once it has (18.9 MB a kind). `impostor.bake` is the same at once: 0.7 s on eight
 threads for a tree of 12,360 triangles, which is why it is the last choice at
 a start.
+
+**A file missing or old.** `impostor.load` returns null, with the reason in
+`impostor.last_error`, for a file of the three that is not there, pictures of
+another size than the JSON says, and files baked by another
+`impostor.VERSION`; `impostor.model` returns null without both textures.
+`impostor.stand_in` then changes no part and returns false, so the trees are
+drawn as they are.
+
+**Letting go.** Take the stand-in off its parts
+(`core.model_clear_instance_lods`), or the parts out of the scene, then
+`impostor.dispose` it: the levels of every part share its hooks.
 
 **The pictures.** 12 by 12 views over the upper half of a sphere, laid out
 as half an octahedron unfolded, so they lie evenly and none is wasted under
@@ -497,6 +509,10 @@ distance where the error is a pixel. `hlod.bake(models, distance)` does the
 same in a program for models it makes; `hlod.reduce` gives the mesh alone.
 Models baked about the origin and drawn elsewhere, or many times, are given
 their common parent as `hlod.group`'s second argument.
+
+`hlod.load` returns null, with the reason in `hlod.last_error`, for a missing
+file or one of another version, and `hlod.group` null where there is nothing
+to change to; the models are then drawn as they are.
 
 **What it does not do.** Instanced models are left out, as they have distance
 levels of their own. A thing that gives off light gets no picture. A stand-in
@@ -3698,7 +3714,8 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   -1 and takes nothing. Each returns the level (1 to 3). The model owns a
   mesh given to `model_add_instance_lod` and frees it with itself;
   `model_add_instance_lod_model` keeps a copy of the model it is given.
-  `model_clear_instance_lods` lets them all go.
+  `model_clear_instance_lods` lets them all go, and the renderer frees what
+  it held of them before its next frame.
 - The choice is per cluster of copies (the clusters the culling cuts, above),
   made for the camera as each frame begins, for every visible model with
   levels whether it is drawn or not: the distance from the eye to the nearest
@@ -3859,8 +3876,8 @@ nearer than it was taken.
 
 A change is dithered over 0.25 s (`set_fade`), each level drawn at the pixels
 the other leaves, and few things begin one in the same frame. A cut of the
-camera, a thing out of view and a camera's first frame take the right level
-at once. A level comes in with the thing's own motion, so nothing smears at
+camera, a thing out of view, a clock set back and a camera's first frame take
+the right level at once. A level comes in with the thing's own motion, so nothing smears at
 speed. A part that is in the lists of both levels stays whole.
 
 One level casts, in the shadow maps and to the rays: the one the window's
@@ -3868,6 +3885,12 @@ camera shows, or what `set_shadow_level(g, shown, caster)` says. With ray
 shadows keep the caster within a pixel of what is shown. A level drawn by lit
 hooks, an impostor, casts through the level before it, and OpenGL, which draws
 no lit hooks, keeps to that level.
+
+Models may go while the group stays. A level whose models are all freed, the
+far one unloaded or the near ones of a part of the world left behind, is
+passed over: the next finer level that is there is drawn and casts, else the
+next coarser. With the anchor freed the group stays as it is, a change under
+way ended.
 
 Free the group (`lodgroup.free_of`) before its models. `tests/test_lodgroup.ae`
 holds the choice, the fade, the cut, the caster and the motion.

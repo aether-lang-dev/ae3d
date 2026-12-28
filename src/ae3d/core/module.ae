@@ -91,10 +91,10 @@ exports (
     instances_clusterable, instances_cluster, refresh_instance_clusters, model_instances_changed, set_ranged_instance_uploads, ranged_instance_uploads, instance_upload_bytes, instance_upload_reset, instance_upload_add, instance_dirty_whole, instance_dirty_moved, instance_dirty_count, instance_dirty_lo, instance_dirty_hi, instance_dirty_clear, INSTANCE_RANGES, instance_runs, instance_runs_by, RUN_LIMIT, pick_copy_of_place,
     instance_runs_of, run_first, run_count,
     InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated, model_add_instance_lod_simplified, model_instance_lod_error, model_simplified,
-    model_drawn, model_casting, model_solid_now, model_fade_now, model_fade_turn, set_lod_release, LOD_CUT, LOD_CUT_SPEED,
+    model_drawn, model_casting, model_solid_now, model_fade_now, model_fade_turn, set_lod_release, LOD_CUT, LOD_CUT_SPEED, LOD_CUT_FAR,
     model_add_instance_lod_model, model_hide_instances_past, model_add_instance_stand_in, model_set_instance_lod_fade, model_instance_lod_fade,
     instance_lod_caster, instance_lod_drawn, instance_lod_fades, instance_lod_fade_at, instance_lod_fade_run, set_instance_lod_camera, set_instance_lod_hooks,
-    LOD_FADING, LOD_CAMERAS, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
+    LOD_FADING, LOD_CAMERAS, levels_retired, level_retired_take, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
     model_instance_lod_distance, model_instance_lod_copies, instance_lod_at, instance_lod_model, instance_lod_mesh,
     instance_lod_material, instance_lod_levels, instance_lod_levels_from, model_set_shadow_mesh, model_shadow_mesh, model_set_ray_mesh, model_ray_mesh,
     shadow_level_mesh,
@@ -3129,8 +3129,10 @@ var g_lod_release: ptr = null
 set_lod_release(release: @keep ptr) { g_lod_release = release }
 
 // Which of the scene's cameras the levels are chosen for from here on (0 the
-// window's, a view's 1 to LOD_CAMERAS - 1), and the scene's clock in
-// seconds, which a change of level fades by (model_set_instance_lod_fade).
+// window's, a view's 1 to LOD_CAMERAS - 2, the last a probe's, whose faces
+// come one by one through it and take each level at once), and the scene's
+// clock in seconds, which a change of level fades by
+// (model_set_instance_lod_fade).
 var g_instance_lod_camera = 0
 var g_instance_lod_clock = 0.0
 set_instance_lod_camera(camera: int, clock: float) {
@@ -6894,6 +6896,9 @@ const LOD_FADING = 7
 // was put elsewhere.
 const LOD_CUT = 5.0
 const LOD_CUT_SPEED = 400.0
+// And metres that are elsewhere whatever the time between two choices: the
+// models were out of the picture while the camera went that far.
+const LOD_CUT_FAR = 40.0
 
 struct LodCamera {
     // The level each cluster is drawn at, byte[], chosen once a frame
@@ -6906,10 +6911,12 @@ struct LodCamera {
     eye: Vec3
     scale: float                   // and at which scale (instance_lod_scale)
     clock: float                   // and when (set_instance_lod_camera)
-    // Where changes are faded (model_set_instance_lod_fade): the level each
-    // cluster is drawn at, LOD_FADING while it changes, byte[]; the level it
+    // Where changes are faded (model_set_instance_lod_fade), and null where
+    // they are not: whether the last choice was, and the level each cluster
+    // is drawn at, LOD_FADING while it changes, byte[]; the level it
     // comes from, byte[]; when it began, float[]; and the clusters that are
     // changing, int[].
+    faded: bool
     drawn: ptr
     from: ptr
     began: ptr
@@ -7208,12 +7215,41 @@ model_clear_instance_lods(m: *Model) {
     model_geometry_changed(m)
 }
 
+// The levels let go while a renderer still held their meshes, materials and
+// hooks' sets: a renderer's to free, which it does before it draws again,
+// before it takes any model out and at its end.
+var g_levels_retired: ptr = null   // list of *Model
+
+level_free(level: *Model) {
+    if level.vbo == 0 && level.vao == 0 && !level.materials_held && level.lit_hook_draw == null {
+        model_free(level)
+        return
+    }
+    if g_levels_retired == null { g_levels_retired = list.new() }
+    list.add_raw(g_levels_retired, level as ptr)
+}
+
+levels_retired() -> int {
+    if g_levels_retired == null { return 0 }
+    return list.size(g_levels_retired)
+}
+
+// One of them, off the list: the caller frees what it holds on the device,
+// then the model (model_free).
+level_retired_take() -> *Model {
+    n = levels_retired()
+    if n == 0 { return null }
+    level = list.get_raw(g_levels_retired, n - 1) as *Model
+    list.remove(g_levels_retired, n - 1)
+    return level
+}
+
 instance_lods_free(m: *Model) {
     if m.instance_lods == null { return }
     l = m.instance_lods as *InstanceLods
     k = 1
     while k <= l.count {
-        if instance_lod_at(l, k).model != null { model_free(instance_lod_at(l, k).model) }
+        if instance_lod_at(l, k).model != null { level_free(instance_lod_at(l, k).model) }
         k = k + 1
     }
     free(l.levels)
@@ -7276,11 +7312,13 @@ instance_lod_levels(m: *Model, eye: Vec3, frame: int) -> ptr {
         lod_camera_free(s)
         s.capacity = c.clusters
         s.chosen = calloc(c.clusters, 1)
-        s.drawn = calloc(c.clusters, 1)
-        s.from = calloc(c.clusters, 1)
-        s.began = calloc(c.clusters, 8)
-        s.fading = calloc(c.clusters, 4)
         fresh = true
+    }
+    if l.fade > 0.0 && s.drawn == null {
+        s.drawn = calloc(s.capacity, 1)
+        s.from = calloc(s.capacity, 1)
+        s.began = calloc(s.capacity, 8)
+        s.fading = calloc(s.capacity, 4)
     }
     copies = (l.copies as int[])[0..MAX_INSTANCE_LODS + 1]
     k = 0
@@ -7296,7 +7334,9 @@ instance_lod_levels(m: *Model, eye: Vec3, frame: int) -> ptr {
     if l.fade > 0.0 {
         moved = v3_len(v3_sub(eye, s.eye))
         since = g_instance_lod_clock - s.clock
-        cut = fresh || (moved > LOD_CUT && moved > since * LOD_CUT_SPEED) ||
+        // A clock set back is a cut as well, and a probe's faces are.
+        cut = fresh || !s.faded || since < 0.0 || g_instance_lod_camera == LOD_CAMERAS - 1 || moved > LOD_CUT_FAR ||
+              (moved > LOD_CUT && moved > since * LOD_CUT_SPEED) ||
               s.scale > g_instance_lod_scale * 1.25 || g_instance_lod_scale > s.scale * 1.25
         fade_levels(l, s, c, eye, cut)
     }
@@ -7305,17 +7345,22 @@ instance_lod_levels(m: *Model, eye: Vec3, frame: int) -> ptr {
     s.eye = eye
     s.scale = g_instance_lod_scale
     s.clock = g_instance_lod_clock
+    s.faded = l.fade > 0.0
     return s.chosen
 }
 
 lod_camera_free(s: *LodCamera) {
     if s.chosen == null { return }
     free(s.chosen)
-    free(s.drawn)
-    free(s.from)
-    free(s.began)
-    free(s.fading)
+    if s.drawn != null {
+        free(s.drawn)
+        free(s.from)
+        free(s.began)
+        free(s.fading)
+    }
     s.chosen = null
+    s.drawn = null
+    s.faded = false
     s.capacity = 0
     s.fades = 0
 }

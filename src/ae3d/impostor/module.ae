@@ -44,8 +44,8 @@ import ae3d.shaderlib (vec2, vec3, vec4, splat2, splat3, splat4, xy, rgb, xyz, d
 
 exports (
     Impostor, bake, bake_with, bake_begin, bake_done, bake_wait, free_of, save, load, last_error,
-    error, distance, bytes, model, hooks, hooks_of, albedo_pixels, surface_pixels, atlas_size, name_atlases, register, stand_in,
-    dispose, VIEWS, CELL, SHEET,
+    error, distance, bytes, model, hooks, hooks_of, albedo_pixels, surface_pixels, atlas_size, name_atlases, register, unregister, stand_in,
+    dispose, VIEWS, CELL, SHEET, VERSION,
     hemi_grid, hemi_dir, HemiViews, hemi_views, HemiFrame, hemi_frame, hemi_at, cell_uv, Seen, seen_in,
     turned, unturned, quat_between, strewn
 )
@@ -53,6 +53,9 @@ exports (
 extern calloc(count: int, size: int) -> ptr
 extern malloc(n: long) -> ptr
 extern free(p: ptr)
+extern fopen(path: string, mode: string) -> ptr
+extern fclose(f: ptr) -> int
+extern fread(buffer: ptr, size: long, count: long, f: ptr) -> long
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern pow(x: float, y: float) -> float
 
@@ -64,6 +67,9 @@ const VIEWS = 12
 const CELL = 128
 // The sheet's squares each way.
 const SHEET = 6
+// Of what the files hold and how the hooks read it: one more whenever either
+// changes, so files baked before are refused and baked again, not drawn wrong.
+const VERSION = 1
 // Samples each way a texel is looked at through.
 const SAMPLES = 4
 const VERTEX_FLOATS = 9
@@ -405,8 +411,16 @@ hooks_of(m: *Impostor) -> *LitHooks {
 
 // The model that draws it: `colour` and `surface` the renderer's textures of
 // its two atlases, `spirv` its hooks' (ae3d.impostorspirv; null on OpenGL).
-// The caller's, as any model; the impostor may go once it is made.
+// The caller's, as any model; the impostor may go once it is made. Null, with
+// the reason in last_error, where there is no impostor or the renderer has not
+// both textures (0, a picture that would not load): what it stands for is then
+// drawn as it is (stand_in, hlod.group).
 model(m: *Impostor, colour: int, surface: int, spirv: *LitSpirv) -> *Model {
+    g_error = ""
+    if m == null || colour == 0 || surface == 0 {
+        g_error = "a stand-in needs an impostor and both its textures"
+        return null
+    }
     out = core.model_new()
     core.model_set_name(out, "impostor")
     row = SHEET + 1
@@ -461,9 +475,17 @@ model(m: *Impostor, colour: int, surface: int, spirv: *LitSpirv) -> *Model {
 // The parts of one thing (a tree's wood, its leaves), each instanced over the
 // same places, drawn past `distance` as the one stand-in `far`: the first
 // part carries it and the others hide, all casting on through their own
-// meshes (core.model_add_instance_stand_in). False where a part cannot take
-// another level.
+// meshes (core.model_add_instance_stand_in). False, and no part changed, where
+// there is no stand-in or a part cannot take another level.
 stand_in(parts: ptr, far: *Model, distance: float) -> bool {
+    if far == null || distance <= 0.0 || list.size(parts) == 0 { return false }
+    for k in 0..list.size(parts) {
+        part = list.get_raw(parts, k) as *Model
+        if part == null || part == far { return false }
+        levels = core.model_instance_lod_count(part)
+        if levels >= core.MAX_INSTANCE_LODS { return false }
+        if levels > 0 && (core.instance_lod_model(part, levels) == null || distance <= core.model_instance_lod_distance(part, levels)) { return false }
+    }
     ok = true
     i = 0
     while i < list.size(parts) {
@@ -476,7 +498,8 @@ stand_in(parts: ptr, far: *Model, distance: float) -> bool {
 }
 
 // A stand-in `model` made, gone with its hooks: take it off what draws it
-// first (core.model_clear_instance_lods, engine.remove_model).
+// first (core.model_clear_instance_lods, engine.remove_model). Its two
+// textures stay the renderer's, for the next stand-in of the same files.
 dispose(m: *Model) {
     if m == null { return }
     h = core.model_lit_hooks(m) as *LitHooks
@@ -1343,6 +1366,14 @@ register(m: *Impostor, stem: string) {
     m.surface = null
 }
 
+// The pictures register gave names to let go, once the renderer has loaded
+// them: 18.9 MB of memory a kind at the sizes as made.
+unregister(stem: string) {
+    colour, surface = name_atlases(stem)
+    picture.unregister(colour)
+    picture.unregister(surface)
+}
+
 // Written beside each other: `<stem>.png`, `<stem>_surface.png` and
 // `<stem>.json`, which says how they are laid out, how large the model is and
 // the error left, in metres. "" when written, else why not.
@@ -1352,6 +1383,7 @@ save(m: *Impostor, stem: string) -> string {
     if !written("${stem}.png", m.albedo, side) { return "cannot write ${stem}.png" }
     if !written("${stem}_surface.png", m.surface, side) { return "cannot write ${stem}_surface.png" }
     o = json.obj()
+    json.object_set_raw(o, "version", json.from_int(VERSION))
     json.object_set_raw(o, "views", json.from_int(m.views))
     json.object_set_raw(o, "cell", json.from_int(m.cell))
     json.object_set_raw(o, "centre", three(m.centre))
@@ -1400,9 +1432,33 @@ three_of(o: ptr, key: string) -> Vec3 {
                      json.get_number(json.array_get_raw(a, 2)))
 }
 
+// What a PNG says it is wide, where it is square, by its first 24 bytes: 0 for
+// no such file or another shape.
+png_side(path: string) -> int {
+    f = fopen(path, "rb")
+    if f == null { return 0 }
+    head = calloc(24, 1)
+    got = fread(head, 1 as long, 24 as long, f)
+    _c = fclose(f)
+    side = 0
+    if got == (24 as long) {
+        b = (head as uint8[])[0..24]
+        wide = 0
+        high = 0
+        for i in 0..4 {
+            wide = wide * 256 + (b[16 + i] as int)
+            high = high * 256 + (b[20 + i] as int)
+        }
+        if (b[1] as int) == 80 && (b[2] as int) == 78 && (b[3] as int) == 71 && wide == high { side = wide }
+    }
+    free(head)
+    return side
+}
+
 // What `save` wrote of `<stem>`, without its pictures: the renderer reads
 // those by their names (name_atlases). Null, with the reason in last_error,
-// when there is none.
+// when a file of the three is missing, they were baked by another VERSION, or
+// the pictures are not of the size the JSON says.
 load(stem: string) -> *Impostor {
     g_error = ""
     text, err = fs.read("${stem}.json")
@@ -1415,6 +1471,13 @@ load(stem: string) -> *Impostor {
     if o == null || json.object_get_raw(o, "views") == null || json.object_get_raw(o, "axes") == null {
         g_error = "${stem}.json is not an impostor's"
         if o != null { json.free(o) }
+        return null
+    }
+    version = 0
+    if json.object_get_raw(o, "version") != null { version = json.get_int(json.object_get_raw(o, "version")) }
+    if version != VERSION {
+        g_error = "${stem}.json was baked by version ${version} of ae3d.impostor and this is ${VERSION}: bake it again (tools/bake_far)"
+        json.free(o)
         return null
     }
     m = heap.new(Impostor)
@@ -1433,5 +1496,21 @@ load(stem: string) -> *Impostor {
     m.through_colour = three_of(o, "transmission_colour")
     m.error = json.get_number(json.object_get_raw(o, "error"))
     json.free(o)
+    if m.views < 2 || m.cell < 1 || m.axes.x <= 0.0 || m.axes.y <= 0.0 || m.axes.z <= 0.0 || m.error <= 0.0 {
+        g_error = "${stem}.json is not an impostor's"
+        free_of(m)
+        return null
+    }
+    colour, surface = name_atlases(stem)
+    for k in 0..2 {
+        path = colour
+        if k == 1 { path = surface }
+        side = png_side(path)
+        if side != atlas_size(m) {
+            g_error = "${path} is not the picture ${stem}.json was baked with, ${atlas_size(m)} texels a side (${side}; 0 for no such file)"
+            free_of(m)
+            return null
+        }
+    }
     return m
 }
