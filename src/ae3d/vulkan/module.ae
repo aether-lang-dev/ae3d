@@ -66,6 +66,9 @@ import ae3d.decals
 import ae3d.decals (Decal, DecalSet)
 import ae3d.cascades
 import ae3d.lampshadows
+import ae3d.shelter
+import ae3d.shelter (Shelter, ShelterStats)
+import ae3d.vkshelter
 
 exports (
     VKRenderer, SubmissionCounts,
@@ -73,7 +76,7 @@ exports (
     available, device_name, last_error, frames_lost, set_native_window, native_window_kind,
     VKTarget, target_create, target_wrap, target_destroy, target_image, target_width, target_height, target_pixels,
     renderer_set_target, renderer_wait, device_handle, physical_handle, instance_handle, queue_family, TARGET_FORMAT, TARGET_LAYOUT,
-    renderer_morph_stats, renderer_morph_report, renderer_read_vertices, renderer_read_posed, renderer_time_morph,
+    renderer_shelter_stats, renderer_morph_stats, renderer_morph_report, renderer_read_vertices, renderer_read_posed, renderer_time_morph,
     renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_seen_asks, renderer_set_clear_color,
     renderer_report_map_casters, skin_traced,
     renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, fragment_sample, fragments_blended, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
@@ -335,6 +338,17 @@ struct VKRenderer {
     lamp_copy: ptr
     lamp_move: ptr
     lamp_corners: ptr
+    // What stands over the falling things (#2003, ae3d.shelter): the tiles,
+    // what goes into them, the frame that was gathered in and how many tiles
+    // had been placed by then, and which making of the atlas they are drawn
+    // in. The tiles are the world's, so the views share them.
+    shelter: ptr
+    shelter_singles: ptr
+    shelter_batches: ptr
+    shelter_batch_count: int
+    shelter_frame: int
+    shelter_placed: int
+    shelter_generation: int
     scene_start: float
     scene_time: float
     cloud_cover: float
@@ -534,6 +548,11 @@ renderer_new() -> *VKRenderer {
     r.shadow_batch_count = 0
     r.lamp_batches = list.new()
     r.lamp_batch_count = 0
+    r.shelter = shelter.new() as ptr
+    r.shelter_singles = list.new()
+    r.shelter_batches = list.new()
+    r.shelter_batch_count = 0
+    r.shelter_frame = 0 - 1
     r.key_lamp_slot = 0 - 1
     r.batch_count = 0
     r.fog = core.fog_none()
@@ -575,6 +594,9 @@ renderer_free(r: *VKRenderer) {
     free_batches(r.batches)
     free_batches(r.shadow_batches)
     free_batches(r.lamp_batches)
+    free_batches(r.shelter_batches)
+    if r.shelter_singles != null { list.free(r.shelter_singles) }
+    shelter.free(r.shelter as *Shelter)
     if r.batch_heads != null { free(r.batch_heads) }
     if r.light_grid != null { lightgrid.grid_free(r.light_grid as *LightGrid) }
     if r.decal_grid != null { lightgrid.grid_free(r.decal_grid as *LightGrid) }
@@ -2653,7 +2675,7 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
     // frame happened to leave selected.
     vkdesc.set_program(core.SHADER_CUSTOM)
 
-    gather_casters(r, false)
+    gather_casters(r, CASTS_KEY)
     // The way the key light travels, for the shadow rays as for the map:
     // each frame, whether the cascades are drawn or not. Where the rays
     // shade every caster the cascades are skipped below, and the rays were
@@ -2690,7 +2712,7 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
                     vkframe.shadow_viewport((k % 2) * tile, (k / 2) * tile, tile)
                     space = cascades.matrix(c, k)
                     vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &space)
-                    draw_casters(r, false, kind, 0, k, 0, LAYER_ALL)
+                    draw_casters(r, CASTS_KEY, kind, 0, k, 0, LAYER_ALL)
                     k = k + 1
                 }
                 kind = kind + 1
@@ -2706,6 +2728,12 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
     vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &r.shadow_space)
 }
 
+// Whose casters a gather is of: the cascades', the lamps' own, or the
+// shelter's (#2003, ae3d.shelter), what stands over the falling things.
+const CASTS_KEY = 0
+const CASTS_LAMPS = 1
+const CASTS_SHELTER = 2
+
 // What casts, gathered once a frame: the casters that share a mesh drawn
 // as one instanced draw, the way the OpenGL backend draws them -- one by
 // one, a street of kerb stones and lamp posts cost this pass four draws
@@ -2714,11 +2742,15 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
 // frame is left out: the map is left with the skinned, the points, and a
 // crowd that is not in the rays. For the lamps' faces, where the rays are
 // on, nothing is: a face is read past the rays' reach.
-gather_casters(r: *VKRenderer, lamps: bool) {
+gather_casters(r: *VKRenderer, set: int) {
     rays = vkrays.shadows_now()
-    if lamps && !rays { return }
-    with_lamps = (lamps || !rays) && r.lamp_shadows != null && lampshadows.slot_count(r.lamp_shadows as *LampShadows) > 0
-    if lamps {
+    if set == CASTS_LAMPS && !rays { return }
+    shelters = set == CASTS_SHELTER
+    with_lamps = !shelters && (set == CASTS_LAMPS || !rays) && r.lamp_shadows != null && lampshadows.slot_count(r.lamp_shadows as *LampShadows) > 0
+    if shelters {
+        list.clear(r.shelter_singles)
+        r.shelter_batch_count = 0
+    } else if set == CASTS_LAMPS {
         if r.lamp_singles == null { r.lamp_singles = list.new() }
         if r.lamp_batches == null { r.lamp_batches = list.new() }
         list.clear(r.lamp_singles)
@@ -2728,17 +2760,29 @@ gather_casters(r: *VKRenderer, lamps: bool) {
         list.clear(r.shadow_singles)
         r.shadow_batch_count = 0
     }
-    singles = caster_singles(r, lamps)
+    singles = caster_singles(r, set)
     batches_begin(r)
     count = list.size(r.models)
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
-        if m == null || !core.model_casting(m) || m.vbo == 0 {
+        // A roof that casts no shadow keeps the rain off all the same.
+        shown = m != null && m.vbo != 0
+        if shown { shown = if shelters { core.model_solid_now(m) } else { core.model_casting(m) } }
+        if !shown {
             i = i + 1
             continue
         }
-        if !lamps && rays && (traced(m) || crowd_traced(m) || skin_traced(m) || (r.stream_rays && stream_pose(m) != 0)) {
+        if shelters {
+            core.model_sync_transform(m)
+            sphere = caster_sphere(m)
+            if !shelter.reaches_any(r.shelter as *Shelter, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w) || !core.model_shelters(m) {
+                i = i + 1
+                continue
+            }
+            shelter.track(m, moves_over(r, m))
+        }
+        if set == CASTS_KEY && rays && (traced(m) || crowd_traced(m) || skin_traced(m) || (r.stream_rays && stream_pose(m) != 0)) {
             i = i + 1
             continue
         }
@@ -2747,13 +2791,13 @@ gather_casters(r: *VKRenderer, lamps: bool) {
         // they have their own gather, which includes traced casters.
         if with_lamps {
             lampshadows.track_motion(m, moves_itself(r, m))
-        } else {
+        } else if !shelters {
             m.lamp_dynamic = false
         }
         if shadow_batchable(m) {
             moved = m.shadow_stamp != m.world_stamp
-            if !lamps { m.shadow_stamp = m.world_stamp }
-            b = shadow_batch_for(r, lamps, m)
+            if set == CASTS_KEY { m.shadow_stamp = m.world_stamp }
+            b = shadow_batch_for(r, set, m)
             if b.count >= list.size(b.members) {
                 list.add_raw(b.members, m as ptr)
                 b.stale = true
@@ -2768,9 +2812,9 @@ gather_casters(r: *VKRenderer, lamps: bool) {
         }
         i = i + 1
     }
-    batches = caster_batches(r, lamps)
+    batches = caster_batches(r, set)
     i = 0
-    while i < caster_batch_count(r, lamps) {
+    while i < caster_batch_count(r, set) {
         b = list.get_raw(batches, i) as *VKBatch
         if b.count != list.size(b.members) { b.stale = true }
         // A member that moved since the instances were written: its own
@@ -2814,9 +2858,11 @@ lamp_reach(r: *VKRenderer, slot: int, m: *Model) {
 }
 
 // Whether a caster in the sphere at `centre` of `radius` goes into the tile
-// being drawn: cascade `a` (mode 0), or lamp slot `a`'s face `b` (mode 1).
+// being drawn: cascade `a` (mode 0), lamp slot `a`'s face `b` (mode 1), or
+// tile `a` of the shelter's map (mode 2).
 reaches_tile(r: *VKRenderer, mode: int, a: int, b: int, centre: Vec3, radius: float) -> bool {
     if mode == 0 { return cascades.casts_into(r.cascades as *Cascades, a, centre, radius) }
+    if mode == 2 { return shelter.reaches(r.shelter as *Shelter, a, centre, radius) }
     return lampshadows.casts_onto(r.lamp_shadows as *LampShadows, a, b, centre, radius)
 }
 
@@ -2922,6 +2968,19 @@ moves_itself(r: *VKRenderer, m: *Model) -> bool {
     return m.is_instanced && m.instances_changed == r.frames
 }
 
+// The same for the shelter's map, which draws no crowd, grass or points: what
+// sways in the wind is over the same ground wherever it leans, and stands as
+// it was drawn last.
+moves_over(r: *VKRenderer, m: *Model) -> bool {
+    return m.skeleton != null || core.model_has_lit_hooks(m) || (m.is_instanced && m.instances_changed == r.frames)
+}
+
+// Whether a caster is among what moves, for a set's two layers.
+moves_in(set: int, m: *Model) -> bool {
+    if set == CASTS_SHELTER { return m.shelter_over }
+    return m.lamp_dynamic
+}
+
 // The layers a tile is drawn in: everything (a cascade), a lamp face's
 // static layer, or what moves over it.
 const LAYER_ALL = 0
@@ -2929,8 +2988,9 @@ const LAYER_STATIC = 1
 const LAYER_MOVING = 2
 
 // The tile the casters are drawn into, for a clustered stream's runs
-// (tile_reaches): a cascade (mode 0, cascade a) or a lamp's face (mode 1,
-// slot a, face b); g_tile_r null outside draw_casters.
+// (tile_reaches): a cascade (mode 0, cascade a), a lamp's face (mode 1,
+// slot a, face b) or the shelter's (mode 2, tile a); g_tile_r null outside
+// draw_casters.
 var g_tile_r: ptr = null
 var g_tile_mode = 0
 var g_tile_a = 0
@@ -2945,37 +3005,42 @@ tile_reaches(context: ptr, centre: Vec3, radius: float) -> bool {
 
 // The gathered casters of one pipeline's kind and of `layer` that reach
 // the tile, into it: the light's matrix is already in the block.
-draw_casters(r: *VKRenderer, lamps: bool, kind: int, mode: int, a: int, b: int, layer: int) {
+draw_casters(r: *VKRenderer, set: int, kind: int, mode: int, a: int, b: int, layer: int) {
     g_tile_r = r as ptr
     g_tile_mode = mode
     g_tile_a = a
     g_tile_b = b
-    draw_casters_in(r, lamps, kind, mode, a, b, layer)
+    draw_casters_in(r, set, kind, mode, a, b, layer)
     g_tile_r = null
 }
 
-draw_casters_in(r: *VKRenderer, lamps: bool, kind: int, mode: int, a: int, b: int, layer: int) {
-    singles = caster_singles(r, lamps)
+draw_casters_in(r: *VKRenderer, set: int, kind: int, mode: int, a: int, b: int, layer: int) {
+    singles = caster_singles(r, set)
     i = 0
     while i < list.size(singles) {
         m = list.get_raw(singles, i) as *Model
-        in_layer = layer == LAYER_ALL || (layer == LAYER_MOVING) == m.lamp_dynamic
+        in_layer = layer == LAYER_ALL || (layer == LAYER_MOVING) == moves_in(set, m)
         if in_layer && shadow_kind(m) == kind && caster_reaches(r, mode, a, b, m) {
             if mode == 1 && m.device_crowd != null { lamp_reach(r, a, m) }
+            by_faces = mode == 2 && !m.casts_shadow
+            if by_faces { vkframe.set_shelter_faces(true) }
             shadow_draw_model(r, m)
+            if by_faces { vkframe.set_shelter_faces(false) }
             if mode == 1 && m.device_crowd != null { vkframe.set_crowd_float(vkframe.CROWD_REACH + 12, 0.0) }
         }
         i = i + 1
     }
     if kind != SHADOW_PLAIN { return }
-    batches = caster_batches(r, lamps)
+    batches = caster_batches(r, set)
     i = 0
-    while i < caster_batch_count(r, lamps) {
+    while i < caster_batch_count(r, set) {
         batch = list.get_raw(batches, i) as *VKBatch
-        if layer != LAYER_ALL && (layer == LAYER_MOVING) != (batch.first as *Model).lamp_dynamic {
+        if layer != LAYER_ALL && (layer == LAYER_MOVING) != moves_in(set, batch.first as *Model) {
             i = i + 1
             continue
         }
+        by_faces = mode == 2 && !(batch.first as *Model).casts_shadow
+        if by_faces { vkframe.set_shelter_faces(true) }
         if batch.count == 1 {
             first = batch.first as *Model
             if caster_reaches(r, mode, a, b, first) { shadow_draw_model(r, first) }
@@ -2995,6 +3060,7 @@ draw_casters_in(r: *VKRenderer, lamps: bool, kind: int, mode: int, a: int, b: in
             set_meadow_uniforms(null)
             vkframe.shadow_draw(batch.mesh, cut_by, batch.handle, batch.count, 0, 0 - 1)
         }
+        if by_faces { vkframe.set_shelter_faces(false) }
         i = i + 1
     }
 }
@@ -3051,7 +3117,7 @@ draw_lamp_faces(r: *VKRenderer) {
     if r.lamp_shadows == null { return }
     ls = r.lamp_shadows as *LampShadows
     if lampshadows.slot_count(ls) == 0 { return }
-    gather_casters(r, true)
+    gather_casters(r, CASTS_LAMPS)
     faces = lampshadows.SLOTS * lampshadows.FACES
     if r.lamp_copy == null {
         r.lamp_copy = calloc(faces, 4)
@@ -3086,7 +3152,7 @@ draw_lamp_faces(r: *VKRenderer) {
                                              (tile / lampshadows.ACROSS) * size, size)
                     space = lampshadows.face_matrix(ls, slot, f)
                     vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &space)
-                    draw_casters(r, true, SHADOW_PLAIN, 1, slot, f, LAYER_STATIC)
+                    draw_casters(r, CASTS_LAMPS, SHADOW_PLAIN, 1, slot, f, LAYER_STATIC)
                     lampshadows.static_drawn(ls, slot, f, sig)
                     copy[tile] = 1
                 }
@@ -3131,7 +3197,7 @@ draw_lamp_faces(r: *VKRenderer) {
                                         (tile / lampshadows.ACROSS) * size, size)
                 space = lampshadows.face_matrix(ls, slot, f)
                 vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &space)
-                if kind != SHADOW_CROWD || !vkrays.shadows_now() { draw_casters(r, true, kind, 1, slot, f, LAYER_MOVING) }
+                if kind != SHADOW_CROWD || !vkrays.shadows_now() { draw_casters(r, CASTS_LAMPS, kind, 1, slot, f, LAYER_MOVING) }
             }
             tile = tile + 1
         }
@@ -3140,12 +3206,149 @@ draw_lamp_faces(r: *VKRenderer) {
     vkframe.shadow_end()
 }
 
+// What stands over the falling things (#2003, ae3d.shelter), before what is
+// drawn of them is placed under it: a tile of the map for each model that asks
+// and that `cam` is to draw, the ones that changed drawn, and the table by
+// which the vertex shaders read them. Shadows on or off, by map or by ray, it
+// is the same.
+draw_shelter(r: *VKRenderer, cam: *Camera) {
+    if !core.shelter_wanted() { return }
+    s = r.shelter as *Shelter
+    here = vkshelter.ready() && vkshelter.side() == shelter.atlas()
+    shelter.begin_camera(s, r.shelter_generation != vkshelter.generation())
+    r.shelter_generation = vkshelter.generation()
+    asks = false
+    i = 0
+    while i < list.size(r.riders) {
+        m = list.get_raw(r.riders, i) as *Model
+        m.shelter_tile = 0
+        if here && core.model_sheltered(m) {
+            centre = m.bounding_center
+            reach = m.bounding_radius
+            if m.drift_rides && core.model_drifts(m) {
+                // Its box goes round the eye as the camera turns: the tile
+                // holds all of that, and stays.
+                centre = cam.position
+                reach = shelter.reach_of(m.drift_size, m.drift_ahead, core.v3_normalize(m.shelter_going))
+            }
+            m.shelter_tile = shelter.place(s, m.shelter_going, centre, reach) + 1
+            if m.shelter_tile > 0 { asks = true }
+        }
+        i = i + 1
+    }
+    if !asks { return }
+
+    vkdesc.set_program(core.SHADER_CUSTOM)
+    g_fade_turn = 0.0
+    placed = shelter.stats(s).placed
+    if r.shelter_frame != r.frames || r.shelter_placed != placed {
+        gather_casters(r, CASTS_SHELTER)
+        r.shelter_frame = r.frames
+        r.shelter_placed = placed
+    }
+    size = shelter.size()
+    corners = (s.corners as int[])[0..shelter.TILES * 2]
+    moves = (s.moves as int[])[0..shelter.TILES]
+    count = 0
+    moving = 0
+    opened = false
+    k = 0
+    while k < shelter.TILES {
+        moves[k] = 0
+        t = shelter.tile(s, k)
+        // Once a frame, whoever of its cameras asks.
+        if shelter.asked_now(s, k) && t.looked != r.frames {
+            t.looked = r.frames
+            over = shelter_contents(r, s, k)
+            still = shelter.due(s, k, r.frames)
+            if still {
+                if !opened {
+                    if !vkframe.shelter_still_begin() { return }
+                    opened = true
+                }
+                vkframe.lamp_shadow_tile((k % shelter.ACROSS) * size, (k / shelter.ACROSS) * size, size)
+                space = shelter.matrix(s, k)
+                vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &space)
+                draw_casters(r, CASTS_SHELTER, SHADOW_PLAIN, 2, k, 0, LAYER_STATIC)
+                shelter.was_drawn(s, k, r.frames)
+            }
+            if shelter.set_moved(s, k, over) || still {
+                corners[count * 2] = (k % shelter.ACROSS) * size
+                corners[count * 2 + 1] = (k / shelter.ACROSS) * size
+                count = count + 1
+            }
+            if over {
+                moves[k] = 1
+                moving = moving + 1
+            }
+        }
+        k = k + 1
+    }
+    if opened { vkframe.shadow_end() }
+    if count > 0 { vkframe.shelter_copy(s.corners, count, size) }
+    s.copied = s.copied + count
+    if moving > 0 && vkframe.shelter_begin() {
+        kind = 0
+        while kind < SHADOW_KINDS {
+            k = 0
+            while k < shelter.TILES {
+                if moves[k] == 1 {
+                    vkframe.shadow_viewport((k % shelter.ACROSS) * size, (k / shelter.ACROSS) * size, size)
+                    space = shelter.matrix(s, k)
+                    vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &space)
+                    draw_casters(r, CASTS_SHELTER, kind, 2, k, 0, LAYER_MOVING)
+                }
+                k = k + 1
+            }
+            kind = kind + 1
+        }
+        vkframe.shadow_end()
+        vkframe.shelter_done()
+    }
+    k = 0
+    while k < vkdesc.PROGRAM_COUNT {
+        vkdesc.set_program(k)
+        vkdesc.set_vec4v(vkscene.OFF_SHELTERROWS, shelter.TILES * shelter.ROWS, shelter.rows(s))
+        k = k + 1
+    }
+    vkdesc.set_program(core.SHADER_CUSTOM)
+    vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &r.shadow_space)
+}
+
+// What stands in tile `k` of the shelter's map, folded for shelter.due; true
+// when something moves there.
+shelter_contents(r: *VKRenderer, s: *Shelter, k: int) -> bool {
+    shelter.begin_tile(s)
+    i = 0
+    while i < list.size(r.shelter_singles) {
+        m = list.get_raw(r.shelter_singles, i) as *Model
+        if caster_reaches(r, 2, k, 0, m) { shelter.include(s, m) }
+        i = i + 1
+    }
+    i = 0
+    while i < r.shelter_batch_count {
+        batch = list.get_raw(r.shelter_batches, i) as *VKBatch
+        j = 0
+        while j < batch.count {
+            m = list.get_raw(batch.members, j) as *Model
+            if caster_reaches(r, 2, k, 0, m) { shelter.include(s, m) }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return s.pending_moves
+}
+
+// The shelter's tiles and what has been drawn into them since the start
+// (ae3d.shelter).
+renderer_shelter_stats(r: *VKRenderer) -> ShelterStats { return shelter.stats(r.shelter as *Shelter) }
+
 // What stands in a lamp's faces: a signature of what stands still in it
 // and how often each has moved, and whether anything that moves on its own
 // is there.
 lamp_contents(r: *VKRenderer, ls: *LampShadows, slot: int) {
     lampshadows.begin_faces(ls)
-    singles = caster_singles(r, true)
+    singles = caster_singles(r, CASTS_LAMPS)
     i = 0
     while i < list.size(singles) {
         m = list.get_raw(singles, i) as *Model
@@ -3154,9 +3357,9 @@ lamp_contents(r: *VKRenderer, ls: *LampShadows, slot: int) {
         if mask != 0 { lampshadows.include_caster(ls, mask, m, m.lamp_dynamic, m.is_instanced) }
         i = i + 1
     }
-    batches = caster_batches(r, true)
+    batches = caster_batches(r, CASTS_LAMPS)
     i = 0
-    while i < caster_batch_count(r, true) {
+    while i < caster_batch_count(r, CASTS_LAMPS) {
         batch = list.get_raw(batches, i) as *VKBatch
         j = 0
         while j < batch.count {
@@ -3584,6 +3787,9 @@ shadow_levels(m: *Model) -> ptr {
         if lamp == null { return null }
         return core.instance_lod_levels_from(m, lamp.position)
     }
+    // The shelter's: from the middle of its tile, which stands as the lamp
+    // does.
+    if g_tile_mode == 2 { return core.instance_lod_levels_from(m, shelter.tile((g_tile_r as *VKRenderer).shelter as *Shelter, g_tile_a).middle) }
     return core.instance_lod_levels(m, lod_eye(), g_lod_frame)
 }
 
@@ -3635,15 +3841,17 @@ shadow_batchable(m: *Model) -> bool {
     return !m.is_instanced
 }
 
-shadow_batch_for(r: *VKRenderer, lamps: bool, m: *Model) -> *VKBatch {
-    batches = caster_batches(r, lamps)
-    count = caster_batch_count(r, lamps)
+shadow_batch_for(r: *VKRenderer, set: int, m: *Model) -> *VKBatch {
+    batches = caster_batches(r, set)
+    count = caster_batch_count(r, set)
     heads = (r.batch_heads as int[])[0..BATCH_BUCKETS]
     i = heads[batch_bucket(m.vbo, 0)]
     while i > 0 {
         b = list.get_raw(batches, i - 1) as *VKBatch
-        // Its members cast alike: the same mesh, swaying alike, cut alike.
-        if b.mesh == m.vbo && (b.first as *Model).lamp_dynamic == m.lamp_dynamic &&
+        // Its members cast alike: the same mesh, swaying alike, cut alike,
+        // and by the same faces.
+        if b.mesh == m.vbo && moves_in(set, b.first as *Model) == moves_in(set, m) &&
+           (b.first as *Model).casts_shadow == m.casts_shadow &&
            core.model_sway_equals(b.first as *Model, m) && cut_alike(r, b.first as *Model, m) {
             return b
         }
@@ -3669,7 +3877,7 @@ shadow_batch_for(r: *VKRenderer, lamps: bool, m: *Model) -> *VKBatch {
     b.count = 0
     b.surface = 0
     batch_filed(r, b, count)
-    if lamps { r.lamp_batch_count = count + 1 } else { r.shadow_batch_count = count + 1 }
+    if set == CASTS_SHELTER { r.shelter_batch_count = count + 1 } else if set == CASTS_LAMPS { r.lamp_batch_count = count + 1 } else { r.shadow_batch_count = count + 1 }
     return b
 }
 
@@ -3682,18 +3890,22 @@ cut_alike(r: *VKRenderer, a: *Model, b: *Model) -> bool {
     return a.material.cutout == b.material.cutout && texture_for(r, a.material) == texture_for(r, b.material)
 }
 
-// The cascades' casters, or the lamps' own where the rays are on.
-lamp_set(r: *VKRenderer, lamps: bool) -> bool { return lamps && vkrays.shadows_now() }
-caster_singles(r: *VKRenderer, lamps: bool) -> ptr {
-    if lamp_set(r, lamps) { return r.lamp_singles }
+// The cascades' casters, the lamps' own where the rays are on, or the
+// shelter's.
+lamp_set(r: *VKRenderer, set: int) -> bool { return set == CASTS_LAMPS && vkrays.shadows_now() }
+caster_singles(r: *VKRenderer, set: int) -> ptr {
+    if set == CASTS_SHELTER { return r.shelter_singles }
+    if lamp_set(r, set) { return r.lamp_singles }
     return r.shadow_singles
 }
-caster_batches(r: *VKRenderer, lamps: bool) -> ptr {
-    if lamp_set(r, lamps) { return r.lamp_batches }
+caster_batches(r: *VKRenderer, set: int) -> ptr {
+    if set == CASTS_SHELTER { return r.shelter_batches }
+    if lamp_set(r, set) { return r.lamp_batches }
     return r.shadow_batches
 }
-caster_batch_count(r: *VKRenderer, lamps: bool) -> int {
-    if lamp_set(r, lamps) { return r.lamp_batch_count }
+caster_batch_count(r: *VKRenderer, set: int) -> int {
+    if set == CASTS_SHELTER { return r.shelter_batch_count }
+    if lamp_set(r, set) { return r.lamp_batch_count }
     return r.shadow_batch_count
 }
 
@@ -5607,6 +5819,11 @@ set_drift_uniforms(m: *Model) {
     set_row(vkscene.OFF_POINTDRIFTLOW, d.low)
     set_row(vkscene.OFF_POINTDRIFTSIZE, d.size)
     set_row(vkscene.OFF_POINTDRIFTWAY, d.way)
+    // And what is over it (#2003): none for a model that does not ask.
+    over = 0
+    if core.model_sheltered(m) { over = m.shelter_tile }
+    vkdesc.set_int(vkscene.OFF_POINTSHELTER, over)
+    vkdesc.set_float(vkscene.OFF_POINTSHELTERFALL, m.shelter_fall)
 }
 
 set_row(offset: int, v: Vec4) {
@@ -7357,6 +7574,11 @@ fn ride_camera(r: *VKRenderer, cam: *Camera) {
     i = 0
     while i < list.size(r.riders) {
         m = list.get_raw(r.riders, i) as *Model
+        // One that stands and only asks what is over it (draw_shelter).
+        if !core.model_rides(m) {
+            i = i + 1
+            continue
+        }
         if r.viewing {
             core.model_lend(m, cam.position, cam.front, watch.velocity, watch.known)
         } else {
@@ -7375,8 +7597,10 @@ fn riders_back(r: *VKRenderer) {
     i = 0
     while i < list.size(r.riders) {
         m = list.get_raw(r.riders, i) as *Model
-        core.model_take_back(m)
-        core.model_fresh_bounds(m)
+        if m.lent {
+            core.model_take_back(m)
+            core.model_fresh_bounds(m)
+        }
         i = i + 1
     }
 }
@@ -7524,6 +7748,7 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
 
     wind_uniforms()
     before_shadow = current_counts()
+    draw_shelter(r, cam)
     render_shadow_pass(r, active_light, cam)
     r.shadow_counts = submitted(before_shadow, current_counts())
     phase_done(r, PHASE_SHADOWS)
@@ -8835,6 +9060,10 @@ renderer_cleanup(r: *VKRenderer) {
     free_batches(r.batches)
     free_batches(r.shadow_batches)
     free_batches(r.lamp_batches)
+    free_batches(r.shelter_batches)
+    r.shelter_batches = null
+    r.shelter_batch_count = 0
+    r.shelter_frame = 0 - 1
     r.batches = null
     r.shadow_batches = null
     r.lamp_batches = null

@@ -1,0 +1,423 @@
+// What stands over the falling things (#2003): a roof, a bridge, a tunnel.
+//
+// Rain fell through every roof but the four boxes a program says are dry
+// (core.dry_box_set). Now a model of points that fall one way may ask to be
+// sheltered (core.model_set_sheltered; the weather does): the scene is seen
+// once along that way, from above, into a depth map, and a point farther
+// along it than the first solid thing there is not drawn. Its own path is
+// along the map's way, so the one texel it is over says all of it: whether it
+// is under something, and how far it has still to fall.
+//
+// The map is not a camera's, it is the world's. It is an atlas of TILES
+// tiles, each a square of the world seen along one way, its texels at places
+// that stay. A camera that asks for a way takes a tile that already holds what
+// it wants to know, whoever had it drawn, so a mirror beside the eye costs
+// nothing; a drone far off has one of its own, and so has ash that drifts
+// beside rain that falls. A tile is placed again, about a new middle, when the
+// eye is SLACK metres from the one it has, and before the eye, the way it
+// went, so it lasts nearly twice as far; and when the way itself has turned by
+// more than WAY_TURN. Past the last tile the one asked for longest ago is
+// taken; one that this camera asked for already is not, and then there is no
+// tile (-1) and the points fall as they did.
+//
+// Its picture is in two layers, as the lamps' faces are (ae3d.lampshadows).
+// What stands still is drawn into a layer of its own when the tile is placed
+// and when it changes, not more often than every SETTLE frames, so a model
+// that streams in or comes to another level of detail costs a drawing and not
+// one a frame. The layer the shader reads is a copy of it with what moves
+// drawn over; with nothing moving in the tile, nothing is drawn or copied.
+//
+// This is the part with no device in it: where the tiles are, what goes into
+// them and when. ae3d.vulkan draws them, ae3d.vkshelter holds the images, and
+// shelter_left in ae3d.shaders.lit reads them.
+
+import std.list
+import ae3d.core
+import ae3d.lampshadows
+
+exports (
+    Shelter, ShelterTile, ShelterStats, shelter_new, shelter_free, begin_camera, place, tile, matrix, holds, reaches,
+    reaches_any, asked_now, track, include, begin_tile, due, was_drawn, set_moved, rows, stats, reach_of, set_size, size,
+    atlas, left_at, TILES, ACROSS, ROWS, SLACK, SETTLE, ABOVE, WAY_TURN, NOTHING
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const TILES = 4
+const ACROSS = 2
+// Rows of the shader's table a tile takes, a vec4 each.
+const ROWS = 4
+// How far the eye may go from where a tile was placed for, metres.
+const SLACK = 10.0
+// The share of that the tile is put before an eye that goes.
+const LEAD = 0.8
+// How far back along the way something is still over the points, metres, and
+// how far past their reach the tile sees along it: the ground the lowest of
+// them falls to.
+const ABOVE = 400.0
+const BELOW = 60.0
+// How much of BELOW, and of ABOVE, the eye may climb or drop before the tile is placed
+// again.
+const CLIMB = 40.0
+// The most a way may turn from its tile's, radians: about a degree, which
+// puts a drop falling from 5 m 9 cm off.
+const WAY_TURN = 0.0175
+// Frames between two drawings of a tile's still layer for what changed in it.
+const SETTLE = 8
+// Gathers a model stays among what moves after it last did.
+const RESTS = 8
+// The metres left to fall where nothing is under the point.
+const NOTHING = 1000000.0
+
+// A tile's side, texels; 0 for no map at all.
+var g_size = 512
+
+set_size(texels: int) {
+    g_size = texels
+    if texels <= 0 { g_size = 0 } else if texels < 64 { g_size = 64 } else if texels > 4096 { g_size = 4096 }
+}
+size() -> int { return g_size }
+atlas() -> int { return g_size * ACROSS }
+
+struct ShelterTile {
+    held: bool
+    // Which way what falls goes, and the two sides of the square across it.
+    way: Vec3
+    right: Vec3
+    up: Vec3
+    middle: Vec3
+    // Half the square's side, and how far it sees along the way, metres.
+    half: float
+    deep: float
+    // The camera, by its count, that last asked for it.
+    asked: int
+    // The still layer: whether it is drawn, what stood in it then, and in
+    // which frame.
+    drawn: bool
+    signature: long
+    drawn_at: int
+    // The frame it was last looked over in, and whether something moving is
+    // drawn over it.
+    looked: int
+    moved: bool
+}
+
+struct ShelterStats {
+    // Tiles held; how many times one was placed, its still layer drawn and
+    // copied, and what moves drawn over it, since the start.
+    tiles: int
+    placed: int
+    drawn: int
+    copied: int
+    moved: int
+}
+
+struct Shelter {
+    tiles: ptr                   // ShelterTile[TILES]
+    table: ptr                   // f32[TILES * ROWS * 4], as the shader reads it
+    camera: int                  // cameras so far
+    texels: int                  // the side the tiles were placed at
+    placed: int
+    drawn: int
+    copied: int
+    moved: int
+    // Scratch for the tile being looked over, and for a frame's drawing: the
+    // corners of the tiles copied, and whether each has something moving.
+    pending: long
+    pending_moves: bool
+    corners: ptr                 // int[TILES * 2]
+    moves: ptr                   // int[TILES]
+}
+
+shelter_new() -> *Shelter {
+    s = calloc(1, sizeof(Shelter)) as *Shelter
+    s.tiles = calloc(TILES, sizeof(ShelterTile))
+    s.table = calloc(TILES * ROWS * 4, 4)
+    s.corners = calloc(TILES * 2, 4)
+    s.moves = calloc(TILES, 4)
+    return s
+}
+
+shelter_free(s: *Shelter) {
+    if s == null { return }
+    free(s.tiles)
+    free(s.table)
+    free(s.corners)
+    free(s.moves)
+    free(s as ptr)
+}
+
+tile(s: *Shelter, k: int) -> *ShelterTile { return (s.tiles + k * sizeof(ShelterTile)) as *ShelterTile }
+
+stats(s: *Shelter) -> ShelterStats {
+    if s == null { return ShelterStats { tiles: 0, placed: 0, drawn: 0, copied: 0, moved: 0 } }
+    held = 0
+    k = 0
+    while k < TILES {
+        if tile(s, k).held { held = held + 1 }
+        k = k + 1
+    }
+    return ShelterStats { tiles: held, placed: s.placed, drawn: s.drawn, copied: s.copied, moved: s.moved }
+}
+
+// Another camera is about to ask. At another size, or on an atlas made again
+// (`fresh`), the tiles hold nothing.
+begin_camera(s: *Shelter, fresh: bool) {
+    s.camera = s.camera + 1
+    if !fresh && s.texels == g_size { return }
+    s.texels = g_size
+    k = 0
+    while k < TILES {
+        tile(s, k).held = false
+        k = k + 1
+    }
+}
+
+// How far from a camera's eye the points of a box `size` that rides with it,
+// its middle `ahead` metres before it, can be across `way`, metres.
+reach_of(size: Vec3, ahead: float, way: Vec3) -> float {
+    right = side_of(way)
+    up = core.v3_cross(right, way)
+    a = across(size, right)
+    b = across(size, up)
+    if b > a { a = b }
+    if ahead < 0.0 { return a - ahead }
+    return a + ahead
+}
+fn across(size: Vec3, axis: Vec3) -> float {
+    return 0.5 * (size.x * core.abs_of(axis.x) + size.y * core.abs_of(axis.y) + size.z * core.abs_of(axis.z))
+}
+
+// The square's first side: level, along the world's x for what falls straight
+// down, so its texels lie with the walls of most things built.
+fn side_of(way: Vec3) -> Vec3 {
+    s = core.v3_cross(way, core.vec3(0.0, 0.0, 0.0 - 1.0))
+    if core.v3_len(s) < 0.01 { return core.vec3(1.0, 0.0, 0.0) }
+    return core.v3_normalize(s)
+}
+
+// Whether tile `k` knows what is over points within `reach` metres of
+// `centre` that fall along the unit `way`.
+holds(s: *Shelter, k: int, way: Vec3, centre: Vec3, reach: float) -> bool {
+    t = tile(s, k)
+    if !t.held || core.v3_len(core.v3_sub(way, t.way)) > WAY_TURN { return false }
+    from = core.v3_sub(centre, t.middle)
+    if core.abs_of(core.v3_dot(from, t.right)) + reach > t.half { return false }
+    if core.abs_of(core.v3_dot(from, t.up)) + reach > t.half { return false }
+    return core.abs_of(core.v3_dot(from, t.way)) <= CLIMB
+}
+
+// The tile for points within `reach` metres of `centre` that fall along
+// `going`, asked for by the camera begin_camera began: one that knows them, or
+// one placed for them. -1 with no map, for points that go nowhere, and when
+// this camera's others have them all.
+place(s: *Shelter, going: Vec3, centre: Vec3, reach: float) -> int {
+    speed = core.v3_len(going)
+    if g_size <= 0 || speed < 0.000001 || reach <= 0.0 { return 0 - 1 }
+    way = core.v3_mul(going, 1.0 / speed)
+    k = 0
+    while k < TILES {
+        if holds(s, k, way, centre, reach) {
+            tile(s, k).asked = s.camera
+            return k
+        }
+        k = k + 1
+    }
+    // Which to place, and the one the eye has just left.
+    chosen = 0 - 1
+    left = 0 - 1
+    left_far = 0.0
+    k = 0
+    while k < TILES {
+        t = tile(s, k)
+        if !t.held {
+            if chosen < 0 || tile(s, chosen).held { chosen = k }
+        } else {
+            if t.asked != s.camera && (chosen < 0 || (tile(s, chosen).held && t.asked < tile(s, chosen).asked)) { chosen = k }
+            far = core.v3_len(core.v3_sub(centre, t.middle))
+            if far < t.half && core.v3_dot(way, t.way) > 0.9 && (left < 0 || far < left_far) {
+                left = k
+                left_far = far
+            }
+        }
+        k = k + 1
+    }
+    if chosen < 0 { return 0 - 1 }
+    half = reach + SLACK
+    texel = 2.0 * half / (g_size as float)
+    right = side_of(way)
+    up = core.v3_cross(right, way)
+    middle = centre
+    if left >= 0 && left_far > 0.5 {
+        // Across the way it went: along it the tile sees far enough.
+        gone = core.v3_sub(centre, tile(s, left).middle)
+        gone = core.v3_sub(gone, core.v3_mul(way, core.v3_dot(gone, way)))
+        far = core.v3_len(gone)
+        if far > 0.5 { middle = core.v3_add(centre, core.v3_mul(gone, (SLACK * LEAD - texel) / far)) }
+    }
+    // On whole texels of the world, so a wall's edge is in the same ones
+    // wherever the tile is.
+    a = core.v3_dot(middle, right)
+    b = core.v3_dot(middle, up)
+    middle = core.v3_add(middle, core.v3_mul(right, texel * core.floor_of(a / texel + 0.5) - a))
+    middle = core.v3_add(middle, core.v3_mul(up, texel * core.floor_of(b / texel + 0.5) - b))
+    t = tile(s, chosen)
+    t.held = true
+    t.way = way
+    t.right = right
+    t.up = up
+    t.middle = middle
+    t.half = half
+    t.deep = ABOVE + reach + BELOW
+    t.asked = s.camera
+    t.drawn = false
+    t.moved = false
+    t.looked = 0 - 1
+    s.placed = s.placed + 1
+    write_rows(s, chosen)
+    return chosen
+}
+
+// Whether the camera drawing now asked for tile `k`.
+asked_now(s: *Shelter, k: int) -> bool {
+    t = tile(s, k)
+    return t.held && t.asked == s.camera
+}
+
+// Tile `k`'s matrix, OpenGL's (y up, z from -1 to 1): ae3d.vkdesc corrects it
+// as it writes it.
+matrix(s: *Shelter, k: int) -> Mat4 {
+    t = tile(s, k)
+    across_ = 1.0 / t.half
+    along = 2.0 / t.deep
+    return Mat4 {
+        m0: t.right.x * across_, m1: t.up.x * across_, m2: t.way.x * along, m3: 0.0,
+        m4: t.right.y * across_, m5: t.up.y * across_, m6: t.way.y * along, m7: 0.0,
+        m8: t.right.z * across_, m9: t.up.z * across_, m10: t.way.z * along, m11: 0.0,
+        m12: 0.0 - core.v3_dot(t.middle, t.right) * across_, m13: 0.0 - core.v3_dot(t.middle, t.up) * across_,
+        m14: (ABOVE - core.v3_dot(t.middle, t.way)) * along - 1.0, m15: 1.0
+    }
+}
+
+// The table the shader reads, f32[TILES * ROWS * 4]: for each tile the texel
+// across and down a point is over and how far along the way it is from the
+// tile's near plane, metres, each a vec4 to take the dot of the point with; and
+// the tile's corner in the atlas, its side, and how far it sees.
+rows(s: *Shelter) -> ptr { return s.table }
+
+fn write_rows(s: *Shelter, k: int) {
+    t = tile(s, k)
+    o = (s.table as f32[])[k * ROWS * 4..(k + 1) * ROWS * 4]
+    scale = (g_size as float) / (2.0 * t.half)
+    half = 0.5 * (g_size as float)
+    o[0] = (t.right.x * scale) as f32
+    o[1] = (t.right.y * scale) as f32
+    o[2] = (t.right.z * scale) as f32
+    o[3] = (half - core.v3_dot(t.middle, t.right) * scale) as f32
+    // The atlas's rows go down as the tile's up goes up.
+    o[4] = (0.0 - t.up.x * scale) as f32
+    o[5] = (0.0 - t.up.y * scale) as f32
+    o[6] = (0.0 - t.up.z * scale) as f32
+    o[7] = (half + core.v3_dot(t.middle, t.up) * scale) as f32
+    o[8] = t.way.x as f32
+    o[9] = t.way.y as f32
+    o[10] = t.way.z as f32
+    o[11] = (ABOVE - core.v3_dot(t.middle, t.way)) as f32
+    o[12] = ((k % ACROSS) * g_size) as f32
+    o[13] = ((k / ACROSS) * g_size) as f32
+    o[14] = g_size as f32
+    o[15] = t.deep as f32
+}
+
+// How far a point at `p` has still to fall before the first thing in tile
+// `k`, metres, less than 0 for one under it, by the depth `d` (0 to 1) of
+// the texel it is over: shelter_left in ae3d.shaders.lit, on the CPU.
+left_at(s: *Shelter, k: int, p: Vec3, d: float) -> float {
+    if d >= 1.0 { return NOTHING }
+    t = tile(s, k)
+    return d * t.deep - (core.v3_dot(core.v3_sub(p, t.middle), t.way) + ABOVE)
+}
+
+// Whether something in the sphere at `centre` of `radius` can be in tile `k`.
+reaches(s: *Shelter, k: int, centre: Vec3, radius: float) -> bool {
+    t = tile(s, k)
+    from = core.v3_sub(centre, t.middle)
+    if core.abs_of(core.v3_dot(from, t.right)) > t.half + radius { return false }
+    if core.abs_of(core.v3_dot(from, t.up)) > t.half + radius { return false }
+    along = core.v3_dot(from, t.way) + ABOVE
+    return along + radius >= 0.0 && along - radius <= t.deep
+}
+
+// Whether it can be in any tile held.
+reaches_any(s: *Shelter, centre: Vec3, radius: float) -> bool {
+    k = 0
+    while k < TILES {
+        if tile(s, k).held && reaches(s, k, centre, radius) { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// Once a gather, its transform current: whether `m` is drawn over the still
+// layer. One that moved once (a door set open) is still, elsewhere; one that
+// moved again within RESTS gathers moves until it has rested that long, so a
+// body stepped slower than the frames are drawn does not go in and out.
+// `animated` moves whatever its stamp says.
+track(m: *Model, animated: bool) {
+    changed = m.shelter_stamp != 0 - 1 && m.shelter_stamp != m.world_stamp
+    m.shelter_stamp = m.world_stamp
+    if changed {
+        if m.shelter_warm > 0 { m.shelter_moves = true }
+        m.shelter_warm = RESTS
+    } else if m.shelter_warm > 0 {
+        m.shelter_warm = m.shelter_warm - 1
+        if m.shelter_warm == 0 { m.shelter_moves = false }
+    }
+    m.shelter_over = animated || m.shelter_moves
+}
+
+begin_tile(s: *Shelter) {
+    s.pending = 0 as long
+    s.pending_moves = false
+}
+
+// `m` stands in the tile being looked over: into the signature of what is
+// still there, or among what moves.
+include(s: *Shelter, m: *Model) {
+    if m.shelter_over {
+        s.pending_moves = true
+        return
+    }
+    sig = lampshadows.face_signature(s.pending, m.id as long, m.world_stamp as long)
+    sig = lampshadows.face_signature(sig, m.id as long, m.uploaded_stamp as long)
+    if m.is_instanced { sig = lampshadows.face_signature(sig, m.id as long, m.instances_changed as long) }
+    s.pending = sig
+}
+
+// Whether the still layer of tile `k` is to be drawn in `frame`, by what was
+// included since begin_tile.
+due(s: *Shelter, k: int, frame: int) -> bool {
+    t = tile(s, k)
+    if !t.drawn { return true }
+    if t.signature == s.pending { return false }
+    return frame - t.drawn_at >= SETTLE
+}
+
+was_drawn(s: *Shelter, k: int, frame: int) {
+    t = tile(s, k)
+    t.drawn = true
+    t.signature = s.pending
+    t.drawn_at = frame
+    s.drawn = s.drawn + 1
+}
+
+// Whether something moves in tile `k` this frame; true when its copy of the
+// still layer has to be taken again: something is to be drawn over it, or was.
+set_moved(s: *Shelter, k: int, on: bool) -> bool {
+    t = tile(s, k)
+    was = t.moved
+    t.moved = on
+    if on { s.moved = s.moved + 1 }
+    return on || was
+}
