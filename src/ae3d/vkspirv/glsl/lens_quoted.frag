@@ -25,7 +25,9 @@ struct Bead {
 };
 
 float ae3d_shaders_composite_haze_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    vec3 a = fract(vec3(p.x, p.y, p.x) * 0.1031);
+    vec3 b = a + vec3(dot(a, a.yzx + vec3(33.33)));
+    return fract((b.x + b.y) * b.z);
 }
 
 Bead ae3d_shaders_pane_bead_at(sampler2D marks, vec2 p, float cell, float wide, float salt) {
@@ -47,11 +49,38 @@ float ae3d_shaders_pane_drop_bend(float lean) {
     return lean * (0.36 + 0.2 * lean * lean);
 }
 
-float ae3d_shaders_composite_haze_noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f0 = fract(p);
-    vec2 f = f0 * f0 * (vec2(3.0) - f0 * 2.0);
-    return mix(mix(ae3d_shaders_composite_haze_hash(i), ae3d_shaders_composite_haze_hash(i + vec2(1.0, 0.0)), f.x), mix(ae3d_shaders_composite_haze_hash(i + vec2(0.0, 1.0)), ae3d_shaders_composite_haze_hash(i + vec2(1.0, 1.0)), f.x), f.y);
+vec2 ae3d_shaders_pane_grit(vec2 p) {
+    vec2 id = floor(p + vec2((p.x + p.y) * 0.3660254));
+    vec2 a = p - id + vec2((id.x + id.y) * 0.2113249);
+    float step_x = a.x > a.y ? 1.0 : 0.0;
+    vec2 next = vec2(step_x, 1.0 - step_x);
+    vec2 b = a - next + vec2(0.2113249);
+    vec2 c = a - vec2(0.5773503);
+    float na = ae3d_shaders_composite_haze_hash(id) * 6.2831853;
+    float nb = ae3d_shaders_composite_haze_hash(id + next) * 6.2831853;
+    float nc = ae3d_shaders_composite_haze_hash(id + vec2(1.0)) * 6.2831853;
+    float wa = max(0.5 - dot(a, a), 0.0);
+    float wb = max(0.5 - dot(b, b), 0.0);
+    float wc = max(0.5 - dot(c, c), 0.0);
+    vec2 sum = vec2(cos(na) * a.x + sin(na) * a.y, cos(na) * a.y - sin(na) * a.x) * (wa * wa * wa * wa) + vec2(cos(nb) * b.x + sin(nb) * b.y, cos(nb) * b.y - sin(nb) * b.x) * (wb * wb * wb * wb) + vec2(cos(nc) * c.x + sin(nc) * c.y, cos(nc) * c.y - sin(nc) * c.x) * (wc * wc * wc * wc);
+    return clamp(vec2(0.5) + sum * 49.5, vec2(0.0), vec2(1.0));
+}
+
+vec4 ae3d_shaders_pane_smooth_read(sampler2D tex, vec2 uv) {
+    vec2 size = vec2(textureSize(tex, 0));
+    vec2 at = uv * size - vec2(0.5);
+    vec2 f = fract(at);
+    vec2 base = floor(at);
+    vec2 g = vec2(1.0) - f;
+    vec2 w0 = g * g * g / 6.0;
+    vec2 w3 = f * f * f / 6.0;
+    vec2 w1 = vec2(0.6666667) - f * f * (vec2(1.0) - f * 0.5);
+    vec2 w2 = vec2(1.0) - w0 - w1 - w3;
+    vec2 low = w0 + w1;
+    vec2 high = w2 + w3;
+    vec2 near = (base - vec2(0.5) + w1 / low) / size;
+    vec2 past = (base + vec2(1.5) + w3 / high) / size;
+    return (texture(tex, near) * low.x + texture(tex, vec2(past.x, near.y)) * high.x) * low.y + (texture(tex, vec2(near.x, past.y)) * low.x + texture(tex, past) * high.x) * high.y;
 }
 
 bool ae3d_shaders_depth_camera_sky(float d) {
@@ -123,10 +152,13 @@ void main() {
         kept = 1.0 - cover;
     }
     if (mark.y > 0.0) {
-        float grain = ae3d_shaders_composite_haze_noise(p * 70.0) * 0.6 + ae3d_shaders_composite_haze_noise(vec2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) * 170.0) * 0.4;
-        float smear = ae3d_shaders_composite_haze_noise(p * vec2(6.0, 9.0) + vec2(5.3));
-        float thick = clamp(mark.y * 0.35 + 0.65 * clamp(2.0 * mark.y - 1.0 + grain * 0.6 + smear * 0.4, 0.0, 1.0), 0.0, 1.0);
-        vec3 scattered = texture(far, uv).rgb * 0.3;
+        vec2 coarse = ae3d_shaders_pane_grit(vec2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + vec2(3.7, 11.1));
+        vec2 fine = ae3d_shaders_pane_grit(vec2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + vec2(27.3, 8.9));
+        vec2 patch_ = ae3d_shaders_pane_grit(vec2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + vec2(5.3, 2.1));
+        vec2 ragged = (coarse - vec2(0.5)) * 0.016 + (fine - vec2(0.5)) * 0.004;
+        float held_dirt = ae3d_shaders_pane_smooth_read(marks, uv + vec2(ragged.x / pane.x, ragged.y)).y;
+        float thick = clamp(held_dirt * 0.35 + 0.65 * clamp(2.0 * held_dirt - 1.0 + coarse.x * 0.35 + fine.x * 0.25 + patch_.x * 0.4, 0.0, 1.0), 0.0, 1.0);
+        vec3 scattered = ae3d_shaders_pane_smooth_read(far, uv).rgb * 0.3;
         if (sun_light.x + sun_light.y + sun_light.z > 0.0) {
             vec2 at = vec2(look.z, look.w);
             float open = 0.0;
