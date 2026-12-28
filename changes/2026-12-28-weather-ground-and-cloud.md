@@ -16,5 +16,8 @@
   the clear sky's sun and no longer dims it for cloud.
 - Under a closed sky the sun's shadow maps are not drawn. A light's
   `under_clouds` keeps the clouds off it; a storm's lightning sets it.
+- The sky's light is taken again when what the ground gives back of the sun has
+  moved by a level beside the sun itself, not when the sun on the ground has:
+  294 times while a sky goes from one eighth of cloud to seven in 3,000 frames.
 - `engine.cloud_cover_of(share)` is the cover `engine.set_clouds` takes to put a
   share of the sky under cloud.
