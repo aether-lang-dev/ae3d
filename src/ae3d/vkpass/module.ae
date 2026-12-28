@@ -16,8 +16,9 @@
 //
 // pass_draw draws it over the whole of a view and shows it. A view is a window
 // the toolkit owns (view_new: aether-ui's native_view), or a picture with no
-// window (picture_new), read back with view_pixels, for a toolkit that has no
-// panel to give. pass_run draws it into a picture of floats nobody sees and
+// window (picture_new), read back with view_pixels, or an image the toolkit
+// draws from where it lies (shared_new, on Linux: aether-ui's frame_view), for
+// a toolkit that has no panel to give. pass_run draws it into a picture of floats nobody sees and
 // reads that back, the red of what the shader returns: a number a pixel, the
 // pixel (x, y) at uv ((x + 0.5) / w, (y + 0.5) / h), y = 0 the first row.
 //
@@ -51,13 +52,30 @@ import ae3d.vkdevice
 import ae3d.vkhost
 import ae3d.vkhost (HostBuffer)
 
+@source("../../../native/platform/shared_image.c")
+
 exports (VkPass, VkView, pass_new, pass_free, pass_draw, pass_run, pass_set_floats, pass_set_ints, pass_set_vec4s, pass_error, pass_draws,
-         view_new, picture_new, view_resize, view_free, view_pixels, view_width, view_height, view_shown, view_error,
+         view_new, picture_new, shared_new, view_resize, view_free, view_pixels, view_width, view_height, view_shown, view_error,
+         view_frame, frame_done, frame_width, frame_height, frame_format, frame_layout, frame_planes,
          open, close, close_borrowed)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern ae3d_shared_new(instance_proc: ptr, device_proc: ptr, instance: @keep ptr, physical: @keep ptr, device: @keep ptr, format: int, w: int, h: int, asked: ptr, count: int) -> ptr
+extern ae3d_shared_error() -> string
+extern ae3d_shared_drop(shared: ptr)
+extern ae3d_shared_close()
+extern ae3d_shared_before(shared: ptr) -> ptr
+extern ae3d_shared_signal(shared: ptr) -> ptr
+extern ae3d_shared_after(shared: ptr) -> int
+extern ae3d_shared_image(shared: ptr) -> ptr
+extern ae3d_shared_width(shared: ptr) -> int
+extern ae3d_shared_height(shared: ptr) -> int
+extern ae3d_shared_layout(shared: ptr) -> long
+extern ae3d_shared_planes(shared: ptr, out: ptr) -> int
+extern ae3d_shared_held(shared: ptr) -> int
+extern ae3d_shared_hold(shared: ptr, held: int)
 
 // A list the shader reads, and the device's copy of it.
 struct VkList {
@@ -118,7 +136,19 @@ struct VkView {
     target: *VkTarget
     drawn: bool
     shown: int
+    layouts: ptr         // a shared view's: the toolkit's, long[layout_count]
+    layout_count: int
+    ring: ptr            // and its images, ptr[RING], null until each is needed
+    latest: ptr          // the last drawn, until view_frame hands it over
 }
+
+// A shared view's images: one on show, one the toolkit may still be reading
+// for the frame before, one drawn next and one to spare.
+const RING = 4
+// DRM's XB24: a byte each of red, green and blue, and one nobody reads.
+const XB24 = 0x34324258
+// VK_QUEUE_FAMILY_FOREIGN_EXT: whoever has the image that is not Vulkan's.
+const FOREIGN = 0xFFFFFFFD
 
 // How long a frame waits for a window's image, in ns. A window that is wholly
 // covered may give none, and a toolkit's thread is not to stand still for it.
@@ -227,6 +257,7 @@ close() {
             k = k + 1
         }
     }
+    ae3d_shared_close()
     if g_corners != null { vkhost.host_buffer_free(g_corners as *HostBuffer) }
     if g_onto_view != null { vk.vkDestroyRenderPass(d, g_onto_view, null) }
     if g_onto_run != null { vk.vkDestroyRenderPass(d, g_onto_run, null) }
@@ -999,18 +1030,36 @@ pass_draw(p: *VkPass, v: *VkView) -> bool {
         w = v.chain_w
         h = v.chain_h
     }
+    share = null as ptr
+    if v.ring != null {
+        got = share_next(v)
+        if got == FAILED { return refused(p) }
+        if got < 0 { return true }
+        share = (v.ring as ptr[])[0..RING][got]
+    }
     good = target_ready(v.target, w, h, vk.FORMAT_R8G8B8A8_UNORM, g_onto_view) && given(p) && begun()
     if good {
         record_draw(p, p.onto_view, g_onto_view, v.target)
-        if at >= 0 { record_onto(v, at) }
-        good = if at >= 0 { sent(v.free_now, (v.painted as ptr[])[0..v.count][at]) } else { sent(null, null) }
+        if at >= 0 { record_onto(v, (v.images as ptr[])[0..v.count][at], w, h) }
+        if share != null { record_onto(v, ae3d_shared_image(share), w, h) }
+        good = if at >= 0 {
+            sent(v.free_now, (v.painted as ptr[])[0..v.count][at])
+        } else if share != null {
+            sent(ae3d_shared_before(share), ae3d_shared_signal(share))
+        } else {
+            sent(null, null)
+        }
+        // No fence on the image itself: it is waited for before it is given.
+        if good && share != null && ae3d_shared_after(share) == 0 { good = settled() }
     }
     if !good {
         // The image it was given is never shown: its swapchain goes.
         if at >= 0 { v.lost = true }
+        if share != null { ring_lost(v) }
         return refused(p)
     }
     v.drawn = true
+    if share != null { v.latest = share }
     p.draws = p.draws + 1
     if at >= 0 && !shown(v, at) { return refused(p) }
     if at < 0 { v.shown = v.shown + 1 }
@@ -1061,6 +1110,10 @@ fn made_view(kind: int, display: @keep ptr, handle: @keep ptr, w: int, h: int) -
     v.target = target_new()
     v.drawn = false
     v.shown = 0
+    v.layouts = null
+    v.layout_count = 0
+    v.ring = null
+    v.latest = null
     if g_views == null { g_views = list.new() }
     list.add_raw(g_views, v as ptr)
     return v
@@ -1096,6 +1149,73 @@ picture_new(w: int, h: int) -> *VkView {
     return made_view(0, null, null, w, h)
 }
 
+// A view shown by a toolkit that draws from the GPU's memory: each pass_draw
+// draws into the next of a few images, which are shared with it as Linux
+// dmabufs. `layouts` are the memory layouts the toolkit takes an "XB24" image
+// in, `count` of them, a long each (aether-ui's frame_view_layouts). Null where
+// this device shares none in any of them, and view_error(null) says why:
+// picture_new and view_pixels are for there.
+//
+//   v = vkpass.shared_new(layouts, n, w, h)
+//   ...
+//   if vkpass.pass_draw(p, v) {
+//       f = vkpass.view_frame(v)       // null: they are all still with the toolkit
+//       if f != null { ... }           // frame_planes() and its fellows say what to hand it
+//   }
+//   ...
+//   vkpass.frame_done(f)               // when the toolkit has finished with it
+//
+// A draw is not waited for: its dmabuf says when the GPU has finished it, to
+// whoever reads it next.
+shared_new(layouts: ptr, count: int, w: int, h: int) -> *VkView {
+    if w < 1 || h < 1 || h > 536870911 / w {
+        g_error = "vkpass: no picture is ${w} by ${h}"
+        return null
+    }
+    if layouts == null || count < 1 {
+        g_error = "vkpass: the toolkit takes no shared image"
+        return null
+    }
+    v = made_view(0, null, null, w, h)
+    v.layouts = calloc(count, 8)
+    v.layout_count = count
+    v.ring = calloc(RING, 8)
+    _c = memcpy(v.layouts, layouts, (count as long) * 8)
+    if !opened(v) || share_next(v) < 0 {
+        why = g_error
+        view_free(v)
+        g_error = why
+        return null
+    }
+    return v
+}
+
+// The frame a shared view drew last, for the toolkit: from here on nothing is
+// drawn into it until frame_done. Null where there is no new one.
+view_frame(v: *VkView) -> ptr {
+    if v == null || v.latest == null { return null }
+    f = v.latest
+    v.latest = null
+    ae3d_shared_hold(f, 1)
+    return f
+}
+
+// The toolkit has finished with a frame, or would not take it. Once for each
+// view_frame, whether or not the view, or the device, is still there.
+frame_done(f: ptr) {
+    if f != null { ae3d_shared_hold(f, 0) }
+}
+
+frame_width(f: ptr) -> int { return ae3d_shared_width(f) }
+frame_height(f: ptr) -> int { return ae3d_shared_height(f) }
+// Its pixels as DRM names them, always "XB24", and how they are laid out.
+frame_format(f: ptr) -> int { return XB24 }
+frame_layout(f: ptr) -> long { return ae3d_shared_layout(f) }
+// Three ints for each of its planes into `out`, which has room for 12: the
+// dmabuf's fd, which stays the frame's, the stride and the offset. How many
+// planes.
+frame_planes(f: ptr, out: ptr) -> int { return ae3d_shared_planes(f, out) }
+
 // The view's window, or the picture, has another size, in pixels.
 view_resize(v: *VkView, w: int, h: int) {
     if v == null { return }
@@ -1116,6 +1236,8 @@ view_free(v: *VkView) {
         g_views = null
     }
     heap.free(v.target)
+    if v.layouts != null { free(v.layouts) }
+    if v.ring != null { free(v.ring) }
     v.error = ""
     heap.free(v)
 }
@@ -1125,6 +1247,7 @@ fn view_drop(v: *VkView) {
     vkdevice.wait_idle(d)
     g_sent = false
     chain_drop(v)
+    ring_drop(v)
     target_drop(v.target)
     v.drawn = false
     if v.surface != null { vk.vkDestroySurfaceKHR(vkdevice.instance(), v.surface, null) }
@@ -1363,6 +1486,64 @@ fn within(a: int, low: int, high: int) -> int {
     return a
 }
 
+// After a draw that was not sent: what its images' semaphores are is not known.
+fn ring_lost(v: *VkView) {
+    vkdevice.wait_idle(vkdevice.device())
+    ring_drop(v)
+}
+
+fn ring_drop(v: *VkView) {
+    v.latest = null
+    if v.ring == null { return }
+    each = (v.ring as ptr[])[0..RING]
+    k = 0
+    while k < RING {
+        if each[k] != null { ae3d_shared_drop(each[k]) }
+        each[k] = null
+        k = k + 1
+    }
+}
+
+// A shared view's next image to draw into, at its size: one the toolkit has
+// finished with. NONE_NOW where it has them all, or FAILED. The draw before
+// has finished, so an image of another size is dropped here.
+fn share_next(v: *VkView) -> int {
+    if !vkdevice.shares_images() {
+        _n = no("vkpass: ${vkdevice.describe()} shares no images")
+        return FAILED
+    }
+    if !settled() { return FAILED }
+    each = (v.ring as ptr[])[0..RING]
+    k = 0
+    while k < RING {
+        s = each[k]
+        if s != null && (ae3d_shared_width(s) != v.w || ae3d_shared_height(s) != v.h) {
+            if v.latest == s { v.latest = null }
+            ae3d_shared_drop(s)
+            each[k] = null
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < RING {
+        if each[k] != null && ae3d_shared_held(each[k]) == 0 && each[k] != v.latest { return k }
+        k = k + 1
+    }
+    k = 0
+    while k < RING {
+        if each[k] == null {
+            by_instance = vk.aevk_ae_instance_proc(vkdevice.instance(), "vkGetInstanceProcAddr")
+            by_device = vk.aevk_ae_instance_proc(vkdevice.instance(), "vkGetDeviceProcAddr")
+            each[k] = ae3d_shared_new(by_instance, by_device, vkdevice.instance(), vkdevice.physical(), vkdevice.device(), vk.FORMAT_R8G8B8A8_UNORM, v.w, v.h, v.layouts, v.layout_count)
+            if each[k] != null { return k }
+            _n = no("vkpass: no image to share on ${vkdevice.describe()}: ${ae3d_shared_error()}")
+            return FAILED
+        }
+        k = k + 1
+    }
+    return NONE_NOW
+}
+
 // The window's next image to draw on, or NONE_NOW, or FAILED.
 fn image_next(v: *VkView) -> int {
     tries = 0
@@ -1387,7 +1568,7 @@ fn image_next(v: *VkView) -> int {
     return NONE_NOW
 }
 
-fn image_barrier(image: @keep ptr, from: int, to: int, reads: int, writes: int, before: int, after: int) {
+fn image_barrier(image: @keep ptr, from: int, to: int, reads: int, writes: int, before: int, after: int, given: bool = false) {
     b = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
     b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
     b.srcAccessMask = reads
@@ -1396,6 +1577,10 @@ fn image_barrier(image: @keep ptr, from: int, to: int, reads: int, writes: int, 
     b.newLayout = to
     b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
     b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    if given {
+        b.srcQueueFamilyIndex = vkdevice.graphics_family()
+        b.dstQueueFamilyIndex = FOREIGN
+    }
     b.image = image
     b.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
     b.subresourceRange.levelCount = 1
@@ -1404,9 +1589,9 @@ fn image_barrier(image: @keep ptr, from: int, to: int, reads: int, writes: int, 
     free(b as ptr)
 }
 
-// The view's picture onto its window's image `at`, turned over.
-fn record_onto(v: *VkView, at: int) {
-    image = (v.images as ptr[])[0..v.count][at]
+// The view's picture onto `image`, w by h, turned over: its window's, to be
+// presented, or one it shares, given to whoever has the other end.
+fn record_onto(v: *VkView, image: @keep ptr, w: int, h: int) {
     transfer = vk.PIPELINE_STAGE_TRANSFER_BIT
     image_barrier(image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, vk.ACCESS_TRANSFER_WRITE_BIT, transfer, transfer)
     // VkImageBlit: the layers and the two corners of what is read, then of
@@ -1420,14 +1605,16 @@ fn record_onto(v: *VkView, at: int) {
     b[9] = 1
     b[10] = vk.IMAGE_ASPECT_COLOR_BIT
     b[13] = 1
-    b[17] = v.chain_w
-    b[18] = v.chain_h
+    b[17] = w
+    b[18] = h
     b[19] = 1
     vk.vkCmdBlitImage(g_commands, v.target.image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, blit,
                       vk.FILTER_NEAREST)
     free(blit)
-    image_barrier(image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_PRESENT_SRC_KHR, vk.ACCESS_TRANSFER_WRITE_BIT, 0, transfer,
-                  vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+    shares = v.ring != null
+    then = if shares { vk.IMAGE_LAYOUT_GENERAL } else { vk.IMAGE_LAYOUT_PRESENT_SRC_KHR }
+    image_barrier(image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, then, vk.ACCESS_TRANSFER_WRITE_BIT, 0, transfer,
+                  vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, shares)
 }
 
 fn shown(v: *VkView, at: int) -> bool {
