@@ -180,6 +180,47 @@ as it is now. `tests/test_quote_native.ae` holds it to `cpu_run`, within
 quote run for each index of a range, is written out the same way
 ([compute.md](compute.md)).
 
+## In an aether-ui panel
+
+`ae3d.panel` puts a quoted shader in a panel of an aether-ui window by whatever
+way the machine has, so that a program names none of them:
+
+```aether,fragment
+heights = panel.pass_new(heights_shader(0.0), app_spirv.heights())
+paint = panel.pass_new(paint_shader(list), app_spirv.paint())
+window("Rings", 720, 420) {
+    p = panel.open(700, 360)                       // as any widget; null: panel.last_error()
+    panel.on_draw(p) callback |w: int, h: int| {   // pixels
+        _t = gpu.set_float(shader, "time", now)
+        if panel.pass_run(heights, 64, 1, out) { _s = panel.show(p, paint) }
+    }
+    panel.on_failed(p) callback |why: string| { draw_on_the_cpu(why) }
+    _every = timer(16) callback { panel.redraw(p) }
+}
+panel.close(p)                                     // before its window goes
+```
+
+| Machine | What draws | Where |
+|---|---|---|
+| macOS | `ae3d.mtlpass`, needing no MoltenVK beside the program | the panel's own view |
+| Windows | `ae3d.vkpass` | the panel's own window |
+| Linux, GTK4 | `ae3d.vkpass` | images GTK shows as they are, or copies where it can share none |
+
+- `available()` asks for a GPU before anything is made; `use(panel.VULKAN)`, or
+  `AE3D_PANEL=vulkan` in the environment, chooses it on a Mac. `how(p)` says in
+  words what was chosen, and whether frames are copied.
+- `redraw` asks for a frame, however often it is called: the block runs once, at
+  the display's next. A new size asks by itself.
+- A draw that fails is tried once more, on a device made again if it was lost.
+  Failing again the panel stops, and `on_failed` is told why, once.
+- There may be any number of panels, and one pass may draw in all of them.
+- `pass_new`'s SPIR-V is what Vulkan draws; Metal reads none.
+
+It imports aether-ui, and is the only module of ae3d's that does: nothing else
+imports it, so a program without aether-ui never needs it. The example is
+`examples/ui/shader_panel.ae`. It has not been run on Windows yet;
+`ae3d.vkpass`, which it calls there, has been, in aether-ui's panels.
+
 ## With nothing else of the engine
 
 `ae3d.glpass` draws a quoted pixel shader in whatever OpenGL 4.1 context is
