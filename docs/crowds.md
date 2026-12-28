@@ -308,11 +308,15 @@ figure meant to walk up to a ledge from one meant to go past it.
 
 ```aether
 walk = nav.flow_path(field, from, goal)               // once a goal
-to = core.v3_sub(nav.path_follow(walk, at, 0.4), at)  // each frame: the next corner
+to = core.v3_sub(nav.path_follow(walk, at, 0.1), at)  // each frame: the next corner
 character.move(person, core.v3_mul(core.v3_normalize(to), speed), core.vec3(0.0, 0.0, 0.0))
 ```
 
-`path_done(walk)` says when the last corner is the one being walked to.
+The last argument is how early a corner is turned, in metres, which cuts it.
+Keep it to half a cell, or give the field a clearance that holds the walk off
+its ledges and walls. A walker pushed past a corner goes on along its way and is
+not sent back. `path_done(walk)` says when the last corner is the one being
+walked to.
 
 ### What it costs
 

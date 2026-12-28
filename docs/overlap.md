@@ -79,7 +79,8 @@ the deepest of them would lie in something that moves (another figure's bone, a
 Rigidbody), were the figure moved by `by`. Ask it before you place a figure or
 call `character.resume`. Bones put inside another body are not always pushed
 out again: a shin put where another figure's hips and waist meet is pushed from
-both sides at once, and stays (#1090).
+both sides at once, and stays (#1090). A foot without an ankle is read with the
+calf that carries it.
 
 ```aether
 room = physics.ragdoll_inside(r, core.v3_sub(to, behaviour.object_position(o)))
