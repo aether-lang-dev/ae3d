@@ -157,6 +157,35 @@ Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure
 - **Played by distance** (`clock_by`, `clock_from`, `clock_pace`): a start played by the metres come since the figure stood, a stop by the metres left to rest, so its feet plant where the clip planted them whatever the braking. This is distance matching as Epic showed it for Paragon (GDC 2016); the code and the issues name no paper. A start counts from its take's move-off (`clock_from(clips.moving_at(...))`), and the mover holds the start's pace to `set_start_pace` times its own: counted from its first frame and outrun by the springs, 100STYLE's StartStop start raced up to 28 times its pace (#937).
 - **Stops that rest** (`transition_rests`, `hold_cadence`): a stop on a gait's loop holds the gait's cadence and weights and plants its last foot in the stand's stance ([character.md](character.md#starts-and-stops)). Each foot turns toward that stance over the swing before it lands (`ikrig.feet_set_stance_swing`), so it lands on the heading it stands on: at most 1.5 degrees in the frame it is planted over 12 stops from 1.4 to 2.8 m/s, where a turn taken at contact took up to 12.7 (`tests/test_stop_settle.ae`).
 
+## Motion warping
+
+A take whose root moves the figure (`set_root_motion`) can be bent so that a part of it is at a point, the figure facing a way, at a time in the take: a hand on a ledge, a foot on the far side, a pelvis on a seat. The take keeps its shape. What it lacks of the way is spread over the window as the take travels (as its time passes, where it hardly travels), so the part is there at the window's end and not before.
+
+- **One, from now** (`warp(a, state, until, point, facing, slot)`): bent however far it takes. The character's seats and handles use it.
+- **Windows** (`warp_window(a, state, begins, until, point, facing, slot)`): each has a start and an end, in the take's own seconds, and several can be set on one take, each after the one before. Begin one as the part leaves what it stood on and end it as the part lands. Between two windows the take is its own. A vault is two:
+
+```aether
+animator.play(a, vault, 0.1)
+grip = animator.warp_window(a, vault, toe_off, hand_down, ledge, over, pose.HAND_R)
+land = animator.warp_window(a, vault, hand_off, foot_down, far_side, over, pose.FOOT_L)
+if land != animator.WARP_SET { println(animator.warp_answer(land)) }
+```
+
+- **Height** (the last argument). `WARP_FIGURE`: the whole figure goes up or down, its object too, with the window's travel. `WARP_BODY`: the pelvis is raised or lowered over the feet, which stay (`lift_to`). `WARP_LEVEL`: over the ground only. Left out (`WARP_PART`), it is `WARP_BODY` for the pelvis and `WARP_FIGURE` for any other part. From the first window that moves the figure whole to the last window's end its capsule is held up (`physics.character_carry`). Gravity has it again after that.
+- **What it refuses.** A window that asks more than the body has is not set, the take is left as it was, and `warp_window` answers why. Nothing is bent part of the way in silence. `warp_asks` gives the same three measures, each as a share of what there is, for a game to choose among its takes by:
+
+| answer | what is asked | of what |
+|---|---|---|
+| `WARP_FAST` | the pelvis's straight way over the window, by its time | the fastest the take itself carries the pelvis in the window: past it, it could not be there though it went at its fastest all the way |
+| `WARP_REACH` | the furthest a hip is from the ball of a foot planted under it, the foot held where it was set down | the thigh, the shin and the foot laid end to end: past it, the foot is dragged |
+| `WARP_TURN` | the speed at which the turn the take lacks carries the joint furthest out | that same fastest |
+
+`WARP_NONE` is no such take playing or no such part, and a foot asked for by `WARP_BODY`. `WARP_TIME` is a window behind the clock, over the one before it, or past the take. Asked for past two bounds, it answers with the one asked for most.
+
+Other engines do it so. Unreal's [Motion Warping](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine) sets warp windows on a take's timeline, each toward a named target, and its skew warp bends the root motion onto it; [its modifier](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/RootMotionModifier_SkewWarp) can clamp the speed to a ratio of the take's own (`max_speed_clamp_ratio`, 0 for none). ae3d refuses such a window before it plays instead, since a clamped one need not reach its target. Unity's [`Animator.MatchTarget`](https://docs.unity.com/en-us/engine/current/script-reference/unityengine/animator/matchtarget) takes a body part, a place and a start and target time, one at a time: one asked for while another runs is discarded.
+
+Held by `tests/test_warp.ae`: a part within 1 cm of its point, height and all, and the figure within 1 degree of its facing, for one window, for a hand and then a foot, and on a capsule; the take its own before and between them; and each bound by an ask past it. Worked on paper from the roll's own frames, not yet run (2026-12-28): begun at toe-off and warped half as far again and 45 degrees aside, the roll asks 0.74 to 0.83 of its fastest and 0.86 of the leg; two and a half times as far, 1.25 to 1.41 of its fastest; begun on its feet and twice as far, 1.26 of the leg.
+
 ## Layers, aims, events, poses held
 
 - `add_layer(a, take, from, additive, loop)`: masked under joint `from` (-1 the whole figure), blended or added; `layer_weight(a, layer, weight, seconds)` eases it. A layer that plays once eases out over its last 0.25 s (`LAYER_OUT`). The chest hit added over the idle turned a joint 8.5 degrees at most, none at its first frame (`test_anim_pipeline`, 2026-11-19, `bea4c991`).

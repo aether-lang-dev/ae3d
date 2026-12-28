@@ -1255,7 +1255,10 @@ player's body (#420). It's a capsule that walks the world rather than a rigid
 body that tumbles through it, and the object's position is its feet.
 `character_move(controller, walk, jump, delta)` takes the horizontal velocity
 asked for and a vertical speed to jump at (only from the ground). Gravity
-comes from the world.
+comes from the world. `character_carry(controller, velocity, delta)` is the
+move of a character its animation holds off the ground
+([motion warping](motion/animator.md#motion-warping)): the whole velocity, up
+and down too, with no gravity. The world still pushes back.
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;

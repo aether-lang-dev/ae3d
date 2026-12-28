@@ -143,5 +143,5 @@ A take is not in a figure's snapshot: every peer makes the same takes from the s
 - Animation memory per figure: #990, #992.
 - Motion matching reads trajectory features backwards near a looping take's end: #998.
 - Turning stop captures are classed but never played: #1029.
-- Motion warping (a take's root bent onto a target): #987.
+- No take here is a vault or a mantle: `animator.warp_window` ([animator.md](animator.md#motion-warping)) is held on a roll (#986).
 - Milestone: #855.
