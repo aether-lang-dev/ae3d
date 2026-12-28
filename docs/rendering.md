@@ -263,10 +263,10 @@ The feature list in full, with the reasoning behind each. The [README](../README
   scene with one call: `weather_set(w, STORM, 0.8)`, or a sky that clouds
   over and rains nothing (OVERCAST); and it changes while the scene runs
   ([Weather that changes](#weather-that-changes-1933)). The particles are point
-  instances -- a position, a scale, a colour and a phase each, the stream
-  the sand's grains use -- stepped over the job pool in a box that rides ahead of the
-  camera, so a hundred thousand drops cost a fraction of a millisecond
-  wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
+  instances sent to the device once and moved there by the vertex shader
+  ([Drift](#drift-points-that-travel-by-themselves-1961)), in a box that rides
+  ahead of the camera, so a hundred thousand drops cost the processor what
+  one does wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
   a mote carried by the wind, and each is drawn as the line it crosses past
   the camera while the shutter is open
   ([Streaks](#streaks-points-drawn-as-the-lines-they-cross-1905)), so rain
@@ -830,11 +830,13 @@ The reflections take the probes too (#1372). Without them a glossy surface
 reflects the open sky wherever it stands: screen and baked occlusion cannot
 see a roof metres up, so a grandstand's steel underside, a garaged car or a
 shutter shone as pale as the sky. The same probes, weighed the same way,
-are read about the reflection and straight up, and the sky is reflected as
-far as they see it: the larger of the two over the open sky's irradiance
-the same ways. Straight up, a roof's underside; about the reflection, a
-garage's walls; and the floor, which the sky's map has as sky, is never
-over a point, so a surface in the open keeps its sky whole. Frostbite's
+are read about the reflection and straight up (its luminance alone, which
+every texel of a probe carries in its alpha, so it is no reading of its own),
+and the sky is reflected as far as they see it: the larger of the two over
+the open sky's irradiance the same ways. Straight up, a roof's underside;
+about the reflection, a garage's walls; and the floor, which the sky's map has
+as sky, is never over a point, so a surface in the open keeps its sky whole.
+Frostbite's
 specular occlusion by roughness (Lagarde and de Rousiers, "Moving
 Frostbite to Physically Based Rendering", 2014, section 4.10) turns that
 into how much of the sky a lobe keeps, a mirror losing it where its ray
@@ -1431,12 +1433,15 @@ holds the folded frame to the same half-lit edge as four rays
 
 Occlusion by ray: `engine.set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
 with the rays and the occlusion (`engine.set_ssao`) both on. The scene
-shader traces four cosine-weighted rays into the hemisphere over every
-lit pixel, each stopped at the occlusion's reach, on the same turned
+shader traces four cosine-weighted rays into the hemisphere for every
+four pixels, each stopped at the occlusion's reach, on the same turned
 spiral as the sun's taps, and darkens the sky's light by the share that
-hit -- the share
+hit. The four pixels are those the device draws together, two by two and of
+one triangle: each traces one of the four rays and takes the mean of all
+(`quad_mean`, after Penner, GPU Pro 2, 2011), where four a pixel cost three
+times as much (#1931). It is the share
 of the sky the point does not see, from the scene itself, with no screen
-edge or hidden surface for a depth-based estimate to miss -- and the
+edge or hidden surface for a depth-based estimate to miss, and the
 screen-space pass is not drawn. The rays start a hand's breadth out,
 since a crowd figure is drawn from its near mesh and traced against its
 far one, a few centimetres apart, and a ray from the skin found the
@@ -1830,9 +1835,10 @@ import ae3d.lens
 
 l = lens.visor(e)                 // or lens.windscreen(e), lens.new(e, metres_across)
 lens.set_rain(l, 10.0)            // millimetres an hour; 200 behind another car's wheels
-lens.set_dust(l, 0.02)            // dirt a kilometre
+lens.set_dust(l, 0.01)            // dirt a kilometre
+lens.set_insects(l, 0.3)          // one in some three kilometres; 0, as it comes, none
 lens.splash(l, 0.5, 0.6, 0.02, 40, 0.002)    // a puddle: about there, 40 drops
-lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, a fly
+lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, rubber
 lens.wipe(l, 0.0, 0.5, 1.0, 0.42, 0.7)       // a glove, a blade, across a band
 lens.clear(l)                     // a tear-off
 ```
@@ -1842,10 +1848,30 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves a wet line, takes in what it meets and washes the dirt under it. The
-wind is the camera's own speed against the world's; `set_air` states another.
-The 255 largest are held one by one and stepped on the CPU; the finest are
-laid by the shader from how wet the glass is there.
+leaves beads and a wet line, takes in what it meets and washes the dirt under
+it. The wind is the camera's own speed against the world's; `set_air` states
+another, and `set_gusts` how far it strays, which is what sets off the drops
+that hang on the edge of letting go.
+
+**No drop is laid by a pattern** (#1946). Up to 4096 are held, each where it
+fell, stepped on the CPU and found by the shader in a grid; only what is too
+fine to be told apart is a veil by how wet the glass is there. Each has an
+outline of its own, since glass holds a drop's edge where it first met it.
+
+**What hangs leans.** Weight and wind pull a drop's top over its foot, steep
+ahead and flat behind, and draw it out by as much as they are of what its edge
+can hold. The air is stopped at the glass itself, so a small drop sits in slow
+air and feels the wind late (Hiemenz's flow, whose layer thins with speed): on
+a visor the drops hang straight down at rest, fan out from its middle at 120
+km/h, and at 250 stream to its edges. In a corner they are thrown aside with
+the driver. It goes over as its edge creeps on the glass, a small drop in a
+tenth of a second and one of two millimetres in most of one, so a corner is
+seen to take them one after another. `drop_lean_x` and `drop_lean_y` read it.
+
+**What runs is a streak.** At 250 km/h a drop crosses a visor at up to two
+metres a second, a third of the glass in one frame at 60 a second. It is drawn
+along all of the way it went since the last frame, as thinly as it was there for
+less of the time, so its streaks join from frame to frame at any frame rate.
 
 **Each drop shows the scene small and upside down**, by the angle a cap of
 water bends a ray at each point of it, read from the frame made a quarter and a
@@ -1854,18 +1880,24 @@ light no longer gets through. `set_focus` is how far out of focus it is, the
 dirt with its water: on a visor, a hand's width from the eye, a crumb is a
 soft faint disc and the dust has no grain (#1920). Dirt
 hides the picture by its grain and, turned to a low sun, glares. The dust of
-the way lands as a film and as crumbs on it, most of them small, each smeared
-along the air.
+the way lands as a film and as crumbs on it, under a millimetre and most of
+them small, each smeared along the air. Insects are counted by the kilometre
+and come one at a time, half to one and a half times their mean way apart: a
+speck where one struck, one to four thin smears drawn out along the air and a
+few flecks beyond, each its own; `add_insect` puts one at a place. Water on the
+glass loosens dirt and takes it off within a minute or two, a wipe at once.
 
 It is on the window's camera alone, and fixed to it: a driver who turns his
 head turns the visor, but a windscreen would stay with the car. A clean lens
-is not drawn; one in rain adds 0.04 ms at 1920x1080 and 0.05 at 2560x1440 on an
-RTX 4070 Ti, one thick with dirt against the sun 0.05 and 0.07. On the CPU its
-water steps in 0.015 ms a frame in rain and 0.022 in another car's spray.
+is not drawn; one in rain adds 0.07 ms at 1920x1080 and 0.10 at 2560x1440 on an
+RTX 4070 Ti, one with half a film of dirt in heavy rain 0.085 and 0.13. On the
+CPU its water steps in 0.05 ms a frame in rain at 60 m/s and 0.12 in another
+car's spray.
 `tests/test_lens.ae` holds the numbers; `AE3D_CAR=formula AE3D_HELMET=1
 AE3D_RAIN=10 ./build/race_track` is one to look through.
 
 ![Rain on a visor at 114 km/h](images/visor-rain.png)
+![The same drops at rest, at 60, 120 and 250 km/h](images/visor-speeds.png)
 ![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
 
 ### Tone mapping
@@ -1994,6 +2026,38 @@ half metre lines drawn before, which followed no camera:
 nearest and the boxes to their numbers, `tests/test_weather.ae` the streak at
 rest and at 42 m/s. OpenGL draws the streaks and the boxes too, but every
 point of them: it has no instance number to choose by.
+
+### Drift: points that travel by themselves (#1961)
+
+Rain, snow, dust, embers off a fire, a shoal, pollen: things alike that fill
+the air and go one way. Moving each on the processor and sending the lot every
+frame is most of what a rain costs there, and nobody follows one drop. A
+point-instanced model with a drift is sent once, and its vertex shader works
+out where each point is:
+
+```aether
+// Once: each point where it begins, a share of the box each way, 0 to 1.
+core.model_set_instance_positions(m, shares, 100000)
+
+// Each frame: the box round the eye and how far everything has gone.
+gone = core.v3_add(gone, core.v3_mul(velocity, delta))
+core.model_set_drift(m, core.v3_sub(eye, half), size, gone, 0.0, clock)
+core.model_set_instances_shown(m, count)
+```
+
+A point that leaves the box comes in at the other side, and one that went
+through it from top to bottom comes in at a place of its own, so a column of
+drops is not seen to fall twice. The box may ride with the eye: the points
+stand in the world, and the box only says which of them there are. `gone` is
+the way summed step by step, not a velocity by the clock, so a wind that turns
+or a rain that hardens moves a point by no more than the step it blows. With a
+`sway` above 0 each also sways to the sides in its own time, as a flake does.
+
+`model_set_instances_shown` draws the first so many of the stream and leaves it
+as it is, so a rain that gathers sends nothing either. The bounds are the
+box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
+shader's own sum on the processor, for a program that asks; `model_clear_drift`
+leaves the points where the stream says.
 
 ### Text in the world
 
@@ -2406,6 +2470,25 @@ blend (`core.model_set_blend`) or a flipbook (`core.model_set_flipbook`).
 mostly its first frame a quarter through its life and mostly its second
 three quarters through, two added particles at one place 531 bright
 against one's 384, and a blended one at alpha 0.5 at 243 against 384.
+
+A blended soft particle is lit as a cloud, not as a surface (#1957): by the
+sun and the lamps from any side alike, under the shadow that lies where it
+is, and by the sky from above. In a wet scene it holds no film of water and
+mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
+that must keep their edges take the same light with
+`core.model_set_airborne(m, true)`; the weather's do.
+
+That light is worked out once for each block of 2 by 2 pixels (#1959), where
+the device has shading rates (`VK_KHR_fragment_shading_rate`). What a particle
+covers, what stands before it and the blending stay each pixel's own, so a
+pole in front of a cloud keeps its edge, which drawing the cloud at half
+resolution and laying it back would not. `core.model_set_shade_size(m, 1)`
+shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
+blocks off.
+
+A CPU emitter moves its particles in the fixed step and writes them to its
+model once a frame, after the last of them (#1962), so a frame that holds three
+steps writes once. `particles.writes(em)` counts it.
 
 A mesh instance has an opacity of its own too (#1390):
 `core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
@@ -3118,7 +3201,9 @@ How each surface takes the water is its porosity (#1376;
 default: asphalt's binder, paint, metal, glass), the water films it over:
 darker by a third, smoothed toward a roughness of 0.05, and a mirror at a
 grazing look. Porous (1: grass, soil, gravel, dry concrete), it takes the
-water in: the albedo darkened toward a fifth, the roughness eased to 0.6
+water in: about half as light where it is dark and hardly less where it is
+light, by what the water in it turns back into it (Angstrom, 1925; Lekner and
+Dorf, 1988: sand measured at 0.18 dry is 0.09 wet), the roughness eased to 0.6
 of itself, no film and no mirror. Between, a share of each. Wet grass is
 then darker and matte beside a shining track (`tests/test_porosity.ae`).
 The scene file keeps `porosity`. The screen's reflection on the wet road

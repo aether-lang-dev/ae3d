@@ -137,7 +137,10 @@ grass.grass_field_free(e, f)
   none), times the tint from root to tip with blades differing by
   `variation` (`grass_field_set_colours(f, root, tip, variation)`).
   `grass_field_set_blades(f, height, width, stiffness)`: 0.45 m, 0.06 m and 1
-  by default.
+  by default. The sun on a blade's far side comes out on the near one, 0.67 of
+  what it would reflect, as measured in grass (Sellers, 1985), so a field looked
+  at toward the sun glows where it was black;
+  `grass_field_set_translucency(f, share)` sets another, 0 for none.
 - **Levels of detail.** Cells of 2 m, 4 m and 8 m, each of 128 blades: four
   times fewer a square metre at each step out, each four times wider, so the
   clumps far off cover the ground the blades near do. A cell is drawn at the

@@ -12,15 +12,15 @@
 //                                       // is the program's own
 //
 // The weather is a behaviour the engine runs, so a scene sets it and forgets
-// it: every frame the particles step and wrap around the camera, the wind
+// it: every frame the particles fall and wrap around the camera, the wind
 // blows them, a storm throws its lightning. The particles are point instances
-// -- a position, a scale, a colour and a phase each, streamed the way the
-// sand's grains are -- stepped over the engine's pool, so a hundred
-// thousand drops are a fraction of a millisecond of the frame. Rain falls
-// fast; snow drifts and sways; dust, motes the size of a fist, is carried by
-// the wind through a haze. A storm is rain with a harder wind, heavier cloud,
-// and lightning: a flash of the key light for a few frames every several
-// seconds, at the storm's own beat.
+// sent to the device once and placed there each frame by the vertex shader
+// (#1961, core.model_set_drift), so a hundred thousand drops cost the CPU
+// what one does: the way they have gone since, summed. Rain falls fast; snow
+// drifts and sways; dust, motes the size of a fist, is carried by the wind
+// through a haze. A storm is rain with a harder wind, heavier cloud, and
+// lightning: a flash of the key light for a few frames every several seconds,
+// at the storm's own beat.
 //
 // Each particle is drawn as the line it crosses while the shutter is open
 // (#1905, core.model_set_streak): along its fall and the wind less the
@@ -37,7 +37,6 @@
 // intensity by the end of every flash.
 import std.heap
 import ae3d.core
-import ae3d.jobs
 import ae3d.png
 import ae3d.engine
 import ae3d.loader
@@ -57,21 +56,16 @@ exports (
 )
 
 extern pow(x: float, y: float) -> float
-extern cos(x: float) -> float
 extern sin(x: float) -> float
 
 // --- the particles ---------------------------------------------------------------------------------------------
 //
-// Rain, snow and dust are point instances -- a position a particle,
-// streamed to the GPU every frame the way the sand's grains are -- and
-// the step that moves them is one pass over a packed xyz array: fall,
-// drift with the wind, a sway for the flakes, and a wrap that keeps
-// every particle inside a box that travels with the camera, so the
-// weather is wherever the eye is and costs the same however big the
-// world. A hundred thousand drops are a sine and a cosine each, a
-// millisecond on one core and a fraction over the engine's pool.
-
-const TWO_PI = 6.283185307
+// Rain, snow and dust are one stream of points that travel by themselves
+// (core.model_set_drift): scattered through a box once, then fallen, drifted
+// with the wind, swayed and wrapped back into the box by the vertex shader.
+// The box travels with the camera, so the weather is wherever the eye is and
+// costs the same however big the world, and a drop still falls where the
+// world has it. More rain is more of the same stream drawn.
 
 // A cheap, deterministic hash to 0..1 for scattering: 32-bit arithmetic
 // carried in a long, masked to stay unsigned.
@@ -86,88 +80,25 @@ hash01(n: long) -> float {
     return (x as float) / 4294967296.0
 }
 
-// Scatters particles `first` to `count` through the box of half-extents
-// around a centre; `phases` (may be null) get a phase each for the sway.
-// `seed` tells one system's scatter from another's.
-scatter(xyz: ptr, phases: ptr, first: int, count: int, centre: Vec3, half_x: float, half_y: float, half_z: float, seed: int) {
-    if xyz == null || count <= first { return }
-    p = (xyz as float[])[0..count * 3]
-    ph = (phases as float[])[0..count]
-    i = first
+// The stream's `count` points scattered through the box, each a share of it
+// each way: where model_set_drift's points begin.
+scatter(m: *Model, count: int) {
+    shares = calloc(count * 3, 8)
+    if shares == null { return }
+    p = (shares as float[])[0..count * 3]
+    i = 0
     while i < count {
-        n = (((i as long) * (2654435761 as long)) + (seed as long)) & (4294967295 as long)
-        p_row_at = i * 3
-        p_row = p[p_row_at..p_row_at + 3]
-        p_row[0] = centre.x + (hash01(n) * 2.0 - 1.0) * half_x
-        p_row[1] = centre.y + (hash01(n + (1 as long)) * 2.0 - 1.0) * half_y
-        p_row[2] = centre.z + (hash01(n + (2 as long)) * 2.0 - 1.0) * half_z
-        if phases != null { ph[i] = hash01(n + (3 as long)) * TWO_PI }
+        n = ((i as long) * (2654435761 as long)) & (4294967295 as long)
+        row = p[i * 3..i * 3 + 3]
+        row[0] = hash01(n)
+        row[1] = hash01(n + (1 as long))
+        row[2] = hash01(n + (2 as long))
         i = i + 1
     }
+    core.model_set_instance_positions(m, shares, count)
+    free(shares)
 }
 
-// One step's constants, shared by the pass's blocks.
-struct WeatherStepJob {
-    xyz: ptr
-    phases: ptr
-    dt: float
-    fall: float
-    wind: Vec3
-    sway: float
-    time: float
-    centre: Vec3
-    half_x: float
-    half_y: float
-    half_z: float
-}
-
-// A block of particles: each falls at `fall` metres a second, drifts
-// with the wind, sways sideways at its own phase (a flake's flutter, a
-// drop's none), and is wrapped back into the box: one leaving the
-// bottom comes in at the top at a fresh x and z, one leaving a side
-// comes in at the other.
-step_block(start: int, end: int, worker: int, context: ptr) {
-    j = context as *WeatherStepJob
-    p = (j.xyz as float[])[0..end * 3]
-    ph = (j.phases as float[])[0..end]
-    dt = j.dt
-    time = j.time
-    i = start
-    while i < end {
-        phase = 0.0
-        if j.phases != null { phase = ph[i] }
-        sx = j.sway * cos(time * 1.7 + phase) * dt
-        sz = j.sway * sin(time * 1.3 + phase * 1.31) * dt
-        p_row_at = i * 3
-        p_row = p[p_row_at..p_row_at + 3]
-        x = p_row[0] + j.wind.x * dt + sx
-        y = p_row[1] + (j.wind.y - j.fall) * dt
-        z = p_row[2] + j.wind.z * dt + sz
-        if y < j.centre.y - j.half_y {
-            n = (((i as long) * (2246822519 as long)) + ((time * 1000.0) as long)) & (4294967295 as long)
-            y = y + 2.0 * j.half_y
-            x = j.centre.x + (hash01(n) * 2.0 - 1.0) * j.half_x
-            z = j.centre.z + (hash01(n + (1 as long)) * 2.0 - 1.0) * j.half_z
-        } else if y > j.centre.y + j.half_y {
-            y = y - 2.0 * j.half_y
-        }
-        if x < j.centre.x - j.half_x { x = x + 2.0 * j.half_x } else if x > j.centre.x + j.half_x { x = x - 2.0 * j.half_x }
-        if z < j.centre.z - j.half_z { z = z + 2.0 * j.half_z } else if z > j.centre.z + j.half_z { z = z - 2.0 * j.half_z }
-        p_row[0] = x
-        p_row[1] = y
-        p_row[2] = z
-        i = i + 1
-    }
-}
-
-// One step of `dt` seconds over the engine's pool; `time` is the clock the sway runs on.
-step_particles(xyz: @keep ptr, phases: @keep ptr, count: int, dt: float, fall: float, wind: Vec3, sway: float, time: float,
-               centre: Vec3, half_x: float, half_y: float, half_z: float) {
-    if xyz == null || count <= 0 { return }
-    job = WeatherStepJob { xyz: xyz, phases: phases, dt: dt, fall: fall, wind: wind, sway: sway, time: time,
-                    centre: centre, half_x: half_x, half_y: half_y, half_z: half_z }
-    jobs.parallel_for(step_block, count, 8192, (&job) as ptr)
-}
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern sin(x: float) -> float
@@ -203,11 +134,10 @@ struct Weather {
     engine: ptr
     kind: int
     intensity: float
-    // The particle stream: the model that draws it, the positions and the
-    // sway phases it is stepped from, and how many are drawn.
+    // The particle stream: the model that draws it, how far its particles
+    // have gone since the first, metres, and how many are drawn.
     particles: ptr
-    xyz: ptr
-    phases: ptr
+    gone: Vec3
     count: int
     // The box around the camera the particles live in.
     half_x: float
@@ -369,13 +299,13 @@ fn look_of(w: *Weather, kind: int, intensity: float) -> Look {
     if kind == STORM { out = storm_look(i) }
     if kind == SNOW {
         out = Look { clouds: core.sky_cover_of(1.0), cloud_wind: 1.0, overcast: 0.6 + 0.4 * i, overcast_color: core.vec3(0.78, 0.80, 0.84),
-                     fog: core.fog_distance(15.0, 2200.0 - 1400.0 * i, core.vec3(0.72, 0.74, 0.78), 1.0), sun: 1.0 - 0.35 * i,
+                     fog: air(15.0, 2200.0 - 1400.0 * i, core.vec3(0.72, 0.74, 0.78)), sun: 1.0 - 0.35 * i,
                      falling: SNOW, drops: 8000.0 + 50000.0 * i, speed: 1.1, gust: 1.0, rate: 0.0, here: 1.0, intensity: i }
     }
     if kind == DUST {
         // The storm's haze: the world goes ochre and short, sky and all.
         out = Look { clouds: 0.4 + 0.4 * i, cloud_wind: 3.0, overcast: 0.5 + 0.5 * i, overcast_color: core.vec3(0.80, 0.62, 0.40),
-                     fog: core.fog_distance(5.0, 900.0 - 720.0 * i, core.vec3(0.66, 0.52, 0.34), 1.0), sun: 1.0 - 0.5 * i,
+                     fog: air(5.0, 900.0 - 720.0 * i, core.vec3(0.66, 0.52, 0.34)), sun: 1.0 - 0.5 * i,
                      falling: DUST, drops: 15000.0 + 45000.0 * i, speed: 0.25, gust: 1.0, rate: 0.0, here: 1.0, intensity: i }
     }
     out = mix_look(clear, out, share)
@@ -383,21 +313,27 @@ fn look_of(w: *Weather, kind: int, intensity: float) -> Look {
     return out
 }
 
-// The fog is the colour the overcast sky comes to at the horizon, so the
-// sea's far edge meets the sky without a band between them. The clouds are
-// closed, however light the rain: none falls from the open sky, and an
-// overcast that turns to rain does not open (#1941).
+// The air of a weather, clear to `start` metres and closed at `end`, lit by
+// the sky behind it (#1935), so the far edge of the sea meets the sky without a
+// band between them at any hour. `color`, what the overcast comes to at the
+// horizon at noon, is what a volumetric fog and the water's murk go by.
+fn air(start: float, end: float, color: Vec3) -> Fog {
+    return core.fog_with_sky(core.fog_distance(start, end, color, 1.0), 1.0)
+}
+
+// The clouds are closed, however light the rain: none falls from the open
+// sky, and an overcast that turns to rain does not open (#1941).
 fn rain_look(i: float) -> Look {
     return Look { clouds: core.sky_cover_of(1.0), cloud_wind: 2.0 + 3.0 * i, overcast: 0.55 + 0.45 * i,
                   overcast_color: core.vec3(0.62, 0.65, 0.70),
-                  fog: core.fog_distance(30.0, 2600.0 - 1500.0 * i, core.vec3(0.54, 0.57, 0.62), 1.0), sun: 1.0 - 0.45 * i,
+                  fog: air(30.0, 2600.0 - 1500.0 * i, core.vec3(0.54, 0.57, 0.62)), sun: 1.0 - 0.45 * i,
                   falling: RAIN, drops: 20000.0 + 80000.0 * i, speed: 9.0, gust: 1.0, rate: HARD_RAIN * i, here: 1.0, intensity: i }
 }
 
 // Rain with a harder wind under a heavier cloud: a cloudburst at full.
 fn storm_look(i: float) -> Look {
     return Look { clouds: core.sky_cover_of(1.0), cloud_wind: 2.0 + 3.0 * i, overcast: 0.55 + 0.45 * i, overcast_color: core.vec3(0.40, 0.42, 0.47),
-                  fog: core.fog_distance(30.0, 1800.0 - 1200.0 * i, core.vec3(0.35, 0.37, 0.41), 1.0), sun: 1.0 - 0.7 * i,
+                  fog: air(30.0, 1800.0 - 1200.0 * i, core.vec3(0.35, 0.37, 0.41)), sun: 1.0 - 0.7 * i,
                   falling: RAIN, drops: 20000.0 + 80000.0 * i, speed: 14.0, gust: 1.8, rate: HARD_RAIN * (1.0 + i), here: 1.0, intensity: i }
 }
 
@@ -475,6 +411,7 @@ fn rate_of(a: Look, b: Look, seconds: float) -> Look {
         out.fog.color = core.v3_mul(core.v3_sub(b.fog.color, was.color), k)
         out.fog.start = (b.fog.start - was.start) * k
         out.fog.intensity = (b.fog.intensity - was.intensity) * k
+        out.fog.sky = (b.fog.sky - was.sky) * k
         if b.fog.end > 0.0 && was.end > 0.0 { out.fog.end = (1.0 / b.fog.end - 1.0 / was.end) * k }
     }
     return out
@@ -508,6 +445,7 @@ fn gone_on(a: Look, pace: Look, seconds: float) -> Look {
         out.fog.color = core.v3_add(a.fog.color, core.v3_mul(pace.fog.color, seconds))
         out.fog.start = a.fog.start + pace.fog.start * seconds
         out.fog.intensity = a.fog.intensity + pace.fog.intensity * seconds
+        out.fog.sky = a.fog.sky + pace.fog.sky * seconds
         if a.fog.end > 0.0 {
             near = 1.0 / a.fog.end + pace.fog.end * seconds
             if near > 0.000001 { out.fog.end = 1.0 / near }
@@ -529,6 +467,7 @@ fn within(a: Look) -> Look {
     out.rate = core.clampf(a.rate, 0.0, 1000.0)
     out.here = core.clampf(a.here, 0.0, 1.0)
     out.fog.intensity = core.clampf(a.fog.intensity, 0.0, 1000.0)
+    out.fog.sky = core.clampf(a.fog.sky, 0.0, 1.0)
     return out
 }
 
@@ -554,6 +493,7 @@ fn mix_fog(from: Fog, to: Fog, share: float) -> Fog {
     out.height_base = part(a.height_base, b.height_base, share)
     out.height_falloff = part(a.height_falloff, b.height_falloff, share)
     out.height_floor = part(a.height_floor, b.height_floor, share)
+    out.sky = part(a.sky, b.sky, share)
     return out
 }
 
@@ -590,23 +530,22 @@ weather_new(e: *Engine) -> *Weather {
     w.light_intensity = 0.0 - 1.0
     take_scene(w)
     w.now = clear_look(w)
-    w.xyz = calloc(MAX_PARTICLES * 3, 8)
-    w.phases = calloc(MAX_PARTICLES, 8)
+    w.gone = core.vec3(0.0, 0.0, 0.0)
     // One model for the stream: a quad drawn as each particle's streak,
     // whose model scale makes it a drop, a flake or a mote.
     m = quad()
     core.model_set_texture(m, soft_disc())
     core.model_set_casts_shadow(m, false)
     core.model_set_exposure(m, 1.0)
+    core.model_set_airborne(m, true)
     core.model_enable_instancing(m, MAX_PARTICLES)
     core.model_enable_point_instancing(m)
     core.model_enable_instance_colors(m)
-    // Added with its whole stream counted, since a renderer sets up an
-    // instanced model's buffers from the count it has when it is added;
-    // then drawn to none until there is weather.
+    // Its whole stream sent once, and none of it drawn until there is weather.
+    scatter(m, MAX_PARTICLES)
+    core.model_set_instances_shown(m, 0)
     m.visible = false
     engine.add_model(e, m)
-    core.model_set_instance_draw_count(m, 0)
     w.particles = m as ptr
     b = engine.behaviour_new("weather", w as ptr)
     b.update = on_update
@@ -627,8 +566,6 @@ weather_free(w: *Weather) {
         engine.remove_model(w.engine as *Engine, w.particles as *Model)
         core.model_free(w.particles as *Model)
     }
-    if w.xyz != null { free(w.xyz) }
-    if w.phases != null { free(w.phases) }
     k = 0
     while k < core.MAX_DRY_BOXES {
         core.dry_box_clear(k)
@@ -974,29 +911,27 @@ fn put_sun(w: *Weather) {
 }
 
 // As many particles as the weather has now: the first ones stay as they are,
-// the rest come in anywhere in the box, so they are as even in it as those
-// that have fallen for a while.
+// the rest are seen where they had fallen to all along, anywhere in the box.
 fn pour(w: *Weather) {
     m = w.particles as *Model
     count = w.now.drops as int
     if count > MAX_PARTICLES { count = MAX_PARTICLES }
-    if count > 0 && w.now.falling != w.falling {
-        dress(w, w.now.falling)
-        w.count = 0
-    }
-    first = w.count
+    if count > 0 && w.now.falling != w.falling { dress(w, w.now.falling) }
     w.count = count
     streaks(w)
-    core.model_set_instance_draw_count(m, count)
+    travel(w)
+    core.model_set_instances_shown(m, count)
     m.visible = count > 0
-    if count <= first { return }
-    scatter(w.xyz, w.phases, first, count, middle(w), w.half_x, w.half_y, w.half_z, w.falling * 977 + 13)
-    // Only the new ones are placed: the step places them all.
-    k = first
-    while k < count {
-        core.model_set_instance_position(m, k, weather_particle(w, k))
-        k = k + 1
-    }
+}
+
+// Where the particles are now: how far they have gone, in the box round the
+// eye, and how a flake flutters and a mote floats, metres a second.
+fn travel(w: *Weather) {
+    sway = 0.0
+    if w.falling == SNOW { sway = 0.7 }
+    if w.falling == DUST { sway = 1.2 }
+    half = core.vec3(w.half_x, w.half_y, w.half_z)
+    core.model_set_drift(w.particles as *Model, core.v3_sub(middle(w), half), core.v3_mul(half, 2.0), w.gone, sway, w.clock)
 }
 
 // The stream made drops, flakes or motes: their size and colour, and the box
@@ -1113,10 +1048,7 @@ quad() -> *Model {
 // Where particle `index` is now, for a program that reads the weather back.
 weather_particle(w: *Weather, index: int) -> Vec3 {
     if index < 0 || index >= w.count { return core.vec3(0.0, 0.0, 0.0) }
-    xyz = (w.xyz as float[])[0..MAX_PARTICLES * 3]
-    xyz_row_at = index * 3
-    xyz_row = xyz[xyz_row_at..xyz_row_at + 3]
-    return core.vec3(xyz_row[0], xyz_row[1], xyz_row[2])
+    return core.model_drift_point(w.particles as *Model, index)
 }
 
 // Where the eye is and where it looks: the engine's camera, which exists
@@ -1189,11 +1121,10 @@ weather_step(w: *Weather, delta: float) {
     if !w.over && w.flash_left == 0 { return }
     w.clock = w.clock + delta
     if w.count > 0 {
-        sway = 0.0
-        if w.falling == SNOW { sway = 0.7 }
-        if w.falling == DUST { sway = 1.2 }
-        step_particles(w.xyz, w.phases, w.count, delta, w.now.speed, blowing(w), sway, w.clock, middle(w), w.half_x, w.half_y, w.half_z)
-        core.model_set_instance_positions(w.particles as *Model, w.xyz, w.count)
+        // Summed step by step, so a wind that turns or a rain that hardens
+        // moves a drop by no more than the step it blows.
+        w.gone = core.v3_add(w.gone, core.v3_mul(core.v3_sub(blowing(w), core.vec3(0.0, w.now.speed, 0.0)), delta))
+        travel(w)
         watch_eye(w, delta)
         streaks(w)
     }

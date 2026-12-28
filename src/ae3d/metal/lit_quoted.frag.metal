@@ -947,7 +947,8 @@ static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_d
     }
     float facing = dot(n, to_light);
     float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
-    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + max(-facing, 0.0) * material.diffuse_transmission.w;
+    float far_wrap = clamp((0.4 - facing) / 1.4, 0.0, 1.0);
+    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + far_wrap * material.diffuse_transmission.w;
     return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
 }
 
@@ -1002,6 +1003,21 @@ static float ae3d_shaders_lit_fog_height_share(constant Weather& weather, consta
         mean = (d0 - exp(0.0 - falloff * h1)) / rise;
     }
     return weather.fog_height.z + (1.0 - weather.fog_height.z) * mean;
+}
+
+static float3 ae3d_shaders_lit_sky_reflection(float3 r, float rough, texture2d<float> sky_light, sampler ae_smp_sky_light) {
+    float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
+    return sky_light.sample(ae_smp_sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level(level_)).rgb;
+}
+
+static float3 ae3d_shaders_lit_fog_light(float3 toward, constant Weather& weather, texture2d<float> sky_light, sampler ae_smp_sky_light) {
+    if (weather.fog_height.w <= 0.0) {
+        return weather.fog_radiance;
+    }
+    float3 ahead = normalize(toward);
+    float height = max(ahead.y, 0.02);
+    float wide = 0.2 * min((height - 0.02) / 0.14, 1.0);
+    return mix(weather.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(float3(ahead.x, height, ahead.z)), wide, sky_light, ae_smp_sky_light), weather.fog_height.w);
 }
 
 static float ae3d_shaders_lit_height_at(int layered, float4 w, float2 uv, float2 dx, float2 dy, texture2d<float> surface_map, sampler ae_smp_surface_map, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps, constant DrawMaterial& material) {
@@ -1621,6 +1637,10 @@ static Grain ae3d_shaders_lit_grain_of(float3 normal, float2 uv, float brush, fl
     return Grain{normalize(axis), strength};
 }
 
+static float3 ae3d_shaders_lit_wet_through(float3 a) {
+    return float3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
+}
+
 static float3 ae3d_shaders_lit_grain_lobe(float roughness, float brush, float aniso, float strength) {
     float alpha = roughness * roughness;
     if (aniso > 0.0) {
@@ -1899,11 +1919,6 @@ static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow
     return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
-static float3 ae3d_shaders_lit_sky_reflection(float3 r, float rough, texture2d<float> sky_light, sampler ae_smp_sky_light) {
-    float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
-    return sky_light.sample(ae_smp_sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level(level_)).rgb;
-}
-
 static float4 ae3d_shaders_lit_probes_reflection(float3 r, float rough, float3 FragPos, constant Reflections& reflections, texture2d_array<float> reflection_maps, sampler ae_smp_reflection_maps) {
     float level_ = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
     float3 found = float3(0.0);
@@ -2060,6 +2075,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     texture2d<float> shadow_map [[texture(7)]], sampler ae_smp_shadow_map [[sampler(7)]],
     texture2d<float> lamp_shadow_map [[texture(8)]], sampler ae_smp_lamp_shadow_map [[sampler(8)]],
     texture2d<float> sky_irradiance [[texture(13)]], sampler ae_smp_sky_irradiance [[sampler(13)]],
+    texture2d<float> sky_light [[texture(11)]], sampler ae_smp_sky_light [[sampler(11)]],
     texture2d<float> surface_map [[texture(5)]], sampler ae_smp_surface_map [[sampler(5)]],
     texture2d_array<float> layer_maps [[texture(6)]], sampler ae_smp_layer_maps [[sampler(6)]],
     texture2d<float> scene_depth [[texture(2)]], sampler ae_smp_scene_depth [[sampler(2)]],
@@ -2067,7 +2083,6 @@ fragment ae_lit_frag_out ae_lit_fragment(
     texture2d<float> damage_mask [[texture(3)]], sampler ae_smp_damage_mask [[sampler(3)]],
     texture2d_array<float> decal_maps [[texture(10)]], sampler ae_smp_decal_maps [[sampler(10)]],
     texture2d<float> occlusion_map [[texture(9)]], sampler ae_smp_occlusion_map [[sampler(9)]],
-    texture2d<float> sky_light [[texture(11)]], sampler ae_smp_sky_light [[sampler(11)]],
     texture2d<float> brdf_lut [[texture(12)]], sampler ae_smp_brdf_lut [[sampler(12)]],
     texture2d_array<float> reflection_maps [[texture(14)]], sampler ae_smp_reflection_maps [[sampler(14)]],
     texture2d<float> emissive_map [[texture(4)]], sampler ae_smp_emissive_map [[sampler(4)]],
@@ -2174,7 +2189,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
                 blade_reach = blade_reach * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
             }
             float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
-            blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
+            blade_colour = mix(blade_colour, ae3d_shaders_lit_fog_light(FragPos - eye.position, weather, sky_light, ae_smp_sky_light), clamp(blade_haze, 0.0, 1.0));
         }
         float blade_film = eye.film != 0 ? 0.0 : 1.0;
         ae_out.out_colour = float4(blade_colour, blade_film);
@@ -2479,7 +2494,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (wet > 0.001) {
         float soak = wet * material.porosity * (1.0 - metal_);
         float film = wet * (1.0 - material.porosity);
-        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
         adjusted = max(mix(soaked, 0.05, film), 0.08);
         wet_mirror = film * 0.7;
@@ -2602,7 +2617,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
             fog_reach = distance_to_camera * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
         }
         float haze = smoothstep(weather.fog_start, weather.fog_end, fog_reach) * weather.fog_intensity;
-        colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
+        colour = mix(colour4, ae3d_shaders_lit_fog_light(FragPos - eye.position, weather, sky_light, ae_smp_sky_light), clamp(haze, 0.0, 1.0));
     }
     float final0 = own_alpha * material.alpha;
     float final1 = final0;
