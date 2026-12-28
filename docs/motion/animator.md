@@ -5,7 +5,7 @@
 ## What it evaluates, in order
 
 1. **The current state**: a take (looping or not, with or without its root motion), a blend space along one parameter or over the ground's two directions, a motion matcher, or a held pose.
-2. **The transition into it**, inertialized: the new state plays from where it enters, under an offset that decays.
+2. **The transition into it**, inertialized: the new state plays from where it enters, under an offset that decays. Cut into while still easing, the body from the spine up eases over no less than was left of the first change (#1048); the hips and legs over what they are asked.
 3. **Layers** over it: a take blended over a mask of joints, or added as its difference from its first frame.
 4. **Aim offsets**: poses aiming at their yaw and pitch, blended at the aim asked and added over a chain.
 5. **Breathing and the face**: a standing figure's breath and weight shift; blinks and saccades (#910).
