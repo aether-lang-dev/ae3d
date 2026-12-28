@@ -257,8 +257,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   instances -- a position, a scale, a colour and a phase each, the stream
   the sand's grains use -- stepped over the job pool in a box that rides ahead of the
   camera, so a hundred thousand drops cost a fraction of a millisecond
-  wherever the eye goes; rain is a thin streak falling fast, snow a flake
-  swaying down, dust a mote carried by the wind. Each kind sets the fog it
+  wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
+  a mote carried by the wind, and each is drawn as the line it crosses past
+  the camera while the shutter is open
+  ([Streaks](#streaks-points-drawn-as-the-lines-they-cross-1905)), so rain
+  comes at a camera that drives. Each kind sets the fog it
   brings, the cloud cover, the sky's overcast (`engine.set_sky_overcast`:
   the sky pulled toward a flat grey or ochre at its own brightness, which
   the clouds' ambient follows) and dims the sun; a storm adds lightning, the
@@ -1880,8 +1883,63 @@ real scene without changing its code.
 `model_set_billboard(m, mode)` turns a point-instanced model's mesh to the
 eye at every point: upright (mode 1), spun about the world's up alone, so
 a streak of rain stays a streak; or full (mode 2), tipped to face the eye
-as well, for a flake or a mote. The weather's particles are a quad with a
-soft disc for a texture, drawn this way.
+as well, for a flake or a mote; or a streak (mode 3), which the next
+section is about. The weather's particles are a quad with a soft disc for a
+texture, drawn as streaks.
+
+### Streaks: points drawn as the lines they cross (#1905)
+
+A drop at 9 m/s is not seen as a drop: the eye and the shutter hold it for
+long enough to be a line (K. Garg and S. K. Nayar, "Vision and Rain", 2007).
+`model_set_streak(m, streak, rest, nearest)` draws a point-instanced model's
+points so. `streak` is one vector, the way a point goes past the camera while
+the shutter is open, in metres: its own velocity less the camera's, times the
+shutter's time. The length and the slant of every streak on the screen follow
+from it, each at its own place: beside a camera at speed they lie along the
+road, ahead of it they spread from the point it drives at, and one coming
+straight at the eye is a dot. The model's scale is how wide it is drawn: `x`
+far off, so that it does not break up there, and `y`, its own width, close to;
+between them 0.0025 of its distance, two pixels and a half of 1080 lines.
+
+![Rain from inside a helmet at 113 km/h, the visor wet](images/rain-streaks.png)
+
+A longer streak is the same drop's light over more of the picture, so it is
+fainter. `rest` is the length the model's opacity was chosen at. Past it, half
+of the loss near the eye is taken by the opacity and half by how many are
+drawn; where a streak is under a pixel wide, which is where most of them are,
+all of it is taken by how many. The light is the same and the pixels covered,
+which are the cost, hardly grow with the speed.
+
+Nothing is drawn nearer the eye than `nearest` metres: a streak is gone there
+and whole at twice it. For a place that is dry inside, a car's cabin, a tent
+or a porch, `core.dry_box_set(k, centre, turn, half)` holds up to four turned
+boxes no streak is drawn in: the part of it outside is kept. Set it each
+frame for one that moves; `dry_box_clear(k)` takes it away.
+
+The weather does all of this itself, for every kind. It takes the camera's
+velocity from where the eye was a step ago (a jump of more than 20 m/s in one
+step is a cut, and gives no streak):
+
+```aether
+weather.set(w, weather.RAIN, 0.8)
+weather.set_shutter(w, 1.0 / 48.0)                    // a film camera's; 1/18 s is the default
+weather.set_nearest(w, 0.8)                           // metres; 0.5 is the default
+weather.set_dry_box(w, 0, cabin_middle, turn, half)   // the cabin
+```
+
+60,000 drops, the transparent stage on an RTX 4070 Ti, against the upright
+half metre lines drawn before, which followed no camera:
+
+| | Before | At rest | At 42 m/s |
+|---|---|---|---|
+| 1920x1080 | 0.46 ms | 0.50 ms | 0.58 ms |
+| 2560x1440 | 0.62 ms | 0.67 ms | 0.80 ms |
+| Pixels lit, 1920x1080 | 322,000 | 323,000 | 370,000 |
+
+`tests/test_streaks.ae` holds the lengths, the directions, the light, the
+nearest and the boxes to their numbers, `tests/test_weather.ae` the streak at
+rest and at 42 m/s. OpenGL draws the streaks and the boxes too, but every
+point of them: it has no instance number to choose by.
 
 ### Text in the world
 

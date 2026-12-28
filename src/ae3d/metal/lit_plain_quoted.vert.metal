@@ -481,7 +481,7 @@ static float2 ae3d_shaders_lit_dry_kept(float3 a, float3 b, constant WorldState&
     return kept;
 }
 
-static StreakPlace ae3d_shaders_lit_streak_place(float3 point, float widest, float own, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
+static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float widest, float own, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
     float3 whole = draw.streak.xyz;
     float3 a = point - whole * 0.5;
     float2 kept = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5, world);
@@ -500,7 +500,14 @@ static StreakPlace ae3d_shaders_lit_streak_place(float3 point, float widest, flo
     float3 right = cross(up, forward);
     float wide = clamp(nearest * 0.0025, min(own, widest), widest);
     float fade = draw.streak.w > 0.0 ? clamp(nearest / draw.streak.w - 1.0, 0.0, 1.0) : 1.0;
-    float seen = kept.y > kept.x ? fade * min((draw.streak_rest + wide) / (seen_long + wide), 1.0) : 0.0;
+    float share = min((draw.streak_rest + wide) / (seen_long + wide), 1.0);
+    float slight = clamp((0.0025 - widest / max(nearest, 0.0001)) / 0.0015, 0.0, 1.0);
+    float thin = pow(share, 0.5 - 0.5 * slight);
+    float many = share / thin;
+    uint turn = uint(which) * uint(-1640531527);
+    float place = float((turn >> 8u)) / 16777216.0;
+    float drawn = clamp((many * 1.15 - place) / (many * 0.15), 0.0, 1.0);
+    float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
     float shown = seen > 0.0 ? 1.0 : 0.0;
     return StreakPlace{float4x4(float4(right * (wide * shown), 0.0), float4((along + up * wide) * shown, 0.0), float4(forward * (wide * shown), 0.0), float4(middle, 1.0)), seen};
 }
@@ -832,7 +839,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
         }
         model_matrix = float4x4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, float4(point.xyz, 1.0));
         if (draw.billboard == 3) {
-            StreakPlace placed = ae3d_shaders_lit_streak_place(point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, draw, eye, world);
+            StreakPlace placed = ae3d_shaders_lit_streak_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, draw, eye, world);
             model_matrix = placed.frame;
             particle_alpha = particle_alpha * placed.alpha;
         } else if (draw.billboard > 0) {

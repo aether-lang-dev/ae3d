@@ -2380,6 +2380,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
         own_alpha = own.alpha;
         own_light = own.emissive;
     }
+    if (draw.points != 0 && material.blend == 1 && own_alpha * material.alpha * ParticleAlpha < 0.00196) {
+        discard_fragment();
+    }
     float4 told = float4(float3(1.0), 1.0);
     float own_layer = material.anisotropy.w > 7.5 ? 8.0 : 0.0;
     if (material.anisotropy.w - own_layer > 1.5) {

@@ -144,8 +144,9 @@ AE3D_API=vulkan AE3D_PERF=1 AE3D_FRAGMENTS=1 AE3D_FRAMES=200 \
 ```
 
 The `perf fragments` line reports mean fragment shader invocations per
-completed sample for the opaque colour pass and the sky. The opaque count
-excludes the depth prepass, grass, transparent draws and secondary cameras.
+completed sample for the opaque colour pass, the sky, and the blended draws
+(particles, glass, water). The opaque count excludes the depth prepass, grass
+and blended draws, and none counts secondary cameras.
 A device without pipeline statistics reports `samples=0 unavailable`.
 The queries work with GPU timestamps disabled and reuse the existing
 frame fence, so the last submissions can still be in flight.

@@ -272,7 +272,7 @@ vec2 ae3d_shaders_lit_dry_kept(vec3 a, vec3 b) {
     return kept;
 }
 
-StreakPlace ae3d_shaders_lit_streak_place(vec3 point, float widest, float own) {
+StreakPlace ae3d_shaders_lit_streak_place(int which, vec3 point, float widest, float own) {
     vec3 whole = draw.streak.xyz;
     vec3 a = point - whole * 0.5;
     vec2 kept = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5);
@@ -291,7 +291,14 @@ StreakPlace ae3d_shaders_lit_streak_place(vec3 point, float widest, float own) {
     vec3 right = cross(up, forward);
     float wide = clamp(nearest * 0.0025, min(own, widest), widest);
     float fade = draw.streak.w > 0.0 ? clamp(nearest / draw.streak.w - 1.0, 0.0, 1.0) : 1.0;
-    float seen = kept.y > kept.x ? fade * min((draw.streak_rest + wide) / (seen_long + wide), 1.0) : 0.0;
+    float share = min((draw.streak_rest + wide) / (seen_long + wide), 1.0);
+    float slight = clamp((0.0025 - widest / max(nearest, 0.0001)) / 0.0015, 0.0, 1.0);
+    float thin = pow(share, 0.5 - 0.5 * slight);
+    float many = share / thin;
+    uint turn = uint(which) * uint(-1640531527);
+    float place = float((turn >> 8u)) / 16777216.0;
+    float drawn = clamp((many * 1.15 - place) / (many * 0.15), 0.0, 1.0);
+    float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
     float shown = seen > 0.0 ? 1.0 : 0.0;
     return StreakPlace(mat4(vec4(right * (wide * shown), 0.0), vec4((along + up * wide) * shown, 0.0), vec4(forward * (wide * shown), 0.0), vec4(middle, 1.0)), seen);
 }
@@ -571,7 +578,7 @@ void main() {
         vec4 point = instanceModel[0];
         model_matrix = mat4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, vec4(point.xyz, 1.0));
         if (draw.billboard == 3) {
-            StreakPlace placed = ae3d_shaders_lit_streak_place(point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w);
+            StreakPlace placed = ae3d_shaders_lit_streak_place(int(gl_InstanceIndex), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w);
             model_matrix = placed.frame;
         } else if (draw.billboard > 0) {
             vec3 to_eye = eye.position - point.xyz;
