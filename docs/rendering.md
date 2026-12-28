@@ -138,7 +138,12 @@ The feature list in full, with the reasoning behind each. The [README](../README
   times its tarmac it is, and two percent of it is the streak every wet
   street has. Which pixels are the road is read from the depth with a
   tolerance of what one pixel spans there, since a multisampled frame's
-  depth is a sample's and not the pixel centre's. The critique
+  depth is a sample's and not the pixel centre's. The march asks the same of
+  what it meets: a ray leaves the plane upward, so the plane is never in its
+  way, though far off, where one pixel of depth covers metres of it, it
+  looks so. What stands less than a pixel and a half over the plane counts
+  as the plane (#1944: a long road mirrored itself from a straight line up).
+  The critique
   counts the reflection as the share of the road band the mirrored scene
   lifts by a visible step (13.6% in the street, wanted 5%), not as cells
   that go white -- the mirror did that; a wet road does not. One pass on
@@ -3029,6 +3034,61 @@ ground where that rain leaves it in the long run, at once.
 the fog, the sun and the wet ground are the program's, for one that has a sky
 of its own and takes the rate, the film and the flashes from the weather
 (`weather_rain_rate`, `weather_ground_film`, `weather_flashing`).
+
+Clouds alone come and go by `OVERCAST`: its intensity is the share of the sky
+under cloud, the scene's own if that is more, and nothing falls from it.
+
+```aether
+weather.set(w, weather.OVERCAST, 2.0 / 8.0)            // two eighths of cloud
+weather.turn(w, weather.OVERCAST, 7.0 / 8.0, 300.0)    // seven, in five minutes
+```
+
+Between clouds the sky stays blue and the air clear; the grey, the haze and the
+dimmer sun come as they close, by the share's power of 3.4 (Kasten and Czeplak,
+1980). Rain, snow and storms fall from a closed sky. The lightest rain, a part
+of itself, comes over the overcast there was and leaves it when it stops, so
+none opens the clouds it comes from; `CLEAR` clears both.
+
+For clouds set by hand, `engine.cloud_cover_of(share)` is the cover
+`engine.set_clouds` takes for a share of the sky: the cover itself is a
+threshold, 0.48 for two eighths, 0.72 for half and 1.75 for all of it
+(`tests/test_sky_cover.ae` holds the sky's march to it, within a twentieth).
+
+**The sun under them is the engine's.** Whatever sets the clouds, the sky takes
+the key light down before it reaches the ground, the water, the fog and the
+probes, and the shadows it casts go with it. A program sets the sun of a clear
+sky and does not dim it for cloud: doing both dims it twice.
+
+![The same hill under four, six and eight eighths of cloud](images/cloud-eighths.png)
+
+| Sky under cloud | Sun's light left between the clouds' shadows | On the ground, their shadows counted |
+|---|---|---|
+| none | 1 | 1 |
+| 4 eighths | 0.98 | 0.70 |
+| 5 eighths | 0.81 | 0.52 |
+| 6 eighths | 0.56 | 0.31 |
+| 7 eighths | 0.25 | 0.12 |
+| 8 eighths | 0 | 0 |
+
+The last column is the measured one, (1 - 0.75 N^3.4)(1 - N^2) for N of the sky
+under cloud (Kasten and Czeplak). What the clouds scatter down comes back as the
+sky's own light, which is read from the sky they are drawn on. Under a closed
+sky nothing is cast, and the key light's shadow maps are not drawn. A light that
+shines from under the clouds sets `under_clouds` on itself and keeps all of its
+light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
+
+A program that simulates the water on its ground, because its grip goes by it,
+gives it to the weather:
+
+```aether
+weather.give_ground(w, film)    // each frame: 0 dry to 1, more where water stands
+```
+
+The scene is as wet as that and the weather's own film stays out of it, in a
+turn and in `weather_set` alike; `weather_take_ground(w)` gives the ground back
+to the weather, which goes on from the water there is. The scene is drawn
+with all of a surface under water at 1, and `engine.wetness` is the film as
+given.
 
 The clouds' history (#317) is kept while the cover changes by less than a
 hundredth a frame (`core.sky_clouds_cut`): dropped at every change, a sky
