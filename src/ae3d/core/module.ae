@@ -90,8 +90,11 @@ exports (
     offer_preloaded_image, drop_preloaded_image,
     instances_clusterable, instances_cluster, refresh_instance_clusters, model_instances_changed, set_ranged_instance_uploads, ranged_instance_uploads, instance_upload_bytes, instance_upload_reset, instance_upload_add, instance_dirty_whole, instance_dirty_moved, instance_dirty_count, instance_dirty_lo, instance_dirty_hi, instance_dirty_clear, INSTANCE_RANGES, instance_runs, instance_runs_by, RUN_LIMIT, pick_copy_of_place,
     instance_runs_of, run_first, run_count,
-    InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated, model_add_instance_lod_simplified, model_instance_lod_error,
-    model_add_instance_lod_model, model_hide_instances_past, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
+    InstanceLod, InstanceLods, MAX_INSTANCE_LODS, INSTANCE_LOD_HYSTERESIS, model_add_instance_lod, model_add_instance_lod_decimated, model_add_instance_lod_simplified, model_instance_lod_error, model_simplified,
+    model_drawn, model_casting, model_solid_now, model_fade_now, model_fade_turn, set_lod_release, LOD_CUT, LOD_CUT_SPEED, LOD_CUT_FAR,
+    model_add_instance_lod_model, model_hide_instances_past, model_add_instance_stand_in, model_set_instance_lod_fade, model_instance_lod_fade,
+    instance_lod_caster, instance_lod_drawn, instance_lod_fades, instance_lod_fade_at, instance_lod_fade_run, set_instance_lod_camera, set_instance_lod_hooks,
+    LOD_FADING, LOD_CAMERAS, levels_retired, level_retired_take, model_set_instance_lod_group, model_clear_instance_lods, model_instance_lod_count,
     model_instance_lod_distance, model_instance_lod_copies, instance_lod_at, instance_lod_model, instance_lod_mesh,
     instance_lod_material, instance_lod_levels, instance_lod_levels_from, model_set_shadow_mesh, model_shadow_mesh, model_set_ray_mesh, model_ray_mesh,
     shadow_level_mesh,
@@ -893,6 +896,16 @@ struct Model {
     instances_sent: int            // the copies a renderer last sent whole (OpenGL's buffers' count)
     visible: bool
     casts_shadow: bool
+    // Its part in a group of levels (ae3d.lodgroup), null for none, and what
+    // the group says of it for the camera being drawn: another level is
+    // shown, so it is not drawn, or it is on its way in or out (`lod_fade`,
+    // as `fade`, the grain turned by `lod_turn`); and whether another
+    // level casts the group's shadows.
+    lod_group: ptr
+    lod_hidden: bool
+    lod_quiet: bool
+    lod_fade: float
+    lod_turn: float
     // Whether a renderer holds its materials (Material.renderer_users): from
     // the add that drew it to the remove that let it go.
     materials_held: bool
@@ -1054,6 +1067,7 @@ struct Model {
     drawn_model_matrix: Mat4
     prev_model_matrix: Mat4
     prev_model_valid: bool
+    drawn_in_frame: bool           // whether a renderer has drawn it since the last frame's end
     // A spin the motion vectors leave out (#1417): a unit axis in the
     // model's own frame, through its origin, about which its turning between
     // frames is not motion; zero for none. A wheel's, about its axle.
@@ -3126,6 +3140,30 @@ set_instance_lod_view(scale: float, frustum: @keep ptr) {
     g_instance_lod_frustum = frustum
 }
 
+// What takes a freed model out of its group of levels: ae3d.lodgroup's, set
+// when the first is made, as core does not import it.
+var g_lod_release: ptr = null
+set_lod_release(release: @keep ptr) { g_lod_release = release }
+
+// Which of the scene's cameras the levels are chosen for from here on (0 the
+// window's, a view's 1 to LOD_CAMERAS - 2, the last a probe's, whose faces
+// come one by one through it and take each level at once), and the scene's
+// clock in seconds, which a change of level fades by
+// (model_set_instance_lod_fade).
+var g_instance_lod_camera = 0
+var g_instance_lod_clock = 0.0
+set_instance_lod_camera(camera: int, clock: float) {
+    g_instance_lod_camera = camera
+    if camera < 0 { g_instance_lod_camera = 0 }
+    if camera >= LOD_CAMERAS { g_instance_lod_camera = LOD_CAMERAS - 1 }
+    g_instance_lod_clock = clock
+}
+
+// Whether the renderer draws levels that need lit hooks
+// (model_add_instance_stand_in).
+var g_instance_lod_hooks = true
+set_instance_lod_hooks(on: bool) { g_instance_lod_hooks = on }
+
 // The lens, in degrees from the frame's bottom to its top, that distances
 // for levels of detail are written for: 45, a new camera's. A camera with
 // another lens takes each level where a copy spans as much of the frame as
@@ -3432,6 +3470,7 @@ model_new() -> *Model {
 
 model_free(m: *Model) {
     if m == null { return }
+    if m.lod_group != null && g_lod_release != null { (g_lod_release as fn(ptr))(m as ptr) }
     pushers_forget(m)
     if m.parent != null { forget_parent(m) }
     if m.children > 0 { let_children_go(m) }
@@ -7032,21 +7071,54 @@ struct InstanceLod {
     model: *Model
     distance: float
     error: float                   // how far its surface is from the model's own, metres, where it is known (model_add_instance_lod_simplified)
+    caster: int                    // the level whose mesh casts its copies' shadows, its own unless said (model_add_instance_stand_in)
+    hooked: bool                   // drawn by lit hooks, or hidden behind a level that is: not taken where there are none (set_instance_lod_hooks)
+}
+
+// The levels each of the scene's cameras draws a model at: the window's own
+// (camera 0), and each view's beside it, a mirror's or a map's, whose eye is
+// elsewhere.
+const LOD_CAMERAS = 8
+// What `drawn` holds for a cluster on its way from one level to another.
+const LOD_FADING = 7
+// Steps of the eye no vehicle makes, metres and metres a second: the camera
+// was put elsewhere.
+const LOD_CUT = 5.0
+const LOD_CUT_SPEED = 400.0
+// And metres that are elsewhere whatever the time between two choices: the
+// models were out of the picture while the camera went that far.
+const LOD_CUT_FAR = 40.0
+
+struct LodCamera {
+    // The level each cluster is drawn at, byte[], chosen once a frame
+    // (instance_lod_levels); the clusters they were chosen over, and for
+    // which frame and eye.
+    chosen: ptr
+    capacity: int
+    chosen_for: ptr
+    chosen_frame: int
+    eye: Vec3
+    scale: float                   // and at which scale (instance_lod_scale)
+    clock: float                   // and when (set_instance_lod_camera)
+    // Where changes are faded (model_set_instance_lod_fade), and null where
+    // they are not: whether the last choice was, and the level each cluster
+    // is drawn at, LOD_FADING while it changes, byte[]; the level it
+    // comes from, byte[]; when it began, float[]; and the clusters that are
+    // changing, int[].
+    faded: bool
+    drawn: ptr
+    from: ptr
+    began: ptr
+    fading: ptr
+    fades: int
 }
 
 struct InstanceLods {
     count: int
     levels: ptr                    // InstanceLod[MAX_INSTANCE_LODS]
-    // The level each cluster is drawn at for the camera, byte[], chosen once
-    // a frame (instance_lod_levels); the clusters they were chosen over, and
-    // for which frame and eye.
-    chosen: ptr
-    chosen_capacity: int
-    chosen_for: ptr
-    chosen_frame: int
-    eye: Vec3
-    scale: float                   // and at which scale (instance_lod_scale)
-    copies: ptr                    // int[MAX_INSTANCE_LODS + 1]: copies at each level at that choice
+    cameras: ptr                   // LodCamera[LOD_CAMERAS]
+    fade: float                    // seconds a change takes, 0 at once
+    copies: ptr                    // int[MAX_INSTANCE_LODS + 1]: copies at each level at the last choice
     // A light's choice, made afresh for each of its faces.
     scratch: ptr
     scratch_capacity: int
@@ -7056,12 +7128,20 @@ instance_lod_at(l: *InstanceLods, level: int) -> *InstanceLod {
     return (l.levels + (level - 1) * sizeof(InstanceLod)) as *InstanceLod
 }
 
+lod_camera(l: *InstanceLods, k: int) -> *LodCamera { return (l.cameras + k * sizeof(LodCamera)) as *LodCamera }
+
 lods_of(m: *Model) -> *InstanceLods {
     if m.instance_lods == null {
         l = calloc(1, sizeof(InstanceLods)) as *InstanceLods
         l.levels = calloc(MAX_INSTANCE_LODS, sizeof(InstanceLod))
         l.copies = calloc(MAX_INSTANCE_LODS + 1, 4)
-        l.chosen_frame = 0 - 1
+        l.cameras = calloc(LOD_CAMERAS, sizeof(LodCamera))
+        l.fade = 0.0
+        k = 0
+        while k < LOD_CAMERAS {
+            lod_camera(l, k).chosen_frame = 0 - 1
+            k = k + 1
+        }
         m.instance_lods = l as ptr
     }
     return m.instance_lods as *InstanceLods
@@ -7085,6 +7165,8 @@ add_level(m: *Model, level: *Model, distance: float) -> int {
     at.model = level
     at.distance = distance
     at.error = 0.0
+    at.caster = l.count
+    at.hooked = model_has_lit_hooks(level)
     model_geometry_changed(m)
     return l.count
 }
@@ -7116,7 +7198,66 @@ model_add_instance_lod(m: *Model, mesh: @keep ptr, distance: float) -> int {
 model_add_instance_lod_model(m: *Model, level: *Model, distance: float) -> int {
     if m == null || level == null || level == m || level.mesh == null || geometry.mesh_index_count(level.mesh) < 3 { return 0 - 1 }
     if !level_fits(m, distance) { return 0 - 1 }
-    return add_level(m, model_clone(level), distance)
+    copy = model_clone(level)
+    // Its hooks too, shared with it (model_set_lit_hooks).
+    if level.lit_hooks != null {
+        copy.lit_hooks = level.lit_hooks
+        copy.lit_spirv = level.lit_spirv
+        if level.lit_hook_textures != null {
+            copy.lit_hook_textures = calloc(LIT_HOOK_TEXTURES, 4)
+            memcpy(copy.lit_hook_textures, level.lit_hook_textures, (LIT_HOOK_TEXTURES * 4) as long)
+        }
+    }
+    return add_level(m, copy, distance)
+}
+
+// A level that stands in for the copies as a picture does (ae3d.impostor):
+// drawn past `distance` as model_add_instance_lod_model's, or, where `level`
+// is null, nothing drawn, another model's stand-in over the same places
+// showing this one's surface too (a tree's leaves, its wood carrying the
+// impostor of both). Either way the copies cast their shadows through the
+// mesh of the level before, so a shadow does not change where the surface
+// does; and where the renderer draws no lit hooks and `level` needs them the
+// level is not taken, nor the hidden one: the level before goes on. The
+// change is faded over a quarter of a second (model_set_instance_lod_fade).
+model_add_instance_stand_in(m: *Model, level: *Model, distance: float) -> int {
+    k = 0 - 1
+    if level == null { k = model_hide_instances_past(m, distance) } else { k = model_add_instance_lod_model(m, level, distance) }
+    if k < 0 { return k }
+    at = instance_lod_at(m.instance_lods as *InstanceLods, k)
+    at.caster = k - 1
+    at.hooked = level == null || model_has_lit_hooks(level)
+    model_set_instance_lod_fade(m, 0.25)
+    return k
+}
+
+// How long a cluster of copies takes from one level to the next, in seconds
+// of the scene's clock: both drawn, each at the pixels the other leaves, by
+// the grain a faded model goes by (model_set_fade), which the temporal pass
+// folds into an even change. 0, as it is given: at once. Out of the
+// view, on a cut of the camera and in the first frame a change is at once
+// whatever this is. The clusters of a model whose changes are faded do not
+// all change at the distance itself but within a twentieth of it either side, each
+// at one of its own, and few begin in one frame, so nothing runs along a row
+// of trees as a line.
+// Models over the same places (a tree's wood and its leaves) are given the
+// same.
+model_set_instance_lod_fade(m: *Model, seconds: float) {
+    if m == null { return }
+    l = lods_of(m)
+    l.fade = seconds
+    if seconds < 0.0 { l.fade = 0.0 }
+}
+
+model_instance_lod_fade(m: *Model) -> float {
+    if m == null || m.instance_lods == null { return 0.0 }
+    return (m.instance_lods as *InstanceLods).fade
+}
+
+// The level whose mesh casts the shadows of the copies at `level`.
+instance_lod_caster(m: *Model, level: int) -> int {
+    if level < 1 || level > model_instance_lod_count(m) { return level }
+    return instance_lod_at(m.instance_lods as *InstanceLods, level).caster
 }
 
 // The last level: past `distance` metres the model's copies are not drawn,
@@ -7164,6 +7305,34 @@ model_instance_lod_error(m: *Model, level: int) -> float {
 // 0, else decimated in cells of `cell_size`.
 add_level_made(m: *Model, cell_size: float, most_error: float, distance: float) -> int {
     if m == null || m.mesh == null || !level_fits(m, distance) { return 0 - 1 }
+    made, error = level_made(m, cell_size, most_error)
+    if made == null { return 0 - 1 }
+    level = add_level(m, made, distance)
+    instance_lod_at(m.instance_lods as *InstanceLods, level).error = error
+    return level
+}
+
+// A coarser model of `m`'s own mesh, for a level of a moving one
+// (ae3d.lodgroup): simplified to within `most_error` metres, in the model's
+// own units, each material group on its own and drawn in its material, and
+// how far the surface it came to is from the model's. It is `m`'s child,
+// moving as it does, and the caller's to free, before `m`, whose materials
+// it draws in. Null, and 0, where the mesh cannot be simplified.
+model_simplified(m: *Model, most_error: float) -> (*Model, float) {
+    if m == null || m.mesh == null || most_error <= 0.0 { return null as *Model, 0.0 }
+    made, error = level_made(m, 0.0, most_error)
+    if made == null { return null as *Model, 0.0 }
+    if model_group_count(m) == 0 { made.material = m.material }
+    made.casts_shadow = m.casts_shadow
+    made.shader = m.shader
+    if !model_set_parent(made, m) {
+        model_free(made)
+        return null as *Model, 0.0
+    }
+    return made, error
+}
+
+level_made(m: *Model, cell_size: float, most_error: float) -> (*Model, float) {
     groups = model_group_count(m)
     firsts = (calloc(groups + 1, 4) as int[])[0..groups + 1]
     counts = (calloc(groups + 1, 4) as int[])[0..groups + 1]
@@ -7181,7 +7350,7 @@ add_level_made(m: *Model, cell_size: float, most_error: float, distance: float) 
     } else {
         coarse = geometry.mesh_decimate_runs(m.mesh, cell_size, firsts, counts, groups)
     }
-    level = 0 - 1
+    made = null as *Model
     if coarse != null && geometry.mesh_index_count(coarse) >= 3 {
         made = model_new()
         model_set_mesh(made, coarse)
@@ -7190,14 +7359,12 @@ add_level_made(m: *Model, cell_size: float, most_error: float, distance: float) 
             if counts[g] > 0 { model_add_group(made, model_group(m, g).material, firsts[g], counts[g]) }
             g = g + 1
         }
-        level = add_level(m, made, distance)
-        instance_lod_at(m.instance_lods as *InstanceLods, level).error = error
     } else if coarse != null {
         geometry.mesh_destroy(coarse)
     }
     free(firsts as ptr)
     free(counts as ptr)
-    return level
+    return made, error
 }
 
 // A run of level `level`'s mesh drawn in the material of the model's group
@@ -7237,17 +7404,51 @@ model_clear_instance_lods(m: *Model) {
     model_geometry_changed(m)
 }
 
+// The levels let go while a renderer still held their meshes, materials and
+// hooks' sets: a renderer's to free, which it does before it draws again,
+// before it takes any model out and at its end.
+var g_levels_retired: ptr = null   // list of *Model
+
+level_free(level: *Model) {
+    if level.vbo == 0 && level.vao == 0 && !level.materials_held && level.lit_hook_draw == null {
+        model_free(level)
+        return
+    }
+    if g_levels_retired == null { g_levels_retired = list.new() }
+    list.add_raw(g_levels_retired, level as ptr)
+}
+
+levels_retired() -> int {
+    if g_levels_retired == null { return 0 }
+    return list.size(g_levels_retired)
+}
+
+// One of them, off the list: the caller frees what it holds on the device,
+// then the model (model_free).
+level_retired_take() -> *Model {
+    n = levels_retired()
+    if n == 0 { return null }
+    level = list.get_raw(g_levels_retired, n - 1) as *Model
+    list.remove(g_levels_retired, n - 1)
+    return level
+}
+
 instance_lods_free(m: *Model) {
     if m.instance_lods == null { return }
     l = m.instance_lods as *InstanceLods
     k = 1
     while k <= l.count {
-        if instance_lod_at(l, k).model != null { model_free(instance_lod_at(l, k).model) }
+        if instance_lod_at(l, k).model != null { level_free(instance_lod_at(l, k).model) }
         k = k + 1
     }
     free(l.levels)
     free(l.copies)
-    if l.chosen != null { free(l.chosen) }
+    k = 0
+    while k < LOD_CAMERAS {
+        lod_camera_free(lod_camera(l, k))
+        k = k + 1
+    }
+    free(l.cameras)
     if l.scratch != null { free(l.scratch) }
     free(l as ptr)
     m.instance_lods = null
@@ -7290,16 +7491,23 @@ instance_lod_levels(m: *Model, eye: Vec3, frame: int) -> ptr {
     l = m.instance_lods as *InstanceLods
     c = geometry.inst_clusters(m.instances)
     if l.count == 0 || c == null { return null }
-    if l.chosen_for == c as ptr && l.chosen_frame == frame && l.eye.x == eye.x && l.eye.y == eye.y && l.eye.z == eye.z && l.scale == g_instance_lod_scale {
-        return l.chosen
+    s = lod_camera(l, g_instance_lod_camera)
+    if s.chosen_for == c as ptr && s.chosen_frame == frame && s.eye.x == eye.x && s.eye.y == eye.y && s.eye.z == eye.z && s.scale == g_instance_lod_scale {
+        return s.chosen
     }
     // Clusters cut again have no levels to keep: each takes its own.
-    fresh = l.chosen_for != c as ptr
-    if l.chosen_capacity < c.clusters {
-        if l.chosen != null { free(l.chosen) }
-        l.chosen_capacity = c.clusters
-        l.chosen = calloc(c.clusters, 1)
+    fresh = s.chosen_for != c as ptr
+    if s.capacity < c.clusters {
+        lod_camera_free(s)
+        s.capacity = c.clusters
+        s.chosen = calloc(c.clusters, 1)
         fresh = true
+    }
+    if l.fade > 0.0 && s.drawn == null {
+        s.drawn = calloc(s.capacity, 1)
+        s.from = calloc(s.capacity, 1)
+        s.began = calloc(s.capacity, 8)
+        s.fading = calloc(s.capacity, 4)
     }
     copies = (l.copies as int[])[0..MAX_INSTANCE_LODS + 1]
     k = 0
@@ -7307,12 +7515,154 @@ instance_lod_levels(m: *Model, eye: Vec3, frame: int) -> ptr {
         copies[k] = 0
         k = k + 1
     }
-    choose_levels(m, l, c, eye, g_instance_lod_scale, g_instance_lod_frustum, l.chosen, !fresh, copies)
-    l.chosen_for = c as ptr
-    l.chosen_frame = frame
-    l.eye = eye
-    l.scale = g_instance_lod_scale
-    return l.chosen
+    if l.fade > 0.0 {
+        // What was drawn, kept where a change waits its turn.
+        memcpy(s.drawn, s.chosen, c.clusters as long)
+    }
+    choose_levels(m, l, c, eye, g_instance_lod_scale, g_instance_lod_frustum, s.chosen, !fresh, copies)
+    if l.fade > 0.0 {
+        moved = v3_len(v3_sub(eye, s.eye))
+        since = g_instance_lod_clock - s.clock
+        // A clock set back is a cut as well, and a probe's faces are.
+        cut = fresh || !s.faded || since < 0.0 || g_instance_lod_camera == LOD_CAMERAS - 1 || moved > LOD_CUT_FAR ||
+              (moved > LOD_CUT && moved > since * LOD_CUT_SPEED) ||
+              s.scale > g_instance_lod_scale * 1.25 || g_instance_lod_scale > s.scale * 1.25
+        fade_levels(l, s, c, eye, cut)
+    }
+    s.chosen_for = c as ptr
+    s.chosen_frame = frame
+    s.eye = eye
+    s.scale = g_instance_lod_scale
+    s.clock = g_instance_lod_clock
+    s.faded = l.fade > 0.0
+    return s.chosen
+}
+
+lod_camera_free(s: *LodCamera) {
+    if s.chosen == null { return }
+    free(s.chosen)
+    if s.drawn != null {
+        free(s.drawn)
+        free(s.from)
+        free(s.began)
+        free(s.fading)
+    }
+    s.chosen = null
+    s.drawn = null
+    s.faded = false
+    s.capacity = 0
+    s.fades = 0
+}
+
+// Whether cluster `k` may be seen, by its copies' places and a tenth of its
+// distance round them, more than a thing far enough to change its level
+// spans, and not by the mesh's own sphere: a tree's wood and its leaves, two
+// models over the same places, are to answer alike.
+places_seen(c: *InstClusters, k: int, eye: Vec3, frustum: ptr) -> bool {
+    p = c.places_spheres
+    at = vec3(p[k * 4] as float, p[k * 4 + 1] as float, p[k * 4 + 2] as float)
+    return frustum_sphere_visible(frustum, at, (p[k * 4 + 3] as float) + v3_len(v3_sub(at, eye)) * 0.1)
+}
+
+// The changes a choice made (`s.drawn` the levels before it) begun, gone on
+// with and ended: `cut`, all of them at once.
+fade_levels(l: *InstanceLods, s: *LodCamera, c: *InstClusters, eye: Vec3, cut: bool) {
+    chosen = (s.chosen as byte[])[0..c.clusters]
+    drawn = (s.drawn as byte[])[0..c.clusters]
+    from = (s.from as byte[])[0..c.clusters]
+    began = (s.began as float[])[0..c.clusters]
+    fading = (s.fading as int[])[0..c.clusters]
+    now = g_instance_lod_clock
+    s.fades = 0
+    if cut {
+        for k in 0..chosen.len {
+            drawn[k] = chosen[k]
+            began[k] = 0.0 - 1.0
+        }
+        return
+    }
+    changes = 0
+    for k in 0..chosen.len {
+        if chosen[k] != drawn[k] { changes = changes + 1 }
+    }
+    // As many begin at once as keeps up with a fast camera.
+    may = 1 + changes / 8
+    for k in 0..chosen.len {
+        was = drawn[k]
+        if chosen[k] != was {
+            seen = g_instance_lod_frustum == null || places_seen(c, k, eye, g_instance_lod_frustum)
+            if !seen {
+                began[k] = 0.0 - 1.0
+            } else if began[k] >= 0.0 && from[k] == chosen[k] {
+                // Back the way it came, from as far as it had got.
+                began[k] = now - max_of(l.fade - (now - began[k]), 0.0)
+                from[k] = was
+            } else if began[k] < 0.0 && may > 0 {
+                may = may - 1
+                began[k] = now
+                from[k] = was
+            } else {
+                chosen[k] = was
+            }
+        }
+        if began[k] >= 0.0 && now - began[k] >= l.fade { began[k] = 0.0 - 1.0 }
+        drawn[k] = chosen[k]
+        if began[k] >= 0.0 {
+            drawn[k] = LOD_FADING as byte
+            fading[s.fades] = k
+            s.fades = s.fades + 1
+        }
+    }
+}
+
+max_of(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// The levels the camera's own draws take, for the choice
+// instance_lod_levels made: LOD_FADING for a cluster on its way from one to
+// another, which instance_lod_fades' draws show.
+instance_lod_drawn(m: *Model, eye: Vec3, frame: int) -> ptr {
+    levels = instance_lod_levels(m, eye, frame)
+    if levels == null { return null }
+    l = m.instance_lods as *InstanceLods
+    if l.fade <= 0.0 { return levels }
+    return lod_camera(l, g_instance_lod_camera).drawn
+}
+
+// The clusters on their way from one level to another at the last choice,
+// how many; each one's levels and how far it has come, 0 to 1; and it as the
+// one run `run_first(0)`, `run_count(0)` where `reaches` says it is seen.
+instance_lod_fades(m: *Model) -> int {
+    if m == null || m.instance_lods == null || (m.instance_lods as *InstanceLods).fade <= 0.0 { return 0 }
+    return lod_camera(m.instance_lods as *InstanceLods, g_instance_lod_camera).fades
+}
+
+instance_lod_fade_at(m: *Model, i: int) -> (int, int, float) {
+    l = m.instance_lods as *InstanceLods
+    s = lod_camera(l, g_instance_lod_camera)
+    k = (s.fading as int[])[0..s.capacity][i]
+    come = (s.clock - (s.began as float[])[0..s.capacity][k]) / l.fade
+    if come > 1.0 { come = 1.0 }
+    if come < 0.0 { come = 0.0 }
+    return (s.from as byte[])[0..s.capacity][k] as int, (s.chosen as byte[])[0..s.capacity][k] as int, come
+}
+
+instance_lod_fade_run(m: *Model, i: int, reaches: fn(ptr, Vec3, float) -> bool, context: ptr) -> int {
+    s = lod_camera(m.instance_lods as *InstanceLods, g_instance_lod_camera)
+    k = (s.fading as int[])[0..s.capacity][i]
+    c = geometry.inst_clusters(m.instances)
+    if c == null || k >= c.clusters { return 0 }
+    sp = (c.spheres as f32[])[0..c.clusters * 4]
+    if !reaches(context, vec3(sp[k * 4] as float, sp[k * 4 + 1] as float, sp[k * 4 + 2] as float), sp[k * 4 + 3] as float) { return 0 }
+    ensure_runs(1)
+    at = (g_runs as int[])[0..g_runs_capacity * 3]
+    first = (c.first as int[])[0..c.clusters + 1]
+    at[0] = first[k]
+    at[1] = first[k + 1]
+    at[2] = 0
+    return 1
 }
 
 // The levels for a light at `eye`, chosen afresh with no hysteresis: a
@@ -7353,12 +7703,23 @@ choose_levels(m: *Model, l: *InstanceLods, c: *InstClusters, eye: Vec3, scale: f
         dz = (sp[k * 4 + 2] as float) - eye.z
         d = (sqrt(dx * dx + dy * dy + dz * dz) - (sp[k * 4 + 3] as float))
         by = scale
-        if by < 1.0 && frustum != null && !frustum_sphere_visible(frustum, vec3(seen[k * 4] as float, seen[k * 4 + 1] as float, seen[k * 4 + 2] as float), seen[k * 4 + 3] as float) { by = 1.0 }
+        if by < 1.0 && frustum != null {
+            shown = false
+            if l.fade > 0.0 {
+                shown = places_seen(c, k, eye, frustum)
+            } else {
+                shown = frustum_sphere_visible(frustum, vec3(seen[k * 4] as float, seen[k * 4 + 1] as float, seen[k * 4 + 2] as float), seen[k * 4 + 3] as float)
+            }
+            if !shown { by = 1.0 }
+        }
         d = d * by
+        // Faded, each cluster changes at a distance of its own.
+        if l.fade > 0.0 { d = d * (1.0 + 0.1 * (((k * 40503) & 65535) as float / 65536.0 - 0.5)) }
         coarse = 0
         held = 0
         j = 1
         while j <= l.count {
+            if instance_lod_at(l, j).hooked && !g_instance_lod_hooks { break }
             at = instance_lod_at(l, j).distance
             if d >= at { coarse = j }
             if d >= at * (1.0 - INSTANCE_LOD_HYSTERESIS) { held = j }
@@ -7392,15 +7753,19 @@ shadow_level_mesh(m: *Model, level: int) -> ptr {
 // The frame is drawn: the matrix the model was drawn with becomes last
 // frame's, for the next frame's motion vectors. The renderer calls it for
 // every model at its frame's end.
+// One no camera drew has none: it may be drawn next a second or a lap from
+// where it was last, and never drawn at all it had a matrix of zeros.
 model_frame_done(m: *Model) {
-    m.prev_model_matrix = m.drawn_model_matrix
-    m.prev_model_valid = true
+    if m.drawn_in_frame { m.prev_model_matrix = m.drawn_model_matrix }
+    m.prev_model_valid = m.drawn_in_frame
+    m.drawn_in_frame = false
 }
 
 // The matrix to send as last frame's for this model, given the one being
 // sent now: the one it was drawn with before, or this one when it never was.
 model_prev_matrix(m: *Model, sent: Mat4) -> Mat4 {
     m.drawn_model_matrix = sent
+    m.drawn_in_frame = true
     if !m.prev_model_valid { return sent }
     if v3_len_sq(m.still_spin_axis) == 0.0 { return m.prev_model_matrix }
     return without_spin(m.prev_model_matrix, sent, m.still_spin_axis)
@@ -8740,7 +9105,32 @@ model_marked(m: *Model) -> bool {
 // (#545), a fade or a section (#1115): its draw writes them, so it draws on
 // its own and not merged with others, and drops pixels a pass with no pixel
 // shader would keep.
-model_cut(m: *Model) -> bool { return m.clip_on || m.fade > 0.0 || m.section_on }
+model_cut(m: *Model) -> bool { return m.clip_on || m.fade > 0.0 || m.lod_fade > 0.0 || m.section_on }
+
+// Whether the camera being drawn draws the model at all: shown, and of the
+// levels it is one of (ae3d.lodgroup) the one that camera takes.
+model_drawn(m: *Model) -> bool { return m.visible && !m.lod_hidden }
+
+// Whether it casts a shadow this frame: shown, a caster, and of the levels it
+// is one of the one that casts. What the rays hold goes by it too.
+model_casting(m: *Model) -> bool { return m.visible && m.casts_shadow && !m.lod_quiet }
+
+// Whether what the rays meet is this one of its levels.
+model_solid_now(m: *Model) -> bool { return m.visible && !m.lod_quiet }
+
+// How much of the model's pixels are left out, and how far its grain is
+// turned: its own fade (model_set_fade), or its level's on the way in or out.
+model_fade_now(m: *Model) -> float {
+    if m.fade > 0.0 { return m.fade }
+    return m.lod_fade
+}
+
+model_fade_turn(m: *Model, turn: float) -> float {
+    if m.fade > 0.0 || m.lod_fade <= 0.0 { return turn }
+    t = turn + m.lod_turn
+    if t < 0.0 { t = t + 1.0 }
+    return t
+}
 
 // Whether the model's surfaces of `material` have their back faces culled:
 // a sectioned model's are its cap (#1115).
