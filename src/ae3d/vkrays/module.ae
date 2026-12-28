@@ -54,7 +54,7 @@ extern realloc(p: ptr, size: long) -> ptr
 extern sqrt(x: float) -> float
 extern floor(x: float) -> float
 
-const FRAMES = 2
+const FRAMES = 4                    // ae3d.vkframe's
 // The crowds a device keeps, and so the pose structures.
 const MAX_POSES = 8
 // An instance of the top-level structure: its transform (three rows of
@@ -469,7 +469,7 @@ view_forget(view: int) {
     first = vkviewring.ring_drop(g_ring as *ViewRing, view)
     if first < 0 { return }
     k = 0
-    while k < FRAMES {
+    while k < vkviewring.FRAMES {
         free_records(first + k)
         k = k + 1
     }
@@ -574,6 +574,7 @@ begin(view: int, serial: long) {
     if g_ring == null { g_ring = vkviewring.ring_new() as ptr }
     ring = g_ring as *ViewRing
     g_place = vkviewring.ring_take(ring, view, serial)
+    vkhost.settle(vkviewring.ring_last(ring))
     places = vkviewring.ring_places(ring)
     if places > g_records_room {
         grown = calloc(places, sizeof(Records))
@@ -1445,7 +1446,9 @@ struct SkinSet {
     vertex_count: int
     index_count: int
     bones: int                     // the palette's room, in bones
-    indices: ptr                   // the mesh's index buffer
+    vertices: ptr                  // the mesh's bind-pose vertices, its joints and weights
+    skin: ptr
+    indices: ptr                   // and its index buffer
     posed: ptr
     posed_memory: ptr
     posed_address: long
@@ -1673,9 +1676,9 @@ skin_flags() -> int {
 // a build and a refit takes, a palette of `bones` for each frame in
 // flight, and the skinning pass's set for each. Its index, or -1.
 skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, vertex_count: int, index_count: int, bones: int) -> int {
-    // The frame fence has retired every use at least FRAMES old.
-    // Prefer empty slots, then the oldest completed pose. Keep a slot
-    // referenced by an in-flight TLAS intact even if its owner is hidden.
+    // Every use up to the last frame done is retired. Prefer empty slots,
+    // then the oldest completed pose. Keep a slot referenced by an
+    // in-flight TLAS intact even if its owner is hidden.
     slot = 0 - 1
     oldest = g_serial
     i = 0
@@ -1685,7 +1688,7 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
             slot = i
             break
         }
-        if !other.pending && other.posed_frame < oldest && g_serial >= other.posed_frame + FRAMES {
+        if !other.pending && other.posed_frame < oldest && other.posed_frame <= vkhost.frames_done() {
             slot = i
             oldest = other.posed_frame
         }
@@ -1760,25 +1763,6 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
     k.blas_address = vk.vkGetAccelerationStructureDeviceAddressKHR(d, where as ptr) as long
     free(where as ptr)
 
-    // A palette a frame in flight, written by the host each frame it is
-    // posed: the slot's last frame finished before its fence let this one
-    // begin.
-    frame_palettes = (k.palettes as ptr[])[0..FRAMES]
-    frame_memory = (k.palette_memory as ptr[])[0..FRAMES]
-    frame_mapped = (k.palette_mapped as ptr[])[0..FRAMES]
-    f = 0
-    while f < FRAMES {
-        palette = host_written(bones * 64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
-        frame_palettes[f] = palette.buffer
-        frame_memory[f] = palette.memory
-        frame_mapped[f] = palette.mapped
-        if palette.buffer == null || palette.mapped == null {
-            skin_free(slot)
-            return 0 - 1
-        }
-        f = f + 1
-    }
-
     layouts = calloc(FRAMES, 8)
     layout_list = (layouts as ptr[])[0..FRAMES]
     f = 0
@@ -1800,35 +1784,54 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
         skin_free(slot)
         return 0 - 1
     }
+    k.vertices = vertices
+    k.skin = skin
+    return slot
+}
+
+// The palette of frame slot `f` for a figure's structure, written by the
+// host each frame it is posed there (the slot's last frame finished before
+// its fence let this one begin), made with the slot's skinning set the
+// first time: a program with no view beside its window never takes the
+// views' slots. Null when it would not make.
+skin_palette(k: *SkinSet, f: int) -> ptr {
+    maps = (k.palette_mapped as ptr[])[0..FRAMES]
+    if maps[f] != null { return maps[f] }
+    palette = host_written(k.bones * 64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    if palette.buffer == null || palette.mapped == null {
+        if palette.buffer != null { vk.vkDestroyBuffer(vkdevice.device(), palette.buffer, null) }
+        if palette.memory != null { vk.vkFreeMemory(vkdevice.device(), palette.memory, null) }
+        return null
+    }
+    frame_palettes = (k.palettes as ptr[])[0..FRAMES]
+    frame_memory = (k.palette_memory as ptr[])[0..FRAMES]
+    frame_palettes[f] = palette.buffer
+    frame_memory[f] = palette.memory
+    maps[f] = palette.mapped
     buffers = calloc(4, sizeof(VkDescriptorBufferInfo))
     writes = calloc(4, sizeof(VkWriteDescriptorSet))
-    frame_sets = (k.sets as ptr[])[0..FRAMES]
-    f = 0
-    while f < FRAMES {
-        b = 0
-        while b < 4 {
-            buffer_info = (buffers + b * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
-            if b == 0 { buffer_info.buffer = vertices }
-            if b == 1 { buffer_info.buffer = skin }
-            if b == 2 { buffer_info.buffer = frame_palettes[f] }
-            if b == 3 { buffer_info.buffer = k.posed }
-            buffer_info.offset = 0
-            buffer_info.range = vk.WHOLE_SIZE
-            w = (writes + b * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
-            w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-            w.dstSet = frame_sets[f]
-            w.dstBinding = b
-            w.descriptorCount = 1
-            w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
-            w.pBufferInfo = buffer_info as ptr
-            b = b + 1
-        }
-        vk.vkUpdateDescriptorSets(d, 4, writes, 0, null)
-        f = f + 1
+    b = 0
+    while b < 4 {
+        buffer_info = (buffers + b * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+        if b == 0 { buffer_info.buffer = k.vertices }
+        if b == 1 { buffer_info.buffer = k.skin }
+        if b == 2 { buffer_info.buffer = palette.buffer }
+        if b == 3 { buffer_info.buffer = k.posed }
+        buffer_info.offset = 0
+        buffer_info.range = vk.WHOLE_SIZE
+        w = (writes + b * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        w.dstSet = (k.sets as ptr[])[0..FRAMES][f]
+        w.dstBinding = b
+        w.descriptorCount = 1
+        w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        w.pBufferInfo = buffer_info as ptr
+        b = b + 1
     }
+    vk.vkUpdateDescriptorSets(vkdevice.device(), 4, writes, 0, null)
     free(writes)
     free(buffers)
-    return slot
+    return palette.mapped
 }
 
 // A figure's structure destroyed with everything it holds, the device no
@@ -1898,14 +1901,14 @@ skin_retire(index: int) {
     k.pending = false
 }
 
-// The structures nobody has any more that no frame in flight traces: a
-// frame's fence has been waited for, so every pose FRAMES old has run.
+// The structures nobody has any more that no frame in flight traces: the
+// last frame each was posed in is done.
 skins_collect() {
     if g_skins == null { return }
     i = 0
     while i < g_skin_span {
         k = skin_at(i)
-        if k.in_use && k.mesh == NOBODY && g_serial >= k.posed_frame + FRAMES { skin_free(i) }
+        if k.in_use && k.mesh == NOBODY && k.posed_frame <= vkhost.frames_done() { skin_free(i) }
         i = i + 1
     }
 }
@@ -1967,9 +1970,11 @@ skin_pose(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
         g_skinned_now = g_skinned_now + 1
         return true
     }
-    memcpy(k.last_palette, palette, palette_bytes)
     frame = vkhost.frame_slot()
-    memcpy((k.palette_mapped as ptr[])[0..FRAMES][frame], palette, (bones * 64) as long)
+    into = skin_palette(k, frame)
+    if into == null { return false }
+    memcpy(k.last_palette, palette, palette_bytes)
+    memcpy(into, palette, palette_bytes)
     commands = vkhost.frame_commands()
     if !g_skin_started {
         // The last frame's refits and its traces through these structures,
