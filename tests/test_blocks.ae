@@ -1,0 +1,352 @@
+// A picture held in blocks looks as it did, in a quarter of the memory (#1562).
+//
+// The kernels run on the processor (ae3d.blockkernels_native) over a picture
+// of what is hard for them: a smooth sky, two paints with an edge between,
+// lettering over a gradient, noise, a fade in the alpha, and an alpha that
+// goes its own way over a colour that does too, as a ground layer's height
+// does. Each block is read back by the format's rules and held to the
+// picture. Then the device packs the same picture and draws it, near and so
+// far off that its small levels show, against the picture held whole. A
+// picture whose sides are no multiple of 4, a cutout, and a ground's array
+// of layers go the same way.
+
+import ae3d.core
+import ae3d.vulkan
+import ae3d.vktexture
+import ae3d.vkdevice
+import ae3d.loader
+import ae3d.picture
+import ae3d.blocks
+import ae3d.blockkernels_native
+import ae3d.gpu
+import ae3d.shaderlib (Ints, ints_of, ints_at_i)
+import std.math
+import std.mem
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, bytes: long) -> ptr
+extern exit(code: int)
+
+const VIEW = 256
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+noise(x: int, y: int) -> int {
+    n = x * 374761393 + y * 668265263
+    n = (n ^ (n >> 13)) * 1274126177
+    return (n >> 16) & 255
+}
+
+const BANDS = 6
+
+// The picture, `w` by `h`, in BANDS bands: a sky's gradient, three paints in
+// slanted stripes, black letters on a gradient, noise about a grey, a fade of
+// the alpha, and earth's noise under a height of its own in the alpha.
+painted(w: int, h: int) -> ptr {
+    rgba = calloc(w * h, 4)
+    o = (rgba as uint8[])[0..w * h * 4]
+    for y in 0..h {
+        for x in 0..w {
+            r = 90 + x * 60 / w
+            g = 140 + y * 40 / h
+            b = 220
+            a = 255
+            band = y * BANDS / h
+            if band == 1 {
+                r = 214
+                g = 24
+                b = 32
+                if (x + y / 2) % 23 > 9 {
+                    r = 240
+                    g = 236
+                    b = 228
+                }
+                if (x + y / 2) % 23 > 17 {
+                    r = 16
+                    g = 40
+                    b = 120
+                }
+            }
+            if band == 2 && ((x % 11 < 3 && y % 13 > 2) || (y % 13 > 9 && x % 11 < 8)) {
+                r = 8
+                g = 8
+                b = 10
+            }
+            if band == 3 {
+                r = 100 + noise(x, y) / 8
+                g = r - 6
+                b = r - 14
+            }
+            if band == 4 { a = x * 255 / w }
+            if band == 5 {
+                r = 90 + noise(x, y) / 5
+                g = r * 3 / 4
+                b = r / 2
+                a = 100 + noise(x + 977, y + 331) / 3
+            }
+            at = (y * w + x) * 4
+            o[at] = r as uint8
+            o[at + 1] = g as uint8
+            o[at + 2] = b as uint8
+            o[at + 3] = a as uint8
+        }
+    }
+    return rgba
+}
+
+// The root of the mean square between a level's texels and its blocks, over
+// the rows of band `band`, and the worst block's; `alpha` for the
+// alpha's alone, else the colours'.
+lost(texels: Ints, from: int, w: int, h: int, packed: Ints, to: int, band: int, alpha: bool) -> (float, float) {
+    held = calloc(16, 4)
+    out = ints_of(held, 16)
+    sum = 0.0
+    n = 0.0
+    worst = 0.0
+    wide = blocks.across(w)
+    for by in 0..blocks.across(h) {
+        if (by * 4 * BANDS) / h != band || ((by * 4 + 3) * BANDS) / h != band { continue }
+        for bx in 0..wide {
+            if !blocks.unpack(packed, to + by * wide + bx, out) { return 1000.0, 1000.0 }
+            own = 0.0
+            for k in 0..16 {
+                x = bx * 4 + k % 4
+                y = by * 4 + k / 4
+                if x >= w || y >= h { continue }
+                p = ints_at_i(texels, from + y * w + x)
+                q = ints_at_i(out, k)
+                for c in 0..4 {
+                    if (c == 3) != alpha { continue }
+                    d = (((p >> (c * 8)) & 255) - ((q >> (c * 8)) & 255)) as float
+                    own = own + d * d
+                }
+            }
+            sum = sum + own
+            channels = 48.0
+            if alpha { channels = 16.0 }
+            n = n + channels
+            own = math.sqrt(own / channels)
+            if own > worst { worst = own }
+        }
+    }
+    free(held)
+    return math.sqrt(sum / n), worst
+}
+
+const BAND_NAMES: string[] = ["a smooth sky", "stripes of three paints", "lettering over a gradient", "noise", "a fade of the alpha",
+    "earth under a height of its own"]
+
+on_the_processor() {
+    println("on the processor:")
+    w = 160
+    h = 192
+    rgba = painted(w, h)
+    levels = blocks.levels_of(w, h)
+    room = blocks.texels_in(w, h, levels)
+    store = calloc(room, 4)
+    memcpy(store, rgba, (w * h * 4) as long)
+    texels = ints_of(store, room)
+    boxes = calloc(blocks.blocks_in(w, h, levels), blocks.BLOCK_BYTES)
+    packed = ints_of(boxes, blocks.blocks_in(w, h, levels) * 4)
+    table = calloc(blocks.SHAPES, 4)
+    shapes = ints_of(table, blocks.SHAPES)
+    blocks.shapes_fill(shapes)
+    pk = blocks.pack(texels, shapes, packed, 0, w, h, 0)
+    check("the native kernels are the kernels' as they are now", blockkernels_native.pack_hash() == gpu.shader_hash(pk))
+    ran = blockkernels_native.pack_run(pk, 0, blocks.across(w) * blocks.across(h))
+    check("the first level is packed", ran)
+    // The most a band may lose: its mean and its worst block, of 255.
+    most = [1.0, 4.0, 4.0, 4.0, 2.0, 5.0]
+    worst_most = [2.0, 13.0, 13.0, 7.0, 4.0, 8.0]
+    for band in 0..BANDS {
+        rms, worst = lost(texels, 0, w, h, packed, 0, band, band == 4)
+        check("${BAND_NAMES[band]} loses ${rms} of 255, ${worst} in its worst block", rms < most[band] && worst < worst_most[band])
+    }
+    rms, worst = lost(texels, 0, w, h, packed, 0, 5, true)
+    check("and the height ${rms}, ${worst} in its worst block", rms < 8.0 && worst < 13.0)
+    // Opaque is whole: a surface's alpha is not a shade under one.
+    held = calloc(16, 4)
+    out = ints_of(held, 16)
+    clear_texels = 0
+    for b in 0..(blocks.across(w) * 30) {
+        _read = blocks.unpack(packed, b, out)
+        for k in 0..16 {
+            if ((ints_at_i(out, k) >> 24) & 255) != 255 { clear_texels = clear_texels + 1 }
+        }
+    }
+    check("an opaque block's alpha is whole (${clear_texels} texels are not)", clear_texels == 0)
+    free(held)
+    // The levels under it: the mean light of a colour level is the first's.
+    hk = blocks.halve(texels, 0, w, h, w * h, w / 2, h / 2, 1)
+    ran = blockkernels_native.halve_run(hk, 0, w * h / 4)
+    whole = 0.0
+    half = 0.0
+    for i in 0..(w * h) { whole = whole + math.pow(((ints_at_i(texels, i) & 255) as float) / 255.0, 2.2) }
+    for i in 0..(w * h / 4) { half = half + math.pow(((ints_at_i(texels, w * h + i) & 255) as float) / 255.0, 2.2) }
+    whole = whole / ((w * h) as float)
+    half = half * 4.0 / ((w * h) as float)
+    check("a level holds the light of the one above it (${half} of ${whole})", ran && half - whole < 0.002 && whole - half < 0.002)
+    // Odd sides: the last block of a row repeats its edge.
+    odd = blocks.pack(texels, shapes, packed, 0, 157, 159, 0)
+    ran = blockkernels_native.pack_run(odd, 0, blocks.across(157) * blocks.across(159))
+    rms, worst = lost(texels, 0, 157, 159, packed, 0, 0, false)
+    check("sides of 157 and 159 pack too (${rms}, ${worst})", ran && rms < 40.0)
+    gpu.shader_free(pk)
+    gpu.shader_free(hk)
+    gpu.shader_free(odd)
+    free(table)
+    free(boxes)
+    free(store)
+    free(rgba)
+}
+
+shot(b: *Backend, cam: *Camera, light: *Light) -> ptr {
+    core.backend_render(b, cam, light)
+    core.backend_render(b, cam, light)
+    core.backend_frame_pixels(b)
+    pixels = core.backend_frame_pixels(b)
+    kept = calloc(VIEW * VIEW, 4)
+    memcpy(kept, pixels, (VIEW * VIEW * 4) as long)
+    return kept
+}
+
+// The root of the mean square between two frames, and the share of their
+// channels more than 24 apart.
+apart(a: ptr, b: ptr) -> (float, float) {
+    sum = 0.0
+    far = 0
+    for i in 0..(VIEW * VIEW * 4) {
+        d = (mem.get_byte(a, i) - mem.get_byte(b, i)) as float
+        sum = sum + d * d
+        if d > 24.0 || d < 0.0 - 24.0 { far = far + 1 }
+    }
+    return math.sqrt(sum / ((VIEW * VIEW * 4) as float)), (far as float) / ((VIEW * VIEW * 4) as float)
+}
+
+// A square facing the eye, half of each of two layers at every corner, mixed
+// by those weights alone: what the heights lose is held to on the processor.
+layered(name: string) -> *Model {
+    mesh = core.mesh_create()
+    for k in 0..4 {
+        x = (k % 2) as float
+        y = (k / 2) as float
+        core.mesh_push_vertex(mesh, core.vec3(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0), x, 1.0 - y, core.vec3(0.0, 0.0, 1.0))
+        core.mesh_set_splat(mesh, k, 0.5, 0.5, 0.0, 0.0)
+    }
+    core.mesh_push_triangle(mesh, 0, 1, 3)
+    core.mesh_push_triangle(mesh, 0, 3, 2)
+    m = core.model_new()
+    core.model_set_mesh(m, mesh)
+    core.model_set_layer(m, 0, name, "", 1.0, 1.0)
+    core.model_set_layer(m, 1, name, "", 1.7, 1.0)
+    core.model_set_layer_blend(m, 0.0)
+    return m
+}
+
+// The board in the picture `name` as the device draws it, and its memory.
+// `cutout` under 0 is the board of two layers.
+board_shot(name: string, whole: bool, cutout: float, away: float) -> (ptr, long) {
+    renderer = vulkan.renderer_new()
+    b = vulkan.backend(renderer)
+    if !core.backend_init(&b, null, VIEW, VIEW) { return null, 0 }
+    vktexture.set_blocks(!whole)
+    core.backend_set_clear_color(&b, 0.0, 0.0, 0.0)
+    vulkan.renderer_set_capture_channel(renderer, 1)
+    board = null as *Model
+    if cutout < 0.0 {
+        board = layered(name)
+    } else {
+        board = loader.cube(1.0)
+        core.model_set_scale(board, 2.0, 2.0, 0.02)
+        core.model_set_texture(board, name)
+    }
+    if cutout > 0.0 { core.model_set_cutout(board, cutout) }
+    core.backend_add_model(&b, board)
+    cam = core.camera_new(VIEW, VIEW)
+    core.camera_set_position(cam, core.vec3(0.0, 0.0, away))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.2, 1.0, 0.3))
+    pixels = shot(&b, cam, light)
+    held = vktexture.scene_bytes()
+    core.backend_remove_model(&b, board)
+    core.model_free(board)
+    core.camera_free(cam)
+    core.light_free(light)
+    core.backend_cleanup(&b)
+    vulkan.renderer_free(renderer)
+    vktexture.set_blocks(true)
+    return pixels, held
+}
+
+board(what: string, w: int, h: int, cutout: float, away: float, most: float) {
+    rgba = painted(w, h)
+    name = "blocks_${w}x${h}_${cutout}"
+    picture.register_rgba(name, rgba, w, h)
+    free(rgba)
+    a, held_whole = board_shot(name, true, cutout, away)
+    b, held = board_shot(name, false, cutout, away)
+    check("${what}: both are drawn", a != null && b != null)
+    if a != null && b != null {
+        rms, far = apart(a, b)
+        lit = 0
+        for i in 0..(VIEW * VIEW) { if mem.get_byte(a, i * 4 + 2) > 40 { lit = lit + 1 } }
+        check("${what}: the frame is ${rms} of 255 from the picture's held whole, ${far * 100.0} % of it more than 24 (${lit} pixels lit)",
+              rms < most && far < 0.002 && lit > 60)
+        check("${what}: in ${held} bytes of ${held_whole}", held * (100 as long) < held_whole * (27 as long))
+    }
+    free(a)
+    free(b)
+    picture.unregister(name)
+}
+
+on_the_device() {
+    if !vulkan.available() {
+        println("blocks: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    renderer = vulkan.renderer_new()
+    b = vulkan.backend(renderer)
+    if !core.backend_init(&b, null, VIEW, VIEW) {
+        println("blocks: SKIP Vulkan would not start (${vulkan.last_error()})")
+        return
+    }
+    can = vkdevice.block_textures() && !vkdevice.software()
+    println("on ${vkdevice.name()}:")
+    small = vktexture.in_blocks(255, 256)
+    large = vktexture.in_blocks(256, 256)
+    core.backend_cleanup(&b)
+    vulkan.renderer_free(renderer)
+    check("a picture under 256 a side is held whole", !small)
+    check("one of 256 is held in blocks where the device reads them", large == can)
+    if !can {
+        println("blocks: SKIP the device holds no blocks, or is the processor")
+        return
+    }
+    board("near", 512, 512, 0.0, 2.6, 3.0)
+    board("far off", 1024, 1024, 0.0, 24.0, 3.0)
+    board("sides of 515 and 387", 515, 387, 0.0, 2.6, 3.0)
+    board("a cutout", 512, 512, 0.5, 2.6, 4.0)
+    board("a ground of two layers", 512, 512, 0.0 - 1.0, 2.6, 4.0)
+}
+
+main() {
+    println("blocks: pictures held in BC7")
+    on_the_processor()
+    on_the_device()
+    if failures == 0 {
+        println("blocks: all checks passed")
+    } else {
+        println("blocks: ${failures} failure(s)")
+        exit(1)
+    }
+}
