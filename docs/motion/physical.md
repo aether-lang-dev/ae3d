@@ -212,7 +212,8 @@ Got up under the plaza's car before step 4, its capsule was pushed out 0.85 to 1
 | got up | 100 of 100 (50 by `LayToIdle`'s mirror); 500 of 500 swept | every one |
 | from coming to rest to the get-up's start | 0.183 s at worst (seed 6), 0.118 mean | 0.5 s |
 | at the change from the pose lying to the take: the fastest joint past the clip's own; the pelvis | 5.0e-14 rad/s at worst (the meter's round-off there is 4.9e-13); 0.21 m/s under the clip's own | the clip's own fastest |
-| a joint under the floor getting up | 6.0 mm at worst (seed 82); swept, 11.5 mm (seed 39, landing 1) | 2 cm |
+| a joint under the floor getting up | 14.0 mm at worst (seed 79); swept, 14.0 mm (seed 82, landing 1) | 2 cm |
+| a joint under the floor as it lies limp | none; swept, 5.4 mm (a thumb's end, seed 29, landing 0); 59 mm, toes, in half the falls before they bent at the ball | 1 cm |
 | the capsule off the pelvis | 0.086 mm | 5 cm |
 | walking on two seconds: the pelvis past its walk's; fallen again | 0.023 m/s under it; 0 | its walk's; never |
 | the hand-over's planned frames that jump past their neighbours | 2 at most (seed 52), 0.02 a get-up on average | printed |
