@@ -624,7 +624,13 @@ not bodies at all but a model each, stepped with the world.
   born about the tread's width, grown to about the wheel's size, gone in 0.35
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
-  (`SMOKE_CLEARED`, 25 m/s) (#1554). `spray(c, seed)` (#1377) throws the road's
+  (`SMOKE_CLEARED`, 25 m/s) (#1554). All of it
+  is the game's to state (#1894): `look = car.tyre_smoke()` is the look a car
+  starts with, its sizes in the tyre's own widths and radii so one look serves
+  a kart and a lorry; change its fields and `set_tyre_smoke(c, look)`, before or
+  after `smoke`. `tyre_spray()` and `set_tyre_spray` the same for the water,
+  `smoke_emitter(c, k)` and `spray_emitter(c, k)` are each wheel's emitters.
+  `spray(c, seed)` (#1377) throws the road's
   water from each tyre, by the world's wetness (`engine.wetness`) and the
   tread's speed (from 3 m/s, full at 50), from the back of the contact, up
   and back at 0.09 of the tread's speed. The drops are mostly 0.1 mm and
