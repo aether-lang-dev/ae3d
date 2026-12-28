@@ -2471,6 +2471,25 @@ mostly its first frame a quarter through its life and mostly its second
 three quarters through, two added particles at one place 531 bright
 against one's 384, and a blended one at alpha 0.5 at 243 against 384.
 
+A blended soft particle is lit as a cloud, not as a surface (#1957): by the
+sun and the lamps from any side alike, under the shadow that lies where it
+is, and by the sky from above. In a wet scene it holds no film of water and
+mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
+that must keep their edges take the same light with
+`core.model_set_airborne(m, true)`; the weather's do.
+
+That light is worked out once for each block of 2 by 2 pixels (#1959), where
+the device has shading rates (`VK_KHR_fragment_shading_rate`). What a particle
+covers, what stands before it and the blending stay each pixel's own, so a
+pole in front of a cloud keeps its edge, which drawing the cloud at half
+resolution and laying it back would not. `core.model_set_shade_size(m, 1)`
+shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
+blocks off.
+
+A CPU emitter moves its particles in the fixed step and writes them to its
+model once a frame, after the last of them (#1962), so a frame that holds three
+steps writes once. `particles.writes(em)` counts it.
+
 A mesh instance has an opacity of its own too (#1390):
 `core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
 alpha, which before kept an alpha for points alone. Each instance of an

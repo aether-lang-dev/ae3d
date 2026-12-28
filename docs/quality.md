@@ -60,6 +60,17 @@ works in both directions: below or above the engine's.
 | engine cutoff 0.6, the material's own 0.25 | 0.44 (the probes', as under an engine cutoff of 0.25) |
 | engine cutoff 0.02, the material's own 0.6 | 11.2 |
 
+What a traced reflection shows is seen through the air before it (#1958).
+The scene's fog lies over the ray's way as over the eye's, so a thing lost
+in the fog is lost in the wet road under it too. Soft particles
+(`core.model_set_soft`: smoke, spray, dust) are in no structure a ray meets;
+`ae3d.airgrid` lays those within the reach into a grid of 48 by 48 columns
+of four cells once a frame, and the ray is marched through it in eight
+steps. A cloud between a road and a car hides the car in the road and is seen
+there itself. The grid is coarse, its cells 2 m or more across: it says how
+thick the air is there, not the outline of a puff. Particles the device moves
+(`particles.gpu`) are not in it, nor is the volumetric fog.
+
 What a ray hits is shaded by the material of the group it hits, and by the
 mesh's own normals between the corners of the triangle, so a car's body,
 glass and wheels are each themselves in a mirror and a round shape of few

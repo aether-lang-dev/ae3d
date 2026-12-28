@@ -4756,7 +4756,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             if dot(face, reflected_dir) > 0.0 {
                 hit_light = mirror_light(scene, cuts, f.FragPos, face, reflected_dir, reflections.reach, adjusted,
                                          cluster_lights, reflections.lamp_limit, world.light_count, world.lights[0], sky_irradiance,
-                                         sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps)
+                                         sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps,
+                                         eye.position, weather.fog, weather.fog_start, weather.fog_end, weather.fog_intensity, weather.fog_height,
+                                         weather.fog_radiance, reflections.air_low, reflections.air_cell, reflections.air_colour)
                 fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, adjusted)
                 bounce = vec4(xyz(hit_light), hit_light.w * fade)
             }
@@ -4777,7 +4779,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             if dot(coat_face, coat_dir) > 0.0 {
                 coat_light = mirror_light(scene, cuts, f.FragPos, coat_face, coat_dir, reflections.reach, coat_rough,
                                           cluster_lights, reflections.lamp_limit, world.light_count, world.lights[0], sky_irradiance,
-                                          sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps)
+                                          sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps,
+                                          eye.position, weather.fog, weather.fog_start, weather.fog_end, weather.fog_intensity, weather.fog_height,
+                                          weather.fog_radiance, reflections.air_low, reflections.air_cell, reflections.air_colour)
                 coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough)
                 coat_bounce = vec4(xyz(coat_light), coat_light.w * coat_fade)
             }
@@ -4979,16 +4983,101 @@ packed_normal(word: int, levels: int) -> vec3 {
     return oct_decode(vec2(float_of(word % steps), float_of(word / steps)) * (2.0 / float_of(levels)) - splat2(1.0))
 }
 
+// How much of what stands `far` metres along `dir` from `p` the soft particles
+// between leave to be seen (#1958): 1 for all of it. They are in no structure
+// a ray meets, so the ray is marched through the grid ae3d.airgrid lays them
+// into, how much of the light goes in a metre at each cell's middle: eight
+// steps over the part of the ray inside it, each read from the four columns
+// round it and, in a column's vec4, the two layers. Beer and Lambert's law.
+@quotable
+air_between(columns: Vec4s, p: vec3, dir: vec3, far: float, low: vec4, cell: vec4) -> float {
+    // Along a face the ray never meets its slab: a millionth of a metre
+    // stands for none (dry_kept).
+    d = vec3(if (abs(dir.x) < 0.000001) { 0.000001 } else { dir.x },
+             if (abs(dir.y) < 0.000001) { 0.000001 } else { dir.y },
+             if (abs(dir.z) < 0.000001) { 0.000001 } else { dir.z })
+    t0 = (xyz(low) - p) / d
+    t1 = (xyz(low) + xyz(cell) * vec3(48.0, 4.0, 48.0) - p) / d
+    near = min_v3(t0, t1)
+    past = max_v3(t0, t1)
+    goes_in = max(max(near.x, near.y), max(near.z, 0.0))
+    comes_out = min(min(past.x, past.y), min(past.z, far))
+    if comes_out <= goes_in { return 1.0 }
+    pace = (comes_out - goes_in) / 8.0
+    base = int_of(low.w)
+    depth = 0.0
+    for (i = 0; i < 8; i++) {
+        at = (p + dir * (goes_in + pace * (float_of(i) + 0.5)) - xyz(low)) / xyz(cell) - splat3(0.5)
+        gx = clamp(at.x, 0.0, 46.999)
+        gz = clamp(at.z, 0.0, 46.999)
+        gy = clamp(at.y, 0.0, 3.0)
+        fx = fract(gx)
+        fz = fract(gz)
+        row = base + int_of(floor(gz)) * 48 + int_of(floor(gx))
+        column = mix_v4(mix_v4(vec4s_at_i(columns, row), vec4s_at_i(columns, row + 1), fx),
+                        mix_v4(vec4s_at_i(columns, row + 48), vec4s_at_i(columns, row + 49), fx), fz)
+        depth = depth + column.x * max(1.0 - gy, 0.0) + column.y * max(1.0 - abs(gy - 1.0), 0.0) +
+                column.z * max(1.0 - abs(gy - 2.0), 0.0) + column.w * max(gy - 2.0, 0.0)
+    }
+    return exp(0.0 - depth * pace)
+}
+
 // The light a mirror sees along `dir`, and how much of it there is (w: 0
-// where the ray meets nothing within `reach`). What the ray meets is shaded
+// where it sees nothing within `reach`): what the ray meets (mirror_hit)
+// through the air before it (#1958). The scene's fog over the ray's own way,
+// by a pixel's formula: the eye's way to the mirror and the ray's together
+// hide `h12`, the mirror's own pixel is fogged by the eye's part `h1` after
+// this, so what is left to lay on here is (h12 - h1) / (1 - h1). And the soft
+// particles the ray goes through (air_between), lit as a cloud is
+// (scattered_light), which it sees with nothing behind them too.
+@quotable
+mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, reach: float,
+             spread: float, lamps: Vec4s, budget: int, suns: int, key: WorldLight, sky: Texture, sky_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8],
+             rhigh: vec4[8], reflection_maps: TextureArray, from: vec3, fog: int, fog_start: float, fog_end: float, fog_intensity: float,
+             fog_height: vec4, fog_radiance: vec3, air_low: vec4, air_cell: vec4, air_colour: vec4) -> vec4 {
+    met = mirror_hit(scene, cuts, p, n, dir, reach, spread, lamps, budget, suns, key, sky, sky_map, rcount, rat, rlow, rhigh, reflection_maps)
+    far = met.w
+    there = 1.0 - smoothstep(reach * 0.85, reach, far)
+    if far < 0.0 {
+        far = reach
+        there = 0.0
+    }
+    light = xyz(met)
+    if fog != 0 && there > 0.0 {
+        eyes = distance(p, from)
+        rays = far
+        if fog_height.y > 0.0 {
+            eyes = eyes * fog_height_share(fog_height, from, p)
+            rays = rays * fog_height_share(fog_height, p, p + dir * far)
+        }
+        h1 = smoothstep(fog_start, fog_end, eyes) * fog_intensity
+        h12 = smoothstep(fog_start, fog_end, eyes + rays) * fog_intensity
+        light = mix_v3(light, fog_light(fog_radiance, fog_height.w, dir, sky_map), clamp((h12 - h1) / max(1.0 - h1, 0.0001), 0.0, 1.0))
+    }
+    if air_cell.w > 0.0 {
+        through = air_between(lamps, p, dir, far, air_low, air_cell)
+        if through < 0.998 {
+            cloud = rgb(texture_lod(sky, oct_uv(vec3(0.0, 1.0, 0.0), 16.0), 0.0)) / 3.14159265
+            if suns > 0 { cloud = cloud + scattered_light(key, p) }
+            hidden = 1.0 - through
+            left = through * there
+            there = hidden + left
+            light = (cloud * xyz(air_colour) * hidden + light * left) / there
+        }
+    }
+    return vec4(light, there)
+}
+
+// What a ray from `p` along `dir` meets: its light, and how far off, metres
+// (w: under 0 where it meets nothing within `reach`). What it meets is shaded
 // as the raster pass would: with the normal its corners' make there, and the
 // material of the group its triangle is in. Read by the triangle's own
 // normal a smooth body mirrored faceted (#1724); by the model's mean colour a
 // red half and a blue one were both purple (#1726).
 @quotable
-mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, reach: float,
-             spread: float, lamps: Vec4s, budget: int, suns: int, key: WorldLight, sky: Texture, sky_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8],
-             rhigh: vec4[8], reflection_maps: TextureArray) -> vec4 {
+mirror_hit(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, reach: float,
+           spread: float, lamps: Vec4s, budget: int, suns: int, key: WorldLight, sky: Texture, sky_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8],
+           rhigh: vec4[8], reflection_maps: TextureArray) -> vec4 {
     origin = p + n * 0.004
     q = ray_query()
     ray_query_initialize(q, scene, 0, 4, origin, 0.004, dir, reach)
@@ -5000,9 +5089,9 @@ mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: v
             }
         }
     }
-    if !ray_query_committed_hit(q) { return splat4(0.0) }
+    if !ray_query_committed_hit(q) { return vec4(vec3(0.0, 0.0, 0.0), -1.0) }
     entry = vec4s_at_i(cuts, ray_hit_index(q))
-    if entry.z <= 0.0 { return splat4(0.0) }
+    if entry.z <= 0.0 { return vec4(vec3(0.0, 0.0, 0.0), -1.0) }
     corners = vec4s_at_i(cuts, int_of(entry.w) + ray_hit_triangle(q))
     tail = int_of(corners.w)
     own = int_of(entry.z) + (tail & 63) * 2
@@ -5073,7 +5162,7 @@ mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: v
         env = scene_reflection(hit, reflect(dir, normal), width, sky_map, rcount, rat, rlow, rhigh, reflection_maps)
         radiance = radiance + env * xyz(surface) * surface.w
     }
-    return vec4(radiance, 1.0 - smoothstep(reach * 0.85, reach, t))
+    return vec4(radiance, t)
 }
 
 // Whether a ray passes through a cut-out surface's triangle `triangle` of

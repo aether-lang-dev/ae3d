@@ -1,0 +1,249 @@
+// ae3d.airgrid -- the soft particles in the air as a coarse grid of how much
+// light they stop (#1958): spray, smoke, dust and steam, for a ray that has to
+// go through them. They are in no structure a ray meets, and hundreds lie over
+// one another, so a mirror's ray that met each would cost what drawing them
+// does. The grid is COLUMNS cells a side and LAYERS high, fitted round those
+// near the eye, a number a cell: the share of the light that goes in a metre.
+// The lit shader marches it (ae3d.shaders.lit's air_between).
+//
+//   g = airgrid.grid_new()
+//   if airgrid.lay(g, models, eye, 120.0) { ... airgrid.data(g) }
+//
+// Every blended stream of points with a softness (core.model_set_soft) goes
+// in, whoever made it: ae3d.particles' emitters and a program's own. Not one
+// the device moves, whose places the processor does not know.
+//
+// The cost is bounded: past MOST particles every second, third or later one
+// stands for those left out.
+import std.heap
+import std.list
+import ae3d.core
+import ae3d.geometry
+
+exports (
+    AirGrid, grid_new, grid_free, lay, data, low, cell, colour, laid, through, COLUMNS, LAYERS, FLOATS, MOST
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memset(p: ptr, value: int, n: long) -> ptr
+extern log(x: float) -> float
+extern exp(x: float) -> float
+
+const COLUMNS = 48
+// A layer is one of a vec4's four, so a column is one read.
+const LAYERS = 4
+const FLOATS = 9216                 // COLUMNS * COLUMNS * LAYERS
+const MOST = 4096
+// The least a cell is across and high, metres.
+const CELL_LEAST = 2.0
+const LAYER_LEAST = 1.0
+
+struct AirGrid {
+    cells: ptr                     // f32[FLOATS]: z's rows of x's columns of LAYERS
+    puffs: ptr                     // float[MOST * 4]: where each is and what it stops, m2
+    laid: int                      // how many went in
+    low: Vec3                      // the lowest corner
+    cell: Vec3                     // a cell's sides
+    colour: Vec3                   // of what is in it, in the mean
+}
+
+grid_new() -> *AirGrid {
+    g = heap.new(AirGrid)
+    g.cells = calloc(FLOATS, 4)
+    g.puffs = calloc(MOST * 4, 8)
+    g.laid = 0
+    g.low = core.vec3(0.0, 0.0, 0.0)
+    g.cell = core.vec3(CELL_LEAST, LAYER_LEAST, CELL_LEAST)
+    g.colour = core.vec3(1.0, 1.0, 1.0)
+    return g
+}
+
+grid_free(g: *AirGrid) {
+    if g == null { return }
+    free(g.cells)
+    free(g.puffs)
+    heap.free(g)
+}
+
+data(g: *AirGrid) -> ptr { return g.cells }
+low(g: *AirGrid) -> Vec3 { return g.low }
+cell(g: *AirGrid) -> Vec3 { return g.cell }
+colour(g: *AirGrid) -> Vec3 { return g.colour }
+// How many particles are in the grid.
+laid(g: *AirGrid) -> int { return g.laid }
+
+// Whether a model is a cloud of particles the grid takes.
+fn hazy(m: *Model) -> bool {
+    if m == null || !m.visible || !m.is_instanced || m.instances == null || m.material == null { return false }
+    if m.device_points != null || m.device_crowd != null || geometry.inst_is_points(m.instances) == 0 { return false }
+    return m.material.soft > 0.0 && core.surface_blend(m, m.material) == core.BLEND_ALPHA
+}
+
+// The clouds of `models` within `reach` metres of `eye` over the ground, laid
+// into the grid; false where there are none.
+lay(g: *AirGrid, models: ptr, eye: Vec3, reach: float) -> bool {
+    g.laid = 0
+    all = 0
+    i = 0
+    while i < list.size(models) {
+        m = list.get_raw(models, i) as *Model
+        if hazy(m) { all = all + core.model_instances_shown(m) }
+        i = i + 1
+    }
+    if all <= 0 { return false }
+    stride = 1 + (all - 1) / MOST
+    puffs = (g.puffs as float[])[0..MOST * 4]
+    red = 0.0
+    green = 0.0
+    blue = 0.0
+    stopped = 0.0
+    lowest = core.vec3(0.0, 0.0, 0.0)
+    highest = lowest
+    i = 0
+    while i < list.size(models) {
+        m = list.get_raw(models, i) as *Model
+        i = i + 1
+        if !hazy(m) { continue }
+        shown = core.model_instances_shown(m)
+        points = (geometry.inst_point_data(m.instances) as f32[])[0..shown * geometry.POINT_FLOATS]
+        travels = core.model_drifts(m)
+        // A disc `size` across of opacity `a` in the middle, thinner toward
+        // its rim, is half that in the mean (1 - r2 over a disc): the light
+        // it stops, by Beer and Lambert's law, is -ln(1 - a / 2) of what
+        // falls on its pi / 4 size2.
+        across = m.world_scale.x * m.world_scale.y * 0.7853981634 * (stride as float)
+        if across < 0.0 { across = 0.0 - across }
+        k = 0
+        while k < shown && g.laid < MOST {
+            row = points[k * geometry.POINT_FLOATS..k * geometry.POINT_FLOATS + geometry.POINT_FLOATS]
+            at = core.vec3(row[0] as float, row[1] as float, row[2] as float)
+            if travels { at = core.model_drift_point(m, k) }
+            k = k + stride
+            opacity = core.clampf((row[8] as float) * m.material.alpha, 0.0, 1.0)
+            dx = at.x - eye.x
+            dz = at.z - eye.z
+            if opacity <= 0.0 || dx * dx + dz * dz > reach * reach { continue }
+            size = row[3] as float
+            stops = 0.0 - log(1.0 - 0.5 * opacity) * across * size * size
+            if g.laid == 0 {
+                lowest = at
+                highest = at
+            } else {
+                lowest = core.vec3(least(lowest.x, at.x), least(lowest.y, at.y), least(lowest.z, at.z))
+                highest = core.vec3(largest(highest.x, at.x), largest(highest.y, at.y), largest(highest.z, at.z))
+            }
+            one = puffs[g.laid * 4..g.laid * 4 + 4]
+            one[0] = at.x
+            one[1] = at.y
+            one[2] = at.z
+            one[3] = stops
+            g.laid = g.laid + 1
+            red = red + stops * m.material.diffuse.x * (row[4] as float)
+            green = green + stops * m.material.diffuse.y * (row[5] as float)
+            blue = blue + stops * m.material.diffuse.z * (row[6] as float)
+            stopped = stopped + stops
+        }
+    }
+    if g.laid == 0 || stopped <= 0.0 {
+        g.laid = 0
+        return false
+    }
+    g.colour = core.vec3(red / stopped, green / stopped, blue / stopped)
+    fit(g, lowest, highest)
+    spread(g, puffs)
+    return true
+}
+
+// The grid round what lies from `lowest` to `highest`, with an empty cell at
+// each side: cells of whole half metres at whole cells of the world, so that
+// a cloud that moves on does not shimmer in a grid that slides with it.
+fn fit(g: *AirGrid, lowest: Vec3, highest: Vec3) {
+    wide = largest(highest.x - lowest.x, highest.z - lowest.z) / ((COLUMNS - 4) as float)
+    side = largest(CELL_LEAST, 0.5 * core.floor_of(wide * 2.0 + 1.0))
+    // Two cells of the four and one for where the cells begin.
+    tall = largest(LAYER_LEAST, 0.5 * core.floor_of(highest.y - lowest.y + 1.0))
+    g.cell = core.vec3(side, tall, side)
+    g.low = core.vec3((core.floor_of(lowest.x / side) - 1.0) * side,
+                      core.floor_of(lowest.y / tall - 0.5) * tall,
+                      (core.floor_of(lowest.z / side) - 1.0) * side)
+}
+
+// Each particle shared out among the eight cell middles round it, as the
+// shader reads between them: what they stop in all is kept.
+fn spread(g: *AirGrid, puffs: float[]) {
+    memset(g.cells, 0, (FLOATS * 4) as long)
+    cells = (g.cells as f32[])[0..FLOATS]
+    room = g.cell.x * g.cell.y * g.cell.z
+    k = 0
+    while k < g.laid {
+        one = puffs[k * 4..k * 4 + 4]
+        x = core.clampf((one[0] - g.low.x) / g.cell.x - 0.5, 0.0, (COLUMNS as float) - 1.001)
+        y = core.clampf((one[1] - g.low.y) / g.cell.y - 0.5, 0.0, (LAYERS as float) - 1.001)
+        z = core.clampf((one[2] - g.low.z) / g.cell.z - 0.5, 0.0, (COLUMNS as float) - 1.001)
+        ix = x as int
+        iy = y as int
+        iz = z as int
+        fx = x - (ix as float)
+        fy = y - (iy as float)
+        fz = z - (iz as float)
+        thick = one[3] / room
+        at = (iz * COLUMNS + ix) * LAYERS + iy
+        add(cells, at, thick * (1.0 - fx) * (1.0 - fz), fy)
+        add(cells, at + LAYERS, thick * fx * (1.0 - fz), fy)
+        add(cells, at + COLUMNS * LAYERS, thick * (1.0 - fx) * fz, fy)
+        add(cells, at + (COLUMNS + 1) * LAYERS, thick * fx * fz, fy)
+        k = k + 1
+    }
+}
+
+// `v` between a cell and the one over it.
+fn add(cells: f32[], at: int, v: float, up: float) {
+    cells[at] = ((cells[at] as float) + v * (1.0 - up)) as f32
+    cells[at + 1] = ((cells[at + 1] as float) + v * up) as f32
+}
+
+fn least(a: float, b: float) -> float { return if a < b { a } else { b } }
+fn largest(a: float, b: float) -> float { return if a > b { a } else { b } }
+
+// How much of what stands `far` metres along `dir` from `p` is seen through
+// what was laid: the shader's air_between on the processor, in fine steps.
+through(g: *AirGrid, p: Vec3, dir: Vec3, far: float) -> float {
+    if g.laid == 0 { return 1.0 }
+    cells = (g.cells as f32[])[0..FLOATS]
+    steps = 256
+    pace = far / (steps as float)
+    depth = 0.0
+    k = 0
+    while k < steps {
+        at = core.v3_add(p, core.v3_mul(dir, pace * ((k as float) + 0.5)))
+        x = (at.x - g.low.x) / g.cell.x
+        y = (at.y - g.low.y) / g.cell.y
+        z = (at.z - g.low.z) / g.cell.z
+        if x > 0.0 && x < (COLUMNS as float) && y > 0.0 && y < (LAYERS as float) && z > 0.0 && z < (COLUMNS as float) {
+            depth = depth + pace * read(cells, x - 0.5, y - 0.5, z - 0.5)
+        }
+        k = k + 1
+    }
+    return exp(0.0 - depth)
+}
+
+fn read(cells: f32[], rx: float, ry: float, rz: float) -> float {
+    x = core.clampf(rx, 0.0, (COLUMNS as float) - 1.001)
+    y = core.clampf(ry, 0.0, (LAYERS as float) - 1.001)
+    z = core.clampf(rz, 0.0, (COLUMNS as float) - 1.001)
+    ix = x as int
+    iy = y as int
+    iz = z as int
+    fx = x - (ix as float)
+    fy = y - (iy as float)
+    fz = z - (iz as float)
+    at = (iz * COLUMNS + ix) * LAYERS + iy
+    near = between(cells, at, fy) * (1.0 - fx) + between(cells, at + LAYERS, fy) * fx
+    past = between(cells, at + COLUMNS * LAYERS, fy) * (1.0 - fx) + between(cells, at + (COLUMNS + 1) * LAYERS, fy) * fx
+    return near * (1.0 - fz) + past * fz
+}
+
+fn between(cells: f32[], at: int, up: float) -> float {
+    return (cells[at] as float) * (1.0 - up) + (cells[at + 1] as float) * up
+}
