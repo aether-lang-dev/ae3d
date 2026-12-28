@@ -505,7 +505,8 @@ does not change with its models: one that is moved, broken or repainted needs
 merged but not written to a file. OpenGL draws the mesh and passes over the
 picture.
 
-`tests/test_hlod.ae` holds the merged mesh to its models, the choice, the
+`benchmarks/bench_far_stand.ae` draws 24 halls both ways in turns, with the draws
+and milliseconds of each. `tests/test_hlod.ae` holds the merged mesh to its models, the choice, the
 files, and a drive at 80 m/s across the change in sun, under cloud and in fog.
 
 ### The crowd sorted on the device
