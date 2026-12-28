@@ -281,6 +281,39 @@ A price is at most `MAX_PRICE` (1000, a hundred cells' walk), and less on a
 field of more than about 1.5 million cells, where the cap keeps every walk's
 cost inside an int.
 
+### Ledges
+
+A cell's mark cannot say that the side of a ramp is a wall from below, a way
+down from above, and nothing where the ramp is still low. The height of the
+ground can (#1982):
+
+```aether
+heights = (calloc(nav.flow_width(field) * nav.flow_height(field), 8) as float[])[0..nav.flow_width(field) * nav.flow_height(field)]
+// ... each cell's ground at nav.flow_middle(field, column, row), a row at a time
+nav.flow_ground(field, heights, 0.35, 0.35)   // climbs 0.35 m, drops 0.35 m
+```
+
+- A step from one cell to the next over the climb or the drop is no way, each
+  read on its own: a figure that drops further than it climbs is led down a
+  ledge and not up it.
+- The flood, `flow_path` and `flow_clearance` all hold to it. The clearance
+  keeps a crowd off a ledge as it does off a wall.
+- The rise is over a whole cell, so keep a cell no longer than a stair's tread.
+- `flow_flat(field)` takes the heights off. A field that never had any holds
+  no memory for them.
+
+Where there are ledges, take a figure to its goal along a path and not in a
+straight line: `character.move` is given a direction only, and cannot tell a
+figure meant to walk up to a ledge from one meant to go past it.
+
+```aether
+walk = nav.flow_path(field, from, goal)               // once a goal
+to = core.v3_sub(nav.path_follow(walk, at, 0.4), at)  // each frame: the next corner
+character.move(person, core.v3_mul(core.v3_normalize(to), speed), core.vec3(0.0, 0.0, 0.0))
+```
+
+`path_done(walk)` says when the last corner is the one being walked to.
+
 ### What it costs
 
 `benchmarks/bench_nav` on a field of 1024 x 1024 cells (a city of 24 m

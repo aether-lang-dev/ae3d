@@ -43,6 +43,12 @@
 // field: its lists cost more writes a step than the relaxations it saves
 // (benchmarks/bench_nav).
 //
+// A field can be told how high its ground is (`flow_ground`, #1982): a step
+// from one cell to the next up over what a figure climbs, or down over what
+// it drops, is then no way, each way on its own. The side of a ramp is a wall
+// from below, a way down from above and nothing where the ramp is still low,
+// which no mark on a cell can say.
+//
 // What blocks a cell is a footprint. `flow_block` takes a rectangle on the
 // ground; `flow_block_mesh` the cells under a model's own triangles within a
 // band of heights, which is what a fence, a wall, a ruin or a shack with a
@@ -61,9 +67,10 @@ import ae3d.jobs
 
 exports (
     FlowField, MAX_PRICE,
-    flow_path, path_point_x, path_point_z, path_free, Path,
+    flow_path, path_point_x, path_point_z, path_follow, path_done, path_free, Path,
     flow_new, flow_free, flow_block, flow_unblock, flow_open, flow_block_model, flow_block_mesh, flow_unblock_mesh, flow_clear, flow_blocked,
     flow_cost_rect, flow_clearance, flow_price,
+    flow_ground, flow_flat, flow_middle,
     flow_build, flow_cost, flow_direction, flow_has_direction, flow_steer,
     flow_width, flow_height, flow_cell, flow_target
 )
@@ -120,6 +127,10 @@ struct FlowField {
     // Whether a cell waits in the frontier; all zero between floods, which
     // is what lets the footprint and the clearance use it as their scratch.
     queued: ptr                    // int[w*h]
+    // The ways a figure cannot leave each cell by, for the height of the
+    // ground there (flow_ground): bit k for way k of the eight. Null on a
+    // field that has been given no heights.
+    ledges: ptr                    // int[w*h]
     // Where it was last built for, so a caller can tell whether the target
     // has crossed into another cell and the flood is worth paying again.
     target: Vec3
@@ -156,6 +167,7 @@ flow_new(x0: float, z0: float, x1: float, z1: float, cell: float) -> *FlowField 
     f.way = calloc(n, 4)
     f.queue = (calloc(n + 1, 4) as int[])[0..n + 1]
     f.queued = calloc(n, 4)
+    f.ledges = null
     memset(f.cost, 255, (n as long) * (4 as long))
     memset(f.way, 255, (n as long) * (4 as long))
     f.target = core.vec3(0.0, 0.0, 0.0)
@@ -173,6 +185,7 @@ flow_free(f: *FlowField) {
     free(f.way)
     free(f.queue)
     free(f.queued)
+    if f.ledges != null { free(f.ledges) }
     heap.free(f)
 }
 
@@ -954,12 +967,16 @@ refresh_price(f: *FlowField) {
     if dr1 >= f.h { dr1 = f.h - 1 }
     d = (f.queued as int[])[0..f.w * f.h]
     blocked = (f.blocked as int[])[0..f.w * f.h]
+    ledged = f.ledges != null
+    ledges = ledges_of(f)
     r = dr0
     while r <= dr1 {
         c = dc0
         while c <= dc1 {
             at = r * w + c
             if blocked[at] != 0 { d[at] = 0 } else { d[at] = FAR }
+            // Beside a ledge it cannot go up or down, as beside a wall.
+            if ledged && blocked[at] == 0 && (ledges[at] & STRAIGHT_WAYS) != 0 { d[at] = 10 }
             c = c + 1
         }
         r = r + 1
@@ -994,6 +1011,90 @@ refresh_price(f: *FlowField) {
         }
         r = r + 1
     }
+}
+
+// --- the ground's height (#1982) ----------------------------------------------------------------------------------
+
+// The four straight ways' bits in `ledges`.
+const STRAIGHT_WAYS = 15
+
+// The middle of the cell in column `c` and row `r`, on the ground: where its
+// height is read for flow_ground.
+flow_middle(f: *FlowField, c: int, r: int) -> Vec3 {
+    return core.vec3(f.x0 + ((c as float) + 0.5) * f.cell, 0.0, f.z0 + ((r as float) + 0.5) * f.cell)
+}
+
+// How high the ground stands at each cell's middle (flow_middle), a row of
+// columns at a time, metres, and how far a figure goes up (`climb`) and down
+// (`drop`) from one cell to the next. A step over either is no way: the
+// flood, flow_path and the straightening of its walk go round, and
+// flow_clearance keeps off a ledge as off a wall. The two ways are read each
+// on its own, so a figure that drops further than it climbs is led down a
+// ledge and not up it. No diagonal goes past a ledge's corner, as none goes
+// past a blocked cell's: both ways round the corner must be open too.
+//
+// The rise is over a whole cell, so a cell is to be no longer than a stair's
+// tread: over 1 m cells a 35 degree stair rises 0.7 m a step.
+//
+// The heights are read here once and are the caller's to free. Asked again,
+// they take the place of the ones before; the field is to be built again.
+flow_ground(f: *FlowField, heights: float[], climb: float, drop: float) -> void requires heights.len >= f.w * f.h {
+    steps_ready()
+    w = f.w
+    h = f.h
+    if f.ledges == null { f.ledges = calloc(w * h, 4) }
+    ledges = ledges_of(f)
+    dc = (g_dc as int[])[0..8]
+    dr = (g_dr as int[])[0..8]
+    r = 0
+    while r < h {
+        c = 0
+        while c < w {
+            at = r * w + c
+            shut = 0
+            k = 0
+            while k < 8 {
+                nc = c + dc[k]
+                nr = r + dr[k]
+                if nc >= 0 && nr >= 0 && nc < w && nr < h {
+                    to = nr * w + nc
+                    walks = steps_to(heights, at, to, climb, drop)
+                    if k >= 4 && walks {
+                        beside = r * w + nc
+                        below = nr * w + c
+                        walks = steps_to(heights, at, beside, climb, drop) && steps_to(heights, beside, to, climb, drop) &&
+                                steps_to(heights, at, below, climb, drop) && steps_to(heights, below, to, climb, drop)
+                    }
+                    if !walks { shut = shut | (1 << k) }
+                }
+                k = k + 1
+            }
+            ledges[at] = shut
+            c = c + 1
+        }
+        r = r + 1
+    }
+    all_stale(f)
+}
+
+// The field without heights again: every step between open cells a way.
+flow_flat(f: *FlowField) {
+    if f.ledges == null { return }
+    free(f.ledges)
+    f.ledges = null
+    all_stale(f)
+}
+
+// Whether a figure steps from cell `a` to cell `b`, next to it.
+steps_to(heights: float[], a: int, b: int, climb: float, drop: float) -> bool {
+    up = heights[b] - heights[a]
+    return up <= climb && 0.0 - up <= drop
+}
+
+// The ways shut by ledges, a cell each; none on a field given no heights.
+ledges_of(f: *FlowField) -> int[] {
+    if f.ledges == null { return (f.blocked as int[])[0..0] }
+    return (f.ledges as int[])[0..f.w * f.h]
 }
 
 // --- the flood ---------------------------------------------------------------------------------------------------
@@ -1071,6 +1172,8 @@ flood(f: *FlowField, tx: float, tz: float) -> int {
     way = (f.way as int[])[0..f.w * f.h]
     blocked = (f.blocked as int[])[0..f.w * f.h]
     price = f.price
+    ledged = f.ledges != null
+    ledges = ledges_of(f)
     c = col_of(f, tx)
     r = row_of(f, tz)
     if c < 0 || r < 0 || c >= w || r >= h { return 0 }
@@ -1106,6 +1209,8 @@ flood(f: *FlowField, tx: float, tz: float) -> int {
                 // No diagonal between two blocked cells' corner.
                 passable = blocked[to] == 0
                 if passable && k >= 4 && (blocked[ar * w + nc] != 0 || blocked[nr * w + ac] != 0) { passable = false }
+                // The walk is from there to here: the way back.
+                if passable && ledged && (ledges[to] & (1 << back[k])) != 0 { passable = false }
                 if passable {
                     p = price[to]
                     if k >= 4 { p = (p * 14) / 10 }
@@ -1257,10 +1362,30 @@ struct Path {
     points: ptr                    // float[2 * count]: x, z of each corner, in the world, from the start
     count: int
     cost: int                      // tenths of a cell, the flood's measure; -1 when there is no walk
+    next: int                      // the corner a walker on it is going to (path_follow), 0 not set off yet
 }
 
 path_point_x(p: *Path, i: int) -> float { return (p.points as float[])[0..p.count * 2][i * 2] }
 path_point_z(p: *Path, i: int) -> float { return (p.points as float[])[0..p.count * 2][i * 2 + 1] }
+
+// Where a walker on `p`, now at `at`, is to head: the next corner of its walk,
+// and the one after once it is within `near` metres of that, on to the last.
+// The last is the middle of the end's cell: a goal of the game's own inside
+// that cell is the game's to walk to from there (path_done).
+path_follow(p: *Path, at: Vec3, near: float) -> Vec3 {
+    if p == null || p.count == 0 { return at }
+    if p.next == 0 && p.count > 1 { p.next = 1 }
+    while p.next < p.count - 1 {
+        dx = path_point_x(p, p.next) - at.x
+        dz = path_point_z(p, p.next) - at.z
+        if dx * dx + dz * dz > near * near { break }
+        p.next = p.next + 1
+    }
+    return core.vec3(path_point_x(p, p.next), at.y, path_point_z(p, p.next))
+}
+
+// Whether the walker on `p` is going to the last of its corners.
+path_done(p: *Path) -> bool { return p == null || p.count == 0 || p.next >= p.count - 1 }
 
 path_free(p: *Path) {
     if p == null { return }
@@ -1303,6 +1428,8 @@ flow_path(f: *FlowField, from: Vec3, to: Vec3) -> *Path {
     dr = (g_dr as int[])[0..8]
     st = (g_step as int[])[0..8]
     price = f.price
+    ledged = f.ledges != null
+    ledges = ledges_of(f)
     g[start] = 0
     from_of[start] = start
     heap_f[0] = octile(sc, sr, ec, er)
@@ -1336,6 +1463,7 @@ flow_path(f: *FlowField, from: Vec3, to: Vec3) -> *Path {
                 next = nr * w + nc
                 passable = blocked[next] == 0
                 if passable && k >= 4 && (blocked[ar * w + nc] != 0 || blocked[nr * w + ac] != 0) { passable = false }
+                if passable && ledged && (ledges[at] & (1 << k)) != 0 { passable = false }
                 if passable {
                     p = price[next]
                     if k >= 4 { p = (p * 14) / 10 }
@@ -1416,8 +1544,16 @@ flow_path(f: *FlowField, from: Vec3, to: Vec3) -> *Path {
     return out
 }
 
+// Which of the eight ways steps `dc` columns and `dr` rows (g_dc, g_dr).
+way_of(dc: int, dr: int) -> int {
+    if dr == 0 { return if dc > 0 { 0 } else { 1 } }
+    if dc == 0 { return if dr > 0 { 2 } else { 3 } }
+    if dc > 0 { return if dr > 0 { 4 } else { 5 } }
+    return if dr > 0 { 6 } else { 7 }
+}
+
 // Whether the straight line between two cells' middles crosses only cells
-// open and no dearer than `dearest`: every cell it passes through, corners
+// open and no dearer than `dearest`, and no ledge (flow_ground): every cell it passes through, corners
 // included (a line through a corner touches the four cells there, and a
 // walker there would brush both, as the flood's no-diagonal-past-a-wall
 // rule holds).
@@ -1439,6 +1575,12 @@ sees(f: *FlowField, a: int, b: int, dearest: int) -> bool {
     if nc < 0 { nc = 0 - nc }
     nr = dr
     if nr < 0 { nr = 0 - nr }
+    // The three ways the line steps by, from cell to cell (flow_ground).
+    ledged = f.ledges != null
+    ledges = ledges_of(f)
+    along_c = 1 << way_of(step_c, 0)
+    along_r = 1 << way_of(0, step_r)
+    across = 1 << way_of(step_c, step_r)
     // Along the line by whole-cell crossings: each step crosses a column
     // line or a row line, whichever is nearer; both at once is a corner.
     ic = 0
@@ -1452,14 +1594,17 @@ sees(f: *FlowField, a: int, b: int, dearest: int) -> bool {
             side_a = r * w + c + step_c
             side_b = (r + step_r) * w + c
             if blocked[side_a] != 0 || blocked[side_b] != 0 || price[side_a] > dearest || price[side_b] > dearest { return false }
+            if ledged && (ledges[r * w + c] & across) != 0 { return false }
             c = c + step_c
             r = r + step_r
             ic = ic + 1
             ir = ir + 1
         } else if nr == 0 || (nc != 0 && a1 < b1) {
+            if ledged && (ledges[r * w + c] & along_c) != 0 { return false }
             c = c + step_c
             ic = ic + 1
         } else {
+            if ledged && (ledges[r * w + c] & along_r) != 0 { return false }
             r = r + step_r
             ir = ir + 1
         }
