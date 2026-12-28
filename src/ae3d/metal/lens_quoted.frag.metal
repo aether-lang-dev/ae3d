@@ -45,7 +45,9 @@ struct ae_lens_frag_out {
 };
 
 static float ae3d_shaders_composite_haze_hash(float2 p) {
-    return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+    float3 a = fract(float3(p.x, p.y, p.x) * 0.1031);
+    float3 b = a + float3(dot(a, a.yzx + float3(33.33)));
+    return fract((b.x + b.y) * b.z);
 }
 
 static Bead ae3d_shaders_pane_bead_at(texture2d<float> marks, sampler ae_smp_marks, float2 p, float cell, float wide, float salt) {
@@ -67,11 +69,38 @@ static float ae3d_shaders_pane_drop_bend(float lean) {
     return lean * (0.36 + 0.2 * lean * lean);
 }
 
-static float ae3d_shaders_composite_haze_noise(float2 p) {
-    float2 i = floor(p);
-    float2 f0 = fract(p);
-    float2 f = f0 * f0 * (float2(3.0) - f0 * 2.0);
-    return mix(mix(ae3d_shaders_composite_haze_hash(i), ae3d_shaders_composite_haze_hash(i + float2(1.0, 0.0)), f.x), mix(ae3d_shaders_composite_haze_hash(i + float2(0.0, 1.0)), ae3d_shaders_composite_haze_hash(i + float2(1.0, 1.0)), f.x), f.y);
+static float2 ae3d_shaders_pane_grit(float2 p) {
+    float2 id = floor(p + float2((p.x + p.y) * 0.3660254));
+    float2 a = p - id + float2((id.x + id.y) * 0.2113249);
+    float step_x = a.x > a.y ? 1.0 : 0.0;
+    float2 next = float2(step_x, 1.0 - step_x);
+    float2 b = a - next + float2(0.2113249);
+    float2 c = a - float2(0.5773503);
+    float na = ae3d_shaders_composite_haze_hash(id) * 6.2831853;
+    float nb = ae3d_shaders_composite_haze_hash(id + next) * 6.2831853;
+    float nc = ae3d_shaders_composite_haze_hash(id + float2(1.0)) * 6.2831853;
+    float wa = max(0.5 - dot(a, a), 0.0);
+    float wb = max(0.5 - dot(b, b), 0.0);
+    float wc = max(0.5 - dot(c, c), 0.0);
+    float2 sum = float2(cos(na) * a.x + sin(na) * a.y, cos(na) * a.y - sin(na) * a.x) * (wa * wa * wa * wa) + float2(cos(nb) * b.x + sin(nb) * b.y, cos(nb) * b.y - sin(nb) * b.x) * (wb * wb * wb * wb) + float2(cos(nc) * c.x + sin(nc) * c.y, cos(nc) * c.y - sin(nc) * c.x) * (wc * wc * wc * wc);
+    return clamp(float2(0.5) + sum * 49.5, float2(0.0), float2(1.0));
+}
+
+static float4 ae3d_shaders_pane_smooth_read(texture2d<float> tex, sampler ae_smp_tex, float2 uv) {
+    float2 size = float2(float(tex.get_width()), float(tex.get_height()));
+    float2 at = uv * size - float2(0.5);
+    float2 f = fract(at);
+    float2 base = floor(at);
+    float2 g = float2(1.0) - f;
+    float2 w0 = g * g * g / 6.0;
+    float2 w3 = f * f * f / 6.0;
+    float2 w1 = float2(0.6666667) - f * f * (float2(1.0) - f * 0.5);
+    float2 w2 = float2(1.0) - w0 - w1 - w3;
+    float2 low = w0 + w1;
+    float2 high = w2 + w3;
+    float2 near = (base - float2(0.5) + w1 / low) / size;
+    float2 past = (base + float2(1.5) + w3 / high) / size;
+    return (tex.sample(ae_smp_tex, near) * low.x + tex.sample(ae_smp_tex, float2(past.x, near.y)) * high.x) * low.y + (tex.sample(ae_smp_tex, float2(near.x, past.y)) * low.x + tex.sample(ae_smp_tex, past) * high.x) * high.y;
 }
 
 static bool ae3d_shaders_depth_camera_sky(float d) {
@@ -154,10 +183,13 @@ fragment ae_lens_frag_out ae_lens_fragment(
         kept = 1.0 - cover;
     }
     if (mark.y > 0.0) {
-        float grain = ae3d_shaders_composite_haze_noise(p * 70.0) * 0.6 + ae3d_shaders_composite_haze_noise(float2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) * 170.0) * 0.4;
-        float smear = ae3d_shaders_composite_haze_noise(p * float2(6.0, 9.0) + float2(5.3));
-        float thick = clamp(mark.y * 0.35 + 0.65 * clamp(2.0 * mark.y - 1.0 + grain * 0.6 + smear * 0.4, 0.0, 1.0), 0.0, 1.0);
-        float3 scattered = far.sample(ae_smp_far, uv).rgb * 0.3;
+        float2 coarse = ae3d_shaders_pane_grit(float2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + float2(3.7, 11.1));
+        float2 fine = ae3d_shaders_pane_grit(float2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + float2(27.3, 8.9));
+        float2 patch_ = ae3d_shaders_pane_grit(float2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + float2(5.3, 2.1));
+        float2 ragged = (coarse - float2(0.5)) * 0.016 + (fine - float2(0.5)) * 0.004;
+        float held_dirt = ae3d_shaders_pane_smooth_read(marks, ae_smp_marks, uv + float2(ragged.x / pane.x, ragged.y)).y;
+        float thick = clamp(held_dirt * 0.35 + 0.65 * clamp(2.0 * held_dirt - 1.0 + coarse.x * 0.35 + fine.x * 0.25 + patch_.x * 0.4, 0.0, 1.0), 0.0, 1.0);
+        float3 scattered = ae3d_shaders_pane_smooth_read(far, ae_smp_far, uv).rgb * 0.3;
         if (sun_light.x + sun_light.y + sun_light.z > 0.0) {
             float2 at = float2(look.z, look.w);
             float open = 0.0;

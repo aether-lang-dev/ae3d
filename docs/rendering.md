@@ -1796,12 +1796,15 @@ laid by the shader from how wet the glass is there.
 water bends a ray at each point of it, read from the frame made a quarter and a
 sixteenth its size so a drop does not sparkle. Its rim is dark where the
 light no longer gets through. `set_focus` is how far out of focus it is. Dirt
-hides the picture by its grain and, turned to a low sun, glares.
+hides the picture by its grain and, turned to a low sun, glares. The dust of
+the way lands as a film and as crumbs on it, most of them small, each smeared
+along the air.
 
 It is on the window's camera alone, and fixed to it: a driver who turns his
 head turns the visor, but a windscreen would stay with the car. A clean lens
 is not drawn; one in rain adds 0.04 ms at 1920x1080 and 0.05 at 2560x1440 on an
-RTX 4070 Ti, one thick with dirt against the sun 0.10 and 0.07.
+RTX 4070 Ti, one thick with dirt against the sun 0.05 and 0.07. On the CPU its
+water steps in 0.015 ms a frame in rain and 0.022 in another car's spray.
 `tests/test_lens.ae` holds the numbers; `AE3D_CAR=formula AE3D_HELMET=1
 AE3D_RAIN=10 ./build/race_track` is one to look through.
 
@@ -2601,6 +2604,75 @@ reads, not four. `tests/test_ground_layers.ae` covers:
 A scene file keeps a material's layers and blend depth, and the mesh file
 of a generated mesh (a terrain) keeps its second UV, colours and layer
 weights, so a saved ground comes back painted.
+
+### Topcoat: a second surface by a mask written at run time (#1898, Vulkan)
+
+A tyre whose tread wears off, mud up a car's sills, dust on a statue, snow
+on a roof, a floor scuffed where feet go: `ae3d.topcoat` lays up to three
+surfaces over a model's own, each as much as a small mask says at each place,
+the model says all over and the instance says for itself.
+
+```
+topcoat.enable(m, 256)                               // a mask 256 texels a side
+topcoat.surface(m, 1, "mud.png", "mud_n.png", 4.0, 0.9, 0.0)
+topcoat.box(m, 1, 0.0, 0.3, 1.0, 0.6, 0.002)         // a band round it, a little more
+topcoat.stroke(m, 1, 0.2, 0.4, 0.5, 0.4, 0.02, 1.0)  // a line in its UVs
+topcoat.ball(m, 1, hit, 0.15, 1.0)                   // where it was hit, in the mesh's space
+topcoat.share(m, 1, 0.4)                             // all over, no texel written
+```
+
+- `surface(m, k, albedo, normal, scale, roughness, metal)` is surface `k`
+  (1 to 3): its colour with its height in alpha, its normal map, its
+  repeats a UV unit, its roughness and how much of a metal it is.
+  `colour(m, k, r, g, b, roughness, metal)` is one with no picture. It does
+  not take the model's tint, and hides its clear coat and its detail as it
+  hides the rest.
+- Surfaces meet by their heights as a ground's layers do
+  (`core.model_set_layer_blend`; `0` fades each straight over the other). A
+  picture with no alpha is level, at half height, and so is the model until
+  `base(m, heights, scale)` names a picture of its heights: mud then fills
+  the low of a tread first.
+- `stroke`, `box` and `ball` add to the mask or, below zero, take from it;
+  what they add is rounded so that a thousandth a frame adds up. `fade`
+  keeps a part of a surface, `clear` takes them all off, `at` reads one.
+- The mask lies over the model's second UV set, or its first where it has
+  none, and holds a skinned model's skin, not the place it is in. Instances
+  share one mask; `share_instance` gives each its own share of surface 1.
+- A frame's writes are sent once, however many, and only the texels they
+  span. `enable_in(m, page)` keeps many models' masks in one texture
+  (`core.damage_atlas_new`).
+- A model has one mask, this or its damage, and its material may not be a
+  ground's (`enable` is then false). OpenGL draws it bare, and a scene file
+  does not keep it.
+
+![A muddy tyre, a worn one and a new one before a car with mud up its side](images/topcoat.png)
+
+What it costs, the opaque pass in ms (the least of three runs of 350
+frames; runs differ by up to 0.25 at 2560x1440, by less than 0.1 at
+1920x1080):
+
+| RTX 4070 Ti | 1920x1080 | 2560x1440 |
+|---|---|---|
+| a wall over the whole picture, bare | 0.67 | 1.16 |
+| with a mask and nothing on it | 0.69 | 1.20 |
+| half under one surface | 0.89 | 1.54 |
+| the same picture as a ground of two layers | 0.75 | 1.29 |
+| 24 cars, 168 parts, bare | 0.88 | 1.44 |
+| a mask each, nothing on them | 0.91 | 1.48 |
+| all muddy | 0.94 | 1.53 |
+| 1000 instanced tyres, bare | 3.10 | 4.03 |
+| each with its own share of a surface | 3.98 | 5.12 |
+
+A coated pixel reads the mask, the surface's two pictures and the base's
+heights on top of what the model reads itself, which a ground's does not. A
+part with a mask is drawn on its own, about 2 us of the CPU each (0.35 to
+0.67 ms for the 168), and a stroke costs about 15 ns a texel it covers. A
+model without a mask pays one test of a number in the shader: a scene of the
+race track example is 0.496 ms before and 0.504 with it.
+
+`tests/test_topcoat.ae` covers all of it: a mask of nothing is the model
+without one to the byte, and a stroke changes only the pixels its texels
+cover.
 
 ### Decals: pictures laid on whatever lies under them (#1116, Vulkan)
 
