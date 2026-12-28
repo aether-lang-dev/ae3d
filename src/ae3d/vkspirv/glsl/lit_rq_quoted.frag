@@ -74,6 +74,8 @@ struct Draw {
     int sway_mode;
     vec4 sway;
     int meadow;
+    float streak_rest;
+    vec4 streak;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;
@@ -188,6 +190,8 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 dry[12];
+    int dry_count;
 };
 struct Grid {
     vec4 dims;

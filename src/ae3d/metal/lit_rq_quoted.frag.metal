@@ -161,7 +161,9 @@ struct Draw {
     int sway_mode;
     float4 sway;
     int meadow;
-    char ae_pad0[12];
+    float streak_rest;
+    char ae_pad0[8];
+    float4 streak;
     float4 meadow_field;
     float4 meadow_heights;
     float4 meadow_blade;
@@ -170,7 +172,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 384, "Draw: std140");
+static_assert(sizeof(Draw) == 400, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -188,13 +190,15 @@ static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colou
 static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 288, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 304, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 320, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 336, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 352, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 368, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 288, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 304, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 320, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 336, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 352, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 368, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 384, "Draw.meadow_tip: std140");
 
 struct DrawMaterial {
     packed_float3 diffuse;
@@ -395,8 +399,11 @@ struct WorldState {
     float4 wind_drift;
     float4 cloud_shadow;
     float4 cloud_drift;
+    float4 dry[12];
+    int dry_count;
+    char ae_pad2[12];
 };
-static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
+static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
@@ -418,6 +425,8 @@ static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wi
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
+static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
 
 struct Grid {
     float4 dims;
@@ -512,13 +521,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2688, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2704, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 704, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 816, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 944, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2576, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 400, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 720, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 832, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 960, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2592, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -538,9 +547,9 @@ struct WorldBlock {
     WorldState world;
     Weather weather;
 };
-static_assert(sizeof(WorldBlock) == 1504, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 1712, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
-static_assert(__builtin_offsetof(WorldBlock, weather) == 1456, "WorldBlock.weather: std140");
+static_assert(__builtin_offsetof(WorldBlock, weather) == 1664, "WorldBlock.weather: std140");
 
 struct ClusterLamp {
     WorldLight light;
