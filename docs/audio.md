@@ -152,6 +152,43 @@ volume that multiplies its sources'. `duck(e, bus, under, amount)` lowers
 `bus` to `amount` of its volume while any source on `under` plays, easing
 in and out over a quarter of a second.
 
+### A limiter on the whole mix (#1340)
+
+The buses sum, and a sum past full scale clips. Twenty engines, each at a
+level that is right alone, go past it several times a minute.
+
+```
+audio.set_limiter(e)                               // before anything plays
+audio.set_limiter(e, -1.0, 200.0)                  // its ceiling in dBFS, its release in ms
+```
+
+No sample leaves the mix over the ceiling, however many sources sum past
+it. It is std.audio's limiter (aether#4020), on what the buses sum to. It
+is off until asked for.
+
+- **It looks 5 ms ahead** and brings the gain down in a straight ramp, so
+  it is down as the peak arrives. Every channel gets the same gain, so
+  nothing moves from side to side.
+- **It holds the gain for 50 ms** after a peak. A tone of 20 Hz has a peak
+  one way or the other every 25 ms, so on a steady tone the gain stands
+  still and does not pump with each cycle. A hold as long as the period of
+  the lowest frequency is what keeps the bass from distorting (Faust's
+  `compressors.lib`, `limiter_lad_N`).
+- **It lets go** with the time constant given, 50 ms unless said. A level
+  that moves faster than about 15 Hz is heard as a change of timbre
+  (Vassilakis and Kendall 2010, cited in the same place). A time constant
+  over 10.6 ms stays under that, and 50 ms is at 3.2 Hz. A longer one is
+  smoother and keeps what follows a loud sound quiet for longer.
+- **Under the ceiling it does nothing.** The mix is the one without it, bit
+  for bit, 5 ms later (`limiter_delay`).
+- **Turn it on before the sound starts.** Turned on or off while sources
+  play, the mix shifts by those 5 ms at once. A recording made with it on
+  has its sound 5 ms behind its frames.
+
+It is a guard, not a level. A mix that is in it all the time is too loud
+for its buses. `limiting` says whether it is on and `clear_limiter` takes it
+off. `tests/test_audio_limiter` holds all of this sample by sample.
+
 ## Devices
 
 `attach` opens the sound device. `AE3D_AUDIO=0` opens none and every call is
