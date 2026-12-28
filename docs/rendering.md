@@ -2636,11 +2636,15 @@ mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
 that must keep their edges take the same light with
 `core.model_set_airborne(m, true)`; the weather's do.
 
-That light is worked out once for each block of 2 by 2 pixels (#1959), where
-the device has shading rates (`VK_KHR_fragment_shading_rate`). What a particle
-covers, what stands before it and the blending stay each pixel's own, so a
-pole in front of a cloud keeps its edge, which drawing the cloud at half
-resolution and laying it back would not. `core.model_set_shade_size(m, 1)`
+It is shaded once for each block of 2 by 2 pixels (#1959), where the device
+has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
+particle's picture gives and its fade where it meets a surface are one value a
+block, so a puff's own rim is in steps of a block. What stands before it is
+tested and what is behind it blended at every pixel, so a pole in front of a
+cloud keeps its edge, which drawing the cloud at half resolution and laying it
+back would not. A block across an edge of a pole fades by what is behind the
+pole; where a puff touches the pole itself, up to a block of the pole beside
+its outline fades by that too. `core.model_set_shade_size(m, 1)`
 shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
 blocks off.
 
