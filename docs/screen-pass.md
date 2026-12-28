@@ -197,7 +197,7 @@ window("Rings", 720, 420) {
     panel.on_failed(p) callback |why: string| { draw_on_the_cpu(why) }
     _every = timer(16) callback { panel.redraw(p) }
 }
-panel.close(p)                                     // before its window goes
+panel.close(p)                                     // what it held is given back
 ```
 
 | Machine | What draws | Where |
@@ -214,6 +214,12 @@ panel.close(p)                                     // before its window goes
 - A draw that fails is tried once more, on a device made again if it was lost.
   Failing again the panel stops, and `on_failed` is told why, once.
 - There may be any number of panels, and one pass may draw in all of them.
+- One may be opened at any time, from a timer's block or a button's, where no
+  window's block is open: it is handed what it goes in, as any widget is there,
+  `panel.open(box as int, 700, 360)`.
+- `close` gives back all it held, from any block, its own `on_draw`'s too, and
+  before its widget goes or after. A panel whose widget has gone draws no more,
+  but holds its images until it is closed.
 - `pass_new`'s SPIR-V is what Vulkan draws; Metal reads none.
 
 It imports aether-ui, and is the only module of ae3d's that does: nothing else
