@@ -225,7 +225,8 @@ hits play on EFFECTS, placed where they are.
 
 - **Rain and wind.** The rain's volume is the weather's intensity (in rain
   and storms). The wind's is its speed over 25 m/s; a storm gusts at 1.8
-  times its wind.
+  times its wind. Both come and go with a weather that changes
+  (`weather_turn`).
 - **Thunder.** Each lightning flash now records how far off it struck, half
   a kilometre to six (`weather_strike_distance`). Its thunder is heard that
   distance over 343 m/s later, at a volume of 1000 / d, kept between 0.15
