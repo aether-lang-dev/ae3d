@@ -18,6 +18,7 @@ import ae3d.vkhooks (HookPipes, HookDraw)
 import ae3d.png
 import ae3d.pam
 import ae3d.platform
+import ae3d.profiler
 import ae3d.rendering
 import ae3d.vkscene
 import ae3d.gpu (GpuShader, QuotedSpirv)
@@ -82,7 +83,7 @@ exports (
     skybox_create, skybox_free,
     offscreen_pixels, offscreen_width, offscreen_height,
     request_capture, capture_ready, capture_pixels, capture_width, capture_height, snapshot, record_frame,
-    renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_reflection_probe_add, renderer_reflection_probe_place,
+    renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_view_render_deferred, renderer_reflection_probe_add, renderer_reflection_probe_place,
     renderer_reflection_probe_remove, renderer_reflection_probe_recapture, renderer_reflection_probes, renderer_reflection_probe_face, renderer_reflection_level_mean,
     renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_light, renderer_view_set_shadows, renderer_view_shadow_atlases, renderer_view_shadow_sizes,
     renderer_view_width, renderer_view_height, renderer_view_set_exposure, renderer_view_pixels, renderer_view_blit,
@@ -351,6 +352,16 @@ struct VKRenderer {
     views: ptr
     viewing: bool
     view_drawn: int                // the view being drawn, its handle; 0 in the window's frame
+    // The views asked for with the window's next frame
+    // (renderer_view_render_deferred), *VKView in the order asked; the
+    // cameras drawn together, the window's among them, while they are; and
+    // how far they are (SHARING_*).
+    waiting: ptr
+    together: ptr
+    sharing: int
+    window_shadows: bool           // the scene's shadows as a view drawn found them: the window's
+    leveled: ptr                   // *Model[]: this frame's instanced models with levels, chosen again for each camera
+    cameras: int                   // cameras drawn: what a frame's levels are chosen under
     // The reflection probes' six faces (#1322): views made the first time a
     // probe is captured (int[vkprobes.FACES], 0 before), and the probe whose
     // faces were drawn before this frame and are laid into its maps in it.
@@ -513,6 +524,9 @@ renderer_new() -> *VKRenderer {
     r.skinned_rays = list.new()
     r.ray_later = list.new()
     r.views = list.new()
+    r.waiting = list.new()
+    r.together = list.new()
+    r.leveled = list.new()
     r.view_targets = calloc(vktargets.VIEW_CELLS, 8)
     r.view_kept = heap.new(ViewKept) as ptr
     return r
@@ -542,6 +556,10 @@ renderer_free(r: *VKRenderer) {
     if r.lamp_singles != null { list.free(r.lamp_singles) }
     if r.opaque_singles != null { list.free(r.opaque_singles) }
     if r.opaque_grass != null { list.free(r.opaque_grass) }
+    if r.ray_later != null { list.free(r.ray_later) }
+    if r.waiting != null { list.free(r.waiting) }
+    if r.together != null { list.free(r.together) }
+    if r.leveled != null { list.free(r.leveled) }
     if r.lamp_shadows != null { lampshadows.lamps_free(r.lamp_shadows as *LampShadows) }
     if r.lamp_copy != null { free(r.lamp_copy) }
     if r.lamp_move != null { free(r.lamp_move) }
@@ -1755,6 +1773,13 @@ choose_skinned(r: *VKRenderer, cam: *Camera) {
         if skinned_candidate(m) {
             core.model_sync_transform(m)
             d = figure_distance(m, cam)
+            // The nearest of the cameras that trace this structure.
+            k = 0
+            while r.sharing != SHARING_NONE && k < list.size(r.together) {
+                other = figure_distance(m, list.get_raw(r.together, k) as *Camera)
+                if other < d { d = other }
+                k = k + 1
+            }
             if reach <= 0.0 || d - m.bounding_radius <= reach {
                 // Keep only the nearest budget. An upper bound preserves
                 // submission order for ties. Each distance is computed once.
@@ -1866,10 +1891,11 @@ stream_pose(m: *Model) -> int {
 
 // Whose records the frame writes for the rays: the window's (0), a view's
 // (its handle, from 1), or a reflection probe's faces', which trace
-// nothing and share one.
+// nothing and share one. The views drawn with the window's frame write its.
 const RAY_VIEW_PROBE = 0 - 1
 ray_view(r: *VKRenderer) -> int {
     if r.probing { return RAY_VIEW_PROBE }
+    if r.sharing != SHARING_NONE { return 0 }
     return r.view_drawn
 }
 
@@ -1882,7 +1908,7 @@ const RAY_SETTLE = 300
 // RAY_SETTLE frames or since it was first seen: read in the window's frames,
 // where a view's frame takes the window's answer.
 ray_settled(r: *VKRenderer, m: *Model) -> bool {
-    if !r.viewing {
+    if !r.viewing || r.sharing != SHARING_NONE {
         copies = 1
         if ray_mask(m) != 0 { copies = 1 + core.model_instance_count(m) }
         if m.ray_copies != copies {
@@ -1954,7 +1980,19 @@ ray_model(r: *VKRenderer, m: *Model) {
 // built, before any pass: every traced model with its matrix -- one, or
 // its stream's -- after the sorts wrote the crowds', and the flag the
 // shader reads set for every program.
+// The cameras drawn together (#1653) trace the one the first of them built.
 build_ray_scene(r: *VKRenderer) {
+    if r.sharing == SHARING_SCENE {
+        vkrays.share(vkframe.frame_serial_now())
+        vkcuts.share(vkframe.frame_serial_now())
+        return
+    }
+    build_ray_structure(r)
+    // Built for all of them, traced as this one's own shadows say.
+    if r.sharing == SHARING_FIRST { vkrays.set_frame_shadows(vkframe.shadows()) }
+}
+
+build_ray_structure(r: *VKRenderer) {
     // Not traced this frame: the slot still has a structure, empty if it
     // never had another, for the pipelines' binding.
     // The cut-outs' table is bound wherever the scene's pipelines trace,
@@ -6076,6 +6114,8 @@ struct VKView {
     kept: ptr               // *ViewKept
     texture: int            // the final image, as a material samples it
     unshadowed: bool        // drawn with no shadow pass of its own (renderer_view_set_shadows)
+    handle: int
+    waiting_camera: *Camera // the camera it waits for the window's frame with, or null
 }
 
 // The renderer's values and a view's exchanged: the window's kept in `k`
@@ -6519,12 +6559,14 @@ renderer_view_new(r: *VKRenderer, width: int, height: int) -> int {
     while i < list.size(r.views) {
         if list.get_raw(r.views, i) == null {
             list.set(r.views, i, v as ptr)
-            return i + 1
+            v.handle = i + 1
+            return v.handle
         }
         i = i + 1
     }
     list.add_raw(r.views, v as ptr)
-    return list.size(r.views)
+    v.handle = list.size(r.views)
+    return v.handle
 }
 
 // A view's atlases, texels a side -- the cascades', then the lamps' -- or 0
@@ -6601,8 +6643,9 @@ renderer_view_render(r: *VKRenderer, handle: int, cam: *Camera, light: *Light) {
     swap_kept(r, v.kept as *ViewKept)
     r.viewing = true
     r.view_drawn = handle
+    r.window_shadows = shadowed
     swap_grass(r, v.kept as *ViewKept)
-    renderer_render(r, cam, light)
+    draw_camera(r, cam, light)
     swap_grass(r, v.kept as *ViewKept)
     r.viewing = false
     r.view_drawn = 0
@@ -6611,6 +6654,17 @@ renderer_view_render(r: *VKRenderer, handle: int, cam: *Camera, light: *Light) {
     vkframe.view_frame_out(v.frame)
     vktargets.view_save(v.targets)
     vktargets.view_load(r.view_targets)
+}
+
+// The view drawn with the window's next frame, at its start: of the scene
+// as that frame draws it, for the part of a view's cost that is its
+// camera's (draw_waiting_views). `cam` is read then, so it may still move,
+// and is kept until. Asked again before the frame, the last camera's.
+renderer_view_render_deferred(r: *VKRenderer, handle: int, cam: *Camera) {
+    v = view_of(r, handle)
+    if v == null || !r.initialized || r.viewing || cam == null { return }
+    if v.waiting_camera == null { list.add_raw(r.waiting, v as ptr) }
+    v.waiting_camera = cam
 }
 
 // Whether the view is drawn with shadows (#1553): on, as made, it fits and
@@ -6650,6 +6704,10 @@ renderer_view_blit(r: *VKRenderer, handle: int, x: int, y: int, w: int, h: int) 
 renderer_view_free(r: *VKRenderer, handle: int) {
     v = view_of(r, handle)
     if v == null || !r.initialized || r.viewing { return }
+    i = 0
+    while i < list.size(r.waiting) {
+        if list.get_raw(r.waiting, i) == v as ptr { list.remove(r.waiting, i) } else { i = i + 1 }
+    }
     vktargets.view_save(r.view_targets)
     vktargets.view_load(v.targets)
     vktargets.view_unmake()
@@ -6832,15 +6890,136 @@ renderer_prepass(r: *VKRenderer) -> bool {
 }
 
 renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
-    if !r.initialized { return }
+    if !r.initialized || r.viewing { return }
     // A reflection probe waiting: the scene drawn from it six times before
     // this frame, laid into its maps in it. First, before the frame's own
-    // state is set: each face is a frame of its own through here, and drawn
-    // after it, the faces left their hidden layers and their eye for the
-    // window's frame, which hid the probe's car from the screen too
-    // (Paddock, #1322).
-    if !r.viewing { draw_probe_faces(r, light) }
-    r.frames = r.frames + 1
+    // state is set: each face is a frame of its own, and drawn after it, the
+    // faces left their hidden layers and their eye for the window's frame,
+    // which hid the probe's car from the screen too (#1322).
+    draw_probe_faces(r, light)
+    draw_waiting_views(r, cam, light)
+    draw_camera(r, cam, light)
+    if r.sharing != SHARING_NONE {
+        r.sharing = SHARING_NONE
+        vkframe.set_sharing(false)
+    }
+}
+
+// --- the views drawn with the window's frame (#1653) ---------------------------------------------------------
+//
+// A view asked for from an update is drawn there and then, of a scene that
+// may change before the window's frame, so each of the two prepares the
+// scene whole. The views asked for with the window's next frame
+// (renderer_view_render_deferred) are drawn at its start, after the last
+// change, and the cameras are of one scene: what does not depend on the
+// camera is done by the first of them alone -- what was edited sent, the
+// morphs, the structure the rays trace with its instances, cut-outs and
+// probes' records, and the skinned figures posed into it, the nearest to
+// any of the cameras -- as UE5 renders its deferred scene captures in the
+// main view's frame, over its GPU scene and its ray tracing scene. The
+// lamps' clusters, the shadow maps, the culling and the passes stay each
+// camera's own.
+//
+// A crowd the device sorts puts the figures nearest one camera into the
+// rays, so a scene that traces one has a structure for each camera, as
+// views drawn on their own have.
+
+const SHARING_NONE = 0             // each frame prepares the scene for itself
+const SHARING_FIRST = 1            // the next frame prepares it for all the cameras
+const SHARING_SCENE = 2            // it is prepared
+
+// Whether every camera of the scene can trace one structure.
+fn one_ray_scene(r: *VKRenderer) -> bool {
+    i = 0
+    while i < list.size(r.models) {
+        if crowd_traced(list.get_raw(r.models, i) as *Model) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn draw_waiting_views(r: *VKRenderer, cam: *Camera, light: *Light) {
+    waiting = list.size(r.waiting)
+    if waiting == 0 { return }
+    if one_ray_scene(r) {
+        list.clear(r.together)
+        list.add_raw(r.together, cam as ptr)
+        i = 0
+        while i < waiting {
+            list.add_raw(r.together, (list.get_raw(r.waiting, i) as *VKView).waiting_camera as ptr)
+            i = i + 1
+        }
+        r.sharing = SHARING_FIRST
+        vkframe.set_sharing(true)
+    }
+    i = 0
+    while i < waiting {
+        v = list.get_raw(r.waiting, i) as *VKView
+        eye = v.waiting_camera
+        v.waiting_camera = null
+        renderer_view_render(r, v.handle, eye, light)
+        i = i + 1
+    }
+    list.clear(r.waiting)
+}
+
+// The recording's phases into the profiler (AE3D_PROFILE): `cpu: <phase>`
+// for the window's frame, `cpu view: <phase>` for a view's, beside the
+// device's `gpu: <stage>` and `gpu view: <stage>` (vkframe). Nothing while
+// it is off.
+const PHASE_LAMPS = 0              // which cast, their clusters, the decals'
+const PHASE_MODELS = 1             // what was edited sent, the levels, the morphs
+const PHASE_CROWDS = 2             // the rays' room, the device's sorts, cuts and grass
+const PHASE_RAYS = 3               // the instances written, the figures posed, the build
+const PHASE_SHADOWS = 4
+const PHASE_LIGHT = 5              // the frame's values, the sky's light, the clouds, the probes
+const PHASE_GATHER = 6             // the opaque models found and merged
+const PHASE_DEPTH = 7              // the depth prepass
+const PHASE_OPAQUE = 8
+const PHASE_TRANSPARENT = 9        // the sky, the transparent models, the world's text
+const PHASE_POST = 10              // the screen's passes, the end of the recording
+const PHASES = 11
+var g_phase_ids: ptr = null        // int[PHASES * 2]: the window's sections, then the views'; one more than each
+var g_phase_from: long = 0
+
+fn phase_title(k: int) -> string {
+    if k == PHASE_LAMPS { return "lamps" }
+    if k == PHASE_MODELS { return "models" }
+    if k == PHASE_CROWDS { return "crowds" }
+    if k == PHASE_RAYS { return "rays" }
+    if k == PHASE_SHADOWS { return "shadows" }
+    if k == PHASE_LIGHT { return "light" }
+    if k == PHASE_GATHER { return "gather" }
+    if k == PHASE_DEPTH { return "depth" }
+    if k == PHASE_OPAQUE { return "opaque" }
+    if k == PHASE_TRANSPARENT { return "transparent" }
+    return "post"
+}
+
+// Phase `k` over: the time since the one before was, its own.
+fn phase_done(r: *VKRenderer, k: int) {
+    if !profiler.on() { return }
+    if g_phase_ids == null { g_phase_ids = calloc(PHASES * 2, 4) }
+    ids = (g_phase_ids as int[])[0..PHASES * 2]
+    at = k
+    if r.viewing { at = PHASES + k }
+    if ids[at] == 0 {
+        if r.viewing {
+            ids[at] = profiler.section("cpu view: ${phase_title(k)}") + 1
+        } else {
+            ids[at] = profiler.section("cpu: ${phase_title(k)}") + 1
+        }
+    }
+    g_phase_from = profiler.add(ids[at] - 1, g_phase_from)
+}
+
+// One camera's frame: the window's, a view's or a probe's face.
+fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
+    // The first of the cameras drawn together prepares the scene for them
+    // all, and the others find it prepared; a camera on its own is the first.
+    prepares = r.sharing != SHARING_SCENE
+    if prepares { r.frames = r.frames + 1 }
+    r.cameras = r.cameras + 1
     r.hidden_layers = cam.hidden_layers
     // The instance levels at the camera's scale (core.camera_set_lod_scale)
     // and, for a view, at the window's screen size: a level switches where
@@ -6862,8 +7041,8 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     g_lod_x = cam.position.x
     g_lod_y = cam.position.y
     g_lod_z = cam.position.z
-    g_lod_frame = r.frames
-    reupload_changed(r)
+    g_lod_frame = r.cameras
+    if prepares { reupload_changed(r) }
     r.scene_time = platform.scene_time() - r.scene_start
 
     active_light = key_light(r, light)
@@ -6875,34 +7054,43 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
         report_failed_frame(r)
         return
     }
+    g_phase_from = profiler.now()
     // Transfers must precede the scene's render pass, including when
     // this frame contains world labels without any screen-space HUD.
     labels = hud.world(vkoverlay.overlay() as *Hud)
     labels_ready = worldtext.run_count(labels) > 0 && vkoverlay.prepare_atlas()
-    upload_damage(r)
-    upload_meadows(r)
-    // The frame's structure starts empty, with no probes' records, and
-    // every crowd unsorted.
-    vkrays.begin(ray_view(r), vkframe.frame_serial_now())
-    // Shadows switched off cast none by ray either, as by map.
-    vkrays.set_frame_shadows(vkframe.shadows() && !r.probing)
+    if prepares {
+        upload_damage(r)
+        upload_meadows(r)
+        // The frame's structure starts empty, with no probes' records, and
+        // every crowd unsorted.
+        vkrays.begin(ray_view(r), vkframe.frame_serial_now())
+        r.crowd_entries = 0
+        vkddgi.begin()
+    } else {
+        vkrays.share_begin()
+    }
+    // Shadows switched off cast none by ray either, as by map. A structure
+    // the window's frame traces too is built for its shadows, whatever the
+    // view that builds it draws with (build_ray_scene sets the view's).
+    vkrays.set_frame_shadows((vkframe.shadows() || r.sharing == SHARING_FIRST && r.window_shadows) && !r.probing)
     // The sky's occlusion by ray is not a shadow: it traces with the
     // scene's shadows off, as the screen-space pass it replaces draws.
     vkrays.set_frame_reflections(!r.probing && r.gi != core.GI_OFF && r.reflection_reach > 0.01 && r.reflection_rough_limit > 0.0)
     vkrays.set_frame_occlusion(r.ray_occlusion && vkframe.ssao() && !r.probing)
     // The probes are traced in the window's frame alone (lay_probes), so a
-    // view's structure is built without their records (#1653).
-    vkrays.set_frame_probes(!r.viewing)
-    r.crowd_entries = 0
-    vkddgi.begin()
+    // view's structure is built without their records (#1653) unless the
+    // window's frame traces it too.
+    vkrays.set_frame_probes(!r.viewing || r.sharing != SHARING_NONE)
     vkcrowd.frame_start()
     vkgrass.frame_start()
     // Before the lamps, the shadows and the cull read them.
-    core.models_fresh_bounds(r.models)
+    if prepares { core.models_fresh_bounds(r.models) }
     // Which lamps have a shadow of their own this frame, before the clusters
     // are cut: each clustered lamp carries its slot.
     choose_lamps(r, active_light, cam)
     prepare_clusters(r, active_light, cam)
+    phase_done(r, PHASE_LAMPS)
     // The engine's own CPU cost is the command building and submission below,
     // not the fence-and-acquire wait frame_begin just blocked on -- that wait
     // is the display pacing the frame, and folding it into "the CPU frame"
@@ -6916,23 +7104,32 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // replaced it: the submit then read a freed buffer and the device was
     // lost -- silently, since a lost device answers every acquire with "not
     // ready" and the program ran on at full speed drawing nothing.
-    count = list.size(r.models)
-    i = 0
-    while i < count {
-        m = list.get_raw(r.models, i) as *Model
-        if m != null && m.visible {
-            refresh_geometry(m)
-            refresh_instances(r, m)
-            choose_levels(m)
+    if prepares {
+        list.clear(r.leveled)
+        count = list.size(r.models)
+        i = 0
+        while i < count {
+            m = list.get_raw(r.models, i) as *Model
+            if m != null && m.visible {
+                refresh_geometry(m)
+                refresh_instances(r, m)
+                if core.model_instance_lod_count(m) > 0 { list.add_raw(r.leveled, m as ptr) }
+            }
+            i = i + 1
         }
-        i = i + 1
     }
+    choose_levels(r)
 
-    // The morphs (#910) before anything reads a morphed mesh's vertices:
-    // the rays' skinning below, then every pass.
-    morph_models(r)
-    choose_skinned(r, cam)
-    reserve_ray_scene(r)
+    if prepares {
+        // The morphs (#910) before anything reads a morphed mesh's vertices:
+        // the rays' skinning below, then every pass.
+        morph_models(r)
+    }
+    phase_done(r, PHASE_MODELS)
+    if prepares {
+        choose_skinned(r, cam)
+        reserve_ray_scene(r)
+    }
     sort_device_crowds(r, cam)
     // The cut as early as the frame knows its camera, so it has run long
     // before the scene pass reads it: recorded just before that pass, the
@@ -6941,13 +7138,16 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     vkframe.mark_sorted()
     if !r.probing { place_grass(r, cam) }
     vkframe.mark_grass_placed()
+    phase_done(r, PHASE_CROWDS)
     build_ray_scene(r)
     vkframe.mark_rays_built()
+    phase_done(r, PHASE_RAYS)
 
     wind_uniforms()
     before_shadow = current_counts()
     render_shadow_pass(r, active_light, cam)
     r.shadow_counts = submitted(before_shadow, current_counts())
+    phase_done(r, PHASE_SHADOWS)
     // Filled from this camera every frame rather than cached behind a flag. The
     // flag was one boolean for the whole program while the frustum it guarded
     // belongs to a renderer, so a second camera drawing after a first was culled
@@ -7083,6 +7283,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     // The models outlined or seen through walls (#1117): drawn whole into
     // the marks' target the frame's overlay reads.
     render_marks(r)
+    phase_done(r, PHASE_LIGHT)
     draw_opaque(r, history == 2)
     // The sky after the opaque draws, at the far plane under the depth
     // test: a pixel the ground covers is rejected before its shader runs,
@@ -7114,6 +7315,7 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     vkframe.end_fragments(2)
 
     if labels_ready { draw_world_text(cam) }
+    phase_done(r, PHASE_TRANSPARENT)
 
     r.last_draw_calls = vkframe.draw_calls()
     r.last_pipeline_binds = vkframe.pipeline_binds()
@@ -7131,7 +7333,14 @@ renderer_render(r: *VKRenderer, cam: *Camera, light: *Light) {
     r.last_set_writes = vkdesc.set_writes()
     r.last_uniform_bytes = vkdesc.ring_bytes()
     submitted_ok = vkframe.frame_end()
+    phase_done(r, PHASE_POST)
     if !submitted_ok { report_failed_frame(r) }
+    // What this frame recorded, the next camera's draws from; one that never
+    // reached the device leaves it to the next to prepare.
+    if r.sharing != SHARING_NONE {
+        r.sharing = SHARING_FIRST
+        if submitted_ok { r.sharing = SHARING_SCENE }
+    }
     r.prev_vp = unjittered
     r.prev_vp_valid = true
     if submitted_ok && vkframe.dlss_failed() {
@@ -7315,6 +7524,7 @@ draw_opaque(r: *VKRenderer, current_ao: bool) {
     // its frustum reaches.
     g_run_pass = true
     if core.frustum_culling() { g_run_frustum = r.frustum }
+    phase_done(r, PHASE_GATHER)
     before = current_counts()
     if renderer_prepass(r) {
         vkframe.prepass_begin(&r.frame_view_projection)
@@ -7327,6 +7537,7 @@ draw_opaque(r: *VKRenderer, current_ao: bool) {
     before_opaque = current_counts()
     r.depth_counts = submitted(before, before_opaque)
     r.depth_counts.draws = vkframe.depth_draws()
+    phase_done(r, PHASE_DEPTH)
     vkframe.begin_fragments(0)
     draw_opaque_set(r)
     vkframe.end_fragments(0)
@@ -7341,6 +7552,7 @@ draw_opaque(r: *VKRenderer, current_ao: bool) {
     g_run_frustum = null
     g_run_pass = false
     vkframe.prepass_over()
+    phase_done(r, PHASE_OPAQUE)
 }
 
 // The opaque draws gathered: the models drawn on their own, then the
@@ -7795,12 +8007,17 @@ var g_lod_frame = 0
 
 lod_eye() -> Vec3 { return core.vec3(g_lod_x, g_lod_y, g_lod_z) }
 
-// A model's levels chosen for the frame as it begins, drawn or not: the
-// hysteresis of a model whose copies were all out of view a frame moves on
-// with the rest, so the primitives of one model, each instanced over the
-// same places, keep making the same choice (core.model_hide_instances_past).
-choose_levels(m: *Model) {
-    if core.model_instance_lod_count(m) > 0 { core.instance_lod_levels(m, lod_eye(), g_lod_frame) }
+// Every model's levels chosen for the camera as its frame begins, drawn or
+// not: the hysteresis of a model whose copies were all out of view a frame
+// moves on with the rest, so the primitives of one model, each instanced
+// over the same places, keep making the same choice
+// (core.model_hide_instances_past).
+choose_levels(r: *VKRenderer) {
+    i = 0
+    while i < list.size(r.leveled) {
+        core.instance_lod_levels(list.get_raw(r.leveled, i) as *Model, lod_eye(), g_lod_frame)
+        i = i + 1
+    }
 }
 
 frustum_reaches(context: ptr, centre: Vec3, radius: float) -> bool { return core.frustum_sphere_visible(context, centre, radius) }
