@@ -828,9 +828,10 @@ shutter shone as pale as the sky. The same probes, weighed the same way,
 are read about the reflection and straight up (its luminance alone, which
 every texel of a probe carries in its alpha, so it is no reading of its own),
 and the sky is reflected as far as they see it: the larger of the two over
-the open sky's irradiance the same ways. Straight up, a roof's underside; about the reflection, a
-garage's walls; and the floor, which the sky's map has as sky, is never
-over a point, so a surface in the open keeps its sky whole. Frostbite's
+the open sky's irradiance the same ways. Straight up, a roof's underside;
+about the reflection, a garage's walls; and the floor, which the sky's map has
+as sky, is never over a point, so a surface in the open keeps its sky whole.
+Frostbite's
 specular occlusion by roughness (Lagarde and de Rousiers, "Moving
 Frostbite to Physically Based Rendering", 2014, section 4.10) turns that
 into how much of the sky a lobe keeps, a mirror losing it where its ray

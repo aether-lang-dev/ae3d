@@ -2677,7 +2677,7 @@ void main() {
         }
     }
     bool traced = world.rays != 0 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
-    if (traced && world.rays == 1 && shading.shadows != 0 && world.light_count > 0 && world.lights[0].kind == 1) {
+    if (traced && world.rays == 1 && shading.shadows != 0 && world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
         shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(Normal));
         if (material.diffuse_transmission.w > 0.0) {
             shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-Normal));
