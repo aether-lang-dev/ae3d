@@ -1200,6 +1200,44 @@ softbody.reset_all(walls)                        // a new race: every wall whole
 
 `tools/softbody_showcase.ae` draws the wall above.
 
+## Cloth
+
+`ae3d.fabric` makes cloth of a model: flags, banners, awnings, covers, a cape on
+a figure. It is aephysics' cloth, stepped with the world and drawn by the engine.
+
+```aether
+d = fabric.def()
+flag = fabric.new(physics.of(e), sheet, &d)                          // where the model stands is the cloth at rest
+fabric.hold_edge(flag, core.vec3(0.0 - 1.0, 0.0, 0.0), 0.02, null)   // the edge by its pole
+engine.set_wind(e, 1.0, 0.0, 6.0, 0.5)
+```
+
+- **The mesh.** Its triangles are the cloth's, so give it cells of 5 to 10 cm.
+  Vertices in one place are one point: a texture's seam does not come apart, and
+  a face modelled front and back is one sheet, each side lit as its own.
+- **Holding it.** `hold(f, vertex, o)`, `hold_near(f, at, reach, o)`,
+  `hold_edge(f, way, reach, o)`, and `hold_by(f, weights, least, o)` for a mask
+  painted on the mesh. With no object a point stays where it is. With an object it
+  goes where that goes: a `Rigidbody` or a figure's bone (`physics.ragdoll_bone`)
+  bears what the cloth pulls with, and `set_strength(f, newtons)` lets it tear off.
+  Let go of an object with no body before it is freed.
+- **The wind.** The engine's, with the gust that passes where the cloth hangs:
+  `core.wind_at(x, z)` is the field the trees and the grass sway by. `def.wind` is
+  the share of it a cloth feels, 0 for one indoors, and `set_air(f, velocity)`
+  adds air of its own, a fan or the wash of what passes.
+- **What it meets.** Every shape in the world, and it pushes bodies that move.
+  `def.meets` has fabrics lie on each other and `def.apart` one on itself; both
+  cost several times as much. It passes through soft solids (`ae3d.softbody`) and
+  tells no `on_collision_enter`.
+- **Cost.** Asleep, next to nothing. In a wind a cloth never sleeps. Those within
+  8 m of each other are stepped together over the engine's workers. `step_ns(f)`
+  is what the last step took, and `tests/test_fabric.ae` prints it for 16 flags.
+- **Drawing.** Its shadows and its place in the traced scene are the cloth's. The
+  motion vectors are not yet: what moves its vertices is not seen by the temporal
+  passes (#2007).
+- **Saving it.** `fabric.solid(f)` is aephysics' cloth: `cloth.save_state` beside
+  the world's snapshot.
+
 ## Sand and water
 
 `ae3d.granular` puts sand, gravel and water in the physics world: aephysics'
