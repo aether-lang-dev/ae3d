@@ -134,6 +134,13 @@ if [ ! -f "$AEPHYSICS/aephysics/native/aephysics_native.c" ]; then
     echo "ae3d: deps/aephysics is empty; run: git submodule update --init" >&2
     exit 1
 fi
+# ae2d, the 2D scenes ae3d.scene2d lays over the frame, is Aether alone: a
+# second submodule, found the same way.
+AE2D="$ROOT/deps/ae2d"
+if [ ! -f "$AE2D/ae2d/scene.ae" ]; then
+    echo "ae3d: deps/ae2d is empty; run: git submodule update --init" >&2
+    exit 1
+fi
 NATIVE_SOURCES="$(ae3d_native_sources "$OBJ_DIR" "$AEPHYSICS")"
 # aephysics.native's @c_include header (the solver's inline helpers) is
 # found beside the module, as `ae build` finds it: the generated C of any
@@ -197,7 +204,7 @@ fi
 # examples' shared code (a black hole renderer is a tech demo, not an engine
 # feature) is imported by its path from the root, examples.lib.blackhole,
 # which needs no search path at all.
-export AETHER_LIB_DIR="$ROOT/src:$AEPHYSICS"
+export AETHER_LIB_DIR="$ROOT/src:$AEPHYSICS:$AE2D"
 # Where a build's time goes, on its last line: what CI's cost is made of
 # (#511), and what a change to the compile is measured against. Whole
 # seconds, since a build is several and bash 3.2 has no finer clock.
