@@ -113,7 +113,7 @@ void main() {
         float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.25 / 65535.0);
         float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.25 / 65535.0);
         vec2 rel = p - vec2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * pane.x, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
-        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 1.7) {
+        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
             continue;
         }
         vec4 way = ae3d_shaders_pane_drop_word(drops, from + 2.0);
@@ -122,9 +122,10 @@ void main() {
         float wy = sin(heading);
         float along = (rel.x * wx + rel.y * wy) / reach;
         float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
-        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside);
-        float uneven = max(1.0 + 0.26 * lobes, 0.25);
-        float r2 = (along * along + beside * beside) * uneven;
+        float round2 = max(along * along + beside * beside, 0.000001);
+        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
+        float uneven = 1.0 + 0.26 * lobes;
+        float r2 = round2 * uneven;
         if (r2 < 1.0 && (1.0 - r2) * broad > top) {
             top = (1.0 - r2) * broad;
             out_ = vec2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
@@ -155,9 +156,10 @@ void main() {
         kept = kept * (1.0 - cover);
     }
     if (mark.y > 0.0) {
-        vec2 coarse = ae3d_shaders_pane_grit(vec2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + vec2(3.7, 11.1));
-        vec2 fine = ae3d_shaders_pane_grit(vec2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + vec2(27.3, 8.9));
-        vec2 patch_ = ae3d_shaders_pane_grit(vec2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + vec2(5.3, 2.1));
+        float own = floor(mark.z * 255.0 + 0.5);
+        vec2 coarse = ae3d_shaders_pane_grit(vec2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 70.0 + vec2(3.7 + own * 5.31, 11.1 + own * 3.17));
+        vec2 fine = ae3d_shaders_pane_grit(vec2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 190.0 + vec2(27.3 + own * 2.73, 8.9 + own * 7.19));
+        vec2 patch_ = ae3d_shaders_pane_grit(vec2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 7.0 + vec2(5.3 + own * 4.57, 2.1 + own * 6.83));
         float seen_coarse = exp(-(dust.w * dust.w * 4900.0));
         float seen_fine = exp(-(dust.w * dust.w * 36100.0));
         float seen_patch = exp(-(dust.w * dust.w * 49.0));
