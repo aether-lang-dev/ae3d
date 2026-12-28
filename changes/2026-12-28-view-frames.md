@@ -12,3 +12,8 @@
   frame whose fence has passed, so a view drawn several times a frame is as
   safe as one drawn once. An instance stream written for each camera of a
   frame has up to four buffers in place of two.
+- **A software driver's slow frame is waited for (#1846).** A frame's fence was
+  given up after 30 s, and a first frame that compiles its shaders on the
+  processor can take longer on a slow machine; every check of its picture then
+  failed. While the process is seen at work the wait goes on, for two minutes
+  at most, and a device that is stuck is still said after 30 s.
