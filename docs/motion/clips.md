@@ -34,6 +34,28 @@ Mixamo's naming (`mixamorig:Hips`, with or without the prefix) is read too. A ri
 
 `ae3d.bvh` reads a BVH file (Biovision hierarchy: Xsens, Vicon, OptiTrack, the CMU and 100STYLE libraries) as a rig no skin wears and its frames as a take for it. An End Site (a head's, a toe's or a finger's tip) becomes a joint named after its parent with `_end`, so the tip a foot rolls about is there for the feet to find. Units are found from the skeleton's height when the call passes 0. ASF/AMC (the CMU library's own format) is read too: the CMU walk read from ASF/AMC and from its BVH conversion are 0.0004 degrees apart over 343 frames (`test_anim_pipeline`, 2026-11-19, `bea4c991`).
 
+`bvh.take` cleans every take as it is read, before its contacts are found:
+
+- **A glitch**, a joint thrown out and back within three frames, is bridged from the frames either side (a Hampel filter over each joint's steps).
+- **A seam**, where the solve lands somewhere else from one frame to the next and stays there, is joined (#1055). It shows as some joint turning over 10 rad/s (`SEAM_TURN`), against its parent or over the ground, for no longer than 0.025 s, at over twice the frames either side: too short for a limb to gather that speed and lose it. The whole body is then joined over it, 0.1 s either side (`SEAM_JOIN`), its natural step kept. Frames further off are not touched, and a take with no seam is read bit for bit as its file has it.
+- **A step that stays** without being a seam (a slower one, or any at 30 frames a second, where one frame may be a whole move) is left alone.
+
+`bvh.cleaned_count()` and `bvh.cleaned_at(i)` tell what the last take read had: `CLEAN_TURN` and `CLEAN_PLACE` for a glitch, `STEP_SPREAD` for a seam (with the joint that turned fastest over it, its first frame, its frames and how many degrees), then `STEP_TURN` and `STEP_PLACE` for the 16 largest steps left.
+
+What joining the seams does, worked out from the captures' files by a script with the same steps (2026-12-28; "pulses" are frames in which a bone's end goes over 0.5 m/s faster than twice the frames either side):
+
+| take | seams | fastest joint, rad/s | pulses | furthest a bone's end moved |
+|---|---|---|---|---|
+| CMU 140_01 | 19 | 41.0 to 14.7 | 25 to 20 | 2.6 cm |
+| CMU 140_02 | 12 | 41.8 to 21.6 | 0 | 2.4 cm |
+| CMU 140_03 | 53 | 106.7 to 23.8 | 77 to 23 | 8.7 cm |
+| CMU 140_04 | 43 | 43.5 to 20.9 | 71 to 18 | 5.2 cm |
+| CMU 140_08 | 24 | 57.4 to 14.9 | 31 to 8 | 5.6 cm |
+| CMU 140_09 | 17 | 45.4 to 15.5 | 49 to 32 | 1.5 cm |
+| CMU 02_05 (punches) | 24 | 64.9 to 15.8 | 27 to 20 | 3.0 cm |
+| CMU 02_01 (walk) | 9 | 17.5 to 11.2 | 0 | 0.8 cm |
+| 100STYLE, ten takes at 60 frames a second | 0 | | | |
+
 ## Retargeting
 
 A take made on one humanoid, played by another, the way Unreal's IK Retargeter and Unity's Humanoid avatar carry it:

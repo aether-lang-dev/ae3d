@@ -26,7 +26,7 @@ import ae3d.inflate
 
 exports (
     Capture, load, load_asf, capture_free, capture_free_keep_rig, rig, take, frames, frame_time, unit, error,
-    cleaned_count, cleaned_at, steps_found, CLEAN_TURN, STEP_TURN, CLEAN_PLACE, STEP_PLACE
+    cleaned_count, cleaned_at, steps_found, CLEAN_TURN, STEP_TURN, CLEAN_PLACE, STEP_PLACE, STEP_SPREAD
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -350,8 +350,9 @@ read_motion(c: *Capture) -> bool {
 
 // Frames `from` to `to` (inclusive; -1 for the last) of the capture as a
 // take named `title` for its rig, at the capture's own rate, cleaned of its
-// marker glitches (clean_take; what was cleaned and what was left,
-// cleaned_count and cleaned_at), its contacts, speed and footfalls found.
+// marker glitches and joined over its seams (clean_take; what was cleaned
+// and what was left, cleaned_count and cleaned_at), its contacts, speed and
+// footfalls found.
 // The caller owns it (clips.take_free).
 take(c: *Capture, title: string, from: int, to: int) -> *Take {
     r = c.rig as *Rig
@@ -394,9 +395,10 @@ take(c: *Capture, title: string, from: int, to: int) -> *Take {
 //     glitch: the frames out are interpolated from the two either side. A
 //     window of 2K + 1 samples has its median past K outliers in a row (its
 //     breakdown point), so K frames out is the longest glitch it can see;
-//   - an outlying step with no step back is a step that stays (a marker
-//     swapped for good, or a real fast move): the import cannot tell which,
-//     so it is reported and left as it is.
+//   - an outlying step with no step back is a step that stays: a seam (see
+//     SEAM_TURN) is joined, and any other (a marker swapped for good more
+//     slowly, or a real fast move) the import cannot tell apart, so it is
+//     reported and left as it is.
 // What the last take read had cleaned and left is reported (cleaned_count,
 // cleaned_at), for a game to see.
 const HAMPEL_HALF = 3
@@ -405,11 +407,55 @@ const MAD_SCALE = 1.4826
 // The most cleanings and steps reported a take.
 const CLEAN_MOST = 256
 // What a report says: a turn's glitch cleaned, a turn's step left, a
-// place's glitch cleaned, a place's step left.
+// place's glitch cleaned, a place's step left, a seam joined.
 const CLEAN_TURN = 0
 const STEP_TURN = 1
 const CLEAN_PLACE = 2
 const STEP_PLACE = 3
+const STEP_SPREAD = 4
+
+// A seam: the solve lands somewhere else from one frame to the next and
+// goes on from there (its markers hidden or swapped), as a cut does. CMU
+// 140_03's left toe turns 51 degrees in one 120 Hz frame at 4.04 s, 107
+// rad/s, between frames of 5 and 2. What tells it from a fast move is not
+// its speed but how short it is: some joint turns over SEAM_TURN rad/s for
+// SEAM_SECONDS at the most, and over SEAM_TIMES as fast as in the frame
+// before it and the frame after. A limb gathers its speed and loses it over
+// more than that (the fastest arm of CMU 02_05's punches peaks at 12.5
+// rad/s between frames of 9.6 and 9.9), so a run that short is the solve's.
+// At 120 frames a second it is one to three frames, at 60 one, at 30 none:
+// there one frame may be a whole move.
+//   A joint's turn is read against its parent and over the ground both. A
+// solve that lands elsewhere shares the jump down a chain: CMU 140_08's
+// trunk at 4.15 s, no joint of it over 9 rad/s against its parent, threw
+// its hands 6 cm a frame.
+//   SEAM_TURN is what the markers' own error can turn a joint: a system's
+// is under 2 mm (P. Merriaux and others, "A Study of Vicon System
+// Positioning Performance", Sensors 17(7), 2017, 1591), which at both ends
+// of a toe 5 cm long is 0.08 rad from one frame to the next, 9.6 rad/s at
+// 120 frames a second. Nothing hangs on its last digit: from 6 to 20 rad/s
+// 100STYLE's ten takes have no seam at all.
+//   The whole body is joined over it, every joint's turn and every place
+// that moves: how far the seam took it past its natural step (the mean of
+// the steps either side of the seam) is spread by a smoothstep over
+// SEAM_JOIN seconds either side, half before it and half after, what is
+// further off untouched, bit for bit. The joint that jumped joined alone is
+// worse than nothing: a solve trades its turns between a joint and the ones
+// above and below it, and undoing one side of the trade throws the limb's
+// end (140_08's tips: 31 pulses of a frame, then 106).
+//   SEAM_JOIN keeps a join under the speed that would be a seam itself: a
+// smoothstep over twice it goes at 1.5 times its mean, so a jump under
+// 2 SEAM_JOIN SEAM_TURN / 1.5, 1.3 rad (76 degrees), is joined at under
+// SEAM_TURN. Over half as long it would be 38 degrees, and CMU 140's
+// longest jump is 51.
+//   A seam may hide another beside it (each the fast frame next to the
+// other), so they are looked for again in the frames joined until there is
+// none: twice or three times in CMU's takes, SEAM_PASSES at the most.
+const SEAM_TURN = 10.0
+const SEAM_SECONDS = 0.025
+const SEAM_TIMES = 2.0
+const SEAM_JOIN = 0.1
+const SEAM_PASSES = 8
 
 // Steps that stay are reported by their turn (or, a place's, their
 // metres): the STEPS_SHOWN largest. A three-sigma identifier finds a few
@@ -424,17 +470,20 @@ var g_shown_n = 0                  // and the steps shown after them, the larges
 var g_steps_n = 0                  // steps found
 
 // How many reports the last take read has (clean_take): every glitch
-// cleaned (CLEAN_MOST at the most), then its largest steps left.
+// cleaned, then every seam joined (CLEAN_MOST of the two at the most), then
+// its largest steps left.
 cleaned_count() -> int { return g_clean_n + g_shown_n }
 
 // How many steps that stay the last take read has, shown or not.
 steps_found() -> int { return g_steps_n }
 
-// The last take's `i`th report: what (CLEAN_TURN to STEP_PLACE), its
-// joint, its first frame (a glitch's first frame out, a step's frame), how
-// many frames (those interpolated; 1 for a step), and how far: the glitch's
-// most off the frame before it, or the step's own, in degrees for a turn
-// and metres for a place.
+// The last take's `i`th report: what (CLEAN_TURN to STEP_SPREAD), its
+// joint (a seam's, the one that turned fastest over it), its first frame (a
+// glitch's first frame out, a step's frame, a seam's first), how many frames
+// (those interpolated; 1 for a step; those a seam jumped in), and how far:
+// the glitch's most off the frame before it, the step's own, or all that
+// joint turned over the seam, in degrees for a turn and metres for a place.
+// A step in a seam's frames went with it and is not reported.
 cleaned_at(i: int) -> (int, int, int, int, float) {
     if i < 0 || i >= g_clean_n + g_shown_n { return 0 - 1, 0 - 1, 0 - 1, 0, 0.0 }
     at = i
@@ -480,8 +529,22 @@ clean_report(kind: int, joint: int, frame: int, frames: int, far: float) {
     v_row[4] = far
 }
 
+// A take's steps as it is cleaned: what the glitches' pass read, kept for
+// the seams' so no angle is read twice but in the frames either changed.
+struct Steps {
+    turn: ptr                      // float[joints * frames], a row a joint: its turn from the frame before, radians
+    over: ptr                      // float[joints * frames]: and over the ground, the cosine of half of it
+    turns: ptr                     // int[joints]: whether it turns at all
+    moves: ptr                     // int[joints]: and whether its place moves
+    joined: ptr                    // int[frames]: whether the frame is a seam's
+    left: ptr                      // float[left_room * 4]: the steps that stay: what, joint, frame, how far
+    left_n: int
+    left_room: int
+}
+
 // Take `t` (of rig `r`) cleaned of its glitches, each joint's turn and
-// place by itself (see HAMPEL_HALF).
+// place by itself (see HAMPEL_HALF), then joined over its seams (see
+// SEAM_TURN).
 clean_take(t: *Take, r: *Rig) {
     if g_clean == null { g_clean = calloc((CLEAN_MOST + STEPS_SHOWN) * 5, 8) }
     g_clean_n = 0
@@ -489,18 +552,352 @@ clean_take(t: *Take, r: *Rig) {
     g_steps_n = 0
     n = clips.frames(t)
     if n < 3 { return }
+    count = pose.count(r)
+    s = heap.new(Steps)
+    s.turn = calloc(count * n, 8)
+    s.over = calloc(count * n, 8)
+    s.turns = calloc(count, 4)
+    s.moves = calloc(count, 4)
+    s.joined = calloc(n, 4)
+    s.left_n = 0
+    s.left_room = 64
+    s.left = calloc(s.left_room * 4, 8)
     step = (calloc(n, 8) as float[])[0..n]
     bound = (calloc(n, 8) as float[])[0..n]
     window = (calloc(2 * HAMPEL_HALF + 1, 8) as float[])[0..2 * HAMPEL_HALF + 1]
+    rows = (s.turn as float[])[0..count * n]
+    turns = (s.turns as int[])[0..count]
+    moves = (s.moves as int[])[0..count]
     j = 0
-    while j < pose.count(r) {
-        clean_channel(t, j, false, step, bound, window)
-        clean_channel(t, j, true, step, bound, window)
+    while j < count {
+        if clean_channel(t, s, j, false, rows[j * n..j * n + n], bound, window) { turns[j] = 1 }
+        if clean_channel(t, s, j, true, step, bound, window) { moves[j] = 1 }
         j = j + 1
     }
     free(step as ptr)
     free(bound as ptr)
     free(window as ptr)
+    join_seams(t, r, s)
+    left = (s.left as float[])[0..s.left_room * 4]
+    joined = (s.joined as int[])[0..n]
+    i = 0
+    while i < s.left_n {
+        f = left[i * 4 + 2] as int
+        if joined[f] == 0 { clean_report(left[i * 4] as int, left[i * 4 + 1] as int, f, 1, left[i * 4 + 3]) }
+        i = i + 1
+    }
+    free(s.turn)
+    free(s.over)
+    free(s.turns)
+    free(s.moves)
+    free(s.joined)
+    free(s.left)
+    heap.free(s)
+}
+
+// A step that stays noted, to be reported if no seam takes it (clean_take).
+step_left(s: *Steps, kind: int, joint: int, frame: int, far: float) {
+    if s.left_n == s.left_room {
+        more = calloc(s.left_room * 8, 8)
+        from = (s.left as float[])[0..s.left_room * 4]
+        to = (more as float[])[0..s.left_room * 8]
+        i = 0
+        while i < s.left_room * 4 {
+            to[i] = from[i]
+            i = i + 1
+        }
+        free(s.left)
+        s.left = more
+        s.left_room = s.left_room * 2
+    }
+    left = (s.left as float[])[0..s.left_room * 4]
+    at = s.left_n * 4
+    left[at] = kind as float
+    left[at + 1] = joint as float
+    left[at + 2] = frame as float
+    left[at + 3] = far
+    s.left_n = s.left_n + 1
+}
+
+// Take `t`'s seams found and joined, the whole body over each (see
+// SEAM_TURN), from its steps `s`, which are read again where a join turned
+// them.
+join_seams(t: *Take, r: *Rig, s: *Steps) {
+    n = clips.frames(t)
+    rate = clips.rate(t)
+    // A twentieth of a frame over: a file rounds its frame time (0.0083334).
+    most = (rate * SEAM_SECONDS + 0.05) as int
+    if most < 1 || n < 4 { return }
+    spread = (rate * SEAM_JOIN + 0.5) as int
+    count = pose.count(r)
+    rows = (s.turn as float[])[0..count * n]
+    overs = (s.over as float[])[0..count * n]
+    turns = (s.turns as int[])[0..count]
+    moves = (s.moves as int[])[0..count]
+    joined = (s.joined as int[])[0..n]
+    // Each frame a seam starts in: its frames (0 for none), the joint that
+    // turns fastest over it, how fast at its slowest, and how far in all.
+    runs = (calloc(n * 4, 8) as float[])[0..n * 4]
+    wa = calloc(count * 4, 8)
+    wb = calloc(count * 4, 8)
+    ground_steps(t, r, s, 1, n - 1, wa, wb)
+    pass = 0
+    found = true
+    while found && pass < SEAM_PASSES {
+        found = false
+        i = 0
+        while i < n * 4 {
+            runs[i] = 0.0
+            i = i + 1
+        }
+        j = 0
+        while j < count {
+            if turns[j] == 1 {
+                find_seams(rows[j * n..j * n + n], false, j, most, SEAM_TURN / rate, runs)
+                // A top joint turns over the ground as against its parent.
+                if pose.parent(r, j) >= 0 { find_seams(overs[j * n..j * n + n], true, j, most, SEAM_TURN / rate, runs) }
+            }
+            j = j + 1
+        }
+        // In order, none over another.
+        f = 2
+        while f < n - 1 {
+            m = runs[f * 4] as int
+            if m > 0 {
+                found = true
+                clean_report(STEP_SPREAD, runs[f * 4 + 1] as int, f, m, runs[f * 4 + 3] * DEGREES)
+                i = f
+                while i < f + m {
+                    joined[i] = 1
+                    i = i + 1
+                }
+                j = 0
+                while j < count {
+                    if turns[j] == 1 { join_turn(t, j, f, m, spread) }
+                    if moves[j] == 1 { join_place(t, j, f, m, spread) }
+                    j = j + 1
+                }
+                f = f + m
+            } else {
+                f = f + 1
+            }
+        }
+        // Its steps again in the frames joined, each once.
+        last = 0
+        f = 2
+        while found && f < n - 1 {
+            m = runs[f * 4] as int
+            if m > 0 {
+                a = f - spread
+                if a <= last { a = last + 1 }
+                b = f + m - 1 + spread
+                if b > n - 1 { b = n - 1 }
+                j = 0
+                while j < count {
+                    if turns[j] == 1 {
+                        i = a
+                        while i <= b {
+                            rows[j * n + i] = channel_apart(t, j, false, i - 1, i)
+                            i = i + 1
+                        }
+                    }
+                    j = j + 1
+                }
+                if a <= b { ground_steps(t, r, s, a, b, wa, wb) }
+                if b > last { last = b }
+                f = f + m
+            } else {
+                f = f + 1
+            }
+        }
+        pass = pass + 1
+    }
+    free(runs as ptr)
+    free(wa)
+    free(wb)
+}
+
+// The seams that show in one joint's steps, `row` (a float a frame:
+// radians, or `cosine`, the cosine of half of it), put in `runs`
+// (join_seams): over `least` radians a frame for `most` frames at the most,
+// and over SEAM_TIMES the frames either side. Where several joints show one,
+// the shortest, and of those the joint that turns fastest.
+find_seams(row: float[], cosine: bool, j: int, most: int, least: float, runs: float[]) {
+    n = row.len
+    under = core.cos_of(0.5 * least)
+    f = 2
+    while f < n - 1 {
+        if (cosine && row[f] < under) || (!cosine && row[f] > least) {
+            before = turn_in(row, cosine, f - 1)
+            slowest = turn_in(row, cosine, f)
+            far = 0.0
+            m = 1
+            going = true
+            while going && m <= most && f + m < n {
+                x = turn_in(row, cosine, f + m - 1)
+                far = far + x
+                if x < slowest { slowest = x }
+                beside = turn_in(row, cosine, f + m)
+                if before > beside { beside = before }
+                if slowest <= least {
+                    going = false
+                } else if slowest > SEAM_TIMES * beside {
+                    going = false
+                    run = runs[f * 4..f * 4 + 4]
+                    was = run[0] as int
+                    if was == 0 || m < was || (m == was && slowest > run[2]) {
+                        run[0] = m as float
+                        run[1] = j as float
+                        run[2] = slowest
+                        run[3] = far
+                    }
+                }
+                m = m + 1
+            }
+        }
+        f = f + 1
+    }
+}
+
+// Frame `f`'s turn in `row` (find_seams), radians.
+turn_in(row: float[], cosine: bool, f: int) -> float {
+    if cosine { return 2.0 * core.acos_of(row[f]) }
+    return row[f]
+}
+
+// Each turning joint's steps over the ground from frame `a` to frame `b`
+// (the cosine of half of each, s.over). `wa` and `wb`: four floats a joint
+// to work in.
+ground_steps(t: *Take, r: *Rig, s: *Steps, a: int, b: int, wa: ptr, wb: ptr) {
+    n = clips.frames(t)
+    count = pose.count(r)
+    turns = (s.turns as int[])[0..count]
+    overs = (s.over as float[])[0..count * n]
+    before = wa
+    now = wb
+    ground_turns(t, r, a - 1, before)
+    f = a
+    while f <= b {
+        ground_turns(t, r, f, now)
+        p = (before as float[])[0..count * 4]
+        q = (now as float[])[0..count * 4]
+        j = 0
+        while j < count {
+            if turns[j] == 1 {
+                k = j * 4
+                overs[j * n + f] = core.abs_of(p[k] * q[k] + p[k + 1] * q[k + 1] + p[k + 2] * q[k + 2] + p[k + 3] * q[k + 3])
+            }
+            j = j + 1
+        }
+        swap = before
+        before = now
+        now = swap
+        f = f + 1
+    }
+}
+
+// Every joint's turn over the ground at frame `f`, into `out` (four floats
+// a joint).
+ground_turns(t: *Take, r: *Rig, f: int, out: ptr) {
+    count = pose.count(r)
+    p = clips.frame(t, f)
+    w = (out as float[])[0..count * 4]
+    at = 0
+    while at < count {
+        j = pose.order(r, at)
+        up = pose.parent(r, j)
+        q = pose.rotation(p, j)
+        if up >= 0 {
+            w_up = w[up * 4..up * 4 + 4]
+            q = core.quat_mul(core.quat(w_up[0], w_up[1], w_up[2], w_up[3]), q)
+        }
+        w_row = w[j * 4..j * 4 + 4]
+        w_row[0] = q.x
+        w_row[1] = q.y
+        w_row[2] = q.z
+        w_row[3] = q.w
+        at = at + 1
+    }
+}
+
+// How much of what a seam at frame `f` of `m` frames took the body past its
+// natural step frame `i` turns by (or, from the seam's last frame on, turns
+// back by, under 0): a smoothstep from `spread` frames before the frame
+// before it to `spread` after its last.
+seam_share(i: int, f: int, m: int, spread: int) -> float {
+    u = ((i - f + 1 + spread) as float) / ((m + 2 * spread) as float)
+    share = u * u * (3.0 - 2.0 * u)
+    if i >= f + m - 1 { return share - 1.0 }
+    return share
+}
+
+// Joint `j`'s turn in take `t` joined over the seam at frame `f` of `m`
+// frames, `spread` frames either side. The seam's frames before its last are
+// made again, its natural step on from the frame before it. Each frame stays
+// on its own side (q and -q are one turn).
+join_turn(t: *Take, j: int, f: int, m: int, spread: int) {
+    n = clips.frames(t)
+    g = f + m - 1
+    from = pose.rotation(clips.frame(t, f - 1), j)
+    to = pose.rotation(clips.frame(t, g), j)
+    into = turn_log(core.quat_mul(from, core.quat_conjugate(pose.rotation(clips.frame(t, f - 2), j))))
+    on = turn_log(core.quat_mul(pose.rotation(clips.frame(t, g + 1), j), core.quat_conjugate(to)))
+    natural = core.v3_mul(core.v3_add(into, on), 0.5)
+    reached = core.quat_mul(turn_exp(core.v3_mul(natural, m as float)), from)
+    gap = turn_log(core.quat_mul(to, core.quat_conjugate(reached)))
+    i = f - spread
+    if i < 0 { i = 0 }
+    last = g + spread - 1
+    if last > n - 1 { last = n - 1 }
+    while i <= last {
+        p = clips.frame(t, i)
+        q = pose.rotation(p, j)
+        if i >= f && i < g {
+            was = q
+            q = core.quat_mul(turn_exp(core.v3_mul(natural, (i - f + 1) as float)), from)
+            if q.x * was.x + q.y * was.y + q.z * was.z + q.w * was.w < 0.0 { q = core.quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, 0.0 - q.w) }
+        }
+        pose.set_rotation(p, j, core.quat_normalize(core.quat_mul(turn_exp(core.v3_mul(gap, seam_share(i, f, m, spread))), q)))
+        i = i + 1
+    }
+}
+
+// Joint `j`'s place joined as its turn is (join_turn).
+join_place(t: *Take, j: int, f: int, m: int, spread: int) {
+    n = clips.frames(t)
+    g = f + m - 1
+    from = pose.translation(clips.frame(t, f - 1), j)
+    to = pose.translation(clips.frame(t, g), j)
+    into = core.v3_sub(from, pose.translation(clips.frame(t, f - 2), j))
+    on = core.v3_sub(pose.translation(clips.frame(t, g + 1), j), to)
+    natural = core.v3_mul(core.v3_add(into, on), 0.5)
+    gap = core.v3_sub(to, core.v3_add(from, core.v3_mul(natural, m as float)))
+    i = f - spread
+    if i < 0 { i = 0 }
+    last = g + spread - 1
+    if last > n - 1 { last = n - 1 }
+    while i <= last {
+        p = clips.frame(t, i)
+        x = pose.translation(p, j)
+        if i >= f && i < g { x = core.v3_add(from, core.v3_mul(natural, (i - f + 1) as float)) }
+        pose.set_translation(p, j, core.v3_add(x, core.v3_mul(gap, seam_share(i, f, m, spread))))
+        i = i + 1
+    }
+}
+
+// Turn `q` as its angle, radians, along its axis (its shorter way round).
+turn_log(q: Quat) -> Vec3 {
+    v = turn_vector(q)
+    half = core.v3_len(v)
+    if half < 0.000000000001 { return core.v3_mul(v, 2.0) }
+    return core.v3_mul(v, 2.0 * core.atan2_of(half, core.abs_of(q.w)) / half)
+}
+
+// The turn `v` radians about its own way (turn_log undone).
+turn_exp(v: Vec3) -> Quat {
+    angle = core.v3_len(v)
+    if angle < 0.000000000001 { return core.quat_ident() }
+    return core.quat_rotate(angle, core.v3_div(v, angle))
 }
 
 // How far joint `j`'s channel moves from frame `a` of take `t` to frame
@@ -517,9 +914,10 @@ channel_apart(t: *Take, j: int, place: bool, a: int, b: int) -> float {
 }
 
 // One channel of take `t` cleaned: joint `j`'s turn, or, `place`, its
-// place. `step`, `bound` (a float a frame) and `window` (2 HAMPEL_HALF + 1)
-// to work in.
-clean_channel(t: *Take, j: int, place: bool, step: float[], bound: float[], window: float[]) {
+// place; whether it moves at all. `step` (a float a frame) is left with its
+// steps as cleaned, and `s` with those that stay; `bound` (a float a frame)
+// and `window` (2 HAMPEL_HALF + 1) are to work in.
+clean_channel(t: *Take, s: *Steps, j: int, place: bool, step: float[], bound: float[], window: float[]) -> bool {
     n = clips.frames(t)
     moves = false
     f = 1
@@ -528,7 +926,7 @@ clean_channel(t: *Take, j: int, place: bool, step: float[], bound: float[], wind
         if step[f] > 0.0 { moves = true }
         f = f + 1
     }
-    if !moves { return }
+    if !moves { return false }
     // Each step's bound: its window's median and HAMPEL_T scaled median
     // absolute deviations over it. The window slides a step at a time, kept
     // sorted (`window`, its `k` samples): the step leaving it taken out and
@@ -576,16 +974,22 @@ clean_channel(t: *Take, j: int, place: bool, step: float[], bound: float[], wind
                     i = i + 1
                 }
                 bridge(t, j, place, f - 1, back)
+                i = f
+                while i <= back {
+                    step[i] = channel_apart(t, j, place, i - 1, i)
+                    i = i + 1
+                }
                 if place { clean_report(CLEAN_PLACE, j, f, back - f, far) } else { clean_report(CLEAN_TURN, j, f, back - f, far * DEGREES) }
                 f = back + 1
             } else {
-                if place { clean_report(STEP_PLACE, j, f, 1, step[f]) } else { clean_report(STEP_TURN, j, f, 1, step[f] * DEGREES) }
+                if place { step_left(s, STEP_PLACE, j, f, step[f]) } else { step_left(s, STEP_TURN, j, f, step[f] * DEGREES) }
                 f = f + 1
             }
         } else {
             f = f + 1
         }
     }
+    return true
 }
 
 const DEGREES = 57.29577951308232
