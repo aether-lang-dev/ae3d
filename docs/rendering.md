@@ -825,9 +825,10 @@ The reflections take the probes too (#1372). Without them a glossy surface
 reflects the open sky wherever it stands: screen and baked occlusion cannot
 see a roof metres up, so a grandstand's steel underside, a garaged car or a
 shutter shone as pale as the sky. The same probes, weighed the same way,
-are read about the reflection and straight up, and the sky is reflected as
-far as they see it: the larger of the two over the open sky's irradiance
-the same ways. Straight up, a roof's underside; about the reflection, a
+are read about the reflection and straight up (its luminance alone, which
+every texel of a probe carries in its alpha, so it is no reading of its own),
+and the sky is reflected as far as they see it: the larger of the two over
+the open sky's irradiance the same ways. Straight up, a roof's underside; about the reflection, a
 garage's walls; and the floor, which the sky's map has as sky, is never
 over a point, so a surface in the open keeps its sky whole. Frostbite's
 specular occlusion by roughness (Lagarde and de Rousiers, "Moving
