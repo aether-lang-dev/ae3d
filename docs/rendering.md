@@ -1847,10 +1847,23 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves a wet line, takes in what it meets and washes the dirt under it. The
-wind is the camera's own speed against the world's; `set_air` states another.
-The 255 largest are held one by one and stepped on the CPU; the finest are
-laid by the shader from how wet the glass is there.
+leaves beads and a wet line, takes in what it meets and washes the dirt under
+it. The wind is the camera's own speed against the world's; `set_air` states
+another, and `set_gusts` how far it strays, which is what sets off the drops
+that hang on the edge of letting go.
+
+**No drop is laid by a pattern** (#1946). Up to 4096 are held, each where it
+fell, stepped on the CPU and found by the shader in a grid; only what is too
+fine to be told apart is a veil by how wet the glass is there. Each has an
+outline of its own, since glass holds a drop's edge where it first met it.
+
+**What hangs leans.** Weight and wind pull a drop's top over its foot, steep
+ahead and flat behind, and draw it out by as much as they are of what its edge
+can hold. The air is stopped at the glass itself, so a small drop sits in slow
+air and feels the wind late (Hiemenz's flow, whose layer thins with speed): on
+a visor the drops hang straight down at rest, fan out from its middle at 120
+km/h, and at 250 stream to its edges. In a corner they are thrown aside with
+the driver. `drop_lean_x` and `drop_lean_y` read it.
 
 **Each drop shows the scene small and upside down**, by the angle a cap of
 water bends a ray at each point of it, read from the frame made a quarter and a
