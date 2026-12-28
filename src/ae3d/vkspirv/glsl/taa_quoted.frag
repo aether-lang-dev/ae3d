@@ -131,7 +131,7 @@ void main() {
     vec3 sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
     float previous_y = past.x;
     float travel = length((prev_uv - uv) * screen_size);
-    float still = clamp(1.0 - travel, 0.0, 1.0);
+    float still = clamp(1.0 - travel / 4.0, 0.0, 1.0);
     float kept = max(min(texture(history, t12).w - 0.0625, still), 0.0);
     if (kept > 0.0) {
         float beside_was = (ae3d_shaders_taa_shown(texture(history, prev_uv - vec2(px.x, 0.0)).rgb, exposure) + ae3d_shaders_taa_shown(texture(history, prev_uv + vec2(px.x, 0.0)).rgb, exposure)) * 0.5;
@@ -140,14 +140,16 @@ void main() {
             kept = 0.0;
         }
     }
+    float share = 0.5;
     if (kept <= 0.0) {
         past = ae3d_shaders_taa_clip_toward(past, max(low, mean - sigma), min(high, mean + sigma));
+        share = 1.0;
     }
     float blocks = max(max(up_left, up_right), max(down_left, down_right));
     if ((now.x > unlike_high || now.x < unlike_low) && blocks < 2.5) {
         kept = still;
     }
     float rejection = abs(previous_y - past.x) / (sigma.x + 0.04);
-    float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0);
+    float weight = clamp(blend + travel * 0.02 + clamp(rejection * 0.18, 0.0, 0.65), blend, 1.0) * share;
     FragColor = vec4(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(past, now, weight)), exposure), kept);
 }
