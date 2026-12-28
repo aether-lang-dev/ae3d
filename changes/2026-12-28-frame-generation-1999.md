@@ -11,5 +11,7 @@
   `sl.dlss_g.dll` and `nvngx_dlssg.dll` beside DLSS's files and Reflex's. It
   brings low latency with it, wants a presentation that does not wait for the
   display, and is told the interface apart from the scene.
+- The overlay is drawn on however many images the display's queue holds; it
+  left those past the eighth without one.
 - A motion blur whose shutter is a share of the frame is cut by the pictures
   the frame has become.
