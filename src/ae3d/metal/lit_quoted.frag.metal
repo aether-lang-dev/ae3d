@@ -947,7 +947,8 @@ static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_d
     }
     float facing = dot(n, to_light);
     float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
-    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + max(-facing, 0.0) * material.diffuse_transmission.w;
+    float far_wrap = clamp((0.4 - facing) / 1.4, 0.0, 1.0);
+    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + far_wrap * material.diffuse_transmission.w;
     return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
 }
 
