@@ -3598,6 +3598,50 @@ in both cases. The proxy reduces the refit to a 128 by 128 grid driven
 by the same 96 bones. This measures a synthetic grid, and the benefit
 depends on how much of the scene's ray work goes into refits.
 
+### What a texture takes of the device
+
+On Vulkan a scene's texture of 256 by 256 texels or more is held in blocks
+(#1562): BC7, 16 bytes for 4 by 4 texels, a quarter of the four bytes a texel
+it took. A 4096 picture with its levels takes 22 MB in place of 89. The
+device reads blocks as it reads any texture, and fits more of them in its
+cache. UE and Unity hold a game's pictures so by default on a desktop; they
+pack them when the game is made. A program's own picture, or one a player
+brings, has no such step, so here the device packs it as it is taken up
+(`ae3d.blocks`): the picture is sent as it always was, one compute kernel
+makes the levels under it and another packs each, in the upload's own
+commands, and nothing uncompressed is left. The program does not wait for it;
+the device does the work before the first frame that reads the picture, about
+23 ms for 4096 texels a side of pure noise, the worst there is, on an RTX
+4070 Ti, and a quarter of that for each halving of the side.
+
+- **What is packed**: the colours, and the normal, roughness and other maps of
+  a material, a cutout's levels, a streamed texture and a ground's layers. A
+  smaller picture stays whole (it would save 0.26 MB at most), as do HDR
+  pictures, glyphs, masks written at run time, the HUD's pictures and a
+  view's.
+- **What it loses**: of 255, 0.7 on noise, 0.8 on a sky's gradient and 1.0 on
+  stripes of three paints, by the mean square over the texels
+  (`tests/test_blocks.ae`). Three kinds of block are written: one line
+  through the colours for most, two with a shape between them for an edge or
+  lettering, and one for the colours with another for the alpha where a
+  ground layer's height or a leaf's edge goes its own way, which loses most:
+  2.7 and 5.5 on noise in both at once.
+- **Normals and single channels** are BC7 too, where BC5 and BC4 are the usual
+  choice. BC5 takes the same 16 bytes and held the repository's normal maps to
+  55 to 61 dB against BC7's 54 to 57, either under a step of 255; it keeps two
+  channels, so every shader that reads a map would have to know which kind it
+  reads.
+- **To hold every texture whole**: `engine.set_texture_blocks(e, false)`
+  before the run, or `AE3D_BLOCKS=0` for any program.
+  `vulkan.texture_bytes()` is what the scene's textures take.
+- **Where it does not happen**: OpenGL, a device that does not read BC (most
+  phones), one that is the processor (lavapipe), and a texture whose levels
+  are more than the device lets a kernel see at once.
+
+The kernels are Aether `quote`s, made into SPIR-V and native Aether by
+`tools/block_kernels_gen.ae`; run it after changing `src/ae3d/blocks`. Files
+that hold blocks already (KTX2, DDS) are not read.
+
 ### How long a texture is held
 
 A renderer reads a texture the first time a model it draws uses a material
