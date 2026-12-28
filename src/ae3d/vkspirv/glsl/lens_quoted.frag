@@ -91,6 +91,7 @@ void main() {
     vec2 out_ = vec2(0.0, 0.0);
     float radius = 0.0;
     float steep = 0.87;
+    float share = 1.0;
     float top = 0.0;
     float cell = 12288.0 + 4.0 * (min(floor(uv.y * 54.0), 53.0) * 96.0 + min(floor(uv.x * 96.0), 95.0));
     vec4 two = vec4(0.0);
@@ -110,8 +111,8 @@ void main() {
         float from = (one - 1.0) * 3.0;
         vec4 place = ae3d_shaders_pane_drop_word(drops, from);
         vec4 size = ae3d_shaders_pane_drop_word(drops, from + 1.0);
-        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.25 / 65535.0);
-        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.25 / 65535.0);
+        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.5 / 65535.0);
+        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.5 / 65535.0);
         vec2 rel = p - vec2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * pane.x, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
         if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
             continue;
@@ -124,13 +125,18 @@ void main() {
         float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
         float round2 = max(along * along + beside * beside, 0.000001);
         float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
-        float uneven = 1.0 + 0.26 * lobes;
+        float told = floor(way.z * 255.0 + 0.5);
+        bool running = told > 127.5;
+        float stays = running ? (told - 128.0) / 127.0 : 1.0;
+        float uneven = 1.0 + 0.26 * lobes * stays;
         float r2 = round2 * uneven;
-        if (r2 < 1.0 && (1.0 - r2) * broad > top) {
-            top = (1.0 - r2) * broad;
+        if (r2 < 1.0 && (1.0 - r2) * broad * stays > top) {
+            top = (1.0 - r2) * broad * stays;
             out_ = vec2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
             radius = broad;
-            steep = 0.87 + 0.1 * way.z * along;
+            share = stays;
+            float leans = running ? 1.0 : told / 127.0;
+            steep = 0.87 + 0.1 * leans * along;
         }
     }
     vec4 mark = texture(marks, uv);
@@ -151,7 +157,7 @@ void main() {
         vec3 behind = mix(texture(near, seen).rgb, texture(far, seen).rgb, down);
         float facing = sqrt(max(1.0 - lean * lean, 0.0));
         float through = 0.98 * (1.0 - pow(1.0 - facing, 5.0));
-        float cover = 1.0 - smoothstep(max(1.0 - (1.5 * pane.y + dust.w) / radius, 0.0), 1.0, r);
+        float cover = share * (1.0 - smoothstep(max(1.0 - (1.5 * pane.y + dust.w) / radius, 0.0), 1.0, r));
         light = light * (1.0 - cover) + behind * (through * cover);
         kept = kept * (1.0 - cover);
     }

@@ -1865,6 +1865,11 @@ a visor the drops hang straight down at rest, fan out from its middle at 120
 km/h, and at 250 stream to its edges. In a corner they are thrown aside with
 the driver. `drop_lean_x` and `drop_lean_y` read it.
 
+**What runs is a streak.** At 250 km/h a drop crosses a visor at up to two
+metres a second, a third of the glass in one frame at 60 a second. It is drawn
+along all of the way it went since the last frame, as thinly as it was there for
+less of the time, so its streaks join from frame to frame at any frame rate.
+
 **Each drop shows the scene small and upside down**, by the angle a cap of
 water bends a ray at each point of it, read from the frame made a quarter and a
 sixteenth its size so a drop does not sparkle. Its rim is dark where the
