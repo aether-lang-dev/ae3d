@@ -45,8 +45,8 @@ behaviours on the engine, added and removed like any other.
    ([rendering.md](rendering.md#the-camera)).
 2. **`fixed_update`** as many times as the frame's time covers at the fixed
    step (1/60 s by default, `engine.set_fixed_step`). Simulation goes here:
-   the physics world steps, the horde separates and moves, the weather's
-   particles fall. An object another peer simulates -- in a multiplayer
+   the physics world steps, the horde separates and moves, the
+   particles fly. An object another peer simulates -- in a multiplayer
    session, what the host owns seen from a client, or another client's
    player -- is passed by: its scripts' `fixed_update` runs only where the
    object is simulated (`behaviour.object_remote`,
@@ -110,7 +110,7 @@ does and why is [rendering.md](rendering.md).
 ## The job pool
 
 `ae3d.jobs` is one scheduler for everything a frame spreads over the
-cores: the horde's passes, the weather's step, the flow field's steer and
+cores: the horde's passes, the flow field's steer and
 the physics world's stages. The scheduler is aephysics's (Box3D's
 `scheduler.c` in Aether: threads made once, waiting on a semaphore, tasks
 claimed by compare-and-swap, the calling thread helping while it waits),

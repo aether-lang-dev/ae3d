@@ -263,10 +263,10 @@ The feature list in full, with the reasoning behind each. The [README](../README
   scene with one call: `weather_set(w, STORM, 0.8)`, or a sky that clouds
   over and rains nothing (OVERCAST); and it changes while the scene runs
   ([Weather that changes](#weather-that-changes-1933)). The particles are point
-  instances -- a position, a scale, a colour and a phase each, the stream
-  the sand's grains use -- stepped over the job pool in a box that rides ahead of the
-  camera, so a hundred thousand drops cost a fraction of a millisecond
-  wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
+  instances sent to the device once and moved there by the vertex shader
+  ([Drift](#drift-points-that-travel-by-themselves-1961)), in a box that rides
+  ahead of the camera, so a hundred thousand drops cost the processor what
+  one does wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
   a mote carried by the wind, and each is drawn as the line it crosses past
   the camera while the shutter is open
   ([Streaks](#streaks-points-drawn-as-the-lines-they-cross-1905)), so rain
@@ -2026,6 +2026,38 @@ half metre lines drawn before, which followed no camera:
 nearest and the boxes to their numbers, `tests/test_weather.ae` the streak at
 rest and at 42 m/s. OpenGL draws the streaks and the boxes too, but every
 point of them: it has no instance number to choose by.
+
+### Drift: points that travel by themselves (#1961)
+
+Rain, snow, dust, embers off a fire, a shoal, pollen: things alike that fill
+the air and go one way. Moving each on the processor and sending the lot every
+frame is most of what a rain costs there, and nobody follows one drop. A
+point-instanced model with a drift is sent once, and its vertex shader works
+out where each point is:
+
+```aether
+// Once: each point where it begins, a share of the box each way, 0 to 1.
+core.model_set_instance_positions(m, shares, 100000)
+
+// Each frame: the box round the eye and how far everything has gone.
+gone = core.v3_add(gone, core.v3_mul(velocity, delta))
+core.model_set_drift(m, core.v3_sub(eye, half), size, gone, 0.0, clock)
+core.model_set_instances_shown(m, count)
+```
+
+A point that leaves the box comes in at the other side, and one that went
+through it from top to bottom comes in at a place of its own, so a column of
+drops is not seen to fall twice. The box may ride with the eye: the points
+stand in the world, and the box only says which of them there are. `gone` is
+the way summed step by step, not a velocity by the clock, so a wind that turns
+or a rain that hardens moves a point by no more than the step it blows. With a
+`sway` above 0 each also sways to the sides in its own time, as a flake does.
+
+`model_set_instances_shown` draws the first so many of the stream and leaves it
+as it is, so a rain that gathers sends nothing either. The bounds are the
+box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
+shader's own sum on the processor, for a program that asks; `model_clear_drift`
+leaves the points where the stream says.
 
 ### Text in the world
 
