@@ -1,0 +1,788 @@
+// ae3d.blocks -- pictures held in blocks of 4 by 4 texels, 16 bytes each, a
+// quarter of their RGBA bytes: BC7, which a desktop's graphics device reads
+// as it reads any texture (#1562). UE and Unity hold a game's pictures so;
+// they compress them when the game is made, where a picture of a program's
+// own, or one a player brings, has no such step. Here a picture is packed as
+// it is taken up, by the device, in kernels (ae3d.gpu): `halve` makes a level
+// of its mip chain and `pack` writes a level's blocks. ae3d.vktexture runs
+// them; ae3d.blockkernels_native is the same two compiled for the processor.
+//
+// Of BC7's eight kinds of block three are written:
+//
+//   - mode 6, one line through the block's colours, alpha with them: ends of
+//     7 bits a channel and one shared below them, 16 steps along it;
+//   - mode 1, two lines, the texels shared out between them by one of 64
+//     shapes: ends of 6 bits and one shared, 8 steps. For an opaque block
+//     that one line misses: an edge between two paints, lettering;
+//   - mode 5, a line for the colours and one for the alpha, 4 steps each.
+//     For a block whose alpha goes its own way: a ground layer's height, a
+//     leaf's edge.
+//
+// A line is the main axis of the texels' colours (the first eigenvector of
+// their covariance), its ends moved twice to the least squares fit of the
+// steps the texels took (S. Brown, "DXT Compression Techniques", 2006). The
+// shape is the one whose two parts' main axes leave the least over. The
+// format is in Khronos' Data Format Specification 1.3, under BPTC.
+//
+// A texel is an int, red in its low byte, as RGBA bytes are in memory. A
+// block is four ints. `unpack` reads a block back, for the tests.
+
+import ae3d.gpu
+import ae3d.gpu (GpuShader, kernel)
+import ae3d.shaderlib (vec2, vec3, vec4, Ints, ints_at_i, ints_set, float_of, int_of, floor, floor_v3, clamp, clamp_int, clamp_v3, min, max,
+    max_int, min_int, xyz, dot, abs, pow)
+import std.quote
+
+exports (halve, pack, shapes_fill, SHAPES, unpack, across, blocks_in, texels_in, levels_of, BLOCK_BYTES, Line)
+
+const BLOCK_BYTES = 16
+
+// --- sizes ------------------------------------------------------------------------------------------------------
+
+// Blocks along a side of `texels`.
+across(texels: int) -> int { return (texels + 3) / 4 }
+
+// The levels of a whole mip chain.
+levels_of(width: int, height: int) -> int {
+    n = 1
+    w = width
+    h = height
+    while w > 1 || h > 1 {
+        w = max_int(w / 2, 1)
+        h = max_int(h / 2, 1)
+        n = n + 1
+    }
+    return n
+}
+
+// The texels, and the blocks, of a chain's first `levels`.
+texels_in(width: int, height: int, levels: int) -> int {
+    n = 0
+    w = width
+    h = height
+    for _k in 0..levels {
+        n = n + w * h
+        w = max_int(w / 2, 1)
+        h = max_int(h / 2, 1)
+    }
+    return n
+}
+
+blocks_in(width: int, height: int, levels: int) -> int {
+    n = 0
+    w = width
+    h = height
+    for _k in 0..levels {
+        n = n + across(w) * across(h)
+        w = max_int(w / 2, 1)
+        h = max_int(h / 2, 1)
+    }
+    return n
+}
+
+// --- the shapes ---------------------------------------------------------------------------------------------------
+
+const SHAPES = 64
+
+// Mode 1's shapes, a bit a texel, set where it is the second line's, and in
+// the bits above them the texel of the second part whose step is written a
+// bit short (the first part's is texel 0): the format's tables.
+const SHAPE_TEXELS: int[] = [
+    0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80, 0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
+    0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE, 0x088C, 0x3110, 0x6666, 0x366C, 0x17E8, 0x0FF0, 0x718E, 0x399C,
+    0xAAAA, 0xF0F0, 0x5A5A, 0x33CC, 0x3C3C, 0x55AA, 0x9696, 0xA55A, 0x73CE, 0x13C8, 0x324C, 0x3BDC, 0x6996, 0xC33C, 0x9966, 0x0660,
+    0x0272, 0x04E4, 0x4E40, 0x2720, 0xC936, 0x936C, 0x39C6, 0x639C, 0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE22
+]
+const SHAPE_ANCHORS: int[] = [
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
+    15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6,
+    6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15
+]
+
+// The shapes as `pack` reads them, into SHAPES ints.
+shapes_fill(out: Ints) {
+    for s in 0..SHAPES {
+        ints_set(out, s, SHAPE_TEXELS[s] | (SHAPE_ANCHORS[s] << 16))
+    }
+}
+
+// --- a texel ------------------------------------------------------------------------------------------------------
+
+@quotable
+texel_at(texels: Ints, at: int) -> vec4 {
+    v = ints_at_i(texels, at)
+    return vec4(vec3(float_of(v & 255), float_of((v >> 8) & 255), float_of((v >> 16) & 255)), float_of((v >> 24) & 255))
+}
+
+// Texel `k` of the block at (bx, by) of a level: its edge's own past the edge.
+@quotable
+block_texel(texels: Ints, from: int, width: int, height: int, bx: int, by: int, k: int) -> vec4 {
+    x = min_int(bx * 4 + (k & 3), width - 1)
+    y = min_int(by * 4 + (k >> 2), height - 1)
+    return texel_at(texels, from + y * width + x)
+}
+
+// Set in a shape of a line that takes the colours alone, or the alpha alone.
+const COLOURS = 65536
+const ALPHA = 131072
+
+// Texel `k` as a line of `shape` sees it.
+@quotable
+part_texel(texels: Ints, from: int, width: int, height: int, bx: int, by: int, shape: int, k: int) -> vec4 {
+    c = block_texel(texels, from, width, height, bx, by, k)
+    if (shape & 65536) != 0 {
+        return vec4(xyz(c), 0.0)
+    }
+    if (shape & 131072) != 0 {
+        return vec4(vec3(0.0, 0.0, 0.0), c.w)
+    }
+    return c
+}
+
+@quotable
+light_of(c: float) -> float {
+    if c <= 0.04045 {
+        return c / 12.92
+    }
+    return pow((c + 0.055) / 1.055, 2.4)
+}
+
+@quotable
+colour_of(l: float) -> float {
+    if l <= 0.0031308 {
+        return l * 12.92
+    }
+    return 1.055 * pow(l, 1.0 / 2.4) - 0.055
+}
+
+// A texel as light where its colours are sRGB, 0 to 1.
+@quotable
+lit_texel(texels: Ints, at: int, srgb: int) -> vec4 {
+    t = texel_at(texels, at) / 255.0
+    if srgb == 0 {
+        return t
+    }
+    return vec4(vec3(light_of(t.x), light_of(t.y), light_of(t.z)), t.w)
+}
+
+// --- a level of the chain ---------------------------------------------------------------------------------------------
+
+// Texel `i` of the level of `to_width` by `to_height` at `to`, from the one
+// of `width` by `height` at `from`: read between the four around its middle,
+// as light where the bytes are sRGB, as a blit of the device's reads it.
+halve(texels: Ints, from: int, width: int, height: int, to: int, to_width: int, to_height: int, srgb: int) -> *GpuShader {
+    s = kernel("blocks_halve") quote | i: int | {
+        x = i % to_width
+        y = i / to_width
+        u = (float_of(x) + 0.5) * float_of(width) / float_of(to_width) - 0.5
+        v = (float_of(y) + 0.5) * float_of(height) / float_of(to_height) - 0.5
+        x0 = clamp_int(int_of(floor(u)), 0, width - 1)
+        y0 = clamp_int(int_of(floor(v)), 0, height - 1)
+        x1 = min_int(x0 + 1, width - 1)
+        y1 = min_int(y0 + 1, height - 1)
+        fx = clamp(u - float_of(x0), 0.0, 1.0)
+        fy = clamp(v - float_of(y0), 0.0, 1.0)
+        a = lit_texel(texels, from + y0 * width + x0, srgb) * (1.0 - fx) + lit_texel(texels, from + y0 * width + x1, srgb) * fx
+        b = lit_texel(texels, from + y1 * width + x0, srgb) * (1.0 - fx) + lit_texel(texels, from + y1 * width + x1, srgb) * fx
+        c = a * (1.0 - fy) + b * fy
+        r = c.x
+        g = c.y
+        d = c.z
+        if srgb != 0 {
+            r = colour_of(c.x)
+            g = colour_of(c.y)
+            d = colour_of(c.z)
+        }
+        ints_set(texels, to + i, int_of(floor(r * 255.0 + 0.5)) | (int_of(floor(g * 255.0 + 0.5)) << 8) |
+                                 (int_of(floor(d * 255.0 + 0.5)) << 16) | (int_of(floor(c.w * 255.0 + 0.5)) << 24))
+    }
+    // Its functions read the buffers where they use them.
+    gpu.read_in_place(s)
+    return s
+}
+
+// --- a line through a block's colours -----------------------------------------------------------------------------------
+
+// A line's two ends, 0 to 255.
+struct Line {
+    e0: vec4
+    e1: vec4
+}
+
+// The main axis of the texels of `side` of `shape` (every texel's side is 0
+// in shape 0) through their mean, as far as they reach along it.
+@quotable
+axis_line(texels: Ints, from: int, width: int, height: int, bx: int, by: int, shape: int, side: int) -> Line {
+    mean = vec4(vec3(0.0, 0.0, 0.0), 0.0)
+    n = 0.0
+    k = 0
+    while k < 16 {
+        if ((shape >> k) & 1) == side {
+            mean = mean + part_texel(texels, from, width, height, bx, by, shape, k)
+            n = n + 1.0
+        }
+        k = k + 1
+    }
+    mean = mean / max(n, 1.0)
+    c0 = vec4(vec3(0.0, 0.0, 0.0), 0.0)
+    c1 = c0
+    c2 = c0
+    c3 = c0
+    k = 0
+    while k < 16 {
+        if ((shape >> k) & 1) == side {
+            d = part_texel(texels, from, width, height, bx, by, shape, k) - mean
+            c0 = c0 + d * d.x
+            c1 = c1 + d * d.y
+            c2 = c2 + d * d.z
+            c3 = c3 + d * d.w
+        }
+        k = k + 1
+    }
+    // The power method, from the channel that spreads most.
+    axis = c0
+    most = c0.x
+    if c1.y > most {
+        axis = c1
+        most = c1.y
+    }
+    if c2.z > most {
+        axis = c2
+        most = c2.z
+    }
+    if c3.w > most {
+        axis = c3
+        most = c3.w
+    }
+    if most <= 0.0 {
+        return Line { e0: mean, e1: mean }
+    }
+    k = 0
+    while k < 6 {
+        axis = axis / max(max(abs(axis.x), abs(axis.y)), max(max(abs(axis.z), abs(axis.w)), 0.000001))
+        axis = c0 * axis.x + c1 * axis.y + c2 * axis.z + c3 * axis.w
+        k = k + 1
+    }
+    axis = axis / max(max(abs(axis.x), abs(axis.y)), max(max(abs(axis.z), abs(axis.w)), 0.000001))
+    along = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z + axis.w * axis.w
+    low = 0.0
+    high = 0.0
+    k = 0
+    while k < 16 {
+        if ((shape >> k) & 1) == side {
+            d = part_texel(texels, from, width, height, bx, by, shape, k) - mean
+            t = (d.x * axis.x + d.y * axis.y + d.z * axis.z + d.w * axis.w) / along
+            low = min(low, t)
+            high = max(high, t)
+        }
+        k = k + 1
+    }
+    return Line { e0: mean + axis * low, e1: mean + axis * high }
+}
+
+@quotable
+dot4(a: vec4, b: vec4) -> float { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+// How far along a line, in its steps, texel `c` is nearest.
+@quotable
+step_on(line: Line, c: vec4, steps: int) -> int {
+    d = line.e1 - line.e0
+    square = dot4(d, d)
+    if square <= 0.0 {
+        return 0
+    }
+    return clamp_int(int_of(floor(dot4(c - line.e0, d) / square * float_of(steps) + 0.5)), 0, steps)
+}
+
+// The share of the second end at a step: the format's sixty-fourths.
+@quotable
+share_at(index: int, steps: int) -> float { return float_of((index * 64 + steps / 2) / steps) / 64.0 }
+
+// The square of what the texels lose on a line.
+@quotable
+line_error(texels: Ints, from: int, width: int, height: int, bx: int, by: int, shape: int, side: int, line: Line, steps: int) -> float {
+    lost = 0.0
+    k = 0
+    while k < 16 {
+        if ((shape >> k) & 1) == side {
+            c = part_texel(texels, from, width, height, bx, by, shape, k)
+            t = share_at(step_on(line, c, steps), steps)
+            d = line.e0 * (1.0 - t) + line.e1 * t - c
+            lost = lost + dot4(d, d)
+        }
+        k = k + 1
+    }
+    return lost
+}
+
+// The ends that lose least for the steps the texels take on `line`.
+@quotable
+refit(texels: Ints, from: int, width: int, height: int, bx: int, by: int, shape: int, side: int, line: Line, steps: int) -> Line {
+    aa = 0.0
+    ab = 0.0
+    bb = 0.0
+    sum0 = vec4(vec3(0.0, 0.0, 0.0), 0.0)
+    sum1 = sum0
+    k = 0
+    while k < 16 {
+        if ((shape >> k) & 1) == side {
+            c = part_texel(texels, from, width, height, bx, by, shape, k)
+            t = share_at(step_on(line, c, steps), steps)
+            aa = aa + (1.0 - t) * (1.0 - t)
+            ab = ab + t * (1.0 - t)
+            bb = bb + t * t
+            sum0 = sum0 + c * (1.0 - t)
+            sum1 = sum1 + c * t
+        }
+        k = k + 1
+    }
+    whole = aa * bb - ab * ab
+    if whole < 0.0001 {
+        return line
+    }
+    return Line { e0: (sum0 * bb - sum1 * ab) / whole, e1: (sum1 * aa - sum0 * ab) / whole }
+}
+
+// --- the ends as the modes hold them, back at 0 to 255 -------------------------------------------------------------------
+
+// One of 7 bits a channel over a bit they share, `low`.
+@quotable
+held7(e: vec4, low: float) -> vec4 {
+    c = floor_v3(clamp_v3((xyz(e) - vec3(low, low, low)) * 0.5 + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(127.0, 127.0, 127.0)))
+    a = floor(clamp((e.w - low) * 0.5 + 0.5, 0.0, 127.0))
+    return vec4(c * 2.0 + vec3(low, low, low), a * 2.0 + low)
+}
+
+// Mode 6's: the shared bit that is nearer, and set where the block is
+// opaque, whose alpha is then whole.
+@quotable
+end6(e: vec4, opaque: int) -> vec4 {
+    odd = held7(e, 1.0)
+    if opaque != 0 {
+        return vec4(xyz(odd), 255.0)
+    }
+    even = held7(e, 0.0)
+    if dot4(even - e, even - e) < dot4(odd - e, odd - e) {
+        return even
+    }
+    return odd
+}
+
+// One of 6 bits a channel over a shared bit: 7 in all, and their first
+// again below them to make 8.
+@quotable
+held6(e: vec4, low: float) -> vec4 {
+    c = floor_v3(clamp_v3((xyz(e) * (127.0 / 255.0) - vec3(low, low, low)) * 0.5 + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(63.0, 63.0, 63.0)))
+    held = c * 2.0 + vec3(low, low, low)
+    return vec4(held * 2.0 + floor_v3(held * (1.0 / 64.0)), 255.0)
+}
+
+// Mode 1's two ends, which share the one bit.
+@quotable
+ends1(line: Line) -> Line {
+    a0 = held6(line.e0, 0.0)
+    a1 = held6(line.e1, 0.0)
+    b0 = held6(line.e0, 1.0)
+    b1 = held6(line.e1, 1.0)
+    a = dot(xyz(a0 - line.e0), xyz(a0 - line.e0)) + dot(xyz(a1 - line.e1), xyz(a1 - line.e1))
+    b = dot(xyz(b0 - line.e0), xyz(b0 - line.e0)) + dot(xyz(b1 - line.e1), xyz(b1 - line.e1))
+    if a < b {
+        return Line { e0: a0, e1: a1 }
+    }
+    return Line { e0: b0, e1: b1 }
+}
+
+// Mode 5's: 7 bits a colour, their first again below them, and 8 of alpha.
+@quotable
+end5(e: vec4) -> vec4 {
+    c = floor_v3(clamp_v3(xyz(e) * (127.0 / 255.0) + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(127.0, 127.0, 127.0)))
+    return vec4(c * 2.0 + floor_v3(c * (1.0 / 64.0)), floor(clamp(e.w + 0.5, 0.0, 255.0)))
+}
+
+// The best of three lines as `mode` holds them: the axis, then twice the
+// refit of the last.
+@quotable
+fitted(texels: Ints, from: int, width: int, height: int, bx: int, by: int, shape: int, side: int, mode: int, opaque: int, steps: int) -> Line {
+    loose = axis_line(texels, from, width, height, bx, by, shape, side)
+    best = loose
+    least = 1000000000.0
+    round = 0
+    while round < 3 {
+        held = loose
+        if mode == 6 {
+            held = Line { e0: end6(loose.e0, opaque), e1: end6(loose.e1, opaque) }
+        } else if mode == 5 {
+            held = Line { e0: end5(loose.e0), e1: end5(loose.e1) }
+        } else {
+            held = ends1(loose)
+        }
+        lost = line_error(texels, from, width, height, bx, by, shape, side, held, steps)
+        if lost < least {
+            least = lost
+            best = held
+        }
+        loose = refit(texels, from, width, height, bx, by, shape, side, held, steps)
+        round = round + 1
+    }
+    return best
+}
+
+// --- mode 1's shape ---------------------------------------------------------------------------------------------------
+
+// What the main axis leaves over of colours of `n` texels, by their sum, the
+// sums of their squares and of their products (xy, xz, yz).
+@quotable
+left_over(n: float, sum: vec3, squares: vec3, products: vec3) -> float {
+    if n < 1.5 {
+        return 0.0
+    }
+    m = sum / n
+    d = squares - sum * m
+    o = products - vec3(sum.x * m.y, sum.x * m.z, sum.y * m.z)
+    all = d.x + d.y + d.z
+    if all <= 0.0 {
+        return 0.0
+    }
+    a = vec3(d.x, o.x, o.y)
+    if d.y > d.x && d.y >= d.z {
+        a = vec3(o.x, d.y, o.z)
+    }
+    if d.z > d.x && d.z > d.y {
+        a = vec3(o.y, o.z, d.z)
+    }
+    k = 0
+    while k < 3 {
+        a = a / max(max(abs(a.x), abs(a.y)), max(abs(a.z), 0.000001))
+        a = vec3(d.x * a.x + o.x * a.y + o.y * a.z, o.x * a.x + d.y * a.y + o.z * a.z, o.y * a.x + o.z * a.y + d.z * a.z)
+        k = k + 1
+    }
+    c = vec3(d.x * a.x + o.x * a.y + o.y * a.z, o.x * a.x + d.y * a.y + o.z * a.z, o.y * a.x + o.z * a.y + d.z * a.z)
+    return max(all - dot(a, c) / max(dot(a, a), 0.000001), 0.0)
+}
+
+// The shape whose two parts' axes leave the least.
+@quotable
+shape_for(texels: Ints, shapes: Ints, from: int, width: int, height: int, bx: int, by: int) -> int {
+    middle = xyz(block_texel(texels, from, width, height, bx, by, 5))
+    sum = vec3(0.0, 0.0, 0.0)
+    squares = sum
+    products = sum
+    k = 0
+    while k < 16 {
+        c = xyz(block_texel(texels, from, width, height, bx, by, k)) - middle
+        sum = sum + c
+        squares = squares + c * c
+        products = products + vec3(c.x * c.y, c.x * c.z, c.y * c.z)
+        k = k + 1
+    }
+    best = 0
+    least = 1000000000.0
+    s = 0
+    while s < 64 {
+        shape = ints_at_i(shapes, s)
+        n1 = 0.0
+        sum1 = vec3(0.0, 0.0, 0.0)
+        squares1 = sum1
+        products1 = sum1
+        k = 0
+        while k < 16 {
+            if ((shape >> k) & 1) == 1 {
+                c = xyz(block_texel(texels, from, width, height, bx, by, k)) - middle
+                n1 = n1 + 1.0
+                sum1 = sum1 + c
+                squares1 = squares1 + c * c
+                products1 = products1 + vec3(c.x * c.y, c.x * c.z, c.y * c.z)
+            }
+            k = k + 1
+        }
+        lost = left_over(n1, sum1, squares1, products1) + left_over(16.0 - n1, sum - sum1, squares - squares1, products - products1)
+        if lost < least {
+            least = lost
+            best = s
+        }
+        s = s + 1
+    }
+    return best
+}
+
+// --- a level's blocks ---------------------------------------------------------------------------------------------------
+
+// Where one line leaves a block's channels within this of what they were on
+// average, two are not tried: a step of an eight bit channel.
+const FINE_STEP = 1.0
+
+// Block `i` of the level of `width` by `height` at `from` of the texels,
+// packed into the blocks from block `to`.
+pack(texels: Ints, shapes: Ints, blocks: Ints, from: int, width: int, height: int, to: int) -> *GpuShader {
+    fine = FINE_STEP * FINE_STEP * 48.0
+    finer = FINE_STEP * FINE_STEP * 64.0          // of the alpha's too
+    colours = COLOURS
+    alpha = ALPHA
+    made = kernel("blocks_pack") quote | i: int | {
+        wide = (width + 3) / 4
+        bx = i % wide
+        by = i / wide
+        opaque = 1
+        k = 0
+        while k < 16 {
+            c = block_texel(texels, from, width, height, bx, by, k)
+            if c.w < 255.0 {
+                opaque = 0
+            }
+            k = k + 1
+        }
+        one = fitted(texels, from, width, height, bx, by, 0, 0, 6, opaque, 15)
+        lost = line_error(texels, from, width, height, bx, by, 0, 0, one, 15)
+        w0 = 0
+        w1 = 0
+        w2 = 0
+        w3 = 0
+        two = false
+        if opaque != 0 && lost > fine {
+            s = shape_for(texels, shapes, from, width, height, bx, by)
+            entry = ints_at_i(shapes, s)
+            shape = entry & 65535
+            anchor = entry >> 16
+            a = fitted(texels, from, width, height, bx, by, shape, 0, 1, 1, 7)
+            b = fitted(texels, from, width, height, bx, by, shape, 1, 1, 1, 7)
+            parted = line_error(texels, from, width, height, bx, by, shape, 0, a, 7) +
+                     line_error(texels, from, width, height, bx, by, shape, 1, b, 7)
+            if parted < lost {
+                two = true
+                // The first texel's step of each part is written without its
+                // top bit, so a part whose is set is turned end for end.
+                turn_a = step_on(a, block_texel(texels, from, width, height, bx, by, 0), 7) > 3
+                turn_b = step_on(b, block_texel(texels, from, width, height, bx, by, anchor), 7) > 3
+                a0 = a.e0
+                a1 = a.e1
+                if turn_a {
+                    a0 = a.e1
+                    a1 = a.e0
+                }
+                b0 = b.e0
+                b1 = b.e1
+                if turn_b {
+                    b0 = b.e1
+                    b1 = b.e0
+                }
+                w0 = 2 | (s << 2) | ((int_of(a0.x) >> 2) << 8) | ((int_of(a1.x) >> 2) << 14) | ((int_of(b0.x) >> 2) << 20) |
+                     ((int_of(b1.x) >> 2) << 26)
+                blue = int_of(a1.z) >> 2
+                w1 = (int_of(a0.y) >> 2) | ((int_of(a1.y) >> 2) << 6) | ((int_of(b0.y) >> 2) << 12) | ((int_of(b1.y) >> 2) << 18) |
+                     ((int_of(a0.z) >> 2) << 24) | ((blue & 3) << 30)
+                w2 = (blue >> 2) | ((int_of(b0.z) >> 2) << 4) | ((int_of(b1.z) >> 2) << 10) | (((int_of(a0.x) >> 1) & 1) << 16) |
+                     (((int_of(b0.x) >> 1) & 1) << 17)
+                at = 18
+                k = 0
+                while k < 16 {
+                    c = block_texel(texels, from, width, height, bx, by, k)
+                    index = 0
+                    if ((shape >> k) & 1) == 0 {
+                        index = step_on(a, c, 7)
+                        if turn_a {
+                            index = 7 - index
+                        }
+                    } else {
+                        index = step_on(b, c, 7)
+                        if turn_b {
+                            index = 7 - index
+                        }
+                    }
+                    if at < 32 {
+                        w2 = w2 | (index << at)
+                        if at > 29 {
+                            w3 = w3 | (index >> (32 - at))
+                        }
+                    } else {
+                        w3 = w3 | (index << (at - 32))
+                    }
+                    at = at + 3
+                    if k == 0 || k == anchor {
+                        at = at - 1
+                    }
+                    k = k + 1
+                }
+            }
+        }
+        if opaque == 0 && lost > finer {
+            a = fitted(texels, from, width, height, bx, by, colours, 0, 5, 0, 3)
+            b = fitted(texels, from, width, height, bx, by, alpha, 0, 5, 0, 3)
+            parted = line_error(texels, from, width, height, bx, by, colours, 0, a, 3) +
+                     line_error(texels, from, width, height, bx, by, alpha, 0, b, 3)
+            if parted < lost {
+                two = true
+                c = block_texel(texels, from, width, height, bx, by, 0)
+                turn_a = step_on(a, vec4(xyz(c), 0.0), 3) > 1
+                turn_b = step_on(b, vec4(vec3(0.0, 0.0, 0.0), c.w), 3) > 1
+                a0 = a.e0
+                a1 = a.e1
+                if turn_a {
+                    a0 = a.e1
+                    a1 = a.e0
+                }
+                b0 = int_of(b.e0.w)
+                b1 = int_of(b.e1.w)
+                if turn_b {
+                    b0 = int_of(b.e1.w)
+                    b1 = int_of(b.e0.w)
+                }
+                green = int_of(a1.y) >> 1
+                w0 = 32 | ((int_of(a0.x) >> 1) << 8) | ((int_of(a1.x) >> 1) << 15) | ((int_of(a0.y) >> 1) << 22) | ((green & 7) << 29)
+                w1 = (green >> 3) | ((int_of(a0.z) >> 1) << 4) | ((int_of(a1.z) >> 1) << 11) | (b0 << 18) | ((b1 & 63) << 26)
+                w2 = b1 >> 6
+                w3 = 0
+                k = 0
+                while k < 16 {
+                    c = block_texel(texels, from, width, height, bx, by, k)
+                    index = step_on(a, vec4(xyz(c), 0.0), 3)
+                    if turn_a {
+                        index = 3 - index
+                    }
+                    other = step_on(b, vec4(vec3(0.0, 0.0, 0.0), c.w), 3)
+                    if turn_b {
+                        other = 3 - other
+                    }
+                    if k == 0 {
+                        w2 = w2 | (index << 2)
+                        w3 = w3 | (other << 1)
+                    } else {
+                        w2 = w2 | (index << (k * 2 + 1))
+                        w3 = w3 | (other << (k * 2))
+                    }
+                    if k == 15 {
+                        w3 = w3 | (index >> 1)
+                    }
+                    k = k + 1
+                }
+            }
+        }
+        if !two {
+            turned = step_on(one, block_texel(texels, from, width, height, bx, by, 0), 15) > 7
+            e0 = one.e0
+            e1 = one.e1
+            if turned {
+                e0 = one.e1
+                e1 = one.e0
+            }
+            green = int_of(e1.y) >> 1
+            w0 = 64 | ((int_of(e0.x) >> 1) << 7) | ((int_of(e1.x) >> 1) << 14) | ((int_of(e0.y) >> 1) << 21) | ((green & 15) << 28)
+            w1 = (green >> 4) | ((int_of(e0.z) >> 1) << 3) | ((int_of(e1.z) >> 1) << 10) | ((int_of(e0.w) >> 1) << 17) |
+                 ((int_of(e1.w) >> 1) << 24) | ((int_of(e0.x) & 1) << 31)
+            w2 = int_of(e1.x) & 1
+            k = 0
+            while k < 16 {
+                index = step_on(one, block_texel(texels, from, width, height, bx, by, k), 15)
+                if turned {
+                    index = 15 - index
+                }
+                if k == 0 {
+                    w2 = w2 | (index << 1)
+                } else if k < 8 {
+                    w2 = w2 | (index << (k * 4))
+                } else {
+                    w3 = w3 | (index << ((k - 8) * 4))
+                }
+                k = k + 1
+            }
+        }
+        at_word = (to + i) * 4
+        ints_set(blocks, at_word, w0)
+        ints_set(blocks, at_word + 1, w1)
+        ints_set(blocks, at_word + 2, w2)
+        ints_set(blocks, at_word + 3, w3)
+    }
+    gpu.read_in_place(made)
+    return made
+}
+
+// --- a block read back --------------------------------------------------------------------------------------------------
+
+// `count` bits from bit `at` of a block's four ints.
+fn bits(words: int[], at: int, count: int) -> int {
+    v = 0
+    for k in 0..count {
+        w = (at + k) / 32
+        v = v | (((words[w] >> ((at + k) % 32)) & 1) << k)
+    }
+    return v
+}
+
+// Block `block` of `blocks` as 16 RGBA texels of ints into `out`. False for
+// a mode `pack` does not write.
+unpack(blocks: Ints, block: int, out: Ints) -> bool {
+    words = [0, 0, 0, 0]
+    for k in 0..4 {
+        words[k] = ints_at_i(blocks, block * 4 + k)
+    }
+    if bits(words, 0, 7) == 64 {
+        ends = [0, 0, 0, 0, 0, 0, 0, 0]
+        for c in 0..4 {
+            ends[c] = bits(words, 7 + c * 14, 7) * 2 + bits(words, 63, 1)
+            ends[4 + c] = bits(words, 14 + c * 14, 7) * 2 + bits(words, 64, 1)
+        }
+        at = 65
+        for k in 0..16 {
+            n = 4
+            if k == 0 { n = 3 }
+            t = (bits(words, at, n) * 64 + 7) / 15
+            at = at + n
+            v = 0
+            for c in 0..4 {
+                v = v | (((ends[c] * (64 - t) + ends[4 + c] * t + 32) >> 6) << (c * 8))
+            }
+            ints_set(out, k, v)
+        }
+        return true
+    }
+    if bits(words, 0, 6) == 32 && bits(words, 6, 2) == 0 {
+        ends = [0, 0, 0, 0, 0, 0, 0, 0]
+        for e in 0..2 {
+            for c in 0..3 {
+                v = bits(words, 8 + c * 14 + e * 7, 7)
+                ends[e * 4 + c] = v * 2 + v / 64
+            }
+            ends[e * 4 + 3] = bits(words, 50 + e * 8, 8)
+        }
+        at = 66
+        to = 97
+        for k in 0..16 {
+            n = 2
+            if k == 0 { n = 1 }
+            t = (bits(words, at, n) * 64 + 1) / 3
+            u = (bits(words, to, n) * 64 + 1) / 3
+            at = at + n
+            to = to + n
+            v = ((ends[3] * (64 - u) + ends[7] * u + 32) >> 6) << 24
+            for c in 0..3 {
+                v = v | (((ends[c] * (64 - t) + ends[4 + c] * t + 32) >> 6) << (c * 8))
+            }
+            ints_set(out, k, v)
+        }
+        return true
+    }
+    if bits(words, 0, 2) != 2 { return false }
+    s = bits(words, 2, 6)
+    ends = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]       // part 0's first, second, part 1's: red, green, blue each
+    for e in 0..4 {
+        low = bits(words, 80 + e / 2, 1)
+        for c in 0..3 {
+            v = bits(words, 8 + c * 24 + e * 6, 6) * 2 + low
+            ends[e * 3 + c] = v * 2 + v / 64
+        }
+    }
+    at = 82
+    for k in 0..16 {
+        n = 3
+        if k == 0 || k == SHAPE_ANCHORS[s] { n = 2 }
+        t = (bits(words, at, n) * 64 + 3) / 7
+        at = at + n
+        part = (SHAPE_TEXELS[s] >> k) & 1
+        v = 255 << 24
+        for c in 0..3 {
+            v = v | (((ends[part * 6 + c] * (64 - t) + ends[part * 6 + 3 + c] * t + 32) >> 6) << (c * 8))
+        }
+        ints_set(out, k, v)
+    }
+    return true
+}
