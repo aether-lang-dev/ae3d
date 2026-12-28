@@ -51,6 +51,7 @@ exports (
     screen_ensure, screen_texture, screen_framebuffer, screen_release,
     OVER_BEND, OVER_LENS, OVER_NEAR, OVER_FAR, over_ensure, over_texture, over_framebuffer, over_width, over_height,
     dlss_output, dlss_output_create, dlss_output_destroy, dlss_output_fresh, set_dlss_output_fresh,
+    GUIDES, GUIDE_DIFFUSE, GUIDE_MIRROR, GUIDE_FACING, GUIDE_REACH, guides_ensure, guides_release, guide_texture, guide_format, guided_pass, guided_framebuffer,
     lod_bias_for_scale,
     VIEW_CELLS, view_save, view_load, view_reset, view_make, view_unmake, view_texture_handle, view_read
 )
@@ -252,6 +253,13 @@ var g_over_framebuffers: ptr = null    // VkFramebuffer[4]
 // layout between frames (undefined until the first).
 var g_dlss_output = 0
 var g_dlss_output_fresh = false
+
+// A denoiser's guides (guides_ensure): their textures, the scene's
+// framebuffer with them, and the four scene passes that write them, which
+// are the device's and not a view's.
+var g_guide_textures: ptr = null       // int[GUIDES]
+var g_guided_framebuffer: ptr = null
+var g_guided_passes: ptr = null        // VkRenderPass[4]
 
 var g_cell: ptr = null
 
@@ -812,14 +820,17 @@ made_pass(attachments: @keep ptr, count: int, subpass: @keep ptr, dependencies: 
 // half, which keeps its colour and depth and ends with the depth readable
 // by a shader; 2 the rest, which loads both and finishes the scene. Every
 // one ends with the colour readable: the scene is never the frame, the
-// post chain's composite is.
-scene_render_pass(part: int) -> ptr {
-    multisampled = g_samples != vk.SAMPLE_COUNT_1_BIT
+// post chain's composite is. `guided`: the same with a denoiser's guides
+// written beside the colour and the vectors (guides_ensure), which are one
+// sample a pixel.
+scene_render_pass(part: int, guided: bool = false) -> ptr {
+    multisampled = g_samples != vk.SAMPLE_COUNT_1_BIT && !guided
     read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
     attached = vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
     count = 3
     if multisampled { count = 4 }
-    a = calloc(4, sizeof(VkAttachmentDescription))
+    if guided { count = 3 + GUIDES }
+    a = calloc(3 + GUIDES, sizeof(VkAttachmentDescription))
     size = sizeof(VkAttachmentDescription)
     // 0, the colour: the multisampled image when MSAA is on, which the
     // resolve then reads sample by sample; otherwise the scene texture.
@@ -891,6 +902,29 @@ scene_render_pass(part: int) -> ptr {
     subpass.pColorAttachments = refs
     subpass.pDepthStencilAttachment = refs + 2 * rsize
     if multisampled { subpass.pResolveAttachments = refs + 3 * rsize }
+    // The guides: 3 and on, cleared by the pass that begins the scene, kept
+    // and loaded by its halves, and read by the denoiser after the last.
+    guide_refs = calloc(2 + GUIDES, sizeof(VkAttachmentReference))
+    if guided {
+        k = 0
+        while k < GUIDES {
+            load = vk.ATTACHMENT_LOAD_OP_CLEAR
+            initial = vk.IMAGE_LAYOUT_UNDEFINED
+            final = read
+            if part == 2 || part == 3 {
+                load = vk.ATTACHMENT_LOAD_OP_LOAD
+                initial = attached
+            }
+            if part == 1 || part == 3 { final = attached }
+            attachment(a + (3 + k) * size, guide_format(k), vk.SAMPLE_COUNT_1_BIT, load, vk.ATTACHMENT_STORE_OP_STORE, initial, final)
+            reference(guide_refs + (2 + k) * rsize, 3 + k, attached)
+            k = k + 1
+        }
+        reference(guide_refs, 0, attached)
+        reference(guide_refs + rsize, 2, attached)
+        subpass.colorAttachmentCount = 2 + GUIDES
+        subpass.pColorAttachments = guide_refs
+    }
 
     deps = calloc(2, sizeof(VkSubpassDependency))
     // The same dependencies for all scene passes: the
@@ -924,6 +958,7 @@ scene_render_pass(part: int) -> ptr {
     free(deps)
     free(subpass as ptr)
     free(refs)
+    free(guide_refs)
     free(a)
     if pass == null { vkdevice.fail("vkCreateRenderPass failed") }
     return pass
@@ -1086,6 +1121,15 @@ create_passes() -> bool {
 
 destroy_passes() {
     d = vkhost.device()
+    if g_guided_passes != null {
+        k = 0
+        while k < 4 {
+            if guided_pass(k) != null { vk.vkDestroyRenderPass(d, guided_pass(k), null) }
+            k = k + 1
+        }
+        free(g_guided_passes)
+        g_guided_passes = null
+    }
     if g_scene_pass != null { vk.vkDestroyRenderPass(d, g_scene_pass, null) }
     if g_scene_pass_first != null { vk.vkDestroyRenderPass(d, g_scene_pass_first, null) }
     if g_scene_pass_rest != null { vk.vkDestroyRenderPass(d, g_scene_pass_rest, null) }
@@ -2522,6 +2566,105 @@ dlss_output_destroy() {
     g_dlss_output = 0
 }
 
+// --- a denoiser's guides (#1998) ---------------------------------------------------------------------------------
+//
+// What the light of each pixel was laid on, written by the scene's own draws
+// beside their colour while a denoiser is on (ae3d.shaders.lit,
+// guides_wanted): the diffuse albedo, the specular albedo, the way the
+// surface reflects with its roughness in w, and how far off its reflection's
+// ray ended. The window's alone: a view has none, and is drawn through the
+// passes it always was. The images are made the first frame one is on and go
+// with the frame; without a denoiser there is neither image nor pass.
+
+const GUIDES = 4
+const GUIDE_DIFFUSE = 0
+const GUIDE_MIRROR = 1
+const GUIDE_FACING = 2
+const GUIDE_REACH = 3
+
+// Albedos in ten bits a channel: they are linear, and eight show their steps
+// in the dark ones.
+guide_format(k: int) -> int {
+    if k == GUIDE_FACING { return vk.FORMAT_R16G16B16A16_SFLOAT }
+    if k == GUIDE_REACH { return vk.FORMAT_R16_SFLOAT }
+    return vk.FORMAT_A2B10G10R10_UNORM_PACK32
+}
+
+guide_texture(k: int) -> int {
+    if g_guide_textures == null || k < 0 || k >= GUIDES { return 0 }
+    return (g_guide_textures as int[])[0..GUIDES][k]
+}
+guided_framebuffer() -> ptr { return g_guided_framebuffer }
+// The scene pass with the guides, by scene_render_pass's `part`.
+guided_pass(part: int) -> ptr {
+    if g_guided_passes == null { return null }
+    return (g_guided_passes as ptr[])[0..4][part]
+}
+
+// The guides, their passes and the scene's framebuffer over them, made
+// where they are not. False, with the reason in the backend's last error,
+// when they would not make: the frame is multisampled, or the device draws
+// into fewer than six colours at once.
+guides_ensure() -> bool {
+    if g_guided_framebuffer != null { return true }
+    if g_is_view || g_post_texture == 0 { return false }
+    if g_samples != vk.SAMPLE_COUNT_1_BIT {
+        vkdevice.fail("a denoiser reads one sample a pixel, and the frame has ${g_samples}")
+        return false
+    }
+    if vkdevice.max_colours() < 2 + GUIDES {
+        vkdevice.fail("a denoiser's guides need ${2 + GUIDES} colour attachments, and the device has ${vkdevice.max_colours()}")
+        return false
+    }
+    if g_guided_passes == null {
+        g_guided_passes = calloc(4, 8)
+        part = 0
+        while part < 4 {
+            (g_guided_passes as ptr[])[0..4][part] = scene_render_pass(part, true)
+            if guided_pass(part) == null { return false }
+            part = part + 1
+        }
+    }
+    g_guide_textures = calloc(GUIDES, 4)
+    views = calloc(3 + GUIDES, 8)
+    attached = (views as ptr[])[0..3 + GUIDES]
+    _three = scene_views(attached, vktexture.view(g_post_texture))
+    k = 0
+    while k < GUIDES {
+        handle = target_texture(g_render_width, g_render_height, guide_format(k), "guide")
+        if handle == 0 {
+            free(views)
+            guides_release()
+            return false
+        }
+        (g_guide_textures as int[])[0..GUIDES][k] = handle
+        attached[3 + k] = vktexture.view(handle)
+        k = k + 1
+    }
+    g_guided_framebuffer = made_framebuffer(guided_pass(0), views, 3 + GUIDES, g_render_width, g_render_height)
+    free(views)
+    if g_guided_framebuffer == null {
+        guides_release()
+        vkdevice.fail("guided vkCreateFramebuffer failed")
+        return false
+    }
+    return true
+}
+
+// The guides and their framebuffer gone, no frame reading them.
+guides_release() {
+    if g_guided_framebuffer != null { vk.vkDestroyFramebuffer(vkhost.device(), g_guided_framebuffer, null) }
+    g_guided_framebuffer = null
+    if g_guide_textures == null { return }
+    k = 0
+    while k < GUIDES {
+        if guide_texture(k) != 0 { vkdesc.texture_destroy(guide_texture(k)) }
+        k = k + 1
+    }
+    free(g_guide_textures)
+    g_guide_textures = null
+}
+
 // --- the frame gone ----------------------------------------------------------------------------------------------
 
 // The frame's images and every target made with them destroyed: the
@@ -2562,6 +2705,7 @@ destroy_frame() {
     g_view_texture = 0
     destroy_shadow_target()
     camdepth_destroy()
+    guides_release()
     if g_scene_framebuffer != null { vk.vkDestroyFramebuffer(d, g_scene_framebuffer, null) }
     g_scene_framebuffer = null
     if g_resolve_framebuffer != null { vk.vkDestroyFramebuffer(d, g_resolve_framebuffer, null) }
@@ -2592,8 +2736,8 @@ destroy_frame() {
     g_image_count = 0
 }
 // --- generated by scripts/gen_view_swap.py: the state a view swaps ---
-// 96 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
-const VIEW_CELLS = 96
+// 98 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
+const VIEW_CELLS = 98
 
 view_save(cells: ptr) {
     ptrs = (cells as ptr[])[0..VIEW_CELLS]
@@ -2693,8 +2837,10 @@ view_save(cells: ptr) {
     ptrs[91] = g_over_framebuffers
     ints[184] = g_dlss_output
     if g_dlss_output_fresh { ints[186] = 1 } else { ints[186] = 0 }
-    ints[188] = g_view_texture
-    if g_surface_empty { ints[190] = 1 } else { ints[190] = 0 }
+    ptrs[94] = g_guide_textures
+    ptrs[95] = g_guided_framebuffer
+    ints[192] = g_view_texture
+    if g_surface_empty { ints[194] = 1 } else { ints[194] = 0 }
 }
 
 view_load(cells: ptr) {
@@ -2795,8 +2941,10 @@ view_load(cells: ptr) {
     g_over_framebuffers = ptrs[91]
     g_dlss_output = ints[184]
     g_dlss_output_fresh = ints[186] != 0
-    g_view_texture = ints[188]
-    g_surface_empty = ints[190] != 0
+    g_guide_textures = ptrs[94]
+    g_guided_framebuffer = ptrs[95]
+    g_view_texture = ints[192]
+    g_surface_empty = ints[194] != 0
 }
 
 // Every variable as a frame with nothing made has it.
@@ -2895,6 +3043,8 @@ view_reset() {
     g_over_framebuffers = null
     g_dlss_output = 0
     g_dlss_output_fresh = false
+    g_guide_textures = null
+    g_guided_framebuffer = null
     g_view_texture = 0
     g_surface_empty = false
 }

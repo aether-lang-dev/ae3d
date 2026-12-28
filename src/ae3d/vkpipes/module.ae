@@ -16,6 +16,10 @@ import ae3d.vktargets
 import ae3d.vkspirv
 import ae3d.vkmsl
 import ae3d.vkcanvas
+import ae3d.gpu
+import std.list
+import std.intmap
+import std.mem
 
 exports (
     uses_dynamic_cull, uses_shade_size,
@@ -24,6 +28,7 @@ exports (
     scene, scene_blend, scene_add, skinned, skinned_blend, points, points_blend, points_add,
     shadow, skinned_shadow, point_shadow,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
+    twins, twins_drop, twins_whole, twin_of, pipeline_free,
     kept_count, kept_pipeline, kept_vertex, kept_fragment, kept_build, unkeep, generation, DATA_BINDING
 )
 
@@ -226,7 +231,7 @@ shader(which: int) -> ptr {
     // Modules are made, built from and destroyed at once, so a handle can
     // come back for a module that is not MSL: its old entry goes.
     forget_msl(m)
-    made_from(m, which)
+    made_from(m, which, null, 0)
     if msl {
         if g_msl_module == null { g_msl_module = calloc(MSL_MODULES, 8) }
         if g_msl_count < MSL_MODULES {
@@ -245,7 +250,7 @@ shader(which: int) -> ptr {
 // byte aligned): a program's own quoted pass (gpu.QuotedSpirv). SPIR-V on
 // every device, MoltenVK's included, which takes it as it takes ae3d's own
 // with no AE3D_MSL. Null when it would not make.
-shader_words(code: ptr, bytes: int) -> ptr {
+shader_words(code: @keep ptr, bytes: int) -> ptr {
     if code == null || bytes < 4 { return null }
     info = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
     info.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
@@ -259,7 +264,7 @@ shader_words(code: ptr, bytes: int) -> ptr {
     if r != vk.SUCCESS { return null }
     // A handle a destroyed MSL module had may come back: it is not MSL now.
     forget_msl(m)
-    made_from(m, 0 - 1)
+    made_from(m, 0 - 1, code, bytes)
     return m
 }
 
@@ -282,42 +287,219 @@ var g_kept_count = 0
 var g_generation = 1
 
 // The shader each module made lately was made from (vkspirv's constant, -1
-// for a program's words), looked up while a pipeline is built from it.
+// for a program's words, which are beside it), looked up while a pipeline
+// is built from it.
 const MADE = 64
 var g_made_module: ptr = null
 var g_made_which: ptr = null
+var g_made_words: ptr = null    // ptr[MADE]: a program's words, its own to keep
+var g_made_bytes: ptr = null    // int[MADE]
 var g_made_next = 0
 
-made_from(m: @keep ptr, which: int) {
+made_from(m: @keep ptr, which: int, words: @keep ptr, bytes: int) {
     if g_made_module == null {
         g_made_module = calloc(MADE, 8)
         g_made_which = calloc(MADE, 4)
+        g_made_words = calloc(MADE, 8)
+        g_made_bytes = calloc(MADE, 4)
     }
+    at = made_at(m)
+    if at < 0 {
+        at = g_made_next
+        g_made_next = (g_made_next + 1) % MADE
+    }
+    (g_made_module as ptr[])[0..MADE][at] = m
+    (g_made_which as int[])[0..MADE][at] = which
+    (g_made_words as ptr[])[0..MADE][at] = words
+    (g_made_bytes as int[])[0..MADE][at] = bytes
+}
+
+fn made_at(m: ptr) -> int {
+    if m == null || g_made_module == null { return 0 - 1 }
     modules = (g_made_module as ptr[])[0..MADE]
-    whiches = (g_made_which as int[])[0..MADE]
     i = 0
     while i < MADE {
-        if modules[i] == m {
-            whiches[i] = which
+        if modules[i] == m { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+which_of(m: ptr) -> int {
+    at = made_at(m)
+    if at < 0 { return 0 - 1 }
+    return (g_made_which as int[])[0..MADE][at]
+}
+
+// ── A scene pipeline's twin, for a denoiser's guides (#1998) ───────────
+//
+// While a denoiser is on, the window's scene is drawn into a pass with four
+// more colours (vktargets.guides_ensure), and a pipeline is made for one
+// pass or the other. The frame's code picks its pipelines as it always
+// does; each made for the scene pass has a twin for the guided one, and the
+// frame binds that in its place (twin_of). An opaque lit surface's twin
+// writes the guides: its pixel shader's part is on (gpu.PART_CONSTANT). Any
+// other's leaves them as they are, and its shader as it was: what is seen
+// through a pane or a puff is what the guides are of.
+//
+// How each scene pipeline was made is kept for that, whether a denoiser is
+// ever on or not: a few words each. The twins are made the first time one
+// is asked for (twins), and from then on with each pipeline as it is made,
+// so none is compiled in the middle of a frame.
+
+struct Twin {
+    plain: ptr         // the pipeline the frame's code knows
+    twin: ptr
+    vertex: int        // vkspirv's constant, -1 for the program's words
+    vertex_words: ptr
+    vertex_bytes: int
+    fragment: int      // the same, -2 for no pixel shader
+    fragment_words: ptr
+    fragment_bytes: int
+    blend: int
+    depth_test: bool
+    depth_write: bool
+    cull: bool
+    is_skinned: bool
+    is_points: bool
+    layout: ptr
+    pulled: bool
+    data: bool
+    moving_cull: bool
+}
+
+var g_twins: ptr = null         // list of *Twin
+var g_twins_on = false
+var g_twin_short = false
+var g_twin_map: ptr = null      // intmap: a pipeline to its twin
+
+// Every scene pipeline's twin made, where it is not, and each one after
+// with its pipeline. False, with the reason in the backend's last error,
+// when one would not make; the passes are vktargets.guides_ensure's.
+twins() -> bool {
+    if vktargets.guided_pass(0) == null { return false }
+    g_twins_on = true
+    if g_twins == null { return true }
+    i = 0
+    while i < list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if t.twin == null && !twin_make(t) {
+            vkdevice.fail("a denoiser's pipelines would not build")
+            twins_drop()
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The twins gone, the device idle, and none made until they are asked for again.
+twins_drop() {
+    g_twins_on = false
+    g_twin_short = false
+    if g_twin_map != null { intmap.clear(g_twin_map) }
+    if g_twins == null { return }
+    i = 0
+    while i < list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if t.twin != null { vk.vkDestroyPipeline(vkhost.device(), t.twin, null) }
+        t.twin = null
+        i = i + 1
+    }
+}
+
+// What the guided pass draws `p` with: its twin, or itself where it has
+// none (a pipeline of another pass).
+twin_of(p: @keep ptr) -> ptr {
+    if g_twin_map == null { return p }
+    twin = intmap.get(g_twin_map, mem.ptr_to_long(p), 0)
+    if twin == 0 { return p }
+    return mem.long_to_ptr(twin)
+}
+
+// Whether every scene pipeline has its twin: one made since they were asked
+// for whose twin would not make leaves the guided pass short of one.
+twins_whole() -> bool { return g_twins_on && !g_twin_short }
+
+// How the scene pipeline `plain` was made, kept, and its twin made with it
+// while they are asked for.
+fn twin_keep(plain: @keep ptr, vertex: ptr, fragment: ptr, blend: int, depth_test: bool, depth_write: bool, cull: bool,
+             is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool) {
+    v = made_at(vertex)
+    f = made_at(fragment)
+    if v < 0 || (fragment != null && f < 0) { return }
+    whiches = (g_made_which as int[])[0..MADE]
+    words = (g_made_words as ptr[])[0..MADE]
+    sizes = (g_made_bytes as int[])[0..MADE]
+    t = calloc(1, sizeof(Twin)) as *Twin
+    t.plain = plain
+    t.vertex = whiches[v]
+    t.vertex_words = words[v]
+    t.vertex_bytes = sizes[v]
+    t.fragment = 0 - 2
+    if fragment != null {
+        t.fragment = whiches[f]
+        t.fragment_words = words[f]
+        t.fragment_bytes = sizes[f]
+    }
+    t.blend = blend
+    t.depth_test = depth_test
+    t.depth_write = depth_write
+    t.cull = cull
+    t.is_skinned = is_skinned
+    t.is_points = is_points
+    t.layout = layout
+    t.pulled = pulled
+    t.data = data
+    t.moving_cull = moving_cull
+    if g_twins == null { g_twins = list.new() }
+    list.add_raw(g_twins, t as ptr)
+    if g_twins_on && !twin_make(t) { g_twin_short = true }
+}
+
+fn module_again(which: int, words: @keep ptr, bytes: int) -> ptr {
+    if which >= 0 { return shader(which) }
+    return shader_words(words, bytes)
+}
+
+fn twin_make(t: *Twin) -> bool {
+    v = module_again(t.vertex, t.vertex_words, t.vertex_bytes)
+    f = null as ptr
+    if t.fragment != 0 - 2 { f = module_again(t.fragment, t.fragment_words, t.fragment_bytes) }
+    if v != null && (f != null || t.fragment == 0 - 2) {
+        t.twin = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
+                              t.layout, t.pulled, t.data, t.moving_cull, true)
+    }
+    if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
+    if f != null { vk.vkDestroyShaderModule(vkhost.device(), f, null) }
+    if t.twin == null { return false }
+    if g_twin_map == null { g_twin_map = intmap.new(0) }
+    return intmap.put(g_twin_map, mem.ptr_to_long(t.plain), mem.ptr_to_long(t.twin)) >= 0
+}
+
+// Whether a pixel shader writes the guides where its part is on: the
+// scene's lit ones, and those of a program's hooks, which are lit ones.
+fn tells_guides(which: int, hooked: bool) -> bool {
+    return which == vkspirv.LIT_RQ_QUOTED_FRAG || which == vkspirv.LIT_QUOTED_FRAG || (hooked && which == 0 - 1)
+}
+
+// A pipeline destroyed, the device idle, its twin with it.
+pipeline_free(p: ptr) {
+    if p == null { return }
+    vk.vkDestroyPipeline(vkhost.device(), p, null)
+    if g_twins == null { return }
+    i = 0
+    while i < list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if t.plain == p {
+            if t.twin != null { vk.vkDestroyPipeline(vkhost.device(), t.twin, null) }
+            if g_twin_map != null { _r = intmap.remove(g_twin_map, mem.ptr_to_long(p)) }
+            list.remove(g_twins, i)
+            free(t as ptr)
             return
         }
         i = i + 1
     }
-    modules[g_made_next] = m
-    whiches[g_made_next] = which
-    g_made_next = (g_made_next + 1) % MADE
-}
-
-which_of(m: ptr) -> int {
-    if m == null || g_made_module == null { return 0 - 1 }
-    modules = (g_made_module as ptr[])[0..MADE]
-    whiches = (g_made_which as int[])[0..MADE]
-    i = 0
-    while i < MADE {
-        if modules[i] == m { return whiches[i] }
-        i = i + 1
-    }
-    return 0 - 1
 }
 
 // Whether a vertex shader of vkspirv's is one a vertex hook goes into.
@@ -457,6 +639,19 @@ build_on(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, d
 // the input is the scene's, so the unhooked pipelines are as they were.
 build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
                is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool) -> ptr {
+    p = pipeline_for(vertex, fragment, blend, depth_test, depth_write, pass, cull, is_skinned, is_points, layout, pulled, data, moving_cull,
+                     false)
+    if p != null && pass != null && pass == vktargets.scene_pass() {
+        twin_keep(p, vertex, fragment, blend, depth_test, depth_write, cull, is_skinned, is_points, layout, pulled, data, moving_cull)
+    }
+    return p
+}
+
+// The same, or with `guided` a scene pipeline's twin (twin_of), for the
+// pass that writes the guides too.
+fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
+                is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool, guided: bool) -> ptr {
+    tells = guided && fragment != null && blend == 0 && tells_guides(which_of(fragment), data)
     stages = calloc(2, sizeof(VkPipelineShaderStageCreateInfo))
     s0 = stages as *VkPipelineShaderStageCreateInfo
     s0.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
@@ -469,6 +664,20 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
         s1.stage = vk.SHADER_STAGE_FRAGMENT_BIT
         s1.module = fragment
         s1.pName = entry_of(fragment)
+    }
+    // The pixel shader's optional part, by its specialization constant.
+    chosen = VkSpecializationInfo {}
+    chosen_entry = VkSpecializationMapEntry {}
+    chosen_value = calloc(1, 4)
+    if tells {
+        (chosen_value as int[])[0..1][0] = 1
+        chosen_entry.constantID = gpu.PART_CONSTANT
+        chosen_entry.size = 4
+        chosen.mapEntryCount = 1
+        chosen.pMapEntries = (&chosen_entry) as ptr
+        chosen.dataSize = 4
+        chosen.pData = chosen_value
+        s1.pSpecializationInfo = (&chosen) as ptr
     }
 
     // Binding 0 is the mesh, binding 1 is the per-instance matrix and
@@ -619,7 +828,7 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
     // they are, never blended, by every draw that has them -- the
     // occlusion composite (the multiply) draws over the scene with no
     // motion of its own, and its writes are masked off.
-    blends = calloc(2, sizeof(VkPipelineColorBlendAttachmentState))
+    blends = calloc(2 + vktargets.GUIDES, sizeof(VkPipelineColorBlendAttachmentState))
     a0 = blends as *VkPipelineColorBlendAttachmentState
     a0.blendEnable = 0
     if blend != 0 && blend != BLEND_DEPTH_ONLY { a0.blendEnable = 1 }
@@ -652,6 +861,13 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
         a0.colorWriteMask = 0
         a1.colorWriteMask = 0
     }
+    // The guides, by the surfaces that tell them.
+    k = 0
+    while tells && k < vktargets.GUIDES {
+        guide = (blends + (2 + k) * sizeof(VkPipelineColorBlendAttachmentState)) as *VkPipelineColorBlendAttachmentState
+        guide.colorWriteMask = vk.COLOR_COMPONENT_R_BIT | vk.COLOR_COMPONENT_G_BIT | vk.COLOR_COMPONENT_B_BIT | vk.COLOR_COMPONENT_A_BIT
+        k = k + 1
+    }
 
     // As many blend attachments as the subpass has colour attachments,
     // which for the shadow pass is none: it writes depth and nothing else;
@@ -660,6 +876,7 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
     colour_blend.sType = vk.STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
     colour_blend.attachmentCount = 1
     if pass == vktargets.scene_pass() { colour_blend.attachmentCount = 2 }
+    if guided { colour_blend.attachmentCount = 2 + vktargets.GUIDES }
     if pass == vktargets.shadow_pass() || pass == vktargets.camdepth_pass() { colour_blend.attachmentCount = 0 }
     colour_blend.pAttachments = blends
 
@@ -700,6 +917,7 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
     info.pDynamicState = dynamic as ptr
     info.layout = layout
     info.renderPass = pass
+    if guided { info.renderPass = vktargets.guided_pass(0) }
     info.subpass = 0
     cell = calloc(1, 8)
     r = vkdevice.graphics_pipelines(vkhost.device(), 1, info as ptr, null, cell)
@@ -719,6 +937,7 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
     free(attributes)
     free(bindings)
     free(stages)
+    free(chosen_value)
     if r != vk.SUCCESS { return null }
     return pipeline
 }
@@ -962,9 +1181,7 @@ scene_layouts(layouts: ptr) {
     first[2] = vkdesc.world_layout()
 }
 
-gone(p: ptr) {
-    if p != null { vk.vkDestroyPipeline(vkhost.device(), p, null) }
-}
+gone(p: ptr) { pipeline_free(p) }
 
 // A table of `count` pipelines emptied, where there is one.
 forget(table: ptr, count: int) {
@@ -973,6 +1190,7 @@ forget(table: ptr, count: int) {
 
 // Every pipeline and the layout destroyed, the device idle: at shutdown.
 destroy() {
+    twins_drop()
     if g_scene == null { return }
     scene_at = (g_scene as ptr[])[0..2]
     skinned_at = (g_skinned as ptr[])[0..2]
