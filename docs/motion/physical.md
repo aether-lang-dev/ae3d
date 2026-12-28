@@ -162,6 +162,8 @@ way = character.get_up(hero, null as *Motion, 0.4)     // chosen by how it lies,
 rose = until_up(e, hero, 8.0)
 ```
 
+A hand no body carries is drawn on its forearm, and laid flat where its fingers would go into the ground. It goes on from how it lay the frame before: along the ground, and rolling about its length, it turns to its own way at 20 rad/s at most. Worked out afresh each frame, a forearm coming down upright had its fingers point straight at the floor, and the hand lay over to one side in a frame and to the other in the next (#1952).
+
 ### Struck by a car
 
 A car striking a person is a knockdown the bodies feel through their contacts, not a blow the game computes. What the engine gives, and what the plaza (`tools/plaza_showcase.ae`, a scene in the repository) does with it:
