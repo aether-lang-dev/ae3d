@@ -213,7 +213,7 @@ PLATFORM_SUITES="test_power test_net test_net_authority test_net_budget test_net
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
+GPU_SUITES="test_gpu_fxaa test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -585,6 +585,8 @@ died_on() {   # died_on <status>
 # failed (test_motion_cost on #727).
 suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
+    # A frame whose fence never came is why every check of its picture failed.
+    printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
     printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
 }

@@ -38,13 +38,14 @@ own: the records (80 bytes a copy, 96 with data, packed as a whole send packs
 them) for those places only. A buffer behind by more than it can hold, or
 newly made, is written whole.
 
-The buffer written is the one bound longest ago, never the bound one. It used
-to be the frame slot's, which, when a stream stood still for a frame and then
-changed, was the buffer the frame before was still drawing from: a write under
-a frame in flight. Taking the ring in turn, the buffer written was last drawn
-`FRAMES` frames back, a frame whose fence the frame has already waited on --
-the hazard that was fixed in vkgrass and vkcrowd, here for the ring of every
-instance stream, whole sends included.
+The buffer written is the one drawn longest ago, never the bound one, and
+only once the last frame that drew it is done on the device. It used to be the
+frame slot's, which, when a stream stood still for a frame and then changed,
+was the buffer the frame before was still drawing from: a write under a frame
+in flight. A stream written once a frame finds its buffer done in a ring of
+two: the frame has already waited on that fence. One written for a view and
+again for the window has a third and a fourth made, and past `RING_MOST` waits
+for the frame that drew the oldest (#1746).
 
 **OpenGL** (`send_ranges`). `glBufferSubData` of each stream's bytes for the
 ranges: the matrices (or a point's 48 bytes), the colours, the data, a

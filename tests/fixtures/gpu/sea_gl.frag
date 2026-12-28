@@ -99,6 +99,8 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 dry[12];
+    int dry_count;
 };
 struct Grid {
     vec4 dims;
