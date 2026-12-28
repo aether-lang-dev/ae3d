@@ -90,8 +90,10 @@ layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 FragColor;
 
 void main() {
-    vec3 scene = texture(screen, uv).rgb;
-    if (strength <= 0.0) {
+    vec4 drawn = texture(screen, uv);
+    vec3 scene = drawn.rgb;
+    float holds = drawn.w;
+    if (strength <= 0.0 || holds <= 0.002) {
         FragColor = vec4(scene, 1.0);
         return;
     }
@@ -121,7 +123,7 @@ void main() {
         pool = ae3d_shaders_ssr_puddle(vec2(p.x, p.z));
     }
     float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
-    float wet = mix(0.6, 1.0, pool) * road;
+    float wet = mix(0.6, 1.0, pool) * road * min(holds, 1.0);
     float rough = surface_roughness;
     if (surface_roughness < 0.0) {
         rough = mix(0.35, 0.02, pool);

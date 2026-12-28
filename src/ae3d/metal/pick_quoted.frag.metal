@@ -178,8 +178,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -193,6 +195,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct Draw {
     float4x4 model;
@@ -267,7 +270,7 @@ static_assert(__builtin_offsetof(DrawBlock, wounds) == 960, "DrawBlock.wounds: s
 struct CameraBlock {
     Eye eye;
 };
-static_assert(sizeof(CameraBlock) == 272, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 288, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 
 struct Tri {
@@ -464,6 +467,21 @@ static HexColour ae3d_shaders_lit_hex_texture(texture2d<float> tex, sampler ae_s
     return HexColour{c0 * w.x + c1 * w.y + c2 * w.z, w};
 }
 
+static bool ae3d_shaders_lit_cut_away(float alpha, float2 texels, float2 pixel, constant DrawMaterial& material, float2 fragTexCoord, float3 BindPos, constant Cut& cut) {
+    float2 across = dfdx(fragTexCoord * texels);
+    float2 down = dfdy(fragTexCoord * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    float3 out_of = cross(dfdx(BindPos), dfdy(BindPos));
+    if (small <= 0.0 || material.blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    float3 way = out_of * rsqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + float3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level_ = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level_, small);
+}
+
 fragment ae_pick_frag_out ae_pick_fragment(
     ae_pick_in ae_in [[stage_in]],
     constant DrawBlock& ae_set0 [[buffer(0)]],
@@ -504,7 +522,7 @@ fragment ae_pick_frag_out ae_pick_fragment(
     } else {
         tex_colour = colour_map.sample(ae_smp_colour_map, fragTexCoord);
     }
-    if (tex_colour.w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut)) {
         discard_fragment();
     }
     if (material.blend != 0 && tex_colour.w * material.alpha < 0.5) {

@@ -4,13 +4,13 @@
 // The corners, the feet of things and the ground under a canopy, by how much
 // of the hemisphere over them the depth says is filled. Drawn before the
 // scene from the last frame's depth (#655), into the occlusion map the scene
-// shader reads: the occlusion in red, and in green the depth it was found at
-// (clip w, the last frame's view depth) for a surface to tell it is the one
-// that was there. The positions are rebuilt with this frame's matrices: the
-// last frame's geometry moved rigidly by the camera's step, so every sample
-// still lands on the image it was drawn in. It darkens the light from the sky
-// and nothing else; a lamp shining into a corner shines into it. It was
-// shaders/module.ae's FRAGMENT_SSAO.
+// shader reads: the light left in red, by how much this pixel's look counts,
+// which is in blue, and in green the depth it was found at (clip w, the last
+// frame's view depth) for a surface to tell it is the one that was there.
+// The positions are rebuilt with this frame's matrices: the last frame's
+// geometry moved rigidly by the camera's step, so every sample still lands on
+// the image it was drawn in. It darkens the light from the sky and nothing
+// else; a lamp shining into a corner shines into it.
 //
 //   depth                the scene's depth
 //   screen_size          the target's size in pixels
@@ -19,14 +19,30 @@
 //   inv_view_projection  the camera's, from clip space back to the world
 //   view_projection      the camera's
 //   view_pos             the eye
+//   frame                which frame it is, for its noise to be another one;
+//                        0 where nothing averages the frames
+//
+// Each pixel looks along one slice of the hemisphere, the plane of its eye's
+// ray and a way across the screen, as ground-truth ambient occlusion does
+// (J. Jimenez et al., "Practical Realtime Strategies for Accurate Indirect
+// Occlusion", 2016), and marks what each sample fills of the slice in a word
+// of 32 sectors, each the same share of the sky's light, as a visibility
+// bitmask (O. Therrien, Y. Levesque, G. Gilet, "Screen Space Indirect
+// Lighting with Visibility Bitmask", 2023). Samples are then counted once
+// however many lie the same way, and the light under a floor held just over
+// the ground is as good as gone. The slice is another at every pixel, and
+// counts by how much of the surface's normal lies in it; the scene reads the
+// map over the pixels round it (ae3d.shaders.lit's screen_occlusion) and
+// temporal antialiasing over the frames.
 
 import std.quote
 import ae3d.shaders.depth (camera_sky, camera_unproject)
 import ae3d.gpu (GpuShader, fragment)
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, frag_coord, mul, xyz, dot_v2, normalize, cross,
-                       distance, sqrt, sin, cos, abs, max, clamp, mix, smoothstep, fract, screen_y_sign)
+                       distance, sqrt, sin, cos, abs, max, min, clamp, mix, smoothstep, fract, floor, screen_y_sign,
+                       dot, m4_at, length_v3, int_of, uint_of_int, float_of_uint)
 
-exports (ssao, world_at, dither)
+exports (ssao, world_at, dither, swept, WIDEST, STEPS)
 
 // The world position the depth `depth` at screen `uv` was written from.
 @quotable
@@ -42,15 +58,41 @@ dither(pixel: vec2) -> float {
     return fract(52.9829189 * fract(dot_v2(pixel, vec2(0.06711056, 0.00583715))))
 }
 
+// Where `d`, a way from the point, falls over the half turn from one end of
+// the surface to the other in a slice, by the cosine-weighted share of the
+// sky up to it: 0 at the end `along` runs from, a half at the normal `laid`,
+// 1 at the end it runs to. What is under the surface is at the end of the
+// side it was looked for on, `side` 1 or -1: the back of a sample, pushed
+// away from the eye, falls past that end and never round to the other.
+@quotable
+swept(d: vec3, laid: vec3, along: vec3, side: float) -> float {
+    high = dot(d, laid)
+    far = dot(d, along)
+    if high <= 0.0 {
+        return if (side < 0.0) { 0.0 } else { 1.0 }
+    }
+    return 0.5 + 0.5 * far / max(sqrt(high * high + far * far), 0.000001)
+}
+
+// The widest a pixel's samples reach, as a share of the picture's height: a
+// radius near the eye would else read depths all over the frame.
+const WIDEST = 0.25
+
+// The samples to each side of the pixel, a sample count near what the pass
+// had. For the same count, one slice of 8 is nearer the rays than two of 4
+// (#1466: a floor 50 mm over the ground, posts and a wall, 3 m of reach:
+// the cells of the frame off by 1.6 of 255, where no occlusion is by 5.1).
+const STEPS = 8.0
+
 ssao(depth: Texture, screen_size: vec2, radius: float, intensity: float, inv_view_projection: mat4,
-     view_projection: mat4, view_pos: vec3) -> *GpuShader {
+     view_projection: mat4, view_pos: vec3, frame: float) -> *GpuShader {
     return fragment("ssao") quote | uv_in: vec2 | {
         fc = frag_coord()
         uv = vec2(fc.x / screen_size.x, fc.y / screen_size.y)
         d = texture(depth, uv).x
         p = world_at(inv_view_projection, uv, d)
         if camera_sky(d) || intensity <= 0.0 {
-            return vec4(vec3(1.0, 0.0, 0.0), 1.0)
+            return vec4(vec3(1.0, 0.0, 1.0), 1.0)
         }
         // The surface's normal from the slope of its own depth: the
         // neighbour a pixel over on each axis, whichever of the two sides is
@@ -81,52 +123,90 @@ ssao(depth: Texture, screen_size: vec2, radius: float, intensity: float, inv_vie
         n = normalize(cross(dx, dy))
         eye = distance(view_pos, p)
 
-        up = if (abs(n.y) < 0.99) { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
-        t = normalize(cross(up, n))
-        b = cross(n, t)
+        // The camera's axes in the world, and the pixels the radius covers:
+        // the rows of the view-projection.
+        across = normalize(vec3(m4_at(view_projection, 0, 0), m4_at(view_projection, 1, 0), m4_at(view_projection, 2, 0)))
+        row = vec3(m4_at(view_projection, 0, 1), m4_at(view_projection, 1, 1), m4_at(view_projection, 2, 1))
+        upward = normalize(row)
+        toward = (view_pos - p) / eye
+        depth_of = mul(view_projection, vec4(p, 1.0)).w
+        pixels = radius * length_v3(row) * 0.5 * screen_size.y / max(depth_of, 0.0001)
+        spread = min(pixels, screen_size.y * WIDEST)
+
         // Counted from the same corner on both backends, so the grain the two
         // draw is the same grain.
-        pixel = if (screen_y_sign() < 0.0) { vec2(fc.x, screen_size.y - fc.y) } else { fc }
-        turn = dither(pixel) * 6.2831853
+        flip = screen_y_sign()
+        pixel = if (flip < 0.0) { vec2(fc.x, screen_size.y - fc.y) } else { fc }
+        // The way and the samples' offset along it, from a frame to the next
+        // by the two dimensional golden ratio's steps (M. Roberts, "The
+        // Unreasonable Effectiveness of Quasirandom Sequences", 2018).
+        a = fract(dither(pixel) + frame * 0.7548776662) * 3.14159265
+        seed = fract(dither(pixel + vec2(47.0, 17.0)) + frame * 0.569840291)
 
-        occlusion = 0.0
-        i = 0.0
-        while i < 12.0 {
-            f = (i + 0.5) / 12.0
-            i = i + 1.0
-            a = turn + f * 15.0796     // two and a bit turns of a spiral
-            r = sqrt(f)
-            h = sqrt(1.0 - r * r)      // cosine-weighted over the hemisphere
-            dir = t * (cos(a) * r) + b * (sin(a) * r) + n * h
-            // More samples close in, where a step or a foot shadows, and a
-            // few out to the full radius.
-            reach = radius * mix(0.1, 1.0, f * f)
-            s = p + dir * reach
-            clip = mul(view_projection, vec4(s, 1.0))
-            if clip.w <= 0.0 {
+        // The slice: the plane of the eye's ray and one way across the
+        // screen. The normal laid into it, and the way along the surface.
+        way = vec2(cos(a), sin(a) * flip)
+        axis = normalize(cross(across * way.x + upward * way.y, toward))
+        laid = n - axis * dot(n, axis)
+        weight = max(length_v3(laid), 0.0001)
+        laid = laid / weight
+        along = cross(laid, axis)
+        uint32 filled = uint_of_int(0)
+        k = 0.0
+        while k < STEPS * 2.0 {
+            side = if (k < STEPS) { 1.0 } else { -1.0 }
+            j = if (k < STEPS) { k } else { k - STEPS }
+            k = k + 1.0
+            f = (j + seed) / STEPS
+            // More samples close in, where a step or a foot shadows, and none
+            // in the pixel itself; each at a pixel's middle, where its depth
+            // is.
+            off = way * (side * max(f * f * spread, j + 1.0))
+            at = vec2((floor(fc.x + off.x) + 0.5) * px.x, (floor(fc.y + off.y) + 0.5) * px.y)
+            if at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 {
                 continue
             }
-            suv = vec2(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5)
-            if suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 {
+            sd = texture(depth, at).x
+            if camera_sky(sd) {
                 continue
             }
-            sd = texture(depth, suv).x
-            scene_dist = distance(view_pos, world_at(inv_view_projection, suv, sd))
-            sample_dist = distance(view_pos, s)
-            // The sample is inside something when the scene is nearer the
-            // eye along its line than the sample is; the tolerance keeps a
-            // flat floor from shadowing itself, and grows with distance.
-            if sample_dist - scene_dist > 0.03 * reach + eye * 0.01 {
-                // Only a neighbour: what stands far in front of the point --
-                // a branch over a field -- is not touching it.
-                occlusion = occlusion + smoothstep(0.0, 1.0, radius / max(abs(eye - scene_dist), 0.0001))
+            delta = world_at(inv_view_projection, at, sd) - p
+            // Out to the radius for some samples and in from there by up to a
+            // quarter for the others, so a thing leaves reach a sample at a
+            // time and not at once.
+            reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0))
+            // From the face the depth shows to the back it does not, taken to
+            // be as deep as the reach is wide: what a sample hides is unknown,
+            // and the ground seen at a slant is nearly all behind the samples.
+            // Of that span only what lies in reach shadows, and a wall's foot
+            // seen from over it is found under a top too far up to shadow it.
+            nearer = dot(delta, toward)
+            apart = dot(delta, delta) - nearer * nearer
+            if apart >= reach * reach {
+                continue
+            }
+            half_way = sqrt(reach * reach - apart)
+            into = max(nearer - half_way, 0.0)
+            out = min(nearer + half_way, radius * 2.0)
+            if into >= out {
+                continue
+            }
+            front = swept(delta - toward * into, laid, along, side)
+            back = swept(delta - toward * out, laid, along, side)
+            first = int_of(min(front, back) * 32.0 + 0.5)
+            sectors = int_of(max(front, back) * 32.0 + 0.5) - first
+            if sectors > 0 {
+                filled = filled | ((uint_of_int(-1) >> (32 - sectors)) << first)
             }
         }
-        occlusion = occlusion / 12.0
-        ao = clamp(1.0 - occlusion * intensity, 0.0, 1.0)
-        // Gone in the distance, where the radius is a few pixels and the
-        // depth has no room left to tell a corner from a plane.
-        ao = mix(ao, 1.0, smoothstep(radius * 40.0, radius * 120.0, eye))
-        return vec4(vec3(ao, mul(view_projection, vec4(p, 1.0)).w, 0.0), 1.0)
+        // How many of the thirty two are filled.
+        filled = filled - ((filled >> 1) & uint_of_int(1431655765))
+        filled = (filled & uint_of_int(858993459)) + ((filled >> 2) & uint_of_int(858993459))
+        filled = (filled + (filled >> 4)) & uint_of_int(252645135)
+        filled = (filled * uint_of_int(16843009)) >> 24
+        ao = clamp(1.0 - float_of_uint(filled) / 32.0 * intensity, 0.0, 1.0)
+        // Gone in the distance, where the radius is a pixel or two.
+        ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels))
+        return vec4(vec3(ao * weight, depth_of, weight), 1.0)
     }
 }

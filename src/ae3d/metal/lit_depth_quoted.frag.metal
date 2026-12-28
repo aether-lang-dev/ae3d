@@ -175,6 +175,7 @@ static_assert(__builtin_offsetof(DrawBlock, cut) == 832, "DrawBlock.cut: std140"
 static_assert(__builtin_offsetof(DrawBlock, wounds) == 960, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
+    float4 ae_frag_coord [[position]];
     float3 BindPos [[user(locn0)]];
     float ClipLimb [[user(locn1)]];
     float2 fragTexCoord [[user(locn2)]];
@@ -234,10 +235,26 @@ static float ae3d_shaders_lit_wound_depth(float3 p, constant Wounds& wounds) {
     return best;
 }
 
+static bool ae3d_shaders_lit_cut_away(float alpha, int blend, float2 texels, float2 pixel, constant DrawMaterial& material, float2 fragTexCoord, float3 BindPos, constant Cut& cut) {
+    float2 across = dfdx(fragTexCoord * texels);
+    float2 down = dfdy(fragTexCoord * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    float3 out_of = cross(dfdx(BindPos), dfdy(BindPos));
+    if (small <= 0.0 || blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    float3 way = out_of * rsqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + float3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level_ = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level_, small);
+}
+
 fragment void ae_lit_depth_fragment(
     ae_lit_depth_in ae_in [[stage_in]],
     constant DrawBlock& ae_set0 [[buffer(0)]],
     texture2d<float> colour_map [[texture(0)]], sampler ae_smp_colour_map [[sampler(0)]]) {
+    float4 ae_frag_coord = ae_in.ae_frag_coord;
     float3 BindPos = ae_in.BindPos;
     float ClipLimb = ae_in.ClipLimb;
     float2 fragTexCoord = ae_in.fragTexCoord;
@@ -250,7 +267,7 @@ fragment void ae_lit_depth_fragment(
     if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos, wounds) < wounds.core) {
         discard_fragment();
     }
-    if (material.cutout > 0.0 && colour_map.sample(ae_smp_colour_map, fragTexCoord).w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(colour_map.sample(ae_smp_colour_map, fragTexCoord).w, 0, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut)) {
         discard_fragment();
     }
     // kept
