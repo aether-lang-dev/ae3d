@@ -1,0 +1,208 @@
+// ae3d.shaders.hotair: how far hot air bends what is seen through it,
+// written with `quote` (#1897).
+//
+// A pass at the frame's size whose pixel is an offset in the frame's uv (red
+// and green): the composite reads the frame, the bloom and the depth of field
+// that far from where it stands (ae3d.shaders.composite's `bend`). Zero where
+// there is no hot air, so nothing moves there, to the bit. Not smaller: an
+// offset halfway between a mirage's and the post's before it shows neither,
+// and drew a line round every one. Three sources in one offset:
+//
+// The layer over hot ground. Heat makes the air's refractive index vary from
+// place to place, and light through it arrives at an angle that wanders; the
+// wander's variance is in proportion to the length of turbulent air crossed
+// (V. I. Tatarskii, "The Effects of the Turbulent Atmosphere on Wave
+// Propagation", 1971; the angle-of-arrival variance of D. L. Fried, 1965),
+// so its size grows as the length's square root. The length is the ray's own
+// from the eye to what the depth buffer holds there, weighed by how hot the
+// air is at each height: whole at the ground, falling by e every `height`
+// metres. That integral has a closed form (layer_length), so a pixel costs no
+// march. The near ground, a few metres of hot air away, stands still, and a
+// road's far end, hundreds of metres of it away, swims.
+//
+// Local sources (an exhaust, a vent, a fire): a cylinder of hot air each,
+// from its foot along its axis, that ripples what is behind it and nothing
+// in front of it.
+//
+// The mirage: air hotter at the ground than above bends a ray that grazes it
+// back up, so far ground seen at less than a critical angle shows the sky
+// and what stands on the horizon, upside down. With n - 1 in proportion to
+// 1 / T, that angle is sqrt(2 (n - 1) dT / T) (M. V. Berry, "Raman's mirage",
+// Current Science 104, 2013): 7 thousandths of a radian for 30 degrees.
+//
+// The ripple is a value noise in angle, not in the picture, two octaves
+// chosen by how large a pixel is through the lens in use, so a long lens
+// shows finer cells of the same air and the ripple stays a dozen pixels
+// across in both.
+//
+//   depth                the scene's depth
+//   texel                a texel of this pass, in uv
+//   air                  the sources (HotAir)
+//   layer                x the ground's height, y the layer's (metres), z the
+//                        wander in radians through a hundred metres, w the
+//                        length seen through before it shows
+//   grain                x the coarse octave's cells a radian, y how much of
+//                        the next octave, z how far the ripple has risen and
+//                        w how far it has blown aside, in cells
+//   look                 x, y the tangent of half the view's angle across and
+//                        up, z, w the view's heading and pitch in radians
+//   mirage               the critical angle, 0 none
+//   inv_view_projection, view_projection, view_pos   the camera
+
+import std.quote
+import ae3d.gpu
+import ae3d.gpu (GpuShader, fragment)
+import ae3d.shaders.depth (camera_sky, camera_unproject)
+import ae3d.shaders.ssao (world_at)
+import ae3d.shaders.composite (haze_noise, haze_hash)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, xy, xyz, dot, mul, abs, max, min, clamp, sqrt, exp, normalize, cross,
+                       length_v3, splat2, smoothstep)
+
+exports (hotair, HotAir, SOURCES, hot_air_of, layer_length)
+
+// The most local sources a frame draws.
+const SOURCES = 32
+
+// The local sources: how many, and each one's foot (xyz) and radius (w), the
+// way from its foot to its top (xyz) and strength (w), the phase its ripple
+// has risen to (x) and the number that tells its ripple from the others' (y),
+// and the part of the frame it can be seen in, in uv (x, y to z, w): most
+// pixels are in none.
+struct HotAir {
+    count: int
+    foot: vec4[32]
+    axis: vec4[32]
+    drift: vec4[32]
+    box: vec4[32]
+}
+
+// The metres of whole-strength hot air on a ray from `from` metres over the
+// ground to `to` over it, `span` metres long: the integral of exp(-h / height)
+// along it, h held to nothing below the ground.
+@quotable
+layer_length(from: float, to: float, span: float, height: float) -> float {
+    a = max(from, 0.0) / height
+    b = max(to, 0.0) / height
+    if abs(b - a) < 0.001 {
+        return span * exp(0.0 - a)
+    }
+    return span * (exp(0.0 - a) - exp(0.0 - b)) / (b - a)
+}
+
+// The ripple at `q` cells: two numbers about nothing, half a cell's noise
+// apart from the next octave's by `finer`.
+@quotable
+air_ripple(q: vec2, finer: float) -> vec2 {
+    coarse = vec2(haze_noise(q), haze_noise(q + vec2(17.3, 5.9)))
+    p = q * 2.0 + vec2(41.7, 23.1)
+    fine = vec2(haze_noise(p), haze_noise(p + vec2(17.3, 5.9)))
+    return coarse * (1.0 - finer) + fine * finer - splat2(0.5)
+}
+
+hotair(depth: Texture, texel: vec2, air: HotAir, layer: vec4, grain: vec4, look: vec4, mirage: float,
+       inv_view_projection: mat4, view_projection: mat4, view_pos: vec3) -> *GpuShader {
+    s = fragment("hotair") quote | uv: vec2 | {
+        // The nearest of this pixel's samples (ae3d.shaders.depth's resolve),
+        // so one partly covered by something in front of the hot air is that
+        // thing's, and stays.
+        d = texture(depth, uv).x
+        // The sky's ray ends far off: the layer is behind it by then.
+        hit = world_at(inv_view_projection, uv, max(d, 0.000001))
+        ray = hit - view_pos
+        reach = min(length_v3(ray), 4000.0)
+        dir = normalize(ray)
+        offset = vec2(0.0, 0.0)
+        behind = reach * 0.5
+
+        if layer.z > 0.0 || mirage > 0.0 {
+            start = view_pos.y - layer.x
+            end = start + dir.y * reach
+            hot = layer_length(start, end, reach, layer.y)
+            at = vec2((uv.x * 2.0 - 1.0) * look.x + look.z, (1.0 - uv.y * 2.0) * look.y + look.w) * grain.x
+            graze = 0.0 - dir.y
+            ripple = vec2(0.0, 0.0)
+            // Not for what is seen through none of it: the ground at hand.
+            if hot > layer.w || (graze > 0.0 && graze < mirage * 1.3) {
+                ripple = air_ripple(vec2(at.x * 0.5 - grain.w, at.y - grain.z), grain.y)
+            }
+            // A value noise's spread is 0.22 about its middle.
+            wander = layer.z * sqrt(max(hot - layer.w, 0.0) * 0.01) * 4.5
+            offset = vec2(ripple.x * wander / (2.0 * look.x), ripple.y * wander / (2.0 * look.y))
+            // Down in the hottest of it, a tenth of the layer, where the ray
+            // turns: what stands up out of that is seen before it gets
+            // there. A sample may be half a pixel nearer than the pixel's
+            // middle, and that much lower.
+            low = layer.y * 0.1 + reach * look.y * texel.y
+            if mirage > 0.0 && graze > 0.0 && graze < mirage * (1.0 + ripple.y * 0.6) && !camera_sky(d) && end < low {
+                // Bent back up it shows what the mirrored ray does, if that
+                // is no nearer than the ground it is seen in.
+                up = mul(view_projection, vec4(vec3(dir.x, graze, dir.z), 0.0))
+                if up.w > 0.0 {
+                    seen = xy(up) / up.w * 0.5 + splat2(0.5)
+                    if seen.y > 0.0 && seen.y < 1.0 {
+                        there = world_at(inv_view_projection, seen, max(texture(depth, seen).x, 0.000001))
+                        if length_v3(there - view_pos) > reach {
+                            offset = offset + seen - uv
+                            behind = 0.0
+                        }
+                    }
+                }
+            }
+        }
+
+        k = 0
+        while k < 32 {
+            kk = k
+            k = k + 1
+            if kk >= air.count { break }
+            box = air.box[kk]
+            if uv.x < box.x || uv.y < box.y || uv.x > box.z || uv.y > box.w { continue }
+            foot = air.foot[kk]
+            axis = air.axis[kk]
+            // The ray's nearest point to the source's axis, and the axis's to
+            // the ray: `t` along the ray, `along` 0 at the foot, 1 at the top.
+            tall = max(length_v3(xyz(axis)), 0.0001)
+            u = xyz(axis) / tall
+            w = view_pos - xyz(foot)
+            slant = dot(dir, u)
+            t = (slant * dot(u, w) - dot(dir, w)) / max(1.0 - slant * slant, 0.0001)
+            if t <= 0.0 || t >= reach { continue }
+            along = (dot(u, w) + t * slant) / tall
+            if along <= 0.0 || along >= 1.0 { continue }
+            // Wider as it rises, as a plume spreads.
+            radius = foot.w * (1.0 + 0.6 * along)
+            aside = view_pos + dir * t - (xyz(foot) + u * (along * tall))
+            across = length_v3(aside) / max(radius, 0.0001)
+            if across >= 1.0 { continue }
+            side = if (dot(aside, cross(dir, u)) < 0.0) { 0.0 - across } else { across }
+            amount = axis.w * smoothstep(0.0, 0.08, along) * (1.0 - along) * (1.0 - across * across) *
+                     clamp((reach - t) / max(radius, 0.0001), 0.0, 1.0)
+            q = vec2(side * 3.0 + air.drift[kk].y * 7.1, along * 7.0 - air.drift[kk].x) * 2.3
+            n = vec2(haze_noise(q), haze_noise(q + vec2(17.3, 5.9))) - splat2(0.5)
+            offset = offset + n * (amount * radius / (t * look.x) * 0.5 * 0.18)
+            behind = max(behind, t)
+        }
+
+        // What it reads must be behind the hot air too, or a thing in front
+        // would be smeared out past its own edge.
+        if offset.x != 0.0 || offset.y != 0.0 {
+            there = world_at(inv_view_projection, uv + offset, max(texture(depth, uv + offset).x, 0.000001))
+            if length_v3(there - view_pos) < behind {
+                offset = vec2(0.0, 0.0)
+            }
+        }
+        return vec4(vec3(offset.x, offset.y, 0.0), 1.0)
+    }
+    // Where the sources' fields are in their cell, as the compiler laid
+    // them out.
+    _n = gpu.capture_field(s, "air", "count", offsetof(HotAir, count))
+    _f = gpu.capture_field(s, "air", "foot", offsetof(HotAir, foot))
+    _a = gpu.capture_field(s, "air", "axis", offsetof(HotAir, axis))
+    _d = gpu.capture_field(s, "air", "drift", offsetof(HotAir, drift))
+    _b = gpu.capture_field(s, "air", "box", offsetof(HotAir, box))
+    return s
+}
+
+// The pass's sources, its cell: what the renderer sets them through before
+// the draw.
+hot_air_of(s: *GpuShader) -> *HotAir { return gpu.capture_struct(s, "air", "HotAir") as *HotAir }
