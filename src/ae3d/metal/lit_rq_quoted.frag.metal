@@ -1298,6 +1298,21 @@ static HexColour ae3d_shaders_lit_hex_texture(texture2d<float> tex, sampler ae_s
     return HexColour{c0 * w.x + c1 * w.y + c2 * w.z, w};
 }
 
+static bool ae3d_shaders_lit_cut_away(float alpha, float2 uv, float2 texels, float2 pixel, constant DrawMaterial& material, float3 BindPos, constant Cut& cut) {
+    float2 across = dfdx(uv * texels);
+    float2 down = dfdy(uv * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    float3 out_of = cross(dfdx(BindPos), dfdy(BindPos));
+    if (small <= 0.0 || material.blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    float3 way = out_of * rsqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + float3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level_ = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level_, small);
+}
+
 static float3 ae3d_shaders_lit_black_body(float kelvin) {
     float t = max(kelvin, 500.0) / 100.0;
     float g = t <= 6.6 ? 0.0 : clamp((99.4708025861 * log(t) - 161.1195681661) / 255.0, 0.0, 1.0);
@@ -2670,7 +2685,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             tex_colour = mix(tex_colour, colour_map.sample(ae_smp_colour_map, FlipNext.xy), FlipNext.z);
         }
     }
-    if (tex_colour.w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, uv, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, BindPos, cut)) {
         discard_fragment();
     }
     float detail_weight = 0.0;
