@@ -95,7 +95,8 @@ was put somewhere, so a placement nobody asked about first can still be caught:
 by `character.resume`, however short the way, or by its object moved farther in
 a step than a body is driven (0.33 m at 60 steps a second). Read it three steps
 after: it takes the bodies that long to be there. Tell a shorter move of your
-own with `physics.ragdoll_mark_put(r)`. The static world is not read: a figure's
+own with `physics.ragdoll_mark_put(r)`. A figure getting up is not put anywhere:
+the reading stays that of its last placement. The static world is not read: a figure's
 feet touch the ground it stands on.
 
 ## Asked of models
