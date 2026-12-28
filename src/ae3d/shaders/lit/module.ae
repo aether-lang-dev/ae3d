@@ -768,10 +768,18 @@ struct LitVaryings {
     HookData: vec4
 }
 
-// The surface's light at location 0 and its motion at 1.
+// The surface's light at location 0 and its motion at 1; and after them, in
+// the form a denoiser reads (guides_wanted), what the light was laid on:
+// its diffuse albedo, its specular albedo, the way it reflects (its normal
+// in the world, its roughness in w), and how far off its reflection's ray
+// ended, in metres.
 struct LitOut {
     colour: vec4
     velocity: vec2
+    diffuse_of: vec4
+    mirror_of: vec4
+    facing: vec4
+    reach: float
 }
 
 // A lamp of the clusters as the shading takes it, its reach and its own
@@ -3407,7 +3415,9 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             }
             // A blade holds no film for the screen's reflection of a wet plane.
             blade_film = if (eye.film != 0) { 0.0 } else { 1.0 }
-            return LitOut { colour: vec4(blade_colour, blade_film), velocity: moved }
+            // To a denoiser a blade is matt, lit by nothing it reflects.
+            return LitOut { colour: vec4(blade_colour, blade_film), velocity: moved, diffuse_of: vec4(blade_albedo, 1.0),
+                            mirror_of: splat4(0.0), facing: vec4(blade_n, 1.0), reach: 65504.0 }
         }
 
         // Parallax occlusion (#1264): the uv the eye's ray meets the
@@ -3496,9 +3506,10 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection, eye.position,
                           f.FragPos)
             } else { 1.0 }
+            // To a denoiser it is as the sky is: light, and nothing it falls on.
             return LitOut { colour: vec4(material.diffuse * rgb(tex_colour) * f.InstanceColor * (material.exposure * 0.1),
                                          glow_alpha),
-                            velocity: moved }
+                            velocity: moved, diffuse_of: vec4(splat3(0.5), 1.0), mirror_of: splat4(0.0), facing: splat4(0.0), reach: 65504.0 }
         }
 
         norm = normalize(f.Normal)
@@ -3975,10 +3986,16 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             level = clamp(normalize(f.Normal).y, 0.0, 1.0)
             final_alpha = (1.0 - material.porosity) * level * level
         }
-        return LitOut { colour: vec4(colour, final_alpha), velocity: moved }
+        // What a denoiser is told of it (guides_wanted). Nothing here is
+        // traced, so all it reflects is as far off as the sky.
+        return LitOut { colour: vec4(colour, final_alpha), velocity: moved,
+                        diffuse_of: vec4(albedo * (1.0 - metal), 1.0),
+                        mirror_of: vec4(guide_mirror(f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir, brdf_lut), 1.0),
+                        facing: guide_facing(norm, adjusted, f0, f90, ndotv, coat, coat_rough, coat_n, view_dir, brdf_lut), reach: 65504.0 }
     }
     place(s)
     hand_on(s)
+    gpu.part(s, "guides_wanted", 2)
     return s
 }
 
@@ -4214,7 +4231,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             }
             // A blade holds no film for the screen's reflection of a wet plane.
             blade_film = if (eye.film != 0) { 0.0 } else { 1.0 }
-            return LitOut { colour: vec4(blade_colour, blade_film), velocity: moved }
+            // To a denoiser a blade is matt, lit by nothing it reflects.
+            return LitOut { colour: vec4(blade_colour, blade_film), velocity: moved, diffuse_of: vec4(blade_albedo, 1.0),
+                            mirror_of: splat4(0.0), facing: vec4(blade_n, 1.0), reach: 65504.0 }
         }
 
         // Parallax occlusion (#1264): the uv the eye's ray meets the
@@ -4303,9 +4322,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection, eye.position,
                           f.FragPos)
             } else { 1.0 }
+            // To a denoiser it is as the sky is: light, and nothing it falls on.
             return LitOut { colour: vec4(material.diffuse * rgb(tex_colour) * f.InstanceColor * (material.exposure * 0.1),
                                          glow_alpha),
-                            velocity: moved }
+                            velocity: moved, diffuse_of: vec4(splat3(0.5), 1.0), mirror_of: splat4(0.0), facing: splat4(0.0), reach: 65504.0 }
         }
 
         norm = normalize(f.Normal)
@@ -4745,10 +4765,18 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             // Not on a particle: what is seen through it is what the temporal
             // pass follows, and the rays' noise would lie over that (#1957).
             if traced && (draw.points == 0 || material.blend == 0) { hidden = ray_occluded(scene, cuts, f.Normal, f.FragPos, eye.ray_frame, world.ray_occlusion) }
-            baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * quad_mean(hidden), 0.0, 1.0))
+            shut_in = quad_mean(hidden)
+            // A denoiser folds each pixel's own ray, and takes four pixels
+            // that share theirs for detail (white_noise).
+            if guides_wanted() { shut_in = hidden }
+            baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * shut_in, 0.0, 1.0))
         }
         shut = baked * screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
         bounce = splat4(0.0)
+        // How far off the two rays below end: as far as the sky's where
+        // they meet nothing or are not sent.
+        bounce_reach = 65504.0
+        coat_reach = 65504.0
         // The material's own limit where it has one (#1640): a carbon part
         // stays satin under the limit a wet road's film needs.
         rough_limit = reflections.rough_limit
@@ -4757,6 +4785,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             reflected_dir = reflect(-view_dir, about)
             face = normalize(f.Normal)
             if dot(face, view_dir) < 0.0 { face = -face }
+            // With a denoiser to fold them, a ray of the lobe and not its
+            // middle (#1643): a rough surface's reflection is blurred by
+            // what it reflects being near or far, as it is.
+            if guides_wanted() { reflected_dir = lobe_way(about, view_dir, adjusted, face, white_noise(eye.ray_frame, 1)) }
             if dot(face, reflected_dir) > 0.0 {
                 hit_light = mirror_light(scene, cuts, f.FragPos, face, reflected_dir, reflections.reach, adjusted,
                                          cluster_lights, reflections.lamp_limit, world.light_count, world.lights[0], sky_irradiance,
@@ -4780,6 +4812,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             coat_dir = reflect(-view_dir, coat_n)
             coat_face = normalize(f.Normal)
             if dot(coat_face, view_dir) < 0.0 { coat_face = -coat_face }
+            if guides_wanted() { coat_dir = lobe_way(coat_n, view_dir, coat_rough, coat_face, white_noise(eye.ray_frame, 2)) }
             if dot(coat_face, coat_dir) > 0.0 {
                 coat_light = mirror_light(scene, cuts, f.FragPos, coat_face, coat_dir, reflections.reach, coat_rough,
                                           cluster_lights, reflections.lamp_limit, world.light_count, world.lights[0], sky_irradiance,
@@ -4871,10 +4904,16 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             level = clamp(normalize(f.Normal).y, 0.0, 1.0)
             final_alpha = (1.0 - material.porosity) * level * level
         }
-        return LitOut { colour: vec4(colour, final_alpha), velocity: moved }
+        // What a denoiser is told of it (guides_wanted).
+        return LitOut { colour: vec4(colour, final_alpha), velocity: moved,
+                        diffuse_of: vec4(albedo * (1.0 - metal), 1.0),
+                        mirror_of: vec4(guide_mirror(f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir, brdf_lut), 1.0),
+                        facing: guide_facing(norm, adjusted, f0, f90, ndotv, coat, coat_rough, coat_n, view_dir, brdf_lut),
+                        reach: guide_reach(bounce_reach, coat_reach, f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir, brdf_lut) }
     }
     place_rays(s)
     hand_on(s)
+    gpu.part(s, "guides_wanted", 2)
     return s
 }
 
@@ -5252,6 +5291,11 @@ ray_shadow_factor(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_
     // noise, turned each frame on the plastic number, so one ray a frame
     // covers the whole disc over the frames the temporal pass folds (#1430).
     ring = fract(52.9829189 * fract(0.00583715 * pixel.x + 0.06711056 * pixel.y) + float_of(ray_frame) * 0.7548776662)
+    if guides_wanted() {
+        white = white_noise(ray_frame, 3)
+        turn = 6.2831853 * white.x
+        ring = white.y
+    }
     taps = clamp_int(sun_rays, 1, 4)
     share = 1.0 / float_of(taps)
     blocked = 0.0
@@ -5295,6 +5339,12 @@ ray_occluded(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_pos: 
     grain = fract(52.9829189 * fract(0.06711056 * corner.x + 0.00583715 * corner.y) + 0.37)
     turn = 6.2831853 * fract(grain + float_of(ray_frame) * 0.6180339887)
     u = (tap + 0.5) / 4.0
+    if guides_wanted() {
+        white = white_noise(ray_frame, 4)
+        u = white.x
+        turn = 6.2831853 * white.y
+        grain = white.z
+    }
     sin_theta = sqrt(u)
     cos_theta = sqrt(1.0 - u)
     angle = tap * 2.3999632 + turn
@@ -5369,6 +5419,12 @@ ray_lamp_factor(scene: AccelerationStructure, cuts: Vec4s, normal: vec3, frag_po
     seed = fract(grain + float_of(ray_frame) * 0.6180339887)
     turn = 6.2831853 * seed
     reach = radius * sqrt(fract(seed * 7.0))
+    if guides_wanted() {
+        // Apart by lamp as well: two lamps' rays on one pixel are two draws.
+        white = white_noise(ray_frame, 5 + (int_of(abs(lamp.x) * 8.0 + abs(lamp.z) * 31.0) & 1023))
+        turn = 6.2831853 * white.x
+        reach = radius * sqrt(white.y)
+    }
     spot = lamp + side * (reach * cos(turn)) + up * (reach * sin(turn))
     toward = spot - frag_pos
     far = length_v3(toward)
@@ -5768,6 +5824,108 @@ coat_sky_probed(bounce: vec4, under: SkyLit, same_face: int, v: vec3, coat_n: ve
         reflected = mix_v3(sky, xyz(bounce), bounce.w)
     }
     return covered + reflected * ((0.04 * ab.x + ab.y) * coat * ibl_intensity)
+}
+
+// ── What a denoiser reads (docs/rendering.md, "The denoiser") ──────────
+//
+// A denoiser that folds noisy light over frames and pixels has to know what
+// is detail and what is noise: beside the light it reads what the light was
+// laid on, which has no noise. The scene's pixel shaders are written in two
+// forms (gpu.part): the one every frame is drawn with, which has none of
+// what follows, and the one a frame with a denoiser is, which writes the
+// outputs after LitOut's first two and draws its rays at random where the
+// other turns a pattern for the temporal pass.
+//
+// What they hold is what NVIDIA's DLSS Ray Reconstruction asks for ("DLSS-RR
+// Integration Guide", 2026, section 3.4), which any denoiser of the kind
+// reads (NRD, FSR's): all linear, at the scene's size, free of noise but for
+// the ray's length.
+@quotable
+guides_wanted() -> bool { return false }
+
+// Three numbers of 0 to 1 for this pixel, this frame and `salt`, which have
+// nothing to do with their neighbours', the frame before's or another
+// salt's (cell_random: Jarzynski and Olano, "Hash Functions for GPU
+// Rendering", JCGT 2020). A denoiser takes a pattern over the screen for
+// detail and keeps it (the same guide, section 3.5).
+@quotable
+white_noise(ray_frame: int, salt: int) -> vec3 {
+    at = floor_v2(frag_coord())
+    return cell_random(vec3(at.x, at.y, float_of(ray_frame + salt * 4096)))
+}
+
+// A way out of a surface's lobe about `n` for the eye along `v`, by the two
+// numbers in `white`: the reflection off one of its facets the eye sees, by
+// their share of what it sees (GGX's visible normals: Heitz, JCGT 2018, as
+// Dupuy and Benyoub sample them, "Sampling Visible GGX Normals with Spherical
+// Caps", 2023). Drawn so, the mean of what the rays find is what the
+// split-sum table scales (sky_lit_probed), with no weight of its own. One
+// that goes under the triangle (`face`) is turned back over it.
+@quotable
+lobe_way(n: vec3, v: vec3, rough: float, face: vec3, white: vec3) -> vec3 {
+    side = normalize(cross(n, if (abs(n.y) < 0.9) { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }))
+    up = cross(side, n)
+    a = rough * rough
+    // The eye where the lobe is a half sphere, and a normal of the cap it sees.
+    eye_at = normalize(vec3(a * dot(v, side), a * dot(v, up), max(dot(v, n), 0.001)))
+    turn = 6.2831853 * white.x
+    z = (1.0 - white.y) * (1.0 + eye_at.z) - eye_at.z
+    ring = sqrt(clamp(1.0 - z * z, 0.0, 1.0))
+    half_way = vec3(ring * cos(turn), ring * sin(turn), z) + eye_at
+    facet = normalize(side * (a * half_way.x) + up * (a * half_way.y) + n * max(half_way.z, 0.0001))
+    way = reflect(-v, facet)
+    under = dot(way, face)
+    if under < 0.0 { way = way - face * (2.0 * under) }
+    return way
+}
+
+// How much of what is around a clear coat reflects to the eye, as
+// coat_sky_probed has it; 0 with none.
+@quotable
+coat_mirrors(coat: float, coat_rough: float, coat_n: vec3, v: vec3, brdf_lut: Texture) -> float {
+    if coat <= 0.0 { return 0.0 }
+    ab = xy(texture_lod(brdf_lut, vec2(clamp(dot(coat_n, v), 0.001, 1.0), coat_rough), 0.0))
+    return (0.04 * ab.x + ab.y) * coat
+}
+
+// How much of what is around the surface under its coat does, by colour, as
+// sky_lit_probed has it.
+@quotable
+base_mirrors(f0: vec3, f90: float, rough: float, ndotv: float, coat: float, coat_n: vec3, v: vec3, brdf_lut: Texture) -> vec3 {
+    ab = xy(texture_lod(brdf_lut, vec2(ndotv, rough), 0.0))
+    share = f0 * ab.x + splat3(f90 * ab.y)
+    if coat <= 0.0 { return share }
+    return share * (1.0 - coat * coat_fresnel(clamp(dot(coat_n, v), 0.001, 1.0)))
+}
+
+// The surface's specular albedo: all of what is around that reaches the eye
+// off it, the coat's and what is under the coat's.
+@quotable
+guide_mirror(f0: vec3, f90: float, rough: float, ndotv: float, coat: float, coat_rough: float, coat_n: vec3, v: vec3, brdf_lut: Texture) -> vec3 {
+    return base_mirrors(f0, f90, rough, ndotv, coat, coat_n, v, brdf_lut) + splat3(coat_mirrors(coat, coat_rough, coat_n, v, brdf_lut))
+}
+
+// A coated surface has two mirrors and a denoiser is told of one: the
+// one that gives the eye the more. A car's paint is its coat's, a brushed
+// metal under a thin varnish its own.
+@quotable
+coat_leads(f0: vec3, f90: float, rough: float, ndotv: float, coat: float, coat_rough: float, coat_n: vec3, v: vec3, brdf_lut: Texture) -> bool {
+    return coat_mirrors(coat, coat_rough, coat_n, v, brdf_lut) > luminance(base_mirrors(f0, f90, rough, ndotv, coat, coat_n, v, brdf_lut))
+}
+
+// The way that mirror faces, in the world, and its roughness.
+@quotable
+guide_facing(n: vec3, rough: float, f0: vec3, f90: float, ndotv: float, coat: float, coat_rough: float, coat_n: vec3, v: vec3, brdf_lut: Texture) -> vec4 {
+    if coat_leads(f0, f90, rough, ndotv, coat, coat_rough, coat_n, v, brdf_lut) { return vec4(coat_n, coat_rough) }
+    return vec4(n, rough)
+}
+
+// How far off its ray ended.
+@quotable
+guide_reach(own: float, coats: float, f0: vec3, f90: float, rough: float, ndotv: float, coat: float, coat_rough: float, coat_n: vec3, v: vec3,
+            brdf_lut: Texture) -> float {
+    if coat_leads(f0, f90, rough, ndotv, coat, coat_rough, coat_n, v, brdf_lut) { return coats }
+    return own
 }
 
 // ── A program's own hooks (docs/lit-hooks.md) ──────────────────────────
