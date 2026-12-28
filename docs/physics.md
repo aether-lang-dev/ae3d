@@ -620,7 +620,11 @@ not bodies at all but a model each, stepped with the world.
   (paddock#61), so a bend taken at the limit lays a mark that fades in and
   out, not even dashes; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
-  slow slide does not billow; `spray(c, seed)` (#1377) throws the road's
+  slow slide does not billow. A lock-up is a blue-grey haze seen through:
+  born about the tread's width, grown to about the wheel's size, gone in 0.35
+  to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
+  thick cloud, up to 4 m and 2.6 s, less the faster the car goes
+  (`SMOKE_CLEARED`, 25 m/s) (#1554). `spray(c, seed)` (#1377) throws the road's
   water from each tyre, by the world's wetness (`engine.wetness`) and the
   tread's speed (from 3 m/s, full at 50), from the back of the contact, up
   and back at 0.09 of the tread's speed. The drops are mostly 0.1 mm and

@@ -127,7 +127,8 @@ way: `position`, `direction` (and its cone), `rate`, `life`, `speed`,
 (`colour_over_life`, alias of `add_color_key`), `spin`, `stretch`, `seed`,
 `set_area` (a disc), `ground`, `burst`, and the look: `blend` (opaque, alpha,
 added), `glow`, `soft`, `texture` and its flipbook, `set_fire`, `set_heat`,
-`set_smoke`, `set_light`, `set_haze`.
+`set_smoke`, `set_light`, `set_haze`. `set_trail` is the CPU path's only: an
+emitter on the kernels is born where it is.
 
 What the kernels' path adds:
 
