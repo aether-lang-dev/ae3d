@@ -1835,9 +1835,10 @@ import ae3d.lens
 
 l = lens.visor(e)                 // or lens.windscreen(e), lens.new(e, metres_across)
 lens.set_rain(l, 10.0)            // millimetres an hour; 200 behind another car's wheels
-lens.set_dust(l, 0.02)            // dirt a kilometre
+lens.set_dust(l, 0.01)            // dirt a kilometre
+lens.set_insects(l, 0.3)          // one in some three kilometres; 0, as it comes, none
 lens.splash(l, 0.5, 0.6, 0.02, 40, 0.002)    // a puddle: about there, 40 drops
-lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, a fly
+lens.add_dirt(l, 0.7, 0.3, 0.004, 0.8)       // mud, rubber
 lens.wipe(l, 0.0, 0.5, 1.0, 0.42, 0.7)       // a glove, a blade, across a band
 lens.clear(l)                     // a tear-off
 ```
@@ -1863,7 +1864,14 @@ can hold. The air is stopped at the glass itself, so a small drop sits in slow
 air and feels the wind late (Hiemenz's flow, whose layer thins with speed): on
 a visor the drops hang straight down at rest, fan out from its middle at 120
 km/h, and at 250 stream to its edges. In a corner they are thrown aside with
-the driver. `drop_lean_x` and `drop_lean_y` read it.
+the driver. It goes over as its edge creeps on the glass, a small drop in a
+tenth of a second and one of two millimetres in most of one, so a corner is
+seen to take them one after another. `drop_lean_x` and `drop_lean_y` read it.
+
+**What runs is a streak.** At 250 km/h a drop crosses a visor at up to two
+metres a second, a third of the glass in one frame at 60 a second. It is drawn
+along all of the way it went since the last frame, as thinly as it was there for
+less of the time, so its streaks join from frame to frame at any frame rate.
 
 **Each drop shows the scene small and upside down**, by the angle a cap of
 water bends a ray at each point of it, read from the frame made a quarter and a
@@ -1872,8 +1880,12 @@ light no longer gets through. `set_focus` is how far out of focus it is, the
 dirt with its water: on a visor, a hand's width from the eye, a crumb is a
 soft faint disc and the dust has no grain (#1920). Dirt
 hides the picture by its grain and, turned to a low sun, glares. The dust of
-the way lands as a film and as crumbs on it, most of them small, each smeared
-along the air.
+the way lands as a film and as crumbs on it, under a millimetre and most of
+them small, each smeared along the air. Insects are counted by the kilometre
+and come one at a time, half to one and a half times their mean way apart: a
+speck where one struck, one to four thin smears drawn out along the air and a
+few flecks beyond, each its own; `add_insect` puts one at a place. Water on the
+glass loosens dirt and takes it off within a minute or two, a wipe at once.
 
 It is on the window's camera alone, and fixed to it: a driver who turns his
 head turns the visor, but a windscreen would stay with the car. A clean lens
@@ -1884,6 +1896,7 @@ water steps in 0.015 ms a frame in rain and 0.022 in another car's spray.
 AE3D_RAIN=10 ./build/race_track` is one to look through.
 
 ![Rain on a visor at 114 km/h](images/visor-rain.png)
+![The same drops at rest, at 60, 120 and 250 km/h](images/visor-speeds.png)
 ![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
 
 ### Tone mapping
@@ -3138,7 +3151,9 @@ How each surface takes the water is its porosity (#1376;
 default: asphalt's binder, paint, metal, glass), the water films it over:
 darker by a third, smoothed toward a roughness of 0.05, and a mirror at a
 grazing look. Porous (1: grass, soil, gravel, dry concrete), it takes the
-water in: the albedo darkened toward a fifth, the roughness eased to 0.6
+water in: about half as light where it is dark and hardly less where it is
+light, by what the water in it turns back into it (Angstrom, 1925; Lekner and
+Dorf, 1988: sand measured at 0.18 dry is 0.09 wet), the roughness eased to 0.6
 of itself, no film and no mirror. Between, a share of each. Wet grass is
 then darker and matte beside a shining track (`tests/test_porosity.ae`).
 The scene file keeps `porosity`. The screen's reflection on the wet road

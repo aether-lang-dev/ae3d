@@ -1389,6 +1389,10 @@ Grain ae3d_shaders_lit_grain_of(vec3 normal, vec2 uv, float brush, vec4 aniso, v
     return Grain(normalize(axis), strength);
 }
 
+vec3 ae3d_shaders_lit_wet_through(vec3 a) {
+    return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
+}
+
 vec3 ae3d_shaders_lit_grain_lobe(float roughness, float brush, float aniso, float strength) {
     float alpha = roughness * roughness;
     if (aniso > 0.0) {
@@ -2654,7 +2658,7 @@ void main() {
     if (wet > 0.001) {
         float soak = wet * material.porosity * (1.0 - metal);
         float film = wet * (1.0 - material.porosity);
-        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
         adjusted = max(mix(soaked, 0.05, film), 0.08);
         wet_mirror = film * 0.7;
