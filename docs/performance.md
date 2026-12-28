@@ -609,7 +609,15 @@ figures are the cost and not the road's density:
 | 500,000 | off | 21 | 28.8 | 19.1 |
 | 500,000 | past 80 m | 35 | 8.0 | 2.7 |
 
-(Measured before the job pool below; with it, half a million are 79 fps.)
+A wood is the same case without the walk: `tools/bake_far` bakes a tree, a
+rock or any still model from every side and `ae3d.impostor` draws the copies
+past the distance where the picture's error is a pixel as sheets of 72
+triangles, 6.3 MB a kind
+([rendering.md](rendering.md#impostors-of-still-models)).
+`benchmarks/bench_far_scenery` prints what a wood along a road costs with
+them, without them and with nothing past there.
+
+(The crowd's table was measured before the job pool below; with it, half a million are 79 fps.)
 
 At half a million the device draws its frame in 11 ms. What was left
 was the simulation: 25 ms of one thread stepping half a million figures

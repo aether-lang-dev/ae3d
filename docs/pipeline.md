@@ -189,6 +189,12 @@ What makes the pipeline usable by a program rather than a person:
   one on every build and holds it to every cell filled. A change to the
   figure or its walk in Blender is a re-export and a rebake, both scripts.
 
+- **What stands in for a still model far off is baked from its glTF.**
+  `./build/bake_far oak.glb` writes `oak_far.png`, `oak_far_surface.png` and
+  `oak_far.json`, on the processor alone, so a build machine with no graphics
+  makes them ([rendering.md](rendering.md#impostors-of-still-models)). A
+  change to the model is a rebake.
+
 ### Holding the scene to a standard
 
 Two programs run on every build. `tools/measure_scene.ae` asks the engine

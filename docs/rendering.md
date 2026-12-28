@@ -369,6 +369,100 @@ picture the same. The transparent pixels of an atlas carry the colour of
 the nearest opaque ones (bled outward at the bake), so the texture's filter
 and mip levels never blend a key colour into an edge.
 
+### Impostors of still models
+
+A tree far off is thousands of triangles over a few hundred pixels.
+`ae3d.impostor` bakes any model that does not move within itself (a tree, a
+rock, a mast; one mesh or several drawn over the same places) into pictures
+of itself from every side and from above, and draws a sheet of 72 triangles
+in its place, lit by the scene's own lit shaders:
+
+```aether,fragment
+tree = impostor.load("trees/oak_far")                     // tools/bake_far wrote it
+colour, surface = impostor.name_atlases("trees/oak_far")
+far = impostor.model(tree, engine.engine_load_texture(e, colour), engine.engine_load_data_texture(e, surface), impostorspirv.impostor())
+parts = list.new()                                        // the tree's instanced models: its wood, its leaves
+list.add_raw(parts, wood as ptr)
+list.add_raw(parts, leaves as ptr)
+_ok = impostor.stand_in(parts, far, impostor.distance(tree, core.lod_lens(), 1080.0))
+```
+
+**Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
+`oak_far_surface.png` and `oak_far.json` beside the model, with no window and
+no graphics device, and says the error in metres and the distance where that
+is a pixel. Ship the files. A program that makes its models itself bakes them
+as it runs: `impostor.bake_begin` reads the parts and hands the views to the
+job pool's background workers, `bake_done` says when they are ready and
+`bake_wait` takes them, so the start waits for nothing and the models are
+drawn as they are until then; `impostor.register` gives the pictures names
+the renderer loads as it loads files. `impostor.bake` is the same at once: 0.7 s on eight
+threads for a tree of 12,360 triangles, which is why it is the last choice at
+a start.
+
+**The pictures.** 12 by 12 views over the upper half of a sphere, laid out
+as half an octahedron unfolded, so they lie evenly and none is wasted under
+the ground; 128 texels each way a view. The views are taken in the model's
+bounding ellipsoid made a sphere, so a tall pine fills its cells as a round
+oak does. One atlas holds the colour and the share of the texel covered, the
+other the normal and the depth. Texels nothing covers carry what is nearest
+them, so no filter or mip brings a foreign colour into an edge.
+
+**The budget.** A kind of model is 1536 by 1536 texels twice, 6.3 MB on the
+device in blocks with their mips (`impostor.bytes`); a wood of eight kinds is
+50 MB however many trees it has. `--views` and `--cell` trade it: the size
+goes with the square of each, the error in metres with one over the cell.
+
+**Drawn.** The sheet is turned to the eye and pushed in and out by the depth
+of the three views nearest the direction it is seen from, so what it passes
+through, the fog and the occlusion meet it where the model's surface is.
+Each pixel follows its ray into the three pictures by their depth and mixes
+what it finds by how near each view is, so the picture turns without a step
+as the camera goes round. This is the octahedral impostor
+[Arycama's notes on impostors](https://arycama.github.io/2024/10/05/Imposters.html)
+describe, with three things of its own:
+
+- **The light is the scene's.** The hook gives the lit shader an albedo, a
+  normal, a roughness and a place, and the shader does the rest, so the sun,
+  the sky, wetness, clouds, fog and the shadows of other things fall on it by
+  the same code as on the model. The key light's shadow is looked up where
+  the model's surface is, not on the sheet
+  ([lit-hooks.md](lit-hooks.md#what-a-hook-reads-and-writes)).
+- **Leaves are not one leaf.** A texel holds many leaves, and light on their
+  mean normal is not the mean of the light on them. The normals are kept as
+  unnormalised means: how short one is says how far they were spread, and
+  each texel's normal is taken that far from the mean, the same way each
+  frame. Solid surfaces keep their mean.
+- **Thin things stay.** Where a texel is smaller than a pixel the share it
+  covers is kept as a share of the pixels, by a grain that is not the fade's.
+
+**The change** is made by the copies' distance levels
+([below](#distance-levels-for-an-instanced-models-still-copies)):
+`impostor.stand_in` gives the first part the stand-in and hides the others
+past the same distance. `impostor.distance` is where the stand-in's error is
+a pixel, and like every level's distance it is written for one lens and one
+height of frame and scaled for the camera's. The copies go on casting their
+shadows through the mesh they had, so a shadow does not change where the
+picture does.
+
+In the wind (`core.model_set_sway`) the stand-in leans as the first of the
+parts does, from the same foot at the same phase, so give the trunk the sway
+the leaves have.
+
+**What it does not do.** Its leaves do not flutter: the whole of it leans
+and rocks. It is one roughness and one metallic, the means over its
+surfaces, and carries no emission. Seen from under the horizon it is drawn as
+from the horizon. Rays (reflections, ray-traced shadows of other things)
+meet the model's mesh, not the pictures. OpenGL draws no stand-ins: the level
+before goes on there.
+
+`tests/test_far_impostor.ae` bakes a tree from a glTF file and holds the
+stand-in to it at that distance: from the side and from above, dry and wet,
+under a high sun and a low one, what it covers, its colour over the whole and
+block by block; and along a drive at 80 m/s across the change, that no part
+of the picture steps from what the trees alone would show.
+`benchmarks/bench_far_scenery.ae` measures a wood along a road with and
+without them.
+
 ### The crowd sorted on the device
 
 On Vulkan a crowd's per-frame sort into its tiers is a compute pass. The
@@ -471,7 +565,8 @@ by 1440 (8.8 to 17.1 fps).
 
 `AE3D_CLUSTERS=auto|on|off` (`core.CLUSTERS_*`, `renderer_set_clusters`)
 picks it: `auto`, the default, wherever the device has `multiDrawIndirect`
-and `drawIndirectFirstInstance`. A skinned mesh outside a crowd, a crowd's
+and `drawIndirectFirstInstance`. A model given distance levels of
+its own is drawn by those (#1978). A skinned mesh outside a crowd, a crowd's
 far tiers, a stream of points or a model with a program of its own is
 drawn whole, as is a mesh once it is edited, and the shadow pass draws
 every mesh whole (a crowd casts by its far mesh, as before). OpenGL 4.1
@@ -3583,10 +3678,24 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   those copies are drawn only into the shadow maps, which nobody magnifies.
 - No popping back and forth: a cluster that has gone coarser comes back only
   once it is 10% nearer than the distance it went at
-  (`core.INSTANCE_LOD_HYSTERESIS`). The engine has no dither path in its lit
-  and depth shaders to cross-fade two levels, and one would make those
-  pipelines discard, which costs the tiled GPU's hidden-surface removal and
-  the prepass (above) the fast depth path they are for.
+  (`core.INSTANCE_LOD_HYSTERESIS`).
+- At once, or faded. `core.model_set_instance_lod_fade(m, 0.25)` draws a
+  cluster's old level and its new one together for a quarter of a second,
+  each at the pixels the other leaves, by the grain a faded model goes by
+  (`model_set_fade`): every pixel is one of the two, none is open and none is
+  drawn twice, and the temporal pass folds the grain into an even change.
+  Only the clusters that are changing pay for it, drawn out of the depth
+  prepass by pipelines that discard; the rest keep the fast depth path. So a
+  row of trees does not change as a line, each cluster of a faded model
+  changes at a distance of its own within a twentieth of the one given, and
+  few begin in one frame. A change out of the view, and every change when the
+  camera is put elsewhere (a cut, a zoom of a quarter or more in one frame)
+  is at once. A level's meshes fade in the camera's picture; in the shadow
+  maps a change is at once. Each of the scene's cameras (the window's, and up
+  to seven views') fades by itself.
+- A level that stands in for the copies as a picture does is given with
+  `core.model_add_instance_stand_in(m, level, distance)`: the copies go on
+  casting through the mesh of the level before, and the change is faded.
 - The camera's opaque draws, their depth prepass and the sun's cascades take
   each copy at the camera's level, so a copy's shadow is cast by the mesh it
   is drawn with. A lamp's face chooses from the lamp, with no hysteresis and
@@ -3634,7 +3743,12 @@ and none twice, and that a decimated level keeps each material group's run.
 On both renderers: levels whose meshes are the model's own draw the picture
 the model draws without them, shadows included; a far level of its own
 draws in its own material; copies hidden past a distance are not drawn
-there and the near ones are drawn as they were.
+there and the near ones are drawn as they were, on a mesh big enough for the
+cluster cut too. Of the fades: an eye at 80 m/s has at most two clusters begin
+in a frame and each done in a quarter of a second; a tree's wood and its
+leaves change cluster by cluster in the same frames; a camera put elsewhere
+fades nothing; and half way through a change to a copy of the model's own mesh
+the picture is the one without levels.
 
 ### A mesh for the shadow maps alone
 

@@ -16,7 +16,7 @@ engine, as the wheat's are ([pushers.md](pushers.md#in-a-programs-own-hooks));
 the one below carries pushers of its own instead, to show a captured struct.
 
 ```aether
-wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *LitHooks {
+wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture, aside: vec3) -> *LitHooks {
     return lithooks.hooks("wheat") {
         vertex() quote | v: HookVertex | {
             shift = splat3(0.0)
@@ -38,8 +38,8 @@ wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture) -> *
         surface() quote | s: HookSurface | {
             glow = tint * rgb(texture(straw, s.uv)) * sheen + vec3(s.data.z, 0.0, 0.0)  // a red of the instance's own
             return HookSurface { albedo: s.albedo, normal: s.normal, rough: s.rough, metal: s.metal, occlusion: s.occlusion,
-                                 emissive: s.emissive + glow, alpha: s.alpha, position: s.position, uv: s.uv,
-                                 colour: s.colour, eye: s.eye, time: s.time, data: s.data }
+                                 emissive: s.emissive + glow, alpha: s.alpha, position: s.position + aside, uv: s.uv,
+                                 colour: s.colour, eye: s.eye, time: s.time, data: s.data, face: s.face }
         }
     }
 }
@@ -57,7 +57,7 @@ A model is drawn with them by `lithooks.attach`, its hooks' textures named
 in its block, on either backend:
 
 ```aether,fragment
-lithooks.attach(stalks, wheat(push, 1.0, tint, 0.5, straw), wheathooks_spirv.wheat()) {
+lithooks.attach(stalks, wheat(push, 1.0, tint, 0.5, straw, splat3(0.0)), wheathooks_spirv.wheat()) {
     hook_texture(lithooks.SURFACE_HOOK, 0, straw_texture)    // engine.texture_new's, a loaded texture's
 }
 ```
@@ -109,12 +109,22 @@ for a cutout, not the hook's.
 | `occlusion` | how much of the sky the surface sees by its bakes, the mesh's times its material's map: 1 all of it | yes: what the sky's and the probes' light on it is scaled by, diffuse and reflected, and no light's (#1912). A road under a car that knows where the car is lowers it there, and keeps the sun beside it. Where the rays measure the sky (`engine.set_ray_occlusion`), the darker of the two counts |
 | `emissive` | a light of the surface's own, added after the lighting and before the fog (none as given) | yes |
 | `alpha` | the texture's alpha | yes: times the material's, as the texture's was |
-| `position` | where the pixel is | no |
+| `position` | where the pixel is | for the key light's shadow alone: where it is looked up, in its map, in a key lamp's cube and by the sun's rays |
 | `uv` | its uv | no |
 | `colour` | its tint | no |
 | `eye` | the camera | no |
 | `time` | the wind's clock | no |
 | `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | no |
+| `face` | the way the mesh faces there, in the world: the interpolated normal, not the normal map's | for the key light's shadow alone: the way its lookup is lifted off the surface |
+
+A hook that gives `position` or `face` back as they were changes nothing of
+the frame. One that moves them is a flat stand-in for a surface that is not
+flat (an impostor's sheet, [rendering.md](rendering.md#impostors-of-still-models)):
+its shadow falls where the surface it stands in for has it. What is drawn
+does not move with them: the pixel's depth, the fog in front of it, its
+reflections, the clouds' shadow, the lights' distance and the shadows of the
+lamps that are not the key light go by where the mesh is. To move those,
+move the vertex.
 
 A section's cap (a cut model's inside) is not hooked.
 
@@ -209,6 +219,22 @@ Where it is, a backend at a time:
 written by the lit vertex shaders and the crowd's (zeros): the one cost an
 unhooked draw pays for it, four floats interpolated a pixel.
 
+### The frame's turn
+
+A hook that draws by a grain (a cut-out by chance, so a share of the pixels
+is kept) turns it a frame at a time for the temporal pass to fold, and holds
+it still where there is none. `turn: FrameTurn`, captured as
+`lithooks.frame_turn()`, is that: `turn.turn` is filled by the renderer
+before each frame's draws, a new place from 0 to 1 while the frames are
+folded and 0 while they are not. Nothing is placed or set by the program, as
+with a `WorldPushers`.
+
+### Models that share hooks
+
+Hooks made one by one from the same SPIR-V (a forest of impostors, each kind
+with its own pictures and its own size) share their pipelines: only the
+first is built. Each model's captures and textures are its own.
+
 ## The API
 
 | Call | What it does |
@@ -227,6 +253,7 @@ unhooked draw pays for it, four floats interpolated a pixel.
 | `core.model_set_lit_hooks(m, h, spirv) -> bool` | The same without the block; false, said, when `spirv` was made for other hooks. Null `h` takes them away. |
 | `core.model_set_lit_hook_texture(m, hook, k, texture)` | The texture handle the hook `hook` (`VERTEX_HOOK`, `SURFACE_HOOK`) samples as its `k`th. |
 | `core.model_has_lit_hooks(m)` | Whether the model is drawn with hooks. |
+| `lithooks.frame_turn() -> FrameTurn` | The frame's turn, to be captured ([above](#the-frames-turn)). |
 | `lithooks.per_instance(m) { instance_data(k, x, y, z, w) }` | Each instance's own data ([above](#each-instances-own-data)); `instance_data` is named in `attach`'s block too. |
 
 The stages, as `ae3d.vkspirv` names the scene's own: `LIT_VERTEX`
@@ -487,7 +514,10 @@ stalk lifted by its data (the pick finding it above where it stood, the
 stalk beside it unchanged to the channel), the last reddened through
 `HookSurface.data` (nothing left of it changing); data set back to zeros by
 the bulk setter is the frame with none, to the channel, and data on every
-stalk with the hooks taken away is the unhooked frame. A field of 64 small
+stalk with the hooks taken away is the unhooked frame. A card under a board
+that shades it is as light as with the board gone once its hook gives a
+place over the board as `position`, by the shadow map, by a key lamp's cube
+and by the rays, and the floor beside it stays in the shadow. A field of 64 small
 cubes, each lifted by its own data through the hook and drawn still long
 enough to be cut into clusters, is the field placed that high by its
 matrices (6 channels of 57,600 differ by more than 8 on OpenGL, none on
