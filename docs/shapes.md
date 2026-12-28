@@ -15,7 +15,10 @@ rock = loader.icosahedron(1.0, 1)
 
 Every round shape turns about y and every shape is centred on the origin,
 wound counter-clockwise seen from outside, so face culling hides only its
-far side. Segment counts below 3 are taken as 3. A shape's texture
+far side. A new engine draws no back faces (#1743): a sheet seen from both
+sides says so on its material (`core.model_set_double_sided`), and
+`engine.set_face_culling(e, false)` draws every face from both sides.
+Segment counts below 3 are taken as 3. A shape's texture
 coordinates run 0 to 1 across it unless the table says otherwise.
 
 ## The first shapes
