@@ -3638,7 +3638,9 @@ temporal pass on it is within half a pixel of the surface.
 A view is a camera drawn into a texture of its own, at a size of its own,
 before the frame that shows it: `core.backend_view_new(backend, w, h)`, then
 each frame `backend_view_render(backend, view, camera, light)` (the engine's:
-`engine.view_new`, `engine.view_render(e, view, camera)`). A material shows it
+`engine.view_new`, `engine.view_render(e, view, camera)`, or for a picture the
+frame itself shows `engine.view_render_deferred`, which shares the window's
+scene, below). A material shows it
 (`engine.view_show`, `core.material_set_texture_id(material,
 backend_view_texture(...))`) as paint: a monitor, a portal, a minimap on a
 wall. A mirror shows it as its own light instead (`engine.view_show_light`,
@@ -3736,11 +3738,31 @@ cost to what it shows:
   field keeps a slot is made the first time a view is drawn. `tests/test_view`
   counts the waits, and draws five views in a frame with a ball put elsewhere
   for each.
+- **Drawn with the window's frame it shares the scene** (#1653).
+  `engine.view_render_deferred(e, view, camera)` keeps the view for the
+  start of the next frame the engine draws, as UE's scene captures are
+  (`CaptureSceneDeferred`). The first camera of that frame prepares what
+  does not depend on a camera: it sends the edits, chooses the levels and
+  the poses for the nearest of the cameras, and builds the rays' structure.
+  The other views and the window draw from it. A model that stands in no
+  camera's rays is out of the structure as before; one near any camera is
+  in it for all of them. What a camera sees stays its own: its cascades and
+  its lamps' shadows, its lights' clusters, its grass, its culling. A view
+  drawn in an update by `engine.view_render` is drawn of the scene as it is
+  at that moment, so it prepares everything for itself and the window does
+  it again: use that where a picture is wanted now, and the deferred one for
+  a mirror, a monitor or a split screen. Asked for twice it is drawn once,
+  from the camera asked for last; the camera is read when the frame is
+  drawn, and must live until then. Where a crowd the device sorts is traced
+  the cameras do not share, since its sort is a camera's.
+  `tests/test_views_together` holds the pictures to those of
+  `engine.view_render` to the bit, and counts the structures: three a frame
+  for a window and two views on their own, one together.
 - **Its rays carry no probe records** (#1653). Only the window's frame
-  traces the probes, so a view's frame builds its ray structure without
-  them (`vkrays.set_frame_probes`). Before, a view wrote a probe record for
-  every traced model and every crowd pose frame and nothing read them. A
-  crowd's figures keep their custom index all the same: where no probe
+  traces the probes, so a frame of a view on its own builds its ray
+  structure without them (`vkrays.set_frame_probes`); one that shares the
+  window's scene draws from a structure that has them. A crowd's figures keep
+  their custom index all the same: where no probe
   records are written, it names cut-out table entries held empty for them
   ahead of the models' entries, so a reflection that hits a figure finds no
   surface rather than another model's.

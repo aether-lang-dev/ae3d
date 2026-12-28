@@ -37,7 +37,7 @@ import ae3d.geometry
 
 exports (
     Blas, start, stop, input_usage, address_of, blas_build, blas_free,
-    begin, view_forget, reserve, add, add_still, kept_now, written_now, add_one, build, empty, structure,
+    begin, share_begin, share, view_forget, reserve, add, add_still, kept_now, written_now, add_one, build, builds, empty, structure,
     RAY_SHADOW, RAY_PROBES, RAY_MIRROR, set_frame_reflections, set_frame_probes, reflections, reflections_now, RAY_CUT, query, set_shadows, shadows, shadows_requested, shadows_now, set_frame_shadows, set_frame_occlusion, occlusion_now, set_probes, probes, traced, set_reach, reach_now, set_budget, budget, figures,
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
@@ -86,6 +86,7 @@ struct RayFrame {
     range_memory: ptr
     range_mapped: ptr
     built_empty: bool
+    read: long                     // the last frame that traced it
 }
 
 // The instances a structure is built from (mapped: the static scene's are
@@ -144,6 +145,7 @@ var g_appended = false
 var g_reserved = false
 var g_locked = false
 var g_ready = false
+var g_built = false                // g_ready as the build left it, for a frame that shares it
 
 // The still models' records kept from frame to frame (#1642), as UE5's GPU
 // scene keeps its primitives and writes only those marked dirty. Each
@@ -569,8 +571,15 @@ begin(view: int, serial: long) {
     g_skin_started = false
     g_skinned_now = 0
     g_kept_now = 0
+    g_built = false
     if !g_query { return }
     skins_collect()
+    // The last frame that traced this slot's structure, one that shared it
+    // among them: done, but where a frame that shared was the slot's last and
+    // the one it was built for never came.
+    f = frame_at(vkhost.scene_slot())
+    vkhost.settle(f.read)
+    f.read = serial
     if g_ring == null { g_ring = vkviewring.ring_new() as ptr }
     ring = g_ring as *ViewRing
     g_place = vkviewring.ring_take(ring, view, serial)
@@ -590,6 +599,27 @@ begin(view: int, serial: long) {
     s = records_at(g_place)
     s.kept_valid = s.kept_used
     s.kept_used = 0
+}
+
+// A frame that traces the structure another built for the same picture of
+// the scene (#1653) begins: nothing to trace until share, as in a frame
+// that builds its own before it has.
+share_begin() { g_ready = false }
+
+// And has it, in place of a build: the structure, the records and the posed
+// figures in it are frame `serial`'s too, kept until it is done.
+share(serial: long) {
+    if !g_query { return }
+    g_ready = g_built
+    frame_at(vkhost.scene_slot()).read = serial
+    if g_ring != null { vkviewring.ring_read(g_ring as *ViewRing, g_place, serial) }
+    i = 0
+    while g_skins != null && i < g_skin_span {
+        k = skin_at(i)
+        if k.in_use && k.posed_frame == g_serial { k.posed_frame = serial }
+        i = i + 1
+    }
+    g_serial = serial
 }
 
 // The records the frame found kept from its view's last frame in this place.
@@ -678,7 +708,7 @@ buffer_barrier(commands: ptr, buffer: @keep ptr, src_access: int, dst_access: in
 // count the build reads starts at those and the sorts add theirs on the
 // device.
 reserve(count: int, static_count: int) -> bool {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || count <= 0 || vkhost.pass_open() { return false }
     if !frame_reserve(frame, count) { return false }
     f = frame_at(frame)
@@ -787,7 +817,7 @@ add(address: long, matrices: ptr, count: int, mask: int, record: int) {
 // only when the call's records in this view's buffer are not already these
 // (the kept records above).
 add_still(address: long, matrices: ptr, count: int, mask: int, record: int, ident: long, stamp: long) {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || count <= 0 || matrices == null || address == 0 { return }
     if g_static > 0 {
         // Into the slots reserved for the static scene; past them the
@@ -840,13 +870,18 @@ add_one(address: long, matrix: ptr, mask: int, record: int) {
 // With no instance there is nothing to trace: the rays are off this frame.
 build() -> bool { return build_frame(false) }
 
+// The structures built so far, over every frame: what a test counts the
+// frames that share one by (#1653).
+var g_builds = 0
+builds() -> int { return g_builds }
+
 // Even an empty scene needs a valid binding (#405). Only reuse a
 // structure actually built empty. After the last model is removed, a
 // populated slot still points at its geometry and DDGI can trace that
 // stale address while lighting the sky. Rebuild once per slot on the
 // transition to empty, then retain the zero-instance structure.
 empty() -> bool {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || vkhost.pass_open() { return false }
     f = frame_at(frame)
     if f.structure != null && f.built_empty { return true }
@@ -857,11 +892,12 @@ empty() -> bool {
     g_appended = false
     if !build_frame(true) { return false }
     g_ready = false                // built, but nothing in it to trace
+    g_built = false
     return true
 }
 
 build_frame(allow_empty: bool) -> bool {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || vkhost.pass_open() { return false }
     count = g_count
     if count == 0 && !g_appended && !allow_empty { return false }
@@ -982,6 +1018,8 @@ build_frame(allow_empty: bool) -> bool {
     free(barrier as ptr)
     f.built_empty = count == 0
     g_ready = true
+    g_built = true
+    g_builds = g_builds + 1
     return true
 }
 
@@ -1052,7 +1090,7 @@ instances() -> ptr {
     if g_place < 0 { return null }
     return records_at(g_place).instances
 }
-counter() -> ptr { return frame_at(vkhost.frame_slot()).range }
+counter() -> ptr { return frame_at(vkhost.scene_slot()).range }
 limit() -> int { return g_limit }
 statics() -> int { return g_static }
 reserved() -> bool { return g_reserved }
@@ -1970,7 +2008,7 @@ skin_pose(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
         g_skinned_now = g_skinned_now + 1
         return true
     }
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     into = skin_palette(k, frame)
     if into == null { return false }
     memcpy(k.last_palette, palette, palette_bytes)
