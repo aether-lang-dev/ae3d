@@ -59,6 +59,31 @@ fog (`engine.set_volumetric_fog`, Vulkan's `vkfog`) had its own height
 falloff already and is untouched; this is the distance fog both renderers
 draw. The sky is not fogged by it.
 
+## Its light from the sky (#1935)
+
+A fog has a colour, and the sky has another at every hour, under every overcast
+and to either side of the sun: what the fog hides ended in a band along the
+horizon. `core.fog_with_sky(f, share)` takes that share of the fog's light from
+the sky where the eye looks and the rest from its colour:
+
+```aether
+engine.set_fog(e, core.fog_with_sky(core.fog_distance(20.0, 400.0, core.vec3(0.7, 0.75, 0.8), 1.0), 1.0))
+```
+
+At 1 the far edge of the ground meets the sky, whatever the hour; in between, a
+fog keeps a tint of its own. The default is 0, the fog as it was. The sky is
+the one the scene is lit by (its clouds, its overcast, an environment map, or
+the clear colour where there is none), read from the map the lit shader already
+has: one read for a fogged pixel, none at 0. The scene's surfaces, its grass and
+the water take it, on Vulkan and OpenGL; the volumetric fog and the murk under
+water go by the fog's colour. The Environment component keeps it (`fog sky
+light`), and every weather's fog has all of it (`ae3d.weather`).
+
+![The same rain an hour before sunset; left the fog of one colour, right the fog lit by the sky](images/fog-sky.png)
+
+`tests/test_fog_sky.ae` draws the seam toward a low sun, away from it and across
+it, where the sky's colours are 99 of 255 apart.
+
 ## Pictures
 
 `examples/smooth_terrain` at its own camera on OpenGL, its fog brought in to

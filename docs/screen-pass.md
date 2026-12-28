@@ -180,6 +180,134 @@ as it is now. `tests/test_quote_native.ae` holds it to `cpu_run`, within
 quote run for each index of a range, is written out the same way
 ([compute.md](compute.md)).
 
+## With nothing else of the engine
+
+`ae3d.glpass` draws a quoted pixel shader in whatever OpenGL 4.1 context is
+current -- a toolkit's (a `GtkGLArea`, aether-ui's `gpuview`) or
+`ae3d.offscreen`'s -- with no scene, renderer or window of ae3d's:
+
+```aether,fragment
+p = glpass.pass_new(s)                          // the program's quoted shader
+_t = gpu.set_float(s, "time", t)                // each frame, its inputs by name
+if !glpass.pass_draw(p) { println(glpass.pass_error(p)) }   // the bound framebuffer's viewport
+ok = glpass.pass_run(p, 64, 1, out)             // or 64 numbers, read back
+glpass.pass_free(p)
+```
+
+`pass_run` is for work a compute shader would do, which OpenGL 4.1 has none
+of: the shader draws into a picture of floats, and the red of each pixel is
+read back as an `f32`, a row at a time from `uv`'s y 0. It waits for the GPU.
+Kernels on Vulkan are [compute.md](compute.md).
+
+A toolkit can lose its context and make another: GTK does when the widget is
+realized again. Then call `pass_lost(p)` on every pass that has drawn in the
+old one, those only `pass_run` uses as well, and the next draw makes all of it
+again. The pass keeps a copy of each list it has sent, so a list may be freed
+once it is drawn, and is not needed again here.
+
+A list the shader reads is a `Floats` or `Vec4s` it captures, read with
+`floats_at_i` or `vec4s_at_i` and replaced with `pass_set_floats` or
+`pass_set_vec4s`; an index past its end is undefined. A shader that samples a
+texture is refused. So, on OpenGL in any shader, are `ints_at_i`, `floats_at`
+and `vec4s_at`: a buffer there is a texture of floats, and `gpu.last_error()`
+says which call to use instead.
+
+Both calls leave OpenGL's state as the caller had it, and set aside what would
+change the result (blending, the depth, scissor and stencil tests, culling, the
+colour mask, the pixel store). `tests/test_glpass.ae` turns all of those on
+first and holds the numbers to the same functions run in Aether.
+
+### The same on Vulkan and on Metal
+
+`ae3d.vkpass` and `ae3d.mtlpass` are its twins, their calls named alike, for a
+program that would have no OpenGL. They draw into a view: a window a toolkit
+owns, or a picture with no window.
+
+```aether,fragment
+v = vkpass.view_new(kind, display, handle, w, h)         // aether-ui's native_view, say
+p = vkpass.pass_new(s, shaders_spirv.rings())            // mtlpass.pass_new(s)
+_t = gpu.set_float(s, "time", t)
+if !vkpass.pass_draw(p, v) { println(vkpass.pass_error(p)) }   // drawn and shown
+ok = vkpass.pass_run(p, 64, 1, out)                      // or 64 numbers, read back
+vkpass.pass_free(p)
+vkpass.view_free(v)                                      // before its window goes
+vkpass.close()
+```
+
+| `ae3d.glpass` | `ae3d.vkpass` | `ae3d.mtlpass` |
+|---|---|---|
+| `pass_new(shader)` | `pass_new(shader, spirv)` | the same as OpenGL's |
+| `pass_draw(p)`, the bound framebuffer | `pass_draw(p, view)`, and shows it | as Vulkan's |
+| `glViewport` | `view_resize(view, w, h)`, in pixels | as Vulkan's |
+| `glReadPixels` | `view_pixels(view, out)`: RGBA, the top row first | as Vulkan's |
+| `pass_lost(p)` | nothing: what is lost is made again | as Vulkan's |
+| `pass_run`, `pass_set_floats`, `pass_set_vec4s`, `pass_error`, `pass_draws`, `pass_free` | the same | the same |
+
+A shader `ae3d.glpass` draws, both others draw. `uv`, `frag_coord()` and
+`dfdy()` run up in each. A draw waits for the one before it. What differs:
+
+- Vulkan and Metal read what OpenGL has no form of too: an `Ints`
+  (`ints_at_i`, `pass_set_ints`), and lists by `floats_at` and `vec4s_at`.
+- Vulkan compiles no GLSL, so its pass is made with the shader's SPIR-V, which
+  `quotegen.add_pass` writes at the program's build. Metal compiles its own
+  language, written from the quote at the first draw.
+- Vulkan's device is the renderer's when one is open. Metal's is its own.
+- Metal reads seven lists beside a shader's values, or eight with none.
+
+`picture_new(w, h)` makes a view with no window: draw, `view_pixels`, and hand
+the picture to whatever shows it. Every pixel is then copied twice a frame.
+
+### Shared with GTK4, on Vulkan
+
+GTK4 has no window to give an engine, but it draws an image that lies in the
+GPU's memory without copying it. `vkpass.shared_new` makes a view of a few such
+images (Linux dmabufs, laid out as the toolkit asks), and `pass_draw` draws into
+one the toolkit is not reading. aether-ui's `frame_view` is the other end:
+
+```aether,fragment
+n = frame_view_layouts(0x34324258, layouts, 256)         // DRM's "XB24"
+v = vkpass.shared_new(layouts, n, w, h)                  // null: picture_new, and frame_view_pixels
+...
+if vkpass.pass_draw(p, v) {
+    f = vkpass.view_frame(v)                             // null while the toolkit has them all
+    if f != null {
+        count = vkpass.frame_planes(f, planes)           // 12 ints: fd, stride, offset a plane
+        if frame_view_show(id, f, w, h, vkpass.frame_format(f), vkpass.frame_layout(f), planes, count) == 0 {
+            vkpass.frame_done(f)                         // it would not take it
+        }
+    }
+}
+...
+on_frame_view_done(id) callback |f: ptr| { vkpass.frame_done(f) }
+```
+
+Every frame `view_frame` gives is given back once by `frame_done`, even after
+its view or the device has gone; until then nothing draws into it. Neither side
+waits on the CPU: the dmabuf carries the draw's fence (Linux 6.0; before it,
+`pass_draw` waits). `shared_new` gives null where the driver shares no image in
+a layout the toolkit takes, as everywhere but on Linux, and
+`view_error(null)` says why.
+
+On AMD's Mesa driver, memory GTK has had is used again and never freed: freeing
+it there corrupts the driver's addresses when GTK draws in OpenGL (Mesa 26.2.4,
+seen with no ae3d in the program). It is taken in steps of a half, so what a
+window dragged out leaves behind is a few times its largest frame.
+
+`tests/test_vkpass.ae` and `tests/test_mtlpass.ae` draw the shaders
+`tests/test_glpass.ae` does, and Vulkan's reads shared images as a toolkit has
+them. None of the modules needs GLFW on the link line
+(`scripts/check_alone.sh`; on Windows `ae3d.glpass` still does).
+
+### An example
+
+`examples/ui/shader_view.ae` is a window of aether-ui's with such a shader in
+it, `shader_view_vulkan.ae` the same on Vulkan and `shader_view_metal.ae` on
+Metal. They need an aether-ui checkout, so the editor's script builds them:
+
+```bash
+./editor/build_editor.sh examples/ui/shader_view.ae shader_view && ./build/shader_view
+```
+
 ## Checked by
 
 `examples/screen_pass.ae` draws the same picture on Vulkan and on OpenGL,

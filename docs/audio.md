@@ -39,6 +39,13 @@ object given to `set_listener` (a player's head). `engine.update` runs the
 late phase too, so the editor's engine places sources as the game's loop
 does.
 
+When cutting to a moving listener, call
+`set_listener_motion(e, object, velocity)` with its incoming world
+velocity in m/s. Pass `null` for the camera. All sources use that
+velocity for one placement, then measure movement from the new position.
+An ordinary `set_listener` starts at rest. The last call before placement
+wins, even when the listener stays on the same object.
+
 - **Distance.** Full volume within `min_distance`, then `min / d`, the
   inverse of the distance (the physical falloff, and Unity's logarithmic
   rolloff). Held at its value at `max_distance` beyond that.
@@ -49,6 +56,24 @@ does.
   movement over the frame. `set_doppler` scales the shift (0 turns it off),
   and the pitch is kept between half and double.
 
+### A separate stereo viewpoint
+
+A microphone can stand across the road from a camera. To place
+direct sounds on the side shown in the picture, call
+`set_pan_view(e, origin, right)` with the view's world position and
+right vector. The engine copies both values and normalises the axis.
+Update them as the view moves or turns. An invalid axis, non-finite
+pose or missing audio system returns false and leaves the previous
+setting in place.
+
+The override belongs to this audio system until `clear_pan_view(e)`
+or teardown. Changing the listener keeps it. With no override, pan
+follows the listener as usual. A source at the pan origin is centred.
+The physical listener still determines distance and Doppler, including
+when it coincides with the source. View motion changes no pitch.
+Spatial share scales the direct pan as usual and explicit reflection
+pans retain their own bearings.
+
 A source that is not spatial (music, a voice in the player's head) plays
 centred at its own volume.
 
@@ -58,6 +83,13 @@ object carries several sources where they are: a car's exhaust outlets, its
 intake, each tyre. `source_position` is where it is heard from in the world.
 As Unreal's components on a vehicle's sockets and Wwise's multi-position
 emitters.
+
+Use `set_offset` for a moving emitter such as a sliding door handle.
+Its motion contributes to Doppler. Use `set_emission_offset` when sound
+is distributed over a body and the balance changes, for example between
+two contact patches. It takes the same local metres. Pan and distance
+follow the new point. Doppler follows the physical motion of that point
+on the body, including rotation, and ignores the change in balance.
 
 A source's gain is ramped through the frame to the frame's new value,
 never set in a step. Set once a frame, a moving source's gain went up and
@@ -193,7 +225,8 @@ hits play on EFFECTS, placed where they are.
 
 - **Rain and wind.** The rain's volume is the weather's intensity (in rain
   and storms). The wind's is its speed over 25 m/s; a storm gusts at 1.8
-  times its wind.
+  times its wind. Both come and go with a weather that changes
+  (`weather_turn`).
 - **Thunder.** Each lightning flash now records how far off it struck, half
   a kilometre to six (`weather_strike_distance`). Its thunder is heard that
   distance over 343 m/s later, at a volume of 1000 / d, kept between 0.15
@@ -602,6 +635,24 @@ and faded into their start so the loop runs on without a seam. Made from
 noise that lay in -1.5 to -0.5, through a resonator that passed it, the
 squeal was 0.93 of its power under 100 Hz, a thump stepping with its level
 rather than a squeal (Paddock, #1543).
+
+When cars launch together the same noise can add in step or cancel.
+Give each a stable seed on the first call to `car.sound` (#1879).
+For example, for a 2.5 s loop on the car numbered `id`, use
+`car.sound(c, cylinders, id as long, 120000)`. The last two arguments
+are the seed and the frame count at 48 kHz before pitch changes.
+Omit both to keep the shared one-second waveform (seed 5).
+Set up the squeal before attaching recorded or generated engine
+voices. A repeat call keeps the sources already attached. Initial
+setup returns false for fewer than ten frames, which leave no crossfade,
+or a frame count whose four-byte samples overflow a signed byte count.
+
+The noise changes with the seed. The 1.1 kHz resonance, slip response
+and mix stay the same. Each new loop matches the original's RMS at
+setup, limited to unit peak. The source keeps one mono copy at four
+bytes a frame, so 24 loops of 120,000 frames take 10.99 MiB in place
+of 4.39 MiB. The generator's temporary samples are freed during setup.
+There is no additional work in a physics step or a mix block.
 
 The ground under the wheels is heard too (#1545). `car.surface_sound(c,
 material, samples, frames, rate, made_at, level)` gives the ground of a

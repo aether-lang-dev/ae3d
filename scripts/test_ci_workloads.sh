@@ -166,6 +166,7 @@ check_split() {
         case "$tier:$k/$n" in
             leaks:0/4)
                 grep -Fxq tests/test_gpu_ssao.ae "$tmp/part"
+                grep -Fxq tests/test_stream.ae "$tmp/part"
                 if grep -Eq '/test_(horde_scale|engine_voice)[.]ae$' "$tmp/part"; then exit 1; fi ;;
             leaks:1/4)
                 for name in test_gpu_sky test_crumple test_deaths test_knockdowns; do
@@ -174,7 +175,7 @@ check_split() {
             leaks:2/4)
                 grep -Fxq tests/test_get_up_pair.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part"
-                grep -Fxq tests/test_stream.ae "$tmp/part" ;;
+                if grep -Fxq tests/test_stream.ae "$tmp/part"; then exit 1; fi ;;
             leaks:3/4)
                 grep -Fxq tests/test_balance.ae "$tmp/part"
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
@@ -569,13 +570,17 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     }
     start_early_leak test_balance
     wait "$early_leak_pid" || true
+    isolated=test_engine_voice start_early_leak test_shallow
+    test "$early_leak_name" = test_balance
+    start_early_leak test_shallow
+    wait "$early_leak_pid"
     start_early_leak test_envimage
     wait "$early_leak_pid"
     start_early_leak test_turn_spot
     wait "$early_leak_pid"
     start_early_leak test_balance
-    run_leak_pool test_balance test_other test_turn_spot test_envimage
-    test "$(cat "$tmp/reused")" = "$(printf '%s\n' test_balance test_envimage test_turn_spot test_other)"
+    run_leak_pool test_balance test_other test_turn_spot test_envimage test_shallow
+    test "$(cat "$tmp/reused")" = "$(printf '%s\n' test_balance test_shallow test_envimage test_turn_spot test_other)"
     test "$(cat "$tmp/balance-report")" = "1 leak for 64 total leaked bytes"
 )
 

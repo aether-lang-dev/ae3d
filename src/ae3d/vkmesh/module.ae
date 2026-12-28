@@ -611,11 +611,13 @@ forget(with_structures: bool) {
 // names no skin stream: its vertex shader holds what one would read.
 //
 // An instance stream that moves every frame is written in place into a
-// ring of host-visible buffers, one per frame in flight, and the frame's
-// draws bind that frame's. Nothing is waited for and nothing destroyed:
-// the slot a frame writes was last read by the frame whose fence the
-// frame's start already waited on. Made on the first update, sized to the
-// largest stream seen. A stream of points is eight floats an instance,
+// ring of host-visible buffers, and the frame's draws bind the one it
+// wrote. Nothing is waited for and nothing destroyed: the one written is
+// the one drawn longest ago, whose last frame's fence the frame's start
+// already waited on. Two of them where the stream is written once a frame
+// of the window's; written for each camera of one, it takes as many more as
+// it needs, to RING_MOST. Made on the first update, sized to the largest
+// stream seen. A stream of points is eight floats an instance,
 // drawn through the point pipelines, whose second binding strides by that.
 struct VKMeshSlot {
     vertex_buffer: ptr
@@ -628,9 +630,11 @@ struct VKMeshSlot {
     jointed: bool                    // its stream has joints a skeleton poses
     index_count: int
     in_use: bool
-    ring: ptr                        // VkBuffer[FRAMES]
-    ring_memory: ptr                 // VkDeviceMemory[FRAMES]
-    ring_mapped: ptr                 // void*[FRAMES]
+    ring: ptr                        // VkBuffer[RING_MOST]
+    ring_memory: ptr                 // VkDeviceMemory[RING_MOST]
+    ring_mapped: ptr                 // void*[RING_MOST]
+    ring_drawn: ptr                  // long[RING_MOST]: the frame each was last drawn in
+    ring_made: int                   // how many of them there are
     ring_size: int
     streaming: bool
     points: bool
@@ -642,7 +646,7 @@ struct VKMeshSlot {
     copies: int                      // the instances it was last packed with
     // Which of the ring is bound (-1 before the first), and for each of the
     // ring what changed since it was last written (docs/instance-uploads.md):
-    // int[FRAMES * PENDING_WORDS], a count of [lo, hi) places then the
+    // int[RING_MOST * PENDING_WORDS], a count of [lo, hi) places then the
     // places, the count -1 for the whole stream.
     ring_at: int
     pending: ptr
@@ -651,7 +655,8 @@ struct VKMeshSlot {
     borrowed: bool
 }
 
-const FRAMES = 2
+const RING_FIRST = 2
+const RING_MOST = 4
 // The ranges a ring buffer keeps of what changed since it was written; more
 // and it is written whole.
 const PENDING = 128
@@ -663,10 +668,9 @@ const PENDING_WORDS = 1 + PENDING * 2
 // It used to be destroyed behind vkDeviceWaitIdle, the whole device drained
 // at each: a stream that crept upward (an emitter one particle fuller) did
 // that every frame it grew, and a game of two hundred small emitters spent
-// two fifths of its frame there. Now it waits here instead, stamped with how
-// many frames had begun, and goes once FRAMES more have: the start of a frame
-// waits for the fence of the frame FRAMES before it, so by then every frame
-// that could have bound it has finished.
+// two fifths of its frame there. Now it waits here instead, stamped with the
+// last frame begun, and goes once that frame is done on the device: by then
+// every frame that could have bound it has finished.
 // It waits in ae3d.vkhost's queue with the images, freed a frame's share at
 // a time (vkhost.FREE_NS).
 retire(buffer: @keep ptr, memory: @keep ptr) { vkhost.buffer_retire(buffer, memory, null, true) }
@@ -693,8 +697,16 @@ slot_at(handle: int) -> *VKMeshSlot { return (g_slots + (handle - 1) * sizeof(VK
 in_range(handle: int) -> bool { return handle > 0 && handle <= g_slot_capacity }
 drawable(handle: int) -> bool { return in_range(handle) && slot_at(handle).in_use }
 
-// What a draw binds of the mesh or stream under `handle`.
-vertex_buffer(handle: int) -> ptr { return slot_at(handle).vertex_buffer }
+// What a draw binds of the mesh or stream under `handle`: a ring's is the
+// frame's now, and written again only once the frame is done.
+vertex_buffer(handle: int) -> ptr {
+    s = slot_at(handle)
+    if s.streaming && s.ring_at >= 0 {
+        drawn = (s.ring_drawn as long[])[0..RING_MOST]
+        drawn[s.ring_at] = vkhost.frames_begun()
+    }
+    return s.vertex_buffer
+}
 index_buffer(handle: int) -> ptr { return slot_at(handle).index_buffer }
 index_count(handle: int) -> int { return slot_at(handle).index_count }
 // Its second stream's buffer (joints, weights, second UV set, colour), null
@@ -776,18 +788,28 @@ slots() -> int {
 // The ring's buffers retired, for the frames in flight that may draw them.
 retire_ring(s: *VKMeshSlot) {
     if s.ring != null {
-        ring = (s.ring as ptr[])[0..FRAMES]
-        memories = (s.ring_memory as ptr[])[0..FRAMES]
+        ring = (s.ring as ptr[])[0..RING_MOST]
+        memories = (s.ring_memory as ptr[])[0..RING_MOST]
         for i in 0..ring.len {
             retire(ring[i], memories[i])
         }
-        free(s.ring)
-        free(s.ring_memory)
-        free(s.ring_mapped)
     }
+    ring_forget(s)
+}
+
+// The ring's own arrays gone, its buffers let go of already.
+ring_forget(s: *VKMeshSlot) {
+    if s.ring != null { free(s.ring) }
+    if s.ring_memory != null { free(s.ring_memory) }
+    if s.ring_mapped != null { free(s.ring_mapped) }
+    if s.ring_drawn != null { free(s.ring_drawn) }
+    if s.pending != null { free(s.pending) }
     s.ring = null
     s.ring_memory = null
     s.ring_mapped = null
+    s.ring_drawn = null
+    s.pending = null
+    s.ring_made = 0
     s.ring_size = 0
     s.streaming = false
 }
@@ -795,9 +817,9 @@ retire_ring(s: *VKMeshSlot) {
 free_ring(s: *VKMeshSlot) {
     d = vkhost.device()
     if s.ring != null {
-        ring = (s.ring as ptr[])[0..FRAMES]
-        memories = (s.ring_memory as ptr[])[0..FRAMES]
-        maps = (s.ring_mapped as ptr[])[0..FRAMES]
+        ring = (s.ring as ptr[])[0..RING_MOST]
+        memories = (s.ring_memory as ptr[])[0..RING_MOST]
+        maps = (s.ring_mapped as ptr[])[0..RING_MOST]
         for i in 0..ring.len {
             mapped = maps[i]
             memory = memories[i]
@@ -806,15 +828,8 @@ free_ring(s: *VKMeshSlot) {
             if buffer != null { vk.vkDestroyBuffer(d, buffer, null) }
             if memory != null { vk.vkFreeMemory(d, memory, null) }
         }
-        free(s.ring)
-        free(s.ring_memory)
-        free(s.ring_mapped)
     }
-    s.ring = null
-    s.ring_memory = null
-    s.ring_mapped = null
-    s.ring_size = 0
-    s.streaming = false
+    ring_forget(s)
 }
 
 // A slot's buffers destroyed and the slot emptied; the device idle.
@@ -1075,7 +1090,6 @@ upload_instances(instances: ptr) -> int {
 // while earlier frames finish drawing them.
 ensure_ring(s: *VKMeshSlot, bytes: int, count: int) -> bool {
     if s.streaming && s.ring_size >= bytes { return true }
-    d = vkhost.device()
     // Grown, at least doubled: a stream that creeps upward regrows a handful
     // of times in its life rather than at every new most.
     size = bytes
@@ -1095,46 +1109,54 @@ ensure_ring(s: *VKMeshSlot, bytes: int, count: int) -> bool {
     retire(s.vertex_buffer, s.vertex_memory)
     s.vertex_buffer = null
     s.vertex_memory = null
-    s.ring = calloc(FRAMES, 8)
-    s.ring_memory = calloc(FRAMES, 8)
-    s.ring_mapped = calloc(FRAMES, 8)
-    host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
-    ring = (s.ring as ptr[])[0..FRAMES]
-    memories = (s.ring_memory as ptr[])[0..FRAMES]
-    maps = (s.ring_mapped as ptr[])[0..FRAMES]
-    cell = calloc(1, 8)
-    i = 0
-    while i < FRAMES {
-        made = vkhost.buffer_of(size, instance_usage(), host)
-        ring[i] = made.buffer
-        memories[i] = made.memory
-        if made.buffer == null {
-            free(cell)
-            free_ring(s)
-            return false
-        }
-        if vk.vkMapMemory(d, made.memory, 0, size, 0, cell) != vk.SUCCESS {
-            free(cell)
-            free_ring(s)
-            vkdevice.fail("vkMapMemory failed for an instance ring")
-            return false
-        }
-        maps[i] = (cell as ptr[])[0..1][0]
-        i = i + 1
-    }
-    free(cell)
+    s.ring = calloc(RING_MOST, 8)
+    s.ring_memory = calloc(RING_MOST, 8)
+    s.ring_mapped = calloc(RING_MOST, 8)
+    s.ring_drawn = calloc(RING_MOST, 8)
     s.ring_size = size
+    while s.ring_made < RING_FIRST {
+        if !ring_more(s) {
+            free_ring(s)
+            return false
+        }
+    }
     s.streaming = true
     s.ring_at = 0 - 1
-    if s.pending != null { free(s.pending) }
-    s.pending = calloc(FRAMES * PENDING_WORDS, 4)
+    s.pending = calloc(RING_MOST * PENDING_WORDS, 4)
     pending_all(s)
+    return true
+}
+
+// Another buffer in the ring, mapped, of its size. False when it would not
+// make: the ring is as it was.
+ring_more(s: *VKMeshSlot) -> bool {
+    d = vkhost.device()
+    host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+    made = vkhost.buffer_of(s.ring_size, instance_usage(), host)
+    if made.buffer == null { return false }
+    cell = calloc(1, 8)
+    r = vk.vkMapMemory(d, made.memory, 0, s.ring_size, 0, cell)
+    mapped = (cell as ptr[])[0..1][0]
+    free(cell)
+    if r != vk.SUCCESS {
+        vkhost.device_buffer_free(made)
+        vkdevice.fail("vkMapMemory failed for an instance ring")
+        return false
+    }
+    k = s.ring_made
+    ring = (s.ring as ptr[])[0..RING_MOST]
+    memories = (s.ring_memory as ptr[])[0..RING_MOST]
+    maps = (s.ring_mapped as ptr[])[0..RING_MOST]
+    ring[k] = made.buffer
+    memories[k] = made.memory
+    maps[k] = mapped
+    s.ring_made = k + 1
     return true
 }
 
 // Every buffer of the ring behind the whole stream.
 pending_all(s: *VKMeshSlot) {
-    w = (s.pending as int[])[0..FRAMES * PENDING_WORDS]
+    w = (s.pending as int[])[0..RING_MOST * PENDING_WORDS]
     k = 0
     while k < w.len / PENDING_WORDS {
         w[k * PENDING_WORDS] = 0 - 1
@@ -1142,27 +1164,37 @@ pending_all(s: *VKMeshSlot) {
     }
 }
 
-// The ring's buffer to write next: the one bound longest ago, never the one
-// bound now. With FRAMES buffers taken in turn, the one written was last
-// drawn FRAMES frames back, whose fence the frame has waited on; writing
-// the frame slot's own buffer wrote under a frame in flight still drawing
-// it when the stream had stood still a frame.
+// The ring's buffer to write next: the one drawn longest ago, never the one
+// bound now, when the frame it was drawn in is done. A stream written once
+// a frame of the window's finds it so in two; one written for a view and
+// for the window both has another made, and past RING_MOST waits for the
+// frame that drew it. Writing the frame slot's own buffer wrote under a
+// frame in flight still drawing it when the stream had stood still a frame.
 ring_target(s: *VKMeshSlot) -> int {
-    if s.ring_at < 0 { return 0 }
-    return (s.ring_at + 1) % FRAMES
+    drawn = (s.ring_drawn as long[])[0..RING_MOST]
+    best = 0 - 1
+    k = 0
+    while k < s.ring_made {
+        if k != s.ring_at && (best < 0 || drawn[k] < drawn[best]) { best = k }
+        k = k + 1
+    }
+    if drawn[best] <= vkhost.frames_done() { return best }
+    if s.ring_made < RING_MOST && ring_more(s) { return s.ring_made - 1 }
+    vkhost.settle(drawn[best])
+    return best
 }
 
 // Buffer `k` of the ring written whole; the others behind by the whole stream.
 written_whole(s: *VKMeshSlot, k: int) {
     pending_all(s)
-    (s.pending as int[])[0..FRAMES * PENDING_WORDS][k * PENDING_WORDS] = 0
+    (s.pending as int[])[0..RING_MOST * PENDING_WORDS][k * PENDING_WORDS] = 0
     s.ring_at = k
 }
 
 // [lo, hi) places added to what buffer `k` is behind by, merged with a range
 // it touches or comes near; the whole stream when they do not fit.
 pending_add(s: *VKMeshSlot, k: int, lo: int, hi: int) {
-    w = (s.pending as int[])[0..FRAMES * PENDING_WORDS]
+    w = (s.pending as int[])[0..RING_MOST * PENDING_WORDS]
     at = k * PENDING_WORDS
     n = w[at]
     if n < 0 { return }
@@ -1232,8 +1264,8 @@ update_instances(handle: int, instances: ptr, frame: int) -> bool {
         bytes = count * geometry.POINT_FLOATS * 4
         if !ensure_ring(s, bytes, count) { return false }
         t = ring_target(s)
-        memcpy((s.ring_mapped as ptr[])[0..FRAMES][t], points_data, bytes as long)
-        s.vertex_buffer = (s.ring as ptr[])[0..FRAMES][t]
+        memcpy((s.ring_mapped as ptr[])[0..RING_MOST][t], points_data, bytes as long)
+        s.vertex_buffer = (s.ring as ptr[])[0..RING_MOST][t]
         written_whole(s, t)
         g_instance_bytes = g_instance_bytes + (bytes as long)
         s.points = true
@@ -1244,8 +1276,8 @@ update_instances(handle: int, instances: ptr, frame: int) -> bool {
     packed = packed_bytes(instances, count)
     if !ensure_ring(s, packed, count) { return false }
     t = ring_target(s)
-    pack_into((s.ring_mapped as ptr[])[0..FRAMES][t], instances, count)
-    s.vertex_buffer = (s.ring as ptr[])[0..FRAMES][t]
+    pack_into((s.ring_mapped as ptr[])[0..RING_MOST][t], instances, count)
+    s.vertex_buffer = (s.ring as ptr[])[0..RING_MOST][t]
     written_whole(s, t)
     g_instance_bytes = g_instance_bytes + (packed as long)
     s.points = false
@@ -1274,7 +1306,7 @@ update_instance_ranges(handle: int, instances: ptr, ranges: ptr, n: int) -> bool
     if clusters != null && clusters.count == count { places = clusters.places }
     r = (ranges as int[])[0..n * 2]
     k = 0
-    while k < FRAMES {
+    while k < s.ring_made {
         i = 0
         while i < n {
             lo = r[i * 2]
@@ -1297,9 +1329,9 @@ update_instance_ranges(handle: int, instances: ptr, ranges: ptr, n: int) -> bool
         k = k + 1
     }
     t = ring_target(s)
-    w = (s.pending as int[])[0..FRAMES * PENDING_WORDS]
+    w = (s.pending as int[])[0..RING_MOST * PENDING_WORDS]
     at = t * PENDING_WORDS
-    mapped = (s.ring_mapped as ptr[])[0..FRAMES][t]
+    mapped = (s.ring_mapped as ptr[])[0..RING_MOST][t]
     if w[at] < 0 {
         // Behind by more than its ranges hold: written whole.
         if is_points {
@@ -1336,7 +1368,7 @@ update_instance_ranges(handle: int, instances: ptr, ranges: ptr, n: int) -> bool
     }
     w[at] = 0
     s.ring_at = t
-    s.vertex_buffer = (s.ring as ptr[])[0..FRAMES][t]
+    s.vertex_buffer = (s.ring as ptr[])[0..RING_MOST][t]
     return true
 }
 

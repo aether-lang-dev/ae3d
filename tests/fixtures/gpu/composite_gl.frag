@@ -9,17 +9,21 @@ struct Haze {
 uniform Haze haze;
 uniform int capture_channel;
 uniform mat4 view_projection;
+uniform int bend_on;
 uniform int bloom_on;
 uniform float bloom_intensity;
 uniform int dof_on;
+uniform int lens_on;
 uniform float frame_exposure;
 uniform int tone_mapper;
 uniform int grade_on;
 uniform vec2 grade_steps;
 uniform float grade_mix;
+uniform sampler2D bend;
 uniform sampler2D screen;
 uniform sampler2D bloom;
 uniform sampler2D dof;
+uniform sampler2D lens;
 uniform sampler3D grade_a;
 uniform sampler3D grade_b;
 
@@ -34,7 +38,9 @@ HazePoint ae3d_shaders_composite_haze_screen(mat4 view_projection, vec3 p) {
 }
 
 float ae3d_shaders_composite_haze_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    vec3 a = fract(vec3(p.x, p.y, p.x) * 0.1031);
+    vec3 b = a + vec3(dot(a, a.yzx + vec3(33.33)));
+    return fract((b.x + b.y) * b.z);
 }
 
 float ae3d_shaders_composite_haze_noise(vec2 p) {
@@ -106,6 +112,9 @@ void main() {
         }
         at = at + offset;
     }
+    if (bend_on != 0 && capture_channel == 0) {
+        at = at + texture(bend, uv).xy;
+    }
     vec3 radiance = texture(screen, at).rgb;
     if (capture_channel != 0) {
         FragColor = vec4(radiance, 1.0);
@@ -117,6 +126,10 @@ void main() {
     if (dof_on != 0) {
         vec4 focused = texture(dof, at);
         radiance = radiance + (focused.rgb - texture(screen, at).rgb) * focused.w;
+    }
+    if (lens_on != 0) {
+        vec4 over = texture(lens, uv);
+        radiance = radiance * over.w + over.rgb;
     }
     vec3 exposed = radiance * frame_exposure;
     vec3 shown = tone_mapper == 1 ? ae3d_shaders_composite_pbr_neutral(exposed) : ae3d_shaders_composite_aces(exposed);

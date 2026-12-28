@@ -40,7 +40,7 @@ import ae3d.gpu (GpuShader, QuotedKernel)
 import ae3d.shaderlib (Floats, floats_of, Ints, ints_of)
 
 exports (open, close, close_borrowed, opened, buffer, ints, buffer_free, ints_free, run_begin, dispatch, run_wait, last_error,
-         device_buffer, record_begin, record_end, recording, SLOTS)
+         device_buffer, record_begin, record_end, recording, SLOTS, batch_begin, batch_ints, batch_end, RUN_DISPATCHES)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
@@ -65,9 +65,9 @@ var g_count = 0             // dispatches in the run, for the barriers between
 var g_error = ""
 
 // Recording into a frame's commands (record_begin): a slot's descriptor
-// pool and its params' arena, each slot's kept until the frame SLOTS after
-// it, which waits for the slot's fence before it records again.
-const SLOTS = 2
+// pool and its params' arena, each slot's kept until its next frame, which
+// waits for the slot's fence before it records again.
+const SLOTS = 4                      // ae3d.vkframe's FRAMES
 const ARENA = 262144                 // the params a slot (or a run) holds, in bytes
 const RUN_DISPATCHES = 1024          // the most dispatches a run or a frame holds
 var g_frame_mode = false
@@ -77,6 +77,23 @@ var g_slot_arenas: ptr = null        // *HostBuffer[SLOTS]
 var g_arena_at = 0                   // the next free byte of the arena
 var g_arena: ptr = null              // *HostBuffer: the arena params go in now, the slot's or the run's
 var g_run_arena: ptr = null          // *HostBuffer: a run's, made once
+
+// Recording into the upload batch (batch_begin): the pool and the arena of
+// the batch being recorded, the dispatches they have held, the buffers made
+// for it alone, and the pools of the batches before it that may still run.
+var g_batch_pool: ptr = null         // VkDescriptorPool
+var g_batch_arena: ptr = null        // *HostBuffer: its buffer the batch's (vkhost.batch_keep)
+var g_batch_at = 0                   // the next free byte of it
+var g_batch_used = 0
+var g_batch_serial = 0 - 1           // vkhost.batch_serial() they were made in
+var g_batch_open = false             // between batch_begin and batch_end
+var g_locals: ptr = null             // list of *HostBuffer: batch_ints', `mapped` a key and no memory
+var g_past_pools: ptr = null         // list of *PastPool
+
+struct PastPool {
+    pool: ptr                        // VkDescriptorPool
+    serial: int                      // the batch it was used in
+}
 
 last_error() -> string { return g_error }
 
@@ -136,6 +153,24 @@ close() {
         vkhost.host_buffer_free(g_run_arena as *HostBuffer)
         g_run_arena = null
     }
+    batch_pool_past()
+    if g_past_pools != null {
+        k = 0
+        while k < list.size(g_past_pools) {
+            past = list.get_raw(g_past_pools, k) as *PastPool
+            if d != null { vk.vkDestroyDescriptorPool(d, past.pool, null) }
+            free(past as ptr)
+            k = k + 1
+        }
+        list.free(g_past_pools)
+        g_past_pools = null
+    }
+    batch_locals_forget()
+    if g_locals != null {
+        list.free(g_locals)
+        g_locals = null
+    }
+    g_batch_serial = 0 - 1
     if g_slot_pools != null {
         pools = (g_slot_pools as ptr[])[0..SLOTS]
         arenas = (g_slot_arenas as ptr[])[0..SLOTS]
@@ -224,6 +259,12 @@ fn host_of(data: ptr) -> *HostBuffer {
     k = 0
     while k < list.size(g_buffers) {
         b = list.get_raw(g_buffers, k) as *HostBuffer
+        if b.mapped == data { return b }
+        k = k + 1
+    }
+    k = 0
+    while g_locals != null && k < list.size(g_locals) {
+        b = list.get_raw(g_locals, k) as *HostBuffer
         if b.mapped == data { return b }
         k = k + 1
     }
@@ -406,7 +447,7 @@ fn slot_pool() -> ptr {
 }
 
 // Dispatches recorded into `commands`, a frame's command buffer on frame
-// slot `slot` (0 or 1), from now until record_end, rather than into a run
+// slot `slot` (below SLOTS), from now until record_end, rather than into a run
 // of their own: the frame gives them to the queue with its draws, in their
 // order, and waits for none of them. Outside any render pass. Their params
 // and sets are the slot's, used again when the slot comes round, after its
@@ -478,6 +519,119 @@ record_end() {
     g_pool = null
     g_frame_mode = false
     g_arena = null
+}
+
+// --- into the upload batch -------------------------------------------------------------------------------------------
+
+// The batch's pool put with those that wait for their batch to run, and what
+// was made for it alone forgotten: the buffers are the batch's.
+fn batch_pool_past() {
+    if g_batch_pool != null {
+        if g_past_pools == null { g_past_pools = list.new() }
+        past = calloc(1, sizeof(PastPool)) as *PastPool
+        past.pool = g_batch_pool
+        past.serial = g_batch_serial
+        list.add_raw(g_past_pools, past as ptr)
+        g_batch_pool = null
+    }
+    free(g_batch_arena)
+    g_batch_arena = null
+    g_batch_at = 0
+    g_batch_used = 0
+}
+
+fn batch_locals_forget() {
+    k = 0
+    while g_locals != null && k < list.size(g_locals) {
+        b = list.get_raw(g_locals, k) as *HostBuffer
+        free(b.mapped)
+        free(b as ptr)
+        k = k + 1
+    }
+    if g_locals != null { list.clear(g_locals) }
+}
+
+// Dispatches recorded into the upload batch (vkhost.batch_commands), after
+// the copies recorded in it before them, until batch_end: what is staged
+// worked on by the device before the next frame reads it, with nothing
+// waited for. `dispatches` is how many are to come. The caller sets the
+// barriers between them and its copies. False, with last_error, when no
+// device is open, dispatches are being recorded already, or there is no
+// memory for it.
+batch_begin(dispatches: int) -> bool {
+    if !opened() { return failed("vkcompute.open() first") }
+    if g_commands != null { return failed("a run is begun already: run_wait() or record_end() first") }
+    if dispatches > RUN_DISPATCHES { return failed("${dispatches} dispatches: at most ${RUN_DISPATCHES}") }
+    d = vkdevice.device()
+    commands = vkhost.batch_commands()
+    if commands == null { return failed("no upload batch") }
+    // The pools of the batches that have run.
+    k = 0
+    while g_past_pools != null && k < list.size(g_past_pools) {
+        past = list.get_raw(g_past_pools, k) as *PastPool
+        if vkhost.batches_done(past.serial) {
+            vk.vkDestroyDescriptorPool(d, past.pool, null)
+            free(past as ptr)
+            list.remove(g_past_pools, k)
+        } else { k = k + 1 }
+    }
+    serial = vkhost.batch_serial()
+    if serial != g_batch_serial {
+        batch_pool_past()
+        batch_locals_forget()
+        g_batch_serial = serial
+    }
+    if g_batch_pool != null && g_batch_used + dispatches > RUN_DISPATCHES { batch_pool_past() }
+    if g_batch_pool == null {
+        g_batch_pool = slot_pool()
+        if g_batch_pool == null { return failed("vkCreateDescriptorPool failed for the upload batch") }
+        arena = vkhost.mapped_buffer(ARENA, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        if arena == null {
+            batch_pool_past()
+            return failed("no params arena for the upload batch")
+        }
+        vkhost.batch_keep(arena.buffer, arena.memory)
+        g_batch_arena = arena as ptr
+    }
+    g_batch_used = g_batch_used + dispatches
+    g_commands = commands
+    g_pool = g_batch_pool
+    g_arena = g_batch_arena
+    g_arena_at = g_batch_at
+    g_count = 0
+    g_frame_mode = true
+    g_batch_open = true
+    return true
+}
+
+// `count` ints in the device's own memory for the kernels of this batch, not
+// zeroed: written by copies and kernels, gone once the batch has run. The
+// host does not see them: the Ints names them, for a kernel to capture and
+// for device_buffer. Between batch_begin and batch_end. Empty (data null)
+// when there is no memory for them.
+batch_ints(count: int) -> Ints {
+    if !g_batch_open || count <= 0 { return ints_of(null, 0) }
+    b = vkhost.device_buffer(count * 4, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    if b.buffer == null { return ints_of(null, 0) }
+    vkhost.batch_keep(b.buffer, b.memory)
+    h = calloc(1, sizeof(HostBuffer)) as *HostBuffer
+    h.buffer = b.buffer
+    h.memory = b.memory
+    h.bytes = count * 4
+    h.mapped = calloc(1, 8)
+    if g_locals == null { g_locals = list.new() }
+    list.add_raw(g_locals, h as ptr)
+    return ints_of(h.mapped, count)
+}
+
+batch_end() {
+    if !g_batch_open { return }
+    g_batch_at = g_arena_at
+    g_commands = null
+    g_pool = null
+    g_arena = null
+    g_frame_mode = false
+    g_batch_open = false
 }
 
 fn buffer_write(w: *VkWriteDescriptorSet, set: @keep ptr, binding: int, info: *VkDescriptorBufferInfo, kind: int) {

@@ -27,29 +27,24 @@ import std.path
 import std.bytes
 import std.mem
 import contrib.vulkan.vk
-import ae3d.platform
 import ae3d.profiler
 
 // DLSS without the Streamline SDK: every call goes to ae3d_dlss.dll where the
 // program has it (scripts/dlss_shim.sh), and says it is absent otherwise.
 // build.sh swaps in the real one when AE3D_STREAMLINE_ROOT names the SDK, in the
-// engine's shared library, and leaves this copy out. The Metal layer MoltenVK
-// draws into is made in Objective-C, on macOS alone. Which window system GLFW
+// engine's shared library, and leaves this copy out. Which window system GLFW
 // chose on Linux, and a window's handles in it, are asked in C.
 @source("../../../native/dlss/stub.c")
 @source("../../../native/platform/glfw_native.c")
-when target.os == "darwin" {
-    @source("../../../native/platform/metal_surface.m")
-}
 
 exports (
     wait_idle, idle_waits, rare_add, MADE_PIPELINES, MADE_MEMORY, MADE_STRUCTURE, WAITED_IDLE,
     dynamic_cull,
     available, request_dlss, dlss_installed, release_dlss, open, close, use_native, native_kind,
-    instance, surface, physical, device, name, software, kind, KIND_OTHER, KIND_INTEGRATED, KIND_DISCRETE, KIND_VIRTUAL, KIND_CPU, describe, choose, rank, ray_query, storage_formats, cluster_draws, dlss_loaded,
+    instance, surface, surface_taken, physical, device, name, software, kind, KIND_OTHER, KIND_INTEGRATED, KIND_DISCRETE, KIND_VIRTUAL, KIND_CPU, describe, choose, rank, ray_query, shares_images, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
     graphics_pipelines, compute_pipelines, pipeline_cache_path, pipeline_cache_loaded, pipeline_cache_reported, cache_has_payload, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
-    uses_msl, set_msl, timestamp_period, max_image_2d, max_anisotropy, lod_bias_usable, uniform_alignment, max_bound_sets, max_draw_indirect, fragment_queries, timestamps_usable, portable, last_error, fail
+    uses_msl, set_msl, timestamp_period, max_image_2d, block_textures, max_storage_range, max_anisotropy, lod_bias_usable, uniform_alignment, max_bound_sets, max_draw_indirect, fragment_queries, timestamps_usable, portable, last_error, fail, seconds
 )
 
 extern ae3d_dlss_shutdown()
@@ -64,12 +59,8 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern getenv(name: string) -> string
 
-// The window's native handle, by platform. Declared for every platform and
-// called only on its own (a `when` at the call): a `when` around the
-// declarations themselves is not seen from a module that imports this one
-// (aether-lang-dev/aether#2275).
-extern glfwGetWin32Window(window: ptr) -> ptr
-extern ae3d_vk_native_layer(window: ptr, scaled: int) -> ptr
+// A GLFW window's own handles on Linux and the BSDs, found by name in the
+// process: nothing here links GLFW (ae3d.vkwindow has Windows' and macOS').
 extern ae3d_glfw_window_kind() -> int
 extern ae3d_glfw_display(kind: int) -> ptr
 extern ae3d_glfw_window(kind: int, window: ptr) -> ptr
@@ -101,6 +92,7 @@ var g_device: ptr = null
 var g_graphics = 0
 var g_present = 0
 var g_ray = false
+var g_shares = false
 const VULKAN_13 = (1 << 22) | (3 << 12)
 var g_instance_13 = false
 var g_dynamic_cull = false
@@ -122,6 +114,15 @@ var g_native_handle: ptr = null
 
 instance() -> ptr { return g_instance }
 surface() -> ptr { return g_surface }
+// The surface the device was opened with, the caller's from here on: to be
+// destroyed before the device is closed (ae3d.vkpass, whose view it is).
+var g_taken = false
+surface_taken() -> ptr {
+    s = g_surface
+    g_surface = null
+    g_taken = s != null
+    return s
+}
 physical() -> ptr { return g_physical }
 device() -> ptr { return g_device }
 name() -> string { return g_name }
@@ -145,6 +146,8 @@ kind() -> int {
 storage_formats() -> bool { return g_storage_formats }
 cluster_draws() -> bool { return g_cluster_draws }
 ray_query() -> bool { return g_ray }
+// It can share an image as a Linux dmabuf, in a layout asked for.
+shares_images() -> bool { return g_shares }
 dlss_loaded() -> bool { return g_dlss }
 graphics_family() -> int { return g_graphics }
 present_family() -> int { return g_present }
@@ -207,9 +210,10 @@ hint_at(path: string) -> bool {
 available() -> bool {
     if g_probed { return g_available }
     g_probed = true
-    // Off where the run keeps to OpenGL (platform.backend_on): what a
+    // Off where the run keeps to OpenGL (platform.backend_on, whose GLFW a
+    // program with no window of ae3d's does without): what a
     // program finds on a machine without a Vulkan driver.
-    if !platform.backend_on(platform.API_VULKAN) {
+    if os.getenv("AE3D_BACKENDS") == "opengl" {
         g_available = false
         fail("Vulkan is off here (AE3D_BACKENDS=opengl)")
         return false
@@ -434,8 +438,8 @@ make_instance(windowed: bool) -> bool {
 
 // The window's surface, from its native handle: the host's (use_native) or
 // GLFW's window's.
-make_surface(window: ptr) -> bool {
-    handle = null
+make_surface(window: ptr, given: ptr) -> bool {
+    handle = given
     display = null
     if g_native_kind != 0 {
         g_surface = vk.surface_create(g_instance, g_native_kind, g_native_display, g_native_handle)
@@ -446,11 +450,11 @@ make_surface(window: ptr) -> bool {
         return true
     }
     when target.os == "windows" {
-        handle = glfwGetWin32Window(window)
+        if handle == null {
+            fail("the window has no HWND to make a surface from")
+            return false
+        }
     } else when target.os == "darwin" {
-        scaled = 1
-        if !platform.window_scaled(window) { scaled = 0 }
-        handle = ae3d_vk_native_layer(window, scaled)
         if handle == null {
             fail("could not attach a CAMetalLayer to the window")
             return false
@@ -660,7 +664,7 @@ pick(windowed: bool) -> bool {
 // The device drawn on and how it presents, for what is said when something
 // fails: its name, its kind, and the window system.
 describe() -> string {
-    if g_surface == null { return "${g_name} (${kind_name(g_kind)}), offscreen" }
+    if g_surface == null && !g_taken { return "${g_name} (${kind_name(g_kind)}), offscreen" }
     return "${g_name} (${kind_name(g_kind)}) over ${window_system()}"
 }
 
@@ -698,6 +702,20 @@ rays_offered(exts: ptr, n: int) -> bool {
     return offered
 }
 
+// Whether the device lays out an image as another program part asks and shares
+// its memory as a Linux dmabuf (ae3d.vkpass's shared_new): 1.2, which has all
+// that the five extensions build on, and the five.
+shares_offered(exts: ptr, n: int) -> bool {
+    props = calloc(1, sizeof(VkPhysicalDeviceProperties)) as *VkPhysicalDeviceProperties
+    vk.vkGetPhysicalDeviceProperties(g_physical, props as ptr)
+    version = (props.apiVersion) as int
+    free(props as ptr)
+    if version < ((1 << 22) | (2 << 12)) { return false }
+    return lists(exts, n, "VK_KHR_external_memory_fd") && lists(exts, n, "VK_EXT_external_memory_dma_buf") &&
+        lists(exts, n, "VK_EXT_image_drm_format_modifier") && lists(exts, n, "VK_EXT_queue_family_foreign") &&
+        lists(exts, n, "VK_KHR_external_semaphore_fd")
+}
+
 // The logical device: a graphics queue and, where another family presents,
 // a present queue; the swapchain for a window; portability subset where the
 // device has it; the rays where it offers them; and independent blending,
@@ -728,17 +746,17 @@ make_device(windowed: bool, fragments: bool) -> bool {
         queue_count = 2
     }
 
-    names = calloc(8, 8)
+    names = calloc(16, 8)
     count = 0
     if windowed {
-        (names as string[])[0..8][count] = vk.KHR_SWAPCHAIN_EXTENSION_NAME
+        (names as string[])[0..16][count] = vk.KHR_SWAPCHAIN_EXTENSION_NAME
         count = count + 1
     }
     exts, n, _r = vk.vkEnumerateDeviceExtensionProperties_all(g_physical, null)
     portable = lists(exts, n, "VK_KHR_portability_subset")
     g_portable = portable
     if portable {
-        (names as string[])[0..8][count] = "VK_KHR_portability_subset"
+        (names as string[])[0..16][count] = "VK_KHR_portability_subset"
         count = count + 1
     }
     rays = rays_offered(exts, n)
@@ -752,12 +770,21 @@ make_device(windowed: bool, fragments: bool) -> bool {
     // Streamline creates a private data slot. Query the feature even
     // when the commands have been promoted to core in Vulkan 1.3.
     private_ext = g_dlss && !core13 && lists(exts, n, "VK_EXT_private_data")
+    shares = shares_offered(exts, n)
     vk.array_free(exts)
+    if shares {
+        (names as string[])[0..16][count] = "VK_KHR_external_memory_fd"
+        (names as string[])[0..16][count + 1] = "VK_EXT_external_memory_dma_buf"
+        (names as string[])[0..16][count + 2] = "VK_EXT_image_drm_format_modifier"
+        (names as string[])[0..16][count + 3] = "VK_EXT_queue_family_foreign"
+        (names as string[])[0..16][count + 4] = "VK_KHR_external_semaphore_fd"
+        count = count + 5
+    }
     if rays {
-        (names as string[])[0..8][count] = vk.KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-        (names as string[])[0..8][count + 1] = vk.KHR_RAY_QUERY_EXTENSION_NAME
-        (names as string[])[0..8][count + 2] = vk.KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
-        (names as string[])[0..8][count + 3] = "VK_KHR_buffer_device_address"
+        (names as string[])[0..16][count] = vk.KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        (names as string[])[0..16][count + 1] = vk.KHR_RAY_QUERY_EXTENSION_NAME
+        (names as string[])[0..16][count + 2] = vk.KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
+        (names as string[])[0..16][count + 3] = "VK_KHR_buffer_device_address"
         count = count + 4
     }
 
@@ -779,7 +806,7 @@ make_device(windowed: bool, fragments: bool) -> bool {
     }
     vk.vkGetPhysicalDeviceFeatures2(g_physical, base as ptr)
     if private_ext && slot != null && slot.privateData != 0 {
-        (names as string[])[0..8][count] = "VK_EXT_private_data"
+        (names as string[])[0..16][count] = "VK_EXT_private_data"
         count = count + 1
     }
     g_lod_bias_ok = !portable || (sub as uint32[])[0..128 / 4][12] != 0
@@ -794,6 +821,8 @@ make_device(windowed: bool, fragments: bool) -> bool {
     enabled.drawIndirectFirstInstance = base.features.drawIndirectFirstInstance
     enabled.samplerAnisotropy = base.features.samplerAnisotropy
     g_anisotropy_on = base.features.samplerAnisotropy != 0
+    enabled.textureCompressionBC = base.features.textureCompressionBC
+    g_block_textures = base.features.textureCompressionBC != 0
     g_cluster_draws = base.features.multiDrawIndirect != 0 && base.features.drawIndirectFirstInstance != 0
     free(base as ptr)
 
@@ -846,6 +875,7 @@ make_device(windowed: bool, fragments: bool) -> bool {
         return false
     }
     g_ray = rays
+    g_shares = shares
     vk.load_device(g_device)
     // Cull mode is core on 1.3. An older physical device may run
     // under a newer loader, so check both before using the command.
@@ -854,9 +884,10 @@ make_device(windowed: bool, fragments: bool) -> bool {
 }
 
 // The device for `window` (null: offscreen, unless the host gave its own
-// window with use_native), made and handed to the backend. False, with the
+// window with use_native), made and handed to the backend; `handle` is what
+// ae3d.vkwindow says of it. False, with the
 // reason in the backend's last error, leaves nothing made.
-open(window: ptr, fragments: bool = false) -> bool {
+open(window: ptr, fragments: bool = false, handle: ptr = null) -> bool {
     if g_device != null { return true }
     if !available() { return false }
     windowed = window != null || g_native_kind != 0
@@ -864,7 +895,7 @@ open(window: ptr, fragments: bool = false) -> bool {
     // itself on: its vkCreateInstance is the one that adds what DLSS needs.
     if g_gipa != null { vk.load_instance_with(g_gipa, null) }
     ok = make_instance(windowed)
-    if ok && windowed { ok = make_surface(window) }
+    if ok && windowed { ok = make_surface(window, handle) }
     if ok { ok = pick(windowed) }
     if ok { ok = make_device(windowed, fragments) }
     if ok { read_device() }
@@ -900,8 +931,10 @@ close() {
         vk.vkDestroyInstance(g_instance, null)
         g_instance = null
     }
+    g_taken = false
     g_physical = null
     g_ray = false
+    g_shares = false
     g_dynamic_cull = false
     g_cluster_draws = false
     vk.load_instance(null)
@@ -914,6 +947,8 @@ var g_graphics_queue: ptr = null
 var g_present_queue: ptr = null
 var g_timestamp_period = 0.0
 var g_max_image_2d = 0
+var g_block_textures = false
+var g_max_storage_range: long = 0
 var g_anisotropy_on = false
 var g_lod_bias_ok = true
 var g_max_anisotropy = 1.0
@@ -938,6 +973,10 @@ present_queue() -> ptr { return g_present_queue }
 // and whether the graphics queue keeps time.
 timestamp_period() -> float { return g_timestamp_period }
 max_image_2d() -> int { return g_max_image_2d }
+// Whether the device reads textures held in blocks (BC1 to BC7, ae3d.blocks).
+block_textures() -> bool { return g_block_textures }
+// The most bytes of a buffer a shader reads or writes through one binding.
+max_storage_range() -> long { return g_max_storage_range }
 // The most a sampler may filter across, 1 where the device has no
 // anisotropic filtering.
 max_anisotropy() -> float { return g_max_anisotropy }
@@ -961,6 +1000,7 @@ read_device() {
     vk.vkGetPhysicalDeviceProperties(g_physical, props as ptr)
     g_timestamp_period = (props.limits.timestampPeriod) as float
     g_max_image_2d = (props.limits.maxImageDimension2D) as int
+    g_max_storage_range = (props.limits.maxStorageBufferRange) as long
     g_max_bound_sets = (props.limits.maxBoundDescriptorSets) as int
     g_uniform_alignment = (props.limits.minUniformBufferOffsetAlignment) as int
     g_max_anisotropy = 1.0
@@ -1163,22 +1203,25 @@ wait_idle(d: @keep ptr) {
 // How many times it has been: a test's.
 idle_waits() -> int { return g_idle_waits }
 
+// The time in seconds, as platform.time has it.
+seconds() -> float { return (os.now_monotonic_ns() as float) * 0.000000001 }
+
 // vkCreateGraphicsPipelines on the engine's cache, timed.
 graphics_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
-    from = platform.time()
+    from = seconds()
     began = profiler.now()
     r = vk.vkCreateGraphicsPipelines(d, g_cache, count, infos, allocator, out)
     rare_add(MADE_PIPELINES, began)
-    clock_add(CLOCK_PIPELINES, platform.time() - from)
+    clock_add(CLOCK_PIPELINES, seconds() - from)
     return r
 }
 
 // vkCreateComputePipelines on the engine's cache, timed.
 compute_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
-    from = platform.time()
+    from = seconds()
     began = profiler.now()
     r = vk.vkCreateComputePipelines(d, g_cache, count, infos, allocator, out)
     rare_add(MADE_PIPELINES, began)
-    clock_add(CLOCK_PIPELINES, platform.time() - from)
+    clock_add(CLOCK_PIPELINES, seconds() - from)
     return r
 }

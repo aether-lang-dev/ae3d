@@ -50,7 +50,9 @@ struct Draw {
     int sway_mode;
     float4 sway;
     int meadow;
-    char ae_pad0[12];
+    float streak_rest;
+    char ae_pad0[8];
+    float4 streak;
     float4 meadow_field;
     float4 meadow_heights;
     float4 meadow_blade;
@@ -59,7 +61,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 384, "Draw: std140");
+static_assert(sizeof(Draw) == 400, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -77,13 +79,15 @@ static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colou
 static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 288, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 304, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 320, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 336, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 352, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 368, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 288, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 304, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 320, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 336, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 352, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 368, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 384, "Draw.meadow_tip: std140");
 
 struct Cut {
     int on;
@@ -142,8 +146,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -157,15 +163,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
-
-struct Skin {
-    int base;
-    int prev_base;
-    char ae_pad0[8];
-};
-static_assert(sizeof(Skin) == 16, "Skin: std140");
-static_assert(__builtin_offsetof(Skin, base) == 0, "Skin.base: std140");
-static_assert(__builtin_offsetof(Skin, prev_base) == 4, "Skin.prev_base: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -191,8 +189,11 @@ struct WorldState {
     float4 wind_drift;
     float4 cloud_shadow;
     float4 cloud_drift;
+    float4 dry[12];
+    int dry_count;
+    char ae_pad2[12];
 };
-static_assert(sizeof(WorldState) == 1456, "WorldState: std140");
+static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
 static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
 static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
@@ -214,6 +215,17 @@ static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wi
 static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
+static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
+
+struct Skin {
+    int base;
+    int prev_base;
+    char ae_pad0[8];
+};
+static_assert(sizeof(Skin) == 16, "Skin: std140");
+static_assert(__builtin_offsetof(Skin, base) == 0, "Skin.base: std140");
+static_assert(__builtin_offsetof(Skin, prev_base) == 4, "Skin.prev_base: std140");
 
 struct Presses {
     float4 at[32];
@@ -338,16 +350,16 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 2704, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2720, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 816, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2688, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 400, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 832, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2704, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;
 };
-static_assert(sizeof(CameraBlock) == 272, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 288, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 
 struct WorldBlock {
@@ -355,9 +367,9 @@ struct WorldBlock {
     char ae_pad0[48];
     Presses presses;
 };
-static_assert(sizeof(WorldBlock) == 2544, "WorldBlock: std140");
+static_assert(sizeof(WorldBlock) == 2752, "WorldBlock: std140");
 static_assert(__builtin_offsetof(WorldBlock, world) == 0, "WorldBlock.world: std140");
-static_assert(__builtin_offsetof(WorldBlock, presses) == 1504, "WorldBlock.presses: std140");
+static_assert(__builtin_offsetof(WorldBlock, presses) == 1712, "WorldBlock.presses: std140");
 
 struct ae_lit_vertex_in {
     float3 inPosition [[attribute(0)]];
@@ -397,6 +409,11 @@ struct ae_lit_vertex_out {
     float4 HookData [[user(locn14)]];
 };
 
+struct StreakPlace {
+    float4x4 frame;
+    float alpha;
+};
+
 struct Blade {
     float3 at;
     float3 root;
@@ -433,6 +450,74 @@ static float ae3d_shaders_lit_clip_limb_of(float4 joints, float4 weights, consta
         return 1.0;
     }
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x, cut) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y, cut) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z, cut) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w, cut);
+}
+
+static float2 ae3d_shaders_lit_dry_kept(float3 a, float3 b, constant WorldState& world) {
+    float2 kept = float2(0.0, 1.0);
+    int i = 0;
+    while (i < 4) {
+        if (i >= world.dry_count) {
+            break;
+        }
+        float4 r0 = world.dry[i * 3];
+        float4 r1 = world.dry[i * 3 + 1];
+        float4 r2 = world.dry[i * 3 + 2];
+        float3 ax = r1.xyz;
+        float3 ay = r2.xyz;
+        float3 az = cross(ax, ay);
+        float3 from = a - r0.xyz;
+        float3 way = b - a;
+        float3 o = float3(dot(from, ax), dot(from, ay), dot(from, az));
+        float3 d0 = float3(dot(way, ax), dot(way, ay), dot(way, az));
+        float3 d = float3(abs(d0.x) < 0.000001 ? 0.000001 : d0.x, abs(d0.y) < 0.000001 ? 0.000001 : d0.y, abs(d0.z) < 0.000001 ? 0.000001 : d0.z);
+        float3 h = float3(r0.w, r1.w, r2.w);
+        float3 t0 = (float3(0.0) - h - o) / d;
+        float3 t1 = (h - o) / d;
+        float3 lo = min(t0, t1);
+        float3 hi = max(t0, t1);
+        float enters = max(max(lo.x, lo.y), lo.z);
+        float leaves = min(min(hi.x, hi.y), hi.z);
+        if (enters < leaves && enters < kept.y && leaves > kept.x) {
+            if (enters - kept.x >= kept.y - leaves) {
+                kept = float2(kept.x, enters);
+            } else {
+                kept = float2(leaves, kept.y);
+            }
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+
+static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float widest, float own, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
+    float3 whole = draw.streak.xyz;
+    float3 a = point - whole * 0.5;
+    float2 kept = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5, world);
+    float3 from = a + whole * kept.x;
+    float3 along = whole * max(kept.y - kept.x, 0.0);
+    float3 middle = from + along * 0.5;
+    float t = clamp(dot(eye.position - from, along) / max(dot(along, along), 0.000001), 0.0, 1.0);
+    float nearest = length(eye.position - from - along * t);
+    float3 to_eye = eye.position - middle;
+    float3 forward = to_eye / max(length(to_eye), 0.0001);
+    float3 across = whole - forward * dot(whole, forward);
+    float seen_long = length(across);
+    float3 side = cross(float3(0.0, 1.0, 0.0), forward);
+    float3 upright = dot(side, side) > 0.000001 ? normalize(cross(forward, side)) : float3(0.0, 0.0, 1.0);
+    float3 up = seen_long > 0.0001 ? across / seen_long : upright;
+    float3 right = cross(up, forward);
+    float wide = clamp(nearest * 0.0025, min(own, widest), widest);
+    float fade = draw.streak.w > 0.0 ? clamp(nearest / draw.streak.w - 1.0, 0.0, 1.0) : 1.0;
+    float share = min((draw.streak_rest + wide) / (seen_long + wide), 1.0);
+    float slight = clamp((0.0025 - widest / max(nearest, 0.0001)) / 0.0015, 0.0, 1.0);
+    float thin = pow(share, 0.5 - 0.5 * slight);
+    float many = share / thin;
+    uint turn = uint(which) * uint(-1640531527);
+    float place = float((turn >> 8u)) / 16777216.0;
+    float drawn = clamp((many * 1.15 - place) / (many * 0.15), 0.0, 1.0);
+    float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
+    float shown = seen > 0.0 ? 1.0 : 0.0;
+    return StreakPlace{float4x4(float4(right * (wide * shown), 0.0), float4((along + up * wide) * shown, 0.0), float4(forward * (wide * shown), 0.0), float4(middle, 1.0)), seen};
 }
 
 static float4x4 ae3d_shaders_lit_skin_bone(float joint, const device float4* skin_rows, constant Skin& skin) {
@@ -766,7 +851,11 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
             flip_next = float3((next_column + inTexCoord.x) / float(draw.flip_columns), 1.0 - (next_row + 1.0 - inTexCoord.y) / float(draw.flip_rows), at - float(frame));
         }
         model_matrix = float4x4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, float4(point.xyz, 1.0));
-        if (draw.billboard > 0) {
+        if (draw.billboard == 3) {
+            StreakPlace placed = ae3d_shaders_lit_streak_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, draw, eye, world);
+            model_matrix = placed.frame;
+            particle_alpha = particle_alpha * placed.alpha;
+        } else if (draw.billboard > 0) {
             float3 to_eye = eye.position - point.xyz;
             float3 up0 = float3(0.0, 1.0, 0.0);
             float3 forward = float3(0.0);

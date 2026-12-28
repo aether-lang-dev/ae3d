@@ -37,7 +37,7 @@ import ae3d.geometry
 
 exports (
     Blas, start, stop, input_usage, address_of, blas_build, blas_free,
-    begin, view_forget, reserve, add, add_still, kept_now, written_now, add_one, build, empty, structure,
+    begin, share_begin, share, view_forget, reserve, add, add_still, kept_now, written_now, add_one, build, builds, empty, structure,
     RAY_SHADOW, RAY_PROBES, RAY_MIRROR, set_frame_reflections, set_frame_probes, reflections, reflections_now, RAY_CUT, query, set_shadows, shadows, shadows_requested, shadows_now, set_frame_shadows, set_frame_occlusion, occlusion_now, set_probes, probes, traced, set_reach, reach_now, set_budget, budget, figures,
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
@@ -54,7 +54,7 @@ extern realloc(p: ptr, size: long) -> ptr
 extern sqrt(x: float) -> float
 extern floor(x: float) -> float
 
-const FRAMES = 2
+const FRAMES = 4                    // ae3d.vkframe's
 // The crowds a device keeps, and so the pose structures.
 const MAX_POSES = 8
 // An instance of the top-level structure: its transform (three rows of
@@ -86,6 +86,7 @@ struct RayFrame {
     range_memory: ptr
     range_mapped: ptr
     built_empty: bool
+    read: long                     // the last frame that traced it
 }
 
 // The instances a structure is built from (mapped: the static scene's are
@@ -144,6 +145,7 @@ var g_appended = false
 var g_reserved = false
 var g_locked = false
 var g_ready = false
+var g_built = false                // g_ready as the build left it, for a frame that shares it
 
 // The still models' records kept from frame to frame (#1642), as UE5's GPU
 // scene keeps its primitives and writes only those marked dirty. Each
@@ -469,7 +471,7 @@ view_forget(view: int) {
     first = vkviewring.ring_drop(g_ring as *ViewRing, view)
     if first < 0 { return }
     k = 0
-    while k < FRAMES {
+    while k < vkviewring.FRAMES {
         free_records(first + k)
         k = k + 1
     }
@@ -569,11 +571,19 @@ begin(view: int, serial: long) {
     g_skin_started = false
     g_skinned_now = 0
     g_kept_now = 0
+    g_built = false
     if !g_query { return }
     skins_collect()
+    // The last frame that traced this slot's structure, one that shared it
+    // among them: done, but where a frame that shared was the slot's last and
+    // the one it was built for never came.
+    f = frame_at(vkhost.scene_slot())
+    vkhost.settle(f.read)
+    f.read = serial
     if g_ring == null { g_ring = vkviewring.ring_new() as ptr }
     ring = g_ring as *ViewRing
     g_place = vkviewring.ring_take(ring, view, serial)
+    vkhost.settle(vkviewring.ring_last(ring))
     places = vkviewring.ring_places(ring)
     if places > g_records_room {
         grown = calloc(places, sizeof(Records))
@@ -589,6 +599,27 @@ begin(view: int, serial: long) {
     s = records_at(g_place)
     s.kept_valid = s.kept_used
     s.kept_used = 0
+}
+
+// A frame that traces the structure another built for the same picture of
+// the scene (#1653) begins: nothing to trace until share, as in a frame
+// that builds its own before it has.
+share_begin() { g_ready = false }
+
+// And has it, in place of a build: the structure, the records and the posed
+// figures in it are frame `serial`'s too, kept until it is done.
+share(serial: long) {
+    if !g_query { return }
+    g_ready = g_built
+    frame_at(vkhost.scene_slot()).read = serial
+    if g_ring != null { vkviewring.ring_read(g_ring as *ViewRing, g_place, serial) }
+    i = 0
+    while g_skins != null && i < g_skin_span {
+        k = skin_at(i)
+        if k.in_use && k.posed_frame == g_serial { k.posed_frame = serial }
+        i = i + 1
+    }
+    g_serial = serial
 }
 
 // The records the frame found kept from its view's last frame in this place.
@@ -677,7 +708,7 @@ buffer_barrier(commands: ptr, buffer: @keep ptr, src_access: int, dst_access: in
 // count the build reads starts at those and the sorts add theirs on the
 // device.
 reserve(count: int, static_count: int) -> bool {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || count <= 0 || vkhost.pass_open() { return false }
     if !frame_reserve(frame, count) { return false }
     f = frame_at(frame)
@@ -786,7 +817,7 @@ add(address: long, matrices: ptr, count: int, mask: int, record: int) {
 // only when the call's records in this view's buffer are not already these
 // (the kept records above).
 add_still(address: long, matrices: ptr, count: int, mask: int, record: int, ident: long, stamp: long) {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || count <= 0 || matrices == null || address == 0 { return }
     if g_static > 0 {
         // Into the slots reserved for the static scene; past them the
@@ -839,13 +870,18 @@ add_one(address: long, matrix: ptr, mask: int, record: int) {
 // With no instance there is nothing to trace: the rays are off this frame.
 build() -> bool { return build_frame(false) }
 
+// The structures built so far, over every frame: what a test counts the
+// frames that share one by (#1653).
+var g_builds = 0
+builds() -> int { return g_builds }
+
 // Even an empty scene needs a valid binding (#405). Only reuse a
 // structure actually built empty. After the last model is removed, a
 // populated slot still points at its geometry and DDGI can trace that
 // stale address while lighting the sky. Rebuild once per slot on the
 // transition to empty, then retain the zero-instance structure.
 empty() -> bool {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || vkhost.pass_open() { return false }
     f = frame_at(frame)
     if f.structure != null && f.built_empty { return true }
@@ -856,11 +892,12 @@ empty() -> bool {
     g_appended = false
     if !build_frame(true) { return false }
     g_ready = false                // built, but nothing in it to trace
+    g_built = false
     return true
 }
 
 build_frame(allow_empty: bool) -> bool {
-    frame = vkhost.frame_slot()
+    frame = vkhost.scene_slot()
     if !g_query || !vkhost.recording() || vkhost.pass_open() { return false }
     count = g_count
     if count == 0 && !g_appended && !allow_empty { return false }
@@ -981,6 +1018,8 @@ build_frame(allow_empty: bool) -> bool {
     free(barrier as ptr)
     f.built_empty = count == 0
     g_ready = true
+    g_built = true
+    g_builds = g_builds + 1
     return true
 }
 
@@ -1051,7 +1090,7 @@ instances() -> ptr {
     if g_place < 0 { return null }
     return records_at(g_place).instances
 }
-counter() -> ptr { return frame_at(vkhost.frame_slot()).range }
+counter() -> ptr { return frame_at(vkhost.scene_slot()).range }
 limit() -> int { return g_limit }
 statics() -> int { return g_static }
 reserved() -> bool { return g_reserved }
@@ -1445,7 +1484,9 @@ struct SkinSet {
     vertex_count: int
     index_count: int
     bones: int                     // the palette's room, in bones
-    indices: ptr                   // the mesh's index buffer
+    vertices: ptr                  // the mesh's bind-pose vertices, its joints and weights
+    skin: ptr
+    indices: ptr                   // and its index buffer
     posed: ptr
     posed_memory: ptr
     posed_address: long
@@ -1673,9 +1714,9 @@ skin_flags() -> int {
 // a build and a refit takes, a palette of `bones` for each frame in
 // flight, and the skinning pass's set for each. Its index, or -1.
 skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, vertex_count: int, index_count: int, bones: int) -> int {
-    // The frame fence has retired every use at least FRAMES old.
-    // Prefer empty slots, then the oldest completed pose. Keep a slot
-    // referenced by an in-flight TLAS intact even if its owner is hidden.
+    // Every use up to the last frame done is retired. Prefer empty slots,
+    // then the oldest completed pose. Keep a slot referenced by an
+    // in-flight TLAS intact even if its owner is hidden.
     slot = 0 - 1
     oldest = g_serial
     i = 0
@@ -1685,7 +1726,7 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
             slot = i
             break
         }
-        if !other.pending && other.posed_frame < oldest && g_serial >= other.posed_frame + FRAMES {
+        if !other.pending && other.posed_frame < oldest && other.posed_frame <= vkhost.frames_done() {
             slot = i
             oldest = other.posed_frame
         }
@@ -1760,25 +1801,6 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
     k.blas_address = vk.vkGetAccelerationStructureDeviceAddressKHR(d, where as ptr) as long
     free(where as ptr)
 
-    // A palette a frame in flight, written by the host each frame it is
-    // posed: the slot's last frame finished before its fence let this one
-    // begin.
-    frame_palettes = (k.palettes as ptr[])[0..FRAMES]
-    frame_memory = (k.palette_memory as ptr[])[0..FRAMES]
-    frame_mapped = (k.palette_mapped as ptr[])[0..FRAMES]
-    f = 0
-    while f < FRAMES {
-        palette = host_written(bones * 64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
-        frame_palettes[f] = palette.buffer
-        frame_memory[f] = palette.memory
-        frame_mapped[f] = palette.mapped
-        if palette.buffer == null || palette.mapped == null {
-            skin_free(slot)
-            return 0 - 1
-        }
-        f = f + 1
-    }
-
     layouts = calloc(FRAMES, 8)
     layout_list = (layouts as ptr[])[0..FRAMES]
     f = 0
@@ -1800,35 +1822,54 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
         skin_free(slot)
         return 0 - 1
     }
+    k.vertices = vertices
+    k.skin = skin
+    return slot
+}
+
+// The palette of frame slot `f` for a figure's structure, written by the
+// host each frame it is posed there (the slot's last frame finished before
+// its fence let this one begin), made with the slot's skinning set the
+// first time: a program with no view beside its window never takes the
+// views' slots. Null when it would not make.
+skin_palette(k: *SkinSet, f: int) -> ptr {
+    maps = (k.palette_mapped as ptr[])[0..FRAMES]
+    if maps[f] != null { return maps[f] }
+    palette = host_written(k.bones * 64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    if palette.buffer == null || palette.mapped == null {
+        if palette.buffer != null { vk.vkDestroyBuffer(vkdevice.device(), palette.buffer, null) }
+        if palette.memory != null { vk.vkFreeMemory(vkdevice.device(), palette.memory, null) }
+        return null
+    }
+    frame_palettes = (k.palettes as ptr[])[0..FRAMES]
+    frame_memory = (k.palette_memory as ptr[])[0..FRAMES]
+    frame_palettes[f] = palette.buffer
+    frame_memory[f] = palette.memory
+    maps[f] = palette.mapped
     buffers = calloc(4, sizeof(VkDescriptorBufferInfo))
     writes = calloc(4, sizeof(VkWriteDescriptorSet))
-    frame_sets = (k.sets as ptr[])[0..FRAMES]
-    f = 0
-    while f < FRAMES {
-        b = 0
-        while b < 4 {
-            buffer_info = (buffers + b * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
-            if b == 0 { buffer_info.buffer = vertices }
-            if b == 1 { buffer_info.buffer = skin }
-            if b == 2 { buffer_info.buffer = frame_palettes[f] }
-            if b == 3 { buffer_info.buffer = k.posed }
-            buffer_info.offset = 0
-            buffer_info.range = vk.WHOLE_SIZE
-            w = (writes + b * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
-            w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-            w.dstSet = frame_sets[f]
-            w.dstBinding = b
-            w.descriptorCount = 1
-            w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
-            w.pBufferInfo = buffer_info as ptr
-            b = b + 1
-        }
-        vk.vkUpdateDescriptorSets(d, 4, writes, 0, null)
-        f = f + 1
+    b = 0
+    while b < 4 {
+        buffer_info = (buffers + b * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+        if b == 0 { buffer_info.buffer = k.vertices }
+        if b == 1 { buffer_info.buffer = k.skin }
+        if b == 2 { buffer_info.buffer = palette.buffer }
+        if b == 3 { buffer_info.buffer = k.posed }
+        buffer_info.offset = 0
+        buffer_info.range = vk.WHOLE_SIZE
+        w = (writes + b * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        w.dstSet = (k.sets as ptr[])[0..FRAMES][f]
+        w.dstBinding = b
+        w.descriptorCount = 1
+        w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        w.pBufferInfo = buffer_info as ptr
+        b = b + 1
     }
+    vk.vkUpdateDescriptorSets(vkdevice.device(), 4, writes, 0, null)
     free(writes)
     free(buffers)
-    return slot
+    return palette.mapped
 }
 
 // A figure's structure destroyed with everything it holds, the device no
@@ -1898,14 +1939,14 @@ skin_retire(index: int) {
     k.pending = false
 }
 
-// The structures nobody has any more that no frame in flight traces: a
-// frame's fence has been waited for, so every pose FRAMES old has run.
+// The structures nobody has any more that no frame in flight traces: the
+// last frame each was posed in is done.
 skins_collect() {
     if g_skins == null { return }
     i = 0
     while i < g_skin_span {
         k = skin_at(i)
-        if k.in_use && k.mesh == NOBODY && g_serial >= k.posed_frame + FRAMES { skin_free(i) }
+        if k.in_use && k.mesh == NOBODY && k.posed_frame <= vkhost.frames_done() { skin_free(i) }
         i = i + 1
     }
 }
@@ -1967,9 +2008,11 @@ skin_pose(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
         g_skinned_now = g_skinned_now + 1
         return true
     }
+    frame = vkhost.scene_slot()
+    into = skin_palette(k, frame)
+    if into == null { return false }
     memcpy(k.last_palette, palette, palette_bytes)
-    frame = vkhost.frame_slot()
-    memcpy((k.palette_mapped as ptr[])[0..FRAMES][frame], palette, (bones * 64) as long)
+    memcpy(into, palette, palette_bytes)
     commands = vkhost.frame_commands()
     if !g_skin_started {
         // The last frame's refits and its traces through these structures,

@@ -1,0 +1,329 @@
+// Views drawn with the window's frame (#1653, engine.view_render_deferred):
+// what a frame prepares whatever its camera is prepared once for the window
+// and all of them. On Vulkan where the device traces rays; elsewhere the
+// suite says so and skips.
+//
+//   - with two views, one structure is built a frame, where views drawn on
+//     their own have one each;
+//   - the pictures, the window's and the views', are those the same cameras
+//     draw on their own;
+//   - a view without shadows leaves the window's in the structure;
+//   - a view is of the scene as the frame draws it, a model and the view's
+//     own camera moved after it was asked for;
+//   - a figure near a view's camera and far from the window's is posed into
+//     the structure they share;
+//   - with the probes on, the window's frame traces them through it;
+//   - a view asked for twice is drawn once, and one freed before the frame
+//     not at all.
+
+import ae3d.core
+import ae3d.loader
+import ae3d.skin
+import ae3d.vulkan
+import ae3d.vkddgi
+import ae3d.vkrays
+
+extern exit(code: int)
+extern malloc(size: long) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+
+const WIDTH = 320
+const HEIGHT = 200
+const VIEW_W = 160
+const VIEW_H = 100
+const BOXES = 60
+const SHADOWS_TO = 90.0
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+copied(pixels: ptr, bytes: int) -> ptr {
+    kept = malloc(bytes)
+    memcpy(kept, pixels, bytes as long)
+    return kept
+}
+
+// Channels further apart than two levels.
+apart(a: ptr, b: ptr, bytes: int) -> int {
+    x = (a as byte[])[0..bytes]
+    y = (b as byte[])[0..bytes]
+    n = 0
+    i = 0
+    while i < bytes {
+        d = (x[i] as int) - (y[i] as int)
+        if d > 2 || d < 0 - 2 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// A post of `rings` rings on two bones, `high` tall.
+post_mesh(rings: int, high: float) -> ptr {
+    mesh = core.mesh_create()
+    i = 0
+    while i <= rings {
+        up = (i as float) / (rings as float)
+        k = 0
+        while k < 4 {
+            a = (k as float) * 1.5707963
+            n = core.vec3(core.cos_of(a), 0.0, core.sin_of(a))
+            core.mesh_push_vertex(mesh, core.vec3(n.x * 0.5, up * high, n.z * 0.5), 0.0, up, n)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < rings {
+        k = 0
+        while k < 4 {
+            a = i * 4 + k
+            b = i * 4 + (k + 1) % 4
+            core.mesh_push_index(mesh, a)
+            core.mesh_push_index(mesh, b)
+            core.mesh_push_index(mesh, b + 4)
+            core.mesh_push_index(mesh, a)
+            core.mesh_push_index(mesh, b + 4)
+            core.mesh_push_index(mesh, a + 4)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < (rings + 1) * 4 {
+        up = ((i / 4) as float) / (rings as float)
+        core.mesh_set_skin(mesh, i, 0, 1, 0, 0, 1.0 - up, up, 0.0, 0.0)
+        i = i + 1
+    }
+    return mesh
+}
+
+struct Pictures {
+    window: ptr
+    one: ptr
+    two: ptr
+    builds: int                    // structures built in the last frame
+}
+
+pictures_free(p: Pictures) {
+    free(p.window)
+    free(p.one)
+    free(p.two)
+}
+
+// What is three frames of the window and two views apart, nothing moving:
+// each picture's channels, summed.
+all_apart(a: Pictures, b: Pictures) -> int {
+    return apart(a.window, b.window, WIDTH * HEIGHT * 4) + apart(a.one, b.one, VIEW_W * VIEW_H * 4) + apart(a.two, b.two, VIEW_W * VIEW_H * 4)
+}
+
+// Four frames of the window from `cam` and of the views from `eye` and
+// `far`, drawn on their own or with the window's; the last frame's pictures.
+drawn(r: *VKRenderer, b: *Backend, together: bool, cam: *Camera, one: int, eye: *Camera, two: int, far: *Camera, light: *Light) -> Pictures {
+    built = 0
+    i = 0
+    while i < 4 {
+        built = vkrays.builds()
+        if together {
+            vulkan.renderer_view_render_deferred(r, one, eye)
+            vulkan.renderer_view_render_deferred(r, two, far)
+        } else {
+            core.backend_view_render(b, one, eye, light)
+            core.backend_view_render(b, two, far, light)
+        }
+        core.backend_render(b, cam, light)
+        i = i + 1
+    }
+    builds = vkrays.builds() - built
+    return Pictures {
+        window: copied(core.backend_frame_pixels(b), WIDTH * HEIGHT * 4),
+        one: copied(core.backend_view_pixels(b, one), VIEW_W * VIEW_H * 4),
+        two: copied(core.backend_view_pixels(b, two), VIEW_W * VIEW_H * 4),
+        builds: builds
+    }
+}
+
+look(cam: *Camera, ex: float, ey: float, ez: float, tx: float, ty: float, tz: float) {
+    core.camera_set_position(cam, core.vec3(ex, ey, ez))
+    core.camera_look_at(cam, core.vec3(tx, ty, tz))
+}
+
+main() {
+    if !vulkan.available() {
+        println("views_together: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    r = vulkan.renderer_new()
+    backend = vulkan.backend(r)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("views_together: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    if !vulkan.renderer_ray_query(r) {
+        println("views_together: SKIP the device does not trace rays (no VK_KHR_ray_query)")
+        core.backend_cleanup(&backend)
+        vulkan.renderer_free(r)
+        return
+    }
+    b = &backend
+    ground = loader.plane(8, 60.0)
+    core.model_set_position(ground, 0.0 - 240.0, 0.0, 0.0 - 240.0)
+    core.model_matte(ground, 0.8, 0.8, 0.8)
+    core.backend_add_model(b, ground)
+    boxes = (malloc(BOXES * 8) as ptr[])[0..BOXES]
+    i = 0
+    while i < boxes.len {
+        m = loader.cube(5.0)
+        core.model_matte(m, 0.3 + ((i % 5) as float) * 0.1, 0.4, 0.7 - ((i % 3) as float) * 0.2)
+        core.model_set_position(m, ((i % 10) as float) * 16.0 - 72.0, 2.5, ((i / 10) as float) * 16.0 - 40.0)
+        core.backend_add_model(b, m)
+        boxes[i] = m as ptr
+        i = i + 1
+    }
+    low = loader.cube(0.1)
+    top = loader.cube(0.1)
+    core.model_set_parent(top, low)
+    core.model_set_position(top, 0.0, 12.0, 0.0)
+    skeleton = skin.skeleton_new()
+    skin.skeleton_add(skeleton, low)
+    skin.skeleton_add(skeleton, top)
+    skin.skeleton_bind(skeleton)
+    figure = core.model_new()
+    core.model_set_mesh(figure, post_mesh(8, 12.0))
+    core.model_set_skeleton(figure, skeleton as ptr)
+    core.model_set_scale(figure, 3.0, 1.0, 3.0)
+    core.model_matte(figure, 0.6, 0.6, 0.6)
+    core.model_set_position(figure, 0.0, 0.0, 0.0 - 200.0)
+    core.backend_add_model(b, figure)
+    key = figure.id + 1
+
+    light = core.light_sun(core.vec3(0.5, 1.0, 0.2))
+    core.backend_set_shadows(b, true)
+    core.backend_set_shadow_distance(b, SHADOWS_TO)
+    vulkan.renderer_set_ray_shadows(r, true)
+    // The probes settle over many frames; out of the pictures compared.
+    vulkan.renderer_set_gi(r, core.GI_OFF)
+    core.set_frustum_culling(true)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    look(cam, 0.0, 30.0, 60.0, 0.0, 0.0, 0.0)
+    eye = core.camera_new(VIEW_W, VIEW_H)
+    look(eye, 30.0, 20.0, 0.0 - 60.0, 0.0, 0.0, 0.0)
+    // Past the shadows' distance from the window's camera, at the figure.
+    far = core.camera_new(VIEW_W, VIEW_H)
+    look(far, 0.0, 20.0, 0.0 - 165.0, 0.0, 0.0, 0.0 - 200.0)
+    one = core.backend_view_new(b, VIEW_W, VIEW_H)
+    two = core.backend_view_new(b, VIEW_W, VIEW_H)
+    check("the views are made", one > 0 && two > 0)
+
+    alone = drawn(r, b, false, cam, one, eye, two, far, light)
+    check("the figure far from the window's camera is not in its rays", !vkrays.skin_posed(key))
+    with = drawn(r, b, true, cam, one, eye, two, far, light)
+    check("on their own, two views and the window build a structure each (${alone.builds})", alone.builds == 3)
+    check("together, one a frame (${with.builds})", with.builds == 1)
+    check("with the figure near a view's camera posed into it", vkrays.skin_posed(key))
+    off = apart(alone.window, with.window, WIDTH * HEIGHT * 4)
+    check("the window's picture is the same (${off} channels apart)", off == 0)
+    off = apart(alone.one, with.one, VIEW_W * VIEW_H * 4)
+    check("and a view's (${off})", off == 0)
+    off = apart(alone.two, with.two, VIEW_W * VIEW_H * 4)
+    check("and the other's, its figure's shadow with it (${off})", off == 0)
+
+    // Without shadows of its own, the first view still builds the window's.
+    vulkan.renderer_view_set_shadows(r, one, false)
+    bare = drawn(r, b, true, cam, one, eye, two, far, light)
+    off = apart(alone.window, bare.window, WIDTH * HEIGHT * 4)
+    lit = apart(alone.one, bare.one, VIEW_W * VIEW_H * 4)
+    check("a view drawn without shadows has none (${lit} channels changed)", lit > 500)
+    check("and leaves the window's as they were (${off})", off == 0)
+    vulkan.renderer_view_set_shadows(r, one, true)
+
+    // Asked for, then the scene and the view's camera moved.
+    m = boxes[35] as *Model
+    was = m.position
+    look(eye, 0.0, 60.0, 1.0, 0.0, 0.0, 0.0)
+    vulkan.renderer_view_render_deferred(r, one, eye)
+    look(eye, 30.0, 20.0, 0.0 - 60.0, 0.0, 0.0, 0.0)
+    core.model_set_position(m, was.x, 12.0, was.z)
+    core.backend_render(b, cam, light)
+    late = copied(core.backend_view_pixels(b, one), VIEW_W * VIEW_H * 4)
+    core.backend_view_render(b, one, eye, light)
+    now = copied(core.backend_view_pixels(b, one), VIEW_W * VIEW_H * 4)
+    changed = apart(late, with.one, VIEW_W * VIEW_H * 4)
+    off = apart(late, now, VIEW_W * VIEW_H * 4)
+    check("a box moved after the view was asked for is where the frame has it (${changed} channels changed)", changed > 200)
+    check("from the camera as it is then (${off} from a view drawn after)", off == 0)
+    free(late)
+    free(now)
+    core.model_set_position(m, was.x, was.y, was.z)
+
+    // Twice is once; freed, it is not drawn.
+    built = vkrays.builds()
+    slots = r.cameras
+    vulkan.renderer_view_render_deferred(r, one, far)
+    vulkan.renderer_view_render_deferred(r, one, eye)
+    core.backend_render(b, cam, light)
+    check("a view asked for twice is drawn once (${r.cameras - slots} cameras)", r.cameras - slots == 2)
+    twice = copied(core.backend_view_pixels(b, one), VIEW_W * VIEW_H * 4)
+    off = apart(twice, with.one, VIEW_W * VIEW_H * 4)
+    check("from the camera asked for last (${off})", off == 0)
+    free(twice)
+    slots = r.cameras
+    vulkan.renderer_view_render_deferred(r, two, far)
+    core.backend_view_free(b, two)
+    core.backend_render(b, cam, light)
+    check("one freed before the frame is not (${r.cameras - slots})", r.cameras - slots == 1)
+
+    // The window's probes through a structure a view built.
+    vulkan.renderer_set_gi(r, core.GI_RT)
+    core.backend_render(b, cam, light)
+    if vulkan.renderer_gi(r) == core.GI_RT {
+        i = 0
+        while i < 8 {
+            built = vkrays.builds()
+            vulkan.renderer_view_render_deferred(r, one, eye)
+            core.backend_render(b, cam, light)
+            i = i + 1
+        }
+        check("with the probes on, still one structure (${vkrays.builds() - built})", vkrays.builds() - built == 1)
+        check("and it has their records (${vkddgi.recorded()})", vkddgi.recorded() >= BOXES)
+    }
+
+    pictures_free(alone)
+    pictures_free(with)
+    pictures_free(bare)
+    core.backend_cleanup(b)
+    i = 0
+    while i < boxes.len {
+        core.model_free(boxes[i] as *Model)
+        i = i + 1
+    }
+    free(boxes as ptr)
+    core.model_free(ground)
+    core.model_free(figure)
+    skin.skeleton_free(skeleton)
+    core.model_set_parent(top, null)
+    core.model_free(top)
+    core.model_free(low)
+    core.camera_free(cam)
+    core.camera_free(eye)
+    core.camera_free(far)
+    core.light_free(light)
+    vulkan.renderer_free(r)
+    if g_failures == 0 {
+        println("views_together: all checks passed (${g_checks})")
+    } else {
+        println("views_together: ${g_failures} of ${g_checks} failed")
+        exit(1)
+    }
+}

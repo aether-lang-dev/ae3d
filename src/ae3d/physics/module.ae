@@ -74,7 +74,7 @@ exports (
     attach, of, physics_free, set_static_query_cache, physics_world_id, physics_add_step_hook, physics_set_step_work, physics_set_step_settle, physics_remove_step_hook, physics_step_count, physics_set_gravity, physics_gravity, physics_set_kinematic_stiff, physics_set_kinematic_speculation, physics_set_travel_speculation, physics_set_canonical_order, physics_set_ankles, physics_ankles, physics_set_asset_bones, physics_asset_bones, physics_body_count, physics_shape_count,
     aggregate_new, aggregate_add, aggregate_remove, aggregate_of, aggregate_free,
     material, compliant, camera_boom, rigidbody, rigidbody_remove, collider_remove, rigidbody_count, rigidbody_of, rigidbody_body, rigidbody_set_order_key,rigidbody_set_solver_iterations, rigidbody_set_kind, rigidbody_kind, rigidbody_set_velocity, rigidbody_velocity, rigidbody_place,
-    surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, query_filter, LAYERS, ALL_LAYERS, SOFT_LAYER,
+    surface_radius, surface_line, FLAT_RADIUS, ignore_collision, ignore_until_clear, ignoring, set_layer, layer_of, set_layers_meet, layers_meet, layer_mask, query_filter, LAYERS, ALL_LAYERS, SOFT_LAYER,
     rigidbody_apply_impulse, rigidbody_apply_force, rigidbody_apply_force_at, rigidbody_world_point, rigidbody_local_point, rigidbody_set_gravity_scale,
     rigidbody_point_velocity, rigidbody_angular_velocity, rigidbody_set_angular_velocity, ball_joint, joint_free, joint_valid, broken_joints, broken_joint, hull_of_mesh_placed, hull_volume, shape_overlaps_body, shape_deep_in, rigidbody_mass, rigidbody_mass_data, rigidbody_set_mass_data, rigidbody_mass_set, rigidbody_position, rigidbody_enabled, rigidbody_set_enabled, rigidbody_is_awake, rigidbody_set_damping, rigidbody_enable_hit_events,
     box_hull, box_collider, sphere_collider, capsule_collider, cylinder_collider, mesh_collider, hull_collider, placed_hull_collider,
@@ -110,6 +110,7 @@ const TOE_UP = 0.02                    // m over the ground a drawn toe is kept
 const TOE_LOOK = 1.0                   // m above the ankle the ground is looked for from
 const HAND_PARTS = 24                  // a drawn hand's finger joints kept at most (hand_on_ground)
 const HAND_PASSES = 3                  // turns hand_on_ground gives a hand at most: its lowest finger each
+const TOE_PARTS = 5                    // joints past a foot's ball kept at most (toes_on_ground)
 const POWER_TAU = 0.05
 // A fitted foot's capsule ends, from the shin, on a shin FOOT_SHIN long
 // (the reference's), in proportion on another (level_feet).
@@ -212,6 +213,7 @@ struct Physics {
     // of *Placed.
     meets: long[]
     ignored: ptr
+    separating: int                // of the ignored pairs, those waiting for clearance
     placed: ptr
     fields: ptr                    // list of *Heightfield made here (heightfield)
 }
@@ -219,6 +221,7 @@ struct Physics {
 // Two objects that do not collide with each other (ignore_collision): a
 // filter joint between their bodies once both have one.
 struct Ignored {
+    until_clear: ShapeId           // on a, null for a permanent exclusion
     a: ptr                         // *GameObject
     b: ptr
     joint: JointId
@@ -434,6 +437,12 @@ struct Rig {
     ankle_own: ptr                 // Quat[2]: an ankle's own turn before toe_on_ground turned it
     ankle_turned: int[]            // int[2]: 1 while it is turned
     ankle_wrote: ptr               // Quat[2]: the turn toe_on_ground last gave it
+    // Each foot's joints past its ball (`toes`), TOE_PARTS a side, null past
+    // the last: toes_on_ground bends them up there.
+    toe_parts: ptr[]               // *Model[2 * TOE_PARTS]
+    ball_own: ptr                  // Quat[2]: a ball's own turn before toes_on_ground turned it
+    ball_turned: int[]             // int[2]: 1 while it is turned
+    ball_wrote: ptr                // Quat[2]: the turn toes_on_ground last gave it
     // The drawn hands no body carries, left and right (null where a body
     // does), and each one's finger joints (HAND_PARTS a side, null past
     // the last): hand_on_ground turns a hand up about its wrist as
@@ -685,6 +694,7 @@ on_fixed_update(state: ptr, e: *Engine, step: float) {
         k = k + 1
     }
     clock = profiler.add(g_prof_works, clock)
+    if p.separating > 0 { release_clear_pairs(p) }
     physics_world.step(p.world_id, step, sub_steps)
     if p.cache_static { refresh_static_scene(p) }
     clock = profiler.add(g_prof_world, clock)
@@ -1379,7 +1389,10 @@ ignore_collision(a: *GameObject, b: *GameObject, ignore: bool) -> bool {
             g.b = b as ptr
             g.joint = dynamics.null_joint_id()
             list.add_raw(p.ignored, g as ptr)
-            join_ignored(p)
+            join_pair(p, g)
+        } else {
+            // An explicit exclusion replaces a temporary one.
+            forget_clearance(p, list.get_raw(p.ignored, at) as *Ignored)
         }
         return true
     }
@@ -1398,10 +1411,78 @@ ignore_collision(a: *GameObject, b: *GameObject, ignore: bool) -> bool {
         rb = rigidbody_of(b)
         if ra != null && dynamics.body_get_aggregate(ra.body_id) >= 0 { dynamics.body_reset_aggregate_pairs(ra.body_id) }
         if rb != null && dynamics.body_get_aggregate(rb.body_id) >= 0 { dynamics.body_reset_aggregate_pairs(rb.body_id) }
+        forget_clearance(p, g)
         list.remove(p.ignored, at)
         heap.free(g)
     }
     return true
+}
+
+// A convex collider just freed inside another body. Suppress the
+// pair until that shape clears the other body, leaving existing
+// exclusions alone. The pair owns the watch so object teardown
+// drops it together with the joint.
+ignore_until_clear(a: *GameObject, b: *GameObject, s: ShapeId) -> bool {
+    if a == null || b == null || a == b || !dynamics.shape_is_valid(s) { return false }
+    ra = rigidbody_of(a)
+    rb = rigidbody_of(b)
+    if ra == null || rb == null || !same_body(ra.body_id, dynamics.shape_get_body(s)) { return false }
+    ws = dynamics.get_shape_full_id(dynamics.world_at(s.world0), s)
+    if shape.make_shape_proxy(&ws.geometry).count == 0 { return false }
+    if ignoring(a, b) { return true }
+    if !ignore_collision(a, b, true) { return false }
+    p = of(engine.of(a))
+    pair = list.get_raw(p.ignored, list.size(p.ignored) - 1) as *Ignored
+    pair.until_clear = s
+    p.separating = p.separating + 1
+    return true
+}
+
+forget_clearance(p: *Physics, pair: *Ignored) {
+    if pair.until_clear.index1 == 0 { return }
+    pair.until_clear = dynamics.null_shape_id()
+    p.separating = p.separating - 1
+}
+
+struct Clearance {
+    shape_id: ShapeId
+    body: BodyId
+    met: bool
+}
+
+clearance_visit(id: ShapeId, state: ptr) -> bool {
+    test = state as *Clearance
+    if !same_body(dynamics.shape_get_body(id), test.body) || dynamics.shape_is_sensor(id) { return true }
+    // The separating shape is convex. Test each candidate in its
+    // frame. The proxy's scratch lasts for one overlap call only.
+    s = test.shape_id
+    w = dynamics.world_at(s.world0)
+    moving = dynamics.get_shape_full_id(w, s)
+    other = dynamics.get_shape_full_id(w, id)
+    a = dynamics.body_get_transform(dynamics.shape_get_body(s))
+    b = dynamics.body_get_transform(test.body)
+    test.met = shape.overlap_shape(&other.geometry, math.inv_mul_transforms(a, b), shape.make_shape_proxy(&moving.geometry))
+    return !test.met
+}
+
+release_clear_pairs(p: *Physics) {
+    i = list.size(p.ignored) - 1
+    while i >= 0 && p.separating > 0 {
+        g = list.get_raw(p.ignored, i) as *Ignored
+        s = g.until_clear
+        if s.index1 != 0 {
+            b = g.b as *GameObject
+            rb = rigidbody_of(b)
+            held = false
+            if rb != null && dynamics.shape_is_valid(s) {
+                test = Clearance { shape_id: s, body: rb.body_id, met: false }
+                physics_world.overlap_aabb(p.world_id, dynamics.shape_get_aabb(s), query_filter(ALL_LAYERS), clearance_visit, (&test) as ptr)
+                held = test.met
+            }
+            if !held { ignore_collision(g.a as *GameObject, b, false) }
+        }
+        i = i - 1
+    }
 }
 
 // Whether the two are set not to collide with each other.
@@ -1427,19 +1508,23 @@ join_ignored(p: *Physics) {
     i = 0
     while i < list.size(p.ignored) {
         g = list.get_raw(p.ignored, i) as *Ignored
-        if !g.made {
-            ra = rigidbody_of(g.a as *GameObject)
-            rb = rigidbody_of(g.b as *GameObject)
-            if ra != null && rb != null {
-                fdef = dynamics.default_filter_joint_def()
-                fdef.base.body_id_a = ra.body_id
-                fdef.base.body_id_b = rb.body_id
-                g.joint = dynamics.create_filter_joint(p.world_id, &fdef)
-                g.made = true
-            }
-        }
+        join_pair(p, g)
         i = i + 1
     }
+}
+
+// Adding one exclusion cannot give another pair its missing body.
+// Revisit waiting pairs only when a body is created.
+join_pair(p: *Physics, g: *Ignored) {
+    if g.made { return }
+    ra = rigidbody_of(g.a as *GameObject)
+    rb = rigidbody_of(g.b as *GameObject)
+    if ra == null || rb == null { return }
+    fdef = dynamics.default_filter_joint_def()
+    fdef.base.body_id_a = ra.body_id
+    fdef.base.body_id_b = rb.body_id
+    g.joint = dynamics.create_filter_joint(p.world_id, &fdef)
+    g.made = true
 }
 
 // An object's body gone: its pairs and a waiting layer with it.
@@ -1448,6 +1533,7 @@ forget_object(p: *Physics, o: ptr) {
     while i < list.size(p.ignored) {
         g = list.get_raw(p.ignored, i) as *Ignored
         if g.a == o || g.b == o {
+            forget_clearance(p, g)
             list.remove(p.ignored, i)
             heap.free(g)
         } else {
@@ -4721,7 +4807,7 @@ ragdoll_drive_state_read(r: *Ragdoll, saved: float[], n: int, take: bool) -> int
 
 const RAGDOLL_PASS_FLOATS = 4
 
-const RAGDOLL_DRIVE_FLOATS = 2583    // 1 + human.MAX_BONE_COUNT (20 since aephysics#190, 14 before) * 13 + 10 + RAGDOLL_JOINT_FLOATS (42) + RAGDOLL_POWER_FLOATS (2266) + RAGDOLL_PASS_FLOATS (4)
+const RAGDOLL_DRIVE_FLOATS = 2609    // 1 + human.MAX_BONE_COUNT (20 since aephysics#190, 14 before) * 13 + 10 + RAGDOLL_JOINT_FLOATS (42) + RAGDOLL_POWER_FLOATS (2292) + RAGDOLL_PASS_FLOATS (4)
 
 // The mode the other ragdoll was in laid on this one, where it has a rig
 // to be driven from: powered (ragdoll_power, from the pose drawn now,
@@ -4751,7 +4837,7 @@ lay_mode(r: *Ragdoll, following: bool, powered: bool) {
 // it joined powered its own from its own pose: its muscles drove toward
 // that pose, with its own hand-over offsets and its own joints' torques,
 // and its bodies parted from the owner's at the first tick played.
-const RAGDOLL_POWER_FLOATS = 2266    // POWER_HEAD (36) + the arrays (1331) + the rig (rig_slots() * 7) + TOE_FLOATS (52) + human.MAX_BONE_COUNT * JOINT_SETTING_FLOATS (35)
+const RAGDOLL_POWER_FLOATS = 2292    // POWER_HEAD (36) + the arrays (1331) + the rig (rig_slots() * 7) + TOE_FLOATS (78) + human.MAX_BONE_COUNT * JOINT_SETTING_FLOATS (35)
 const POWER_HEAD = 36                // 16 flags and seconds, then 19 arrays' presence, then the rig's
 
 write_power_state(r: *Ragdoll, out: float[], n: int) -> int {
@@ -4804,8 +4890,8 @@ write_power_state(r: *Ragdoll, out: float[], n: int) -> int {
 // toes lifted off the ground by its ankles; joined knocked down, a peer's
 // ankles were its animation's, and its feet were drawn 0.05 to 0.14 rad
 // off the owner's until it had stood up and walked. Then the wrists as
-// hand_on_ground left them, the same way.
-const TOE_FLOATS = 52
+// hand_on_ground left them, and the balls as toes_on_ground did, the same way.
+const TOE_FLOATS = 78
 
 write_toes(r: *Ragdoll, out: float[], n: int) -> int {
     j = 0
@@ -4844,6 +4930,21 @@ write_toes(r: *Ragdoll, out: float[], n: int) -> int {
             j = 0
             while j < 13 {
                 out[wx + j] = wv[j]
+                j = j + 1
+            }
+        }
+        // And the balls, as toes_on_ground left them.
+        ball = null as *Model
+        if rig.toe_parts != null { ball = (rig.toes as ptr[])[0..2][side] as *Model }
+        if ball != null {
+            b_own = (rig.ball_own as Quat[])[0..2][side]
+            b_wrote = (rig.ball_wrote as Quat[])[0..2][side]
+            b_now = ball.rotation
+            bv = [2.0 + (rig.ball_turned[side] as float), b_own.x, b_own.y, b_own.z, b_own.w, b_wrote.x, b_wrote.y, b_wrote.z, b_wrote.w, b_now.x, b_now.y, b_now.z, b_now.w]
+            bx = n + (4 + side) * 13
+            j = 0
+            while j < 13 {
+                out[bx + j] = bv[j]
                 j = j + 1
             }
         }
@@ -4888,6 +4989,16 @@ read_toes(r: *Ragdoll, saved: float[], n: int) {
             // animation keys it again. Laid only when drawn, a peer joined
             // as its figure lay struck parted at its first tick.
             core.model_set_rotation(wrist, core.quat(saved[wx + 9], saved[wx + 10], saved[wx + 11], saved[wx + 12]))
+        }
+        ball = null as *Model
+        if rig.toe_parts != null { ball = (rig.toes as ptr[])[0..2][side] as *Model }
+        bx = n + (4 + side) * 13
+        if ball != null && saved[bx] >= 2.0 {
+            rig.ball_turned[side] = (saved[bx] - 2.0) as int
+            (rig.ball_own as Quat[])[0..2][side] = core.quat(saved[bx + 1], saved[bx + 2], saved[bx + 3], saved[bx + 4])
+            (rig.ball_wrote as Quat[])[0..2][side] = core.quat(saved[bx + 5], saved[bx + 6], saved[bx + 7], saved[bx + 8])
+            // Laid drawn or not, as a wrist is.
+            core.model_set_rotation(ball, core.quat(saved[bx + 9], saved[bx + 10], saved[bx + 11], saved[bx + 12]))
         }
         side = side + 1
     }
@@ -10668,6 +10779,10 @@ ragdoll_let_go(r: *Ragdoll) {
         if rig.ankle_own != null { free(rig.ankle_own) }
         if rig.ankle_turned != null { free(rig.ankle_turned) }
         if rig.ankle_wrote != null { free(rig.ankle_wrote) }
+        if rig.toe_parts != null { free(rig.toe_parts) }
+        if rig.ball_own != null { free(rig.ball_own) }
+        if rig.ball_turned != null { free(rig.ball_turned) }
+        if rig.ball_wrote != null { free(rig.ball_wrote) }
         if rig.wrists != null { free(rig.wrists) }
         if rig.wrist_parts != null { free(rig.wrist_parts) }
         if rig.wrist_own != null { free(rig.wrist_own) }
@@ -11027,6 +11142,10 @@ ragdoll_dress_named(r: *Ragdoll, skeleton: *Skeleton, names: string[]) -> bool {
     rig.ankle_own = calloc(2, sizeof(Quat))
     rig.ankle_turned = (calloc(2, 4) as int[])[0..2]
     rig.ankle_wrote = calloc(2, sizeof(Quat))
+    rig.toe_parts = (calloc(2 * TOE_PARTS, 8) as ptr[])[0..2 * TOE_PARTS]
+    rig.ball_own = calloc(2, sizeof(Quat))
+    rig.ball_turned = (calloc(2, 4) as int[])[0..2]
+    rig.ball_wrote = calloc(2, sizeof(Quat))
     feet = (rig.feet as RigBone[])[0..2]
     side = 0
     while side < 2 {
@@ -11035,7 +11154,19 @@ ragdoll_dress_named(r: *Ragdoll, skeleton: *Skeleton, names: string[]) -> bool {
         ankle = rig_ankle(skeleton, indices, calf)
         if ankle != null {
             (rig.ankles as ptr[])[0..2][side] = ankle as ptr
-            (rig.toes as ptr[])[0..2][side] = rig_child(skeleton, ankle) as ptr
+            ball = rig_child(skeleton, ankle)
+            (rig.toes as ptr[])[0..2][side] = ball as ptr
+            tips = rig.toe_parts
+            n = 0
+            j = 0
+            while ball != null && j < skin.skeleton_count(skeleton) && n < TOE_PARTS {
+                part = skin.skeleton_bone(skeleton, j)
+                if part != ball && descends_from(part, ball) {
+                    tips[side * TOE_PARTS + n] = part as ptr
+                    n = n + 1
+                }
+                j = j + 1
+            }
         }
         if ankle != null && !descends_from(ankle, skin.skeleton_bone(skeleton, indices[calf])) {
             core.model_sync_transform(ankle)
@@ -12173,7 +12304,10 @@ pose_rig_from(r: *Ragdoll, pose: ptr, keep_root: bool = false, toes_l: bool = tr
             set_world_rotation(foot, core.quat_mul(t.q, feet[side].offset))
             set_world_position(foot, core.v3_add(t.p, core.quat_apply(t.q, feet[side].offset_p)))
         }
-        if (side == 0 && toes_l) || (side == 1 && toes_r) { toe_on_ground(r, side) }
+        if (side == 0 && toes_l) || (side == 1 && toes_r) {
+            toe_on_ground(r, side)
+            toes_on_ground(r, side)
+        }
         side = side + 1
     }
     hand_on_ground(r, 0)
@@ -12258,17 +12392,27 @@ hand_on_ground(r: *Ragdoll, side: int) {
     if rig.wrist_turned[side] == 1 && same_turn(wrist.rotation, (rig.wrist_wrote as Quat[])[0..2][side]) {
         core.model_set_rotation(wrist, (rig.wrist_own as Quat[])[0..2][side])
     }
-    rig.wrist_turned[side] = 0
     own = wrist.rotation
-    parts = rig.wrist_parts
+    rig.wrist_turned[side] = lifted_out(r, wrist, rig.wrist_parts, side * HAND_PARTS, HAND_PARTS)
+    if rig.wrist_turned[side] == 1 {
+        (rig.wrist_own as Quat[])[0..2][side] = own
+        (rig.wrist_wrote as Quat[])[0..2][side] = wrist.rotation
+    }
+}
+
+// Joint `pivot` turned until the lowest of the joints past it (`most` of
+// `parts` from `from`, null past the last) is TOE_UP over the ground: 1
+// where it had to be.
+lifted_out(r: *Ragdoll, pivot: *Model, parts: ptr[], from: int, most: int) -> int {
+    turned = 0
     pass = 0
     while pass < HAND_PASSES {
-        core.model_sync_transform(wrist)
-        a = wrist.world_position
+        core.model_sync_transform(pivot)
+        a = pivot.world_position
         lowest = null as *Model
         n = 0
-        while n < HAND_PARTS {
-            m = parts[side * HAND_PARTS + n] as *Model
+        while n < most {
+            m = parts[from + n] as *Model
             if m == null { break }
             core.model_sync_transform(m)
             if lowest == null || m.world_position.y < lowest.world_position.y { lowest = m }
@@ -12290,13 +12434,31 @@ hand_on_ground(r: *Ragdoll, side: int) {
         flat = core.v3_normalize(flat)
         want = core.vec3(flat.x * level, want_y, flat.z * level)
         turn = core.quat_from_to(core.v3_normalize(v), core.v3_normalize(want))
-        set_world_rotation(wrist, core.quat_normalize(core.quat_mul(turn, wrist.world_rotation)))
-        rig.wrist_turned[side] = 1
+        set_world_rotation(pivot, core.quat_normalize(core.quat_mul(turn, pivot.world_rotation)))
+        turned = 1
         pass = pass + 1
     }
-    if rig.wrist_turned[side] == 1 {
-        (rig.wrist_own as Quat[])[0..2][side] = own
-        (rig.wrist_wrote as Quat[])[0..2][side] = wrist.rotation
+    return turned
+}
+
+// The toes past a foot's ball bent up there until none of them is under the
+// ground: the ankle brings the ball over it (toe_on_ground), and the toes of
+// somebody lying with a foot pointed down bend at it. Straight, their ends
+// were up to 5.9 cm under the floor in half the falls (test_knockdowns).
+// Each frame from the ball's own turn, as a wrist is.
+toes_on_ground(r: *Ragdoll, side: int) {
+    rig = r.rig as *Rig
+    if rig.toe_parts == null { return }
+    ball = (rig.toes as ptr[])[0..2][side] as *Model
+    if ball == null { return }
+    if rig.ball_turned[side] == 1 && same_turn(ball.rotation, (rig.ball_wrote as Quat[])[0..2][side]) {
+        core.model_set_rotation(ball, (rig.ball_own as Quat[])[0..2][side])
+    }
+    own = ball.rotation
+    rig.ball_turned[side] = lifted_out(r, ball, rig.toe_parts, side * TOE_PARTS, TOE_PARTS)
+    if rig.ball_turned[side] == 1 {
+        (rig.ball_own as Quat[])[0..2][side] = own
+        (rig.ball_wrote as Quat[])[0..2][side] = ball.rotation
     }
 }
 
@@ -12314,7 +12476,12 @@ untoe(r: *Ragdoll) {
             if same_turn(ankle.rotation, (rig.ankle_wrote as Quat[])[0..2][side]) { core.model_set_rotation(ankle, (rig.ankle_own as Quat[])[0..2][side]) }
             rig.ankle_turned[side] = 0
         }
-        // And the wrists hand_on_ground turned.
+        // And the balls toes_on_ground turned, and the wrists hand_on_ground did.
+        if rig.toe_parts != null && rig.ball_turned[side] == 1 {
+            ball = (rig.toes as ptr[])[0..2][side] as *Model
+            if same_turn(ball.rotation, (rig.ball_wrote as Quat[])[0..2][side]) { core.model_set_rotation(ball, (rig.ball_own as Quat[])[0..2][side]) }
+            rig.ball_turned[side] = 0
+        }
         if rig.wrists != null && rig.wrist_turned[side] == 1 {
             wrist = (rig.wrists as ptr[])[0..2][side] as *Model
             if same_turn(wrist.rotation, (rig.wrist_wrote as Quat[])[0..2][side]) { core.model_set_rotation(wrist, (rig.wrist_own as Quat[])[0..2][side]) }

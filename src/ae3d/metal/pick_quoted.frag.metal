@@ -178,8 +178,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -193,6 +195,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct Draw {
     float4x4 model;
@@ -212,7 +215,9 @@ struct Draw {
     int sway_mode;
     float4 sway;
     int meadow;
-    char ae_pad0[12];
+    float streak_rest;
+    char ae_pad0[8];
+    float4 streak;
     float4 meadow_field;
     float4 meadow_heights;
     float4 meadow_blade;
@@ -221,7 +226,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 384, "Draw: std140");
+static_assert(sizeof(Draw) == 400, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -239,13 +244,15 @@ static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colou
 static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
 static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 272, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 288, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 304, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 320, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 336, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 352, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 368, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 288, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 304, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 320, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 336, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 352, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 368, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 384, "Draw.meadow_tip: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -254,16 +261,16 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2576, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2592, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 384, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 816, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 944, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 400, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 832, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 960, "DrawBlock.wounds: std140");
 
 struct CameraBlock {
     Eye eye;
 };
-static_assert(sizeof(CameraBlock) == 272, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 288, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 
 struct Tri {
@@ -460,6 +467,21 @@ static HexColour ae3d_shaders_lit_hex_texture(texture2d<float> tex, sampler ae_s
     return HexColour{c0 * w.x + c1 * w.y + c2 * w.z, w};
 }
 
+static bool ae3d_shaders_lit_cut_away(float alpha, float2 texels, float2 pixel, constant DrawMaterial& material, float2 fragTexCoord, float3 BindPos, constant Cut& cut) {
+    float2 across = dfdx(fragTexCoord * texels);
+    float2 down = dfdy(fragTexCoord * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    float3 out_of = cross(dfdx(BindPos), dfdy(BindPos));
+    if (small <= 0.0 || material.blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    float3 way = out_of * rsqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + float3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level_ = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level_, small);
+}
+
 fragment ae_pick_frag_out ae_pick_fragment(
     ae_pick_in ae_in [[stage_in]],
     constant DrawBlock& ae_set0 [[buffer(0)]],
@@ -500,7 +522,7 @@ fragment ae_pick_frag_out ae_pick_fragment(
     } else {
         tex_colour = colour_map.sample(ae_smp_colour_map, fragTexCoord);
     }
-    if (tex_colour.w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut)) {
         discard_fragment();
     }
     if (material.blend != 0 && tex_colour.w * material.alpha < 0.5) {

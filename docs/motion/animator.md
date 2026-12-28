@@ -5,7 +5,7 @@
 ## What it evaluates, in order
 
 1. **The current state**: a take (looping or not, with or without its root motion), a blend space along one parameter or over the ground's two directions, a motion matcher, or a held pose.
-2. **The transition into it**, inertialized: the new state plays from where it enters, under an offset that decays.
+2. **The transition into it**, inertialized: the new state plays from where it enters, under an offset that decays. Cut into while still easing, the body from the spine up eases over no less than was left of the first change (#1048); the hips and legs over what they are asked.
 3. **Layers** over it: a take blended over a mask of joints, or added as its difference from its first frame.
 4. **Aim offsets**: poses aiming at their yaw and pitch, blended at the aim asked and added over a chain.
 5. **Breathing and the face**: a standing figure's breath and weight shift; blinks and saccades (#910).
@@ -153,7 +153,7 @@ Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure
 - **Cross-faded** (`transition_crossfade`): halfway through a 0.6 s cross-fade from the idle to the walk, two poses 83 degrees apart, the pose drawn was 42 degrees from one and 43 from the other (`test_anim_pipeline`, 2026-11-19, `bea4c991`).
 - **Synced** (`transition_synced`): the next gait taken at the stride's phase.
 - **Whichever's feet match** (`transition_or`): of a stop and its mirror, the one whose feet are where the walk's are.
-- **Matched** (`transition_match`): entered at the time in the target whose feet best match the pose drawn.
+- **Matched** (`transition_match`): entered at the time in the target whose feet best match the pose drawn, and never so late in a take that it hands on before a quarter of the change is over: a start entered on its last step played one frame, and the walk took a figure still standing, its front foot at 44 rad/s (#1788).
 - **Played by distance** (`clock_by`, `clock_from`, `clock_pace`): a start played by the metres come since the figure stood, a stop by the metres left to rest, so its feet plant where the clip planted them whatever the braking. This is distance matching as Epic showed it for Paragon (GDC 2016); the code and the issues name no paper. A start counts from its take's move-off (`clock_from(clips.moving_at(...))`), and the mover holds the start's pace to `set_start_pace` times its own: counted from its first frame and outrun by the springs, 100STYLE's StartStop start raced up to 28 times its pace (#937).
 - **Stops that rest** (`transition_rests`, `hold_cadence`): a stop on a gait's loop holds the gait's cadence and weights and plants its last foot in the stand's stance ([character.md](character.md#starts-and-stops)). Each foot turns toward that stance over the swing before it lands (`ikrig.feet_set_stance_swing`), so it lands on the heading it stands on: at most 1.5 degrees in the frame it is planted over 12 stops from 1.4 to 2.8 m/s, where a turn taken at contact took up to 12.7 (`tests/test_stop_settle.ae`).
 

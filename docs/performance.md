@@ -144,8 +144,9 @@ AE3D_API=vulkan AE3D_PERF=1 AE3D_FRAGMENTS=1 AE3D_FRAMES=200 \
 ```
 
 The `perf fragments` line reports mean fragment shader invocations per
-completed sample for the opaque colour pass and the sky. The opaque count
-excludes the depth prepass, grass, transparent draws and secondary cameras.
+completed sample for the opaque colour pass, the sky, and the blended draws
+(particles, glass, water). The opaque count excludes the depth prepass, grass
+and blended draws, and none counts secondary cameras.
 A device without pipeline statistics reports `samples=0 unavailable`.
 The queries work with GPU timestamps disabled and reuse the existing
 frame fence, so the last submissions can still be in flight.
@@ -239,6 +240,17 @@ striking them, 2026-11-30 on an i7-13700K under other builds: the frame's
 worst there is the tool's own report every 5 s, which it times as
 `plaza: its report every 5 s`, and `plaza: the frame's simulation less its
 measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
+
+On Vulkan the frame's recording is split the same way, a phase a line:
+`cpu: lamps` (which cast, their clusters), `models` (the edits sent, the
+levels), `crowds`, `rays` (the instances, the poses, the build), `shadows`,
+`light`, `gather` (the opaque models found and merged), `depth`, `opaque`,
+`transparent` and `post` (the screen's passes, the submission and the
+present, which waits where the screen does). A view's are `cpu view:
+<phase>`, as the device's stages are `gpu: <stage>` and `gpu view: <stage>`.
+A view that costs the window's `models` and `rays` over again is one drawn
+by `engine.view_render` where `engine.view_render_deferred` would do
+(docs/rendering.md, "Views").
 
 ### Which systems missed their frame budgets?
 
@@ -475,7 +487,7 @@ frames.
 
 | Host section | Interval |
 |---|---|
-| `vulkan: fence wait` | Waiting for a frame slot or for a read of a submitted frame |
+| `vulkan: fence wait` | Waiting for a frame slot or for a read of a submitted frame. Once a frame of the window's, however many views are drawn before it, up to two: a view waits for what the window's frame would have |
 | `vulkan: acquire` | Obtaining a swapchain image |
 | `vulkan: record` | From resetting the command buffer through finishing its recording |
 | `vulkan: submit` | Submitting commands to the graphics queue |

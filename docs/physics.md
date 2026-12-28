@@ -236,6 +236,12 @@ physics.ray_hit_object(p, eye, ahead, 30.0, physics.ALL_LAYERS ^ physics.layer_m
   their own limbs apart: their contacts go that step, and set back
   (`ignore_collision(a, b, false)`) the broad phase pairs them again at the
   next, so two left overlapping push apart. `ignoring(a, b)` reads it.
+- **Temporary separation** uses `ignore_until_clear(a, b, shape)` for a
+  convex collider on `a`. Before each solver step the engine checks it
+  against solid colliders on `b`. The pair can collide again when the
+  shape is clear or removed. An explicit exclusion takes precedence.
+  The first request owns the pair until it clears or is cancelled with
+  `ignore_collision(a, b, false)`.
 - **A layer** is the shapes' filter, its bit their category and its row of
   the matrix their mask, so two layers that do not meet are never paired by
   the broad phase at all. The matrix is symmetric; `layers_meet` reads it,
@@ -614,7 +620,17 @@ not bodies at all but a model each, stepped with the world.
   (paddock#61), so a bend taken at the limit lays a mark that fades in and
   out, not even dashes; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
-  slow slide does not billow; `spray(c, seed)` (#1377) throws the road's
+  slow slide does not billow. A lock-up is a blue-grey haze seen through:
+  born about the tread's width, grown to about the wheel's size, gone in 0.35
+  to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
+  thick cloud, up to 4 m and 2.6 s, less the faster the car goes
+  (`SMOKE_CLEARED`, 25 m/s) (#1554). All of it
+  is the game's to state (#1894): `look = car.tyre_smoke()` is the look a car
+  starts with, its sizes in the tyre's own widths and radii so one look serves
+  a kart and a lorry; change its fields and `set_tyre_smoke(c, look)`, before or
+  after `smoke`. `tyre_spray()` and `set_tyre_spray` the same for the water,
+  `smoke_emitter(c, k)` and `spray_emitter(c, k)` are each wheel's emitters.
+  `spray(c, seed)` (#1377) throws the road's
   water from each tyre, by the world's wetness (`engine.wetness`) and the
   tread's speed (from 3 m/s, full at 50), from the back of the contact, up
   and back at 0.09 of the tread's speed. The drops are mostly 0.1 mm and
@@ -759,11 +775,13 @@ no more than its force there: the chassis slows over its crush. Spent, at
 its rigid stop, the push is whole. Past the strength the wheel is torn off:
 its corner gives nothing more (`vehicle.set_wheel_off`, saved with the
 car's state), the wheel object leaves as a body with the corner's mass,
-its mesh's hull (a tyre's without one) and a tyre's material (the tyre
+a cylinder at the tyre radius and a tyre's material (the tyre
 model's peak grip, a bounce of 0.5), set clear of the road it stood
 squeezed into, at its hub's velocity and spin as the tearing step ended
 (its links held through that step), and the game is told (`on_wheel_off`).
-A chassis that carried the wheel's mass loses it, its centre and inertia
+If it starts deep inside the chassis, its collision with that car is
+suppressed until its cylinder clears the car. It can then hit that car
+again. A chassis that carried the wheel's mass loses it, its centre and inertia
 with it. `tests/test_car_tear.ae`: the GT with 0.6 m of crush at 300 kN
 then its rigid cell, links at 60 kN: into a wall at 200 km/h the links see
 450 kN and all four wheels leave, the chassis 80 kg lighter, the wheels on

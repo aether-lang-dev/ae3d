@@ -54,6 +54,7 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
 };
 struct Draw {
     mat4 model;
@@ -73,6 +74,8 @@ struct Draw {
     int sway_mode;
     vec4 sway;
     int meadow;
+    float streak_rest;
+    vec4 streak;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;
@@ -187,6 +190,8 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 dry[12];
+    int dry_count;
 };
 struct Grid {
     vec4 dims;
@@ -244,6 +249,7 @@ layout(set = 0, binding = 1) uniform sampler2D colour_map;
 layout(set = 1, binding = 1) uniform sampler2D shadow_map;
 layout(set = 1, binding = 4) uniform sampler2D lamp_shadow_map;
 layout(set = 2, binding = 3) uniform sampler2D sky_irradiance;
+layout(set = 2, binding = 1) uniform sampler2D sky_light;
 layout(set = 0, binding = 12) uniform sampler2D surface_map;
 layout(set = 0, binding = 14) uniform sampler2DArray layer_maps;
 layout(set = 0, binding = 4) uniform sampler2D scene_depth;
@@ -251,7 +257,6 @@ layout(set = 0, binding = 3) uniform sampler2D normal_map;
 layout(set = 0, binding = 9) uniform sampler2D damage_mask;
 layout(set = 1, binding = 9) uniform sampler2DArray decal_maps;
 layout(set = 1, binding = 5) uniform sampler2D occlusion_map;
-layout(set = 2, binding = 1) uniform sampler2D sky_light;
 layout(set = 2, binding = 2) uniform sampler2D brdf_lut;
 layout(set = 2, binding = 6) uniform sampler2DArray reflection_maps;
 layout(set = 0, binding = 11) uniform sampler2D emissive_map;
@@ -290,6 +295,15 @@ struct Hex {
     vec3 weights;
 };
 
+struct Ground {
+    vec4 colour;
+    vec3 normal;
+    float rough;
+    float variance;
+    float height;
+    vec4 shares;
+};
+
 struct TriGrad {
     vec2 xdx;
     vec2 xdy;
@@ -297,13 +311,6 @@ struct TriGrad {
     vec2 ydy;
     vec2 zdx;
     vec2 zdy;
-};
-
-struct Ground {
-    vec4 colour;
-    vec3 normal;
-    float rough;
-    float variance;
 };
 
 struct HexColour {
@@ -319,6 +326,15 @@ struct Frame {
 
 struct MappedNormal {
     vec3 normal;
+    float variance;
+};
+
+struct Laid {
+    float share;
+    vec3 colour;
+    vec3 normal;
+    float rough;
+    float metal;
     float variance;
 };
 
@@ -344,6 +360,7 @@ struct HookSurface {
     vec3 normal;
     float rough;
     float metal;
+    float occlusion;
     vec3 emissive;
     float alpha;
     vec3 position;
@@ -654,8 +671,10 @@ vec3 ae3d_shaders_lit_blade_light(WorldLight l, vec3 n, vec3 view_dir) {
             attenuation = attenuation * smoothstep(l.cos_outer, l.cos_inner, dot(-to_light, normalize(l.direction)));
         }
     }
-    float wrap = clamp((dot(n, to_light) + 0.4) / 1.4, 0.0, 1.0);
-    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35;
+    float facing = dot(n, to_light);
+    float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
+    float far_wrap = clamp((0.4 - facing) / 1.4, 0.0, 1.0);
+    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + far_wrap * material.diffuse_transmission.w;
     return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
 }
 
@@ -710,6 +729,21 @@ float ae3d_shaders_lit_fog_height_share() {
         mean = (d0 - exp(0.0 - falloff * h1)) / rise;
     }
     return weather.fog_height.z + (1.0 - weather.fog_height.z) * mean;
+}
+
+vec3 ae3d_shaders_lit_sky_reflection(vec3 r, float rough) {
+    float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
+    return textureLod(sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level).rgb;
+}
+
+vec3 ae3d_shaders_lit_fog_light(vec3 toward) {
+    if (weather.fog_height.w <= 0.0) {
+        return weather.fog_radiance;
+    }
+    vec3 ahead = normalize(toward);
+    float height = max(ahead.y, 0.02);
+    float wide = 0.2 * min((height - 0.02) / 0.14, 1.0);
+    return mix(weather.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(vec3(ahead.x, height, ahead.z)), wide), weather.fog_height.w);
 }
 
 float ae3d_shaders_lit_height_at(int layered, vec4 w, vec2 uv, vec2 dx, vec2 dy) {
@@ -914,14 +948,10 @@ float ae3d_shaders_lit_toksvig(float len, float strength) {
     return min((1.0 - l) / l * strength * strength, 1.0);
 }
 
-Ground ae3d_shaders_lit_ground(int mode, vec3 n, float strength, vec2 uv) {
-    vec2 dx = dFdx(fragTexCoord);
-    vec2 dy = dFdy(fragTexCoord);
-    Tri tri = ae3d_shaders_lit_tri_setup(n, FragPos, 1.0);
-    TriGrad tg = TriGrad(dFdx(tri.x), dFdy(tri.x), dFdx(tri.y), dFdy(tri.y), dFdx(tri.z), dFdy(tri.z));
+Ground ae3d_shaders_lit_ground_at(vec4 splat, int mode, vec3 n, float strength, vec2 uv, vec2 dx, vec2 dy, Tri tri, TriGrad tg, vec4 rough) {
     vec4 s = mode == 2 ? vec4(vec3(1.0 / material.layer_scale.x, 1.0 / material.layer_scale.y, 1.0 / material.layer_scale.z), 1.0 / material.layer_scale.w) : material.layer_scale;
-    float total = Splat.x + Splat.y + Splat.z + Splat.w;
-    vec4 w0 = total > 0.0001 ? Splat / total : vec4(vec3(1.0, 0.0, 0.0), 0.0);
+    float total = splat.x + splat.y + splat.z + splat.w;
+    vec4 w0 = total > 0.0001 ? splat / total : vec4(vec3(1.0, 0.0, 0.0), 0.0);
     vec4 a0 = vec4(0.0);
     vec4 a1 = vec4(0.0);
     vec4 a2 = vec4(0.0);
@@ -953,7 +983,15 @@ Ground ae3d_shaders_lit_ground(int mode, vec3 n, float strength, vec2 uv) {
         nt = nt + ae3d_shaders_lit_layer_normal(7.0, mode, n, strength, uv, dx, dy, tri, tg, s.w) * w.w;
     }
     vec4 colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w;
-    return Ground(vec4(colour.rgb, 1.0), nt.xyz, material.layer_roughness.x * w.x + material.layer_roughness.y * w.y + material.layer_roughness.z * w.z + material.layer_roughness.w * w.w, ae3d_shaders_lit_toksvig(nt.w, strength));
+    return Ground(vec4(colour.rgb, 1.0), nt.xyz, rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w, ae3d_shaders_lit_toksvig(nt.w, strength), colour.w, w);
+}
+
+Ground ae3d_shaders_lit_ground(int mode, vec3 n, float strength, vec2 uv) {
+    vec2 dx = dFdx(fragTexCoord);
+    vec2 dy = dFdy(fragTexCoord);
+    Tri tri = ae3d_shaders_lit_tri_setup(n, FragPos, 1.0);
+    TriGrad tg = TriGrad(dFdx(tri.x), dFdy(tri.x), dFdx(tri.y), dFdy(tri.y), dFdx(tri.z), dFdy(tri.z));
+    return ae3d_shaders_lit_ground_at(Splat, mode, n, strength, uv, dx, dy, tri, tg, material.layer_roughness);
 }
 
 vec4 ae3d_shaders_lit_tri_texture(sampler2D tex, Tri tri) {
@@ -975,6 +1013,21 @@ HexColour ae3d_shaders_lit_hex_texture(sampler2D tex, Hex hx) {
     return HexColour(c0 * w.x + c1 * w.y + c2 * w.z, w);
 }
 
+bool ae3d_shaders_lit_cut_away(float alpha, vec2 uv, vec2 texels, vec2 pixel) {
+    vec2 across = dFdx(uv * texels);
+    vec2 down = dFdy(uv * texels);
+    float small = clamp(0.5 * log2(max(max(dot(across, across), dot(down, down)), 1.0)), 0.0, 1.0);
+    vec3 out_of = cross(dFdx(BindPos), dFdy(BindPos));
+    if (small <= 0.0 || material.blend != 0 || alpha >= 1.0 || alpha <= 0.0) {
+        return alpha < material.cutout;
+    }
+    vec3 way = out_of * inversesqrt(max(dot(out_of, out_of), 1e-30));
+    float step_on = dot(way, BindPos * 16.0 + vec3(0.8191725, 0.6710436, 0.5497005));
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    float level = fract(grain + cut.fade_turn + step_on);
+    return alpha < mix(material.cutout, level, small);
+}
+
 vec3 ae3d_shaders_lit_black_body(float kelvin) {
     float t = max(kelvin, 500.0) / 100.0;
     float g = t <= 6.6 ? 0.0 : clamp((99.4708025861 * log(t) - 161.1195681661) / 255.0, 0.0, 1.0);
@@ -993,6 +1046,12 @@ vec4 ae3d_shaders_depth_camera_unproject(vec2 uv, float depth) {
     return (eye.inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
 }
 
+vec3 ae3d_shaders_lit_scene_behind(vec2 off) {
+    vec2 suv = (gl_FragCoord.xy + off) / eye.screen_size;
+    vec4 world = ae3d_shaders_depth_camera_unproject(suv, texture(scene_depth, suv).x);
+    return world.xyz / world.w;
+}
+
 float ae3d_shaders_lit_soft_fade() {
     if (material.soft <= 0.0 || eye.depth_on != 1) {
         return 1.0;
@@ -1005,7 +1064,26 @@ float ae3d_shaders_lit_soft_fade() {
     vec4 world = ae3d_shaders_depth_camera_unproject(suv, d);
     vec3 behind = world.xyz / world.w;
     float gap = distance(eye.position, behind) - distance(eye.position, FragPos);
-    return clamp(gap / material.soft, 0.0, 1.0);
+    if (gap >= material.soft * 8.0 && gap > 100.0) {
+        return 1.0;
+    }
+    vec3 right = ae3d_shaders_lit_scene_behind(vec2(1.0, 0.0)) - behind;
+    vec3 left = behind - ae3d_shaders_lit_scene_behind(vec2(0.0 - 1.0, 0.0));
+    vec3 up = ae3d_shaders_lit_scene_behind(vec2(0.0, 1.0)) - behind;
+    vec3 down = behind - ae3d_shaders_lit_scene_behind(vec2(0.0, 0.0 - 1.0));
+    if (dot(left, left) < dot(right, right)) {
+        right = left;
+    }
+    if (dot(down, down) < dot(up, up)) {
+        up = down;
+    }
+    vec3 across = cross(right, up);
+    float size = sqrt(dot(across, across));
+    float out_ = gap;
+    if (size > 0.0) {
+        out_ = abs(dot(behind - FragPos, across)) / size;
+    }
+    return clamp(min(gap, out_ * 3.0) / material.soft, 0.0, 1.0);
 }
 
 Frame ae3d_shaders_lit_cotangent_frame(vec3 normal, vec3 position, vec2 uv) {
@@ -1064,6 +1142,24 @@ MappedNormal ae3d_shaders_lit_mapped_normal(vec3 normal, vec3 position, vec2 uv,
     vec3 sampled = vec3(sxy, sampled1.z);
     Frame fr = ae3d_shaders_lit_cotangent_frame(normal, position, fragTexCoord);
     return MappedNormal(normalize((mat3(fr.tangent, fr.bitangent, fr.normal) * sampled)), variance);
+}
+
+Laid ae3d_shaders_lit_topcoat(vec3 some, int mode, vec3 n, float strength, vec2 uv, vec2 dx, vec2 dy) {
+    Frame fr = ae3d_shaders_lit_cotangent_frame(n, FragPos, fragTexCoord);
+    Tri tri = ae3d_shaders_lit_tri_setup(n, FragPos, 1.0);
+    TriGrad tg = TriGrad(dFdx(tri.x), dFdy(tri.x), dFdx(tri.y), dFdy(tri.y), dFdx(tri.z), dFdy(tri.z));
+    float total = min(some.x + some.y + some.z, 1.0);
+    if (total <= 0.0) {
+        return Laid(0.0, vec3(0.0), n, 1.0, 0.0, 0.0);
+    }
+    Ground g = ae3d_shaders_lit_ground_at(vec4(vec3(0.0, some.x, some.y), some.z), mode, n, strength, uv, dx, dy, tri, tg, damage.colours[2]);
+    vec3 facing = mode == 2 ? normalize(g.normal) : normalize((mat3(fr.tangent, fr.bitangent, fr.normal) * g.normal));
+    float under = 0.0;
+    if (total < 1.0) {
+        under = textureGrad(layer_maps, vec3((uv * material.layer_scale.x), 0.0), (dx * material.layer_scale.x), (dy * material.layer_scale.x)).w;
+    }
+    vec4 taken = ae3d_shaders_lit_layer_share(vec4(vec3(1.0 - total, total, 0.0), 0.0), vec4(vec3(under, g.height, 0.0), 0.0));
+    return Laid(taken.y, g.colour.rgb, facing, g.rough, damage.colours[1].y * g.shares.y + damage.colours[1].z * g.shares.z + damage.colours[1].w * g.shares.w, g.variance);
 }
 
 float ae3d_shaders_lit_splat_cover(vec3 p) {
@@ -1223,8 +1319,9 @@ vec3 ae3d_shaders_lit_pane_normal(vec3 n) {
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
 }
 
-bool ae3d_shaders_lit_ways_told() {
-    return abs(material.anisotropy.w - 1.0) < 0.5 || material.anisotropy.w > 2.5;
+bool ae3d_shaders_lit_ways_told(float held) {
+    float kind = held > 7.5 ? held - 8.0 : held;
+    return abs(kind - 1.0) < 0.5 || kind > 2.5;
 }
 
 float ae3d_shaders_lit_sign_or_one(float x) {
@@ -1234,20 +1331,20 @@ float ae3d_shaders_lit_sign_or_one(float x) {
     return 1.0;
 }
 
-Grain ae3d_shaders_lit_grain_of(vec3 normal, vec2 uv, vec3 told) {
-    if (material.brush == 0.0 && material.anisotropy.x <= 0.0) {
+Grain ae3d_shaders_lit_grain_of(vec3 normal, vec2 uv, float brush, vec4 aniso, vec3 told) {
+    if (brush == 0.0 && aniso.x <= 0.0) {
         return Grain(vec3(0.0), 0.0);
     }
     Frame basis = ae3d_shaders_lit_cotangent_frame(normal, FragPos, uv);
     vec3 axis = basis.tangent;
-    if (material.brush < 0.0) {
+    if (brush < 0.0) {
         axis = basis.bitangent;
     }
-    float strength = abs(material.brush);
-    if (material.anisotropy.x > 0.0) {
-        strength = material.anisotropy.x;
-        vec2 twice = vec2(material.anisotropy.y, material.anisotropy.z);
-        if (ae3d_shaders_lit_ways_told()) {
+    float strength = abs(brush);
+    if (aniso.x > 0.0) {
+        strength = aniso.x;
+        vec2 twice = vec2(aniso.y, aniso.z);
+        if (ae3d_shaders_lit_ways_told(aniso.w)) {
             vec2 at = told.xy * 2.0 - vec2(1.0, 1.0);
             float size = sqrt(at.x * at.x + at.y * at.y);
             strength = strength * min(size, 1.0);
@@ -1266,12 +1363,16 @@ Grain ae3d_shaders_lit_grain_of(vec3 normal, vec2 uv, vec3 told) {
     return Grain(normalize(axis), strength);
 }
 
-vec3 ae3d_shaders_lit_grain_lobe(float roughness, float strength) {
+vec3 ae3d_shaders_lit_wet_through(vec3 a) {
+    return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
+}
+
+vec3 ae3d_shaders_lit_grain_lobe(float roughness, float brush, float aniso, float strength) {
     float alpha = roughness * roughness;
-    if (material.anisotropy.x > 0.0) {
+    if (aniso > 0.0) {
         return vec3(mix(alpha, 1.0, strength * strength), alpha, 10.0);
     }
-    float aspect = sqrt(1.0 - 0.9 * abs(material.brush));
+    float aspect = sqrt(1.0 - 0.9 * abs(brush));
     return vec3(alpha / aspect, alpha * aspect, 100000000.0);
 }
 
@@ -1417,7 +1518,7 @@ vec3 ae3d_shaders_lit_apply_energy_conservation(vec3 diffuse, vec3 specular, vec
     return total;
 }
 
-DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir, vec3 albedo, vec3 f0, float f90, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, vec3 coat_n, vec3 lobe, vec3 grain) {
+DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir, vec3 albedo, vec3 f0, float f90, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, vec3 coat_n, vec3 lobe, vec3 grain, bool cloud) {
     vec3 adjusted_colour = l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature);
     vec3 light_dir = vec3(0.0);
     float attenuation = 1.0;
@@ -1435,6 +1536,9 @@ DirectLight ae3d_shaders_lit_direct_light(WorldLight l, vec3 norm, vec3 view_dir
     }
     vec3 halfway = normalize(light_dir + view_dir);
     vec3 radiance = adjusted_colour * l.intensity * attenuation;
+    if (cloud) {
+        return DirectLight(albedo * radiance * (0.5 / 3.14159265359), vec3(0.0), vec3(0.0));
+    }
     float ndotl_raw = dot(norm, light_dir);
     float hdotv = clamp(dot(halfway, view_dir), 0.001, 1.0);
     float ndotl = max(ndotl_raw, 0.0);
@@ -1522,6 +1626,11 @@ vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
     return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength;
 }
 
+vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
+    vec3 found = texture(occlusion_map, uv).xyz;
+    return abs(found.y - w) > 0.05 * w ? vec2(0.0) : found.xz;
+}
+
 float ae3d_shaders_lit_screen_occlusion() {
     vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
@@ -1531,16 +1640,9 @@ float ae3d_shaders_lit_screen_occlusion() {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    vec2 found = texture(occlusion_map, uv).xy;
-    if (abs(found.y - clip_prev.w) > 0.05 * clip_prev.w) {
-        return 1.0;
-    }
-    return found.x;
-}
-
-vec3 ae3d_shaders_lit_sky_reflection(vec3 r, float rough) {
-    float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
-    return textureLod(sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level).rgb;
+    vec2 half_ = vec2(0.5) / vec2(textureSize(occlusion_map, 0));
+    vec2 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
+    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
 vec4 ae3d_shaders_lit_probes_reflection(vec3 r, float rough) {
@@ -1766,9 +1868,10 @@ void main() {
                 blade_reach = blade_reach * ae3d_shaders_lit_fog_height_share();
             }
             float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
-            blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
+            blade_colour = mix(blade_colour, ae3d_shaders_lit_fog_light(FragPos - eye.position), clamp(blade_haze, 0.0, 1.0));
         }
-        out_colour = vec4(blade_colour, 1.0);
+        float blade_film = eye.film != 0 ? 0.0 : 1.0;
+        out_colour = vec4(blade_colour, blade_film);
         out_velocity = moved;
         return;
     }
@@ -1796,7 +1899,7 @@ void main() {
     Hex hx = Hex(vec2(0.0), vec2(0.0), vec2(0.0), mat2(1.0, 0.0, 0.0, 1.0), mat2(1.0, 0.0, 0.0, 1.0), mat2(1.0, 0.0, 0.0, 1.0), vec2(0.0), vec2(0.0), vec3(1.0, 0.0, 0.0));
     vec3 hex_weights = vec3(1.0, 0.0, 0.0);
     vec4 tex_colour = vec4(0.0);
-    Ground gr = Ground(vec4(1.0), vec3(0.0, 0.0, 1.0), 1.0, 0.0);
+    Ground gr = Ground(vec4(1.0), vec3(0.0, 0.0, 1.0), 1.0, 0.0, 1.0, vec4(0.0));
     if (material.layers > 0) {
         int ground_mode = material.triplanar > 0.0 ? 2 : (material.tile_breakup > 0.0 ? 1 : 0);
         gr = ae3d_shaders_lit_ground(ground_mode, normalize(Normal), world.normal_strength * material.normal_strength, uv);
@@ -1817,11 +1920,11 @@ void main() {
             tex_colour = mix(tex_colour, texture(colour_map, FlipNext.xy), FlipNext.z);
         }
     }
-    if (tex_colour.w < material.cutout) {
+    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, uv, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy)) {
         discard;
     }
     float detail_weight = 0.0;
-    if (material.detail_scale > 0.0 && tri_on == 0 && material.layers == 0) {
+    if (material.detail_scale > 0.0 && tri_on == 0 && (material.layers == 0 || material.triplanar <= 0.0)) {
         float away = length(FragPos - eye.position);
         detail_weight = material.detail_strength * (1.0 - smoothstep(material.detail_fade * 0.5, material.detail_fade, away));
     }
@@ -1839,6 +1942,10 @@ void main() {
         return;
     }
     vec3 norm = normalize(Normal);
+    bool cloud = material.blend != 0 && material.soft > 0.0;
+    if (cloud) {
+        norm = vec3(0.0, 1.0, 0.0);
+    }
     vec3 coat_n = norm;
     float coat = material.clearcoat;
     float coat_rough = material.clearcoat_roughness;
@@ -1860,7 +1967,13 @@ void main() {
             norm = normalize(gr.normal);
         } else {
             Frame gf = ae3d_shaders_lit_cotangent_frame(norm, FragPos, fragTexCoord);
-            norm = normalize((mat3(gf.tangent, gf.bitangent, gf.normal) * gr.normal));
+            vec3 bumps = gr.normal;
+            if (detail_weight > 0.0) {
+                float grain_at = material.layer_scale.x * material.detail_scale;
+                vec3 bump = textureGrad(layer_maps, vec3((uv * grain_at), 4.0), (uv_dx * grain_at), (uv_dy * grain_at)).xyz * 2.0 - vec3(1.0);
+                bumps = vec3(bumps.xy + bump.xy * (detail_weight * world.normal_strength * material.normal_strength), bumps.z);
+            }
+            norm = normalize((mat3(gf.tangent, gf.bitangent, gf.normal) * bumps));
         }
         normal_variance = gr.variance;
     } else if (material.normal_map != 0) {
@@ -1868,8 +1981,20 @@ void main() {
         norm = mn.normal;
         normal_variance = mn.variance;
     }
+    Laid second = Laid(0.0, vec3(0.0), norm, 1.0, 0.0, 0.0);
+    if (damage.on == 3) {
+        vec2 some_at = damage.rect.xy + clamp(MaskUV, vec2(damage.clamp), vec2(1.0 - damage.clamp)) * vec2(damage.rect.z, damage.rect.w);
+        vec3 some = texture(damage_mask, some_at).rgb + damage.colours[0].rgb + vec3((1.0 - ParticleAlpha) * damage.colours[0].w, 0.0, 0.0);
+        int laid_mode = material.triplanar > 0.0 ? 2 : (material.tile_breakup > 0.0 ? 1 : 0);
+        second = ae3d_shaders_lit_topcoat(clamp(some, vec3(0.0), vec3(1.0)), laid_mode, normalize(Normal), world.normal_strength * material.normal_strength, uv, uv_dx, uv_dy);
+        if (second.share > 0.0) {
+            norm = normalize(mix(norm, second.normal, second.share));
+            normal_variance = mix(normal_variance, second.variance, second.share);
+            detail_weight = detail_weight * (1.0 - second.share);
+        }
+    }
     if (eye.capture == 1) {
-        out_colour = vec4(material.diffuse * tex_colour.rgb * InstanceColor, tex_colour.w);
+        out_colour = vec4(mix(material.diffuse * tex_colour.rgb * InstanceColor, second.colour, second.share), tex_colour.w);
         out_velocity = moved;
         return;
     }
@@ -1885,7 +2010,7 @@ void main() {
         return;
     }
     vec3 view_dir = normalize(eye.position - FragPos);
-    vec3 albedo0 = material.diffuse * tex_colour.rgb * InstanceColor;
+    vec3 albedo0 = mix(material.diffuse * tex_colour.rgb * InstanceColor, second.colour, second.share);
     vec3 albedo1 = albedo0;
     if (wounds.count > 0) {
         albedo1 = mix(albedo0, wounds.layers[0].rgb, ae3d_shaders_lit_splat_cover(BindPos));
@@ -1914,8 +2039,16 @@ void main() {
     }
     vec3 albedo4 = albedo3;
     if (detail_weight > 0.0) {
-        vec3 fine = texture(colour_map, uv * material.detail_scale).rgb;
-        vec3 mean = max(textureLod(colour_map, uv, 16.0).rgb, vec3(0.02));
+        vec3 fine = vec3(1.0);
+        vec3 mean = vec3(1.0);
+        if (material.layers > 0) {
+            float fine_at = material.layer_scale.x * material.detail_scale;
+            fine = textureGrad(layer_maps, vec3((uv * fine_at), 0.0), (uv_dx * fine_at), (uv_dy * fine_at)).rgb;
+            mean = max(textureLod(layer_maps, vec3(uv, 0.0), 16.0).rgb, vec3(0.02));
+        } else {
+            fine = texture(colour_map, uv * material.detail_scale).rgb;
+            mean = max(textureLod(colour_map, uv, 16.0).rgb, vec3(0.02));
+        }
         albedo4 = albedo3 * mix(vec3(1.0), clamp(fine / mean, vec3(0.0), vec3(2.0)), detail_weight);
     }
     vec3 albedo5 = albedo4;
@@ -1944,6 +2077,11 @@ void main() {
     if (material.layers > 0) {
         rough = rough * gr.rough;
     }
+    if (second.share > 0.0) {
+        rough = mix(rough, second.rough, second.share);
+        metal = mix(metal, second.metal, second.share);
+        coat = coat * (1.0 - second.share);
+    }
     vec3 decal_dpdx = dFdx(FragPos);
     vec3 decal_dpdy = dFdy(FragPos);
     if (grid.decals > 0 && grid.dims.w > 0.5) {
@@ -1963,7 +2101,11 @@ void main() {
         coat = 0.0;
         normal_variance = 0.0;
     }
-    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface(albedo6, norm, rough, metal, vec3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData));
+    float baked = mix(1.0, Occlusion, world.occlusion_strength);
+    if (material.occlusion_map != 0) {
+        baked = baked * (1.0 + material.occlusion_strength * (texture(surface_map, uv).x - 1.0));
+    }
+    HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface(albedo6, norm, rough, metal, baked, vec3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData));
     float own_alpha = tex_colour.w;
     vec3 own_light = vec3(0.0);
     if (inside == 0) {
@@ -1971,14 +2113,19 @@ void main() {
         norm = own.normal;
         rough = own.rough;
         metal = own.metal;
+        baked = own.occlusion;
         own_alpha = own.alpha;
         own_light = own.emissive;
     }
+    if (draw.points != 0 && material.blend == 1 && own_alpha * material.alpha * ParticleAlpha < 0.00196) {
+        discard;
+    }
     vec4 told = vec4(vec3(1.0), 1.0);
-    if (material.anisotropy.w > 1.5) {
+    float own_layer = material.anisotropy.w > 7.5 ? 8.0 : 0.0;
+    if (material.anisotropy.w - own_layer > 1.5) {
         told = textureGrad(layer_maps, vec3(uv, (material.anisotropy.w - 2.0)), dFdx(uv), dFdy(uv));
     }
-    vec3 f0a = vec3(0.04) * material.specular * told.rgb * told.w;
+    vec3 f0a = mix(vec3(0.04) * material.specular * told.rgb * told.w, vec3(0.04), second.share);
     vec3 f0 = f0a;
     if (metal > 0.5) {
         vec3 metal_f0 = albedo6;
@@ -2008,14 +2155,16 @@ void main() {
     }
     float ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
     vec3 way = vec3(0.0);
-    if (ae3d_shaders_lit_ways_told()) {
-        way = textureGrad(layer_maps, vec3(uv, 0.0), dFdx(uv), dFdy(uv)).rgb;
+    if (ae3d_shaders_lit_ways_told(material.anisotropy.w)) {
+        way = textureGrad(layer_maps, vec3(uv, own_layer), dFdx(uv), dFdy(uv)).rgb;
     }
-    Grain grain = ae3d_shaders_lit_grain_of(norm, uv, way);
+    float brush = material.brush * (1.0 - second.share);
+    vec4 aniso = vec4(vec3(material.anisotropy.x * (1.0 - second.share), material.anisotropy.y, material.anisotropy.z), material.anisotropy.w);
+    Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
-    float wet0 = world.wetness * clamp(norm.y, 0.0, 1.0);
-    float wet = wet0 * wet0;
+    float level = clamp(norm.y, 0.0, 1.0);
+    float wet = world.wetness * level * level;
     if (damage.on == 2) {
         wet = damaged.x;
     }
@@ -2024,7 +2173,7 @@ void main() {
     if (wet > 0.001) {
         float soak = wet * material.porosity * (1.0 - metal);
         float film = wet * (1.0 - material.porosity);
-        albedo = albedo6 * mix(1.0, 0.2, soak) * (1.0 - 0.35 * film);
+        albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
         adjusted = max(mix(soaked, 0.05, film), 0.08);
         wet_mirror = film * 0.7;
@@ -2036,13 +2185,8 @@ void main() {
         adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
         wet_mirror = max(wet_mirror, sheen * 0.45);
     }
-    if (damage.on == 2) {
-        float sheen = max(damaged.y, damaged.z * (1.0 - damaged.w));
-        adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
-        wet_mirror = max(wet_mirror, sheen * 0.45);
-    }
     float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal) * (1.0 - wet_mirror);
-    vec3 lobe = ae3d_shaders_lit_grain_lobe(adjusted, grain.strength);
+    vec3 lobe = ae3d_shaders_lit_grain_lobe(adjusted, brush, aniso.x, grain.strength);
     vec3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;
     if (cascades.on != 0 && shading.shadows != 0) {
@@ -2080,7 +2224,7 @@ void main() {
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along, cloud);
         lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -2102,7 +2246,7 @@ void main() {
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal, rough, coat, coat_rough, coat_n, lobe, grain.along, cloud);
             vec3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
@@ -2112,11 +2256,7 @@ void main() {
             lo = lo + lit * shade;
         }
     }
-    float baked_ao = 1.0;
-    if (material.occlusion_map != 0) {
-        baked_ao = 1.0 + material.occlusion_strength * (texture(surface_map, uv).x - 1.0);
-    }
-    float shut = mix(1.0, Occlusion, world.occlusion_strength) * ae3d_shaders_lit_screen_occlusion() * baked_ao;
+    float shut = baked * ae3d_shaders_lit_screen_occlusion();
     vec3 colour0 = ae3d_shaders_lit_coat_sky(vec4(0.0), ae3d_shaders_lit_sky_lit(norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv), view_dir, coat_n, coat, coat_rough) * shut + lo;
     float distance_to_camera = length(FragPos - eye.position);
     vec3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
@@ -2156,7 +2296,7 @@ void main() {
             fog_reach = distance_to_camera * ae3d_shaders_lit_fog_height_share();
         }
         float haze = smoothstep(weather.fog_start, weather.fog_end, fog_reach) * weather.fog_intensity;
-        colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
+        colour = mix(colour4, ae3d_shaders_lit_fog_light(FragPos - eye.position), clamp(haze, 0.0, 1.0));
     }
     float final0 = own_alpha * material.alpha;
     float final1 = final0;
@@ -2166,6 +2306,9 @@ void main() {
     float final_alpha = final1;
     if (material.blend != 0) {
         final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade();
+    } else if (eye.film != 0) {
+        level = clamp(normalize(Normal).y, 0.0, 1.0);
+        final_alpha = (1.0 - material.porosity) * level * level;
     }
     out_colour = vec4(colour, final_alpha);
     out_velocity = moved;

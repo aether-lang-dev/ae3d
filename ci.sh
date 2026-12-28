@@ -79,8 +79,11 @@ gl_backends_for() {   # gl_backends_for <name>
     case "$1" in test_backend_parity) printf 'both' ;; *) printf 'opengl' ;; esac
 }
 
+# The host is constant across suites. A display server may appear
+# later in a job, so keep checking the environment on Linux.
+ci_host_os="$(uname -s)"
 have_display() {
-    case "$(uname -s)" in
+    case "$ci_host_os" in
         Darwin) return 0 ;;
         MINGW*|MSYS*|CYGWIN*|Windows_NT) return 0 ;;
         *) [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] ;;
@@ -210,7 +213,7 @@ PLATFORM_SUITES="test_power test_net test_net_authority test_net_budget test_net
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_batch test_tile_breakup test_ground_bounce test_heat_haze test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
+GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_views_together test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -227,7 +230,7 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_glpass test_vkpass test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -297,8 +300,8 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         done
                         mine=$((checksum % SHARD_COUNT))
                         # Retain the five-bucket hash so only the retired
-                        # worker's suites lose their cached objects. Never
-                        # add work to the Arm determinism runner.
+                        # worker's suites lose their cached objects. Keep
+                        # subsequent assignments explicit below.
                         if [ "$SHARD_COUNT" = 4 ] || [ "$SHARD_COUNT" = 5 ]; then
                             mine=$((checksum % 5))
                             case "$name" in
@@ -318,14 +321,15 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
-                                # Keep deaths apart from balance. Stream's
-                                # replay goes on macos-3, an Arm runner: over
-                                # nine green runs to 50990423336 it took 436 s
-                                # and macos-4, where stream took 94 s before
-                                # its leak check, 877.
+                                # Keep deaths apart from balance. macos-3 is
+                                # now Intel. In run 52106996063 stream took
+                                # 102 s beside its 118 s leak scan there.
+                                # Over eight merges through #1876 the Arm
+                                # worker finished in 903 s at the median,
+                                # against 1307 s on macos-3.
                                 case "$name" in
                                     test_deaths) mine=1 ;;
-                                    test_stream) mine=2 ;;
+                                    test_stream) mine=0 ;;
                                     *) mine=$((1 + (checksum >> 16) % 3)) ;;
                                 esac
                             fi
@@ -581,6 +585,8 @@ died_on() {   # died_on <status>
 # failed (test_motion_cost on #727).
 suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
+    # A frame whose fence never came is why every check of its picture failed.
+    printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
     printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
     printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
 }
@@ -880,6 +886,16 @@ if [ "$(uname -s)" = "Darwin" ]; then
     else
         fail "native/platform/metal_surface.m"
         sed 's/^/        /' /tmp/ae3d_cc.log | head -20
+    fi
+fi
+
+# A program that draws in a toolkit's window, or in none, links no GLFW.
+if in_tier suites && first_shard; then
+    if ./scripts/check_alone.sh >/tmp/ae3d_alone.log 2>&1; then
+        pass "ae3d.glpass, ae3d.vkpass and ae3d.mtlpass link without GLFW"
+    else
+        fail "ae3d.glpass, ae3d.vkpass and ae3d.mtlpass link without GLFW"
+        sed 's/^/        /' /tmp/ae3d_alone.log | tail -20
     fi
 fi
 
@@ -1239,9 +1255,7 @@ run_built_suite() {
         grep -E "warning|^error|In function|inlined from" "$BUILD_DIR/$name.log" | sed 's/^/        /' | head -30
         return
     fi
-    needs_window=0
-    grep -q "ae3d.engine" "$suite" && needs_window=1
-    if [ "$needs_window" = 1 ] && ! have_display; then
+    if ! have_display && grep -q "ae3d.engine" "$suite"; then
         skip "$name" "no display"
         return
     fi
@@ -1736,6 +1750,46 @@ else
         roundtrip_backend=opengl
         [ "$CI_GL" = report ] && roundtrip_backend=vulkan
         check_editor_run "$roundtrip_backend" roundtrip
+
+        # A quoted shader in a gpuview with nothing else of the engine
+        # (ae3d.glpass), its frames held to the same functions run here. It
+        # is OpenGL's, and reports with it. GTK draws nothing in a window that
+        # is never shown, so only macOS's is headless.
+        view_headless=0
+        [ "$(uname -s)" = Darwin ] && view_headless=1
+        [ "$CI_GL" = report ] && reporting=1
+        if ! ./editor/build_editor.sh examples/ui/shader_view.ae shader_view >/tmp/ae3d_view.log 2>&1 ||
+            grep -qE "warning|^error" /tmp/ae3d_view.log; then
+            fail "shader_view (build)"
+            sed 's/^/        /' /tmp/ae3d_view.log | head -20
+        elif ! AETHER_UI_HEADLESS=$view_headless AE3D_SHADER_VIEW_CHECK=1 timeout 120 ./build/shader_view >/tmp/ae3d_view.log 2>&1; then
+            fail "shader_view"
+            sed 's/^/        /' /tmp/ae3d_view.log | tail -20
+        elif grep -q SKIP /tmp/ae3d_view.log; then
+            skip "shader_view" "aether-ui has no OpenGL view here"
+        else
+            pass "shader_view"
+        fi
+        reporting=0
+
+        # The same on Vulkan (ae3d.vkpass), into the toolkit's own panel or,
+        # where it has none (GTK), images it is handed, shared or copied; and
+        # on a Mac on Metal (ae3d.mtlpass).
+        for view in shader_view_vulkan shader_view_metal; do
+            if [ "$view" = shader_view_metal ] && [ "$(uname -s)" != "Darwin" ]; then continue; fi
+            if ! ./editor/build_editor.sh examples/ui/$view.ae $view >/tmp/ae3d_$view.log 2>&1 ||
+                grep -v aether_vulkan.c /tmp/ae3d_$view.log | grep -qE "warning:|^error"; then
+                fail "$view (build)"
+                sed 's/^/        /' /tmp/ae3d_$view.log | head -20
+            elif ! AETHER_UI_HEADLESS=$view_headless AE3D_SHADER_VIEW_CHECK=1 timeout 120 ./build/$view >/tmp/ae3d_$view.log 2>&1; then
+                fail "$view"
+                sed 's/^/        /' /tmp/ae3d_$view.log | tail -20
+            elif grep -q SKIP /tmp/ae3d_$view.log; then
+                skip "$view" "$(sed -n 's/.*SKIP //p' /tmp/ae3d_$view.log | head -1)"
+            else
+                pass "$view"
+            fi
+        done
 
         # A name the editor shares with the toolkit it imports is bound
         # differently inside the ui.window block than outside it, silently, and

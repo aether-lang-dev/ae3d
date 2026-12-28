@@ -64,7 +64,7 @@ exports (
     face_on, face_off, blink, blinker, saccades, look, speak, speak_off,
     breathe_on, breathe_off, breath_weight, breath, sway, BREATH_SECONDS, BREATH_PITCH, WEIGHT_SECONDS, WEIGHT_SHIFT, BREATH_STILL,
     set_feet, feet, set_hands, hands, set_arms, arms_of, look_at, look_off, look_sight, look_cut, aim_at, aim_off, trunk_aim, set_body, body, evaluate, pose_now, pose_graph, pose_unheld, pose_shown, add_post, remove_post, hold, on_free, on_free_off, show, set_fixed, fixed,
-    contact_weight, plant_weight, duty, takes_playing, running, stopping, RUN_DUTY, figure_object, update_now,
+    contact_weight, plant_weight, duty, takes_playing, running, stopping, stop_foot, RUN_DUTY, figure_object, update_now,
     event_count, event_name, fired,
     take_over, set_every, update_every, set_independent_lod, graph_cost, cost_averaged, state_sample,
     blend_cadence, CADENCE_TAKES, CADENCE_HUMAN, walk_step, run_strides, rest_leg,
@@ -239,6 +239,7 @@ struct Animator {
     cycle_drawn: float             // cycle_share as last drawn
     cycle_from: float              // and as the transition under way began: eased out of (cycle_share)
     blend_time: float
+    upper_time: float              // seconds the joints from the spine up ease over, no less (inertialize)
     layers: ptr                    // list of *Layer
     takes: ptr                     // list of *Take this animator loaded and frees
     root_motion: bool
@@ -1188,6 +1189,7 @@ play_at(a: *Animator, state: int, at: float, seconds: float) {
     if was < 0 || seconds <= 0.0 || !a.evaluated {
         a.blend_t = 0.0
         a.blend_time = 0.0
+        a.upper_time = 0.0
         return
     }
     // Where the new state starts, against what was drawn the last two frames.
@@ -1381,8 +1383,24 @@ inertialize(a: *Animator, now: ptr, before: ptr, target: ptr, ahead: ptr, second
         a.plant_from[k] = a.plant_drawn[k]
         k = k + 1
     }
+    // Cut into while still easing, the body from the spine up eases over no
+    // less than was left: the pose drawn is not at the state it leaves yet,
+    // and the way still to go is the first change's too. A walk set off as a
+    // get-up's take gave way to the stand over 0.3 s came in over the start's
+    // own 0.17 and turned a hand at 17.6 rad/s, the gaits' own fastest 14.7
+    // (#1048). The hips and legs ease over what they are asked: eased longer
+    // a foot already stepping was thrown at 26 rad/s.
+    upper = seconds
+    if a.blend_t < a.upper_time && a.upper_time - a.blend_t > upper { upper = a.upper_time - a.blend_t }
+    spine = pose.human(r, pose.SPINE_01)
     j = 0
     while j < pose.count(r) {
+        over = seconds
+        if upper > seconds && spine >= 0 {
+            up = j
+            while up >= 0 && up != spine { up = pose.parent(r, up) }
+            if up == spine { over = upper }
+        }
         off = j * INERTIA_FLOATS
         new_q = pose.rotation(target, j)
         q = core.quat_normalize(core.quat_mul(pose.rotation(now, j), core.quat_conjugate(new_q)))
@@ -1402,7 +1420,7 @@ inertialize(a: *Animator, now: ptr, before: ptr, target: ptr, ahead: ptr, second
         inertia_row[0] = axis.x
         inertia_row[1] = axis.y
         inertia_row[2] = axis.z
-        quintic(inertia, off + 3, angle, (angle - angle_before) / dt, seconds)
+        quintic(inertia, off + 3, angle, (angle - angle_before) / dt, over)
         need = quintic_steepest(inertia, off + 3)
         if need > a.eased_need { a.eased_need = need }
         p = pose.translation(now, j)
@@ -1410,9 +1428,9 @@ inertialize(a: *Animator, now: ptr, before: ptr, target: ptr, ahead: ptr, second
         np = pose.translation(target, j)
         na = pose.translation(ahead, j)
         nb = core.v3_sub(core.v3_mul(np, 2.0), na)
-        quintic(inertia, off + 3 + QUINTIC, p.x - np.x, ((p.x - np.x) - (pb.x - nb.x)) / dt, seconds)
-        quintic(inertia, off + 3 + 2 * QUINTIC, p.y - np.y, ((p.y - np.y) - (pb.y - nb.y)) / dt, seconds)
-        quintic(inertia, off + 3 + 3 * QUINTIC, p.z - np.z, ((p.z - np.z) - (pb.z - nb.z)) / dt, seconds)
+        quintic(inertia, off + 3 + QUINTIC, p.x - np.x, ((p.x - np.x) - (pb.x - nb.x)) / dt, over)
+        quintic(inertia, off + 3 + 2 * QUINTIC, p.y - np.y, ((p.y - np.y) - (pb.y - nb.y)) / dt, over)
+        quintic(inertia, off + 3 + 3 * QUINTIC, p.z - np.z, ((p.z - np.z) - (pb.z - nb.z)) / dt, over)
         j = j + 1
     }
     // The curves (#910) as the translations are: the offset of the number
@@ -1429,6 +1447,7 @@ inertialize(a: *Animator, now: ptr, before: ptr, target: ptr, ahead: ptr, second
     }
     a.blend_t = 0.0
     a.blend_time = seconds
+    a.upper_time = upper
 }
 
 // Bollo's quintic for an offset of x0 changing at v0, to rest at t1: its
@@ -1543,18 +1562,25 @@ blend_weights(s: *State) {
 // carried it at 2.21 m/s, and the pace it took to make it up was past
 // PACE_MOST (test_anim_pipeline went 3.4% slow, #1621). Weighed by 1 / u_k
 // it carries sum(w v) / sum(w), the speed the weights were placed for, and
-// the stances are laid at the weights' harmonic mean. Left as they are
-// where any take with weight cannot be laid.
+// the stances are laid at the weights' harmonic mean. Its walks among
+// themselves and its runs among themselves, as they are laid; left as they
+// are where any of them with weight cannot be laid.
 stance_weigh(s: *State) {
     if s.count <= 1 || (s.kind != STATE_BLEND && s.kind != STATE_BLEND2) { return }
+    stance_weigh_of(s, false)
+    stance_weigh_of(s, true)
+}
+
+stance_weigh_of(s: *State, run: bool) {
     w = (s.weights as float[])[0..s.room]
+    r = runs_of(s)
     total = 0.0
     weighed = 0.0
     lay_l = 0.0
     lay_r = 0.0
     k = 0
     while k < s.count {
-        if w[k] > 0.0 {
+        if w[k] > 0.0 && (r[k] > 0.5) == run {
             t = list.get_raw(s.takes, k) as *Take
             ul = clips.stance_share(t, 0)
             ur = clips.stance_share(t, 1)
@@ -1572,12 +1598,12 @@ stance_weigh(s: *State) {
     lay_r = lay_r / weighed
     k = 0
     while k < s.count {
-        if w[k] > 0.0 && !clips.lays(list.get_raw(s.takes, k) as *Take, lay_l, lay_r) { return }
+        if w[k] > 0.0 && (r[k] > 0.5) == run && !clips.lays(list.get_raw(s.takes, k) as *Take, lay_l, lay_r) { return }
         k = k + 1
     }
     k = 0
     while k < s.count {
-        if w[k] > 0.0 {
+        if w[k] > 0.0 && (r[k] > 0.5) == run {
             t = list.get_raw(s.takes, k) as *Take
             u = 0.5 * (clips.stance_share(t, 0) + clips.stance_share(t, 1))
             w[k] = w[k] / u / weighed * total
@@ -1965,7 +1991,7 @@ blend_cycle(s: *State) -> float {
 // laid where the blend lays them too (blend_lay, clips.time_at_phase_laid).
 take_time_at(s: *State, t: *Take, phase: float) -> float {
     if s != null && (s.kind == STATE_BLEND || s.kind == STATE_BLEND2) && s.count > 1 {
-        lay_l, lay_r = blend_lay(s)
+        lay_l, lay_r = blend_lay(s, runs_in(s, t))
         return clips.time_at_phase_laid(t, phase, lay_l, lay_r)
     }
     return clips.time_at_phase(t, phase)
@@ -1973,19 +1999,25 @@ take_time_at(s: *State, t: *Take, phase: float) -> float {
 
 // Where blend `s` lays each foot's lift in its phase, a share of its cycle
 // after that foot's footfall (#1621): its takes' own (clips.stance_share),
-// weighted. A shipped engine's blend space keeps its takes' feet in step by
+// weighted, over its runs or over its walks (`run`). A shipped engine's blend space keeps its takes' feet in step by
 // sync markers at each footfall and each lift, so a stance is blended with
 // a stance; by footfalls alone, a take that stands longer blended with one
 // that stands less put its planted foot in the other's swing. -1 where any
-// take with weight has no stance of its own or cannot be laid there.
-blend_lay(s: *State) -> (float, float) {
+// take of them with weight has no stance of its own or cannot be laid there.
+// Walks and runs apart: a walk (both feet down between) and a run (both up)
+// lift in orders no one lay keeps. Read over all the takes, a run come into
+// a walk's blend at half a hundredth of its weight took the lay off every
+// walk in it in that frame: walkers' balls at 30.7 to 32.8 rad/s on a flat
+// floor (car plaza layouts 12, 16 and 41, #1788).
+blend_lay(s: *State, run: bool) -> (float, float) {
     w = (s.weights as float[])[0..s.room]
+    r = runs_of(s)
     sum_l = 0.0
     sum_r = 0.0
     total = 0.0
     k = 0
     while k < s.count {
-        if w[k] > 0.0 {
+        if w[k] > 0.0 && (r[k] > 0.5) == run {
             t = list.get_raw(s.takes, k) as *Take
             ul = clips.stance_share(t, 0)
             ur = clips.stance_share(t, 1)
@@ -2005,10 +2037,21 @@ blend_lay(s: *State) -> (float, float) {
     // its footfalls carried the ground at 2.21 m/s for 4 m/s asked (#1621).
     k = 0
     while k < s.count {
-        if w[k] > 0.0 && !clips.lays(list.get_raw(s.takes, k) as *Take, lay_l, lay_r) { return 0.0 - 1.0, 0.0 - 1.0 }
+        if w[k] > 0.0 && (r[k] > 0.5) == run && !clips.lays(list.get_raw(s.takes, k) as *Take, lay_l, lay_r) { return 0.0 - 1.0, 0.0 - 1.0 }
         k = k + 1
     }
     return lay_l, lay_r
+}
+
+// Whether take `t` of blend `s` is a run (runs_of).
+runs_in(s: *State, t: *Take) -> bool {
+    r = runs_of(s)
+    k = 0
+    while k < s.count {
+        if list.get_raw(s.takes, k) == (t as ptr) { return r[k] > 0.5 }
+        k = k + 1
+    }
+    return false
 }
 
 // How fast take `t`'s stances play in blend `s` against as it was taken
@@ -2016,7 +2059,7 @@ blend_lay(s: *State) -> (float, float) {
 // for in the blend's.
 laid_rate_in(s: *State, t: *Take) -> float {
     if s.count <= 1 { return 1.0 }
-    lay_l, lay_r = blend_lay(s)
+    lay_l, lay_r = blend_lay(s, runs_in(s, t))
     return clips.laid_rate(t, lay_l, lay_r)
 }
 
@@ -2425,15 +2468,19 @@ blend_pace(s: *State, cycle: float) -> float {
 // carried 0.32 m on with the figure before its lock let it go as a slip,
 // and the swing caught its clip up at 19 m/s (test_feet_edges walk 24,
 // #1413). A take, or a blend whose parameter is no speed, keeps its stride.
+// Divided in blend_pace's own order, a blend at its pace is at exactly its
+// whole stride: the feet read any less as a gait slowed (ikrig's shuffles
+// and its releases drawn out), and a last bit short of whole was one
+// (#1893).
 state_stride(s: *State) -> float {
     if s == null || (s.kind != STATE_BLEND && s.kind != STATE_BLEND2) { return 1.0 }
     cycle = blend_cycle(s)
     if cycle <= 0.0 { return 1.0 }
-    played = blend_speed(s, cycle) * s.pace
+    natural = blend_speed(s, cycle)
     asked = s.param
     if s.kind == STATE_BLEND2 { asked = core.sqrt_of(s.param * s.param + s.param2 * s.param2) }
-    if played <= 0.0001 || asked < 0.0 { return 1.0 }
-    return core.clampf(asked / played, 0.0, ikrig.STRIDE_MOST)
+    if natural * s.pace <= 0.0001 || asked < 0.0 { return 1.0 }
+    return core.clampf(asked / natural / s.pace, 0.0, ikrig.STRIDE_MOST)
 }
 
 // The stride the gait drawn steps at (state_stride), eased through a
@@ -2454,13 +2501,15 @@ pace_stride(a: *Animator) -> float {
         if old != null {
             u = core.clampf(a.fade_t / a.fade_time, 0.0, 1.0)
             w = u * u * (3.0 - 2.0 * u)
-            return state_stride(old) * (1.0 - w) + now * w
+            left = state_stride(old)
+            return left + (now - left) * w
         }
     }
     if a.feet != null && a.blend_t < a.blend_time {
         u = core.clampf(a.blend_t / a.blend_time, 0.0, 1.0)
         w = u * u * (3.0 - 2.0 * u)
-        return ikrig.feet_pace_stride(a.feet as *Feet) * (1.0 - w) + now * w
+        given = ikrig.feet_pace_stride(a.feet as *Feet)
+        return given + (now - given) * w
     }
     return now
 }
@@ -2730,6 +2779,20 @@ running(a: *Animator) -> bool { return duty(a) < RUN_DUTY }
 // Whether a stop is under way on the gait playing (hold_cadence): its
 // steps the gait's, coming to rest.
 stopping(a: *Animator) -> bool { return a.held != null }
+
+// The foot the current braking stride is planned to end on: 0 left,
+// 1 right, -1 without a held footfall. hold_cadence chooses the next
+// landing on the blend's half-cycle marks. Read the same landing through
+// the stop, even after the gait would have chosen another one.
+stop_foot(a: *Animator) -> int {
+    if a == null || a.held == null || a.rest_left < 0.0 { return 0 - 1 }
+    s = a.held as *State
+    if state_at(a, a.rest_from) != s { return 0 - 1 }
+    at = s.time + a.rest_left
+    p = at - floor_of(at)
+    if p >= 0.25 && p < 0.75 { return 1 }
+    return 0
+}
 
 state_duty(s: *State) -> float {
     if s.kind == STATE_POSE { return 1.0 }
@@ -3485,6 +3548,7 @@ crossfade_to(a: *Animator, state: int, seconds: float) {
     a.current = state
     a.blend_t = 0.0
     a.blend_time = 0.0
+    a.upper_time = 0.0
 }
 
 free_graph(a: *Animator) {
@@ -4057,8 +4121,18 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     if a.ease_due > 0.0 && a.evaluated && a.current == state_was {
         seconds = a.ease_due
         if a.blend_t < a.blend_time && a.blend_time - a.blend_t > seconds { seconds = a.blend_time - a.blend_t }
+        // A take played by distance (clock_by) jumps by its clock: eased to
+        // where that goes this frame. Taken where the clock was, there was
+        // nothing to ease from, and a stop cut short played its rest in a
+        // frame, its free foot going 0.3 m (#1893).
+        clock_was = s.time
+        if s.kind == STATE_TAKE && s.clock >= 0 {
+            clock_now = distance_time(a, s)
+            if clock_now > clock_was { s.time = clock_now }
+        }
         sample_state(a, s, a.work)
         sample_ahead(a, s, a.work2)
+        s.time = clock_was
         inertialize(a, a.graph_out, a.graph_before, a.work, a.work2, seconds)
     }
     a.ease_due = 0.0
@@ -4072,9 +4146,9 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     pass_state(a, s, from)
     sample_state(a, s, a.out)
     clock = graph_span(a, PROF_GRAPH, clock)
-    if a.blend_t < a.blend_time {
+    if a.blend_t < a.upper_time {
         a.blend_t = a.blend_t + dt
-        if a.blend_t < a.blend_time { apply_inertia(a, a.out, a.blend_t) }
+        if a.blend_t < a.upper_time { apply_inertia(a, a.out, a.blend_t) }
     }
     shape(a, a.out, dt)
     clock = graph_span(a, PROF_INERTIA, clock)
@@ -4359,6 +4433,7 @@ take_over(a: *Animator, now: ptr, before: ptr, dt: float, state: int, at: float,
     a.span = 0.0
     a.blend_t = 0.0
     a.blend_time = 0.0
+    a.upper_time = 0.0
     a.fade_from = 0 - 1
     a.lod_known = false
     a.bob_w = 0.0
@@ -5631,6 +5706,26 @@ transition_or(a: *Animator, tr: int, state: int) {
     t.other_count = t.other_count + 1
 }
 
+// The seconds into state `state`'s take where the first of its ways out at
+// its end is taken; its end when it has none.
+hands_on_at(a: *Animator, state: int) -> float {
+    s = state_at(a, state)
+    all = clips.duration(list.get_raw(s.takes, 0) as *Take)
+    at = all
+    i = 0
+    while i < list.size(a.transitions) {
+        t = list.get_raw(a.transitions, i) as *Transition
+        k = 0
+        while t.from == state && k < list.size(t.conditions) {
+            c = list.get_raw(t.conditions, k) as *Condition
+            if c.test == ENDED && all - t.seconds < at { at = all - t.seconds }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return at
+}
+
 // The state transition `t` goes to: its own, or of its others the one whose
 // feet (balls and ankles about the root, in the rig's space) at the time it
 // would enter lie nearest the pose drawn now's.
@@ -5677,6 +5772,17 @@ best_target(a: *Animator, t: *Transition) -> int {
             // stand while the figure moves.
             if s.clock >= 0 && !s.clock_left && lo < s.clock_zero { lo = s.clock_zero }
             if hi > clips.duration(take) { hi = clips.duration(take) }
+            // Nor any take past where it still plays a quarter of this change
+            // before it hands on (hands_on_at): entered later it is left as
+            // soon as it is entered. A start whose stand's feet matched its
+            // last step best played one frame of it, and the walk took a
+            // figure still standing, its front foot thrown up at 44 rad/s
+            // (#1788).
+            if !whole {
+                late = hands_on_at(a, candidate) - 0.25 * t.seconds
+                if late < nominal { late = nominal }
+                if hi > late { hi = late }
+            }
             at = lo
             while at <= hi + 0.000001 {
                 cost = feet_cost_at(a, candidate, at)
@@ -6672,13 +6778,13 @@ state_write(a: *Animator, out: float[], at: int) -> int {
          a.lod_yaw, a.lod_turned.x, a.lod_turned.y, a.lod_turned.z, a.lod_turned.w, a.lod_elapsed, state_flag(a.lod_known), a.lod_phase as float,
          a.eased_need, a.orient, state_flag(a.breathing), a.breath_time, a.breath_phase, a.breath_now, a.sway_now, a.breath_weight,
          held_index(a) as float, a.rest_from as float, a.rest_stand as float, a.rest_at, a.rest_left, a.rest_entry, a.left_state as float, a.left_time, a.left_rate,
-         a.bob_w, a.bob_off, a.fell]
+         a.bob_w, a.bob_off, a.fell, a.upper_time]
     k = 0
-    while k < 68 {
+    while k < 69 {
         out[n + k] = scalars[k]
         k = k + 1
     }
-    n = n + 68
+    n = n + 69
     // The parts it solves after the graph, each with whether it has it
     // (a look and an aim are made at their first use).
     out[n] = state_flag(a.feet != null)
@@ -6866,7 +6972,8 @@ state_read(a: *Animator, saved: float[], at: int, blend: float) -> int {
     a.bob_w = saved[n + 65]
     a.bob_off = saved[n + 66]
     a.fell = saved[n + 67]
-    n = n + 68
+    a.upper_time = saved[n + 68]
+    n = n + 69
     if saved[n] > 0.5 {
         n = ikrig.feet_state_read(a.feet as *Feet, saved, n + 1)
     } else {

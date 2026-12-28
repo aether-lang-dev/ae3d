@@ -40,7 +40,7 @@ import ae3d.ikrig
 exports (
     Mover, HALF_LIFE, FACING_HALF_LIFE, MOVING, GO_COMMIT,
     mover_new, mover_free, ask, mean, face, placing, PLACE_HALF_LIFE, shuffle, side_steps, step, stop_rate_for, velocity, facing_of, correct, STATE_FLOATS, state_write, state_read, future, rest_distance, rest_point, set_half_lives, set_braking, set_braking_below, set_braking_state, set_stop_steps, stop_lands, stop_to, set_start_pace, hurry, set_matcher, set_follow, sim_at, settle, settle_moving, path, path_on, stop_to_facing, stop_curve, STOP_LATERAL,
-    turning_on_spot, turn_goal, path_ways, predict_path, held_back,
+    turning_on_spot, turn_goal, path_ways, predict_path, held_back, held_toward,
     jump, flying, landed, fall_speed, FALL_SPEED
 )
 
@@ -49,6 +49,9 @@ const HALF_LIFE = 0.27
 const FACING_HALF_LIFE = 0.27
 // Metres a second over which a figure counts as moving.
 const MOVING = 0.1
+// Under this, m/s, a figure turns no further than its feet let it (step): at
+// 0.8 it held walkers going round a bend, their toes skating 0.7 mm more.
+const CREEP_TURN = 0.4
 // Seconds "go" is kept on at most through what is asked passing through
 // nothing while the game still asks the figure to go (go_kept): a step or
 // two of an ask steered round to a goal behind, and no stop a game asks
@@ -205,7 +208,11 @@ struct Mover {
     sim: Vec3                      // the simulation's place, following
     wall: Vec3                     // level, unit: the way into a wall its capsule is against (slid), zero for none
     wall2: Vec3                    // and into a second face it is held by at once (a corner's), zero for none
+    velocity_fed: Vec3             // its velocity as the graph was last fed it (feed)
     free_asked: Vec3               // what is asked less what goes into that wall (along_wall): what "go" plays
+    gait_way: float                // the way its gait is played at, radians in the world (gait_way_step)
+    gait_known: bool               // and whether it has one yet
+    gait_asked: bool               // it was asked to go at its last step
     meant: bool                    // the game asks the figure to go, before anything steers its ask (mean)
     placing: bool                  // a turn on the spot is a placement turn (placing), on PLACE_HALF_LIFE
     shuffling: bool                // side steps: the gaits shown no travel (shuffle)
@@ -338,6 +345,12 @@ velocity(m: *Mover) -> Vec3 { return m.velocity }
 // Whether its capsule is held back by what it is against (a wall, a solid
 // neighbour: slid), and goes slower than its springs ask.
 held_back(m: *Mover) -> bool { return m != null && core.v3_len(m.wall) > 0.5 }
+
+// Whether `way` (level, unit) goes into a face its capsule is held by, within
+// 60 degrees of straight on: one that slides along the face does not.
+held_toward(m: *Mover, way: Vec3) -> bool {
+    return m != null && (core.v3_dot(way, m.wall) > 0.5 || core.v3_dot(way, m.wall2) > 0.5)
+}
 
 // A take-off asked of a figure with a capsule (#986): on its next step on
 // the ground it leaves it at `velocity`'s up speed, its level part added to
@@ -873,6 +886,11 @@ step(m: *Mover, dt: float) {
     dz = 0.0
     was_v = m.velocity
     was_a = m.acceleration
+    // Its velocity set from outside since the graph was fed it (the game
+    // stopping it dead, a peer's: correct): eased into as a wall's cut is
+    // (slid). Fed at once, a walker in a stop, stopped dead, had the rest
+    // of its stop played in a frame and its free foot 0.25 m back (#1893).
+    if core.v3_len(core.v3_sub(m.velocity, m.velocity_fed)) > WALL_CUT { animator.ease_params(m.animator as *Animator, WALL_EASE) }
     // How long the way asked has been far off the way it goes (TURN_STOP_ARC),
     // against the wait its turn is given (turn_wait). Stopped at once past a
     // right angle (#973), every walker asked behind it stopped, turned where
@@ -992,6 +1010,18 @@ step(m: *Mover, dt: float) {
     if m.turn_t < 0.0 && core.v3_len(was_v) >= MOVING && rides(m, face_asked, m.velocity) {
         f, fr = ride(m.facing, m.facing_rate, was_v, way_rate(was_v, was_a), m.velocity, m.acceleration, half_life, dt)
     }
+    // Once the curve has taken the runner's weight, a closing stride
+    // that lands on the inside foot can finish the turn as it lands.
+    // The other way round this draws the trailing foot across the
+    // middle. Leave that case to the usual placement turn (#1533).
+    if m.stop_turn && m.stop_rate > 0.0 && m.stop_rise >= 1.0 && dt > 0.0 {
+        foot = animator.stop_foot(m.animator as *Animator)
+        left = wrap(m.stop_yaw - m.facing)
+        if (foot == 0 && left > 0.0) || (foot == 1 && left < 0.0) {
+            seconds = core.v3_len(was_v) / m.stop_rate
+            f, fr = face_at_rest(m.facing, m.facing_rate, left, seconds, dt)
+        }
+    }
     // Turning on the spot, never past the way its feet let it face
     // (stand_turn, ikrig.feet_turn_reach) on the spring's momentum (#984):
     // held back as a turn's step rose, the body ran on 6 degrees past the
@@ -1000,6 +1030,21 @@ step(m: *Mover, dt: float) {
     if m.turn_t >= 0.0 && wrap(f - goal) * wrap(m.facing - goal) < 0.0 {
         f = goal
         fr = 0.0
+    }
+    // Creeping or coming to rest, no further than leaves its feet uncrossed
+    // (ikrig.feet_turn_hold): its gait steps too little to bring them round.
+    // Asked aside as it stopped, a figure turned a radian over two planted
+    // feet at up to 5 rad/s and stood with one 301 mm across the other (the
+    // plaza's seed 375 person 20, #1754). Its feet step on as it speeds up,
+    // or a turn on the spot takes the rest once it stands. Not one asked to
+    // run, which is past a creep within two steps: held, a figure asked to
+    // run behind it was 3 m away 0.1 s later (test_use, #1626).
+    if m.turn_t < 0.0 && !m.hurrying && !m.follow && m.matcher < 0 && m.animator != null && core.v3_len(m.velocity) < CREEP_TURN {
+        held = m.facing + wrap(ikrig.feet_turn_hold(animator.feet(m.animator as *Animator), m.facing, f) - m.facing)
+        if core.abs_of(wrap(held - f)) > 0.000001 {
+            f = held
+            fr = 0.0
+        }
     }
     // A turn on the spot pivoting on a foot (#984, ikrig.feet_turn_pivot)
     // turns the body about that foot's ball, as a person's hips go round
@@ -1394,6 +1439,14 @@ stand_turn(m: *Mover, goal: float, dt: float) -> float {
     aim = goal
     if m.turn_t >= 0.0 {
         if m.turn_t < TURN_LEAD { aim = m.facing }
+        // Nor before its feet can step: a gait still fading into the stand
+        // has a foot of its clip up, and no turn's step begins until both
+        // are down (ikrig.STEP_DOWNS). Stopped dead from a walk, that took
+        // 0.25 s, and the body, begun at the lead, was past a planted foot
+        // before the first step: up to 34 mm in 72 dead stops, 5 mm now
+        // (#1754). The fade ends, so the turn always comes.
+        turner = m.animator as *Animator
+        if animator.transitioning(turner) && ikrig.feet_step_left(feet) <= 0.0 && (animator.contact_weight(turner, 0) <= ikrig.STEP_DOWNS || animator.contact_weight(turner, 1) <= ikrig.STEP_DOWNS) { aim = m.facing }
         m.turn_t = m.turn_t + dt
         if core.abs_of(off) <= TURN_START && core.abs_of(m.facing_rate) < 0.1 { m.turn_t = 0.0 - 1.0 }
     }
@@ -1535,7 +1588,7 @@ correct(m: *Mover, velocity: Vec3, facing: float) {
 }
 
 // Floats a mover's whole state takes (state_write).
-const STATE_FLOATS = 42
+const STATE_FLOATS = 45
 
 // The springs' whole state, into `out` (float[STATE_FLOATS]): what a mover
 // on another peer needs to go on as this one does from here (ae3d.netanim's
@@ -1594,11 +1647,17 @@ state_write(m: *Mover, out: float[]) -> void requires out.len >= STATE_FLOATS {
     out[39] = m.stop_point.x
     out[40] = m.stop_point.y
     out[41] = m.stop_point.z
+    out[42] = m.gait_way
+    out[43] = 0.0
+    if m.gait_known { out[43] = 1.0 }
+    out[44] = 0.0
+    if m.gait_asked { out[44] = 1.0 }
 }
 
 // A state state_write wrote, taken whole.
 state_read(m: *Mover, saved: float[]) -> void requires saved.len >= STATE_FLOATS {
     m.velocity = core.vec3(saved[0], 0.0, saved[1])
+    m.velocity_fed = m.velocity
     m.acceleration = core.vec3(saved[2], 0.0, saved[3])
     m.asked = core.vec3(saved[4], 0.0, saved[5])
     m.facing = saved[6]
@@ -1625,6 +1684,9 @@ state_read(m: *Mover, saved: float[]) -> void requires saved.len >= STATE_FLOATS
     m.go_for = saved[35]
     m.stop_turn = saved[36] > 0.5
     m.stop_yaw = saved[37]
+    m.gait_way = saved[42]
+    m.gait_known = saved[43] > 0.5
+    m.gait_asked = saved[44] > 0.5
     m.stop_rise = saved[38]
     m.stop_point = core.vec3(saved[39], saved[40], saved[41])
     m.free_asked = off_faces(m, m.asked)
@@ -1642,6 +1704,7 @@ settle(m: *Mover) {
     m.face_asked = m.facing
     m.strafing = false
     m.velocity = core.vec3(0.0, 0.0, 0.0)
+    m.velocity_fed = m.velocity
     m.acceleration = core.vec3(0.0, 0.0, 0.0)
     m.asked = core.vec3(0.0, 0.0, 0.0)
     m.free_asked = m.asked
@@ -1702,15 +1765,46 @@ spring_angle_by(x: float, v: float, goal: float, y: float, e: float, dt: float) 
     return e * (j0 + j1 * dt) + goal, e * (v - j1 * y * dt), 0.0
 }
 
+// The way its gait is played at, stepped `dt` seconds on: the way its body
+// goes, turned to no faster than half round in WAY_OVER metres gone. A body
+// all but still has no way of its own: setting off from a stand it was
+// drifting back at 7 mm/s, then ahead at 4, and its gait went from a walk
+// back to a walk ahead in that frame, both feet 34 cm on and a calf at 47.5
+// rad/s (the car plaza's layout 67 person 5, and 50 person 3). Asked to go
+// from a stand, it is the way it is asked.
+const WAY_OVER = 0.05
+gait_way_step(m: *Mover, speed: float, asking: bool, dt: float) {
+    began = asking && !m.gait_asked && speed <= MOVING
+    m.gait_asked = asking
+    if began {
+        m.gait_way = core.atan2_of(m.free_asked.x, m.free_asked.z)
+        m.gait_known = true
+        return
+    }
+    if speed <= 0.000001 { return }
+    way = core.atan2_of(m.velocity.x, m.velocity.z)
+    if !m.gait_known || dt <= 0.0 {
+        m.gait_way = way
+        m.gait_known = true
+        return
+    }
+    most = 3.14159265 * speed * dt / WAY_OVER
+    m.gait_way = wrap(m.gait_way + core.clampf(wrap(way - m.gait_way), 0.0 - most, most))
+}
+
 // The graph's parameters, from the springs, `dt` seconds on.
 feed(m: *Mover, dt: float) {
     a = m.animator as *Animator
+    m.velocity_fed = m.velocity
     c = core.cos_of(m.facing)
     s = core.sin_of(m.facing)
     // Ahead is (sin f, cos f); the figure's left is (cos f, -sin f).
-    ahead = m.velocity.x * s + m.velocity.z * c
-    across = m.velocity.x * c - m.velocity.z * s
     speed = core.v3_len(m.velocity)
+    asking = core.v3_len(m.free_asked) > MOVING && !m.turning_first && !m.shuffling
+    gait_way_step(m, speed, asking, dt)
+    goes = core.v3_mul(core.vec3(core.sin_of(m.gait_way), 0.0, core.cos_of(m.gait_way)), speed)
+    ahead = goes.x * s + goes.z * c
+    across = goes.x * c - goes.z * s
     if m.shuffling {
         ahead = 0.0
         across = 0.0
@@ -1719,7 +1813,6 @@ feed(m: *Mover, dt: float) {
     animator.set_float(a, "vx", across)
     animator.set_float(a, "vz", ahead)
     animator.set_float(a, "speed", speed)
-    asking = core.v3_len(m.free_asked) > MOVING && !m.turning_first && !m.shuffling
     animator.set_bool(a, "moving", speed > MOVING || asking)
     animator.set_float(a, "turning", m.facing_rate)
     // "stop_from": the speed the stop under way began at (stop_begin), the
@@ -2030,6 +2123,24 @@ const STOP_TURN_MOST = 3.14159
 // planted 0.44 m behind them and brought it onto their middle (test_use,
 // 12 m way 3).
 const STOP_RISE = 0.25
+// Match the heading and a zero turn rate on the last footfall with a
+// cubic from the body's current yaw and yaw rate. Replan from the same
+// value and slope when the guided stop adjusts the braking distance.
+// A rest-to-rest cubic peaks at 1.5 times its mean rate. Allow at
+// least that much time, and cap the turn with momentum as well.
+face_at_rest(facing: float, rate: float, left: float, seconds: float, dt: float) -> (float, float) {
+    least = 1.5 * core.abs_of(left) / STOP_TURN_MOST
+    duration = seconds
+    if duration < least { duration = least }
+    if duration < dt { duration = dt }
+    t = dt / duration
+    rest = 1.0 - t
+    shift = left * t * t * (3.0 - 2.0 * t) + rate * duration * t * rest * rest
+    fr = 6.0 * left * t * rest / duration + rate * rest * (1.0 - 3.0 * t)
+    limit = STOP_TURN_MOST * dt
+    return facing + core.clampf(shift, 0.0 - limit, limit), core.clampf(fr, 0.0 - STOP_TURN_MOST, STOP_TURN_MOST)
+}
+
 stop_turn_step(speed: float, left: float, dt: float, rise: float) -> float {
     on = core.clampf(rise, 0.0, 1.0)
     most = STOP_TURN_MOST * on * dt

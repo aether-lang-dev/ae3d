@@ -52,6 +52,31 @@ const TWO_PI = 6.283185307179586
 
 var g_failures = 0
 
+// A Goertzel recurrence at one DFT bin. Keep several independent
+// bins in flight on each pass over the samples.
+struct Bin {
+    c: float
+    previous: float
+    older: float
+}
+
+bin_at(k: int, frames: int) -> Bin {
+    w = 6.283185307179586 * (k as float) / (frames as float)
+    return Bin { c: 2.0 * core.cos_of(w), previous: 0.0, older: 0.0 }
+}
+
+feed_bin(b: *Bin, sample: float) {
+    now = sample + b.c * b.previous - b.older
+    b.older = b.previous
+    b.previous = now
+}
+
+bin_power(b: *Bin, k: int, frames: int) -> float {
+    e = b.previous * b.previous + b.older * b.older - b.c * b.previous * b.older
+    if k == 0 || k * 2 == frames { return e }
+    return 2.0 * e
+}
+
 // The share of a loop's power between `lo` and `hi` Hz, its `frames`
 // samples at `rate` taken as one period (Goertzel at each of its DFT bins,
 // against Parseval's total): a squeal's band, or a steady offset's.
@@ -69,20 +94,36 @@ band_share(samples: ptr, frames: int, rate: int, lo: float, hi: float) -> float 
     if k < 0 { k = 0 }
     top = (hi / per) as int
     inside = 0.0
-    while k <= top && k <= frames / 2 {
-        w = 6.283185307179586 * (k as float) / (frames as float)
-        c = 2.0 * core.cos_of(w)
-        s1 = 0.0
-        s2 = 0.0
+    if top > frames / 2 { top = frames / 2 }
+    while k + 3 <= top {
+        a = bin_at(k, frames)
+        b = bin_at(k + 1, frames)
+        c = bin_at(k + 2, frames)
+        d = bin_at(k + 3, frames)
         i = 0
         while i < frames {
-            s0 = (x[i] as float) + c * s1 - s2
-            s2 = s1
-            s1 = s0
+            sample = x[i] as float
+            feed_bin(&a, sample)
+            feed_bin(&b, sample)
+            feed_bin(&c, sample)
+            feed_bin(&d, sample)
             i = i + 1
         }
-        e = s1 * s1 + s2 * s2 - c * s1 * s2
-        if k == 0 || k * 2 == frames { inside = inside + e } else { inside = inside + 2.0 * e }
+        // Preserve the original summation order, including DC and Nyquist.
+        inside = inside + bin_power(&a, k, frames)
+        inside = inside + bin_power(&b, k + 1, frames)
+        inside = inside + bin_power(&c, k + 2, frames)
+        inside = inside + bin_power(&d, k + 3, frames)
+        k = k + 4
+    }
+    while k <= top {
+        tail = bin_at(k, frames)
+        i = 0
+        while i < frames {
+            feed_bin(&tail, x[i] as float)
+            i = i + 1
+        }
+        inside = inside + bin_power(&tail, k, frames)
         k = k + 1
     }
     return inside / ((frames as float) * total)
@@ -281,10 +322,18 @@ worst_share(v: *Vehicle) -> float {
     }
     return worst
 }
+// Length of the transformed quad across its tread (local Z).
+print_width(m: *Model, slot: int) -> float {
+    mat = geometry.inst_matrix_data(m.instances) as f32[]
+    i = slot * 16 + 8
+    return math.length(math.vec3(mat[i] as float, mat[i + 1] as float, mat[i + 2] as float))
+}
+
 corner(steer: float, gear: int, seconds: float) -> Corner {
     out = Corner { most: 0.0, share_at_most: 0.0, under_marks: 0, under_smoke: 0, under_share: 0.0, marks: 0, smoke: 0, share: 0.0, speed_at_most: 0.0, begun: 0, dashes: 0 }
     r = engine_run_new()
-    car.marks(r.c, 8192)
+    // Exercise the old two-argument call through repeated wraps.
+    car.marks(r.c, 8)
     car.smoke(r.c, 7)
     v = car.vehicle_of(r.c)
     vehicle.set_gear(v, gear)
@@ -380,6 +429,10 @@ corner(steer: float, gear: int, seconds: float) -> Corner {
         i = i + 1
     }
     out.marks = marks[n - 1] - marks[top]
+    ring = r.c.marks as *Model
+    check("the default tread stays 24 cm wide across ring reuse",
+          car.marks_laid(r.c) > 8 && core.model_instance_count(ring) == 8 &&
+          absf(print_width(ring, (car.marks_laid(r.c) - 1) % 8) - 0.24) < 0.00001)
     free(on_was as ptr)
     free(gap_least as ptr)
     free(lat as ptr)
@@ -409,6 +462,52 @@ struct Sprayed {
     tread: float                     // m/s, the fastest tread's at the end (a wheel spinning faster than the road)
 }
 const CRAWL_STEPS = 1320                 // 3.3 s, past the 2.6 s a puff lives at most
+
+// The most smoke and the spray alive over half a second of braking hard from
+// 25 m/s on a wet road, by looks of the game's own (#1894): `scale` times the
+// rates the car starts with.
+struct Looked {
+    smoke: int
+    spray: int
+    emitters: bool                   // none before the effects are on, each wheel's after
+}
+
+looked(scale: float) -> Looked {
+    r = engine_run_new()
+    none_yet = car.smoke_emitter(r.c, 0) == null && car.spray_emitter(r.c, 0) == null
+    puffs = car.tyre_smoke_of(r.c)
+    puffs.rate = puffs.rate * scale
+    puffs.apart = puffs.apart / core.clampf(scale, 0.000001, 1000.0)
+    car.set_tyre_smoke(r.c, puffs)
+    mist = car.tyre_spray()
+    mist.rate = mist.rate * scale
+    car.set_tyre_spray(r.c, mist)
+    car.smoke(r.c, 7)
+    car.spray(r.c, 11)
+    engine.set_wetness(r.e, 1.0)
+    _went = cruise(&r, 25.0, 3000)
+    v = car.vehicle_of(r.c)
+    vehicle.set_throttle(v, 0.0)
+    vehicle.set_brake(v, 1.0)
+    out = Looked { smoke: 0, spray: 0, emitters: none_yet && car.smoke_emitter(r.c, 3) != null && car.spray_emitter(r.c, 3) != null && car.smoke_emitter(r.c, 4) == null }
+    i = 0
+    while i < 200 {
+        engine.update(r.e, STEP)
+        alive = smoke_alive(r.c)
+        if alive > out.smoke { out.smoke = alive }
+        i = i + 1
+    }
+    k = 0
+    while k < 4 {
+        out.spray = out.spray + particles.alive(car.spray_emitter(r.c, k))
+        k = k + 1
+    }
+    spec = r.spec
+    engine.free(r.e)
+    vehicle.spec_free(spec)
+    free(r.wheels)
+    return out
+}
 
 sprayed(wet: float, target: float, crawl: bool) -> Sprayed {
     r = engine_run_new()
@@ -461,6 +560,82 @@ sprayed(wet: float, target: float, crawl: bool) -> Sprayed {
     vehicle.spec_free(spec)
     free(r.wheels)
     return out
+}
+
+// Read the actual mono loop through the headless mixer before stepping
+// the car. No slip envelope, distance or pitch change in this check.
+tyre_render(seed: long, frames: int, samples: ptr, defaults: bool) -> bool {
+    r = engine_run_new()
+    a = sound.attach_headless(r.e, 48000)
+    ok = sound.headless(a)
+    if defaults {
+        ok = ok && car.sound(r.c, 10)
+    } else {
+        ok = ok && car.sound(r.c, 10, seed, frames)
+    }
+    s = car.squeal_sound_of(r.c)
+    ok = ok && s != null && car.sound(r.c, 10) && s == car.squeal_sound_of(r.c)
+    sound.stop(car.engine_sound_of(r.c))
+    sound.stop(car.wind_sound_of(r.c))
+    if ok {
+        ok = mix.render(frames + 256) == frames + 256
+        out = (samples as f32[])[0..frames]
+        i = 0
+        while i < frames {
+            x = mix.rendered_sample(i, 0)
+            out[i] = x as f32
+            if i >= 128 && i < 256 && absf(x - mix.rendered_sample(frames + i, 0)) > 0.000001 { ok = false }
+            i = i + 1
+        }
+    }
+    spec = r.spec
+    engine.free(r.e)
+    vehicle.spec_free(spec)
+    free(r.wheels)
+    return ok
+}
+
+tyre_variation() {
+    n = 120000
+    first = calloc(n, 4)
+    again = calloc(n, 4)
+    next = calloc(n, 4)
+    base = calloc(48000, 4)
+    ok = tyre_render(5 as long, 48000, base, true)
+    ok = ok && tyre_render(17 as long, n, first, false)
+    ok = ok && tyre_render(17 as long, n, again, false)
+    ok = ok && tyre_render(18 as long, n, next, false)
+    check("squeal sources keep their loop across setup calls and wrap at the requested frame", ok)
+    x = (first as f32[])[0..n]
+    y = (again as f32[])[0..n]
+    z = (next as f32[])[0..n]
+    ref = (base as f32[])[0..48000]
+    same = true
+    a = 0.0
+    b = 0.0
+    cross = 0.0
+    expected = 0.0
+    i = 0
+    while i < n {
+        if x[i] != y[i] { same = false }
+        u = x[i] as float
+        v = z[i] as float
+        a = a + u * u
+        b = b + v * v
+        cross = cross + u * v
+        if i < 48000 {
+            t = ref[i] as float
+            expected = expected + t * t
+        }
+        i = i + 1
+    }
+    expected = expected * (n as float) / 48000.0
+    check("squeal repeats by seed and independent draws do not move in step", same && absf(cross) < 0.1 * expected)
+    check("two longer squeals match the power of the shared one", expected > 1.0 && absf(a - expected) < 0.001 * expected && absf(b - expected) < 0.001 * expected)
+    free(base)
+    free(first)
+    free(again)
+    free(next)
 }
 
 main() {
@@ -531,6 +706,7 @@ main() {
     // ── The squeal eased ──
     sq = engine_run_new()
     _a = sound.attach_headless(sq.e, 48000)
+    check("squeal refuses loops without a fade or with an overflowing PCM size", !car.sound(sq.c, 10, 7 as long, 0) && !car.sound(sq.c, 10, 7 as long, 9) && !car.sound(sq.c, 10, 7 as long, 536870912) && car.engine_sound_of(sq.c) == null && car.squeal_sound_of(sq.c) == null)
     heard_on = car.sound(sq.c, 10)
     sq_v = car.vehicle_of(sq.c)
     rise_most = 1.0 - exp(0.0 - STEP / 0.015)
@@ -556,6 +732,7 @@ main() {
     engine.free(sq.e)
     vehicle.spec_free(spec_sq)
     free(sq.wheels)
+    tyre_variation()
 
     // ── The squeal and the wind as loops (#1543) ──
     // A slipping tread's noise sits at 800 to 4,000 Hz; the squeal's loop
@@ -739,6 +916,39 @@ main() {
     car.sound_riding(wd.c, 0.0)
     engine.update(wd.e, STEP)
     check("off it again, the trackside one alone", sound.gain(car.wind_sound_of(wd.c)) > 0.0 && sound.gain(car.wind_sound_of(wd.c, car.RIDING)) == 0.0)
+    // Air velocity is a world vector. Track the relative speed
+    // independently of the car's wind source, including the first
+    // eased step into and out of a wake. The wheels still see road speed.
+    expected = wd.c.air_heard
+    worst_wind = 0.0
+    phase = 0
+    while phase < 4 {
+        flow = math.vec3_zero()
+        if phase == 0 { flow = math.vec3(0.0, 0.0, -30.0) }
+        if phase == 1 { flow = math.vec3(25.0, 0.0, 0.0) }
+        if phase == 2 { flow = math.vec3(0.0, 0.0, 15.0) }
+        vehicle.set_air_velocity(wd_v, flow)
+        i = 0
+        while i < 100 {
+            engine.update(wd.e, STEP)
+            v_now = dynamics.body_get_linear_velocity(wd_v.body)
+            dx = v_now.x - flow.x
+            dz = v_now.z - flow.z
+            across = math.length(math.vec3(dx, v_now.y, dz))
+            expected = expected + (across - expected) * (1.0 - exp(0.0 - STEP / 0.1))
+            ratio = expected / 83.3
+            outside = 0.056 * math.min_float(1.5, exp(18.06 / 6.020599913279624 * log(ratio)))
+            riding = math.min_float(1.5, exp(15.5 / 6.020599913279624 * log(ratio)))
+            pitch = 0.8 + 0.5 * math.min_float(1.0, ratio)
+            worst_wind = math.max_float(worst_wind, absf(car.wind_heard(wd.c) - outside))
+            worst_wind = math.max_float(worst_wind, absf(car.wind_heard(wd.c, car.RIDING) - riding))
+            worst_wind = math.max_float(worst_wind, absf(car.wind_sound_of(wd.c).pitch - pitch))
+            worst_wind = math.max_float(worst_wind, absf(car.wind_sound_of(wd.c, car.RIDING).pitch - pitch))
+            i = i + 1
+        }
+        phase = phase + 1
+    }
+    check("both wind sources follow tailwind, crosswind, headwind and still air in level and pitch (#1868), worst error ${worst_wind}", worst_wind < 0.000001)
     spec_wd = wd.spec
     engine.free(wd.e)
     vehicle.spec_free(spec_wd)
@@ -867,7 +1077,7 @@ main() {
     // the road the tyres slid over is the marks laid, to within the part
     // of a segment each wheel's run starts and ends in.
     skid = engine_run_new()
-    car.marks(skid.c, 4096)
+    car.marks(skid.c, 4096, 0.29, 0.39, "print.png")
     // Up to speed first: the launch spins the driven wheels past MARK_SLIP,
     // as it should, and lays marks of its own.
     _launched = cruise(&skid, 25.0, 4000)
@@ -909,6 +1119,26 @@ main() {
     laid = car.marks_laid(skid.c) - launch_marks - rolling_marks
     stopped = behaviour.object_world_position(car.object_of(skid.c))
     marks_model = skid.c.marks as *Model
+    verts = geometry.mesh_vertex_data(marks_model.mesh) as f32[]
+    check("one textured quad, U across the tread and V along the slide",
+          geometry.mesh_vertex_count(marks_model.mesh) == 4 &&
+          core.model_material_at(marks_model, 0).texture_path == "print.png" &&
+          (verts[3] as float) == 0.0 && (verts[4] as float) == 0.0 &&
+          (verts[12] as float) == 0.0 && (verts[13] as float) == 1.0 &&
+          (verts[21] as float) == 1.0 && (verts[22] as float) == 1.0 &&
+          (verts[30] as float) == 1.0 && (verts[31] as float) == 0.0)
+    fronts = 0
+    rears = 0
+    slot = 0
+    while slot < car.marks_laid(skid.c) {
+        width = print_width(marks_model, slot)
+        if absf(width - 0.29) < 0.00001 { fronts = fronts + 1 }
+        if absf(width - 0.39) < 0.00001 { rears = rears + 1 }
+        slot = slot + 1
+    }
+    check("rear drive lays wide prints, lock-up adds both axle widths",
+          launch_marks > 0 && absf(print_width(marks_model, 0) - 0.39) < 0.00001 &&
+          fronts > 0 && rears > launch_marks && fronts + rears == car.marks_laid(skid.c))
     core.model_fresh_bounds(marks_model)
     held_start = core.v3_len(core.v3_sub(started, marks_model.bounding_center)) <= marks_model.bounding_radius
     held_stop = core.v3_len(core.v3_sub(stopped, marks_model.bounding_center)) <= marks_model.bounding_radius
@@ -966,6 +1196,12 @@ main() {
     damp = sprayed(0.4, 25.0, false)
     crawl = sprayed(1.0, 25.0, true)
     println("  spray at 25 m/s: dry ${dry_run.alive}; wetness 0.4 ${damp.alive}; soaked ${soaked.alive}, a mist ${soaked.high} m up on average, ${soaked.behind} m behind; slowed to a crawl soaked ${crawl.alive} (the car at ${crawl.pace} m/s, its fastest tread ${crawl.tread} m/s)")
+    own = looked(1.0)
+    twice = looked(2.0)
+    bare = looked(0.0)
+    println("  tyres by a game's own looks: ${own.smoke} puffs and ${own.spray} of spray as a car starts, ${twice.smoke} and ${twice.spray} at twice the rates, ${bare.smoke} and ${bare.spray} at none")
+    check("a game states how its tyres smoke and throw water", own.smoke > 0 && twice.smoke > own.smoke * 3 / 2 && twice.spray > own.spray * 3 / 2 && bare.smoke <= 4 && bare.spray == 0)
+    check("and reaches each tyre's emitters once they are on", own.emitters)
     check("a dry road throws no spray, nor a wet one at a crawl", dry_run.alive == 0 && crawl.alive == 0)
     check("a wet road throws spray, more the wetter", soaked.alive > damp.alive && damp.alive > 0)
     check("the spray is a mist that rises off the road and hangs behind the car, not on it", soaked.high > 0.3 && soaked.high < 3.0 && soaked.behind > 5.0)

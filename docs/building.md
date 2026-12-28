@@ -342,7 +342,7 @@ to read them.
 | `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 4 ultra performance, 6 DLAA) |
 | `AE3D_RENDER_SCALE=50` | draw the scene at half the window's size, the composite scaling it up |
 | `AE3D_TIME=HHMM` | the time of day, where a scene takes one |
-| `AE3D_WEATHER=rain\|snow\|dust\|storm` | the weather over a scene that takes one; `AE3D_WEATHER_LEVEL` its strength |
+| `AE3D_WEATHER=rain\|snow\|dust\|storm\|overcast` | the weather over a scene that takes one; `AE3D_WEATHER_LEVEL` its strength, `AE3D_WEATHER_TURN=n` to come in `n` seconds |
 | `AE3D_CROWD=n` | the crowd's count in the crowd examples; `zombie_city`'s horde hunts the camera, `AE3D_HUNT=0` lets it wander |
 | `AE3D_CAMERA_WANDER=n` | fly the camera at random for `n` frames by injected keys and say the nearest it came to anything drawn ([rendering.md](rendering.md#the-camera)); `AE3D_CAMERA_WANDER_SPEED`, `_RANGE`, `_SEED` |
 | `AE3D_PHYSICS_SCENE=pyramid\|pile\|ragdolls\|cloth` | the reference scene `examples/physics` runs |

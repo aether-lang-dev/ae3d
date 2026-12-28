@@ -1,0 +1,356 @@
+// ae3d.vkover -- what is between the eye and the frame, on Vulkan: hot air
+// that bends the picture (#1897, ae3d.shaders.hotair) and a surface right
+// before the eye with water and dirt on it (#1896, ae3d.shaders.pane). This
+// holds what a program set and puts it into the two passes' captures;
+// ae3d.vkframe draws them, over the window's frame alone, and only while
+// there is something to draw: no hot air is no pass, and no lens is none.
+//
+// The renderer says each frame how the window's camera looks (set_look). A
+// lens's drops and marks stay the program's (ae3d.lens's), read where they
+// are while the frame is recorded.
+
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.vkdesc
+import ae3d.vktexture
+import ae3d.shaders.hotair
+import ae3d.shaders.hotair (HotAir)
+import ae3d.shaders.pane
+
+exports (
+    set_source, sources, set_layer, set_mirage, air_on,
+    set_lens, lens_on, marks_texture, drops_texture, set_look, upload, air_values, lens_values, reset, device_gone
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern log(x: float) -> float
+extern floor(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+// The local sources, f32: a vec4 each of foot and radius, then of axis and
+// strength, then of phase, as HotAir's arrays lie. Kept across a device.
+const WORDS = 384                  // hotair.SOURCES * 12
+var g_sources: ptr = null
+var g_count = 0
+
+// The layer over the ground: its ground's height, its own, the wander in
+// radians through a hundred metres of it, the length seen through before
+// any shows; and the mirage's critical angle, 0 none.
+var g_ground = 0.0
+var g_height = 1.0
+var g_wander = 0.0
+var g_start = 0.0
+var g_mirage = 0.0
+
+// The lens: its drops (pane's picture of them, WIDTH by ROWS RGBA texels),
+// its marks (RGBA, red water and green dirt) and whether either changed since
+// the last frame took them.
+var g_drops: ptr = null
+var g_drops_new = false
+var g_drops_texture = 0
+var g_marks: ptr = null
+var g_marks_w = 0
+var g_marks_h = 0
+var g_marks_new = false
+var g_marks_texture = 0
+var g_dust_r = 0.5
+var g_dust_g = 0.45
+var g_dust_b = 0.38
+var g_blur = 0.0
+
+// How the window's camera looks this frame.
+var g_tan_x = 1.0
+var g_tan_y = 1.0
+var g_heading = 0.0
+var g_pitch = 0.0
+var g_blown = 0.0
+var g_time = 0.0
+var g_sun_x = 0.0
+var g_sun_y = 0.0
+var g_sun_z = 0.0 - 1.0
+var g_sun_r = 0.0
+var g_sun_g = 0.0
+var g_sun_b = 0.0
+
+// Hot air in `slot`: a cylinder from (x, y, z), `radius` across, along
+// (ax, ay, az) to its top, rippling what is behind it by `strength` (0
+// clears it), its ripple risen to `phase`.
+set_source(slot: int, x: float, y: float, z: float, radius: float, ax: float, ay: float, az: float, strength: float, phase: float) {
+    if slot < 0 || slot >= hotair.SOURCES { return }
+    if g_sources == null {
+        if strength <= 0.0 { return }
+        g_sources = calloc(WORDS, 4)
+    }
+    w = (g_sources as f32[])[0..WORDS]
+    n = hotair.SOURCES * 4
+    at = slot * 4
+    w[at] = x as f32
+    w[at + 1] = y as f32
+    w[at + 2] = z as f32
+    w[at + 3] = radius as f32
+    w[n + at] = ax as f32
+    w[n + at + 1] = ay as f32
+    w[n + at + 2] = az as f32
+    w[n + at + 3] = strength as f32
+    w[2 * n + at] = phase as f32
+    // Drawn up to the last with any strength.
+    g_count = 0
+    k = 0
+    while k < hotair.SOURCES {
+        if (w[n + k * 4 + 3] as float) > 0.0 { g_count = k + 1 }
+        k = k + 1
+    }
+}
+
+// How many sources a frame draws.
+sources() -> int { return g_count }
+
+// Hot air over the ground at height `ground`, falling by e every `height`
+// metres: a hundred metres of it makes what is behind wander by `wander`
+// radians, and none shows through less than `start` metres. 0 is off.
+set_layer(ground: float, height: float, wander: float, start: float) {
+    g_ground = ground
+    g_height = height
+    if g_height < 0.01 { g_height = 0.01 }
+    g_wander = wander
+    if g_wander < 0.0 { g_wander = 0.0 }
+    g_start = start
+    if g_start < 0.0 { g_start = 0.0 }
+}
+
+// The angle, in radians, under which far ground mirrors what is over it.
+set_mirage(angle: float) {
+    g_mirage = angle
+    if g_mirage < 0.0 { g_mirage = 0.0 }
+}
+
+air_on() -> bool { return g_count > 0 || g_wander > 0.0 || g_mirage > 0.0 }
+
+// The lens the window is seen through, null to take it off: `drops` the
+// picture ae3d.shaders.pane reads its drops from and `marks` its `width` by
+// `height` RGBA bytes, both the caller's until it is taken off; `moved` when
+// the drops and `changed` when the marks were written since they were last
+// given; how far out of focus an edge on it is, in the pane's height, and
+// the dirt's colour.
+set_lens(drops: @keep ptr, moved: bool, marks: @keep ptr, width: int, height: int, changed: bool, blur: float, r: float, g: float, b: float) {
+    g_blur = blur
+    if marks == null || drops == null {
+        g_drops = null
+        g_drops_new = false
+        g_marks = null
+        g_marks_new = false
+        return
+    }
+    if g_marks != marks { g_marks_new = true }
+    if moved || g_drops != drops { g_drops_new = true }
+    g_drops = drops
+    g_marks = marks
+    g_marks_w = width
+    g_marks_h = height
+    if changed { g_marks_new = true }
+    g_dust_r = r
+    g_dust_g = g
+    g_dust_b = b
+}
+
+lens_on() -> bool { return g_drops != null }
+marks_texture() -> int { return g_marks_texture }
+drops_texture() -> int { return g_drops_texture }
+
+// How the window's camera looks this frame: the tangents of half its view
+// across and up, its heading and pitch in radians, how far the wind has
+// blown the ripple aside in radians, the scene's time, the way to the sun in
+// the view (x right, y up, z ahead) and its light (0 when it gives none).
+set_look(tan_x: float, tan_y: float, heading: float, pitch: float, blown: float, time: float, sx: float, sy: float, sz: float, r: float, g: float, b: float) {
+    g_tan_x = tan_x
+    g_tan_y = tan_y
+    g_heading = heading
+    g_pitch = pitch
+    g_blown = blown
+    g_time = time
+    g_sun_x = sx
+    g_sun_y = sy
+    g_sun_z = sz
+    g_sun_r = r
+    g_sun_g = g
+    g_sun_b = b
+}
+
+// The drops' and the marks' texels to the device ahead of the frame's
+// passes, when they changed: into the frame's `commands`, from its slot's
+// staging.
+upload(commands: ptr, slot: int) {
+    if g_drops != null && g_drops_new {
+        if g_drops_texture == 0 {
+            g_drops_texture = vktexture.texture_create_rgba(pane.WIDTH, pane.ROWS, 1, g_drops)
+            g_drops_new = g_drops_texture == 0
+        } else if vktexture.update_in_frame(g_drops_texture, g_drops, commands, slot) {
+            g_drops_new = false
+        }
+    }
+    if g_marks == null || !g_marks_new { return }
+    if g_marks_texture != 0 && (vktexture.width_of(g_marks_texture) != g_marks_w || vktexture.height_of(g_marks_texture) != g_marks_h) {
+        vkdesc.texture_destroy(g_marks_texture)
+        g_marks_texture = 0
+    }
+    if g_marks_texture == 0 {
+        g_marks_texture = vktexture.texture_create_rgba(g_marks_w, g_marks_h, 1, g_marks)
+        g_marks_new = g_marks_texture == 0
+        return
+    }
+    if vktexture.update_in_frame(g_marks_texture, g_marks, commands, slot) { g_marks_new = false }
+}
+
+// The sources in the view, one after another, into a HotAir at `air`: how
+// many. A slot with no strength or out of the frame costs its pixels nothing.
+fn put_sources(air: ptr, view_projection: ptr) -> int {
+    if g_count == 0 || g_sources == null { return 0 }
+    n = hotair.SOURCES * 4
+    from = (g_sources as f32[])[0..WORDS]
+    feet = ((air + offsetof(HotAir, foot)) as f32[])[0..n]
+    axes = ((air + offsetof(HotAir, axis)) as f32[])[0..n]
+    drifts = ((air + offsetof(HotAir, drift)) as f32[])[0..n]
+    boxes = ((air + offsetof(HotAir, box)) as f32[])[0..n]
+    drawn = 0
+    k = 0
+    while k < g_count {
+        at = k * 4
+        k = k + 1
+        if (from[n + at + 3] as float) <= 0.0 { continue }
+        to = drawn * 4
+        if !seen_in(from[at..at + 4], from[n + at..n + at + 4], (view_projection as f32[])[0..16], boxes[to..to + 4]) { continue }
+        c = 0
+        while c < 4 {
+            feet[to + c] = from[at + c]
+            axes[to + c] = from[n + at + c]
+            c = c + 1
+        }
+        drifts[to] = from[2 * n + at]
+        drifts[to + 1] = (k - 1) as f32
+        drawn = drawn + 1
+    }
+    return drawn
+}
+
+// The part of the frame a source can be seen in, into `box` as uv: about the
+// corners of a box round each end of it, as wide as its top (1.6 of its
+// foot's radius, as the shader spreads it). False when it is out of the
+// frame; all of it when a corner is behind the eye.
+fn seen_in(foot: f32[], axis: f32[], m: f32[], box: f32[]) -> bool {
+    r = (foot[3] as float) * 1.6
+    x0 = 1.0
+    y0 = 1.0
+    x1 = 0.0
+    y1 = 0.0
+    behind = 0
+    k = 0
+    while k < 16 {
+        top = (k / 8) as float
+        x = (foot[0] as float) + (axis[0] as float) * top + r * ((k % 2) as float * 2.0 - 1.0)
+        y = (foot[1] as float) + (axis[1] as float) * top + r * ((k / 2 % 2) as float * 2.0 - 1.0)
+        z = (foot[2] as float) + (axis[2] as float) * top + r * ((k / 4 % 2) as float * 2.0 - 1.0)
+        w = (m[3] as float) * x + (m[7] as float) * y + (m[11] as float) * z + (m[15] as float)
+        if w <= 0.0001 {
+            behind = behind + 1
+        } else {
+            u = ((m[0] as float) * x + (m[4] as float) * y + (m[8] as float) * z + (m[12] as float)) / w * 0.5 + 0.5
+            v = ((m[1] as float) * x + (m[5] as float) * y + (m[9] as float) * z + (m[13] as float)) / w * 0.5 + 0.5
+            if k == 0 || u < x0 { x0 = u }
+            if k == 0 || v < y0 { y0 = v }
+            if k == 0 || u > x1 { x1 = u }
+            if k == 0 || v > y1 { y1 = v }
+        }
+        k = k + 1
+    }
+    if behind == 16 { return false }
+    if behind > 0 {
+        x0 = 0.0
+        y0 = 0.0
+        x1 = 1.0
+        y1 = 1.0
+    }
+    box[0] = x0 as f32
+    box[1] = y0 as f32
+    box[2] = x1 as f32
+    box[3] = y1 as f32
+    return x0 < 1.0 && y0 < 1.0 && x1 > 0.0 && y1 > 0.0
+}
+
+// The hot air's pass's values for a frame `height` pixels high seen by
+// `view_projection` (f32[16], by columns), drawn at (`w`, `h`).
+air_values(s: *GpuShader, w: int, h: int, height: int, view_projection: ptr) {
+    _t = gpu.set_vec2(s, "texel", 1.0 / (w as float), 1.0 / (h as float))
+    air = hotair.hot_air_of(s)
+    if air != null { air.count = put_sources(air as ptr, view_projection) }
+    _l = gpu.set_vec4(s, "layer", g_ground, g_height, g_wander, g_start)
+    // Cells some fourteen pixels across: the octave below that size and
+    // how far to the next, so a lens that zooms slides from one to the other.
+    wanted = (height as float) / (2.0 * g_tan_y * 14.0)
+    if wanted < 1.0 { wanted = 1.0 }
+    octave = floor(log(wanted) / 0.6931471805599453)
+    cells = pow(2.0, octave)
+    _g = gpu.set_vec4(s, "grain", cells, wanted / cells - 1.0, risen(g_time), g_blown * cells)
+    _k = gpu.set_vec4(s, "look", g_tan_x, g_tan_y, g_heading, g_pitch)
+    _m = gpu.set_float(s, "mirage", g_mirage)
+}
+
+// Four cells a second, begun again every hour so the noise's place stays
+// small enough for a float to hold.
+risen(time: float) -> float {
+    t = time * 4.0
+    return t - floor(t / 14400.0) * 14400.0
+}
+
+// The lens's pass's values, drawn at (`w`, `h`).
+lens_values(s: *GpuShader, w: int, h: int) {
+    _p = gpu.set_vec2(s, "pane", (w as float) / (h as float), 1.0 / (h as float))
+    // Where the sun is in the frame, its light fading out as it leaves it:
+    // past the edge there is no depth to say whether it is seen.
+    u = 2.0
+    v = 2.0
+    if g_sun_z > 0.01 {
+        u = g_sun_x / g_sun_z / g_tan_x * 0.5 + 0.5
+        v = 0.5 - g_sun_y / g_sun_z / g_tan_y * 0.5
+    }
+    seen = inside(u) * inside(v)
+    _k = gpu.set_vec4(s, "look", g_tan_x, g_tan_y, u, v)
+    _s = gpu.set_vec3(s, "sun", g_sun_x, g_sun_y, g_sun_z)
+    _l = gpu.set_vec3(s, "sun_light", g_sun_r * seen, g_sun_g * seen, g_sun_b * seen)
+    _d = gpu.set_vec4(s, "dust", g_dust_r, g_dust_g, g_dust_b, g_blur)
+}
+
+// 1 in the frame, falling to 0 a fiftieth of it from its edge.
+inside(u: float) -> float {
+    near = u
+    if 1.0 - u < near { near = 1.0 - u }
+    k = near * 50.0
+    if k < 0.0 { return 0.0 }
+    if k > 1.0 { return 1.0 }
+    return k
+}
+
+// Everything off: a new renderer's frame starts with clear air and no lens.
+reset() {
+    if g_sources != null { free(g_sources) }
+    g_sources = null
+    g_count = 0
+    g_wander = 0.0
+    g_mirage = 0.0
+    g_drops = null
+    g_drops_new = false
+    g_marks = null
+    g_marks_new = false
+}
+
+// The device going: the drops' and the marks' textures with it, sent again
+// to the next.
+device_gone() {
+    if g_drops_texture != 0 { vkdesc.texture_destroy(g_drops_texture) }
+    g_drops_texture = 0
+    g_drops_new = g_drops != null
+    if g_marks_texture != 0 { vkdesc.texture_destroy(g_marks_texture) }
+    g_marks_texture = 0
+    g_marks_new = g_marks != null
+}

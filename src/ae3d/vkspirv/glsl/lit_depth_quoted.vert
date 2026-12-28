@@ -32,6 +32,8 @@ struct Draw {
     int sway_mode;
     vec4 sway;
     int meadow;
+    float streak_rest;
+    vec4 streak;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;
@@ -74,10 +76,7 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
-};
-struct Skin {
-    int base;
-    int prev_base;
+    int film;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -101,6 +100,12 @@ struct WorldState {
     vec4 wind_drift;
     vec4 cloud_shadow;
     vec4 cloud_drift;
+    vec4 dry[12];
+    int dry_count;
+};
+struct Skin {
+    int base;
+    int prev_base;
 };
 struct Presses {
     vec4 at[32];
@@ -191,6 +196,11 @@ layout(location = 0) out vec3 BindPos;
 layout(location = 1) out float ClipLimb;
 layout(location = 2) out vec2 fragTexCoord;
 
+struct StreakPlace {
+    mat4 frame;
+    float alpha;
+};
+
 struct Blade {
     vec3 at;
     vec3 root;
@@ -227,6 +237,74 @@ float ae3d_shaders_lit_clip_limb_of(vec4 joints, vec4 weights) {
         return 1.0;
     }
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w);
+}
+
+vec2 ae3d_shaders_lit_dry_kept(vec3 a, vec3 b) {
+    vec2 kept = vec2(0.0, 1.0);
+    int i = 0;
+    while (i < 4) {
+        if (i >= world.dry_count) {
+            break;
+        }
+        vec4 r0 = world.dry[i * 3];
+        vec4 r1 = world.dry[i * 3 + 1];
+        vec4 r2 = world.dry[i * 3 + 2];
+        vec3 ax = r1.xyz;
+        vec3 ay = r2.xyz;
+        vec3 az = cross(ax, ay);
+        vec3 from = a - r0.xyz;
+        vec3 way = b - a;
+        vec3 o = vec3(dot(from, ax), dot(from, ay), dot(from, az));
+        vec3 d0 = vec3(dot(way, ax), dot(way, ay), dot(way, az));
+        vec3 d = vec3(abs(d0.x) < 0.000001 ? 0.000001 : d0.x, abs(d0.y) < 0.000001 ? 0.000001 : d0.y, abs(d0.z) < 0.000001 ? 0.000001 : d0.z);
+        vec3 h = vec3(r0.w, r1.w, r2.w);
+        vec3 t0 = (vec3(0.0) - h - o) / d;
+        vec3 t1 = (h - o) / d;
+        vec3 lo = min(t0, t1);
+        vec3 hi = max(t0, t1);
+        float enters = max(max(lo.x, lo.y), lo.z);
+        float leaves = min(min(hi.x, hi.y), hi.z);
+        if (enters < leaves && enters < kept.y && leaves > kept.x) {
+            if (enters - kept.x >= kept.y - leaves) {
+                kept = vec2(kept.x, enters);
+            } else {
+                kept = vec2(leaves, kept.y);
+            }
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+
+StreakPlace ae3d_shaders_lit_streak_place(int which, vec3 point, float widest, float own) {
+    vec3 whole = draw.streak.xyz;
+    vec3 a = point - whole * 0.5;
+    vec2 kept = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5);
+    vec3 from = a + whole * kept.x;
+    vec3 along = whole * max(kept.y - kept.x, 0.0);
+    vec3 middle = from + along * 0.5;
+    float t = clamp(dot(eye.position - from, along) / max(dot(along, along), 0.000001), 0.0, 1.0);
+    float nearest = length(eye.position - from - along * t);
+    vec3 to_eye = eye.position - middle;
+    vec3 forward = to_eye / max(length(to_eye), 0.0001);
+    vec3 across = whole - forward * dot(whole, forward);
+    float seen_long = length(across);
+    vec3 side = cross(vec3(0.0, 1.0, 0.0), forward);
+    vec3 upright = dot(side, side) > 0.000001 ? normalize(cross(forward, side)) : vec3(0.0, 0.0, 1.0);
+    vec3 up = seen_long > 0.0001 ? across / seen_long : upright;
+    vec3 right = cross(up, forward);
+    float wide = clamp(nearest * 0.0025, min(own, widest), widest);
+    float fade = draw.streak.w > 0.0 ? clamp(nearest / draw.streak.w - 1.0, 0.0, 1.0) : 1.0;
+    float share = min((draw.streak_rest + wide) / (seen_long + wide), 1.0);
+    float slight = clamp((0.0025 - widest / max(nearest, 0.0001)) / 0.0015, 0.0, 1.0);
+    float thin = pow(share, 0.5 - 0.5 * slight);
+    float many = share / thin;
+    uint turn = uint(which) * uint(-1640531527);
+    float place = float((turn >> 8u)) / 16777216.0;
+    float drawn = clamp((many * 1.15 - place) / (many * 0.15), 0.0, 1.0);
+    float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
+    float shown = seen > 0.0 ? 1.0 : 0.0;
+    return StreakPlace(mat4(vec4(right * (wide * shown), 0.0), vec4((along + up * wide) * shown, 0.0), vec4(forward * (wide * shown), 0.0), vec4(middle, 1.0)), seen);
 }
 
 mat4 ae3d_shaders_lit_skin_bone(float joint) {
@@ -503,7 +581,10 @@ void main() {
     if (draw.instanced != 0 && draw.points != 0) {
         vec4 point = instanceModel[0];
         model_matrix = mat4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, vec4(point.xyz, 1.0));
-        if (draw.billboard > 0) {
+        if (draw.billboard == 3) {
+            StreakPlace placed = ae3d_shaders_lit_streak_place(int(gl_InstanceIndex), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w);
+            model_matrix = placed.frame;
+        } else if (draw.billboard > 0) {
             vec3 to_eye = eye.position - point.xyz;
             vec3 up0 = vec3(0.0, 1.0, 0.0);
             vec3 forward = vec3(0.0);
