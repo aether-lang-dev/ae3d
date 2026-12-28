@@ -64,7 +64,10 @@ engine.run(e)
 world in a script's `start` counts its own steps in:
 `engine.loading_expect(e, 40)` before, then `engine.loading_step(e, "the
 trees")` as each begins, which also answers the window and draws the screen.
-`engine.loading(e)` is false from the first frame on.
+`engine.loading(e)` is false from the first frame on. A window closed
+meanwhile goes at once: the driver finishes the pipelines it is making, no
+other is begun, the scripts not started yet are not started, and `engine.run`
+returns.
 `AE3D_START_TIMES=1` prints where a start's time went. `tests/test_start.ae`,
 `tests/test_loading.ae`.
 
