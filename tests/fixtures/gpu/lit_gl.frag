@@ -242,6 +242,7 @@ uniform sampler2D colour_map;
 uniform sampler2D shadow_map;
 uniform sampler2D lamp_shadow_map;
 uniform sampler2D sky_irradiance;
+uniform sampler2D sky_light;
 uniform sampler2D surface_map;
 uniform sampler2DArray layer_maps;
 uniform sampler2D scene_depth;
@@ -249,7 +250,6 @@ uniform sampler2D normal_map;
 uniform sampler2D damage_mask;
 uniform sampler2DArray decal_maps;
 uniform sampler2D occlusion_map;
-uniform sampler2D sky_light;
 uniform sampler2D brdf_lut;
 uniform sampler2DArray reflection_maps;
 uniform sampler2D emissive_map;
@@ -721,6 +721,21 @@ float ae3d_shaders_lit_fog_height_share() {
         mean = (d0 - exp(0.0 - falloff * h1)) / rise;
     }
     return weather.fog_height.z + (1.0 - weather.fog_height.z) * mean;
+}
+
+vec3 ae3d_shaders_lit_sky_reflection(vec3 r, float rough) {
+    float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
+    return textureLod(sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level).rgb;
+}
+
+vec3 ae3d_shaders_lit_fog_light(vec3 toward) {
+    if (weather.fog_height.w <= 0.0) {
+        return weather.fog_radiance;
+    }
+    vec3 ahead = normalize(toward);
+    float height = max(ahead.y, 0.02);
+    float wide = 0.2 * min((height - 0.02) / 0.14, 1.0);
+    return mix(weather.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(vec3(ahead.x, height, ahead.z)), wide), weather.fog_height.w);
 }
 
 float ae3d_shaders_lit_height_at(int layered, vec4 w, vec2 uv, vec2 dx, vec2 dy) {
@@ -1618,11 +1633,6 @@ float ae3d_shaders_lit_screen_occlusion() {
     return sum.y > 0.0 ? sum.x / sum.y : 1.0;
 }
 
-vec3 ae3d_shaders_lit_sky_reflection(vec3 r, float rough) {
-    float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
-    return textureLod(sky_light, ae3d_shaders_lit_oct_uv(r, 256.0), level).rgb;
-}
-
 vec4 ae3d_shaders_lit_probes_reflection(vec3 r, float rough) {
     float level = clamp(rough, 0.0, 1.0) * (6.0 - 1.0);
     vec3 found = vec3(0.0);
@@ -1846,7 +1856,7 @@ void main() {
                 blade_reach = blade_reach * ae3d_shaders_lit_fog_height_share();
             }
             float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
-            blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
+            blade_colour = mix(blade_colour, ae3d_shaders_lit_fog_light(FragPos - eye.position), clamp(blade_haze, 0.0, 1.0));
         }
         float blade_film = eye.film != 0 ? 0.0 : 1.0;
         out_colour = vec4(blade_colour, blade_film);
@@ -2274,7 +2284,7 @@ void main() {
             fog_reach = distance_to_camera * ae3d_shaders_lit_fog_height_share();
         }
         float haze = smoothstep(weather.fog_start, weather.fog_end, fog_reach) * weather.fog_intensity;
-        colour = mix(colour4, weather.fog_radiance, clamp(haze, 0.0, 1.0));
+        colour = mix(colour4, ae3d_shaders_lit_fog_light(FragPos - eye.position), clamp(haze, 0.0, 1.0));
     }
     float final0 = own_alpha * material.alpha;
     float final1 = final0;
