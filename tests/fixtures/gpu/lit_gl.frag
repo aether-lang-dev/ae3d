@@ -54,6 +54,7 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
 };
 struct Draw {
     mat4 model;
@@ -1845,7 +1846,8 @@ void main() {
             float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
             blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
         }
-        out_colour = vec4(blade_colour, 1.0);
+        float blade_film = eye.film != 0 ? 0.0 : 1.0;
+        out_colour = vec4(blade_colour, blade_film);
         out_velocity = moved;
         return;
     }
@@ -2265,6 +2267,9 @@ void main() {
     float final_alpha = final1;
     if (material.blend != 0) {
         final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade();
+    } else if (eye.film != 0) {
+        float level = clamp(normalize(Normal).y, 0.0, 1.0);
+        final_alpha = (1.0 - material.porosity) * level * level;
     }
     out_colour = vec4(colour, final_alpha);
     out_velocity = moved;

@@ -3008,8 +3008,12 @@ water in: the albedo darkened toward a fifth, the roughness eased to 0.6
 of itself, no film and no mirror. Between, a share of each. Wet grass is
 then darker and matte beside a shining track (`tests/test_porosity.ae`).
 The scene file keeps `porosity`. The screen's reflection on the wet road
-(`engine.set_ssr`) still mirrors every pixel at the road's height; it
-following the surface's film is #1376's second part.
+(`engine.set_ssr`) follows it too (#1453): an opaque surface leaves in the
+frame's alpha how much of a film it would hold, one less its porosity,
+where it faces up, and that is how much of the reflection it takes. A
+verge or a gravel bed level with the road mirrors nothing, nor does the
+foot of a wall, and the pass skips their pixels. Smoke or glass drawn over
+a road leaves the road's (`tests/test_ssr.ae`).
 
 ### The camera
 

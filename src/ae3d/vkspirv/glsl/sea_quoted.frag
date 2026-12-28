@@ -34,6 +34,7 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
 };
 struct Water {
     float time;

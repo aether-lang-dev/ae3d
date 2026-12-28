@@ -118,8 +118,10 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
+    char ae_pad1[12];
 };
-static_assert(sizeof(Eye) == 272, "Eye: std140");
+static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
 static_assert(__builtin_offsetof(Eye, prev_view_projection) == 64, "Eye.prev_view_projection: std140");
 static_assert(__builtin_offsetof(Eye, inv_view_projection) == 128, "Eye.inv_view_projection: std140");
@@ -133,6 +135,7 @@ static_assert(__builtin_offsetof(Eye, history) == 256, "Eye.history: std140");
 static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
+static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
 struct Draw {
     float4x4 model;
@@ -512,11 +515,11 @@ struct CameraBlock {
     char ae_pad0[96];
     Reflections reflections;
 };
-static_assert(sizeof(CameraBlock) == 1216, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 1232, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
-static_assert(__builtin_offsetof(CameraBlock, cascades) == 272, "CameraBlock.cascades: std140");
-static_assert(__builtin_offsetof(CameraBlock, grid) == 592, "CameraBlock.grid: std140");
-static_assert(__builtin_offsetof(CameraBlock, reflections) == 816, "CameraBlock.reflections: std140");
+static_assert(__builtin_offsetof(CameraBlock, cascades) == 288, "CameraBlock.cascades: std140");
+static_assert(__builtin_offsetof(CameraBlock, grid) == 608, "CameraBlock.grid: std140");
+static_assert(__builtin_offsetof(CameraBlock, reflections) == 832, "CameraBlock.reflections: std140");
 
 struct WorldBlock {
     WorldState world;
@@ -2171,7 +2174,8 @@ fragment ae_lit_frag_out ae_lit_fragment(
             float blade_haze = smoothstep(weather.fog_start, weather.fog_end, blade_reach) * weather.fog_intensity;
             blade_colour = mix(blade_colour, weather.fog_radiance, clamp(blade_haze, 0.0, 1.0));
         }
-        ae_out.out_colour = float4(blade_colour, 1.0);
+        float blade_film = eye.film != 0 ? 0.0 : 1.0;
+        ae_out.out_colour = float4(blade_colour, blade_film);
         ae_out.out_velocity = float4(moved, 0.0, 0.0);
         return ae_out;
     }
@@ -2591,6 +2595,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
     float final_alpha = final1;
     if (material.blend != 0) {
         final_alpha = own_alpha * opacity * ParticleAlpha * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
+    } else if (eye.film != 0) {
+        float level_ = clamp(normalize(Normal).y, 0.0, 1.0);
+        final_alpha = (1.0 - material.porosity) * level_ * level_;
     }
     ae_out.out_colour = float4(colour, final_alpha);
     ae_out.out_velocity = float4(moved, 0.0, 0.0);

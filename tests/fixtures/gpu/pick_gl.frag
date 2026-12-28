@@ -91,6 +91,7 @@ struct Eye {
     int capture;
     float ray_reach;
     int ray_frame;
+    int film;
 };
 struct Draw {
     mat4 model;
