@@ -4326,6 +4326,10 @@ keeps of a camera:
 - the matrices its motion vectors are made from and the jitter's count;
 - its exposure (`backend_view_set_exposure`), which the window's adaptation
   does not follow.
+- the levels of detail its camera has things at and the changes under way,
+  for 16 views at a time (`core.lod_camera_take`). A view past them is drawn
+  at the right levels for its eye and changes them at once, with no fade,
+  until one of the others is freed;
 - its own placement of each grass field the device places (#1553), so its
   camera's blades are its own and the window's frame keeps the ones placed
   for the window's camera. Placed once a frame for whichever camera asked
