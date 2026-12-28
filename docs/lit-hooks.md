@@ -116,7 +116,10 @@ for a cutout, not the hook's.
 | `time` | the wind's clock | no |
 | `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | no |
 
-A section's cap (a cut model's inside) is not hooked.
+A section's cap (a cut model's inside) is not hooked. A soft particle that
+does not glow of itself (smoke, dust, spray) is lit as a cloud, which has no
+face: the `normal`, `rough` and `metal` its hook returns change nothing, and
+everything else it returns counts.
 
 A hook may call `@quotable` functions (its own, or the lit module's) and
 `ae3d.shaderlib`. Its loops are bounded by a constant, as a shader's are.
