@@ -113,7 +113,7 @@ for a cutout, not the hook's.
 | `occlusion` | how much of the sky the surface sees by its bakes, the mesh's times its material's map: 1 all of it | yes: what the sky's and the probes' light on it is scaled by, diffuse and reflected, and no light's (#1912). A road under a car that knows where the car is lowers it there, and keeps the sun beside it. Where the rays measure the sky (`engine.set_ray_occlusion`), the darker of the two counts |
 | `emissive` | a light of the surface's own, added after the lighting and before the fog (none as given) | yes |
 | `alpha` | the texture's alpha | yes: times the material's, as the texture's was |
-| `position` | where the pixel is | to the shadow hook alone, as `HookShadow.moved` |
+| `position` | where the pixel is | to the shadow hook alone, as `HookShadow.moved`: it does nothing unless a shadow hook reads it |
 | `uv` | its uv | no |
 | `colour` | its tint | no |
 | `eye` | the camera | no |
@@ -141,8 +141,9 @@ move the vertex.
 
 A section's cap (a cut model's inside) is not hooked. A soft particle that
 does not glow of itself (smoke, dust, spray) is lit as a cloud, which has no
-face: the `normal`, `rough` and `metal` its hook returns change nothing, and
-everything else it returns counts.
+face: the `normal`, `rough` and `metal` its surface hook returns change
+nothing, no shadow hook is asked where its shadow is, and the rest of what the
+surface hook returns counts.
 
 A hook may call `@quotable` functions (its own, or the lit module's) and
 `ae3d.shaderlib`. Its loops are bounded by a constant, as a shader's are.
