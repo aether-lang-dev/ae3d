@@ -230,7 +230,7 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_probes_still test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -1314,7 +1314,7 @@ if [ -z "${AE3D_SKIP_LEAKS:-}" ] && command -v leaks >/dev/null 2>&1 && in_tier 
     LEAK_BACKENDS=both
     [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
     leak_dir="$(mktemp -d)" || exit 1
-    export leak_dir RUN_LIMIT LEAK_BACKENDS
+    export leak_dir RUN_LIMIT LEAK_BACKENDS FRAMES
     export -f bounded
 fi
 # The suites' own C unoptimised: the one file a change to the engine makes
@@ -1338,6 +1338,10 @@ run_built_suite() {
     fi
     if ! have_display && grep -q "ae3d.engine" "$suite"; then
         skip "$name" "no display"
+        return
+    fi
+    if one_run "$suite"; then
+        scan_once "$name"
         return
     fi
     start_early_leak "$name"
@@ -2060,11 +2064,19 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     # Start the longest observed suites first. Otherwise a long suite
     # late in the alphabet can leave the other workers idle for minutes.
     # Keep the execution set and the reporting order independent of time.
+    # One whose only run is this one has no time yet: the few marked
+    # `// ci: optimised` are the long ones, a minute as good a guess as any.
+    for name in $owed_verdicts; do
+        if grep -qE '^// ci: ((engine|consumer)-)?optimised' "tests/$name.ae"; then
+            suite_times="${suite_times:-}"$'\n'"60 $name"
+        fi
+    done
     if ordered="$(printf '%s\n' "${suite_times:-}" | bash scripts/order_leaks.sh $leak_targets)" &&
        [ -n "$ordered" ]; then
         leak_targets="$ordered"
     fi
     run_leak_pool $leak_targets
+    judge_owed_runs
     . scripts/read_leak_report.sh
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
