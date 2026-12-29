@@ -164,7 +164,8 @@ struct Eye {
     float ray_reach;
     int ray_frame;
     int film;
-    char ae_pad1[12];
+    int wide_lights;
+    char ae_pad1[8];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -181,6 +182,7 @@ static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
+static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
 
 struct WorldState {
     WorldLight lights[16];

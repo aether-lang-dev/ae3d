@@ -10,7 +10,7 @@ leak_one() {   # leak_one <name>
     # Keep worker progress separate from the heap report we parse below.
     local started=$SECONDS rc=0 executable="${2:-./build/$1}"
     printf '        leaks start %s\n' "$1"
-    AE3D_BACKENDS="$LEAK_BACKENDS" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "$executable" >"$leak_dir/$1.out" 2>&1 || rc=$?
+    AE3D_BACKENDS="$LEAK_BACKENDS" AE3D_FRAMES="${FRAMES:-30}" MallocStackLogging=1 bounded "$RUN_LIMIT" leaks --atExit -- "$executable" >"$leak_dir/$1.out" 2>&1 || rc=$?
     printf '        leaks end %s in %d s (exit %d)\n' "$1" "$((SECONDS - started))" "$rc"
     return "$rc"
 }
@@ -84,16 +84,77 @@ start_early_leak() {
     early_leak_pid=$!
 }
 
-run_leak_pool() {
-    local remaining="" target
-    if [ -z "$early_leak_pid" ]; then
-        in_pool leak_one "$@"
+# One run for both verdicts. A headless Mac ran every suite by itself and
+# then again under leaks, the same checks twice: on run 52501763699 the
+# four legs spent 219 to 330 s on the first after their last build, one
+# suite at a time. leaks hands on what the suite prints, so a suite that
+# says all its checks passed and exits, which is when leaks writes its
+# report, has passed. Anything else is run by itself and judged as before
+# (judge_one_run). What is lost is a bad exit status after that line; the
+# Linux and Windows legs still read it.
+owed_verdicts=""
+one_run_passed=0
+one_run_again=0
+one_run() {   # one_run <source>: whether the run under leaks is its only one
+    [ "${AE3D_CI_ONE_RUN:-1}" = 1 ] || return 1
+    [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ -n "${leak_dir:-}" ] || return 1
+    case "$1" in
+        # Held to a clock, or leaving files another job reads.
+        */test_horde_scale.ae|*/test_engine_voice.ae|*/test_stream.ae|*_cost.ae|*_time.ae) return 1 ;;
+        */test_determinism.ae|*/test_net_anim.ae) return 1 ;;
+    esac
+    if grep -qE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]' "$1"; then return 1; fi
+    # OpenGL is run apart, reported and not gating.
+    if [ "${CI_GL:-}" = report ] && touches_gl "$1"; then return 1; fi
+    return 0
+}
+
+# Suite `name` built and ready: scanned now where the builds still run (this
+# shell is the one that runs suites then), by the early worker where it takes
+# it, and by the pool after.
+scan_once() {   # scan_once <name>
+    start_early_leak "$1"
+    if [ "$early_leak_name" != "$1" ] && [ -n "${build_pid:-}" ] && [ ! -s "$BUILD_DIR/pool-time" ]; then
+        leak_one "$1" || true
+        finished_early_leaks="$finished_early_leaks $1"
+        judge_one_run "$1"
         return
     fi
+    owed_verdicts="$owed_verdicts $1"
+}
+
+judge_one_run() {   # judge_one_run <name>
+    local printed=""
+    if [ -f "$leak_dir/$1.out" ]; then printed="$(cat "$leak_dir/$1.out")"; fi
+    if [[ "$printed" == *"all checks passed"* && "$printed" == *" total leaked bytes"* ]]; then
+        one_run_passed=$((one_run_passed + 1))
+        pass "$1"
+        suite_notes "$printed"
+        return
+    fi
+    one_run_again=$((one_run_again + 1))
+    run_suite "$1" both
+    suite_notes "$output"
+}
+
+judge_owed_runs() {
+    local name
+    for name in $owed_verdicts; do judge_one_run "$name"; done
+    owed_verdicts=""
+    [ $((one_run_passed + one_run_again)) -gt 0 ] || return 0
+    printf '        %d suites judged by their one run under leaks, %d run again by themselves\n' "$one_run_passed" "$one_run_again"
+}
+
+run_leak_pool() {
+    local remaining="" target
     for target in "$@"; do
         case " $finished_early_leaks $early_leak_name " in *" $target "*) continue ;; esac
         remaining="$remaining $target"
     done
+    if [ -z "$early_leak_pid" ]; then
+        if [ -n "$remaining" ]; then in_pool leak_one $remaining; fi
+        return
+    fi
     if kill -0 "$early_leak_pid" 2>/dev/null; then
         # Queue the active sweep first. Once it exits, xargs assigns its
         # slot the next pending test instead of losing a worker for the
