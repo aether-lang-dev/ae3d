@@ -472,6 +472,8 @@ describe, with four things of its own:
   its shorter side, in up to four places along the longer one, as an
   anisotropic filter reads a floor.
 
+![One row of pines 400 m off and six: the trees, their pictures as they were, thin and pale, and as they are](images/impostor-copse.jpg)
+
 **The change** is made by the copies' distance levels
 ([below](#distance-levels-for-an-instanced-models-still-copies)):
 `impostor.stand_in` gives the first part the stand-in and hides the others
