@@ -18,6 +18,9 @@
 // spot over the box at full strength, settles with the box at the key, the
 // exposure well over the one the average gave the white frame; and the
 // meter does not carry one engine's frame into the next.
+//
+// Compensation (#2079): a stop asked for doubles the exposure whatever the
+// frame holds, by numbers under a covered sky and drawn under a pale wall.
 
 import ae3d.core
 import ae3d.engine
@@ -27,6 +30,7 @@ import ae3d.platform
 extern exit(code: int)
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
+extern exp2(x: float) -> float
 
 var g_checks = 0
 var g_failures = 0
@@ -114,16 +118,81 @@ test_controller() {
     dn = settle(a, 0.12 * 4.0, 0.0, 15)
     check("it darkens faster than it brightens (${up} up, ${dn} down)", (1.0 / dn) > up)
 
-    // Two stops of compensation: drawn four times as bright at once, a
-    // frame at the key moved by them holds there, and the range moves too.
+    // Two stops of compensation: drawn four times as bright at once, the
+    // meter holds a frame it reads at the key, and the range is the meter's.
     exposure.adaptation_set_compensation(a, 2.0)
     exposure.adaptation_reset(a)
     check("compensated two stops, it draws at four (${exposure.adaptation_exposure(a)})", exposure.adaptation_exposure(a) > 3.999 && exposure.adaptation_exposure(a) < 4.001)
-    held_key = settle(a, 0.12 * 4.0, 0.0, 120)
-    check("a frame at the compensated key holds (${held_key})", held_key > 3.99 && held_key < 4.01)
+    check("and its meter reads at one (${exposure.adaptation_metered(a)})", exposure.adaptation_metered(a) == 1.0)
+    held_key = settle(a, 0.12, 0.0, 120)
+    check("a frame metered at the key holds (${held_key})", held_key > 3.99 && held_key < 4.01)
     lifted = settle(a, 0.0, 0.0, 600)
     check("its most is two stops higher (${lifted})", lifted > 11.3 && lifted <= 11.3138)
     exposure.adaptation_free(a)
+}
+
+// The light of the brightest and the dimmest of the sky below.
+const SKY_MOST = 0.85
+const SKY_LEAST = 0.425
+
+// The exposure 20 seconds under a sky settle at, `stops` of compensation asked
+// for: `rows` of the frame's 16 are a sky whose light spreads evenly over a
+// stop, the rest ground of a twentieth of it, metered through the tone curve.
+under_sky(rows: int, stops: float) -> float {
+    a = exposure.adaptation_new()
+    exposure.adaptation_set_compensation(a, stops)
+    lumas = calloc(256, 8)
+    l = lumas as float[]
+    out = calloc(2, 8)
+    o = out as float[]
+    e = exposure.adaptation_exposure(a)
+    frame = 0
+    while frame < 1200 {
+        metered = exposure.adaptation_metered(a)
+        i = 0
+        while i < 256 {
+            light = 0.03
+            if i / 16 < rows { light = SKY_LEAST + (SKY_MOST - SKY_LEAST) * i / (rows * 16.0) }
+            l[i] = core.aces_of(light * metered)
+            i = i + 1
+        }
+        exposure.meter_measure(lumas, 16, 16, exposure.METER_AVERAGE, 0.5, 0.5, 0.25, 0.8, out)
+        e = exposure.adaptation_step(a, o[0], o[1], 1.0 / 60.0)
+        frame = frame + 1
+    }
+    free(out)
+    free(lumas)
+    exposure.adaptation_free(a)
+    return e
+}
+
+// Compensation is what a camera's is (#2079): so many stops over what the
+// meter settles at, whatever is in the frame. Under a covered sky the budget
+// of white holds the meter down, and swallowed every stop a scene asked for.
+test_compensation() {
+    rows = 0
+    while rows <= 4 {
+        plain = under_sky(rows, 0.0)
+        worst = 0.0
+        k = 1
+        while k <= 4 {
+            given = under_sky(rows, k * 0.6) / plain
+            wanted = exp2(k * 0.6)
+            off = given / wanted - 1.0
+            if off < 0.0 { off = 0.0 - off }
+            if off > worst { worst = off }
+            k = k + 1
+        }
+        check("under a sky over ${rows} of 16 rows, 0.6 to 2.4 stops asked for are given (off by ${worst} at the most)", worst < 0.001)
+        rows = rows + 4
+    }
+    plain = under_sky(4, 0.0)
+    more = under_sky(4, 1.0)
+    bright = core.aces_of(SKY_MOST * more)
+    dim = core.aces_of(SKY_LEAST * more)
+    check("the sky does hold the meter down (${plain} against ${under_sky(0, 0.0)} without it)", plain < under_sky(0, 0.0) * 0.8)
+    check("a stop more doubles the ground's light (${more / plain}), and the curve holds the sky's (${dim} to ${bright} of white)",
+          more / plain > 1.999 && more / plain < 2.001 && bright < 0.97 && bright > dim * 1.1)
 }
 
 // A 64 by 36 frame as shown: a near-white floor (0.9) round a dark car
@@ -232,6 +301,7 @@ watch(state: ptr, e: *Engine, delta: float) {
         g_mean = e.eye_measure[0]
     }
     if engine.frame_count(e) == 1 { g_first_white = e.eye_measure[1] }
+    if e.eye_measure[1] > g_most_white { g_most_white = e.eye_measure[1] }
 }
 
 test_engine(api: int, name: string, spot: bool) {
@@ -283,18 +353,87 @@ test_engine(api: int, name: string, spot: bool) {
     release_ground()
 }
 
+var g_wall: ptr = null
+var g_most_white = 0.0          // the most near white the meter read in the run
+
+// Dark ground under a wall as white as a covered sky over the view's upper
+// part, the sun at the camera's back.
+place_sky(state: ptr, e: *Engine) {
+    ground = loader.plane(4, 400.0)
+    core.model_set_position(ground, 0.0 - 200.0, 0.0, 0.0 - 200.0)
+    core.model_matte(ground, 0.05, 0.05, 0.05)
+    engine.add_model(e, ground)
+    g_ground = ground as ptr
+    wall = loader.cube(1.0)
+    core.model_set_scale(wall, 400.0, 200.0, 1.0)
+    core.model_set_position(wall, 0.0, 100.0, 0.0 - 60.0)
+    core.model_matte(wall, 0.9, 0.9, 0.9)
+    engine.add_model(e, wall)
+    g_wall = wall as ptr
+    cam = engine.camera(e)
+    core.camera_set_position(cam, core.vec3(0.0, 4.0, 20.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0 - 10.0))
+}
+
+// The exposure that view is drawn at after 70 frames with `stops` of
+// compensation; 0 where there is no window.
+sky_exposure(api: int, stops: float) -> float {
+    e = engine.new_with(api)
+    engine.set_size(e, 320, 180)
+    engine.set_title(e, "ae3d exposure test")
+    engine.set_frame_limit(e, 72)
+    engine.set_camera_input(e, false)
+    engine.set_vsync(e, 0)
+    e.tick = 1.0 / 60.0
+    light = core.light_sun(core.vec3(0.1, 0.5, 1.0))
+    light.intensity = 6.0
+    engine.set_light(e, light)
+    engine.set_eye_adaptation(e, true)
+    engine.set_exposure(e, stops)
+    program = engine.behaviour_new("exposure test", null)
+    program.start = place_sky
+    program.late_update = watch
+    engine.add_behaviour(e, program)
+    g_exposure = 0.0
+    g_most_white = 0.0
+    if !engine.run(e) { g_exposure = 0.0 }
+    core.light_free(light)
+    engine.free(e)
+    release_ground()
+    if g_wall != null { core.model_free(g_wall as *Model) }
+    g_wall = null
+    return g_exposure
+}
+
+// The compensation on the renderer's own meter (#2079): twice the exposure for
+// a stop, with a wall in view that holds the meter down by its white.
+test_drawn_compensation(api: int, name: string) {
+    plain = sky_exposure(api, 0.0)
+    if plain <= 0.0 {
+        println("  ${name}: SKIP no window")
+        return
+    }
+    check("${name}: a pale wall over dark ground holds the exposure down (${plain}, ${g_most_white} of the frame near white at the most)",
+          plain < 0.95 && g_most_white > 0.1)
+    more = sky_exposure(api, 1.0)
+    check("${name}: a stop of compensation doubles it all the same (${more / plain})", more / plain > 1.98 && more / plain < 2.02)
+}
+
 main() {
     println("exposure: the controller and the engine")
     test_controller()
+    test_compensation()
     test_meter()
     if platform.backend_on(platform.API_GL) {
         test_engine(platform.API_GL, "opengl", false)
         // The next GL context has the same dimensions but fresh object names.
         test_engine(platform.API_GL, "opengl reopened", false)
+        test_drawn_compensation(platform.API_GL, "opengl")
     }
     if platform.backend_on(platform.API_VULKAN) {
         test_engine(platform.API_VULKAN, "vulkan", false)
         test_engine(platform.API_VULKAN, "vulkan spot", true)
+        test_drawn_compensation(platform.API_VULKAN, "vulkan")
     }
     if g_failures == 0 {
         println("exposure: all checks passed (${g_checks})")

@@ -42,6 +42,8 @@ exports (
     instances, counter, limit, statics, reserved, claim,
     stream_prepare, stream_find, stream_forget, stream_add,
     pose_create, pose_destroy, pose_frames, pose_addresses, pose_vertices, pose_indices, pose_ready, pose_bytes,
+    built_afresh, age_after, rebuild_turn, memory_barrier,
+    Refit, refit_new, refit_shaped, refit_blas, refit_scratch, refit_forget, refit_mark, refits_record, mesh_builds, mesh_refits,
     MAX_SKINNED, skin_pose, skin_end, skin_posed, skin_posed_buffer, skin_structure, skin_vertices, skin_indices, skin_forget, skins_held, set_skin_budget, skin_budget, skinned
 )
 
@@ -348,19 +350,7 @@ blas_build_with(vertices: @keep ptr, indices: @keep ptr, vertex_count: int, inde
     if !g_query || triangles == 0 { return out }
     d = vkdevice.device()
 
-    geometry = calloc(1, sizeof(VkAccelerationStructureGeometryKHR)) as *VkAccelerationStructureGeometryKHR
-    geometry.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
-    geometry.geometryType = vk.GEOMETRY_TYPE_TRIANGLES_KHR
-    geometry.flags = vk.GEOMETRY_OPAQUE_BIT_KHR
-    geometry.geometry.triangles.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
-    geometry.geometry.triangles.vertexFormat = vk.FORMAT_R32G32B32_SFLOAT
-    geometry.geometry.triangles.vertexData.deviceAddress = address_of(vertices)
-    geometry.geometry.triangles.vertexStride = stride
-    top = vertex_count - 1
-    if top < 0 { top = 0 }
-    geometry.geometry.triangles.maxVertex = top
-    geometry.geometry.triangles.indexType = vk.INDEX_TYPE_UINT32
-    geometry.geometry.triangles.indexData.deviceAddress = address_of(indices)
+    geometry = triangles_at(address_of(vertices), address_of(indices), vertex_count, stride)
 
     info = calloc(1, sizeof(VkAccelerationStructureBuildGeometryInfoKHR)) as *VkAccelerationStructureBuildGeometryInfoKHR
     info.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
@@ -368,7 +358,7 @@ blas_build_with(vertices: @keep ptr, indices: @keep ptr, vertex_count: int, inde
     info.flags = flags
     info.mode = vk.BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
     info.geometryCount = 1
-    info.pGeometries = geometry as ptr
+    info.pGeometries = geometry
 
     sizes = calloc(1, sizeof(VkAccelerationStructureBuildSizesInfoKHR)) as *VkAccelerationStructureBuildSizesInfoKHR
     sizes.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
@@ -385,7 +375,7 @@ blas_build_with(vertices: @keep ptr, indices: @keep ptr, vertex_count: int, inde
         blas_free(made)
         vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: scratch.buffer, memory: scratch.memory })
         free(info as ptr)
-        free(geometry as ptr)
+        free(geometry)
         return out
     }
     info.dstAccelerationStructure = made.handle
@@ -417,14 +407,39 @@ blas_build_with(vertices: @keep ptr, indices: @keep ptr, vertex_count: int, inde
     free(ranges)
     free(range as ptr)
     free(info as ptr)
-    free(geometry as ptr)
+    free(geometry)
+    made.address = structure_address(made.handle)
+    return made
+}
 
+// A structure of triangles as a build takes it, in device memory: the
+// vertices `stride` bytes apart, the position first, three uint32s of the
+// indices a triangle. The caller frees it.
+triangles_at(vertices: long, indices: long, vertex_count: int, stride: int) -> ptr {
+    geometry = calloc(1, sizeof(VkAccelerationStructureGeometryKHR)) as *VkAccelerationStructureGeometryKHR
+    geometry.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
+    geometry.geometryType = vk.GEOMETRY_TYPE_TRIANGLES_KHR
+    geometry.flags = vk.GEOMETRY_OPAQUE_BIT_KHR
+    geometry.geometry.triangles.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
+    geometry.geometry.triangles.vertexFormat = vk.FORMAT_R32G32B32_SFLOAT
+    geometry.geometry.triangles.vertexData.deviceAddress = vertices
+    geometry.geometry.triangles.vertexStride = stride
+    top = vertex_count - 1
+    if top < 0 { top = 0 }
+    geometry.geometry.triangles.maxVertex = top
+    geometry.geometry.triangles.indexType = vk.INDEX_TYPE_UINT32
+    geometry.geometry.triangles.indexData.deviceAddress = indices
+    return geometry as ptr
+}
+
+// What an instance names a structure by.
+structure_address(handle: @keep ptr) -> long {
     where = calloc(1, sizeof(VkAccelerationStructureDeviceAddressInfoKHR)) as *VkAccelerationStructureDeviceAddressInfoKHR
     where.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR
-    where.accelerationStructure = made.handle
-    made.address = vk.vkGetAccelerationStructureDeviceAddressKHR(d, where as ptr) as long
+    where.accelerationStructure = handle
+    address = vk.vkGetAccelerationStructureDeviceAddressKHR(vkdevice.device(), where as ptr) as long
     free(where as ptr)
-    return made
+    return address
 }
 
 // A structure gone, with its storage. Nothing for nulls.
@@ -1477,6 +1492,237 @@ const SKIN_SLOTS = MAX_SKINNED * FRAMES
 // frame at a time, so a figure's structure is built afresh every REBUILD
 // frames, the figures taking their turns on different frames.
 const REBUILD = 16
+
+// Whether a structure is built from nothing at its next change, and its age
+// after it: `built` before or not, `age` changes refitted since. The age one
+// is made with (rebuild_turn) stands through its first build: put to 0 by
+// it, the structures made in one frame came round to their next build in one
+// frame too, all of a street's figures every seventeenth.
+built_afresh(built: bool, age: int) -> bool { return !built || age >= REBUILD }
+age_after(built: bool, age: int) -> int {
+    if !built { return age }
+    if age >= REBUILD { return 0 }
+    return age + 1
+}
+// The age the next structure is made with: each its own turn, REBUILD of them.
+var g_turns = 0
+rebuild_turn() -> int {
+    g_turns = g_turns + 1
+    return (g_turns - 1) % REBUILD
+}
+
+// A structure that is refitted: itself, and the scratch its builds and its
+// refits use, kept with it.
+struct RefitRoom {
+    blas: ptr
+    blas_buffer: ptr
+    blas_memory: ptr
+    blas_address: long
+    scratch: ptr
+    scratch_memory: ptr
+    scratch_address: long
+}
+
+// Fast to trace, since every lit pixel near one traces it, and built to be
+// updated: only one built so may be the source of an update
+// (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03667).
+refit_flags() -> int {
+    return vk.BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | vk.BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+}
+
+// The room for a refitted structure of `triangles` of `geometry`
+// (triangles_at's, freed here): nothing is built. The scratch is the larger
+// of what a build and an update take. The caller's to free, what it names
+// with it; null when it could not be made.
+refit_room(geometry: @keep ptr, triangles: int) -> *RefitRoom {
+    info = calloc(1, sizeof(VkAccelerationStructureBuildGeometryInfoKHR))
+    refit_info(info, geometry, null, 0 as long, true)
+    sizes = calloc(1, sizeof(VkAccelerationStructureBuildSizesInfoKHR)) as *VkAccelerationStructureBuildSizesInfoKHR
+    sizes.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
+    count = calloc(1, 4)
+    (count as uint32[])[0..1][0] = triangles
+    vk.vkGetAccelerationStructureBuildSizesKHR(vkdevice.device(), vk.ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info, count, sizes as ptr)
+    free(count)
+    structure_size = sizes.accelerationStructureSize as long
+    scratch_size = sizes.buildScratchSize as long
+    if (sizes.updateScratchSize as long) > scratch_size { scratch_size = sizes.updateScratchSize as long }
+    free(sizes as ptr)
+    free(info)
+    free(geometry)
+    made = make_structure(structure_size, vk.ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+    if made.handle == null { return null }
+    scratch = scratch_for(scratch_size)
+    if scratch.buffer == null {
+        blas_free(made)
+        return null
+    }
+    out = calloc(1, sizeof(RefitRoom)) as *RefitRoom
+    out.blas = made.handle
+    out.blas_buffer = made.buffer
+    out.blas_memory = made.memory
+    out.blas_address = structure_address(made.handle)
+    out.scratch = scratch.buffer
+    out.scratch_memory = scratch.memory
+    out.scratch_address = scratch.address
+    return out
+}
+
+// The build `at` (a VkAccelerationStructureBuildGeometryInfoKHR, zeroed)
+// written for the refitted structure `blas` of `geometry`: from nothing
+// (`afresh`), or an update of itself in place, which its source and its
+// destination may be the same structure for (pInfos-03668).
+refit_info(at: ptr, geometry: @keep ptr, blas: @keep ptr, scratch: long, afresh: bool) {
+    info = at as *VkAccelerationStructureBuildGeometryInfoKHR
+    info.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
+    info.type = vk.ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+    info.flags = refit_flags()
+    info.geometryCount = 1
+    info.pGeometries = geometry
+    info.dstAccelerationStructure = blas
+    info.scratchData.deviceAddress = scratch
+    info.mode = vk.BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+    if !afresh {
+        info.mode = vk.BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+        info.srcAccelerationStructure = blas
+    }
+}
+
+// --- meshes whose vertices the program writes (#2018) -------------------------------------------------------------
+
+// The structure of a mesh whose vertices the program writes (ae3d.vkmesh):
+// the buffers it is built from, which stay the same ones, and its room.
+//
+// The Vulkan specification's "Acceleration Structure Update Rules" let an
+// update change where vertices are and nothing else of a structure of
+// triangles: not their number, the indices, the formats or the flags
+// (pInfos-03758 to 03769), and no triangle may turn from inactive (a
+// position's x is not a number) to active or back (pInfos-03663, 03664).
+// Each of those is a build from nothing: other triangles are refit_shaped's
+// to say, and `hollow` is the last. The structure and its scratch serve every
+// build of no more vertices and triangles than they were made for, which is
+// what vkGetAccelerationStructureBuildSizesKHR promises of its sizes, so a
+// mesh made anew keeps them (#2021).
+struct Refit {
+    vertices: long
+    indices: long
+    vertex_count: int
+    triangles: int
+    stride: int
+    room: ptr                        // *RefitRoom
+    built: bool
+    age: int                         // updates since it was built (built_afresh)
+    hollow: bool                     // it has inactive triangles, or had before its last change
+    pending: bool                    // its vertices are written and it is not yet
+}
+
+// Room for the structure of a mesh of up to `vertex_count` and `index_count`
+// in `vertices` and `indices`, nothing built yet: null for one without a
+// triangle, where the device does not trace, or when there is no memory for
+// it.
+refit_new(vertices: @keep ptr, indices: @keep ptr, vertex_count: int, index_count: int, stride: int) -> *Refit {
+    if !g_query || index_count < 3 { return null }
+    k = calloc(1, sizeof(Refit)) as *Refit
+    if k == null { return null }
+    k.vertices = address_of(vertices)
+    k.indices = address_of(indices)
+    k.vertex_count = vertex_count
+    k.triangles = index_count / 3
+    k.stride = stride
+    k.room = refit_room(triangles_at(k.vertices, k.indices, vertex_count, stride), k.triangles) as ptr
+    if k.room == null {
+        free(k as ptr)
+        return null
+    }
+    k.age = rebuild_turn()
+    return k
+}
+
+// The mesh has other triangles from now on, within the room: no update leads
+// from the ones it was built of.
+refit_shaped(k: *Refit, vertex_count: int, index_count: int) {
+    k.vertex_count = vertex_count
+    k.triangles = index_count / 3
+    k.built = false
+}
+
+// Its structure, the caller's to let go of with the mesh's, and its scratch.
+refit_blas(k: *Refit) -> Blas {
+    room = k.room as *RefitRoom
+    return Blas { handle: room.blas, buffer: room.blas_buffer, memory: room.blas_memory, address: room.blas_address }
+}
+refit_scratch(k: *Refit) -> vkhost.DeviceBuffer {
+    room = k.room as *RefitRoom
+    return vkhost.DeviceBuffer { buffer: room.scratch, memory: room.scratch_memory }
+}
+
+// Its record gone, what it names let go of by the caller.
+refit_forget(k: *Refit) {
+    if k == null { return }
+    free(k.room)
+    free(k as ptr)
+}
+
+// Its mesh's vertices are written, and some of them no numbers (`hollow`).
+// False when it is pending already: it is in the caller's list.
+refit_mark(k: *Refit, hollow: bool) -> bool {
+    // One that was hollow and is not has triangles turned active.
+    if k.hollow || hollow { k.built = false }
+    k.hollow = hollow
+    if k.pending { return false }
+    k.pending = true
+    return true
+}
+
+// Built from nothing and updated so far, over every mesh: a test's counts.
+var g_mesh_builds = 0
+var g_mesh_refits = 0
+mesh_builds() -> int { return g_mesh_builds }
+mesh_refits() -> int { return g_mesh_refits }
+
+// Every one of `list` (n *Refit) that is pending, built or updated from the
+// vertices written into its buffer, into `commands`, the upload batch's,
+// after the copies: in one call. The batch ends in a barrier over
+// everything, so the frame's structure is built after them.
+refits_record(refits: ptr, n: int, commands: ptr) {
+    if !g_query || commands == null || n <= 0 { return }
+    memory_barrier(commands, vk.ACCESS_TRANSFER_WRITE_BIT,
+                   vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                   vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR)
+    infos = calloc(n, sizeof(VkAccelerationStructureBuildGeometryInfoKHR))
+    geometry_cells = calloc(n, 8)
+    ranges = calloc(n, sizeof(VkAccelerationStructureBuildRangeInfoKHR))
+    range_cells = calloc(n, 8)
+    geometries = (geometry_cells as ptr[])[0..n]
+    range_list = (range_cells as ptr[])[0..n]
+    all = (refits as ptr[])[0..n]
+    i = 0
+    while i < n {
+        k = all[i] as *Refit
+        room = k.room as *RefitRoom
+        geometries[i] = triangles_at(k.vertices, k.indices, k.vertex_count, k.stride)
+        afresh = built_afresh(k.built, k.age)
+        refit_info(infos + i * sizeof(VkAccelerationStructureBuildGeometryInfoKHR), geometries[i], room.blas, room.scratch_address, afresh)
+        if afresh { g_mesh_builds = g_mesh_builds + 1 } else { g_mesh_refits = g_mesh_refits + 1 }
+        k.age = age_after(k.built, k.age)
+        k.built = true
+        k.pending = false
+        range = (ranges + i * sizeof(VkAccelerationStructureBuildRangeInfoKHR)) as *VkAccelerationStructureBuildRangeInfoKHR
+        range.primitiveCount = k.triangles
+        range_list[i] = range as ptr
+        i = i + 1
+    }
+    vk.vkCmdBuildAccelerationStructuresKHR(commands, n, infos, range_cells)
+    i = 0
+    while i < n {
+        free(geometries[i])
+        i = i + 1
+    }
+    free(geometry_cells)
+    free(infos)
+    free(ranges)
+    free(range_cells)
+}
+
 const SKIN_GROUP = 64
 // The mesh of a structure let go of; a model's key is 1 or more.
 const NOBODY = 0 - 1
@@ -1526,7 +1772,6 @@ var g_skin_budget = 32
 var g_serial = 0 as long                   // frames begun: what was posed in which
 var g_skin_started = false         // this frame's first skinning recorded
 var g_skinned_now = 0              // figures posed into this frame's structure
-var g_skin_ids = 0                 // sets made, for their turns at a rebuild
 
 skin_at(index: int) -> *SkinSet { return (g_skins + index * sizeof(SkinSet)) as *SkinSet }
 
@@ -1695,26 +1940,7 @@ skin_find(mesh: int) -> int {
 // The geometry a figure's structure is built from: its posed positions,
 // three floats a vertex, and the mesh's own indices. The caller frees it.
 skin_geometry(k: *SkinSet) -> ptr {
-    geometry = calloc(1, sizeof(VkAccelerationStructureGeometryKHR)) as *VkAccelerationStructureGeometryKHR
-    geometry.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR
-    geometry.geometryType = vk.GEOMETRY_TYPE_TRIANGLES_KHR
-    geometry.flags = vk.GEOMETRY_OPAQUE_BIT_KHR
-    geometry.geometry.triangles.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR
-    geometry.geometry.triangles.vertexFormat = vk.FORMAT_R32G32B32_SFLOAT
-    geometry.geometry.triangles.vertexData.deviceAddress = k.posed_address
-    geometry.geometry.triangles.vertexStride = 12
-    top = k.vertex_count - 1
-    if top < 0 { top = 0 }
-    geometry.geometry.triangles.maxVertex = top
-    geometry.geometry.triangles.indexType = vk.INDEX_TYPE_UINT32
-    geometry.geometry.triangles.indexData.deviceAddress = address_of(k.indices)
-    return geometry as ptr
-}
-
-// Refitted every frame, and so built to be; fast to trace, since it is
-// traced by every lit pixel near it.
-skin_flags() -> int {
-    return vk.BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | vk.BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+    return triangles_at(k.posed_address, address_of(k.indices), k.vertex_count, 12)
 }
 
 // A figure's structure for mesh `mesh`: its posed buffer, the structure
@@ -1758,8 +1984,7 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
     k.palette_mapped = calloc(FRAMES, 8)
     k.sets = calloc(FRAMES, 8)
     // Its turn at a rebuild, so the figures do not all rebuild on one frame.
-    k.age = g_skin_ids % REBUILD
-    g_skin_ids = g_skin_ids + 1
+    k.age = rebuild_turn()
 
     // The renderer can read back the positions used to build the structure.
     posed = vkhost.device_buffer(vertex_count * 12, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | input_usage() | vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
@@ -1771,43 +1996,19 @@ skin_make(mesh: int, vertices: @keep ptr, skin: @keep ptr, indices: @keep ptr, v
     }
     k.posed_address = address_of(posed.buffer)
 
-    geometry = skin_geometry(k)
-    info = calloc(1, sizeof(VkAccelerationStructureBuildGeometryInfoKHR)) as *VkAccelerationStructureBuildGeometryInfoKHR
-    info.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
-    info.type = vk.ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
-    info.flags = skin_flags()
-    info.mode = vk.BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
-    info.geometryCount = 1
-    info.pGeometries = geometry
-    sizes = calloc(1, sizeof(VkAccelerationStructureBuildSizesInfoKHR)) as *VkAccelerationStructureBuildSizesInfoKHR
-    sizes.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
-    count = calloc(1, 4)
-    (count as uint32[])[0..1][0] = index_count / 3
-    vk.vkGetAccelerationStructureBuildSizesKHR(d, vk.ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info as ptr, count, sizes as ptr)
-    free(count)
-    structure_size = sizes.accelerationStructureSize as long
-    scratch_size = sizes.buildScratchSize as long
-    if (sizes.updateScratchSize as long) > scratch_size { scratch_size = sizes.updateScratchSize as long }
-    free(sizes as ptr)
-    free(info as ptr)
-    free(geometry)
-    made = make_structure(structure_size, vk.ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-    k.blas = made.handle
-    k.blas_buffer = made.buffer
-    k.blas_memory = made.memory
-    scratch = scratch_for(scratch_size)
-    k.scratch = scratch.buffer
-    k.scratch_memory = scratch.memory
-    k.scratch_address = scratch.address
-    if made.handle == null || scratch.buffer == null {
+    made = refit_room(skin_geometry(k), index_count / 3)
+    if made == null {
         skin_free(slot)
         return 0 - 1
     }
-    where = calloc(1, sizeof(VkAccelerationStructureDeviceAddressInfoKHR)) as *VkAccelerationStructureDeviceAddressInfoKHR
-    where.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR
-    where.accelerationStructure = made.handle
-    k.blas_address = vk.vkGetAccelerationStructureDeviceAddressKHR(d, where as ptr) as long
-    free(where as ptr)
+    k.blas = made.blas
+    k.blas_buffer = made.blas_buffer
+    k.blas_memory = made.blas_memory
+    k.blas_address = made.blas_address
+    k.scratch = made.scratch
+    k.scratch_memory = made.scratch_memory
+    k.scratch_address = made.scratch_address
+    free(made as ptr)
 
     layouts = calloc(FRAMES, 8)
     layout_list = (layouts as ptr[])[0..FRAMES]
@@ -2117,23 +2318,10 @@ skin_end() {
         if k.in_use && k.pending {
             geometry = skin_geometry(k)
             geometry_list[at] = geometry
-            info = (infos + at * sizeof(VkAccelerationStructureBuildGeometryInfoKHR)) as *VkAccelerationStructureBuildGeometryInfoKHR
-            info.sType = vk.STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
-            info.type = vk.ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
-            info.flags = skin_flags()
-            info.geometryCount = 1
-            info.pGeometries = geometry
-            info.dstAccelerationStructure = k.blas
-            info.scratchData.deviceAddress = k.scratch_address
-            if !k.built || k.age >= REBUILD {
-                info.mode = vk.BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
-                k.age = 0
-                k.built = true
-            } else {
-                info.mode = vk.BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
-                info.srcAccelerationStructure = k.blas
-                k.age = k.age + 1
-            }
+            refit_info(infos + at * sizeof(VkAccelerationStructureBuildGeometryInfoKHR), geometry, k.blas, k.scratch_address,
+                       built_afresh(k.built, k.age))
+            k.age = age_after(k.built, k.age)
+            k.built = true
             range = (ranges + at * sizeof(VkAccelerationStructureBuildRangeInfoKHR)) as *VkAccelerationStructureBuildRangeInfoKHR
             range.primitiveCount = k.index_count / 3
             range_list[at] = range as ptr
