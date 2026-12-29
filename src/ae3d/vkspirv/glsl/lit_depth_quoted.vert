@@ -33,7 +33,11 @@ struct Draw {
     vec4 sway;
     int meadow;
     float streak_rest;
+    int last_places;
     vec4 streak;
+    vec4 drift_low;
+    vec4 drift_size;
+    vec4 drift_way;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;
@@ -237,6 +241,28 @@ float ae3d_shaders_lit_clip_limb_of(vec4 joints, vec4 weights) {
         return 1.0;
     }
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w);
+}
+
+vec4 ae3d_shaders_lit_drift_place(vec4 point) {
+    if (draw.drift_size.x <= 0.0) {
+        return point;
+    }
+    float down = point.y + draw.drift_way.y;
+    uint h = uint(int((point.x * 16777216.0))) * uint(-1640531535) + uint(int((floor(down) + draw.drift_way.w))) * uint(-2048144777);
+    h = (h ^ h >> 15u) * uint(-2048144777);
+    h = (h ^ h >> 13u) * uint(-1028477379);
+    h = h ^ h >> 16u;
+    float a = float((h >> 16u)) / 65536.0;
+    float b = float((h * uint(65536) >> 16u)) / 65536.0;
+    float sx = 0.0;
+    float sz = 0.0;
+    if (draw.drift_low.w > 0.0) {
+        float phase = 6.283185307 * fract(a + b);
+        sx = draw.drift_low.w / 1.7 * sin(1.7 * draw.drift_size.w + phase) / draw.drift_size.x;
+        sz = 0.0 - draw.drift_low.w / 1.3 * cos(1.3 * draw.drift_size.w + 1.31 * phase) / draw.drift_size.z;
+    }
+    vec3 share = vec3(fract(point.x + draw.drift_way.x + a + sx), fract(down), fract(point.z + draw.drift_way.z + b + sz));
+    return vec4(draw.drift_low.xyz + share * draw.drift_size.xyz, point.w);
 }
 
 vec2 ae3d_shaders_lit_dry_kept(vec3 a, vec3 b) {
@@ -579,7 +605,7 @@ void main() {
     mat4 model_matrix0 = draw.instanced != 0 ? (draw.model * instanceModel) : draw.model;
     mat4 model_matrix = model_matrix0;
     if (draw.instanced != 0 && draw.points != 0) {
-        vec4 point = instanceModel[0];
+        vec4 point = ae3d_shaders_lit_drift_place(instanceModel[0]);
         model_matrix = mat4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, vec4(point.xyz, 1.0));
         if (draw.billboard == 3) {
             StreakPlace placed = ae3d_shaders_lit_streak_place(int(gl_InstanceIndex), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w);

@@ -517,6 +517,11 @@ float ae3d_shaders_sea_sea_caustics() {
     return combined * water.caustics_intensity * attenuation;
 }
 
+layout(constant_id = 0) const bool ae_part = false;
+bool ae3d_shaders_lit_guides_wanted() {
+    return ae_part;
+}
+
 float ae3d_shaders_lit_fog_height_share() {
     float falloff = climate.fog_height.y;
     float h0 = max(eye.position.y - climate.fog_height.x, 0.0);
@@ -568,6 +573,10 @@ vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
 }
 layout(location = 0) out vec4 out_colour;
 layout(location = 1) out vec2 out_velocity;
+layout(location = 2) out vec4 out_diffuse_of;
+layout(location = 3) out vec4 out_mirror_of;
+layout(location = 4) out vec4 out_facing;
+layout(location = 5) out float out_reach;
 
 void main() {
     vec3 light_dir = vec3(0.0);
@@ -782,6 +791,9 @@ void main() {
         vec3 shore_lit = vec3(0.9) * (sun * 0.5 * max(light_dir.y, 0.0) + sky_lit * 0.6);
         lit = mix(lit, shore_lit, shore_foam);
         cover = mix(cover, 1.0, shore_foam);
+        if (ae3d_shaders_lit_guides_wanted()) {
+            foam = mix(foam, 1.0, shore_foam);
+        }
     }
     float visibility = 1.0;
     if (climate.fog != 0) {
@@ -822,4 +834,8 @@ void main() {
     float alpha = clamp(cover, 0.001, 0.98);
     out_colour = vec4(lit / alpha, alpha * visibility);
     out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter);
+    out_diffuse_of = vec4(mix(base * (body_cover * (1.0 - reflected)), vec3(0.85), foam) / alpha, alpha * visibility);
+    out_mirror_of = vec4(vec3(reflected * (1.0 - foam) / alpha), alpha * visibility);
+    out_facing = vec4(mirror_norm, 0.0);
+    out_reach = 65504.0;
 }
