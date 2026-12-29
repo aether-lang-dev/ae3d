@@ -164,7 +164,7 @@ void ae3d_dlss_denoiser_release(void);
 
 /* Before ae3d_dlss_load: the parts wanted beside DLSS. Frame generation goes
    by Reflex's marks: wanting it wants them. */
-enum { AE3D_DLSS_WANT_LATENCY = 1, AE3D_DLSS_WANT_FRAMES = 2 };
+enum { AE3D_DLSS_WANT_LATENCY = 1, AE3D_DLSS_WANT_DENOISER = 2, AE3D_DLSS_WANT_FRAMES = 4 };
 void ae3d_dlss_want(int parts);
 
 /* Where in its frame a program is: sl::PCLMarker's own numbers. */

@@ -223,9 +223,9 @@ extern "C" int ae3d_dlss_load(const char *directory) {
        downloaded or loaded that did not come with the runtime. */
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
     pref.featuresToLoad = features;
-    /* The denoiser where its files are: asked for without them, Streamline
-       logs an error for a program that never named it. */
-    g_denoiser_asked = ae3d_dlss_denoiser_installed(directory) != 0;
+    /* The denoiser for a program that wants it, where its files are: another
+       plugin and its network, which no other program pays for. */
+    g_denoiser_asked = (g_wanted & AE3D_DLSS_WANT_DENOISER) && ae3d_dlss_denoiser_installed(directory) != 0;
     if (g_denoiser_asked) features[count++] = sl::kFeatureDLSS_RR;
     /* Reflex and the marks it goes by, for a program that wants them. */
     g_latency_asked = (g_wanted & AE3D_DLSS_WANT_LATENCY) && ae3d_dlss_latency_installed(directory) != 0;
@@ -449,7 +449,10 @@ extern "C" int ae3d_dlss_denoiser_supported(void *vk_physical_device) {
     sl::Result result;
     if (!g_ready) return 0;
     if (!g_denoiser_asked) {
-        snprintf(g_error, sizeof(g_error), "sl.dlss_d.dll and nvngx_dlssd.dll are not beside sl.interposer.dll");
+        if (g_wanted & AE3D_DLSS_WANT_DENOISER)
+            snprintf(g_error, sizeof(g_error), "sl.dlss_d.dll and nvngx_dlssd.dll are not beside sl.interposer.dll");
+        else
+            snprintf(g_error, sizeof(g_error), "the denoiser was not asked for before Vulkan started");
         return 0;
     }
     adapter.vkPhysicalDevice = vk_physical_device;

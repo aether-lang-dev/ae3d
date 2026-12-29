@@ -222,12 +222,15 @@ Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`,
 refused in words. Low latency (`engine.set_low_latency`) wants `sl.reflex.dll`,
 `sl.pcl.dll` and `NvLowLatencyVk.dll`, and frame generation
 (`engine.set_frame_generation`) those with `sl.dlss_g.dll` and
-`nvngx_dlssg.dll`. An `ae3d_dlss.dll` of an older engine is refused the same
-way: build it again.
+`nvngx_dlssg.dll`. Each of the three is loaded for a program that asks for it
+before `engine.run` and for no other. An `ae3d_dlss.dll` of an older engine is
+refused the same way: build it again.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
 both display curves against their native references. The surface-less
-test exercises fallback only. On Windows with the signed
+test (`AE3D_DLSS_TEST_OFFSCREEN=1`) exercises fallback only, and
+`AE3D_DLSS_TEST_LATENCY=1` tests low latency, in a process of its own. The last
+line names what was skipped. On Windows with the signed
 [Streamline 2.14.16 runtime](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16),
 device creation can report three unsupported Vulkan hooks for
 `CmdBindPipeline`, `CmdBindDescriptorSets` and `BeginCommandBuffer`.
@@ -348,6 +351,7 @@ to read them.
 | `AE3D_LOW_LATENCY=n` | a frame held back until the card is nearly free, its input read then ([rendering.md](rendering.md#low-latency)): 1 on, 2 on and boost, 0 only timed |
 | `AE3D_FRAME_GENERATION=n` | `n` frames made between each two that are drawn ([rendering.md](rendering.md#frame-generation)); wants `AE3D_PRESENT=mailbox` or `immediate` |
 | `AE3D_DENOISE=1` | the device's denoiser for the rays, where it has one |
+| `AE3D_COLOURS=n` | the Vulkan device as one that draws into no more than `n` colours at once (Vulkan promises 4; the denoiser's guides need 6) |
 | `AE3D_GUIDE=n` | with the denoiser on, one of its guides in the frame's place (1 diffuse albedo, 2 specular, 3 facing, 4 the ray's distance) |
 | `AE3D_RENDER_SCALE=50` | draw the scene at half the window's size, the composite scaling it up |
 | `AE3D_TIME=HHMM` | the time of day, where a scene takes one |
