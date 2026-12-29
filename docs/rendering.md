@@ -4084,8 +4084,9 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   changes at a distance of its own within a twentieth of the one given, and
   few begin in one frame. A change out of the view, and every change when the
   camera is put elsewhere (a cut, a zoom of a quarter or more in one frame)
-  is at once. A level's meshes fade in the camera's picture; in the shadow
-  maps a change is at once. Each of the scene's cameras (the window's, and up
+  is at once; a cluster whose shadow the sun may throw into the view is in it.
+  In the sun's shadow maps the two levels go over the same way, each at the
+  texels the other leaves, once each and with no turning (#1994). Each of the scene's cameras (the window's, and up
   to seven views') fades by itself.
 - A level that stands in for the copies as a picture does is given with
   `core.model_add_instance_stand_in(m, level, distance)`: the copies go on
@@ -4208,12 +4209,14 @@ nearer than it was taken.
 
 A change is dithered over 0.25 s (`set_fade`), each level drawn at the pixels
 the other leaves, and few things begin one in the same frame. A cut of the
-camera, a thing out of view, a clock set back and a camera's first frame take
+camera, a thing out of view that throws no shadow into it, a clock set back and a camera's first frame take
 the right level at once. A level comes in with the thing's own motion, so nothing smears at
 speed. A part that is in the lists of both levels stays whole.
 
 One level casts, in the shadow maps and to the rays: the one the window's
-camera shows, or what `set_shadow_level(g, shown, caster)` says. With ray
+camera shows, or what `set_shadow_level(g, shown, caster)` says. While it
+changes, the shadow maps dither it as the picture does; the rays take the new
+one at the start of the change, as does OpenGL. With ray
 shadows keep the caster within a pixel of what is shown. A level drawn by lit
 hooks, an impostor, casts through the level before it, and OpenGL, which draws
 no lit hooks, keeps to that level.

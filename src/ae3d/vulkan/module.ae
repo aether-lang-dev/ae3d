@@ -2682,6 +2682,9 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
     // left the direction of the last frame that fitted them, or none at all
     // in a scene the rays had whole from its first frame (#1421).
     if light.mode == core.MODE_DIRECTIONAL { r.shadow_direction = cascades.travel_of(light, cam.position) }
+    far_light = core.vec3(0.0, 0.0, 0.0)
+    if light.mode == core.MODE_DIRECTIONAL { far_light = r.shadow_direction }
+    core.set_lod_light(far_light)
     // The key light's cascades when it is the sun or the moon. A lamp that
     // is the key light has a cube of its own below, like every lamp. Where
     // the rays shade everything that casts -- the static scene, the skinned
@@ -2766,9 +2769,15 @@ gather_casters(r: *VKRenderer, set: int) {
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
-        // A roof that casts no shadow keeps the rain off all the same.
+        // A roof that casts no shadow keeps the rain off all the same. A
+        // level's shadow on its way out for the next one's is the maps'
+        // alone: where the rays shade, the cascades hold what they do not.
         shown = m != null && m.vbo != 0
-        if shown { shown = if shelters { core.model_solid_now(m) } else { core.model_casting(m) } }
+        if shown && shelters {
+            shown = core.model_solid_now(m)
+        } else if shown {
+            shown = core.model_shading(m) && (set != CASTS_KEY || !rays || core.model_casting(m))
+        }
         if !shown {
             i = i + 1
             continue
@@ -2965,6 +2974,8 @@ moves_itself(r: *VKRenderer, m: *Model) -> bool {
     if core.model_has_lit_hooks(m) { return true }
     // Points that travel by themselves move with nothing sent.
     if core.model_drifts(m) { return true }
+    // A level on its way in or out of the shadows is another each frame.
+    if core.model_shade_fade(m) > 0.0 { return true }
     return m.is_instanced && m.instances_changed == r.frames
 }
 
@@ -3658,8 +3669,8 @@ cast_model(r: *VKRenderer, m: *Model) {
 // A caster's copies into the map. A clustered stream's go by the runs the
 // tile reaches (#19) -- a cascade's box or a lamp's face takes the copies
 // over it, not the map's -- and by their distance levels (#1120), the
-// levels that cast through one mesh drawn together; any other's all at
-// once.
+// levels that cast through one mesh drawn together, then the clusters on
+// their way between two that do not (shadow_fades); any other's all at once.
 shadow_casts(r: *VKRenderer, m: *Model, vbo: int, instances: int) {
     levels = null as ptr
     clustered = g_tile_r != null && m.instances != null && geometry.inst_clusters(m.instances) != null
@@ -3683,16 +3694,66 @@ shadow_casts(r: *VKRenderer, m: *Model, vbo: int, instances: int) {
                 other = other + 1
             }
             done = done | mask
-            // Its own surface where it is drawn through the mesh it is lit
-            // by; a shadow mesh's or a proxy's casts whole.
-            own = (level == 0 && vbo == m.vbo) || (level > 0 && through == lod_handle(m, level))
             shown = null as *Model
             if level > 0 { shown = core.instance_lod_model(m, level) }
-            shadow_cut(r, m, shown, through, own, levels, mask, true, instances)
+            shadow_cut(r, m, shown, through, casts_own(m, level, through, vbo), levels, mask, true, instances)
         }
         level = level + 1
     }
+    if levels != null && g_tile_mode == 0 { shadow_fades(r, m, vbo, instances) }
     vkframe.set_first_instance(0)
+}
+
+// Whether `level` casts its own surface, drawn through the mesh it is lit by;
+// a shadow mesh's or a proxy's casts whole.
+casts_own(m: *Model, level: int, through: int, vbo: int) -> bool {
+    return (level == 0 && vbo == m.vbo) || (level > 0 && through == lod_handle(m, level))
+}
+
+// Into a cascade, the clusters on their way from one level to another: both
+// levels' meshes, each at the texels the other leaves, as draw_fades draws
+// their picture. Two that cast through one mesh cast it whole. The grain does
+// not turn: every texel goes from one to the other once.
+shadow_fades(r: *VKRenderer, m: *Model, vbo: int, instances: int) {
+    fades = core.instance_lod_fades(m)
+    if fades == 0 { return }
+    for i in 0..fades {
+        from, to, come = core.instance_lod_fade_at(m, i)
+        from = lod_caster(m, from)
+        to = lod_caster(m, to)
+        goes = shadow_handle(m, from, vbo)
+        comes = shadow_handle(m, to, vbo)
+        if goes == comes { come = 0.0 }
+        for side in 0..2 {
+            level = from
+            through = goes
+            fade = come
+            turn = 0.0
+            if side == 1 {
+                level = to
+                through = comes
+                fade = 1.0 - come
+                turn = 1.0 - come
+            }
+            // The runs are core's one list: named again for each side.
+            if through != 0 && fade < 1.0 && core.instance_lod_fade_run(m, i, tile_reaches, g_tile_r) > 0 {
+                vkdesc.set_float(vkscene.OFF_FADE, fade)
+                vkdesc.set_float(vkscene.OFF_FADETURN, turn)
+                shown = null as *Model
+                if level > 0 { shown = core.instance_lod_model(m, level) }
+                shadow_surface(r, m, shown, through, casts_own(m, level, through, vbo), true, 1, instances)
+            }
+        }
+    }
+    set_view_cut_uniforms(m)
+}
+
+// The level whose mesh casts for the copies at `level`: a stand-in's is one
+// before it.
+lod_caster(m: *Model, level: int) -> int {
+    k = level
+    while core.instance_lod_caster(m, k) != k { k = core.instance_lod_caster(m, k) }
+    return k
 }
 
 // The copies of the levels in `mask` drawn through `through`: cut through
@@ -3707,6 +3768,12 @@ shadow_cut(r: *VKRenderer, m: *Model, shown: *Model, through: int, own: bool, le
     count = 0
     if runs { count = core.instance_runs_of(m, tile_reaches, g_tile_r, levels, mask) }
     if runs && count == 0 { return }
+    shadow_surface(r, m, shown, through, own, runs, count, instances)
+}
+
+// The same of the `count` runs core.run_first and run_count name, or of every
+// copy.
+shadow_surface(r: *VKRenderer, m: *Model, shown: *Model, through: int, own: bool, runs: bool, count: int, instances: int) {
     surface = m
     if shown != null { surface = shown }
     groups = core.model_group_count(surface)
@@ -3785,8 +3852,9 @@ shadow_cutout(r: *VKRenderer, material: *Material) -> int {
 }
 
 // The levels a tile draws a model's clusters at: a cascade the camera's, as
-// its draws take them; a lamp's face its lamp's, chosen from the lamp, which
-// never moves, so its still layer is drawn once and stays as drawn.
+// its draws take them, core.LOD_FADING for one that changes; a lamp's face its
+// lamp's, chosen from the lamp, which never moves, so its still layer is drawn
+// once and stays as drawn.
 shadow_levels(m: *Model) -> ptr {
     if core.model_instance_lod_count(m) == 0 { return null }
     if g_tile_mode == 1 {
@@ -3797,7 +3865,7 @@ shadow_levels(m: *Model) -> ptr {
     // The shelter's: from the middle of its tile, which stands as the lamp
     // does.
     if g_tile_mode == 2 { return core.instance_lod_levels_from(m, shelter.tile((g_tile_r as *VKRenderer).shelter as *Shelter, g_tile_a).middle) }
-    return core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+    return core.instance_lod_drawn(m, lod_eye(), g_lod_frame)
 }
 
 // The mesh a shadow map draws a model's copies at `level` through:
@@ -3838,6 +3906,7 @@ shadow_batchable(m: *Model) -> bool {
     // mesh of its own casts that instead, on its own.
     if m.shadow_vbo != 0 { return false }
     if m.device_crowd != null || device_grass(m) { return false }
+    if core.model_shade_fade(m) > 0.0 { return false }
     // A cut or wounded caster casts on its own, its cut written with it. A
     // cutout casts through its colour's holes: one material's merges with
     // casters cut by the same texture at the same threshold, its colour
@@ -5991,9 +6060,15 @@ set_clip_uniforms(m: *Model) {
 set_view_cut_uniforms(m: *Model) {
     fade = 0.0
     turn = g_fade_turn
-    if m != null {
+    if m != null && g_tile_r == null {
         fade = core.model_fade_now(m)
         turn = core.model_fade_turn(m, turn)
+    } else if m != null && g_tile_mode != 2 && !(g_tile_mode == 0 && vkrays.shadows_now()) {
+        // Into the shadow maps a model faded for itself casts whole; one of
+        // the levels of a thing by what is left of its shadow. The shelter's
+        // map holds one level, whole.
+        fade = core.model_shade_fade(m)
+        turn = core.model_shade_turn(m, turn)
     }
     vkdesc.set_float(vkscene.OFF_FADE, fade)
     vkdesc.set_float(vkscene.OFF_FADETURN, turn)
