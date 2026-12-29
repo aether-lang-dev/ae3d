@@ -30,9 +30,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   gives over the solid angle it fills, the sun's darkened toward its limb,
   at most 512 a channel, so with bloom on it glares (#1395). Drawn as shown
   colour it was clamped to the frame's white, a flat coin 2.8 to 4.3
-  degrees across. A light's back fill, the light it lends the side turned from it,
-  is never shadowed: under the sun's map, cast up through the ground, it
-  had been a night's whole light, and a shadow took a third of it.
+  degrees across. A light gives the side turned from it nothing (#2044): what
+  is lit there is lit by the sky, an environment map or the light probes, and
+  is black where a scene has turned them all off (`core.GI_OFF`).
 - **Ground that holds up to the horizon (#737).** Scene textures filter
   across up to 16 texels at a slant (`engine.set_anisotropy`, both
   backends), so ground ahead of a walker stays sharp where one mip blurred
@@ -87,8 +87,12 @@ The feature list in full, with the reasoning behind each. The [README](../README
   in dense columns a system walks in one pass, a crowd rendering straight from
   the position column's buffer. The crowd step, separation grid and
   distance bucketing are `ae3d.horde`, over those columns and the job pool.
-- **Physically based shading**: metallic/roughness materials; the key light
-  and any directional light reach every pixel, and every point and spot
+- **Physically based shading**: metallic/roughness materials as glTF 2.0
+  defines them (its appendix B: a metal reflects its base colour, a light's
+  highlight and the surroundings' reflection are one microfacet term, held to
+  give back the same light by `tests/test_direct_light`); what is no metal
+  reflects 0.04 of the light head on, or by `core.model_set_reflectivity` up
+  to a gem's 0.16; the key light and any directional light reach every pixel, and every point and spot
   light the scene registers, however many, lights what it reaches through
   clustered shading (`ae3d.lightgrid`, [Lamps](#lamps)); a spot light
   (`core.light_spot`) is a point light confined to a cone about its
@@ -136,7 +140,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   every one, 1.3 of the city's 4.3 ms of reflection. The base
   reflectance is water's 0.02: the frame is light, so a lamp is the thousand
   times its tarmac it is, and two percent of it is the streak every wet
-  street has. Which pixels are the road is read from the depth with a
+  street has. What the march finds stands in place of the sky the road
+  reflects there, it is not added to it (#2057): each opaque pixel leaves in
+  the frame's alpha how much of its light is that reflection
+  (`ae3d.shaders.film`), and the pass takes it out as far as the ray hit. A
+  dark wall then darkens the wet road under it, as it does in the rain. Which pixels are the road is read from the depth with a
   tolerance of what one pixel spans there, since a multisampled frame's
   depth is a sample's and not the pixel centre's. The march asks the same of
   what it meets: a ray leaves the plane upward, so the plane is never in its
@@ -272,10 +280,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   ([Streaks](#streaks-points-drawn-as-the-lines-they-cross-1905)), so rain
   comes at a camera that drives. Each kind sets the fog it
   brings, the cloud cover, the sky's overcast (`engine.set_sky_overcast`:
-  the sky pulled toward a flat grey or ochre at its own brightness, which
-  the clouds' ambient follows) and dims the sun; a storm adds lightning, the
-  key light thrown up for three frames every few seconds at the storm's own
-  beat. What the weather takes it gives back when set clear: the scene's
+  that much of the sky a covered one, grey or ochre, three times as bright
+  overhead as at the horizon as the CIE's overcast sky is, which the clouds'
+  ambient, the light on the ground, the fog and the reflections follow) and
+  dims the sun; a storm adds lightning, the key light thrown up for three
+  frames every few seconds at the storm's own beat. What the weather takes it gives back when set clear: the scene's
   own fog, clouds and overcast as they stood when the weather came
   (`engine.clouds`, `engine.sky_overcast` and their colour and drift are
   what the engine last set), and the key light's intensity, re-taken by
@@ -333,7 +342,15 @@ and reflection roughness. The pane shows the opaque scene behind it.
 Reflection increases at grazing angles. The preset disables shadow casting
 and sets a neutral surface on every material in the model. It treats glass
 as a thin sheet with no lateral refraction or coloured absorption. Overlapping
-panes follow the renderer's usual transparent draw order.
+panes are blended back to front.
+
+On Vulkan every blended model of a view, glass, smoke or a mark, is drawn in one
+order whatever order they were added in (#2040): the farthest first, by the
+middle of its bounds. `core.model_set_draw_order(m, order)` places what a
+distance cannot, the lower first: `core.DRAW_ON_GROUND` for a mark or a print on
+the ground, whose one model may hold pieces all round a circuit and is under
+every puff, then `core.DRAW_WATER` for a sheet of water, then 0, every other
+model's. `ae3d.car`'s marks and ae3d's waters have theirs.
 
 Run `examples/street_drive.ae` with `AE3D_CINEMATIC=1` to see the interior
 through the windshield. Press C to alternate between tracking and chase.
@@ -2404,13 +2421,20 @@ image tool, and cut the strip back out. On both renderers (#1118):
   grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
   `engine.free_grade` lets one go.
 
-The table is a 3D texture read trilinearly in the composite. The lookup
+The table is a 3D texture read by tetrahedra in the composite, the usual way
+to read a grade: each cell of the lattice is cut into six about its grey
+diagonal, and a colour is a mean of the four corners of its own sixth. A grey
+therefore meets only the two greys beside it. A trilinear read mixes in all
+eight corners, colours among them, and tinted the greys between a film
+table's points by up to 2 of 255 (#2047). The lookup
 happens on the colour the pixel shows: after exposure, tone mapping and sRGB
 encoding, and before the grain, FXAA, and the program's own after-tone-map
 pass. A grade authored on a screenshot therefore applies exactly as
-authored. Colour c is looked up at c·(n−1)/n + 0.5/n, so 0 and 1 land on the
-first and last texel centres, and the neutral table returns every colour
-within half an 8-bit step. The cost is one or two texture taps a pixel.
+authored. The lattice's points are the texels' centres, 0 and 1 the first and
+the last, and the neutral table returns every colour
+within half an 8-bit step. The cost is two texture taps a pixel for each
+table: two of the lines between the four corners are edges of the lattice,
+along which the texture's own filter is exact.
 `grade.lookup(table, colour)` is the same lookup on the CPU, for colouring a
 HUD to match or checking a table.
 
@@ -2511,7 +2535,8 @@ as it is, so a rain that gathers sends nothing either; it is a point stream's
 alone, and copies of a mesh are all drawn. The bounds are the
 box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
 shader's own sum on the processor, for a program that asks; `model_clear_drift`
-leaves the points where the stream says.
+leaves the points where the stream says. The weather's rain, a hundred thousand
+drops, went from 3.4 ms of the processor a frame to 0.002.
 
 ### Text in the world
 
@@ -2942,13 +2967,17 @@ back would not. A block across an edge of a pole fades by what is behind the
 pole; where a puff touches the pole itself, up to a block of the pole beside
 its outline fades by that too. `core.model_set_shade_size(m, 1)`
 shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
-blocks off.
+blocks off. 228 puffs over one another at 1920 by 1080 on an RTX 4070 Ti went
+from 17.8 ms, wet and with every ray on, to 3.7, and shaded a pixel at a time
+they take 11.5; the two pictures are 2 of 255 apart at the most. The path costs
+an opaque pixel 2 to 6 percent of its pass too (#2060).
 
 A CPU emitter moves its particles in the fixed step and writes them to its
 model once a frame, after the last of them (#1962), so a frame that holds three
 steps writes once, a burst thrown in a step among them. The particles are where
 a write after every step leaves them, to the bit. An emitter with none alive
-writes nothing. `particles.writes(em)` counts it.
+writes nothing. `particles.writes(em)` counts it. A storm's emitters went from
+2.9 to 3.2 ms of the processor a frame to 1.2.
 
 A mesh instance has an opacity of its own too (#1390):
 `core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
@@ -2993,7 +3022,11 @@ texture's soft rim: `set_blend` cuts only opaque particles. `set_soft(em,
 metres)` fades blended particles out near what the scene drew behind them,
 from the scene's depth, by the gap along the view or three times the gap
 straight out from the surface behind, whichever is less, so a low camera sees no
-line where a puff meets the road (fire's and smoke's are soft by default). `set_haze(em, radius, height, strength)` keeps a column of hot air over
+line where a puff meets the road (fire's and smoke's are soft by default). A thing
+too thin for its slope to be told, a wire or a wing's edge a pixel or two wide, is
+taken to face the eye: a puff before it fades by the gap along the view alone. So
+does one whose nearest place on the surface behind is past that surface's end, as
+the picture shows it (a tyre's side seen along itself). `set_haze(em, radius, height, strength)` keeps a column of hot air over
 the emitter that ripples what stands behind it (thirty-two a scene on Vulkan,
 [Hot air](#hot-air-1897-vulkan); four on OpenGL, which ripples whatever the
 column covers on the screen, nearer things too).
@@ -3119,7 +3152,9 @@ not read them.
 A surface seen in a ray reflection reflects the sun and the lamps by the same
 specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
 looked at is black in a mirror. Its specular is read there as grey, the mean of
-its three colours, and its two pictures are not read. The scene
+its three colours, and its two pictures are not read. Its base colour and its
+emissive light are taken there by their maps' means, one colour for the whole
+surface (#2043). The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
 

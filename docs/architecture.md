@@ -155,6 +155,10 @@ claimed by compare-and-swap, the calling thread helping while it waits),
 and the physics world is lent it rather than making its own, so the engine
 has one set of worker threads and not one per subsystem competing for the
 same cores. `AE3D_JOBS=n` sets the count; the default is the machine's.
+The pool is the program's: each engine holds it from `engine.new` to
+`engine.free`, and it ends when the last one lets go, so one of two engines
+can be freed while the other's world steps. A program that calls `jobs.start`
+itself calls `jobs.stop` as many times.
 
 A pass is `jobs.parallel_for(body, count, grain, context)`: blocks of at
 least `grain` items claimed by workers and the calling thread alike, the

@@ -96,5 +96,4 @@ A held item's cost is the hands' (the fingers closing, the arms kept out of the 
 
 - **Running with a pistol** (#1135, open): carried at a run, the muzzle follows the run's forearm up toward level, -2.9 to 93.3 degrees forward of straight down (the empty hands' forearm -2.4 to 92.6), where a person runs at the low ready or in a retention hold. The fix is a hold chosen by gait, from the item's data.
 - The low ready reaches 31 degrees on the standing mannequin, short of the manuals' 45: the arms turn down only as far as they stay clear of the chest, and the arm solve does not bring the shoulders forward (`tests/test_hold_pistol.ae`'s `LOW_LEAST`).
-- A palm hold never engages on a UE5-named rig without metacarpals (#931).
 - Two-person holds (handing over, carrying, grappling): #909.

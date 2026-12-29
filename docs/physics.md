@@ -625,7 +625,11 @@ not bodies at all but a model each, stepped with the world.
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
   (`SMOKE_CLEARED`, 25 m/s) (#1554). Smoke and spray drift with the world's
-  wind, 0.7 of it so near the road (`wind`, #1948). All of it
+  wind, 0.7 of it so near the road (`wind`, #1948). Rubber is worn off and
+  heated where the tread touches the road and not the film on it, so marks
+  are fainter and smoke is thinner by the scene's wetness (`engine.wetness`),
+  and under a full film there is neither, nor is a segment spent on a mark too
+  faint to be seen (`MARK_SEEN`, #2041). All of it
   is the game's to state (#1894): `look = car.tyre_smoke()` is the look a car
   starts with, its sizes in the tyre's own widths and radii so one look serves
   a kart and a lorry; change its fields and `set_tyre_smoke(c, look)`, before or
@@ -1200,6 +1204,47 @@ softbody.reset_all(walls)                        // a new race: every wall whole
   stay the same. The cylinders do not steer or move with the suspension.
 
 `tools/softbody_showcase.ae` draws the wall above.
+
+## Cloth
+
+`ae3d.fabric` makes cloth of a model: flags, banners, awnings, covers, a cape on
+a figure. It is aephysics' cloth, stepped with the world and drawn by the engine.
+`examples/cloth.ae` hangs out washing in a gusting wind, with a flag, a sack
+thrown over crates and balls to throw through it all.
+
+```aether
+cut = fabric.sheet(1.5, 0.9, 0.05, 0.0)                              // 1.5 by 0.9 m in 5 cm cells; or any model
+d = fabric.def()
+flag = fabric.new(physics.of(e), cut, &d)                            // where the model stands is the cloth at rest
+fabric.hold_edge(flag, core.vec3(0.0 - 1.0, 0.0, 0.0), 0.02, null)   // the edge by its pole
+engine.set_wind(e, 1.0, 0.0, 6.0, 0.5)
+```
+
+- **The mesh.** Its triangles are the cloth's, so give it cells of 5 to 10 cm.
+  Vertices in one place are one point: a texture's seam does not come apart, and
+  a face modelled front and back is one sheet, each side lit as its own.
+- **Holding it.** `hold(f, vertex, o)`, `hold_near(f, at, reach, o)`,
+  `hold_edge(f, way, reach, o)`, and `hold_by(f, weights, least, o)` for a mask
+  painted on the mesh. With no object a point stays where it is. With an object it
+  goes where that goes: a `Rigidbody` or a figure's bone (`physics.ragdoll_bone`)
+  bears what the cloth pulls with, and `set_strength(f, newtons)` lets it tear off.
+  Let go of an object with no body before it is freed.
+- **The wind.** The engine's, with the gust that passes where the cloth hangs:
+  `core.wind_at(x, z)` is the field the trees and the grass sway by. `def.wind` is
+  the share of it a cloth feels, 0 for one indoors, and `set_air(f, velocity)`
+  adds air of its own, a fan or the wash of what passes.
+- **What it meets.** Every shape in the world, and it pushes bodies that move.
+  `def.meets` has fabrics lie on each other and `def.apart` one on itself; both
+  cost several times as much. It passes through soft solids (`ae3d.softbody`) and
+  tells no `on_collision_enter`.
+- **Cost.** Asleep, next to nothing. In a wind a cloth never sleeps. Those within
+  8 m of each other are stepped together over the engine's workers. `step_ns(f)`
+  is what the last step took, and `tests/test_fabric.ae` prints it for 16 flags.
+- **Drawing.** Its shadows and its place in the traced scene are the cloth's. The
+  motion vectors are not yet: what moves its vertices is not seen by the temporal
+  passes (#2007).
+- **Saving it.** `fabric.solid(f)` is aephysics' cloth: `cloth.save_state` beside
+  the world's snapshot.
 
 ## Sand and water
 
