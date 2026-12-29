@@ -4,7 +4,8 @@ using namespace metal;
 
 struct ae_Params {
     float2 screen_size;
-    char ae_pad0[8];
+    float hides;
+    char ae_pad0[4];
     float4x4 inv_view_projection;
     float intensity;
     char ae_pad1[12];
@@ -17,6 +18,7 @@ struct ae_Params {
 };
 static_assert(sizeof(ae_Params) == 192, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, screen_size) == 0, "ae_Params.screen_size: std140");
+static_assert(__builtin_offsetof(ae_Params, hides) == 8, "ae_Params.hides: std140");
 static_assert(__builtin_offsetof(ae_Params, inv_view_projection) == 16, "ae_Params.inv_view_projection: std140");
 static_assert(__builtin_offsetof(ae_Params, intensity) == 80, "ae_Params.intensity: std140");
 static_assert(__builtin_offsetof(ae_Params, view_pos) == 96, "ae_Params.view_pos: std140");
@@ -64,10 +66,12 @@ static float ae3d_shaders_ssao_swept(float3 d, float3 laid, float3 along, float 
 fragment ae_ssao_frag_out ae_ssao_fragment(
     ae_ssao_in ae_in [[stage_in]],
     constant ae_Params& ae_params [[buffer(0)]],
-    texture2d<float> depth [[texture(0)]], sampler ae_smp_depth [[sampler(0)]]) {
+    texture2d<float> depth [[texture(0)]], sampler ae_smp_depth [[sampler(0)]],
+    texture2d<float> hidden [[texture(1)]], sampler ae_smp_hidden [[sampler(1)]]) {
     ae_ssao_frag_out ae_out;
     float4 ae_frag_coord = ae_in.ae_frag_coord;
     constant float2& screen_size = ae_params.screen_size;
+    constant float& hides = ae_params.hides;
     constant float4x4& inv_view_projection = ae_params.inv_view_projection;
     constant float& intensity = ae_params.intensity;
     constant packed_float3& view_pos = ae_params.view_pos;
@@ -77,9 +81,13 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float2 fc = ae_frag_coord.xy;
     float2 uv = float2(fc.x / screen_size.x, fc.y / screen_size.y);
     float d = depth.sample(ae_smp_depth, uv).x;
+    float left = 1.0;
+    if (hides > 0.0) {
+        left = clamp(1.0 - hides * hidden.read(uint2(int2(fc)), 0).x, 0.0, 1.0);
+    }
     float3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
-        ae_out.FragColor = float4(float3(1.0, 0.0, 1.0), 1.0);
+        ae_out.FragColor = float4(float3(1.0, 0.0, 1.0), left);
         return ae_out;
     }
     float2 px = float2(1.0 / screen_size.x, 1.0 / screen_size.y);
@@ -160,6 +168,6 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     filled = filled * uint(16843009) >> 24u;
     float ao = clamp(1.0 - float(filled) / 32.0 * intensity, 0.0, 1.0);
     ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels));
-    ae_out.FragColor = float4(float3(ao * weight, depth_of, weight), 1.0);
+    ae_out.FragColor = float4(float3(ao * weight, depth_of, weight), left);
     return ae_out;
 }

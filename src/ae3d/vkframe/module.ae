@@ -72,6 +72,10 @@ import ae3d.shaders.resolve
 import ae3d.shaders.viewrect
 import ae3d.shaders.taa
 import ae3d.shaders.ssao
+import ae3d.shaders.signal
+import ae3d.shaders.hemisphere
+import ae3d.vksignal
+import ae3d.vksignal (Signal)
 import ae3d.shaders.ssr
 import ae3d.shaders.skydome
 import ae3d.shaders.composite
@@ -120,7 +124,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     set_upscaler, upscaler, upscaler_in_force, upscaling_over_time, upscale_camera, folding, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, ssao_radius,
-    ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_blended, fragments_available, mark_occlusion_done,
+    ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, hemisphere_ready, hemisphere_begin, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_blended, fragments_available, mark_occlusion_done,
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
     denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, denoising, denoiser_step, set_guide_view, guide_view,
@@ -178,17 +182,19 @@ const PRESENT_IMAGES = 16
 // its blades' draws, #1275), 12 volumetric fog, 13 the program's screen
 // pass, 14 the composite (the tone curve and the colour grade), 15 the
 // rest of post (the temporal pass or DLSS, the upscaler,
-// depth of field, the bloom, the hooks), 16 lamp faces, 17 lighting setup, 18 SSR, 19 clouds. The leaves -- 3 to 19
+// depth of field, the bloom, the hooks), 16 lamp faces, 17 lighting setup, 18 SSR, 19 clouds, 20 the rays of the
+// sky's occlusion, 21 a noisy signal's history, 22 its filter (#2028). The leaves -- 3 to 22
 // -- add up to the frame. The stamps in order: the frame's start, the
 // sorts done, the grass placed, the structure built, cascades done, lamps done, cloud start and end, lighting ready;
-// the camera depth, the opaque draws, the grass's, the sky, the occlusion,
+// the camera depth, a signal's start, its rays, its history and its filter done, the opaque draws, the grass's, the
+// sky, the occlusion,
 // the transparent draws done, SSR start and end, the fog's start and end, the screen pass's,
 // the composite's, and post's end.
-const STAMPS = 24
+const STAMPS = 28
 // Optional nested interval after the ordinary stage queries in each slot.
 // Its two markers are written only when the application requests a budget.
 const QUERIES = STAMPS + 2
-const STAGES = 20
+const STAGES = 23
 // The stamps by name.
 const STAMP_SORTED = 1
 const STAMP_GRASS_PLACED = 2
@@ -199,20 +205,24 @@ const STAMP_CLOUD_START = 6
 const STAMP_CLOUD_END = 7
 const STAMP_LIGHTING = 8
 const STAMP_CAMDEPTH = 9
-const STAMP_OPAQUE = 10
-const STAMP_GRASS_DRAWN = 11
-const STAMP_SKY = 12
-const STAMP_OCCLUSION = 13
-const STAMP_SCENE = 14
-const STAMP_SSR_START = 15
-const STAMP_SSR_END = 16
-const STAMP_FOG_START = 17
-const STAMP_FOG_END = 18
-const STAMP_SCREEN_START = 19
-const STAMP_SCREEN_END = 20
-const STAMP_COMPOSITE_START = 21
-const STAMP_COMPOSITE_END = 22
-const STAMP_POST = 23
+const STAMP_SIGNAL_START = 10
+const STAMP_SIGNAL_TRACED = 11
+const STAMP_SIGNAL_GATHERED = 12
+const STAMP_SIGNAL_SPREAD = 13
+const STAMP_OPAQUE = 14
+const STAMP_GRASS_DRAWN = 15
+const STAMP_SKY = 16
+const STAMP_OCCLUSION = 17
+const STAMP_SCENE = 18
+const STAMP_SSR_START = 19
+const STAMP_SSR_END = 20
+const STAMP_FOG_START = 21
+const STAMP_FOG_END = 22
+const STAMP_SCREEN_START = 23
+const STAMP_SCREEN_END = 24
+const STAMP_COMPOSITE_START = 25
+const STAMP_COMPOSITE_END = 26
+const STAMP_POST = 27
 // When in the frame's end a hook records: what measures the scene, then
 // what draws over it, then what reads the finished picture.
 const STAGE_MEASURE = 0
@@ -1291,7 +1301,10 @@ collect_stamps() {
     ms[19] = span(STAMP_CLOUD_START, STAMP_CLOUD_END)
     // The opaque draws, then the grass's, then the sky.
     ms[4] = span(STAMP_GRASS_DRAWN, STAMP_SKY)
-    ms[5] = span(STAMP_CAMDEPTH, STAMP_OPAQUE)
+    ms[5] = span(STAMP_CAMDEPTH, STAMP_SIGNAL_START) + span(STAMP_SIGNAL_SPREAD, STAMP_OPAQUE)
+    ms[20] = span(STAMP_SIGNAL_START, STAMP_SIGNAL_TRACED)
+    ms[21] = span(STAMP_SIGNAL_TRACED, STAMP_SIGNAL_GATHERED)
+    ms[22] = span(STAMP_SIGNAL_GATHERED, STAMP_SIGNAL_SPREAD)
     ms[6] = span(STAMP_SKY, STAMP_OCCLUSION)
     ms[7] = span(STAMP_OCCLUSION, STAMP_SCENE)
     ms[8] = span(0, STAMP_SORTED)
@@ -1379,6 +1392,9 @@ stage_name(stage: int) -> string {
     if stage == 17 { return "lighting" }
     if stage == 18 { return "ssr" }
     if stage == 19 { return "clouds" }
+    if stage == 20 { return "occlusion_rays" }
+    if stage == 21 { return "signal_history" }
+    if stage == 22 { return "signal_filter" }
     return "?"
 }
 
@@ -1745,8 +1761,8 @@ start(width: int, height: int, measure: bool = true) -> bool {
                                           vec2(0.0, 0.0), 1.0, 1.0),
                                   vkspirv.TAA_QUOTED_VERT, vkspirv.TAA_QUOTED_FRAG, vkspirv.TAA_QUOTED_HASH,
                                   vktargets.hdr_pass(), 1) as ptr
-    g_ssao_pass = vkquote.pass_new(ssao.ssao(Texture { image: null }, vec2(0.0, 0.0), 0.0, 0.0, zero_mat4(), zero_mat4(),
-                                             vec3(0.0, 0.0, 0.0), 0.0),
+    g_ssao_pass = vkquote.pass_new(ssao.ssao(Texture { image: null }, Texture { image: null }, 0.0, vec2(0.0, 0.0), 0.0, 0.0,
+                                             zero_mat4(), zero_mat4(), vec3(0.0, 0.0, 0.0), 0.0),
                                    vkspirv.SSAO_QUOTED_VERT, vkspirv.SSAO_QUOTED_FRAG, vkspirv.SSAO_QUOTED_HASH,
                                    vktargets.hdr_pass(), 1) as ptr
     g_ssr_pass = vkquote.pass_new(ssr.ssr(Texture { image: null }, Texture { image: null }, Texture { image: null }, 0.0,
@@ -2030,6 +2046,7 @@ shutdown() {
     g_taa_pass = null
     vkquote.pass_free(g_ssao_pass as *QuotedPass)
     g_ssao_pass = null
+    signals_drop()
     vkquote.pass_free(g_ssr_pass as *QuotedPass)
     g_ssr_pass = null
     vkquote.pass_free(g_sky_pass as *QuotedPass)
@@ -4745,6 +4762,7 @@ prepass_ao_ready() -> bool {
 
 prepass_ao() {
     if !resolve_depth(true) { return }
+    if g_hemisphere_on { trace_hemisphere() }
     _ok = draw_occlusion()
     w = vktargets.render_width()
     h = vktargets.render_height()
@@ -4762,6 +4780,209 @@ occlusion_pass() -> bool {
     return draw_occlusion()
 }
 
+// --- a noisy signal of the screen's (#2028) ----------------------------------------------------------------------
+//
+// What a ray or two a pixel find, gathered over the frames and spread over the
+// surface (ae3d.shaders.signal), in images of its own (ae3d.vksignal). Its
+// owner draws this frame's into the signal's RAW, calls settle, and reads it
+// there. The first is the sky's occlusion.
+
+// The draws a frame the two passes have sets for: one gathering and two
+// filterings a signal, for four signals.
+const SIGNALS = 4
+
+var g_motion_kept_pass: ptr = null
+var g_gather_pass: ptr = null
+var g_spread_pass: ptr = null
+// The rays of the sky's occlusion (ae3d.shaders.hemisphere), what is made of
+// them, and whether this frame has them.
+var g_hemisphere_pass: ptr = null
+var g_hidden: ptr = null          // *vksignal.Signal
+var g_hemisphere_on = false
+var g_signals_refused = false
+
+// How far a pixel of one frame is averaged over, as a share of the picture's
+// height: 30 pixels of 1080.
+const WIDEST = 0.0277778
+
+// Whether this frame's occlusion can be traced in a pass of its own: over the
+// depth prepass, by a device that traces, in the window's frame. Not where a
+// denoiser is, which asks for each pixel's own ray (guides_wanted).
+hemisphere_ready() -> bool {
+    if !prepass_ao_ready() || g_view_frame || guided_now() || !vkdevice.ray_query() || vktargets.velocity_texture() == 0 { return false }
+    if !signals_made() { return false }
+    if g_hidden == null { g_hidden = vksignal.signal_new(WIDEST, g_ssao_radius, true, upscaletime.MOST) as ptr }
+    return vksignal.fit(g_hidden as *Signal, vktargets.render_width(), vktargets.render_height())
+}
+
+// The passes, made for the first frame that asks. What would not make is said
+// once and not asked for again.
+fn signals_made() -> bool {
+    if g_signals_refused { return false }
+    if g_hemisphere_pass != null { return true }
+    empty = Texture { image: null }
+    g_motion_kept_pass = vkquote.pass_new(signal.motion_kept(empty), vkspirv.MOTION_KEPT_QUOTED_VERT, vkspirv.MOTION_KEPT_QUOTED_FRAG,
+                                          vkspirv.MOTION_KEPT_QUOTED_HASH, vktargets.hdr_pass(), SIGNALS) as ptr
+    g_gather_pass = vkquote.pass_new(signal.gather(empty, empty, empty, empty, vec2(0.0, 0.0), 1.0, 1.0, vec2(0.0, 0.0), zero_mat4()),
+                                     vkspirv.SIGNAL_GATHER_QUOTED_VERT, vkspirv.SIGNAL_GATHER_QUOTED_FRAG,
+                                     vkspirv.SIGNAL_GATHER_QUOTED_HASH, vktargets.hdr_pass(), SIGNALS) as ptr
+    g_spread_pass = vkquote.pass_new(signal.spread(empty, empty, zero_mat4(), zero_mat4(), vec2(0.0, 0.0), 0.0, 0.0, 0.0, 0.0),
+                                     vkspirv.SIGNAL_SPREAD_QUOTED_VERT, vkspirv.SIGNAL_SPREAD_QUOTED_FRAG,
+                                     vkspirv.SIGNAL_SPREAD_QUOTED_HASH, vktargets.hdr_pass(), SIGNALS * 2) as ptr
+    g_hemisphere_pass = vkquote.pass_new(hemisphere.hemisphere(empty, AccelerationStructure { handle: null }, Vec4s { data: null },
+                                                               vec2(0.0, 0.0), zero_mat4(), vec2(0.0, 0.0), 0.0, 0.0, 0.0),
+                                         vkspirv.HEMISPHERE_RQ_QUOTED_VERT, vkspirv.HEMISPHERE_RQ_QUOTED_FRAG,
+                                         vkspirv.HEMISPHERE_RQ_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    if g_motion_kept_pass != null && g_gather_pass != null && g_spread_pass != null && g_hemisphere_pass != null { return true }
+    signals_drop()
+    g_signals_refused = true
+    io.stderr_write("ae3d: the occlusion's rays stay in the scene's shader, their own pass would not make (${vkdevice.last_error()})\n")
+    return false
+}
+
+fn signals_drop() {
+    vkquote.pass_free(g_motion_kept_pass as *QuotedPass)
+    g_motion_kept_pass = null
+    vkquote.pass_free(g_gather_pass as *QuotedPass)
+    g_gather_pass = null
+    vkquote.pass_free(g_spread_pass as *QuotedPass)
+    g_spread_pass = null
+    vkquote.pass_free(g_hemisphere_pass as *QuotedPass)
+    g_hemisphere_pass = null
+    vksignal.release(g_hidden as *Signal)
+    g_hidden = null
+    g_hemisphere_on = false
+    g_signals_refused = false
+}
+
+// Every frame of the window's, before its scene pass opens: whether it traces
+// the occlusion apart. The motion vectors of the last frame are put aside
+// then, before the scene's draws write this one's over them.
+hemisphere_begin(on: bool) {
+    g_hemisphere_on = on && g_hidden != null
+    s = g_hidden as *Signal
+    if !g_hemisphere_on {
+        vksignal.forget(s)
+        return
+    }
+    if vksignal.fresh(s) || !vkhost.recording() || vkhost.pass_open() { return }
+    signal_image(g_motion_kept_pass, "velocity", vktargets.velocity_texture())
+    signal_pass(g_motion_kept_pass, 0, vksignal.framebuffer(s, vksignal.MOTION), vksignal.motion_width(s), vksignal.motion_height(s))
+}
+
+// This frame's rays over the depth just resolved, and the picture made of
+// them, for draw_occlusion to lay beside its own.
+fn trace_hemisphere() {
+    if !frame_sets_now() {
+        g_hemisphere_on = false
+        return
+    }
+    s = g_hidden as *Signal
+    s.span = g_ssao_radius
+    w = vksignal.width(s)
+    h = vksignal.height(s)
+    lens = (g_upscale_camera as float[])[0..20]
+    block = vkdesc.block(vkdesc.PROGRAM_SCENE)
+    q = vkquote.shader(g_hemisphere_pass as *QuotedPass)
+    _a = gpu.set_vec2(q, "size", w * 1.0, h * 1.0)
+    _b = gpu.set_mat4_f32(q, "inv_view_projection", block + vkscene.OFF_INVVIEWPROJECTION)
+    _c = gpu.set_vec2(q, "depth_w", lens[16], lens[17])
+    _d = gpu.set_float(q, "start", hemisphere.START)
+    _e = gpu.set_float(q, "reach", g_ssao_radius)
+    _f = gpu.set_float(q, "frame", ((block + vkscene.OFF_RAYFRAME) as int[])[0..1][0] % 4096 as float)
+    signal_depth(g_hemisphere_pass)
+    stamp_through(STAMP_SIGNAL_START)
+    signal_pass(g_hemisphere_pass, 0, vksignal.framebuffer(s, vksignal.RAW), w, h)
+    stamp_through(STAMP_SIGNAL_TRACED)
+    settle(s, 0)
+}
+
+// What signal `s` found this frame, in its RAW, gathered into its history and
+// spread over the surface, and back in its RAW for the scene to read. `k` is
+// which signal of the frame it is, from 0. By the camera depth of this frame
+// and by upscale_camera's matrix.
+fn settle(s: *Signal, k: int) {
+    w = vksignal.width(s)
+    h = vksignal.height(s)
+    raw = vksignal.texture(s, vksignal.RAW)
+    lens = (g_upscale_camera as float[])[0..20]
+    // With no history this frame's stands in for it, unread: an image never
+    // written must not be bound (#405).
+    fresh = 0.0
+    old = vksignal.texture(s, vksignal.history(s))
+    moved = vksignal.texture(s, vksignal.MOTION)
+    if vksignal.fresh(s) {
+        fresh = 1.0
+        old = raw
+        moved = raw
+    }
+    g = vkquote.shader(g_gather_pass as *QuotedPass)
+    _a = gpu.set_vec2(g, "size", w * 1.0, h * 1.0)
+    _b = gpu.set_float(g, "fresh", fresh)
+    _c = gpu.set_float(g, "most", s.most)
+    _d = gpu.set_vec2(g, "depth_w", lens[16], lens[17])
+    _e = gpu.set_mat4(g, "last_from_now", g_upscale_camera)
+    signal_image(g_gather_pass, "raw", raw)
+    signal_image(g_gather_pass, "history", old)
+    signal_image(g_gather_pass, "motion", moved)
+    signal_depth(g_gather_pass)
+    gathered = vksignal.gathered(s)
+    signal_pass(g_gather_pass, k, vksignal.framebuffer(s, gathered), w, h)
+    vksignal.turned(s)
+    stamp_through(STAMP_SIGNAL_GATHERED)
+    // Twice over, the second time half as wide and turned by half a step
+    // between two places: what the first left between its places.
+    turn = 0.0
+    if folding() {
+        turn = ((g_frame_serial % 4096) as float) * 0.6180339887
+        turn = turn - ((turn as int) as float)
+    }
+    spread_into(s, k * 2, vksignal.texture(s, gathered), vksignal.BETWEEN, s.widest * h, turn)
+    spread_into(s, k * 2 + 1, vksignal.texture(s, vksignal.BETWEEN), vksignal.RAW, s.widest * h * 0.5, turn + 0.19098300562)
+    stamp_through(STAMP_SIGNAL_SPREAD)
+}
+
+fn spread_into(s: *Signal, draw: int, from: int, to: int, widest: float, turn: float) {
+    w = vksignal.width(s)
+    h = vksignal.height(s)
+    block = vkdesc.block(vkdesc.PROGRAM_SCENE)
+    q = vkquote.shader(g_spread_pass as *QuotedPass)
+    told = 0.0
+    if s.told { told = 1.0 }
+    _a = gpu.set_vec2(q, "size", w * 1.0, h * 1.0)
+    _b = gpu.set_mat4_f32(q, "inv_view_projection", block + vkscene.OFF_INVVIEWPROJECTION)
+    _c = gpu.set_mat4_f32(q, "view_projection", block + vkscene.OFF_VIEWPROJECTION)
+    _d = gpu.set_float(q, "widest", widest)
+    _e = gpu.set_float(q, "span", s.span)
+    _f = gpu.set_float(q, "told", told)
+    _g = gpu.set_float(q, "turn", turn)
+    signal_image(g_spread_pass, "signal", from)
+    signal_depth(g_spread_pass)
+    signal_pass(g_spread_pass, draw, vksignal.framebuffer(s, to), w, h)
+}
+
+// `handle` (a texture of the table) for the image the quoted pass `p` names
+// `name`.
+fn signal_image(p: ptr, name: string, handle: int) {
+    quoted_image(p as *QuotedPass, name, vktexture.view(handle), vktexture.sampler_of(handle))
+}
+
+// The camera depth of this frame for the quoted pass `p`.
+fn signal_depth(p: ptr) {
+    quoted_image(p as *QuotedPass, "depth", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+}
+
+// The quoted pass `p` over the whole of `framebuffer`, a half float image `w`
+// by `h`, with the images named before.
+fn signal_pass(p: ptr, draw: int, framebuffer: @keep ptr, w: int, h: int) {
+    begin_pass(vktargets.hdr_pass(), framebuffer, w, h, 0)
+    vkhost.set_pass_open(true)
+    viewport(w, h)
+    draw_quoted_with(p as *QuotedPass, draw)
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+}
+
 draw_occlusion() -> bool {
     if !vkhost.recording() || vkhost.pass_open() || !g_ssao_enabled || g_light_only || g_ssao_pass == null || g_capture_bypass { return false }
     if vktargets.occlusion_framebuffer() == null || vktargets.camdepth_view() == null { return false }
@@ -4772,8 +4993,20 @@ draw_occlusion() -> bool {
     block = vkdesc.block(vkdesc.PROGRAM_SCENE)
     size = ((block + vkscene.OFF_SCREENSIZE) as f32[])[0..2]
     eye = ((block + vkscene.OFF_VIEWPOS) as f32[])[0..3]
-    _r = gpu.set_float(s, "radius", g_ssao_radius)
+    // With the rays' answer beside it, the screen's is of what is nearer than
+    // they begin: its places are three quarters of its radius away and more,
+    // so a radius that ends there leaves nothing for both to find.
+    near = g_ssao_radius
+    hides = 0.0
+    hidden = g_default_texture
+    if g_hemisphere_on {
+        if near > hemisphere.START / 0.75 { near = hemisphere.START / 0.75 }
+        hides = g_ssao_intensity
+        hidden = vksignal.texture(g_hidden as *Signal, vksignal.RAW)
+    }
+    _r = gpu.set_float(s, "radius", near)
     _i = gpu.set_float(s, "intensity", g_ssao_intensity)
+    _h = gpu.set_float(s, "hides", hides)
     // Another turn of the noise a frame only where the frames are averaged.
     frame = 0
     if folding() { frame = (g_frame_serial % 64) as int }
@@ -4787,7 +5020,9 @@ draw_occlusion() -> bool {
     begin_pass(vktargets.hdr_pass(), vktargets.occlusion_framebuffer(), w, h, 0)
     vkhost.set_pass_open(true)
     viewport(w, h)
-    draw_quoted(g_ssao_pass as *QuotedPass, 0, vktargets.camdepth_view(), vktargets.camdepth_sampler())
+    signal_depth(g_ssao_pass)
+    signal_image(g_ssao_pass, "hidden", hidden)
+    draw_quoted_with(g_ssao_pass as *QuotedPass, 0)
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
     return true
@@ -5809,9 +6044,18 @@ draw_quoted_params(p: *QuotedPass, draw: int, params: ptr) {
     if vkquote.textures(p) > QUOTED_TEXTURES { return }
     set = vkquote.prepare_with(p, g_frame, draw, (g_quoted_views as ptr[])[0..QUOTED_TEXTURES], (g_quoted_samplers as ptr[])[0..QUOTED_TEXTURES], params, null)
     if set == null { return }
+    // One that traces reads the scene's sets after its own, as the scene's
+    // surfaces do.
+    if vkquote.reads_scene(p) && !frame_sets_now() { return }
     bind_pipeline(vkquote.pipeline(p))
-    (g_set_cell as ptr[])[0..1][0] = set
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, g_set_cell, 0, null)
+    if vkquote.reads_scene(p) {
+        g_depth_block = false
+        vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, vkdesc.SCENE_SETS,
+                                   vkdesc.scene_sets(g_frame, set), 0, null)
+    } else {
+        (g_set_cell as ptr[])[0..1][0] = set
+        vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, g_set_cell, 0, null)
+    }
     bind_vertices(0, vkmesh.vertex_buffer(g_screen_quad))
     bind_vertices(1, identity_buffer())
     bind_vertices(2, empty_skin_buffer())
@@ -6107,7 +6351,8 @@ upscale_chain(source: int, sw: int, sh: int) -> int {
     return made
 }
 
-// This frame's camera for the upscaler over time, before the frame's draws:
+// This frame's camera for what gathers over time, the upscaler and a signal of
+// the screen's (settle), before the frame's draws:
 // the view-projection it is drawn with, nudge and all, the one the last frame
 // was drawn with, without, and the nudge in texture space. Both are
 // column-major doubles, OpenGL-shaped; Vulkan's clip correction goes in here.
@@ -6764,6 +7009,7 @@ dlss_recover() {
 history_drop() {
     g_dlss_reset = true
     vktargets.set_taa_history(false)
+    vksignal.forget(g_hidden as *Signal)
     vkfog.forget_history()
 }
 
