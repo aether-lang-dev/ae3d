@@ -173,6 +173,10 @@ Knocked down, a figure's joints hold the pose the blow met it in while its legs 
 
 `ae3d.falls` reads a take: when its hips leave their stand and come down, how high they are between, and the way it goes. It needs the place it was captured in, so a take with its root motion taken out is refused. The fall a figure goes down by is in its state, so one joining sees the same fall. `tests/test_falls.ae` holds it to three captures of CMU's subject 90 (`tests/fixtures/people/README.md`), `tests/test_knockdowns.ae` to the state.
 
+### Drawn from the bodies
+
+A falling or lying figure is drawn from its bodies: each bone takes its body's turn, and the pelvis its place. A clavicle and `spine_02` have no body unless the figure was given the physics asset's, so each is turned by the least turn that puts the bone it carries (an upper arm, the chest) where that one's body is. Left as the animation had them, a shoulder was drawn 6 to 10 cm off its body, and a hand went up to 5.3 cm through the floor its forearm lay on. They come over in 0.2 s as the figure starts to fall. On its feet a figure keeps its animation's shoulders, which its hands' holds are solved with.
+
 ### Struck by a car
 
 A car striking a person is a knockdown the bodies feel through their contacts, not a blow the game computes. What the engine gives, and what the plaza (`tools/plaza_showcase.ae`, a scene in the repository) does with it:
