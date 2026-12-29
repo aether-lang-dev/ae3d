@@ -31,7 +31,7 @@ exports (
     image_view, swapchain, surface_empty, width, height, render_width, render_height, render_scale, set_render_scale, scaled,
     scene_pass, scene_pass_first, scene_pass_rest, scene_pass_middle,
     shadow_pass, camdepth_pass, hdr_pass, make_hdr_load_pass, ldr_pass, post_pass, scene_framebuffer, post_framebuffer,
-    resolve_framebuffer, colour_samples_view, ldr_texture, ldr_framebuffer,
+    resolve_framebuffer, colour_samples_view, motion_pass, motion_framebuffer, motion_samples_view, ldr_texture, ldr_framebuffer,
     shadow_framebuffer, shadow_view, shadow_sampler, shadow_image, live_shadow_targets, shadow_made, shadow_stale, shadow_remake, shadow_ready, set_shadow_ready,
     lamp_pass, lamp_framebuffer, lamp_static_framebuffer, lamp_image, lamp_static_image, lamp_view, lamp_sampler,
     lamp_generation, create_lamp_target, destroy_lamp_target,
@@ -183,6 +183,7 @@ var g_is_view = false
 // texture the composite writes when FXAA runs over its result.
 var g_scene_framebuffer: ptr = null
 var g_resolve_framebuffer: ptr = null
+var g_motion_framebuffer: ptr = null   // the vectors', of a multisampled frame
 var g_post_framebuffers: ptr = null // VkFramebuffer[image_count]
 var g_post_texture = 0
 var g_ldr_texture = 0
@@ -269,6 +270,7 @@ var g_cell: ptr = null
 // A view's (#866): the final composite's pass, which ends in the layout a
 // material samples it in, shared by every view; and the registered
 // texture of a view's final image (the swapped one's, 0 for the frame).
+var g_motion_pass: ptr = null          // the vectors' format, sampled after: the nearest samples' (motion_resolve)
 var g_view_pass: ptr = null
 var g_view_texture = 0
 
@@ -353,6 +355,9 @@ post_pass() -> ptr { return g_post_pass }
 scene_framebuffer() -> ptr { return g_scene_framebuffer }
 resolve_framebuffer() -> ptr { return g_resolve_framebuffer }
 colour_samples_view() -> ptr { return view_of(g_colour) }
+motion_pass() -> ptr { return g_motion_pass }
+motion_framebuffer() -> ptr { return g_motion_framebuffer }
+motion_samples_view() -> ptr { return view_of(g_velocity) }
 ldr_texture() -> int { return g_ldr_texture }
 ldr_framebuffer() -> ptr { return g_ldr_framebuffer }
 post_framebuffer(index: int) -> ptr {
@@ -527,8 +532,7 @@ create_velocity() -> bool {
     g_velocity_format = vk.FORMAT_R16G16_SFLOAT
     if g_samples != vk.SAMPLE_COUNT_1_BIT {
         made = vkhost.image(g_render_width, g_render_height, 1, g_velocity_format, g_samples,
-                            vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
-                            vk.IMAGE_ASPECT_COLOR_BIT)
+                            vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT, vk.IMAGE_ASPECT_COLOR_BIT)
         if made.image == null { return false }
         g_velocity = kept(made)
     }
@@ -854,8 +858,11 @@ scene_render_pass(part: int, guided: bool = false) -> ptr {
         final2 = attached
     }
     attachment(a + 2 * size, g_velocity_format, g_samples, vk.ATTACHMENT_LOAD_OP_CLEAR, store2, vk.IMAGE_LAYOUT_UNDEFINED, final2)
-    // 3, when MSAA is on: the vectors resolved by the pass. A vector is not
-    // light, so the average of a pixel's samples is its motion.
+    // 3, when MSAA is on: the vectors resolved by the pass, the average of a
+    // pixel's samples. On an outline that is a motion between two surfaces',
+    // so a frame whose vectors are read ends its second half with the samples
+    // of both the vectors and the depth kept, and takes the nearest's
+    // (ae3d.shaders.resolve, motion_resolve).
     attachment(a + 3 * size, g_velocity_format, vk.SAMPLE_COUNT_1_BIT, vk.ATTACHMENT_LOAD_OP_DONT_CARE,
                vk.ATTACHMENT_STORE_OP_STORE, vk.IMAGE_LAYOUT_UNDEFINED, read)
 
@@ -901,6 +908,12 @@ scene_render_pass(part: int, guided: bool = false) -> ptr {
         a2 = (a + 2 * size) as *VkAttachmentDescription
         a2.loadOp = vk.ATTACHMENT_LOAD_OP_LOAD
         a2.initialLayout = attached
+        if part == 2 && multisampled {
+            a1.storeOp = vk.ATTACHMENT_STORE_OP_STORE
+            a1.finalLayout = read
+            a2.storeOp = vk.ATTACHMENT_STORE_OP_STORE
+            a2.finalLayout = read
+        }
     }
 
     subpass = calloc(1, sizeof(VkSubpassDescription)) as *VkSubpassDescription
@@ -1111,9 +1124,10 @@ create_passes() -> bool {
         return false
     }
     g_hdr_pass = post_render_pass(g_scene_format, read)
+    g_motion_pass = post_render_pass(g_velocity_format, read)
     g_ldr_pass = post_render_pass(g_color_format, read)
     g_post_pass = post_render_pass(g_color_format, present)
-    if g_hdr_pass == null || g_ldr_pass == null || g_post_pass == null {
+    if g_hdr_pass == null || g_motion_pass == null || g_ldr_pass == null || g_post_pass == null {
         vkdevice.fail("post vkCreateRenderPass failed")
         return false
     }
@@ -1147,6 +1161,8 @@ destroy_passes() {
     if g_shadow_pass != null { vk.vkDestroyRenderPass(d, g_shadow_pass, null) }
     if g_lamp_pass != null { vk.vkDestroyRenderPass(d, g_lamp_pass, null) }
     if g_camdepth_pass != null { vk.vkDestroyRenderPass(d, g_camdepth_pass, null) }
+    if g_motion_pass != null { vk.vkDestroyRenderPass(d, g_motion_pass, null) }
+    g_motion_pass = null
     if g_view_pass != null { vk.vkDestroyRenderPass(d, g_view_pass, null) }
     g_view_pass = null
     g_scene_pass = null
@@ -1833,7 +1849,9 @@ create_post_target() -> bool {
     if g_samples != vk.SAMPLE_COUNT_1_BIT {
         attached[0] = post_view
         g_resolve_framebuffer = made_framebuffer(g_hdr_pass, views, 1, g_render_width, g_render_height)
-        if g_resolve_framebuffer == null {
+        attached[0] = vktexture.view(g_velocity_texture)
+        g_motion_framebuffer = made_framebuffer(g_motion_pass, views, 1, g_render_width, g_render_height)
+        if g_resolve_framebuffer == null || g_motion_framebuffer == null {
             free(views)
             vkdevice.fail("resolve vkCreateFramebuffer failed")
             return false
@@ -2749,6 +2767,8 @@ destroy_frame() {
     g_scene_framebuffer = null
     if g_resolve_framebuffer != null { vk.vkDestroyFramebuffer(d, g_resolve_framebuffer, null) }
     g_resolve_framebuffer = null
+    if g_motion_framebuffer != null { vk.vkDestroyFramebuffer(d, g_motion_framebuffer, null) }
+    g_motion_framebuffer = null
     if g_ldr_framebuffer != null { vk.vkDestroyFramebuffer(d, g_ldr_framebuffer, null) }
     g_ldr_framebuffer = null
     if g_post_texture != 0 { vkdesc.texture_destroy(g_post_texture) }
@@ -2775,8 +2795,8 @@ destroy_frame() {
     g_image_count = 0
 }
 // --- generated by scripts/gen_view_swap.py: the state a view swaps ---
-// 98 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
-const VIEW_CELLS = 98
+// 99 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
+const VIEW_CELLS = 99
 
 view_save(cells: ptr) {
     ptrs = (cells as ptr[])[0..VIEW_CELLS]
@@ -2836,50 +2856,51 @@ view_save(cells: ptr) {
     if g_is_view { ints[102] = 1 } else { ints[102] = 0 }
     ptrs[52] = g_scene_framebuffer
     ptrs[53] = g_resolve_framebuffer
-    ptrs[54] = g_post_framebuffers
-    ints[110] = g_post_texture
-    ints[112] = g_ldr_texture
-    ptrs[57] = g_ldr_framebuffer
-    ptrs[58] = g_camdepth_framebuffer
-    ptrs[59] = g_camdepth
-    ptrs[60] = g_camdepth_sampler
-    ints[122] = g_camdepth_width
-    ints[124] = g_camdepth_height
-    ints[126] = g_camdepth_serial
-    ptrs[64] = g_ssr_framebuffer
-    ints[130] = g_ssr_reflect_texture
-    ptrs[66] = g_ssr_blur_textures
-    ptrs[67] = g_ssr_blur_framebuffers
-    ints[136] = g_occlusion_texture
-    ptrs[69] = g_occlusion_framebuffer
-    ptrs[70] = g_taa_texture
-    ptrs[71] = g_taa_framebuffer
-    if g_taa_history_valid { ints[144] = 1 } else { ints[144] = 0 }
-    ints[146] = g_taa_current
-    ptrs[74] = g_upscale_textures
-    ptrs[75] = g_upscale_framebuffers
-    ptrs[76] = g_dof_textures
-    ptrs[77] = g_dof_framebuffers
-    ints[156] = g_dof_width
-    ints[158] = g_dof_height
-    ptrs[80] = g_blur_textures
-    ptrs[81] = g_blur_framebuffers
-    ints[164] = g_blur_tiles_width
-    ints[166] = g_blur_tiles_height
-    ints[168] = g_blur_width
-    ints[170] = g_blur_height
-    ints[172] = g_screen_texture
-    ptrs[87] = g_screen_framebuffer
-    ints[176] = g_screen_width
-    ints[178] = g_screen_height
-    ptrs[90] = g_over_textures
-    ptrs[91] = g_over_framebuffers
-    ints[184] = g_dlss_output
-    if g_dlss_output_fresh { ints[186] = 1 } else { ints[186] = 0 }
-    ptrs[94] = g_guide_textures
-    ptrs[95] = g_guided_framebuffer
-    ints[192] = g_view_texture
-    if g_surface_empty { ints[194] = 1 } else { ints[194] = 0 }
+    ptrs[54] = g_motion_framebuffer
+    ptrs[55] = g_post_framebuffers
+    ints[112] = g_post_texture
+    ints[114] = g_ldr_texture
+    ptrs[58] = g_ldr_framebuffer
+    ptrs[59] = g_camdepth_framebuffer
+    ptrs[60] = g_camdepth
+    ptrs[61] = g_camdepth_sampler
+    ints[124] = g_camdepth_width
+    ints[126] = g_camdepth_height
+    ints[128] = g_camdepth_serial
+    ptrs[65] = g_ssr_framebuffer
+    ints[132] = g_ssr_reflect_texture
+    ptrs[67] = g_ssr_blur_textures
+    ptrs[68] = g_ssr_blur_framebuffers
+    ints[138] = g_occlusion_texture
+    ptrs[70] = g_occlusion_framebuffer
+    ptrs[71] = g_taa_texture
+    ptrs[72] = g_taa_framebuffer
+    if g_taa_history_valid { ints[146] = 1 } else { ints[146] = 0 }
+    ints[148] = g_taa_current
+    ptrs[75] = g_upscale_textures
+    ptrs[76] = g_upscale_framebuffers
+    ptrs[77] = g_dof_textures
+    ptrs[78] = g_dof_framebuffers
+    ints[158] = g_dof_width
+    ints[160] = g_dof_height
+    ptrs[81] = g_blur_textures
+    ptrs[82] = g_blur_framebuffers
+    ints[166] = g_blur_tiles_width
+    ints[168] = g_blur_tiles_height
+    ints[170] = g_blur_width
+    ints[172] = g_blur_height
+    ints[174] = g_screen_texture
+    ptrs[88] = g_screen_framebuffer
+    ints[178] = g_screen_width
+    ints[180] = g_screen_height
+    ptrs[91] = g_over_textures
+    ptrs[92] = g_over_framebuffers
+    ints[186] = g_dlss_output
+    if g_dlss_output_fresh { ints[188] = 1 } else { ints[188] = 0 }
+    ptrs[95] = g_guide_textures
+    ptrs[96] = g_guided_framebuffer
+    ints[194] = g_view_texture
+    if g_surface_empty { ints[196] = 1 } else { ints[196] = 0 }
 }
 
 view_load(cells: ptr) {
@@ -2940,50 +2961,51 @@ view_load(cells: ptr) {
     g_is_view = ints[102] != 0
     g_scene_framebuffer = ptrs[52]
     g_resolve_framebuffer = ptrs[53]
-    g_post_framebuffers = ptrs[54]
-    g_post_texture = ints[110]
-    g_ldr_texture = ints[112]
-    g_ldr_framebuffer = ptrs[57]
-    g_camdepth_framebuffer = ptrs[58]
-    g_camdepth = ptrs[59]
-    g_camdepth_sampler = ptrs[60]
-    g_camdepth_width = ints[122]
-    g_camdepth_height = ints[124]
-    g_camdepth_serial = ints[126]
-    g_ssr_framebuffer = ptrs[64]
-    g_ssr_reflect_texture = ints[130]
-    g_ssr_blur_textures = ptrs[66]
-    g_ssr_blur_framebuffers = ptrs[67]
-    g_occlusion_texture = ints[136]
-    g_occlusion_framebuffer = ptrs[69]
-    g_taa_texture = ptrs[70]
-    g_taa_framebuffer = ptrs[71]
-    g_taa_history_valid = ints[144] != 0
-    g_taa_current = ints[146]
-    g_upscale_textures = ptrs[74]
-    g_upscale_framebuffers = ptrs[75]
-    g_dof_textures = ptrs[76]
-    g_dof_framebuffers = ptrs[77]
-    g_dof_width = ints[156]
-    g_dof_height = ints[158]
-    g_blur_textures = ptrs[80]
-    g_blur_framebuffers = ptrs[81]
-    g_blur_tiles_width = ints[164]
-    g_blur_tiles_height = ints[166]
-    g_blur_width = ints[168]
-    g_blur_height = ints[170]
-    g_screen_texture = ints[172]
-    g_screen_framebuffer = ptrs[87]
-    g_screen_width = ints[176]
-    g_screen_height = ints[178]
-    g_over_textures = ptrs[90]
-    g_over_framebuffers = ptrs[91]
-    g_dlss_output = ints[184]
-    g_dlss_output_fresh = ints[186] != 0
-    g_guide_textures = ptrs[94]
-    g_guided_framebuffer = ptrs[95]
-    g_view_texture = ints[192]
-    g_surface_empty = ints[194] != 0
+    g_motion_framebuffer = ptrs[54]
+    g_post_framebuffers = ptrs[55]
+    g_post_texture = ints[112]
+    g_ldr_texture = ints[114]
+    g_ldr_framebuffer = ptrs[58]
+    g_camdepth_framebuffer = ptrs[59]
+    g_camdepth = ptrs[60]
+    g_camdepth_sampler = ptrs[61]
+    g_camdepth_width = ints[124]
+    g_camdepth_height = ints[126]
+    g_camdepth_serial = ints[128]
+    g_ssr_framebuffer = ptrs[65]
+    g_ssr_reflect_texture = ints[132]
+    g_ssr_blur_textures = ptrs[67]
+    g_ssr_blur_framebuffers = ptrs[68]
+    g_occlusion_texture = ints[138]
+    g_occlusion_framebuffer = ptrs[70]
+    g_taa_texture = ptrs[71]
+    g_taa_framebuffer = ptrs[72]
+    g_taa_history_valid = ints[146] != 0
+    g_taa_current = ints[148]
+    g_upscale_textures = ptrs[75]
+    g_upscale_framebuffers = ptrs[76]
+    g_dof_textures = ptrs[77]
+    g_dof_framebuffers = ptrs[78]
+    g_dof_width = ints[158]
+    g_dof_height = ints[160]
+    g_blur_textures = ptrs[81]
+    g_blur_framebuffers = ptrs[82]
+    g_blur_tiles_width = ints[166]
+    g_blur_tiles_height = ints[168]
+    g_blur_width = ints[170]
+    g_blur_height = ints[172]
+    g_screen_texture = ints[174]
+    g_screen_framebuffer = ptrs[88]
+    g_screen_width = ints[178]
+    g_screen_height = ints[180]
+    g_over_textures = ptrs[91]
+    g_over_framebuffers = ptrs[92]
+    g_dlss_output = ints[186]
+    g_dlss_output_fresh = ints[188] != 0
+    g_guide_textures = ptrs[95]
+    g_guided_framebuffer = ptrs[96]
+    g_view_texture = ints[194]
+    g_surface_empty = ints[196] != 0
 }
 
 // Every variable as a frame with nothing made has it.
@@ -3042,6 +3064,7 @@ view_reset() {
     g_is_view = false
     g_scene_framebuffer = null
     g_resolve_framebuffer = null
+    g_motion_framebuffer = null
     g_post_framebuffers = null
     g_post_texture = 0
     g_ldr_texture = 0

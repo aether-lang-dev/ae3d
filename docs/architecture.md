@@ -61,10 +61,12 @@ engine.run(e)
 `engine.loading_share` goes from 0 to 1 and never back;
 `engine.loading_steps` gives the steps made and the steps known of, and
 `engine.loading_what` names what is being made. A program that loads its
-world in a script's `start` counts its own steps in:
+world in the `start` of a behaviour of the engine's (`engine.behaviour_new`)
+counts its own steps in:
 `engine.loading_expect(e, 40)` before, then `engine.loading_step(e, "the
 trees")` as each begins, which also answers the window and draws the screen.
-`engine.loading(e)` is false from the first frame on. A window closed
+`engine.loading(e)` is false from the first frame on. A game object's script
+starts in that frame, before its first update, and is no part of this. A window closed
 meanwhile goes at once: the driver finishes the pipelines it is making, no
 other is begun, the scripts not started yet are not started, and `engine.run`
 returns.

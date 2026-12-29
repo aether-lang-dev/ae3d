@@ -1220,6 +1220,15 @@ the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
 is the resolved target, which is what an upscaler is handed (#324).
 
+With MSAA a pixel on an outline holds samples of two surfaces, and a render
+pass resolves them by their mean, which is the motion of neither: a post that
+stands before a far wall was looked for halfway between the two as the camera
+passed. In a frame whose vectors something reads (the temporal pass, the
+upscaler over time, DLSS, motion blur) a Vulkan frame's vectors are resolved
+by a pass of their own instead, each pixel's that of its nearest sample
+(`motion_resolve` in `ae3d.shaders.resolve`, #2078), as its depth is: 0.1 ms
+more at 2560x1440 with four samples on an RTX 4070 Ti. OpenGL keeps the mean.
+
 ### Render scale
 
 `engine.set_render_scale(e, scale)` (0.25..1; `AE3D_RENDER_SCALE=50` for
@@ -1329,15 +1338,21 @@ Each frame:
   sequence (2, 3) in turn, 8 s^2 of them for a frame s times the scene's size (32
   at half, 18 at two thirds), and its textures are sampled one mip finer than
   the window's density.
-- **This frame's light at a pixel** is Catmull-Rom's cubic over the nine texels
-  about it, by their true distances with the nudge taken out, held to the range
-  of the nine. What it is worth is how near its nearest texel fell:
-  exp(-2 d^2), d in pixels of the window.
+- **This frame's light at a pixel** is the nine texels about it, each weighed by
+  exp(-3 d^2) of its true distance d in pixels of the window, the nudge taken
+  out, and what it is worth is those weights added up. The frames together are
+  so one mean of every texel that fell near the pixel, as sharp as the window's
+  size allows, where a curve through the scene's own texels stays as wide as
+  they are however many frames are added. A pixel without a history has that
+  curve (Catmull-Rom's), since one frame leaves gaps between its texels.
 - **The history** is read where the pixel's surface was, by the motion vector of
   the nearest surface of the nine, and the two are averaged by what each is
-  worth, up to 31 frames. The history is held to the colours of the nine, their
-  whole range where the pixel stands still and one deviation about their mean
-  where it moves by a pixel or more.
+  worth, up to 31 frames. The history is held to the range of the nine's
+  colours. Each read between pixels blurs it a little: of a detail four pixels
+  wide, the finest a scene of half the size holds, half a pixel off costs 0.116.
+  A history counts for no more frames than cost that much together, so a pan is
+  made of the last few frames where the picture moves by parts of a pixel, and
+  of all of them where it stands or moves by whole ones.
 - **Uncovered ground.** Beside its light the history holds the depth of what it
   saw and how many frames are in it, in the one half float of the alpha. Where
   that depth is nearer than this frame's surface could have been, what stood in
@@ -1356,23 +1371,39 @@ with the scale, the mip bias, the nearest depth's motion vector, the depth test
 for what was uncovered, thin features kept, the history held to a box in YCoCg,
 and a sharpen after. The code is written from that description and is this
 repository's own; none of the FidelityFX source (MIT licensed) was read to write
-it. It differs in what it is made of: Catmull-Rom over nine texels where FSR 2
+it. It differs in what it is made of: a Gaussian over nine texels where FSR 2
 has Lanczos over twenty-five; one pass and one history where it has several
 of each; thin features told by depth where it tells
 them by contrast; and no mask by which a program marks what has no motion
 vector.
 
+A program that asks for it below the window's size before `engine.run` is drawn
+without MSAA, as with DLSS: it is the antialiasing too, and a texel's mean of
+four samples is a picture already blurred. `AE3D_MSAA` stands over that, and one
+that turns to it while it runs keeps the samples it has, with a softer picture.
+
 So what it does **not** know: a thin line that differs from the ground in light
 and not in depth (paint on a road) is held to the nine texels, and flickers more
 than DLSS leaves it; smoke, rain and glass write no motion vectors, and are held
-by the nine's range alone.
+by the nine's range alone. And in a pan by parts of a pixel it has few frames to
+go by: a row of straight edges between two strong lights is then drawn better by
+the spatial one, which turns its filter along them (0.065 from the full-size
+picture against 0.086, of white's root).
 
 It holds two window-size, scene-format targets while it draws, and a third for
 the sharpen (`rcas` above, skipped at a sharpness of 0). A program's own pass
 before the tone curve is handed the light with that state in its alpha when the
 sharpness is 0. By reading, a pixel of the window costs 9 reads of the light, 10
-of depth and motion and 6 of the history, 4 more where a thin thing is kept; the
-time is not measured yet (#2028).
+of depth and motion and 6 of the history, 4 more where a thin thing is kept. On an
+RTX 4070 Ti, 2560x1440 from 1280x720 in `examples/race_track`, the passes after
+the scene take 0.18 to 0.24 ms with its sharpen, where the spatial upscaler's
+two take 0.18 to 0.20 and the bilinear picture 0.01.
+
+A quarter of the window's pixels, standing still (above) and panning at 3.6 m/s
+(below): bilinear, the spatial upscaler, the one over time, and the picture of
+many samples it is held to:
+
+![Four pictures of a grid of cubes, still and panning](images/upscale-over-time.png)
 
 `tests/test_gpu_upscale_time` runs the pass on the CPU over pictures with known
 answers (a still disc, stripes finer than a texel, a wall that passes, ground
@@ -2170,7 +2201,8 @@ frame's exposure is steered from it, the way an eye adapts:
   to 320 texels across (OpenGL: a blit and `glGenerateMipmap`; Vulkan: a
   blit chain after the composite), read back two frames late through a
   ring of buffers, so nothing waits on the frame just drawn; each texel
-  then taken through the exposure its frame was drawn at and the tone
+  then taken through the exposure its frame was drawn at, less the scene's
+  compensation (below), and the tone
   curve, for the frame's mean linear luminance as it showed and the share
   of it near white (light averages where shown values do not, so the
   halving is of the light);
@@ -2213,9 +2245,18 @@ meter; on a spot over the box at full strength the box settles at the key
 A scene lit by physical light needs an exposure as a camera does: a night
 street under its lamps is stops darker than a noon square.
 `engine.set_exposure(e, stops)` (the Rendering component's `exposure`,
-saved with the scene) draws the frame at 2 to that, and with the
-adaptation on moves the key it settles toward and its range by as much.
-The zombie street is shown 1.5 stops up.
+saved with the scene) draws the frame at 2 to that.
+
+With the adaptation on it is a camera's exposure compensation (#2079): the
+frame is drawn that many stops over what the meter settles at, whatever is
+in it. The meter reads the frame's light without it, so its key, its budget
+of white and its range of stops are of the frame it would have drawn, and
+none of them takes the setting back. A meter that sees the bias answers it:
+under a covered sky over a quarter of the view, 0.6, 1.2 and 1.8 stops asked
+for gave 0.47, 0.46 and 0.46, because the sky's white met the budget each
+time, where a grey day under a pale sky is what a photographer adds a stop
+for. The sky goes nearer white by it, and the tone curve holds what it can: a
+sky settled at 0.57 of white shows at 0.77 a stop up, and keeps its shapes.
 
 The street's chase frame, 240 frames in, drawn at 2560x1440 (a 1280x720
 window on a 2x display, M1 Pro); a frame of a simulation stepped by the
@@ -3727,6 +3768,21 @@ its horizon:
 
 ![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
 
+And materials as they were (left) and as they are lit by the rules above: paint
+and lacquer, skin, snow, polished and brushed steel, cloth and rubber, on dry
+and wet ground, with the sun behind, low against the camera, and by one lamp at
+night. A highlight keeps its whole peak, a metal mirrors in its own colour, and
+the side away from a lamp is dark:
+
+![Eight materials under the sun, against it and by a lamp, before and after](images/materials-one-rule.jpg)
+
+The same rule in `examples/nocturne` (above) and `examples/atrium` (below),
+before on the left and after on the right. Bronze and gold are as deep as their
+own colour, and a lamp's mirror image on a polished floor is as bright as the
+lamp makes it:
+
+![Two halls lit by lamps, before and after](images/lamps-one-rule.jpg)
+
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
 
@@ -4078,9 +4134,12 @@ What it leaves alone:
 - A stream that changes is drawn whole, in its own order, until it is
   still again. Clustering it again is one pass over its copies, 55 µs for
   2,401.
-- Some streams are never clustered: crowds, points, what blends (its
-  copies' order is the order they blend in), and streams of fewer than 32
-  copies, where the extra draws would cost more than they save.
+- Some streams are never clustered: points, what blends (its
+  copies' order is the order they blend in), copies posed by one skeleton,
+  and streams of fewer than 32 copies, where the extra draws would cost more
+  than they save.
+- A crowd posed from a pose bank is clustered as it moves, on Vulkan
+  ([crowds.md](crowds.md#drawn-by-its-clusters)). OpenGL draws it whole.
 - The pick pass draws a stream whole: it reads which copy is under a pixel,
   and the copy's place is turned back into the copy. On OpenGL 4.1, which
   has no first instance to draw from, each run points the copies'
@@ -4230,9 +4289,15 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   model's. Its materials are drawn in the opaque pass: a cutout is kept, a
   blend is not. Its own transform plays no part: it is drawn through the
   copies' matrices.
-- Levels need a clustered stream: still, opaque, not a crowd or points, of
-  32 copies or more. A stream that is moving is drawn whole at full detail
-  until it is still again.
+- Levels need a clustered stream: opaque and still, or a crowd posed from a
+  pose bank, standing or walking (Vulkan; OpenGL draws such a crowd at full
+  detail). A level those copies could never be drawn at is refused: the call
+  returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
+  So go levels for points, for a crowd sorted on the device, for copies posed
+  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
+  model with levels is clustered from one copy on, in four cells at the least,
+  where one without is left whole under 32 copies. A stream that is moving is
+  drawn whole at full detail until it is still again.
 - Both renderers, every pass above. OpenGL 4.1 has no first instance, so a
   level's runs point its vertex array's copy attributes at each run's first
   place, as the culling's do.
@@ -4412,9 +4477,30 @@ refits each frame the figure is selected. It consumes one slot in the
 existing skinned figure budget. Models outside the budget still cast
 into the shadow maps.
 
-Use an opaque, single-material mesh. Material groups, cutouts, morphs,
-an incompatible skin or a static mesh visible in ray reflections keep
-the original geometry. The full mesh stays resident for these cases.
+Use an opaque model. One with a cutout or a transparent material, morphs or
+an incompatible skin keeps the original geometry. The full mesh stays
+resident for these cases. A model of several materials gives the probes
+their mean, as it does without a proxy. With ray reflections on a static model is in the
+structure twice, its proxy for the rays above and its own mesh for the
+mirrors, which read its normals and UVs (#1993).
+
+An instanced model's copies need no proxy for their distance. Each is met
+at the level the camera draws it at (`core.model_add_instance_lod`), by
+every kind of ray, and one hidden past its last distance is not met. So a
+shadow agrees with the surface it falls on. A mirror loses nothing by it:
+the way from the eye over the glass to a copy is at least as long as the way
+straight to it, so no copy shows larger in a flat or bulging mirror than the
+picture draws it. A stand-in (`core.model_add_instance_stand_in`), a picture
+turned to the camera, is met as the mesh that casts its shadow.
+
+![Balls of 6,000 triangles in distance levels of 120 and 30 over a smooth floor, drawn as far as 60 m: on the left the rays met all of them at full detail, on the right as they are drawn](images/ray-levels.jpg)
+
+Over 9,600 standing copies of 20,000 triangles with two levels, at 1920x1080
+on an RTX 4070 Ti, the shadow, occlusion and mirror rays take 0.14 ms where
+they took 0.16 at full detail, and 0.09 with a proxy of 120 triangles, whose
+second set of records adds 0.02 ms to the structure. The camera going by at
+20 m/s has 40 records of 9,601 written a frame.
+
 A custom proxy costs extra GPU memory. The original mesh's vertex
 readback is unavailable while the ray pass poses only its proxy.
 
