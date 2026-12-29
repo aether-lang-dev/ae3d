@@ -16,7 +16,7 @@ oe, oc = world(g)
 owned = netanim.add(nh, oe, oc, true)                  // the host's own figure
 ```
 
-The owner asks through `netanim` instead of the character (`move`, `look`, `look_ahead`, `look_free`, `aim`, `aim_off`, `keep_place`, and the events `hit`, `knock`, `get_up`, `act`, `die`), steps its engine, and closes the tick:
+The owner asks through `netanim` instead of the character (`move`, `look`, `look_ahead`, `look_free`, `aim`, `aim_off`, `keep_place`, and the events `hit`, `knock`, `get_up`, `act`, `die`, `use`, `leave`), steps its engine, and closes the tick:
 
 <!-- example: examples/docs/net_figure.ae#owner -->
 ```aether
@@ -54,9 +54,19 @@ On 2026-11-19 at `bea4c991`, `examples/docs/net_figure.ae` (the mannequin standi
 - **A ragdoll as physics state.** While a figure is down, ten times a second (`RAGDOLL_EVERY` 6 ticks; once a second once a dead one rests) each body's place (a tenth of a millimetre about the first body) and turn (the three smallest components of its quaternion in 15 bits each). A body off by more than 1 mm is drawn onto the owner's over the next 6 ticks, at most 5 mm a tick, keeping its velocity, so nothing is thrown. While a body falls faster than 0.3 m/s its ragdoll goes every block.
 - **A client's figure.** A figure can be a client's (`add_owned`); its blocks go to the host, which plays them as any peer does and relays them to every other client.
 
+## Using a slot
+
+A seat, a bench or a counter ([`ae3d.usable`](character.md)) is used over the network as it is alone: `netanim.use(f, slot)` walks the figure there, sits it down and plays its loop until `netanim.leave(f)` (#1009). Give every side the same usable objects, added in the same order and standing in the same places, and name them once with `netanim.usables(na, u)`; a slot's number then means the same slot everywhere.
+
+- **The host says who gets a slot.** Its own figure takes a free one at once, and `use` returns false if another has it. A client's `use` asks the host: `use_waiting(f)` until the answer comes, a trip there and back, then the figure goes, or `use_refused(f)` is true. Two clients asking for one seat in the same tick are answered in the order they reach the host.
+- **Only the use and the leaving are sent**, each stamped with its tick. The walk there, the turn, the take warped onto the seat and the way up are played by every peer from the same inputs.
+- **A late joiner starts in the middle of it**: its snapshot says what the figure is doing with which slot, and which slots' takes its graph has been given, in order.
+
+`tests/test_net_use.ae` holds it: bit for bit with no latency, within 2 cm and 2 degrees under 150 ms, 30 ms of jitter and 5% loss, a client joining in each of a use's five parts, and two clients after one stool.
+
 ## What a snapshot holds
 
-A snapshot is everything a figure is, sent reliably to a late joiner, and to a peer whose figure a state found parted (a resync): its object; the mover's state (`mover.state_write`); the character's (`character.state_write`: what it was asked, what it is doing, how it last steered); the animator's whole state with its feet, look, aims and springs (`animator.state_write`, [animator.md](animator.md#state)); physanim's (`physanim.state_write`); every body of the ragdoll, its drive powered or not with each joint's settings; and the ragdoll as its solver holds it (`physics.ragdoll_state_save`: anchors, joints' warm starts, contacts with their caches); its last inputs and the first event still to come. The graph, takes and rig are not in it: each peer builds them the same way.
+A snapshot is everything a figure is, sent reliably to a late joiner, and to a peer whose figure a state found parted (a resync): its object; the mover's state (`mover.state_write`); the character's (`character.state_write`: what it was asked, what it is doing, the slot it uses and how far into it, how it last steered); the animator's whole state with its feet, look, aims and springs (`animator.state_write`, [animator.md](animator.md#state)); physanim's (`physanim.state_write`); every body of the ragdoll, its drive powered or not with each joint's settings; and the ragdoll as its solver holds it (`physics.ragdoll_state_save`: anchors, joints' warm starts, contacts with their caches); its last inputs and the first event still to come. The graph, takes and rig are not in it: each peer builds them the same way.
 
 Sizes measured on 2026-11-18 at `6f921c0c` (on this head; #997): 12.2 KB for a standing figure, 16.6 to 17.3 KB lying or dead (a ragdoll's body set 11.9 to 12.7 KB of it); saving 12 to 62 µs, laying 20 to 49 µs.
 
