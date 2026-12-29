@@ -6,6 +6,7 @@ layout(std140, set = 0, binding = 0) uniform Params {
     vec2 scene_size;
     vec2 frame_size;
     float exposure;
+    vec4 trial;
     vec2 depth_w;
     mat4 last_from_now;
     float fresh;
@@ -154,7 +155,7 @@ void main() {
             low = min(low, c);
             high = max(high, c);
             float span = length(off * scale);
-            float near = exp(-2.0 * span * span);
+            float near = exp((0.0 - trial.x) * span * span);
             sum = sum + c * near;
             knows = knows + near;
             float d = texelFetch(depth, ivec2(texel), 0).x;
@@ -217,6 +218,11 @@ void main() {
         }
     }
     now = mix(now, sum * (1.0 / knows), clamp(frames, 0.0, 1.0));
-    float weight = knows / (knows + frames * usual);
+    vec2 between = before * frame_size + vec2(0.5, 0.5);
+    between = between - floor(between);
+    float worn_x = 4.0 * between.x * (1.0 - between.x);
+    float worn_y = 4.0 * between.y * (1.0 - between.y);
+    frames = min(frames, 1.0 / max(trial.y * (worn_x * worn_x + worn_y * worn_y), 0.001));
+    float weight = knows / (knows + frames * usual * 2.0 / trial.x);
     FragColor = vec4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)), state);
 }

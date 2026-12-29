@@ -1339,7 +1339,7 @@ Each frame:
   at half, 18 at two thirds), and its textures are sampled one mip finer than
   the window's density.
 - **This frame's light at a pixel** is the nine texels about it, each weighed by
-  exp(-2 d^2) of its true distance d in pixels of the window, the nudge taken
+  exp(-4 d^2) of its true distance d in pixels of the window, the nudge taken
   out, and what it is worth is those weights added up. The frames together are
   so one mean of every texel that fell near the pixel, as sharp as the window's
   size allows, where a curve through the scene's own texels stays as wide as
@@ -1348,7 +1348,11 @@ Each frame:
 - **The history** is read where the pixel's surface was, by the motion vector of
   the nearest surface of the nine, and the two are averaged by what each is
   worth, up to 31 frames. The history is held to the range of the nine's
-  colours.
+  colours. Each read between pixels blurs it a little: of a detail four pixels
+  wide, the finest a scene of half the size holds, half a pixel off costs 0.116.
+  A history counts for no more frames than cost that much together, so a pan is
+  made of the last few frames where the picture moves by parts of a pixel, and
+  of all of them where it stands or moves by whole ones.
 - **Uncovered ground.** Beside its light the history holds the depth of what it
   saw and how many frames are in it, in the one half float of the alpha. Where
   that depth is nearer than this frame's surface could have been, what stood in
