@@ -617,7 +617,9 @@ not bodies at all but a model each, stepped with the world.
   as dark as the tyre slipped there (`mark_dark`, #2087): nothing at the
   peak, all of it from twice the peak's slip (`MARK_FULL`). A tyre that
   touches its peak for one step leaves nothing, and a mark comes in and goes
-  out with no edge across the road; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
+  out with no edge across the road. Water over the road's texture
+  (`engine.set_wetness`) keeps the tread off it: marks are fainter and the
+  smoke thinner by that share, and a flooded road takes neither (#2041); `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
   slow slide does not billow. A lock-up is a blue-grey haze seen through:
   born about the tread's width, grown to about the wheel's size, gone in 0.35
