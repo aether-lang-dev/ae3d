@@ -72,6 +72,39 @@ The filters, set in the block or called with the Overlaps first:
 | `overlap_statics(on)` | Whether the static world is hit (true by default) |
 | `overlap_moving(on)` | Whether bodies that move are hit (true by default) |
 
+## Asked before a figure is put somewhere
+
+`physics.ragdoll_inside(r, by)` reads every bone of a figure at once: how deep
+the deepest of them would lie in something that moves (another figure's bone, a
+Rigidbody), were the figure moved by `by`. Ask it before you place a figure or
+call `character.resume`. Bones put inside another body are not always pushed
+out again: a shin put where another figure's hips and waist meet is pushed from
+both sides at once, and stays (#1090). A foot without an ankle is read with the
+calf that carries it.
+
+```aether
+room = physics.ragdoll_inside(r, core.v3_sub(to, behaviour.object_position(o)))
+if room.depth < 0.02 { behaviour.object_set_position(o, to) }
+```
+
+`object`, `ragdoll`, `bone` and `other_bone` say which thing and which bones.
+The reading is of the figure as its bodies are posed now: of one lying down, it
+tells whether there is room to lie there, not to stand.
+
+`physics.ragdoll_put_in(r)` is the same reading for the last time the figure
+was put somewhere, so a placement nobody asked about first can still be caught:
+by `character.resume`, however short the way, or by its object moved farther in
+a step than a body is driven (0.33 m at 60 steps a second). Read it three steps
+after: it takes the bodies that long to be there. Tell a shorter move of your
+own with `physics.ragdoll_mark_put(r)`. A figure getting up is not put anywhere:
+the reading stays that of its last placement. The static world is not read: a figure's
+feet touch the ground it stands on.
+
+`physics.ragdoll_in_ground(r, by)` reads the static world alone, the same way:
+how deep a figure lies in the floor, a kerb, a step or a wall. Its height does
+not tell: a person lying over a kerb has a hand on the road, under the kerb's
+top and in nothing (#1074). A contact at rest reads a few millimetres.
+
 ## Asked of models
 
 `overlap.models(hits, list, volume)` and `overlap.model(hits, m, volume)`
