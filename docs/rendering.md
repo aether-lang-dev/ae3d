@@ -1283,19 +1283,23 @@ upscaled picture:
   and shrunk along it (so it reaches along it and the staircase is averaged
   away), and the sum is held to the range of the four nearest texels so the
   cubic's negative lobes cannot ring.
-- **`rcas`**, the sharpen (skipped at a sharpness of 0). Each pixel against its
-  cross of four, per channel: out = (c - l (n + e + s + w)) / (1 - 4 l), with l
+- **`rcas`**, the sharpen (skipped at a sharpness of 0). Each pixel's luma
+  against its cross of four: out = (c - l (n + e + s + w)) / (1 - 4 l), with l
   the largest lobe (0.2 at a sharpness of 1) the pixel can take without leaving
   the range its five set, widened by a tenth of it above and a quarter below
   and never below zero light. Both limits are linear in l, so it is solved and
   not iterated: a flat area is not sharpened, a step edge gets the overshoot
-  the limits allow, a lone bright pixel is not blown up.
+  the limits allow, a lone bright pixel is not blown up. The pixel's light is
+  scaled as its luma moved, so it keeps its hue, and a neighbour counts as no
+  brighter than white (once exposed) or than four times the pixel's light,
+  whichever is more: grey road beside a small red lamp stays grey, and is no
+  darker than beside a white line.
 
 Both work on the square root of the light, the perceptual space a hand-written
 upscaler asks a linear frame to be put in: the scene is HDR (a sun is a hundred
 times a shadow) and filtering light directly makes a bright edge a staircase
 once it is tone-mapped. The root keeps the range and has an exact inverse, the
-square, and needs no exposure.
+square. The sharpen alone needs the frame's exposure, to know where white is.
 
 The algorithm's *shape* is the published description of FSR 1 (AMD's
 FidelityFX Super Resolution 1: an edge-adaptive upscale over a twelve-texel
