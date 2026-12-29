@@ -1119,7 +1119,12 @@ hall's around it. The sky in its faces is drawn without the sun's disc, as
 the sky's own capture is: the key light is the sun, and its highlight is the
 lit pass's own. Drawn into a face, a sun of a few texels at up to 512 times
 the frame's white was spread over the box by the probe's filtered levels, and
-a car carried with its probe read white (#1539).
+a car carried with its probe read white (#1539). For the same reason a light's
+highlight in a face is a fully rough surface's (#2070): where a wet road or a
+polished floor flashes depends on where the eye is, and a flash taken at the
+probe's point would be laid on everything in the box. The light is kept and
+spread, as Unreal draws its reflection captures; what the window shows of the
+road is not changed. A shader of your own reads it as `eye.wide_lights`.
 
 A probe that moves with what it is about, the car a race follows, is
 refreshed: `engine.reflection_probe_set_refresh(e, id, faces)` draws
@@ -2375,8 +2380,9 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves beads and a wet line, takes in what it meets and washes the dirt under
-it. The wind is the camera's own speed against the world's; `set_air` states
+takes in what it meets and washes the dirt under it. The wet line behind it
+draws together into a thread that parts into beads, so at speed the glass is
+dotted along the wind. The wind is the camera's own speed against the world's; `set_air` states
 another, and `set_gusts` how far it strays, which is what sets off the drops
 that hang on the edge of letting go.
 
@@ -3713,6 +3719,13 @@ sky's own light, which is read from the sky they are drawn on. Under a closed
 sky nothing is cast, and the key light's shadow maps are not drawn. A light that
 shines from under the clouds sets `under_clouds` on itself and keeps all of its
 light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
+
+A closed sky is about three times as bright overhead as at the horizon (the
+CIE's overcast sky), so the ground gets its light from above and a wet road
+mirrors a low, even brightness. Above, the same frame with a sky brightest at
+its horizon:
+
+![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
 
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
