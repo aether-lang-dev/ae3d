@@ -69,7 +69,24 @@ The bank is set first: a level of a mesh with no skin is refused, and copies
 posed by one skeleton take none. `mesh_decimate` and `mesh_simplify` keep the
 skin.
 
-@TABLE
+Measured on an RTX 4070 Ti at 1920x1080, 4x MSAA, Vulkan
+(`benchmarks/bench_posed_levels`): 4,000 people 2.5 m apart of 5,732
+triangles each, 3,005 past 15 m and 983 past 40 m, with the sun's cascades on,
+walking. Each figure is the median of 40 frames, scene pass and shadow pass in
+ms; other programs were building on the machine.
+
+| The camera | Drawn whole, as before | By clusters | And by levels |
+|---|---|---|---|
+| Among them | 13.5 and 10.3 | 12.5 and 3.8 | 6.8 and 1.1 |
+| At their edge, all in front | 11.1 and 10.3 | 11.6 and 5.3 | 6.4 and 1.3 |
+| At their edge, all behind | 4.5 and 11.7 | 0.54 and 0.09 | 0.54 and 0.09 |
+
+The processor's side of a frame went from 0.5 to 0.6 ms to 0.5 to 0.8 where
+they walk and are fitted every frame. Standing, only their phases going on, the
+card's times are the same.
+`tests/test_posed_levels.ae` holds the sphere to every vertex in every pose, the
+crowd in its clusters to the picture its figures make as models of their own,
+walking too, and every copy to being drawn once over the levels' borders.
 
 ## The horde's passes
 
