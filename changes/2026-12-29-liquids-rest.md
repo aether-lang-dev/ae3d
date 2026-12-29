@@ -1,6 +1,6 @@
 ### Physics
 
-- aephysics b2f99115: deep water weighs right on what stands under it and lets go of what floats, pools fall asleep at eight sub-steps and more, no drop is shot through a block, and bodies share a liquid's work among the workers.
+- aephysics f187c559: deep water weighs right on what stands under it and lets go of what floats, pools fall asleep at eight sub-steps and more, no drop is shot through a block, and bodies share a liquid's work among the workers.
 - `granular.liquid(e, radius, most, density, viscosity, tension)`: a liquid of your own, with a surface tension that pulls a blob of it round.
 - Water at rest is no longer drawn with some of its drops as spray: the drops of a still pool lie in each other's hollows, so how deep the water is at a place is read from the columns about it as well.
 
