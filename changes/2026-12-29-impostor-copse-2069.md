@@ -12,10 +12,10 @@
   the edge a filtered texel spreads.
 - The files are read as they were: nothing has to be baked again.
 
-| Of the light the trees' own triangles take from the sky | 1 row | 2 rows | 6 rows |
-|---|---|---|---|
-| The test's tree, 18 m high | 1.037 | 1.019 | 1.005 |
-| The same at half the width, thin of leaf | 0.999 | 0.998 | 0.999 |
+| Of the light the trees' own triangles take from the sky | 1 row | 6 rows |
+|---|---|---|
+| The test's tree, 18 m high | 1.02 | 0.99 |
+| The same at half the width, thin of leaf | 1.00 | 1.00 |
 
 Pines 400 m off took 0.86, 0.79 and 0.79 of the light their models take at one,
 two and six rows, and were 18 to 24 of 255 paler; they take 0.92, 0.88 and 0.90
