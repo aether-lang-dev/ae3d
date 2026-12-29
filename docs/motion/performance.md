@@ -124,6 +124,43 @@ phase = animlod.leave(bank, character.animator_of(stood))   // the phase the ins
 
 Handed to the graph (`enter`, `enter_character`), the graph takes over from the bank's two poses about the instance's phase and eases the difference out as a transition does; handed back (`leave`), the pose it draws is matched against the bank's frames for the phase the instance goes on from. On 2026-11-09 (#862, `test_animlod`): the first frame after entering turned a joint 8.2 rad/s against the walk's own 10.56, and a figure handed back matched the bank to 3e-8 rad within a second.
 
+### The struck of a crowd
+
+A crowd's members have no bodies. The few that are struck become whole characters for as long as they need one, and go back once they walk again (`ae3d.handover`, #860). It takes a pool of the game's own people, kept ready (`ae3d.people`), and the bank the crowd is drawn from:
+
+<!-- example: examples/horde_strike.ae#ready -->
+```aether
+kept = people.people_new()
+k = 0
+while k < POOL {
+    c = character.humanoid(e, "Struck", MANNEQUIN, g)
+    if c == null || character.get_up_add(c, GET_UP) < 0 {
+        println("horde_strike: ${character.error()}")
+        engine.stop(e)
+        return
+    }
+    if k == 0 { g_bank = animlod.bake_walking(c, SPEED, FRAMES) as ptr }
+    _kept = people.add(kept, c)      // out of the world, costing nothing, until taken
+    k = k + 1
+}
+```
+
+<!-- example: examples/horde_strike.ae#struck -->
+```aether
+pool = handover.pool_new(e, g_bank as *Bank, kept)
+handover.set_horde(pool, g_pos, g_yaw, g_phase, g_count)
+handover.set_facing(pool, FACING)
+handover.set_colors(pool, g_color)
+handover.set_despawn(pool, 8.0)      // a killed one lies this long
+```
+
+- **`people.add(kept, c)`** puts a person out of the world as they are: not drawn, not stepped, their bodies out of the physics, in nobody's way. `people.take` stands them somewhere as they were made, whatever happened to them since (a fall, a death), and `people.give` puts them away again. Any game that spawns people can use it without a crowd.
+- **`handover.strike(pool, member, point, impulse)`** takes the member out of the crowd and stands a person where it was drawn, going on in its pose at its pace. The blow is `character.shove`: a small one is stepped out, a hard one knocks them down. `handover.kill` is `character.die`.
+- **The pool gives them back.** One lying still gets up after `set_get_up` seconds by the way that suits how it lies. On its feet it walks on, and after `set_settle` seconds in the bank's own walk it is the crowd's again, at the phase whose pose is nearest.
+- **With everyone in use**, the farthest one on their feet goes back first. When all are down, the strike is refused and the member stays in the crowd.
+
+`tests/test_handover.ae` holds it (2026-12-29, 400 members, Windows): a frame after a member is handed over its worst joint is 1.6 mm from where the crowd draws it, and the person given back is 0.8 mm from the pose the crowd takes up, because it is eased onto that pose over its last 0.3 s first. A frame of the crowd costs 13 us without a pool, 20 us with twelve people kept ready and 2.2 ms with twelve of them handed over at once.
+
 ### The crowd's own feet and heading
 
 A crowd instance's bank is baked in place, so its feet move back under its root at exactly the root's travel (#575; `tests/test_crowd_feet.ae`): its speed is the root's travel over exactly the stretch the step plays; a speed limit slows the walk by the same share; a standing instance's walk stops; a clip made in place takes its travel from the foot on the ground. The heading turns toward the way an instance goes at no more than 3.5 rad/s (`TURN_RATE`), so a neighbour's shove turns it over a few frames, not one; walked into an edge, it turns back by no more than the cap a frame (3.34 degrees, as written into the docs at `5f00ce2b`, 2026-10-02).

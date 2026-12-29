@@ -331,7 +331,7 @@ A calf body that carries its foot weighs the shank and foot of de Leva's table (
 
 **Body parts** (#573): a part's own mode and strength (`set_part_mode`, `set_part_strength`), a `POWERED` part on an `ANIMATED` figure (#658; `test_part_powered`, `010eb854`, 2026-10-07: jabbed 20 N s in the face, the head drawn back 3.3 cm with the pelvis on its clip). In the pipeline this is a physanim profile.
 
-**The horde's hand-over** (`ae3d.handover`, frozen): a pool of a dozen figures the struck zombies of a pose-bank horde are handed to and taken back from (`test_handover`, `f11232df`, 2026-09-24: 0.007 mm at the hand-over, every bone; four struck at 400 N s back in the horde 7.3 s after the blow). On the network it is `ae3d.nethandover` ([networking.md](networking.md)). Its successor in the pipeline is `ae3d.animlod`'s hand-over by pose snapshot ([performance.md](performance.md#a-figure-between-the-crowd-and-its-graph)).
+**The horde's hand-over** (`ae3d.handover`) no longer uses it: a crowd's struck members become whole characters ([performance.md](performance.md#the-struck-of-a-crowd)).
 
 ## Limits and known issues
 
