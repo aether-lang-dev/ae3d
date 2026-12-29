@@ -34,6 +34,8 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
+    int shelter;
+    float shelter_fall;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -231,13 +233,22 @@ mat4 ae3d_shaders_lit_skin_now_of() {
     return ((((inWeights.x * ae3d_shaders_lit_skin_bone(inJoints.x)) + (inWeights.y * ae3d_shaders_lit_skin_bone(inJoints.y))) + (inWeights.z * ae3d_shaders_lit_skin_bone(inJoints.z))) + (inWeights.w * ae3d_shaders_lit_skin_bone(inJoints.w)));
 }
 
-vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint, float along) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return vec4(tint, opacity);
 }
@@ -393,7 +404,7 @@ void main() {
     vec4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     vec4 clip_now = clip_now0;
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
-    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
     vec4 paint = vec4(1.0);
