@@ -4218,6 +4218,8 @@ straight to it, so no copy shows larger in a flat or bulging mirror than the
 picture draws it. A stand-in (`core.model_add_instance_stand_in`), a picture
 turned to the camera, is met as the mesh that casts its shadow.
 
+![Balls of 6,000 triangles in distance levels of 120 and 30 over a smooth floor, drawn as far as 60 m: on the left the rays met all of them at full detail, on the right as they are drawn](images/ray-levels.jpg)
+
 Over 9,600 standing copies of 20,000 triangles with two levels, at 1920x1080
 on an RTX 4070 Ti, the shadow, occlusion and mirror rays take 0.14 ms where
 they took 0.16 at full detail, and 0.09 with a proxy of 120 triangles, whose
