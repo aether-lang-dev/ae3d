@@ -73,6 +73,16 @@ worker. Each rerun follows its executable. The workload test compares
 the combined assignments with an unsharded run and checks that each
 worker builds everything on its validation list.
 
+## Memory a suite does not own
+
+On Linux, two suites that pass are read again in part under valgrind: a
+start, a walk and a stop on a kerb (`test_feet_edges`, `AE3D_EDGES_ONLY=30`)
+and a figure's state laid into a second engine (`test_knockdowns`,
+`AE3D_KNOCK_BATCH=3`). A read or write outside a block, or in one already
+freed, fails the suite and is printed with its stack. The log gives each
+one's seconds. `memory_env` in `ci.sh` names the parts; add one where a
+system hands pointers over by hand. Without valgrind it says so and passes.
+
 ## Build and benchmark costs
 
 The CI build report groups source builds by the reason they skipped the
