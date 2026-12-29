@@ -34,6 +34,28 @@ Mixamo's naming (`mixamorig:Hips`, with or without the prefix) is read too. A ri
 
 `ae3d.bvh` reads a BVH file (Biovision hierarchy: Xsens, Vicon, OptiTrack, the CMU and 100STYLE libraries) as a rig no skin wears and its frames as a take for it. An End Site (a head's, a toe's or a finger's tip) becomes a joint named after its parent with `_end`, so the tip a foot rolls about is there for the feet to find. Units are found from the skeleton's height when the call passes 0. ASF/AMC (the CMU library's own format) is read too: the CMU walk read from ASF/AMC and from its BVH conversion are 0.0004 degrees apart over 343 frames (`test_anim_pipeline`, 2026-11-19, `bea4c991`).
 
+`bvh.take` cleans every take as it is read, before its contacts are found:
+
+- **A glitch**, a joint thrown out and back within three frames, is bridged from the frames either side (a Hampel filter over each joint's steps).
+- **A seam**, where the solve lands somewhere else from one frame to the next and stays there, is joined (#1055). It shows as some joint turning over 10 rad/s (`SEAM_TURN`), against its parent or over the ground, for no longer than 0.025 s, at over twice the frames either side: too short for a limb to gather that speed and lose it. The whole body is then joined over it, 0.1 s either side (`SEAM_JOIN`), its natural step kept. Frames further off are not touched, and a take with no seam is read bit for bit as its file has it.
+- **A step that stays** without being a seam (a slower one, or any at 30 frames a second, where one frame may be a whole move) is left alone.
+
+`bvh.cleaned_count()` and `bvh.cleaned_at(i)` tell what the last take read had: `CLEAN_TURN` and `CLEAN_PLACE` for a glitch, `STEP_SPREAD` for a seam (with the joint that turned fastest over it, its first frame, its frames and how many degrees), then `STEP_TURN` and `STEP_PLACE` for the 16 largest steps left.
+
+What joining the seams does, worked out from the captures' files by a script with the same steps (2026-12-28; "pulses" are frames in which a bone's end goes over 0.5 m/s faster than twice the frames either side):
+
+| take | seams | fastest joint, rad/s | pulses | furthest a bone's end moved |
+|---|---|---|---|---|
+| CMU 140_01 | 19 | 41.0 to 14.7 | 25 to 20 | 2.6 cm |
+| CMU 140_02 | 12 | 41.8 to 21.6 | 0 | 2.4 cm |
+| CMU 140_03 | 53 | 106.7 to 23.8 | 77 to 23 | 8.7 cm |
+| CMU 140_04 | 43 | 43.5 to 20.9 | 71 to 18 | 5.2 cm |
+| CMU 140_08 | 24 | 57.4 to 14.9 | 31 to 8 | 5.6 cm |
+| CMU 140_09 | 17 | 45.4 to 15.5 | 49 to 32 | 1.5 cm |
+| CMU 02_05 (punches) | 24 | 64.9 to 15.8 | 27 to 20 | 3.0 cm |
+| CMU 02_01 (walk) | 9 | 17.5 to 11.2 | 0 | 0.8 cm |
+| 100STYLE, ten takes at 60 frames a second | 0 | | | |
+
 ## Retargeting
 
 A take made on one humanoid, played by another, the way Unreal's IK Retargeter and Unity's Humanoid avatar carry it:
@@ -54,9 +76,10 @@ What `retarget.retarget` does, in order:
 3. **Each frame**, every target bone turned from its aligned rest as the source's turned from its rest, in the ground's space.
 4. **The pelvis and root** carried as the source's moved, scaled by the ratio of the two pelvis heights: a shorter figure takes shorter steps over the same ground in the same time.
 5. **The feet kept on their contacts** (Unreal's IK goals): each leg reaches by two-bone IK for where the source's toe tip is, held where it was planted through each stance, and the pelvis comes down where a leg cannot reach within 0.97 of its length (`REACH`), eased over 0.1 s either side (`SMOOTH`). `retarget.retarget_with(..., false)` turns this off.
-6. **A root made under the hips** for a capture that has none, its place and heading averaged over 0.4 s either side (`ROOT_SMOOTH`) so it does not sway with each step.
-7. **An arm's twist kept in a person's range.** What a shoulder is turned past it is shared down the arm. A straight arm has all of it to give and a bent elbow little, so both the turn and the elbow's room are eased over 0.1 s either side: decided a frame at a time, each of CMU 140's six get-ups snapped an arm, at 61 to 208 rad/s; eased, the fastest is 30.3, the capture's own (#1785).
-8. **Fingers the source lacks** relaxed as a living hand rests (`ikrig.relax_fingers`), not left straight and spread.
+6. **The hands kept on the floor** where the source's are down on it and still: the palm is laid where the source's hand came down, by two-bone IK. Where a shoulder is out of the arm's reach of it, the trunk first bows about the line through the two hip joints, by the least turn that brings both hands within reach and never past a hip's 130 degrees, eased over 0.1 s either side. The legs stay as they are. A take with no hand down is not touched (#1100, #1122).
+7. **A root made under the hips** for a capture that has none, its place and heading averaged over 0.4 s either side (`ROOT_SMOOTH`) so it does not sway with each step.
+8. **An arm's twist kept in a person's range.** What a shoulder is turned past it is shared down the arm. A straight arm has all of it to give and a bent elbow little, so both the turn and the elbow's room are eased over 0.1 s either side: decided a frame at a time, each of CMU 140's six get-ups snapped an arm, at 61 to 208 rad/s; eased, the fastest is 30.3, the capture's own (#1785).
+9. **Fingers the source lacks** relaxed as a living hand rests (`ikrig.relax_fingers`), not left straight and spread.
 
 The take that comes out is the target's own: its contacts, speed and heading found on it as for a take read from its own file.
 
