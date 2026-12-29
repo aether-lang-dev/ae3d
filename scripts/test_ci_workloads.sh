@@ -535,6 +535,74 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     test "$(grep -c '^test_knockdowns$' "$tmp/test_knockdowns.out")" = 1
 )
 
+# A headless Mac runs a suite once, under leaks, and takes both verdicts
+# from it. Only the suite's own line and a whole report make a pass, and
+# clock readers, trails and OpenGL suites keep a run of their own.
+(
+    . scripts/leak_workers.sh
+    TIER=leaks JOBS=3 AE3D_CI_GPU=0 CI_GL=report
+    leak_dir="$tmp/once"
+    BUILD_DIR="$tmp/once"
+    mkdir -p "$leak_dir"
+    touches_gl() { grep -q API_GL "$1"; }
+    pass() { echo "pass $1" >>"$tmp/once/said"; }
+    suite_notes() { :; }
+    run_suite() { echo "alone $1" >>"$tmp/once/said"; output=""; }
+    in_pool() { shift; for t in "$@"; do leak_one "$t" || true; done; }
+    leak_one() {
+        echo "scan $1" >>"$tmp/once/said"
+        case "$1" in
+            test_good) printf '%s\n' "good: all checks passed" "Process 1: 0 leaks for 0 total leaked bytes." ;;
+            test_lost) printf '%s\n' "lost: all checks passed" "Process 1: 2 leaks for 96 total leaked bytes." ;;
+            test_wrong) printf '%s\n' "FAIL one" "Process 1: 0 leaks for 0 total leaked bytes." ;;
+            test_died) printf '%s\n' "died: all checks passed" ;;
+        esac >"$leak_dir/$1.out"
+        return 1
+    }
+    for s in good lost wrong died clock gl; do : >"$tmp/once/test_$s.ae"; done
+    echo '    t0 = platform.time()' >"$tmp/once/test_clock.ae"
+    echo '    api = platform.API_GL' >"$tmp/once/test_gl.ae"
+    one_run "$tmp/once/test_good.ae"
+    if one_run "$tmp/once/test_clock.ae"; then exit 1; fi
+    if one_run "$tmp/once/test_gl.ae"; then exit 1; fi
+    if one_run tests/test_determinism.ae; then exit 1; fi
+    if one_run tests/test_net_anim.ae; then exit 1; fi
+    if one_run tests/test_stream.ae; then exit 1; fi
+    if AE3D_CI_GPU=1 one_run "$tmp/once/test_good.ae"; then exit 1; fi
+    if TIER=suites one_run "$tmp/once/test_good.ae"; then exit 1; fi
+    if AE3D_CI_ONE_RUN=0 one_run "$tmp/once/test_good.ae"; then exit 1; fi
+    # A suite held to a clock is put off until the scans are over, then run
+    # by itself, once. No other suite is put off, nor any where each suite
+    # is still run by itself.
+    echo 'import tests.lib.pace' >"$tmp/once/test_pace.ae"
+    run_built_suite() {
+        if wait_for_quiet "$1"; then return; fi
+        echo "ran ${1##*/}" >>"$tmp/once/quiet"
+    }
+    run_built_suite "$tmp/once/test_clock.ae"
+    run_built_suite tests/test_motion_cost.ae
+    run_built_suite "$tmp/once/test_good.ae"
+    run_built_suite "$tmp/once/test_pace.ae"
+    AE3D_CI_ONE_RUN=0 run_built_suite tests/test_horde_scale.ae
+    echo scans >>"$tmp/once/quiet"
+    run_clocked_suites
+    run_clocked_suites
+    test "$(cat "$tmp/once/quiet")" = "$(printf '%s\n' 'ran test_good.ae' 'ran test_horde_scale.ae' scans 'ran test_clock.ae' 'ran test_motion_cost.ae' 'ran test_pace.ae')"
+    # While the builds run it is scanned and judged at once, and after them
+    # by the pool. The pool never scans one twice.
+    build_pid=1
+    scan_once test_good
+    echo 5 >"$BUILD_DIR/pool-time"
+    scan_once test_lost
+    scan_once test_wrong
+    scan_once test_died
+    run_leak_pool test_died test_good test_lost test_wrong
+    judge_owed_runs >"$tmp/once/count"
+    test "$(cat "$tmp/once/said")" = "$(printf '%s\n' 'scan test_good' 'pass test_good' 'scan test_died' 'scan test_lost' 'scan test_wrong' 'pass test_lost' 'alone test_wrong' 'alone test_died')"
+    grep -q '2 suites judged by their one run under leaks, 2 run again' "$tmp/once/count"
+    rm -rf "${tmp:?}/once"
+)
+
 # The motion capture scan may overlap the normal pass only on a
 # headless runner without an isolated timing measurement pending.
 (

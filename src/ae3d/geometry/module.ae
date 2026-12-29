@@ -57,7 +57,7 @@ exports (
     inst_remove, inst_enable_colors, inst_has_colors, inst_set_color, inst_compute_bounds, CopyShape, inst_copy_sphere, inst_widest_point, inst_compute_copy_bounds, inst_fit_copy_bounds, inst_copies_reach,
     inst_bound_x, inst_bound_y, inst_bound_z, inst_bound_radius, inst_matrix_data,
     inst_color_data,
-    InstClusters, inst_refit_ordered, inst_cluster, inst_unclustered, inst_clusters, inst_place_of, inst_gather, CLUSTER_TARGET,
+    InstClusters, FOLLOWED, FOLLOW_CUT, inst_refit_ordered, inst_cluster, inst_cluster_few, inst_follow, mesh_posed_sphere, inst_unclustered, inst_clusters, inst_place_of, inst_gather, CLUSTER_TARGET,
     skinrows_create, skinrows_destroy, skinrows_count, skinrows_set, skinrows_apply,
     set_runner, run_blocks
 )
@@ -139,7 +139,9 @@ struct GeoMesh {
     local_y: f32
     local_z: f32
     local_radius: f32
-    local_known: int
+    local_known: int               // 1 where they are, LIMBS_KNOWN where each bone's own are too
+    limbs: ptr                     // float[limb_bones * 8], or null: the sphere about each bone's vertices (bone_limbs)
+    limb_bones: int
     // The second UV set (#544), f32[vertex_capacity * 2], or null: what a
     // damage mask is laid out over where the first is mirrored or tiled.
     uv1: ptr
@@ -253,6 +255,7 @@ mesh_clone(handle: ptr) -> ptr {
     copy.local_z = src.local_z
     copy.local_radius = src.local_radius
     copy.local_known = src.local_known
+    if copy.local_known == LIMBS_KNOWN { copy.local_known = 1 }
     return copy as ptr
 }
 
@@ -262,6 +265,7 @@ mesh_destroy(handle: ptr) {
     if m.vertices != null { free(m.vertices) }
     if m.indices != null { free(m.indices) }
     if m.skin != null { free(m.skin) }
+    if m.limbs != null { free(m.limbs) }
     if m.uv1 != null { free(m.uv1) }
     if m.last != null { free(m.last) }
     free(handle)
@@ -422,6 +426,7 @@ mesh_set_skin(handle: ptr, i: int, j0: int, j1: int, j2: int, j3: int,
     if i < 0 || i >= m.vertex_count { return 0 }
     if !ensure_stream(m) { return 0 }
     m.jointed = 1
+    if m.local_known == LIMBS_KNOWN { m.local_known = 1 }
     s = (m.skin as f32[])[0..m.vertex_capacity * SKIN_FLOATS]
     at = i * SKIN_FLOATS
     s_row = s[at..at + 4]
@@ -1620,7 +1625,10 @@ inst_destroy(handle: ptr) {
 
 const CLUSTER_TARGET = 8
 
+var g_clusters_cut = 0
+
 struct InstClusters {
+    serial: int                    // which cut of a stream this is, of all made: another one's clusters hold other copies
     ordered: bool
     count: int                     // the copies clustered: all of the stream's
     order: ptr                     // int[count]: the copy at each place, in cluster order
@@ -1632,6 +1640,8 @@ struct InstClusters {
     // same for every mesh drawn through the same matrices: what a cluster's
     // distance level is chosen by, so the primitives of one model choose alike.
     places_spheres: f32[]          // f32[clusters * 4]
+    // The sum of its places' spheres' radii when it was cut (inst_follow).
+    spread: float
 }
 
 inst_clusters(handle: ptr) -> *InstClusters {
@@ -1666,24 +1676,27 @@ inst_place_of(handle: ptr, place: int) -> int {
 // stream that gains a copy is clustered again for the cost of a copy each.
 // A stream of fewer than four clusters' worth is left whole: it costs the
 // renderer more draws than it would save.
-inst_cluster(handle: ptr, mesh: ptr) -> bool {
+inst_cluster(handle: ptr, mesh: ptr) -> bool { return cluster_from(handle, mesh, CLUSTER_TARGET * 4) }
+
+// The same for a stream of any size, one copy on (#1992): what a model with
+// distance levels asks, since they are chosen by the cluster.
+inst_cluster_few(handle: ptr, mesh: ptr) -> bool { return cluster_from(handle, mesh, 1) }
+
+// As the first, a stream of fewer than `least` copies left whole.
+cluster_from(handle: ptr, mesh: ptr, least: int) -> bool {
     inst_unclustered(handle)
     if handle == null || mesh == null { return false }
-    n = handle as *GeoInstances
-    count = n.count
-    if n.is_points != 0 || count < CLUSTER_TARGET * 4 || n.matrices == null { return false }
     g = mesh as *GeoMesh
     local_bounds(g)
-    cx = g.local_x as float
-    cy = g.local_y as float
-    cz = g.local_z as float
-    radius = g.local_radius as float
+    return cluster_about(handle, g.local_x as float, g.local_y as float, g.local_z as float, g.local_radius as float, least)
+}
+
+// Each copy's own sphere, f32[count * 4]: one at (cx, cy, cz) of `radius`
+// before its matrix, moved and scaled by it.
+copy_centres(n: *GeoInstances, cx: float, cy: float, cz: float, radius: float) -> f32[] {
+    count = n.count
     m = (n.matrices as f32[])[0..n.capacity * 16]
     centres = (calloc(count * 4, 4) as f32[])[0..count * 4]
-    x0 = 0.0
-    x1 = 0.0
-    z0 = 0.0
-    z1 = 0.0
     i = 0
     while i < count {
         b = i * 16
@@ -1692,9 +1705,9 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
         y = (m_row[1] as float) * cx + (m_row[5] as float) * cy + (m_row[9] as float) * cz + (m_row[13] as float)
         z = (m_row[2] as float) * cx + (m_row[6] as float) * cy + (m_row[10] as float) * cz + (m_row[14] as float)
         // The copy's largest axis scales the mesh's sphere.
-        s0 = column_length(m, b)
-        s1 = column_length(m, b + 4)
-        s2 = column_length(m, b + 8)
+        s0 = column_squared(m, b)
+        s1 = column_squared(m, b + 4)
+        s2 = column_squared(m, b + 8)
         if s1 > s0 { s0 = s1 }
         if s2 > s0 { s0 = s2 }
         centres_row_at = i * 4
@@ -1702,13 +1715,34 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
         centres_row[0] = x as f32
         centres_row[1] = y as f32
         centres_row[2] = z as f32
-        centres_row[3] = (radius * s0) as f32
-        // The grid is laid over the copies' places, not their meshes'
-        // middles: every mesh drawn through these matrices -- a glTF
-        // model's primitives, each its own instanced model -- is cut into
-        // the same clusters.
-        px = m_row[12] as float
-        pz = m_row[14] as float
+        centres_row[3] = (radius * sqrt(s0)) as f32
+        i = i + 1
+    }
+    return centres
+}
+
+// A stream cut into clusters (cluster_from), each copy filling the sphere at
+// (cx, cy, cz) of `radius` before its matrix.
+cluster_about(handle: ptr, cx: float, cy: float, cz: float, radius: float, least: int) -> bool {
+    inst_unclustered(handle)
+    if handle == null { return false }
+    n = handle as *GeoInstances
+    count = n.count
+    if n.is_points != 0 || count < least || n.matrices == null { return false }
+    m = (n.matrices as f32[])[0..n.capacity * 16]
+    centres = copy_centres(n, cx, cy, cz, radius)
+    // The grid is laid over the copies' places, not their meshes'
+    // middles: every mesh drawn through these matrices -- a glTF
+    // model's primitives, each its own instanced model -- is cut into
+    // the same clusters.
+    x0 = 0.0
+    x1 = 0.0
+    z0 = 0.0
+    z1 = 0.0
+    i = 0
+    while i < count {
+        px = m[i * 16 + 12] as float
+        pz = m[i * 16 + 14] as float
         if i == 0 || px < x0 { x0 = px }
         if i == 0 || px > x1 { x1 = px }
         if i == 0 || pz < z0 { z0 = pz }
@@ -1720,12 +1754,18 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
     wz = z1 - z0
     if wx < 0.001 { wx = 0.001 }
     if wz < 0.001 { wz = 0.001 }
+    // Four at the least: a few copies far apart in one would all be at the
+    // nearest one's distance.
     cells_wanted = count / CLUSTER_TARGET
+    if cells_wanted < 4 { cells_wanted = 4 }
     side = sqrt((wx * wz) / (cells_wanted as float))
     gx = (wx / side) as int + 1
     gz = (wz / side) as int + 1
-    if gx > 1024 { gx = 1024 }
-    if gz > 1024 { gz = 1024 }
+    // A few in a straight row have no use for more cells than copies.
+    most = 1024
+    if count < CLUSTER_TARGET * 4 { most = count }
+    if gx > most { gx = most }
+    if gz > most { gz = most }
     cells = gx * gz
     cell_of = (calloc(count, 4) as int[])[0..count]
     per_cell = (calloc(cells + 1, 4) as int[])[0..cells + 1]
@@ -1810,11 +1850,28 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
         places[i] = place
         i = i + 1
     }
+    fit_clusters(n, c, centres)
+    c.spread = places_spread(c)
+    free(fill as ptr)
+    free(cluster_of_cell as ptr)
+    free(by_rank as ptr)
+    free(per_cell as ptr)
+    free(cell_of as ptr)
+    free(centres as ptr)
+    n.clusters = c as ptr
+    return true
+}
+
+// Its clusters' spheres, by `centres` (copy_centres) and the copies' places.
+fit_clusters(n: *GeoInstances, c: *InstClusters, centres: f32[]) {
+    m = (n.matrices as f32[])[0..n.capacity * 16]
+    order = (c.order as int[])[0..c.count]
+    first = (c.first as int[])[0..c.clusters + 1]
     // Each cluster's sphere: about the middle of its copies' centres, wide
     // enough for the farthest copy's own sphere.
-    sp = (c.spheres as f32[])[0..clusters * 4]
+    sp = (c.spheres as f32[])[0..c.clusters * 4]
     cl = 0
-    while cl < clusters {
+    while cl < c.clusters {
         mx = 0.0
         my = 0.0
         mz = 0.0
@@ -1855,14 +1912,45 @@ inst_cluster(handle: ptr, mesh: ptr) -> bool {
         place_sphere(m, order, first_row[0], first_row[1], c.places_spheres, cl)
         cl = cl + 1
     }
-    free(fill as ptr)
-    free(cluster_of_cell as ptr)
-    free(by_rank as ptr)
-    free(per_cell as ptr)
-    free(cell_of as ptr)
-    free(centres as ptr)
-    n.clusters = c as ptr
-    return true
+}
+
+// How far the copies of each cluster are from its middle, all told, metres.
+places_spread(c: *InstClusters) -> float {
+    spread = 0.0
+    k = 0
+    while k < c.clusters {
+        spread = spread + (c.places_spheres[k * 4 + 3] as float)
+        k = k + 1
+    }
+    return spread
+}
+
+// The clusters of a stream whose copies move (#2065). They stay cut as they
+// are while their copies stay together, their spheres worked out again: a
+// crowd that walks one way is cut once. Once the copies of a cluster have
+// gone apart, by half a metre and a quarter more than they were on the mean,
+// or the stream has another count, it is cut again. By the places alone, so
+// the meshes drawn through the same matrices are cut again together. Each
+// copy fills the sphere at (cx, cy, cz) of `radius` before its matrix, and a
+// stream of fewer than `least` is left whole.
+//
+// 0 with no clusters, FOLLOWED where the order of the copies is the one it was
+// and FOLLOW_CUT where it is another.
+const FOLLOWED = 1
+const FOLLOW_CUT = 2
+const FOLLOW_LOOSER = 1.25
+const FOLLOW_APART = 0.5
+inst_follow(handle: ptr, cx: float, cy: float, cz: float, radius: float, least: int) -> int {
+    c = inst_clusters(handle)
+    n = handle as *GeoInstances
+    if c != null && !c.ordered && c.count == n.count && n.matrices != null {
+        centres = copy_centres(n, cx, cy, cz, radius)
+        fit_clusters(n, c, centres)
+        free(centres as ptr)
+        if places_spread(c) <= c.spread * FOLLOW_LOOSER + FOLLOW_APART * (c.clusters as float) { return FOLLOWED }
+    }
+    if cluster_about(handle, cx, cy, cz, radius, least) { return FOLLOW_CUT }
+    return 0
 }
 
 // The stream's matrices (16 floats each), colours (3, `which` 1) or data
@@ -1927,12 +2015,13 @@ place_sphere(m: f32[], order: int[], from: int, to: int, out: f32[], at: int) {
 
 // Keep adjacent copies in submission order when a moving stream has
 // authored distance levels. A refit updates both the culling bounds and
-// the origin bounds used for LOD. No matrix or colour changes places.
+// the origin bounds used for LOD. No matrix or colour changes places. Of any
+// count: a stream asks for this for its levels alone.
 inst_refit_ordered(handle: ptr, mesh: ptr) -> bool {
     if handle == null || mesh == null { return false }
     n = handle as *GeoInstances
     count = n.count
-    if n.is_points != 0 || count < CLUSTER_TARGET * 4 || n.matrices == null { return false }
+    if n.is_points != 0 || count < 1 || n.matrices == null { return false }
     c = inst_clusters(handle)
     if c == null || !c.ordered || c.count != count {
         inst_unclustered(handle)
@@ -1992,6 +2081,8 @@ inst_refit_ordered(handle: ptr, mesh: ptr) -> bool {
 
 heap_clusters(count: int) -> *InstClusters {
     c = calloc(1, sizeof(InstClusters)) as *InstClusters
+    g_clusters_cut = g_clusters_cut + 1
+    c.serial = g_clusters_cut
     c.count = count
     c.order = calloc(count, 4)
     c.places = calloc(count, 4)
@@ -2003,10 +2094,6 @@ column_squared(m: f32[], at: int) -> float {
     b = m[at + 1] as float
     c = m[at + 2] as float
     return a * a + b * b + c * c
-}
-
-column_length(m: f32[], at: int) -> float {
-    return sqrt(column_squared(m, at))
 }
 
 // A cell's Morton key: x's and z's bits, ten each, interleaved.
@@ -2824,6 +2911,120 @@ inst_widest_point(handle: ptr) -> float {
         i = i + 1
     }
     return widest
+}
+
+// What hangs on each of a skinned mesh's bones, in its bind pose, eight floats
+// a bone: the box about the vertices with a weight on it, the farthest of them
+// from the box's middle, and how many. Kept with the mesh, as its own bounds
+// are, until a vertex or its skin changes.
+const LIMBS_KNOWN = 2
+bone_limbs(g: *GeoMesh, bones: int) -> float[] {
+    if g.local_known == LIMBS_KNOWN && g.limbs != null && g.limb_bones == bones { return (g.limbs as float[])[0..bones * 8] }
+    local_bounds(g)
+    boxes = (calloc(bones * 8, 8) as float[])[0..bones * 8]
+    verts = (g.vertices as f32[])[0..g.vertex_count * VERTEX_FLOATS]
+    pass = 0
+    while pass < 2 {
+        i = 0
+        while i < g.vertex_count {
+            x = verts[i * VERTEX_FLOATS] as float
+            y = verts[i * VERTEX_FLOATS + 1] as float
+            z = verts[i * VERTEX_FLOATS + 2] as float
+            k = 0
+            while k < 4 {
+                bone = mesh_skin_joint(g as ptr, i, k) as int
+                if mesh_skin_weight(g as ptr, i, k) > 0.0 && bone >= 0 && bone < bones {
+                    b = boxes[bone * 8..bone * 8 + 8]
+                    if pass == 0 {
+                        if b[7] == 0.0 || x < b[0] { b[0] = x }
+                        if b[7] == 0.0 || y < b[1] { b[1] = y }
+                        if b[7] == 0.0 || z < b[2] { b[2] = z }
+                        if b[7] == 0.0 || x > b[3] { b[3] = x }
+                        if b[7] == 0.0 || y > b[4] { b[4] = y }
+                        if b[7] == 0.0 || z > b[5] { b[5] = z }
+                        b[7] = b[7] + 1.0
+                    } else {
+                        dx = x - 0.5 * (b[0] + b[3])
+                        dy = y - 0.5 * (b[1] + b[4])
+                        dz = z - 0.5 * (b[2] + b[5])
+                        d = sqrt(dx * dx + dy * dy + dz * dz)
+                        if d > b[6] { b[6] = d }
+                    }
+                }
+                k = k + 1
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    if g.limbs != null { free(g.limbs) }
+    g.limbs = boxes as ptr
+    g.limb_bones = bones
+    g.local_known = LIMBS_KNOWN
+    return boxes
+}
+
+// The sphere a skinned mesh stays in whichever of a pose bank's poses it is in,
+// or between two of them: its centre and radius, metres in the mesh's space,
+// less than 0 for a mesh with no skin. `bank` is f32[frames * bones * 16]
+// (posing.posebank_data). A vertex is between where each of its bones takes it,
+// and those are inside the bone's own sphere, about the vertices that hang on
+// it, as the bone moves it; the sphere is about all of those.
+mesh_posed_sphere(handle: ptr, bank: ptr, frames: int, bones: int) -> (float, float, float, float) {
+    if handle == null || bank == null || frames < 1 || bones < 1 || mesh_is_skinned(handle) == 0 { return 0.0, 0.0, 0.0, 0.0 - 1.0 }
+    g = handle as *GeoMesh
+    boxes = bone_limbs(g, bones)
+    m = (bank as f32[])[0..frames * bones * 16]
+    // The box about where the bones take their middles, then the farthest
+    // reach from its middle.
+    x0 = 0.0
+    y0 = 0.0
+    z0 = 0.0
+    x1 = 0.0
+    y1 = 0.0
+    z1 = 0.0
+    any = false
+    radius = 0.0
+    pass = 0
+    while pass < 2 {
+        at = 0
+        while at < frames * bones {
+            b = boxes[(at % bones) * 8..(at % bones) * 8 + 8]
+            if b[7] > 0.0 {
+                r = m[at * 16..at * 16 + 16]
+                cx = 0.5 * (b[0] + b[3])
+                cy = 0.5 * (b[1] + b[4])
+                cz = 0.5 * (b[2] + b[5])
+                x = (r[0] as float) * cx + (r[4] as float) * cy + (r[8] as float) * cz + (r[12] as float)
+                y = (r[1] as float) * cx + (r[5] as float) * cy + (r[9] as float) * cz + (r[13] as float)
+                z = (r[2] as float) * cx + (r[6] as float) * cy + (r[10] as float) * cz + (r[14] as float)
+                if pass == 0 {
+                    if !any || x < x0 { x0 = x }
+                    if !any || y < y0 { y0 = y }
+                    if !any || z < z0 { z0 = z }
+                    if !any || x > x1 { x1 = x }
+                    if !any || y > y1 { y1 = y }
+                    if !any || z > z1 { z1 = z }
+                    any = true
+                } else {
+                    s0 = column_squared(r, 0)
+                    s1 = column_squared(r, 4)
+                    s2 = column_squared(r, 8)
+                    if s1 > s0 { s0 = s1 }
+                    if s2 > s0 { s0 = s2 }
+                    dx = x - 0.5 * (x0 + x1)
+                    dy = y - 0.5 * (y0 + y1)
+                    dz = z - 0.5 * (z0 + z1)
+                    d = sqrt(dx * dx + dy * dy + dz * dz) + b[6] * sqrt(s0)
+                    if d > radius { radius = d }
+                }
+            }
+            at = at + 1
+        }
+        pass = pass + 1
+    }
+    if !any { return 0.0, 0.0, 0.0, 0.0 - 1.0 }
+    return 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1), radius
 }
 
 // The sphere holding every copy whole: each copy's own (copy_sphere), as
