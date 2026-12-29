@@ -1,0 +1,3 @@
+### Fixed
+
+- **A hand no longer flicks over as a figure gets up.** While somebody gets up, a hand is pitched about its wrist to keep its fingers out of the floor. Where the fingers were under on one side of the wrist and a tenth of a second later on the other, the turn stayed whole while the axis it goes about swung half round: up to 35 rad/s in a frame, where the recorded hand turned at 5. The turn is less now where those axes cancel, and never less than the moment needs. A turn added by the later check of the frames in between is smoothed in with the rest, where it used to be set beside them as it was found. The same holds for every lift of a limb.
