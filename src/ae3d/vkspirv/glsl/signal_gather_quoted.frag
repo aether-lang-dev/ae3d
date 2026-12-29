@@ -61,6 +61,12 @@ vec3 ae3d_shaders_upscaletime_last_place(mat4 last_from_now, vec2 uv, float z) {
     return vec3(c.x / w * 0.5 + 0.5, c.y / w * 0.5 + 0.5, w);
 }
 
+float ae3d_shaders_signal_unsure(float spread, float n) {
+    float z2 = 1.96 * 1.96;
+    float m = max(n, 1.0);
+    return z2 * (max(spread, 0.0) + z2 / (4.0 * m)) / m;
+}
+
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 FragColor;
 
@@ -118,6 +124,10 @@ void main() {
     if (length((own_at - still_at) * size) > 1.0) {
         first = 1.0;
     }
+    float same = 1.0;
+    if (abs(ae3d_shaders_upscaletime_read_state(texelFetch(history, ivec2(here), 0).w).x - z) > z * 0.0625 + slope) {
+        same = 0.0;
+    }
     vec3 past = vec3(0.0, 0.0, 0.0);
     float frames = 0.0;
     float found = 0.0;
@@ -125,7 +135,7 @@ void main() {
     while (k < 2.0) {
         float own = abs(first - k);
         k = k + 1.0;
-        if (found > 0.01) {
+        if (found > 0.01 || own > 0.5 && same < 0.5) {
             continue;
         }
         vec2 at = still_at;
@@ -168,6 +178,8 @@ void main() {
     }
     past = past * (1.0 / found);
     frames = frames / found;
+    vec3 wavers = vec3(ae3d_shaders_signal_unsure(wide.x, frames), ae3d_shaders_signal_unsure(wide.y, frames), ae3d_shaders_signal_unsure(wide.z, frames));
+    reach = vec3(sqrt(reach.x * reach.x + wavers.x), sqrt(reach.y * reach.y + wavers.y), sqrt(reach.z * reach.z + wavers.z));
     vec3 held = clamp(past, middle - reach, middle + reach);
     float off = max(max(abs(past.x - held.x) / reach.x, abs(past.y - held.y) / reach.y), abs(past.z - held.z) / reach.z);
     frames = frames * (1.0 - clamp(off, 0.0, 1.0));

@@ -74,6 +74,12 @@ static float3 ae3d_shaders_upscaletime_last_place(float4x4 last_from_now, float2
     return float3(c.x / w * 0.5 + 0.5, c.y / w * 0.5 + 0.5, w);
 }
 
+static float ae3d_shaders_signal_unsure(float spread, float n) {
+    float z2 = 1.96 * 1.96;
+    float m = max(n, 1.0);
+    return z2 * (max(spread, 0.0) + z2 / (4.0 * m)) / m;
+}
+
 fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
     ae_signal_gather_in ae_in [[stage_in]],
     constant ae_Params& ae_params [[buffer(0)]],
@@ -141,6 +147,10 @@ fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
     if (length((own_at - still_at) * size) > 1.0) {
         first = 1.0;
     }
+    float same = 1.0;
+    if (abs(ae3d_shaders_upscaletime_read_state(history.read(uint2(int2(here)), 0).w).x - z) > z * 0.0625 + slope) {
+        same = 0.0;
+    }
     float3 past = float3(0.0, 0.0, 0.0);
     float frames = 0.0;
     float found = 0.0;
@@ -148,7 +158,7 @@ fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
     while (k < 2.0) {
         float own = abs(first - k);
         k = k + 1.0;
-        if (found > 0.01) {
+        if (found > 0.01 || own > 0.5 && same < 0.5) {
             continue;
         }
         float2 at = still_at;
@@ -191,6 +201,8 @@ fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
     }
     past = past * (1.0 / found);
     frames = frames / found;
+    float3 wavers = float3(ae3d_shaders_signal_unsure(wide.x, frames), ae3d_shaders_signal_unsure(wide.y, frames), ae3d_shaders_signal_unsure(wide.z, frames));
+    reach = float3(sqrt(reach.x * reach.x + wavers.x), sqrt(reach.y * reach.y + wavers.y), sqrt(reach.z * reach.z + wavers.z));
     float3 held = clamp(past, middle - reach, middle + reach);
     float off = max(max(abs(past.x - held.x) / reach.x, abs(past.y - held.y) / reach.y), abs(past.z - held.z) / reach.z);
     frames = frames * (1.0 - clamp(off, 0.0, 1.0));
