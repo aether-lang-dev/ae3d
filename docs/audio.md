@@ -496,9 +496,7 @@ for sample; it is made in 16 us against the analysis's 23 ms (the test's
 recording; 40 ms for Paddock's 12 s one), so twenty cars cost one analysis.
 The recording outlives its voices. A shared bank plays its source's loops
 with places of its own; a bank shared from takes no more loops. `car.sound`
-makes its squeal and wind loops once for every car, and its engine's at
-three times what the engine fires at idle: a formula car's is played at 0.33 to 1.2
-where a loop made at 60 Hz was played at 4.4 to 15 (#2033).
+makes its engine, squeal and wind loops once for every car.
 
 ### One engine over several recordings (#1552)
 
