@@ -3059,7 +3059,9 @@ not read them.
 A surface seen in a ray reflection reflects the sun and the lamps by the same
 specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
 looked at is black in a mirror. Its specular is read there as grey, the mean of
-its three colours, and its two pictures are not read. The scene
+its three colours, and its two pictures are not read. Its base colour and its
+emissive light are taken there by their maps' means, one colour for the whole
+surface (#2043). The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
 
