@@ -1,0 +1,317 @@
+// ae3d.shaders.upscaletime: an upscaler over time for a scene drawn smaller
+// than the frame (#2028), one pass written with `quote`. It takes the place
+// of the temporal pass (ae3d.shaders.taa): each frame's scene, drawn a
+// fraction of a texel aside, is folded into a history of the frame's own
+// size, so after a few frames every pixel of the frame has been drawn.
+//
+// The parts are the ones the published description of FSR 2 names (AMD,
+// "FidelityFX Super Resolution", the technique's page in the FidelityFX SDK
+// manual): a nudge whose sequence grows with the square of the scale, motion
+// vectors taken from the nearest surface about the pixel, a history given up
+// where a surface has been uncovered, thin things kept through the frames
+// whose texels miss them, and a history held to the colours of this frame.
+// The code is written from that description and is ours, no FidelityFX source
+// was read to write it, and docs/rendering.md says where the two differ. It
+// is no vendor's: plain arithmetic, one colour output, any device that draws
+// the scene.
+//
+// This frame. The scene is drawn `nudge` texels aside, so texel i shows the
+// surface at i + 0.5 - nudge. The nine texels about the pixel's place are
+// weighed by Catmull-Rom's cubic of those true distances and held to the
+// range of the nine, so its lobes cannot ring. How much the frame knows of
+// the pixel is how near its nearest texel fell, in pixels of the frame:
+// exp(-2 d^2), a Gaussian of half a pixel's deviation.
+//
+// The history is read where the pixel's surface was last frame, by the motion
+// vector of the nearest surface among the nine (an edge moves with what is in
+// front of it), with Catmull-Rom's cubic as ae3d.shaders.taa reads its own,
+// and the two are averaged by what each knows: a history of n frames knows n
+// times what a frame knows on the whole (`near_mean`). It is held to the
+// colours about the pixel this frame, in YCoCg (ae3d.shaders.taa says why),
+// their whole range where the pixel stands still and one deviation about
+// their mean where it moves by a pixel or more.
+//
+// Uncovered ground. The history holds, beside its colour, the view depth of
+// what it saw and how many frames are in it, in one half float (`keep_state`).
+// Where that depth is nearer than this frame's surface could have been, what
+// was seen there stood in front and has gone, and the frames in the history
+// are not this surface's. The surface's own depth last frame is not known: it
+// is what the camera's move alone makes of it, or what it is now for a thing
+// that goes with the camera (the car it follows, the hand it looks past), so
+// only a history nearer than both is given up. It is given up by as much of a
+// texel as the two surfaces parted this frame, since the nudge alone brings
+// an edge in and out of a pixel's nine texels.
+//
+// Thin things. A wire a quarter of a texel wide is drawn in one frame in four,
+// and the other three hold a history that has it to colours that do not. The
+// history's depth tells: a surface in front of all nine texels, with farther
+// ones on both sides of it, that stands still in the world (it was drawn
+// where the camera's move alone would put it) and that the camera's move does
+// not carry off this pixel, is still there and was missed. Its history is
+// left as it is and this frame averaged in, so it settles to the share of the
+// frames that drew it, which is how much of the pixel it covers. A thing that
+// has truly gone fades the same way, and is let go once its colour is one this
+// frame shows. A thin thing that differs in light and not in depth (a line
+// painted on a road) is not told by this, and is held to the nine.
+//
+//   screen         this frame's light, the scene's size
+//   depth          its depth, as the scene drew it
+//   velocity       its motion vectors, the frame's nudge taken out
+//   history        the history so far, the frame's size: the light, and
+//                  keep_state's half float in its alpha
+//   scene_size     the scene's size in texels
+//   frame_size     the frame's in pixels
+//   nudge          how far aside the scene was drawn, in the scene's texels
+//   fresh          1 where there is no history, else 0
+//   exposure       the frame's exposure, which brightness is measured at
+//   usual          what a frame knows of a pixel on the whole (near_mean)
+//   depth_w        the camera's: 1 / view depth is x clip z + y
+//   last_from_now  this frame's clip space, nudge and all, to last frame's
+//                  without its nudge
+
+import std.quote
+import ae3d.gpu (GpuShader, fragment)
+import ae3d.shaders.depth (camera_sky, camera_behind)
+import ae3d.shaders.taa (fold, unfold, to_ycocg, from_ycocg, clip_toward)
+import ae3d.shaders.upscale (lobe_weight)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, rgb, xy, xy_v3, mul, min, max, abs, clamp, sqrt,
+                       exp, exp2, log2, floor, floor_v2, clamp_v2, length_v2, min_v3, max_v3, mix_v3, depth_clip,
+                       camera_far_depth)
+
+exports (upscale_time, near_mean, nudge_places, view_z, keep_state, read_state, cubic_read, last_place, MOST, HELD_MOST,
+         STEPS, NEAREST, FARTHEST)
+
+// The most frames a history counts for: past it an old frame goes out as a
+// new one comes in. Five bits, what the half float has room for beside a
+// depth good to a 32nd.
+const MOST = 31.0
+// The most a missed thing's counts for, half of that: one that has gone is
+// faded out in half the time.
+const HELD_MOST = 15.0
+// The steps an octave of depth is kept in.
+const STEPS = 32.0
+// The view depths the half float's exponents reach, in the scene's units.
+const NEAREST = 0.0001
+const FARTHEST = 30000.0
+
+// What a frame of a scene `scale_x` by `scale_y` times smaller than the frame
+// knows of a pixel on the whole: exp(-2 d^2) of the distance d to the nearest
+// texel, in pixels of the frame, averaged over a nudge that falls evenly.
+// The two axes part, so it is the product of one average a side.
+near_mean(scale_x: float, scale_y: float) -> float { return side_mean(scale_x) * side_mean(scale_y) }
+
+fn side_mean(scale: float) -> float {
+    steps = 64
+    sum = 0.0
+    i = 0
+    while i < steps {
+        d = ((i + 0.5) / steps - 0.5) * scale
+        sum = sum + exp(0.0 - 2.0 * d * d)
+        i = i + 1
+    }
+    return sum / steps
+}
+
+// How many places the nudge visits before it comes round: eight for each
+// pixel of the frame a texel of the scene stands for, 64 at the most.
+nudge_places(scale: float) -> int {
+    n = (8.0 * scale * scale + 0.5) as int
+    if n < 8 { n = 8 }
+    if n > 64 { n = 64 }
+    return n
+}
+
+// The view depth stored depth `d` stands for; what nothing drew is the
+// farthest there is.
+@quotable
+view_z(d: float, depth_w: vec2) -> float {
+    if camera_sky(d) {
+        return FARTHEST
+    }
+    return clamp(1.0 / max(abs(depth_w.x * depth_clip(d) + depth_w.y), 0.0000001), NEAREST, FARTHEST)
+}
+
+// A view depth, a count of frames (0 to 31) and whether the surface moves of
+// its own, in one half float: the exponent and the first five of its ten
+// bits are the depth to a 32nd of its octave, the last five the count, the
+// sign the movement. The quarter of a last bit added is what the half float
+// drops, whichever way it rounds, and is 500 times what log2 and exp2 lose.
+@quotable
+keep_state(z: float, frames: float, own: float) -> float {
+    base = exp2(floor(log2(z)))
+    rung = clamp(floor((z / base - 1.0) * STEPS), 0.0, STEPS - 1.0)
+    kept = base * (1.0 + (rung * 32.0 + clamp(frames, 0.0, MOST) + 0.25) / 1024.0)
+    if own > 0.5 {
+        return 0.0 - kept
+    }
+    return kept
+}
+
+// keep_state read back: the depth (the middle of its step), the count, and 1
+// where the surface moves of its own.
+@quotable
+read_state(kept: float) -> vec3 {
+    size = max(abs(kept), 0.00006)
+    base = exp2(floor(log2(size) + 0.0001))
+    bits = clamp(floor((size / base - 1.0) * 1024.0 + 0.5), 0.0, 1023.0)
+    rung = floor(bits / 32.0)
+    own = 0.0
+    if kept < 0.0 {
+        own = 1.0
+    }
+    return vec3(base * (1.0 + (rung + 0.5) / STEPS), bits - rung * 32.0, own)
+}
+
+// The light of `history` at `at`, in its texels, by Catmull-Rom's cubic in
+// five bilinear taps (ae3d.shaders.taa says why, and why five). None below
+// nothing.
+@quotable
+cubic_read(history: Texture, at: vec2, size: vec2) -> vec3 {
+    t1 = floor_v2(at - vec2(0.5, 0.5)) + vec2(0.5, 0.5)
+    f = at - t1
+    w0 = f * (vec2(-0.5, -0.5) + f * (vec2(1.0, 1.0) - f * 0.5))
+    w1 = vec2(1.0, 1.0) + f * f * (vec2(-2.5, -2.5) + f * 1.5)
+    w2 = f * (vec2(0.5, 0.5) + f * (vec2(2.0, 2.0) - f * 1.5))
+    w3 = f * f * (vec2(-0.5, -0.5) + f * 0.5)
+    w12 = w1 + w2
+    px = vec2(1.0 / size.x, 1.0 / size.y)
+    t0 = (t1 - vec2(1.0, 1.0)) * px
+    t3 = (t1 + vec2(2.0, 2.0)) * px
+    t12 = vec2((t1.x + w2.x / w12.x) * px.x, (t1.y + w2.y / w12.y) * px.y)
+    k_up = w12.x * w0.y
+    k_left = w0.x * w12.y
+    k_mid = w12.x * w12.y
+    k_right = w3.x * w12.y
+    k_down = w12.x * w3.y
+    cubic = rgb(texture(history, vec2(t12.x, t0.y))) * k_up + rgb(texture(history, vec2(t0.x, t12.y))) * k_left +
+            rgb(texture(history, t12)) * k_mid + rgb(texture(history, vec2(t3.x, t12.y))) * k_right +
+            rgb(texture(history, vec2(t12.x, t3.y))) * k_down
+    return max_v3(cubic * (1.0 / (k_up + k_left + k_mid + k_right + k_down)), vec3(0.0, 0.0, 0.0))
+}
+
+// Where on last frame's screen a point that stands still in the world was
+// (x, y), this frame's at `uv` (nudge and all) and clip depth `z`; and how
+// many times its view depth now it had then (z).
+@quotable
+last_place(last_from_now: mat4, uv: vec2, z: float) -> vec3 {
+    c = mul(last_from_now, vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, z), 1.0))
+    w = max(c.w, 0.0000001)
+    return vec3(c.x / w * 0.5 + 0.5, c.y / w * 0.5 + 0.5, w)
+}
+
+upscale_time(screen: Texture, depth: Texture, velocity: Texture, history: Texture, scene_size: vec2, frame_size: vec2,
+             nudge: vec2, fresh: float, exposure: float, usual: float, depth_w: vec2,
+             last_from_now: mat4) -> *GpuShader {
+    return fragment("upscale_time") quote | uv: vec2 | {
+        // This frame: the pixel's place among the scene's texels, and the
+        // nine about it.
+        aside = vec2(nudge.x / scene_size.x, nudge.y / scene_size.y)
+        here = uv * scene_size + nudge
+        first = floor_v2(here)
+        edge = scene_size - vec2(1.0, 1.0)
+        scale = vec2(frame_size.x / scene_size.x, frame_size.y / scene_size.y)
+        front = camera_far_depth()
+        front_at = clamp_v2(first, vec2(0.0, 0.0), edge)
+        low = vec3(1000000.0, 1000000.0, 1000000.0)
+        high = vec3(-1000000.0, -1000000.0, -1000000.0)
+        sum = vec3(0.0, 0.0, 0.0)
+        squares = vec3(0.0, 0.0, 0.0)
+        made = vec3(0.0, 0.0, 0.0)
+        total = 0.0
+        closest = 1000000.0
+        y = -1.0
+        while y <= 1.0 {
+            x = -1.0
+            while x <= 1.0 {
+                at = first + vec2(x, y)
+                off = at + vec2(0.5, 0.5) - here
+                texel = clamp_v2(at, vec2(0.0, 0.0), edge)
+                c = to_ycocg(fold(rgb(texel_fetch(screen, texel)), exposure))
+                w = lobe_weight(abs(off.x)) * lobe_weight(abs(off.y))
+                made = made + c * w
+                total = total + w
+                low = min_v3(low, c)
+                high = max_v3(high, c)
+                sum = sum + c
+                squares = squares + c * c
+                span = length_v2(off * scale)
+                closest = min(closest, span * span)
+                d = texel_fetch(depth, texel).x
+                if camera_behind(front, d, 0.0) {
+                    front = d
+                    front_at = texel
+                }
+                x = x + 1.0
+            }
+            y = y + 1.0
+        }
+        now = min_v3(max_v3(made * (1.0 / total), low), high)
+        knows = max(exp(-2.0 * closest), 0.000001)
+        z = view_z(front, depth_w)
+        // The nearest surface's move across the screen, and whether it is the
+        // camera's alone. A half float holds a vector to a 1024th of itself.
+        moved = xy(texel_fetch(velocity, front_at))
+        front_uv = vec2((front_at.x + 0.5) / scene_size.x, (front_at.y + 0.5) / scene_size.y)
+        stood = last_place(last_from_now, front_uv, depth_clip(front))
+        apart = length_v2((front_uv - aside - xy_v3(stood) - moved) * scene_size)
+        own = 0.0
+        if apart * HELD_MOST > 1.0 + length_v2(moved * scene_size) * HELD_MOST / 1024.0 {
+            own = 1.0
+        }
+        before = uv - moved
+        if fresh > 0.5 || before.x < 0.0 || before.x > 1.0 || before.y < 0.0 || before.y > 1.0 {
+            return vec4(max_v3(unfold(from_ycocg(now), exposure), vec3(0.0, 0.0, 0.0)), keep_state(z, 1.0, own))
+        }
+        // What the history saw there, and how it stands to this surface: how
+        // much nearer it is than this one can have been, and how far the two
+        // parted this frame, in the scene's texels.
+        old_at = clamp_v2(floor_v2(before * frame_size), vec2(0.0, 0.0), frame_size - vec2(1.0, 1.0))
+        old_state = texel_fetch(history, old_at).w
+        old = read_state(old_state)
+        could = min(z, clamp(z * stood.z, NEAREST, FARTHEST))
+        nearer = clamp((could - old.x) / could * STEPS - 1.0, 0.0, 1.0)
+        parted = 0.0
+        if nearer > 0.0 {
+            parted = 1.0
+            if old.z < 0.5 {
+                parted = 0.0
+                if abs(depth_w.x) > 0.000000001 {
+                    seen = last_place(last_from_now, uv + aside, (1.0 / old.x - depth_w.y) / depth_w.x)
+                    parted = length_v2((xy_v3(seen) - before) * scene_size)
+                }
+            }
+        }
+        frames = old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0))
+        // The history held to this frame's colours.
+        past = to_ycocg(fold(cubic_read(history, before * frame_size, frame_size), exposure))
+        mean = sum * (1.0 / 9.0)
+        spread = max_v3(squares * (1.0 / 9.0) - mean * mean, vec3(0.0, 0.0, 0.0))
+        sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z))
+        // No nine values lie farther than the root of eight deviations from
+        // their mean: three of them is the whole range.
+        reach = sigma * (3.0 - 2.0 * clamp(length_v2(moved * frame_size), 0.0, 1.0))
+        held = clip_toward(past, max_v3(low, mean - reach), min_v3(high, mean + reach))
+        gone = abs(past.x - held.x) / (sigma.x + 0.04)
+        weight = clamp(knows / (knows + frames * usual) + clamp(gone * 0.18, 0.0, 0.65), 0.0, 1.0)
+        state = keep_state(z, min(floor(frames + 1.5), MOST), own)
+        // In front of all nine, and it has nowhere gone: a thin thing they
+        // missed, if what is on two sides of it is farther. It may drift by
+        // less than a texel in all the frames it is held.
+        if nearer >= 1.0 && old.z < 0.5 && parted * HELD_MOST < 1.0 && length_v2(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z) > 0.0001 {
+            limit = frame_size - vec2(1.0, 1.0)
+            wide = scale * 2.0
+            farther = abs(old_state) * (1.0 + 2.0 / STEPS)
+            left = abs(texel_fetch(history, clamp_v2(old_at - vec2(wide.x, 0.0), vec2(0.0, 0.0), limit)).w)
+            right = abs(texel_fetch(history, clamp_v2(old_at + vec2(wide.x, 0.0), vec2(0.0, 0.0), limit)).w)
+            up = abs(texel_fetch(history, clamp_v2(old_at - vec2(0.0, wide.y), vec2(0.0, 0.0), limit)).w)
+            down = abs(texel_fetch(history, clamp_v2(old_at + vec2(0.0, wide.y), vec2(0.0, 0.0), limit)).w)
+            if min(left, right) > farther || min(up, down) > farther {
+                held = past
+                frames = min(old.y, HELD_MOST)
+                weight = clamp(knows / (knows + frames * usual), 0.0, 1.0)
+                state = keep_state(old.x, frames + 1.0, 0.0)
+            }
+        }
+        return vec4(max_v3(unfold(from_ycocg(mix_v3(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)), state)
+    }
+}

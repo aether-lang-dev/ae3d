@@ -1208,8 +1208,8 @@ size, which is the upscale. The answer is the scale adopted (clamped), so
 a program stepping down a quality ladder knows which rung it got. An
 upscaler that knows more than a bilinear sample -- DLSS (#324) -- sits
 where the composite samples, handed the scene's colour, depth and motion
-vectors at the scaled size and asked for the window's. The vendor-neutral one is
-the spatial upscaler below.
+vectors at the scaled size and asked for the window's. The two that are tied to
+no vendor are the spatial upscaler and the upscaler over time below.
 
 ### The spatial upscaler
 
@@ -1276,6 +1276,85 @@ of a step of 255): bilinear 124, edge-adaptive 67 at one sample, 113 and 65 at
 answers (a disk at half size against the full one, an aliased disk, a HDR
 scene 0.4 to 120, a flat area, a lone bright pixel, a black ground beside a
 bright edge), each with negative controls.
+
+### The upscaler over time
+
+`engine.set_upscaler(e, UPSCALER_TEMPORAL, sharpness)`, or `AE3D_UPSCALER=2`,
+makes the window's picture of a smaller scene from many frames in place of one
+(#2028). It is the engine's own and tied to no vendor: one quoted pass
+(`ae3d.shaders.upscaletime`) of plain arithmetic with one colour output, on any
+Vulkan device that draws the scene, MoltenVK's among them. It is off until a
+program asks for it; no preset turns it on, and one that draws below the
+window's size leaves it where it was asked for.
+
+```
+engine.set_render_scale(e, 0.5)
+engine.set_upscaler(e, engine.UPSCALER_TEMPORAL, 0.5)
+engine.upscaler_in_force(e)           // "over time", or what draws and why
+```
+
+It draws where the scene is smaller than the window and DLSS is off, in the
+temporal pass's place: it does what that pass does as well, so `set_taa` changes
+nothing while it draws. Where a device cannot read the scene's depth or motion
+vectors, or the pass cannot be made, the spatial one draws and
+`upscaler_in_force` says why; on OpenGL that is always so.
+
+Each frame:
+
+- **The scene is drawn a fraction of a texel aside**, the places of Halton's
+  sequence (2, 3) in turn, 8 s^2 of them for a frame s times the scene's size (32
+  at half, 18 at two thirds), and its textures are sampled one mip finer than
+  the window's density.
+- **This frame's light at a pixel** is Catmull-Rom's cubic over the nine texels
+  about it, by their true distances with the nudge taken out, held to the range
+  of the nine. What it is worth is how near its nearest texel fell:
+  exp(-2 d^2), d in pixels of the window.
+- **The history** is read where the pixel's surface was, by the motion vector of
+  the nearest surface of the nine, and the two are averaged by what each is
+  worth, up to 31 frames. The history is held to the colours of the nine, their
+  whole range where the pixel stands still and one deviation about their mean
+  where it moves by a pixel or more.
+- **Uncovered ground.** Beside its light the history holds the depth of what it
+  saw and how many frames are in it, in the one half float of the alpha. Where
+  that depth is nearer than this frame's surface could have been, what stood in
+  front has gone, and its frames are given up by as much of a texel as the two
+  surfaces parted. A thing that goes with the camera, as a followed car does,
+  keeps its own.
+- **Thin things.** A wire a quarter of a texel wide is drawn in one frame of
+  four. Where the history holds a surface in front of all nine texels, with
+  farther ones on both sides of it, that stands still in the world, it was
+  missed and has not gone: its light is kept and this frame averaged in, over 15
+  frames at the most.
+
+The parts are the ones the published description of FSR 2 names (AMD's
+FidelityFX SDK manual, "Super Resolution Temporal"): the sequence that grows
+with the scale, the mip bias, the nearest depth's motion vector, the depth test
+for what was uncovered, thin features kept, the history held to a box in YCoCg,
+and a sharpen after. The code is written from that description and is this
+repository's own; none of the FidelityFX source (MIT licensed) was read to write
+it. It differs in what it is made of: Catmull-Rom over nine texels where FSR 2
+has Lanczos over twenty-five; one pass and one history where it has several
+of each; thin features told by depth where it tells
+them by contrast; and no mask by which a program marks what has no motion
+vector.
+
+So what it does **not** know: a thin line that differs from the ground in light
+and not in depth (paint on a road) is held to the nine texels, and flickers more
+than DLSS leaves it; smoke, rain and glass write no motion vectors, and are held
+by the nine's range alone.
+
+It holds two window-size, scene-format targets while it draws, and a third for
+the sharpen (`rcas` above, skipped at a sharpness of 0). A program's own pass
+before the tone curve is handed the light with that state in its alpha when the
+sharpness is 0. By reading, a pixel of the window costs 9 reads of the light, 10
+of depth and motion and 6 of the history, 4 more where a thin thing is kept; the
+time is not measured yet (#2028).
+
+`tests/test_gpu_upscale_time` runs the pass on the CPU over pictures with known
+answers (a still disc, stripes finer than a texel, a wall that passes, ground
+uncovered, a followed block, a cut, a wire), and `tests/test_upscale_time` draws
+a scene at half the size, still, panning and cut, against the same view drawn at
+the window's own size over many frames.
 
 ### Depth of field
 

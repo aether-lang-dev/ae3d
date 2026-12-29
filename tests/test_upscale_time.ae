@@ -1,0 +1,298 @@
+// The engine's own upscaler over time, drawn (#2028): a scene drawn at half
+// the frame's size and gathered from frame to frame into the frame's own.
+//
+// A grid of small cubes, alternately light and dark, seen at a slant on
+// Vulkan, with thin posts among them and one cube that moves on its own. What
+// it is held against is the same view drawn at the frame's own size and
+// gathered by the temporal pass until it stands still: many samples a pixel.
+// The distance from it is the mean of the difference a colour, in steps of 255.
+//
+//   - held still, the picture is nearer that one than the spatial upscaler's
+//     and the bilinear one from the same number of pixels;
+//   - the camera panning and the cube moving, it still is;
+//   - after a cut nothing of the last place is left: the picture is the one a
+//     camera that had always stood there has after as many frames;
+//   - what it holds is made while it draws and let go of when it is not: two
+//     targets of the frame's size, and a third for the sharpen;
+//   - it says in words that it draws, or why it does not;
+//   - and once off, the frame is the one it was before, to the byte.
+import std.mem
+import std.string
+import ae3d.core
+import ae3d.vulkan
+import ae3d.loader
+
+extern calloc(count: int, size: int) -> ptr
+extern malloc(bytes: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, bytes: int) -> ptr
+extern exit(code: int)
+
+const WIDTH = 320
+const HEIGHT = 240
+const SIDE = 15
+const POSTS = 6
+// Frames until a view stands still: the thirty-two places of the nudge at half
+// the size, twice.
+const SETTLE = 64
+// What the reference is gathered over: the temporal pass's eight places, many
+// times over.
+const REFERENCE = 64
+// The pan: this far sideways a frame (3.6 m/s at 60 frames a second), and what
+// the lone cube moves a frame besides.
+const STEP = 0.06
+const LONE_STEP = 0.05
+const PAN = 20
+const BILINEAR = 0
+const SPATIAL = 1
+const OVER_TIME = 2
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+// A copy of the frame just drawn, the caller's to free.
+kept(backend: *Backend) -> ptr {
+    copy = malloc(WIDTH * HEIGHT * 4)
+    if copy == null { return null }
+    memcpy(copy, core.backend_frame_pixels(backend), WIDTH * HEIGHT * 4)
+    return copy
+}
+
+// The mean difference of a colour between two frames, in steps of 255.
+apart(a: ptr, b: ptr) -> float {
+    sum = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        c = 0
+        while c < 3 {
+            d = mem.get_byte(a, i * 4 + c) - mem.get_byte(b, i * 4 + c)
+            if d < 0 { d = 0 - d }
+            sum = sum + d
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return (sum as float) / (WIDTH * HEIGHT * 3.0)
+}
+
+struct Set {
+    renderer: *VKRenderer
+    pass: *Backend
+    cam: *Camera
+    light: *Light
+    lone: *Model
+}
+
+place(s: *Set, x: float, lone: float) {
+    core.camera_set_position(s.cam, core.vec3(x, 5.0, 12.0))
+    core.camera_look_at(s.cam, core.vec3(x, 0.0, 0.0 - 2.0))
+    core.model_set_position(s.lone, lone, 1.2, 3.0)
+}
+
+frames(s: *Set, count: int) {
+    k = 0
+    while k < count {
+        core.backend_render(s.pass, s.cam, s.light)
+        k = k + 1
+    }
+}
+
+// The scene drawn at half the size and made the frame's by `mode`, or at the
+// frame's own size (-1), with nothing kept of what was drawn before.
+ask(s: *Set, mode: int) {
+    scale = 0.5
+    chosen = mode
+    if mode < 0 {
+        scale = 1.0
+        chosen = BILINEAR
+    }
+    vulkan.renderer_set_taa(s.renderer, false)
+    vulkan.renderer_set_upscaler(s.renderer, chosen, 0.0)
+    core.backend_set_render_scale(s.pass, scale)
+    vulkan.renderer_camera_cut(s.renderer)
+}
+
+// What every view here is held against, seen from `x` with the lone cube at
+// `lone`.
+reference(s: *Set, x: float, lone: float) -> ptr {
+    ask(s, 0 - 1)
+    place(s, x, lone)
+    vulkan.renderer_set_taa_sharpness(s.renderer, 0.0)
+    vulkan.renderer_set_taa(s.renderer, true)
+    frames(s, REFERENCE)
+    picture = kept(s.pass)
+    vulkan.renderer_set_taa(s.renderer, false)
+    return picture
+}
+
+held(s: *Set, mode: int, x: float, lone: float, count: int) -> ptr {
+    ask(s, mode)
+    place(s, x, lone)
+    frames(s, count)
+    return kept(s.pass)
+}
+
+// The same view come to over PAN frames, with what was gathered on the way.
+panned(s: *Set, mode: int, x: float, lone: float) -> ptr {
+    ask(s, mode)
+    place(s, x - STEP * PAN, lone - LONE_STEP * PAN)
+    frames(s, SETTLE)
+    i = 1
+    while i <= PAN {
+        place(s, x - STEP * (PAN - i), lone - LONE_STEP * (PAN - i))
+        frames(s, 1)
+        i = i + 1
+    }
+    return kept(s.pass)
+}
+
+// The three ways the scene at half the size is made the frame's, measured
+// from the reference: the one over time must be the nearest.
+compare(name: string, want: ptr, bilinear: ptr, spatial: ptr, ours: ptr) {
+    b = apart(want, bilinear)
+    p = apart(want, spatial)
+    o = apart(want, ours)
+    println("  ${name}, from half the size: bilinear ${b}, spatial ${p}, over time ${o} steps from the picture of many samples")
+    check("${name}, the one over time is nearer than the spatial one (${o} < ${p})", o < p)
+    check("${name}, and than the bilinear one (${o} < ${b})", o < b)
+}
+
+main() {
+    println("upscale_time: half the pixels gathered over time (#2028)")
+    if !vulkan.available() {
+        println("upscale_time: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("upscale_time: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    core.backend_set_clear_color(&pass, 0.1, 0.1, 0.12)
+    count = SIDE * SIDE + POSTS + 1
+    models = calloc(count, 8)
+    k = 0
+    while k < count {
+        c = loader.cube(1.0)
+        if k < SIDE * SIDE {
+            core.model_set_scale(c, 0.45, 0.3, 0.45)
+            core.model_set_position(c, ((k % SIDE) - SIDE / 2) as float, 0.15, 4.0 - (k / SIDE))
+        } else if k < SIDE * SIDE + POSTS {
+            core.model_set_scale(c, 0.03, 3.0, 0.03)
+            core.model_set_position(c, (k - SIDE * SIDE) * 2.0 - 5.0, 1.5, 1.0)
+        } else {
+            core.model_set_scale(c, 0.6, 0.6, 0.6)
+        }
+        if k % 2 == (k / SIDE) % 2 {
+            core.model_matte(c, 0.9, 0.85, 0.7)
+        } else {
+            core.model_matte(c, 0.15, 0.2, 0.3)
+        }
+        core.backend_add_model(&pass, c)
+        (models as ptr[])[0..count][k] = c as ptr
+        k = k + 1
+    }
+    s = heap.new(Set)
+    s.renderer = r
+    s.pass = &pass
+    s.cam = core.camera_new(WIDTH, HEIGHT)
+    s.light = core.light_sun(core.vec3(0.4, 1.0, 0.3))
+    s.lone = (models as ptr[])[0..count][count - 1] as *Model
+
+    // What the frame was before any of it, at half the size.
+    before = held(s, BILINEAR, 0.0, 0.0, 3)
+    check("nothing is held before it is asked for", vulkan.renderer_upscale_targets(r) == 0)
+    check("the bilinear one says it draws", vulkan.renderer_upscaler_in_force(r) == "bilinear")
+
+    // Held still.
+    want = reference(s, 0.0, 0.0)
+    check("at the frame's own size there is nothing to upscale", string.starts_with(vulkan.renderer_upscaler_in_force(r), "none") == 1)
+    bilinear = held(s, BILINEAR, 0.0, 0.0, 3)
+    spatial = held(s, SPATIAL, 0.0, 0.0, 3)
+    ours = held(s, OVER_TIME, 0.0, 0.0, SETTLE)
+    in_force = vulkan.renderer_upscaler_in_force(r)
+    check("the one over time says it draws (${in_force})", in_force == "over time")
+    check("and holds its two histories (${vulkan.renderer_upscale_targets(r)})", vulkan.renderer_upscale_targets(r) == 2)
+    compare("held still", want, bilinear, spatial, ours)
+    free(bilinear)
+    free(spatial)
+
+    // Sharpened, one target more, and the history is not what is sharpened:
+    // as many frames again leave the picture where it was.
+    vulkan.renderer_set_upscaler(r, OVER_TIME, 0.5)
+    frames(s, SETTLE)
+    sharp = kept(&pass)
+    frames(s, SETTLE)
+    later = kept(&pass)
+    check("the sharpen has a third (${vulkan.renderer_upscale_targets(r)})", vulkan.renderer_upscale_targets(r) == 3)
+    moved = apart(sharp, ours)
+    fed = apart(sharp, later)
+    check("it changes the picture (${moved} steps) and does not feed back (${fed})", moved > 0.05 && fed < moved * 0.25)
+    free(sharp)
+    free(later)
+
+    // A cut: the next frames are those of a camera that starts there.
+    ask(s, OVER_TIME)
+    place(s, 0.0, 0.0)
+    frames(s, SETTLE)
+    vulkan.renderer_camera_cut(r)
+    place(s, 9.0, 4.0)
+    frames(s, 1)
+    jumped = kept(&pass)
+    fresh = held(s, BILINEAR, 9.0, 4.0, 3)
+    left = apart(jumped, fresh)
+    was = apart(ours, fresh)
+    check("the frame of a cut has nothing of the last place (${left} steps from that view's own, the last place ${was})", left < was * 0.2)
+    free(jumped)
+    free(fresh)
+    free(ours)
+    free(want)
+
+    // The camera panning and a thing moving on its own.
+    want = reference(s, 1.0, 0.8)
+    bilinear = panned(s, BILINEAR, 1.0, 0.8)
+    spatial = panned(s, SPATIAL, 1.0, 0.8)
+    ours = panned(s, OVER_TIME, 1.0, 0.8)
+    compare("panning at ${STEP * 60.0} m/s past a moving thing", want, bilinear, spatial, ours)
+    free(bilinear)
+    free(spatial)
+    free(ours)
+    free(want)
+
+    // Off again: nothing held, and the frame as it was.
+    after = held(s, BILINEAR, 0.0, 0.0, 3)
+    check("turned off, nothing is held", vulkan.renderer_upscale_targets(r) == 0)
+    check("and the frame is the one before it, to the byte", apart(before, after) == 0.0)
+    free(before)
+    free(after)
+
+    k = 0
+    while k < count {
+        c = (models as ptr[])[0..count][k] as *Model
+        core.backend_remove_model(&pass, c)
+        core.model_free(c)
+        k = k + 1
+    }
+    free(models)
+    core.camera_free(s.cam)
+    core.light_free(s.light)
+    free(s)
+    core.backend_cleanup(&pass)
+    vulkan.renderer_free(r)
+    if failures == 0 {
+        println("upscale_time: all checks passed")
+    } else {
+        println("upscale_time: ${failures} failure(s)")
+        exit(1)
+    }
+}
