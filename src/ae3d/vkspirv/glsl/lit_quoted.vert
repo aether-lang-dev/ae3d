@@ -33,7 +33,11 @@ struct Draw {
     vec4 sway;
     int meadow;
     float streak_rest;
+    int last_places;
     vec4 streak;
+    vec4 drift_low;
+    vec4 drift_size;
+    vec4 drift_way;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;
@@ -254,6 +258,28 @@ float ae3d_shaders_lit_clip_limb_of(vec4 joints, vec4 weights) {
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w);
 }
 
+vec4 ae3d_shaders_lit_drift_place(vec4 point) {
+    if (draw.drift_size.x <= 0.0) {
+        return point;
+    }
+    float down = point.y + draw.drift_way.y;
+    uint h = uint(int((point.x * 16777216.0))) * uint(-1640531535) + uint(int((floor(down) + draw.drift_way.w))) * uint(-2048144777);
+    h = (h ^ h >> 15u) * uint(-2048144777);
+    h = (h ^ h >> 13u) * uint(-1028477379);
+    h = h ^ h >> 16u;
+    float a = float((h >> 16u)) / 65536.0;
+    float b = float((h * uint(65536) >> 16u)) / 65536.0;
+    float sx = 0.0;
+    float sz = 0.0;
+    if (draw.drift_low.w > 0.0) {
+        float phase = 6.283185307 * fract(a + b);
+        sx = draw.drift_low.w / 1.7 * sin(1.7 * draw.drift_size.w + phase) / draw.drift_size.x;
+        sz = 0.0 - draw.drift_low.w / 1.3 * cos(1.3 * draw.drift_size.w + 1.31 * phase) / draw.drift_size.z;
+    }
+    vec3 share = vec3(fract(point.x + draw.drift_way.x + a + sx), fract(down), fract(point.z + draw.drift_way.z + b + sz));
+    return vec4(draw.drift_low.xyz + share * draw.drift_size.xyz, point.w);
+}
+
 vec2 ae3d_shaders_lit_dry_kept(vec3 a, vec3 b) {
     vec2 kept = vec2(0.0, 1.0);
     int i = 0;
@@ -320,6 +346,18 @@ StreakPlace ae3d_shaders_lit_streak_place(int which, vec3 point, float widest, f
     float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
     float shown = seen > 0.0 ? 1.0 : 0.0;
     return StreakPlace(mat4(vec4(right * (wide * shown), 0.0), vec4((along + up * wide) * shown, 0.0), vec4(forward * (wide * shown), 0.0), vec4(middle, 1.0)), seen);
+}
+
+float ae3d_shaders_lit_row_float(int f) {
+    return skin_rows[(f / 4)][(f - f / 4 * 4)];
+}
+
+vec4 ae3d_shaders_lit_last_place(int i) {
+    if (draw.last_places > 0) {
+        return skin_rows[(draw.last_places - 1 + i)];
+    }
+    int at = (0 - draw.last_places - 1) * 4 + i * 9;
+    return vec4(vec3(ae3d_shaders_lit_row_float(at), ae3d_shaders_lit_row_float(at + 1), ae3d_shaders_lit_row_float(at + 2)), 1.0);
 }
 
 mat4 ae3d_shaders_lit_skin_bone(float joint) {
@@ -610,7 +648,7 @@ void main() {
     vec3 flip_next = vec3(0.0, 0.0, -1.0);
     vec2 tex_coord = inTexCoord;
     if (draw.instanced != 0 && draw.points != 0) {
-        vec4 point = instanceModel[0];
+        vec4 point = ae3d_shaders_lit_drift_place(instanceModel[0]);
         particle_alpha = instanceExtras.x;
         if (draw.flip_columns > 0 && draw.flip_rows > 0) {
             int frames = draw.flip_columns * draw.flip_rows;
@@ -654,11 +692,14 @@ void main() {
     vec4 posed0 = vec4(inPosition, 1.0);
     vec4 posed = posed0;
     vec4 posed_prev = posed0;
+    if (draw.last_places != 0) {
+        posed_prev = ae3d_shaders_lit_last_place(int(gl_VertexIndex));
+    }
     vec3 posed_normal = inNormal;
     if (draw.skinned != 0) {
         mat4 skin_now = ae3d_shaders_lit_skin_now_of();
         mat4 skin_prev = ae3d_shaders_lit_skin_prev_of();
-        posed_prev = (skin_prev * posed0);
+        posed_prev = (skin_prev * posed_prev);
         posed = (skin_now * posed0);
         posed_normal = (mat3(skin_now) * inNormal);
     }

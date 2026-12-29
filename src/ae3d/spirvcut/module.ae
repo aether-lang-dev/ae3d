@@ -1,0 +1,163 @@
+// ae3d.spirvcut: a pixel shader's SPIR-V with the outputs a device has no
+// place for taken out.
+//
+// The scene's shaders write six colours: the frame's, its motion vectors and a
+// denoiser's four guides (vktargets.guides_ensure). Vulkan promises four
+// (maxFragmentOutputAttachments, maxColorAttachments), and a shader that so
+// much as declares an output past the device's last is no valid one there
+// (VUID-RuntimeSpirv-Location-06272), written or not. Such a device runs no
+// denoiser, and the shader it is given has no such output: each becomes a
+// variable of the invocation's own, which the driver finds nobody reads.
+//
+// The words are SPIR-V's (the specification's section 2.3, Physical Layout):
+// five of a header, then instructions, each with its length and its opcode in
+// its first word.
+
+import std.mem
+
+extern calloc(n: int, size: int) -> ptr
+extern free(data: ptr)
+
+exports (output_locations, outputs_within)
+
+const HEADER = 5
+const HEADER_VERSION = 1
+const HEADER_BOUND = 3
+// From this version an entry point names every variable it uses, and before
+// it only those of its inputs and outputs.
+const VERSION_1_4 = 0x00010400
+
+const OP_ENTRY_POINT = 15
+const OP_TYPE_POINTER = 32
+const OP_VARIABLE = 59
+const OP_ACCESS_CHAIN = 65
+const OP_IN_BOUNDS_ACCESS_CHAIN = 66
+const OP_DECORATE = 71
+const MODEL_FRAGMENT = 4
+const STORAGE_OUTPUT = 3
+const STORAGE_PRIVATE = 6
+const DECORATION_LOCATION = 30
+const DECORATION_COMPONENT = 31
+const DECORATION_INDEX = 32
+
+// The word after the name of the entry point at `at`, the first of what it
+// uses: the name is text, padded with zeros to a word's end.
+fn after_name(words: int[], at: int, end: int) -> int {
+    i = at + 3
+    while i < end {
+        w = words[i]
+        i = i + 1
+        if (w & 0xFF) == 0 || (w & 0xFF00) == 0 || (w & 0xFF0000) == 0 || (w >> 24) == 0 { return i }
+    }
+    return end
+}
+
+// One past the highest location a pixel shader's outputs have; 0 for another
+// stage's words, for none, and for words that are not SPIR-V.
+output_locations(code: ptr, bytes: int) -> int {
+    n = bytes / 4
+    if code == null || n <= HEADER { return 0 }
+    words = (code as int[])[0..n]
+    bound = words[HEADER_BOUND]
+    if bound <= 0 { return 0 }
+    at_location = calloc(bound, 4)
+    locations = (at_location as int[])[0..bound]
+    fragment = false
+    highest = 0
+    i = HEADER
+    while i < n {
+        length = (words[i] >> 16) & 0xFFFF
+        op = words[i] & 0xFFFF
+        if length == 0 || i + length > n { break }
+        if op == OP_ENTRY_POINT && words[i + 1] == MODEL_FRAGMENT { fragment = true }
+        if op == OP_DECORATE && length > 3 && words[i + 2] == DECORATION_LOCATION { locations[words[i + 1]] = words[i + 3] + 1 }
+        // Every decoration comes before every variable.
+        if op == OP_VARIABLE && words[i + 3] == STORAGE_OUTPUT && locations[words[i + 2]] > highest { highest = locations[words[i + 2]] }
+        i = i + length
+    }
+    free(at_location)
+    if !fragment { return 0 }
+    return highest
+}
+
+// The same shader with its outputs at `keep` and after made variables of its
+// own, and its bytes: the caller's to free. Null and 0 where it has none
+// there. An output counts by the location it begins at, one location each.
+outputs_within(code: ptr, bytes: int, keep: int) -> (ptr, int) {
+    if output_locations(code, bytes) <= keep { return null, 0 }
+    n = bytes / 4
+    words = (code as int[])[0..n]
+    bound = words[HEADER_BOUND]
+    // By id: whether it is decorated past the last kept; whether it is one of
+    // the variables cut or a pointer into one; and the pointer type that
+    // stands for a cut one's.
+    at_far = calloc(bound, 4)
+    far = (at_far as int[])[0..bound]
+    at_cut = calloc(bound, 4)
+    cut = (at_cut as int[])[0..bound]
+    at_own = calloc(bound, 4)
+    own = (at_own as int[])[0..bound]
+    ids = bound
+    i = HEADER
+    while i < n {
+        length = (words[i] >> 16) & 0xFFFF
+        op = words[i] & 0xFFFF
+        if op == OP_DECORATE && length > 3 && words[i + 2] == DECORATION_LOCATION && words[i + 3] >= keep { far[words[i + 1]] = 1 }
+        into = op == OP_VARIABLE && words[i + 3] == STORAGE_OUTPUT && far[words[i + 2]] == 1
+        if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && cut[words[i + 3]] == 1 { into = true }
+        if into {
+            cut[words[i + 2]] = 1
+            if own[words[i + 1]] == 0 {
+                own[words[i + 1]] = ids
+                ids = ids + 1
+            }
+        }
+        i = i + length
+    }
+    // What is added is a pointer type each, four words.
+    out = calloc(n + (ids - bound) * 4, 4)
+    made = (out as int[])[0..n + (ids - bound) * 4]
+    for k in 0..HEADER { made[k] = words[k] }
+    made[HEADER_BOUND] = ids
+    names_all = words[HEADER_VERSION] >= VERSION_1_4
+    m = HEADER
+    i = HEADER
+    while i < n {
+        length = (words[i] >> 16) & 0xFFFF
+        op = words[i] & 0xFFFF
+        from = i
+        i = i + length
+        if op == OP_DECORATE && cut[words[from + 1]] == 1 {
+            what = words[from + 2]
+            if what == DECORATION_LOCATION || what == DECORATION_COMPONENT || what == DECORATION_INDEX { continue }
+        }
+        begins = m
+        for k in from..i { made[begins + k - from] = words[k] }
+        m = m + length
+        if op == OP_ENTRY_POINT && !names_all {
+            uses = after_name(words, from, i)
+            m = begins + uses - from
+            for k in uses..i {
+                if cut[words[k]] == 1 { continue }
+                made[m] = words[k]
+                m = m + 1
+            }
+            made[begins] = ((m - begins) << 16) | OP_ENTRY_POINT
+        }
+        if op == OP_TYPE_POINTER && own[words[from + 1]] != 0 {
+            made[m] = words[from]
+            made[m + 1] = own[words[from + 1]]
+            made[m + 2] = STORAGE_PRIVATE
+            made[m + 3] = words[from + 3]
+            m = m + 4
+        }
+        if (op == OP_VARIABLE || op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && cut[words[from + 2]] == 1 {
+            made[begins + 1] = own[words[from + 1]]
+            if op == OP_VARIABLE { made[begins + 3] = STORAGE_PRIVATE }
+        }
+    }
+    free(at_far)
+    free(at_cut)
+    free(at_own)
+    return out, m * 4
+}

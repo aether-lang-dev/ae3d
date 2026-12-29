@@ -263,10 +263,10 @@ The feature list in full, with the reasoning behind each. The [README](../README
   scene with one call: `weather_set(w, STORM, 0.8)`, or a sky that clouds
   over and rains nothing (OVERCAST); and it changes while the scene runs
   ([Weather that changes](#weather-that-changes-1933)). The particles are point
-  instances -- a position, a scale, a colour and a phase each, the stream
-  the sand's grains use -- stepped over the job pool in a box that rides ahead of the
-  camera, so a hundred thousand drops cost a fraction of a millisecond
-  wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
+  instances sent to the device once and moved there by the vertex shader
+  ([Drift](#drift-points-that-travel-by-themselves-1961)), in a box that rides
+  ahead of the camera, so a hundred thousand drops cost the processor what
+  one does wherever the eye goes; rain falls fast, snow is a flake swaying down, dust
   a mote carried by the wind, and each is drawn as the line it crosses past
   the camera while the shutter is open
   ([Streaks](#streaks-points-drawn-as-the-lines-they-cross-1905)), so rain
@@ -333,7 +333,15 @@ and reflection roughness. The pane shows the opaque scene behind it.
 Reflection increases at grazing angles. The preset disables shadow casting
 and sets a neutral surface on every material in the model. It treats glass
 as a thin sheet with no lateral refraction or coloured absorption. Overlapping
-panes follow the renderer's usual transparent draw order.
+panes are blended back to front.
+
+On Vulkan every blended model of a view, glass, smoke or a mark, is drawn in one
+order whatever order they were added in (#2040): the farthest first, by the
+middle of its bounds. `core.model_set_draw_order(m, order)` places what a
+distance cannot, the lower first: `core.DRAW_ON_GROUND` for a mark or a print on
+the ground, whose one model may hold pieces all round a circuit and is under
+every puff, then `core.DRAW_WATER` for a sheet of water, then 0, every other
+model's. `ae3d.car`'s marks and ae3d's waters have theirs.
 
 Run `examples/street_drive.ae` with `AE3D_CINEMATIC=1` to see the interior
 through the windshield. Press C to alternate between tracking and chase.
@@ -368,6 +376,162 @@ fog like any surface. A lamp that warms the mesh beside it warms the
 picture the same. The transparent pixels of an atlas carry the colour of
 the nearest opaque ones (bled outward at the bake), so the texture's filter
 and mip levels never blend a key colour into an edge.
+
+### Impostors of still models
+
+A tree far off is thousands of triangles over a few hundred pixels.
+`ae3d.impostor` bakes any model that does not move within itself (a tree, a
+rock, a mast; one mesh or several drawn over the same places) into pictures
+of itself from every side and from above, and draws a sheet of 72 triangles
+in its place, lit by the scene's own lit shaders:
+
+```aether,fragment
+tree = impostor.load("trees/oak_far")                     // tools/bake_far wrote it
+colour, surface = impostor.name_atlases("trees/oak_far")
+far = impostor.model(tree, engine.engine_load_texture(e, colour), engine.engine_load_data_texture(e, surface), impostorspirv.impostor())
+parts = list.new()                                        // the tree's instanced models: its wood, its leaves
+list.add_raw(parts, wood as ptr)
+list.add_raw(parts, leaves as ptr)
+_ok = impostor.stand_in(parts, far, impostor.distance(tree, core.lod_lens(), 1080.0))
+```
+
+**Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
+`oak_far_surface.png` and `oak_far.json` beside the model, with no window and
+no graphics device, and says the error in metres and the distance where that
+is a pixel. Ship the files. A program that makes its models itself bakes them
+as it runs: `impostor.bake_begin` reads the parts and hands the views to the
+job pool's background workers, `bake_done` says when they are ready and
+`bake_wait` takes them, so the start waits for nothing and the models are
+drawn as they are until then; `impostor.register` gives the pictures names
+the renderer loads as it loads files, and `impostor.unregister` lets those
+copies go once it has (18.9 MB a kind). `impostor.bake` is the same at once: 0.7 s on eight
+threads for a tree of 12,360 triangles, which is why it is the last choice at
+a start.
+
+**A file missing or old.** `impostor.load` returns null, with the reason in
+`impostor.last_error`, for a file of the three that is not there, pictures of
+another size than the JSON says, and files baked by another
+`impostor.VERSION`; `impostor.model` returns null without both textures.
+`impostor.stand_in` then changes no part and returns false, so the trees are
+drawn as they are.
+
+**Letting go.** Take the stand-in off its parts
+(`core.model_clear_instance_lods`), or the parts out of the scene, then
+`impostor.dispose` it: the levels of every part share its hooks.
+
+**The pictures.** 12 by 12 views over the upper half of a sphere, laid out
+as half an octahedron unfolded, so they lie evenly and none is wasted under
+the ground; 128 texels each way a view. The views are taken in the model's
+bounding ellipsoid made a sphere, so a tall pine fills its cells as a round
+oak does. One atlas holds the colour and the share of the texel covered, the
+other the normal and the depth. Texels nothing covers carry what is nearest
+them, so no filter or mip brings a foreign colour into an edge.
+
+**The budget.** A kind of model is 1536 by 1536 texels twice, 6.3 MB on the
+device in blocks with their mips (`impostor.bytes`); a wood of eight kinds is
+50 MB however many trees it has. `--views` and `--cell` trade it: the size
+goes with the square of each, the error in metres with one over the cell.
+
+**Drawn.** The sheet is turned to the eye and pushed in and out by the depth
+of the three views nearest the direction it is seen from, so what it passes
+through, the fog and the occlusion meet it where the model's surface is.
+Each pixel follows its ray into the three pictures by their depth and mixes
+what it finds by how near each view is, so the picture turns without a step
+as the camera goes round. This is the octahedral impostor
+[Arycama's notes on impostors](https://arycama.github.io/2024/10/05/Imposters.html)
+describe, with three things of its own:
+
+- **The light is the scene's.** The hook gives the lit shader an albedo, a
+  normal, a roughness and a place, and the shader does the rest, so the sun,
+  the sky, wetness, clouds, fog and the shadows of other things fall on it by
+  the same code as on the model. The key light's shadow is looked up where
+  the model's surface is, not on the sheet
+  ([lit-hooks.md](lit-hooks.md#what-a-hook-reads-and-writes)).
+- **Leaves are not one leaf.** A texel holds many leaves, and light on their
+  mean normal is not the mean of the light on them. The normals are kept as
+  unnormalised means: how short one is says how far they were spread, and
+  each texel's normal is taken that far from the mean, the same way each
+  frame. Solid surfaces keep their mean.
+- **Thin things stay.** Where a texel is smaller than a pixel the share it
+  covers is kept as a share of the pixels, by a grain that is not the fade's.
+
+**The change** is made by the copies' distance levels
+([below](#distance-levels-for-an-instanced-models-still-copies)):
+`impostor.stand_in` gives the first part the stand-in and hides the others
+past the same distance. `impostor.distance` is where the stand-in's error is
+a pixel, and like every level's distance it is written for one lens and one
+height of frame and scaled for the camera's. The copies go on casting their
+shadows through the mesh they had, so a shadow does not change where the
+picture does.
+
+In the wind (`core.model_set_sway`) the stand-in leans as the first of the
+parts does, from the same foot at the same phase, so give the trunk the sway
+the leaves have.
+
+**What it does not do.** Its leaves do not flutter: the whole of it leans
+and rocks. It is one roughness and one metallic, the means over its
+surfaces, and carries no emission. Seen from under the horizon it is drawn as
+from the horizon. Rays (reflections, ray-traced shadows of other things)
+meet the model's mesh, not the pictures. OpenGL draws no stand-ins: the level
+before goes on there.
+
+`tests/test_far_impostor.ae` bakes a tree from a glTF file and holds the
+stand-in to it at that distance: from the side and from above, dry and wet,
+under a high sun and a low one, what it covers, its colour over the whole and
+block by block; and along a drive at 80 m/s across the change, that no part
+of the picture steps from what the trees alone would show.
+`benchmarks/bench_far_scenery.ae` measures a wood along a road with and
+without them.
+
+### One stand-in for a still thing of many models
+
+A hall, a stand of seats or a yard of machines is hundreds of draws at any
+distance. `ae3d.hlod` (#1960) bakes one stand-in for a list of still models,
+or for a single one, and says what it gets wrong in metres:
+
+```aether,fragment
+s = hlod.load("far/hall_far")                             // ./build/bake_far hall.glb --from 180 wrote it
+far = hlod.mesh(s)
+engine.add_model(e, far)
+g = hlod.group(s, null, models, null)                     // ae3d.lodgroup: the change by size on screen
+```
+
+The bake takes the distance the stand-in is first to be seen from, and its
+measured errors choose between two ways, or both:
+
+- **One simplified mesh.** Every model's triangles in one mesh, simplified
+  until the surface is a pixel off at that distance on 1080 lines at 45
+  degrees, with one draw a surface left. A texture that repeats within that
+  pixel is drawn as its mean in linear light, and surfaces that are then alike
+  become one; a larger texture is kept, the same picture the models draw with,
+  so no atlas is made and none is held. A cutout's triangles go in as they
+  are.
+- **A picture from every side** (`ae3d.impostor`, above), where the mesh still
+  has a triangle for fewer than 16 of the pixels it covers: leaves, nets,
+  lattices. `hlod.picture_of(s)` is the impostor, its model made with
+  `impostor.model` and given to `hlod.group` last. Its shadows are cast by the
+  simplified mesh where there is one.
+
+`bake_far --from` prints the triangles, draws and error of each, and the
+distance where the error is a pixel. `hlod.bake(models, distance)` does the
+same in a program for models it makes; `hlod.reduce` gives the mesh alone.
+Models baked about the origin and drawn elsewhere, or many times, are given
+their common parent as `hlod.group`'s second argument.
+
+`hlod.load` returns null, with the reason in `hlod.last_error`, for a missing
+file or one of another version, and `hlod.group` null where there is nothing
+to change to; the models are then drawn as they are.
+
+**What it does not do.** Instanced models are left out, as they have distance
+levels of their own. A thing that gives off light gets no picture. A stand-in
+does not change with its models: one that is moved, broken or repainted needs
+`lodgroup.pin(g, 0)` or another bake. Vertex colours and ground layers are
+merged but not written to a file. OpenGL draws the mesh and passes over the
+picture.
+
+`benchmarks/bench_far_stand.ae` draws 24 halls both ways in turns, with the draws
+and milliseconds of each. `tests/test_hlod.ae` holds the merged mesh to its models, the choice, the
+files, and a drive at 80 m/s across the change in sun, under cloud and in fog.
 
 ### The crowd sorted on the device
 
@@ -471,7 +635,8 @@ by 1440 (8.8 to 17.1 fps).
 
 `AE3D_CLUSTERS=auto|on|off` (`core.CLUSTERS_*`, `renderer_set_clusters`)
 picks it: `auto`, the default, wherever the device has `multiDrawIndirect`
-and `drawIndirectFirstInstance`. A skinned mesh outside a crowd, a crowd's
+and `drawIndirectFirstInstance`. A model given distance levels of
+its own is drawn by those (#1978). A skinned mesh outside a crowd, a crowd's
 far tiers, a stream of points or a model with a program of its own is
 drawn whole, as is a mesh once it is edited, and the shadow pass draws
 every mesh whole (a crowd casts by its far mesh, as before). OpenGL 4.1
@@ -583,7 +748,23 @@ it, on the device, two things the lit shader reads:
 
 A surface's indirect light is its albedo over pi times the irradiance, by
 `(1 - F)` and its metalness, and its F0 times the reflection; the occlusion,
-baked and by ray, scales this term alone. A scene with no sky of its own is
+baked and by ray, scales this term alone.
+
+A sky that moves a little at a time -- clouding over, the hour going by, the
+clouds carried on -- is captured over eight frames on Vulkan (#1953), as UE5's
+sky light with its real time capture is: six bands of the march, cut so that
+each has as much sky in it, then the mips, the irradiance and the levels, all of
+the one sky the first band was drawn from. The light is made beside the one
+shown, which goes to it by even steps over the next eight frames, so no frame
+pays for a whole capture and none shows a step. A sky that is another is
+captured whole in its frame, as the first is: another picture or kind of sky, a
+clock that was set, a value gone by more than a hundredth of itself in one
+frame. Once the sky stands, its light is the one captured whole, to the bit. One
+camera a frame brings the light on, the window's, or a view's where no window is
+drawn: a mirror's view adds no capture of its own. `tests/test_clouds` holds all
+of it. OpenGL captures whole.
+
+A scene with no sky of its own is
 surrounded by its clear colour: a white matte surface under a flat sky shows
 the sky's colour, and a black glossy one four percent of it
 (`tests/test_sky_light`, both backends). A material that turns image-based
@@ -1004,7 +1185,20 @@ matrix's top three rows (`prevBoneRows`), so both palettes fit the vertex
 stage's uniform budget, which two whole ones were over; on Vulkan the
 draw's block is 13,056 bytes, inside the 16,384 every device gives.
 Without it, a limb that swung 20 cm in a frame read as still, and the
-temporal pass smeared it into a ghost of where it had been. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
+temporal pass smeared it into a ghost of where it had been. A mesh whose
+vertices the program moves (`core.mesh_set_position`: a cloth, a dented
+panel, dug ground) goes by them too on Vulkan (#2007): where they were in the
+window's last frame is kept from the first of them that moves
+(`geometry.mesh_last_places`, 16 bytes a vertex), goes to the device beside
+the draw's block in the rows a skeleton's palettes use, and is let go of when
+the frame is over. A mesh nobody writes keeps nothing and sends nothing. One
+made anew (`mesh_clear`, vertices added) has the motion of its model alone,
+since its vertices are not the ones they were; so has one of more than two
+million vertices, and every one on OpenGL. What a morph target moves is on the
+device alone (`ae3d.vkmorph`, #2017): in a frame a weight changes in, the
+vertices are copied as they were before the morph writes them, and that copy
+into the rows of each camera drawn, 36 bytes a vertex each time; a face that
+holds its expression copies nothing. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
 `AE3D_CAPTURE=3`) draws the vector in pixels, a hundred either way across
 the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
@@ -1468,10 +1662,15 @@ light so the fitting it hangs from -- the head, the arm -- does not
 shadow the whole street with a grain. The spot turns by the golden angle
 every frame (`rayFrame`; the projection's jitter was tried for this and is
 a fraction of a pixel, which turned nothing), so the temporal pass folds
-the frames into the lamp's penumbra. `tests/test_ray_shadows` puts the sun
-out and a lamp over the ground beside the ball: the ground past the ball
-goes from 598 with the ball casting nothing to 403, on the map path and by
-ray alike, and the ground under the lamp stays lit on both. The city runs with the
+the frames into the lamp's penumbra. Of the lamps that reach a place, the
+first eight are shared by the four pixels a device draws together, two rays a
+pixel for them all, as the occlusion's are (#1931); from the ninth on each
+pixel sends its own, and with a denoiser it sends one to every lamp.
+`tests/test_ray_shadows` stands ten lamps round a ball and asks for ten
+shadows as dark as one another. It puts the sun out and a lamp over the
+ground beside the ball: the ground past the ball goes from 598 with the ball
+casting nothing to 403, on the map path and by ray alike, and the ground
+under the lamp stays lit on both. The city runs with the
 rays on where the device traces, a light under every lamp head its tiles
 place (twenty-one lamps; the nearest fifteen light a frame), the wet road's
 reflection (`engine.set_ssr`), the occlusion by ray and the temporal pass:
@@ -1546,14 +1745,19 @@ shipped here: build with `AE3D_STREAMLINE_ROOT` naming the SDK
 (github.com/NVIDIA-RTX/Streamline; the C++ shim is compiled only then,
 a stub otherwise, so every other machine builds the same), and put the
 five runtime files from the SDK's `bin/x64` beside the program or in
-`AE3D_STREAMLINE`. Extra feature plugins can trigger unrelated startup warnings.
+`AE3D_STREAMLINE`. The denoiser below takes two more. The other plugins of the
+SDK are not asked for, and those lying there can say things at the start that
+have nothing to do with the program.
 
 Streamline retires frame resources through Vulkan presentation. Use a
 hidden window for unattended DLSS rendering. A surface-less backend
 keeps DLSS unavailable and retains the engine's regular scaling path.
 The hardware test presents to a hidden window and reads back each mode.
 Run the same executable separately with `AE3D_DLSS_TEST_OFFSCREEN=1`
-to check the fallback and shutdown without a surface.
+to check the fallback and shutdown without a surface, and with
+`AE3D_DLSS_TEST_LATENCY=1` for [low latency](#low-latency), whose part of the
+runtime is loaded for a program that asks for it alone. Its last line names the
+parts it skipped.
 
 Performance and Ultra Performance request transformer preset K. On the
 tested RTX 4070 Ti, the NGX 310.9 defaults for both modes generated two
@@ -1586,6 +1790,130 @@ What it buys depends on where the frame's cost is: `zombie_city` at
 1080p with half a million figures, vertex-bound, goes from 73 fps under
 the temporal pass to 76 at quality and 84 at performance; a scene bound
 by its pixels gains by the render scale.
+
+### The denoiser
+
+A reflection by ray is one ray along the mirror's way, so a floor at roughness
+0.3 reflects as sharply as a polished one (#1643). The right ray is one of the
+surface's lobe, another each frame, and one ray of a lobe is noise until
+something folds many of them. `engine.set_denoiser(e, true)` before
+`engine.run`, or `AE3D_DENOISE=1`, asks for that something (#1998):
+
+```
+engine.set_denoiser(e, true)          // what the machine offers, or nothing
+engine.denoiser_available(e)          // whether to put it in a menu
+engine.denoiser_name(e)               // what it is here, "" where nothing is
+engine.denoiser_refused(e)            // why it is not on, in words
+engine.denoising(e)                   // whether the frames are made by it yet
+engine.camera_cut(e)                  // the next frame is another place
+```
+
+A game asks for denoising and not for a product: which card, which driver and
+which files is the runtime's to say, and what it says is in
+`engine.denoiser_refused`. Where there is none the frame is the frame it was,
+with the temporal pass in place of the multisampling left out for it.
+`engine.set_dlss` is as it was. Under a DLSS mode the denoiser runs at that
+mode's render size; with no mode asked for, at the frame's own.
+
+Today there is one behind it, NVIDIA's DLSS Ray Reconstruction. It needs
+Vulkan with ray queries (without them it runs, and has no ray to clean), an
+RTX card and driver that offer it, a program with a window (as DLSS), one
+sample a pixel, and `sl.dlss_d.dll` and `nvngx_dlssd.dll` beside DLSS's five
+files. Those two are loaded for a program that asks before the start and for no
+other, one with DLSS or low latency alone included; asked for later, it is
+refused and says so. Another, the engine's own, would take the same pictures in
+the temporal pass's place.
+
+A device that draws into fewer than six colours at once has no denoiser, and
+its shaders have no guides to write (`ae3d.spirvcut` takes those outputs out of
+the SPIR-V as its module is made). `AE3D_COLOURS=4` has any device do as one of
+those.
+
+What it does to the frame while it is on:
+
+- The lit shader sends a ray of each surface's lobe (the GGX distribution of
+  the normals seen, Heitz 2018), a clear coat's too. The rays to the sun's
+  disc and for the occlusion are as many as under DLSS, but each pixel draws
+  its own from white noise: a pattern four pixels share is detail to a
+  denoiser, and stays. For the same reason it sends a ray to every lamp that
+  reaches it, where four pixels share them otherwise.
+- The window's scene is drawn with four pictures beside its colour, the
+  *guides*: the diffuse albedo, the specular albedo (what the surface returns
+  of an even light at this angle, as the split sum has it, its coat over it),
+  the way the reflecting surface faces with its roughness, and how far the
+  reflection's ray went. They are linear, at the render size and one sample a
+  pixel. Hooks, wet ground, coats and impostors write what they are shaded
+  with; water writes itself over the ground under it by how much of it hides.
+- Blended things (glass, smoke, streaks) keep the guides of what is behind
+  them: a guide is one surface, and theirs is the one that stays.
+- Smoke in a mirror is part of the light the denoiser folds, not of a layer
+  over it. Each ray of a lobe goes through more or less of it by chance, so
+  its share is noise as the hit's is; and it moves as the reflection moves,
+  not as the mirror does. Its distance is the ray's when it hides more than
+  half of what is behind it.
+- The projection's nudges are 32 at the least, which the denoiser asks for.
+
+Off, none of it is there: no picture is held, no pipeline made, and the lit
+shader is the same SPIR-V with one specialization constant off, which the
+driver folds away. A capture channel and the views a program draws beside the
+window are drawn as ever.
+
+Turning it on makes each of the scene's pipelines a second time, for the
+passes with the guides. They are made on the job pool's threads, half of them
+at most, while the frames go on as they were; the first frame that finds all
+of them there is the denoiser's (`engine.denoising(e)`). Those of a model that is
+hidden are among them, so that showing it changes nothing. A material that comes
+later brings pipelines of its own, and the frames go back to what they are
+without it until those are made too. A driver that has made them before has
+them in its cache, and the wait is a few frames.
+`engine.camera_cut(e)` is for a cut to another camera or a player put
+somewhere else: DLSS, the denoiser, the temporal pass and the fog's grid start
+again there, rather than fading the last place out through the new one.
+
+A wrong albedo shows as a wrong colour, and a wrong facing as a smear, so look
+at the guides first: `AE3D_GUIDE=1` puts the diffuse albedo in the frame's
+place, `2` the specular, `3` the facing (its positive parts) and `4` the
+distance (white from a metre on).
+
+`tests/test_denoiser.ae` holds the refusal on any machine;
+`tests/test_dlss.ae` holds the denoiser on a card that has it: the scene's
+brightness, the guides at known surfaces, a floor and three balls of #1643 for
+their grain and how still they stand, and a cut.
+
+### Low latency
+
+Where the graphics card is what a frame waits for, the processor runs ahead of
+it: a frame's commands stand in a queue behind the one before, and the input
+in them was read that much too early. `engine.set_low_latency(e, 1)` before
+`engine.run`, or `AE3D_LOW_LATENCY=1`, has the driver say when a frame should
+begin instead (#1999): the wait comes before the window's events are read, and
+the queue is gone. `2` also keeps the card's clocks up, which helps where the
+processor is the slow one and costs power.
+
+```
+engine.set_low_latency(e, 1)          // 0 off, 1 on, 2 on and boost; the level in force
+engine.low_latency_available(e)       // whether to put it in a menu
+engine.low_latency_refused(e)         // why it is not on, in words
+engine.latency_ms(e)                  // how old the input is when its picture is done
+```
+
+It is asked for as the denoiser is, by what it does. Today it is NVIDIA's
+Reflex through Streamline, on Vulkan: `sl.reflex.dll` and `sl.pcl.dll` beside
+DLSS's files, loaded for a program that asks before the start and for no
+other. The level changes while the game runs. A frame-rate cap
+(`engine.set_frame_cap`) is kept by the driver while the frames are held back,
+since two waits one after the other are latency again.
+
+`engine.run`'s loop says where in its frame it is: the frame begun, its
+simulation done, its commands handed over, its picture shown. A program with a
+loop of its own calls `vulkan.turn_begun()` before it reads its input and
+`vulkan.turn_simulated()` before it draws; the rest is said for it.
+
+`engine.latency_ms` is the driver's own timing of the last frames, from the
+start of the simulation to the end of the card's work. What the display takes
+to show it is not in it. `AE3D_LOW_LATENCY=0` times a run without holding
+anything back, for the other half of a comparison; a profiled run prints
+`profile input_age_ms` at its end.
 
 ### Temporal anti-aliasing
 
@@ -2027,6 +2355,39 @@ nearest and the boxes to their numbers, `tests/test_weather.ae` the streak at
 rest and at 42 m/s. OpenGL draws the streaks and the boxes too, but every
 point of them: it has no instance number to choose by.
 
+### Drift: points that travel by themselves (#1961)
+
+Rain, snow, dust, embers off a fire, a shoal, pollen: things alike that fill
+the air and go one way. Moving each on the processor and sending the lot every
+frame is most of what a rain costs there, and nobody follows one drop. A
+point-instanced model with a drift is sent once, and its vertex shader works
+out where each point is:
+
+```aether
+// Once: each point where it begins, a share of the box each way, 0 to 1.
+core.model_set_instance_positions(m, shares, 100000)
+
+// Each frame: the box round the eye and how far everything has gone.
+gone = core.v3_add(gone, core.v3_mul(velocity, delta))
+core.model_set_drift(m, core.v3_sub(eye, half), size, gone, 0.0, clock)
+core.model_set_instances_shown(m, count)
+```
+
+A point that leaves the box comes in at the other side, and one that went
+through it from top to bottom comes in at a place of its own, so a column of
+drops is not seen to fall twice. The box may ride with the eye: the points
+stand in the world, and the box only says which of them there are. `gone` is
+the way summed step by step, not a velocity by the clock, so a wind that turns
+or a rain that hardens moves a point by no more than the step it blows. With a
+`sway` above 0 each also sways to the sides in its own time, as a flake does.
+
+`model_set_instances_shown` draws the first so many of the stream and leaves it
+as it is, so a rain that gathers sends nothing either; it is a point stream's
+alone, and copies of a mesh are all drawn. The bounds are the
+box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
+shader's own sum on the processor, for a program that asks; `model_clear_drift`
+leaves the points where the stream says.
+
 ### Text in the world
 
 Name tags, damage numbers, signs and labels are asked for the way the HUD's
@@ -2439,6 +2800,31 @@ mostly its first frame a quarter through its life and mostly its second
 three quarters through, two added particles at one place 531 bright
 against one's 384, and a blended one at alpha 0.5 at 243 against 384.
 
+A blended soft particle is lit as a cloud, not as a surface (#1957): by the
+sun and the lamps from any side alike, under the shadow that lies where it
+is, and by the sky from above. In a wet scene it holds no film of water and
+mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
+that must keep their edges take the same light with
+`core.model_set_airborne(m, true)`; the weather's do.
+
+It is shaded once for each block of 2 by 2 pixels (#1959), where the device
+has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
+particle's picture gives and its fade where it meets a surface are one value a
+block, so a puff's own rim is in steps of a block. What stands before it is
+tested and what is behind it blended at every pixel, so a pole in front of a
+cloud keeps its edge, which drawing the cloud at half resolution and laying it
+back would not. A block across an edge of a pole fades by what is behind the
+pole; where a puff touches the pole itself, up to a block of the pole beside
+its outline fades by that too. `core.model_set_shade_size(m, 1)`
+shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
+blocks off.
+
+A CPU emitter moves its particles in the fixed step and writes them to its
+model once a frame, after the last of them (#1962), so a frame that holds three
+steps writes once, a burst thrown in a step among them. The particles are where
+a write after every step leaves them, to the bit. An emitter with none alive
+writes nothing. `particles.writes(em)` counts it.
+
 A mesh instance has an opacity of its own too (#1390):
 `core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
 alpha, which before kept an alpha for points alone. Each instance of an
@@ -2465,7 +2851,9 @@ Its frames blend into each other rather than stepping, its quads are twice
 as tall as wide and stand on their point (`core.model_set_billboard_lift`).
 `set_smoke(em)` plays a puff on its own (`flames.bake_puff(name, seed)`: 16
 square frames, dense as it is born, soft all round, thinned to nothing by the
-last), and a soft, blended surface is lit as a cloud: the same with the sun
+last), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
+same lump does not stand again and again along a trail (#1949), and a soft,
+blended surface is lit as a cloud: the same with the sun
 behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
 along the way the emitter went in it, so smoke off a car at 60 m/s is a trail,
 not a bead a metre (CPU emitters only). It holds however the emitter is moved:
@@ -2480,7 +2868,11 @@ texture's soft rim: `set_blend` cuts only opaque particles. `set_soft(em,
 metres)` fades blended particles out near what the scene drew behind them,
 from the scene's depth, by the gap along the view or three times the gap
 straight out from the surface behind, whichever is less, so a low camera sees no
-line where a puff meets the road (fire's and smoke's are soft by default). `set_haze(em, radius, height, strength)` keeps a column of hot air over
+line where a puff meets the road (fire's and smoke's are soft by default). A thing
+too thin for its slope to be told, a wire or a wing's edge a pixel or two wide, is
+taken to face the eye: a puff before it fades by the gap along the view alone. So
+does one whose nearest place on the surface behind is past that surface's end, as
+the picture shows it (a tyre's side seen along itself). `set_haze(em, radius, height, strength)` keeps a column of hot air over
 the emitter that ripples what stands behind it (thirty-two a scene on Vulkan,
 [Hot air](#hot-air-1897-vulkan); four on OpenGL, which ripples whatever the
 column covers on the screen, nearer things too).
@@ -3557,7 +3949,8 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   -1 and takes nothing. Each returns the level (1 to 3). The model owns a
   mesh given to `model_add_instance_lod` and frees it with itself;
   `model_add_instance_lod_model` keeps a copy of the model it is given.
-  `model_clear_instance_lods` lets them all go.
+  `model_clear_instance_lods` lets them all go, and the renderer frees what
+  it held of them before its next frame.
 - The choice is per cluster of copies (the clusters the culling cuts, above),
   made for the camera as each frame begins, for every visible model with
   levels whether it is drawn or not: the distance from the eye to the nearest
@@ -3583,10 +3976,24 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   those copies are drawn only into the shadow maps, which nobody magnifies.
 - No popping back and forth: a cluster that has gone coarser comes back only
   once it is 10% nearer than the distance it went at
-  (`core.INSTANCE_LOD_HYSTERESIS`). The engine has no dither path in its lit
-  and depth shaders to cross-fade two levels, and one would make those
-  pipelines discard, which costs the tiled GPU's hidden-surface removal and
-  the prepass (above) the fast depth path they are for.
+  (`core.INSTANCE_LOD_HYSTERESIS`).
+- At once, or faded. `core.model_set_instance_lod_fade(m, 0.25)` draws a
+  cluster's old level and its new one together for a quarter of a second,
+  each at the pixels the other leaves, by the grain a faded model goes by
+  (`model_set_fade`): every pixel is one of the two, none is open and none is
+  drawn twice, and the temporal pass folds the grain into an even change.
+  Only the clusters that are changing pay for it, drawn out of the depth
+  prepass by pipelines that discard; the rest keep the fast depth path. So a
+  row of trees does not change as a line, each cluster of a faded model
+  changes at a distance of its own within a twentieth of the one given, and
+  few begin in one frame. A change out of the view, and every change when the
+  camera is put elsewhere (a cut, a zoom of a quarter or more in one frame)
+  is at once. A level's meshes fade in the camera's picture; in the shadow
+  maps a change is at once. Each of the scene's cameras (the window's, and up
+  to seven views') fades by itself.
+- A level that stands in for the copies as a picture does is given with
+  `core.model_add_instance_stand_in(m, level, distance)`: the copies go on
+  casting through the mesh of the level before, and the change is faded.
 - The camera's opaque draws, their depth prepass and the sun's cascades take
   each copy at the camera's level, so a copy's shadow is cast by the mesh it
   is drawn with. A lamp's face chooses from the lamp, with no hysteresis and
@@ -3634,7 +4041,12 @@ and none twice, and that a decimated level keeps each material group's run.
 On both renderers: levels whose meshes are the model's own draw the picture
 the model draws without them, shadows included; a far level of its own
 draws in its own material; copies hidden past a distance are not drawn
-there and the near ones are drawn as they were.
+there and the near ones are drawn as they were, on a mesh big enough for the
+cluster cut too. Of the fades: an eye at 80 m/s has at most two clusters begin
+in a frame and each done in a quarter of a second; a tree's wood and its
+leaves change cluster by cluster in the same frames; a camera put elsewhere
+fades nothing; and half way through a change to a copy of the model's own mesh
+the picture is the one without levels.
 
 ### A mesh for the shadow maps alone
 
@@ -3671,6 +4083,52 @@ both, the shadow mesh is drawn. `test_instance_lod` checks on both renderers
 that a shadow mesh a tenth of the copies' size shrinks their shadows to
 under a third and leaves the copies as they were drawn; `test_depth_proxy`
 holds the proxy.
+
+### Levels of detail for a moving thing of many parts
+
+```aether
+import ae3d.lodgroup
+
+g = lodgroup.new(body, whole)               // list of *Model: the car as made
+lodgroup.add_level(g, middle, 0.018)        // surfaces up to 18 mm off
+lodgroup.add_level(g, far, 0.072)
+```
+
+`ae3d.lodgroup` (#1542) switches a set of plain models that move as one, a
+car of 36 parts or a crane, between levels. Each level is a list of models
+already in the scene and under `body`'s transform, with how far its surfaces
+are from the whole's in metres: a Hausdorff distance from the tool that made
+them, or what `core.model_simplified(m, most_error)` returns with the model it
+makes of `m`'s own mesh. Things of one kind share the meshes
+(`core.model_share_mesh`).
+
+A camera draws the coarsest level whose error is under a pixel of its frame,
+through its own lens: 18 mm is a pixel at 23.5 m on 1080 lines at 45 degrees,
+twice that through a zoom of two, and a mirror draws the level its own few
+lines ask for. `set_pixels` allows more or less, `set_level_distance` writes a
+distance instead, and `pin` holds a level. A level is given back 10 percent
+nearer than it was taken.
+
+A change is dithered over 0.25 s (`set_fade`), each level drawn at the pixels
+the other leaves, and few things begin one in the same frame. A cut of the
+camera, a thing out of view, a clock set back and a camera's first frame take
+the right level at once. A level comes in with the thing's own motion, so nothing smears at
+speed. A part that is in the lists of both levels stays whole.
+
+One level casts, in the shadow maps and to the rays: the one the window's
+camera shows, or what `set_shadow_level(g, shown, caster)` says. With ray
+shadows keep the caster within a pixel of what is shown. A level drawn by lit
+hooks, an impostor, casts through the level before it, and OpenGL, which draws
+no lit hooks, keeps to that level.
+
+Models may go while the group stays. A level whose models are all freed, the
+far one unloaded or the near ones of a part of the world left behind, is
+passed over: the next finer level that is there is drawn and casts, else the
+next coarser. With the anchor freed the group stays as it is, a change under
+way ended.
+
+Free the group (`lodgroup.free_of`) before its models. `tests/test_lodgroup.ae`
+holds the choice, the fade, the cut, the caster and the motion.
 
 ### A time target for animated ray geometry
 
@@ -3935,6 +4393,10 @@ keeps of a camera:
 - the matrices its motion vectors are made from and the jitter's count;
 - its exposure (`backend_view_set_exposure`), which the window's adaptation
   does not follow.
+- the levels of detail its camera has things at and the changes under way,
+  for 16 views at a time (`core.lod_camera_take`). A view past them is drawn
+  at the right levels for its eye and changes them at once, with no fade,
+  until one of the others is freed;
 - its own placement of each grass field the device places (#1553), so its
   camera's blades are its own and the window's frame keeps the ones placed
   for the window's camera. Placed once a frame for whichever camera asked

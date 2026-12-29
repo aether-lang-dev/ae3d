@@ -1,0 +1,640 @@
+// ae3d.lodgroup -- levels of detail for a thing made of plain models that
+// move together (#1542): a car, a crane, a ship, a building of many parts.
+//
+//     g = lodgroup.new(body, whole)             // level 0, the models as made
+//     lodgroup.add_level(g, middle, 0.018)      // surfaces 18 mm off the whole's
+//     lodgroup.add_level(g, far, 0.072)
+//
+// Each level is a list of models already in the scene, every one under the
+// same transform as `body`, the group's anchor. A camera draws the models of
+// one level, the coarsest whose error it cannot see: a level is taken from
+// where its error, in metres, spans `pixels` of the frame (1 as made) through
+// that camera's lens, and given back INSTANCE_LOD_HYSTERESIS nearer. So a
+// zoom keeps the detail and a mirror 52 mm tall draws little of it, as the
+// instance levels do. The distance is to the sphere round the group.
+//
+// A change is dithered over a quarter of a second: both levels drawn, each at
+// the pixels the other leaves (core.model_set_fade's grain), which the
+// temporal pass folds into an even change. Out of the view, in a camera's
+// first frame and on a cut of it the right level is taken at once. Few groups
+// begin to change in one frame, so a field of cars does not draw twice where
+// the camera swings round.
+//
+// The shadow maps and the rays meet one level, the window's camera's, or the
+// one a level names (set_shadow_level).
+//
+// A level whose models are all freed, a far one unloaded or the near ones of
+// a part of the world left behind, is passed over from then on: the next
+// finer one that is there is drawn in its stead, else the next coarser.
+
+import std.list
+import std.heap
+import ae3d.core
+
+extern tan(x: float) -> float
+extern ae3d_lodgroup_release(m: ptr)
+
+exports (
+    LodGroup, new, add_level, add_caster, set_level_distance, set_shadow_level, set_fade, set_pixels, pin, free_of,
+    level_count, level_error, level_distance, shown, shadowing, fading, centre, reach, choose, decide, show, count
+)
+
+const FADE_SECONDS = 0.25
+
+struct LodLevel {
+    models: ptr                    // list of *Model, the group's own list
+    error: float                   // metres in the anchor's space, 0 where a distance was written
+    distance: float                // metres, 0 where the error says
+    caster: int                    // the level that casts its shadows
+    hooked: bool                   // a model of it draws by lit hooks
+    gone: bool                     // its models were all freed: no camera takes it and it casts nothing
+    casts_only: bool               // no camera draws it (add_caster)
+}
+
+// What one camera shows.
+struct LodSeen {
+    valid: bool
+    level: int
+    from: int                      // the level it is leaving
+    began: float                   // when, negative for no change under way
+    offset: Vec3                   // the eye from the group's centre
+    scale: float
+    clock: float
+    in_view: bool                  // whether it was in the camera's view then
+}
+
+struct LodGroup {
+    anchor: *Model                 // null once it is freed: the group stays as it is
+    middle: Vec3                   // the sphere round level 0, in the anchor's space
+    radius: float
+    levels: ptr                    // list of *LodLevel
+    fade: float
+    pixels: float
+    pinned: int                    // the level it is held at, or -1
+    cameras: ptr                   // list of *LodSeen, core.LOD_CAMERAS of them
+    // What the models say now (apply).
+    said_from: int
+    said_to: int
+    said_come: float
+    casting: int
+    // Where the anchor stood at the window's last two frames.
+    now: Mat4
+    was: Mat4
+    moves_known: int
+    // This choice's, between its two passes.
+    at: Vec3
+    around: float
+    grown: float
+    want: int
+    in_view: bool
+    snaps: bool
+}
+
+var g_groups: ptr = null           // list of *LodGroup
+
+// A group whose level 0 is `whole` (a list of *Model, copied), about
+// `anchor`, which moves them. Null where there is nothing in it or a model of
+// it is in a group already. Free it (free_of) before its models; a model
+// freed first leaves it.
+new(anchor: *Model, whole: ptr) -> *LodGroup {
+    if anchor == null || whole == null || list.size(whole) == 0 || !free_to_join(whole, null) { return null }
+    if anchor.lod_group != null { return null }
+    g = heap.new(LodGroup)
+    g.anchor = anchor
+    g.levels = list.new()
+    g.fade = FADE_SECONDS
+    g.pixels = 1.0
+    g.pinned = 0 - 1
+    g.said_from = 0 - 1
+    g.said_to = 0 - 1
+    g.said_come = 0.0
+    g.casting = 0 - 1
+    g.moves_known = 0
+    g.want = 0
+    g.cameras = list.new()
+    for k in 0..core.LOD_CAMERAS {
+        s = heap.new(LodSeen)
+        s.valid = false
+        s.level = 0
+        s.from = 0
+        s.began = 0.0 - 1.0
+        list.add_raw(g.cameras, s as ptr)
+    }
+    measure(g, whole)
+    join(g, whole, 0.0, 0.0)
+    // The group is to hear of the anchor's end, one of its models or not.
+    anchor.lod_group = g as ptr
+    if g_groups == null {
+        g_groups = list.new()
+        core.set_lod_release((&ae3d_lodgroup_release) as ptr)
+    }
+    list.add_raw(g_groups, g as ptr)
+    apply(g, 0, 0, 0.0)
+    cast_by(g, 0)
+    return g
+}
+
+// The next coarser level: `models` (a list, copied; empty for nothing drawn
+// at all, the thing's own size its error), whose surfaces are `error` metres
+// from level 0's in the anchor's own units, as core.model_simplified or a
+// Hausdorff distance measured where they were made gives it. A part no
+// coarser there may be in the list of both levels, and is drawn whole
+// through a change between them. The level it is, or -1 where the error is
+// not over the level's before it or a model is in another group.
+add_level(g: *LodGroup, models: ptr, error: float) -> int {
+    if g == null || models == null || error <= 0.0 || !free_to_join(models, g as ptr) { return 0 - 1 }
+    last = list.size(g.levels) - 1
+    while last > 0 && level_at(g, last).casts_only { last = last - 1 }
+    if error <= level_at(g, last).error { return 0 - 1 }
+    k = join(g, models, error, 0.0)
+    refresh(g)
+    return k
+}
+
+// Models no camera draws and that only cast, for set_shadow_level to name:
+// a plain mesh in a picture's stead. The level they are, or -1 as add_level.
+add_caster(g: *LodGroup, models: ptr) -> int {
+    if g == null || models == null || !free_to_join(models, g as ptr) { return 0 - 1 }
+    k = join(g, models, 0.0, 0.0)
+    level_at(g, k).casts_only = true
+    level_at(g, k).caster = k
+    refresh(g)
+    return k
+}
+
+// Level `k` taken from `distance` metres, through core.lod_lens()'s lens,
+// whatever its error: 0 gives it back to the error. False where it would come
+// no farther than the level before it, both written so.
+set_level_distance(g: *LodGroup, k: int, distance: float) -> bool {
+    if g == null || k < 1 || k >= list.size(g.levels) || distance < 0.0 { return false }
+    if distance > 0.0 && distance <= level_at(g, k - 1).distance { return false }
+    level_at(g, k).distance = distance
+    return true
+}
+
+// The level that casts the shadows while `k` is shown: its own as made, but
+// the one before for a level that is a picture of the thing (ae3d.impostor).
+// A coarser one spares the shadow maps; where rays trace the shadows, keep it
+// within a pixel of the level shown, or the surface shades itself.
+set_shadow_level(g: *LodGroup, k: int, caster: int) -> bool {
+    if g == null || k < 0 || caster < 0 || k >= list.size(g.levels) || caster >= list.size(g.levels) { return false }
+    level_at(g, k).caster = caster
+    cast_by(g, caster_of(g, shown(g)))
+    return true
+}
+
+// How long a change takes, seconds of the scene's clock: 0 at once.
+set_fade(g: *LodGroup, seconds: float) {
+    if g == null { return }
+    g.fade = seconds
+    if seconds < 0.0 { g.fade = 0.0 }
+}
+
+// How much of the frame a level's error may span before the level is too
+// coarse, in pixels: 1 as made.
+set_pixels(g: *LodGroup, pixels: float) { if g != null && pixels > 0.0 { g.pixels = pixels } }
+
+// The group held at level `k` in every camera, a player's own car at 0; -1
+// lets it choose again.
+pin(g: *LodGroup, k: int) {
+    if g == null || k >= list.size(g.levels) { return }
+    g.pinned = k
+    if k < 0 { g.pinned = 0 - 1 }
+}
+
+// The group gone: its models are the caller's still, all of them drawn.
+free_of(g: *LodGroup) {
+    if g == null { return }
+    while list.size(g.levels) > 0 {
+        l = level_at(g, list.size(g.levels) - 1)
+        for i in 0..list.size(l.models) { let_go(model_of(l, i)) }
+        list.free(l.models)
+        heap.free(l)
+        list.remove(g.levels, list.size(g.levels) - 1)
+    }
+    if g.anchor != null { let_go(g.anchor) }
+    list.free(g.levels)
+    for k in 0..core.LOD_CAMERAS { heap.free(seen_at(g, k)) }
+    list.free(g.cameras)
+    i = list.size(g_groups) - 1
+    while i >= 0 {
+        if list.get_raw(g_groups, i) == g as ptr { list.remove(g_groups, i) }
+        i = i - 1
+    }
+    heap.free(g)
+}
+
+// How many groups there are.
+count() -> int {
+    if g_groups == null { return 0 }
+    return list.size(g_groups)
+}
+
+level_count(g: *LodGroup) -> int { return list.size(g.levels) }
+level_error(g: *LodGroup, k: int) -> float { return level_at(g, k).error }
+
+// How far from the group's sphere level `k` is taken, metres, on a frame of
+// `lines` lines through core.lod_lens()'s lens; 0 once the anchor is freed.
+level_distance(g: *LodGroup, k: int, lines: float) -> float {
+    l = level_at(g, k)
+    if l.distance > 0.0 { return l.distance }
+    if g.anchor == null { return 0.0 }
+    core.model_sync_transform(g.anchor)
+    return l.error * grown_by(g.anchor.model_matrix) * lines_a_metre(lines) / g.pixels
+}
+
+// The level the window's camera shows (the one it is going to, during a
+// change), the one that casts, and how far a change has come: 0 for none.
+shown(g: *LodGroup) -> int { return seen_at(g, 0).level }
+shadowing(g: *LodGroup) -> int { return g.casting }
+fading(g: *LodGroup) -> float {
+    s = seen_at(g, 0)
+    if s.began < 0.0 { return 0.0 }
+    return come_by(g, s, s.clock)
+}
+
+// The sphere the distance is taken to, in the anchor's own space.
+centre(g: *LodGroup) -> Vec3 { return g.middle }
+reach(g: *LodGroup) -> float { return g.radius }
+
+// Every group's level for one of the scene's cameras, and its models told:
+// the renderer's, before the camera draws anything. `scale` is how many times
+// as far the camera takes a thing to be (core.camera_lod_scale and
+// camera_lens_scale), `lines` the frame's, `frustum` the camera's (a
+// *Frustum, or null for no culling), `clock` the scene's seconds, and `hooks`
+// whether the renderer draws lit hooks: without them a level that needs them
+// is passed over.
+choose(camera: int, eye: Vec3, scale: float, lines: float, frustum: ptr, clock: float, hooks: bool) {
+    decide(camera, eye, scale, lines, frustum, clock, hooks)
+    show(camera)
+}
+
+// The first half of `choose`: the camera's levels, and for the window's the
+// ones that cast. A frame that draws other cameras before its own decides the
+// window's first and shows them when the window's turn comes, so the
+// shadows, and the scene rays trace that every camera shares, are of the
+// frame's own casters from its first picture on.
+decide(camera: int, eye: Vec3, scale: float, lines: float, frustum: ptr, clock: float, hooks: bool) {
+    if g_groups == null { return }
+    n = list.size(g_groups)
+    if n == 0 { return }
+    changes = 0
+    for i in 0..n {
+        g = list.get_raw(g_groups, i) as *LodGroup
+        if g.anchor == null { continue }
+        look(g, camera, eye, scale, lines, frustum, clock, hooks)
+        s = seen_at(g, camera)
+        if !g.snaps && g.want != s.level && s.began < 0.0 { changes = changes + 1 }
+    }
+    // As many begin at once as keeps up with a fast camera.
+    may = 1 + changes / 8
+    for i in 0..n {
+        g = list.get_raw(g_groups, i) as *LodGroup
+        if g.anchor == null { continue }
+        s = seen_at(g, camera)
+        if g.snaps {
+            s.level = g.want
+            s.began = 0.0 - 1.0
+        } else {
+            if s.began >= 0.0 && clock - s.began >= g.fade { s.began = 0.0 - 1.0 }
+            if g.want != s.level {
+                if s.began >= 0.0 && s.from == g.want {
+                    // Back the way it came, from as far as it had got.
+                    left = g.fade - (clock - s.began)
+                    s.from = s.level
+                    s.level = g.want
+                    s.began = clock - left
+                } else if s.began < 0.0 && may > 0 {
+                    may = may - 1
+                    s.from = s.level
+                    s.level = g.want
+                    s.began = clock
+                }
+            }
+        }
+        s.valid = true
+        s.offset = core.v3_sub(eye, g.at)
+        s.scale = scale
+        s.clock = clock
+        s.in_view = g.in_view
+        if camera == 0 { cast_by(g, caster_of(g, s.level)) }
+    }
+}
+
+// The second half: the models told the levels last decided for the camera.
+show(camera: int) {
+    if g_groups == null { return }
+    for i in 0..list.size(g_groups) {
+        g = list.get_raw(g_groups, i) as *LodGroup
+        if g.anchor == null { continue }
+        s = seen_at(g, camera)
+        if !s.valid { continue }
+        if s.began >= 0.0 {
+            apply(g, s.from, s.level, come_by(g, s, s.clock))
+        } else {
+            apply(g, s.level, s.level, 0.0)
+        }
+        if camera == 0 { follow(g, s.in_view) }
+    }
+}
+
+// Where the group is for this camera, the level it wants, and whether it
+// takes it at once.
+look(g: *LodGroup, camera: int, eye: Vec3, scale: float, lines: float, frustum: ptr, clock: float, hooks: bool) {
+    core.model_sync_transform(g.anchor)
+    m = g.anchor.model_matrix
+    g.grown = grown_by(m)
+    g.at = core.mat4_transform_point(m, g.middle)
+    g.around = g.radius * g.grown
+    s = seen_at(g, camera)
+    offset = core.v3_sub(eye, g.at)
+    far = core.v3_len(offset)
+    away = far - g.around
+    if away < 0.0 { away = 0.0 }
+    g.want = wanted(g, s, away * scale, lines, hooks)
+    // Outside the view by a tenth of its distance, more than a thing far
+    // enough to change its level spans.
+    g.in_view = frustum == null || core.frustum_sphere_visible(frustum, g.at, g.around + far * 0.1)
+    // The last camera is a probe's, whose faces come one by one through it.
+    // A clock set back is a cut too.
+    g.snaps = !s.valid || !g.in_view || g.fade <= 0.0 || camera == core.LOD_CAMERAS - 1 || clock < s.clock
+    if g.snaps { return }
+    moved = core.v3_len(core.v3_sub(offset, s.offset))
+    if moved > core.LOD_CUT_FAR || (moved > core.LOD_CUT && moved > (clock - s.clock) * core.LOD_CUT_SPEED) { g.snaps = true }
+    if s.scale > scale * 1.25 || scale > s.scale * 1.25 { g.snaps = true }
+}
+
+wanted(g: *LodGroup, s: *LodSeen, away: float, lines: float, hooks: bool) -> int {
+    n = list.size(g.levels)
+    want = 0
+    if g.pinned >= 0 && g.pinned < n {
+        want = g.pinned
+    } else {
+        a_metre = g.grown * lines_a_metre(lines) / g.pixels
+        for k in 1..n {
+            l = level_at(g, k)
+            if l.casts_only { continue }
+            from = l.distance
+            if from <= 0.0 { from = l.error * a_metre }
+            if s.valid && s.level >= k { from = from * (1.0 - core.INSTANCE_LOD_HYSTERESIS) }
+            if from > 0.0 && away >= from { want = k }
+        }
+    }
+    return nearest(g, want, hooks)
+}
+
+// The nearest level to `want` there is to draw, a finer one first.
+nearest(g: *LodGroup, want: int, hooks: bool) -> int {
+    n = list.size(g.levels)
+    k = want
+    while k >= 0 && !drawable(level_at(g, k), hooks) { k = k - 1 }
+    if k >= 0 { return k }
+    k = want + 1
+    while k < n && !drawable(level_at(g, k), hooks) { k = k + 1 }
+    if k < n { return k }
+    return want
+}
+
+drawable(l: *LodLevel, hooks: bool) -> bool { return !l.gone && !l.casts_only && (hooks || !l.hooked) }
+
+// The level that casts while `k` is shown: the one it names, or where that
+// one's models are gone the next finer that is no picture, else `k` itself.
+caster_of(g: *LodGroup, k: int) -> int {
+    c = level_at(g, k).caster
+    if !level_at(g, c).gone { return c }
+    c = c - 1
+    while c >= 0 && (level_at(g, c).gone || level_at(g, c).hooked) { c = c - 1 }
+    if c >= 0 { return c }
+    return k
+}
+
+// How far a metre is one pixel, on a frame of `lines` through the lens the
+// distances are for: the camera's own is in its scale.
+lines_a_metre(lines: float) -> float {
+    return lines * 0.5 / tan(core.lod_lens() * 3.14159265358979 / 360.0)
+}
+
+come_by(g: *LodGroup, s: *LodSeen, clock: float) -> float {
+    if g.fade <= 0.0 { return 0.0 }
+    come = (clock - s.began) / g.fade
+    if come < 0.0 { return 0.0 }
+    if come > 1.0 { return 1.0 }
+    return come
+}
+
+// The models told which of them the camera draws: those of `to`, and on the
+// way there those of `from` too, `come` of their pixels gone and the others'
+// come in at exactly those. The grain turned back by the share that is gone
+// makes one's kept pixels the other's dropped, and the wave is the frame's
+// own (core.model_fade_turn). One in both levels stays whole.
+apply(g: *LodGroup, from: int, to: int, come: float) {
+    if g.said_from == from && g.said_to == to && g.said_come == come { return }
+    g.said_from = from
+    g.said_to = to
+    g.said_come = come
+    for k in 0..list.size(g.levels) {
+        l = level_at(g, k)
+        for i in 0..list.size(l.models) {
+            m = model_of(l, i)
+            m.lod_hidden = true
+            m.lod_fade = 0.0
+            m.lod_turn = 0.0
+        }
+    }
+    if from != to {
+        l = level_at(g, from)
+        for i in 0..list.size(l.models) {
+            m = model_of(l, i)
+            m.lod_hidden = come >= 1.0
+            m.lod_fade = come
+        }
+    }
+    l = level_at(g, to)
+    for i in 0..list.size(l.models) {
+        m = model_of(l, i)
+        if from == to || holds(level_at(g, from), m) {
+            m.lod_hidden = false
+            m.lod_fade = 0.0
+        } else if come > 0.0 {
+            m.lod_hidden = false
+            m.lod_fade = 1.0 - come
+            m.lod_turn = 0.0 - come
+        }
+    }
+}
+
+// The models of level `k` cast, and no other's.
+cast_by(g: *LodGroup, k: int) {
+    if g.casting == k { return }
+    g.casting = k
+    for j in 0..list.size(g.levels) {
+        l = level_at(g, j)
+        for i in 0..list.size(l.models) { model_of(l, i).lod_quiet = true }
+    }
+    l = level_at(g, k)
+    for i in 0..list.size(l.models) { model_of(l, i).lod_quiet = false }
+}
+
+// A model the last frame did not draw has no matrix from it, and a level come
+// in on a car at speed would draw as if the car stood still, its picture
+// smeared by the temporal pass. It is given the one it had, by the anchor's
+// move: the levels are of one rigid thing.
+follow(g: *LodGroup, seen: bool) {
+    now = g.anchor.model_matrix
+    if g.moves_known > 0 { g.was = g.now }
+    g.now = now
+    if g.moves_known < 2 { g.moves_known = g.moves_known + 1 }
+    if g.moves_known < 2 || !seen { return }
+    known = false
+    back = core.mat4_ident()
+    for k in 0..list.size(g.levels) {
+        if k != g.said_from && k != g.said_to { continue }
+        l = level_at(g, k)
+        for i in 0..list.size(l.models) {
+            m = model_of(l, i)
+            if m.prev_model_valid || m.lod_hidden || m.foreground || m.is_instanced { continue }
+            if !known {
+                back = core.mat4_mul(g.was, core.mat4_inverse(now))
+                known = true
+            }
+            core.model_sync_transform(m)
+            m.prev_model_matrix = core.mat4_mul(back, m.model_matrix)
+            m.prev_model_valid = true
+        }
+    }
+}
+
+// The sphere round the models, in the anchor's space.
+measure(g: *LodGroup, models: ptr) {
+    core.model_update_matrix(g.anchor)
+    back = core.mat4_inverse(g.anchor.model_matrix)
+    grown = grown_by(g.anchor.model_matrix)
+    middle = core.vec3(0.0, 0.0, 0.0)
+    n = list.size(models)
+    for i in 0..n {
+        m = list.get_raw(models, i) as *Model
+        core.model_update_matrix(m)
+        middle = core.v3_add(middle, core.v3_mul(m.bounding_center, 1.0 / (n as float)))
+    }
+    most = 0.0
+    for i in 0..n {
+        m = list.get_raw(models, i) as *Model
+        far = core.v3_len(core.v3_sub(m.bounding_center, middle)) + m.bounding_radius
+        if far > most { most = far }
+    }
+    g.middle = core.mat4_transform_point(back, middle)
+    g.radius = most
+    if grown > 0.0 { g.radius = most / grown }
+}
+
+// The longest a metre of the matrix's space comes to.
+grown_by(m: Mat4) -> float {
+    x = core.v3_len(core.vec3(m.m0, m.m1, m.m2))
+    y = core.v3_len(core.vec3(m.m4, m.m5, m.m6))
+    z = core.v3_len(core.vec3(m.m8, m.m9, m.m10))
+    if y > x { x = y }
+    if z > x { x = z }
+    return x
+}
+
+join(g: *LodGroup, models: ptr, error: float, distance: float) -> int {
+    l = heap.new(LodLevel)
+    l.models = list.new()
+    l.error = error
+    l.distance = distance
+    l.hooked = false
+    l.casts_only = false
+    l.gone = false
+    l.caster = list.size(g.levels)
+    for i in 0..list.size(models) {
+        m = list.get_raw(models, i) as *Model
+        list.add_raw(l.models, m as ptr)
+        m.lod_group = g as ptr
+        if core.model_has_lit_hooks(m) { l.hooked = true }
+    }
+    // Lit hooks draw a picture of the thing, which casts none: the level
+    // before does.
+    if l.hooked && l.caster > 0 { l.caster = l.caster - 1 }
+    list.add_raw(g.levels, l as ptr)
+    return list.size(g.levels) - 1
+}
+
+// The models told again what the group last said, after its levels changed.
+refresh(g: *LodGroup) {
+    from = g.said_from
+    to = g.said_to
+    come = g.said_come
+    caster = g.casting
+    g.said_to = 0 - 1
+    g.casting = 0 - 1
+    apply(g, from, to, come)
+    cast_by(g, caster)
+}
+
+free_to_join(models: ptr, g: ptr) -> bool {
+    for i in 0..list.size(models) {
+        m = list.get_raw(models, i) as *Model
+        if m == null || (m.lod_group != null && m.lod_group != g) { return false }
+    }
+    return true
+}
+
+// A model freed while in a group (core.model_free): out of it, a level that
+// is left with none passed over at once, and where it is the anchor, the group
+// no longer chooses, and stays at the level the window's camera was going to.
+@c_callback("ae3d_lodgroup_release")
+release_model(p: ptr) {
+    m = p as *Model
+    g = m.lod_group as *LodGroup
+    for k in 0..list.size(g.levels) {
+        l = level_at(g, k)
+        i = list.size(l.models) - 1
+        had = i >= 0
+        while i >= 0 {
+            if list.get_raw(l.models, i) == p { list.remove(l.models, i) }
+            i = i - 1
+        }
+        if had && list.size(l.models) == 0 { emptied(g, k) }
+    }
+    if g.anchor == m {
+        to = nearest(g, shown(g), true)
+        apply(g, to, to, 0.0)
+        cast_by(g, caster_of(g, to))
+        g.anchor = null
+    }
+    let_go(m)
+}
+
+// Level `k` has nothing left to draw: each camera on it, or on its way from or
+// to it, takes another at its next choice with no change to watch, and the
+// window's shadows are another's from now.
+emptied(g: *LodGroup, k: int) {
+    level_at(g, k).gone = true
+    for c in 0..core.LOD_CAMERAS {
+        s = seen_at(g, c)
+        if s.level == k || (s.began >= 0.0 && s.from == k) {
+            s.valid = false
+            s.began = 0.0 - 1.0
+        }
+    }
+    if g.casting == k { cast_by(g, caster_of(g, shown(g))) }
+}
+
+let_go(m: *Model) {
+    m.lod_group = null
+    m.lod_hidden = false
+    m.lod_quiet = false
+    m.lod_fade = 0.0
+    m.lod_turn = 0.0
+}
+
+holds(l: *LodLevel, m: *Model) -> bool {
+    for i in 0..list.size(l.models) {
+        if list.get_raw(l.models, i) == m as ptr { return true }
+    }
+    return false
+}
+
+level_at(g: *LodGroup, k: int) -> *LodLevel { return list.get_raw(g.levels, k) as *LodLevel }
+model_of(l: *LodLevel, i: int) -> *Model { return list.get_raw(l.models, i) as *Model }
+seen_at(g: *LodGroup, k: int) -> *LodSeen { return list.get_raw(g.cameras, k) as *LodSeen }
