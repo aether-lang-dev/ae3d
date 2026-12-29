@@ -79,6 +79,13 @@ gl_backends_for() {   # gl_backends_for <name>
     case "$1" in test_backend_parity) printf 'both' ;; *) printf 'opengl' ;; esac
 }
 
+# Whether a run on both backends failed on OpenGL's checks alone: every
+# check it names is a "gl: ..." one. Any other, or none named (it crashed or
+# hung), is not OpenGL's to report: it fails the run (#2085).
+gl_alone() {   # gl_alone <output>
+    grep -q 'FAIL gl: ' <<< "$1" && ! grep 'FAIL ' <<< "$1" | grep -qv 'FAIL gl: '
+}
+
 # The host is constant across suites. A display server may appear
 # later in a job, so keep checking the environment on Linux.
 ci_host_os="$(uname -s)"
@@ -1151,6 +1158,7 @@ run_suite() {   # run_suite <name> <backends>
     # What each run cost, for the slowest said after the suites (#1209): the
     # build's costs are said with the builds, and the runs' were nowhere.
     echo "$((SECONDS - run_started)) $1" >>"$BUILD_DIR/runs"
+    if [ "${reporting:-0}" = 1 ] && [ "$2" = both ] && [ "$suite_status" -ne 0 ] && ! gl_alone "$output"; then reporting=0; fi
     if [ "$suite_status" -eq 124 ]; then
         fail "$1 (still running after ${RUN_LIMIT}s)"
         printf '%s\n' "$output" | sed 's/^/        /' | tail -10
@@ -1405,6 +1413,8 @@ for name in $(validation_targets "$SUITES"); do
         continue
     fi
     diagnostics="$(validation_messages <<< "$output")"
+    # What the layer says is Vulkan's, and so is a check not named OpenGL's.
+    if [ -n "$diagnostics" ] || { [ "$layered_status" -ne 0 ] && ! gl_alone "$output"; }; then reporting=0; fi
     if [ "$layered_status" -ne 0 ]; then
         fail "$name under the layer$(died_on "$layered_status")"
         printf '%s\n' "$output" | grep -v '^\[Vulkan Loader\]' | sed 's/^/        /' | tail -10

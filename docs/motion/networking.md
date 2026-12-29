@@ -92,7 +92,7 @@ Two figures tumbling against each other begin contacts in the same step, and aep
 
 ## The horde's struck zombies
 
-A pose-bank horde hands a struck zombie to a ragdoll figure and back on every peer through `ae3d.nethandover` (#466), on the frozen `ae3d.handover`: [networking.md](../networking.md#struck-zombies-handed-to-ragdolls-on-every-peer).
+A crowd drawn from a pose bank hands a struck member to a whole character and back on every peer through `ae3d.nethandover` (#466), on [`ae3d.handover`](performance.md#the-struck-of-a-crowd): [networking.md](../networking.md#struck-zombies-handed-to-ragdolls-on-every-peer).
 
 ## Limits and known issues
 
