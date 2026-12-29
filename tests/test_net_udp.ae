@@ -23,7 +23,8 @@
 //   - the drawing: sixteen objects round a circle, drawn against where the
 //     host had them at the client's view time: within 6 mm on 90% of the
 //     steps drawn across two snapshots a tick or two apart (one lost at
-//     most, whose chord is 5.55 mm), and always within the geometry's bound
+//     most, whose chord is 5.55 mm), none while a correction after a
+//     longer gap is still being eased, and always within the geometry's bound
 //     for the longest interval between two snapshots the client took (the
 //     host's times they were taken at: a run of them lost, and on a loaded
 //     machine a late frame the host took a tick on), and where a run lost
@@ -51,12 +52,14 @@ extern calloc(count: int, size: int) -> ptr
 extern malloc(size: long) -> ptr
 extern free(p: ptr)
 extern cos(x: float) -> float
+extern log(x: float) -> float
 extern sin(x: float) -> float
 extern sqrt(x: float) -> float
 extern exit(code: int)
 
 const MOVING = 16
 const STILL = 348                    // with the moving: 364, a first snapshot of several datagrams
+const LONGER = 8.0                   // seconds more a run may go on for the steps it has to judge
 const RADIUS = 10.0
 const STEP = 0.016666666666666666
 const RUN = 5.0                      // seconds on the real clock
@@ -73,7 +76,8 @@ const EVENTS = 256                   // honks and scores at most, their send tim
 const TICKS = 512                    // the host's time at each of its ticks, kept by tick
 const CARRIED = 0.1                  // seconds a client carries a moving object on past its newest snapshot (net's default)
 const TWO_TICKS = 0.075              // seconds: two ticks at 30 a second, and a late frame's few milliseconds
-const SETTLE = 0.3                   // seconds after the view was past its newest snapshot, its correction e^-3 of what it was
+const SMOOTHING = 0.1                // seconds a correction takes to fall to a third (net's default)
+const SETTLED = 0.0005               // m of a correction left, a tenth of the 6 mm looked for, an object is settled at
 
 var g_checks = 0
 var g_failures = 0
@@ -336,7 +340,7 @@ join_client(hub: *LoopHub, port: int) -> *Net {
     return client
 }
 
-exercise(host_session: *Net, hub: *LoopHub, port: int, stall_ms: int) {
+exercise(host_session: *Net, hub: *LoopHub, port: int, stall_ms: int, seed: int) {
     host = side_new(host_session)
     net.on_leave(host_session, left_host, host as ptr)
     net.host_play(host_session, 0.0)
@@ -390,6 +394,7 @@ exercise(host_session: *Net, hub: *LoopHub, port: int, stall_ms: int) {
     frame = 0
     seconds = RUN
     resume_at = 0.0
+    stall_draw = ((seed as long) * (7919 as long) + (1 as long)) % (2147483647 as long)
     while true {
         frame = frame + 1
         now = (frame as float) * STEP
@@ -397,16 +402,22 @@ exercise(host_session: *Net, hub: *LoopHub, port: int, stall_ms: int) {
             pace(start, frame)
             now = platform.time() - start
         } else {
-            // Delay one frame every 37 steps, then catch up on the same
-            // cadence as pace(). Keep consecutive clock reads distinct.
-            if frame % 37 == 0 { resume_at = now + (stall_ms as float) * 0.001 }
+            // Delay one frame in 37, at frames and for times drawn from the
+            // seed as a busy machine's are, up to stall_ms, then catch up on
+            // the same cadence as pace(). Keep consecutive clock reads
+            // distinct. Every 37th by the same length left too few steps
+            // between stalls to judge.
+            stall_draw = (stall_draw * (1103515 as long) + (12345 as long)) % (2147483647 as long)
+            if stall_draw % (37 as long) == (0 as long) && now >= resume_at {
+                resume_at = now + (stall_ms as float) * 0.001 * (((stall_draw / (37 as long)) % (1000 as long)) as float) / 1000.0
+            }
             if now < resume_at { now = resume_at + ((frame % 37) as float) * 0.00001 }
         }
         // A stalled runner can deliver too few short intervals to
         // measure. Keep all earlier errors and extend only for missing
         // samples. Never run longer just because an accuracy check fails.
         if now >= RUN {
-            if ordinary > 100 || now >= RUN + 3.0 { break }
+            if ordinary > 100 || now >= RUN + LONGER { break }
             seconds = now
         }
         if one.welcomed_at < 0.0 && net.connected(one.session) { one.welcomed_at = now }
@@ -469,12 +480,21 @@ exercise(host_session: *Net, hub: *LoopHub, port: int, stall_ms: int) {
                 taken_count = taken_count + 1
                 if now >= 1.0 && last_newest > 0 && taken_at - last_taken > longest_interval { longest_interval = taken_at - last_taken }
                 if was_held && now >= 1.0 && view - last_taken > longest_lead { longest_lead = view - last_taken }
+                // The correction begins at this step and is as long as the
+                // gap was: carried on, then stood still (see the bound
+                // below), an object 0.3 s past its newest snapshot is 1.5 m
+                // behind. A fixed 0.3 s left 5% of that, 75 mm.
+                if was_held {
+                    gap = view - last_taken
+                    carry = core.clampf(gap, 0.0, CARRIED)
+                    behind = RADIUS * carry * (carry + longest_interval) / 2.0 + RADIUS * (gap - carry)
+                    if behind > SETTLED && now + SMOOTHING * log(behind / SETTLED) > settled_at { settled_at = now + SMOOTHING * log(behind / SETTLED) }
+                }
                 last_newest = newest
                 last_taken = taken_at
             }
             lead = view - taken_at
             was_held = lead > 0.0
-            if was_held { settled_at = now + SETTLE }
             if was_held && now >= 1.0 {
                 held = held + 1
                 if lead > longest_lead { longest_lead = lead }
@@ -706,8 +726,10 @@ exercise(host_session: *Net, hub: *LoopHub, port: int, stall_ms: int) {
     check("every session made is let go", net.alive() == 0)
 }
 
-// Keep the real socket test on every run. Opt in to additional virtual
-// seeds with AE3D_UDP_REPLAYS and optional simulated frame stalls in ms.
+// The real sockets on this machine's clock, then the same over the loopback
+// hub on a virtual clock whose frames stall as a busy machine's do (#1538),
+// a tenth of a second a run: AE3D_UDP_REPLAYS of them, a seed each, the
+// stalls up to AE3D_UDP_STALL_MS.
 main() {
     println("udp: a host and two clients over loopback UDP, 50 +- 20 ms each way and 10% of datagrams lost")
     host_session = net.host_udp("127.0.0.1", 0)
@@ -716,16 +738,16 @@ main() {
         return
     }
     net.set_conditions(host_session, LATENCY, JITTER, LOSS)
-    exercise(host_session, null, net.udp_port(host_session), 0)
-    count = core.env_int("AE3D_UDP_REPLAYS", 0)
-    stall = core.env_int("AE3D_UDP_STALL_MS", 0)
+    exercise(host_session, null, net.udp_port(host_session), 0, 0)
+    count = core.env_int("AE3D_UDP_REPLAYS", 20)
+    stall = core.env_int("AE3D_UDP_STALL_MS", 200)
     seed = 1
     while seed <= count {
         println("  virtual seed ${seed}, stall ${stall} ms")
         hub = net.hub_new()
         net.hub_set_conditions(hub, LATENCY, JITTER, LOSS)
         net.hub_set_seed(hub, seed as long)
-        exercise(net.host_loopback(hub), hub, 0, stall)
+        exercise(net.host_loopback(hub), hub, 0, stall, seed)
         net.hub_free(hub)
         seed = seed + 1
     }
