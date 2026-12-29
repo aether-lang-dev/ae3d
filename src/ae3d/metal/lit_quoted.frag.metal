@@ -633,18 +633,22 @@ struct DecalSurface {
     float rough;
 };
 
+struct OnGlass {
+    float3 normal;
+    float2 off;
+    float steep;
+    float pixel;
+    float3 u_way;
+    float3 v_way;
+    float cover;
+    float lets;
+};
+
 struct DropHere {
     float2 off;
     float radius;
     float steep;
     float share;
-};
-
-struct OnGlass {
-    float3 normal;
-    float3 way;
-    float cover;
-    float lets;
 };
 
 struct Grain {
@@ -1733,6 +1737,10 @@ static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
     return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
 }
 
+static OnGlass ae3d_shaders_lit_dry_glass(float3 n) {
+    return OnGlass{n, float2(0.0, 0.0), 0.0, 0.0, float3(0.0), float3(0.0), 0.0, 1.0};
+}
+
 static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant DrawMaterial& material, constant WorldState& world) {
     float3 side = cross(float3(0.0, 1.0, 0.0), n);
     if (material.rain <= 0.0 || dot(side, side) < 0.01) {
@@ -1815,13 +1823,9 @@ static DropHere ae3d_shaders_pane_drop_over(float2 uv, float across, texture2d<f
     return DropHere{off, radius, steep, share};
 }
 
-static float ae3d_shaders_pane_drop_bend(float lean) {
-    return lean * (0.36 + 0.2 * lean * lean);
-}
-
 static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv_dy, float3 p_dx, float3 p_dy, float3 n, float3 view_dir, texture2d<float> surface_map, sampler ae_smp_surface_map, constant DrawMaterial& material) {
-    OnGlass dry = OnGlass{n, -view_dir, 0.0, 1.0};
-    float wide = max(length(p_dx), length(p_dy));
+    OnGlass dry = ae3d_shaders_lit_dry_glass(n);
+    float wide = sqrt(length(cross(p_dx, p_dy)));
     if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return dry;
     }
@@ -1837,7 +1841,7 @@ static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv
     float3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
     float facing = sqrt(1.0 - lean * lean);
     float edge = 1.0 - smoothstep(max(1.0 - 1.5 * wide / (here.radius * material.sheet.y), 0.0), 1.0, r);
-    return OnGlass{normalize(n * facing + off * lean), normalize(-view_dir - off * ae3d_shaders_pane_drop_bend(lean)), here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0))};
+    return OnGlass{normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0))};
 }
 
 static bool ae3d_shaders_lit_ways_told(float held) {
@@ -2273,6 +2277,17 @@ static float3 ae3d_shaders_lit_ember_light(float3 FragPos, constant WorldState& 
     }
     float h2 = heat * heat;
     return ae3d_shaders_lit_black_body(heat * material.embers) * (h2 * h2) * material.ember_glow;
+}
+
+static float ae3d_shaders_pane_drop_bend(float lean) {
+    return lean * (0.36 + 0.2 * lean * lean);
+}
+
+static float3 ae3d_shaders_lit_drop_way(OnGlass drop, float3 view_dir, float2 shift) {
+    float2 at = drop.off + shift * drop.pixel;
+    float r = max(length(at), 0.0001);
+    float lean = min(min(r, 1.0) * drop.steep, 0.98);
+    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (ae3d_shaders_pane_drop_bend(lean) / r));
 }
 
 static float ae3d_shaders_film_film_pack(float holds, float share) {
@@ -2752,7 +2767,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (coat > 0.0) {
         f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
-    OnGlass drop = OnGlass{norm, -view_dir, 0.0, 1.0};
+    OnGlass drop = ae3d_shaders_lit_dry_glass(norm);
     if (material.glass_ior > 1.0) {
         norm = ae3d_shaders_lit_pane_normal(norm, FragPos, material, world);
         if (dot(norm, view_dir) < 0.0) {
@@ -2906,7 +2921,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
         float3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
         if (drop.cover > 0.0) {
-            float3 behind = ae3d_shaders_lit_scene_reflection(drop.way, 0.1, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
+            float3 behind = ae3d_shaders_lit_scene_reflection(ae3d_shaders_lit_drop_way(drop, view_dir, float2(0.0, 0.0)), 0.1, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
             colour4 = colour4 + behind * (drop.lets * drop.cover * (1.0 - reflected.x));
             opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover);
         }

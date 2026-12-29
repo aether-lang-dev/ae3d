@@ -356,18 +356,22 @@ struct DecalSurface {
     float rough;
 };
 
+struct OnGlass {
+    vec3 normal;
+    vec2 off;
+    float steep;
+    float pixel;
+    vec3 u_way;
+    vec3 v_way;
+    float cover;
+    float lets;
+};
+
 struct DropHere {
     vec2 off;
     float radius;
     float steep;
     float share;
-};
-
-struct OnGlass {
-    vec3 normal;
-    vec3 way;
-    float cover;
-    float lets;
 };
 
 struct Grain {
@@ -1449,6 +1453,10 @@ vec3 ae3d_shaders_lit_f0_under_coat(vec3 f0) {
     return clamp(f0 * (f0 * (vec3(0.941892) - f0 * 0.263008) + vec3(0.346479)) - vec3(0.0285998), vec3(0.0), vec3(1.0));
 }
 
+OnGlass ae3d_shaders_lit_dry_glass(vec3 n) {
+    return OnGlass(n, vec2(0.0, 0.0), 0.0, 0.0, vec3(0.0), vec3(0.0), 0.0, 1.0);
+}
+
 vec3 ae3d_shaders_lit_pane_normal(vec3 n) {
     vec3 side = cross(vec3(0.0, 1.0, 0.0), n);
     if (material.rain <= 0.0 || dot(side, side) < 0.01) {
@@ -1531,13 +1539,9 @@ DropHere ae3d_shaders_pane_drop_over(vec2 uv, float across) {
     return DropHere(off, radius, steep, share);
 }
 
-float ae3d_shaders_pane_drop_bend(float lean) {
-    return lean * (0.36 + 0.2 * lean * lean);
-}
-
 OnGlass ae3d_shaders_lit_drop_on_glass(vec2 uv, vec2 uv_dx, vec2 uv_dy, vec3 p_dx, vec3 p_dy, vec3 n, vec3 view_dir) {
-    OnGlass dry = OnGlass(n, -view_dir, 0.0, 1.0);
-    float wide = max(length(p_dx), length(p_dy));
+    OnGlass dry = ae3d_shaders_lit_dry_glass(n);
+    float wide = sqrt(length(cross(p_dx, p_dy)));
     if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return dry;
     }
@@ -1553,7 +1557,7 @@ OnGlass ae3d_shaders_lit_drop_on_glass(vec2 uv, vec2 uv_dx, vec2 uv_dy, vec3 p_d
     vec3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
     float facing = sqrt(1.0 - lean * lean);
     float edge = 1.0 - smoothstep(max(1.0 - 1.5 * wide / (here.radius * material.sheet.y), 0.0), 1.0, r);
-    return OnGlass(normalize(n * facing + off * lean), normalize(-view_dir - off * ae3d_shaders_pane_drop_bend(lean)), here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0)));
+    return OnGlass(normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0)));
 }
 
 bool ae3d_shaders_lit_ways_told(float held) {
@@ -1989,6 +1993,17 @@ vec3 ae3d_shaders_lit_ember_light() {
     }
     float h2 = heat * heat;
     return ae3d_shaders_lit_black_body(heat * material.embers) * (h2 * h2) * material.ember_glow;
+}
+
+float ae3d_shaders_pane_drop_bend(float lean) {
+    return lean * (0.36 + 0.2 * lean * lean);
+}
+
+vec3 ae3d_shaders_lit_drop_way(OnGlass drop, vec3 view_dir, vec2 shift) {
+    vec2 at = drop.off + shift * drop.pixel;
+    float r = max(length(at), 0.0001);
+    float lean = min(min(r, 1.0) * drop.steep, 0.98);
+    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (ae3d_shaders_pane_drop_bend(lean) / r));
 }
 
 float ae3d_shaders_film_film_pack(float holds, float share) {
@@ -2505,7 +2520,7 @@ void main() {
     if (coat > 0.0) {
         f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
-    OnGlass drop = OnGlass(norm, -view_dir, 0.0, 1.0);
+    OnGlass drop = ae3d_shaders_lit_dry_glass(norm);
     if (material.glass_ior > 1.0) {
         norm = ae3d_shaders_lit_pane_normal(norm);
         if (dot(norm, view_dir) < 0.0) {
@@ -2659,7 +2674,7 @@ void main() {
         vec3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
         if (drop.cover > 0.0) {
-            vec3 behind = ae3d_shaders_lit_scene_reflection(drop.way, 0.1);
+            vec3 behind = ae3d_shaders_lit_scene_reflection(ae3d_shaders_lit_drop_way(drop, view_dir, vec2(0.0, 0.0)), 0.1);
             colour4 = colour4 + behind * (drop.lets * drop.cover * (1.0 - reflected.x));
             opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover);
         }

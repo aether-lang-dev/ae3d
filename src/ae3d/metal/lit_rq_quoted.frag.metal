@@ -665,18 +665,22 @@ struct DecalSurface {
     float rough;
 };
 
+struct OnGlass {
+    float3 normal;
+    float2 off;
+    float steep;
+    float pixel;
+    float3 u_way;
+    float3 v_way;
+    float cover;
+    float lets;
+};
+
 struct DropHere {
     float2 off;
     float radius;
     float steep;
     float share;
-};
-
-struct OnGlass {
-    float3 normal;
-    float3 way;
-    float cover;
-    float lets;
 };
 
 struct Grain {
@@ -1997,6 +2001,10 @@ static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
     return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
 }
 
+static OnGlass ae3d_shaders_lit_dry_glass(float3 n) {
+    return OnGlass{n, float2(0.0, 0.0), 0.0, 0.0, float3(0.0), float3(0.0), 0.0, 1.0};
+}
+
 static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant DrawMaterial& material, constant WorldState& world) {
     float3 side = cross(float3(0.0, 1.0, 0.0), n);
     if (material.rain <= 0.0 || dot(side, side) < 0.01) {
@@ -2079,13 +2087,9 @@ static DropHere ae3d_shaders_pane_drop_over(float2 uv, float across, texture2d<f
     return DropHere{off, radius, steep, share};
 }
 
-static float ae3d_shaders_pane_drop_bend(float lean) {
-    return lean * (0.36 + 0.2 * lean * lean);
-}
-
 static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv_dy, float3 p_dx, float3 p_dy, float3 n, float3 view_dir, texture2d<float> surface_map, sampler ae_smp_surface_map, constant DrawMaterial& material) {
-    OnGlass dry = OnGlass{n, -view_dir, 0.0, 1.0};
-    float wide = max(length(p_dx), length(p_dy));
+    OnGlass dry = ae3d_shaders_lit_dry_glass(n);
+    float wide = sqrt(length(cross(p_dx, p_dy)));
     if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return dry;
     }
@@ -2101,7 +2105,7 @@ static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv
     float3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
     float facing = sqrt(1.0 - lean * lean);
     float edge = 1.0 - smoothstep(max(1.0 - 1.5 * wide / (here.radius * material.sheet.y), 0.0), 1.0, r);
-    return OnGlass{normalize(n * facing + off * lean), normalize(-view_dir - off * ae3d_shaders_pane_drop_bend(lean)), here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0))};
+    return OnGlass{normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0))};
 }
 
 static bool ae3d_shaders_lit_ways_told(float held) {
@@ -2861,6 +2865,17 @@ static Mirrored ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread
     return Mirrored{float4(light, there), stands};
 }
 
+static float ae3d_shaders_pane_drop_bend(float lean) {
+    return lean * (0.36 + 0.2 * lean * lean);
+}
+
+static float3 ae3d_shaders_lit_drop_way(OnGlass drop, float3 view_dir, float2 shift) {
+    float2 at = drop.off + shift * drop.pixel;
+    float r = max(length(at), 0.0001);
+    float lean = min(min(r, 1.0) * drop.steep, 0.98);
+    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (ae3d_shaders_pane_drop_bend(lean) / r));
+}
+
 static float3 ae3d_shaders_lit_sky_irradiance(float3 n, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance) {
     return sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(n, 16.0)).rgb;
 }
@@ -3553,7 +3568,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (coat > 0.0) {
         f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
-    OnGlass drop = OnGlass{norm, -view_dir, 0.0, 1.0};
+    OnGlass drop = ae3d_shaders_lit_dry_glass(norm);
     if (material.glass_ior > 1.0) {
         norm = ae3d_shaders_lit_pane_normal(norm, FragPos, material, world);
         if (dot(norm, view_dir) < 0.0) {
@@ -3757,20 +3772,52 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         }
     }
     float4 coat_bounce = float4(0.0);
+    float3 through_drop = float3(0.0);
+    int rays = 0;
     if (coat > 0.0 && reflections.reach > 0.01 && coat_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
-        float3 coat_dir = reflect(-view_dir, coat_n);
-        float3 coat_face = normalize(Normal);
-        if (dot(coat_face, view_dir) < 0.0) {
-            coat_face = -coat_face;
+        rays = 1;
+    }
+    if (drop.cover > 0.0) {
+        rays = drop.pixel > 0.15 && reflections.reach > 0.01 ? 4 : 1;
+    }
+    int ray = 0;
+    while (ray < 4) {
+        if (ray >= rays) {
+            break;
         }
-        if (dot(coat_face, coat_dir) > 0.0) {
-            Mirrored coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, coat_rough, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
-            float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
-            coat_bounce = float4(coat_light.light.xyz, coat_light.light.w * coat_fade);
-            if (coat_bounce.w > 0.0) {
-                coat_reach = coat_light.far;
+        float3 coat_face = normalize(Normal);
+        float3 coat_dir = reflect(-view_dir, coat_n);
+        float satin = coat_rough;
+        float3 around = float3(0.0);
+        if (drop.cover > 0.0) {
+            float2 shift = rays == 1 ? float2(0.0, 0.0) : float2(float((ray & 1)) * 0.5 - 0.25, float((ray >> 1)) * 0.5 - 0.25);
+            coat_dir = ae3d_shaders_lit_drop_way(drop, view_dir, shift);
+            if (dot(coat_face, coat_dir) < 0.0) {
+                coat_face = -coat_face;
+            }
+            satin = 0.1;
+            around = ae3d_shaders_lit_scene_reflection(FragPos, coat_dir, 0.1, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
+        } else {
+            if (dot(coat_face, view_dir) < 0.0) {
+                coat_face = -coat_face;
             }
         }
+        float4 coat_seen = float4(0.0);
+        if (reflections.reach > 0.01 && dot(coat_face, coat_dir) > 0.0) {
+            Mirrored coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, satin, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+            coat_seen = coat_light.light;
+            if (drop.cover <= 0.0) {
+                float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
+                coat_bounce = float4(coat_seen.xyz, coat_seen.w * coat_fade);
+                if (coat_bounce.w > 0.0) {
+                    coat_reach = coat_light.far;
+                }
+            }
+        }
+        if (drop.cover > 0.0) {
+            through_drop = through_drop + mix(around, coat_seen.xyz, coat_seen.w) / float(rays);
+        }
+        ray = ray + 1;
     }
     float3 apart = abs(norm - coat_n) + abs(about - coat_n);
     int same_face = apart.x + apart.y + apart.z == 0.0 ? 1 : 0;
@@ -3800,16 +3847,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         float3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
         if (drop.cover > 0.0) {
-            float3 behind = ae3d_shaders_lit_scene_reflection(FragPos, drop.way, 0.1, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
-            if (reflections.reach > 0.01) {
-                float3 glass_out = normalize(Normal);
-                if (dot(glass_out, drop.way) < 0.0) {
-                    glass_out = -glass_out;
-                }
-                Mirrored beyond = ae3d_shaders_lit_mirror_light(glass_out, drop.way, 0.1, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
-                behind = mix(behind, beyond.light.xyz, beyond.light.w);
-            }
-            colour4 = colour4 + behind * (drop.lets * drop.cover * (1.0 - reflected.x));
+            colour4 = colour4 + through_drop * (drop.lets * drop.cover * (1.0 - reflected.x));
             opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover);
         }
         colour4 = colour4 / opacity;
