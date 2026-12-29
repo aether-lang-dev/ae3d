@@ -2056,10 +2056,6 @@ static float3 ae3d_shaders_lit_grain_normal(float3 n, float3 v, Grain grain, flo
     return normalize(facing * (1.0 - kept) + n * kept);
 }
 
-static bool ae3d_shaders_lit_guides_wanted() {
-    return false;
-}
-
 static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, float3 frag_pos, instance_acceleration_structure scene, const device float4* cuts, constant WorldState& world, constant Surface& shading, constant Eye& eye, float4 ae_frag_coord) {
     float3 surface = normalize(normal);
     float3 to_light = normalize(-world.shadow_direction);
@@ -3516,7 +3512,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     if (grid.dims.w > 0.5) {
         float3 place = FragPos;
-        bool lamp_rays = world.rays == 1 && shading.shadows != 0 && !ae3d_shaders_lit_guides_wanted();
+        bool lamp_rays = world.rays == 1 && shading.shadows != 0;
         if (lamp_rays) {
             place = float3(ae3d_shaders_lit_quad_mean(place.x, ae_frag_coord), ae3d_shaders_lit_quad_mean(place.y, ae_frag_coord), ae3d_shaders_lit_quad_mean(place.z, ae_frag_coord));
         }
