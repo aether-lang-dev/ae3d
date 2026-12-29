@@ -38,9 +38,10 @@ Mixamo's naming (`mixamorig:Hips`, with or without the prefix) is read too. A ri
 
 - **A glitch**, a joint thrown out and back within three frames, is bridged from the frames either side (a Hampel filter over each joint's steps).
 - **A seam**, where the solve lands somewhere else from one frame to the next and stays there, is joined (#1055). It shows as some joint turning over 10 rad/s (`SEAM_TURN`), against its parent or over the ground, for no longer than 0.025 s, at over twice the frames either side: too short for a limb to gather that speed and lose it. The whole body is then joined over it, 0.1 s either side (`SEAM_JOIN`), its natural step kept. Frames further off are not touched, and a take with no seam is read bit for bit as its file has it.
+- **A shake**, where a whole limb goes out and back within three frames of 120 a second with no joint of it turning fast enough for the two above, is bridged (#2006). It is read at the bones' ends over the ground: one steps out and steps back, each step over twice those on its far side, and lies over 4 mm off its way between (`SHAKE_LEAST`, two readings of a marker). The frames out are bridged for the whole body, over and over until none is left.
 - **A step that stays** without being a seam (a slower one, or any at 30 frames a second, where one frame may be a whole move) is left alone.
 
-`bvh.cleaned_count()` and `bvh.cleaned_at(i)` tell what the last take read had: `CLEAN_TURN` and `CLEAN_PLACE` for a glitch, `STEP_SPREAD` for a seam (with the joint that turned fastest over it, its first frame, its frames and how many degrees), then `STEP_TURN` and `STEP_PLACE` for the 16 largest steps left.
+`bvh.cleaned_count()` and `bvh.cleaned_at(i)` tell what the last take read had: `CLEAN_TURN` and `CLEAN_PLACE` for a glitch, `STEP_SPREAD` for a seam (with the joint that turned fastest over it, its first frame, its frames and how many degrees), `CLEAN_SHAKE` for a shake (the bone whose end went furthest, and how many metres), then `STEP_TURN` and `STEP_PLACE` for the 16 largest steps left.
 
 What joining the seams does, worked out from the captures' files by a script with the same steps (2026-12-28; "pulses" are frames in which a bone's end goes over 0.5 m/s faster than twice the frames either side):
 
@@ -55,6 +56,20 @@ What joining the seams does, worked out from the captures' files by a script wit
 | CMU 02_05 (punches) | 24 | 64.9 to 15.8 | 27 to 20 | 3.0 cm |
 | CMU 02_01 (walk) | 9 | 17.5 to 11.2 | 0 | 0.8 cm |
 | 100STYLE, ten takes at 60 frames a second | 0 | | | |
+
+And bridging the shakes left after that, by a script that joins the seams in one pass, so it starts from a few pulses more:
+
+| take | shakes | pulses | furthest a bone's end moved |
+|---|---|---|---|
+| CMU 140_01 | 12 | 20 to 7 | 1.6 cm |
+| CMU 140_02 | 3 | 0 | 0.9 cm |
+| CMU 140_03 | 12 | 24 to 12 | 1.9 cm |
+| CMU 140_04 | 13 | 28 to 14 | 5.6 cm |
+| CMU 140_08 | 7 | 10 to 8 | 5.7 cm |
+| CMU 140_09 | 8 | 32 to 3 | 3.8 cm |
+| CMU 02_05 (punches) | 6 | 23 to 6 | 1.3 cm |
+
+The punches' own fastest arm, 12.5 rad/s, is kept. At 60 frames a second or fewer three frames may be a whole move, so nothing is looked for there.
 
 ## Retargeting
 

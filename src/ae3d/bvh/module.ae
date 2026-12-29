@@ -26,7 +26,7 @@ import ae3d.inflate
 
 exports (
     Capture, load, load_asf, capture_free, capture_free_keep_rig, rig, take, frames, frame_time, unit, error,
-    cleaned_count, cleaned_at, steps_found, CLEAN_TURN, STEP_TURN, CLEAN_PLACE, STEP_PLACE, STEP_SPREAD
+    cleaned_count, cleaned_at, steps_found, CLEAN_TURN, STEP_TURN, CLEAN_PLACE, STEP_PLACE, STEP_SPREAD, CLEAN_SHAKE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -407,12 +407,13 @@ const MAD_SCALE = 1.4826
 // The most cleanings and steps reported a take.
 const CLEAN_MOST = 256
 // What a report says: a turn's glitch cleaned, a turn's step left, a
-// place's glitch cleaned, a place's step left, a seam joined.
+// place's glitch cleaned, a place's step left, a seam joined, a shake bridged.
 const CLEAN_TURN = 0
 const STEP_TURN = 1
 const CLEAN_PLACE = 2
 const STEP_PLACE = 3
 const STEP_SPREAD = 4
+const CLEAN_SHAKE = 5
 
 // A seam: the solve lands somewhere else from one frame to the next and
 // goes on from there (its markers hidden or swapped), as a cut does. CMU
@@ -457,6 +458,22 @@ const SEAM_TIMES = 2.0
 const SEAM_JOIN = 0.1
 const SEAM_PASSES = 8
 
+// A shake: a bone's end goes out and comes back within SEAM_SECONDS, the
+// turns that take it there shared down its limb, none of them an outlier of
+// its own joint's nor over SEAM_TURN (#2006). CMU 140_04's left hand goes 5.6
+// cm out and back in three 120 Hz frames at 2.06 s, no joint over 8.4 rad/s.
+// So it is read where it shows, over the ground: the end's step out and its
+// step back both over SEAM_TIMES as long as the steps before and after, the
+// one against the other, leaving it nearer where it was than either took it,
+// and off its way between by SHAKE_LEAST at the least. The frames out are
+// bridged for the whole body, as a seam is joined for it.
+//   SHAKE_LEAST is the markers' own error in two readings, under 2 mm each
+// (see SEAM_TURN). Nothing hangs on it: from 3 to 6 mm the six get-ups are
+// left the same 44 or 45 pulses of 114.
+//   At 60 frames a second or fewer, SEAM_SECONDS has no room to go out and
+// come back, and nothing is read.
+const SHAKE_LEAST = 0.004
+
 // Steps that stay are reported by their turn (or, a place's, their
 // metres): the STEPS_SHOWN largest. A three-sigma identifier finds a few
 // in every thousand steps of a capture's own noise and quick moves
@@ -477,8 +494,9 @@ cleaned_count() -> int { return g_clean_n + g_shown_n }
 // How many steps that stay the last take read has, shown or not.
 steps_found() -> int { return g_steps_n }
 
-// The last take's `i`th report: what (CLEAN_TURN to STEP_SPREAD), its
-// joint (a seam's, the one that turned fastest over it), its first frame (a
+// The last take's `i`th report: what (CLEAN_TURN to CLEAN_SHAKE), its
+// joint (a seam's, the one that turned fastest over it; a shake's, the one
+// whose end went furthest), its first frame (a
 // glitch's first frame out, a step's frame, a seam's first), how many frames
 // (those interpolated; 1 for a step; those a seam jumped in), and how far:
 // the glitch's most off the frame before it, the step's own, or all that
@@ -536,7 +554,7 @@ struct Steps {
     over: ptr                      // float[joints * frames]: and over the ground, the cosine of half of it
     turns: ptr                     // int[joints]: whether it turns at all
     moves: ptr                     // int[joints]: and whether its place moves
-    joined: ptr                    // int[frames]: whether the frame is a seam's
+    joined: ptr                    // int[frames]: whether the frame is a seam's or a shake's
     left: ptr                      // float[left_room * 4]: the steps that stay: what, joint, frame, how far
     left_n: int
     left_room: int
@@ -578,6 +596,7 @@ clean_take(t: *Take, r: *Rig) {
     free(bound as ptr)
     free(window as ptr)
     join_seams(t, r, s)
+    bridge_shakes(t, r, s)
     left = (s.left as float[])[0..s.left_room * 4]
     joined = (s.joined as int[])[0..n]
     i = 0
@@ -715,6 +734,139 @@ join_seams(t: *Take, r: *Rig, s: *Steps) {
     free(runs as ptr)
     free(wa)
     free(wb)
+}
+
+// Take `t`'s shakes found and bridged, the whole body over each (see
+// SHAKE_LEAST), its frames marked in `s`.
+bridge_shakes(t: *Take, r: *Rig, s: *Steps) {
+    n = clips.frames(t)
+    // The frames out at the most: one step out, one back, and those between
+    // them in SEAM_SECONDS (a twentieth of a frame over, as in join_seams).
+    most = (clips.rate(t) * SEAM_SECONDS + 0.05) as int - 1
+    if most < 1 || n < 5 { return }
+    count = pose.count(r)
+    ends = (calloc(n * count * 3, 8) as float[])[0..n * count * 3]
+    world = pose.new(r)
+    f = 0
+    while f < n {
+        ends_read(t, r, f, world, ends)
+        f = f + 1
+    }
+    // One bridged may have hidden another beside it (each the long step next
+    // to the other), so they are looked for again until there is none.
+    pass = 0
+    found = true
+    while found && pass < SEAM_PASSES {
+        found = shakes_once(t, r, s, most, ends, world)
+        pass = pass + 1
+    }
+    pose.release(world)
+    free(ends as ptr)
+}
+
+// Every joint's place over the ground at frame `f`, into `ends` (3 floats
+// each, a frame after another). `world`: a pose to work in.
+ends_read(t: *Take, r: *Rig, f: int, world: ptr, ends: float[]) {
+    count = pose.count(r)
+    pose.world(r, clips.frame(t, f), world)
+    j = 0
+    while j < count {
+        x = pose.translation(world, j)
+        row_at = (f * count + j) * 3
+        row = ends[row_at..row_at + 3]
+        row[0] = x.x
+        row[1] = x.y
+        row[2] = x.z
+        j = j + 1
+    }
+}
+
+// The shakes there are now, found in order and bridged (bridge_shakes): `most`
+// frames out at the most. Whether there was one.
+shakes_once(t: *Take, r: *Rig, s: *Steps, most: int, ends: float[], world: ptr) -> bool {
+    n = clips.frames(t)
+    count = pose.count(r)
+    turns = (s.turns as int[])[0..count]
+    moves = (s.moves as int[])[0..count]
+    joined = (s.joined as int[])[0..n]
+    found = false
+    f = 2
+    while f < n - 2 {
+        back = 0
+        whose = 0
+        furthest = 0.0
+        g = f + 1
+        while back == 0 && g <= f + most && g < n - 1 {
+            j = 0
+            while j < count {
+                far = shaken(ends, count, j, f, g)
+                if far > furthest {
+                    furthest = far
+                    whose = j
+                    back = g
+                }
+                j = j + 1
+            }
+            g = g + 1
+        }
+        if back > 0 {
+            j = 0
+            while j < count {
+                if turns[j] == 1 { bridge(t, j, false, f - 1, back) }
+                if moves[j] == 1 { bridge(t, j, true, f - 1, back) }
+                j = j + 1
+            }
+            i = f
+            while i <= back {
+                joined[i] = 1
+                i = i + 1
+            }
+            // Its ends where they are now.
+            i = f
+            while i < back {
+                ends_read(t, r, i, world, ends)
+                i = i + 1
+            }
+            found = true
+            clean_report(CLEAN_SHAKE, whose, f, back - f, furthest)
+            f = back + 1
+        } else {
+            f = f + 1
+        }
+    }
+    return found
+}
+
+// How far joint `j` (of `count`, its places over the ground in `ends`, 3
+// floats each) goes off its way as it steps out at frame `f` and back at
+// frame `g`: metres, 0 where that is no shake (see SHAKE_LEAST).
+shaken(ends: float[], count: int, j: int, f: int, g: int) -> float {
+    from = end_at(ends, count, j, f - 1)
+    to = end_at(ends, count, j, g)
+    out = core.v3_sub(end_at(ends, count, j, f), from)
+    back = core.v3_sub(to, end_at(ends, count, j, g - 1))
+    least = core.v3_len(out)
+    if core.v3_len(back) < least { least = core.v3_len(back) }
+    net = core.v3_sub(to, from)
+    if core.v3_dot(out, back) >= 0.0 || core.v3_len(net) >= least { return 0.0 }
+    before = core.v3_len(core.v3_sub(from, end_at(ends, count, j, f - 2)))
+    after = core.v3_len(core.v3_sub(end_at(ends, count, j, g + 1), to))
+    if least <= SEAM_TIMES * before || least <= SEAM_TIMES * after { return 0.0 }
+    far = 0.0
+    i = f
+    while i < g {
+        u = ((i - f + 1) as float) / ((g - f + 1) as float)
+        off = core.v3_len(core.v3_sub(end_at(ends, count, j, i), core.v3_add(from, core.v3_mul(net, u))))
+        if off > far { far = off }
+        i = i + 1
+    }
+    if far <= SHAKE_LEAST { return 0.0 }
+    return far
+}
+
+end_at(ends: float[], count: int, j: int, f: int) -> Vec3 {
+    at = (f * count + j) * 3
+    return core.vec3(ends[at], ends[at + 1], ends[at + 2])
 }
 
 // The seams that show in one joint's steps, `row` (a float a frame:
