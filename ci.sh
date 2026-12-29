@@ -604,14 +604,31 @@ crash_lines() {   # crash_lines <output>
     printf '%s\n' "$1" | grep -B 6 -A 24 'native crash, signal' | cut -c1-200 | sed 's/^/        /' | head -40
 }
 
+# The part of a suite that crashed, alone, for a suite too long to run again
+# whole under a checker: its setting for that, or nothing.
+crash_env() {   # crash_env <binary>
+    case "${1##*/}" in
+        test_knockdowns) echo AE3D_KNOCK_BATCH=3 ;;
+    esac
+}
+
 # An abort inside an allocation is a heap damaged before it, by something else.
-# Run again under glibc's checking allocator, the program stops as the damaged
-# block is freed, and its stack names whose it is. Linux only, and only for a
-# program that has aborted.
+# Run again under valgrind, the write that damaged it is named with its stack,
+# and the block it hit with the stacks that made and freed it; without valgrind,
+# under glibc's checking allocator, which stops as the damaged block is freed.
+# Linux only, and only for a program that has aborted.
 trace_heap() {   # trace_heap <status> <binary>
     [ "$1" -eq 134 ] && [ "$(uname)" = Linux ] || return 0
-    heap_says="$(LD_PRELOAD=libc_malloc_debug.so.0 GLIBC_TUNABLES=glibc.malloc.check=3 bounded "$RUN_LIMIT" "$2" 2>&1)"
-    echo "        --- run again with every block checked as it is freed: status $? ---"
+    heap_part="$(crash_env "$2")"
+    command -v valgrind >/dev/null 2>&1 || sudo -n apt-get install -y -q valgrind >/dev/null 2>&1 || true
+    if command -v valgrind >/dev/null 2>&1; then
+        heap_says="$(env ${heap_part:+"$heap_part"} timeout "$RUN_LIMIT" valgrind -q --undef-value-errors=no --num-callers=20 "$2" 2>&1)"
+        echo "        --- run again under valgrind${heap_part:+, $heap_part}: status $? ---"
+        printf '%s\n' "$heap_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -90
+        return 0
+    fi
+    heap_says="$(env ${heap_part:+"$heap_part"} LD_PRELOAD=libc_malloc_debug.so.0 GLIBC_TUNABLES=glibc.malloc.check=3 timeout "$RUN_LIMIT" "$2" 2>&1)"
+    echo "        --- run again with every block checked as it is freed${heap_part:+, $heap_part}: status $? ---"
     crash_lines "$heap_says"
 }
 
