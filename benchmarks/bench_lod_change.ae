@@ -1,0 +1,357 @@
+// What it costs at 1920x1080 that a change of distance level is no step:
+//
+//   - driving at 30 m/s past a wood of 720 trees with three levels, their
+//     changes at once and over half a second, picture and shadow alike
+//     (core.model_set_instance_lod_fade, #1994);
+//   - the wood as impostors in a wind, their leaves still and fluttering
+//     (impostor.set_sway, #1995);
+//   - a town of impostors with one roughness and no light of their own, and
+//     with both by texel (#1986, #1995).
+//
+// The two ways of each are drawn in turns in one run, a moment apart, and each
+// figure is the median of its frames.
+//
+//   ./build.sh benchmarks/bench_lod_change.ae && ./build/bench_lod_change
+//
+// AE3D_BENCH_FRAMES the frames read of each way (400). Headless, offscreen,
+// Vulkan.
+
+import std.list
+import ae3d.core
+import ae3d.impostor
+import ae3d.impostorspirv
+import ae3d.jobs
+import ae3d.loader
+import ae3d.picture
+import ae3d.platform
+import ae3d.vulkan
+import tests.lib.leaftree
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 1920
+const HEIGHT = 1080
+const COPIES = 720
+const ROAD = 1000.0
+const SPEED = 30.0
+const FADE = 0.5
+// Seconds of one way before the next, and how many of them are let go: the
+// changes the other way began are over by then.
+const TURN = 1.2
+const LET_GO = 0.6
+
+var g_seed = 12345
+
+next_random() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) & 2147483647
+    return (g_seed as float) / 2147483648.0
+}
+
+sort(v: float[], n: int) {
+    a = 1
+    while a < n {
+        x = v[a]
+        b = a - 1
+        while b >= 0 && v[b] > x {
+            v[b + 1] = v[b]
+            b = b - 1
+        }
+        v[b + 1] = x
+        a = a + 1
+    }
+}
+
+const READ = 4
+read_ms(r: *VKRenderer, k: int) -> float {
+    if k == 0 { return vulkan.renderer_stage_ms(r, 10) }
+    if k == 1 { return vulkan.renderer_stage_ms(r, 5) }
+    if k == 2 { return vulkan.renderer_stage_ms(r, 1) }
+    return vulkan.renderer_cpu_work_ms(r)
+}
+read_name(k: int) -> string {
+    if k == 0 { return "shadow maps" }
+    if k == 1 { return "opaque" }
+    if k == 2 { return "scene" }
+    return "processor"
+}
+
+// Both ways of `what` in turns, `along` true for a camera that drives.
+measure(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, parts: ptr, along: bool, frames: int, put: fn(ptr, int)) {
+    room = calloc(frames * READ * 2, 8) as float[]
+    got = [0, 0]
+    names = ["before", "now"]
+    began = platform.time()
+    side = 0 - 1
+    turned = began
+    while got[0] < frames || got[1] < frames {
+        now = platform.time()
+        if side < 0 || now - turned >= TURN {
+            side = if side == 0 { 1 } else { 0 }
+            turned = now
+            put(parts, side)
+        }
+        if along {
+            // There and back, the eye the same way, so no frame is a cut.
+            gone = (now - began) * SPEED / ROAD
+            gone = (gone - 2.0 * core.floor_of(gone * 0.5)) * ROAD
+            if gone > ROAD { gone = ROAD * 2.0 - gone }
+            core.camera_set_position(cam, core.vec3(0.0, 1.6, 0.0 - gone))
+            core.camera_look_at(cam, core.vec3(0.0, 4.0, 0.0 - gone - 100.0))
+        }
+        core.wind_set_clock(now - began)
+        core.backend_render(backend, cam, light)
+        if now - turned >= LET_GO && got[side] < frames {
+            k = 0
+            while k < READ {
+                room[(side * READ + k) * frames + got[side]] = read_ms(r, k)
+                k = k + 1
+            }
+            got[side] = got[side] + 1
+        }
+    }
+    side = 0
+    while side < 2 {
+        line = "  ${names[side]}:"
+        k = 0
+        while k < READ {
+            v = room[(side * READ + k) * frames..(side * READ + k + 1) * frames]
+            sort(v, frames)
+            line = "${line} ${read_name(k)} ${v[frames / 2]} (one in a hundred ${v[frames - 1 - frames / 100]});"
+            k = k + 1
+        }
+        println("${line} ms")
+        side = side + 1
+    }
+    free(room as ptr)
+}
+
+put_fade(parts: ptr, side: int) {
+    k = 0
+    while k < list.size(parts) {
+        core.model_set_instance_lod_fade(list.get_raw(parts, k) as *Model, (side as float) * FADE)
+        k = k + 1
+    }
+}
+
+// The first of `pair` a stand-in, the second a part that sways, the third one
+// that does not.
+put_flutter(pair: ptr, side: int) {
+    impostor.set_sway(list.get_raw(pair, 0) as *Model, list.get_raw(pair, 2 - side) as *Model)
+}
+
+place(m: *Model, xyz: float[], yaw: float[], copies: int) {
+    core.model_enable_instancing(m, copies)
+    core.model_set_instance_positions_yaw(m, xyz as ptr, yaw as ptr, copies)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+}
+
+stand_in_of(r: *VKRenderer, parts: ptr, name: string) -> *Model {
+    imp = impostor.bake(parts)
+    if imp == null {
+        println("bench_lod_change: ${impostor.last_error()}")
+        return null
+    }
+    impostor.register(imp, name)
+    colour, surface = impostor.name_atlases(name)
+    matter = 0
+    if impostor.matter_size(imp) > 0 { matter = vulkan.renderer_load_texture(r, impostor.name_matter(name)) }
+    println("  ${name}: ${impostor.bytes(imp)} bytes on the device, its third atlas ${impostor.matter_size(imp)} texels a side")
+    far = impostor.model(imp, vulkan.renderer_load_texture(r, colour), vulkan.renderer_load_data_texture(r, surface), matter,
+                         impostorspirv.impostor())
+    impostor.unregister(name)
+    impostor.free_of(imp)
+    return far
+}
+
+wood(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, frames: int) {
+    leaftree.texture()
+    parts = list.new()
+    leaftree.push(parts)
+    far = stand_in_of(r, parts, "bench://tree")
+    xyz = calloc(COPIES * 3, 8) as float[]
+    yaw = calloc(COPIES, 8) as float[]
+    i = 0
+    while i < COPIES {
+        side = 1.0
+        if next_random() < 0.5 { side = 0.0 - 1.0 }
+        xyz[i * 3] = side * (15.0 + next_random() * 105.0)
+        xyz[i * 3 + 2] = 100.0 - next_random() * (ROAD + 300.0)
+        yaw[i] = next_random() * 6.2831853
+        i = i + 1
+    }
+    k = 0
+    while k < list.size(parts) {
+        m = list.get_raw(parts, k) as *Model
+        place(m, xyz, yaw, COPIES)
+        core.model_set_sway(m, core.SWAY_TREE, 1.0, 17.0)
+        near = core.model_add_instance_lod_decimated(m, 0.3, 50.0)
+        farther = core.model_add_instance_lod_decimated(m, 0.8, 100.0)
+        println("  part ${k}: levels ${near} and ${farther}")
+        core.backend_add_model(backend, m)
+        k = k + 1
+    }
+    core.wind_set(1.0, 0.0, 8.0, 0.0)
+    println("driving past ${COPIES} trees at ${SPEED} m/s, changes at once, then over ${FADE} s")
+    measure(backend, r, cam, light, parts, true, frames, put_fade)
+
+    if far != null {
+        k = 0
+        while k < list.size(parts) {
+            core.model_clear_instance_lods(list.get_raw(parts, k) as *Model)
+            k = k + 1
+        }
+        _stood = impostor.stand_in(parts, far, 20.0)
+        core.camera_set_position(cam, core.vec3(0.0, 1.6, 0.0))
+        core.camera_look_at(cam, core.vec3(0.0, 4.0, 0.0 - 100.0))
+        still = core.model_new()
+        three = list.new()
+        list.add_raw(three, far as ptr)
+        list.add_raw(three, list.get_raw(parts, 0))
+        list.add_raw(three, still as ptr)
+        println("the wood as impostors past 20 m, still leaves, then fluttering")
+        measure(backend, r, cam, light, three, false, frames, put_flutter)
+        list.free(three)
+        core.model_free(still)
+    }
+    k = 0
+    while k < list.size(parts) {
+        m = list.get_raw(parts, k) as *Model
+        core.backend_remove_model(backend, m)
+        k = k + 1
+    }
+    if far != null { impostor.dispose(far) }
+    k = 0
+    while k < list.size(parts) {
+        core.model_free(list.get_raw(parts, k) as *Model)
+        k = k + 1
+    }
+    list.free(parts)
+    free(xyz as ptr)
+    free(yaw as ptr)
+    picture.unregister(leaftree.LEAF)
+}
+
+// A block 10 m a side with a round bay out of each face.
+block(rough: float, lit: float) -> ptr {
+    parts = list.new()
+    walls = loader.cube(10.0)
+    core.model_plastic(walls, 0.4, 0.38, 0.35, 0.9)
+    list.add_raw(parts, walls as ptr)
+    bay = loader.sphere(6.2, 48, 24)
+    core.model_plastic(bay, 0.1, 0.1, 0.12, rough)
+    if lit > 0.0 { core.material_set_emissive(bay.material, 1.0, 0.8, 0.5, lit) }
+    list.add_raw(parts, bay as ptr)
+    k = 0
+    while k < 2 {
+        m = list.get_raw(parts, k) as *Model
+        core.model_update_matrix(m)
+        core.model_recalculate_bounds(m)
+        k = k + 1
+    }
+    return parts
+}
+
+town(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, frames: int) {
+    xyz = calloc(COPIES * 3, 8) as float[]
+    yaw = calloc(COPIES, 8) as float[]
+    i = 0
+    while i < COPIES {
+        xyz[i * 3] = ((i % 30) as float) * 14.0 - 203.0
+        xyz[i * 3 + 1] = 5.0
+        xyz[i * 3 + 2] = 0.0 - 120.0 - ((i / 30) as float) * 14.0
+        yaw[i] = next_random() * 6.2831853
+        i = i + 1
+    }
+    pair = list.new()
+    made = list.new()
+    side = 0
+    while side < 2 {
+        parts = block(0.9 - (side as float) * 0.75, (side as float) * 0.4)
+        far = stand_in_of(r, parts, "bench://block${side}")
+        if far == null { return }
+        k = 0
+        while k < 2 {
+            m = list.get_raw(parts, k) as *Model
+            place(m, xyz, yaw, COPIES)
+            core.backend_add_model(backend, m)
+            k = k + 1
+        }
+        _stood = impostor.stand_in(parts, far, 20.0)
+        list.add_raw(made, parts)
+        list.add_raw(pair, far as ptr)
+        side = side + 1
+    }
+    core.camera_set_position(cam, core.vec3(0.0, 70.0, 0.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0 - 250.0))
+    println("a town of ${COPIES} impostors, one roughness, then roughness and light by texel")
+    measure(backend, r, cam, light, made, false, frames, put_blocks)
+    side = 0
+    while side < 2 {
+        parts = list.get_raw(made, side)
+        k = 0
+        while k < 2 {
+            m = list.get_raw(parts, k) as *Model
+            core.backend_remove_model(backend, m)
+            k = k + 1
+        }
+        impostor.dispose(list.get_raw(pair, side) as *Model)
+        k = 0
+        while k < 2 {
+            core.model_free(list.get_raw(parts, k) as *Model)
+            k = k + 1
+        }
+        list.free(parts)
+        side = side + 1
+    }
+    list.free(pair)
+    list.free(made)
+    free(xyz as ptr)
+    free(yaw as ptr)
+}
+
+// The two towns' parts, one of them shown.
+put_blocks(made: ptr, side: int) {
+    k = 0
+    while k < 4 {
+        (list.get_raw(list.get_raw(made, k / 2), k % 2) as *Model).visible = k / 2 == side
+        k = k + 1
+    }
+}
+
+main() {
+    if !vulkan.available() {
+        println("bench_lod_change: SKIP no Vulkan driver")
+        return
+    }
+    r = vulkan.renderer_new()
+    backend = vulkan.backend(r)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("bench_lod_change: SKIP Vulkan would not start")
+        vulkan.renderer_free(r)
+        return
+    }
+    jobs.start(4)
+    frames = core.env_int("AE3D_BENCH_FRAMES", 400)
+    core.set_frustum_culling(true)
+    core.backend_set_shadows(&backend, true)
+    core.backend_set_clear_color(&backend, 0.5, 0.6, 0.8)
+    vulkan.renderer_set_taa(r, true)
+    ground = loader.quad(4000.0, 4000.0)
+    core.model_matte(ground, 0.35, 0.42, 0.25)
+    core.model_update_matrix(ground)
+    core.model_recalculate_bounds(ground)
+    core.backend_add_model(&backend, ground)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_far(cam, 3000.0)
+    light = core.light_sun(core.vec3(0.6, 0.35, 0.2))
+    wood(&backend, r, cam, light, frames)
+    town(&backend, r, cam, light, frames)
+    core.backend_remove_model(&backend, ground)
+    core.model_free(ground)
+    core.camera_free(cam)
+    core.light_free(light)
+    core.backend_cleanup(&backend)
+    vulkan.renderer_free(r)
+}
