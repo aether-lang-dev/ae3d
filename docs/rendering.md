@@ -3593,6 +3593,14 @@ its horizon:
 
 ![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
 
+And materials as they were (left) and as they are lit by the rules above: paint
+and lacquer, skin, snow, polished and brushed steel, cloth and rubber, on dry
+and wet ground, with the sun behind, low against the camera, and by one lamp at
+night. A highlight keeps its whole peak, a metal mirrors in its own colour, and
+the side away from a lamp is dark:
+
+![Eight materials under the sun, against it and by a lamp, before and after](images/materials-one-rule.jpg)
+
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
 
