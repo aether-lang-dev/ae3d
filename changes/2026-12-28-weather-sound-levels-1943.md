@@ -7,6 +7,8 @@
   curves, printed in National Grid's TGN(E)322). It was the weather's
   intensity from 0 to 1, which made light rain too quiet: rain at half its
   intensity is now 0.71 and not 0.5, and a storm's, twice a rain's, 1.41.
+  **A game that set its rain by ear will hear it louder**, and a storm among
+  trees peaks past full scale without `audio.set_limiter`.
 - **`worldsound.set_rain_ground`**: what the rain falls on, five of them 3 dB
   apart, from a lawn to all among trees.
 - **`worldsound.set_rain_rate` and `worldsound.rain_volume`** are for a game

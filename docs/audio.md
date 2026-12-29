@@ -187,7 +187,8 @@ is off until asked for.
 
 It is a guard, not a level. A mix that is in it all the time is too loud
 for its buses. `limiting` says whether it is on and `clear_limiter` takes it
-off. `tests/test_audio_limiter` holds all of this sample by sample.
+off. A program has one mix, so two engines heard at once share its limiter.
+`tests/test_audio_limiter` holds all of this sample by sample.
 
 ## Devices
 
@@ -288,6 +289,11 @@ it should be 10. What it falls on is K, 3 dB from each to the next:
 | `NEAR_TREES`: a few trees in full leaf, 15 to 90 m off | 44 |
 | `BESIDE_WOODS`: many of them, from 15 to 30 m | 47 |
 | `AMONG_TREES`: all round | 50 |
+
+The made rain peaks at half of full scale at a volume of 1. A storm at its
+full intensity on hard ground peaks at 0.71, and among trees at 2, which
+clips by itself: turn `audio.set_limiter` on, or give the rain a level under
+1 (`set_levels`).
 
 A game with some of the weather's sounds of its own says how much of each is
 heard, and it is kept until said again:
@@ -756,7 +762,9 @@ The last value is how many dB louder the ground is for each tenfold of the
 load its tyres carry over the car's weight. The report has 7 dB(A) a tenfold
 of a vehicle's weight, which `car.ROAD_LOAD` is. A car pressed down by its
 wings or through a dip is then heard to be, and one light over a crest goes
-quiet. Left out, the load does not come into it.
+quiet. Left out, the load does not come into it. The report's figure is
+between vehicles of different weights. That it holds for a load that changes
+on one car is an assumption.
 
 ### A road that gets wet (#1942)
 
@@ -767,11 +775,13 @@ law of speed, and a share from 0 to 1 that the game moves:
 water = car.wet_road_wave(192000)
 car.surface_layer(c, 0, water, 192000, 48000, 27.8, car.wet_road_level(27.8, spec_mass, 110.0))
 free(water)
-// every frame, or as it changes
-car.surface_layer_share(c, 0, engine.wetness(e))
+car.surface_layer_by_wetness(c, 0)                 // it follows engine.wetness from here on
+car.surface_layer_share(c, 0, 0.4)                 // or a share of the game's own, as it changes
 ```
 
-None of it is heard until a share is given. The share is how much of the
+None of it is heard until a share is given or it is told to follow the
+scene's wetness, which it then reads every step: the road is heard to get
+wet in the rain and to dry after it. A share given by hand ends that. The share is how much of the
 ground it covers, so it is heard as the root of it, as power adds. It is
 eased as a wheel's coming onto a ground is. For water it is the share of the
 road under a film, which is what `engine.wetness` is. A damp road with no
@@ -786,7 +796,9 @@ roads less what it heard on the same roads dry:
 - its level rises 24 dB a tenfold of speed (`car.WET_LAW`), where a dry
   road's rises 30. It is 11 dB(A) over the dry road at 40 km/h and 6.5 at
   100 in the report (table 4), and 10.2 and 7.8 here, laid over the dry
-  road's law above. So the wetness is heard most at low speed.
+  road's law above. So the wetness is heard most at low speed;
+- **its law of load is an assumption.** The report did not measure one wet, so
+  a heavier car's water is louder by the dry road's 7 dB a tenfold.
 
 The layer is not only for water: snow or leaves on a road are the same call
 with another loop. `car.surface_heard` and `car.surface_source` take
