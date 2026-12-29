@@ -155,6 +155,7 @@ Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure
 - **Whichever's feet match** (`transition_or`): of a stop and its mirror, the one whose feet are where the walk's are.
 - **Matched** (`transition_match`): entered at the time in the target whose feet best match the pose drawn, and never so late in a take that it hands on before a quarter of the change is over: a start entered on its last step played one frame, and the walk took a figure still standing, its front foot at 44 rad/s (#1788).
 - **Played by distance** (`clock_by`, `clock_from`, `clock_pace`): a start played by the metres come since the figure stood, a stop by the metres left to rest, so its feet plant where the clip planted them whatever the braking. This is distance matching as Epic showed it for Paragon (GDC 2016); the code and the issues name no paper. A start counts from its take's move-off (`clock_from(clips.moving_at(...))`), and the mover holds the start's pace to `set_start_pace` times its own: counted from its first frame and outrun by the springs, 100STYLE's StartStop start raced up to 28 times its pace (#937).
+- **A gait timed by its way** (`blend_cadence(a, s, CADENCE_WAY)`, #1031): the blend's clock goes as far as the figure does, with no least pace, and a stop does not hold it. For a gait whose limbs no IK holds, such as a crawl's. `transition_enter` starts it at a phase the game knows.
 - **Stops that rest** (`transition_rests`, `hold_cadence`): a stop on a gait's loop holds the gait's cadence and weights and plants its last foot in the stand's stance ([character.md](character.md#starts-and-stops)). Each foot turns toward that stance over the swing before it lands (`ikrig.feet_set_stance_swing`), so it lands on the heading it stands on: at most 1.5 degrees in the frame it is planted over 12 stops from 1.4 to 2.8 m/s, where a turn taken at contact took up to 12.7 (`tests/test_stop_settle.ae`).
 
 ## Motion warping
@@ -290,5 +291,5 @@ A figure with no animator plays clips through `ae3d.figure` itself: the crowd's 
 - Legs flicker between steps beyond the takes' own: through the starts and stops a leg flickered 0.20 rad past its takes' own at most, the bound 0.1 held only under `AE3D_FLICKER_ALL=1` (#1012; `test_anim_pipeline`, 2026-11-19, `bea4c991`).
 - Starts: a clocked start raced up to 25 times real time before `set_start_pace` (#937).
 - Walk and run as separate gaits with a timed change, not mixed by weight (#974); orientation warping for figures that face freely (#971).
-- Matching near a looping take's end (#998); turning stops never played (#1029).
+- Turning stops never played (#1029).
 - Milestone: #856 (closed); the review of the motion code against Aether's design: #1028.

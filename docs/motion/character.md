@@ -134,7 +134,7 @@ What `test_humanoid` holds (the UE5 mannequin on 100STYLE's neutral gaits, 26 ch
 
 ## Stances and cover
 
-`ae3d.stance` (#988): stand, crouch and prone on a parameter `stance`, the game choosing which, as UE5's crouch and a cover system's take-cover, move, peek and leave read together. Crouch idles and walks come from a file's takes where it has them (Universal Animation Library's `Crouch_Idle_Loop`, `Crouch_Fwd_Loop`), and the ways it lacks are made from the standing gaits by lowering the pelvis with leg IK and leaning the trunk, by as much as the file's crouch is lower and leant than its stand: measured, not guessed. Prone and the crawl are made from the stand. The capsule follows the stance, raised only where there is room. Cover is a wall's face along the ground, its height and the way out; in cover the figure faces out with its back laid on the wall, moves along it, peeks past an end or over low cover and aims. `tests/test_stances.ae` holds it.
+`ae3d.stance` (#988): stand, crouch and prone on a parameter `stance`, the game choosing which, as UE5's crouch and a cover system's take-cover, move, peek and leave read together. Crouch idles and walks come from a file's takes where it has them (Universal Animation Library's `Crouch_Idle_Loop`, `Crouch_Fwd_Loop`), and the ways it lacks are made from the standing gaits by lowering the pelvis with leg IK and leaning the trunk, by as much as the file's crouch is lower and leant than its stand: measured, not guessed. Prone and the crawl are made from the stand. A crawl's clock goes as far as the body does and no further (`animator.CADENCE_WAY`), and it rests as its last pull left it, the limbs on the ground where they were (#1031): the feet's IK is off while a figure lies, so nothing else holds them. The capsule follows the stance, raised only where there is room. Cover is a wall's face along the ground, its height and the way out; in cover the figure faces out with its back laid on the wall, moves along it, peeks past an end or over low cover and aims. `tests/test_stances.ae` holds it.
 
 ## State
 
@@ -164,7 +164,6 @@ A full figure's frame by system on one thread (`bench_animlod`, #862, 2026-11-09
 ## Limits and known issues
 
 - Stops from a run (#1024, open): on this head 1.25 s from 3 m/s in `test_locomotion` and 1.60 s in `test_stop_speeds`, from 2.07 s before; the trailing heel drops 12 mm in a frame four frames after rest at 2 m/s (#1024).
-- Limbs on the ground are not held when prone or crawling, so a crawl's stop slides its feet: 20.3 and 34.9 mm at 150 and 160 frames, and a crawling toe skates 187 to 223 mm (`test_stop_speeds` prints it as information, 2026-11-30 at `83958b0e`; #1031).
 - Turning stops are classed but never played (#1029).
 - A runner asked to a goal inside its turning circle orbits it (#973); a sharp turn mid-walk crosses the feet up to 169 mm (#969).
 - Walk and run as separate gaits with a timed change (#974).

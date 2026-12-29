@@ -1937,8 +1937,14 @@ else
                             as_root=""
                             sudo -n true 2>/dev/null && as_root="sudo -n"
                             echo "        --- the editor's threads, after the drive's timeout (gdb) ---"
-                            $as_root gdb -batch -nx -p "$editor_pid" -ex "thread apply all bt 30" 2>&1 \
-                                | grep -E '^Thread|^#' | head -150 | sed 's/^/        /'
+                            gdb_said="$($as_root gdb -batch -nx -p "$editor_pid" -ex "thread apply all bt 30" 2>&1)"
+                            # No thread in what it said: why, then (it could
+                            # not attach, or the editor had gone).
+                            if printf '%s\n' "$gdb_said" | grep -qE '^#'; then
+                                printf '%s\n' "$gdb_said" | grep -E '^Thread|^#' | head -150 | sed 's/^/        /'
+                            else
+                                printf '%s\n' "$gdb_said" | tail -12 | sed 's/^/        /'
+                            fi
                         fi
                         kill "$editor_pid" 2>/dev/null
                     done

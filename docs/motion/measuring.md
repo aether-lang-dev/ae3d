@@ -46,7 +46,12 @@ What "standing" means for `SKATE` decides what it reads, and each rule came from
 
 The ground is the figure's floor unless a physics world is given (`meter_ground_physics`), whose static geometry is read by a ray under each sole point. The soles are ikrig's: heel, pad and toe found from the rig, or from the flesh where a foot has no toe joint.
 
-Known meter defects: the skating meter reads a take's swing as stance where its soles sit under the floor (`anim_viewer` shows 102 mm on a clean walk) and the knee meter misreads a rig whose toes point against its hips (#1022); a sole beside a 0.6 m deck reads 600 mm into the ground (#978); a foot thrown faster than its clip reads as nothing (#972).
+A take played as it is, with no feet laid on the floor by ikrig, may have its soles centimetres under it. Read by height, the start and the end of its swings count as standing: a clean walk read 166 mm of skating in `anim_viewer`. Tell the meter which feet stand each frame, from the take's own contacts, and it reads those stances and no others (#1022):
+
+```aether
+metrics.meter_contacts(m, clips.planted(take, 0, at, false), clips.planted(take, 1, at, false))
+metrics.meter_take(m, step)
+```
 
 ## The suites, by layer
 
@@ -60,7 +65,7 @@ Each suite prints its measurements and its verdict; `ci.sh` builds and runs ever
 | held items | `test_items`, `test_hold_pistol`, `test_aim_off`, `test_rifle_ready` |
 | mover and character | `test_humanoid`, `test_locomotion`, `test_stop_speeds`, `test_stop_settle`, `test_go_to`, `test_use`, `test_stances`, `test_character`, `test_character_walls`, `test_characters_meet`, `test_characters_avoid`, `test_frame_rates`, `test_ledges` |
 | physical animation | `test_physanim`, `test_hit_reaction`, `test_balance`, `test_knockdowns`, `test_get_up`, `test_get_up_feet`, `test_get_up_pair`, `test_car_strike`, `test_car_over_body`, `test_deaths`, `test_ragdoll_fit`, `test_character_bodies`, and the frozen `ae3d.motion`'s `test_motion`, `test_falls`, `test_stagger`, `test_writhe`, `test_crawl`, `test_sit`, `test_lie`, `test_kneel`, `test_eat` |
-| networking | `test_net_anim`, `test_net_handover` |
+| networking | `test_net_anim`, `test_net_use`, `test_net_handover` |
 | LOD and jobs | `test_animlod`, `test_jobs`, `benchmarks/bench_animlod.ae`, `benchmarks/bench_motion_matching.ae`, `benchmarks/bench_skin.ae` |
 
 A suite that runs seeds (`test_knockdowns` takes 100) prints its worst seed, so a failure replays with that seed alone.

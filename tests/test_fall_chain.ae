@@ -1,0 +1,328 @@
+// Walk, struck, a captured fall, a get-up, and walk again, end to end (#1045).
+//
+// The mannequin walks on 100STYLE's gaits, is struck on the chest from one
+// of 8 sides at one of 3 moments of its stride, goes down by one of CMU
+// subject 90's falls where one goes its way (character.fall_add) and as
+// physics alone has it where none does, lies still, gets up by a get-up of
+// CMU subject 140's or its own, and walks on. Each part has its own test
+// (test_falls, test_knockdowns, test_locomotion); here one figure goes
+// through all of them, and what a player would see is read throughout:
+//
+//   - every one is walking again at the end, on its feet;
+//   - every one struck to go on or back goes down by a captured fall that way;
+//   - no joint is drawn more than 2 cm under the floor, falling, lying or
+//     getting up;
+//   - getting up, no joint turns faster than its get-up's own take does;
+//   - no toe slides 5 mm on the floor, walking before the blow and after.
+//
+// AE3D_CHAIN=<side> runs that side alone (0 ahead, by eighths to its left).
+import std.os
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.physics
+import ae3d.figure
+import ae3d.gltf
+import ae3d.pose
+import ae3d.clips
+import ae3d.animator
+import ae3d.character
+import ae3d.physanim
+import ae3d.metrics
+import ae3d.mover
+import ae3d.bvh
+import ae3d.retarget
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const STEP = 0.016666666666666666
+const MANNEQUIN = "tests/fixtures/people/mannequin.glb"
+const GAITS = "tests/fixtures/people/100style/neutral"
+const STOP = "tests/fixtures/people/100style/neutral_arrive.bvh"
+const START = "tests/fixtures/people/100style/startstop_start.bvh"
+const CMU = "tests/fixtures/people/cmu/"
+const SIDES = 8
+const MOMENTS = 3
+const PACE = 1.2                     // m/s it walks at
+const WALK = 90                      // steps it walks before the blow, the first a second's start not read
+const MOMENT = 11                    // steps between the moments it is struck at: a third of a stride and a bit
+const BLOW = 95.0                    // newton seconds: down every time (test_falls)
+const DOWN_MOST = 600                // steps it may take to lie still
+const WALK_ON = 240                  // steps it is asked to walk on once it is up: a turn on the spot first where it got up facing away, 2.1 s for 175 degrees
+const GOES = 0.9                     // of the pace asked, over the last half second of them: it walks
+const UNDER_MOST = 0.02              // m a drawn joint may be under the floor (test_knockdowns)
+const SKATE_MOST = 0.005             // m a toe may slide
+const EASED = 1.0                    // rad/s past its take's own fastest a joint may turn as it is handed over
+const STANDS = 0.9                   // of its walking hips' height: on its feet
+
+var g_source: ptr = null
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// What one figure's way through it all was read as.
+struct Chain {
+    fall: int                        // the fall it went by, -1 none
+    lay: bool                        // it came to lie still
+    up: bool                         // it got up
+    walks: bool                      // and walks, on its feet
+    down_s: float                    // seconds from the blow until its hips were down
+    under: float                     // m, the deepest a joint was drawn under the floor
+    falling: float                   // m, the same until it is down
+    under_joint: int
+    under_at: float                  // s since the blow, or since it began to get up
+    under_rising: bool               // and it was getting up
+    pace: float                      // m/s it went the way asked, over the last half second
+    sets_off: float                  // s until it was off
+    stands: float                    // its hips then, of their height walking
+    skate: float                     // m, the furthest a toe slid walking, before or after
+    skate_after: bool
+    past: float                      // rad/s, a joint's fastest getting up past its take's own
+    past_joint: int
+    walk_pop: float                  // rad/s, a joint's fastest walking on
+    walk_joint: int
+}
+
+deepest(r: *pose.Rig, o: *GameObject, p: ptr, w: ptr, x: *Chain, at: float, rising: bool) {
+    pose.read(r, p)
+    pose.world(r, p, w)
+    floor = behaviour.object_position(o).y
+    j = 0
+    while j < pose.count(r) {
+        d = floor - clips.ground_point(r, pose.translation(w, j)).y
+        if !rising && d > x.falling { x.falling = d }
+        if d > x.under {
+            x.under = d
+            x.under_joint = j
+            x.under_at = at
+            x.under_rising = rising
+        }
+        j = j + 1
+    }
+}
+
+hips_up(r: *pose.Rig, p: ptr, w: ptr) -> float {
+    pose.read(r, p)
+    pose.world(r, p, w)
+    return clips.ground_point(r, pose.translation(w, pose.human(r, pose.PELVIS))).y
+}
+
+// For CI's log: the get-up picked and the deepest its own frames go under the
+// floor, apart from what the figure does with them.
+take_says(t: *Take, r: *pose.Rig, w: ptr) {
+    least = 1.0
+    joint = 0
+    at = 0
+    f = 0
+    while f < clips.frames(t) {
+        pose.world(r, clips.frame(t, f), w)
+        j = 0
+        while j < pose.count(r) {
+            y = clips.ground_point(r, pose.translation(w, j)).y
+            if y < least {
+                least = y
+                joint = j
+                at = f
+            }
+            j = j + 1
+        }
+        f = f + 1
+    }
+    println("ci: it gets up by ${clips.name(t)}, whose own lowest joint is ${pose.name(r, joint)} at ${least * 1000.0} mm, ${(at as float) / clips.rate(t)} s in")
+}
+
+walk(e: *Engine, c: *Character) {
+    character.move(c, core.vec3(0.0, 0.0, PACE), core.vec3(0.0, 0.0, 0.0))
+    engine.update(e, STEP)
+}
+
+// The falls given to `c`: 90_16 forwards, 90_17 and 90_18 back.
+falls_given(c: *Character) {
+    a = character.animator_of(c)
+    titles = ["90_16", "90_17", "90_18"]
+    k = 0
+    while k < 3 {
+        cap = bvh.load("${CMU}${titles[k]}.bvh.gz", 0.0)
+        if cap == null { println("FAIL cannot read ${titles[k]}: ${bvh.error()}"); exit(1) }
+        raw = bvh.take(cap, titles[k], 1, 0 - 1)
+        t = animator.add_take(a, retarget.retarget(bvh.rig(cap), raw, animator.rig(a)), false)
+        clips.take_free(raw)
+        bvh.capture_free(cap)
+        if t == null || character.fall_add_take(c, titles[k], t) < 0 { println("FAIL ${titles[k]} does not go on the figure"); exit(1) }
+        k = k + 1
+    }
+}
+
+run(g: *Gaits, lib: *GetUps, side: int, moment: int, x: *Chain) {
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    physics.attach(e)
+    floor = engine.object(e, "Floor", null)
+    behaviour.object_set_position(floor, core.vec3(0.0, 0.0 - 0.5, 0.0))
+    physics.box_collider(floor, core.vec3(60.0, 0.5, 60.0), physics.material(0.8, 0.0))
+    c = character.humanoid_from_scene(e, "Struck", g_source as *GltfScene, g)
+    if c == null { println("FAIL cannot make the figure"); exit(1) }
+    character.physical(c)
+    falls_given(c)
+    if character.get_up_add(c, "LayToIdle") < 0 || character.get_ups_use(c, lib) < 0 { println("FAIL no get-ups: ${character.error()}"); exit(1) }
+    a = character.animator_of(c)
+    o = character.object_of(c)
+    r = animator.rig(a)
+    p = pose.new(r)
+    w = pose.new(r)
+    meter = metrics.meter_new(r, o)
+    x.fall = 0 - 1
+    x.under_joint = 0 - 1
+    x.sets_off = 0.0 - 1.0
+
+    // Walking.
+    k = 0
+    while k < WALK + moment * MOMENT {
+        walk(e, c)
+        if k == 59 { metrics.meter_reset(meter) }
+        if k >= 60 { metrics.meter_take(meter, STEP) }
+        k = k + 1
+    }
+    x.skate = metrics.meter_worst(meter, metrics.SKATE)
+    high = hips_up(r, p, w)
+
+    // Struck.
+    yaw = (side as float) * core.PI / 4.0
+    pa = character.physanim_of(c)
+    way = core.vec3(core.sin_of(yaw), 0.0, core.cos_of(yaw))
+    chest = behaviour.object_position(physics.ragdoll_bone(physanim.ragdoll_of(pa), physanim.bone_named(pa, "Chest")))
+    if !character.knock(c, core.v3_mul(way, BLOW), chest, false, "Chest", true) { println("FAIL not knocked down"); exit(1) }
+    x.down_s = 0.0 - 1.0
+    k = 0
+    while k < DOWN_MOST && !character.down(c) {
+        engine.update(e, STEP)
+        if character.fall_following(c) >= 0 { x.fall = character.fall_following(c) }
+        if x.down_s < 0.0 && hips_up(r, p, w) < high * 0.35 { x.down_s = ((k + 1) as float) * STEP }
+        deepest(r, o, p, w, x, ((k + 1) as float) * STEP, false)
+        k = k + 1
+    }
+    x.lay = character.down(c)
+
+    // Up again.
+    state = 0 - 1
+    if x.lay { state = character.get_up(c, null, 0.4) }
+    if state >= 0 {
+        own = metrics.take_fastest(animator.state_take(a, state), r)
+        take_says(animator.state_take(a, state), r, w)
+        metrics.meter_take(meter, STEP)
+        metrics.meter_reset(meter)
+        most = ((character.get_up_longest(c, 0.4) / STEP) as int) + 1
+        k = 0
+        while k < most && character.acting(c) {
+            engine.update(e, STEP)
+            metrics.meter_take(meter, STEP)
+            deepest(r, o, p, w, x, ((k + 1) as float) * STEP, true)
+            k = k + 1
+        }
+        x.up = !character.acting(c) && !character.knocked(c)
+        x.past = metrics.meter_worst(meter, metrics.POP) - own
+        x.past_joint = metrics.meter_joint(meter, metrics.POP)
+
+        // And on.
+        metrics.meter_reset(meter)
+        from = behaviour.object_position(o)
+        k = 0
+        while k < WALK_ON {
+            if k == WALK_ON - 30 { from = behaviour.object_position(o) }
+            walk(e, c)
+            metrics.meter_take(meter, STEP)
+            k = k + 1
+            if x.sets_off < 0.0 && core.v3_dot(mover.velocity(character.mover_of(c)), core.vec3(0.0, 0.0, 1.0)) > PACE * 0.5 { x.sets_off = (k as float) * STEP }
+        }
+        x.pace = (behaviour.object_position(o).z - from.z) / (30.0 * STEP)
+        x.stands = hips_up(r, p, w) / high
+        x.walks = x.up && x.stands > STANDS && x.pace > PACE * GOES
+        x.walk_pop = metrics.meter_worst(meter, metrics.POP)
+        x.walk_joint = metrics.meter_joint(meter, metrics.POP)
+        after = metrics.meter_worst(meter, metrics.SKATE)
+        if after > x.skate {
+            x.skate = after
+            x.skate_after = true
+        }
+    }
+    joint = "none"
+    if x.under_joint >= 0 { joint = pose.name(r, x.under_joint) }
+    println("ci: struck ${(side * 45) as float} deg to its left of ahead, moment ${moment}: fall ${x.fall}, hips down in ${x.down_s} s, up ${x.up}, walks ${x.walks} (${x.pace} m/s, off after ${x.sets_off} s, its hips at ${x.stands} of their height); under the floor ${x.under * 1000.0} mm (${joint}, ${x.under_at} s into it, getting up ${x.under_rising}; ${x.falling * 1000.0} mm until it is down); getting up ${x.past} rad/s past its take (${pose.name(r, x.past_joint)}); toe slid ${x.skate * 1000.0} mm (after ${x.skate_after}); walking on ${x.walk_pop} rad/s (${pose.name(r, x.walk_joint)})")
+    metrics.meter_free(meter)
+    pose.release(p)
+    pose.release(w)
+    character.free(c)
+    physics.free(physics.of(e))
+    figure.figures_free(e)
+    engine.free(e)
+}
+
+main() {
+    println("fall chain: walk, struck, a captured fall, a get-up and walk again (#1045)")
+    source = gltf.load(MANNEQUIN)
+    if source == null { println("FAIL cannot load mannequin"); exit(1) }
+    g_source = source as ptr
+    g = character.gaits(GAITS)
+    character.gaits_set(g, character.GAIT_STOP, STOP)
+    character.gaits_set(g, character.GAIT_START, START)
+    lib = character.get_ups()
+    ups = ["140_01", "140_02", "140_03", "140_04", "140_08", "140_09"]
+    k = 0
+    while k < 6 {
+        character.get_ups_add(lib, "CMU ${ups[k]}", "${CMU}${ups[k]}.amc.gz", "${CMU}140.asf")
+        k = k + 1
+    }
+    only = core.env_int("AE3D_CHAIN", 0 - 1)
+    n = 0
+    walks = 0
+    asked = 0
+    by = 0
+    under = 0.0
+    past = 0.0 - 1000.0
+    skate = 0.0
+    began = os.now_monotonic_ns()
+    side = 0
+    while side < SIDES {
+        moment = 0
+        while moment < MOMENTS && (only < 0 || only == side) {
+            x = calloc(1, sizeof(Chain)) as *Chain
+            run(g, lib, side, moment, x)
+            n = n + 1
+            if x.walks { walks = walks + 1 }
+            // On, back, and an eighth either side of each: within a fall's reach.
+            if side % 4 != 2 {
+                asked = asked + 1
+                front = side == 0 || side == 1 || side == 7
+                if x.fall >= 0 && (x.fall / 2 == 0) == front { by = by + 1 }
+            }
+            if x.under > under { under = x.under }
+            if x.past > past { past = x.past }
+            if x.skate > skate { skate = x.skate }
+            free(x as ptr)
+            moment = moment + 1
+        }
+        side = side + 1
+    }
+    println("ci: ${n} figures through it in ${((os.now_monotonic_ns() - began) as float) * 0.000000001} s: ${walks} walk again, ${by} of ${asked} by a captured fall their way, ${under * 1000.0} mm under the floor at most, ${past} rad/s past a get-up's own at most, a toe slid ${skate * 1000.0} mm at most")
+    check("every one struck gets up and walks again", walks == n)
+    check("struck on or back, each goes down by a captured fall that way", by == asked)
+    check("no joint is drawn 2 cm under the floor", under < UNDER_MOST)
+    check("getting up, no joint turns faster than its take's own fastest", past < EASED)
+    check("no toe slides 5 mm walking, before or after", skate < SKATE_MOST)
+    character.get_ups_free(lib)
+    character.gaits_free(g)
+    gltf.scene_free(source)
+    println("${g_checks} checks, ${g_failures} failures")
+    if g_failures > 0 { exit(1) }
+}

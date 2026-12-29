@@ -16,8 +16,9 @@
 //   - its events, each stamped with the tick it happened at: a blow
 //     (character.hit), a knockdown (character.knock: the ragdoll let go,
 //     the blow on a body), a get-up (character.get_up),
-//     an act (character.act) and a death (character.die). Their numbers go
-//     as 32-bit floats, and the owner takes them rounded so;
+//     an act (character.act), a death (character.die), and a slot of a
+//     usable object used and left (character.use and leave, #1009). Their
+//     numbers go as 32-bit floats, and the owner takes them rounded so;
 //   - a compact state every STATE_EVERY ticks to find drift: where its
 //     object is, its mover's velocity and facing, its graph's state and the
 //     time in it, and each planted foot's lock (the point it is held by,
@@ -69,6 +70,12 @@
 // had (extrapolated: a walk held walks on), and counted; the state finds
 // what that cost, and eases it back.
 //
+// Who gets a slot two figures want is the host's to say, as it is an
+// authoritative server's: its own figure takes one at once if it is free, a
+// client's is asked for (use) and used once the host has granted it, a trip
+// there and back later, or refused (use_refused). Every side holds the same
+// objects in the same order (usables), so a slot's number names it on all.
+//
 // A tick on each side: the owner asks (move, look, aim, the events), its
 // engine steps, then `sent` closes the tick and streams it. A peer: while
 // `due`, `play` hands the next tick's inputs and events to its characters
@@ -99,11 +106,13 @@ import ae3d.mover
 import ae3d.ikrig
 import ae3d.physanim
 import ae3d.character
+import ae3d.usable
 
 exports (
     NetAnim, NetFigure,
     netanim_new, netanim_free, add, add_owned, figure_count, figure_at, character_of, is_local, owner_of,
     move, look, look_ahead, look_free, aim, aim_off, keep_place, hit, knock, get_up, act, die, knocked, down,
+    usables, use, leave, using, use_waiting, use_refused,
     sent, flush, due, play, played, tick, playing, playing_of, started,
     set_buffer, set_carry, set_send_every, set_state_every, set_ragdoll_every, set_blind,
     blocks_sent, blocks_received, blocks_relayed, snapshots_sent, snapshots_taken, body_sets_put, body_sets_laid, ticks_missed, events_late, corrections, correction_left,
@@ -180,6 +189,9 @@ const EV_KNOCK = 2                   // [u8 body][f32 impulse x y z]
 const EV_GET_UP = 3                  // [f32 blend]
 const EV_ACT = 4                     // [varint state][f32 blend]
 const EV_DIE = 5                     // [f32 impulse x y z][f32 at x y z][f32 fall]
+const EV_USE = 6                     // [varint slot][f32 1 run to it, 0 walked]
+const EV_LEAVE = 7                   // nothing
+const SLOTS_MADE = 64                // slots a figure's takes are made for that a snapshot names at most
 
 // A block's flags, a figure each.
 const HAS_STATE = 1
@@ -188,13 +200,15 @@ const HAS_RAGDOLL = 2
 // A state: x y z (tenths of a millimetre), velocity x z (millimetres a
 // second), facing (radians in 65536ths of a turn), the graph's state, its
 // time (milliseconds); then each foot's lock: held (1 heel, 2 toe's tip,
-// 0 not held), x z (tenths of a millimetre), heading.
-const STATE = 16
+// 0 not held), x z (tenths of a millimetre), heading; and what it is doing
+// with a slot (character.use_phase).
+const STATE = 17
 const S_LOCKS = 8
+const S_USE = 16
 const PLACE_STEPS = 10000.0
 const TURN_STEPS = 65536.0
 const TIME_STEPS = 1000.0
-const HIST = 8                       // floats a tick of a peer's history: x y z, facing, state, time, and 2 spare
+const HIST = 9                       // floats a tick of a peer's history: a state's first 8, then its use
 const RAG_MOST = 32                  // bodies a ragdoll at most
 const ORDER_KEYS = 64                // order keys a figure's bodies take (key_bodies): RAG_MOST and room
 const RAG_FLOATS = 2 + RAG_MOST * 13 // a ragdoll kept: tick, count, then each body's x y z qx qy qz qw, its velocity and spin
@@ -293,12 +307,30 @@ struct NetFigure {
     lock_on: float[]                 // float[2]: 1 while it is
     lock_corrections: int
     worst_lock: float                // the most a planted foot's lock was found off the owner's, metres
+    // Using slots (#1009).
+    made: ptr                        // int[SLOTS_MADE]: the slots it has used, in order: the takes its graph has states of
+    made_count: int
+    use_ask: int                     // a slot to ask the host for as this tick closes, plus 1; 0 none
+    use_wait: int                    // and the one asked for, not yet answered, plus 1; 0 none
+    use_run: bool                    // to be run to
+    use_drop: bool                   // the host to be told a grant is not used
+    use_refused: bool                // the last one asked for was refused
+}
+
+// A slot the host has granted a client's figure: held for it until its use
+// has been seen to end.
+struct Grant {
+    slot: int
+    figure: int
+    seen: bool                       // it has been seen using it
 }
 
 struct NetAnim {
     session: *Net
     figures: ptr                     // list of *NetFigure
     sources: ptr                     // list of *Source: the owners a peer plays
+    usables: ptr                     // *Usables its figures use the slots of, or null
+    grants: ptr                      // list of *Grant: the host's
     clients: ptr                     // int[CLIENTS_MOST]: the client ids the host relays to
     client_count: int
     building: int                    // the owner's tick being built
@@ -345,7 +377,7 @@ struct Reader {
 // --- making ------------------------------------------------------------------------------------
 
 // Figures over `session`, every side alike; registers the "anim.stream",
-// "anim.snap" and "anim.want" events, so every side makes it at the same
+// "anim.snap", "anim.want", "anim.use" and "anim.used" events, so every side makes it at the same
 // point among their registrations. On the host, before any client joins.
 netanim_new(session: *Net) -> *NetAnim {
     if session == null { return null }
@@ -353,6 +385,7 @@ netanim_new(session: *Net) -> *NetAnim {
     na.session = session
     na.figures = list.new()
     na.sources = list.new()
+    na.grants = list.new()
     na.clients = calloc(CLIENTS_MOST, 8)
     na.buffer = BUFFER
     na.carry = CARRY
@@ -367,6 +400,8 @@ netanim_new(session: *Net) -> *NetAnim {
     net.on_event(session, "anim.stream", on_stream, na as ptr)
     net.on_event(session, "anim.snap", on_snap, na as ptr)
     net.on_event(session, "anim.want", on_want, na as ptr)
+    net.on_event(session, "anim.use", on_use_asked, na as ptr)
+    net.on_event(session, "anim.used", on_use_told, na as ptr)
     net.on_join(session, on_joined, na as ptr)
     net.on_leave(session, on_left, na as ptr)
     return na
@@ -393,6 +428,7 @@ netanim_free(na: *NetAnim) {
         free(f.rag_off)
         free(f.lock_left)
         free(f.lock_on)
+        free(f.made)
         heap.free(f)
         i = i + 1
     }
@@ -404,6 +440,12 @@ netanim_free(na: *NetAnim) {
         heap.free(s)
         i = i + 1
     }
+    i = 0
+    while i < list.size(na.grants) {
+        heap.free(list.get_raw(na.grants, i) as *Grant)
+        i = i + 1
+    }
+    list.free(na.grants)
     list.free(na.figures)
     list.free(na.sources)
     free(na.clients)
@@ -454,6 +496,7 @@ figure_new(na: *NetAnim, e: *Engine, c: *Character, owner: int, local: bool) -> 
     f.rag_off = (calloc(RAG_MOST * 7, 8) as float[])[0..RAG_MOST * 7]
     f.lock_left = (calloc(6, 8) as float[])[0..6]
     f.lock_on = (calloc(2, 8) as float[])[0..2]
+    f.made = calloc(SLOTS_MADE, 8)
     k = 0
     while k < STATES {
         (f.states as float[])[0..STATES * (STATE + 1)][k * (STATE + 1)] = 0.0 - 1.0
@@ -939,6 +982,201 @@ die(f: *NetFigure, impulse: Vec3, at: Vec3, fall: float) -> bool {
     return take_event(f, ev)
 }
 
+// --- using slots (#1009) ------------------------------------------------------------------------------
+
+// The usable objects its figures use the slots of: on every side the same
+// objects, added in the same order and standing in the same places, so a
+// slot's number names it everywhere. Set before a figure uses one.
+usables(na: *NetAnim, u: *Usables) { if na != null { na.usables = u as ptr } }
+
+// Slot `slot` used (character.use, running to it when `run`). The host's own
+// figure takes it at once; false if another has it or its takes cannot be
+// read. A client's is asked of the host as this tick closes: true once
+// asked, and it goes when the host has granted it (use_waiting until then,
+// use_refused if it was not).
+use(f: *NetFigure, slot: int, run: bool = false) -> bool {
+    if f == null || !f.local || !can_use(f) || f.use_wait > 0 || f.use_ask > 0 { return false }
+    na = f.owner as *NetAnim
+    if slot < 0 || slot >= usable.slots(na.usables as *Usables) { return false }
+    f.use_refused = false
+    if net.hosting(na.session) {
+        if !slot_free(na, slot, f) { return false }
+        return use_now(f, slot, run)
+    }
+    f.use_ask = slot + 1
+    f.use_run = run
+    return true
+}
+
+// The slot it uses left (character.leave), or one asked for not wanted
+// any more.
+leave(f: *NetFigure) -> bool {
+    if f == null || !f.local { return false }
+    if f.use_wait > 0 || f.use_ask > 0 {
+        // Granted all the same, the host is told it is not used (on_use_told).
+        f.use_wait = 0
+        f.use_ask = 0
+        return true
+    }
+    if !character.using(f.character as *Character) { return false }
+    return take_event(f, new_event(f, EV_LEAVE, (f.owner as *NetAnim).building))
+}
+
+// Whether it uses a slot, on any side; whether one asked for has not been
+// answered yet; whether the last one asked for was refused.
+using(f: *NetFigure) -> bool { return f != null && character.using(f.character as *Character) }
+use_waiting(f: *NetFigure) -> bool { return f != null && (f.use_wait > 0 || f.use_ask > 0) }
+use_refused(f: *NetFigure) -> bool { return f != null && f.use_refused }
+
+// Whether it could begin a use now.
+can_use(f: *NetFigure) -> bool {
+    c = f.character as *Character
+    return (f.owner as *NetAnim).usables != null && !character.using(c) && !character.acting(c) && !lying(f) && !character.dead(c)
+}
+
+use_now(f: *NetFigure, slot: int, run: bool) -> bool {
+    ev = new_event(f, EV_USE, (f.owner as *NetAnim).building)
+    ev.state = slot
+    if run { ev.value = 1.0 }
+    return take_event(f, ev)
+}
+
+// A use begun on any side, its slot taken from whoever holds it here: the
+// host has said whose it is, and a peer may not yet have played the one
+// before out of it. Its takes' states are the next its graph has, on every
+// side alike; the slot is kept for a snapshot to have them made in that
+// order (put_snap).
+use_begin(f: *NetFigure, slot: int, run: bool) -> bool {
+    na = f.owner as *NetAnim
+    c = f.character as *Character
+    if na.usables == null || character.using(c) { return false }
+    u = na.usables as *Usables
+    use_made(f, slot)
+    if !usable.seize(u, slot, c as ptr) { return false }
+    if character.use(c, u, slot, run) { return true }
+    usable.release(u, slot, c as ptr)
+    return false
+}
+
+use_made(f: *NetFigure, slot: int) {
+    made = (f.made as int[])[0..SLOTS_MADE]
+    k = 0
+    while k < f.made_count {
+        if made[k] == slot { return }
+        k = k + 1
+    }
+    if f.made_count >= SLOTS_MADE { return }
+    made[f.made_count] = slot
+    f.made_count = f.made_count + 1
+}
+
+// The host's: whether figure `f` may have slot `slot`: held by no other
+// here, nor granted to another whose use it has not seen yet.
+slot_free(na: *NetAnim, slot: int, f: *NetFigure) -> bool {
+    u = na.usables as *Usables
+    if u == null || slot < 0 || slot >= usable.slots(u) { return false }
+    held = usable.claimant(u, slot)
+    if held != null && held != f.character { return false }
+    k = 0
+    while k < list.size(na.grants) {
+        g = list.get_raw(na.grants, k) as *Grant
+        if g.slot == slot && g.figure != f.index { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// Figure `index`'s grants taken back.
+grant_drop(na: *NetAnim, index: int) {
+    k = 0
+    while k < list.size(na.grants) {
+        g = list.get_raw(na.grants, k) as *Grant
+        if g.figure == index {
+            heap.free(g)
+            list.remove(na.grants, k)
+        } else {
+            k = k + 1
+        }
+    }
+}
+
+// The grants whose use has been seen and is over, free again.
+grants_step(na: *NetAnim) {
+    k = 0
+    while k < list.size(na.grants) {
+        g = list.get_raw(na.grants, k) as *Grant
+        f = list.get_raw(na.figures, g.figure) as *NetFigure
+        on = character.use_slot(f.character as *Character) == g.slot
+        if on { g.seen = true }
+        if !on && g.seen {
+            heap.free(g)
+            list.remove(na.grants, k)
+        } else {
+            k = k + 1
+        }
+    }
+}
+
+// A client's figure's slot, asked of the host: [figure][slot][1 asked, 0 a
+// grant let go][1 run]. Answered with [figure][slot][1 granted][1 run].
+on_use_asked(context: ptr, call: *NetCall) {
+    na = context as *NetAnim
+    index = call.a as int
+    if !net.hosting(na.session) || index < 0 || index >= list.size(na.figures) { return }
+    f = list.get_raw(na.figures, index) as *NetFigure
+    if f.owner_id != call.sender { return }
+    if call.c < 0.5 {
+        grant_drop(na, index)
+        return
+    }
+    slot = call.b as int
+    granted = 0.0
+    if slot_free(na, slot, f) {
+        grant_drop(na, index)
+        g = heap.new(Grant)
+        g.slot = slot
+        g.figure = index
+        list.add_raw(na.grants, g as ptr)
+        granted = 1.0
+    }
+    _told = net.send_event(na.session, "anim.used", call.sender, call.now, call.a, call.b, granted, call.d)
+}
+
+on_use_told(context: ptr, call: *NetCall) {
+    na = context as *NetAnim
+    index = call.a as int
+    if index < 0 || index >= list.size(na.figures) { return }
+    f = list.get_raw(na.figures, index) as *NetFigure
+    if !f.local { return }
+    slot = call.b as int
+    waited = f.use_wait == slot + 1
+    if waited { f.use_wait = 0 }
+    if call.c < 0.5 {
+        if waited { f.use_refused = true }
+        return
+    }
+    // Granted: used now, stamped with the tick being built. One no longer
+    // wanted (leave), or that cannot be begun any more, is given back.
+    if waited && can_use(f) && use_now(f, slot, call.d > 0.5) { return }
+    if waited { f.use_refused = true }
+    f.use_drop = true
+}
+
+// A client's figure's asks sent, as its tick closes.
+use_asks(na: *NetAnim, f: *NetFigure, now: float) {
+    if f.use_drop {
+        if net.send_event(na.session, "anim.use", net.HOST, now, f.index as float) { f.use_drop = false }
+    }
+    if f.use_ask > 0 {
+        run = 0.0
+        if f.use_run { run = 1.0 }
+        if net.send_event(na.session, "anim.use", net.HOST, now, f.index as float, (f.use_ask - 1) as float, 1.0, run) {
+            f.use_wait = f.use_ask
+            f.use_ask = 0
+        }
+    }
+}
+
 // Whether it lies knocked down, and whether its body has come to rest.
 knocked(f: *NetFigure) -> bool { return f != null && lying(f) }
 down(f: *NetFigure) -> bool { return f != null && character.down(f.character as *Character) }
@@ -955,7 +1193,23 @@ new_event(f: *NetFigure, kind: int, at: int) -> *AnimEvent {
 
 take_event(f: *NetFigure, ev: *AnimEvent) -> bool {
     ev.done = true
-    return apply_event(f, ev)
+    taken = apply_event(f, ev)
+    ask_as_it_is(f)
+    return taken
+}
+
+// The owner's input for the tick being built, the way its character is
+// asked to go as it is now: a character that is its own again is asked
+// nothing (character.resume, a get-up). Sent on as it was last asked, a
+// peer's figure up again was turned the way its owner's had been asked
+// before it fell, or walked off (#1003).
+ask_as_it_is(f: *NetFigure) {
+    v, w = character.asks(f.character as *Character)
+    i = (f.asking as int[])[0..INPUT]
+    i[I_VX] = steps(v.x, VELOCITY_STEPS)
+    i[I_VZ] = steps(v.z, VELOCITY_STEPS)
+    i[I_FX] = steps(w.x, FACING_STEPS)
+    i[I_FZ] = steps(w.z, FACING_STEPS)
 }
 
 // An event applied on any side, and the ragdoll a first blow puts on the
@@ -1035,6 +1289,12 @@ apply_event_now(f: *NetFigure, ev: *AnimEvent) -> bool {
         if lying(f) { return false }
         return character.die(c, ev.b, ev.a, ev.value)
     }
+    if ev.kind == EV_USE { return use_begin(f, ev.state, ev.value > 0.5) }
+    if ev.kind == EV_LEAVE {
+        if !character.using(c) { return false }
+        character.leave(c)
+        return true
+    }
     return false
 }
 
@@ -1055,11 +1315,15 @@ sent(na: *NetAnim, now: float) {
                 (f.ring as int[])[0..RING * INPUT][slot * INPUT + k] = (f.asking as int[])[0..INPUT][k]
                 k = k + 1
             }
+            // From the next tick on, as this one's step left it.
+            ask_as_it_is(f)
             (f.have as int[])[0..RING][slot] = t + 1
             forget_events(f, t)
+            use_asks(na, f, now)
         }
         i = i + 1
     }
+    grants_step(na)
     if (t + 1) % na.send_every == 0 {
         stream(na, t, now)
         na.streamed = t
@@ -1238,7 +1502,7 @@ put_event(w: *Writer, ev: *AnimEvent) {
         put_f32(w, ev.a.y)
         put_f32(w, ev.a.z)
         put_f32(w, ev.value)
-    } else {
+    } else if ev.kind != EV_LEAVE {
         put_varint(w, ev.state as long)
         put_f32(w, ev.value)
     }
@@ -1283,7 +1547,7 @@ same_input(f: *NetFigure, a: int, b: int) -> bool {
 }
 
 // The figure's state now: STATE numbers.
-state_now(f: *NetFigure, out: float[]) -> void requires out.len >= 8 {
+state_now(f: *NetFigure, out: float[]) -> void requires out.len >= STATE {
     c = f.character as *Character
     o = character.object_of(c)
     m = character.mover_of(c)
@@ -1310,6 +1574,7 @@ state_now(f: *NetFigure, out: float[]) -> void requires out.len >= 8 {
         out[b + 3] = yaw
         side = side + 1
     }
+    out[S_USE] = character.use_phase(c) as float
 }
 
 wrap_turn(x: float) -> float {
@@ -1324,7 +1589,7 @@ put_turn(w: *Writer, x: float) { put_u16(w, (steps(wrap_turn(x) / (2.0 * PI), TU
 get_turn(r: *Reader) -> float { return wrap_turn((get_u16(r) as float) / TURN_STEPS * 2.0 * PI) }
 
 put_state(w: *Writer, f: *NetFigure) {
-    s = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    s = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     state_now(f, s)
     put_signed(w, steps(s[0], PLACE_STEPS))
     put_signed(w, steps(s[1], PLACE_STEPS))
@@ -1334,11 +1599,12 @@ put_state(w: *Writer, f: *NetFigure) {
     put_turn(w, s[5])
     put_varint(w, (s[6] as int) as long)
     put_varint(w, (steps(s[7], TIME_STEPS)) as long)
-    // The locks: [u8 left's hold + 4 right's], each held one's x z, heading.
+    // The locks: [u8 left's hold + 4 right's + 16 the use's phase], each
+    // held one's x z, heading.
     held = 0
     if s[S_LOCKS] > 0.5 { held = held + (s[S_LOCKS] as int) }
     if s[S_LOCKS + 4] > 0.5 { held = held + 4 * (s[S_LOCKS + 4] as int) }
-    put_u8(w, held)
+    put_u8(w, held + 16 * (s[S_USE] as int))
     side = 0
     while side < 2 {
         b = S_LOCKS + side * 4
@@ -1443,6 +1709,12 @@ on_left(context: ptr, client: int, _now: float) {
             i = i + 1
         }
     }
+    // What was granted its figures, free again.
+    i = 0
+    while i < list.size(na.figures) {
+        if (list.get_raw(na.figures, i) as *NetFigure).owner_id == client { grant_drop(na, i) }
+        i = i + 1
+    }
 }
 
 // A snapshot of owner `b`'s figures asked for side `a` (a client's id, the
@@ -1518,6 +1790,14 @@ put_snap(na: *NetAnim, w: *Writer, f: *NetFigure) {
         k = k + 1
     }
     put_varint(w, first as long)
+    // The slots whose takes its graph has states of, in the order they were
+    // made: a figure that joins makes them before it is laid.
+    put_u8(w, f.made_count)
+    k = 0
+    while k < f.made_count {
+        put_varint(w, ((f.made as int[])[0..SLOTS_MADE][k]) as long)
+        k = k + 1
+    }
     // The figure whole, as 64-bit floats: [u32 count] and the floats.
     out = (calloc(figure_state_size(f), 8) as float[])[0..figure_state_size(f)]
     n = figure_state_write(f, out)
@@ -1757,6 +2037,7 @@ take_snap(r: *Reader, f: *NetFigure, blend: float) {
     }
     flags = get_u8(r)
     first = (get_varint(r)) as int
+    take_made(r, f)
     lo = get_u16(r)
     n = lo + get_u16(r) * 65536
     if !r.ok || n < 0 || r.at + n * 8 > r.length { return }
@@ -1812,6 +2093,25 @@ take_snap(r: *Reader, f: *NetFigure, blend: float) {
         } else {
             k = k + 1
         }
+    }
+}
+
+// The slots a snapshot names: each one's takes made states of, those not
+// yet made, in the owner's order, and the usables its use is read by
+// (character.use_on).
+take_made(r: *Reader, f: *NetFigure) {
+    na = f.owner as *NetAnim
+    c = f.character as *Character
+    count = get_u8(r)
+    if na.usables != null { character.use_on(c, na.usables as *Usables) }
+    k = 0
+    while k < count && r.ok {
+        slot = (get_varint(r)) as int
+        if r.ok && na.usables != null {
+            use_made(f, slot)
+            _made = character.use_prepare(c, na.usables as *Usables, slot)
+        }
+        k = k + 1
     }
 }
 
@@ -2008,7 +2308,7 @@ take_figure(na: *NetAnim, r: *Reader, f: *NetFigure, s: *Source, t: int) {
             ev.b = get_vec3(r)
             ev.a = get_vec3(r)
             ev.value = get_f32(r)
-        } else {
+        } else if kind != EV_LEAVE {
             ev.state = (get_varint(r)) as int
             ev.value = get_f32(r)
         }
@@ -2054,7 +2354,8 @@ take_state(r: *Reader, f: *NetFigure, t: int) {
     turn = get_turn(r)
     state = (get_varint(r)) as int
     time = ((get_varint(r)) as float) / TIME_STEPS
-    held = get_u8(r)
+    holds = get_u8(r)
+    held = holds % 16
     locks = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     side = 0
     while side < 2 {
@@ -2086,6 +2387,7 @@ take_state(r: *Reader, f: *NetFigure, t: int) {
         s[at + 1 + S_LOCKS + k] = locks[k]
         k = k + 1
     }
+    s[at + 1 + S_USE] = (holds / 16) as float
 }
 
 take_ragdoll(r: *Reader, f: *NetFigure, t: int) {
@@ -2239,6 +2541,8 @@ play_figure(na: *NetAnim, f: *NetFigure, t: int) {
             if ev.tick < t { f.late = f.late + 1 }
             ev.done = true
             _taken = apply_event(f, ev)
+            // What the owner asked of it after the event (ask_as_it_is).
+            take_move(f, last)
             more = true
         }
     }
@@ -2345,15 +2649,16 @@ played(na: *NetAnim) {
         if !f.local && f.source != null && (f.source as *Source).started {
             t = (f.source as *Source).playing
             if t >= 0 {
-                s = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                s = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
                 state_now(f, s)
                 h = (f.history as float[])[0..RING * HIST]
                 at = (t % RING) * HIST
                 k = 0
-                while k < HIST {
+                while k < HIST - 1 {
                     h[at + k] = s[k]
                     k = k + 1
                 }
+                h[at + HIST - 1] = s[S_USE]
                 hold_state(f, t, s)
                 hold_ragdoll(f, t)
                 forget_events(f, t)
@@ -2361,6 +2666,7 @@ played(na: *NetAnim) {
         }
         i = i + 1
     }
+    grants_step(na)
 }
 
 // The owner's states for ticks played, against this side's history; `now`
@@ -2383,7 +2689,9 @@ hold_state(f: *NetFigure, t: int, now: float[]) {
             if place > f.worst_place { f.worst_place = place }
             if turn > f.worst_facing { f.worst_facing = turn }
             other = (s_row[7] as int) != (h_row[6] as int)
-            if other { f.parted = f.parted + 1 }
+            // In another phase of a use (#1009): put back whole, below.
+            used = s[at + 1 + S_USE] != h[ha + HIST - 1]
+            if other || used { f.parted = f.parted + 1 }
             late = core.abs_of(s_row[8] - h_row[7])
             // Parted, and its own (not down, nor playing an act): put back
             // on the owner's. Its place and facing eased in from the next
@@ -2392,7 +2700,7 @@ hold_state(f: *NetFigure, t: int, now: float[]) {
             // inertialized from what it draws.
             c = f.character as *Character
             own = !lying(f) && !character.acting(c) && !character.paused(c)
-            if st == t && (place > CORRECT_ABOVE || turn > CORRECT_TURN || other || late > CORRECT_TIME) && own {
+            if st == t && (place > CORRECT_ABOVE || turn > CORRECT_TURN || other || used || late > CORRECT_TIME) && own {
                 f.left = off
                 f.left_turn = wrap_turn(s_row[6] - h_row[5])
                 m = character.mover_of(c)
