@@ -1,0 +1,316 @@
+// A noisy signal gathered over the frames and over its neighbours
+// (ae3d.shaders.signal, #2028), run on the CPU by ae3d.gpu over drawings whose
+// answer is known: every pixel of a surface says 1 so many times in ten and 0
+// the others, as one ray a pixel does, and what is wanted is that share.
+//
+//   - the range a mean lies in is Wilson's, and is not nothing for all noughts;
+//   - one frame alone is a picture already: what is left of the noise is under
+//     the third that nine places averaged once would leave;
+//   - frame after frame there is less of it, and the share stays what it is;
+//   - two surfaces beside one another keep each its own share up to the edge;
+//   - what a passing thing uncovers has none of the thing's, and the thing
+//     itself, found by its motion, keeps its history;
+//   - so does what goes with the camera;
+//   - a shadow gone is gone in three frames, not in the thirty its history is;
+//   - what is told to be against the surface is not spread.
+
+import std.heap
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.shaders.signal
+import ae3d.shaders.upscaletime
+import ae3d.shaderlib (vec2, vec4, mat4, mat4_rows, image_new, image_set, image_channel, image_free, texture_of, ShaderImage, sqrt)
+
+extern exit(code: int)
+
+const W = 40
+const H = 28
+// The camera's nearest: depth is NEAR / z, farthest at 0.
+const NEAR = 0.1
+// The radius one frame is averaged over, pixels, and no end to it in metres.
+const WIDEST = 6.0
+const SPAN = 1000.0
+
+const STILL = 0
+const BESIDE = 1        // a thing near on the left, the ground far behind it
+const PASSING = 2       // a block goes by, 3 pixels a frame
+const FOLLOWED = 3      // the camera goes forward, and all it sees with it
+const GONE = 4          // dark until the last three frames
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+// The same numbers every run.
+var g_seed: long = 88172645463325252
+
+fn random() -> float {
+    g_seed = (g_seed * 6364136223846793005 + 1442695040888963407)
+    n = (g_seed >> 33) & 1073741823
+    return (n as float) / 1073741824.0
+}
+
+// How often a pixel says 1, how far off it is, and where it was a frame ago.
+struct Sight {
+    share: float
+    z: float
+    was_x: float
+}
+
+// The block's near side at frame `t`.
+fn left_of(t: int) -> int { return 3 * t - 60 }
+
+sight(kind: int, x: int, t: int, until: int) -> Sight {
+    s = Sight { share: 0.3, z: 20.0, was_x: x * 1.0 }
+    if kind == BESIDE {
+        s.share = 0.1
+        if x < 20 {
+            s.share = 0.9
+            s.z = 5.0
+        }
+    }
+    if kind == PASSING {
+        s.share = 0.1
+        if x >= left_of(t) && x < left_of(t) + 12 {
+            s.share = 0.8
+            s.z = 5.0
+            s.was_x = x - 3.0
+        }
+    }
+    if kind == GONE {
+        s.share = 0.1
+        if t <= until - 3 { s.share = 0.9 }
+    }
+    return s
+}
+
+// The shader `s` over the whole of `out`, `w` by `h`.
+pass_over(s: *GpuShader, out: *ShaderImage, w: int, h: int) {
+    cx = gpu.cpu_new(s)
+    gpu.cpu_set_viewport(cx, w, h)
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            uv = gpu.v2((x + 0.5) / w, (y + 0.5) / h)
+            got = gpu.cpu_run(cx, uv)
+            heap.free(uv)
+            if got != null {
+                image_set(out, x, y, gpu.val_x(got), gpu.val_y(got), gpu.val_z(got), gpu.val_w(got))
+                heap.free(got)
+            } else {
+                check("cpu_run runs (${gpu.last_error()})", false)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    gpu.cpu_free(cx)
+    gpu.shader_free(s)
+}
+
+struct Settled {
+    gathered: *ShaderImage
+    spread: *ShaderImage
+}
+
+// The drawing over `frames` frames, the last of them `last`: what was gathered
+// and what was made of it.
+over_time(kind: int, last: int, frames: int, told: bool) -> Settled {
+    depth = image_new(W, H)
+    raw = image_new(W, H)
+    moved = image_new(W, H)
+    kept = image_new(W / 2, H / 2)
+    past = image_new(W, H)
+    next = image_new(W, H)
+    between = image_new(W, H)
+    done = image_new(W, H)
+    // A camera of 90 degrees a side at the origin, down -z.
+    see = mat4_rows(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, NEAR), vec4(0.0, 0.0, 0.0 - 1.0, 0.0))
+    back = mat4_rows(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0 - 1.0), vec4(0.0, 0.0, 1.0 / NEAR, 0.0))
+    forward = 0.0
+    if kind == FOLLOWED { forward = 1.3 }
+    before = mat4_rows(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+                       vec4(0.0, 0.0, forward / NEAR, 1.0))
+    size = vec2(W * 1.0, H * 1.0)
+    f = 0
+    while f < frames {
+        t = last - frames + 1 + f
+        // Last frame's motion, put aside before this frame's is drawn.
+        pass_over(signal.motion_kept(texture_of(moved)), kept, W / 2, H / 2)
+        y = 0
+        while y < H {
+            x = 0
+            while x < W {
+                s = sight(kind, x, t, last)
+                hit = 0.0
+                if random() < s.share { hit = 1.0 }
+                near = 0.0
+                if told { near = hit }
+                image_set(raw, x, y, hit, near, 0.0, upscaletime.keep_state(s.z, 0.0, 0.0))
+                image_set(depth, x, y, NEAR / s.z, 0.0, 0.0, 1.0)
+                image_set(moved, x, y, (x - s.was_x) / W, 0.0, 0.0, 1.0)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        fresh = 0.0
+        if f == 0 { fresh = 1.0 }
+        pass_over(signal.gather(texture_of(raw), texture_of(past), texture_of(kept), texture_of(depth), size, fresh, upscaletime.MOST,
+                                vec2(1.0 / NEAR, 0.0), before), next, W, H)
+        swap = past
+        past = next
+        next = swap
+        f = f + 1
+    }
+    as_told = 0.0
+    if told { as_told = 1.0 }
+    pass_over(signal.spread(texture_of(past), texture_of(depth), back, see, size, WIDEST, SPAN, as_told, 0.0), between, W, H)
+    pass_over(signal.spread(texture_of(between), texture_of(depth), back, see, size, WIDEST * 0.5, SPAN, as_told, 0.19098300562), done, W, H)
+    image_free(depth)
+    image_free(raw)
+    image_free(moved)
+    image_free(kept)
+    image_free(next)
+    image_free(between)
+    return Settled { gathered: past, spread: done }
+}
+
+free_settled(s: Settled) {
+    image_free(s.gathered)
+    image_free(s.spread)
+}
+
+// The mean of an image's red over columns `from` to `to`, and how far its
+// pixels are from `share` on the whole (root mean square).
+over(img: *ShaderImage, from: int, to: int, share: float) -> (float, float) {
+    sum = 0.0
+    off = 0.0
+    n = 0
+    y = 0
+    while y < H {
+        x = from
+        while x < to {
+            v = image_channel(img, x, y, 0)
+            sum = sum + v
+            off = off + (v - share) * (v - share)
+            n = n + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return sum / n, sqrt(off / n)
+}
+
+// How many frames the history holds over columns `from` to `to`, on the whole.
+held(s: Settled, from: int, to: int) -> float {
+    sum = 0.0
+    n = 0
+    y = 0
+    while y < H {
+        x = from
+        while x < to {
+            state = upscaletime.read_state(image_channel(s.gathered, x, y, 3))
+            sum = sum + state.y
+            n = n + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return sum / n
+}
+
+main() {
+    println("ae3d.shaders.signal on the CPU")
+
+    // Wilson's interval for 0 of 25 at 1.96: 0 to 0.1332; for 5 of 25, 0.0886
+    // to 0.3913.
+    none_of = signal.likely(0.0, 0.0, 25.0)
+    five_of = signal.likely(0.2, 0.16, 25.0)
+    check("nothing of twenty five leaves up to 0.133 (${none_of.x + none_of.y})",
+          absf(none_of.x - none_of.y) < 0.0001 && absf(none_of.x + none_of.y - 0.1332) < 0.0002)
+    check("five of them 0.089 to 0.391 (${five_of.x - five_of.y} to ${five_of.x + five_of.y})",
+          absf(five_of.x - five_of.y - 0.0886) < 0.0002 && absf(five_of.x + five_of.y - 0.3913) < 0.0002)
+
+    // The noise of one frame: the root of 0.3 times 0.7.
+    noise = sqrt(0.3 * 0.7)
+    one = over_time(STILL, 0, 1, false)
+    mean, off = over(one.spread, 0, W, 0.3)
+    println("       a share of 0.3 from one frame: ${mean} on the whole, ${off} off a pixel, where the frame is ${noise}")
+    check("one frame alone is a picture already (${off} under ${noise / 3.0})", off < noise / 3.0)
+    check("and says what it was told (${mean})", absf(mean - 0.3) < 0.05)
+    free_settled(one)
+
+    many = over_time(STILL, 0, 32, false)
+    mean_many, off_many = over(many.spread, 0, W, 0.3)
+    println("       from thirty two: ${mean_many} on the whole, ${off_many} off a pixel, ${held(many, 0, W)} frames held")
+    check("over the frames there is less of it than their mean leaves (${off_many} under ${noise / sqrt(31.0)})", off_many < noise / sqrt(31.0))
+    check("and the share is what it is (${mean_many})", absf(mean_many - 0.3) < 0.02)
+    free_settled(many)
+
+    // Every pixel of the column at the edge, on either side of it.
+    pair = over_time(BESIDE, 0, 1, false)
+    near_mean, _n = over(pair.spread, 19, 20, 0.9)
+    far_mean, _f = over(pair.spread, 20, 21, 0.1)
+    check("two surfaces keep each its own up to the edge, from one frame (${near_mean} of 0.9, ${far_mean} of 0.1)",
+          near_mean > 0.75 && far_mean < 0.25)
+    free_settled(pair)
+
+    // At frame 24 the block covers 12 to 24: 9 to 12 were uncovered now.
+    by = over_time(PASSING, 24, 24, false)
+    bare, _b = over(by.spread, 9, 12, 0.1)
+    older = held(by, 0, 6)
+    bare_held = held(by, 9, 12)
+    block_held = held(by, 15, 23)
+    println("       a block gone by at 3 pixels a frame: the ground it bares ${bare}, ${bare_held} frames held there, ${older} on older ground, ${block_held} on the block")
+    check("what it bares has none of it (${bare}, the ground's 0.1, the block's 0.8)", bare < 0.2)
+    check("and starts again, where older ground does not", bare_held < 2.0 && older > 4.0)
+    check("the block, found by its motion, keeps its history", block_held > 8.0)
+    free_settled(by)
+
+    with = over_time(FOLLOWED, 0, 32, false)
+    with_held = held(with, 0, W)
+    check("what goes with the camera keeps its history (${with_held} frames)", with_held > 15.0)
+    free_settled(with)
+
+    gone = over_time(GONE, 0, 32, false)
+    left_in, _g = over(gone.spread, 0, W, 0.1)
+    check("a shadow gone for three frames is gone (${left_in} left of 0.9, 0.1 to be)", left_in < 0.16)
+    free_settled(gone)
+
+    close = over_time(STILL, 0, 1, true)
+    y = 0
+    differ = 0
+    while y < H {
+        x = 0
+        while x < W {
+            // Where nothing was hit nothing is told, and its neighbours count.
+            if image_channel(close.gathered, x, y, 0) > 0.5 && absf(image_channel(close.spread, x, y, 0) - 1.0) > 0.001 { differ = differ + 1 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    check("what is told to be against the surface is not spread (${differ} pixels)", differ == 0)
+    free_settled(close)
+
+    if g_failures == 0 {
+        println("signal: all checks passed (${g_checks})")
+        return
+    }
+    println("signal: ${g_failures} of ${g_checks} FAILED")
+    exit(1)
+}
