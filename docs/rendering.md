@@ -1811,8 +1811,8 @@ the grain, and the temporal pass folds it smooth.
 `tests/test_ray_occlusion` stands a wall on a plane under a sun
 from straight above: the ground at its foot goes darker by ray, the open
 ground and the wall's top do not, and off again the screen-space pass is
-back. In the city at 720p the opaque pass goes from 1.23 to 1.81 ms
-(best of five) and the 0.11 ms screen-space pass is skipped.
+back. What the pass of its own costs is told
+[where its picture is made](#a-noisy-signal-of-the-screens-2028).
 
 A clustered fill light marked with `light_set_shadows(lamp, false)` casts
 neither a mapped nor a traced shadow. A finite ray budget ranks lamps
@@ -1899,10 +1899,11 @@ goes through it.
    there was as far off as this one. How many frames a history has
    is kept in it, 31 at the most, and a frame weighs one over that.
 2. **Held to what is so.** The five by five pixels round one, those of its
-   surface, are twenty five throws of this frame's. A history that lies outside
-   the range they leave for their mean (Wilson's interval, 19 times in 20),
-   widened by what a history of so few frames is itself unsure of, is brought to
-   its edge and counts for less by how far out it was, so a shadow
+   surface, are twenty five throws of this frame's. Where what the history says
+   of the same five by five lies outside the range they leave for their mean
+   (Wilson's interval, 19 times in 20), widened by what a history of so few
+   frames is itself unsure of, it is moved to that range, gives way to this
+   frame's mean and counts for less by how far out it was, so a shadow
    that has gone is gone in a few frames and not in thirty.
 3. **Spread over the surface**, twice, the second time half as wide: eight
    places on a disc on the surface round the pixel, each counted by how many
@@ -1919,7 +1920,25 @@ Ray Tracing Gems II, 2021). `tests/test_gpu_signal` runs it on the CPU over
 surfaces whose answer is known. Three stages of a frame's cost are its own
 (`AE3D_PERF=1`): the rays, the history and the filter.
 
-FILL_SIGNAL
+![The side of a body passing at 18 m/s: rays in the scene's shader, the settled signal, and the same body standing there](images/occlusion-moving.png)
+
+`tests/test_ray_occlusion_moving` drives a body of a car's size past at 0.3 m a
+frame, 1920x1080 with no antialiasing, and compares one frame with the mean of
+64 of it standing there, in steps of 255. On its side a pixel is off by 1.2
+where the scene's shader left 12.0. The ground within half a metre behind it is
+off by 7.2 a pixel, where it was 9.6, but all to the dark side: a soft trail that
+is not solved (#2092).
+
+| 1920x1080, RTX 4070 Ti, GPU ms | That scene | `examples/atrium` |
+|---|---|---|
+| `occlusion_rays` | 0.065 | 0.09 |
+| `signal_history` | 0.205 | 0.33 |
+| `signal_filter` | 0.220 | 0.41 |
+
+The atrium's whole scene goes from 2.12 to 3.15 ms with them.
+
+The images take 71 MB at that size, and are made only when a signal is asked
+for.
 
 ### DLSS
 
