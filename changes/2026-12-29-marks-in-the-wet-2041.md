@@ -6,7 +6,7 @@
   half as dark and the smoke half as thick; under a full film there is
   neither. Every car that slid on a flooded road left dry black rubber and
   smoke behind it.
-- **A mark too faint to be seen takes no segment** from the ring
+- **On a road so wet that no mark on it could be seen** none is laid
   (`car.MARK_SEEN`, one step of an 8-bit picture over asphalt), and
   `car.mark_on` says no.
 - **Marks laid dry and rained on** take the road's film like any other
