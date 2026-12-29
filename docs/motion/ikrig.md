@@ -121,6 +121,25 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 
 - **Hands** (`hands_new`, `hands_set`, `hands_set_on`): hands on grips in the world, or held on a joint (`hands_set_on`: a rifle on the aimed chest), the fingers wrapped round a handle (`hands_wrap`), an index on a trigger (`hands_trigger`). A load in the hands (`hands_load`) leans the trunk away from it and slows the character ([character.md](character.md)). A held hand's wrist can be kept straight (`hands_wrist_neutral`), a hold fitted to the wrist's easy range and the arm's room before it is placed (`hands_hold_fit`), and an elbow swivelled out of the trunk's flesh; `ae3d.items` asks for these to hold a thing by its handles ([items.md](items.md)).
 
+## Out of the solids beside it
+
+<!-- example: examples/docs/ik.ae#beside -->
+```aether
+chest = engine.object(e, "Chest", null)                // a box 0.8 m high, its side 0.65 m ahead of the figure
+behaviour.object_set_position(chest, core.v3_add(core.vec3(0.0, 0.4, 0.0), core.v3_mul(ahead, 1.05)))
+physics.box_collider(chest, core.vec3(0.4, 0.4, 0.4), physics.material(0.8, 0.0))
+kept = beside.beside_new(r, physics.of(e))             // its flesh, off its skin
+animator.set_beside(a, kept)                           // after the body and the hands: they keep their marks
+```
+
+- **What it is for** (`ae3d.beside`, #2127): a capsule keeps a walker out of the world. Kneeling, bent or reaching where it works, a figure's trunk, head, arms and thighs leave that capsule. This reads them against the solids near, still and moving, after the body and the hands and before a warp's pins.
+- **Its flesh** is 17 capsules fitted once to its own skin: four across the trunk, one on the head, two along each upper arm, forearm and thigh. The hands, the shins and the feet are not among them.
+- **What gives.** The trunk bends and turns, the hips go over the feet, the neck turns, an arm on its mark swivels round the line from its shoulder to its wrist, a thigh round its leg's. A hand on a mark of the world stays on it and a foot where it stands, both to their turn. Of all the ways out it takes the one that moves the least mass the least, each turn weighed by the inertia it carries, so an elbow gives before the trunk and the trunk before the hips.
+- **Step to step** it starts from the last answer drawn back toward the pose asked, on the hands' spring, and goes only as far as the solids ask. A way out is kept while it serves, and gone, the figure eases back.
+- **What the game says**: `beside_ignore(b, o)` passes a thing over (a stool it sits on, a thing it holds), `beside_name(b, o)` reads only what is named, `beside_seen(b)` is an overlap query's settings (layers, still or moving), `beside_set_on(b, false)` eases it off.
+- **What the game reads**: `beside_depth` (metres still in after all it could do, 0 clear), `beside_part` and `beside_part_name`, `beside_part_depth`, `beside_point`, `beside_way`, `beside_object`. A depth left means no pose does it from there: only another place to work from does.
+- **What bears it** (the ground under a knee, a seat under its thighs) is not taken out of it and not told of; it only goes no deeper.
+
 ## What it is held to
 
 `test_anim_pipeline` (2026-11-19, `bea4c991`):
