@@ -120,7 +120,7 @@ void main() {
     float rough = surface.z;
     float z = texelFetch(found, ivec2(here), 0).w;
     float share = ae3d_shaders_glossy_share_of(ends, found, here, last, away, z, z * 0.0625);
-    float radius = min(ae3d_shaders_glossy_print_of(rough, share, focal), widest) * part / sqrt(count);
+    float radius = min(ae3d_shaders_glossy_print_of(rough, share, focal), widest) * part * max(1.0 / sqrt(count), 0.5);
     if (radius < 0.5) {
         FragColor = own;
         return;

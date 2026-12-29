@@ -1,0 +1,334 @@
+// What a mirror's ray reads of the pictures a hit wears (#2043, ae3d.vkcuts):
+// a wall seen in a mirror floor is the wall as it is seen directly, texel for
+// texel as far as a small picture goes.
+//
+//   - a wall whose light is a gradient in its emissive map, and one whose
+//     colour is, lit by the sun: the same light in the floor as on the wall;
+//   - two walls of one mesh, a picture on one and paint on the other;
+//   - tiles far smaller than a pixel are their mean, and not grains of them;
+//   - a picture of a single colour takes no room, and one that takes another's
+//     place takes its room and is seen for what it is.
+//
+// On Vulkan where the device traces rays; elsewhere the suite says so and
+// skips.
+import std.mem
+import std.os
+import ae3d.core
+import ae3d.png
+import ae3d.picture
+import ae3d.vulkan
+import ae3d.vulkan (VKRenderer)
+import ae3d.vkcuts
+import ae3d.vktexture
+
+extern exit(code: int)
+extern calloc(n: int, size: int) -> ptr
+extern free(data: ptr)
+
+const WIDTH = 480
+const HEIGHT = 270
+const SIDE = 64
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// The wall: 6 m wide and 2 m tall, 3 m before the middle, facing the eye, its
+// picture `times` over it.
+wall_mesh(times: float) -> ptr {
+    mesh = core.mesh_create()
+    n = core.vec3(0.0 - 1.0, 0.0, 0.0)
+    core.mesh_push_vertex(mesh, core.vec3(3.0, 0.0, 0.0 - 3.0), 0.0, 0.0, n)
+    core.mesh_push_vertex(mesh, core.vec3(3.0, 0.0, 3.0), times, 0.0, n)
+    core.mesh_push_vertex(mesh, core.vec3(3.0, 2.0, 3.0), times, times, n)
+    core.mesh_push_vertex(mesh, core.vec3(3.0, 2.0, 0.0 - 3.0), 0.0, times, n)
+    core.mesh_push_triangle(mesh, 0, 1, 2)
+    core.mesh_push_triangle(mesh, 0, 2, 3)
+    return mesh
+}
+
+// A picture under `name`: 0 a gradient, red across and green up over a little
+// blue; 1 four by four squares, one in two white; 2 grey all over; 3 the
+// gradient the other way across.
+paint(name: string, kind: int) {
+    texels = calloc(SIDE * SIDE, 4)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            r = 128
+            g = 128
+            b = 128
+            if kind == 0 || kind == 3 {
+                r = 40 + x * 3
+                if kind == 3 { r = 40 + (SIDE - 1 - x) * 3 }
+                g = 40 + y * 3
+                b = 60
+            }
+            if kind == 1 {
+                r = 0
+                if (x / 4 + y / 4) % 2 == 0 { r = 255 }
+                g = r
+                b = r
+            }
+            at = (y * SIDE + x) * 4
+            mem.set_byte(texels, at, r)
+            mem.set_byte(texels, at + 1, g)
+            mem.set_byte(texels, at + 2, b)
+            mem.set_byte(texels, at + 3, 255)
+        }
+    }
+    _r = picture.register_rgba(name, texels, SIDE, SIDE)
+    free(texels)
+}
+
+shot(backend: *Backend, cam: *Camera, sun: *Light, name: string) {
+    for i in 0..3 { core.backend_render(backend, cam, sun) }
+    dir = core.text(os.getenv("AE3D_PROBE_PNG"))
+    if dir != "" { _w = png.write("${dir}/${name}.png", core.backend_frame_pixels(backend), WIDTH, HEIGHT) }
+    kept = core.text(os.getenv("AE3D_PARITY_DUMP_FAILED"))
+    if kept != "" { _k = png.write("${kept}/mirror_pictures_${name}.png", core.backend_frame_pixels(backend), WIDTH, HEIGHT) }
+}
+
+// One channel's mean over 5 by 5 pixels where `p` is seen.
+seen_at(backend: *Backend, cam: *Camera, p: Vec3, channel: int) -> float {
+    px = core.backend_frame_pixels(backend)
+    at = core.camera_world_to_screen(cam, p, WIDTH, HEIGHT)
+    sum = 0
+    for k in 0..25 {
+        x = (at.x as int) + k % 5 - 2
+        y = (at.y as int) + k / 5 - 2
+        if x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT { sum = sum + mem.get_byte(px, (y * WIDTH + x) * 4 + channel) }
+    }
+    return (sum as float) / 25.0
+}
+
+struct Apart {
+    most: float
+    span: float
+}
+
+// Over `rows` by 9 points of the wall from `z0` to `z1`: the most a channel of
+// the point's image in the floor is off the point's own, of 255, and how far
+// the wall's own go from the darkest to the brightest.
+apart(backend: *Backend, cam: *Camera, z0: float, z1: float) -> Apart {
+    out = Apart { most: 0.0, span: 0.0 }
+    low = 255.0
+    high = 0.0
+    for i in 0..9 {
+        for j in 0..5 {
+            z = z0 + (z1 - z0) * ((i as float) + 0.5) / 9.0
+            y = 0.3 + 0.3 * (j as float)
+            for c in 0..3 {
+                own = seen_at(backend, cam, core.vec3(3.0, y, z), c)
+                image = seen_at(backend, cam, core.vec3(3.0, 0.0 - y, z), c)
+                if core.abs_of(own - image) > out.most { out.most = core.abs_of(own - image) }
+                if own < low { low = own }
+                if own > high { high = own }
+            }
+        }
+    }
+    out.span = high - low
+    return out
+}
+
+finish() {
+    if g_failures > 0 {
+        println("mirror pictures: ${g_failures} of ${g_checks} FAILED")
+        exit(1)
+    }
+    println("mirror pictures: all checks passed (${g_checks})")
+}
+
+main() {
+    println("mirror pictures: a hit wears its material's pictures (#2043)")
+    if !vulkan.available() {
+        println("  vulkan: SKIP no Vulkan driver (${vulkan.last_error()})")
+        finish()
+        return
+    }
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        finish()
+        return
+    }
+    if !vulkan.renderer_ray_query(r) {
+        println("  SKIP no ray query")
+        core.backend_cleanup(&pass)
+        vulkan.renderer_free(r)
+        finish()
+        return
+    }
+    backend = &pass
+    core.backend_set_clear_color(backend, 0.0, 0.0, 0.0)
+    paint("test://mirror_pictures/ramp", 0)
+    paint("test://mirror_pictures/tiles", 1)
+    paint("test://mirror_pictures/grey", 2)
+    paint("test://mirror_pictures/back", 3)
+
+    floor = core.model_new()
+    ground = core.mesh_create()
+    up = core.vec3(0.0, 1.0, 0.0)
+    core.mesh_push_vertex(ground, core.vec3(0.0 - 4.0, 0.0, 0.0 - 4.0), 0.0, 0.0, up)
+    core.mesh_push_vertex(ground, core.vec3(0.0 - 4.0, 0.0, 4.0), 0.0, 1.0, up)
+    core.mesh_push_vertex(ground, core.vec3(4.0, 0.0, 4.0), 1.0, 1.0, up)
+    core.mesh_push_vertex(ground, core.vec3(4.0, 0.0, 0.0 - 4.0), 1.0, 0.0, up)
+    core.mesh_push_triangle(ground, 0, 1, 2)
+    core.mesh_push_triangle(ground, 0, 2, 3)
+    core.model_set_mesh(floor, ground)
+    core.model_matte(floor, 1.0, 1.0, 1.0)
+    core.model_set_pbr(floor, 1.0, 0.03)
+    core.backend_add_model(backend, floor)
+    wall = core.model_new()
+    core.model_set_mesh(wall, wall_mesh(1.0))
+    core.model_matte(wall, 0.0, 0.0, 0.0)
+    core.backend_add_model(backend, wall)
+    // On the wall's face, and its glint in the floor out of the picture.
+    sun = core.light_directional(core.vec3(0.0 - 0.8, 0.5, 0.33), core.vec3(1.0, 1.0, 1.0), 0.0)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_fov(cam, 45.0)
+    core.camera_set_position(cam, core.vec3(0.0 - 3.0, 1.5, 0.0))
+    core.camera_look_at(cam, core.vec3(3.0, 0.0 - 0.1, 0.0))
+    vulkan.renderer_set_gi(r, core.GI_SKY)
+    vulkan.renderer_set_ray_shadows(r, false)
+    vulkan.renderer_set_ray_reflections(r, 20.0, 0.4)
+
+    // A wall that is one light all over: how well a mirror does by itself.
+    core.model_set_emissive(wall, 1.0, 1.0, 1.0, 0.5)
+    shot(backend, cam, sun, "plain")
+    plain = apart(backend, cam, 0.0 - 1.8, 1.8)
+    bare = vkcuts.surfaces()
+    println("  a wall of one light: ${plain.most} of 255 off in the floor")
+    check("control: a wall of one light is in the floor as it is", plain.most < 5.0)
+    check("control: no picture, nothing kept (${bare} vec4s)", bare == 0)
+
+    core.model_set_emissive_map(wall, "test://mirror_pictures/ramp")
+    shot(backend, cam, sun, "glow")
+    glow = apart(backend, cam, 0.0 - 1.8, 1.8)
+    println("  a gradient in its emissive map, ${glow.span} of 255 from end to end: ${glow.most} off")
+    check("a wall's baked light is in the floor as it is on the wall, within 5 percent", glow.span > 100.0 && glow.most < 12.75)
+    one = vkcuts.surfaces()
+    // 64 by 64 texels and every level under it, four a vec4.
+    check("its picture is kept, 21.9 KB (${one} vec4s)", one == 1024 + 256 + 64 + 16 + 4 + 1 + 1)
+
+    core.model_set_emissive_map(wall, "test://mirror_pictures/back")
+    shot(backend, cam, sun, "back")
+    back = apart(backend, cam, 0.0 - 1.8, 1.8)
+    check("and another in its place (${back.most} off)", back.span > 100.0 && back.most < 12.75)
+
+    core.model_set_emissive_map(wall, "")
+    core.model_set_emissive(wall, 0.0, 0.0, 0.0, 0.0)
+    core.model_matte(wall, 1.0, 1.0, 1.0)
+    core.model_set_texture(wall, "test://mirror_pictures/ramp")
+    sun.intensity = 3.0
+    shot(backend, cam, sun, "colour")
+    colour = apart(backend, cam, 0.0 - 1.8, 1.8)
+    println("  the gradient as its colour in the sun, ${colour.span} from end to end: ${colour.most} off")
+    check("a wall's colour is in the floor as it is on the wall, within 5 percent", colour.span > 80.0 && colour.most < 12.75)
+    two = vkcuts.surfaces()
+    check("one that takes the place of another takes its room (${two} vec4s)", two == one)
+    core.model_set_texture(wall, "test://mirror_pictures/grey")
+    shot(backend, cam, sun, "grey")
+    grey = apart(backend, cam, 0.0 - 1.8, 1.8)
+    check("one of a single colour is its mean and keeps nothing (${grey.most} off)", vkcuts.surfaces() == two && grey.most < 12.75)
+
+    tiled(backend, cam, sun, wall)
+    halves(backend, cam, sun, wall)
+
+    core.backend_remove_model(backend, wall)
+    core.backend_remove_model(backend, floor)
+    core.model_free(wall)
+    core.model_free(floor)
+    core.light_free(sun)
+    core.camera_free(cam)
+    core.backend_cleanup(backend)
+    vulkan.renderer_free(r)
+    finish()
+}
+
+// Squares of 2 cm by 6 mm, far under what a pixel of the floor stands for:
+// the image is their mean, as the wall is, and has no grain.
+tiled(backend: *Backend, cam: *Camera, sun: *Light, wall: *Model) {
+    wall.visible = false
+    fine = core.model_new()
+    core.model_set_mesh(fine, wall_mesh(20.0))
+    core.model_matte(fine, 1.0, 1.0, 1.0)
+    core.model_set_texture(fine, "test://mirror_pictures/tiles")
+    core.backend_add_model(backend, fine)
+    core.camera_set_position(cam, core.vec3(0.0 - 3.5, 0.6, 0.0))
+    core.camera_look_at(cam, core.vec3(3.0, 0.0 - 0.2, 0.0))
+    shot(backend, cam, sun, "tiles")
+    px = core.backend_frame_pixels(backend)
+    low = 255
+    high = 0
+    // One row of the image, half a metre under the floor.
+    a = core.camera_world_to_screen(cam, core.vec3(3.0, 0.0 - 1.0, 0.0 - 2.0), WIDTH, HEIGHT)
+    b = core.camera_world_to_screen(cam, core.vec3(3.0, 0.0 - 1.0, 2.0), WIDTH, HEIGHT)
+    x0 = a.x as int
+    x1 = b.x as int
+    if x1 < x0 {
+        x0 = b.x as int
+        x1 = a.x as int
+    }
+    for x in x0..x1 {
+        v = mem.get_byte(px, ((a.y as int) * WIDTH + x) * 4 + 1)
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    println("  tiles under a pixel: ${low} to ${high} along the floor")
+    check("tiles too fine for the ray are their mean, without a grain", x1 - x0 > 60 && high - low < 24 && low > 60)
+    core.backend_remove_model(backend, fine)
+    core.model_free(fine)
+    core.camera_set_position(cam, core.vec3(0.0 - 3.0, 1.5, 0.0))
+    core.camera_look_at(cam, core.vec3(3.0, 0.0 - 0.1, 0.0))
+    wall.visible = true
+}
+
+// Two walls of one mesh, side by side: the picture on the one, and paint of
+// one colour on the other.
+halves(backend: *Backend, cam: *Camera, sun: *Light, wall: *Model) {
+    wall.visible = false
+    mesh = core.mesh_create()
+    n = core.vec3(0.0 - 1.0, 0.0, 0.0)
+    for k in 0..2 {
+        z = (k as float) * 3.0 - 3.0
+        core.mesh_push_vertex(mesh, core.vec3(3.0, 0.0, z), 0.0, 0.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(3.0, 0.0, z + 3.0), 1.0, 0.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(3.0, 2.0, z + 3.0), 1.0, 1.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(3.0, 2.0, z), 0.0, 1.0, n)
+        core.mesh_push_triangle(mesh, k * 4, k * 4 + 1, k * 4 + 2)
+        core.mesh_push_triangle(mesh, k * 4, k * 4 + 2, k * 4 + 3)
+    }
+    both = core.model_new()
+    core.model_set_mesh(both, mesh)
+    paper = core.material_new("paper")
+    paper.diffuse = core.vec3(1.0, 1.0, 1.0)
+    core.material_set_texture_path(paper, "test://mirror_pictures/ramp")
+    red = core.material_new("red")
+    red.diffuse = core.vec3(0.8, 0.05, 0.05)
+    // No glint of the sun, which the eye and its image see at two places.
+    paper.specular = core.vec3(0.0, 0.0, 0.0)
+    red.specular = core.vec3(0.0, 0.0, 0.0)
+    core.model_add_group(both, core.model_own_material(both, paper), 0, 6)
+    core.model_add_group(both, core.model_own_material(both, red), 6, 6)
+    core.model_recalculate_bounds(both)
+    core.backend_add_model(backend, both)
+    shot(backend, cam, sun, "halves")
+    papered = apart(backend, cam, 0.0 - 1.8, 0.0 - 0.1)
+    painted = apart(backend, cam, 0.1, 1.8)
+    println("  two walls of one mesh: ${papered.most} off on the one with a picture, ${painted.most} on the painted one")
+    check("of two groups each is mirrored as its own material has it", papered.most < 12.75 && painted.most < 12.75)
+    core.backend_remove_model(backend, both)
+    core.model_free(both)
+    wall.visible = true
+}

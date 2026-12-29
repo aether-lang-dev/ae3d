@@ -399,7 +399,9 @@ in its place, lit by the scene's own lit shaders:
 ```aether,fragment
 tree = impostor.load("trees/oak_far")                     // tools/bake_far wrote it
 colour, surface = impostor.name_atlases("trees/oak_far")
-far = impostor.model(tree, engine.engine_load_texture(e, colour), engine.engine_load_data_texture(e, surface), impostorspirv.impostor())
+matter = 0                                                // the third picture, for one that has it
+if impostor.matter_size(tree) > 0 { matter = engine.engine_load_texture(e, impostor.name_matter("trees/oak_far")) }
+far = impostor.model(tree, engine.engine_load_texture(e, colour), engine.engine_load_data_texture(e, surface), matter, impostorspirv.impostor())
 parts = list.new()                                        // the tree's instanced models: its wood, its leaves
 list.add_raw(parts, wood as ptr)
 list.add_raw(parts, leaves as ptr)
@@ -410,7 +412,8 @@ Make it in a script's `start`: the textures need the device, which starts with
 `engine.run`, and before that `engine.load_texture` gives 0 and says so.
 
 **Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
-`oak_far_surface.png` and `oak_far.json` beside the model, with no window and
+`oak_far_surface.png`, `oak_far_matter.png` where it needs a third (below)
+and `oak_far.json` beside the model, with no window and
 no graphics device, and says the error in metres and the distance where that
 is a pixel. Ship the files. A program that makes its models itself bakes them
 as it runs: `impostor.bake_begin` reads the parts and hands the views to the
@@ -423,9 +426,9 @@ threads for a tree of 12,360 triangles, which is why it is the last choice at
 a start.
 
 **A file missing or old.** `impostor.load` returns null, with the reason in
-`impostor.last_error`, for a file of the three that is not there, pictures of
+`impostor.last_error`, for a file of its own that is not there, pictures of
 another size than the JSON says, and files baked by another
-`impostor.VERSION`; `impostor.model` returns null without both textures.
+`impostor.VERSION`; `impostor.model` returns null without all its textures.
 `impostor.stand_in` then changes no part and returns false, so the trees are
 drawn as they are.
 
@@ -441,9 +444,18 @@ oak does. One atlas holds the colour and the share of the texel covered, the
 other the normal and the depth. Texels nothing covers carry what is nearest
 them, so no filter or mip brings a foreign colour into an edge.
 
+**Light and roughness by texel.** A third atlas is made only for a model that
+needs one: its colour is the light the surface gives of itself (`emissive` and
+its map) over the brightest there is, its alpha the roughness, the map's
+counted. A block with lit windows has it as fine as the others; a model that
+gives no light, and whose surfaces are 0.1 apart in roughness or have a map of
+it, at half the texels each way; any other has none, and one roughness, the
+mean. `impostor.matter_size` is its texels a side, 0 for none.
+
 **The budget.** A kind of model is 1536 by 1536 texels twice, 6.3 MB on the
 device in blocks with their mips (`impostor.bytes`); a wood of eight kinds is
-50 MB however many trees it has. `--views` and `--cell` trade it: the size
+50 MB however many trees it has. The third atlas adds 0.8 MB for roughness
+and 3.1 MB for light. `--views` and `--cell` trade it: the size
 goes with the square of each, the error in metres with one over the cell.
 
 **Drawn.** The sheet is turned to the eye and pushed in and out by the depth
@@ -488,11 +500,16 @@ picture does.
 
 In the wind (`core.model_set_sway`) the stand-in leans as the first of the
 parts does, from the same foot at the same phase, so give the trunk the sway
-the leaves have.
+the leaves have. Its leaves flutter over that: each pixel looks into the
+pictures as far aside as the scene's own shake moves a leaf there, by how far
+its texel holds normals every way, its height and how far out it is.
+`impostor.stand_in` takes the sway from the first part; after a later
+`core.model_set_sway` call `impostor.set_sway(far, part)`. The flutter has no
+motion vectors of its own.
 
-**What it does not do.** Its leaves do not flutter: the whole of it leans
-and rocks. It is one roughness and one metallic, the means over its
-surfaces, and carries no emission. Seen from under the horizon it is drawn as
+**What it does not do.** It is one metallic and one specular, the means over
+its surfaces. Its light does not change after the bake: windows that go dark
+need another. Seen from under the horizon it is drawn as
 from the horizon. Rays (reflections, ray-traced shadows of other things)
 meet the model's mesh, not the pictures. OpenGL draws no stand-ins: the level
 before goes on there.
@@ -548,8 +565,8 @@ file or one of another version, and `hlod.group` null where there is nothing
 to change to; the models are then drawn as they are.
 
 **What it does not do.** Instanced models are left out, as they have distance
-levels of their own. A thing that gives off light gets no picture. A stand-in
-does not change with its models: one that is moved, broken or repainted needs
+levels of their own. A stand-in does not change with its models: one that is
+moved, broken, repainted or lit otherwise needs
 `lodgroup.pin(g, 0)` or another bake. Vertex colours and ground layers are
 merged but not written to a file. OpenGL draws the mesh and passes over the
 picture.
@@ -1386,6 +1403,43 @@ Each frame:
   farther ones on both sides of it, that stands still in the world, it was
   missed and has not gone: its light is kept and this frame averaged in, over 15
   frames at the most.
+- **A small network, where a pixel moves** (#2001). Read between its pixels, a
+  history is a blurred one, and how far to trust it is a guess the rules above
+  make alike for every picture. A network of sixteen numbers in, two layers of
+  sixteen and three out (`ae3d.neural`, 595 weights in `ae3d.upscaleweights`) is
+  told the same evidence and leans from them for that pixel: towards this frame
+  or the history, towards the nearest texels or the curve, and how much the
+  history keeps that this frame shows no colour for. The four pixels a device
+  draws together lean by one mean, or a leaning edge is a comb. It makes no
+  colour: the pixel is still a mean of what the two hold, so it cannot put in the
+  picture what was not there. Where a pixel stands still it is not asked, and the
+  picture is the rules' to the byte: the mean of the nudge's round is the light
+  over the pixel's own square already.
+
+The network is plain arithmetic in the same pass, with no extension and no
+vendor's library: the same on an NVIDIA, AMD or Intel card and, by MoltenVK, on a
+Mac. It is on wherever the upscaler over time draws.
+`engine.set_upscaler_learned(e, false)`, or `AE3D_UPSCALER_LEARNED=0`, leaves the
+rules alone. `tools/train_upscaler.ae` makes the weights on the CPU in six minutes,
+from 1200 drawings it makes up: shapes at random, striped, checked, spotted or
+plain, that turn and go past each other. No picture of any game or test is in
+them. Half the size on Vulkan,
+the mean distance from the picture of many samples in steps of 255
+(`tests/test_upscale_time`):
+
+| | bilinear | the rules | with the network |
+|---|---|---|---|
+| standing still | 4.38 | 1.40 | 1.40 |
+| followed at 27 m/s | 4.27 | 3.73 | 3.07 |
+| panning at 3.6 m/s | 4.26 | 2.95 | 2.34 |
+
+`examples/race_track` at 1920x1080 from 960x540 on an RTX 4070 Ti, the mean of 490
+frames, runs back to back: the passes after the scene less the tone curve take
+0.02 ms bilinear, 0.20 by the rules, 0.45 with the network and 0.69 with DLSS at
+its performance mode. The same frame of it at 100 percent, in that order, a car
+followed (above) and the road's edge going by (below):
+
+![A followed car and a road's edge, four ways](images/upscale-learned.png)
 
 The parts are the ones the published description of FSR 2 names (AMD's
 FidelityFX SDK manual, "Super Resolution Temporal"): the sequence that grows
@@ -3430,11 +3484,28 @@ not read them.
 A surface seen in a ray reflection reflects the sun and the lamps by the same
 specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
 looked at is black in a mirror. Its specular is read there as grey, the mean of
-its three colours, and its two pictures are not read. Its base colour and its
-emissive light are taken there by their maps' means, one colour for the whole
-surface (#2043). The scene
+its three colours, and its two pictures are not read. The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
+
+### What a ray reflection reads of a surface's pictures (#2043, Vulkan)
+
+A ray that meets a surface reads its base colour map and its emissive map at the
+place it meets, so a room whose light is baked into emissive maps is in a mirror
+as it is looked at. It reads them from a small picture of each, at most 64 texels
+on its longer side, with its smaller levels: the level is the one whose texel is
+nearest the ray's width there, so tiles finer than a pixel of the mirror are
+their mean and not a grain. Close before a mirror the image is softer than the
+surface: over a wall 6 m wide with one picture across it a texel is 9 cm.
+
+A picture is made with its texture where the device traces rays, 21.9 KB for a
+square one, and goes to the card once a mirrored model wears it. A triangle of
+such a model takes 16 bytes more. These are still their mean colour, one for the
+whole surface: ground layers, triplanar and broken up tiles, a texture that is
+painted on while the game runs, and a model's materials past the 63rd.
+`tests/test_mirror_pictures.ae` holds the image of a gradient to within 5
+percent of the wall itself, and `benchmarks/bench_mirror_room.ae` measures a
+room with a mirror.
 
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
 
@@ -4447,8 +4518,9 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   changes at a distance of its own within a twentieth of the one given, and
   few begin in one frame. A change out of the view, and every change when the
   camera is put elsewhere (a cut, a zoom of a quarter or more in one frame)
-  is at once. A level's meshes fade in the camera's picture; in the shadow
-  maps a change is at once. Each of the scene's cameras (the window's, and up
+  is at once; a cluster whose shadow the sun may throw into the view is in it.
+  In the sun's shadow maps the two levels go over the same way, each at the
+  texels the other leaves, once each and with no turning (#1994). Each of the scene's cameras (the window's, and up
   to seven views') fades by itself.
 - A level that stands in for the copies as a picture does is given with
   `core.model_add_instance_stand_in(m, level, distance)`: the copies go on
@@ -4576,12 +4648,14 @@ nearer than it was taken.
 
 A change is dithered over 0.25 s (`set_fade`), each level drawn at the pixels
 the other leaves, and few things begin one in the same frame. A cut of the
-camera, a thing out of view, a clock set back and a camera's first frame take
+camera, a thing out of view that throws no shadow into it, a clock set back and a camera's first frame take
 the right level at once. A level comes in with the thing's own motion, so nothing smears at
 speed. A part that is in the lists of both levels stays whole.
 
 One level casts, in the shadow maps and to the rays: the one the window's
-camera shows, or what `set_shadow_level(g, shown, caster)` says. With ray
+camera shows, or what `set_shadow_level(g, shown, caster)` says. While it
+changes, the shadow maps dither it as the picture does; the rays take the new
+one at the start of the change, as does OpenGL. With ray
 shadows keep the caster within a pixel of what is shown. A level drawn by lit
 hooks, an impostor, casts through the level before it, and OpenGL, which draws
 no lit hooks, keeps to that level.

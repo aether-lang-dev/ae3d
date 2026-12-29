@@ -150,7 +150,7 @@ fragment ae_glossy_spread_frag_out ae_glossy_spread_fragment(
     float rough = surface.z;
     float z = found.read(uint2(int2(here)), 0).w;
     float share = ae3d_shaders_glossy_share_of(ends, ae_smp_ends, found, ae_smp_found, here, last, away, z, z * 0.0625);
-    float radius = min(ae3d_shaders_glossy_print_of(rough, share, focal), widest) * part / sqrt(count);
+    float radius = min(ae3d_shaders_glossy_print_of(rough, share, focal), widest) * part * max(1.0 / sqrt(count), 0.5);
     if (radius < 0.5) {
         ae_out.FragColor = own;
         return ae_out;
