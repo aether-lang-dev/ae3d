@@ -1416,6 +1416,14 @@ the mean distance from the picture of many samples in steps of 255
 | followed at 27 m/s | 4.27 | 3.73 | 3.07 |
 | panning at 3.6 m/s | 4.26 | 2.95 | 2.34 |
 
+`examples/race_track` at 1920x1080 from 960x540 on an RTX 4070 Ti, the mean of 490
+frames, runs back to back: the passes after the scene less the tone curve take
+0.02 ms bilinear, 0.20 by the rules, 0.45 with the network and 0.69 with DLSS at
+its performance mode. The same frame of it at 100 percent, in that order, a car
+followed (above) and the road's edge going by (below):
+
+![A followed car and a road's edge, four ways](images/upscale-learned.png)
+
 The parts are the ones the published description of FSR 2 names (AMD's
 FidelityFX SDK manual, "Super Resolution Temporal"): the sequence that grows
 with the scale, the mip bias, the nearest depth's motion vector, the depth test
