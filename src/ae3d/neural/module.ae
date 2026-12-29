@@ -1,0 +1,605 @@
+// Small networks in shaders (#2001): a few dense layers whose weights are an
+// asset, worked out on the CPU and in any shader, on any card, to the same
+// numbers within a bound that is derived and not measured.
+//
+//   n = neural.new(4, 16, 2, 3)                 // 4 in, two hidden layers of 16, 3 out
+//   ...                                         // set_weight, set_bias, or neural.read(path)
+//   w = neural.vec4s(n)                         // its weights as a shader reads them
+//
+//   gpu.fragment("coat") quote | uv: vec2 | {   // w captured
+//       y = through16(w, 0, 1, 2, 1, 0.0, sixteen(x, splat4(0.0), splat4(0.0), splat4(0.0)))
+//       ...y.a holds what comes out
+//
+// What a network is for is the caller's: a material's answer to a light from
+// a few cosines, a set of textures from a few latents at a texel, a filter
+// over a pixel's neighbours. So numbers go in and come out as they are:
+// what they mean (a logarithm, a range) is worked out around the call.
+//
+// Its shape. `inputs` numbers go through `hidden` layers of `width` (8, 16 or
+// 32), each a matrix, a bias and a leaky rectifier (max(v, slope * v): a
+// plain one at a slope of 0), then through a last matrix and bias to
+// `outputs`. Neither the inputs nor the outputs are more than the width: 32
+// takes a 3 by 3 neighbourhood of colours (27) in, or gives eight maps of
+// four channels.
+//
+// In a shader it is plain arithmetic on vec4s: no extension, no vendor's
+// library, Vulkan and Metal alike. through8, through16 and through32 take
+// the shape in fours of numbers. Written there as literals, the compiler
+// drops the layers and the rows a shape has not; captured ints work too.
+//
+// The weights as packed, vec4s of 32-bit floats: layer by layer, each its 4
+// by 4 blocks (by the four outputs, then by the four inputs, a block four
+// columns) and then its biases, padded with zeros to fours both ways. So one
+// matrix by vector instruction works a block. Several networks share one
+// buffer (pack_into): one shader hands its helpers one buffer, and `at` says
+// where in it each begins.
+//
+// The file, little-endian:
+//   0   "AANN", version
+//   8   inputs, width, hidden layers, outputs
+//   24  the slope (a 32-bit float)
+//   28  how many numbers follow
+//   32  each layer's weights, 32-bit floats: a row of its inputs for each
+//       output, as trainers keep a dense layer, then a bias for each output
+//
+// The bound (within). A shader's sums are not the CPU's: Vulkan has an
+// addition, a subtraction and a multiplication return either float beside
+// the exact result, lets a sum be taken in any order, a product and a sum be
+// fused, and a number too small to be normal be taken as 0 (Vulkan 1.4,
+// "Precision and Operation of SPIR-V Instructions"). So an operation errs by
+// u = 2^-23 of its result at most, and by the least normal number. A term of
+// a sum of n products and a bias goes through n + 1 operations at the most,
+// whatever the order, so with g(m) = m u / (1 - m u) (Higham, Accuracy and
+// Stability of Numerical Algorithms, 3.1) a neuron whose inputs are each off
+// by e comes out off by
+//
+//   sum |w| e + g(n + 1) (sum |w| (|x| + e) + |b|)
+//
+// and no more: the first is what came in, the second its own arithmetic. The
+// rectifier moves a number by no more than it was off already, and its
+// product errs once more. within() carries that through the layers for the
+// very numbers that go in, so the bound is each output's own.
+
+import std.bytes
+import std.fs
+import std.heap
+import std.mem
+import ae3d.shaderlib (vec3, vec4, mat4, Vec4s, vec4s_of, vec4s_at_i, mat4_cols, mul, max, max_v3, xyz, splat4)
+
+exports (
+    Network, neural_new, neural_free, refusal, layers, layer_inputs, layer_outputs, is_shaped,
+    set_weight, weight, set_bias, bias,
+    fours, vec4s, pack_into, evaluate, within,
+    encode, decode, read, write,
+    Eight, Sixteen, ThirtyTwo, eight, sixteen, thirty_two, through8, through16, through32,
+    HIDDEN_MOST, MAGIC, VERSION
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const HIDDEN_MOST = 8
+const MAGIC = 1313751361             // "AANN"
+const VERSION = 1
+const HEADER = 32
+
+const U = 0.00000011920928955078125  // 2^-23: what one operation errs by, of its result
+const LEAST = 0.000000000000000000000000000000000000011754943508222875 // 2^-126, the least normal float: under it, 0
+const MOST = 340282346638528860000000000000000000000.0 // the largest float
+
+struct Network {
+    inputs: int
+    width: int
+    hidden: int
+    outputs: int
+    slope: float                     // a float's own value
+    cells: ptr                       // f32[fours * 4], as packed
+}
+
+// Why a network cannot have this shape, or "".
+refusal(inputs: int, width: int, hidden: int, outputs: int, slope: float) -> string {
+    if width != 8 && width != 16 && width != 32 { return "a width is 8, 16 or 32" }
+    if inputs < 1 || inputs > width { return "a network takes 1 number to its width" }
+    if outputs < 1 || outputs > width { return "a network gives 1 number to its width" }
+    if hidden < 1 || hidden > HIDDEN_MOST { return "a network has 1 hidden layer to ${HIDDEN_MOST}" }
+    if !(slope >= 0.0 && slope < 1.0) { return "a slope is 0 or more, and under 1" }
+    return ""
+}
+
+// A network of zeros, or null for a shape there is none of (refusal).
+neural_new(inputs: int, width: int, hidden: int, outputs: int, slope: float = 0.0) -> *Network {
+    if refusal(inputs, width, hidden, outputs, slope) != "" { return null }
+    n = heap.new(Network)
+    n.inputs = inputs
+    n.width = width
+    n.hidden = hidden
+    n.outputs = outputs
+    n.slope = flushed((slope as f32) as float)
+    n.cells = calloc(fours(n), 16)
+    return n
+}
+
+neural_free(n: *Network) {
+    if n == null { return }
+    free(n.cells)
+    heap.free(n)
+}
+
+// Whether `n` has the shape a shader was written for.
+is_shaped(n: *Network, inputs: int, width: int, hidden: int, outputs: int) -> bool {
+    return n != null && n.inputs == inputs && n.width == width && n.hidden == hidden && n.outputs == outputs
+}
+
+// Its layers of weights: the hidden ones and the last.
+layers(n: *Network) -> int { return n.hidden + 1 }
+
+layer_inputs(n: *Network, layer: int) -> int { return if layer == 0 { n.inputs } else { n.width } }
+layer_outputs(n: *Network, layer: int) -> int { return if layer == n.hidden { n.outputs } else { n.width } }
+
+up_to_fours(k: int) -> int { return (k + 3) / 4 }
+
+// The vec4s of a layer from `ins` fours to `outs` fours: its blocks, then
+// its biases.
+layer_fours(ins: int, outs: int) -> int { return outs * (ins * 4 + 1) }
+
+// Where layer `layer` begins, in vec4s; layers(n) gives the whole.
+layer_at(n: *Network, layer: int) -> int {
+    at = 0
+    k = 0
+    while k < layer {
+        at = at + layer_fours(up_to_fours(layer_inputs(n, k)), up_to_fours(layer_outputs(n, k)))
+        k = k + 1
+    }
+    return at
+}
+
+// The vec4s its weights take.
+fours(n: *Network) -> int { return layer_at(n, layers(n)) }
+
+// --- its weights ----------------------------------------------------------------------------------
+
+// Where the weight of input `i` in output `o` is among the packed floats.
+weight_at(n: *Network, layer: int, o: int, i: int) -> int {
+    ins = up_to_fours(layer_inputs(n, layer))
+    // The block's column is the input: 4 to a block, so i of the row's.
+    return (layer_at(n, layer) + (o / 4) * ins * 4 + i) * 4 + o % 4
+}
+
+bias_at(n: *Network, layer: int, o: int) -> int {
+    ins = up_to_fours(layer_inputs(n, layer))
+    outs = up_to_fours(layer_outputs(n, layer))
+    return (layer_at(n, layer) + ins * outs * 4 + o / 4) * 4 + o % 4
+}
+
+has(n: *Network, layer: int, o: int, i: int) -> bool {
+    return layer >= 0 && layer < layers(n) && o >= 0 && o < layer_outputs(n, layer) && i >= 0 && i < layer_inputs(n, layer)
+}
+
+flushed(v: float) -> float { return if v < LEAST && v > 0.0 - LEAST { 0.0 } else { v } }
+
+put(n: *Network, at: int, v: float) -> bool {
+    // Stated as what is accepted, so one that is no number is refused.
+    if !(v <= MOST && v >= 0.0 - MOST) { return false }
+    // Too small to be normal is 0 here, as a card may take it.
+    (n.cells as f32[])[0..fours(n) * 4][at] = flushed((v as f32) as float) as f32
+    return true
+}
+
+cell(n: *Network, at: int) -> float { return (n.cells as f32[])[0..fours(n) * 4][at] as float }
+
+// The weight of input `i` in output `o` of a layer, kept as the nearest
+// float. False outside the layer, or for a number no float holds.
+set_weight(n: *Network, layer: int, o: int, i: int, v: float) -> bool {
+    return has(n, layer, o, i) && put(n, weight_at(n, layer, o, i), v)
+}
+
+weight(n: *Network, layer: int, o: int, i: int) -> float {
+    if !has(n, layer, o, i) { return 0.0 }
+    return cell(n, weight_at(n, layer, o, i))
+}
+
+set_bias(n: *Network, layer: int, o: int, v: float) -> bool {
+    return has(n, layer, o, 0) && put(n, bias_at(n, layer, o), v)
+}
+
+bias(n: *Network, layer: int, o: int) -> float {
+    if !has(n, layer, o, 0) { return 0.0 }
+    return cell(n, bias_at(n, layer, o))
+}
+
+// Its weights for a shader to read, the network's own: a change to them
+// shows when the buffer is next handed over.
+vec4s(n: *Network) -> Vec4s { return vec4s_of(n.cells, fours(n)) }
+
+// Its weights copied into `into` from vec4 `at`, beside other networks'.
+// False where they do not fit.
+pack_into(n: *Network, into: Vec4s, at: int) -> bool {
+    if into.data == null || at < 0 || at > into.count - fours(n) { return false }
+    mem.copy_at(into.data, (at as long) * 16, n.cells, 0 as long, (fours(n) as long) * 16)
+    return true
+}
+
+// --- on the CPU -----------------------------------------------------------------------------------
+
+// What comes out for `input` (n.inputs numbers, each taken as the nearest
+// float), in doubles, into `output` (n.outputs numbers).
+evaluate(n: *Network, input: ptr, output: ptr) { _in = walk(n, input, output, null, 0.0) }
+
+// As evaluate, and into `bounds` how far each output of a shader can be from
+// it, whatever card, given the same inputs, or inputs each within `off` of
+// these. False where a number on the way could be past the largest float, so
+// that there is no bound.
+within(n: *Network, input: ptr, output: ptr, bounds: ptr, off: float = 0.0) -> bool {
+    return walk(n, input, output, bounds, off)
+}
+
+walk(n: *Network, input: ptr, output: ptr, bounds: ptr, off: float) -> bool {
+    // Two layers' numbers and what each is off by, taking turns.
+    room = calloc(n.width * 4, 8)
+    x = (room as float[])[0..n.width * 4]
+    cells = (n.cells as f32[])[0..fours(n) * 4]
+    given = (input as float[])[0..n.inputs]
+    from = 0
+    to = n.width * 2
+    i = 0
+    while i < n.inputs {
+        x[from + i] = (given[i] as f32) as float
+        x[from + n.width + i] = off + LEAST
+        i = i + 1
+    }
+    held = true
+    layer = 0
+    while layer <= n.hidden {
+        ins = layer_inputs(n, layer)
+        outs = layer_outputs(n, layer)
+        m = ((ins + 1) as float) * U
+        g = m / (1.0 - m)
+        o = 0
+        while o < outs {
+            b = cells[bias_at(n, layer, o)] as float
+            first = weight_at(n, layer, o, 0)
+            sum = b
+            size = core_abs(b)
+            carried = 0.0
+            i = 0
+            while i < ins {
+                w = cells[first + i * 4] as float
+                v = x[from + i]
+                e = x[from + n.width + i]
+                sum = sum + w * v
+                size = size + core_abs(w) * (core_abs(v) + e)
+                carried = carried + core_abs(w) * e
+                i = i + 1
+            }
+            // And what is taken as 0 for being too small: each product and
+            // each sum once.
+            e = carried + g * size + ((ins + 1) as float) * 4.0 * LEAST
+            if !(size + e < MOST) { held = false }
+            if layer < n.hidden {
+                if sum < 0.0 { sum = sum * n.slope }
+                e = e + U * n.slope * (core_abs(sum) + e) + 4.0 * LEAST
+            }
+            x[to + o] = sum
+            // The doubles' own rounding, 2^-30 of a float's, is in the last.
+            x[to + n.width + o] = e * (1.0 + 0.00000095367431640625)
+            o = o + 1
+        }
+        turn = from
+        from = to
+        to = turn
+        layer = layer + 1
+    }
+    out = (output as float[])[0..n.outputs]
+    o = 0
+    while o < n.outputs {
+        out[o] = x[from + o]
+        if bounds != null { (bounds as float[])[0..n.outputs][o] = x[from + n.width + o] }
+        o = o + 1
+    }
+    free(room)
+    return held
+}
+
+core_abs(v: float) -> float { return if v < 0.0 { 0.0 - v } else { v } }
+
+// --- the asset ------------------------------------------------------------------------------------
+
+// How many numbers its file holds.
+numbers(n: *Network) -> int {
+    sum = 0
+    k = 0
+    while k <= n.hidden {
+        sum = sum + layer_outputs(n, k) * (layer_inputs(n, k) + 1)
+        k = k + 1
+    }
+    return sum
+}
+
+// Its file's bytes (std.bytes; the caller's to free).
+encode(n: *Network) -> ptr {
+    size = HEADER + numbers(n) * 4
+    b = bytes.new(size)
+    bytes.set_length(b, size)
+    bytes.set_le32(b, 0, MAGIC)
+    bytes.set_le32(b, 4, VERSION)
+    bytes.set_le32(b, 8, n.inputs)
+    bytes.set_le32(b, 12, n.width)
+    bytes.set_le32(b, 16, n.hidden)
+    bytes.set_le32(b, 20, n.outputs)
+    raw = bytes.data(b)
+    mem.set_float32(raw, 24, n.slope)
+    bytes.set_le32(b, 28, numbers(n))
+    at = HEADER
+    k = 0
+    while k <= n.hidden {
+        o = 0
+        while o < layer_outputs(n, k) {
+            i = 0
+            while i < layer_inputs(n, k) {
+                mem.set_float32(raw, at, weight(n, k, o, i))
+                at = at + 4
+                i = i + 1
+            }
+            o = o + 1
+        }
+        o = 0
+        while o < layer_outputs(n, k) {
+            mem.set_float32(raw, at, bias(n, k, o))
+            at = at + 4
+            o = o + 1
+        }
+        k = k + 1
+    }
+    return b
+}
+
+// The network in a file's bytes `b` (std.bytes, left the caller's), and why
+// there is none: its shape, its length and every number are looked at first.
+decode(b: ptr) -> (*Network, string) {
+    size = bytes.length(b)
+    if size < HEADER || bytes.get_le32(b, 0) != MAGIC { return null as *Network, "not a network's file" }
+    if bytes.get_le32(b, 4) != VERSION { return null as *Network, "a network's file of version ${bytes.get_le32(b, 4)}, not ${VERSION}" }
+    raw = bytes.data(b)
+    slope = mem.get_float32(raw, 24)
+    why = refusal(bytes.get_le32(b, 8), bytes.get_le32(b, 12), bytes.get_le32(b, 16), bytes.get_le32(b, 20), slope)
+    if why != "" { return null as *Network, why }
+    n = neural_new(bytes.get_le32(b, 8), bytes.get_le32(b, 12), bytes.get_le32(b, 16), bytes.get_le32(b, 20), slope)
+    if bytes.get_le32(b, 28) != numbers(n) || size != HEADER + numbers(n) * 4 {
+        neural_free(n)
+        return null as *Network, "a network's file cut short, or with more in it than its shape has"
+    }
+    at = HEADER
+    fine = true
+    k = 0
+    while k <= n.hidden {
+        o = 0
+        while o < layer_outputs(n, k) {
+            i = 0
+            while i < layer_inputs(n, k) {
+                if !set_weight(n, k, o, i, mem.get_float32(raw, at)) { fine = false }
+                at = at + 4
+                i = i + 1
+            }
+            o = o + 1
+        }
+        o = 0
+        while o < layer_outputs(n, k) {
+            if !set_bias(n, k, o, mem.get_float32(raw, at)) { fine = false }
+            at = at + 4
+            o = o + 1
+        }
+        k = k + 1
+    }
+    if !fine {
+        neural_free(n)
+        return null as *Network, "a network's file with a weight that is no number"
+    }
+    return n, ""
+}
+
+// The network in the file at `path`, and why there is none.
+read(path: string) -> (*Network, string) {
+    content, length, err = fs.read_binary(path)
+    if err != "" { return null as *Network, "cannot read ${path}: ${err}" }
+    b = bytes.new(length + 4)
+    bytes.copy_from_string(b, 0, content, length)
+    bytes.set_length(b, length)
+    n, why = decode(b)
+    bytes.free(b)
+    if why != "" { return null as *Network, "${path}: ${why}" }
+    return n, ""
+}
+
+// Its file at `path`: "" when written, else why not.
+write(n: *Network, path: string) -> string {
+    b = encode(n)
+    size = bytes.length(b)
+    err = fs.write_binary(path, (bytes.data(b) as byte[])[0..size])
+    bytes.free(b)
+    if err != "" { return "cannot write ${path}: ${err}" }
+    return ""
+}
+
+// --- in a shader ----------------------------------------------------------------------------------
+//
+// Run as plain Aether they work in 32-bit floats too, so a caller's own
+// check of its shader against the CPU covers them.
+
+@quotable
+block(w: Vec4s, at: int) -> mat4 { return mat4_cols(vec4s_at_i(w, at), vec4s_at_i(w, at + 1), vec4s_at_i(w, at + 2), vec4s_at_i(w, at + 3)) }
+
+@quotable
+leak(v: vec4, slope: float) -> vec4 {
+    t = v * slope
+    return vec4(max_v3(xyz(v), xyz(t)), max(v.w, t.w))
+}
+
+// 8 numbers.
+struct Eight {
+    a: vec4
+    b: vec4
+}
+
+@quotable
+eight(a: vec4, b: vec4) -> Eight { return Eight { a: a, b: b } }
+
+@quotable
+row8(w: Vec4s, at: int, bias: int, ins: int, x: Eight) -> vec4 {
+    s = vec4s_at_i(w, bias) + mul(block(w, at), x.a)
+    if ins > 1 { s = s + mul(block(w, at + 4), x.b) }
+    return s
+}
+
+@quotable
+dense8(w: Vec4s, at: int, ins: int, outs: int, x: Eight) -> Eight {
+    bias = at + ins * outs * 4
+    a = row8(w, at, bias, ins, x)
+    b = splat4(0.0)
+    if outs > 1 { b = row8(w, at + ins * 4, bias + 1, ins, x) }
+    return Eight { a: a, b: b }
+}
+
+@quotable
+leak8(x: Eight, slope: float) -> Eight {
+    return Eight { a: leak(x.a, slope), b: leak(x.b, slope) }
+}
+
+// The network at `at` in `w`: `ins` fours in, `hidden` layers of 8, `outs`
+// fours out.
+@quotable
+through8(w: Vec4s, at: int, ins: int, hidden: int, outs: int, slope: float, x: Eight) -> Eight {
+    h = leak8(dense8(w, at, ins, 2, x), slope)
+    p = at + 2 * (4 * ins + 1)
+    k = 1
+    while k < 8 {
+        if k >= hidden { break }
+        h = leak8(dense8(w, p, 2, 2, h), slope)
+        p = p + 18
+        k = k + 1
+    }
+    return dense8(w, p, 2, outs, h)
+}
+
+// 16 numbers.
+struct Sixteen {
+    a: vec4
+    b: vec4
+    c: vec4
+    d: vec4
+}
+
+@quotable
+sixteen(a: vec4, b: vec4, c: vec4, d: vec4) -> Sixteen { return Sixteen { a: a, b: b, c: c, d: d } }
+
+@quotable
+row16(w: Vec4s, at: int, bias: int, ins: int, x: Sixteen) -> vec4 {
+    s = vec4s_at_i(w, bias) + mul(block(w, at), x.a)
+    if ins > 1 { s = s + mul(block(w, at + 4), x.b) }
+    if ins > 2 { s = s + mul(block(w, at + 8), x.c) }
+    if ins > 3 { s = s + mul(block(w, at + 12), x.d) }
+    return s
+}
+
+@quotable
+dense16(w: Vec4s, at: int, ins: int, outs: int, x: Sixteen) -> Sixteen {
+    bias = at + ins * outs * 4
+    a = row16(w, at, bias, ins, x)
+    b = splat4(0.0)
+    if outs > 1 { b = row16(w, at + ins * 4, bias + 1, ins, x) }
+    c = splat4(0.0)
+    if outs > 2 { c = row16(w, at + ins * 8, bias + 2, ins, x) }
+    d = splat4(0.0)
+    if outs > 3 { d = row16(w, at + ins * 12, bias + 3, ins, x) }
+    return Sixteen { a: a, b: b, c: c, d: d }
+}
+
+@quotable
+leak16(x: Sixteen, slope: float) -> Sixteen {
+    return Sixteen { a: leak(x.a, slope), b: leak(x.b, slope), c: leak(x.c, slope), d: leak(x.d, slope) }
+}
+
+// The network at `at` in `w`: `ins` fours in, `hidden` layers of 16, `outs`
+// fours out.
+@quotable
+through16(w: Vec4s, at: int, ins: int, hidden: int, outs: int, slope: float, x: Sixteen) -> Sixteen {
+    h = leak16(dense16(w, at, ins, 4, x), slope)
+    p = at + 4 * (4 * ins + 1)
+    k = 1
+    while k < 8 {
+        if k >= hidden { break }
+        h = leak16(dense16(w, p, 4, 4, h), slope)
+        p = p + 68
+        k = k + 1
+    }
+    return dense16(w, p, 4, outs, h)
+}
+
+// 32 numbers.
+struct ThirtyTwo {
+    a: vec4
+    b: vec4
+    c: vec4
+    d: vec4
+    e: vec4
+    f: vec4
+    g: vec4
+    h: vec4
+}
+
+@quotable
+thirty_two(a: vec4, b: vec4, c: vec4, d: vec4, e: vec4, f: vec4, g: vec4, h: vec4) -> ThirtyTwo { return ThirtyTwo { a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h } }
+
+@quotable
+row32(w: Vec4s, at: int, bias: int, ins: int, x: ThirtyTwo) -> vec4 {
+    s = vec4s_at_i(w, bias) + mul(block(w, at), x.a)
+    if ins > 1 { s = s + mul(block(w, at + 4), x.b) }
+    if ins > 2 { s = s + mul(block(w, at + 8), x.c) }
+    if ins > 3 { s = s + mul(block(w, at + 12), x.d) }
+    if ins > 4 { s = s + mul(block(w, at + 16), x.e) }
+    if ins > 5 { s = s + mul(block(w, at + 20), x.f) }
+    if ins > 6 { s = s + mul(block(w, at + 24), x.g) }
+    if ins > 7 { s = s + mul(block(w, at + 28), x.h) }
+    return s
+}
+
+@quotable
+dense32(w: Vec4s, at: int, ins: int, outs: int, x: ThirtyTwo) -> ThirtyTwo {
+    bias = at + ins * outs * 4
+    a = row32(w, at, bias, ins, x)
+    b = splat4(0.0)
+    if outs > 1 { b = row32(w, at + ins * 4, bias + 1, ins, x) }
+    c = splat4(0.0)
+    if outs > 2 { c = row32(w, at + ins * 8, bias + 2, ins, x) }
+    d = splat4(0.0)
+    if outs > 3 { d = row32(w, at + ins * 12, bias + 3, ins, x) }
+    e = splat4(0.0)
+    if outs > 4 { e = row32(w, at + ins * 16, bias + 4, ins, x) }
+    f = splat4(0.0)
+    if outs > 5 { f = row32(w, at + ins * 20, bias + 5, ins, x) }
+    g = splat4(0.0)
+    if outs > 6 { g = row32(w, at + ins * 24, bias + 6, ins, x) }
+    h = splat4(0.0)
+    if outs > 7 { h = row32(w, at + ins * 28, bias + 7, ins, x) }
+    return ThirtyTwo { a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h }
+}
+
+@quotable
+leak32(x: ThirtyTwo, slope: float) -> ThirtyTwo {
+    return ThirtyTwo { a: leak(x.a, slope), b: leak(x.b, slope), c: leak(x.c, slope), d: leak(x.d, slope), e: leak(x.e, slope), f: leak(x.f, slope), g: leak(x.g, slope), h: leak(x.h, slope) }
+}
+
+// The network at `at` in `w`: `ins` fours in, `hidden` layers of 32, `outs`
+// fours out.
+@quotable
+through32(w: Vec4s, at: int, ins: int, hidden: int, outs: int, slope: float, x: ThirtyTwo) -> ThirtyTwo {
+    h = leak32(dense32(w, at, ins, 8, x), slope)
+    p = at + 8 * (4 * ins + 1)
+    k = 1
+    while k < 8 {
+        if k >= hidden { break }
+        h = leak32(dense32(w, p, 8, 8, h), slope)
+        p = p + 264
+        k = k + 1
+    }
+    return dense32(w, p, 8, outs, h)
+}

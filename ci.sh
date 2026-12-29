@@ -230,7 +230,7 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_glpass test_vkpass test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -1920,9 +1920,36 @@ else
                 # killed left no line saying how far it got.
                 line_buffered=""
                 command -v stdbuf >/dev/null 2>&1 && line_buffered="stdbuf -oL -eL"
-                timeout 900 $line_buffered ./build/drive_editor --backend "$driver_backend" \
+                # A drive takes 100 to 136 s on a runner. One still going after
+                # DRIVE_READ seconds is hung, and it may be the drive that is:
+                # three hung before their first line, where it only asks for
+                # trees, each with 3 s to answer (#2052). So its own threads
+                # are read before the backstop kills it.
+                DRIVE_READ=420
+                drive_threads="$(mktemp)"
+                ( sleep "$DRIVE_READ"
+                  command -v gdb >/dev/null 2>&1 || exit 0
+                  as_root=""
+                  sudo -n true 2>/dev/null && as_root="sudo -n"
+                  for drive_pid in $(pgrep -x drive_editor 2>/dev/null); do
+                      $as_root gdb -batch -nx -p "$drive_pid" -ex "thread apply all bt 30" >>"$drive_threads" 2>&1
+                  done ) >/dev/null 2>&1 &
+                drive_reader=$!
+                timeout 600 $line_buffered ./build/drive_editor --backend "$driver_backend" \
                         --port 8797 >"$driver_log" 2>&1
                 driver_status=$?
+                pkill -P "$drive_reader" 2>/dev/null
+                kill "$drive_reader" 2>/dev/null
+                wait "$drive_reader" 2>/dev/null
+                if [ -s "$drive_threads" ]; then
+                    echo "        --- the drive's own threads, ${DRIVE_READ} s in (gdb) ---"
+                    if grep -qE '^#' "$drive_threads"; then
+                        grep -E '^Thread|^#' "$drive_threads" | head -80 | sed 's/^/        /'
+                    else
+                        tail -12 "$drive_threads" | sed 's/^/        /'
+                    fi
+                fi
+                rm -f "$drive_threads"
                 # A drive the backstop stopped leaves its editor running, cut
                 # off from the driver that would have stopped it: where its
                 # threads are is the reason it stopped answering. Read with
