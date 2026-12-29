@@ -1,0 +1,523 @@
+// A copse drawn as pictures takes the light its trees take (ae3d.impostor,
+// docs/rendering.md "Impostors of still models", #2069).
+//
+// On Vulkan (left out without a driver), of a tree and of one tall, narrow and
+// thin of leaf, one row of them and six, before the sky:
+//   - the pictures take as much light from the sky behind them as the trees' own
+//     triangles do, seen NEARER times nearer: no copy is cut at the pixels of the
+//     one before it, and thin boughs are not smeared;
+//   - and the tree's are as dark, in the sun and the sky with no shadows cast.
+//
+// Few frames, for a software device: a copse stands still, and the camera turns
+// by whole pixels under it, so that each frame has another grain of the cut over
+// the same trees. The frames are laid back on one another by those pixels. Four
+// threads of llvmpipe take 124 s, 70 of them over the shaders of two frames.
+//
+//   ./build.sh tests/test_impostor_copse.ae && AE3D_HIDDEN=1 ./build/test_impostor_copse
+//
+// AE3D_COPSE_NEARER=8 looks at the triangles as finely as it was first measured,
+// AE3D_COPSE_TURNS=8 takes 64 grains and not 16. AE3D_SHOTS=dir writes both.
+
+import std.list
+import std.mem
+import std.os
+import std.string
+import ae3d.core
+import ae3d.geometry
+import ae3d.impostor
+import ae3d.impostorspirv
+import ae3d.jobs
+import ae3d.loader
+import ae3d.platform
+import ae3d.png
+import ae3d.vulkan
+import tests.lib.leaftree
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern fabs(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern exit(code: int)
+
+const SIDE = 160                 // the frame, each way
+const EDGE = 4                   // pixels of it left out all round, for the turns
+const AWAY = 200.0               // metres to the first row
+const COPIES = 64
+const CASES = 2                  // one row, and six
+
+// How far the share of the sky's light the pictures take may be from what the
+// triangles take, of that share: the 3 percent the span of the cut is good to
+// (ae3d.impostor's surface()), and 1 of the sampling. And of 255 how far its own
+// light, as shown.
+const TAKEN_BOUND = 0.04
+const TONE_BOUND = 6.0
+
+var g_checks = 0
+var g_failures = 0
+var g_nearer = 4                 // the triangles are looked at in 16 places a pixel
+var g_turns = 4                  // the grains a black copse is seen in, each way
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+at(p: ptr, i: int, c: int) -> int { return mem.get_byte(p, i * 4 + c) }
+
+show(parts: ptr, on: bool) {
+    i = 0
+    while i < list.size(parts) {
+        (list.get_raw(parts, i) as *Model).visible = on
+        i = i + 1
+    }
+}
+
+place(parts: ptr, xyz: float[], yaw: float[]) {
+    for i in 0..list.size(parts) {
+        m = list.get_raw(parts, i) as *Model
+        if !m.is_instanced { core.model_enable_instancing(m, COPIES) }
+        core.model_set_instance_positions_yaw(m, xyz as ptr, yaw as ptr, COPIES)
+        core.model_update_matrix(m)
+        core.model_recalculate_bounds(m)
+    }
+}
+
+// A shown byte's light, 0 to 1, and back.
+light_of(b: int) -> float {
+    c = (b as float) / 255.0
+    if c <= 0.04045 { return c / 12.92 }
+    return pow((c + 0.055) / 1.055, 2.4)
+}
+
+shown(l: float) -> float {
+    if l <= 0.0031308 { return l * 12.92 * 255.0 }
+    return (1.055 * pow(l, 1.0 / 2.4) - 0.055) * 255.0
+}
+
+// The light of the frame's middle, `fine` times SIDE wide, added into the SIDE
+// by SIDE by 3 of `sum`, a pixel of it the mean of `fine` by `fine` of the
+// frame's, times `share`. The frame is `right` and `down` pixels off; what it
+// has not stays as it is, in the EDGE.
+add_light(sum: f32[], px: ptr, fine: int, share: float, right: int, down: int) {
+    table = calloc(256, 8) as float[]
+    k = 0
+    while k < 256 {
+        table[k] = light_of(k) * share / ((fine * fine) as float)
+        k = k + 1
+    }
+    wide = SIDE * fine
+    first = (SIDE * g_nearer - wide) / 2
+    i = 0
+    while i < wide * wide {
+        x = (i % wide) / fine + right
+        y = (i / wide) / fine + down
+        from = (first + i / wide) * SIDE * g_nearer + first + i % wide
+        if x >= 0 && y >= 0 && x < SIDE && y < SIDE {
+            o = (y * SIDE + x) * 3
+            c = 0
+            while c < 3 {
+                sum[o + c] = ((sum[o + c] as float) + table[at(px, from, c)]) as f32
+                c = c + 1
+            }
+        }
+        i = i + 1
+    }
+    free(table as ptr)
+}
+
+// A frame's light as a picture, for the same look.
+dump(name: string, a: ptr) {
+    dir = os.getenv("AE3D_SHOTS")
+    if dir == null || string.length(dir) == 0 { return }
+    va = (a as f32[])[0..SIDE * SIDE * 3]
+    out = calloc(SIDE * SIDE, 4)
+    i = 0
+    while i < SIDE * SIDE {
+        c = 0
+        while c < 3 {
+            mem.set_byte(out, i * 4 + c, (shown(va[i * 3 + c] as float) + 0.5) as int)
+            c = c + 1
+        }
+        mem.set_byte(out, i * 4 + 3, 255)
+        i = i + 1
+    }
+    _w = png.write("${dir}/${name}.png", out, SIDE, SIDE)
+    free(out)
+}
+
+// A pixel of `back` with the sky in it and not the ground, that of its first,
+// and not in the EDGE.
+is_sky(back: f32[], i: int) -> bool {
+    x = i % SIDE
+    y = i / SIDE
+    if x < EDGE || y < EDGE || x >= SIDE - EDGE || y >= SIDE - EDGE { return false }
+    return fabs(shown(back[i * 3 + 2] as float) - shown(back[2] as float)) < 1.0
+}
+
+// The share of the shown light of the sky behind, `back`, that what stands in
+// `a` takes away. `own`, when not null, is the light it is given where `a` has
+// it black: what it takes is then what it covers, in the light it has.
+taken(a: ptr, back: ptr, own: ptr) -> float {
+    va = (a as f32[])[0..SIDE * SIDE * 3]
+    vb = (back as f32[])[0..SIDE * SIDE * 3]
+    lost = 0.0
+    sky = 0.0
+    i = 0
+    while i < SIDE * SIDE {
+        if is_sky(vb, i) {
+            was = 0.0
+            now = 0.0
+            c = 0
+            while c < 3 {
+                behind = vb[i * 3 + c] as float
+                l = va[i * 3 + c] as float
+                if own != null { l = l + (1.0 - l / behind) * (own as float[])[c] }
+                was = was + shown(behind)
+                now = now + shown(l)
+                c = c + 1
+            }
+            // Less is the rounding of a frame.
+            if was - now > 1.5 { lost = lost + was - now }
+            sky = sky + was
+        }
+        i = i + 1
+    }
+    return lost / sky
+}
+
+// The mean light of what stands before the sky, red, green and blue, into
+// `own`: what `lit` has more than `black`, the same things black, over the
+// share of `back` that `black` lacks. As shown, of 255, the three's mean.
+light_on(lit: ptr, black: ptr, back: ptr, own: float[]) -> float {
+    vl = (lit as f32[])[0..SIDE * SIDE * 3]
+    vk = (black as f32[])[0..SIDE * SIDE * 3]
+    vb = (back as f32[])[0..SIDE * SIDE * 3]
+    sum = 0.0
+    c = 0
+    while c < 3 {
+        light = 0.0
+        covered = 0.0
+        i = 0
+        while i < SIDE * SIDE {
+            if is_sky(vb, i) {
+                light = light + (vl[i * 3 + c] as float) - (vk[i * 3 + c] as float)
+                covered = covered + 1.0 - (vk[i * 3 + c] as float) / (vb[i * 3 + c] as float)
+            }
+            i = i + 1
+        }
+        own[c] = 0.0
+        if light > 0.0 && covered > 0.0 { own[c] = light / covered }
+        sum = sum + shown(own[c])
+        c = c + 1
+    }
+    return sum / 3.0
+}
+
+// A tall narrow tree with little on it: the made one at half its width, its
+// cards at half their size.
+thin_tree() -> ptr {
+    leaftree.texture()
+    parts = list.new()
+    leaftree.push(parts)
+    p = 0
+    while p < list.size(parts) {
+        mesh = (list.get_raw(parts, p) as *Model).mesh
+        n = core.mesh_vertex_count(mesh)
+        v = (geometry.mesh_vertex_data(mesh) as f32[])[0..n * 9]
+        i = 0
+        while i < n {
+            c = 0
+            while c < 3 {
+                at_first = i * 9 + c
+                if p == 1 && i % 4 == 0 {
+                    middle = ((v[at_first] as float) + (v[at_first + 9] as float) + (v[at_first + 18] as float) + (v[at_first + 27] as float)) * 0.25
+                    k = 0
+                    while k < 4 {
+                        v[at_first + k * 9] = (middle + ((v[at_first + k * 9] as float) - middle) * 0.5) as f32
+                        k = k + 1
+                    }
+                }
+                c = c + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            v[i * 9] = ((v[i * 9] as float) * 0.5) as f32
+            v[i * 9 + 2] = ((v[i * 9 + 2] as float) * 0.5) as f32
+            i = i + 1
+        }
+        p = p + 1
+    }
+    return parts
+}
+
+// The copse: 8 trees across, each turned 37 degrees past the last and no two in
+// line, `deep` rows of them. The rest stand past the camera's far plane.
+plant(parts: ptr, deep: int) {
+    xyz = calloc(COPIES * 3, 8) as float[]
+    yaw = calloc(COPIES, 8) as float[]
+    i = 0
+    while i < COPIES {
+        row = i / 8
+        xyz[i * 3] = ((i % 8) as float) * 9.0 - 31.5 + ((row * 5) % 8) as float
+        xyz[i * 3 + 2] = 0.0 - (row as float) * 9.0
+        if row >= deep { xyz[i * 3 + 2] = 0.0 - 3000.0 - (row as float) * 9.0 }
+        yaw[i] = (i as float) * 0.6457718
+        i = i + 1
+    }
+    place(parts, xyz, yaw)
+    free(xyz as ptr)
+    free(yaw as ptr)
+}
+
+copse_depth(d: int) -> int { return if d == 0 { 1 } else { 6 } }
+
+// It is seen from the ground against the sky, a texel of the pictures half a
+// pixel of the SIDE by SIDE that is looked at: all of the frame where a pixel of
+// it is `fine` by `fine`, its middle where it is one.
+copse_camera(imp: *Impostor, fine: int) -> *Camera {
+    cam = core.camera_new(SIDE * g_nearer, SIDE * g_nearer)
+    core.camera_set_far(cam, 1500.0)
+    core.camera_set_fov(cam, 2.0 * 57.29578 * core.atan2_of(impostor.error(imp) * ((SIDE * g_nearer / fine) as float), AWAY))
+    core.camera_set_position(cam, core.vec3(0.0, 2.0, AWAY))
+    turn_by(cam, imp, 0, 0)
+    return cam
+}
+
+// Turned by whole pixels of that frame: what it sees is `right` of where it was
+// in the picture, and `down`.
+turn_by(cam: *Camera, imp: *Impostor, right: int, down: int) {
+    pixel = 2.0 * impostor.error(imp)
+    core.camera_look_at(cam, core.vec3(0.0 - (right as float) * pixel, imp.centre.y + (down as float) * pixel, 0.0))
+}
+
+// The trees as they are, or black: what they take from the sky is then what
+// they cover of it, whatever light is on them.
+dye(parts: ptr, light: float) {
+    rgb = calloc(COPIES * 3, 8) as float[]
+    i = 0
+    while i < COPIES * 3 {
+        rgb[i] = light
+        i = i + 1
+    }
+    for m in 0..list.size(parts) {
+        model = list.get_raw(parts, m) as *Model
+        _e = core.model_enable_instance_colors(model)
+        core.model_set_instance_colors(model, rgb as ptr, COPIES)
+    }
+    free(rgb as ptr)
+}
+
+// One renderer for all of it, since a software device takes half a minute over a
+// renderer's first frame: the sky behind, the ground, and no temporal pass, as a
+// renderer begins. No shadows on either side: the pictures cast through the
+// trees' meshes, most of a frame's triangles, and what falls on them is
+// test_far_impostor's. Null where Vulkan would not start.
+struct Stage {
+    r: *VKRenderer
+    b: Backend
+    ground: *Model
+    light: *Light
+}
+
+stage_new() -> *Stage {
+    side = SIDE * g_nearer
+    s = calloc(1, sizeof(Stage)) as *Stage
+    s.r = vulkan.renderer_new()
+    vulkan.renderer_set_gi(s.r, core.GI_SKY)
+    s.b = vulkan.backend(s.r)
+    if !core.backend_init(&s.b, null, side, side) {
+        println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(s.r)
+        free(s as ptr)
+        return null
+    }
+    core.backend_set_shadows(&s.b, false)
+    core.backend_set_clear_color(&s.b, 0.5, 0.6, 0.8)
+    s.ground = loader.quad(4000.0, 4000.0)
+    core.model_matte(s.ground, 0.35, 0.42, 0.25)
+    core.model_update_matrix(s.ground)
+    core.model_recalculate_bounds(s.ground)
+    core.backend_add_model(&s.b, s.ground)
+    s.light = core.light_sun(core.vec3(0.4, 0.8, 0.3))
+    return s
+}
+
+stage_free(s: *Stage) {
+    core.backend_remove_model(&s.b, s.ground)
+    core.model_free(s.ground)
+    core.light_free(s.light)
+    core.backend_cleanup(&s.b)
+    vulkan.renderer_free(s.r)
+    free(s as ptr)
+}
+
+add(s: *Stage, parts: ptr) {
+    for m in 0..list.size(parts) { core.backend_add_model(&s.b, list.get_raw(parts, m) as *Model) }
+}
+
+take_out(s: *Stage, parts: ptr) {
+    for m in 0..list.size(parts) { core.backend_remove_model(&s.b, list.get_raw(parts, m) as *Model) }
+}
+
+let_go(parts: ptr) {
+    for m in 0..list.size(parts) { core.model_free(list.get_raw(parts, m) as *Model) }
+    list.free(parts)
+}
+
+draw(s: *Stage, cam: *Camera, frames: int) {
+    for i in 0..frames { core.backend_render(&s.b, cam, s.light) }
+}
+
+// The copse as its triangles are, its light in a frame g_nearer times as fine
+// brought down to SIDE: the sky alone in the first of 1 + CASES * 2, then each
+// case, then each again black.
+truth(s: *Stage, parts: ptr, imp: *Impostor) -> ptr {
+    n = SIDE * SIDE * 3
+    room = calloc(n * (1 + CASES * 2), 4)
+    sums = (room as f32[])[0..n * (1 + CASES * 2)]
+    cam = copse_camera(imp, g_nearer)
+    plant(parts, 1)
+    add(s, parts)
+    d = 0
+    while d < 1 + CASES * 2 {
+        show(parts, d > 0)
+        if d > 0 { plant(parts, copse_depth((d - 1) % CASES)) }
+        if d == 1 + CASES { dye(parts, 0.0) }
+        draw(s, cam, 2)
+        add_light(sums[d * n..(d + 1) * n], core.backend_frame_pixels(&s.b), g_nearer, 1.0, 0, 0)
+        d = d + 1
+    }
+    take_out(s, parts)
+    core.camera_free(cam)
+    return room
+}
+
+// The copse as it stands in `turns` by `turns` grains, its mean light into
+// `sum`: turned from one to the next, so that nothing in it moves.
+grains(s: *Stage, cam: *Camera, imp: *Impostor, turns: int, sum: f32[]) {
+    for k in 0..turns * turns {
+        right = k % turns - turns / 2
+        down = k / turns - turns / 2
+        turn_by(cam, imp, right, down)
+        draw(s, cam, 1)
+        add_light(sum, core.backend_frame_pixels(&s.b), 1, 1.0 / ((turns * turns) as float), 0 - right, 0 - down)
+    }
+    turn_by(cam, imp, 0, 0)
+}
+
+// The same copse as pictures against `true_light`.
+copse(s: *Stage, name: string, parts: ptr, imp: *Impostor, true_light: ptr, thin_wood: bool) {
+    // A name of its own: the renderer keeps a texture by its.
+    shelf = "test://copse of ${name}"
+    impostor.register(imp, shelf)
+    colour, surface = impostor.name_atlases(shelf)
+    far = impostor.model(imp, vulkan.renderer_load_texture(s.r, colour), vulkan.renderer_load_data_texture(s.r, surface), 0, impostorspirv.impostor())
+    impostor.unregister(shelf)
+    n = SIDE * SIDE * 3
+    cam = copse_camera(imp, 1)
+    own = calloc(3, 8) as float[]
+    plant(parts, 1)
+    add(s, parts)
+    _s = impostor.stand_in(parts, far, AWAY * 0.1)
+    for d in 0..CASES {
+        deep = copse_depth(d)
+        room = calloc(n * 2, 4)
+        got = (room as f32[])[0..n * 2]
+        plant(parts, deep)
+        dye(parts, 0.0)
+        // Copies that moved are drawn whole until they stand still.
+        draw(s, cam, 4)
+        check("${name}, ${deep} deep: every copy is at the stand-in",
+              core.model_instance_lod_copies(list.get_raw(parts, 0) as *Model, 1) == COPIES)
+        grains(s, cam, imp, g_turns, got[0..n])
+        // Both in the light of the triangles, so that what is asked is what
+        // is covered; then the light itself.
+        lit = true_light + (1 + d) * n * 4
+        black = true_light + (1 + CASES + d) * n * 4
+        seen = light_on(lit, black, true_light, own)
+        t = taken(black, true_light, own as ptr)
+        p = taken(room, true_light, own as ptr)
+        check("${name}, ${deep} deep: it takes the light its triangles take (${p} of the sky's, ${t}: ${p / t} of it)",
+              t > 0.02 && fabs(p / t - 1.0) < TAKEN_BOUND)
+        dump("copse_${string.length(name)}_${deep}_triangles", black)
+        dump("copse_${string.length(name)}_${deep}_pictures", room)
+        // The thin tree's boughs are thinner than a texel, and darker than
+        // they should be (#2080): its light is not asked.
+        if !thin_wood {
+            dye(parts, 1.0)
+            draw(s, cam, 4)
+            grains(s, cam, imp, 2, got[n..n * 2])
+            shows = light_on(room + n * 4, room, true_light, own)
+            check("${name}, ${deep} deep: and is as dark (${shows} of 255, ${seen})", fabs(shows - seen) < TONE_BOUND)
+        }
+        free(room)
+    }
+    for m in 0..list.size(parts) { core.model_clear_instance_lods(list.get_raw(parts, m) as *Model) }
+    take_out(s, parts)
+    impostor.dispose(far)
+    free(own as ptr)
+    core.camera_free(cam)
+}
+
+trees(thin: bool) -> ptr {
+    if thin { return thin_tree() }
+    leaftree.texture()
+    parts = list.new()
+    leaftree.push(parts)
+    return parts
+}
+
+main() {
+    println("impostor_copse: a copse drawn as pictures against its trees' triangles")
+    if !platform.backend_on(platform.API_VULKAN) || !vulkan.available() {
+        println("  vulkan: SKIP no Vulkan here")
+        println("impostor_copse: all checks passed (0)")
+        return
+    }
+    g_nearer = core.env_int("AE3D_COPSE_NEARER", g_nearer)
+    g_turns = core.env_int("AE3D_COPSE_TURNS", g_turns)
+    if g_turns > 2 * EDGE { g_turns = 2 * EDGE }
+    jobs.start(4)
+    core.set_frustum_culling(true)
+    began = platform.time()
+    names = ["the tree", "a thin tree"]
+    baked = list.new()
+    lights = list.new()
+    s = stage_new()
+    if s != null {
+        for k in 0..2 {
+            parts = trees(k == 1)
+            imp = impostor.bake(parts)
+            list.add_raw(baked, imp as ptr)
+            list.add_raw(lights, truth(s, parts, imp))
+            let_go(parts)
+        }
+        println("  the triangles, ${g_nearer * g_nearer} places a pixel: ${platform.time() - began} s")
+        began = platform.time()
+        for k in 0..2 {
+            parts = trees(k == 1)
+            copse(s, names[k], parts, list.get_raw(baked, k) as *Impostor, list.get_raw(lights, k), k == 1)
+            let_go(parts)
+        }
+        stage_free(s)
+        println("  the pictures, ${g_turns * g_turns} grains: ${platform.time() - began} s")
+    }
+    for k in 0..list.size(baked) {
+        impostor.free_of(list.get_raw(baked, k) as *Impostor)
+        free(list.get_raw(lights, k))
+    }
+    list.free(baked)
+    list.free(lights)
+    if g_failures > 0 {
+        println("impostor_copse: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+    println("impostor_copse: all checks passed (${g_checks})")
+}

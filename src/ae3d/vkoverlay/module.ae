@@ -32,7 +32,7 @@ import ae3d.hud
 import ae3d.glyphs
 
 exports (
-    set_overlay, overlay, prepare_atlas, atlas_view, atlas_sampler
+    set_overlay, overlay, cover, prepare_atlas, atlas_view, atlas_sampler
 )
 
 // This module's own hooks, by their C names, for their addresses.
@@ -44,7 +44,7 @@ extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern memset(dst: ptr, value: int, n: long) -> ptr
 
 const MAX_FRAMES = 4                 // at least ae3d.vkframe's FRAMES
-const MAX_VIEWS = 8                  // swapchain images, a framebuffer each
+const FIRST_VIEWS = 8                // framebuffers there is room for at first, one a swapchain image
 const PUSH_BYTES = 32                // overlayScreen and overlayStyle, two vec4s
 
 struct Painter {
@@ -64,9 +64,14 @@ struct Painter {
     sampler: ptr
     atlas: ptr                       // *OverlayTexture, the glyphs' field
     images: ptr                      // *OverlayTexture, the image page (#459)
-    views: ptr                       // ptr[MAX_VIEWS]: the frame views with a framebuffer
-    framebuffers: ptr                // ptr[MAX_VIEWS]
+    view_room: int                   // how many the next two hold: a driver that shows frames of its own asks for more images
+    views: ptr                       // ptr[view_room]: the frame views with a framebuffer
+    framebuffers: ptr                // ptr[view_room]
     buffers: ptr                     // *HostBuffer[MAX_FRAMES], the vertices
+    drawn: int                       // the vertices of this frame's overlay
+    cover_pass: ptr                  // cover's pass, and its framebuffer over the last image it was given
+    cover_view: ptr
+    cover_framebuffer: ptr
 }
 
 // One of the overlay's textures on the device: the glyph atlas or the
@@ -90,8 +95,9 @@ var g_painter: ptr = null
 painter() -> *Painter {
     if g_painter == null {
         p = calloc(1, sizeof(Painter)) as *Painter
-        p.views = calloc(MAX_VIEWS, 8)
-        p.framebuffers = calloc(MAX_VIEWS, 8)
+        p.view_room = FIRST_VIEWS
+        p.views = calloc(FIRST_VIEWS, 8)
+        p.framebuffers = calloc(FIRST_VIEWS, 8)
         p.buffers = calloc(MAX_FRAMES, 8)
         p.sets = calloc(MAX_FRAMES, 8)
         p.named = calloc(MAX_FRAMES * 2, 4)
@@ -137,15 +143,23 @@ handle_of(out: ptr) -> ptr {
 make_pass(p: *Painter, d: ptr) -> bool {
     layout = vk.IMAGE_LAYOUT_PRESENT_SRC_KHR
     if p.offscreen == 1 { layout = vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL }
+    p.pass = pass_of(p, d, vk.ATTACHMENT_LOAD_OP_LOAD, layout, layout)
+    return p.pass != null
+}
+
+// A pass over one image of the frame's format, which `load` keeps or clears,
+// from the layout `before` to `after`. What it depends on is the same for
+// all, or a pipeline and a framebuffer of one would not do for another.
+fn pass_of(p: *Painter, d: ptr, load: int, before: int, after: int) -> ptr {
     attachment = calloc(1, sizeof(VkAttachmentDescription)) as *VkAttachmentDescription
     attachment.format = p.format
     attachment.samples = vk.SAMPLE_COUNT_1_BIT
-    attachment.loadOp = vk.ATTACHMENT_LOAD_OP_LOAD
+    attachment.loadOp = load
     attachment.storeOp = vk.ATTACHMENT_STORE_OP_STORE
     attachment.stencilLoadOp = vk.ATTACHMENT_LOAD_OP_DONT_CARE
     attachment.stencilStoreOp = vk.ATTACHMENT_STORE_OP_DONT_CARE
-    attachment.initialLayout = layout
-    attachment.finalLayout = layout
+    attachment.initialLayout = before
+    attachment.finalLayout = after
     colour = calloc(1, sizeof(VkAttachmentReference)) as *VkAttachmentReference
     colour.attachment = 0
     colour.layout = vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
@@ -181,13 +195,14 @@ make_pass(p: *Painter, d: ptr) -> bool {
     info.pDependencies = deps
     out = calloc(1, 8)
     r = vk.vkCreateRenderPass(d, info as ptr, null, out)
-    p.pass = handle_of(out)
+    made = handle_of(out)
     free(info as ptr)
     free(deps)
     free(subpass as ptr)
     free(colour as ptr)
     free(attachment as ptr)
-    return r == vk.SUCCESS
+    if r != vk.SUCCESS { return null }
+    return made
 }
 
 // The overlay's vertex stage (0) or its fragment stage, from ae3d.vkspirv.
@@ -432,8 +447,8 @@ make_pipeline(p: *Painter, d: ptr) -> bool {
 release(p: *Painter) {
     d = p.device
     if d == null { return }
-    framebuffers = (p.framebuffers as ptr[])[0..MAX_VIEWS]
-    views = (p.views as ptr[])[0..MAX_VIEWS]
+    framebuffers = (p.framebuffers as ptr[])[0..p.view_room]
+    views = (p.views as ptr[])[0..p.view_room]
     for i in 0..framebuffers.len {
         fb = framebuffers[i]
         if fb != null { vk.vkDestroyFramebuffer(d, fb, null) }
@@ -453,6 +468,12 @@ release(p: *Painter) {
     if p.set_layout != null { vk.vkDestroyDescriptorSetLayout(d, p.set_layout, null) }
     if p.sampler != null { vk.vkDestroySampler(d, p.sampler, null) }
     if p.pass != null { vk.vkDestroyRenderPass(d, p.pass, null) }
+    if p.cover_framebuffer != null { vk.vkDestroyFramebuffer(d, p.cover_framebuffer, null) }
+    if p.cover_pass != null { vk.vkDestroyRenderPass(d, p.cover_pass, null) }
+    p.cover_framebuffer = null
+    p.cover_view = null
+    p.cover_pass = null
+    p.drawn = 0
     p.pipeline = null
     p.pipeline_layout = null
     p.pool = null
@@ -622,17 +643,39 @@ name_texture(p: *Painter, slot: int, binding: int, t: *OverlayTexture) {
 }
 
 // The framebuffer over this frame's view, made the first time it is seen.
+// As many as the swapchain has images: they all go with it (release), so the
+// room for them grows no further than that.
 framebuffer_for(p: *Painter, view: @keep ptr, w: int, h: int) -> ptr {
-    views = (p.views as ptr[])[0..MAX_VIEWS]
-    framebuffers = (p.framebuffers as ptr[])[0..MAX_VIEWS]
-    free_slot = 0 - 1
-    i = 0
-    while i < MAX_VIEWS {
+    views = (p.views as ptr[])[0..p.view_room]
+    framebuffers = (p.framebuffers as ptr[])[0..p.view_room]
+    free_slot = p.view_room
+    for i in 0..p.view_room {
         if views[i] == view && framebuffers[i] != null { return framebuffers[i] }
-        if free_slot < 0 && framebuffers[i] == null { free_slot = i }
-        i = i + 1
+        if free_slot == p.view_room && framebuffers[i] == null { free_slot = i }
     }
-    if free_slot < 0 { return null }
+    fb = framebuffer_of(p, view, w, h)
+    if fb == null { return null }
+    if free_slot == p.view_room {
+        p.views = twice_the_room(p.views, p.view_room)
+        p.framebuffers = twice_the_room(p.framebuffers, p.view_room)
+        p.view_room = p.view_room * 2
+    }
+    (p.views as ptr[])[0..p.view_room][free_slot] = view
+    (p.framebuffers as ptr[])[0..p.view_room][free_slot] = fb
+    return fb
+}
+
+// `held` pointers moved to a block of twice as many, the rest null.
+fn twice_the_room(from: ptr, held: int) -> ptr {
+    to = calloc(held * 2, 8)
+    memcpy(to, from, (held * 8) as long)
+    free(from)
+    return to
+}
+
+// One over `view`, for the frame's pass or the cover's: the two take the same
+// ones, being the same but for what they do with what was there.
+fn framebuffer_of(p: *Painter, view: @keep ptr, w: int, h: int) -> ptr {
     attachments = calloc(1, 8)
     (attachments as ptr[])[0..1][0] = view
     info = calloc(1, sizeof(VkFramebufferCreateInfo)) as *VkFramebufferCreateInfo
@@ -649,8 +692,6 @@ framebuffer_for(p: *Painter, view: @keep ptr, w: int, h: int) -> ptr {
     free(info as ptr)
     free(attachments)
     if r != vk.SUCCESS { return null }
-    views[free_slot] = view
-    framebuffers[free_slot] = fb
     return fb
 }
 
@@ -714,6 +755,7 @@ atlas_sampler() -> ptr { return painter().sampler }
 @c_callback("ae3d_vkoverlay_record")
 record_hook(context: ptr) {
     p = painter()
+    p.drawn = 0
     o = p.overlay as *Hud
     count = hud.vertex_count(o)
     if count == 0 { return }
@@ -740,15 +782,53 @@ record_hook(context: ptr) {
     vertices = vertices_for(p, slot, bytes)
     if fb == null || vertices == null { return }
     memcpy(vertices.mapped, hud.vertex_data(o), bytes as long)
+    draw_in(p, commands, p.pass, fb, slot, count, w, h)
+    p.drawn = count
+}
 
+// This frame's overlay again, and alone, into `view` -- a w by h image of the
+// frame's format, whatever it held -- in the frame's command buffer, after
+// the overlay's own hook: its colour multiplied by how much it covers, the
+// cover in alpha, clear where it has nothing. What lies over the scene as a
+// picture of its own, for what has to tell the two apart (ae3d.vkbetween).
+// The image is left to be sampled. False where it could not be drawn.
+cover(view: @keep ptr, w: int, h: int) -> bool {
+    p = painter()
+    if view == null || w <= 0 || h <= 0 || !ready(p) { return false }
+    if p.cover_pass == null {
+        p.cover_pass = pass_of(p, p.device, vk.ATTACHMENT_LOAD_OP_CLEAR, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        if p.cover_pass == null { return false }
+    }
+    if p.cover_view != view || p.cover_framebuffer == null {
+        if p.cover_framebuffer != null { vk.vkDestroyFramebuffer(p.device, p.cover_framebuffer, null) }
+        p.cover_framebuffer = framebuffer_of(p, view, w, h)
+        p.cover_view = view
+        if p.cover_framebuffer == null { return false }
+    }
+    draw_in(p, vkframe.frame_commands(), p.cover_pass, p.cover_framebuffer, vkframe.frame_slot(), p.drawn, w, h)
+    p.drawn = 0
+    return true
+}
+
+// The slot's `count` vertices in `pass`, over what `fb` holds or, where the
+// pass clears it, over nothing.
+fn draw_in(p: *Painter, commands: ptr, pass: ptr, fb: ptr, slot: int, count: int, w: int, h: int) {
+    clear = calloc(1, 16)
     begin = calloc(1, sizeof(VkRenderPassBeginInfo)) as *VkRenderPassBeginInfo
     begin.sType = vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
-    begin.renderPass = p.pass
+    begin.renderPass = pass
     begin.framebuffer = fb
+    begin.clearValueCount = 1
+    begin.pClearValues = clear
     begin.renderArea.extent.width = w
     begin.renderArea.extent.height = h
     vk.vkCmdBeginRenderPass(commands, begin as ptr, vk.SUBPASS_CONTENTS_INLINE)
     free(begin as ptr)
+    free(clear)
+    if count == 0 {
+        vk.vkCmdEndRenderPass(commands)
+        return
+    }
     vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, p.pipeline)
     sets = calloc(1, 8)
     (sets as ptr[])[0..1][0] = (p.sets as ptr[])[0..MAX_FRAMES][slot]
@@ -779,7 +859,7 @@ record_hook(context: ptr) {
                           0, PUSH_BYTES, push)
     free(push)
     buffers = calloc(1, 8)
-    (buffers as ptr[])[0..1][0] = vertices.buffer
+    (buffers as ptr[])[0..1][0] = ((p.buffers as ptr[])[0..MAX_FRAMES][slot] as *HostBuffer).buffer
     offsets = calloc(1, 8)
     vk.vkCmdBindVertexBuffers(commands, 0, 1, buffers, offsets)
     free(buffers)

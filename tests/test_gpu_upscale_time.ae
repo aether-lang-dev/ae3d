@@ -1,0 +1,621 @@
+// The upscaler over time (ae3d.shaders.upscaletime, #2028), run on the CPU by
+// ae3d.gpu over drawings whose right answer is known. Each frame is drawn at
+// half the size, one sample a texel, a fraction of a texel aside, as the
+// renderer draws it: its light, its depth and its motion vectors; the history
+// is what the frame before wrote, held as half floats, as the target holds it.
+//
+//   - a flat area comes out as it went in, and a cut starts with this frame;
+//   - a picture that stands still ends nearer the full-size picture than the
+//     spatial upscaler (ae3d.shaders.upscale's easu) makes it from one frame,
+//     a disc and stripes too fine for the half-size picture alike;
+//   - one the camera moves past ends nearer it than its last frame alone, and
+//     a history read between its pixels counts for fewer frames;
+//   - ground a passing thing uncovers has none of the thing left in it, and
+//     the history of what goes with the camera is not given up for it;
+//   - a wire a quarter of a texel wide settles to the light it covers and
+//     stays there, frame after frame;
+//   - a lamp a hundred times its ground makes nothing that is not a number;
+//   - what the history's alpha holds comes back from a half float, whichever
+//     way it was rounded.
+//
+// Its GLSL, for Vulkan and OpenGL, is the fixtures, taken by glslang (and
+// AE3D_GPU_WRITE_GOLDEN=1 writes them from what is emitted).
+
+import std.os
+import ae3d.glslang
+import std.fs
+import std.file
+import std.list
+import std.string
+import std.heap
+import std.quote
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.shaders.upscale
+import ae3d.shaders.upscaletime
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, mat4_rows, zero_mat4, Texture, image_new, image_set, image_channel, image_free,
+                       texture_of, ShaderImage, sqrt, floor, log2, exp, exp2)
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// The frame, and the scene at half of it.
+const OW = 40
+const OH = 30
+const SW = 20
+const SH = 15
+const SCALE = 2.0
+// The camera's nearest: depth is NEAR / z, farthest at 0.
+const NEAR = 0.1
+const EXPOSURE = 1.0
+// The nudge's round at half the size.
+const ROUND = 32
+
+const FLAT = 0
+const DISC = 1
+const STRIPES = 2
+const WIRE = 3
+const LAMP = 4
+const PASSING = 5       // a block goes by, 3 pixels a frame
+const FOLLOWED = 6      // the camera goes forward, and a block with it
+const PAST = 7          // the camera goes aside past a wall
+const DRAWN_WIRE = 8    // the wire, painted on what is behind it
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+// What stands at a place of the frame: its light, how far it is, and where it
+// was a frame ago, in pixels of the frame.
+struct Sight {
+    light: float
+    z: float
+    was_x: float
+    was_y: float
+}
+
+fn within(px: float, py: float, cx: float, cy: float, r: float) -> bool {
+    return (px - cx) * (px - cx) + (py - cy) * (py - cy) < r * r
+}
+
+fn stripe(at: float, wide: float) -> float {
+    t = at / wide
+    if t - floor(t) < 0.5 { return 1.0 }
+    return 0.05
+}
+
+// How far the camera goes a frame: aside, in what a thing at distance 1 moves
+// by across the frame in pixels, and forward.
+aside_of(kind: int) -> float {
+    if kind == PAST { return 0.0 - 17.0 }
+    return 0.0
+}
+forward_of(kind: int) -> float {
+    if kind == FOLLOWED { return 1.3 }
+    return 0.0
+}
+
+// The drawing `kind` at frame `t`, at pixel (px, py) of the frame.
+sight(kind: int, px: float, py: float, t: int) -> Sight {
+    s = Sight { light: 0.1, z: 50.0, was_x: px, was_y: py }
+    if kind == FLAT { s.light = 3.0 }
+    if kind == DISC {
+        s.light = 0.05
+        if within(px, py, 19.3, 14.6, 9.0) { s.light = 1.0 }
+    }
+    if kind == STRIPES { s.light = stripe(px + 0.3 * py, 3.0) }
+    if kind == LAMP {
+        s.light = 0.4
+        if within(px, py, 20.2, 15.1, 2.5) { s.light = 100.0 }
+    }
+    if kind == WIRE || kind == DRAWN_WIRE {
+        if absf(px - 20.3) < 0.25 {
+            s.light = 2.0
+            if kind == WIRE { s.z = 5.0 }
+        }
+    }
+    if kind == PASSING {
+        s.light = stripe(py, 10.0)
+        left = 3.0 * t - 60.0
+        if px >= left && px < left + 12.0 {
+            s.light = 0.4
+            s.z = 5.0
+            s.was_x = px - 3.0
+        }
+    }
+    if kind == FOLLOWED {
+        grown = 1.0 + 1.3 / s.z
+        s.was_x = 20.0 + (px - 20.0) / grown
+        s.was_y = 15.0 + (py - 15.0) / grown
+        s.light = 0.3
+        if px >= 13.0 && px < 27.0 && py >= 9.0 && py < 21.0 {
+            s.light = stripe(px + py, 5.0)
+            s.z = 5.0
+            s.was_x = px
+            s.was_y = py
+        }
+    }
+    if kind == PAST {
+        s.z = 10.0
+        step = aside_of(PAST) / s.z
+        s.was_x = px + step
+        wall = px + step * t
+        s.light = stripe(wall + 0.4 * py, 7.0)
+    }
+    return s
+}
+
+halton(index: int, base: int) -> float {
+    result = 0.0
+    f = 1.0 / (base as float)
+    i = index
+    while i > 0 {
+        result = result + f * ((i % base) as float)
+        i = i / base
+        f = f / (base as float)
+    }
+    return result
+}
+
+// The value a half float holds of `v`: to the nearest, or toward nothing.
+half_of(v: float, nearest: bool) -> float {
+    a = absf(v)
+    if a < 0.00006 { return 0.0 }
+    unit = exp2(floor(log2(a)) - 10.0)
+    n = floor(a / unit)
+    if nearest { n = floor(a / unit + 0.5) }
+    if v < 0.0 { return 0.0 - n * unit }
+    return n * unit
+}
+
+// The light of `kind` at the frame's size, 8 by 8 samples a pixel, averaged as
+// the renderer averages a pixel's samples (ae3d.shaders.resolve): each by its
+// share of white, l / (1 + l), and back.
+full_size(kind: int, t: int) -> ptr {
+    out = calloc(OW * OH, 8) as float[]
+    y = 0
+    while y < OH {
+        x = 0
+        while x < OW {
+            sum = 0.0
+            k = 0
+            while k < 64 {
+                s = sight(kind, x + ((k % 8) + 0.5) / 8.0, y + ((k / 8) + 0.5) / 8.0, t)
+                sum = sum + s.light / (1.0 + s.light) / 64.0
+                k = k + 1
+            }
+            out[y * OW + x] = sum / (1.0 - sum)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return out as ptr
+}
+
+// One frame of `kind` at the scene's size, drawn (jx, jy) texels aside.
+draw(kind: int, t: int, jx: float, jy: float, light: *ShaderImage, depth: *ShaderImage, motion: *ShaderImage) {
+    y = 0
+    while y < SH {
+        x = 0
+        while x < SW {
+            px = (x + 0.5 - jx) * SCALE
+            py = (y + 0.5 - jy) * SCALE
+            s = sight(kind, px, py, t)
+            l = half_of(s.light, true)
+            image_set(light, x, y, l, l, l, 1.0)
+            image_set(depth, x, y, NEAR / s.z, 0.0, 0.0, 1.0)
+            image_set(motion, x, y, half_of((px - s.was_x) / OW, true), half_of((py - s.was_y) / OH, true), 0.0, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// The drawing over `frames` frames, the last of them `last`: the light (three
+// a pixel) and the alpha, four doubles a pixel. `watch`, where there is one,
+// is handed that pixel's light of the last ROUND frames.
+over_time(kind: int, last: int, frames: int, watch: ptr, watched: int) -> ptr {
+    light = image_new(SW, SH)
+    depth = image_new(SW, SH)
+    motion = image_new(SW, SH)
+    past = image_new(OW, OH)
+    next = image_new(OW, OH)
+    out = calloc(OW * OH * 4, 8) as float[]
+    f = 0
+    while f < frames {
+        t = last - frames + 1 + f
+        jx = halton(f % ROUND + 1, 2) - 0.5
+        jy = halton(f % ROUND + 1, 3) - 0.5
+        draw(kind, t, jx, jy, light, depth, motion)
+        // This frame's clip space to last frame's: the nudge out, the
+        // camera's move in (1 / z is depth / NEAR).
+        m = mat4_rows(vec4(vec3(1.0, 0.0, 2.0 * aside_of(kind) / OW / NEAR), 0.0 - 2.0 * jx / SW),
+                      vec4(vec3(0.0, 1.0, 0.0), 0.0 - 2.0 * jy / SH), vec4(vec3(0.0, 0.0, 1.0), 0.0),
+                      vec4(vec3(0.0, 0.0, forward_of(kind) / NEAR), 1.0))
+        fresh = 0.0
+        if f == 0 { fresh = 1.0 }
+        s = upscaletime.upscale_time(texture_of(light), texture_of(depth), texture_of(motion), texture_of(past),
+                                     vec2(SW * 1.0, SH * 1.0), vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, EXPOSURE,
+                                     upscaletime.near_mean(SCALE, SCALE), vec2(1.0 / NEAR, 0.0), m)
+        cx = gpu.cpu_new(s)
+        gpu.cpu_set_viewport(cx, OW, OH)
+        // Of a picture that stands still, whose history is read on its pixels,
+        // the watched pixel's row alone.
+        y = 0
+        rows = OH
+        if watch != null {
+            y = watched / OW
+            rows = y + 1
+        }
+        while y < rows {
+            x = 0
+            while x < OW {
+                uv = gpu.v2((x + 0.5) / OW, (y + 0.5) / OH)
+                got = gpu.cpu_run(cx, uv)
+                heap.free(uv)
+                k = (y * OW + x) * 4
+                if got != null {
+                    // Rounded the one way in one frame and the other in the next.
+                    out[k] = half_of(gpu.val_x(got), true)
+                    out[k + 1] = half_of(gpu.val_y(got), true)
+                    out[k + 2] = half_of(gpu.val_z(got), true)
+                    out[k + 3] = half_of(gpu.val_w(got), f % 2 == 0)
+                    heap.free(got)
+                } else {
+                    println("  cpu_run failed: ${gpu.last_error()}")
+                    out[k] = 0.0 - 99.0
+                }
+                image_set(next, x, y, out[k], out[k + 1], out[k + 2], out[k + 3])
+                x = x + 1
+            }
+            y = y + 1
+        }
+        gpu.cpu_free(cx)
+        gpu.shader_free(s)
+        if watch != null && f >= frames - ROUND { (watch as float[])[0..ROUND][f - frames + ROUND] = out[watched * 4] }
+        swap = past
+        past = next
+        next = swap
+        f = f + 1
+    }
+    image_free(light)
+    image_free(depth)
+    image_free(motion)
+    image_free(past)
+    image_free(next)
+    return out as ptr
+}
+
+// One frame of `kind` upscaled by the spatial upscaler, four doubles a pixel.
+by_space(kind: int, t: int) -> ptr {
+    light = image_new(SW, SH)
+    depth = image_new(SW, SH)
+    motion = image_new(SW, SH)
+    draw(kind, t, 0.0, 0.0, light, depth, motion)
+    s = upscale.easu(texture_of(light), vec2(SW * 1.0, SH * 1.0))
+    cx = gpu.cpu_new(s)
+    out = calloc(OW * OH * 4, 8) as float[]
+    i = 0
+    while i < OW * OH {
+        uv = gpu.v2((i % OW + 0.5) / OW, (i / OW + 0.5) / OH)
+        got = gpu.cpu_run(cx, uv)
+        heap.free(uv)
+        if got != null {
+            out[i * 4] = gpu.val_x(got)
+            heap.free(got)
+        }
+        i = i + 1
+    }
+    gpu.cpu_free(cx)
+    gpu.shader_free(s)
+    image_free(light)
+    image_free(depth)
+    image_free(motion)
+    return out as ptr
+}
+
+// The mean difference of a run's red (four a pixel) from the full-size light,
+// of their roots (what the eye weighs), over the pixels `edge` in from the
+// frame's sides.
+root_error(run: ptr, full: ptr, edge: int) -> float {
+    a = run as float[]
+    b = full as float[]
+    total = 0.0
+    n = 0
+    y = edge
+    while y < OH - edge {
+        x = edge
+        while x < OW - edge {
+            va = a[(y * OW + x) * 4]
+            if va < 0.0 { va = 0.0 }
+            total = total + absf(sqrt(va) - sqrt(b[y * OW + x]))
+            n = n + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return total / n
+}
+
+// A still or moving picture against the full-size one, both ways.
+nearer_than_space(what: string, kind: int, last: int, share: float) {
+    full = full_size(kind, last)
+    time = over_time(kind, last, ROUND * 2, null, 0)
+    space = by_space(kind, last)
+    a = root_error(time, full, 3)
+    b = root_error(space, full, 3)
+    println("       ${what}: over time ${a}, by the spatial upscaler ${b}")
+    check("${what}: nearer the full-size picture than the spatial upscaler (${a} < ${share} of ${b})", a < b * share)
+    free(full)
+    free(time)
+    free(space)
+}
+
+// glslang -V over `text` (as `stage`), then spirv-val; or, for desktop
+// OpenGL's GLSL (`opengl`), glslang's check of it. Skipped where they are
+// not on PATH.
+compiles(label: string, text: string, stage: string, opengl: bool) {
+    compiler = glslang.program()
+    if compiler == "" {
+        println("  skip glslang (not on PATH)")
+        return
+    }
+    tmp = os.temp_dir()
+    src = "${tmp}/ae3d_gpu_${label}.${stage}"
+    spv = "${tmp}/ae3d_gpu_${label}.${stage}.spv"
+    _w = file.write(src, text)
+    argv = list.new()
+    if !opengl {
+        list.add(argv, "-V")
+        list.add(argv, "-o")
+        list.add(argv, spv)
+    }
+    list.add(argv, src)
+    out, status, _err = os.run_capture(compiler, argv, null)
+    list.free(argv)
+    if opengl {
+        check("glslang takes ${label}.${stage} as OpenGL's GLSL", status == 0)
+        if status != 0 { println(out) }
+        return
+    }
+    check("glslang compiles ${label}.${stage} to SPIR-V", status == 0)
+    if status != 0 { println(out) }
+    if string.length(os.which("spirv-val")) == 0 {
+        println("  skip spirv-val (not on PATH)")
+        return
+    }
+    vargv = list.new()
+    list.add(vargv, spv)
+    vout, vstatus, _verr = os.run_capture("spirv-val", vargv, null)
+    check("spirv-val passes ${label}.${stage}", vstatus == 0)
+    if vstatus != 0 { println(vout) }
+    list.free(vargv)
+}
+
+// `text` is the fixture at `path`; AE3D_GPU_WRITE_GOLDEN=1 writes it.
+golden_is(text: string, path: string) {
+    if os.getenv("AE3D_GPU_WRITE_GOLDEN") != null {
+        _m = fs.mkdir_p("tests/fixtures/gpu")
+        werr = file.write(path, text)
+        check("${path} written", werr == "")
+    }
+    golden, gerr = file.read(path)
+    check("${path} is there", gerr == "")
+    check("the GLSL written is ${path}", text == golden)
+    if text != golden {
+        println("--- emitted ---")
+        println(text)
+    }
+}
+
+// What the alpha holds, there and back through a half float.
+alpha() {
+    wrong = 0
+    worst = 0.0
+    n = 0
+    z = upscaletime.NEAREST
+    while z < upscaletime.FARTHEST {
+        frames = n % 32
+        own = (n / 32) % 2
+        way = 0
+        while way < 2 {
+            got = upscaletime.read_state(half_of(upscaletime.keep_state(z, frames * 1.0, own * 1.0), way == 1))
+            if got.y != frames * 1.0 || got.z != own * 1.0 { wrong = wrong + 1 }
+            off = absf(got.x - z) / z
+            if off > worst { worst = off }
+            way = way + 1
+        }
+        n = n + 1
+        z = z * 1.0037
+    }
+    check("the count and the sign come back from a half float, rounded either way (${wrong} of ${n * 2} wrong)", wrong == 0 && n > 5000)
+    check("and the depth to half a 32nd of its octave (${worst})", worst <= 1.0 / 64.0 + 0.0001)
+    again = upscaletime.read_state(upscaletime.keep_state(7.3, 4.0, 0.0))
+    more = again
+    k = 0
+    while k < 40 {
+        more = upscaletime.read_state(upscaletime.keep_state(more.x, 4.0, 0.0))
+        k = k + 1
+    }
+    check("a depth handed on does not creep (${again.x} to ${more.x})", again.x == more.x)
+}
+
+main() {
+    println("ae3d.shaders.upscaletime on the CPU")
+    alpha()
+    // The nine texels' weights added up, over a texel's width of places.
+    mean = upscaletime.near_mean(2.0, 2.0)
+    added = 0.0
+    k = 0
+    while k < 64 * 9 {
+        d = ((k % 64 + 0.5) / 64.0 - 0.5 + (k / 64) - 4.0) * 2.0
+        if absf(d) < 3.0 { added = added + exp(0.0 - 3.0 * d * d) / 64.0 }
+        k = k + 1
+    }
+    check("what a frame knows on the whole, at half the size (${mean}, added up ${added * added})", absf(mean - added * added) < 0.0005)
+    on = upscaletime.frames_kept(vec2(7.5, 3.5))
+    half = upscaletime.frames_kept(vec2(7.0, 3.5))
+    both = upscaletime.frames_kept(vec2(8.0, 4.0))
+    check("a history read on its pixels counts for all its frames, half a pixel off for one, off both ways for half (${on}, ${half}, ${both})",
+          absf(on - upscaletime.MOST) < 0.001 && absf(half - 1.0) < 0.001 && absf(both - 0.5) < 0.001)
+    check("the nudge's round: 32 places at half the size, 8 at the frame's own, 64 at the most",
+          upscaletime.nudge_places(2.0) == 32 && upscaletime.nudge_places(1.0) == 8 && upscaletime.nudge_places(4.0) == 64)
+
+    // ── what stays as it was ──
+    full = full_size(FLAT, 0)
+    run = over_time(FLAT, 0, 6, null, 0)
+    off = root_error(run, full, 0)
+    check("a flat area comes out as it went in (${off})", off < 0.001)
+    free(run)
+    run = over_time(FLAT, 0, 1, null, 0)
+    first = upscaletime.read_state((run as float[])[3])
+    check("a cut starts with this frame alone (${first.y} frame, at ${first.x})",
+          root_error(run, full, 0) < 0.001 && first.y == 1.0 && absf(first.x - 50.0) < 1.0)
+    free(run)
+    free(full)
+
+    // ── what stands still, and what the camera goes past ──
+    nearer_than_space("a disc", DISC, 0, 0.6)
+    nearer_than_space("stripes finer than the scene's texels", STRIPES, 0, 0.5)
+    // Straight edges between two lights are what the spatial one draws best,
+    // and a wall going by leaves few frames to gather: they have to be worth
+    // more than the last of them alone.
+    full = full_size(PAST, 0)
+    run = over_time(PAST, 0, ROUND, null, 0)
+    alone = over_time(PAST, 0, 1, null, 0)
+    space = by_space(PAST, 0)
+    many = root_error(run, full, 3)
+    one = root_error(alone, full, 3)
+    println("       a wall passed at 1.7 pixels a frame: over time ${many}, from its last frame ${one}, by the spatial upscaler ${root_error(space, full, 3)}")
+    check("a wall passed at 1.7 pixels a frame: nearer the full-size picture than its last frame alone (${many} < ${one})", many < one)
+    free(full)
+    free(run)
+    free(alone)
+    free(space)
+
+    // ── a lamp ──
+    run = over_time(LAMP, 0, ROUND, null, 0)
+    px = run as float[]
+    bad = 0
+    most = 0.0
+    i = 0
+    while i < OW * OH * 4 {
+        if px[i] != px[i] || i % 4 != 3 && px[i] < 0.0 { bad = bad + 1 }
+        if i % 4 == 0 && px[i] > most { most = px[i] }
+        i = i + 1
+    }
+    check("a lamp a hundred times its ground stays within it (${bad} bad, the most ${most})", bad == 0 && most <= 101.0 && most > 90.0)
+    free(run)
+
+    // ── ground uncovered ──
+    // At frame 24 the block covers 12 to 24; its near side is at 12, so the
+    // three pixels before that were uncovered this frame.
+    full = full_size(PASSING, 24)
+    run = over_time(PASSING, 24, 40, null, 0)
+    px = run as float[]
+    want = full as float[]
+    left_in = 0.0
+    counted = 0.0
+    y = 2
+    while y < 28 {
+        x = 6
+        while x < 10 {
+            // Between the stripes' edges, where the ground is one light.
+            if want[y * OW + x] == want[(y - 2) * OW + x] && want[y * OW + x] == want[(y + 2) * OW + x] {
+                d = absf(px[(y * OW + x) * 4] - want[y * OW + x])
+                if d > left_in { left_in = d }
+                counted = counted + 1.0
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    check("ground a passing thing uncovered shows none of it (${left_in} over ${counted} pixels)", left_in < 0.02 && counted > 20.0)
+    fresh = upscaletime.read_state(px[(12 * OW + 10) * 4 + 3])
+    // The block has yet to come to this one.
+    old = upscaletime.read_state(px[(12 * OW + 36) * 4 + 3])
+    check("its history starts again (${fresh.y} frames), and older ground's is long (${old.y})", fresh.y <= 2.0 && old.y >= 8.0)
+    free(run)
+    free(full)
+
+    // ── what goes with the camera ──
+    run = over_time(FOLLOWED, 0, 40, null, 0)
+    px = run as float[]
+    body = upscaletime.read_state(px[(15 * OW + 20) * 4 + 3])
+    ahead = upscaletime.read_state(px[(3 * OW + 30) * 4 + 3])
+    // The ground's is read between its pixels, and counts for as many frames as
+    // that leaves whole, and this one.
+    grown = 1.0 + 1.3 / 50.0
+    kept = upscaletime.frames_kept(vec2(20.0 + 10.5 / grown, 15.0 - 11.5 / grown))
+    check("what goes with the camera keeps its history (${body.y} frames), and the ground what its reads leave (${ahead.y})",
+          body.y == upscaletime.MOST && ahead.y == floor(kept + 1.5))
+    free(run)
+
+    // ── a wire a quarter of a texel wide ──
+    watch = calloc(ROUND, 8)
+    run = over_time(WIRE, 0, ROUND * 3, watch, 15 * OW + 20)
+    full = full_size(WIRE, 0)
+    lit = (full as float[])[15 * OW + 20]
+    low, high, average = extent(watch)
+    println("       a wire's pixel over a round: ${low} to ${high}, on the whole ${average}; it covers ${lit}")
+    free(run)
+    run = over_time(DRAWN_WIRE, 0, ROUND * 3, watch, 15 * OW + 20)
+    drawn_low, drawn_high, drawn_average = extent(watch)
+    println("       the same painted on what is behind it: ${drawn_low} to ${drawn_high}, on the whole ${drawn_average}")
+    check("a wire settles to the light it covers (${average} of ${lit})", absf(average - lit) < lit * 0.25)
+    check("and stays there (${high - low} from its least to its most)", high - low < lit * 0.35)
+    free(run)
+    free(full)
+    free(watch)
+
+    // ── the GLSL ──
+    empty = Texture { image: null }
+    blank = upscaletime.upscale_time(empty, empty, empty, empty, vec2(0.0, 0.0), vec2(0.0, 0.0), vec2(0.0, 0.0), 0.0, 0.0, 0.0,
+                                     vec2(0.0, 0.0), zero_mat4())
+    check("four samplers in the order the body reads them",
+          gpu.samplers_count(blank) == 4 && gpu.samplers_name(blank, 0) == "screen" && gpu.samplers_name(blank, 1) == "depth" &&
+          gpu.samplers_name(blank, 2) == "velocity" && gpu.samplers_name(blank, 3) == "history")
+    golden_is(gpu.emit_glsl(blank, gpu.VULKAN), "tests/fixtures/gpu/upscale_time.frag")
+    golden_is(gpu.emit_glsl(blank, gpu.GL), "tests/fixtures/gpu/upscale_time_gl.frag")
+    compiles("upscale_time", gpu.emit_glsl(blank, gpu.VULKAN), "frag", false)
+    compiles("upscale_time_gl", gpu.emit_glsl(blank, gpu.GL), "frag", true)
+    gpu.shader_free(blank)
+
+    if g_failures == 0 {
+        println("upscale_time: all checks passed (${g_checks})")
+        return
+    }
+    println("upscale_time: ${g_failures} of ${g_checks} checks failed")
+    exit(1)
+}
+
+// The least, the most and the mean of a round's values.
+extent(values: ptr) -> {
+    v = values as float[]
+    low = v[0]
+    high = v[0]
+    sum = 0.0
+    i = 0
+    while i < ROUND {
+        if v[i] < low { low = v[i] }
+        if v[i] > high { high = v[i] }
+        sum = sum + v[i]
+        i = i + 1
+    }
+    return low, high, sum / ROUND
+}
