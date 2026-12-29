@@ -475,7 +475,12 @@ their standalone builds.
 
 On macOS `ci.sh` runs the headless programs under `leaks --atExit` and
 fails on a lost allocation whose stack is the engine's; a system retain
-cycle from a GPU context is reported apart (`AE3D_SKIP_LEAKS=1` skips it). The three runners (Linux with GTK 4
+cycle from a GPU context is reported apart (`AE3D_SKIP_LEAKS=1` skips it).
+On the hosted Macs that is a suite's only run: it passes on its own line,
+"all checks passed", with a whole heap report after it, and one without
+either is run again by itself and judged by that. Suites that read a clock
+or draw through OpenGL keep a run of their own (`one_run` in
+`scripts/leak_workers.sh`; `AE3D_CI_ONE_RUN=0` for two runs of each). The three runners (Linux with GTK 4
 and a software Vulkan, macOS with MoltenVK, Windows under MSYS2 UCRT64)
 build every C file alone with warnings as errors, because every
 Windows-only assumption in the tree survived exactly as long as there was
