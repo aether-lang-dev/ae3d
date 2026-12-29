@@ -155,34 +155,6 @@ vec3 ae3d_shaders_skydome_night_sky(vec3 dir, vec3 moon, float night) {
     return add * night;
 }
 
-vec3 ae3d_shaders_skydome_sky_at(vec3 dir, sampler2D skybox, int kind, vec3 sky_sun, vec3 cloud_sun, vec3 cloud_sun_colour, float turbidity, vec3 flat_colour, float overcast, vec3 overcast_colour) {
-    vec3 sky_colour = flat_colour;
-    vec3 broad = flat_colour;
-    if (kind == 1) {
-        vec3 hour_sun = normalize(sky_sun);
-        sky_colour = ae3d_shaders_skydome_procedural_sky(dir, hour_sun, cloud_sun_colour, turbidity);
-        float night = 1.0 - smoothstep(-0.14, -0.02, hour_sun.y);
-        sky_colour = sky_colour + ae3d_shaders_skydome_night_sky(dir, normalize(cloud_sun), night);
-        broad = sky_colour;
-    } else {
-        float theta = atan(dir.z, dir.x);
-        float phi = asin(dir.y);
-        float u = (theta + 3.14159265) / 6.28318531;
-        float v = (phi + 1.57079633) / 3.14159265;
-        if (kind != 2) {
-            sky_colour = textureLod(skybox, vec2(u, v), 0.0).rgb;
-        }
-        if (overcast > 0.0) {
-            broad = textureLod(skybox, vec2(u, v), 4.0).rgb;
-        }
-    }
-    if (overcast > 0.0) {
-        float luma = dot(broad, vec3(0.299, 0.587, 0.114));
-        sky_colour = mix(sky_colour, overcast_colour * (0.35 + 0.65 * luma), clamp(overcast, 0.0, 1.0));
-    }
-    return sky_colour;
-}
-
 float ae3d_shaders_skydome_aces_inverse(float y_in) {
     float y = clamp(y_in, 0.0, 0.9999);
     float a = 2.51 - 2.43 * y;
@@ -197,6 +169,49 @@ float ae3d_shaders_skydome_srgb_decode(float c) {
 vec3 ae3d_shaders_skydome_display_radiance(vec3 shown) {
     vec3 c = clamp(shown, vec3(0.0), vec3(1.0));
     return vec3(ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.x)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.y)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.z)));
+}
+
+float ae3d_shaders_skydome_clear_brightness(sampler2D skybox, int kind, vec3 sky_sun, vec3 cloud_sun_colour, float turbidity, vec3 flat_colour) {
+    vec3 seen = flat_colour;
+    if (kind == 1) {
+        vec3 hour_sun = normalize(sky_sun);
+        vec2 aside = normalize(vec2(0.0 - hour_sun.z, hour_sun.x) + vec2(0.00001)) * 0.8660254;
+        seen = ae3d_shaders_skydome_procedural_sky(vec3(aside.x, 0.5, aside.y), hour_sun, cloud_sun_colour, turbidity);
+    }
+    if (kind == 0) {
+        seen = (textureLod(skybox, vec2(0.125, 0.6666667), 6.0).rgb + textureLod(skybox, vec2(0.375, 0.6666667), 6.0).rgb + textureLod(skybox, vec2(0.625, 0.6666667), 6.0).rgb + textureLod(skybox, vec2(0.875, 0.6666667), 6.0).rgb) * 0.25;
+    }
+    return dot(seen, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 ae3d_shaders_skydome_covered_sky(float up, float clear, vec3 overcast_colour) {
+    return ae3d_shaders_skydome_display_radiance(overcast_colour * (0.35 + 0.65 * clear)) * (0.5 + clamp(up, 0.0, 1.0));
+}
+
+vec3 ae3d_shaders_skydome_sky_at(vec3 dir, sampler2D skybox, int kind, vec3 sky_sun, vec3 cloud_sun, vec3 cloud_sun_colour, float turbidity, vec3 flat_colour, float overcast, vec3 overcast_colour) {
+    vec3 radiance = vec3(0.0);
+    if (overcast < 1.0) {
+        vec3 sky_colour = flat_colour;
+        if (kind == 1) {
+            vec3 hour_sun = normalize(sky_sun);
+            sky_colour = ae3d_shaders_skydome_procedural_sky(dir, hour_sun, cloud_sun_colour, turbidity);
+            float night = 1.0 - smoothstep(-0.14, -0.02, hour_sun.y);
+            sky_colour = sky_colour + ae3d_shaders_skydome_night_sky(dir, normalize(cloud_sun), night);
+        }
+        if (kind == 0) {
+            float theta = atan(dir.z, dir.x);
+            float phi = asin(dir.y);
+            float u = (theta + 3.14159265) / 6.28318531;
+            float v = (phi + 1.57079633) / 3.14159265;
+            sky_colour = textureLod(skybox, vec2(u, v), 0.0).rgb;
+        }
+        radiance = ae3d_shaders_skydome_display_radiance(sky_colour);
+    }
+    if (overcast > 0.0) {
+        float clear = ae3d_shaders_skydome_clear_brightness(skybox, kind, sky_sun, cloud_sun_colour, turbidity, flat_colour);
+        radiance = mix(radiance, ae3d_shaders_skydome_covered_sky(dir.y, clear, overcast_colour), clamp(overcast, 0.0, 1.0));
+    }
+    return radiance;
 }
 
 float ae3d_shaders_skydome_cloud_phase(float cos_angle, float g) {
@@ -265,7 +280,7 @@ float ae3d_shaders_skydome_cloud_sun_shade(vec3 p, vec3 sun, float cover, vec2 d
     return shade;
 }
 
-vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, vec2 drift, float dither, float near_steps, float far_steps, vec3 eye, vec3 cloud_sun, vec3 cloud_sun_colour, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
+vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_radiance, float overcast, float cover, vec2 drift, float dither, float near_steps, float far_steps, vec3 eye, vec3 cloud_sun, vec3 cloud_sun_colour, sampler2D cloud_weather, sampler3D cloud_shape, sampler3D cloud_detail) {
     if (cover <= 0.0 || dir.y <= 0.04) {
         return vec4(0.0);
     }
@@ -276,10 +291,11 @@ vec4 ae3d_shaders_skydome_clouds_along(vec3 dir, vec3 sky_colour, float cover, v
     float coarse = fine * 3.0;
     vec3 sun = normalize(cloud_sun);
     vec3 sun_light = cloud_sun_colour * (0.9 / 3.14159265);
-    vec3 sky_radiance = ae3d_shaders_skydome_display_radiance(sky_colour);
-    float sky_shown = dot(sky_colour, vec3(0.299, 0.587, 0.114));
+    float sky_shown = dot(ae3d_shaders_skydome_shown_of(sky_radiance), vec3(0.299, 0.587, 0.114));
     float sky_bright = dot(sky_radiance, vec3(0.299, 0.587, 0.114));
     vec3 sky_light = mix(sky_radiance, vec3(sky_bright * 1.6), 0.35 * clamp(sky_shown * 2.5, 0.0, 1.0));
+    float covered = clamp(overcast, 0.0, 1.0);
+    sky_light = mix(sky_light, sky_radiance / 0.449, covered);
     float cos_angle = dot(dir, sun);
     float phase0 = mix(ae3d_shaders_skydome_cloud_phase(cos_angle, 0.5), ae3d_shaders_skydome_cloud_phase(cos_angle, -0.25), 0.30) * 12.566;
     float phase1 = mix(ae3d_shaders_skydome_cloud_phase(cos_angle, 0.25), ae3d_shaders_skydome_cloud_phase(cos_angle, -0.125), 0.30) * 12.566;
@@ -338,7 +354,7 @@ layout(location = 0) out vec4 FragColor;
 
 void main() {
     vec3 dir = ae3d_shaders_skydome_texel_direction(gl_FragCoord.xy / 256.0, 256.0);
-    vec3 sky_colour = ae3d_shaders_skydome_sky_at(dir, skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
-    vec4 clouds = ae3d_shaders_skydome_clouds_along(dir, sky_colour, cloud_cover, cloud_drift, ae3d_shaders_skydome_cloud_dither(gl_FragCoord.xy), 32.0, 64.0, eye, cloud_sun, cloud_sun_colour, cloud_weather, cloud_shape, cloud_detail);
-    FragColor = vec4(ae3d_shaders_skydome_display_radiance(sky_colour) * (1.0 - clouds.w) + clouds.rgb, 1.0);
+    vec3 behind = ae3d_shaders_skydome_sky_at(dir, skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
+    vec4 clouds = ae3d_shaders_skydome_clouds_along(dir, behind, overcast, cloud_cover, cloud_drift, ae3d_shaders_skydome_cloud_dither(gl_FragCoord.xy), 32.0, 64.0, eye, cloud_sun, cloud_sun_colour, cloud_weather, cloud_shape, cloud_detail);
+    FragColor = vec4(behind * (1.0 - clouds.w) + clouds.rgb, 1.0);
 }
