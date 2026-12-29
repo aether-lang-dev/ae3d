@@ -6,3 +6,5 @@
 - The editor's interactive drive ends after a press that is not answered in
   120 s, with the reason, and notes an answer that came late. It ran into its
   900 s limit once with nothing in its log (#2052).
+  A drive still going after 420 s has its own threads read, since three hung
+  before their first line, and is stopped after 600 s: it takes 100 to 136 s.
