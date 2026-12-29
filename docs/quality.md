@@ -124,6 +124,10 @@ gives back exactly what the scene asked for. `engine.ssao`, `engine.bloom` and
 `engine.volumetric_fog` read what the scene asked; `engine.gi` reads what is in
 force. A level never turns an effect on that the scene did not ask for.
 
+A level that draws below the window's size upscales with the spatial upscaler.
+A program that asked for the one over time (`engine.UPSCALER_TEMPORAL`, #2028)
+keeps it: no level turns that one on or off.
+
 MSAA is made when the engine starts (a menu says "applies on restart"); the
 rest change at the next frame. The shadow maps' size among them (#1463): on
 Vulkan the frame after it is set makes the sun's cascades' atlas again at the

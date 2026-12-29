@@ -617,16 +617,18 @@ not bodies at all but a model each, stepped with the world.
   as dark as the tyre slipped there (`mark_dark`, #2087): nothing at the
   peak, all of it from twice the peak's slip (`MARK_FULL`). A tyre that
   touches its peak for one step leaves nothing, and a mark comes in and goes
-  out with no edge across the road. Water over the road's texture
-  (`engine.set_wetness`) keeps the tread off it: marks are fainter and the
-  smoke thinner by that share, and a flooded road takes neither (#2041); `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
+  out with no edge across the road; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
   slow slide does not billow. A lock-up is a blue-grey haze seen through:
   born about the tread's width, grown to about the wheel's size, gone in 0.35
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
   (`SMOKE_CLEARED`, 25 m/s) (#1554). Smoke and spray drift with the world's
-  wind, 0.7 of it so near the road (`wind`, #1948). All of it
+  wind, 0.7 of it so near the road (`wind`, #1948). Rubber is worn off and
+  heated where the tread touches the road and not the film on it, so marks
+  are fainter and smoke is thinner by the scene's wetness (`engine.wetness`),
+  and under a full film, or so near one that no mark could be seen
+  (`MARK_SEEN`), there is neither (#2041). All of it
   is the game's to state (#1894): `look = car.tyre_smoke()` is the look a car
   starts with, its sizes in the tyre's own widths and radii so one look serves
   a kart and a lorry; change its fields and `set_tyre_smoke(c, look)`, before or

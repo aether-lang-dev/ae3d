@@ -26,6 +26,7 @@
 #include "sl_consts.h"
 #include "sl_dlss.h"
 #include "sl_dlss_d.h"
+#include "sl_dlss_g.h"
 #include "sl_reflex.h"
 
 static char g_error[512];
@@ -58,6 +59,12 @@ static PFun_slReflexSetOptions *p_slReflexSetOptions;
 static PFun_slPCLSetMarker *p_slPCLSetMarker;
 static int g_wanted;                /* AE3D_DLSS_WANT_*, before the load */
 static bool g_latency_asked;        /* its plugins were asked for with the runtime */
+static PFun_slSetFeatureLoaded *p_slSetFeatureLoaded;
+static PFun_slDLSSGSetOptions *p_slDLSSGSetOptions;
+static PFun_slDLSSGGetState *p_slDLSSGGetState;
+static bool g_frames_asked;         /* its plugin was asked for with the runtime */
+static bool g_frames_loaded;        /* and stands in the next swapchain's place */
+static bool g_frames_made;          /* it was on: it holds images */
 
 static void fail(const char *what, sl::Result result) {
     snprintf(g_error, sizeof(g_error), "%s (sl::Result %u)", what, (unsigned)result);
@@ -146,7 +153,20 @@ extern "C" int ae3d_dlss_latency_installed(const char *directory) {
 #endif
 }
 
-extern "C" void ae3d_dlss_want(int parts) { g_wanted = parts; }
+extern "C" int ae3d_dlss_frames_installed(const char *directory) {
+#if defined(_WIN32)
+    static const char *const files[] = { "sl.dlss_g.dll", "nvngx_dlssg.dll" };
+    return ae3d_dlss_latency_installed(directory) && files_in(directory, files, 2) ? 1 : 0;
+#else
+    (void)directory;
+    return 0;
+#endif
+}
+
+extern "C" void ae3d_dlss_want(int parts) {
+    if (parts & AE3D_DLSS_WANT_FRAMES) parts |= AE3D_DLSS_WANT_LATENCY;
+    g_wanted = parts;
+}
 
 extern "C" int ae3d_dlss_load(const char *directory) {
 #if !defined(_WIN32)
@@ -158,7 +178,7 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     wchar_t wdir[1024];
     const wchar_t *plugin_paths[1];
     sl::Preferences pref{};
-    sl::Feature features[4] = { sl::kFeatureDLSS };
+    sl::Feature features[5] = { sl::kFeatureDLSS };
     uint32_t count = 1;
     sl::Result result;
 
@@ -183,8 +203,9 @@ extern "C" int ae3d_dlss_load(const char *directory) {
     p_slGetFeatureFunction = (PFun_slGetFeatureFunction *)load_symbol("slGetFeatureFunction");
     p_slGetNewFrameToken = (PFun_slGetNewFrameToken *)load_symbol("slGetNewFrameToken");
     p_slEvaluateFeature = (PFun_slEvaluateFeature *)load_symbol("slEvaluateFeature");
+    p_slSetFeatureLoaded = (PFun_slSetFeatureLoaded *)load_symbol("slSetFeatureLoaded");
     g_gipa = load_symbol("vkGetInstanceProcAddr");
-    if (!p_slInit || !p_slFreeResources || !p_slShutdown || !p_slIsFeatureSupported || !p_slSetTagForFrame || !p_slSetConstants ||
+    if (!p_slInit || !p_slSetFeatureLoaded || !p_slFreeResources || !p_slShutdown || !p_slIsFeatureSupported || !p_slSetTagForFrame || !p_slSetConstants ||
         !p_slGetFeatureFunction || !p_slGetNewFrameToken || !p_slEvaluateFeature || !g_gipa) {
         snprintf(g_error, sizeof(g_error), "sl.interposer.dll is missing an export");
         return 0;
@@ -212,6 +233,12 @@ extern "C" int ae3d_dlss_load(const char *directory) {
         features[count++] = sl::kFeatureReflex;
         features[count++] = sl::kFeaturePCL;
     }
+    /* Frames between the drawn ones, on top of those marks. It is loaded with
+       the device, which it asks queues and extensions of, and taken out
+       before the first swapchain (ae3d_dlss_frames_load). */
+    g_frames_asked = g_latency_asked && (g_wanted & AE3D_DLSS_WANT_FRAMES) && ae3d_dlss_frames_installed(directory) != 0;
+    g_frames_loaded = g_frames_asked;
+    if (g_frames_asked) features[count++] = sl::kFeatureDLSS_G;
     pref.numFeaturesToLoad = count;
     pref.applicationId = 231313132;   /* the SDK sample's: NGX wants one; a shipped game gets its own from NVIDIA */
     pref.engine = sl::EngineType::eCustom;
@@ -617,8 +644,143 @@ extern "C" double ae3d_dlss_latency_ms(void) {
     return frames ? total / frames / 1000.0 : 0.0;
 }
 
+/* --- Frame Generation --------------------------------------------------------- */
+
+/* Its functions, asked of the plugin each time it was loaded again. */
+static int frames_functions(void) {
+    sl::Result result;
+    if (!g_frames_loaded) { snprintf(g_error, sizeof(g_error), "frame generation is not loaded"); return 0; }
+    if (p_slDLSSGSetOptions && p_slDLSSGGetState) return 1;
+    result = p_slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", (void *&)p_slDLSSGSetOptions);
+    if (result != sl::Result::eOk) { fail("slDLSSGSetOptions missing", result); return 0; }
+    result = p_slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", (void *&)p_slDLSSGGetState);
+    if (result != sl::Result::eOk) { fail("slDLSSGGetState missing", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_frames_supported(void *vk_physical_device) {
+    sl::AdapterInfo adapter{};
+    sl::Result result;
+    if (!g_ready) return 0;
+    if (!g_frames_asked) {
+        if (g_wanted & AE3D_DLSS_WANT_FRAMES)
+            snprintf(g_error, sizeof(g_error), "sl.dlss_g.dll, nvngx_dlssg.dll and Reflex's files are not beside sl.interposer.dll");
+        else
+            snprintf(g_error, sizeof(g_error), "frame generation was not asked for before Vulkan started");
+        return 0;
+    }
+    adapter.vkPhysicalDevice = vk_physical_device;
+    result = p_slIsFeatureSupported(sl::kFeatureDLSS_G, adapter);
+    switch (result) {
+    case sl::Result::eOk: return 1;
+    case sl::Result::eErrorOSOutOfDate: fail("frame generation needs a newer Windows", result); break;
+    case sl::Result::eErrorOSDisabledHWS:
+        fail("frame generation needs hardware-accelerated GPU scheduling, which is off in Windows' graphics settings", result);
+        break;
+    case sl::Result::eErrorDriverOutOfDate: fail("frame generation needs a newer graphics driver", result); break;
+    case sl::Result::eErrorNoSupportedAdapterFound:
+    case sl::Result::eErrorAdapterNotSupported: fail("frame generation does not run on this graphics card", result); break;
+    default: fail("frame generation is not supported here", result); break;
+    }
+    return 0;
+}
+
+extern "C" int ae3d_dlss_frames_load(int on) {
+    sl::Result result;
+    if (!g_ready || !g_frames_asked) return !on;
+    if (g_frames_loaded == (on != 0)) return 1;
+    result = p_slSetFeatureLoaded(sl::kFeatureDLSS_G, on != 0);
+    if (result != sl::Result::eOk) { fail("slSetFeatureLoaded failed for frame generation", result); return 0; }
+    g_frames_loaded = on != 0;
+    p_slDLSSGSetOptions = NULL;
+    p_slDLSSGGetState = NULL;
+    return 1;
+}
+
+extern "C" int ae3d_dlss_frames_options(int frames) {
+    sl::DLSSGOptions options{};
+    sl::Result result;
+    if (!g_ready || !frames_functions()) return 0;
+    options.mode = frames > 0 ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+    options.numFramesToGenerate = frames > 0 ? (uint32_t)frames : 1;
+    /* Off for a menu and on again without a stutter; let go by
+       ae3d_dlss_frames_release. An interface over the whole frame is found
+       from its own picture, and nothing is made under it. */
+    options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff | sl::DLSSGFlags::eEnableFullscreenMenuDetection;
+    result = p_slDLSSGSetOptions(g_viewport, options);
+    if (result != sl::Result::eOk) { fail("slDLSSGSetOptions failed", result); return 0; }
+    if (frames > 0) g_frames_made = true;
+    return 1;
+}
+
+static int tag_two(const ae3d_dlss_image *first, sl::BufferType first_kind,
+                   const ae3d_dlss_image *second, sl::BufferType second_kind, void *command_buffer) {
+    sl::Resource res[2];
+    sl::Extent extent[2]{};
+    sl::Result result;
+    if (!g_ready || !g_frame || !first || !second) return 0;
+    resource(res[0], first);
+    resource(res[1], second);
+    extent[0].width = first->width;
+    extent[0].height = first->height;
+    extent[1].width = second->width;
+    extent[1].height = second->height;
+    sl::ResourceTag tags[2] = {
+        sl::ResourceTag(&res[0], first_kind, sl::ResourceLifecycle::eValidUntilPresent, &extent[0]),
+        sl::ResourceTag(&res[1], second_kind, sl::ResourceLifecycle::eValidUntilPresent, &extent[1]),
+    };
+    result = p_slSetTagForFrame(*g_frame, g_viewport, tags, 2, (sl::CommandBuffer *)command_buffer);
+    if (result != sl::Result::eOk) { fail("slSetTagForFrame failed for frame generation", result); return 0; }
+    return 1;
+}
+
+extern "C" int ae3d_dlss_frames_inputs(const ae3d_dlss_image *depth, const ae3d_dlss_image *motion, void *command_buffer) {
+    return tag_two(depth, sl::kBufferTypeDepth, motion, sl::kBufferTypeMotionVectors, command_buffer);
+}
+
+extern "C" int ae3d_dlss_frames_pictures(const ae3d_dlss_image *scene, const ae3d_dlss_image *interface_over, void *command_buffer) {
+    return tag_two(scene, sl::kBufferTypeHUDLessColor, interface_over, sl::kBufferTypeUIColorAndAlpha, command_buffer);
+}
+
+extern "C" int ae3d_dlss_frames_state(int *shown, int *most, int *least) {
+    static const struct { sl::DLSSGStatus status; const char *words; } wrong[] = {
+        { sl::DLSSGStatus::eFailResolutionTooLow, "the frame is smaller than frame generation takes" },
+        { sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime, "frame generation finds no Reflex on" },
+        { sl::DLSSGStatus::eFailHDRFormatNotSupported, "frame generation does not take the swapchain's format" },
+        { sl::DLSSGStatus::eFailCommonConstantsInvalid, "frame generation was given a camera it cannot use" },
+        { sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled, "frame generation did not follow the swapchain's images" },
+    };
+    sl::DLSSGState state{};
+    sl::Result result;
+    if (!g_ready || !frames_functions()) return 0;
+    result = p_slDLSSGGetState(g_viewport, state, NULL);
+    if (result != sl::Result::eOk) { fail("slDLSSGGetState failed", result); return 0; }
+    if (shown) *shown = (int)state.numFramesActuallyPresented;
+    if (most) *most = (int)state.numFramesToGenerateMax;
+    if (least) *least = (int)state.minWidthOrHeight;
+    if (state.status == sl::DLSSGStatus::eOk) return 1;
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+        if (((uint32_t)state.status & (uint32_t)wrong[i].status) == 0) continue;
+        snprintf(g_error, sizeof(g_error), "%s (sl::DLSSGStatus %u)", wrong[i].words, (unsigned)state.status);
+        return 0;
+    }
+    snprintf(g_error, sizeof(g_error), "frame generation stopped (sl::DLSSGStatus %u)", (unsigned)state.status);
+    return 0;
+}
+
+extern "C" void ae3d_dlss_frames_release(void) {
+    sl::DLSSGOptions options{};
+    sl::Result released;
+    if (!g_ready || !g_frames_loaded || !g_frames_made) return;
+    if (p_slDLSSGSetOptions) p_slDLSSGSetOptions(g_viewport, options);
+    released = p_slFreeResources(sl::kFeatureDLSS_G, g_viewport);
+    if (released != sl::Result::eOk) fail("slFreeResources failed for frame generation", released);
+    g_frames_made = false;
+}
+
 extern "C" void ae3d_dlss_shutdown(void) {
     if (!g_ready) return;
+    ae3d_dlss_frames_release();
     ae3d_dlss_denoiser_release();
     if (g_evaluated) {
         sl::Result released = p_slFreeResources(sl::kFeatureDLSS, g_viewport);
@@ -638,4 +800,8 @@ extern "C" void ae3d_dlss_shutdown(void) {
     p_slReflexSetOptions = NULL;
     p_slPCLSetMarker = NULL;
     g_latency_asked = false;
+    p_slDLSSGSetOptions = NULL;
+    p_slDLSSGGetState = NULL;
+    g_frames_asked = false;
+    g_frames_loaded = false;
 }

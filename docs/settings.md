@@ -206,8 +206,10 @@ PBR Neutral at 1920?1080. The camera stays still while the script takes
 median and 95th percentile GPU times for the composite and all post
 processing. Use the same hardware and graphics settings for comparisons.
 
-For a spatial comparison, choose 75% render scale, then alternate
-Bilinear and Spatial. Sharpening applies only to Spatial. On a Vulkan
+For a comparison of the upscalers, choose 75% render scale, then alternate
+Bilinear, Spatial and Temporal (the engine's own over time, Vulkan;
+[rendering.md](rendering.md#the-upscaler-over-time)). Sharpening applies to the
+last two. On a Vulkan
 build with Streamline, select DLSS Ultra Performance, Performance, Balanced, Quality or
 DLAA and restart to load the runtime. Once loaded you can switch
 between modes live. The status shows the active scale and whether DLSS
@@ -230,7 +232,11 @@ both as it starts: a device with fewer than six is drawn as ever, without the
 denoiser's four pictures in its shaders, and is refused the denoiser in words.
 
 Low latency ([rendering.md](rendering.md#low-latency)) takes a restart to
-begin with too, then goes off, on and on with boost live.
+begin with too, then goes off, on and on with boost live. So does frame
+generation ([rendering.md](rendering.md#frame-generation)), which also needs a
+Vulkan present of Mailbox or Immediate: with FIFO the choice is kept and none
+are made. 2x is one frame made for each one drawn; a machine that makes fewer
+than was chosen makes as many as it can.
 
 Allowing a scene effect leaves its actual use up to the scene. Reset
 preserves the selected preset and clears the overrides in one update.
