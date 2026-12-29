@@ -36,6 +36,58 @@ figure's feet plant: the step each frame is the bank's pace, not a number
 chosen to look right. `gltf.bake_bank` strikes any glTF clip into a bank,
 so a figure from a public pack is a horde in one call (`examples/gltf_crowd.ae`).
 
+### Drawn by its clusters
+
+The copies posed from a bank are cut into clusters as a prop's are
+([rendering.md](rendering.md)): the camera, each of the sun's cascades and
+each lamp's face draw the clusters they reach, and a crowd behind the camera
+draws nothing (#2065, Vulkan). A figure reaches past its bind pose, so a copy
+is bounded by the bank and not by the mesh: `core.model_posed_sphere(m)` is
+the sphere the mesh stays in at every frame of the bank and between any two,
+worked out once from what hangs on each bone and where the bank takes it.
+
+A prop's clusters wait until it stands still. A crowd's are kept while it
+walks: each frame its clusters' spheres are fitted to where the copies are,
+and the crowd is cut again only once the people of a cluster have gone apart,
+by half a metre and a quarter more than they were. A crowd whose phases alone
+go on is not touched.
+
+Distance levels go with the clusters. They are given as to any instanced
+model, and draw through the crowd's own pipelines with the same bank, phases,
+colours and data, so a level keeps its place in the walk:
+
+```aether
+people = core.model_clone(gltf.primitive(scene, 0))
+core.model_enable_instancing(people, 4000)
+core.model_set_pose_bank(people, bank, 48)
+core.model_enable_instance_phases(people)
+core.model_add_instance_lod_decimated(people, 0.03, 15.0)   // 3 cm cells past 15 m
+core.model_add_instance_lod_decimated(people, 0.08, 40.0)
+```
+
+The bank is set first: a level of a mesh with no skin is refused, and copies
+posed by one skeleton take none. `mesh_decimate` and `mesh_simplify` keep the
+skin.
+
+Measured on an RTX 4070 Ti at 1920x1080, 4x MSAA, Vulkan
+(`benchmarks/bench_posed_levels`): 4,000 people 2.5 m apart of 5,732
+triangles each, 3,005 past 15 m and 983 past 40 m, with the sun's cascades on,
+walking. Each figure is the median of 40 frames, scene pass and shadow pass in
+ms; other programs were building on the machine.
+
+| The camera | Drawn whole, as before | By clusters | And by levels |
+|---|---|---|---|
+| Among them | 13.5 and 10.3 | 12.5 and 3.8 | 6.8 and 1.1 |
+| At their edge, all in front | 11.1 and 10.3 | 11.6 and 5.3 | 6.4 and 1.3 |
+| At their edge, all behind | 4.5 and 11.7 | 0.54 and 0.09 | 0.54 and 0.09 |
+
+The processor's side of a frame went from 0.5 to 0.6 ms to 0.5 to 0.8 where
+they walk and are fitted every frame. Standing, only their phases going on, the
+card's times are the same.
+`tests/test_posed_levels.ae` holds the sphere to every vertex in every pose, the
+crowd in its clusters to the picture its figures make as models of their own,
+walking too, and every copy to being drawn once over the levels' borders.
+
 ## The horde's passes
 
 `ae3d.horde` is the crowd's simulation, in Aether over the columns and the

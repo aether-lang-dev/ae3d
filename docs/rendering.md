@@ -2135,7 +2135,8 @@ frame's exposure is steered from it, the way an eye adapts:
   to 320 texels across (OpenGL: a blit and `glGenerateMipmap`; Vulkan: a
   blit chain after the composite), read back two frames late through a
   ring of buffers, so nothing waits on the frame just drawn; each texel
-  then taken through the exposure its frame was drawn at and the tone
+  then taken through the exposure its frame was drawn at, less the scene's
+  compensation (below), and the tone
   curve, for the frame's mean linear luminance as it showed and the share
   of it near white (light averages where shown values do not, so the
   halving is of the light);
@@ -2178,9 +2179,18 @@ meter; on a spot over the box at full strength the box settles at the key
 A scene lit by physical light needs an exposure as a camera does: a night
 street under its lamps is stops darker than a noon square.
 `engine.set_exposure(e, stops)` (the Rendering component's `exposure`,
-saved with the scene) draws the frame at 2 to that, and with the
-adaptation on moves the key it settles toward and its range by as much.
-The zombie street is shown 1.5 stops up.
+saved with the scene) draws the frame at 2 to that.
+
+With the adaptation on it is a camera's exposure compensation (#2079): the
+frame is drawn that many stops over what the meter settles at, whatever is
+in it. The meter reads the frame's light without it, so its key, its budget
+of white and its range of stops are of the frame it would have drawn, and
+none of them takes the setting back. A meter that sees the bias answers it:
+under a covered sky over a quarter of the view, 0.6, 1.2 and 1.8 stops asked
+for gave 0.47, 0.46 and 0.46, because the sky's white met the budget each
+time, where a grey day under a pale sky is what a photographer adds a stop
+for. The sky goes nearer white by it, and the tone curve holds what it can: a
+sky settled at 0.57 of white shows at 0.77 a stop up, and keeps its shapes.
 
 The street's chase frame, 240 frames in, drawn at 2560x1440 (a 1280x720
 window on a 2x display, M1 Pro); a frame of a simulation stepped by the
@@ -4051,9 +4061,12 @@ What it leaves alone:
 - A stream that changes is drawn whole, in its own order, until it is
   still again. Clustering it again is one pass over its copies, 55 µs for
   2,401.
-- Some streams are never clustered: crowds, points, what blends (its
-  copies' order is the order they blend in), and streams of fewer than 32
-  copies, where the extra draws would cost more than they save.
+- Some streams are never clustered: points, what blends (its
+  copies' order is the order they blend in), copies posed by one skeleton,
+  and streams of fewer than 32 copies, where the extra draws would cost more
+  than they save.
+- A crowd posed from a pose bank is clustered as it moves, on Vulkan
+  ([crowds.md](crowds.md#drawn-by-its-clusters)). OpenGL draws it whole.
 - The pick pass draws a stream whole: it reads which copy is under a pixel,
   and the copy's place is turned back into the copy. On OpenGL 4.1, which
   has no first instance to draw from, each run points the copies'
@@ -4203,9 +4216,15 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   model's. Its materials are drawn in the opaque pass: a cutout is kept, a
   blend is not. Its own transform plays no part: it is drawn through the
   copies' matrices.
-- Levels need a clustered stream: still, opaque, not a crowd or points, of
-  32 copies or more. A stream that is moving is drawn whole at full detail
-  until it is still again.
+- Levels need a clustered stream: opaque and still, or a crowd posed from a
+  pose bank, standing or walking (Vulkan; OpenGL draws such a crowd at full
+  detail). A level those copies could never be drawn at is refused: the call
+  returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
+  So go levels for points, for a crowd sorted on the device, for copies posed
+  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
+  model with levels is clustered from one copy on, in four cells at the least,
+  where one without is left whole under 32 copies. A stream that is moving is
+  drawn whole at full detail until it is still again.
 - Both renderers, every pass above. OpenGL 4.1 has no first instance, so a
   level's runs point its vertex array's copy attributes at each run's first
   place, as the culling's do.
