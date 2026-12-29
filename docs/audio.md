@@ -152,6 +152,28 @@ volume that multiplies its sources'. `duck(e, bus, under, amount)` lowers
 `bus` to `amount` of its volume while any source on `under` plays, easing
 in and out over a quarter of a second.
 
+### A filter on a bus, and buses of your own (#2109)
+
+A listener inside something (a helmet, a cabin, a room behind glass) hears
+all that is outside it through one filter, and what is inside with it as it is.
+
+```
+inside = audio.bus_new(e, "inside the helmet", audio.EFFECTS)
+breath = audio.source(driver, "breath.wav", inside)
+audio.set_bus_filter(e, audio.EFFECTS, 0, audio.FILTER_LOW_PASS, 1500.0, 0.7071, 0.0)
+audio.set_bus_filter(e, audio.EFFECTS, 0, audio.FILTER_OFF, 0.0, 0.0, 0.0)   // the camera outside again
+```
+
+- **`set_bus_filter`** has two stages of its own, with a source's kinds
+  (`set_filter`). A source keeps both of its own. It glides over 50 ms, so a
+  cut between two cameras has no click.
+- **`bus_new`** makes a bus under one of the four, or under one made before.
+  It plays at its own volume times its parent's, with its parent's duck, so a
+  player's volume for effects reaches it. **Its parent's filter does not
+  reach it.** `bus_named` finds it again, and there is room for 28.
+- **`set_bus`** moves a source to another bus. In a scene file a source on a
+  bus of the game's own is written as on the one of the four it is under.
+
 ### A limiter on the whole mix (#1340)
 
 The buses sum, and a sum past full scale clips. Twenty engines, each at a
