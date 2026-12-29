@@ -1462,11 +1462,12 @@ kerbs as mesh colliders, its crates, bins and benches as dynamic bodies
 with the convex hull of their own mesh (built to the vertex budget a hull
 holds: a bevelled crate is 56 corners and more edges than the limit, so
 its hull is the tightest 32-vertex one); a car is built from hulls and
-driven on wheel joints; thirteen bystanders -- the pipeline's zombie
-figure, skin and clothes weighted to a rig of its own for each, worn by
-a ragdoll -- stand on the pavements and in the road or walk the
-pavements on the export's gait cycle, sprung or driven until the car's
-hit events name them, and fall as their ragdolls fall. The street is
+driven on wheel joints; thirteen bystanders, people on the animation
+pipeline (`ae3d.character`, the models of `resources/people`) with their
+bodies in the world, stand on the pavements and in the road or walk the
+pavements and turn back at the end of their stretch. They step round each
+other, step out a nudge from the car (`character.set_met`), go down awake
+from a hit, and get up after three seconds to walk on. The street is
 five blocks into a fog whole by 230 m; `AE3D_CAMX/Y/Z` and
 `AE3D_AIMX/Y/Z` place the camera by number. The chase camera hangs on a
 boom from over the car (`physics.camera_boom`) against the world's
