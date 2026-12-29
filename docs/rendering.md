@@ -3672,6 +3672,14 @@ its horizon:
 
 ![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
 
+And materials as they were (left) and as they are lit by the rules above: paint
+and lacquer, skin, snow, polished and brushed steel, cloth and rubber, on dry
+and wet ground, with the sun behind, low against the camera, and by one lamp at
+night. A highlight keeps its whole peak, a metal mirrors in its own colour, and
+the side away from a lamp is dark:
+
+![Eight materials under the sun, against it and by a lamp, before and after](images/materials-one-rule.jpg)
+
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
 
@@ -4357,9 +4365,30 @@ refits each frame the figure is selected. It consumes one slot in the
 existing skinned figure budget. Models outside the budget still cast
 into the shadow maps.
 
-Use an opaque, single-material mesh. Material groups, cutouts, morphs,
-an incompatible skin or a static mesh visible in ray reflections keep
-the original geometry. The full mesh stays resident for these cases.
+Use an opaque model. One with a cutout or a transparent material, morphs or
+an incompatible skin keeps the original geometry. The full mesh stays
+resident for these cases. A model of several materials gives the probes
+their mean, as it does without a proxy. With ray reflections on a static model is in the
+structure twice, its proxy for the rays above and its own mesh for the
+mirrors, which read its normals and UVs (#1993).
+
+An instanced model's copies need no proxy for their distance. Each is met
+at the level the camera draws it at (`core.model_add_instance_lod`), by
+every kind of ray, and one hidden past its last distance is not met. So a
+shadow agrees with the surface it falls on. A mirror loses nothing by it:
+the way from the eye over the glass to a copy is at least as long as the way
+straight to it, so no copy shows larger in a flat or bulging mirror than the
+picture draws it. A stand-in (`core.model_add_instance_stand_in`), a picture
+turned to the camera, is met as the mesh that casts its shadow.
+
+![Balls of 6,000 triangles in distance levels of 120 and 30 over a smooth floor, drawn as far as 60 m: on the left the rays met all of them at full detail, on the right as they are drawn](images/ray-levels.jpg)
+
+Over 9,600 standing copies of 20,000 triangles with two levels, at 1920x1080
+on an RTX 4070 Ti, the shadow, occlusion and mirror rays take 0.14 ms where
+they took 0.16 at full detail, and 0.09 with a proxy of 120 triangles, whose
+second set of records adds 0.02 ms to the structure. The camera going by at
+20 m/s has 40 records of 9,601 written a frame.
+
 A custom proxy costs extra GPU memory. The original mesh's vertex
 readback is unavailable while the ray pass poses only its proxy.
 
