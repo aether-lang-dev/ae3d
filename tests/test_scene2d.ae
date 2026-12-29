@@ -1,0 +1,329 @@
+// An ae2d scene laid over the frame (ae3d.scene2d) has to be on the frame
+// what ae2d's rasteriser made of it, on both renderers: the same bytes where
+// it is opaque, the frame and it blended where it is not, and the frame
+// alone where it has nothing.
+//
+// A white rounded rectangle, a half-transparent red one and a blue disc are
+// built as an ae2d scene and shown over a dark frame through an engine over
+// each renderer, offscreen. The frame is read back and held, pixel by pixel,
+// to what the blend of the layer's own pixels over the bare frame comes to:
+// premultiplied, a byte either way for the rounding. That one comparison
+// says the picture is the right way up, that its bytes went through no
+// colour curve, and that its edges are the rasteriser's and not a sampler's.
+// Then: a colour changed is a part of the picture drawn again and sent once;
+// a frame with nothing changed sends nothing; a frame it is not shown in is
+// the bare frame. The two renderers are held to each other.
+
+import tests.lib.drawcheck
+import std.mem
+import ae3d.core
+import ae3d.platform
+import ae3d.engine
+import ae3d.gl
+import ae3d.vulkan
+import ae3d.offscreen
+import ae3d.loader
+import ae3d.scene2d
+import ae3d.scene2d (Layer)
+import ae2d.scene
+import ae2d.draw
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern fflush(stream: ptr) -> int
+extern exit(code: int)
+
+const WIDTH = 320
+const HEIGHT = 180
+
+var g_checks = 0
+var g_failures = 0
+// OpenGL's frame with the layer on it, for Vulkan's to be held to.
+var g_opengl: ptr = null
+
+check(name: string, condition: bool) {
+    g_checks = g_checks + 1
+    if condition {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+    fflush(null)
+}
+
+phase(name: string) {
+    println("  -- ${name}")
+    fflush(null)
+}
+
+absolute(v: int) -> int { if v < 0 { return 0 - v } ; return v }
+
+channel(pixels: ptr, x: int, y: int, c: int) -> int {
+    return mem.get_uint8(pixels, (y * WIDTH + x) * 4 + c)
+}
+
+// The pipelined read hands back the frame before: asked twice.
+frame_of(backend: *Backend) -> ptr {
+    core.backend_frame_pixels(backend)
+    return core.backend_frame_pixels(backend)
+}
+
+copy_frame(pixels: ptr) -> ptr {
+    if pixels == null { return null }
+    copy = calloc(WIDTH * HEIGHT, 4)
+    mem.copy(copy, pixels, (WIDTH * HEIGHT * 4) as long)
+    return copy
+}
+
+// How far the frame is, at its worst channel, from the layer's own pixels
+// blended over the bare frame as premultiplied colour is, and how many
+// channels are more than `slack` off.
+against_blend(frame: ptr, bare: ptr, layer: ptr, slack: int) -> (int, int) {
+    worst = 0
+    off = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        a = mem.get_uint8(layer, i * 4 + 3)
+        c = 0
+        while c < 3 {
+            under = mem.get_uint8(bare, i * 4 + c)
+            want = mem.get_uint8(layer, i * 4 + c) + (under * (255 - a) + 127) / 255
+            if want > 255 { want = 255 }
+            d = absolute(mem.get_uint8(frame, i * 4 + c) - want)
+            if d > worst { worst = d }
+            if d > slack { off = off + 1 }
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return worst, off
+}
+
+differing(a: ptr, b: ptr, slack: int) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        if i % 4 != 3 && absolute(mem.get_uint8(a, i) - mem.get_uint8(b, i)) > slack { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// The page on a model, as a screen: a quad lying on the ground, seen from
+// above and behind, its page half red and half blue with a green square in
+// its top left. Each colour has to be on the frame where that part of the
+// page is in the world, and a ray from the eye to a place on the quad has to
+// come back as that place on the page.
+on_model(backend: *Backend, e: *Engine, cam: *Camera, light: *Light, name: string) {
+    eye = core.vec3(0.0, 9.0, 6.0)
+    core.camera_set_position(cam, eye)
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    page = scene2d.new(e, 256, 256)
+    s = scene2d.scene(page)
+    red = scene.scene_paint_solid(s, 230.0, 30.0, 30.0, 1.0)
+    blue = scene.scene_paint_solid(s, 30.0, 60.0, 230.0, 1.0)
+    green = scene.scene_paint_solid(s, 20.0, 220.0, 40.0, 1.0)
+    _l = scene.scene_rect(s, 0.0, 0.0, 128.0, 256.0, 0.0, 0.0, red)
+    right = scene.scene_rect(s, 128.0, 0.0, 256.0, 256.0, 0.0, 0.0, blue)
+    _m = scene.scene_rect(s, 0.0, 0.0, 64.0, 64.0, 0.0, 0.0, green)
+
+    quad = loader.quad(8.0, 8.0)
+    check("${name}: the page goes on a model as a screen", scene2d.screen(page, quad))
+    core.backend_add_model(backend, quad)
+    for f in 0..3 {
+        _k = scene2d.refresh(page)
+        core.backend_render(backend, cam, light)
+    }
+    shown = copy_frame(frame_of(backend))
+    // loader.quad: uv (0, 0) at its -x, -z corner, u along +x, v along +z.
+    corner = core.vec3(0.0 - 4.0, 0.0, 0.0 - 4.0)
+    across = core.vec3(8.0, 0.0, 0.0)
+    down = core.vec3(0.0, 0.0, 8.0)
+    if shown != null {
+        at_red = core.camera_world_to_screen(cam, core.vec3(0.0 - 2.0, 0.0, 2.0), WIDTH, HEIGHT)
+        at_blue = core.camera_world_to_screen(cam, core.vec3(2.0, 0.0, 2.0), WIDTH, HEIGHT)
+        at_green = core.camera_world_to_screen(cam, core.vec3(0.0 - 3.0, 0.0, 0.0 - 3.0), WIDTH, HEIGHT)
+        rr = channel(shown, at_red.x as int, at_red.y as int, 0) - channel(shown, at_red.x as int, at_red.y as int, 2)
+        bb = channel(shown, at_blue.x as int, at_blue.y as int, 2) - channel(shown, at_blue.x as int, at_blue.y as int, 0)
+        gg = channel(shown, at_green.x as int, at_green.y as int, 1) - channel(shown, at_green.x as int, at_green.y as int, 0)
+        println("  ${name}: on the quad, the page's left leans red by ${rr}, its right blue by ${bb}, its top left green by ${gg}")
+        check("${name}: the page's left half is where the quad's -x half is", rr > 80)
+        check("${name}: its right half where the +x half is", bb > 80)
+        check("${name}: and its top left at the quad's uv origin", gg > 80)
+    } else {
+        check("${name}: a frame with the page on a model was read", false)
+    }
+
+    // Pointing: from the eye at a place on the quad, and at nothing.
+    target = core.vec3(2.0, 0.0, 2.0)
+    hit, px, py = scene2d.point(page, corner, across, down, eye, core.v3_sub(target, eye))
+    check("${name}: a ray to the quad's (2, 0, 2) is the page's (192, 192) (${px}, ${py})",
+          hit && px > 191.5 && px < 192.5 && py > 191.5 && py < 192.5)
+    check("${name}: and what is there is the blue half", hit && scene.scene_at(s, px as int, py as int) == right)
+    miss, _mx, _my = scene2d.point(page, corner, across, down, eye, core.v3_sub(core.vec3(9.0, 0.0, 2.0), eye))
+    check("${name}: a ray past its edge meets nothing", !miss)
+    away, _ax, _ay = scene2d.point(page, corner, across, down, eye, core.vec3(0.0, 1.0, 0.0))
+    check("${name}: nor does one that leaves the other way", !away)
+
+    // Changed: the paint follows, its mips with it.
+    sent = scene2d.uploads(page)
+    scene.scene_paint_set_solid(s, red, 240.0, 220.0, 30.0, 1.0)
+    for f in 0..3 {
+        _k2 = scene2d.refresh(page)
+        core.backend_render(backend, cam, light)
+    }
+    again = frame_of(backend)
+    if again != null && shown != null {
+        at_red = core.camera_world_to_screen(cam, core.vec3(0.0 - 2.0, 0.0, 2.0), WIDTH, HEIGHT)
+        was = channel(shown, at_red.x as int, at_red.y as int, 1)
+        now = channel(again, at_red.x as int, at_red.y as int, 1)
+        check("${name}: a colour changed on the page changes on the model (green ${was} then ${now}), sent once (${scene2d.uploads(page) - sent})",
+              now - was > 80 && scene2d.uploads(page) - sent == 1)
+    }
+    core.backend_remove_model(backend, quad)
+    scene2d.free(page)
+    core.model_free(quad)
+    if shown != null { free(shown) }
+}
+
+run(backend: *Backend, renderer: @keep ptr, api: int, name: string) {
+    core.backend_set_clear_color(backend, 0.08, 0.1, 0.14)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    light = core.light_sun(core.vec3(0.2, 1.0, 0.4))
+    e = engine.over(renderer, api, cam, light)
+
+    core.backend_render(backend, cam, light)
+    bare = copy_frame(frame_of(backend))
+
+    layer = scene2d.new(e, WIDTH, HEIGHT)
+    s = scene2d.scene(layer)
+    white = scene.scene_paint_solid(s, 255.0, 255.0, 255.0, 1.0)
+    red = scene.scene_paint_solid(s, 255.0, 0.0, 0.0, 0.5)
+    blue = scene.scene_paint_solid(s, 40.0, 90.0, 255.0, 1.0)
+    _card = scene.scene_rect(s, 40.0, 20.0, 140.0, 60.0, 8.0, 8.0, white)
+    _tint = scene.scene_rect(s, 180.0, 20.0, 260.0, 60.0, 0.0, 0.0, red)
+    _dot = scene.scene_disc(s, 90.0, 120.0, 30.0, blue)
+
+    // Shown for three frames: a picture's bytes reach Vulkan's texture at
+    // the start of the frame after they are given.
+    shown = true
+    for f in 0..3 {
+        if !scene2d.show(layer) { shown = false }
+        core.backend_render(backend, cam, light)
+    }
+    drawn = copy_frame(frame_of(backend))
+    if bare == null || drawn == null {
+        drawcheck.gave_no_pixels("scene2d", name)
+        scene2d.free(layer)
+        engine.free(e)
+        core.camera_free(cam)
+        core.light_free(light)
+        return
+    }
+    drawcheck.drew()
+    check("${name}: the layer was shown each frame", shown)
+    check("${name}: the rasteriser drew every item as asked (${scene2d.skipped(layer)} skipped)", scene2d.skipped(layer) == 0)
+    check("${name}: sent to the GPU once for three frames of the same picture (${scene2d.uploads(layer)})", scene2d.uploads(layer) == 1)
+    check("${name}: and what was drawn was the whole picture, once", scene2d.last_damage(layer) == draw.ALL)
+
+    px = scene2d.pixels(layer)
+    worst, off = against_blend(drawn, bare, px, 1)
+    println("  ${name}: the frame against the layer's pixels over the bare frame: the worst channel ${worst} of 255 off, ${off} more than 1")
+    check("${name}: the frame is the layer's own pixels blended over it, to a byte's rounding", off == 0)
+    check("${name}: white inside the card (${channel(drawn, 90, 40, 0)} ${channel(drawn, 90, 40, 1)} ${channel(drawn, 90, 40, 2)})",
+          channel(drawn, 90, 40, 0) == 255 && channel(drawn, 90, 40, 1) == 255 && channel(drawn, 90, 40, 2) == 255)
+    check("${name}: the card's rounded corner is the frame's (${channel(drawn, 40, 20, 0)} against ${channel(bare, 40, 20, 0)})",
+          absolute(channel(drawn, 40, 20, 0) - channel(bare, 40, 20, 0)) <= 1)
+    check("${name}: the red is half the frame and half red (${channel(drawn, 220, 40, 0)})",
+          absolute(channel(drawn, 220, 40, 0) - (128 + (channel(bare, 220, 40, 0) + 1) / 2)) <= 2)
+    check("${name}: nothing where the layer has nothing (${differing(drawn, bare, 1)} channels differ over the whole frame, the shapes aside)",
+          channel(drawn, 300, 170, 0) == channel(bare, 300, 170, 0) && channel(drawn, 300, 170, 2) == channel(bare, 300, 170, 2))
+
+    // One colour changed: a part drawn again, and sent once more.
+    scene.scene_paint_set_solid(s, blue, 30.0, 200.0, 60.0, 1.0)
+    for f in 0..3 {
+        _s = scene2d.show(layer)
+        core.backend_render(backend, cam, light)
+        if f == 0 { check("${name}: a colour changed is a part of the picture drawn again", scene2d.last_damage(layer) == draw.PART) }
+    }
+    changed = copy_frame(frame_of(backend))
+    check("${name}: and one more sending (${scene2d.uploads(layer)})", scene2d.uploads(layer) == 2)
+    if changed != null {
+        w2, off2 = against_blend(changed, bare, scene2d.pixels(layer), 1)
+        check("${name}: the frame follows it (the disc ${channel(changed, 90, 120, 0)} ${channel(changed, 90, 120, 1)} ${channel(changed, 90, 120, 2)}; ${off2} channels off, the worst ${w2})",
+              off2 == 0 && channel(changed, 90, 120, 1) == 200)
+        free(changed)
+    }
+
+    // Not shown: the bare frame again.
+    core.backend_render(backend, cam, light)
+    core.backend_render(backend, cam, light)
+    gone = frame_of(backend)
+    if gone != null {
+        check("${name}: a frame it is not shown in has none of it (${differing(gone, bare, 1)} channels differ)", differing(gone, bare, 1) == 0)
+    }
+
+    on_model(backend, e, cam, light, name)
+
+    if g_opengl == null {
+        g_opengl = drawn
+        drawn = null
+    } else {
+        n = differing(g_opengl, drawn, 2)
+        println("  vulkan against opengl: ${n} channels differ by more than 2 of 255")
+        check("vulkan shows what opengl shows", n < WIDTH * HEIGHT * 3 / 100)
+    }
+    scene2d.free(layer)
+    engine.free(e)
+    if drawn != null { free(drawn) }
+    free(bare)
+    core.camera_free(cam)
+    core.light_free(light)
+}
+
+main() {
+    phase("OpenGL, offscreen")
+    context = offscreen.context_create(WIDTH, HEIGHT)
+    if context == null {
+        println("scene2d: no OpenGL context, the OpenGL checks not run")
+    } else {
+        renderer = gl.renderer_new()
+        pass = gl.backend(renderer)
+        if !core.backend_init(&pass, context, WIDTH, HEIGHT) {
+            println("scene2d: SKIP the OpenGL backend would not initialise")
+        } else {
+            target = offscreen.target_create(WIDTH, HEIGHT)
+            gl.renderer_set_target(renderer, target)
+            run(&pass, renderer as ptr, platform.API_GL, "opengl")
+            core.backend_cleanup(&pass)
+            offscreen.target_destroy(target)
+        }
+        gl.renderer_free(renderer)
+        offscreen.context_destroy(context)
+    }
+
+    if !vulkan.available() {
+        println("scene2d: no Vulkan driver (${vulkan.last_error()}), checked OpenGL only")
+    } else {
+        phase("Vulkan, offscreen")
+        vk_renderer = vulkan.renderer_new()
+        vk_pass = vulkan.backend(vk_renderer)
+        if !core.backend_init(&vk_pass, null, WIDTH, HEIGHT) {
+            println("scene2d: SKIP Vulkan would not start (${vulkan.last_error()})")
+        } else {
+            run(&vk_pass, vk_renderer as ptr, platform.API_VULKAN, "vulkan")
+            core.backend_cleanup(&vk_pass)
+        }
+        vulkan.renderer_free(vk_renderer)
+    }
+    if g_opengl != null { free(g_opengl) }
+
+    if !drawcheck.finish("scene2d") { exit(1) }
+    if g_failures == 0 {
+        println("scene2d: all checks passed (${g_checks})")
+    } else {
+        println("scene2d: ${g_failures} of ${g_checks} checks failed")
+        exit(1)
+    }
+}

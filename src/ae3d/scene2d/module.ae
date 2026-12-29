@@ -1,0 +1,274 @@
+// ae3d.scene2d -- a page of 2D vector graphics in a game: over the frame, or
+// on a surface in the world.
+//
+// The page is an ae2d scene. ae2d (deps/ae2d) is a package of its own: a
+// picture held as records and a rasteriser that turns them into pixels,
+// importing nothing but Aether's standard library. aether-ui's AeVG can
+// draw with it too (its own renderer, AETHER_UI_VG=own), and then a page is
+// the same pixels in a window there and here. A picture baked from an SVG by aether-ui's
+// svg_bake is a module this builds with no loader at all.
+//
+//     page = scene2d.new(e, 1024, 768)
+//     s = scene2d.scene(page)                     // the ae2d scene: build it, change it
+//     badge.badge(s, 0)                           // a baked picture, or ae2d.scene's calls
+//
+//     scene2d.show(page)                          // over the frame, every frame it is to be seen
+//
+//     scene2d.screen(page, monitor)               // on a model: a screen, its own light
+//     scene2d.paint(page, sign)                   // or paint, lit as the model is
+//     scene2d.refresh(page)                       // every frame: what changed, drawn and sent
+//
+//     hit, x, y = scene2d.point(page, corner, across, down, eye, look)
+//     item = scene.scene_at(s, x as int, y as int)            // what the player is looking at
+//
+// It is not the HUD. ae3d.hud and hudvg are the engine's overlay, drawn by
+// the GPU from vertices given every frame, and remain the way to draw a HUD.
+// This is for a page: something laid out once that mostly stands still, is
+// asked what is under a point, and can be the same page a desktop window
+// shows. On a model it is in the world: turned, lit or glowing, hidden by
+// what is in front of it.
+//
+// A page is drawn on the CPU and kept. `refresh` settles the scene, draws
+// only what changed since the last time (ae2d's damage: up to eight
+// rectangles) and sends the picture to the GPU when anything did; a frame in
+// which nothing changed costs the settle. Over the frame its bytes are
+// written as they are, premultiplied (engine.texture_show). On a model it is
+// a paint (engine.paint_new): a colour texture with a mip chain, so it holds
+// up at a slant and far off.
+//
+// NOT YET. Text in a page: ae2d draws glyphs from outlines its caller
+// supplies, and nothing here supplies them (`skipped` counts what was not
+// drawn). The whole picture is sent when any of it changed, not only the
+// damaged rectangles. ae2d's GPU consumer (ae2d.gpu) has no Vulkan device.
+
+import std.mem
+import ae2d.scene
+import ae2d.draw
+import ae3d.core
+import ae3d.engine
+import ae3d.engine (Engine)
+
+exports (
+    Layer, scene2d_new, scene2d_free, scene, show, refresh, paint, screen, point,
+    width, height, pixels, uploads, last_damage, skipped
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+struct Layer {
+    engine: ptr          // *Engine, the program's
+    scene: ptr           // the ae2d scene, this layer's
+    drawer: ptr          // ae2d.draw's: the pixels, premultiplied
+    width: int
+    height: int
+    texture: int         // the picture over the frame (engine.texture_new), 0 until shown
+    paint: int           // the picture on models (engine.paint_new), 0 until put on one
+    straight: ptr        // the paint's bytes: the pixels with their alpha taken out again
+    drawn: bool          // the whole scene has been drawn once
+    refreshed: int       // which change of the picture the GPU has: see `change`
+    change: int          // counts the times the picture changed
+    texture_at: int      // the change the picture over the frame holds
+    paint_at: int        // the change the paint holds
+    uploads: int         // how many times a picture was sent to the GPU
+    last_damage: int     // ae2d.draw's NONE, PART or ALL for the last refresh that drew
+}
+
+// A page `w` by `h` pixels with an empty scene of one unit a pixel. Over
+// the frame it is that many of the frame's pixels; on a model it is the
+// picture's detail. The program's to free.
+scene2d_new(e: *Engine, w: int, h: int) -> *Layer {
+    if e == null || w <= 0 || h <= 0 { return null }
+    l = calloc(1, sizeof(Layer)) as *Layer
+    l.engine = e as ptr
+    l.width = w
+    l.height = h
+    l.scene = scene.scene_new(w, h, 1.0)
+    l.drawer = draw.draw_new(w, h)
+    l.texture = 0
+    l.paint = 0
+    l.straight = null
+    l.drawn = false
+    l.change = 0
+    l.texture_at = 0 - 1
+    l.paint_at = 0 - 1
+    l.uploads = 0
+    l.last_damage = draw.NONE
+    return l
+}
+
+scene2d_free(l: *Layer) {
+    if l == null { return }
+    if l.texture != 0 { engine.texture_free(l.engine as *Engine, l.texture) }
+    if l.paint != 0 { engine.texture_free(l.engine as *Engine, l.paint) }
+    if l.straight != null { free(l.straight) }
+    draw.draw_free(l.drawer)
+    scene.scene_free(l.scene)
+    free(l as ptr)
+}
+
+// The page's ae2d scene: what ae2d.scene's functions take.
+scene(l: *Layer) -> ptr { return l.scene }
+
+width(l: *Layer) -> int { return l.width }
+height(l: *Layer) -> int { return l.height }
+
+// The picture as it was last drawn: width * height * 4 bytes of
+// premultiplied RGBA, rows from the top. The page's; good until it is freed.
+pixels(l: *Layer) -> ptr { return draw.draw_pixels(l.drawer) }
+
+// How many times a picture has been sent to the GPU, and what the last
+// refresh that found a change drew (ae2d.draw's PART or ALL; NONE before any).
+uploads(l: *Layer) -> int { return l.uploads }
+last_damage(l: *Layer) -> int { return l.last_damage }
+
+// How many items the rasteriser could not draw as asked (ae2d.draw says
+// which kinds in its header): 0 for a scene it draws whole.
+skipped(l: *Layer) -> int { return draw.draw_skipped(l.drawer) }
+
+// The scene settled and what changed since the last time drawn: NONE, PART
+// or ALL.
+fn redraw(l: *Layer) -> int {
+    scene.scene_settle(l.scene)
+    kind = draw.ALL
+    if !l.drawn {
+        draw.draw_scene(l.drawer, l.scene)
+        l.drawn = true
+    } else {
+        kind = draw.draw_damage(l.drawer, l.scene)
+    }
+    scene.scene_damage_clear(l.scene)
+    if kind != draw.NONE {
+        l.change = l.change + 1
+        l.last_damage = kind
+    }
+    return kind
+}
+
+// The paint's bytes from the pixels: straight alpha, as a material's
+// texture has it, where the pixels are premultiplied.
+fn straighten(l: *Layer) {
+    if l.straight == null { l.straight = calloc(l.width * l.height, 4) }
+    from = draw.draw_pixels(l.drawer)
+    for i in 0..(l.width * l.height) {
+        a = mem.get_uint8(from, i * 4 + 3)
+        if a == 255 || a == 0 {
+            mem.copy(l.straight + i * 4, from + i * 4, 4)
+        } else {
+            for c in 0..3 {
+                v = (mem.get_uint8(from, i * 4 + c) * 255 + a / 2) / a
+                if v > 255 { v = 255 }
+                mem.set_uint8(l.straight, i * 4 + c, v)
+            }
+            mem.set_uint8(l.straight, i * 4 + 3, a)
+        }
+    }
+}
+
+// The pictures the GPU holds brought up to the page as it is now: the one
+// over the frame, if it has been shown, and the paint, if it is on a model.
+fn deliver(l: *Layer) -> bool {
+    e = l.engine as *Engine
+    ok = true
+    if l.texture != 0 && l.texture_at != l.change {
+        if engine.texture_update(e, l.texture, l.width, l.height, draw.draw_pixels(l.drawer)) {
+            l.texture_at = l.change
+            l.uploads = l.uploads + 1
+        } else { ok = false }
+    }
+    if l.paint != 0 && l.paint_at != l.change {
+        straighten(l)
+        if engine.paint_update(e, l.paint, l.width, l.height, l.straight) {
+            l.paint_at = l.change
+            l.uploads = l.uploads + 1
+        } else { ok = false }
+    }
+    return ok
+}
+
+// What changed drawn again and sent to the GPU: every frame, for a page on
+// a model (`show` does it itself for one over the frame). ae2d.draw's NONE,
+// PART or ALL.
+refresh(l: *Layer) -> int {
+    if l == null { return draw.NONE }
+    kind = redraw(l)
+    _sent = deliver(l)
+    return kind
+}
+
+// The page over this frame, at the frame's top left: over the scene, its
+// post chain and the views, under the overlay. Called every frame it is to
+// be seen. False when the engine could not show it (not started, or eight
+// pictures already queued this frame).
+show(l: *Layer) -> bool {
+    if l == null { return false }
+    e = l.engine as *Engine
+    _kind = redraw(l)
+    if l.texture == 0 {
+        l.texture = engine.texture_new(e, l.width, l.height, draw.draw_pixels(l.drawer))
+        if l.texture == 0 { return false }
+        l.texture_at = l.change
+        l.uploads = l.uploads + 1
+    }
+    if !deliver(l) { return false }
+    return engine.texture_show(e, l.texture, 0, 0, l.width, l.height)
+}
+
+// The paint made, the first time the page is put on a model.
+fn painted(l: *Layer) -> int {
+    if l.paint != 0 { return l.paint }
+    _kind = redraw(l)
+    straighten(l)
+    l.paint = engine.paint_new(l.engine as *Engine, l.width, l.height, l.straight)
+    if l.paint != 0 {
+        l.paint_at = l.change
+        l.uploads = l.uploads + 1
+    }
+    return l.paint
+}
+
+// The page as the model's paint: its colour where the model's texture
+// would be, lit and shadowed as the model is. A sign, a poster, a label on
+// a crate. The model's own uv says where the page lies on it: (0, 0) is the
+// page's top left. `refresh` it every frame. False when the paint could
+// not be made.
+paint(l: *Layer, m: *Model) -> bool {
+    if l == null || m == null { return false }
+    id = painted(l)
+    if id == 0 { return false }
+    core.model_ensure_material(m)
+    core.material_set_texture_id(m.material, id)
+    return true
+}
+
+// The page as a screen on the model: its own light, unlit by the scene, as
+// a monitor or a lit sign is (core.material_show_light). `refresh` it every
+// frame. False when the paint could not be made.
+screen(l: *Layer, m: *Model) -> bool {
+    if l == null || m == null { return false }
+    id = painted(l)
+    if id == 0 { return false }
+    core.model_ensure_material(m)
+    core.material_show_light(m.material, id)
+    return true
+}
+
+// Where a ray meets the page on a flat rectangle in the world: `corner` is
+// where the page's top left is, `across` the way and the length along its
+// top to the top right, `down` along its left side to the bottom left; the
+// ray leaves `from` along `along`. True, with the place in the page's own
+// pixels, when it meets the rectangle from either side; what is there is
+// scene.scene_at(scene2d.scene(l), x as int, y as int).
+point(l: *Layer, corner: Vec3, across: Vec3, down: Vec3, from: Vec3, along: Vec3) -> (bool, float, float) {
+    if l == null { return false, 0.0, 0.0 }
+    normal = core.v3_cross(across, down)
+    facing = core.v3_dot(normal, along)
+    if facing > 0.0 - 0.000001 && facing < 0.000001 { return false, 0.0, 0.0 }
+    t = core.v3_dot(normal, core.v3_sub(corner, from)) / facing
+    if t < 0.0 { return false, 0.0, 0.0 }
+    at = core.v3_sub(core.v3_add(from, core.v3_mul(along, t)), corner)
+    u = core.v3_dot(at, across) / core.v3_dot(across, across)
+    v = core.v3_dot(at, down) / core.v3_dot(down, down)
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { return false, 0.0, 0.0 }
+    return true, u * (l.width as float), v * (l.height as float)
+}
