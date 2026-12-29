@@ -587,8 +587,49 @@ suite_failure() {   # suite_failure <output>
     quiet="$(printf '%s\n' "$1" | grep -v 'no Vulkan driver')"
     # A frame whose fence never came is why every check of its picture failed.
     printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
-    printf '%s\n' "$quiet" | grep -E 'FAIL' | sed 's/^/        /' | head -10
-    printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+    # Each FAIL line with the lines before it: a suite says what it measured,
+    # and on which seed, just above the check that holds it (#1976).
+    printf '%s\n' "$quiet" | grep -E -B 3 'FAIL' | sed 's/^/        /' | cut -c1-400 | head -40
+    # A crash says why just above its stack, and the stack alone is longer than
+    # the last lines: test_knockdowns' was printed from its fourth frame on.
+    if printf '%s\n' "$quiet" | grep -q 'native crash, signal'; then
+        crash_lines "$quiet"
+    else
+        printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+    fi
+}
+
+# A crashed program's last words: the lines before it, and its stack.
+crash_lines() {   # crash_lines <output>
+    printf '%s\n' "$1" | grep -B 6 -A 24 'native crash, signal' | cut -c1-200 | sed 's/^/        /' | head -40
+}
+
+# The part of a suite that crashed, alone, for a suite too long to run again
+# whole under a checker: its setting for that, or nothing.
+crash_env() {   # crash_env <binary>
+    case "${1##*/}" in
+        test_knockdowns) echo AE3D_KNOCK_BATCH=3 ;;
+    esac
+}
+
+# An abort inside an allocation is a heap damaged before it, by something else.
+# Run again under valgrind, the write that damaged it is named with its stack,
+# and the block it hit with the stacks that made and freed it; without valgrind,
+# under glibc's checking allocator, which stops as the damaged block is freed.
+# Linux only, and only for a program that has aborted.
+trace_heap() {   # trace_heap <status> <binary>
+    [ "$1" -eq 134 ] && [ "$(uname)" = Linux ] || return 0
+    heap_part="$(crash_env "$2")"
+    command -v valgrind >/dev/null 2>&1 || sudo -n apt-get install -y -q valgrind >/dev/null 2>&1 || true
+    if command -v valgrind >/dev/null 2>&1; then
+        heap_says="$(env ${heap_part:+"$heap_part"} timeout "$RUN_LIMIT" valgrind -q --undef-value-errors=no --num-callers=20 "$2" 2>&1)"
+        echo "        --- run again under valgrind${heap_part:+, $heap_part}: status $? ---"
+        printf '%s\n' "$heap_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -90
+        return 0
+    fi
+    heap_says="$(env ${heap_part:+"$heap_part"} LD_PRELOAD=libc_malloc_debug.so.0 GLIBC_TUNABLES=glibc.malloc.check=3 timeout "$RUN_LIMIT" "$2" 2>&1)"
+    echo "        --- run again with every block checked as it is freed${heap_part:+, $heap_part}: status $? ---"
+    crash_lines "$heap_says"
 }
 
 # The lines a suite asks the log to keep, passing or failing: each one
@@ -1078,7 +1119,7 @@ run_suite() {   # run_suite <name> <backends>
     elif [ "$suite_status" -ne 0 ]; then
         fail "$1$(died_on "$suite_status")"
         suite_failure "$output"
-        [ "$reporting" = 1 ] || trace_crash "$suite_status" ./build/"$1"
+        [ "$reporting" = 1 ] || { trace_heap "$suite_status" ./build/"$1"; trace_crash "$suite_status" ./build/"$1"; }
     elif printf '%s' "$output" | grep -q "all checks passed"; then
         if [ -n "$trail" ] && [ -s "$trail.part" ] &&
            [[ "$output" != *"could not write the trail"* ]]; then
