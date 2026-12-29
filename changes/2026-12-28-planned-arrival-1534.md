@@ -23,6 +23,10 @@
 - **ikrig, slip step.** A step let go with its foot past the hips' middle goes from
   the middle to its clip's place. It stood on the middle until its step had
   carried it over.
+- **ikrig, lock_crossed.** A held foot the body comes over is let go the frame before
+  it would be past the hips' middle, read by the hips' own turn where that is
+  faster than the figure's. Read by the figure's alone, a foot 15.6 mm from it was
+  held a frame more and stood 2.0 mm past (a run of 6 m onto a slot turned a quarter).
 - `tests/test_use.ae` runs 3, 5, 6 and 12 m onto spots turned 15 to 90 degrees both
   ways: time, place, facing, toes, crossing, and how far the heading goes back and
   forth from one frame to the next (0.1 degrees at most). The mover's saved state is
