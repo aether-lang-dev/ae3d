@@ -33,6 +33,7 @@ struct Told {
     float3 held;
     float knows;
     float frames;
+    float lost;
     float filled;
     float z;
     float own;
@@ -223,7 +224,7 @@ static Told ae3d_shaders_upscaletime_told(float2 uv, texture2d<float> screen, sa
     }
     float2 before = uv - moved;
     if (fresh > 0.5 || before.x < 0.0 || before.x > 1.0 || before.y < 0.0 || before.y > 1.0) {
-        return Told{curve, mean, curve, curve, knows, 0.0, 0.0, z, own, 0.0, none4, none4, none4, none4};
+        return Told{curve, mean, curve, curve, knows, 0.0, 0.0, 0.0, z, own, 0.0, none4, none4, none4, none4};
     }
     float2 old_at = clamp(floor(before * frame_size), float2(0.0, 0.0), frame_size - float2(1.0, 1.0));
     float old_state = history.read(uint2(int2(old_at)), 0).w;
@@ -269,7 +270,7 @@ static Told ae3d_shaders_upscaletime_told(float2 uv, texture2d<float> screen, sa
     float changed = was * 0.25 - area / area_of;
     float range = high.x - low.x;
     float room = range + 0.02;
-    return Told{curve, mean, past, held, knows, frames, filled, z, own, stays, float4(float3(1.0 / (1.0 + frames), old.y / 31.0, 1.0 / kept * 0.5), filled), float4(float3(min(knows / usual, 4.0) * 0.25, 1.0 / (scale.x * scale.y), min(length(moved * frame_size), 16.0) * 0.0625), own), float4(float3(range, min(length(float2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z), room * 2.0) / (room * 2.0), clamp((past.x - curve.x) / room, -1.0, 1.0)), clamp((mean.x - curve.x) / room, -1.0, 1.0)), float4(float3(abs(held.x - curve.x), nearer, clamp(back / z - 1.0, 0.0, 1.0)), clamp(changed / room, -1.0, 1.0))};
+    return Told{curve, mean, past, held, knows, frames, clamp((31.0 - 1.0 - kept) / (31.0 - 1.0), 0.0, 1.0), filled, z, own, stays, float4(float3(1.0 / (1.0 + frames), old.y / 31.0, 1.0 / kept * 0.5), filled), float4(float3(min(knows / usual, 4.0) * 0.25, 1.0 / (scale.x * scale.y), min(length(moved * frame_size), 16.0) * 0.0625), own), float4(float3(range, min(length(float2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z), room * 2.0) / (room * 2.0), clamp((past.x - curve.x) / room, -1.0, 1.0)), clamp((mean.x - curve.x) / room, -1.0, 1.0)), float4(float3(abs(held.x - curve.x), nearer, clamp(back / z - 1.0, 0.0, 1.0)), clamp(changed / room, -1.0, 1.0))};
 }
 
 static float4 ae3d_neural_leak(float4 v, float slope) {
@@ -401,9 +402,9 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
     constant float& learned = ae_params.learned;
     Told t = ae3d_shaders_upscaletime_told(uv, screen, ae_smp_screen, depth, ae_smp_depth, velocity, ae_smp_velocity, history, ae_smp_history, scene_size, frame_size, nudge, fresh, exposure, usual, depth_w, last_from_now);
     float4 say = float4(float3(0.0, 0.0, 0.0), 0.0);
-    if (learned > 0.5 && t.stays == 1.0) {
+    if (learned > 0.5 && t.stays == 1.0 && t.lost > 0.0) {
         Sixteen y = ae3d_neural_through16(0, 4, 2, 1, 0.0, ae3d_neural_sixteen(t.a, t.b, t.c, t.d), weights);
-        say = y.a;
+        say = float4(float3(y.a.x * t.lost, y.a.y * t.lost, y.a.z * t.lost), 0.0);
     }
     ae_out.FragColor = ae3d_shaders_upscaletime_settled(t, float4(float3(ae3d_shaders_upscaletime_quad_mean(say.x, ae_frag_coord), ae3d_shaders_upscaletime_quad_mean(say.y, ae_frag_coord), ae3d_shaders_upscaletime_quad_mean(say.z, ae_frag_coord)), 0.0), usual, exposure);
     return ae_out;

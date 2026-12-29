@@ -25,6 +25,7 @@ struct Told {
     vec3 held;
     float knows;
     float frames;
+    float lost;
     float filled;
     float z;
     float own;
@@ -206,7 +207,7 @@ Told ae3d_shaders_upscaletime_told(vec2 uv) {
     }
     vec2 before = uv - moved;
     if (fresh > 0.5 || before.x < 0.0 || before.x > 1.0 || before.y < 0.0 || before.y > 1.0) {
-        return Told(curve, mean, curve, curve, knows, 0.0, 0.0, z, own, 0.0, none4, none4, none4, none4);
+        return Told(curve, mean, curve, curve, knows, 0.0, 0.0, 0.0, z, own, 0.0, none4, none4, none4, none4);
     }
     vec2 old_at = clamp(floor(before * frame_size), vec2(0.0, 0.0), frame_size - vec2(1.0, 1.0));
     float old_state = texelFetch(history, ivec2(old_at), 0).w;
@@ -252,7 +253,7 @@ Told ae3d_shaders_upscaletime_told(vec2 uv) {
     float changed = was * 0.25 - area / area_of;
     float range = high.x - low.x;
     float room = range + 0.02;
-    return Told(curve, mean, past, held, knows, frames, filled, z, own, stays, vec4(vec3(1.0 / (1.0 + frames), old.y / 31.0, 1.0 / kept * 0.5), filled), vec4(vec3(min(knows / usual, 4.0) * 0.25, 1.0 / (scale.x * scale.y), min(length(moved * frame_size), 16.0) * 0.0625), own), vec4(vec3(range, min(length(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z), room * 2.0) / (room * 2.0), clamp((past.x - curve.x) / room, -1.0, 1.0)), clamp((mean.x - curve.x) / room, -1.0, 1.0)), vec4(vec3(abs(held.x - curve.x), nearer, clamp(back / z - 1.0, 0.0, 1.0)), clamp(changed / room, -1.0, 1.0)));
+    return Told(curve, mean, past, held, knows, frames, clamp((31.0 - 1.0 - kept) / (31.0 - 1.0), 0.0, 1.0), filled, z, own, stays, vec4(vec3(1.0 / (1.0 + frames), old.y / 31.0, 1.0 / kept * 0.5), filled), vec4(vec3(min(knows / usual, 4.0) * 0.25, 1.0 / (scale.x * scale.y), min(length(moved * frame_size), 16.0) * 0.0625), own), vec4(vec3(range, min(length(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z), room * 2.0) / (room * 2.0), clamp((past.x - curve.x) / room, -1.0, 1.0)), clamp((mean.x - curve.x) / room, -1.0, 1.0)), vec4(vec3(abs(held.x - curve.x), nearer, clamp(back / z - 1.0, 0.0, 1.0)), clamp(changed / room, -1.0, 1.0)));
 }
 
 vec4 ae3d_neural_leak(vec4 v, float slope) {
@@ -368,9 +369,9 @@ layout(location = 0) out vec4 FragColor;
 void main() {
     Told t = ae3d_shaders_upscaletime_told(uv);
     vec4 say = vec4(vec3(0.0, 0.0, 0.0), 0.0);
-    if (learned > 0.5 && t.stays == 1.0) {
+    if (learned > 0.5 && t.stays == 1.0 && t.lost > 0.0) {
         Sixteen y = ae3d_neural_through16(0, 4, 2, 1, 0.0, ae3d_neural_sixteen(t.a, t.b, t.c, t.d));
-        say = y.a;
+        say = vec4(vec3(y.a.x * t.lost, y.a.y * t.lost, y.a.z * t.lost), 0.0);
     }
     FragColor = ae3d_shaders_upscaletime_settled(t, vec4(vec3(ae3d_shaders_upscaletime_quad_mean(say.x), ae3d_shaders_upscaletime_quad_mean(say.y), ae3d_shaders_upscaletime_quad_mean(say.z)), 0.0));
 }
