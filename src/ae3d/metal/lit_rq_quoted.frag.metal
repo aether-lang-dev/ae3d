@@ -2383,23 +2383,23 @@ static float ae3d_shaders_lit_ray_occluded(instance_acceleration_structure scene
     return 0.0;
 }
 
-static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float3 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xyz;
-    return abs(found.y - w) > 0.05 * w ? float2(0.0) : found.xz;
+static float4 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float4 found = occlusion_map.sample(ae_smp_occlusion_map, uv);
+    return abs(found.y - w) > 0.05 * w ? float4(0.0) : float4(float3(found.x, found.z, found.w), 1.0);
 }
 
-static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+static float2 ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
-        return 1.0;
+        return float2(1.0);
     }
     float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return 1.0;
+        return float2(1.0);
     }
     float2 half_ = float2(0.5) / float2(float(occlusion_map.get_width()), float(occlusion_map.get_height()));
-    float2 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
-    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
+    float4 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
+    return sum.y > 0.0 ? float2(sum.x / sum.y, sum.z / sum.w) : float2(1.0);
 }
 
 static float3 ae3d_shaders_skyprobe_oct_decode(float2 p) {
@@ -3553,7 +3553,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             lo = lo + lit * shade;
         }
     }
-    if (world.ray_occlusion > 0.0) {
+    if (world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0)) {
         float hidden = 0.0;
         if (traced && (draw.points == 0 || blend_kind == 0)) {
             hidden = ae3d_shaders_lit_ray_occluded(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
@@ -3561,7 +3561,8 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         float shut_in = ae3d_shaders_lit_quad_mean(hidden, ae_frag_coord);
         baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * shut_in, 0.0, 1.0));
     }
-    float shut = baked * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
+    float2 by_screen = ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
+    float shut = eye.history == 3 ? min(baked, min(by_screen.x, by_screen.y)) : baked * by_screen.x;
     float4 bounce = float4(0.0);
     float bounce_reach = 65504.0;
     float coat_reach = 65504.0;
