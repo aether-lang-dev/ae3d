@@ -752,9 +752,64 @@ more.
 
 What the renderer outgrows does not stop it. The rays' records, their structure
 and its scratch go behind the frames in flight when a larger one takes their
-place (#1765), and mesh uploads share one 16 MB staging chunk kept from batch to
+place (#1765), and mesh uploads share a 16 MB staging chunk kept from batch to
 batch (#1766). `vkdevice.idle_waits()` counts the waits for the whole device and
 `vkmesh.chunks_made()` the staging chunks: neither should rise in play.
+
+### Meshes a program writes every frame
+
+A cloth, a softened solid or a lake moves its vertices
+(`core.mesh_set_position`) and keeps its triangles. On Vulkan each edit made
+the whole mesh anew: three to five allocations, the indices sent again, a
+structure for the rays built from nothing, and as many buffers waiting to be
+freed (#2018). The first edit still does, on the mesh's own buffers, since many
+models may share the ones it had and most edits are made once. From the second
+on, the vertices go over the ones the mesh has:
+
+- one staged copy, no memory taken, no index sent. The staging goes round up to
+  three 16 MB chunks, the second and third made only when a mesh is written
+  faster than the device reads the first;
+- the copy waits on the device for the frames before it to have read the
+  vertices. The upload batch ends in a barrier over everything, which the
+  next frame waits at whatever was uploaded, so this adds no wait of its own:
+  the mesh has one vertex buffer and not one a frame in flight, and stays at
+  the address the rays' records name;
+- the structure for the rays is **updated** in place, and built from nothing
+  every seventeenth change, each mesh at its own turn, as the skinned figures'
+  are: an update keeps the tree of the shape it was built in, which loosens as
+  the shape leaves it.
+
+What may be updated is the Vulkan specification's to say ("Acceleration
+Structure Update Rules" in its chapter on acceleration structures). The
+structure has to be built with `ALLOW_UPDATE` (VUID 03667 of
+`vkCmdBuildAccelerationStructuresKHR`), so the second edit makes another one
+than the upload did. After that only positions may differ: the same number of
+triangles (03769) between the same indices (03768), in the same formats. A
+position whose x is not a number makes a triangle inactive, and an update may
+not take one out or bring one back (03663, 03664): both are built from nothing.
+Source and destination may be one structure (03668), which is what in place is.
+
+A mesh **made anew** every frame, a liquid's surface or a sheet that tears
+(`geometry.mesh_clear`, then vertices and triangles pushed), has another size
+each time (#2021). While it fits the room its buffers have, its vertices, its
+second stream and its triangles go over what is there. Where it does not, it is
+uploaded with room for twice what it had, so a surface that grows asks for
+memory a handful of times in its life, and one that shrinks never. Its structure
+is built from nothing in the place it has, which the specification allows for
+any build of no more vertices and triangles than the sizes were asked for
+(`vkGetAccelerationStructureBuildSizesKHR`). It may be empty for a while, or
+from the start: it was drawn no more after that.
+
+Several models may draw **one mesh** (`core.model_share_mesh`), and an edit of
+it is all of theirs: written once, drawn by each (#2024). A renderer asks by
+the number a mesh has (`geometry.mesh_version`, another after any change),
+which every model keeps of what it took. On OpenGL each of the models still
+sends it to buffers of its own.
+
+A morph and a skeleton's figure go the old way, whole. `vkmesh.writes()`,
+`vkrays.mesh_refits()` and `vkrays.mesh_builds()` count, `vkhost.allocations()`
+counts what the device is asked for, and `tests/test_written_mesh` holds them
+and the picture.
 
 ### Still things cost a frame nothing to record
 
