@@ -3854,9 +3854,12 @@ What it leaves alone:
 - A stream that changes is drawn whole, in its own order, until it is
   still again. Clustering it again is one pass over its copies, 55 µs for
   2,401.
-- Some streams are never clustered: crowds, points, what blends (its
-  copies' order is the order they blend in), and streams of fewer than 32
-  copies, where the extra draws would cost more than they save.
+- Some streams are never clustered: points, what blends (its
+  copies' order is the order they blend in), copies posed by one skeleton,
+  and streams of fewer than 32 copies, where the extra draws would cost more
+  than they save.
+- A crowd posed from a pose bank is clustered as it moves, on Vulkan
+  ([crowds.md](crowds.md#drawn-by-its-clusters)). OpenGL draws it whole.
 - The pick pass draws a stream whole: it reads which copy is under a pixel,
   and the copy's place is turned back into the copy. On OpenGL 4.1, which
   has no first instance to draw from, each run points the copies'
@@ -4006,7 +4009,12 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   model's. Its materials are drawn in the opaque pass: a cutout is kept, a
   blend is not. Its own transform plays no part: it is drawn through the
   copies' matrices.
-- Levels need a clustered stream: still, opaque, not a crowd or points. A
+- Levels need a clustered stream: opaque and still, or a crowd posed from a
+  pose bank, standing or walking (Vulkan; OpenGL draws such a crowd at full
+  detail). A level those copies could never be drawn at is refused: the call
+  returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
+  So go levels for points, for a crowd sorted on the device, for copies posed
+  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
   model with levels is clustered from one copy on, in four cells at the least,
   where one without is left whole under 32 copies. A stream that is moving is
   drawn whole at full detail until it is still again.

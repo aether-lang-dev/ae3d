@@ -1,0 +1,475 @@
+// A crowd posed from a pose bank, drawn by its clusters and its distance
+// levels (#2065). Such copies were drawn whole, all of them at full detail,
+// wherever the camera looked, and a level given to them was taken and never
+// drawn.
+//
+// Checked without a device: every vertex of the figure, in every pose of the
+// bank, is inside the sphere a copy is bounded by, and that sphere is not a
+// loose one; each copy's sphere is inside its cluster's; a crowd that walks
+// together keeps its clusters and one that scatters is cut again; over the
+// levels' borders every copy is drawn once, none twice; a level the copies
+// could not be drawn at is refused, and says why.
+//
+// Checked on Vulkan: a crowd in its clusters is the picture its figures make
+// as models of their own, each in its own pose, colour and place, shadows
+// too, and stays it at levels of the figure's own mesh and while it walks; a
+// far level of another colour is what stands far off; a crowd behind the
+// camera draws nothing, and one hidden past a distance casts nothing there.
+
+import std.math
+import std.mem
+import std.os
+import std.string
+import ae3d.core
+import ae3d.geometry
+import ae3d.posing
+import ae3d.gltf
+import ae3d.loader
+import ae3d.vulkan
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 640
+const HEIGHT = 360
+const FRAMES = 48
+const FIGURE = "tests/fixtures/people/ual1_rigify.glb"
+const ROWS = 12
+const COLUMNS = 10
+const COUNT = 120
+const APART = 2.5
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// Copy i's place, `gone` metres into a walk, its turn, phase and colour.
+place(i: int, gone: float) -> Vec3 {
+    return core.vec3(((i % COLUMNS) as float - (COLUMNS as float - 1.0) * 0.5) * APART, 0.0, gone - ((i / COLUMNS) as float) * APART)
+}
+turn(i: int) -> Quat { return core.quat_rotate(i as float * 0.7, core.vec3(0.0, 1.0, 0.0)) }
+phase(i: int) -> float { return ((i * 37) % 100) as float / 100.0 }
+tint(i: int) -> Vec3 { return core.vec3(0.3 + ((i * 13) % 7) as float * 0.1, 0.3 + ((i * 29) % 7) as float * 0.1, 0.9) }
+
+// The figure's first primitive, `count` copies of it from copy `first`.
+crowd(scene: *GltfScene, bank: ptr, first: int, count: int) -> *Model {
+    m = core.model_clone(gltf.primitive(scene, 0))
+    core.model_update_matrix(m)
+    _i = core.model_enable_instancing(m, count)
+    core.model_set_pose_bank(m, bank, FRAMES)
+    _p = core.model_enable_instance_phases(m)
+    _c = core.model_enable_instance_colors(m)
+    k = 0
+    while k < count {
+        c = tint(first + k)
+        core.model_set_instance_phase(m, k, phase(first + k))
+        core.model_set_instance_color(m, k, c.x, c.y, c.z)
+        k = k + 1
+    }
+    stand(m, first, count, 0.0)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+stand(m: *Model, first: int, count: int, gone: float) {
+    k = 0
+    while k < count {
+        core.model_set_instance_transform(m, k, place(first + k, gone), core.vec3(1.0, 1.0, 1.0), turn(first + k))
+        k = k + 1
+    }
+}
+
+// The figure's vertices in every pose: how many are outside the sphere, and
+// how far the farthest is from its middle.
+outside(mesh: ptr, bank: ptr, at: Vec4) -> (int, float) {
+    n = geometry.mesh_vertex_count(mesh)
+    v = (geometry.mesh_vertex_data(mesh) as f32[])[0..n * 9]
+    bones = posing.posebank_bones(bank)
+    m = (posing.posebank_data(bank) as f32[])[0..FRAMES * bones * 16]
+    out = 0
+    farthest = 0.0
+    f = 0
+    while f < FRAMES {
+        i = 0
+        while i < n {
+            x = 0.0
+            y = 0.0
+            z = 0.0
+            k = 0
+            while k < 4 {
+                w = geometry.mesh_skin_weight(mesh, i, k)
+                if w > 0.0 {
+                    b = (f * bones + (geometry.mesh_skin_joint(mesh, i, k) as int)) * 16
+                    px = v[i * 9] as float
+                    py = v[i * 9 + 1] as float
+                    pz = v[i * 9 + 2] as float
+                    x = x + w * ((m[b] as float) * px + (m[b + 4] as float) * py + (m[b + 8] as float) * pz + (m[b + 12] as float))
+                    y = y + w * ((m[b + 1] as float) * px + (m[b + 5] as float) * py + (m[b + 9] as float) * pz + (m[b + 13] as float))
+                    z = z + w * ((m[b + 2] as float) * px + (m[b + 6] as float) * py + (m[b + 10] as float) * pz + (m[b + 14] as float))
+                }
+                k = k + 1
+            }
+            d = math.sqrt((x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z))
+            if d > farthest { farthest = d }
+            if d > at.w + 0.001 { out = out + 1 }
+            i = i + 5
+        }
+        f = f + 1
+    }
+    return out, farthest
+}
+
+// Copies whose own sphere is not inside their cluster's.
+loose_copies(m: *Model) -> int {
+    c = geometry.inst_clusters(m.instances)
+    if c == null { return 0 - 1 }
+    at = core.model_posed_sphere(m)
+    order = (c.order as int[])[0..c.count]
+    first = (c.first as int[])[0..c.clusters + 1]
+    data = (geometry.inst_matrix_data(m.instances) as f32[])[0..c.count * 16]
+    s = (c.spheres as f32[])[0..c.clusters * 4]
+    loose = 0
+    k = 0
+    while k < c.clusters {
+        i = first[k]
+        while i < first[k + 1] {
+            r = data[order[i] * 16..order[i] * 16 + 16]
+            x = (r[0] as float) * at.x + (r[4] as float) * at.y + (r[8] as float) * at.z + (r[12] as float) - (s[k * 4] as float)
+            y = (r[1] as float) * at.x + (r[5] as float) * at.y + (r[9] as float) * at.z + (r[13] as float) - (s[k * 4 + 1] as float)
+            z = (r[2] as float) * at.x + (r[6] as float) * at.y + (r[10] as float) * at.z + (r[14] as float) - (s[k * 4 + 2] as float)
+            if math.sqrt(x * x + y * y + z * z) + at.w > (s[k * 4 + 3] as float) + 0.001 { loose = loose + 1 }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    return loose
+}
+
+everywhere(context: ptr, centre: Vec3, radius: float) -> bool { return true }
+
+// The copies not drawn exactly once by the runs of all the levels, from `eye`.
+missed(m: *Model, eye: Vec3) -> int {
+    n = core.model_instance_count(m)
+    c = geometry.inst_clusters(m.instances)
+    if c == null { return n }
+    levels = core.instance_lod_levels_from(m, eye)
+    order = (c.order as int[])[0..c.count]
+    times = calloc(n, 4) as int[]
+    level = 0
+    while level <= core.model_instance_lod_count(m) {
+        runs = core.instance_runs_of(m, everywhere, null, levels, 1 << level)
+        k = 0
+        while k < runs {
+            i = core.run_first(k)
+            while i < core.run_first(k) + core.run_count(k) {
+                times[order[i]] = times[order[i]] + 1
+                i = i + 1
+            }
+            k = k + 1
+        }
+        level = level + 1
+    }
+    bad = 0
+    i = 0
+    while i < n {
+        if times[i] != 1 { bad = bad + 1 }
+        i = i + 1
+    }
+    free(times as ptr)
+    return bad
+}
+
+// Whether a level is refused, for a reason that holds `word`.
+refused(name: string, level: int, word: string) {
+    why = core.instance_lod_refusal()
+    check("${name} (${why})", level == 0 - 1 && string.contains(why, word) != 0)
+}
+
+headless(scene: *GltfScene, bank: ptr) {
+    m = crowd(scene, bank, 0, COUNT)
+    at = core.model_posed_sphere(m)
+    out, farthest = outside(m.mesh, bank, at)
+    check("every vertex in every pose is inside the sphere of ${at.w} m (${out} outside, the farthest ${farthest} m from its middle)", at.w > 0.0 && out == 0)
+    check("which is at most 1.4 times what they need", at.w < farthest * 1.4)
+
+    check("a crowd is cut into clusters", core.posed_cluster(m) == geometry.FOLLOW_CUT)
+    c = geometry.inst_clusters(m.instances)
+    check("${c.clusters} of them", c.clusters > 1)
+    check("each copy inside its cluster's sphere", loose_copies(m) == 0)
+    serial = c.serial
+    m.places_updated = false
+    check("one that stands keeps them", core.posed_cluster(m) == geometry.FOLLOWED)
+    gone = 0.0
+    kept = 0
+    while gone < 50.0 {
+        gone = gone + 0.5
+        stand(m, 0, COUNT, gone)
+        if core.posed_cluster(m) == geometry.FOLLOWED && loose_copies(m) == 0 { kept = kept + 1 }
+    }
+    check("one that walks 50 m together keeps them, each copy still inside (${kept} of 100 steps)", kept == 100 && geometry.inst_clusters(m.instances).serial == serial)
+    k = 0
+    while k < COUNT {
+        core.model_set_instance_transform(m, k, place((k * 49) % COUNT, 0.0), core.vec3(1.0, 1.0, 1.0), turn(k))
+        k = k + 1
+    }
+    check("one whose people change places is cut again", core.posed_cluster(m) == geometry.FOLLOW_CUT && loose_copies(m) == 0)
+    check("as another cutting", geometry.inst_clusters(m.instances).serial != serial)
+
+    stand(m, 0, COUNT, 0.0)
+    a = core.model_add_instance_lod_decimated(m, 0.02, 12.0)
+    b = core.model_add_instance_lod(m, geometry.mesh_clone(m.mesh), 20.0)
+    d = core.model_hide_instances_past(m, 28.0)
+    check("levels are taken: a decimated mesh, one of its own and none (${a}, ${b}, ${d})", a == 1 && b == 2 && d == 3)
+    check("the decimated mesh keeps the skin", geometry.mesh_is_skinned(core.instance_lod_mesh(m, 1)) == 1)
+    _c = core.posed_cluster(m)
+    worst = 0
+    step = 0
+    while step < 40 {
+        bad = missed(m, core.vec3(3.0, 1.7, 12.0 - step as float))
+        if bad > worst { worst = bad }
+        step = step + 1
+    }
+    check("through a walk over the levels' borders every copy is drawn once (${worst} missed or doubled)", worst == 0)
+    refused("nothing follows the level that hides them", core.model_add_instance_lod(m, m.mesh, 40.0), "hides")
+    core.model_free(m)
+
+    // What following a crowd costs, and cutting one again (told, not held:
+    // a shared machine's clock).
+    m = crowd(scene, bank, 0, 4000)
+    _c = core.posed_cluster(m)
+    began = os.now_monotonic_ns()
+    k = 0
+    while k < 50 {
+        _f = core.posed_cluster(m)
+        k = k + 1
+    }
+    followed = (os.now_monotonic_ns() - began) as float / 50000000.0
+    began = os.now_monotonic_ns()
+    k = 0
+    while k < 50 {
+        geometry.inst_unclustered(m.instances)
+        _f = core.posed_cluster(m)
+        k = k + 1
+    }
+    println("    4,000 people: ${followed} ms to follow, ${(os.now_monotonic_ns() - began) as float / 50000000.0} ms to cut again")
+    core.model_free(m)
+
+    m = crowd(scene, bank, 0, COUNT)
+    bare = loader.cube(1.0)
+    refused("a level with no skin is refused", core.model_add_instance_lod(m, bare.mesh, 20.0), "skin")
+    core.model_free(m)
+    m = core.model_clone(bare)
+    _i = core.model_enable_instancing(m, 8)
+    core.model_set_pose_bank(m, bank, FRAMES)
+    refused("so is one for copies with a bank and no skin", core.model_hide_instances_past(m, 20.0), "skin")
+    core.model_free(m)
+    core.model_free(bare)
+}
+
+kept(backend: *Backend) -> ptr {
+    copy = calloc(WIDTH * HEIGHT, 4)
+    mem.copy_at(copy, 0 as long, core.backend_frame_pixels(backend), 0 as long, (WIDTH * HEIGHT * 4) as long)
+    return copy
+}
+
+apart(a: ptr, b: ptr) -> int {
+    differ = 0
+    i = 0
+    while i < WIDTH * HEIGHT * 4 {
+        d = mem.get_byte(a, i) - mem.get_byte(b, i)
+        if d > 2 || d < 0 - 2 { differ = differ + 1 }
+        i = i + 1
+    }
+    return differ
+}
+
+red(pixels: ptr) -> int {
+    n = 0
+    i = 0
+    while i < WIDTH * HEIGHT {
+        r = mem.get_byte(pixels, i * 4)
+        if r > 70 && r > mem.get_byte(pixels, i * 4 + 1) * 2 && r > mem.get_byte(pixels, i * 4 + 2) * 2 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+frames(backend: *Backend, cam: *Camera, light: *Light, count: int) {
+    k = 0
+    while k < count {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+}
+
+const STEPS = 3
+
+drawn(backend: *Backend, r: *VKRenderer, scene: *GltfScene, bank: ptr) {
+    core.backend_set_clear_color(backend, 0.5, 0.6, 0.7)
+    core.backend_set_shadows(backend, true)
+    core.set_frustum_culling(true)
+    ground = loader.quad(200.0, 200.0)
+    core.model_matte(ground, 0.6, 0.6, 0.6)
+    core.model_update_matrix(ground)
+    core.model_recalculate_bounds(ground)
+    core.backend_add_model(backend, ground)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(6.0, 4.0, 0.0 - 6.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.5, 0.0 - 20.0))
+    light = core.light_sun(core.vec3(0.5, 0.7, 0.4))
+    frames(backend, cam, light, 4)
+    empty = kept(backend)
+    empty_calls = vulkan.renderer_draw_calls(r)
+
+    // Its figures as models of their own: too few in each to be cut. The
+    // picture as they stand, and after each step of a walk.
+    alone = calloc(COUNT, 8) as ptr[]
+    i = 0
+    while i < COUNT {
+        m = crowd(scene, bank, i, 1)
+        core.backend_add_model(backend, m)
+        alone[i] = m as ptr
+        i = i + 1
+    }
+    whole = calloc(STEPS, 8) as ptr[]
+    s = 0
+    while s < STEPS {
+        i = 0
+        while i < COUNT {
+            stand(alone[i] as *Model, i, 1, s as float * 0.8)
+            i = i + 1
+        }
+        frames(backend, cam, light, 1)
+        if s == 0 { frames(backend, cam, light, 3) }
+        whole[s] = kept(backend)
+        s = s + 1
+    }
+    i = 0
+    while i < COUNT {
+        core.backend_remove_model(backend, alone[i] as *Model)
+        core.model_free(alone[i] as *Model)
+        i = i + 1
+    }
+    free(alone as ptr)
+
+    m = crowd(scene, bank, 0, COUNT)
+    core.backend_add_model(backend, m)
+    pass = 0
+    while pass < 2 {
+        with = "in clusters"
+        if pass == 1 {
+            with = "at levels of its own mesh"
+            core.model_add_instance_lod(m, geometry.mesh_clone(m.mesh), 10.0)
+            core.model_add_instance_lod(m, geometry.mesh_clone(m.mesh), 18.0)
+        }
+        s = 0
+        while s < STEPS {
+            stand(m, 0, COUNT, s as float * 0.8)
+            frames(backend, cam, light, 1)
+            if s == 0 { frames(backend, cam, light, 3) }
+            differ = apart(core.backend_frame_pixels(backend), whole[s])
+            check("${with}, step ${s}: the picture its figures make by themselves (${differ} channels differ)", differ == 0)
+            s = s + 1
+        }
+        pass = pass + 1
+    }
+    check("which has figures and shadows in it (${apart(whole[0], empty)} channels)", apart(whole[0], empty) > 20000)
+    n = core.model_instance_lod_copies(m, 0) + core.model_instance_lod_copies(m, 1) + core.model_instance_lod_copies(m, 2)
+    check("every copy is counted at a level (${core.model_instance_lod_copies(m, 0)}, ${core.model_instance_lod_copies(m, 1)}, ${core.model_instance_lod_copies(m, 2)})",
+          n == COUNT && core.model_instance_lod_copies(m, 1) > 0 && core.model_instance_lod_copies(m, 2) > 0)
+    stand(m, 0, COUNT, 0.0)
+
+    // Turned round, with the sun on the other side of it: nothing of it.
+    core.camera_look_at(cam, core.vec3(12.0, 0.5, 8.0))
+    frames(backend, cam, light, 4)
+    behind = vulkan.renderer_draw_calls(r)
+    core.backend_set_shadows(backend, false)
+    frames(backend, cam, light, 4)
+    behind_plain = vulkan.renderer_draw_calls(r)
+    core.backend_remove_model(backend, m)
+    frames(backend, cam, light, 4)
+    without = vulkan.renderer_draw_calls(r)
+    check("a crowd behind the camera draws nothing (${behind_plain} draws, ${without} without it, ${behind} with shadows)", behind_plain == without)
+    core.backend_set_shadows(backend, true)
+    core.camera_look_at(cam, core.vec3(0.0, 0.5, 0.0 - 20.0))
+    core.model_free(m)
+
+    // A far level of its own colour, then none past the same distance.
+    m = crowd(scene, bank, 0, COUNT)
+    far = core.model_clone(gltf.primitive(scene, 0))
+    core.model_matte(far, 0.9, 0.02, 0.02)
+    check("a level with a material of its own is taken", core.model_add_instance_lod_model(m, far, 18.0) == 1)
+    core.model_free(far)
+    k = 0
+    while k < COUNT {
+        core.model_set_instance_color(m, k, 1.0, 1.0, 1.0)
+        k = k + 1
+    }
+    core.backend_add_model(backend, m)
+    frames(backend, cam, light, 4)
+    by_level = red(core.backend_frame_pixels(backend))
+    core.set_instance_lods(false)
+    frames(backend, cam, light, 4)
+    plain = red(core.backend_frame_pixels(backend))
+    core.set_instance_lods(true)
+    check("what stands far off is drawn as the far level (${by_level} red pixels, ${plain} without levels)", by_level > 100 && plain == 0)
+    core.model_clear_instance_lods(m)
+    check("a distance to hide them past is taken", core.model_hide_instances_past(m, 0.5) == 1)
+    frames(backend, cam, light, 4)
+    left = apart(core.backend_frame_pixels(backend), empty)
+    check("hidden, they are not drawn and cast nothing (${left} channels from the empty ground)", left == 0)
+    core.backend_remove_model(backend, m)
+    core.model_free(m)
+    s = 0
+    while s < STEPS {
+        free(whole[s])
+        s = s + 1
+    }
+    free(whole as ptr)
+    free(empty)
+    core.backend_remove_model(backend, ground)
+    core.model_free(ground)
+    core.light_free(light)
+    core.camera_free(cam)
+}
+
+main() {
+    println("posed_levels: a crowd posed from a bank, by its clusters and its distance levels")
+    scene = gltf.load(FIGURE)
+    if scene == null {
+        println("  FAIL no figure: ${gltf.last_error()}")
+        exit(1)
+    }
+    bank = gltf.bake_bank(scene, "Idle_Loop", FRAMES)
+    check("the idle bakes into a bank", bank != null)
+    headless(scene, bank)
+    if vulkan.available() {
+        vr = vulkan.renderer_new()
+        vpass = vulkan.backend(vr)
+        if core.backend_init(&vpass, null, WIDTH, HEIGHT) {
+            drawn(&vpass, vr, scene, bank)
+            core.backend_cleanup(&vpass)
+        }
+        vulkan.renderer_free(vr)
+    } else {
+        println("posed_levels: no Vulkan driver; nothing is drawn")
+    }
+    posing.posebank_destroy(bank)
+    gltf.scene_free(scene)
+    if g_failures == 0 {
+        println("posed_levels: all checks passed (${g_checks})")
+    } else {
+        println("posed_levels: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
