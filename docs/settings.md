@@ -215,13 +215,22 @@ is inactive. A saved preference can outlive a GPU or driver change.
 
 Ray denoiser asks for what the machine has to clean its rays (Vulkan;
 [rendering.md](rendering.md#the-denoiser)), at the DLSS mode chosen or at the
-window's own size without one. Its runtime is loaded with DLSS's, so the first
-time takes a restart; after that it goes on and off live, the picture staying
-what it was until its pipelines are made beside it. Where the machine has none
-the choice is kept, the picture is what it was, and `engine.denoiser_refused`
-says why in words a menu can show. Low latency
-([rendering.md](rendering.md#low-latency)) goes the same way: a restart to
-begin with, then off, on and on with boost live.
+window's own size without one. Two things are settled as the game starts: the
+denoiser's part of the runtime is loaded for a game that asks before
+`engine.run`, and the frame it is to read has no multisampling. So the first
+time takes a restart; a game started with the row on turns it off and on live,
+the picture staying what it was until its pipelines are made beside it. In any
+other, turned on live, it is refused, the choice is kept for the next start,
+the picture is what it was, and `engine.denoiser_refused` says why in words a
+menu can show. The page asks once and not again with every other row's change.
+
+The denoiser draws the scene into six colours at once, and Vulkan promises
+four (`maxColorAttachments`, `maxFragmentOutputAttachments`). The engine reads
+both as it starts: a device with fewer than six is drawn as ever, without the
+denoiser's four pictures in its shaders, and is refused the denoiser in words.
+
+Low latency ([rendering.md](rendering.md#low-latency)) takes a restart to
+begin with too, then goes off, on and on with boost live.
 
 Allowing a scene effect leaves its actual use up to the scene. Reset
 preserves the selected preset and clears the overrides in one update.

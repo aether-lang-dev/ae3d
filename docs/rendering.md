@@ -1717,7 +1717,10 @@ hidden window for unattended DLSS rendering. A surface-less backend
 keeps DLSS unavailable and retains the engine's regular scaling path.
 The hardware test presents to a hidden window and reads back each mode.
 Run the same executable separately with `AE3D_DLSS_TEST_OFFSCREEN=1`
-to check the fallback and shutdown without a surface.
+to check the fallback and shutdown without a surface, and with
+`AE3D_DLSS_TEST_LATENCY=1` for [low latency](#low-latency), whose part of the
+runtime is loaded for a program that asks for it alone. Its last line names the
+parts it skipped.
 
 Performance and Ultra Performance request transformer preset K. On the
 tested RTX 4070 Ti, the NGX 310.9 defaults for both modes generated two
@@ -1777,9 +1780,17 @@ mode's render size; with no mode asked for, at the frame's own.
 
 Today there is one behind it, NVIDIA's DLSS Ray Reconstruction. It needs
 Vulkan with ray queries (without them it runs, and has no ray to clean), an
-RTX card and driver that offer it, a program with a window (as DLSS), and
-`sl.dlss_d.dll` and `nvngx_dlssd.dll` beside DLSS's five files. Another, the
-engine's own, would take the same pictures in the temporal pass's place.
+RTX card and driver that offer it, a program with a window (as DLSS), one
+sample a pixel, and `sl.dlss_d.dll` and `nvngx_dlssd.dll` beside DLSS's five
+files. Those two are loaded for a program that asks before the start and for no
+other, one with DLSS or low latency alone included; asked for later, it is
+refused and says so. Another, the engine's own, would take the same pictures in
+the temporal pass's place.
+
+A device that draws into fewer than six colours at once has no denoiser, and
+its shaders have no guides to write (`ae3d.spirvcut` takes those outputs out of
+the SPIR-V as its module is made). `AE3D_COLOURS=4` has any device do as one of
+those.
 
 What it does to the frame while it is on:
 
@@ -1813,7 +1824,8 @@ window are drawn as ever.
 Turning it on makes each of the scene's pipelines a second time, for the
 passes with the guides. They are made on the job pool's threads, half of them
 at most, while the frames go on as they were; the first frame that finds all
-of them there is the denoiser's (`engine.denoising(e)`). A material that comes
+of them there is the denoiser's (`engine.denoising(e)`). Those of a model that is
+hidden are among them, so that showing it changes nothing. A material that comes
 later brings pipelines of its own, and the frames go back to what they are
 without it until those are made too. A driver that has made them before has
 them in its cache, and the wait is a few frames.

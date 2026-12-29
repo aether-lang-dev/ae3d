@@ -16,6 +16,7 @@ import ae3d.vkorder (Order)
 import ae3d.vkdesc
 import ae3d.vktargets
 import ae3d.vkspirv
+import ae3d.spirvcut
 import ae3d.vkmsl
 import ae3d.vkcanvas
 import ae3d.gpu
@@ -30,7 +31,7 @@ exports (
     scene, scene_blend, scene_add, skinned, skinned_blend, points, points_blend, points_add,
     shadow, skinned_shadow, point_shadow,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
-    twins, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
+    twins, twins_refused, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
     kept_count, kept_pipeline, kept_vertex, kept_fragment, kept_build, unkeep, generation, DATA_BINDING
 )
 
@@ -218,6 +219,14 @@ shader(which: int) -> ptr {
     } else {
         code = vkspirv.code(which)
         size = vkspirv.bytes(which)
+        // Its outputs past what the device draws into at once taken out: there
+        // is no denoiser there to read them (vktargets.guided_passes_ensure).
+        fewer, fewer_bytes = spirvcut.outputs_within(code, size, vkdevice.max_colours())
+        if fewer != null {
+            free(code)
+            code = fewer
+            size = fewer_bytes
+        }
     }
     info = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
     info.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
@@ -251,18 +260,25 @@ shader(which: int) -> ptr {
 // A shader module from SPIR-V words the caller keeps (`bytes` of them, four-
 // byte aligned): a program's own quoted pass (gpu.QuotedSpirv). SPIR-V on
 // every device, MoltenVK's included, which takes it as it takes ae3d's own
-// with no AE3D_MSL. Null when it would not make.
+// with no AE3D_MSL. Outputs the device has no place for are taken out, as in
+// ae3d's own (a hooked surface's guides). Null when it would not make.
 shader_words(code: @keep ptr, bytes: int) -> ptr {
     if code == null || bytes < 4 { return null }
     info = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
     info.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
     info.codeSize = bytes
     info.pCode = code
+    fewer, fewer_bytes = spirvcut.outputs_within(code, bytes, vkdevice.max_colours())
+    if fewer != null {
+        info.codeSize = fewer_bytes
+        info.pCode = fewer
+    }
     cell = calloc(1, 8)
     r = vk.vkCreateShaderModule(vkhost.device(), info as ptr, null, cell)
     m = (cell as ptr[])[0..1][0]
     free(cell)
     free(info as ptr)
+    if fewer != null { free(fewer) }
     if r != vk.SUCCESS { return null }
     // A handle a destroyed MSL module had may come back: it is not MSL now.
     forget_msl(m)
@@ -371,20 +387,29 @@ struct Twin {
     pulled: bool
     data: bool
     moving_cull: bool
+    lost: bool         // its shaders were no longer known when it was kept
 }
 
 var g_twins: ptr = null         // list of *Twin
 var g_twins_on = false
 var g_twin_refused = false
+var g_twin_why = ""             // why the last step was refused
 var g_twin_map: ptr = null      // intmap: a pipeline to its twin, 0 where that is not made
 
 // Every scene pipeline's twin wanted, and that of each one made after.
-// False where there is no pass for them (vktargets.guides_ensure).
+// False, with the reason in twins_refused, where there is no pass for them
+// (vktargets.guides_ensure).
 twins() -> bool {
-    if vktargets.guided_pass(0) == null { return false }
+    if vktargets.guided_pass(0) == null {
+        g_twin_why = "the pass with its guides was not made"
+        return false
+    }
     g_twins_on = true
     return true
 }
+
+// Why the last of twins or twins_step was refused, in words.
+twins_refused() -> string { return g_twin_why }
 
 // The answers of twins_step.
 const TWINS_REFUSED = 0 - 1
@@ -392,15 +417,25 @@ const TWINS_WAITED_FOR = 0
 const TWINS_WHOLE = 1
 
 // Between two frames, while they are wanted: those made since taken, more
-// ordered, and whether all are there. TWINS_REFUSED once the device would
-// not make one: the guided pass is short of it until twins_drop.
+// ordered, and whether all are there. TWINS_REFUSED, with the reason in
+// twins_refused, once the device would not make one, until twins_drop; and
+// while there is a pipeline whose shaders were not known when it was made
+// (twin_keep): the guided pass would be short of it.
 twins_step() -> int {
-    if !g_twins_on || g_twin_refused { return TWINS_REFUSED }
+    if !g_twins_on {
+        g_twin_why = "they were not asked for"
+        return TWINS_REFUSED
+    }
+    if g_twin_refused { return TWINS_REFUSED }
     if g_twins == null { return TWINS_WHOLE }
     out = 0
     missing = 0
     for i in 0..list.size(g_twins) {
         t = list.get_raw(g_twins, i) as *Twin
+        if t.lost {
+            g_twin_why = "a pipeline of the scene was made from a shader module that ${MADE} others were made after, and what it was made from is no longer known"
+            return TWINS_REFUSED
+        }
         if t.order != null && vkorder.made(t.order) { twin_take(t) }
         if t.order != null { out = out + 1 }
         if t.twin == null { missing = missing + 1 }
@@ -458,7 +493,7 @@ twin_of(p: @keep ptr) -> ptr {
     if twin == 0 {
         for i in 0..list.size(g_twins) {
             t = list.get_raw(g_twins, i) as *Twin
-            if t.plain != p { continue }
+            if t.plain != p || t.lost { continue }
             if t.order == null { twin_order(t) }
             if t.order != null { twin_take(t) }
             if t.twin != null { return t.twin }
@@ -477,21 +512,34 @@ fn twin_known(t: *Twin) {
 fn twin_take(t: *Twin) {
     t.twin = vkorder.take(t.order)
     t.order = null
-    if t.twin == null { g_twin_refused = true }
+    if t.twin == null { twin_refuse() }
     twin_known(t)
 }
 
-// How the scene pipeline `plain` was made, kept for its twin.
+fn twin_refuse() {
+    g_twin_refused = true
+    g_twin_why = "the device would not make one of its pipelines"
+}
+
+// How the scene pipeline `plain` was made, kept for its twin. One whose
+// shaders are not known any more is kept as lost: there is no twin of it, and
+// twins_step says so.
 fn twin_keep(plain: @keep ptr, vertex: ptr, fragment: ptr, blend: int, depth_test: bool, depth_write: bool, cull: bool,
              is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool) {
     v = made_at(vertex)
     f = made_at(fragment)
-    if v < 0 || (fragment != null && f < 0) { return }
+    t = calloc(1, sizeof(Twin)) as *Twin
+    t.plain = plain
+    if g_twins == null { g_twins = list.new() }
+    list.add_raw(g_twins, t as ptr)
+    twin_known(t)
+    if v < 0 || (fragment != null && f < 0) {
+        t.lost = true
+        return
+    }
     whiches = (g_made_which as int[])[0..MADE]
     words = (g_made_words as ptr[])[0..MADE]
     sizes = (g_made_bytes as int[])[0..MADE]
-    t = calloc(1, sizeof(Twin)) as *Twin
-    t.plain = plain
     t.vertex = whiches[v]
     t.vertex_words = words[v]
     t.vertex_bytes = sizes[v]
@@ -511,9 +559,6 @@ fn twin_keep(plain: @keep ptr, vertex: ptr, fragment: ptr, blend: int, depth_tes
     t.pulled = pulled
     t.data = data
     t.moving_cull = moving_cull
-    if g_twins == null { g_twins = list.new() }
-    list.add_raw(g_twins, t as ptr)
-    twin_known(t)
 }
 
 fn module_again(which: int, words: @keep ptr, bytes: int) -> ptr {
@@ -534,7 +579,7 @@ fn twin_order(t: *Twin) {
     }
     if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
     if f != null { vk.vkDestroyShaderModule(vkhost.device(), f, null) }
-    g_twin_refused = true
+    twin_refuse()
 }
 
 // Whether an opaque surface's pixel shader writes the guides where its part
