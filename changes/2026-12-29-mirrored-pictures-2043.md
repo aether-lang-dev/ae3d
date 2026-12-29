@@ -10,8 +10,8 @@
 - **What it costs:** 21.9 KB for a square picture, 16 bytes a triangle of a mesh
   that wears one, and nothing for a surface without. On the
   card, a room with six pictures at 1920 by 1080 (RTX 4070 Ti): the lit pass
-  goes from 0.52 to 0.56 ms with the mirror a third of the picture, and from
-  0.56 to 0.62 with the mirror all of it.
+  goes from 0.59 to 0.60 ms with the mirror a third of the picture, and from
+  0.72 to 0.76 with the mirror all of it.
 - Still a mean: ground layers, triplanar and broken up tiles, and a texture
   painted on while the game runs. The specular's two pictures are not read.
 - What a buffer has of the cut-outs and the pictures already is not copied
