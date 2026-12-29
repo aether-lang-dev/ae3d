@@ -1386,6 +1386,35 @@ Each frame:
   farther ones on both sides of it, that stands still in the world, it was
   missed and has not gone: its light is kept and this frame averaged in, over 15
   frames at the most.
+- **A small network, where a pixel moves** (#2001). Read between its pixels, a
+  history is a blurred one, and how far to trust it is a guess the rules above
+  make alike for every picture. A network of sixteen numbers in, two layers of
+  sixteen and three out (`ae3d.neural`, 595 weights in `ae3d.upscaleweights`) is
+  told the same evidence and leans from them for that pixel: towards this frame
+  or the history, towards the nearest texels or the curve, and how much the
+  history keeps that this frame shows no colour for. The four pixels a device
+  draws together lean by one mean, or a leaning edge is a comb. It makes no
+  colour: the pixel is still a mean of what the two hold, so it cannot put in the
+  picture what was not there. Where a pixel stands still it is not asked, and the
+  picture is the rules' to the byte: the mean of the nudge's round is the light
+  over the pixel's own square already.
+
+The network is plain arithmetic in the same pass, with no extension and no
+vendor's library: the same on an NVIDIA, AMD or Intel card and, by MoltenVK, on a
+Mac. It is on wherever the upscaler over time draws.
+`engine.set_upscaler_learned(e, false)`, or `AE3D_UPSCALER_LEARNED=0`, leaves the
+rules alone. `tools/train_upscaler.ae` makes the weights on the CPU in six minutes,
+from 1200 drawings it makes up: shapes at random, striped, checked, spotted or
+plain, that turn and go past each other. No picture of any game or test is in
+them. Half the size on Vulkan,
+the mean distance from the picture of many samples in steps of 255
+(`tests/test_upscale_time`):
+
+| | bilinear | the rules | with the network |
+|---|---|---|---|
+| standing still | 4.38 | 1.40 | 1.40 |
+| followed at 27 m/s | 4.27 | 3.73 | 3.07 |
+| panning at 3.6 m/s | 4.26 | 2.95 | 2.34 |
 
 The parts are the ones the published description of FSR 2 names (AMD's
 FidelityFX SDK manual, "Super Resolution Temporal"): the sequence that grows
