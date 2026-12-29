@@ -664,7 +664,10 @@ before_step(state: ptr, step: float) {
         }
     }
     rb = physics.rigidbody_of(c.object as *GameObject)
-    if c.hubs != null { pushes_told(c) }
+    if c.hubs != null {
+        pushes_told(c)
+        hubs_before(c)
+    }
     c.went_v = physics.rigidbody_velocity(rb)
     c.went_w = physics.rigidbody_angular_velocity(rb)
     c.step_s = step
@@ -1264,10 +1267,17 @@ struct Hub {
     on: ptr                          // *GameObject, the part's body
     tyre: ShapeId                    // the wheel's
     hangs: bool
+    went: Vec3                       // the wheel's speed before the step
+    borne: Vec3                      // N, what its tyre has brought the axle (hub_loaded)
+    rate: Vec3                       // N/s, how fast that changes
+    load: float                      // N, all the axle bore in the step
 }
 
 // Half the length of axle a wheel is held by on a part gone with it, m.
 const AXLE_HELD = 0.1
+// A tyre's vertical stiffness where its corner has none (set_tyre_ride), N/m:
+// a road car's.
+const LOOSE_TYRE = 250000.0
 
 // Wheel `k`'s links are bolted to `part`, a part of the chassis's breakoff: a
 // rear axle on a gearbox. While the part is on the car the car drives as
@@ -1337,12 +1347,15 @@ leave_with(c: *Car, k: int, h: *Hub, on: *GameObject) {
     wheel = physics.rigidbody_of(o)
     body = physics.rigidbody_of(on)
     if wheel == null || body == null { return }
-    strength = wheel_strength(c, k)
     // Where the wheel now is: out of the ground it stood in (tear_wheel).
     at = dynamics.body_get_transform(physics.rigidbody_body(wheel))
     physics.ignore_collision(o, on, true)
-    h.inner = physics.ball_joint(body, wheel, math.transform_point(at, math.vec3(0.0 - AXLE_HELD, 0.0, 0.0)), strength, h as ptr)
-    h.outer = physics.ball_joint(body, wheel, math.transform_point(at, math.vec3(AXLE_HELD, 0.0, 0.0)), strength, h as ptr)
+    // Never let go of by the solver: hub_loaded weighs what they bear.
+    h.inner = physics.ball_joint(body, wheel, math.transform_point(at, math.vec3(0.0 - AXLE_HELD, 0.0, 0.0)), 0.0, h as ptr)
+    h.outer = physics.ball_joint(body, wheel, math.transform_point(at, math.vec3(AXLE_HELD, 0.0, 0.0)), 0.0, h as ptr)
+    h.went = physics.rigidbody_velocity(wheel)
+    h.borne = math.vec3_zero()
+    h.rate = math.vec3_zero()
     h.wheel = o as ptr
     h.on = on as ptr
     shapes = calloc(1, sizeof(ShapeId)) as ShapeId[]
@@ -1351,17 +1364,33 @@ leave_with(c: *Car, k: int, h: *Hub, on: *GameObject) {
     h.hangs = true
 }
 
-// Those the step pulled off the part they hung on.
-hubs_checked(c: *Car) {
-    p = c.physics as *Physics
-    n = physics.broken_joints(p)
-    i = 0
-    while i < n {
-        data = physics.broken_joint(p, i)
-        k = 0
-        while k < WHEELS && data != null {
-            h = (c.hubs as ptr[])[0..WHEELS][k] as *Hub
-            if h as ptr == data && h.hangs {
+// How fast each wheel on a part gone from the car goes, before the step.
+hubs_before(c: *Car) {
+    k = 0
+    while k < WHEELS {
+        h = (c.hubs as ptr[])[0..WHEELS][k] as *Hub
+        if h.hangs { h.went = physics.rigidbody_velocity(physics.rigidbody_of(h.wheel as *GameObject)) }
+        k = k + 1
+    }
+}
+
+// Those the step pulled off the part they hung on: past the corner's strength
+// (set_wheel_strength; none, never).
+hubs_checked(c: *Car, step: float) {
+    if step <= 0.0 { return }
+    // All weighed before any goes: they share the part's mass.
+    k = 0
+    while k < WHEELS {
+        h = (c.hubs as ptr[])[0..WHEELS][k] as *Hub
+        if h.hangs { h.load = hub_loaded(c, k, h, step) }
+        k = k + 1
+    }
+    k = 0
+    while k < WHEELS {
+        h = (c.hubs as ptr[])[0..WHEELS][k] as *Hub
+        if h.hangs {
+            strength = wheel_strength(c, k)
+            if strength > 0.0 && h.load > strength {
                 physics.joint_free(h.inner)
                 physics.joint_free(h.outer)
                 h.hangs = false
@@ -1369,10 +1398,90 @@ hubs_checked(c: *Car) {
                 physics.ignore_collision(h.wheel as *GameObject, h.on as *GameObject, false)
                 physics.ignore_until_clear(h.wheel as *GameObject, h.on as *GameObject, h.tyre)
             }
-            k = k + 1
+        }
+        k = k + 1
+    }
+}
+
+// What the axle of wheel `k`, on a part gone from the car, bore in the step, N.
+// What it gave the wheel is what the wheel's motion changed by, less its weight
+// and what it was pushed with (tyre_pushed). The solver stops a wheel that
+// lands in the one step, as if tyre and axle were rigid: a part of 180 kg
+// tumbling down the road at 20 m/s had both its wheels off at bounces of 3 m/s
+// (test_car_tear). A tyre is a spring between the two, so what of the axle's
+// load comes in by it, the part's share of the push, is what a mass on that
+// spring takes from it (`borne`): the mass times its change of speed times
+// the spring's own frequency, not over the step. All else is borne at once. The
+// road's drag across a tyre is not in it.
+hub_loaded(c: *Car, k: int, h: *Hub, step: float) -> float {
+    wheel = physics.rigidbody_of(h.wheel as *GameObject)
+    m = physics.rigidbody_mass(wheel)
+    // The part's mass, shared by the wheels that hang on it.
+    on = physics.rigidbody_mass(physics.rigidbody_of(h.on as *GameObject))
+    n = 0
+    i = 0
+    while i < WHEELS {
+        other = (c.hubs as ptr[])[0..WHEELS][i] as *Hub
+        if other.hangs && other.on == h.on { n = n + 1 }
+        i = i + 1
+    }
+    on = on / (n as float)
+    pushed = tyre_pushed(h)
+    weight = math.mul_sv(m * step, physics.physics_gravity(c.physics as *Physics))
+    changed = math.mul_sv(m, math.sub(physics.rigidbody_velocity(wheel), h.went))
+    held = math.sub(math.sub(changed, pushed), weight)
+    // The axle's share of the push goes against it.
+    share = math.mul_sv(on / (on + m), pushed)
+    once = math.mul_sv(1.0 / step, math.add(held, share))
+    drive = math.mul_sv(0.0 - 1.0 / step, share)
+    // A mass on a damped spring under a steady push for the step, exactly.
+    corner = vehicle.spec_corner((c.car as *Vehicle).spec, k)
+    stiff = corner.tyre_stiffness
+    if stiff <= 0.0 { stiff = LOOSE_TYRE }
+    omega = core.sqrt_of(stiff / (on + m))
+    slows = corner.tyre_damping / (2.0 * (on + m))
+    if slows > 0.9 * omega { slows = 0.9 * omega }
+    swings = core.sqrt_of(omega * omega - slows * slows)
+    from = math.sub(h.borne, drive)
+    turns = math.mul_sv(1.0 / swings, math.add(h.rate, math.mul_sv(slows, from)))
+    fades = core.exp_of(0.0 - slows * step)
+    co = core.cos_of(swings * step)
+    si = core.sin_of(swings * step)
+    off = math.mul_sv(fades, math.add(math.mul_sv(co, from), math.mul_sv(si, turns)))
+    h.borne = math.add(drive, off)
+    h.rate = math.sub(math.mul_sv(fades * swings, math.sub(math.mul_sv(co, turns), math.mul_sv(si, from))), math.mul_sv(slows, off))
+    return math.length(math.add(once, h.borne))
+}
+
+// N s: what everything the wheel touches pushed it with in the step, along
+// each contact's normal.
+tyre_pushed(h: *Hub) -> Vec3 {
+    sum = math.vec3_zero()
+    room = dynamics.shape_get_contact_capacity(h.tyre)
+    if room < 1 { return sum }
+    touching = calloc(room, sizeof(ContactData)) as ContactData[]
+    n = dynamics.shape_get_contact_data(h.tyre, touching, room)
+    i = 0
+    while i < n {
+        d = touching[i]
+        way = 1.0                    // a normal points from the contact's a into its b
+        if d.shape_id_a.index1 == h.tyre.index1 { way = 0.0 - 1.0 }
+        j = 0
+        while j < d.manifold_count {
+            mf = (d.manifolds + j * sizeof(Manifold)) as *Manifold
+            all = 0.0
+            p = 0
+            while p < mf.point_count {
+                all = all + (dynamics.manifold_point_at(mf, p).total_normal_impulse as float)
+                p = p + 1
+            }
+            sum = math.add(sum, math.mul_sv(way * all, math.widen3(mf.normal)))
+            j = j + 1
         }
         i = i + 1
     }
+    free(touching as ptr)
+    return sum
 }
 
 hubs_free(c: *Car) {
@@ -1495,7 +1604,7 @@ point_inertia(i: Matrix3, r: Vec3, m: float) -> Matrix3 {
 
 after_step(state: ptr, step: float) {
     c = state as *Car
-    if c.hubs != null { hubs_checked(c) }
+    if c.hubs != null { hubs_checked(c, step) }
     place_wheels(c)
     if c.marks != null { lay_marks(c) }
     if c.smoke != null { puff(c, step) }
