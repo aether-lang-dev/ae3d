@@ -3296,7 +3296,10 @@ void main() {
     }
     if (grid.dims.w > 0.5) {
         vec3 place = FragPos;
-        bool lamp_rays = world.rays == 1 && shading.shadows != 0 && !ae3d_shaders_lit_guides_wanted();
+        bool lamp_rays = world.rays == 1 && shading.shadows != 0;
+        if (ae3d_shaders_lit_guides_wanted()) {
+            lamp_rays = false;
+        }
         if (lamp_rays) {
             place = vec3(ae3d_shaders_lit_quad_mean(place.x), ae3d_shaders_lit_quad_mean(place.y), ae3d_shaders_lit_quad_mean(place.z));
         }
