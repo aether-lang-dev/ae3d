@@ -2036,7 +2036,8 @@ frame's exposure is steered from it, the way an eye adapts:
   to 320 texels across (OpenGL: a blit and `glGenerateMipmap`; Vulkan: a
   blit chain after the composite), read back two frames late through a
   ring of buffers, so nothing waits on the frame just drawn; each texel
-  then taken through the exposure its frame was drawn at and the tone
+  then taken through the exposure its frame was drawn at, less the scene's
+  compensation (below), and the tone
   curve, for the frame's mean linear luminance as it showed and the share
   of it near white (light averages where shown values do not, so the
   halving is of the light);
@@ -2079,9 +2080,18 @@ meter; on a spot over the box at full strength the box settles at the key
 A scene lit by physical light needs an exposure as a camera does: a night
 street under its lamps is stops darker than a noon square.
 `engine.set_exposure(e, stops)` (the Rendering component's `exposure`,
-saved with the scene) draws the frame at 2 to that, and with the
-adaptation on moves the key it settles toward and its range by as much.
-The zombie street is shown 1.5 stops up.
+saved with the scene) draws the frame at 2 to that.
+
+With the adaptation on it is a camera's exposure compensation (#2079): the
+frame is drawn that many stops over what the meter settles at, whatever is
+in it. The meter reads the frame's light without it, so its key, its budget
+of white and its range of stops are of the frame it would have drawn, and
+none of them takes the setting back. A meter that sees the bias answers it:
+under a covered sky over a quarter of the view, 0.6, 1.2 and 1.8 stops asked
+for gave 0.47, 0.46 and 0.46, because the sky's white met the budget each
+time, where a grey day under a pale sky is what a photographer adds a stop
+for. The sky goes nearer white by it, and the tone curve holds what it can: a
+sky settled at 0.57 of white shows at 0.77 a stop up, and keeps its shapes.
 
 The street's chase frame, 240 frames in, drawn at 2560x1440 (a 1280x720
 window on a 2x display, M1 Pro); a frame of a simulation stepped by the
