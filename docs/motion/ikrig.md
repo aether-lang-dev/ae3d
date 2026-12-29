@@ -178,7 +178,7 @@ Per solve, `test_ik_constraints` on 2026-11-30 at `83958b0e` (`-O2`, the pose's 
 
 ## State
 
-`ikrig.feet_state_write` (in the animator's state, up to `FEET_STATE_MOST` floats, 579, with the lay of the ground each foot stood on, the landing's tilt and the touchdown brakes, #1063, #1093, #1081): each foot's lock (the point it is held by, heel or toe, and its heading), its release and step in progress, the pelvis's drop and its spring, the turn on the spot under way. `look_state_write` and `aim_state_write` carry the look's and the aim's current ways. A late joiner missing the feet's state had a turn-on-the-spot join apart by 0.2 mm and 0.04 degrees (#858, 2026-11-19).
+`ikrig.feet_state_write` (in the animator's state, `FEET_STATE` floats, 591, with the lay of the ground each foot stood on, the landing's tilt and the touchdown brakes, #1063, #1093, #1081): each foot's lock (the point it is held by, heel or toe, and its heading), its release and step in progress, the pelvis's drop and its spring, the turn on the spot under way. `look_state_write` and `aim_state_write` carry the look's and the aim's current ways. A late joiner missing the feet's state had a turn-on-the-spot join apart by 0.2 mm and 0.04 degrees (#858, 2026-11-19).
 
 ## Limits and known issues
 
