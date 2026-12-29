@@ -7,4 +7,4 @@
 
 ### Tools
 
-- Built and tested with Aether 0.1046.0.
+- Built with Aether 0.1039.0, as before: an engine library built by 0.1046.0 loses its types to whoever links it.
