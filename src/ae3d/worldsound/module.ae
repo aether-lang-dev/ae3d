@@ -13,8 +13,8 @@
 // Aether, so a program needs no files to have them and every run hears the
 // same. Each is shaped for what it stands for:
 //
-//   - rain, two seconds of noise a little smoothed, looped, its volume the
-//     rain's intensity;
+//   - rain, two seconds of noise a little smoothed, looped, its volume by
+//     how many mm an hour fall and what they fall on (rain_volume);
 //   - wind, four seconds of noise smoothed hard and swelling twice, looped,
 //     its volume the wind's speed over 25 m/s;
 //   - thunder, three seconds of low noise that cracks in and rolls off,
@@ -31,7 +31,9 @@
 // Rain, wind and thunder are on AMBIENCE and not spatial; engines and hits
 // are EFFECTS, placed where they are. A game with weather sounds of its own
 // gives them to set_weather_sounds, and the weather plays those on the same
-// clock (#631).
+// clock (#631). One with only some of the three gives the others a level of
+// 0 (set_levels), and one with rain of its own says how much of it falls
+// (set_rain_rate).
 import std.heap
 import std.list
 import ae3d.core
@@ -44,16 +46,18 @@ import ae3d.physics
 
 exports (
     WorldSound,
-    attach, of, follow_weather, set_weather_sounds, car, hits, worldsound_free,
+    attach, of, follow_weather, set_weather_sounds, set_levels, set_rain_rate, set_rain_ground, rain_volume, car, hits, worldsound_free,
     rain_source, wind_source, thunder_pending, thunder_started, thunder_last_distance, thunder_last_far,
     hits_started, engine_source,
-    RATE, MAX_HITS, HIT_VOICES, THUNDER_VOICES, NEAR_THUNDER
+    RATE, MAX_HITS, HIT_VOICES, THUNDER_VOICES, NEAR_THUNDER, FULL_RAIN,
+    ON_SOFT_GROUND, ON_HARD_GROUND, NEAR_TREES, BESIDE_WOODS, AMONG_TREES
 )
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern exp(x: float) -> float
 extern sin(x: float) -> float
+extern sqrt(x: float) -> float
 
 const RATE = 48000
 const MAX_HITS = 4                   // hits that start in one frame
@@ -61,6 +65,20 @@ const HIT_VOICES = 8                 // hits that sound at once
 const THUNDER_VOICES = 3             // near thunder that sounds at once, and as many far
 const NEAR_THUNDER = 2000.0          // metres: a strike further off only rumbles
 const ENGINE_HZ = 50.0
+
+// How loud rain is (#1943): Miller's curves, dB(A) = K + 10 log10 of the
+// rate, by what it falls on, as National Grid's TGN(E)322 (2021) prints
+// them in appendix B. Each is 3 dB over the one before: 38, 41, 44, 47 and
+// 50 dB(A) at 1 mm an hour.
+const ON_SOFT_GROUND = 0             // R-1: bare porous ground, snow, a lawn, a meadow, small leaves
+const ON_HARD_GROUND = 1             // R-2: bare hard ground or a road, its puddles; conifers, hay, grain
+const NEAR_TREES = 2                 // R-3: a few trees in full leaf 15 to 90 m off
+const BESIDE_WOODS = 3               // R-4: a large area of them, or of large leaves, from 15 to 30 m
+const AMONG_TREES = 4                // R-5: that all round
+const GROUND_APART = 3.0             // dB
+// The mm an hour heard at a volume of 1 on hard ground: a weather's rain at
+// its full intensity (weather.rain_rate), a storm's twice that.
+const FULL_RAIN = 25.0
 
 struct Thunder {
     left: float                      // seconds to its first sound
@@ -83,6 +101,15 @@ struct WorldSound {
     thunders: ptr                    // list of *Thunder waiting to be heard
     thunder_voices: ptr[]            // ptr[THUNDER_VOICES * 2] of *AudioSource: the near, then the far
     thunder_next: int
+    thunder_loud: float[]            // float[THUNDER_VOICES * 2]: each voice's volume by its strike's distance
+    // What the game hears of each, kept from frame to frame (set_levels),
+    // the rain it gave (mm an hour, under 0 for the weather's) and what it
+    // falls on.
+    rain_level: float
+    wind_level: float
+    thunder_level: float
+    rain_rate: float
+    rain_ground: int
     thunder_started: int
     near_distance: float
     last_distance: float             // the strike the last thunder heard was from
@@ -277,7 +304,13 @@ attach(e: *Engine) -> *WorldSound {
     ws.wind = ambience(holder, make_wind(RATE * 4), RATE * 4) as ptr
     ws.thunders = list.new()
     ws.thunder_voices = (calloc(THUNDER_VOICES * 2, 8) as ptr[])[0..THUNDER_VOICES * 2]
+    ws.thunder_loud = (calloc(THUNDER_VOICES * 2, 8) as float[])[0..THUNDER_VOICES * 2]
     ws.near_distance = NEAR_THUNDER
+    ws.rain_level = 1.0
+    ws.wind_level = 1.0
+    ws.thunder_level = 1.0
+    ws.rain_rate = 0.0 - 1.0
+    ws.rain_ground = ON_HARD_GROUND
     k = 0
     while k < THUNDER_VOICES * 2 {
         s = made(holder, thunder_of(k >= THUNDER_VOICES), RATE * 3, audio.AMBIENCE)
@@ -350,6 +383,7 @@ worldsound_free(ws: *WorldSound) {
     }
     list.free(ws.cars)
     free(ws.thunder_voices)
+    free(ws.thunder_loud)
     free(ws.hit_objects)
     free(ws.hit_voices)
     free(ws.pending_speed)
@@ -375,9 +409,50 @@ follow_weather(ws: *WorldSound, w: *Weather) {
     if w != null { ws.flashes = weather.flash_count(w) }
 }
 
+// How much of the rain, the wind and the thunder is heard from now on, each
+// a gain over what the weather makes it: 1 as made, 0 none of it, for a game
+// with that one of its own. Kept from frame to frame and through a change of
+// weather or of sounds, and followed at once by thunder already sounding. A
+// strike is still counted (thunder_started) with its thunder at 0. One under
+// 0 is 0.
+set_levels(ws: *WorldSound, rain: float, wind: float, thunder: float) {
+    if ws == null { return }
+    ws.rain_level = positive(rain)
+    ws.wind_level = positive(wind)
+    ws.thunder_level = positive(thunder)
+}
+
+fn positive(v: float) -> float {
+    if v > 0.0 { return v }
+    return 0.0
+}
+
+// The rain heard is `mm_an_hour` from now on, whatever the weather brings
+// down and with none followed at all; under 0, the weather's again
+// (weather.rain_rate).
+set_rain_rate(ws: *WorldSound, mm_an_hour: float) { if ws != null { ws.rain_rate = mm_an_hour } }
+
+// What the rain falls on round the listener: ON_SOFT_GROUND to AMONG_TREES
+// (ON_HARD_GROUND until set). False for none of them.
+set_rain_ground(ws: *WorldSound, ground: int) -> bool {
+    if ws == null || ground < ON_SOFT_GROUND || ground > AMONG_TREES { return false }
+    ws.rain_ground = ground
+    return true
+}
+
+// The volume rain of `mm_an_hour` is heard at on `ground`, 1 for FULL_RAIN on
+// hard ground: 10 dB for each tenfold of the rate, each drop's power added
+// to the others', and 3 dB from each ground to the next (Miller's curves,
+// above). Light rain is much nearer heavy rain in loudness than in rate:
+// 1 mm an hour is a fifth of the volume of 25.
+rain_volume(mm_an_hour: float, ground: int = ON_HARD_GROUND) -> float {
+    if !(mm_an_hour > 0.0) { return 0.0 }
+    return sqrt(mm_an_hour / FULL_RAIN) * exp(((ground - ON_HARD_GROUND) as float) * GROUND_APART / 20.0 * 2.302585092994046)
+}
+
 // A game's own weather sounds in place of the made ones, each a clip's
 // path ("" keeps the made one): the rain and the wind looped, their volumes
-// the weather's as before; thunder from a strike nearer than
+// as the made ones'; thunder from a strike nearer than
 // `near_distance` metres on `thunder_near`, from further on `thunder_far`,
 // each heard when the made one would be.
 set_weather_sounds(ws: *WorldSound, rain: string, wind: string, thunder_near: string, thunder_far: string, near_distance: float) {
@@ -490,12 +565,12 @@ on_step(state: ptr, e: *Engine, step: float) {
 // hits started.
 on_frame(state: ptr, e: *Engine, delta: float) {
     ws = state as *WorldSound
-    rain_gain = 0.0
+    rate = 0.0
     wind_gain = 0.0
     w = ws.weather as *Weather
     if w != null {
         kind = weather.kind(w)
-        if kind == weather.RAIN || kind == weather.STORM { rain_gain = weather.intensity(w) }
+        rate = weather.rain_rate(w)
         if kind != weather.CLEAR {
             wind_gain = weather.wind_speed(w) / 25.0
             if wind_gain > 1.0 { wind_gain = 1.0 }
@@ -515,8 +590,9 @@ on_frame(state: ptr, e: *Engine, delta: float) {
             list.add_raw(ws.thunders, t as ptr)
         }
     }
-    audio.set_volume(ws.rain as *AudioSource, rain_gain)
-    audio.set_volume(ws.wind as *AudioSource, wind_gain)
+    if ws.rain_rate >= 0.0 { rate = ws.rain_rate }
+    audio.set_volume(ws.rain as *AudioSource, rain_volume(rate, ws.rain_ground) * ws.rain_level)
+    audio.set_volume(ws.wind as *AudioSource, wind_gain * ws.wind_level)
     i = list.size(ws.thunders) - 1
     while i >= 0 {
         t = list.get_raw(ws.thunders, i) as *Thunder
@@ -530,13 +606,19 @@ on_frame(state: ptr, e: *Engine, delta: float) {
             ws.last_distance = t.distance
             ws.last_far = far
             audio.stop(voice)
-            audio.set_volume(voice, t.volume)
+            ws.thunder_loud[slot] = t.volume
+            audio.set_volume(voice, t.volume * ws.thunder_level)
             audio.play(voice)
             ws.thunder_started = ws.thunder_started + 1
             heap.free(t)
             list.remove(ws.thunders, i)
         }
         i = i - 1
+    }
+    i = 0
+    while i < THUNDER_VOICES * 2 {
+        audio.set_volume(ws.thunder_voices[i] as *AudioSource, ws.thunder_loud[i] * ws.thunder_level)
+        i = i + 1
     }
     i = 0
     while i < list.size(ws.cars) {

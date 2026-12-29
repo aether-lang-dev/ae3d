@@ -156,7 +156,9 @@ ae3d_runtime_build "$CC" "$AETHER_LIBS"
 
 # Every module tree on the search path: ae3d.* out of src/, ui and vg.* out
 # of the aether-ui checkout, aephysics.* out of its submodule.
-export AETHER_LIB_DIR="$ROOT/src:$ROOT/editor/lib:$UI_ROOT:$AEPHYSICS"
+# ae2d.* out of its own (deps/ae2d): the one copy the engine and aether-ui's
+# vg both draw with.
+export AETHER_LIB_DIR="$ROOT/src:$ROOT/editor/lib:$UI_ROOT:$AEPHYSICS:$ROOT/deps/ae2d"
 build_started=$SECONDS
 aetherc "$SOURCE" "$GEN"
 aetherc_seconds=$((SECONDS - build_started))

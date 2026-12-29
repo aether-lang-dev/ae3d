@@ -1,0 +1,146 @@
+# Wheels, pedals and flight sticks
+
+GLFW's gamepads are the devices its mapping database knows. A racing wheel,
+a set of pedals, a flight stick, a throttle or a button box is mostly not
+among them. `ae3d.joystick` reads any joystick as it comes, by its own axes
+and buttons, and `ae3d.input` puts them on actions beside the keys, the mouse
+and the pad:
+
+```aether
+in = engine.input(e)
+sticks = input.joysticks(in)
+
+d = joystick.at(sticks, 0)                      // the first plugged in: d.key, d.name, d.axis_count, d.button_count
+joystick.set_pedal(sticks, d.key, 2, 1.0, 0.0 - 1.0)   // axis 2 rests at 1 and is pressed to -1
+input.bind_joystick_axis(in, "steer", d.key, 0, 1.0)
+input.bind_joystick_axis(in, "throttle", d.key, 2, 1.0)
+input.bind_joystick_button(in, "gear_up", d.key, 4)
+
+if input.pressed(in, "gear_up") { ... }
+wheel = input.axis(in, "steer")                 // -1 to 1
+```
+
+An action takes any number of them, on any devices. Its axes, keys and pad
+add up to at most a full deflection, so two pedals on one action at 1.0 and
+-1.0 are one less the other. An action with an axis is down past half way,
+as with the pad's.
+
+## Which device
+
+`joystick.count` and `joystick.at` list the devices as of the last poll. A
+binding names one by its `key`: its GUID, which is its make and model in
+SDL's form, so it is the same in every port. The GUID of one device may
+differ between operating systems. A second device of the same model is
+`guid#2`, a third `guid#3`, in the order GLFW lists them. GLFW has nothing to
+tell two units of one model apart, so with two alike the order is all there
+is.
+
+A device need not be there to be bound or calibrated. Pulled out, its actions
+go to rest; put back, in any port, it is itself again. `joystick.name_of`
+gives the name of one that is not plugged in, for a menu.
+
+A hat's four directions are buttons after the device's own: up, right, down,
+left. A pad GLFW has a mapping for is listed too (`d.gamepad`), by its raw
+axes.
+
+## What an axis means
+
+The driver gives an axis from -1 to 1. Without a calibration that is what an
+action reads. With one:
+
+| | At its low end | At rest | At its high end |
+|---|---|---|---|
+| `set_centred(sticks, key, axis, low, centre, high)`: a wheel, a stick | -1 | 0 at `centre` | 1 |
+| `set_pedal(sticks, key, axis, released, pressed)`: a pedal, a lever, a slider | | 0 at `released` | 1 at `pressed` |
+
+Then `set_inverted`, `set_deadzone` (the share about rest that reads nothing,
+the rest of the range stretched so nothing jumps at its edge) and `set_power`
+(1 linear; 2, half way reads a quarter). `joystick.raw` and `joystick.value`
+read an axis before and after, under an open menu too.
+
+A pedal reads 0 until it has moved. A driver may give an axis as 0, which is
+half way, until the device first reports it, and a throttle would start half
+open. Moved is an eightieth of the half range from where it was first read,
+as SDL has it (`SDL_PrivateJoystickAxis`, 2.30). So a lever left half open
+before the game starts reads 0 until it is touched.
+
+## An options menu's two passes
+
+**Calibrating.** Between `calibrate_begin(sticks, key)` and `calibrate_end`
+the polls note how far each axis goes. Ask the player to turn the wheel to
+both locks, press each pedal all the way, let everything go, and only then
+end it. An axis that rests within a quarter of its range from an end is a
+pedal, inverted if that is the high end. One that rests between is centred
+there. An axis that covered less than a quarter of its raw range keeps what it
+had. `calibrate_end` says how many were done. A wheel with nothing to bring it
+back is to be held straight as the pass ends.
+
+**Binding.** After `listen_begin(sticks)`, `heard` gives the first button
+pressed or the axis that went furthest, once one has gone an eighth of its raw
+range:
+
+```aether
+key, kind, which, by = joystick.heard(sticks)
+if kind == joystick.BUTTON { input.bind_joystick_button(in, "gear_up", key, which) }
+if kind == joystick.AXIS { input.bind_joystick_axis(in, "steer", key, which, 1.0) }
+```
+
+`by` is how far, and its sign which way. A button already down is not heard
+until it has been let go, and a device's first report is no movement.
+`unbind_joysticks(in, "steer")` takes an action's joysticks away and leaves
+its keys and pad.
+
+The quarter of the range and the eighth are choices, not measurements.
+
+## Kept with the settings
+
+A game cannot declare a setting for each axis of a wheel it has never seen,
+so `ae3d.settings` has a kind for it: a `document`, a JSON object kept whole
+and written into the file as itself.
+
+```aether
+options = settings.store("mygame") {
+    document("input.joysticks")
+}
+settings.bind_joysticks(options, in, "input.joysticks")   // at start, after the game's own bindings
+...
+settings.keep_joysticks(options, in, "input.joysticks")   // after the player's changes
+settings.save(options)
+```
+
+```json
+"input.joysticks": {
+  "devices": {
+    "03000000aaaa0000bbbb000000000000": {
+      "name": "Racing wheel",
+      "axes": [{"axis": 0, "low": -1, "centre": 0, "high": 1, "pedal": false, "inverted": false, "deadzone": 0, "power": 1}],
+      "bindings": [{"action": "steer", "axis": 0, "scale": 1}, {"action": "gear_up", "button": 4}]
+    }
+  }
+}
+```
+
+`bind_joysticks` puts what was kept in place of every joystick binding and
+calibration the game made, keys and pad left alone. With nothing kept it does
+nothing and returns false. An entry that makes no sense is left out.
+`get_document` and `set_document` are for a game's own.
+`input.joystick_map` and `input.set_joystick_map` are the same text without
+the settings.
+
+## Without a device
+
+`joystick.plug(sticks, guid, name, axes, buttons)` makes one, set by
+`set_axis` and `set_button` and read at the next poll: a test, a replay, an
+agent. It stands in for the real one of its key until `unplug` or
+`input.inject_clear`. `input.set_gamepad_enabled(in, false)` mutes the real
+joysticks with the pad.
+
+`tests/test_joystick.ae` runs on made ones only. No wheel has been read with
+this yet.
+
+## Not here
+
+- Force feedback: GLFW has none (#1285).
+- A press between two polls: GLFW has no callback for a joystick's buttons, so
+  one shorter than a frame is not seen, as with a pad
+  ([input-latching.md](input-latching.md)).

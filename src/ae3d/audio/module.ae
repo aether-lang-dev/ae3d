@@ -31,6 +31,9 @@
 // a volume. A duck lowers one bus while another has a source playing, eased
 // in and out over `DUCK_SECONDS`.
 //
+// The buses sum, and a sum past full scale clips. set_limiter (#1340) puts
+// a peak limiter on the whole mix. It is off until asked for.
+//
 // The engine opens the sound device; AE3D_AUDIO=headless opens one that only
 // advances when a test asks it to render, so a mix is held to numbers the way
 // a frame is held to pixels; AE3D_AUDIO=0 opens none and every call is
@@ -73,10 +76,11 @@ exports (
     set_volume, set_pitch, set_looping, set_spatial, set_spatial_share, spatial_share, heard_gain, set_distances, set_doppler, set_offset, set_emission_offset, offset, source_position,
     set_filter, set_tap, set_tap_filter, is_sounding,
     set_listener, set_listener_motion, listener_position, set_pan_view, clear_pan_view, set_bus_volume, bus_volume, duck,
+    set_limiter, clear_limiter, limiting, limiter_delay,
     gain, pan, pitch, source_count, headless, sounding, attach_silent, update_seconds, frame_seconds,
     register_kind, set_muted, muted, set_resampler, resampler, add_join, remove_join,
     MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE,
-    RESAMPLER_LINEAR, RESAMPLER_SINC,
+    RESAMPLER_LINEAR, RESAMPLER_SINC, LIMITER_CEILING, LIMITER_RELEASE, LIMITER_AHEAD,
     FILTER_OFF, FILTER_LOW_PASS, FILTER_HIGH_SHELF, FILTER_STAGES, TAPS, TAP_MAX_MS
 )
 
@@ -160,6 +164,7 @@ struct Audio {
     update_seconds: float            // what the last frame's placing took
     frame_most: float                // the longest frame of late (FRAME_HOLD), s: what a fed stream must outlast
     is_muted: bool                   // every bus silent (the editor outside its play)
+    is_limited: bool                 // the limiter asked for on the whole mix (set_limiter)
     rate: int                        // a headless mix's frames a second
     // The engine's recorder (engine.record_start, #1507): audio.wav being
     // written (null none), the stepped frames rendered since it was armed,
@@ -980,6 +985,83 @@ apply_bus(a: *Audio, bus: int) {
     now = (a.duck_now as float[])[0..BUSES][bus]
     amount = (a.duck_amount as float[])[0..BUSES][bus]
     mix.group_volume(g, v * (1.0 - now + now * amount))
+}
+
+// --- the limiter on the whole mix (#1340) ------------------------------------------------------------
+//
+// std.audio's (aether#4020), on what the buses sum to, after every volume:
+// a peak limiter that sees LIMITER_AHEAD of the mix to come. What it does
+// with the time around a peak decides whether it is heard:
+//
+//   - the fall: a straight ramp over the 5 ms it looks ahead, so the gain
+//     is down as the peak arrives and nothing is clipped;
+//   - the hold: the lowest gain of the last 50 ms. A tone's peaks, either
+//     way up, come twice a cycle: 25 ms apart at 20 Hz. Held at least that
+//     long, the gain stands still on a steady tone and does not pump with
+//     each cycle. "The hold time can be set to the peak-to-peak period of
+//     the expected lowest frequency in the signal, which allows for minimal
+//     distortion of the low frequencies" (Faust's libraries, compressors.lib,
+//     limiter_lad_N);
+//   - the release: back up with a time constant that is the caller's.
+//     Movement of the level faster than about 15 Hz is heard as a change of
+//     timbre (Vassilakis and Kendall 2010, as cited there), so the release's
+//     corner, 1 / (2 pi t), wants to be well under it: over 10.6 ms.
+//     LIMITER_RELEASE, 50 ms, is at 3.2 Hz.
+//
+// Under the ceiling the gain is exactly 1: the mix is the one without it,
+// bit for bit, limiter_delay later. With it off nothing is delayed and
+// nothing is touched.
+
+// dBFS: the ceiling std.audio gives as the usual one for a master, 0.966 of
+// full scale.
+const LIMITER_CEILING = -0.3
+const LIMITER_RELEASE = 50.0         // ms, a time constant
+const LIMITER_AHEAD = 0.005          // s: std.audio's
+
+// No sample of the mix above `ceiling_db` (dBFS, -60 to 0), however many
+// sources sum past it, the gain let back up over `release_ms` (a time
+// constant, 1 to 5000). Set again, it changes while sources play. Turned on
+// or off while they do, the mix shifts by limiter_delay at once, so do that
+// before they start. False with no sound attached or a value out of range,
+// which leaves what was set. With no device it is kept and does nothing.
+set_limiter(e: *Engine, ceiling_db: float = LIMITER_CEILING, release_ms: float = LIMITER_RELEASE) -> bool {
+    a = of(e)
+    if a == null { return false }
+    // Stated as what is accepted, so a value that is no number is refused.
+    if !(ceiling_db >= 0.0 - 60.0 && ceiling_db <= 0.0) { return false }
+    if !(release_ms >= 1.0 && release_ms <= 5000.0) { return false }
+    if a.opened && !mix.set_limiter(ceiling_db, release_ms) { return false }
+    a.is_limited = true
+    return true
+}
+
+// The mix as the sources sum, clipped past full scale, and on time again.
+clear_limiter(e: *Engine) {
+    a = of(e)
+    if a == null { return }
+    if a.opened { mix.limiter_off() }
+    a.is_limited = false
+}
+
+// Whether it is on. A program has one mix, so two engines heard at once
+// share it and its limiter, and either sees what the other set.
+limiting(e: *Engine) -> bool {
+    a = of(e)
+    if a == null { return false }
+    if a.opened { return mix.limiter_latency_frames() > 0 }
+    return a.is_limited
+}
+
+// How much later the mix is heard for the limiter, seconds: what it looks
+// ahead. 0 while it is off, or nothing is heard.
+limiter_delay(e: *Engine) -> float {
+    a = of(e)
+    if a == null || !a.opened { return 0.0 }
+    frames = mix.limiter_latency_frames()
+    if frames < 1 { return 0.0 }
+    // To the frame where the mix's rate is known, a headless one's.
+    if a.rate < 1 { return LIMITER_AHEAD }
+    return (frames as float) / (a.rate as float)
 }
 
 // Every bus silent, or as set again: the editor outside its play mode.
