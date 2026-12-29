@@ -8,7 +8,9 @@
 // once, before the next frame begins or before the frame being recorded
 // is submitted, so a scene of hundreds of meshes waits on the queue once
 // rather than once a buffer. The staging is taken in chunks of sixteen
-// megabytes, handed to the batch to free once it has run.
+// megabytes, a few kept from batch to batch and the rest handed to the batch
+// to free once it has run. A mesh the program keeps writing has its vertices
+// copied over the ones it has (mesh_rewrite, #2018).
 //
 // Where the device traces rays, the mesh's bottom-level structure is built
 // into the same batch, after the copies (ae3d.vkrays), and kept with the
@@ -36,7 +38,7 @@ import ae3d.geometry
 import ae3d.jobs
 
 exports (
-    mesh_upload, mesh_upload_as, mesh_upload_shared, mesh_free, mesh_shared, corners, corners_make, blas_address, uploads, shares, live, slots,
+    mesh_upload, mesh_upload_as, mesh_upload_shared, mesh_rewrite, writes_end, writes, mesh_free, mesh_shared, corners, corners_make, blas_address, uploads, shares, live, slots,
     in_range, drawable, vertex_buffer, index_buffer, index_count, vertex_count, skin_buffer, skinned, jointed, points,
     vertex_address, index_address, STRIDE,
     upload_instances, chunks_made, update_instances, update_instance_ranges, instance_bytes, borrow_points, borrowed, clear, retired, retired_blas, ring_size, data_offset, zeros, copies
@@ -80,6 +82,9 @@ struct VKMeshShape {
     source: ptr                      // the skinned mesh it was uploaded from, drawn by every model sharing it (mesh_upload_shared); null otherwise
     key: int                         // the bucket it is filed in (mesh_key, source_key), -1 for none
     next: int                        // the next handle in it, 0 for none
+    mesh: ptr                        // the mesh it was uploaded from, to know it by alone: it may be gone
+    edited: bool                     // uploaded for an edit: the next writes over it (mesh_rewrite)
+    refit: ptr                       // *vkrays.Refit once written over: its structure, in blas and the rest, and its scratch
 }
 
 // The meshes another model may draw, by a key of what they were made from
@@ -93,13 +98,22 @@ var g_shapes: ptr = null             // a mesh's record, by the handle of its sl
 var g_capacity = 0
 var g_device: ptr = null             // the device they were uploaded to
 
-// The staging chunk being filled, and the last batch that reads it. `g_kept`
-// is the one kept from batch to batch (#1766); another, taken while that one
-// is full and its batches have not run, is its batch's to free.
-var g_kept: ptr = null               // *HostBuffer
-var g_kept_used = 0
-var g_kept_serial = 0
+// The staging chunks kept from batch to batch (#1766), the first alone until
+// it fills with what earlier batches still read: a mesh written every frame
+// goes round them (#2018), and what one batch cannot fit, a scene being
+// loaded, takes a chunk that is its batch's to free. One more than the
+// window's frames in flight, so that round again the first has been read.
+const KEPT_MOST = 3
+struct KeptChunk {
+    host: ptr                        // *HostBuffer, null until it is needed
+    used: int
+    first: int                       // the batch that wrote its first bytes since it was empty
+    last: int                        // and the last that reads it
+}
+var g_kept: ptr = null               // KeptChunk[KEPT_MOST]
+var g_kept_at = 0                    // the one being filled
 var g_chunks_made = 0
+// The chunk of the batch's own being filled.
 var g_stage_buffer: ptr = null
 var g_stage_mapped: ptr = null
 var g_stage_size = 0
@@ -209,7 +223,18 @@ drop(handle: int, with_structure: bool) {
     shape = shape_at(handle)
     if shape == null { return }
     unfile(handle, shape)
-    if with_structure { vkrays.blas_free(structure_of(shape)) }
+    if with_structure {
+        vkrays.blas_free(structure_of(shape))
+        if shape.refit != null { vkhost.device_buffer_free(vkrays.refit_scratch(shape.refit as *Refit)) }
+    }
+    if shape.refit != null {
+        // Written in this frame already: it is updated no more.
+        i = 0
+        while g_written != null && i < list.size(g_written) {
+            if list.get_raw(g_written, i) == shape.refit { list.remove(g_written, i) } else { i = i + 1 }
+        }
+        vkrays.refit_forget(shape.refit as *Refit)
+    }
     if shape.vertices != null { free(shape.vertices) }
     if shape.indices != null { free(shape.indices) }
     vkcuts.corners_free(shape.corners)
@@ -283,6 +308,43 @@ find(vertices: ptr, indices: ptr, vertex_count: int, index_count: int) -> int {
 // Staging chunks made since the start: a test's.
 chunks_made() -> int { return g_chunks_made }
 
+kept_at(index: int) -> *KeptChunk { return (g_kept + index * sizeof(KeptChunk)) as *KeptChunk }
+
+// A kept chunk with room for `bytes` more in batch `serial`, or null.
+kept_chunk(bytes: int, serial: int) -> *KeptChunk {
+    if bytes > CHUNK { return null }
+    if g_kept == null {
+        g_kept = calloc(KEPT_MOST, sizeof(KeptChunk))
+        g_kept_at = 0
+        if g_kept == null { return null }
+    }
+    tried = 0
+    while tried < KEPT_MOST {
+        index = (g_kept_at + tried) % KEPT_MOST
+        c = kept_at(index)
+        if c.host == null {
+            c.host = vkhost.upload_buffer(CHUNK) as ptr
+            g_chunks_made = g_chunks_made + 1
+            c.used = 0
+            if c.host != null && (c.host as *HostBuffer).mapped == null {
+                vkhost.host_buffer_free(c.host as *HostBuffer)
+                c.host = null
+            }
+            if c.host == null { return null }
+        }
+        if c.used > 0 && c.last != serial && vkhost.batches_done(c.last) { c.used = 0 }
+        if (c.used + 15) / 16 * 16 + bytes <= CHUNK {
+            g_kept_at = index
+            return c
+        }
+        // Full of this batch alone: more than a chunk at once, which the
+        // next batch will not need.
+        if c.first == serial { return null }
+        tried = tried + 1
+    }
+    return null
+}
+
 // `bytes` bytes from `source` staged and their copy into `target`
 // recorded into the batch. False when no staging could be had. A chunk is
 // kept between batches, filled on from where the last one stopped, and from
@@ -290,26 +352,16 @@ chunks_made() -> int { return g_chunks_made }
 // each batch, 16 MB of it went to an upload of 500 bytes (#1766).
 stage(commands: ptr, source: ptr, bytes: int, target: ptr) -> bool {
     serial = vkhost.batch_serial()
-    if g_kept == null {
-        g_kept = vkhost.upload_buffer(CHUNK) as ptr
-        g_chunks_made = g_chunks_made + 1
-        g_kept_used = 0
-        if g_kept != null && (g_kept as *HostBuffer).mapped == null {
-            vkhost.host_buffer_free(g_kept as *HostBuffer)
-            g_kept = null
-        }
-    }
-    if g_kept != null {
-        if g_kept_used > 0 && g_kept_serial != serial && vkhost.batches_done(g_kept_serial) { g_kept_used = 0 }
-        from = (g_kept_used + 15) / 16 * 16
-        if from + bytes <= CHUNK {
-            kept = g_kept as *HostBuffer
-            memcpy(kept.mapped + from, source, bytes as long)
-            stage_copy(commands, kept.buffer, from, bytes, target)
-            g_kept_used = from + bytes
-            g_kept_serial = serial
-            return true
-        }
+    c = kept_chunk(bytes, serial)
+    if c != null {
+        kept = c.host as *HostBuffer
+        from = (c.used + 15) / 16 * 16
+        memcpy(kept.mapped + from, source, bytes as long)
+        stage_copy(commands, kept.buffer, from, bytes, target)
+        if c.used == 0 { c.first = serial }
+        c.used = from + bytes
+        c.last = serial
+        return true
     }
     // A chunk taken before the last flush was freed by it.
     if g_stage_buffer != null && g_stage_serial != serial { g_stage_buffer = null }
@@ -480,6 +532,7 @@ mesh_upload_as(mesh: ptr, alone: bool) -> int {
         g_uploads = g_uploads + 1
         shape.vertex_count = vertex_count
         shape.index_count = index_count
+        shape.mesh = mesh
         shape.refs = 1
         if !skinned && !alone {
             shape.vertices = malloc((vertex_count * STRIDE) as long)
@@ -534,6 +587,155 @@ mesh_upload_shared(mesh: @keep ptr) -> int {
     return handle
 }
 
+// --- a mesh whose vertices the program writes (#2018) ------------------------------------------------------------
+//
+// Edited once, it is uploaded again on its own, as the meshes a scene is
+// built from are: shared where its new bytes are another's. Edited again, it
+// is one the program writes, and its vertices go over the ones it has: one
+// staged copy, no memory taken, its indices and its second stream as they
+// are, its structure for the rays updated from them (ae3d.vkrays).
+//
+// Its one vertex buffer is written in place, not turned with others a frame
+// in flight, as an instance stream's is. The copy waits, on the device, for
+// what earlier frames read of it (writes_wait); the next frame waits for them
+// already, at the barrier over everything that an upload batch ends in; the
+// structure is updated in place and has to wait the same; and the buffer
+// stays at the address that the rays' records and the probes read a hit's
+// triangle from.
+
+var g_writes = 0
+var g_waited = 0 - 1                 // the batch whose writes wait for the frames before it
+var g_written: ptr = null            // list of *vkrays.Refit: the structures behind their vertices
+
+// How many times a mesh was written over: a test's.
+writes() -> int { return g_writes }
+
+// The mesh under `handle` after an edit of `mesh`, which it was uploaded
+// from and which no morph rewrites: the handle to draw it by from now on,
+// the same one where it could be written over, or 0 with the reason in the
+// backend's last error. Another model that shares it keeps what it had.
+// writes_end once every mesh of the frame has been through here.
+mesh_rewrite(handle: int, mesh: ptr) -> int {
+    shape = shape_at(handle)
+    if shape != null && shape.edited && same_form(shape, mesh) && write_over(handle, shape, mesh) { return handle }
+    mesh_free(handle)
+    fresh = mesh_upload_as(mesh, false)
+    if fresh != 0 { shape_at(fresh).edited = true }
+    return fresh
+}
+
+// Whether only its vertices' values are new: of one model, of this mesh, and
+// with the triangles and the stream it was uploaded with.
+same_form(shape: *VKMeshShape, mesh: ptr) -> bool {
+    if shape.refs != 1 || shape.source != null || shape.mesh != mesh { return false }
+    if !geometry.mesh_form_held(mesh) || geometry.mesh_vertex_count(mesh) != shape.vertex_count { return false }
+    indices = geometry.mesh_index_count(mesh)
+    // One without indices was numbered as it was uploaded.
+    if indices <= 0 { indices = shape.vertex_count }
+    return indices == shape.index_count
+}
+
+// False, with nothing changed, where it could not be: it is uploaded anew.
+write_over(handle: int, shape: *VKMeshShape, mesh: ptr) -> bool {
+    commands = vkhost.batch_commands()
+    if commands == null { return false }
+    s = slot_at(handle)
+    refit = shape.refit as *Refit
+    // Built to be traced alone until now: one that can be updated is
+    // another structure.
+    if shape.blas != null && refit == null {
+        refit = vkrays.refit_new(s.vertex_buffer, s.index_buffer, shape.vertex_count, shape.index_count, STRIDE)
+        if refit == null { return false }
+    }
+    writes_wait(commands)
+    if !stage(commands, geometry.mesh_vertex_data(mesh), shape.vertex_count * STRIDE, s.vertex_buffer) {
+        if shape.refit == null && refit != null {
+            vkrays.blas_free(vkrays.refit_blas(refit))
+            vkhost.device_buffer_free(vkrays.refit_scratch(refit))
+            vkrays.refit_forget(refit)
+        }
+        return false
+    }
+    if refit != null && shape.refit == null {
+        vkhost.buffer_retire(shape.blas_buffer, shape.blas_memory, shape.blas, true)
+        made = vkrays.refit_blas(refit)
+        shape.blas = made.handle
+        shape.blas_buffer = made.buffer
+        shape.blas_memory = made.memory
+        shape.blas_address = made.address
+        shape.refit = refit as ptr
+    }
+    if refit != null && vkrays.refit_mark(refit, has_hole(mesh)) {
+        if g_written == null { g_written = list.new() }
+        list.add_raw(g_written, refit as ptr)
+    }
+    // The bytes it was found by, and its triangles as the mirrors shade
+    // them, are not its own any more.
+    unfile(handle, shape)
+    if shape.vertices != null { free(shape.vertices) }
+    if shape.indices != null { free(shape.indices) }
+    shape.vertices = null
+    shape.indices = null
+    vkcuts.corners_free(shape.corners)
+    shape.corners = null
+    g_writes = g_writes + 1
+    return true
+}
+
+// Whether a vertex's x is not a number, which takes its triangles out of the
+// structure ("Inactive Primitives and Instances" in the Vulkan
+// specification): past infinity in its bits, which no build's flags for
+// floats fold away.
+has_hole(mesh: ptr) -> bool {
+    count = geometry.mesh_vertex_count(mesh)
+    words = (geometry.mesh_vertex_data(mesh) as int[])[0..count * (STRIDE / 4)]
+    i = 0
+    while i < count {
+        if (words[i * (STRIDE / 4)] & 0x7fffffff) > 0x7f800000 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Into the batch, before the first mesh written over in it: every frame
+// given to the queue before it is done reading the vertices, its draws and
+// its rays, and the structures that the batch updates in place.
+writes_wait(commands: ptr) {
+    if g_waited == vkhost.batch_serial() { return }
+    g_waited = vkhost.batch_serial()
+    readers = vk.PIPELINE_STAGE_VERTEX_INPUT_BIT | vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+              vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT
+    writers = vk.PIPELINE_STAGE_TRANSFER_BIT
+    before = vk.ACCESS_TRANSFER_WRITE_BIT
+    after = vk.ACCESS_TRANSFER_WRITE_BIT
+    if vkrays.query() {
+        built = vk.ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | vk.ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+        readers = readers | vk.PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+        writers = writers | vk.PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+        before = before | built
+        after = after | built
+    }
+    vkrays.memory_barrier(commands, before, after, readers, writers)
+}
+
+// Every mesh of the frame is written: their structures for the rays updated
+// from the vertices, in one call. Before the frame's own structure is built.
+writes_end() {
+    if g_written == null { return }
+    n = list.size(g_written)
+    if n == 0 { return }
+    refits = calloc(n, 8)
+    all = (refits as ptr[])[0..n]
+    i = 0
+    while i < n {
+        all[i] = list.get_raw(g_written, i)
+        i = i + 1
+    }
+    list.clear(g_written)
+    vkrays.refits_record(refits, n, vkhost.batch_commands())
+    free(refits)
+}
+
 // A model lets go of its mesh, or of an instance stream: the buffers go
 // with the last model drawing them.
 mesh_free(handle: int) {
@@ -549,6 +751,10 @@ mesh_free(handle: int) {
     // The fence protecting its buffers protects rays in flight too.
     if shape.blas != null {
         vkhost.buffer_retire(shape.blas_buffer, shape.blas_memory, shape.blas, true)
+    }
+    if shape.refit != null {
+        scratch = vkrays.refit_scratch(shape.refit as *Refit)
+        retire(scratch.buffer, scratch.memory)
     }
     drop(handle, false)
     // A morphed mesh's record writes these buffers: it goes first. A
@@ -591,10 +797,16 @@ forget(with_structures: bool) {
     if g_keys != null { free(g_keys) }
     g_keys = null
     if g_kept != null {
-        if with_structures { vkhost.host_buffer_free(g_kept as *HostBuffer) } else { free(g_kept) }
+        i = 0
+        while i < KEPT_MOST {
+            host = kept_at(i).host
+            if with_structures { vkhost.host_buffer_free(host as *HostBuffer) } else if host != null { free(host) }
+            i = i + 1
+        }
+        free(g_kept)
     }
     g_kept = null
-    g_kept_used = 0
+    g_waited = 0 - 1
     g_device = null
     g_stage_buffer = null
     g_stage_mapped = null
