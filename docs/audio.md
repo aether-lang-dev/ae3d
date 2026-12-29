@@ -215,6 +215,36 @@ straight line instead, as every mix was before Aether 0.1017. Its
 response is a sinc squared: the same two lose 3.44 and 2.88 dB at their top. The choice is the next attach's, and is refused while
 one is open.
 
+What it costs goes by the pitch: its kernel takes 32 of the source's
+samples at a pitch of 1 or below, 64 at 2 and 256 at 8, so that nothing
+folds back. A loop is made so that it plays at a pitch near 1. The mixer
+steps a pitch by a thousandth (aether#4266), so a loop made to be played far
+below 1 steps where it should glide: at a tenth, by 1 %.
+
+### Sources nobody hears (#2033)
+
+A source costs the mix the same whatever its volume. Given a floor, one
+nobody can hear is paused:
+
+```aether
+audio.set_floor(src, 0.0001)      // 80 dB under full scale; 0, the default, is never
+audio.resting(src)                // whether it is paused now
+```
+
+- **A loop** rests once its peak in the mix, its largest sample by its gain,
+  has been under the floor for a quarter of a second. It is ramped to nothing
+  first, and comes back ramped up from nothing over a frame, where it would
+  have been by then to the millisecond.
+- **A stream** rests once its queue has been empty that long, and plays again
+  in the frame that finds something in it.
+- A sound that is neither runs to its end as before.
+
+To everything else it plays on: `is_playing` says so, a bus stays ducked
+under it, and its gain, pan and pitch are followed. Leave loops that must
+keep together to the sample, the layers of one piece of music, without a
+floor. `ae3d.car` gives one to its engine, squeal, wind and ground loops and
+to its outlets, so a virtual voice costs the mix nothing.
+
 ## Measured
 
 `tests/test_audio.ae` uses a headless engine stepped by hand and a
