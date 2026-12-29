@@ -51,6 +51,7 @@ struct Sixteen {
 };
 
 struct ae_upscale_time_in {
+    float4 ae_frag_coord [[position]];
     float2 uv [[user(locn0)]];
 };
 
@@ -371,6 +372,13 @@ static float4 ae3d_shaders_upscaletime_settled(Told t, float4 say, constant floa
     return float4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), float3(0.0, 0.0, 0.0)), ae3d_shaders_upscaletime_keep_state(t.z, min(floor(frames + 1.5), 31.0), t.own));
 }
 
+static float ae3d_shaders_upscaletime_quad_mean(float x, float4 ae_frag_coord) {
+    float2 at = ae_frag_coord.xy;
+    float2 toward = float2(0.5, 0.5) - (floor(at) - floor(at * 0.5) * 2.0);
+    float across = x + dfdx(x) * toward.x;
+    return across + dfdy(across) * toward.y;
+}
+
 fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
     ae_upscale_time_in ae_in [[stage_in]],
     constant ae_Params& ae_params [[buffer(0)]],
@@ -380,6 +388,7 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
     texture2d<float> history [[texture(3)]], sampler ae_smp_history [[sampler(3)]],
     const device float4* weights [[buffer(1)]]) {
     ae_upscale_time_frag_out ae_out;
+    float4 ae_frag_coord = ae_in.ae_frag_coord;
     float2 uv = ae_in.uv;
     constant float2& scene_size = ae_params.scene_size;
     constant float2& frame_size = ae_params.frame_size;
@@ -396,6 +405,6 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
         Sixteen y = ae3d_neural_through16(0, 4, 2, 1, 0.0, ae3d_neural_sixteen(t.a, t.b, t.c, t.d), weights);
         say = y.a;
     }
-    ae_out.FragColor = ae3d_shaders_upscaletime_settled(t, say, usual, exposure);
+    ae_out.FragColor = ae3d_shaders_upscaletime_settled(t, float4(float3(ae3d_shaders_upscaletime_quad_mean(say.x, ae_frag_coord), ae3d_shaders_upscaletime_quad_mean(say.y, ae_frag_coord), ae3d_shaders_upscaletime_quad_mean(say.z, ae_frag_coord)), 0.0), usual, exposure);
     return ae_out;
 }

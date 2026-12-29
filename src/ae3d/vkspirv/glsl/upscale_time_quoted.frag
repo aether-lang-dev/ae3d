@@ -355,6 +355,13 @@ vec4 ae3d_shaders_upscaletime_settled(Told t, vec4 say) {
     return vec4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight))), vec3(0.0, 0.0, 0.0)), ae3d_shaders_upscaletime_keep_state(t.z, min(floor(frames + 1.5), 31.0), t.own));
 }
 
+float ae3d_shaders_upscaletime_quad_mean(float x) {
+    vec2 at = gl_FragCoord.xy;
+    vec2 toward = vec2(0.5, 0.5) - (floor(at) - floor(at * 0.5) * 2.0);
+    float across = x + dFdxFine(x) * toward.x;
+    return across + dFdyFine(across) * toward.y;
+}
+
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 FragColor;
 
@@ -365,5 +372,5 @@ void main() {
         Sixteen y = ae3d_neural_through16(0, 4, 2, 1, 0.0, ae3d_neural_sixteen(t.a, t.b, t.c, t.d));
         say = y.a;
     }
-    FragColor = ae3d_shaders_upscaletime_settled(t, say);
+    FragColor = ae3d_shaders_upscaletime_settled(t, vec4(vec3(ae3d_shaders_upscaletime_quad_mean(say.x), ae3d_shaders_upscaletime_quad_mean(say.y), ae3d_shaders_upscaletime_quad_mean(say.z)), 0.0));
 }
