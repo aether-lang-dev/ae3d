@@ -142,6 +142,9 @@ can trace shadows in one view. All presets retain the unrestricted default
 (-1). Zero leaves direct lighting and any assigned shadow maps intact.
 `engine.set_ray_lamp_limit` and `engine.ray_lamp_limit` also work without
 a preset. The limit does not enable ray tracing or affect the key light.
+Both go to the lamps that give the eye the most light, and a lamp that loses
+its place to another fades to unshadowed first (`ae3d.lampbudget`, the
+lamps' own shadows in `docs/rendering.md`).
 
 The options example saves Auto and each override separately. Choose Scene
 to follow the original shadow mode, Maps for raster shadows or Rays on a
