@@ -51,6 +51,41 @@ foreshortened with the model, hidden by what is in front of it, and on a
 scene does. It is a colour texture with a mip chain, so it holds up at a
 slant and far off, and the mips are made again whenever the page changes.
 
+### See-through
+
+```aether
+scene2d.screen(page, sign)                     // or paint
+scene2d.see_through(page, sign)
+```
+
+Without it a page's empty parts are black on the model. With it there is
+nothing there, and a colour that is part transparent shows what is behind: a
+decal, a hologram, lettering on glass. The model is then drawn with the
+transparent surfaces, after the opaque ones and back to front, so it hides
+nothing behind it from the other transparent ones.
+
+An empty pixel has no colour, and a texture's filtering averages colour and
+alpha apart, so each empty texel is given the colour of the shapes beside it.
+Without that every edge had a dark line round it.
+
+## Text
+
+```aether
+face = glyphs.load("resources/fonts/PT_Sans-Web-Regular.ttf")     // ae3d.glyphs
+item = scene2d.text(page, face, "Low fuel", 24.0, 60.0, 32.0, white)
+wide = scene2d.text_width(face, "Low fuel", 32.0)
+```
+
+A line of UTF-8, kerned, `size` units to the em, its baseline starting at the
+point given. It is an item of the scene like any other: it takes the scene's
+current transform and clip, `scene_at` finds it by its box, and it is drawn
+from the font's outlines, so it can be turned or as large as wanted. A
+paragraph is a call a line, `scene2d.line_height` apart. The font is the
+program's and is to outlive the page. Words that change are laid out again:
+remove the item and make another, or build the page between ae2d's
+`scene_rebuild_begin` and `scene_rebuild_end`, where what is the same as
+before is no damage.
+
 ## Pointing at it
 
 ```aether
@@ -81,29 +116,20 @@ the largest size the picture is shown at.
 
 It is drawn on the CPU and kept. `show` and `refresh` settle the scene, draw
 only what changed since the last time (ae2d reports up to eight rectangles of
-damage) and send the picture to the GPU when anything did. A frame in which
-nothing changed costs the settle.
+damage) and send those rectangles to the GPU. A paint's mips are made again,
+by the GPU, whenever any of it changed. A frame in which nothing changed
+costs the settle. `scene2d.uploads`, `sent_bytes` and `last_damage` measure it.
 
 ## What it does not do yet
 
-- **Text.** ae2d draws glyph runs from outlines its caller supplies, and
-  nothing here supplies them, so a page's own text is not drawn
-  (`scene2d.skipped` counts what was not, and `svg_bake` leaves text out).
-  Text over a page is the HUD's until then.
-- **Sending only what changed.** The whole picture is sent when any of it
-  changed. `scene2d.uploads` and `scene2d.last_damage` are there to measure
-  it by.
 - **The GPU doing the compositing.** ae2d has a second consumer (`ae2d.gpu`)
   that gives a device instances and tiles through nine operations; its
   device for Vulkan is not written.
-- **See-through pages on a model.** The paint carries the page's alpha, but
-  a model's material decides whether alpha is used; an ordinary one is
-  opaque, and the page's empty parts show black.
 - **Scale.** A page is one unit a pixel, the size it was made at.
 
 ## What it took in the engine
 
-Two additions, both small:
+Three additions, all small:
 
 - `engine.texture_show(e, texture, x, y, w, h)` blends a picture of the
   program's (`engine.texture_new`) over a rectangle of the frame,
@@ -116,9 +142,13 @@ Two additions, both small:
   with mips made again on every update. `engine.texture_new`'s picture is for
   the program's own shaders: unfiltered, with no mips and no colour curve.
 
+- `engine.texture_update_parts` and `engine.paint_update_parts`: the
+  rectangles of a picture that changed, read from the whole of it.
+
 `tests/test_scene2d.ae` runs on OpenGL and on Vulkan, offscreen. Over the
 frame, the frame is held to the page's own pixels blended over the bare
 frame: no channel differs, and the two renderers' frames are the same bytes.
 On a model, each part of the page is on the frame where that part of the
 model is in the world, a ray to a place on the model comes back as that place
-on the page, and a colour changed on the page changes on the model.
+on the page, and a colour changed on the page changes on the model. A
+see-through page leaves the ground round its shape as it was, near and far.
