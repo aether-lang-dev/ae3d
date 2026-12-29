@@ -333,7 +333,15 @@ and reflection roughness. The pane shows the opaque scene behind it.
 Reflection increases at grazing angles. The preset disables shadow casting
 and sets a neutral surface on every material in the model. It treats glass
 as a thin sheet with no lateral refraction or coloured absorption. Overlapping
-panes follow the renderer's usual transparent draw order.
+panes are blended back to front.
+
+On Vulkan every blended model of a view, glass, smoke or a mark, is drawn in one
+order whatever order they were added in (#2040): the farthest first, by the
+middle of its bounds. `core.model_set_draw_order(m, order)` places what a
+distance cannot, the lower first: `core.DRAW_ON_GROUND` for a mark or a print on
+the ground, whose one model may hold pieces all round a circuit and is under
+every puff, then `core.DRAW_WATER` for a sheet of water, then 0, every other
+model's. `ae3d.car`'s marks and ae3d's waters have theirs.
 
 Run `examples/street_drive.ae` with `AE3D_CINEMATIC=1` to see the interior
 through the windshield. Press C to alternate between tracking and chase.
@@ -2914,7 +2922,11 @@ texture's soft rim: `set_blend` cuts only opaque particles. `set_soft(em,
 metres)` fades blended particles out near what the scene drew behind them,
 from the scene's depth, by the gap along the view or three times the gap
 straight out from the surface behind, whichever is less, so a low camera sees no
-line where a puff meets the road (fire's and smoke's are soft by default). `set_haze(em, radius, height, strength)` keeps a column of hot air over
+line where a puff meets the road (fire's and smoke's are soft by default). A thing
+too thin for its slope to be told, a wire or a wing's edge a pixel or two wide, is
+taken to face the eye: a puff before it fades by the gap along the view alone. So
+does one whose nearest place on the surface behind is past that surface's end, as
+the picture shows it (a tyre's side seen along itself). `set_haze(em, radius, height, strength)` keeps a column of hot air over
 the emitter that ripples what stands behind it (thirty-two a scene on Vulkan,
 [Hot air](#hot-air-1897-vulkan); four on OpenGL, which ripples whatever the
 column covers on the screen, nearer things too).

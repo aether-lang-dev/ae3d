@@ -501,10 +501,26 @@ vec4 ae3d_shaders_depth_camera_unproject(vec2 uv, float depth) {
     return (eye.inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
 }
 
-vec3 ae3d_shaders_lit_scene_behind(vec2 at) {
-    vec2 suv = at / eye.screen_size;
-    vec4 world = ae3d_shaders_depth_camera_unproject(suv, texture(scene_depth, suv).x);
-    return world.xyz / world.w;
+vec3 ae3d_shaders_lit_surface_step(vec2 at, vec2 way, float d, vec3 behind) {
+    float side = 1.0;
+    float ahead = texture(scene_depth, (at + way) / eye.screen_size).x - d;
+    float slope = ahead;
+    float back = texture(scene_depth, (at - way) / eye.screen_size).x - d;
+    if (abs(back) < abs(slope)) {
+        side = 0.0 - 1.0;
+        slope = back;
+    }
+    float beyond = texture(scene_depth, (at + way * (side * 2.0)) / eye.screen_size).x - d;
+    if (abs(beyond - slope * 2.0) > abs(slope) * 0.5) {
+        side = 0.0 - side;
+        slope = ahead + back - slope;
+        beyond = texture(scene_depth, (at + way * (side * 2.0)) / eye.screen_size).x - d;
+        if (abs(beyond - slope * 2.0) > abs(slope) * 0.5) {
+            slope = 0.0;
+        }
+    }
+    vec4 next = ae3d_shaders_depth_camera_unproject((at + way * side) / eye.screen_size, d + slope);
+    return (next.xyz / next.w - behind) * side;
 }
 
 float ae3d_shaders_lit_soft_fade() {
@@ -512,10 +528,10 @@ float ae3d_shaders_lit_soft_fade() {
         return 1.0;
     }
     vec2 at = gl_FragCoord.xy;
+    vec2 middle = at;
     float d = texture(scene_depth, at / eye.screen_size).x;
     vec2 half_block = (vec2(clamp(abs(dFdx(at.x)), 1.0, 4.0), clamp(abs(dFdy(at.y)), 1.0, 4.0)) - vec2(1.0)) * 0.5;
     if (half_block.x + half_block.y > 0.0) {
-        vec2 middle = at;
         for (int i = 0; i < 4; i += 1) {
             vec2 corner = middle + half_block * vec2(float((i & 1)) * 2.0 - 1.0, float((i >> 1)) * 2.0 - 1.0);
             float depth = texture(scene_depth, corner / eye.screen_size).x;
@@ -531,24 +547,58 @@ float ae3d_shaders_lit_soft_fade() {
     vec4 world = ae3d_shaders_depth_camera_unproject(at / eye.screen_size, d);
     vec3 behind = world.xyz / world.w;
     float gap = distance(eye.position, behind) - distance(eye.position, FragPos);
+    if (gap < 0.0) {
+        for (int i = 0; i < 4; i += 1) {
+            vec2 corner = middle + (half_block + vec2(1.0)) * vec2(float((i & 1)) * 2.0 - 1.0, float((i >> 1)) * 2.0 - 1.0);
+            float depth = texture(scene_depth, corner / eye.screen_size).x;
+            if (ae3d_shaders_depth_camera_behind(depth, d, 0.0)) {
+                d = depth;
+                at = corner;
+            }
+        }
+        if (ae3d_shaders_depth_camera_sky(d)) {
+            return 1.0;
+        }
+        world = ae3d_shaders_depth_camera_unproject(at / eye.screen_size, d);
+        behind = world.xyz / world.w;
+        gap = distance(eye.position, behind) - distance(eye.position, FragPos);
+    }
     if (gap >= material.soft * 8.0 && gap > 100.0) {
         return 1.0;
     }
-    vec3 right = ae3d_shaders_lit_scene_behind(at + vec2(1.0, 0.0)) - behind;
-    vec3 left = behind - ae3d_shaders_lit_scene_behind(at + vec2(0.0 - 1.0, 0.0));
-    vec3 up = ae3d_shaders_lit_scene_behind(at + vec2(0.0, 1.0)) - behind;
-    vec3 down = behind - ae3d_shaders_lit_scene_behind(at + vec2(0.0, 0.0 - 1.0));
-    if (dot(left, left) < dot(right, right)) {
-        right = left;
+    vec3 across = cross(ae3d_shaders_lit_surface_step(at, vec2(1.0, 0.0), d, behind), ae3d_shaders_lit_surface_step(at, vec2(0.0, 1.0), d, behind));
+    float size = dot(across, across);
+    if (size <= 0.0) {
+        return clamp(gap / material.soft, 0.0, 1.0);
     }
-    if (dot(down, down) < dot(up, up)) {
-        up = down;
+    vec3 to_foot = across * (dot(behind - FragPos, across) / size);
+    float out_ = sqrt(dot(to_foot, to_foot));
+    if (out_ * 3.0 >= min(gap, material.soft)) {
+        return clamp(gap / material.soft, 0.0, 1.0);
     }
-    vec3 across = cross(right, up);
-    float size = sqrt(dot(across, across));
-    float out_ = gap;
-    if (size > 0.0) {
-        out_ = abs(dot(behind - FragPos, across)) / size;
+    vec4 right = ae3d_shaders_depth_camera_unproject((at + vec2(1.0, 0.0)) / eye.screen_size, d);
+    vec4 up = ae3d_shaders_depth_camera_unproject((at + vec2(0.0, 1.0)) / eye.screen_size, d);
+    vec3 pixel_x = right.xyz / right.w - behind;
+    vec3 pixel_y = up.xyz / up.w - behind;
+    vec3 facing = cross(pixel_x, pixel_y);
+    vec3 foot = FragPos + to_foot - eye.position;
+    float share = dot(foot, facing) / dot(behind - eye.position, facing);
+    if (share > 0.0) {
+        vec3 off = foot / share - (behind - eye.position);
+        vec2 there = at + vec2(dot(off, pixel_x) / dot(pixel_x, pixel_x), dot(off, pixel_y) / dot(pixel_y, pixel_y));
+        if (there.x > 0.0 && there.y > 0.0 && there.x < eye.screen_size.x && there.y < eye.screen_size.y) {
+            there = floor(there) + vec2(0.5);
+            d = texture(scene_depth, there / eye.screen_size).x;
+            if (ae3d_shaders_depth_camera_sky(d)) {
+                return clamp(gap / material.soft, 0.0, 1.0);
+            }
+            vec4 seen = ae3d_shaders_depth_camera_unproject(there / eye.screen_size, d);
+            vec3 ray = seen.xyz / seen.w - eye.position;
+            share = dot(behind - eye.position, across) / dot(ray, across);
+            if (share < 1.0) {
+                out_ = distance(foot + eye.position + ray * (1.0 - max(share, 0.0)), FragPos);
+            }
+        }
     }
     return clamp(min(gap, out_ * 3.0) / material.soft, 0.0, 1.0);
 }

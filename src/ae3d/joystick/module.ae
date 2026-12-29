@@ -1,0 +1,813 @@
+// Joysticks as they come: a wheel and its pedals, a flight stick, a
+// throttle, a button box -- what no gamepad mapping knows -- by device and
+// by number, each axis calibrated (docs/joysticks.md).
+//
+//     in = engine.input(e)
+//     sticks = input.joysticks(in)
+//     d = joystick.at(sticks, 0)                       // d.key, d.name, d.axis_count
+//     joystick.set_pedal(sticks, d.key, 2, 1.0, 0.0 - 1.0)
+//     input.bind_joystick_axis(in, "steer", d.key, 0, 1.0)
+//     input.bind_joystick_axis(in, "throttle", d.key, 2, 1.0)
+//     input.bind_joystick_button(in, "gear_up", d.key, 4)
+//
+// `ae3d.input` polls them once a frame with the rest and reads the actions
+// bound to them; this module is the devices themselves: which are plugged
+// in, what each axis says, and what that means.
+//
+// A device is named by its key: the GUID GLFW gives it, which is the make
+// and model and so the same in every port, and for a second one alike
+// `guid#2`, a third `guid#3`, in the order GLFW lists them.
+//
+// An axis comes as the driver has it, -1 to 1. Its calibration says what
+// that means. A centred one (a wheel, a stick) reads -1 to 1 about its
+// centre. A pedal (a throttle lever, a slider) reads 0 let go to 1 pressed.
+// Then its inversion, its deadzone, and its curve, a power: 1 is linear, 2
+// gentle about the middle. An axis with none reads raw.
+//
+// A pedal reads 0 until it has moved: a driver may give an axis as 0, half
+// way, until the device first reports it, and a throttle would start half
+// open. SDL holds an axis back for the same reason, by the same eightieth
+// of its half range.
+//
+// Two passes for an options menu, each taking what the polls read while it
+// is open. `calibrate_begin`, everything moved to its ends and let go,
+// `calibrate_end`: each axis has its range, its rest and whether it is a
+// pedal. `listen_begin`, and `heard` says which button was pressed or which
+// axis moved, to bind.
+//
+// Nothing here needs a device: `plug` is one with any axes and buttons, set
+// by a test, a replay or an agent, over the real one of its key if there is
+// one.
+import std.list
+import std.heap
+import std.string
+import std.math
+import ae3d.platform
+
+exports (
+    Sticks, Device, Calibration,
+    AXIS, BUTTON, NOTHING,
+    joystick_new, joystick_free, poll,
+    count, at, find, connected, name_of, remember,
+    raw, value, moved, button_down,
+    calibration_new, calibration_free, calibration_of, calibration_count, calibration_at, forget_calibrations, uncalibrate,
+    set_centred, set_pedal, set_inverted, set_deadzone, set_power, shape,
+    calibrate_begin, calibrate_end, calibrate_cancel, calibrating,
+    listen_begin, listen_cancel, listening, heard,
+    plug, set_axis, set_button, unplug, unplug_all
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// What `heard` heard.
+const NOTHING = 0
+const AXIS = 1
+const BUTTON = 2
+
+const ABSENT = 0 - 1
+
+// How far an axis goes from its first value, of its half range, before it
+// has moved: SDL_joystick.c's MAX_ALLOWED_JITTER, SDL_JOYSTICK_AXIS_MAX / 80.
+const STIR = 0.0125
+// The least of its raw range (2, from -1 to 1) an axis covers in a
+// calibration pass to be calibrated by it: a wheel nudged while the pedals
+// were pressed keeps what it had.
+const PASS_SPAN = 0.5
+// Where an axis rests of the range it covered: a pedal at one end, a stick
+// in the middle. The line between them is half way from an end to the
+// middle.
+const PEDAL_REST = 0.25
+// How far an axis goes from where it was, of its raw range of 2, to be the
+// one the player means: past a hand resting on it, well short of the end.
+const HEARD_TRAVEL = 0.25
+
+// What an axis's raw values mean. Keyed by device and axis, so it is there
+// before the device is.
+struct Calibration {
+    key: string
+    which: int
+    pedal: bool         // 0 to 1 from `low` to `high`; else -1 to 1 about `centre`
+    low: float
+    centre: float
+    high: float
+    inverted: bool      // a pedal let go at `high`, a stick turned round
+    deadzone: float     // of the range, 0 to below 1
+    power: float        // the curve: 1 linear
+}
+
+struct Device {
+    key: string         // what bindings and calibrations name it by
+    guid: string
+    name: string
+    id: int             // GLFW's, -1 for one only made
+    made: bool          // set by hand: the real one, if any, is not read
+    gamepad: bool       // GLFW has a mapping for it too
+    axis_count: int
+    button_count: int
+    // What the next poll takes, and what the last one took.
+    next_axes: float[]
+    next_buttons: int[]
+    axes: float[]
+    buttons: int[]
+    first: float[]      // each axis when it was first read
+    stirred: int[]      // 1 for an axis gone from it since
+    sized: bool
+    started: bool
+    // Where listening counts from: each axis, and the buttons down then.
+    base: float[]
+    was_held: int[]
+}
+
+struct Known {
+    key: string
+    name: string
+}
+
+struct Sticks {
+    devices: ptr        // list of *Device
+    calibrations: ptr   // list of *Calibration
+    known: ptr          // list of *Known: every device named so far
+    // The calibration pass: its device, and what each of its axes covered
+    // (pairs, low then high; whether any).
+    passing: bool
+    pass_key: string
+    pass_ends: float[]
+    pass_seen: int[]
+    // Listening, and what was heard.
+    is_listening: bool
+    heard_kind: int
+    heard_key: string
+    heard_which: int
+    heard_by: float
+}
+
+joystick_new() -> *Sticks {
+    t = heap.new(Sticks)
+    t.devices = list.new()
+    t.calibrations = list.new()
+    t.known = list.new()
+    t.pass_key = ""
+    t.heard_key = ""
+    return t
+}
+
+joystick_free(t: *Sticks) {
+    if t == null { return }
+    calibrate_cancel(t)
+    k = 0
+    while k < list.size(t.devices) {
+        device_free(list.get_raw(t.devices, k) as *Device)
+        k = k + 1
+    }
+    list.free(t.devices)
+    forget_calibrations(t)
+    list.free(t.calibrations)
+    k = 0
+    while k < list.size(t.known) {
+        heap.free(list.get_raw(t.known, k) as *Known)
+        k = k + 1
+    }
+    list.free(t.known)
+    heap.free(t)
+}
+
+// --- the devices ----------------------------------------------------------------------------
+
+// How many are plugged in, or made, as of the last poll.
+count(t: *Sticks) -> int { return list.size(t.devices) }
+
+at(t: *Sticks, k: int) -> *Device {
+    if k < 0 || k >= list.size(t.devices) { return null }
+    return list.get_raw(t.devices, k) as *Device
+}
+
+find(t: *Sticks, key: string) -> *Device {
+    k = 0
+    while k < list.size(t.devices) {
+        d = list.get_raw(t.devices, k) as *Device
+        if string.equals(d.key, key) == 1 { return d }
+        k = k + 1
+    }
+    return null
+}
+
+connected(t: *Sticks, key: string) -> bool { return find(t, key) != null }
+
+// A device's own name, unplugged or not, once it has been seen or read with
+// the bindings: what a menu writes beside an action. "" for one never seen.
+name_of(t: *Sticks, key: string) -> string {
+    k = 0
+    while k < list.size(t.known) {
+        n = list.get_raw(t.known, k) as *Known
+        if string.equals(n.key, key) == 1 { return n.name }
+        k = k + 1
+    }
+    return ""
+}
+
+remember(t: *Sticks, key: string, name: string) {
+    k = 0
+    while k < list.size(t.known) {
+        n = list.get_raw(t.known, k) as *Known
+        if string.equals(n.key, key) == 1 {
+            n.name = string.copy(name)
+            return
+        }
+        k = k + 1
+    }
+    n = heap.new(Known)
+    n.key = string.copy(key)
+    n.name = string.copy(name)
+    list.add_raw(t.known, n)
+}
+
+device_new(key: string, guid: string, name: string) -> *Device {
+    d = heap.new(Device)
+    d.key = string.copy(key)
+    d.guid = string.copy(guid)
+    d.name = string.copy(name)
+    d.id = ABSENT
+    return d
+}
+
+device_free(d: *Device) {
+    if d == null { return }
+    drop_cells(d)
+    heap.free(d)
+}
+
+drop_cells(d: *Device) {
+    if !d.sized { return }
+    free(d.next_axes)
+    free(d.next_buttons)
+    free(d.axes)
+    free(d.buttons)
+    free(d.first)
+    free(d.stirred)
+    free(d.base)
+    free(d.was_held)
+    d.sized = false
+}
+
+// Its axes and buttons, all at nothing, never read.
+size_to(d: *Device, axes: int, buttons: int) {
+    drop_cells(d)
+    d.axis_count = axes
+    d.button_count = buttons
+    // One cell more than asked, so a device with none still has its arrays.
+    d.next_axes = (calloc(axes + 1, 8) as float[])[0..axes]
+    d.next_buttons = (calloc(buttons + 1, 4) as int[])[0..buttons]
+    d.axes = (calloc(axes + 1, 8) as float[])[0..axes]
+    d.buttons = (calloc(buttons + 1, 4) as int[])[0..buttons]
+    d.first = (calloc(axes + 1, 8) as float[])[0..axes]
+    d.stirred = (calloc(axes + 1, 4) as int[])[0..axes]
+    d.base = (calloc(axes + 1, 8) as float[])[0..axes]
+    d.was_held = (calloc(buttons + 1, 4) as int[])[0..buttons]
+    d.sized = true
+    d.started = false
+}
+
+by_id(t: *Sticks, id: int) -> *Device {
+    k = 0
+    while k < list.size(t.devices) {
+        d = list.get_raw(t.devices, k) as *Device
+        if d.id == id { return d }
+        k = k + 1
+    }
+    return null
+}
+
+// The key of the nth device of a GUID.
+nth_key(guid: string, n: int) -> string {
+    if n <= 1 { return string.copy(guid) }
+    return "${guid}#${n}"
+}
+
+// A joystick GLFW lists under an id it was not under: the first of its GUID
+// not plugged in, so one pulled out and put back in any port is itself
+// again. One made under that key keeps its own values.
+attach(t: *Sticks, id: int, guid: string) {
+    name = platform.joystick_name(id)
+    n = 1
+    while true {
+        key = nth_key(guid, n)
+        d = find(t, key)
+        if d == null {
+            d = device_new(key, guid, name)
+            size_to(d, platform.joystick_axis_count(id), platform.joystick_button_count(id))
+            list.add_raw(t.devices, d)
+        }
+        if d.id == ABSENT {
+            d.id = id
+            d.gamepad = platform.gamepad_present(id)
+            remember(t, key, name)
+            return
+        }
+        n = n + 1
+    }
+}
+
+detach(t: *Sticks, d: *Device) {
+    d.id = ABSENT
+    d.gamepad = false
+    if !d.made { drop(t, d) }
+}
+
+drop(t: *Sticks, d: *Device) {
+    if t.passing && string.equals(t.pass_key, d.key) == 1 { calibrate_cancel(t) }
+    k = 0
+    while k < list.size(t.devices) {
+        if (list.get_raw(t.devices, k) as *Device) == d {
+            list.remove(t.devices, k)
+            device_free(d)
+            return
+        }
+        k = k + 1
+    }
+}
+
+// Once a frame, by input.poll: what is plugged in, and each one's axes and
+// buttons. With `live` false the real ones are as if unplugged, for a
+// replay.
+poll(t: *Sticks, live: bool) {
+    id = 0
+    while id < platform.JOYSTICKS {
+        d = by_id(t, id)
+        if live && platform.joystick_present(id) {
+            // One pulled out and another put in between two polls takes
+            // the same id.
+            guid = platform.joystick_guid(id)
+            if d != null && string.equals(d.guid, guid) != 1 {
+                detach(t, d)
+                d = null
+            }
+            if d == null { attach(t, id, guid) }
+        } else if d != null {
+            detach(t, d)
+        }
+        id = id + 1
+    }
+    k = 0
+    while k < list.size(t.devices) {
+        d = list.get_raw(t.devices, k) as *Device
+        if !d.made {
+            platform.joystick_axes(d.id, d.next_axes, d.axis_count)
+            platform.joystick_buttons(d.id, d.next_buttons, d.button_count)
+        }
+        take(d)
+        if t.passing && string.equals(t.pass_key, d.key) == 1 { pass_take(t, d) }
+        k = k + 1
+    }
+    if t.is_listening { listen_take(t) }
+}
+
+// The values waiting become this frame's.
+take(d: *Device) {
+    next = d.next_axes
+    now = d.axes
+    first = d.first
+    stirred = d.stirred
+    base = d.base
+    k = 0
+    while k < d.axis_count {
+        v = held_to(next[k], 0.0 - 1.0, 1.0)
+        if !d.started {
+            first[k] = v
+            base[k] = v
+        } else if stirred[k] == 0 && far(v, first[k]) > STIR {
+            // Its first report may be the whole way from a 0 that was none:
+            // listening counts from the report.
+            stirred[k] = 1
+            base[k] = v
+        }
+        now[k] = v
+        k = k + 1
+    }
+    d.started = true
+    next_down = d.next_buttons
+    down = d.buttons
+    k = 0
+    while k < d.button_count {
+        down[k] = next_down[k]
+        k = k + 1
+    }
+}
+
+far(a: float, b: float) -> float {
+    if a > b { return a - b }
+    return b - a
+}
+
+held_to(v: float, low: float, high: float) -> float {
+    if v < low { return low }
+    if v > high { return high }
+    return v
+}
+
+// --- reading --------------------------------------------------------------------------------
+
+// An axis as the driver has it, -1 to 1; 0 for a device or an axis that is
+// not there.
+raw(t: *Sticks, key: string, which: int) -> float {
+    d = find(t, key)
+    if d == null || which < 0 || which >= d.axis_count { return 0.0 }
+    return d.axes[which]
+}
+
+// Whether an axis has moved since its device came.
+moved(t: *Sticks, key: string, which: int) -> bool {
+    d = find(t, key)
+    if d == null || which < 0 || which >= d.axis_count { return false }
+    return d.stirred[which] == 1
+}
+
+// An axis by its calibration, raw without one.
+value(t: *Sticks, key: string, which: int) -> float {
+    d = find(t, key)
+    if d == null || which < 0 || which >= d.axis_count { return 0.0 }
+    v = d.axes[which]
+    c = calibration_of(t, key, which)
+    if c == null { return v }
+    if c.pedal && d.stirred[which] == 0 { return 0.0 }
+    return shape(c, v)
+}
+
+button_down(t: *Sticks, key: string, which: int) -> bool {
+    d = find(t, key)
+    if d == null || which < 0 || which >= d.button_count { return false }
+    return d.buttons[which] == 1
+}
+
+// --- what an axis means ---------------------------------------------------------------------
+
+// A raw value through a calibration: its range, its inversion, its
+// deadzone and its curve. The deadzone's edge reads 0 and the end 1, so
+// nothing jumps as an axis leaves it.
+shape(c: *Calibration, raw_value: float) -> float {
+    v = 0.0
+    if c.pedal {
+        if c.high <= c.low { return 0.0 }
+        v = held_to((raw_value - c.low) / (c.high - c.low), 0.0, 1.0)
+        if c.inverted { v = 1.0 - v }
+    } else {
+        side = c.high - c.centre
+        if raw_value < c.centre { side = c.centre - c.low }
+        if side <= 0.0 { return 0.0 }
+        v = held_to((raw_value - c.centre) / side, 0.0 - 1.0, 1.0)
+        if c.inverted { v = 0.0 - v }
+    }
+    size = v
+    if v < 0.0 { size = 0.0 - v }
+    if size <= c.deadzone { return 0.0 }
+    size = (size - c.deadzone) / (1.0 - c.deadzone)
+    if c.power != 1.0 { size = math.pow(size, c.power) }
+    if v < 0.0 { return 0.0 - size }
+    return size
+}
+
+calibration_new(key: string, which: int) -> *Calibration {
+    c = heap.new(Calibration)
+    c.key = string.copy(key)
+    c.which = which
+    c.low = 0.0 - 1.0
+    c.high = 1.0
+    c.power = 1.0
+    return c
+}
+
+calibration_free(c: *Calibration) { if c != null { heap.free(c) } }
+
+calibration_count(t: *Sticks) -> int { return list.size(t.calibrations) }
+calibration_at(t: *Sticks, k: int) -> *Calibration {
+    if k < 0 || k >= list.size(t.calibrations) { return null }
+    return list.get_raw(t.calibrations, k) as *Calibration
+}
+
+// An axis's calibration, null for one read raw.
+calibration_of(t: *Sticks, key: string, which: int) -> *Calibration {
+    k = 0
+    while k < list.size(t.calibrations) {
+        c = list.get_raw(t.calibrations, k) as *Calibration
+        if c.which == which && string.equals(c.key, key) == 1 { return c }
+        k = k + 1
+    }
+    return null
+}
+
+// The axis's calibration, made on first mention: centred, the whole range.
+calibration_for(t: *Sticks, key: string, which: int) -> *Calibration {
+    c = calibration_of(t, key, which)
+    if c != null { return c }
+    c = calibration_new(key, which)
+    list.add_raw(t.calibrations, c)
+    return c
+}
+
+// An axis back to raw.
+uncalibrate(t: *Sticks, key: string, which: int) {
+    k = 0
+    while k < list.size(t.calibrations) {
+        c = list.get_raw(t.calibrations, k) as *Calibration
+        if c.which == which && string.equals(c.key, key) == 1 {
+            list.remove(t.calibrations, k)
+            calibration_free(c)
+            return
+        }
+        k = k + 1
+    }
+}
+
+forget_calibrations(t: *Sticks) {
+    while list.size(t.calibrations) > 0 {
+        last = list.size(t.calibrations) - 1
+        c = list.get_raw(t.calibrations, last) as *Calibration
+        list.remove(t.calibrations, last)
+        calibration_free(c)
+    }
+}
+
+// A wheel's or a stick's axis: -1 at the raw value `low`, 0 at `centre`, 1
+// at `high`. False, and nothing changed, for ends out of order.
+set_centred(t: *Sticks, key: string, which: int, low: float, centre: float, high: float) -> bool {
+    if which < 0 || !(low < centre && centre < high) { return false }
+    c = calibration_for(t, key, which)
+    c.pedal = false
+    c.low = low
+    c.centre = centre
+    c.high = high
+    return true
+}
+
+// A pedal's, a lever's or a slider's axis: 0 at the raw value `released`, 1
+// at `pressed`, whichever of the two is the greater.
+set_pedal(t: *Sticks, key: string, which: int, released: float, pressed: float) -> bool {
+    if which < 0 || !(released < pressed || pressed < released) { return false }
+    c = calibration_for(t, key, which)
+    c.pedal = true
+    c.inverted = released > pressed
+    c.low = released
+    c.high = pressed
+    if c.inverted {
+        c.low = pressed
+        c.high = released
+    }
+    c.centre = (c.low + c.high) * 0.5
+    return true
+}
+
+set_inverted(t: *Sticks, key: string, which: int, inverted: bool) -> bool {
+    if which < 0 { return false }
+    c = calibration_for(t, key, which)
+    c.inverted = inverted
+    return true
+}
+
+// The share of the range about rest that reads nothing, 0 to below 1.
+set_deadzone(t: *Sticks, key: string, which: int, deadzone: float) -> bool {
+    if which < 0 || !(deadzone >= 0.0 && deadzone < 1.0) { return false }
+    c = calibration_for(t, key, which)
+    c.deadzone = deadzone
+    return true
+}
+
+// The curve, over 0: 1 linear, 2 half as far reads a quarter.
+set_power(t: *Sticks, key: string, which: int, power: float) -> bool {
+    if which < 0 || !(power > 0.0) { return false }
+    c = calibration_for(t, key, which)
+    c.power = power
+    return true
+}
+
+// --- a calibration pass ---------------------------------------------------------------------
+
+// From here the polls note how far each axis of the device goes: the player
+// turns the wheel to both locks, presses each pedal all the way, and lets
+// everything go. False for a device that is not there.
+calibrate_begin(t: *Sticks, key: string) -> bool {
+    calibrate_cancel(t)
+    d = find(t, key)
+    if d == null { return false }
+    t.pass_key = string.copy(key)
+    t.pass_ends = (calloc(d.axis_count * 2 + 1, 8) as float[])[0..d.axis_count * 2]
+    t.pass_seen = (calloc(d.axis_count + 1, 4) as int[])[0..d.axis_count]
+    t.passing = true
+    return true
+}
+
+calibrating(t: *Sticks) -> bool { return t.passing }
+
+calibrate_cancel(t: *Sticks) {
+    if !t.passing { return }
+    free(t.pass_ends)
+    free(t.pass_seen)
+    t.passing = false
+    t.pass_key = ""
+}
+
+// A frame of the pass. An axis that has not moved has not reported: its 0
+// is no place it has been.
+pass_take(t: *Sticks, d: *Device) {
+    now = d.axes
+    stirred = d.stirred
+    ends = t.pass_ends
+    seen = t.pass_seen
+    k = 0
+    while k < d.axis_count {
+        if stirred[k] == 1 {
+            if seen[k] == 0 || now[k] < ends[k * 2] { ends[k * 2] = now[k] }
+            if seen[k] == 0 || now[k] > ends[k * 2 + 1] { ends[k * 2 + 1] = now[k] }
+            seen[k] = 1
+        }
+        k = k + 1
+    }
+}
+
+// The end of the pass, everything let go: each axis that covered a quarter
+// of its raw range or more is calibrated by where it went and where it now
+// rests, a pedal if that is an end and centred if it is between. Its
+// deadzone and curve are kept, and a centred one's inversion. How many
+// were.
+calibrate_end(t: *Sticks) -> int {
+    d = find(t, t.pass_key)
+    if !t.passing || d == null {
+        calibrate_cancel(t)
+        return 0
+    }
+    now = d.axes
+    ends = t.pass_ends
+    seen = t.pass_seen
+    done = 0
+    k = 0
+    while k < d.axis_count {
+        low = ends[k * 2]
+        high = ends[k * 2 + 1]
+        if seen[k] == 1 && high - low >= PASS_SPAN {
+            rest = (now[k] - low) / (high - low)
+            if rest < PEDAL_REST {
+                set_pedal(t, d.key, k, low, high)
+            } else if rest > 1.0 - PEDAL_REST {
+                set_pedal(t, d.key, k, high, low)
+            } else {
+                // A pedal before has no side to keep.
+                c = calibration_for(t, d.key, k)
+                if c.pedal { c.inverted = false }
+                set_centred(t, d.key, k, low, now[k], high)
+            }
+            done = done + 1
+        }
+        k = k + 1
+    }
+    calibrate_cancel(t)
+    return done
+}
+
+// --- listening for a binding ----------------------------------------------------------------
+
+// From here the first button pressed or axis moved, on any device, is
+// heard: a menu's "press what steers". A button already down counts once it
+// has been let go.
+listen_begin(t: *Sticks) {
+    t.is_listening = true
+    t.heard_kind = NOTHING
+    t.heard_key = ""
+    t.heard_which = 0
+    t.heard_by = 0.0
+    k = 0
+    while k < list.size(t.devices) {
+        d = list.get_raw(t.devices, k) as *Device
+        now = d.axes
+        base = d.base
+        j = 0
+        while j < d.axis_count {
+            base[j] = now[j]
+            j = j + 1
+        }
+        down = d.buttons
+        was_held = d.was_held
+        j = 0
+        while j < d.button_count {
+            was_held[j] = down[j]
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+listen_cancel(t: *Sticks) { t.is_listening = false }
+listening(t: *Sticks) -> bool { return t.is_listening }
+
+// What was heard since listen_begin: the device's key, AXIS or BUTTON (or
+// NOTHING yet), its number, and how far the axis went, its sign the way.
+heard(t: *Sticks) -> (string, int, int, float) {
+    return string.copy(t.heard_key), t.heard_kind, t.heard_which, t.heard_by
+}
+
+// A button over an axis, and of the axes the one that went furthest: a wheel
+// trembles as a pedal is pressed.
+listen_take(t: *Sticks) {
+    best = 0.0
+    k = 0
+    while k < list.size(t.devices) {
+        d = list.get_raw(t.devices, k) as *Device
+        down = d.buttons
+        was_held = d.was_held
+        j = 0
+        while j < d.button_count {
+            if down[j] == 0 { was_held[j] = 0 }
+            if down[j] == 1 && was_held[j] == 0 {
+                hear(t, d, BUTTON, j, 1.0)
+                return
+            }
+            j = j + 1
+        }
+        now = d.axes
+        base = d.base
+        stirred = d.stirred
+        j = 0
+        while j < d.axis_count {
+            gone = far(now[j], base[j])
+            if stirred[j] == 1 && gone >= HEARD_TRAVEL && gone > best {
+                best = gone
+                hear(t, d, AXIS, j, now[j] - base[j])
+            }
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+hear(t: *Sticks, d: *Device, kind: int, which: int, by: float) {
+    t.heard_kind = kind
+    t.heard_key = string.copy(d.key)
+    t.heard_which = which
+    t.heard_by = by
+    t.is_listening = false
+}
+
+// --- one made by hand -----------------------------------------------------------------------
+
+// A device with no hardware, or in place of the real one of its key: `axes`
+// at 0 and never moved, as a driver may first give them, and `buttons` up.
+// It is there at once and read at the next poll. Its key, `guid`.
+plug(t: *Sticks, guid: string, name: string, axes: int, buttons: int) -> string {
+    if t.passing && string.equals(t.pass_key, guid) == 1 { calibrate_cancel(t) }
+    d = find(t, guid)
+    if d == null {
+        d = device_new(guid, guid, name)
+        list.add_raw(t.devices, d)
+    }
+    d.made = true
+    d.name = string.copy(name)
+    n = axes
+    if n < 0 { n = 0 }
+    m = buttons
+    if m < 0 { m = 0 }
+    size_to(d, n, m)
+    d.started = true
+    remember(t, guid, name)
+    return string.copy(guid)
+}
+
+// A made one's axis held at a raw value, a button held, from the next poll.
+// False for one that is not made, or has no such axis or button.
+set_axis(t: *Sticks, key: string, which: int, raw_value: float) -> bool {
+    d = find(t, key)
+    if d == null || !d.made || which < 0 || which >= d.axis_count { return false }
+    next = d.next_axes
+    next[which] = raw_value
+    return true
+}
+
+set_button(t: *Sticks, key: string, which: int, down: bool) -> bool {
+    d = find(t, key)
+    if d == null || !d.made || which < 0 || which >= d.button_count { return false }
+    flag = 0
+    if down { flag = 1 }
+    next = d.next_buttons
+    next[which] = flag
+    return true
+}
+
+// A made one unplugged; the real one of its key read again, if there is one.
+unplug(t: *Sticks, key: string) {
+    d = find(t, key)
+    if d == null || !d.made { return }
+    d.made = false
+    if d.id == ABSENT {
+        drop(t, d)
+        return
+    }
+    if t.passing && string.equals(t.pass_key, key) == 1 { calibrate_cancel(t) }
+    d.name = platform.joystick_name(d.id)
+    size_to(d, platform.joystick_axis_count(d.id), platform.joystick_button_count(d.id))
+}
+
+unplug_all(t: *Sticks) {
+    k = list.size(t.devices) - 1
+    while k >= 0 {
+        d = list.get_raw(t.devices, k) as *Device
+        if d.made { unplug(t, d.key) }
+        k = k - 1
+    }
+}
