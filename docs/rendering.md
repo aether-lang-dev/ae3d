@@ -1119,7 +1119,12 @@ hall's around it. The sky in its faces is drawn without the sun's disc, as
 the sky's own capture is: the key light is the sun, and its highlight is the
 lit pass's own. Drawn into a face, a sun of a few texels at up to 512 times
 the frame's white was spread over the box by the probe's filtered levels, and
-a car carried with its probe read white (#1539).
+a car carried with its probe read white (#1539). For the same reason a light's
+highlight in a face is a fully rough surface's (#2070): where a wet road or a
+polished floor flashes depends on where the eye is, and a flash taken at the
+probe's point would be laid on everything in the box. The light is kept and
+spread, as Unreal draws its reflection captures; what the window shows of the
+road is not changed. A shader of your own reads it as `eye.wide_lights`.
 
 A probe that moves with what it is about, the car a race follows, is
 refreshed: `engine.reflection_probe_set_refresh(e, id, faces)` draws
@@ -2187,8 +2192,9 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves beads and a wet line, takes in what it meets and washes the dirt under
-it. The wind is the camera's own speed against the world's; `set_air` states
+takes in what it meets and washes the dirt under it. The wet line behind it
+draws together into a thread that parts into beads, so at speed the glass is
+dotted along the wind. The wind is the camera's own speed against the world's; `set_air` states
 another, and `set_gusts` how far it strays, which is what sets off the drops
 that hang on the edge of letting go.
 
@@ -3517,6 +3523,13 @@ sky nothing is cast, and the key light's shadow maps are not drawn. A light that
 shines from under the clouds sets `under_clouds` on itself and keeps all of its
 light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
 
+A closed sky is about three times as bright overhead as at the horizon (the
+CIE's overcast sky), so the ground gets its light from above and a wet road
+mirrors a low, even brightness. Above, the same frame with a sky brightest at
+its horizon:
+
+![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
+
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
 
@@ -3868,9 +3881,12 @@ What it leaves alone:
 - A stream that changes is drawn whole, in its own order, until it is
   still again. Clustering it again is one pass over its copies, 55 µs for
   2,401.
-- Some streams are never clustered: crowds, points, what blends (its
-  copies' order is the order they blend in), and streams of fewer than 32
-  copies, where the extra draws would cost more than they save.
+- Some streams are never clustered: points, what blends (its
+  copies' order is the order they blend in), copies posed by one skeleton,
+  and streams of fewer than 32 copies, where the extra draws would cost more
+  than they save.
+- A crowd posed from a pose bank is clustered as it moves, on Vulkan
+  ([crowds.md](crowds.md#drawn-by-its-clusters)). OpenGL draws it whole.
 - The pick pass draws a stream whole: it reads which copy is under a pixel,
   and the copy's place is turned back into the copy. On OpenGL 4.1, which
   has no first instance to draw from, each run points the copies'
@@ -4020,9 +4036,15 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   model's. Its materials are drawn in the opaque pass: a cutout is kept, a
   blend is not. Its own transform plays no part: it is drawn through the
   copies' matrices.
-- Levels need a clustered stream: still, opaque, not a crowd or points, of
-  32 copies or more. A stream that is moving is drawn whole at full detail
-  until it is still again.
+- Levels need a clustered stream: opaque and still, or a crowd posed from a
+  pose bank, standing or walking (Vulkan; OpenGL draws such a crowd at full
+  detail). A level those copies could never be drawn at is refused: the call
+  returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
+  So go levels for points, for a crowd sorted on the device, for copies posed
+  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
+  model with levels is clustered from one copy on, in four cells at the least,
+  where one without is left whole under 32 copies. A stream that is moving is
+  drawn whole at full detail until it is still again.
 - Both renderers, every pass above. OpenGL 4.1 has no first instance, so a
   level's runs point its vertex array's copy attributes at each run's first
   place, as the culling's do.
@@ -4202,9 +4224,30 @@ refits each frame the figure is selected. It consumes one slot in the
 existing skinned figure budget. Models outside the budget still cast
 into the shadow maps.
 
-Use an opaque, single-material mesh. Material groups, cutouts, morphs,
-an incompatible skin or a static mesh visible in ray reflections keep
-the original geometry. The full mesh stays resident for these cases.
+Use an opaque model. One with a cutout or a transparent material, morphs or
+an incompatible skin keeps the original geometry. The full mesh stays
+resident for these cases. A model of several materials gives the probes
+their mean, as it does without a proxy. With ray reflections on a static model is in the
+structure twice, its proxy for the rays above and its own mesh for the
+mirrors, which read its normals and UVs (#1993).
+
+An instanced model's copies need no proxy for their distance. Each is met
+at the level the camera draws it at (`core.model_add_instance_lod`), by
+every kind of ray, and one hidden past its last distance is not met. So a
+shadow agrees with the surface it falls on. A mirror loses nothing by it:
+the way from the eye over the glass to a copy is at least as long as the way
+straight to it, so no copy shows larger in a flat or bulging mirror than the
+picture draws it. A stand-in (`core.model_add_instance_stand_in`), a picture
+turned to the camera, is met as the mesh that casts its shadow.
+
+![Balls of 6,000 triangles in distance levels of 120 and 30 over a smooth floor, drawn as far as 60 m: on the left the rays met all of them at full detail, on the right as they are drawn](images/ray-levels.jpg)
+
+Over 9,600 standing copies of 20,000 triangles with two levels, at 1920x1080
+on an RTX 4070 Ti, the shadow, occlusion and mirror rays take 0.14 ms where
+they took 0.16 at full detail, and 0.09 with a proxy of 120 triangles, whose
+second set of records adds 0.02 ms to the structure. The camera going by at
+20 m/s has 40 records of 9,601 written a frame.
+
 A custom proxy costs extra GPU memory. The original mesh's vertex
 readback is unavailable while the ray pass poses only its proxy.
 
