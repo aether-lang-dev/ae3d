@@ -1220,6 +1220,15 @@ the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
 is the resolved target, which is what an upscaler is handed (#324).
 
+With MSAA a pixel on an outline holds samples of two surfaces, and a render
+pass resolves them by their mean, which is the motion of neither: a post that
+stands before a far wall was looked for halfway between the two as the camera
+passed. In a frame whose vectors something reads (the temporal pass, the
+upscaler over time, DLSS, motion blur) a Vulkan frame's vectors are resolved
+by a pass of their own instead, each pixel's that of its nearest sample
+(`motion_resolve` in `ae3d.shaders.resolve`, #2078), as its depth is. OpenGL
+keeps the mean.
+
 ### Render scale
 
 `engine.set_render_scale(e, scale)` (0.25..1; `AE3D_RENDER_SCALE=50` for
