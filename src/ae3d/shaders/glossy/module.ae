@@ -1,0 +1,364 @@
+// ae3d.shaders.glossy: the reflection of a surface that is no mirror, made of
+// one ray a pixel, written with `quote` (#1643).
+//
+// The scene's shader sends each pixel's ray somewhere in its surface's lobe
+// (ae3d.shaders.lit's lobe_way) and keeps what it met out of the colour
+// (mirrors_apart). Here that is gathered over the frames, spread over the
+// pixels beside it and laid back into the scene:
+//
+//   gather   this frame's rays folded into a history of them, found where the
+//            thing reflected was seen and not where the surface was
+//   spread   what was gathered, averaged over a part of the lobe's own print
+//            on the screen, the smaller the more frames are in it
+//   lay      how much of it each surface sends the eye, added to the scene
+//
+// How wide a lobe is seen is worked out and not chosen. A ray of it leaves up
+// to an angle off the mirror's way (lobe_tangent) and goes as far as what it
+// meets, so its print is wide where the thing is far and nothing where it
+// touches: a wall's foot is sharp in a wet floor and its top is not. As many
+// pixels as that print covers, so many frames a pixel gathers at the most: a
+// polished floor takes this frame's ray as it is, and follows at once.
+//
+// The way of it is that of the recurrent blurs for reflections (Zhdanov,
+// "ReBLUR: A Hierarchical Recurrent Denoiser", Ray Tracing Gems II, 2021;
+// Stachowiak, "Stochastic Screen-Space Reflections", SIGGRAPH 2015), from
+// their descriptions; no source of either was read. What is common to every
+// noisy signal is ae3d.shaders.signal's.
+//
+//   found           what this frame's rays showed, and in w how far off the
+//                   surface is along the view
+//   told            the way each surface's mirror faces (oct_encode, 0 to 1)
+//                   and its roughness
+//   ends            how far off the rays ended, metres
+//   signal, history what was gathered or spread: light, and signal.gather's
+//                   state in w, no frames where there is no reflection
+//   motion, depth, size, fresh, most, depth_w, last_from_now   signal's
+//   focal           how many pixels a metre is at a metre off
+//   white           the light the picture shows as white
+
+import std.quote
+import ae3d.gpu (GpuShader, fragment)
+import ae3d.shaders.depth (camera_sky)
+import ae3d.shaders.signal (likely, unsure, facing_of)
+import ae3d.shaders.skyprobe (oct_decode)
+import ae3d.shaders.ssao (world_at, dither)
+import ae3d.shaders.upscaletime (view_z, keep_state, read_state, last_place, FARTHEST)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture_size, texel_fetch, rgb, xy, xy_v3, mul, min, max, abs, clamp, sqrt,
+                       exp, floor, floor_v2, clamp_v2, length_v2, clamp_v3, min_v3, normalize, dot, fract, sin, cos,
+                       dfdx, dfdy, depth_clip, length_v3)
+
+exports (gather, spread, lay, lobe_tangent, print_of, seen_at, TAPS, BRIGHTEST)
+
+// How many places the filter reads round a pixel.
+const TAPS = 8.0
+
+// The most one ray may bring, in whites: a lamp met by one ray in a thousand
+// is a spark no filter spreads. Unreal's Lumen holds its reflections' rays to
+// the same (r.Lumen.Reflections.MaxRayIntensity).
+const BRIGHTEST = 40.0
+
+// The tangent of the angle half of a lobe's rays leave within, off the
+// mirror's way. Half of a GGX surface's facets tilt less than a tangent of
+// its roughness squared (Walter et al., EGSR 2007, eq. 35, at a half), and a
+// ray turns twice as far as its facet.
+@quotable
+lobe_tangent(rough: float) -> float {
+    a = clamp(rough * rough, 0.0, 0.9)
+    return 2.0 * a / (1.0 - a * a)
+}
+
+// How far the lobe reaches on the screen, in pixels: `share` is how far off
+// the surface is over how far the thing is by way of it, 1 where they touch
+// and 0 where nothing is met.
+@quotable
+print_of(rough: float, share: float, focal: float) -> float {
+    return lobe_tangent(rough) * (1.0 - share) * focal
+}
+
+// How much of the way to the thing the place it is seen at lies, from a
+// mirror's, all of it, to a rough surface's, which is lit where it stands:
+// Lagarde and de Rousiers' leading way of a lobe (Moving Frostbite to PBR,
+// 2014, listing 22).
+@quotable
+seen_at(rough: float) -> float {
+    smooth_ = 1.0 - clamp(rough, 0.0, 1.0)
+    return smooth_ * (sqrt(smooth_) + rough)
+}
+
+// What the rays of the pixels round `here` say of how far off the thing
+// reflected is, as print_of's share: the mean of the shares and not of the
+// lengths, for it is by them that a picture shifts and widens.
+@quotable
+share_of(ends: Texture, found: Texture, here: vec2, last: vec2, away: float, z: float, loose: float) -> float {
+    sum = 0.0
+    n = 0.0
+    k = 0.0
+    while k < 9.0 {
+        down = floor(k / 3.0)
+        at = here + vec2((k - down * 3.0) * 2.0 - 2.0, down * 2.0 - 2.0)
+        k = k + 1.0
+        if at.x < 0.0 || at.y < 0.0 || at.x > last.x || at.y > last.y {
+            continue
+        }
+        if abs(texel_fetch(found, at).w - z) > loose {
+            continue
+        }
+        sum = sum + away / (away + max(texel_fetch(ends, at).x, 0.0))
+        n = n + 1.0
+    }
+    return sum / max(n, 1.0)
+}
+
+// The history of a reflection moves as the thing in it does. A thing in a
+// mirror is seen as far behind it as it stands before it, so the pixel's
+// place in the last frame is that of a point on its own line of sight, as far
+// off as the way to the thing and by it (seen_at of it where the surface is
+// rough). Where the surface itself moved (its motion vector says other than
+// the camera's) it is looked for where the surface was: a car's bonnet
+// carries its own reflections. The surface found there must be this one.
+//
+// The rest is signal.gather's: what this frame's rays round the pixel leave
+// for their mean is a range, and a history out of it gives way. That is
+// reckoned in parts of the brightest ray among them, or of white where they
+// are all darker, for the range is one for numbers of 0 to 1.
+gather(found: Texture, told: Texture, ends: Texture, history: Texture, motion: Texture, depth: Texture, size: vec2, fresh: float, most: float,
+       depth_w: vec2, last_from_now: mat4, focal: float, white: float) -> *GpuShader {
+    return fragment("glossy_gather") quote | uv: vec2 | {
+        last = size - vec2(1.0, 1.0)
+        here = clamp_v2(floor_v2(uv * size), vec2(0.0, 0.0), last)
+        d = texel_fetch(depth, here).x
+        if camera_sky(d) {
+            return vec4(vec3(0.0, 0.0, 0.0), keep_state(FARTHEST, 0.0, 0.0))
+        }
+        z = view_z(d, depth_w)
+        slope = min(abs(dfdx(z)) + abs(dfdy(z)), z * 0.1)
+        own = texel_fetch(found, here)
+        // Drawn over by a surface that says nothing of its mirror, or none.
+        if abs(own.w - z) > z * 0.0078125 + slope {
+            return vec4(vec3(0.0, 0.0, 0.0), keep_state(z, 0.0, 0.0))
+        }
+        top = vec3(white * BRIGHTEST, white * BRIGHTEST, white * BRIGHTEST)
+        now = min_v3(rgb(own), top)
+        rough = texel_fetch(told, here).z
+        off_axis = vec3((here.x + 0.5 - size.x * 0.5) / focal, (here.y + 0.5 - size.y * 0.5) / focal, 1.0)
+        away = z * length_v3(off_axis)
+        share = share_of(ends, found, here, last, away, z, z * 0.0625 + slope * 3.0)
+        wide = print_of(rough, share, focal)
+        held_for = clamp(3.14159265 * wide * wide, 1.0, most)
+        if fresh > 0.5 || held_for <= 1.0 {
+            return vec4(now, keep_state(z, 1.0, 0.0))
+        }
+        // This frame's twenty five round the pixel, those of its surface.
+        sum = vec3(0.0, 0.0, 0.0)
+        squares = vec3(0.0, 0.0, 0.0)
+        n = 0.0
+        most_light = white
+        y = -2.0
+        while y <= 2.0 {
+            x = -2.0
+            while x <= 2.0 {
+                at = here + vec2(x, y)
+                if at.x >= 0.0 && at.y >= 0.0 && at.x <= last.x && at.y <= last.y {
+                    beside = texel_fetch(found, at)
+                    if abs(beside.w - z) <= z * 0.0625 + slope * 3.0 {
+                        ray = min_v3(rgb(beside), top)
+                        sum = sum + ray
+                        squares = squares + ray * ray
+                        most_light = max(most_light, max(ray.x, max(ray.y, ray.z)))
+                        n = n + 1.0
+                    }
+                }
+                x = x + 1.0
+            }
+            y = y + 1.0
+        }
+        n = max(n, 1.0)
+        unit = 1.0 / most_light
+        mean = sum * (unit / n)
+        varies = squares * (unit * unit / n) - mean * mean
+        in_x = likely(mean.x, varies.x, n)
+        in_y = likely(mean.y, varies.y, n)
+        in_z = likely(mean.z, varies.z, n)
+        middle = vec3(in_x.x, in_y.x, in_z.x)
+        reach = vec3(in_x.y, in_y.y, in_z.y)
+        // Where the surface was, and where the thing in it was seen: the
+        // depth one over which is the surface's times the share left.
+        stood = last_place(last_from_now, uv, depth_clip(d))
+        farther = (1.0 - seen_at(rough) * (1.0 - share)) / z
+        seen = last_place(last_from_now, uv, (farther - depth_w.y) / depth_w.x)
+        own_at = uv - xy(texel_fetch(motion, floor_v2(uv * texture_size(motion))))
+        want = z * stood.z
+        at_last = xy_v3(seen)
+        shifted = length_v2((at_last - xy_v3(stood)) * size)
+        loose = want * 0.03125 + slope * (1.0 + shifted)
+        if length_v2((own_at - xy_v3(stood)) * size) > 1.0 && abs(read_state(texel_fetch(history, here).w).x - z) <= z * 0.0625 + slope {
+            // How much nearer it came or farther it went is not known.
+            at_last = own_at
+            want = z
+            loose = want * 0.0625 + slope
+        }
+        loose = min(loose, want * 0.25)
+        place = at_last * size - vec2(0.5, 0.5)
+        base = floor_v2(place)
+        part = place - base
+        past = vec3(0.0, 0.0, 0.0)
+        frames = 0.0
+        got = 0.0
+        j = 0.0
+        while j < 4.0 {
+            down = floor(j * 0.5)
+            across = j - down * 2.0
+            j = j + 1.0
+            q = base + vec2(across, down)
+            if q.x < 0.0 || q.y < 0.0 || q.x > last.x || q.y > last.y {
+                continue
+            }
+            was = texel_fetch(history, q)
+            state = read_state(was.w)
+            if state.y < 0.5 || abs(state.x - want) > loose {
+                continue
+            }
+            by = (1.0 - abs(across - part.x)) * (1.0 - abs(down - part.y))
+            past = past + rgb(was) * by
+            frames = frames + state.y * by
+            got = got + by
+        }
+        if got <= 0.01 {
+            return vec4(now, keep_state(z, 1.0, 0.0))
+        }
+        past = past * (1.0 / got)
+        frames = frames / got
+        // What the history says of the same five by five.
+        sum = past * frames
+        n = frames
+        middle_at = floor_v2(place + vec2(0.5, 0.5))
+        j = 0.0
+        while j < 9.0 {
+            down = floor(j / 3.0)
+            across = j - down * 3.0
+            j = j + 1.0
+            if across == 1.0 && down == 1.0 {
+                continue
+            }
+            q = middle_at + vec2(across * 2.0 - 2.0, down * 2.0 - 2.0)
+            if q.x < 0.0 || q.y < 0.0 || q.x > last.x || q.y > last.y {
+                continue
+            }
+            was = texel_fetch(history, q)
+            state = read_state(was.w)
+            if state.y < 0.5 || abs(state.x - want) > loose + slope * 2.0 {
+                continue
+            }
+            sum = sum + rgb(was) * state.y
+            n = n + state.y
+        }
+        said = sum * (unit / n)
+        wavers = vec3(unsure(varies.x, n), unsure(varies.y, n), unsure(varies.z, n))
+        reach = vec3(sqrt(reach.x * reach.x + wavers.x), sqrt(reach.y * reach.y + wavers.y), sqrt(reach.z * reach.z + wavers.z))
+        held = clamp_v3(said, middle - reach, middle + reach)
+        off = max(max(abs(said.x - held.x) / reach.x, abs(said.y - held.y) / reach.y), abs(said.z - held.z) / reach.z)
+        wrong = clamp(off, 0.0, 1.0)
+        held = clamp_v3(past + (held - said) * most_light, vec3(0.0, 0.0, 0.0), top)
+        held = held * (1.0 - wrong) + mean * (most_light * wrong)
+        frames = min(frames * (1.0 - wrong), held_for - 1.0)
+        by = 1.0 / (frames + 1.0)
+        return vec4(held * (1.0 - by) + now * by, keep_state(z, clamp(floor(frames + 1.5), 1.0, most), 0.0))
+    }
+}
+
+// The pixel's own and TAPS more over the lobe's print on the screen: an
+// ellipse, for a facet tilted toward the eye turns the ray twice as far as it
+// tilts, and one tilted aside turns it less the lower the eye is. So a wet
+// road draws a lamp out upright. Its long way is the way the surface faces,
+// as it is seen. `part` of the print where the pixel has one frame, and less
+// by the root of how many it has, as the noise is; never more than `widest`
+// pixels. What a place says counts by its frames, how near it is, and how
+// alike its surface is: on the same plane, facing the same way, as rough.
+spread(signal: Texture, told: Texture, ends: Texture, found: Texture, depth: Texture, inv_view_projection: mat4, view_projection: mat4,
+       eye: vec3, size: vec2, focal: float, widest: float, part: float, turn: float) -> *GpuShader {
+    return fragment("glossy_spread") quote | uv: vec2 | {
+        last = size - vec2(1.0, 1.0)
+        here = clamp_v2(floor_v2(uv * size), vec2(0.0, 0.0), last)
+        own = texel_fetch(signal, here)
+        count = read_state(own.w).y
+        if count < 0.5 {
+            return own
+        }
+        d = texel_fetch(depth, here).x
+        px = vec2(1.0 / size.x, 1.0 / size.y)
+        p = world_at(inv_view_projection, (here + vec2(0.5, 0.5)) * px, d)
+        to_eye = eye - p
+        away = length_v3(to_eye)
+        surface = rgb(texel_fetch(told, here))
+        rough = surface.z
+        z = texel_fetch(found, here).w
+        share = share_of(ends, found, here, last, away, z, z * 0.0625)
+        radius = min(print_of(rough, share, focal), widest) * part / sqrt(count)
+        if radius < 0.5 {
+            return own
+        }
+        n = oct_decode(vec2(surface.x * 2.0 - 1.0, surface.y * 2.0 - 1.0))
+        // The way it faces, on the screen.
+        from = mul(view_projection, vec4(p, 1.0))
+        to = mul(view_projection, vec4(p + n * (away * 0.01), 1.0))
+        along = vec2((to.x / to.w - from.x / from.w) * size.x, (to.y / to.w - from.y / from.w) * size.y)
+        long_ = length_v2(along)
+        if long_ > 0.01 {
+            along = along * (1.0 / long_)
+        } else {
+            along = vec2(0.0, 1.0)
+        }
+        narrow = clamp(abs(dot(n, to_eye)) / away, 0.05, 1.0)
+        flat_n = facing_of(depth, inv_view_projection, here, size, d, p)
+        // As far off the plane as eight pixels are wide there: a bonnet's bend.
+        thick = 8.0 * away / focal
+        // How much two ways of facing may differ: by the lobe's own width.
+        bends = lobe_tangent(rough)
+        alike = 2.0 / (bends * bends + 0.0025)
+        start = 6.2831853 * fract(dither(here) + turn)
+        sum = rgb(own) * count
+        total = count
+        k = 0.0
+        while k < TAPS {
+            r = sqrt((k + 0.5) / TAPS)
+            angle = start + k * 2.3999632
+            k = k + 1.0
+            up = r * cos(angle) * radius
+            aside = r * sin(angle) * radius * narrow
+            at = floor_v2(here + vec2(0.5, 0.5) + vec2(along.x * up - along.y * aside, along.y * up + along.x * aside))
+            if at.x < 0.0 || at.y < 0.0 || at.x > last.x || at.y > last.y {
+                continue
+            }
+            beside = texel_fetch(signal, at)
+            frames = read_state(beside.w).y
+            if frames < 0.5 {
+                continue
+            }
+            other = rgb(texel_fetch(told, at))
+            off = abs(dot(world_at(inv_view_projection, (at + vec2(0.5, 0.5)) * px, texel_fetch(depth, at).x) - p, flat_n))
+            fits = clamp(1.0 - off / thick, 0.0, 1.0) * clamp(1.0 - abs(other.z - rough) / (rough * 0.25 + 0.02), 0.0, 1.0)
+            if fits <= 0.0 {
+                continue
+            }
+            faces = dot(oct_decode(vec2(other.x * 2.0 - 1.0, other.y * 2.0 - 1.0)), n)
+            by = fits * exp(-2.0 * r * r - (1.0 - faces) * alike) * frames
+            sum = sum + rgb(beside) * by
+            total = total + by
+        }
+        return vec4(sum * (1.0 / total), own.w)
+    }
+}
+
+// What each surface sends the eye of it, over the scene: added (its alpha
+// is 0, and it is blended as light already multiplied by its own).
+lay(signal: Texture, weight: Texture) -> *GpuShader {
+    return fragment("glossy_lay") quote | uv: vec2 | {
+        here = floor_v2(uv * texture_size(signal))
+        light = texel_fetch(signal, here)
+        if read_state(light.w).y < 0.5 {
+            return vec4(vec3(0.0, 0.0, 0.0), 0.0)
+        }
+        root = rgb(texel_fetch(weight, here))
+        return vec4(rgb(light) * root * root, 0.0)
+    }
+}

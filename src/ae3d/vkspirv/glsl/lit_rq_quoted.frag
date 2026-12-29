@@ -395,11 +395,12 @@ struct Mirrored {
     float far;
 };
 
-struct SkyLit {
+struct SkyProbed {
     vec3 light;
     vec3 around;
     float over;
     float laid;
+    vec3 reflected;
 };
 
 struct HookSurface {
@@ -2134,6 +2135,36 @@ vec2 ae3d_shaders_lit_screen_occlusion() {
     return sum.y > 0.0 ? vec2(sum.x / sum.y, sum.z / sum.w) : vec2(1.0);
 }
 
+layout(constant_id = 2) const bool ae_other = false;
+bool ae3d_shaders_lit_mirrors_apart() {
+    return ae_other;
+}
+
+float ae3d_shaders_lit_coat_mirrors(float coat, float coat_rough, vec3 coat_n, vec3 v) {
+    if (coat <= 0.0) {
+        return 0.0;
+    }
+    vec2 ab = textureLod(brdf_lut, vec2(clamp(dot(coat_n, v), 0.001, 1.0), coat_rough), 0.0).xy;
+    return (0.04 * ab.x + ab.y) * coat;
+}
+
+float ae3d_shaders_lit_luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 ae3d_shaders_lit_base_mirrors(vec3 f0, float f90, float rough, float ndotv, float coat, vec3 coat_n, vec3 v) {
+    vec2 ab = textureLod(brdf_lut, vec2(ndotv, rough), 0.0).xy;
+    vec3 share = f0 * ab.x + vec3(f90 * ab.y);
+    if (coat <= 0.0) {
+        return share;
+    }
+    return share * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(clamp(dot(coat_n, v), 0.001, 1.0)));
+}
+
+bool ae3d_shaders_lit_coat_leads(vec3 f0, float f90, float rough, float ndotv, float coat, float coat_rough, vec3 coat_n, vec3 v) {
+    return ae3d_shaders_lit_coat_mirrors(coat, coat_rough, coat_n, v) > ae3d_shaders_lit_luminance(ae3d_shaders_lit_base_mirrors(f0, f90, rough, ndotv, coat, coat_n, v));
+}
+
 vec3 ae3d_shaders_lit_lobe_way(vec3 n, vec3 v, float rough, vec3 face, vec3 white) {
     vec3 side = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 up = cross(side, n);
@@ -2150,6 +2181,13 @@ vec3 ae3d_shaders_lit_lobe_way(vec3 n, vec3 v, float rough, vec3 face, vec3 whit
         way = way - face * (2.0 * under);
     }
     return way;
+}
+
+vec3 ae3d_shaders_lit_even_noise(int salt) {
+    vec2 at = floor(gl_FragCoord.xy);
+    vec3 from = ae3d_shaders_lit_cell_random(vec3(at.x, at.y, float(salt)));
+    float turn = float((eye.ray_frame % 1024));
+    return vec3(fract(from.x + turn * 0.7548776662), fract(from.y + turn * 0.5698402910), from.z);
 }
 
 vec3 ae3d_shaders_skyprobe_oct_decode(vec2 p) {
@@ -2454,10 +2492,6 @@ vec3 ae3d_shaders_lit_sky_irradiance(vec3 n) {
     return texture(sky_irradiance, ae3d_shaders_lit_oct_uv(n, 16.0)).rgb;
 }
 
-float ae3d_shaders_lit_luminance(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
 vec3 ae3d_shaders_lit_sky_seen_reflection(vec3 r, float rough, float ndotv, vec3 around, vec3 open_r, float over, float open_up) {
     float seen_r = ae3d_shaders_lit_luminance(around) / max(ae3d_shaders_lit_luminance(open_r), 0.0001);
     float seen_up = over / max(open_up, 0.0001);
@@ -2471,9 +2505,9 @@ vec3 ae3d_shaders_lit_sky_seen_reflection(vec3 r, float rough, float ndotv, vec3
     return probed.xyz + mix(around / 3.14159265, sky, kept) * probed.w;
 }
 
-SkyLit ae3d_shaders_lit_sky_lit_probed(int coated, vec4 bounce, vec3 n, vec3 v, vec3 about, vec3 albedo, vec3 f0, float f90, float rough, float metal, float ndotv, vec3 again) {
+SkyProbed ae3d_shaders_lit_sky_lit_probed(int coated, vec4 bounce, vec3 n, vec3 v, vec3 about, vec3 albedo, vec3 f0, float f90, float rough, float metal, float ndotv, vec3 again) {
     if (world.gi_off != 0) {
-        return SkyLit(vec3(0.0), vec3(0.0), 0.0, 0.0);
+        return SkyProbed(vec3(0.0), vec3(0.0), 0.0, 0.0, vec3(0.0));
     }
     vec3 f = f0 + (max(vec3((1.0 - rough) * f90), f0) - f0) * pow(1.0 - ndotv, 5.0);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
@@ -2500,7 +2534,7 @@ SkyLit ae3d_shaders_lit_sky_lit_probed(int coated, vec4 bounce, vec3 n, vec3 v, 
     }
     vec3 diffuse = kd * albedo * irradiance / 3.14159265;
     if (shading.ibl == 0) {
-        return SkyLit(diffuse, around, over, ae3d_shaders_lit_luminance(diffuse));
+        return SkyProbed(diffuse, around, over, ae3d_shaders_lit_luminance(diffuse), vec3(0.0));
     }
     vec2 ab = texture(brdf_lut, vec2(ndotv, rough)).xy;
     vec3 reflected = bounce.xyz;
@@ -2509,7 +2543,7 @@ SkyLit ae3d_shaders_lit_sky_lit_probed(int coated, vec4 bounce, vec3 n, vec3 v, 
         reflected = mix(sky, bounce.xyz, bounce.w);
     }
     vec3 specular = reflected * (f0 * ab.x + vec3(f90 * ab.y));
-    return SkyLit(diffuse + specular * again * shading.ibl_intensity, around, over, ae3d_shaders_lit_luminance(diffuse));
+    return SkyProbed(diffuse + specular * again * shading.ibl_intensity, around, over, ae3d_shaders_lit_luminance(diffuse), reflected);
 }
 
 vec3 ae3d_shaders_lit_coat_sky(vec4 bounce, vec3 base, vec3 v, vec3 coat_n, float coat, float coat_rough) {
@@ -2526,7 +2560,7 @@ vec3 ae3d_shaders_lit_coat_sky(vec4 bounce, vec3 base, vec3 v, vec3 coat_n, floa
     return covered + seen * ((0.04 * ab.x + ab.y) * coat * shading.ibl_intensity);
 }
 
-vec3 ae3d_shaders_lit_coat_sky_probed(vec4 bounce, SkyLit under, int same_face, vec3 v, vec3 coat_n, float coat, float coat_rough) {
+vec3 ae3d_shaders_lit_coat_sky_probed(vec4 bounce, SkyProbed under, int same_face, vec3 v, vec3 coat_n, float coat, float coat_rough) {
     if (probes.on == 0 || coat <= 0.0 || world.gi_off != 0 || shading.ibl == 0) {
         return ae3d_shaders_lit_coat_sky(bounce, under.light, v, coat_n, coat, coat_rough);
     }
@@ -2636,29 +2670,8 @@ float ae3d_shaders_film_film_pack(float holds, float share) {
     return exp2(level) * (1.002 + 0.996 * clamp(share, 0.0, 1.0));
 }
 
-vec3 ae3d_shaders_lit_base_mirrors(vec3 f0, float f90, float rough, float ndotv, float coat, vec3 coat_n, vec3 v) {
-    vec2 ab = textureLod(brdf_lut, vec2(ndotv, rough), 0.0).xy;
-    vec3 share = f0 * ab.x + vec3(f90 * ab.y);
-    if (coat <= 0.0) {
-        return share;
-    }
-    return share * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(clamp(dot(coat_n, v), 0.001, 1.0)));
-}
-
-float ae3d_shaders_lit_coat_mirrors(float coat, float coat_rough, vec3 coat_n, vec3 v) {
-    if (coat <= 0.0) {
-        return 0.0;
-    }
-    vec2 ab = textureLod(brdf_lut, vec2(clamp(dot(coat_n, v), 0.001, 1.0), coat_rough), 0.0).xy;
-    return (0.04 * ab.x + ab.y) * coat;
-}
-
 vec3 ae3d_shaders_lit_guide_mirror(vec3 f0, float f90, float rough, float ndotv, float coat, float coat_rough, vec3 coat_n, vec3 v) {
     return ae3d_shaders_lit_base_mirrors(f0, f90, rough, ndotv, coat, coat_n, v) + vec3(ae3d_shaders_lit_coat_mirrors(coat, coat_rough, coat_n, v));
-}
-
-bool ae3d_shaders_lit_coat_leads(vec3 f0, float f90, float rough, float ndotv, float coat, float coat_rough, vec3 coat_n, vec3 v) {
-    return ae3d_shaders_lit_coat_mirrors(coat, coat_rough, coat_n, v) > ae3d_shaders_lit_luminance(ae3d_shaders_lit_base_mirrors(f0, f90, rough, ndotv, coat, coat_n, v));
 }
 
 vec4 ae3d_shaders_lit_guide_facing(vec3 n, float rough, vec3 f0, float f90, float ndotv, float coat, float coat_rough, vec3 coat_n, vec3 v) {
@@ -3367,6 +3380,12 @@ void main() {
     if (material.reflection_limit > 0.0) {
         rough_limit = material.reflection_limit;
     }
+    int coat_first = 0;
+    if (ae3d_shaders_lit_mirrors_apart()) {
+        if (ae3d_shaders_lit_coat_leads(f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir)) {
+            coat_first = 1;
+        }
+    }
     if (reflections.reach > 0.01 && adjusted < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         vec3 reflected_dir = reflect(-view_dir, about);
         vec3 face = normalize(Normal);
@@ -3375,6 +3394,11 @@ void main() {
         }
         if (ae3d_shaders_lit_guides_wanted()) {
             reflected_dir = ae3d_shaders_lit_lobe_way(about, view_dir, adjusted, face, ae3d_shaders_lit_white_noise(1));
+        }
+        if (ae3d_shaders_lit_mirrors_apart()) {
+            if (coat_first == 0) {
+                reflected_dir = ae3d_shaders_lit_lobe_way(about, view_dir, adjusted, face, ae3d_shaders_lit_even_noise(1));
+            }
         }
         if (dot(face, reflected_dir) > 0.0) {
             Mirrored hit_light = ae3d_shaders_lit_mirror_light(face, reflected_dir, adjusted);
@@ -3395,6 +3419,11 @@ void main() {
         if (ae3d_shaders_lit_guides_wanted()) {
             coat_dir = ae3d_shaders_lit_lobe_way(coat_n, view_dir, coat_rough, coat_face, ae3d_shaders_lit_white_noise(2));
         }
+        if (ae3d_shaders_lit_mirrors_apart()) {
+            if (coat_first == 1) {
+                coat_dir = ae3d_shaders_lit_lobe_way(coat_n, view_dir, coat_rough, coat_face, ae3d_shaders_lit_even_noise(2));
+            }
+        }
         if (dot(coat_face, coat_dir) > 0.0) {
             Mirrored coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, coat_rough);
             float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
@@ -3407,8 +3436,9 @@ void main() {
     vec3 apart = abs(norm - coat_n) + abs(about - coat_n);
     int same_face = apart.x + apart.y + apart.z == 0.0 ? 1 : 0;
     int coated = coat > 0.0 && coat_bounce.w < 1.0 ? same_face : 0;
-    SkyLit under = ae3d_shaders_lit_sky_lit_probed(coated, bounce, norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv, again);
-    vec3 around_lit = ae3d_shaders_lit_coat_sky_probed(coat_bounce, under, same_face, view_dir, coat_n, coat, coat_rough) * shut;
+    SkyProbed under = ae3d_shaders_lit_sky_lit_probed(coated, bounce, norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv, again);
+    vec3 around_seen = ae3d_shaders_lit_coat_sky_probed(coat_bounce, under, same_face, view_dir, coat_n, coat, coat_rough);
+    vec3 around_lit = around_seen * shut;
     vec3 colour0 = around_lit + lo;
     float distance_to_camera = length(FragPos - eye.position);
     vec3 colour2 = colour0 + ae3d_shaders_lit_caustic_light(FragPos, norm) * albedo;
@@ -3463,6 +3493,32 @@ void main() {
         level = clamp(normalize(Normal).y, 0.0, 1.0);
         float mirrored = max(ae3d_shaders_lit_luminance(around_lit) - under.laid * shut, 0.0) * material.exposure * (1.0 - haze);
         final_alpha = ae3d_shaders_film_film_pack((1.0 - material.porosity) * level * level * (1.0 - bounce.w), mirrored / max(ae3d_shaders_lit_luminance(colour), 0.000001));
+    }
+    if (ae3d_shaders_lit_mirrors_apart()) {
+        float mirror_rough = coat_first == 1 ? coat_rough : adjusted;
+        vec3 shows = vec3(0.0);
+        vec3 weight = vec3(0.0);
+        if (reflections.reach > 0.01 && mirror_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0 && material.glass_ior <= 1.0) {
+            if (coat_first == 1) {
+                float share = ae3d_shaders_lit_coat_mirrors(coat, coat_rough, coat_n, view_dir);
+                vec3 below = under.light * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(clamp(dot(coat_n, view_dir), 0.001, 1.0)));
+                shows = max(around_seen - below, vec3(0.0)) * (material.exposure / max(share, 0.0001));
+                weight = vec3(share);
+            } else {
+                shows = under.reflected * again * (shading.ibl_intensity * material.exposure);
+                weight = ae3d_shaders_lit_base_mirrors(f0, f90, adjusted, ndotv, coat, coat_n, view_dir);
+            }
+            weight = min(weight * (shut * (1.0 - haze)), vec3(1.0));
+        }
+        vec3 left = max(colour - shows * weight, vec3(0.0));
+        vec2 told_way = ae3d_shaders_lit_oct_encode(coat_first == 1 ? coat_n : norm) * 0.5 + vec2(0.5);
+        out_colour = vec4(min(left, vec3(65504.0)), final_alpha);
+        out_velocity = moved;
+        out_diffuse_of = vec4(vec3(told_way.x, told_way.y, mirror_rough), 1.0);
+        out_mirror_of = vec4(vec3(sqrt(weight.x), sqrt(weight.y), sqrt(weight.z)), 1.0);
+        out_facing = vec4(min(shows, vec3(65504.0)), ClipNow.w);
+        out_reach = coat_first == 1 ? coat_reach : bounce_reach;
+        return;
     }
     out_colour = vec4(min(colour, vec3(65504.0)), final_alpha);
     out_velocity = moved;
