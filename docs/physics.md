@@ -1258,7 +1258,9 @@ asked for and a vertical speed to jump at (only from the ground). Gravity
 comes from the world. `character_carry(controller, velocity, delta)` is the
 move of a character its animation holds off the ground
 ([motion warping](motion/animator.md#motion-warping)): the whole velocity, up
-and down too, with no gravity. The world still pushes back.
+and down too, with no gravity. The world still pushes back. Its last argument,
+`landed`, says it is the last such move, what holds the body having come to
+where it was taken: no speed up or down is left of it.
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
