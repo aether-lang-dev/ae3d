@@ -1314,7 +1314,7 @@ if [ -z "${AE3D_SKIP_LEAKS:-}" ] && command -v leaks >/dev/null 2>&1 && in_tier 
     LEAK_BACKENDS=both
     [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
     leak_dir="$(mktemp -d)" || exit 1
-    export leak_dir RUN_LIMIT LEAK_BACKENDS
+    export leak_dir RUN_LIMIT LEAK_BACKENDS FRAMES
     export -f bounded
 fi
 # The suites' own C unoptimised: the one file a change to the engine makes
@@ -1338,6 +1338,10 @@ run_built_suite() {
     fi
     if ! have_display && grep -q "ae3d.engine" "$suite"; then
         skip "$name" "no display"
+        return
+    fi
+    if one_run "$suite"; then
+        scan_once "$name"
         return
     fi
     start_early_leak "$name"
@@ -2060,11 +2064,19 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     # Start the longest observed suites first. Otherwise a long suite
     # late in the alphabet can leave the other workers idle for minutes.
     # Keep the execution set and the reporting order independent of time.
+    # One whose only run is this one has no time yet: the few marked
+    # `// ci: optimised` are the long ones, a minute as good a guess as any.
+    for name in $owed_verdicts; do
+        if grep -qE '^// ci: ((engine|consumer)-)?optimised' "tests/$name.ae"; then
+            suite_times="${suite_times:-}"$'\n'"60 $name"
+        fi
+    done
     if ordered="$(printf '%s\n' "${suite_times:-}" | bash scripts/order_leaks.sh $leak_targets)" &&
        [ -n "$ordered" ]; then
         leak_targets="$ordered"
     fi
     run_leak_pool $leak_targets
+    judge_owed_runs
     . scripts/read_leak_report.sh
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue
