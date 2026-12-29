@@ -164,6 +164,19 @@ rose = until_up(e, hero, 8.0)
 
 A hand no body carries is drawn on its forearm, and laid flat where its fingers would go into the ground. It goes on from how it lay the frame before: along the ground, and rolling about its length, it turns to its own way at 20 rad/s at most each. Worked out afresh each frame, a forearm coming down upright had its fingers point straight at the floor, and the hand lay over to one side in a frame and to the other in the next (#1952). With the wrist itself in the floor, a joint nearer to it than half the hand (the thumb's root) is raised only by its share of what a joint half way along needs (`physics.clear_rise`), since it could be clear only with the hand standing on end. Past the rise or fall of its fingers it turns at 24 rad/s at most, and a finger still under the floor bends up at its own root, as a thumb that meets the floor first does.
 
+### Going down by a captured fall
+
+Knocked down, a figure's joints hold the pose the blow met it in while its legs give: the bodies are right, the limbs are a statue's. `character.fall_add(c, title)` gives it a recorded fall to go down by (#1045), a take of its own file, or `character.fall_add_take(c, title, take)` one retargeted onto its rig; each brings its mirror. Knocked down, it takes the fall nearest its own once it is startled (`physanim.STARTLE_AFTER`, 0.1 s) and the way it goes can be told:
+- **Which.** The angle between the way its chest goes over its shins and the way the take's actor went, plus the mean angle between their joints as the fall begins. One more than 60 degrees off its way (`falls.WAY_MOST`) is never taken; with none near, it falls as it does without any.
+- **What it gives.** The animator, paused, goes on offering the take's pose (`animator.offer`), eased in over 0.2 s, and every body but the pelvis is pulled toward it on its whole muscle (`physanim.follow`). Nothing moves the pelvis: where the body goes, how it turns and what stops it is physics' alone. An arm that reaches for the ground goes on reaching.
+- **When.** By the body's height, not the clock (`falls.time_at`): the take waits while its actor's hips would be more than 0.15 of a standing height under the body's, so a figure that goes over a drop does not lie down in the air. Landed, dead or getting up, it follows nothing.
+
+`ae3d.falls` reads a take: when its hips leave their stand and come down, how high they are between, and the way it goes. It needs the place it was captured in, so a take with its root motion taken out is refused. The fall a figure goes down by is in its state, so one joining sees the same fall. `tests/test_falls.ae` holds it to three captures of CMU's subject 90 (`tests/fixtures/people/README.md`), `tests/test_knockdowns.ae` to the state.
+
+### Drawn from the bodies
+
+A falling or lying figure is drawn from its bodies: each bone takes its body's turn, and the pelvis its place. A clavicle and `spine_02` have no body unless the figure was given the physics asset's, so each is turned by the least turn that puts the bone it carries (an upper arm, the chest) where that one's body is. Left as the animation had them, a shoulder was drawn 6 to 10 cm off its body, and a hand went up to 5.3 cm through the floor its forearm lay on. They come over in 0.2 s as the figure starts to fall. On its feet a figure keeps its animation's shoulders, which its hands' holds are solved with.
+
 ### Struck by a car
 
 A car striking a person is a knockdown the bodies feel through their contacts, not a blow the game computes. What the engine gives, and what the plaza (`tools/plaza_showcase.ae`, a scene in the repository) does with it:

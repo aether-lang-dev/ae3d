@@ -58,7 +58,7 @@ exports (
     ANY, ABOVE, BELOW, IS, IS_NOT, TRIGGERED, ENDED, set_float, set_bool, trigger, float_param, ease_params,
     add_transition, transition_count, transition_from, transition_when, transition_crossfade, bind, bind2, snapshot, add_aim, aim_add, set_aim, set_time, clock_by, clock_from, clock_pace, transition_synced, transition_or, transition_match, transition_value, state_set_take, blend_over, changing, play_among,
     STATE_MATCH, add_matcher, matcher_add, matcher_build, match_trajectory, matcher_searches, matcher_changes, matcher_find, matcher_frames, MATCH_BLEND, state_take, state_count, state_take_count, state_take_at, warp, warp_off, warping, lift_to, lift_now,
-    attach, animator_free, rig, take, add_take, share_take, pause, paused, resume, read_drawn, add_state, add_blend, blend_add, set_param, param, play, play_at, play_synced, play_shaped, shaping, shape_share, shape_arms, shape_carried, phase,
+    attach, animator_free, rig, take, add_take, share_take, pause, paused, resume, read_drawn, offer_joints, offer, offer_until, offer_end, offering, add_state, add_blend, blend_add, set_param, param, play, play_at, play_synced, play_shaped, shaping, shape_share, shape_arms, shape_carried, phase,
     current, current_take, state_name, find_state, state_time, set_rate, rate, transitioning, transition_offset, transition_seconds, transition_need, set_root_motion,
     root_moved, ground_speed, add_layer, layer_weight, layer_weight_now, layer_restart, layer_time, layer_rate, layer_done,
     face_on, face_off, blink, blinker, saccades, look, speak, speak_off,
@@ -290,6 +290,9 @@ struct Animator {
     stepper: ptr                   // the behaviour
     paused: bool                   // handed to another writer (pause): nothing written
     drawn: bool                    // a pose read back from the figure while paused
+    offered: int                   // the state offered to that writer (offer), -1 none
+    offer_most: float              // seconds into it its time may go (offer_until)
+    offer_on: ptr                  // int[joints]: 1 for each joint offered (offer_joints), or null
     fired_takes: ptr               // ptr[]: the take of each event fired this frame
     fired_at: ptr                  // int[]: and its index in the take
     fired_count: int
@@ -551,6 +554,7 @@ attach(e: *Engine, o: *GameObject) -> *Animator {
     a.users = list.new()
     a.shown = pose.new(rig)
     a.every = 1
+    a.offered = 0 - 1
     a.step_now = pose.new(rig)
     a.step_before = pose.new(rig)
     a.frame_shown = pose.new(rig)
@@ -654,6 +658,7 @@ animator_free(a: *Animator) {
     }
     list.free(a.posts)
     free(a.inertia)
+    if a.offer_on != null { free(a.offer_on) }
     free(a.fired_takes)
     free(a.fired_at)
     free(a.down_from)
@@ -1167,6 +1172,8 @@ play(a: *Animator, state: int, seconds: float) { play_at(a, state, 0.0, seconds)
 play_at(a: *Animator, state: int, at: float, seconds: float) {
     s = state_at(a, state)
     if s == null { return }
+    // What it was offered to another writer goes with the change (offer).
+    a.offered = 0 - 1
     // Played from outside a transition, no state is returned to (returning);
     // a transition notes the one it left after it plays (take_transitions).
     a.left_state = 0 - 1
@@ -4101,6 +4108,105 @@ read_paused(a: *Animator, dt: float) {
     a.drawn = true
     a.ahead = 0.0
     if dt > 0.0 { a.dt_before = dt }
+    if a.offered >= 0 { offer_step(a, dt) }
+}
+
+// --- a pose offered to the writer a figure is paused for (#1045) ---------------------------------------
+//
+// A figure on its bodies is drawn by them, and its animator, paused, reads
+// it back. What its joints' muscles pull toward is whatever the animation
+// last put on the rig (physics, capture_animation). `offer` goes on putting
+// a state's pose there, step by step, for the bodies to follow by their own
+// strength: a captured fall's limbs on a body that falls its own way. The
+// drawing stays the bodies'. The pose read back (out, before) is what they
+// drew, so whatever takes the figure back eases out of that.
+
+// The joints an offered pose is put on, `on` an int[joints] of 0 and 1,
+// copied; the rest are left to the other writer. The hips and what is over
+// them are never among them: where the body goes is its own.
+offer_joints(a: *Animator, on: int[]) {
+    if a == null { return }
+    r = a.rig as *pose.Rig
+    if on.len < pose.count(r) { return }
+    if a.offer_on == null { a.offer_on = calloc(pose.count(r), 4) }
+    mine = (a.offer_on as int[])[0..pose.count(r)]
+    pelvis = pose.human(r, pose.PELVIS)
+    j = 0
+    while j < pose.count(r) {
+        mine[j] = 0
+        if on[j] != 0 && under_joint(r, j, pelvis) { mine[j] = 1 }
+        j = j + 1
+    }
+}
+
+// Whether joint `j` hangs from joint `top`, itself not.
+under_joint(r: *pose.Rig, j: int, top: int) -> bool {
+    if top < 0 { return false }
+    up = pose.parent(r, j)
+    while up >= 0 && up != top { up = pose.parent(r, up) }
+    return up == top
+}
+
+// State `state` offered from `at` seconds in, eased over `seconds` out of
+// the pose drawn and the speed it changes at, as a transition is. For a
+// paused animator evaluated before the step's physics (set_fixed): after
+// it, the pose would be drawn in place of the bodies'. False otherwise, or
+// with no joints to put it on (offer_joints).
+offer(a: *Animator, state: int, at: float, seconds: float) -> bool {
+    if a == null || !a.paused || !a.fixed || !a.drawn || a.offer_on == null { return false }
+    s = state_at(a, state)
+    if s == null || s.kind != STATE_TAKE { return false }
+    s.time = at
+    a.offered = state
+    a.offer_most = clips.duration(state_take(a, state))
+    sample_state(a, s, a.work)
+    sample_ahead(a, s, a.work2)
+    inertialize(a, a.out, a.before, a.work, a.work2, seconds)
+    return true
+}
+
+// How far into the offered state its time may go now, seconds: it waits
+// there until told of a later one, and never goes back.
+offer_until(a: *Animator, at: float) {
+    if a != null { a.offer_most = at }
+}
+
+// No more offered: the joints keep the pose last put on them. The easing
+// goes with it, so whatever plays next begins none of it.
+offer_end(a: *Animator) {
+    if a == null || a.offered < 0 { return }
+    a.offered = 0 - 1
+    a.blend_t = 0.0
+    a.blend_time = 0.0
+    a.upper_time = 0.0
+}
+
+// The state offered now, -1 for none.
+offering(a: *Animator) -> int {
+    if a == null { return 0 - 1 }
+    return a.offered
+}
+
+offer_step(a: *Animator, dt: float) {
+    s = state_at(a, a.offered)
+    if s == null || a.offer_on == null {
+        a.offered = 0 - 1
+        return
+    }
+    r = a.rig as *pose.Rig
+    on = s.time + dt * s.rate
+    if on > a.offer_most { on = a.offer_most }
+    if on > s.time { s.time = on }
+    sample_state(a, s, a.work)
+    a.blend_t = a.blend_t + dt
+    if a.blend_t < a.blend_time || a.blend_t < a.upper_time { apply_inertia(a, a.work, a.blend_t) }
+    mine = (a.offer_on as int[])[0..pose.count(r)]
+    j = 0
+    while j < pose.count(r) {
+        m = pose.joint(r, j)
+        if mine[j] != 0 && m != null { core.model_set_rotation(m, pose.rotation(a.work, j)) }
+        j = j + 1
+    }
 }
 
 // The graph carried on `dt` seconds: its pose into `out`, not drawn.
@@ -4378,6 +4484,7 @@ pause(a: *Animator) {
     if a == null || a.paused { return }
     a.paused = true
     a.drawn = false
+    a.offered = 0 - 1
 }
 
 paused(a: *Animator) -> bool { return a != null && a.paused }
@@ -4389,6 +4496,7 @@ paused(a: *Animator) -> bool { return a != null && a.paused }
 // let go of what they held before the pause: the figure has moved since.
 resume(a: *Animator, seconds: float) {
     if a == null || !a.paused { return }
+    offer_end(a)
     a.paused = false
     a.bob_w = 0.0
     a.fell = 0.0
@@ -4434,6 +4542,7 @@ take_over(a: *Animator, now: ptr, before: ptr, dt: float, state: int, at: float,
     pose.copy(r, before, a.graph_before)
     if dt > 0.0 { a.dt_before = dt }
     a.paused = false
+    a.offered = 0 - 1
     a.ahead = 0.0
     a.span = 0.0
     a.blend_t = 0.0
@@ -6703,7 +6812,7 @@ state_size(a: *Animator) -> int {
         n = n + 3 + string.length((list.get_raw(a.params, i) as *Param).name)
         i = i + 1
     }
-    n = n + ikrig.FEET_STATE_MOST + 96
+    n = n + ikrig.FEET_STATE_MOST + 98
     if a.springs != null { n = n + springs.state_size(a.springs as *Springs) }
     n = n + 1 + arms.ARMS_STATE
     return n
@@ -6783,13 +6892,13 @@ state_write(a: *Animator, out: float[], at: int) -> int {
          a.lod_yaw, a.lod_turned.x, a.lod_turned.y, a.lod_turned.z, a.lod_turned.w, a.lod_elapsed, state_flag(a.lod_known), a.lod_phase as float,
          a.eased_need, a.orient, state_flag(a.breathing), a.breath_time, a.breath_phase, a.breath_now, a.sway_now, a.breath_weight,
          held_index(a) as float, a.rest_from as float, a.rest_stand as float, a.rest_at, a.rest_left, a.rest_entry, a.left_state as float, a.left_time, a.left_rate,
-         a.bob_w, a.bob_off, a.fell, a.upper_time]
+         a.bob_w, a.bob_off, a.fell, a.upper_time, a.offered as float, a.offer_most]
     k = 0
-    while k < 69 {
+    while k < 71 {
         out[n + k] = scalars[k]
         k = k + 1
     }
-    n = n + 69
+    n = n + 71
     // The parts it solves after the graph, each with whether it has it
     // (a look and an aim are made at their first use).
     out[n] = state_flag(a.feet != null)
@@ -6978,7 +7087,10 @@ state_read(a: *Animator, saved: float[], at: int, blend: float) -> int {
     a.bob_off = saved[n + 66]
     a.fell = saved[n + 67]
     a.upper_time = saved[n + 68]
-    n = n + 69
+    // A fall followed (offer): a copy laid mid-fall goes on with it.
+    a.offered = saved[n + 69] as int
+    a.offer_most = saved[n + 70]
+    n = n + 71
     if saved[n] > 0.5 {
         n = ikrig.feet_state_read(a.feet as *Feet, saved, n + 1)
     } else {
