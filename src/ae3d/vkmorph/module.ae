@@ -18,18 +18,22 @@
 // pass's target), its offsets (two vec4s a vertex a target, ae3d.morph's
 // layout), and a mapped active list a frame in flight. A frame whose
 // weights are all zero dispatches nothing, and the first such frame after
-// a morphed one copies the bind pose back. The mesh's vkmesh handle is its
-// key; vkmesh lets go of its record with the mesh (forget).
+// a morphed one copies the bind pose back. In a frame its weights change in,
+// its vertices are kept as they were before, on the device, and copied to the
+// skin rows of each camera drawn, for its motion vectors (#2017); a pose that
+// is held costs none of it. The mesh's vkmesh handle is its key; vkmesh lets
+// go of its record with the mesh (forget).
 import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkhost (HostBuffer)
 import ae3d.vkdevice
+import ae3d.vkdesc
 import ae3d.vkspirv
 import ae3d.geometry
 import ae3d.morph
 
 exports (
-    morph, finish, reshaped, forget, stop, read_buffer, time_dispatch, morphed, slots_used
+    morph, keep_last, places_to_rows, stage_last, frame_done, finish, reshaped, forget, stop, read_buffer, time_dispatch, morphed, slots_used
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -43,6 +47,10 @@ const GROUP = 64
 const PARAMS_BYTES = 8
 const VERTEX_BYTES = 36
 const BINDINGS = 4
+// Past this many bytes of vertices kept in one frame no more are added up:
+// what vkdesc.rows_take gives is less, and none of them have motion vectors
+// of their own then.
+const ROWS_MOST = 67108864
 
 // A morphed mesh's record: its vkmesh handle and sizes, the offsets'
 // stamp it uploaded (ae3d.morph.stamp), its bind pose and offsets on the
@@ -63,6 +71,17 @@ struct MorphGpu {
     sets: ptr                      // VkDescriptorSet[FRAMES]
     live: bool
     touched: int                   // the frame (g_serial) its vertices last changed in
+    // For its motion vectors (#2017): the weights its vertex buffer holds the
+    // pose of, as the active list that made it, and, made the first time they
+    // change, that buffer as it was the frame before (keep_last).
+    held_count: int
+    held_targets: ptr              // int[targets]
+    held_weights: ptr              // f32[targets]
+    last: ptr
+    last_memory: ptr
+    moved: bool                    // whether `last` is of the frame before this one (frame_done)
+    last_row: int                  // where the camera being drawn has it in the skin rows,
+    last_stamp: int                // and in which ring of theirs (vkdesc.rows_stamp)
 }
 
 var g_slots: ptr = null            // MorphGpu[MAX_MORPHED]
@@ -72,6 +91,8 @@ var g_layout: ptr = null
 var g_pipeline: ptr = null
 var g_failed = false
 var g_started = false              // this frame's first morph recorded (its barrier before)
+var g_keeping = false              // and its first mesh kept as it was last frame (keep_last)
+var g_any_moved = false            // whether any is, until the window's frame is over
 var g_serial = 0                   // frames finished
 var g_dispatched = 0               // meshes morphed this frame
 var g_vertices = 0                 // and the vertices they had
@@ -230,6 +251,10 @@ record_new(mesh: int, mesh_data: ptr, set: *MorphSet, vertex_buffer: @keep ptr) 
     s.target_buffer = vertex_buffer
     s.actives = calloc(FRAMES, 8)
     s.sets = calloc(FRAMES, 8)
+    // Its vertex buffer is the mesh as uploaded: no target active.
+    s.held_targets = calloc(s.targets + 1, 4)
+    s.held_weights = calloc(s.targets + 1, 4)
+    s.last_row = 0 - 1
     usage = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT
     base = vkhost.upload(geometry.mesh_vertex_data(mesh_data), s.vertex_count * VERTEX_BYTES, usage)
     s.base = base.buffer
@@ -317,7 +342,10 @@ release(index: int) {
         }
         vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: s.base, memory: s.base_memory })
         vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: s.deltas, memory: s.deltas_memory })
+        vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: s.last, memory: s.last_memory })
     }
+    if s.held_targets != null { free(s.held_targets) }
+    if s.held_weights != null { free(s.held_weights) }
     if s.actives != null {
         actives = (s.actives as ptr[])[0..FRAMES]
         for f in 0..actives.len {
@@ -364,6 +392,148 @@ before_first(commands: ptr) {
     g_started = true
 }
 
+// The record of mesh `mesh` for its targets `set` as they are now, or -1.
+// Offsets written since, a mesh remade under the handle, or its vertex buffer
+// replaced: the one there was is let go of. One is made where there is none
+// and it is `wanted`.
+record_for(mesh: int, mesh_data: ptr, set: *MorphSet, vertex_buffer: @keep ptr, wanted: bool) -> int {
+    index = find(mesh)
+    if index >= 0 {
+        was = slot_at(index)
+        if was.stamp != morph.stamp(set) || was.vertex_count != morph.vertex_count(set) ||
+           was.targets != morph.count(set) || was.target_buffer != vertex_buffer {
+            vkdevice.wait_idle(vkdevice.device())
+            release(index)
+            index = 0 - 1
+        }
+    }
+    if index < 0 && wanted { index = record_new(mesh, mesh_data, set, vertex_buffer) }
+    return index
+}
+
+// Whether the active list just made, `k` long, is the one the record's vertex
+// buffer holds the pose of.
+same_pose(s: *MorphGpu, k: int) -> bool {
+    if k != s.held_count { return false }
+    if k == 0 { return true }
+    ti = (g_targets as int[])[0..k]
+    tw = (g_weights as f32[])[0..k]
+    hi = (s.held_targets as int[])[0..k]
+    hw = (s.held_weights as f32[])[0..k]
+    a = 0
+    while a < k {
+        if ti[a] != hi[a] || tw[a] != hw[a] { return false }
+        a = a + 1
+    }
+    return true
+}
+
+// Where mesh `mesh`'s vertices are, kept as last frame's before morph moves
+// them (#2017): a copy on the device in the frames its weights change in, and
+// nothing in any other. For a mesh drawn last frame, before the frame's first
+// morph; the same values as morph is given.
+keep_last(mesh: int, mesh_data: ptr, set: *MorphSet, weights: ptr, count: int, vertex_buffer: @keep ptr) {
+    if !vkhost.recording() || vkhost.pass_open() || vertex_buffer == null || g_started { return }
+    if !morph.matches(set, mesh_data) { return }
+    room(morph.count(set))
+    k = morph.active(set, weights, count, g_targets, g_weights)
+    if k == 0 && find(mesh) < 0 { return }
+    if !pipeline() { return }
+    index = record_for(mesh, mesh_data, set, vertex_buffer, k > 0)
+    if index < 0 { return }
+    s = slot_at(index)
+    // Moved already for a camera drawn before this one in the same frame.
+    if s.moved || same_pose(s, k) { return }
+    bytes = s.vertex_count * VERTEX_BYTES
+    if s.last == null {
+        made = vkhost.device_buffer(bytes, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+        s.last = made.buffer
+        s.last_memory = made.memory
+    }
+    if s.last == null { return }
+    commands = vkhost.frame_commands()
+    if !g_keeping {
+        // Last frame's morph written, and its cameras' copies of these read.
+        barrier(commands, vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_TRANSFER_READ_BIT,
+                vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
+                vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
+        g_keeping = true
+    }
+    copy(commands, s.target_buffer, s.last, 0, bytes)
+    s.moved = true
+    g_any_moved = true
+}
+
+// The window's frame is over, and its cameras: where the vertices are now is
+// last frame's.
+frame_done() {
+    if !g_any_moved || g_slots == null { return }
+    i = 0
+    while i < MAX_MORPHED {
+        slot_at(i).moved = false
+        i = i + 1
+    }
+    g_any_moved = false
+}
+
+copy(commands: ptr, from: ptr, to: ptr, at: int, bytes: int) {
+    region = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
+    region.dstOffset = at
+    region.size = bytes
+    vk.vkCmdCopyBuffer(commands, from, to, 1, region as ptr)
+    free(region as ptr)
+}
+
+// The vertices kept this frame into the skin rows of the camera about to be
+// drawn, whose ring they are read from: each camera's, after finish and
+// before its passes. Nothing in a frame no weight changed in.
+places_to_rows(frame: int) {
+    if !g_any_moved || g_slots == null || !vkhost.recording() || vkhost.pass_open() { return }
+    // One place for all of them: a ring that grew for the second would leave
+    // the first behind in the old one.
+    total = 0
+    i = 0
+    while i < MAX_MORPHED {
+        s = slot_at(i)
+        if s.in_use && s.moved && total <= ROWS_MOST {
+            total = total + rows_of(s) * 16
+        }
+        i = i + 1
+    }
+    if total == 0 { return }
+    row = vkdesc.rows_take(frame, total)
+    if row < 0 { return }
+    ring = vkdesc.ring_buffer(frame)
+    commands = vkhost.frame_commands()
+    i = 0
+    while i < MAX_MORPHED {
+        s = slot_at(i)
+        if s.in_use && s.moved {
+            copy(commands, s.last, ring, row * 16, s.vertex_count * VERTEX_BYTES)
+            s.last_row = row
+            s.last_stamp = vkdesc.rows_stamp()
+            row = row + rows_of(s)
+        }
+        i = i + 1
+    }
+    barrier(commands, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT,
+            vk.PIPELINE_STAGE_VERTEX_SHADER_BIT)
+}
+
+// The rows a record's vertices take, a row's four floats whole.
+rows_of(s: *MorphGpu) -> int { return (s.vertex_count * VERTEX_BYTES + 15) / 16 }
+
+// Where mesh `mesh`'s vertices were last frame for the draws from here on:
+// nowhere, for one that has not been morphed or whose weights did not change.
+stage_last(mesh: int) {
+    index = find(mesh)
+    if index < 0 || !slot_at(index).moved {
+        vkdesc.set_last_rows(0 - 1, 0)
+        return
+    }
+    vkdesc.set_last_rows(slot_at(index).last_row, slot_at(index).last_stamp)
+}
+
 // Mesh `mesh` (vkmesh's handle, its geometry `mesh_data` and its vertex
 // buffer `vertex_buffer`) morphed for this frame by `weights` (f32[count],
 // a target each) over its targets `set`: the dispatch recorded into the
@@ -375,32 +545,21 @@ morph(mesh: int, mesh_data: ptr, set: *MorphSet, weights: ptr, count: int, verte
     if !morph.matches(set, mesh_data) { return 0 }
     room(morph.count(set))
     k = morph.active(set, weights, count, g_targets, g_weights)
-    index = find(mesh)
-    if k == 0 && index < 0 { return 0 }
+    if k == 0 && find(mesh) < 0 { return 0 }
     if !pipeline() { return 0 }
-    if index >= 0 {
-        was = slot_at(index)
-        // Offsets written since, a mesh remade under the handle, or its
-        // vertex buffer replaced: made again.
-        if was.stamp != morph.stamp(set) || was.vertex_count != morph.vertex_count(set) ||
-           was.targets != morph.count(set) || was.target_buffer != vertex_buffer {
-            vkdevice.wait_idle(vkdevice.device())
-            release(index)
-            index = 0 - 1
-        }
-    }
-    if k == 0 && index < 0 { return 0 }
-    if index < 0 { index = record_new(mesh, mesh_data, set, vertex_buffer) }
+    index = record_for(mesh, mesh_data, set, vertex_buffer, k > 0)
     if index < 0 { return 0 }
     s = slot_at(index)
     commands = vkhost.frame_commands()
+    s.held_count = k
+    if k > 0 {
+        memcpy(s.held_targets, g_targets, (k * 4) as long)
+        memcpy(s.held_weights, g_weights, (k * 4) as long)
+    }
     if k == 0 {
         if s.live {
             before_first(commands)
-            region = calloc(1, sizeof(VkBufferCopy)) as *VkBufferCopy
-            region.size = s.vertex_count * VERTEX_BYTES
-            vk.vkCmdCopyBuffer(commands, s.base, s.target_buffer, 1, region as ptr)
-            free(region as ptr)
+            copy(commands, s.base, s.target_buffer, 0, s.vertex_count * VERTEX_BYTES)
             g_dispatched = g_dispatched + 1
             s.live = false
             s.touched = g_serial + 1
@@ -463,6 +622,7 @@ finish() -> int {
                 vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT)
     }
     g_started = false
+    g_keeping = false
     g_dispatched = 0
     g_vertices = 0
     g_serial = g_serial + 1
@@ -531,6 +691,8 @@ stop() {
     g_query_pool = null
     g_failed = false
     g_started = false
+    g_keeping = false
+    g_any_moved = false
     if g_targets != null { free(g_targets) }
     if g_weights != null { free(g_weights) }
     g_targets = null

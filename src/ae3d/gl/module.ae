@@ -45,6 +45,7 @@ import ae3d.shaders.frame
 import ae3d.shaders.throng
 import ae3d.shaders.lit
 import ae3d.lithooks
+import ae3d.lodgroup
 import ae3d.lithooks (LitHooks)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, TextureArray, Floats, Vec4s, zero_mat4, splat4)
 import ae3d.skylight
@@ -84,7 +85,7 @@ exports (
     renderer_set_ssao, renderer_ssao, renderer_set_gi, renderer_gi, renderer_indirect_irradiance, renderer_set_ssr, renderer_ssr, renderer_ssr_strength, renderer_ssr_road_height, renderer_ssr_roughness, renderer_set_ssr_params, renderer_set_ssr_roughness,
     renderer_set_shadows, renderer_shadows, renderer_shadow_map, renderer_default_program,
     renderer_set_shadow_distance, renderer_shadow_distance,
-    renderer_load_texture, renderer_release_texture, renderer_texture_count,
+    renderer_load_texture, renderer_load_data_texture, renderer_release_texture, renderer_texture_count,
     renderer_material_texture_size, renderer_set_normal_strength, renderer_set_anisotropy, renderer_set_ground_bounce, renderer_set_haze,
     renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_post_active, device_name,
     renderer_program_binds, renderer_material_binds, renderer_texture_binds,
@@ -2384,6 +2385,7 @@ struct ProgramSlots {
     point_lift: int
     point_streak: int
     point_streak_rest: int
+    point_drift: DriftSlots
     texture_sampler: int
     is_instanced: int
     instance_points: int
@@ -4041,7 +4043,7 @@ render_pick_pass(r: *GLRenderer, view_projection: *Mat4, light: *Light, cam: *Ca
 // a crowd's figure or the water.
 render_pick_model(r: *GLRenderer, m: *Model, view_projection: *Mat4, light: *Light, cam: *Camera, scene_program: int,
                   crowd_program: int, transparent_pass: bool) {
-    if m == null || !m.visible { return }
+    if m == null || !core.model_drawn(m) { return }
     if !model_in_pass(m, transparent_pass) { return }
     is_crowd = core.model_pose_bank(m) != null
     program = scene_program
@@ -4450,6 +4452,7 @@ slots_for(r: *GLRenderer, program: int) -> *ProgramSlots {
     s.point_lift = gl_uniform_location(program, "pointLift")
     s.point_streak = gl_uniform_location(program, "pointStreak")
     s.point_streak_rest = gl_uniform_location(program, "pointStreakRest")
+    s.point_drift = drift_slots_of(program)
     s.texture_sampler = gl_uniform_location(program, "textureSampler")
     s.is_instanced = gl_uniform_location(program, "isInstanced")
     s.instance_points = gl_uniform_location(program, "instancePoints")
@@ -4673,6 +4676,28 @@ apply_points(slots: *ProgramSlots, m: *Model) {
     gl_uniform_int(slots.point_flipbook_rows, rows)
     gl_uniform_float(slots.point_lift, lift)
     if billboard == core.BILLBOARD_STREAK { send_streak(slots.point_streak, slots.point_streak_rest, m) }
+    if points == 1 { send_drift(slots.point_drift, m) }
+}
+
+// Where a program reads how a stream of points travels (core.model_set_drift,
+// #1961).
+struct DriftSlots {
+    low: int
+    size: int
+    way: int
+}
+
+drift_slots_of(program: int) -> DriftSlots {
+    return DriftSlots { low: gl_uniform_location(program, "pointDriftLow"), size: gl_uniform_location(program, "pointDriftSize"),
+                        way: gl_uniform_location(program, "pointDriftWay") }
+}
+
+// Zeros for a stream that stands: every draw of points reads it.
+send_drift(slots: DriftSlots, m: *Model) {
+    d = core.model_drift_rows(m)
+    gl_uniform_vec4(slots.low, d.low.x, d.low.y, d.low.z, d.low.w)
+    gl_uniform_vec4(slots.size, d.size.x, d.size.y, d.size.z, d.size.w)
+    gl_uniform_vec4(slots.way, d.way.x, d.way.y, d.way.z, d.way.w)
 }
 
 // A streak's way, how near it may be seen and the length its opacity was
@@ -4850,9 +4875,13 @@ send_clip(c: ClipSlots, m: *Model) {
 // How a model is seen (#1115): its fade and its section, or neither.
 send_view_cut(c: ClipSlots, m: *Model) {
     fade = 0.0
-    if m != null { fade = m.fade }
+    turn = g_fade_turn
+    if m != null {
+        fade = core.model_fade_now(m)
+        turn = core.model_fade_turn(m, turn)
+    }
     gl_uniform_float(c.fade, fade)
-    gl_uniform_float(c.fade_turn, g_fade_turn)
+    gl_uniform_float(c.fade_turn, turn)
     if m == null || !m.section_on {
         gl_uniform_int(c.section_on, 0)
         return
@@ -5267,6 +5296,9 @@ create_default_texture(r: *GLRenderer) -> int {
 // stored as sRGB and sampled as light.
 renderer_load_texture(r: *GLRenderer, path: string) -> int { return load_texture_as(r, path, true) }
 
+// Data from a file, read as its bytes say.
+renderer_load_data_texture(r: *GLRenderer, path: string) -> int { return load_texture_as(r, path, false) }
+
 // A file's texture, through the cache: a colour (`srgb`), or data -- a
 // normal map, a painted sky, which the sky's shader takes to light itself --
 // read as its bytes say. The same file as both is two textures.
@@ -5536,6 +5568,11 @@ renderer_add_model(r: *GLRenderer, m: *Model) {
         if core.model_instance_has_colors(m) {
             m.instance_color_vbo = gl_buffer_create()
         }
+        // Sent in its own order; clustered once it has stood still a frame.
+        // Clusters of before, a model added again for its levels, would draw
+        // copies from places in the stream that are others' now.
+        core.refresh_instance_clusters(m)
+        m.instances_changed = r.frames
         // What the buffer holds, in bytes: a point is 32 of them, not a
         // matrix's 64, and a capacity taken as 64 an instance let a stream
         // of points grow into bytes the buffer did not have.
@@ -5603,13 +5640,25 @@ free_extra_meshes(r: *GLRenderer, m: *Model) {
     level = 1
     while level <= count {
         lm = core.instance_lod_model(m, level)
-        if lm != null {
-            if lm.vao != 0 { gl_vao_delete(lm.vao) ; lm.vao = 0 }
-            if lm.vbo != 0 { gl_buffer_delete(lm.vbo) ; lm.vbo = 0 }
-            if lm.ebo != 0 { gl_buffer_delete(lm.ebo) ; lm.ebo = 0 }
-            let_go_materials(r, lm)
-        }
+        if lm != null { let_go_level(r, lm) }
         level = level + 1
+    }
+}
+
+let_go_level(r: *GLRenderer, lm: *Model) {
+    if lm.vao != 0 { gl_vao_delete(lm.vao) ; lm.vao = 0 }
+    if lm.vbo != 0 { gl_buffer_delete(lm.vbo) ; lm.vbo = 0 }
+    if lm.ebo != 0 { gl_buffer_delete(lm.ebo) ; lm.ebo = 0 }
+    let_go_materials(r, lm)
+}
+
+// The levels a program let go of while this renderer held them
+// (core.model_clear_instance_lods).
+free_retired_levels(r: *GLRenderer) {
+    while core.levels_retired() > 0 {
+        lm = core.level_retired_take()
+        let_go_level(r, lm)
+        core.model_free(lm)
     }
 }
 
@@ -5809,6 +5858,7 @@ refresh_material_texture(r: *GLRenderer, material: *Material) {
 // (core.model_geometry_changed), taken out and added back: a model's buffers
 // are decided when it is added. One compare a model when nothing changed.
 reupload_changed(r: *GLRenderer) {
+    free_retired_levels(r)
     stale = 0
     i = 0
     while i < list.size(r.models) {
@@ -5840,6 +5890,7 @@ reupload_changed(r: *GLRenderer) {
 
 renderer_remove_model(r: *GLRenderer, m: *Model) {
     if m == null { return }
+    free_retired_levels(r)
 
     let_go_materials(r, m)
 
@@ -6313,7 +6364,7 @@ gather_casters(r: *GLRenderer) {
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
-        if m == null || !m.visible || !m.casts_shadow {
+        if m == null || !core.model_casting(m) {
             i = i + 1
             continue
         }
@@ -6399,6 +6450,8 @@ moves_itself(r: *GLRenderer, m: *Model) -> bool {
     if core.model_bends(m) { return true }
     // A vertex hook may move it by its captures any frame (docs/lit-hooks.md).
     if core.model_has_lit_hooks(m) { return true }
+    // Points that travel by themselves move with nothing sent.
+    if core.model_drifts(m) { return true }
     return m.is_instanced && (m.instances_updated || m.instances_changed == r.frames)
 }
 
@@ -6418,6 +6471,7 @@ struct CasterSlots {
     billboard: int
     streak: int
     streak_rest: int
+    drift: DriftSlots
     skinned: int
     skin: SkinSlots
     clip: ClipSlots
@@ -6451,6 +6505,7 @@ caster_slots(r: *GLRenderer, program: int, cam: *Camera, space: *Mat4) -> Caster
         billboard: gl_uniform_location(program, "instanceBillboard"),
         streak: gl_uniform_location(program, "pointStreak"),
         streak_rest: gl_uniform_location(program, "pointStreakRest"),
+        drift: drift_slots_of(program),
         skinned: gl_uniform_location(program, "isSkinned"),
         skin: skin_slots_of(program),
         clip: clip_slots_of(program),
@@ -6504,6 +6559,7 @@ draw_casters(r: *GLRenderer, cam: *Camera, space: *Mat4, mode: int, a: int, b: i
         gl_uniform_int(cs.points, points)
         gl_uniform_int(cs.billboard, points * m.billboard)
         if points * m.billboard == core.BILLBOARD_STREAK { send_streak(cs.streak, cs.streak_rest, m) }
+        if points == 1 { send_drift(cs.drift, m) }
         // The same rule as set_model_matrix: an instanced model's
         // transform is already in every instance, so the model matrix
         // goes as the identity or the scale and the rotation are
@@ -6751,7 +6807,7 @@ render_crowd_shadows(r: *GLRenderer, space: *Mat4, mode: int, a: int, b: int) {
     while i < count {
         m = list.get_raw(r.models, i) as *Model
         i = i + 1
-        if m == null || !m.visible || !m.casts_shadow { continue }
+        if m == null || !core.model_casting(m) { continue }
         if core.model_pose_bank(m) == null { continue }
         if !m.is_instanced || core.model_instance_count(m) <= 0 { continue }
         // A lamp's face draws a crowd only where its figures stand in it;
@@ -6985,7 +7041,7 @@ depth_copies(r: *GLRenderer, m: *Model, by_runs: bool, runs: int, instanced: int
 draw_depth(r: *GLRenderer, m: *Model, instanced: int, indices: int, byte_offset: int) {
     if indices == 0 { return }
     if instanced == 1 {
-        gl_draw_elements_instanced(indices, byte_offset, core.model_instance_count(m))
+        gl_draw_elements_instanced(indices, byte_offset, core.model_instances_shown(m))
     } else {
         gl_draw_elements(indices, byte_offset)
     }
@@ -8502,6 +8558,9 @@ renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
     g_lod_frame = r.frames
     core.camera_fill_frustum(cam, r.frustum)
     core.set_instance_lod_view(core.camera_lod_scale(cam) * core.camera_lens_scale(cam), r.frustum)
+    core.set_instance_lod_camera(0, platform.scene_time())
+    core.set_instance_lod_hooks(false)
+    lodgroup.choose(0, cam.position, core.camera_lod_scale(cam) * core.camera_lens_scale(cam), gl_viewport_height() as float, r.frustum, platform.scene_time(), false)
     core.models_fresh_bounds(r.models)
     choose_levels(r)
     reupload_changed(r)
@@ -8519,6 +8578,7 @@ renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
         turn = ((r.frame_stamp % 4096) as float) * 0.6180339887
         g_fade_turn = turn - ((turn as int) as float)
     }
+    lithooks.set_frame_turn(g_fade_turn)
     r.scene_time = platform.scene_time() - r.scene_start
     r.bound_material = null
     r.bound_material_set = false
@@ -8682,7 +8742,7 @@ renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
 // purpose, since merging would fix the order those surfaces blend in.
 batchable(r: *GLRenderer, m: *Model) -> bool {
     if !core.draw_merging() { return false }
-    if m == null || !m.visible || !m.shares_geometry || m.vao == 0 { return false }
+    if m == null || !core.model_drawn(m) || !m.shares_geometry || m.vao == 0 { return false }
     // The foreground is drawn through its own matrix and depth.
     if m.foreground { return false }
     // An instanced model is its instances, however many: with none it draws
@@ -8863,7 +8923,7 @@ send_skin(r: *GLRenderer, rows_slot: int, base_slot: int, prev_slot: int, sk: *S
 // whatever their materials are. It also ignores the camera's frustum: a caster
 // off screen still throws a shadow onto something on it.
 shadow_batchable(m: *Model) -> bool {
-    if m == null || !m.visible || !m.casts_shadow || !m.shares_geometry { return false }
+    if m == null || !core.model_casting(m) || !m.shares_geometry { return false }
     if m.vao == 0 { return false }
     // A merged depth draw is its members' shared mesh: one with a shadow
     // mesh of its own casts that instead, on its own.
@@ -9236,7 +9296,7 @@ prepass_draw(r: *GLRenderer, m: *Model, instanced: int, indices: int, byte_offse
     if indices <= 0 { return }
     if instanced == 1 {
         if draw_runs(r, m, indices, byte_offset) { return }
-        gl_draw_elements_instanced(indices, byte_offset, core.model_instance_count(m))
+        gl_draw_elements_instanced(indices, byte_offset, core.model_instances_shown(m))
     } else {
         gl_draw_elements(indices, byte_offset)
     }
@@ -9252,7 +9312,7 @@ cutout_prepassable(r: *GLRenderer, m: *Model) -> bool {
     // its lit draw, as before the prepass.
     if core.model_has_lit_hooks(m) { return false }
     if m != null && m.visible && m.vao != 0 && m.meadow != null { return (m.meadow as *Meadow).prepass }
-    if m == null || !m.visible || m.vao == 0 || !cut_anywhere(m) { return false }
+    if m == null || !core.model_drawn(m) || m.vao == 0 || !cut_anywhere(m) { return false }
     if m.foreground { return false }
     if !model_in_pass(m, false) { return false }
     if m.skeleton != null || core.model_pose_bank(m) != null || core.shader_valid(&m.shader) { return false }
@@ -9430,7 +9490,7 @@ bind_scene_depth(r: *GLRenderer, slots: *ProgramSlots, cam: *Camera) {
 
 render_model(r: *GLRenderer, m: *Model, view_projection: *Mat4,
              light: *Light, cam: *Camera, transparent_pass: bool) {
-    if m == null || !m.visible { return }
+    if m == null || !core.model_drawn(m) { return }
     if !m.foreground {
         render_model_now(r, m, view_projection, light, cam, transparent_pass)
         return
@@ -9596,14 +9656,14 @@ draw(r: *GLRenderer, m: *Model, slots: *ProgramSlots, count: int, byte_offset: i
     // origin -- unposed, untinted -- so a crowd tier that emptied left a
     // bind-pose ghost standing at (0,0,0) that appeared and vanished as the
     // tier filled and emptied.
-    if m.is_instanced && core.model_instance_count(m) <= 0 { return }
+    if m.is_instanced && core.model_instances_shown(m) <= 0 { return }
     if m.is_instanced && core.model_instance_count(m) > 0 {
         sync_instances(r, m)
         apply_instancing(r, slots, 1)
         apply_points(slots, m)
         apply_instance_color(r, slots, 1)
         if draw_runs(r, m, count, byte_offset) { return }
-        gl_draw_elements_instanced(count, byte_offset, core.model_instance_count(m))
+        gl_draw_elements_instanced(count, byte_offset, core.model_instances_shown(m))
     } else {
         apply_instancing(r, slots, 0)
         gl_draw_elements(count, byte_offset)
@@ -11951,6 +12011,7 @@ renderer_cleanup(r: *GLRenderer) {
     r.batch_count = 0
     r.shadow_batch_count = 0
 
+    free_retired_levels(r)
     count = list.size(r.models)
     i = 0
     while i < count {
