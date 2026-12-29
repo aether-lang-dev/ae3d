@@ -16,5 +16,11 @@
 - An act begun in the air of a jump ends the jump. The character stayed in the
   jump's flight for good: its feet were left to the takes and it could not
   jump again.
-- Not run yet: the figures were worked out from the code and the roll's own
-  frames. `tests/test_warp.ae` holds each case.
+- What the windows went through stops the capsule again in the step they end in,
+  and a copy handed on in the air holds its height from its first step
+  (`physics.character_drive`). It fell 2.7 mm by that step's gravity; now it is
+  0 mm from the figure it copies.
+- The 0.67 m, 0.46 m and 20 cm above were worked out from the code and the
+  roll's own frames. `tests/test_warp.ae` holds each case: at one frame in 4
+  and in 8 the hand and the foot are on their points, and an act out of a jump
+  falls and lands no frame of it.
