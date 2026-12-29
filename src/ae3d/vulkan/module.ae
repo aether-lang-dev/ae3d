@@ -1924,7 +1924,7 @@ pose_skinned(r: *VKRenderer) {
         skin.skeleton_update(sk)
         bones = skin.skeleton_count(sk)
         source = m.vbo
-        if m.ray_vbo != 0 && m.ray_bones > 0 && m.ray_bones <= bones && proxy_allowed(m, figure_mask()) {
+        if m.ray_vbo != 0 && m.ray_bones > 0 && m.ray_bones <= bones && proxy_allowed(m) {
             source = m.ray_vbo
         }
         if vkrays.skin_pose(ray_key(m), vkmesh.vertex_buffer(source), vkmesh.skin_buffer(source), vkmesh.index_buffer(source),
@@ -1956,8 +1956,9 @@ reserve_ray_scene(r: *VKRenderer) {
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
-        if ray_mask(m) != 0 {
-            if m.is_instanced { statics = statics + core.model_instance_count(m) } else { statics = statics + 1 }
+        traced_by = ray_mask(m)
+        if traced_by != 0 {
+            statics = statics + ray_records(m, traced_by)
         } else if stream_pose(m) != 0 {
             streams = streams + core.model_instance_count(m)
         } else if crowd_traced(m) {
@@ -2023,51 +2024,152 @@ ray_model(r: *VKRenderer, m: *Model) {
             geometry.inst_phase_data(m.instances), core.model_instance_count(m)) { r.stream_rays = false }
     }
     mask = ray_mask(m)
-    if mask != 0 {
-        core.model_sync_transform(m)
-        source = m.vbo
-        if m.ray_vbo != 0 && m.ray_bones == 0 && proxy_allowed(m, mask) && vkmesh.blas_address(m.ray_vbo) != 0 {
-            source = m.ray_vbo
+    if mask == 0 { return }
+    core.model_sync_transform(m)
+    if ray_split(m, mask) {
+        ray_held(r, m, m.ray_vbo, mask - vkrays.RAY_MIRROR)
+        ray_held(r, m, 0, vkrays.RAY_MIRROR)
+    } else if mask != vkrays.RAY_MIRROR && ray_proxied(m) {
+        ray_held(r, m, m.ray_vbo, mask)
+    } else {
+        ray_held(r, m, 0, mask)
+    }
+}
+
+// Whether the rays that read nothing of the surface they meet -- the
+// shadows', the occlusion's, the light probes' -- meet the mesh the program
+// gave for them (core.model_set_ray_mesh).
+ray_proxied(m: *Model) -> bool {
+    return m.ray_vbo != 0 && m.ray_bones == 0 && proxy_allowed(m) && vkmesh.blas_address(m.ray_vbo) != 0
+}
+
+// And whether the mirrors' rays, which read its normals and UVs, need the
+// drawn mesh beside it: the model is then in the structure twice, each for
+// its own kind of ray (#1993).
+ray_split(m: *Model, mask: int) -> bool {
+    return (mask & vkrays.RAY_MIRROR) != 0 && mask != vkrays.RAY_MIRROR && ray_proxied(m)
+}
+
+// The records a model's copies, or itself, take in the frame's structure.
+ray_records(m: *Model, mask: int) -> int {
+    n = 1
+    if m.is_instanced { n = core.model_instance_count(m) }
+    if ray_split(m, mask) { return n * 2 }
+    return n
+}
+
+// One mesh of a model as the rays of `mask` meet it.
+struct RaySurface {
+    address: long
+    mask: int
+    record: int
+}
+
+// The mesh under `source`, drawn as `level` (one of its distance levels, null
+// for the model itself): its structure, and its entries in the tables a hit
+// is read from.
+ray_surface(r: *VKRenderer, m: *Model, level: *Model, source: int, mask: int) -> RaySurface {
+    record = 0
+    if vkrays.probes() {
+        record = probe_record(m, vkmesh.vertex_address(source), vkmesh.index_address(source), vkmesh.STRIDE / 4)
+    }
+    // A cut-out surface: not opaque in the structure, and its
+    // triangles in the cut-outs' table at its custom index -- the
+    // probes' record where they are on, else its own (#1421).
+    met = mask
+    mirror = (mask & vkrays.RAY_MIRROR) != 0
+    if (mask & vkrays.RAY_SHADOW) != 0 || mirror {
+        cut = cut_surface(r, m, level)
+        if !vkrays.probes() && (cut >= 0 || mirror) {
+            record = r.ray_cut_index
+            r.ray_cut_index = r.ray_cut_index + 1
         }
-        record = 0
-        if vkrays.probes() {
-            record = probe_record(m, vkmesh.vertex_address(source), vkmesh.index_address(source), vkmesh.STRIDE / 4)
-        }
-        // A cut-out surface: not opaque in the structure, and its
-        // triangles in the cut-outs' table at its custom index -- the
-        // probes' record where they are on, else its own (#1421).
-        mirror = (mask & vkrays.RAY_MIRROR) != 0
-        if (mask & vkrays.RAY_SHADOW) != 0 || mirror {
-            cut = cut_surface(r, m)
-            if !vkrays.probes() && (cut >= 0 || mirror) {
-                record = r.ray_cut_index
-                r.ray_cut_index = r.ray_cut_index + 1
+        if mirror {
+            shape = m
+            if level != null { shape = level }
+            corners = mirror_corners(shape)
+            if corners == null || record < 0 || !vkcuts.corners_fit(corners) {
+                met = met - vkrays.RAY_MIRROR
+            } else {
+                mirror_record(m, level, record, corners)
             }
-            if mirror {
-                corners = mirror_corners(m)
-                if corners == null || record < 0 || !vkcuts.corners_fit(corners) {
-                    mask = mask - vkrays.RAY_MIRROR
-                } else {
-                    mirror_record(m, record, corners)
-                }
-            }
-            if cut >= 0 && record >= 0 {
-                vkcuts.entry(record, cut)
-                mask = mask | vkrays.RAY_CUT
-            }
         }
-        if m.is_instanced && core.model_instance_count(m) > 0 {
-            // Its records kept from the view's last frame while its copies
-            // stand where they were (#1642): their stamp moves when a place
-            // or a size is sent, not a phase or a colour (#1698), and a
-            // change not yet sent writes them.
-            stamp = m.places_stamp as long
-            if m.places_updated { stamp = (0 - 1) as long }
-            vkrays.add_still(vkmesh.blas_address(source), geometry.inst_matrix_data(m.instances), core.model_instance_count(m),
-                             mask, record, m.id as long, stamp)
-        } else if !m.is_instanced {
-            vkrays.add_one(vkmesh.blas_address(source), (&m.model_matrix) as ptr, mask, record)
+        if cut >= 0 && record >= 0 {
+            vkcuts.entry(record, cut)
+            met = met | vkrays.RAY_CUT
         }
+    }
+    return RaySurface { address: vkmesh.blas_address(source), mask: met, record: record }
+}
+
+// The model's records for the rays of `mask`: `proxy`, the mesh given for
+// them, or at 0 the drawn one. An instanced model's copies are each held at
+// the distance level the camera draws them at (#1993), so a shadow falls on
+// the surface that casts it and one hidden past its last distance casts none.
+// A mirror takes them alike: its ray's way over the glass is never shorter
+// than the way straight to the copy, so no copy shows larger there than the
+// picture draws it.
+ray_held(r: *VKRenderer, m: *Model, proxy: int, mask: int) {
+    source = m.vbo
+    if proxy != 0 { source = proxy }
+    own = ray_surface(r, m, null, source, mask)
+    if !m.is_instanced {
+        vkrays.add_one(own.address, (&m.model_matrix) as ptr, own.mask, own.record)
+        return
+    }
+    copies = core.model_instance_count(m)
+    if copies == 0 { return }
+    // The entries of all the levels, taken or not, so that the entries after
+    // them stay where they are as the camera moves.
+    addresses = [own.address, own.address, own.address, own.address]
+    masks = [own.mask, own.mask, own.mask, own.mask]
+    records = [own.record, own.record, own.record, own.record]
+    top = core.model_instance_lod_count(m)
+    level = 1
+    while level <= top && level < addresses.len {
+        // A stand-in is a picture turned to the camera: the rays meet the mesh
+        // that casts its shadow.
+        solid_level = core.instance_lod_caster(m, level)
+        lm = core.instance_lod_model(m, solid_level)
+        if core.instance_lod_model(m, level) == null {
+            masks[level] = 0
+        } else if solid_level < level {
+            addresses[level] = addresses[solid_level]
+            masks[level] = masks[solid_level]
+            records[level] = records[solid_level]
+        } else if proxy == 0 && lm != null && vkmesh.blas_address(lm.vbo) != 0 {
+            at = ray_surface(r, m, lm, lm.vbo, mask)
+            addresses[level] = at.address
+            masks[level] = at.mask
+            records[level] = at.record
+        }
+        level = level + 1
+    }
+    // Its records kept from the view's last frame while its copies
+    // stand where they were (#1642): their stamp moves when a place
+    // or a size is sent, not a phase or a colour (#1698), and a
+    // change not yet sent writes them.
+    stamp = m.places_stamp as long
+    if m.places_updated { stamp = (0 - 1) as long }
+    matrices = geometry.inst_matrix_data(m.instances)
+    chosen = core.instance_lod_levels(m, lod_eye(), g_lod_frame)
+    c = geometry.inst_clusters(m.instances)
+    if chosen == null || c == null {
+        vkrays.add_still(own.address, matrices, copies, own.mask, own.record, m.id as long, stamp)
+        return
+    }
+    // A cluster keeps its place among the records whatever its level, and is
+    // written again only as that changes. Cut again, the clusters hold other
+    // copies.
+    if stamp >= (0 as long) { stamp = stamp * (4294967296 as long) + (c.serial as long) }
+    first = (c.first as int[])[0..c.clusters + 1]
+    levels = (chosen as byte[])[0..c.clusters]
+    k = 0
+    while k < levels.len {
+        lv = levels[k] as int
+        vkrays.add_placed(addresses[lv], matrices, c.order + first[k] * 4, first[k + 1] - first[k], masks[lv], records[lv],
+                          m.id as long, stamp)
+        k = k + 1
     }
 }
 
@@ -2158,11 +2260,16 @@ build_ray_structure(r: *VKRenderer) {
 // triangles' UVs and each its group's cover, made the first time the mesh is
 // seen with these textures; -1 when none of its groups is cut (an
 // alpha-tested material whose colour has a cover: vktexture's cutout
-// textures).
-cut_surface(r: *VKRenderer, m: *Model) -> int {
-    if m.mesh == null { return 0 - 1 }
-    groups = core.model_group_count(m)
-    if groups == 0 && (m.material == null || m.material.cutout <= 0.0) { return 0 - 1 }
+// textures). `level`: one of its distance levels, null for the model itself.
+cut_surface(r: *VKRenderer, m: *Model, level: *Model) -> int {
+    shape = m
+    if level != null { shape = level }
+    if shape.mesh == null { return 0 - 1 }
+    groups = core.model_group_count(shape)
+    if groups == 0 {
+        whole = level_material(m, level, null)
+        if whole == null || whole.cutout <= 0.0 { return 0 - 1 }
+    }
     n = groups
     if n == 0 { n = 1 }
     // The surface's key first, from its groups' cut textures alone: found,
@@ -2175,13 +2282,13 @@ cut_surface(r: *VKRenderer, m: *Model) -> int {
     any = false
     g = 0
     while g < n {
-        handle = cut_texture(r, m, groups, g)
+        handle = cut_texture(r, m, level, groups, g)
         if handle != 0 { any = true }
         key = key * 31 + handle + 1
         g = g + 1
     }
     if !any { return 0 - 1 }
-    at = vkcuts.surface_of(m.mesh, key)
+    at = vkcuts.surface_of(shape.mesh, key)
     if at >= 0 { return at }
     firsts = (calloc(n, 4) as int[])[0..n]
     counts = (calloc(n, 4) as int[])[0..n]
@@ -2190,28 +2297,33 @@ cut_surface(r: *VKRenderer, m: *Model) -> int {
     while g < n {
         if groups == 0 {
             firsts[g] = 0
-            counts[g] = geometry.mesh_index_count(m.mesh)
+            counts[g] = geometry.mesh_index_count(shape.mesh)
         } else {
-            group = core.model_group(m, g)
+            group = core.model_group(shape, g)
             firsts[g] = group.index_start
             counts[g] = group.index_count
         }
-        textures[g] = cut_texture(r, m, groups, g)
+        textures[g] = cut_texture(r, m, level, groups, g)
         g = g + 1
     }
-    at = vkcuts.surface_make(m.mesh, key, n, firsts, counts, textures)
+    at = vkcuts.surface_make(shape.mesh, key, n, firsts, counts, textures)
     free(firsts as ptr)
     free(counts as ptr)
     free(textures as ptr)
     return at
 }
 
-// The cut texture of a model's group `g` (its material, `groups` 0): the
-// texture handle of an alpha-tested material whose colour has a cover, 0
-// for one not cut.
-cut_texture(r: *VKRenderer, m: *Model, groups: int, g: int) -> int {
-    material = m.material
-    if groups > 0 { material = level_material(m, null, core.model_group(m, g)) }
+// The cut texture of group `g` of a model or of its distance level `level`
+// (its material, `groups` 0): the texture handle of an alpha-tested material
+// whose colour has a cover, 0 for one not cut.
+cut_texture(r: *VKRenderer, m: *Model, level: *Model, groups: int, g: int) -> int {
+    group = null as *MaterialGroup
+    if groups > 0 {
+        shape = m
+        if level != null { shape = level }
+        group = core.model_group(shape, g)
+    }
+    material = level_material(m, level, group)
     if material == null || material.cutout <= 0.0 { return 0 }
     handle = texture_for(r, material)
     if handle != 0 && vktexture.cover_of(handle) != null { return handle }
@@ -2253,29 +2365,31 @@ mirror_corners(m: *Model) -> ptr {
     return made
 }
 
-// What a mirror's ray shades a hit on `m` with: a material a group (#1726),
-// its colour its texture's mean. Past the groups a triangle can name
-// (vkcuts.GROUPS_MOST), the last is the mean of the rest by their share of
-// the indices.
-mirror_record(m: *Model, record: int, corners: @keep ptr) {
+// What a mirror's ray shades a hit on `m`, or on its distance level `level`,
+// with: a material a group (#1726), its colour its texture's mean. Past the
+// groups a triangle can name (vkcuts.GROUPS_MOST), the last is the mean of the
+// rest by their share of the indices.
+mirror_record(m: *Model, level: *Model, record: int, corners: @keep ptr) {
     vkcuts.bounce_begin(record, corners)
-    groups = core.model_group_count(m)
+    shape = m
+    if level != null { shape = level }
+    groups = core.model_group_count(shape)
     if groups == 0 {
-        mirror_material(m.material)
+        mirror_material(level_material(m, level, null))
         return
     }
     named = groups
     if groups > vkcuts.GROUPS_MOST { named = vkcuts.GROUPS_MOST - 1 }
     g = 0
     while g < named {
-        mirror_material(level_material(m, null, core.model_group(m, g)))
+        mirror_material(level_material(m, level, core.model_group(shape, g)))
         g = g + 1
     }
     if named == groups { return }
     sums = ProbeSums { r: 0.0, g: 0.0, b: 0.0, glow_r: 0.0, glow_g: 0.0, glow_b: 0.0, weight: 0.0 }
     while g < groups {
-        group = core.model_group(m, g)
-        mat = level_material(m, null, group)
+        group = core.model_group(shape, g)
+        mat = level_material(m, level, group)
         w = group.index_count as float
         probe_surface(&sums, mat, w)
         if mat != null && mat.exposure <= 10.0 {
@@ -2295,8 +2409,10 @@ mirror_record(m: *Model, record: int, corners: @keep ptr) {
 mirror_material(material: *Material) {
     if material != null && material.exposure <= 10.0 {
         tint = vktexture.mean_of(material.texture_id)
-        // Its reflectance head on, grey: the record has one float for it.
-        head_on = 0.04 * (material.specular.x + material.specular.y + material.specular.z) / 3.0
+        // Its reflectance head on (head_on_of in ae3d.shaders.lit), grey: the
+        // record has one float for it.
+        head_on = core.clampf(0.16 * material.reflectivity * material.reflectivity, 0.04, 1.0) *
+                  (material.specular.x + material.specular.y + material.specular.z) / 3.0
         vkcuts.bounce_material(material.diffuse.x * tint.x, material.diffuse.y * tint.y, material.diffuse.z * tint.z,
             material.metallic, material.emissive.x, material.emissive.y, material.emissive.z,
             vkcuts.gloss_word(material.roughness, head_on, material.grazing_loss))
@@ -2875,12 +2991,12 @@ reaches_tile(r: *VKRenderer, mode: int, a: int, b: int, centre: Vec3, radius: fl
     return lampshadows.casts_onto(r.lamp_shadows as *LampShadows, a, b, centre, radius)
 }
 
-// A caster's sphere as a tile tests it: a crowd posed on the CPU stands
-// where its instances do, and its bounds are one figure's.
+// A caster's sphere as a tile tests it: a crowd posed on the CPU whose poses
+// are not known stands where its instances do, a figure's height to spare.
 caster_sphere(m: *Model) -> Vec4 {
     if m.device_crowd != null { return device_crowd_sphere(m) }
     if device_grass(m) { return (m.meadow as *Meadow).bounds }
-    if m.pose_bank != null && m.device_crowd == null && m.is_instanced && core.model_instance_count(m) > 0 {
+    if m.pose_bank != null && m.is_instanced && core.model_instance_count(m) > 0 && core.model_posed_sphere(m).w < 0.0 {
         geometry.inst_compute_bounds(m.instances)
         return Vec4 { x: geometry.inst_bound_x(m.instances),
                       y: geometry.inst_bound_y(m.instances),
@@ -4308,8 +4424,9 @@ renderer_add_model(r: *VKRenderer, m: *Model) {
     mesh_taken(m)
 
     if m.is_instanced && core.model_instance_count(m) > 0 {
-        // Sent in its own order; clustered once it has stood still a frame.
-        core.refresh_instance_clusters(m)
+        // Sent in its own order; clustered once it has stood still a frame. A
+        // posed crowd is from the first.
+        if core.posed_cluster(m) == 0 { core.refresh_instance_clusters(m) }
         before = vkmesh.instance_bytes()
         m.instance_vbo = vkmesh.upload_instances(m.instances)
         core.instance_dirty_clear(m)
@@ -5758,7 +5875,7 @@ refresh_instances(r: *VKRenderer, m: *Model) {
     // one the first time it has instances to send.
     if m.instance_vbo == 0 {
         if core.model_instance_count(m) == 0 { return }
-        core.refresh_instance_clusters(m)
+        if core.posed_cluster(m) == 0 { core.refresh_instance_clusters(m) }
         before = vkmesh.instance_bytes()
         m.instance_vbo = vkmesh.upload_instances(m.instances)
         core.instance_dirty_clear(m)
@@ -5777,7 +5894,7 @@ refresh_instances(r: *VKRenderer, m: *Model) {
     if !m.instances_updated && !m.instance_colors_updated && !m.instance_phases_updated {
         // Still since the frame before: its copies cut into clusters and
         // sent once in their order, for the passes that cull them (#19).
-        if r.frames - m.instances_changed >= 2 && geometry.inst_clusters(m.instances) == null && core.instances_cluster(m) {
+        if r.frames - m.instances_changed >= 2 && geometry.inst_clusters(m.instances) == null && (core.instances_cluster(m) || core.posed_cluster(m) != 0) {
             before = vkmesh.instance_bytes()
             vkmesh.update_instances(m.instance_vbo, m.instances, vkframe.frame_slot())
             core.instance_upload_add((vkmesh.instance_bytes() - before) as int)
@@ -5788,15 +5905,19 @@ refresh_instances(r: *VKRenderer, m: *Model) {
     // A few copies changed (docs/instance-uploads.md): those ranges sent,
     // in the order the stream is in -- its clusters kept when none of the
     // changed copies moved -- not the whole stream.
+    // A posed crowd's clusters go with its copies (core.posed_cluster).
+    posed = core.posed_cluster(m)
     clustered = geometry.inst_clusters(m.instances) != null
-    if core.ranged_instance_uploads() && !core.instance_dirty_whole(m) && (!clustered || !core.instance_dirty_moved(m)) {
+    same = !clustered || !core.instance_dirty_moved(m)
+    if posed != 0 { same = posed == geometry.FOLLOWED }
+    if core.ranged_instance_uploads() && !core.instance_dirty_whole(m) && same {
         if vkmesh.update_instance_ranges(m.instance_vbo, m.instances, m.instance_ranges, core.instance_dirty_count(m)) {
             refreshed(r, m, before)
             return
         }
     }
-    // Moving streams upload in their original order.
-    core.refresh_instance_clusters(m)
+    // Other moving streams upload in their original order.
+    if posed == 0 { core.refresh_instance_clusters(m) }
     if vkmesh.update_instances(m.instance_vbo, m.instances, vkframe.frame_slot()) {
         refreshed(r, m, before)
     }
@@ -7916,6 +8037,11 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
         film = 0
         if ssr_on { film = 1 }
         vkdesc.set_int(vkscene.OFF_FILMOUT, film)
+        // A light's highlight is where the eye is: a probe's face would lay
+        // the sun's over a wet road on all its box (#2070).
+        wide_lights = 0
+        if r.probing { wide_lights = 1 }
+        vkdesc.set_int(vkscene.OFF_WIDELIGHTS, wide_lights)
         // What a water surface needs to read the depth under it back into
         // a position: whether there is one, and the frame's size in pixels.
         has_depth = 0
@@ -8940,11 +9066,25 @@ lod_handle(m: *Model, level: int) -> int {
     return lm.vbo
 }
 
-// Mirrors use the drawn mesh's normals and cutouts its UVs. Probe hits
-// use the chosen source's positions and indices with the model material.
-proxy_allowed(m: *Model, mask: int) -> bool {
-    if (mask & vkrays.RAY_MIRROR) != 0 || m.morph != null || core.model_group_count(m) != 0 { return false }
-    return m.material == null || (m.material.cutout <= 0.0 && m.material.alpha >= 1.0)
+// Whether a mesh given for the rays may stand for the drawn one: not where a
+// cutout's UVs are read of it. The mirrors read normals and never take it
+// (ray_split); probe hits use its positions and indices with the mean of the
+// model's materials.
+proxy_allowed(m: *Model) -> bool {
+    if m.morph != null { return false }
+    groups = core.model_group_count(m)
+    if groups == 0 { return whole_surface(m.material) }
+    g = 0
+    while g < groups {
+        if !whole_surface(level_material(m, null, core.model_group(m, g))) { return false }
+        g = g + 1
+    }
+    return true
+}
+
+// A material with no holes and nothing seen through it.
+whole_surface(material: *Material) -> bool {
+    return material == null || (material.cutout <= 0.0 && material.alpha >= 1.0)
 }
 
 // Validate once per upload. A malformed proxy must fall back to the

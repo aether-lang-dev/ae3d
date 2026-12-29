@@ -230,7 +230,7 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather test_shelter_drawn test_splashes
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_host_framebuffer test_glpass test_vkpass test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -612,6 +612,45 @@ crash_env() {   # crash_env <binary>
     esac
 }
 
+have_valgrind() {
+    command -v valgrind >/dev/null 2>&1 || sudo -n apt-get install -y -q valgrind >/dev/null 2>&1 || true
+    command -v valgrind >/dev/null 2>&1
+}
+
+# The part of a passing suite read for memory it does not own, on Linux: a
+# start, a walk and a stop on a kerb (#1925), and a figure's state laid into a
+# second engine (#2022). A read past a block's end or into a freed one passes
+# unseen until the memory happens to hold something else: #2022's was found
+# only once it had damaged the heap, and #1925's run differs one time in 15.
+memory_env() {   # memory_env <suite>
+    case "$1" in
+        test_feet_edges) echo AE3D_EDGES_ONLY=30 ;;
+        test_knockdowns) echo AE3D_KNOCK_BATCH=3 ;;
+    esac
+}
+
+# That part run under valgrind: 0 where it touched nothing it does not own,
+# was not asked, or could not be read (said). What it touched is printed. Only
+# that: which bits are undefined is not read, the drivers' own are.
+memory_sound() {   # memory_sound <suite>
+    [ "$TIER" = suites ] && [ "$(uname)" = Linux ] || return 0
+    memory_part="$(memory_env "$1")"
+    [ -n "$memory_part" ] || return 0
+    if ! have_valgrind; then
+        echo "        | $1, $memory_part: no valgrind here, its memory not read"
+        return 0
+    fi
+    memory_started=$SECONDS
+    memory_says="$(bounded "$RUN_LIMIT" env "$memory_part" valgrind -q --undef-value-errors=no --num-callers=20 --error-exitcode=99 ./build/"$1" 2>&1)"
+    memory_status=$?
+    echo "        | $1, $memory_part, under valgrind: status $memory_status, $((SECONDS - memory_started)) s"
+    # 126 and 127: it never ran. A check of the suite's own that fails here,
+    # slowed 30 times, or a run past its limit, is said above and no more.
+    case "$memory_status" in 99|126|127) ;; *) return 0 ;; esac
+    printf '%s\n' "$memory_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -60
+    return 1
+}
+
 # An abort inside an allocation is a heap damaged before it, by something else.
 # Run again under valgrind, the write that damaged it is named with its stack,
 # and the block it hit with the stacks that made and freed it; without valgrind,
@@ -620,8 +659,7 @@ crash_env() {   # crash_env <binary>
 trace_heap() {   # trace_heap <status> <binary>
     [ "$1" -eq 134 ] && [ "$(uname)" = Linux ] || return 0
     heap_part="$(crash_env "$2")"
-    command -v valgrind >/dev/null 2>&1 || sudo -n apt-get install -y -q valgrind >/dev/null 2>&1 || true
-    if command -v valgrind >/dev/null 2>&1; then
+    if have_valgrind; then
         heap_says="$(env ${heap_part:+"$heap_part"} timeout "$RUN_LIMIT" valgrind -q --undef-value-errors=no --num-callers=20 "$2" 2>&1)"
         echo "        --- run again under valgrind${heap_part:+, $heap_part}: status $? ---"
         printf '%s\n' "$heap_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -90
@@ -1125,7 +1163,7 @@ run_suite() {   # run_suite <name> <backends>
            [[ "$output" != *"could not write the trail"* ]]; then
             mv "$trail.part" "$trail" || echo "        trail unavailable for $1, will regenerate"
         fi
-        pass "$1"
+        if memory_sound "$1"; then pass "$1"; else fail "$1 (touches memory it does not own)"; fi
     elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
         # A suite that cannot run where it finds itself, for want of a display,
         # a GPU or a driver, is not a suite that failed.
@@ -1276,7 +1314,7 @@ if [ -z "${AE3D_SKIP_LEAKS:-}" ] && command -v leaks >/dev/null 2>&1 && in_tier 
     LEAK_BACKENDS=both
     [ "$CI_GL" = report ] && LEAK_BACKENDS=vulkan
     leak_dir="$(mktemp -d)" || exit 1
-    export leak_dir RUN_LIMIT LEAK_BACKENDS
+    export leak_dir RUN_LIMIT LEAK_BACKENDS FRAMES
     export -f bounded
 fi
 # The suites' own C unoptimised: the one file a change to the engine makes
@@ -1302,7 +1340,12 @@ run_built_suite() {
         skip "$name" "no display"
         return
     fi
-    start_early_leak "$name"
+    if wait_for_quiet "$suite"; then return; fi
+    if one_run "$suite"; then
+        scan_once "$name"
+        return
+    fi
+    [ -n "$quiet" ] || start_early_leak "$name"
     if [ "$CI_GL" = report ] && touches_gl "$suite"; then
         run_suite "$name" vulkan
         reporting=1
@@ -2022,11 +2065,20 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     # Start the longest observed suites first. Otherwise a long suite
     # late in the alphabet can leave the other workers idle for minutes.
     # Keep the execution set and the reporting order independent of time.
+    # One whose only run is this one has no time yet: the few marked
+    # `// ci: optimised` are the long ones, a minute as good a guess as any.
+    for name in $owed_verdicts; do
+        if grep -qE '^// ci: ((engine|consumer)-)?optimised' "tests/$name.ae"; then
+            suite_times="${suite_times:-}"$'\n'"60 $name"
+        fi
+    done
     if ordered="$(printf '%s\n' "${suite_times:-}" | bash scripts/order_leaks.sh $leak_targets)" &&
        [ -n "$ordered" ]; then
         leak_targets="$ordered"
     fi
     run_leak_pool $leak_targets
+    judge_owed_runs
+    run_clocked_suites
     . scripts/read_leak_report.sh
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue

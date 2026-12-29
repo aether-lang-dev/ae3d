@@ -30,9 +30,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   gives over the solid angle it fills, the sun's darkened toward its limb,
   at most 512 a channel, so with bloom on it glares (#1395). Drawn as shown
   colour it was clamped to the frame's white, a flat coin 2.8 to 4.3
-  degrees across. A light's back fill, the light it lends the side turned from it,
-  is never shadowed: under the sun's map, cast up through the ground, it
-  had been a night's whole light, and a shadow took a third of it.
+  degrees across. A light gives the side turned from it nothing (#2044): what
+  is lit there is lit by the sky, an environment map or the light probes, and
+  is black where a scene has turned them all off (`core.GI_OFF`).
 - **Ground that holds up to the horizon (#737).** Scene textures filter
   across up to 16 texels at a slant (`engine.set_anisotropy`, both
   backends), so ground ahead of a walker stays sharp where one mip blurred
@@ -80,15 +80,21 @@ The feature list in full, with the reasoning behind each. The [README](../README
   snaps at the loop. A bank's texture is made once, by whichever model over
   it draws first, and every model over that bank draws with it (#1396), so a
   crowd of many figures over shared banks needs one set of images a bank.
-  Made per model, 24 models over one bank were 24 sets, and past the crowd
-  shader's 16 sets in a frame the rest were not drawn
-  (`tests/test_pose_bank_sets.ae`).
+  People who each have a skeleton and takes of their own need a bank each,
+  and there may be any number of them: the sets, and the blocks the draws'
+  values go in, grow with what a frame draws (#2064). They were 16 and 1024
+  a frame, and what came after was not drawn: 24 people over 24 banks were
+  16 (`tests/test_pose_bank_sets.ae`).
 - **A data-oriented ECS** (`ae3d.ecs`): entities as integer handles, components
   in dense columns a system walks in one pass, a crowd rendering straight from
   the position column's buffer. The crowd step, separation grid and
   distance bucketing are `ae3d.horde`, over those columns and the job pool.
-- **Physically based shading**: metallic/roughness materials; the key light
-  and any directional light reach every pixel, and every point and spot
+- **Physically based shading**: metallic/roughness materials as glTF 2.0
+  defines them (its appendix B: a metal reflects its base colour, a light's
+  highlight and the surroundings' reflection are one microfacet term, held to
+  give back the same light by `tests/test_direct_light`); what is no metal
+  reflects 0.04 of the light head on, or by `core.model_set_reflectivity` up
+  to a gem's 0.16; the key light and any directional light reach every pixel, and every point and spot
   light the scene registers, however many, lights what it reaches through
   clustered shading (`ae3d.lightgrid`, [Lamps](#lamps)); a spot light
   (`core.light_spot`) is a point light confined to a cone about its
@@ -136,7 +142,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   every one, 1.3 of the city's 4.3 ms of reflection. The base
   reflectance is water's 0.02: the frame is light, so a lamp is the thousand
   times its tarmac it is, and two percent of it is the streak every wet
-  street has. Which pixels are the road is read from the depth with a
+  street has. What the march finds stands in place of the sky the road
+  reflects there, it is not added to it (#2057): each opaque pixel leaves in
+  the frame's alpha how much of its light is that reflection
+  (`ae3d.shaders.film`), and the pass takes it out as far as the ray hit. A
+  dark wall then darkens the wet road under it, as it does in the rain. Which pixels are the road is read from the depth with a
   tolerance of what one pixel spans there, since a multisampled frame's
   depth is a sample's and not the pixel centre's. The march asks the same of
   what it meets: a ray leaves the plane upward, so the plane is never in its
@@ -272,10 +282,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   ([Streaks](#streaks-points-drawn-as-the-lines-they-cross-1905)), so rain
   comes at a camera that drives. Each kind sets the fog it
   brings, the cloud cover, the sky's overcast (`engine.set_sky_overcast`:
-  the sky pulled toward a flat grey or ochre at its own brightness, which
-  the clouds' ambient follows) and dims the sun; a storm adds lightning, the
-  key light thrown up for three frames every few seconds at the storm's own
-  beat. What the weather takes it gives back when set clear: the scene's
+  that much of the sky a covered one, grey or ochre, three times as bright
+  overhead as at the horizon as the CIE's overcast sky is, which the clouds'
+  ambient, the light on the ground, the fog and the reflections follow) and
+  dims the sun; a storm adds lightning, the key light thrown up for three
+  frames every few seconds at the storm's own beat. What the weather takes it gives back when set clear: the scene's
   own fog, clouds and overcast as they stood when the weather came
   (`engine.clouds`, `engine.sky_overcast` and their colour and drift are
   what the engine last set), and the key light's intensity, re-taken by
@@ -1125,7 +1136,12 @@ hall's around it. The sky in its faces is drawn without the sun's disc, as
 the sky's own capture is: the key light is the sun, and its highlight is the
 lit pass's own. Drawn into a face, a sun of a few texels at up to 512 times
 the frame's white was spread over the box by the probe's filtered levels, and
-a car carried with its probe read white (#1539).
+a car carried with its probe read white (#1539). For the same reason a light's
+highlight in a face is a fully rough surface's (#2070): where a wet road or a
+polished floor flashes depends on where the eye is, and a flash taken at the
+probe's point would be laid on everything in the box. The light is kept and
+spread, as Unreal draws its reflection captures; what the window shows of the
+road is not changed. A shader of your own reads it as `eye.wide_lights`.
 
 A probe that moves with what it is about, the car a race follows, is
 refreshed: `engine.reflection_probe_set_refresh(e, id, faces)` draws
@@ -2193,8 +2209,9 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves beads and a wet line, takes in what it meets and washes the dirt under
-it. The wind is the camera's own speed against the world's; `set_air` states
+takes in what it meets and washes the dirt under it. The wet line behind it
+draws together into a thread that parts into beads, so at speed the glass is
+dotted along the wind. The wind is the camera's own speed against the world's; `set_air` states
 another, and `set_gusts` how far it strays, which is what sets off the drops
 that hang on the edge of letting go.
 
@@ -2408,7 +2425,8 @@ as it is, so a rain that gathers sends nothing either; it is a point stream's
 alone, and copies of a mesh are all drawn. The bounds are the
 box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
 shader's own sum on the processor, for a program that asks; `model_clear_drift`
-leaves the points where the stream says.
+leaves the points where the stream says. The weather's rain, a hundred thousand
+drops, went from 3.4 ms of the processor a frame to 0.002.
 
 A mirror's camera, a drone's or the other half of a split screen may look where
 the window's box does not reach. `model_set_drift_ride(m, true, ahead)` puts the
@@ -2930,13 +2948,17 @@ back would not. A block across an edge of a pole fades by what is behind the
 pole; where a puff touches the pole itself, up to a block of the pole beside
 its outline fades by that too. `core.model_set_shade_size(m, 1)`
 shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
-blocks off.
+blocks off. 228 puffs over one another at 1920 by 1080 on an RTX 4070 Ti went
+from 17.8 ms, wet and with every ray on, to 3.7, and shaded a pixel at a time
+they take 11.5; the two pictures are 2 of 255 apart at the most. The path costs
+an opaque pixel 2 to 6 percent of its pass too (#2060).
 
 A CPU emitter moves its particles in the fixed step and writes them to its
 model once a frame, after the last of them (#1962), so a frame that holds three
 steps writes once, a burst thrown in a step among them. The particles are where
 a write after every step leaves them, to the bit. An emitter with none alive
-writes nothing. `particles.writes(em)` counts it.
+writes nothing. `particles.writes(em)` counts it. A storm's emitters went from
+2.9 to 3.2 ms of the processor a frame to 1.2.
 
 A mesh instance has an opacity of its own too (#1390):
 `core.model_set_instance_alpha(m, i, a)`, or `model_set_instance_extras`'
@@ -3614,6 +3636,13 @@ sky nothing is cast, and the key light's shadow maps are not drawn. A light that
 shines from under the clouds sets `under_clouds` on itself and keeps all of its
 light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
 
+A closed sky is about three times as bright overhead as at the horizon (the
+CIE's overcast sky), so the ground gets its light from above and a wet road
+mirrors a low, even brightness. Above, the same frame with a sky brightest at
+its horizon:
+
+![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
+
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
 
@@ -3965,9 +3994,12 @@ What it leaves alone:
 - A stream that changes is drawn whole, in its own order, until it is
   still again. Clustering it again is one pass over its copies, 55 µs for
   2,401.
-- Some streams are never clustered: crowds, points, what blends (its
-  copies' order is the order they blend in), and streams of fewer than 32
-  copies, where the extra draws would cost more than they save.
+- Some streams are never clustered: points, what blends (its
+  copies' order is the order they blend in), copies posed by one skeleton,
+  and streams of fewer than 32 copies, where the extra draws would cost more
+  than they save.
+- A crowd posed from a pose bank is clustered as it moves, on Vulkan
+  ([crowds.md](crowds.md#drawn-by-its-clusters)). OpenGL draws it whole.
 - The pick pass draws a stream whole: it reads which copy is under a pixel,
   and the copy's place is turned back into the copy. On OpenGL 4.1, which
   has no first instance to draw from, each run points the copies'
@@ -4118,7 +4150,12 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   model's. Its materials are drawn in the opaque pass: a cutout is kept, a
   blend is not. Its own transform plays no part: it is drawn through the
   copies' matrices.
-- Levels need a clustered stream: still, opaque, not a crowd or points. A
+- Levels need a clustered stream: opaque and still, or a crowd posed from a
+  pose bank, standing or walking (Vulkan; OpenGL draws such a crowd at full
+  detail). A level those copies could never be drawn at is refused: the call
+  returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
+  So go levels for points, for a crowd sorted on the device, for copies posed
+  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
   model with levels is clustered from one copy on, in four cells at the least,
   where one without is left whole under 32 copies. A stream that is moving is
   drawn whole at full detail until it is still again.
@@ -4303,9 +4340,30 @@ refits each frame the figure is selected. It consumes one slot in the
 existing skinned figure budget. Models outside the budget still cast
 into the shadow maps.
 
-Use an opaque, single-material mesh. Material groups, cutouts, morphs,
-an incompatible skin or a static mesh visible in ray reflections keep
-the original geometry. The full mesh stays resident for these cases.
+Use an opaque model. One with a cutout or a transparent material, morphs or
+an incompatible skin keeps the original geometry. The full mesh stays
+resident for these cases. A model of several materials gives the probes
+their mean, as it does without a proxy. With ray reflections on a static model is in the
+structure twice, its proxy for the rays above and its own mesh for the
+mirrors, which read its normals and UVs (#1993).
+
+An instanced model's copies need no proxy for their distance. Each is met
+at the level the camera draws it at (`core.model_add_instance_lod`), by
+every kind of ray, and one hidden past its last distance is not met. So a
+shadow agrees with the surface it falls on. A mirror loses nothing by it:
+the way from the eye over the glass to a copy is at least as long as the way
+straight to it, so no copy shows larger in a flat or bulging mirror than the
+picture draws it. A stand-in (`core.model_add_instance_stand_in`), a picture
+turned to the camera, is met as the mesh that casts its shadow.
+
+![Balls of 6,000 triangles in distance levels of 120 and 30 over a smooth floor, drawn as far as 60 m: on the left the rays met all of them at full detail, on the right as they are drawn](images/ray-levels.jpg)
+
+Over 9,600 standing copies of 20,000 triangles with two levels, at 1920x1080
+on an RTX 4070 Ti, the shadow, occlusion and mirror rays take 0.14 ms where
+they took 0.16 at full detail, and 0.09 with a proxy of 120 triangles, whose
+second set of records adds 0.02 ms to the structure. The camera going by at
+20 m/s has 40 records of 9,601 written a frame.
+
 A custom proxy costs extra GPU memory. The original mesh's vertex
 readback is unavailable while the ray pass poses only its proxy.
 

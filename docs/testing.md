@@ -73,6 +73,16 @@ worker. Each rerun follows its executable. The workload test compares
 the combined assignments with an unsharded run and checks that each
 worker builds everything on its validation list.
 
+## Memory a suite does not own
+
+On Linux, two suites that pass are read again in part under valgrind: a
+start, a walk and a stop on a kerb (`test_feet_edges`, `AE3D_EDGES_ONLY=30`)
+and a figure's state laid into a second engine (`test_knockdowns`,
+`AE3D_KNOCK_BATCH=3`). A read or write outside a block, or in one already
+freed, fails the suite and is printed with its stack. The log gives each
+one's seconds. `memory_env` in `ci.sh` names the parts; add one where a
+system hands pointers over by hand. Without valgrind it says so and passes.
+
 ## Build and benchmark costs
 
 The CI build report groups source builds by the reason they skipped the
@@ -465,7 +475,14 @@ their standalone builds.
 
 On macOS `ci.sh` runs the headless programs under `leaks --atExit` and
 fails on a lost allocation whose stack is the engine's; a system retain
-cycle from a GPU context is reported apart (`AE3D_SKIP_LEAKS=1` skips it). The three runners (Linux with GTK 4
+cycle from a GPU context is reported apart (`AE3D_SKIP_LEAKS=1` skips it).
+On the hosted Macs that is a suite's only run: it passes on its own line,
+"all checks passed", with a whole heap report after it, and one without
+either is run again by itself and judged by that. Suites that draw through
+OpenGL keep a run of their own. So do those that read a clock, which wait for
+it until the builds and the scans are over and nothing else runs (`one_run`
+and `run_clocked_suites` in `scripts/leak_workers.sh`; `AE3D_CI_ONE_RUN=0`
+for two runs of each, the clocked ones in their turn). The three runners (Linux with GTK 4
 and a software Vulkan, macOS with MoltenVK, Windows under MSYS2 UCRT64)
 build every C file alone with warnings as errors, because every
 Windows-only assumption in the tree survived exactly as long as there was
