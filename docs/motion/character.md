@@ -80,6 +80,14 @@ What it adds over the layers:
     | 3 m | 60 degrees | 3.58 / 3.58 s | 2.95 / 3.82 s |
 
     What is left: the last stride lands on whichever foot it comes to. One that lands on the outside of the curve squares up standing, up to a second longer (the 3 m run to the right), and a 4 m run turned 90 degrees to the left brings a foot 35 mm past the hips' middle.
+  - **Planned arrivals** (#1534). A run onto a slot turned 20 to 90 degrees from it is one move, planned before its first step (`mover.arrive`). The figure sets off toward where its curve begins, not toward the slot; it curves on the run no tighter than a curving stop does (4 m/s^2 sideways, a 1 m radius), brakes as it turns, and stands on the point facing the slot's way at one of its gait's footfalls. Its body rides on the way it goes all through, so its feet step round the curve. Where no plan fits it goes as above: under about 3 m, where it would not be up to its pace before the curve, and past a quarter turn, where it would run by the slot and come back. Worked out from the figure's start law, its 3 m/s and braking at 3 m/s^2, over six phases of the stride (not measured yet; `test_use` holds the runs to the curve's extra and one footfall):
+
+    | Run | Straight | 53 degrees | 75 degrees | 90 degrees | Straight, then turned on the spot at 90 degrees a second, 90 degrees |
+    |---|---|---|---|---|---|
+    | 6 m | 2.69 s | 2.73 to 3.00 s | 2.83 to 3.10 s | 2.95 to 3.23 s | 3.69 s |
+    | 12 m | 4.69 s | | 4.82 to 5.08 s | 4.93 to 5.18 s | 5.69 s |
+
+    A person flat out covers 6 m in about 2.07 s: a start fitted to Standing and Maulder 2017's splits and a stop at `mover.HURRY_BRAKE`. The rest of the gap is the run's 3 m/s. The curve swings up to 1.2 m wide of the straight line (6 m, a quarter turn), and a use steers round nothing, on the curve or straight. A figure that changes its mind leaves the plan at the next step: `mover.arrive` is asked on every step or it ends.
   - **Dashes** (#1557). A figure sent running onto a slot (`use(c, u, slot, true)`) stops in a hurry: at the first footfall it can rest at braking no harder than `mover.HURRY_BRAKE`, 5.7 m/s^2, the least of soccer players' peak decelerations in match play (Harper et al. 2022, Sports Med 52), instead of at its gait's own stop, which for a walk is its second footfall on (`mover.stop_lands`' `hurry`). A side-step onto a slot is stopped the same way, and its velocity's spring is a side step's (`mover.side_steps`, the shuffle's 0.12 s half-life): on the walk's spring its acceleration was its pace's, and a side run at 1.45 m/s took a second to reach it. Paddock's rear jack man, sent onto his jack's handle from beside the car's path:
 
     | Slot | Before | After | A person's start and stop |
