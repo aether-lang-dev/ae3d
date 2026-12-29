@@ -48,8 +48,9 @@ The ground is the figure's floor unless a physics world is given (`meter_ground_
 
 A take played as it is, with no feet laid on the floor by ikrig, may have its soles centimetres under it. Read by height, the start and the end of its swings count as standing: a clean walk read 166 mm of skating in `anim_viewer`. Tell the meter which feet stand each frame, from the take's own contacts, and it reads those stances and no others (#1022):
 
+<!-- example: examples/docs/clips.ae#contacts -->
 ```aether
-metrics.meter_contacts(m, clips.planted(take, 0, at, false), clips.planted(take, 1, at, false))
+metrics.meter_contacts(m, clips.planted(walk, 0, at, false), clips.planted(walk, 1, at, false))
 metrics.meter_take(m, step)
 ```
 
