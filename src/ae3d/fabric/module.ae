@@ -1,0 +1,805 @@
+// ae3d.fabric -- cloth: flags, banners, awnings, covers, coats (#1740),
+// aephysics' cloth made from a model and drawn by it.
+//
+//     cut = fabric.sheet(1.5, 0.9, 0.05, 0.0)                           // or any *Model, where it hangs at rest
+//     d = fabric.def()
+//     flag = fabric.new(physics.of(e), cut, &d)
+//     fabric.hold_edge(flag, core.vec3(0.0 - 1.0, 0.0, 0.0), 0.02, null)   // its edge by the pole, held where it is
+//     fabric.hold_near(cape, neck, 0.05, physics.ragdoll_bone(r, chest))  // or to an object, carried by it
+//
+// Its mesh's triangles are the cloth's: a flag 1.5 m long wants cells of 5 to
+// 10 cm. Vertices in one place (the two sides of a seam in the texture, a face
+// modelled front and back) are one point of the cloth, each drawn with its own
+// texture coordinates and on its own side.
+//
+// It is stepped with the physics world: it lies on every shape there, pushes
+// the bodies that move, and is blown by the engine's wind (engine.set_wind), by
+// the gust that passes where it hangs, as the trees are. Asleep it costs next to
+// nothing; a wind that gusts, or changes, wakes it, and in a steady one it sleeps if
+// it hangs still.
+//
+// Drawn. The model given is hidden and one of its mesh, the cloth's own, drawn
+// in its place, between the last two steps as bodies are, its normals from the
+// cloth's shape. The shadows and the traced scene have the same vertices.
+
+import std.heap
+import std.list
+import std.os
+import ae3d.behaviour
+import ae3d.core
+import ae3d.engine
+import ae3d.geometry
+import ae3d.physics
+import aephysics.basics
+import aephysics.cloth
+import aephysics.dynamics
+
+exports (
+    FabricDef, Fabric, def, sheet, new, dispose, of_model,
+    hold, hold_near, hold_edge, hold_by, let_go, let_go_all, set_strength, held_count,
+    set_air, points, point_of, place, awake, wake, solid, drawn, step_ns
+)
+
+extern malloc(size: long) -> ptr
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern ceil(x: float) -> float
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+
+// What a cloth is made of, and what it meets (aephysics.cloth's ClothDef).
+struct FabricDef {
+    density: float          // kg/m2: 0.12 a flag's polyester, 0.2 a light cloth, 0.4 denim
+    stretch: float          // N/m, Young's modulus times the thickness
+    bending: float          // N m, how stiffly it folds
+    internal: float         // s, what takes out the ringing of its threads
+    damping: float          // 1/s, of all its motion
+    drag: float             // the air's force along the flow
+    lift: float             // and across it
+    thickness: float        // m, how far off a shape it stays
+    friction: float
+    apart: float            // m, how far apart its own layers stay; 0, it passes through itself
+    meets: bool             // it meets the other fabrics that do
+    sleep: float            // m/s, slower than this for half a second it falls asleep
+    rate: float             // sub-steps a second of its solve
+    wind: float             // the share of the engine's wind it feels: 0 indoors
+}
+
+def() -> FabricDef {
+    return FabricDef {
+        density: 0.2, stretch: 5000.0, bending: 0.0001, internal: 0.004, damping: 0.0, drag: 1.0, lift: 0.4,
+        thickness: 0.01, friction: 0.5, apart: 0.0, meets: false, sleep: 0.05, rate: 240.0, wind: 1.0
+    }
+}
+
+struct Fabric {
+    physics: ptr            // *Physics, null once it has gone
+    engine: ptr
+    behaviour: ptr
+    def: FabricDef
+    solid: ptr              // *Cloth
+    source: ptr             // *Model it was made from, hidden while it is drawn
+    was_visible: bool
+    model: *Model           // what is drawn
+    vertices: int
+    of: ptr                 // int[vertices]: the point each vertex is, -1 for one in no triangle
+    side: ptr               // float[vertices]: 1, or -1 for a vertex of its back
+    count: int              // points
+    triangles: int
+    corners: ptr            // int[3 * triangles], the points of each
+    origin: Vec3            // what the drawn vertices are about
+    before: ptr             // Vec3[count]: the points after the step before the last, in the world
+    now: ptr                // and after the last
+    lerped: ptr             // Vec3[count] and
+    normals: ptr            // Vec3[count] to work in
+    holds: ptr              // list of *FabricHold
+    strength: float         // N, the most a hold on a body bears; 0, any
+    air: Vec3               // m/s, air of its own beside the engine's wind
+    left: int               // steps until what is drawn has caught up with it
+    done: bool              // drawn where it lies still
+    stepped: bool           // among those already stepped this step
+    ns: long
+}
+
+// A point held: where it is (no object), on a body (tied, which bears its
+// pull), or carried by an object with no body.
+struct FabricHold {
+    point: int
+    object: ptr             // *GameObject, or null
+    local: Vec3             // in the object's frame
+    tied: bool
+}
+
+// Every fabric there is, in the order they were made.
+var g_fabrics: ptr = null
+
+// A cloth of `source`'s mesh, at rest as it stands in the world (its place,
+// turn, scale and parent), on `p`'s world; null for a model with no triangles,
+// one with instances, or a mesh no cloth can be made of. `source` stays the
+// caller's, hidden until the cloth is disposed of. It goes with the physics
+// unless disposed of first.
+new(p: *Physics, source: *Model, d: *FabricDef) -> *Fabric {
+    if p == null || source == null || d == null || source.mesh == null || source.is_instanced { return null }
+    n = geometry.mesh_vertex_count(source.mesh)
+    m = geometry.mesh_index_count(source.mesh) / 3
+    if n < 3 || m < 1 { return null }
+    f = heap.new(Fabric)
+    f.physics = p as ptr
+    f.engine = p.engine
+    memcpy((&f.def) as ptr, d as ptr, sizeof(FabricDef) as long)
+    if f.def.rate <= 0.0 { f.def.rate = 240.0 }
+    f.source = source as ptr
+    f.vertices = n
+    f.holds = list.new()
+    core.model_sync_transform(source)
+    f.origin = source.world_position
+    if !welded(f, source, n, m) || !made(f) {
+        blocks_go(f)
+        list.free(f.holds)
+        heap.free(f)
+        return null
+    }
+    f.model = core.model_clone(source)
+    core.model_set_parent(f.model, null as *Model)
+    core.model_set_position(f.model, f.origin.x, f.origin.y, f.origin.z)
+    core.model_set_rotation(f.model, core.quat_ident())
+    core.model_set_scale(f.model, 1.0, 1.0, 1.0)
+    core.model_set_double_sided(f.model, true)
+    f.was_visible = source.visible
+    source.visible = false
+    f.model.visible = f.was_visible
+    engine.add_model(f.engine as *Engine, f.model)
+    if g_fabrics == null { g_fabrics = list.new() }
+    list.add_raw(g_fabrics, f as ptr)
+    physics.physics_add_step_hook(p, null, stepped, physics_gone, f as ptr)
+    physics.physics_set_step_settle(p, f as ptr, stepping)
+    b = engine.behaviour_new("fabric", f as ptr)
+    b.late_update = on_late_update
+    engine.add_behaviour(p.engine as *Engine, b)
+    f.behaviour = b as ptr
+    reshape(f, 1.0)
+    return f
+}
+
+// The fabric made from `source`, or null.
+of_model(source: *Model) -> *Fabric {
+    i = 0
+    while source != null && g_fabrics != null && i < list.size(g_fabrics) {
+        f = list.get_raw(g_fabrics, i) as *Fabric
+        if f.source == source as ptr { return f }
+        i = i + 1
+    }
+    return null
+}
+
+// A plain sheet to make a fabric of, `wide` by `tall` metres in cells of about
+// `cell` metres: upright, its top edge at y = 0 with its middle at x = 0, facing
+// +z, both its sides modelled, each with the picture the right way round. The
+// picture covers it once, or repeats every `repeat` metres (0, once). Null for a
+// size or a cell not over 0.
+sheet(wide: float, tall: float, cell: float, repeat: float) -> *Model {
+    if wide <= 0.0 || tall <= 0.0 || cell <= 0.0 { return null }
+    nx = ceil(wide / cell - 0.001) as int
+    ny = ceil(tall / cell - 0.001) as int
+    if nx < 1 { nx = 1 }
+    if ny < 1 { ny = 1 }
+    across = 1.0
+    down = 1.0
+    if repeat > 0.0 {
+        across = wide / repeat
+        down = tall / repeat
+    }
+    m = core.model_new()
+    mesh = core.mesh_create()
+    side = 0
+    while side < 2 {
+        first = geometry.mesh_vertex_count(mesh)
+        way = if side == 0 { 1.0 } else { 0.0 - 1.0 }
+        j = 0
+        while j <= ny {
+            i = 0
+            while i <= nx {
+                u = (i as float) / (nx as float)
+                v = (j as float) / (ny as float)
+                s = if side == 0 { u } else { 1.0 - u }
+                core.mesh_push_vertex(mesh, core.vec3((u - 0.5) * wide, 0.0 - v * tall, 0.0), s * across, v * down, core.vec3(0.0, 0.0, way))
+                i = i + 1
+            }
+            j = j + 1
+        }
+        j = 0
+        while j < ny {
+            i = 0
+            while i < nx {
+                a = first + j * (nx + 1) + i
+                b = a + nx + 1
+                if side == 0 {
+                    core.mesh_push_triangle(mesh, a, b, b + 1)
+                    core.mesh_push_triangle(mesh, a, b + 1, a + 1)
+                } else {
+                    core.mesh_push_triangle(mesh, b + 1, b, a)
+                    core.mesh_push_triangle(mesh, a + 1, b + 1, a)
+                }
+                i = i + 1
+            }
+            j = j + 1
+        }
+        side = side + 1
+    }
+    core.model_set_mesh(m, mesh)
+    return m
+}
+
+// --- the mesh ---------------------------------------------------------------
+
+// The mesh's points and triangles: vertices in one place made one, a triangle
+// of no area and one there already (a face modelled front and back) left out.
+welded(f: *Fabric, source: *Model, n: int, m: int) -> bool {
+    f.of = malloc((n * 4) as long)
+    f.side = malloc((n * 8) as long)
+    f.now = malloc((n * 24) as long)
+    f.corners = malloc((m * 12) as long)
+    of = (f.of as int[])[0..n]
+    points_at = (f.now as Vec3[])[0..n]
+    corners = (f.corners as int[])[0..3 * m]
+    size = 16
+    while size < 2 * (n + m) { size = size * 2 }
+    table = (calloc(size, 4) as int[])[0..size]      // one more than what lies there
+    // Of the vertices a triangle uses, the first in each place.
+    first = (malloc((n * 4) as long) as int[])[0..n]
+    i = 0
+    while i < n {
+        of[i] = 0 - 1
+        i = i + 1
+    }
+    count = 0
+    t = 0
+    while t < 3 * m {
+        v = core.mesh_index_at(source.mesh, t)
+        if v >= 0 && v < n && of[v] < 0 {
+            at = core.mesh_position(source.mesh, v)
+            slot = place_hash(at) & (size - 1)
+            while table[slot] != 0 && of[v] < 0 {
+                other = table[slot] - 1
+                if same_place(at, core.mesh_position(source.mesh, first[other])) { of[v] = other }
+                slot = (slot + 1) & (size - 1)
+            }
+            if of[v] < 0 {
+                of[v] = count
+                table[slot] = count + 1
+                first[count] = v
+                s = source.world_scale
+                points_at[count] = core.v3_add(source.world_position, core.quat_apply(source.world_rotation, core.vec3(at.x * s.x, at.y * s.y, at.z * s.z)))
+                count = count + 1
+            }
+        }
+        t = t + 1
+    }
+    free(first as ptr)
+    f.count = count
+    // The triangles, each once whichever way round.
+    i = 0
+    while i < size {
+        table[i] = 0
+        i = i + 1
+    }
+    kept = 0
+    t = 0
+    while t < m {
+        a = corner_point(of, core.mesh_index_at(source.mesh, 3 * t), n)
+        b = corner_point(of, core.mesh_index_at(source.mesh, 3 * t + 1), n)
+        c = corner_point(of, core.mesh_index_at(source.mesh, 3 * t + 2), n)
+        good = a >= 0 && b >= 0 && c >= 0 && a != b && b != c && c != a
+        if good { good = core.v3_len(core.v3_cross(core.v3_sub(points_at[b], points_at[a]), core.v3_sub(points_at[c], points_at[a]))) > 0.000000001 }
+        if good {
+            slot = ((a + b + c) * 7919 + a * b * c) & (size - 1)
+            while table[slot] != 0 && good {
+                k = (table[slot] - 1) * 3
+                if same_three(corners[k], corners[k + 1], corners[k + 2], a, b, c) { good = false }
+                slot = (slot + 1) & (size - 1)
+            }
+        }
+        if good {
+            corners[3 * kept] = a
+            corners[3 * kept + 1] = b
+            corners[3 * kept + 2] = c
+            kept = kept + 1
+            table[slot] = kept
+        }
+        t = t + 1
+    }
+    free(table as ptr)
+    f.triangles = kept
+    if kept == 0 { return false }
+    f.before = malloc((count * 24) as long)
+    f.lerped = malloc((count * 24) as long)
+    f.normals = malloc((count * 24) as long)
+    memcpy(f.before, f.now, (count * 24) as long)
+    // Which side of the cloth each vertex is drawn on.
+    face(f, f.now)
+    normals = (f.normals as Vec3[])[0..count]
+    side = (f.side as float[])[0..n]
+    i = 0
+    while i < n {
+        side[i] = 1.0
+        if of[i] >= 0 {
+            s = source.world_scale
+            its = core.mesh_normal(source.mesh, i)
+            // A normal goes by the inverse of the scale.
+            its = core.quat_apply(source.world_rotation, core.vec3(its.x * s.y * s.z, its.y * s.z * s.x, its.z * s.x * s.y))
+            if core.v3_dot(its, normals[of[i]]) < 0.0 { side[i] = 0.0 - 1.0 }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+corner_point(of: int[], v: int, n: int) -> int {
+    if v < 0 || v >= n { return 0 - 1 }
+    return of[v]
+}
+
+// By tenths of a millimetre, so any two the same fall together.
+place_hash(at: Vec3) -> int {
+    a = (at.x * 10000.0) as int
+    b = (at.y * 10000.0) as int
+    c = (at.z * 10000.0) as int
+    return (a * 73856093) ^ (b * 19349663) ^ (c * 83492791)
+}
+
+same_place(a: Vec3, b: Vec3) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z }
+
+same_three(a: int, b: int, c: int, x: int, y: int, z: int) -> bool {
+    return (a == x || a == y || a == z) && (b == x || b == y || b == z) && (c == x || c == y || c == z)
+}
+
+// The solid, from the points as they are.
+made(f: *Fabric) -> bool {
+    d = cloth.def()
+    d.vertices = f.now
+    d.vertex_count = f.count
+    d.indices = f.corners
+    d.triangle_count = f.triangles
+    d.density = f.def.density
+    d.stretch = f.def.stretch
+    d.bending = f.def.bending
+    d.internal = f.def.internal
+    d.damping = f.def.damping
+    d.drag = f.def.drag
+    d.lift = f.def.lift
+    d.thickness = f.def.thickness
+    d.friction = f.def.friction
+    d.apart = f.def.apart
+    d.meets = f.def.meets
+    d.sleep = f.def.sleep
+    // Every layer's shapes, as a soft solid (ae3d.softbody).
+    d.filter = physics.query_filter(physics.ALL_LAYERS)
+    f.solid = cloth.create(&d) as ptr
+    return f.solid != null
+}
+
+// --- held -------------------------------------------------------------------
+
+// Vertex `vertex` of the mesh held: where it is with no object, else to `o`,
+// as far from it as it is now. A Rigidbody, or a figure's bone
+// (physics.ragdoll_bone), bears what the cloth pulls with; an object with no
+// body only carries it, and is let go of (let_go_all) before it is freed.
+hold(f: *Fabric, vertex: int, o: *GameObject) {
+    if f == null || vertex < 0 || vertex >= f.vertices { return }
+    hold_point(f, (f.of as int[])[0..f.vertices][vertex], o)
+}
+
+hold_point(f: *Fabric, i: int, o: *GameObject) {
+    if i < 0 || f.physics == null { return }
+    k = f.solid as *Cloth
+    let_go_point(f, i)
+    h = heap.new(FabricHold)
+    h.point = i
+    h.object = o as ptr
+    at = cloth.place(k, i)
+    if o == null {
+        cloth.pin(k, i, at)
+    } else {
+        body = physics.object_body(f.physics as *Physics, o)
+        h.tied = dynamics.body_is_valid(body)
+        if h.tied {
+            t = dynamics.body_get_transform(body)
+            h.local = core.quat_apply(core.quat_conjugate(t.q), core.v3_sub(at, t.p))
+            cloth.tie(k, i, body, h.local)
+            if f.strength > 0.0 { cloth.set_tie_strength(k, i, f.strength) }
+        } else {
+            h.local = core.quat_apply(core.quat_conjugate(behaviour.object_rotation(o)), core.v3_sub(at, behaviour.object_position(o)))
+            cloth.pin(k, i, at)
+        }
+    }
+    list.add_raw(f.holds, h as ptr)
+}
+
+// Every point within `reach` metres of `at` held (hold): how many.
+hold_near(f: *Fabric, at: Vec3, reach: float, o: *GameObject) -> int {
+    if f == null { return 0 }
+    n = 0
+    i = 0
+    while i < f.count {
+        if core.v3_len(core.v3_sub(cloth.place(f.solid as *Cloth, i), at)) <= reach {
+            hold_point(f, i, o)
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// The points within `reach` metres of the farthest along `way` held: a flag's
+// edge by its pole, a banner's top. How many.
+hold_edge(f: *Fabric, way: Vec3, reach: float, o: *GameObject) -> int {
+    if f == null || core.v3_len(way) == 0.0 { return 0 }
+    along = core.v3_normalize(way)
+    k = f.solid as *Cloth
+    far = core.v3_dot(cloth.place(k, 0), along)
+    i = 1
+    while i < f.count {
+        x = core.v3_dot(cloth.place(k, i), along)
+        if x > far { far = x }
+        i = i + 1
+    }
+    n = 0
+    i = 0
+    while i < f.count {
+        if core.v3_dot(cloth.place(k, i), along) >= far - reach {
+            hold_point(f, i, o)
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// Every vertex whose weight (float[vertices], a mask an artist painted) is
+// `least` or more held: how many points.
+hold_by(f: *Fabric, weights: ptr, least: float, o: *GameObject) -> int {
+    if f == null || weights == null { return 0 }
+    w = (weights as float[])[0..f.vertices]
+    of = (f.of as int[])[0..f.vertices]
+    was = list.size(f.holds)
+    i = 0
+    while i < f.vertices {
+        if w[i] >= least && of[i] >= 0 && hold_of(f, of[i]) < 0 { hold_point(f, of[i], o) }
+        i = i + 1
+    }
+    return list.size(f.holds) - was
+}
+
+// Vertex `vertex` let go of.
+let_go(f: *Fabric, vertex: int) {
+    if f == null || vertex < 0 || vertex >= f.vertices { return }
+    let_go_point(f, (f.of as int[])[0..f.vertices][vertex])
+}
+
+let_go_all(f: *Fabric) {
+    while f != null && list.size(f.holds) > 0 { let_go_point(f, (list.get_raw(f.holds, 0) as *FabricHold).point) }
+}
+
+let_go_point(f: *Fabric, i: int) {
+    at = hold_of(f, i)
+    if at < 0 { return }
+    h = list.get_raw(f.holds, at) as *FabricHold
+    if h.tied { cloth.untie(f.solid as *Cloth, i) } else { cloth.unpin(f.solid as *Cloth, i) }
+    list.remove(f.holds, at)
+    heap.free(h)
+}
+
+// Which of the holds point `i` has, -1 for none.
+hold_of(f: *Fabric, i: int) -> int {
+    a = 0
+    while a < list.size(f.holds) {
+        if (list.get_raw(f.holds, a) as *FabricHold).point == i { return a }
+        a = a + 1
+    }
+    return 0 - 1
+}
+
+// How many points are held still: those torn off a body (set_strength), or
+// whose body is gone, are not.
+held_count(f: *Fabric) -> int {
+    if f == null { return 0 }
+    n = 0
+    i = 0
+    while i < list.size(f.holds) {
+        h = list.get_raw(f.holds, i) as *FabricHold
+        if !h.tied || cloth.is_tied(f.solid as *Cloth, h.point) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// The most a point held to a body bears, newtons, before it tears off: those
+// held now and after. 0, any.
+set_strength(f: *Fabric, most: float) {
+    if f == null { return }
+    f.strength = most
+    if most <= 0.0 { return }
+    i = 0
+    while i < list.size(f.holds) {
+        h = list.get_raw(f.holds, i) as *FabricHold
+        if h.tied && cloth.is_tied(f.solid as *Cloth, h.point) { cloth.set_tie_strength(f.solid as *Cloth, h.point, most) }
+        i = i + 1
+    }
+}
+
+// --- asked ------------------------------------------------------------------
+
+// Air of its own beside the engine's wind, metres a second: a fan, the wash of
+// what passes.
+set_air(f: *Fabric, velocity: Vec3) {
+    if f != null { f.air = velocity }
+}
+
+points(f: *Fabric) -> int {
+    if f == null { return 0 }
+    return f.count
+}
+
+// The point vertex `vertex` of the mesh is, -1 for one in no triangle.
+point_of(f: *Fabric, vertex: int) -> int {
+    if f == null || vertex < 0 || vertex >= f.vertices { return 0 - 1 }
+    return (f.of as int[])[0..f.vertices][vertex]
+}
+
+// Where point `i` is, in the world.
+place(f: *Fabric, i: int) -> Vec3 {
+    if f == null || i < 0 || i >= f.count { return core.v3_zero() }
+    return cloth.place(f.solid as *Cloth, i)
+}
+
+awake(f: *Fabric) -> bool { return f != null && cloth.is_awake(f.solid as *Cloth) }
+
+wake(f: *Fabric) {
+    if f != null { cloth.wake(f.solid as *Cloth) }
+}
+
+// aephysics' cloth itself, to save its state beside a snapshot of the world's
+// (cloth.save_state) or to change what is not asked here.
+solid(f: *Fabric) -> *Cloth {
+    if f == null { return null }
+    return f.solid as *Cloth
+}
+
+// What is drawn: its material and its shadow. The fabric's to free.
+drawn(f: *Fabric) -> *Model {
+    if f == null { return null }
+    return f.model
+}
+
+// What the last step of those stepped together with it took, ns.
+step_ns(f: *Fabric) -> long {
+    if f == null { return 0 as long }
+    return f.ns
+}
+
+// --- the step ---------------------------------------------------------------
+
+// Metres of ground that share one wind: half a gust's cell (core.wind_gust_at).
+const AIR_CELL = 8.0
+
+// Once every hook has put its forces on the bodies, before the world moves:
+// the first fabric of a world steps them all, those in one air together over
+// the world's workers.
+stepping(state: ptr, step: float) {
+    first = state as *Fabric
+    n = list.size(g_fabrics)
+    own = index_of(first)
+    i = 0
+    while i < n {
+        f = list.get_raw(g_fabrics, i) as *Fabric
+        if f.physics == first.physics {
+            if i < own { return }
+            f.stepped = false
+            carried(f)
+        }
+        i = i + 1
+    }
+    p = first.physics as *Physics
+    solids = malloc((n * 8) as long)
+    i = 0
+    while i < n {
+        f = list.get_raw(g_fabrics, i) as *Fabric
+        if f.physics == first.physics && !f.stepped {
+            began = os.now_monotonic_ns()
+            m = 0
+            j = i
+            while j < n {
+                g = list.get_raw(g_fabrics, j) as *Fabric
+                if g == f || (g.physics == f.physics && !g.stepped && one_air(f, g)) {
+                    g.stepped = true
+                    (solids as ptr[])[0..n][m] = g.solid
+                    m = m + 1
+                }
+                j = j + 1
+            }
+            wind = core.v3_add(core.v3_mul(core.wind_at(air_cell(f.origin.x), air_cell(f.origin.z)), f.def.wind), f.air)
+            parts = ceil(step * f.def.rate - 0.001) as int
+            if parts < 1 { parts = 1 }
+            cloth.step_all(physics.physics_world_id(p), solids, m, wind, step, parts)
+            took = os.now_monotonic_ns() - began
+            j = 0
+            while j < n {
+                g = list.get_raw(g_fabrics, j) as *Fabric
+                k = 0
+                while k < m {
+                    if (solids as ptr[])[0..n][k] == g.solid { g.ns = took }
+                    k = k + 1
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    free(solids)
+}
+
+index_of(f: *Fabric) -> int {
+    i = 0
+    while i < list.size(g_fabrics) {
+        if list.get_raw(g_fabrics, i) == f as ptr { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// The middle of the patch of ground `x` is over.
+air_cell(x: float) -> float {
+    i = (x / AIR_CELL) as int
+    if x < 0.0 { i = i - 1 }
+    return ((i as float) + 0.5) * AIR_CELL
+}
+
+// Whether two are stepped as one: those that meet always, else those on one
+// patch of ground, of one rate and one share of the wind.
+one_air(f: *Fabric, g: *Fabric) -> bool {
+    if f.def.rate != g.def.rate { return false }
+    if f.def.meets && g.def.meets { return true }
+    if f.def.wind != g.def.wind || f.air.x != g.air.x || f.air.y != g.air.y || f.air.z != g.air.z { return false }
+    return air_cell(f.origin.x) == air_cell(g.origin.x) && air_cell(f.origin.z) == air_cell(g.origin.z)
+}
+
+// The points an object with no body carries put where it has them now.
+carried(f: *Fabric) {
+    i = 0
+    while i < list.size(f.holds) {
+        h = list.get_raw(f.holds, i) as *FabricHold
+        if h.object != null && !h.tied {
+            o = h.object as *GameObject
+            cloth.pin(f.solid as *Cloth, h.point, core.v3_add(behaviour.object_position(o), core.quat_apply(behaviour.object_rotation(o), h.local)))
+        }
+        i = i + 1
+    }
+}
+
+stepped(state: ptr, step: float) {
+    f = state as *Fabric
+    k = f.solid as *Cloth
+    if cloth.is_awake(k) { f.left = 2 }
+    if f.left == 0 { return }
+    f.left = f.left - 1
+    was = f.before
+    f.before = f.now
+    f.now = was
+    now = (f.now as Vec3[])[0..f.count]
+    i = 0
+    while i < f.count {
+        now[i] = cloth.place(k, i)
+        i = i + 1
+    }
+    f.done = false
+}
+
+// --- drawing ----------------------------------------------------------------
+
+on_late_update(state: ptr, e: *Engine, delta: float) {
+    f = state as *Fabric
+    if !f.done && f.model.visible { reshape(f, core.interp_frame()) }
+}
+
+// The mesh `alpha` of the way from the step before the last to the last; below
+// 0, at the last.
+reshape(f: *Fabric, alpha: float) {
+    t = alpha
+    if t < 0.0 || t > 1.0 { t = 1.0 }
+    before = (f.before as Vec3[])[0..f.count]
+    now = (f.now as Vec3[])[0..f.count]
+    at = (f.lerped as Vec3[])[0..f.count]
+    i = 0
+    while i < f.count {
+        at[i] = core.v3_lerp(before[i], now[i], t)
+        i = i + 1
+    }
+    face(f, f.lerped)
+    normals = (f.normals as Vec3[])[0..f.count]
+    of = (f.of as int[])[0..f.vertices]
+    side = (f.side as float[])[0..f.vertices]
+    i = 0
+    while i < f.vertices {
+        if of[i] >= 0 {
+            core.mesh_set_position(f.model.mesh, i, core.v3_sub(at[of[i]], f.origin))
+            core.mesh_set_normal(f.model.mesh, i, core.v3_mul(normals[of[i]], side[i]))
+        }
+        i = i + 1
+    }
+    core.model_recalculate_bounds(f.model)
+    f.done = f.left == 0
+}
+
+// Each point's normal, of the triangles about it by their areas, the points at
+// `places` (Vec3[count]).
+face(f: *Fabric, places: ptr) {
+    at = (places as Vec3[])[0..f.count]
+    normals = (f.normals as Vec3[])[0..f.count]
+    corners = (f.corners as int[])[0..3 * f.triangles]
+    i = 0
+    while i < f.count {
+        normals[i] = core.v3_zero()
+        i = i + 1
+    }
+    t = 0
+    while t < 3 * f.triangles {
+        a = corners[t]
+        b = corners[t + 1]
+        c = corners[t + 2]
+        way = core.v3_cross(core.v3_sub(at[b], at[a]), core.v3_sub(at[c], at[a]))
+        normals[a] = core.v3_add(normals[a], way)
+        normals[b] = core.v3_add(normals[b], way)
+        normals[c] = core.v3_add(normals[c], way)
+        t = t + 3
+    }
+    i = 0
+    while i < f.count {
+        if core.v3_len(normals[i]) > 0.0 { normals[i] = core.v3_normalize(normals[i]) } else { normals[i] = core.vec3(0.0, 1.0, 0.0) }
+        i = i + 1
+    }
+}
+
+// --- the end ----------------------------------------------------------------
+
+// The cloth and what draws it freed, the model it was made from shown again.
+dispose(f: *Fabric) {
+    if f == null { return }
+    if f.physics != null { physics.physics_remove_step_hook(f.physics as *Physics, f as ptr) }
+    if f.source != null { (f.source as *Model).visible = f.was_visible }
+    gone(f)
+}
+
+// With the physics: the model it was made from may be gone already.
+physics_gone(state: ptr) { gone(state as *Fabric) }
+
+gone(f: *Fabric) {
+    e = f.engine as *Engine
+    at = index_of(f)
+    if at >= 0 { list.remove(g_fabrics, at) }
+    if list.size(g_fabrics) == 0 {
+        list.free(g_fabrics)
+        g_fabrics = null
+    }
+    engine.remove_behaviour(e, f.behaviour as *Behaviour)
+    heap.free(f.behaviour as *Behaviour)
+    engine.remove_model(e, f.model)
+    core.model_free(f.model)
+    cloth.destroy(f.solid as *Cloth)
+    while list.size(f.holds) > 0 {
+        h = list.get_raw(f.holds, list.size(f.holds) - 1) as *FabricHold
+        list.remove(f.holds, list.size(f.holds) - 1)
+        heap.free(h)
+    }
+    list.free(f.holds)
+    blocks_go(f)
+    heap.free(f)
+}
+
+blocks_go(f: *Fabric) {
+    free(f.of)
+    free(f.side)
+    free(f.corners)
+    free(f.before)
+    free(f.now)
+    free(f.lerped)
+    free(f.normals)
+}
