@@ -1099,6 +1099,24 @@ The caller supplies the meshes and the order in which seams are loaded.
 
   Use `mount` for a panel or a wing on clips, whose bolt beside a blow takes
   the most of it, and `bolt` for an engine, a gearbox, a boom, a mast.
+- **What pushes a part without touching it** (#1404): `push_on(b, part, force,
+  at)`, told every step it lasts, is a force on the body by no contact of its
+  colliders, and the part it came in by: a thruster on a boom, a sail on a
+  mast. The part's bolts hold it against the rest of the body. For a contact
+  that comes in through something else, `on_hit_through` asks how much of it
+  a part's bolts take.
+- **A car's wheels on a part** (#1404): `car.wheel_on_part(c, k, part)` says
+  that corner `k` is bolted to `part`, as a rear suspension is to a gearbox.
+  The part's bolts then hold what the road pushes that wheel with, and what a
+  wall does, up to what the corner's own links take. When the part leaves, the
+  wheel leaves with it, turning on its axle on it, until a pull past
+  `car.set_wheel_strength` takes it off that too. `car.wheel_hangs(c, k)` says
+  whether it is still there.
+
+  ```aether
+  car.wheel_on_part(c, 2, gearbox)
+  car.wheel_on_part(c, 3, gearbox)
+  ```
 - **Parts on parts** (#1404): `part_on(b, o, mass, holder)` mounts a part
   on another (its model a child of the holder's): a rear wing on the
   gearbox, a gearbox on the engine. Rigid with the body while its holder
