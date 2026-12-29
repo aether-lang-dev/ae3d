@@ -777,6 +777,40 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
 
 # Successful suites supply the cross-platform trail, even when an
 # unrelated suite fails. A partial output never substitutes for a pass.
+# A run on both backends is OpenGL's to report only where every check it names
+# is OpenGL's: a Vulkan check beside them, or a crash that names none, fails
+# the run (#2085).
+(
+    set +e   # as ci.sh runs: a suite that fails is what this reads
+    mkdir -p "$tmp/both/build"
+    BUILD_DIR="$tmp/both"
+    sed -n '/^gl_alone() {/,/^}/p; /^run_suite() {/,/^}/p' ci.sh > "$BUILD_DIR/runner.sh"
+    cd "$BUILD_DIR"
+    . ./runner.sh
+    RUN_LIMIT=60
+    FRAMES=1
+    bounded() { shift; "$@"; }
+    died_on() { :; }
+    suite_failure() { :; }
+    trace_heap() { :; }
+    trace_crash() { :; }
+    fail() { said="$reporting"; }
+    judged() {   # judged <what the suite prints> <reporting as it fails>
+        printf '#!/usr/bin/env bash\nprintf "%%b" "%s"\nexit 1\n' "$1" > build/test_both
+        chmod +x build/test_both
+        reporting=1
+        said=none
+        run_suite test_both both
+        [ "$said" = "$2" ] || { echo "a run on both backends that said '$1' failed with reporting=$said, not $2" >&2; exit 1; }
+    }
+    judged '  FAIL gl: the frames agree\n' 1
+    judged '  FAIL gl: the frames agree\n  FAIL the lamp reaches the vulkan frame\n' 0
+    judged 'native crash, signal 11\n' 0
+    rm -f runner.sh runs build/test_both
+    rmdir build
+)
+rmdir "$tmp/both"
+
 (
     root="$PWD"
     export AE3D_CI_TRAIL_DIR="$tmp/trails"

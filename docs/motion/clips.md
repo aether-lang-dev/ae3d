@@ -146,6 +146,7 @@ clips.add_event(looped, 0.25, "cue")                   // a program's own event,
 ```
 
 - **`loop_cut`** finds the two frames at least 0.6 s apart (`LOOP_LEAST`) whose feet, hands, head and pelvis match best in place and motion, crops between them and seals the loop. A capture cut between two footfalls ends 16 to 41 degrees off its start at a foot, too far to seal.
+- **`place_loop`** makes a loop played in one place from a span of a capture (a posture held, a job done standing): the span's last seconds go over into its first, and what it travels stays its body's sway. `stand_first` stands a capture on its figure's place, `soles_over` reads how far its soles are off the ground and `raise` puts them on it (#2111).
 - **Sealing** (`seal_loop`, as Unity's Loop Pose): the gap between a loop's last frame and its first spread over it, so it never snaps as it wraps. After sealing the fixtures' loops are 2.4e-6 degrees apart across the seam (`test_anim_pipeline`, 2026-11-19, `bea4c991`; held to 0.1 degrees).
 - **`mirror`** swaps left for right, contacts and events with it: the Rigify walk mirrored has its feet down at 0.767 s and 0.1 s against 0.1 and 0.767.
 - **`straighten`** lays the path on the root's own frame and, `cardinal`, onto the nearest of forward, back, left and right, poses and path turned together: 100STYLE's forward walk straightened goes 1.779 m ahead and 3e-17 m across.
