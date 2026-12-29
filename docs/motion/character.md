@@ -108,6 +108,19 @@ What it adds over the layers:
     What is left: its first 0.25 s keep to a walk's start take's pace, and its side run's own pace, 1.45 m/s, bounds a dash sideways, where a person 1.9 m off turns and runs.
 - **Acts** (`act`, `act_stop`, `swing`): a take played over everything, a swing of a held item.
 - **Loads**: a load in its hands (`ikrig.hands_load`) leans its trunk away and slows it by half the load's share of its mass (`LOAD_SLOW`: 20 kg on a 75 kg person slows its walk by 13%; `laden_pace`).
+- **A hurt leg** (`hurt(c, side, bears, after, hip)`, #1039): a leg that bears less of its load than it did is favoured, on the figure's own gait, with no take of a limp.
+    - The gait's time runs faster while that leg stands alone and slower while both feet are down, and the body moves by the same time, so each foot covers over the ground just what it does in the sound gait and none slides.
+    - The trunk leans over the leg that bears it. With `hip` it leans over the hurt side while that leg stands, which spares the hip.
+    - It goes slower: half its speed at most, and never faster than 0.5 m/s over the share spared.
+    - `after` seconds pass before it shows, as pain is masked just after a blow. How bad an injury is and when it heals is the game's.
+    - `tests/test_hurt_leg.ae` walks the UE5 mannequin at 1.1 m/s for 12 s a case. The amounts are the engine's own, not a study's.
+
+    | (2026-12-29, Windows) | hurt leg alone on the ground | the other alone | both down | trunk leans | speed |
+    |---|---|---|---|---|---|
+    | sound | 0.44 (left) | 0.40 | 0.15 | 0.1 degrees | 1.10 m/s |
+    | the left bears 0.7 | 0.36 | 0.44 | 0.20 | 1.7 degrees off it | 1.03 m/s |
+    | the left bears 0.4 | 0.32 | 0.50 | 0.18 | 3.3 degrees off it | 0.91 m/s |
+    | the right hip bears 0.4 | 0.33 | 0.48 | 0.18 | 1.4 degrees over it | 0.92 m/s |
 - **Avoidance** (`set_avoidance`, #956): other characters' paths looked at 4 s ahead in 0.1 s steps (`AVOID_HORIZON`, `AVOID_DT`), 6 cm kept between capsules beyond their radii. Somebody thrown is steered round where they will lie: they fly on at their speed until their hips are down, lose there 0.66 of the speed they come down at (`LAND_SLOWS`) and slide to a stop at 6.5 m/s^2 (`SLIDE_SLOWS`, Searle's drag for a thrown person).
 - **Obstacles** (`obstacle_add(rigidbody, half_x, half_z)`, `obstacle_remove`, #1187): a body walkers steer round, like Unity's NavMeshObstacle. A car, a cart or a crate on a rigidbody, its footprint a box read as discs a quarter metre apart along its edge, each carried at its own velocity, the body's turn included. A moving body does not steer round the walkers, so it is a velocity obstacle, as RVO and ORCA read one. A way that meets it within the horizon costs more than any turn (`OBSTACLE_MEET`). Standing still is one of the ways, so a walker takes the least turn that clears the body, or waits for it to pass. `test_walk_round_car` crosses the lane of a car going at 5 km/h, pulling away and backing, and walks at its nose as it comes, over 8 seeds each. The walker keeps at least 0.31 m off the car's box in every case and gets where it was going. Not made an obstacle, it walks into the car's side or nose.
 - **Ledges** (`set_ledges`): a person keeps to the ground it walks on, and stops at an edge or goes along it. A face too steep to stand on is not an edge by itself (#1780): a low body on the floor is walked up to as any body is, and a kerb with a sloped side is stepped down where the ground goes on within a step height at its foot. A steep side that falls further is an edge.
