@@ -1,0 +1,1021 @@
+// Trains the small network the upscaler over time asks at each pixel
+// (ae3d.shaders.upscaletime, ae3d.neural, #2001) and writes its weights.
+//
+//   ./build.sh tools/train_upscaler.ae && ./build/train_upscaler out.aann
+//
+// What it learns from is made here and is nobody's picture: drawings of a few
+// shapes at random, their surfaces striped, checked, spotted or plain, their
+// lights from dark to a lamp, going past each other at any speed, turning,
+// with a shadow that no motion vector tells of. Any place of one can be asked
+// what is there, so the right picture of each frame is known: 25 samples a
+// pixel. Each drawing is drawn small and aside as the renderer does it, one
+// sample a texel, and gathered over its frames by the shader's own functions
+// (told, settled), run here as Aether. So there is no second copy of the
+// upscaler to go stale.
+//
+// The network is told `told`'s sixteen numbers and says settled's three. What
+// is made least is what a pixel is off by, and what it and the one beside it
+// are apart by that they should not be, weighed as the eye weighs them (the
+// root of the light). A network changes what the next frame's
+// history holds, so the drawings are gathered again with the network just
+// trained, a few rounds over, and it learns from histories of its own making.
+//
+// The same seed gives the same weights on one machine.
+//
+//   AE3D_TRAIN_DRAWINGS  how many drawings a round (400)
+//   AE3D_TRAIN_ROUNDS    how many rounds (3)
+//   AE3D_TRAIN_PASSES    how often a round goes over what it has (6)
+//   AE3D_TRAIN_SEED      1
+//   AE3D_TRAIN_JUDGE     judge the network in this file and train nothing
+//
+// A path that ends in .ae is written as the engine's own module
+// (src/ae3d/upscaleweights/module.ae), any other as ae3d.neural's file.
+
+import std.bytes
+import std.file
+import std.os
+import std.strbuilder
+import std.string
+import ae3d.core
+import ae3d.neural
+import ae3d.neural (Network)
+import ae3d.shaders.taa
+import ae3d.shaders.upscaletime
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, mat4_rows, image_new, image_set, image_free, texture_of, ShaderImage)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern exit(code: int)
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+
+const OW = 48
+const OH = 36
+const NEAR = 0.1
+const INPUTS = 16
+const WIDTH = 16
+const HIDDEN = 2
+const SAYS = 3
+// A sample: the evidence, five colours, and five numbers beside them.
+const ROW = 36
+const MOST_SHAPES = 8
+// A shape's numbers.
+const SHAPE = 26
+
+var g_seed = 1 as long
+var g_shapes: ptr = null        // float[MOST_SHAPES * SHAPE], the farthest first
+var g_count = 0
+var g_aside_x = 0.0             // the camera's move: what a thing at distance 1 goes by, pixels a frame
+var g_aside_y = 0.0
+var g_shade: ptr = null         // float[6]: a moving shadow's edge, or a share of 1 for none
+var g_sight: ptr = null         // float[6]: the light, the distance and where it was
+var g_rows: ptr = null          // f32[g_room * ROW]
+var g_room = 0
+var g_held = 0
+var g_quiet = false             // whether nothing in the drawing moves
+var g_picture: ptr = null       // float[OW * OH * 2]: a run's last picture and the right one, in steps of 255
+var g_bends = 0.0
+
+// --- chance ---------------------------------------------------------------------------------------
+
+chance() -> float {
+    // Park and Miller's minimal standard: every step is under 2^53.
+    g_seed = (g_seed * (48271 as long)) % (2147483647 as long)
+    return (g_seed as float) / 2147483647.0
+}
+between(a: float, b: float) -> float { return a + (b - a) * chance() }
+// Evenly over the octaves of a to b.
+over_octaves(a: float, b: float) -> float { return a * exp(chance() * natural(b / a)) }
+
+natural(v: float) -> float {
+    // The logarithm by halving: exp is what there is.
+    low = 0.0 - 40.0
+    high = 40.0
+    k = 0
+    while k < 60 {
+        middle = (low + high) * 0.5
+        if exp(middle) < v { low = middle } else { high = middle }
+        k = k + 1
+    }
+    return low
+}
+
+absf(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+most_of(a: float, b: float) -> float { if a > b { return a } return b }
+clamped(v: float, a: float, b: float) -> float {
+    if v < a { return a }
+    if v > b { return b }
+    return v
+}
+
+// --- a drawing ------------------------------------------------------------------------------------
+
+// A shape: 0 its kind (0 everywhere, 1 a box, 2 a disc), 1-2 its middle at
+// the last frame, 3-4 what it goes a frame, 5 its angle then, 6 its turn a
+// frame, 7-8 half its size, 9 its distance, 10 what it is painted with, 11 the
+// size of that, 12 its share, 13-15 one colour, 16-18 the other, 19 a seed.
+make_shape(k: int, z: float, everywhere: bool) {
+    s = (g_shapes as float[])[k * SHAPE..(k + 1) * SHAPE]
+    s[0] = 1.0
+    if chance() < 0.35 { s[0] = 2.0 }
+    if everywhere { s[0] = 0.0 }
+    s[1] = between(0.0, OW * 1.0)
+    s[2] = between(0.0, OH * 1.0)
+    s[3] = 0.0 - g_aside_x / z
+    s[4] = 0.0 - g_aside_y / z
+    s[5] = between(0.0, 6.2831853)
+    s[6] = 0.0
+    if !everywhere {
+        way = chance()
+        if way < 0.25 {
+            // It goes with the camera.
+            s[3] = 0.0
+            s[4] = 0.0
+        } else if way < 0.5 {
+            s[3] = s[3] + between(0.0 - 6.0, 6.0)
+            s[4] = s[4] + between(0.0 - 3.0, 3.0)
+        }
+        if chance() < 0.2 { s[6] = between(0.0 - 0.3, 0.3) }
+    }
+    s[7] = over_octaves(1.5, 16.0)
+    s[8] = over_octaves(1.5, 16.0)
+    if chance() < 0.3 { s[7] = over_octaves(0.12, 1.5) }      // a post, a wire
+    if chance() < 0.3 && !everywhere {
+        // Upright, or level.
+        s[5] = 0.0
+        if chance() < 0.5 { s[5] = 1.5707963 }
+    }
+    s[9] = z
+    s[10] = floor(between(0.0, 5.0))
+    s[11] = over_octaves(1.0, 14.0)
+    s[12] = between(0.15, 0.6)
+    light = over_octaves(0.02, 1.6)
+    if chance() < 0.04 { light = light * 20.0 }
+    other = light * over_octaves(0.15, 6.0)
+    c = 0
+    while c < 3 {
+        s[13 + c] = light * between(0.6, 1.4)
+        s[16 + c] = other * between(0.6, 1.4)
+        c = c + 1
+    }
+    s[19] = floor(between(1.0, 5000.0))
+}
+
+make_drawing(seed: int) {
+    g_seed = 1 + (seed as long) * (7919 as long) % (2147483646 as long)
+    k = 0
+    while k < 5 {
+        _c = chance()
+        k = k + 1
+    }
+    far = over_octaves(8.0, 60.0)
+    g_aside_x = 0.0
+    g_aside_y = 0.0
+    way = chance()
+    if way > 0.35 {
+        speed = between(0.0, 1.5)
+        if way > 0.7 { speed = over_octaves(1.5, 20.0) }
+        turned = between(0.0 - 0.4, 0.4)
+        if chance() < 0.5 { turned = turned + 3.14159265 }
+        g_aside_x = speed * cos(turned) * far
+        g_aside_y = speed * sin(turned) * far
+    }
+    g_count = 2 + floor(between(0.0, MOST_SHAPES - 2.0)) as int
+    make_shape(0, far, true)
+    // Nearer and nearer.
+    z = far
+    k = 1
+    while k < g_count {
+        z = z * between(0.72, 0.97)
+        make_shape(k, z, false)
+        k = k + 1
+    }
+    sh = (g_shade as float[])[0..6]
+    sh[0] = 1.0
+    if chance() < 0.4 { sh[0] = between(0.15, 0.7) }
+    turned = between(0.0, 6.2831853)
+    sh[1] = cos(turned)
+    sh[2] = sin(turned)
+    sh[3] = between(10.0, 40.0) * sh[1] + between(8.0, 28.0) * sh[2]
+    sh[4] = between(0.0 - 5.0, 5.0)
+    sh[5] = over_octaves(0.3, 4.0)
+    // In one of four nothing moves at all, which is what a player looks at
+    // longest.
+    g_quiet = chance() < 0.25
+    if g_quiet {
+        g_aside_x = 0.0
+        g_aside_y = 0.0
+        sh[4] = 0.0
+        k = 0
+        while k < g_count {
+            s = (g_shapes as float[])[k * SHAPE..(k + 1) * SHAPE]
+            s[3] = 0.0
+            s[4] = 0.0
+            s[6] = 0.0
+            k = k + 1
+        }
+    }
+}
+
+spot(x: float, y: float, seed: float) -> float {
+    // A cell's own number, in whole numbers.
+    n = ((x + 5000.0) as long) * (73856093 as long) + ((y + 5000.0) as long) * (19349663 as long) + (seed as long) * (83492791 as long)
+    n = n % (2147483647 as long)
+    if n < 0 { n = n + (2147483647 as long) }
+    n = (n * (48271 as long)) % (2147483647 as long)
+    return (n as float) / 2147483647.0
+}
+
+// How much of a shape's second colour is at (u, v) of it, in pixels.
+painted(kind: int, u: float, v: float, wide: float, share: float, seed: float) -> float {
+    a = u / wide
+    b = v / wide
+    if kind == 1 {
+        if a - floor(a) < share { return 1.0 }
+        return 0.0
+    }
+    if kind == 2 {
+        n = (floor(a) + floor(b)) as int
+        if n % 2 != 0 { return 1.0 }
+        return 0.0
+    }
+    if kind == 3 { return 0.5 + 0.25 * (sin(a * 3.0) + sin(b * 3.0)) }
+    if kind == 4 { return spot(floor(a), floor(b), seed) }
+    return 0.0
+}
+
+// What stands at (px, py) of the frame, `t` frames before the last (0 or
+// less), into g_sight.
+sight(px: float, py: float, t: float) {
+    out = (g_sight as float[])[0..6]
+    k = g_count - 1
+    while k >= 0 {
+        s = (g_shapes as float[])[k * SHAPE..(k + 1) * SHAPE]
+        dx = px - (s[1] + s[3] * t)
+        dy = py - (s[2] + s[4] * t)
+        angle = s[5] + s[6] * t
+        ca = cos(angle)
+        sa = sin(angle)
+        u = dx * ca + dy * sa
+        v = dy * ca - dx * sa
+        inside = s[0] == 0.0
+        if s[0] == 1.0 { inside = absf(u) < s[7] && absf(v) < s[8] }
+        if s[0] == 2.0 { inside = u * u + v * v < s[7] * s[7] }
+        if inside {
+            m = painted(s[10] as int, u, v, s[11], s[12], s[19])
+            dark = 1.0
+            sh = (g_shade as float[])[0..6]
+            if sh[0] < 1.0 {
+                d = (px * sh[1] + py * sh[2] - sh[3] - sh[4] * t) / sh[5]
+                dark = sh[0] + (1.0 - sh[0]) * clamped(d + 0.5, 0.0, 1.0)
+            }
+            out[0] = (s[13] + (s[16] - s[13]) * m) * dark
+            out[1] = (s[14] + (s[17] - s[14]) * m) * dark
+            out[2] = (s[15] + (s[18] - s[15]) * m) * dark
+            out[3] = s[9]
+            // The same place of it a frame before.
+            before = angle - s[6]
+            cb = cos(before)
+            sb = sin(before)
+            out[4] = s[1] + s[3] * (t - 1.0) + u * cb - v * sb
+            out[5] = s[2] + s[4] * (t - 1.0) + u * sb + v * cb
+            return
+        }
+        k = k - 1
+    }
+}
+
+halton(index: int, base: int) -> float {
+    result = 0.0
+    f = 1.0 / (base as float)
+    i = index
+    while i > 0 {
+        result = result + f * ((i % base) as float)
+        i = i / base
+        f = f / (base as float)
+    }
+    return result
+}
+
+half_of(v: float) -> float { return core.half_value(core.half_bits(v)) }
+
+draw(t: float, sw: int, sh: int, jx: float, jy: float, light: *ShaderImage, depth: *ShaderImage, motion: *ShaderImage) {
+    out = (g_sight as float[])[0..6]
+    y = 0
+    while y < sh {
+        x = 0
+        while x < sw {
+            px = (x + 0.5 - jx) * OW / sw
+            py = (y + 0.5 - jy) * OH / sh
+            sight(px, py, t)
+            image_set(light, x, y, half_of(out[0]), half_of(out[1]), half_of(out[2]), 1.0)
+            image_set(depth, x, y, NEAR / out[3], 0.0, 0.0, 1.0)
+            image_set(motion, x, y, half_of((px - out[4]) / OW), half_of((py - out[5]) / OH), 0.0, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// The right light of a pixel, folded, in YCoCg, as the renderer averages a
+// pixel's samples.
+right(x: int, y: int, t: float) -> vec3 {
+    out = (g_sight as float[])[0..6]
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    k = 0
+    while k < 25 {
+        sight(x + ((k % 5) + 0.5) / 5.0, y + ((k / 5) + 0.5) / 5.0, t)
+        c = taa.fold(vec3(out[0], out[1], out[2]), 1.0)
+        r = r + c.x / 25.0
+        g = g + c.y / 25.0
+        b = b + c.z / 25.0
+        k = k + 1
+    }
+    return taa.to_ycocg(vec3(r, g, b))
+}
+
+// What `n` says of the evidence.
+say_of(n: *Network, t: Told, x: ptr, y: ptr) -> vec4 {
+    if n == null || t.stays != 1.0 { return vec4(vec3(0.0, 0.0, 0.0), 0.0) }
+    given = (x as float[])[0..INPUTS]
+    evidence(t, given)
+    neural.evaluate(n, x, y)
+    s = (y as float[])[0..SAYS]
+    return vec4(vec3(s[0], s[1], s[2]), 0.0)
+}
+
+evidence(t: Told, given: float[]) {
+    given[0] = t.a.x
+    given[1] = t.a.y
+    given[2] = t.a.z
+    given[3] = t.a.w
+    given[4] = t.b.x
+    given[5] = t.b.y
+    given[6] = t.b.z
+    given[7] = t.b.w
+    given[8] = t.c.x
+    given[9] = t.c.y
+    given[10] = t.c.z
+    given[11] = t.c.w
+    given[12] = t.d.x
+    given[13] = t.d.y
+    given[14] = t.d.z
+    given[15] = t.d.w
+}
+
+// A drawing's frames gathered with `n` (null for the rules alone). Where
+// `every` is over 0, one pixel in that many is kept to learn from; the mean of
+// what the last frames are off by, in steps of 255 of the root of the folded
+// light, comes back.
+gathered(seed: int, n: *Network, every: int) -> float {
+    make_drawing(seed)
+    sw = 24
+    pick = chance()
+    if pick > 0.35 { sw = 32 }
+    if pick > 0.6 { sw = 28 }
+    if pick > 0.75 { sw = 36 }
+    if pick > 0.9 { sw = 16 }
+    sh = sw * 3 / 4
+    scale = (OW * 1.0) / sw
+    length = 10 + (chance() * 30.0) as int
+    // A picture that stands gathers for longer than any other.
+    if g_quiet { length = 10 + (chance() * 60.0) as int }
+    round = upscaletime.nudge_places(scale)
+    usual = upscaletime.near_mean(scale, scale)
+    light = image_new(sw, sh)
+    depth = image_new(sw, sh)
+    motion = image_new(sw, sh)
+    past = image_new(OW, OH)
+    next = image_new(OW, OH)
+    x_in = calloc(INPUTS, 8)
+    y_out = calloc(SAYS, 8)
+    off = 0.0
+    counted = 0.0
+    f = 0
+    while f < length {
+        t = (f - length + 1) * 1.0
+        jx = halton(f % round + 1, 2) - 0.5
+        jy = halton(f % round + 1, 3) - 0.5
+        draw(t, sw, sh, jx, jy, light, depth, motion)
+        m = mat4_rows(vec4(vec3(1.0, 0.0, 2.0 * g_aside_x / OW / NEAR), 0.0 - 2.0 * jx / sw),
+                      vec4(vec3(0.0, 1.0, 2.0 * g_aside_y / OH / NEAR), 0.0 - 2.0 * jy / sh), vec4(vec3(0.0, 0.0, 1.0), 0.0),
+                      vec4(vec3(0.0, 0.0, 0.0), 1.0))
+        fresh = 0.0
+        if f == 0 { fresh = 1.0 }
+        y = 0
+        while y < OH {
+            x = 0
+            while x < OW {
+                uv = vec2((x + 0.5) / OW, (y + 0.5) / OH)
+                p = upscaletime.told(uv, texture_of(light), texture_of(depth), texture_of(motion), texture_of(past), vec2(sw * 1.0, sh * 1.0),
+                                     vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, 1.0, usual, vec2(1.0 / NEAR, 0.0), m)
+                got = upscaletime.settled(p, say_of(n, p, x_in, y_out), usual, 1.0)
+                image_set(next, x, y, half_of(got.x), half_of(got.y), half_of(got.z), half_of(got.w))
+                keep = every > 0 && p.stays == 1.0 && p.frames > 0.0 && g_held + 2 <= g_room && x < OW - 1 && y < OH - 1
+                if keep { keep = chance() * every < 1.0 }
+                if keep {
+                    // With the one beside it, or the one under it.
+                    bx = x + 1
+                    by = y
+                    if chance() < 0.5 {
+                        bx = x
+                        by = y + 1
+                    }
+                    uv = vec2((bx + 0.5) / OW, (by + 0.5) / OH)
+                    q = upscaletime.told(uv, texture_of(light), texture_of(depth), texture_of(motion), texture_of(past), vec2(sw * 1.0, sh * 1.0),
+                                         vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, 1.0, usual, vec2(1.0 / NEAR, 0.0), m)
+                    if q.stays == 1.0 && q.frames > 0.0 {
+                        remember(p, right(x, y, t), usual)
+                        remember(q, right(bx, by, t), usual)
+                    }
+                }
+                if every == 0 && f >= length - 4 {
+                    a = taa.from_ycocg(right(x, y, t))
+                    b = taa.fold(vec3(got.x, got.y, got.z), 1.0)
+                    off = off + absf(root(a.x) - root(b.x)) + absf(root(a.y) - root(b.y)) + absf(root(a.z) - root(b.z))
+                    counted = counted + 3.0
+                    (g_picture as float[])[0..OW * OH * 2][y * OW + x] = root(b.y) * 255.0
+                    (g_picture as float[])[0..OW * OH * 2][OW * OH + y * OW + x] = root(a.y) * 255.0
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        swap = past
+        past = next
+        next = swap
+        f = f + 1
+    }
+    image_free(light)
+    image_free(depth)
+    image_free(motion)
+    image_free(past)
+    image_free(next)
+    free(x_in)
+    free(y_out)
+    if counted == 0.0 { return 0.0 }
+    g_bends = combed()
+    return off / counted * 255.0
+}
+
+// A pixel's evidence, its colours and the right one, kept to learn from.
+remember(p: Told, want: vec3, usual: float) {
+    rows = (g_rows as f32[])[0..g_room * ROW]
+    at = g_held * ROW
+    given = calloc(INPUTS, 8) as float[]
+    evidence(p, given[0..INPUTS])
+    k = 0
+    while k < INPUTS {
+        rows[at + k] = given[k] as f32
+        k = k + 1
+    }
+    free(given as ptr)
+    put3(rows, at + 16, p.curve)
+    put3(rows, at + 19, p.near)
+    put3(rows, at + 22, p.past)
+    put3(rows, at + 25, p.held)
+    put3(rows, at + 28, want)
+    rows[at + 31] = p.knows as f32
+    rows[at + 32] = p.frames as f32
+    rows[at + 33] = p.filled as f32
+    rows[at + 34] = usual as f32
+    g_held = g_held + 1
+}
+
+// How much more the last picture bends than the right one, where it does, as
+// tests/test_upscale_time measures a comb.
+bend(from: int, i: int, along: int) -> float {
+    a = (g_picture as float[])[0..OW * OH * 2]
+    return absf(2.0 * a[from + i] - a[from + i - along] - a[from + i + along])
+}
+combed() -> float {
+    sum = 0.0
+    y = 1
+    while y < OH - 1 {
+        x = 1
+        while x < OW - 1 {
+            i = y * OW + x
+            sum = sum + most_of(bend(0, i, 1) - bend(OW * OH, i, 1), 0.0) + most_of(bend(0, i, OW) - bend(OW * OH, i, OW), 0.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return sum / (OW * OH * 2.0)
+}
+
+root(v: float) -> float { if v <= 0.0 { return 0.0 } return sqrt(v) }
+put3(rows: f32[], at: int, c: vec3) {
+    rows[at] = c.x as f32
+    rows[at + 1] = c.y as f32
+    rows[at + 2] = c.z as f32
+}
+
+// --- learning -------------------------------------------------------------------------------------
+
+// The weights while they learn: three layers, each a row of its inputs and a
+// bias for each output, in one run of doubles; what they are pushed by, and
+// Adam's two means (Kingma and Ba, 2015).
+struct Learner {
+    size: int
+    w: ptr
+    g: ptr
+    m: ptr
+    v: ptr
+    steps: int
+    xs: ptr         // the numbers of each layer, WIDTH apiece, for each of a pair
+    back: ptr       // and what each is pushed by
+}
+
+layer_in(l: int) -> int { return if l == 0 { INPUTS } else { WIDTH } }
+layer_out(l: int) -> int { return if l == HIDDEN { SAYS } else { WIDTH } }
+layer_from(l: int) -> int {
+    at = 0
+    k = 0
+    while k < l {
+        at = at + layer_out(k) * (layer_in(k) + 1)
+        k = k + 1
+    }
+    return at
+}
+
+learner_new() -> *Learner {
+    q = heap.new(Learner)
+    q.size = layer_from(HIDDEN + 1)
+    q.w = calloc(q.size, 8)
+    q.g = calloc(q.size, 8)
+    q.m = calloc(q.size, 8)
+    q.v = calloc(q.size, 8)
+    q.steps = 0
+    q.xs = calloc(2 * (HIDDEN + 2) * WIDTH, 8)
+    q.back = calloc((HIDDEN + 2) * WIDTH, 8)
+    w = (q.w as float[])[0..q.size]
+    // He's even spread for a rectifier; the last layer noughts, so it starts
+    // as the rules alone.
+    l = 0
+    while l < HIDDEN {
+        reach = sqrt(6.0 / layer_in(l))
+        at = layer_from(l)
+        o = 0
+        while o < layer_out(l) {
+            i = 0
+            while i < layer_in(l) {
+                w[at + i] = between(0.0 - reach, reach)
+                i = i + 1
+            }
+            at = at + layer_in(l) + 1
+            o = o + 1
+        }
+        l = l + 1
+    }
+    return q
+}
+
+learner_free(q: *Learner) {
+    free(q.w)
+    free(q.g)
+    free(q.m)
+    free(q.v)
+    free(q.xs)
+    free(q.back)
+    heap.free(q)
+}
+
+// What a pixel and the one beside it are off by, and what that pushes the
+// weights by: each one's own error, and what the two are apart by that the
+// right two are not. With no more than the first, every other pixel a step too
+// light costs what the whole picture a step too light does, and the network
+// leaves combs.
+//
+// The root of the squares, not the squares: a pixel four times as far off
+// counts for four and not for sixteen, or a few edges are all it learns.
+// Rounded under a step of 255 (Charbonnier et al., 1994).
+pair(q: *Learner, r: f32[], at: int) -> float {
+    a = forward(q, r, at, 0)
+    b = forward(q, r, at + ROW, 1)
+    d = vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+    of_a = rounded(a)
+    of_b = rounded(b)
+    of_d = rounded(d)
+    backward(q, r, at, 0, vec3(a.x / of_a + d.x / of_d, a.y / of_a + d.y / of_d, a.z / of_a + d.z / of_d))
+    backward(q, r, at + ROW, 1, vec3(b.x / of_b - d.x / of_d, b.y / of_b - d.y / of_d, b.z / of_b - d.z / of_d))
+    return of_a + of_b + of_d
+}
+rounded(e: vec3) -> float { return sqrt(e.x * e.x + e.y * e.y + e.z * e.z + ROUNDED * ROUNDED) }
+
+// What the eye makes of a step of light goes as one over its root.
+eye(r: f32[], at: int) -> float { return 1.0 / sqrt((r[at + 28] as float) + 0.02) }
+
+// What the network makes a sample off by, as the eye sees it. `slot` is which
+// of the two of a pair keeps its numbers.
+forward(q: *Learner, r: f32[], at: int, slot: int) -> vec3 {
+    w = (q.w as float[])[0..q.size]
+    xs = (q.xs as float[])[slot * (HIDDEN + 2) * WIDTH..(slot + 1) * (HIDDEN + 2) * WIDTH]
+    i = 0
+    while i < INPUTS {
+        xs[i] = r[at + i] as float
+        i = i + 1
+    }
+    l = 0
+    p = 0
+    while l <= HIDDEN {
+        ins = layer_in(l)
+        o = 0
+        while o < layer_out(l) {
+            sum = w[p + ins]
+            i = 0
+            while i < ins {
+                sum = sum + w[p + i] * xs[l * WIDTH + i]
+                i = i + 1
+            }
+            if l < HIDDEN && sum < 0.0 { sum = 0.0 }
+            xs[(l + 1) * WIDTH + o] = sum
+            p = p + ins + 1
+            o = o + 1
+        }
+        l = l + 1
+    }
+    s = said(r, at, xs[(HIDDEN + 1) * WIDTH..(HIDDEN + 1) * WIDTH + SAYS])
+    weight = eye(r, at)
+    return vec3(weight * (settled_of(r, at, s, 0) - (r[at + 28] as float)), weight * (settled_of(r, at, s, 1) - (r[at + 29] as float)),
+                weight * (settled_of(r, at, s, 2) - (r[at + 30] as float)))
+}
+
+// What the network's three numbers come to for one sample, as `settled` has it.
+struct Said {
+    filled: float
+    k: float
+    worth: float
+    turn: float
+    below: float
+    share: float
+    keep: float
+}
+said(r: f32[], at: int, out: float[]) -> Said {
+    usual = r[at + 34] as float
+    filled = clamped((r[at + 33] as float) + out[1], 0.0, 1.0)
+    k = usual * (1.0 - filled) + (r[at + 31] as float) * filled
+    worth = (r[at + 32] as float) * usual
+    w0 = k / (k + worth)
+    turn = exp(clamped(out[0], 0.0 - 6.0, 6.0))
+    below = 1.0 - w0 + w0 * turn
+    return Said { filled: filled, k: k, worth: worth, turn: turn, below: below, share: w0 * turn / below, keep: clamped(out[2], 0.0, 1.0) }
+}
+settled_of(r: f32[], at: int, s: Said, c: int) -> float {
+    now = (r[at + 16 + c] as float) * (1.0 - s.filled) + (r[at + 19 + c] as float) * s.filled
+    held = (r[at + 25 + c] as float) * (1.0 - s.keep) + (r[at + 22 + c] as float) * s.keep
+    return held + (now - held) * s.share
+}
+
+// What pushing a sample's error by `by` pushes the weights by.
+backward(q: *Learner, r: f32[], at: int, slot: int, by: vec3) {
+    w = (q.w as float[])[0..q.size]
+    xs = (q.xs as float[])[slot * (HIDDEN + 2) * WIDTH..(slot + 1) * (HIDDEN + 2) * WIDTH]
+    top = (HIDDEN + 1) * WIDTH
+    s = said(r, at, xs[top..top + SAYS])
+    knows = r[at + 31] as float
+    usual = r[at + 34] as float
+    rough = (r[at + 33] as float) + xs[top + 1]
+    filled = s.filled
+    k = s.k
+    worth = s.worth
+    turn = s.turn
+    below = s.below
+    share = s.share
+    keep = s.keep
+    weight = eye(r, at)
+    by_share = 0.0
+    by_filled = 0.0
+    by_keep = 0.0
+    c = 0
+    while c < 3 {
+        curve = r[at + 16 + c] as float
+        near = r[at + 19 + c] as float
+        past = r[at + 22 + c] as float
+        held0 = r[at + 25 + c] as float
+        now = curve + (near - curve) * filled
+        held = held0 + (past - held0) * keep
+        push = weight * by.x
+        if c == 1 { push = weight * by.y }
+        if c == 2 { push = weight * by.z }
+        by_share = by_share + push * (now - held)
+        by_filled = by_filled + push * share * (near - curve)
+        by_keep = by_keep + push * (1.0 - share) * (past - held0)
+        c = c + 1
+    }
+    by_filled = by_filled + by_share * turn / (below * below) * worth / ((k + worth) * (k + worth)) * (knows - usual)
+    // A clamp passes on what would bring it back inside.
+    if rough <= 0.0 && by_filled > 0.0 || rough >= 1.0 && by_filled < 0.0 { by_filled = 0.0 }
+    if xs[top + 2] <= 0.0 && by_keep > 0.0 || xs[top + 2] >= 1.0 && by_keep < 0.0 { by_keep = 0.0 }
+    back = (q.back as float[])[0..(HIDDEN + 2) * WIDTH]
+    // Where it makes no odds, the rules as they are.
+    back[top] = by_share * share * (1.0 - share) + 0.00001 * xs[top]
+    back[top + 1] = by_filled + 0.00001 * xs[top + 1]
+    back[top + 2] = by_keep + 0.00001 * xs[top + 2]
+    g = (q.g as float[])[0..q.size]
+    l = HIDDEN
+    i = 0
+    o = 0
+    while l >= 0 {
+        ins = layer_in(l)
+        p = layer_from(l)
+        i = 0
+        while i < ins {
+            back[l * WIDTH + i] = 0.0
+            i = i + 1
+        }
+        o = 0
+        while o < layer_out(l) {
+            d = back[(l + 1) * WIDTH + o]
+            if l < HIDDEN && xs[(l + 1) * WIDTH + o] <= 0.0 { d = 0.0 }
+            if d != 0.0 {
+                i = 0
+                while i < ins {
+                    g[p + i] = g[p + i] + d * xs[l * WIDTH + i]
+                    back[l * WIDTH + i] = back[l * WIDTH + i] + d * w[p + i]
+                    i = i + 1
+                }
+                g[p + ins] = g[p + ins] + d
+            }
+            p = p + ins + 1
+            o = o + 1
+        }
+        l = l - 1
+    }
+}
+
+step(q: *Learner, count: int, rate: float) {
+    w = (q.w as float[])[0..q.size]
+    g = (q.g as float[])[0..q.size]
+    m = (q.m as float[])[0..q.size]
+    v = (q.v as float[])[0..q.size]
+    q.steps = q.steps + 1
+    // Adam's own 0.9 and 0.999, their start taken out.
+    t = q.steps * 1.0
+    fix1 = 1.0 - exp(t * (0.0 - 0.10536051565782628))
+    fix2 = 1.0 - exp(t * (0.0 - 0.0010005003335835335))
+    i = 0
+    while i < q.size {
+        d = g[i] / count
+        m[i] = m[i] * 0.9 + d * 0.1
+        v[i] = v[i] * 0.999 + d * d * 0.001
+        w[i] = w[i] - rate * (m[i] / fix1) / (sqrt(v[i] / fix2) + 0.00000001)
+        g[i] = 0.0
+        i = i + 1
+    }
+}
+
+// What the samples are off by under the rules alone, and under the best that
+// could be said of each one, found by trying: no network does better.
+reach() {
+    r = (g_rows as f32[])[0..g_room * ROW]
+    rules = 0.0
+    best = 0.0
+    only_share = 0.0
+    n = 0
+    at = 0
+    while n < 20000 {
+        at = ((chance() * g_held) as int) * ROW
+        least = 1000000.0
+        least_share = 1000000.0
+        a = 0
+        while a <= 12 {
+            f = 0
+            while f <= 4 {
+                k = 0
+                while k <= 4 {
+                    e = off_by(r, at, (a - 6) * 1.0, f * 0.25, k * 0.25)
+                    if e < least { least = e }
+                    k = k + 1
+                }
+                f = f + 1
+            }
+            e = off_by(r, at, (a - 6) * 1.0, r[at + 33] as float, 0.0)
+            if e < least_share { least_share = e }
+            a = a + 1
+        }
+        rules = rules + off_by(r, at, 0.0, r[at + 33] as float, 0.0)
+        best = best + least
+        only_share = only_share + least_share
+        n = n + 1
+    }
+    println("  the rules ${rules / n * 1000.0} thousandths; the most a network could make of them ${best / n * 1000.0}, by the share alone ${only_share / n * 1000.0}")
+}
+
+off_by(r: f32[], at: int, turn: float, filled: float, keep: float) -> float {
+    usual = r[at + 34] as float
+    k = usual * (1.0 - filled) + (r[at + 31] as float) * filled
+    share = k / (k + (r[at + 32] as float) * usual)
+    odds = share * exp(turn)
+    share = odds / (1.0 - share + odds)
+    sum = 0.0
+    c = 0
+    while c < 3 {
+        now = (r[at + 16 + c] as float) * (1.0 - filled) + (r[at + 19 + c] as float) * filled
+        held = (r[at + 25 + c] as float) * (1.0 - keep) + (r[at + 22 + c] as float) * keep
+        e = held + (now - held) * share - (r[at + 28 + c] as float)
+        sum = sum + e * e / ((r[at + 28] as float) + 0.02)
+        c = c + 1
+    }
+    return sqrt(sum)
+}
+
+const BATCH = 256
+const ROUNDED = 0.004
+
+learn(q: *Learner, passes: int, rate0: float, rate1: float) {
+    rows = (g_rows as f32[])[0..g_room * ROW]
+    batches = g_held / BATCH
+    n = 0
+    p = 0
+    while p < passes {
+        sum = 0.0
+        b = 0
+        while b < batches {
+            k = 0
+            while k < BATCH {
+                pick = (chance() * (g_held / 2)) as int
+                sum = sum + pair(q, rows, pick * 2 * ROW)
+                k = k + 2
+            }
+            done = (n * 1.0) / (passes * batches)
+            step(q, BATCH, rate0 + (rate1 - rate0) * done)
+            n = n + 1
+            b = b + 1
+        }
+        println("    pass ${p + 1}: ${sum / (batches * BATCH) * 1000.0} thousandths")
+        p = p + 1
+    }
+}
+
+network_of(q: *Learner) -> *Network {
+    n = neural.new(INPUTS, WIDTH, HIDDEN, SAYS)
+    w = (q.w as float[])[0..q.size]
+    l = 0
+    while l <= HIDDEN {
+        p = layer_from(l)
+        ins = layer_in(l)
+        o = 0
+        while o < layer_out(l) {
+            i = 0
+            while i < ins {
+                _w = neural.set_weight(n, l, o, i, w[p + i])
+                i = i + 1
+            }
+            _b = neural.set_bias(n, l, o, w[p + ins])
+            p = p + ins + 1
+            o = o + 1
+        }
+        l = l + 1
+    }
+    return n
+}
+
+// The network as a module of the engine's, so a program carries its weights
+// and opens no file: the numbers of neural.encode, 32 bits apiece.
+write_module(n: *Network, path: string) -> string {
+    b = neural.encode(n)
+    count = bytes.length(b) / 4
+    text = strbuilder.new(65536)
+    strbuilder.append(text, "// ae3d.upscaleweights: what the upscaler over time's network has learned\n")
+    strbuilder.append(text, "// (ae3d.shaders.upscaletime, #2001). Written by tools/train_upscaler.ae, never\n")
+    strbuilder.append(text, "// by hand: build it and run it with this file's path to make it again.\n\n")
+    strbuilder.append(text, "import std.bytes\nimport ae3d.neural\nimport ae3d.neural (Network)\n\n")
+    strbuilder.append(text, "exports (upscale_weights)\n\n")
+    strbuilder.append(text, "// The network, the caller's to free; null would mean this file is damaged.\n")
+    strbuilder.append(text, "upscale_weights() -> *Network {\n    b = bytes.new(${count * 4})\n    bytes.set_length(b, ${count * 4})\n")
+    strbuilder.append(text, "    i = 0\n    while i < ${count} {\n        bytes.set_le32(b, i * 4, WORDS[i])\n        i = i + 1\n    }\n")
+    strbuilder.append(text, "    n, _why = neural.decode(b)\n    bytes.free(b)\n    return n\n}\n\n")
+    strbuilder.append(text, "const WORDS: int[] = [\n")
+    i = 0
+    while i < count {
+        if i % 8 == 0 { strbuilder.append(text, "    ") }
+        strbuilder.append(text, "${bytes.get_le32(b, i * 4)},")
+        if i % 8 == 7 || i == count - 1 { strbuilder.append(text, "\n") } else { strbuilder.append(text, " ") }
+        i = i + 1
+    }
+    strbuilder.append(text, "]\n")
+    bytes.free(b)
+    return file.write(path, strbuilder.finish(text))
+}
+
+// Drawings it never learned from, the rules alone against the rules and the
+// network.
+const JUDGED = 80
+const APART = 1000000
+
+judge(n: *Network) -> float {
+    rules = 0.0
+    ours = 0.0
+    better = 0
+    worse = 0
+    worst = 0.0
+    // Apart by what the camera does: it stands, goes by less than a pixel and
+    // a half a frame, or by more.
+    kinds = calloc(20, 8) as float[]
+    k = 0
+    while k < JUDGED {
+        a = gathered(APART + k, null, 0)
+        bends = g_bends
+        b = gathered(APART + k, n, 0)
+        speed = sqrt(g_aside_x * g_aside_x + g_aside_y * g_aside_y) / (g_shapes as float[])[0..SHAPE][9]
+        kind = 1
+        if speed > 0.0 { kind = 2 }
+        if speed > 1.5 { kind = 3 }
+        if g_quiet { kind = 0 }
+        kinds[kind * 5] = kinds[kind * 5] + a
+        kinds[kind * 5 + 1] = kinds[kind * 5 + 1] + b
+        kinds[kind * 5 + 2] = kinds[kind * 5 + 2] + 1.0
+        kinds[kind * 5 + 3] = kinds[kind * 5 + 3] + bends
+        kinds[kind * 5 + 4] = kinds[kind * 5 + 4] + g_bends
+        rules = rules + a / JUDGED
+        ours = ours + b / JUDGED
+        if b < a * 0.98 { better = better + 1 }
+        if b > a * 1.02 { worse = worse + 1 }
+        if b - a > worst { worst = b - a }
+        k = k + 1
+    }
+    println("  ${JUDGED} drawings it has not seen: the rules ${rules} steps off, with the network ${ours}; better in ${better}, worse in ${worse}, by ${worst} at the most")
+    k = 0
+    while k < 4 {
+        what = "nothing moving"
+        if k == 1 { what = "the camera standing" }
+        if k == 2 { what = "going slowly" }
+        if k == 3 { what = "going fast" }
+        c = most_of(kinds[k * 5 + 2], 1.0)
+        println("    ${what} (${kinds[k * 5 + 2]}): ${kinds[k * 5] / c} and ${kinds[k * 5 + 1] / c}; bends ${kinds[k * 5 + 3] / c} and ${kinds[k * 5 + 4] / c}")
+        k = k + 1
+    }
+    free(kinds as ptr)
+    return ours / rules
+}
+
+main() {
+    drawings = core.env_int("AE3D_TRAIN_DRAWINGS", 400)
+    rounds = core.env_int("AE3D_TRAIN_ROUNDS", 3)
+    passes = core.env_int("AE3D_TRAIN_PASSES", 6)
+    seed = core.env_int("AE3D_TRAIN_SEED", 1)
+    out = "upscaler.aann"
+    if os.args_count() > 1 { out = os.args_get(1) }
+    g_shapes = calloc(MOST_SHAPES * SHAPE, 8)
+    g_shade = calloc(6, 8)
+    g_sight = calloc(6, 8)
+    g_picture = calloc(OW * OH * 2, 8)
+    g_room = 3000000
+    g_rows = calloc(g_room * ROW, 4)
+    judged = os.getenv("AE3D_TRAIN_JUDGE")
+    if judged != null {
+        n, why = neural.read(judged)
+        if n == null {
+            println(why)
+            exit(1)
+        }
+        _j = judge(n)
+        if string.ends_with(out, ".ae") == 1 { println(write_module(n, out)) }
+        neural.free(n)
+        return
+    }
+    g_seed = 1 + (seed as long) * (104729 as long)
+    q = learner_new()
+    n = null as *Network
+    r = 0
+    while r < rounds {
+        println("round ${r + 1}")
+        // About 1700 pixels by 25 frames a drawing; what a round may add is
+        // its share of the room.
+        room = g_room / rounds * (r + 1)
+        full = g_room
+        g_room = room
+        every = drawings * 90000 / (full / rounds) + 1
+        k = 0
+        while k < drawings {
+            _g = gathered(seed * 100000 + r * drawings + k, n, every)
+            k = k + 1
+        }
+        g_room = full
+        println("  ${g_held} samples")
+        reach()
+        g_seed = 1 + (seed as long) * (104729 as long) + r
+        first = 0.002
+        if r > 0 { first = 0.001 }
+        learn(q, passes, first, 0.0001)
+        neural.free(n)
+        n = network_of(q)
+        _s = judge(n)
+        err = ""
+        if string.ends_with(out, ".ae") == 1 { err = write_module(n, out) } else { err = neural.write(n, out) }
+        if err != "" { println(err) }
+        r = r + 1
+    }
+    neural.free(n)
+    learner_free(q)
+    free(g_shapes)
+    free(g_shade)
+    free(g_sight)
+    free(g_picture)
+    free(g_rows)
+}
