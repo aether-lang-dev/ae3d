@@ -2607,12 +2607,21 @@ lens. What it shows is traced along that ray where the device traces rays
 (`engine.set_ray_reflections`), so it is the scene the other way up; elsewhere
 it is the sky and the reflection probes. A pixel reads the drops only where it
 is less than 1.5 mm wide on the glass, fading from 0.8: a pane further off is
-drawn as dry glass, to the bit.
+drawn as dry glass, to the bit. A small drop, a few pixels across, takes four
+rays a pixel, since its way turns by a good part of the scene from one to the
+next.
 
 What is too fine to be told apart, the wet veil and the dirt that a lens before
-the eye shows, is not shown on a sheet; that is #2114.
+the eye shows, is not shown on a sheet; that is #2114. At 60
+m/s a screen is near clear for it: what is left there is too small for a drop.
 
-@COST2100
+`benchmarks/bench_glass_drops` at 1920x1080 on an RTX 4070 Ti, medians, drops
+against dry glass: 0.12 ms for a screen of 0.9 by 0.1 m 0.6 m from the eye, 0.5
+for a pane that is all of the picture, nothing for one 6 m off. On the CPU the
+water steps in 0.12 ms a frame with 4096 drops at rest and in 0.5 to 0.6 at 60
+m/s. `tests/test_glass_drops.ae` holds the rest.
+
+![Rain on a low screen at rest and on a window, a street behind](images/glass-drops.png)
 
 ### Tone mapping
 
@@ -3540,6 +3549,8 @@ painted on while the game runs, and a model's materials past the 63rd.
 `tests/test_mirror_pictures.ae` holds the image of a gradient to within 5
 percent of the wall itself, and `benchmarks/bench_mirror_room.ae` measures a
 room with a mirror.
+
+![A room with baked light and its image in the mirror on the far wall](images/mirror-room.png)
 
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
 
