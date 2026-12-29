@@ -36,6 +36,9 @@ import ae3d.vkdevice
 import ae3d.vkdesc
 import ae3d.vktargets
 import ae3d.cascades
+import ae3d.core
+import ae3d.shelter
+import ae3d.vkshelter
 import ae3d.vkpipes
 import ae3d.vkpick
 import std.list
@@ -80,7 +83,7 @@ import ae3d.shaders.sea (Water)
 import ae3d.shaders.lettering
 import ae3d.worldtext
 import ae3d.worldtext (WorldText, WorldRun)
-import ae3d.shaders.frame (Eye, KeyLight, Weather, Shadow, ShadowCascades, Grid, Probes, WorldState, Presses, Reflections)
+import ae3d.shaders.frame (Eye, KeyLight, Weather, Shadow, ShadowCascades, Grid, Probes, WorldState, Presses, Overhead, Reflections)
 import ae3d.shaders.lit
 import ae3d.shaders.lit (Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin)
 import ae3d.shaders.throng
@@ -104,6 +107,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, 
     offscreen_width, offscreen_height, draw, draw_range, draw_instance_runs, set_additive, set_shade_size, draw_indirect, draw_cut, draw_pulled, draw_sky, draw_sky_frame, cloud_pass, sky_capture_pass, set_screen_quad, set_blend, set_normal_map, set_emissive_map, set_surface_map, set_layer_maps, set_pose_bank, set_copies_moved, set_damage_mask,
     set_face_culling, set_shadows, shadows, shadow_begin, shadow_draw, shadow_end, shadow_viewport, cascades_done, shadow_done, lighting_done,
     lamp_shadow_begin, lamp_shadow_tile, lamp_static_begin, lamp_copy, lamp_shadow_generation,
+    shelter_begin, shelter_still_begin, shelter_copy, shelter_done, set_shelter_faces,
     clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, set_screen_pass_stage, program_reads_depth, queue_screen_draw, clear_screen_draws,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, meter_source, quoted_screen_pass,
     set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, set_binds, scene_binds, sample_count,
@@ -1993,6 +1997,7 @@ shutdown() {
     vktargets.dlss_output_destroy()
     vktargets.destroy_frame()
     vktargets.destroy_lamp_target()
+    vkshelter.destroy()
     vktargets.destroy_passes()
     vktexture.clear()
     vkdesc.stop()
@@ -2337,6 +2342,12 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     if !g_view_frame && vktargets.shadow_stale() && !vktargets.shadow_remake() {
         println("ae3d: the sun's shadow atlas would not be made again at ${cascades.atlas()} texels: ${vkdevice.last_error()}; the frame goes without the sun's shadows")
     }
+    // What stands over the falling things (#2003), made in the first frame
+    // with something that asks; at another size, once no other frame is being
+    // recorded that names it.
+    if core.shelter_wanted() && vkshelter.stale() && (!g_view_frame || !vkshelter.ready()) && !vkshelter.remake() {
+        println("ae3d: the shelter's map would not be made at ${shelter.atlas()} texels: ${vkdevice.last_error()}; rain and snow fall through what stands over them")
+    }
     // A view's frame is not the window's: the resize waits for the frame it is.
     if g_needs_resize && !g_view_frame {
         if !rebuild(g_pending_width, g_pending_height) {
@@ -2571,7 +2582,7 @@ fn frame_sets_now() -> bool {
     }
     g_frame_sets_named = vkdesc.frame_sets(g_frame, g_default_texture, shadow_view, shadow_sampler, vkrays.structure(vkhost.scene_slot()),
                                            vktargets.lamp_view(), vktargets.lamp_sampler(), g_default_array,
-                                           vkcuts.buffer(), vkcuts.bytes())
+                                           vkcuts.buffer(), vkcuts.bytes(), vkshelter.view(), vkshelter.sampler())
     return g_frame_sets_named
 }
 
@@ -4192,9 +4203,15 @@ shadow_draw(handle: int, texture: int, instances: int, instance_count: int, firs
     draw_pipeline_range(pipeline, handle, tex, instances, instance_count, first_index, index_count)
 }
 
+// Whether the draws into the shelter's map that follow are of what casts no
+// shadow: by the faces it turns to the sky.
+var g_shelter_faces = false
+set_shelter_faces(on: bool) { g_shelter_faces = on }
+
 shadow_pipeline(handle: int, instances: int, instance_count: int) -> ptr {
     pipeline = vkpipes.shadow()
     if pipeline == null { return null }
+    if g_shelter_faces { return vkpipes.shelter() }
     if instances_are_points(instances, instance_count) && vkpipes.point_shadow() != null {
         pipeline = vkpipes.point_shadow()
     } else if vkmesh.skinned(handle) && vkpipes.skinned_shadow() != null {
@@ -4215,15 +4232,52 @@ shadow_viewport(x: int, y: int, size: int) {
 // The lamps' atlas pass (ae3d.lampshadows): opened on the atlas as it was
 // left, for lamp_shadow_tile to clear and draw a face at a time, and closed
 // by shadow_end like the cascades' pass.
-lamp_shadow_begin() -> bool { return lamp_pass_begin(vktargets.lamp_framebuffer()) }
+lamp_shadow_begin() -> bool { return tiles_begin(vktargets.lamp_framebuffer(), vktargets.lamp_atlas()) }
 
 // The lamps' static layer's pass: as the atlas's, on the layer beneath.
-lamp_static_begin() -> bool { return lamp_pass_begin(vktargets.lamp_static_framebuffer()) }
+lamp_static_begin() -> bool { return tiles_begin(vktargets.lamp_static_framebuffer(), vktargets.lamp_atlas()) }
 
-lamp_pass_begin(framebuffer: @keep ptr) -> bool {
+// The shelter's passes (#2003, ae3d.shelter), as the lamps' pair: its still
+// layer's, and the one the shader reads. lamp_shadow_tile clears a tile of
+// either, shadow_viewport names one, shadow_end closes them.
+shelter_still_begin() -> bool { return tiles_begin(vkshelter.still_framebuffer(), vkshelter.side()) }
+
+shelter_begin() -> bool {
+    // What the vertex shaders of the frame before read is written.
+    if vkhost.recording() && !vkhost.pass_open() && vkshelter.ready() {
+        shelter_barrier(vk.PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                        vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+    }
+    return tiles_begin(vkshelter.framebuffer(), vkshelter.side())
+}
+
+// What was drawn into it is there for the vertex shaders that follow: the
+// lamps' pass, which these draws share pipelines with, waits for the pixel
+// shaders alone.
+shelter_done() {
+    if !vkhost.recording() || vkhost.pass_open() || !vkshelter.ready() { return }
+    shelter_barrier(vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, vk.PIPELINE_STAGE_VERTEX_SHADER_BIT, vk.ACCESS_SHADER_READ_BIT)
+}
+
+fn shelter_barrier(src_stages: int, src_access: int, dst_stages: int, dst_access: int) {
+    b = calloc(1, sizeof(VkImageMemoryBarrier))
+    read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    lamp_barrier(b, vkshelter.image(), read, read, src_access, dst_access)
+    vk.vkCmdPipelineBarrier(commands_now(), src_stages, dst_stages, 0, 0, null, 0, null, 1, b)
+    free(b)
+}
+
+// `count` of its tiles as they stand still, copied where the shader reads
+// them (lamp_copy).
+shelter_copy(corners: ptr, count: int, size: int) {
+    if !vkshelter.ready() { return }
+    tiles_copy(vkshelter.still_image(), vkshelter.image(), vk.PIPELINE_STAGE_VERTEX_SHADER_BIT, corners, count, size)
+}
+
+tiles_begin(framebuffer: @keep ptr, size: int) -> bool {
     if !vkhost.recording() || framebuffer == null { return false }
     if vkhost.pass_open() { return false }
-    size = vktargets.lamp_atlas()
     begin_pass(vktargets.lamp_pass(), framebuffer, size, size, 0)
     g_in_shadow_pass = true
     vkhost.set_pass_open(true)
@@ -4270,6 +4324,12 @@ lamp_barrier(at: ptr, image: @keep ptr, old: int, new_layout: int, src_access: i
 // atlas the shader reads: outside any pass, after the static layer's pass
 // wrote them and before the atlas's pass draws what moves over them.
 lamp_copy(corners: ptr, count: int, size: int) {
+    tiles_copy(vktargets.lamp_static_image(), vktargets.lamp_image(), vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, corners, count, size)
+}
+
+// The same from the still layer `still` to the atlas `read_from`, which the
+// shaders of the stage `reader` read.
+tiles_copy(still: @keep ptr, read_from: @keep ptr, reader: int, corners: ptr, count: int, size: int) {
     if !vkhost.recording() || vkhost.pass_open() || count <= 0 || corners == null { return }
     regions = calloc(count, sizeof(VkImageCopy))
     if regions == null { return }
@@ -4299,28 +4359,28 @@ lamp_copy(corners: ptr, count: int, size: int) {
     // The static layer, written by its pass, is read by the copy; the
     // atlas, read by last frame's lit pass and written by its own pass, is
     // written by it.
-    lamp_barrier(barriers, vktargets.lamp_static_image(), read, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    lamp_barrier(barriers, still, read, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                  vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
-    lamp_barrier(second, vktargets.lamp_image(), read, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    lamp_barrier(second, read_from, read, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT, vk.ACCESS_TRANSFER_WRITE_BIT)
     vk.vkCmdPipelineBarrier(commands,
-                            vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                            reader | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                             vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                             vk.PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 2, barriers)
-    vk.vkCmdCopyImage(commands, vktargets.lamp_static_image(), vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      vktargets.lamp_image(), vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions)
+    vk.vkCmdCopyImage(commands, still, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      read_from, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions)
     // Back to the layout both passes and the lit pass take them in: the
     // atlas's copied depths for the draws over them and the lit pass's
     // reads, the static layer's reads done before its pass writes it again.
-    lamp_barrier(barriers, vktargets.lamp_static_image(), vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read, 0,
+    lamp_barrier(barriers, still, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read, 0,
                  vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
-    lamp_barrier(second, vktargets.lamp_image(), vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read,
+    lamp_barrier(second, read_from, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read,
                  vk.ACCESS_TRANSFER_WRITE_BIT,
                  vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                  vk.ACCESS_SHADER_READ_BIT)
     vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT,
                             vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                            vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            reader | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             0, 0, null, 0, null, 2, barriers)
     free(barriers)
     free(regions)
@@ -6942,7 +7002,7 @@ fn upscaler_refused(why: string) -> int {
 // the one they were made from (vkquote.fresh). Their values are set through
 // the scene's blocks, not their cells, so the trees are dropped after.
 lit_fresh() {
-    vs = lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
+    vs = lit.lit_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Overhead {}, Texture { image: null }, Texture { image: null })
     vkquote.fresh(vs, vkspirv.LIT_QUOTED_VERTEX_HASH)
     gpu.shader_free(vs)
     ps = lit.lit_pixel(Draw { lift: 0.0 }, DrawMaterial { alpha: 0.0 }, Surface { shadows: 0 }, Cut { on: 0 },
@@ -6967,7 +7027,7 @@ lit_fresh() {
                          TextureArray { image: null }, Vec4s { data: null }, Reflections { count: 0 }, TextureArray { image: null })
     vkquote.fresh(rq, vkspirv.LIT_RQ_QUOTED_HASH)
     gpu.shader_free(rq)
-    pv = lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
+    pv = lit.lit_plain_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Overhead {}, Texture { image: null }, Texture { image: null })
     vkquote.fresh(pv, vkspirv.LIT_PLAIN_QUOTED_HASH)
     gpu.shader_free(pv)
     dv = lit.lit_depth_vertex(Draw { lift: 0.0 }, Cut { on: 0 }, Skin {}, Eye { far: 0.0 }, DrawMaterial { alpha: 0.0 }, WorldState { light_count: 0 }, Presses { count: 0 }, Texture { image: null })
