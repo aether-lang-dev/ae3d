@@ -497,10 +497,11 @@ before goes on there.
 `tests/test_far_impostor.ae` bakes a tree from a glTF file and holds the
 stand-in to it at that distance: from the side and from above, dry and wet,
 under a high sun and a low one, what it covers, its colour over the whole and
-block by block; that a copse one, two and six rows deep takes as much of the
-sky's light as its trees' own triangles, seen eight times nearer, and is as
-dark; and along a drive at 80 m/s across the change, that no part of the
-picture steps from what the trees alone would show.
+block by block; and along a drive at 80 m/s across the change, that no part of
+the picture steps from what the trees alone would show.
+`tests/test_impostor_copse.ae` holds a copse one row deep and six to its trees'
+own triangles, seen four times nearer: it takes as much of the sky's light, and
+is as dark.
 `benchmarks/bench_far_scenery.ae` measures a wood along a road with and
 without them.
 
