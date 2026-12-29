@@ -141,7 +141,6 @@ A take is not in a figure's snapshot: every peer makes the same takes from the s
 
 - The skin takes up to 256 bones (`skin.MAX_BONES`); `tests/test_skinned_render.ae` holds a 256-bone skeleton drawn on the GPU against the CPU.
 - Animation memory per figure: #990, #992.
-- Motion matching reads trajectory features backwards near a looping take's end: #998.
 - Turning stop captures are classed but never played: #1029.
 - Motion warping (a take's root bent onto a target): #987.
 - Milestone: #855.
