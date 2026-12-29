@@ -1273,6 +1273,12 @@ granular.surface(water, low, core.vec3(high.x, top, high.z))
 - They are drawn between the last two steps, as bodies are:
   `drawn_place(g, id)` is where one is drawn, `place(g, id)` where the last
   step left it.
+- `liquid(e, radius, most, density, viscosity, tension)` is a liquid of your
+  own. `tension` pulls its surface together: a blob in the air goes round and
+  stays in one piece, and what it touches it holds on to. It shows by the size
+  of the drops: 200 N/m for drops 10 cm apart round what is under 14 cm. Up to
+  `3 * density * gravity * d * d`, with `d` how far apart they lie, a pool still
+  comes to rest.
 - `drops_below(g, y)` takes out what falls under `y`. `substeps(g, n)` makes a
   deep heap stiffer. `awake(g)` is how many still move.
 - A body in water should be five drops wide or more: a smaller one may rest on
