@@ -94,17 +94,37 @@
 //   depth_w        the camera's: 1 / view depth is x clip z + y
 //   last_from_now  this frame's clip space, nudge and all, to last frame's
 //                  without its nudge
+//   weights        the network's (ae3d.upscaleweights), as ae3d.neural packs them
+//   learned        1 for the network to be asked, 0 for the rules alone
+//
+// What a network says. The rules above weigh a pixel by counts and ranges that
+// hold for every picture. A small network (ae3d.neural, #2001: sixteen numbers
+// in, two layers of sixteen, three out) is told the same evidence, each as a
+// number of about 0 to 1 (`told`), and says how far to lean from them for this
+// pixel (`settled`): towards this frame or the history, towards the near
+// texels or the curve, and how much the history may keep that this frame has
+// no colour for. It makes no colour. The pixel is still a mean of what the two
+// hold, so nothing it says can put in a picture what was not there, and a
+// network of noughts is the rules to the bit. tools/train_upscaler.ae makes
+// its weights.
+//
+// It is asked as far as the history is read between its pixels (`lost`).
+// Where a pixel stands still nothing is lost by the read, and the mean of the
+// nudge's round is the light over the pixel's own square, which is the answer:
+// what leans from it is off, and a wire that one frame in four draws blinks.
 
 import std.quote
+import ae3d.gpu
 import ae3d.gpu (GpuShader, fragment)
+import ae3d.neural (Sixteen, sixteen, through16)
 import ae3d.shaders.depth (camera_sky, camera_behind)
 import ae3d.shaders.taa (fold, unfold, to_ycocg, from_ycocg, clip_toward)
 import ae3d.shaders.upscale (lobe_weight)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, rgb, xy, xy_v3, mul, min, max, abs, clamp,
-                       exp, exp2, log2, floor, floor_v2, clamp_v2, length_v2, min_v3, max_v3, mix_v3, depth_clip,
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, Vec4s, texture, texel_fetch, rgb, xy, xy_v3, mul, min, max, abs, clamp,
+                       exp, exp2, log2, floor, floor_v2, frag_coord, dfdx_fine, dfdy_fine, clamp_v2, length_v2, min_v3, max_v3, mix_v3, depth_clip,
                        camera_far_depth)
 
-exports (upscale_time, near_mean, frames_kept, nudge_places, view_z, keep_state, read_state, cubic_read, last_place, MOST, HELD_MOST, FILLED,
+exports (upscale_time, Told, told, settled, shifted, near_mean, frames_kept, nudge_places, view_z, keep_state, read_state, cubic_read, last_place, MOST, HELD_MOST, FILLED,
          STEPS, NEAREST, FARTHEST)
 
 // The most frames a history counts for: past it an old frame goes out as a
@@ -220,6 +240,13 @@ cubic_read(history: Texture, at: vec2, size: vec2) -> vec3 {
     return max_v3(cubic * (1.0 / (k_up + k_left + k_mid + k_right + k_down)), vec3(0.0, 0.0, 0.0))
 }
 
+// How bright `t` is at `at`, folded: YCoCg's first alone.
+@quotable
+brightness(t: Texture, at: vec2, exposure: float) -> float {
+    c = fold(rgb(texture(t, at)), exposure)
+    return c.x * 0.25 + c.y * 0.5 + c.z * 0.25
+}
+
 // Where on last frame's screen a point that stands still in the world was
 // (x, y), this frame's at `uv` (nudge and all) and clip depth `z`; and how
 // many times its view depth now it had then (z).
@@ -230,116 +257,230 @@ last_place(last_from_now: mat4, uv: vec2, z: float) -> vec3 {
     return vec3(c.x / w * 0.5 + 0.5, c.y / w * 0.5 + 0.5, w)
 }
 
+// What this frame and the history say of a pixel, before they are averaged:
+// colours folded and in YCoCg.
+struct Told {
+    curve: vec3     // the curve through this frame's texels
+    near: vec3      // the mean of those near the pixel
+    past: vec3      // the history as it was read
+    held: vec3      // and held to this frame's colours
+    knows: float    // what the texels near the pixel know of it
+    frames: float   // how many frames the history counts for
+    lost: float     // how much the history loses by being read between its pixels, 0 on them
+    filled: float   // how far the history fills the gaps between texels
+    z: float        // the surface's view depth
+    own: float      // 1 where it moves of its own
+    stays: float    // 0 with no history, 2 for a thin thing the frame missed, else 1
+    a: vec4         // the same as sixteen numbers of about 0 to 1 (EVIDENCE)
+    b: vec4
+    c: vec4
+    d: vec4
+}
+
+@quotable
+told(uv: vec2, screen: Texture, depth: Texture, velocity: Texture, history: Texture, scene_size: vec2, frame_size: vec2,
+     nudge: vec2, fresh: float, exposure: float, usual: float, depth_w: vec2, last_from_now: mat4) -> Told {
+    // This frame: the pixel's place among the scene's texels, and the
+    // nine about it.
+    aside = vec2(nudge.x / scene_size.x, nudge.y / scene_size.y)
+    here = uv * scene_size + nudge
+    first = floor_v2(here)
+    edge = scene_size - vec2(1.0, 1.0)
+    scale = vec2(frame_size.x / scene_size.x, frame_size.y / scene_size.y)
+    none4 = vec4(vec3(0.0, 0.0, 0.0), 0.0)
+    front = camera_far_depth()
+    front_at = clamp_v2(first, vec2(0.0, 0.0), edge)
+    back = 0.0
+    low = vec3(1000000.0, 1000000.0, 1000000.0)
+    high = vec3(-1000000.0, -1000000.0, -1000000.0)
+    sum = vec3(0.0, 0.0, 0.0)
+    knows = 0.0
+    made = vec3(0.0, 0.0, 0.0)
+    total = 0.0
+    area = 0.0
+    area_of = 0.0
+    y = -1.0
+    while y <= 1.0 {
+        x = -1.0
+        while x <= 1.0 {
+            at = first + vec2(x, y)
+            off = at + vec2(0.5, 0.5) - here
+            texel = clamp_v2(at, vec2(0.0, 0.0), edge)
+            c = to_ycocg(fold(rgb(texel_fetch(screen, texel)), exposure))
+            w = lobe_weight(abs(off.x)) * lobe_weight(abs(off.y))
+            made = made + c * w
+            total = total + w
+            low = min_v3(low, c)
+            high = max_v3(high, c)
+            span = length_v2(off * scale)
+            near = exp(-3.0 * span * span)
+            sum = sum + c * near
+            knows = knows + near
+            wide = exp(0.0 - off.x * off.x - off.y * off.y)
+            area = area + c.x * wide
+            area_of = area_of + wide
+            d = texel_fetch(depth, texel).x
+            back = max(back, view_z(d, depth_w))
+            if camera_behind(front, d, 0.0) {
+                front = d
+                front_at = texel
+            }
+            x = x + 1.0
+        }
+        y = y + 1.0
+    }
+    curve = min_v3(max_v3(made * (1.0 / total), low), high)
+    knows = max(knows, 0.000001)
+    mean = sum * (1.0 / knows)
+    z = view_z(front, depth_w)
+    // The nearest surface's move across the screen, and whether it is the
+    // camera's alone. A half float holds a vector to a 1024th of itself.
+    moved = xy(texel_fetch(velocity, front_at))
+    front_uv = vec2((front_at.x + 0.5) / scene_size.x, (front_at.y + 0.5) / scene_size.y)
+    stood = last_place(last_from_now, front_uv, depth_clip(front))
+    apart = length_v2((front_uv - aside - xy_v3(stood) - moved) * scene_size)
+    own = 0.0
+    if apart * HELD_MOST > 1.0 + length_v2(moved * scene_size) * HELD_MOST / 1024.0 {
+        own = 1.0
+    }
+    before = uv - moved
+    if fresh > 0.5 || before.x < 0.0 || before.x > 1.0 || before.y < 0.0 || before.y > 1.0 {
+        return Told { curve: curve, near: mean, past: curve, held: curve, knows: knows, frames: 0.0, lost: 0.0, filled: 0.0, z: z, own: own,
+                      stays: 0.0, a: none4, b: none4, c: none4, d: none4 }
+    }
+    // What the history saw there, and how it stands to this surface: how
+    // much nearer it is than this one can have been, and how far the two
+    // parted this frame, in the scene's texels.
+    old_at = clamp_v2(floor_v2(before * frame_size), vec2(0.0, 0.0), frame_size - vec2(1.0, 1.0))
+    old_state = texel_fetch(history, old_at).w
+    old = read_state(old_state)
+    could = min(z, clamp(z * stood.z, NEAREST, FARTHEST))
+    nearer = clamp((could - old.x) / could * STEPS - 1.0, 0.0, 1.0)
+    parted = 0.0
+    if nearer > 0.0 {
+        parted = 1.0
+        if old.z < 0.5 {
+            parted = 0.0
+            if abs(depth_w.x) > 0.000000001 {
+                seen = last_place(last_from_now, uv + aside, (1.0 / old.x - depth_w.y) / depth_w.x)
+                parted = length_v2((xy_v3(seen) - before) * scene_size)
+            }
+        }
+    }
+    kept = frames_kept(before * frame_size)
+    frames = min(old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0)), kept)
+    // The history held to this frame's colours.
+    past = to_ycocg(fold(cubic_read(history, before * frame_size, frame_size), exposure))
+    held = clip_toward(past, low, high)
+    stays = 1.0
+    // In front of all nine, and it has nowhere gone: a thin thing they
+    // missed, if what is on two sides of it is farther. It may drift by
+    // less than a texel in all the frames it is held.
+    if nearer >= 1.0 && old.z < 0.5 && parted * HELD_MOST < 1.0 && length_v2(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z) > 0.0001 {
+        limit = frame_size - vec2(1.0, 1.0)
+        beside = scale * 2.0
+        farther = abs(old_state) * (1.0 + 2.0 / STEPS)
+        left = abs(texel_fetch(history, clamp_v2(old_at - vec2(beside.x, 0.0), vec2(0.0, 0.0), limit)).w)
+        right = abs(texel_fetch(history, clamp_v2(old_at + vec2(beside.x, 0.0), vec2(0.0, 0.0), limit)).w)
+        up = abs(texel_fetch(history, clamp_v2(old_at - vec2(0.0, beside.y), vec2(0.0, 0.0), limit)).w)
+        down = abs(texel_fetch(history, clamp_v2(old_at + vec2(0.0, beside.y), vec2(0.0, 0.0), limit)).w)
+        if min(left, right) > farther || min(up, down) > farther {
+            held = past
+            frames = min(old.y, HELD_MOST)
+            z = old.x
+            own = 0.0
+            stays = 2.0
+        }
+    }
+    // The texels near the pixel alone, as far as the history fills the
+    // gaps between them, and else the curve through them.
+    filled = clamp(frames / (FILLED * scale.x * scale.y), 0.0, 1.0)
+    // Whether the light itself has changed. One pixel's history differs from
+    // one frame wherever there is detail; over the width of a few texels that
+    // cancels, and what is left is a shadow that has come or a lamp gone out.
+    // The four taps stand where the Gaussian of the nine has its spread.
+    wx = 0.7 / scene_size.x
+    wy = 0.7 / scene_size.y
+    was = brightness(history, before + vec2(wx, wy), exposure) + brightness(history, before + vec2(wx, 0.0 - wy), exposure) +
+          brightness(history, before + vec2(0.0 - wx, wy), exposure) + brightness(history, before + vec2(0.0 - wx, 0.0 - wy), exposure)
+    changed = was * 0.25 - area / area_of
+    // EVIDENCE: what a network is told (ae3d.neural), each about 0 to 1.
+    range = high.x - low.x
+    room = range + 0.02
+    return Told {
+        curve: curve, near: mean, past: past, held: held, knows: knows, frames: frames,
+        lost: clamp((MOST - 1.0 - kept) / (MOST - 1.0), 0.0, 1.0), filled: filled, z: z, own: own, stays: stays,
+        a: vec4(vec3(1.0 / (1.0 + frames), old.y / MOST, 1.0 / kept * 0.5), filled),
+        b: vec4(vec3(min(knows / usual, 4.0) * 0.25, 1.0 / (scale.x * scale.y), min(length_v2(moved * frame_size), 16.0) * 0.0625), own),
+        c: vec4(vec3(range, min(length_v2(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z), room * 2.0) / (room * 2.0),
+                     clamp((past.x - curve.x) / room, -1.0, 1.0)), clamp((mean.x - curve.x) / room, -1.0, 1.0)),
+        d: vec4(vec3(abs(held.x - curve.x), nearer, clamp(back / z - 1.0, 0.0, 1.0)), clamp(changed / room, -1.0, 1.0))
+    }
+}
+
+// The odds `share` stands for made e^shift times what they are.
+@quotable
+shifted(share: float, shift: float) -> float {
+    odds = share * exp(clamp(shift, -6.0, 6.0))
+    return odds / (1.0 - share + odds)
+}
+
+// The pixel, and what its history keeps beside it. This frame's colour is
+// worth what its texels know of the pixel, the history what its frames did;
+// the curve knows as much of one pixel as of the next. `say` is what a network
+// makes of the evidence, noughts for none: the odds of this frame against the
+// history times e^x, how far to go from the curve to the near texels' mean (y
+// added), and how much of what this frame has no colour for the history keeps
+// (z). It is what the two by two pixels drawn together lean by, not one alone
+// (quad_mean).
+@quotable
+settled(t: Told, say: vec4, usual: float, exposure: float) -> vec4 {
+    if t.stays < 0.5 {
+        return vec4(max_v3(unfold(from_ycocg(t.curve), exposure), vec3(0.0, 0.0, 0.0)), keep_state(t.z, 1.0, t.own))
+    }
+    filled = clamp(t.filled + say.y, 0.0, 1.0)
+    now = mix_v3(t.curve, t.near, filled)
+    knows = usual * (1.0 - filled) + t.knows * filled
+    weight = shifted(knows / (knows + t.frames * usual), say.x)
+    held = mix_v3(t.held, t.past, clamp(say.z, 0.0, 1.0))
+    // The frames the history was worth, as it was weighed.
+    frames = min(knows * (1.0 - weight) / max(weight * usual, 0.00000000000001), t.frames + 1.0)
+    return vec4(max_v3(unfold(from_ycocg(mix_v3(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)),
+                keep_state(t.z, min(floor(frames + 1.5), MOST), t.own))
+}
+
+// The mean of `x` over the two by two pixels a device draws together (Penner,
+// "Shader Amortization using Pixel Quad Message Passing", GPU Pro 2, 2011), as
+// ae3d.shaders.lit has it. At twice the scene's size the two pixels of a texel
+// are told different things by turns all along an edge, and a network that
+// leans by turns draws the edge as a comb. What the four lean together has no
+// such turn in it.
+@quotable
+quad_mean(x: float) -> float {
+    at = frag_coord()
+    toward = vec2(0.5, 0.5) - (floor_v2(at) - floor_v2(at * 0.5) * 2.0)
+    across = x + dfdx_fine(x) * toward.x
+    return across + dfdy_fine(across) * toward.y
+}
+
 upscale_time(screen: Texture, depth: Texture, velocity: Texture, history: Texture, scene_size: vec2, frame_size: vec2,
              nudge: vec2, fresh: float, exposure: float, usual: float, depth_w: vec2,
-             last_from_now: mat4) -> *GpuShader {
-    return fragment("upscale_time") quote | uv: vec2 | {
-        // This frame: the pixel's place among the scene's texels, and the
-        // nine about it.
-        aside = vec2(nudge.x / scene_size.x, nudge.y / scene_size.y)
-        here = uv * scene_size + nudge
-        first = floor_v2(here)
-        edge = scene_size - vec2(1.0, 1.0)
-        scale = vec2(frame_size.x / scene_size.x, frame_size.y / scene_size.y)
-        front = camera_far_depth()
-        front_at = clamp_v2(first, vec2(0.0, 0.0), edge)
-        low = vec3(1000000.0, 1000000.0, 1000000.0)
-        high = vec3(-1000000.0, -1000000.0, -1000000.0)
-        sum = vec3(0.0, 0.0, 0.0)
-        knows = 0.0
-        made = vec3(0.0, 0.0, 0.0)
-        total = 0.0
-        y = -1.0
-        while y <= 1.0 {
-            x = -1.0
-            while x <= 1.0 {
-                at = first + vec2(x, y)
-                off = at + vec2(0.5, 0.5) - here
-                texel = clamp_v2(at, vec2(0.0, 0.0), edge)
-                c = to_ycocg(fold(rgb(texel_fetch(screen, texel)), exposure))
-                w = lobe_weight(abs(off.x)) * lobe_weight(abs(off.y))
-                made = made + c * w
-                total = total + w
-                low = min_v3(low, c)
-                high = max_v3(high, c)
-                span = length_v2(off * scale)
-                near = exp(-3.0 * span * span)
-                sum = sum + c * near
-                knows = knows + near
-                d = texel_fetch(depth, texel).x
-                if camera_behind(front, d, 0.0) {
-                    front = d
-                    front_at = texel
-                }
-                x = x + 1.0
-            }
-            y = y + 1.0
+             last_from_now: mat4, weights: Vec4s, learned: float) -> *GpuShader {
+    s = fragment("upscale_time") quote | uv: vec2 | {
+        t = told(uv, screen, depth, velocity, history, scene_size, frame_size, nudge, fresh, exposure, usual, depth_w, last_from_now)
+        say = vec4(vec3(0.0, 0.0, 0.0), 0.0)
+        // A thin thing the frame missed is the depth's to tell, a pixel with
+        // no history has nothing to weigh, and one that stands still has its
+        // mean.
+        if learned > 0.5 && t.stays == 1.0 && t.lost > 0.0 {
+            y = through16(weights, 0, 4, 2, 1, 0.0, sixteen(t.a, t.b, t.c, t.d))
+            say = vec4(vec3(y.a.x * t.lost, y.a.y * t.lost, y.a.z * t.lost), 0.0)
         }
-        now = min_v3(max_v3(made * (1.0 / total), low), high)
-        knows = max(knows, 0.000001)
-        z = view_z(front, depth_w)
-        // The nearest surface's move across the screen, and whether it is the
-        // camera's alone. A half float holds a vector to a 1024th of itself.
-        moved = xy(texel_fetch(velocity, front_at))
-        front_uv = vec2((front_at.x + 0.5) / scene_size.x, (front_at.y + 0.5) / scene_size.y)
-        stood = last_place(last_from_now, front_uv, depth_clip(front))
-        apart = length_v2((front_uv - aside - xy_v3(stood) - moved) * scene_size)
-        own = 0.0
-        if apart * HELD_MOST > 1.0 + length_v2(moved * scene_size) * HELD_MOST / 1024.0 {
-            own = 1.0
-        }
-        before = uv - moved
-        if fresh > 0.5 || before.x < 0.0 || before.x > 1.0 || before.y < 0.0 || before.y > 1.0 {
-            return vec4(max_v3(unfold(from_ycocg(now), exposure), vec3(0.0, 0.0, 0.0)), keep_state(z, 1.0, own))
-        }
-        // What the history saw there, and how it stands to this surface: how
-        // much nearer it is than this one can have been, and how far the two
-        // parted this frame, in the scene's texels.
-        old_at = clamp_v2(floor_v2(before * frame_size), vec2(0.0, 0.0), frame_size - vec2(1.0, 1.0))
-        old_state = texel_fetch(history, old_at).w
-        old = read_state(old_state)
-        could = min(z, clamp(z * stood.z, NEAREST, FARTHEST))
-        nearer = clamp((could - old.x) / could * STEPS - 1.0, 0.0, 1.0)
-        parted = 0.0
-        if nearer > 0.0 {
-            parted = 1.0
-            if old.z < 0.5 {
-                parted = 0.0
-                if abs(depth_w.x) > 0.000000001 {
-                    seen = last_place(last_from_now, uv + aside, (1.0 / old.x - depth_w.y) / depth_w.x)
-                    parted = length_v2((xy_v3(seen) - before) * scene_size)
-                }
-            }
-        }
-        frames = min(old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0)), frames_kept(before * frame_size))
-        // The history held to this frame's colours.
-        past = to_ycocg(fold(cubic_read(history, before * frame_size, frame_size), exposure))
-        held = clip_toward(past, low, high)
-        state = keep_state(z, min(floor(frames + 1.5), MOST), own)
-        // In front of all nine, and it has nowhere gone: a thin thing they
-        // missed, if what is on two sides of it is farther. It may drift by
-        // less than a texel in all the frames it is held.
-        if nearer >= 1.0 && old.z < 0.5 && parted * HELD_MOST < 1.0 && length_v2(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z) > 0.0001 {
-            limit = frame_size - vec2(1.0, 1.0)
-            wide = scale * 2.0
-            farther = abs(old_state) * (1.0 + 2.0 / STEPS)
-            left = abs(texel_fetch(history, clamp_v2(old_at - vec2(wide.x, 0.0), vec2(0.0, 0.0), limit)).w)
-            right = abs(texel_fetch(history, clamp_v2(old_at + vec2(wide.x, 0.0), vec2(0.0, 0.0), limit)).w)
-            up = abs(texel_fetch(history, clamp_v2(old_at - vec2(0.0, wide.y), vec2(0.0, 0.0), limit)).w)
-            down = abs(texel_fetch(history, clamp_v2(old_at + vec2(0.0, wide.y), vec2(0.0, 0.0), limit)).w)
-            if min(left, right) > farther || min(up, down) > farther {
-                held = past
-                frames = min(old.y, HELD_MOST)
-                state = keep_state(old.x, frames + 1.0, 0.0)
-            }
-        }
-        // The texels near the pixel alone, as far as the history fills the
-        // gaps between them, and else the curve through them, which knows as
-        // much of one pixel as of the next.
-        filled = clamp(frames / (FILLED * scale.x * scale.y), 0.0, 1.0)
-        now = mix_v3(now, sum * (1.0 / knows), filled)
-        knows = usual * (1.0 - filled) + knows * filled
-        weight = knows / (knows + frames * usual)
-        return vec4(max_v3(unfold(from_ycocg(mix_v3(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)), state)
+        return settled(t, vec4(vec3(quad_mean(say.x), quad_mean(say.y), quad_mean(say.z)), 0.0), usual, exposure)
     }
+    // The network's weights in the pass's own set, after its values and its
+    // four pictures.
+    gpu.read_in_place(s)
+    _w = gpu.capture_binding(s, "weights", 0, 5)
+    return s
 }
