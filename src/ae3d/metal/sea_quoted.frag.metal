@@ -559,12 +559,16 @@ static float3 ae3d_shaders_skydome_display_radiance(float3 shown) {
     return float3(ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.x)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.y)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.z)));
 }
 
-static float3 ae3d_shaders_sea_overcast_sky(float3 shown, constant Weather& climate) {
-    if (climate.overcast <= 0.0) {
-        return shown;
+static float3 ae3d_shaders_skydome_covered_sky(float up, float clear, constant Weather& climate) {
+    return ae3d_shaders_skydome_display_radiance(climate.overcast_colour * (0.35 + 0.65 * clear)) * (0.5 + clamp(up, 0.0, 1.0));
+}
+
+static float3 ae3d_shaders_sea_overcast_sky(float3 shown, float up, float clear, constant Weather& climate) {
+    float3 radiance = ae3d_shaders_skydome_display_radiance(shown);
+    if (climate.overcast > 0.0) {
+        radiance = mix(radiance, ae3d_shaders_skydome_covered_sky(up, clear, climate), clamp(climate.overcast, 0.0, 1.0));
     }
-    float luma = dot(shown, float3(0.299, 0.587, 0.114));
-    return mix(shown, climate.overcast_colour * (0.35 + 0.65 * luma), clamp(climate.overcast, 0.0, 1.0));
+    return radiance;
 }
 
 static float2 ae3d_shaders_sea_sea_oct_uv(float3 d_in, float size) {
@@ -643,6 +647,98 @@ static float4 ae3d_shaders_depth_camera_unproject(float2 uv, float depth, consta
     return (eye.inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
 }
 
+static float3 ae3d_shaders_skydome_dusk_sky(float3 dir, float3 sun, float3 sun_colour) {
+    float elevation = sun.y;
+    float day = smoothstep(-0.14, 0.06, elevation);
+    float low = 1.0 - smoothstep(-0.05, 0.35, elevation);
+    float3 zenith_day = float3(0.20, 0.42, 0.85);
+    float3 zenith_dusk = float3(0.16, 0.20, 0.45);
+    float3 zenith_night = float3(0.02, 0.03, 0.08);
+    float3 horizon_day = float3(0.72, 0.82, 0.93);
+    float3 horizon_dusk = float3(1.0, 0.52, 0.22);
+    float3 horizon_night = float3(0.06, 0.07, 0.13);
+    float toward = 0.5 + 0.5 * dot(normalize(float2(dir.x, dir.z) + float2(0.00001)), normalize(float2(sun.x, sun.z) + float2(0.00001)));
+    float3 horizon = mix(horizon_day, horizon_dusk, low * (0.25 + 0.75 * toward * toward));
+    horizon = mix(horizon_night, horizon, day);
+    float3 zenith = mix(zenith_night, mix(zenith_day, zenith_dusk, low), day);
+    float up = clamp(dir.y, 0.0, 1.0);
+    float3 sky_colour = mix(horizon, zenith, pow(up, 0.55));
+    if (dir.y < 0.0) {
+        sky_colour = mix(horizon, horizon * 0.6, clamp(-dir.y * 4.0, 0.0, 1.0));
+    }
+    float cos_angle = dot(dir, sun);
+    float glow = pow(max(cos_angle, 0.0), 4.0) * 0.16 + pow(max(cos_angle, 0.0), 40.0) * 0.5;
+    sky_colour = sky_colour + sun_colour * glow * (0.3 + 0.7 * day) * (1.0 + low * 1.6);
+    return sky_colour;
+}
+
+static float ae3d_shaders_skydome_shown_channel(float x) {
+    float t = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    return t <= 0.0031308 ? t * 12.92 : 1.055 * pow(t, 1.0 / 2.4) - 0.055;
+}
+
+static float3 ae3d_shaders_skydome_shown_of(float3 c) {
+    return float3(ae3d_shaders_skydome_shown_channel(c.x), ae3d_shaders_skydome_shown_channel(c.y), ae3d_shaders_skydome_shown_channel(c.z));
+}
+
+static float ae3d_shaders_skydome_perez(float cos_theta, float gamma, float a, float b, float c, float d, float e) {
+    return (1.0 + a * exp(b / max(cos_theta, 0.01))) * (1.0 + c * exp(d * gamma) + e * cos(gamma) * cos(gamma));
+}
+
+static float ae3d_shaders_skydome_daylight_locus(float x) {
+    return -3.0 * x * x + 2.870 * x - 0.275;
+}
+
+static float3 ae3d_shaders_skydome_daylight(float3 dir_in, float3 sun, float turbidity) {
+    float3 dir = dir_in;
+    float tt = turbidity;
+    float theta_s = acos(clamp(sun.y, 0.0, 1.0));
+    float below = 1.0;
+    if (dir.y < 0.0) {
+        below = mix(1.0, 0.6, clamp(-dir.y * 4.0, 0.0, 1.0));
+        dir = normalize(float3(dir.x, 0.0, dir.z));
+    }
+    float cos_theta = dir.y;
+    float gamma = acos(clamp(dot(dir, sun), -1.0, 1.0));
+    float chi = (4.0 / 9.0 - tt / 120.0) * (3.14159265 - 2.0 * theta_s);
+    float yz_lum = ((4.0453 * tt - 4.9710) * tan(chi) - 0.2155 * tt + 2.4192) * 1000.0;
+    float t1 = theta_s;
+    float t2 = theta_s * theta_s;
+    float t3 = t2 * theta_s;
+    float xz_c = tt * tt * (0.00166 * t3 - 0.00375 * t2 + 0.00209 * t1) + tt * (-0.02903 * t3 + 0.06377 * t2 - 0.03202 * t1 + 0.00394) + (0.11693 * t3 - 0.21196 * t2 + 0.06052 * t1 + 0.25886);
+    float yz_c = tt * tt * (0.00275 * t3 - 0.00610 * t2 + 0.00317 * t1) + tt * (-0.04214 * t3 + 0.08970 * t2 - 0.04153 * t1 + 0.00516) + (0.15346 * t3 - 0.26756 * t2 + 0.06670 * t1 + 0.26688);
+    float lum = yz_lum * ae3d_shaders_skydome_perez(cos_theta, gamma, 0.1787 * tt - 1.4630, -0.3554 * tt + 0.4275, -0.0227 * tt + 5.3251, 0.1206 * tt - 2.5771, -0.0670 * tt + 0.3703) / ae3d_shaders_skydome_perez(1.0, theta_s, 0.1787 * tt - 1.4630, -0.3554 * tt + 0.4275, -0.0227 * tt + 5.3251, 0.1206 * tt - 2.5771, -0.0670 * tt + 0.3703);
+    float cx = xz_c * ae3d_shaders_skydome_perez(cos_theta, gamma, -0.0193 * tt - 0.2592, -0.0665 * tt + 0.0008, -0.0004 * tt + 0.2125, -0.0641 * tt - 0.8989, -0.0033 * tt + 0.0452) / ae3d_shaders_skydome_perez(1.0, theta_s, -0.0193 * tt - 0.2592, -0.0665 * tt + 0.0008, -0.0004 * tt + 0.2125, -0.0641 * tt - 0.8989, -0.0033 * tt + 0.0452);
+    float cy = yz_c * ae3d_shaders_skydome_perez(cos_theta, gamma, -0.0167 * tt - 0.2608, -0.0950 * tt + 0.0092, -0.0079 * tt + 0.2102, -0.0441 * tt - 1.6537, -0.0109 * tt + 0.0529) / ae3d_shaders_skydome_perez(1.0, theta_s, -0.0167 * tt - 0.2608, -0.0950 * tt + 0.0092, -0.0079 * tt + 0.2102, -0.0441 * tt - 1.6537, -0.0109 * tt + 0.0529);
+    cy = clamp(cy, ae3d_shaders_skydome_daylight_locus(cx), ae3d_shaders_skydome_daylight_locus(cx) + 0.005);
+    float3 xyz_c = float3(cx / cy * lum, lum, (1.0 - cx - cy) / cy * lum);
+    float3 lin = float3(3.2406 * xyz_c.x - 1.5372 * xyz_c.y - 0.4986 * xyz_c.z, -0.9689 * xyz_c.x + 1.8758 * xyz_c.y + 0.0415 * xyz_c.z, 0.0557 * xyz_c.x - 0.2040 * xyz_c.y + 1.0570 * xyz_c.z);
+    return max(lin, float3(0.0)) * (2.0e-5 * below);
+}
+
+static float3 ae3d_shaders_skydome_procedural_sky(float3 dir, float3 sun, float3 sun_colour, float turbidity) {
+    float3 dusk = ae3d_shaders_skydome_dusk_sky(dir, sun, sun_colour);
+    float day_share = smoothstep(0.0, 0.25, sun.y);
+    float3 sky_colour = dusk;
+    if (day_share > 0.0) {
+        sky_colour = mix(dusk, ae3d_shaders_skydome_shown_of(ae3d_shaders_skydome_daylight(dir, sun, turbidity)), day_share);
+    }
+    return sky_colour;
+}
+
+static float ae3d_shaders_skydome_clear_brightness(int kind, float3 sky_sun, float3 cloud_sun_colour, float turbidity, texture2d<float> sky_image, sampler ae_smp_sky_image, constant Water& water) {
+    float3 seen = water.sky_colour;
+    if (kind == 1) {
+        float3 hour_sun = normalize(sky_sun);
+        float2 aside = normalize(float2(0.0 - hour_sun.z, hour_sun.x) + float2(0.00001)) * 0.8660254;
+        seen = ae3d_shaders_skydome_procedural_sky(float3(aside.x, 0.5, aside.y), hour_sun, cloud_sun_colour, turbidity);
+    }
+    if (kind == 0) {
+        seen = (sky_image.sample(ae_smp_sky_image, float2(0.125, 0.6666667), level(6.0)).rgb + sky_image.sample(ae_smp_sky_image, float2(0.375, 0.6666667), level(6.0)).rgb + sky_image.sample(ae_smp_sky_image, float2(0.625, 0.6666667), level(6.0)).rgb + sky_image.sample(ae_smp_sky_image, float2(0.875, 0.6666667), level(6.0)).rgb) * 0.25;
+    }
+    return dot(seen, float3(0.299, 0.587, 0.114));
+}
+
 static float3 ae3d_shaders_sea_reflected_sky(float3 ray_in, constant Water& water, texture2d<float> sky_light_map, sampler ae_smp_sky_light_map, texture2d<float> sky_image, sampler ae_smp_sky_image, constant Weather& climate) {
     float3 ray = float3(ray_in.x, abs(ray_in.y), ray_in.z);
     if (water.sky_capture == 1) {
@@ -652,10 +748,12 @@ static float3 ae3d_shaders_sea_reflected_sky(float3 ray_in, constant Water& wate
         float theta = atan2(ray.z, ray.x);
         float phi = asin(clamp(ray.y, -1.0, 1.0));
         float3 shown = sky_image.sample(ae_smp_sky_image, float2((theta + 3.14159265) / 6.28318531, (phi + 1.57079633) / 3.14159265), level(0.0)).rgb;
-        return ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(shown, climate));
+        float whole = ae3d_shaders_skydome_clear_brightness(0, float3(0.0, 1.0, 0.0), float3(0.0), 2.0, sky_image, ae_smp_sky_image, water);
+        return ae3d_shaders_sea_overcast_sky(shown, ray.y, whole, climate);
     }
-    float3 zenith = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour, climate));
-    float3 rim = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.horizon_colour, climate));
+    float clear = dot(water.sky_colour, float3(0.299, 0.587, 0.114));
+    float3 zenith = ae3d_shaders_sea_overcast_sky(water.sky_colour, ray.y, clear, climate);
+    float3 rim = ae3d_shaders_sea_overcast_sky(water.horizon_colour, ray.y, clear, climate);
     return mix(rim, zenith, smoothstep(0.0, 0.35, ray.y));
 }
 
@@ -874,7 +972,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
     }
     shaded = shaded * ae3d_shaders_lit_cloud_shadow(world_pos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
     float3 sun = key.colour * key.intensity * shaded;
-    float3 sky_lit = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour, climate));
+    float3 sky_lit = ae3d_shaders_sea_overcast_sky(water.sky_colour, 0.6666667, dot(water.sky_colour, float3(0.299, 0.587, 0.114)), climate);
     if (water.sky_capture == 1) {
         sky_lit = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_sea_sea_oct_uv(float3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
@@ -994,7 +1092,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
     }
     float underwater_depth = max(0.0, eye_below);
     if (underwater_depth > 0.0) {
-        float3 sky_through = ae3d_shaders_skydome_display_radiance(ae3d_shaders_sea_overcast_sky(water.sky_colour, climate));
+        float3 sky_through = ae3d_shaders_sea_overcast_sky(water.sky_colour, 1.0, dot(water.sky_colour, float3(0.299, 0.587, 0.114)), climate);
         float3 through_sky = mix(sky_through, water.colour * sky_through, 0.35);
         float3 under = normalize(mix(float3(0.0, 1.0, 0.0), norm, 0.35));
         float overhead = clamp(dot(under, -view_dir), 0.0, 1.0);

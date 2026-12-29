@@ -13,6 +13,13 @@ layout(set = 0, binding = 1) uniform sampler2D screen;
 layout(set = 0, binding = 2) uniform sampler2D depth;
 layout(set = 0, binding = 3) uniform sampler2D blur;
 
+float ae3d_shaders_film_film_holds(float alpha) {
+    if (alpha < 1.5) {
+        return clamp(alpha, 0.0, 1.0);
+    }
+    return min(floor(log2(alpha)), 15.0) / 15.0;
+}
+
 bool ae3d_shaders_depth_camera_sky(float d) {
     if ((0.0) == 0.0) {
         return d <= 0.0;
@@ -94,13 +101,20 @@ vec3 ae3d_shaders_ssr_reflection_at(sampler2D screen, sampler2D blur, vec2 uv, f
     return sum * 0.125;
 }
 
+float ae3d_shaders_film_film_share(float alpha) {
+    if (alpha < 1.5) {
+        return 0.0;
+    }
+    return clamp((alpha * exp2(0.0 - floor(log2(alpha))) - 1.002) / 0.996, 0.0, 1.0);
+}
+
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 FragColor;
 
 void main() {
-    vec4 drawn = texture(screen, uv);
-    vec3 scene = drawn.rgb;
-    float holds = drawn.w;
+    vec3 scene = texture(screen, uv).rgb;
+    float film = texelFetch(screen, ivec2((uv * vec2(textureSize(screen, 0)))), 0).w;
+    float holds = ae3d_shaders_film_film_holds(film);
     if (strength <= 0.0 || holds <= 0.002) {
         FragColor = vec4(scene, 1.0);
         return;
@@ -131,7 +145,7 @@ void main() {
         pool = ae3d_shaders_ssr_puddle(vec2(p.x, p.z));
     }
     float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
-    float wet = mix(0.6, 1.0, pool) * road * min(holds, 1.0);
+    float wet = mix(0.6, 1.0, pool) * road * holds;
     float rough = surface_roughness;
     if (surface_roughness < 0.0) {
         rough = mix(0.35, 0.02, pool);
@@ -193,5 +207,6 @@ void main() {
         step_len = step_len * 1.05;
         i = i + 1;
     }
-    FragColor = vec4(scene + hit * (strength * fresnel * wet * edge_fade), 1.0);
+    float hides = min(strength, 1.0) * road * holds * edge_fade;
+    FragColor = vec4(scene * (1.0 - hides * ae3d_shaders_film_film_share(film)) + hit * (strength * fresnel * wet * edge_fade), 1.0);
 }
