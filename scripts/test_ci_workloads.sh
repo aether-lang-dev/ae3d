@@ -722,6 +722,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     bounded() { shift; "$@"; }
     pass() { :; }
     fail() { exit 1; }
+    memory_sound() { return 0; }
     printf '%s\n' '#!/usr/bin/env bash' 'echo physics > "$AE3D_DETERMINISM_TRAIL"' 'echo all checks passed' > build/test_determinism
     printf '%s\n' '#!/usr/bin/env bash' 'echo anim > "$AE3D_ANIM_TRAIL"' 'echo all checks passed' > build/test_net_anim
     chmod +x build/test_*
@@ -749,6 +750,31 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     rmdir build
     cd "$root"
     rmdir "$BUILD_DIR"
+)
+
+# A suite that passes but reads memory it does not own fails; one that was
+# not asked, or read on another system, passes as it did.
+(
+    mkdir -p "$tmp/memory/bin"
+    sed -n '/^memory_env() {/,/^}/p; /^memory_sound() {/,/^}/p' ci.sh > "$tmp/memory/sound.sh"
+    . "$tmp/memory/sound.sh"
+    TIER=suites
+    RUN_LIMIT=60
+    system=Linux
+    uname() { echo "$system"; }
+    bounded() { shift; "$@"; }
+    have_valgrind() { return 0; }
+    printf '%s\n' '#!/usr/bin/env bash' 'if [ -n "${AE3D_EDGES_ONLY:-}" ]; then echo "==1== Invalid read of size 4"; exit 99; fi' 'exit 0' > "$tmp/memory/bin/valgrind"
+    chmod +x "$tmp/memory/bin/valgrind"
+    PATH="$tmp/memory/bin:$PATH"
+    if report="$(memory_sound test_feet_edges)"; then exit 1; fi
+    [[ "$report" == *"Invalid read of size 4"* ]]
+    memory_sound test_knockdowns >/dev/null
+    test -z "$(memory_sound test_items)"
+    system=Darwin
+    test -z "$(memory_sound test_feet_edges)"
+    rm -f "$tmp/memory/bin/valgrind" "$tmp/memory/sound.sh"
+    rmdir "$tmp/memory/bin" "$tmp/memory"
 )
 
 # A high fps from an incomplete run must never win the comparison.
