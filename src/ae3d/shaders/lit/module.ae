@@ -76,7 +76,9 @@ exports (
     // The scene's shadows, light grid and clouds, as the water reads them too (ae3d.shaders.sea).
     ClusterLamp, cluster_of, clustered_light, shadow_factor, lamp_shadow, kelvin_to_rgb, cloud_shadow, fog_height_share, fog_light, guides_wanted,
     // A soft particle's fade at what is behind it, as tests/test_soft_fade.ae runs it.
-    soft_fade
+    soft_fade,
+    // What a pass of the screen's that traces needs (ae3d.shaders.hemisphere).
+    cut_through, cell_random
 )
 
 // ── The draw's block ───────────────────────────────────────────────────
@@ -3269,34 +3271,38 @@ splat_cover(p: vec3, count: int, data: vec4[96]) -> float {
 }
 
 // The screen's occlusion on a surface: in x the light one filtered read of the
-// map at `uv` leaves it, by how much that counts, which is in y; neither
-// where the read is of a surface at another depth than `w`.
+// map at `uv` leaves it, by how much that counts, which is in y; in z what the
+// rays leave it, by the read, which is in w. None where the read is of a
+// surface at another depth than `w`.
 @quotable
-occlusion_read(uv: vec2, w: float, occlusion_map: Texture) -> vec2 {
-    found = xyz(texture(occlusion_map, uv))
-    return if (abs(found.y - w) > 0.05 * w) { splat2(0.0) } else { xz(found) }
+occlusion_read(uv: vec2, w: float, occlusion_map: Texture) -> vec4 {
+    found = texture(occlusion_map, uv)
+    return if (abs(found.y - w) > 0.05 * w) { splat4(0.0) } else { vec4(vec3(found.x, found.z, found.w), 1.0) }
 }
 
-// Mode 2 reads this frame's depth prepass. Mode 1 reprojects history.
+// What the screen's occlusion leaves of the sky's light in x, and what the
+// rays in the same map do in y (1 where there are none).
+// Modes 2 and 3 read this frame's depth prepass, 3 the rays too (#2038).
+// Mode 1 reprojects history.
 // Four filtered reads half a texel off each way are the 3 by 3 tent filter,
 // which is the least that takes in every turn the occlusion's noise gives
 // its neighbours; each read counts only where it is of this surface.
 @quotable
-screen_occlusion(history: int, clip_now: vec4, previous: vec4, occlusion_map: Texture) -> float {
-    clip_prev = if (history == 2) { clip_now } else { previous }
+screen_occlusion(history: int, clip_now: vec4, previous: vec4, occlusion_map: Texture) -> vec2 {
+    clip_prev = if (history >= 2) { clip_now } else { previous }
     if history == 0 || clip_prev.w <= 0.0 {
-        return 1.0
+        return splat2(1.0)
     }
     uv = xy(clip_prev) / clip_prev.w * 0.5 + splat2(0.5)
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
-        return 1.0
+        return splat2(1.0)
     }
     half = splat2(0.5) / texture_size(occlusion_map)
     sum = occlusion_read(uv + vec2(half.x, half.y), clip_prev.w, occlusion_map) +
           occlusion_read(uv + vec2(-half.x, half.y), clip_prev.w, occlusion_map) +
           occlusion_read(uv + vec2(half.x, -half.y), clip_prev.w, occlusion_map) +
           occlusion_read(uv - vec2(half.x, half.y), clip_prev.w, occlusion_map)
-    return if (sum.y > 0.0) { sum.x / sum.y } else { 1.0 }
+    return if (sum.y > 0.0) { vec2(sum.x / sum.y, sum.z / sum.w) } else { splat2(1.0) }
 }
 
 // The octahedral sky map (ae3d.skylight's arithmetic).
@@ -4182,7 +4188,8 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         }
 
         // The sky's light, scaled by what of the sky the point sees.
-        shut = baked * screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
+        by_screen = screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
+        shut = baked * by_screen.x
         under = sky_lit(norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv, world.gi_off, shading.ibl,
                         shading.ibl_intensity, again, sky_irradiance, sky_light, brdf_lut, material.diffuse_transmission,
                         f.FragPos, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps)
@@ -5065,8 +5072,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // The sky's light, scaled by what of the sky the point sees. The
         // rays measure what the bakes did, so of the two the darker counts:
         // times each other, every baked corner was darkened twice (#1908).
-        // What the rays do not hold keeps its bake.
-        if world.ray_occlusion > 0.0 {
+        // What the rays do not hold keeps its bake. Traced here where the map
+        // holds no rays (screen_occlusion), and by what is seen through, which
+        // is not in the depth the map is made from.
+        if world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0) {
             // The mean of four pixels' rays, so it is taken where all four
             // come, those past the rays' reach too.
             hidden = 0.0
@@ -5079,7 +5088,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             if guides_wanted() { shut_in = hidden }
             baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * shut_in, 0.0, 1.0))
         }
-        shut = baked * screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
+        // The rays in the map, and the near contacts the screen's own pass
+        // finds beside them, stand against the bake alike.
+        by_screen = screen_occlusion(eye.history, f.ClipNow, f.ClipPrev, occlusion_map)
+        shut = if (eye.history == 3) { min(baked, min(by_screen.x, by_screen.y)) } else { baked * by_screen.x }
         bounce = splat4(0.0)
         // How far off the two rays below end: as far as the sky's where
         // they meet nothing or are not sent.
