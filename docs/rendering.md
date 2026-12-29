@@ -1119,7 +1119,12 @@ hall's around it. The sky in its faces is drawn without the sun's disc, as
 the sky's own capture is: the key light is the sun, and its highlight is the
 lit pass's own. Drawn into a face, a sun of a few texels at up to 512 times
 the frame's white was spread over the box by the probe's filtered levels, and
-a car carried with its probe read white (#1539).
+a car carried with its probe read white (#1539). For the same reason a light's
+highlight in a face is a fully rough surface's (#2070): where a wet road or a
+polished floor flashes depends on where the eye is, and a flash taken at the
+probe's point would be laid on everything in the box. The light is kept and
+spread, as Unreal draws its reflection captures; what the window shows of the
+road is not changed. A shader of your own reads it as `eye.wide_lights`.
 
 A probe that moves with what it is about, the car a race follows, is
 refreshed: `engine.reflection_probe_set_refresh(e, id, faces)` draws

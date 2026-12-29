@@ -756,7 +756,7 @@ Each uniform, by block (the hand-written name, then the field):
 | `viewProjection`, `prevViewProjection`, `invViewProjection` | `eye.view_projection`, `.prev_view_projection`, `.inv_view_projection` |
 | `viewPos`, `viewDistance`, `jitter`, `screenSize` | `eye.position`, `.far`, `.jitter`, `.screen_size` |
 | `hasSceneDepth`, `viewDepth`, `occlusionHistory` | `eye.depth_on`, `.depth_plane`, `.history` |
-| `captureChannel`, `rayReach`, `rayFrame` | `eye.capture`, `.ray_reach`, `.ray_frame` |
+| `captureChannel`, `rayReach`, `rayFrame`, `filmOut`, `wideLights` | `eye.capture`, `.ray_reach`, `.ray_frame`, `.film`, `.wide_lights` |
 | `hasShadowMap`, `cascadeMatrices`, `cascadeSplits`, `cascadeTexelWorld`, `cascadeCount` | `cascades.on`, `.matrices`, `.splits`, `.texel_world`, `.count` |
 | `clusterDims`, `clusterDepth`, `clusterViewProjection`, `lampShadowBase`, `keyLampSlot` | `grid.dims`, `.depth`, `.view_projection`, `.lamp_base`, `.key_lamp` |
 | `ddgiOn`, `ddgiDims`, `ddgiBase`, `ddgiSpacing`, `ddgiAtlas` | `probes.on`, `.dims`, `.base`, `.spacing`, `.atlas` |
