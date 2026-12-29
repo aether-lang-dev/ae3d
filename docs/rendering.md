@@ -80,9 +80,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   snaps at the loop. A bank's texture is made once, by whichever model over
   it draws first, and every model over that bank draws with it (#1396), so a
   crowd of many figures over shared banks needs one set of images a bank.
-  Made per model, 24 models over one bank were 24 sets, and past the crowd
-  shader's 16 sets in a frame the rest were not drawn
-  (`tests/test_pose_bank_sets.ae`).
+  People who each have a skeleton and takes of their own need a bank each,
+  and there may be any number of them: the sets, and the blocks the draws'
+  values go in, grow with what a frame draws (#2064). They were 16 and 1024
+  a frame, and what came after was not drawn: 24 people over 24 banks were
+  16 (`tests/test_pose_bank_sets.ae`).
 - **A data-oriented ECS** (`ae3d.ecs`): entities as integer handles, components
   in dense columns a system walks in one pass, a crowd rendering straight from
   the position column's buffer. The crowd step, separation grid and
