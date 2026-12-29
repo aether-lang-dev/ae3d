@@ -1,0 +1,239 @@
+// ae3d.groundmarks -- what something pressed on the ground leaves there as it
+// goes (docs/rendering.md): a sliding tyre's rubber (ae3d.car), a dragged
+// crate's scrape, a sledge's runners, claws, a chalk line. Many things may
+// leave marks at once, each on lines of its own, all drawn as one model:
+//
+//   m = groundmarks.marks_new(e, 4096, "")          // at most 4096 pieces, the oldest laid over
+//   core.model_set_diffuse(m.model, 0.03, 0.03, 0.03)
+//   left = groundmarks.line(m, 0.24)                // one line, 24 cm across
+//   groundmarks.press(left, at, up, dark)           // each step it touches: where, the ground's normal, 0 to 1
+//   groundmarks.lift(left)                          // it left the ground: the next press begins another mark
+//
+// A line is a run of flat pieces, each an instance of one unit quad with an
+// opacity at each of its ends (core.model_set_instance_alpha_ends), an end's
+// the same as the next piece's beginning. So a mark comes in from nothing,
+// goes on with no joint to be seen, and goes out to nothing, as a ribbon of
+// vertices with an alpha each does. It is an instance a piece and not a
+// ribbon because an instance is sent by itself: a mesh that grew would be
+// sent whole.
+//
+// Its points are laid by the metre, one every STEP of the way, wherever in
+// the step the thing passed there: the same slide leaves the same mark at
+// any frame rate. How dark each is, is the mean of how hard it was pressed
+// over the STEP before it. Pieces with nothing at either end are not laid.
+import std.heap
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.geometry
+
+exports (Marks, Line, marks_new, line, press, lift, laid, opacities, STEP, JUMP, LIFT)
+
+// Metres of the way a piece covers.
+const STEP = 0.3
+// Farther than this between two presses is not a slide but a thing put
+// elsewhere: its mark ends and another begins.
+const JUMP = 10.0
+// Metres over the ground, over what a road's own surface is uneven by.
+const LIFT = 0.012
+
+struct Marks {
+    engine: *Engine
+    model: *Model                    // its colour, its print and its own opacity are the caller's to set
+    lines: ptr                       // a list of *Line
+    segments: int                    // the most pieces there are at once
+    laid: int                        // all there have been
+}
+
+struct Line {
+    marks: *Marks
+    width: float
+    on: bool                         // it is being pressed: a mark is under way
+    from: Vec3                       // the last point laid, over the ground
+    from_dark: float                 // its opacity
+    last: Vec3                       // where it was last pressed
+    last_dark: float
+    up: Vec3
+    gone: float                      // metres of way since `from`
+    sum: float                       // the darkness of that way, a metre at a time
+    piece: int                       // the last piece of this mark, counted over all laid; -1 for none
+    piece_dark: float                // the opacity it begins with
+}
+
+// Room for `segments` pieces of mark, the oldest laid over once all are
+// down, in one model of `e`'s, dark grey until its colour is set. `picture` is
+// a picture of colour and coverage, U across the line and V along a piece
+// (ends that match, or one row of texels), "" for none. The engine frees
+// them with itself. Null for no segments.
+marks_new(e: @keep *Engine, segments: int, picture: string) -> *Marks {
+    if e == null || segments <= 0 { return null }
+    m = core.model_new()
+    // The unit quad on the ground: x along the line, z across it.
+    up = core.vec3(0.0, 1.0, 0.0)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0 - 0.5, 0.0, 0.0 - 0.5), 0.0, 0.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.5, 0.0, 0.0 - 0.5), 0.0, 1.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.5, 0.0, 0.5), 1.0, 1.0, up)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0 - 0.5, 0.0, 0.5), 1.0, 0.0, up)
+    core.mesh_push_triangle(m.mesh, 0, 2, 1)
+    core.mesh_push_triangle(m.mesh, 0, 3, 2)
+    if picture != "" {
+        core.model_set_texture(m, picture)
+        core.model_set_diffuse(m, 1.0, 1.0, 1.0)
+    } else {
+        core.model_set_diffuse(m, 0.025, 0.025, 0.028)
+    }
+    core.model_set_pbr(m, 0.0, 0.95)
+    core.model_set_blend(m, core.BLEND_ALPHA)
+    // Under every spray and smoke, whichever was made first (#2040).
+    core.model_set_draw_order(m, core.DRAW_ON_GROUND)
+    core.model_set_casts_shadow(m, false)
+    if !core.model_enable_instancing(m, segments) {
+        core.model_free(m)
+        return null
+    }
+    core.model_set_instance_draw_count(m, 0)
+    core.model_update_matrix(m)
+    engine.add_model(e, m)
+    out = heap.new(Marks)
+    out.engine = e
+    out.model = m
+    out.lines = list.new()
+    out.segments = segments
+    out.laid = 0
+    engine.on_free(e, released, out as ptr)
+    return out
+}
+
+// The engine going: the marks out of its renderer and freed.
+released(state: ptr) {
+    m = state as *Marks
+    engine.remove_on_free(m.engine, state)
+    engine.remove_model(m.engine, m.model)
+    core.model_free(m.model)
+    for (i = 0; i < list.size(m.lines); i++) { heap.free(list.get_raw(m.lines, i) as *Line) }
+    list.free(m.lines)
+    heap.free(m)
+}
+
+// A line of marks `width` metres across, the marks' own to free.
+line(m: @keep *Marks, width: float) -> *Line {
+    l = heap.new(Line)
+    l.marks = m
+    l.width = width
+    l.on = false
+    l.from = core.vec3(0.0, 0.0, 0.0)
+    l.from_dark = 0.0
+    l.last = l.from
+    l.last_dark = 0.0
+    l.up = core.vec3(0.0, 1.0, 0.0)
+    l.gone = 0.0
+    l.sum = 0.0
+    l.piece = 0 - 1
+    l.piece_dark = 0.0
+    list.add_raw(m.lines, l as ptr)
+    return l
+}
+
+// How many pieces have been laid, whether or not they have since been laid
+// over.
+laid(m: *Marks) -> int { return m.laid }
+
+// The line pressed on the ground at `at`, whose normal is `up`, `dark` of
+// the marks' own opacity (0 to 1). Once a step while it touches: the way
+// from the last press is taken as straight, how hard it is pressed as
+// changing evenly along it, and a point is laid at every STEP of it.
+press(l: *Line, at: Vec3, up: Vec3, dark: float) {
+    here = core.v3_add(at, core.v3_mul(up, LIFT))
+    d = dark
+    if d < 0.0 { d = 0.0 }
+    if d > 1.0 { d = 1.0 }
+    if l.on && core.v3_len(core.v3_sub(here, l.last)) > JUMP { lift(l) }
+    l.up = up
+    if !l.on {
+        l.on = true
+        l.from = here
+        l.from_dark = 0.0
+        l.last = here
+        l.last_dark = d
+        l.gone = 0.0
+        l.sum = 0.0
+        l.piece = 0 - 1
+        return
+    }
+    way = core.v3_sub(here, l.last)
+    length = core.v3_len(way)
+    done = 0.0
+    while l.gone + length - done >= STEP {
+        part = STEP - l.gone
+        l.sum = l.sum + part * 0.5 * (dark_at(l, d, done / length) + dark_at(l, d, (done + part) / length))
+        done = done + part
+        point = core.v3_add(l.last, core.v3_mul(way, done / length))
+        end = l.sum / STEP
+        across = core.v3_len(core.v3_sub(point, l.from))
+        if across < STEP * 0.5 {
+            // Round and about on one spot, a wheel spun where it stands:
+            // nothing to lay until it gets somewhere.
+            l.gone = across
+            l.sum = end * across
+        } else {
+            lay(l, point, end)
+            l.from = point
+            l.from_dark = end
+            l.gone = 0.0
+            l.sum = 0.0
+        }
+    }
+    if done < length {
+        l.sum = l.sum + (length - done) * 0.5 * (dark_at(l, d, done / length) + d)
+        l.gone = l.gone + length - done
+    }
+    l.last = here
+    l.last_dark = d
+}
+
+// How hard the line is pressed `t` of the way from the last press to one
+// of `d`.
+dark_at(l: *Line, d: float, t: float) -> float { return l.last_dark + (d - l.last_dark) * t }
+
+// The line off the ground, or no longer marking: its mark goes out to
+// nothing where it was last pressed, over what is left since its last
+// point, or over its last piece where that is under half a STEP.
+lift(l: *Line) {
+    if !l.on { return }
+    l.on = false
+    if l.gone >= STEP * 0.5 && core.v3_len(core.v3_sub(l.last, l.from)) >= STEP * 0.5 {
+        lay(l, l.last, 0.0)
+    } else if l.piece >= 0 && l.marks.laid - l.piece <= l.marks.segments {
+        core.model_set_instance_alpha_ends(l.marks.model, l.piece % l.marks.segments, l.piece_dark, 0.0)
+    }
+}
+
+// The piece from the line's last point to `to`, which is `end` dark, over
+// the oldest once all are down, the model's bounds grown to hold it.
+lay(l: *Line, to: Vec3, end: float) {
+    if l.from_dark <= 0.0 && end <= 0.0 {
+        l.piece = 0 - 1
+        return
+    }
+    m = l.marks
+    gone = core.v3_sub(to, l.from)
+    length = core.v3_len(gone)
+    along = core.v3_mul(gone, 1.0 / length)
+    across = core.v3_normalize(core.v3_cross(along, l.up))
+    up = core.v3_cross(across, along)
+    slot = m.laid % m.segments
+    if m.laid < m.segments { core.model_set_instance_draw_count(m.model, m.laid + 1) }
+    core.model_set_instance_transform(m.model, slot, core.v3_mul(core.v3_add(l.from, to), 0.5), core.vec3(length, 1.0, l.width),
+                                      core.quat_from_axes(along, up, across))
+    core.model_set_instance_alpha_ends(m.model, slot, l.from_dark, end)
+    l.piece = m.laid
+    l.piece_dark = l.from_dark
+    m.laid = m.laid + 1
+}
+
+// The opacities piece `i` begins and ends with, of all laid; zeros for one
+// laid over.
+opacities(m: *Marks, i: int) -> (float, float) {
+    if i < 0 || i >= m.laid || m.laid - i > m.segments { return 0.0, 0.0 }
+    return geometry.inst_alpha_ends(m.model.instances, i % m.segments)
+}

@@ -474,6 +474,15 @@ static float ae3d_shaders_lit_clip_limb_of(float4 joints, float4 weights, consta
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x, cut) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y, cut) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z, cut) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w, cut);
 }
 
+static float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
 static float4 ae3d_shaders_lit_drift_place(float4 point, constant Draw& draw) {
     if (draw.drift_size.x <= 0.0) {
         return point;
@@ -701,13 +710,13 @@ static float4x4 ae3d_shaders_lit_skin_prev_of(float4 inJoints, float4 inWeights,
     return ((((inWeights.x * ae3d_shaders_lit_prev_bone(inJoints.x, skin_rows, skin)) + (inWeights.y * ae3d_shaders_lit_prev_bone(inJoints.y, skin_rows, skin))) + (inWeights.z * ae3d_shaders_lit_prev_bone(inJoints.z, skin_rows, skin))) + (inWeights.w * ae3d_shaders_lit_prev_bone(inJoints.w, skin_rows, skin)));
 }
 
-static float4 ae3d_shaders_lit_hook_extras(float3 tint, float4 instanceExtras, constant Draw& draw) {
+static float4 ae3d_shaders_lit_hook_extras(float3 tint, float along, float4 instanceExtras, constant Draw& draw) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return float4(tint, opacity);
 }
@@ -997,7 +1006,7 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     float4x4 model_matrix = model_matrix0;
     float particle_alpha = 1.0;
     if (draw.instanced != 0 && draw.points == 0 && draw.instance_colour > 1) {
-        particle_alpha = instanceExtras.w;
+        particle_alpha = ae3d_shaders_lit_instance_opacity(instanceExtras.w, inTexCoord.y);
     }
     float3 flip_next = float3(0.0, 0.0, -1.0);
     float2 tex_coord = inTexCoord;
@@ -1082,7 +1091,7 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
     float4 clip_prev = clip_prev0;
     float3 normal0 = normalize((ae_mat3(model_matrix) * posed_normal));
     float3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : float3(1.0, 1.0, 1.0);
-    float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
+    float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y, instanceExtras, draw);
     float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;
     float4 paint = float4(1.0);

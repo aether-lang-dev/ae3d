@@ -2967,6 +2967,32 @@ opacity. The draw tells the lit shader which it has (`instance_colour` 2).
 reading 211, all about 35 with no opacity set; given 0.2 to 1.0 they read
 200, 185, 161, 119 and 36, the last as dark as before.
 
+Or an opacity at each end (#2087): `core.model_set_instance_alpha_ends(m, i,
+first, last)`, `first` where the instance's picture has V 0 and `last` where
+it has V 1, evenly between. Pieces laid end to end, each beginning with the
+opacity the one before it ended with, show no joint. It is sent in the same
+float, so the record does not grow and nothing else is bound; one stream may
+hold copies of both kinds.
+
+`ae3d.groundmarks` is made of it: what a thing pressed on the ground leaves
+as it goes, a sliding tyre's rubber, a dragged crate's scrape, a sledge's
+runners.
+
+```aether,fragment
+m = groundmarks.marks_new(e, 4096, "")        // at most 4096 pieces, the oldest laid over
+left = groundmarks.line(m, 0.24)              // a line 24 cm across
+groundmarks.press(left, at, normal, dark)     // each step it touches, 0 to 1
+groundmarks.lift(left)                        // it goes out to nothing
+```
+
+![Two tyres' marks through the same slides: on the left a quad a step, each one opacity, cut square at its ends; on the right the same in ae3d.groundmarks, coming in and going out](images/ground-marks.jpg)
+
+Its points lie every 0.3 m of the way, not one a step, so the same slide
+leaves the same mark at any frame rate, and a mark comes in from nothing and
+goes out to nothing. The pieces are flat and straight; where a line bends,
+two of them meet at an angle, 4 mm open at the outer edge of a 24 cm line on
+a bend of 9 m radius.
+
 The engine's fire (#738). `set_fire(em, kelvin)` makes each particle a
 flame simulated by `ae3d.flames`: a small 2D fluid (Stam's stable fluids,
 with vorticity confinement, Fedkiw et al.) run once at load, a puff of hot

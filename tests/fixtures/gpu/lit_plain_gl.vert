@@ -251,6 +251,15 @@ float ae3d_shaders_lit_clip_limb_of(vec4 joints, vec4 weights) {
     return weights.x * ae3d_shaders_lit_clip_joint_on(joints.x) + weights.y * ae3d_shaders_lit_clip_joint_on(joints.y) + weights.z * ae3d_shaders_lit_clip_joint_on(joints.z) + weights.w * ae3d_shaders_lit_clip_joint_on(joints.w);
 }
 
+float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
 vec4 ae3d_shaders_lit_drift_place(vec4 point) {
     if (draw.drift_size.x <= 0.0) {
         return point;
@@ -478,13 +487,13 @@ mat4 ae3d_shaders_lit_skin_prev_of(vec4 joints, vec4 weights) {
     return ((((weights.x * ae3d_shaders_lit_prev_bone(joints.x)) + (weights.y * ae3d_shaders_lit_prev_bone(joints.y))) + (weights.z * ae3d_shaders_lit_prev_bone(joints.z))) + (weights.w * ae3d_shaders_lit_prev_bone(joints.w)));
 }
 
-vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint, float along) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return vec4(tint, opacity);
 }
@@ -743,7 +752,7 @@ void main() {
     mat4 model_matrix = model_matrix0;
     float particle_alpha = 1.0;
     if (draw.instanced != 0 && draw.points == 0 && draw.instance_colour > 1) {
-        particle_alpha = instanceExtras.w;
+        particle_alpha = ae3d_shaders_lit_instance_opacity(instanceExtras.w, inTexCoord.y);
     }
     vec3 flip_next = vec3(0.0, 0.0, -1.0);
     vec2 tex_coord = inTexCoord;
@@ -830,7 +839,7 @@ void main() {
     vec4 clip_prev = clip_prev0;
     vec3 normal0 = normalize((mat3(model_matrix) * posed_normal));
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
-    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
     vec3 was0 = (prev_model_matrix * posed_prev).xyz;
