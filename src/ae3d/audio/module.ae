@@ -77,7 +77,7 @@ exports (
     set_filter, set_tap, set_tap_filter, is_sounding,
     set_listener, set_listener_motion, listener_position, set_pan_view, clear_pan_view, set_bus_volume, bus_volume, duck,
     set_limiter, clear_limiter, limiting, limiter_delay,
-    gain, pan, pitch, source_count, headless, sounding, attach_silent, update_seconds, frame_seconds,
+    gain, pan, pitch, set_floor, resting, REST_AFTER, source_count, headless, sounding, attach_silent, update_seconds, frame_seconds,
     register_kind, set_muted, muted, set_resampler, resampler, add_join, remove_join,
     MUSIC, EFFECTS, AMBIENCE, VOICE, BUSES, SPEED_OF_SOUND, DUCK_SECONDS, KIND_AUDIO_SOURCE,
     RESAMPLER_LINEAR, RESAMPLER_SINC, LIMITER_CEILING, LIMITER_RELEASE, LIMITER_AHEAD,
@@ -100,6 +100,11 @@ const BUSES = 4
 const SPEED_OF_SOUND = 343.0
 // How long a duck takes to settle, and to let go.
 const DUCK_SECONDS = 0.25
+
+// How long a source with a floor (set_floor) is out of hearing before it is
+// paused: longer than the frame's ramp to nothing and the device's buffers
+// together, which the pause would cut into.
+const REST_AFTER = 0.25
 
 // The component kind of an AudioSource, after physics' Rigidbody (9).
 const KIND_AUDIO_SOURCE = 10
@@ -135,6 +140,13 @@ struct AudioSource {
     streamed: bool                   // a queue the game feeds (source_stream)
     channels: int                    // a stream's: 1, or 2 (source_stream_stereo)
     local: Vec3                      // where on its object it sounds from (set_offset), m in the object's frame
+    // Paused while nothing of it can be heard (set_floor, #2033).
+    floor: float                     // its peak in the mix under which it is; 0 never
+    peak: float                      // its loop's largest sample, 1 for a sound not looked at
+    quiet: float                     // seconds it has been under the floor, or a stream empty
+    is_resting: bool
+    rest_at: long                    // where its loop was when it was paused, ms
+    rested: float                    // the seconds of the loop that would have played since
     // Its filter stages and taps as last set (#1544), float[ACOUSTICS]:
     // null while none was ever set. Kept so a sound loaded again (a new
     // clip) takes them on.
@@ -306,9 +318,11 @@ add_join(a: *Audio, collect: fn(ptr) -> void, state: @keep ptr) {
     list.add_raw(a.joins, j as ptr)
 }
 
-// The join `add_join` gave for `state`, taken away (its owner going).
+// The join `add_join` gave for `state`, taken away (its owner going). Nothing
+// where the sound went first: an engine lets its systems go in the order
+// they were attached, so a car can outlive the sound its voices were on.
 remove_join(a: *Audio, state: ptr) {
-    if a == null { return }
+    if a == null || !stands(a) { return }
     k = list.size(a.joins) - 1
     while k >= 0 {
         j = list.get_raw(a.joins, k) as *Join
@@ -318,6 +332,17 @@ remove_join(a: *Audio, state: ptr) {
         }
         k = k - 1
     }
+}
+
+// Whether `a` is a sound attached and not yet freed: compared, not read.
+stands(a: *Audio) -> bool {
+    if g_attached == null { return false }
+    i = 0
+    while i < list.size(g_attached) {
+        if list.get_raw(g_attached, i) == a as ptr { return true }
+        i = i + 1
+    }
+    return false
 }
 
 collect_joins(a: *Audio) {
@@ -477,6 +502,7 @@ source(o: *GameObject, path: string, bus: int) -> *AudioSource {
     s.max_distance = 100.0
     s.applied_gain = 1.0
     s.applied_pitch = 1.0
+    s.peak = 1.0
     if a.opened {
         c = clip(a, path)
         if c != null {
@@ -518,6 +544,7 @@ source_pcm(o: *GameObject, samples: ptr, frames: int, rate: int, bus: int) -> *A
     s.max_distance = 100.0
     s.applied_gain = 1.0
     s.applied_pitch = 1.0
+    s.peak = 1.0
     if a.opened && samples != null && frames > 0 {
         data = bytes.string_from_ptr(samples, frames * 4)
         sound, err = mix.load_pcm(data, frames * 4, rate, 1, mix.FORMAT_F32)
@@ -526,6 +553,7 @@ source_pcm(o: *GameObject, samples: ptr, frames: int, rate: int, bus: int) -> *A
             println("ae3d: audio: a made sound: ${err}")
         } else {
             s.sound = sound
+            s.peak = peak_of(samples, frames)
             mix.set_group(s.sound, (a.groups as ptr[])[0..BUSES][s.bus])
         }
     }
@@ -573,6 +601,7 @@ stream_source(o: *GameObject, rate: int, channels: int, capacity: int, bus: int)
     s.max_distance = 100.0
     s.applied_gain = 1.0
     s.applied_pitch = 1.0
+    s.peak = 1.0
     s.streamed = true
     s.channels = channels
     if a.opened {
@@ -669,18 +698,118 @@ remove(s: *AudioSource) {
 // nearer strike rose from the last strike's level over its first frame.
 play(s: *AudioSource) {
     if s != null && s.sound != null {
+        if s.is_resting { return }
         if !mix.is_playing(s.sound) { s.ramped = null }
+        s.quiet = 0.0
         mix.play(s.sound)
     }
 }
 
 stop(s: *AudioSource) {
-    if s != null && s.sound != null { mix.stop(s.sound) }
+    if s == null || s.sound == null { return }
+    s.is_resting = false
+    s.quiet = 0.0
+    mix.stop(s.sound)
 }
 
+// Whether it plays: one that rests (set_floor) does.
 is_playing(s: *AudioSource) -> bool {
     if s == null || s.sound == null { return false }
-    return mix.is_playing(s.sound)
+    return s.is_resting || mix.is_playing(s.sound)
+}
+
+// --- sources nobody hears (#2033) --------------------------------------------------------------------
+//
+// A source costs the mix the same whatever its volume: a loop at 0 is read,
+// resampled and summed as a loud one is. Given a floor, it is paused while
+// nothing of it can be heard, as Wwise's and FMOD's virtual voices are:
+//
+//   - a loop, once its peak in the mix (its largest sample by its gain) has
+//     been under the floor for REST_AFTER. Under the floor it is ramped to
+//     nothing over that frame, and coming back it is ramped up from nothing
+//     over the frame, so neither is a click. It comes back where it would
+//     have been by then, to the millisecond, at the pitches it was placed at;
+//   - a stream, once its queue has been empty for REST_AFTER. It plays again
+//     in the frame that finds something in it.
+//
+// To everything else it plays on: is_playing says so, a bus is ducked under
+// it, and its gain, pan and pitch are followed. Not for loops that must keep
+// together to the sample, as the layers of one piece of music do: leave
+// those without a floor.
+
+// `s` paused while its peak in the mix is under `floor` (1 full scale), or
+// its queue empty for a stream: 0, the default, never. A sound that is
+// neither a loop nor a stream runs to its end as it did.
+set_floor(s: *AudioSource, floor: float) {
+    if s == null || !(floor >= 0.0) { return }
+    s.floor = floor
+    if floor == 0.0 { wake(s) }
+}
+
+// Whether it is paused for want of anyone to hear it.
+resting(s: *AudioSource) -> bool { return s != null && s.is_resting }
+
+// The largest sample of `frames`.
+peak_of(samples: ptr, frames: int) -> float {
+    x = (samples as f32[])[0..frames]
+    most = 0.0
+    i = 0
+    while i < frames {
+        v = x[i] as float
+        if v < 0.0 { v = 0.0 - v }
+        if v > most { most = v }
+        i = i + 1
+    }
+    return most
+}
+
+// Playing again: a loop from where it would have been, up from nothing.
+wake(s: *AudioSource) {
+    if !s.is_resting { return }
+    s.is_resting = false
+    s.quiet = 0.0
+    if s.sound == null { return }
+    if !s.streamed {
+        whole = mix.duration_ms(s.sound)
+        if whole > 0 as long { mix.seek_ms(s.sound, (s.rest_at + (s.rested * 1000.0 + 0.5) as long) % whole) }
+        s.ramped = s.sound
+        s.ramped_to = 0.0
+    }
+    mix.play(s.sound)
+}
+
+// One frame of a source with a floor: the gain it is to be ramped to. Where
+// it rests afterwards nothing more is asked of the mix.
+rest_step(s: *AudioSource, gain: float, delta: float) -> float {
+    if s.streamed {
+        if mix.stream_queued(s.sound) > 0 {
+            s.quiet = 0.0
+            wake(s)
+            return gain
+        }
+        if s.is_resting || !mix.is_playing(s.sound) { return gain }
+        s.quiet = s.quiet + delta
+        if s.quiet >= REST_AFTER {
+            s.is_resting = true
+            mix.pause(s.sound)
+        }
+        return gain
+    }
+    if s.is_resting { s.rested = s.rested + delta * s.applied_pitch }
+    if !s.looping || gain * s.peak >= s.floor {
+        s.quiet = 0.0
+        wake(s)
+        return gain
+    }
+    if s.is_resting || !mix.is_playing(s.sound) { return 0.0 }
+    s.quiet = s.quiet + delta
+    if s.quiet >= REST_AFTER && s.ramped == s.sound && s.ramped_to == 0.0 {
+        s.is_resting = true
+        s.rest_at = mix.position_ms(s.sound)
+        s.rested = 0.0
+        mix.pause(s.sound)
+    }
+    return 0.0
 }
 
 set_volume(s: *AudioSource, v: float) { if s != null { s.volume = v } }
@@ -689,6 +818,7 @@ set_pitch(s: *AudioSource, p: float) { if s != null { s.pitch = p } }
 set_looping(s: *AudioSource, on: bool) {
     if s == null { return }
     s.looping = on
+    if !on { wake(s) }
     if s.sound != null { mix.looping(s.sound, on) }
 }
 
@@ -1126,6 +1256,7 @@ kind_create() -> ptr {
     s.play_on_start = true
     s.applied_gain = 1.0
     s.applied_pitch = 1.0
+    s.peak = 1.0
     return s as ptr
 }
 
@@ -1191,6 +1322,7 @@ held_state(o: *GameObject, state: ptr) -> ptr {
 
 // The source's sound from its clip, the one before let go.
 load_into(a: *Audio, s: *AudioSource) {
+    s.is_resting = false
     if s.sound != null {
         mix.stop(s.sound)
         mix.unload(s.sound)
@@ -1214,6 +1346,7 @@ load_into(a: *Audio, s: *AudioSource) {
 // Out of the engine's sound: stopped, unloaded, no longer placed.
 unbind(s: *AudioSource) {
     a = s.audio as *Audio
+    s.is_resting = false
     if s.sound != null {
         mix.stop(s.sound)
         mix.unload(s.sound)
@@ -1250,6 +1383,13 @@ listener_right(a: *Audio) -> Vec3 {
     cam = engine.camera(a.engine as *Engine)
     if cam == null { return core.vec3(1.0, 0.0, 0.0) }
     return cam.right
+}
+
+// The whole milliseconds in `seconds`, and at least one.
+whole_ms(seconds: float) -> long {
+    ms = (seconds * 1000.0) as long
+    if ms < 1 as long { return 1 as long }
+    return ms
 }
 
 // One source against the listener: its gain, pan and pitch, applied.
@@ -1298,7 +1438,8 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
     s.applied_gain = gain
     s.applied_pan = pan_value
     s.applied_pitch = s.pitch * shift
-    if s.sound != null {
+    if s.sound != null && s.floor > 0.0 { gain = rest_step(s, gain, delta) }
+    if s.sound != null && !s.is_resting {
         // The gain ramped over the frame to this frame's (std.audio's fade,
         // a factor on a volume held at 1), not set: set once a frame, a
         // moving source's gain went up and down in steps the frame apart,
@@ -1313,12 +1454,16 @@ place(a: *Audio, s: *AudioSource, at: Vec3, right: Vec3, listener_velocity: Vec3
         // began from the fade's own 1, and twenty cars at a race's start
         // came in at full volume together for their first 43 ms, clipping
         // (Paddock).
+        // A ramp is in whole milliseconds, and one longer than the frame is
+        // cut short by the next, which begins where it was to end: rounded
+        // up, 17 ms of a 16.67 ms frame, every ramp ended in a step of a
+        // 48th of it. Rounded down it is done a part of a millisecond early.
         if s.ramped != s.sound || delta <= 0.0 {
             mix.volume(s.sound, 1.0)
             mix.fade_ms(s.sound, gain, gain, 0)
             s.ramped = s.sound
         } else {
-            mix.fade_ms(s.sound, s.ramped_to, gain, (delta * 1000.0 + 0.5) as long)
+            mix.fade_ms(s.sound, s.ramped_to, gain, whole_ms(delta))
         }
         s.ramped_to = gain
         mix.pan(s.sound, pan_value)
