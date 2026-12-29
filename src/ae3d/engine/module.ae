@@ -35,6 +35,7 @@ import ae3d.components
 import ae3d.input
 import ae3d.scene
 import ae3d.lampshadows
+import ae3d.lightgrid
 import ae3d.loader
 import ae3d.exposure
 import ae3d.envimage
@@ -99,7 +100,7 @@ exports (
     engine_add_animation, engine_animations,
     engine_pick_ask, engine_pick_read, engine_pick_ready, engine_pick, engine_pick_model, engine_reflection_probe_add, engine_reflection_probe_place,
     engine_reflection_probe_remove, engine_reflection_probe_recapture, engine_reflection_probes,
-    engine_reflection_probe_set_refresh, engine_reflection_probe_set_hidden_layers, engine_reflection_probe_set_shadows, engine_view_new, engine_view_free, engine_view_render, engine_view_render_deferred, engine_view_set_shadows,
+    engine_reflection_probe_set_refresh, engine_reflection_probe_set_hidden_layers, engine_reflection_probe_set_shadows, engine_view_new, engine_view_free, engine_shows, engine_on_view, engine_off_view, SHADOW_DROP, MIRROR_NEAR, engine_view_render, engine_view_render_deferred, engine_view_set_shadows,
     engine_view_texture, engine_view_light, engine_view_pixels, engine_view_show, engine_view_show_light, engine_view_set_exposure, engine_view_blit,
     engine_gl_renderer, engine_vk_renderer, engine_mouse_x, engine_mouse_y, engine_mouse_down, engine_key_down,
     engine_set_attachment_provider, engine_remove_attachment_provider, engine_on_free, engine_remove_on_free, engine_on_loading, engine_loading, engine_loading_share, engine_loading_steps, engine_loading_what, engine_loading_expect, engine_loading_step, engine_attachments, engine_models, engine_lights, engine_save_scene
@@ -397,6 +398,16 @@ struct Engine {
     env_radius: float
     env_sun: EnvironmentSun
     env_key: ptr
+    // Whether a thing is to be seen this frame (engine.shows, #2071): the
+    // window's camera's frustum, of this pose phase once it is asked for; the
+    // cameras of the views the next frame draws; the lamps given to the
+    // backend; and who is told before a view is drawn (engine.on_view).
+    shows_frustum: ptr             // *Frustum
+    shows_known: bool
+    view_frustum: ptr              // *Frustum, a view's
+    view_cams: ptr                 // list of *Camera: views drawn with the next frame
+    shows_lamps: ptr               // list of *Light
+    view_hooks: ptr                // list of *ViewHook
     env_intensity: float
     // Its turn about up in degrees, the sense the camera's yaw turns (Nic, 875-6).
     env_yaw: float
@@ -1351,6 +1362,14 @@ run_updates(e: *Engine, game: float, real: float) {
 }
 
 run_poses(e: *Engine) {
+    e.shows_known = false
+    run_pose_phase(e)
+    // The views asked for until now are the frame's that is drawn next.
+    if e.view_cams != null { list.clear(e.view_cams) }
+    e.shows_known = false
+}
+
+run_pose_phase(e: *Engine) {
     count = list.size(e.behaviours)
     i = 0
     while i < count {
@@ -2146,6 +2165,7 @@ bind_backend(e: *Engine, b: @keep Backend) {
 engine_free(e: *Engine) {
     if e == null { return }
     if g_running == e as ptr { g_running = null }
+    shows_free(e)
     stop_textures(e)
     if e.pacer != null {
         pacing.pacer_free(e.pacer as *Pacer)
@@ -5452,7 +5472,133 @@ engine_view_free(e: *Engine, view: int) {
 // program's own (core.camera_new), its aspect that of the view.
 engine_view_render(e: *Engine, view: int, cam: *Camera) {
     if e.backend_state == null { return }
+    if e.view_hooks != null {
+        i = 0
+        while i < list.size(e.view_hooks) {
+            h = list.get_raw(e.view_hooks, i) as *ViewHook
+            h.run(h.state, e, cam)
+            i = i + 1
+        }
+    }
     e.backend_view_render(e.backend_state, view, cam, engine_light(e) as ptr)
+}
+
+// Told before a view is drawn there and then (engine.view_render), with its
+// camera: what rests while nothing shows it is made whole for it.
+struct ViewHook {
+    run: fn(ptr, *Engine, *Camera)
+    state: ptr
+}
+
+engine_on_view(e: *Engine, run: fn(ptr, *Engine, *Camera), state: @keep ptr) {
+    if e == null || run == null { return }
+    if e.view_hooks == null { e.view_hooks = list.new() }
+    h = heap.new(ViewHook)
+    h.run = run
+    h.state = state
+    list.add_raw(e.view_hooks, h as ptr)
+}
+
+engine_off_view(e: *Engine, state: ptr) {
+    if e == null || e.view_hooks == null { return }
+    i = list.size(e.view_hooks) - 1
+    while i >= 0 {
+        h = list.get_raw(e.view_hooks, i) as *ViewHook
+        if h.state == state {
+            list.remove(e.view_hooks, i)
+            heap.free(h)
+        }
+        i = i - 1
+    }
+}
+
+// How far under a thing the ground its shadow falls on may lie, in metres,
+// for engine.shows to look for the shadow in the picture: a figure on a
+// bridge's deck 10 m up.
+const SHADOW_DROP = 10.0
+// And how near a camera a thing counts as seen wherever it stands while
+// reflections are traced: a puddle or a car's flank shows what is behind the
+// camera, small and dim past this.
+const MIRROR_NEAR = 30.0
+
+// Whether a ball of `radius` metres about `at` may be in the picture of the
+// frame being made: in the window's camera's view, or a view's drawn with
+// the frame (engine.view_render_deferred); or its shadow there, by the sun or
+// the moon as far as SHADOW_DROP under it, or by a lamp that casts; or near a
+// camera while reflections are traced (MIRROR_NEAR). For work that is only
+// worth doing for what is shown, in the pose phase, after every update has
+// set the cameras: true where it cannot tell, never false of a thing that is
+// drawn, but in a reflection probe's faces and a mirror farther than that.
+// For one view and its camera, `cam`.
+engine_shows(e: *Engine, at: Vec3, radius: float, cam: *Camera = null) -> bool {
+    if e == null { return true }
+    if cam != null {
+        if e.view_frustum == null { e.view_frustum = core.frustum_new() }
+        core.camera_fill_frustum(cam, e.view_frustum)
+        return shown_by(e, cam, e.view_frustum, at, radius)
+    }
+    eye = e.camera as *Camera
+    if eye == null { return true }
+    if !e.shows_known {
+        if e.shows_frustum == null { e.shows_frustum = core.frustum_new() }
+        core.camera_fill_frustum(eye, e.shows_frustum)
+        e.shows_known = true
+    }
+    if shown_by(e, eye, e.shows_frustum, at, radius) { return true }
+    i = 0
+    while e.view_cams != null && i < list.size(e.view_cams) {
+        if engine_shows(e, at, radius, list.get_raw(e.view_cams, i) as *Camera) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+shown_by(e: *Engine, cam: *Camera, frustum: ptr, at: Vec3, radius: float) -> bool {
+    if core.frustum_sphere_visible(frustum, at, radius) { return true }
+    if core.v3_len(core.v3_sub(at, cam.position)) < MIRROR_NEAR && engine_ray_reflections(e) { return true }
+    if !engine_shadows(e) { return false }
+    key = engine_light(e)
+    if key != null && key.mode == core.MODE_DIRECTIONAL && key.intensity > 0.0 && !key.shadowless {
+        up = core.v3_normalize(key.direction)
+        if up.y > 0.0 {
+            // As long as its shadow is on ground so far under it; under a sun
+            // on the horizon as far as shadows are drawn.
+            long_most = 1000.0
+            if e.shadow_distance > 0.0 { long_most = e.shadow_distance }
+            reach = long_most
+            if up.y * long_most > SHADOW_DROP + radius { reach = (SHADOW_DROP + radius) / up.y }
+            if core.frustum_sweep_visible(frustum, at, core.v3_sub(at, core.v3_mul(up, reach)), radius) { return true }
+        }
+    }
+    i = 0
+    while e.shows_lamps != null && i < list.size(e.shows_lamps) {
+        l = list.get_raw(e.shows_lamps, i) as *Light
+        i = i + 1
+        if l.shadowless || l.intensity <= 0.0 || l.mode == core.MODE_DIRECTIONAL { continue }
+        far = lightgrid.reach(l, 1000.0)
+        if core.v3_len(core.v3_sub(at, l.position)) < far + radius && core.frustum_sphere_visible(frustum, l.position, far) { return true }
+    }
+    return false
+}
+
+shows_free(e: *Engine) {
+    core.frustum_free(e.shows_frustum)
+    core.frustum_free(e.view_frustum)
+    e.shows_frustum = null
+    e.view_frustum = null
+    if e.view_cams != null { list.free(e.view_cams) }
+    if e.shows_lamps != null { list.free(e.shows_lamps) }
+    e.view_cams = null
+    e.shows_lamps = null
+    if e.view_hooks != null {
+        i = 0
+        while i < list.size(e.view_hooks) {
+            heap.free(list.get_raw(e.view_hooks, i) as *ViewHook)
+            i = i + 1
+        }
+        list.free(e.view_hooks)
+    }
+    e.view_hooks = null
 }
 
 // The view drawn with the next frame the engine draws, at its start, for
@@ -5471,6 +5617,8 @@ engine_view_render_deferred(e: *Engine, view: int, cam: *Camera) {
         engine_view_render(e, view, cam)
         return
     }
+    if e.view_cams == null { e.view_cams = list.new() }
+    list.add_raw(e.view_cams, cam as ptr)
     vulkan.renderer_view_render_deferred(e.backend_state as *VKRenderer, view, cam)
 }
 
@@ -5619,10 +5767,20 @@ engine_set_light(e: *Engine, light: *Light) {
 // into the shader, and the engine could only ever name one, so a street with
 // lamps in it could not be lit by them.
 engine_add_light(e: *Engine, light: *Light) {
+    if e.shows_lamps == null { e.shows_lamps = list.new() }
+    list.add_raw(e.shows_lamps, light as ptr)
     e.backend_add_light(e.backend_state, light as ptr)
 }
 
 engine_remove_light(e: *Engine, light: *Light) {
+    i = 0
+    while e.shows_lamps != null && i < list.size(e.shows_lamps) {
+        if list.get_raw(e.shows_lamps, i) == light as ptr {
+            list.remove(e.shows_lamps, i)
+        } else {
+            i = i + 1
+        }
+    }
     e.backend_remove_light(e.backend_state, light as ptr)
 }
 engine_light(e: *Engine) -> *Light {
