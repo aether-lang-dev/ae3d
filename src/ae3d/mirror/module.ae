@@ -1,0 +1,421 @@
+// ae3d.mirror: a mirror in one call (#2119). A second camera drawn small into
+// the glass of a model, flat or bulging, at a cost the game says in one word:
+//
+//     m = mirror.new(e, glass, mirror.MEDIUM)      // a wall's mirror
+//     m = mirror.new(e, glass, mirror.LOW, 1.2)    // a car's, bulging, 1.2 m round
+//     mirror.aim(m, eye, look)                     // turned as a driver turns it
+//
+// The glass is the model's flattest side, and its texture coordinates are laid
+// anew over it. What it shows is what a mirror there shows to the window's
+// camera, from any place: the scene seen from the camera's image behind the
+// glass, through the glass. For a flat glass the image stands as far behind it
+// as the eye before it. A bulging one of radius R has its focus at half of R,
+// and by the mirror's equation the image of an eye at d stands at
+// d R / (2 d + R) and is drawn toward the middle by as much, which is what
+// widens the picture. One camera whose near plane is the glass and whose
+// picture ends at the glass's edges draws either (core.camera_set_shift), so
+// nothing behind the glass is in it and no pixel is drawn beside it.
+//
+// It costs nothing while the glass is out of the picture, turned away or
+// hidden. While it is seen it is drawn as large as it is on the screen and not
+// larger than its quality allows, as far, as finely and as often as that says,
+// and mirrors that take turns take different frames.
+
+import std.heap
+import ae3d.core
+import ae3d.engine
+
+exports (
+    Mirror, LOW, MEDIUM, HIGH, mirror_new, mirror_free, set_quality, set_every, set_reach, set_lines, set_detail, set_shadows,
+    set_hidden_layers, set_enabled, aim, straighten, lines, shown, drawn, picture_eye
+)
+
+// What a mirror may cost. The most lines its picture has, how far it sees,
+// how many times as far its models' levels take each thing to be, whether it
+// is drawn with shadow passes of its own, and every how many frames.
+const LOW = 0
+const MEDIUM = 1
+const HIGH = 2
+
+// The picture is one of three, each half the last: a glass farther off is
+// drawn in the next, and none is made before it is wanted.
+const SIZES = 3
+
+struct Mirror {
+    engine: ptr
+    glass: *Model
+    behaviour: ptr
+    camera: *Camera
+    // The glass, in its model's own metres: its middle, the way out of it, up
+    // it and along it, and how far it reaches along the last two.
+    middle: Vec3
+    out: Vec3
+    up: Vec3
+    along: Vec3
+    tall: float
+    wide: float
+    both: bool                 // it has a face on either side
+    // The way it faces where it was aimed, in the model's own axes; or out.
+    faces: Vec3
+    radius: float              // of its bulge, metres; 0 flat
+    side: float                // the side its picture is laid for, 1 or -1; 0 not yet
+    // What it may cost.
+    most_lines: int
+    reach: float
+    detail: float
+    shadows: bool
+    every: int
+    enabled: bool
+    // Its pictures, 0 where not made, and which the glass shows.
+    views: int[3]
+    showing: int
+    turn: int                  // its place among those that take turns
+    last: int                  // the frame it was drawn for
+    asked: bool                // for this frame
+    count: int
+}
+
+var g_made = 0
+
+// A mirror on the flattest side of `glass`, at the cost `quality` says;
+// `radius` metres is how round it bulges, 0 for a flat one (a car's door
+// mirror is 1.2 to 1.4). It is the window's camera's mirror, and follows it
+// until mirror.mirror_free. Null where the model has no mesh with a side.
+mirror_new(e: *Engine, glass: *Model, quality: int = MEDIUM, radius: float = 0.0) -> *Mirror {
+    if e == null || glass == null || glass.mesh == null { return null }
+    m = heap.new(Mirror)
+    m.engine = e as ptr
+    m.glass = glass
+    m.radius = radius
+    m.enabled = true
+    m.showing = 0 - 1
+    m.last = 0 - 1000000
+    if !measure(m) {
+        heap.free(m)
+        return null
+    }
+    m.camera = core.camera_new(16, 16)
+    set_quality(m, quality)
+    m.turn = g_made
+    g_made = g_made + 1
+    b = engine.behaviour_new("mirror", m as ptr)
+    b.update = on_update
+    b.pose = on_pose
+    engine.add_behaviour(e, b)
+    m.behaviour = b as ptr
+    return m
+}
+
+// The mirror gone and its pictures given back; the glass stays, and shows
+// nothing.
+mirror_free(m: *Mirror) {
+    if m == null { return }
+    e = m.engine as *Engine
+    engine.remove_behaviour(e, m.behaviour as *Behaviour)
+    heap.free(m.behaviour as *Behaviour)
+    core.model_show_light(m.glass, 0)
+    k = 0
+    while k < SIZES {
+        if m.views[k] != 0 { engine.view_free(e, m.views[k]) }
+        k = k + 1
+    }
+    core.camera_free(m.camera)
+    heap.free(m)
+}
+
+// Every cost at once; the setters after it change one.
+set_quality(m: *Mirror, quality: int) {
+    if m == null { return }
+    if quality <= LOW {
+        set_lines(m, 128)
+        set_reach(m, 120.0)
+        set_detail(m, 3.0)
+        set_shadows(m, false)
+        set_every(m, 3)
+    } else if quality == MEDIUM {
+        set_lines(m, 256)
+        set_reach(m, 300.0)
+        set_detail(m, 2.0)
+        set_shadows(m, false)
+        set_every(m, 2)
+    } else {
+        set_lines(m, 512)
+        set_reach(m, 1000.0)
+        set_detail(m, 1.0)
+        set_shadows(m, true)
+        set_every(m, 1)
+    }
+}
+
+// The most lines its picture has, over the glass's shorter side where it lies
+// down and its height where it stands.
+set_lines(m: *Mirror, most: int) {
+    if m == null || most < 8 || most == m.most_lines { return }
+    m.most_lines = most
+    let_go(m)
+}
+// Drawn every `frames` frames, 1 for each. Between them the glass shows the
+// last picture.
+set_every(m: *Mirror, frames: int) { if m != null { m.every = if frames < 1 { 1 } else { frames } } }
+// How far it sees, metres from the glass.
+set_reach(m: *Mirror, metres: float) { if m != null && metres > 1.0 { m.reach = metres } }
+// How many times as far its models' levels take a thing to be
+// (core.camera_set_lod_scale): 1 as fine as the window's.
+set_detail(m: *Mirror, scale: float) {
+    if m == null { return }
+    m.detail = scale
+    core.camera_set_lod_scale(m.camera, scale)
+}
+// Shadow passes of its own; without them it is drawn unshadowed.
+set_shadows(m: *Mirror, on: bool) {
+    if m == null { return }
+    m.shadows = on
+    k = 0
+    while k < SIZES {
+        if m.views[k] != 0 { engine.view_set_shadows(m.engine as *Engine, m.views[k], on) }
+        k = k + 1
+    }
+}
+// The render layers it leaves out, a bit a layer (core.camera_set_hidden_layers).
+set_hidden_layers(m: *Mirror, mask: int) { if m != null { core.camera_set_hidden_layers(m.camera, mask) } }
+set_enabled(m: *Mirror, on: bool) { if m != null { m.enabled = on } }
+
+// Turned in its housing until an eye at `eye` sees `look` in its middle, both
+// in the world as the glass stands now. It keeps that on its model from then
+// on, as a door mirror does once its driver has set it.
+aim(m: *Mirror, eye: Vec3, look: Vec3) {
+    if m == null { return }
+    core.model_sync_transform(m.glass)
+    middle = core.mat4_transform_point(m.glass.model_matrix, m.middle)
+    way = core.v3_add(core.v3_normalize(core.v3_sub(eye, middle)), core.v3_normalize(core.v3_sub(look, middle)))
+    if core.v3_len(way) < 0.001 { return }
+    // Into the model's axes: along each, over how long it is.
+    x = axis_of(m, core.vec3(1.0, 0.0, 0.0))
+    y = axis_of(m, core.vec3(0.0, 1.0, 0.0))
+    z = axis_of(m, core.vec3(0.0, 0.0, 1.0))
+    way = core.v3_normalize(way)
+    m.faces = core.vec3(core.v3_dot(way, core.v3_normalize(x)), core.v3_dot(way, core.v3_normalize(y)), core.v3_dot(way, core.v3_normalize(z)))
+}
+
+// Facing as its glass does again.
+straighten(m: *Mirror) { if m != null { m.faces = m.out } }
+
+// How many lines the picture the glass shows has; 0 before its first.
+lines(m: *Mirror) -> int {
+    if m == null || m.showing < 0 { return 0 }
+    return lines_of(m, m.showing)
+}
+// Whether this frame draws it, and how many have.
+shown(m: *Mirror) -> bool { return m != null && m.asked }
+drawn(m: *Mirror) -> int { return if m == null { 0 } else { m.count } }
+// Where the camera's image stood when it was last drawn.
+picture_eye(m: *Mirror) -> Vec3 { return m.camera.position }
+
+// --- the glass ----------------------------------------------------------------------------------------------
+
+fn axis_of(m: *Mirror, a: Vec3) -> Vec3 {
+    nought = core.mat4_transform_point(m.glass.model_matrix, core.vec3(0.0, 0.0, 0.0))
+    return core.v3_sub(core.mat4_transform_point(m.glass.model_matrix, a), nought)
+}
+
+fn part_of(v: Vec3, k: int) -> float {
+    if k == 0 { return v.x }
+    if k == 1 { return v.y }
+    return v.z
+}
+
+fn less(a: float, b: float) -> float { return if a < b { a } else { b } }
+fn more(a: float, b: float) -> float { return if a > b { a } else { b } }
+
+fn unit(k: int) -> Vec3 {
+    if k == 0 { return core.vec3(1.0, 0.0, 0.0) }
+    if k == 1 { return core.vec3(0.0, 1.0, 0.0) }
+    return core.vec3(0.0, 0.0, 1.0)
+}
+
+// The model's flattest side: across its thinnest way, and up the more upright
+// of the two others, as the model stands now.
+fn measure(m: *Mirror) -> bool {
+    mesh = m.glass.mesh
+    n = core.mesh_vertex_count(mesh)
+    if n < 3 { return false }
+    low = core.mesh_position(mesh, 0)
+    high = low
+    facing = core.vec3(0.0, 0.0, 0.0)
+    i = 0
+    while i < n {
+        p = core.mesh_position(mesh, i)
+        low = core.vec3(less(low.x, p.x), less(low.y, p.y), less(low.z, p.z))
+        high = core.vec3(more(high.x, p.x), more(high.y, p.y), more(high.z, p.z))
+        facing = core.v3_add(facing, core.mesh_normal(mesh, i))
+        i = i + 1
+    }
+    core.model_sync_transform(m.glass)
+    m.middle = core.v3_mul(core.v3_add(low, high), 0.5)
+    half = core.v3_mul(core.v3_sub(high, low), 0.5)
+    thin = 0
+    least = 0.0
+    k = 0
+    while k < 3 {
+        long_ = part_of(half, k) * core.v3_len(axis_of(m, unit(k)))
+        if k == 0 || long_ < least {
+            thin = k
+            least = long_
+        }
+        k = k + 1
+    }
+    a = (thin + 1) % 3
+    b = (thin + 2) % 3
+    if core.abs_of(core.v3_normalize(axis_of(m, unit(a))).y) > core.abs_of(core.v3_normalize(axis_of(m, unit(b))).y) {
+        k = a
+        a = b
+        b = k
+    }
+    m.along = unit(a)
+    m.up = unit(b)
+    m.out = unit(thin)
+    m.wide = part_of(half, a)
+    m.tall = part_of(half, b)
+    if m.wide <= 0.0 || m.tall <= 0.0 { return false }
+    // Of one face, or of two that cancel: a sheet, or a box.
+    lean = part_of(facing, thin) / (n as float)
+    m.both = core.abs_of(lean) < 0.5
+    if lean < 0.0 { m.out = core.v3_mul(m.out, 0.0 - 1.0) }
+    m.faces = m.out
+    return true
+}
+
+// The picture laid over the glass for an eye on `side` of it: along the
+// camera's right and up it.
+fn lay(m: *Mirror, side: float) {
+    m.side = side
+    mesh = m.glass.mesh
+    // Right of a camera that looks out with that up; a model mirrored by its
+    // scale turns it round.
+    out = core.v3_mul(core.v3_normalize(axis_of(m, m.out)), side)
+    right = core.v3_cross(out, core.v3_normalize(axis_of(m, m.up)))
+    way = if core.v3_dot(right, axis_of(m, m.along)) < 0.0 { 0.0 - 1.0 } else { 1.0 }
+    n = core.mesh_vertex_count(mesh)
+    i = 0
+    while i < n {
+        p = core.v3_sub(core.mesh_position(mesh, i), m.middle)
+        core.mesh_set_uv(mesh, i, 0.5 + 0.5 * way * core.v3_dot(p, m.along) / m.wide, 0.5 + 0.5 * core.v3_dot(p, m.up) / m.tall)
+        i = i + 1
+    }
+}
+
+// --- its picture --------------------------------------------------------------------------------------------
+
+fn lines_of(m: *Mirror, size: int) -> int {
+    n = m.most_lines
+    k = 0
+    while k < size {
+        n = n / 2
+        k = k + 1
+    }
+    return if n < 8 { 8 } else { n }
+}
+
+fn let_go(m: *Mirror) {
+    k = 0
+    while k < SIZES {
+        if m.views[k] != 0 { engine.view_free(m.engine as *Engine, m.views[k]) }
+        m.views[k] = 0
+        k = k + 1
+    }
+    m.showing = 0 - 1
+}
+
+// The camera put at the eye's image, its picture the glass's; whether the
+// glass is seen from there.
+fn place(m: *Mirror, eye: *Camera) -> bool {
+    core.model_sync_transform(m.glass)
+    middle = core.mat4_transform_point(m.glass.model_matrix, m.middle)
+    along = axis_of(m, m.along)
+    up = axis_of(m, m.up)
+    wide = m.wide * core.v3_len(along)
+    tall = m.tall * core.v3_len(up)
+    from = core.v3_sub(eye.position, middle)
+    // The face, which says who sees the glass; and the way it was aimed.
+    face = core.v3_normalize(axis_of(m, m.out))
+    side = 1.0
+    if core.v3_dot(from, face) < 0.0 {
+        if !m.both { return false }
+        side = 0.0 - 1.0
+    }
+    if side != m.side { lay(m, side) }
+    out = core.v3_mul(core.v3_normalize(axis_of(m, m.faces)), side)
+    away = core.v3_dot(from, out)
+    if away <= 0.0 { return false }
+    // Up the glass where it was aimed, square to the way it faces.
+    up = core.v3_normalize(core.v3_sub(up, core.v3_mul(out, core.v3_dot(up, out))))
+    right = core.v3_cross(out, up)
+    // How much nearer the glass its image is than the eye: 1 for a flat one.
+    drawn_in = 1.0
+    if m.radius > 0.0 { drawn_in = m.radius / (2.0 * away + m.radius) }
+    behind = more(away * drawn_in, 0.001)
+    aside = core.v3_dot(from, right) * drawn_in
+    above = core.v3_dot(from, up) * drawn_in
+    c = m.camera
+    core.camera_set_position(c, core.v3_add(middle, core.v3_add(core.v3_mul(out, 0.0 - behind),
+                                                                core.v3_add(core.v3_mul(right, aside), core.v3_mul(up, above)))))
+    core.camera_set_up(c, up)
+    core.camera_look_at(c, core.v3_add(c.position, out))
+    c.aspect = wide / tall
+    c.fov = core.rad_to_deg(2.0 * core.atan2_of(tall, behind))
+    c.near = behind
+    c.far = behind + m.reach
+    core.camera_set_shift(c, 0.0 - aside / wide, 0.0 - above / tall)
+    return true
+}
+
+// How many lines of the screen the glass covers, face on; 0 where it is not in
+// the picture.
+fn seen_lines(m: *Mirror, e: *Engine, eye: *Camera) -> float {
+    g = m.glass
+    if g == null || !g.visible || core.model_hidden_by(g, core.camera_hidden_layers(eye)) { return 0.0 }
+    frustum = core.camera_frustum(eye)
+    if !core.frustum_intersects_sphere(&frustum, g.bounding_center, g.bounding_radius) { return 0.0 }
+    tall = 2.0 * m.tall * core.v3_len(axis_of(m, m.up))
+    away = core.v3_len(core.v3_sub(g.bounding_center, eye.position)) - g.bounding_radius
+    return tall * eye.projection.m5 * 0.5 * e.height / more(away, eye.near)
+}
+
+on_update(state: ptr, e: *Engine, delta: float) {
+    m = state as *Mirror
+    m.asked = false
+    eye = engine.camera(e)
+    if !m.enabled || eye == null { return }
+    want = seen_lines(m, e, eye)
+    if want < 1.0 || !place(m, eye) { return }
+    // The smallest picture with as many lines as the glass has on the screen,
+    // and the one it shows until it is a quarter too small or too large.
+    size = 0
+    while size + 1 < SIZES && lines_of(m, size + 1) >= want { size = size + 1 }
+    if m.showing >= 0 && size > m.showing && lines_of(m, size) < want * 1.25 { size = m.showing }
+    if m.showing >= 0 && size < m.showing && lines_of(m, m.showing) >= want * 0.8 { size = m.showing }
+    now = engine.frame_count(e)
+    if size == m.showing && now - m.last < m.every && (now + m.turn) % m.every != 0 { return }
+    if m.views[size] == 0 {
+        tall = lines_of(m, size)
+        wide = (tall * m.camera.aspect + 0.5) as int
+        if wide < 8 { wide = 8 }
+        m.views[size] = engine.view_new(e, wide, tall)
+        if m.views[size] == 0 { return }
+        engine.view_set_shadows(e, m.views[size], m.shadows)
+    }
+    if size != m.showing {
+        if !engine.view_show_light(e, m.views[size], m.glass) { engine.view_show(e, m.views[size], m.glass) }
+        m.showing = size
+    }
+    engine.view_render_deferred(e, m.views[size], m.camera)
+    m.asked = true
+    m.last = now
+    m.count = m.count + 1
+}
+
+// Every update done, the eye and the glass where the frame draws them.
+on_pose(state: ptr, e: *Engine) {
+    m = state as *Mirror
+    if m.asked { _seen = place(m, engine.camera(e)) }
+}
