@@ -2,6 +2,7 @@
 // ssao: written by ae3d.gpu from its quote.
 
 uniform vec2 screen_size;
+uniform float hides;
 uniform mat4 inv_view_projection;
 uniform float intensity;
 uniform vec3 view_pos;
@@ -9,6 +10,7 @@ uniform mat4 view_projection;
 uniform float radius;
 uniform float frame;
 uniform sampler2D depth;
+uniform sampler2D hidden;
 
 vec4 ae3d_shaders_depth_camera_unproject(mat4 inv_view_projection, vec2 uv, float depth) {
     return (inv_view_projection * vec4(vec3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, (depth * 2.0 - 1.0)), 1.0));
@@ -46,9 +48,13 @@ void main() {
     vec2 fc = gl_FragCoord.xy;
     vec2 uv = vec2(fc.x / screen_size.x, fc.y / screen_size.y);
     float d = texture(depth, uv).x;
+    float left = 1.0;
+    if (hides > 0.0) {
+        left = clamp(1.0 - hides * texelFetch(hidden, ivec2(fc), 0).x, 0.0, 1.0);
+    }
     vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
-        FragColor = vec4(vec3(1.0, 0.0, 1.0), 1.0);
+        FragColor = vec4(vec3(1.0, 0.0, 1.0), left);
         return;
     }
     vec2 px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y);
@@ -129,5 +135,5 @@ void main() {
     filled = filled * uint(16843009) >> 24u;
     float ao = clamp(1.0 - float(filled) / 32.0 * intensity, 0.0, 1.0);
     ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels));
-    FragColor = vec4(vec3(ao * weight, depth_of, weight), 1.0);
+    FragColor = vec4(vec3(ao * weight, depth_of, weight), left);
 }
