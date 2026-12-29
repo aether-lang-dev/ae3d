@@ -57,6 +57,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct DrawMaterial {
     vec3 diffuse;
@@ -2058,7 +2059,7 @@ float ae3d_shaders_lit_ray_lamp_factor(vec3 lamp) {
 }
 
 float ae3d_shaders_lit_lamp_hidden(ClusterLamp cl) {
-    if (cl.skip_ray != 0.0) {
+    if (cl.skip_ray >= 1.0) {
         return 0.0;
     }
     WorldLight lamp = cl.light;
@@ -2071,7 +2072,7 @@ float ae3d_shaders_lit_lamp_hidden(ClusterLamp cl) {
         return 0.0;
     }
     float falls = lamp.intensity / max(lamp.constant + lamp.linear * far + lamp.quadratic * far * far, 0.0001);
-    if (falls * (1.0 - smoothstep(0.75 * cl.reach, cl.reach, far)) <= 0.002) {
+    if (falls * (1.0 - smoothstep(0.75 * cl.reach, cl.reach, far)) <= eye.least_light) {
         return 0.0;
     }
     return 1.0 - ae3d_shaders_lit_ray_lamp_factor(lamp.position);
@@ -2453,7 +2454,7 @@ vec3 ae3d_shaders_lit_air_lit(vec3 q, vec3 dir) {
             place = cl.light.position;
         }
     }
-    if (most > 0.002) {
+    if (most > eye.least_light) {
         vec3 gap = place - q;
         float dist = length(gap);
         if (dist > 0.05 && ae3d_shaders_lit_ray_hit(q, 0.01, gap / dist, max(dist - 0.6, 0.05))) {
@@ -2828,13 +2829,13 @@ void main() {
                     continue;
                 }
                 vec3 mist_lamp = ae3d_shaders_lit_scattered_light(mist_cl.light, FragPos) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far));
-                if (shading.shadows != 0 && dot(mist_lamp, vec3(0.333)) > 0.002) {
-                    if (mist_rays && mist_near && mist_cl.skip_ray == 0.0) {
-                        if (mist_traces && mist_far > 0.05 && ae3d_shaders_lit_ray_blocked_to(FragPos, mist_gap / mist_far, max(mist_far - 0.6, 0.05))) {
-                            mist_lost = mist_lost + mist_lamp * (1.0 - shading.shadow_intensity);
-                        }
-                    } else if (mist_cl.slot >= 0 && grid.lamp_base >= 0) {
-                        mist_lamp = mist_lamp * ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos);
+                if (shading.shadows != 0 && dot(mist_lamp, vec3(0.333)) > eye.least_light) {
+                    float mist_by_ray = mist_rays && mist_near ? 1.0 - mist_cl.skip_ray : 0.0;
+                    if (mist_by_ray < 1.0 && mist_cl.slot >= 0 && grid.lamp_base >= 0) {
+                        mist_lamp = mist_lamp * mix(ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos), 1.0, mist_by_ray);
+                    }
+                    if (mist_by_ray > 0.0 && mist_traces && mist_far > 0.05 && ae3d_shaders_lit_ray_blocked_to(FragPos, mist_gap / mist_far, max(mist_far - 0.6, 0.05))) {
+                        mist_lost = mist_lost + mist_lamp * ((1.0 - shading.shadow_intensity) * mist_by_ray);
                     }
                 }
                 mist_lamps = mist_lamps + mist_lamp;
@@ -2932,7 +2933,7 @@ void main() {
                     continue;
                 }
                 vec3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
-                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > 0.002) {
+                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > eye.least_light) {
                     blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, vec3(0.0, 1.0, 0.0), FragPos);
                 }
                 blade_lo = blade_lo + blade_lamp;
@@ -3381,17 +3382,21 @@ void main() {
             DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, by_lights, metal, again_by_lights, coat, coat_by_lights, coat_n, lobe, grain.along);
             vec3 lit = (ldl.lit + ldl.through) * fade_out;
             float shade = 1.0;
-            if (shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {
-                if (traced && world.rays == 1 && cl.skip_ray == 0.0) {
-                    if (lamp_rays && k2 < 4) {
-                        shade = 1.0 - shut_one[k2];
-                    } else if (lamp_rays && k2 < 8) {
-                        shade = 1.0 - shut_two[(k2 - 4)];
-                    } else {
-                        shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position);
-                    }
-                } else if (cl.slot >= 0 && grid.lamp_base >= 0) {
+            if (shading.shadows != 0 && dot(lit, vec3(0.333)) > eye.least_light) {
+                float by_ray = traced && world.rays == 1 ? 1.0 - cl.skip_ray : 0.0;
+                if (by_ray < 1.0 && cl.slot >= 0 && grid.lamp_base >= 0) {
                     shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), FragPos);
+                }
+                if (by_ray > 0.0) {
+                    float seen_of_it = 1.0;
+                    if (lamp_rays && k2 < 4) {
+                        seen_of_it = 1.0 - shut_one[k2];
+                    } else if (lamp_rays && k2 < 8) {
+                        seen_of_it = 1.0 - shut_two[(k2 - 4)];
+                    } else {
+                        seen_of_it = ae3d_shaders_lit_ray_lamp_factor(lamp.position);
+                    }
+                    shade = mix(shade, seen_of_it, by_ray);
                 }
             }
             lo = lo + lit * shade;

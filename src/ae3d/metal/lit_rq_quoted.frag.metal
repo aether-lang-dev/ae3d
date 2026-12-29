@@ -129,7 +129,8 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
-    char ae_pad1[8];
+    float least_light;
+    char ae_pad1[4];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -147,6 +148,7 @@ static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140"
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
+static_assert(__builtin_offsetof(Eye, least_light) == 280, "Eye.least_light: std140");
 
 struct DrawMaterial {
     packed_float3 diffuse;
@@ -2333,7 +2335,7 @@ static float ae3d_shaders_lit_ray_lamp_factor(float3 lamp, instance_acceleration
 }
 
 static float ae3d_shaders_lit_lamp_hidden(ClusterLamp cl, instance_acceleration_structure scene, const device float4* cuts, float3 Normal, float3 FragPos, constant WorldState& world, constant Eye& eye, constant Surface& shading, float4 ae_frag_coord) {
-    if (cl.skip_ray != 0.0) {
+    if (cl.skip_ray >= 1.0) {
         return 0.0;
     }
     WorldLight lamp = cl.light;
@@ -2346,7 +2348,7 @@ static float ae3d_shaders_lit_lamp_hidden(ClusterLamp cl, instance_acceleration_
         return 0.0;
     }
     float falls = lamp.intensity / max(lamp.constant_ + lamp.linear * far + lamp.quadratic * far * far, 0.0001);
-    if (falls * (1.0 - smoothstep(0.75 * cl.reach, cl.reach, far)) <= 0.002) {
+    if (falls * (1.0 - smoothstep(0.75 * cl.reach, cl.reach, far)) <= eye.least_light) {
         return 0.0;
     }
     return 1.0 - ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, cuts, Normal, FragPos, world, eye, shading, ae_frag_coord);
@@ -2669,7 +2671,7 @@ static AirSeen ae3d_shaders_lit_air_between(float3 dir, float far, const device 
     return AirSeen{left, stands / max(1.0 - left, 0.000001)};
 }
 
-static float3 ae3d_shaders_lit_air_lit(float3 q, float3 dir, instance_acceleration_structure scene, const device float4* cuts, const device float4* cluster_lights, constant Reflections& reflections, constant WorldState& world, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state) {
+static float3 ae3d_shaders_lit_air_lit(float3 q, float3 dir, instance_acceleration_structure scene, const device float4* cuts, const device float4* cluster_lights, constant Reflections& reflections, constant WorldState& world, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance, constant Probes& probes, texture2d<float> ddgi_irradiance, sampler ae_smp_ddgi_irradiance, texture2d<float> ddgi_distance, sampler ae_smp_ddgi_distance, const device float4* ddgi_state, constant Eye& eye) {
     float3 light = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(float3(0.0, 1.0, 0.0), 16.0), level(0.0)).rgb;
     if (probes.on != 0) {
         light = ae3d_shaders_lit_probed_from_above(q, -dir, light, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
@@ -2704,7 +2706,7 @@ static float3 ae3d_shaders_lit_air_lit(float3 q, float3 dir, instance_accelerati
             place = cl.light.position;
         }
     }
-    if (most > 0.002) {
+    if (most > eye.least_light) {
         float3 gap = place - q;
         float dist = length(gap);
         if (dist > 0.05 && ae3d_shaders_lit_ray_hit(q, 0.01, gap / dist, max(dist - 0.6, 0.05), scene, cuts)) {
@@ -2742,7 +2744,7 @@ static Mirrored ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread
         AirSeen seen = ae3d_shaders_lit_air_between(dir, far, cluster_lights, FragPos, reflections);
         float through = seen.left;
         if (through < 0.998) {
-            float3 cloud = ae3d_shaders_lit_air_lit(FragPos + dir * seen.at, dir, scene, cuts, cluster_lights, reflections, world, sky_irradiance, ae_smp_sky_irradiance, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+            float3 cloud = ae3d_shaders_lit_air_lit(FragPos + dir * seen.at, dir, scene, cuts, cluster_lights, reflections, world, sky_irradiance, ae_smp_sky_irradiance, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state, eye);
             float hidden = 1.0 - through;
             if (hidden > 0.5) {
                 stands = seen.at;
@@ -3078,13 +3080,13 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                     continue;
                 }
                 float3 mist_lamp = ae3d_shaders_lit_scattered_light(mist_cl.light, FragPos) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far));
-                if (shading.shadows != 0 && dot(mist_lamp, float3(0.333)) > 0.002) {
-                    if (mist_rays && mist_near && mist_cl.skip_ray == 0.0) {
-                        if (mist_traces && mist_far > 0.05 && ae3d_shaders_lit_ray_blocked_to(FragPos, mist_gap / mist_far, max(mist_far - 0.6, 0.05), scene, cuts)) {
-                            mist_lost = mist_lost + mist_lamp * (1.0 - shading.shadow_intensity);
-                        }
-                    } else if (mist_cl.slot >= 0 && grid.lamp_base >= 0) {
-                        mist_lamp = mist_lamp * ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+                if (shading.shadows != 0 && dot(mist_lamp, float3(0.333)) > eye.least_light) {
+                    float mist_by_ray = mist_rays && mist_near ? 1.0 - mist_cl.skip_ray : 0.0;
+                    if (mist_by_ray < 1.0 && mist_cl.slot >= 0 && grid.lamp_base >= 0) {
+                        mist_lamp = mist_lamp * mix(ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading), 1.0, mist_by_ray);
+                    }
+                    if (mist_by_ray > 0.0 && mist_traces && mist_far > 0.05 && ae3d_shaders_lit_ray_blocked_to(FragPos, mist_gap / mist_far, max(mist_far - 0.6, 0.05), scene, cuts)) {
+                        mist_lost = mist_lost + mist_lamp * ((1.0 - shading.shadow_intensity) * mist_by_ray);
                     }
                 }
                 mist_lamps = mist_lamps + mist_lamp;
@@ -3170,7 +3172,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                     continue;
                 }
                 float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos, material) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
-                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, float3(0.333)) > 0.002) {
+                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, float3(0.333)) > eye.least_light) {
                     blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, float3(0.0, 1.0, 0.0), FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
                 }
                 blade_lo = blade_lo + blade_lamp;
@@ -3592,17 +3594,21 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, by_lights, metal_, again_by_lights, coat, coat_by_lights, coat_n, lobe, grain.along, FragPos, shading, material);
             float3 lit = (ldl.lit + ldl.through) * fade_out;
             float shade = 1.0;
-            if (shading.shadows != 0 && dot(lit, float3(0.333)) > 0.002) {
-                if (traced && world.rays == 1 && cl.skip_ray == 0.0) {
-                    if (lamp_rays && k2 < 4) {
-                        shade = 1.0 - shut_one[k2];
-                    } else if (lamp_rays && k2 < 8) {
-                        shade = 1.0 - shut_two[(k2 - 4)];
-                    } else {
-                        shade = ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, cuts, Normal, FragPos, world, eye, shading, ae_frag_coord);
-                    }
-                } else if (cl.slot >= 0 && grid.lamp_base >= 0) {
+            if (shading.shadows != 0 && dot(lit, float3(0.333)) > eye.least_light) {
+                float by_ray = traced && world.rays == 1 ? 1.0 - cl.skip_ray : 0.0;
+                if (by_ray < 1.0 && cl.slot >= 0 && grid.lamp_base >= 0) {
                     shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+                }
+                if (by_ray > 0.0) {
+                    float seen_of_it = 1.0;
+                    if (lamp_rays && k2 < 4) {
+                        seen_of_it = 1.0 - shut_one[k2];
+                    } else if (lamp_rays && k2 < 8) {
+                        seen_of_it = 1.0 - shut_two[(k2 - 4)];
+                    } else {
+                        seen_of_it = ae3d_shaders_lit_ray_lamp_factor(lamp.position, scene, cuts, Normal, FragPos, world, eye, shading, ae_frag_coord);
+                    }
+                    shade = mix(shade, seen_of_it, by_ray);
                 }
             }
             lo = lo + lit * shade;

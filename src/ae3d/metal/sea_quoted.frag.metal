@@ -77,7 +77,8 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
-    char ae_pad1[8];
+    float least_light;
+    char ae_pad1[4];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -95,6 +96,7 @@ static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140"
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
+static_assert(__builtin_offsetof(Eye, least_light) == 280, "Eye.least_light: std140");
 
 struct Water {
     float time;
@@ -1008,7 +1010,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, l_dist);
             float3 radiance = lamp.colour * ae3d_shaders_lit_kelvin_to_rgb(lamp.temperature) * (lamp.intensity * attenuation * fade_out);
-            if (cl.slot >= 0 && grid.lamp_base >= 0 && dot(radiance, float3(0.333)) > 0.002) {
+            if (cl.slot >= 0 && grid.lamp_base >= 0 && dot(radiance, float3(0.333)) > eye.least_light) {
                 radiance = radiance * ae3d_shaders_lit_lamp_shadow(cl.slot, swell, grid, cluster_lights, world_pos, lamp_shadow_map, ae_smp_lamp_shadow_map, water);
             }
             float3 l_half = normalize(l_dir + view_dir);

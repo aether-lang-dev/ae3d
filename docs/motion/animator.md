@@ -158,6 +158,91 @@ Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure
 - **A gait timed by its way** (`blend_cadence(a, s, CADENCE_WAY)`, #1031): the blend's clock goes as far as the figure does, with no least pace, and a stop does not hold it. For a gait whose limbs no IK holds, such as a crawl's. `transition_enter` starts it at a phase the game knows.
 - **Stops that rest** (`transition_rests`, `hold_cadence`): a stop on a gait's loop holds the gait's cadence and weights and plants its last foot in the stand's stance ([character.md](character.md#starts-and-stops)). Each foot turns toward that stance over the swing before it lands (`ikrig.feet_set_stance_swing`), so it lands on the heading it stands on: at most 1.5 degrees in the frame it is planted over 12 stops from 1.4 to 2.8 m/s, where a turn taken at contact took up to 12.7 (`tests/test_stop_settle.ae`).
 
+## Motion warping
+
+A take whose root moves the figure (`set_root_motion`) can be bent so that a part of it is at a point, the figure facing a way, at a time in the take: a hand on a ledge, a foot on the far side, a pelvis on a seat. The take keeps its shape. What it lacks of the way is spread over the window as the take travels (as its time passes, where it hardly travels), so the part is there at the window's end and not before.
+
+- **One, from now** (`warp(a, state, until, point, facing, slot)`): bent however far it takes. The character's seats and handles use it.
+- **Windows** (`warp_window(a, state, begins, until, point, facing, slot)`): each has a start and an end, in the take's own seconds, and several can be set on one take, each after the one before. Begin one as the part leaves what it stood on and end it as the part lands. Between two windows the take is its own. A vault is two:
+
+<!-- example: examples/docs/over_wall.ae#windows -->
+```aether
+animator.play(a, vault, 0.1)
+grip = animator.warp_window(a, vault, toe_off, hand_down, ledge, over, pose.HAND_L)
+land = animator.warp_window(a, vault, hand_off, foot_down, far_side, away, pose.FOOT_R)
+if land != animator.WARP_SET { println(animator.warp_answer(land)) }
+```
+
+- **Height** (the last argument). `WARP_FIGURE`: the whole figure goes up or down, its object too, with the window's travel. `WARP_BODY`: the pelvis is raised or lowered over the feet, which stay (`lift_to`). `WARP_LEVEL`: over the ground only. Left out (`WARP_PART`), it is `WARP_BODY` for the pelvis and `WARP_FIGURE` for any other part. From the first window that moves the figure whole to the last window's end its capsule is held up (`physics.character_carry`). Gravity has it again after that.
+- **What it refuses.** A window that asks more than the body has is not set, the take is left as it was, and `warp_window` answers why. Nothing is bent part of the way in silence. `warp_asks` gives the same three measures, each as a share of what there is, for a game to choose among its takes by:
+
+| answer | what is asked | of what |
+|---|---|---|
+| `WARP_FAST` | the pelvis's straight way over the window, by its time | the fastest the take itself carries the pelvis in the window: past it, it could not be there though it went at its fastest all the way |
+| `WARP_REACH` | the furthest a hip is from the ball of a foot planted under it, the foot held where it was set down | the thigh, the shin and the foot laid end to end: past it, the foot is dragged |
+| `WARP_TURN` | the speed at which the turn the take lacks carries the joint furthest out | that same fastest |
+
+`WARP_NONE` is no such take playing or no such part, and a foot asked for by `WARP_BODY`. `WARP_TIME` is a window behind the clock, over the one before it, or past the take. Asked for past two bounds, it answers with the one asked for most.
+
+- **At a slower rate** (`set_every`) an evaluation goes no further than the first frame at or past the next beginning or end of a window, so each part is on its point on the same frame as at the full rate.
+- **Let go of** when the take is: its state played again or another one, the figure paused, or its root motion turned off. A capsule brought up onto something keeps no speed upward from its last window.
+- **On a character** play the take as an act (`character.act`). It neither falls nor lands while the act has it, and an act begun in the air of a jump is the end of that jump.
+- **In a snapshot** (`state_write`) the windows go with the rest, the capsule held up on the other peer as well.
+
+### Over an obstacle
+
+Three things a take over a wall needs besides its windows (#2016). Each lasts as long as the windows do and goes with them.
+
+<!-- example: examples/docs/over_wall.ae#over -->
+```aether
+animator.play(a, vault, 0.1)
+animator.warp_through(a, wall)
+grip = animator.warp_window(a, vault, toe_off, hand_down, on_top, over, pose.HAND_L)
+land = animator.warp_window(a, vault, foot_from, foot_down, far_side, away, pose.FOOT_R)
+hold = animator.warp_hold(a, vault, pose.HAND_L, hand_off)
+```
+
+- **The object let through** (`warp_through(a, object)`): from the first window's beginning to the last one's end the figure's capsule does not meet it ([`physics.character_pass_object`](../physics.md)). Every other character does. Have the last window land clear of it, by the capsule's radius.
+- **The feet are the take's** from when each leaves the ground until the window that lands it, or until the last window ends where none does. Until then a foot has no ground under it to step up on. Its leg is eased off the ground's solve and back onto it over 0.1 s (`ikrig.AIR_EASE`), and the pelvis is not let down for it. `ikrig.feet_set_taken` does it for one foot, for a mover of your own.
+- **A hand kept on its point** (`warp_hold(a, state, slot, until)`): from the end of its window until `until` seconds into the take. The body goes on, and the arm alone is solved from its shoulder to the hand, which stays as it was put down, its turn too. Then it goes back to the take's place in 0.15 s (`ikrig.RELEASE`), or longer where that would be faster than the take ever carries the pelvis.
+  - Set the windows after it first. The way the body goes by is read through them, and a hold that would take the shoulder further than the arm reaches is refused (`WARP_REACH`). `warp_hold_asks` gives the share, as `warp_asks` does.
+  - A hand has one hold to come at a time, and may be on another's point meanwhile: up a ladder, one rung after the last.
+  - At a slower rate (`set_every`) the hand is on its point on the frames evaluated. Between them it is eased with the rest of the pose.
+
+A physical figure's bodies follow the pose as kinematic bodies, which static geometry does not stop. What the take puts inside the wall goes in: the windows say where the parts are, and nothing keeps the rest of the body out.
+
+### Which take, for the ledge ahead
+
+`physics.ledge_ahead` finds what stands in a character's way ([physics.md](../physics.md)). A `Way` says how one take goes over or onto such a thing: each window with what of the ledge its part is brought to, and a hold. Make one a take, once, from what the take does. `way_choose` gives the one the ledge at hand asks least of, or null when it asks too much of them all.
+
+<!-- example: examples/docs/over_wall.ae#way -->
+```aether
+low = animator.way_new(vault)
+animator.way_part(low, toe_off, hand_down, pose.HAND_L, animator.AT_EDGE, hand_over_edge, hand_off)
+animator.way_part(low, foot_from, foot_down, pose.FOOT_R, animator.AT_GROUND, foot_past_wall)
+ways[0] = low as ptr
+
+l = physics.ledge_ahead(controller, facing, 3.0, 1.2, 1.0, 0.1)
+way, why = animator.way_choose(a, ways, count, &l)
+if way == null { println(animator.warp_answer(why)) } else {
+    animator.play(a, way.state, 0.1)               // or character.act, for a character
+    animator.way_set(a, way, &l)
+}
+```
+
+- A point is what `at` names (`AT_EDGE` the near edge, `AT_FAR` the far one, `AT_GROUND` the ground past it) and an offset from it, in the frame of a figure facing over it: x to its left, y up, z on. For `AT_GROUND` the ground is read where the part comes down.
+- `way_asks` gives a way's answer and the greatest share its windows and holds ask, played from where the figure stands now. It plays nothing and changes nothing. It costs what the windows' `warp_asks` cost: the take sampled once a frame of its own through each, and once more through a hold.
+- `way_set` sets the windows and the holds on the take just played and lets the ledge's object through. All of them or none.
+- Three answers more than a window's. `WARP_ROOM`: no ground where a foot is to come down, or no room for the capsule where the last window leaves the figure. `WARP_HEAD`: something over the ledge is lower than the figure goes over it, its highest joint each frame of the take, carried through the windows, and over that what a standing figure has over its own. `WARP_WIDTH`: the ledge is narrower than the capsule, or ends before a point a part is put on.
+- `way_choose` gives the answer too: `WARP_SET`, or why the first of the ways was refused.
+- When to look, how far, and whether the player asked for it are the game's.
+
+### Other engines, and what holds it
+
+Other engines do it so. Unreal's [Motion Warping](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine) sets warp windows on a take's timeline, each toward a named target, and its skew warp bends the root motion onto it; [its modifier](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/RootMotionModifier_SkewWarp) can clamp the speed to a ratio of the take's own (`max_speed_clamp_ratio`, 0 for none). ae3d refuses such a window before it plays instead, since a clamped one need not reach its target. Unity's [`Animator.MatchTarget`](https://docs.unity.com/en-us/engine/current/script-reference/unityengine/animator/matchtarget) takes a body part, a place and a start and target time, one at a time: one asked for while another runs is discarded.
+
+Held by `tests/test_warp.ae`: a part within 1 cm of its point, height and all, and the figure within 1 degree of its facing, for one window, for a hand and then a foot, and on a capsule; the take its own before and between them; and each bound by an ask past it. Begun at toe-off and warped half as far again and 45 degrees aside, the roll asks 0.71 of its fastest and 0.86 of the leg; two and a half times as far, 1.19 of its fastest, and is refused. Getting up over both feet, a window nine tenths as far aside as a leg reaches is set, one eleven tenths as far is not. Over a wall 0.6 m high, the hand put on its top where the roll has it on the floor and kept there 0.2 s, its hold asks 0.92 of the arm; over one 1.0 m high 0.93, no joint inside either. The roll dives over the wall on one hand: no vault or mantle take is in the repository, so what a vault's push and weight look like is not shown by it.
+
 ## Layers, aims, events, poses held
 
 - `add_layer(a, take, from, additive, loop)`: masked under joint `from` (-1 the whole figure), blended or added; `layer_weight(a, layer, weight, seconds)` eases it. A layer that plays once eases out over its last 0.25 s (`LAYER_OUT`). The chest hit added over the idle turned a joint 8.5 degrees at most, none at its first frame (`test_anim_pipeline`, 2026-11-19, `bea4c991`).
