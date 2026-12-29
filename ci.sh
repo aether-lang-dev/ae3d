@@ -641,10 +641,12 @@ memory_sound() {   # memory_sound <suite>
         return 0
     fi
     memory_started=$SECONDS
-    memory_says="$(env "$memory_part" bounded "$RUN_LIMIT" valgrind -q --undef-value-errors=no --num-callers=20 --error-exitcode=99 ./build/"$1" 2>&1)"
+    memory_says="$(bounded "$RUN_LIMIT" env "$memory_part" valgrind -q --undef-value-errors=no --num-callers=20 --error-exitcode=99 ./build/"$1" 2>&1)"
     memory_status=$?
     echo "        | $1, $memory_part, under valgrind: status $memory_status, $((SECONDS - memory_started)) s"
-    [ "$memory_status" -eq 99 ] || return 0
+    # 126 and 127: it never ran. A check of the suite's own that fails here,
+    # slowed 30 times, or a run past its limit, is said above and no more.
+    case "$memory_status" in 99|126|127) ;; *) return 0 ;; esac
     printf '%s\n' "$memory_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -60
     return 1
 }

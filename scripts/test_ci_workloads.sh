@@ -771,6 +771,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     [[ "$report" == *"Invalid read of size 4"* ]]
     memory_sound test_knockdowns >/dev/null
     test -z "$(memory_sound test_items)"
+    if (bounded() { return 127; }; memory_sound test_knockdowns >/dev/null); then exit 1; fi
     system=Darwin
     test -z "$(memory_sound test_feet_edges)"
     rm -f "$tmp/memory/bin/valgrind" "$tmp/memory/sound.sh"
