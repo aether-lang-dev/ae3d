@@ -34,6 +34,12 @@ struct HazePoint {
     float w;
 };
 
+struct GradeTaps {
+    vec3 low;
+    vec3 high;
+    float share;
+};
+
 HazePoint ae3d_shaders_composite_haze_screen(mat4 view_projection, vec3 p) {
     vec4 c = (view_projection * vec4(p, 1.0));
     return HazePoint(c.xy / max(c.w, 0.0001) * 0.5 + vec2(0.5), c.w);
@@ -72,6 +78,22 @@ vec3 ae3d_shaders_composite_aces(vec3 x) {
 
 float ae3d_shaders_composite_srgb_encode(float c) {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+GradeTaps ae3d_shaders_composite_grade_taps(vec3 colour, float steps) {
+    vec3 p = colour * (steps - 1.0);
+    vec3 cell = min(floor(p), vec3(steps - 2.0));
+    vec3 f = p - cell;
+    float most = max(f.x, max(f.y, f.z));
+    float least = min(f.x, min(f.y, f.z));
+    float middle = f.x + f.y + f.z - most - least;
+    vec3 over = vec3(step(f.y, f.x), step(f.z, f.y), step(f.x, f.z));
+    vec3 under = vec3(1.0 - over.z, 1.0 - over.x, 1.0 - over.y);
+    vec3 second = min(over, under);
+    vec3 third = max(over, under);
+    vec3 low = cell + second * ((most - middle) / max(1.0 - middle, 1e-6));
+    vec3 high = cell + third + (vec3(1.0) - third) * (least / max(middle, 1e-6));
+    return GradeTaps((low + vec3(0.5)) / steps, (high + vec3(0.5)) / steps, middle);
 }
 
 layout(location = 0) in vec2 uv;
@@ -137,9 +159,11 @@ void main() {
     vec3 shown = tone_mapper == 1 ? ae3d_shaders_composite_pbr_neutral(exposed) : ae3d_shaders_composite_aces(exposed);
     shown = vec3(ae3d_shaders_composite_srgb_encode(shown.x), ae3d_shaders_composite_srgb_encode(shown.y), ae3d_shaders_composite_srgb_encode(shown.z));
     if (grade_on != 0) {
-        vec3 graded = texture(grade_a, shown * ((grade_steps.x - 1.0) / grade_steps.x) + vec3(0.5 / grade_steps.x)).rgb;
+        GradeTaps in_a = ae3d_shaders_composite_grade_taps(shown, grade_steps.x);
+        vec3 graded = mix(texture(grade_a, in_a.low).rgb, texture(grade_a, in_a.high).rgb, in_a.share);
         if (grade_mix > 0.0) {
-            vec3 toward = texture(grade_b, shown * ((grade_steps.y - 1.0) / grade_steps.y) + vec3(0.5 / grade_steps.y)).rgb;
+            GradeTaps in_b = ae3d_shaders_composite_grade_taps(shown, grade_steps.y);
+            vec3 toward = mix(texture(grade_b, in_b.low).rgb, texture(grade_b, in_b.high).rgb, in_b.share);
             graded = mix(graded, toward, grade_mix);
         }
         shown = graded;
