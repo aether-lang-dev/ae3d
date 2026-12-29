@@ -56,6 +56,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct DrawMaterial {
     vec3 diffuse;
@@ -1956,7 +1957,7 @@ void main() {
                     continue;
                 }
                 vec3 mist_lamp = ae3d_shaders_lit_scattered_light(mist_cl.light) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far));
-                if (shading.shadows != 0 && mist_cl.slot >= 0 && grid.lamp_base >= 0 && dot(mist_lamp, vec3(0.333)) > 0.002) {
+                if (shading.shadows != 0 && mist_cl.slot >= 0 && grid.lamp_base >= 0 && dot(mist_lamp, vec3(0.333)) > eye.least_light) {
                     mist_lamp = mist_lamp * ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos);
                 }
                 mist_lo = mist_lo + mist_lamp;
@@ -2031,7 +2032,7 @@ void main() {
                     continue;
                 }
                 vec3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
-                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > 0.002) {
+                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > eye.least_light) {
                     blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, vec3(0.0, 1.0, 0.0), FragPos);
                 }
                 blade_lo = blade_lo + blade_lamp;
@@ -2424,7 +2425,7 @@ void main() {
             DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, by_lights, metal, again_by_lights, coat, coat_by_lights, coat_n, lobe, grain.along);
             vec3 lit = (ldl.lit + ldl.through) * fade_out;
             float shade = 1.0;
-            if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {
+            if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > eye.least_light) {
                 shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), FragPos);
             }
             lo = lo + lit * shade;

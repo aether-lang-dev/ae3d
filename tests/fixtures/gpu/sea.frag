@@ -36,6 +36,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct Water {
     float time;
@@ -821,7 +822,7 @@ void main() {
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, l_dist);
             vec3 radiance = lamp.colour * ae3d_shaders_lit_kelvin_to_rgb(lamp.temperature) * (lamp.intensity * attenuation * fade_out);
-            if (cl.slot >= 0 && grid.lamp_base >= 0 && dot(radiance, vec3(0.333)) > 0.002) {
+            if (cl.slot >= 0 && grid.lamp_base >= 0 && dot(radiance, vec3(0.333)) > eye.least_light) {
                 radiance = radiance * ae3d_shaders_lit_lamp_shadow(cl.slot, swell);
             }
             vec3 l_half = normalize(l_dir + view_dir);
