@@ -740,7 +740,23 @@ it, on the device, two things the lit shader reads:
 
 A surface's indirect light is its albedo over pi times the irradiance, by
 `(1 - F)` and its metalness, and its F0 times the reflection; the occlusion,
-baked and by ray, scales this term alone. A scene with no sky of its own is
+baked and by ray, scales this term alone.
+
+A sky that moves a little at a time -- clouding over, the hour going by, the
+clouds carried on -- is captured over eight frames on Vulkan (#1953), as UE5's
+sky light with its real time capture is: six bands of the march, cut so that
+each has as much sky in it, then the mips, the irradiance and the levels, all of
+the one sky the first band was drawn from. The light is made beside the one
+shown, which goes to it by even steps over the next eight frames, so no frame
+pays for a whole capture and none shows a step. A sky that is another is
+captured whole in its frame, as the first is: another picture or kind of sky, a
+clock that was set, a value gone by more than a hundredth of itself in one
+frame. Once the sky stands, its light is the one captured whole, to the bit. One
+camera a frame brings the light on, the window's, or a view's where no window is
+drawn: a mirror's view adds no capture of its own. `tests/test_clouds` holds all
+of it. OpenGL captures whole.
+
+A scene with no sky of its own is
 surrounded by its clear colour: a white matte surface under a flat sky shows
 the sky's colour, and a black glossy one four percent of it
 (`tests/test_sky_light`, both backends). A material that turns image-based
