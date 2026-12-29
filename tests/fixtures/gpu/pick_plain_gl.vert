@@ -230,13 +230,22 @@ mat4 ae3d_shaders_lit_skin_now_of(vec4 joints, vec4 weights) {
     return ((((weights.x * ae3d_shaders_lit_skin_bone(joints.x)) + (weights.y * ae3d_shaders_lit_skin_bone(joints.y))) + (weights.z * ae3d_shaders_lit_skin_bone(joints.z))) + (weights.w * ae3d_shaders_lit_skin_bone(joints.w)));
 }
 
-vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint, float along) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return vec4(tint, opacity);
 }
@@ -341,6 +350,10 @@ float ae3d_shaders_lit_wind_push(vec2 at, vec2 drift) {
     return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
 }
 
+vec3 ae3d_shaders_lit_leaf_shake(float spot) {
+    return vec3(sin(world.wind_clock.x * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(world.wind_clock.x * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(world.wind_clock.x * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83));
+}
+
 vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, vec2 drift) {
     if (draw.sway_mode == 0 || world.wind.z <= 0.0) {
         return vec3(0.0);
@@ -359,8 +372,7 @@ vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, vec2 drift) {
         float leafy = 0.2 + 0.8 * step(0.0001, material.cutout);
         float outward = min(length(p.xz - origin.xz) / (reach * 0.35), 1.0);
         float flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward);
-        float spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3;
-        vec3 shake = vec3(sin(world.wind_clock.x * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(world.wind_clock.x * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(world.wind_clock.x * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter;
+        vec3 shake = ae3d_shaders_lit_leaf_shake(phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3) * flutter;
         float drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1);
         return vec3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake;
     } else if (draw.sway_mode == 2) {
@@ -394,7 +406,7 @@ void main() {
     vec4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     vec4 clip_now = clip_now0;
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
-    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
     HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0));
