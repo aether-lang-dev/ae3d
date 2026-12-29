@@ -46,7 +46,12 @@ What "standing" means for `SKATE` decides what it reads, and each rule came from
 
 The ground is the figure's floor unless a physics world is given (`meter_ground_physics`), whose static geometry is read by a ray under each sole point. The soles are ikrig's: heel, pad and toe found from the rig, or from the flesh where a foot has no toe joint.
 
-Known meter defects: the skating meter reads a take's swing as stance where its soles sit under the floor (`anim_viewer` shows 102 mm on a clean walk) and the knee meter misreads a rig whose toes point against its hips (#1022); a sole beside a 0.6 m deck reads 600 mm into the ground (#978); a foot thrown faster than its clip reads as nothing (#972).
+A take played as it is, with no feet laid on the floor by ikrig, may have its soles centimetres under it. Read by height, the start and the end of its swings count as standing: a clean walk read 166 mm of skating in `anim_viewer`. Tell the meter which feet stand each frame, from the take's own contacts, and it reads those stances and no others (#1022):
+
+```aether
+metrics.meter_contacts(m, clips.planted(take, 0, at, false), clips.planted(take, 1, at, false))
+metrics.meter_take(m, step)
+```
 
 ## The suites, by layer
 
