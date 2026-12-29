@@ -6,8 +6,8 @@ layout(std140, set = 0, binding = 0) uniform Params {
     vec2 depth_w;
     float white;
     float focal;
-    float most;
     float fresh;
+    float most;
     mat4 last_from_now;
 };
 layout(set = 0, binding = 1) uniform sampler2D depth;
@@ -39,26 +39,6 @@ float ae3d_shaders_upscaletime_view_z(float d, vec2 depth_w) {
         return 30000.0;
     }
     return clamp(1.0 / max(abs(depth_w.x * d + depth_w.y), 0.0000001), 0.0001, 30000.0);
-}
-
-float ae3d_shaders_glossy_share_of(sampler2D ends, sampler2D found, vec2 here, vec2 last, float away, float z, float loose) {
-    float sum = 0.0;
-    float n = 0.0;
-    float k = 0.0;
-    while (k < 9.0) {
-        float down = floor(k / 3.0);
-        vec2 at = here + vec2((k - down * 3.0) * 2.0 - 2.0, down * 2.0 - 2.0);
-        k = k + 1.0;
-        if (at.x < 0.0 || at.y < 0.0 || at.x > last.x || at.y > last.y) {
-            continue;
-        }
-        if (abs(texelFetch(found, ivec2(at), 0).w - z) > loose) {
-            continue;
-        }
-        sum = sum + away / (away + max(texelFetch(ends, ivec2(at), 0).x, 0.0));
-        n = n + 1.0;
-    }
-    return sum / max(n, 1.0);
 }
 
 float ae3d_shaders_glossy_lobe_tangent(float rough) {
@@ -128,13 +108,13 @@ void main() {
     float rough = texelFetch(told, ivec2(here), 0).z;
     vec3 off_axis = vec3((here.x + 0.5 - size.x * 0.5) / focal, (here.y + 0.5 - size.y * 0.5) / focal, 1.0);
     float away = z * length(off_axis);
-    float share = ae3d_shaders_glossy_share_of(ends, found, here, last, away, z, z * 0.0625 + slope * 3.0);
-    float wide = ae3d_shaders_glossy_print_of(rough, share, focal);
-    float held_for = clamp(3.14159265 * wide * wide, 1.0, most);
-    if (fresh > 0.5 || held_for <= 1.0) {
+    float wide = ae3d_shaders_glossy_print_of(rough, 0.0, focal);
+    if (fresh > 0.5 || 3.14159265 * wide * wide <= 1.0) {
         FragColor = vec4(now, ae3d_shaders_upscaletime_keep_state(z, 1.0, 0.0));
         return;
     }
+    float share = 0.0;
+    float shares = 0.0;
     vec3 sum = vec3(0.0, 0.0, 0.0);
     vec3 squares = vec3(0.0, 0.0, 0.0);
     float n = 0.0;
@@ -150,7 +130,11 @@ void main() {
                     vec3 ray = min(beside.rgb, top);
                     sum = sum + ray;
                     squares = squares + ray * ray;
-                    most_light = max(most_light, max(ray.x, max(ray.y, ray.z)));
+                    float bright = max(ray.x, max(ray.y, ray.z));
+                    most_light = max(most_light, bright);
+                    float weighs = bright + white * 0.01;
+                    share = share + weighs * away / (away + max(texelFetch(ends, ivec2(at), 0).x, 0.0));
+                    shares = shares + weighs;
                     n = n + 1.0;
                 }
             }
@@ -159,6 +143,13 @@ void main() {
         y = y + 1.0;
     }
     n = max(n, 1.0);
+    share = share / max(shares, white * 0.01);
+    wide = ae3d_shaders_glossy_print_of(rough, share, focal);
+    float held_for = clamp(3.14159265 * wide * wide, 1.0, most);
+    if (held_for <= 1.0) {
+        FragColor = vec4(now, ae3d_shaders_upscaletime_keep_state(z, 1.0, 0.0));
+        return;
+    }
     float unit = 1.0 / most_light;
     vec3 mean = sum * (unit / n);
     vec3 varies = squares * (unit * unit / n) - mean * mean;

@@ -7,8 +7,8 @@ struct ae_Params {
     float2 depth_w;
     float white;
     float focal;
-    float most;
     float fresh;
+    float most;
     float4x4 last_from_now;
 };
 static_assert(sizeof(ae_Params) == 96, "ae_Params: std140");
@@ -16,8 +16,8 @@ static_assert(__builtin_offsetof(ae_Params, size) == 0, "ae_Params.size: std140"
 static_assert(__builtin_offsetof(ae_Params, depth_w) == 8, "ae_Params.depth_w: std140");
 static_assert(__builtin_offsetof(ae_Params, white) == 16, "ae_Params.white: std140");
 static_assert(__builtin_offsetof(ae_Params, focal) == 20, "ae_Params.focal: std140");
-static_assert(__builtin_offsetof(ae_Params, most) == 24, "ae_Params.most: std140");
-static_assert(__builtin_offsetof(ae_Params, fresh) == 28, "ae_Params.fresh: std140");
+static_assert(__builtin_offsetof(ae_Params, fresh) == 24, "ae_Params.fresh: std140");
+static_assert(__builtin_offsetof(ae_Params, most) == 28, "ae_Params.most: std140");
 static_assert(__builtin_offsetof(ae_Params, last_from_now) == 32, "ae_Params.last_from_now: std140");
 
 struct ae_glossy_gather_in {
@@ -50,26 +50,6 @@ static float ae3d_shaders_upscaletime_view_z(float d, float2 depth_w) {
         return 30000.0;
     }
     return clamp(1.0 / max(abs(depth_w.x * d + depth_w.y), 0.0000001), 0.0001, 30000.0);
-}
-
-static float ae3d_shaders_glossy_share_of(texture2d<float> ends, sampler ae_smp_ends, texture2d<float> found, sampler ae_smp_found, float2 here, float2 last, float away, float z, float loose) {
-    float sum = 0.0;
-    float n = 0.0;
-    float k = 0.0;
-    while (k < 9.0) {
-        float down = floor(k / 3.0);
-        float2 at = here + float2((k - down * 3.0) * 2.0 - 2.0, down * 2.0 - 2.0);
-        k = k + 1.0;
-        if (at.x < 0.0 || at.y < 0.0 || at.x > last.x || at.y > last.y) {
-            continue;
-        }
-        if (abs(found.read(uint2(int2(at)), 0).w - z) > loose) {
-            continue;
-        }
-        sum = sum + away / (away + max(ends.read(uint2(int2(at)), 0).x, 0.0));
-        n = n + 1.0;
-    }
-    return sum / max(n, 1.0);
 }
 
 static float ae3d_shaders_glossy_lobe_tangent(float rough) {
@@ -131,8 +111,8 @@ fragment ae_glossy_gather_frag_out ae_glossy_gather_fragment(
     constant float2& depth_w = ae_params.depth_w;
     constant float& white = ae_params.white;
     constant float& focal = ae_params.focal;
-    constant float& most = ae_params.most;
     constant float& fresh = ae_params.fresh;
+    constant float& most = ae_params.most;
     constant float4x4& last_from_now = ae_params.last_from_now;
     float2 last = size - float2(1.0, 1.0);
     float2 here = clamp(floor(uv * size), float2(0.0, 0.0), last);
@@ -153,13 +133,13 @@ fragment ae_glossy_gather_frag_out ae_glossy_gather_fragment(
     float rough = told.read(uint2(int2(here)), 0).z;
     float3 off_axis = float3((here.x + 0.5 - size.x * 0.5) / focal, (here.y + 0.5 - size.y * 0.5) / focal, 1.0);
     float away = z * length(off_axis);
-    float share = ae3d_shaders_glossy_share_of(ends, ae_smp_ends, found, ae_smp_found, here, last, away, z, z * 0.0625 + slope * 3.0);
-    float wide = ae3d_shaders_glossy_print_of(rough, share, focal);
-    float held_for = clamp(3.14159265 * wide * wide, 1.0, most);
-    if (fresh > 0.5 || held_for <= 1.0) {
+    float wide = ae3d_shaders_glossy_print_of(rough, 0.0, focal);
+    if (fresh > 0.5 || 3.14159265 * wide * wide <= 1.0) {
         ae_out.FragColor = float4(now, ae3d_shaders_upscaletime_keep_state(z, 1.0, 0.0));
         return ae_out;
     }
+    float share = 0.0;
+    float shares = 0.0;
     float3 sum = float3(0.0, 0.0, 0.0);
     float3 squares = float3(0.0, 0.0, 0.0);
     float n = 0.0;
@@ -175,7 +155,11 @@ fragment ae_glossy_gather_frag_out ae_glossy_gather_fragment(
                     float3 ray = min(beside.rgb, top);
                     sum = sum + ray;
                     squares = squares + ray * ray;
-                    most_light = max(most_light, max(ray.x, max(ray.y, ray.z)));
+                    float bright = max(ray.x, max(ray.y, ray.z));
+                    most_light = max(most_light, bright);
+                    float weighs = bright + white * 0.01;
+                    share = share + weighs * away / (away + max(ends.read(uint2(int2(at)), 0).x, 0.0));
+                    shares = shares + weighs;
                     n = n + 1.0;
                 }
             }
@@ -184,6 +168,13 @@ fragment ae_glossy_gather_frag_out ae_glossy_gather_fragment(
         y = y + 1.0;
     }
     n = max(n, 1.0);
+    share = share / max(shares, white * 0.01);
+    wide = ae3d_shaders_glossy_print_of(rough, share, focal);
+    float held_for = clamp(3.14159265 * wide * wide, 1.0, most);
+    if (held_for <= 1.0) {
+        ae_out.FragColor = float4(now, ae3d_shaders_upscaletime_keep_state(z, 1.0, 0.0));
+        return ae_out;
+    }
     float unit = 1.0 / most_light;
     float3 mean = sum * (unit / n);
     float3 varies = squares * (unit * unit / n) - mean * mean;

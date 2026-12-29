@@ -2167,6 +2167,64 @@ distance (white from a metre on).
 brightness, the guides at known surfaces, a floor and three balls of #1643 for
 their grain and how still they stand, and a cut.
 
+### Reflections as rough as the surface
+
+The engine's own filter for the traced reflections, on any Vulkan device that
+traces rays (#1643): `engine.set_glossy_reflections(e, true)`, or
+`AE3D_GLOSSY=1`. A brushed panel reflects softly, and a wall's foot is sharp in
+a satin floor while its top is not.
+
+```
+engine.set_ray_reflections(e, 32.0, 0.38)      // what is traced, and up to which roughness
+engine.set_glossy_reflections(e, true)         // as soft as the surface is rough
+engine.glossy_reflections_drawn(e)             // whether the frames are drawn with it yet
+engine.glossy_reflections_refused(e)           // why it is not on, in words
+```
+
+![The atrium's gold and floor, with one ray down the middle of the lobe and with the lobe filtered](images/glossy-reflections.webp)
+
+*`examples/atrium.ae`: brushed gold at roughness 0.19 and a satin stone floor, as
+they are without it (left) and with `AE3D_GLOSSY=1` (right).*
+
+- Each pixel sends one ray somewhere in its surface's lobe, another each frame,
+  and what it meets is kept out of the scene's colour. Two passes make a
+  picture of that after the opaque draws, before anything blended: `gather`
+  folds it into a history, `spread` averages it over a part of the lobe's print
+  on the screen, twice, and it is laid over the scene (`ae3d.shaders.glossy`).
+- How wide the print is follows from the roughness and from how far the rays
+  went, so nothing is set by hand. A polished surface has none, and shows its
+  one ray as it is.
+- The history is looked for where the thing in the mirror was seen, which is
+  not where the surface was, and gives way where this frame's rays leave their
+  mean no room for what it says.
+- Of a coat and what is under it, the one that gives the eye the more is
+  filtered. The other keeps the ray down the middle of its lobe.
+- Blended things (glass, smoke, streaks) are drawn over it as ever; their own
+  reflections are what they were. So are those in a view a program draws beside
+  the window, in a capture and in a probe.
+- It reads one sample a pixel. Asked for before `engine.run` it leaves out the
+  multisampling the program did not ask for, with the temporal pass in its
+  place; a program that asked for multisampling keeps it, and the filter is
+  refused.
+- A denoiser (above) makes the reflections itself, and this rests while one is
+  on. Turning it on makes the scene's pipelines a second time, as there.
+
+| `examples/atrium.ae`, 1920x1080, RTX 4070 Ti, GPU ms, one run after the other | Off | On |
+|---|---|---|
+| `opaque` | 1.79 | 2.07 |
+| `mirror_history` | 0.03 | 0.31 |
+| `mirror_filter` | 0 | 0.42 |
+
+About 1 ms in all. The images take 108 MB at that size, and are made only when
+it is asked for.
+
+What is left: bright, thin things far off, a lamp's ring in a satin floor,
+keep some grain, for few rays meet them; and a silhouette seen at a grazing
+angle is beaded, where a pixel has few beside it that face its way (#2125).
+
+`tests/test_glossy_reflections.ae` holds the edge's width against the mean of
+256 frames of bare rays, a still frame's grain and a moving camera's.
+
 ### Low latency
 
 Where the graphics card is what a frame waits for, the processor runs ahead of
