@@ -271,6 +271,7 @@ first is built. Each model's captures and textures are its own.
 | `core.model_set_lit_hook_texture(m, hook, k, texture)` | The texture handle the hook `hook` (`VERTEX_HOOK`, `SURFACE_HOOK`) samples as its `k`th. |
 | `core.model_has_lit_hooks(m)` | Whether the model is drawn with hooks. |
 | `lithooks.frame_turn() -> FrameTurn` | The frame's turn, to be captured ([above](#the-frames-turn)). |
+| `lithooks.gust_drift() -> GustDrift` | How far the wind's gusts have travelled, to be captured: `lit.wind_push(foot, v.wind, gusts.at)` is then the push the scene's own sway has at the ground point `foot`, and `lit.leaf_shake(spot, v.time)` the shake it gives a leaf. The engine fills it each frame. |
 | `lithooks.per_instance(m) { instance_data(k, x, y, z, w) }` | Each instance's own data ([above](#each-instances-own-data)); `instance_data` is named in `attach`'s block too. |
 
 The stages, as `ae3d.vkspirv` names the scene's own: `LIT_VERTEX`

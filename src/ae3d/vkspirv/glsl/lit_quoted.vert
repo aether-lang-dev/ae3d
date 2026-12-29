@@ -614,6 +614,10 @@ float ae3d_shaders_lit_wind_push(vec2 at, vec2 drift) {
     return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
 }
 
+vec3 ae3d_shaders_lit_leaf_shake(float spot, float t) {
+    return vec3(sin(t * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(t * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(t * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83));
+}
+
 vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, int mode, vec4 sway, float cutout, float t, vec2 drift) {
     if (mode == 0 || world.wind.z <= 0.0) {
         return vec3(0.0);
@@ -632,8 +636,7 @@ vec3 ae3d_shaders_lit_wind_sway(vec3 p, vec3 origin, int mode, vec4 sway, float 
         float leafy = 0.2 + 0.8 * step(0.0001, cutout);
         float outward = min(length(p.xz - origin.xz) / (reach * 0.35), 1.0);
         float flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward);
-        float spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3;
-        vec3 shake = vec3(sin(t * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(t * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(t * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter;
+        vec3 shake = ae3d_shaders_lit_leaf_shake(phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3, t) * flutter;
         float drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1);
         return vec3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake;
     } else if (mode == 2) {

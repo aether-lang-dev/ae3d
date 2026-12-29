@@ -670,6 +670,10 @@ static float ae3d_shaders_lit_wind_push(float2 at, float2 drift, constant WorldS
     return world.wind.z * 0.1 * (1.0 - world.wind.w + world.wind.w * 2.0 * gust);
 }
 
+static float3 ae3d_shaders_lit_leaf_shake(float spot, constant WorldState& world) {
+    return float3(sin(world.wind_clock.x * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(world.wind_clock.x * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(world.wind_clock.x * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83));
+}
+
 static float3 ae3d_shaders_lit_wind_sway(float3 p, float3 origin, int mode, float4 sway, float cutout, float2 drift, constant WorldState& world) {
     if (mode == 0 || world.wind.z <= 0.0) {
         return float3(0.0);
@@ -688,8 +692,7 @@ static float3 ae3d_shaders_lit_wind_sway(float3 p, float3 origin, int mode, floa
         float leafy = 0.2 + 0.8 * step(0.0001, cutout);
         float outward = min(length(p.xz - origin.xz) / (reach * 0.35), 1.0);
         float flutter = 0.006 * reach * (0.3 + push) * min(h, 1.0) * leafy * (0.4 + 0.6 * outward);
-        float spot = phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3;
-        float3 shake = float3(sin(world.wind_clock.x * (6.283185307179586 * 2867.0 / 1024.0) + spot), sin(world.wind_clock.x * (6.283185307179586 * 3739.0 / 1024.0) + spot * 1.31 + 1.7), cos(world.wind_clock.x * (6.283185307179586 * 2381.0 / 1024.0) + spot * 0.83)) * flutter;
+        float3 shake = ae3d_shaders_lit_leaf_shake(phase + p.x * 1.9 + p.y * 2.7 + p.z * 1.3, world) * flutter;
         float drop = (lean * lean + side * side) * 0.5 / max(rise, reach * 0.1);
         return float3(dir.x * lean + across.x * side, 0.0 - drop, dir.y * lean + across.y * side) + shake;
     } else if (mode == 2) {
