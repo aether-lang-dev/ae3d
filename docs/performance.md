@@ -242,13 +242,14 @@ worst there is the tool's own report every 5 s, which it times as
 measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
 
 On Vulkan the frame's recording is split the same way, a phase a line:
-`cpu: lamps` (which cast, their clusters), `models` (the edits sent, the
-levels), `crowds`, `rays` (the instances, the poses, the build), `shadows`,
-`light`, `gather` (the opaque models found and merged), `depth`, `opaque`,
-`transparent` and `post` (the screen's passes, the submission and the
-present, which waits where the screen does). A view's are `cpu view:
+`cpu: uploads` (what was edited sent), `lamps` (which cast, their clusters),
+`models` (the levels, the morphs), `crowds`, `rays` (the instances, the poses,
+the build), `shadows`, `light`, `gather` (the models the camera sees found, and
+those that merge merged), `streams` (the merged draws' instances written),
+`depth`, `opaque`, `transparent` and `post` (the screen's passes, the submission
+and the present, which waits where the screen does). A view's are `cpu view:
 <phase>`, as the device's stages are `gpu: <stage>` and `gpu view: <stage>`.
-A view that costs the window's `models` and `rays` over again is one drawn
+A view that costs the window's `uploads` and `rays` over again is one drawn
 by `engine.view_render` where `engine.view_render_deferred` would do
 (docs/rendering.md, "Views").
 

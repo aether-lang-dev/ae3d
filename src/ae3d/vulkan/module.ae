@@ -74,7 +74,7 @@ exports (
     VKTarget, target_create, target_wrap, target_destroy, target_image, target_width, target_height, target_pixels,
     renderer_set_target, renderer_wait, device_handle, physical_handle, instance_handle, queue_family, TARGET_FORMAT, TARGET_LAYOUT,
     renderer_morph_stats, renderer_morph_report, renderer_read_vertices, renderer_read_posed, renderer_time_morph,
-    renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_set_clear_color,
+    renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_seen_asks, renderer_set_clear_color,
     renderer_report_map_casters, skin_traced,
     renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, fragment_sample, fragments_blended, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
     renderer_set_normal_strength, renderer_set_anisotropy, set_texture_blocks, texture_bytes, renderer_set_ground_bounce, renderer_set_haze, HOT_SOURCES, renderer_set_hot_source, renderer_set_hot_ground, renderer_set_lens, renderer_set_occlusion_strength, renderer_set_capture_channel, renderer_set_wetness, renderer_set_frame_exposure, renderer_set_meter, renderer_meter, renderer_set_metering, renderer_material_texture_size,
@@ -238,6 +238,8 @@ struct VKRenderer {
     batch_heads: ptr
     opaque_singles: ptr            // the opaque models drawn on their own this frame
     opaque_grass: ptr              // and the grass fields' levels, drawn after them (their stage, #1275)
+    clear_singles: ptr             // and those the camera sees with a transparent surface
+    last_seen_asks: int            // how many times a camera's frame asked of a model drawn on its own whether it is seen
     // The opaque depth prepass (ae3d.vkframe): 1 on, 0 off, -1 the device's
     // to say (renderer_prepass), from AE3D_PREPASS or renderer_set_prepass;
     // and the camera's view-projection it places by, the lit pass's.
@@ -518,6 +520,7 @@ renderer_new() -> *VKRenderer {
     r.batch_heads = calloc(BATCH_BUCKETS, 8)
     r.opaque_singles = list.new()
     r.opaque_grass = list.new()
+    r.clear_singles = list.new()
     vkframe.set_guide_view(core.env_int("AE3D_GUIDE", 0))
     r.prepass = core.env_int("AE3D_PREPASS", 0 - 1)
     if r.prepass > 1 { r.prepass = 1 }
@@ -572,6 +575,7 @@ renderer_free(r: *VKRenderer) {
     if r.lamp_singles != null { list.free(r.lamp_singles) }
     if r.opaque_singles != null { list.free(r.opaque_singles) }
     if r.opaque_grass != null { list.free(r.opaque_grass) }
+    if r.clear_singles != null { list.free(r.clear_singles) }
     if r.ray_later != null { list.free(r.ray_later) }
     if r.waiting != null { list.free(r.waiting) }
     if r.together != null { list.free(r.together) }
@@ -7175,17 +7179,19 @@ fn draw_waiting_views(r: *VKRenderer, cam: *Camera, light: *Light) {
 // device's `gpu: <stage>` and `gpu view: <stage>` (vkframe). Nothing while
 // it is off.
 const PHASE_LAMPS = 0              // which cast, their clusters, the decals'
-const PHASE_MODELS = 1             // what was edited sent, the levels, the morphs
+const PHASE_MODELS = 1             // the levels, the morphs
 const PHASE_CROWDS = 2             // the rays' room, the device's sorts, cuts and grass
 const PHASE_RAYS = 3               // the instances written, the figures posed, the build
 const PHASE_SHADOWS = 4
 const PHASE_LIGHT = 5              // the frame's values, the sky's light, the clouds, the probes
-const PHASE_GATHER = 6             // the opaque models found and merged
+const PHASE_GATHER = 6             // the models the camera sees found, and those that merge merged
 const PHASE_DEPTH = 7              // the depth prepass
 const PHASE_OPAQUE = 8
 const PHASE_TRANSPARENT = 9        // the sky, the transparent models, the world's text
 const PHASE_POST = 10              // the screen's passes, the submission and the present, which waits where the screen does
-const PHASES = 11
+const PHASE_UPLOADS = 11           // what was edited sent: before the lamps are chosen, and after
+const PHASE_STREAMS = 12           // the merged draws' instance streams written
+const PHASES = 13
 var g_phase_ids: ptr = null        // int[PHASES * 2]: the window's sections, then the views'; one more than each
 var g_phase_from: long = 0
 
@@ -7200,6 +7206,8 @@ fn phase_title(k: int) -> string {
     if k == PHASE_DEPTH { return "depth" }
     if k == PHASE_OPAQUE { return "opaque" }
     if k == PHASE_TRANSPARENT { return "transparent" }
+    if k == PHASE_UPLOADS { return "uploads" }
+    if k == PHASE_STREAMS { return "streams" }
     return "post"
 }
 
@@ -7327,6 +7335,7 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
     vkgrass.frame_start()
     // Before the lamps, the shadows and the cull read them.
     if prepares { core.models_fresh_bounds(r.models) }
+    phase_done(r, PHASE_UPLOADS)
     // Which lamps have a shadow of their own this frame, before the clusters
     // are cut: each clustered lamp carries its slot.
     choose_lamps(r, active_light, cam)
@@ -7359,6 +7368,7 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
             i = i + 1
         }
     }
+    phase_done(r, PHASE_UPLOADS)
     choose_levels(r)
 
     if prepares {
@@ -7551,12 +7561,10 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
     // one, so the water is not darkened by the ground it hides.
     vkframe.mark_occlusion_done()
 
-    count = list.size(r.models)
     vkframe.begin_fragments(2)
     i = 0
-    while i < count {
-        m = list.get_raw(r.models, i) as *Model
-        draw_model(r, m, true)
+    while i < list.size(r.clear_singles) {
+        draw_seen(r, list.get_raw(r.clear_singles, i) as *Model, true)
         i = i + 1
     }
     vkframe.end_fragments(2)
@@ -7734,11 +7742,16 @@ batch_filed(r: *VKRenderer, b: *VKBatch, at: int) {
     heads[k] = at + 1
 }
 
+// What the camera sees gathered, and its opaque draws. The scene is gone
+// through and culled once for the camera's passes (#1963): the depth prepass, the opaque pass and the
+// transparent one, after it, draw what is found here.
 draw_opaque(r: *VKRenderer, current_ao: bool) {
+    r.last_seen_asks = 0
     r.batch_count = 0
     batches_begin(r)
     list.clear(r.opaque_singles)
     list.clear(r.opaque_grass)
+    list.clear(r.clear_singles)
 
     count = list.size(r.models)
     i = 0
@@ -7761,21 +7774,43 @@ draw_opaque(r: *VKRenderer, current_ao: bool) {
             }
             batch_fold(b, m)
             b.count = b.count + 1
-        } else if m != null && m.meadow != null {
-            list.add_raw(r.opaque_grass, m as ptr)
-        } else {
-            list.add_raw(r.opaque_singles, m as ptr)
+            i = i + 1
+            continue
+        }
+        // One drawn on its own: in the opaque passes, the transparent one or,
+        // of several materials, both, and asked once whether it is seen.
+        if m == null || !core.model_drawn(m) || m.vbo == 0 {
+            i = i + 1
+            continue
+        }
+        solid = model_in_pass(m, false)
+        clear = model_in_pass(m, true)
+        if (solid || clear) && model_seen(r, m) {
+            if solid {
+                if m.meadow != null { list.add_raw(r.opaque_grass, m as ptr) } else { list.add_raw(r.opaque_singles, m as ptr) }
+            }
+            if clear { list.add_raw(r.clear_singles, m as ptr) }
+        } else if (solid || clear) && m.lit_hooks != null {
+            // Its hooks' pipelines all the same: made when it is first seen,
+            // they would hold that frame.
+            _p = vkhooks.pipes_for(m.lit_hooks as *LitHooks, m.lit_spirv as *LitSpirv)
         }
         i = i + 1
     }
+    phase_done(r, PHASE_GATHER)
 
+    // The streams of the merged draws whose members are others, or stand
+    // elsewhere, than they were written for: here, once for the passes that
+    // draw them.
     i = 0
     while i < r.batch_count {
         b = list.get_raw(r.batches, i) as *VKBatch
         if b.count != list.size(b.members) { b.stale = true }
         if batch_moved(b) { b.stale = true }
+        if b.count > 1 { sync_batch_instances(b) }
         i = i + 1
     }
+    phase_done(r, PHASE_STREAMS)
 
     // The opaque surfaces' depth first, where the device has the prepass:
     // the same draws, depth alone, so the lit ones that follow light each
@@ -7784,7 +7819,6 @@ draw_opaque(r: *VKRenderer, current_ao: bool) {
     // its frustum reaches.
     g_run_pass = true
     if core.frustum_culling() { g_run_frustum = r.frustum }
-    phase_done(r, PHASE_GATHER)
     before = current_counts()
     if renderer_prepass(r) {
         vkframe.prepass_begin(&r.frame_view_projection)
@@ -7823,7 +7857,7 @@ draw_opaque_set(r: *VKRenderer) {
         m = list.get_raw(r.opaque_singles, i) as *Model
         vkframe.set_prepassable(prepassable(m))
         vkframe.set_prepass_cutout(cut_anywhere(m))
-        draw_model(r, m, false)
+        draw_seen(r, m, false)
         i = i + 1
     }
     i = 0
@@ -7832,7 +7866,7 @@ draw_opaque_set(r: *VKRenderer) {
         vkframe.set_prepassable(prepassable(b.first as *Model))
         vkframe.set_prepass_cutout(cut_anywhere(b.first as *Model))
         if b.count == 1 {
-            draw_model(r, b.first as *Model, false)
+            draw_seen(r, b.first as *Model, false)
         } else if b.count > 1 {
             draw_batch(r, b)
         }
@@ -7849,7 +7883,7 @@ draw_grass_set(r: *VKRenderer) {
         m = list.get_raw(r.opaque_grass, i) as *Model
         vkframe.set_prepassable(prepassable(m))
         vkframe.set_prepass_cutout(cut_anywhere(m))
-        draw_model(r, m, false)
+        draw_seen(r, m, false)
         i = i + 1
     }
     vkframe.set_prepassable(false)
@@ -7964,8 +7998,8 @@ surface_state(r: *VKRenderer, m: *Model, material: *Material) -> int {
     return texture_for(r, material)
 }
 
+// A merged draw, its stream written already (draw_opaque).
 draw_batch(r: *VKRenderer, b: *VKBatch) {
-    sync_batch_instances(b)
     if b.handle == 0 { return }
 
     first = b.first as *Model
@@ -8106,8 +8140,50 @@ group_material(m: *Model, group: *MaterialGroup) -> *Material {
     return m.material
 }
 
+// A model into a pass of its own, the pick's or the marks': asked whether it
+// takes part and whether the camera sees it, and drawn if so.
 draw_model(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     if m == null || !core.model_drawn(m) || m.vbo == 0 { return }
+    // The pass filter first, off the one cheap read it needs. A model on the
+    // wrong side of the opaque/transparent split takes no part in this pass, so
+    // it is dropped here rather than after its transform, its skin and its cull
+    // have been recomputed for a frame it never draws in. A model split across
+    // materials takes part in each pass one of its groups belongs to, and draws
+    // there only those groups.
+    if model_in_pass(m, transparent_pass) && model_seen(r, m) { draw_seen(r, m, transparent_pass) }
+}
+
+// Whether the camera being drawn sees the model, which is drawn on its own and
+// takes part in a pass.
+model_seen(r: *VKRenderer, m: *Model) -> bool {
+    core.model_sync_transform(m)
+    // A layer the camera hides (a car's own reflection probe its car), and
+    // what a probe's face leaves out, before a skinned model is fitted to
+    // its bones: a view that hides the figures walked every bone of theirs
+    // in each of its passes (#1746).
+    if core.model_hidden_by(m, r.hidden_layers) || probe_skips(r, m) { return false }
+    // Before the cull, because a skinned mesh's own bounds are the bind pose's
+    // and say nothing about where its bones have carried it.
+    if m.skeleton != null { skin.skeleton_fit(m.skeleton as *Skeleton, m) }
+    // A device crowd's bounds are its figures', which the CPU never sees:
+    // the sort's distance cull is its cull, and the sphere test is skipped.
+    // So is a grass field's placed on the device: its placement culls each
+    // tile and blade.
+    // And a point stream the device writes (ae3d.particles): the CPU never
+    // sees where its points are.
+    r.last_seen_asks = r.last_seen_asks + 1
+    if m.device_crowd == null && !device_grass(m) && m.device_points == null && !m.foreground && core.frustum_culling() &&
+       !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
+        return false
+    }
+    // As on OpenGL: an instanced model with nothing active draws nothing.
+    // The draw gave it the identity instance, one copy of its mesh where it
+    // stands, appearing and vanishing as its instances came and went.
+    return !m.is_instanced || m.device_crowd != null || core.model_instances_shown(m) > 0
+}
+
+// A model the camera sees into a pass it takes part in.
+draw_seen(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     hooks_on(m)
     // The foreground in the front of the depth range (core.FOREGROUND_DEPTH),
     // the world behind it; the pick's pass keeps its own viewport.
@@ -8134,49 +8210,15 @@ hooks_on(m: *Model) {
 }
 
 draw_model_now(r: *VKRenderer, m: *Model, transparent_pass: bool) {
-
-    // The pass filter first, off the one cheap read it needs. A model on the
-    // wrong side of the opaque/transparent split takes no part in this pass, so
-    // it is dropped here rather than after its transform, its skin and its cull
-    // have been recomputed for a frame it never draws in -- the transparent
-    // pass would otherwise re-fit every skinned mesh in the scene and throw the
-    // result away. A model split across materials takes part in each pass
-    // one of its groups belongs to, and draws there only those groups.
-    if !model_in_pass(m, transparent_pass) { return }
-    is_transparent = transparent_pass
-
-    core.model_sync_transform(m)
-    // A layer the camera hides (a car's own reflection probe its car), and
-    // what a probe's face leaves out, before a skinned model is fitted to
-    // its bones: a view that hides the figures walked every bone of theirs
-    // in each of its passes (#1746).
-    if core.model_hidden_by(m, r.hidden_layers) || probe_skips(r, m) { return }
-    // Before the cull, because a skinned mesh's own bounds are the bind pose's
-    // and say nothing about where its bones have carried it.
-    if m.skeleton != null { skin.skeleton_fit(m.skeleton as *Skeleton, m) }
-    // A device crowd's bounds are its figures', which the CPU never sees:
-    // the sort's distance cull is its cull, and the sphere test is skipped.
-    // So is a grass field's placed on the device: its placement culls each
-    // tile and blade.
-    // And a point stream the device writes (ae3d.particles): the CPU never
-    // sees where its points are.
-    if m.device_crowd == null && !device_grass(m) && m.device_points == null && !m.foreground && core.frustum_culling() &&
-       !core.frustum_sphere_visible(r.frustum, m.bounding_center, m.bounding_radius) {
-        return
-    }
     instances = 0
     if m.is_instanced { instances = core.model_instances_shown(m) }
-    // As on OpenGL: an instanced model with nothing active draws nothing.
-    // The draw gave it the identity instance, one copy of its mesh where it
-    // stands, appearing and vanishing as its instances came and went.
-    if m.is_instanced && instances <= 0 && m.device_crowd == null { return }
 
     program = core.SHADER_CUSTOM
     if core.shader_valid(&m.shader) { program = m.shader.kind }
     vkdesc.set_program(program)
 
     set_scene_uniforms(r, m)
-    vkframe.set_blend(is_transparent)
+    vkframe.set_blend(transparent_pass)
 
     groups = core.model_group_count(m)
     if groups > 0 {
@@ -8743,6 +8785,13 @@ renderer_model(r: *VKRenderer, index: int) -> *Model {
 
 renderer_draw_calls(r: *VKRenderer) -> int {
     return r.last_draw_calls
+}
+
+// How many times the last camera's frame asked of a model drawn on its own
+// whether it is seen, its pose fitted and its bounds culled: once of each that
+// is shown, however many passes draw it (#1963).
+renderer_seen_asks(r: *VKRenderer) -> int {
+    return r.last_seen_asks
 }
 
 current_counts() -> SubmissionCounts {
