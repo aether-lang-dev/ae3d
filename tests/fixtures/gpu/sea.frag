@@ -35,6 +35,7 @@ struct Eye {
     float ray_reach;
     int ray_frame;
     int film;
+    int wide_lights;
 };
 struct Water {
     float time;
@@ -790,7 +791,7 @@ void main() {
     if (water.sky_capture == 1) {
         sky_lit = texture(sky_irradiance, ae3d_shaders_sea_sea_oct_uv(vec3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
-    float roughness = mix(0.07, 0.22, far);
+    float roughness = eye.wide_lights != 0 ? 1.0 : mix(0.07, 0.22, far);
     float alpha_r = roughness * roughness;
     float alpha2 = alpha_r * alpha_r;
     float denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;

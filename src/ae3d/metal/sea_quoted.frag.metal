@@ -76,7 +76,8 @@ struct Eye {
     float ray_reach;
     int ray_frame;
     int film;
-    char ae_pad1[12];
+    int wide_lights;
+    char ae_pad1[8];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -93,6 +94,7 @@ static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
+static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
 
 struct Water {
     float time;
@@ -976,7 +978,7 @@ fragment ae_sea_frag_out ae_sea_fragment(
     if (water.sky_capture == 1) {
         sky_lit = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_sea_sea_oct_uv(float3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
-    float roughness = mix(0.07, 0.22, far);
+    float roughness = eye.wide_lights != 0 ? 1.0 : mix(0.07, 0.22, far);
     float alpha_r = roughness * roughness;
     float alpha2 = alpha_r * alpha_r;
     float denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
