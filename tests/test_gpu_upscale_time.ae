@@ -1,5 +1,8 @@
-// The upscaler over time (ae3d.shaders.upscaletime, #2028), run on the CPU by
-// ae3d.gpu over drawings whose right answer is known. Each frame is drawn at
+// The upscaler over time (ae3d.shaders.upscaletime, #2028), run on the CPU
+// over drawings whose right answer is known: the shader's own functions as
+// Aether, held to the shader itself, walked by ae3d.gpu, over a few frames
+// (as_the_shader). Walking every frame took 133 s on Linux and 682 under
+// `leaks` on a Mac. Each frame is drawn at
 // half the size, one sample a texel, a fraction of a texel aside, as the
 // renderer draws it: its light, its depth and its motion vectors; the history
 // is what the frame before wrote, held as half floats, as the target holds it.
@@ -30,7 +33,7 @@ import std.string
 import std.heap
 import std.quote
 import ae3d.gpu
-import ae3d.gpu (GpuShader)
+import ae3d.gpu (GpuShader, GpuRun)
 import ae3d.shaders.upscale
 import ae3d.shaders.upscaletime
 import ae3d.neural
@@ -68,6 +71,8 @@ const DRAWN_WIRE = 8    // the wire, painted on what is behind it
 // The network the pass asks, and 1 where it is asked, 0 for the rules alone.
 var g_net: *Network = null
 var g_learned = 1.0
+// Whether over_time walks the shader (ae3d.gpu), or runs its functions here.
+var g_walked = false
 
 var g_checks = 0
 var g_failures = 0
@@ -243,6 +248,9 @@ over_time(kind: int, last: int, frames: int, watch: ptr, watched: int) -> ptr {
     past = image_new(OW, OH)
     next = image_new(OW, OH)
     out = calloc(OW * OH * 4, 8) as float[]
+    lean = calloc(OW * OH * 3, 8) as float[]
+    usual = upscaletime.near_mean(SCALE, SCALE)
+    weights = neural.vec4s(g_net)
     f = 0
     while f < frames {
         t = last - frames + 1 + f
@@ -256,11 +264,15 @@ over_time(kind: int, last: int, frames: int, watch: ptr, watched: int) -> ptr {
                       vec4(vec3(0.0, 0.0, forward_of(kind) / NEAR), 1.0))
         fresh = 0.0
         if f == 0 { fresh = 1.0 }
-        s = upscaletime.upscale_time(texture_of(light), texture_of(depth), texture_of(motion), texture_of(past),
-                                     vec2(SW * 1.0, SH * 1.0), vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, EXPOSURE,
-                                     upscaletime.near_mean(SCALE, SCALE), vec2(1.0 / NEAR, 0.0), m, neural.vec4s(g_net), g_learned)
-        cx = gpu.cpu_new(s)
-        gpu.cpu_set_viewport(cx, OW, OH)
+        s = null as *GpuShader
+        cx = null as *GpuRun
+        if g_walked {
+            s = upscaletime.upscale_time(texture_of(light), texture_of(depth), texture_of(motion), texture_of(past),
+                                         vec2(SW * 1.0, SH * 1.0), vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, EXPOSURE,
+                                         usual, vec2(1.0 / NEAR, 0.0), m, weights, g_learned)
+            cx = gpu.cpu_new(s)
+            gpu.cpu_set_viewport(cx, OW, OH)
+        }
         // Of a picture that stands still, whose history is read on its pixels,
         // the watched pixel's row alone.
         y = 0
@@ -269,31 +281,55 @@ over_time(kind: int, last: int, frames: int, watch: ptr, watched: int) -> ptr {
             y = watched / OW
             rows = y + 1
         }
+        // What the network says of each, for the four drawn together to lean
+        // by the mean of (upscaletime's quad_mean).
+        i = y / 2 * 2 * OW
+        while !g_walked && i < (rows + 1) / 2 * 2 * OW {
+            uv = vec2((i % OW + 0.5) / OW, (i / OW + 0.5) / OH)
+            t4 = upscaletime.told(uv, texture_of(light), texture_of(depth), texture_of(motion), texture_of(past),
+                                  vec2(SW * 1.0, SH * 1.0), vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, EXPOSURE, usual, vec2(1.0 / NEAR, 0.0), m)
+            say = vec3(0.0, 0.0, 0.0)
+            if g_learned > 0.5 && t4.stays == 1.0 && t4.lost > 0.0 {
+                said = neural.through16(weights, 0, 4, 2, 1, 0.0, neural.sixteen(t4.a, t4.b, t4.c, t4.d))
+                say = vec3(said.a.x * t4.lost, said.a.y * t4.lost, said.a.z * t4.lost)
+            }
+            lean[i * 3] = say.x
+            lean[i * 3 + 1] = say.y
+            lean[i * 3 + 2] = say.z
+            i = i + 1
+        }
         while y < rows {
             x = 0
             while x < OW {
-                uv = gpu.v2((x + 0.5) / OW, (y + 0.5) / OH)
-                got = gpu.cpu_run(cx, uv)
-                heap.free(uv)
                 k = (y * OW + x) * 4
-                if got != null {
-                    // Rounded the one way in one frame and the other in the next.
-                    out[k] = half_of(gpu.val_x(got), true)
-                    out[k + 1] = half_of(gpu.val_y(got), true)
-                    out[k + 2] = half_of(gpu.val_z(got), true)
-                    out[k + 3] = half_of(gpu.val_w(got), f % 2 == 0)
-                    heap.free(got)
+                c = vec4(vec3(0.0 - 99.0, 0.0, 0.0), 0.0)
+                if g_walked {
+                    uv = gpu.v2((x + 0.5) / OW, (y + 0.5) / OH)
+                    got = gpu.cpu_run(cx, uv)
+                    heap.free(uv)
+                    if got != null {
+                        c = vec4(vec3(gpu.val_x(got), gpu.val_y(got), gpu.val_z(got)), gpu.val_w(got))
+                        heap.free(got)
+                    } else { println("  cpu_run failed: ${gpu.last_error()}") }
                 } else {
-                    println("  cpu_run failed: ${gpu.last_error()}")
-                    out[k] = 0.0 - 99.0
+                    here = upscaletime.told(vec2((x + 0.5) / OW, (y + 0.5) / OH), texture_of(light), texture_of(depth), texture_of(motion), texture_of(past),
+                                            vec2(SW * 1.0, SH * 1.0), vec2(OW * 1.0, OH * 1.0), vec2(jx, jy), fresh, EXPOSURE, usual, vec2(1.0 / NEAR, 0.0), m)
+                    c = upscaletime.settled(here, four(lean, x, y), usual, EXPOSURE)
                 }
+                // Rounded the one way in one frame and the other in the next.
+                out[k] = half_of(c.x, true)
+                out[k + 1] = half_of(c.y, true)
+                out[k + 2] = half_of(c.z, true)
+                out[k + 3] = half_of(c.w, f % 2 == 0)
                 image_set(next, x, y, out[k], out[k + 1], out[k + 2], out[k + 3])
                 x = x + 1
             }
             y = y + 1
         }
-        gpu.cpu_free(cx)
-        gpu.shader_free(s)
+        if g_walked {
+            gpu.cpu_free(cx)
+            gpu.shader_free(s)
+        }
         if watch != null && f >= frames - ROUND { (watch as float[])[0..ROUND][f - frames + ROUND] = out[watched * 4] }
         swap = past
         past = next
@@ -305,7 +341,37 @@ over_time(kind: int, last: int, frames: int, watch: ptr, watched: int) -> ptr {
     image_free(motion)
     image_free(past)
     image_free(next)
+    free(lean as ptr)
     return out as ptr
+}
+
+// The mean of what the network says of the four pixels drawn with (x, y).
+four(lean: float[], x: int, y: int) -> vec4 {
+    at = ((y / 2) * 2 * OW + (x / 2) * 2) * 3
+    under = at + OW * 3
+    return vec4(vec3((lean[at] + lean[at + 3] + lean[under] + lean[under + 3]) * 0.25,
+                     (lean[at + 1] + lean[at + 4] + lean[under + 1] + lean[under + 4]) * 0.25,
+                     (lean[at + 2] + lean[at + 5] + lean[under + 2] + lean[under + 5]) * 0.25), 0.0)
+}
+
+// The shader walked and its functions run here write the same picture, `kind`
+// after `frames`: to one step of the half float it is held in, which a sum on
+// the edge between two may go either side of.
+as_the_shader(what: string, kind: int, last: int, frames: int) {
+    here = over_time(kind, last, frames, null, 0) as float[]
+    g_walked = true
+    walked = over_time(kind, last, frames, null, 0) as float[]
+    g_walked = false
+    worst = 0.0
+    k = 0
+    while k < OW * OH * 4 {
+        d = absf(here[k] - walked[k]) / (absf(walked[k]) + 0.001)
+        if d > worst { worst = d }
+        k = k + 1
+    }
+    check("${what}: the shader walked and its functions run here write one picture (${worst} of it apart at most)", worst < 0.002)
+    free(here as ptr)
+    free(walked as ptr)
 }
 
 // One frame of `kind` upscaled by the spatial upscaler, four doubles a pixel.
@@ -471,9 +537,11 @@ main() {
     silent = neural.new(16, 16, 2, 3)
     learned = g_net
     g_net = silent
-    asked = over_time(PAST, 0, 12, null, 0)
+    g_walked = true
+    asked = over_time(PAST, 0, 3, null, 0)
     g_learned = 0.0
-    rules = over_time(PAST, 0, 12, null, 0)
+    rules = over_time(PAST, 0, 3, null, 0)
+    g_walked = false
     g_learned = 1.0
     g_net = learned
     neural.free(silent)
@@ -486,6 +554,9 @@ main() {
     check("a network of noughts leaves the rules as they are (${differ} numbers differ)", differ == 0)
     free(asked)
     free(rules)
+    as_the_shader("a wall passed", PAST, 0, 3)
+    as_the_shader("a block going by", PASSING, 24, 3)
+    as_the_shader("a lamp", LAMP, 0, 3)
     // The nine texels' weights added up, over a texel's width of places.
     mean = upscaletime.near_mean(2.0, 2.0)
     added = 0.0
