@@ -208,11 +208,34 @@ hold = animator.warp_hold(a, vault, pose.HAND_L, hand_off)
 
 A physical figure's bodies follow the pose as kinematic bodies, which static geometry does not stop. What the take puts inside the wall goes in: the windows say where the parts are, and nothing keeps the rest of the body out.
 
+### Which take, for the ledge ahead
+
+`physics.ledge_ahead` finds what stands in a character's way ([physics.md](../physics.md)). A `Way` says how one take goes over or onto such a thing: each window with what of the ledge its part is brought to, and a hold. Make one a take, once, from what the take does. `way_choose` gives the one the ledge at hand asks least of, or null when it asks too much of them all.
+
+```aether
+low = animator.way_new(vault)
+animator.way_part(low, toe_off, hand_down, pose.HAND_L, animator.AT_EDGE, hand_over_edge, hand_off)
+animator.way_part(low, hand_off, foot_down, pose.FOOT_R, animator.AT_GROUND, foot_past_wall)
+
+l = physics.ledge_ahead(controller, facing, 3.0, 1.2, 1.0, 0.1)
+way = animator.way_choose(a, ways, count, &l)
+if way != null {
+    character.act(c, way.state, 0.1)
+    animator.way_set(a, way, &l)
+}
+```
+
+- A point is what `at` names (`AT_EDGE` the near edge, `AT_FAR` the far one, `AT_GROUND` the ground past it) and an offset from it, in the frame of a figure facing over it: x to its left, y up, z on. For `AT_GROUND` the ground is read where the part comes down.
+- `way_asks` gives a way's answer and the greatest share its windows and holds ask, played from where the figure stands now. It plays nothing and changes nothing. It costs what the windows' `warp_asks` cost: the take sampled once a frame of its own through each, and once more through a hold.
+- `way_set` sets the windows and the holds on the take just played and lets the ledge's object through. All of them or none.
+- `WARP_ROOM` is the one answer more: no ground where a foot is to come down, or no room for the capsule where the last window leaves the figure.
+- When to look, how far, and whether the player asked for it are the game's.
+
 ### Other engines, and what holds it
 
 Other engines do it so. Unreal's [Motion Warping](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine) sets warp windows on a take's timeline, each toward a named target, and its skew warp bends the root motion onto it; [its modifier](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/RootMotionModifier_SkewWarp) can clamp the speed to a ratio of the take's own (`max_speed_clamp_ratio`, 0 for none). ae3d refuses such a window before it plays instead, since a clamped one need not reach its target. Unity's [`Animator.MatchTarget`](https://docs.unity.com/en-us/engine/current/script-reference/unityengine/animator/matchtarget) takes a body part, a place and a start and target time, one at a time: one asked for while another runs is discarded.
 
-Held by `tests/test_warp.ae`: a part within 1 cm of its point, height and all, and the figure within 1 degree of its facing, for one window, for a hand and then a foot, and on a capsule; the take its own before and between them; and each bound by an ask past it. Worked on paper from the roll's own frames, not yet run (2026-12-28): begun at toe-off and warped half as far again and 45 degrees aside, the roll asks 0.74 to 0.83 of its fastest and 0.86 of the leg; two and a half times as far, 1.25 to 1.41 of its fastest; begun on its feet and twice as far, 1.26 of the leg. Over a wall 0.6 m high, the hand put on its top where the roll has it on the floor and kept there 0.2 s: 0.79 and 0.58 of its fastest, and 0.92 of the arm.
+Held by `tests/test_warp.ae`: a part within 1 cm of its point, height and all, and the figure within 1 degree of its facing, for one window, for a hand and then a foot, and on a capsule; the take its own before and between them; and each bound by an ask past it. Worked on paper from the roll's own frames, not yet run (2026-12-28): begun at toe-off and warped half as far again and 45 degrees aside, the roll asks 0.74 to 0.83 of its fastest and 0.86 of the leg; two and a half times as far, 1.25 to 1.41 of its fastest; begun on its feet and twice as far, 1.26 of the leg. Over a wall 0.6 m high, the hand put on its top where the roll has it on the floor and kept there 0.2 s: 0.79 and 0.58 of its fastest, and 0.92 of the arm; over one 1.0 m high, 0.86, 0.68 and 0.93, no joint inside it. The roll dives over the wall on one hand: no vault or mantle take is in the repository, so what a vault's push and weight look like is not shown by it.
 
 ## Layers, aims, events, poses held
 
