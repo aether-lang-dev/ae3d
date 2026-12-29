@@ -218,8 +218,8 @@ animator.way_part(low, toe_off, hand_down, pose.HAND_L, animator.AT_EDGE, hand_o
 animator.way_part(low, hand_off, foot_down, pose.FOOT_R, animator.AT_GROUND, foot_past_wall)
 
 l = physics.ledge_ahead(controller, facing, 3.0, 1.2, 1.0, 0.1)
-way = animator.way_choose(a, ways, count, &l)
-if way != null {
+way, why = animator.way_choose(a, ways, count, &l)
+if way == null { println(animator.warp_answer(why)) } else {
     character.act(c, way.state, 0.1)
     animator.way_set(a, way, &l)
 }
@@ -228,7 +228,8 @@ if way != null {
 - A point is what `at` names (`AT_EDGE` the near edge, `AT_FAR` the far one, `AT_GROUND` the ground past it) and an offset from it, in the frame of a figure facing over it: x to its left, y up, z on. For `AT_GROUND` the ground is read where the part comes down.
 - `way_asks` gives a way's answer and the greatest share its windows and holds ask, played from where the figure stands now. It plays nothing and changes nothing. It costs what the windows' `warp_asks` cost: the take sampled once a frame of its own through each, and once more through a hold.
 - `way_set` sets the windows and the holds on the take just played and lets the ledge's object through. All of them or none.
-- `WARP_ROOM` is the one answer more: no ground where a foot is to come down, or no room for the capsule where the last window leaves the figure.
+- Three answers more than a window's. `WARP_ROOM`: no ground where a foot is to come down, or no room for the capsule where the last window leaves the figure. `WARP_HEAD`: something over the ledge is lower than the figure goes over it, its highest joint each frame of the take, carried through the windows, and over that what a standing figure has over its own. `WARP_WIDTH`: the ledge is narrower than the capsule, or ends before a point a part is put on.
+- `way_choose` gives the answer too: `WARP_SET`, or why the first of the ways was refused.
 - When to look, how far, and whether the player asked for it are the game's.
 
 ### Other engines, and what holds it
