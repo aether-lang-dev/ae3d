@@ -57,6 +57,7 @@ import ae3d.motion
 import ae3d.items
 import ae3d.jobs
 import ae3d.arms
+import ae3d.checksum
 import aephysics.human
 
 extern calloc(count: int, size: int) -> ptr
@@ -66,7 +67,7 @@ exports (
     asks,
     gaits_prepare, gaits_prepare_many,
     Character, Gaits, gaits, gaits_set, gaits_add_stop, gaits_add_fast, FAST_MOST, gaits_fast_count, gaits_stop_count, gaits_stop_chosen, gaits_stop_path, STOPS_MOST, gaits_free, gaits_ready, gaits_to, gaits_of, gaits_batch, GAITS_OVER, GAIT_FW, GAIT_BW, GAIT_SW, GAIT_FR, GAIT_BR, GAIT_SR, GAIT_START, GAIT_STOP, GAIT_STAND,
-    humanoid, humanoid_from_scene, graphed, graphed_from_scene, graph_of, character_free, rest_unseen, joints_once, capsule_off, match_add, matching, use_takes, use_prepare, use, use_on, use_slot, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
+    humanoid, humanoid_from_scene, graphed, graphed_from_scene, graph_of, character_free, rest_unseen, joints_once, capsule_off, match_add, matching, use_takes, use_prepare, slot_takes_shared, use, use_on, use_slot, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
     USE_NONE, USE_GO, USE_TURN, USE_ENTER, USE_LOOP, USE_EXIT, move, look, look_ahead, look_free, aim, aim_off, aims, keep_place,
     act, act_stop, acting, ACT_OUT, swing, get_up_add, get_up_add_take, GetUps, get_ups, get_ups_add, get_ups_use, get_ups_free, get_up, get_up_waiting, room_to_rise, get_up_count, get_up_longest, get_up_state, get_up_cost, GetUpReport, get_up_report, get_up_step_cost, get_up_lift_end, get_up_plan, get_up_pops, get_up_hips, elbow_lifted_out, LIES_UP, LIES_DOWN, LIES_LEFT, LIES_RIGHT, set_avoidance, avoiding, obstacle_add, obstacle_remove, OBSTACLE_POINTS, set_ledges, project_goal, GoalProjection, goal_projection, hit, physical, physanim_of, body_mass, laden_pace, LOAD_SLOW, hurt_pace, hurt, HURT_SLOW, HURT_FASTEST, animator_of, mover_of, feet_of, object_of, idle_state, move_state, standing, error,
     jump_takes, jump, falling, landed, land_speed, set_landing, LAND_NONE, LAND_SOFT, LAND_HARD, LAND_ROLL, LAND_LIMP, SOFT_FALL, HARD_FALL, ROLL_FALL,
@@ -14775,19 +14776,143 @@ slot_motion(s: *SlotSource, r: *pose.Rig, path: string, title: string, key: stri
     return t
 }
 
+// A slot's take from a capture (#2111): cut, brought round and on the ground
+// once for a skeleton, and shared by every figure of it (animator.share_take)
+// until the last of them is freed, as a graph's are (animgraph.Made). A
+// pit crew of twelve at one posture read and retargeted it twelve times.
+struct SlotTake {
+    key: string                    // its file, span and blend
+    joints: int                    // its skeleton's joints
+    skeleton: long                 // and its rest pose's CRC-32
+    take: *Take
+    users: int                     // animators playing it (animator.hold)
+}
+
+var g_slot_takes: ptr = null       // list of *SlotTake
+
+// Whether `path` is a capture's, which holds one take.
+is_capture(path: string) -> bool {
+    return string.ends_with(path, ".bvh") == 1 || string.ends_with(path, ".bvh.gz") == 1
+}
+
+// Seconds a capture's loop is brought round over where its slot says none.
+const CAPTURE_BLEND = 0.5
+// A capture's soles further than this off its floor, metres, are put on it.
+const FLOOR_OFF = 0.002
+
+// The capture at `path` on rig `r`, kept in `s` whole: its soles on the
+// ground, standing where and as the figure does in its first frame. Null, and
+// error() says why, where it cannot be read.
+capture_whole(s: *SlotSource, r: *pose.Rig, path: string) -> *Take {
+    if s.whole != null && clips.name(s.whole) == path { return s.whole }
+    slot_source_drop(s)
+    c = bvh.load(path, 0.0)
+    if c == null {
+        g_error = "cannot read ${path}: ${bvh.error()}"
+        return null
+    }
+    made = bvh.take(c, path, 0, 0 - 1)
+    out = retarget.retarget(bvh.rig(c), made, r)
+    // Its floor is the volume's: off it, retargeted again from a capture put
+    // on it, the toes and hands laid on the ground laid on the right one.
+    over = clips.soles_over(out, r)
+    if core.abs_of(over) > FLOOR_OFF {
+        clips.raise(made, bvh.rig(c), 0.0 - over / retarget.height_ratio(bvh.rig(c), r))
+        clips.take_free(out)
+        out = retarget.retarget(bvh.rig(c), made, r)
+    }
+    clips.take_free(made)
+    bvh.capture_free(c)
+    clips.stand_first(out, r)
+    s.whole = out
+    return out
+}
+
+// The take `key` names, from capture `path`, `start_s` to `end_s` seconds of
+// it (under 0 for its ends), for `a` to play: the one another figure of its
+// skeleton has, or made and shared. A loop is played in place, brought round
+// over `blend_s` seconds (CAPTURE_BLEND where under 0).
+capture_take(s: *SlotSource, a: *Animator, path: string, key: string, loop: bool, start_s: float, end_s: float, blend_s: float) -> *Take {
+    r = animator.rig(a)
+    joints = pose.count(r)
+    skeleton = checksum.crc32(0 as long, pose.rest(r), pose.size(r) * 8)
+    if g_slot_takes == null { g_slot_takes = list.new() }
+    i = 0
+    while i < list.size(g_slot_takes) {
+        t = list.get_raw(g_slot_takes, i) as *SlotTake
+        if t.joints == joints && t.skeleton == skeleton && string.equals(t.key, key) == 1 {
+            t.users = t.users + 1
+            animator.hold(a, slot_take_drop, t as ptr)
+            return animator.share_take(a, t.take, false)
+        }
+        i = i + 1
+    }
+    whole = capture_whole(s, r, path)
+    if whole == null { return null }
+    from_s = start_s
+    if from_s < 0.0 { from_s = 0.0 }
+    cut = null as *Take
+    if loop {
+        over = blend_s
+        if over < 0.0 { over = CAPTURE_BLEND }
+        cut = clips.place_loop(whole, r, from_s, end_s, over, key)
+    } else {
+        if !clips.has_root_motion(whole) { clips.extract_root(whole, r, clips.up_of(r)) }
+        cut = clips.span(whole, r, from_s, end_s, key, false)
+    }
+    if cut == null { return null }
+    t = heap.new(SlotTake)
+    t.key = string.copy(key)
+    t.joints = joints
+    t.skeleton = skeleton
+    t.take = cut
+    t.users = 1
+    list.add_raw(g_slot_takes, t as ptr)
+    animator.hold(a, slot_take_drop, t as ptr)
+    return animator.share_take(a, cut, false)
+}
+
+// A use of a capture's take let go of (animator.hold); with the last, it goes.
+slot_take_drop(state: ptr) {
+    t = state as *SlotTake
+    t.users = t.users - 1
+    if t.users > 0 { return }
+    i = 0
+    while i < list.size(g_slot_takes) {
+        if list.get_raw(g_slot_takes, i) == state {
+            list.remove(g_slot_takes, i)
+            break
+        }
+        i = i + 1
+    }
+    clips.take_free(t.take)
+    string.free(t.key)
+    heap.free(t)
+}
+
+// How many captures' takes slots have made that are still played: one a file,
+// span, blend and skeleton, however many figures play it.
+slot_takes_shared() -> int {
+    if g_slot_takes == null { return 0 }
+    return list.size(g_slot_takes)
+}
+
 // The state playing the take named `title`, made the first time: from the
 // file `from` retargeted where a slot names one (usable.slot_enter_from and
 // the rest, #950), else from the figure's own file or use_takes'; cut to
 // `start_s` to `end_s` seconds of it where either is 0 or more (a slot's
 // span, usable.slot_enter_span and the rest, #1480), after it is retargeted
-// whole. -1 when none has it.
-take_state(c: *Character, title: string, loop: bool, from: string, start_s: float, end_s: float, inputs: *SlotSource) -> int {
+// whole; a loop brought round over `blend_s` seconds (usable.slot_loop_blend,
+// under 0 for as its file has it). -1 when none has it.
+take_state(c: *Character, title: string, loop: bool, from: string, start_s: float, end_s: float, inputs: *SlotSource, blend_s: float = 0.0 - 1.0) -> int {
     a = c.animator as *Animator
     if string.length(title) == 0 { return 0 - 1 }
     key = title
     if string.length(from) > 0 { key = "${from}#${title}" }
     cut = start_s >= 0.0 || end_s >= 0.0
     if cut { key = "${key}@${start_s}:${end_s}" }
+    round = loop && blend_s >= 0.0
+    if round { key = "${key}~${blend_s}" }
     k = 0
     while k < c.use_count {
         if string.equals(name_of_use(c, k), key) == 1 { return c.use_states[k] }
@@ -14799,14 +14924,26 @@ take_state(c: *Character, title: string, loop: bool, from: string, start_s: floa
         t = animator.take(a, title, true)
         // The figure's own, kept whole by the animator; its span a take of
         // its own.
-        if t != null && cut { t = animator.add_take(a, clips.span(t, r, start_s, end_s, key, loop), false) }
+        if t != null && round {
+            t = animator.add_take(a, clips.place_loop(t, r, start_s, end_s, blend_s, key), false)
+        } else if t != null && cut {
+            t = animator.add_take(a, clips.span(t, r, start_s, end_s, key, loop), false)
+        }
     }
     source_path = from
     if t == null && string.length(from) == 0 && c.use_source != null {
         known, _why = string.from_ptr(c.use_source)
         source_path = known
     }
-    if t == null && string.length(source_path) > 0 {
+    if t == null && is_capture(source_path) {
+        t = capture_take(inputs, a, source_path, key, loop, start_s, end_s, blend_s)
+    } else if t == null && string.length(source_path) > 0 && round {
+        whole = slot_motion(inputs, r, source_path, title, key, false, 0.0, 0.0 - 1.0)
+        if whole != null {
+            t = animator.add_take(a, clips.place_loop(whole, r, start_s, end_s, blend_s, key), false)
+            clips.take_free(whole)
+        }
+    } else if t == null && string.length(source_path) > 0 {
         t = animator.add_take(a, slot_motion(inputs, r, source_path, title, key, loop, start_s, end_s), true)
     }
     if t == null { return 0 - 1 }
@@ -14853,9 +14990,11 @@ use_prepare(c: *Character, u: *Usables, slot: int, source: *GltfScene = null) ->
             } else {
                 a_s, b_s = usable.slot_exit_span(u, slot)
             }
-            if take_state(c, title, k == 1, froms[k], a_s, b_s, &inputs) < 0 {
+            g_error = ""
+            if take_state(c, title, k == 1, froms[k], a_s, b_s, &inputs, usable.slot_loop_blend(u, slot)) < 0 {
                 slot_source_drop(&inputs)
-                g_error = "slot ${slot}'s ${kinds[k]} take ${title} cannot be read from ${take_place(c, froms[k])}"
+                // A capture says what of it cannot be read.
+                if g_error == "" { g_error = "slot ${slot}'s ${kinds[k]} take ${title} cannot be read from ${take_place(c, froms[k])}" }
                 return false
             }
         }
@@ -15146,7 +15285,7 @@ use_step(c: *Character, dt: float) -> bool {
             exit_a, exit_b = usable.slot_exit_span(u, c.use_slot)
             inputs = SlotSource { file: null, whole: null, source: null }
             c.use_enter = take_state(c, usable.slot_enter(u, c.use_slot), false, usable.slot_enter_from(u, c.use_slot), enter_a, enter_b, &inputs)
-            c.use_loop = take_state(c, usable.slot_loop(u, c.use_slot), true, usable.slot_loop_from(u, c.use_slot), loop_a, loop_b, &inputs)
+            c.use_loop = take_state(c, usable.slot_loop(u, c.use_slot), true, usable.slot_loop_from(u, c.use_slot), loop_a, loop_b, &inputs, usable.slot_loop_blend(u, c.use_slot))
             c.use_exit = take_state(c, usable.slot_exit(u, c.use_slot), false, usable.slot_exit_from(u, c.use_slot), exit_a, exit_b, &inputs)
             slot_source_drop(&inputs)
             if c.use_enter < 0 {
