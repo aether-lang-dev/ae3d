@@ -1282,6 +1282,18 @@ granular.surface(water, low, core.vec3(high.x, top, high.z))
   of the drops: 200 N/m for drops 10 cm apart round what is under 14 cm. Up to
   `4 * density * gravity * d * d`, with `d` how far apart they lie, a pool still
   comes to rest.
+- `gravel(e, radius, most, density)` is grains of a weight of your own, and
+  `soak(water, gravel)` puts them in a liquid: stones sink and the water rises by
+  what they take up, pumice (some 600 kg/m3) comes up and floats. One bed to a
+  liquid, grains up to 3.7 drops wide; a wider one is a body. `soak(water, null)`
+  parts them. 1,000 grains in 10,000 drops cost a quarter more than the drops
+  alone, 10,000 some three and a half times as much (aephysics' own times).
+
+  ```aether
+  stones = granular.gravel(e, 0.04, 2000, 2600.0)
+  granular.fill(stones, over, higher)
+  granular.soak(water, stones)
+  ```
 - `drops_below(g, y)` takes out what falls under `y`. `substeps(g, n)` makes a
   deep heap stiffer. `awake(g)` is how many still move.
 - A body in water should be five drops wide or more: a smaller one may rest on
