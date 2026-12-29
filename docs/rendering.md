@@ -3608,6 +3608,10 @@ in one mesh and one draw:
   level one), how many times it repeats a UV unit (or, for a triplanar
   material, the metres of a repeat) and its roughness factor. A material
   with layers draws them in place of its texture and normal map.
+- `core.model_set_layer_roughness(m, k, roughness)` and
+  `core.model_set_layer_scale(m, k, scale)` (`material_set_...`) change a
+  layer's number while the game runs, for the next draw and with no map read
+  again: a road that gets wet, smoother along the strips the water lies on.
 - `core.mesh_set_splat(mesh, i, w0, w1, w2, w3)` gives a vertex its
   weights of the four, taken over their sum. They ride in the mesh's
   second stream as four bytes, beside the second UV set and the colour; a
