@@ -425,7 +425,9 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
-    char ae_pad0[4];
+    int shelter;
+    float shelter_fall;
+    char ae_pad0[12];
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -438,7 +440,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 448, "Draw: std140");
+static_assert(sizeof(Draw) == 464, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -458,17 +460,19 @@ static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
 static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
-static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
-static_assert(__builtin_offsetof(Draw, drift_low) == 288, "Draw.drift_low: std140");
-static_assert(__builtin_offsetof(Draw, drift_size) == 304, "Draw.drift_size: std140");
-static_assert(__builtin_offsetof(Draw, drift_way) == 320, "Draw.drift_way: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 336, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 352, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 368, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 384, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 400, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 416, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 432, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
+static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
+static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
+static_assert(__builtin_offsetof(Draw, drift_way) == 336, "Draw.drift_way: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 352, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 368, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 384, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 400, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 416, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 432, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 448, "Draw.meadow_tip: std140");
 
 struct Damage {
     int on;
@@ -516,13 +520,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2752, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2768, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 448, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 768, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 880, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 1008, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2640, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 464, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 784, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 896, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 1024, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2656, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -1995,23 +1999,23 @@ static float3 ae3d_shaders_lit_glitter(float3 n, float3 v, WorldLight l_in, floa
     return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength;
 }
 
-static float2 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float3 found = occlusion_map.sample(ae_smp_occlusion_map, uv).xyz;
-    return abs(found.y - w) > 0.05 * w ? float2(0.0) : found.xz;
+static float4 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float4 found = occlusion_map.sample(ae_smp_occlusion_map, uv);
+    return abs(found.y - w) > 0.05 * w ? float4(0.0) : float4(float3(found.x, found.z, found.w), 1.0);
 }
 
-static float ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
-    float4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+static float2 ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+    float4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
-        return 1.0;
+        return float2(1.0);
     }
     float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return 1.0;
+        return float2(1.0);
     }
     float2 half_ = float2(0.5) / float2(float(occlusion_map.get_width()), float(occlusion_map.get_height()));
-    float2 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
-    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
+    float4 sum = ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(-half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv + float2(half_.x, -half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map) + ae3d_shaders_lit_occlusion_read(uv - float2(half_.x, half_.y), clip_prev.w, occlusion_map, ae_smp_occlusion_map);
+    return sum.y > 0.0 ? float2(sum.x / sum.y, sum.z / sum.w) : float2(1.0);
 }
 
 static float3 ae3d_shaders_lit_sky_irradiance(float3 n, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance) {
@@ -2764,7 +2768,8 @@ fragment ae_lit_frag_out ae_lit_fragment(
             lo = lo + lit * shade;
         }
     }
-    float shut = baked * ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
+    float2 by_screen = ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
+    float shut = baked * by_screen.x;
     SkyLit under = ae3d_shaders_lit_sky_lit(norm, view_dir, about, albedo, f0, f90, adjusted, metal_, ndotv, again, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, material, FragPos, reflections, reflection_maps, ae_smp_reflection_maps);
     float3 around_lit = ae3d_shaders_lit_coat_sky(float4(0.0), under.light, view_dir, coat_n, coat, coat_rough, world, shading, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, reflections, reflection_maps, ae_smp_reflection_maps) * shut;
     float3 colour0 = around_lit + lo;
