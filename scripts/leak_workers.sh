@@ -95,15 +95,44 @@ start_early_leak() {
 owed_verdicts=""
 one_run_passed=0
 one_run_again=0
-one_run() {   # one_run <source>: whether the run under leaks is its only one
-    [ "${AE3D_CI_ONE_RUN:-1}" = 1 ] || return 1
-    [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ -n "${leak_dir:-}" ] || return 1
+one_run_here() {   # whether this job judges suites by one run at all
+    [ "${AE3D_CI_ONE_RUN:-1}" = 1 ] && [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ -n "${leak_dir:-}" ]
+}
+
+held_to_a_clock() {   # held_to_a_clock <source>
     case "$1" in
-        # Held to a clock, or leaving files another job reads.
-        */test_horde_scale.ae|*/test_engine_voice.ae|*/test_stream.ae|*_cost.ae|*_time.ae) return 1 ;;
-        */test_determinism.ae|*/test_net_anim.ae) return 1 ;;
+        */test_horde_scale.ae|*/test_engine_voice.ae|*_cost.ae|*_time.ae) return 0 ;;
     esac
-    if grep -qE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]' "$1"; then return 1; fi
+    grep -qE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]|tests[.]lib[.]pace' "$1"
+}
+
+# A suite held to a clock is run by itself, and once the scans are over
+# (run_clocked_suites). With every other suite gone to the scans, they came
+# one after another while the compilers and the first scans still ran: on run
+# 52517331246 test_heightfield read one stepping at 104 and at 523 ms, and
+# test_motion_cost, test_heightfield and test_net_udp failed on their times.
+clocked_suites=""
+quiet=""
+wait_for_quiet() {   # wait_for_quiet <source>: whether it was put off
+    [ -z "$quiet" ] && one_run_here && held_to_a_clock "$1" || return 1
+    clocked_suites="$clocked_suites $1"
+}
+
+run_clocked_suites() {
+    local source
+    quiet=1
+    for source in $clocked_suites; do run_built_suite "$source"; done
+    quiet=""
+    clocked_suites=""
+}
+
+one_run() {   # one_run <source>: whether the run under leaks is its only one
+    one_run_here || return 1
+    held_to_a_clock "$1" && return 1
+    case "$1" in
+        # Leaving files another job reads.
+        */test_stream.ae|*/test_determinism.ae|*/test_net_anim.ae) return 1 ;;
+    esac
     # OpenGL is run apart, reported and not gating.
     if [ "${CI_GL:-}" = report ] && touches_gl "$1"; then return 1; fi
     return 0
