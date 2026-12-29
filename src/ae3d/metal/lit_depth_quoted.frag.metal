@@ -181,6 +181,14 @@ struct ae_lit_depth_in {
     float2 fragTexCoord [[user(locn2)]];
 };
 
+static bool ae3d_shaders_lit_faded_out(float2 pixel, constant Cut& cut) {
+    if (cut.fade <= 0.0) {
+        return false;
+    }
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    return fract(grain + cut.fade_turn) < cut.fade;
+}
+
 static float ae3d_shaders_lit_clip_hash(float3 p_in) {
     float3 p0 = fract(p_in * 0.3183099 + float3(0.71, 0.113, 0.419));
     float3 p = p0 * 17.0;
@@ -261,6 +269,9 @@ fragment void ae_lit_depth_fragment(
     constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
     constant Wounds& wounds = ae_set0.wounds;
+    if (ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut)) {
+        discard_fragment();
+    }
     if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
         discard_fragment();
     }

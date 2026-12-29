@@ -90,6 +90,14 @@ layout(location = 0) in vec3 BindPos;
 layout(location = 1) in float ClipLimb;
 layout(location = 2) in vec2 fragTexCoord;
 
+bool ae3d_shaders_lit_faded_out(vec2 pixel) {
+    if (cut.fade <= 0.0) {
+        return false;
+    }
+    float grain = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    return fract(grain + cut.fade_turn) < cut.fade;
+}
+
 float ae3d_shaders_lit_clip_hash(vec3 p_in) {
     vec3 p0 = fract(p_in * 0.3183099 + vec3(0.71, 0.113, 0.419));
     vec3 p = p0 * 17.0;
@@ -160,6 +168,9 @@ bool ae3d_shaders_lit_cut_away(float alpha, int blend, vec2 texels, vec2 pixel) 
 }
 
 void main() {
+    if (ae3d_shaders_lit_faded_out(gl_FragCoord.xy)) {
+        discard;
+    }
     if (ae3d_shaders_lit_clipped_away(BindPos)) {
         discard;
     }

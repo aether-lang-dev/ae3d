@@ -232,7 +232,7 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text
     test_lamp_shadows test_dim_lamps test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics
-    test_ray_occlusion test_ray_occlusion_moving test_ray_shadows test_ray_reflections test_readback_buffers test_start
+    test_ray_occlusion test_ray_occlusion_moving test_ray_shadows test_ray_reflections test_mirror_pictures test_readback_buffers test_start
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
     test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_probes_still test_ssr test_taa test_texture_swap
