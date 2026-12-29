@@ -1945,7 +1945,7 @@ What is left for the rays to do next: reflections by ray (#323).
 
 A ray or two a pixel are right on the whole and grain by the pixel. What makes a
 picture of them is one module, and it knows nothing of what they found: up to
-three numbers of 0 to 1 a pixel, and in the alpha how far off the surface is.
+two numbers of 0 to 1 a pixel, and in the alpha how far off the surface is.
 `ae3d.shaders.signal` has its passes, `ae3d.vksignal` its images, and
 `ae3d.vkframe`'s `settle` draws them. The occlusion by ray is the first that
 goes through it.
@@ -1965,7 +1965,11 @@ goes through it.
    (Wilson's interval, 19 times in 20), widened by what a history of so few
    frames is itself unsure of, it is moved to that range, gives way to this
    frame's mean and counts for less by how far out it was, so a shadow
-   that has gone is gone in a few frames and not in thirty.
+   that has gone is gone in a few frames and not in thirty. What changes by a
+   little a frame is never outside a range that wide, a sixth of the whole to
+   each side, so a short history goes beside the long one: the mean of the five
+   by five, each frame a quarter of it. The long one is held to that first, whose
+   range is less than half as wide.
 3. **Spread over the surface**, twice, the second time half as wide: eight
    places on a disc on the surface round the pixel, each counted by how many
    frames it holds and by how little it lies off the surface's plane. The disc
