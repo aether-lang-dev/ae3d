@@ -1870,13 +1870,16 @@ goes through it.
    where a thing that stands still in the world was a frame ago, and where the
    motion vector of what was drawn there last frame says it came from. The
    second is asked first where the two are more than a pixel apart, so a wheel,
-   a hand and a cockpit that goes with the eye keep theirs. A place counts if
-   the surface there was as far off as this one. How many frames a history has
+   a hand and a cockpit that goes with the eye keep theirs, and only where what
+   was drawn there was as far off as this surface: ground bared by a thing that
+   has passed did not come from where that did. A place counts if the surface
+   there was as far off as this one. How many frames a history has
    is kept in it, 31 at the most, and a frame weighs one over that.
 2. **Held to what is so.** The five by five pixels round one, those of its
    surface, are twenty five throws of this frame's. A history that lies outside
-   the range they leave for their mean (Wilson's interval, 19 times in 20) is
-   brought to its edge and counts for less by how far out it was, so a shadow
+   the range they leave for their mean (Wilson's interval, 19 times in 20),
+   widened by what a history of so few frames is itself unsure of, is brought to
+   its edge and counts for less by how far out it was, so a shadow
    that has gone is gone in a few frames and not in thirty.
 3. **Spread over the surface**, twice, the second time half as wide: eight
    places on a disc on the surface round the pixel, each counted by how many

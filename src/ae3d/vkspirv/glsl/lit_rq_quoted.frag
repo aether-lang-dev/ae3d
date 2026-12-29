@@ -2112,23 +2112,23 @@ float ae3d_shaders_lit_ray_occluded() {
     return 0.0;
 }
 
-vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
-    vec3 found = texture(occlusion_map, uv).xyz;
-    return abs(found.y - w) > 0.05 * w ? vec2(0.0) : found.xz;
+vec4 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
+    vec4 found = texture(occlusion_map, uv);
+    return abs(found.y - w) > 0.05 * w ? vec4(0.0) : vec4(vec3(found.x, found.z, found.w), 1.0);
 }
 
-float ae3d_shaders_lit_screen_occlusion() {
-    vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+vec2 ae3d_shaders_lit_screen_occlusion() {
+    vec4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
-        return 1.0;
+        return vec2(1.0);
     }
     vec2 uv = clip_prev.xy / clip_prev.w * 0.5 + vec2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return 1.0;
+        return vec2(1.0);
     }
     vec2 half_ = vec2(0.5) / vec2(textureSize(occlusion_map, 0));
-    vec2 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
-    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
+    vec4 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
+    return sum.y > 0.0 ? vec2(sum.x / sum.y, sum.z / sum.w) : vec2(1.0);
 }
 
 vec3 ae3d_shaders_lit_lobe_way(vec3 n, vec3 v, float rough, vec3 face, vec3 white) {
@@ -3340,7 +3340,7 @@ void main() {
             lo = lo + lit * shade;
         }
     }
-    if (world.ray_occlusion > 0.0) {
+    if (world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0)) {
         float hidden = 0.0;
         if (traced && (draw.points == 0 || blend_kind == 0)) {
             hidden = ae3d_shaders_lit_ray_occluded();
@@ -3351,7 +3351,8 @@ void main() {
         }
         baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * shut_in, 0.0, 1.0));
     }
-    float shut = baked * ae3d_shaders_lit_screen_occlusion();
+    vec2 by_screen = ae3d_shaders_lit_screen_occlusion();
+    float shut = eye.history == 3 ? min(baked, min(by_screen.x, by_screen.y)) : baked * by_screen.x;
     vec4 bounce = vec4(0.0);
     float bounce_reach = 65504.0;
     float coat_reach = 65504.0;
