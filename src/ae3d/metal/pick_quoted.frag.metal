@@ -180,7 +180,8 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
-    char ae_pad1[8];
+    float least_light;
+    char ae_pad1[4];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -198,6 +199,7 @@ static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140"
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
+static_assert(__builtin_offsetof(Eye, least_light) == 280, "Eye.least_light: std140");
 
 struct Draw {
     float4x4 model;

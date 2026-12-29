@@ -1286,19 +1286,23 @@ upscaled picture:
   and shrunk along it (so it reaches along it and the staircase is averaged
   away), and the sum is held to the range of the four nearest texels so the
   cubic's negative lobes cannot ring.
-- **`rcas`**, the sharpen (skipped at a sharpness of 0). Each pixel against its
-  cross of four, per channel: out = (c - l (n + e + s + w)) / (1 - 4 l), with l
+- **`rcas`**, the sharpen (skipped at a sharpness of 0). Each pixel's luma
+  against its cross of four: out = (c - l (n + e + s + w)) / (1 - 4 l), with l
   the largest lobe (0.2 at a sharpness of 1) the pixel can take without leaving
   the range its five set, widened by a tenth of it above and a quarter below
   and never below zero light. Both limits are linear in l, so it is solved and
   not iterated: a flat area is not sharpened, a step edge gets the overshoot
-  the limits allow, a lone bright pixel is not blown up.
+  the limits allow, a lone bright pixel is not blown up. The pixel's light is
+  scaled as its luma moved, so it keeps its hue, and a neighbour counts as no
+  brighter than white (once exposed) or than four times the pixel's light,
+  whichever is more: grey road beside a small red lamp stays grey, and is no
+  darker than beside a white line.
 
 Both work on the square root of the light, the perceptual space a hand-written
 upscaler asks a linear frame to be put in: the scene is HDR (a sun is a hundred
 times a shadow) and filtering light directly makes a bright edge a staircase
 once it is tone-mapped. The root keeps the range and has an exact inverse, the
-square, and needs no exposure.
+square. The sharpen alone needs the frame's exposure, to know where white is.
 
 The algorithm's *shape* is the published description of FSR 1 (AMD's
 FidelityFX Super Resolution 1: an edge-adaptive upscale over a twelve-texel
@@ -5206,19 +5210,36 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
 - **The atlas.** The faces share one 4096-texel depth atlas, eight by eight:
   ten lamps a frame.
 - **The budget.** The key light when it is a lamp, always; then the lamps
-  whose light reaches into the view, nearest the camera first, within 50 m
-  of it (or the shadow distance, where that is further). A lamp keeps its
-  slot while it stays chosen. A lamp past the budget is not shadowed at
-  all -- never shadowed by another light -- and the last fifth of the range
-  fades a lamp's shadow out, so one leaving the budget does not pop. Where
-  the device traces, a lamp whose light lies wholly inside the rays' reach
-  is left to the rays.
+  whose light reaches into the view, those that give the camera the most
+  light first, within 50 m of it (or the shadow distance, where that is
+  further). Of lamps alike that is the nearest, in a hall whose every lamp
+  reaches the camera too, where the first added had the maps (#2095). A lamp
+  keeps its slot while it stays chosen. A lamp past the budget is not
+  shadowed at all -- never shadowed by another light. Where the device
+  traces, a lamp whose light lies wholly inside the rays' reach is left to
+  the rays.
+- **No shadow goes out in a frame.** The last fifth of the range fades a
+  lamp's shadow out, and a lamp whose slot goes to another keeps it over
+  eight frames, 0.13 s at 60 a second, while its shadow fades; the other's
+  fades in over as many (`ae3d.lampbudget`). It takes 1.108 times the light
+  to have another's slot, a twentieth nearer for two lamps alike, so an eye
+  swaying between them does not pass it back and forth. A lamp put out, or
+  out of view, gives its slot up at once. A new lamp has a free slot whole at
+  once, and one that finds every slot taken is lit without a shadow while
+  another's fades. `engine.camera_cut` starts afresh. The rays under
+  `engine.set_ray_lamp_limit` go by the same rules, and where a lamp has some
+  of a ray and a map both, its shadow is of both.
+- **Judged by the picture.** A lamp's shadow is asked for, of the map or by a
+  ray, where the light it gives shows: over 0.002 once exposed, 1.6 of the
+  screen's 255 over black (`lightgrid.least_light`, `eye.least_light` in the
+  shaders). It was 0.002 of the scene's own light, 100 cd/m2, and a room lit
+  to 300 lx had no shadow from any lamp (#2098).
 - **Which lamps cast.** A light that should never cast -- a window's glow, a
   fill -- says so: `core.light_set_shadows(l, false)`, kept in the scene
   file as `"shadows": false`. It is lit as before and gives its slot to the
-  next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the nearest
-  `n` (at most ten), for a scene of many small lamps whose faces cost more
-  than their shadows give.
+  next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the brightest `n` at
+  the eye (at most ten), for a scene of many small lamps whose faces cost
+  more than their shadows give.
 - **Spotlights.** A narrow headlight pointing along one cube axis needs
   one face. Both renderers test the outer cone against the face planes
   and keep every face the beam can touch, including shared edges and

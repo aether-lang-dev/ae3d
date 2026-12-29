@@ -93,6 +93,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct Draw {
     mat4 model;
