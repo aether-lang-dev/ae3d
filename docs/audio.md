@@ -260,9 +260,11 @@ assets for them and every run hears the same samples:
 Rain, wind and thunder play on AMBIENCE and are not spatial. Engines and
 hits play on EFFECTS, placed where they are.
 
-- **Rain and wind.** The rain's volume is the weather's intensity (in rain
-  and storms). The wind's is its speed over 25 m/s; a storm gusts at 1.8
-  times its wind. Both come and go with a weather that changes
+- **Rain.** By how many mm an hour fall (`weather.rain_rate`) and what they
+  fall on (#1943): 10 dB for each tenfold, 1 at the 25 mm an hour of a
+  weather's rain at its full intensity, and so 1.41 in a storm at its own.
+- **Wind.** Its volume is its speed over 25 m/s; a storm gusts at 1.8 times
+  its wind. Rain and wind come and go with a weather that changes
   (`weather_turn`).
 - **Thunder.** Each lightning flash now records how far off it struck, half
   a kilometre to six (`weather_strike_distance`). Its thunder is heard that
@@ -274,6 +276,28 @@ hits play on EFFECTS, placed where they are.
   (`MAX_HITS`), and starts them at their points. Volume is the approach
   speed over 8 m/s, and a harder strike is pitched lower.
 
+The rain's law is Miller's: dB(A) = K + 10 log10 of the rate, as National
+Grid's TGN(E)322 (2021, appendix B) prints it. Until #1943 the volume was
+the weather's intensity, so rain at a tenth was 20 dB under full rain where
+it should be 10. What it falls on is K, 3 dB from each to the next:
+
+| `set_rain_ground` | dB(A) at 1 mm an hour |
+|---|---|
+| `ON_SOFT_GROUND`: bare porous ground, snow, a lawn, a meadow | 38 |
+| `ON_HARD_GROUND`: bare hard ground or a road and its puddles, conifers, grain (the default) | 41 |
+| `NEAR_TREES`: a few trees in full leaf, 15 to 90 m off | 44 |
+| `BESIDE_WOODS`: many of them, from 15 to 30 m | 47 |
+| `AMONG_TREES`: all round | 50 |
+
+A game with some of the weather's sounds of its own says how much of each is
+heard, and it is kept until said again:
+
+```aether
+worldsound.set_levels(ws, 0.0, 0.0, 1.0)            // rain, wind, thunder: the thunder alone
+worldsound.set_rain_rate(ws, 4.0)                   // mm an hour, in place of the weather's
+gain = worldsound.rain_volume(4.0, worldsound.ON_SOFT_GROUND)   // for a rain of the game's own
+```
+
 A game with weather sounds of its own plays them on the same clock (#631):
 
 ```aether
@@ -284,7 +308,10 @@ Each path replaces the made sound (`""` keeps it). Thunder from a strike
 nearer than the distance plays the near clip, further off the far one.
 
 `tests/test_worldsound.ae` checks each of these headless:
-- rain at 0.5 is gain 0.5, and 0 cleared; wind at 10 m/s is 0.4;
+- rain at half its intensity is gain 0.707, and 0 cleared; wind at 10 m/s is
+  0.4;
+- ten times the mm an hour is 10 dB more in the mix, and each ground 3 dB;
+- with the rain and the wind at 0 the mix is empty until the thunder;
 - the rain is in the rendered mix;
 - a strike 5,981 m off is heard after 17.45 s (17.44 s by the speed of
   sound, within a frame);
