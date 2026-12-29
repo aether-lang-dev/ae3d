@@ -28,6 +28,13 @@ struct ae_ssr_frag_out {
     float4 FragColor [[color(0)]];
 };
 
+static float ae3d_shaders_film_film_holds(float alpha) {
+    if (alpha < 1.5) {
+        return clamp(alpha, 0.0, 1.0);
+    }
+    return min(floor(log2(alpha)), 15.0) / 15.0;
+}
+
 static bool ae3d_shaders_depth_camera_sky(float d) {
     if ((0.0) == 0.0) {
         return d <= 0.0;
@@ -109,6 +116,13 @@ static float3 ae3d_shaders_ssr_reflection_at(texture2d<float> screen, sampler ae
     return sum * 0.125;
 }
 
+static float ae3d_shaders_film_film_share(float alpha) {
+    if (alpha < 1.5) {
+        return 0.0;
+    }
+    return clamp((alpha * exp2(0.0 - floor(log2(alpha))) - 1.002) / 0.996, 0.0, 1.0);
+}
+
 fragment ae_ssr_frag_out ae_ssr_fragment(
     ae_ssr_in ae_in [[stage_in]],
     constant ae_Params& ae_params [[buffer(0)]],
@@ -123,9 +137,9 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
     constant float& road_height = ae_params.road_height;
     constant float& surface_roughness = ae_params.surface_roughness;
     constant float4x4& view_projection = ae_params.view_projection;
-    float4 drawn = screen.sample(ae_smp_screen, uv);
-    float3 scene = drawn.rgb;
-    float holds = drawn.w;
+    float3 scene = screen.sample(ae_smp_screen, uv).rgb;
+    float film = screen.read(uint2(int2((uv * float2(float(screen.get_width()), float(screen.get_height()))))), 0).w;
+    float holds = ae3d_shaders_film_film_holds(film);
     if (strength <= 0.0 || holds <= 0.002) {
         ae_out.FragColor = float4(scene, 1.0);
         return ae_out;
@@ -156,7 +170,7 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
         pool = ae3d_shaders_ssr_puddle(float2(p.x, p.z));
     }
     float road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y);
-    float wet = mix(0.6, 1.0, pool) * road * min(holds, 1.0);
+    float wet = mix(0.6, 1.0, pool) * road * holds;
     float rough = surface_roughness;
     if (surface_roughness < 0.0) {
         rough = mix(0.35, 0.02, pool);
@@ -218,6 +232,7 @@ fragment ae_ssr_frag_out ae_ssr_fragment(
         step_len = step_len * 1.05;
         i = i + 1;
     }
-    ae_out.FragColor = float4(scene + hit * (strength * fresnel * wet * edge_fade), 1.0);
+    float hides = min(strength, 1.0) * road * holds * edge_fade;
+    ae_out.FragColor = float4(scene * (1.0 - hides * ae3d_shaders_film_film_share(film)) + hit * (strength * fresnel * wet * edge_fade), 1.0);
     return ae_out;
 }
