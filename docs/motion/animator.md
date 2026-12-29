@@ -209,5 +209,5 @@ A figure with no animator plays clips through `ae3d.figure` itself: the crowd's 
 - Legs flicker between steps beyond the takes' own: through the starts and stops a leg flickered 0.20 rad past its takes' own at most, the bound 0.1 held only under `AE3D_FLICKER_ALL=1` (#1012; `test_anim_pipeline`, 2026-11-19, `bea4c991`).
 - Starts: a clocked start raced up to 25 times real time before `set_start_pace` (#937).
 - Walk and run as separate gaits with a timed change, not mixed by weight (#974); orientation warping for figures that face freely (#971).
-- Matching near a looping take's end (#998); turning stops never played (#1029).
+- Turning stops never played (#1029).
 - Milestone: #856 (closed); the review of the motion code against Aether's design: #1028.
