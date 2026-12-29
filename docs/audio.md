@@ -152,6 +152,44 @@ volume that multiplies its sources'. `duck(e, bus, under, amount)` lowers
 `bus` to `amount` of its volume while any source on `under` plays, easing
 in and out over a quarter of a second.
 
+### A limiter on the whole mix (#1340)
+
+The buses sum, and a sum past full scale clips. Twenty engines, each at a
+level that is right alone, go past it several times a minute.
+
+```
+audio.set_limiter(e)                               // before anything plays
+audio.set_limiter(e, -1.0, 200.0)                  // its ceiling in dBFS, its release in ms
+```
+
+No sample leaves the mix over the ceiling, however many sources sum past
+it. It is std.audio's limiter (aether#4020), on what the buses sum to. It
+is off until asked for.
+
+- **It looks 5 ms ahead** and brings the gain down in a straight ramp, so
+  it is down as the peak arrives. Every channel gets the same gain, so
+  nothing moves from side to side.
+- **It holds the gain for 50 ms** after a peak. A tone of 20 Hz has a peak
+  one way or the other every 25 ms, so on a steady tone the gain stands
+  still and does not pump with each cycle. A hold as long as the period of
+  the lowest frequency is what keeps the bass from distorting (Faust's
+  `compressors.lib`, `limiter_lad_N`).
+- **It lets go** with the time constant given, 50 ms unless said. A level
+  that moves faster than about 15 Hz is heard as a change of timbre
+  (Vassilakis and Kendall 2010, cited in the same place). A time constant
+  over 10.6 ms stays under that, and 50 ms is at 3.2 Hz. A longer one is
+  smoother and keeps what follows a loud sound quiet for longer.
+- **Under the ceiling it does nothing.** The mix is the one without it, bit
+  for bit, 5 ms later (`limiter_delay`).
+- **Turn it on before the sound starts.** Turned on or off while sources
+  play, the mix shifts by those 5 ms at once. A recording made with it on
+  has its sound 5 ms behind its frames.
+
+It is a guard, not a level. A mix that is in it all the time is too loud
+for its buses. `limiting` says whether it is on and `clear_limiter` takes it
+off. A program has one mix, so two engines heard at once share its limiter.
+`tests/test_audio_limiter` holds all of this sample by sample.
+
 ## Devices
 
 `attach` opens the sound device. `AE3D_AUDIO=0` opens none and every call is
@@ -223,9 +261,11 @@ assets for them and every run hears the same samples:
 Rain, wind and thunder play on AMBIENCE and are not spatial. Engines and
 hits play on EFFECTS, placed where they are.
 
-- **Rain and wind.** The rain's volume is the weather's intensity (in rain
-  and storms). The wind's is its speed over 25 m/s; a storm gusts at 1.8
-  times its wind. Both come and go with a weather that changes
+- **Rain.** By how many mm an hour fall (`weather.rain_rate`) and what they
+  fall on (#1943): 10 dB for each tenfold, 1 at the 25 mm an hour of a
+  weather's rain at its full intensity, and so 1.41 in a storm at its own.
+- **Wind.** Its volume is its speed over 25 m/s; a storm gusts at 1.8 times
+  its wind. Rain and wind come and go with a weather that changes
   (`weather_turn`).
 - **Thunder.** Each lightning flash now records how far off it struck, half
   a kilometre to six (`weather_strike_distance`). Its thunder is heard that
@@ -237,6 +277,33 @@ hits play on EFFECTS, placed where they are.
   (`MAX_HITS`), and starts them at their points. Volume is the approach
   speed over 8 m/s, and a harder strike is pitched lower.
 
+The rain's law is Miller's: dB(A) = K + 10 log10 of the rate, as National
+Grid's TGN(E)322 (2021, appendix B) prints it. Until #1943 the volume was
+the weather's intensity, so rain at a tenth was 20 dB under full rain where
+it should be 10. What it falls on is K, 3 dB from each to the next:
+
+| `set_rain_ground` | dB(A) at 1 mm an hour |
+|---|---|
+| `ON_SOFT_GROUND`: bare porous ground, snow, a lawn, a meadow | 38 |
+| `ON_HARD_GROUND`: bare hard ground or a road and its puddles, conifers, grain (the default) | 41 |
+| `NEAR_TREES`: a few trees in full leaf, 15 to 90 m off | 44 |
+| `BESIDE_WOODS`: many of them, from 15 to 30 m | 47 |
+| `AMONG_TREES`: all round | 50 |
+
+The made rain peaks at half of full scale at a volume of 1. A storm at its
+full intensity on hard ground peaks at 0.71, and among trees at 2, which
+clips by itself: turn `audio.set_limiter` on, or give the rain a level under
+1 (`set_levels`).
+
+A game with some of the weather's sounds of its own says how much of each is
+heard, and it is kept until said again:
+
+```aether
+worldsound.set_levels(ws, 0.0, 0.0, 1.0)            // rain, wind, thunder: the thunder alone
+worldsound.set_rain_rate(ws, 4.0)                   // mm an hour, in place of the weather's
+gain = worldsound.rain_volume(4.0, worldsound.ON_SOFT_GROUND)   // for a rain of the game's own
+```
+
 A game with weather sounds of its own plays them on the same clock (#631):
 
 ```aether
@@ -247,7 +314,10 @@ Each path replaces the made sound (`""` keeps it). Thunder from a strike
 nearer than the distance plays the near clip, further off the far one.
 
 `tests/test_worldsound.ae` checks each of these headless:
-- rain at 0.5 is gain 0.5, and 0 cleared; wind at 10 m/s is 0.4;
+- rain at half its intensity is gain 0.707, and 0 cleared; wind at 10 m/s is
+  0.4;
+- ten times the mm an hour is 10 dB more in the mix, and each ground 3 dB;
+- with the rain and the wind at 0 the mix is empty until the thunder;
 - the rain is in the rendered mix;
 - a strike 5,981 m off is heard after 17.45 s (17.44 s by the speed of
   sound, within a frame);
@@ -684,9 +754,56 @@ its own law and not pitched:
 ```aether
 road = car.road_wave(192000)   // 4 s: a shorter loop is heard to repeat
 level = car.road_level(27.8, spec_mass, 110.0)
-car.surface_sound(c, 0, road, 192000, 48000, 27.8, level, car.ROAD_LAW, false)
+car.surface_sound(c, 0, road, 192000, 48000, 27.8, level, car.ROAD_LAW, false, car.ROAD_LOAD)
 free(road)
 ```
+
+The last value is how many dB louder the ground is for each tenfold of the
+load its tyres carry over the car's weight. The report has 7 dB(A) a tenfold
+of a vehicle's weight, which `car.ROAD_LOAD` is. A car pressed down by its
+wings or through a dip is then heard to be, and one light over a crest goes
+quiet. Left out, the load does not come into it. The report's figure is
+between vehicles of different weights. That it holds for a load that changes
+on one car is an assumption.
+
+### A road that gets wet (#1942)
+
+A ground can have a second sound over its own, with its own loop, level and
+law of speed, and a share from 0 to 1 that the game moves:
+
+```aether
+water = car.wet_road_wave(192000)
+car.surface_layer(c, 0, water, 192000, 48000, 27.8, car.wet_road_level(27.8, spec_mass, 110.0))
+free(water)
+car.surface_layer_by_wetness(c, 0)                 // it follows engine.wetness from here on
+car.surface_layer_share(c, 0, 0.4)                 // or a share of the game's own, as it changes
+```
+
+None of it is heard until a share is given or it is told to follow the
+scene's wetness, which it then reads every step: the road is heard to get
+wet in the rain and to dry after it. A share given by hand ends that. The share is how much of the
+ground it covers, so it is heard as the root of it, as power adds. It is
+eased as a wheel's coming onto a ground is. For water it is the share of the
+road under a film, which is what `engine.wetness` is. A damp road with no
+film on it sounds as it does dry (IMAGINE D11, 2006, section 4.3.5). The
+ground's own sound goes on under it, as it was.
+
+`car.wet_road_wave` and `car.wet_road_level` are what LR 601 heard on wet
+roads less what it heard on the same roads dry:
+
+- its spectrum has nothing to speak of under 800 Hz, its most at 2 to
+  2.5 kHz, and is 8 dB under that at 12.5 kHz (figures 17 and 18);
+- its level rises 24 dB a tenfold of speed (`car.WET_LAW`), where a dry
+  road's rises 30. It is 11 dB(A) over the dry road at 40 km/h and 6.5 at
+  100 in the report (table 4), and 10.2 and 7.8 here, laid over the dry
+  road's law above. So the wetness is heard most at low speed;
+- **its law of load is an assumption.** The report did not measure one wet, so
+  a heavier car's water is louder by the dry road's 7 dB a tenfold.
+
+The layer is not only for water: snow or leaves on a road are the same call
+with another loop. `car.surface_heard` and `car.surface_source` take
+`car.GROUND_OVER` for it. `tests/test_road_sound` holds the mix with it and
+without it.
 
 ### Shifts, the limiter and backfires
 
