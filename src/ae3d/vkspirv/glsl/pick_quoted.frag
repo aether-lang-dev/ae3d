@@ -76,6 +76,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
+    vec2 sheet;
 };
 struct Eye {
     mat4 view_projection;
