@@ -1,0 +1,124 @@
+# 2D pages: over the frame, and on a surface in the world
+
+`ae3d.scene2d` puts a page of 2D vector graphics in a game. The page is an
+[ae2d](https://github.com/aether-lang-dev/ae2d) scene. ae2d is a package of
+its own (the submodule `deps/ae2d`): a picture held as records, and a
+rasteriser that turns the records into pixels on the CPU. It imports nothing
+but Aether's standard library. aether-ui's AeVG can draw with
+the same package (its own renderer, `AETHER_UI_VG=own`), and then a page is
+the same pixels in a window there and here. Neither aether-ui nor ae3d
+depends on the other. <https://aether-lang-dev.github.io/ae2d/> shows it.
+
+It is not the HUD. `ae3d.hud` and `hudvg` are the engine's overlay and stay
+the way to draw a HUD: the GPU draws them from vertices given every frame.
+A page is something laid out once that mostly stands still, that can be asked
+what is under a point, and that can also be a surface in the 3D world.
+
+```aether
+import ae3d.scene2d
+import ae2d.scene
+import examples.lib.compass                    // a picture baked from an SVG
+
+page = scene2d.new(e, 512, 512)                // once the engine has started
+s = scene2d.scene(page)                        // the ae2d scene
+compass.compass(s, 0)                          // append the baked picture
+ground = scene.scene_paint_solid(s, 18.0, 24.0, 38.0, 0.85)
+card = scene.scene_rect(s, 40.0, 40.0, 360.0, 220.0, 12.0, 12.0, ground)   // two corners, two radii
+```
+
+## Over the frame
+
+```aether
+scene2d.show(page)                             // every frame it is to be seen
+```
+
+The page is blended over the scene, its post chain and the views, under the
+overlay. Its bytes are written as they are, premultiplied, through no tone
+curve and no colour curve: a colour in the page is the colour on the screen.
+
+## On a model
+
+```aether
+scene2d.screen(page, monitor)                  // its own light: a monitor, a lit sign, a map table
+scene2d.paint(page, poster)                    // or paint, lit and shadowed as the model is
+scene2d.refresh(page)                          // every frame
+```
+
+The page becomes the model's texture, placed by the model's own uv ((0, 0) is
+the page's top left). It is in the world like anything else: turned and
+foreshortened with the model, hidden by what is in front of it, and on a
+`screen` it goes through the frame's exposure and tone curve once, as the
+scene does. It is a colour texture with a mip chain, so it holds up at a
+slant and far off, and the mips are made again whenever the page changes.
+
+## Pointing at it
+
+```aether
+hit, x, y = scene2d.point(page, corner, across, down, eye, look)
+if hit { item = scene.scene_at(s, x as int, y as int) }
+```
+
+`corner` is where the page's top left is in the world, `across` the way and
+length along its top, `down` along its left side. The ray leaves `eye` along
+`look`. What comes back is the place in the page's own pixels, and
+`scene.scene_at` says which item is there: what a player is looking at, or
+has clicked, on an in-world screen.
+
+## A picture from an SVG, with no SVG loader here
+
+ae3d has no SVG reader and does not need one. aether-ui's `apps/svg_bake`
+reads the SVG with AeVG's loader and writes Aether source that imports only
+`ae2d.scene`:
+
+    svg_bake compass.svg compass module.ae 512
+
+`examples/lib/compass` is such a module (its SVG is beside it, and is this
+repository's own). `compass.compass(s, under)` appends the picture to any
+scene, under any transform. Curves are flattened for the size given: bake at
+the largest size the picture is shown at.
+
+## What a page costs
+
+It is drawn on the CPU and kept. `show` and `refresh` settle the scene, draw
+only what changed since the last time (ae2d reports up to eight rectangles of
+damage) and send the picture to the GPU when anything did. A frame in which
+nothing changed costs the settle.
+
+## What it does not do yet
+
+- **Text.** ae2d draws glyph runs from outlines its caller supplies, and
+  nothing here supplies them, so a page's own text is not drawn
+  (`scene2d.skipped` counts what was not, and `svg_bake` leaves text out).
+  Text over a page is the HUD's until then.
+- **Sending only what changed.** The whole picture is sent when any of it
+  changed. `scene2d.uploads` and `scene2d.last_damage` are there to measure
+  it by.
+- **The GPU doing the compositing.** ae2d has a second consumer (`ae2d.gpu`)
+  that gives a device instances and tiles through nine operations; its
+  device for Vulkan is not written.
+- **See-through pages on a model.** The paint carries the page's alpha, but
+  a model's material decides whether alpha is used; an ordinary one is
+  opaque, and the page's empty parts show black.
+- **Scale.** A page is one unit a pixel, the size it was made at.
+
+## What it took in the engine
+
+Two additions, both small:
+
+- `engine.texture_show(e, texture, x, y, w, h)` blends a picture of the
+  program's (`engine.texture_new`) over a rectangle of the frame,
+  premultiplied, as its bytes are. The views' blit (`engine.view_blit`) could
+  not be used: it writes without blending and takes the picture back through
+  the sRGB curve, which a view needs and a page of flat colours must not
+  have.
+- `engine.paint_new` and `engine.paint_update`: a picture of the program's
+  for a material to show, a colour (sRGB) texture read between its texels,
+  with mips made again on every update. `engine.texture_new`'s picture is for
+  the program's own shaders: unfiltered, with no mips and no colour curve.
+
+`tests/test_scene2d.ae` runs on OpenGL and on Vulkan, offscreen. Over the
+frame, the frame is held to the page's own pixels blended over the bare
+frame: no channel differs, and the two renderers' frames are the same bytes.
+On a model, each part of the page is on the frame where that part of the
+model is in the world, a ray to a place on the model comes back as that place
+on the page, and a colour changed on the page changes on the model.
