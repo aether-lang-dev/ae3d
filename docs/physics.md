@@ -1301,7 +1301,10 @@ move of a character its animation holds off the ground
 ([motion warping](motion/animator.md#motion-warping)): the whole velocity, up
 and down too, with no gravity. The world still pushes back. Its last argument,
 `landed`, says it is the last such move, what holds the body having come to
-where it was taken: no speed up or down is left of it.
+where it was taken: no speed up or down is left of it. Until its first move of
+either kind the world stands a character where it is, under gravity;
+`character_drive(controller)` says that something moves it from now on, for one
+put in the air before that first move (a peer's copy of a figure mid-vault).
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
