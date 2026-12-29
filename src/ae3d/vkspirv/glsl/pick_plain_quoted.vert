@@ -34,6 +34,8 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
+    int shelter;
+    float shelter_fall;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -86,6 +88,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -238,13 +241,22 @@ mat4 ae3d_shaders_lit_skin_now_of(vec4 joints, vec4 weights) {
     return ((((weights.x * ae3d_shaders_lit_skin_bone(joints.x)) + (weights.y * ae3d_shaders_lit_skin_bone(joints.y))) + (weights.z * ae3d_shaders_lit_skin_bone(joints.z))) + (weights.w * ae3d_shaders_lit_skin_bone(joints.w)));
 }
 
-vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint, float along) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return vec4(tint, opacity);
 }
@@ -402,7 +414,7 @@ void main() {
     vec4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     vec4 clip_now = clip_now0;
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
-    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
     HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex(frag_pos0, normalize((mat3(model_matrix) * posed_normal)), inTexCoord, tint, vec4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0));

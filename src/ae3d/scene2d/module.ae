@@ -18,6 +18,10 @@
 //     scene2d.paint(page, sign)                   // or paint, lit as the model is
 //     scene2d.refresh(page)                       // every frame: what changed, drawn and sent
 //
+//     scene2d.see_through(page, sign)             // nothing where the page has nothing
+//
+//     words = scene2d.text(page, face, "Low fuel", 24.0, 60.0, 32.0, white)
+//
 //     hit, x, y = scene2d.point(page, corner, across, down, eye, look)
 //     item = scene.scene_at(s, x as int, y as int)            // what the player is looking at
 //
@@ -30,27 +34,28 @@
 //
 // A page is drawn on the CPU and kept. `refresh` settles the scene, draws
 // only what changed since the last time (ae2d's damage: up to eight
-// rectangles) and sends the picture to the GPU when anything did; a frame in
-// which nothing changed costs the settle. Over the frame its bytes are
+// rectangles) and sends those rectangles to the GPU; a frame in which nothing
+// changed costs the settle. Over the frame its bytes are
 // written as they are, premultiplied (engine.texture_show). On a model it is
 // a paint (engine.paint_new): a colour texture with a mip chain, so it holds
 // up at a slant and far off.
 //
-// NOT YET. Text in a page: ae2d draws glyphs from outlines its caller
-// supplies, and nothing here supplies them (`skipped` counts what was not
-// drawn). The whole picture is sent when any of it changed, not only the
-// damaged rectangles. ae2d's GPU consumer (ae2d.gpu) has no Vulkan device.
+// NOT YET. ae2d's GPU consumer (ae2d.gpu) has no Vulkan device.
 
 import std.mem
+import std.string
+import std.truetype
 import ae2d.scene
 import ae2d.draw
 import ae3d.core
 import ae3d.engine
 import ae3d.engine (Engine)
+import ae3d.glyphs
 
 exports (
-    Layer, scene2d_new, scene2d_free, scene, show, refresh, paint, screen, point,
-    width, height, pixels, uploads, last_damage, skipped
+    Layer, scene2d_new, scene2d_free, scene, show, refresh, paint, screen, see_through, point,
+    text, text_width, line_height,
+    width, height, pixels, uploads, sent_bytes, last_damage, skipped
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -71,7 +76,25 @@ struct Layer {
     texture_at: int      // the change the picture over the frame holds
     paint_at: int        // the change the paint holds
     uploads: int         // how many times a picture was sent to the GPU
+    sent: long           // and how many bytes of it
     last_damage: int     // ae2d.draw's NONE, PART or ALL for the last refresh that drew
+    parts: ptr           // int[MOST_PARTS * 4]: what the last change drew, x y width height
+    part_count: int      // 0: all of it
+    clear: bool          // a model shows it see-through: the empty texels are given a colour
+    halves: ptr          // *Halves, for that colour; null until see-through
+}
+
+// ae2d keeps at most eight rectangles of damage.
+const MOST_PARTS = 8
+
+// The page's pixels averaged by twos, fours, eights... to one: premultiplied
+// red, green, blue and alpha, four floats a cell, each level after the last.
+struct Halves {
+    levels: int
+    cells: ptr           // float[]
+    at: ptr              // int[levels]: the cell each level starts at
+    wide: ptr            // int[levels]
+    high: ptr            // int[levels]
 }
 
 // A page `w` by `h` pixels with an empty scene of one unit a pixel. Over
@@ -93,7 +116,13 @@ scene2d_new(e: *Engine, w: int, h: int) -> *Layer {
     l.texture_at = 0 - 1
     l.paint_at = 0 - 1
     l.uploads = 0
+    l.sent = 0
     l.last_damage = draw.NONE
+    l.parts = calloc(MOST_PARTS * 4, 4)
+    l.part_count = 0
+    l.clear = false
+    l.halves = null
+    draw.draw_glyph_source(l.drawer, give_outline)
     return l
 }
 
@@ -102,6 +131,8 @@ scene2d_free(l: *Layer) {
     if l.texture != 0 { engine.texture_free(l.engine as *Engine, l.texture) }
     if l.paint != 0 { engine.texture_free(l.engine as *Engine, l.paint) }
     if l.straight != null { free(l.straight) }
+    halves_free(l.halves as *Halves)
+    free(l.parts)
     draw.draw_free(l.drawer)
     scene.scene_free(l.scene)
     free(l as ptr)
@@ -122,6 +153,9 @@ pixels(l: *Layer) -> ptr { return draw.draw_pixels(l.drawer) }
 uploads(l: *Layer) -> int { return l.uploads }
 last_damage(l: *Layer) -> int { return l.last_damage }
 
+// How many bytes of picture those sendings were: four a pixel of what changed.
+sent_bytes(l: *Layer) -> long { return l.sent }
+
 // How many items the rasteriser could not draw as asked (ae2d.draw says
 // which kinds in its header): 0 for a scene it draws whole.
 skipped(l: *Layer) -> int { return draw.draw_skipped(l.drawer) }
@@ -131,11 +165,21 @@ skipped(l: *Layer) -> int { return draw.draw_skipped(l.drawer) }
 fn redraw(l: *Layer) -> int {
     scene.scene_settle(l.scene)
     kind = draw.ALL
+    count = 0
     if !l.drawn {
         draw.draw_scene(l.drawer, l.scene)
         l.drawn = true
     } else {
         kind = draw.draw_damage(l.drawer, l.scene)
+        if kind == draw.PART { count = scene.scene_damage_count(l.scene) }
+    }
+    if count > MOST_PARTS { count = 0 }
+    if kind != draw.NONE {
+        for k in 0..count {
+            x0, y0, x1, y1 = scene.scene_damage_rect(l.scene, k)
+            put_part(l, k, x0, y0, x1, y1)
+        }
+        l.part_count = count
     }
     scene.scene_damage_clear(l.scene)
     if kind != draw.NONE {
@@ -145,40 +189,250 @@ fn redraw(l: *Layer) -> int {
     return kind
 }
 
-// The paint's bytes from the pixels: straight alpha, as a material's
-// texture has it, where the pixels are premultiplied.
-fn straighten(l: *Layer) {
-    if l.straight == null { l.straight = calloc(l.width * l.height, 4) }
+fn put_part(l: *Layer, k: int, x0: int, y0: int, x1: int, y1: int) {
+    mem.set_int(l.parts, k * 16, x0)
+    mem.set_int(l.parts, k * 16 + 4, y0)
+    mem.set_int(l.parts, k * 16 + 8, x1 - x0)
+    mem.set_int(l.parts, k * 16 + 12, y1 - y0)
+}
+
+fn part(l: *Layer, k: int) -> (int, int, int, int) {
+    return mem.get_int(l.parts, k * 16), mem.get_int(l.parts, k * 16 + 4),
+           mem.get_int(l.parts, k * 16 + 8), mem.get_int(l.parts, k * 16 + 12)
+}
+
+// The paint's bytes from the pixels, in that rectangle: straight alpha, as a
+// material's texture has it, where the pixels are premultiplied.
+fn straighten_part(l: *Layer, x: int, y: int, w: int, h: int) {
     from = draw.draw_pixels(l.drawer)
-    for i in 0..(l.width * l.height) {
-        a = mem.get_uint8(from, i * 4 + 3)
-        if a == 255 || a == 0 {
-            mem.copy(l.straight + i * 4, from + i * 4, 4)
-        } else {
-            for c in 0..3 {
-                v = (mem.get_uint8(from, i * 4 + c) * 255 + a / 2) / a
-                if v > 255 { v = 255 }
-                mem.set_uint8(l.straight, i * 4 + c, v)
+    for row in y..(y + h) {
+        for i in (row * l.width + x)..(row * l.width + x + w) {
+            a = mem.get_uint8(from, i * 4 + 3)
+            if a == 255 || a == 0 {
+                mem.copy(l.straight + i * 4, from + i * 4, 4)
+            } else {
+                for c in 0..3 {
+                    v = (mem.get_uint8(from, i * 4 + c) * 255 + a / 2) / a
+                    if v > 255 { v = 255 }
+                    mem.set_uint8(l.straight, i * 4 + c, v)
+                }
+                mem.set_uint8(l.straight, i * 4 + 3, a)
             }
-            mem.set_uint8(l.straight, i * 4 + 3, a)
         }
     }
 }
 
+// The paint's bytes brought up to the pixels: all of them, or the last
+// change's parts.
+fn straighten(l: *Layer, whole: bool) {
+    if l.straight == null { l.straight = calloc(l.width * l.height, 4) }
+    if whole || l.part_count == 0 {
+        straighten_part(l, 0, 0, l.width, l.height)
+        if l.clear {
+            halve(l, 0, 0, l.width, l.height)
+            colour_empty(l, 0, 0, l.width, l.height)
+        }
+        return
+    }
+    for k in 0..l.part_count {
+        x, y, w, h = part(l, k)
+        straighten_part(l, x, y, w, h)
+        if l.clear { halve(l, x, y, w, h) }
+    }
+    if !l.clear { return }
+    // The empty texels beside a part take its colour, so they are sent too.
+    for k in 0..l.part_count {
+        x, y, w, h = part(l, k)
+        x1 = x + w + 1
+        y1 = y + h + 1
+        if x > 0 { x = x - 1 }
+        if y > 0 { y = y - 1 }
+        if x1 > l.width { x1 = l.width }
+        if y1 > l.height { y1 = l.height }
+        colour_empty(l, x, y, x1 - x, y1 - y)
+        put_part(l, k, x, y, x1, y1)
+    }
+}
+
+// --- the colour of nothing -----------------------------------------------------
+//
+// An empty pixel has no colour: premultiplied, it is all zeros. A texture is
+// read between its texels and through its mips with colour and alpha averaged
+// apart, so on a see-through page that black came into every edge, a dark line
+// round each shape. An empty texel is given the colour of the shapes beside
+// it, or with none beside it that of the smallest block round it that has any.
+// It is still empty; only what is averaged with it can tell. What is far from
+// a change keeps the colour it had.
+
+fn halves_new(width: int, height: int) -> *Halves {
+    h = calloc(1, sizeof(Halves)) as *Halves
+    levels = 0
+    w = width
+    t = height
+    while w > 1 || t > 1 {
+        w = (w + 1) / 2
+        t = (t + 1) / 2
+        levels = levels + 1
+    }
+    h.levels = levels
+    h.at = calloc(levels + 1, 4)
+    h.wide = calloc(levels + 1, 4)
+    h.high = calloc(levels + 1, 4)
+    w = width
+    t = height
+    cells = 0
+    for k in 0..levels {
+        w = (w + 1) / 2
+        t = (t + 1) / 2
+        mem.set_int(h.at, k * 4, cells)
+        mem.set_int(h.wide, k * 4, w)
+        mem.set_int(h.high, k * 4, t)
+        cells = cells + w * t
+    }
+    h.cells = calloc(cells + 1, 16)
+    return h
+}
+
+fn halves_free(h: *Halves) {
+    if h == null { return }
+    free(h.cells)
+    free(h.at)
+    free(h.wide)
+    free(h.high)
+    free(h as ptr)
+}
+
+// The averages over that rectangle of the page made again.
+fn halve(l: *Layer, x: int, y: int, w: int, h: int) {
+    if l.halves == null { l.halves = halves_new(l.width, l.height) as ptr }
+    t = l.halves as *Halves
+    from = draw.draw_pixels(l.drawer)
+    x0 = x
+    y0 = y
+    x1 = x + w - 1
+    y1 = y + h - 1
+    under_w = l.width
+    under_h = l.height
+    for k in 0..t.levels {
+        x0 = x0 / 2
+        y0 = y0 / 2
+        x1 = x1 / 2
+        y1 = y1 / 2
+        at = mem.get_int(t.at, k * 4)
+        wide = mem.get_int(t.wide, k * 4)
+        for cy in y0..(y1 + 1) {
+            for cx in x0..(x1 + 1) {
+                for c in 0..4 {
+                    sum = 0.0
+                    for q in 0..4 {
+                        ux = cx * 2 + (q & 1)
+                        uy = cy * 2 + q / 2
+                        if ux >= under_w || uy >= under_h { continue }
+                        if k == 0 {
+                            sum = sum + (mem.get_uint8(from, (uy * under_w + ux) * 4 + c) as float)
+                        } else {
+                            below = mem.get_int(t.at, (k - 1) * 4)
+                            sum = sum + mem.get_float32(t.cells, ((below + uy * under_w + ux) * 4 + c) * 4)
+                        }
+                    }
+                    mem.set_float32(t.cells, ((at + cy * wide + cx) * 4 + c) * 4, sum * 0.25)
+                }
+            }
+        }
+        under_w = wide
+        under_h = mem.get_int(t.high, k * 4)
+    }
+}
+
+// The empty texels of that rectangle of the paint coloured.
+fn colour_empty(l: *Layer, x: int, y: int, w: int, h: int) {
+    from = draw.draw_pixels(l.drawer)
+    t = l.halves as *Halves
+    for ty in y..(y + h) {
+        for tx in x..(x + w) {
+            i = ty * l.width + tx
+            if mem.get_uint8(from, i * 4 + 3) != 0 { continue }
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            a = 0.0
+            for q in 0..9 {
+                nx = tx + q % 3 - 1
+                ny = ty + q / 3 - 1
+                if nx < 0 || ny < 0 || nx >= l.width || ny >= l.height { continue }
+                n = (ny * l.width + nx) * 4
+                r = r + (mem.get_uint8(from, n) as float)
+                g = g + (mem.get_uint8(from, n + 1) as float)
+                b = b + (mem.get_uint8(from, n + 2) as float)
+                a = a + (mem.get_uint8(from, n + 3) as float)
+            }
+            k = 0
+            while a <= 0.0 && k < t.levels {
+                cell = (mem.get_int(t.at, k * 4) + (ty >> (k + 1)) * mem.get_int(t.wide, k * 4) + (tx >> (k + 1))) * 16
+                r = mem.get_float32(t.cells, cell)
+                g = mem.get_float32(t.cells, cell + 4)
+                b = mem.get_float32(t.cells, cell + 8)
+                a = mem.get_float32(t.cells, cell + 12)
+                k = k + 1
+            }
+            if a > 0.0 {
+                mem.set_uint8(l.straight, i * 4, share(r, a))
+                mem.set_uint8(l.straight, i * 4 + 1, share(g, a))
+                mem.set_uint8(l.straight, i * 4 + 2, share(b, a))
+            }
+        }
+    }
+}
+
+fn share(c: float, a: float) -> int {
+    v = (c * 255.0 / a + 0.5) as int
+    if v > 255 { return 255 }
+    return v
+}
+
+// --- to the GPU ---------------------------------------------------------------
+
+// How many bytes the last change's parts are.
+fn part_bytes(l: *Layer) -> long {
+    total = 0 as long
+    for k in 0..l.part_count {
+        _x, _y, w, h = part(l, k)
+        total = total + ((w * h * 4) as long)
+    }
+    return total
+}
+
 // The pictures the GPU holds brought up to the page as it is now: the one
 // over the frame, if it has been shown, and the paint, if it is on a model.
+// One that has every change but the last is sent the last one's parts alone.
 fn deliver(l: *Layer) -> bool {
     e = l.engine as *Engine
     ok = true
+    all = (l.width * l.height * 4) as long
     if l.texture != 0 && l.texture_at != l.change {
-        if engine.texture_update(e, l.texture, l.width, l.height, draw.draw_pixels(l.drawer)) {
+        if l.part_count > 0 && l.texture_at == l.change - 1 {
+            sent = engine.texture_update_parts(e, l.texture, l.width, l.height, draw.draw_pixels(l.drawer), l.parts, l.part_count)
+            if sent { l.sent = l.sent + part_bytes(l) }
+        } else {
+            sent = engine.texture_update(e, l.texture, l.width, l.height, draw.draw_pixels(l.drawer))
+            if sent { l.sent = l.sent + all }
+        }
+        if sent {
             l.texture_at = l.change
             l.uploads = l.uploads + 1
         } else { ok = false }
     }
     if l.paint != 0 && l.paint_at != l.change {
-        straighten(l)
-        if engine.paint_update(e, l.paint, l.width, l.height, l.straight) {
+        whole = l.part_count == 0 || l.paint_at != l.change - 1
+        straighten(l, whole)
+        if whole {
+            sent = engine.paint_update(e, l.paint, l.width, l.height, l.straight)
+            if sent { l.sent = l.sent + all }
+        } else {
+            sent = engine.paint_update_parts(e, l.paint, l.width, l.height, l.straight, l.parts, l.part_count)
+            if sent { l.sent = l.sent + part_bytes(l) }
+        }
+        if sent {
             l.paint_at = l.change
             l.uploads = l.uploads + 1
         } else { ok = false }
@@ -209,6 +463,7 @@ show(l: *Layer) -> bool {
         if l.texture == 0 { return false }
         l.texture_at = l.change
         l.uploads = l.uploads + 1
+        l.sent = l.sent + ((l.width * l.height * 4) as long)
     }
     if !deliver(l) { return false }
     return engine.texture_show(e, l.texture, 0, 0, l.width, l.height)
@@ -218,11 +473,12 @@ show(l: *Layer) -> bool {
 fn painted(l: *Layer) -> int {
     if l.paint != 0 { return l.paint }
     _kind = redraw(l)
-    straighten(l)
+    straighten(l, true)
     l.paint = engine.paint_new(l.engine as *Engine, l.width, l.height, l.straight)
     if l.paint != 0 {
         l.paint_at = l.change
         l.uploads = l.uploads + 1
+        l.sent = l.sent + ((l.width * l.height * 4) as long)
     }
     return l.paint
 }
@@ -251,6 +507,139 @@ screen(l: *Layer, m: *Model) -> bool {
     core.model_ensure_material(m)
     core.material_show_light(m.material, id)
     return true
+}
+
+// The page see-through on the model it is on (paint or screen, called before
+// this): nothing where the page has nothing, and what is behind showing
+// through a colour that is part transparent, as a decal, a hologram or
+// lettering on glass is. The model is blended with the transparent surfaces,
+// after the opaque ones and back to front (core.material_set_blend), so it
+// hides nothing behind it from them. False when the page is on no model yet.
+see_through(l: *Layer, m: *Model) -> bool {
+    if l == null || m == null || l.paint == 0 || m.material == null { return false }
+    // A screen's light has the page's colour, its alpha is the texture's.
+    core.material_set_texture_id(m.material, l.paint)
+    core.material_set_blend(m.material, core.BLEND_ALPHA)
+    if !l.clear {
+        l.clear = true
+        straighten(l, true)
+        if !engine.paint_update(l.engine as *Engine, l.paint, l.width, l.height, l.straight) { return false }
+        l.uploads = l.uploads + 1
+        l.sent = l.sent + ((l.width * l.height * 4) as long)
+    }
+    return true
+}
+
+// --- text ---------------------------------------------------------------------
+
+// A glyph's outline given to ae2d in font units, y up, its curves as lines.
+// `chords` is how many a curve of the glyph's is to be cut into; the font's
+// reader takes how far a line may stray instead, which for ae2d's measure of
+// a curve (a control point 0.15 em out and 0.15 em up) is this.
+fn give_outline(sink: ptr, face: ptr, glyph: int, chords: int) {
+    f = face as *Typeface
+    if f == null || chords < 1 { return }
+    stray = (f.units_per_em as float) * 0.053 / ((chords * chords) as float)
+    o = truetype.outline(f, glyph, 1.0, stray)
+    if o == null { return }
+    open = false
+    last_x = 0.0
+    last_y = 0.0
+    ends = (o.segments as float[])[0..(o.count * 4)]
+    for k in 0..o.count {
+        x = ends[k * 4]
+        y = ends[k * 4 + 1]
+        if open && (x != last_x || y != last_y) { draw.draw_glyph_contour(sink) }
+        draw.draw_glyph_point(sink, x, y)
+        open = true
+        last_x = ends[k * 4 + 2]
+        last_y = ends[k * 4 + 3]
+    }
+    if open { draw.draw_glyph_contour(sink) }
+    truetype.outline_free(o)
+}
+
+// A line of UTF-8 text on the page in a font of the program's (glyphs.load),
+// `size` units to the em, its first letter's baseline starting at (x, y), in
+// a paint of the page's scene and under its current transform and clip: the
+// item, -1 when there is no page or font. Kerned as the HUD's text is. A
+// control character, a new line among them, draws nothing: a paragraph is a
+// call a line, line_height apart. The font is to outlive the page.
+//
+// Words that change are laid out again: scene.scene_remove the item and call
+// this once more, or build the page between scene_rebuild_begin and
+// scene_rebuild_end, where what is the same as before is no damage.
+text(l: *Layer, face: *Typeface, words: string, x: float, y: float, size: float, paint: int) -> int {
+    if l == null || face == null || face.units_per_em <= 0 { return 0 - 1 }
+    unit = size / (face.units_per_em as float)
+    item = scene.scene_glyphs_begin(l.scene, scene.scene_face(l.scene, face as ptr, face.units_per_em), x, y, size, paint)
+    x0 = 0.0
+    y0 = 0.0
+    x1 = 0.0
+    y1 = 0.0
+    inked = false
+    // The outline's box is cut coarsely; this much is what that may lose.
+    slack = (face.units_per_em as float) * 0.01
+    pen = 0
+    before = 0 - 1
+    length = string.length(words)
+    i = 0
+    while i < length {
+        c, next = glyphs.decode_utf8(words, length, i)
+        i = next
+        if c < 32 { continue }
+        glyph = truetype.glyph_index(face, c)
+        if before >= 0 { pen = pen + truetype.kerning(face, before, glyph) }
+        before = glyph
+        o = truetype.outline(face, glyph, 1.0, slack)
+        if o != null {
+            if o.count > 0 {
+                at = pen as float
+                scene.scene_glyph(l.scene, glyph, at)
+                if !inked || at + o.x_min < x0 { x0 = at + o.x_min }
+                if !inked || at + o.x_max > x1 { x1 = at + o.x_max }
+                if !inked || o.y_min < y0 { y0 = o.y_min }
+                if !inked || o.y_max > y1 { y1 = o.y_max }
+                inked = true
+            }
+            truetype.outline_free(o)
+        }
+        pen = pen + truetype.advance(face, glyph)
+    }
+    if inked {
+        scene.scene_glyphs_end(l.scene, x + (x0 - slack) * unit, y - (y1 + slack) * unit,
+                               x + (x1 + slack) * unit, y - (y0 - slack) * unit)
+    } else {
+        scene.scene_glyphs_end(l.scene, x, y, x, y)
+    }
+    return item
+}
+
+// How far a line of text goes at `size` units to the em, as `text` lays it
+// out: where the next would start.
+text_width(face: *Typeface, words: string, size: float) -> float {
+    if face == null || face.units_per_em <= 0 { return 0.0 }
+    pen = 0
+    before = 0 - 1
+    length = string.length(words)
+    i = 0
+    while i < length {
+        c, next = glyphs.decode_utf8(words, length, i)
+        i = next
+        if c < 32 { continue }
+        glyph = truetype.glyph_index(face, c)
+        if before >= 0 { pen = pen + truetype.kerning(face, before, glyph) }
+        pen = pen + truetype.advance(face, glyph)
+        before = glyph
+    }
+    return (pen as float) * size / (face.units_per_em as float)
+}
+
+// From one line's baseline to the next at `size` units to the em, as the font
+// has it.
+line_height(face: *Typeface, size: float) -> float {
+    if face == null || face.units_per_em <= 0 { return 0.0 }
+    return ((face.ascender - face.descender + face.line_gap) as float) * size / (face.units_per_em as float)
 }
 
 // Where a ray meets the page on a flat rectangle in the world: `corner` is

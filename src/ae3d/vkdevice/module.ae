@@ -40,10 +40,10 @@ import ae3d.profiler
 exports (
     wait_idle, idle_waits, rare_add, MADE_PIPELINES, MADE_MEMORY, MADE_STRUCTURE, WAITED_IDLE,
     dynamic_cull, coarse_shading, shade_blocks, DYNAMIC_SHADING_RATE,
-    available, request_dlss, dlss_refused, dlss_installed, denoiser_installed, latency_installed, want_latency, want_denoiser, latency_loaded, denoiser_loaded, release_dlss, open, close, use_native, native_kind,
+    available, request_dlss, dlss_refused, dlss_installed, denoiser_installed, latency_installed, want_latency, want_denoiser, latency_loaded, denoiser_loaded, frames_loaded, frames_installed, want_frames, frames_ask, frames_supported, frames_why, set_between_wanted, between_swapchain, between, release_dlss, open, close, use_native, native_kind,
     instance, surface, surface_taken, physical, device, name, software, kind, KIND_OTHER, KIND_INTEGRATED, KIND_DISCRETE, KIND_VIRTUAL, KIND_CPU, describe, choose, rank, ray_query, shares_images, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
-    graphics_pipelines, compute_pipelines, pipeline_cache, pipeline_cache_path, pipeline_cache_loaded, pipeline_cache_reported, cache_has_payload, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
+    graphics_pipelines, compute_pipelines, pipeline_cache, pipelines_waited, pipeline_cache_path, pipeline_cache_loaded, pipeline_cache_reported, cache_has_payload, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
     uses_msl, set_msl, timestamp_period, max_image_2d, max_colours, block_textures, max_storage_range, max_anisotropy, lod_bias_usable, uniform_alignment, max_bound_sets, max_draw_indirect, fragment_queries, timestamps_usable, portable, last_error, fail, seconds
 )
 
@@ -53,6 +53,9 @@ extern ae3d_dlss_installed(directory: string) -> int
 extern ae3d_dlss_denoiser_installed(directory: string) -> int
 extern ae3d_dlss_latency_installed(directory: string) -> int
 extern ae3d_dlss_want(parts: int)
+extern ae3d_dlss_frames_installed(directory: string) -> int
+extern ae3d_dlss_frames_supported(physical: ptr) -> int
+extern ae3d_dlss_frames_load(on: int) -> int
 extern ae3d_dlss_load(directory: string) -> int
 extern ae3d_dlss_instance_proc_addr() -> ptr
 extern ae3d_dlss_last_error() -> string
@@ -89,6 +92,8 @@ var g_available = false
 var g_gipa: ptr = null               // Streamline's vkGetInstanceProcAddr, when DLSS was asked for
 var g_dlss = false
 var g_dlss_why = ""
+var g_dlss_asked = false             // asked for, and loaded as Vulkan starts
+var g_dlss_from = ""
 var g_instance: ptr = null
 var g_surface: ptr = null
 var g_physical: ptr = null
@@ -264,10 +269,12 @@ dlss_installed(directory: string) -> bool { return ae3d_dlss_built() == 1 && ae3
 denoiser_installed(directory: string) -> bool { return ae3d_dlss_built() == 1 && ae3d_dlss_denoiser_installed(directory) == 1 }
 // And whether what holds a frame's start back is (vkframe.set_low_latency).
 latency_installed(directory: string) -> bool { return ae3d_dlss_built() == 1 && ae3d_dlss_latency_installed(directory) == 1 }
-// The parts beside DLSS wanted, before request_dlss, or not: each is loaded for
-// a program that asks for it and for no other.
+// The parts beside DLSS wanted, before Vulkan starts, or not: each is loaded
+// for a program that asks for it and for no other. Frame generation goes by low
+// latency's marks and brings it with it. close wants nothing again.
 const WANT_LATENCY = 1          // AE3D_DLSS_WANT_LATENCY
 const WANT_DENOISER = 2         // AE3D_DLSS_WANT_DENOISER
+const WANT_FRAMES = 4           // AE3D_DLSS_WANT_FRAMES
 var g_wanted = 0
 var g_loaded_with = 0
 
@@ -278,20 +285,87 @@ fn want(part: int, on: bool) {
 }
 want_latency(on: bool) { want(WANT_LATENCY, on) }
 want_denoiser(on: bool) { want(WANT_DENOISER, on) }
+want_frames(on: bool) { want(WANT_FRAMES, on) }
 // Whether the runtime was loaded for a program that wanted it.
-latency_loaded() -> bool { return g_dlss && (g_loaded_with & WANT_LATENCY) != 0 }
+latency_loaded() -> bool { return g_dlss && (g_loaded_with & (WANT_LATENCY | WANT_FRAMES)) != 0 }
 denoiser_loaded() -> bool { return g_dlss && (g_loaded_with & WANT_DENOISER) != 0 }
+frames_loaded() -> bool { return g_dlss && (g_loaded_with & WANT_FRAMES) != 0 }
 
-// DLSS asked for, before Vulkan is up: Streamline's runtime is loaded from
-// `directory` and its interposer becomes the loader the instance and the
-// device are made through. False, with the reason in the backend's last
-// error and in dlss_refused, leaves Vulkan as it was.
+// --- frames made between the drawn ones (ae3d.vkbetween, #1999) ---
+//
+// The runtime that makes them stands in the swapchain's place, so whether it
+// is there is settled as a swapchain is made (vktargets.create_swapchain,
+// between_swapchain): there while they are wanted and the swapchain waits for
+// no refresh, and out of the way otherwise.
+
+var g_frames_supported = false
+var g_frames_why = ""
+var g_between_wanted = false
+var g_between = false
+
+// Whether the files are beside the runtime's.
+frames_installed(directory: string) -> bool { return ae3d_dlss_built() == 1 && ae3d_dlss_frames_installed(directory) == 1 }
+
+// Asked of the runtime once there is a device and before its first
+// swapchain, when its part is still in.
+frames_ask() {
+    g_between_wanted = false
+    g_between = false
+    g_frames_why = ""
+    g_frames_supported = frames_loaded() && ae3d_dlss_frames_supported(g_physical) == 1
+    if g_dlss_why != "" {
+        g_frames_why = string.copy(g_dlss_why)
+    } else if !frames_loaded() {
+        g_frames_why = string.copy("its runtime was not loaded when Vulkan started: ask for frame generation before engine.run, with its files in AE3D_STREAMLINE or beside the program")
+    } else if !g_frames_supported {
+        g_frames_why = string.copy(ae3d_dlss_last_error())
+    }
+}
+frames_supported() -> bool { return g_frames_supported }
+frames_why() -> string { return g_frames_why }
+
+// The next swapchain made with the runtime in its place, or without.
+set_between_wanted(on: bool) { g_between_wanted = on && g_frames_supported }
+
+// A swapchain is about to be made and there is none: `free_running` where it
+// waits for no refresh, which is the only presentation the runtime takes on
+// Vulkan.
+between_swapchain(free_running: bool) {
+    if !g_dlss { return }
+    wanted = g_between_wanted && free_running
+    if ae3d_dlss_frames_load(wanted) == 1 {
+        g_between = wanted
+    } else {
+        g_between = false
+        fail(ae3d_dlss_last_error())
+    }
+}
+// Whether the runtime stands in the place of the swapchain there is.
+between() -> bool { return g_between }
+
+// DLSS asked for, before Vulkan is up: as it starts (open), Streamline's
+// runtime is loaded from `directory` and its interposer becomes the loader the
+// instance and the device are made through. Not before, since what is loaded
+// with it is settled by that: a part wanted after this call is as good as one
+// wanted ahead of it (#2039). False, with the reason in the backend's last
+// error and in dlss_refused, where it is not here to load; so is a runtime
+// that will not start, told by dlss_refused once Vulkan runs without it. The
+// first directory that holds one is kept.
 request_dlss(directory: string) -> bool {
-    if g_dlss { return true }
+    if g_dlss || g_dlss_asked { return true }
     if g_instance != null {
         fail("DLSS has to be asked for before Vulkan starts")
         return false
     }
+    // Not here: the loading says what is missing.
+    if !dlss_installed(directory) { return load_dlss(directory) }
+    g_dlss_asked = true
+    g_dlss_from = string.copy(directory)
+    g_dlss_why = ""
+    return true
+}
+
+fn load_dlss(directory: string) -> bool {
     if ae3d_dlss_built() != 1 || ae3d_dlss_load(directory) != 1 { return unloaded(ae3d_dlss_last_error()) }
     g_gipa = ae3d_dlss_instance_proc_addr()
     if g_gipa == null { return unloaded("the Streamline interposer has no vkGetInstanceProcAddr") }
@@ -975,6 +1049,10 @@ open(window: ptr, fragments: bool = false, handle: ptr = null) -> bool {
     windowed = window != null || g_native_kind != 0
     // Streamline's interposer, when DLSS was asked for, from the instance
     // itself on: its vkCreateInstance is the one that adds what DLSS needs.
+    if g_dlss_asked {
+        g_dlss_asked = false
+        _loaded = load_dlss(g_dlss_from)
+    }
     if g_gipa != null { vk.load_instance_with(g_gipa, null) }
     ok = make_instance(windowed)
     if ok && windowed { ok = make_surface(window, handle) }
@@ -992,6 +1070,9 @@ release_dlss() {
     if !g_dlss { return }
     ae3d_dlss_shutdown()
     g_dlss = false
+    g_frames_supported = false
+    g_between_wanted = false
+    g_between = false
     g_gipa = null
 }
 
@@ -1001,6 +1082,8 @@ release_dlss() {
 close() {
     release_dlss()
     g_dlss_why = ""
+    g_dlss_asked = false
+    want(WANT_LATENCY | WANT_DENOISER | WANT_FRAMES, false)
     cache_close()
     if g_device != null {
         vk.vkDestroyDevice(g_device, null)
@@ -1122,8 +1205,8 @@ read_device() {
 
 // --- the pipelines' cache, and the start's clocks (#1434) ----------------------------------------------------------
 //
-// Every pipeline the backend makes goes through graphics_pipelines or
-// compute_pipelines: made against one VkPipelineCache of the engine's own,
+// Every pipeline the backend makes goes through graphics_pipelines,
+// compute_pipelines or ae3d.vkorder's threads: made against one VkPipelineCache of the engine's own,
 // read at open from a file beside the executable (ae3d_pipelines.cache, or
 // AE3D_PIPELINE_CACHE's path; AE3D_PIPELINE_CACHE=0 for none) and written
 // back at close, as UE's PSO cache and Unity's are. A driver keeps one of its
@@ -1307,6 +1390,13 @@ seconds() -> float { return (os.now_monotonic_ns() as float) * 0.000000001 }
 // The engine's VkPipelineCache, null for none: ae3d.vkorder's threads make
 // theirs on it.
 pipeline_cache() -> ptr { return g_cache }
+
+// `waited` seconds from `began` (profiler.now) spent on pipelines other
+// threads made (ae3d.vkorder): this thread's, as if it had made them.
+pipelines_waited(waited: float, began: long) {
+    rare_add(MADE_PIPELINES, began)
+    clock_add(CLOCK_PIPELINES, waited)
+}
 
 // vkCreateGraphicsPipelines on the engine's cache, timed.
 graphics_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {

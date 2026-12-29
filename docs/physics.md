@@ -611,21 +611,24 @@ not bodies at all but a model each, stepped with the world.
   skid marks past the peak (`MARK_SLIP` 1.0) and on until the tyre falls
   under half of it (`MARK_HOLD` 0.5, half its patch still sliding, #1398),
   so a tyre scrubbing in and out of its peak through a bend lays one mark,
-  not dashes (`mark_on(c, k)` reads it), a segment every 0.3 m of
-  road, as instances of one quad, the oldest laid over when all `n` are
-  down, each as dark as the tyre slipped over it (#1390, `mark_dark`):
-  half the marks' darkness at the peak (`MARK_FAINT`), all of it from twice
-  the peak's slip (`MARK_FULL`), as the rubber laid a square metre only
-  doubles from a race's 10th to its 99th percentile of sliding wheel steps
-  (paddock#61), so a bend taken at the limit lays a mark that fades in and
-  out, not even dashes; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
+  not dashes (`mark_on(c, k)` reads it). They are lines of
+  `ae3d.groundmarks` ([rendering.md](rendering.md)), a segment every 0.3 m of
+  the way at any step, the oldest laid over when all `n` are down, each end
+  as dark as the tyre slipped there (`mark_dark`, #2087): nothing at the
+  peak, all of it from twice the peak's slip (`MARK_FULL`). A tyre that
+  touches its peak for one step leaves nothing, and a mark comes in and goes
+  out with no edge across the road; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
   slow slide does not billow. A lock-up is a blue-grey haze seen through:
   born about the tread's width, grown to about the wheel's size, gone in 0.35
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
   (`SMOKE_CLEARED`, 25 m/s) (#1554). Smoke and spray drift with the world's
-  wind, 0.7 of it so near the road (`wind`, #1948). All of it
+  wind, 0.7 of it so near the road (`wind`, #1948). Rubber is worn off and
+  heated where the tread touches the road and not the film on it, so marks
+  are fainter and smoke is thinner by the scene's wetness (`engine.wetness`),
+  and under a full film, or so near one that no mark could be seen
+  (`MARK_SEEN`), there is neither (#2041). All of it
   is the game's to state (#1894): `look = car.tyre_smoke()` is the look a car
   starts with, its sizes in the tyre's own widths and radii so one look serves
   a kart and a lorry; change its fields and `set_tyre_smoke(c, look)`, before or
@@ -1303,7 +1306,15 @@ player's body (#420). It's a capsule that walks the world rather than a rigid
 body that tumbles through it, and the object's position is its feet.
 `character_move(controller, walk, jump, delta)` takes the horizontal velocity
 asked for and a vertical speed to jump at (only from the ground). Gravity
-comes from the world.
+comes from the world. `character_carry(controller, velocity, delta)` is the
+move of a character its animation holds off the ground
+([motion warping](motion/animator.md#motion-warping)): the whole velocity, up
+and down too, with no gravity. The world still pushes back. Its last argument,
+`landed`, says it is the last such move, what holds the body having come to
+where it was taken: no speed up or down is left of it. Until its first move of
+either kind the world stands a character where it is, under gravity;
+`character_drive(controller)` says that something moves it from now on, for one
+put in the air before that first move (a peer's copy of a figure mid-vault).
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
@@ -1330,6 +1341,8 @@ The capsule rides a step height (0.35 m) above the feet, so a kerb or a stair lo
 
 **Other figures' ragdolls.** `character_pass_ragdolls(controller, on)` lets a capsule pass every ragdoll's bodies, its figure meeting them by its own bodies alone, as Unreal's Ragdoll collision profile ignores the Pawn channel. A figure getting up has it on (ae3d.character): its capsule stands up from the ground under its pelvis while its body still lies there, and a limp body lying against it was inside the capsule as it rose, pushed out and carried along with the figure's kinematic hips and legs at up to 38 m/s (#1086). `ragdoll_pass_along(r, way)` does the same for a ragdoll's own bodies along one level way only, as Box3D's one-way platform passes a body going up and holds it coming down (its pre-solve callback): a get-up laid off a body lying against it ([physical.md](motion/physical.md#get-ups)) passes that body where it would push it along the lay and meets it as before across or against it. `character_ground_at(controller, feet)` is the ground the capsule's own move would find under a point: a get-up is laid on it, not at the height its body was struck at (#1075).
 
+**One object let through.** `character_pass_object(controller, object, on)` has one character go through one object's body, all its colliders: neither met nor pushed nor stood on, until told off. Every other character meets it as before. It is for a move whose animation knows the object is there and the capsule cannot clear, a post as wide as the shoulders and as tall as the figure: [a warped take over a wall](motion/animator.md#over-an-obstacle) turns it on and off by itself. Told off while the capsule is in the object, the next move puts it out by the nearest way. An object that is one mesh with its ground is let through ground and all. A character lets through 32 at most.
+
 **Its own ragdoll.** A character walks through the bodies of its own figure's ragdoll: `motion.on_figure` tells the ragdoll which object it stands for (`ragdoll_set_object`), and a character on that object ignores those bodies, whichever was made first. `character_ignore(controller, ragdoll)` pairs a character with a ragdoll made some other way. Unpaired, the capsule was pushed out of its own figure's bodies: the box man on its Walk, its bodies following the clip, was carried 6 m backwards in 2 s against its input (#851). `tests/test_character_bodies.ae` walks it 2 s: 1.58 m ahead, the capsule made before or after the ragdoll.
 
 ## The ground under a point
@@ -1354,7 +1367,8 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
   that stream geometry frequently. As with the live world, keep the mesh
   and height field storage alive. Passing `false` releases the snapshot,
   as does freeing the physics world.
-- `ground_below_near(p, at, ..., near)`: the same with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast: a walker's feet read about 53 points a frame, and 70% of the rays were not cast.
+- `ledge_ahead(controller, way, reach, high, deep, least)`: what stands in a character's way that is too high to step onto and no higher than `high`. A `Ledge` has the near edge, the level way over it (square to its side, however it is come at), its height over the ground before it, its depth and far edge where it ends within `deep`, the ground a capsule's radius past that, and the object it is of. The world is read a column every `least` metres along the one line, so a top at least that deep is met wherever it stands, and each edge is then halved to 1 mm. What hangs over the head, or lower but too high to go over, is passed under. `room` is the air over the top, a box the body's width that reaches a capsule's radius before and past it, up to the character's height; `left` and `right` are how far the top goes on to each side, up to `deep` or the body's own half width (#2019). A drop before it, a top too steep to stand on or a ceiling in the way is no ledge; what moves is not seen. Two casts a column on open ground: 80 for 4 m at 0.1 m, so look when asked to, not every step. Which take goes over it is [the animator's to choose](motion/animator.md#which-take-for-the-ledge-ahead).
+- `ground_below_near(p, at, ..., near)`: the same as `ground_below`, with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast: a walker's feet read about 53 points a frame, and 70% of the rays were not cast.
 - `ground_below_from(p, at, from, ..., near)` (#1083): for a point that came from height `from` (the ground its foot stood on last). A point inside a solid hanging over a gap, come from the solid's underside's height or over it, was pressed in from over it and stands on the solid however deep it is; come from under that height, it is read as `ground_below_near` reads it (nearer the underside, from under it; nearer the top, through its side). Read so whatever it came from, a toe pressed more than halfway into the plaza ramp's 0.1 m slab took the floor under the ramp for its ground and stood 37 to 51 mm inside the ramp.
 - `static_depth(p, point, reach)`: how far a point is inside a solid, the shortest way out.
 

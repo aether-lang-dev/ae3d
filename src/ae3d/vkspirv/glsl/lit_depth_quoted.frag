@@ -78,7 +78,7 @@ struct DrawMaterial {
     float grazing_loss;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
-    vec4 draw_unread[28];
+    vec4 draw_unread[29];
     DrawMaterial material;
     vec4 shading_unread[7];
     Cut cut;

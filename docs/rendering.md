@@ -406,6 +406,9 @@ list.add_raw(parts, leaves as ptr)
 _ok = impostor.stand_in(parts, far, impostor.distance(tree, core.lod_lens(), 1080.0))
 ```
 
+Make it in a script's `start`: the textures need the device, which starts with
+`engine.run`, and before that `engine.load_texture` gives 0 and says so.
+
 **Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
 `oak_far_surface.png` and `oak_far.json` beside the model, with no window and
 no graphics device, and says the error in metres and the distance where that
@@ -450,7 +453,7 @@ Each pixel follows its ray into the three pictures by their depth and mixes
 what it finds by how near each view is, so the picture turns without a step
 as the camera goes round. This is the octahedral impostor
 [Arycama's notes on impostors](https://arycama.github.io/2024/10/05/Imposters.html)
-describe, with three things of its own:
+describe, with four things of its own:
 
 - **The light is the scene's.** The hook gives the lit shader an albedo, a
   normal, a roughness and a place, and the shader does the rest, so the sun,
@@ -463,8 +466,16 @@ describe, with three things of its own:
   unnormalised means: how short one is says how far they were spread, and
   each texel's normal is taken that far from the mean, the same way each
   frame. Solid surfaces keep their mean.
-- **Thin things stay.** Where a texel is smaller than a pixel the share it
-  covers is kept as a share of the pixels, by a grain that is not the fade's.
+- **Thin things stay.** The share a texel covers is kept as a share of the
+  pixels, by a grain that is not the fade's. The grain is moved on by where
+  the copy stands, so a tree behind another fills the holes of the one before
+  it as its model would, and a copse six deep hides the sky as six rows do.
+- **A tall model is not smeared.** A pine's cell is a square of texels three
+  times as high as they are wide, and a pixel over it is read at the mip of
+  its shorter side, in up to four places along the longer one, as an
+  anisotropic filter reads a floor.
+
+![One row of pines 400 m off and six: the trees, their pictures as they were, thin and pale, and as they are](images/impostor-copse.jpg)
 
 **The change** is made by the copies' distance levels
 ([below](#distance-levels-for-an-instanced-models-still-copies)):
@@ -489,8 +500,11 @@ before goes on there.
 `tests/test_far_impostor.ae` bakes a tree from a glTF file and holds the
 stand-in to it at that distance: from the side and from above, dry and wet,
 under a high sun and a low one, what it covers, its colour over the whole and
-block by block; and along a drive at 80 m/s across the change, that no part
-of the picture steps from what the trees alone would show.
+block by block; and along a drive at 80 m/s across the change, that no part of
+the picture steps from what the trees alone would show.
+`tests/test_impostor_copse.ae` holds a copse one row deep and six to its trees'
+own triangles, seen four times nearer: it takes as much of the sky's light, and
+is as dark.
 `benchmarks/bench_far_scenery.ae` measures a wood along a road with and
 without them.
 
@@ -1220,6 +1234,15 @@ the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
 is the resolved target, which is what an upscaler is handed (#324).
 
+With MSAA a pixel on an outline holds samples of two surfaces, and a render
+pass resolves them by their mean, which is the motion of neither: a post that
+stands before a far wall was looked for halfway between the two as the camera
+passed. In a frame whose vectors something reads (the temporal pass, the
+upscaler over time, DLSS, motion blur) a Vulkan frame's vectors are resolved
+by a pass of their own instead, each pixel's that of its nearest sample
+(`motion_resolve` in `ae3d.shaders.resolve`, #2078), as its depth is: 0.1 ms
+more at 2560x1440 with four samples on an RTX 4070 Ti. OpenGL keeps the mean.
+
 ### Render scale
 
 `engine.set_render_scale(e, scale)` (0.25..1; `AE3D_RENDER_SCALE=50` for
@@ -1232,8 +1255,8 @@ size, which is the upscale. The answer is the scale adopted (clamped), so
 a program stepping down a quality ladder knows which rung it got. An
 upscaler that knows more than a bilinear sample -- DLSS (#324) -- sits
 where the composite samples, handed the scene's colour, depth and motion
-vectors at the scaled size and asked for the window's. The vendor-neutral one is
-the spatial upscaler below.
+vectors at the scaled size and asked for the window's. The two that are tied to
+no vendor are the spatial upscaler and the upscaler over time below.
 
 ### The spatial upscaler
 
@@ -1263,19 +1286,23 @@ upscaled picture:
   and shrunk along it (so it reaches along it and the staircase is averaged
   away), and the sum is held to the range of the four nearest texels so the
   cubic's negative lobes cannot ring.
-- **`rcas`**, the sharpen (skipped at a sharpness of 0). Each pixel against its
-  cross of four, per channel: out = (c - l (n + e + s + w)) / (1 - 4 l), with l
+- **`rcas`**, the sharpen (skipped at a sharpness of 0). Each pixel's luma
+  against its cross of four: out = (c - l (n + e + s + w)) / (1 - 4 l), with l
   the largest lobe (0.2 at a sharpness of 1) the pixel can take without leaving
   the range its five set, widened by a tenth of it above and a quarter below
   and never below zero light. Both limits are linear in l, so it is solved and
   not iterated: a flat area is not sharpened, a step edge gets the overshoot
-  the limits allow, a lone bright pixel is not blown up.
+  the limits allow, a lone bright pixel is not blown up. The pixel's light is
+  scaled as its luma moved, so it keeps its hue, and a neighbour counts as no
+  brighter than white (once exposed) or than four times the pixel's light,
+  whichever is more: grey road beside a small red lamp stays grey, and is no
+  darker than beside a white line.
 
 Both work on the square root of the light, the perceptual space a hand-written
 upscaler asks a linear frame to be put in: the scene is HDR (a sun is a hundred
 times a shadow) and filtering light directly makes a bright edge a staircase
 once it is tone-mapped. The root keeps the range and has an exact inverse, the
-square, and needs no exposure.
+square. The sharpen alone needs the frame's exposure, to know where white is.
 
 The algorithm's *shape* is the published description of FSR 1 (AMD's
 FidelityFX Super Resolution 1: an edge-adaptive upscale over a twelve-texel
@@ -1300,6 +1327,119 @@ of a step of 255): bilinear 124, edge-adaptive 67 at one sample, 113 and 65 at
 answers (a disk at half size against the full one, an aliased disk, a HDR
 scene 0.4 to 120, a flat area, a lone bright pixel, a black ground beside a
 bright edge), each with negative controls.
+
+### The upscaler over time
+
+`engine.set_upscaler(e, UPSCALER_TEMPORAL, sharpness)`, or `AE3D_UPSCALER=2`,
+makes the window's picture of a smaller scene from many frames in place of one
+(#2028). It is the engine's own and tied to no vendor: one quoted pass
+(`ae3d.shaders.upscaletime`) of plain arithmetic with one colour output, on any
+Vulkan device that draws the scene, MoltenVK's among them. It is off until a
+program asks for it; no preset turns it on, and one that draws below the
+window's size leaves it where it was asked for.
+
+```
+engine.set_render_scale(e, 0.5)
+engine.set_upscaler(e, engine.UPSCALER_TEMPORAL, 0.5)
+engine.upscaler_in_force(e)           // "over time", or what draws and why
+```
+
+It draws where the scene is smaller than the window and DLSS is off, in the
+temporal pass's place: it does what that pass does as well, so `set_taa` changes
+nothing while it draws. Where a device cannot read the scene's depth or motion
+vectors, or the pass cannot be made, the spatial one draws and
+`upscaler_in_force` says why; on OpenGL that is always so.
+
+Each frame:
+
+- **The scene is drawn a fraction of a texel aside**, the places of Halton's
+  sequence (2, 3) in turn, 8 s^2 of them for a frame s times the scene's size (32
+  at half, 18 at two thirds), and its textures are sampled one mip finer than
+  the window's density.
+- **This frame's light at a pixel** is the nine texels about it, each weighed by
+  exp(-3 d^2) of its true distance d in pixels of the window, the nudge taken
+  out, and what it is worth is those weights added up. The frames together are
+  so one mean of every texel that fell near the pixel, as sharp as the window's
+  size allows, where a curve through the scene's own texels stays as wide as
+  they are however many frames are added. One frame leaves gaps between its
+  texels, though, and so do few: a pixel is given that curve (Catmull-Rom's) as
+  far as its history is short of four texels on every pixel, 16 frames at half
+  the size, and what is known of it is then as much as of its neighbours. With
+  the nearest texels alone, every edge of a followed car was a comb: a pixel a
+  texel fell on had this frame's light, the next one last frame's.
+- **The history** is read where the pixel's surface was, by the motion vector of
+  the nearest surface of the nine, and the two are averaged by what each is
+  worth, up to 31 frames. The history is held to the range of the nine's
+  colours. Each read between pixels blurs it a little: of a detail four pixels
+  wide, the finest a scene of half the size holds, half a pixel off costs 0.116.
+  A history counts for no more frames than cost that much together, so a pan is
+  made of the last few frames where the picture moves by parts of a pixel, and
+  of all of them where it stands or moves by whole ones.
+- **Uncovered ground.** Beside its light the history holds the depth of what it
+  saw and how many frames are in it, in the one half float of the alpha. Where
+  that depth is nearer than this frame's surface could have been, what stood in
+  front has gone, and its frames are given up by as much of a texel as the two
+  surfaces parted. A thing that goes with the camera, as a followed car does,
+  keeps its own.
+- **Thin things.** A wire a quarter of a texel wide is drawn in one frame of
+  four. Where the history holds a surface in front of all nine texels, with
+  farther ones on both sides of it, that stands still in the world, it was
+  missed and has not gone: its light is kept and this frame averaged in, over 15
+  frames at the most.
+
+The parts are the ones the published description of FSR 2 names (AMD's
+FidelityFX SDK manual, "Super Resolution Temporal"): the sequence that grows
+with the scale, the mip bias, the nearest depth's motion vector, the depth test
+for what was uncovered, thin features kept, the history held to a box in YCoCg,
+and a sharpen after. The code is written from that description and is this
+repository's own; none of the FidelityFX source (MIT licensed) was read to write
+it. It differs in what it is made of: a Gaussian over nine texels where FSR 2
+has Lanczos over twenty-five; one pass and one history where it has several
+of each; thin features told by depth where it tells
+them by contrast; and no mask by which a program marks what has no motion
+vector.
+
+A program that asks for it below the window's size before `engine.run` is drawn
+without MSAA, as with DLSS: it is the antialiasing too, and a texel's mean of
+four samples is a picture already blurred. `AE3D_MSAA` stands over that, and one
+that turns to it while it runs keeps the samples it has, with a softer picture.
+
+So what it does **not** know: a thin line that differs from the ground in light
+and not in depth (paint on a road) is held to the nine texels, and flickers more
+than DLSS leaves it; smoke, rain and glass write no motion vectors, and are held
+by the nine's range alone. And in a pan by parts of a pixel it has few frames to
+go by: a row of straight edges between two strong lights is then drawn better by
+the spatial one, which turns its filter along them (0.065 from the full-size
+picture against 0.099, of white's root). A wheel that turns fast, and the edge of
+a shadow that goes along with a car, keep a little unevenness: a turning thing's
+history is a bend out of place, and a shadow has no motion vector of its own.
+
+It holds two window-size, scene-format targets while it draws, and a third for
+the sharpen (`rcas` above, skipped at a sharpness of 0). A program's own pass
+before the tone curve is handed the light with that state in its alpha when the
+sharpness is 0. By reading, a pixel of the window costs 9 reads of the light, 10
+of depth and motion and 6 of the history, 4 more where a thin thing is kept. On an
+RTX 4070 Ti, 2560x1440 from 1280x720 in `examples/race_track`, the passes after
+the scene take 0.18 to 0.24 ms with its sharpen, where the spatial upscaler's
+two take 0.18 to 0.20 and the bilinear picture 0.01.
+
+A quarter of the window's pixels, standing still (above) and panning at 3.6 m/s
+(below): bilinear, the spatial upscaler, the one over time, and the picture of
+many samples it is held to:
+
+![Four pictures of a grid of cubes, still and panning](images/upscale-over-time.png)
+
+A car followed as it gathers speed, from a quarter of the pixels, enlarged:
+the nearest texels alone, the curve while the history is short, and the scene
+drawn at the window's size with the temporal pass:
+
+![The back of a car and its turning wheel, three ways](images/upscale-moving-car.png)
+
+`tests/test_gpu_upscale_time` runs the pass on the CPU over pictures with known
+answers (a still disc, stripes finer than a texel, a wall that passes, ground
+uncovered, a followed block, a cut, a wire), and `tests/test_upscale_time` draws
+a scene at half the size, still, panning and cut, against the same view drawn at
+the window's own size over many frames.
 
 ### Depth of field
 
@@ -1642,27 +1782,44 @@ holds the folded frame to the same half-lit edge as four rays
 `ray_soft_taa.png`.
 
 Occlusion by ray: `engine.set_ray_occlusion(e, on)`, or `AE3D_RAY_AO=1`,
-with the rays and the occlusion (`engine.set_ssao`) both on. The scene
-shader traces four cosine-weighted rays into the hemisphere for every
-four pixels, each stopped at the occlusion's reach, on the same turned
-spiral as the sun's taps, and darkens the sky's light by the share that
-hit. The four pixels are those the device draws together, two by two and of
-one triangle: each traces one of the four rays and takes the mean of all
-(`quad_mean`, after Penner, GPU Pro 2, 2011), where four a pixel cost three
-times as much (#1931). It is the share
-of the sky the point does not see, from the scene itself, with no screen
-edge or hidden surface for a depth-based estimate to miss, and the
-screen-space pass is not drawn. The rays start a hand's breadth out,
-since a crowd figure is drawn from its near mesh and traced against its
-far one, a few centimetres apart, and a ray from the skin found the
+with the rays and the occlusion (`engine.set_ssao`) both on. It is the share
+of the sky a point does not see, from the scene itself, with no screen
+edge or hidden surface for a depth-based estimate to miss, and it darkens the
+sky's light alone. The rays go into the hemisphere by the cosine of their
+angle to the surface and stop at the occlusion's reach. They start a hand's
+breadth out, since a crowd figure is drawn from its near mesh and traced
+against its far one, a few centimetres apart, and a ray from the skin found the
 proxy. A surface's own bake (its map's or its mesh's) and the rays measure
 the same thing, so the darker of the two counts, not their product (#1908).
-A still frame shows the grain; under the temporal pass it folds
-smooth. `tests/test_ray_occlusion` stands a wall on a plane under a sun
+
+Over a depth prepass the rays are a pass of their own (`ae3d.shaders.hemisphere`,
+#2038): one ray a pixel whatever is drawn over what, made a picture as
+[a noisy signal of the screen's](#a-noisy-signal-of-the-screens-2028) is, and
+kept in the occlusion map beside what the screen finds. The screen's own pass
+is drawn too, with a radius that ends where the rays begin, so a contact nearer
+than a hand is not lost. What reads the map, and what does not:
+
+- What the prepass draws reads it: the opaque surfaces, and the cut-outs, whose
+  holes are holes in the prepass as well, so a leaf, a fence or a card of hair
+  reads what was found at the depth that is its own.
+- A surface that is blended over others is in no depth, so it traces its own
+  ray in the scene's shader as before, four pixels to a share. Particles ask
+  for none.
+- A surface the prepass leaves out reads nothing where the map's depth is not
+  its own, and has the sky it would have with no occlusion.
+
+Where there is no prepass, in a second view, and where a vendor's denoiser asks
+for each pixel's own ray, the scene's shader traces them: four for every
+four pixels, those the device draws together, two by two and of
+one triangle. Each traces one of the four and takes the mean of all
+(`quad_mean`, after Penner, GPU Pro 2, 2011), where four a pixel cost three
+times as much (#1931). The screen's pass is not drawn then, a still frame shows
+the grain, and the temporal pass folds it smooth.
+`tests/test_ray_occlusion` stands a wall on a plane under a sun
 from straight above: the ground at its foot goes darker by ray, the open
 ground and the wall's top do not, and off again the screen-space pass is
-back. In the city at 720p the opaque pass goes from 1.23 to 1.81 ms
-(best of five) and the 0.11 ms screen-space pass is skipped.
+back. What the pass of its own costs is told
+[where its picture is made](#a-noisy-signal-of-the-screens-2028).
 
 A clustered fill light marked with `light_set_shadows(lamp, false)` casts
 neither a mapped nor a traced shadow. A finite ray budget ranks lamps
@@ -1729,6 +1886,66 @@ tree before's to within what that tree differs from itself run to run
 horde still goes into every face, which #505 is about.
 
 What is left for the rays to do next: reflections by ray (#323).
+
+### A noisy signal of the screen's (#2028)
+
+A ray or two a pixel are right on the whole and grain by the pixel. What makes a
+picture of them is one module, and it knows nothing of what they found: up to
+three numbers of 0 to 1 a pixel, and in the alpha how far off the surface is.
+`ae3d.shaders.signal` has its passes, `ae3d.vksignal` its images, and
+`ae3d.vkframe`'s `settle` draws them. The occlusion by ray is the first that
+goes through it.
+
+1. **Gathered over the frames.** A pixel's history is looked for at two places:
+   where a thing that stands still in the world was a frame ago, and where the
+   motion vector of what was drawn there last frame says it came from. The
+   second is asked first where the two are more than a pixel apart, so a wheel,
+   a hand and a cockpit that goes with the eye keep theirs, and only where what
+   was drawn there was as far off as this surface: ground bared by a thing that
+   has passed did not come from where that did. A place counts if the surface
+   there was as far off as this one. How many frames a history has
+   is kept in it, 31 at the most, and a frame weighs one over that.
+2. **Held to what is so.** The five by five pixels round one, those of its
+   surface, are twenty five throws of this frame's. Where what the history says
+   of the same five by five lies outside the range they leave for their mean
+   (Wilson's interval, 19 times in 20), widened by what a history of so few
+   frames is itself unsure of, it is moved to that range, gives way to this
+   frame's mean and counts for less by how far out it was, so a shadow
+   that has gone is gone in a few frames and not in thirty.
+3. **Spread over the surface**, twice, the second time half as wide: eight
+   places on a disc on the surface round the pixel, each counted by how many
+   frames it holds and by how little it lies off the surface's plane. The disc
+   is 30 pixels of a picture 1080 high for a pixel with one frame and shrinks as
+   the root of how many it has, as the noise does. Where the signal says that
+   what it found was near, the disc is no wider than half the way to it, so a
+   contact stays sharp.
+
+What is gathered is never what was spread, so nothing grows softer from frame to
+frame. It follows the published descriptions of spatiotemporal variance-guided
+filtering (Schied et al., HPG 2017) and of recurrent blurs (Zhdanov, "ReBLUR",
+Ray Tracing Gems II, 2021). `tests/test_gpu_signal` runs it on the CPU over
+surfaces whose answer is known. Three stages of a frame's cost are its own
+(`AE3D_PERF=1`): the rays, the history and the filter.
+
+![The side of a body passing at 18 m/s: rays in the scene's shader, the settled signal, and the same body standing there](images/occlusion-moving.png)
+
+`tests/test_ray_occlusion_moving` drives a body of a car's size past at 0.3 m a
+frame, 1920x1080 with no antialiasing, and compares one frame with the mean of
+64 of it standing there, in steps of 255. On its side a pixel is off by 1.2
+where the scene's shader left 12.0. The ground within half a metre behind it is
+off by 7.2 a pixel, where it was 9.6, but all to the dark side: a soft trail that
+is not solved (#2092).
+
+| 1920x1080, RTX 4070 Ti, GPU ms | That scene | `examples/atrium` |
+|---|---|---|
+| `occlusion_rays` | 0.065 | 0.09 |
+| `signal_history` | 0.205 | 0.33 |
+| `signal_filter` | 0.220 | 0.41 |
+
+The atrium's whole scene goes from 2.12 to 3.15 ms with them.
+
+The images take 71 MB at that size, and are made only when a signal is asked
+for.
 
 ### DLSS
 
@@ -1931,6 +2148,60 @@ to show it is not in it. `AE3D_LOW_LATENCY=0` times a run without holding
 anything back, for the other half of a comparison; a profiled run prints
 `profile input_age_ms` at its end.
 
+### Frame generation
+
+Two frames that were drawn, their depth and how each pixel moved between them
+are enough to make frames that lie between, and
+`engine.set_frame_generation(e, 1)` before `engine.run`, or
+`AE3D_FRAME_GENERATION=1`, has one made and shown between each two (#1999).
+The picture moves more smoothly and nothing else changes: the world steps and
+the input is read as often as before, and a drawn frame is shown after the one
+made to go before it, so what the hand does is seen a little later. It is for
+a scene drawn often enough to be played already.
+
+```
+engine.set_frame_generation(e, 1)     // so many between two; how many it is
+engine.frame_generation_available(e)  // whether to put it in a menu
+engine.frame_generation_most(e)       // the most the machine makes, once it was on
+engine.frame_generation_refused(e)    // why there are none, in words
+engine.hold_frame_generation(e, true) // none for now: a menu, a loading screen
+engine.fps(e), engine.shown_fps(e)    // drawn, and shown: two numbers
+```
+
+It is asked for as the denoiser is, by what it does. Today it is NVIDIA's
+Frame Generation through Streamline, on Vulkan: `sl.dlss_g.dll` and
+`nvngx_dlssg.dll` beside DLSS's files and low latency's, loaded for a program
+that asks before the start and for no other. It runs with DLSS and without.
+It wants:
+
+- a presentation that does not wait for the display (`engine.set_present`,
+  mailbox or immediate): on Vulkan it takes no vertical sync. Turned to
+  vertical sync while it is on, it goes off and says so;
+- low latency, which it brings with it at level 1 at the least and gives back
+  as it was asked for when it goes;
+- the graphics card and Windows' settings to allow it, which is the runtime's
+  to say (`frame_generation_refused` tells hardware-accelerated GPU scheduling
+  off from a driver too old and a card that does not do it).
+
+The runtime reads the scene's depth, its motion vectors and its camera, the
+picture before the interface was drawn over it, and the interface alone, so a
+score stays where it is while the scene moves behind it. The interface is the
+engine's overlay (`ae3d.hud`); what a program draws into the picture itself is
+part of the scene. A cut (`engine.camera_cut`) makes no frame between the two
+places. An interface over the whole frame is seen without being told, and
+nothing is made under it.
+
+The runtime stands in the swapchain's place, so the swapchain is made again as
+it goes on and off, and off there is nothing between the frame and the display
+and no image held. Something it cannot use turns it off for good, in words,
+and the frames drawn go on. A motion blur whose shutter is a share of the
+frame is cut by as many pictures as the frame has become; one given in seconds
+is not.
+
+`engine.fps` counts what was drawn, as it always did, and `engine.shown_fps`
+the made frames too. Tell a player both or the first. A profiled run prints
+`profile drawn_fps` and `shown_fps` at its end.
+
 ### Temporal anti-aliasing
 
 `engine.set_taa(e, on)`, or `AE3D_TAA=1`. The projection is nudged a
@@ -1982,7 +2253,8 @@ frame's exposure is steered from it, the way an eye adapts:
   to 320 texels across (OpenGL: a blit and `glGenerateMipmap`; Vulkan: a
   blit chain after the composite), read back two frames late through a
   ring of buffers, so nothing waits on the frame just drawn; each texel
-  then taken through the exposure its frame was drawn at and the tone
+  then taken through the exposure its frame was drawn at, less the scene's
+  compensation (below), and the tone
   curve, for the frame's mean linear luminance as it showed and the share
   of it near white (light averages where shown values do not, so the
   halving is of the light);
@@ -2025,9 +2297,18 @@ meter; on a spot over the box at full strength the box settles at the key
 A scene lit by physical light needs an exposure as a camera does: a night
 street under its lamps is stops darker than a noon square.
 `engine.set_exposure(e, stops)` (the Rendering component's `exposure`,
-saved with the scene) draws the frame at 2 to that, and with the
-adaptation on moves the key it settles toward and its range by as much.
-The zombie street is shown 1.5 stops up.
+saved with the scene) draws the frame at 2 to that.
+
+With the adaptation on it is a camera's exposure compensation (#2079): the
+frame is drawn that many stops over what the meter settles at, whatever is
+in it. The meter reads the frame's light without it, so its key, its budget
+of white and its range of stops are of the frame it would have drawn, and
+none of them takes the setting back. A meter that sees the bias answers it:
+under a covered sky over a quarter of the view, 0.6, 1.2 and 1.8 stops asked
+for gave 0.47, 0.46 and 0.46, because the sky's white met the budget each
+time, where a grey day under a pale sky is what a photographer adds a stop
+for. The sky goes nearer white by it, and the tone curve holds what it can: a
+sky settled at 0.57 of white shows at 0.77 a stop up, and keeps its shapes.
 
 The street's chase frame, 240 frames in, drawn at 2560x1440 (a 1280x720
 window on a 2x display, M1 Pro); a frame of a simulation stepped by the
@@ -2296,13 +2577,20 @@ image tool, and cut the strip back out. On both renderers (#1118):
   grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
   `engine.free_grade` lets one go.
 
-The table is a 3D texture read trilinearly in the composite. The lookup
+The table is a 3D texture read by tetrahedra in the composite, the usual way
+to read a grade: each cell of the lattice is cut into six about its grey
+diagonal, and a colour is a mean of the four corners of its own sixth. A grey
+therefore meets only the two greys beside it. A trilinear read mixes in all
+eight corners, colours among them, and tinted the greys between a film
+table's points by up to 2 of 255 (#2047). The lookup
 happens on the colour the pixel shows: after exposure, tone mapping and sRGB
 encoding, and before the grain, FXAA, and the program's own after-tone-map
 pass. A grade authored on a screenshot therefore applies exactly as
-authored. Colour c is looked up at c·(n−1)/n + 0.5/n, so 0 and 1 land on the
-first and last texel centres, and the neutral table returns every colour
-within half an 8-bit step. The cost is one or two texture taps a pixel.
+authored. The lattice's points are the texels' centres, 0 and 1 the first and
+the last, and the neutral table returns every colour
+within half an 8-bit step. The cost is two texture taps a pixel for each
+table: two of the lines between the four corners are edges of the lattice,
+along which the texture's own filter is exact.
 `grade.lookup(table, colour)` is the same lookup on the CPU, for colouring a
 HUD to match or checking a table.
 
@@ -2325,7 +2613,8 @@ long enough to be a line (K. Garg and S. K. Nayar, "Vision and Rain", 2007).
 `model_set_streak(m, streak, rest, nearest)` draws a point-instanced model's
 points so. `streak` is one vector, the way a point goes past the camera while
 the shutter is open, in metres: its own velocity less the camera's, times the
-shutter's time. The length and the slant of every streak on the screen follow
+shutter's time (`model_set_streak_past` takes the three and gives each view its
+own, [Drift](#drift-points-that-travel-by-themselves-1961)). The length and the slant of every streak on the screen follow
 from it, each at its own place: beside a camera at speed they lie along the
 road, ahead of it they spread from the point it drives at, and one coming
 straight at the eye is a dot. The model's scale is how wide it is drawn: `x`
@@ -2345,11 +2634,15 @@ Nothing is drawn nearer the eye than `nearest` metres: a streak is gone there
 and whole at twice it. For a place that is dry inside, a car's cabin, a tent
 or a porch, `core.dry_box_set(k, centre, turn, half)` holds up to four turned
 boxes no streak is drawn in: the part of it outside is kept. Set it each
-frame for one that moves; `dry_box_clear(k)` takes it away.
+frame for one that moves; `dry_box_clear(k)` takes it away. What stands over the
+rain keeps it off by itself
+([Shelter](#shelter-no-rain-under-a-roof-and-splashes-on-it-2003-2004)): the boxes
+are for what no model says, a cabin whose windows are seen through.
 
 The weather does all of this itself, for every kind. It takes the camera's
 velocity from where the eye was a step ago (a jump of more than 20 m/s in one
-step is a cut, and gives no streak):
+step is a cut, and gives no streak), and a view's from its own camera
+(`core.eye_watched`, which a program may use for its own):
 
 ```aether
 weather.set(w, weather.RAIN, 0.8)
@@ -2405,6 +2698,97 @@ box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
 shader's own sum on the processor, for a program that asks; `model_clear_drift`
 leaves the points where the stream says. The weather's rain, a hundred thousand
 drops, went from 3.4 ms of the processor a frame to 0.002.
+
+A mirror's camera, a drone's or the other half of a split screen may look where
+the window's box does not reach. `model_set_drift_ride(m, true, ahead)` puts the
+box about each camera that draws it, its middle `ahead` metres before that
+camera's eye: the same stream, still sent once, and only the three rows of the
+box differ from one camera to the next. Two cameras near each other see the same
+drops, since the points stand in the world. What is read back is of the
+window's box. `model_set_streak_past(m, going, eye, shutter, rest, nearest)` does
+the same for the streaks: it is `model_set_streak` from the points' velocity and
+the camera's, so that a view draws its own, by the way its camera went since it
+was last drawn. The weather asks for both. A reflection probe's faces have the
+box and take the streaks as they are given. OpenGL draws every camera's from
+the box and the streak as given, which the weather sets by the window's camera.
+
+### Shelter: no rain under a roof, and splashes on it (#2003, #2004)
+
+Rain and snow stop at the first solid thing on their way: a roof, a bridge, a
+tunnel, the ground. Where the rain comes down there are splashes. The weather
+does both by itself, on every view:
+
+```aether
+weather.set(w, weather.RAIN, 1.0)
+weather.set_splashes(w, 0.5)       // half as many; 0 for none
+weather.set_sheltered(w, false)    // through the roofs again, and no splashes
+engine.set_shelter_size(e, 1024)   // a finer map; 512 as it starts, 0 for none
+```
+
+Any point-instanced model whose points fall one way may ask the same, ash or
+sparks from above:
+
+```aether
+core.model_set_sheltered(m, velocity, shutter)    // again whenever they change
+core.model_set_shelters(tree, core.SHELTERS_YES)  // this one keeps it off too
+```
+
+The scene is seen once along the way the things fall, from above, into a small
+depth map (`ae3d.shelter`), and the vertex shader reads it where it places a
+point: one past the first surface there is not drawn, and a streak ends on it.
+A drop's path is along the map's way, so it is over one texel all the way down.
+There are four tiles, each for one way and one place, of the world and not of a
+camera: a mirror beside the eye reads the eye's, a drone far off has one of its
+own, and so has snow that falls beside rain. Past four, the tile asked for
+longest ago is placed again, and what one camera asks for a fifth way of falls
+as before.
+
+A tile is placed again when the eye is 10 m from the middle it was placed for,
+and then ahead of the eye by 8, so an eye that goes straight has a new one every
+18 m; and when the way has turned by a degree. It has two layers, as a lamp's
+faces have. What stands still is drawn into the one when the tile is placed, and
+when something in it has changed, at most every eighth frame. The one that is
+read is a copy with what moves drawn over it. So in a frame where nothing moves
+nothing is drawn, a tile that is placed is drawn whole (#2010), and with nothing
+asking there is no map, no gathering and no pass. The passes and the pipelines
+are the lamps' own; the way it is drawn does not depend on the shadows, on or
+off, by map or by ray.
+
+| What | Kept off by it |
+|---|---|
+| Opaque or glass, one piece (a building, a car, the ground) | yes |
+| The same with no shadow (`model_set_casts_shadow`) | by the faces it turns to the sky, so a dome round the scene is no roof |
+| A tree or grass in the wind, a figure, a crowd, points | no; `SHELTERS_YES` for a tree or a figure |
+| Seen through (`BLEND_ALPHA`), water too | no; `SHELTERS_YES`, or the splashes are on its bed (#2011) |
+| Anything a program says `SHELTERS_NO` of | no |
+
+A texel is the edge's error: under the weather's rain, 150 m across, 0.3 m at
+512. Snow in a wind is asked for along 45 degrees at the flattest, as it is
+carried in under an eave; dust goes round everything and asks nothing. The dry
+boxes keep on as they did.
+
+**Splashes.** `core.model_set_splashes(m, life)` draws the points of a drift that
+asks for shelter where what falls comes down: each is a place on the surface the
+map holds for `life` seconds, then another, so all of them are seen and none is
+under a roof. It is worked out from the numbers the drift is sent by, and nothing
+else is sent. On a slope they stand on the slope: the place is taken between the
+four texels round it. The weather's are five a second on a square metre for each
+millimetre an hour, 12,800 at once in hard rain, and one lasts a tenth of a
+second; they are out to some 25 m before the eye and thin out towards that, and
+past it the ground is still (#2012). They have the drops' seed, clock, rate and
+way. One is not where one drop that was seen came down: the drops drawn stand for thousands each and are spread through
+90 m, and a splash for each would be two or three a second on a square metre. Of
+the drops that fall about one in thirteen has one (J. S. Marshall and W. Palmer,
+"The distribution of raindrops with size", 1948). None is drawn less than two
+pixels and a half of 1080 lines wide, and there are as many fewer. There are
+none of snow or dust, and the wet ground is not changed by where they fall.
+
+`engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
+layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
+holds the tiles to their numbers, `tests/test_shelter_drawn.ae` the drop under a
+roof, a moving one, a view's and the still frame, `tests/test_splashes.ae` where
+the splashes stand. OpenGL has no map: what falls falls through, and there are no
+splashes.
 
 ### Text in the world
 
@@ -2861,6 +3245,32 @@ opacity. The draw tells the lit shader which it has (`instance_colour` 2).
 reading 211, all about 35 with no opacity set; given 0.2 to 1.0 they read
 200, 185, 161, 119 and 36, the last as dark as before.
 
+Or an opacity at each end (#2087): `core.model_set_instance_alpha_ends(m, i,
+first, last)`, `first` where the instance's picture has V 0 and `last` where
+it has V 1, evenly between. Pieces laid end to end, each beginning with the
+opacity the one before it ended with, show no joint. It is sent in the same
+float, so the record does not grow and nothing else is bound; one stream may
+hold copies of both kinds.
+
+`ae3d.groundmarks` is made of it: what a thing pressed on the ground leaves
+as it goes, a sliding tyre's rubber, a dragged crate's scrape, a sledge's
+runners.
+
+```aether,fragment
+m = groundmarks.marks_new(e, 4096, "")        // at most 4096 pieces, the oldest laid over
+left = groundmarks.line(m, 0.24)              // a line 24 cm across
+groundmarks.press(left, at, normal, dark)     // each step it touches, 0 to 1
+groundmarks.lift(left)                        // it goes out to nothing
+```
+
+![Two tyres' marks through the same slides: on the left a quad a step, each one opacity, cut square at its ends; on the right the same in ae3d.groundmarks, coming in and going out](images/ground-marks.jpg)
+
+Its points lie every 0.3 m of the way, not one a step, so the same slide
+leaves the same mark at any frame rate, and a mark comes in from nothing and
+goes out to nothing. The pieces are flat and straight; where a line bends,
+two of them meet at an angle, 4 mm open at the outer edge of a 24 cm line on
+a bend of 9 m radius.
+
 The engine's fire (#738). `set_fire(em, kelvin)` makes each particle a
 flame simulated by `ae3d.flames`: a small 2D fluid (Stam's stable fluids,
 with vorticity confinement, Fedkiw et al.) run once at load, a puff of hot
@@ -3020,7 +3430,9 @@ not read them.
 A surface seen in a ray reflection reflects the sun and the lamps by the same
 specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
 looked at is black in a mirror. Its specular is read there as grey, the mean of
-its three colours, and its two pictures are not read. The scene
+its three colours, and its two pictures are not read. Its base colour and its
+emissive light are taken there by their maps' means, one colour for the whole
+surface (#2043). The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
 
@@ -3529,6 +3941,21 @@ mirrors a low, even brightness. Above, the same frame with a sky brightest at
 its horizon:
 
 ![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
+
+And materials as they were (left) and as they are lit by the rules above: paint
+and lacquer, skin, snow, polished and brushed steel, cloth and rubber, on dry
+and wet ground, with the sun behind, low against the camera, and by one lamp at
+night. A highlight keeps its whole peak, a metal mirrors in its own colour, and
+the side away from a lamp is dark:
+
+![Eight materials under the sun, against it and by a lamp, before and after](images/materials-one-rule.jpg)
+
+The same rule in `examples/nocturne` (above) and `examples/atrium` (below),
+before on the left and after on the right. Bronze and gold are as deep as their
+own colour, and a lamp's mirror image on a polished floor is as bright as the
+lamp makes it:
+
+![Two halls lit by lamps, before and after](images/lamps-one-rule.jpg)
 
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
@@ -4541,6 +4968,15 @@ cost to what it shows:
   `tests/test_views_together` holds the pictures to those of
   `engine.view_render` to the bit, and counts the structures: three a frame
   for a window and two views on their own, one together.
+- **What the frame shows can be asked** (#2071). `engine.shows(e, at,
+  radius)`, in the pose phase, says whether a ball may be in any picture of
+  the frame being made: in the window's camera's view or a view's drawn with
+  the frame, by its shadow in either, or near a camera while reflections are
+  traced. It is for work that is only worth doing for what is shown, as a
+  figure's pose ([performance.md](motion/performance.md#not-posed-while-nothing-shows-it)).
+  It says yes where it cannot tell. A view drawn in an update by
+  `engine.view_render` is not known beforehand: `engine.on_view(e, run,
+  state)` is told of it, with its camera, before it is drawn.
 - **Its rays carry no probe records** (#1653). Only the window's frame
   traces the probes, so a frame of a view on its own builds its ray
   structure without them (`vkrays.set_frame_probes`); one that shares the
@@ -4774,19 +5210,36 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
 - **The atlas.** The faces share one 4096-texel depth atlas, eight by eight:
   ten lamps a frame.
 - **The budget.** The key light when it is a lamp, always; then the lamps
-  whose light reaches into the view, nearest the camera first, within 50 m
-  of it (or the shadow distance, where that is further). A lamp keeps its
-  slot while it stays chosen. A lamp past the budget is not shadowed at
-  all -- never shadowed by another light -- and the last fifth of the range
-  fades a lamp's shadow out, so one leaving the budget does not pop. Where
-  the device traces, a lamp whose light lies wholly inside the rays' reach
-  is left to the rays.
+  whose light reaches into the view, those that give the camera the most
+  light first, within 50 m of it (or the shadow distance, where that is
+  further). Of lamps alike that is the nearest, in a hall whose every lamp
+  reaches the camera too, where the first added had the maps (#2095). A lamp
+  keeps its slot while it stays chosen. A lamp past the budget is not
+  shadowed at all -- never shadowed by another light. Where the device
+  traces, a lamp whose light lies wholly inside the rays' reach is left to
+  the rays.
+- **No shadow goes out in a frame.** The last fifth of the range fades a
+  lamp's shadow out, and a lamp whose slot goes to another keeps it over
+  eight frames, 0.13 s at 60 a second, while its shadow fades; the other's
+  fades in over as many (`ae3d.lampbudget`). It takes 1.108 times the light
+  to have another's slot, a twentieth nearer for two lamps alike, so an eye
+  swaying between them does not pass it back and forth. A lamp put out, or
+  out of view, gives its slot up at once. A new lamp has a free slot whole at
+  once, and one that finds every slot taken is lit without a shadow while
+  another's fades. `engine.camera_cut` starts afresh. The rays under
+  `engine.set_ray_lamp_limit` go by the same rules, and where a lamp has some
+  of a ray and a map both, its shadow is of both.
+- **Judged by the picture.** A lamp's shadow is asked for, of the map or by a
+  ray, where the light it gives shows: over 0.002 once exposed, 1.6 of the
+  screen's 255 over black (`lightgrid.least_light`, `eye.least_light` in the
+  shaders). It was 0.002 of the scene's own light, 100 cd/m2, and a room lit
+  to 300 lx had no shadow from any lamp (#2098).
 - **Which lamps cast.** A light that should never cast -- a window's glow, a
   fill -- says so: `core.light_set_shadows(l, false)`, kept in the scene
   file as `"shadows": false`. It is lit as before and gives its slot to the
-  next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the nearest
-  `n` (at most ten), for a scene of many small lamps whose faces cost more
-  than their shadows give.
+  next lamp. `engine.set_lamp_shadow_limit(e, n)` keeps the brightest `n` at
+  the eye (at most ten), for a scene of many small lamps whose faces cost
+  more than their shadows give.
 - **Spotlights.** A narrow headlight pointing along one cube axis needs
   one face. Both renderers test the outer cone against the face planes
   and keep every face the beam can touch, including shared edges and
@@ -4815,7 +5268,9 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   static faces. If its world transform changes on consecutive shadow
   passes, the renderer removes its old shadow from the static atlas and
   draws it in the moving layer. When the transform settles, the model
-  rejoins the static layer. Copies of one mesh can batch separately in
+  rejoins the static layer. A change of its shape where it stands counts
+  as a change of its transform does (#2023): a mesh or a shadow mesh whose
+  vertices are written, a morph weight set to another value. Copies of one mesh can batch separately in
   each layer, so a passing car can share geometry with parked cars. The atlas the shader reads is that
   layer copied up a tile at a time, with what moves on its own -- a skinned
   figure, a crowd, an instance stream whose instances changed this frame --

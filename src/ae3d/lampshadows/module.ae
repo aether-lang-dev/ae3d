@@ -17,13 +17,15 @@
 // in it:
 //
 //   - the key light, when it is a lamp, always;
-//   - then the lamps whose light can reach what the camera sees, the
-//     nearest first, as long as they stand within the range asked for.
+//   - then the lamps whose light can reach what the camera sees and that
+//     stand within the range asked for, those that give the eye the most
+//     light first: of lamps alike, the nearest (#2095).
 //
 // A lamp past them is not shadowed at all -- never shadowed by another
-// light -- and the last fifth of the range fades a lamp's shadow out, so
-// one leaving the budget does not pop. A lamp keeps its slot from frame to
-// frame while it stays chosen.
+// light. The last fifth of the range fades a lamp's shadow out, and one that
+// gives its slot to another fades before it does (ae3d.lampbudget), so none
+// goes out in one frame. A lamp keeps its slot from frame to frame while it
+// stays chosen.
 //
 // A street's casters mostly stand still, and a face is drawn in two
 // layers so that what stands still is drawn once. The static casters --
@@ -48,11 +50,13 @@
 
 import std.list
 import ae3d.core
+import ae3d.lampbudget
+import ae3d.lampbudget (LampBudget)
 import ae3d.lightgrid
 import ae3d.rendering
 
 exports (
-    LampShadowStats, stats, LampShadows, lamps_new, lamps_free, choose, slot_count, lamp_of, slot_of,
+    LampShadowStats, stats, LampShadows, lamps_new, lamps_free, cut, choose, slot_count, lamp_of, slot_of,
     strength_of, far_of, face_matrix, face_tile, casts_onto, face_signature,
     begin_faces, lit_faces, track_motion, include_caster, face_mask,
     static_stale, static_drawn, statics_drawn, moving_was, set_moving, write_slots,
@@ -76,7 +80,7 @@ const NEAR = 0.6
 
 // How many lamps a frame are given maps, at most SLOTS: each is six faces
 // drawn, so a scene of many small lamps can buy its frames back here and
-// keep the nearest few shadowed (engine.set_lamp_shadow_limit).
+// keep the brightest few at the eye shadowed (engine.set_lamp_shadow_limit).
 var g_limit = SLOTS
 
 set_limit(n: int) {
@@ -132,9 +136,7 @@ struct LampShadows {
     copied_now: int
     moving_now: int
     drawn_now: int               // static layers drawn this frame
-    // Scratch for the choice: candidates and their distances.
-    candidates: ptr
-    distances: ptr               // float[SLOTS]
+    budget: *LampBudget          // which lamps have the slots the key light leaves
 }
 
 lamps_new() -> *LampShadows {
@@ -153,8 +155,7 @@ lamps_new() -> *LampShadows {
     s.signatures = calloc(SLOTS * FACES, 8)
     s.drawn = calloc(SLOTS * FACES, 4)
     s.moving = calloc(SLOTS * FACES, 4)
-    s.candidates = list.new()
-    s.distances = calloc(SLOTS, 8)
+    s.budget = lampbudget.budget_new()
     return s
 }
 
@@ -169,9 +170,14 @@ lamps_free(s: *LampShadows) {
     free(s.signatures)
     free(s.drawn)
     free(s.moving)
-    list.free(s.candidates)
-    free(s.distances)
+    lampbudget.budget_free(s.budget)
     free(s as ptr)
+}
+
+// The next frame is seen from somewhere else (the renderer's camera cut): its
+// lamps are chosen afresh, none fading out of what is no more shown.
+cut(s: *LampShadows) {
+    if s != null { lampbudget.forget(s.budget) }
 }
 
 slot_count(s: *LampShadows) -> int { return s.count }
@@ -251,17 +257,19 @@ casts(l: *Light) -> bool {
 }
 
 // This frame's lamps: of `lights`, the key light when it is a lamp, then
-// the lamps whose light reaches into the camera's view, nearest the camera
-// first, while they stand within `range` metres of it (their sphere's
-// nearest point). A lamp whose light lies wholly within `inner` metres of
-// the camera is left out, the key light too: there the rays shade every
-// pixel (a device that traces, out to its ray reach), and a map would be
-// drawn for none. A lamp still chosen keeps last frame's slot.
+// the lamps whose light reaches into the camera's view, those that give the
+// camera the most light first, while they stand within `range` metres of it
+// (their sphere's nearest point). A lamp whose light lies wholly within
+// `inner` metres of the camera is left out, the key light too: there the
+// rays shade every pixel (a device that traces, out to its ray reach), and a
+// map would be drawn for none. A lamp still chosen keeps last frame's slot,
+// and one that is no more keeps it until its shadow has faded.
 choose(s: *LampShadows, lights: ptr, key: *Light, cam: *Camera, range: float, inner: float) {
     s.drawn_now = 0
     s.copied_now = 0
     s.moving_now = 0
-    list.clear(s.candidates)
+    b = s.budget
+    lampbudget.open(b)
     frustum = core.camera_frustum(cam)
     unbounded = cam.far * 2.0
     if lights != null && g_limit > 0 {
@@ -275,7 +283,7 @@ choose(s: *LampShadows, lights: ptr, key: *Light, cam: *Camera, range: float, in
                 if gap < 0.0 { gap = 0.0 }
                 seen = core.frustum_intersects_sphere(&frustum, l.position, reach)
                 traced = inner > 0.0 && apart + reach <= inner
-                if !traced && seen && gap < range { consider(s, l, gap) }
+                if !traced && seen && gap < range { lampbudget.offer(b, l, lampbudget.given(l, cam.position)) }
             }
             i = i + 1
         }
@@ -286,30 +294,42 @@ choose(s: *LampShadows, lights: ptr, key: *Light, cam: *Camera, range: float, in
     if key_casts && inner > 0.0 {
         key_traced = core.v3_len(core.v3_sub(key.position, cam.position)) + lightgrid.reach(key, unbounded) <= inner
     }
-    if key_casts && !key_traced {
-        consider(s, key, -1.0)
-    }
-    n = list.size(s.candidates)
+    with_key = key_casts && !key_traced && g_limit > 0
+    most = g_limit
+    if with_key { most = most - 1 }
+    lampbudget.settle(b, most)
 
     // Slots whose lamp is no longer among the chosen are freed; the rest
     // keep theirs, and the newly chosen take the free ones.
+    n = lampbudget.offered(b)
+    shares = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     slot = 0
     while slot < SLOTS {
         held = list.get_raw(s.chosen, slot)
-        if held != null && !among(s.candidates, n, held) {
-            list.set(s.chosen, slot, null)
-        }
+        shares[slot] = 0.0 - 1.0
+        if held != null && with_key && held == key as ptr { shares[slot] = 1.0 }
         slot = slot + 1
     }
     i = 0
     while i < n {
-        l = list.get_raw(s.candidates, i) as *Light
-        if slot_of(s, l) < 0 {
-            free_slot = 0
-            while free_slot < SLOTS && list.get_raw(s.chosen, free_slot) != null { free_slot = free_slot + 1 }
-            list.set(s.chosen, free_slot, l as ptr)
-            forget(s, free_slot)
+        share = lampbudget.share_at(b, i)
+        if share >= 0.0 {
+            slot = slot_of(s, lampbudget.lamp_at(b, i))
+            if slot >= 0 { shares[slot] = share }
         }
+        i = i + 1
+    }
+    slot = 0
+    while slot < SLOTS {
+        if shares[slot] < 0.0 { list.set(s.chosen, slot, null) }
+        slot = slot + 1
+    }
+    if with_key && slot_of(s, key) < 0 { shares[take_slot(s, key)] = 1.0 }
+    i = 0
+    while i < n {
+        share = lampbudget.share_at(b, i)
+        l = lampbudget.lamp_at(b, i)
+        if share >= 0.0 && slot_of(s, l) < 0 { shares[take_slot(s, l)] = share }
         i = i + 1
     }
 
@@ -319,41 +339,20 @@ choose(s: *LampShadows, lights: ptr, key: *Light, cam: *Camera, range: float, in
         l = list.get_raw(s.chosen, slot) as *Light
         if l != null {
             s.count = s.count + 1
-            place(s, slot, l, unbounded, key, cam, range)
+            place(s, slot, l, unbounded, key, cam, range, shares[slot])
         }
         slot = slot + 1
     }
 }
 
-among(candidates: ptr, n: int, l: ptr) -> bool {
-    i = 0
-    while i < n {
-        if list.get_raw(candidates, i) == l { return true }
-        i = i + 1
-    }
-    return false
-}
-
-// Keep just the nearest lamps. Insert after equal distances so ties
-// follow registration order, including at the last available slot.
-consider(s: *LampShadows, lamp: *Light, gap: float) {
-    if g_limit == 0 { return }
-    d = (s.distances as float[])[0..SLOTS]
-    n = list.size(s.candidates)
-    at = n
-    if n == g_limit {
-        at = n - 1
-        if gap >= d[at] { return }
-    } else {
-        list.add_raw(s.candidates, lamp as ptr)
-    }
-    while at > 0 && d[at - 1] > gap {
-        d[at] = d[at - 1]
-        list.set(s.candidates, at, list.get_raw(s.candidates, at - 1))
-        at = at - 1
-    }
-    d[at] = gap
-    list.set(s.candidates, at, lamp as ptr)
+// The first free slot, `l`'s from now on: the budget gives no more places
+// than there are.
+take_slot(s: *LampShadows, l: *Light) -> int {
+    slot = 0
+    while list.get_raw(s.chosen, slot) != null { slot = slot + 1 }
+    list.set(s.chosen, slot, l as ptr)
+    forget(s, slot)
+    return slot
 }
 
 // A slot given to another lamp: none of its faces holds anything yet.
@@ -370,8 +369,9 @@ forget(s: *LampShadows, slot: int) {
 
 // A slot's lamp this frame: where it stands, how far its maps reach, how
 // much of its shadow shows, and its faces' matrices. A lamp that moved or
-// changed its reach has faces to draw again.
-place(s: *LampShadows, slot: int, l: *Light, unbounded: float, key: *Light, cam: *Camera, range: float) {
+// changed its reach has faces to draw again. `share`: how much of the slot it
+// has, under 1 where it is passing to another lamp or came from one.
+place(s: *LampShadows, slot: int, l: *Light, unbounded: float, key: *Light, cam: *Camera, range: float, share: float) {
     reach = lightgrid.reach(l, unbounded)
     if reach < NEAR * 2.0 { reach = NEAR * 2.0 }
     at = (s.positions as float[])[0..SLOTS * 3]
@@ -395,7 +395,7 @@ place(s: *LampShadows, slot: int, l: *Light, unbounded: float, key: *Light, cam:
         if gap > start { strength = 1.0 - (gap - start) / (range * FADE) }
         if strength < 0.0 { strength = 0.0 }
     }
-    (s.strengths as float[])[0..SLOTS][slot] = strength
+    (s.strengths as float[])[0..SLOTS][slot] = strength * share
 
     projection = core.mat4_perspective(PI * 0.5, 1.0, NEAR, reach)
     matrices = (s.matrices as Mat4[])[0..SLOTS * FACES]
@@ -477,14 +477,18 @@ begin_faces(s: *LampShadows) {
 // costs one static refresh. A second change within two draws puts the
 // caster over the cached scenery. For alternating motion (e.g. a 30 Hz
 // body at 60 Hz), keep it there through its repeated draw. Continuous
-// motion still rejoins the cache on its first stopped draw.
+// motion still rejoins the cache on its first stopped draw. A shape that
+// changes where it stands -- a cloth's, a dented door's, a face's -- is
+// motion here like any other (core.model_cast_stamp, #2023): it changed no
+// stamp, and the lamp went on throwing the shape it first drew.
 track_motion(m: *Model, animated: bool) {
-    changed = m.lamp_stamp != 0 - 1 && m.lamp_stamp != m.world_stamp
+    stamp = core.model_cast_stamp(m)
+    changed = m.lamp_stamp != 0 - 1 && m.lamp_stamp != stamp
     repeat = !changed && m.lamp_dynamic && m.lamp_changed && !m.lamp_changed_before
     m.lamp_dynamic = animated || repeat || (changed && (m.lamp_changed || m.lamp_changed_before))
     m.lamp_changed_before = m.lamp_changed
     m.lamp_changed = changed
-    m.lamp_stamp = m.world_stamp
+    m.lamp_stamp = stamp
 }
 
 // Fold in draw order so each signature matches a separate face walk.
@@ -499,7 +503,7 @@ include_caster(s: *LampShadows, mask: int, m: *Model, moving: bool, stream: bool
         if (mask & (1 << f)) != 0 {
             // Drawn from another mesh where it stands (#1767), its shadow is
             // another too.
-            sig = face_signature(pending[f], m.id as long, m.world_stamp as long)
+            sig = face_signature(pending[f], m.id as long, core.model_cast_stamp(m) as long)
             sig = face_signature(sig, m.id as long, m.uploaded_stamp as long)
             if stream { sig = face_signature(sig, m.id as long, m.instances_changed as long) }
             pending[f] = sig

@@ -93,6 +93,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct Draw {
     mat4 model;
@@ -114,6 +115,8 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
+    int shelter;
+    float shelter_fall;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;

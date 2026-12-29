@@ -1,0 +1,202 @@
+// Occlusion by ray round a body that goes by (#1919, #2038): one ray a pixel,
+// gathered over the frames and spread over the surface (ae3d.shaders.signal),
+// against the picture of the same body standing there with 64 frames of rays in
+// it. A body of a car's size, held a hand over the ground, passes at 0.3 m a
+// frame, 18 m/s at 60 frames a second, in a frame of 1920x1080 under the sky's
+// light alone.
+//
+//   - its side, whose lower half has up to half its sky hidden, is no grain:
+//     a pixel is within 2 steps of 255 of the standing one's;
+//   - that is a quarter of the grain the scene's shader leaves, which traces
+//     where there is no prepass;
+//   - and the ground just behind it, where it stood a frame ago, is nearer the
+//     standing picture than from there too.
+//
+// It says what the rays, their history and their filter cost. Skips where there
+// is no Vulkan or no ray query, as test_ray_occlusion does.
+
+import std.mem
+import ae3d.core
+import ae3d.vulkan
+import ae3d.loader
+import ae3d.png
+import ae3d.rendering
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 1920
+const HEIGHT = 1080
+// How many frames the standing picture is the mean of, after as many as a
+// history holds; and how many steps the body goes before its picture is taken.
+const MEAN_OF = 64
+const FIRST = 32
+const PASSES = 40
+const STEP = 0.3
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+// A part of the frame: its pixels from (x, y), and the sum of the standing
+// frames' levels, a third of the three colours' sum.
+struct Part {
+    x: int
+    y: int
+    w: int
+    h: int
+    sums: float[]
+}
+
+level(pixels: ptr, x: int, y: int) -> float {
+    at = (y * WIDTH + x) * 4
+    return (mem.get_byte(pixels, at) + mem.get_byte(pixels, at + 1) + mem.get_byte(pixels, at + 2)) / 3.0
+}
+
+add_to(p: *Part, pixels: ptr) {
+    i = 0
+    while i < p.w * p.h {
+        p.sums[i] = p.sums[i] + level(pixels, p.x + i % p.w, p.y + i / p.w)
+        i = i + 1
+    }
+}
+
+// How far a frame's part is from the standing mean: a pixel, whichever way,
+// and all of it together, darker below nothing.
+off_mean(p: *Part, pixels: ptr) -> (float, float) {
+    each = 0.0
+    whole = 0.0
+    i = 0
+    while i < p.w * p.h {
+        d = level(pixels, p.x + i % p.w, p.y + i / p.w) - p.sums[i] / MEAN_OF
+        whole = whole + d
+        if d < 0.0 { d = 0.0 - d }
+        each = each + d
+        i = i + 1
+    }
+    return each / (p.w * p.h), whole / (p.w * p.h)
+}
+
+// The body come from PASSES steps off to where it stood, its picture there.
+come_by(backend: *Backend, cam: *Camera, light: *Light, body: *Model) -> ptr {
+    k = 0
+    while k <= PASSES {
+        core.model_set_position(body, 0.0, 0.7, STEP * (k - PASSES))
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    return core.backend_frame_pixels(backend)
+}
+
+keep(pixels: ptr, name: string) {
+    if core.env_int("AE3D_KEEP", 0) == 1 { _k = png.write("build/scratch/${name}.png", pixels, WIDTH, HEIGHT) }
+}
+
+main() {
+    if !vulkan.available() {
+        println("ray_occlusion_moving: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    // One sample a pixel: it is the rays that are looked at, not edges.
+    vulkan.set_samples(1)
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("ray_occlusion_moving: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    if !vulkan.renderer_ray_query(renderer) {
+        println("ray_occlusion_moving: SKIP the device does not trace rays (no VK_KHR_ray_query)")
+        core.backend_cleanup(&backend)
+        vulkan.renderer_free(renderer)
+        return
+    }
+    config = rendering.default_config()
+    ground = loader.plane(24, 16.0)
+    core.model_set_position(ground, 0.0 - 192.0, 0.0, 0.0 - 192.0)
+    core.model_matte(ground, 0.85, 0.85, 0.85)
+    rendering.apply(ground, config)
+    core.backend_add_model(&backend, ground)
+    body = loader.cube(1.0)
+    core.model_set_scale(body, 1.7, 1.2, 4.4)
+    core.model_set_position(body, 0.0, 0.7, 0.0)
+    core.model_matte(body, 0.85, 0.85, 0.85)
+    rendering.apply(body, config)
+    core.backend_add_model(&backend, body)
+    // The sky's light and not the probes', which take a second to know that a
+    // body has come.
+    core.backend_set_clear_color(&backend, 0.6, 0.6, 0.6)
+    vulkan.renderer_set_gi(renderer, core.GI_SKY)
+    core.backend_set_shadows(&backend, false)
+    light = core.light_sun(core.vec3(0.0, 1.0, 0.0))
+    light.intensity = 0.0
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(6.0, 1.2, 0.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.6, 0.0))
+    core.camera_set_fov(cam, 50.0)
+    vulkan.renderer_set_ssao(renderer, true, 3.0, 1.0)
+    vulkan.renderer_set_ray_shadows(renderer, true)
+    vulkan.renderer_set_ray_occlusion(renderer, true)
+    vulkan.renderer_set_prepass(renderer, true)
+
+    // A metre at the body's side, 5.15 m off, is 225 pixels: its side is 270
+    // high about the middle and its back edge 495 right of it, with the ground
+    // beside that edge from 117 to 225 under the middle.
+    cx = WIDTH / 2
+    cy = HEIGHT / 2
+    side = Part { x: cx - 270, y: cy - 110, w: 540, h: 220, sums: calloc(540 * 220, 8) as float[] }
+    behind = Part { x: cx + 505, y: cy + 117, w: 105, h: 108, sums: calloc(105 * 108, 8) as float[] }
+    k = 0
+    while k < FIRST + MEAN_OF {
+        core.backend_render(&backend, cam, light)
+        if k >= FIRST {
+            still = core.backend_frame_pixels(&backend)
+            add_to(&side, still)
+            add_to(&behind, still)
+            if k == FIRST + MEAN_OF - 1 { keep(still, "passing_still") }
+        }
+        k = k + 1
+    }
+    by = come_by(&backend, cam, light, body)
+    keep(by, "passing")
+    side_each, side_whole = off_mean(&side, by)
+    behind_each, behind_whole = off_mean(&behind, by)
+    println("  ms of the device: rays ${vulkan.renderer_stage_ms(renderer, 20)}, history ${vulkan.renderer_stage_ms(renderer, 21)}, filter ${vulkan.renderer_stage_ms(renderer, 22)}")
+    check("the side of a body going by is as it is standing (${side_each} of 255 a pixel, ${side_whole} on the whole)", side_each < 2.0)
+    // Where there is no prepass the scene's shader traces them, four pixels to
+    // a share and no history: what the passes are for.
+    vulkan.renderer_set_prepass(renderer, false)
+    by = come_by(&backend, cam, light, body)
+    keep(by, "passing_shared")
+    shared_each, shared_whole = off_mean(&side, by)
+    ground_each, ground_whole = off_mean(&behind, by)
+    println("  traced in the scene's shader: ${shared_each} a pixel of the side (${shared_whole}), ${ground_each} of the ground behind (${ground_whole})")
+    check("and has a quarter of the grain the rays have in the scene's shader (${side_each} against ${shared_each})", side_each * 4.0 < shared_each)
+    // Its history follows the ground's light by degrees and leaves it a little
+    // dark behind the body (#2092), 7 of 255: still nearer than the grain was.
+    check("and the ground just behind it is nearer the standing one's too (${behind_each} against ${ground_each}; ${behind_whole} on the whole)",
+          behind_each < ground_each)
+
+    free(side.sums as ptr)
+    free(behind.sums as ptr)
+    core.backend_cleanup(&backend)
+    vulkan.renderer_free(renderer)
+    core.model_free(ground)
+    core.model_free(body)
+    core.camera_free(cam)
+    if failures == 0 {
+        println("ray_occlusion_moving: all checks passed")
+    } else {
+        println("ray_occlusion_moving: ${failures} failure(s)")
+        exit(1)
+    }
+}

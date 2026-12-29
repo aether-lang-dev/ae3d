@@ -56,6 +56,7 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
+    float least_light;
 };
 struct DrawMaterial {
     vec3 diffuse;
@@ -204,6 +205,8 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
+    int shelter;
+    float shelter_fall;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -1706,23 +1709,23 @@ vec3 ae3d_shaders_lit_glitter(vec3 n, vec3 v, WorldLight l_in) {
     return l_in.colour * ae3d_shaders_lit_kelvin_to_rgb(l_in.temperature) * l_in.intensity * flash * lit * material.glitter_strength;
 }
 
-vec2 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
-    vec3 found = texture(occlusion_map, uv).xyz;
-    return abs(found.y - w) > 0.05 * w ? vec2(0.0) : found.xz;
+vec4 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
+    vec4 found = texture(occlusion_map, uv);
+    return abs(found.y - w) > 0.05 * w ? vec4(0.0) : vec4(vec3(found.x, found.z, found.w), 1.0);
 }
 
-float ae3d_shaders_lit_screen_occlusion() {
-    vec4 clip_prev = eye.history == 2 ? ClipNow : ClipPrev;
+vec2 ae3d_shaders_lit_screen_occlusion() {
+    vec4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
     if (eye.history == 0 || clip_prev.w <= 0.0) {
-        return 1.0;
+        return vec2(1.0);
     }
     vec2 uv = clip_prev.xy / clip_prev.w * 0.5 + vec2(0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return 1.0;
+        return vec2(1.0);
     }
     vec2 half_ = vec2(0.5) / vec2(textureSize(occlusion_map, 0));
-    vec2 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
-    return sum.y > 0.0 ? sum.x / sum.y : 1.0;
+    vec4 sum = ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(-half_.x, half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv + vec2(half_.x, -half_.y), clip_prev.w) + ae3d_shaders_lit_occlusion_read(uv - vec2(half_.x, half_.y), clip_prev.w);
+    return sum.y > 0.0 ? vec2(sum.x / sum.y, sum.z / sum.w) : vec2(1.0);
 }
 
 vec3 ae3d_shaders_lit_sky_irradiance(vec3 n) {
@@ -1954,7 +1957,7 @@ void main() {
                     continue;
                 }
                 vec3 mist_lamp = ae3d_shaders_lit_scattered_light(mist_cl.light) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far));
-                if (shading.shadows != 0 && mist_cl.slot >= 0 && grid.lamp_base >= 0 && dot(mist_lamp, vec3(0.333)) > 0.002) {
+                if (shading.shadows != 0 && mist_cl.slot >= 0 && grid.lamp_base >= 0 && dot(mist_lamp, vec3(0.333)) > eye.least_light) {
                     mist_lamp = mist_lamp * ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos);
                 }
                 mist_lo = mist_lo + mist_lamp;
@@ -2029,7 +2032,7 @@ void main() {
                     continue;
                 }
                 vec3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
-                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > 0.002) {
+                if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, vec3(0.333)) > eye.least_light) {
                     blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, vec3(0.0, 1.0, 0.0), FragPos);
                 }
                 blade_lo = blade_lo + blade_lamp;
@@ -2422,13 +2425,14 @@ void main() {
             DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, by_lights, metal, again_by_lights, coat, coat_by_lights, coat_n, lobe, grain.along);
             vec3 lit = (ldl.lit + ldl.through) * fade_out;
             float shade = 1.0;
-            if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > 0.002) {
+            if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, vec3(0.333)) > eye.least_light) {
                 shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), FragPos);
             }
             lo = lo + lit * shade;
         }
     }
-    float shut = baked * ae3d_shaders_lit_screen_occlusion();
+    vec2 by_screen = ae3d_shaders_lit_screen_occlusion();
+    float shut = baked * by_screen.x;
     SkyLit under = ae3d_shaders_lit_sky_lit(norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv, again);
     vec3 around_lit = ae3d_shaders_lit_coat_sky(vec4(0.0), under.light, view_dir, coat_n, coat, coat_rough) * shut;
     vec3 colour0 = around_lit + lo;

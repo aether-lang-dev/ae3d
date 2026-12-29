@@ -180,7 +180,8 @@ struct Eye {
     int ray_frame;
     int film;
     int wide_lights;
-    char ae_pad1[8];
+    float least_light;
+    char ae_pad1[4];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -198,6 +199,7 @@ static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140"
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
+static_assert(__builtin_offsetof(Eye, least_light) == 280, "Eye.least_light: std140");
 
 struct Draw {
     float4x4 model;
@@ -219,7 +221,9 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
-    char ae_pad0[4];
+    int shelter;
+    float shelter_fall;
+    char ae_pad0[12];
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -232,7 +236,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 448, "Draw: std140");
+static_assert(sizeof(Draw) == 464, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -252,17 +256,19 @@ static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
 static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
-static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
-static_assert(__builtin_offsetof(Draw, drift_low) == 288, "Draw.drift_low: std140");
-static_assert(__builtin_offsetof(Draw, drift_size) == 304, "Draw.drift_size: std140");
-static_assert(__builtin_offsetof(Draw, drift_way) == 320, "Draw.drift_way: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 336, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 352, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 368, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 384, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 400, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 416, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 432, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
+static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
+static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
+static_assert(__builtin_offsetof(Draw, drift_way) == 336, "Draw.drift_way: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 352, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 368, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 384, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 400, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 416, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 432, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 448, "Draw.meadow_tip: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -271,11 +277,11 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2640, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2656, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 448, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 880, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 1008, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 464, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 896, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 1024, "DrawBlock.wounds: std140");
 
 struct CameraBlock {
     Eye eye;
