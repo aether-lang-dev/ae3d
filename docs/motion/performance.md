@@ -78,6 +78,7 @@ As Unity's `Animator.cullingMode` and Unreal's `VisibilityBasedAnimTickOption`: 
 
 - **Where it is and when does not depend on who looks.** It walks as far, reaches a slot and comes onto its loop at the same step. What its pose decides, it is posed for, seen or not: an arrival, a slot's enter and exit, a start, a stop, a turn, a jump, a fall, a get-up, an act, an aim, a hand on its way to a hold. It rests after half a second with none of those.
 - **The first frame that shows it is whole**, at a cut too: its feet on the ground, its hands on what they hold and its eyes where they look, with nothing left to ease. The frame's cameras are read in the pose phase, after every update, so a cut made in a frame counts for that frame.
+- **At any rate, and with its hands full.** One posed a step in 2, 4 or 8 (`animator.set_every`) rests at the end of an interval, as one posed at every step does. An item it holds or carries rests with it: it goes where the figure goes, in its hand as it was drawn last, and asks for no pose (#2112).
 - **A figure with a physical animation is always posed**: its ragdoll's bodies follow its pose, and they are what a shot or a car meets.
 - **What reads the pose gets one.** `animator.pose_now` poses it first. What reads its joints' models directly (an object hung on a hand by the game) calls `animator.whole(a)` before, or finds them where the figure began to rest.
 
