@@ -187,9 +187,32 @@ if land != animator.WARP_SET { println(animator.warp_answer(land)) }
 - **On a character** play the take as an act (`character.act`). It neither falls nor lands while the act has it, and an act begun in the air of a jump is the end of that jump.
 - **In a snapshot** (`state_write`) the windows go with the rest, the capsule held up on the other peer as well.
 
+### Over an obstacle
+
+Three things a take over a wall needs besides its windows (#2016). Each lasts as long as the windows do and goes with them.
+
+```aether
+animator.play(a, vault, 0.1)
+animator.warp_through(a, wall)
+grip = animator.warp_window(a, vault, toe_off, hand_down, on_top, over, pose.HAND_L)
+land = animator.warp_window(a, vault, hand_off, foot_down, far_side, over, pose.FOOT_R)
+hold = animator.warp_hold(a, vault, pose.HAND_L, hand_off)
+```
+
+- **The object let through** (`warp_through(a, object)`): from the first window's beginning to the last one's end the figure's capsule does not meet it ([`physics.character_pass_object`](../physics.md)). Every other character does. Have the last window land clear of it, by the capsule's radius.
+- **The feet are the take's** from when each leaves the ground until the window that lands it, or until the last window ends where none does. Until then a foot has no ground under it to step up on. Its leg is eased off the ground's solve and back onto it over 0.1 s (`ikrig.AIR_EASE`), and the pelvis is not let down for it. `ikrig.feet_set_taken` does it for one foot, for a mover of your own.
+- **A hand kept on its point** (`warp_hold(a, state, slot, until)`): from the end of its window until `until` seconds into the take. The body goes on, and the arm alone is solved from its shoulder to the hand, which stays as it was put down, its turn too. Then it goes back to the take's place in 0.15 s (`ikrig.RELEASE`), or longer where that would be faster than the take ever carries the pelvis.
+  - Set the windows after it first. The way the body goes by is read through them, and a hold that would take the shoulder further than the arm reaches is refused (`WARP_REACH`). `warp_hold_asks` gives the share, as `warp_asks` does.
+  - A hand has one hold to come at a time, and may be on another's point meanwhile: up a ladder, one rung after the last.
+  - At a slower rate (`set_every`) the hand is on its point on the frames evaluated. Between them it is eased with the rest of the pose.
+
+A physical figure's bodies follow the pose as kinematic bodies, which static geometry does not stop. What the take puts inside the wall goes in: the windows say where the parts are, and nothing keeps the rest of the body out.
+
+### Other engines, and what holds it
+
 Other engines do it so. Unreal's [Motion Warping](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-warping-in-unreal-engine) sets warp windows on a take's timeline, each toward a named target, and its skew warp bends the root motion onto it; [its modifier](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/RootMotionModifier_SkewWarp) can clamp the speed to a ratio of the take's own (`max_speed_clamp_ratio`, 0 for none). ae3d refuses such a window before it plays instead, since a clamped one need not reach its target. Unity's [`Animator.MatchTarget`](https://docs.unity.com/en-us/engine/current/script-reference/unityengine/animator/matchtarget) takes a body part, a place and a start and target time, one at a time: one asked for while another runs is discarded.
 
-Held by `tests/test_warp.ae`: a part within 1 cm of its point, height and all, and the figure within 1 degree of its facing, for one window, for a hand and then a foot, and on a capsule; the take its own before and between them; and each bound by an ask past it. Worked on paper from the roll's own frames, not yet run (2026-12-28): begun at toe-off and warped half as far again and 45 degrees aside, the roll asks 0.74 to 0.83 of its fastest and 0.86 of the leg; two and a half times as far, 1.25 to 1.41 of its fastest; begun on its feet and twice as far, 1.26 of the leg.
+Held by `tests/test_warp.ae`: a part within 1 cm of its point, height and all, and the figure within 1 degree of its facing, for one window, for a hand and then a foot, and on a capsule; the take its own before and between them; and each bound by an ask past it. Worked on paper from the roll's own frames, not yet run (2026-12-28): begun at toe-off and warped half as far again and 45 degrees aside, the roll asks 0.74 to 0.83 of its fastest and 0.86 of the leg; two and a half times as far, 1.25 to 1.41 of its fastest; begun on its feet and twice as far, 1.26 of the leg. Over a wall 0.6 m high, the hand put on its top where the roll has it on the floor and kept there 0.2 s: 0.79 and 0.58 of its fastest, and 0.92 of the arm.
 
 ## Layers, aims, events, poses held
 
