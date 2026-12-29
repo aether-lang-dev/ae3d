@@ -450,7 +450,7 @@ Each pixel follows its ray into the three pictures by their depth and mixes
 what it finds by how near each view is, so the picture turns without a step
 as the camera goes round. This is the octahedral impostor
 [Arycama's notes on impostors](https://arycama.github.io/2024/10/05/Imposters.html)
-describe, with three things of its own:
+describe, with four things of its own:
 
 - **The light is the scene's.** The hook gives the lit shader an albedo, a
   normal, a roughness and a place, and the shader does the rest, so the sun,
@@ -463,8 +463,16 @@ describe, with three things of its own:
   unnormalised means: how short one is says how far they were spread, and
   each texel's normal is taken that far from the mean, the same way each
   frame. Solid surfaces keep their mean.
-- **Thin things stay.** Where a texel is smaller than a pixel the share it
-  covers is kept as a share of the pixels, by a grain that is not the fade's.
+- **Thin things stay.** The share a texel covers is kept as a share of the
+  pixels, by a grain that is not the fade's. The grain is moved on by where
+  the copy stands, so a tree behind another fills the holes of the one before
+  it as its model would, and a copse six deep hides the sky as six rows do.
+- **A tall model is not smeared.** A pine's cell is a square of texels three
+  times as high as they are wide, and a pixel over it is read at the mip of
+  its shorter side, in up to four places along the longer one, as an
+  anisotropic filter reads a floor.
+
+![One row of pines 400 m off and six: the trees, their pictures as they were, thin and pale, and as they are](images/impostor-copse.jpg)
 
 **The change** is made by the copies' distance levels
 ([below](#distance-levels-for-an-instanced-models-still-copies)):
@@ -489,8 +497,11 @@ before goes on there.
 `tests/test_far_impostor.ae` bakes a tree from a glTF file and holds the
 stand-in to it at that distance: from the side and from above, dry and wet,
 under a high sun and a low one, what it covers, its colour over the whole and
-block by block; and along a drive at 80 m/s across the change, that no part
-of the picture steps from what the trees alone would show.
+block by block; and along a drive at 80 m/s across the change, that no part of
+the picture steps from what the trees alone would show.
+`tests/test_impostor_copse.ae` holds a copse one row deep and six to its trees'
+own triangles, seen four times nearer: it takes as much of the sky's light, and
+is as dark.
 `benchmarks/bench_far_scenery.ae` measures a wood along a road with and
 without them.
 
@@ -2576,7 +2587,8 @@ long enough to be a line (K. Garg and S. K. Nayar, "Vision and Rain", 2007).
 `model_set_streak(m, streak, rest, nearest)` draws a point-instanced model's
 points so. `streak` is one vector, the way a point goes past the camera while
 the shutter is open, in metres: its own velocity less the camera's, times the
-shutter's time. The length and the slant of every streak on the screen follow
+shutter's time (`model_set_streak_past` takes the three and gives each view its
+own, [Drift](#drift-points-that-travel-by-themselves-1961)). The length and the slant of every streak on the screen follow
 from it, each at its own place: beside a camera at speed they lie along the
 road, ahead of it they spread from the point it drives at, and one coming
 straight at the eye is a dot. The model's scale is how wide it is drawn: `x`
@@ -2596,11 +2608,15 @@ Nothing is drawn nearer the eye than `nearest` metres: a streak is gone there
 and whole at twice it. For a place that is dry inside, a car's cabin, a tent
 or a porch, `core.dry_box_set(k, centre, turn, half)` holds up to four turned
 boxes no streak is drawn in: the part of it outside is kept. Set it each
-frame for one that moves; `dry_box_clear(k)` takes it away.
+frame for one that moves; `dry_box_clear(k)` takes it away. What stands over the
+rain keeps it off by itself
+([Shelter](#shelter-no-rain-under-a-roof-and-splashes-on-it-2003-2004)): the boxes
+are for what no model says, a cabin whose windows are seen through.
 
 The weather does all of this itself, for every kind. It takes the camera's
 velocity from where the eye was a step ago (a jump of more than 20 m/s in one
-step is a cut, and gives no streak):
+step is a cut, and gives no streak), and a view's from its own camera
+(`core.eye_watched`, which a program may use for its own):
 
 ```aether
 weather.set(w, weather.RAIN, 0.8)
@@ -2656,6 +2672,97 @@ box's, whatever the count. `model_drift_point(m, k)` is where point `k` is, the
 shader's own sum on the processor, for a program that asks; `model_clear_drift`
 leaves the points where the stream says. The weather's rain, a hundred thousand
 drops, went from 3.4 ms of the processor a frame to 0.002.
+
+A mirror's camera, a drone's or the other half of a split screen may look where
+the window's box does not reach. `model_set_drift_ride(m, true, ahead)` puts the
+box about each camera that draws it, its middle `ahead` metres before that
+camera's eye: the same stream, still sent once, and only the three rows of the
+box differ from one camera to the next. Two cameras near each other see the same
+drops, since the points stand in the world. What is read back is of the
+window's box. `model_set_streak_past(m, going, eye, shutter, rest, nearest)` does
+the same for the streaks: it is `model_set_streak` from the points' velocity and
+the camera's, so that a view draws its own, by the way its camera went since it
+was last drawn. The weather asks for both. A reflection probe's faces have the
+box and take the streaks as they are given. OpenGL draws every camera's from
+the box and the streak as given, which the weather sets by the window's camera.
+
+### Shelter: no rain under a roof, and splashes on it (#2003, #2004)
+
+Rain and snow stop at the first solid thing on their way: a roof, a bridge, a
+tunnel, the ground. Where the rain comes down there are splashes. The weather
+does both by itself, on every view:
+
+```aether
+weather.set(w, weather.RAIN, 1.0)
+weather.set_splashes(w, 0.5)       // half as many; 0 for none
+weather.set_sheltered(w, false)    // through the roofs again, and no splashes
+engine.set_shelter_size(e, 1024)   // a finer map; 512 as it starts, 0 for none
+```
+
+Any point-instanced model whose points fall one way may ask the same, ash or
+sparks from above:
+
+```aether
+core.model_set_sheltered(m, velocity, shutter)    // again whenever they change
+core.model_set_shelters(tree, core.SHELTERS_YES)  // this one keeps it off too
+```
+
+The scene is seen once along the way the things fall, from above, into a small
+depth map (`ae3d.shelter`), and the vertex shader reads it where it places a
+point: one past the first surface there is not drawn, and a streak ends on it.
+A drop's path is along the map's way, so it is over one texel all the way down.
+There are four tiles, each for one way and one place, of the world and not of a
+camera: a mirror beside the eye reads the eye's, a drone far off has one of its
+own, and so has snow that falls beside rain. Past four, the tile asked for
+longest ago is placed again, and what one camera asks for a fifth way of falls
+as before.
+
+A tile is placed again when the eye is 10 m from the middle it was placed for,
+and then ahead of the eye by 8, so an eye that goes straight has a new one every
+18 m; and when the way has turned by a degree. It has two layers, as a lamp's
+faces have. What stands still is drawn into the one when the tile is placed, and
+when something in it has changed, at most every eighth frame. The one that is
+read is a copy with what moves drawn over it. So in a frame where nothing moves
+nothing is drawn, a tile that is placed is drawn whole (#2010), and with nothing
+asking there is no map, no gathering and no pass. The passes and the pipelines
+are the lamps' own; the way it is drawn does not depend on the shadows, on or
+off, by map or by ray.
+
+| What | Kept off by it |
+|---|---|
+| Opaque or glass, one piece (a building, a car, the ground) | yes |
+| The same with no shadow (`model_set_casts_shadow`) | by the faces it turns to the sky, so a dome round the scene is no roof |
+| A tree or grass in the wind, a figure, a crowd, points | no; `SHELTERS_YES` for a tree or a figure |
+| Seen through (`BLEND_ALPHA`), water too | no; `SHELTERS_YES`, or the splashes are on its bed (#2011) |
+| Anything a program says `SHELTERS_NO` of | no |
+
+A texel is the edge's error: under the weather's rain, 150 m across, 0.3 m at
+512. Snow in a wind is asked for along 45 degrees at the flattest, as it is
+carried in under an eave; dust goes round everything and asks nothing. The dry
+boxes keep on as they did.
+
+**Splashes.** `core.model_set_splashes(m, life)` draws the points of a drift that
+asks for shelter where what falls comes down: each is a place on the surface the
+map holds for `life` seconds, then another, so all of them are seen and none is
+under a roof. It is worked out from the numbers the drift is sent by, and nothing
+else is sent. On a slope they stand on the slope: the place is taken between the
+four texels round it. The weather's are five a second on a square metre for each
+millimetre an hour, 12,800 at once in hard rain, and one lasts a tenth of a
+second; they are out to some 25 m before the eye and thin out towards that, and
+past it the ground is still (#2012). They have the drops' seed, clock, rate and
+way. One is not where one drop that was seen came down: the drops drawn stand for thousands each and are spread through
+90 m, and a splash for each would be two or three a second on a square metre. Of
+the drops that fall about one in thirteen has one (J. S. Marshall and W. Palmer,
+"The distribution of raindrops with size", 1948). None is drawn less than two
+pixels and a half of 1080 lines wide, and there are as many fewer. There are
+none of snow or dust, and the wet ground is not changed by where they fall.
+
+`engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
+layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
+holds the tiles to their numbers, `tests/test_shelter_drawn.ae` the drop under a
+roof, a moving one, a view's and the still frame, `tests/test_splashes.ae` where
+the splashes stand. OpenGL has no map: what falls falls through, and there are no
+splashes.
 
 ### Text in the world
 
@@ -3111,6 +3218,32 @@ opacity. The draw tells the lit shader which it has (`instance_colour` 2).
 `tests/test_instance_opacity.ae`, Vulkan: five dark strips over a ground
 reading 211, all about 35 with no opacity set; given 0.2 to 1.0 they read
 200, 185, 161, 119 and 36, the last as dark as before.
+
+Or an opacity at each end (#2087): `core.model_set_instance_alpha_ends(m, i,
+first, last)`, `first` where the instance's picture has V 0 and `last` where
+it has V 1, evenly between. Pieces laid end to end, each beginning with the
+opacity the one before it ended with, show no joint. It is sent in the same
+float, so the record does not grow and nothing else is bound; one stream may
+hold copies of both kinds.
+
+`ae3d.groundmarks` is made of it: what a thing pressed on the ground leaves
+as it goes, a sliding tyre's rubber, a dragged crate's scrape, a sledge's
+runners.
+
+```aether,fragment
+m = groundmarks.marks_new(e, 4096, "")        // at most 4096 pieces, the oldest laid over
+left = groundmarks.line(m, 0.24)              // a line 24 cm across
+groundmarks.press(left, at, normal, dark)     // each step it touches, 0 to 1
+groundmarks.lift(left)                        // it goes out to nothing
+```
+
+![Two tyres' marks through the same slides: on the left a quad a step, each one opacity, cut square at its ends; on the right the same in ae3d.groundmarks, coming in and going out](images/ground-marks.jpg)
+
+Its points lie every 0.3 m of the way, not one a step, so the same slide
+leaves the same mark at any frame rate, and a mark comes in from nothing and
+goes out to nothing. The pieces are flat and straight; where a line bends,
+two of them meet at an angle, 4 mm open at the outer edge of a 24 cm line on
+a bend of 9 m radius.
 
 The engine's fire (#738). `set_fire(em, kelvin)` makes each particle a
 flame simulated by `ae3d.flames`: a small 2D fluid (Stam's stable fluids,
