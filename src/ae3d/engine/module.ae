@@ -18,6 +18,8 @@ import ae3d.gametime
 import ae3d.gametime (GameClock)
 import ae3d.platform
 import ae3d.power
+import ae3d.loading
+import ae3d.loading (Loading)
 import ae3d.gl
 import ae3d.vulkan
 import ae3d.gpu
@@ -100,7 +102,7 @@ exports (
     engine_reflection_probe_set_refresh, engine_reflection_probe_set_hidden_layers, engine_reflection_probe_set_shadows, engine_view_new, engine_view_free, engine_view_render, engine_view_render_deferred, engine_view_set_shadows,
     engine_view_texture, engine_view_light, engine_view_pixels, engine_view_show, engine_view_show_light, engine_view_set_exposure, engine_view_blit,
     engine_gl_renderer, engine_vk_renderer, engine_mouse_x, engine_mouse_y, engine_mouse_down, engine_key_down,
-    engine_set_attachment_provider, engine_remove_attachment_provider, engine_on_free, engine_remove_on_free, engine_attachments, engine_models, engine_lights, engine_save_scene
+    engine_set_attachment_provider, engine_remove_attachment_provider, engine_on_free, engine_remove_on_free, engine_on_loading, engine_loading, engine_loading_share, engine_loading_steps, engine_loading_what, engine_loading_expect, engine_loading_step, engine_attachments, engine_models, engine_lights, engine_save_scene
 )
 
 // A program is written the way a Unity or gopher3D game is: game objects
@@ -197,6 +199,7 @@ struct Behaviour {
 struct Engine {
     window: ptr
     renderer_failed: bool    // a window was made and its renderer would not start
+    start_left: bool         // its window was closed before the renderer had started
     camera: ptr
     light: ptr
     backend_state: ptr
@@ -474,6 +477,11 @@ struct Engine {
     // attached left the world behind, and the next engine made at the same
     // address was handed it by physics.of.
     on_free: ptr                   // list of *FreeHook, or null
+    // The start under way (ae3d.loading, #1956), and what draws its screen
+    // (engine.on_loading).
+    loading: *Loading
+    loading_draw: fn(ptr)
+    loading_context: ptr
     scene_written: bool            // AE3D_SCENE_OUT was answered, on the first frame
     // The input service (ae3d.input): the actions a game binds, polled
     // once a frame before the updates. The camera's own controls are
@@ -1254,11 +1262,29 @@ run_starts(e: *Engine) {
     while i < count {
         b = list.get_raw(e.behaviours, i) as *Behaviour
         if b != null && b.enabled && !b.started {
+            if b.start != null && loading.going(e.loading) {
+                loading.step(e.loading, "scripts")
+                loading_turn(e, false)
+                // Its window closed on the way: nobody waits for the rest.
+                if start_closed(e) { return }
+            }
             b.started = true
             if b.start != null { b.start(b.state, e) }
         }
         i = i + 1
     }
+}
+
+// How many run_starts would start now.
+fn scripts_to_start(e: *Engine) -> int {
+    n = 0
+    i = 0
+    while i < list.size(e.behaviours) {
+        b = list.get_raw(e.behaviours, i) as *Behaviour
+        if b != null && b.enabled && !b.started && b.start != null { n = n + 1 }
+        i = i + 1
+    }
+    return n
 }
 
 run_fixed_updates(e: *Engine, step: float) {
@@ -2125,6 +2151,9 @@ engine_free(e: *Engine) {
     }
     // The systems that were not freed first, while the scene they act on
     // still stands. Each takes its hook back as it goes.
+    // A program's own steps counted for a run that never came.
+    loading.free_loading(e.loading)
+    e.loading = null
     if e.on_free != null {
         while list.size(e.on_free) > 0 {
             h = list.get_raw(e.on_free, 0) as *FreeHook
@@ -5922,7 +5951,9 @@ engine_run(e: *Engine) -> bool {
 
 engine_run_at(e: *Engine, x: int, y: int) -> bool {
     start_times_begin(e)
-    if !engine_start(e, x, y) { return false }
+    // Its window closed before anything stood: a run that ended, not one
+    // that failed.
+    if !engine_start(e, x, y) { return e.start_left }
     start_times_mark(e, "the rest of the start (settings, sky)")
     run_starts(e)
     start_times_mark(e, "the scripts' start")
@@ -5940,7 +5971,7 @@ engine_run_at(e: *Engine, x: int, y: int) -> bool {
 fn open_window(e: *Engine, x: int, y: int) -> bool {
     e.window = platform.window_create(e.width, e.height, e.title,
                                       e.api, e.msaa, e.decorated, e.visible,
-                                      32)
+                                      32, false)
     if e.window == null {
         println("ae3d: could not create window: ${platform.error()}")
         return false
@@ -5955,9 +5986,110 @@ fn open_window(e: *Engine, x: int, y: int) -> bool {
     if e.window_mode != platform.WINDOW_WINDOWED {
         e.windowed_width = e.width
         e.windowed_height = e.height
+        // Covering its monitor before it is seen: a window GLFW gives a
+        // monitor to while it is not shown is not shown by that, and one
+        // with a monitor is past showing.
+        if e.visible {
+            platform.window_set_pos(e.window, 0, 0)
+            platform.window_set_size(e.window, platform.monitor_width(), platform.monitor_height())
+            platform.window_show(e.window)
+        }
         platform.window_set_mode_at(e.window, e.window_mode, e.width, e.height, e.refresh)
+    } else if e.visible {
+        platform.window_show(e.window)
     }
     return true
+}
+
+// --- the start looked after (#1956) ------------------------------------------------------------------------------
+//
+// From the window's opening to the first frame's: the window's events
+// answered, how far it has come, and a loading screen of the program's.
+
+// `draw(context)` draws the loading screen: called some thirty times a second
+// while the engine starts, it draws into engine.hud, which is shown over the
+// clear colour (engine.set_clear_color) in the engine's own window, from as
+// soon as the window can show anything. Set before engine.run. Vulkan's: the
+// OpenGL backend has nothing to wait for and draws none. A window closed
+// while the engine starts ends the run there: engine.run returns true, with
+// the scripts not started yet left so and, when it was closed before the
+// renderer stood, no camera and no renderer.
+engine_on_loading(e: *Engine, draw: fn(ptr), context: @keep ptr) {
+    e.loading_draw = draw
+    e.loading_context = context
+}
+
+// Whether the engine is still starting: its scripts' starts are part of it.
+engine_loading(e: *Engine) -> bool { return loading.going(e.loading) }
+
+// How far it is: 0 to 1, never going back; the steps made and the steps
+// known of, which may turn out to be more; and what is being made ("shaders",
+// "pictures", "models", "scripts" or the program's own word).
+engine_loading_share(e: *Engine) -> float { return loading.share(e.loading) }
+engine_loading_steps(e: *Engine) -> (int, int) { return loading.done(e.loading), loading.all(e.loading) }
+engine_loading_what(e: *Engine) -> string { return loading.what(e.loading) }
+
+// A program's own steps: how many are to come (said before the run or in a
+// script's start), and each as it begins, which answers the window's events
+// and shows the screen with the step's name on it. A start that loads for
+// seconds says so often enough for the window to stay alive.
+engine_loading_expect(e: *Engine, steps: int) {
+    if e.loading == null { e.loading = loading.start() }
+    loading.expect(e.loading, steps)
+}
+engine_loading_step(e: *Engine, name: string) {
+    if !loading.going(e.loading) { return }
+    loading.step(e.loading, name)
+    loading_turn(e, true)
+}
+
+// The window's events answered and, when it is due or `now`, the loading
+// screen drawn.
+fn loading_turn(e: *Engine, now: bool) {
+    if e.window == null { return }
+    platform.poll_events()
+    if !loading.going(e.loading) { return }
+    loading.turned(e.loading)
+    if !now && !loading.due(e.loading, platform.time()) { return }
+    if e.loading_draw == null || e.overlay == null || e.api != platform.API_VULKAN || !vulkan.loading_ready() { return }
+    o = e.overlay as *Hud
+    hud.clear(o)
+    overlay_screen(e)
+    draw = e.loading_draw
+    draw(e.loading_context)
+    if vulkan.loading_frame(e.clear_color.x, e.clear_color.y, e.clear_color.z) { loading.shown(e.loading, platform.time()) }
+    hud.clear(o)
+}
+
+// Between the driver's pipelines, on the thread that waits for them; in a
+// frame that waits for some, the events alone.
+fn pipelines_tick(context: ptr) {
+    e = context as *Engine
+    if loading.going(e.loading) {
+        made, asked = vulkan.start_pipelines()
+        loading.many(e.loading, "shaders", made, asked, false)
+    }
+    // Once the engine runs, a script or a view may be between two of a
+    // frame's parts: no frame of the screen's there.
+    if e.running {
+        platform.poll_events()
+        return
+    }
+    if !start_closed(e) {
+        loading_turn(e, false)
+        return
+    }
+    // Nobody waits for it any more. The window goes at once; the driver
+    // finishes the pipelines it is at, and no other is begun.
+    platform.poll_events()
+    if vulkan.start_stopped() { return }
+    platform.window_hide(e.window)
+    vulkan.stop_start()
+}
+
+// Whether the window was closed while the engine starts.
+fn start_closed(e: *Engine) -> bool {
+    return loading.going(e.loading) && e.window != null && platform.window_should_close(e.window)
 }
 
 // Whether the run asked for Vulkan by name (AE3D_API=vulkan): then it is
@@ -5976,6 +6108,8 @@ fn vulkan_demanded() -> bool {
 // what the engine holds (its models, lights, fog, shadows and the rest) is
 // given to the new one as it starts, as it would have been to Vulkan's.
 fn to_opengl(e: *Engine) {
+    // Vulkan has no start of this engine's to look after any more.
+    vulkan.set_start_tick(null, null)
     opengl_state = gl.renderer_new()
     e.backend_state = opengl_state as ptr
     e.gl_renderer = opengl_state as ptr
@@ -6054,8 +6188,15 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
     cascades.set_size(core.env_int("AE3D_SHADOW_SIZE", e.shadow_resolution))
     if e.api == platform.API_VULKAN { vulkan.set_texture_blocks(e.texture_blocks) }
     start_times_mark(e, "the window")
+    // Its steps: the pictures, the models and the scripts are known of now,
+    // the pipelines as the backend asks for them.
+    if e.loading == null { e.loading = loading.start() }
+    loading.expect(e.loading, 1 + list.size(e.pending_models) + scripts_to_start(e))
+    if e.api == platform.API_VULKAN { vulkan.set_start_tick(pipelines_tick, e as ptr) }
+    loading_turn(e, false)
     started = e.backend_init(e.backend_state, e.window, e.width, e.height) == 1
-    if !started && e.api == platform.API_VULKAN && !vulkan_demanded() {
+    e.start_left = !started && start_closed(e)
+    if !started && !e.start_left && e.api == platform.API_VULKAN && !vulkan_demanded() {
         // Vulkan would not draw to this window -- no device that can
         // present to it (an X server without DRI3, where the GPU's driver
         // cannot), or a swapchain that would not be made -- as it would not
@@ -6071,8 +6212,11 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
         }
     }
     if !started {
-        println("ae3d: ${e.backend_name} backend failed to initialise")
-        e.renderer_failed = true
+        if !e.start_left {
+            println("ae3d: ${e.backend_name} backend failed to initialise")
+            e.renderer_failed = true
+        }
+        if e.api == platform.API_VULKAN { vulkan.set_start_tick(null, null) }
         if e.window != null { platform.window_destroy(e.window) }
         e.window = null
         platform.shutdown()
@@ -6093,6 +6237,8 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
     // as each model reaches it (#1386), as scene.load does: one at a time
     // on this thread, forty 2048 px textures held the first frame 0.5 s.
     pending = list.size(e.pending_models)
+    loading.step(e.loading, "pictures")
+    loading_turn(e, true)
     if pending > 0 {
         wanted = strarr.new()
         core.material_image_paths(e.pending_models, wanted)
@@ -6101,7 +6247,9 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
     }
     start_times_mark(e, "the textures' images decoded")
     i = 0
-    while i < pending {
+    while i < pending && !start_closed(e) {
+        loading.many(e.loading, "models", i, pending, true)
+        loading_turn(e, false)
         e.backend_add_model(e.backend_state, list.get_raw(e.pending_models, i) as *Model)
         i = i + 1
     }
@@ -6812,7 +6960,10 @@ engine_shutdown(e: *Engine) {
         e.agent_on = false
     }
     stop_textures(e)
+    loading.free_loading(e.loading)
+    e.loading = null
     if e.window == null { return }
+    if e.api == platform.API_VULKAN { vulkan.set_start_tick(null, null) }
     e.backend_cleanup(e.backend_state)
     platform.window_destroy(e.window)
     e.window = null
@@ -6914,6 +7065,7 @@ turn_begun(e: *Engine) {
 }
 
 engine_loop(e: *Engine) {
+    loading.finish(e.loading)
     cam = e.camera as *Camera
     turn_begun(e)
     last_time = platform.time()
