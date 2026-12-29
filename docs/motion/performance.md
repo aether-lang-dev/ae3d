@@ -85,6 +85,19 @@ As Unity's `Animator.cullingMode` and Unreal's `VisibilityBasedAnimTickOption`: 
 
 What the drawing needs of the fixed steps, each figure's joints in its own space for the last two of them, is worked out once a frame in the pose phase, and not for a figure at rest (#2093): in a frame of six steps it was worked out six times and four were thrown away. The profiler has it as `animator: pose kept for the frame`.
 
+### Joints written once a frame
+
+<!-- example: examples/docs/lod.ae#once -->
+```aether
+character.joints_once(c, true)                     // its joints written by the frame, not by every fixed step
+```
+
+A figure's graph goes on at the fixed step, and each step writes its joints, which the engine records and puts between the last two steps for the drawing. A game at 120 steps a second drawn at 20 frames does that six times for a picture. With `joints_once` (#2093) the pose phase writes the frame's own pose once, as Unity and Unreal do, whatever the physics' steps; it is drawn alike, and its graph, its feet and its mover go on at every step as before. Off as made.
+
+Within a step its joints' models are then where the last frame drew them. `animator.pose_shown` and `animator.pose_now` give the step's own pose; a script that reads the models themselves there calls `animator.joints_now(a)` first. A figure with a step after its graph (its physical animation, whose bodies follow the joints) is written by each step all the same.
+
+Twenty people walking at six steps a frame take 2.37 ms a frame with their joints written once, and 3.27 ms with every step writing them (`tests/test_joints_once.ae`, one core, 2026-12-29). Each joint is drawn within 0.000001 mm of where it is otherwise.
+
 ### The budget
 
 <!-- example: examples/docs/lod.ae#budget -->

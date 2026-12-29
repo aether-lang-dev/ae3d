@@ -406,6 +406,9 @@ list.add_raw(parts, leaves as ptr)
 _ok = impostor.stand_in(parts, far, impostor.distance(tree, core.lod_lens(), 1080.0))
 ```
 
+Make it in a script's `start`: the textures need the device, which starts with
+`engine.run`, and before that `engine.load_texture` gives 0 and says so.
+
 **Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
 `oak_far_surface.png` and `oak_far.json` beside the model, with no window and
 no graphics device, and says the error in metres and the distance where that
