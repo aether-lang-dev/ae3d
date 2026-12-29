@@ -1083,13 +1083,53 @@ The caller supplies the meshes and the order in which seams are loaded.
   `tests/test_breakoff.ae`'s 150 kg engine on four 40 kN mounts, the car
   into a wall with 0.6 m of crush at 400 kN then rigid, lets go at 200
   km/h and holds at 40.
+- **A stiff joint** (#1404): `breakoff.bolt(p, local, axis, pull, shear)` is
+  a bolt with its axis (from what holds the part into the part) and its two
+  strengths, in newtons: along it and across it. The bolts of a part are one
+  group. A contact loads them by what keeps the part going as the body goes:
+  its mass, its turning and that of everything mounted on it, less the
+  contact's own push where the contact is on the part itself. The group takes
+  the force evenly and its moment by each bolt's arm. So a long part whose body
+  is stopped side on is broken off by bending: the bolts on one side are
+  pulled, those on the other pressed, and pressed they take nothing. Pull and
+  shear go together by an ellipse. A bolt past what it takes lets go and the
+  rest are asked again, so a joint tears open from one side and two bolts
+  left are a hinge. `mount_used(p, i)` is the most a bolt has been asked for,
+  1 at its strength.
+
+  ```aether
+  axis = core.vec3(-1.0, 0.0, 0.0)                    // from the tub back into the engine
+  breakoff.bolt(motor, core.vec3(0.3, 0.15, 0.15), axis, 90000.0, 60000.0)
+  ```
+
+  Use `mount` for a panel or a wing on clips, whose bolt beside a blow takes
+  the most of it, and `bolt` for an engine, a gearbox, a boom, a mast.
+- **What pushes a part without touching it** (#1404): `push_on(b, part, force,
+  at)`, told every step it lasts, is a force on the body by no contact of its
+  colliders, and the part it came in by: a thruster on a boom, a sail on a
+  mast. The part's bolts hold it against the rest of the body. For a contact
+  that comes in through something else, `on_hit_through` asks how much of it
+  a part's bolts take.
+- **A car's wheels on a part** (#1404): `car.wheel_on_part(c, k, part)` says
+  that corner `k` is bolted to `part`, as a rear suspension is to a gearbox.
+  The part's bolts then hold what the road pushes that wheel with, and what a
+  wall does, up to what the corner's own links take. When the part leaves, the
+  wheel leaves with it, turning on its axle on it, until a pull past
+  `car.set_wheel_strength` takes it off that too. `car.wheel_hangs(c, k)` says
+  whether it is still there.
+
+  ```aether
+  car.wheel_on_part(c, 2, gearbox)
+  car.wheel_on_part(c, 3, gearbox)
+  ```
 - **Parts on parts** (#1404): `part_on(b, o, mass, holder)` mounts a part
   on another (its model a child of the holder's): a rear wing on the
   gearbox, a gearbox on the engine. Rigid with the body while its holder
   is; when the holder hangs it goes with it, a rigid part of the holder's
   own body (a breakoff of the holder's, heard by the same listeners), so
   the car loses both masses and the holder's body weighs both, and a blow
-  on the wing later tears it off the flying gearbox.
+  on the wing later tears it off the flying gearbox. The holder's mounts
+  hold the mass of all that is mounted on it.
 - **One box in the broad phase** (#1532): the body is put in an aephysics
   aggregate (PhysX's `PxAggregate`) as it attaches, with its hanging parts'
   bodies. The broad phase tests the box round all their shapes against the
@@ -1281,6 +1321,24 @@ granular.surface(water, low, core.vec3(high.x, top, high.z))
 - They are drawn between the last two steps, as bodies are:
   `drawn_place(g, id)` is where one is drawn, `place(g, id)` where the last
   step left it.
+- `liquid(e, radius, most, density, viscosity, tension)` is a liquid of your
+  own. `tension` pulls its surface together: a blob in the air goes round and
+  stays in one piece, and what it touches it holds on to. It shows by the size
+  of the drops: 200 N/m for drops 10 cm apart round what is under 14 cm. Up to
+  `4 * density * gravity * d * d`, with `d` how far apart they lie, a pool still
+  comes to rest.
+- `gravel(e, radius, most, density)` is grains of a weight of your own, and
+  `soak(water, gravel)` puts them in a liquid: stones sink and the water rises by
+  what they take up, pumice (some 600 kg/m3) comes up and floats. One bed to a
+  liquid, grains up to 3.7 drops wide; a wider one is a body. `soak(water, null)`
+  parts them. 1,000 grains in 10,000 drops cost a quarter more than the drops
+  alone, 10,000 some three and a half times as much (aephysics' own times).
+
+  ```aether
+  stones = granular.gravel(e, 0.04, 2000, 2600.0)
+  granular.fill(stones, over, higher)
+  granular.soak(water, stones)
+  ```
 - `drops_below(g, y)` takes out what falls under `y`. `substeps(g, n)` makes a
   deep heap stiffer. `awake(g)` is how many still move.
 - A body in water should be five drops wide or more: a smaller one may rest on
