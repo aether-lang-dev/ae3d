@@ -26,9 +26,16 @@
 //     a model's groups' one after the other;
 //   - and the corners, a vec4 a triangle: its corners' normals, and in the
 //     last float its own normal times 64 plus its group.
-// The surfaces and the covers are made once a mesh and once a texture, kept
-// on the host, and copied into a buffer when it has not had them
-// since they last grew; the entries are written every frame.
+// A model that wears a picture (#2043) has twice as many of the last two, and
+// its corners' first is written negative in its entry: after each material's
+// two, its colour's picture and its glow's (each its first vec4 counted from
+// the surfaces' first, and its size, vktexture.picture_size; 0 for none), then
+// how far a triangle goes over the pictures at the most, across and up, and
+// how many times one goes into a metre; after each triangle's normals, where
+// its corners are on them (corner_places).
+// The pictures lie among the covers. The surfaces, the covers and the pictures
+// are made once a mesh and once a texture, kept on the host, and what a buffer
+// has not had of them is copied into it; the entries are written every frame.
 
 import contrib.vulkan.vk
 import ae3d.vkhost
@@ -41,7 +48,7 @@ extern sqrt(x: float) -> float
 extern floor(x: float) -> float
 
 exports (
-    corners_new, corners_find, corners_free, corners_fit, bounce_begin, bounce_material, gloss_word, GROUPS_MOST, begin, share, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
+    corners_new, corners_find, corners_free, corners_fit, bounce_begin, bounce_material, bounce_pictures, corners_pictured, picture_at, gloss_word, GROUPS_MOST, begin, share, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -79,20 +86,21 @@ var g_cover_room = 0
 var g_static: ptr = null             // f32[g_static_room * 4]: the surfaces and covers
 var g_static_count = 0               // vec4s of it in use
 var g_static_room = 0
-var g_version = 0                    // bumped whenever the surfaces or covers grow
+var g_rewrites = 0                   // bumped whenever what is in it already changes
 var g_entries: ptr = null            // int[g_entry_room]: each custom index's surface, -1 none
 var g_entry_count = 0
 var g_entry_room = 0
 
 // One buffer, and what its last frame left in it: how many entries it has
-// room for, the surfaces' version it holds, and the tables of corners, in
+// room for, how much of the surfaces it holds, and the tables of corners, in
 // the order they were laid, each by its number and where it starts. A
 // view's own (ae3d.vkviewring), so what one holds is what the same camera's
 // last frame there laid.
 struct CutTable {
     buffer: ptr                      // *HostBuffer
     room: int
-    version: int
+    static_held: int                 // the vec4s of surfaces and covers it has, as of `rewrites`
+    rewrites: int
     held: ptr                        // int[held_room * 2]: a table's number, its first vec4
     held_count: int
     held_room: int
@@ -113,9 +121,18 @@ var g_numbered = 0                   // the tables of corners numbered so far
 // bits an axis for a corner's and 9 for its own, whole numbers under 2^24,
 // which a float holds exactly. The shape owns its tables, shared by every
 // instance and released with the mesh.
+//
+// One of a mesh that wears a picture has a second vec4 a triangle, where its
+// corners are on it (corner_places), with the most a triangle goes over it
+// each way (`across`, `up`) and, for each group, how many times the picture
+// goes into a metre of the mesh.
 struct Corners {
     data: ptr
-    vecs: int                        // vec4s: one a triangle
+    vecs: int                        // vec4s: one a triangle, two with a picture
+    pictured: bool
+    across: float
+    up: float
+    often: ptr                       // f32[GROUPS_MOST], null without a picture
     key: int
     next: ptr                        // *Corners: the mesh's, grouped another way
     number: int                      // its own, from 1: a freed table's is no other's
@@ -181,15 +198,20 @@ corners_find(first: @keep ptr, key: int) -> ptr {
 
 // `mesh`'s table for `count` indices in `groups` groups (each `firsts[g]`
 // and `counts[g]` of them; 0 groups: one), under `key`, before `next` in its
-// chain; null for a mesh that is not those indices.
-corners_new(mesh: ptr, count: int, key: int, groups: int, firsts: int[], counts: int[], next: @keep ptr) -> ptr {
+// chain; with its corners' places where it is `pictured`; null for a mesh that
+// is not those indices.
+corners_new(mesh: ptr, count: int, key: int, groups: int, firsts: int[], counts: int[], pictured: bool, next: @keep ptr) -> ptr {
     if mesh == null || count < 3 { return null }
     indexed = geometry.mesh_index_count(mesh) > 0
     if indexed && geometry.mesh_index_count(mesh) != count { return null }
     if !indexed && geometry.mesh_vertex_count(mesh) != count { return null }
     n = calloc(1, sizeof(Corners)) as *Corners
     if n == null { return null }
-    n.vecs = count / 3
+    triangles = count / 3
+    each = 1
+    if pictured { each = 2 }
+    n.pictured = pictured
+    n.vecs = triangles * each
     n.data = calloc(n.vecs, VEC4_BYTES)
     if n.data == null {
         free(n as ptr)
@@ -201,7 +223,7 @@ corners_new(mesh: ptr, count: int, key: int, groups: int, firsts: int[], counts:
     n.next = next
     words = (n.data as f32[])[0..n.vecs * 4]
     t = 0
-    while t < n.vecs {
+    while t < triangles {
         a = t * 3
         b = a + 1
         c = a + 2
@@ -211,7 +233,7 @@ corners_new(mesh: ptr, count: int, key: int, groups: int, firsts: int[], counts:
             c = geometry.mesh_index_at(mesh, c)
         }
         own = triangle_normal(mesh, a, b, c)
-        words_row_at = t * 4
+        words_row_at = t * each * 4
         words_row = words[words_row_at..words_row_at + 4]
         words_row[0] = corner_word(mesh, a, own) as f32
         words_row[1] = corner_word(mesh, b, own) as f32
@@ -224,15 +246,92 @@ corners_new(mesh: ptr, count: int, key: int, groups: int, firsts: int[], counts:
         name = g
         if name > GROUPS_MOST - 1 { name = GROUPS_MOST - 1 }
         t = (firsts[g] + 2) / 3
-        while t < n.vecs && t * 3 < firsts[g] + counts[g] {
-            word = words[t * 4 + 3] as int
-            words[t * 4 + 3] = (word - word % GROUPS_MOST + name) as f32
+        while t < triangles && t * 3 < firsts[g] + counts[g] {
+            word = words[t * each * 4 + 3] as int
+            words[t * each * 4 + 3] = (word - word % GROUPS_MOST + name) as f32
             t = t + 1
         }
         g = g + 1
     }
+    if pictured { corner_places(n, mesh, triangles) }
     return n as ptr
 }
+
+// Where the corners of `n`'s triangles are on the pictures their mesh wears,
+// the second vec4 of each: a picture repeats, so from the whole number under
+// the triangle's lowest corner, in 65535ths of the most any triangle of the mesh
+// goes that way. Six numbers of 16 bits in four floats of 24.
+corner_places(n: *Corners, mesh: ptr, triangles: int) {
+    indexed = geometry.mesh_index_count(mesh) > 0
+    words = (n.data as f32[])[0..n.vecs * 4]
+    n.often = calloc(GROUPS_MOST, 4)
+    often = (n.often as f32[])[0..GROUPS_MOST]
+    ground = (calloc(GROUPS_MOST, 4) as f32[])[0..GROUPS_MOST]
+    at = (calloc(6, 8) as float[])[0..6]
+    // First how far the furthest goes, then each in shares of that.
+    for pass in 0..2 {
+        for t in 0..triangles {
+            v0 = t * 3
+            v1 = t * 3 + 1
+            v2 = t * 3 + 2
+            if indexed {
+                v0 = geometry.mesh_index_at(mesh, v0)
+                v1 = geometry.mesh_index_at(mesh, v1)
+                v2 = geometry.mesh_index_at(mesh, v2)
+            }
+            at[0] = geometry.mesh_u(mesh, v0)
+            at[1] = geometry.mesh_v(mesh, v0)
+            at[2] = geometry.mesh_u(mesh, v1)
+            at[3] = geometry.mesh_v(mesh, v1)
+            at[4] = geometry.mesh_u(mesh, v2)
+            at[5] = geometry.mesh_v(mesh, v2)
+            if pass == 0 {
+                group = (words[t * 8 + 3] as int) % GROUPS_MOST
+                turned = core.abs_of((at[2] - at[0]) * (at[5] - at[1]) - (at[3] - at[1]) * (at[4] - at[0]))
+                often[group] = (often[group] as float + turned) as f32
+                ground[group] = (ground[group] as float + core.v3_len(triangle_normal(mesh, v0, v1, v2))) as f32
+            }
+            for axis in 0..2 {
+                low = at[axis]
+                if at[axis + 2] < low { low = at[axis + 2] }
+                if at[axis + 4] < low { low = at[axis + 4] }
+                low = floor(low)
+                for k in 0..3 {
+                    at[axis + k * 2] = at[axis + k * 2] - low
+                    if pass == 0 {
+                        if axis == 0 && at[axis + k * 2] > n.across { n.across = at[axis + k * 2] }
+                        if axis == 1 && at[axis + k * 2] > n.up { n.up = at[axis + k * 2] }
+                    }
+                }
+            }
+            if pass == 1 {
+                u0 = place_step(at[0], n.across)
+                w0 = place_step(at[1], n.up)
+                u1 = place_step(at[2], n.across)
+                w1 = place_step(at[3], n.up)
+                u2 = place_step(at[4], n.across)
+                w2 = place_step(at[5], n.up)
+                row = words[t * 8 + 4..t * 8 + 8]
+                row[0] = (u0 + (w0 & 255) * 65536) as f32
+                row[1] = ((w0 >> 8) + u1 * 256) as f32
+                row[2] = (w1 + (u2 & 255) * 65536) as f32
+                row[3] = ((u2 >> 8) + w2 * 256) as f32
+            }
+        }
+    }
+    for g in 0..GROUPS_MOST {
+        if ground[g] as float > 0.0 { often[g] = sqrt(often[g] as float / (ground[g] as float)) as f32 }
+    }
+    free(ground as ptr)
+    free(at as ptr)
+}
+
+place_step(x: float, most: float) -> int {
+    if most <= 0.0 { return 0 }
+    return (core.clampf(x / most, 0.0, 1.0) * 65535.0 + 0.5) as int
+}
+
+corners_pictured(corners: ptr) -> bool { return (corners as *Corners).pictured }
 
 // A triangle's own normal, not of unit length.
 triangle_normal(mesh: ptr, a: int, b: int, c: int) -> Vec3 {
@@ -254,6 +353,7 @@ corners_free(first: ptr) {
     while at != null {
         next = (at as *Corners).next
         free((at as *Corners).data)
+        free((at as *Corners).often)
         free(at)
         at = next
     }
@@ -358,6 +458,17 @@ bounce_material(red: float, green: float, blue: float, metal: float, er: float, 
     g_material_count = g_material_count + 1
 }
 
+// What the material just given (bounce_material) wears: its colour's picture and
+// its glow's, each where picture_at put it and its size, 0 for none; `group`
+// of `corners` in a model `scale` times as large as its mesh. One for every
+// material of an entry whose corners are pictured.
+bounce_pictures(corners: ptr, group: int, scale: float, colour: int, colour_size: int, glow: int, glow_size: int) {
+    n = corners as *Corners
+    often = 0.0
+    if scale > 0.0 { often = (n.often as f32[])[0..GROUPS_MOST][group] as float / scale }
+    bounce_material(colour as float, colour_size as float, glow as float, glow_size as float, n.across, n.up, often, 0.0)
+}
+
 // Where entry `index`'s materials and corners start, in it.
 write_bounce(target: ptr, index: int, base: int) {
     if index >= g_bounce_room { return }
@@ -365,7 +476,9 @@ write_bounce(target: ptr, index: int, base: int) {
     if item.corners == null { return }
     out = (target as f32[])[0..g_entry_count * 4]
     out[index * 4 + 2] = (base + item.first * 2) as f32
-    out[index * 4 + 3] = (base + g_material_count * 2 + (item.corners as *Corners).offset) as f32
+    first = (base + g_material_count * 2 + (item.corners as *Corners).offset) as float
+    if (item.corners as *Corners).pictured { first = 0.0 - first }
+    out[index * 4 + 3] = first as f32
 }
 
 // This frame's tables of corners into `table`, from vec4 `first`. One that
@@ -563,6 +676,62 @@ cover_at(handle: int) -> int {
     return at
 }
 
+// The pictures copied in: a texture's handle, how many vec4s, where. One whose
+// handle another texture has now is that one's to write over.
+struct Picture {
+    handle: int
+    vecs: int
+    at: int
+}
+var g_pictures: ptr = null           // Picture[g_picture_room]
+var g_picture_count = 0
+var g_picture_room = 0
+var g_turn = 1                       // the table the textures' places are of
+// The vec4s of surfaces, covers and pictures past which no more pictures are
+// put in, half of the table: what comes after reflects by its mean.
+const PICTURES_MOST = 4194304
+
+// The small picture of texture `handle` (vktexture.picture_of): its first vec4
+// from the surfaces' first, copied in once; -1 for a texture with none.
+picture_at(handle: int) -> int {
+    at = vktexture.picture_place(handle, g_turn)
+    if at >= 0 { return at }
+    vecs = vktexture.picture_vecs(handle)
+    if vecs == 0 { return 0 - 1 }
+    i = 0
+    while i < g_picture_count && at < 0 {
+        p = (g_pictures + i * sizeof(Picture)) as *Picture
+        if p.handle == handle && p.vecs == vecs {
+            at = p.at
+            g_rewrites = g_rewrites + 1
+        }
+        i = i + 1
+    }
+    if at < 0 {
+        if g_static_count + vecs > PICTURES_MOST { return 0 - 1 }
+        at = static_grow(vecs)
+        if g_picture_count >= g_picture_room {
+            room = 64
+            if g_picture_room > 0 { room = g_picture_room * 2 }
+            grown = calloc(room, sizeof(Picture))
+            if g_pictures != null {
+                memcpy(grown, g_pictures, (g_picture_count * sizeof(Picture)) as long)
+                free(g_pictures)
+            }
+            g_pictures = grown
+            g_picture_room = room
+        }
+        p = (g_pictures + g_picture_count * sizeof(Picture)) as *Picture
+        p.handle = handle
+        p.vecs = vecs
+        p.at = at
+        g_picture_count = g_picture_count + 1
+    }
+    memcpy(g_static + at * VEC4_BYTES, vktexture.picture_of(handle), (vecs * VEC4_BYTES) as long)
+    vktexture.picture_placed(handle, g_turn, at)
+    return at
+}
+
 remember_surface(mesh: @keep ptr, key: int, at: int) {
     if g_surface_count >= g_surface_room {
         room = 16
@@ -598,12 +767,11 @@ static_grow(count: int) -> int {
         g_static_room = room
     }
     g_static_count = at + count
-    g_version = g_version + 1
     return at
 }
 
-// This frame's entries, and the surfaces where its buffer has not had them
-// since they grew, into its buffer: remade bigger when it
+// This frame's entries, and what its buffer has not had of the surfaces, into
+// its buffer: remade bigger when it
 // has not the room. Before the frame's sets name it (vkframe's
 // frame_sets_now); its fence passed, so nothing reads it.
 upload() -> bool {
@@ -626,7 +794,7 @@ upload() -> bool {
         table.held_count = 0
         if have == null { return false }
         table.room = room
-        table.version = 0 - 1
+        table.static_held = 0
     }
     out = (have.mapped as f32[])[0..have.bytes / 4]
     e = (g_entries as int[])[0..g_entry_room]
@@ -647,10 +815,15 @@ upload() -> bool {
     }
     if g_material_count > 0 { memcpy(have.mapped + base * VEC4_BYTES, g_materials, (g_material_count * VEC4_BYTES * 2) as long) }
     write_corners(table, have.mapped, base + g_material_count * 2)
-    if table.version != g_version && g_static_count > 0 {
-        memcpy(have.mapped + room * VEC4_BYTES, g_static, (g_static_count * VEC4_BYTES) as long)
+    // What it has not had of the surfaces and the covers: they only grow, but
+    // for a picture written over another's.
+    if table.rewrites != g_rewrites { table.static_held = 0 }
+    if table.static_held < g_static_count {
+        memcpy(have.mapped + (room + table.static_held) * VEC4_BYTES, g_static + table.static_held * VEC4_BYTES,
+               ((g_static_count - table.static_held) * VEC4_BYTES) as long)
     }
-    table.version = g_version
+    table.static_held = g_static_count
+    table.rewrites = g_rewrites
     return true
 }
 
@@ -734,5 +907,10 @@ reset() {
     g_static_room = 0
     g_entry_count = 0
     g_entry_room = 0
-    g_version = g_version + 1
+    if g_pictures != null { free(g_pictures) }
+    g_pictures = null
+    g_picture_count = 0
+    g_picture_room = 0
+    g_rewrites = g_rewrites + 1
+    g_turn = g_turn + 1
 }
