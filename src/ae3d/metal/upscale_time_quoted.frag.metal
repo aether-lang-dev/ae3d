@@ -167,10 +167,9 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
     float3 low = float3(1000000.0, 1000000.0, 1000000.0);
     float3 high = float3(-1000000.0, -1000000.0, -1000000.0);
     float3 sum = float3(0.0, 0.0, 0.0);
-    float3 squares = float3(0.0, 0.0, 0.0);
+    float knows = 0.0;
     float3 made = float3(0.0, 0.0, 0.0);
     float total = 0.0;
-    float closest = 1000000.0;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
@@ -184,10 +183,10 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
             total = total + w;
             low = min(low, c);
             high = max(high, c);
-            sum = sum + c;
-            squares = squares + c * c;
             float span = length(off * scale);
-            closest = min(closest, span * span);
+            float near = exp(-2.0 * span * span);
+            sum = sum + c * near;
+            knows = knows + near;
             float d = depth.read(uint2(int2(texel)), 0).x;
             if (ae3d_shaders_depth_camera_behind(front, d, 0.0)) {
                 front = d;
@@ -198,7 +197,7 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
         y = y + 1.0;
     }
     float3 now = min(max(made * (1.0 / total), low), high);
-    float knows = max(exp(-2.0 * closest), 0.000001);
+    knows = max(knows, 0.000001);
     float z = ae3d_shaders_upscaletime_view_z(front, depth_w);
     float2 moved = velocity.read(uint2(int2(front_at)), 0).xy;
     float2 front_uv = float2((front_at.x + 0.5) / scene_size.x, (front_at.y + 0.5) / scene_size.y);
@@ -231,13 +230,7 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
     }
     float frames = old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0));
     float3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(ae3d_shaders_upscaletime_cubic_read(history, ae_smp_history, before * frame_size, frame_size), exposure));
-    float3 mean = sum * (1.0 / 9.0);
-    float3 spread = max(squares * (1.0 / 9.0) - mean * mean, float3(0.0, 0.0, 0.0));
-    float3 sigma = float3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
-    float3 reach = sigma * (3.0 - 2.0 * clamp(length(moved * frame_size), 0.0, 1.0));
-    float3 held = ae3d_shaders_taa_clip_toward(past, max(low, mean - reach), min(high, mean + reach));
-    float gone = abs(past.x - held.x) / (sigma.x + 0.04);
-    float weight = clamp(knows / (knows + frames * usual) + clamp(gone * 0.18, 0.0, 0.65), 0.0, 1.0);
+    float3 held = ae3d_shaders_taa_clip_toward(past, low, high);
     float state = ae3d_shaders_upscaletime_keep_state(z, min(floor(frames + 1.5), 31.0), own);
     if (nearer >= 1.0 && old.z < 0.5 && parted * 15.0 < 1.0 && length(float2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z) > 0.0001) {
         float2 limit = frame_size - float2(1.0, 1.0);
@@ -250,10 +243,11 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
         if (min(left, right) > farther || min(up, down) > farther) {
             held = past;
             frames = min(old.y, 15.0);
-            weight = clamp(knows / (knows + frames * usual), 0.0, 1.0);
             state = ae3d_shaders_upscaletime_keep_state(old.x, frames + 1.0, 0.0);
         }
     }
+    now = mix(now, sum * (1.0 / knows), clamp(frames, 0.0, 1.0));
+    float weight = knows / (knows + frames * usual);
     ae_out.FragColor = float4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), float3(0.0, 0.0, 0.0)), state);
     return ae_out;
 }

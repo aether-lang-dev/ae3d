@@ -137,10 +137,9 @@ void main() {
     vec3 low = vec3(1000000.0, 1000000.0, 1000000.0);
     vec3 high = vec3(-1000000.0, -1000000.0, -1000000.0);
     vec3 sum = vec3(0.0, 0.0, 0.0);
-    vec3 squares = vec3(0.0, 0.0, 0.0);
+    float knows = 0.0;
     vec3 made = vec3(0.0, 0.0, 0.0);
     float total = 0.0;
-    float closest = 1000000.0;
     float y = -1.0;
     while (y <= 1.0) {
         float x = -1.0;
@@ -154,10 +153,10 @@ void main() {
             total = total + w;
             low = min(low, c);
             high = max(high, c);
-            sum = sum + c;
-            squares = squares + c * c;
             float span = length(off * scale);
-            closest = min(closest, span * span);
+            float near = exp(-2.0 * span * span);
+            sum = sum + c * near;
+            knows = knows + near;
             float d = texelFetch(depth, ivec2(texel), 0).x;
             if (ae3d_shaders_depth_camera_behind(front, d, 0.0)) {
                 front = d;
@@ -168,7 +167,7 @@ void main() {
         y = y + 1.0;
     }
     vec3 now = min(max(made * (1.0 / total), low), high);
-    float knows = max(exp(-2.0 * closest), 0.000001);
+    knows = max(knows, 0.000001);
     float z = ae3d_shaders_upscaletime_view_z(front, depth_w);
     vec2 moved = texelFetch(velocity, ivec2(front_at), 0).xy;
     vec2 front_uv = vec2((front_at.x + 0.5) / scene_size.x, (front_at.y + 0.5) / scene_size.y);
@@ -201,13 +200,7 @@ void main() {
     }
     float frames = old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0));
     vec3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(ae3d_shaders_upscaletime_cubic_read(history, before * frame_size, frame_size), exposure));
-    vec3 mean = sum * (1.0 / 9.0);
-    vec3 spread = max(squares * (1.0 / 9.0) - mean * mean, vec3(0.0, 0.0, 0.0));
-    vec3 sigma = vec3(sqrt(spread.x), sqrt(spread.y), sqrt(spread.z));
-    vec3 reach = sigma * (3.0 - 2.0 * clamp(length(moved * frame_size), 0.0, 1.0));
-    vec3 held = ae3d_shaders_taa_clip_toward(past, max(low, mean - reach), min(high, mean + reach));
-    float gone = abs(past.x - held.x) / (sigma.x + 0.04);
-    float weight = clamp(knows / (knows + frames * usual) + clamp(gone * 0.18, 0.0, 0.65), 0.0, 1.0);
+    vec3 held = ae3d_shaders_taa_clip_toward(past, low, high);
     float state = ae3d_shaders_upscaletime_keep_state(z, min(floor(frames + 1.5), 31.0), own);
     if (nearer >= 1.0 && old.z < 0.5 && parted * 15.0 < 1.0 && length(vec2(past.x - held.x, past.y - held.y)) + abs(past.z - held.z) > 0.0001) {
         vec2 limit = frame_size - vec2(1.0, 1.0);
@@ -220,9 +213,10 @@ void main() {
         if (min(left, right) > farther || min(up, down) > farther) {
             held = past;
             frames = min(old.y, 15.0);
-            weight = clamp(knows / (knows + frames * usual), 0.0, 1.0);
             state = ae3d_shaders_upscaletime_keep_state(old.x, frames + 1.0, 0.0);
         }
     }
+    now = mix(now, sum * (1.0 / knows), clamp(frames, 0.0, 1.0));
+    float weight = knows / (knows + frames * usual);
     FragColor = vec4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)), state);
 }

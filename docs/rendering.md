@@ -1338,15 +1338,17 @@ Each frame:
   sequence (2, 3) in turn, 8 s^2 of them for a frame s times the scene's size (32
   at half, 18 at two thirds), and its textures are sampled one mip finer than
   the window's density.
-- **This frame's light at a pixel** is Catmull-Rom's cubic over the nine texels
-  about it, by their true distances with the nudge taken out, held to the range
-  of the nine. What it is worth is how near its nearest texel fell:
-  exp(-2 d^2), d in pixels of the window.
+- **This frame's light at a pixel** is the nine texels about it, each weighed by
+  exp(-2 d^2) of its true distance d in pixels of the window, the nudge taken
+  out, and what it is worth is those weights added up. The frames together are
+  so one mean of every texel that fell near the pixel, as sharp as the window's
+  size allows, where a curve through the scene's own texels stays as wide as
+  they are however many frames are added. A pixel without a history has that
+  curve (Catmull-Rom's), since one frame leaves gaps between its texels.
 - **The history** is read where the pixel's surface was, by the motion vector of
   the nearest surface of the nine, and the two are averaged by what each is
-  worth, up to 31 frames. The history is held to the colours of the nine, their
-  whole range where the pixel stands still and one deviation about their mean
-  where it moves by a pixel or more.
+  worth, up to 31 frames. The history is held to the range of the nine's
+  colours.
 - **Uncovered ground.** Beside its light the history holds the depth of what it
   saw and how many frames are in it, in the one half float of the alpha. Where
   that depth is nearer than this frame's surface could have been, what stood in
@@ -1365,11 +1367,16 @@ with the scale, the mip bias, the nearest depth's motion vector, the depth test
 for what was uncovered, thin features kept, the history held to a box in YCoCg,
 and a sharpen after. The code is written from that description and is this
 repository's own; none of the FidelityFX source (MIT licensed) was read to write
-it. It differs in what it is made of: Catmull-Rom over nine texels where FSR 2
+it. It differs in what it is made of: a Gaussian over nine texels where FSR 2
 has Lanczos over twenty-five; one pass and one history where it has several
 of each; thin features told by depth where it tells
 them by contrast; and no mask by which a program marks what has no motion
 vector.
+
+A program that asks for it below the window's size before `engine.run` is drawn
+without MSAA, as with DLSS: it is the antialiasing too, and a texel's mean of
+four samples is a picture already blurred. `AE3D_MSAA` stands over that, and one
+that turns to it while it runs keeps the samples it has, with a softer picture.
 
 So what it does **not** know: a thin line that differs from the ground in light
 and not in depth (paint on a road) is held to the nine texels, and flickers more
