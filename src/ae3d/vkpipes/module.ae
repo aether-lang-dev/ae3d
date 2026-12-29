@@ -12,13 +12,11 @@ import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkdevice
 import ae3d.vkorder
-import ae3d.vkorder (Order)
 import ae3d.vkdesc
 import ae3d.vktargets
 import ae3d.vkspirv
 import ae3d.spirvcut
 import ae3d.vkmsl
-import ae3d.vkcanvas
 import ae3d.gpu
 import std.list
 import std.intmap
@@ -27,7 +25,7 @@ import std.mem
 exports (
     uses_dynamic_cull, uses_shade_size,
     BLEND_PREMULTIPLIED, create, destroy, layout, pull_set_layout, pull_layout, scene_layouts, shader, shader_words, build_on, entry_of, msl_made, msl_made_for,
-    single_sample,
+    reversed_depth,
     scene, scene_blend, scene_add, skinned, skinned_blend, points, points_blend, points_add,
     shadow, skinned_shadow, point_shadow,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
@@ -102,10 +100,10 @@ var g_skinned_after: ptr = null    // VkPipeline[2]
 
 layout() -> ptr { return g_layout }
 
-// A pass of one sample that is none of the ones above (the pick pass's,
-// ae3d.vkpick): pipelines built over it draw a sample, not the scene's.
-var g_single_pass: ptr = null
-single_sample(pass: @keep ptr) { g_single_pass = pass }
+// A pass whose depth is the scene's way round, near at one, and that is none
+// of the scene's own (the pick pass's, ae3d.vkpick).
+var g_reversed_pass: ptr = null
+reversed_depth(pass: @keep ptr) { g_reversed_pass = pass }
 pull_set_layout() -> ptr { return g_pull_set_layout }
 pull_layout() -> ptr { return g_pull_layout }
 // The paired tables own just slot zero on a dynamic device. Other
@@ -388,8 +386,8 @@ which_of(m: ptr) -> int {
 
 struct Twin {
     plain: ptr         // the pipeline the frame's code knows
-    twin: ptr
-    order: *Order      // being made, null when it is not
+    twin: ptr          // ae3d.vkorder's, as the plain one is
+    order: ptr         // the same while it is being made, null when it is not
     vertex: int        // vkspirv's constant, -1 for the program's words
     vertex_words: ptr
     vertex_bytes: int
@@ -455,7 +453,7 @@ twins_step() -> int {
             g_twin_why = "a pipeline of the scene was made from a shader module that ${MADE} others were made after, and what it was made from is no longer known"
             return TWINS_REFUSED
         }
-        if t.order != null && vkorder.made(t.order) { twin_take(t) }
+        if t.order != null && vkorder.is_made(t.order) { twin_take(t) }
         if t.order != null { out = out + 1 }
         if t.twin == null { missing = missing + 1 }
     }
@@ -496,7 +494,7 @@ twins_drop() {
     for i in 0..list.size(g_twins) {
         t = list.get_raw(g_twins, i) as *Twin
         if t.twin == null { continue }
-        vk.vkDestroyPipeline(vkhost.device(), t.twin, null)
+        vkorder.free_pipeline(t.twin)
         t.twin = null
         twin_known(t)
     }
@@ -529,9 +527,13 @@ fn twin_known(t: *Twin) {
 }
 
 fn twin_take(t: *Twin) {
-    t.twin = vkorder.take(t.order)
+    if vkorder.handle(t.order) != null {
+        t.twin = t.order
+    } else {
+        vkorder.free_pipeline(t.order)
+        twin_refuse()
+    }
     t.order = null
-    if t.twin == null { twin_refuse() }
     twin_known(t)
 }
 
@@ -594,7 +596,7 @@ fn twin_order(t: *Twin) {
     if t.fragment != 0 - 2 { f = module_again(t.fragment, t.fragment_words, t.fragment_bytes) }
     if v != null && (f != null || t.fragment == 0 - 2) {
         t.order = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
-                               t.layout, t.pulled, t.data, t.moving_cull, true) as *Order
+                               t.layout, t.pulled, t.data, t.moving_cull, true)
         return
     }
     if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
@@ -612,15 +614,15 @@ fn tells_guides(which: int, hooked: bool) -> bool {
 // A pipeline destroyed, the device idle, its twin with it.
 pipeline_free(p: ptr) {
     if p == null { return }
-    vk.vkDestroyPipeline(vkhost.device(), p, null)
+    vkorder.free_pipeline(p)
     if g_twins == null { return }
     i = 0
     while i < list.size(g_twins) {
         t = list.get_raw(g_twins, i) as *Twin
         if t.plain == p {
             // Its layout may go next, which a thread making the twin reads.
-            if t.order != null { t.twin = vkorder.take(t.order) }
-            if t.twin != null { vk.vkDestroyPipeline(vkhost.device(), t.twin, null) }
+            vkorder.free_pipeline(t.order)
+            vkorder.free_pipeline(t.twin)
             if g_twin_map != null { _r = intmap.remove(g_twin_map, mem.ptr_to_long(p)) }
             list.remove(g_twins, i)
             free(t as ptr)
@@ -733,7 +735,8 @@ attribute(at: ptr, location: int, binding: int, format: int, offset: int) {
 // (flames, sparks: what is drawn only brightens); the depth test and write;
 // back faces culled or not; the skin's binding (`skinned`; a plain
 // pipeline has none); the instances as matrices or as points. Null when the
-// device would not build it.
+// device would not build it. A pipeline here is ae3d.vkorder's, which may
+// still be being made: it is bound and let go of through vkorder.
 build_pair(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
            is_skinned: bool, is_points: bool) -> ptr {
     if !vkdevice.dynamic_cull() {
@@ -776,8 +779,8 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
 }
 
 // The same, or with `guided` a scene pipeline's twin (twin_of), for the
-// pass that writes the guides too: ordered, and its *Order what comes back,
-// with the shader modules in it.
+// pass that writes the guides too: ordered by itself (vkorder.order_alone),
+// with the shader modules its own.
 fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
                 is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool, guided: bool) -> ptr {
     water = guided && fragment != null && which_of(fragment) == vkspirv.SEA_QUOTED_FRAG
@@ -939,19 +942,14 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
         raster.depthBiasSlopeFactor = 0.0
     }
 
-    // Every pass but the scene's draws single-sampled: the screen passes (the
-    // composite, the one the resolve, the reflection and the temporal pass
-    // share, and the one FXAA reads), the shadow map and the camera depth. The temporal pass's pipeline,
-    // made against the reflection's pass with the scene's four samples,
-    // drew into a one-sample target on every frame the validation layer
-    // watched (#405).
+    // As many samples as the pass's own attachments have, asked of the module
+    // that makes them: a list of the single-sampled ones here twice missed a
+    // new pass, whose pipeline then drew the scene's four samples into a
+    // target of one (#405).
     multisample = calloc(1, sizeof(VkPipelineMultisampleStateCreateInfo)) as *VkPipelineMultisampleStateCreateInfo
     multisample.sType = vk.STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
-    multisample.rasterizationSamples = vktargets.samples()
+    multisample.rasterizationSamples = vktargets.pass_samples(pass)
     screen = pass == vktargets.post_pass() || pass == vktargets.hdr_pass() || pass == vktargets.ldr_pass()
-    single = screen || pass == vktargets.shadow_pass() || pass == vktargets.camdepth_pass() ||
-             (g_single_pass != null && pass == g_single_pass) || (pass != null && pass == vkcanvas.pass())
-    if single { multisample.rasterizationSamples = vk.SAMPLE_COUNT_1_BIT }
 
     depth = calloc(1, sizeof(VkPipelineDepthStencilStateCreateInfo)) as *VkPipelineDepthStencilStateCreateInfo
     depth.sType = vk.STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
@@ -960,7 +958,7 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     depth.depthWriteEnable = 0
     if depth_write { depth.depthWriteEnable = 1 }
     depth.depthCompareOp = vk.COMPARE_OP_LESS_OR_EQUAL
-    if pass == vktargets.scene_pass() || (g_single_pass != null && pass == g_single_pass) { depth.depthCompareOp = vk.COMPARE_OP_GREATER_OR_EQUAL }
+    if pass == vktargets.scene_pass() || (g_reversed_pass != null && pass == g_reversed_pass) { depth.depthCompareOp = vk.COMPARE_OP_GREATER_OR_EQUAL }
     depth.maxDepthBounds = 1.0
 
     // The second attachment is the scene pass's motion vectors: written as
@@ -1068,15 +1066,11 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     info.renderPass = pass
     if guided { info.renderPass = vktargets.guided_pass(0) }
     info.subpass = 0
-    r = vk.SUCCESS
     pipeline = null as ptr
     if guided {
-        pipeline = vkorder.order(info as ptr, vertex, fragment) as ptr
+        pipeline = vkorder.order_alone(info as ptr, vertex, fragment)
     } else {
-        cell = calloc(1, 8)
-        r = vkdevice.graphics_pipelines(vkhost.device(), 1, info as ptr, null, cell)
-        pipeline = (cell as ptr[])[0..1][0]
-        free(cell)
+        pipeline = vkorder.graphics(info as ptr)
     }
     free(info as ptr)
     free(dynamic as ptr)
@@ -1094,7 +1088,6 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     free(stages)
     free(chosen_value)
     free(chosen_entries)
-    if r != vk.SUCCESS { return null }
     return pipeline
 }
 
@@ -1106,13 +1099,13 @@ pass_pipeline(vert: int, frag: int, blend: int, depth_test: bool, depth_write: b
     v = shader(vert)
     f = shader(frag)
     if v == null || f == null {
-        if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
-        if f != null { vk.vkDestroyShaderModule(vkhost.device(), f, null) }
+        vkorder.free_shader(v)
+        vkorder.free_shader(f)
         return null
     }
     p = build(v, f, blend, depth_test, depth_write, pass, false, is_skinned, is_points)
-    vk.vkDestroyShaderModule(vkhost.device(), v, null)
-    vk.vkDestroyShaderModule(vkhost.device(), f, null)
+    vkorder.free_shader(v)
+    vkorder.free_shader(f)
     return p
 }
 
@@ -1170,9 +1163,9 @@ make_prepass() {
         }
         g_points_prepass = build(plain, null, BLEND_DEPTH_ONLY, true, true, render, false, false, true)
     }
-    if plain != null { vk.vkDestroyShaderModule(vkhost.device(), plain, null) }
-    if posed != null { vk.vkDestroyShaderModule(vkhost.device(), posed, null) }
-    if cutting != null { vk.vkDestroyShaderModule(vkhost.device(), cutting, null) }
+    vkorder.free_shader(plain)
+    vkorder.free_shader(posed)
+    vkorder.free_shader(cutting)
 }
 
 // The pipeline layout over the scene's set layout, the scene's pipelines
@@ -1198,9 +1191,9 @@ create() -> bool {
     if vkdevice.ray_query() { fragment_kind = vkspirv.LIT_RQ_QUOTED_FRAG }
     fragment = shader(fragment_kind)
     if vertex == null || plain == null || fragment == null {
-        if vertex != null { vk.vkDestroyShaderModule(d, vertex, null) }
-        if plain != null { vk.vkDestroyShaderModule(d, plain, null) }
-        if fragment != null { vk.vkDestroyShaderModule(d, fragment, null) }
+        vkorder.free_shader(vertex)
+        vkorder.free_shader(plain)
+        vkorder.free_shader(fragment)
         vkdevice.fail("scene vkCreateShaderModule failed")
         return false
     }
@@ -1219,9 +1212,9 @@ create() -> bool {
     free(layouts)
     if r != vk.SUCCESS {
         g_layout = null
-        vk.vkDestroyShaderModule(d, vertex, null)
-        vk.vkDestroyShaderModule(d, plain, null)
-        vk.vkDestroyShaderModule(d, fragment, null)
+        vkorder.free_shader(vertex)
+        vkorder.free_shader(plain)
+        vkorder.free_shader(fragment)
         vkdevice.fail("vkCreatePipelineLayout failed")
         return false
     }
@@ -1251,9 +1244,9 @@ create() -> bool {
         cull = cull + 1
     }
     if !ok || g_scene_blend == null || g_skinned_blend == null {
-        vk.vkDestroyShaderModule(d, vertex, null)
-        vk.vkDestroyShaderModule(d, plain, null)
-        vk.vkDestroyShaderModule(d, fragment, null)
+        vkorder.free_shader(vertex)
+        vkorder.free_shader(plain)
+        vkorder.free_shader(fragment)
         vkdevice.fail("vkCreateGraphicsPipelines failed")
         return false
     }
@@ -1270,12 +1263,12 @@ create() -> bool {
         points_at[cull] = build(plain, fragment, 0, true, true, render, cull == 1, false, true)
         cull = cull + 1
     }
-    vk.vkDestroyShaderModule(d, vertex, null)
-    vk.vkDestroyShaderModule(d, plain, null)
+    vkorder.free_shader(vertex)
+    vkorder.free_shader(plain)
     // The pulled draws' layouts, for the crowd's cluster cut: not
     // required, a crowd draws its tier whole without them.
     _pulled = make_pull_layout()
-    vk.vkDestroyShaderModule(d, fragment, null)
+    vkorder.free_shader(fragment)
     return create_pass_pipelines()
 }
 

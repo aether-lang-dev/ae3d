@@ -625,7 +625,11 @@ not bodies at all but a model each, stepped with the world.
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
   (`SMOKE_CLEARED`, 25 m/s) (#1554). Smoke and spray drift with the world's
-  wind, 0.7 of it so near the road (`wind`, #1948). All of it
+  wind, 0.7 of it so near the road (`wind`, #1948). Rubber is worn off and
+  heated where the tread touches the road and not the film on it, so marks
+  are fainter and smoke is thinner by the scene's wetness (`engine.wetness`),
+  and under a full film there is neither, nor is a segment spent on a mark too
+  faint to be seen (`MARK_SEEN`, #2041). All of it
   is the game's to state (#1894): `look = car.tyre_smoke()` is the look a car
   starts with, its sizes in the tyre's own widths and radii so one look serves
   a kart and a lorry; change its fields and `set_tyre_smoke(c, look)`, before or
