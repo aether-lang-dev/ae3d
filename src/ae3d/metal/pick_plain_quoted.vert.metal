@@ -52,7 +52,9 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
-    char ae_pad0[4];
+    int shelter;
+    float shelter_fall;
+    char ae_pad0[12];
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -65,7 +67,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 448, "Draw: std140");
+static_assert(sizeof(Draw) == 464, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -85,17 +87,19 @@ static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
 static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
 static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
-static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
-static_assert(__builtin_offsetof(Draw, drift_low) == 288, "Draw.drift_low: std140");
-static_assert(__builtin_offsetof(Draw, drift_size) == 304, "Draw.drift_size: std140");
-static_assert(__builtin_offsetof(Draw, drift_way) == 320, "Draw.drift_way: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 336, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 352, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 368, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 384, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 400, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 416, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 432, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
+static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
+static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
+static_assert(__builtin_offsetof(Draw, drift_way) == 336, "Draw.drift_way: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 352, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 368, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 384, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 400, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 416, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 432, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 448, "Draw.meadow_tip: std140");
 
 struct Cut {
     int on;
@@ -360,11 +364,11 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 2768, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2784, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 448, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 880, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2752, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 464, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 896, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2768, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -442,13 +446,22 @@ static float4x4 ae3d_shaders_lit_skin_now_of(float4 joints, float4 weights, cons
     return ((((weights.x * ae3d_shaders_lit_skin_bone(joints.x, skin_rows, skin)) + (weights.y * ae3d_shaders_lit_skin_bone(joints.y, skin_rows, skin))) + (weights.z * ae3d_shaders_lit_skin_bone(joints.z, skin_rows, skin))) + (weights.w * ae3d_shaders_lit_skin_bone(joints.w, skin_rows, skin)));
 }
 
-static float4 ae3d_shaders_lit_hook_extras(float3 tint, float4 instanceExtras, constant Draw& draw) {
+static float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
+static float4 ae3d_shaders_lit_hook_extras(float3 tint, float along, float4 instanceExtras, constant Draw& draw) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return float4(tint, opacity);
 }
@@ -627,7 +640,7 @@ vertex ae_pick_plain_vertex_out ae_pick_plain_vertex_vertex(
     float4 clip_now0 = ((eye.view_projection * model_matrix) * posed);
     float4 clip_now = clip_now0;
     float3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : float3(1.0, 1.0, 1.0);
-    float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, instanceExtras, draw);
+    float4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y, instanceExtras, draw);
     float4 hook_data0 = ae3d_shaders_lit_hook_data(instanceData, draw);
     float3 tint = tint0;
     HookVertex hooked = ae3d_shaders_lit_vertex_hook(HookVertex{frag_pos0, normalize((ae_mat3(model_matrix) * posed_normal)), inTexCoord, tint, float4(1.0), posed.xyz, model_matrix[3].xyz, hook_extras0, eye.position, world.wind_clock.x, world.wind, hook_data0});

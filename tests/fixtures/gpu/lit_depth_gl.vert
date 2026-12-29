@@ -34,6 +34,8 @@ struct Draw {
     int meadow;
     float streak_rest;
     int last_places;
+    int shelter;
+    float shelter_fall;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -293,10 +295,11 @@ vec2 ae3d_shaders_lit_dry_kept(vec3 a, vec3 b) {
     return kept;
 }
 
-StreakPlace ae3d_shaders_lit_streak_place(int which, vec3 point, float widest, float own) {
+StreakPlace ae3d_shaders_lit_streak_place(int which, vec3 point, float widest, float own, float lands) {
     vec3 whole = draw.streak.xyz;
     vec3 a = point - whole * 0.5;
-    vec2 kept = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5);
+    vec2 open_air = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5);
+    vec2 kept = vec2(open_air.x, min(open_air.y, lands));
     vec3 from = a + whole * kept.x;
     vec3 along = whole * max(kept.y - kept.x, 0.0);
     vec3 middle = from + along * 0.5;
@@ -333,13 +336,22 @@ mat4 ae3d_shaders_lit_skin_now_of() {
     return ((((inWeights.x * ae3d_shaders_lit_skin_bone(inJoints.x)) + (inWeights.y * ae3d_shaders_lit_skin_bone(inJoints.y))) + (inWeights.z * ae3d_shaders_lit_skin_bone(inJoints.z))) + (inWeights.w * ae3d_shaders_lit_skin_bone(inJoints.w)));
 }
 
-vec4 ae3d_shaders_lit_hook_extras(vec3 tint) {
+float ae3d_shaders_lit_instance_opacity(float held, float along) {
+    if (held < 2.0) {
+        return held;
+    }
+    float both = held - 2.0;
+    float first = floor(both / 2048.0);
+    return mix(first, both - first * 2048.0, clamp(along, 0.0, 1.0)) / 2047.0;
+}
+
+vec4 ae3d_shaders_lit_hook_extras(vec3 tint, float along) {
     if (draw.instanced != 0 && draw.points != 0) {
         return instanceExtras;
     }
     float opacity = 1.0;
     if (draw.instanced != 0 && draw.instance_colour > 1) {
-        opacity = instanceExtras.w;
+        opacity = ae3d_shaders_lit_instance_opacity(instanceExtras.w, along);
     }
     return vec4(tint, opacity);
 }
@@ -599,8 +611,10 @@ void main() {
         vec4 point = ae3d_shaders_lit_drift_place(instanceModel[0]);
         model_matrix = mat4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, vec4(point.xyz, 1.0));
         if (draw.billboard == 3) {
-            StreakPlace placed = ae3d_shaders_lit_streak_place(0, point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w);
+            StreakPlace placed = ae3d_shaders_lit_streak_place(0, point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, 2.0);
             model_matrix = placed.frame;
+        } else if (draw.billboard == 4) {
+            model_matrix = mat4(vec4(0.0), vec4(0.0), vec4(0.0), vec4(point.xyz, 1.0));
         } else if (draw.billboard > 0) {
             vec3 to_eye = eye.position - point.xyz;
             vec3 up0 = vec3(0.0, 1.0, 0.0);
@@ -629,7 +643,7 @@ void main() {
     vec4 placed_at = ((draw.light_space * model_matrix) * posed);
     vec3 world_pos0 = (model_matrix * posed).xyz;
     vec3 tint0 = draw.instanced != 0 && draw.instance_colour > 0 ? instanceColor : vec3(1.0, 1.0, 1.0);
-    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0);
+    vec4 hook_extras0 = ae3d_shaders_lit_hook_extras(tint0, inTexCoord.y);
     vec4 hook_data0 = ae3d_shaders_lit_hook_data();
     vec3 tint = tint0;
     vec4 paint = vec4(1.0);
