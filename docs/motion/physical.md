@@ -162,7 +162,7 @@ way = character.get_up(hero, null as *Motion, 0.4)     // chosen by how it lies,
 rose = until_up(e, hero, 8.0)
 ```
 
-A hand no body carries is drawn on its forearm, and laid flat where its fingers would go into the ground. It goes on from how it lay the frame before: along the ground, and rolling about its length, it turns to its own way at 20 rad/s at most each. Worked out afresh each frame, a forearm coming down upright had its fingers point straight at the floor, and the hand lay over to one side in a frame and to the other in the next (#1952). With the wrist itself in the floor, a joint nearer to it than half the hand (the thumb's root) is raised only by its share of what a joint half way along needs (`physics.clear_rise`), since it could be clear only with the hand standing on end.
+A hand no body carries is drawn on its forearm, and laid flat where its fingers would go into the ground. It goes on from how it lay the frame before: along the ground, and rolling about its length, it turns to its own way at 20 rad/s at most each. Worked out afresh each frame, a forearm coming down upright had its fingers point straight at the floor, and the hand lay over to one side in a frame and to the other in the next (#1952). With the wrist itself in the floor, a joint nearer to it than half the hand (the thumb's root) is raised only by its share of what a joint half way along needs (`physics.clear_rise`), since it could be clear only with the hand standing on end. Past the rise or fall of its fingers it turns at 24 rad/s at most, and a finger still under the floor bends up at its own root, as a thumb that meets the floor first does.
 
 ### Struck by a car
 
