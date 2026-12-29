@@ -3484,11 +3484,28 @@ not read them.
 A surface seen in a ray reflection reflects the sun and the lamps by the same
 specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
 looked at is black in a mirror. Its specular is read there as grey, the mean of
-its three colours, and its two pictures are not read. Its base colour and its
-emissive light are taken there by their maps' means, one colour for the whole
-surface (#2043). The scene
+its three colours, and its two pictures are not read. The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
+
+### What a ray reflection reads of a surface's pictures (#2043, Vulkan)
+
+A ray that meets a surface reads its base colour map and its emissive map at the
+place it meets, so a room whose light is baked into emissive maps is in a mirror
+as it is looked at. It reads them from a small picture of each, at most 64 texels
+on its longer side, with its smaller levels: the level is the one whose texel is
+nearest the ray's width there, so tiles finer than a pixel of the mirror are
+their mean and not a grain. Close before a mirror the image is softer than the
+surface: over a wall 6 m wide with one picture across it a texel is 9 cm.
+
+A picture is made with its texture where the device traces rays, 21.9 KB for a
+square one, and goes to the card once a mirrored model wears it. A triangle of
+such a model takes 16 bytes more. These are still their mean colour, one for the
+whole surface: ground layers, triplanar and broken up tiles, a texture that is
+painted on while the game runs, and a model's materials past the 63rd.
+`tests/test_mirror_pictures.ae` holds the image of a gradient to within 5
+percent of the wall itself, and `benchmarks/bench_mirror_room.ae` measures a
+room with a mirror.
 
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
 
