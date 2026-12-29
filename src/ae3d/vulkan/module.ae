@@ -374,6 +374,7 @@ struct VKRenderer {
     together: ptr
     sharing: int
     window_shadows: bool           // the scene's shadows as a view drawn found them: the window's
+    morphing: ptr                  // *Model[]: this frame's models with morph targets
     leveled: ptr                   // *Model[]: this frame's instanced models with levels, chosen again for each camera
     cameras: int                   // cameras drawn: what a frame's levels are chosen under
     // The reflection probes' six faces (#1322): views made the first time a
@@ -546,6 +547,7 @@ renderer_new() -> *VKRenderer {
     r.waiting = list.new()
     r.together = list.new()
     r.leveled = list.new()
+    r.morphing = list.new()
     r.view_targets = calloc(vktargets.VIEW_CELLS, 8)
     r.view_kept = heap.new(ViewKept) as ptr
     return r
@@ -581,6 +583,7 @@ renderer_free(r: *VKRenderer) {
     if r.waiting != null { list.free(r.waiting) }
     if r.together != null { list.free(r.together) }
     if r.leveled != null { list.free(r.leveled) }
+    if r.morphing != null { list.free(r.morphing) }
     if r.lamp_shadows != null { lampshadows.lamps_free(r.lamp_shadows as *LampShadows) }
     if r.lamp_copy != null { free(r.lamp_copy) }
     if r.lamp_move != null { free(r.lamp_move) }
@@ -5308,16 +5311,7 @@ refresh_geometry(m: *Model) {
         m.shadow_vbo = vkmesh.mesh_upload(m.shadow_mesh)
         geometry.mesh_clear_dirty(m.shadow_mesh)
     }
-    if m.vbo == 0 { return }
-    if geometry.mesh_dirty(m.mesh) != 1 {
-        // Its vertices moved last frame and stand still in this one: where
-        // they were is where they are.
-        if m.vertices_moved {
-            m.vertices_moved = false
-            geometry.mesh_last_free(m.mesh)
-        }
-        return
-    }
+    if m.vbo == 0 || geometry.mesh_dirty(m.mesh) != 1 { return }
 
     // A mesh that is edited is drawn whole from then on: its graph would be
     // built again at every edit.
@@ -5331,19 +5325,23 @@ refresh_geometry(m: *Model) {
 // The mesh `m` was given is on the device as it is now, and no vertex of it
 // has moved since.
 mesh_taken(m: *Model) {
-    m.vertices_moved = false
     if geometry.mesh_held(m.mesh) { geometry.mesh_last_free(m.mesh) }
+    m.vertices_moved = false
 }
 
+// Whether a model's vertices may have been elsewhere last frame, by the
+// program's hand (#2007) or by its targets' weights (#2017).
+reshapes(m: *Model) -> bool { return m.vertices_moved || m.morph != null }
+
 // Where the vertices the next draws are of were last frame, for their motion
-// vectors (#2007): `m`'s, where they moved since and it was drawn then. The
-// depth prepass has no use for them.
+// vectors: `m`'s, where they moved since and it was drawn then. The depth
+// prepass has no use for them.
 stage_last_places(m: *Model) {
-    if m != null && m.vertices_moved && m.prev_model_valid && !vkframe.solid_prepass() {
-        vkdesc.set_last_places(geometry.mesh_last_places(m.mesh), core.mesh_vertex_count(m.mesh))
-        return
-    }
     vkdesc.set_last_places(null, 0)
+    if m == null || !m.prev_model_valid || vkframe.solid_prepass() { return }
+    if m.vertices_moved {
+        vkdesc.set_last_places(geometry.mesh_last_places(m.mesh), core.mesh_vertex_count(m.mesh))
+    } else if m.morph != null { vkmorph.stage_last(m.vbo) }
 }
 
 // Model `m`'s mesh on the device. A model with morph targets (#910) is
@@ -5370,13 +5368,26 @@ var g_morph_vertices = 0
 // zero, nothing for the rest.
 morph_models(r: *VKRenderer) {
     count = list.size(r.models)
+    list.clear(r.morphing)
     i = 0
     while i < count {
         m = list.get_raw(r.models, i) as *Model
         if m != null && m.visible && m.morph != null && m.vbo != 0 {
-            weights, n = core.model_morph_weights(m)
-            vkmorph.morph(m.vbo, m.mesh, m.morph as *MorphSet, weights, n, vkmesh.vertex_buffer(m.vbo))
+            list.add_raw(r.morphing, m as ptr)
+            // Where its vertices were, for its motion vectors, all of
+            // them before the first is moved.
+            if m.prev_model_valid {
+                weights, n = core.model_morph_weights(m)
+                vkmorph.keep_last(m.vbo, m.mesh, m.morph as *MorphSet, weights, n, vkmesh.vertex_buffer(m.vbo))
+            }
         }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(r.morphing) {
+        m = list.get_raw(r.morphing, i) as *Model
+        weights, n = core.model_morph_weights(m)
+        vkmorph.morph(m.vbo, m.mesh, m.morph as *MorphSet, weights, n, vkmesh.vertex_buffer(m.vbo))
         i = i + 1
     }
     g_morph_meshes, g_morph_vertices = vkmorph.morphed()
@@ -7428,6 +7439,7 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
         // the rays' skinning below, then every pass.
         morph_models(r)
     }
+    vkmorph.places_to_rows(vkframe.frame_slot())
     phase_done(r, PHASE_MODELS)
     if prepares {
         choose_skinned(r, cam)
@@ -7667,9 +7679,14 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
         if m != null {
             core.model_frame_done(m)
             if m.skeleton != null { skin.skeleton_frame_done(m.skeleton as *Skeleton) }
+            if m.vertices_moved {
+                m.vertices_moved = false
+                geometry.mesh_last_free(m.mesh)
+            }
         }
         i = i + 1
     }
+    if !r.viewing { vkmorph.frame_done() }
     r.taa_frame = r.taa_frame + 1
     r.last_cpu_work_ms = (platform.time() - work_started) * 1000.0
     // The most recent complete set of stamps includes the main draw
@@ -7686,7 +7703,7 @@ batchable(m: *Model) -> bool {
     if !core.draw_merging() { return false }
     if m == null || !core.model_drawn(m) || m.vbo == 0 { return false }
     // Where its vertices were last frame is its own.
-    if m.vertices_moved { return false }
+    if reshapes(m) { return false }
     // The foreground is drawn through its own matrix and depth.
     if m.foreground { return false }
     // An instanced model is its instances, however many: with none it draws
@@ -8244,7 +8261,7 @@ draw_seen(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     front = m.foreground && !vkframe.pick_on()
     if front { vkframe.set_depth_range(1.0 - core.FOREGROUND_DEPTH, 1.0) }
     draw_model_now(r, m, transparent_pass)
-    if m.vertices_moved { stage_last_places(null) }
+    if reshapes(m) { stage_last_places(null) }
     if front { vkframe.set_depth_range(0.0, 1.0) }
     vkframe.clear_lit_hooks()
 }
@@ -8273,7 +8290,7 @@ draw_model_now(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     vkdesc.set_program(program)
 
     set_scene_uniforms(r, m)
-    if m.vertices_moved { stage_last_places(m) }
+    if reshapes(m) { stage_last_places(m) }
     vkframe.set_blend(transparent_pass)
 
     groups = core.model_group_count(m)
@@ -8452,7 +8469,7 @@ draw_level(r: *VKRenderer, m: *Model, lm: *Model, runs: int) {
     level = lm
     if lm == m { level = null }
     // A coarser level's vertices are not the model's.
-    if m.vertices_moved {
+    if reshapes(m) {
         moved = m
         if lm != m { moved = null }
         stage_last_places(moved)

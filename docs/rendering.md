@@ -1179,14 +1179,18 @@ draw's block is 13,056 bytes, inside the 16,384 every device gives.
 Without it, a limb that swung 20 cm in a frame read as still, and the
 temporal pass smeared it into a ghost of where it had been. A mesh whose
 vertices the program moves (`core.mesh_set_position`: a cloth, a dented
-panel, dug ground) goes by them too on Vulkan (#2007): where they were when
-the renderer last took the mesh is kept from the first of them that moves
+panel, dug ground) goes by them too on Vulkan (#2007): where they were in the
+window's last frame is kept from the first of them that moves
 (`geometry.mesh_last_places`, 16 bytes a vertex), goes to the device beside
-the draw's block in the rows a skeleton's palettes use, and is let go of the
-first frame none has moved. A mesh nobody writes keeps nothing and sends
-nothing. One made anew (`mesh_clear`, vertices added) has the motion of its
-model alone, since its vertices are not the ones they were; so has one of
-more than two million vertices, and every one on OpenGL. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
+the draw's block in the rows a skeleton's palettes use, and is let go of when
+the frame is over. A mesh nobody writes keeps nothing and sends nothing. One
+made anew (`mesh_clear`, vertices added) has the motion of its model alone,
+since its vertices are not the ones they were; so has one of more than two
+million vertices, and every one on OpenGL. What a morph target moves is on the
+device alone (`ae3d.vkmorph`, #2017): in a frame a weight changes in, the
+vertices are copied as they were before the morph writes them, and that copy
+into the rows of each camera drawn, 36 bytes a vertex each time; a face that
+holds its expression copies nothing. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
 `AE3D_CAPTURE=3`) draws the vector in pixels, a hundred either way across
 the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
