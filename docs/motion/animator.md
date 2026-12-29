@@ -150,6 +150,7 @@ Measured (`test_walk_cadence`, 2026-12-08): walked straight on the RIGIFY figure
 `add_transition(a, from, to, seconds)` with conditions (`transition_when`: a parameter `ABOVE`, `BELOW`, `IS`, `IS_NOT` a value, `TRIGGERED`, or the state `ENDED`). `from` may be `animator.ANY`.
 
 - **Inertialized** by default (David Bollo, "Inertialization: High-Performance Animation Transitions in Gears of War", GDC 2018). At a change the new state plays from where it enters; the offset from the pose drawn the frame before, and the speed it was changing at, decay to nothing along a quintic over the transition's time. Only one clip plays, so no foot is dragged between two strides. A joint's offset takes 31 floats: its axis and four quintics (`INERTIA_FLOATS`).
+  - `ease_head_by(a, rate)`: the next one turns the head on the chest no faster than `rate` radians a second, the neck and head taking as long as that needs and the rest of the body the transition's own time. It is for a change between poses that look different ways. A get-up's hand-over to the stand asks for 2 rad/s (#1937).
 - **Cross-faded** (`transition_crossfade`): halfway through a 0.6 s cross-fade from the idle to the walk, two poses 83 degrees apart, the pose drawn was 42 degrees from one and 43 from the other (`test_anim_pipeline`, 2026-11-19, `bea4c991`).
 - **Synced** (`transition_synced`): the next gait taken at the stride's phase.
 - **Whichever's feet match** (`transition_or`): of a stop and its mirror, the one whose feet are where the walk's are.
