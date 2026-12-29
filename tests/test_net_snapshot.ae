@@ -1,0 +1,495 @@
+// ci: engine-optimised -- characters stepped side by side on two peers, CPU work -O0 makes several times slower
+// A figure's snapshot that does not hold what it says it does (#2074,
+// ae3d.netanim's snap_read): the UE5 mannequin on 100STYLE's gaits, its
+// hands set to hold something, walking on a host; a client joins and is
+// sent, in place of the snapshot it asked for, one damaged on the way. No
+// window; stepped at 60 Hz over a loopback hub with no latency.
+//
+//   - as it was sent, the client starts from it and draws every joint the
+//     same to the bit as the host: its hands' own pose, which the host has
+//     from their first solve and a figure that joins has not, is read where
+//     it is and moves nothing read after it;
+//   - with no floats in it, half of them, its states counted -1, 1e9 or not
+//     a number, its ragdoll with a body more than came, or the packet cut
+//     in half, it is refused and counted, the client's figure is left as it
+//     was to the bit and its world not stepped for it, another is asked
+//     for, and from that one it plays the same to the bit;
+//   - refused twice in a row, no third is asked for: figures made
+//     differently on the two sides would be sent for good;
+//   - a resync of a figure already playing, come with half its floats, is
+//     refused too: the figure plays on the same to the bit, and the one
+//     asked for in its place is laid.
+
+import std.heap
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.physics
+import ae3d.figure
+import ae3d.pose
+import ae3d.animator
+import ae3d.ikrig
+import ae3d.mover
+import ae3d.physanim
+import ae3d.character
+import ae3d.net
+import ae3d.netanim
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memmove(dst: ptr, src: ptr, n: long) -> ptr
+
+const STEP = 0.016666666666666666
+const MANNEQUIN = "tests/fixtures/people/mannequin.glb"
+const GAITS = "tests/fixtures/people/100style/neutral"
+const JOIN_AT = 60                   // the client joins at the host's tick 60, walking
+const PLAYED = 30                    // ticks it plays, held to the host's
+const TICKS_MOST = 300
+const PACKET = 1048576
+
+// What a joint's inertialization and a curve's take in an animator's state
+// (ae3d.animator's INERTIA_FLOATS and QUINTIC), to find its states' count.
+const JOINT_EASES = 31
+const CURVE_EASES = 7
+
+// How the snapshot is damaged.
+const AS_SENT = 0
+const EMPTY = 1
+const HALF = 2
+const COUNT_UNDER = 3
+const COUNT_HUGE = 4
+const COUNT_NAN = 5
+const BODY_MORE = 6
+const PACKET_CUT = 7
+const CASES = 8
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+case_name(k: int) -> string {
+    names = ["as it was sent", "with no floats", "with half its floats", "with -1 states", "with 1e9 states", "with states not a number", "with a body more than came", "with its packet cut in half"]
+    return names[k]
+}
+
+world(g: *Gaits) -> (*Engine, *Character) {
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    physics.attach(e)
+    ground = engine.object(e, "Floor", null)
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 0.5, 0.0))
+    physics.box_collider(ground, core.vec3(60.0, 0.5, 60.0), physics.material(0.8, 0.0))
+    c = character.humanoid(e, "Walker", MANNEQUIN, g)
+    if c == null {
+        println("  no character: ${character.error()}")
+        exit(1)
+    }
+    _bodied = character.physical(c)
+    a = character.animator_of(c)
+    animator.set_hands(a, ikrig.hands_new(animator.rig(a)))
+    return e, c
+}
+
+world_free(e: *Engine, c: *Character) {
+    character.character_free(c)
+    physics.physics_free(physics.of(e))
+    figure.figures_free(e)
+    engine.free(e)
+}
+
+// Character `c` as it is drawn: its object's place and turn, and each
+// joint's, into `out` from `at`; how many floats.
+drawn_floats(c: *Character) -> int { return 7 + pose.size(animator.rig(character.animator_of(c))) }
+
+drawn(c: *Character, out: float[], at: int) {
+    o = character.object_of(c)
+    p = behaviour.object_position(o)
+    q = behaviour.object_rotation(o)
+    v = [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+    k = 0
+    while k < 7 {
+        out[at + k] = v[k]
+        k = k + 1
+    }
+    n = pose.size(animator.rig(character.animator_of(c)))
+    now = (animator.pose_now(character.animator_of(c)) as float[])[0..n]
+    k = 0
+    while k < n {
+        out[at + 7 + k] = now[k]
+        k = k + 1
+    }
+}
+
+// Everything `c`'s mover and animator carry, and how many floats: what a
+// snapshot refused has to leave alone.
+carried(c: *Character) -> (float[], int) {
+    a = character.animator_of(c)
+    size = mover.STATE_FLOATS + animator.state_size(a) + drawn_floats(c)
+    out = (calloc(size, 8) as float[])[0..size]
+    mover.state_write(character.mover_of(c), out)
+    n = animator.state_write(a, out, mover.STATE_FLOATS)
+    drawn(c, out, n)
+    return out, n + drawn_floats(c)
+}
+
+same(a: float[], b: float[], n: int) -> bool {
+    k = 0
+    while k < n {
+        if mem.bits_of_float(a[k]) != mem.bits_of_float(b[k]) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// --- a snapshot's bytes ----------------------------------------------------------------------------
+
+struct Packet {
+    data: ptr
+    length: int
+}
+
+// A side that joins and only keeps what it is sent.
+keep(context: ptr, call: *NetCall) {
+    p = context as *Packet
+    if call.length > PACKET { return }
+    memcpy(p.data, call.data, call.length as long)
+    p.length = call.length
+}
+
+ignored(_context: ptr, _call: *NetCall) { }
+
+// Past the varint at `at`.
+past(p: *Packet, at: int) -> int {
+    while mem.get_byte(p.data, at) >= 128 { at = at + 1 }
+    return at + 1
+}
+
+// Where the first figure's floats begin in the packet, and how many.
+floats_at(p: *Packet) -> (int, int) {
+    at = past(p, past(p, 0))         // whose it is, its tick
+    at = at + 2                      // how many figures, this one's index
+    k = 0
+    while k < 13 {
+        at = past(p, at)             // its last inputs
+        k = k + 1
+    }
+    at = past(p, at + 1)             // its flags, the first event to come
+    slots = mem.get_byte(p.data, at)
+    at = at + 1
+    k = 0
+    while k < slots {
+        at = past(p, at)
+        k = k + 1
+    }
+    n = mem.get_byte(p.data, at) + 256 * mem.get_byte(p.data, at + 1) + 65536 * mem.get_byte(p.data, at + 2)
+    return at + 4, n
+}
+
+// The floats made `n` of the `was` there, the rest of the packet kept.
+floats_kept(p: *Packet, at: int, was: int, n: int) {
+    memmove(p.data + at + n * 8, p.data + at + was * 8, (p.length - at - was * 8) as long)
+    p.length = p.length - (was - n) * 8
+    mem.set_byte(p.data, at - 4, n % 256)
+    mem.set_byte(p.data, at - 3, (n / 256) % 256)
+    mem.set_byte(p.data, at - 2, n / 65536)
+}
+
+// Snapshot `p` of character `c` damaged as case `kind` says; false where it
+// is not laid out as this expects.
+damage(p: *Packet, c: *Character, kind: int) -> bool {
+    at, n = floats_at(p)
+    a = character.animator_of(c)
+    r = animator.rig(a)
+    // Its states' count: past its object, its mover, its character, its
+    // poses with the hands' own, and its joints' and curves' easing.
+    states = 7 + mover.STATE_FLOATS + character.STATE_FLOATS + 9 * pose.size(r) + 1 + pose.count(r) * JOINT_EASES + pose.curve_count(r) * CURVE_EASES
+    made = animator.state_count(a) as float
+    if mem.get_float64(p.data, at + states * 8) != made { return false }
+    // Its ragdoll's bodies, before them and what drives them.
+    rag = physanim_bodies(c)
+    bodies = n - physics.RAGDOLL_DRIVE_FLOATS - rag * 13 - 1
+    parts = rag as float
+    if mem.get_float64(p.data, at + bodies * 8) != parts { return false }
+    if kind == EMPTY { floats_kept(p, at, n, 0) }
+    if kind == HALF { floats_kept(p, at, n, n / 2) }
+    if kind == COUNT_UNDER { mem.set_float64(p.data, at + states * 8, 0.0 - 1.0) }
+    if kind == COUNT_HUGE { mem.set_float64(p.data, at + states * 8, 1000000000.0) }
+    if kind == COUNT_NAN {
+        // An exponent all ones and a fraction not zero.
+        mem.set_byte(p.data, at + states * 8 + 7, 127)
+        mem.set_byte(p.data, at + states * 8 + 6, 248)
+    }
+    if kind == BODY_MORE { mem.set_float64(p.data, at + bodies * 8, (rag + 1) as float) }
+    if kind == PACKET_CUT { p.length = p.length / 2 }
+    return true
+}
+
+physanim_bodies(c: *Character) -> int { return physics.ragdoll_bone_count(physanim.ragdoll_of(character.physanim_of(c))) }
+
+// --- a run -----------------------------------------------------------------------------------------
+
+// A host whose figure walks, a client that joins it, and a side that keeps
+// the snapshots it is sent, to be damaged.
+struct Peers {
+    hub: *LoopHub
+    host: *Net
+    nh: *NetAnim
+    oe: *Engine
+    oc: *Character
+    fo: *NetFigure
+    we: *Engine                      // the client's world, its figure
+    wc: *Character
+    client: *Net                     // null until it joins (join)
+    nc: *NetAnim
+    fw: *NetFigure
+    tap: *Net
+    got: *Packet
+    size: int                        // floats a figure's drawing takes (drawn_floats)
+    drawings: float[]                // float[TICKS_MOST * size]: the host's, a tick each
+    here: float[]                    // float[size]
+    now: float
+    t: int                           // the host's ticks done
+}
+
+peers(g: *Gaits) -> *Peers {
+    p = heap.new(Peers)
+    p.hub = net.hub_new()
+    p.host = net.host_loopback(p.hub)
+    p.nh = netanim.netanim_new(p.host)
+    oe, oc = world(g)
+    p.oe = oe
+    p.oc = oc
+    we, wc = world(g)
+    p.we = we
+    p.wc = wc
+    p.fo = netanim.add(p.nh, p.oe, p.oc, true)
+    // Its events named as netanim's.
+    p.got = heap.new(Packet)
+    p.got.data = calloc(PACKET, 1)
+    p.tap = net.join_loopback(p.hub)
+    net.on_event(p.tap, "anim.stream", ignored, null)
+    net.on_event(p.tap, "anim.snap", keep, p.got as ptr)
+    net.on_event(p.tap, "anim.want", ignored, null)
+    p.size = drawn_floats(p.oc)
+    p.drawings = (calloc(TICKS_MOST * p.size, 8) as float[])[0..TICKS_MOST * p.size]
+    p.here = (calloc(p.size, 8) as float[])[0..p.size]
+    return p
+}
+
+peers_free(p: *Peers) {
+    free(p.drawings as ptr)
+    free(p.here as ptr)
+    free(p.got.data)
+    heap.free(p.got)
+    netanim.netanim_free(p.nh)
+    netanim.netanim_free(p.nc)
+    net.net_free(p.client)
+    net.net_free(p.tap)
+    net.net_free(p.host)
+    net.hub_free(p.hub)
+    world_free(p.oe, p.oc)
+    world_free(p.we, p.wc)
+    heap.free(p)
+}
+
+// The host's next tick, walked and streamed, kept as it is drawn.
+walk(p: *Peers) {
+    netanim.move(p.fo, core.vec3(0.0, 0.0, 1.2), core.vec3(0.0, 0.0, 0.0))
+    engine.update(p.oe, STEP)
+    drawn(p.oc, p.drawings, p.t * p.size)
+    netanim.sent(p.nh, p.now)
+    p.t = p.t + 1
+}
+
+join(p: *Peers) {
+    p.client = net.join_loopback(p.hub)
+    p.nc = netanim.netanim_new(p.client)
+    p.fw = netanim.add(p.nc, p.we, p.wc, false)
+}
+
+// The snapshot kept, asked for anew: it comes with the next steps.
+ask(p: *Peers) {
+    p.got.length = 0
+    _asked = net.send_event(p.tap, "anim.want", net.HOST, p.now, net.client_id(p.tap) as float, net.HOST as float)
+}
+
+// Everyone's messages passed on.
+steps(p: *Peers) {
+    net.step(p.host, p.now)
+    net.step(p.tap, p.now)
+    if p.client != null { net.step(p.client, p.now) }
+}
+
+// The snapshot kept sent to the client damaged as case `kind`; false where
+// it is not laid out as `damage` expects.
+send_damaged(p: *Peers, kind: int) -> bool {
+    bad = Packet { data: calloc(PACKET, 1), length: p.got.length }
+    memcpy(bad.data, p.got.data, p.got.length as long)
+    found = damage(&bad, p.oc, kind)
+    _sent = net.send_event_bytes(p.host, "anim.snap", net.client_id(p.client), p.now, bad.data, bad.length)
+    free(bad.data)
+    net.step(p.host, p.now)
+    net.step(p.client, p.now)
+    return found
+}
+
+// The client's next tick, where one is due: the tick, -1 none, and whether
+// its figure is drawn as the host's was, to the bit.
+play(p: *Peers) -> (int, bool) {
+    if !netanim.due(p.nc, p.now) || netanim.playing(p.nc) + 1 >= p.t { return 0 - 1, false }
+    at = netanim.play(p.nc)
+    engine.update(p.we, STEP)
+    netanim.played(p.nc)
+    drawn(p.wc, p.here, 0)
+    return at, same(p.drawings[at * p.size..(at + 1) * p.size], p.here, p.size)
+}
+
+// A client joined to a walking figure's host, sent case `kind` in place of
+// the snapshot the host sent it, `times` times over.
+run(g: *Gaits, kind: int, times: int) {
+    name = case_name(kind)
+    if times > 1 { name = "${name}, twice" }
+    p = peers(g)
+    before = null as float[]
+    before_n = 0
+    sent = 0
+    found = true
+    left = true
+    played = 0
+    alike = 0
+    first = 0 - 1
+    quiet = 0
+    while p.t < TICKS_MOST && played < PLAYED && quiet < 60 {
+        walk(p)
+        if p.t == JOIN_AT {
+            join(p)
+            // One that has stood here a moment, but for the one its hands
+            // have not yet been solved on.
+            if kind != AS_SENT {
+                engine.update(p.we, STEP)
+                engine.update(p.we, STEP)
+            }
+            before, before_n = carried(p.wc)
+        }
+        // The packet kept: a snapshot of the figure after its first steps.
+        if p.t == 2 { ask(p) }
+        steps(p)
+        if p.client != null {
+            // Each good one that comes, damaged behind it, until enough have
+            // been: it is the last come that is started from.
+            if kind != AS_SENT && sent < times && netanim.snapshots_taken(p.nc) == sent * 2 + 1 && p.got.length > 0 {
+                if !send_damaged(p, kind) { found = false }
+                sent = sent + 1
+            }
+            at, as_host = play(p)
+            while at >= 0 {
+                if first < 0 { first = at }
+                if as_host { alike = alike + 1 }
+                played = played + 1
+                at, as_host = play(p)
+            }
+            if played == 0 {
+                still, still_n = carried(p.wc)
+                if still_n != before_n || !same(before, still, before_n) { left = false }
+                free(still as ptr)
+            }
+            if netanim.snapshots_refused(p.nc) >= 2 { quiet = quiet + 1 }
+        }
+        p.now = p.now + STEP
+    }
+    taken = netanim.snapshots_taken(p.nc)
+    refused = netanim.snapshots_refused(p.nc)
+    println("  ${name}: ${taken} taken, ${refused} refused; started at tick ${first}, ${alike} of ${played} ticks drawn as the host's to the bit")
+    check("${name}: laid out as this expects", found)
+    if kind == AS_SENT {
+        check("${name}: started from", refused == 0 && taken == 1 && played == PLAYED)
+        check("${name}: every tick on from it as the host's", alike == played)
+    } else if times == 1 {
+        check("${name}: refused once, and the next one started from", refused == 1 && taken == 3 && played == PLAYED)
+        check("${name}: the figure left as it was", left)
+        check("${name}: every tick on from the next as the host's", alike == played)
+    } else {
+        check("${name}: refused twice, no third asked for", refused == 2 && taken == 4 && played == 0)
+        check("${name}: the figure left as it was", left)
+    }
+    if before != null { free(before as ptr) }
+    peers_free(p)
+}
+
+// A resync of a figure already playing, come with half its floats: refused
+// at its tick, the figure plays on as the host's to the bit, and the resync
+// asked for in its place is laid. That one's pose is eased from what was
+// drawn, which is the host's already: not to the bit, so it is not held.
+resynced(g: *Gaits) {
+    p = peers(g)
+    found = false
+    sent = false
+    played = 0
+    alike = 0
+    laid = false
+    after = 0
+    while p.t < TICKS_MOST && after < PLAYED {
+        walk(p)
+        if p.t == JOIN_AT { join(p) }
+        if p.t == JOIN_AT + PLAYED { ask(p) }
+        steps(p)
+        if p.client != null {
+            // One of a tick the client has yet to play.
+            if !sent && p.t >= JOIN_AT + PLAYED && p.got.length > 0 {
+                found = send_damaged(p, HALF)
+                sent = true
+            }
+            at, as_host = play(p)
+            while at >= 0 {
+                if netanim.corrections(p.fw) > 0 { laid = true }
+                if laid {
+                    after = after + 1
+                } else {
+                    played = played + 1
+                    if as_host { alike = alike + 1 }
+                }
+                at, as_host = play(p)
+            }
+        }
+        p.now = p.now + STEP
+    }
+    refused = netanim.snapshots_refused(p.nc)
+    println("  a resync with half its floats: ${netanim.snapshots_taken(p.nc)} taken, ${refused} refused; ${alike} of ${played} ticks drawn as the host's to the bit until ${netanim.corrections(p.fw)} laid")
+    check("a resync with half its floats: laid out as this expects", found)
+    check("a resync with half its floats: refused, and the next one laid", refused == 1 && netanim.snapshots_taken(p.nc) == 3 && netanim.corrections(p.fw) == 1)
+    check("a resync with half its floats: every tick until then as the host's", played > PLAYED && alike == played)
+    peers_free(p)
+}
+
+main() {
+    println("net_snapshot: a figure's snapshot that does not hold what it says is refused, and another asked for (#2074)")
+    g = character.gaits(GAITS)
+    only = core.env_int("AE3D_NET_SNAPSHOT", 0 - 1)
+    k = 0
+    while k < CASES {
+        if only < 0 || only == k { run(g, k, 1) }
+        k = k + 1
+    }
+    if only < 0 {
+        run(g, HALF, 2)
+        resynced(g)
+    }
+    character.gaits_free(g)
+    if g_failures > 0 {
+        println("net_snapshot: ${g_failures} failure(s) of ${g_checks}")
+        exit(1)
+    }
+    println("net_snapshot: all checks passed (${g_checks})")
+}

@@ -115,7 +115,7 @@ exports (
     usables, use, leave, using, use_waiting, use_refused,
     sent, flush, due, play, played, tick, playing, playing_of, started,
     set_buffer, set_carry, set_send_every, set_state_every, set_ragdoll_every, set_blind,
-    blocks_sent, blocks_received, blocks_relayed, snapshots_sent, snapshots_taken, body_sets_put, body_sets_laid, ticks_missed, events_late, corrections, correction_left,
+    blocks_sent, blocks_received, blocks_relayed, snapshots_sent, snapshots_taken, snapshots_refused, body_sets_put, body_sets_laid, ticks_missed, events_late, corrections, correction_left,
     state_checks, states_parted, worst_place, worst_facing, ragdoll_checks, worst_ragdoll, ragdoll_corrections,
     lock_corrections, worst_lock,
     SEND_EVERY, CARRY, STATE_EVERY, RAGDOLL_EVERY
@@ -256,8 +256,10 @@ struct Source {
     snap: ptr                        // a snapshot to start from (SNAP bytes), null none
     snap_length: int
     snap_tick: int
+    parts: ptr                       // it read, to be laid (snap_read), null not yet
     want: bool                       // a figure parted from its owner's: a resync to ask for
     asked: bool                      // and asked for, not yet come
+    refused: int                     // its snapshots refused since the last one that fitted (snap_read)
     resync: ptr                      // a resync come (SNAP bytes), laid at its tick; null none
     resync_length: int
     resync_tick: int
@@ -345,6 +347,7 @@ struct NetAnim {
     relayed: int                     // the host's: clients' blocks passed on
     snaps_sent: int
     snaps_taken: int
+    snaps_refused: int               // of those taken, not laid: damaged, or of figures made differently there (snap_read)
     // A lying figure's ragdoll in its snapshots as its solver holds it
     // (put_body_set): how many were put, their bytes and nanoseconds in
     // all; how many were laid on a peer's, refused there, and the
@@ -436,6 +439,7 @@ netanim_free(na: *NetAnim) {
     while i < list.size(na.sources) {
         s = list.get_raw(na.sources, i) as *Source
         if s.snap != null { free(s.snap) }
+        snap_drop(s.parts)
         if s.resync != null { free(s.resync) }
         heap.free(s)
         i = i + 1
@@ -1993,82 +1997,177 @@ on_snap(context: ptr, call: *NetCall) {
     if f.local || f.source == null { return }
     s = f.source as *Source
     na.snaps_taken = na.snaps_taken + 1
+    s.asked = false
     if s.started {
         // A resync asked for (hold_state): laid at its tick (play).
         if s.resync == null { s.resync = calloc(SNAP, 1) }
         memcpy(s.resync, call.data, call.length as long)
         s.resync_length = call.length
         s.resync_tick = snap_tick
-        s.asked = false
         return
     }
+    snap_drop(s.parts)
+    s.parts = null
     if s.snap == null { s.snap = calloc(SNAP, 1) }
     memcpy(s.snap, call.data, call.length as long)
     s.snap_length = call.length
     s.snap_tick = snap_tick
 }
 
-// A source started from its snapshot: each figure laid as it was at the
-// snapshot's tick.
-start_from_snap(na: *NetAnim, s: *Source) { lay_snap(na, s.snap, s.snap_length, 0.0) }
+// Snapshots of an owner's refused in a row before no more is asked of it: a
+// second one is not damage on the way but figures made differently there.
+const REFUSED_MOST = 2
 
-// Snapshot `data` laid on its figures: whole (`blend` 0, a figure not yet
-// seen), or as a resync of figures that parted from their owner's, their
-// place and facing eased in and their graph's pose inertialized over
-// `blend` seconds.
-lay_snap(na: *NetAnim, data: ptr, length: int, blend: float) {
+// A figure's part of a snapshot as it came (put_snap), nothing of it laid.
+struct SnapIn {
+    index: int                       // the figure's place among the session's
+    inputs: int[]                    // int[INPUT]
+    flags: int
+    first: int                       // the first event still to come
+    slots: int[]                     // the slots its graph has states of the takes of
+    slot_count: int
+    saved: float[]                   // its state (figure_state_write), a zero past its end
+    n: int
+    keys: ptr                        // its ragdoll's body set (take_body_set)
+    key_count: int
+    set: ptr
+    set_size: int
+}
+
+// The next figure's part read off `r`, the caller's to free (snap_in_free);
+// null, and `r` not ok, where the packet ends in it.
+snap_in(r: *Reader) -> *SnapIn {
+    s = heap.new(SnapIn)
+    s.index = get_u8(r)
+    s.inputs = (calloc(INPUT, 4) as int[])[0..INPUT]
+    k = 0
+    while k < INPUT {
+        s.inputs[k] = get_signed(r)
+        k = k + 1
+    }
+    s.flags = get_u8(r)
+    s.first = (get_varint(r)) as int
+    s.slot_count = get_u8(r)
+    s.slots = (calloc(s.slot_count + 1, 4) as int[])[0..s.slot_count + 1]
+    k = 0
+    while k < s.slot_count {
+        s.slots[k] = (get_varint(r)) as int
+        k = k + 1
+    }
+    lo = get_u16(r)
+    s.n = lo + get_u16(r) * 65536
+    if !r.ok || s.n < 0 || s.n > (r.length - r.at) / 8 {
+        r.ok = false
+        snap_in_free(s)
+        return null
+    }
+    s.saved = (calloc(s.n + 1, 8) as float[])[0..s.n + 1]
+    k = 0
+    while k < s.n {
+        s.saved[k] = get_f64(r)
+        k = k + 1
+    }
+    keys, key_count, set, set_size = take_body_set(r)
+    s.keys = keys
+    s.key_count = key_count
+    s.set = set
+    s.set_size = set_size
+    if !r.ok {
+        snap_in_free(s)
+        return null
+    }
+    return s
+}
+
+snap_in_free(s: *SnapIn) {
+    if s.inputs != null { free(s.inputs as ptr) }
+    if s.slots != null { free(s.slots as ptr) }
+    if s.saved != null { free(s.saved as ptr) }
+    free_body_set(s.keys, s.set)
+    heap.free(s)
+}
+
+// Snapshot `data` of source `s`'s figures read, a list of *SnapIn, for
+// snap_lay; nothing of it laid yet. Refused, null, where the packet ends
+// before what it says it holds, a figure in it is not that owner's, or a
+// figure's state does not fit the figure here (figure_state_fits): counted,
+// and another asked for (due), the figures left as they were (#2074).
+snap_read(na: *NetAnim, s: *Source, data: ptr, length: int) -> ptr {
     r = Reader { data: data, length: length, at: 0, ok: true }
     _target = get_varint(&r)
     _tick = get_varint(&r)
     count = get_u8(&r)
+    parts = list.new()
+    fits = r.ok
     k = 0
-    while k < count && r.ok {
-        index = get_u8(&r)
-        if !r.ok || index >= list.size(na.figures) { return }
-        f = list.get_raw(na.figures, index) as *NetFigure
-        take_snap(&r, f, blend)
+    while k < count && fits {
+        part = snap_in(&r)
+        if part == null {
+            fits = false
+        } else {
+            list.add_raw(parts, part as ptr)
+            if part.index < list.size(na.figures) {
+                f = list.get_raw(na.figures, part.index) as *NetFigure
+                fits = f.source == s as ptr && figure_state_fits(f, part.saved, part.n)
+            }
+        }
         k = k + 1
     }
+    if fits {
+        s.refused = 0
+        return parts
+    }
+    snap_drop(parts)
+    na.snaps_refused = na.snaps_refused + 1
+    s.refused = s.refused + 1
+    s.want = true
+    return null
 }
 
-take_snap(r: *Reader, f: *NetFigure, blend: float) {
+// A snapshot snap_read read, laid on its figures and freed: whole (`blend`
+// 0, a figure not yet seen), or as a resync of figures that parted from
+// their owner's, their place and facing eased in and their graph's pose
+// inertialized over `blend` seconds. A figure not made here is passed over.
+snap_lay(na: *NetAnim, parts: ptr, blend: float) {
+    k = 0
+    while k < list.size(parts) {
+        part = list.get_raw(parts, k) as *SnapIn
+        if part.index < list.size(na.figures) { take_snap(list.get_raw(na.figures, part.index) as *NetFigure, part, blend) }
+        k = k + 1
+    }
+    snap_drop(parts)
+}
+
+snap_drop(parts: ptr) {
+    if parts == null { return }
+    k = 0
+    while k < list.size(parts) {
+        snap_in_free(list.get_raw(parts, k) as *SnapIn)
+        k = k + 1
+    }
+    list.free(parts)
+}
+
+// Snapshot part `s` laid on its figure `f`, which it fits (snap_read).
+take_snap(f: *NetFigure, s: *SnapIn, blend: float) {
     c = f.character as *Character
-    inputs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    k = 0
-    while k < INPUT {
-        inputs[k] = get_signed(r)
-        k = k + 1
-    }
-    flags = get_u8(r)
-    first = (get_varint(r)) as int
-    take_made(r, f)
-    lo = get_u16(r)
-    n = lo + get_u16(r) * 65536
-    if !r.ok || n < 0 || r.at + n * 8 > r.length { return }
-    saved = (calloc(n + 1, 8) as float[])[0..n + 1]
-    k = 0
-    while k < n {
-        saved[k] = get_f64(r)
-        k = k + 1
-    }
-    keys, key_count, set, set_size = take_body_set(r)
-    knocked = (flags & SNAP_KNOCKED) != 0
-    dead = (flags & SNAP_DEAD) != 0
+    saved = s.saved
+    make_slots(f, s)
+    knocked = (s.flags & SNAP_KNOCKED) != 0
+    dead = (s.flags & SNAP_DEAD) != 0
     if blend > 0.0 {
         // A resync: of a figure doing what its owner's does (both up, both
         // down, both dead), else left to the events still to come.
         if knocked == lying(f) && dead == character.dead(c) {
             resync_figure(f, saved, blend)
-            lay_body_set(f, keys, key_count, set, set_size, false)
+            lay_body_set(f, s.keys, s.key_count, s.set, s.set_size, false)
         }
-        free(saved as ptr)
-        free_body_set(keys, set)
         return
     }
     last = (f.last as int[])[0..INPUT]
     k = 0
     while k < INPUT {
-        last[k] = inputs[k]
+        last[k] = s.inputs[k]
         k = k + 1
     }
     // Down or dead as the owner's is, before its state is laid over it.
@@ -2083,15 +2182,13 @@ take_snap(r: *Reader, f: *NetFigure, blend: float) {
     // Drawn where it is laid, not swept there from where it stood.
     core.model_reset_interpolation(behaviour.object_model(o))
     figure_state_read(f, saved, 0.0)
-    lay_body_set(f, keys, key_count, set, set_size, true)
-    free(saved as ptr)
-    free_body_set(keys, set)
+    lay_body_set(f, s.keys, s.key_count, s.set, s.set_size, true)
     // The events it has in it let go of; those after it come by the blocks.
-    f.forgot = first
+    f.forgot = s.first
     k = 0
     while k < list.size(f.events) {
         ev = list.get_raw(f.events, k) as *AnimEvent
-        if ev.seq < first {
+        if ev.seq < s.first {
             free_event(ev)
             list.remove(f.events, k)
         } else {
@@ -2103,20 +2200,37 @@ take_snap(r: *Reader, f: *NetFigure, blend: float) {
 // The slots a snapshot names: each one's takes made states of, those not
 // yet made, in the owner's order, and the usables its use is read by
 // (character.use_on).
-take_made(r: *Reader, f: *NetFigure) {
+make_slots(f: *NetFigure, s: *SnapIn) {
     na = f.owner as *NetAnim
     c = f.character as *Character
-    count = get_u8(r)
-    if na.usables != null { character.use_on(c, na.usables as *Usables) }
+    if na.usables == null { return }
+    character.use_on(c, na.usables as *Usables)
     k = 0
-    while k < count && r.ok {
-        slot = (get_varint(r)) as int
-        if r.ok && na.usables != null {
-            use_made(f, slot)
-            _made = character.use_prepare(c, na.usables as *Usables, slot)
-        }
+    while k < s.slot_count {
+        use_made(f, s.slots[k])
+        _made = character.use_prepare(c, na.usables as *Usables, s.slots[k])
         k = k + 1
     }
+}
+
+// Whether `saved` (float[n]) is a whole state of figure `f`, as
+// figure_state_write writes one and figure_state_read reads it here: its
+// parts end where the floats do, and no count in it is under 0 or over what
+// is left. Nothing of it is taken (#2074).
+figure_state_fits(f: *NetFigure, saved: float[], n: int) -> bool {
+    c = f.character as *Character
+    at = animator.state_fits(character.animator_of(c), saved, 7 + mover.STATE_FLOATS + character.STATE_FLOATS, n)
+    if at < 0 || at >= n { return false }
+    physical = saved[at] > 0.5
+    at = at + 1
+    if !physical { return at == n }
+    // A body's state for a figure with none here is passed over whole.
+    pa = character.physanim_of(c)
+    if pa == null { return true }
+    at = at + physanim.state_size(pa)
+    bones = core.saved_count(saved, at, n, 13)
+    if bones < 0 { return false }
+    return at + 1 + bones * 13 + physics.RAGDOLL_DRIVE_FLOATS == n
 }
 
 // Figure `f` laid as figure_state_write wrote another copy of it, its
@@ -2453,8 +2567,10 @@ due(na: *NetAnim, now: float) -> bool {
     i = 0
     while i < list.size(na.sources) {
         s = list.get_raw(na.sources, i) as *Source
-        // A resync asked of the owner (through the host, for a client's).
-        if s.want && !s.asked && s.started {
+        // A resync asked of the owner (through the host, for a client's), or
+        // a snapshot to start from again where the one sent was refused.
+        if s.refused >= REFUSED_MOST { s.want = false }
+        if s.want && !s.asked && (s.started || s.snap == null) {
             to = net.HOST
             if net.hosting(na.session) { to = s.owner }
             if net.send_event(na.session, "anim.want", to, now, net.client_id(na.session) as float, s.owner as float) { s.asked = true }
@@ -2462,6 +2578,16 @@ due(na: *NetAnim, now: float) -> bool {
         }
         next = next_of(s)
         s.ready = s.heard && next >= 0 && (next as float) * STEP + s.offset + na.buffer <= now
+        // Starting from a snapshot, it is read here, once: one refused is
+        // not started from, and costs the game no step.
+        if s.ready && !s.started && !s.from_zero && s.parts == null {
+            s.parts = snap_read(na, s, s.snap, s.snap_length)
+            if s.parts == null {
+                free(s.snap)
+                s.snap = null
+                s.ready = false
+            }
+        }
         if s.ready { any = true }
         i = i + 1
     }
@@ -2484,14 +2610,18 @@ play(na: *NetAnim) -> int {
                 s.playing = 0 - 1
             } else {
                 s.playing = s.snap_tick
-                start_from_snap(na, s)
+                snap_lay(na, s.parts, 0.0)
+                s.parts = null
             }
             s.started = true
         }
         if s.started && s.resync != null {
             // A resync laid on the tick it was taken after; one come after
             // that tick was played is too late, and let go of.
-            if s.resync_tick == s.playing { lay_snap(na, s.resync, s.resync_length, CORRECT_BLEND) }
+            if s.resync_tick == s.playing {
+                parts = snap_read(na, s, s.resync, s.resync_length)
+                if parts != null { snap_lay(na, parts, CORRECT_BLEND) }
+            }
             if s.resync_tick <= s.playing {
                 free(s.resync)
                 s.resync = null
@@ -2837,6 +2967,9 @@ blocks_relayed(na: *NetAnim) -> int { return na.relayed }
 // Snapshots this side sent to peers that joined late, and took to start from.
 snapshots_sent(na: *NetAnim) -> int { return na.snaps_sent }
 snapshots_taken(na: *NetAnim) -> int { return na.snaps_taken }
+// Of those taken, the ones refused, nothing of them laid: they ended before
+// what they said they held, or did not fit the figures here.
+snapshots_refused(na: *NetAnim) -> int { return na.snaps_refused }
 
 // A lying figure's ragdoll in the snapshots this side sent (put_body_set):
 // how many, their bytes and microseconds in all.
